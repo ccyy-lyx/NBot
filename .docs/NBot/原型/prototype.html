@@ -1,0 +1,1516 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NBot 可交互三态原型（极简灵偶风 · 支持深浅色切换）</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      line-height: 1.5;
+      background: var(--outer-bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* ================= 视觉体系：极简纯白画布 + 炭黑主控件 + 彩色机甲灵偶（支持手动深浅色） ================= */
+    :root {
+      --outer-bg: #EFEFF2;
+      --sidebar-bg: #F7F7F8;
+      --canvas-bg: #FFFFFF;
+      --card-bg: #FFFFFF;
+      --subtle-bg: #F3F3F5;
+      --active-row: #EAEAED;
+      --hover-row: #EFEFF2;
+      --border: #E8E8EC;
+      --border-soft: rgba(0, 0, 0, 0.06);
+      --text: #111114;
+      --text-2: #52525B;
+      --muted: #8E8E93;
+      --ink-btn: #141417;
+      --ink-btn-text: #FFFFFF;
+      --user-bubble: #18181B;
+      --user-bubble-text: #FFFFFF;
+      --bot-bubble: #F3F3F5;
+      --bot-bubble-text: #18181B;
+      --link-blue: #2563EB;
+      --orange: #EA7A1F;
+      --orange-soft: #FFF4E8;
+      --green: #16A34A;
+      --green-soft: #ECFDF3;
+      --red: #DC2626;
+      --red-soft: #FEF2F2;
+      --red-border: #FECACA;
+      --warn-bg: #FFFBEB;
+      --warn-text: #92400E;
+      --warn-border: #F59E0B;
+      --code-bg: #14161A;
+      --code-head: #1E2128;
+      --code-text: #ECEFF4;
+      --code-muted: #8B93A1;
+      --shadow-pill: 0 2px 10px rgba(0, 0, 0, 0.06);
+      --shadow-pop: 0 12px 36px rgba(0, 0, 0, 0.12);
+      --shadow-app: 0 14px 40px rgba(0, 0, 0, 0.08);
+    }
+
+    [data-theme="dark"] {
+      --outer-bg: #08080A;
+      --sidebar-bg: #131316;
+      --canvas-bg: #0C0C0E;
+      --card-bg: #17171B;
+      --subtle-bg: #1E1E24;
+      --active-row: #25252D;
+      --hover-row: #1D1D23;
+      --border: #27272F;
+      --border-soft: rgba(255, 255, 255, 0.08);
+      --text: #F4F4F6;
+      --text-2: #B4B4BE;
+      --muted: #7C7C88;
+      --ink-btn: #F4F4F6;
+      --ink-btn-text: #111114;
+      --user-bubble: #272730;
+      --user-bubble-text: #F8F8FA;
+      --bot-bubble: #18181D;
+      --bot-bubble-text: #ECECF0;
+      --link-blue: #60A5FA;
+      --orange: #FB923C;
+      --orange-soft: rgba(251, 146, 60, 0.14);
+      --green: #34D399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --red: #F87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
+      --red-border: rgba(248, 113, 113, 0.35);
+      --warn-bg: rgba(245, 158, 11, 0.14);
+      --warn-text: #FCD34D;
+      --warn-border: rgba(245, 158, 11, 0.45);
+      --code-bg: #090A0D;
+      --code-head: #13151B;
+      --code-text: #E5E7EB;
+      --code-muted: #71717A;
+      --shadow-pill: 0 2px 12px rgba(0, 0, 0, 0.38);
+      --shadow-pop: 0 16px 42px rgba(0, 0, 0, 0.55);
+      --shadow-app: 0 16px 48px rgba(0, 0, 0, 0.5);
+    }
+
+    /* 顶部原型演示控制条（非正式界面元素） */
+    .proto-bar {
+      position: sticky; top: 0; z-index: 200;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 14px; background: #141417; color: #E4E4E7; font-size: 11.5px;
+      border-bottom: 1px solid #27272A;
+    }
+    .proto-left { display: flex; align-items: center; gap: 7px; font-weight: 700; }
+    .proto-badge {
+      padding: 2px 7px; border-radius: 999px; background: #F59E0B; color: #18181B;
+      font-size: 10.5px; font-weight: 800;
+    }
+    .proto-groups { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .proto-group {
+      display: inline-flex; gap: 2px; background: #222227; padding: 2px; border-radius: 8px;
+    }
+    .proto-btn {
+      border: none; background: transparent; color: #A1A1AA; font-size: 11px;
+      padding: 4px 8px; border-radius: 6px; cursor: pointer; font-weight: 600;
+    }
+    .proto-btn:hover { color: #FFF; }
+    .proto-btn.active { background: #FFFFFF; color: #111114; }
+    .proto-btn.active-empty { background: #F59E0B; color: #18181B; }
+    .proto-btn.active-err { background: #EF4444; color: #FFFFFF; }
+
+    /* 假设标签（原型规范必选） */
+    .assumption-tag {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+      background: var(--warn-bg); color: var(--warn-text); border: 1px dashed var(--warn-border);
+    }
+
+    /* 外框与手机画框 */
+    .stage {
+      max-width: 1120px; margin: 12px auto 22px; padding: 0 10px;
+      transition: max-width 0.2s ease;
+    }
+    .stage.mobile-frame { max-width: 406px; }
+    .app-frame {
+      background: var(--canvas-bg);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      box-shadow: var(--shadow-app);
+      overflow: hidden;
+    }
+    .stage.mobile-frame .app-frame {
+      border: 6px solid #1C1C20;
+      border-radius: 34px;
+    }
+
+    /* 桌面两栏主框架 */
+    .shell {
+      display: grid; grid-template-columns: 248px minmax(0, 1fr);
+      min-height: 620px;
+    }
+    .stage.mobile-frame .shell { grid-template-columns: 1fr; min-height: 660px; }
+    @media (max-width: 660px) {
+      .shell { grid-template-columns: 1fr; }
+    }
+
+    /* ================= 左侧栏（复刻参考图极简淡灰栏） ================= */
+    .sidebar {
+      background: var(--sidebar-bg);
+      border-right: 1px solid var(--border);
+      display: flex; flex-direction: column;
+      padding: 12px 10px;
+      gap: 10px;
+    }
+    .stage.mobile-frame .sidebar { border-right: none; padding: 14px 14px; }
+    .side-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 0 4px;
+    }
+    .brand-mini {
+      display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 14.5px;
+      letter-spacing: -0.2px;
+    }
+    .brand-logo-img {
+      width: 28px; height: 28px; border-radius: 8px; display: block;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+    }
+    .icon-row { display: flex; gap: 6px; align-items: center; }
+    .circle-btn {
+      width: 32px; height: 32px; border-radius: 50%;
+      border: 1px solid var(--border); background: var(--card-bg); color: var(--text);
+      display: grid; place-items: center; cursor: pointer; font-size: 14px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.04); transition: background 0.15s, transform 0.1s;
+      padding: 0;
+    }
+    .circle-btn:hover { background: var(--hover-row); }
+    .circle-btn.active { background: var(--ink-btn); color: var(--ink-btn-text); border-color: var(--ink-btn); }
+    .circle-btn-has-dot { position: relative; }
+    .circle-btn-has-dot::after {
+      content: ""; position: absolute; top: 5px; right: 6px; width: 6px; height: 6px;
+      border-radius: 50%; background: var(--orange);
+    }
+
+    .side-scroll {
+      flex: 1; display: flex; flex-direction: column; gap: 12px;
+      max-height: 490px; overflow-y: auto; padding-right: 2px;
+    }
+    .group-label {
+      font-size: 11px; font-weight: 600; color: var(--muted);
+      padding: 0 8px; margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between;
+    }
+    .conv-list { display: flex; flex-direction: column; gap: 2px; }
+    .conv-row {
+      width: 100%; border: none; background: transparent; color: var(--text);
+      display: flex; align-items: center; gap: 10px;
+      padding: 8px 9px; border-radius: 12px; cursor: pointer; text-align: left;
+      transition: background 0.12s;
+    }
+    .conv-row:hover { background: var(--hover-row); }
+    .conv-row.active { background: var(--active-row); }
+    .conv-body { flex: 1; min-width: 0; }
+    .conv-top { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
+    .conv-name {
+      font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .conv-time { font-size: 10.5px; color: var(--muted); flex-shrink: 0; }
+    .conv-sub {
+      font-size: 11.5px; color: var(--muted); margin-top: 1px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    }
+    .conv-sub.attention { color: var(--orange); font-weight: 600; }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .dot-orange { background: var(--orange); }
+    .dot-blue { background: #3B82F6; }
+    .dot-green { background: var(--green); }
+    .dot-red { background: var(--red); }
+
+    /* 底部极简个人区（复刻图 2/15） */
+    .side-footer {
+      display: flex; align-items: center; gap: 8px; padding-top: 8px;
+      border-top: 1px solid var(--border-soft);
+    }
+    .user-avatar {
+      width: 32px; height: 32px; border-radius: 50%; flex-shrink: 0;
+      display: grid; place-items: center; font-size: 12.5px; font-weight: 700;
+      background: #E4E4E7; color: #27272A; cursor: pointer;
+    }
+    .user-avatar.family { background: #8B5CF6; color: #FFFFFF; }
+    .footer-pill {
+      flex: 1; height: 34px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--card-bg); color: var(--text);
+      font-size: 12.5px; font-weight: 600; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.03);
+    }
+    .footer-pill:hover { background: var(--hover-row); }
+
+    /* ================= 主画布（纯白高呼吸感 + 顶部悬浮胶囊 + 底部悬浮输入条） ================= */
+    .main-area {
+      background: var(--canvas-bg);
+      display: flex; flex-direction: column; position: relative; min-width: 0;
+    }
+    .chat-header {
+      padding: 12px 16px 8px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      position: relative; z-index: 30;
+    }
+    .header-center {
+      flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;
+    }
+    .float-pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 5px 13px 5px 7px; border-radius: 999px;
+      background: var(--card-bg); color: var(--text);
+      border: 1px solid var(--border); box-shadow: var(--shadow-pill);
+      font-size: 12.5px; font-weight: 700; cursor: pointer;
+    }
+    .float-pill:hover { background: var(--subtle-bg); }
+    .float-pill-sub {
+      padding: 5px 12px; font-weight: 600; font-size: 11.5px; color: var(--text-2);
+    }
+    .spin-ring {
+      width: 13px; height: 13px; border-radius: 50%;
+      border: 2px solid var(--border); border-top-color: var(--text);
+      display: inline-block; flex-shrink: 0;
+    }
+    .spin-ring.orange { border-top-color: var(--orange); }
+
+    /* 悬浮任务/审批/模式展开卡（复刻图 12 悬浮胶囊下拉卡！） */
+    .task-popover {
+      position: absolute; top: 56px; right: 16px; z-index: 80;
+      width: 340px; max-width: calc(100% - 28px);
+      background: var(--card-bg); border: 1px solid var(--border);
+      border-radius: 20px; box-shadow: var(--shadow-pop);
+      padding: 14px; display: none; flex-direction: column; gap: 10px;
+    }
+    .task-popover.open { display: flex; }
+    .pop-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 13px; font-weight: 700;
+    }
+    .pop-progress {
+      height: 3px; border-radius: 999px; background: var(--subtle-bg); overflow: hidden;
+    }
+    .pop-progress-fill { height: 100%; background: var(--text); border-radius: 999px; }
+    .pop-step {
+      padding: 8px 10px; border-radius: 12px; background: var(--subtle-bg);
+      font-size: 12px; display: flex; align-items: flex-start; gap: 8px;
+    }
+    .pop-step-sub { font-size: 11px; color: var(--muted); }
+
+    /* 消息区 */
+    .stream {
+      flex: 1; padding: 6px 20px 14px;
+      display: flex; flex-direction: column; gap: 12px;
+      max-height: 458px; overflow-y: auto;
+    }
+    .stage.mobile-frame .stream { padding: 6px 14px 12px; max-height: 455px; }
+    .time-stamp {
+      text-align: center; font-size: 11px; color: var(--muted); margin: 2px 0;
+    }
+    .new-divider {
+      display: flex; align-items: center; gap: 10px; color: #3B82F6; font-size: 11px; font-weight: 600;
+    }
+    .new-divider::before, .new-divider::after {
+      content: ""; flex: 1; height: 1px; background: rgba(59, 130, 246, 0.25);
+    }
+
+    .msg-user-wrap {
+      align-self: flex-end; max-width: 82%; display: flex; flex-direction: column; align-items: flex-end; gap: 4px;
+    }
+    .msg-user-bubble {
+      background: var(--user-bubble); color: var(--user-bubble-text);
+      padding: 10px 15px; border-radius: 20px; border-bottom-right-radius: 6px;
+      font-size: 13px; line-height: 1.55; word-break: break-word;
+    }
+    .mention-inline {
+      display: inline-flex; align-items: center; gap: 3px; font-weight: 700;
+      color: #60A5FA; margin-right: 4px;
+    }
+    .skill-micro {
+      font-size: 10.5px; color: var(--muted); padding: 1px 8px;
+      border-radius: 999px; background: var(--subtle-bg);
+    }
+
+    .msg-bot-wrap {
+      align-self: flex-start; max-width: 88%; display: flex; flex-direction: column; gap: 6px;
+    }
+    .msg-bot-sender { font-size: 11.5px; font-weight: 600; color: var(--link-blue); padding-left: 2px; }
+    .msg-bot-row { display: flex; align-items: flex-end; gap: 8px; }
+    .msg-bot-bubble {
+      background: var(--bot-bubble); color: var(--bot-bubble-text);
+      padding: 11px 15px; border-radius: 18px; border-bottom-left-radius: 6px;
+      font-size: 13px; line-height: 1.6; word-break: break-word;
+    }
+    .inline-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px; padding: 1px 5px; border-radius: 5px;
+      background: rgba(128,128,128,0.14);
+    }
+    .memory-pill {
+      display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      padding: 5px 11px; border-radius: 12px; font-size: 11.5px;
+      background: var(--subtle-bg); color: var(--text-2);
+      border: 1px solid var(--border);
+    }
+    .text-link {
+      border: none; background: transparent; color: var(--link-blue);
+      font-size: 11.5px; font-weight: 600; cursor: pointer; padding: 0 2px;
+    }
+    .text-link.danger { color: var(--red); }
+
+    /* Code 审批卡片（干净白卡片 + 深色 Diff + 炭黑主钮） */
+    .card-clean {
+      background: var(--card-bg); border: 1px solid var(--border);
+      border-radius: 18px; padding: 13px 14px;
+      display: flex; flex-direction: column; gap: 10px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.03);
+    }
+    .diff-box {
+      border-radius: 12px; overflow: hidden;
+      background: var(--code-bg); color: var(--code-text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+    }
+    .diff-head {
+      padding: 6px 11px; background: var(--code-head); color: var(--code-muted);
+      display: flex; justify-content: space-between; font-size: 11px;
+    }
+    .diff-line { padding: 3px 11px; white-space: pre-wrap; }
+    .diff-add { background: rgba(34, 197, 94, 0.22); color: #86EFAC; }
+
+    /* 柔提醒横幅 */
+    .soft-banner {
+      padding: 8px 12px; border-radius: 14px; font-size: 12px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .soft-banner.orange { background: var(--orange-soft); color: var(--orange); }
+    .soft-banner.red { background: var(--red-soft); color: var(--red); border: 1px solid var(--red-border); }
+    .soft-banner.neutral { background: var(--subtle-bg); color: var(--text-2); }
+
+    /* 底部悬浮胶囊输入栏（复刻图 2/15/17） */
+    .composer-area {
+      padding: 6px 16px 14px; display: flex; flex-direction: column; gap: 8px; position: relative;
+    }
+    .stage.mobile-frame .composer-area { padding: 6px 12px 12px; }
+    .chip-row {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+    }
+    .suggest-chip {
+      border: 1px solid var(--border); background: var(--subtle-bg); color: var(--text-2);
+      padding: 4px 10px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .suggest-chip:hover { background: var(--hover-row); color: var(--text); }
+    .suggest-chip.active {
+      background: var(--ink-btn); color: var(--ink-btn-text); border-color: var(--ink-btn);
+    }
+
+    .pill-input-bar {
+      display: flex; align-items: center; gap: 6px;
+      background: var(--card-bg); border: 1px solid var(--border);
+      border-radius: 999px; padding: 5px 6px 5px 7px;
+      box-shadow: var(--shadow-pill);
+    }
+    .pill-input-bar input {
+      flex: 1; min-width: 0; border: none; background: transparent; color: var(--text);
+      font-size: 13px; padding: 5px 4px; outline: none;
+    }
+    .pill-input-bar input::placeholder { color: var(--muted); }
+    .pill-plus {
+      width: 30px; height: 30px; border-radius: 50%; border: none;
+      background: var(--subtle-bg); color: var(--text-2); font-size: 16px;
+      display: grid; place-items: center; cursor: pointer; flex-shrink: 0;
+    }
+    .pill-skill-trigger {
+      border: none; background: var(--subtle-bg); color: var(--text);
+      padding: 5px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      cursor: pointer; flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px;
+    }
+    .pill-skill-trigger:hover { background: var(--active-row); }
+    .pill-mic {
+      width: 30px; height: 30px; border-radius: 50%; border: none;
+      background: var(--subtle-bg); color: var(--text-2); font-size: 14px;
+      display: grid; place-items: center; cursor: pointer; flex-shrink: 0;
+    }
+    .pill-mic:hover { background: var(--active-row); color: var(--text); }
+    .pill-send {
+      width: 32px; height: 32px; border-radius: 50%; border: none;
+      background: var(--ink-btn); color: var(--ink-btn-text); font-size: 15px; font-weight: 800;
+      display: grid; place-items: center; cursor: pointer; flex-shrink: 0;
+    }
+    .pill-send:disabled { opacity: 0.35; cursor: not-allowed; }
+
+    /* 内置工作流 10 项下拉菜单（展开附简短描述） */
+    .wf-popover {
+      position: absolute; bottom: 58px; left: 16px; z-index: 95;
+      width: 350px; max-width: calc(100% - 32px); max-height: 290px; overflow-y: auto;
+      background: var(--card-bg); border: 1px solid var(--border); border-radius: 18px;
+      box-shadow: var(--shadow-pop); padding: 6px; display: none;
+    }
+    .wf-popover.open { display: block; }
+    .wf-item {
+      width: 100%; text-align: left; border: none; background: transparent; color: var(--text);
+      padding: 8px 10px; border-radius: 12px; cursor: pointer; display: block;
+    }
+    .wf-item:hover, .wf-item.selected { background: var(--subtle-bg); }
+    .wf-item-name { font-size: 12px; font-weight: 700; display: flex; justify-content: space-between; }
+    .wf-item-desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    /* 通用按钮（严格复刻参考图黑色大药丸 + 白色细边药丸） */
+    .btn {
+      border: 1px solid transparent; padding: 7px 15px; border-radius: 999px;
+      font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap;
+    }
+    .btn-ink { background: var(--ink-btn); color: var(--ink-btn-text); }
+    .btn-ink:disabled { opacity: 0.35; cursor: not-allowed; }
+    .btn-outline { background: var(--card-bg); color: var(--text); border-color: var(--border); }
+    .btn-outline:hover { background: var(--subtle-bg); }
+    .btn-soft-red { background: var(--red-soft); color: var(--red); border-color: var(--red-border); }
+
+    /* ================= 设置 / 三层记忆 / 主机诊断页（复刻图 5/6/11/19 白色分组卡片） ================= */
+    .settings-view {
+      background: var(--sidebar-bg); flex: 1; padding: 14px 18px 20px;
+      display: flex; flex-direction: column; gap: 12px;
+      max-height: 575px; overflow-y: auto;
+    }
+    .settings-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .settings-head-left { display: flex; align-items: center; gap: 10px; }
+    .settings-title { margin: 0; font-size: 16px; font-weight: 800; }
+    .sec-caption { font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 2px 4px 0; }
+    .group-card {
+      background: var(--card-bg); border: 1px solid var(--border);
+      border-radius: 18px; overflow: hidden;
+    }
+    .group-row {
+      padding: 12px 15px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      border-bottom: 1px solid var(--border-soft); font-size: 13px;
+    }
+    .group-row:last-child { border-bottom: none; }
+    .row-title { font-weight: 600; }
+    .row-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .route-val { font-size: 12px; font-weight: 600; color: var(--link-blue); text-align: right; }
+
+    /* 空态 / 无权态 */
+    .empty-state {
+      flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 42px 24px; gap: 10px;
+    }
+
+    /* 弹窗（复刻图 16 新建群组极简弹窗） */
+    .modal-mask {
+      position: fixed; inset: 0; z-index: 260; background: rgba(0, 0, 0, 0.42);
+      display: none; place-items: center; padding: 16px;
+    }
+    .modal-mask.open { display: grid; }
+    .modal-card {
+      width: 400px; max-width: 94vw; background: var(--card-bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 22px; padding: 18px;
+      box-shadow: var(--shadow-pop); display: flex; flex-direction: column; gap: 12px;
+    }
+    .modal-card h3 { margin: 0; font-size: 15.5px; font-weight: 800; }
+    .modal-input {
+      width: 100%; padding: 9px 12px; border-radius: 12px;
+      border: 1px solid var(--border); background: var(--subtle-bg); color: var(--text);
+      font-size: 13px; outline: none;
+    }
+    .toast {
+      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 300;
+      background: #141417; color: #FFFFFF; padding: 8px 16px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; box-shadow: var(--shadow-pop); display: none;
+    }
+    .toast.show { display: block; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body data-theme="light">
+  <!-- 顶部原型演示控制条（非正式界面） -->
+  <div class="proto-bar">
+    <div class="proto-left">
+      <span>NBot 交互原型</span>
+      <span class="proto-badge">演示控制条 · 非正式界面</span>
+    </div>
+    <div class="proto-groups">
+      <div class="proto-group" id="stateGroup">
+        <button class="proto-btn active" data-state="normal">正常态（黄金样例）</button>
+        <button class="proto-btn" data-state="empty">无数据 / 空态</button>
+        <button class="proto-btn" data-state="error">报错 / 无权态</button>
+      </div>
+      <div class="proto-group" id="roleGroup">
+        <button class="proto-btn active" data-role="owner">主人视角</button>
+        <button class="proto-btn" data-role="family">家人（伴侣）视角</button>
+      </div>
+      <div class="proto-group" id="deviceGroup">
+        <button class="proto-btn active" data-device="desktop">桌面 / 网页</button>
+        <button class="proto-btn" data-device="mobile">390px 手机</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="stage" id="stage">
+    <div class="app-frame" id="appMount"></div>
+  </div>
+
+  <div class="modal-mask" id="modalMask"><div class="modal-card" id="modalCard"></div></div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (function () {
+      const LOGO_SRC = 'data:image/png;base64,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';
+
+      // 极简线性 SVG 图标（复刻参考图单色细线风格，替代系统彩色 emoji）
+      const ICO = {
+        bell: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+        group: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+        moon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+        sun: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>',
+        mic: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>',
+        arrowUp: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>',
+        spark: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.8 5.4L19 10l-5.2 1.6L12 17l-1.8-5.4L5 10l5.2-1.6L12 3z"/></svg>',
+        more: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>'
+      };
+
+      // 彩色机甲灵偶 SVG（呼应官方 Logo 的斜双胶囊眼与柔和渐变有机造型）
+      function botAvatar(color, size) {
+        const s = size || 34;
+        const palettes = {
+          teal:   ['#38BDF8', '#0D9488'],
+          blue:   ['#60A5FA', '#2563EB'],
+          slate:  ['#71717A', '#3F3F46'],
+          purple: ['#A78BFA', '#7C3AED'],
+          amber:  ['#FBBF24', '#EA580C'],
+          mint:   ['#34D399', '#059669']
+        };
+        const [c1, c2] = palettes[color] || palettes.blue;
+        const gid = 'g_' + color + '_' + Math.random().toString(36).slice(2, 7);
+        return `
+          <svg width="${s}" height="${s}" viewBox="0 0 40 40" style="flex-shrink:0;display:block;">
+            <defs>
+              <linearGradient id="${gid}" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="${c1}"/>
+                <stop offset="100%" stop-color="${c2}"/>
+              </linearGradient>
+            </defs>
+            <path d="M20 3 C30 3 36 8 36 18 C36 29 31 36 20 36 C9 36 4 29 4 19 C4 9 10 3 20 3 Z" fill="url(#${gid})"/>
+            <rect x="13.2" y="15.5" width="4.5" height="9.2" rx="2.25" fill="#F8FAFC" transform="rotate(-22 15.4 20.1)"/>
+            <rect x="21.8" y="14.5" width="4.5" height="8.2" rx="2.25" fill="#F8FAFC" transform="rotate(-22 24 18.6)"/>
+          </svg>`;
+      }
+
+      // 群聊 3 灵偶叠放头像（复刻参考图「发布协作群」）
+      function groupAvatar(cA, cB, cC, size) {
+        const s = size || 34;
+        return `
+          <div style="position:relative;width:${s}px;height:${s}px;flex-shrink:0;">
+            <div style="position:absolute;top:0;left:${Math.round(s*0.24)}px;">${botAvatar(cA, Math.round(s*0.56))}</div>
+            <div style="position:absolute;bottom:0;left:0;">${botAvatar(cB, Math.round(s*0.56))}</div>
+            <div style="position:absolute;bottom:0;right:0;">${botAvatar(cC, Math.round(s*0.56))}</div>
+          </div>`;
+      }
+
+      const WORKFLOW_SKILLS = [
+        { id: 'auto', name: '自动按工作流分流（默认）', desc: '由助手按需求性质自动判断走修护轻量流或新功能六阶段，全程受门禁保护。' },
+        { id: 'wf-init', name: 'wf-init · 老项目体检建档', desc: '接手已有仓库时摸清技术栈与验证命令，生成项目基线。' },
+        { id: 'wf-fix', name: 'wf-fix · 修 Bug / 局部微调', desc: '排查报错或局部修改（不加新功能），先定根因方案再最小改动。' },
+        { id: 'wf-clarify', name: 'wf-clarify · 阶段 1 需求澄清', desc: '梳理想法或已有文档，查出矛盾与缺口并拍板生成需求说明。' },
+        { id: 'wf-design', name: 'wf-design · 阶段 2 方案与原型', desc: '做技术选型、可交互原型与前后分层方案设计。' },
+        { id: 'wf-plan', name: 'wf-plan · 阶段 3 垂直切片规划', desc: '拆分为可逐片验收的垂直小任务与进度账本。' },
+        { id: 'wf-execute', name: 'wf-execute · 阶段 4 开发与验证', desc: '按切片实现、跑真实验证与自审修复，断点可续跑。' },
+        { id: 'wf-review', name: 'wf-review · 阶段 5 双轴独立审查', desc: '严格只读检查需求符合度与工程底线，不改代码。' },
+        { id: 'wf-ship', name: 'wf-ship · 阶段 6 交付与交接', desc: '核验脱敏与审查门禁，生成使用指南或发布回滚清单。' },
+        { id: 'none', name: '不使用工作流（自由对话）', desc: '关闭附加工作流规范，直接按普通自由指令发给外部代码助手。' }
+      ];
+
+      const AGENTS = [
+        { id: 'claude', name: 'Claude Code' },
+        { id: 'codex', name: 'Codex' },
+        { id: 'cursor', name: 'Cursor' },
+        { id: 'workbuddy', name: 'WorkBuddy' },
+        { id: 'agy', name: 'agy' },
+        { id: 'dsh', name: 'dsh' }
+      ];
+
+      const state = {
+        protoState: 'normal', // normal | empty | error
+        role: 'owner',        // owner | family
+        device: 'desktop',    // desktop | mobile
+        theme: 'light',       // light | dark
+        mobileView: 'list',   // list | detail (仅 390px 手机模式生效)
+        view: 'chat',         // chat | settings
+        activeId: 'family-group',
+        popoverOpen: false,
+        wfMenuOpen: false,
+        pcOnline: true,
+        memberRemoved: false,
+
+        // Chat data
+        familyMode: 'A', // A | B | C
+        advisorMode: 'B',
+        advisorRound: 2,
+        advisorMax: 5,
+        advisorRunning: true,
+        draft: '',
+        familyMessages: [
+          {
+            isUser: true, sender: '伴侣', time: '今天 14:20',
+            mention: { color: 'teal', name: '家庭生活助理' },
+            text: '帮我们推荐周末带妈妈聚餐的菜系'
+          },
+          {
+            isUser: false, sender: '家庭生活助理', color: 'teal',
+            text: '考虑到妈妈对海鲜过敏，推荐淮扬菜（清炖狮子头、大煮干丝）或菌菇土鸡汤，清淡滋补且全程避开海鲜。',
+            memory: { id: 'm-shared-1', text: '已记住（家庭共享）：妈妈对海鲜过敏' }
+          },
+          {
+            isUser: true, sender: '主人', isNewAfter: true,
+            mention: { color: 'teal', name: '家庭生活助理' },
+            text: '伴侣最近准备买什么礼物？'
+          },
+          {
+            isUser: false, sender: '家庭生活助理', color: 'teal',
+            text: '我没有记录到相关信息（家庭群对话层严格隔离每位成员的个人私密记忆，绝不跨人透露）。'
+          }
+        ],
+        advisorMessages: [
+          { isUser: true, sender: '主人', text: '帮我规划十一 5 天家庭自驾游方案与预算' },
+          { isUser: false, sender: '大总管（主控 · 第 1/5 轮）', color: 'blue', text: '已拆解任务：请 @攻略规划师 设计 5 天轻松自驾路线（避开海鲜），再由 @预算顾问 核算油费、住宿与餐饮总预算。' },
+          { isUser: false, sender: '攻略规划师（第 2/5 轮）', color: 'purple', text: '推荐皖南川藏线 + 徽州休闲 5 日游：每日车程 ≤ 3 小时，餐食以徽菜土鸡与笋干烧肉为主。' }
+        ],
+
+        // Code data
+        selectedSkill: 'auto',
+        selectedAgent: 'claude',
+        approvalStatus: 'pending', // pending | approved | rejected | aborted
+        codeCleanMessages: [
+          { isUser: true, sender: '主人', skill: '自动按工作流分流（默认）', text: '帮我排查登录按钮点击无反应的报错' },
+          { isUser: false, sender: 'Codex · clean-repo', color: 'mint', text: '已按修护轻量流（wf-fix）自查代码并定位根因：表单校验状态未重置。当前未向 clean-repo 写入任何 .agents/ 或 AGENTS.md 文件。' }
+        ],
+
+        // Memories
+        memories: [
+          { id: 'm-priv-partner', tier: 'private', owner: '伴侣', text: '打算下周偷偷给主人买一块手表作为惊喜' },
+          { id: 'm-priv-owner', tier: 'private', owner: '主人', text: '习惯晚间深度编程，文档偏好先看大白话结论' },
+          { id: 'm-shared-1', tier: 'shared', owner: '全家共享', text: '妈妈对海鲜过敏' },
+          { id: 'm-shared-2', tier: 'shared', owner: '全家共享', text: '备用钥匙在玄关鞋柜第二层棕色盒子里' },
+          { id: 'm-bot-1', tier: 'bot', owner: '个人技术助手（仅主人）', text: '审查代码优先核查 ARM64 兼容性与隐私隔离' }
+        ]
+      };
+
+      const mount = document.getElementById('appMount');
+      const stage = document.getElementById('stage');
+      const modalMask = document.getElementById('modalMask');
+      const modalCard = document.getElementById('modalCard');
+      const toastEl = document.getElementById('toast');
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(showToast._t);
+        showToast._t = setTimeout(() => toastEl.classList.remove('show'), 2500);
+      }
+      function openModal(html) {
+        modalCard.innerHTML = html;
+        modalMask.classList.add('open');
+      }
+      function closeModal() { modalMask.classList.remove('open'); }
+      modalMask.addEventListener('click', (e) => { if (e.target === modalMask) closeModal(); });
+
+      function esc(s) {
+        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }
+
+      function isCodeItem(id) {
+        return id === 'code-approve' || id === 'code-parallel' || id === 'code-clean';
+      }
+
+      function renderSidebar() {
+        const isOwner = state.role === 'owner';
+        const online = state.protoState === 'error' ? false : state.pcOnline;
+
+        return `
+          <aside class="sidebar">
+            <div class="side-top">
+              <div class="brand-mini">
+                <img src="${LOGO_SRC}" alt="NBot" class="brand-logo-img" />
+                <span>NBot</span>
+              </div>
+              <div class="icon-row">
+                <button class="circle-btn ${isOwner && state.approvalStatus === 'pending' ? 'circle-btn-has-dot' : ''}" data-action="focus-pending" title="待处理事项">${ICO.bell}</button>
+                <button class="circle-btn" data-action="new-group-modal" title="新建群聊">${ICO.group}</button>
+                <button class="circle-btn" data-action="toggle-theme" title="切换深浅色">${state.theme === 'light' ? ICO.moon : ICO.sun}</button>
+              </div>
+            </div>
+
+            <div class="side-scroll">
+              ${isOwner ? `
+              <div>
+                <div class="group-label"><span>待处理 · Code 审批</span><span>${online ? '主机在线' : '主机离线'}</span></div>
+                <div class="conv-list">
+                  <button class="conv-row ${state.view === 'chat' && state.activeId === 'code-approve' ? 'active' : ''}" data-conv="code-approve">
+                    ${botAvatar('slate', 34)}
+                    <div class="conv-body">
+                      <div class="conv-top"><span class="conv-name">demo-repo 审批</span><span class="conv-time">10分钟前</span></div>
+                      <div class="conv-sub ${state.approvalStatus === 'pending' ? 'attention' : ''}">
+                        <span>${state.approvalStatus === 'pending' ? '等你处理：README.md' : state.approvalStatus === 'approved' ? '已批准并同步三端' : state.approvalStatus === 'rejected' ? '已拒绝 · 文件零改动' : '已中止'}</span>
+                        ${state.approvalStatus === 'pending' ? '<span class="status-dot dot-orange"></span>' : ''}
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div class="group-label"><span>进行中 · 协作与多会话</span></div>
+                <div class="conv-list">
+                  <button class="conv-row ${state.view === 'chat' && state.activeId === 'advisor-group' ? 'active' : ''}" data-conv="advisor-group">
+                    ${groupAvatar('blue', 'purple', 'amber', 34)}
+                    <div class="conv-body">
+                      <div class="conv-top"><span class="conv-name">专属参谋群</span><span class="conv-time">14:22</span></div>
+                      <div class="conv-sub"><span>模式 ${state.advisorMode} · ${state.advisorRunning ? '第 ' + state.advisorRound + '/' + state.advisorMax + ' 轮' : '已停手'}</span>${state.advisorRunning ? '<span class="status-dot dot-blue"></span>' : ''}</div>
+                    </div>
+                  </button>
+                  <button class="conv-row ${state.view === 'chat' && state.activeId === 'code-parallel' ? 'active' : ''}" data-conv="code-parallel">
+                    ${botAvatar('blue', 34)}
+                    <div class="conv-body">
+                      <div class="conv-top"><span class="conv-name">demo-repo · 并行分析</span><span class="conv-time">14:18</span></div>
+                      <div class="conv-sub"><span>Codex + Cursor 同目录运行</span><span class="status-dot dot-green"></span></div>
+                    </div>
+                  </button>
+                  <button class="conv-row ${state.view === 'chat' && state.activeId === 'code-clean' ? 'active' : ''}" data-conv="code-clean">
+                    ${botAvatar('mint', 34)}
+                    <div class="conv-body">
+                      <div class="conv-top"><span class="conv-name">clean-repo · 工作流</span><span class="conv-time">13:50</span></div>
+                      <div class="conv-sub"><span>内置 8 技能 · 零污染</span></div>
+                    </div>
+                  </button>
+                </div>
+              </div>` : ''}
+
+              <div>
+                <div class="group-label"><span>家庭群与助手</span><span>${isOwner ? '全部' : '仅对家人开放'}</span></div>
+                <div class="conv-list">
+                  <button class="conv-row ${state.view === 'chat' && state.activeId === 'family-group' ? 'active' : ''}" data-conv="family-group">
+                    ${groupAvatar('teal', 'blue', 'amber', 34)}
+                    <div class="conv-body">
+                      <div class="conv-top"><span class="conv-name">周末聚餐 · 家庭群</span><span class="conv-time">14:20</span></div>
+                      <div class="conv-sub"><span>模式 ${state.familyMode} · 伴侣 + 主人</span></div>
+                    </div>
+                  </button>
+                  <button class="conv-row ${state.view === 'chat' && state.activeId === 'life-bot' ? 'active' : ''}" data-conv="life-bot">
+                    ${botAvatar('teal', 34)}
+                    <div class="conv-body">
+                      <div class="conv-top"><span class="conv-name">家庭生活助理</span><span class="conv-time">12:05</span></div>
+                      <div class="conv-sub"><span>共享记忆 · 语音先看再发</span></div>
+                    </div>
+                  </button>
+                  ${isOwner ? `
+                  <button class="conv-row ${state.view === 'chat' && state.activeId === 'owner-tech' ? 'active' : ''}" data-conv="owner-tech">
+                    ${botAvatar('purple', 34)}
+                    <div class="conv-body">
+                      <div class="conv-top"><span class="conv-name">个人技术助手</span><span class="conv-time">昨天</span></div>
+                      <div class="conv-sub"><span>仅主人可见（家人彻底隐藏）</span></div>
+                    </div>
+                  </button>` : ''}
+                </div>
+              </div>
+
+              ${!isOwner && state.protoState === 'error' ? `
+              <div>
+                <div class="group-label"><span>越权与下线演示</span></div>
+                <div class="conv-list">
+                  <button class="conv-row ${state.view === 'chat' && state.activeId === 'code-approve' ? 'active' : ''}" data-conv="code-approve">
+                    ${botAvatar('slate', 34)}
+                    <div class="conv-body">
+                      <div class="conv-top"><span class="conv-name">尝试直访 Code 路径</span></div>
+                      <div class="conv-sub attention"><span>验证越权拦截</span></div>
+                    </div>
+                  </button>
+                </div>
+              </div>` : ''}
+            </div>
+
+            <div class="side-footer">
+              <div class="user-avatar ${isOwner ? '' : 'family'}" data-action="open-settings" title="个人与设置">${isOwner ? '主' : '伴'}</div>
+              <button class="footer-pill" data-action="open-settings">
+                ${isOwner ? `<span class="status-dot ${online ? 'dot-green' : 'dot-red'}"></span><span>记忆与中枢设置</span>` : '<span>我的记忆与设置</span>'}
+              </button>
+            </div>
+          </aside>`;
+      }
+
+      function renderSettings() {
+        const isOwner = state.role === 'owner';
+        const online = state.protoState === 'error' ? false : state.pcOnline;
+
+        if (state.protoState === 'empty') {
+          return `
+            <div class="settings-view">
+              <div class="settings-head">
+                <div class="settings-head-left">
+                  <button class="circle-btn" data-action="back-to-chat">‹</button>
+                  <h2 class="settings-title">${isOwner ? '记忆与中枢设置' : '我的记忆与设置'}</h2>
+                </div>
+              </div>
+              <div class="empty-state">
+                <img src="${LOGO_SRC}" alt="NBot" style="width:54px;height:54px;border-radius:14px;" />
+                <strong>暂无长期记忆记录</strong>
+                <div class="row-sub" style="max-width:320px;">聊天中提到的家人忌口或长期偏好会自动静默沉淀，你也可以随时手动新增。</div>
+                <button class="btn btn-ink" data-action="add-mem-demo">手动新增一条家庭记忆</button>
+              </div>
+            </div>`;
+        }
+
+        const visibleMems = state.memories.filter((m) => {
+          if (isOwner) return true;
+          return m.tier === 'shared' || (m.tier === 'private' && m.owner === '伴侣');
+        });
+
+        return `
+          <div class="settings-view">
+            <div class="settings-head">
+              <div class="settings-head-left">
+                <button class="circle-btn" data-action="back-to-chat">‹</button>
+                <h2 class="settings-title">${isOwner ? '三层记忆与中枢设置' : '我的与家庭记忆'}</h2>
+              </div>
+              <button class="btn btn-outline" data-action="toggle-theme">${state.theme === 'light' ? '🌙 深色模式' : '☀️ 浅色模式'}</button>
+            </div>
+
+            ${state.protoState === 'error' && isOwner ? `
+            <div class="soft-banner red">
+              <span>⚠️ <strong>异地加密备份失败</strong>（上传至 R2 超时，本地 PostgreSQL 数据完整；此告警对家人隐藏）。</span>
+              <button class="btn btn-outline" data-action="retry-backup">立即重试</button>
+            </div>` : ''}
+
+            <div class="sec-caption">三层长期记忆（${isOwner ? '主人可全局纠偏，AI 对话层绝对隐私隔离' : '个人私密绝不在家庭群泄露'}）</div>
+            <div class="group-card">
+              ${visibleMems.map((m) => `
+                <div class="group-row">
+                  <div>
+                    <div class="row-title">${esc(m.text)}</div>
+                    <div class="row-sub">${m.tier === 'private' ? '🔒 个人私密 · ' + m.owner : m.tier === 'shared' ? '🏠 家庭共享' : '🤖 助手专属 · ' + m.owner}</div>
+                  </div>
+                  <button class="text-link danger" data-action="del-mem" data-mem-id="${m.id}">删除</button>
+                </div>
+              `).join('')}
+              <div class="group-row">
+                <button class="text-link" data-action="add-mem-demo">+ 新增一条记忆</button>
+                <span class="assumption-tag">实时生效</span>
+              </div>
+            </div>
+
+            ${isOwner ? `
+            <div class="sec-caption">主力电脑与 6 大外部代码助手（Tauri 桌面端反向长连）</div>
+            <div class="group-card">
+              <div class="group-row">
+                <div>
+                  <div class="row-title"><span class="status-dot ${online ? 'dot-green' : 'dot-red'}" style="display:inline-block;margin-right:6px;"></span>Windows-Main（主力开发电脑）</div>
+                  <div class="row-sub">已授权目录：demo-repo、clean-repo · 未授权目录严禁读写</div>
+                </div>
+                <button class="btn btn-outline" data-action="toggle-pc">${online ? '模拟离线' : '恢复在线'}</button>
+              </div>
+              <div class="group-row" style="flex-wrap:wrap;gap:6px;">
+                ${AGENTS.map((a) => {
+                  const down = state.protoState === 'error' && a.id === 'workbuddy';
+                  return `<span class="suggest-chip ${state.selectedAgent === a.id ? 'active' : ''}" data-agent="${a.id}"><span class="status-dot ${down ? 'dot-red' : 'dot-green'}"></span>${a.name}${down ? '·未登录' : ''}</span>`;
+                }).join('')}
+              </div>
+            </div>
+
+            <div class="sec-caption">分层模型与免费语音配置（密钥脱敏，严禁明文回显）</div>
+            <div class="group-card">
+              <div class="group-row">
+                <div><div class="row-title">日常对话主力模型</div><div class="row-sub">Chat 单聊与多助手群聊默认路由</div></div>
+                <div class="route-val">主力模型 · 已配置</div>
+              </div>
+              <div class="group-row">
+                <div><div class="row-title">后台记忆提炼</div><div class="row-sub">对话后静默提炼三层长期记忆</div></div>
+                <div class="route-val">免费/低价轻量模型</div>
+              </div>
+              <div class="group-row">
+                <div><div class="row-title">手机语音转文字</div><div class="row-sub">硅基流动免费模型 · 先填入输入框确认再发</div></div>
+                <div class="route-val">SenseVoiceSmall（免费）</div>
+              </div>
+            </div>
+
+            <div class="sec-caption">家庭成员、内置工作流与异地加密备份</div>
+            <div class="group-card">
+              <div class="group-row">
+                <div><div class="row-title">伴侣（普通成员 · 安卓 App 在线）</div><div class="row-sub">仅见开放助手与个人/家庭记忆，移除即刻失效</div></div>
+                <button class="btn btn-soft-red" data-action="remove-member-modal">移除</button>
+              </div>
+              <div class="group-row">
+                <div><div class="row-title">内置 coding_flow 8 技能副本</div><div class="row-sub">源目录 ../AICodingWorkFlow/coding_flow · 零污染目标仓库</div></div>
+                <button class="btn btn-outline" data-action="refresh-wf">一键刷新</button>
+              </div>
+              <div class="group-row">
+                <div><div class="row-title">PostgreSQL 每日加密备份（AES-256）</div><div class="row-sub">最近成功：今天 03:00 · 18.4 MB</div></div>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-ink" data-action="retry-backup">立即备份</button>
+                  <button class="btn btn-outline" data-action="gen-invite">邀请码</button>
+                </div>
+              </div>
+            </div>` : ''}
+          </div>`;
+      }
+
+      function renderMainConversation() {
+        const isOwner = state.role === 'owner';
+        const online = state.protoState === 'error' ? false : state.pcOnline;
+
+        // 空态
+        if (state.protoState === 'empty') {
+          return `
+            <div class="main-area">
+              <div class="chat-header">
+                ${state.device === 'mobile' ? '<button class="circle-btn" data-action="mobile-back">‹</button>' : '<div style="width:32px"></div>'}
+                <div class="header-center"><span class="float-pill"><img src="${LOGO_SRC}" style="width:20px;height:20px;border-radius:6px;" />NBot 家庭中枢</span></div>
+                <div style="width:32px"></div>
+              </div>
+              <div class="empty-state">
+                <img src="${LOGO_SRC}" alt="NBot" style="width:62px;height:62px;border-radius:16px;" />
+                <h3 style="margin:4px 0 0;">${isOwner ? '还没有对话或开发会话' : '欢迎通过邀请码加入 NBot'}</h3>
+                <p style="margin:0;color:var(--muted);font-size:12.5px;max-width:340px;">
+                  ${isOwner ? '点击下方开始首条 Chat 对话，或在桌面端授权本地目录后开启 Code 开发任务。' : '当前还没有历史聊天记录，按住下方麦克风或打字即可随时和「家庭生活助理」聊天。'}
+                </p>
+                <button class="btn btn-ink" data-action="exit-empty">进入黄金样例演示</button>
+                <span class="assumption-tag">空态规则：绝不伪造假历史或假数据</span>
+              </div>
+            </div>`;
+        }
+
+        // 家人被移除下线态
+        if (state.protoState === 'error' && !isOwner && state.memberRemoved) {
+          return `
+            <div class="main-area">
+              <div class="empty-state">
+                <div style="font-size:36px;">⛔</div>
+                <h3 style="margin:0;">登录已失效</h3>
+                <p style="margin:0;color:var(--muted);font-size:12.5px;max-width:320px;">你已被管理员移除或停用，当前设备已立即下线，无法继续收发消息。</p>
+                <button class="btn btn-outline" data-action="restore-member">恢复演示状态</button>
+              </div>
+            </div>`;
+        }
+
+        // 家人越权访问 Code 模式拦截态
+        if (!isOwner && isCodeItem(state.activeId)) {
+          return `
+            <div class="main-area">
+              <div class="chat-header">
+                ${state.device === 'mobile' ? '<button class="circle-btn" data-action="mobile-back">‹</button>' : '<div style="width:32px"></div>'}
+                <div class="header-center"><span class="float-pill">🔒 访问拦截</span></div>
+                <div style="width:32px"></div>
+              </div>
+              <div class="empty-state">
+                <div style="font-size:34px;">🔒</div>
+                <h3 style="margin:0;">无访问权限</h3>
+                <p style="margin:0;color:var(--muted);font-size:12.5px;max-width:340px;">Code 工作台、本地项目目录与外部代码助手仅对主人开放，直接输入地址访问也会被服务端拦截且不返回任何敏感数据。</p>
+                <button class="btn btn-ink" data-action="go-family">返回家庭群</button>
+              </div>
+            </div>`;
+        }
+
+        const codeMode = isCodeItem(state.activeId);
+        const isFamily = state.activeId === 'family-group';
+        const isAdvisor = state.activeId === 'advisor-group';
+        const skillObj = WORKFLOW_SKILLS.find((x) => x.id === state.selectedSkill) || WORKFLOW_SKILLS[0];
+        const agentObj = AGENTS.find((x) => x.id === state.selectedAgent) || AGENTS[0];
+
+        // 顶部标题胶囊与悬浮进度胶囊
+        let titleAvatar = groupAvatar('teal', 'blue', 'amber', 22);
+        let titleName = '周末聚餐 · 家庭群';
+        let subPillHtml = `<span class="float-pill float-pill-sub" data-action="toggle-popover">模式 ${state.familyMode} · ${state.familyMode === 'A' ? '纯点名' : state.familyMode === 'B' ? '主控接力' : '圆桌讨论'} ▾</span>`;
+
+        if (isAdvisor) {
+          titleAvatar = groupAvatar('blue', 'purple', 'amber', 22);
+          titleName = '专属参谋群';
+          subPillHtml = `<span class="float-pill float-pill-sub" data-action="toggle-popover"><span class="spin-ring"></span>${state.advisorRunning ? '协作中 · 第 ' + state.advisorRound + '/' + state.advisorMax + ' 轮' : '本轮已停手'} ▾</span>`;
+        } else if (state.activeId === 'life-bot') {
+          titleAvatar = botAvatar('teal', 22); titleName = '家庭生活助理'; subPillHtml = '';
+        } else if (state.activeId === 'owner-tech') {
+          titleAvatar = botAvatar('purple', 22); titleName = '个人技术助手';
+          subPillHtml = `<span class="float-pill float-pill-sub">仅主人可见</span>`;
+        } else if (state.activeId === 'code-approve') {
+          titleAvatar = botAvatar('slate', 22); titleName = 'demo-repo · Claude Code';
+          subPillHtml = `<span class="float-pill float-pill-sub" data-action="toggle-popover"><span class="spin-ring orange"></span>${state.approvalStatus === 'pending' ? '等待审批 · README.md' : state.approvalStatus === 'approved' ? '已批准写入' : '已拒绝/中止'} ▾</span>`;
+        } else if (state.activeId === 'code-parallel') {
+          titleAvatar = botAvatar('blue', 22); titleName = 'demo-repo · 并行分析';
+          subPillHtml = `<span class="float-pill float-pill-sub" data-action="toggle-popover"><span class="status-dot dot-green"></span>同目录 3 会话并行 ▾</span>`;
+        } else if (state.activeId === 'code-clean') {
+          titleAvatar = botAvatar('mint', 22); titleName = 'clean-repo · 工作流';
+          subPillHtml = `<span class="float-pill float-pill-sub" data-action="toggle-popover">零污染 · 8 技能就绪 ▾</span>`;
+        }
+
+        // 悬浮展开卡片内容（复刻图 12 风格）
+        let popoverHtml = '';
+        if (isFamily || isAdvisor) {
+          const curM = isFamily ? state.familyMode : state.advisorMode;
+          popoverHtml = `
+            <div class="pop-head">
+              <span>${isFamily ? '家庭群协作模式（所有人可切）' : '参谋群协作进度 · 防烧钱硬刹车'}</span>
+              <button class="circle-btn" style="width:26px;height:26px;font-size:12px;" data-action="toggle-popover">✕</button>
+            </div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;">
+              <button class="suggest-chip ${curM === 'A' ? 'active' : ''}" data-set-mode="A">模式 A · 纯点名</button>
+              <button class="suggest-chip ${curM === 'B' ? 'active' : ''}" data-set-mode="B">模式 B · 主控接力</button>
+              <button class="suggest-chip ${curM === 'C' ? 'active' : ''}" data-set-mode="C">模式 C · 圆桌讨论</button>
+            </div>
+            ${isAdvisor ? `
+              <div class="pop-progress"><div class="pop-progress-fill" style="width:${Math.round((state.advisorRound / state.advisorMax) * 100)}%"></div></div>
+              <div class="pop-step"><span>✓</span><div><div>大总管 · 拆解 5 天路线与预算分工</div><div class="pop-step-sub">第 1 轮已完成</div></div></div>
+              <div class="pop-step"><span>◉</span><div><div>预算顾问 · 估算费用（无新观点则静默跳过）</div><div class="pop-step-sub">串行排队中 · 上限 ${state.advisorMax} 轮（主人可调 2~15）</div></div></div>
+              <div style="display:flex;gap:6px;justify-content:flex-end;">
+                <button class="btn btn-outline" data-action="next-round" ${!state.advisorRunning ? 'disabled' : ''}>推进一轮</button>
+                <button class="btn btn-ink" data-action="stop-collab">停止并清空队列</button>
+              </div>` : `
+              <div class="pop-step"><span>🛡️</span><div><div>多人家庭群防误触已开启</div><div class="pop-step-sub">闲聊保持静默；仅 @主控 或点「发起讨论」才启动（最多 6 次发言）</div></div></div>
+              <div style="display:flex;gap:6px;justify-content:flex-end;">
+                <button class="btn btn-outline" data-action="test-chitchat">模拟闲聊</button>
+                <button class="btn btn-ink" data-action="start-roundtable">发起讨论</button>
+              </div>`}
+          `;
+        } else if (codeMode) {
+          popoverHtml = `
+            <div class="pop-head">
+              <span>Code 任务与 6 大外部助手状态</span>
+              <button class="circle-btn" style="width:26px;height:26px;font-size:12px;" data-action="toggle-popover">✕</button>
+            </div>
+            <div class="pop-step"><span>${online ? '🟢' : '🔴'}</span><div><div>主力电脑：${online ? '在线（Windows-Main）' : '离线（已拦截新任务发送）'}</div><div class="pop-step-sub">同目录允许并行多会话，写文件必须人工审批</div></div></div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;">
+              ${AGENTS.map((a) => {
+                const down = state.protoState === 'error' && a.id === 'workbuddy';
+                return `<button class="suggest-chip ${state.selectedAgent === a.id ? 'active' : ''}" data-agent="${a.id}"><span class="status-dot ${down ? 'dot-red' : 'dot-green'}"></span>${a.name}${down ? '·未登录' : ''}</button>`;
+              }).join('')}
+            </div>
+            <div class="assumption-tag">假设：未登录的助手标红不可用，不影响其余 5 个助手</div>
+          `;
+        }
+
+        // 消息流渲染
+        let streamHtml = '';
+        if (!codeMode) {
+          const list = isAdvisor ? state.advisorMessages : state.familyMessages;
+          streamHtml = `
+            <div class="time-stamp">今天 14:20</div>
+            ${state.protoState === 'error' ? `
+              <div class="soft-banner red">
+                <span>${isOwner ? '语音转文字接口超时（SiliconFlow 限流），输入框原有文字未丢失。' : '语音转文字暂时不可用，请直接打字发送。'}</span>
+                ${!isOwner ? '<button class="btn btn-soft-red" data-action="sim-remove-me">模拟被移除下线</button>' : ''}
+              </div>` : ''}
+            ${list.map((m) => `
+              ${m.isNewAfter ? '<div class="new-divider">新</div>' : ''}
+              ${m.isUser ? `
+                <div class="msg-user-wrap">
+                  <div class="msg-user-bubble">
+                    ${m.mention ? `<span class="mention-inline">${botAvatar(m.mention.color, 15)}@${esc(m.mention.name)}</span>` : ''}
+                    ${esc(m.text)}
+                  </div>
+                </div>` : `
+                <div class="msg-bot-wrap">
+                  <div class="msg-bot-sender">${esc(m.sender)}</div>
+                  <div class="msg-bot-row">
+                    ${botAvatar(m.color || 'teal', 24)}
+                    <div class="msg-bot-bubble">${esc(m.text)}</div>
+                  </div>
+                  ${m.memory ? `
+                    <div class="memory-pill">
+                      <span>${ICO.spark}</span>
+                      <span>${esc(m.memory.text)}</span>
+                      <button class="text-link" data-action="edit-mem">修改</button>
+                      <button class="text-link danger" data-action="del-mem" data-mem-id="${m.memory.id}">删除</button>
+                    </div>` : ''}
+                </div>`}
+            `).join('')}
+          `;
+        } else if (state.activeId === 'code-clean') {
+          streamHtml = `
+            <div class="soft-banner neutral">
+              <span>✨ 内置 <span class="inline-code">coding_flow</span> 已生效（<strong>零污染</strong>：未向 clean-repo 写入任何工作流文件）。</span>
+              <button class="btn btn-outline" data-action="inject-project">接入当前项目</button>
+            </div>
+            ${!online ? '<div class="soft-banner red"><span>🔴 主力电脑离线，请先开机连接（已禁用发送，不会偷偷排队；可浏览历史）。</span></div>' : ''}
+            ${state.codeCleanMessages.map((m) => m.isUser ? `
+              <div class="msg-user-wrap">
+                ${m.skill ? `<span class="skill-micro">工作流：${esc(m.skill)}</span>` : ''}
+                <div class="msg-user-bubble">${esc(m.text)}</div>
+              </div>` : `
+              <div class="msg-bot-wrap">
+                <div class="msg-bot-sender">${esc(m.sender)}</div>
+                <div class="msg-bot-row">${botAvatar('mint', 24)}<div class="msg-bot-bubble">${esc(m.text)}</div></div>
+              </div>`).join('')}
+          `;
+        } else {
+          // code-approve 或 code-parallel
+          streamHtml = `
+            ${!online ? '<div class="soft-banner red"><span>🔴 <strong>主力电脑离线，请先开机连接</strong>（已禁用新任务发送，不会后台排队误执行；可离线查阅历史改动）。</span></div>' : ''}
+            <div class="soft-banner orange">
+              <span>⚠️ 当前目录 <strong>demo-repo</strong> 已有 <strong>3 个活跃会话</strong>并行，并发修改可能互相覆盖，请通过审批把控写入顺序。</span>
+            </div>
+            <div class="msg-user-wrap">
+              <span class="skill-micro">工作流：自动按工作流分流 · 助手：Claude Code</span>
+              <div class="msg-user-bubble">在 README.md 末尾新增一行 NBot 验收测试通过</div>
+            </div>
+            <div class="card-clean">
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;">
+                <div>
+                  <strong style="font-size:13.5px;">等待人工审批 · 写入本地文件</strong>
+                  <div class="row-sub">demo-repo/README.md · 已等待 10 分钟（永久等待，绝不超时自动批准）</div>
+                </div>
+                <span class="assumption-tag">已配备用通知时同步推摘要</span>
+              </div>
+              <div class="diff-box">
+                <div class="diff-head"><span>README.md</span><span>+1 / -0</span></div>
+                <div class="diff-line">  11  ## 快速开始</div>
+                <div class="diff-line">  12  三端会话与任务状态实时互通。</div>
+                <div class="diff-line diff-add">+ 13  NBot 验收测试通过</div>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                <button class="btn btn-ink" data-action="approve-diff" ${!online || state.approvalStatus !== 'pending' ? 'disabled' : ''}>批准写入</button>
+                <button class="btn btn-outline" data-action="reject-diff" ${!online || state.approvalStatus !== 'pending' ? 'disabled' : ''}>拒绝（零改动）</button>
+                <button class="btn btn-soft-red" data-action="abort-diff" ${!online || state.approvalStatus !== 'pending' ? 'disabled' : ''}>中止任务</button>
+                <span class="row-sub" style="margin-left:auto;">
+                  ${state.approvalStatus === 'pending' ? '本地文件当前零改动' : state.approvalStatus === 'approved' ? '✅ 已批准并写入本地' : state.approvalStatus === 'rejected' ? '🛡️ 已拒绝 · 零改动' : '🛑 任务已中止'}
+                </span>
+              </div>
+            </div>
+          `;
+        }
+
+        // 底部输入区快捷胶囊
+        let quickChips = '';
+        if (isFamily) {
+          quickChips = `
+            <button class="suggest-chip" data-action="voice-fill">${ICO.mic} 模拟语音转文字</button>
+            <button class="suggest-chip" data-action="test-chitchat">${ICO.spark} 模拟家人闲聊</button>
+            <button class="suggest-chip" data-action="start-roundtable">${ICO.spark} 发起圆桌讨论</button>
+            <span class="assumption-tag">假设：群聊默认模式 A，模式 B/C 默认 5/6 轮</span>
+          `;
+        } else if (isAdvisor) {
+          quickChips = `
+            <button class="suggest-chip" data-action="fill-interrupt">${ICO.spark} 发新消息打断重开</button>
+            <button class="suggest-chip" data-action="stop-collab">${ICO.spark} 立即停止清空队列</button>
+          `;
+        } else if (codeMode) {
+          quickChips = `
+            <button class="suggest-chip" data-action="toggle-popover">${ICO.spark} 切换助手：${esc(agentObj.name)}（6 助手齐备）</button>
+            <button class="suggest-chip" data-action="voice-fill" ${!online ? 'disabled' : ''}>${ICO.mic} 语音转字</button>
+            <span class="assumption-tag">假设：录音 &lt;1 秒提示未听清</span>
+          `;
+        }
+
+        return `
+          <div class="main-area">
+            <header class="chat-header">
+              ${state.device === 'mobile' ? '<button class="circle-btn" data-action="mobile-back">‹</button>' : '<div style="width:32px"></div>'}
+              <div class="header-center">
+                <span class="float-pill" data-action="toggle-popover">${titleAvatar}<span>${esc(titleName)}</span></span>
+                ${subPillHtml}
+              </div>
+              <button class="circle-btn" data-action="open-settings" title="设置与记忆">${ICO.more}</button>
+            </header>
+
+            <div class="task-popover ${state.popoverOpen ? 'open' : ''}">${popoverHtml}</div>
+
+            <div class="stream">${streamHtml}</div>
+
+            <div class="composer-area">
+              ${quickChips ? `<div class="chip-row">${quickChips}</div>` : ''}
+
+              ${codeMode ? `
+              <div class="wf-popover ${state.wfMenuOpen ? 'open' : ''}">
+                ${WORKFLOW_SKILLS.map((s) => `
+                  <button class="wf-item ${s.id === state.selectedSkill ? 'selected' : ''}" data-pick-skill="${s.id}">
+                    <div class="wf-item-name"><span>${esc(s.name)}</span>${s.id === state.selectedSkill ? '<span>✓</span>' : ''}</div>
+                    <div class="wf-item-desc">${esc(s.desc)}</div>
+                  </button>
+                `).join('')}
+              </div>` : ''}
+
+              <div class="pill-input-bar">
+                ${codeMode
+                  ? `<button class="pill-skill-trigger" data-action="toggle-wf" title="点击展开 10 项内置工作流及简短说明">${ICO.spark} ${esc(skillObj.name.split(' · ')[0])} ▾</button>`
+                  : `<button class="pill-plus" data-action="new-group-modal" title="新建群聊">+</button>`}
+                <input id="msgInput" value="${esc(state.draft)}" ${codeMode && !online ? 'disabled' : ''} placeholder="${codeMode ? (online ? '直接输入开发指令，免手敲 /wf-xxx...' : '主力电脑离线，请先开机连接') : '给 ' + esc(titleName) + ' 发消息'}" />
+                <button class="pill-mic" data-action="voice-fill" ${codeMode && !online ? 'disabled' : ''} title="按住说话（免费转文字，先看再发）">${ICO.mic}</button>
+                <button class="pill-send" data-action="send-msg" ${codeMode && !online ? 'disabled' : ''} title="发送">${ICO.arrowUp}</button>
+              </div>
+            </div>
+          </div>`;
+      }
+
+      function render() {
+        document.body.setAttribute('data-theme', state.theme);
+        stage.classList.toggle('mobile-frame', state.device === 'mobile');
+
+        // 家人切回时确保不留在仅主人会话（除非报错态演示越权）
+        if (state.role === 'family' && state.protoState !== 'error' && (isCodeItem(state.activeId) || state.activeId === 'advisor-group' || state.activeId === 'owner-tech')) {
+          state.activeId = 'family-group';
+        }
+
+        const rightPane = state.view === 'settings' ? renderSettings() : renderMainConversation();
+        if (state.device === 'mobile') {
+          mount.innerHTML = `<div class="shell">${state.mobileView === 'list' && state.view !== 'settings' ? renderSidebar() : rightPane}</div>`;
+        } else {
+          mount.innerHTML = `<div class="shell">${renderSidebar()}${rightPane}</div>`;
+        }
+      }
+
+      // 顶部演示控制条事件
+      document.getElementById('stateGroup').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-state]');
+        if (!b) return;
+        state.protoState = b.dataset.state;
+        document.querySelectorAll('#stateGroup .proto-btn').forEach((x) => {
+          x.className = 'proto-btn';
+          if (x === b) x.classList.add(state.protoState === 'error' ? 'active-err' : state.protoState === 'empty' ? 'active-empty' : 'active');
+        });
+        state.pcOnline = state.protoState !== 'error';
+        if (state.protoState !== 'error') state.memberRemoved = false;
+        state.popoverOpen = false;
+        render();
+      });
+
+      document.getElementById('roleGroup').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-role]');
+        if (!b) return;
+        state.role = b.dataset.role;
+        document.querySelectorAll('#roleGroup .proto-btn').forEach((x) => x.classList.toggle('active', x === b));
+        state.popoverOpen = false;
+        render();
+      });
+
+      document.getElementById('deviceGroup').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-device]');
+        if (!b) return;
+        state.device = b.dataset.device;
+        state.mobileView = 'list';
+        document.querySelectorAll('#deviceGroup .proto-btn').forEach((x) => x.classList.toggle('active', x === b));
+        render();
+      });
+
+      // 应用内委托交互
+      mount.addEventListener('click', (e) => {
+        const conv = e.target.closest('[data-conv]');
+        if (conv) {
+          state.activeId = conv.dataset.conv;
+          state.view = 'chat';
+          state.mobileView = 'detail';
+          state.popoverOpen = false;
+          state.wfMenuOpen = false;
+          render(); return;
+        }
+        const modeBtn = e.target.closest('[data-set-mode]');
+        if (modeBtn) {
+          const m = modeBtn.dataset.setMode;
+          if (state.activeId === 'family-group') state.familyMode = m;
+          else state.advisorMode = m;
+          showToast('已切换群聊协作模式为：模式 ' + m);
+          render(); return;
+        }
+        const agBtn = e.target.closest('[data-agent]');
+        if (agBtn) {
+          if (state.protoState === 'error' && agBtn.dataset.agent === 'workbuddy') {
+            showToast('WorkBuddy 未登录不可用，其余 5 个助手可正常切换');
+            return;
+          }
+          state.selectedAgent = agBtn.dataset.agent;
+          showToast('已切换外部代码助手：' + agBtn.textContent.trim());
+          render(); return;
+        }
+        const skBtn = e.target.closest('[data-pick-skill]');
+        if (skBtn) {
+          state.selectedSkill = skBtn.dataset.pickSkill;
+          state.wfMenuOpen = false;
+          const sk = WORKFLOW_SKILLS.find((x) => x.id === state.selectedSkill);
+          showToast('已切换工作流：' + sk.name + '（下一条消息生效）');
+          render(); return;
+        }
+
+        const actEl = e.target.closest('[data-action]');
+        if (!actEl) return;
+        const act = actEl.dataset.action;
+
+        if (act === 'toggle-theme') {
+          state.theme = state.theme === 'light' ? 'dark' : 'light';
+          render();
+        } else if (act === 'toggle-popover') {
+          state.popoverOpen = !state.popoverOpen;
+          state.wfMenuOpen = false;
+          render();
+        } else if (act === 'toggle-wf') {
+          state.wfMenuOpen = !state.wfMenuOpen;
+          state.popoverOpen = false;
+          render();
+        } else if (act === 'open-settings') {
+          state.view = 'settings';
+          state.popoverOpen = false;
+          render();
+        } else if (act === 'back-to-chat') {
+          state.view = 'chat';
+          render();
+        } else if (act === 'mobile-back') {
+          state.mobileView = 'list';
+          state.popoverOpen = false;
+          render();
+        } else if (act === 'focus-pending') {
+          if (state.role === 'owner') {
+            state.activeId = 'code-approve'; state.view = 'chat'; state.mobileView = 'detail';
+            render();
+          } else {
+            showToast('当前无待处理通知');
+          }
+        } else if (act === 'toggle-pc') {
+          state.pcOnline = !state.pcOnline;
+          showToast(state.pcOnline ? '主力电脑已恢复在线' : '已模拟主力电脑离线');
+          render();
+        } else if (act === 'voice-fill') {
+          if (state.protoState === 'error') {
+            showToast('语音转文字暂时不可用，请直接打字发送（不丢失已输入文字）');
+          } else {
+            state.draft = isCodeItem(state.activeId)
+              ? '审查当前未提交改动'
+              : '@家庭生活助理 帮我订周末中午 12 点 4 人包间';
+            showToast('免费语音已转文字并填入输入框，请核对后再点发送');
+            render();
+          }
+        } else if (act === 'fill-interrupt') {
+          state.draft = '改去云南，预算压到 8000';
+          render();
+        } else if (act === 'send-msg') {
+          const inp = document.getElementById('msgInput');
+          const txt = (inp ? inp.value : '').trim();
+          if (!txt) { showToast('空消息禁止发送'); return; }
+          state.draft = '';
+          if (isCodeItem(state.activeId)) {
+            const sk = WORKFLOW_SKILLS.find((x) => x.id === state.selectedSkill);
+            const ag = AGENTS.find((x) => x.id === state.selectedAgent);
+            state.activeId = 'code-clean';
+            state.codeCleanMessages.push({ isUser: true, sender: '主人', skill: sk.name, text: txt });
+            state.codeCleanMessages.push({ isUser: false, sender: ag.name + ' · clean-repo', color: 'mint', text: '已按「' + sk.name + '」规范执行（未往 clean-repo 写入任何工作流文件）。' });
+          } else if (state.activeId === 'advisor-group') {
+            state.advisorMessages.push({ isUser: true, sender: '主人', text: txt });
+            state.advisorRound = 1; state.advisorRunning = true;
+            state.advisorMessages.push({ isUser: false, sender: '大总管（主控 · 已打断重开）', color: 'blue', text: '已清空旧队列！按新指令「' + txt + '」重新安排 @攻略规划师 与 @预算顾问 接力。' });
+          } else {
+            state.familyMessages.push({ isUser: true, sender: state.role === 'owner' ? '主人' : '伴侣', text: txt });
+          }
+          render();
+        } else if (act === 'next-round') {
+          if (state.advisorRound < state.advisorMax) {
+            state.advisorRound += 1;
+            if (state.advisorRound >= state.advisorMax) {
+              state.advisorRunning = false;
+              state.advisorMessages.push({ isUser: false, sender: '大总管（达 5 轮上限收口）', color: 'blue', text: '已达本轮协作上限，以上为完整行程与预算汇总；如需继续请回复确认。' });
+            } else {
+              state.advisorMessages.push({ isUser: false, sender: '预算顾问（第 ' + state.advisorRound + '/5 轮）', color: 'amber', text: '5 天自驾总预算约 6,850 元（油费过路 1,200 + 民宿 3,200 + 餐饮 2,450），稳控在预算内。' });
+            }
+            render();
+          }
+        } else if (act === 'stop-collab') {
+          state.advisorRunning = false; state.popoverOpen = false;
+          state.advisorMessages.push({ isUser: false, sender: '系统提示', color: 'slate', text: '已立即终止当前生成并清空全部未发言排队队列。' });
+          showToast('已停止协作并清空队列');
+          render();
+        } else if (act === 'test-chitchat') {
+          state.familyMessages.push({ isUser: true, sender: '伴侣', text: '晚上谁去买菜？顺便带点水果' });
+          state.popoverOpen = false;
+          showToast('多人家庭群闲聊：所有 AI 助手保持完全沉默');
+          render();
+        } else if (act === 'start-roundtable') {
+          state.familyMode = 'C'; state.popoverOpen = false;
+          state.familyMessages.push({ isUser: true, sender: '伴侣', text: '【发起讨论】家里客厅要不要换投影仪？' });
+          state.familyMessages.push({ isUser: false, sender: '家庭生活助理（圆桌第 1/6 次）', color: 'teal', text: '晚上观影多且遮光好推荐激光投影；若白天常开着看新闻，电视亮度更有优势。' });
+          render();
+        } else if (act === 'approve-diff') {
+          state.approvalStatus = 'approved';
+          showToast('已批准！本地 README.md 已写入并三端同步');
+          render();
+        } else if (act === 'reject-diff') {
+          state.approvalStatus = 'rejected';
+          showToast('已拒绝！本地文件零改动，已反馈给助手');
+          render();
+        } else if (act === 'abort-diff') {
+          state.approvalStatus = 'aborted';
+          showToast('已中止整个任务，本地文件零改动');
+          render();
+        } else if (act === 'inject-project') {
+          openModal(`
+            <h3>将工作流接入 clean-repo？</h3>
+            <div class="row-sub" style="font-size:12.5px;">确认后将安全复制内置 <span class="inline-code">coding_flow</span> 到目标目录供团队共享；若目录已存在同名规则文件将跳过绝不覆盖。</div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button class="btn btn-outline" id="mNo">取消</button>
+              <button class="btn btn-ink" id="mYes">确认接入</button>
+            </div>`);
+          document.getElementById('mNo').onclick = closeModal;
+          document.getElementById('mYes').onclick = () => { closeModal(); showToast('已安全接入 clean-repo（已有规则自动跳过）'); };
+        } else if (act === 'new-group-modal') {
+          openModal(`
+            <h3>新建群聊</h3>
+            <input class="modal-input" placeholder="群组名称，例如：十一出行规划群" value="周末出游群" />
+            <div class="sec-caption" style="padding:0;">选择助手（家庭群严禁拉入「仅主人可见」助手）</div>
+            <div class="group-card">
+              <div class="group-row"><div><div class="row-title">家庭生活助理</div><div class="row-sub">对家人开放 · 菜谱与生活管家</div></div><span>✓</span></div>
+              ${state.role === 'owner' ? '<div class="group-row"><div><div class="row-title">个人技术助手</div><div class="row-sub">仅主人可见 · 仅可加入单人工作群</div></div><span class="row-sub">限单人群</span></div>' : ''}
+            </div>
+            <div class="row-sub">新建群默认「模式 A：纯点名」，进群后可随时切换模式 B/C。</div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button class="btn btn-outline" id="gCancel">取消</button>
+              <button class="btn btn-ink" id="gCreate">创建</button>
+            </div>`);
+          document.getElementById('gCancel').onclick = closeModal;
+          document.getElementById('gCreate').onclick = () => { closeModal(); showToast('已新建群聊（默认模式 A：纯点名）'); };
+        } else if (act === 'remove-member-modal') {
+          openModal(`
+            <h3>移除家庭成员：伴侣</h3>
+            <div class="row-sub" style="font-size:12.5px;">确认后原手机与网页端将<strong>立即失效下线</strong>，请选择历史数据处理方式：</div>
+            <button class="btn btn-outline" id="rKeep">移除并保留历史记录归档</button>
+            <button class="btn btn-soft-red" id="rPurge">移除并永久清空聊天与个人私密记忆</button>
+            <button class="btn btn-outline" id="rNo">取消</button>`);
+          document.getElementById('rNo').onclick = closeModal;
+          document.getElementById('rKeep').onclick = () => { closeModal(); state.memberRemoved = true; showToast('已移除并保留归档，原设备立即下线'); };
+          document.getElementById('rPurge').onclick = () => { closeModal(); state.memberRemoved = true; showToast('已移除并清空私密记录，原设备立即下线'); };
+        } else if (act === 'gen-invite') {
+          openModal(`
+            <h3>家庭邀请码已生成</h3>
+            <div class="row-sub" style="font-size:12.5px;">家人用安卓 App 或网页端扫码/输入邀请码，填好称呼即可加入（24 小时有效）：</div>
+            <div style="padding:14px;border-radius:14px;background:var(--subtle-bg);text-align:center;font-family:monospace;font-size:20px;font-weight:800;letter-spacing:3px;">NBOT-7K9P-2026</div>
+            <button class="btn btn-ink" id="iOk">完成</button>`);
+          document.getElementById('iOk').onclick = closeModal;
+        } else if (act === 'del-mem') {
+          const id = actEl.dataset.memId;
+          state.memories = state.memories.filter((x) => x.id !== id);
+          state.familyMessages.forEach((m) => { if (m.memory && m.memory.id === id) m.memory = null; });
+          showToast('已删除记忆并实时生效');
+          render();
+        } else if (act === 'edit-mem') {
+          showToast('可原地编辑内容或切换所属层级（原型演示）');
+        } else if (act === 'add-mem-demo') {
+          state.protoState = 'normal';
+          state.memories.push({ id: 'm-' + Date.now(), tier: 'shared', owner: '全家共享', text: '爸爸喜欢喝淡绿茶，不加糖' });
+          showToast('已新增家庭共享记忆');
+          render();
+        } else if (act === 'refresh-wf') {
+          showToast('已从 ../AICodingWorkFlow/coding_flow 刷新 8 技能与描述');
+        } else if (act === 'retry-backup') {
+          showToast('已启动 PostgreSQL 全量加密备份（AES-256-GCM）');
+        } else if (act === 'exit-empty') {
+          state.protoState = 'normal';
+          document.querySelectorAll('#stateGroup .proto-btn').forEach((x) => x.className = 'proto-btn' + (x.dataset.state === 'normal' ? ' active' : ''));
+          render();
+        } else if (act === 'go-family') {
+          state.activeId = 'family-group'; render();
+        } else if (act === 'sim-remove-me') {
+          state.memberRemoved = true; render();
+        } else if (act === 'restore-member') {
+          state.memberRemoved = false; render();
+        }
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

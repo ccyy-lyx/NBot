@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NBot 视觉风格对比板（阶段 2 选型参考）</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: #e2e8f0; color: #0f172a; line-height: 1.5;
+    }
+    .top-bar {
+      position: sticky; top: 0; z-index: 100;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 20px; background: #0f172a; color: #f8fafc;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.25);
+    }
+    .top-bar-title { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+    .badge-proto {
+      font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      background: #f59e0b; color: #1e293b; font-weight: 700;
+    }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .ctrl-group { display: flex; gap: 4px; background: #1e293b; padding: 3px; border-radius: 8px; }
+    .ctrl-btn {
+      border: none; background: transparent; color: #cbd5e1;
+      padding: 6px 12px; border-radius: 6px; font-size: 13px; cursor: pointer; font-weight: 500;
+      transition: background 0.15s, color 0.15s;
+    }
+    .ctrl-btn:hover { color: #fff; background: #334155; }
+    .ctrl-btn.active { background: #2563eb; color: #fff; }
+    .guide-banner {
+      max-width: 1460px; margin: 16px auto 0; padding: 12px 18px;
+      background: #fff; border-radius: 10px; border-left: 4px solid #2563eb;
+      font-size: 13px; color: #334155; box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+    }
+    .guide-banner strong { color: #0f172a; }
+    .grid-wrap {
+      max-width: 1460px; margin: 16px auto 36px; padding: 0 16px;
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px;
+    }
+    .grid-wrap.single-mode {
+      grid-template-columns: 1fr; max-width: 980px;
+    }
+    .grid-wrap.mobile-mode {
+      grid-template-columns: repeat(3, 390px); justify-content: center;
+    }
+    @media (max-width: 1200px) {
+      .grid-wrap { grid-template-columns: 1fr; }
+      .grid-wrap.mobile-mode { grid-template-columns: 390px; }
+    }
+
+    /* Style Card Outer Shell */
+    .style-column {
+      display: flex; flex-direction: column; border-radius: 16px; overflow: hidden;
+      box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12); background: #fff;
+      border: 2px solid transparent; transition: transform 0.15s, border-color 0.15s;
+    }
+    .style-column.selected-hint { border-color: #2563eb; }
+    .style-meta {
+      padding: 14px 16px; background: #ffffff; border-bottom: 1px solid #e2e8f0;
+    }
+    .style-meta-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .style-name { font-size: 16px; font-weight: 800; color: #0f172a; margin: 0; }
+    .rec-pill {
+      font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      background: #dbeafe; color: #1d4ed8; font-weight: 700;
+    }
+    .style-desc { font-size: 12.5px; color: #475569; margin: 6px 0 10px; }
+    .swatches { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .swatch {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: #334155;
+      background: #f8fafc; border: 1px solid #e2e8f0; padding: 2px 7px; border-radius: 999px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .swatch-dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid rgba(0,0,0,0.15); }
+
+    /* Shared Sample Canvas */
+    .sample-canvas {
+      flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+      background: var(--bg); color: var(--text);
+    }
+    .app-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 10px 12px; border-radius: var(--radius);
+      background: var(--surface); border: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 14px; }
+    .brand-logo {
+      width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center;
+      background: var(--primary); color: var(--primary-text); font-size: 13px; font-weight: 800;
+    }
+    .mode-pills { display: flex; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; }
+    .mode-pill {
+      font-size: 11.5px; padding: 3px 9px; border-radius: 6px; font-weight: 600; color: var(--muted);
+    }
+    .mode-pill.on { background: var(--primary); color: var(--primary-text); }
+    .status-dot {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600;
+      color: var(--success-text); background: var(--success-bg); padding: 3px 8px; border-radius: 999px;
+    }
+    .status-dot::before {
+      content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--success);
+    }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 12px;
+    }
+    .card-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-bottom: 8px; font-size: 12.5px; font-weight: 700;
+    }
+    .chip {
+      font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
+      background: var(--chip-bg); color: var(--chip-text);
+    }
+    .chip-accent { background: var(--accent-bg); color: var(--accent-text); }
+
+    /* Chat Bubble Sample */
+    .msg-row { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+    .bubble-user {
+      align-self: flex-end; max-width: 88%; padding: 8px 11px;
+      border-radius: var(--radius) var(--radius) 4px var(--radius);
+      background: var(--primary); color: var(--primary-text);
+    }
+    .bubble-bot {
+      align-self: flex-start; max-width: 94%; padding: 9px 11px;
+      border-radius: var(--radius) var(--radius) var(--radius) 4px;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+    }
+    .bot-tag { font-size: 11px; font-weight: 700; color: var(--primary); margin-bottom: 3px; }
+    .memory-toast {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11.5px; padding: 6px 10px; border-radius: 8px;
+      background: var(--memory-bg); color: var(--memory-text); border: 1px dashed var(--memory-border);
+    }
+    .memory-actions { display: flex; gap: 8px; flex-shrink: 0; font-weight: 700; cursor: pointer; }
+
+    /* Code Approval + Diff Sample */
+    .code-meta-row {
+      display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; font-size: 11.5px; color: var(--muted);
+    }
+    .diff-box {
+      border-radius: 8px; overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px; background: var(--code-bg); color: var(--code-text);
+      border: 1px solid var(--code-border); margin-bottom: 10px;
+    }
+    .diff-title {
+      padding: 5px 10px; background: var(--code-head); font-size: 11px;
+      display: flex; justify-content: space-between; color: var(--code-muted);
+    }
+    .diff-line { padding: 3px 10px; white-space: pre-wrap; word-break: break-all; }
+    .diff-add { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; }
+    .diff-ctx { color: var(--code-muted); }
+
+    /* Buttons */
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn {
+      border: 1px solid transparent; padding: 7px 12px; border-radius: var(--btn-radius);
+      font-size: 12.5px; font-weight: 700; cursor: pointer;
+    }
+    .btn-primary { background: var(--primary); color: var(--primary-text); }
+    .btn-success { background: var(--success); color: #fff; }
+    .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
+    .btn-danger-outline {
+      background: transparent; color: var(--danger-text); border-color: var(--danger-border);
+    }
+    .voice-pill {
+      margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
+      padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: var(--accent-bg); color: var(--accent-text); border: 1px solid var(--accent-border);
+    }
+
+    /* Error Alert Sample */
+    .alert-err {
+      padding: 9px 11px; border-radius: 8px; font-size: 12px;
+      background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border);
+      display: flex; align-items: flex-start; gap: 8px;
+    }
+    .alert-err strong { flex-shrink: 0; white-space: nowrap; }
+
+    .pick-footer {
+      padding: 10px 16px; background: #f8fafc; border-top: 1px solid #e2e8f0;
+      display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #475569;
+    }
+    .pick-btn {
+      padding: 6px 12px; border-radius: 7px; border: 1px solid #cbd5e1;
+      background: #fff; color: #0f172a; font-weight: 700; font-size: 12px; cursor: pointer;
+    }
+    .pick-btn.picked { background: #2563eb; border-color: #2563eb; color: #fff; }
+
+    /* ================= THEME 1: 暖瓷日间 · 双区雅致 ================= */
+    .theme-warm {
+      --bg: #F6F4EF;
+      --surface: #FFFFFF;
+      --surface-2: #FAF9F6;
+      --border: #E6E1D6;
+      --text: #1F2937;
+      --muted: #6B7280;
+      --primary: #2563EB;
+      --primary-text: #FFFFFF;
+      --accent-bg: #FFF3E8;
+      --accent-text: #C2410C;
+      --accent-border: #FDBA74;
+      --chip-bg: #EFF6FF;
+      --chip-text: #1D4ED8;
+      --success: #059669;
+      --success-bg: #ECFDF5;
+      --success-text: #047857;
+      --memory-bg: #FFFBEB;
+      --memory-text: #92400E;
+      --memory-border: #FCD34D;
+      --code-bg: #111827;
+      --code-head: #1F2937;
+      --code-text: #F3F4F6;
+      --code-muted: #9CA3AF;
+      --code-border: #374151;
+      --danger-bg: #FEF2F2;
+      --danger-text: #B91C1C;
+      --danger-border: #FECACA;
+      --radius: 12px;
+      --btn-radius: 9px;
+    }
+
+    /* ================= THEME 2: 静谧深墨 · 极客工坊 ================= */
+    .theme-obsidian {
+      --bg: #0B0F17;
+      --surface: #131A26;
+      --surface-2: #1A2333;
+      --border: #263246;
+      --text: #E5ECF6;
+      --muted: #94A3B8;
+      --primary: #3B82F6;
+      --primary-text: #FFFFFF;
+      --accent-bg: rgba(249, 115, 22, 0.16);
+      --accent-text: #FDBA74;
+      --accent-border: rgba(249, 115, 22, 0.45);
+      --chip-bg: rgba(59, 130, 246, 0.18);
+      --chip-text: #93C5FD;
+      --success: #10B981;
+      --success-bg: rgba(16, 185, 129, 0.16);
+      --success-text: #6EE7B7;
+      --memory-bg: rgba(245, 158, 11, 0.12);
+      --memory-text: #FCD34D;
+      --memory-border: rgba(245, 158, 11, 0.4);
+      --code-bg: #070A10;
+      --code-head: #111827;
+      --code-text: #E2E8F0;
+      --code-muted: #64748B;
+      --code-border: #1E293B;
+      --danger-bg: rgba(239, 68, 68, 0.14);
+      --danger-text: #FCA5A5;
+      --danger-border: rgba(239, 68, 68, 0.4);
+      --radius: 10px;
+      --btn-radius: 8px;
+    }
+
+    /* ================= THEME 3: 清透薄荷 · 现代轻卡片 ================= */
+    .theme-mint {
+      --bg: #F1F7F6;
+      --surface: #FFFFFF;
+      --surface-2: #F7FBFA;
+      --border: #D6E7E4;
+      --text: #0F2926;
+      --muted: #52716D;
+      --primary: #0D9488;
+      --primary-text: #FFFFFF;
+      --accent-bg: #ECFEFF;
+      --accent-text: #0E7490;
+      --accent-border: #67E8F9;
+      --chip-bg: #CCFBF1;
+      --chip-text: #0F766E;
+      --success: #16A34A;
+      --success-bg: #F0FDF4;
+      --success-text: #15803D;
+      --memory-bg: #F0F9FF;
+      --memory-text: #0369A1;
+      --memory-border: #7DD3FC;
+      --code-bg: #132226;
+      --code-head: #1B3036;
+      --code-text: #E6F4F1;
+      --code-muted: #86A8A2;
+      --code-border: #28464D;
+      --danger-bg: #FFF1F2;
+      --danger-text: #BE123C;
+      --danger-border: #FECDD3;
+      --radius: 16px;
+      --btn-radius: 999px;
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="top-bar-title">
+      <span>NBot 视觉风格对比板</span>
+      <span class="badge-proto">可丢弃选型参考件 · 零外链离线可用</span>
+    </div>
+    <div class="controls">
+      <div class="ctrl-group" id="viewModeGroup">
+        <button class="ctrl-btn active" data-view="compare">三套并排对比</button>
+        <button class="ctrl-btn" data-view="mobile">模拟 390px 手机画框</button>
+        <button class="ctrl-btn" data-view="s1">单看风格 1</button>
+        <button class="ctrl-btn" data-view="s2">单看风格 2</button>
+        <button class="ctrl-btn" data-view="s3">单看风格 3</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="guide-banner">
+    <strong>怎么看这份对比板？</strong> 下面 3 套风格展示的是同一组 NBot 真实业务样本（顶部模式与电脑在线状态 + 家庭群 Chat 与记忆轻提示 + Code 远程审批与逐行 Diff + 故障兜底提示）。请选出你最顺眼的一套（也可补充微调意见，如“选风格 1，但 Code 模式支持一键切暗色”），随后我会按你选定的风格生成<strong>可点击交互的三态原型</strong>。
+  </div>
+
+  <main class="grid-wrap" id="gridWrap">
+    <!-- 风格 1 -->
+    <section class="style-column selected-hint" data-style="s1">
+      <div class="style-meta">
+        <div class="style-meta-top">
+          <h2 class="style-name">风格 1：暖瓷日间 · 双区雅致</h2>
+          <span class="rec-pill">推荐</span>
+        </div>
+        <p class="style-desc"><strong>适合场景</strong>：兼顾伴侣/父母日常阅读亲和力与主人高频审批代码。<strong>视觉重心</strong>：Chat 区用温润暖米白护眼，Code 代码区自动用深石板块拉开专业质感。</p>
+        <div class="swatches">
+          <span class="swatch"><i class="swatch-dot" style="background:#F6F4EF"></i>#F6F4EF 暖瓷底</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#2563EB"></i>#2563EB 靛蓝主色</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#C2410C"></i>#C2410C 暖橙语音</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#111827"></i>#111827 代码深底</span>
+        </div>
+      </div>
+      <div class="sample-canvas theme-warm" data-clone-target></div>
+      <div class="pick-footer">
+        <span>推荐默认 · 家庭友好度 ★★★★★ / 编程清晰度 ★★★★☆</span>
+        <button class="pick-btn picked" data-pick="风格 1：暖瓷日间 · 双区雅致">当前聚焦</button>
+      </div>
+    </section>
+
+    <!-- 风格 2 -->
+    <section class="style-column" data-style="s2">
+      <div class="style-meta">
+        <div class="style-meta-top">
+          <h2 class="style-name">风格 2：静谧深墨 · 极客工坊</h2>
+        </div>
+        <p class="style-desc"><strong>适合场景</strong>：类似 T3 Code / Cursor 的专业开发工具质感，夜间或长时间看代码不刺眼。<strong>视觉重心</strong>：深蓝墨底配合高对比高亮色，突出状态徽章与改动对比。</p>
+        <div class="swatches">
+          <span class="swatch"><i class="swatch-dot" style="background:#0B0F17"></i>#0B0F17 深墨底</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#131A26"></i>#131A26 卡片底</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#3B82F6"></i>#3B82F6 电光蓝</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#10B981"></i>#10B981 批准绿</span>
+        </div>
+      </div>
+      <div class="sample-canvas theme-obsidian" data-clone-target></div>
+      <div class="pick-footer">
+        <span>极客感强 · 编程清晰度 ★★★★★ / 长辈适配建议配浅色</span>
+        <button class="pick-btn" data-pick="风格 2：静谧深墨 · 极客工坊">标记倾向</button>
+      </div>
+    </section>
+
+    <!-- 风格 3 -->
+    <section class="style-column" data-style="s3">
+      <div class="style-meta">
+        <div class="style-meta-top">
+          <h2 class="style-name">风格 3：清透薄荷 · 现代轻卡片</h2>
+        </div>
+        <p class="style-desc"><strong>适合场景</strong>：偏好轻盈、清爽、零压迫感的现代效率应用与家庭助手。<strong>视觉重心</strong>：薄荷青主色 + 大圆角胶囊按钮 + 舒展留白，手机端单手点按轻松。</p>
+        <div class="swatches">
+          <span class="swatch"><i class="swatch-dot" style="background:#F1F7F6"></i>#F1F7F6 轻雾底</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#0D9488"></i>#0D9488 薄荷青</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#0E7490"></i>#0E7490 湖蓝点缀</span>
+          <span class="swatch"><i class="swatch-dot" style="background:#132226"></i>#132226 深青代码</span>
+        </div>
+      </div>
+      <div class="sample-canvas theme-mint" data-clone-target></div>
+      <div class="pick-footer">
+        <span>轻盈治愈 · 手机亲和度 ★★★★★ / 辨识度 ★★★★☆</span>
+        <button class="pick-btn" data-pick="风格 3：清透薄荷 · 现代轻卡片">标记倾向</button>
+      </div>
+    </section>
+  </main>
+
+  <template id="sampleTemplate">
+    <!-- 顶部栏样本 -->
+    <div class="app-header">
+      <div class="brand">
+        <span class="brand-logo">N</span>
+        <span>NBot</span>
+      </div>
+      <div class="mode-pills">
+        <span class="mode-pill">Chat 管家</span>
+        <span class="mode-pill on">Code 工作台</span>
+      </div>
+      <span class="status-dot">主力电脑在线</span>
+    </div>
+
+    <!-- 样本 1：Chat 家庭群 + 记忆轻提示 -->
+    <div class="card">
+      <div class="card-head">
+        <span>周末聚餐 · 家庭群</span>
+        <span class="chip">模式 A · 纯点名</span>
+      </div>
+      <div class="msg-row">
+        <div class="bubble-user">伴侣（语音转文字确认后）：@家庭生活助理 帮我们推荐周末带妈妈聚餐的菜系</div>
+        <div class="bubble-bot">
+          <div class="bot-tag">家庭生活助理</div>
+          考虑到<strong>妈妈对海鲜过敏</strong>，推荐淮扬菜（清炖狮子头、大煮干丝）或菌菇土鸡汤，清淡养生且全程避开海鲜。
+        </div>
+        <div class="memory-toast">
+          <span>已参考（家庭共享记忆）：妈妈对海鲜过敏</span>
+          <span class="memory-actions"><span>修改</span><span>删除</span></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 样本 2：Code 远程审批卡片 + Diff -->
+    <div class="card">
+      <div class="card-head">
+        <span>等待人工审批 · 写入文件</span>
+        <span class="chip chip-accent">永久等待 · 绝不自动批准</span>
+      </div>
+      <div class="code-meta-row">
+        <span>目录：demo-repo</span>
+        <span>· 助手：Claude Code</span>
+        <span>· 技能：自动按工作流分流</span>
+      </div>
+      <div class="diff-box">
+        <div class="diff-title">
+          <span>README.md</span>
+          <span>+1 / -0</span>
+        </div>
+        <div class="diff-line diff-ctx">  12  ## 本地运行说明</div>
+        <div class="diff-line diff-add">+ 13  NBot 验收测试通过</div>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-success" type="button">批准写入</button>
+        <button class="btn btn-secondary" type="button">拒绝</button>
+        <button class="btn btn-danger-outline" type="button">中止任务</button>
+        <span class="voice-pill">按住说话 · 免费转字</span>
+      </div>
+    </div>
+
+    <!-- 样本 3：报错兜底提示 -->
+    <div class="alert-err">
+      <strong>兜底提示：</strong>
+      <span>主力电脑离线，请先开机连接（当前仍可离线查看历史改动；语音故障时对家人仅提示“语音转文字暂时不可用，请直接打字发送”）。</span>
+    </div>
+  </template>
+
+  <script>
+    (function () {
+      const tpl = document.getElementById('sampleTemplate');
+      document.querySelectorAll('[data-clone-target]').forEach((el) => {
+        el.appendChild(tpl.content.cloneNode(true));
+      });
+
+      const grid = document.getElementById('gridWrap');
+      const cols = Array.from(document.querySelectorAll('.style-column'));
+      const viewBtns = Array.from(document.querySelectorAll('#viewModeGroup .ctrl-btn'));
+
+      const setView = (mode) => {
+        viewBtns.forEach((b) => b.classList.toggle('active', b.dataset.view === mode));
+        grid.classList.remove('single-mode', 'mobile-mode');
+        cols.forEach((c) => c.classList.remove('hidden'));
+
+        if (mode === 'mobile') {
+          grid.classList.add('mobile-mode');
+        } else if (mode === 's1' || mode === 's2' || mode === 's3') {
+          grid.classList.add('single-mode');
+          cols.forEach((c) => {
+            if (c.dataset.style !== mode) c.classList.add('hidden');
+          });
+        }
+      };
+
+      viewBtns.forEach((btn) => {
+        btn.addEventListener('click', () => setView(btn.dataset.view));
+      });
+
+      // 窄屏内联预览时默认切到风格 1 单看（可一键切换风格 2 / 3 或三套并排），宽屏桌面浏览器默认三套并排对比
+      if (window.innerWidth <= 960) {
+        setView('s1');
+      }
+
+      const pickBtns = Array.from(document.querySelectorAll('.pick-btn'));
+      pickBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          cols.forEach((c) => c.classList.remove('selected-hint'));
+          pickBtns.forEach((b) => { b.classList.remove('picked'); b.textContent = '标记倾向'; });
+          btn.classList.add('picked');
+          btn.textContent = '当前聚焦';
+          btn.closest('.style-column').classList.add('selected-hint');
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
