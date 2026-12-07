@@ -1,0 +1,251 @@
+/**
+ * M5 Code 远程工作台、6 大外部代码助手、内置工作流与永久审批共享契约（packages/shared）
+ * 职责：统一云端 Hub、本地 Worker 与三端前端的 Code 接口、WS 协议及审批状态类型（全部仅主人可见）。
+ */
+import { z } from 'zod';
+import { UuidSchema } from './common.js';
+import {
+  WorkflowSkillIdSchema,
+  type WorkflowSkillId,
+  type WorkflowSkillMeta,
+} from './codingFlowCatalog.js';
+
+/** 首版完整接入的 6 大外部代码助手枚举 */
+export const CODE_AGENT_IDS = [
+  'codex',
+  'claude',
+  'cursor',
+  'workbuddy',
+  'agy',
+  'dsh',
+] as const;
+
+export const CodeAgentIdSchema = z.enum(CODE_AGENT_IDS);
+export type CodeAgentId = z.infer<typeof CodeAgentIdSchema>;
+
+export const CODE_AGENT_DISPLAY_NAMES: Record<CodeAgentId, string> = {
+  codex: 'Codex',
+  claude: 'Claude Code',
+  cursor: 'Cursor',
+  workbuddy: 'WorkBuddy',
+  agy: 'agy',
+  dsh: 'dsh',
+};
+
+/** 单个外部代码助手在本机的探测状态 */
+export interface CodeAgentStatusDto {
+  id: CodeAgentId;
+  name: string;
+  ready: boolean;
+  version?: string;
+  reason?: string;
+  transport: 'acp' | 'cli';
+}
+
+/** 已授权本地项目目录展示结构 */
+export interface AuthorizedProjectDto {
+  id: string;
+  workerNodeId: string;
+  name: string;
+  absPath: string;
+  activeSessionCount: number;
+  createdAt: string;
+}
+
+/** 主力开发电脑在线状态与 6 助手快照 */
+export interface CodeWorkspaceStatusDto {
+  online: boolean;
+  nodeId: string | null;
+  nodeKey: string;
+  hostname: string;
+  platform: string;
+  lastSeenAt: string | null;
+  agents: Record<CodeAgentId, CodeAgentStatusDto>;
+  projects: AuthorizedProjectDto[];
+  pendingApprovalsCount: number;
+}
+
+/** Code 会话运行状态 */
+export const CodeSessionStatusSchema = z.enum([
+  'idle',
+  'running',
+  'waiting_approval',
+  'interrupted_offline',
+  'aborted',
+  'failed',
+]);
+export type CodeSessionStatus = z.infer<typeof CodeSessionStatusSchema>;
+
+/** 敏感操作类型 */
+export const CodeApprovalActionTypeSchema = z.enum([
+  'file_write',
+  'file_delete',
+  'terminal_exec',
+]);
+export type CodeApprovalActionType = z.infer<typeof CodeApprovalActionTypeSchema>;
+
+/** 敏感操作审批状态（永久保持 pending 直至人工操作或电脑断线，绝无超时自动批准） */
+export const CodeApprovalStatusSchema = z.enum([
+  'pending',
+  'approved',
+  'rejected',
+  'aborted',
+  'interrupted_offline',
+]);
+export type CodeApprovalStatus = z.infer<typeof CodeApprovalStatusSchema>;
+
+export const ApprovalDecisionSchema = z.enum(['approve', 'reject', 'abort']);
+export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
+
+/** 注册授权本地项目目录入参 */
+export const AuthorizedProjectCreateReqSchema = z.object({
+  name: z.string().trim().min(1, '请填写项目名称').max(80),
+  absPath: z.string().trim().min(1, '请提供有效的本地目录绝对路径').max(1024),
+});
+export type AuthorizedProjectCreateReq = z.infer<
+  typeof AuthorizedProjectCreateReqSchema
+>;
+
+/** 创建 Code 会话入参 */
+export const CodeSessionCreateReqSchema = z.object({
+  projectId: UuidSchema,
+  agentId: CodeAgentIdSchema,
+  title: z.string().trim().min(1, '请填写会话名称').max(120).optional(),
+  workflowSkill: WorkflowSkillIdSchema.default('auto'),
+});
+export type CodeSessionCreateReq = z.infer<typeof CodeSessionCreateReqSchema>;
+
+/** Code 会话发送任务入参 */
+export const CodeSendMessageReqSchema = z.object({
+  content: z.string(),
+  workflowSkill: WorkflowSkillIdSchema.optional(),
+  clientMsgId: z.string().trim().min(1, '缺少幂等消息标识').max(64),
+});
+export type CodeSendMessageReq = z.infer<typeof CodeSendMessageReqSchema>;
+
+/** 审批决议入参 */
+export const ApprovalDecisionReqSchema = z.object({
+  decision: ApprovalDecisionSchema,
+});
+export type ApprovalDecisionReq = z.infer<typeof ApprovalDecisionReqSchema>;
+
+/** 手动刷新内置 coding_flow 入参 */
+export const WorkflowRefreshReqSchema = z.object({
+  sourcePath: z.string().trim().min(1).max(1024).optional(),
+});
+export type WorkflowRefreshReq = z.infer<typeof WorkflowRefreshReqSchema>;
+
+/** 按需将工作流接入目标项目入参（必须显式 confirmed: true） */
+export const InjectWorkflowReqSchema = z.object({
+  confirmed: z.literal(true, {
+    errorMap: () => ({ message: '必须经弹窗二次确认后才能将工作流写入目标项目' }),
+  }),
+});
+export type InjectWorkflowReq = z.infer<typeof InjectWorkflowReqSchema>;
+
+/** 备用外部提醒通道配置入参 */
+export const NotifyChannelTypeSchema = z.enum([
+  'ntfy',
+  'feishu_webhook',
+  'wecom_webhook',
+  'generic_webhook',
+]);
+export type NotifyChannelType = z.infer<typeof NotifyChannelTypeSchema>;
+
+export const NotifyChannelUpsertReqSchema = z.object({
+  id: UuidSchema.optional(),
+  channelType: NotifyChannelTypeSchema,
+  name: z.string().trim().min(1, '请填写提醒通道名称').max(64),
+  endpoint: z
+    .string()
+    .trim()
+    .url('请填写合法的 HTTP/HTTPS 推送地址')
+    .refine(
+      (u) => /^https?:\/\//i.test(u),
+      '备用提醒推送地址仅支持 HTTP 或 HTTPS 协议'
+    )
+    .optional(),
+  secret: z.string().trim().max(256).optional(),
+  enabled: z.boolean().default(true),
+});
+export type NotifyChannelUpsertReq = z.infer<typeof NotifyChannelUpsertReqSchema>;
+
+/** 备用外部提醒通道脱敏展示结构（绝不回显明文 Webhook 与密钥） */
+export interface NotifyChannelDto {
+  id: string;
+  channelType: NotifyChannelType;
+  name: string;
+  endpointMask: string;
+  hasSecret: boolean;
+  enabled: boolean;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+/** Code 会话展示结构 */
+export interface CodeSessionDto {
+  id: string;
+  projectId: string;
+  projectName?: string;
+  projectAbsPath?: string;
+  agentId: CodeAgentId;
+  title: string;
+  activeWorkflowSkill: WorkflowSkillId;
+  status: CodeSessionStatus;
+  externalSessionRef: string | null;
+  pendingApprovalCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Code 对话消息事件项 */
+export interface CodeMessageEventItem {
+  kind: 'thought' | 'text' | 'tool_call' | 'diff' | 'approval' | 'error';
+  title?: string;
+  detail: string;
+  targetPath?: string;
+  timestamp: string;
+}
+
+/** Code 消息展示结构 */
+export interface CodeMessageDto {
+  id: string;
+  codeSessionId: string;
+  senderType: 'owner' | 'agent' | 'system';
+  workflowSkill: WorkflowSkillId | null;
+  content: string;
+  events: CodeMessageEventItem[];
+  clientMsgId: string | null;
+  createdAt: string;
+}
+
+/** Code 敏感操作审批单展示结构 */
+export interface CodeApprovalDto {
+  id: string;
+  codeSessionId: string;
+  sessionTitle?: string;
+  projectName?: string;
+  agentId?: CodeAgentId;
+  workerReqId: string;
+  actionType: CodeApprovalActionType;
+  targetPath: string | null;
+  diffText: string | null;
+  commandText: string | null;
+  status: CodeApprovalStatus;
+  decidedAt: string | null;
+  createdAt: string;
+}
+
+/** 内置工作流快照展示结构 */
+export interface WorkflowBundleDto {
+  sourcePath: string;
+  bundleVersion: string;
+  skills: WorkflowSkillMeta[];
+  refreshedAt: string;
+}
+
+/** 安全接入目标项目回执 */
+export interface InjectWorkflowResp {
+  copiedFiles: string[];
+  skippedExistingFiles: string[];
+}

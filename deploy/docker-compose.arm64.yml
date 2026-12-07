@@ -1,0 +1,76 @@
+# =====================================================================
+# NBot Oracle Cloud ARM64 生产部署编排（PostgreSQL 16 + Hub + Caddy HTTPS）
+# 用法：先在仓库根目录复制 .env.example 为 .env 并填入真实密钥与域名，再从仓库根目录执行：
+#   docker compose --env-file .env -f deploy/docker-compose.arm64.yml up -d --build
+# 安全约束：严禁在本文件写死任何真实密码、API Key 或备份密钥。
+# =====================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nbot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nbot}
+      POSTGRES_USER: ${POSTGRES_USER:-nbot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中配置 POSTGRES_PASSWORD}
+      TZ: Asia/Shanghai
+    volumes:
+      - nbot_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nbot} -d ${POSTGRES_DB:-nbot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  nbot-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    container_name: nbot-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      DATABASE_URL: postgres://${POSTGRES_USER:-nbot}:${POSTGRES_PASSWORD:?请在 .env 中配置 POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nbot}
+      CORS_ORIGIN: ${CORS_ORIGIN:-https://localhost}
+      APP_MASTER_KEY: ${APP_MASTER_KEY:?请在 .env 中配置 APP_MASTER_KEY}
+      JWT_SECRET: ${JWT_SECRET:?请在 .env 中配置 JWT_SECRET}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:?请在 .env 中配置 BACKUP_ENCRYPTION_KEY}
+      WORKER_TOKEN: ${WORKER_TOKEN:?请在 .env 中配置 WORKER_TOKEN}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - nbot_web_dist:/srv/web
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3001/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: nbot-caddy
+    restart: unless-stopped
+    depends_on:
+      nbot-server:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      NBOT_DOMAIN: ${NBOT_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - nbot_web_dist:/srv/web:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  nbot_pgdata:
+  nbot_web_dist:
+  caddy_data:
+  caddy_config:

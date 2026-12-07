@@ -1,0 +1,25 @@
+# =====================================================================
+# NBot Caddy 自动 HTTPS / WSS 反向代理配置（Oracle ARM64）
+# 说明：NBOT_DOMAIN 通过环境变量注入（如 nbot.example.com），Caddy 自动签发并续期 Let's Encrypt 证书。
+# =====================================================================
+
+{$NBOT_DOMAIN:localhost} {
+  encode zstd gzip
+
+  # 后端 HTTP API 反向代理
+  handle /api/* {
+    reverse_proxy nbot-server:3001
+  }
+
+  # 三端同步通道 /ws/client 与主力电脑反向长连 /ws/worker（自动透传 WebSocket Upgrade）
+  handle /ws/* {
+    reverse_proxy nbot-server:3001
+  }
+
+  # 前端静态单页应用（Web 端与家庭成员访问入口）
+  handle {
+    root * /srv/web
+    try_files {path} /index.html
+    file_server
+  }
+}

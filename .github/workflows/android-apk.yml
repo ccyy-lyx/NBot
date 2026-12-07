@@ -1,0 +1,144 @@
+# =====================================================================
+# NBot 安卓签名 APK 云端自动构建流水线（Capacitor 7 + GitHub Actions）
+# 零本机 Android SDK 占用：在 ubuntu-latest 自动构建共享前端 -> cap sync -> assembleRelease
+#   -> zipalign 4 字节对齐 -> apksigner sign（环境变量传密）-> apksigner verify 强制验签 -> 上传产物与 SHA-256。
+# 安全红线：严禁在仓库中提交 .jks/.keystore 或明文口令，全部通过 GitHub Secrets 注入并在任务结束后强制清理临时文件。
+# =====================================================================
+
+name: Build Signed Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "可选：预置 NBot 云端中枢 HTTPS 域名（留空则内嵌静态包，安装后可在登录页动态配置中枢地址）"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: 安装 JDK 21（Android Gradle 必需）
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: 配置 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装工作区依赖并构建三端共用 Web 产物
+        run: |
+          npm ci
+          npm run build --workspace @nbot/shared
+          npm run build --workspace @nbot/web
+
+      - name: 安装 Capacitor 7 安卓壳依赖并同步工程
+        working-directory: apps/mobile
+        env:
+          NBOT_MOBILE_SERVER_URL: ${{ inputs.server_url }}
+        run: |
+          npm install --no-audit --no-fund
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx capacitor-assets generate --android --iconBackgroundColor "#ffffff" --splashBackgroundColor "#ffffff" || true
+          npx cap sync android
+
+      - name: 校验签名 Secrets 并从加密 Base64 解码临时 Keystore
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "::error::缺少必要的 GitHub Secrets（ANDROID_KEYSTORE_B64 / KEYSTORE_PASS / KEY_ALIAS / KEY_PASS），已拒绝输出未签名正式包。"
+            exit 1
+          fi
+          echo "::add-mask::$KEYSTORE_PASS"
+          echo "::add-mask::$KEY_PASS"
+          KEYSTORE_PATH="$RUNNER_TEMP/nbot-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: 编译 Release APK 并执行 zipalign + apksigner 正式签名与强制验签
+        working-directory: apps/mobile/android
+        env:
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease
+
+          BUILD_TOOLS_DIR=$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools"/* | sort -V | tail -n 1)
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            echo "::error::未找到 Android build-tools（zipalign / apksigner）"
+            exit 1
+          fi
+
+          RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            echo "::error::未在 Gradle 输出目录找到 Release APK 产物"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/apk-out"
+          ALIGNED_APK="$RUNNER_TEMP/nbot-aligned.apk"
+          SIGNED_APK="$RUNNER_TEMP/apk-out/NBot-release.apk"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -v -p 4 "$RAW_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASS \
+            --key-pass env:KEY_PASS \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          # 强制验证 APK 签名完整性，任何未签名或签名异常直接阻断发布
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$SIGNED_APK"
+          rm -f "$ALIGNED_APK"
+
+          (cd "$RUNNER_TEMP/apk-out" && sha256sum NBot-release.apk > NBot-release.apk.sha256)
+          cat "$RUNNER_TEMP/apk-out/NBot-release.apk.sha256"
+
+      - name: 强制清理临时签名 Keystore 与中间文件
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/nbot-release.jks" "$RUNNER_TEMP/nbot-aligned.apk"
+
+      - name: 上传已验签 APK 与 SHA-256 校验文件
+        uses: actions/upload-artifact@v4
+        with:
+          name: NBot-Android-Signed-APK
+          path: |
+            ${{ runner.temp }}/apk-out/NBot-release.apk
+            ${{ runner.temp }}/apk-out/NBot-release.apk.sha256
+          retention-days: 30

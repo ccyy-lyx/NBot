@@ -1,0 +1,21 @@
+{
+  "name": "@nbot/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NBot Capacitor 7 安卓壳工程（共用 apps/web/dist，云端 GitHub Actions 自动编译签名 APK）",
+  "scripts": {
+    "build:web": "npm --prefix ../.. run build --workspace @nbot/shared && npm --prefix ../.. run build --workspace @nbot/web",
+    "assets:android": "npx capacitor-assets generate --android --iconBackgroundColor '#ffffff' --splashBackgroundColor '#ffffff'",
+    "sync:android": "npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.1.0",
+    "@capacitor/core": "^7.1.0",
+    "@capacitor/local-notifications": "^7.0.0",
+    "capacitor-voice-recorder": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^3.0.5",
+    "@capacitor/cli": "^7.1.0"
+  }
+}

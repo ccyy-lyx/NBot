@@ -1,0 +1,39 @@
+{
+  "name": "nbot-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/server",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm --workspace @nbot/server run dev",
+    "dev:web": "npm --workspace @nbot/web run dev",
+    "dev:desktop": "npm --prefix apps/desktop run dev",
+    "db:migrate": "npm --workspace @nbot/server run db:migrate",
+    "typecheck": "npm run typecheck --workspace @nbot/shared && npm run typecheck --workspace @nbot/worker && npm run typecheck --workspace @nbot/server && npm run typecheck --workspace @nbot/web",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "build": "npm run build --workspace @nbot/shared && npm run build --workspace @nbot/worker && npm run build --workspace @nbot/server && npm run build --workspace @nbot/web",
+    "build:desktop": "npm --prefix apps/desktop run build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.21.0",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.2.0",
+    "@testing-library/user-event": "^14.6.1",
+    "@types/node": "^22.13.5",
+    "eslint": "^9.21.0",
+    "eslint-plugin-react-hooks": "^5.1.0",
+    "globals": "^15.15.0",
+    "jsdom": "^26.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.25.0",
+    "vitest": "^3.0.7"
+  }
+}

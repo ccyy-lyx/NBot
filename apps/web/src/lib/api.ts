@@ -1,0 +1,698 @@
+/**
+ * 前端统一 HTTP API 客户端（apps/web）
+ * 职责：自动附带 Bearer 令牌、30s 请求超时保护、401 过期自动续期单次重试、401 AUTH_REVOKED 触发下线，以及 403 无权态通知。
+ */
+import {
+  ErrorCode,
+  type ApiErrorBody,
+  type ApiResponse,
+  type ApprovalDecision,
+  type AuthResp,
+  type AuthorizedProjectCreateReq,
+  type AuthorizedProjectDto,
+  type BackupConfigDto,
+  type BackupConfigReq,
+  type BackupRestoreReq,
+  type BackupRunDto,
+  type BotDto,
+  type BotPatchReq,
+  type BotUpsertReq,
+  type ChatMessageDto,
+  type CodeApprovalDto,
+  type CodeMessageDto,
+  type CodeSendMessageReq,
+  type CodeSessionCreateReq,
+  type CodeSessionDto,
+  type CodeWorkspaceStatusDto,
+  type ConversationCreateReq,
+  type ConversationDto,
+  type CreateInviteReq,
+  type GroupCollabStateDto,
+  type GroupModePatchReq,
+  type InjectWorkflowResp,
+  type InviteSummary,
+  type JoinInviteReq,
+  type LoginReq,
+  type MemberProfileDto,
+  type MemberProfilePatchReq,
+  type MemoryCreateReq,
+  type MemoryDto,
+  type MemoryTier,
+  type MemoryUpdateReq,
+  type ModelRouteDto,
+  type ModelRouteUpsertReq,
+  type NotifyChannelDto,
+  type NotifyChannelUpsertReq,
+  type ProviderCreateReq,
+  type ProviderSummary,
+  type ProviderUpdateReq,
+  type RemoveMemberReq,
+  type SendMessageReq,
+  type SetupOwnerReq,
+  type UserSummary,
+  type VoiceTranscribeResp,
+  type WorkflowBundleDto,
+} from '@nbot/shared';
+
+const DEFAULT_TIMEOUT_MS = 30000;
+
+export class ApiClientError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly userMessage: string;
+
+  constructor(status: number, body: ApiErrorBody) {
+    super(body.message);
+    this.name = 'ApiClientError';
+    this.status = status;
+    this.code = body.code;
+    this.userMessage = body.userMessage;
+  }
+}
+
+export interface ApiHooks {
+  getAccessToken: () => string | null;
+  getRefreshToken?: () => string | null;
+  onTokensRefreshed?: (auth: AuthResp) => void;
+  onAuthRevoked?: (reason: string) => void;
+  onForbidden?: (userMessage: string) => void;
+}
+
+const API_BASE_STORAGE_KEY = 'nbot.apiBaseUrl';
+
+/** 读取云端 Hub 基地址（网页同源部署为空串，桌面/安卓端可配置远端地址） */
+export function getApiBaseUrl(): string {
+  try {
+    return window.localStorage.getItem(API_BASE_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setApiBaseUrl(url: string): void {
+  try {
+    const clean = url.trim().replace(/\/+$/, '');
+    if (!clean) {
+      window.localStorage.removeItem(API_BASE_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(API_BASE_STORAGE_KEY, clean);
+    }
+  } catch {
+    // 忽略受限存储环境
+  }
+}
+
+export class NBotApiClient {
+  private readonly hooks: ApiHooks;
+  private refreshingPromise: Promise<'ok' | 'revoked' | 'failed'> | null = null;
+
+  constructor(hooks: ApiHooks) {
+    this.hooks = hooks;
+  }
+
+  /** 通用 JSON 请求方法（内置 30s 超时与 401 过期单次静默续期） */
+  public async request<T>(
+    path: string,
+    init: RequestInit & { timeoutMs?: number; skipRefresh?: boolean } = {}
+  ): Promise<T> {
+    const { timeoutMs = DEFAULT_TIMEOUT_MS, skipRefresh = false, ...fetchInit } =
+      init;
+    const token = this.hooks.getAccessToken();
+    const headers = new Headers(fetchInit.headers);
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    if (
+      fetchInit.body &&
+      !(fetchInit.body instanceof FormData) &&
+      !headers.has('Content-Type')
+    ) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    const base = getApiBaseUrl();
+    const controller = new AbortController();
+    const externalSignal = fetchInit.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    let res: Response;
+    try {
+      res = await fetch(`${base}${path}`, {
+        ...fetchInit,
+        headers,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      const aborted = (err as { name?: string })?.name === 'AbortError';
+      throw new ApiClientError(0, {
+        code: ErrorCode.INTERNAL_ERROR,
+        message: aborted ? 'Request timed out or aborted' : String(err),
+        userMessage: aborted
+          ? '请求超时，请检查网络后重试'
+          : '网络不太顺畅，请稍后再试',
+      });
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
+
+    let payload: ApiResponse<T> | null = null;
+    try {
+      payload = (await res.json()) as ApiResponse<T>;
+    } catch {
+      // 非 JSON 异常兜底为通俗中文提示
+    }
+
+    if (!res.ok || !payload || !payload.ok) {
+      const errBody: ApiErrorBody =
+        payload && !payload.ok
+          ? payload.error
+          : {
+              code: ErrorCode.INTERNAL_ERROR,
+              message: `HTTP ${res.status}`,
+              userMessage: '网络不太顺畅，请稍后再试',
+            };
+
+      if (res.status === 401 && errBody.code === ErrorCode.AUTH_REVOKED) {
+        this.hooks.onAuthRevoked?.(
+          errBody.userMessage || '账号已被停用或移除，已下线'
+        );
+      } else if (
+        res.status === 401 &&
+        errBody.code === ErrorCode.UNAUTHORIZED &&
+        !skipRefresh &&
+        this.hooks.getRefreshToken?.()
+      ) {
+        // 访问令牌自然过期时尝试单次静默续期，续期成功重放原请求；若续期接口已因被移除触发 AUTH_REVOKED 则不再覆写提示文案
+        const refreshStatus = await this.tryRefreshOnce();
+        if (refreshStatus === 'ok') {
+          const retryHeaders = new Headers(fetchInit.headers);
+          retryHeaders.delete('Authorization');
+          return this.request<T>(path, {
+            ...init,
+            headers: retryHeaders,
+            skipRefresh: true,
+          });
+        }
+        if (refreshStatus === 'failed') {
+          this.hooks.onAuthRevoked?.('登录状态已过期，请重新登录');
+        }
+      } else if (res.status === 403) {
+        this.hooks.onForbidden?.(errBody.userMessage || '无访问权限');
+      }
+
+      throw new ApiClientError(res.status, errBody);
+    }
+
+    return payload.data;
+  }
+
+  /** 合并并发请求的单次刷新令牌调用，区分成功 / 成员已吊销 / 普通失败 */
+  private async tryRefreshOnce(): Promise<'ok' | 'revoked' | 'failed'> {
+    if (this.refreshingPromise) {
+      return this.refreshingPromise;
+    }
+    const refreshToken = this.hooks.getRefreshToken?.();
+    if (!refreshToken) {
+      return 'failed';
+    }
+    this.refreshingPromise = (async () => {
+      try {
+        const refreshed = await this.request<AuthResp>('/api/v1/auth/refresh', {
+          method: 'POST',
+          body: JSON.stringify({ refreshToken }),
+          skipRefresh: true,
+        });
+        this.hooks.onTokensRefreshed?.(refreshed);
+        return 'ok';
+      } catch (err) {
+        if (
+          err instanceof ApiClientError &&
+          err.code === ErrorCode.AUTH_REVOKED
+        ) {
+          return 'revoked';
+        }
+        return 'failed';
+      } finally {
+        this.refreshingPromise = null;
+      }
+    })();
+    return this.refreshingPromise;
+  }
+
+  // ---------- M1 认证与家庭成员接口 ----------
+
+  public getAuthStatus(): Promise<{ hasOwner: boolean }> {
+    return this.request('/api/v1/auth/status', { skipRefresh: true });
+  }
+
+  public setupOwner(body: SetupOwnerReq): Promise<AuthResp> {
+    return this.request('/api/v1/auth/setup-owner', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      skipRefresh: true,
+    });
+  }
+
+  public login(body: LoginReq): Promise<AuthResp> {
+    return this.request('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      skipRefresh: true,
+    });
+  }
+
+  public joinInvite(body: JoinInviteReq): Promise<AuthResp> {
+    return this.request('/api/v1/auth/join-invite', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      skipRefresh: true,
+    });
+  }
+
+  public refreshSession(refreshToken: string): Promise<AuthResp> {
+    return this.request('/api/v1/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken }),
+      skipRefresh: true,
+    });
+  }
+
+  public logoutSession(refreshToken: string): Promise<{ loggedOut: boolean }> {
+    return this.request('/api/v1/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken }),
+      skipRefresh: true,
+    });
+  }
+
+  public getMe(): Promise<{ user: UserSummary }> {
+    return this.request('/api/v1/auth/me');
+  }
+
+  public listInvites(): Promise<{ items: InviteSummary[] }> {
+    return this.request('/api/v1/family/invites');
+  }
+
+  public createInvite(
+    body: Partial<CreateInviteReq> = {}
+  ): Promise<InviteSummary> {
+    return this.request('/api/v1/family/invites', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public revokeInvite(inviteId: string): Promise<InviteSummary> {
+    return this.request(`/api/v1/family/invites/${inviteId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public listMembers(): Promise<{ items: UserSummary[] }> {
+    return this.request('/api/v1/family/members');
+  }
+
+  public disableMember(
+    userId: string
+  ): Promise<{ userId: string; status: string }> {
+    return this.request(`/api/v1/family/members/${userId}/disable`, {
+      method: 'POST',
+    });
+  }
+
+  public removeMember(
+    userId: string,
+    body: RemoveMemberReq
+  ): Promise<{ userId: string; status: string; dataPolicy: string }> {
+    return this.request(`/api/v1/family/members/${userId}`, {
+      method: 'DELETE',
+      body: JSON.stringify(body),
+    });
+  }
+
+  // ---------- M2 模型源、助手、单聊流式与语音转字接口 ----------
+
+  public listProviders(): Promise<{ items: ProviderSummary[] }> {
+    return this.request('/api/v1/settings/providers');
+  }
+
+  public createProvider(body: ProviderCreateReq): Promise<ProviderSummary> {
+    return this.request('/api/v1/settings/providers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public updateProvider(
+    id: string,
+    body: ProviderUpdateReq
+  ): Promise<ProviderSummary> {
+    return this.request(`/api/v1/settings/providers/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteProvider(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/settings/providers/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public listModelRoutes(): Promise<{ items: ModelRouteDto[] }> {
+    return this.request('/api/v1/settings/routes');
+  }
+
+  public upsertModelRoute(body: ModelRouteUpsertReq): Promise<ModelRouteDto> {
+    return this.request('/api/v1/settings/routes', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public listBots(): Promise<{ items: BotDto[] }> {
+    return this.request('/api/v1/bots');
+  }
+
+  public createBot(body: BotUpsertReq): Promise<BotDto> {
+    return this.request('/api/v1/bots', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public updateBot(id: string, body: BotPatchReq): Promise<BotDto> {
+    return this.request(`/api/v1/bots/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteBot(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/bots/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public listConversations(): Promise<{ items: ConversationDto[] }> {
+    return this.request('/api/v1/conversations');
+  }
+
+  public createConversation(
+    body: ConversationCreateReq
+  ): Promise<ConversationDto> {
+    return this.request('/api/v1/conversations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public listMessages(
+    conversationId: string
+  ): Promise<{ items: ChatMessageDto[] }> {
+    return this.request(`/api/v1/conversations/${conversationId}/messages`);
+  }
+
+  public sendMessage(
+    conversationId: string,
+    body: SendMessageReq
+  ): Promise<{
+    userMessage: ChatMessageDto;
+    deduplicated?: boolean;
+    collabRunId?: string;
+    streamId?: number;
+  }> {
+    return this.request(`/api/v1/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public stopConversation(
+    conversationId: string
+  ): Promise<{ stopped: boolean }> {
+    return this.request(`/api/v1/conversations/${conversationId}/stop`, {
+      method: 'POST',
+    });
+  }
+
+  public updateConversationMode(
+    conversationId: string,
+    body: GroupModePatchReq
+  ): Promise<ConversationDto> {
+    return this.request(`/api/v1/conversations/${conversationId}/mode`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public getConversationCollab(
+    conversationId: string
+  ): Promise<{ active: GroupCollabStateDto | null }> {
+    return this.request(`/api/v1/conversations/${conversationId}/collab`);
+  }
+
+  public transcribeVoice(
+    audioBlob: Blob,
+    durationMs: number
+  ): Promise<VoiceTranscribeResp> {
+    const form = new FormData();
+    form.append('durationMs', String(Math.round(durationMs)));
+    // 按实际录音 MIME 动态推导扩展名，兼容桌面浏览器与安卓/Safari 原生录音格式
+    const mime = (audioBlob.type || '').toLowerCase();
+    const ext = mime.includes('mp4') || mime.includes('m4a')
+      ? 'm4a'
+      : mime.includes('ogg')
+        ? 'ogg'
+        : mime.includes('wav')
+          ? 'wav'
+          : 'webm';
+    form.append('audio', audioBlob, `voice.${ext}`);
+    return this.request('/api/v1/voice/transcribe', {
+      method: 'POST',
+      body: form,
+      timeoutMs: 20000,
+    });
+  }
+
+  // ---------- M3 三层长期记忆与成员基础档案接口 ----------
+
+  public listMemories(filter: {
+    tier?: MemoryTier;
+    ownerUserId?: string;
+    botId?: string;
+    q?: string;
+  } = {}): Promise<{ items: MemoryDto[] }> {
+    const params = new URLSearchParams();
+    if (filter.tier) params.set('tier', filter.tier);
+    if (filter.ownerUserId) params.set('ownerUserId', filter.ownerUserId);
+    if (filter.botId) params.set('botId', filter.botId);
+    if (filter.q) params.set('q', filter.q);
+    const qs = params.toString();
+    return this.request(`/api/v1/memories${qs ? `?${qs}` : ''}`);
+  }
+
+  public createMemory(body: MemoryCreateReq): Promise<MemoryDto> {
+    return this.request('/api/v1/memories', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public updateMemory(id: string, body: MemoryUpdateReq): Promise<MemoryDto> {
+    return this.request(`/api/v1/memories/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteMemory(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/memories/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public listProfiles(): Promise<{ items: MemberProfileDto[] }> {
+    return this.request('/api/v1/profiles');
+  }
+
+  public updateProfile(
+    userId: string,
+    body: MemberProfilePatchReq
+  ): Promise<MemberProfileDto> {
+    return this.request(`/api/v1/profiles/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  // ---------- M5 Code 远程工作台、内置工作流、永久审批与备用提醒接口（仅主人） ----------
+
+  public getCodeStatus(): Promise<CodeWorkspaceStatusDto> {
+    return this.request('/api/v1/code/status');
+  }
+
+  public createAuthorizedProject(
+    body: AuthorizedProjectCreateReq
+  ): Promise<AuthorizedProjectDto> {
+    return this.request('/api/v1/code/projects', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteAuthorizedProject(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/code/projects/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public listCodeSessions(
+    projectId?: string
+  ): Promise<{ items: CodeSessionDto[] }> {
+    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
+    return this.request(`/api/v1/code/sessions${qs}`);
+  }
+
+  public createCodeSession(
+    body: CodeSessionCreateReq
+  ): Promise<CodeSessionDto> {
+    return this.request('/api/v1/code/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public listCodeMessages(
+    sessionId: string
+  ): Promise<{ items: CodeMessageDto[] }> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/messages`);
+  }
+
+  public sendCodeMessage(
+    sessionId: string,
+    body: CodeSendMessageReq
+  ): Promise<{
+    message: CodeMessageDto;
+    workflowSkill?: string;
+    concurrentWarningCount: number;
+    deduplicated?: boolean;
+  }> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public abortCodeSession(
+    sessionId: string
+  ): Promise<{ aborted: boolean; sessionId: string }> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/abort`, {
+      method: 'POST',
+    });
+  }
+
+  public listCodeApprovals(params?: {
+    status?: string;
+    sessionId?: string;
+  }): Promise<{ items: CodeApprovalDto[] }> {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.set('status', params.status);
+    if (params?.sessionId) sp.set('sessionId', params.sessionId);
+    const qs = sp.toString();
+    return this.request(`/api/v1/code/approvals${qs ? `?${qs}` : ''}`);
+  }
+
+  public decideCodeApproval(
+    approvalId: string,
+    decision: ApprovalDecision
+  ): Promise<{ approvalId: string; status: string; decidedAt: string }> {
+    return this.request(`/api/v1/code/approvals/${approvalId}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    });
+  }
+
+  public getCodeWorkflows(): Promise<WorkflowBundleDto> {
+    return this.request('/api/v1/code/workflows');
+  }
+
+  public refreshCodeWorkflows(sourcePath?: string): Promise<WorkflowBundleDto> {
+    return this.request('/api/v1/code/workflows/refresh', {
+      method: 'POST',
+      body: JSON.stringify(sourcePath ? { sourcePath } : {}),
+    });
+  }
+
+  public injectProjectWorkflow(projectId: string): Promise<InjectWorkflowResp> {
+    return this.request(`/api/v1/code/projects/${projectId}/inject-workflow`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true }),
+    });
+  }
+
+  public listNotifyChannels(): Promise<{ items: NotifyChannelDto[] }> {
+    return this.request('/api/v1/settings/notifications');
+  }
+
+  public upsertNotifyChannel(
+    body: NotifyChannelUpsertReq
+  ): Promise<NotifyChannelDto> {
+    return this.request('/api/v1/settings/notifications', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteNotifyChannel(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/settings/notifications/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ---------- M6 S12 异地加密备份与一键恢复接口（仅主人） ----------
+
+  public getBackupConfig(): Promise<BackupConfigDto> {
+    return this.request('/api/v1/settings/backup');
+  }
+
+  public saveBackupConfig(body: BackupConfigReq): Promise<BackupConfigDto> {
+    return this.request('/api/v1/settings/backup', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public listBackupRuns(): Promise<{
+    items: BackupRunDto[];
+    lastFailedRun: BackupRunDto | null;
+  }> {
+    return this.request('/api/v1/backups/runs');
+  }
+
+  public runBackupNow(): Promise<{ run: BackupRunDto }> {
+    return this.request('/api/v1/backups/run', {
+      method: 'POST',
+      timeoutMs: 60000,
+    });
+  }
+
+  public restoreBackup(body: BackupRestoreReq): Promise<{ run: BackupRunDto }> {
+    return this.request('/api/v1/backups/restore', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      timeoutMs: 60000,
+    });
+  }
+}

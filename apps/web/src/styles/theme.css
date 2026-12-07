@@ -1,0 +1,96 @@
+@import "tailwindcss";
+
+/**
+ * NBot 极简灵偶风主题变量底座
+ * 遵循确认的视觉体系：浅色默认采用纯白画布 + 淡冷灰侧栏 + 炭黑主控件 + 彩色机甲灵偶；
+ * 支持用户手动切换精致碳灰深色模式（data-theme="dark"）。
+ */
+:root,
+[data-theme="light"] {
+  --outer-bg: #efeff2;
+  --sidebar-bg: #f7f7f8;
+  --canvas-bg: #ffffff;
+  --card-bg: #ffffff;
+  --subtle-bg: #f3f3f5;
+  --active-row: #eaeaed;
+  --hover-row: #efeff2;
+  --border: #e8e8ec;
+  --border-soft: rgba(0, 0, 0, 0.06);
+  --text: #111114;
+  --text-2: #52525b;
+  --muted: #8e8e93;
+  --ink-btn: #141417;
+  --ink-btn-text: #ffffff;
+  --user-bubble: #18181b;
+  --user-bubble-text: #ffffff;
+  --bot-bubble: #f3f3f5;
+  --bot-bubble-text: #18181b;
+  --link-blue: #2563eb;
+  --orange: #ea7a1f;
+  --orange-soft: #fff4e8;
+  --green: #16a34a;
+  --green-soft: #ecfdf3;
+  --red: #dc2626;
+  --red-soft: #fef2f2;
+  --red-border: #fecaca;
+  --warn-bg: #fffbeb;
+  --warn-text: #92400e;
+  --warn-border: #f59e0b;
+  --code-bg: #14161a;
+  --code-head: #1e2128;
+  --code-text: #eceff4;
+  --code-muted: #8b93a1;
+  --shadow-pill: 0 2px 10px rgba(0, 0, 0, 0.06);
+  --shadow-pop: 0 12px 36px rgba(0, 0, 0, 0.12);
+}
+
+[data-theme="dark"] {
+  --outer-bg: #08080a;
+  --sidebar-bg: #131316;
+  --canvas-bg: #0c0c0e;
+  --card-bg: #17171b;
+  --subtle-bg: #1e1e24;
+  --active-row: #25252d;
+  --hover-row: #1d1d23;
+  --border: #27272f;
+  --border-soft: rgba(255, 255, 255, 0.08);
+  --text: #f4f4f6;
+  --text-2: #b4b4be;
+  --muted: #7c7c88;
+  --ink-btn: #f4f4f6;
+  --ink-btn-text: #111114;
+  --user-bubble: #272730;
+  --user-bubble-text: #f8f8fa;
+  --bot-bubble: #18181d;
+  --bot-bubble-text: #ececf0;
+  --link-blue: #60a5fa;
+  --orange: #fb923c;
+  --orange-soft: rgba(251, 146, 60, 0.14);
+  --green: #34d399;
+  --green-soft: rgba(52, 211, 153, 0.14);
+  --red: #f87171;
+  --red-soft: rgba(248, 113, 113, 0.14);
+  --red-border: rgba(248, 113, 113, 0.35);
+  --warn-bg: rgba(245, 158, 11, 0.14);
+  --warn-text: #fcd34d;
+  --warn-border: rgba(245, 158, 11, 0.45);
+  --code-bg: #090a0d;
+  --code-head: #13151b;
+  --code-text: #e5e7eb;
+  --code-muted: #71717a;
+  --shadow-pill: 0 2px 12px rgba(0, 0, 0, 0.38);
+  --shadow-pop: 0 16px 42px rgba(0, 0, 0, 0.55);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--canvas-bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}

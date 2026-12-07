@@ -1,0 +1,351 @@
+/**
+ * 备用外部提醒通道与内置 coding_flow 源目录刷新管理白卡片（apps/web，仅主人挂载）
+ * 职责：
+ * 1) 管理 ntfy / 飞书 / 企微 / 通用 Webhook 备用提醒（加密存储、脱敏展示、报错不阻塞主审批）；
+ * 2) 绑定本地 coding_flow 源目录并支持「一键刷新内置工作流」（缺核心文件保留旧副本并报明缺失原因）。
+ */
+import { Bell, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import type {
+  NotifyChannelDto,
+  NotifyChannelType,
+  WorkflowBundleDto,
+} from '@nbot/shared';
+import { useAuth } from '../context/AuthContext';
+import { ApiClientError } from '../lib/api';
+
+const CHANNEL_LABEL: Record<NotifyChannelType, string> = {
+  ntfy: 'ntfy 推送',
+  feishu_webhook: '飞书群机器人 Webhook',
+  wecom_webhook: '企业微信机器人 Webhook',
+  generic_webhook: '通用自定义 Webhook',
+};
+
+export interface NotifyChannelCardProps {
+  onWorkflowsChanged?: (bundle: WorkflowBundleDto) => void;
+}
+
+export function NotifyChannelCard({
+  onWorkflowsChanged,
+}: NotifyChannelCardProps = {}) {
+  const { api } = useAuth();
+  const [channels, setChannels] = useState<NotifyChannelDto[]>([]);
+  const [workflowBundle, setWorkflowBundle] =
+    useState<WorkflowBundleDto | null>(null);
+  const [sourcePath, setSourcePath] = useState('../AICodingWorkFlow/coding_flow');
+  const [refreshingWf, setRefreshingWf] = useState(false);
+  const [wfNotice, setWfNotice] = useState<string | null>(null);
+  const [wfError, setWfError] = useState<string | null>(null);
+
+  const [channelType, setChannelType] =
+    useState<NotifyChannelType>('feishu_webhook');
+  const [name, setName] = useState('');
+  const [endpoint, setEndpoint] = useState('');
+  const [secret, setSecret] = useState('');
+  const [savingCh, setSavingCh] = useState(false);
+  const [chError, setChError] = useState<string | null>(null);
+  const lockRef = useRef(false);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [chRes, wfRes] = await Promise.all([
+        api.listNotifyChannels(),
+        api.getCodeWorkflows(),
+      ]);
+      setChannels(Array.isArray(chRes?.items) ? chRes.items : []);
+      if (wfRes && Array.isArray(wfRes.skills)) {
+        setWorkflowBundle(wfRes);
+        if (typeof wfRes.sourcePath === 'string') {
+          setSourcePath(wfRes.sourcePath);
+        }
+      }
+    } catch {
+      // 静默容错，页面保持可用
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleRefreshWorkflow = async () => {
+    if (refreshingWf) return;
+    setRefreshingWf(true);
+    setWfNotice(null);
+    setWfError(null);
+    try {
+      const updated = await api.refreshCodeWorkflows(sourcePath.trim() || undefined);
+      setWorkflowBundle(updated);
+      onWorkflowsChanged?.(updated);
+      setWfNotice(
+        `已同步最新内置工作流（版本 ${updated.bundleVersion}，共 ${updated.skills.length} 项）`
+      );
+    } catch (err) {
+      setWfError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '刷新内置工作流失败，已保留原有副本不变'
+      );
+    } finally {
+      setRefreshingWf(false);
+    }
+  };
+
+  const handleAddChannel = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !endpoint.trim() || lockRef.current) return;
+    lockRef.current = true;
+    setSavingCh(true);
+    setChError(null);
+    try {
+      const created = await api.upsertNotifyChannel({
+        channelType,
+        name: name.trim(),
+        endpoint: endpoint.trim(),
+        secret: secret.trim() || undefined,
+        enabled: true,
+      });
+      setChannels((prev) => [created, ...prev]);
+      setName('');
+      setEndpoint('');
+      setSecret('');
+    } catch (err) {
+      setChError(
+        err instanceof ApiClientError ? err.userMessage : '保存备用提醒通道失败'
+      );
+    } finally {
+      lockRef.current = false;
+      setSavingCh(false);
+    }
+  };
+
+  const handleDeleteChannel = async (id: string) => {
+    if (lockRef.current) return;
+    lockRef.current = true;
+    setChError(null);
+    try {
+      await api.deleteNotifyChannel(id);
+      setChannels((prev) => prev.filter((c) => c.id !== id));
+    } catch (err) {
+      setChError(
+        err instanceof ApiClientError ? err.userMessage : '删除提醒通道失败'
+      );
+    } finally {
+      lockRef.current = false;
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* 内置 coding_flow 源目录绑定与一键刷新 */}
+      <section
+        className="rounded-3xl border p-5 flex flex-col gap-3.5 text-xs"
+        style={{
+          backgroundColor: 'var(--card-bg)',
+          borderColor: 'var(--border)',
+        }}
+      >
+        <div>
+          <h3 className="text-sm font-bold">内置编程工作流（coding_flow）同步</h3>
+          <p className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+            默认采用随仓完整副本并零污染目标项目；更新源目录后可一键校验刷新（缺核心文件自动保留原副本）
+          </p>
+        </div>
+
+        {workflowBundle && Array.isArray(workflowBundle.skills) && (
+          <div style={{ color: 'var(--text-2)' }}>
+            当前版本：<strong>{workflowBundle.bundleVersion}</strong> · 共{' '}
+            {workflowBundle.skills.length} 项技能 · 上次刷新：
+            {new Date(workflowBundle.refreshedAt).toLocaleString('zh-CN')}
+          </div>
+        )}
+
+        <div className="flex gap-2">
+          <input
+            type="text"
+            aria-label="本地 coding_flow 源目录"
+            value={sourcePath}
+            onChange={(e) => setSourcePath(e.target.value)}
+            placeholder="例如：../AICodingWorkFlow/coding_flow"
+            className="flex-1 px-3 py-2 rounded-xl border text-xs"
+            style={{
+              backgroundColor: 'var(--canvas-bg)',
+              borderColor: 'var(--border)',
+            }}
+          />
+          <button
+            type="button"
+            disabled={refreshingWf}
+            onClick={() => void handleRefreshWorkflow()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+            style={{
+              backgroundColor: 'var(--ink-btn)',
+              color: 'var(--ink-btn-text)',
+            }}
+          >
+            <RefreshCw size={13} />
+            <span>{refreshingWf ? '校验同步中...' : '一键刷新内置工作流'}</span>
+          </button>
+        </div>
+
+        {wfNotice && (
+          <div
+            className="rounded-xl px-3 py-2"
+            style={{ backgroundColor: 'var(--green-soft)', color: 'var(--green)' }}
+          >
+            {wfNotice}
+          </div>
+        )}
+        {wfError && (
+          <div
+            role="alert"
+            className="rounded-xl px-3 py-2"
+            style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
+          >
+            {wfError}
+          </div>
+        )}
+      </section>
+
+      {/* 可选备用外部提醒通道 */}
+      <section
+        className="rounded-3xl border p-5 flex flex-col gap-3.5 text-xs"
+        style={{
+          backgroundColor: 'var(--card-bg)',
+          borderColor: 'var(--border)',
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <Bell size={15} />
+          <div>
+            <h3 className="text-sm font-bold">备用外部审批提醒通道（可选）</h3>
+            <p className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+              手机锁屏收不到网页推送时，异步通过飞书/企微/ntfy 发送待审批摘要（地址全程加密存储，推送失败绝不阻塞审批）
+            </p>
+          </div>
+        </div>
+
+        {chError && (
+          <div
+            role="alert"
+            className="rounded-xl px-3 py-2"
+            style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
+          >
+            {chError}
+          </div>
+        )}
+
+        {channels.length === 0 ? (
+          <p style={{ color: 'var(--muted)' }}>
+            暂未配置备用外部提醒通道（不配置不影响 NBot 站内实时审批）。
+          </p>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {channels.map((ch) => (
+              <div
+                key={ch.id}
+                className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl"
+                style={{ backgroundColor: 'var(--subtle-bg)' }}
+              >
+                <div className="min-w-0 flex flex-col gap-0.5">
+                  <div className="font-semibold">
+                    {ch.name}（{CHANNEL_LABEL[ch.channelType]}）
+                  </div>
+                  <div style={{ color: 'var(--muted)' }}>{ch.endpointMask}</div>
+                  {ch.lastError && (
+                    <div style={{ color: 'var(--red)' }}>
+                      最近推送异常：{ch.lastError}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  aria-label={`删除提醒通道 ${ch.name}`}
+                  onClick={() => void handleDeleteChannel(ch.id)}
+                  className="p-1.5 rounded-lg cursor-pointer shrink-0"
+                  style={{
+                    backgroundColor: 'var(--red-soft)',
+                    color: 'var(--red)',
+                  }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <form
+          onSubmit={handleAddChannel}
+          className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t"
+          style={{ borderColor: 'var(--border-soft)' }}
+        >
+          <select
+            aria-label="提醒通道类型"
+            value={channelType}
+            onChange={(e) =>
+              setChannelType(e.target.value as NotifyChannelType)
+            }
+            className="px-3 py-2 rounded-xl border text-xs"
+            style={{
+              backgroundColor: 'var(--canvas-bg)',
+              borderColor: 'var(--border)',
+            }}
+          >
+            <option value="feishu_webhook">飞书群机器人 Webhook</option>
+            <option value="wecom_webhook">企业微信机器人 Webhook</option>
+            <option value="ntfy">ntfy 推送</option>
+            <option value="generic_webhook">通用自定义 Webhook</option>
+          </select>
+          <input
+            type="text"
+            required
+            placeholder="通道名称（如：主人飞书审批提醒）"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="px-3 py-2 rounded-xl border text-xs"
+            style={{
+              backgroundColor: 'var(--canvas-bg)',
+              borderColor: 'var(--border)',
+            }}
+          />
+          <input
+            type="url"
+            required
+            placeholder="Webhook / ntfy URL（提交后加密保存，永不明文回显）"
+            value={endpoint}
+            onChange={(e) => setEndpoint(e.target.value)}
+            className="px-3 py-2 rounded-xl border text-xs sm:col-span-2"
+            style={{
+              backgroundColor: 'var(--canvas-bg)',
+              borderColor: 'var(--border)',
+            }}
+          />
+          <input
+            type="password"
+            placeholder="可选签名密钥 / Bearer Token"
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            className="px-3 py-2 rounded-xl border text-xs"
+            style={{
+              backgroundColor: 'var(--canvas-bg)',
+              borderColor: 'var(--border)',
+            }}
+          />
+          <button
+            type="submit"
+            disabled={savingCh}
+            className="inline-flex items-center justify-center gap-1 px-4 py-2 rounded-full font-semibold cursor-pointer disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--ink-btn)',
+              color: 'var(--ink-btn-text)',
+            }}
+          >
+            <Plus size={13} />
+            <span>{savingCh ? '保存中...' : '添加备用提醒通道'}</span>
+          </button>
+        </form>
+      </section>
+    </div>
+  );
+}

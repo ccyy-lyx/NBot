@@ -1,0 +1,37 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+coverage/
+.vite/
+*.tsbuildinfo
+*.log
+
+# 本地敏感环境变量与凭据（严禁提交）
+.env
+.env.local
+.env.*.local
+*.secret
+*.key
+*.pem
+*.p12
+*.jks
+*.keystore
+
+# 本地运行时数据与临时目录
+data/
+tmp/
+.nbot-data/
+
+# 桌面端与移动端原生构建产物
+apps/desktop/src-tauri/target/
+apps/mobile/android/app/build/
+apps/mobile/android/.gradle/
+apps/mobile/android/local.properties
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/

@@ -1,0 +1,581 @@
+/**
+ * Code 远程工作台核心路由（apps/server，全部严格限制仅主人访问）
+ * 职责：
+ * 1) 暴露主力电脑在线态、6 大外部代码助手状态与授权项目目录管理；
+ * 2) 落实离线硬拦截（409 WORKER_OFFLINE，绝不悄悄排队）但离线允许完整浏览历史消息与改动；
+ * 3) 支持同目录多会话并行并实时返回 concurrentWarningCount 覆盖提醒计数，支持会话中途随时切换内置工作流技能。
+ */
+import type { FastifyInstance } from 'fastify';
+import {
+  AuthorizedProjectCreateReqSchema,
+  CodeSendMessageReqSchema,
+  CodeSessionCreateReqSchema,
+  createSuccess,
+  ErrorCode,
+  UuidSchema,
+  type AuthorizedProjectDto,
+  type CodeAgentId,
+  type CodeAgentStatusDto,
+  type CodeMessageDto,
+  type CodeMessageEventItem,
+  type CodeSessionDto,
+  type CodeSessionStatus,
+  type CodeWorkspaceStatusDto,
+  type WorkflowSkillId,
+} from '@nbot/shared';
+import type { DbContext } from '../db/index.js';
+import { AppError } from '../lib/errors.js';
+import type { AuthGuards } from '../plugins/auth.js';
+import {
+  buildDefaultAgentsStatus,
+  type WorkerHub,
+} from '../ws/workerHub.js';
+
+interface WorkerNodeRow {
+  id: string;
+  node_key: string;
+  hostname: string;
+  platform: string;
+  online: boolean;
+  agents_status: Record<string, Partial<CodeAgentStatusDto>>;
+  last_seen_at: Date | string;
+}
+
+interface ProjectRow {
+  id: string;
+  worker_node_id: string;
+  name: string;
+  abs_path: string;
+  active_count?: string | number;
+  created_at: Date | string;
+}
+
+interface SessionJoinedRow {
+  id: string;
+  project_id: string;
+  project_name: string;
+  project_abs_path: string;
+  agent_id: CodeAgentId;
+  title: string;
+  active_workflow_skill: WorkflowSkillId;
+  status: CodeSessionStatus;
+  external_session_ref: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface CodeMessageRow {
+  id: string;
+  code_session_id: string;
+  sender_type: 'owner' | 'agent' | 'system';
+  workflow_skill: WorkflowSkillId | null;
+  content: string;
+  events_json: CodeMessageEventItem[];
+  client_msg_id: string | null;
+  created_at: Date | string;
+}
+
+function toIso(v: Date | string): string {
+  return v instanceof Date ? v.toISOString() : String(v);
+}
+
+function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    projectName: row.project_name,
+    projectAbsPath: row.project_abs_path,
+    agentId: row.agent_id,
+    title: row.title,
+    activeWorkflowSkill: row.active_workflow_skill,
+    status: row.status,
+    externalSessionRef: row.external_session_ref,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  };
+}
+
+function toMessageDto(row: CodeMessageRow): CodeMessageDto {
+  return {
+    id: row.id,
+    codeSessionId: row.code_session_id,
+    senderType: row.sender_type,
+    workflowSkill: row.workflow_skill,
+    content: row.content,
+    events: Array.isArray(row.events_json) ? row.events_json : [],
+    clientMsgId: row.client_msg_id,
+    createdAt: toIso(row.created_at),
+  };
+}
+
+export interface CodeRoutesOptions {
+  /** S10 注册：查询待处理审批总数供状态面板置顶提醒 */
+  getPendingApprovalsCount?: () => Promise<number>;
+  /** S10 注册：会话中止时同步将全部待处理审批置为 aborted 并广播给主人 */
+  onSessionAborted?: (sessionId: string) => Promise<void>;
+}
+
+export function registerCodeRoutes(
+  app: FastifyInstance,
+  dbContext: DbContext,
+  guards: AuthGuards,
+  workerHub: WorkerHub,
+  options: CodeRoutesOptions = {}
+): void {
+  // 1. 查询主力电脑在线状态、6 助手状态与授权项目目录（仅主人）
+  app.get(
+    '/api/v1/code/status',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
+        `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
+         FROM worker_nodes
+         ORDER BY updated_at DESC LIMIT 1`
+      );
+      const node = nodeRows[0];
+      const online = workerHub.isOnline();
+      const agents = buildDefaultAgentsStatus(
+        online ? node?.agents_status : undefined
+      );
+
+      const projRows = await dbContext.query<ProjectRow & Record<string, unknown>>(
+        `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
+                COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
+         FROM authorized_projects p
+         LEFT JOIN code_sessions s ON s.project_id = p.id
+         GROUP BY p.id
+         ORDER BY p.created_at ASC`
+      );
+
+      const projects: AuthorizedProjectDto[] = projRows.map((p) => ({
+        id: p.id,
+        workerNodeId: p.worker_node_id,
+        name: p.name,
+        absPath: p.abs_path,
+        activeSessionCount: Number(p.active_count ?? 0),
+        createdAt: toIso(p.created_at),
+      }));
+
+      const pendingApprovalsCount =
+        (await options.getPendingApprovalsCount?.()) ?? 0;
+
+      const dto: CodeWorkspaceStatusDto = {
+        online,
+        nodeId: node?.id ?? null,
+        nodeKey: node?.node_key ?? 'primary-pc',
+        hostname: node?.hostname ?? '未连接主力电脑',
+        platform: node?.platform ?? 'unknown',
+        lastSeenAt: node ? toIso(node.last_seen_at) : null,
+        agents,
+        projects,
+        pendingApprovalsCount,
+      };
+      return createSuccess(dto);
+    }
+  );
+
+  // 2. 注册已授权本地项目目录（仅主人）
+  app.post(
+    '/api/v1/code/projects',
+    { preHandler: [guards.requireOwner] },
+    async (request, reply) => {
+      const body = AuthorizedProjectCreateReqSchema.parse(request.body);
+
+      let nodeId = workerHub.getActiveNodeId();
+      if (!nodeId) {
+        const existingNode = await dbContext.query<{ id: string }>(
+          `SELECT id FROM worker_nodes ORDER BY updated_at DESC LIMIT 1`
+        );
+        if (existingNode[0]) {
+          nodeId = existingNode[0].id;
+        } else {
+          const createdNode = await dbContext.query<{ id: string }>(
+            `INSERT INTO worker_nodes (node_key, hostname, platform, online)
+             VALUES ('primary-pc', 'dev-pc', 'unknown', FALSE)
+             RETURNING id`
+          );
+          nodeId = createdNode[0].id;
+        }
+      }
+
+      const existing = await dbContext.query<ProjectRow & Record<string, unknown>>(
+        `SELECT id, worker_node_id, name, abs_path, created_at
+         FROM authorized_projects WHERE abs_path = $1`,
+        [body.absPath]
+      );
+      let row = existing[0];
+      if (!row) {
+        const inserted = await dbContext.query<ProjectRow & Record<string, unknown>>(
+          `INSERT INTO authorized_projects (worker_node_id, name, abs_path)
+           VALUES ($1, $2, $3)
+           RETURNING id, worker_node_id, name, abs_path, created_at`,
+          [nodeId, body.name, body.absPath]
+        );
+        row = inserted[0];
+      }
+
+      if (workerHub.isOnline()) {
+        await workerHub
+          .callWorkerRpc('projects.add_dir', { absPath: row.abs_path })
+          .catch(() => undefined);
+      }
+
+      const dto: AuthorizedProjectDto = {
+        id: row.id,
+        workerNodeId: row.worker_node_id,
+        name: row.name,
+        absPath: row.abs_path,
+        activeSessionCount: 0,
+        createdAt: toIso(row.created_at),
+      };
+      return reply.status(existing[0] ? 200 : 201).send(createSuccess(dto));
+    }
+  );
+
+  // 3. 取消授权本地项目目录（仅主人）：先中止该项目全部在途会话与待审批，再同步收紧本机 PathGuard 白名单
+  app.delete(
+    '/api/v1/code/projects/:id',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+
+      const activeSessions = await dbContext.query<{ id: string }>(
+        `SELECT id FROM code_sessions
+         WHERE project_id = $1 AND status IN ('running', 'waiting_approval')`,
+        [id]
+      );
+      for (const s of activeSessions) {
+        await options.onSessionAborted?.(s.id);
+        if (workerHub.isOnline()) {
+          try {
+            workerHub.sendToWorker('code.abort_session', { sessionId: s.id });
+          } catch {
+            // 忽略瞬间离线
+          }
+        }
+      }
+
+      const deleted = await dbContext.query<{ id: string }>(
+        `DELETE FROM authorized_projects WHERE id = $1 RETURNING id`,
+        [id]
+      );
+      if (deleted.length === 0) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Authorized project ${id} not found`,
+          userMessage: '未找到该授权项目目录',
+        });
+      }
+
+      // 实时下发剩余授权目录白名单覆盖本机 PathGuard，确保撤销授权立即生效
+      if (workerHub.isOnline()) {
+        const remain = await dbContext.query<{ abs_path: string }>(
+          `SELECT abs_path FROM authorized_projects`
+        );
+        await workerHub
+          .callWorkerRpc('projects.sync_dirs', {
+            authorizedDirs: remain.map((r) => r.abs_path),
+          })
+          .catch(() => undefined);
+      }
+
+      return createSuccess({ deletedId: id });
+    }
+  );
+
+  // 4. 列出 Code 会话（离线也可查阅历史，仅主人）
+  app.get(
+    '/api/v1/code/sessions',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const query = request.query as { projectId?: string };
+      const projectId = query.projectId
+        ? UuidSchema.parse(query.projectId)
+        : undefined;
+
+      const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        projectId
+          ? `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                    s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                    s.created_at, s.updated_at
+             FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+             WHERE s.project_id = $1
+             ORDER BY s.updated_at DESC`
+          : `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                    s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                    s.created_at, s.updated_at
+             FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+             ORDER BY s.updated_at DESC`,
+        projectId ? [projectId] : []
+      );
+      return createSuccess({ items: rows.map(toSessionDto) });
+    }
+  );
+
+  // 5. 创建 Code 会话（强校验主力电脑在线、项目在白名单、助手就绪，支持同目录多会话并行）
+  app.post(
+    '/api/v1/code/sessions',
+    { preHandler: [guards.requireOwner] },
+    async (request, reply) => {
+      const body = CodeSessionCreateReqSchema.parse(request.body);
+
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Cannot create code session while worker is offline',
+          userMessage: '主力电脑离线，请先开机连接',
+        });
+      }
+
+      const projRows = await dbContext.query<ProjectRow & Record<string, unknown>>(
+        `SELECT id, worker_node_id, name, abs_path, created_at
+         FROM authorized_projects WHERE id = $1`,
+        [body.projectId]
+      );
+      const proj = projRows[0];
+      if (!proj) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Authorized project ${body.projectId} not found`,
+          userMessage: '所选项目目录未在授权清单中',
+        });
+      }
+
+      const activeNodeId = workerHub.getActiveNodeId() ?? proj.worker_node_id;
+      const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
+        `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
+         FROM worker_nodes WHERE id = $1`,
+        [activeNodeId]
+      );
+      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const targetAgent = agents[body.agentId];
+      if (!targetAgent?.ready) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Agent ${body.agentId} is not ready on primary PC: ${targetAgent?.reason ?? 'unavailable'}`,
+          userMessage: `所选外部代码助手（${targetAgent?.name ?? body.agentId}）在主力电脑上当前不可用`,
+        });
+      }
+
+      const title =
+        body.title?.trim() || `${proj.name} · ${targetAgent.name}`;
+      const inserted = await dbContext.query<{ id: string }>(
+        `INSERT INTO code_sessions (project_id, agent_id, title, active_workflow_skill, status)
+         VALUES ($1, $2, $3, $4, 'idle')
+         RETURNING id`,
+        [proj.id, body.agentId, title, body.workflowSkill]
+      );
+
+      const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [inserted[0].id]
+      );
+      return reply.status(201).send(createSuccess(toSessionDto(loaded[0])));
+    }
+  );
+
+  // 6. 读取 Code 会话历史消息（主力电脑离线时依然完整可读）
+  app.get(
+    '/api/v1/code/sessions/:id/messages',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+
+      const exists = await dbContext.query<{ id: string }>(
+        `SELECT id FROM code_sessions WHERE id = $1`,
+        [id]
+      );
+      if (exists.length === 0) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+
+      const rows = await dbContext.query<CodeMessageRow & Record<string, unknown>>(
+        `SELECT id, code_session_id, sender_type, workflow_skill, content, events_json, client_msg_id, created_at
+         FROM code_messages
+         WHERE code_session_id = $1
+         ORDER BY created_at ASC`,
+        [id]
+      );
+      return createSuccess({ items: rows.map(toMessageDto) });
+    }
+  );
+
+  // 7. 向 Code 会话发送任务：离线硬拦截 409（绝不排队）、幂等防双击、允许中途切工作流、返回同目录并发计数
+  app.post(
+    '/api/v1/code/sessions/:id/messages',
+    { preHandler: [guards.requireOwner] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = CodeSendMessageReqSchema.parse(request.body);
+
+      // 离线硬拦截：电脑不在线立刻返 409 WORKER_OFFLINE，绝不悄悄入库或排队
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Primary development worker is offline; command rejected',
+          userMessage: '主力电脑离线，请先开机连接',
+        });
+      }
+
+      const trimmed = body.content.trim();
+      if (trimmed.length === 0) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.EMPTY_CONTENT,
+          message: 'Code message content cannot be blank',
+          userMessage: '任务指令不能为空',
+        });
+      }
+
+      const sessionRows = await dbContext.query<
+        SessionJoinedRow & Record<string, unknown>
+      >(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      const session = sessionRows[0];
+      if (!session) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+
+      const effectiveSkill: WorkflowSkillId =
+        body.workflowSkill ?? session.active_workflow_skill;
+
+      // 原子防并发双击幂等：依赖唯一部分索引 uq_code_msg_client + ON CONFLICT DO NOTHING，绝不撞 23505 抛 500
+      const txResult = await dbContext.withTransaction(async (tx) => {
+        const inserted = await tx.query<CodeMessageRow & Record<string, unknown>>(
+          `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, content, client_msg_id)
+           VALUES ($1, 'owner', $2, $3, $4)
+           ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING
+           RETURNING id, code_session_id, sender_type, workflow_skill, content, events_json, client_msg_id, created_at`,
+          [id, effectiveSkill, trimmed, body.clientMsgId]
+        );
+        if (inserted.length === 0) {
+          const existing = await tx.query<CodeMessageRow & Record<string, unknown>>(
+            `SELECT id, code_session_id, sender_type, workflow_skill, content, events_json, client_msg_id, created_at
+             FROM code_messages
+             WHERE code_session_id = $1 AND client_msg_id = $2`,
+            [id, body.clientMsgId]
+          );
+          return { deduplicated: true as const, row: existing[0] };
+        }
+        await tx.query(
+          `UPDATE code_sessions
+           SET active_workflow_skill = $1, status = 'running', updated_at = NOW()
+           WHERE id = $2`,
+          [effectiveSkill, id]
+        );
+        return { deduplicated: false as const, row: inserted[0] };
+      });
+
+      const activeCountRows = await dbContext.query<{ cnt: string | number }>(
+        `SELECT COUNT(*) AS cnt FROM code_sessions
+         WHERE project_id = $1 AND status IN ('running', 'waiting_approval')`,
+        [session.project_id]
+      );
+      const concurrentWarningCount = Number(activeCountRows[0]?.cnt ?? 1);
+
+      if (txResult.deduplicated) {
+        return reply.status(200).send(
+          createSuccess({
+            message: toMessageDto(txResult.row),
+            concurrentWarningCount,
+            deduplicated: true,
+          })
+        );
+      }
+
+      // 实时派发给主力电脑本地 Worker；若提交后瞬间掉线则立刻补偿状态为 interrupted_offline 避免脏 running
+      try {
+        workerHub.sendToWorker('code.run_turn', {
+          sessionId: id,
+          agentId: session.agent_id,
+          cwd: session.project_abs_path,
+          prompt: trimmed,
+          workflowSkill: effectiveSkill,
+        });
+      } catch (err) {
+        await dbContext
+          .query(
+            `UPDATE code_sessions SET status = 'interrupted_offline', updated_at = NOW() WHERE id = $1`,
+            [id]
+          )
+          .catch(() => undefined);
+        throw err;
+      }
+
+      return reply.status(201).send(
+        createSuccess({
+          message: toMessageDto(txResult.row),
+          workflowSkill: effectiveSkill,
+          concurrentWarningCount,
+        })
+      );
+    }
+  );
+
+  // 8. 主动中止运行中的 Code 会话（仅主人）：同步中止该会话全部待处理审批与本地挂起 Promise
+  app.post(
+    '/api/v1/code/sessions/:id/abort',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+
+      const updated = await dbContext.query<{ id: string }>(
+        `UPDATE code_sessions SET status = 'aborted', updated_at = NOW()
+         WHERE id = $1 RETURNING id`,
+        [id]
+      );
+      if (updated.length === 0) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      // 联动将全部待审批单置为 aborted 并广播给主人，彻底杜绝已中止任务仍被批准改盘
+      await options.onSessionAborted?.(id);
+
+      if (workerHub.isOnline()) {
+        try {
+          workerHub.sendToWorker('code.abort_session', { sessionId: id });
+        } catch {
+          // 忽略瞬间离线
+        }
+      }
+      return createSuccess({ aborted: true, sessionId: id });
+    }
+  );
+}

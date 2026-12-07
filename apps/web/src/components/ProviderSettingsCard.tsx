@@ -1,0 +1,447 @@
+/**
+ * 模型服务商与分层路由脱敏配置白卡片（apps/web，仅主人挂载）
+ * 职责：支持多套模型源的新增、编辑（API Key 留空严格保持原密文不变）、删除及按用途分层指派模型。
+ */
+import { Pencil, Plus, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import type {
+  ModelPurpose,
+  ModelRouteDto,
+  ProviderKind,
+  ProviderSummary,
+} from '@nbot/shared';
+import { useAuth } from '../context/AuthContext';
+import { ApiClientError } from '../lib/api';
+
+const PURPOSE_LABELS: Record<ModelPurpose, string> = {
+  chat_default: '日常对话主力模型',
+  memory_extract: '后台记忆提炼（推荐免费/低价）',
+  asr_voice: '免费语音转文字（硅基流动）',
+};
+
+export function ProviderSettingsCard() {
+  const { api } = useAuth();
+  const [providers, setProviders] = useState<ProviderSummary[]>([]);
+  const [routes, setRoutes] = useState<ModelRouteDto[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  // 新增/编辑共用表单（严禁回填明文 API Key）
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [name, setName] = useState('');
+  const [kind, setKind] = useState<ProviderKind>('openai_compat');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [modelsCsv, setModelsCsv] = useState('');
+
+  // 分层路由指派表单
+  const [routePurpose, setRoutePurpose] = useState<ModelPurpose>('chat_default');
+  const [routeProviderId, setRouteProviderId] = useState('');
+  const [routeModelName, setRouteModelName] = useState('');
+
+  // 稳定加载回调：不依赖 routeProviderId，避免切换下拉框触发重刷闪烁
+  const load = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [pRes, rRes] = await Promise.all([
+        api.listProviders(),
+        api.listModelRoutes(),
+      ]);
+      const items = Array.isArray(pRes?.items) ? pRes.items : [];
+      const routeItems = Array.isArray(rRes?.items) ? rRes.items : [];
+      setProviders(items);
+      setRoutes(routeItems);
+      setRouteProviderId((prev) =>
+        prev && items.some((i) => i.id === prev) ? prev : items[0]?.id ?? ''
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.userMessage : '读取模型配置失败'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const resetForm = () => {
+    setEditingId(null);
+    setName('');
+    setKind('openai_compat');
+    setBaseUrl('');
+    setApiKeyInput('');
+    setModelsCsv('');
+  };
+
+  const startEdit = (p: ProviderSummary) => {
+    setEditingId(p.id);
+    setName(p.name);
+    setKind(p.kind);
+    setBaseUrl(p.baseUrl);
+    // 密钥输入框永远留空，不回显任何明文
+    setApiKeyInput('');
+    setModelsCsv(p.models.join(', '));
+    setErrorMsg(null);
+    setSuccessMsg(null);
+  };
+
+  const handleSaveProvider = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    const parsedModels = modelsCsv
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    try {
+      if (editingId) {
+        const payload = {
+          name: name.trim(),
+          kind,
+          baseUrl: baseUrl.trim(),
+          models: parsedModels,
+          ...(apiKeyInput.trim() ? { apiKey: apiKeyInput.trim() } : {}),
+        };
+        const updated = await api.updateProvider(editingId, payload);
+        setProviders((prev) =>
+          prev.map((p) => (p.id === updated.id ? updated : p))
+        );
+        resetForm();
+        setSuccessMsg(`已更新模型源「${updated.name}」`);
+      } else {
+        const created = await api.createProvider({
+          name: name.trim(),
+          kind,
+          baseUrl: baseUrl.trim(),
+          apiKey: apiKeyInput.trim(),
+          models: parsedModels,
+          enabled: true,
+        });
+        setProviders((prev) => [...prev, created]);
+        setRouteProviderId((prev) => prev || created.id);
+        resetForm();
+        setSuccessMsg(`已安全加密保存模型源「${created.name}」`);
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.userMessage : '保存模型源失败'
+      );
+    }
+  };
+
+  const handleDeleteProvider = async (id: string) => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await api.deleteProvider(id);
+      if (editingId === id) {
+        resetForm();
+      }
+      setProviders((prev) => {
+        const remaining = prev.filter((p) => p.id !== id);
+        setRouteProviderId((cur) =>
+          cur === id ? remaining[0]?.id ?? '' : cur
+        );
+        return remaining;
+      });
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.userMessage : '删除模型源失败'
+      );
+    }
+  };
+
+  const handleSaveRoute = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!routeProviderId || !routeModelName.trim()) return;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const saved = await api.upsertModelRoute({
+        purpose: routePurpose,
+        providerId: routeProviderId,
+        modelName: routeModelName.trim(),
+        extraParams: {},
+      });
+      setRoutes((prev) => [
+        ...prev.filter((r) => r.purpose !== saved.purpose),
+        saved,
+      ]);
+      setSuccessMsg(`已更新「${PURPOSE_LABELS[saved.purpose]}」路由`);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError ? err.userMessage : '保存路由失败'
+      );
+    }
+  };
+
+  return (
+    <section
+      className="rounded-3xl border p-5 flex flex-col gap-4"
+      style={{
+        backgroundColor: 'var(--card-bg)',
+        borderColor: 'var(--border)',
+      }}
+    >
+      <div>
+        <h3 className="text-sm font-bold">大模型服务商与免费语音路由</h3>
+        <p className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
+          所有 API Key 经 AES-256-GCM 加密存库，界面始终脱敏显示，编辑留空不覆盖原密钥
+        </p>
+      </div>
+
+      {errorMsg && (
+        <div
+          role="alert"
+          className="rounded-xl px-3 py-2 text-xs"
+          style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
+        >
+          {errorMsg}
+        </div>
+      )}
+      {successMsg && (
+        <div
+          role="status"
+          className="rounded-xl px-3 py-2 text-xs"
+          style={{ backgroundColor: 'var(--green-soft)', color: 'var(--green)' }}
+        >
+          {successMsg}
+        </div>
+      )}
+
+      {loading ? (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>
+          正在读取模型配置...
+        </p>
+      ) : providers.length === 0 ? (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>
+          暂未添加模型服务商，请在下方添加 OpenAI 兼容、Anthropic 或硅基流动语音源。
+        </p>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {providers.map((p) => (
+            <div
+              key={p.id}
+              className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl text-xs"
+              style={{ backgroundColor: 'var(--subtle-bg)' }}
+            >
+              <div className="min-w-0">
+                <div className="font-semibold truncate">{p.name}</div>
+                <div className="truncate" style={{ color: 'var(--muted)' }}>
+                  {p.kind} · {p.baseUrl} · 密钥 {p.apiKeyMask}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  aria-label={`编辑模型源 ${p.name}`}
+                  onClick={() => startEdit(p)}
+                  className="p-1.5 rounded-lg cursor-pointer"
+                  style={{ backgroundColor: 'var(--card-bg)' }}
+                >
+                  <Pencil size={13} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`删除模型源 ${p.name}`}
+                  onClick={() => void handleDeleteProvider(p.id)}
+                  className="p-1.5 rounded-lg cursor-pointer"
+                  style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* 新增 / 编辑模型服务商表单 */}
+      <form
+        onSubmit={handleSaveProvider}
+        className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t"
+        style={{ borderColor: 'var(--border-soft)' }}
+      >
+        <input
+          type="text"
+          required
+          placeholder="服务商名称（如：硅基流动）"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className="px-3 py-2 rounded-xl border text-xs"
+          style={{
+            backgroundColor: 'var(--canvas-bg)',
+            borderColor: 'var(--border)',
+          }}
+        />
+        <select
+          aria-label="服务商协议类型"
+          value={kind}
+          onChange={(e) => setKind(e.target.value as ProviderKind)}
+          className="px-3 py-2 rounded-xl border text-xs"
+          style={{
+            backgroundColor: 'var(--canvas-bg)',
+            borderColor: 'var(--border)',
+          }}
+        >
+          <option value="openai_compat">OpenAI 兼容接口</option>
+          <option value="siliconflow_asr">硅基流动语音转文字</option>
+          <option value="anthropic_compat">Anthropic 兼容接口</option>
+        </select>
+        <input
+          type="url"
+          required
+          placeholder="接口地址（如 https://api.siliconflow.cn/v1）"
+          value={baseUrl}
+          onChange={(e) => setBaseUrl(e.target.value)}
+          className="px-3 py-2 rounded-xl border text-xs"
+          style={{
+            backgroundColor: 'var(--canvas-bg)',
+            borderColor: 'var(--border)',
+          }}
+        />
+        <input
+          type="password"
+          required={!editingId}
+          placeholder={
+            editingId
+              ? '新 API Key（留空则保持原密钥不变）'
+              : '输入 API Key（保存后加密隐藏）'
+          }
+          value={apiKeyInput}
+          onChange={(e) => setApiKeyInput(e.target.value)}
+          className="px-3 py-2 rounded-xl border text-xs"
+          style={{
+            backgroundColor: 'var(--canvas-bg)',
+            borderColor: 'var(--border)',
+          }}
+        />
+        <input
+          type="text"
+          placeholder="可用模型列表（逗号分隔，可选）"
+          value={modelsCsv}
+          onChange={(e) => setModelsCsv(e.target.value)}
+          className="px-3 py-2 rounded-xl border text-xs md:col-span-2"
+          style={{
+            backgroundColor: 'var(--canvas-bg)',
+            borderColor: 'var(--border)',
+          }}
+        />
+        <div className="flex items-center gap-2 md:col-span-2">
+          <button
+            type="submit"
+            className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold cursor-pointer"
+            style={{
+              backgroundColor: 'var(--ink-btn)',
+              color: 'var(--ink-btn-text)',
+            }}
+          >
+            <Plus size={14} />
+            <span>{editingId ? '保存修改' : '保存模型服务商'}</span>
+          </button>
+          {editingId && (
+            <button
+              type="button"
+              onClick={resetForm}
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-full text-xs border cursor-pointer"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <X size={13} />
+              <span>取消编辑</span>
+            </button>
+          )}
+        </div>
+      </form>
+
+      {/* 按用途分层指派模型 */}
+      {providers.length > 0 && (
+        <form
+          onSubmit={handleSaveRoute}
+          className="pt-3 border-t flex flex-col gap-2"
+          style={{ borderColor: 'var(--border-soft)' }}
+        >
+          <div className="text-xs font-semibold">分层模型指派</div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+            <select
+              aria-label="路由用途"
+              value={routePurpose}
+              onChange={(e) => setRoutePurpose(e.target.value as ModelPurpose)}
+              className="px-3 py-2 rounded-xl border text-xs"
+              style={{
+                backgroundColor: 'var(--canvas-bg)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              {(Object.keys(PURPOSE_LABELS) as ModelPurpose[]).map((p) => (
+                <option key={p} value={p}>
+                  {PURPOSE_LABELS[p]}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="指定服务商"
+              value={routeProviderId}
+              onChange={(e) => setRouteProviderId(e.target.value)}
+              className="px-3 py-2 rounded-xl border text-xs"
+              style={{
+                backgroundColor: 'var(--canvas-bg)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              {providers.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              required
+              placeholder="模型名（如 FunAudioLLM/SenseVoiceSmall）"
+              value={routeModelName}
+              onChange={(e) => setRouteModelName(e.target.value)}
+              className="px-3 py-2 rounded-xl border text-xs"
+              style={{
+                backgroundColor: 'var(--canvas-bg)',
+                borderColor: 'var(--border)',
+              }}
+            />
+          </div>
+          <button
+            type="submit"
+            className="self-start px-4 py-1.5 rounded-full text-xs font-semibold border cursor-pointer"
+            style={{
+              backgroundColor: 'var(--subtle-bg)',
+              borderColor: 'var(--border)',
+            }}
+          >
+            更新分层指派
+          </button>
+
+          {routes.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {routes.map((r) => (
+                <span
+                  key={r.purpose}
+                  className="text-[11px] px-2.5 py-1 rounded-full"
+                  style={{
+                    backgroundColor: 'var(--subtle-bg)',
+                    color: 'var(--text-2)',
+                  }}
+                >
+                  {PURPOSE_LABELS[r.purpose]}：{r.modelName}
+                </span>
+              ))}
+            </div>
+          )}
+        </form>
+      )}
+    </section>
+  );
+}

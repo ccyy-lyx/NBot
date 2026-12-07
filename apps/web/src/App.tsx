@@ -1,0 +1,1400 @@
+/**
+ * NBot 前端应用根组件（apps/web）
+ * 职责：挂载 AuthProvider、管理轻量 History 路由、深浅色主题与实时三端同步会话流，
+ * 串联认证页、双视角主框架、手机/桌面侧栏直开多助手单聊、流式对话（带 streamId 防交错与主人重试）及设置页。
+ */
+import { Sparkles } from 'lucide-react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import {
+  BUILTIN_WORKFLOW_SKILLS,
+  type AvatarColor,
+  type BotDto,
+  type ChatMessageDto,
+  type CodeAgentStatusDto,
+  type CodeApprovalDto,
+  type CodeApprovalStatus,
+  type CodeMessageDto,
+  type CodeSessionDto,
+  type CodeWorkspaceStatusDto,
+  type ConversationDto,
+  type GroupCollabStateDto,
+  type GroupMode,
+  type MemoryDto,
+  type WorkflowSkillId,
+  type WorkflowSkillMeta,
+  type WsMemoryExtractedPayload,
+} from '@nbot/shared';
+import { AppShell } from './components/AppShell';
+import { BotAvatar } from './components/BotAvatar';
+import { ChatThread, type ChatDisplayError } from './components/ChatThread';
+import { CodeThread } from './components/CodeThread';
+import { CreateGroupModal } from './components/CreateGroupModal';
+import { GroupCollabPopover } from './components/GroupCollabPopover';
+import { MemoryInlineToast } from './components/MemoryInlineToast';
+import { MentionPicker } from './components/MentionPicker';
+import type { SidebarItem } from './components/Sidebar';
+import {
+  AuthProvider,
+  isPathForbiddenForUser,
+  useAuth,
+  type StoredSession,
+} from './context/AuthContext';
+import { useTheme } from './hooks/useTheme';
+import { ApiClientError } from './lib/api';
+import {
+  registerNotificationClickHandler,
+  showApprovalNotification,
+} from './lib/nativeBridge';
+import { AuthPage } from './pages/AuthPage';
+import { SettingsPage } from './pages/SettingsPage';
+
+interface AppRouterProps {
+  initialPath?: string;
+}
+
+interface StreamSlot {
+  streamId?: number;
+  pending: boolean;
+  text: string;
+  botName?: string;
+  botColor?: AvatarColor;
+}
+
+function makeRetryMsgId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function AppContent({ initialPath }: AppRouterProps) {
+  const { user, api, subscribeWs } = useAuth();
+  const { theme, toggleTheme } = useTheme();
+  const [pathname, setPathname] = useState<string>(
+    () => initialPath ?? window.location.pathname
+  );
+  const userId = user?.id ?? null;
+  const isOwnerRole = user?.role === 'owner';
+  const prevUserIdRef = useRef<string | null>(userId);
+
+  const [bots, setBots] = useState<BotDto[]>([]);
+  const [conversations, setConversations] = useState<ConversationDto[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [messagesByConv, setMessagesByConv] = useState<
+    Record<string, ChatMessageDto[]>
+  >({});
+  const [streamingByConv, setStreamingByConv] = useState<
+    Record<string, StreamSlot>
+  >({});
+  const [draftByConv, setDraftByConv] = useState<Record<string, string>>({});
+  const [errorByConv, setErrorByConv] = useState<
+    Record<string, ChatDisplayError | null>
+  >({});
+  const [lastUserMsgByConv, setLastUserMsgByConv] = useState<
+    Record<string, string>
+  >({});
+  /** 按消息 ID 绑定后台静默提炼的记忆轻提示，支持对话内一键修改/删除 */
+  const [extractedByMsgId, setExtractedByMsgId] = useState<
+    Record<string, MemoryDto[]>
+  >({});
+  /** 群聊实时协作进度、多人发起讨论开关、已选 @ 助手与新建群聊弹窗开关 */
+  const [collabByConv, setCollabByConv] = useState<
+    Record<string, GroupCollabStateDto | null>
+  >({});
+  const [triggerCollabArmedByConv, setTriggerCollabArmedByConv] = useState<
+    Record<string, boolean>
+  >({});
+  const [mentionsByConv, setMentionsByConv] = useState<
+    Record<string, string[]>
+  >({});
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  /** 主人专属 Code 远程工作台状态（家人角色绝不拉取或挂载） */
+  const [codeStatus, setCodeStatus] = useState<CodeWorkspaceStatusDto | null>(
+    null
+  );
+  const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
+  const [activeCodeSessionId, setActiveCodeSessionId] = useState<string | null>(
+    null
+  );
+  const [codeMessagesBySession, setCodeMessagesBySession] = useState<
+    Record<string, CodeMessageDto[]>
+  >({});
+  const [codeApprovals, setCodeApprovals] = useState<CodeApprovalDto[]>([]);
+  const [codeWorkflowSkills, setCodeWorkflowSkills] = useState<
+    readonly WorkflowSkillMeta[]
+  >(BUILTIN_WORKFLOW_SKILLS);
+  const [codeStreamBySession, setCodeStreamBySession] = useState<
+    Record<string, string>
+  >({});
+  const [codeDraftBySession, setCodeDraftBySession] = useState<
+    Record<string, string>
+  >({});
+  const [codeSkillBySession, setCodeSkillBySession] = useState<
+    Record<string, WorkflowSkillId>
+  >({});
+  const [codeErrorBySession, setCodeErrorBySession] = useState<
+    Record<string, string | null>
+  >({});
+  const [codeConcurrentBySession, setCodeConcurrentBySession] = useState<
+    Record<string, number>
+  >({});
+  /** 仅主人可见的异地加密备份失败告警条（普通家人严禁挂载与接收） */
+  const [backupFailedAlert, setBackupFailedAlert] = useState<{
+    message: string;
+    detail?: string;
+  } | null>(null);
+  // 记录已收尾与最新看到的 streamId，防止 HTTP 201 回执晚于快速 WS chat.done/chat.error 复活「思考中...」气泡
+  const settledStreamIdRef = useRef<Record<string, number>>({});
+  const latestStreamIdRef = useRef<Record<string, number>>({});
+  // 按会话递增协作态版本号，丢弃晚到的 GET /collab 过期响应防止覆盖实时 WS 状态
+  const collabVersionRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = useCallback((nextPath: string) => {
+    setPathname(nextPath);
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+  }, []);
+
+  useEffect(() => {
+    const prevId = prevUserIdRef.current;
+    prevUserIdRef.current = user?.id ?? null;
+    if (!prevId && user && isPathForbiddenForUser(pathname, user)) {
+      navigate('/');
+    }
+  }, [user, pathname, navigate]);
+
+  const refreshLists = useCallback(async () => {
+    if (!userId) return;
+    try {
+      const [bRes, cRes] = await Promise.all([
+        api.listBots(),
+        api.listConversations(),
+      ]);
+      const nextBots = Array.isArray(bRes?.items) ? bRes.items : [];
+      const nextConvs = Array.isArray(cRes?.items) ? cRes.items : [];
+      setBots(nextBots);
+      setConversations(nextConvs);
+      // 若当前选中的单聊因助手改仅主人可见而被过滤，及时清除选中避免残留在失效窗口
+      setActiveConvId((cur) =>
+        cur && !nextConvs.some((c) => c.id === cur) ? null : cur
+      );
+    } catch {
+      // 无网络或离线态保持现有列表不崩溃
+    }
+  }, [api, userId]);
+
+  const refreshCodeWorkspace = useCallback(async () => {
+    if (!userId || !isOwnerRole) return;
+    try {
+      const [st, sRes, apvRes, wfRes, bkRes] = await Promise.all([
+        api.getCodeStatus(),
+        api.listCodeSessions(),
+        api.listCodeApprovals(),
+        api.getCodeWorkflows(),
+        api.listBackupRuns().catch(() => null),
+      ]);
+      if (st) setCodeStatus(st);
+      const nextSessions = Array.isArray(sRes?.items) ? sRes.items : [];
+      setCodeSessions(nextSessions);
+      setActiveCodeSessionId((cur) =>
+        cur && nextSessions.some((s) => s.id === cur)
+          ? cur
+          : nextSessions[0]?.id ?? null
+      );
+      setCodeApprovals(Array.isArray(apvRes?.items) ? apvRes.items : []);
+      setCodeConcurrentBySession({});
+      if (Array.isArray(wfRes?.skills) && wfRes.skills.length === 10) {
+        setCodeWorkflowSkills(wfRes.skills);
+      }
+      if (bkRes?.lastFailedRun) {
+        setBackupFailedAlert({
+          message:
+            '最近一次异地加密备份失败，请前往「中枢设置」排查存储配置（本地数据完好无损）',
+          detail: bkRes.lastFailedRun.errorDetail ?? undefined,
+        });
+      }
+    } catch {
+      // 忽略网络瞬断
+    }
+  }, [api, userId, isOwnerRole]);
+
+  // 仅在 userId 真实变化（登出或切号）时清空全部用户态缓存；同账号静默续期/冷启动核验绝不误清草稿与流式回复
+  useEffect(() => {
+    setBots([]);
+    setConversations([]);
+    setActiveConvId(null);
+    setMessagesByConv({});
+    setStreamingByConv({});
+    setDraftByConv({});
+    setErrorByConv({});
+    setLastUserMsgByConv({});
+    setExtractedByMsgId({});
+    setCollabByConv({});
+    setTriggerCollabArmedByConv({});
+    setMentionsByConv({});
+    setCreateGroupOpen(false);
+    setCodeStatus(null);
+    setCodeSessions([]);
+    setActiveCodeSessionId(null);
+    setCodeMessagesBySession({});
+    setCodeApprovals([]);
+    setCodeWorkflowSkills(BUILTIN_WORKFLOW_SKILLS);
+    setCodeStreamBySession({});
+    setCodeDraftBySession({});
+    setCodeSkillBySession({});
+    setCodeErrorBySession({});
+    setCodeConcurrentBySession({});
+    setBackupFailedAlert(null);
+    settledStreamIdRef.current = {};
+    latestStreamIdRef.current = {};
+    collabVersionRef.current = {};
+
+    if (!userId) {
+      return;
+    }
+    void refreshLists();
+    if (isOwnerRole) {
+      void refreshCodeWorkspace();
+    }
+  }, [userId, isOwnerRole, refreshLists, refreshCodeWorkspace]);
+
+  // S13 安卓原生端点击本地待审批通知直达对应 Code 会话（仅主人启用，并主动刷新工作台以防会话尚未缓存）
+  useEffect(() => {
+    if (!userId || !isOwnerRole) return;
+    return registerNotificationClickHandler((sessionId) => {
+      setActiveCodeSessionId(sessionId);
+      navigate('/code');
+      void refreshCodeWorkspace();
+    });
+  }, [userId, isOwnerRole, navigate, refreshCodeWorkspace]);
+
+  // 主人切换 Code 会话时加载历史消息与改动事件（离线同样可读）
+  useEffect(() => {
+    if (!userId || !isOwnerRole || !activeCodeSessionId) return;
+    let active = true;
+    api
+      .listCodeMessages(activeCodeSessionId)
+      .then((res) => {
+        if (!active) return;
+        setCodeMessagesBySession((prev) => ({
+          ...prev,
+          [activeCodeSessionId]: Array.isArray(res?.items) ? res.items : [],
+        }));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [api, userId, isOwnerRole, activeCodeSessionId]);
+
+  // 加载选中会话历史消息（失败时明确写入错误提示，绝不静默吞错呈现假空态）
+  useEffect(() => {
+    if (!userId || !activeConvId) return;
+    let active = true;
+    api
+      .listMessages(activeConvId)
+      .then((res) => {
+        if (!active) return;
+        setMessagesByConv((prev) => ({
+          ...prev,
+          [activeConvId]: Array.isArray(res?.items) ? res.items : [],
+        }));
+      })
+      .catch((err) => {
+        if (!active) return;
+        setErrorByConv((prev) => ({
+          ...prev,
+          [activeConvId]:
+            err instanceof ApiClientError
+              ? { userMessage: err.userMessage, detailMessage: err.message }
+              : { userMessage: '历史消息加载失败，请稍后重试' },
+        }));
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, userId, activeConvId]);
+
+  // 订阅实时三端同步事件（通过 streamId 忽略已过期的旧流结束/报错事件，防止破坏新流）
+  useEffect(() => {
+    if (!userId) return;
+    return subscribeWs((event) => {
+      const p = (event.payload ?? {}) as Record<string, unknown>;
+      const convId = typeof p.conversationId === 'string' ? p.conversationId : '';
+      const evStreamId =
+        typeof p.streamId === 'number' ? p.streamId : undefined;
+
+      if (event.type === 'chat.message' && convId && p.message) {
+        const msg = p.message as ChatMessageDto;
+        setMessagesByConv((prev) => {
+          const list = prev[convId] ?? [];
+          if (list.some((m) => m.id === msg.id)) return prev;
+          return { ...prev, [convId]: [...list, msg] };
+        });
+      } else if (event.type === 'chat.delta' && convId) {
+        const delta = typeof p.delta === 'string' ? p.delta : '';
+        const botName = typeof p.botName === 'string' ? p.botName : undefined;
+        const botColor =
+          typeof p.botColor === 'string'
+            ? (p.botColor as AvatarColor)
+            : undefined;
+        if (evStreamId !== undefined) {
+          latestStreamIdRef.current[convId] = Math.max(
+            latestStreamIdRef.current[convId] ?? 0,
+            evStreamId
+          );
+        }
+        setStreamingByConv((prev) => {
+          const cur = prev[convId];
+          if (
+            cur?.streamId !== undefined &&
+            evStreamId !== undefined &&
+            evStreamId < cur.streamId
+          ) {
+            return prev;
+          }
+          const resetText =
+            cur?.streamId !== undefined &&
+            evStreamId !== undefined &&
+            evStreamId > cur.streamId;
+          return {
+            ...prev,
+            [convId]: {
+              streamId: evStreamId ?? cur?.streamId,
+              pending: true,
+              text: (resetText ? '' : cur?.text ?? '') + delta,
+              botName: botName ?? cur?.botName,
+              botColor: botColor ?? cur?.botColor,
+            },
+          };
+        });
+      } else if (event.type === 'chat.done' && convId) {
+        if (evStreamId !== undefined) {
+          settledStreamIdRef.current[convId] = Math.max(
+            settledStreamIdRef.current[convId] ?? 0,
+            evStreamId
+          );
+          latestStreamIdRef.current[convId] = Math.max(
+            latestStreamIdRef.current[convId] ?? 0,
+            evStreamId
+          );
+        }
+        setStreamingByConv((prev) => {
+          const cur = prev[convId];
+          if (
+            cur?.streamId !== undefined &&
+            evStreamId !== undefined &&
+            evStreamId < cur.streamId
+          ) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[convId];
+          return next;
+        });
+        const doneMsg = p.message as ChatMessageDto | null | undefined;
+        if (doneMsg) {
+          setMessagesByConv((prev) => {
+            const list = prev[convId] ?? [];
+            if (list.some((m) => m.id === doneMsg.id)) return prev;
+            return { ...prev, [convId]: [...list, doneMsg] };
+          });
+        }
+      } else if (event.type === 'chat.stopped' && convId) {
+        setStreamingByConv((prev) => {
+          const next = { ...prev };
+          delete next[convId];
+          return next;
+        });
+      } else if (event.type === 'chat.error' && convId) {
+        const latestSeen = latestStreamIdRef.current[convId] ?? 0;
+        if (evStreamId !== undefined) {
+          settledStreamIdRef.current[convId] = Math.max(
+            settledStreamIdRef.current[convId] ?? 0,
+            evStreamId
+          );
+          if (evStreamId < latestSeen) {
+            // 过期旧流错误直接丢弃，绝不清除新流或污染错误横幅
+            return;
+          }
+          latestStreamIdRef.current[convId] = evStreamId;
+        }
+        setStreamingByConv((prev) => {
+          const cur = prev[convId];
+          if (
+            cur?.streamId !== undefined &&
+            evStreamId !== undefined &&
+            evStreamId < cur.streamId
+          ) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[convId];
+          return next;
+        });
+        setErrorByConv((prev) => ({
+          ...prev,
+          [convId]: {
+            userMessage:
+              typeof p.userMessage === 'string'
+                ? p.userMessage
+                : '助手暂时开小差了，请稍后再试',
+            detailMessage:
+              typeof p.message === 'string' ? p.message : undefined,
+          },
+        }));
+      } else if (event.type === 'memory.extracted') {
+        const payload = event.payload as WsMemoryExtractedPayload | undefined;
+        if (payload?.messageId && payload?.memory) {
+          setExtractedByMsgId((prev) => {
+            const list = prev[payload.messageId] ?? [];
+            if (list.some((m) => m.id === payload.memory.id)) return prev;
+            return { ...prev, [payload.messageId]: [...list, payload.memory] };
+          });
+        }
+      } else if (event.type === 'memory.updated') {
+        const action = p.action;
+        const memoryId = typeof p.memoryId === 'string' ? p.memoryId : '';
+        const updatedMem = p.memory as MemoryDto | undefined;
+        if (memoryId) {
+          setExtractedByMsgId((prev) => {
+            const next: Record<string, MemoryDto[]> = {};
+            for (const [mid, list] of Object.entries(prev)) {
+              if (action === 'deleted') {
+                const filtered = list.filter((m) => m.id !== memoryId);
+                if (filtered.length > 0) next[mid] = filtered;
+              } else if (updatedMem) {
+                next[mid] = list.map((m) =>
+                  m.id === memoryId ? updatedMem : m
+                );
+              } else {
+                next[mid] = list;
+              }
+            }
+            return next;
+          });
+        }
+      } else if (event.type === 'group.collab.state' && convId) {
+        const state = event.payload as GroupCollabStateDto;
+        collabVersionRef.current[convId] =
+          (collabVersionRef.current[convId] ?? 0) + 1;
+        setCollabByConv((prev) => ({
+          ...prev,
+          [convId]: state.status === 'running' ? state : null,
+        }));
+        if (state.status !== 'running') {
+          setStreamingByConv((prev) => {
+            const next = { ...prev };
+            delete next[convId];
+            return next;
+          });
+        }
+      } else if (event.type === 'conversation.mode_changed' && convId) {
+        const nextMode = p.groupMode as GroupMode | undefined;
+        const nextCoord =
+          typeof p.coordinatorBotId === 'string' ? p.coordinatorBotId : null;
+        const nextRounds =
+          typeof p.maxRounds === 'number' ? p.maxRounds : undefined;
+        if (nextMode) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === convId
+                ? {
+                    ...c,
+                    groupMode: nextMode,
+                    coordinatorBotId: nextCoord,
+                    maxRounds: nextRounds ?? c.maxRounds,
+                  }
+                : c
+            )
+          );
+        }
+      } else if (event.type === 'conversation.created' && p.conversation) {
+        const createdConv = p.conversation as ConversationDto;
+        setConversations((prev) =>
+          prev.some((c) => c.id === createdConv.id)
+            ? prev
+            : [createdConv, ...prev]
+        );
+      } else if (event.type === 'bot.visibility_changed') {
+        void refreshLists();
+      } else if (isOwnerRole && event.type === 'worker.status') {
+        const nextOnline = Boolean(p.online);
+        setCodeStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                online: nextOnline,
+                agents:
+                  (p.agents as Record<
+                    keyof CodeWorkspaceStatusDto['agents'],
+                    CodeAgentStatusDto
+                  >) ?? prev.agents,
+                lastSeenAt:
+                  typeof p.lastSeenAt === 'string'
+                    ? p.lastSeenAt
+                    : prev.lastSeenAt,
+              }
+            : prev
+        );
+      } else if (isOwnerRole && event.type === 'code.stream') {
+        const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+        const kind = typeof p.kind === 'string' ? p.kind : '';
+        const content = typeof p.content === 'string' ? p.content : '';
+        if (sid) {
+          if (kind === 'text' || kind === 'thought') {
+            setCodeStreamBySession((prev) => ({
+              ...prev,
+              [sid]: (prev[sid] ?? '') + content,
+            }));
+          } else if (kind === 'done' || kind === 'error') {
+            setCodeStreamBySession((prev) => {
+              const next = { ...prev };
+              delete next[sid];
+              return next;
+            });
+            void api
+              .listCodeMessages(sid)
+              .then((res) =>
+                setCodeMessagesBySession((prev) => ({
+                  ...prev,
+                  [sid]: Array.isArray(res?.items) ? res.items : [],
+                }))
+              )
+              .catch(() => undefined);
+            void refreshCodeWorkspace();
+          }
+        }
+      } else if (isOwnerRole && event.type === 'code.approval.requested') {
+        const approval = p.approval as CodeApprovalDto | undefined;
+        if (approval?.id) {
+          setCodeApprovals((prev) =>
+            prev.some((a) => a.id === approval.id) ? prev : [approval, ...prev]
+          );
+          setCodeSessions((prev) =>
+            prev.map((s) =>
+              s.id === approval.codeSessionId
+                ? { ...s, status: 'waiting_approval' }
+                : s
+            )
+          );
+          void showApprovalNotification({
+            approvalId: approval.id,
+            sessionId: approval.codeSessionId,
+            title: 'NBot · Code 敏感操作待审批',
+            body: `${approval.projectName ?? '本地项目'} 请求 ${approval.targetPath || approval.commandText || '敏感改动'}，点击查看 Diff`,
+          });
+        }
+      } else if (isOwnerRole && event.type === 'code.approval.resolved') {
+        const approvalId =
+          typeof p.approvalId === 'string' ? p.approvalId : '';
+        const nextStatus = p.status as CodeApprovalStatus | undefined;
+        const resolvedSid =
+          typeof p.codeSessionId === 'string'
+            ? p.codeSessionId
+            : typeof p.sessionId === 'string'
+              ? p.sessionId
+              : '';
+        if (approvalId && nextStatus) {
+          setCodeApprovals((prev) =>
+            prev.map((a) =>
+              a.id === approvalId ? { ...a, status: nextStatus } : a
+            )
+          );
+          if (resolvedSid) {
+            const nextSessionStatus =
+              nextStatus === 'interrupted_offline'
+                ? 'interrupted_offline'
+                : nextStatus === 'aborted'
+                  ? 'aborted'
+                  : 'running';
+            setCodeSessions((prev) =>
+              prev.map((s) =>
+                s.id === resolvedSid ? { ...s, status: nextSessionStatus } : s
+              )
+            );
+            if (
+              nextSessionStatus === 'aborted' ||
+              nextSessionStatus === 'interrupted_offline'
+            ) {
+              setCodeConcurrentBySession((prev) => {
+                const next = { ...prev };
+                delete next[resolvedSid];
+                return next;
+              });
+            }
+          }
+        }
+      } else if (isOwnerRole && event.type === 'backup.failed') {
+        const msg =
+          typeof p.userMessage === 'string' && p.userMessage.trim()
+            ? p.userMessage
+            : '异地加密备份失败，请前往中枢设置排查存储配置（本地数据未受影响）';
+        const detail =
+          typeof p.errorDetail === 'string' ? p.errorDetail : undefined;
+        setBackupFailedAlert({ message: msg, detail });
+      }
+    });
+  }, [userId, isOwnerRole, api, subscribeWs, refreshLists, refreshCodeWorkspace]);
+
+  const sidebarItems = useMemo<SidebarItem[]>(() => {
+    const items: SidebarItem[] = [];
+    if (isOwnerRole) {
+      const pendingBySession = new Map<string, number>();
+      for (const a of codeApprovals) {
+        if (a.status === 'pending') {
+          pendingBySession.set(
+            a.codeSessionId,
+            (pendingBySession.get(a.codeSessionId) ?? 0) + 1
+          );
+        }
+      }
+      for (const s of codeSessions) {
+        const pendingCnt = pendingBySession.get(s.id) ?? 0;
+        if (pendingCnt > 0) {
+          items.push({
+            id: `code:${s.id}`,
+            title: s.title,
+            subtitle: `${pendingCnt} 条敏感改动待审批`,
+            attention: true,
+            group: 'code_pending',
+          });
+        } else {
+          items.push({
+            id: `code:${s.id}`,
+            title: s.title,
+            subtitle: `${s.projectName ?? 'Code'} · ${s.status === 'running' ? '执行中' : '就绪'}`,
+            group: 'active',
+          });
+        }
+      }
+    }
+
+    for (const c of conversations) {
+      const groupBots =
+        c.kind === 'group'
+          ? c.members
+              .filter((m) => m.memberType === 'bot')
+              .map((m) => ({
+                id: m.id,
+                name: m.name,
+                avatarColor: m.avatarColor,
+              }))
+          : undefined;
+      items.push({
+        id: c.id,
+        title: c.title,
+        subtitle:
+          c.kind === 'group'
+            ? `模式 ${c.groupMode} · ${c.members.length} 成员`
+            : 'AI 助手单聊',
+        groupBots,
+        group: 'chat',
+      });
+    }
+    return items;
+  }, [conversations, isOwnerRole, codeSessions, codeApprovals]);
+
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeConvId) ?? null,
+    [conversations, activeConvId]
+  );
+  const activeConvKind = activeConversation?.kind ?? null;
+
+  // 仅在切换群聊会话时拉取活跃协作状态，并按版本号丢弃晚到响应避免覆盖实时 WS 进度
+  useEffect(() => {
+    if (!userId || !activeConvId || activeConvKind !== 'group') {
+      return;
+    }
+    const targetConvId = activeConvId;
+    const reqVersion = (collabVersionRef.current[targetConvId] ?? 0) + 1;
+    collabVersionRef.current[targetConvId] = reqVersion;
+    let active = true;
+    api
+      .getConversationCollab(targetConvId)
+      .then((res) => {
+        if (!active || collabVersionRef.current[targetConvId] !== reqVersion) {
+          return;
+        }
+        setCollabByConv((prev) => ({
+          ...prev,
+          [targetConvId]: res?.active ?? null,
+        }));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [api, userId, activeConvId, activeConvKind]);
+
+  const handleOpenBotDm = async (bot: BotDto) => {
+    try {
+      const conv = await api.createConversation({
+        kind: 'dm',
+        title: bot.name,
+        memberUserIds: [],
+        botIds: [bot.id],
+      });
+      setConversations((prev) =>
+        prev.some((c) => c.id === conv.id) ? prev : [conv, ...prev]
+      );
+      setActiveConvId(conv.id);
+      navigate('/');
+    } catch (err) {
+      if (activeConvId) {
+        setErrorByConv((prev) => ({
+          ...prev,
+          [activeConvId]:
+            err instanceof ApiClientError
+              ? { userMessage: err.userMessage, detailMessage: err.message }
+              : { userMessage: '打开对话失败，请稍后重试' },
+        }));
+      }
+    }
+  };
+
+  const sendToConversation = async (
+    conv: ConversationDto,
+    content: string,
+    clientMsgId: string
+  ) => {
+    const cid = conv.id;
+    const primaryBot = conv.members.find((m) => m.memberType === 'bot');
+    setErrorByConv((prev) => ({ ...prev, [cid]: null }));
+    setLastUserMsgByConv((prev) => ({ ...prev, [cid]: content }));
+
+    // 单聊发消息立即进入首包等待态，确保 30s 首包等待期内用户随时可点「停止生成」
+    if (conv.kind === 'dm') {
+      setStreamingByConv((prev) => ({
+        ...prev,
+        [cid]: {
+          streamId: prev[cid]?.streamId,
+          pending: true,
+          text: '',
+          botName: primaryBot?.name,
+          botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
+        },
+      }));
+    }
+
+    try {
+      const groupBots = conv.members.filter((m) => m.memberType === 'bot');
+      // 仅保留正文中仍然实际存在的 @助手名，彻底杜绝删字后仍残留幽灵 mentionBotIds 误唤醒助手
+      const botIdsInText = new Set(
+        groupBots.filter((b) => content.includes(`@${b.name}`)).map((b) => b.id)
+      );
+      const retainedPicked = (mentionsByConv[cid] ?? []).filter((id) =>
+        botIdsInText.has(id)
+      );
+      const mentionBotIds =
+        conv.kind === 'group'
+          ? Array.from(new Set([...retainedPicked, ...botIdsInText]))
+          : [];
+      const triggerCollab =
+        conv.kind === 'group' ? Boolean(triggerCollabArmedByConv[cid]) : false;
+
+      const res = await api.sendMessage(cid, {
+        content,
+        clientMsgId,
+        mentionBotIds,
+        triggerCollab,
+      });
+      if (conv.kind === 'group') {
+        setTriggerCollabArmedByConv((prev) => ({ ...prev, [cid]: false }));
+        setMentionsByConv((prev) => ({ ...prev, [cid]: [] }));
+      }
+      if (conv.kind === 'dm' && res.streamId !== undefined) {
+        const ackStreamId = res.streamId;
+        latestStreamIdRef.current[cid] = Math.max(
+          latestStreamIdRef.current[cid] ?? 0,
+          ackStreamId
+        );
+        setStreamingByConv((prev) => {
+          const cur = prev[cid];
+          // 若 WS 的 chat.done / chat.error / chat.stopped 已先到达清除了槽位，或该流已收尾，或更新流已占位，严禁复活旧流
+          if (!cur) return prev;
+          if ((settledStreamIdRef.current[cid] ?? 0) >= ackStreamId) {
+            const next = { ...prev };
+            delete next[cid];
+            return next;
+          }
+          if (cur.streamId !== undefined && ackStreamId < cur.streamId) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [cid]: {
+              streamId: ackStreamId,
+              pending: true,
+              text: cur.streamId === ackStreamId ? cur.text : '',
+              botName: primaryBot?.name,
+              botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
+            },
+          };
+        });
+      }
+      setMessagesByConv((prev) => {
+        const list = prev[cid] ?? [];
+        if (list.some((m) => m.id === res.userMessage.id)) {
+          return prev;
+        }
+        return { ...prev, [cid]: [...list, res.userMessage] };
+      });
+    } catch (err) {
+      setStreamingByConv((prev) => {
+        const next = { ...prev };
+        delete next[cid];
+        return next;
+      });
+      setErrorByConv((prev) => ({
+        ...prev,
+        [cid]:
+          err instanceof ApiClientError
+            ? { userMessage: err.userMessage, detailMessage: err.message }
+            : { userMessage: '消息发送失败，请稍后重试' },
+      }));
+      throw err;
+    }
+  };
+
+  if (!user) {
+    return <AuthPage theme={theme} onToggleTheme={toggleTheme} />;
+  }
+
+  const isOwner = user.role === 'owner';
+
+  return (
+    <>
+      <AppShell
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        currentPath={pathname}
+        onNavigate={navigate}
+        sidebarItems={sidebarItems}
+        availableBots={bots}
+        activeItemId={
+          pathname.startsWith('/code') && activeCodeSessionId
+            ? `code:${activeCodeSessionId}`
+            : activeConvId
+        }
+        onSelectItem={(id) => {
+          if (id.startsWith('code:') && isOwner) {
+            setActiveCodeSessionId(id.slice(5));
+            navigate('/code');
+            return;
+          }
+          setActiveConvId(id);
+          navigate('/');
+        }}
+        onSelectBot={(bot) => void handleOpenBotDm(bot)}
+        onNewGroup={() => setCreateGroupOpen(true)}
+        workerOnline={isOwner ? Boolean(codeStatus?.online) : false}
+        renderMain={(nav) => {
+        const ownerBackupBanner =
+          isOwner && backupFailedAlert ? (
+            <div
+              role="alert"
+              className="px-4 py-2 border-b flex items-center justify-between gap-2 flex-wrap text-xs"
+              style={{
+                backgroundColor: 'var(--red-soft)',
+                borderColor: 'var(--border-soft)',
+                color: 'var(--red)',
+              }}
+            >
+              <span className="font-semibold">
+                {backupFailedAlert.message}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => navigate('/settings')}
+                  className="underline font-semibold cursor-pointer"
+                >
+                  前往备份设置
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBackupFailedAlert(null)}
+                  className="opacity-80 cursor-pointer"
+                >
+                  知道了
+                </button>
+              </div>
+            </div>
+          ) : null;
+
+        const wrapOwnerBanner = (content: ReactNode) => (
+          <div className="flex-1 flex flex-col min-h-0">
+            {ownerBackupBanner}
+            {content}
+          </div>
+        );
+
+        if (nav === 'settings') {
+          return wrapOwnerBanner(
+            <SettingsPage
+              onBotsChanged={() => void refreshLists()}
+              onWorkflowsChanged={(bundle) => {
+                if (Array.isArray(bundle.skills) && bundle.skills.length === 10) {
+                  setCodeWorkflowSkills(bundle.skills);
+                }
+              }}
+              onBackupSucceeded={() => setBackupFailedAlert(null)}
+            />
+          );
+        }
+
+        if (nav === 'code' && isOwner) {
+          const activeCodeSession =
+            codeSessions.find((s) => s.id === activeCodeSessionId) ??
+            codeSessions[0] ??
+            null;
+          const sid = activeCodeSession?.id ?? '';
+          const activeSkill: WorkflowSkillId =
+            (sid ? codeSkillBySession[sid] : undefined) ??
+            activeCodeSession?.activeWorkflowSkill ??
+            'auto';
+          const isActiveTurn =
+            activeCodeSession?.status === 'running' ||
+            activeCodeSession?.status === 'waiting_approval';
+          const sameProjectActive = activeCodeSession
+            ? Math.max(
+                isActiveTurn ? codeConcurrentBySession[sid] ?? 0 : 0,
+                codeSessions.filter(
+                  (s) =>
+                    s.projectId === activeCodeSession.projectId &&
+                    (s.status === 'running' || s.status === 'waiting_approval')
+                ).length,
+                codeStatus?.projects.find(
+                  (p) => p.id === activeCodeSession.projectId
+                )?.activeSessionCount ?? 0
+              )
+            : 0;
+
+          return wrapOwnerBanner(
+            <CodeThread
+              api={api}
+              status={codeStatus}
+              sessions={codeSessions}
+              activeSession={activeCodeSession}
+              messages={sid ? codeMessagesBySession[sid] ?? [] : []}
+              approvals={codeApprovals}
+              streamingText={sid ? codeStreamBySession[sid] ?? '' : ''}
+              workflowSkills={codeWorkflowSkills}
+              selectedWorkflowSkill={activeSkill}
+              draft={sid ? codeDraftBySession[sid] ?? '' : ''}
+              codeError={sid ? codeErrorBySession[sid] : null}
+              concurrentCount={sameProjectActive}
+              onSelectSession={(nextSid) => setActiveCodeSessionId(nextSid)}
+              onCreateSession={async (params) => {
+                const created = await api.createCodeSession({
+                  projectId: params.projectId,
+                  agentId: params.agentId,
+                  title: params.title,
+                  workflowSkill: 'auto',
+                });
+                setCodeSessions((prev) => [created, ...prev]);
+                setActiveCodeSessionId(created.id);
+                void refreshCodeWorkspace();
+              }}
+              onWorkflowSkillChange={(skill) => {
+                if (!sid) return;
+                setCodeSkillBySession((prev) => ({ ...prev, [sid]: skill }));
+              }}
+              onDraftChange={(next) => {
+                if (!sid) return;
+                setCodeDraftBySession((prev) => ({ ...prev, [sid]: next }));
+              }}
+              onSend={async (content, clientMsgId) => {
+                if (!sid) return;
+                setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
+                try {
+                  const res = await api.sendCodeMessage(sid, {
+                    content,
+                    workflowSkill: activeSkill,
+                    clientMsgId,
+                  });
+                  setCodeMessagesBySession((prev) => {
+                    const list = prev[sid] ?? [];
+                    if (list.some((m) => m.id === res.message.id)) return prev;
+                    return { ...prev, [sid]: [...list, res.message] };
+                  });
+                  setCodeConcurrentBySession((prev) => ({
+                    ...prev,
+                    [sid]: res.concurrentWarningCount,
+                  }));
+                  setCodeSessions((prev) =>
+                    prev.map((s) =>
+                      s.id === sid
+                        ? {
+                            ...s,
+                            activeWorkflowSkill: activeSkill,
+                            status: 'running',
+                          }
+                        : s
+                    )
+                  );
+                } catch (err) {
+                  setCodeErrorBySession((prev) => ({
+                    ...prev,
+                    [sid]:
+                      err instanceof ApiClientError
+                        ? err.userMessage
+                        : '发送 Code 任务失败，请稍后重试',
+                  }));
+                  throw err;
+                }
+              }}
+              onAbort={async () => {
+                if (!sid) return;
+                await api.abortCodeSession(sid);
+                setCodeSessions((prev) =>
+                  prev.map((s) =>
+                    s.id === sid ? { ...s, status: 'aborted' } : s
+                  )
+                );
+                setCodeApprovals((prev) =>
+                  prev.map((a) =>
+                    a.codeSessionId === sid && a.status === 'pending'
+                      ? { ...a, status: 'aborted' }
+                      : a
+                  )
+                );
+                setCodeConcurrentBySession((prev) => {
+                  const next = { ...prev };
+                  delete next[sid];
+                  return next;
+                });
+                setCodeStreamBySession((prev) => {
+                  const next = { ...prev };
+                  delete next[sid];
+                  return next;
+                });
+              }}
+              onDecideApproval={async (approvalId, decision) => {
+                const res = await api.decideCodeApproval(approvalId, decision);
+                const matched = codeApprovals.find((a) => a.id === approvalId);
+                const targetSid = matched?.codeSessionId ?? sid;
+                setCodeApprovals((prev) =>
+                  prev.map((a) => {
+                    if (a.id === approvalId) {
+                      return {
+                        ...a,
+                        status: res.status as CodeApprovalStatus,
+                        decidedAt: res.decidedAt,
+                      };
+                    }
+                    if (
+                      decision === 'abort' &&
+                      targetSid &&
+                      a.codeSessionId === targetSid &&
+                      a.status === 'pending'
+                    ) {
+                      return { ...a, status: 'aborted', decidedAt: res.decidedAt };
+                    }
+                    return a;
+                  })
+                );
+                if (targetSid) {
+                  setCodeSessions((prev) =>
+                    prev.map((s) =>
+                      s.id === targetSid
+                        ? {
+                            ...s,
+                            status: decision === 'abort' ? 'aborted' : 'running',
+                          }
+                        : s
+                    )
+                  );
+                  if (decision === 'abort') {
+                    setCodeConcurrentBySession((prev) => {
+                      const next = { ...prev };
+                      delete next[targetSid];
+                      return next;
+                    });
+                  }
+                }
+              }}
+              onInjectWorkflow={(projectId) =>
+                api.injectProjectWorkflow(projectId)
+              }
+              onProjectsChanged={() => void refreshCodeWorkspace()}
+            />
+          );
+        }
+
+        if (activeConversation) {
+          const cid = activeConversation.id;
+          const slot = streamingByConv[cid];
+          const retryContent = lastUserMsgByConv[cid];
+          const draft = draftByConv[cid] ?? '';
+          const isGroup = activeConversation.kind === 'group';
+          const groupBots = activeConversation.members.filter(
+            (m) => m.memberType === 'bot'
+          );
+          const groupHumanCount = activeConversation.members.filter(
+            (m) => m.memberType === 'user'
+          ).length;
+          const showDiscussBtn =
+            isGroup &&
+            groupHumanCount >= 2 &&
+            activeConversation.groupMode !== 'A';
+          const discussArmed = Boolean(triggerCollabArmedByConv[cid]);
+          // 允许中文字符紧贴输入 @ 唤醒助手选择器，同时排除邮箱地址片段
+          const showMentionPicker =
+            isGroup && /(?:^|[^A-Za-z0-9._-])@[^\s@]*$/.test(draft);
+
+          const handleStopActive = async () => {
+            try {
+              await api.stopConversation(cid);
+              setCollabByConv((prev) => ({ ...prev, [cid]: null }));
+            } catch (err) {
+              setErrorByConv((prev) => ({
+                ...prev,
+                [cid]:
+                  err instanceof ApiClientError
+                    ? {
+                        userMessage: err.userMessage,
+                        detailMessage: err.message,
+                      }
+                    : { userMessage: '停止生成请求失败，请重试' },
+              }));
+            }
+          };
+
+          return wrapOwnerBanner(
+            <ChatThread
+              key={cid}
+              api={api}
+              userRole={user.role}
+              conversation={activeConversation}
+              messages={messagesByConv[cid] ?? []}
+              isStreaming={Boolean(slot?.pending)}
+              streamingText={slot?.text ?? ''}
+              streamingBotName={slot?.botName}
+              streamingBotColor={slot?.botColor}
+              draft={draft}
+              onDraftChange={(next) =>
+                setDraftByConv((prev) => ({ ...prev, [cid]: next }))
+              }
+              onSend={(content, clientMsgId) =>
+                sendToConversation(activeConversation, content, clientMsgId)
+              }
+              onStop={handleStopActive}
+              chatError={errorByConv[cid]}
+              headerRightSlot={
+                isGroup ? (
+                  <GroupCollabPopover
+                    conversation={activeConversation}
+                    collabState={collabByConv[cid] ?? null}
+                    canEditMaxRounds={isOwner}
+                    onUpdateMode={async (patch) => {
+                      const updated = await api.updateConversationMode(
+                        cid,
+                        patch
+                      );
+                      setConversations((prev) =>
+                        prev.map((c) => (c.id === updated.id ? updated : c))
+                      );
+                    }}
+                    onStop={handleStopActive}
+                    triggerCollabArmed={discussArmed}
+                    onArmTriggerCollab={() =>
+                      setTriggerCollabArmedByConv((prev) => ({
+                        ...prev,
+                        [cid]: !prev[cid],
+                      }))
+                    }
+                  />
+                ) : undefined
+              }
+              aboveComposerSlot={
+                showMentionPicker ? (
+                  <MentionPicker
+                    bots={groupBots}
+                    visible={showMentionPicker}
+                    onSelect={(bot) => {
+                      setDraftByConv((prev) => {
+                        const cur = prev[cid] ?? '';
+                        const replaced = cur.replace(/@[^\s]*$/, `@${bot.name} `);
+                        return { ...prev, [cid]: replaced };
+                      });
+                      setMentionsByConv((prev) => ({
+                        ...prev,
+                        [cid]: Array.from(
+                          new Set([...(prev[cid] ?? []), bot.id])
+                        ),
+                      }));
+                    }}
+                  />
+                ) : undefined
+              }
+              composerLeftSlot={
+                showDiscussBtn ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTriggerCollabArmedByConv((prev) => ({
+                        ...prev,
+                        [cid]: !prev[cid],
+                      }))
+                    }
+                    aria-pressed={discussArmed}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border text-xs font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: discussArmed
+                        ? 'var(--ink-btn)'
+                        : 'var(--subtle-bg)',
+                      color: discussArmed
+                        ? 'var(--ink-btn-text)'
+                        : 'var(--text)',
+                      borderColor: discussArmed
+                        ? 'var(--ink-btn)'
+                        : 'var(--border)',
+                    }}
+                  >
+                    <Sparkles size={12} />
+                    <span>{discussArmed ? '已选发起讨论' : '发起讨论'}</span>
+                  </button>
+                ) : undefined
+              }
+              renderMessageFooter={(msg) => {
+                const mems = extractedByMsgId[msg.id];
+                if (!mems || mems.length === 0) return null;
+                return (
+                  <div className="flex flex-col gap-1">
+                    {mems.map((mem) => (
+                      <MemoryInlineToast
+                        key={mem.id}
+                        memory={mem}
+                        onEdit={async (memoryId, patch) => {
+                          const updated = await api.updateMemory(memoryId, patch);
+                          setExtractedByMsgId((prev) => ({
+                            ...prev,
+                            [msg.id]: (prev[msg.id] ?? []).map((item) =>
+                              item.id === memoryId ? updated : item
+                            ),
+                          }));
+                        }}
+                        onDelete={async (memoryId) => {
+                          await api.deleteMemory(memoryId);
+                          setExtractedByMsgId((prev) => ({
+                            ...prev,
+                            [msg.id]: (prev[msg.id] ?? []).filter(
+                              (item) => item.id !== memoryId
+                            ),
+                          }));
+                        }}
+                      />
+                    ))}
+                  </div>
+                );
+              }}
+              onRetry={
+                isOwner && retryContent
+                  ? () => {
+                      void sendToConversation(
+                        activeConversation,
+                        retryContent,
+                        makeRetryMsgId()
+                      ).catch(() => undefined);
+                    }
+                  : undefined
+              }
+            />
+          );
+        }
+
+        return wrapOwnerBanner(
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="max-w-md text-center flex flex-col items-center gap-4">
+              <BotAvatar color="teal" size={48} label="家庭生活助理" />
+              <h2 className="text-base font-bold">
+                欢迎来到 NBot，{user.displayName}
+              </h2>
+              <p
+                className="text-xs leading-relaxed"
+                style={{ color: 'var(--muted)' }}
+              >
+                当前暂无聊天记录。选择左侧或下方对家人开放的助手，即可开始文字或语音对话。
+              </p>
+              {bots.length > 0 && (
+                <div className="flex flex-wrap justify-center gap-2 pt-1">
+                  {bots.map((bot) => (
+                    <button
+                      key={bot.id}
+                      type="button"
+                      onClick={() => void handleOpenBotDm(bot)}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full border text-xs font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--card-bg)',
+                        borderColor: 'var(--border)',
+                      }}
+                    >
+                      <BotAvatar
+                        color={bot.avatarColor}
+                        size={20}
+                        label={bot.name}
+                      />
+                      <span>{bot.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      }}
+      />
+      <CreateGroupModal
+        open={createGroupOpen}
+        bots={bots}
+        onClose={() => setCreateGroupOpen(false)}
+        onCreated={(created) => {
+          setConversations((prev) =>
+            prev.some((c) => c.id === created.id) ? prev : [created, ...prev]
+          );
+          setActiveConvId(created.id);
+          navigate('/');
+        }}
+      />
+    </>
+  );
+}
+
+export interface AppProps {
+  initialSession?: StoredSession | null;
+  initialPath?: string;
+  disableAutoWs?: boolean;
+}
+
+export function App({
+  initialSession,
+  initialPath,
+  disableAutoWs = false,
+}: AppProps = {}) {
+  return (
+    <AuthProvider
+      initialSession={initialSession}
+      disableAutoWs={disableAutoWs}
+    >
+      <AppContent initialPath={initialPath} />
+    </AuthProvider>
+  );
+}
+
+export default App;

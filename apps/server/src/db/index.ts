@@ -1,0 +1,223 @@
+/**
+ * 数据库连接与双驱动底座（apps/server）
+ * 职责：生产环境直连 PostgreSQL 16（node-postgres），自动化测试与无真库本地开发自动启用嵌入式 PostgreSQL 兼容引擎（PGlite），
+ * 两者共享同一份 Drizzle SQL 迁移目录（apps/server/drizzle/*.sql）与单连接原子事务封装，确保 DDL、约束与查询 100% 真实执行。
+ */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { PGlite } from '@electric-sql/pglite';
+import {
+  drizzle as drizzlePg,
+  type NodePgDatabase,
+} from 'drizzle-orm/node-postgres';
+import { drizzle as drizzlePglite } from 'drizzle-orm/pglite';
+import pg from 'pg';
+
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const defaultMigrationsDir = path.resolve(currentDir, '../../drizzle');
+
+export type DatabaseDriver = 'postgres' | 'pglite';
+
+/** 事务内查询接口（保证多条 SQL 严格绑定在同一物理连接上） */
+export interface DbTx {
+  query<T extends Record<string, unknown> = Record<string, unknown>>(
+    sqlText: string,
+    params?: unknown[]
+  ): Promise<T[]>;
+  exec(sqlText: string): Promise<void>;
+}
+
+export interface DbContext extends DbTx {
+  readonly driver: DatabaseDriver;
+  readonly db: NodePgDatabase<Record<string, unknown>>;
+  /** 在单一数据库事务与单一连接内原子执行回调，遇异常自动回滚 */
+  withTransaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T>;
+  /** 按版本号顺序执行 apps/server/drizzle/*.sql 迁移脚本 */
+  runMigrations(migrationsDir?: string): Promise<string[]>;
+  /** 释放连接池或关闭嵌入式引擎 */
+  close(): Promise<void>;
+}
+
+export interface CreateDbOptions {
+  /** 连接串：postgres://... 走 PostgreSQL 16；pglite://memory 或 pglite://./path 走嵌入式 PG */
+  databaseUrl?: string;
+}
+
+/**
+ * 创建数据库上下文实例。
+ */
+export async function createDbContext(
+  options: CreateDbOptions = {}
+): Promise<DbContext> {
+  const configuredUrl = options.databaseUrl ?? process.env.DATABASE_URL;
+  // 生产环境严禁静默回退到内存数据库，防止重启丢数
+  if (!configuredUrl && process.env.NODE_ENV === 'production') {
+    throw new Error('生产环境必须配置 DATABASE_URL（PostgreSQL 16 连接串）');
+  }
+  const url = configuredUrl ?? 'pglite://memory';
+
+  // 以 pglite:// 开头或显式 memory 模式时使用嵌入式 PostgreSQL 兼容引擎
+  if (url.startsWith('pglite://') || url === ':memory:') {
+    const rawTarget = url.startsWith('pglite://')
+      ? url.slice('pglite://'.length)
+      : '';
+    const dataDir =
+      !rawTarget || rawTarget === 'memory' ? undefined : path.resolve(rawTarget);
+    if (dataDir) {
+      await fs.mkdir(dataDir, { recursive: true });
+    }
+    const client = dataDir ? new PGlite(dataDir) : new PGlite();
+    await client.waitReady;
+    const db = drizzlePglite(client) as unknown as NodePgDatabase<
+      Record<string, unknown>
+    >;
+
+    const ctx: DbContext = {
+      driver: 'pglite',
+      db,
+      async query<T extends Record<string, unknown>>(
+        sqlText: string,
+        params: unknown[] = []
+      ): Promise<T[]> {
+        const res = await client.query<T>(sqlText, params);
+        return res.rows;
+      },
+      async exec(sqlText: string): Promise<void> {
+        await client.exec(sqlText);
+      },
+      async withTransaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T> {
+        return client.transaction(async (pgTx) => {
+          const txWrapper: DbTx = {
+            async query<R extends Record<string, unknown>>(
+              sqlText: string,
+              params: unknown[] = []
+            ): Promise<R[]> {
+              const res = await pgTx.query<R>(sqlText, params);
+              return res.rows;
+            },
+            async exec(sqlText: string): Promise<void> {
+              await pgTx.exec(sqlText);
+            },
+          };
+          return fn(txWrapper);
+        });
+      },
+      async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
+        return applySqlMigrations(ctx, migrationsDir);
+      },
+      async close(): Promise<void> {
+        await client.close();
+      },
+    };
+    return ctx;
+  }
+
+  // 生产环境连接真实 PostgreSQL 16（原生支持 ARM64）
+  const pool = new pg.Pool({ connectionString: url });
+  const db = drizzlePg(pool);
+
+  const ctx: DbContext = {
+    driver: 'postgres',
+    db,
+    async query<T extends Record<string, unknown>>(
+      sqlText: string,
+      params: unknown[] = []
+    ): Promise<T[]> {
+      const res = await pool.query<T>(sqlText, params);
+      return res.rows;
+    },
+    async exec(sqlText: string): Promise<void> {
+      await pool.query(sqlText);
+    },
+    async withTransaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T> {
+      // 从连接池借出独占连接，保证 BEGIN/SQL/COMMIT/ROLLBACK 严格落在同一物理会话
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const txWrapper: DbTx = {
+          async query<R extends Record<string, unknown>>(
+            sqlText: string,
+            params: unknown[] = []
+          ): Promise<R[]> {
+            const res = await client.query<R>(sqlText, params);
+            return res.rows;
+          },
+          async exec(sqlText: string): Promise<void> {
+            await client.query(sqlText);
+          },
+        };
+        const result = await fn(txWrapper);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
+      return applySqlMigrations(ctx, migrationsDir);
+    },
+    async close(): Promise<void> {
+      await pool.end();
+    },
+  };
+
+  return ctx;
+}
+
+/**
+ * 幂等执行全部增量 SQL 迁移文件，记录已执行版本号至 _nbot_migrations 表。
+ */
+async function applySqlMigrations(
+  ctx: DbContext,
+  migrationsDir: string
+): Promise<string[]> {
+  await ctx.exec(`
+    CREATE TABLE IF NOT EXISTS _nbot_migrations (
+      filename VARCHAR(128) PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  let entries: string[];
+  try {
+    entries = await fs.readdir(migrationsDir);
+  } catch (err) {
+    // 仅在迁移目录尚未创建（S0 空白阶段）返回空清单，其余文件系统权限异常照常上抛
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return [];
+    }
+    throw err;
+  }
+
+  const sqlFiles = entries.filter((f) => f.endsWith('.sql')).sort();
+  if (sqlFiles.length === 0) {
+    return [];
+  }
+
+  const appliedRows = await ctx.query<{ filename: string }>(
+    'SELECT filename FROM _nbot_migrations'
+  );
+  const appliedSet = new Set(appliedRows.map((r) => r.filename));
+  const newlyApplied: string[] = [];
+
+  for (const file of sqlFiles) {
+    if (appliedSet.has(file)) {
+      continue;
+    }
+    const sqlText = await fs.readFile(path.join(migrationsDir, file), 'utf8');
+    // 在单物理连接事务内原子执行迁移 DDL 与版本登记，避免半迁移脏库
+    await ctx.withTransaction(async (tx) => {
+      await tx.exec(sqlText);
+      await tx.query('INSERT INTO _nbot_migrations (filename) VALUES ($1)', [
+        file,
+      ]);
+    });
+    newlyApplied.push(file);
+  }
+
+  return newlyApplied;
+}

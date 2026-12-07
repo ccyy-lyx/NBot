@@ -1,0 +1,325 @@
+/**
+ * 认证与账号接入路由（apps/server）
+ * 职责：提供系统初始化状态查询、首启创建主人、口令登录、家庭邀请码加入、当前用户信息与刷新令牌续期。
+ */
+import { randomBytes } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import {
+  createSuccess,
+  ErrorCode,
+  JoinInviteReqSchema,
+  LoginReqSchema,
+  RefreshTokenReqSchema,
+  SetupOwnerReqSchema,
+  type AuthResp,
+} from '@nbot/shared';
+import type { DbContext } from '../db/index.js';
+import { hashPassword, sha256Hex, verifyPassword } from '../lib/crypto.js';
+import { AppError, authRevokedError } from '../lib/errors.js';
+import type { AuthGuards } from '../plugins/auth.js';
+import {
+  generateRefreshToken,
+  signAccessToken,
+  toUserSummary,
+  type UserRow,
+} from '../services/authService.js';
+
+interface InviteRow {
+  id: string;
+  code: string;
+  max_uses: number;
+  used_count: number;
+  expires_at: Date | string;
+  revoked_at: Date | string | null;
+}
+
+export function registerAuthRoutes(
+  app: FastifyInstance,
+  dbContext: DbContext,
+  guards: AuthGuards,
+  signingSecret: string
+): void {
+  // 公开接口：检查系统是否已完成主人首启初始化
+  app.get('/api/v1/auth/status', async () => {
+    const rows = await dbContext.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM users WHERE role = 'owner' AND status = 'active'`
+    );
+    const hasOwner = Number(rows[0]?.cnt ?? '0') > 0;
+    return createSuccess({ hasOwner });
+  });
+
+  // 首启创建唯一主人管理员账号（原子校验防并发重复初始化）
+  app.post('/api/v1/auth/setup-owner', async (request, reply) => {
+    const body = SetupOwnerReqSchema.parse(request.body);
+    const passwordHash = await hashPassword(body.password);
+    const refresh = generateRefreshToken();
+
+    let result: AuthResp;
+    try {
+      result = await dbContext.withTransaction<AuthResp>(async (tx) => {
+        const existing = await tx.query<{ id: string }>(
+          `SELECT id FROM users WHERE role = 'owner' LIMIT 1`
+        );
+        if (existing.length > 0) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.CONFLICT,
+            message: 'Owner account already initialized',
+            userMessage: '系统已完成主人账号初始化，请直接登录',
+          });
+        }
+
+        const inserted = await tx.query<UserRow & Record<string, unknown>>(
+          `INSERT INTO users (username, display_name, password_hash, role, status, token_version, avatar_color)
+           VALUES ($1, $2, $3, 'owner', 'active', 1, 'slate')
+           RETURNING id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at`,
+          [body.username, body.displayName, passwordHash]
+        );
+        const owner = inserted[0];
+
+        // 同步创建成员基础公开档案
+        await tx.query(
+          `INSERT INTO member_profiles (user_id, nickname) VALUES ($1, $2)`,
+          [owner.id, owner.display_name]
+        );
+
+        await tx.query(
+          `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
+           VALUES ($1, $2, $3, $4)`,
+          [owner.id, body.deviceType, body.deviceLabel, refresh.hash]
+        );
+
+        const accessToken = signAccessToken(
+          { sub: owner.id, role: owner.role, tv: owner.token_version },
+          signingSecret
+        );
+
+        return {
+          accessToken,
+          refreshToken: refresh.raw,
+          user: toUserSummary(owner),
+        };
+      });
+    } catch (err) {
+      // 并发初始化命中单主人唯一索引（23505）时统一返回 409 CONFLICT
+      const pgCode = (err as { code?: string })?.code;
+      if (pgCode === '23505') {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.CONFLICT,
+          message: 'Owner account already initialized (unique violation)',
+          userMessage: '系统已完成主人账号初始化，请直接登录',
+        });
+      }
+      throw err;
+    }
+
+    return reply.status(201).send(createSuccess(result));
+  });
+
+  // 账号口令登录
+  app.post('/api/v1/auth/login', async (request) => {
+    const body = LoginReqSchema.parse(request.body);
+
+    const rows = await dbContext.query<UserRow & Record<string, unknown>>(
+      `SELECT id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at
+       FROM users WHERE username = $1`,
+      [body.username]
+    );
+    const user = rows[0];
+    if (!user || !user.password_hash) {
+      throw new AppError({
+        statusCode: 401,
+        code: ErrorCode.UNAUTHORIZED,
+        message: 'Invalid username or password',
+        userMessage: '用户名或口令不正确',
+      });
+    }
+
+    if (user.status !== 'active') {
+      throw authRevokedError('账号已被停用或移除');
+    }
+
+    const ok = await verifyPassword(body.password, user.password_hash);
+    if (!ok) {
+      throw new AppError({
+        statusCode: 401,
+        code: ErrorCode.UNAUTHORIZED,
+        message: 'Invalid username or password',
+        userMessage: '用户名或口令不正确',
+      });
+    }
+
+    const refresh = generateRefreshToken();
+    await dbContext.query(
+      `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
+       VALUES ($1, $2, $3, $4)`,
+      [user.id, body.deviceType, body.deviceLabel, refresh.hash]
+    );
+
+    const accessToken = signAccessToken(
+      { sub: user.id, role: user.role, tv: user.token_version },
+      signingSecret
+    );
+
+    const resp: AuthResp = {
+      accessToken,
+      refreshToken: refresh.raw,
+      user: toUserSummary(user),
+    };
+    return createSuccess(resp);
+  });
+
+  // 家人凭一次性或有效期内邀请码低门槛加入（行级锁防并发超额复用）
+  app.post('/api/v1/auth/join-invite', async (request, reply) => {
+    const body = JoinInviteReqSchema.parse(request.body);
+    const normalizedCode = body.inviteCode.toUpperCase();
+    const refresh = generateRefreshToken();
+
+    const result = await dbContext.withTransaction<AuthResp>(async (tx) => {
+      const inviteRows = await tx.query<InviteRow & Record<string, unknown>>(
+        `SELECT id, code, max_uses, used_count, expires_at, revoked_at
+         FROM family_invites WHERE code = $1 FOR UPDATE`,
+        [normalizedCode]
+      );
+      const invite = inviteRows[0];
+
+      const now = Date.now();
+      const expiresAtMs = invite ? new Date(invite.expires_at).getTime() : 0;
+      if (
+        !invite ||
+        invite.revoked_at !== null ||
+        expiresAtMs <= now ||
+        invite.used_count >= invite.max_uses
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.INVITE_INVALID,
+          message: 'Invite code is invalid, expired, revoked, or exhausted',
+          userMessage: '邀请码无效、已过期或已用完，请联系主人重新生成',
+        });
+      }
+
+      // 扣减邀请码可用次数
+      await tx.query(
+        `UPDATE family_invites SET used_count = used_count + 1 WHERE id = $1`,
+        [invite.id]
+      );
+
+      // 为家人生成唯一内部用户名并创建默认空档案
+      const uniqueUsername = `family_${randomBytes(6).toString('hex')}`;
+      const avatarPalette = ['purple', 'teal', 'amber', 'blue', 'mint'] as const;
+      const avatarColor = avatarPalette[invite.used_count % avatarPalette.length];
+
+      const userRows = await tx.query<UserRow & Record<string, unknown>>(
+        `INSERT INTO users (username, display_name, password_hash, role, status, token_version, avatar_color)
+         VALUES ($1, $2, NULL, 'family', 'active', 1, $3)
+         RETURNING id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at`,
+        [uniqueUsername, body.displayName, avatarColor]
+      );
+      const familyUser = userRows[0];
+
+      await tx.query(
+        `INSERT INTO member_profiles (user_id, nickname) VALUES ($1, $2)`,
+        [familyUser.id, familyUser.display_name]
+      );
+
+      await tx.query(
+        `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
+         VALUES ($1, $2, $3, $4)`,
+        [familyUser.id, body.deviceType, body.deviceLabel, refresh.hash]
+      );
+
+      const accessToken = signAccessToken(
+        {
+          sub: familyUser.id,
+          role: familyUser.role,
+          tv: familyUser.token_version,
+        },
+        signingSecret
+      );
+
+      return {
+        accessToken,
+        refreshToken: refresh.raw,
+        user: toUserSummary(familyUser),
+      };
+    });
+
+    return reply.status(201).send(createSuccess(result));
+  });
+
+  // 刷新访问令牌（成员被停用/移除后同样立即拒绝）
+  app.post('/api/v1/auth/refresh', async (request) => {
+    const body = RefreshTokenReqSchema.parse(request.body);
+    const hash = sha256Hex(body.refreshToken);
+
+    const rows = await dbContext.query<
+      UserRow & { session_id: string; session_revoked: string | null } & Record<
+          string,
+          unknown
+        >
+    >(
+      `SELECT s.id AS session_id, s.revoked_at AS session_revoked,
+              u.id, u.username, u.display_name, u.password_hash, u.role, u.status, u.token_version, u.avatar_color, u.created_at
+       FROM user_sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.refresh_hash = $1`,
+      [hash]
+    );
+
+    const row = rows[0];
+    if (!row || row.session_revoked !== null || row.status !== 'active') {
+      throw authRevokedError('刷新令牌已失效或成员已被移除');
+    }
+
+    await dbContext.query(
+      `UPDATE user_sessions SET last_seen_at = NOW() WHERE id = $1`,
+      [row.session_id]
+    );
+
+    const accessToken = signAccessToken(
+      { sub: row.id, role: row.role, tv: row.token_version },
+      signingSecret
+    );
+
+    return createSuccess({
+      accessToken,
+      refreshToken: body.refreshToken,
+      user: toUserSummary(row),
+    });
+  });
+
+  // 主动退出登录：吊销当前设备对应的 refreshToken 会话
+  app.post('/api/v1/auth/logout', async (request) => {
+    const body = RefreshTokenReqSchema.safeParse(request.body);
+    if (body.success) {
+      const hash = sha256Hex(body.data.refreshToken);
+      await dbContext.query(
+        `UPDATE user_sessions SET revoked_at = NOW() WHERE refresh_hash = $1 AND revoked_at IS NULL`,
+        [hash]
+      );
+    }
+    return createSuccess({ loggedOut: true });
+  });
+
+  // 查询当前已登录成员信息
+  app.get(
+    '/api/v1/auth/me',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const u = request.authUser!;
+      return createSuccess({
+        user: {
+          id: u.id,
+          username: u.username,
+          displayName: u.displayName,
+          role: u.role,
+          status: u.status,
+          avatarColor: u.avatarColor,
+          createdAt: u.createdAt,
+        },
+      });
+    }
+  );
+}

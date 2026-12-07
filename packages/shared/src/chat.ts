@@ -1,0 +1,236 @@
+/**
+ * M2/M4 模型源、助手、单聊/群聊与语音转文字共享契约（packages/shared）
+ * 职责：统一前后端的模型源脱敏结构、助手可见性、单聊/群聊消息与流式事件协议。
+ */
+import { z } from 'zod';
+import { AvatarColorSchema, UuidSchema } from './common.js';
+
+/** 模型服务商类型枚举 */
+export const ProviderKindSchema = z.enum([
+  'openai_compat',
+  'siliconflow_asr',
+  'anthropic_compat',
+]);
+export type ProviderKind = z.infer<typeof ProviderKindSchema>;
+
+/** 分层模型路由用途枚举 */
+export const ModelPurposeSchema = z.enum([
+  'chat_default',
+  'memory_extract',
+  'asr_voice',
+]);
+export type ModelPurpose = z.infer<typeof ModelPurposeSchema>;
+
+/** 助手可见性枚举：仅主人可见 vs 对家人开放 */
+export const BotVisibilitySchema = z.enum(['owner_only', 'family_shared']);
+export type BotVisibility = z.infer<typeof BotVisibilitySchema>;
+
+/** 群聊协作模式：A 纯点名 / B 主控接力 / C 圆桌讨论 */
+export const GroupModeSchema = z.enum(['A', 'B', 'C']);
+export type GroupMode = z.infer<typeof GroupModeSchema>;
+
+/** 模型服务商新建入参 */
+export const ProviderCreateReqSchema = z.object({
+  name: z.string().trim().min(1, '请填写服务商名称').max(64, '名称最多 64 字'),
+  kind: ProviderKindSchema,
+  baseUrl: z
+    .string()
+    .trim()
+    .url('请输入合法的 HTTP/HTTPS 接口地址')
+    .refine(
+      (u) => u.startsWith('http://') || u.startsWith('https://'),
+      '接口地址必须以 http:// 或 https:// 开头'
+    ),
+  apiKey: z.string().trim().min(1, '请填写 API Key').max(512),
+  models: z.array(z.string().trim().min(1).max(128)).default([]),
+  enabled: z.boolean().default(true),
+});
+export type ProviderCreateReq = z.infer<typeof ProviderCreateReqSchema>;
+
+/** 模型服务商编辑入参（apiKey 留空表示保持数据库内原密文不变） */
+export const ProviderUpdateReqSchema = z.object({
+  name: z.string().trim().min(1).max(64).optional(),
+  kind: ProviderKindSchema.optional(),
+  baseUrl: z
+    .string()
+    .trim()
+    .url('请输入合法的 HTTP/HTTPS 接口地址')
+    .refine(
+      (u) => u.startsWith('http://') || u.startsWith('https://'),
+      '接口地址必须以 http:// 或 https:// 开头'
+    )
+    .optional(),
+  apiKey: z.string().trim().max(512).optional(),
+  models: z.array(z.string().trim().min(1).max(128)).optional(),
+  enabled: z.boolean().optional(),
+});
+export type ProviderUpdateReq = z.infer<typeof ProviderUpdateReqSchema>;
+
+/** 分层模型路由保存入参 */
+export const ModelRouteUpsertReqSchema = z.object({
+  purpose: ModelPurposeSchema,
+  providerId: UuidSchema,
+  modelName: z.string().trim().min(1, '请填写模型名').max(128),
+  extraParams: z.record(z.unknown()).default({}),
+});
+export type ModelRouteUpsertReq = z.infer<typeof ModelRouteUpsertReqSchema>;
+
+/** 助手新建/编辑入参 */
+export const BotUpsertReqSchema = z.object({
+  name: z.string().trim().min(1, '请填写助手名称').max(64, '助手名称最多 64 字'),
+  roleDesc: z.string().trim().max(160).default(''),
+  avatarColor: AvatarColorSchema.default('teal'),
+  systemPrompt: z.string().trim().min(1, '请填写助手人设指令').max(8000),
+  visibility: BotVisibilitySchema,
+  providerId: UuidSchema.nullable().optional(),
+  modelName: z.string().trim().max(128).nullable().optional(),
+  capabilities: z.record(z.unknown()).default({}),
+});
+export type BotUpsertReq = z.infer<typeof BotUpsertReqSchema>;
+
+export const BotPatchReqSchema = BotUpsertReqSchema.partial();
+export type BotPatchReq = z.infer<typeof BotPatchReqSchema>;
+
+/** 创建单聊或群聊入参 */
+export const ConversationCreateReqSchema = z.object({
+  kind: z.enum(['dm', 'group']),
+  title: z.string().trim().min(1, '请填写会话名称').max(80),
+  memberUserIds: z.array(UuidSchema).default([]),
+  botIds: z.array(UuidSchema).min(1, '至少选择 1 个 AI 助手'),
+});
+export type ConversationCreateReq = z.infer<typeof ConversationCreateReqSchema>;
+
+/** 发送聊天消息入参（空内容由业务层返回 400 EMPTY_CONTENT） */
+export const SendMessageReqSchema = z.object({
+  content: z.string(),
+  clientMsgId: z.string().trim().min(1, '缺少幂等消息标识').max(64),
+  mentionBotIds: z.array(UuidSchema).default([]),
+  triggerCollab: z.boolean().default(false),
+});
+export type SendMessageReq = z.infer<typeof SendMessageReqSchema>;
+
+/** 模型服务商脱敏展示结构（绝不含 apiKey 明文与密文） */
+export interface ProviderSummary {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  baseUrl: string;
+  apiKeyMask: string;
+  models: string[];
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 分层模型路由展示结构 */
+export interface ModelRouteDto {
+  purpose: ModelPurpose;
+  providerId: string;
+  modelName: string;
+  extraParams: Record<string, unknown>;
+  updatedAt: string;
+}
+
+/** 助手展示结构 */
+export interface BotDto {
+  id: string;
+  name: string;
+  roleDesc: string;
+  avatarColor: z.infer<typeof AvatarColorSchema>;
+  systemPrompt: string;
+  visibility: BotVisibility;
+  providerId: string | null;
+  modelName: string | null;
+  capabilities: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 会话成员摘要 */
+export interface ConversationMemberSummary {
+  memberType: 'user' | 'bot';
+  id: string;
+  name: string;
+  avatarColor: string;
+  role?: 'owner' | 'family';
+  visibility?: BotVisibility;
+}
+
+/** 会话展示结构 */
+export interface ConversationDto {
+  id: string;
+  kind: 'dm' | 'group';
+  title: string;
+  createdBy: string;
+  groupMode: GroupMode;
+  coordinatorBotId: string | null;
+  maxRounds: number;
+  members: ConversationMemberSummary[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 聊天消息展示结构 */
+export interface ChatMessageDto {
+  id: string;
+  conversationId: string;
+  senderType: 'user' | 'bot' | 'system';
+  senderUserId: string | null;
+  senderBotId: string | null;
+  senderName?: string;
+  content: string;
+  mentions: string[];
+  clientMsgId: string | null;
+  meta: Record<string, unknown>;
+  createdAt: string;
+}
+
+/** 免费语音转文字响应结构（仅返回文字供确认，服务端绝不直接发消息） */
+export interface VoiceTranscribeResp {
+  text: string;
+}
+
+/** 群聊沉默跳过标记：服务端拦截丢弃，绝不落库或推送到聊天画面 */
+export const SILENT_SKIP_MARKER = '[[SILENT_SKIP]]';
+
+/** 模式 B/C 默认最大连续协作轮数（主人可在 2~15 范围按群调整） */
+export const DEFAULT_GROUP_MAX_ROUNDS: Record<GroupMode, number> = {
+  A: 5,
+  B: 5,
+  C: 6,
+};
+
+/** 切换群聊协作模式与上限入参 */
+export const GroupModePatchReqSchema = z.object({
+  groupMode: GroupModeSchema,
+  coordinatorBotId: UuidSchema.nullable().optional(),
+  maxRounds: z
+    .number()
+    .int('最大轮数必须为整数')
+    .min(2, '最大协作轮数不得低于 2 轮')
+    .max(15, '最大协作轮数不得超过 15 轮')
+    .optional(),
+});
+export type GroupModePatchReq = z.infer<typeof GroupModePatchReqSchema>;
+
+/** 群聊协作运行态枚举 */
+export const GroupCollabStatusSchema = z.enum([
+  'running',
+  'completed',
+  'stopped',
+  'max_rounds_reached',
+  'failed',
+]);
+export type GroupCollabStatus = z.infer<typeof GroupCollabStatusSchema>;
+
+/** 群聊协作实时进度载荷（WS: group.collab.state & REST 查询共用） */
+export interface GroupCollabStateDto {
+  conversationId: string;
+  runId: string;
+  mode: 'B' | 'C';
+  status: GroupCollabStatus;
+  currentRound: number;
+  maxRounds: number;
+  activeBotId: string | null;
+  activeBotName: string | null;
+}

@@ -1,0 +1,307 @@
+/**
+ * 内置 coding_flow 零污染工作流引擎（packages/worker）
+ * 职责：
+ * 1) 读取随仓打包的内置 coding_flow 副本（绝不修改外部参考源目录）；
+ * 2) 在内存中将选定技能（auto / 8 项 wf-* / none）包装为跨 6 大外部代码助手一致生效的标准提示前导（零写目标仓库）；
+ * 3) 若目标仓库已有 AGENTS.md 或 .agents/rules/项目基线.md，显式宣告项目自有规则优先且严禁覆盖；
+ * 4) 支持「校验并刷新内置副本」（任一必备文件缺失保留原副本报错）与「二次确认安全接入目标项目」（绝不覆盖已有同名文件）。
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  BUILTIN_WORKFLOW_SKILLS,
+  CODING_FLOW_REQUIRED_FILES,
+  type InjectWorkflowResp,
+  type WorkflowSkillId,
+  type WorkflowSkillMeta,
+} from '@nbot/shared';
+import type { PathGuard } from './pathGuard.js';
+
+const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+/** 定位随仓打包的只读 builtin-coding-flow 目录 */
+export function resolveBuiltinCodingFlowDir(): string {
+  const candidates = [
+    path.resolve(CURRENT_DIR, '../../shared/builtin-coding-flow'),
+    path.resolve(CURRENT_DIR, '../../../shared/builtin-coding-flow'),
+    path.resolve(process.cwd(), 'packages/shared/builtin-coding-flow'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(path.join(c, 'AGENTS.md'))) {
+      return c;
+    }
+  }
+  return candidates[0];
+}
+
+export interface LoadedWorkflowBundle {
+  sourcePath: string;
+  bundleVersion: string;
+  skills: WorkflowSkillMeta[];
+  /** 核心入口规则与通用工程底线正文 */
+  agentsMd: string;
+  generalRulesMd: string;
+  /** 8 个 wf-* 技能的 SKILL.md 原文映射 */
+  skillDocs: Record<string, string>;
+}
+
+/** 从 SKILL.md YAML frontmatter 提取完整单行或多行（>- / |）description 并提炼简短中文摘要 */
+function extractSkillDescription(
+  skillId: WorkflowSkillId,
+  skillMd: string
+): string {
+  const fallback =
+    BUILTIN_WORKFLOW_SKILLS.find((s) => s.id === skillId)?.description ?? '';
+
+  const fmMatch = skillMd.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const block = fmMatch ? fmMatch[1] : skillMd.slice(0, 1200);
+  const lines = block.split(/\r?\n/);
+
+  let rawDesc = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(/^description:\s*(.*)$/);
+    if (!m) continue;
+    const rest = m[1].trim();
+    if (rest === '>' || rest === '>-' || rest === '|' || rest === '|-') {
+      const parts: string[] = [];
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (/^[ \t]+/.test(lines[j])) {
+          parts.push(lines[j].trim());
+        } else if (lines[j].trim() === '') {
+          continue;
+        } else {
+          break;
+        }
+      }
+      rawDesc = parts.join(' ').trim();
+    } else {
+      rawDesc = rest.replace(/^["']|["']$/g, '').trim();
+    }
+    break;
+  }
+
+  if (rawDesc) {
+    // 优先提取中文括号摘要；若本身就是中文描述则直接截取简短版
+    const zhBracket = rawDesc.match(/[（(]([^）)]*[\u4e00-\u9fa5][^）)]*)[）)]/);
+    if (zhBracket && zhBracket[1] && zhBracket[1].trim().length >= 4) {
+      return zhBracket[1].trim().slice(0, 64);
+    }
+    if (/[\u4e00-\u9fa5]{4,}/.test(rawDesc)) {
+      return rawDesc.slice(0, 64);
+    }
+  }
+  return fallback;
+}
+
+/** 校验指定目录是否完整包含全部 10 项必备 coding_flow 核心文件（严格只读） */
+export function validateAndLoadWorkflowBundle(
+  sourceDir: string
+): { ok: true; bundle: LoadedWorkflowBundle } | { ok: false; missingFiles: string[]; reason: string } {
+  const absDir = path.resolve(sourceDir);
+  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    return {
+      ok: false,
+      missingFiles: [...CODING_FLOW_REQUIRED_FILES],
+      reason: `指定的工作流源目录不存在或无法访问：${sourceDir}`,
+    };
+  }
+
+  const missingFiles: string[] = [];
+  for (const rel of CODING_FLOW_REQUIRED_FILES) {
+    const full = path.join(absDir, rel);
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      missingFiles.push(rel);
+    }
+  }
+
+  if (missingFiles.length > 0) {
+    return {
+      ok: false,
+      missingFiles,
+      reason: `工作流源目录缺少 ${missingFiles.length} 个必备核心文件（${missingFiles.slice(0, 3).join('、')}${missingFiles.length > 3 ? ' 等' : ''}），已保留原有内置副本不变`,
+    };
+  }
+
+  const hash = crypto.createHash('sha256');
+  const agentsMd = fs.readFileSync(path.join(absDir, 'AGENTS.md'), 'utf8');
+  const generalRulesMd = fs.readFileSync(
+    path.join(absDir, '.agents/rules/通用工程与表达底线.md'),
+    'utf8'
+  );
+  hash.update(agentsMd).update(generalRulesMd);
+
+  const skillDocs: Record<string, string> = {};
+  const skills: WorkflowSkillMeta[] = BUILTIN_WORKFLOW_SKILLS.map((base) => {
+    if (base.id === 'auto' || base.id === 'none') {
+      return { ...base };
+    }
+    const skillPath = path.join(absDir, `.agents/skills/${base.id}/SKILL.md`);
+    const content = fs.readFileSync(skillPath, 'utf8');
+    hash.update(content);
+    skillDocs[base.id] = content;
+    return {
+      ...base,
+      description: extractSkillDescription(base.id, content),
+    };
+  });
+
+  const bundleVersion = `cf-${hash.digest('hex').slice(0, 12)}`;
+  return {
+    ok: true,
+    bundle: {
+      sourcePath: sourceDir,
+      bundleVersion,
+      skills,
+      agentsMd,
+      generalRulesMd,
+      skillDocs,
+    },
+  };
+}
+
+/** 构造内存中与外部工具无关的统一工作流指令前导（红线 4：严禁向目标目录写入任何工作流文件） */
+export function buildWorkflowWrappedPrompt(params: {
+  cwd: string;
+  userPrompt: string;
+  workflowSkill: WorkflowSkillId;
+  bundle: LoadedWorkflowBundle;
+}): {
+  finalPrompt: string;
+  detectedProjectRules: string[];
+  appliedSkill: WorkflowSkillId;
+} {
+  const { cwd, userPrompt, workflowSkill, bundle } = params;
+
+  if (workflowSkill === 'none') {
+    return {
+      finalPrompt: userPrompt,
+      detectedProjectRules: [],
+      appliedSkill: 'none',
+    };
+  }
+
+  // 只读探测目标项目是否已有自有规则文件（绝不写入或修改）
+  const candidateRules = ['AGENTS.md', '.agents/rules/项目基线.md'];
+  const detectedProjectRules: string[] = [];
+  for (const rel of candidateRules) {
+    if (fs.existsSync(path.join(cwd, rel))) {
+      detectedProjectRules.push(rel);
+    }
+  }
+
+  const lines: string[] = [
+    '【NBot 内置编程工作流运行时指令（免斜杠命令 · 跨助手统一生效）】',
+    `- 当前选用技能：${workflowSkill}`,
+    '- 【零污染铁律】严禁擅自在当前目标项目目录中新建、修改或覆盖 `AGENTS.md` 或 `.agents/` 下的任何工作流文件。',
+  ];
+
+  if (detectedProjectRules.length > 0) {
+    lines.push(
+      `- 【项目自有规则优先】检测到当前项目已存在自有规则文件（${detectedProjectRules.join('、')}）：请优先遵守目标项目已有基线与约定，严禁覆盖或忽略项目自有约束。`
+    );
+  }
+
+  if (workflowSkill === 'auto') {
+    lines.push(
+      '',
+      '【入口门禁与双通道分流规范（摘自内置 AGENTS.md）】',
+      bundle.agentsMd.slice(0, 2600)
+    );
+  } else {
+    const skillText = bundle.skillDocs[workflowSkill] ?? '';
+    lines.push(
+      '',
+      `【指定工作流技能规范：${workflowSkill}（严格按以下阶段与门禁执行）】`,
+      skillText.slice(0, 3600),
+      '',
+      '【通用工程与表达底线】',
+      bundle.generalRulesMd.slice(0, 4800)
+    );
+  }
+
+  lines.push('', '【主人原始任务指令】', userPrompt);
+
+  return {
+    finalPrompt: lines.join('\n'),
+    detectedProjectRules,
+    appliedSkill: workflowSkill,
+  };
+}
+
+const IGNORED_INJECT_SEGMENTS = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.pytest_cache',
+]);
+
+/** 仅白名单收集工作流本体文件（顶层 AGENTS.md 与 .agents/ 目录），严禁复制 .git 或无关缓存产物 */
+function listAllowedWorkflowFiles(rootDir: string): string[] {
+  const result: string[] = [];
+  if (fs.existsSync(path.join(rootDir, 'AGENTS.md'))) {
+    result.push('AGENTS.md');
+  }
+
+  const walk = (prefix: string) => {
+    const dir = path.join(rootDir, prefix);
+    if (!fs.existsSync(dir)) return;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (IGNORED_INJECT_SEGMENTS.has(entry.name) || entry.name.endsWith('.pyc')) {
+        continue;
+      }
+      const rel = `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(rel);
+      } else if (entry.isFile()) {
+        result.push(rel);
+      }
+    }
+  };
+
+  walk('.agents');
+  return result;
+}
+
+/**
+ * 经主人弹窗二次确认后，按需将内置 coding_flow 安全接入目标项目目录：
+ * - 校验目录属于白名单；
+ * - 仅复制 AGENTS.md 与 .agents/ 下工作流文件，绝不混入 .git / __pycache__ 等无关文件；
+ * - 严格跳过已存在的同名文件（绝不覆盖目标项目已有 AGENTS.md 或规则文件），并清晰回报已复制与已跳过清单。
+ */
+export function injectWorkflowSafely(params: {
+  targetDir: string;
+  pathGuard: PathGuard;
+  sourceDir?: string;
+  confirmed: boolean;
+}): InjectWorkflowResp {
+  if (params.confirmed !== true) {
+    throw new Error('必须经显式二次确认（confirmed=true）后才允许将工作流接入目标项目');
+  }
+  const safeTarget = params.pathGuard.assertAuthorized(params.targetDir);
+  const srcRoot = path.resolve(params.sourceDir ?? resolveBuiltinCodingFlowDir());
+  const validation = validateAndLoadWorkflowBundle(srcRoot);
+  if (!validation.ok) {
+    throw new Error(validation.reason);
+  }
+
+  const allFiles = listAllowedWorkflowFiles(srcRoot);
+  const copiedFiles: string[] = [];
+  const skippedExistingFiles: string[] = [];
+
+  for (const rel of allFiles) {
+    const srcFile = path.join(srcRoot, rel);
+    const dstFile = params.pathGuard.assertAuthorized(rel, safeTarget);
+    if (fs.existsSync(dstFile)) {
+      skippedExistingFiles.push(rel);
+      continue;
+    }
+    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+    fs.copyFileSync(srcFile, dstFile);
+    copiedFiles.push(rel);
+  }
+
+  return { copiedFiles, skippedExistingFiles };
+}

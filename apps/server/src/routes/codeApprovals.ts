@@ -1,0 +1,554 @@
+/**
+ * Code 敏感操作永久审批决议与可选备用外部提醒通道路由（apps/server，全部仅主人访问）
+ * 职责：
+ * 1) 承接本地 Worker 上报的敏感操作审批申请，永久保持 pending 状态（绝无超时自动批准）并异步触发备用提醒；
+ * 2) POST /code/approvals/:id/decision 通过数据库条件乐观锁 WHERE status='pending' 防并发双点，重复提交返 409 ALREADY_RESOLVED；
+ * 3) 主力电脑断线时联动将全部 pending 审批置为 interrupted_offline 并通知主人三端；
+ * 4) 提供备用外部提醒通道（ntfy/飞书/企微/通用 Webhook）加密配置与脱敏回显。
+ */
+import type { FastifyInstance } from 'fastify';
+import {
+  ApprovalDecisionReqSchema,
+  CODE_AGENT_DISPLAY_NAMES,
+  createSuccess,
+  ErrorCode,
+  NotifyChannelUpsertReqSchema,
+  UuidSchema,
+  type CodeAgentId,
+  type CodeApprovalActionType,
+  type CodeApprovalDto,
+  type CodeApprovalStatus,
+  type NotifyChannelDto,
+  type NotifyChannelType,
+} from '@nbot/shared';
+import type { DbContext } from '../db/index.js';
+import { encryptSecret, maskApiKey } from '../lib/crypto.js';
+import { AppError } from '../lib/errors.js';
+import type { AuthGuards } from '../plugins/auth.js';
+import type { BackupNotifier } from '../services/backupNotifier.js';
+import type { ClientHub } from '../ws/clientHub.js';
+import type { WorkerHub } from '../ws/workerHub.js';
+import type { CodeRoutesOptions } from './code.js';
+
+interface ApprovalJoinedRow {
+  id: string;
+  code_session_id: string;
+  session_title: string;
+  project_name: string;
+  agent_id: CodeAgentId;
+  worker_req_id: string;
+  action_type: CodeApprovalActionType;
+  target_path: string | null;
+  diff_text: string | null;
+  command_text: string | null;
+  status: CodeApprovalStatus;
+  decided_at: Date | string | null;
+  created_at: Date | string;
+}
+
+interface NotifyChannelDbRow {
+  id: string;
+  channel_type: NotifyChannelType;
+  name: string;
+  endpoint_enc: string;
+  secret_enc: string | null;
+  enabled: boolean;
+  last_error: string | null;
+  updated_at: Date | string;
+}
+
+function toIso(v: Date | string): string {
+  return v instanceof Date ? v.toISOString() : String(v);
+}
+
+function toApprovalDto(row: ApprovalJoinedRow): CodeApprovalDto {
+  return {
+    id: row.id,
+    codeSessionId: row.code_session_id,
+    sessionTitle: row.session_title,
+    projectName: row.project_name,
+    agentId: row.agent_id,
+    workerReqId: row.worker_req_id,
+    actionType: row.action_type,
+    targetPath: row.target_path,
+    diffText: row.diff_text,
+    commandText: row.command_text,
+    status: row.status,
+    decidedAt: row.decided_at ? toIso(row.decided_at) : null,
+    createdAt: toIso(row.created_at),
+  };
+}
+
+/** 对 Webhook / ntfy URL 做域名+尾部脱敏展示，绝不回显明文完整密钥链接 */
+function maskEndpointDisplay(endpoint: string): string {
+  try {
+    const u = new URL(endpoint);
+    const tail = u.pathname.length > 6 ? `****${u.pathname.slice(-4)}` : '****';
+    return `${u.protocol}//${u.host}/${tail}`;
+  } catch {
+    return maskApiKey(endpoint);
+  }
+}
+
+function toChannelDto(row: NotifyChannelDbRow, plainEndpoint?: string): NotifyChannelDto {
+  return {
+    id: row.id,
+    channelType: row.channel_type,
+    name: row.name,
+    endpointMask: plainEndpoint
+      ? maskEndpointDisplay(plainEndpoint)
+      : 'https://****（已加密存储）',
+    hasSecret: Boolean(row.secret_enc),
+    enabled: row.enabled,
+    lastError: row.last_error,
+    updatedAt: toIso(row.updated_at),
+  };
+}
+
+export function registerCodeApprovalRoutes(
+  app: FastifyInstance,
+  dbContext: DbContext,
+  guards: AuthGuards,
+  clientHub: ClientHub,
+  workerHub: WorkerHub,
+  backupNotifier: BackupNotifier,
+  codeRoutesOptions: CodeRoutesOptions,
+  masterKey?: string
+): void {
+  // 挂载待处理审批数查询钩子供 GET /code/status 汇总
+  codeRoutesOptions.getPendingApprovalsCount = async () => {
+    const rows = await dbContext.query<{ cnt: string | number }>(
+      `SELECT COUNT(*) AS cnt FROM code_approvals WHERE status = 'pending'`
+    );
+    return Number(rows[0]?.cnt ?? 0);
+  };
+
+  // 挂载会话中止联动钩子：原子将目标会话全部 pending 审批置为 aborted 并推送主人三端
+  codeRoutesOptions.onSessionAborted = async (sessionId: string) => {
+    const cancelled = await dbContext.query<{ id: string }>(
+      `UPDATE code_approvals
+       SET status = 'aborted', decided_at = NOW()
+       WHERE code_session_id = $1 AND status = 'pending'
+       RETURNING id`,
+      [sessionId]
+    );
+    const decidedAt = new Date().toISOString();
+    for (const row of cancelled) {
+      clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+        approvalId: row.id,
+        codeSessionId: sessionId,
+        status: 'aborted',
+        decidedAt,
+      });
+    }
+  };
+
+  // 挂载 Worker 敏感操作申请入库钩子：永久 pending + 仅推主人 + 异步触发备用通知（失败不阻塞）
+  workerHub.hooks.onApprovalRequested = async (req) => {
+    const sessRows = await dbContext.query<{
+      id: string;
+      title: string;
+      agent_id: CodeAgentId;
+      project_name: string;
+    }>(
+      `SELECT s.id, s.title, s.agent_id, p.name AS project_name
+       FROM code_sessions s
+       JOIN authorized_projects p ON p.id = s.project_id
+       WHERE s.id = $1`,
+      [req.sessionId]
+    );
+    const sess = sessRows[0];
+    if (!sess) return;
+
+    const inserted = await dbContext.withTransaction(async (tx) => {
+      const rows = await tx.query<{ id: string; created_at: Date | string }>(
+        `INSERT INTO code_approvals
+           (code_session_id, worker_req_id, action_type, target_path, diff_text, command_text, status)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+         ON CONFLICT (worker_req_id) DO NOTHING
+         RETURNING id, created_at`,
+        [
+          req.sessionId,
+          req.workerReqId,
+          req.actionType,
+          req.targetPath ?? null,
+          req.diffText ?? null,
+          req.commandText ?? null,
+        ]
+      );
+      await tx.query(
+        `UPDATE code_sessions SET status = 'waiting_approval', updated_at = NOW() WHERE id = $1`,
+        [req.sessionId]
+      );
+      return rows[0];
+    });
+
+    if (!inserted) return;
+
+    const dto: CodeApprovalDto = {
+      id: inserted.id,
+      codeSessionId: req.sessionId,
+      sessionTitle: sess.title,
+      projectName: sess.project_name,
+      agentId: sess.agent_id,
+      workerReqId: req.workerReqId,
+      actionType: req.actionType,
+      targetPath: req.targetPath ?? null,
+      diffText: req.diffText ?? null,
+      commandText: req.commandText ?? null,
+      status: 'pending',
+      decidedAt: null,
+      createdAt: toIso(inserted.created_at),
+    };
+
+    // 仅向主人三端推送审批请求事件
+    clientHub.broadcastToRole('owner', 'code.approval.requested', {
+      approval: dto,
+    });
+
+    // 即发即忘触发可选备用提醒（5s 超时失败仅写 last_error，绝不阻塞主审批）
+    backupNotifier.notifyApprovalAsync({
+      approvalId: dto.id,
+      sessionTitle: sess.title,
+      projectName: sess.project_name,
+      agentName: CODE_AGENT_DISPLAY_NAMES[sess.agent_id] ?? sess.agent_id,
+      actionType: req.actionType,
+      targetSummary: req.targetPath || req.commandText || '敏感操作',
+    });
+  };
+
+  // 挂载主机断线兜底钩子：全部 pending 审批标记为 interrupted_offline 并广播给主人
+  workerHub.hooks.onWorkerOffline = async () => {
+    const updated = await dbContext.query<{
+      id: string;
+      code_session_id: string;
+    }>(
+      `UPDATE code_approvals
+       SET status = 'interrupted_offline', decided_at = NOW()
+       WHERE status = 'pending'
+       RETURNING id, code_session_id`
+    );
+    for (const row of updated) {
+      clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+        approvalId: row.id,
+        codeSessionId: row.code_session_id,
+        status: 'interrupted_offline',
+      });
+    }
+  };
+
+  // 1. 查询 Code 审批列表（仅主人；支持按 status / sessionId 过滤）
+  app.get(
+    '/api/v1/code/approvals',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const query = request.query as { status?: string; sessionId?: string };
+      const conditions: string[] = [];
+      const params: unknown[] = [];
+
+      if (query.status) {
+        params.push(query.status);
+        conditions.push(`a.status = $${params.length}`);
+      }
+      if (query.sessionId) {
+        UuidSchema.parse(query.sessionId);
+        params.push(query.sessionId);
+        conditions.push(`a.code_session_id = $${params.length}`);
+      }
+
+      const whereClause =
+        conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const rows = await dbContext.query<
+        ApprovalJoinedRow & Record<string, unknown>
+      >(
+        `SELECT a.id, a.code_session_id, s.title AS session_title, p.name AS project_name,
+                s.agent_id, a.worker_req_id, a.action_type, a.target_path, a.diff_text,
+                a.command_text, a.status, a.decided_at, a.created_at
+         FROM code_approvals a
+         JOIN code_sessions s ON s.id = a.code_session_id
+         JOIN authorized_projects p ON p.id = s.project_id
+         ${whereClause}
+         ORDER BY CASE WHEN a.status = 'pending' THEN 0 ELSE 1 END, a.created_at DESC
+         LIMIT 100`,
+        params
+      );
+      return createSuccess({ items: rows.map(toApprovalDto) });
+    }
+  );
+
+  // 2. 提交审批决议：批准 / 拒绝 / 中止任务（数据库乐观锁防并发双点，重复提交返 409 ALREADY_RESOLVED）
+  app.post(
+    '/api/v1/code/approvals/:id/decision',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = ApprovalDecisionReqSchema.parse(request.body);
+
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Worker offline when submitting approval decision',
+          userMessage: '主力电脑离线，请先开机连接后核对本地改动',
+        });
+      }
+
+      const nextStatus: CodeApprovalStatus =
+        body.decision === 'approve'
+          ? 'approved'
+          : body.decision === 'reject'
+            ? 'rejected'
+            : 'aborted';
+
+      const resolved = await dbContext.withTransaction(async (tx) => {
+        const updated = await tx.query<{
+          id: string;
+          code_session_id: string;
+          worker_req_id: string;
+          status: CodeApprovalStatus;
+          decided_at: Date | string;
+        }>(
+          `UPDATE code_approvals
+           SET status = $1, decided_at = NOW()
+           WHERE id = $2 AND status = 'pending'
+           RETURNING id, code_session_id, worker_req_id, status, decided_at`,
+          [nextStatus, id]
+        );
+
+        if (updated.length === 0) {
+          const check = await tx.query<{ id: string; status: string }>(
+            `SELECT id, status FROM code_approvals WHERE id = $1`,
+            [id]
+          );
+          if (check.length === 0) {
+            throw new AppError({
+              statusCode: 404,
+              code: ErrorCode.NOT_FOUND,
+              message: `Approval ${id} not found`,
+              userMessage: '未找到该条审批记录',
+            });
+          }
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.ALREADY_RESOLVED,
+            message: `Approval ${id} already resolved (${check[0].status})`,
+            userMessage: '该审批已处理，请勿重复操作',
+          });
+        }
+
+        const row = updated[0];
+        let extraAborted: Array<{ id: string; worker_req_id: string }> = [];
+        if (body.decision === 'abort') {
+          await tx.query(
+            `UPDATE code_sessions SET status = 'aborted', updated_at = NOW() WHERE id = $1`,
+            [row.code_session_id]
+          );
+          extraAborted = await tx.query<{ id: string; worker_req_id: string }>(
+            `UPDATE code_approvals SET status = 'aborted', decided_at = NOW()
+             WHERE code_session_id = $1 AND status = 'pending'
+             RETURNING id, worker_req_id`,
+            [row.code_session_id]
+          );
+        } else {
+          const remain = await tx.query<{ cnt: string | number }>(
+            `SELECT COUNT(*) AS cnt FROM code_approvals
+             WHERE code_session_id = $1 AND status = 'pending'`,
+            [row.code_session_id]
+          );
+          if (Number(remain[0]?.cnt ?? 0) === 0) {
+            await tx.query(
+              `UPDATE code_sessions SET status = 'running', updated_at = NOW()
+               WHERE id = $1 AND status = 'waiting_approval'`,
+              [row.code_session_id]
+            );
+          }
+        }
+        return { row, extraAborted };
+      });
+
+      const primary = resolved.row;
+      // 实时下发决议给本地 Worker 解除对应阻塞 Promise；若瞬间断连则立刻补偿状态为 interrupted_offline
+      try {
+        workerHub.sendToWorker('code.approval_decision', {
+          sessionId: primary.code_session_id,
+          workerReqId: primary.worker_req_id,
+          decision: body.decision,
+        });
+        if (body.decision === 'abort') {
+          workerHub.sendToWorker('code.abort_session', {
+            sessionId: primary.code_session_id,
+          });
+        }
+      } catch (err) {
+        const affectedIds = [
+          primary.id,
+          ...resolved.extraAborted.map((x) => x.id),
+        ];
+        await dbContext
+          .withTransaction(async (tx) => {
+            await tx.query(
+              `UPDATE code_approvals SET status = 'interrupted_offline', decided_at = NOW()
+               WHERE id = ANY($1::uuid[])`,
+              [affectedIds]
+            );
+            await tx.query(
+              `UPDATE code_sessions SET status = 'interrupted_offline', updated_at = NOW()
+               WHERE id = $1`,
+              [primary.code_session_id]
+            );
+          })
+          .catch(() => undefined);
+        for (const aid of affectedIds) {
+          clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+            approvalId: aid,
+            codeSessionId: primary.code_session_id,
+            status: 'interrupted_offline',
+          });
+        }
+        throw err;
+      }
+
+      const decidedAt = toIso(primary.decided_at);
+      clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+        approvalId: primary.id,
+        codeSessionId: primary.code_session_id,
+        status: primary.status,
+        decidedAt,
+      });
+      for (const extra of resolved.extraAborted) {
+        clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+          approvalId: extra.id,
+          codeSessionId: primary.code_session_id,
+          status: 'aborted',
+          decidedAt,
+        });
+      }
+
+      return createSuccess({
+        approvalId: primary.id,
+        status: primary.status,
+        decidedAt,
+      });
+    }
+  );
+
+  // 3. 备用外部提醒通道配置（仅主人；endpoint 与 secret 全部 AES-256-GCM 加密存储、仅脱敏回显）
+  app.get(
+    '/api/v1/settings/notifications',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      const rows = await dbContext.query<
+        NotifyChannelDbRow & Record<string, unknown>
+      >(
+        `SELECT id, channel_type, name, endpoint_enc, secret_enc, enabled, last_error, updated_at
+         FROM notification_channels
+         ORDER BY updated_at DESC`
+      );
+      return createSuccess({ items: rows.map((r) => toChannelDto(r)) });
+    }
+  );
+
+  app.put(
+    '/api/v1/settings/notifications',
+    { preHandler: [guards.requireOwner] },
+    async (request, reply) => {
+      const body = NotifyChannelUpsertReqSchema.parse(request.body);
+
+      if (body.id) {
+        const curRows = await dbContext.query<
+          NotifyChannelDbRow & Record<string, unknown>
+        >(
+          `SELECT id, channel_type, name, endpoint_enc, secret_enc, enabled, last_error, updated_at
+           FROM notification_channels WHERE id = $1`,
+          [body.id]
+        );
+        const cur = curRows[0];
+        if (!cur) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: `Notification channel ${body.id} not found`,
+            userMessage: '未找到该备用提醒通道',
+          });
+        }
+        const nextEndpointEnc = body.endpoint
+          ? encryptSecret(body.endpoint, masterKey)
+          : cur.endpoint_enc;
+        const nextSecretEnc =
+          body.secret !== undefined
+            ? body.secret.trim()
+              ? encryptSecret(body.secret.trim(), masterKey)
+              : null
+            : cur.secret_enc;
+
+        const updated = await dbContext.query<
+          NotifyChannelDbRow & Record<string, unknown>
+        >(
+          `UPDATE notification_channels
+           SET channel_type = $1, name = $2, endpoint_enc = $3, secret_enc = $4, enabled = $5, updated_at = NOW()
+           WHERE id = $6
+           RETURNING id, channel_type, name, endpoint_enc, secret_enc, enabled, last_error, updated_at`,
+          [
+            body.channelType,
+            body.name,
+            nextEndpointEnc,
+            nextSecretEnc,
+            body.enabled,
+            body.id,
+          ]
+        );
+        return reply
+          .status(200)
+          .send(createSuccess(toChannelDto(updated[0], body.endpoint)));
+      }
+
+      if (!body.endpoint) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'endpoint is required when creating a notification channel',
+          userMessage: '新建备用提醒通道必须填写 Webhook 或 ntfy 推送地址',
+        });
+      }
+
+      const endpointEnc = encryptSecret(body.endpoint, masterKey);
+      const secretEnc = body.secret?.trim()
+        ? encryptSecret(body.secret.trim(), masterKey)
+        : null;
+      const inserted = await dbContext.query<
+        NotifyChannelDbRow & Record<string, unknown>
+      >(
+        `INSERT INTO notification_channels (channel_type, name, endpoint_enc, secret_enc, enabled)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, channel_type, name, endpoint_enc, secret_enc, enabled, last_error, updated_at`,
+        [body.channelType, body.name, endpointEnc, secretEnc, body.enabled]
+      );
+      return reply
+        .status(201)
+        .send(createSuccess(toChannelDto(inserted[0], body.endpoint)));
+    }
+  );
+
+  app.delete(
+    '/api/v1/settings/notifications/:id',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const deleted = await dbContext.query<{ id: string }>(
+        `DELETE FROM notification_channels WHERE id = $1 RETURNING id`,
+        [id]
+      );
+      if (deleted.length === 0) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Notification channel ${id} not found`,
+          userMessage: '未找到该备用提醒通道',
+        });
+      }
+      return createSuccess({ deletedId: id });
+    }
+  );
+}

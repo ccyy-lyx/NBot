@@ -1,0 +1,39 @@
+/**
+ * M5 S10 审批与备用提醒通道 Drizzle 表定义（apps/server）
+ * 职责：映射 code_approvals（无超时自动批准列）与 notification_channels（端到端加密地址与密钥）。
+ */
+import {
+  boolean,
+  pgTable,
+  text,
+  timestamp,
+  uuid,
+  varchar,
+} from 'drizzle-orm/pg-core';
+import { codeSessions } from './code.js';
+
+export const codeApprovals = pgTable('code_approvals', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  workerReqId: varchar('worker_req_id', { length: 64 }).notNull().unique(),
+  actionType: varchar('action_type', { length: 24 }).notNull(),
+  targetPath: text('target_path'),
+  diffText: text('diff_text'),
+  commandText: text('command_text'),
+  status: varchar('status', { length: 24 }).notNull().default('pending'),
+  decidedAt: timestamp('decided_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const notificationChannels = pgTable('notification_channels', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  channelType: varchar('channel_type', { length: 24 }).notNull(),
+  name: varchar('name', { length: 64 }).notNull(),
+  endpointEnc: text('endpoint_enc').notNull(),
+  secretEnc: text('secret_enc'),
+  enabled: boolean('enabled').notNull().default(true),
+  lastError: text('last_error'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});

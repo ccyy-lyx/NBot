@@ -1,0 +1,69 @@
+# =====================================================================
+# NBot 云端中枢容器镜像（原生适配 Oracle Cloud linux/arm64 & amd64）
+# 说明：纯 Node 24 + 官方 PGDG PostgreSQL 16 客户端（与 postgres:16-alpine 严格同主版本，零版本错配），零 x86_64 专属原生依赖。
+# =====================================================================
+
+FROM node:24-slim AS builder
+WORKDIR /app
+
+# 先拷贝全部工作区包清单以复用构建缓存并保证 npm workspaces 解析完整
+COPY package.json package-lock.json tsconfig.base.json ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/worker/package.json packages/worker/
+COPY apps/server/package.json apps/server/
+COPY apps/web/package.json apps/web/
+
+RUN npm ci --ignore-scripts
+
+# 拷贝源码并完成共享包、服务端与三端共用 Web 构建
+COPY packages/shared packages/shared
+COPY apps/server apps/server
+COPY apps/web apps/web
+
+RUN npm run build --workspace @nbot/shared \
+ && npm run build --workspace @nbot/server \
+ && npm run build --workspace @nbot/web
+
+# -------------------- 生产精简运行阶段（linux/arm64 原生） --------------------
+FROM node:24-slim AS runtime
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV HOST=0.0.0.0
+ENV PORT=3001
+
+# 安装与 postgres:16-alpine 严格同主版本的官方 postgresql-client-16（原生提供 arm64 & amd64 包）
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release \
+ && install -d /usr/share/postgresql-common/pgdg \
+ && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+ && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-client-16 \
+ && rm -rf /var/lib/apt/lists/*
+
+# 拷贝全量工作区 package.json 保证 npm ci --workspace 正常解析（不丢失 apps/web 与 packages/worker 声明）
+COPY package.json package-lock.json ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/worker/package.json packages/worker/
+COPY apps/server/package.json apps/server/
+COPY apps/web/package.json apps/web/
+
+RUN npm ci --omit=dev --workspace @nbot/shared --workspace @nbot/server --ignore-scripts
+
+COPY --from=builder /app/packages/shared/dist packages/shared/dist
+COPY --from=builder /app/packages/shared/builtin-coding-flow packages/shared/builtin-coding-flow
+COPY --from=builder /app/apps/server/dist apps/server/dist
+COPY --from=builder /app/apps/server/drizzle apps/server/drizzle
+COPY --from=builder /app/apps/web/dist /app/web-dist
+
+# 为 Caddy 共享卷准备可写静态目录，容器启动时自动同步最新构建的前端产物
+RUN mkdir -p /srv/web && chown -R node:node /srv/web
+
+USER node
+EXPOSE 3001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:3001/api/v1/health || exit 1
+
+CMD ["sh", "-c", "rm -rf /srv/web/* && cp -r /app/web-dist/. /srv/web/ && exec node apps/server/dist/index.js"]
