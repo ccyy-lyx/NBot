@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 
-describe('会话置顶（M8 S2）', () => {
+describe('会话置顶、归档与永久删除（M8 S2/S3）', () => {
   it('置顶按用户隔离、刷新后保留，且不影响其他家庭成员', async () => {
     const bundle = await createApp({
       databaseUrl: 'pglite://memory',
@@ -212,6 +212,154 @@ describe('会话置顶（M8 S2）', () => {
           .data.items.find((item: { id: string }) => item.id === groupId)
           .pinnedAt
       ).toBeTruthy();
+
+      // 归档前重新置顶，验证归档/恢复会保留当前用户的置顶状态
+      await bundle.app.inject({
+        method: 'PATCH',
+        url: `/api/v1/conversations/${groupId}/pin`,
+        headers: ownerAuth,
+        payload: { pinned: true },
+      });
+
+      // 给群聊建一条定时任务，后面验证永久删除会级联清除
+      const schedule = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/bots/${botId}/schedules`,
+        headers: ownerAuth,
+        payload: {
+          conversationId: groupId,
+          prompt: '每天提醒喝水',
+          cronExpr: '0 8 * * *',
+          enabled: true,
+        },
+      });
+      expect(schedule.statusCode).toBe(201);
+
+      const archived = await bundle.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/conversations/${groupId}`,
+        headers: ownerAuth,
+      });
+      expect(archived.statusCode).toBe(200);
+
+      const ownerArchived = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/conversations/archived',
+        headers: ownerAuth,
+      });
+      const archivedGroup = ownerArchived
+        .json()
+        .data.items.find((item: { id: string }) => item.id === groupId);
+      expect(archivedGroup.archivedAt).toBeTruthy();
+      expect(archivedGroup.pinnedAt).toBeTruthy();
+
+      // 家人的已归档列表不展示群聊（群聊仅主人可恢复）
+      const familyArchived = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/conversations/archived',
+        headers: partnerAuth,
+      });
+      expect(familyArchived.json().data.items).toHaveLength(0);
+
+      const familyRestore = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${groupId}/restore`,
+        headers: partnerAuth,
+      });
+      expect(familyRestore.statusCode).toBe(403);
+
+      const familyPurge = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${groupId}/purge`,
+        headers: partnerAuth,
+        payload: { confirm: true },
+      });
+      expect(familyPurge.statusCode).toBe(403);
+
+      const restored = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${groupId}/restore`,
+        headers: ownerAuth,
+      });
+      expect(restored.statusCode).toBe(200);
+      expect(restored.json().data.pinnedAt).toBeTruthy();
+
+      const ownerList5 = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/conversations',
+        headers: ownerAuth,
+      });
+      expect(
+        ownerList5
+          .json()
+          .data.items.find((item: { id: string }) => item.id === groupId)
+          .pinnedAt
+      ).toBeTruthy();
+
+      const purged = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${groupId}/purge`,
+        headers: ownerAuth,
+        payload: { confirm: true },
+      });
+      expect(purged.statusCode).toBe(200);
+      expect(purged.json().data.deletedId).toBe(groupId);
+
+      const ownerList6 = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/conversations',
+        headers: ownerAuth,
+      });
+      expect(
+        ownerList6
+          .json()
+          .data.items.some((item: { id: string }) => item.id === groupId)
+      ).toBe(false);
+
+      const ownerArchived2 = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/conversations/archived',
+        headers: ownerAuth,
+      });
+      expect(
+        ownerArchived2
+          .json()
+          .data.items.some((item: { id: string }) => item.id === groupId)
+      ).toBe(false);
+
+      // 定时任务随会话级联删除
+      const schedulesAfter = await bundle.app.inject({
+        method: 'GET',
+        url: `/api/v1/bots/${botId}/schedules`,
+        headers: ownerAuth,
+      });
+      expect(
+        schedulesAfter
+          .json()
+          .data.items.some(
+            (item: { conversationId: string }) => item.conversationId === groupId
+          )
+      ).toBe(false);
+
+      // 单聊本人可永久删除自己的单聊
+      const purgedDm = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${dmId}/purge`,
+        headers: ownerAuth,
+        payload: { confirm: true },
+      });
+      expect(purgedDm.statusCode).toBe(200);
+
+      const ownerList7 = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/conversations',
+        headers: ownerAuth,
+      });
+      expect(
+        ownerList7
+          .json()
+          .data.items.some((item: { id: string }) => item.id === dmId)
+      ).toBe(false);
     } finally {
       await bundle.close();
     }

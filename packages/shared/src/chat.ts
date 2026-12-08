@@ -223,6 +223,16 @@ export interface ConversationPinResp {
   pinnedAt: string | null;
 }
 
+/** 永久删除会话入参：必须显式确认，服务端仍会二次校验权限 */
+export const ConversationPurgeReqSchema = z.object({
+  confirm: z.literal(true),
+});
+export type ConversationPurgeReq = z.infer<typeof ConversationPurgeReqSchema>;
+
+export interface ConversationPurgeResp {
+  deletedId: string;
+}
+
 /** 发送聊天消息入参（空内容由业务层返回 400 EMPTY_CONTENT） */
 export const SendMessageReqSchema = z.object({
   content: z.string(),
@@ -301,6 +311,8 @@ export interface ConversationDto {
   titleSource?: 'auto' | 'manual';
   /** 当前用户自己的置顶时间；未查询置顶的接口会省略该字段 */
   pinnedAt?: string | null;
+  /** 软归档时间；主列表为 null，已归档列表有值 */
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

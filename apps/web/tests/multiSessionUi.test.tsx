@@ -197,7 +197,7 @@ describe('M7 多会话与裸模型界面', () => {
     expect(onPickModel).toHaveBeenCalledWith(model);
   });
 
-  it('裸模型头部显示模型名、未测识图时不显示附图按钮，会话菜单可改名/复制/删除', async () => {
+  it('裸模型头部显示模型名、未测识图时不显示附图按钮，会话菜单可改名/复制/归档', async () => {
     const user = userEvent.setup();
     const onRename = vi.fn(async () => {});
     const onArchive = vi.fn(async () => {});
@@ -239,13 +239,13 @@ describe('M7 多会话与裸模型界面', () => {
     expect(onRename).toHaveBeenCalledWith('晚餐吃什么');
 
     await user.click(screen.getByRole('button', { name: '会话菜单' }));
-    await user.click(screen.getByRole('menuitem', { name: '删除会话' }));
-    expect(screen.queryByRole('menuitem', { name: '删除会话' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '确定删除' }));
+    await user.click(screen.getByRole('menuitem', { name: '归档' }));
+    expect(screen.queryByRole('menuitem', { name: '归档' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '确定归档' }));
     expect(onArchive).toHaveBeenCalledTimes(1);
   });
 
-  it('家人群聊仍可复制会话 ID，但不显示改名和删除', async () => {
+  it('家人群聊仍可复制会话 ID，但不显示改名和归档', async () => {
     const user = userEvent.setup();
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, 'clipboard', {
@@ -272,7 +272,7 @@ describe('M7 多会话与裸模型界面', () => {
       within(menu).queryByRole('menuitem', { name: '重命名' })
     ).not.toBeInTheDocument();
     expect(
-      within(menu).queryByRole('menuitem', { name: '删除会话' })
+      within(menu).queryByRole('menuitem', { name: '归档' })
     ).not.toBeInTheDocument();
     await user.click(within(menu).getByRole('menuitem', { name: '复制会话 ID' }));
     expect(writeText).toHaveBeenCalledWith(groupConversation.id);

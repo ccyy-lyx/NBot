@@ -3,7 +3,15 @@
  * 职责：呈现顶部悬浮胶囊、炭黑用户气泡与柔灰 AI 气泡、彩色机甲灵偶头像、流式逐字生成与「停止生成」按钮，
  * 以及按角色隔离的报错展示（家人仅见通俗中文 userMessage，主人可展开排查明细与重试）。
  */
-import { Check, Copy, MoreHorizontal, Pencil, RefreshCw, Square, Trash2 } from 'lucide-react';
+import {
+  Archive,
+  Check,
+  Copy,
+  MoreHorizontal,
+  Pencil,
+  RefreshCw,
+  Square,
+} from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type {
   AvatarColor,
@@ -233,7 +241,7 @@ export function ChatThread({
       setConfirmArchive(false);
     } catch (err) {
       setMenuError(
-        err instanceof ApiClientError ? err.userMessage : '删除失败，请稍后重试'
+        err instanceof ApiClientError ? err.userMessage : '归档失败，请稍后重试'
       );
     }
   };
@@ -425,7 +433,7 @@ export function ChatThread({
                                 className="text-[11px] px-1"
                                 style={{ color: 'var(--muted)' }}
                               >
-                                删除后从列表隐藏，历史仍保留。
+                                归档后从列表隐藏，可在「已归档」恢复。
                               </p>
                               <div className="flex items-center gap-1.5">
                                 <button
@@ -437,7 +445,7 @@ export function ChatThread({
                                     color: 'var(--red)',
                                   }}
                                 >
-                                  确定删除
+                                  确定归档
                                 </button>
                                 <button
                                   type="button"
@@ -455,10 +463,10 @@ export function ChatThread({
                               role="menuitem"
                               onClick={() => setConfirmArchive(true)}
                               className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer hover:opacity-80"
-                              style={{ color: 'var(--red)' }}
+                              style={{ color: 'var(--text)' }}
                             >
-                              <Trash2 size={13} />
-                              <span>删除会话</span>
+                              <Archive size={13} />
+                              <span>归档</span>
                             </button>
                           )}
                         </>

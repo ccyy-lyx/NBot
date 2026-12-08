@@ -29,6 +29,8 @@ import {
   type ConversationOptionsResp,
   type ConversationPinReq,
   type ConversationPinResp,
+  type ConversationPurgeReq,
+  type ConversationPurgeResp,
   type ConversationRenameReq,
   type CreateInviteReq,
   type GroupCollabStateDto,
@@ -543,12 +545,28 @@ export class NBotApiClient {
     });
   }
 
-  /** 恢复软归档会话（当前界面未提供入口，预留给后续“已归档”列表） */
+  /** 恢复软归档会话（侧栏「已归档」抽屉） */
   public restoreConversation(
     conversationId: string
   ): Promise<ConversationDto> {
     return this.request(`/api/v1/conversations/${conversationId}/restore`, {
       method: 'POST',
+    });
+  }
+
+  /** 当前用户可见的已归档会话；群聊仅主人可见 */
+  public listArchivedConversations(): Promise<{ items: ConversationDto[] }> {
+    return this.request('/api/v1/conversations/archived');
+  }
+
+  /** 永久删除会话（单聊本人 / 群聊主人）；服务端会再次校验并级联清理 */
+  public purgeConversation(
+    conversationId: string
+  ): Promise<ConversationPurgeResp> {
+    const body: ConversationPurgeReq = { confirm: true };
+    return this.request(`/api/v1/conversations/${conversationId}/purge`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     });
   }
 

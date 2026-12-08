@@ -1,7 +1,9 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import type { UserSummary } from '@nbot/shared';
+import type { ConversationDto, UserSummary } from '@nbot/shared';
+import { ArchivedConversationsSheet } from '../src/components/ArchivedConversationsSheet';
+import { DeleteConversationDialog } from '../src/components/DeleteConversationDialog';
 import { RenameConversationDialog } from '../src/components/RenameConversationDialog';
 import { Sidebar, type SidebarItem } from '../src/components/Sidebar';
 import { ToastHost } from '../src/components/ToastHost';
@@ -45,6 +47,50 @@ const groupItem: SidebarItem = {
       avatarColor: 'teal',
     },
   ],
+};
+
+const archivedBotMember = {
+  memberType: 'bot' as const,
+  id: 'bot-1',
+  name: '生活助理',
+  avatarColor: 'teal',
+};
+
+const archivedUserMember = {
+  memberType: 'user' as const,
+  id: owner.id,
+  name: owner.displayName,
+  avatarColor: 'slate',
+};
+
+const archivedGroup: ConversationDto = {
+  id: groupItem.id,
+  kind: 'group',
+  title: groupItem.title,
+  createdBy: owner.id,
+  groupMode: 'A',
+  coordinatorBotId: null,
+  maxRounds: 5,
+  members: [archivedUserMember, archivedBotMember],
+  archivedAt: '2026-12-05T10:00:00.000Z',
+  pinnedAt: null,
+  createdAt: '2026-12-01T10:00:00.000Z',
+  updatedAt: '2026-12-05T10:00:00.000Z',
+};
+
+const archivedDm: ConversationDto = {
+  id: dmItem.id,
+  kind: 'dm',
+  title: dmItem.title,
+  createdBy: owner.id,
+  groupMode: 'A',
+  coordinatorBotId: null,
+  maxRounds: 5,
+  members: [archivedUserMember, archivedBotMember],
+  archivedAt: '2026-12-04T10:00:00.000Z',
+  pinnedAt: null,
+  createdAt: '2026-12-01T10:00:00.000Z',
+  updatedAt: '2026-12-04T10:00:00.000Z',
 };
 
 function renderSidebar(
@@ -250,5 +296,75 @@ describe('重命名弹窗与轻提示', () => {
     await user.click(screen.getByRole('button', { name: '撤销' }));
     expect(onAction).toHaveBeenCalledTimes(1);
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('已归档抽屉与永久删除', () => {
+  it('家人只能恢复自己的单聊，群聊不显示永久删除', async () => {
+    const user = userEvent.setup();
+    const onRestore = vi.fn();
+    const onPurge = vi.fn();
+    render(
+      <ArchivedConversationsSheet
+        open
+        items={[archivedGroup, archivedDm]}
+        isOwner={false}
+        onClose={vi.fn()}
+        onRestore={onRestore}
+        onPurge={onPurge}
+      />
+    );
+
+    expect(screen.getByText('已归档')).toBeInTheDocument();
+    expect(screen.getByText('全家日常')).toBeInTheDocument();
+    expect(screen.getByText('和家庭医生的单聊')).toBeInTheDocument();
+
+    // 群聊只有主人能永久删除，家人只看到恢复
+    expect(screen.getAllByRole('button', { name: '永久删除' })).toHaveLength(1);
+    await user.click(screen.getAllByRole('button', { name: '恢复' })[0]);
+    expect(onRestore).toHaveBeenCalledWith(archivedGroup.id);
+    await user.click(screen.getByRole('button', { name: '永久删除' }));
+    expect(onPurge).toHaveBeenCalledWith(archivedDm.id);
+  });
+
+  it('主人能看到群聊永久删除入口', () => {
+    render(
+      <ArchivedConversationsSheet
+        open
+        items={[archivedGroup]}
+        isOwner
+        onClose={vi.fn()}
+        onRestore={vi.fn()}
+        onPurge={vi.fn()}
+      />
+    );
+
+    expect(
+      screen.getByRole('button', { name: '永久删除' })
+    ).toBeInTheDocument();
+  });
+
+  it('永久删除必须勾选确认后才能提交', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(
+      <DeleteConversationDialog
+        open
+        title="全家日常"
+        kind="group"
+        busy={false}
+        error={null}
+        onClose={vi.fn()}
+        onConfirm={onConfirm}
+      />
+    );
+
+    const confirmButton = screen.getByRole('button', { name: '永久删除' });
+    expect(confirmButton).toBeDisabled();
+
+    await user.click(screen.getByRole('checkbox'));
+    expect(confirmButton).toBeEnabled();
+    await user.click(confirmButton);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
   });
 });
