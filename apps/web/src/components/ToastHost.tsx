@@ -32,7 +32,7 @@ export function ToastHost({ toast, onDismiss }: ToastHostProps) {
   if (!toast) return null;
 
   return (
-    <div className="fixed left-1/2 bottom-6 z-[80] w-full max-w-md -translate-x-1/2 px-4 pointer-events-none">
+    <div className="fixed left-1/2 bottom-20 md:bottom-6 z-[80] w-full max-w-md -translate-x-1/2 px-4 pointer-events-none">
       <div
         role="status"
         aria-live="polite"

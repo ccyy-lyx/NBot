@@ -651,31 +651,31 @@ export function Sidebar({
               {emptyHint}
             </div>
           )}
-
-          {onOpenArchived && (
-            <button
-              type="button"
-              onClick={onOpenArchived}
-              className="w-full mt-1.5 flex items-center gap-2 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
-              style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
-            >
-              <Archive size={13} />
-              <span>已归档</span>
-              {archivedCount > 0 && (
-                <span
-                  className="ml-auto rounded-full px-1.5 py-0.5 text-[9.5px] font-bold"
-                  style={{
-                    backgroundColor: 'var(--subtle-bg)',
-                    color: 'var(--text-2)',
-                  }}
-                >
-                  {archivedCount}
-                </span>
-              )}
-            </button>
-          )}
         </div>
       </div>
+
+      {onOpenArchived && (
+        <button
+          type="button"
+          onClick={onOpenArchived}
+          className="w-full shrink-0 flex items-center gap-2 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
+          style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+        >
+          <Archive size={13} />
+          <span>已归档</span>
+          {archivedCount > 0 && (
+            <span
+              className="ml-auto rounded-full px-1.5 py-0.5 text-[9.5px] font-bold"
+              style={{
+                backgroundColor: 'var(--subtle-bg)',
+                color: 'var(--text-2)',
+              }}
+            >
+              {archivedCount}
+            </span>
+          )}
+        </button>
+      )}
 
       {/* 底部：头像菜单 + 会话分类胶囊 */}
       <div
