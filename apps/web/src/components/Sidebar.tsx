@@ -179,13 +179,14 @@ export function Sidebar({
   ) => {
     if (event.pointerType !== 'touch') return;
     cancelLongPress();
-    pressStartRef.current = { x: event.clientX, y: event.clientY };
+    const { clientX, clientY } = event;
+    pressStartRef.current = { x: clientX, y: clientY };
     pressItemRef.current = item;
     pressTimerRef.current = window.setTimeout(() => {
       pressTimerRef.current = null;
       // 长按已打开菜单，松手后的 click 不应再切换会话
       suppressSelectUntilRef.current = Date.now() + 900;
-      openContextMenu(item, event.clientX, event.clientY);
+      openContextMenu(item, clientX, clientY);
       navigator.vibrate?.(10);
     }, 520);
   };
