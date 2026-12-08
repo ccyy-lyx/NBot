@@ -33,6 +33,8 @@ export function sanitizeConversationTitle(raw: string): string {
   text = text.replace(/[。！？!?，,；;：:]+$/, '');
   const chars = Array.from(text);
   if (chars.length < 2) return '';
+  // 过滤模型误返回的 "[]"、"..." 等纯符号内容
+  if (!/[\p{L}\p{N}]/u.test(text)) return '';
   return chars.slice(0, MAX_TITLE_CHARS).join('');
 }
 

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { ErrorCode, IMAGE_ONLY_PLACEHOLDER } from '@nbot/shared';
 import { createApp } from '../src/app.js';
 import { buildProvisionalTitle } from '../src/routes/conversations.js';
+import { sanitizeConversationTitle } from '../src/services/conversationTitle.js';
 
 const TINY_PNG =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -81,6 +82,8 @@ describe('M7 多会话、裸模型与家人模型白名单', () => {
     expect(buildProvisionalTitle(IMAGE_ONLY_PLACEHOLDER, true)).toBe(
       '图片对话'
     );
+    expect(sanitizeConversationTitle('“周末聚餐推荐。”')).toBe('周末聚餐推荐');
+    expect(sanitizeConversationTitle('[]')).toBe('');
   });
 
   it('同一助手可多开、裸模型可聊且读记忆、家人白名单双端校验、改名锁定与软归档', async () => {
