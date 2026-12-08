@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 
 describe('会话置顶、归档与永久删除（M8 S2/S3）', () => {
@@ -300,11 +300,18 @@ describe('会话置顶、归档与永久删除（M8 S2/S3）', () => {
       });
       expect(archived.statusCode).toBe(200);
 
-      // 归档后到点不应发送定时任务
+      // 归档后到点不应发送：直接监视 deliver，避免依赖真实模型调用
+      const runnerWithDeliver = bundle.botScheduleRunner as unknown as {
+        deliver: (row: unknown, now: Date) => Promise<boolean>;
+      };
+      const deliverSpy = vi
+        .spyOn(runnerWithDeliver, 'deliver')
+        .mockResolvedValue(true);
       const sentWhileArchived = await bundle.botScheduleRunner.runDue(
         new Date('2026-12-08T00:00:00.000Z')
       );
       expect(sentWhileArchived).toBe(0);
+      expect(deliverSpy).not.toHaveBeenCalled();
 
       const ownerArchived = await bundle.app.inject({
         method: 'GET',
@@ -359,6 +366,14 @@ describe('会话置顶、归档与永久删除（M8 S2/S3）', () => {
           .data.items.find((item: { id: string }) => item.id === groupId)
           .pinnedAt
       ).toBeTruthy();
+
+      // 恢复后到点应重新进入投递流程（deliver 被 mock，不依赖真实模型）
+      const sentAfterRestore = await bundle.botScheduleRunner.runDue(
+        new Date('2026-12-08T00:00:00.000Z')
+      );
+      expect(sentAfterRestore).toBe(1);
+      expect(deliverSpy).toHaveBeenCalledTimes(1);
+      deliverSpy.mockRestore();
 
       const purged = await bundle.app.inject({
         method: 'POST',
