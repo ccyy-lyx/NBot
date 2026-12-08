@@ -151,6 +151,43 @@ describe('会话右键菜单', () => {
       screen.getByRole('menuitem', { name: '重命名' })
     ).toBeInTheDocument();
   });
+
+  it('置顶项进入置顶区，已归档入口可见，置顶菜单可取消', async () => {
+    const user = userEvent.setup();
+    const onPinConversation = vi.fn();
+    const onOpenArchived = vi.fn();
+    const { props, rerender } = renderSidebar({
+      onPinConversation,
+      onOpenArchived,
+      archivedCount: 2,
+    });
+
+    fireEvent.contextMenu(screen.getByText('和家庭医生的单聊'));
+    const menu = screen.getByRole('menu', { name: /和家庭医生的单聊/ });
+    await user.click(within(menu).getByRole('menuitem', { name: '置顶' }));
+    expect(onPinConversation).toHaveBeenCalledWith(dmItem.id, true);
+
+    await user.click(screen.getByRole('button', { name: /已归档/ }));
+    expect(onOpenArchived).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <Sidebar
+        {...props}
+        items={[
+          { ...dmItem, pinnedAt: new Date().toISOString() },
+          groupItem,
+        ]}
+      />
+    );
+
+    expect(screen.getByText('置顶')).toBeInTheDocument();
+    expect(screen.getByLabelText('已置顶')).toBeInTheDocument();
+
+    fireEvent.contextMenu(screen.getByText('和家庭医生的单聊'));
+    expect(
+      screen.getByRole('menuitem', { name: /取消置顶/ })
+    ).toBeInTheDocument();
+  });
 });
 
 describe('重命名弹窗与轻提示', () => {

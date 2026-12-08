@@ -6,6 +6,7 @@
 import type { FastifyInstance } from 'fastify';
 import {
   ConversationCreateReqSchema,
+  ConversationPinReqSchema,
   ConversationRenameReqSchema,
   createSuccess,
   DEFAULT_GROUP_MAX_ROUNDS,
@@ -51,6 +52,8 @@ export interface ConversationRow {
   title_source: 'auto' | 'manual';
   title_generated_at: Date | string | null;
   archived_at: Date | string | null;
+  /** 仅查询当前用户置顶的列表接口会带上；其他返回路径省略 */
+  pinned_at?: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -315,6 +318,15 @@ export function toConversationDto(
   row: ConversationRow,
   members: ConversationMemberSummary[]
 ): ConversationDto {
+  // pinned_at 只有列表接口查询；其他接口不返回该字段，前端据此保留已有置顶状态
+  const pinnedAt =
+    row.pinned_at === undefined
+      ? undefined
+      : row.pinned_at
+        ? row.pinned_at instanceof Date
+          ? row.pinned_at.toISOString()
+          : new Date(row.pinned_at).toISOString()
+        : null;
   return {
     id: row.id,
     kind: row.kind,
@@ -327,6 +339,7 @@ export function toConversationDto(
     providerId: row.provider_id,
     modelName: row.model_name,
     titleSource: row.title_source,
+    ...(pinnedAt !== undefined ? { pinnedAt } : {}),
     createdAt:
       row.created_at instanceof Date
         ? row.created_at.toISOString()
@@ -533,11 +546,13 @@ export function registerConversationRoutes(
     async (request) => {
       const user = request.authUser!;
       const rows = await dbContext.query<ConversationRow & Record<string, unknown>>(
-        `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at
+        `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at, p.pinned_at
          FROM conversations c
          JOIN conversation_members cm ON cm.conversation_id = c.id
+         LEFT JOIN conversation_pins p
+           ON p.conversation_id = c.id AND p.user_id = $1
          WHERE c.archived_at IS NULL AND cm.member_type = 'user' AND cm.user_id = $1
-         ORDER BY c.updated_at DESC`,
+         ORDER BY p.pinned_at DESC NULLS LAST, c.updated_at DESC`,
         [user.id]
       );
 
@@ -798,6 +813,49 @@ export function registerConversationRoutes(
         members
       );
       return createSuccess(dto);
+    }
+  );
+
+  // 置顶 / 取消置顶：每人独立，只向当前用户广播，绝不影响其他家庭成员的列表
+  app.patch(
+    '/api/v1/conversations/:id/pin',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const user = request.authUser!;
+      const body = ConversationPinReqSchema.parse(request.body);
+      await assertConversationMember(dbContext, id, user.id);
+
+      let pinnedAt: string | null = null;
+      if (body.pinned) {
+        const rows = await dbContext.query<{ pinned_at: Date | string }>(
+          `INSERT INTO conversation_pins (conversation_id, user_id, pinned_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (conversation_id, user_id)
+           DO UPDATE SET pinned_at = NOW()
+           RETURNING pinned_at`,
+          [id, user.id]
+        );
+        const value = rows[0]?.pinned_at;
+        pinnedAt = value
+          ? value instanceof Date
+            ? value.toISOString()
+            : new Date(value).toISOString()
+          : new Date().toISOString();
+      } else {
+        await dbContext.query(
+          `DELETE FROM conversation_pins
+           WHERE conversation_id = $1 AND user_id = $2`,
+          [id, user.id]
+        );
+      }
+
+      clientHub.sendToUser(user.id, 'conversation.pin_changed', {
+        conversationId: id,
+        pinnedAt,
+      });
+      return createSuccess({ conversationId: id, pinnedAt });
     }
   );
 

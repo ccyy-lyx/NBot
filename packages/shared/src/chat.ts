@@ -211,6 +211,18 @@ export const ConversationRenameReqSchema = z.object({
 });
 export type ConversationRenameReq = z.infer<typeof ConversationRenameReqSchema>;
 
+/** 会话置顶入参：置顶是每个用户自己的列表偏好，不影响其他家庭成员 */
+export const ConversationPinReqSchema = z.object({
+  pinned: z.boolean(),
+});
+export type ConversationPinReq = z.infer<typeof ConversationPinReqSchema>;
+
+/** 会话置顶响应（pinned 为 false 时 pinnedAt 为 null） */
+export interface ConversationPinResp {
+  conversationId: string;
+  pinnedAt: string | null;
+}
+
 /** 发送聊天消息入参（空内容由业务层返回 400 EMPTY_CONTENT） */
 export const SendMessageReqSchema = z.object({
   content: z.string(),

@@ -27,6 +27,8 @@ import {
   type ConversationCreateReq,
   type ConversationDto,
   type ConversationOptionsResp,
+  type ConversationPinReq,
+  type ConversationPinResp,
   type ConversationRenameReq,
   type CreateInviteReq,
   type GroupCollabStateDto,
@@ -516,6 +518,18 @@ export class NBotApiClient {
     body: ConversationRenameReq
   ): Promise<ConversationDto> {
     return this.request(`/api/v1/conversations/${conversationId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** 置顶 / 取消置顶（只影响当前登录用户自己的列表） */
+  public pinConversation(
+    conversationId: string,
+    pinned: boolean
+  ): Promise<ConversationPinResp> {
+    const body: ConversationPinReq = { pinned };
+    return this.request(`/api/v1/conversations/${conversationId}/pin`, {
       method: 'PATCH',
       body: JSON.stringify(body),
     });

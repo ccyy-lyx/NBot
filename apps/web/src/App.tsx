@@ -80,6 +80,29 @@ function makeRetryMsgId(): string {
   return `retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** 合并会话更新：置顶字段是按用户查询的，未返回时保留本地已有值，避免改名/切模式把置顶弄丢 */
+function mergeConversationDto(
+  previous: ConversationDto,
+  updated: ConversationDto
+): ConversationDto {
+  return {
+    ...previous,
+    ...updated,
+    pinnedAt:
+      updated.pinnedAt === undefined ? previous.pinnedAt : updated.pinnedAt,
+  };
+}
+
+/** 置顶优先、其余按最近更新时间排序；与后端列表 ORDER BY 保持一致 */
+function sortConversations(list: ConversationDto[]): ConversationDto[] {
+  return [...list].sort((a, b) => {
+    const aPinned = a.pinnedAt ? Date.parse(a.pinnedAt) : 0;
+    const bPinned = b.pinnedAt ? Date.parse(b.pinnedAt) : 0;
+    if (aPinned !== bPinned) return bPinned - aPinned;
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  });
+}
+
 /** 从 /chat/<uuid> 深链里取出会话 ID；其他路径返回 null */
 function conversationIdFromPath(path: string): string | null {
   const normalized = path.replace(/\/+$/, '') || '/';
@@ -309,9 +332,56 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [conversations]
   );
 
+  const handlePinConversation = useCallback(
+    async (id: string, pinned: boolean) => {
+      const target = conversations.find((item) => item.id === id);
+      if (!target) return;
+      const previousPinnedAt = target.pinnedAt ?? null;
+      const optimisticPinnedAt = pinned ? new Date().toISOString() : null;
+
+      // 先本地生效，网络失败再回滚，避免点一下等半秒
+      setConversations((prev) =>
+        sortConversations(
+          prev.map((item) =>
+            item.id === id
+              ? { ...item, pinnedAt: optimisticPinnedAt }
+              : item
+          )
+        )
+      );
+      try {
+        const result = await api.pinConversation(id, pinned);
+        setConversations((prev) =>
+          sortConversations(
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, pinnedAt: result.pinnedAt }
+                : item
+            )
+          )
+        );
+        showToast(pinned ? '已置顶' : '已取消置顶', target.title);
+      } catch (err) {
+        setConversations((prev) =>
+          sortConversations(
+            prev.map((item) =>
+              item.id === id
+                ? { ...item, pinnedAt: previousPinnedAt }
+                : item
+            )
+          )
+        );
+        showToast(
+          '置顶失败',
+          err instanceof ApiClientError ? err.userMessage : '请稍后重试'
+        );
+      }
+    },
+    [api, conversations, showToast]
+  );
+
   const handleRenameSave = useCallback(
-    async (title: string) => {
-      if (!renameTarget) return;
+    async (title: string) => {      if (!renameTarget) return;
       setRenameSaving(true);
       setRenameError(null);
       try {
@@ -321,15 +391,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         setConversations((prev) =>
           prev.map((item) =>
             item.id === updated.id
-              ? {
-                  ...item,
-                  ...updated,
-                  // 重命名接口不查置顶，保留当前用户已有置顶状态
-                  pinnedAt:
-                    updated.pinnedAt === undefined
-                      ? item.pinnedAt
-                      : updated.pinnedAt,
-                }
+              ? mergeConversationDto(item, updated)
               : item
           )
         );
@@ -682,15 +744,33 @@ export function AppContent({ initialPath }: AppRouterProps) {
         const createdConv = p.conversation as ConversationDto;
         setConversations((prev) =>
           prev.some((c) => c.id === createdConv.id)
-            ? prev
+            ? prev.map((c) =>
+                c.id === createdConv.id
+                  ? mergeConversationDto(c, createdConv)
+                  : c
+              )
             : [createdConv, ...prev]
         );
       } else if (event.type === 'conversation.updated' && p.conversation) {
         const updatedConv = p.conversation as ConversationDto;
         setConversations((prev) =>
           prev.some((c) => c.id === updatedConv.id)
-            ? prev.map((c) => (c.id === updatedConv.id ? updatedConv : c))
+            ? prev.map((c) =>
+                c.id === updatedConv.id
+                  ? mergeConversationDto(c, updatedConv)
+                  : c
+              )
             : [updatedConv, ...prev]
+        );
+      } else if (event.type === 'conversation.pin_changed' && convId) {
+        const nextPinnedAt =
+          typeof p.pinnedAt === 'string' ? p.pinnedAt : null;
+        setConversations((prev) =>
+          sortConversations(
+            prev.map((c) =>
+              c.id === convId ? { ...c, pinnedAt: nextPinnedAt } : c
+            )
+          )
         );
       } else if (event.type === 'conversation.archived' && convId) {
         setConversations((prev) => prev.filter((c) => c.id !== convId));
@@ -1148,6 +1228,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         workerOnline={isOwner ? Boolean(codeStatus?.online) : false}
         onCopyConversationId={(id) => void handleCopyConversationId(id)}
         onRequestRename={handleRequestRename}
+        onPinConversation={handlePinConversation}
         renderMain={(nav) => {
         const ownerBackupBanner =
           isOwner && backupFailedAlert ? (
@@ -1451,14 +1532,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                       setConversations((prev) =>
                         prev.map((c) =>
                           c.id === updated.id
-                            ? {
-                                ...c,
-                                ...updated,
-                                pinnedAt:
-                                  updated.pinnedAt === undefined
-                                    ? c.pinnedAt
-                                    : updated.pinnedAt,
-                              }
+                            ? mergeConversationDto(c, updated)
                             : c
                         )
                       );
@@ -1489,7 +1563,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
                         patch
                       );
                       setConversations((prev) =>
-                        prev.map((c) => (c.id === updated.id ? updated : c))
+                        prev.map((c) =>
+                          c.id === updated.id
+                            ? mergeConversationDto(c, updated)
+                            : c
+                        )
                       );
                     }}
                     onStop={handleStopActive}
