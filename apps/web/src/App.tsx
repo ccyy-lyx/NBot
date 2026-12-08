@@ -703,6 +703,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           c.kind === 'group'
             ? `模式 ${c.groupMode} · ${c.members.length} 成员`
             : 'AI 助手单聊',
+        kind: c.kind,
         groupBots,
         group: 'chat',
       });

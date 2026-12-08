@@ -123,7 +123,17 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
     ).toBeInTheDocument();
     expect(screen.queryByText('Code 远程工作台')).not.toBeInTheDocument();
     expect(screen.queryByText('记忆与中枢设置')).not.toBeInTheDocument();
-    expect(screen.getByText('我的记忆与设置')).toBeInTheDocument();
+
+    // 设置与退出登录收进头像菜单，家人同样可见「个人信息 / 设置 / 退出登录」
+    await user.click(screen.getByRole('button', { name: '打开个人菜单' }));
+    expect(screen.getByRole('menu', { name: '个人菜单' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: '个人信息' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: '设置' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: '退出登录' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('menu', { name: '个人菜单' })
+    ).not.toBeInTheDocument();
 
     // 伴侣手动直访 /code：渲染无访问权限页且 <main> 不含 mobile hidden 类（保证 390px 手机端直接可见）
     await user.click(screen.getByText('模拟地址栏跳转Code'));
@@ -200,7 +210,8 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
       );
 
       expect(screen.getByText('Code 远程工作台')).toBeInTheDocument();
-      await user.click(screen.getByText('记忆与中枢设置'));
+      await user.click(screen.getByRole('button', { name: '打开个人菜单' }));
+      await user.click(screen.getByRole('menuitem', { name: '设置' }));
       expect(await screen.findByText('家庭成员与邀请码管理')).toBeInTheDocument();
 
       // 活跃成员与已停用成员均可点击「移除」
