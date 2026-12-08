@@ -4,6 +4,7 @@
  */
 import {
   boolean,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -73,7 +74,9 @@ export const conversations = pgTable('conversations', {
   archivedAt: timestamp('archived_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('idx_conversations_provider').on(table.providerId),
+]);
 
 export const conversationMembers = pgTable('conversation_members', {
   id: uuid('id').defaultRandom().primaryKey(),

@@ -7,12 +7,13 @@ import type {
   ConversationDto,
   UserSummary,
 } from '@nbot/shared';
+import { ErrorCode } from '@nbot/shared';
 import { AppContent } from '../src/App';
 import { AuthProvider } from '../src/context/AuthContext';
 import { ChatThread } from '../src/components/ChatThread';
 import { NewConversationModal } from '../src/components/NewConversationModal';
 import { Sidebar, type SidebarItem } from '../src/components/Sidebar';
-import { NBotApiClient } from '../src/lib/api';
+import { ApiClientError, NBotApiClient } from '../src/lib/api';
 
 const owner: UserSummary = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -87,6 +88,36 @@ const bareConversation: ConversationDto = {
       name: '主人',
       avatarColor: 'slate',
       role: 'owner',
+    },
+  ],
+};
+
+const groupConversation: ConversationDto = {
+  ...dmConversation,
+  id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+  kind: 'group',
+  title: '家庭群',
+  members: [
+    {
+      memberType: 'user',
+      id: owner.id,
+      name: '主人',
+      avatarColor: 'slate',
+      role: 'owner',
+    },
+    {
+      memberType: 'user',
+      id: '22222222-2222-4222-8222-222222222222',
+      name: '伴侣',
+      avatarColor: 'purple',
+      role: 'family',
+    },
+    {
+      memberType: 'bot',
+      id: bot.id,
+      name: bot.name,
+      avatarColor: bot.avatarColor,
+      visibility: 'family_shared',
     },
   ],
 };
@@ -212,6 +243,74 @@ describe('M7 多会话与裸模型界面', () => {
     expect(screen.queryByRole('menuitem', { name: '删除会话' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '确定删除' }));
     expect(onArchive).toHaveBeenCalledTimes(1);
+  });
+
+  it('家人群聊仍可复制会话 ID，但不显示改名和删除', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    render(
+      <ChatThread
+        api={api}
+        userRole="family"
+        conversation={groupConversation}
+        messages={[]}
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn(async () => {})}
+        onStop={vi.fn(async () => {})}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '会话菜单' }));
+    const menu = screen.getByRole('menu', { name: '会话菜单' });
+    expect(
+      within(menu).queryByRole('menuitem', { name: '重命名' })
+    ).not.toBeInTheDocument();
+    expect(
+      within(menu).queryByRole('menuitem', { name: '删除会话' })
+    ).not.toBeInTheDocument();
+    await user.click(within(menu).getByRole('menuitem', { name: '复制会话 ID' }));
+    expect(writeText).toHaveBeenCalledWith(groupConversation.id);
+  });
+
+  it('改名失败只展示中文 userMessage，不露出英文技术错误', async () => {
+    const user = userEvent.setup();
+    const onRename = vi.fn(async () => {
+      throw new ApiClientError(403, {
+        code: ErrorCode.FORBIDDEN,
+        message: 'Forbidden: owner only',
+        userMessage: '只有主人可以重命名群聊',
+      });
+    });
+
+    render(
+      <ChatThread
+        api={api}
+        userRole="owner"
+        conversation={groupConversation}
+        messages={[]}
+        draft=""
+        onDraftChange={vi.fn()}
+        onSend={vi.fn(async () => {})}
+        onStop={vi.fn(async () => {})}
+        onRenameConversation={onRename}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '会话菜单' }));
+    await user.click(screen.getByRole('menuitem', { name: '重命名' }));
+    const input = screen.getByLabelText('会话名称');
+    await user.clear(input);
+    await user.type(input, '新标题');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    expect(await screen.findByText('只有主人可以重命名群聊')).toBeInTheDocument();
+    expect(screen.queryByText(/Forbidden: owner only/)).not.toBeInTheDocument();
   });
 
   it('刷新 /chat/<id> 深链直接回到原会话', async () => {

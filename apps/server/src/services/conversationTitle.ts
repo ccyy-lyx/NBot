@@ -9,7 +9,7 @@ import type { DbContext } from '../db/index.js';
 import type { ConversationRow } from '../routes/conversations.js';
 import {
   loadConversationMembers,
-  toConversationDto,
+  sanitizeConversationForViewer,
 } from '../routes/conversations.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import { resolveModelTarget, streamLlmReply } from './llmClient.js';
@@ -32,7 +32,7 @@ export function sanitizeConversationTitle(raw: string): string {
   text = text.replace(/["'“”‘’《》【】\s]+$/, '');
   text = text.replace(/[。！？!?，,；;：:]+$/, '');
   const chars = Array.from(text);
-  if (chars.length < 2) return '';
+  if (chars.length < 6) return '';
   // 过滤模型误返回的 "[]"、"..." 等纯符号内容
   if (!/[\p{L}\p{N}]/u.test(text)) return '';
   return chars.slice(0, MAX_TITLE_CHARS).join('');
@@ -165,11 +165,19 @@ export class ConversationTitleService {
         this.dbContext,
         job.conversation.id
       );
-      this.clientHub.sendToUsers(
-        members.filter((member) => member.memberType === 'user').map((m) => m.id),
-        'conversation.updated',
-        { conversation: toConversationDto(updated[0], members) }
-      );
+      for (const member of members) {
+        if (member.memberType !== 'user') continue;
+        const dto = sanitizeConversationForViewer(
+          updated[0],
+          members,
+          member.role ?? 'family'
+        );
+        if (dto) {
+          this.clientHub.sendToUser(member.id, 'conversation.updated', {
+            conversation: dto,
+          });
+        }
+      }
       this.lastError = null;
     } catch (err) {
       if (this.closed) return;

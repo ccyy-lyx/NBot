@@ -14,7 +14,7 @@ import type {
 } from '@nbot/shared';
 import { IMAGE_ONLY_PLACEHOLDER, readMessageImages } from '@nbot/shared';
 import type { CustomVoiceCapture } from '../hooks/useVoiceRecorder';
-import type { NBotApiClient } from '../lib/api';
+import { ApiClientError, type NBotApiClient } from '../lib/api';
 import { BotAvatar } from './BotAvatar';
 import { BotSchedulePanel } from './BotSchedulePanel';
 import { ComposerBar } from './ComposerBar';
@@ -146,7 +146,12 @@ export function ChatThread({
   const groupBots = conversation.members.filter((m) => m.memberType === 'bot');
   const primaryBot = groupBots[0];
   const isOwner = userRole === 'owner';
-  const isBareModel = !primaryBot;
+  const isBareModel =
+    conversation.kind === 'dm' &&
+    !primaryBot &&
+    Boolean(conversation.modelName ?? conversation.providerId);
+  const isMissingBot =
+    conversation.kind === 'dm' && !primaryBot && !isBareModel;
   const displayAvatarColor: AvatarColor = isBareModel
     ? 'slate'
     : ((primaryBot?.avatarColor as AvatarColor) ?? 'teal');
@@ -201,7 +206,7 @@ export function ChatThread({
       setMenuOpen(false);
     } catch (err) {
       setMenuError(
-        err instanceof Error && err.message ? err.message : '改名失败，请稍后重试'
+        err instanceof ApiClientError ? err.userMessage : '改名失败，请稍后重试'
       );
     } finally {
       setSavingRename(false);
@@ -228,14 +233,10 @@ export function ChatThread({
       setConfirmArchive(false);
     } catch (err) {
       setMenuError(
-        err instanceof Error && err.message ? err.message : '删除失败，请稍后重试'
+        err instanceof ApiClientError ? err.userMessage : '删除失败，请稍后重试'
       );
     }
   };
-
-  const hasConversationMenu = Boolean(
-    onRenameConversation || onArchiveConversation
-  );
 
   return (
     <div className="flex-1 flex flex-col min-h-0 relative">
@@ -315,8 +316,7 @@ export function ChatThread({
         )}
         <div className="absolute right-3 md:right-4 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
           {headerRightSlot}
-          {hasConversationMenu && (
-            <div ref={menuRef} className="relative">
+          <div ref={menuRef} className="relative">
               <button
                 type="button"
                 aria-label="会话菜单"
@@ -480,7 +480,6 @@ export function ChatThread({
                 </div>
               )}
             </div>
-          )}
         </div>
       </header>
       {scheduleOpen && groupBots.length > 0 && (
@@ -504,9 +503,11 @@ export function ChatThread({
             />
             <p className="text-sm font-semibold">{conversation.title}</p>
             <p className="text-xs max-w-xs" style={{ color: 'var(--muted)' }}>
-              {isBareModel
-                ? '直接和模型对话；它不会带入助手人设，但会参考你的长期记忆。'
-                : '直接打字或按住下方麦克风说话（转文字先填入输入框核对后再发送）。'}
+              {isMissingBot
+                ? '这条会话的助手已停用或不可见，历史记录仍保留，但不能再继续发送。'
+                : isBareModel
+                  ? '直接和模型对话；它不会带入助手人设，但会参考你的长期记忆。'
+                  : '直接打字或按住下方麦克风说话（转文字先填入输入框核对后再发送）。'}
             </p>
           </div>
         ) : (
@@ -710,6 +711,10 @@ export function ChatThread({
         onDraftChange={onDraftChange}
         onSend={onSend}
         allowImages={allowImages}
+        disabled={isMissingBot}
+        disabledHint={
+          isMissingBot ? '该助手已停用，这条会话不能继续发送' : undefined
+        }
         leftSlot={composerLeftSlot}
         customVoiceCapture={customVoiceCapture}
       />

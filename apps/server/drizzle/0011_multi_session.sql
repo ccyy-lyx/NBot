@@ -18,4 +18,16 @@ CREATE INDEX IF NOT EXISTS idx_conversations_provider
   ON conversations(provider_id);
 
 -- 旧单聊的标题是助手名，升级后保留原名，不再被首条消息自动覆盖
-UPDATE conversations SET title_source = 'manual' WHERE kind = 'dm';
+-- 用迁移记录做守卫：正常 runner 执行时本文件尚未登记，只会回填一次；手工重放不会误锁新会话
+UPDATE conversations SET title_source = 'manual'
+WHERE kind = 'dm'
+  AND NOT EXISTS (
+    SELECT 1 FROM _nbot_migrations WHERE filename = '0011_multi_session.sql'
+  );
+
+-- 群聊标题由创建者填写，语义上等同手动标题，不参与自动起名
+UPDATE conversations SET title_source = 'manual'
+WHERE kind = 'group'
+  AND NOT EXISTS (
+    SELECT 1 FROM _nbot_migrations WHERE filename = '0011_multi_session.sql'
+  );

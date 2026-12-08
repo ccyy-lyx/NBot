@@ -105,6 +105,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [activeConvId, setActiveConvId] = useState<string | null>(() =>
     conversationIdFromPath(initialPath ?? window.location.pathname)
   );
+  const activeConvIdRef = useRef(activeConvId);
+  activeConvIdRef.current = activeConvId;
   const [newConversationOpen, setNewConversationOpen] = useState(false);
   const [newConversationError, setNewConversationError] = useState<
     string | null
@@ -230,14 +232,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
           : []
       );
       setConversations(nextConvs);
-      // 若当前选中的会话被归档或助手改仅主人可见而被过滤，及时清除选中避免残留在失效窗口
-      setActiveConvId((cur) =>
-        cur && !nextConvs.some((c) => c.id === cur) ? null : cur
-      );
+      // 若当前选中的会话被归档或助手改仅主人可见而被过滤，清除选中并退回首页，避免留在失效深链
+      const currentActive = activeConvIdRef.current;
+      if (currentActive && !nextConvs.some((c) => c.id === currentActive)) {
+        setActiveConvId(null);
+        if (conversationIdFromPath(pathnameRef.current) === currentActive) {
+          navigate('/');
+        }
+      }
     } catch {
       // 无网络或离线态保持现有列表不崩溃
     }
-  }, [api, userId]);
+  }, [api, userId, navigate]);
 
   const refreshCodeWorkspace = useCallback(async () => {
     if (!userId || !isOwnerRole) return;
@@ -581,7 +587,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
       } else if (event.type === 'conversation.updated' && p.conversation) {
         const updatedConv = p.conversation as ConversationDto;
         setConversations((prev) =>
-          prev.map((c) => (c.id === updatedConv.id ? updatedConv : c))
+          prev.some((c) => c.id === updatedConv.id)
+            ? prev.map((c) => (c.id === updatedConv.id ? updatedConv : c))
+            : [updatedConv, ...prev]
         );
       } else if (event.type === 'conversation.archived' && convId) {
         setConversations((prev) => prev.filter((c) => c.id !== convId));
