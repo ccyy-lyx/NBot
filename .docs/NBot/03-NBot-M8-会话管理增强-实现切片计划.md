@@ -41,7 +41,7 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | S1 | M1 会话操作菜单 | 右键菜单 + 复制 ID + 重命名 | `apps/web` | — | 侧栏任意会话右键（手机长按）弹出菜单；复制 ID 有 toast；改名后列表和聊天标题同步更新；浏览器原生菜单不再出现 | 待人工测试 | 2026-12-08 · `npx vitest run apps/web/tests/conversationMenuUi.test.tsx` 6/6、`sidebarNav.test.tsx` 5/5、`npm run typecheck --workspace @nbot/web` 退出码 0 |
 | S2 | M2 置顶 | 每人独立置顶 + 置顶区 | `packages/shared` + `apps/server` + `apps/web` | S1 的菜单入口 | 列表顶部出现「置顶」区；点「置顶」后会话移上去，再点取消；刷新/换设备仍保留；家人看不到你的置顶 | 待人工测试 | 2026-12-08 · `conversationMenu.test.ts` 1/1、`conversationMenuUi.test.tsx` 7/7、`sidebarNav.test.tsx` 5/5、全仓 `typecheck`/`lint` 退出码 0 |
-| S3 | M3 归档与删除 | 已归档抽屉 + 永久删除 | `packages/shared` + `apps/server` + `apps/web` | S1 菜单入口；S2 的排序与恢复逻辑 | 列表底部出现「已归档 n」；归档后会话消失、5 秒内可撤销；抽屉里可恢复或永久删除；删除后聊天记录和定时任务一起清除 | 待人工测试 | 2026-12-08 · 全量测试 30 文件 / 86 用例通过（临时低内存 Vitest 配置）；`conversationMenu.test.ts` 1/1、`conversationMenuUi.test.tsx` 10/10、`sidebarNav.test.tsx` 5/5、`multiSessionUi.test.tsx` 6/6；`typecheck`/`lint`/`build` 全仓通过；独立 API 验证 pin→archive→restore→purge→cascade 通过 |
+| S3 | M3 归档与删除 | 已归档抽屉 + 永久删除 | `packages/shared` + `apps/server` + `apps/web` | S1 菜单入口；S2 的排序与恢复逻辑 | 列表底部出现「已归档 n」；归档后会话消失、5 秒内可撤销；抽屉里可恢复或永久删除；删除后聊天记录和定时任务一起清除 | 待人工测试 | 2026-12-08 · 全量测试 31 文件 / 91 用例通过（临时低内存 Vitest 配置）；`conversationMenu.test.ts` 1/1、`conversationMenuUi.test.tsx` 11/11、`conversationMenuApp.test.tsx` 4/4、`sidebarNav.test.tsx` 5/5、`multiSessionUi.test.tsx` 6/6；`typecheck`/`lint`/`build` 全仓通过；独立 API 验证 pin→archive→restore→purge→cascade 通过 |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
@@ -49,7 +49,7 @@
 | --- | --- |
 | 最近停机模块与切片 | S1-S3 全部自测通过，等待人工验收 |
 | 当前验收状态 | `待人工测试` |
-| 当前关联审查报告状态 | `内部自审通过`（`preflight.py` 0 命中；独立只读子代理复核见最终回复） |
+| 当前关联审查报告状态 | `复核通过（PASS，无 BLOCKER/IMPORTANT）` |
 | 本轮改动摘要与人工前置项 | 右键菜单/复制/重命名；每人独立置顶；已归档抽屉/恢复/永久删除；聊天页删除文案改为归档；定时任务级联清理 |
 | 已启用外部降级占位 / 遗留说明 | 本机虚拟内存偏低时，PGlite 测试需临时低内存 Vitest 配置（不提交）；生产代码无降级 |
 | 下一轮续跑入口 | `—（等待人工验收）` |
@@ -236,4 +236,5 @@
 
 | 日期 | 受影响切片 | 变更或受阻描述 | 覆盖条款与是否需回写 `01`/`02` | 处理状态（4 态选一） |
 | --- | --- | --- | --- | --- |
-| 2026-12-08 | S1-S3 | 本机可用虚拟内存偏低，PGlite 测试默认 Node 堆预留会触发 WASM OOM；本次使用临时低内存 Vitest 配置（worker `--max-old-space-size=256`）跑全量 86 用例并通过，临时配置不提交 | 不影响 `01`/`02` 契约 | `仅记录(不改契约)` |
+| 2026-12-08 | S1-S3 | 本机可用虚拟内存偏低，PGlite 测试默认 Node 堆预留会触发 WASM OOM；本次使用临时低内存 Vitest 配置（worker `--max-old-space-size=256`）跑全量 91 用例并通过，临时配置不提交 | 不影响 `01`/`02` 契约 | `仅记录(不改契约)` |
+| 2026-12-08 | S1-S3 | 独立只读审查首轮 CHANGES REQUIRED：3 项 IMPORTANT 均为测试证据缺口（服务端级联/App 状态机/Sidebar 权限），已补 App 级 4 用例、级联计数断言与权限断言，并回修 7 项 MINOR；复跑全量 31 文件 / 91 用例通过；复核结论 PASS（无 BLOCKER/IMPORTANT） | 不影响 `01`/`02` 契约 | `仅记录(不改契约)` |
