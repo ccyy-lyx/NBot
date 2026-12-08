@@ -35,3 +35,11 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 .idea/
+.openidea/
+
+# 本机测试机部署记录（含服务器地址与 SSH 入口，勿入库）
+.docs/NBot/04-测试部署说明.md
+deploy/Caddyfile.vps
+deploy/docker-compose.vps.yml
+scripts/deploy-vps.ps1
+scripts/remote-deploy.sh
