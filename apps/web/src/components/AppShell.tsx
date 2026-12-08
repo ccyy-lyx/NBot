@@ -24,6 +24,7 @@ export interface AppShellProps {
   activeItemId?: string | null;
   onSelectItem?: (id: string) => void;
   onSelectBot?: (bot: BotDto) => void;
+  onNewConversation?: () => void;
   onNewGroup?: () => void;
   workerOnline?: boolean;
   /** 可选自定义主内容区（S4/S6/S8/S11 接入对应业务视图） */
@@ -40,6 +41,7 @@ export function AppShell({
   activeItemId = null,
   onSelectItem,
   onSelectBot,
+  onNewConversation,
   onNewGroup,
   workerOnline = false,
   renderMain,
@@ -153,6 +155,7 @@ export function AppShell({
           onSelectNav={handleSelectNav}
           onSelectItem={handleSelectItem}
           onSelectBot={onSelectBot ? handleSelectBot : undefined}
+          onNewConversation={onNewConversation}
           onNewGroup={onNewGroup}
           onLogout={() => logout(null)}
           workerOnline={workerOnline}

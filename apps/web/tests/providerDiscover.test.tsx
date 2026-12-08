@@ -180,4 +180,64 @@ describe('设置页自动获取模型列表', () => {
     });
     expect(discoverBodies.at(-1)).not.toHaveProperty('apiKey');
   });
+
+  it('主人可逐个勾选家人可用的裸模型，保存时只提交白名单且默认全关', async () => {
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const provider = {
+      id: savedProviderId,
+      name: '家庭模型源',
+      kind: 'openai_compat',
+      baseUrl: 'https://api.example.com/v1',
+      apiKeyMask: 'sk-****abcd',
+      models: ['chat-main', 'vision-model', 'gpt-image-1'],
+      modelCaps: {},
+      familyModels: [],
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const json = (data: unknown) =>
+      new Response(JSON.stringify({ ok: true, data }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/api/v1/settings/providers/') && method === 'PATCH') {
+        patchBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        return json({ ...provider, familyModels: ['chat-main'] });
+      }
+      if (url.includes('/api/v1/settings/providers') && method === 'GET') {
+        return json({ items: [provider] });
+      }
+      if (url.includes('/api/v1/settings/routes') && method === 'GET') {
+        return json({ items: [] });
+      }
+      return json({ items: [] });
+    });
+
+    const user = userEvent.setup();
+    renderCard();
+
+    const familyModel = await screen.findByRole('checkbox', {
+      name: '家人可用模型 chat-main',
+    });
+    expect(familyModel).not.toBeChecked();
+    expect(
+      screen.queryByRole('checkbox', { name: '家人可用模型 gpt-image-1' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('checkbox', { name: '家人可用模型 vision-model' })
+    ).not.toBeChecked();
+
+    await user.click(familyModel);
+    await user.click(
+      screen.getByRole('button', { name: '保存家人可用范围' })
+    );
+    expect(await screen.findByText('家人可用的裸模型范围已保存')).toBeInTheDocument();
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]).toEqual({ familyModels: ['chat-main'] });
+  });
 });

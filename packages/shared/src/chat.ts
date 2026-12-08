@@ -49,6 +49,8 @@ export const ProviderCreateReqSchema = z.object({
   apiKey: z.string().trim().min(1, '请填写 API Key').max(512),
   models: z.array(z.string().trim().min(1).max(128)).default([]),
   modelCaps: ModelCapsSchema.optional(),
+  /** 家人可用的裸模型名单；默认全关 */
+  familyModels: z.array(z.string().trim().min(1).max(128)).default([]),
   enabled: z.boolean().default(true),
 });
 export type ProviderCreateReq = z.infer<typeof ProviderCreateReqSchema>;
@@ -69,6 +71,8 @@ export const ProviderUpdateReqSchema = z.object({
   apiKey: z.string().trim().max(512).optional(),
   models: z.array(z.string().trim().min(1).max(128)).optional(),
   modelCaps: ModelCapsSchema.optional(),
+  /** 传入时整份覆盖家人可用名单；不传保持原值 */
+  familyModels: z.array(z.string().trim().min(1).max(128)).optional(),
   enabled: z.boolean().optional(),
 });
 export type ProviderUpdateReq = z.infer<typeof ProviderUpdateReqSchema>;
@@ -139,14 +143,73 @@ export type BotUpsertReq = z.infer<typeof BotUpsertReqSchema>;
 export const BotPatchReqSchema = BotUpsertReqSchema.partial();
 export type BotPatchReq = z.infer<typeof BotPatchReqSchema>;
 
-/** 创建单聊或群聊入参 */
-export const ConversationCreateReqSchema = z.object({
-  kind: z.enum(['dm', 'group']),
-  title: z.string().trim().min(1, '请填写会话名称').max(80),
-  memberUserIds: z.array(UuidSchema).default([]),
-  botIds: z.array(UuidSchema).min(1, '至少选择 1 个 AI 助手'),
-});
+/** 创建单聊或群聊入参：单聊可选 1 个助手，或 1 组服务商 + 模型（裸模型） */
+export const ConversationCreateReqSchema = z
+  .object({
+    kind: z.enum(['dm', 'group']),
+    title: z.string().trim().min(1, '请填写会话名称').max(80).optional(),
+    memberUserIds: z.array(UuidSchema).default([]),
+    botIds: z.array(UuidSchema).default([]),
+    /** 裸模型会话绑定的服务商；与 modelName 必须成对出现 */
+    providerId: UuidSchema.optional(),
+    modelName: z.string().trim().min(1).max(128).optional(),
+  })
+  .superRefine((body, ctx) => {
+    const hasBot = body.botIds.length > 0;
+    const hasBare = Boolean(body.providerId && body.modelName);
+    if (body.kind === 'dm') {
+      if (body.botIds.length > 1) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '单聊仅支持选择 1 位助手',
+          path: ['botIds'],
+        });
+      }
+      if (hasBot === hasBare) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '单聊必须二选一：1 位助手，或 1 个裸模型',
+          path: ['botIds'],
+        });
+      }
+      if (body.providerId && !body.modelName) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '选择裸模型时必须同时指定模型名',
+          path: ['modelName'],
+        });
+      }
+      if (body.modelName && !body.providerId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '选择裸模型时必须同时指定模型服务商',
+          path: ['providerId'],
+        });
+      }
+    } else {
+      if (body.botIds.length < 1) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '群聊至少选择 1 个 AI 助手',
+          path: ['botIds'],
+        });
+      }
+      if (body.providerId || body.modelName) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: '裸模型不能加入群聊',
+          path: ['providerId'],
+        });
+      }
+    }
+  });
 export type ConversationCreateReq = z.infer<typeof ConversationCreateReqSchema>;
+
+/** 会话重命名入参（成功后锁定标题，不再被自动标题覆盖） */
+export const ConversationRenameReqSchema = z.object({
+  title: z.string().trim().min(1, '会话名称不能为空').max(80, '会话名称最多 80 字'),
+});
+export type ConversationRenameReq = z.infer<typeof ConversationRenameReqSchema>;
 
 /** 发送聊天消息入参（空内容由业务层返回 400 EMPTY_CONTENT） */
 export const SendMessageReqSchema = z.object({
@@ -167,6 +230,8 @@ export interface ProviderSummary {
   apiKeyMask: string;
   models: string[];
   modelCaps: ModelCaps;
+  /** 对家人开放的裸模型名单 */
+  familyModels: string[];
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -216,8 +281,30 @@ export interface ConversationDto {
   coordinatorBotId: string | null;
   maxRounds: number;
   members: ConversationMemberSummary[];
+  /** 裸模型会话绑定的服务商；助手会话为 null */
+  providerId?: string | null;
+  /** 裸模型会话绑定的模型名；助手会话为 null */
+  modelName?: string | null;
+  /** 标题来源：auto 可被自动标题覆盖，manual 手动改名后锁定 */
+  titleSource?: 'auto' | 'manual';
   createdAt: string;
   updatedAt: string;
+}
+
+/** 新建会话选择器里的裸模型选项 */
+export interface BareModelOption {
+  providerId: string;
+  providerName: string;
+  modelName: string;
+  /** 识图能力；untested / no 时前端禁用发图，服务端仍会二次拦截 */
+  vision: 'yes' | 'no' | 'untested';
+  imageGen: boolean;
+}
+
+/** 新建会话选择器数据：助手按当前角色过滤，裸模型按家人白名单过滤 */
+export interface ConversationOptionsResp {
+  bots: BotDto[];
+  models: BareModelOption[];
 }
 
 /** 聊天消息展示结构 */

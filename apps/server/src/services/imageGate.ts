@@ -75,6 +75,8 @@ export async function assertImagesReadable(
     masterKey?: string;
     kind: 'dm' | 'group';
     dmBot?: { provider_id: string | null; model_name: string | null; name: string } | null;
+    /** 裸模型单聊绑定的服务商与模型名；与 dmBot 二选一 */
+    dmModel?: { providerId: string; modelName: string } | null;
     mentionBotIds: string[];
     triggerCollab: boolean;
     memberBotIds: string[];
@@ -84,13 +86,19 @@ export async function assertImagesReadable(
 
   if (options.kind === 'dm') {
     const bot = options.dmBot;
+    const bare = options.dmModel;
     const reason = await checkOneModel(db, {
-      providerId: bot?.provider_id ?? null,
-      modelName: bot?.model_name ?? null,
+      providerId: bot?.provider_id ?? bare?.providerId ?? null,
+      modelName: bot?.model_name ?? bare?.modelName ?? null,
       masterKey: options.masterKey,
-      fallbackName: bot?.name || '当前助手',
+      fallbackName: bot?.name || bare?.modelName || '当前模型',
     });
-    if (reason) throw blocked(bot?.model_name || bot?.name || 'unknown', reason);
+    if (reason) {
+      throw blocked(
+        bot?.model_name || bare?.modelName || bot?.name || 'unknown',
+        reason
+      );
+    }
     return;
   }
 

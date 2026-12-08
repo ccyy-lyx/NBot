@@ -45,6 +45,7 @@ import { registerBotScheduleRoutes } from './routes/botSchedules.js';
 import { GroupOrchestrator } from './services/groupOrchestrator.js';
 import { buildMemoryContext } from './services/memoryContext.js';
 import { MemoryExtractor } from './services/memoryExtractor.js';
+import { ConversationTitleService } from './services/conversationTitle.js';
 import { ClientHub, registerClientWsRoute } from './ws/clientHub.js';
 import { WorkerHub } from './ws/workerHub.js';
 
@@ -89,6 +90,7 @@ export interface ServerBundle {
   activeDmStreams: ActiveDmStreams;
   chatHooks: ChatRuntimeHooks;
   memoryExtractor: MemoryExtractor;
+  conversationTitleService: ConversationTitleService;
   groupOrchestrator: GroupOrchestrator;
   backupNotifier: BackupNotifier;
   backupService: BackupService;
@@ -314,6 +316,13 @@ export async function createApp(
     masterKey: runtimeConfig.masterKey,
   });
 
+  const conversationTitleService = new ConversationTitleService({
+    dbContext,
+    clientHub,
+    logger: app.log,
+    masterKey: runtimeConfig.masterKey,
+  });
+
   const groupOrchestrator = new GroupOrchestrator({
     dbContext,
     clientHub,
@@ -336,6 +345,12 @@ export async function createApp(
   };
   chatHooks.afterTurnCompleted = (job) => {
     memoryExtractor.enqueue(job);
+    // 只有单聊自动起短标题；群聊标题由用户自己填
+    if (job.conversation.kind === 'dm') {
+      conversationTitleService.enqueue({
+        conversation: job.conversation,
+      });
+    }
   };
   chatHooks.handleGroupMessage = (params) =>
     groupOrchestrator.handleGroupMessage(params);
@@ -345,7 +360,14 @@ export async function createApp(
   chatHooks.getGroupCollabState = (conversationId) =>
     groupOrchestrator.getActiveState(conversationId);
 
-  registerProviderRoutes(app, dbContext, guards, runtimeConfig.masterKey);
+  registerProviderRoutes(
+    app,
+    dbContext,
+    guards,
+    runtimeConfig.masterKey,
+    (providerId) => activeDmStreams.abortByProviderForFamily(providerId),
+    clientHub
+  );
   registerSearchRoutes(app, dbContext, guards, runtimeConfig.masterKey);
   registerBotRoutes(app, dbContext, guards, clientHub, activeDmStreams, (botId) => {
     groupOrchestrator.abortByBotForFamily(botId);
@@ -441,6 +463,7 @@ export async function createApp(
     activeDmStreams,
     chatHooks,
     memoryExtractor,
+    conversationTitleService,
     groupOrchestrator,
     backupNotifier,
     backupService,
@@ -452,6 +475,7 @@ export async function createApp(
       workerHub.close();
       groupOrchestrator.abortAll();
       memoryExtractor.close();
+      conversationTitleService.close();
       activeDmStreams.abortAll();
       clientHub.closeAll();
       await app.close();

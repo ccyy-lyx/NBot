@@ -26,6 +26,8 @@ import {
   type CodeWorkspaceStatusDto,
   type ConversationCreateReq,
   type ConversationDto,
+  type ConversationOptionsResp,
+  type ConversationRenameReq,
   type CreateInviteReq,
   type GroupCollabStateDto,
   type GroupModePatchReq,
@@ -501,6 +503,38 @@ export class NBotApiClient {
     return this.request('/api/v1/conversations', {
       method: 'POST',
       body: JSON.stringify(body),
+    });
+  }
+
+  /** 新建会话选择器：当前角色可用的助手与裸模型 */
+  public getConversationOptions(): Promise<ConversationOptionsResp> {
+    return this.request('/api/v1/conversation-options');
+  }
+
+  public renameConversation(
+    conversationId: string,
+    body: ConversationRenameReq
+  ): Promise<ConversationDto> {
+    return this.request(`/api/v1/conversations/${conversationId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public archiveConversation(
+    conversationId: string
+  ): Promise<{ archivedId: string }> {
+    return this.request(`/api/v1/conversations/${conversationId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /** 恢复软归档会话（当前界面未提供入口，预留给后续“已归档”列表） */
+  public restoreConversation(
+    conversationId: string
+  ): Promise<ConversationDto> {
+    return this.request(`/api/v1/conversations/${conversationId}/restore`, {
+      method: 'POST',
     });
   }
 

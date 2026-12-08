@@ -37,7 +37,8 @@ export async function buildMemoryContext(
   params: {
     conversation: Pick<ConversationRow, 'id' | 'kind'>;
     senderUserId: string;
-    targetBot: Pick<BotDbRow, 'id' | 'visibility'>;
+    /** 裸模型会话没有绑定助手，传 null：只读私密 + 共享 + 档案，不读助手专属 */
+    targetBot: Pick<BotDbRow, 'id' | 'visibility'> | null;
   }
 ): Promise<MemoryContextResult> {
   const { conversation, senderUserId, targetBot } = params;
@@ -92,20 +93,23 @@ export async function buildMemoryContext(
     ...profileSummaries,
   ];
 
-  // 3. 助手专属记忆：仅限目标助手自身，且通过 JOIN bots 校验可见性，防止 family_shared 串读 owner_only 记忆
-  const botRows = await dbContext.query<ContentRow & Record<string, unknown>>(
-    `SELECT m.content
-     FROM memories m
-     JOIN bots b ON b.id = m.bot_id
-     WHERE m.deleted_at IS NULL
-       AND b.archived_at IS NULL
-       AND m.tier = 'bot'
-       AND m.bot_id = $1
-       AND b.visibility = $2
-     ORDER BY m.updated_at DESC LIMIT 20`,
-    [targetBot.id, targetBot.visibility]
-  );
-  const botItems = botRows.map((r) => r.content);
+  // 3. 助手专属记忆：仅限目标助手自身，且通过 JOIN bots 校验可见性，防止 family_shared 串读 owner_only 记忆；裸模型不读
+  let botItems: string[] = [];
+  if (targetBot) {
+    const botRows = await dbContext.query<ContentRow & Record<string, unknown>>(
+      `SELECT m.content
+       FROM memories m
+       JOIN bots b ON b.id = m.bot_id
+       WHERE m.deleted_at IS NULL
+         AND b.archived_at IS NULL
+         AND m.tier = 'bot'
+         AND m.bot_id = $1
+         AND b.visibility = $2
+       ORDER BY m.updated_at DESC LIMIT 20`,
+      [targetBot.id, targetBot.visibility]
+    );
+    botItems = botRows.map((r) => r.content);
+  }
 
   // 4. 组装发往大模型的结构化隔离提示块
   const sections: string[] = [];

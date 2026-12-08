@@ -45,6 +45,7 @@ export interface SidebarProps {
   onSelectNav: (nav: 'chat' | 'code' | 'settings') => void;
   onSelectItem: (id: string) => void;
   onSelectBot?: (bot: BotDto) => void;
+  onNewConversation?: () => void;
   onNewGroup?: () => void;
   onLogout: () => void;
   workerOnline?: boolean;
@@ -89,6 +90,7 @@ export function Sidebar({
   onSelectNav,
   onSelectItem,
   onSelectBot,
+  onNewConversation,
   onNewGroup,
   onLogout,
   workerOnline = false,
@@ -195,8 +197,11 @@ export function Sidebar({
       <BotAvatar color={bot.avatarColor} size={26} label={bot.name} />
       <div className="min-w-0 flex-1">
         <div className="text-xs font-semibold truncate">{bot.name}</div>
-        <div className="text-[11px] truncate" style={{ color: 'var(--muted)' }}>
-          {bot.roleDesc || '点击开始单聊'}
+        <div
+          className="text-[11px] truncate"
+          style={{ color: 'var(--muted)' }}
+        >
+          {bot.roleDesc || '点击开始新会话'}
         </div>
       </div>
     </button>
@@ -291,6 +296,23 @@ export function Sidebar({
           </button>
         </div>
       </div>
+
+      {/* 新会话主入口：点开选择「助手」或「裸模型」 */}
+      {onNewConversation && (
+        <button
+          type="button"
+          onClick={onNewConversation}
+          aria-label="新建会话"
+          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold cursor-pointer"
+          style={{
+            backgroundColor: 'var(--ink-btn)',
+            color: 'var(--ink-btn-text)',
+          }}
+        >
+          <Plus size={14} strokeWidth={2.5} />
+          <span>新会话</span>
+        </button>
+      )}
 
       {/* 主人专属 Code 工作台快捷入口（家人端严禁挂载到 DOM） */}
       {isOwner && (

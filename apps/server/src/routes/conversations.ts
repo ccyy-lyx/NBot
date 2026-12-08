@@ -6,14 +6,18 @@
 import type { FastifyInstance } from 'fastify';
 import {
   ConversationCreateReqSchema,
+  ConversationRenameReqSchema,
   createSuccess,
   DEFAULT_GROUP_MAX_ROUNDS,
+  effectiveModelCapability,
   ErrorCode,
   GroupModePatchReqSchema,
   IMAGE_ONLY_PLACEHOLDER,
   isGptImageModel,
+  normalizeModelCaps,
   SendMessageReqSchema,
   UuidSchema,
+  type BareModelOption,
   type ChatMessageDto,
   type ConversationDto,
   type ConversationMemberSummary,
@@ -32,7 +36,7 @@ import {
 import { generateGptImage } from '../services/modelProbe.js';
 import { buildChatSearchSupplement } from '../services/webSearch.js';
 import type { ClientHub } from '../ws/clientHub.js';
-import type { BotDbRow } from './bots.js';
+import { toBotDto, type BotDbRow } from './bots.js';
 
 export interface ConversationRow {
   id: string;
@@ -42,6 +46,10 @@ export interface ConversationRow {
   group_mode: GroupMode;
   coordinator_bot_id: string | null;
   max_rounds: number;
+  provider_id: string | null;
+  model_name: string | null;
+  title_source: 'auto' | 'manual';
+  title_generated_at: Date | string | null;
   archived_at: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
@@ -63,17 +71,17 @@ export interface ChatMessageRow {
 
 /** 供 S5（三层记忆）与 S7（群聊编排）挂载的扩展钩子 */
 export interface ChatRuntimeHooks {
-  /** 构造发往 LLM 的额外系统记忆提示（S5 注入 buildMemoryContext） */
+  /** 构造发往 LLM 的额外系统记忆提示（S5 注入 buildMemoryContext）；裸模型 targetBot 为 null */
   buildMemoryPrompt?: (params: {
     conversation: ConversationRow;
     senderUserId: string;
-    targetBot: BotDbRow;
+    targetBot: BotDbRow | null;
   }) => Promise<string>;
-  /** 对话结束后异步触发静默记忆提炼（S5 注入 memoryExtractor） */
+  /** 对话结束后异步触发静默记忆提炼（S5 注入 memoryExtractor）；裸模型 botId 为 null */
   afterTurnCompleted?: (params: {
     conversation: ConversationRow;
     senderUserId: string;
-    botId: string;
+    botId: string | null;
     userMessageId: string;
     userContent: string;
     assistantContent: string;
@@ -95,7 +103,9 @@ export interface ChatRuntimeHooks {
 interface ActiveStreamMeta {
   streamId: number;
   controller: AbortController;
-  botId: string;
+  botId: string | null;
+  /** 裸模型会话绑定的服务商；用于撤销家人白名单时立即中断在途回复 */
+  bareProviderId: string | null;
   isFamilyUser: boolean;
   promise: Promise<void>;
 }
@@ -111,7 +121,11 @@ export class ActiveDmStreams {
 
   public start(
     conversationId: string,
-    meta: { botId: string; isFamilyUser: boolean },
+    meta: {
+      botId: string | null;
+      bareProviderId?: string | null;
+      isFamilyUser: boolean;
+    },
     runner: (ctx: {
       signal: AbortSignal;
       streamId: number;
@@ -132,6 +146,7 @@ export class ActiveDmStreams {
       streamId,
       controller,
       botId: meta.botId,
+      bareProviderId: meta.bareProviderId ?? null,
       isFamilyUser: meta.isFamilyUser,
       promise: Promise.resolve(),
     };
@@ -171,6 +186,18 @@ export class ActiveDmStreams {
     let count = 0;
     for (const entry of this.active.values()) {
       if (entry.botId === botId && entry.isFamilyUser) {
+        entry.controller.abort();
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** 家人白名单被撤销或服务商停用时，立即中断该服务商下所有普通家人的裸模型在途流 */
+  public abortByProviderForFamily(providerId: string): number {
+    let count = 0;
+    for (const entry of this.active.values()) {
+      if (entry.bareProviderId === providerId && entry.isFamilyUser) {
         entry.controller.abort();
         count += 1;
       }
@@ -297,6 +324,9 @@ export function toConversationDto(
     coordinatorBotId: row.coordinator_bot_id,
     maxRounds: row.max_rounds,
     members,
+    providerId: row.provider_id,
+    modelName: row.model_name,
+    titleSource: row.title_source,
     createdAt:
       row.created_at instanceof Date
         ? row.created_at.toISOString()
@@ -308,6 +338,18 @@ export function toConversationDto(
   };
 }
 
+/** 首条消息先给一个能立刻认出来的临时标题；纯图片会话叫「图片对话」 */
+export function buildProvisionalTitle(
+  content: string,
+  hasImages: boolean
+): string {
+  const text = content.trim();
+  if (!text || text === IMAGE_ONLY_PLACEHOLDER) {
+    return hasImages ? '图片对话' : '新会话';
+  }
+  return Array.from(text).slice(0, 20).join('');
+}
+
 /** 校验当前用户是否为目标会话成员，返回会话行 */
 export async function assertConversationMember(
   dbContext: DbContext,
@@ -315,7 +357,7 @@ export async function assertConversationMember(
   userId: string
 ): Promise<ConversationRow> {
   const rows = await dbContext.query<ConversationRow & Record<string, unknown>>(
-    `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.archived_at, c.created_at, c.updated_at
+    `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at
      FROM conversations c
      JOIN conversation_members cm ON cm.conversation_id = c.id
      WHERE c.id = $1 AND c.archived_at IS NULL AND cm.member_type = 'user' AND cm.user_id = $2`,
@@ -344,7 +386,7 @@ export function registerConversationRoutes(
     async (request) => {
       const user = request.authUser!;
       const rows = await dbContext.query<ConversationRow & Record<string, unknown>>(
-        `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.archived_at, c.created_at, c.updated_at
+        `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at
          FROM conversations c
          JOIN conversation_members cm ON cm.conversation_id = c.id
          WHERE c.archived_at IS NULL AND cm.member_type = 'user' AND cm.user_id = $1
@@ -389,7 +431,73 @@ export function registerConversationRoutes(
     }
   );
 
-  // 新建单聊或群聊（强制成员与助手可见性硬隔离）
+  // 新建会话选择器数据：助手按角色可见性过滤，裸模型按家人白名单过滤（服务商停用 / 语音源 / 生图模型不出现）
+  app.get(
+    '/api/v1/conversation-options',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const user = request.authUser!;
+      const isOwner = user.role === 'owner';
+      const botRows = await dbContext.query<BotDbRow & Record<string, unknown>>(
+        isOwner
+          ? `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+             FROM bots WHERE archived_at IS NULL ORDER BY created_at ASC`
+          : `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+             FROM bots WHERE archived_at IS NULL AND visibility = 'family_shared' ORDER BY created_at ASC`
+      );
+      const bots = botRows.map((row) => {
+        const dto = toBotDto(row);
+        return isOwner
+          ? dto
+          : { ...dto, systemPrompt: '', providerId: null, modelName: null };
+      });
+
+      const providerRows = await dbContext.query<{
+        id: string;
+        name: string;
+        kind: string;
+        models_json: string[];
+        model_caps_json: unknown;
+        family_models_json: string[];
+      }>(
+        `SELECT id, name, kind, models_json, model_caps_json, family_models_json
+         FROM provider_configs
+         WHERE enabled = TRUE AND kind <> 'siliconflow_asr'
+         ORDER BY created_at ASC`
+      );
+
+      const models: BareModelOption[] = [];
+      for (const provider of providerRows) {
+        const modelNames = Array.isArray(provider.models_json)
+          ? provider.models_json
+          : [];
+        const familyModels = Array.isArray(provider.family_models_json)
+          ? provider.family_models_json
+          : [];
+        const caps = normalizeModelCaps(provider.model_caps_json);
+        const seenModels = new Set<string>();
+        for (const modelName of modelNames) {
+          if (seenModels.has(modelName)) continue;
+          seenModels.add(modelName);
+          if (isGptImageModel(modelName)) continue;
+          const capability = effectiveModelCapability(modelName, caps);
+          if (capability.imageGen) continue;
+          if (!isOwner && !familyModels.includes(modelName)) continue;
+          models.push({
+            providerId: provider.id,
+            providerName: provider.name,
+            modelName,
+            vision: capability.vision,
+            imageGen: capability.imageGen,
+          });
+        }
+      }
+
+      return createSuccess({ bots, models });
+    }
+  );
+
+  // 新建单聊或群聊（强制成员与助手可见性硬隔离；单聊支持助手或裸模型；不再按助手去重）
   app.post(
     '/api/v1/conversations',
     { preHandler: [guards.requireAuth] },
@@ -401,16 +509,16 @@ export function registerConversationRoutes(
         new Set([user.id, ...body.memberUserIds])
       );
       const uniqueBotIds = Array.from(new Set(body.botIds));
+      const bareProviderId = body.providerId ?? null;
+      const bareModelName = body.modelName ?? null;
+      const isBareDm = body.kind === 'dm' && Boolean(bareProviderId && bareModelName);
 
-      if (
-        body.kind === 'dm' &&
-        (uniqueUserIds.length !== 1 || uniqueBotIds.length !== 1)
-      ) {
+      if (body.kind === 'dm' && uniqueUserIds.length !== 1) {
         throw new AppError({
           statusCode: 400,
           code: ErrorCode.VALIDATION_ERROR,
-          message: 'DM conversation requires exactly 1 user and 1 bot',
-          userMessage: '单聊仅支持选择 1 位助手',
+          message: 'DM conversation requires exactly 1 user',
+          userMessage: '单聊只能由你自己和助手或模型对话',
         });
       }
 
@@ -432,10 +540,12 @@ export function registerConversationRoutes(
       }
       const hasFamilyMember = userRows.some((u) => u.role === 'family');
 
-      const botRows = await dbContext.query<BotDbRow & Record<string, unknown>>(
-        `SELECT id, name, visibility, archived_at FROM bots WHERE id = ANY($1::uuid[]) AND archived_at IS NULL`,
-        [uniqueBotIds]
-      );
+      const botRows = uniqueBotIds.length
+        ? await dbContext.query<BotDbRow & Record<string, unknown>>(
+            `SELECT id, name, visibility, archived_at FROM bots WHERE id = ANY($1::uuid[]) AND archived_at IS NULL`,
+            [uniqueBotIds]
+          )
+        : [];
       if (botRows.length !== uniqueBotIds.length) {
         throw new AppError({
           statusCode: 404,
@@ -452,35 +562,95 @@ export function registerConversationRoutes(
         throw forbiddenError('含普通家人的会话严禁加入「仅主人可见」助手');
       }
 
-      if (body.kind === 'dm') {
-        const existingDm = await dbContext.query<
-          ConversationRow & Record<string, unknown>
-        >(
-          `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.archived_at, c.created_at, c.updated_at
-           FROM conversations c
-           JOIN conversation_members cu ON cu.conversation_id = c.id AND cu.member_type = 'user' AND cu.user_id = $1
-           JOIN conversation_members cb ON cb.conversation_id = c.id AND cb.member_type = 'bot' AND cb.bot_id = $2
-           WHERE c.kind = 'dm' AND c.archived_at IS NULL
-           LIMIT 1`,
-          [user.id, uniqueBotIds[0]]
+      if (isBareDm) {
+        if (user.role !== 'family' && user.role !== 'owner') {
+          throw forbiddenError('当前账号无权使用裸模型');
+        }
+        const providerRows = await dbContext.query<{
+          id: string;
+          kind: string;
+          models_json: string[];
+          model_caps_json: unknown;
+          family_models_json: string[];
+          enabled: boolean;
+        }>(
+          `SELECT id, kind, models_json, model_caps_json, family_models_json, enabled
+           FROM provider_configs WHERE id = $1`,
+          [bareProviderId]
         );
-        if (existingDm[0]) {
-          const members = await loadConversationMembers(
-            dbContext,
-            existingDm[0].id
-          );
-          return reply
-            .status(200)
-            .send(createSuccess(toConversationDto(existingDm[0], members)));
+        const provider = providerRows[0];
+        if (!provider || !provider.enabled) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: 'Bare model provider not found or disabled',
+            userMessage: '所选模型服务商不存在或已停用',
+          });
+        }
+        if (provider.kind === 'siliconflow_asr') {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'ASR provider cannot be used for chat',
+            userMessage: '语音服务不能用于对话，请选择对话模型',
+          });
+        }
+        const modelNames = Array.isArray(provider.models_json)
+          ? provider.models_json
+          : [];
+        if (!modelNames.includes(bareModelName!)) {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'Model not in provider model list',
+            userMessage: '该模型不在服务商的可用模型列表里，请重新获取模型后再选',
+          });
+        }
+        if (isGptImageModel(bareModelName!)) {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'Image generation model cannot be used as bare chat model',
+            userMessage: '生图模型不能用于裸模型会话，请选择对话模型',
+          });
+        }
+        const cap = effectiveModelCapability(
+          bareModelName!,
+          normalizeModelCaps(provider.model_caps_json)
+        );
+        if (cap.imageGen) {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'Image generation capability cannot be used as bare chat model',
+            userMessage: '生图模型不能用于裸模型会话，请选择对话模型',
+          });
+        }
+        const familyModels = Array.isArray(provider.family_models_json)
+          ? provider.family_models_json
+          : [];
+        if (user.role === 'family' && !familyModels.includes(bareModelName!)) {
+          throw new AppError({
+            statusCode: 403,
+            code: ErrorCode.FORBIDDEN,
+            message: 'Bare model is not open to family',
+            userMessage: '这个模型还没有对家人开放，请让主人先在设置里打开',
+          });
         }
       }
 
       const created = await dbContext.withTransaction(async (tx) => {
         const convRows = await tx.query<ConversationRow & Record<string, unknown>>(
-          `INSERT INTO conversations (kind, title, created_by, group_mode, max_rounds)
-           VALUES ($1, $2, $3, 'A', 5)
-           RETURNING id, kind, title, created_by, group_mode, coordinator_bot_id, max_rounds, archived_at, created_at, updated_at`,
-          [body.kind, body.title, user.id]
+          `INSERT INTO conversations (kind, title, created_by, group_mode, max_rounds, provider_id, model_name, title_source)
+           VALUES ($1, $2, $3, 'A', 5, $4, $5, 'auto')
+           RETURNING id, kind, title, created_by, group_mode, coordinator_bot_id, max_rounds, provider_id, model_name, title_source, title_generated_at, archived_at, created_at, updated_at`,
+          [
+            body.kind,
+            body.kind === 'dm' ? '新会话' : (body.title ?? '新会话'),
+            user.id,
+            isBareDm ? bareProviderId : null,
+            isBareDm ? bareModelName : null,
+          ]
         );
         const conv = convRows[0];
 
@@ -509,6 +679,115 @@ export function registerConversationRoutes(
         });
       }
       return reply.status(201).send(createSuccess(dto));
+    }
+  );
+
+  // 重命名会话：单聊成员可改，群聊仅主人可改；改名后加锁，不再被自动标题覆盖
+  app.patch(
+    '/api/v1/conversations/:id',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const user = request.authUser!;
+      const body = ConversationRenameReqSchema.parse(request.body);
+      const conv = await assertConversationMember(dbContext, id, user.id);
+      if (conv.kind === 'group' && user.role !== 'owner') {
+        throw forbiddenError('只有主人可以重命名群聊');
+      }
+
+      const rows = await dbContext.query<ConversationRow & Record<string, unknown>>(
+        `UPDATE conversations
+         SET title = $1, title_source = 'manual', updated_at = NOW()
+         WHERE id = $2
+         RETURNING id, kind, title, created_by, group_mode, coordinator_bot_id, max_rounds, provider_id, model_name, title_source, title_generated_at, archived_at, created_at, updated_at`,
+        [body.title, id]
+      );
+      const members = await loadConversationMembers(dbContext, id);
+      const dto = toConversationDto(rows[0], members);
+      clientHub.sendToUsers(
+        members.filter((m) => m.memberType === 'user').map((m) => m.id),
+        'conversation.updated',
+        { conversation: dto }
+      );
+      return createSuccess(dto);
+    }
+  );
+
+  // 软归档会话：单聊成员可删，群聊仅主人可删；历史数据保留，可恢复
+  app.delete(
+    '/api/v1/conversations/:id',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const user = request.authUser!;
+      const conv = await assertConversationMember(dbContext, id, user.id);
+      if (conv.kind === 'group' && user.role !== 'owner') {
+        throw forbiddenError('只有主人可以删除群聊');
+      }
+
+      await dbContext.query(
+        `UPDATE conversations SET archived_at = NOW(), updated_at = NOW() WHERE id = $1`,
+        [id]
+      );
+      activeDmStreams.abort(id);
+      await hooks.stopGroupCollab?.(id);
+
+      const members = await loadConversationMembers(dbContext, id);
+      clientHub.sendToUsers(
+        members.filter((m) => m.memberType === 'user').map((m) => m.id),
+        'conversation.archived',
+        { conversationId: id }
+      );
+      return createSuccess({ archivedId: id });
+    }
+  );
+
+  // 恢复软归档会话：DM 成员可恢复，群聊仅主人可恢复；数据一直在，只是列表隐藏
+  app.post(
+    '/api/v1/conversations/:id/restore',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const user = request.authUser!;
+      const rows = await dbContext.query<ConversationRow & Record<string, unknown>>(
+        `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at
+         FROM conversations c
+         JOIN conversation_members cm ON cm.conversation_id = c.id
+         WHERE c.id = $1 AND c.archived_at IS NOT NULL AND cm.member_type = 'user' AND cm.user_id = $2`,
+        [id, user.id]
+      );
+      const conv = rows[0];
+      if (!conv) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: 'Archived conversation not found for current user',
+          userMessage: '没有找到可恢复的会话',
+        });
+      }
+      if (conv.kind === 'group' && user.role !== 'owner') {
+        throw forbiddenError('只有主人可以恢复群聊');
+      }
+
+      const updatedRows = await dbContext.query<
+        ConversationRow & Record<string, unknown>
+      >(
+        `UPDATE conversations SET archived_at = NULL, updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, kind, title, created_by, group_mode, coordinator_bot_id, max_rounds, provider_id, model_name, title_source, title_generated_at, archived_at, created_at, updated_at`,
+        [id]
+      );
+      const members = await loadConversationMembers(dbContext, id);
+      const dto = toConversationDto(updatedRows[0], members);
+      clientHub.sendToUsers(
+        members.filter((m) => m.memberType === 'user').map((m) => m.id),
+        'conversation.created',
+        { conversation: dto }
+      );
+      return createSuccess(dto);
     }
   );
 
@@ -596,7 +875,7 @@ export function registerConversationRoutes(
              max_rounds = $3,
              updated_at = NOW()
          WHERE id = $4
-         RETURNING id, kind, title, created_by, group_mode, coordinator_bot_id, max_rounds, archived_at, created_at, updated_at`,
+         RETURNING id, kind, title, created_by, group_mode, coordinator_bot_id, max_rounds, provider_id, model_name, title_source, title_generated_at, archived_at, created_at, updated_at`,
         [body.groupMode, nextCoordinatorId, nextMaxRounds, id]
       );
 
@@ -688,7 +967,20 @@ export function registerConversationRoutes(
          ORDER BY m.created_at ASC`,
         [id]
       );
-      return createSuccess({ items: rows.map(toChatMessageDto) });
+      return createSuccess({
+        items: rows.map((row) => {
+          const meta = row.meta_json ?? {};
+          const modelName =
+            typeof meta.modelName === 'string' ? meta.modelName : null;
+          return toChatMessageDto({
+            ...row,
+            sender_name:
+              row.sender_type === 'bot' && !row.sender_bot_id && modelName
+                ? modelName
+                : row.sender_name,
+          });
+        }),
+      });
     }
   );
 
@@ -724,32 +1016,116 @@ export function registerConversationRoutes(
         .map((m) => m.id);
 
       let dmBotRow: BotDbRow | null = null;
+      let bareDm: { providerId: string; modelName: string } | null = null;
       if (conv.kind === 'dm') {
-        const botMember = members.find((m) => m.memberType === 'bot');
-        if (!botMember) {
-          throw new AppError({
-            statusCode: 404,
-            code: ErrorCode.NOT_FOUND,
-            message: 'DM bot not found',
-            userMessage: '未找到该助手',
-          });
-        }
-        const botRows = await dbContext.query<BotDbRow & Record<string, unknown>>(
-          `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
-           FROM bots WHERE id = $1 AND archived_at IS NULL`,
-          [botMember.id]
-        );
-        dmBotRow = botRows[0] ?? null;
-        if (!dmBotRow) {
-          throw new AppError({
-            statusCode: 404,
-            code: ErrorCode.NOT_FOUND,
-            message: 'DM bot archived or missing',
-            userMessage: '该助手已停用或不存在',
-          });
-        }
-        if (user.role === 'family' && dmBotRow.visibility === 'owner_only') {
-          throw forbiddenError('该助手已设为仅主人可见，无法发送消息');
+        if (conv.provider_id && conv.model_name) {
+          bareDm = {
+            providerId: conv.provider_id,
+            modelName: conv.model_name,
+          };
+          const providerRows = await dbContext.query<{
+            id: string;
+            kind: string;
+            models_json: string[];
+            model_caps_json: unknown;
+            family_models_json: string[];
+            enabled: boolean;
+          }>(
+            `SELECT id, kind, models_json, model_caps_json, family_models_json, enabled
+             FROM provider_configs WHERE id = $1`,
+            [bareDm.providerId]
+          );
+          const provider = providerRows[0];
+          if (!provider || !provider.enabled) {
+            throw new AppError({
+              statusCode: 503,
+              code: ErrorCode.LLM_UNAVAILABLE,
+              message: 'Bare model provider missing or disabled',
+              userMessage: '这个模型的服务商已停用，请新建会话选择其他模型',
+            });
+          }
+          if (provider.kind === 'siliconflow_asr') {
+            throw new AppError({
+              statusCode: 400,
+              code: ErrorCode.VALIDATION_ERROR,
+              message: 'ASR provider cannot be used for chat',
+              userMessage: '语音服务不能用于对话，请新建会话选择对话模型',
+            });
+          }
+          const providerModels = Array.isArray(provider.models_json)
+            ? provider.models_json
+            : [];
+          if (!providerModels.includes(bareDm.modelName)) {
+            throw new AppError({
+              statusCode: 400,
+              code: ErrorCode.VALIDATION_ERROR,
+              message: 'Bare model removed from provider list',
+              userMessage: '这个模型已不在服务商的可用列表里，请新建会话重新选择',
+            });
+          }
+          if (isGptImageModel(bareDm.modelName)) {
+            throw new AppError({
+              statusCode: 400,
+              code: ErrorCode.VALIDATION_ERROR,
+              message: 'Image generation model cannot chat as bare model',
+              userMessage: '生图模型不能用于对话，请新建会话选择对话模型',
+            });
+          }
+          if (
+            effectiveModelCapability(
+              bareDm.modelName,
+              normalizeModelCaps(provider.model_caps_json)
+            ).imageGen
+          ) {
+            throw new AppError({
+              statusCode: 400,
+              code: ErrorCode.VALIDATION_ERROR,
+              message: 'Image generation capability cannot chat as bare model',
+              userMessage: '生图模型不能用于对话，请新建会话选择对话模型',
+            });
+          }
+          const familyModels = Array.isArray(provider.family_models_json)
+            ? provider.family_models_json
+            : [];
+          if (
+            user.role === 'family' &&
+            !familyModels.includes(bareDm.modelName)
+          ) {
+            throw new AppError({
+              statusCode: 403,
+              code: ErrorCode.FORBIDDEN,
+              message: 'Bare model revoked from family whitelist',
+              userMessage:
+                '这个模型已不再对家人开放，请让主人在设置里重新打开',
+            });
+          }
+        } else {
+          const botMember = members.find((m) => m.memberType === 'bot');
+          if (!botMember) {
+            throw new AppError({
+              statusCode: 404,
+              code: ErrorCode.NOT_FOUND,
+              message: 'DM bot not found',
+              userMessage: '未找到该助手',
+            });
+          }
+          const botRows = await dbContext.query<BotDbRow & Record<string, unknown>>(
+            `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+             FROM bots WHERE id = $1 AND archived_at IS NULL`,
+            [botMember.id]
+          );
+          dmBotRow = botRows[0] ?? null;
+          if (!dmBotRow) {
+            throw new AppError({
+              statusCode: 404,
+              code: ErrorCode.NOT_FOUND,
+              message: 'DM bot archived or missing',
+              userMessage: '该助手已停用或不存在',
+            });
+          }
+          if (user.role === 'family' && dmBotRow.visibility === 'owner_only') {
+            throw forbiddenError('该助手已设为仅主人可见，无法发送消息');
+          }
         }
       } else if (user.role === 'family' && body.mentionBotIds.length > 0) {
         // 群聊中家人尝试 @ 已改为仅主人可见或已归档的助手时硬拦截 403
@@ -777,6 +1153,7 @@ export function registerConversationRoutes(
           masterKey,
           kind: conv.kind,
           dmBot: dmBotRow,
+          dmModel: bareDm,
           mentionBotIds: body.mentionBotIds,
           triggerCollab: body.triggerCollab,
           memberBotIds: members
@@ -807,6 +1184,12 @@ export function registerConversationRoutes(
       }
 
       let insertedRow: ChatMessageRow;
+      const priorUserCountRows = await dbContext.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM chat_messages
+         WHERE conversation_id = $1 AND sender_type = 'user'`,
+        [id]
+      );
+      const priorUserCount = Number(priorUserCountRows[0]?.cnt ?? '0');
       try {
         const rows = await dbContext.query<
           ChatMessageRow & Record<string, unknown>
@@ -852,6 +1235,34 @@ export function registerConversationRoutes(
         throw err;
       }
 
+      // 首条用户消息立刻起临时标题；标题更新失败不影响消息发送
+      if (conv.kind === 'dm' && priorUserCount === 0) {
+        const nextTitle = buildProvisionalTitle(
+          storedContent,
+          images.length > 0
+        );
+        if (conv.title_source !== 'manual' && nextTitle !== conv.title) {
+          try {
+            const updated = await dbContext.query<
+              ConversationRow & Record<string, unknown>
+            >(
+              `UPDATE conversations SET title = $1, updated_at = NOW()
+               WHERE id = $2 AND title_source <> 'manual'
+               RETURNING id, kind, title, created_by, group_mode, coordinator_bot_id, max_rounds, provider_id, model_name, title_source, title_generated_at, archived_at, created_at, updated_at`,
+              [nextTitle, id]
+            );
+            if (updated[0]) {
+              conv.title = updated[0].title;
+              clientHub.sendToUsers(memberUserIds, 'conversation.updated', {
+                conversation: toConversationDto(updated[0], members),
+              });
+            }
+          } catch {
+            // 临时标题只是列表可读性增强，失败时保留原「新会话」即可
+          }
+        }
+      }
+
       const userMessage = toChatMessageDto(insertedRow);
       clientHub.sendToUsers(memberUserIds, 'chat.message', {
         conversationId: id,
@@ -874,18 +1285,38 @@ export function registerConversationRoutes(
         );
       }
 
-      const targetBot = dmBotRow!;
+      const targetBot = dmBotRow;
+      const replyName = targetBot?.name ?? bareDm!.modelName;
+      const replyColor = targetBot?.avatar_color ?? 'slate';
       const streamId = activeDmStreams.start(
         id,
-        { botId: targetBot.id, isFamilyUser: user.role === 'family' },
+        {
+          botId: targetBot?.id ?? null,
+          bareProviderId: bareDm?.providerId ?? null,
+          isFamilyUser: user.role === 'family',
+        },
         async ({ signal, streamId: sid, isCurrent }) => {
           try {
             const target = await resolveModelTarget(dbContext, {
               purpose: 'chat_default',
-              overrideProviderId: targetBot.provider_id,
-              overrideModelName: targetBot.model_name,
+              overrideProviderId:
+                targetBot?.provider_id ?? bareDm?.providerId,
+              overrideModelName: targetBot?.model_name ?? bareDm?.modelName,
               masterKey,
             });
+            if (
+              bareDm &&
+              (target.providerId !== bareDm.providerId ||
+                target.modelName !== bareDm.modelName)
+            ) {
+              throw new AppError({
+                statusCode: 503,
+                code: ErrorCode.LLM_UNAVAILABLE,
+                message: 'Bare model provider became unavailable',
+                userMessage:
+                  '这个模型的服务商刚刚停用了，请新建会话选择其他模型',
+              });
+            }
 
             const memoryBlock =
               (await hooks.buildMemoryPrompt?.({
@@ -893,9 +1324,12 @@ export function registerConversationRoutes(
                 senderUserId: user.id,
                 targetBot,
               })) ?? '';
-            let systemPrompt = memoryBlock
-              ? `${targetBot.system_prompt}\n\n${memoryBlock}`
-              : targetBot.system_prompt;
+            let systemPrompt = targetBot?.system_prompt ?? '';
+            if (memoryBlock) {
+              systemPrompt = systemPrompt
+                ? `${systemPrompt}\n\n${memoryBlock}`
+                : memoryBlock;
+            }
             if (!isGptImageModel(target.modelName)) {
               const searchBlock = await buildChatSearchSupplement(
                 dbContext,
@@ -918,15 +1352,18 @@ export function registerConversationRoutes(
               [id]
             );
 
-            const messages: LlmMessage[] = [
-              { role: 'system', content: systemPrompt },
+            const messages: LlmMessage[] = [];
+            if (systemPrompt.trim()) {
+              messages.push({ role: 'system', content: systemPrompt });
+            }
+            messages.push(
               ...historyRows.map((h) => ({
                 role: (h.sender_type === 'user' ? 'user' : 'assistant') as
                   | 'user'
                   | 'assistant',
                 content: h.content,
-              })),
-            ];
+              }))
+            );
             if (images.length > 0) {
               for (let i = messages.length - 1; i >= 0; i -= 1) {
                 const item = messages[i];
@@ -938,6 +1375,14 @@ export function registerConversationRoutes(
             }
 
             if (isGptImageModel(target.modelName)) {
+              if (!targetBot) {
+                throw new AppError({
+                  statusCode: 400,
+                  code: ErrorCode.VALIDATION_ERROR,
+                  message: 'Bare model cannot be image generation model',
+                  userMessage: '生图模型不能用于裸模型会话',
+                });
+              }
               const prompt = trimmed;
               if (!prompt) {
                 throw new AppError({
@@ -988,7 +1433,7 @@ export function registerConversationRoutes(
               hooks.afterTurnCompleted?.({
                 conversation: conv,
                 senderUserId: user.id,
-                botId: targetBot.id,
+                botId: targetBot?.id ?? null,
                 userMessageId: userMessage.id,
                 userContent: storedContent,
                 assistantContent: finalContent,
@@ -1007,9 +1452,9 @@ export function registerConversationRoutes(
                 clientHub.sendToUsers(memberUserIds, 'chat.delta', {
                   conversationId: id,
                   streamId: sid,
-                  botId: targetBot.id,
-                  botName: targetBot.name,
-                  botColor: targetBot.avatar_color,
+                  botId: targetBot?.id ?? null,
+                  botName: replyName,
+                  botColor: replyColor,
                   delta,
                 });
               },
@@ -1026,14 +1471,19 @@ export function registerConversationRoutes(
                  RETURNING id, conversation_id, sender_type, sender_user_id, sender_bot_id, content, mentions_json, client_msg_id, meta_json, created_at`,
                 [
                   id,
-                  targetBot.id,
+                  targetBot?.id ?? null,
                   finalContent,
-                  JSON.stringify({ aborted: res.aborted }),
+                  JSON.stringify({
+                    aborted: res.aborted,
+                    ...(bareDm
+                      ? { modelName: bareDm.modelName, bareModel: true }
+                      : {}),
+                  }),
                 ]
               );
               const botMessage = toChatMessageDto({
                 ...saved[0],
-                sender_name: targetBot.name,
+                sender_name: replyName,
               });
               await dbContext.query(
                 `UPDATE conversations SET updated_at = NOW() WHERE id = $1`,
@@ -1052,7 +1502,7 @@ export function registerConversationRoutes(
                 hooks.afterTurnCompleted?.({
                   conversation: conv,
                   senderUserId: user.id,
-                  botId: targetBot.id,
+                  botId: targetBot?.id ?? null,
                   userMessageId: userMessage.id,
                   userContent: storedContent,
                   assistantContent: finalContent,

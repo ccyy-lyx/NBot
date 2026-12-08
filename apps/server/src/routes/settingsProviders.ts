@@ -26,6 +26,7 @@ import { discoverUpstreamModels } from '../services/providerModelCatalog.js';
 import { probeVision } from '../services/modelProbe.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
+import type { ClientHub } from '../ws/clientHub.js';
 
 interface ProviderDbRow {
   id: string;
@@ -35,6 +36,7 @@ interface ProviderDbRow {
   api_key_mask: string;
   models_json: string[];
   model_caps_json: unknown;
+  family_models_json: string[];
   enabled: boolean;
   created_at: Date | string;
   updated_at: Date | string;
@@ -57,6 +59,9 @@ function toProviderSummary(row: ProviderDbRow): ProviderSummary {
     apiKeyMask: row.api_key_mask,
     models: Array.isArray(row.models_json) ? row.models_json : [],
     modelCaps: normalizeModelCaps(row.model_caps_json),
+    familyModels: Array.isArray(row.family_models_json)
+      ? row.family_models_json
+      : [],
     enabled: row.enabled,
     createdAt:
       row.created_at instanceof Date
@@ -86,7 +91,9 @@ export function registerProviderRoutes(
   app: FastifyInstance,
   dbContext: DbContext,
   guards: AuthGuards,
-  masterKey?: string
+  masterKey?: string,
+  onProviderAccessChanged?: (providerId: string) => void,
+  clientHub?: ClientHub
 ): void {
   // 列出模型服务商（仅返 apiKeyMask，绝不查询或回显 api_key_enc / 明文）
   app.get(
@@ -94,7 +101,7 @@ export function registerProviderRoutes(
     { preHandler: [guards.requireOwner] },
     async () => {
       const rows = await dbContext.query<ProviderDbRow & Record<string, unknown>>(
-        `SELECT id, name, kind, base_url, api_key_mask, models_json, model_caps_json, enabled, created_at, updated_at
+        `SELECT id, name, kind, base_url, api_key_mask, models_json, model_caps_json, family_models_json, enabled, created_at, updated_at
          FROM provider_configs
          ORDER BY created_at ASC`
       );
@@ -110,11 +117,14 @@ export function registerProviderRoutes(
       const body = ProviderCreateReqSchema.parse(request.body);
       const encrypted = encryptSecret(body.apiKey, masterKey);
       const mask = maskApiKey(body.apiKey);
+      const familyModels = (body.familyModels ?? []).filter((m) =>
+        body.models.includes(m)
+      );
 
       const rows = await dbContext.query<ProviderDbRow & Record<string, unknown>>(
-        `INSERT INTO provider_configs (name, kind, base_url, api_key_enc, api_key_mask, models_json, model_caps_json, enabled)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)
-         RETURNING id, name, kind, base_url, api_key_mask, models_json, model_caps_json, enabled, created_at, updated_at`,
+        `INSERT INTO provider_configs (name, kind, base_url, api_key_enc, api_key_mask, models_json, model_caps_json, family_models_json, enabled)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9)
+         RETURNING id, name, kind, base_url, api_key_mask, models_json, model_caps_json, family_models_json, enabled, created_at, updated_at`,
         [
           body.name,
           body.kind,
@@ -123,11 +133,14 @@ export function registerProviderRoutes(
           mask,
           JSON.stringify(body.models),
           JSON.stringify(body.modelCaps ?? {}),
+          JSON.stringify(familyModels),
           body.enabled,
         ]
       );
-      return reply.status(201).send(createSuccess(toProviderSummary(rows[0])));
-    }
+      clientHub?.broadcastAll('provider.access_changed', {
+        providerId: rows[0].id,
+      });
+      return reply.status(201).send(createSuccess(toProviderSummary(rows[0])));    }
   );
 
   // 按地址向上游拉取模型名。不写库；响应里绝不带回密钥。编辑时密钥留空则解密库内原密钥。
@@ -276,7 +289,7 @@ export function registerProviderRoutes(
     const existing = await dbContext.query<
       ProviderDbRow & { api_key_enc: string } & Record<string, unknown>
     >(
-      `SELECT id, name, kind, base_url, api_key_enc, api_key_mask, models_json, model_caps_json, enabled, created_at, updated_at
+      `SELECT id, name, kind, base_url, api_key_enc, api_key_mask, models_json, model_caps_json, family_models_json, enabled, created_at, updated_at
        FROM provider_configs WHERE id = $1`,
       [id]
     );
@@ -295,30 +308,44 @@ export function registerProviderRoutes(
       ? encryptSecret(body.apiKey!.trim(), masterKey)
       : cur.api_key_enc;
     const nextMask = hasNewKey ? maskApiKey(body.apiKey!.trim()) : cur.api_key_mask;
+    const nextModels = body.models ?? cur.models_json ?? [];
+    const nextFamilyModels = (
+      body.familyModels ?? cur.family_models_json ?? []
+    ).filter((m) => nextModels.includes(m));
 
     const rows = await dbContext.query<ProviderDbRow & Record<string, unknown>>(
       `UPDATE provider_configs
        SET name = $1, kind = $2, base_url = $3, api_key_enc = $4, api_key_mask = $5,
-           models_json = $6::jsonb, model_caps_json = $7::jsonb, enabled = $8, updated_at = NOW()
-       WHERE id = $9
-       RETURNING id, name, kind, base_url, api_key_mask, models_json, model_caps_json, enabled, created_at, updated_at`,
+           models_json = $6::jsonb, model_caps_json = $7::jsonb, family_models_json = $8::jsonb,
+           enabled = $9, updated_at = NOW()
+       WHERE id = $10
+       RETURNING id, name, kind, base_url, api_key_mask, models_json, model_caps_json, family_models_json, enabled, created_at, updated_at`,
       [
         body.name ?? cur.name,
         body.kind ?? cur.kind,
         body.baseUrl ?? cur.base_url,
         nextEnc,
         nextMask,
-        JSON.stringify(body.models ?? cur.models_json ?? []),
+        JSON.stringify(nextModels),
         JSON.stringify(
           body.modelCaps ?? normalizeModelCaps(cur.model_caps_json)
         ),
+        JSON.stringify(nextFamilyModels),
         body.enabled ?? cur.enabled,
         id,
       ]
     );
+    // 模型清单、家人白名单或启用状态变化时，服务端主动切断家人正在生成的裸模型回复
+    if (
+      body.familyModels !== undefined ||
+      body.models !== undefined ||
+      body.enabled === false
+    ) {
+      onProviderAccessChanged?.(id);
+    }
+    clientHub?.broadcastAll('provider.access_changed', { providerId: id });
     return toProviderSummary(rows[0]);
   };
-
   app.put(
     '/api/v1/settings/providers/:id',
     { preHandler: [guards.requireOwner] },
@@ -364,6 +391,13 @@ export function registerProviderRoutes(
           `UPDATE bots SET provider_id = NULL, model_name = NULL, updated_at = NOW() WHERE provider_id = $1`,
           [id]
         );
+        // 裸模型会话失去服务商后无法继续对话，统一软归档保留历史，可恢复
+        await tx.query(
+          `UPDATE conversations
+           SET archived_at = NOW(), updated_at = NOW()
+           WHERE provider_id = $1 AND archived_at IS NULL`,
+          [id]
+        );
         const deleted = await tx.query<{ id: string }>(
           `DELETE FROM provider_configs WHERE id = $1 RETURNING id`,
           [id]
@@ -378,6 +412,8 @@ export function registerProviderRoutes(
         }
       });
 
+      onProviderAccessChanged?.(id);
+      clientHub?.broadcastAll('provider.access_changed', { providerId: id });
       return createSuccess({ deletedId: id });
     }
   );

@@ -6,6 +6,7 @@ import { Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   effectiveModelCapability,
+  isGptImageModel,
   type ModelCaps,
   type ModelPurpose,
   type ModelRouteDto,
@@ -62,6 +63,8 @@ export function ProviderSettingsCard() {
   const [modelCaps, setModelCaps] = useState<ModelCaps>({});
   const [discovering, setDiscovering] = useState(false);
   const [probingModel, setProbingModel] = useState<string | null>(null);
+  const [familyDraft, setFamilyDraft] = useState<Record<string, string[]>>({});
+  const [savingFamily, setSavingFamily] = useState(false);
   const discoverSeq = useRef(0);
   const modelsCsvRef = useRef('');
   const autoSignatureRef = useRef('');
@@ -85,6 +88,11 @@ export function ProviderSettingsCard() {
       const routeItems = Array.isArray(rRes?.items) ? rRes.items : [];
       setProviders(items);
       setRoutes(routeItems);
+      setFamilyDraft(
+        Object.fromEntries(
+          items.map((item) => [item.id, item.familyModels ?? []])
+        )
+      );
       setRouteProviderId((prev) =>
         prev && items.some((i) => i.id === prev) ? prev : items[0]?.id ?? ''
       );
@@ -241,6 +249,10 @@ export function ProviderSettingsCard() {
         setProviders((prev) =>
           prev.map((p) => (p.id === updated.id ? updated : p))
         );
+        setFamilyDraft((prev) => ({
+          ...prev,
+          [updated.id]: updated.familyModels ?? [],
+        }));
         resetForm();
         setSuccessMsg(`已更新模型源「${updated.name}」`);
       } else {
@@ -251,9 +263,14 @@ export function ProviderSettingsCard() {
           apiKey: apiKeyInput.trim(),
           models: parsedModels,
           modelCaps,
+          familyModels: [],
           enabled: true,
         });
         setProviders((prev) => [...prev, created]);
+        setFamilyDraft((prev) => ({
+          ...prev,
+          [created.id]: created.familyModels ?? [],
+        }));
         setRouteProviderId((prev) => prev || created.id);
         resetForm();
         setSuccessMsg(`已安全加密保存模型源「${created.name}」`);
@@ -310,6 +327,74 @@ export function ProviderSettingsCard() {
       );
     }
   };
+
+  const toggleFamilyModel = (providerId: string, model: string) => {
+    setFamilyDraft((prev) => {
+      const current = new Set(prev[providerId] ?? []);
+      if (current.has(model)) current.delete(model);
+      else current.add(model);
+      return { ...prev, [providerId]: Array.from(current) };
+    });
+  };
+
+  const saveFamilyModels = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setSavingFamily(true);
+    try {
+      const changed = providers.filter((provider) => {
+        const before = [...(provider.familyModels ?? [])].sort().join('|');
+        const after = [...(familyDraft[provider.id] ?? [])].sort().join('|');
+        return before !== after;
+      });
+      if (changed.length === 0) {
+        setSuccessMsg('家人可用范围没有变化');
+        return;
+      }
+      const updated = await Promise.all(
+        changed.map((provider) =>
+          api.updateProvider(provider.id, {
+            familyModels: familyDraft[provider.id] ?? [],
+          })
+        )
+      );
+      setProviders((prev) =>
+        prev.map((provider) => {
+          const next = updated.find((item) => item.id === provider.id);
+          return next ?? provider;
+        })
+      );
+      setFamilyDraft((prev) => {
+        const next = { ...prev };
+        for (const item of updated) {
+          next[item.id] = item.familyModels ?? [];
+        }
+        return next;
+      });
+      setSuccessMsg('家人可用的裸模型范围已保存');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '保存家人可用范围失败'
+      );
+    } finally {
+      setSavingFamily(false);
+    }
+  };
+
+  const familyEligibleProviders = providers
+    .map((provider) => ({
+      provider,
+      models:
+        provider.kind === 'siliconflow_asr'
+          ? []
+          : provider.models.filter((model) => {
+              const cap = effectiveModelCapability(model, provider.modelCaps);
+              return !isGptImageModel(model) && !cap.imageGen;
+            }),
+    }))
+    .filter((item) => item.models.length > 0);
 
   const selectedModels = splitModelsCsv(modelsCsv);
   const draftModels = uniqueModels([...catalogModels, ...selectedModels]);
@@ -443,6 +528,68 @@ export function ProviderSettingsCard() {
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {familyEligibleProviders.length > 0 && (
+        <div
+          className="pt-3 border-t flex flex-col gap-2"
+          style={{ borderColor: 'var(--border-soft)' }}
+        >
+          <div className="text-xs font-semibold">家人可用的裸模型</div>
+          <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
+            默认全关。勾选后家人新建会话时才能选到；随时取消并保存即可收回。
+          </p>
+          {familyEligibleProviders.map(({ provider, models }) => (
+            <div key={provider.id} className="flex flex-col gap-1.5">
+              <div
+                className="text-[11px] font-semibold"
+                style={{ color: 'var(--text-2)' }}
+              >
+                {provider.name}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {models.map((model) => {
+                  const checked = (familyDraft[provider.id] ?? []).includes(
+                    model
+                  );
+                  return (
+                    <label
+                      key={`${provider.id}:${model}`}
+                      className="inline-flex items-center gap-1 max-w-full px-2 py-1 rounded-full border text-[11px] cursor-pointer"
+                      style={{
+                        backgroundColor: checked
+                          ? 'var(--subtle-bg)'
+                          : 'transparent',
+                        borderColor: 'var(--border)',
+                        opacity: checked ? 1 : 0.65,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        aria-label={`家人可用模型 ${model}`}
+                        onChange={() => toggleFamilyModel(provider.id, model)}
+                      />
+                      <span className="truncate">{model}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+          <button
+            type="button"
+            onClick={() => void saveFamilyModels()}
+            disabled={savingFamily}
+            className="self-start px-4 py-1.5 rounded-full text-xs font-semibold border cursor-pointer disabled:opacity-60"
+            style={{
+              backgroundColor: 'var(--subtle-bg)',
+              borderColor: 'var(--border)',
+            }}
+          >
+            {savingFamily ? '保存中...' : '保存家人可用范围'}
+          </button>
         </div>
       )}
 
