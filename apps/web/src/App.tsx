@@ -43,7 +43,9 @@ import { GroupCollabPopover } from './components/GroupCollabPopover';
 import { MemoryInlineToast } from './components/MemoryInlineToast';
 import { MentionPicker } from './components/MentionPicker';
 import { NewConversationModal } from './components/NewConversationModal';
+import { RenameConversationDialog } from './components/RenameConversationDialog';
 import type { SidebarItem } from './components/Sidebar';
+import { ToastHost, type ToastState } from './components/ToastHost';
 import {
   AuthProvider,
   isPathForbiddenForUser,
@@ -102,6 +104,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [bots, setBots] = useState<BotDto[]>([]);
   const [conversations, setConversations] = useState<ConversationDto[]>([]);
   const [bareModels, setBareModels] = useState<BareModelOption[]>([]);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastSeqRef = useRef(0);
+  const [renameTarget, setRenameTarget] = useState<ConversationDto | null>(null);
+  const [renameSaving, setRenameSaving] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
   const [activeConvId, setActiveConvId] = useState<string | null>(() =>
     conversationIdFromPath(initialPath ?? window.location.pathname)
   );
@@ -244,6 +251,100 @@ export function AppContent({ initialPath }: AppRouterProps) {
       // 无网络或离线态保持现有列表不崩溃
     }
   }, [api, userId, navigate]);
+
+  /** 统一底部轻提示；id 递增让同文案的新提示也能重新计时 */
+  const showToast = useCallback(
+    (
+      title: string,
+      detail?: string,
+      action?: { label: string; onClick: () => void }
+    ) => {
+      toastSeqRef.current += 1;
+      setToast({
+        id: toastSeqRef.current,
+        title,
+        detail,
+        actionLabel: action?.label,
+        onAction: action?.onClick,
+      });
+    },
+    []
+  );
+
+  const dismissToast = useCallback(() => setToast(null), []);
+
+  const handleCopyConversationId = useCallback(
+    async (id: string) => {
+      try {
+        await navigator.clipboard.writeText(id);
+        showToast('已复制会话 ID', id);
+      } catch {
+        // 部分桌面壳/非安全上下文没有 clipboard API，退回隐藏文本框复制
+        try {
+          const area = document.createElement('textarea');
+          area.value = id;
+          area.style.position = 'fixed';
+          area.style.opacity = '0';
+          document.body.appendChild(area);
+          area.select();
+          document.execCommand('copy');
+          area.remove();
+          showToast('已复制会话 ID', id);
+        } catch {
+          showToast('复制失败', '请检查浏览器剪贴板权限');
+        }
+      }
+    },
+    [showToast]
+  );
+
+  const handleRequestRename = useCallback(
+    (id: string) => {
+      const target = conversations.find((item) => item.id === id);
+      if (!target) return;
+      setRenameError(null);
+      setRenameSaving(false);
+      setRenameTarget(target);
+    },
+    [conversations]
+  );
+
+  const handleRenameSave = useCallback(
+    async (title: string) => {
+      if (!renameTarget) return;
+      setRenameSaving(true);
+      setRenameError(null);
+      try {
+        const updated = await api.renameConversation(renameTarget.id, {
+          title,
+        });
+        setConversations((prev) =>
+          prev.map((item) =>
+            item.id === updated.id
+              ? {
+                  ...item,
+                  ...updated,
+                  // 重命名接口不查置顶，保留当前用户已有置顶状态
+                  pinnedAt:
+                    updated.pinnedAt === undefined
+                      ? item.pinnedAt
+                      : updated.pinnedAt,
+                }
+              : item
+          )
+        );
+        setRenameTarget(null);
+        showToast('已重命名', updated.title);
+      } catch (err) {
+        setRenameError(
+          err instanceof ApiClientError ? err.userMessage : '重命名失败，请重试'
+        );
+      } finally {
+        setRenameSaving(false);
+      }
+    },
+    [api, renameTarget, showToast]
+  );
 
   const refreshCodeWorkspace = useCallback(async () => {
     if (!userId || !isOwnerRole) return;
@@ -777,6 +878,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 ? c.modelName
                 : 'AI 助手单聊',
         kind: c.kind,
+        pinnedAt: c.pinnedAt ?? null,
         groupBots,
         group: 'chat',
       });
@@ -1044,6 +1146,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }}
         onNewGroup={() => setCreateGroupOpen(true)}
         workerOnline={isOwner ? Boolean(codeStatus?.online) : false}
+        onCopyConversationId={(id) => void handleCopyConversationId(id)}
+        onRequestRename={handleRequestRename}
         renderMain={(nav) => {
         const ownerBackupBanner =
           isOwner && backupFailedAlert ? (
@@ -1345,7 +1449,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
                         title,
                       });
                       setConversations((prev) =>
-                        prev.map((c) => (c.id === updated.id ? updated : c))
+                        prev.map((c) =>
+                          c.id === updated.id
+                            ? {
+                                ...c,
+                                ...updated,
+                                pinnedAt:
+                                  updated.pinnedAt === undefined
+                                    ? c.pinnedAt
+                                    : updated.pinnedAt,
+                              }
+                            : c
+                        )
                       );
                     }
               }
@@ -1546,6 +1661,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
           openConversation(created);
         }}
       />
+      <RenameConversationDialog
+        open={Boolean(renameTarget)}
+        initialTitle={renameTarget?.title ?? ''}
+        saving={renameSaving}
+        error={renameError}
+        onClose={() => {
+          if (!renameSaving) {
+            setRenameTarget(null);
+            setRenameError(null);
+          }
+        }}
+        onSave={(title) => void handleRenameSave(title)}
+      />
+      <ToastHost toast={toast} onDismiss={dismissToast} />
     </>
   );
 }

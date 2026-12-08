@@ -27,6 +27,14 @@ export interface AppShellProps {
   onNewConversation?: () => void;
   onNewGroup?: () => void;
   workerOnline?: boolean;
+  /** 侧栏会话右键菜单与已归档入口（由 App 统一持有状态） */
+  archivedCount?: number;
+  onCopyConversationId?: (id: string) => void;
+  onRequestRename?: (id: string) => void;
+  onPinConversation?: (id: string, pinned: boolean) => void;
+  onArchiveConversation?: (id: string) => void;
+  onRequestDelete?: (id: string) => void;
+  onOpenArchived?: () => void;
   /** 可选自定义主内容区（S4/S6/S8/S11 接入对应业务视图） */
   renderMain?: (nav: 'chat' | 'code' | 'settings') => ReactNode;
 }
@@ -44,6 +52,13 @@ export function AppShell({
   onNewConversation,
   onNewGroup,
   workerOnline = false,
+  archivedCount = 0,
+  onCopyConversationId,
+  onRequestRename,
+  onPinConversation,
+  onArchiveConversation,
+  onRequestDelete,
+  onOpenArchived,
   renderMain,
 }: AppShellProps) {
   const { user, logout, forbiddenNotice, clearForbiddenNotice } = useAuth();
@@ -159,6 +174,13 @@ export function AppShell({
           onNewGroup={onNewGroup}
           onLogout={() => logout(null)}
           workerOnline={workerOnline}
+          archivedCount={archivedCount}
+          onCopyConversationId={onCopyConversationId}
+          onRequestRename={onRequestRename}
+          onPinConversation={onPinConversation}
+          onArchiveConversation={onArchiveConversation}
+          onRequestDelete={onRequestDelete}
+          onOpenArchived={onOpenArchived}
         />
       </div>
 

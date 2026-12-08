@@ -287,6 +287,8 @@ export interface ConversationDto {
   modelName?: string | null;
   /** 标题来源：auto 可被自动标题覆盖，manual 手动改名后锁定 */
   titleSource?: 'auto' | 'manual';
+  /** 当前用户自己的置顶时间；未查询置顶的接口会省略该字段 */
+  pinnedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
