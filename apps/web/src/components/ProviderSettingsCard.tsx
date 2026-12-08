@@ -27,10 +27,19 @@ const AUTO_DISCOVER_DELAY_MS = 600;
 const AUTO_DISCOVER_MIN_KEY_LEN = 8;
 
 function splitModelsCsv(value: string): string[] {
-  return value
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const part of value.split(',')) {
+    const name = part.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    models.push(name);
+  }
+  return models;
+}
+
+function uniqueModels(names: string[]): string[] {
+  return splitModelsCsv(names.join(','));
 }
 
 export function ProviderSettingsCard() {
@@ -48,6 +57,8 @@ export function ProviderSettingsCard() {
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [modelsCsv, setModelsCsv] = useState('');
+  /** 最近一次拉取到的完整模型名。取消勾选只是不保存，名字仍留在这里供重新勾选 */
+  const [catalogModels, setCatalogModels] = useState<string[]>([]);
   const [modelCaps, setModelCaps] = useState<ModelCaps>({});
   const [discovering, setDiscovering] = useState(false);
   const [probingModel, setProbingModel] = useState<string | null>(null);
@@ -100,6 +111,7 @@ export function ProviderSettingsCard() {
     setBaseUrl('');
     setApiKeyInput('');
     setModelsCsv('');
+    setCatalogModels([]);
     setModelCaps({});
     setProbingModel(null);
   };
@@ -115,6 +127,7 @@ export function ProviderSettingsCard() {
     // 密钥输入框永远留空，不回显任何明文
     setApiKeyInput('');
     setModelsCsv(p.models.join(', '));
+    setCatalogModels(p.models);
     setModelCaps(p.modelCaps ?? {});
     setProbingModel(null);
     setErrorMsg(null);
@@ -172,11 +185,12 @@ export function ProviderSettingsCard() {
           setErrorMsg('接口没有返回模型名称');
           return;
         }
+        setCatalogModels(models);
         setModelsCsv(models.join(', '));
         setSuccessMsg(
           result.truncated
-            ? `已获取前 ${models.length} 个模型（列表过长已截断）。核对后点保存才会写入`
-            : `已获取 ${models.length} 个模型。核对后点保存才会写入`
+            ? `已获取前 ${models.length} 个模型（列表过长已截断）。取消勾选的不会保存`
+            : `已获取 ${models.length} 个模型。取消勾选的不会保存`
         );
       } catch (err) {
         if (seq !== discoverSeq.current) return;
@@ -297,7 +311,16 @@ export function ProviderSettingsCard() {
     }
   };
 
-  const draftModels = splitModelsCsv(modelsCsv);
+  const selectedModels = splitModelsCsv(modelsCsv);
+  const draftModels = uniqueModels([...catalogModels, ...selectedModels]);
+
+  const toggleModel = (model: string) => {
+    const selected = new Set(selectedModels);
+    if (selected.has(model)) selected.delete(model);
+    else selected.add(model);
+    const next = draftModels.filter((name) => selected.has(name));
+    setModelsCsv(next.join(', '));
+  };
 
   const runProbe = async (model: string) => {
     const trimmedUrl = baseUrl.trim();
@@ -514,38 +537,71 @@ export function ProviderSettingsCard() {
             </button>
           </div>
           <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
-            填写接口地址和密钥后会自动拉取；拉取结果要再点保存才会写入。点模型名可测试能不能看图。
+            获取后默认全选。取消勾选的模型不会保存。点模型名可测试能不能看图。
           </p>
           {draftModels.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {draftModels.map((model) => {
-                const cap = effectiveModelCapability(model, modelCaps);
-                const badge = cap.imageGen
-                  ? '生图'
-                  : cap.vision === 'yes'
-                    ? '能看图'
-                    : cap.vision === 'no'
-                      ? '不能看图'
-                      : '测识图';
-                return (
-                  <button
-                    key={model}
-                    type="button"
-                    disabled={probingModel === model}
-                    onClick={() => void runProbe(model)}
-                    className="inline-flex items-center gap-1 max-w-full px-2.5 py-1 rounded-full border text-[11px] cursor-pointer disabled:opacity-60"
-                    style={{
-                      backgroundColor: 'var(--subtle-bg)',
-                      borderColor: 'var(--border)',
-                    }}
-                  >
-                    <span className="truncate">{model}</span>
-                    <span style={{ color: 'var(--muted)' }}>
-                      {probingModel === model ? '测试中' : badge}
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--muted)' }}>
+                <span>
+                  已选 {selectedModels.length} / {draftModels.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setModelsCsv(draftModels.join(', '))}
+                  className="cursor-pointer underline"
+                >
+                  全选
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setModelsCsv('')}
+                  className="cursor-pointer underline"
+                >
+                  全不选
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {draftModels.map((model) => {
+                  const cap = effectiveModelCapability(model, modelCaps);
+                  const badge = cap.imageGen
+                    ? '生图'
+                    : cap.vision === 'yes'
+                      ? '能看图'
+                      : cap.vision === 'no'
+                        ? '不能看图'
+                        : '测识图';
+                  const checked = selectedModels.includes(model);
+                  return (
+                    <span
+                      key={model}
+                      className="inline-flex items-center gap-1 max-w-full px-2 py-1 rounded-full border text-[11px]"
+                      style={{
+                        backgroundColor: checked ? 'var(--subtle-bg)' : 'transparent',
+                        borderColor: 'var(--border)',
+                        opacity: checked ? 1 : 0.55,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        aria-label={`使用模型 ${model}`}
+                        onChange={() => toggleModel(model)}
+                      />
+                      <button
+                        type="button"
+                        disabled={probingModel === model}
+                        onClick={() => void runProbe(model)}
+                        className="inline-flex items-center gap-1 min-w-0 cursor-pointer disabled:opacity-60"
+                      >
+                        <span className="truncate">{model}</span>
+                        <span style={{ color: 'var(--muted)' }}>
+                          {probingModel === model ? '测试中' : badge}
+                        </span>
+                      </button>
                     </span>
-                  </button>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>

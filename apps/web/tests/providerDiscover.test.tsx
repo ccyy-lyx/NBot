@@ -83,6 +83,9 @@ describe('设置页自动获取模型列表', () => {
       await screen.findByDisplayValue('gpt-4o-mini, deepseek-chat', {}, { timeout: 3000 })
     ).toBeInTheDocument();
     expect(await screen.findByText(/已获取 2 个模型/)).toBeInTheDocument();
+    await user.click(screen.getByRole('checkbox', { name: '使用模型 deepseek-chat' }));
+    expect(screen.getByPlaceholderText(/可用模型列表/)).toHaveValue('gpt-4o-mini');
+    expect(screen.getByRole('checkbox', { name: '使用模型 deepseek-chat' })).not.toBeChecked();
     expect(discoverBodies.length).toBeGreaterThan(0);
     expect(discoverBodies.at(-1)).toMatchObject({
       kind: 'openai_compat',
