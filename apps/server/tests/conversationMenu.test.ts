@@ -213,6 +213,49 @@ describe('会话置顶、归档与永久删除（M8 S2/S3）', () => {
           .pinnedAt
       ).toBeTruthy();
 
+      // 家人的单聊归档后应出现在自己的「已归档」列表，并能由本人恢复/永久删除
+      const partnerDm = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/conversations',
+        headers: partnerAuth,
+        payload: {
+          kind: 'dm',
+          title: '伴侣和家庭医生',
+          botIds: [botId],
+        },
+      });
+      const partnerDmId: string = partnerDm.json().data.id;
+      const partnerDmArchived = await bundle.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/conversations/${partnerDmId}`,
+        headers: partnerAuth,
+      });
+      expect(partnerDmArchived.statusCode).toBe(200);
+
+      const partnerArchivedList = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/conversations/archived',
+        headers: partnerAuth,
+      });
+      const partnerArchivedDm = partnerArchivedList
+        .json()
+        .data.items.find((item: { id: string }) => item.id === partnerDmId);
+      expect(partnerArchivedDm.archivedAt).toBeTruthy();
+
+      const partnerDmRestored = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${partnerDmId}/restore`,
+        headers: partnerAuth,
+      });
+      expect(partnerDmRestored.statusCode).toBe(200);
+      const partnerDmPurged = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${partnerDmId}/purge`,
+        headers: partnerAuth,
+        payload: { confirm: true },
+      });
+      expect(partnerDmPurged.statusCode).toBe(200);
+
       // 归档前重新置顶，验证归档/恢复会保留当前用户的置顶状态
       await bundle.app.inject({
         method: 'PATCH',
@@ -221,7 +264,7 @@ describe('会话置顶、归档与永久删除（M8 S2/S3）', () => {
         payload: { pinned: true },
       });
 
-      // 给群聊建一条定时任务，后面验证永久删除会级联清除
+      // 给群聊建一条定时任务，并写入一条消息 + 一条群协作运行记录，后面验证永久删除级联
       const schedule = await bundle.app.inject({
         method: 'POST',
         url: `/api/v1/bots/${botId}/schedules`,
@@ -235,12 +278,33 @@ describe('会话置顶、归档与永久删除（M8 S2/S3）', () => {
       });
       expect(schedule.statusCode).toBe(201);
 
+      const groupMessage = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${groupId}/messages`,
+        headers: ownerAuth,
+        payload: { content: '归档前的一条消息', clientMsgId: 'm8-menu-1' },
+      });
+      expect(groupMessage.statusCode).toBe(201);
+      const groupMessageId: string = groupMessage.json().data.userMessage.id;
+      await bundle.dbContext.query(
+        `INSERT INTO group_collab_runs
+           (conversation_id, trigger_msg_id, mode, current_round, max_rounds, queue_bot_ids, status)
+         VALUES ($1, $2, 'B', 0, 5, '[]'::jsonb, 'running')`,
+        [groupId, groupMessageId]
+      );
+
       const archived = await bundle.app.inject({
         method: 'DELETE',
         url: `/api/v1/conversations/${groupId}`,
         headers: ownerAuth,
       });
       expect(archived.statusCode).toBe(200);
+
+      // 归档后到点不应发送定时任务
+      const sentWhileArchived = await bundle.botScheduleRunner.runDue(
+        new Date('2026-12-08T00:00:00.000Z')
+      );
+      expect(sentWhileArchived).toBe(0);
 
       const ownerArchived = await bundle.app.inject({
         method: 'GET',
@@ -304,6 +368,42 @@ describe('会话置顶、归档与永久删除（M8 S2/S3）', () => {
       });
       expect(purged.statusCode).toBe(200);
       expect(purged.json().data.deletedId).toBe(groupId);
+
+      // 缺少 confirm 的永久删除必须被拒绝
+      const missingConfirm = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/conversations/${dmId}/purge`,
+        headers: ownerAuth,
+        payload: {},
+      });
+      expect(missingConfirm.statusCode).toBe(400);
+
+      // 永久删除必须级联清空消息、成员、置顶、定时任务与群协作运行记录
+      const cascadeCounts = await bundle.dbContext.query<{
+        conversations: number;
+        messages: number;
+        members: number;
+        pins: number;
+        schedules: number;
+        collab: number;
+      }>(
+        `SELECT
+           (SELECT COUNT(*)::int FROM conversations WHERE id = $1) AS conversations,
+           (SELECT COUNT(*)::int FROM chat_messages WHERE conversation_id = $1) AS messages,
+           (SELECT COUNT(*)::int FROM conversation_members WHERE conversation_id = $1) AS members,
+           (SELECT COUNT(*)::int FROM conversation_pins WHERE conversation_id = $1) AS pins,
+           (SELECT COUNT(*)::int FROM bot_schedules WHERE conversation_id = $1) AS schedules,
+           (SELECT COUNT(*)::int FROM group_collab_runs WHERE conversation_id = $1) AS collab`,
+        [groupId]
+      );
+      expect(cascadeCounts[0]).toEqual({
+        conversations: 0,
+        messages: 0,
+        members: 0,
+        pins: 0,
+        schedules: 0,
+        collab: 0,
+      });
 
       const ownerList6 = await bundle.app.inject({
         method: 'GET',

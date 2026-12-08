@@ -197,6 +197,10 @@ export function ConversationContextMenu({
     } else if (event.key === 'End') {
       event.preventDefault();
       items[items.length - 1]?.focus();
+    } else if (event.key === 'Tab') {
+      // 菜单不抢页面 Tab 焦点：让焦点回到页面并收起菜单
+      event.preventDefault();
+      onClose();
     }
   };
 

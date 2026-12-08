@@ -13,6 +13,8 @@ export interface ArchivedConversationsSheetProps {
   items: ConversationDto[];
   isOwner: boolean;
   busyId?: string | null;
+  /** 删除确认弹窗叠在抽屉上时，由最上层处理 Esc，避免一次关两层 */
+  closeOnEscape?: boolean;
   onClose: () => void;
   onRestore: (conversationId: string) => void;
   onPurge: (conversationId: string) => void;
@@ -46,18 +48,19 @@ export function ArchivedConversationsSheet({
   items,
   isOwner,
   busyId = null,
+  closeOnEscape = true,
   onClose,
   onRestore,
   onPurge,
 }: ArchivedConversationsSheetProps) {
   useEffect(() => {
-    if (!open) return;
+    if (!open || !closeOnEscape) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, closeOnEscape, onClose]);
 
   if (!open) return null;
 
@@ -101,6 +104,7 @@ export function ArchivedConversationsSheet({
           <button
             type="button"
             aria-label="关闭已归档"
+            autoFocus
             onClick={onClose}
             className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
             style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--text-2)' }}

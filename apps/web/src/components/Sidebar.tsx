@@ -346,6 +346,8 @@ export function Sidebar({
       <button
         type="button"
         aria-label={`${item.title} 更多操作`}
+        aria-haspopup="menu"
+        aria-expanded={contextMenu?.item.id === item.id}
         title="更多操作"
         onClick={(event) => {
           event.stopPropagation();

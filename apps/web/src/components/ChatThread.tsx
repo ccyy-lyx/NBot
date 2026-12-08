@@ -441,8 +441,8 @@ export function ChatThread({
                                   onClick={() => void archiveConversation()}
                                   className="flex-1 px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
                                   style={{
-                                    backgroundColor: 'var(--red-soft)',
-                                    color: 'var(--red)',
+                                    backgroundColor: 'var(--ink-btn)',
+                                    color: 'var(--ink-btn-text)',
                                   }}
                                 >
                                   确定归档

@@ -113,6 +113,7 @@ export function DeleteConversationDialog({
             type="checkbox"
             checked={confirmed}
             disabled={busy}
+            autoFocus
             onChange={(event) => setConfirmed(event.target.checked)}
             className="mt-0.5"
             style={{ accentColor: 'var(--red)' }}

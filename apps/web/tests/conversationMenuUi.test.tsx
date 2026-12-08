@@ -110,6 +110,8 @@ function renderSidebar(
     onLogout: vi.fn(),
     onCopyConversationId: vi.fn(),
     onRequestRename: vi.fn(),
+    onArchiveConversation: vi.fn(),
+    onRequestDelete: vi.fn(),
     ...overrides,
   };
   return { props, ...render(<Sidebar {...props} />) };
@@ -166,35 +168,59 @@ describe('会话右键菜单', () => {
     ).toBeInTheDocument();
   });
 
-  it('家人群聊不显示重命名，单聊仍可重命名', () => {
-    const { rerender } = renderSidebar({ user: family }, [groupItem, dmItem]);
+  it('家人群聊不显示重命名、归档、删除，单聊仍可管理', () => {
+    const { props, rerender } = renderSidebar({ user: family }, [
+      groupItem,
+      dmItem,
+    ]);
 
     fireEvent.contextMenu(screen.getByText('全家日常'));
     const groupMenu = screen.getByRole('menu', { name: /全家日常/ });
     expect(
       within(groupMenu).queryByRole('menuitem', { name: '重命名' })
     ).not.toBeInTheDocument();
+    expect(
+      within(groupMenu).queryByRole('menuitem', { name: /归档/ })
+    ).not.toBeInTheDocument();
+    expect(
+      within(groupMenu).queryByRole('menuitem', { name: /删除/ })
+    ).not.toBeInTheDocument();
 
     rerender(
       <Sidebar
+        {...props}
         user={family}
-        theme="light"
-        activeNav="chat"
-        activeItemId={null}
         items={[groupItem, dmItem]}
         availableBots={[]}
-        onToggleTheme={vi.fn()}
-        onSelectNav={vi.fn()}
-        onSelectItem={vi.fn()}
-        onLogout={vi.fn()}
-        onCopyConversationId={vi.fn()}
-        onRequestRename={vi.fn()}
       />
     );
 
     fireEvent.contextMenu(screen.getByText('和家庭医生的单聊'));
+    const dmMenu = screen.getByRole('menu', { name: /和家庭医生的单聊/ });
     expect(
-      screen.getByRole('menuitem', { name: '重命名' })
+      within(dmMenu).getByRole('menuitem', { name: '重命名' })
+    ).toBeInTheDocument();
+    expect(
+      within(dmMenu).getByRole('menuitem', { name: /归档/ })
+    ).toBeInTheDocument();
+    expect(
+      within(dmMenu).getByRole('menuitem', { name: /删除/ })
+    ).toBeInTheDocument();
+  });
+
+  it('主人群聊菜单可重命名、归档和删除', () => {
+    renderSidebar();
+
+    fireEvent.contextMenu(screen.getByText('全家日常'));
+    const menu = screen.getByRole('menu', { name: /全家日常/ });
+    expect(
+      within(menu).getByRole('menuitem', { name: '重命名' })
+    ).toBeInTheDocument();
+    expect(
+      within(menu).getByRole('menuitem', { name: /归档/ })
+    ).toBeInTheDocument();
+    expect(
+      within(menu).getByRole('menuitem', { name: /删除/ })
     ).toBeInTheDocument();
   });
 
@@ -230,9 +256,8 @@ describe('会话右键菜单', () => {
     expect(screen.getByLabelText('已置顶')).toBeInTheDocument();
 
     fireEvent.contextMenu(screen.getByText('和家庭医生的单聊'));
-    expect(
-      screen.getByRole('menuitem', { name: /取消置顶/ })
-    ).toBeInTheDocument();
+    await user.click(screen.getByRole('menuitem', { name: /取消置顶/ }));
+    expect(onPinConversation).toHaveBeenLastCalledWith(dmItem.id, false);
   });
 });
 

@@ -138,6 +138,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     ConversationDto[]
   >([]);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [archivedBusyId, setArchivedBusyId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ConversationDto | null>(null);
   const [deleteSaving, setDeleteSaving] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -405,7 +406,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }, [api]);
 
   const restoreArchivedConversation = useCallback(
-    async (id: string, fallbackPinnedAt: string | null = null) => {
+    async (
+      id: string,
+      fallbackPinnedAt: string | null = null,
+      openAfterRestore = true
+    ) => {
       try {
         const restored = await api.restoreConversation(id);
         const next: ConversationDto = {
@@ -425,9 +430,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
             next,
           ])
         );
-        setArchivedOpen(false);
-        setActiveConvId(id);
-        navigate(`/chat/${id}`);
+        if (openAfterRestore) {
+          setArchivedOpen(false);
+          setActiveConvId(id);
+          navigate(`/chat/${id}`);
+        }
         showToast(`已恢复「${restored.title}」`, '归档期间的消息和任务都还在');
       } catch (err) {
         showToast(
@@ -441,16 +448,25 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   const handleRestoreArchived = useCallback(
     (id: string) => {
+      if (archivedBusyId) return;
       const item = archivedConversations.find(
         (conversation) => conversation.id === id
       );
-      void restoreArchivedConversation(id, item?.pinnedAt ?? null);
+      setArchivedBusyId(id);
+      void restoreArchivedConversation(
+        id,
+        item?.pinnedAt ?? null
+      ).finally(() => setArchivedBusyId(null));
     },
-    [archivedConversations, restoreArchivedConversation]
+    [
+      archivedBusyId,
+      archivedConversations,
+      restoreArchivedConversation,
+    ]
   );
 
   const handleArchiveConversation = useCallback(
-    async (id: string) => {
+    async (id: string, options?: { silentError?: boolean }) => {
       const target = conversations.find((item) => item.id === id);
       if (!target) return;
       try {
@@ -462,7 +478,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
         ]);
         if (activeConvIdRef.current === id) {
           setActiveConvId(null);
-          if (window.location.pathname === `/chat/${id}`) navigate('/');
+          if (conversationIdFromPath(window.location.pathname) === id) {
+            navigate('/');
+          }
         }
         showToast(
           `已归档「${target.title}」`,
@@ -473,15 +491,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
             onClick: () =>
               void restoreArchivedConversation(
                 id,
-                target.pinnedAt ?? null
+                target.pinnedAt ?? null,
+                // 撤销只把会话放回列表，不把用户从当前会话拽走
+                false
               ),
           }
         );
       } catch (err) {
-        showToast(
-          '归档失败',
-          err instanceof ApiClientError ? err.userMessage : '请稍后重试'
-        );
+        // 聊天页自己有内联错误条，侧栏才用 toast，避免重复提示
+        if (!options?.silentError) {
+          showToast(
+            '归档失败',
+            err instanceof ApiClientError ? err.userMessage : '请稍后重试'
+          );
+        }
         throw err;
       }
     },
@@ -525,7 +548,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
       );
       if (activeConvIdRef.current === deleteTarget.id) {
         setActiveConvId(null);
-        if (window.location.pathname === `/chat/${deleteTarget.id}`) {
+        if (
+          conversationIdFromPath(window.location.pathname) === deleteTarget.id
+        ) {
           navigate('/');
         }
       }
@@ -550,7 +575,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }, [refreshArchived]);
 
   const handleRenameSave = useCallback(
-    async (title: string) => {      if (!renameTarget) return;
+    async (title: string) => {
+      if (!renameTarget) return;
       setRenameSaving(true);
       setRenameError(null);
       try {
@@ -920,6 +946,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
               )
             : [createdConv, ...prev]
         );
+        // 另一台设备恢复会话时，本机已归档抽屉也要同步移除，避免再次恢复 404
+        setArchivedConversations((prev) =>
+          prev.filter((c) => c.id !== createdConv.id)
+        );
       } else if (event.type === 'conversation.updated' && p.conversation) {
         const updatedConv = p.conversation as ConversationDto;
         setConversations((prev) =>
@@ -944,7 +974,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       } else if (event.type === 'conversation.archived' && convId) {
         setConversations((prev) => prev.filter((c) => c.id !== convId));
         setActiveConvId((cur) => (cur === convId ? null : cur));
-        if (window.location.pathname === `/chat/${convId}`) {
+        if (conversationIdFromPath(window.location.pathname) === convId) {
           navigate('/');
         }
         void refreshArchived();
@@ -954,7 +984,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           prev.filter((c) => c.id !== convId)
         );
         setActiveConvId((cur) => (cur === convId ? null : cur));
-        if (window.location.pathname === `/chat/${convId}`) {
+        if (conversationIdFromPath(window.location.pathname) === convId) {
           navigate('/');
         }
       } else if (event.type === 'provider.access_changed') {
@@ -1736,7 +1766,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onArchiveConversation={
                 isGroup && !isOwner
                   ? undefined
-                  : () => handleArchiveConversation(cid)
+                  : () =>
+                      handleArchiveConversation(cid, { silentError: true })
               }
               chatError={errorByConv[cid]}
               headerRightSlot={
@@ -1931,6 +1962,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         open={archivedOpen}
         items={archivedConversations}
         isOwner={isOwnerRole}
+        busyId={archivedBusyId}
+        closeOnEscape={!deleteTarget}
         onClose={() => setArchivedOpen(false)}
         onRestore={handleRestoreArchived}
         onPurge={handleRequestDelete}
