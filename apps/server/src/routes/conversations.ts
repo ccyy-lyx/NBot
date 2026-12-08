@@ -10,6 +10,8 @@ import {
   DEFAULT_GROUP_MAX_ROUNDS,
   ErrorCode,
   GroupModePatchReqSchema,
+  IMAGE_ONLY_PLACEHOLDER,
+  isGptImageModel,
   SendMessageReqSchema,
   UuidSchema,
   type ChatMessageDto,
@@ -21,11 +23,14 @@ import {
 import type { DbContext } from '../db/index.js';
 import { AppError, forbiddenError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
+import { assertImagesReadable } from '../services/imageGate.js';
 import {
   resolveModelTarget,
   streamLlmReply,
   type LlmMessage,
 } from '../services/llmClient.js';
+import { generateGptImage } from '../services/modelProbe.js';
+import { buildChatSearchSupplement } from '../services/webSearch.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import type { BotDbRow } from './bots.js';
 
@@ -698,7 +703,11 @@ export function registerConversationRoutes(
       const body = SendMessageReqSchema.parse(request.body);
 
       const trimmed = body.content.trim();
-      if (trimmed.length === 0) {
+      const images = (body.images ?? []).map((img) => ({
+        mime: img.mime,
+        dataBase64: img.dataBase64.replace(/\s+/g, ''),
+      }));
+      if (trimmed.length === 0 && images.length === 0) {
         throw new AppError({
           statusCode: 400,
           code: ErrorCode.EMPTY_CONTENT,
@@ -706,6 +715,7 @@ export function registerConversationRoutes(
           userMessage: '消息内容不能为空',
         });
       }
+      const storedContent = trimmed || IMAGE_ONLY_PLACEHOLDER;
 
       const conv = await assertConversationMember(dbContext, id, user.id);
       const members = await loadConversationMembers(dbContext, id);
@@ -761,6 +771,20 @@ export function registerConversationRoutes(
         }
       }
 
+      if (images.length > 0) {
+        await assertImagesReadable(dbContext, {
+          images,
+          masterKey,
+          kind: conv.kind,
+          dmBot: dmBotRow,
+          mentionBotIds: body.mentionBotIds,
+          triggerCollab: body.triggerCollab,
+          memberBotIds: members
+            .filter((m) => m.memberType === 'bot')
+            .map((m) => m.id),
+        });
+      }
+
       const existingMsg = await dbContext.query<
         ChatMessageRow & Record<string, unknown>
       >(
@@ -787,15 +811,16 @@ export function registerConversationRoutes(
         const rows = await dbContext.query<
           ChatMessageRow & Record<string, unknown>
         >(
-          `INSERT INTO chat_messages (conversation_id, sender_type, sender_user_id, content, mentions_json, client_msg_id)
-           VALUES ($1, 'user', $2, $3, $4::jsonb, $5)
+          `INSERT INTO chat_messages (conversation_id, sender_type, sender_user_id, content, mentions_json, client_msg_id, meta_json)
+           VALUES ($1, 'user', $2, $3, $4::jsonb, $5, $6::jsonb)
            RETURNING id, conversation_id, sender_type, sender_user_id, sender_bot_id, content, mentions_json, client_msg_id, meta_json, created_at`,
           [
             id,
             user.id,
-            trimmed,
+            storedContent,
             JSON.stringify(body.mentionBotIds),
             body.clientMsgId,
+            JSON.stringify(images.length > 0 ? { images } : {}),
           ]
         );
         insertedRow = { ...rows[0], sender_name: user.displayName };
@@ -868,9 +893,17 @@ export function registerConversationRoutes(
                 senderUserId: user.id,
                 targetBot,
               })) ?? '';
-            const systemPrompt = memoryBlock
+            let systemPrompt = memoryBlock
               ? `${targetBot.system_prompt}\n\n${memoryBlock}`
               : targetBot.system_prompt;
+            if (!isGptImageModel(target.modelName)) {
+              const searchBlock = await buildChatSearchSupplement(
+                dbContext,
+                masterKey,
+                trimmed
+              );
+              if (searchBlock) systemPrompt = `${systemPrompt}\n\n${searchBlock}`;
+            }
 
             const historyRows = await dbContext.query<{
               sender_type: 'user' | 'bot' | 'system';
@@ -894,6 +927,74 @@ export function registerConversationRoutes(
                 content: h.content,
               })),
             ];
+            if (images.length > 0) {
+              for (let i = messages.length - 1; i >= 0; i -= 1) {
+                const item = messages[i];
+                if (item?.role === 'user') {
+                  messages[i] = { ...item, images };
+                  break;
+                }
+              }
+            }
+
+            if (isGptImageModel(target.modelName)) {
+              const prompt = trimmed;
+              if (!prompt) {
+                throw new AppError({
+                  statusCode: 400,
+                  code: ErrorCode.VALIDATION_ERROR,
+                  message: 'Image generation needs a text prompt',
+                  userMessage: '生图需要一段文字描述，请写清想画的内容。',
+                });
+              }
+              const generated = await generateGptImage({
+                baseUrl: target.baseUrl,
+                apiKey: target.apiKey,
+                model: target.modelName,
+                prompt,
+                signal,
+              });
+              if (signal.aborted || !isCurrent()) return;
+              const finalContent = '已按你的描述生成图片';
+              const saved = await dbContext.query<
+                ChatMessageRow & Record<string, unknown>
+              >(
+                `INSERT INTO chat_messages (conversation_id, sender_type, sender_bot_id, content, meta_json)
+                 VALUES ($1, 'bot', $2, $3, $4::jsonb)
+                 RETURNING id, conversation_id, sender_type, sender_user_id, sender_bot_id, content, mentions_json, client_msg_id, meta_json, created_at`,
+                [
+                  id,
+                  targetBot.id,
+                  finalContent,
+                  JSON.stringify({ imageGen: true, images: [generated] }),
+                ]
+              );
+              const botMessage = toChatMessageDto({
+                ...saved[0],
+                sender_name: targetBot.name,
+              });
+              await dbContext.query(
+                `UPDATE conversations SET updated_at = NOW() WHERE id = $1`,
+                [id]
+              );
+              if (isCurrent()) {
+                clientHub.sendToUsers(memberUserIds, 'chat.done', {
+                  conversationId: id,
+                  streamId: sid,
+                  message: botMessage,
+                  aborted: false,
+                });
+              }
+              hooks.afterTurnCompleted?.({
+                conversation: conv,
+                senderUserId: user.id,
+                botId: targetBot.id,
+                userMessageId: userMessage.id,
+                userContent: storedContent,
+                assistantContent: finalContent,
+              });
+              return;
+            }
 
             let streamed = '';
             const res = await streamLlmReply({
@@ -953,7 +1054,7 @@ export function registerConversationRoutes(
                   senderUserId: user.id,
                   botId: targetBot.id,
                   userMessageId: userMessage.id,
-                  userContent: trimmed,
+                  userContent: storedContent,
                   assistantContent: finalContent,
                 });
               }

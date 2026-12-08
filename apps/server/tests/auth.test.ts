@@ -143,6 +143,8 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
           payload: {
             inviteCode,
             displayName: '伴侣',
+            username: 'partner_a',
+            password: 'FamilyPass#1',
             deviceType: 'android',
           },
         }),
@@ -152,6 +154,8 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
           payload: {
             inviteCode,
             displayName: '并发重复者',
+            username: 'partner_b',
+            password: 'FamilyPass#2',
             deviceType: 'web',
           },
         }),
@@ -161,6 +165,51 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
       const partnerAuth = (joinA.statusCode === 201 ? joinA : joinB).json().data;
       const partnerToken: string = partnerAuth.accessToken;
       const partnerId: string = partnerAuth.user.id;
+      const partnerPassword =
+        partnerAuth.user.username === 'partner_a' ? 'FamilyPass#1' : 'FamilyPass#2';
+
+      // 注册时设置的账号口令可以在退出后再次登录，响应里不能带出口令
+      const partnerLogin = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: {
+          username: partnerAuth.user.username,
+          password: partnerPassword,
+        },
+      });
+      expect(partnerLogin.statusCode).toBe(200);
+      expect(partnerLogin.json().data.user.id).toBe(partnerId);
+      expect(JSON.stringify(partnerLogin.json())).not.toContain(partnerPassword);
+
+      const dupInv = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/family/invites',
+        headers: { authorization: `Bearer ${ownerToken}` },
+        payload: { expiresHours: 24, maxUses: 1 },
+      });
+      const dupCode: string = dupInv.json().data.code;
+      const dupJoin = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/join-invite',
+        payload: {
+          inviteCode: dupCode,
+          displayName: '重名',
+          username: partnerAuth.user.username,
+          password: 'FamilyPass#9',
+          deviceType: 'web',
+        },
+      });
+      expect(dupJoin.statusCode).toBe(409);
+      expect(dupJoin.json().error.userMessage).toContain('已被占用');
+      const invitesAfterDup = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/family/invites',
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      const dupRow = invitesAfterDup.json().data.items.find(
+        (item: { code: string }) => item.code === dupCode
+      );
+      expect(dupRow.usedCount).toBe(0);
 
       // 自动创建 member_profiles 空档案
       const profileRows = await bundle.dbContext.query<{ nickname: string }>(
@@ -257,7 +306,13 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
       const joinRevoked = await bundle.app.inject({
         method: 'POST',
         url: '/api/v1/auth/join-invite',
-        payload: { inviteCode: revInv.code, displayName: '作废测试', deviceType: 'web' },
+        payload: {
+          inviteCode: revInv.code,
+          displayName: '作废测试',
+          username: 'revoked_user',
+          password: 'Family#2026',
+          deviceType: 'web',
+        },
       });
       expect(joinRevoked.statusCode).toBe(400);
       expect(joinRevoked.json().error.code).toBe(ErrorCode.INVITE_INVALID);
@@ -271,7 +326,13 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
       const joinExpired = await bundle.app.inject({
         method: 'POST',
         url: '/api/v1/auth/join-invite',
-        payload: { inviteCode: 'EXPIRED1', displayName: '过期测试', deviceType: 'web' },
+        payload: {
+          inviteCode: 'EXPIRED1',
+          displayName: '过期测试',
+          username: 'expired_user',
+          password: 'Family#2026',
+          deviceType: 'web',
+        },
       });
       expect(joinExpired.statusCode).toBe(400);
       expect(joinExpired.json().error.code).toBe(ErrorCode.INVITE_INVALID);
@@ -289,6 +350,8 @@ describe('S1 账号鉴权、邀请码加入、成员秒级移除与 WebSocket �
         payload: {
           inviteCode: inv2Res.json().data.code,
           displayName: '妈妈',
+          username: 'mom_user',
+          password: 'Family#2026',
           deviceType: 'android',
         },
       });

@@ -2,7 +2,6 @@
  * 认证与账号接入路由（apps/server）
  * 职责：提供系统初始化状态查询、首启创建主人、口令登录、家庭邀请码加入、当前用户信息与刷新令牌续期。
  */
-import { randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   createSuccess,
@@ -132,7 +131,7 @@ export function registerAuthRoutes(
         statusCode: 401,
         code: ErrorCode.UNAUTHORIZED,
         message: 'Invalid username or password',
-        userMessage: '用户名或口令不正确',
+        userMessage: '用户名或密码不正确',
       });
     }
 
@@ -146,7 +145,7 @@ export function registerAuthRoutes(
         statusCode: 401,
         code: ErrorCode.UNAUTHORIZED,
         message: 'Invalid username or password',
-        userMessage: '用户名或口令不正确',
+        userMessage: '用户名或密码不正确',
       });
     }
 
@@ -170,13 +169,16 @@ export function registerAuthRoutes(
     return createSuccess(resp);
   });
 
-  // 家人凭一次性或有效期内邀请码低门槛加入（行级锁防并发超额复用）
+  // 家人凭邀请码注册自己的账号和口令（行级锁防并发超额复用）。注册成功后退出可走 /login。
   app.post('/api/v1/auth/join-invite', async (request, reply) => {
     const body = JoinInviteReqSchema.parse(request.body);
     const normalizedCode = body.inviteCode.toUpperCase();
+    const passwordHash = await hashPassword(body.password);
     const refresh = generateRefreshToken();
 
-    const result = await dbContext.withTransaction<AuthResp>(async (tx) => {
+    let result: AuthResp;
+    try {
+      result = await dbContext.withTransaction<AuthResp>(async (tx) => {
       const inviteRows = await tx.query<InviteRow & Record<string, unknown>>(
         `SELECT id, code, max_uses, used_count, expires_at, revoked_at
          FROM family_invites WHERE code = $1 FOR UPDATE`,
@@ -206,16 +208,28 @@ export function registerAuthRoutes(
         [invite.id]
       );
 
-      // 为家人生成唯一内部用户名并创建默认空档案
-      const uniqueUsername = `family_${randomBytes(6).toString('hex')}`;
+      const taken = await tx.query<{ id: string }>(
+        `SELECT id FROM users WHERE username = $1`,
+        [body.username]
+      );
+      if (taken.length > 0) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.CONFLICT,
+          message: `Username ${body.username} already taken`,
+          userMessage: '这个登录账号已被占用，请换一个',
+        });
+      }
+
+      // 家人自选登录账号，口令只存哈希；创建默认空档案
       const avatarPalette = ['purple', 'teal', 'amber', 'blue', 'mint'] as const;
       const avatarColor = avatarPalette[invite.used_count % avatarPalette.length];
 
       const userRows = await tx.query<UserRow & Record<string, unknown>>(
         `INSERT INTO users (username, display_name, password_hash, role, status, token_version, avatar_color)
-         VALUES ($1, $2, NULL, 'family', 'active', 1, $3)
+         VALUES ($1, $2, $3, 'family', 'active', 1, $4)
          RETURNING id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at`,
-        [uniqueUsername, body.displayName, avatarColor]
+        [body.username, body.displayName, passwordHash, avatarColor]
       );
       const familyUser = userRows[0];
 
@@ -245,6 +259,19 @@ export function registerAuthRoutes(
         user: toUserSummary(familyUser),
       };
     });
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      const pgCode = (err as { code?: string })?.code;
+      if (pgCode === '23505') {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.CONFLICT,
+          message: 'Username already taken',
+          userMessage: '这个登录账号已被占用，请换一个',
+        });
+      }
+      throw err;
+    }
 
     return reply.status(201).send(createSuccess(result));
   });

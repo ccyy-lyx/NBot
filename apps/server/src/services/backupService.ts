@@ -154,7 +154,7 @@ function maskEndpointUrl(endpoint: string): string {
 }
 
 /** 校验单个 5 段 Cron 字段是否命中当前数值 */
-function matchesCronField(field: string, value: number): boolean {
+export function matchesCronField(field: string, value: number): boolean {
   for (const rawPart of field.split(',')) {
     const [rangePart, stepStr] = rawPart.split('/');
     const step = stepStr ? Number.parseInt(stepStr, 10) : 1;

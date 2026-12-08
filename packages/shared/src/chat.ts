@@ -4,6 +4,11 @@
  */
 import { z } from 'zod';
 import { AvatarColorSchema, UuidSchema } from './common.js';
+import {
+  ChatImageAttachmentSchema,
+  ModelCapsSchema,
+  type ModelCaps,
+} from './modelCapability.js';
 
 /** 模型服务商类型枚举 */
 export const ProviderKindSchema = z.enum([
@@ -43,6 +48,7 @@ export const ProviderCreateReqSchema = z.object({
     ),
   apiKey: z.string().trim().min(1, '请填写 API Key').max(512),
   models: z.array(z.string().trim().min(1).max(128)).default([]),
+  modelCaps: ModelCapsSchema.optional(),
   enabled: z.boolean().default(true),
 });
 export type ProviderCreateReq = z.infer<typeof ProviderCreateReqSchema>;
@@ -62,9 +68,51 @@ export const ProviderUpdateReqSchema = z.object({
     .optional(),
   apiKey: z.string().trim().max(512).optional(),
   models: z.array(z.string().trim().min(1).max(128)).optional(),
+  modelCaps: ModelCapsSchema.optional(),
   enabled: z.boolean().optional(),
 });
 export type ProviderUpdateReq = z.infer<typeof ProviderUpdateReqSchema>;
+
+/**
+ * 拉取上游模型名（不落库）。
+ * apiKey 留空时必须带已保存服务商的 providerId，由服务端解密库内密钥再请求。
+ */
+export const ProviderDiscoverModelsReqSchema = z
+  .object({
+    kind: ProviderKindSchema,
+    baseUrl: z
+      .string()
+      .trim()
+      .url('请输入合法的 HTTP/HTTPS 接口地址')
+      .refine(
+        (u) => u.startsWith('http://') || u.startsWith('https://'),
+        '接口地址必须以 http:// 或 https:// 开头'
+      ),
+    apiKey: z.string().trim().max(512).optional(),
+    providerId: UuidSchema.optional(),
+  })
+  .refine(
+    (body) =>
+      Boolean(body.apiKey && body.apiKey.length > 0) || Boolean(body.providerId),
+    { message: '请先填写 API Key，或编辑已保存的服务商后再获取' }
+  );
+export type ProviderDiscoverModelsReq = z.infer<
+  typeof ProviderDiscoverModelsReqSchema
+>;
+
+/** 上游模型名拉取结果（尚未写入服务商配置） */
+export interface ProviderDiscoverModelsResp {
+  models: string[];
+  truncated: boolean;
+}
+
+/** 点某个模型名，测试它能不能看图。gpt-image 不会真的发测试图，只标成生图模型。 */
+export const ProviderProbeModelReqSchema = ProviderDiscoverModelsReqSchema.and(
+  z.object({
+    model: z.string().trim().min(1, '请填写模型名').max(128),
+  })
+);
+export type ProviderProbeModelReq = z.infer<typeof ProviderProbeModelReqSchema>;
 
 /** 分层模型路由保存入参 */
 export const ModelRouteUpsertReqSchema = z.object({
@@ -106,6 +154,7 @@ export const SendMessageReqSchema = z.object({
   clientMsgId: z.string().trim().min(1, '缺少幂等消息标识').max(64),
   mentionBotIds: z.array(UuidSchema).default([]),
   triggerCollab: z.boolean().default(false),
+  images: z.array(ChatImageAttachmentSchema).max(3, '一次最多发送 3 张图片').optional(),
 });
 export type SendMessageReq = z.infer<typeof SendMessageReqSchema>;
 
@@ -117,6 +166,7 @@ export interface ProviderSummary {
   baseUrl: string;
   apiKeyMask: string;
   models: string[];
+  modelCaps: ModelCaps;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;

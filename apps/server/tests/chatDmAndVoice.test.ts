@@ -161,6 +161,8 @@ describe('S3 模型源脱敏加密、助手可见性隔离、单聊流式/停止
         payload: {
           inviteCode: invRes.json().data.code,
           displayName: '伴侣',
+          username: 'partner',
+          password: 'Family#2026',
           deviceType: 'android',
         },
       });

@@ -2,8 +2,9 @@
  * 悬浮胶囊消息输入与按住说话条（apps/web）
  * 职责：实现语音识别文字「先填入输入框核对、绝不直发」、故障保留原草稿、同步防同帧双击重复提交与修改草稿重置幂等键。
  */
-import { ArrowUp, Mic, Square } from 'lucide-react';
+import { ArrowUp, ImagePlus, Mic, Square, X } from 'lucide-react';
 import { useCallback, useRef, useState, type ReactNode } from 'react';
+import type { ChatImageAttachment } from '@nbot/shared';
 import {
   useVoiceRecorder,
   type CustomVoiceCapture,
@@ -21,7 +22,13 @@ export interface ComposerBarProps {
   api: NBotApiClient;
   draft: string;
   onDraftChange: (next: string) => void;
-  onSend: (content: string, clientMsgId: string) => Promise<void>;
+  onSend: (
+    content: string,
+    clientMsgId: string,
+    images?: ChatImageAttachment[]
+  ) => Promise<void>;
+  /** 聊天可以附图。代码模式不打开，避免把图片送进代码会话 */
+  allowImages?: boolean;
   disabled?: boolean;
   disabledHint?: string;
   placeholder?: string;
@@ -41,8 +48,12 @@ export function ComposerBar({
   placeholder = '输入消息，或按住说话转文字后确认发送...',
   leftSlot,
   customVoiceCapture,
+  allowImages = false,
 }: ComposerBarProps) {
   const [submitting, setSubmitting] = useState(false);
+  const [images, setImages] = useState<ChatImageAttachment[]>([]);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const submittingRef = useRef(false);
   const pendingMsgIdRef = useRef<string | null>(null);
   const draftRef = useRef(draft);
@@ -73,21 +84,43 @@ export function ComposerBar({
     customCapture: customVoiceCapture,
   });
 
+  const handlePickImage = async (file: File | undefined) => {
+    if (!file) return;
+    setImageError(null);
+    if (images.length >= 3) {
+      setImageError('一次最多 3 张图片');
+      return;
+    }
+    try {
+      const next = await fileToChatImage(file);
+      setImages((prev) => (prev.length >= 3 ? prev : [...prev, next]));
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : '这张图片无法添加');
+    }
+  };
+
   const handleSubmit = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || submittingRef.current || disabled) return;
+    if ((!trimmed && images.length === 0) || submittingRef.current || disabled) return;
 
     // 同步互斥锁 + 稳定 clientMsgId 防止同帧双击产生重复消息
     submittingRef.current = true;
     const clientMsgId = pendingMsgIdRef.current ?? makeClientMsgId();
     pendingMsgIdRef.current = clientMsgId;
     setSubmitting(true);
+    const sendingImages = images;
     try {
-      await onSend(trimmed, clientMsgId);
+      await onSend(
+        trimmed,
+        clientMsgId,
+        sendingImages.length > 0 ? sendingImages : undefined
+      );
       pendingMsgIdRef.current = null;
       onDraftChange('');
+      setImages([]);
+      setImageError(null);
     } catch {
-      // 保留输入框草稿供用户重试，错误展示交由上层 ChatThread 处理，避免未捕获 Promise 拒绝
+      // 保留输入框草稿和图片供用户重试，错误展示交由上层 ChatThread 处理
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
@@ -107,6 +140,46 @@ export function ComposerBar({
           }}
         >
           {disabledHint}
+        </div>
+      )}
+
+      {imageError && (
+        <div
+          role="alert"
+          className="text-xs px-3.5 py-2 rounded-2xl border self-center max-w-lg"
+          style={{
+            backgroundColor: 'var(--red-soft)',
+            color: 'var(--red)',
+            borderColor: 'var(--red-border)',
+          }}
+        >
+          {imageError}
+        </div>
+      )}
+
+      {images.length > 0 && (
+        <div className="w-full max-w-3xl mx-auto flex flex-wrap gap-2">
+          {images.map((img, index) => (
+            <div key={`${img.mime}-${index}`} className="relative">
+              <img
+                alt="待发送图片"
+                src={`data:${img.mime};base64,${img.dataBase64}`}
+                className="h-16 w-16 rounded-xl object-cover border"
+                style={{ borderColor: 'var(--border)' }}
+              />
+              <button
+                type="button"
+                aria-label="移除图片"
+                onClick={() =>
+                  setImages((prev) => prev.filter((_, i) => i !== index))
+                }
+                className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full flex items-center justify-center cursor-pointer"
+                style={{ backgroundColor: 'var(--ink-btn)', color: 'var(--ink-btn-text)' }}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
         </div>
       )}
 
@@ -133,6 +206,35 @@ export function ComposerBar({
         }}
       >
         {leftSlot && <div className="shrink-0 pb-0.5">{leftSlot}</div>}
+
+        {allowImages && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                void handlePickImage(file);
+              }}
+            />
+            <button
+              type="button"
+              aria-label="添加图片"
+              disabled={disabled || images.length >= 3}
+              onClick={() => fileInputRef.current?.click()}
+              className="w-9 h-9 rounded-full border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+              style={{
+                backgroundColor: 'var(--subtle-bg)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <ImagePlus size={16} />
+            </button>
+          </>
+        )}
 
         <textarea
           rows={1}
@@ -201,7 +303,9 @@ export function ComposerBar({
         {/* 炭黑主发送按钮 */}
         <button
           type="button"
-          disabled={disabled || submitting || draft.trim().length === 0}
+          disabled={
+            disabled || submitting || (draft.trim().length === 0 && images.length === 0)
+          }
           onClick={() => void handleSubmit()}
           aria-label="发送消息"
           className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
@@ -215,4 +319,65 @@ export function ComposerBar({
       </div>
     </div>
   );
+}
+
+const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function dataUrlToBase64(dataUrl: string): string {
+  const comma = dataUrl.indexOf(',');
+  return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+}
+
+/** 手机原图往往太大，压到最长边 1280 的 JPEG 再发送 */
+async function fileToChatImage(file: File): Promise<ChatImageAttachment> {
+  if (!IMAGE_MIMES.includes(file.type as (typeof IMAGE_MIMES)[number])) {
+    throw new Error('只支持 PNG、JPEG、WEBP 或 GIF');
+  }
+  if (file.type === 'image/gif') {
+    if (file.size > 700_000) {
+      throw new Error('动图请换一张小于 700KB 的');
+    }
+    return { mime: 'image/gif', dataBase64: dataUrlToBase64(await readAsDataUrl(file)) };
+  }
+  if (file.size <= 500_000) {
+    const mime = file.type as ChatImageAttachment['mime'];
+    return { mime, dataBase64: dataUrlToBase64(await readAsDataUrl(file)) };
+  }
+  const dataUrl = await readAsDataUrl(file);
+  const compressed = await compressDataUrl(dataUrl);
+  if (compressed.length > 900_000) {
+    throw new Error('图片压缩后仍然太大，请换一张小一些的');
+  }
+  return { mime: 'image/jpeg', dataBase64: compressed };
+}
+
+function compressDataUrl(dataUrl: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxEdge = 1280;
+      const scale = Math.min(1, maxEdge / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('无法压缩这张图片'));
+        return;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(dataUrlToBase64(canvas.toDataURL('image/jpeg', 0.82)));
+    };
+    img.onerror = () => reject(new Error('这张图片无法读取'));
+    img.src = dataUrl;
+  });
 }

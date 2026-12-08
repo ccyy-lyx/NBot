@@ -22,6 +22,7 @@ export const providerConfigs = pgTable('provider_configs', {
   apiKeyEnc: text('api_key_enc').notNull(),
   apiKeyMask: varchar('api_key_mask', { length: 32 }).notNull(),
   modelsJson: jsonb('models_json').notNull().default([]),
+  modelCapsJson: jsonb('model_caps_json').notNull().default({}),
   enabled: boolean('enabled').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

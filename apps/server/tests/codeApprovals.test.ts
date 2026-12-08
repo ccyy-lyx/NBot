@@ -118,6 +118,8 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
         payload: {
           inviteCode: invRes.json().data.code,
           displayName: '伴侣',
+          username: 'partner',
+          password: 'Family#2026',
           deviceType: 'android',
         },
       });

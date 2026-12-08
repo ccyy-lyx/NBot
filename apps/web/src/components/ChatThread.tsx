@@ -7,13 +7,16 @@ import { RefreshCw, Square } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type {
   AvatarColor,
+  ChatImageAttachment,
   ChatMessageDto,
   ConversationDto,
   UserRole,
 } from '@nbot/shared';
+import { IMAGE_ONLY_PLACEHOLDER, readMessageImages } from '@nbot/shared';
 import type { CustomVoiceCapture } from '../hooks/useVoiceRecorder';
 import type { NBotApiClient } from '../lib/api';
 import { BotAvatar } from './BotAvatar';
+import { BotSchedulePanel } from './BotSchedulePanel';
 import { ComposerBar } from './ComposerBar';
 import { GroupAvatar } from './GroupAvatar';
 import { renderContentWithMentions } from './MentionPicker';
@@ -35,7 +38,11 @@ export interface ChatThreadProps {
   streamingBotColor?: AvatarColor;
   draft: string;
   onDraftChange: (next: string) => void;
-  onSend: (content: string, clientMsgId: string) => Promise<void>;
+  onSend: (
+    content: string,
+    clientMsgId: string,
+    images?: ChatImageAttachment[]
+  ) => Promise<void>;
   onStop: () => Promise<void>;
   chatError?: ChatDisplayError | null;
   onRetry?: () => void;
@@ -49,6 +56,23 @@ export interface ChatThreadProps {
   renderMessageFooter?: (msg: ChatMessageDto) => ReactNode;
   /** 可选自定义语音捕获器 */
   customVoiceCapture?: CustomVoiceCapture;
+}
+
+function MessageImages({ meta }: { meta: ChatMessageDto['meta'] }) {
+  const images = readMessageImages(meta);
+  if (images.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-1.5 mb-1.5">
+      {images.map((img, index) => (
+        <img
+          key={`${img.mime}-${index}`}
+          alt="聊天图片"
+          src={`data:${img.mime};base64,${img.dataBase64}`}
+          className="max-w-full max-h-64 rounded-2xl object-contain"
+        />
+      ))}
+    </div>
+  );
 }
 
 export function ChatThread({
@@ -73,14 +97,39 @@ export function ChatThread({
   customVoiceCapture,
 }: ChatThreadProps) {
   const [showTechDetail, setShowTechDetail] = useState(false);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
   const groupBots = conversation.members.filter((m) => m.memberType === 'bot');
   const primaryBot = groupBots[0];
   const isOwner = userRole === 'owner';
 
   return (
-    <div className="flex-1 flex flex-col min-h-0">
-      {/* 顶部居中悬浮胶囊 */}
+    <div className="flex-1 flex flex-col min-h-0 relative">
+      {/* 顶部居中悬浮胶囊。主人点助手名字可配置定时推送。 */}
       <header className="px-4 py-3 flex items-center justify-center gap-2 relative">
+        {isOwner && groupBots.length > 0 ? (
+        <button
+          type="button"
+          aria-label={`配置 ${conversation.title}`}
+          onClick={() => setScheduleOpen(true)}
+          className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full border text-xs font-bold cursor-pointer"
+          style={{
+            backgroundColor: 'var(--card-bg)',
+            borderColor: 'var(--border)',
+            boxShadow: 'var(--shadow-pill)',
+          }}
+        >
+          {conversation.kind === 'group' ? (
+            <GroupAvatar bots={groupBots} size={22} />
+          ) : (
+            <BotAvatar
+              color={(primaryBot?.avatarColor as AvatarColor) ?? 'teal'}
+              size={22}
+              label={conversation.title}
+            />
+          )}
+          <span>{conversation.title}</span>
+        </button>
+        ) : (
         <div
           className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full border text-xs font-bold"
           style={{
@@ -100,8 +149,18 @@ export function ChatThread({
           )}
           <span>{conversation.title}</span>
         </div>
+        )}
         {headerRightSlot}
       </header>
+      {scheduleOpen && groupBots.length > 0 && (
+        <BotSchedulePanel
+          api={api}
+          bots={groupBots.map((bot) => ({ id: bot.id, name: bot.name }))}
+          initialBotId={groupBots[0]?.id ?? ''}
+          currentConversationId={conversation.id}
+          onClose={() => setScheduleOpen(false)}
+        />
+      )}
 
       {/* 消息滚动流 */}
       <div className="flex-1 overflow-y-auto px-5 py-3 flex flex-col gap-3.5">
@@ -168,9 +227,11 @@ export function ChatThread({
                         color: 'var(--user-bubble-text)',
                       }}
                     >
-                      {conversation.kind === 'group'
-                        ? renderContentWithMentions(msg.content, groupBots)
-                        : msg.content}
+                      <MessageImages meta={msg.meta} />
+                      {msg.content !== IMAGE_ONLY_PLACEHOLDER &&
+                        (conversation.kind === 'group'
+                          ? renderContentWithMentions(msg.content, groupBots)
+                          : msg.content)}
                     </div>
                   </div>
                 ) : (
@@ -196,7 +257,8 @@ export function ChatThread({
                           color: 'var(--bot-bubble-text)',
                         }}
                       >
-                        {msg.content}
+                        <MessageImages meta={msg.meta} />
+                        {msg.content !== IMAGE_ONLY_PLACEHOLDER && msg.content}
                       </div>
                     </div>
                   </div>
@@ -313,6 +375,7 @@ export function ChatThread({
         draft={draft}
         onDraftChange={onDraftChange}
         onSend={onSend}
+        allowImages
         leftSlot={composerLeftSlot}
         customVoiceCapture={customVoiceCapture}
       />

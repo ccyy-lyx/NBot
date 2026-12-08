@@ -3,7 +3,12 @@
  * 职责：解密数据库中的服务商 API Key，支持 OpenAI 兼容与 Anthropic 兼容协议的流式与非流式推理，
  * 内置 30 秒真实首包数据超时、流 Reader 安全释放、EOF 尾行刷新与 AbortSignal 中断，所有上游异常均脱敏并附带家人端中文兜底。
  */
-import { ErrorCode, redactSensitiveText, type ProviderKind } from '@nbot/shared';
+import {
+  ErrorCode,
+  redactSensitiveText,
+  type ChatImageAttachment,
+  type ProviderKind,
+} from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { decryptSecret } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
@@ -14,6 +19,44 @@ const FIRST_BYTE_TIMEOUT_MS = 30000;
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  /** 仅用户消息携带。没有图片时仍按纯文本发送，保持原有对话协议不变 */
+  images?: ChatImageAttachment[];
+}
+
+function toWireMessage(
+  message: LlmMessage,
+  anthropic: boolean
+): { role: string; content: unknown } {
+  if (!message.images?.length || message.role !== 'user') {
+    return { role: message.role, content: message.content };
+  }
+  const text = message.content.trim() || '请看这张图片';
+  if (anthropic) {
+    return {
+      role: message.role,
+      content: [
+        ...message.images.map((img) => ({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: img.mime,
+            data: img.dataBase64,
+          },
+        })),
+        { type: 'text', text },
+      ],
+    };
+  }
+  return {
+    role: message.role,
+    content: [
+      { type: 'text', text },
+      ...message.images.map((img) => ({
+        type: 'image_url',
+        image_url: { url: `data:${img.mime};base64,${img.dataBase64}` },
+      })),
+    ],
+  };
 }
 
 export interface ResolvedModelTarget {
@@ -181,7 +224,7 @@ export async function streamLlmReply(
         .join('\n\n');
       const dialog = messages
         .filter((m) => m.role !== 'system')
-        .map((m) => ({ role: m.role, content: m.content }));
+        .map((m) => toWireMessage(m, true));
       reqBody = {
         model: target.modelName,
         max_tokens: 2048,
@@ -193,7 +236,7 @@ export async function streamLlmReply(
       headers.Authorization = `Bearer ${target.apiKey}`;
       reqBody = {
         model: target.modelName,
-        messages,
+        messages: messages.map((m) => toWireMessage(m, false)),
         stream: true,
       };
     }

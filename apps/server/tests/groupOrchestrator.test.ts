@@ -192,6 +192,8 @@ describe('S7 多助手可控群聊：建群隔离、模式 A/B/C 串行编排、
         payload: {
           inviteCode: invRes.json().data.code,
           displayName: '伴侣',
+          username: 'partner',
+          password: 'Family#2026',
           deviceType: 'android',
         },
       });
@@ -637,6 +639,8 @@ describe('S7 多助手可控群聊：建群隔离、模式 A/B/C 串行编排、
         payload: {
           inviteCode: invRes.json().data.code,
           displayName: '伴侣',
+          username: 'partner_web',
+          password: 'Family#2026',
           deviceType: 'web',
         },
       });

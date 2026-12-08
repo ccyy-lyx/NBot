@@ -25,8 +25,10 @@
 
 | 能力域 | 核心设计 | 关键安全与体验底线 |
 | --- | --- | --- |
-| **双视角家庭隔离** | 主人拥有完整后台与 Code 工作台；家人扫码/输邀请码 10 秒加入，只见极简聊天界面 | 家人越权访问受限路由/接口硬拦截 `403`；移除成员支持「保留归档 / 彻底清空」并秒级踢断所有在线 WS |
-| **多模型与免费语音** | 自由对接多套 OpenAI 兼容模型源，按聊天 / 记忆提炼 / 语音识别分层路由 | 全部 API Key 采用 `AES-256-GCM` 加密落库永不回显；按住说话先转文字填入输入框确认再发，故障保留草稿仅显人话 |
+| **双视角家庭隔离** | 主人拥有完整后台与 Code 工作台；家人用邀请码注册自己的登录账号和密码，之后退出可直接用账号登录 | 家人越权访问受限路由/接口硬拦截 `403`；移除成员支持「保留归档 / 彻底清空」并秒级踢断所有在线 WS |
+| **多模型与免费语音** | 自由对接多套 OpenAI 兼容、Anthropic 兼容与硅基流动语音源；模型列表可自动拉取，也可手填 | 全部 API Key 采用 `AES-256-GCM` 加密落库永不回显；可点模型名测试能否识图；不能看图的模型收到图片会拦住并提醒；`gpt-image` 可绑到助手专门生图；按住说话先转文字确认再发 |
+| **聚合联网搜索** | 没有自带联网的模型，提问时先聚合搜索再回答。DuckDuckGo、搜狗默认可用 | Tavily、Brave、谷歌可编程搜索和中转站 Grok 按需配置；每个来源可存多个 Key 并轮流使用，界面只显示掩码 |
+| **助手定时推送** | 在聊天里点顶部助手名字，给该助手加定时任务，按北京时间生成内容 | 可发到和该助手的单聊，或有这个助手的群聊；同一分钟不重复发；仅主人可配置 |
 | **三层长期记忆** | `个人私密` + `家庭共享` + `助手专属` 三层记忆，对话后后台静默提炼并在消息下弹轻提示 | 服务端对话上下文物理隔离：**家庭群 0 读取任何成员私密记忆**，单聊 0 串读他人私密，轻提示可原地改删 |
 | **多助手可控群聊** | 支持 **模式 A（仅 `@` 回复） / 模式 B（主控统筹） / 模式 C（圆桌讨论）** 串行协作 | 单人专属群直触、多人家庭群日常闲聊不烧钱；无新观点静默跳过、满轮硬刹车、点停止或发新消息瞬间清空队列 |
 | **Code 远程工作台** | 主力电脑通过反向长连主动连云端（零公网端口 / 零内网穿透），手机随时远程派活 | 同目录多会话并发提醒；统一适配 **Codex / Claude Code / Cursor / WorkBuddy / agy / dsh** 6 大外部代码助手 |
@@ -63,13 +65,13 @@ flowchart TB
 
   subgraph Cloud["云端中枢（VPS / Oracle Cloud ARM64 & AMD64）"]
     Caddy["Caddy 2<br/>自动 HTTPS / WSS 反向代理"]
-    Hub["NBot Hub（apps/server）<br/>Fastify 5 · WS 房间隔离 · 三层记忆 · 群聊编排 · 审批路由"]
+    Hub["NBot Hub（apps/server）<br/>Fastify 5 · WS 房间隔离 · 三层记忆 · 群聊编排 · 聚合搜索 · 定时推送 · 审批路由"]
     PG[("PostgreSQL 16<br/>业务数据 + 加密凭据")]
     Backup["加密备份引擎<br/>AES-256-GCM + SHA-256"]
   end
 
   subgraph External["外部云服务（按需配置）"]
-    LLM["多套 OpenAI 兼容大模型<br/>+ 硅基流动免费 ASR"]
+    LLM["多套大模型与搜索<br/>OpenAI / Anthropic 兼容 · 硅基流动 ASR<br/>DuckDuckGo / 搜狗 / Tavily / Brave / Grok"]
     Storage["异地加密存储<br/>Cloudflare R2 / S3 / WebDAV"]
     Notify["可选备用审批提醒<br/>ntfy / 飞书 / 企微 Webhook"]
   end
@@ -101,7 +103,7 @@ flowchart TB
 NBot/
 ├── apps/
 │   ├── server/                 # 云端中枢 Hub（Fastify 5 + WS + Drizzle PG16 + 加密备份）
-│   │   └── drizzle/            # 7 份顺序 SQL 迁移（0001_auth_family ~ 0007_backups）
+│   │   └── drizzle/            # 顺序 SQL 迁移（0001 账号家庭 ~ 0010 助手定时推送）
 │   ├── web/                    # 三端共用前端界面（React 19 + Vite 6 + Tailwind v4）
 │   ├── desktop/                # Tauri 2 轻量桌面端（异步原生目录选择、托盘常驻、Worker 边车托管）
 │   └── mobile/                 # Capacitor 7 安卓壳配置与官方图标资源
@@ -137,8 +139,8 @@ npm run dev
 
 启动后访问 **`http://localhost:5173`**：
 1. 首次打开自动进入 **「初始化主人账号」**，创建主人账号后即可登录；
-2. 进 **「记忆与中枢设置」** 配置你的大模型 API Key（支持任意 OpenAI 兼容接口）、硅基流动免费语音路由与助手；
-3. 生成一次性家庭邀请码，用隐私窗口体验家人视角与双视角隔离。
+2. 进 **「记忆与中枢设置」**。左侧目录可跳到对应配置：大模型 API Key（OpenAI / Anthropic 兼容，模型列表可自动获取）、识图与生图、聚合搜索、助手、备份；
+3. 生成家庭邀请码。家人注册时自己设置登录账号和密码，退出后在「账号登录」再次进入。用隐私窗口可体验家人视角与双视角隔离。
 
 > **本地体验 Code 远程工作台（不依赖桌面壳）**：先运行 `npm run build`，另开终端启动 headless 本地代理：
 > ```powershell
@@ -216,7 +218,7 @@ npm run build:desktop
 ```powershell
 npm run typecheck   # 全 4 个工作区 TypeScript 严格类型检查
 npm run lint        # 全仓 ESLint 9 代码规范检查
-npm test            # 全量自动化测试（19 个测试文件、46 项测试，内置 PGlite 真实 SQL 执行）
+npm test            # 全量自动化测试（内置 PGlite 真实 SQL 执行）
 npm run build       # 全 4 个工作区生产构建（shared / worker / server / web）
 npm run db:migrate  # 对 DATABASE_URL 显式执行全部增量 DDL 迁移
 ```

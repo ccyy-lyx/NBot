@@ -19,7 +19,7 @@ export const SetupOwnerReqSchema = z.object({
     .max(64, '用户名最多 64 个字符')
     .regex(/^[a-zA-Z0-9_.-]+$/, '用户名仅支持字母、数字与 _.-'),
   displayName: z.string().trim().min(1, '请填写称呼').max(24, '称呼最多 24 字'),
-  password: z.string().min(6, '口令至少 6 位').max(128, '口令过长'),
+  password: z.string().min(6, '密码至少 6 位').max(128, '密码过长'),
   deviceType: DeviceTypeSchema.default('web'),
   deviceLabel: z.string().trim().max(80).default(''),
 });
@@ -28,15 +28,22 @@ export type SetupOwnerReq = z.infer<typeof SetupOwnerReqSchema>;
 /** 账号口令登录入参 */
 export const LoginReqSchema = z.object({
   username: z.string().trim().min(1, '请输入用户名').max(64),
-  password: z.string().min(1, '请输入口令').max(128),
+  password: z.string().min(1, '请输入密码').max(128),
   deviceType: DeviceTypeSchema.default('web'),
   deviceLabel: z.string().trim().max(80).default(''),
 });
 export type LoginReq = z.infer<typeof LoginReqSchema>;
 
-/** 家人凭邀请码加入入参（严守 02 §6.2 校验边界） */
+/** 家人凭邀请码注册入参。邀请码只负责准入，账号和口令由家人自己设置，之后走登录接口。 */
 export const JoinInviteReqSchema = z.object({
   inviteCode: z.string().trim().min(1, '请输入家庭邀请码').max(32),
+  username: z
+    .string()
+    .trim()
+    .min(2, '登录账号至少 2 个字符')
+    .max(64, '登录账号最多 64 个字符')
+    .regex(/^[a-zA-Z0-9_.-]+$/, '登录账号仅支持字母、数字与 _.-'),
+  password: z.string().min(6, '密码至少 6 位').max(128, '密码过长'),
   displayName: z
     .string()
     .trim()

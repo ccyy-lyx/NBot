@@ -16,6 +16,7 @@ import {
   BUILTIN_WORKFLOW_SKILLS,
   type AvatarColor,
   type BotDto,
+  type ChatImageAttachment,
   type ChatMessageDto,
   type CodeAgentStatusDto,
   type CodeApprovalDto,
@@ -770,7 +771,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const sendToConversation = async (
     conv: ConversationDto,
     content: string,
-    clientMsgId: string
+    clientMsgId: string,
+    images?: ChatImageAttachment[]
   ) => {
     const cid = conv.id;
     const primaryBot = conv.members.find((m) => m.memberType === 'bot');
@@ -812,6 +814,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         clientMsgId,
         mentionBotIds,
         triggerCollab,
+        ...(images && images.length > 0 ? { images } : {}),
       });
       if (conv.kind === 'group') {
         setTriggerCollabArmedByConv((prev) => ({ ...prev, [cid]: false }));
@@ -1191,8 +1194,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onDraftChange={(next) =>
                 setDraftByConv((prev) => ({ ...prev, [cid]: next }))
               }
-              onSend={(content, clientMsgId) =>
-                sendToConversation(activeConversation, content, clientMsgId)
+              onSend={(content, clientMsgId, images) =>
+                sendToConversation(activeConversation, content, clientMsgId, images)
               }
               onStop={handleStopActive}
               chatError={errorByConv[cid]}

@@ -269,10 +269,15 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
       expect(codeInput).toHaveValue('SCAN8899');
 
       await user.type(
+        screen.getByPlaceholderText(/字母、数字或 _ \. -，至少 2 位/),
+        'partner'
+      );
+      await user.type(screen.getByPlaceholderText('设置至少 6 位密码'), 'Family#2026');
+      await user.type(
         screen.getByPlaceholderText(/例如：伴侣、妈妈、爸爸/),
         '伴侣'
       );
-      await user.click(screen.getByRole('button', { name: '立即加入家庭空间' }));
+      await user.click(screen.getByRole('button', { name: '注册并加入家庭空间' }));
       expect(await screen.findByText('欢迎来到 NBot，伴侣')).toBeInTheDocument();
     } finally {
       window.history.pushState({}, '', '/');

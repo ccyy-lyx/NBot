@@ -2,13 +2,15 @@
  * 模型服务商与分层路由脱敏配置白卡片（apps/web，仅主人挂载）
  * 职责：支持多套模型源的新增、编辑（API Key 留空严格保持原密文不变）、删除及按用途分层指派模型。
  */
-import { Pencil, Plus, Trash2, X } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import type {
-  ModelPurpose,
-  ModelRouteDto,
-  ProviderKind,
-  ProviderSummary,
+import { Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  effectiveModelCapability,
+  type ModelCaps,
+  type ModelPurpose,
+  type ModelRouteDto,
+  type ProviderKind,
+  type ProviderSummary,
 } from '@nbot/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError } from '../lib/api';
@@ -18,6 +20,18 @@ const PURPOSE_LABELS: Record<ModelPurpose, string> = {
   memory_extract: '后台记忆提炼（推荐免费/低价）',
   asr_voice: '免费语音转文字（硅基流动）',
 };
+
+/** 地址和密钥停止输入后，再自动拉取模型列表 */
+const AUTO_DISCOVER_DELAY_MS = 600;
+/** 新建时密钥太短不自动请求，避免每敲一个字符就打到上游 */
+const AUTO_DISCOVER_MIN_KEY_LEN = 8;
+
+function splitModelsCsv(value: string): string[] {
+  return value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 export function ProviderSettingsCard() {
   const { api } = useAuth();
@@ -34,6 +48,13 @@ export function ProviderSettingsCard() {
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [modelsCsv, setModelsCsv] = useState('');
+  const [modelCaps, setModelCaps] = useState<ModelCaps>({});
+  const [discovering, setDiscovering] = useState(false);
+  const [probingModel, setProbingModel] = useState<string | null>(null);
+  const discoverSeq = useRef(0);
+  const modelsCsvRef = useRef('');
+  const autoSignatureRef = useRef('');
+  modelsCsvRef.current = modelsCsv;
 
   // 分层路由指派表单
   const [routePurpose, setRoutePurpose] = useState<ModelPurpose>('chat_default');
@@ -70,15 +91,23 @@ export function ProviderSettingsCard() {
   }, [load]);
 
   const resetForm = () => {
+    discoverSeq.current += 1;
+    autoSignatureRef.current = '';
+    setDiscovering(false);
     setEditingId(null);
     setName('');
     setKind('openai_compat');
     setBaseUrl('');
     setApiKeyInput('');
     setModelsCsv('');
+    setModelCaps({});
+    setProbingModel(null);
   };
 
   const startEdit = (p: ProviderSummary) => {
+    discoverSeq.current += 1;
+    autoSignatureRef.current = '';
+    setDiscovering(false);
     setEditingId(p.id);
     setName(p.name);
     setKind(p.kind);
@@ -86,18 +115,103 @@ export function ProviderSettingsCard() {
     // 密钥输入框永远留空，不回显任何明文
     setApiKeyInput('');
     setModelsCsv(p.models.join(', '));
+    setModelCaps(p.modelCaps ?? {});
+    setProbingModel(null);
     setErrorMsg(null);
     setSuccessMsg(null);
   };
+
+  const runDiscover = useCallback(
+    async (source: 'auto' | 'manual') => {
+      const trimmedUrl = baseUrl.trim();
+      const trimmedKey = apiKeyInput.trim();
+      const signature = `${kind}|${trimmedUrl}|${trimmedKey}|${editingId ?? ''}`;
+
+      if (!/^https?:\/\//i.test(trimmedUrl)) {
+        if (source === 'manual') {
+          setErrorMsg('请先填写以 http:// 或 https:// 开头的接口地址');
+        }
+        return;
+      }
+      if (!trimmedKey && !editingId) {
+        if (source === 'manual') {
+          setErrorMsg('请先填写 API Key，再获取模型列表');
+        }
+        return;
+      }
+      if (
+        source === 'auto' &&
+        !editingId &&
+        trimmedKey.length < AUTO_DISCOVER_MIN_KEY_LEN
+      ) {
+        return;
+      }
+      if (source === 'auto' && modelsCsvRef.current.trim()) {
+        return;
+      }
+      if (source === 'auto' && autoSignatureRef.current === signature) {
+        return;
+      }
+
+      autoSignatureRef.current = signature;
+      const seq = ++discoverSeq.current;
+      setDiscovering(true);
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      try {
+        const result = await api.discoverProviderModels({
+          kind,
+          baseUrl: trimmedUrl,
+          ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+          ...(editingId ? { providerId: editingId } : {}),
+        });
+        if (seq !== discoverSeq.current) return;
+        if (source === 'auto' && modelsCsvRef.current.trim()) return;
+        const models = Array.isArray(result?.models) ? result.models : [];
+        if (models.length === 0) {
+          setErrorMsg('接口没有返回模型名称');
+          return;
+        }
+        setModelsCsv(models.join(', '));
+        setSuccessMsg(
+          result.truncated
+            ? `已获取前 ${models.length} 个模型（列表过长已截断）。核对后点保存才会写入`
+            : `已获取 ${models.length} 个模型。核对后点保存才会写入`
+        );
+      } catch (err) {
+        if (seq !== discoverSeq.current) return;
+        setErrorMsg(
+          err instanceof ApiClientError ? err.userMessage : '获取模型列表失败'
+        );
+      } finally {
+        if (seq === discoverSeq.current) {
+          setDiscovering(false);
+        }
+      }
+    },
+    [api, baseUrl, apiKeyInput, editingId, kind]
+  );
+
+  useEffect(() => {
+    const trimmedUrl = baseUrl.trim();
+    const trimmedKey = apiKeyInput.trim();
+    if (!/^https?:\/\//i.test(trimmedUrl)) return;
+    if (!trimmedKey && !editingId) return;
+    if (!editingId && trimmedKey.length < AUTO_DISCOVER_MIN_KEY_LEN) return;
+    if (modelsCsvRef.current.trim()) return;
+    const signature = `${kind}|${trimmedUrl}|${trimmedKey}|${editingId ?? ''}`;
+    if (autoSignatureRef.current === signature) return;
+    const timer = window.setTimeout(() => {
+      void runDiscover('auto');
+    }, AUTO_DISCOVER_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [baseUrl, apiKeyInput, editingId, kind, runDiscover]);
 
   const handleSaveProvider = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
-    const parsedModels = modelsCsv
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const parsedModels = splitModelsCsv(modelsCsv);
 
     try {
       if (editingId) {
@@ -106,6 +220,7 @@ export function ProviderSettingsCard() {
           kind,
           baseUrl: baseUrl.trim(),
           models: parsedModels,
+          modelCaps,
           ...(apiKeyInput.trim() ? { apiKey: apiKeyInput.trim() } : {}),
         };
         const updated = await api.updateProvider(editingId, payload);
@@ -121,6 +236,7 @@ export function ProviderSettingsCard() {
           baseUrl: baseUrl.trim(),
           apiKey: apiKeyInput.trim(),
           models: parsedModels,
+          modelCaps,
           enabled: true,
         });
         setProviders((prev) => [...prev, created]);
@@ -180,6 +296,51 @@ export function ProviderSettingsCard() {
       );
     }
   };
+
+  const draftModels = splitModelsCsv(modelsCsv);
+
+  const runProbe = async (model: string) => {
+    const trimmedUrl = baseUrl.trim();
+    const trimmedKey = apiKeyInput.trim();
+    if (!/^https?:\/\//i.test(trimmedUrl)) {
+      setErrorMsg('请先填写以 http:// 或 https:// 开头的接口地址');
+      return;
+    }
+    if (!trimmedKey && !editingId) {
+      setErrorMsg('请先填写 API Key，再测试模型');
+      return;
+    }
+    setProbingModel(model);
+    setErrorMsg(null);
+    try {
+      const result = await api.probeProviderModel({
+        kind,
+        baseUrl: trimmedUrl,
+        model,
+        ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+        ...(editingId ? { providerId: editingId } : {}),
+      });
+      setModelCaps((prev) => ({ ...prev, [result.model]: result.capability }));
+      setSuccessMsg(
+        result.capability.imageGen
+          ? `「${result.model}」是 GPT 生图模型。把它绑到助手上，助手会按文字画图，不能识别图片。`
+          : result.capability.vision === 'yes'
+            ? `「${result.model}」可以识别图片。`
+            : `「${result.model}」不能识别图片。聊天时如果把图片发给它，会提醒你。`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.userMessage : '测试模型失败');
+    } finally {
+      setProbingModel(null);
+    }
+  };
+
+  const editingDraftModels =
+    editingId && editingId === routeProviderId ? splitModelsCsv(modelsCsv) : [];
+  const savedRouteModels =
+    providers.find((p) => p.id === routeProviderId)?.models ?? [];
+  const routeModelSuggestions =
+    editingDraftModels.length > 0 ? editingDraftModels : savedRouteModels;
 
   return (
     <section
@@ -322,17 +483,72 @@ export function ProviderSettingsCard() {
             borderColor: 'var(--border)',
           }}
         />
-        <input
-          type="text"
-          placeholder="可用模型列表（逗号分隔，可选）"
-          value={modelsCsv}
-          onChange={(e) => setModelsCsv(e.target.value)}
-          className="px-3 py-2 rounded-xl border text-xs md:col-span-2"
-          style={{
-            backgroundColor: 'var(--canvas-bg)',
-            borderColor: 'var(--border)',
-          }}
-        />
+        <div className="md:col-span-2 flex flex-col gap-1.5">
+          <div className="flex items-stretch gap-2">
+            <input
+              type="text"
+              placeholder="可用模型列表（逗号分隔，可选）"
+              value={modelsCsv}
+              onChange={(e) => setModelsCsv(e.target.value)}
+              spellCheck={false}
+              autoComplete="off"
+              className="flex-1 min-w-0 px-3 py-2 rounded-xl border text-xs"
+              style={{
+                backgroundColor: 'var(--canvas-bg)',
+                borderColor: 'var(--border)',
+              }}
+            />
+            <button
+              type="button"
+              aria-label="获取模型列表"
+              disabled={discovering}
+              onClick={() => void runDiscover('manual')}
+              className="shrink-0 inline-flex items-center gap-1 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer disabled:cursor-wait disabled:opacity-60"
+              style={{
+                backgroundColor: 'var(--subtle-bg)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <RefreshCw size={13} className={discovering ? 'animate-spin' : undefined} />
+              <span>{discovering ? '正在获取...' : '获取模型列表'}</span>
+            </button>
+          </div>
+          <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
+            填写接口地址和密钥后会自动拉取；拉取结果要再点保存才会写入。点模型名可测试能不能看图。
+          </p>
+          {draftModels.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {draftModels.map((model) => {
+                const cap = effectiveModelCapability(model, modelCaps);
+                const badge = cap.imageGen
+                  ? '生图'
+                  : cap.vision === 'yes'
+                    ? '能看图'
+                    : cap.vision === 'no'
+                      ? '不能看图'
+                      : '测识图';
+                return (
+                  <button
+                    key={model}
+                    type="button"
+                    disabled={probingModel === model}
+                    onClick={() => void runProbe(model)}
+                    className="inline-flex items-center gap-1 max-w-full px-2.5 py-1 rounded-full border text-[11px] cursor-pointer disabled:opacity-60"
+                    style={{
+                      backgroundColor: 'var(--subtle-bg)',
+                      borderColor: 'var(--border)',
+                    }}
+                  >
+                    <span className="truncate">{model}</span>
+                    <span style={{ color: 'var(--muted)' }}>
+                      {probingModel === model ? '测试中' : badge}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
         <div className="flex items-center gap-2 md:col-span-2">
           <button
             type="submit"
@@ -403,6 +619,7 @@ export function ProviderSettingsCard() {
             <input
               type="text"
               required
+              list="route-model-suggestions"
               placeholder="模型名（如 FunAudioLLM/SenseVoiceSmall）"
               value={routeModelName}
               onChange={(e) => setRouteModelName(e.target.value)}
@@ -412,6 +629,11 @@ export function ProviderSettingsCard() {
                 borderColor: 'var(--border)',
               }}
             />
+            <datalist id="route-model-suggestions">
+              {routeModelSuggestions.map((modelName, index) => (
+                <option key={`${modelName}-${index}`} value={modelName} />
+              ))}
+            </datalist>
           </div>
           <button
             type="submit"
