@@ -14,9 +14,12 @@ import {
   CODE_AGENT_IDS,
   ErrorCode,
   redactSensitiveText,
+  type CodeAgentCapabilitiesDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
   type CodeMessageEventItem,
+  type CodeStreamEventDto,
+  type CodeStreamEventKind,
 } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
@@ -45,6 +48,9 @@ export interface WorkerApprovalInbound {
   scope?: 'inside' | 'outside';
   permissionMode?: 'full' | 'approval' | 'readonly';
   matchKey?: string | null;
+  /** S3：provider 原始请求 ID 与选项列表 */
+  providerReqId?: string | null;
+  options?: Array<{ kind: string; label: string; optionId: string }>;
 }
 
 export interface WorkerHubHooks {
@@ -52,6 +58,25 @@ export interface WorkerHubHooks {
   onApprovalRequested?: (req: WorkerApprovalInbound) => Promise<void>;
   /** S10 注册：主力电脑离线时同步将 pending 审批置为 interrupted_offline */
   onWorkerOffline?: (nodeId: string | null) => Promise<void>;
+  /** S3 注册：收到原生结构化提问时落库并广播提问卡 */
+  onQuestionRequested?: (req: WorkerQuestionInbound) => Promise<void>;
+}
+
+/** 原生结构化提问入站载荷 */
+export interface WorkerQuestionInbound {
+  sessionId: string;
+  reqId: string;
+  title: string;
+  questions: Array<{
+    id: string;
+    title: string;
+    message?: string;
+    required: boolean;
+    multiple: boolean;
+    allowCustom: boolean;
+    options: Array<{ id: string; label: string; description?: string }>;
+  }>;
+  responseMode?: 'blocking' | 'followup';
 }
 
 function safeTokenEquals(a: string, b: string): boolean {
@@ -79,6 +104,7 @@ export function buildDefaultAgentsStatus(
       reasoningEfforts: item?.reasoningEfforts,
       modelListSource: item?.modelListSource,
       modelListNote: item?.modelListNote,
+      capabilities: item?.capabilities,
     };
   }
   return result;
@@ -105,6 +131,8 @@ export class WorkerHub {
     string,
     { text: string; events: CodeMessageEventItem[] }
   >();
+  /** S1：最近一次 Worker 上报的 7 助手能力快照（离线时仍可展示上次已知能力） */
+  private lastAgentsStatus: Record<CodeAgentId, CodeAgentStatusDto> | null = null;
   private closed = false;
 
   constructor(options: {
@@ -136,6 +164,20 @@ export class WorkerHub {
 
   public getActiveNodeId(): string | null {
     return this.nodeId;
+  }
+
+  /** S1：读取最近一次 Worker 上报的能力快照（离线时返回上次已知值） */
+  public getLastAgentsStatus(): Record<CodeAgentId, CodeAgentStatusDto> | null {
+    return this.lastAgentsStatus;
+  }
+
+  public findCapabilities(agentId: CodeAgentId): CodeAgentCapabilitiesDto | null {
+    return this.lastAgentsStatus?.[agentId]?.capabilities ?? null;
+  }
+
+  /** 供 Code 路由在落库后向主人三端广播（仅 owner） */
+  public broadcastToOwner(type: string, payload: Record<string, unknown>): void {
+    this.clientHub.broadcastToRole('owner', type, payload);
   }
 
   /** 注册 /ws/worker 反向长连端点 */
@@ -211,6 +253,16 @@ export class WorkerHub {
 
         if (msg.type === 'code.approval.requested' && msg.payload) {
           void this.handleApprovalRequested(msg.payload);
+          return;
+        }
+
+        if (msg.type === 'code.question.requested' && msg.payload) {
+          void this.handleQuestionRequested(msg.payload);
+          return;
+        }
+
+        if (msg.type === 'code.session_ref' && msg.payload) {
+          void this.handleSessionRef(msg.payload);
           return;
         }
 
@@ -348,6 +400,7 @@ export class WorkerHub {
     this.nodeKey = nodeKey;
     this.online = true;
     this.lastHeartbeatAt = Date.now();
+    this.lastAgentsStatus = agents;
 
     const rows = await this.dbContext.query<{ id: string }>(
       `INSERT INTO worker_nodes (node_key, hostname, platform, online, agents_status, last_seen_at, updated_at)
@@ -405,6 +458,7 @@ export class WorkerHub {
     const agents = buildDefaultAgentsStatus(
       payload.agents as Record<string, Partial<CodeAgentStatusDto>> | undefined
     );
+    this.lastAgentsStatus = agents;
     if (this.nodeId) {
       await this.dbContext.query(
         `UPDATE worker_nodes
@@ -494,17 +548,41 @@ export class WorkerHub {
   private async handleCodeStream(payload: Record<string, unknown>): Promise<void> {
     if (this.closed) return;
     const sessionId = String(payload.sessionId ?? '');
-    const kind = String(payload.kind ?? 'text');
-    const content = String(payload.content ?? '');
     if (!sessionId) return;
+
+    const rawKind = String(payload.kind ?? 'text');
+    const kind: CodeStreamEventKind = (
+      [
+        'text',
+        'thought',
+        'tool_call',
+        'diff',
+        'done',
+        'error',
+        'plan',
+        'usage',
+        'question',
+        'subagent',
+        'approval_request',
+        'capability_update',
+        'status',
+      ] as const
+    ).includes(rawKind as CodeStreamEventKind)
+      ? (rawKind as CodeStreamEventKind)
+      : 'tool_call';
+    const content = String(payload.content ?? '');
+    const eventId =
+      typeof payload.eventId === 'string' && payload.eventId.trim()
+        ? payload.eventId.trim().slice(0, 128)
+        : `hub-${crypto.randomUUID()}`;
+    const timestamp = new Date().toISOString();
+    const isTerminal = kind === 'done' || kind === 'error';
 
     let buf = this.sessionBuffers.get(sessionId);
     if (!buf) {
       buf = { text: '', events: [] };
       this.sessionBuffers.set(sessionId, buf);
     }
-
-    const now = new Date().toISOString();
     if (kind === 'thought' || kind === 'tool_call' || kind === 'diff') {
       if (buf.events.length < 200) {
         buf.events.push({
@@ -514,7 +592,7 @@ export class WorkerHub {
             typeof payload.targetPath === 'string'
               ? payload.targetPath
               : undefined,
-          timestamp: now,
+          timestamp,
         });
       }
     } else if (kind === 'text') {
@@ -523,29 +601,85 @@ export class WorkerHub {
       }
     }
 
-    if (kind === 'done' || kind === 'error') {
-      const finalText = (content || buf.text).trim();
-      const events = buf.events;
-      this.sessionBuffers.delete(sessionId);
+    const finalText = isTerminal ? (content || buf.text).trim() : content;
+    const bufferedEvents = isTerminal ? buf.events : [];
+    const extRef =
+      typeof payload.externalSessionRef === 'string'
+        ? payload.externalSessionRef
+        : null;
 
-      const nextStatus = kind === 'done' ? 'idle' : 'failed';
-      const extRef =
-        typeof payload.externalSessionRef === 'string'
-          ? payload.externalSessionRef
-          : null;
+    // 事务内锁定会话行后分配游标：同会话并发帧严格串行，eventId 幂等去重
+    const persisted = await this.dbContext.withTransaction(async (tx) => {
+      const locked = await tx.query<{ id: string }>(
+        `SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE`,
+        [sessionId]
+      );
+      if (locked.length === 0) return null;
 
-      // 先在事务内原子落库会话状态与最终消息，确认提交后再广播结束事件，彻底消除前端读到旧快照的竞态
-      await this.dbContext.withTransaction(async (tx) => {
+      const existing = await tx.query<{ seq: string | number }>(
+        `SELECT seq FROM code_session_events
+         WHERE code_session_id = $1 AND event_id = $2`,
+        [sessionId, eventId]
+      );
+      let seq: number;
+      let inserted = false;
+      if (existing[0]) {
+        seq = Number(existing[0].seq);
+      } else {
+        const maxRows = await tx.query<{ max_seq: string | number | null }>(
+          `SELECT COALESCE(MAX(seq), 0) AS max_seq
+           FROM code_session_events WHERE code_session_id = $1`,
+          [sessionId]
+        );
+        seq = Number(maxRows[0]?.max_seq ?? 0) + 1;
+        const eventPayload: Record<string, unknown> = {
+          ...(typeof payload.payload === 'object' && payload.payload
+            ? (payload.payload as Record<string, unknown>)
+            : {}),
+          content: finalText,
+          title: payload.title,
+          targetPath: payload.targetPath,
+          diffText: payload.diffText,
+          commandText: payload.commandText,
+          externalSessionRef: extRef ?? undefined,
+        };
+        await tx.query(
+          `INSERT INTO code_session_events
+             (code_session_id, seq, event_id, kind, payload, run_id, provider_item_id, parent_id)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+           ON CONFLICT (code_session_id, event_id) DO NOTHING`,
+          [
+            sessionId,
+            seq,
+            eventId,
+            kind,
+            JSON.stringify(eventPayload),
+            typeof payload.runId === 'string' ? payload.runId.slice(0, 128) : null,
+            typeof payload.providerItemId === 'string'
+              ? payload.providerItemId.slice(0, 128)
+              : null,
+            typeof payload.parentId === 'string'
+              ? payload.parentId.slice(0, 128)
+              : null,
+          ]
+        );
+        inserted = true;
+      }
+
+      if (isTerminal) {
         await tx.query(
           `UPDATE code_sessions
            SET status = $1,
-               external_session_ref = COALESCE($2, external_session_ref),
+               external_session_ref = CASE
+                 WHEN external_session_ref IS NULL OR external_session_ref = $2
+                   THEN COALESCE($2, external_session_ref)
+                 ELSE external_session_ref
+               END,
                updated_at = NOW()
            WHERE id = $3 AND status NOT IN ('aborted', 'interrupted_offline')`,
-          [nextStatus, extRef, sessionId]
+          [kind === 'done' ? 'idle' : 'failed', extRef, sessionId]
         );
-
-        if (finalText || events.length > 0) {
+        if (finalText || bufferedEvents.length > 0) {
           await tx.query(
             `INSERT INTO code_messages (code_session_id, sender_type, content, events_json)
              VALUES ($1, $2, $3, $4::jsonb)`,
@@ -553,30 +687,84 @@ export class WorkerHub {
               sessionId,
               kind === 'done' ? 'agent' : 'system',
               finalText || '任务已完成',
-              JSON.stringify(events),
+              JSON.stringify(bufferedEvents),
             ]
           );
         }
-      });
+      }
+      return { seq, inserted };
+    });
 
-      this.clientHub.broadcastToRole('owner', 'code.stream', {
-        sessionId,
-        kind,
-        content: finalText,
-        targetPath: payload.targetPath,
-        diffText: payload.diffText,
-      });
-      return;
+    if (!persisted) return;
+    if (isTerminal) this.sessionBuffers.delete(sessionId);
+
+    // 原生通道回退显式落库，会话徽标与原因随刷新保留
+    const eventPayloadObject =
+      typeof payload.payload === 'object' && payload.payload
+        ? (payload.payload as Record<string, unknown>)
+        : null;
+    if (kind === 'status' && eventPayloadObject?.fallback === true) {
+      await this.dbContext
+        .query(
+          `UPDATE code_sessions
+           SET runtime_impl = 'fallback-acp',
+               provider_meta = provider_meta || $2::jsonb,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [
+            sessionId,
+            JSON.stringify({
+              runtimeReason:
+                typeof eventPayloadObject.reason === 'string'
+                  ? eventPayloadObject.reason
+                  : '原生通道不可用',
+            }),
+          ]
+        )
+        .catch(() => undefined);
     }
 
-    // 增量流式事件实时仅转发给主人三端
-    this.clientHub.broadcastToRole('owner', 'code.stream', {
+    // 落库提交后再 ACK；Worker 收到确认才清理本地待发记录
+    if (persisted.inserted && this.socket && this.socket.readyState === 1) {
+      try {
+        this.socket.send(
+          JSON.stringify({
+            type: 'code.stream_ack',
+            payload: { sessionId, eventId, seq: persisted.seq },
+          })
+        );
+      } catch {
+        // ACK 失败由 Worker 重连后重发，同一 eventId 幂等
+      }
+    }
+
+    const dto: CodeStreamEventDto = {
       sessionId,
+      seq: persisted.seq,
+      eventId,
       kind,
-      content,
-      targetPath: payload.targetPath,
-      diffText: payload.diffText,
-    });
+      content: finalText,
+      title: typeof payload.title === 'string' ? payload.title : undefined,
+      targetPath:
+        typeof payload.targetPath === 'string' ? payload.targetPath : undefined,
+      diffText:
+        typeof payload.diffText === 'string' ? payload.diffText : undefined,
+      commandText:
+        typeof payload.commandText === 'string' ? payload.commandText : undefined,
+      payload:
+        typeof payload.payload === 'object' && payload.payload
+          ? (payload.payload as Record<string, unknown>)
+          : undefined,
+      runId: typeof payload.runId === 'string' ? payload.runId : null,
+      providerItemId:
+        typeof payload.providerItemId === 'string'
+          ? payload.providerItemId
+          : null,
+      parentId:
+        typeof payload.parentId === 'string' ? payload.parentId : null,
+      timestamp,
+    };
+    this.clientHub.broadcastToRole('owner', 'code.stream', dto);
   }
 
   private async handleApprovalRequested(
@@ -601,8 +789,60 @@ export class WorkerHub {
           : undefined,
       matchKey:
         typeof payload.matchKey === 'string' ? payload.matchKey : null,
+      providerReqId:
+        typeof payload.providerReqId === 'string'
+          ? payload.providerReqId.slice(0, 128)
+          : null,
+      options: Array.isArray(payload.options)
+        ? (payload.options as WorkerApprovalInbound['options'])
+        : undefined,
     };
     if (!req.sessionId || !req.workerReqId) return;
     await this.hooks.onApprovalRequested?.(req);
+  }
+
+  private async handleQuestionRequested(
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    if (this.closed) return;
+    const sessionId = String(payload.sessionId ?? '');
+    const reqId = String(payload.reqId ?? '');
+    const title = String(payload.title ?? '').slice(0, 2000);
+    if (!sessionId || !reqId || !title) return;
+    const questions = Array.isArray(payload.questions)
+      ? (payload.questions as WorkerQuestionInbound['questions'])
+      : [];
+    const responseMode =
+      payload.responseMode === 'followup' ? 'followup' : 'blocking';
+    await this.hooks.onQuestionRequested?.({
+      sessionId,
+      reqId,
+      title,
+      questions,
+      responseMode,
+    });
+  }
+
+  /** S1：原生会话 ID 首次取得后尽早保存，Worker 重启时按此续接 */
+  private async handleSessionRef(payload: Record<string, unknown>): Promise<void> {
+    if (this.closed) return;
+    const sessionId = String(payload.sessionId ?? '');
+    const externalSessionRef = String(payload.externalSessionRef ?? '').slice(
+      0,
+      128
+    );
+    if (!sessionId || !externalSessionRef) return;
+    await this.dbContext.query(
+      `UPDATE code_sessions
+       SET external_session_ref = $2, updated_at = NOW()
+       WHERE id = $1
+         AND (external_session_ref IS NULL OR external_session_ref = $2)
+         AND status NOT IN ('aborted', 'interrupted_offline')`,
+      [sessionId, externalSessionRef]
+    );
+    this.clientHub.broadcastToRole('owner', 'code.session_ref', {
+      sessionId,
+      externalSessionRef,
+    });
   }
 }

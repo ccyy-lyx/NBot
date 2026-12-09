@@ -10,11 +10,14 @@ import {
   AlertTriangle,
   Folder,
   FolderGit2,
+  GitBranch,
   Lock,
+  Paperclip,
   Square,
   Terminal,
+  X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   BUILTIN_WORKFLOW_SKILLS,
   CODE_AGENT_DISPLAY_NAMES,
@@ -22,9 +25,12 @@ import {
   type CodeAgentId,
   type CodeApprovalDecision,
   type CodeApprovalDto,
+  type CodeAttachmentMetaDto,
   type CodeMessageDto,
   type CodePermissionRuleDto,
+  type CodeQuestionDto,
   type CodeSessionDto,
+  type CodeStreamEventDto,
   type CodeWorkspaceStatusDto,
   type InjectWorkflowResp,
   type WorkflowSkillId,
@@ -35,6 +41,10 @@ import type { NBotApiClient } from '../lib/api';
 import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
+import { CodePlanPanel, type CodePlanStep } from './CodePlanPanel';
+import { CodeQuestionCard } from './CodeQuestionCard';
+import { CodeRuntimeBadge } from './CodeRuntimeBadge';
+import { CodeUsageBadge, type CodeUsageInfo } from './CodeUsageBadge';
 import { ComposerBar } from './ComposerBar';
 import { InjectWorkflowModal } from './InjectWorkflowModal';
 import { OutsideApprovalCard } from './OutsideApprovalCard';
@@ -51,6 +61,10 @@ export interface CodeThreadProps {
   approvals: CodeApprovalDto[];
   /** M9 S6：当前工作区「总是允许」规则 */
   rules?: CodePermissionRuleDto[];
+  /** S3：当前会话未决的原生结构化提问 */
+  questions?: CodeQuestionDto[];
+  /** S3：当前会话持久事件（计划/用量/子代理/提问/审批） */
+  runtimeEvents?: CodeStreamEventDto[];
   streamingText?: string;
   workflowSkills?: readonly WorkflowSkillMeta[];
   selectedWorkflowSkill: WorkflowSkillId;
@@ -65,7 +79,11 @@ export interface CodeThreadProps {
   }) => Promise<void>;
   onWorkflowSkillChange: (skill: WorkflowSkillId) => void;
   onDraftChange: (next: string) => void;
-  onSend: (content: string, clientMsgId: string) => Promise<void>;
+  onSend: (
+    content: string,
+    clientMsgId: string,
+    attachments?: CodeAttachmentMetaDto[]
+  ) => Promise<void>;
   onAbort: () => Promise<void>;
   onDecideApproval: (
     approvalId: string,
@@ -76,6 +94,13 @@ export interface CodeThreadProps {
   /** M9 S6：撤销「总是允许」规则 */
   onRevokeRule: (ruleId: string) => Promise<void>;
   onInjectWorkflow: (projectId: string) => Promise<InjectWorkflowResp>;
+  /** S3：提交原生结构化提问答复 */
+  onAnswerQuestion?: (
+    questionId: string,
+    answers: CodeQuestionDto['answers']
+  ) => Promise<void>;
+  /** S5：分叉原生会话（OpenCode 等支持的通道） */
+  onForkSession?: () => Promise<void>;
   /** S14 桌面端原生授权新本地目录后回调刷新状态 */
   onProjectsChanged?: () => void;
 }
@@ -88,6 +113,8 @@ export function CodeThread({
   messages,
   approvals,
   rules = [],
+  questions = [],
+  runtimeEvents = [],
   streamingText = '',
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
   selectedWorkflowSkill,
@@ -104,10 +131,16 @@ export function CodeThread({
   onUpdateSettings,
   onRevokeRule,
   onInjectWorkflow,
+  onAnswerQuestion,
+  onForkSession,
   onProjectsChanged,
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [attachments, setAttachments] = useState<CodeAttachmentMetaDto[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const isCompact = useIsCompactViewport();
   const workerOnline = Boolean(status?.online);
   const isRunning =
@@ -127,6 +160,67 @@ export function CodeThread({
   const activeProject = activeSession
     ? status?.projects.find((p) => p.id === activeSession.projectId) ?? null
     : status?.projects[0] ?? null;
+
+  const pendingQuestions = questions.filter((q) => q.status === 'pending');
+  const latestPlanEvent = [...runtimeEvents]
+    .reverse()
+    .find((event) => event.kind === 'plan');
+  const planSteps: CodePlanStep[] = (() => {
+    const raw = latestPlanEvent?.payload?.steps ?? latestPlanEvent?.payload?.plan;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((item): CodePlanStep | null => {
+        if (!item || typeof item !== 'object') return null;
+        const record = item as Record<string, unknown>;
+        const title =
+          typeof record.title === 'string'
+            ? record.title
+            : typeof record.step === 'string'
+              ? record.step
+              : '';
+        if (!title) return null;
+        const status =
+          record.status === 'completed' ||
+          record.status === 'in_progress' ||
+          record.status === 'failed' ||
+          record.status === 'pending'
+            ? record.status
+            : undefined;
+        return {
+          id: typeof record.id === 'string' ? record.id : undefined,
+          title,
+          status,
+        };
+      })
+      .filter((step): step is CodePlanStep => step !== null);
+  })();
+
+  const latestUsageEvent = [...runtimeEvents]
+    .reverse()
+    .find((event) => event.kind === 'usage');
+  const usageInfo: CodeUsageInfo | null = latestUsageEvent?.payload
+    ? {
+        inputTokens: Number(latestUsageEvent.payload.inputTokens) || undefined,
+        outputTokens: Number(latestUsageEvent.payload.outputTokens) || undefined,
+        totalTokens: Number(latestUsageEvent.payload.totalTokens) || undefined,
+        cost:
+          typeof latestUsageEvent.payload.cost === 'number'
+            ? latestUsageEvent.payload.cost
+            : undefined,
+        currency:
+          typeof latestUsageEvent.payload.currency === 'string'
+            ? latestUsageEvent.payload.currency
+            : undefined,
+        compaction:
+          typeof latestUsageEvent.payload.compaction === 'string'
+            ? latestUsageEvent.payload.compaction
+            : undefined,
+      }
+    : null;
+
+  const subagentEvents = runtimeEvents.filter(
+    (event) => event.kind === 'subagent'
+  );
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
@@ -159,6 +253,34 @@ export function CodeThread({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {activeSession && (
+            <CodeRuntimeBadge
+              runtimeKind={activeSession.runtimeKind ?? 'acp'}
+              badge={activeSession.runtimeBadge}
+              implementation={activeSession.runtimeImpl}
+              reason={activeSession.runtimeReason}
+            />
+          )}
+          {activeSession?.runtimeKind === 'opencode-server' &&
+            activeSession.externalSessionRef &&
+            !isRunning &&
+            onForkSession && (
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold"
+                style={{
+                  backgroundColor: 'var(--card-bg)',
+                  borderColor: 'var(--border)',
+                }}
+                onClick={() => void onForkSession()}
+              >
+                <GitBranch size={11} />
+                分叉会话
+              </button>
+            )}
+          {activeSession && runtimeEvents.length > 0 && (
+            <CodeUsageBadge usage={usageInfo} />
+          )}
           {activeSession && (
             <span
               role="status"
@@ -253,6 +375,50 @@ export function CodeThread({
 
       {/* 消息、实时思考步骤与逐行 Diff 审批卡片流 */}
       <div className="flex-1 overflow-y-auto px-3 min-[900px]:px-5 py-4 flex flex-col gap-3.5">
+        {pendingQuestions.map((question) => (
+          <CodeQuestionCard
+            key={question.id}
+            question={question}
+            disabled={!onAnswerQuestion || !workerOnline}
+            onAnswer={async (answers) => {
+              if (!onAnswerQuestion) return;
+              await onAnswerQuestion(question.id, answers);
+            }}
+          />
+        ))}
+
+        {planSteps.length > 0 && <CodePlanPanel steps={planSteps} />}
+
+        {subagentEvents.length > 0 && (
+          <section
+            className="rounded-xl border px-3 py-2 text-[12px]"
+            style={{
+              borderColor: 'var(--border-soft)',
+              backgroundColor: 'var(--subtle-bg)',
+            }}
+            aria-label="子代理"
+          >
+            <div className="font-medium mb-1">子代理</div>
+            <ul className="flex flex-col gap-1">
+              {subagentEvents.slice(-6).map((event) => {
+                const payload = event.payload ?? {};
+                const title =
+                  typeof payload.title === 'string'
+                    ? payload.title
+                    : event.content || '子任务';
+                const status =
+                  typeof payload.status === 'string' ? payload.status : '';
+                return (
+                  <li key={event.eventId} className="flex items-center gap-2">
+                    <span className="truncate">{title}</span>
+                    {status ? <span className="opacity-60">{status}</span> : null}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
         {outsideApprovals.length > 0 && (
           <div className="flex flex-col gap-2.5">
             {outsideApprovals.map((apv) => (
@@ -448,12 +614,17 @@ export function CodeThread({
           api={api}
           draft={draft}
           onDraftChange={onDraftChange}
-          onSend={onSend}
-          disabled={!workerOnline}
+          onSend={async (content, clientMsgId) => {
+            const current = attachments;
+            await onSend(content, clientMsgId, current);
+            setAttachments([]);
+            setAttachError(null);
+          }}
+          disabled={!workerOnline || uploading}
           disabledHint="主力电脑离线，请先开机连接（当前仅可浏览历史记录）"
           placeholder="直接输入开发任务（免敲 /wf 命令，发送即按所选工作流执行）..."
           leftSlot={
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 flex-wrap">
               <span
                 aria-label="当前工作区"
                 title="会话创建后工作区已锁定；如需换目录请新建会话"
@@ -476,6 +647,84 @@ export function CodeThread({
                 disabled={!workerOnline}
                 onChange={onWorkflowSkillChange}
               />
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                aria-label="选择附件"
+                onChange={(event) => {
+                  const files = event.target.files;
+                  if (!files || files.length === 0 || !activeSession) return;
+                  setUploading(true);
+                  setAttachError(null);
+                  void (async () => {
+                    try {
+                      for (const file of Array.from(files)) {
+                        const saved = await api.uploadCodeAttachment(
+                          activeSession.id,
+                          file
+                        );
+                        setAttachments((prev) => [...prev, saved]);
+                      }
+                    } catch (err) {
+                      setAttachError(
+                        err instanceof Error
+                          ? err.message
+                          : '附件上传失败，请重试'
+                      );
+                    } finally {
+                      setUploading(false);
+                      if (fileInputRef.current) {
+                        fileInputRef.current.value = '';
+                      }
+                    }
+                  })();
+                }}
+              />
+              <button
+                type="button"
+                aria-label="添加附件"
+                disabled={!workerOnline || uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold disabled:opacity-50"
+                style={{
+                  backgroundColor: 'var(--card-bg)',
+                  borderColor: 'var(--border)',
+                }}
+              >
+                <Paperclip size={11} />
+                <span>{uploading ? '上传中…' : '附件'}</span>
+              </button>
+              {attachments.map((file) => (
+                <span
+                  key={file.id}
+                  className="inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[10px] max-w-[180px]"
+                  style={{
+                    borderColor: 'var(--border-soft)',
+                    backgroundColor: 'var(--subtle-bg)',
+                  }}
+                  title={file.name}
+                >
+                  <span className="truncate">{file.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除附件 ${file.name}`}
+                    onClick={() =>
+                      setAttachments((prev) =>
+                        prev.filter((item) => item.id !== file.id)
+                      )
+                    }
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+              {attachError ? (
+                <span role="alert" className="text-[10px] text-red-600">
+                  {attachError}
+                </span>
+              ) : null}
             </div>
           }
           rightSlot={

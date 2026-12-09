@@ -1,0 +1,331 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  CursorSdkRuntime,
+  type CursorSdkRuntimeOptions,
+} from '../src/runtime/cursorSdkRuntime.js';
+import type {
+  AgentEvent,
+  NativeApprovalRequest,
+  SessionOptions,
+} from '../src/runtime/types.js';
+
+const fixturePath = fileURLToPath(
+  new URL('./fixtures/mockCursorSdkWorker.mjs', import.meta.url)
+);
+const CWD = process.cwd();
+
+let tempDir = '';
+let stateFile = '';
+const runtimes: CursorSdkRuntime[] = [];
+
+beforeEach(() => {
+  tempDir = mkdtempSync(path.join(tmpdir(), 'nbot-cursor-sdk-'));
+  stateFile = path.join(tempDir, 'mock-cursor-state.json');
+});
+
+afterEach(async () => {
+  await Promise.all(
+    runtimes.splice(0).map(async (runtime) => {
+      try {
+        await runtime.close();
+      } catch {
+        // 测试清理失败不掩盖主断言
+      }
+    })
+  );
+  if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+});
+
+function makeRuntime(
+  options: Partial<CursorSdkRuntimeOptions> = {}
+): CursorSdkRuntime {
+  const runtime = new CursorSdkRuntime({
+    workerScript: fixturePath,
+    ...options,
+    env: {
+      MOCK_CURSOR_STATE_FILE: stateFile,
+      ...(options.env ?? {}),
+    },
+  });
+  runtimes.push(runtime);
+  return runtime;
+}
+
+function sessionOptions(
+  overrides: Partial<SessionOptions> = {}
+): SessionOptions {
+  return {
+    nbotSessionId: `nbot-${Math.random().toString(36).slice(2)}`,
+    cwd: CWD,
+    permissionMode: 'full',
+    ...overrides,
+  };
+}
+
+async function collect(
+  iterable: AsyncIterable<AgentEvent>
+): Promise<AgentEvent[]> {
+  const events: AgentEvent[] = [];
+  for await (const event of iterable) events.push(event);
+  return events;
+}
+
+function textOf(events: AgentEvent[]): string {
+  return events
+    .filter((event) => event.kind === 'text')
+    .map((event) => event.content ?? '')
+    .join('\n');
+}
+
+async function waitFor(
+  check: () => boolean,
+  timeoutMs = 5000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('等待测试条件超时');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe('S6 Cursor SDK 运行时：JSONL 子进程契约', () => {
+  it('detect 返回 mock 版本，能力列表来自 models.list', async () => {
+    const runtime = makeRuntime();
+    const status = await runtime.detect();
+    expect(status.ready).toBe(true);
+    expect(status.version).toBe('mock-sdk-1.0');
+
+    const capabilities = await runtime.listCapabilities({ cwd: CWD });
+    expect(capabilities.agentId).toBe('cursor');
+    expect(capabilities.runtimeKind).toBe('cursor-sdk');
+    expect(capabilities.implementation).toBe('cursor-sdk-worker');
+    expect(capabilities.providerLabel).toBe('Cursor');
+    expect(capabilities.source).toBe('worker');
+    expect(capabilities.supportsResume).toBe(true);
+    expect(capabilities.models.map((model) => model.id)).toEqual([
+      'mock-model-a',
+      'mock-model-b',
+    ]);
+  });
+
+  it('open 连续两轮保留上下文并透传模型，多会话互不串扰', async () => {
+    const runtime = makeRuntime();
+    const refs: string[] = [];
+    const session = await runtime.openSession(
+      sessionOptions({
+        nbotSessionId: 'open-1',
+        model: 'mock-model-b',
+        onExternalRef: (ref) => {
+          refs.push(ref);
+        },
+      })
+    );
+    expect(session.runtimeKind).toBe('cursor-sdk');
+    expect(session.implementation).toBe('cursor-sdk-worker');
+    expect(session.externalRef.length).toBeGreaterThan(0);
+    expect(refs).toEqual([session.externalRef]);
+
+    const first = await collect(
+      session.send({
+        text: 'alpha-turn-one',
+        workflowSkill: 'auto',
+        runId: 'run-1',
+      })
+    );
+    expect(textOf(first)).toContain('第 1 轮');
+    expect(textOf(first)).toContain('模型：mock-model-b');
+    expect(first.some((event) => event.kind === 'usage')).toBe(true);
+    expect(first.some((event) => event.kind === 'done')).toBe(true);
+
+    const second = await collect(
+      session.send({
+        text: 'beta-turn-two',
+        workflowSkill: 'auto',
+        runId: 'run-2',
+      })
+    );
+    expect(textOf(second)).toContain('第 2 轮');
+    expect(textOf(second)).toContain('alpha-turn-one');
+    expect(second.find((event) => event.kind === 'done')?.runId).toBe('run-2');
+
+    const other = await runtime.openSession(
+      sessionOptions({ nbotSessionId: 'open-2' })
+    );
+    const otherEvents = await collect(
+      other.send({ text: 'other-session', workflowSkill: 'auto' })
+    );
+    expect(textOf(otherEvents)).toContain('第 1 轮');
+    expect(textOf(otherEvents)).not.toContain('alpha-turn-one');
+
+    await other.close();
+    expect(runtime.isRunning()).toBe(true);
+    await session.close();
+    expect(runtime.isRunning()).toBe(false);
+  });
+
+  it('resume 同一 externalRef 跨子进程恢复三轮上下文且不新建', async () => {
+    const runtime = makeRuntime();
+    const session = await runtime.openSession(
+      sessionOptions({ nbotSessionId: 'resume-1', model: 'mock-model-b' })
+    );
+    await collect(session.send({ text: 'resume-one', workflowSkill: 'auto' }));
+    await collect(session.send({ text: 'resume-two', workflowSkill: 'auto' }));
+    const ref = session.externalRef;
+    expect(runtime.childPid).toBeTypeOf('number');
+
+    // 模拟空闲回收/SDK 进程重启：只杀子进程，保留 externalRef
+    await runtime.shutdown();
+    expect(runtime.isRunning()).toBe(false);
+
+    const resumed = await runtime.resumeSession(
+      ref,
+      sessionOptions({ nbotSessionId: 'resume-1', model: 'mock-model-a' })
+    );
+    expect(resumed.externalRef).toBe(ref);
+    const events = await collect(
+      resumed.send({ text: 'resume-three', workflowSkill: 'auto' })
+    );
+    const text = textOf(events);
+    expect(text).toContain('第 3 轮');
+    expect(text).toContain('模型：mock-model-a');
+    expect(text).toContain('resume-one');
+    expect(text).toContain('resume-two');
+    expect(events.some((event) => event.kind === 'done')).toBe(true);
+  });
+
+  it('resume 未知引用显式报 CURSOR_SESSION_NOT_FOUND，绝不静默新建', async () => {
+    const runtime = makeRuntime();
+    await expect(
+      runtime.resumeSession('missing-ref', sessionOptions())
+    ).rejects.toMatchObject({ code: 'CURSOR_SESSION_NOT_FOUND' });
+    // 子进程仍可用，但运行时没有偷偷创建会话
+    expect(runtime.isRunning()).toBe(true);
+  });
+
+  it('审批保留 provider optionId：allow 本次可见 diff，reject 零写入', async () => {
+    const runtime = makeRuntime();
+    const session = await runtime.openSession(
+      sessionOptions({ nbotSessionId: 'approval-1' })
+    );
+    const captured: {
+      allow?: NativeApprovalRequest;
+      reject?: NativeApprovalRequest;
+    } = {};
+
+    const allowEvents = await collect(
+      session.send({
+        text: 'needs-approval 写入文件',
+        workflowSkill: 'auto',
+        requestApproval: async (request) => {
+          captured.allow = request;
+          return { decision: 'approve' };
+        },
+      })
+    );
+    expect(captured.allow?.actionType).toBe('file_write');
+    expect(captured.allow?.targetPath).toContain('mock-approval.txt');
+    expect(captured.allow?.diffText).toContain('+++ b/mock-approval.txt');
+    expect(captured.allow?.options.map((option) => option.optionId)).toEqual([
+      'opt-allow-once',
+      'opt-allow-always',
+      'opt-reject-once',
+    ]);
+    const approvalEvents = allowEvents.filter(
+      (event) => event.kind === 'approval_request'
+    );
+    expect(approvalEvents).toHaveLength(1);
+    expect(allowEvents.some((event) => event.kind === 'diff')).toBe(true);
+    expect(textOf(allowEvents)).toContain('已模拟写入');
+    expect(textOf(allowEvents)).toContain('opt-allow-once');
+
+    const rejectEvents = await collect(
+      session.send({
+        text: 'needs-approval 再次写入',
+        workflowSkill: 'auto',
+        requestApproval: async (request) => {
+          captured.reject = request;
+          return { decision: 'reject', feedback: '测试拒绝' };
+        },
+      })
+    );
+    expect(captured.reject).toBeDefined();
+    expect(rejectEvents.some((event) => event.kind === 'diff')).toBe(false);
+    expect(rejectEvents.some((event) => event.kind === 'tool_call')).toBe(false);
+    expect(textOf(rejectEvents)).toContain('未执行任何写入');
+    expect(textOf(rejectEvents)).toContain('opt-reject-once');
+  });
+
+  it('cancel 停止慢速当前轮，随后下一轮可继续', async () => {
+    const runtime = makeRuntime();
+    const session = await runtime.openSession(
+      sessionOptions({ nbotSessionId: 'cancel-1' })
+    );
+    const events: AgentEvent[] = [];
+    const turnTask = (async () => {
+      for await (const event of session.send({
+        text: 'slow 长任务',
+        workflowSkill: 'auto',
+      })) {
+        events.push(event);
+      }
+    })();
+
+    await waitFor(() => events.length > 0);
+    await session.cancel();
+    await turnTask;
+
+    const done = events.find((event) => event.kind === 'done');
+    expect(done).toBeDefined();
+    expect(
+      done?.payload?.cancelled === true ||
+        (done?.content ?? '').includes('取消')
+    ).toBe(true);
+
+    const nextEvents = await collect(
+      session.send({ text: '下一轮正常执行', workflowSkill: 'auto' })
+    );
+    const nextText = textOf(nextEvents);
+    expect(nextText).toContain('第 2 轮');
+    expect(nextEvents.some((event) => event.kind === 'done')).toBe(true);
+  });
+
+  it('close 回收子进程，不残留进程树', async () => {
+    const runtime = makeRuntime();
+    await runtime.detect();
+    expect(runtime.isRunning()).toBe(true);
+    expect(runtime.childPid).toBeTypeOf('number');
+
+    const session = await runtime.openSession(sessionOptions());
+    await session.close();
+    expect(runtime.isRunning()).toBe(false);
+    expect(runtime.childPid).toBeNull();
+  });
+
+  it('SDK 缺失时 fail-closed：detect/list/open/resume 均给 CURSOR_SDK_UNAVAILABLE', async () => {
+    const runtime = new CursorSdkRuntime({
+      command: process.execPath,
+      args: [fixturePath, '--unavailable'],
+    });
+    runtimes.push(runtime);
+
+    const status = await runtime.detect();
+    expect(status.ready).toBe(false);
+    expect(status.reason).toContain('CURSOR_SDK_UNAVAILABLE');
+
+    const capabilities = await runtime.listCapabilities({ cwd: CWD });
+    expect(capabilities.source).toBe('default');
+    expect(capabilities.reason).toContain('CURSOR_SDK_UNAVAILABLE');
+
+    await expect(runtime.openSession(sessionOptions())).rejects.toMatchObject({
+      code: 'CURSOR_SDK_UNAVAILABLE',
+    });
+    await expect(
+      runtime.resumeSession('any-ref', sessionOptions())
+    ).rejects.toMatchObject({ code: 'CURSOR_SDK_UNAVAILABLE' });
+    expect(runtime.isRunning()).toBe(false);
+  });
+});

@@ -1,0 +1,325 @@
+/**
+ * 会话生命周期管理（packages/worker）
+ * 职责：nbotSessionId -> AgentSession 映射、单活动轮次、挂起审批/提问保活、
+ * 真正空闲 30 分钟后回收运行时进程，并在断线/停机时安全收尾。
+ */
+import type { TurnInput, AgentEvent, AgentRuntime, AgentSession, QuestionAnswerInput, ApprovalDecisionInput, SessionOptions } from './types.js';
+import { RuntimeError } from './types.js';
+
+export interface SessionManagerOptions {
+  /** 真正空闲回收阈值；默认 30 分钟 */
+  idleTimeoutMs?: number;
+  /** 测试注入时钟 */
+  now?: () => number;
+  onIdleClose?: (nbotSessionId: string) => void;
+}
+
+interface SessionEntry {
+  nbotSessionId: string;
+  runtime: AgentRuntime;
+  session: AgentSession;
+  lastActivityAt: number;
+  activeTurn: boolean;
+  pendingApprovals: Set<string>;
+  pendingQuestions: Set<string>;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+async function closeQuietly(session: AgentSession): Promise<void> {
+  try {
+    await session.close();
+  } catch {
+    // 回收失败不阻塞其他会话
+  }
+}
+
+export class SessionManager {
+  private readonly entries = new Map<string, SessionEntry>();
+  private readonly idleTimeoutMs: number;
+  private readonly now: () => number;
+  private readonly onIdleClose?: (nbotSessionId: string) => void;
+  private closed = false;
+
+  constructor(options: SessionManagerOptions = {}) {
+    this.idleTimeoutMs = options.idleTimeoutMs ?? 30 * 60 * 1000;
+    this.now = options.now ?? (() => Date.now());
+    this.onIdleClose = options.onIdleClose;
+  }
+
+  public get(nbotSessionId: string): AgentSession | null {
+    return this.entries.get(nbotSessionId)?.session ?? null;
+  }
+
+  public getRuntime(nbotSessionId: string): AgentRuntime | null {
+    return this.entries.get(nbotSessionId)?.runtime ?? null;
+  }
+
+  public size(): number {
+    return this.entries.size;
+  }
+
+  /** 打开新原生会话；同 NBot 会话已有旧实例时先安全关闭 */
+  public async open(
+    runtime: AgentRuntime,
+    options: SessionOptions
+  ): Promise<AgentSession> {
+    this.assertNotClosed();
+    await this.close(options.nbotSessionId);
+    const session = await runtime.openSession(options);
+    this.register(runtime, session, options.nbotSessionId);
+    return session;
+  }
+
+  /** 按原生引用续接；失败显式上抛，绝不静默新建 */
+  public async resume(
+    runtime: AgentRuntime,
+    ref: string,
+    options: SessionOptions
+  ): Promise<AgentSession> {
+    this.assertNotClosed();
+    if (!ref.trim()) {
+      throw new RuntimeError(
+        'SESSION_REF_REQUIRED',
+        '缺少原生会话引用，无法续接；请新建会话或确认是否改用摘要交接'
+      );
+    }
+    await this.close(options.nbotSessionId);
+    const session = await runtime.resumeSession(ref, options);
+    this.register(runtime, session, options.nbotSessionId);
+    return session;
+  }
+
+  /** 复用同一原生会话；不存在时按 resumeRef 续接或新建 */
+  public async ensure(
+    runtime: AgentRuntime,
+    options: SessionOptions,
+    resumeRef?: string | null
+  ): Promise<AgentSession> {
+    const existing = this.entries.get(options.nbotSessionId);
+    if (existing && existing.session.runtimeKind === runtime.runtimeKind) {
+      this.touch(existing);
+      return existing.session;
+    }
+    if (resumeRef && resumeRef.trim()) {
+      // 续接失败时显式提示，由上层决定摘要交接，不静默新建
+      return this.resume(runtime, resumeRef, options);
+    }
+    return this.open(runtime, options);
+  }
+
+  /** 执行一轮；同一会话只允许一个活动轮次 */
+  public async *runTurn(
+    nbotSessionId: string,
+    input: TurnInput
+  ): AsyncIterable<AgentEvent> {
+    this.assertNotClosed();
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) {
+      throw new RuntimeError('SESSION_NOT_FOUND', '会话运行时不存在，请重新派活');
+    }
+    if (entry.activeTurn) {
+      throw new RuntimeError('SESSION_BUSY', '该会话已有任务在运行，请先停止或等待完成');
+    }
+    entry.activeTurn = true;
+    this.clearIdleTimer(entry);
+    try {
+      for await (const ev of entry.session.send(input)) {
+        entry.lastActivityAt = this.now();
+        yield ev;
+      }
+    } finally {
+      entry.activeTurn = false;
+      this.touch(entry);
+    }
+  }
+
+  public async respondApproval(
+    nbotSessionId: string,
+    reqId: string,
+    decision: ApprovalDecisionInput
+  ): Promise<void> {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) {
+      throw new RuntimeError('SESSION_NOT_FOUND', '审批对应的会话运行时已失效');
+    }
+    entry.pendingApprovals.delete(reqId);
+    await entry.session.respondApproval(reqId, decision);
+    this.touch(entry);
+  }
+
+  public markApprovalPending(nbotSessionId: string, reqId: string): void {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) return;
+    entry.pendingApprovals.add(reqId);
+    this.clearIdleTimer(entry);
+  }
+
+  /** 审批已由外部通道解除时清理挂起标记，允许进入空闲回收 */
+  public clearApprovalPending(nbotSessionId: string, reqId: string): void {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) return;
+    entry.pendingApprovals.delete(reqId);
+    this.touch(entry);
+  }
+
+  public async respondQuestion(
+    nbotSessionId: string,
+    reqId: string,
+    answer: QuestionAnswerInput
+  ): Promise<void> {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) {
+      throw new RuntimeError('SESSION_NOT_FOUND', '提问对应的会话运行时已失效');
+    }
+    if (!entry.session.respondQuestion) {
+      throw new RuntimeError('QUESTION_UNSUPPORTED', '该通道不支持结构化提问');
+    }
+    entry.pendingQuestions.delete(reqId);
+    await entry.session.respondQuestion(reqId, answer);
+    this.touch(entry);
+  }
+
+  public markQuestionPending(nbotSessionId: string, reqId: string): void {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) return;
+    entry.pendingQuestions.add(reqId);
+    this.clearIdleTimer(entry);
+  }
+
+  /** 提问已由外部通道解除时清理挂起标记 */
+  public clearQuestionPending(nbotSessionId: string, reqId: string): void {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) return;
+    entry.pendingQuestions.delete(reqId);
+    this.touch(entry);
+  }
+
+  public async cancel(nbotSessionId: string): Promise<void> {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) return;
+    try {
+      await entry.session.cancel();
+    } finally {
+      entry.pendingApprovals.clear();
+      entry.pendingQuestions.clear();
+      this.touch(entry);
+    }
+  }
+
+  public async close(nbotSessionId: string): Promise<void> {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) return;
+    this.entries.delete(nbotSessionId);
+    this.clearIdleTimer(entry);
+    await closeQuietly(entry.session);
+  }
+
+  /** 断线/停机：关闭全部运行时并清理挂起请求 */
+  public async closeAll(reason: string): Promise<void> {
+    this.closed = true;
+    const all = [...this.entries.values()];
+    this.entries.clear();
+    await Promise.all(
+      all.map(async (entry) => {
+        this.clearIdleTimer(entry);
+        try {
+          await entry.session.cancel();
+        } catch {
+          // 忽略取消失败，继续关闭
+        }
+        await closeQuietly(entry.session);
+      })
+    );
+    void reason;
+  }
+
+  /** 立即触发到期的空闲回收（测试用；生产由定时器驱动） */
+  public async sweepIdle(): Promise<string[]> {
+    const now = this.now();
+    const closedIds: string[] = [];
+    for (const entry of [...this.entries.values()]) {
+      if (
+        !entry.activeTurn &&
+        entry.pendingApprovals.size === 0 &&
+        entry.pendingQuestions.size === 0 &&
+        now - entry.lastActivityAt >= this.idleTimeoutMs
+      ) {
+        closedIds.push(entry.nbotSessionId);
+        await this.close(entry.nbotSessionId);
+        this.onIdleClose?.(entry.nbotSessionId);
+      }
+    }
+    return closedIds;
+  }
+
+  /** 会话是否仍在活动（轮次或挂起请求），供健康检查/回收判断 */
+  public hasActiveWork(nbotSessionId: string): boolean {
+    const entry = this.entries.get(nbotSessionId);
+    if (!entry) return false;
+    return (
+      entry.activeTurn ||
+      entry.pendingApprovals.size > 0 ||
+      entry.pendingQuestions.size > 0
+    );
+  }
+
+  private register(
+    runtime: AgentRuntime,
+    session: AgentSession,
+    nbotSessionId: string
+  ): void {
+    const entry: SessionEntry = {
+      nbotSessionId,
+      runtime,
+      session,
+      lastActivityAt: this.now(),
+      activeTurn: false,
+      pendingApprovals: new Set(),
+      pendingQuestions: new Set(),
+      idleTimer: null,
+    };
+    this.entries.set(nbotSessionId, entry);
+    this.touch(entry);
+  }
+
+  private touch(entry: SessionEntry): void {
+    entry.lastActivityAt = this.now();
+    this.clearIdleTimer(entry);
+    if (
+      this.closed ||
+      entry.activeTurn ||
+      entry.pendingApprovals.size > 0 ||
+      entry.pendingQuestions.size > 0
+    ) {
+      return;
+    }
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = null;
+      if (
+        entry.activeTurn ||
+        entry.pendingApprovals.size > 0 ||
+        entry.pendingQuestions.size > 0
+      ) {
+        this.touch(entry);
+        return;
+      }
+      void this.close(entry.nbotSessionId).then(() => {
+        this.onIdleClose?.(entry.nbotSessionId);
+      });
+    }, this.idleTimeoutMs);
+    entry.idleTimer.unref?.();
+  }
+
+  private clearIdleTimer(entry: SessionEntry): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+  }
+
+  private assertNotClosed(): void {
+    if (this.closed) {
+      throw new RuntimeError('SESSION_MANAGER_CLOSED', '本地 Worker 已断开，运行时不可用');
+    }
+  }
+}

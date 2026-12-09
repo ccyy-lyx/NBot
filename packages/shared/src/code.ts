@@ -55,6 +55,8 @@ export interface CodeAgentStatusDto {
   reasoningEfforts?: string[];
   modelListSource?: 'acp' | 'cli' | 'default';
   modelListNote?: string;
+  /** S1：原生能力目录缓存（模型/模式/动作/提问与续接支持） */
+  capabilities?: CodeAgentCapabilitiesDto;
 }
 
 /** 已授权本地项目目录展示结构 */
@@ -181,6 +183,16 @@ export const CodeSessionCreateReqSchema = z.object({
   permissionMode: CodePermissionModeSchema.optional(),
   modelId: z.string().trim().max(128).optional(),
   reasoningEffort: z.string().trim().max(16).optional(),
+  /** S3：新会话可选原生运行时；缺省按 Agent 通道选路 */
+  runtimeKind: z
+    .enum([
+      'acp',
+      'codex-app-server',
+      'opencode-server',
+      'cursor-sdk',
+      'dsh-sdk',
+    ])
+    .optional(),
 });
 export type CodeSessionCreateReq = z.infer<typeof CodeSessionCreateReqSchema>;
 
@@ -208,6 +220,10 @@ export type CodeSessionSwitchAgentReq = z.infer<
 /** M9：审批接口统一决议入参（服务端按审批 scope 校验允许值） */
 export const CodeApprovalDecisionReqSchema = z.object({
   decision: CodeApprovalDecisionSchema,
+  /** S3：provider 原始选项 ID（不伪造；缺省按 decision 映射） */
+  optionId: z.string().trim().max(128).optional(),
+  /** S3：拒绝并反馈原因 */
+  feedback: z.string().trim().max(2000).optional(),
 });
 export type CodeApprovalDecisionReq = z.infer<
   typeof CodeApprovalDecisionReqSchema
@@ -218,8 +234,32 @@ export const CodeSendMessageReqSchema = z.object({
   content: z.string(),
   workflowSkill: WorkflowSkillIdSchema.optional(),
   clientMsgId: z.string().trim().min(1, '缺少幂等消息标识').max(64),
+  /** S11：已上传到本机 NBot 数据目录的附件元数据（不存大文件内容） */
+  attachments: z
+    .array(
+      z.object({
+        id: z.string().trim().min(1).max(128),
+        name: z.string().trim().min(1).max(255),
+        mime: z.string().trim().min(1).max(128),
+        size: z.number().int().min(0).max(50 * 1024 * 1024),
+        localPath: z.string().max(2048).optional(),
+        remoteRef: z.string().max(2048).optional(),
+      })
+    )
+    .max(10)
+    .optional(),
 });
 export type CodeSendMessageReq = z.infer<typeof CodeSendMessageReqSchema>;
+
+/** S11：附件元数据（Hub 只临时中转，不长期保存文件内容） */
+export interface CodeAttachmentMetaDto {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  localPath?: string;
+  remoteRef?: string;
+}
 
 /** 审批决议入参 */
 export const ApprovalDecisionReqSchema = z.object({
@@ -294,8 +334,20 @@ export interface CodeSessionDto {
   pendingApprovalCount?: number;
   /** M9：默认完全访问；历史会话迁移为 approval */
   permissionMode?: CodePermissionMode;
+  /** S1：用户所选权限（与 permissionMode 兼容保留） */
+  requestedPermissionMode?: CodePermissionMode;
+  /** S1：目标通道实际可兑现的权限；无法兑现时为空并附原因 */
+  effectivePermissionMode?: CodePermissionMode | null;
   modelId?: string | null;
   reasoningEffort?: string | null;
+  /** S1：真实运行时通道与实现标识 */
+  runtimeKind?: RuntimeKind;
+  runtimeImpl?: string | null;
+  runtimeLabel?: string;
+  runtimeBadge?: CodeRuntimeBadgeKind;
+  runtimeReason?: string | null;
+  /** 脱敏后的 provider 元数据（严禁含 token/凭据） */
+  providerMeta?: Record<string, unknown>;
   agentSwitchedAt?: string | null;
   createdAt: string;
   updatedAt: string;
@@ -318,6 +370,8 @@ export interface CodeMessageDto {
   workflowSkill: WorkflowSkillId | null;
   content: string;
   events: CodeMessageEventItem[];
+  /** S11：附件元数据（不存大文件内容） */
+  attachments?: CodeAttachmentMetaDto[];
   clientMsgId: string | null;
   createdAt: string;
 }
@@ -330,6 +384,8 @@ export interface CodeApprovalDto {
   projectName?: string;
   agentId?: CodeAgentId;
   workerReqId: string;
+  /** S3：provider 原始请求 ID（与 workerReqId 区分） */
+  providerReqId?: string | null;
   actionType: CodeApprovalActionType;
   targetPath: string | null;
   diffText: string | null;
@@ -342,7 +398,20 @@ export interface CodeApprovalDto {
   /** 工作区外决议：once / always / deny */
   decisionKind?: 'once' | 'always' | 'deny' | null;
   ruleId?: string | null;
+  /** S3：provider 原生选项（kind/label/optionId），不裁剪 */
+  options?: CodeApprovalOptionDto[];
+  /** S3：本次决议采用的 provider 原始 optionId */
+  providerOptionId?: string | null;
+  /** S3：拒绝并反馈的原因 */
+  feedback?: string | null;
   createdAt: string;
+}
+
+/** S3：审批卡原生选项 */
+export interface CodeApprovalOptionDto {
+  kind: string;
+  label: string;
+  optionId: string;
 }
 
 /** M9：按工作区隔离的「总是允许」规则 */
@@ -407,4 +476,248 @@ export interface WorkflowBundleDto {
 export interface InjectWorkflowResp {
   copiedFiles: string[];
   skippedExistingFiles: string[];
+}
+
+/* ==========================================================================
+ * 原生运行时与持久事件契约（S1）
+ * 说明：以下类型被 Worker、Hub、Web 共用，严禁引入 provider 私有类型。
+ * ========================================================================== */
+
+/** 原生运行时类别；历史会话缺省按 acp 保持既有行为 */
+export const CODE_RUNTIME_KINDS = [
+  'acp',
+  'codex-app-server',
+  'opencode-server',
+  'cursor-sdk',
+  'dsh-sdk',
+] as const;
+export type RuntimeKind = (typeof CODE_RUNTIME_KINDS)[number];
+
+export const CODE_RUNTIME_LABELS: Record<RuntimeKind, string> = {
+  acp: 'ACP',
+  'codex-app-server': 'Codex app-server',
+  'opencode-server': 'OpenCode server',
+  'cursor-sdk': 'Cursor SDK',
+  'dsh-sdk': 'DeepSeek SDK',
+};
+
+/** 运行时徽标语义：原生 / 官方 ACP / 只读 CLI / 回退 */
+export const CODE_RUNTIME_BADGES = ['native', 'acp', 'cli', 'fallback'] as const;
+export type CodeRuntimeBadgeKind = (typeof CODE_RUNTIME_BADGES)[number];
+
+/** 会话/能力接口返回的实际运行通道 */
+export interface CodeRuntimeInfoDto {
+  runtimeKind: RuntimeKind;
+  /** 实现标识（例如 codex-app-server / opencode-server / claude-agent-acp） */
+  implementation: string;
+  label: string;
+  badge: CodeRuntimeBadgeKind;
+  /** 回退或不可用原因；正常原生通道为 null */
+  reason?: string | null;
+}
+
+/** 类型化原生动作描述（按通道、版本、宿主、权限声明支持状态） */
+export interface CodeAgentActionDto {
+  id: string;
+  label: string;
+  kind: 'command' | 'skill' | 'fork' | 'config' | 'question' | 'other';
+  /** 支持 / 待验证 / 不可用；不可用时必须给出原因 */
+  support: 'supported' | 'unverified' | 'unavailable';
+  reason?: string;
+  /** 可选的入参 JSON Schema，供前端渲染 */
+  inputSchema?: Record<string, unknown>;
+}
+
+/** 单个 Agent 的原生能力目录（读 Worker 缓存，不创建会话） */
+export interface CodeAgentCapabilitiesDto {
+  agentId: CodeAgentId;
+  runtimeKind: RuntimeKind;
+  implementation: string;
+  providerLabel: string;
+  models: CodeAgentModelDto[];
+  modes: string[];
+  efforts: string[];
+  actions: CodeAgentActionDto[];
+  supportsQuestions: boolean;
+  supportsFork: boolean;
+  supportsResume: boolean;
+  /** 空列表、离线、未登录或版本不支持时的原因 */
+  reason?: string;
+  fetchedAt: string;
+  /** worker：来自真实 Worker 探测；default：占位默认 */
+  source: 'worker' | 'default';
+}
+
+/** 持久化会话事件类型：旧 5 类保留，新增 6 类 */
+export const CODE_STREAM_EVENT_KINDS = [
+  'text',
+  'thought',
+  'tool_call',
+  'diff',
+  'done',
+  'error',
+  'plan',
+  'usage',
+  'question',
+  'subagent',
+  'approval_request',
+  'capability_update',
+  'status',
+] as const;
+export type CodeStreamEventKind = (typeof CODE_STREAM_EVENT_KINDS)[number];
+
+/** 单条会话事件（Hub 落库时分配 seq；Worker 提供稳定 eventId 供重发去重） */
+export interface CodeStreamEventDto {
+  sessionId: string;
+  seq: number;
+  eventId: string;
+  kind: CodeStreamEventKind;
+  content?: string;
+  title?: string;
+  targetPath?: string;
+  diffText?: string;
+  commandText?: string;
+  /** 类型化事件载荷（plan/usage/question/subagent 等） */
+  payload?: Record<string, unknown>;
+  runId?: string | null;
+  providerItemId?: string | null;
+  parentId?: string | null;
+  timestamp: string;
+}
+
+/** 历史补拉结果 */
+export interface CodeStreamReplayDto {
+  items: CodeStreamEventDto[];
+  lastSeq: number;
+  hasMore: boolean;
+}
+
+/** 结构化提问选项 */
+export interface CodeQuestionOptionDto {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+/** 结构化问题项（保留原生 question ID / option ID / 自定义答复） */
+export interface CodeQuestionItemDto {
+  id: string;
+  title: string;
+  message?: string;
+  required: boolean;
+  multiple: boolean;
+  allowCustom: boolean;
+  options: CodeQuestionOptionDto[];
+}
+
+/** 原生提问卡（阻塞式请求或原轮次结束后的后续消息） */
+export interface CodeQuestionDto {
+  id: string;
+  codeSessionId: string;
+  reqId: string;
+  title: string;
+  questions: CodeQuestionItemDto[];
+  responseMode: 'blocking' | 'followup';
+  status: 'pending' | 'answered' | 'closed';
+  answers?: Array<{
+    questionId: string;
+    optionIds?: string[];
+    text?: string;
+  }> | null;
+  closedReason?: string | null;
+  createdAt: string;
+  answeredAt?: string | null;
+}
+
+/** 回答问题入参：按题目 ID 保留原生选项 ID 与自定义答复 */
+export const CodeQuestionAnswerReqSchema = z.object({
+  answers: z
+    .array(
+      z.object({
+        questionId: z.string().trim().min(1).max(128),
+        optionIds: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+        text: z.string().max(4000).optional(),
+      })
+    )
+    .min(1, '至少回答一个问题')
+    .max(32),
+});
+export type CodeQuestionAnswerReq = z.infer<
+  typeof CodeQuestionAnswerReqSchema
+>;
+
+/** 补拉查询参数 */
+export const CodeEventsQuerySchema = z.object({
+  afterSeq: z.coerce.number().int().min(0).default(0),
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+});
+export type CodeEventsQuery = z.infer<typeof CodeEventsQuerySchema>;
+
+/** Worker 上报单条流事件时的载荷（Hub 负责分配 seq 与落库） */
+export interface CodeStreamIngestPayload {
+  sessionId: string;
+  eventId?: string;
+  kind: string;
+  content?: string;
+  title?: string;
+  targetPath?: string;
+  diffText?: string;
+  commandText?: string;
+  payload?: Record<string, unknown>;
+  runId?: string | null;
+  providerItemId?: string | null;
+  parentId?: string | null;
+  /** 旧协议结束帧附带的外部会话 ID */
+  externalSessionRef?: string | null;
+  /** 本帧完成后是否已可清理 Worker 待发记录（Hub 落库后 ACK） */
+  requiresAck?: boolean;
+}
+
+/** Hub 对 Worker 的持久化确认 */
+export interface CodeStreamAckPayload {
+  sessionId: string;
+  eventId: string;
+  seq: number;
+}
+
+/** Worker 执行一轮的原生载荷（Hub -> Worker） */
+export interface CodeRunTurnPayload {
+  sessionId: string;
+  projectId: string;
+  agentId: CodeAgentId;
+  cwd: string;
+  prompt: string;
+  workflowSkill: WorkflowSkillId;
+  permissionMode: CodePermissionMode;
+  runtimeKind?: RuntimeKind;
+  sessionRef?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  attachments?: Array<{
+    id: string;
+    name: string;
+    mime: string;
+    size: number;
+    localPath?: string;
+    remoteRef?: string;
+  }>;
+  handoffSummary?: string;
+}
+
+/** 审批卡按原生选项渲染与决议时使用的映射 */
+export function mapApprovalDecisionToOptionKind(
+  decision: CodeApprovalDecision
+): string {
+  switch (decision) {
+    case 'approve':
+    case 'allow_once':
+      return 'allow_once';
+    case 'always_allow':
+      return 'allow_always';
+    case 'reject':
+    case 'deny':
+      return 'reject_once';
+    case 'abort':
+      return 'abort';
+  }
 }

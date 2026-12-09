@@ -3,6 +3,7 @@
  * 职责：映射 worker_nodes、authorized_projects、code_sessions、code_messages、workflow_bundle_state 五张表。
  */
 import {
+  bigint,
   boolean,
   integer,
   jsonb,
@@ -53,6 +54,12 @@ export const codeSessions = pgTable('code_sessions', {
   modelId: varchar('model_id', { length: 128 }),
   reasoningEffort: varchar('reasoning_effort', { length: 16 }),
   agentSwitchedAt: timestamp('agent_switched_at', { withTimezone: true }),
+  /** S1：原生运行时绑定；历史会话默认 acp */
+  runtimeKind: varchar('runtime_kind', { length: 32 }).notNull().default('acp'),
+  runtimeImpl: varchar('runtime_impl', { length: 64 }),
+  providerMeta: jsonb('provider_meta').notNull().default({}),
+  requestedPermissionMode: varchar('requested_permission_mode', { length: 16 }),
+  effectivePermissionMode: varchar('effective_permission_mode', { length: 16 }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -66,8 +73,44 @@ export const codeMessages = pgTable('code_messages', {
   workflowSkill: varchar('workflow_skill', { length: 32 }),
   content: text('content').notNull(),
   eventsJson: jsonb('events_json').notNull().default([]),
+  attachments: jsonb('attachments').notNull().default([]),
   clientMsgId: varchar('client_msg_id', { length: 64 }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** S1：持久化会话事件（Hub 分配 seq；eventId 幂等去重，供断线补拉） */
+export const codeSessionEvents = pgTable('code_session_events', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  seq: bigint('seq', { mode: 'number' }).notNull(),
+  eventId: varchar('event_id', { length: 128 }).notNull(),
+  kind: varchar('kind', { length: 32 }).notNull(),
+  payload: jsonb('payload').notNull().default({}),
+  runId: varchar('run_id', { length: 128 }),
+  providerItemId: varchar('provider_item_id', { length: 128 }),
+  parentId: varchar('parent_id', { length: 128 }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** S1：结构化提问（阻塞式请求或后续消息） */
+export const codeQuestions = pgTable('code_questions', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  reqId: varchar('req_id', { length: 128 }).notNull(),
+  title: text('title').notNull(),
+  questionsJson: jsonb('questions_json').notNull().default([]),
+  responseMode: varchar('response_mode', { length: 16 })
+    .notNull()
+    .default('blocking'),
+  status: varchar('status', { length: 16 }).notNull().default('pending'),
+  answersJson: jsonb('answers_json'),
+  closedReason: text('closed_reason'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  answeredAt: timestamp('answered_at', { withTimezone: true }),
 });
 
 export const workflowBundleState = pgTable('workflow_bundle_state', {
