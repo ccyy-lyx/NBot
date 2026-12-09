@@ -42,19 +42,21 @@
 
 | 编号 | 功能模块 | 切片标题 | 仓库/端 | 前置 | 做完你能看到/点到什么（人话） | 状态 | 验收证据 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| S1 | M1 运行前置 | Windows 命令探测修复 | `packages/worker` | — | Windows 下 `codex` 不再被 npm 无扩展名 shim 抢占；真实 Codex 能启动，而不是 `JSONL_RPC_EXITED` | 自测通过 | 2026-12-09：`npx vitest run packages/worker/tests/binaryDetect.test.ts` 2/2 通过；`codexAppServerRuntime.test.ts` 8/8 通过；`@nbot/worker` typecheck 通过 |
-| S2 | M1 运行前置 | 主力电脑离线禁用新建/添加入口 | `apps/web` | — | 离线时「新建会话」「添加工作区」置灰并写明原因；在线自动恢复；历史浏览不受影响 | 自测通过 | 2026-12-09：`codeOfflineGates.test.tsx` 4/4；`sidebarNav`/`codeWorkspaceRedesign`/`codeMobileUi`/`codeRuntimeUi` 20/20；`@nbot/web` typecheck 通过 |
-| S3 | M2 运行中体验 | 运行中三选一 + 客户端排队（先止血） | `apps/web` | — | 运行中发消息先选「排队（默认）/ 打断并发送」；可看排队列表并删除；当前轮结束后按顺序自动发送 | 自测通过 | 2026-12-09：`codeSendQueue.test.tsx` 4/4、`codeQueueComposer.test.tsx` 4/4；既有 Code UI 回归 19/19；`@nbot/web` typecheck 与定向 eslint 通过 |
-| S4 | M2 运行中体验 | 审批/提问卡生命周期收口 | `apps/server` + `apps/web` | — | 停止会话或主力电脑断线时，审批卡与提问卡同时失效；再点批准返回 409；卡片不再「点了才失效」 | 自测通过 | 2026-12-09：`codeQuestionLifecycle.test.ts` 1/1；`codeApprovals`/`codeCore` 回归 2/2；`@nbot/server` typecheck 通过 |
+| S1 | M1 运行前置 | Windows 命令探测修复 | `packages/worker` | — | Windows 下 `codex` 不再被 npm 无扩展名 shim 抢占；真实 Codex 能启动，而不是 `JSONL_RPC_EXITED` | 待人工测试 | 2026-12-09：`npx vitest run packages/worker/tests/binaryDetect.test.ts` 2/2 通过；`codexAppServerRuntime.test.ts` 8/8 通过；`@nbot/worker` typecheck 通过 |
+| S2 | M1 运行前置 | 主力电脑离线禁用新建/添加入口 | `apps/web` | — | 离线时「新建会话」「添加工作区」置灰并写明原因；在线自动恢复；历史浏览不受影响 | 待人工测试 | 2026-12-09：`codeOfflineGates.test.tsx` 4/4；`sidebarNav`/`codeWorkspaceRedesign`/`codeMobileUi`/`codeRuntimeUi` 20/20；`@nbot/web` typecheck 通过 |
+| S3 | M2 运行中体验 | 运行中三选一 + 客户端排队（先止血） | `apps/web` | — | 运行中发消息先选「排队（默认）/ 打断并发送」；可看排队列表并删除；当前轮结束后按顺序自动发送 | 待人工测试 | 2026-12-09：`codeSendQueue.test.tsx` 4/4、`codeQueueComposer.test.tsx` 4/4；既有 Code UI 回归 19/19；`@nbot/web` typecheck 与定向 eslint 通过 |
+| S4 | M2 运行中体验 | 审批/提问卡生命周期收口 | `apps/server` + `apps/web` | — | 停止会话或主力电脑断线时，审批卡与提问卡同时失效；再点批准返回 409；卡片不再「点了才失效」 | 待人工测试 | 2026-12-09：`codeQuestionLifecycle.test.ts` 1/1；`codeApprovals`/`codeCore` 回归 2/2；`@nbot/server` typecheck 通过 |
 
 ### 2.2 断点续跑记录
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | —（尚未开工） |
-| 当前验收状态 | `待开工` |
-| 当前关联审查报告状态 | `未触发` |
-| 下一轮续跑入口 | `M1` / `S1` |
+| 最近停机模块与切片 | M1/M2 全部（S1–S4），`auto` 模式整批交付 |
+| 当前验收状态 | `待人工测试` |
+| 当前关联审查报告状态 | `未触发`（用户可运行 `wf-review`） |
+| 本轮改动摘要与人工前置项 | 4 个止血项全部实现并自测；无数据库迁移、无外部账号依赖；真实 Codex 启动需在主力电脑上复验 |
+| 已启用外部降级占位 / 遗留说明 | 无；Codex shim 修复已直接覆盖真实路径 |
+| 下一轮续跑入口 | 人工验收 S1–S4；通过后标记 `已验收`。完整队列/steer 等后续项仍在优化清单 |
 | 更新日期 | 2026-12-09 |
 
 ---

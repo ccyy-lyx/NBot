@@ -11,6 +11,7 @@ export default tseslint.config(
       '**/dist/**',
       '**/build/**',
       '**/coverage/**',
+      'tmp/**',
       '.docs/**',
       '.agents/**',
       'apps/desktop/src-tauri/**',
