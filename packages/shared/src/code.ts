@@ -258,7 +258,7 @@ export const CodeSessionCreateReqSchema = z.object({
   /** M9：新建会话默认完全访问；模型/思考强度为空时使用该 Agent 默认值 */
   permissionMode: CodePermissionModeSchema.optional(),
   modelId: z.string().trim().max(128).optional(),
-  reasoningEffort: z.string().trim().max(64).optional(),
+  reasoningEffort: z.string().trim().max(128).optional(),
   /** 模型级档位：Reasoning / Context / Fast 等 */
   modelOptions: z.array(CodeModelOptionSelectionSchema).max(16).optional(),
   /** S3：新会话可选原生运行时；缺省按 Agent 通道选路 */
@@ -277,7 +277,7 @@ export type CodeSessionCreateReq = z.infer<typeof CodeSessionCreateReqSchema>;
 /** M9：会话中途调整模型 / 思考强度 / 权限 / 工作流 */
 export const CodeSessionSettingsReqSchema = z.object({
   modelId: z.string().trim().max(128).optional(),
-  reasoningEffort: z.string().trim().max(64).optional(),
+  reasoningEffort: z.string().trim().max(128).optional(),
   /** 模型级档位：Reasoning / Context / Fast 等 */
   modelOptions: z.array(CodeModelOptionSelectionSchema).max(16).optional(),
   permissionMode: CodePermissionModeSchema.optional(),
@@ -291,7 +291,7 @@ export type CodeSessionSettingsReq = z.infer<
 export const CodeSessionSwitchAgentReqSchema = z.object({
   agentId: CodeAgentIdSchema,
   modelId: z.string().trim().max(128).optional(),
-  reasoningEffort: z.string().trim().max(64).optional(),
+  reasoningEffort: z.string().trim().max(128).optional(),
   /** 模型级档位：切换 Agent 时一并带上新助手的档位 */
   modelOptions: z.array(CodeModelOptionSelectionSchema).max(16).optional(),
 });

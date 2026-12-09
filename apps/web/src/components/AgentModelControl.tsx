@@ -64,6 +64,15 @@ function agentInitials(id: CodeAgentId): string {
   return name.slice(0, 2);
 }
 
+/** 模型档位按 id 排序后比较，避免数组顺序造成误判 */
+function selectionKey(
+  selections: CodeModelOptionSelection[] | undefined
+): string {
+  return JSON.stringify(
+    [...(selections ?? [])].sort((a, b) => a.id.localeCompare(b.id))
+  );
+}
+
 function ruleText(rule: CodePermissionRuleDto): string {
   if (rule.actionType === 'terminal_exec') {
     return rule.commandText ?? '终端命令';
@@ -237,18 +246,28 @@ export function AgentModelControl({
     const reasoningSelection = draftModelOptions.find(
       (option) => option.id === 'reasoningEffort'
     );
+    const reasoningValue =
+      typeof reasoningSelection?.value === 'string'
+        ? reasoningSelection.value
+        : undefined;
+    const modelIdChanged = draftModelId !== (session.modelId ?? '');
+    const optionsChanged =
+      selectionKey(draftModelOptions) !== selectionKey(session.modelOptions);
+    const params: CodeAgentSettingsParams = {
+      agentId: draftAgentId,
+      permissionMode: draftPermission,
+    };
+    // 只提交真正变化的字段；权限-only 不把旧模型/旧档位重新发回，避免被旧目录卡住
+    if (modelIdChanged) params.modelId = draftModelId || undefined;
+    if (optionsChanged) params.modelOptions = draftModelOptions;
+    if (
+      reasoningValue &&
+      (optionsChanged || reasoningValue !== (session.reasoningEffort ?? ''))
+    ) {
+      params.reasoningEffort = reasoningValue;
+    }
     try {
-      await onApply({
-        agentId: draftAgentId,
-        modelId: draftModelId || undefined,
-        // 旧字段保留兼容；Hub 会优先按 modelOptions 校验
-        reasoningEffort:
-          typeof reasoningSelection?.value === 'string'
-            ? reasoningSelection.value
-            : undefined,
-        modelOptions: draftModelOptions,
-        permissionMode: draftPermission,
-      });
+      await onApply(params);
       setOpen(false);
     } catch (err) {
       setError(

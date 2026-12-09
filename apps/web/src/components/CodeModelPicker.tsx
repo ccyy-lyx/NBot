@@ -47,7 +47,7 @@ function optionsForModel(
   model: CodeAgentModelDto,
   legacyReasoningEfforts?: string[]
 ): CodeModelOptionDescriptorDto[] {
-  if (model.options !== undefined) return model.options;
+  if (model.options != null) return model.options;
   if (!legacyReasoningEfforts || legacyReasoningEfforts.length === 0) return [];
   return [
     {

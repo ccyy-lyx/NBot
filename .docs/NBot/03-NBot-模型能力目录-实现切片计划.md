@@ -65,8 +65,8 @@
 | --- | --- |
 | 最近停机模块与切片 | M1 / S3（M1 三片自测通过，待内部自审后推进 S4） |
 | 当前验收状态 | `自测通过` |
-| 当前关联审查报告状态 | `未触发` |
-| 本轮改动摘要与人工前置项 | S1：共享 DTO、Codex 解析/协议、SessionManager 切档；S2：能力接口缓存 options/catalog、会话 `model_options` 落库与按模型校验、Hub 内存/DB 快照合并；S3：新增 `CodeModelPicker`，草稿页/会话弹层接入，支持六档/五档、Context/Fast、空态/过期/刷新 |
+| 当前关联审查报告状态 | M1 独立只读自审：`NO-GO` → 已修复 `5112bf4`，等待复评 |
+| 本轮改动摘要与人工前置项 | S1：共享 DTO、Codex 解析/协议、SessionManager 切档；S2：能力接口缓存 options/catalog、会话 `model_options` 落库与按模型校验、Hub 内存/DB 快照合并；S3：新增 `CodeModelPicker`，草稿页/会话弹层接入；另按自审修复跨 Agent 复用、切换 runtime_kind、失败缓存、chips 串档、standard 清除等问题 |
 | 已启用外部降级占位 / 遗留说明 | `@cursor/sdk` 未安装、`cursor-agent` 未登录；S4 需按 CLI 回退验证 |
 | 下一轮续跑入口 | `S4` |
 | 更新日期 | 2026-12-09 |

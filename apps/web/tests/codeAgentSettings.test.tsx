@@ -372,8 +372,8 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
         within(dialog).getByRole('button', { name: '应用设置' })
       );
       await waitFor(() => expect(captured.patchBody).not.toBeNull());
-      expect(captured.patchBody?.modelId).toBe('');
-      expect(captured.patchBody?.modelOptions).toEqual([]);
+      expect(captured.patchBody?.modelId).toBeUndefined();
+      expect(captured.patchBody?.modelOptions).toBeUndefined();
     } finally {
       fetchMock.mockRestore();
     }

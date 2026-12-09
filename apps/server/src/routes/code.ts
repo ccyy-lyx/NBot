@@ -215,7 +215,7 @@ function assertModelOptions(
 ): void {
   if (!options || options.length === 0) return;
   // 旧 Worker/旧缓存没有 options 字段：无法校验，按旧逻辑放行
-  if (!model || model.options === undefined) return;
+  if (!model || model.options == null) return;
   const descriptors = model.options;
   if (descriptors.length === 0) {
     throw new AppError({
@@ -987,7 +987,9 @@ export function registerCodeRoutes(
           userMessage: '请先选择模型，再设置思考强度、上下文或快速档',
         });
       }
-      assertModelOptions(selectedModel, nextSelections);
+      if (body.modelOptions !== undefined) {
+        assertModelOptions(selectedModel, nextSelections);
+      }
       const modelDeclaresReasoning = selectedModel?.options?.some(
         (option) => option.role === 'reasoning' && (option.values?.length ?? 0) > 0
       );

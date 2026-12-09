@@ -29,6 +29,7 @@ import {
   type CodePermissionRuleDto,
   type CodeQuestionDto,
   type CodeSessionDto,
+  type CodeSessionSettingsReq,
   type CodeStreamEventDto,
   type CodeWorkspaceStatusDto,
   type ConversationDto,
@@ -851,12 +852,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
         return;
       }
 
-      const updated = await api.updateCodeSessionSettings(session.id, {
-        modelId: params.modelId ?? '',
-        reasoningEffort: params.reasoningEffort ?? '',
-        modelOptions: params.modelOptions,
+      const updateBody: CodeSessionSettingsReq = {
         permissionMode: params.permissionMode,
-      });
+      };
+      if (params.modelId !== undefined) updateBody.modelId = params.modelId;
+      if (params.reasoningEffort !== undefined) {
+        updateBody.reasoningEffort = params.reasoningEffort;
+      }
+      if (params.modelOptions !== undefined) {
+        updateBody.modelOptions = params.modelOptions;
+      }
+      const updated = await api.updateCodeSessionSettings(session.id, updateBody);
       applySession(updated);
       showToast('已更新会话设置', '模型、档位与权限已保存，后续操作按新设置执行');
     },

@@ -345,13 +345,15 @@ describe('S2 Codex app-server 原生运行时契约', () => {
         session.send({ text: '快速', workflowSkill: 'auto' })
       );
       expect(textOf(events)).toContain('serviceTier=fast');
+      expect(textOf(events)).toContain('serviceTierCleared=false');
       await session.setOptions?.({
         modelOptions: [{ id: 'speed', value: 'standard' }],
       });
       events = await collect(
         session.send({ text: '标准', workflowSkill: 'auto' })
       );
-      expect(textOf(events)).toContain('serviceTier=default');
+      expect(textOf(events)).toContain('serviceTier=standard');
+      expect(textOf(events)).toContain('serviceTierCleared=true');
     } finally {
       await session.close();
     }

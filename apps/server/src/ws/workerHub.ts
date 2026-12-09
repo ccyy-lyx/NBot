@@ -213,7 +213,8 @@ export class WorkerHub {
         agentId,
         ...(cwd ? { cwd } : {}),
         refresh: true,
-      }
+      },
+      10_000
     ).finally(() => {
       this.capabilityProbes.delete(key);
     });
@@ -375,7 +376,8 @@ export class WorkerHub {
   /** 向在线本地 Worker 发起带超时的 RPC 请求（工作流刷新/安全接入等） */
   public callWorkerRpc<T = unknown>(
     method: string,
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    timeoutMs = RPC_TIMEOUT_MS
   ): Promise<T> {
     if (!this.isOnline() || !this.socket) {
       return Promise.reject(
@@ -399,7 +401,7 @@ export class WorkerHub {
             userMessage: '主力电脑响应超时，请确认开发电脑在线后重试',
           })
         );
-      }, RPC_TIMEOUT_MS);
+      }, timeoutMs);
 
       this.pendingRpcs.set(reqId, {
         resolve: (v) => resolve(v as T),

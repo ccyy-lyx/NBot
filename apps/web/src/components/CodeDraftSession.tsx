@@ -120,6 +120,7 @@ export function CodeDraftSession({
   >({});
   const [capLoading, setCapLoading] = useState(false);
   const [capError, setCapError] = useState<string | null>(null);
+  const manualDefaultRef = useRef(false);
   const [permissionMode, setPermissionMode] =
     useState<CodePermissionMode>('full');
   const [workflowSkill, setWorkflowSkill] =
@@ -199,6 +200,7 @@ export function CodeDraftSession({
 
   // 切换助手时清空旧助手的模型与档位，避免把 A 的档位带到 B
   useEffect(() => {
+    manualDefaultRef.current = false;
     setModelId('');
     setModelOptions([]);
     setCapError(null);
@@ -238,6 +240,7 @@ export function CodeDraftSession({
 
   // 目录就绪后默认选中第一个可见模型；目录为空时保留“默认模型（由助手决定）”
   useEffect(() => {
+    if (manualDefaultRef.current) return;
     if (models.length === 0) {
       if (modelId) setModelId('');
       if (modelOptions.length > 0) setModelOptions([]);
@@ -629,6 +632,8 @@ export function CodeDraftSession({
                       loading={capLoading}
                       error={capError}
                       onSelect={(nextModelId, nextOptions) => {
+                        // 用户显式选择“默认模型”时，不要被后续自动选中逻辑改回第一个模型
+                        manualDefaultRef.current = nextModelId === '';
                         setModelId(nextModelId);
                         setModelOptions(nextOptions);
                       }}

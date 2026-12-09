@@ -92,7 +92,10 @@ function createThread(params = {}) {
       params.config?.model_reasoning_effort ??
       params.reasoningEffort ??
       'medium',
-    serviceTier: params.serviceTier ?? 'standard',
+    serviceTier:
+      params.serviceTier === null
+        ? 'standard'
+        : (params.serviceTier ?? 'standard'),
     turnSeq: 0,
     cwd: params.cwd ?? process.cwd(),
     approvalPolicy: params.approvalPolicy ?? 'never',
@@ -143,7 +146,7 @@ function finishTurn(thread, turnId, stopReason) {
 
 async function runNormalTurn(thread, turnId, prompt) {
   const itemId = `item-${thread.id}-${thread.turnSeq}-msg`;
-  const text = `history=${thread.history.length}; model=${thread.model}; effort=${thread.effort}; serviceTier=${thread.serviceTier ?? 'standard'}; prompt=${prompt}`;
+  const text = `history=${thread.history.length}; model=${thread.model}; effort=${thread.effort}; serviceTier=${thread.serviceTier ?? 'standard'}; serviceTierCleared=${thread.serviceTierCleared === true}; prompt=${prompt}`;
   notify('item/started', {
     threadId: thread.id,
     turnId,
@@ -380,8 +383,9 @@ function handleRequest(id, method, params) {
     if (typeof nextEffort === 'string') {
       thread.effort = nextEffort;
     }
-    if (typeof params.serviceTier === 'string') {
-      thread.serviceTier = params.serviceTier;
+    if (Object.prototype.hasOwnProperty.call(params, 'serviceTier')) {
+      thread.serviceTier =
+        params.serviceTier === null ? 'standard' : String(params.serviceTier);
     }
     thread.cwd = params.cwd ?? thread.cwd;
     saveState();
@@ -414,8 +418,10 @@ function handleRequest(id, method, params) {
     // 0.175.0 的 turn/start 用 effort + serviceTier；测试要能观察到真实透传
     if (typeof params.model === 'string') thread.model = params.model;
     if (typeof params.effort === 'string') thread.effort = params.effort;
-    if (typeof params.serviceTier === 'string') {
-      thread.serviceTier = params.serviceTier;
+    if (Object.prototype.hasOwnProperty.call(params, 'serviceTier')) {
+      thread.serviceTierCleared = params.serviceTier === null;
+      thread.serviceTier =
+        params.serviceTier === null ? 'standard' : String(params.serviceTier);
     }
     const prompt = extractPrompt(params);
     thread.history.push(prompt);

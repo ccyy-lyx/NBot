@@ -1261,15 +1261,23 @@ class CodexAppServerSession implements AgentSession {
     return this.options.reasoningEffort ?? null;
   }
 
-  /** Codex 的服务档位：标准档显式发 default 以清除旧 fast；布尔 true/false 映射 fast/default */
-  private resolveServiceTier(): string | null {
+  /** Codex 服务档位：显式 standard 用 null 清除；未选择时省略表示沿用旧档 */
+  private resolveServiceTier(): {
+    present: boolean;
+    value: string | null;
+  } {
     const value = this.optionValue('speed');
-    if (typeof value === 'string' && value.trim()) {
-      if (value === 'standard' || value === 'default') return 'default';
-      return value;
+    if (value === null || value === undefined) {
+      return { present: false, value: null };
     }
-    if (typeof value === 'boolean') return value ? 'fast' : 'default';
-    return null;
+    if (value === 'standard' || value === 'default' || value === false) {
+      return { present: true, value: null };
+    }
+    if (value === true) return { present: true, value: 'fast' };
+    if (typeof value === 'string' && value.trim()) {
+      return { present: true, value };
+    }
+    return { present: false, value: null };
   }
 
   private buildThreadParams(): Record<string, unknown> {
@@ -1294,7 +1302,7 @@ class CodexAppServerSession implements AgentSession {
       sandbox: permission.sandbox,
       model: this.options.model ?? undefined,
       ...(Object.keys(config).length > 0 ? { config } : {}),
-      ...(serviceTier ? { serviceTier } : {}),
+      ...(serviceTier.present ? { serviceTier: serviceTier.value } : {}),
       mcpServers: this.options.mcpServers ?? [],
       additionalDirectories: extraDirectories.length > 0 ? extraDirectories : undefined,
     };
@@ -1328,7 +1336,7 @@ class CodexAppServerSession implements AgentSession {
       cwd: this.options.cwd,
       model: this.options.model ?? undefined,
       ...(effort ? { effort } : {}),
-      ...(serviceTier ? { serviceTier } : {}),
+      ...(serviceTier.present ? { serviceTier: serviceTier.value } : {}),
     };
   }
 
