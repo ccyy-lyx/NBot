@@ -19,10 +19,11 @@ import {
   BUILTIN_WORKFLOW_SKILLS,
   CODE_AGENT_DISPLAY_NAMES,
   getWorkflowSkillMeta,
-  type ApprovalDecision,
   type CodeAgentId,
+  type CodeApprovalDecision,
   type CodeApprovalDto,
   type CodeMessageDto,
+  type CodePermissionRuleDto,
   type CodeSessionDto,
   type CodeWorkspaceStatusDto,
   type InjectWorkflowResp,
@@ -31,9 +32,12 @@ import {
 } from '@nbot/shared';
 import type { NBotApiClient } from '../lib/api';
 import { pickAndAuthorizeProject } from '../lib/desktopBridge';
+import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { ComposerBar } from './ComposerBar';
 import { InjectWorkflowModal } from './InjectWorkflowModal';
+import { OutsideApprovalCard } from './OutsideApprovalCard';
+import { PermissionRulesDialog } from './PermissionRulesDialog';
 import { WorkerStatusPopover } from './WorkerStatusPopover';
 import { WorkflowSkillDropdown } from './WorkflowSkillDropdown';
 
@@ -44,6 +48,8 @@ export interface CodeThreadProps {
   activeSession: CodeSessionDto | null;
   messages: CodeMessageDto[];
   approvals: CodeApprovalDto[];
+  /** M9 S6：当前工作区「总是允许」规则 */
+  rules?: CodePermissionRuleDto[];
   streamingText?: string;
   workflowSkills?: readonly WorkflowSkillMeta[];
   selectedWorkflowSkill: WorkflowSkillId;
@@ -62,8 +68,12 @@ export interface CodeThreadProps {
   onAbort: () => Promise<void>;
   onDecideApproval: (
     approvalId: string,
-    decision: ApprovalDecision
+    decision: CodeApprovalDecision
   ) => Promise<void>;
+  /** M9 S6：应用 Agent / 模型 / 思考强度 / 权限 */
+  onUpdateSettings: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** M9 S6：撤销「总是允许」规则 */
+  onRevokeRule: (ruleId: string) => Promise<void>;
   onInjectWorkflow: (projectId: string) => Promise<InjectWorkflowResp>;
   /** S14 桌面端原生授权新本地目录后回调刷新状态 */
   onProjectsChanged?: () => void;
@@ -76,6 +86,7 @@ export function CodeThread({
   activeSession,
   messages,
   approvals,
+  rules = [],
   streamingText = '',
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
   selectedWorkflowSkill,
@@ -89,10 +100,13 @@ export function CodeThread({
   onSend,
   onAbort,
   onDecideApproval,
+  onUpdateSettings,
+  onRevokeRule,
   onInjectWorkflow,
   onProjectsChanged,
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
   const workerOnline = Boolean(status?.online);
   const isRunning =
     activeSession?.status === 'running' ||
@@ -101,6 +115,12 @@ export function CodeThread({
   const sessionApprovals = activeSession
     ? approvals.filter((a) => a.codeSessionId === activeSession.id)
     : approvals.filter((a) => a.status === 'pending');
+  const outsideApprovals = sessionApprovals.filter(
+    (approval) => approval.scope === 'outside'
+  );
+  const insideApprovals = sessionApprovals.filter(
+    (approval) => approval.scope !== 'outside'
+  );
 
   const activeProject = activeSession
     ? status?.projects.find((p) => p.id === activeSession.projectId) ?? null
@@ -229,9 +249,22 @@ export function CodeThread({
 
       {/* 消息、实时思考步骤与逐行 Diff 审批卡片流 */}
       <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3.5">
-        {sessionApprovals.length > 0 && (
+        {outsideApprovals.length > 0 && (
           <div className="flex flex-col gap-2.5">
-            {sessionApprovals.map((apv) => (
+            {outsideApprovals.map((apv) => (
+              <OutsideApprovalCard
+                key={apv.id}
+                approval={apv}
+                workerOnline={workerOnline}
+                onDecide={onDecideApproval}
+              />
+            ))}
+          </div>
+        )}
+
+        {insideApprovals.length > 0 && (
+          <div className="flex flex-col gap-2.5">
+            {insideApprovals.map((apv) => (
               <ApprovalDiffCard
                 key={apv.id}
                 approval={apv}
@@ -441,6 +474,16 @@ export function CodeThread({
               />
             </div>
           }
+          rightSlot={
+            <AgentModelControl
+              status={status}
+              session={activeSession}
+              rules={rules}
+              disabled={!workerOnline}
+              onApply={onUpdateSettings}
+              onManageRules={() => setRulesOpen(true)}
+            />
+          }
         />
       )}
 
@@ -453,6 +496,17 @@ export function CodeThread({
           onConfirmInject={() => onInjectWorkflow(activeProject.id)}
         />
       )}
+
+      <PermissionRulesDialog
+        open={rulesOpen}
+        rules={rules}
+        currentProjectId={activeSession?.projectId ?? null}
+        currentProjectName={
+          activeProject?.name ?? activeSession?.projectName ?? ''
+        }
+        onClose={() => setRulesOpen(false)}
+        onRevoke={onRevokeRule}
+      />
     </div>
   );
 }

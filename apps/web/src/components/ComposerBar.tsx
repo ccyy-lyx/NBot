@@ -34,6 +34,8 @@ export interface ComposerBarProps {
   placeholder?: string;
   /** 左侧扩展槽位（用于 S11 工作流下拉或 S8 发起讨论按钮） */
   leftSlot?: ReactNode;
+  /** 右侧扩展槽位（用于 Code 的权限 / Agent / 模型胶囊） */
+  rightSlot?: ReactNode;
   /** 可选自定义语音捕获器（用于原生桥接与测试） */
   customVoiceCapture?: CustomVoiceCapture;
 }
@@ -47,6 +49,7 @@ export function ComposerBar({
   disabledHint,
   placeholder = '输入消息，或按住说话转文字后确认发送...',
   leftSlot,
+  rightSlot,
   customVoiceCapture,
   allowImages = false,
 }: ComposerBarProps) {
@@ -256,6 +259,8 @@ export function ComposerBar({
           className="flex-1 resize-none bg-transparent outline-none text-sm py-1.5 px-1 max-h-32"
           style={{ color: 'var(--text)' }}
         />
+
+        {rightSlot && <div className="shrink-0 pb-0.5">{rightSlot}</div>}
 
         {/* 按住说话按钮：同时监听 pointerUp / pointerCancel / pointerLeave 杜绝滑出卡死 */}
         <button

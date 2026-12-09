@@ -14,6 +14,7 @@ import {
 } from 'react';
 import {
   BUILTIN_WORKFLOW_SKILLS,
+  CODE_AGENT_DISPLAY_NAMES,
   type AuthorizedProjectCreateReq,
   type AvatarColor,
   type BareModelOption,
@@ -25,6 +26,7 @@ import {
   type CodeApprovalDto,
   type CodeApprovalStatus,
   type CodeMessageDto,
+  type CodePermissionRuleDto,
   type CodeSessionDto,
   type CodeWorkspaceStatusDto,
   type ConversationDto,
@@ -37,6 +39,7 @@ import {
   type WsMemoryExtractedPayload,
 } from '@nbot/shared';
 import { AddWorkspaceDialog } from './components/AddWorkspaceDialog';
+import type { CodeAgentSettingsParams } from './components/AgentModelControl';
 import { AppShell } from './components/AppShell';
 import { ArchivedConversationsSheet } from './components/ArchivedConversationsSheet';
 import { BotAvatar } from './components/BotAvatar';
@@ -196,6 +199,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     Record<string, CodeMessageDto[]>
   >({});
   const [codeApprovals, setCodeApprovals] = useState<CodeApprovalDto[]>([]);
+  /** M9 S6：按工作区隔离的「总是允许」规则（全部未撤销规则） */
+  const [codeRules, setCodeRules] = useState<CodePermissionRuleDto[]>([]);
   const [codeWorkflowSkills, setCodeWorkflowSkills] = useState<
     readonly WorkflowSkillMeta[]
   >(BUILTIN_WORKFLOW_SKILLS);
@@ -620,12 +625,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const refreshCodeWorkspace = useCallback(async () => {
     if (!userId || !isOwnerRole) return;
     try {
-      const [st, sRes, apvRes, wfRes, bkRes] = await Promise.all([
+      const [st, sRes, apvRes, wfRes, bkRes, rulesRes] = await Promise.all([
         api.getCodeStatus(),
         api.listCodeSessions(),
         api.listCodeApprovals(),
         api.getCodeWorkflows(),
         api.listBackupRuns().catch(() => null),
+        api.listCodePermissionRules().catch(() => null),
       ]);
       if (st) setCodeStatus(st);
       const nextSessions = Array.isArray(sRes?.items) ? sRes.items : [];
@@ -636,6 +642,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
           : nextSessions[0]?.id ?? null
       );
       setCodeApprovals(Array.isArray(apvRes?.items) ? apvRes.items : []);
+      if (rulesRes && Array.isArray(rulesRes.items)) {
+        setCodeRules(rulesRes.items);
+      }
       setCodeConcurrentBySession({});
       if (Array.isArray(wfRes?.skills) && wfRes.skills.length === 10) {
         setCodeWorkflowSkills(wfRes.skills);
@@ -753,6 +762,84 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api, refreshCodeWorkspace, showToast]
   );
 
+  const refreshCodeRules = useCallback(async () => {
+    try {
+      const res = await api.listCodePermissionRules();
+      setCodeRules(Array.isArray(res?.items) ? res.items : []);
+    } catch {
+      // 网络瞬断时保留现有规则列表
+    }
+  }, [api]);
+
+  /** M9 S6：同 Agent 改模型/强度/权限，或中途切换 Agent 并接续摘要 */
+  const handleApplyCodeSettings = useCallback(
+    async (params: CodeAgentSettingsParams) => {
+      if (!activeCodeSessionId) {
+        throw new Error('尚未选择 Code 会话');
+      }
+      const session = codeSessions.find(
+        (item) => item.id === activeCodeSessionId
+      );
+      if (!session) {
+        throw new Error('未找到当前 Code 会话');
+      }
+
+      const applySession = (next: CodeSessionDto) => {
+        setCodeSessions((prev) =>
+          prev.map((item) => (item.id === next.id ? next : item))
+        );
+        return next;
+      };
+
+      if (params.agentId !== session.agentId) {
+        const switched = await api.switchCodeSessionAgent(session.id, {
+          agentId: params.agentId,
+          modelId: params.modelId,
+          reasoningEffort: params.reasoningEffort,
+        });
+        applySession(switched.session);
+        setCodeMessagesBySession((prev) => {
+          const list = prev[session.id] ?? [];
+          if (list.some((message) => message.id === switched.systemMessage.id)) {
+            return prev;
+          }
+          return { ...prev, [session.id]: [...list, switched.systemMessage] };
+        });
+        if ((session.permissionMode ?? 'full') !== params.permissionMode) {
+          const updated = await api.updateCodeSessionSettings(session.id, {
+            permissionMode: params.permissionMode,
+          });
+          applySession(updated);
+        }
+        showToast(
+          '已切换 Agent',
+          `${CODE_AGENT_DISPLAY_NAMES[session.agentId] ?? session.agentId} → ${
+            CODE_AGENT_DISPLAY_NAMES[params.agentId] ?? params.agentId
+          }，会话摘要已交接`
+        );
+        return;
+      }
+
+      const updated = await api.updateCodeSessionSettings(session.id, {
+        modelId: params.modelId ?? '',
+        reasoningEffort: params.reasoningEffort ?? '',
+        permissionMode: params.permissionMode,
+      });
+      applySession(updated);
+      showToast('已更新会话设置', '模型、思考强度与权限已保存，后续操作按新设置执行');
+    },
+    [activeCodeSessionId, api, codeSessions, showToast]
+  );
+
+  const handleRevokeCodeRule = useCallback(
+    async (ruleId: string) => {
+      await api.revokeCodePermissionRule(ruleId);
+      setCodeRules((prev) => prev.filter((rule) => rule.id !== ruleId));
+      showToast('已撤销权限规则', '下次相同操作会重新询问');
+    },
+    [api, showToast]
+  );
+
   /** S5：首条消息才创建会话；创建后工作区锁定并进入会话页 */
   const handleCreateDraftSession = useCallback(
     async (params: CodeDraftCreateParams) => {
@@ -846,6 +933,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setActiveCodeSessionId(null);
     setCodeMessagesBySession({});
     setCodeApprovals([]);
+    setCodeRules([]);
     setCodeWorkflowSkills(BUILTIN_WORKFLOW_SKILLS);
     setCodeStreamBySession({});
     setCodeDraftBySession({});
@@ -1284,6 +1372,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               });
             }
           }
+          // 「总是允许」或撤销规则后同步刷新规则摘要与规则弹窗
+          void refreshCodeRules();
         }
       } else if (isOwnerRole && event.type === 'backup.failed') {
         const msg =
@@ -1303,6 +1393,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     refreshLists,
     refreshArchived,
     refreshCodeWorkspace,
+    refreshCodeRules,
     navigate,
   ]);
 
@@ -1753,6 +1844,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               activeSession={activeCodeSession}
               messages={sid ? codeMessagesBySession[sid] ?? [] : []}
               approvals={codeApprovals}
+              rules={codeRules}
               streamingText={sid ? codeStreamBySession[sid] ?? '' : ''}
               workflowSkills={codeWorkflowSkills}
               selectedWorkflowSkill={activeSkill}
@@ -1812,6 +1904,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   throw err;
                 }
               }}
+              onUpdateSettings={handleApplyCodeSettings}
+              onRevokeRule={handleRevokeCodeRule}
               onAbort={async () => {
                 if (!sid) return;
                 await api.abortCodeSession(sid);
@@ -1849,6 +1943,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
                         ...a,
                         status: res.status as CodeApprovalStatus,
                         decidedAt: res.decidedAt,
+                        decisionKind:
+                          res.decisionKind ?? a.decisionKind ?? null,
+                        ruleId: res.ruleId ?? a.ruleId ?? null,
                       };
                     }
                     if (
@@ -1880,6 +1977,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
                       return next;
                     });
                   }
+                }
+                if (decision === 'always_allow') {
+                  showToast(
+                    '已添加总是允许规则',
+                    '仅当前工作区 + 完全相同操作生效，可随时撤销'
+                  );
+                  void refreshCodeRules();
+                } else if (decision === 'deny') {
+                  showToast('已拒绝本次操作', '本地文件保持零改动');
                 }
               }}
               onInjectWorkflow={(projectId) =>

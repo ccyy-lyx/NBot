@@ -6,7 +6,6 @@ import {
   ErrorCode,
   type ApiErrorBody,
   type ApiResponse,
-  type ApprovalDecision,
   type AuthResp,
   type AuthorizedProjectCreateReq,
   type AuthorizedProjectDto,
@@ -18,11 +17,15 @@ import {
   type BotPatchReq,
   type BotUpsertReq,
   type ChatMessageDto,
+  type CodeApprovalDecision,
   type CodeApprovalDto,
   type CodeMessageDto,
+  type CodePermissionRuleDto,
   type CodeSendMessageReq,
   type CodeSessionCreateReq,
   type CodeSessionDto,
+  type CodeSessionSettingsReq,
+  type CodeSessionSwitchAgentReq,
   type CodeWorkspaceStatusDto,
   type ConversationCreateReq,
   type ConversationDto,
@@ -726,6 +729,51 @@ export class NBotApiClient {
     });
   }
 
+  public updateCodeSessionSettings(
+    sessionId: string,
+    body: CodeSessionSettingsReq
+  ): Promise<CodeSessionDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public switchCodeSessionAgent(
+    sessionId: string,
+    body: CodeSessionSwitchAgentReq
+  ): Promise<{
+    session: CodeSessionDto;
+    handoffId: string;
+    systemMessage: CodeMessageDto;
+  }> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/switch-agent`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public listCodePermissionRules(params?: {
+    projectId?: string;
+    includeRevoked?: boolean;
+  }): Promise<{ items: CodePermissionRuleDto[] }> {
+    const sp = new URLSearchParams();
+    if (params?.projectId) sp.set('projectId', params.projectId);
+    if (params?.includeRevoked) sp.set('includeRevoked', 'true');
+    const qs = sp.toString();
+    return this.request(
+      `/api/v1/code/permission-rules${qs ? `?${qs}` : ''}`
+    );
+  }
+
+  public revokeCodePermissionRule(
+    ruleId: string
+  ): Promise<{ revokedId: string }> {
+    return this.request(`/api/v1/code/permission-rules/${ruleId}`, {
+      method: 'DELETE',
+    });
+  }
+
   public listCodeMessages(
     sessionId: string
   ): Promise<{ items: CodeMessageDto[] }> {
@@ -768,8 +816,14 @@ export class NBotApiClient {
 
   public decideCodeApproval(
     approvalId: string,
-    decision: ApprovalDecision
-  ): Promise<{ approvalId: string; status: string; decidedAt: string }> {
+    decision: CodeApprovalDecision
+  ): Promise<{
+    approvalId: string;
+    status: string;
+    decisionKind?: 'once' | 'always' | 'deny' | null;
+    ruleId?: string | null;
+    decidedAt: string;
+  }> {
     return this.request(`/api/v1/code/approvals/${approvalId}/decision`, {
       method: 'POST',
       body: JSON.stringify({ decision }),

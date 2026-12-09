@@ -11,6 +11,8 @@ import {
   type CodeApprovalDto,
 } from '@nbot/shared';
 import { ApiClientError } from '../lib/api';
+import { ApprovalTargetPreview } from './ApprovalTargetPreview';
+import { CODE_ACTION_LABELS } from './codePermissionMeta';
 
 const STATUS_BADGE: Record<
   CodeApprovalDto['status'],
@@ -59,15 +61,9 @@ export function ApprovalDiffCard({
   const lockRef = useRef(false);
 
   const badge = STATUS_BADGE[approval.status];
+  const actionLabel = CODE_ACTION_LABELS[approval.actionType];
   const isPending = approval.status === 'pending';
   const canAct = isPending && workerOnline && !submitting;
-
-  const actionLabel =
-    approval.actionType === 'file_delete'
-      ? '删除本地文件'
-      : approval.actionType === 'terminal_exec'
-        ? '执行终端命令'
-        : '修改 / 写入本地文件';
 
   const handleDecision = async (decision: ApprovalDecision) => {
     if (!canAct || lockRef.current) return;
@@ -87,8 +83,6 @@ export function ApprovalDiffCard({
       setSubmitting(false);
     }
   };
-
-  const diffLines = approval.diffText ? approval.diffText.split('\n') : [];
 
   return (
     <article
@@ -130,55 +124,7 @@ export function ApprovalDiffCard({
         </span>
       </div>
 
-      {/* 逐行彩色 Unified Diff 或完整待执行命令 */}
-      {approval.commandText && (
-        <pre
-          className="p-3 rounded-2xl overflow-x-auto font-mono text-[11px] leading-relaxed"
-          style={{ backgroundColor: 'var(--subtle-bg)' }}
-        >
-          $ {approval.commandText}
-        </pre>
-      )}
-
-      {diffLines.length > 0 && (
-        <div
-          className="rounded-2xl border overflow-x-auto font-mono text-[11px] leading-relaxed"
-          style={{
-            backgroundColor: 'var(--canvas-bg)',
-            borderColor: 'var(--border-soft)',
-          }}
-        >
-          {diffLines.map((line, idx) => {
-            const isAdd = line.startsWith('+') && !line.startsWith('+++');
-            const isDel = line.startsWith('-') && !line.startsWith('---');
-            const isHunk = line.startsWith('@@');
-            return (
-              <div
-                key={idx}
-                className="px-3 py-0.5 whitespace-pre"
-                style={{
-                  backgroundColor: isAdd
-                    ? 'rgba(16, 185, 129, 0.14)'
-                    : isDel
-                      ? 'rgba(239, 68, 68, 0.14)'
-                      : isHunk
-                        ? 'rgba(59, 130, 246, 0.10)'
-                        : 'transparent',
-                  color: isAdd
-                    ? 'var(--green)'
-                    : isDel
-                      ? 'var(--red)'
-                      : isHunk
-                        ? 'var(--link-blue)'
-                        : 'var(--text)',
-                }}
-              >
-                {line || ' '}
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <ApprovalTargetPreview approval={approval} />
 
       {errorMsg && (
         <div
