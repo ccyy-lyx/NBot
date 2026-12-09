@@ -137,6 +137,31 @@ export const CodeApprovalDecisionSchema = z.union([
 ]);
 export type CodeApprovalDecision = z.infer<typeof CodeApprovalDecisionSchema>;
 
+/**
+ * 「总是允许」规则的精确匹配键（Hub 与 Worker 共用）。
+ * 只对 actionType + 标准化目标路径/完整命令做稳定摘要，不做前缀/通配符匹配。
+ */
+export function buildApprovalMatchKey(
+  actionType: CodeApprovalActionType,
+  targetPath: string | null,
+  commandText: string | null
+): string {
+  const raw = [actionType, targetPath ?? '', commandText ?? ''].join('\0');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (
+    (h1 >>> 0).toString(16).padStart(8, '0') +
+    (h2 >>> 0).toString(16).padStart(8, '0')
+  );
+}
+
 /** 注册授权本地项目目录入参 */
 export const AuthorizedProjectCreateReqSchema = z.object({
   name: z.string().trim().min(1, '请填写项目名称').max(80),

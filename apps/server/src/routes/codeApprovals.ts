@@ -6,9 +6,9 @@
  * 3) 主力电脑断线时联动将全部 pending 审批置为 interrupted_offline 并通知主人三端；
  * 4) 提供备用外部提醒通道（ntfy/飞书/企微/通用 Webhook）加密配置与脱敏回显。
  */
-import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
+  buildApprovalMatchKey,
   CodeApprovalDecisionReqSchema,
   CODE_AGENT_DISPLAY_NAMES,
   createSuccess,
@@ -61,10 +61,7 @@ function computeMatchKey(
   targetPath: string | null,
   commandText: string | null
 ): string {
-  return crypto
-    .createHash('sha256')
-    .update([actionType, targetPath ?? '', commandText ?? ''].join('\0'))
-    .digest('hex');
+  return buildApprovalMatchKey(actionType, targetPath, commandText);
 }
 
 interface NotifyChannelDbRow {

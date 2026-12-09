@@ -586,6 +586,7 @@ export function registerCodeRoutes(
         try {
           workerHub.sendToWorker('code.session_settings', {
             sessionId: id,
+            projectId: session.project_id,
             modelId: nextModel,
             reasoningEffort: nextEffort,
             permissionMode: nextPermission,
@@ -859,10 +860,12 @@ export function registerCodeRoutes(
       try {
         workerHub.sendToWorker('code.run_turn', {
           sessionId: id,
+          projectId: session.project_id,
           agentId: session.agent_id,
           cwd: session.project_abs_path,
           prompt: trimmed,
           workflowSkill: effectiveSkill,
+          permissionMode: session.permission_mode,
         });
       } catch (err) {
         await dbContext
