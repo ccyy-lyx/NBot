@@ -59,6 +59,8 @@ function buildInitializeParams(): Record<string, unknown> {
     clientCapabilities: {
       fs: { readTextFile: true, writeTextFile: true },
       terminal: true,
+      // ACP v1 结构化问答能力；WorkBuddy/CodeBuddy ACP 服务握手必需
+      elicitation: { form: {}, url: {} },
     },
     clientInfo: { name: 'nbot-worker', version: '0.1.0' },
   };
@@ -82,8 +84,21 @@ async function resolveExecutable(command: string): Promise<string | null> {
   const lookup = process.platform === 'win32' ? 'where' : 'which';
   try {
     const { stdout } = await execFileAsync(lookup, [command], { timeout: 3000 });
-    const resolved = stdout.trim().split(/\r?\n/)[0]?.trim();
-    return resolved || null;
+    const candidates = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (candidates.length === 0) return null;
+    if (process.platform !== 'win32') return candidates[0];
+    // Windows：where 会把无扩展名的 sh 脚本排在 .cmd 前；CreateProcess 无法直接执行无扩展名/ps1
+    const rank = (candidate: string): number => {
+      if (/\.(exe|com)$/i.test(candidate)) return 0;
+      if (/\.(cmd|bat)$/i.test(candidate)) return 1;
+      if (/\.ps1$/i.test(candidate)) return 4;
+      return 2;
+    };
+    const executable = [...candidates].sort((a, b) => rank(a) - rank(b))[0];
+    return rank(executable) < 4 ? executable : null;
   } catch {
     return null;
   }
@@ -1133,8 +1148,9 @@ function extractModels(
   for (const entry of configOptions) {
     const record = asRecord(entry);
     if (!record) continue;
-    const tag = `${String(record.id ?? '')} ${String(record.category ?? '')}`.toLowerCase();
-    if (!tag.includes('model')) continue;
+    const idTag = String(record.id ?? '').toLowerCase();
+    const categoryTag = String(record.category ?? '').toLowerCase();
+    if (idTag !== 'model' && categoryTag !== 'model') continue;
     if (!Array.isArray(record.options)) continue;
     for (const option of record.options) {
       const optionRecord = asRecord(option);
@@ -1171,8 +1187,14 @@ function extractModes(sessionResult: Record<string, unknown>): string[] {
     for (const entry of sessionResult.configOptions) {
       const record = asRecord(entry);
       if (!record) continue;
-      const tag = `${String(record.id ?? '')} ${String(record.category ?? '')}`.toLowerCase();
-      if (!tag.includes('mode')) continue;
+      const idTag = String(record.id ?? '').toLowerCase();
+      const categoryTag = String(record.category ?? '').toLowerCase();
+      const isMode =
+        idTag === 'mode' ||
+        categoryTag === 'mode' ||
+        idTag.includes('permission_mode') ||
+        categoryTag.includes('permission_mode');
+      if (!isMode) continue;
       if (!Array.isArray(record.options)) continue;
       for (const option of record.options) {
         const optionRecord = asRecord(option);

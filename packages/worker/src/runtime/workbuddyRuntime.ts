@@ -9,8 +9,10 @@ import { WorkbuddyToolProxy } from './workbuddyToolProxy.js';
 
 export interface WorkbuddyRuntimeOptions {
   pathGuard: PathGuard;
-  /** 可注入绝对路径/命令名，默认 codebuddy */
+  /** 可注入绝对路径/命令名，默认 codebuddy-acp-server */
   command?: string;
+  /** 默认空；旧版通用入口可用 ['--acp'] */
+  args?: string[];
   env?: Record<string, string>;
 }
 
@@ -21,12 +23,12 @@ export function createWorkbuddyRuntime(
     id: 'workbuddy',
     implementation: 'workbuddy-acp',
     providerLabel: 'WorkBuddy (ACP)',
-    command: options.command ?? 'codebuddy',
-    args: ['--acp'],
+    command: options.command ?? 'codebuddy-acp-server',
+    args: options.args ?? [],
     env: options.env,
     runtimeKind: 'acp',
     unavailableReasonCode:
-      'CODEBUDDY_ACP_UNAVAILABLE: 本机未安装 codebuddy 或未登录，无法启用 WorkBuddy ACP',
+      'CODEBUDDY_ACP_UNAVAILABLE: 本机未安装 codebuddy-acp-server 或未登录，无法启用 WorkBuddy ACP',
     toolProxy: new WorkbuddyToolProxy(options.pathGuard),
   });
 }

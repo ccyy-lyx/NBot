@@ -81,7 +81,7 @@
 | S6 | M4 Cursor | 本机 ACP/SDK 通道验证与适配 | `packages/worker` | S3 | 主力机验证两个通道的权限和恢复；可用通道完成多轮；SDK 无法兑现的模式显示原因 | 自测通过 | 2026-12-09 · `cursorSdkRuntime` 8/8（多轮/resume/模型/审批/取消/进程回收/SDK 缺失 fail-closed）；`@cursor/sdk` 未安装，真机待复验 |
 | S7 | M4 Cursor | Hub + Web 端到端 | `apps/server` + `apps/web` | S3/S6 | 展示实际通道，能审批、恢复或明确提示摘要续接；验证已获支持的 SDK 能力及安全回退（02 黄金样例 3） | 自测通过 | 2026-12-09 · 通用 `CodeRuntimeBadge` 展示 native/ACP/fallback 与原因、模型选择沿用 M9 弹层；`codeRuntimeUi` 覆盖 fallback；真机 SDK 能力待复验 |
 | S8 | M5 ACP 深适配 | Worker ACP 通用层 + agy/dsh | `packages/worker` | S3 | agy 验模型/模式、图片和提问；dsh ACP 验模型/思考强度、单次审批、取消、关闭及原生续接 | 自测通过 | 2026-12-09 · `acpRuntime` 8/8（三轮/resume/权限/elicitation/取消/关闭回放/dsh automation-only）；真机 agy/dsh 待人工 |
-| S9 | M5 ACP 深适配 | Worker WorkBuddy tool proxy | `packages/worker` | S8 | `codebuddy --acp` 的 fs 读/写、终端、commands、config options、Agent Teams、按 session id 恢复（模拟验收） | 自测通过 | 2026-12-09 · `workbuddyRuntime` 5/5（fs 读写/拒绝零改动/路径穿越/终端执行/缺失显式）；`codebuddy` 未安装，commands/config/团队真机待复验 |
+| S9 | M5 ACP 深适配 | Worker WorkBuddy tool proxy | `packages/worker` | S8 | `codebuddy --acp` 的 fs 读/写、终端、commands、config options、Agent Teams、按 session id 恢复（模拟验收） | 自测通过 | 2026-12-09 · `workbuddyRuntime` 5/5（fs 读写/拒绝零改动/路径穿越/终端执行/缺失显式）；已安装官方 `@tencent-ai/codebuddy-code@2.190.0`，真实 `codebuddy-acp-server@0.2.0-beta.16` 完成 ACP 握手/session-new，回读 21 模型/7 权限模式/8 思考档；真实 prompt 当前上游返回 `end_turn` 无文本并报 `Accessed finalOutput before agent run is completed`，commands/config/团队与真实写入待上游修复后复验 |
 | S10 | M5 ACP 深适配 | Hub + Web 三助手统一接入 | `apps/server` + `apps/web` | S3/S8/S9 | 按各自通道展示能力；dsh 默认 ACP 可审批和停止；WorkBuddy 命令、配置、团队事件可用；真实图片在 S11 验收 | 自测通过 | 2026-12-09 · 通用提问/审批/徽标/能力目录已接入；WorkBuddy 命令、配置与 Agent Teams 的原生 UI 入口尚未接入（见 §5 记录）；dsh 默认 ACP 保持可用 |
 | S11 | M6 横切能力 | 附件 + 工作流目录 | `packages/worker` + `apps/server` + `apps/web` | S3/S5/S7/S10 | 真实图片和文件可按能力发送，项目目录零污染；覆盖 Cursor、agy 及工作流切换（01 样例 4、02 样例 4 图片部分） | 自测通过 | 2026-12-09 · `attachments` 7/7 + `workflowBundleMount` 3/3；Hub 附件中转、Web 选择/上传/移除、Worker `%NBOT_HOME%/attachments`；真实图片传输与真机零污染待人工复验 |
 | S12 | M6 横切能力 | 多助手恢复、断线补拉与空闲回收 | `packages/worker` + `apps/server` + `apps/web` | S3/S5/S7/S10/S16 | 各通道独立验证恢复和补拉；Claude 重启后保留原上下文，dsh ACP 分别验证停止本轮和关闭会话 | 自测通过 | 2026-12-09 · `SessionManager` 30 分钟空闲/审批保活/断线清理、Hub 游标补拉与 eventId 去重、`code.session_ref` 早期绑定；多通道真机重启待人工 |
@@ -100,7 +100,7 @@
 | 当前验收状态 | `待人工测试`（S1–S13/S15/S16）；S14 `受阻` |
 | 当前关联审查报告状态 | `未触发`（可运行 `wf-review` 做双轴终审） |
 | 本轮改动摘要与人工前置项 | 原生运行时（Codex/OpenCode/Cursor/ACP/WorkBuddy/Claude/dsh 门禁）、持久事件与补拉、能力目录、提问卡、运行时徽标、计划/用量/子代理、附件中转、OpenCode 分叉、Agent 切换兼容；人工前置：安装并登录 `codebuddy`、`claude-agent-acp`，准备真实 7 助手与手机/桌面矩阵 |
-| 已启用外部降级占位 / 遗留说明 | Cursor SDK 未安装（fail-closed 回退 ACP）；dsh SDK 默认关闭（门禁未通过）；WorkBuddy 命令/配置/Agent Teams 与 OpenCode 命令/技能的原生 UI 入口尚未接入；02 §1.3 的回写与真实通道证据随 S14 补齐 |
+| 已启用外部降级占位 / 遗留说明 | Cursor SDK 未安装（fail-closed 回退 ACP）；dsh SDK 默认关闭（门禁未通过）；WorkBuddy 官方 CLI 已安装并完成真实 ACP 握手/能力回读，但 prompt 文本为空且上游报 `finalOutput` 错误，待复验；WorkBuddy 命令/配置/Agent Teams 与 OpenCode 命令/技能的原生 UI 入口尚未接入；02 §1.3 的回写与真实通道证据随 S14 补齐 |
 | 下一轮续跑入口 | S14 真机矩阵与 02 §1.3 回写；随后按 §5 记录补齐 OpenCode 命令/技能与 WorkBuddy 命令/配置/团队 UI |
 | 更新日期 | 2026-12-09 |
 
