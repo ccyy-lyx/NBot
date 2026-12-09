@@ -4,8 +4,65 @@
  * 上层 RuntimeKind 沿用 'acp'，实现标识固定为 'claude-agent-acp'，与旧 ACP / 只读 CLI 区分。
  * 本工厂不提供只读 CLI 回退：入口缺失时显式返回 CLAUDE_AGENT_ACP_UNAVAILABLE，由上层决定降级展示。
  */
-import type { CodeAgentId } from '@nbot/shared';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import type { CodeAgentId, CodeAgentCapabilitiesDto, CodeModelOptionSelection } from '@nbot/shared';
 import { AcpRuntime, type AcpRuntimeOptions } from './acpRuntime.js';
+import {
+  applyClaudeContextSuffix,
+  loadClaudeManifest,
+  mergeClaudeManifest,
+} from './claudeManifest.js';
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * 读取本机 Claude Code 版本（形如 `2.1.337 (Claude Code)`）。
+ * 不能用 claude-agent-acp 的版本（0.115.x），它与 T3 清单的 2.1.x 版本线不同源。
+ */
+async function detectClaudeCodeVersion(): Promise<string | undefined> {
+  const args = ['--version'];
+  try {
+    const { stdout, stderr } =
+      process.platform === 'win32'
+        ? await execFileAsync('cmd.exe', ['/d', '/s', '/c', 'claude', ...args], {
+            timeout: 5000,
+            windowsHide: true,
+          })
+        : await execFileAsync('claude', args, {
+            timeout: 5000,
+            windowsHide: true,
+          });
+    const line = (stdout || stderr).split(/\r?\n/)[0]?.trim();
+    return line || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Claude ACP 包装：模型列表来自 ACP，档位用 T3 MIT 清单补齐 */
+class ClaudeAcpRuntime extends AcpRuntime {
+  /** Context 不是 ACP configOption，而是模型 ID 后缀；由清单声明后缀规则 */
+  public override encodeModelValue(
+    model: string,
+    modelOptions: CodeModelOptionSelection[]
+  ): string {
+    return applyClaudeContextSuffix(model, modelOptions);
+  }
+
+  public override isModelEncodedOption(id: string): boolean {
+    return id === 'contextWindow';
+  }
+
+  public async listCapabilities(options?: {
+    cwd?: string;
+    refresh?: boolean;
+  }): Promise<CodeAgentCapabilitiesDto> {
+    const base = await super.listCapabilities(options);
+    const localVersion = await detectClaudeCodeVersion();
+    return mergeClaudeManifest(base, loadClaudeManifest(), localVersion);
+  }
+}
 
 /** Claude 持久 ACP 工厂参数：命令可注入，便于测试与自定义安装路径 */
 export interface ClaudeAcpRuntimeOptions {
@@ -46,5 +103,5 @@ export function createClaudeAcpRuntime(
     detectVersionArgs: options.detectVersionArgs ?? ['--version'],
     unavailableReasonCode: 'CLAUDE_AGENT_ACP_UNAVAILABLE',
   };
-  return new AcpRuntime(runtimeOptions);
+  return new ClaudeAcpRuntime(runtimeOptions);
 }

@@ -119,7 +119,11 @@ function displayValue(
   if (value === null) return '默认';
   if (value === 'default') return '默认';
   const match = option.values?.find((item) => item.value === String(value));
-  return match?.label ?? valueLabel(value);
+  if (match) return match.label;
+  if (typeof value === 'boolean' && option.role === 'speed') {
+    return value ? '快速' : '标准';
+  }
+  return valueLabel(value);
 }
 
 function chipsForModel(
@@ -470,7 +474,10 @@ export function CodeModelPicker({
                       </div>
                       {option.kind === 'boolean' ? (
                         <div className="flex flex-wrap gap-1">
-                          {[true, false].map((value) => {
+                          {(option.role === 'speed'
+                            ? [false, true]
+                            : [true, false]
+                          ).map((value) => {
                             const active = current === value;
                             return (
                               <button
@@ -491,7 +498,13 @@ export function CodeModelPicker({
                                     : 'var(--text-2)',
                                 }}
                               >
-                                {value ? '开' : '关'}
+                                {option.role === 'speed'
+                                  ? value
+                                    ? '快速'
+                                    : '标准'
+                                  : value
+                                    ? '开'
+                                    : '关'}
                               </button>
                             );
                           })}

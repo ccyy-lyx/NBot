@@ -26,6 +26,7 @@ import { PathGuard } from './pathGuard.js';
 import { SessionManager } from './runtime/sessionManager.js';
 import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
+import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { AttachmentStore } from './runtime/attachments.js';
 import type {
   AgentEvent,
@@ -1037,6 +1038,28 @@ export class WorkerClient {
           ok: true,
           data: capabilities,
         });
+        return;
+      }
+
+      if (method === 'code.claude_manifest_refresh') {
+        try {
+          const result = await refreshClaudeManifest();
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data: result,
+          });
+        } catch (error) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: `Claude 清单更新失败：${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          });
+        }
         return;
       }
 
