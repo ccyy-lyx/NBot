@@ -398,11 +398,14 @@ async function runSdkPrompt(
       '当前 @cursor/sdk 会话不支持发送消息'
     );
   }
+  const modelSelection = isJsonObject(params.modelSelection)
+    ? params.modelSelection
+    : undefined;
   const output = await (send as SdkFunction).call(agent, text, {
     attachments: Array.isArray(params.attachments) ? params.attachments : [],
     workflowSkill: readString(params.workflowSkill) ?? 'auto',
     systemContext: readString(params.systemContext) ?? null,
-    model: session.model ?? undefined,
+    model: modelSelection ?? session.model ?? undefined,
   });
   if (isAsyncIterable(output)) {
     for await (const item of output) {
@@ -623,8 +626,14 @@ function normalizeModels(raw: unknown): JsonObject[] {
     return [
       {
         id,
-        name: readString(item.name) ?? id,
+        name: readString(item.name) ?? readString(item.displayName) ?? id,
         ...(tag ? { tag } : {}),
+        // 保留 SDK 原始能力声明，运行时按 parameters/variants 生成模型级档位
+        ...(Array.isArray(item.parameters)
+          ? { parameters: item.parameters }
+          : {}),
+        ...(Array.isArray(item.variants) ? { variants: item.variants } : {}),
+        ...(Array.isArray(item.aliases) ? { aliases: item.aliases } : {}),
       },
     ];
   });
