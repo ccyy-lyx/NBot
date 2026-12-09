@@ -1,7 +1,7 @@
 /**
  * Code 远程工作台核心路由（apps/server，全部严格限制仅主人访问）
  * 职责：
- * 1) 暴露主力电脑在线态、6 大外部代码助手状态与授权项目目录管理；
+ * 1) 暴露主力电脑在线态、7 大外部代码助手状态与授权项目目录管理；
  * 2) 落实离线硬拦截（409 WORKER_OFFLINE，绝不悄悄排队）但离线允许完整浏览历史消息与改动；
  * 3) 支持同目录多会话并行并实时返回 concurrentWarningCount 覆盖提醒计数，支持会话中途随时切换内置工作流技能。
  */
@@ -10,6 +10,8 @@ import {
   AuthorizedProjectCreateReqSchema,
   CodeSendMessageReqSchema,
   CodeSessionCreateReqSchema,
+  CodeSessionSettingsReqSchema,
+  CodeSessionSwitchAgentReqSchema,
   createSuccess,
   ErrorCode,
   UuidSchema,
@@ -18,6 +20,8 @@ import {
   type CodeAgentStatusDto,
   type CodeMessageDto,
   type CodeMessageEventItem,
+  type CodePermissionMode,
+  type CodePermissionRuleDto,
   type CodeSessionDto,
   type CodeSessionStatus,
   type CodeWorkspaceStatusDto,
@@ -60,8 +64,28 @@ interface SessionJoinedRow {
   active_workflow_skill: WorkflowSkillId;
   status: CodeSessionStatus;
   external_session_ref: string | null;
+  permission_mode: CodePermissionMode;
+  model_id: string | null;
+  reasoning_effort: string | null;
+  agent_switched_at: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
+}
+
+interface PermissionRuleJoinedRow {
+  id: string;
+  worker_node_id: string;
+  project_id: string;
+  project_name: string;
+  action_type: CodePermissionRuleDto['actionType'];
+  match_key: string;
+  target_path: string | null;
+  command_text: string | null;
+  created_by: string;
+  created_at: Date | string;
+  last_used_at: Date | string | null;
+  use_count: number | string;
+  revoked_at: Date | string | null;
 }
 
 interface CodeMessageRow {
@@ -90,8 +114,30 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
     activeWorkflowSkill: row.active_workflow_skill,
     status: row.status,
     externalSessionRef: row.external_session_ref,
+    permissionMode: row.permission_mode,
+    modelId: row.model_id,
+    reasoningEffort: row.reasoning_effort,
+    agentSwitchedAt: row.agent_switched_at ? toIso(row.agent_switched_at) : null,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
+  };
+}
+
+function toPermissionRuleDto(row: PermissionRuleJoinedRow): CodePermissionRuleDto {
+  return {
+    id: row.id,
+    workerNodeId: row.worker_node_id,
+    projectId: row.project_id,
+    projectName: row.project_name,
+    actionType: row.action_type,
+    matchKey: row.match_key,
+    targetPath: row.target_path,
+    commandText: row.command_text,
+    createdBy: row.created_by,
+    createdAt: toIso(row.created_at),
+    lastUsedAt: row.last_used_at ? toIso(row.last_used_at) : null,
+    useCount: Number(row.use_count ?? 0),
+    revokedAt: row.revoked_at ? toIso(row.revoked_at) : null,
   };
 }
 
@@ -122,7 +168,98 @@ export function registerCodeRoutes(
   workerHub: WorkerHub,
   options: CodeRoutesOptions = {}
 ): void {
-  // 1. 查询主力电脑在线状态、6 助手状态与授权项目目录（仅主人）
+  /** M9 S4a：用确定性模板生成 Agent 交接摘要（不调用大模型、不含密钥、最长 4KB） */
+  async function buildHandoffSummary(
+    session: SessionJoinedRow & { project_abs_path: string }
+  ): Promise<string> {
+    const truncate = (text: string, max: number) =>
+      text.length > max ? `${text.slice(0, max)}…` : text;
+    const messages = await dbContext.query<{
+      sender_type: string;
+      content: string;
+    }>(
+      `SELECT sender_type, content FROM code_messages
+       WHERE code_session_id = $1
+       ORDER BY created_at DESC
+       LIMIT 20`,
+      [session.id]
+    );
+    const ownerMessages = messages
+      .filter((m) => m.sender_type === 'owner')
+      .slice(0, 4)
+      .reverse();
+    const agentMessages = messages
+      .filter((m) => m.sender_type === 'agent')
+      .slice(0, 3)
+      .reverse();
+    const approvals = await dbContext.query<{
+      action_type: string;
+      target_path: string | null;
+      command_text: string | null;
+    }>(
+      `SELECT action_type, target_path, command_text FROM code_approvals
+       WHERE code_session_id = $1 AND status = 'approved'
+       ORDER BY decided_at DESC
+       LIMIT 8`,
+      [session.id]
+    );
+    const previous = await dbContext.query<{
+      from_agent_id: string;
+      to_agent_id: string;
+    }>(
+      `SELECT from_agent_id, to_agent_id FROM code_session_handoffs
+       WHERE code_session_id = $1
+       ORDER BY created_at DESC
+       LIMIT 3`,
+      [session.id]
+    );
+    const permissionLabel =
+      session.permission_mode === 'full'
+        ? '完全访问（工作区内免审批，工作区外逐次询问）'
+        : session.permission_mode === 'readonly'
+          ? '只读分析（不写文件、不执行命令）'
+          : '需审批（工作区内与工作区外均逐次审批）';
+    const lines: string[] = [
+      '你是接手 NBot Code 会话的外部代码助手。以下是由 NBot 生成的交接摘要：',
+      `- 工作区：${session.project_abs_path}`,
+      `- 会话标题：${session.title}`,
+      `- 当前权限：${permissionLabel}`,
+      `- 当前工作流：${session.active_workflow_skill}`,
+    ];
+    if (ownerMessages.length > 0) {
+      lines.push('- 原任务/最近用户消息：');
+      ownerMessages.forEach((m, i) => {
+        lines.push(`  ${i + 1}. ${truncate(m.content, 400)}`);
+      });
+    }
+    if (agentMessages.length > 0) {
+      lines.push('- 前一位助手最近进展：');
+      agentMessages.forEach((m, i) => {
+        lines.push(`  ${i + 1}. ${truncate(m.content, 400)}`);
+      });
+    }
+    if (approvals.length > 0) {
+      lines.push('- 已批准的改动：');
+      approvals.forEach((a) => {
+        lines.push(
+          `  - ${a.action_type}: ${a.target_path ?? a.command_text ?? ''}`
+        );
+      });
+    }
+    if (previous.length > 0) {
+      lines.push(
+        `- 此前切换：${previous
+          .map((p) => `${p.from_agent_id}→${p.to_agent_id}`)
+          .join('；')}`
+      );
+    }
+    lines.push(
+      '请在以上基础上继续，不要重复已经完成的改动；写文件或执行命令仍按当前权限策略处理。'
+    );
+    return truncate(lines.join('\n'), 4000);
+  }
+
+  // 1. 查询主力电脑在线状态、7 助手状态与授权项目目录（仅主人）
   app.get(
     '/api/v1/code/status',
     { preHandler: [guards.requireOwner] },
@@ -299,6 +436,7 @@ export function registerCodeRoutes(
         projectId
           ? `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                    s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
@@ -306,6 +444,7 @@ export function registerCodeRoutes(
              ORDER BY s.updated_at DESC`
           : `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                    s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
@@ -364,18 +503,58 @@ export function registerCodeRoutes(
         });
       }
 
+      const permissionMode: CodePermissionMode = body.permissionMode ?? 'full';
+      const modelId = body.modelId?.trim() || null;
+      const reasoningEffort = body.reasoningEffort?.trim() || null;
+      const availableModels = targetAgent.models ?? [];
+      if (
+        modelId &&
+        availableModels.length > 0 &&
+        !availableModels.some((m) => m.id === modelId)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Model ${modelId} is not available for agent ${body.agentId}`,
+          userMessage: '所选模型不在该助手当前可用模型列表中',
+        });
+      }
+      const availableEfforts = targetAgent.reasoningEfforts ?? [];
+      if (
+        reasoningEffort &&
+        availableEfforts.length > 0 &&
+        !availableEfforts.includes(reasoningEffort)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Reasoning effort ${reasoningEffort} is not supported by agent ${body.agentId}`,
+          userMessage: '所选思考强度不被该助手支持',
+        });
+      }
+
       const title =
         body.title?.trim() || `${proj.name} · ${targetAgent.name}`;
       const inserted = await dbContext.query<{ id: string }>(
-        `INSERT INTO code_sessions (project_id, agent_id, title, active_workflow_skill, status)
-         VALUES ($1, $2, $3, $4, 'idle')
+        `INSERT INTO code_sessions
+           (project_id, agent_id, title, active_workflow_skill, permission_mode, model_id, reasoning_effort, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'idle')
          RETURNING id`,
-        [proj.id, body.agentId, title, body.workflowSkill]
+        [
+          proj.id,
+          body.agentId,
+          title,
+          body.workflowSkill,
+          permissionMode,
+          modelId,
+          reasoningEffort,
+        ]
       );
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -383,6 +562,465 @@ export function registerCodeRoutes(
         [inserted[0].id]
       );
       return reply.status(201).send(createSuccess(toSessionDto(loaded[0])));
+    }
+  );
+
+  // 5.1 M9：会话中途调整模型 / 思考强度 / 权限 / 工作流（只影响后续操作）
+  app.patch(
+    '/api/v1/code/sessions/:id/settings',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = CodeSessionSettingsReqSchema.parse(request.body);
+
+      const sessionRows = await dbContext.query<
+        SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
+      >(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                p.worker_node_id,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      const session = sessionRows[0];
+      if (!session) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+
+      const activeNodeId = workerHub.getActiveNodeId() ?? session.worker_node_id;
+      const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
+        `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
+         FROM worker_nodes WHERE id = $1`,
+        [activeNodeId]
+      );
+      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const targetAgent = agents[session.agent_id];
+
+      const nextModel =
+        body.modelId !== undefined
+          ? body.modelId.trim() || null
+          : session.model_id;
+      const nextEffort =
+        body.reasoningEffort !== undefined
+          ? body.reasoningEffort.trim() || null
+          : session.reasoning_effort;
+      const nextPermission = body.permissionMode ?? session.permission_mode;
+      const nextWorkflow = body.workflowSkill ?? session.active_workflow_skill;
+
+      const availableModels = targetAgent?.models ?? [];
+      if (
+        nextModel &&
+        availableModels.length > 0 &&
+        !availableModels.some((m) => m.id === nextModel)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Model ${nextModel} is not available for agent ${session.agent_id}`,
+          userMessage: '所选模型不在该助手当前可用模型列表中',
+        });
+      }
+      const availableEfforts = targetAgent?.reasoningEfforts ?? [];
+      if (
+        nextEffort &&
+        availableEfforts.length > 0 &&
+        !availableEfforts.includes(nextEffort)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Reasoning effort ${nextEffort} is not supported by agent ${session.agent_id}`,
+          userMessage: '所选思考强度不被该助手支持',
+        });
+      }
+
+      await dbContext.query(
+        `UPDATE code_sessions
+         SET model_id = $2, reasoning_effort = $3, permission_mode = $4,
+             active_workflow_skill = $5, updated_at = NOW()
+         WHERE id = $1`,
+        [id, nextModel, nextEffort, nextPermission, nextWorkflow]
+      );
+
+      if (
+        body.permissionMode &&
+        body.permissionMode !== session.permission_mode &&
+        request.authUser?.id
+      ) {
+        await dbContext.query(
+          `INSERT INTO code_permission_audit
+             (worker_node_id, project_id, code_session_id, actor_user_id, event_type, metadata)
+           VALUES ($1, $2, $3, $4, 'permission_changed', $5::jsonb)`,
+          [
+            activeNodeId,
+            session.project_id,
+            session.id,
+            request.authUser.id,
+            JSON.stringify({
+              from: session.permission_mode,
+              to: body.permissionMode,
+            }),
+          ]
+        );
+      }
+
+      if (workerHub.isOnline()) {
+        try {
+          workerHub.sendToWorker('code.session_settings', {
+            sessionId: id,
+            projectId: session.project_id,
+            modelId: nextModel,
+            reasoningEffort: nextEffort,
+            permissionMode: nextPermission,
+            workflowSkill: nextWorkflow,
+          });
+        } catch {
+          // 离线瞬间忽略；Worker 重连后以会话记录为准
+        }
+      }
+
+      const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      return createSuccess(toSessionDto(loaded[0]));
+    }
+  );
+
+  // 5.2 M9：按工作区列出「总是允许」规则（默认只看未撤销；可含历史）
+  app.get(
+    '/api/v1/code/permission-rules',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const query = request.query as {
+        projectId?: string;
+        includeRevoked?: string;
+      };
+      const projectId = query.projectId
+        ? UuidSchema.parse(query.projectId)
+        : undefined;
+      const includeRevoked = query.includeRevoked === 'true';
+      const params: unknown[] = [];
+      const conditions: string[] = [];
+      if (projectId) {
+        params.push(projectId);
+        conditions.push(`r.project_id = $${params.length}`);
+      }
+      if (!includeRevoked) {
+        conditions.push('r.revoked_at IS NULL');
+      }
+      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+      const rows = await dbContext.query<
+        PermissionRuleJoinedRow & Record<string, unknown>
+      >(
+        `SELECT r.id, r.worker_node_id, r.project_id, p.name AS project_name,
+                r.action_type, r.match_key, r.target_path, r.command_text,
+                r.created_by, r.created_at, r.last_used_at, r.use_count, r.revoked_at
+         FROM code_permission_rules r
+         JOIN authorized_projects p ON p.id = r.project_id
+         ${where}
+         ORDER BY r.created_at DESC`,
+        params
+      );
+      return createSuccess({ items: rows.map(toPermissionRuleDto) });
+    }
+  );
+
+  // 5.3 M9：撤销「总是允许」规则（软删除 + 审计 + 实时同步 Worker）
+  app.delete(
+    '/api/v1/code/permission-rules/:id',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const rows = await dbContext.query<
+        PermissionRuleJoinedRow & Record<string, unknown>
+      >(
+        `SELECT r.id, r.worker_node_id, r.project_id, p.name AS project_name,
+                r.action_type, r.match_key, r.target_path, r.command_text,
+                r.created_by, r.created_at, r.last_used_at, r.use_count, r.revoked_at
+         FROM code_permission_rules r
+         JOIN authorized_projects p ON p.id = r.project_id
+         WHERE r.id = $1`,
+        [id]
+      );
+      const rule = rows[0];
+      if (!rule) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Permission rule ${id} not found`,
+          userMessage: '未找到该权限规则',
+        });
+      }
+      if (rule.revoked_at) {
+        return createSuccess({ revokedId: id });
+      }
+
+      const actorId = request.authUser?.id;
+      await dbContext.query(
+        `UPDATE code_permission_rules
+         SET revoked_at = NOW(), revoked_by = $2
+         WHERE id = $1 AND revoked_at IS NULL`,
+        [id, actorId ?? null]
+      );
+      if (actorId) {
+        await dbContext.query(
+          `INSERT INTO code_permission_audit
+             (worker_node_id, project_id, code_session_id, actor_user_id, event_type,
+              action_type, target_path, command_text, rule_id, metadata)
+           VALUES ($1, $2, NULL, $3, 'rule_revoked', $4, $5, $6, $7, $8::jsonb)`,
+          [
+            rule.worker_node_id,
+            rule.project_id,
+            actorId,
+            rule.action_type,
+            rule.target_path,
+            rule.command_text,
+            rule.id,
+            JSON.stringify({ matchKey: rule.match_key }),
+          ]
+        );
+      }
+
+      if (workerHub.isOnline()) {
+        try {
+          const active = await dbContext.query<{ match_key: string }>(
+            `SELECT match_key FROM code_permission_rules
+             WHERE project_id = $1 AND revoked_at IS NULL`,
+            [rule.project_id]
+          );
+          workerHub.sendToWorker('code.rules.sync', {
+            projectId: rule.project_id,
+            rules: active.map((r) => r.match_key),
+          });
+        } catch {
+          // Worker 离线时下次心跳/重连会全量同步
+        }
+      }
+      return createSuccess({ revokedId: id });
+    }
+  );
+
+  // 5.4 M9 S4a：Agent 中途切换（保留会话，生成摘要交接；运行中/待审批时禁止）
+  app.post(
+    '/api/v1/code/sessions/:id/switch-agent',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = CodeSessionSwitchAgentReqSchema.parse(request.body);
+
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Cannot switch agent while worker is offline',
+          userMessage: '主力电脑离线，请先开机连接',
+        });
+      }
+
+      const sessionRows = await dbContext.query<
+        SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
+      >(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                p.worker_node_id,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      const session = sessionRows[0];
+      if (!session) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      if (session.status === 'running' || session.status === 'waiting_approval') {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.SESSION_BUSY,
+          message: `Cannot switch agent while session is ${session.status}`,
+          userMessage:
+            session.status === 'waiting_approval'
+              ? '当前有等待处理的审批，请先处理后再切换 Agent'
+              : '当前任务仍在执行，请等这一轮结束再切换 Agent',
+        });
+      }
+      const pending = await dbContext.query<{ id: string }>(
+        `SELECT id FROM code_approvals
+         WHERE code_session_id = $1 AND status = 'pending' LIMIT 1`,
+        [id]
+      );
+      if (pending.length > 0) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.PENDING_APPROVAL,
+          message: `Session ${id} still has pending approvals`,
+          userMessage: '当前有等待处理的审批，请先处理后再切换 Agent',
+        });
+      }
+      if (body.agentId === session.agent_id) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Target agent is already active',
+          userMessage: '该会话已在使用此助手，可直接调整模型或思考强度',
+        });
+      }
+
+      const activeNodeId = workerHub.getActiveNodeId() ?? session.worker_node_id;
+      const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
+        `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
+         FROM worker_nodes WHERE id = $1`,
+        [activeNodeId]
+      );
+      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const targetAgent = agents[body.agentId];
+      if (!targetAgent?.ready) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Agent ${body.agentId} is not ready`,
+          userMessage: `所选外部代码助手（${targetAgent?.name ?? body.agentId}）在主力电脑上当前不可用`,
+        });
+      }
+      const modelId = body.modelId?.trim() || null;
+      const reasoningEffort = body.reasoningEffort?.trim() || null;
+      const availableModels = targetAgent.models ?? [];
+      if (
+        modelId &&
+        availableModels.length > 0 &&
+        !availableModels.some((m) => m.id === modelId)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Model ${modelId} is not available for agent ${body.agentId}`,
+          userMessage: '所选模型不在该助手当前可用模型列表中',
+        });
+      }
+      const availableEfforts = targetAgent.reasoningEfforts ?? [];
+      if (
+        reasoningEffort &&
+        availableEfforts.length > 0 &&
+        !availableEfforts.includes(reasoningEffort)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Reasoning effort ${reasoningEffort} is not supported`,
+          userMessage: '所选思考强度不被该助手支持',
+        });
+      }
+
+      const summaryText = await buildHandoffSummary(session);
+      const fromAgentName = agents[session.agent_id]?.name ?? session.agent_id;
+      const actorId = request.authUser?.id;
+
+      const switched = await dbContext.withTransaction(async (tx) => {
+        const handoffRows = await tx.query<{ id: string }>(
+          `INSERT INTO code_session_handoffs
+             (code_session_id, from_agent_id, to_agent_id, summary_text)
+           VALUES ($1, $2, $3, $4)
+           RETURNING id`,
+          [id, session.agent_id, body.agentId, summaryText]
+        );
+        const systemRows = await tx.query<
+          CodeMessageRow & Record<string, unknown>
+        >(
+          `INSERT INTO code_messages
+             (code_session_id, sender_type, workflow_skill, content, events_json)
+           VALUES ($1, 'system', $2, $3, '[]'::jsonb)
+           RETURNING id, code_session_id, sender_type, workflow_skill, content,
+                     events_json, client_msg_id, created_at`,
+          [
+            id,
+            session.active_workflow_skill,
+            `已切换 Agent：${fromAgentName} → ${targetAgent.name}，会话摘要已交接`,
+          ]
+        );
+        await tx.query(
+          `UPDATE code_sessions
+           SET agent_id = $2, model_id = $3, reasoning_effort = $4,
+               external_session_ref = NULL, agent_switched_at = NOW(),
+               status = 'idle', updated_at = NOW()
+           WHERE id = $1`,
+          [id, body.agentId, modelId, reasoningEffort]
+        );
+        if (actorId) {
+          await tx.query(
+            `INSERT INTO code_permission_audit
+               (worker_node_id, project_id, code_session_id, actor_user_id, event_type, metadata)
+             VALUES ($1, $2, $3, $4, 'agent_switched', $5::jsonb)`,
+            [
+              activeNodeId,
+              session.project_id,
+              id,
+              actorId,
+              JSON.stringify({
+                from: session.agent_id,
+                to: body.agentId,
+                handoffId: handoffRows[0].id,
+              }),
+            ]
+          );
+        }
+        return { handoffId: handoffRows[0].id, systemMessage: systemRows[0] };
+      });
+
+      if (workerHub.isOnline()) {
+        try {
+          workerHub.sendToWorker('code.session_settings', {
+            sessionId: id,
+            projectId: session.project_id,
+            modelId,
+            reasoningEffort,
+            permissionMode: session.permission_mode,
+            workflowSkill: session.active_workflow_skill,
+          });
+        } catch {
+          // 重连后以会话记录为准
+        }
+      }
+
+      const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      return createSuccess({
+        session: toSessionDto(loaded[0]),
+        handoffId: switched.handoffId,
+        systemMessage: toMessageDto(switched.systemMessage),
+      });
     }
   );
 
@@ -452,6 +1090,7 @@ export function registerCodeRoutes(
       >(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -470,6 +1109,30 @@ export function registerCodeRoutes(
 
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
+
+      // M9 S4a：切换 Agent 后，仅在下一条用户消息携带一次交接摘要；之后不重复灌入
+      const lastHandoff = await dbContext.query<{
+        summary_text: string;
+        created_at: Date | string;
+      }>(
+        `SELECT summary_text, created_at FROM code_session_handoffs
+         WHERE code_session_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [id]
+      );
+      let handoffSummary: string | undefined;
+      if (lastHandoff[0]) {
+        const laterOwnerMessage = await dbContext.query<{ id: string }>(
+          `SELECT id FROM code_messages
+           WHERE code_session_id = $1 AND sender_type = 'owner' AND created_at > $2
+           LIMIT 1`,
+          [id, lastHandoff[0].created_at]
+        );
+        if (laterOwnerMessage.length === 0) {
+          handoffSummary = lastHandoff[0].summary_text;
+        }
+      }
 
       // 原子防并发双击幂等：依赖唯一部分索引 uq_code_msg_client + ON CONFLICT DO NOTHING，绝不撞 23505 抛 500
       const txResult = await dbContext.withTransaction(async (tx) => {
@@ -519,10 +1182,13 @@ export function registerCodeRoutes(
       try {
         workerHub.sendToWorker('code.run_turn', {
           sessionId: id,
+          projectId: session.project_id,
           agentId: session.agent_id,
           cwd: session.project_abs_path,
           prompt: trimmed,
           workflowSkill: effectiveSkill,
+          permissionMode: session.permission_mode,
+          handoffSummary,
         });
       } catch (err) {
         await dbContext

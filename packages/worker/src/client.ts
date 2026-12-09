@@ -1,6 +1,6 @@
 /**
  * 主力电脑反向长连客户端（packages/worker）
- * 职责：主动向外连接云端 Hub（/ws/worker，零公网端口暴露）、15s 定时心跳上报 6 助手实时探测状态、
+ * 职责：主动向外连接云端 Hub（/ws/worker，零公网端口暴露）、15s 定时心跳上报 7 助手实时探测状态、
  * 守住目录白名单（PathGuard）、并发运行同目录多会话、内存中零污染包装 coding_flow 指令、
  * 处理工作流校验刷新与安全接入，并在断线或停机时秒级中止全部在途任务与挂起审批。
  */
@@ -10,6 +10,7 @@ import type {
   ApprovalDecision,
   CodeAgentId,
   CodeAgentStatusDto,
+  CodePermissionMode,
   WorkflowSkillId,
 } from '@nbot/shared';
 import {
@@ -36,7 +37,7 @@ export interface WorkerClientOptions {
   codingFlowSourcePath?: string;
   heartbeatIntervalMs?: number;
   reconnectBaseDelayMs?: number;
-  /** 可选自定义 6 助手适配器覆写（供自动化集成测试注入 Mock ACP） */
+  /** 可选自定义 7 助手适配器覆写（供自动化集成测试注入 Mock ACP） */
   adapterOverrides?: Partial<Record<CodeAgentId, CodingAgentAdapter>>;
   /** 可选敏感操作审批网关处理器（S10 接入 ApprovalGate） */
   requestApproval?: SensitiveOpHandler;
@@ -72,6 +73,9 @@ export class WorkerClient {
   private connected = false;
   private readonly activeTurns = new Map<string, AbortController>();
   private lastAgentsStatus: Record<CodeAgentId, CodeAgentStatusDto> | null = null;
+  private readonly sessionProjects = new Map<string, string>();
+  private readonly sessionPermissionModes = new Map<string, CodePermissionMode>();
+  private readonly rulesByProject = new Map<string, Set<string>>();
 
   constructor(options: WorkerClientOptions) {
     this.options = options;
@@ -93,6 +97,20 @@ export class WorkerClient {
 
   public isConnected(): boolean {
     return this.connected;
+  }
+
+  /** M9：把会话权限模式与当前工作区规则快照同步进本地审批网关 */
+  private refreshSessionPolicy(sessionId: string): void {
+    const projectId = this.sessionProjects.get(sessionId);
+    const permissionMode =
+      this.sessionPermissionModes.get(sessionId) ?? 'approval';
+    const ruleMatchKeys = projectId
+      ? this.rulesByProject.get(projectId) ?? new Set<string>()
+      : new Set<string>();
+    this.approvalGate.setSessionPolicy(sessionId, {
+      permissionMode,
+      ruleMatchKeys,
+    });
   }
 
   public getBundle(): LoadedWorkflowBundle {
@@ -267,10 +285,39 @@ export class WorkerClient {
       return;
     }
 
+    if (msg.type === 'code.session_settings' && msg.payload) {
+      const sessionId = String(msg.payload.sessionId ?? '');
+      if (!sessionId) return;
+      const projectId = String(msg.payload.projectId ?? '');
+      if (projectId) this.sessionProjects.set(sessionId, projectId);
+      const mode = msg.payload.permissionMode;
+      if (mode === 'full' || mode === 'approval' || mode === 'readonly') {
+        this.sessionPermissionModes.set(sessionId, mode);
+      }
+      this.refreshSessionPolicy(sessionId);
+      return;
+    }
+
+    if (msg.type === 'code.rules.sync' && msg.payload) {
+      const projectId = String(msg.payload.projectId ?? '');
+      const rules = Array.isArray(msg.payload.rules)
+        ? msg.payload.rules.filter((r): r is string => typeof r === 'string')
+        : [];
+      if (!projectId) return;
+      this.rulesByProject.set(projectId, new Set(rules));
+      for (const [sessionId, pid] of this.sessionProjects.entries()) {
+        if (pid === projectId) this.refreshSessionPolicy(sessionId);
+      }
+      return;
+    }
+
     if (msg.type === 'code.abort_session' && msg.payload) {
       const sessionId = String(msg.payload.sessionId ?? '');
       // 同步清理该会话的挂起审批与在途子进程，确保已中止任务绝无可能再被批准改盘
       this.approvalGate.rejectBySession(sessionId);
+      this.approvalGate.clearSessionPolicy(sessionId);
+      this.sessionProjects.delete(sessionId);
+      this.sessionPermissionModes.delete(sessionId);
       const ctrl = this.activeTurns.get(sessionId);
       if (ctrl) {
         ctrl.abort();
@@ -287,6 +334,9 @@ export class WorkerClient {
       this.options.onApprovalDecision?.({ sessionId, workerReqId, decision });
       if (decision === 'abort') {
         this.approvalGate.rejectBySession(sessionId);
+        this.approvalGate.clearSessionPolicy(sessionId);
+        this.sessionProjects.delete(sessionId);
+        this.sessionPermissionModes.delete(sessionId);
         const ctrl = this.activeTurns.get(sessionId);
         ctrl?.abort();
         this.activeTurns.delete(sessionId);
@@ -306,6 +356,17 @@ export class WorkerClient {
     const cwd = String(payload.cwd ?? '');
     const userPrompt = String(payload.prompt ?? '');
     const workflowSkill = (payload.workflowSkill as WorkflowSkillId) ?? 'auto';
+    const projectId = String(payload.projectId ?? '');
+    if (projectId) this.sessionProjects.set(sessionId, projectId);
+    const permissionMode = payload.permissionMode;
+    if (
+      permissionMode === 'full' ||
+      permissionMode === 'approval' ||
+      permissionMode === 'readonly'
+    ) {
+      this.sessionPermissionModes.set(sessionId, permissionMode);
+    }
+    this.refreshSessionPolicy(sessionId);
 
     // 若同 session 已有旧轮次或旧挂起审批，先彻底中止旧轮次；绝不锁同目录的其他 session
     this.approvalGate.rejectBySession(sessionId);
@@ -324,9 +385,17 @@ export class WorkerClient {
       }
 
       // 内存中包装 coding_flow 规范（红线 4：严禁向目标目录写入任何工作流文件）
+      // M9 S4a：Agent 切换后的第一条消息先注入交接摘要，让新助手接上原任务上下文
+      const handoffSummary =
+        typeof payload.handoffSummary === 'string'
+          ? payload.handoffSummary
+          : '';
+      const promptForAgent = handoffSummary
+        ? `${handoffSummary}\n\n用户新消息：\n${userPrompt}`
+        : userPrompt;
       const wrapped = buildWorkflowWrappedPrompt({
         cwd: safeCwd,
-        userPrompt,
+        userPrompt: promptForAgent,
         workflowSkill,
         bundle: this.bundle,
       });

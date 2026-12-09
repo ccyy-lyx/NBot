@@ -12,6 +12,7 @@ import {
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
+import { users } from './auth.js';
 
 export const workerNodes = pgTable('worker_nodes', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -46,6 +47,12 @@ export const codeSessions = pgTable('code_sessions', {
     .default('auto'),
   status: varchar('status', { length: 24 }).notNull().default('idle'),
   externalSessionRef: varchar('external_session_ref', { length: 128 }),
+  permissionMode: varchar('permission_mode', { length: 16 })
+    .notNull()
+    .default('approval'),
+  modelId: varchar('model_id', { length: 128 }),
+  reasoningEffort: varchar('reasoning_effort', { length: 16 }),
+  agentSwitchedAt: timestamp('agent_switched_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -69,4 +76,55 @@ export const workflowBundleState = pgTable('workflow_bundle_state', {
   bundleVersion: varchar('bundle_version', { length: 64 }).notNull(),
   skillsJson: jsonb('skills_json').notNull(),
   refreshedAt: timestamp('refreshed_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** M9：按工作区隔离的「总是允许」规则（只能由一次真实审批的 always_allow 产生） */
+export const codePermissionRules = pgTable('code_permission_rules', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  workerNodeId: uuid('worker_node_id')
+    .notNull()
+    .references(() => workerNodes.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id')
+    .notNull()
+    .references(() => authorizedProjects.id, { onDelete: 'cascade' }),
+  actionType: varchar('action_type', { length: 24 }).notNull(),
+  matchKey: varchar('match_key', { length: 128 }).notNull(),
+  targetPath: text('target_path'),
+  commandText: text('command_text'),
+  createdBy: uuid('created_by')
+    .notNull()
+    .references(() => users.id),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+  useCount: integer('use_count').notNull().default(0),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  revokedBy: uuid('revoked_by').references(() => users.id),
+});
+
+/** M9：审批、规则与 Agent 切换审计（历史可追溯，不随会话删除清空） */
+export const codePermissionAudit = pgTable('code_permission_audit', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  workerNodeId: uuid('worker_node_id').notNull(),
+  projectId: uuid('project_id').notNull(),
+  codeSessionId: uuid('code_session_id'),
+  actorUserId: uuid('actor_user_id').notNull(),
+  eventType: varchar('event_type', { length: 32 }).notNull(),
+  actionType: varchar('action_type', { length: 24 }),
+  targetPath: text('target_path'),
+  commandText: text('command_text'),
+  ruleId: uuid('rule_id'),
+  metadata: jsonb('metadata').notNull().default({}),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** M9：Agent 中途切换的交接摘要 */
+export const codeSessionHandoffs = pgTable('code_session_handoffs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  fromAgentId: varchar('from_agent_id', { length: 24 }).notNull(),
+  toAgentId: varchar('to_agent_id', { length: 24 }).notNull(),
+  summaryText: text('summary_text').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });

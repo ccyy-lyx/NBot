@@ -2,7 +2,7 @@
  * 主力电脑反向长连网关（apps/server /ws/worker）
  * 职责：
  * 1) 使用固定时间对比校验 X-Worker-Token 认证，拒绝未授权接入；
- * 2) 维护单机在线状态、6 大外部助手快照与 45s 心跳超时检测；
+ * 2) 维护单机在线状态、7 大外部助手快照与 45s 心跳超时检测；
  * 3) 断线或超时瞬间将全部 running/waiting_approval 会话与挂起审批标记为 interrupted_offline，
  *    并仅向 role==='owner' 推送 worker.status / code.stream / code.approval.* 事件（严禁向普通家人暴露）。
  */
@@ -41,6 +41,10 @@ export interface WorkerApprovalInbound {
   targetPath?: string | null;
   diffText?: string | null;
   commandText?: string | null;
+  /** M9：工作区内 / 工作区外；老 Worker 缺省按 inside */
+  scope?: 'inside' | 'outside';
+  permissionMode?: 'full' | 'approval' | 'readonly';
+  matchKey?: string | null;
 }
 
 export interface WorkerHubHooks {
@@ -57,7 +61,7 @@ function safeTokenEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ba, bb);
 }
 
-/** 构造默认 6 助手离线占位快照，保证前端始终完整展示 6 个外部助手条目 */
+/** 构造默认 7 助手离线占位快照，保证前端始终完整展示 7 个外部助手条目 */
 export function buildDefaultAgentsStatus(
   raw?: Record<string, Partial<CodeAgentStatusDto>>
 ): Record<CodeAgentId, CodeAgentStatusDto> {
@@ -71,6 +75,10 @@ export function buildDefaultAgentsStatus(
       version: item?.version,
       reason: item?.reason ?? (item?.ready ? undefined : '主力电脑离线或未就绪'),
       transport: item?.transport === 'cli' ? 'cli' : 'acp',
+      models: item?.models,
+      reasoningEfforts: item?.reasoningEfforts,
+      modelListSource: item?.modelListSource,
+      modelListNote: item?.modelListNote,
     };
   }
   return result;
@@ -584,6 +592,15 @@ export class WorkerHub {
       diffText: typeof payload.diffText === 'string' ? payload.diffText : null,
       commandText:
         typeof payload.commandText === 'string' ? payload.commandText : null,
+      scope: payload.scope === 'outside' ? 'outside' : 'inside',
+      permissionMode:
+        payload.permissionMode === 'full' ||
+        payload.permissionMode === 'approval' ||
+        payload.permissionMode === 'readonly'
+          ? payload.permissionMode
+          : undefined,
+      matchKey:
+        typeof payload.matchKey === 'string' ? payload.matchKey : null,
     };
     if (!req.sessionId || !req.workerReqId) return;
     await this.hooks.onApprovalRequested?.(req);

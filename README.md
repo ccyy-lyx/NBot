@@ -8,7 +8,7 @@
 
 一个自托管、隐私绝对可控、三端同步（Web / Windows 桌面端 / Android APK）的全能 AI 中枢：  
 **对家人**，它是零门槛、懂忌口、能按住说话、绝不串私密记忆的日常多助手聊天与群聊空间；  
-**对主人**，它是免内网穿透、直连主力电脑 6 大外部代码助手、内置 10 项零污染工作流、带逐行 Diff 永久审批的随身 **Code 远程工作台**。
+**对主人**，它是免内网穿透、直连主力电脑 7 大外部代码助手、内置 10 项零污染工作流、带逐行 Diff 与分级权限审批的随身 **Code 远程工作台**。
 
 ![Node.js 24](https://img.shields.io/badge/Node.js-24%20LTS-16A34A?style=flat-square)
 ![TypeScript 5](https://img.shields.io/badge/TypeScript-5-2563EB?style=flat-square)
@@ -31,9 +31,9 @@
 | **助手定时推送** | 在聊天里点顶部助手名字，给该助手加定时任务，按北京时间生成内容 | 可发到和该助手的单聊，或有这个助手的群聊；同一分钟不重复发；仅主人可配置 |
 | **三层长期记忆** | `个人私密` + `家庭共享` + `助手专属` 三层记忆，对话后后台静默提炼并在消息下弹轻提示 | 服务端对话上下文物理隔离：**家庭群 0 读取任何成员私密记忆**，单聊 0 串读他人私密，轻提示可原地改删 |
 | **多助手可控群聊** | 支持 **模式 A（仅 `@` 回复） / 模式 B（主控统筹） / 模式 C（圆桌讨论）** 串行协作 | 单人专属群直触、多人家庭群日常闲聊不烧钱；无新观点静默跳过、满轮硬刹车、点停止或发新消息瞬间清空队列 |
-| **Code 远程工作台** | 主力电脑通过反向长连主动连云端（零公网端口 / 零内网穿透），手机随时远程派活 | 同目录多会话并发提醒；统一适配 **Codex / Claude Code / Cursor / WorkBuddy / agy / dsh** 6 大外部代码助手 |
+| **Code 远程工作台** | 主力电脑通过反向长连主动连云端（零公网端口 / 零内网穿透），手机随时远程派活 | 同目录多会话并发提醒；统一适配 **Codex / Claude Code / Cursor / WorkBuddy / agy / dsh / OpenCode** 7 大外部代码助手 |
 | **内置工作流零污染** | 内置 `coding_flow` 10 项带通俗描述的技能下拉，随时免命令切换，尊重项目已有规则 | 默认纯内存注入、**目标仓库零新增 `.agents/` 或 `AGENTS.md`**；按需接入须二次确认且跳过已有同名文件绝不覆盖 |
-| **敏感操作永久审批** | 涉及写文件、删文件、执行终端命令，本地代理硬阻塞生成逐行 Unified Diff 推送手机 | **严禁任何超时自动批准**；批准才落盘，拒绝 / 中止 / 电脑断线均保证本地硬盘零改动，支持可选备用通知通道 |
+| **敏感操作分级审批** | 完全访问下工作区内免审批；工作区外写/删文件或执行命令仍由本地代理硬阻塞并推送逐行 Unified Diff | **严禁任何超时自动批准**；工作区外可选本次同意 / 总是允许 / 不允许（规则按工作区隔离可撤销）；拒绝 / 撤销 / 电脑断线均保证本地硬盘零改动 |
 | **每日加密异地备份** | 定时/手动导出数据库，经 `AES-256-GCM` 端到端加密 + SHA-256 校验上传 R2 / S3 / WebDAV | 换机一键恢复前强制验签与 GCM 标签校验（篡改 1 字节即拒恢复、原库零改动）；备份失败仅推主人告警对家人隐藏 |
 
 ---
@@ -45,8 +45,8 @@
 ### 1. 家庭群聊 · 三层记忆硬隔离与轻提示纠偏（浅色模式）
 ![家庭群聊与三层记忆隔离](docs/images/ui-family-memory-light.png)
 
-### 2. Code 远程工作台 · 6 助手并行、内置工作流与逐行 Diff 永久审批
-![Code 远程工作台与逐行 Diff 永久审批](docs/images/ui-code-approval-light.png)
+### 2. Code 远程工作台 · 7 助手并行、内置工作流与逐行 Diff 分级权限审批
+![Code 远程工作台与逐行 Diff 分级权限审批](docs/images/ui-code-approval-light.png)
 
 ### 3. 专属参谋群 · 多助手模式 B 串行协作与碳灰深色模式
 ![多助手群聊与深色模式](docs/images/ui-group-dark.png)
@@ -77,8 +77,8 @@ flowchart TB
   end
 
   subgraph LocalPC["主力开发电脑（无需公网 IP / 无需内网穿透）"]
-    Worker["本地代理 Worker（packages/worker）<br/>PathGuard 目录白名单 · ApprovalGate 永久审批 · coding_flow 零污染"]
-    Agents["6 大外部代码助手（ACP v1 优先 + 只读 CLI 降级）<br/>Codex · Claude Code · Cursor · WorkBuddy · agy · dsh"]
+    Worker["本地代理 Worker（packages/worker）<br/>PathGuard 目录白名单 · 分级权限审批 · coding_flow 零污染"]
+    Agents["7 大外部代码助手（ACP v1 优先 + 只读 CLI 降级）<br/>Codex · Claude Code · Cursor · WorkBuddy · agy · dsh · OpenCode"]
     Repo[("已授权本地项目目录")]
   end
 
@@ -109,7 +109,7 @@ NBot/
 │   └── mobile/                 # Capacitor 7 安卓壳配置与官方图标资源
 ├── packages/
 │   ├── shared/                 # 全仓共享 Zod 契约、脱敏工具、内置 coding_flow 副本（10 项元数据）
-│   └── worker/                 # 可独立运行的本地开发代理（PathGuard / ApprovalGate / 6 助手适配）
+│   └── worker/                 # 可独立运行的本地开发代理（PathGuard / ApprovalGate / 7 助手适配）
 ├── deploy/                     # Oracle ARM64 / AMD64 生产部署（Dockerfile / Compose / Caddyfile）
 ├── .github/workflows/
 │   └── android-apk.yml         # GitHub Actions 云端自动构建、zipalign、apksigner 签名验签 APK
@@ -222,6 +222,8 @@ npm test            # 全量自动化测试（内置 PGlite 真实 SQL 执行）
 npm run build       # 全 4 个工作区生产构建（shared / worker / server / web）
 npm run db:migrate  # 对 DATABASE_URL 显式执行全部增量 DDL 迁移
 ```
+
+> M9 Code 工作区改版的人工验收清单、7 助手矩阵与当前缺口见 [`.docs/NBot/审查/最新提测.md`](.docs/NBot/审查/最新提测.md)。
 
 ---
 

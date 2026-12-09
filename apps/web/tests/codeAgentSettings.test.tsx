@@ -1,0 +1,844 @@
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  BUILTIN_WORKFLOW_SKILLS,
+  type AuthorizedProjectDto,
+  type CodeApprovalDto,
+  type CodePermissionRuleDto,
+  type CodeSessionDto,
+  type CodeWorkspaceStatusDto,
+  type UserSummary,
+} from '@nbot/shared';
+import { AppContent } from '../src/App';
+import { AuthProvider } from '../src/context/AuthContext';
+
+const ownerUser: UserSummary = {
+  id: '11111111-1111-1111-1111-111111111111',
+  username: 'owner',
+  displayName: '主人',
+  role: 'owner',
+  status: 'active',
+  avatarColor: 'slate',
+};
+
+const project: AuthorizedProjectDto = {
+  id: 'proj-demo',
+  workerNodeId: 'node-1',
+  name: 'demo-repo',
+  absPath: 'D:/repos/demo-repo',
+  activeSessionCount: 1,
+  createdAt: '2026-12-01T00:00:00.000Z',
+};
+
+function makeSession(
+  overrides: Partial<CodeSessionDto> = {}
+): CodeSessionDto {
+  return {
+    id: 'sess-demo-1',
+    projectId: project.id,
+    projectName: project.name,
+    projectAbsPath: project.absPath,
+    agentId: 'codex',
+    title: 'demo-repo · 修复登录接口',
+    activeWorkflowSkill: 'auto',
+    status: 'idle',
+    externalSessionRef: null,
+    permissionMode: 'full',
+    modelId: null,
+    reasoningEffort: null,
+    createdAt: '2026-12-03T00:00:00.000Z',
+    updatedAt: '2026-12-03T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeStatus(options?: {
+  noModels?: boolean;
+  sessionStatus?: CodeSessionDto['status'];
+}): CodeWorkspaceStatusDto {
+  const noModels = Boolean(options?.noModels);
+  return {
+    online: true,
+    nodeId: 'node-1',
+    nodeKey: 'primary-pc',
+    hostname: 'OWNER-WORKSTATION',
+    platform: 'win32',
+    lastSeenAt: new Date().toISOString(),
+    pendingApprovalsCount: 0,
+    agents: {
+      codex: {
+        id: 'codex',
+        name: 'Codex',
+        ready: true,
+        version: '1.0',
+        transport: 'acp',
+        models: noModels
+          ? []
+          : [
+              {
+                id: 'gpt-5.3-codex',
+                name: 'GPT-5.3-Codex',
+                tag: '推荐',
+              },
+            ],
+        reasoningEfforts: noModels ? [] : ['Low', 'High'],
+        modelListSource: noModels ? 'default' : 'acp',
+        modelListNote: noModels ? '未探测到模型列表' : undefined,
+      },
+      claude: {
+        id: 'claude',
+        name: 'Claude Code',
+        ready: true,
+        version: '2.0',
+        transport: 'acp',
+        models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
+        reasoningEfforts: ['High'],
+        modelListSource: 'acp',
+      },
+      cursor: {
+        id: 'cursor',
+        name: 'Cursor',
+        ready: false,
+        reason: '未登录',
+        transport: 'acp',
+        models: [],
+        reasoningEfforts: [],
+      },
+      workbuddy: {
+        id: 'workbuddy',
+        name: 'WorkBuddy',
+        ready: false,
+        reason: '未安装',
+        transport: 'acp',
+        models: [],
+        reasoningEfforts: [],
+      },
+      agy: {
+        id: 'agy',
+        name: 'agy',
+        ready: true,
+        transport: 'acp',
+        models: [],
+        reasoningEfforts: [],
+      },
+      dsh: {
+        id: 'dsh',
+        name: 'dsh',
+        ready: true,
+        transport: 'acp',
+        models: [],
+        reasoningEfforts: [],
+      },
+      opencode: {
+        id: 'opencode',
+        name: 'OpenCode',
+        ready: true,
+        version: '2.4.5',
+        transport: 'acp',
+        models: [],
+        reasoningEfforts: [],
+      },
+    },
+    projects: [project],
+  };
+}
+
+function makeRule(
+  overrides: Partial<CodePermissionRuleDto> = {}
+): CodePermissionRuleDto {
+  return {
+    id: 'rule-1',
+    workerNodeId: 'node-1',
+    projectId: project.id,
+    projectName: project.name,
+    actionType: 'file_write',
+    matchKey: 'match-demo-1',
+    targetPath: 'D:/shared/release-notes.md',
+    commandText: null,
+    createdBy: ownerUser.id,
+    createdAt: '2026-12-09T00:00:00.000Z',
+    lastUsedAt: null,
+    useCount: 1,
+    revokedAt: null,
+    ...overrides,
+  };
+}
+
+function makeOutsideApproval(
+  overrides: Partial<CodeApprovalDto> = {}
+): CodeApprovalDto {
+  return {
+    id: 'apv-outside-1',
+    codeSessionId: 'sess-demo-1',
+    sessionTitle: 'demo-repo · 修复登录接口',
+    projectName: project.name,
+    agentId: 'codex',
+    workerReqId: 'wreq-outside-1',
+    actionType: 'file_write',
+    targetPath: 'D:/shared/release-notes.md',
+    diffText:
+      '--- a/release-notes.md\n+++ b/release-notes.md\n@@ -1,1 +1,2 @@\n # Release\n+本次修复已通过测试',
+    commandText: null,
+    status: 'pending',
+    scope: 'outside',
+    permissionMode: 'full',
+    decisionKind: null,
+    ruleId: null,
+    decidedAt: null,
+    createdAt: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify({ ok: true, data }), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function apiError(status: number, code: string, userMessage: string): Response {
+  return new Response(
+    JSON.stringify({
+      ok: false,
+      error: { code, message: userMessage, userMessage },
+    }),
+    { status, headers: { 'Content-Type': 'application/json' } }
+  );
+}
+
+function renderApp() {
+  return render(
+    <AuthProvider
+      disableAutoWs
+      initialSession={{
+        accessToken: 'owner-token',
+        refreshToken: 'r',
+        user: ownerUser,
+      }}
+    >
+      <AppContent initialPath="/code" />
+    </AuthProvider>
+  );
+}
+
+describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => {
+  it('三档权限与模型/思考强度可保存，应用到会话后胶囊同步更新', async () => {
+    const user = userEvent.setup();
+    let session = makeSession();
+    const captured = { patchBody: null as Record<string, unknown> | null };
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) {
+          return json(makeStatus());
+        }
+        if (url.includes('/settings') && method === 'PATCH') {
+          captured.patchBody = JSON.parse(String(init?.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          session = {
+            ...session,
+            modelId:
+              captured.patchBody.modelId === ''
+                ? null
+                : (captured.patchBody.modelId as string),
+            reasoningEffort:
+              captured.patchBody.reasoningEffort === ''
+                ? null
+                : (captured.patchBody.reasoningEffort as string),
+            permissionMode: captured.patchBody.permissionMode as CodeSessionDto['permissionMode'],
+            updatedAt: new Date().toISOString(),
+          };
+          return json(session);
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [session] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      const trigger = await screen.findByRole('button', {
+        name: '选择 Agent、模型、思考强度与权限',
+      });
+      await user.click(trigger);
+
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      expect(within(dialog).getByText('完全访问')).toBeInTheDocument();
+      expect(within(dialog).getByText('需审批')).toBeInTheDocument();
+      expect(within(dialog).getByText('只读分析')).toBeInTheDocument();
+
+      await user.click(
+        within(dialog).getByRole('button', { name: /GPT-5.3-Codex/ })
+      );
+      await user.click(
+        within(dialog).getByRole('button', { name: 'High' })
+      );
+      await user.click(
+        within(dialog).getByRole('button', { name: /^需审批/ })
+      );
+      await user.click(
+        within(dialog).getByRole('button', { name: '应用设置' })
+      );
+
+      await waitFor(() => {
+        expect(captured.patchBody).toMatchObject({
+          modelId: 'gpt-5.3-codex',
+          reasoningEffort: 'High',
+          permissionMode: 'approval',
+        });
+      });
+      expect(trigger).toHaveTextContent('GPT-5.3-Codex');
+      expect(trigger).toHaveTextContent('High');
+      expect(
+        screen.getByRole('button', { name: '权限模式与规则' })
+      ).toHaveTextContent('需审批');
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('Agent 未上报模型时明确显示默认模型与原因，不伪造模型列表', async () => {
+    const user = userEvent.setup();
+    const session = makeSession();
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/v1/code/status')) {
+          return json(makeStatus({ noModels: true }));
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [session] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      expect(
+        within(dialog).getByText(/未探测到模型列表.*将使用默认模型/)
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(
+          '该助手暂未提供强度选项，将使用默认值。'
+        )
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole('button', { name: /gpt-5/i })
+      ).not.toBeInTheDocument();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('区外审批卡展示三按钮，本次同意只提交 allow_once', async () => {
+    const user = userEvent.setup();
+    const decisions: string[] = [];
+    let approval = makeOutsideApproval();
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) {
+          return json(makeStatus());
+        }
+        if (url.includes('/approvals/') && url.endsWith('/decision')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            decision: string;
+          };
+          decisions.push(body.decision);
+          const status =
+            body.decision === 'deny' ? 'rejected' : 'approved';
+          const decisionKind =
+            body.decision === 'allow_once'
+              ? 'once'
+              : body.decision === 'always_allow'
+                ? 'always'
+                : 'deny';
+          approval = {
+            ...approval,
+            status,
+            decisionKind,
+            ruleId: body.decision === 'always_allow' ? 'rule-new' : null,
+            decidedAt: new Date().toISOString(),
+          };
+          return json({
+            approvalId: approval.id,
+            status,
+            decisionKind,
+            ruleId: approval.ruleId,
+            decidedAt: approval.decidedAt,
+          });
+        }
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [approval] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions') && method === 'GET') {
+          return json({ items: [makeSession()] });
+        }
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      expect(await screen.findByText('工作区外操作')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: '本次同意' })
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: '总是允许' })
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: '不允许' })
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: '本次同意' }));
+      await waitFor(() => expect(decisions).toEqual(['allow_once']));
+      expect(await screen.findByText('仅本次同意')).toBeInTheDocument();
+      expect(
+        screen.queryByRole('button', { name: '总是允许' })
+      ).not.toBeInTheDocument();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('总是允许后提示规则已保存并刷新规则摘要', async () => {
+    const user = userEvent.setup();
+    const decisions: string[] = [];
+    let rulesCalls = 0;
+    let approval = makeOutsideApproval();
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/approvals/') && url.endsWith('/decision')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            decision: string;
+          };
+          decisions.push(body.decision);
+          approval = {
+            ...approval,
+            status: 'approved',
+            decisionKind: 'always',
+            ruleId: 'rule-new',
+            decidedAt: new Date().toISOString(),
+          };
+          return json({
+            approvalId: approval.id,
+            status: 'approved',
+            decisionKind: 'always',
+            ruleId: 'rule-new',
+            decidedAt: approval.decidedAt,
+          });
+        }
+        if (url.includes('/permission-rules')) {
+          rulesCalls += 1;
+          return json({ items: [makeRule({ id: 'rule-new' })] });
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [approval] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions') && method === 'GET') {
+          return json({ items: [makeSession()] });
+        }
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', { name: '总是允许' })
+      );
+      await waitFor(() => expect(decisions).toEqual(['always_allow']));
+      expect(
+        await screen.findByText('已保存为「总是允许」规则')
+      ).toBeInTheDocument();
+      expect(
+        await screen.findByText('已添加总是允许规则')
+      ).toBeInTheDocument();
+      await waitFor(() => expect(rulesCalls).toBeGreaterThan(1));
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('不允许只拒绝本次操作并提示本地零改动', async () => {
+    const user = userEvent.setup();
+    const decisions: string[] = [];
+    let approval = makeOutsideApproval();
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/approvals/') && url.endsWith('/decision')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            decision: string;
+          };
+          decisions.push(body.decision);
+          approval = {
+            ...approval,
+            status: 'rejected',
+            decisionKind: 'deny',
+            decidedAt: new Date().toISOString(),
+          };
+          return json({
+            approvalId: approval.id,
+            status: 'rejected',
+            decisionKind: 'deny',
+            ruleId: null,
+            decidedAt: approval.decidedAt,
+          });
+        }
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [approval] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions') && method === 'GET') {
+          return json({ items: [makeSession()] });
+        }
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', { name: '不允许' })
+      );
+      await waitFor(() => expect(decisions).toEqual(['deny']));
+      expect(
+        await screen.findByText('本次操作已拒绝，本地零改动')
+      ).toBeInTheDocument();
+      expect(
+        await screen.findByText('已拒绝本次操作')
+      ).toBeInTheDocument();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('规则弹窗按当前/全部工作区筛选，撤销需二次确认并刷新列表', async () => {
+    const user = userEvent.setup();
+    const revoked: string[] = [];
+    const currentRule = makeRule({
+      id: 'rule-current',
+      targetPath: 'README.md',
+      commandText: null,
+    });
+    const otherRule = makeRule({
+      id: 'rule-other',
+      projectId: 'proj-other',
+      projectName: 'other-repo',
+      actionType: 'terminal_exec',
+      targetPath: null,
+      commandText: 'npm test',
+      matchKey: 'match-other',
+    });
+    let rules = [currentRule, otherRule];
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/permission-rules/') && method === 'DELETE') {
+          const ruleId = url.split('/permission-rules/')[1] ?? '';
+          revoked.push(ruleId);
+          rules = rules.filter((rule) => rule.id !== ruleId);
+          return json({ revokedId: ruleId });
+        }
+        if (url.includes('/permission-rules')) return json({ items: rules });
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) {
+          return json({ items: [makeSession()] });
+        }
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      await user.click(
+        screen.getByRole('button', { name: '管理 / 撤销规则' })
+      );
+
+      const dialog = await screen.findByRole('dialog', {
+        name: '权限规则',
+      });
+      expect(within(dialog).getByText('README.md')).toBeInTheDocument();
+      expect(within(dialog).queryByText('npm test')).not.toBeInTheDocument();
+
+      await user.click(
+        within(dialog).getByRole('button', { name: /全部工作区/ })
+      );
+      expect(within(dialog).getByText('npm test')).toBeInTheDocument();
+
+      await user.click(
+        within(dialog).getByRole('button', { name: /当前工作区/ })
+      );
+      await user.click(
+        within(dialog).getByRole('button', { name: '撤销' })
+      );
+      await user.click(
+        within(dialog).getByRole('button', { name: '确认撤销' })
+      );
+
+      await waitFor(() => expect(revoked).toEqual(['rule-current']));
+      await waitFor(() => {
+        expect(within(dialog).queryByText('README.md')).not.toBeInTheDocument();
+      });
+      expect(
+        await screen.findByText('已撤销权限规则')
+      ).toBeInTheDocument();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('Agent 切换成功写系统消息；失败保留原 Agent；待审批时禁止切换', async () => {
+    const user = userEvent.setup();
+    let session = makeSession();
+    const captured = { switchBody: null as Record<string, unknown> | null };
+    let switchFailure = false;
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/switch-agent') && method === 'POST') {
+          captured.switchBody = JSON.parse(String(init?.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          if (switchFailure) {
+            return apiError(
+              422,
+              'AGENT_SWITCH_FAILED',
+              '新 Agent 启动失败，已保留原 Agent'
+            );
+          }
+          const now = new Date().toISOString();
+          session = {
+            ...session,
+            agentId: 'claude',
+            modelId: null,
+            reasoningEffort: null,
+            externalSessionRef: null,
+            agentSwitchedAt: now,
+            status: 'idle',
+            updatedAt: now,
+          };
+          return json({
+            session,
+            handoffId: 'handoff-1',
+            systemMessage: {
+              id: 'sys-switch-1',
+              codeSessionId: session.id,
+              senderType: 'system',
+              workflowSkill: 'auto',
+              content: '已切换 Agent：Codex → Claude Code，会话摘要已交接',
+              events: [],
+              clientMsgId: null,
+              createdAt: now,
+            },
+          });
+        }
+        if (url.includes('/settings') && method === 'PATCH') {
+          return json(session);
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [session] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      const trigger = await screen.findByRole('button', {
+        name: '选择 Agent、模型、思考强度与权限',
+      });
+      await user.click(trigger);
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(
+        within(dialog).getByRole('button', { name: '选择 Claude Code' })
+      );
+      await user.click(
+        within(dialog).getByRole('button', { name: '切换并应用' })
+      );
+
+      await waitFor(() =>
+        expect(captured.switchBody).toMatchObject({ agentId: 'claude' })
+      );
+      expect(
+        await screen.findByText(
+          '已切换 Agent：Codex → Claude Code，会话摘要已交接'
+        )
+      ).toBeInTheDocument();
+      expect(trigger).toHaveTextContent('Claude Code');
+
+      // 失败场景：同一 UI 再次打开，切换目标 claude 已被拒绝
+      switchFailure = true;
+      await user.click(trigger);
+      const failureDialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      // 当前已是 Claude，切回 Codex 制造失败
+      await user.click(
+        within(failureDialog).getByRole('button', { name: '选择 Codex' })
+      );
+      await user.click(
+        within(failureDialog).getByRole('button', { name: '切换并应用' })
+      );
+      expect(
+        await screen.findByText('新 Agent 启动失败，已保留原 Agent')
+      ).toBeInTheDocument();
+      expect(trigger).toHaveTextContent('Claude Code');
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('待审批时 Agent 切换被暂锁并提示先处理审批', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes('/api/v1/code/status')) {
+          return json(makeStatus({ sessionStatus: 'waiting_approval' }));
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) {
+          return json({
+            items: [makeSession({ status: 'waiting_approval' })],
+          });
+        }
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      expect(
+        within(dialog).getByText(
+          '任务执行中 / 待审批，切换 Agent 已暂锁'
+        )
+      ).toBeInTheDocument();
+      expect(
+        within(dialog).getByRole('button', { name: '选择 Claude Code' })
+      ).toBeDisabled();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+});

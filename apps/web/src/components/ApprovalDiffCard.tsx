@@ -11,6 +11,8 @@ import {
   type CodeApprovalDto,
 } from '@nbot/shared';
 import { ApiClientError } from '../lib/api';
+import { ApprovalTargetPreview } from './ApprovalTargetPreview';
+import { CODE_ACTION_LABELS } from './codePermissionMeta';
 
 const STATUS_BADGE: Record<
   CodeApprovalDto['status'],
@@ -59,15 +61,9 @@ export function ApprovalDiffCard({
   const lockRef = useRef(false);
 
   const badge = STATUS_BADGE[approval.status];
+  const actionLabel = CODE_ACTION_LABELS[approval.actionType];
   const isPending = approval.status === 'pending';
   const canAct = isPending && workerOnline && !submitting;
-
-  const actionLabel =
-    approval.actionType === 'file_delete'
-      ? '删除本地文件'
-      : approval.actionType === 'terminal_exec'
-        ? '执行终端命令'
-        : '修改 / 写入本地文件';
 
   const handleDecision = async (decision: ApprovalDecision) => {
     if (!canAct || lockRef.current) return;
@@ -88,11 +84,9 @@ export function ApprovalDiffCard({
     }
   };
 
-  const diffLines = approval.diffText ? approval.diffText.split('\n') : [];
-
   return (
     <article
-      className="rounded-3xl border p-4 flex flex-col gap-3 text-xs"
+      className="w-full rounded-3xl border p-4 flex flex-col gap-3 text-xs"
       style={{
         backgroundColor: 'var(--card-bg)',
         borderColor: isPending ? 'var(--orange)' : 'var(--border)',
@@ -130,55 +124,7 @@ export function ApprovalDiffCard({
         </span>
       </div>
 
-      {/* 逐行彩色 Unified Diff 或完整待执行命令 */}
-      {approval.commandText && (
-        <pre
-          className="p-3 rounded-2xl overflow-x-auto font-mono text-[11px] leading-relaxed"
-          style={{ backgroundColor: 'var(--subtle-bg)' }}
-        >
-          $ {approval.commandText}
-        </pre>
-      )}
-
-      {diffLines.length > 0 && (
-        <div
-          className="rounded-2xl border overflow-x-auto font-mono text-[11px] leading-relaxed"
-          style={{
-            backgroundColor: 'var(--canvas-bg)',
-            borderColor: 'var(--border-soft)',
-          }}
-        >
-          {diffLines.map((line, idx) => {
-            const isAdd = line.startsWith('+') && !line.startsWith('+++');
-            const isDel = line.startsWith('-') && !line.startsWith('---');
-            const isHunk = line.startsWith('@@');
-            return (
-              <div
-                key={idx}
-                className="px-3 py-0.5 whitespace-pre"
-                style={{
-                  backgroundColor: isAdd
-                    ? 'rgba(16, 185, 129, 0.14)'
-                    : isDel
-                      ? 'rgba(239, 68, 68, 0.14)'
-                      : isHunk
-                        ? 'rgba(59, 130, 246, 0.10)'
-                        : 'transparent',
-                  color: isAdd
-                    ? 'var(--green)'
-                    : isDel
-                      ? 'var(--red)'
-                      : isHunk
-                        ? 'var(--link-blue)'
-                        : 'var(--text)',
-                }}
-              >
-                {line || ' '}
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <ApprovalTargetPreview approval={approval} />
 
       {errorMsg && (
         <div
@@ -197,12 +143,12 @@ export function ApprovalDiffCard({
               ? '绝不超时自动放行，等待你确认后再改动本地文件'
               : '主力电脑离线，暂无法批准或执行'}
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('approve')}
-              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-[900px]:flex-none items-center justify-center gap-1 px-3.5 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--ink-btn)',
                 color: 'var(--ink-btn-text)',
@@ -219,7 +165,7 @@ export function ApprovalDiffCard({
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('reject')}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-[900px]:flex-none items-center justify-center gap-1 px-3 py-1.5 rounded-full border font-semibold cursor-pointer disabled:opacity-40"
               style={{ borderColor: 'var(--border)' }}
             >
               <X size={13} />
@@ -229,7 +175,7 @@ export function ApprovalDiffCard({
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('abort')}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-[900px]:flex-none items-center justify-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--red-soft)',
                 color: 'var(--red)',

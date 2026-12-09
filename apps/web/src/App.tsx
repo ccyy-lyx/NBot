@@ -14,15 +14,19 @@ import {
 } from 'react';
 import {
   BUILTIN_WORKFLOW_SKILLS,
+  CODE_AGENT_DISPLAY_NAMES,
+  type AuthorizedProjectCreateReq,
   type AvatarColor,
   type BareModelOption,
   type BotDto,
   type ChatImageAttachment,
   type ChatMessageDto,
+  type CodeAgentId,
   type CodeAgentStatusDto,
   type CodeApprovalDto,
   type CodeApprovalStatus,
   type CodeMessageDto,
+  type CodePermissionRuleDto,
   type CodeSessionDto,
   type CodeWorkspaceStatusDto,
   type ConversationDto,
@@ -34,11 +38,15 @@ import {
   type WorkflowSkillMeta,
   type WsMemoryExtractedPayload,
 } from '@nbot/shared';
+import { AddWorkspaceDialog } from './components/AddWorkspaceDialog';
+import type { CodeAgentSettingsParams } from './components/AgentModelControl';
 import { AppShell } from './components/AppShell';
 import { ArchivedConversationsSheet } from './components/ArchivedConversationsSheet';
 import { BotAvatar } from './components/BotAvatar';
 import { ChatThread, type ChatDisplayError } from './components/ChatThread';
-import { CodeThread } from './components/CodeThread';
+import type { CodeDraftCreateParams } from './components/CodeDraftSession';
+import { CodeWorkbench } from './components/CodeWorkbench';
+import { CodeWorkspaceList } from './components/CodeWorkspaceList';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { DeleteConversationDialog } from './components/DeleteConversationDialog';
 import { GroupCollabPopover } from './components/GroupCollabPopover';
@@ -191,6 +199,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     Record<string, CodeMessageDto[]>
   >({});
   const [codeApprovals, setCodeApprovals] = useState<CodeApprovalDto[]>([]);
+  /** M9 S6：按工作区隔离的「总是允许」规则（全部未撤销规则） */
+  const [codeRules, setCodeRules] = useState<CodePermissionRuleDto[]>([]);
   const [codeWorkflowSkills, setCodeWorkflowSkills] = useState<
     readonly WorkflowSkillMeta[]
   >(BUILTIN_WORKFLOW_SKILLS);
@@ -209,6 +219,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeConcurrentBySession, setCodeConcurrentBySession] = useState<
     Record<string, number>
   >({});
+  /** S5：新会话草稿态（不落库）与添加工作区弹窗 */
+  const [codeDraftOpen, setCodeDraftOpen] = useState(false);
+  const [codeDraftProjectId, setCodeDraftProjectId] = useState<string | null>(
+    null
+  );
+  const [codeDraftAgentId, setCodeDraftAgentId] = useState<CodeAgentId | null>(
+    null
+  );
+  const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   /** 仅主人可见的异地加密备份失败告警条（普通家人严禁挂载与接收） */
   const [backupFailedAlert, setBackupFailedAlert] = useState<{
     message: string;
@@ -606,12 +625,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const refreshCodeWorkspace = useCallback(async () => {
     if (!userId || !isOwnerRole) return;
     try {
-      const [st, sRes, apvRes, wfRes, bkRes] = await Promise.all([
+      const [st, sRes, apvRes, wfRes, bkRes, rulesRes] = await Promise.all([
         api.getCodeStatus(),
         api.listCodeSessions(),
         api.listCodeApprovals(),
         api.getCodeWorkflows(),
         api.listBackupRuns().catch(() => null),
+        api.listCodePermissionRules().catch(() => null),
       ]);
       if (st) setCodeStatus(st);
       const nextSessions = Array.isArray(sRes?.items) ? sRes.items : [];
@@ -622,6 +642,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
           : nextSessions[0]?.id ?? null
       );
       setCodeApprovals(Array.isArray(apvRes?.items) ? apvRes.items : []);
+      if (rulesRes && Array.isArray(rulesRes.items)) {
+        setCodeRules(rulesRes.items);
+      }
       setCodeConcurrentBySession({});
       if (Array.isArray(wfRes?.skills) && wfRes.skills.length === 10) {
         setCodeWorkflowSkills(wfRes.skills);
@@ -637,6 +660,252 @@ export function AppContent({ initialPath }: AppRouterProps) {
       // 忽略网络瞬断
     }
   }, [api, userId, isOwnerRole]);
+
+  /** S5：进入新会话草稿页；没有工作区时先引导添加 */
+  const handleNewCodeSession = useCallback(
+    (projectId?: string, agentId?: CodeAgentId) => {
+      if (!isOwnerRole) return;
+      const projects = codeStatus?.projects ?? [];
+      if (projects.length === 0) {
+        setAddWorkspaceOpen(true);
+        showToast('请先添加工作区', '授权一个本地项目目录后即可新建 Code 会话');
+        return;
+      }
+      setCodeDraftProjectId(
+        projectId && projects.some((project) => project.id === projectId)
+          ? projectId
+          : null
+      );
+      setCodeDraftAgentId(agentId ?? null);
+      setCodeDraftOpen(true);
+      navigate('/code');
+    },
+    [codeStatus, isOwnerRole, navigate, showToast]
+  );
+
+  const handleSelectCodeSession = useCallback(
+    (sessionId: string) => {
+      setCodeDraftOpen(false);
+      setActiveCodeSessionId(sessionId);
+      navigate('/code');
+    },
+    [navigate]
+  );
+
+  const handleAddWorkspace = useCallback(
+    async (body: AuthorizedProjectCreateReq) => {
+      const created = await api.createAuthorizedProject(body);
+      setAddWorkspaceOpen(false);
+      await refreshCodeWorkspace();
+      setCodeDraftProjectId(created.id);
+      setCodeDraftAgentId(null);
+      setCodeDraftOpen(true);
+      navigate('/code');
+      showToast('已添加工作区', `${created.name} · ${created.absPath}`);
+    },
+    [api, navigate, refreshCodeWorkspace, showToast]
+  );
+
+  const handleRemoveWorkspace = useCallback(
+    async (projectId: string) => {
+      const target = codeStatus?.projects.find(
+        (project) => project.id === projectId
+      );
+      try {
+        await api.deleteAuthorizedProject(projectId);
+        if (
+          activeCodeSessionId &&
+          codeSessions.some(
+            (session) =>
+              session.id === activeCodeSessionId &&
+              session.projectId === projectId
+          )
+        ) {
+          setActiveCodeSessionId(null);
+          setCodeDraftOpen(true);
+        }
+        await refreshCodeWorkspace();
+        showToast('已取消授权工作区', target?.name);
+      } catch (err) {
+        showToast(
+          '取消授权失败',
+          err instanceof ApiClientError ? err.userMessage : '请稍后重试'
+        );
+      }
+    },
+    [
+      activeCodeSessionId,
+      api,
+      codeSessions,
+      codeStatus,
+      refreshCodeWorkspace,
+      showToast,
+    ]
+  );
+
+  const handleInjectCodeWorkflow = useCallback(
+    async (projectId: string) => {
+      try {
+        const result = await api.injectProjectWorkflow(projectId);
+        showToast(
+          '工作流已接入项目',
+          `新增 ${result.copiedFiles.length} 个文件，跳过 ${result.skippedExistingFiles.length} 个已存在文件`
+        );
+        await refreshCodeWorkspace();
+      } catch (err) {
+        showToast(
+          '接入工作流失败',
+          err instanceof ApiClientError ? err.userMessage : '请稍后重试'
+        );
+      }
+    },
+    [api, refreshCodeWorkspace, showToast]
+  );
+
+  const refreshCodeRules = useCallback(async () => {
+    try {
+      const res = await api.listCodePermissionRules();
+      setCodeRules(Array.isArray(res?.items) ? res.items : []);
+    } catch {
+      // 网络瞬断时保留现有规则列表
+    }
+  }, [api]);
+
+  /** M9 S6：同 Agent 改模型/强度/权限，或中途切换 Agent 并接续摘要 */
+  const handleApplyCodeSettings = useCallback(
+    async (params: CodeAgentSettingsParams) => {
+      if (!activeCodeSessionId) {
+        throw new Error('尚未选择 Code 会话');
+      }
+      const session = codeSessions.find(
+        (item) => item.id === activeCodeSessionId
+      );
+      if (!session) {
+        throw new Error('未找到当前 Code 会话');
+      }
+
+      const applySession = (next: CodeSessionDto) => {
+        setCodeSessions((prev) =>
+          prev.map((item) => (item.id === next.id ? next : item))
+        );
+        return next;
+      };
+
+      if (params.agentId !== session.agentId) {
+        const switched = await api.switchCodeSessionAgent(session.id, {
+          agentId: params.agentId,
+          modelId: params.modelId,
+          reasoningEffort: params.reasoningEffort,
+        });
+        applySession(switched.session);
+        setCodeMessagesBySession((prev) => {
+          const list = prev[session.id] ?? [];
+          if (list.some((message) => message.id === switched.systemMessage.id)) {
+            return prev;
+          }
+          return { ...prev, [session.id]: [...list, switched.systemMessage] };
+        });
+        if ((session.permissionMode ?? 'full') !== params.permissionMode) {
+          const updated = await api.updateCodeSessionSettings(session.id, {
+            permissionMode: params.permissionMode,
+          });
+          applySession(updated);
+        }
+        showToast(
+          '已切换 Agent',
+          `${CODE_AGENT_DISPLAY_NAMES[session.agentId] ?? session.agentId} → ${
+            CODE_AGENT_DISPLAY_NAMES[params.agentId] ?? params.agentId
+          }，会话摘要已交接`
+        );
+        return;
+      }
+
+      const updated = await api.updateCodeSessionSettings(session.id, {
+        modelId: params.modelId ?? '',
+        reasoningEffort: params.reasoningEffort ?? '',
+        permissionMode: params.permissionMode,
+      });
+      applySession(updated);
+      showToast('已更新会话设置', '模型、思考强度与权限已保存，后续操作按新设置执行');
+    },
+    [activeCodeSessionId, api, codeSessions, showToast]
+  );
+
+  const handleRevokeCodeRule = useCallback(
+    async (ruleId: string) => {
+      await api.revokeCodePermissionRule(ruleId);
+      setCodeRules((prev) => prev.filter((rule) => rule.id !== ruleId));
+      showToast('已撤销权限规则', '下次相同操作会重新询问');
+    },
+    [api, showToast]
+  );
+
+  /** S5：首条消息才创建会话；创建后工作区锁定并进入会话页 */
+  const handleCreateDraftSession = useCallback(
+    async (params: CodeDraftCreateParams) => {
+      const created = await api.createCodeSession({
+        projectId: params.projectId,
+        agentId: params.agentId,
+        title: params.title,
+        workflowSkill: params.workflowSkill,
+        permissionMode: params.permissionMode,
+        modelId: params.modelId,
+        reasoningEffort: params.reasoningEffort,
+      });
+      setCodeSessions((prev) => [
+        created,
+        ...prev.filter((session) => session.id !== created.id),
+      ]);
+      setCodeSkillBySession((prev) => ({
+        ...prev,
+        [created.id]: params.workflowSkill,
+      }));
+      setCodeDraftOpen(false);
+      setCodeDraftProjectId(null);
+      setCodeDraftAgentId(null);
+      setActiveCodeSessionId(created.id);
+      navigate('/code');
+      try {
+        const res = await api.sendCodeMessage(created.id, {
+          content: params.content,
+          workflowSkill: params.workflowSkill,
+          clientMsgId: params.clientMsgId,
+        });
+        setCodeMessagesBySession((prev) => {
+          const list = prev[created.id] ?? [];
+          if (list.some((message) => message.id === res.message.id)) {
+            return prev;
+          }
+          return { ...prev, [created.id]: [...list, res.message] };
+        });
+        setCodeConcurrentBySession((prev) => ({
+          ...prev,
+          [created.id]: res.concurrentWarningCount,
+        }));
+        setCodeSessions((prev) =>
+          prev.map((session) =>
+            session.id === created.id
+              ? {
+                  ...session,
+                  activeWorkflowSkill: params.workflowSkill,
+                  status: 'running',
+                }
+              : session
+          )
+        );
+        await refreshCodeWorkspace();
+      } catch (err) {
+        setCodeErrorBySession((prev) => ({
+          ...prev,
+          [created.id]:
+            err instanceof ApiClientError
+              ? err.userMessage
+              : '发送 Code 任务失败，请稍后重试',
+        }));
+      }
+    },
+    [api, navigate, refreshCodeWorkspace]
+  );
 
   // 仅在 userId 真实变化（登出或切号）时清空全部用户态缓存；同账号静默续期/冷启动核验绝不误清草稿与流式回复
   useEffect(() => {
@@ -664,12 +933,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setActiveCodeSessionId(null);
     setCodeMessagesBySession({});
     setCodeApprovals([]);
+    setCodeRules([]);
     setCodeWorkflowSkills(BUILTIN_WORKFLOW_SKILLS);
     setCodeStreamBySession({});
     setCodeDraftBySession({});
     setCodeSkillBySession({});
     setCodeErrorBySession({});
     setCodeConcurrentBySession({});
+    setCodeDraftOpen(false);
+    setCodeDraftProjectId(null);
+    setCodeDraftAgentId(null);
+    setAddWorkspaceOpen(false);
     setBackupFailedAlert(null);
     settledStreamIdRef.current = {};
     latestStreamIdRef.current = {};
@@ -688,6 +962,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
   useEffect(() => {
     if (!userId || !isOwnerRole) return;
     return registerNotificationClickHandler((sessionId) => {
+      setCodeDraftOpen(false);
       setActiveCodeSessionId(sessionId);
       navigate('/code');
       void refreshCodeWorkspace();
@@ -1097,6 +1372,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               });
             }
           }
+          // 「总是允许」或撤销规则后同步刷新规则摘要与规则弹窗
+          void refreshCodeRules();
         }
       } else if (isOwnerRole && event.type === 'backup.failed') {
         const msg =
@@ -1116,6 +1393,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     refreshLists,
     refreshArchived,
     refreshCodeWorkspace,
+    refreshCodeRules,
     navigate,
   ]);
 
@@ -1188,6 +1466,19 @@ export function AppContent({ initialPath }: AppRouterProps) {
     () => conversations.find((c) => c.id === activeConvId) ?? null,
     [conversations, activeConvId]
   );
+
+  /** S7：手机端 Code 顶部紧凑面包屑（项目 / 会话标题 / 锁定 / 主机状态） */
+  const codeMobileSession = activeCodeSessionId
+    ? codeSessions.find((session) => session.id === activeCodeSessionId) ?? null
+    : null;
+  const codeMobileProjectName =
+    codeMobileSession?.projectName ??
+    codeStatus?.projects?.find((project) => project.id === codeDraftProjectId)
+      ?.name ??
+    codeStatus?.projects?.[0]?.name ??
+    '工作区';
+  const codeMobileTitle =
+    codeMobileSession && !codeDraftOpen ? codeMobileSession.title : '新会话';
   const activeConvKind = activeConversation?.kind ?? null;
   const activeBareModelName =
     activeConversation &&
@@ -1422,12 +1713,41 @@ export function AppContent({ initialPath }: AppRouterProps) {
         sidebarItems={sidebarItems}
         availableBots={bots}
         activeItemId={
-          pathname.startsWith('/code') && activeCodeSessionId
-            ? `code:${activeCodeSessionId}`
+          pathname.startsWith('/code')
+            ? codeDraftOpen || !activeCodeSessionId
+              ? null
+              : `code:${activeCodeSessionId}`
             : activeConvId
+        }
+        codeSidebar={
+          isOwner ? (
+            <CodeWorkspaceList
+              workspaces={codeStatus?.projects ?? []}
+              sessions={codeSessions}
+              activeSessionId={codeDraftOpen ? null : activeCodeSessionId}
+              onSelectSession={handleSelectCodeSession}
+              onNewSession={handleNewCodeSession}
+              onAddWorkspace={() => setAddWorkspaceOpen(true)}
+              onInjectWorkflow={handleInjectCodeWorkflow}
+              onRemoveWorkspace={handleRemoveWorkspace}
+            />
+          ) : undefined
+        }
+        onNewCodeSession={() => handleNewCodeSession()}
+        codeDraftOpen={codeDraftOpen}
+        codeMobileHeader={
+          isOwner
+            ? {
+                projectName: codeMobileProjectName,
+                title: codeMobileTitle,
+                locked: Boolean(codeMobileSession && !codeDraftOpen),
+                online: Boolean(codeStatus?.online),
+              }
+            : undefined
         }
         onSelectItem={(id) => {
           if (id.startsWith('code:') && isOwner) {
+            setCodeDraftOpen(false);
             setActiveCodeSessionId(id.slice(5));
             navigate('/code');
             return;
@@ -1510,10 +1830,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }
 
         if (nav === 'code' && isOwner) {
-          const activeCodeSession =
-            codeSessions.find((s) => s.id === activeCodeSessionId) ??
-            codeSessions[0] ??
-            null;
+          const activeCodeSession = activeCodeSessionId
+            ? codeSessions.find((s) => s.id === activeCodeSessionId) ?? null
+            : null;
           const sid = activeCodeSession?.id ?? '';
           const activeSkill: WorkflowSkillId =
             (sid ? codeSkillBySession[sid] : undefined) ??
@@ -1537,30 +1856,29 @@ export function AppContent({ initialPath }: AppRouterProps) {
             : 0;
 
           return wrapOwnerBanner(
-            <CodeThread
+            <CodeWorkbench
+              draftOpen={codeDraftOpen || !activeCodeSession}
+              draftProjectId={codeDraftProjectId}
+              draftAgentId={codeDraftAgentId}
+              onAddWorkspace={() => setAddWorkspaceOpen(true)}
+              onCreateDraftSession={handleCreateDraftSession}
               api={api}
               status={codeStatus}
               sessions={codeSessions}
               activeSession={activeCodeSession}
               messages={sid ? codeMessagesBySession[sid] ?? [] : []}
               approvals={codeApprovals}
+              rules={codeRules}
               streamingText={sid ? codeStreamBySession[sid] ?? '' : ''}
               workflowSkills={codeWorkflowSkills}
               selectedWorkflowSkill={activeSkill}
               draft={sid ? codeDraftBySession[sid] ?? '' : ''}
               codeError={sid ? codeErrorBySession[sid] : null}
               concurrentCount={sameProjectActive}
-              onSelectSession={(nextSid) => setActiveCodeSessionId(nextSid)}
+              onSelectSession={handleSelectCodeSession}
               onCreateSession={async (params) => {
-                const created = await api.createCodeSession({
-                  projectId: params.projectId,
-                  agentId: params.agentId,
-                  title: params.title,
-                  workflowSkill: 'auto',
-                });
-                setCodeSessions((prev) => [created, ...prev]);
-                setActiveCodeSessionId(created.id);
-                void refreshCodeWorkspace();
+                // S5：快捷入口也统一进入草稿页，首条消息才真正创建会话
+                handleNewCodeSession(params.projectId, params.agentId);
               }}
               onWorkflowSkillChange={(skill) => {
                 if (!sid) return;
@@ -1610,6 +1928,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   throw err;
                 }
               }}
+              onUpdateSettings={handleApplyCodeSettings}
+              onRevokeRule={handleRevokeCodeRule}
               onAbort={async () => {
                 if (!sid) return;
                 await api.abortCodeSession(sid);
@@ -1647,6 +1967,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
                         ...a,
                         status: res.status as CodeApprovalStatus,
                         decidedAt: res.decidedAt,
+                        decisionKind:
+                          res.decisionKind ?? a.decisionKind ?? null,
+                        ruleId: res.ruleId ?? a.ruleId ?? null,
                       };
                     }
                     if (
@@ -1678,6 +2001,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
                       return next;
                     });
                   }
+                }
+                if (decision === 'always_allow') {
+                  showToast(
+                    '已添加总是允许规则',
+                    '仅当前工作区 + 完全相同操作生效，可随时撤销'
+                  );
+                  void refreshCodeRules();
+                } else if (decision === 'deny') {
+                  showToast('已拒绝本次操作', '本地文件保持零改动');
                 }
               }}
               onInjectWorkflow={(projectId) =>
@@ -1995,6 +2327,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }}
         onSave={(title) => void handleRenameSave(title)}
       />
+      {isOwner && (
+        <AddWorkspaceDialog
+          open={addWorkspaceOpen}
+          onClose={() => setAddWorkspaceOpen(false)}
+          onSubmit={handleAddWorkspace}
+        />
+      )}
       <ToastHost toast={toast} onDismiss={dismissToast} />
     </>
   );

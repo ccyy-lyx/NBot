@@ -1,0 +1,410 @@
+/**
+ * Code 模式侧栏：工作区 + 会话列表（apps/web，仅主人挂载）
+ * 职责：
+ * 1) 每个工作区一行，支持折叠、行尾「更多」与「+ 新建会话」；
+ * 2) 会话按工作区嵌套，展示运行/待审批/失败状态点与活跃高亮；
+ * 3) 没有工作区时给出添加引导，底部常驻「添加工作区」。
+ */
+import {
+  ChevronDown,
+  Folder,
+  FolderGit2,
+  FolderPlus,
+  MoreHorizontal,
+  Plus,
+  Trash2,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CODE_AGENT_DISPLAY_NAMES,
+  type AuthorizedProjectDto,
+  type CodeSessionDto,
+} from '@nbot/shared';
+
+const COLLAPSED_STORAGE_KEY = 'nbot.code.collapsedWorkspaces';
+
+function readCollapsed(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    return new Set(
+      Array.isArray(parsed)
+        ? parsed.filter((id): id is string => typeof id === 'string')
+        : []
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function formatSessionTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return date.toLocaleTimeString('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+  return date.toLocaleDateString('zh-CN', {
+    month: 'numeric',
+    day: 'numeric',
+  });
+}
+
+function statusDotColor(status: CodeSessionDto['status']): string {
+  if (status === 'waiting_approval') return 'var(--orange, #D97706)';
+  if (status === 'running') return 'var(--green, #16A34A)';
+  if (status === 'failed' || status === 'aborted') return 'var(--red, #DC2626)';
+  return 'var(--border)';
+}
+
+export interface CodeWorkspaceListProps {
+  workspaces: AuthorizedProjectDto[];
+  sessions: CodeSessionDto[];
+  activeSessionId: string | null;
+  onSelectSession: (sessionId: string) => void;
+  onNewSession: (projectId?: string) => void;
+  onAddWorkspace: () => void;
+  onInjectWorkflow: (projectId: string) => Promise<void>;
+  onRemoveWorkspace: (projectId: string) => Promise<void>;
+}
+
+export function CodeWorkspaceList({
+  workspaces,
+  sessions,
+  activeSessionId,
+  onSelectSession,
+  onNewSession,
+  onAddWorkspace,
+  onInjectWorkflow,
+  onRemoveWorkspace,
+}: CodeWorkspaceListProps) {
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(readCollapsed);
+  const [menuWorkspaceId, setMenuWorkspaceId] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const sessionsByProject = useMemo(() => {
+    const map = new Map<string, CodeSessionDto[]>();
+    for (const session of sessions) {
+      const list = map.get(session.projectId) ?? [];
+      list.push(session);
+      map.set(session.projectId, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    }
+    return map;
+  }, [sessions]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        COLLAPSED_STORAGE_KEY,
+        JSON.stringify([...collapsedIds])
+      );
+    } catch {
+      // 隐私模式下写入失败不影响本次折叠
+    }
+  }, [collapsedIds]);
+
+  useEffect(() => {
+    if (!menuWorkspaceId) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) {
+        setMenuWorkspaceId(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuWorkspaceId(null);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuWorkspaceId]);
+
+  const toggleCollapsed = (projectId: string) => {
+    setCollapsedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
+    });
+  };
+
+  const handleRemove = (workspace: AuthorizedProjectDto) => {
+    setMenuWorkspaceId(null);
+    const sessionCount = sessionsByProject.get(workspace.id)?.length ?? 0;
+    const warning =
+      sessionCount > 0
+        ? `取消授权「${workspace.name}」会同时删除该工作区的 ${sessionCount} 个会话与历史记录，且无法恢复。确定继续吗？`
+        : `确定取消授权工作区「${workspace.name}」吗？`;
+    if (!window.confirm(warning)) return;
+    void onRemoveWorkspace(workspace.id);
+  };
+
+  return (
+    <nav
+      aria-label="Code 工作区与会话"
+      className="flex flex-col gap-0.5"
+    >
+      <div
+        className="flex items-center justify-between px-2 pt-1 pb-0.5"
+        style={{ color: 'var(--muted)' }}
+      >
+        <span className="text-[11px] font-semibold">工作区</span>
+        <button
+          type="button"
+          aria-label="添加工作区"
+          title="添加工作区"
+          data-nav-action="add-workspace"
+          onClick={onAddWorkspace}
+          className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer"
+          style={{ color: 'var(--text-2)' }}
+        >
+          <FolderPlus size={13} />
+        </button>
+      </div>
+
+      {workspaces.length === 0 ? (
+        <div
+          className="mx-1 px-3 py-3 rounded-2xl text-[11px] leading-relaxed flex flex-col gap-2"
+          style={{
+            backgroundColor: 'var(--card-bg)',
+            color: 'var(--muted)',
+          }}
+        >
+          <b className="text-xs" style={{ color: 'var(--text)' }}>
+            还没有工作区
+          </b>
+          <span>
+            添加一个本地项目目录后，就能在这里新建 Code 会话。仅主人可授权目录。
+          </span>
+          <button
+            type="button"
+            data-nav-action="add-workspace"
+            onClick={onAddWorkspace}
+            className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer"
+            style={{
+              backgroundColor: 'var(--ink-btn)',
+              color: 'var(--ink-btn-text)',
+            }}
+          >
+            <FolderPlus size={12} />
+            <span>添加第一个工作区</span>
+          </button>
+        </div>
+      ) : (
+        workspaces.map((workspace) => {
+          const collapsed = collapsedIds.has(workspace.id);
+          const workspaceSessions = sessionsByProject.get(workspace.id) ?? [];
+          const menuOpen = menuWorkspaceId === workspace.id;
+          return (
+            <div key={workspace.id} className="flex flex-col">
+              <div
+                className="relative flex items-center gap-1 px-1.5 py-1.5 rounded-xl"
+                style={{ backgroundColor: 'transparent' }}
+              >
+                <button
+                  type="button"
+                  aria-label={`${workspace.name} 工作区，点击${collapsed ? '展开' : '折叠'}`}
+                  aria-expanded={!collapsed}
+                  onClick={() => toggleCollapsed(workspace.id)}
+                  className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer"
+                  title={workspace.absPath}
+                >
+                  <ChevronDown
+                    size={13}
+                    className="shrink-0 transition-transform"
+                    style={{
+                      color: 'var(--muted)',
+                      transform: collapsed ? 'rotate(-90deg)' : 'none',
+                    }}
+                  />
+                  <Folder
+                    size={14}
+                    className="shrink-0"
+                    style={{ color: 'var(--text-2)' }}
+                  />
+                  <span className="text-xs font-semibold truncate">
+                    {workspace.name}
+                  </span>
+                  <span
+                    className="ml-auto shrink-0 rounded-full px-1.5 text-[9.5px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--subtle-bg)',
+                      color: 'var(--muted)',
+                    }}
+                  >
+                    {workspaceSessions.length}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-label={`在 ${workspace.name} 新建会话`}
+                  title="在此工作区新建会话"
+                  data-nav-action="new-session"
+                  onClick={() => onNewSession(workspace.id)}
+                  className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <Plus size={13} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`${workspace.name} 工作区菜单`}
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  onClick={() =>
+                    setMenuWorkspaceId((current) =>
+                      current === workspace.id ? null : workspace.id
+                    )
+                  }
+                  className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  <MoreHorizontal size={14} />
+                </button>
+
+                {menuOpen && (
+                  <div
+                    ref={menuRef}
+                    role="menu"
+                    aria-label={`${workspace.name} 工作区菜单`}
+                    className="absolute right-1 top-full mt-1 w-48 rounded-2xl border p-1 z-40"
+                    style={{
+                      backgroundColor: 'var(--card-bg)',
+                      borderColor: 'var(--border)',
+                      boxShadow: '0 12px 36px rgba(0, 0, 0, 0.12)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-nav-action="new-session"
+                      onClick={() => {
+                        setMenuWorkspaceId(null);
+                        onNewSession(workspace.id);
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer"
+                    >
+                      <Plus size={12} />
+                      <span>在此工作区新建会话</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuWorkspaceId(null);
+                        void onInjectWorkflow(workspace.id);
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer"
+                    >
+                      <FolderGit2 size={12} />
+                      <span>接入工作流到项目</span>
+                    </button>
+                    <div
+                      className="h-px mx-2 my-1"
+                      style={{ backgroundColor: 'var(--border)' }}
+                    />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleRemove(workspace)}
+                      className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer"
+                      style={{ color: 'var(--red)' }}
+                    >
+                      <Trash2 size={12} />
+                      <span>取消授权工作区</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {!collapsed && (
+                <div className="flex flex-col gap-0.5 pb-0.5">
+                  {workspaceSessions.length === 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => onNewSession(workspace.id)}
+                      className="mx-2 ml-7 px-2 py-1.5 rounded-lg text-left text-[10.5px] cursor-pointer"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      暂无会话，点 + 新建
+                    </button>
+                  ) : (
+                    workspaceSessions.map((session) => {
+                      const active = activeSessionId === session.id;
+                      return (
+                        <button
+                          key={session.id}
+                          type="button"
+                          aria-current={active ? 'page' : undefined}
+                          data-nav-action="select-session"
+                          onClick={() => onSelectSession(session.id)}
+                          className="mx-1 ml-5 px-2 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer"
+                          style={{
+                            backgroundColor: active
+                              ? 'var(--active-row)'
+                              : 'transparent',
+                            color: active ? 'var(--text)' : 'var(--text-2)',
+                          }}
+                          title={`${session.title} · ${
+                            CODE_AGENT_DISPLAY_NAMES[session.agentId] ??
+                            session.agentId
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{
+                              backgroundColor: statusDotColor(session.status),
+                            }}
+                          />
+                          <span
+                            className={`flex-1 min-w-0 truncate text-[11.5px] ${
+                              active ? 'font-semibold' : ''
+                            }`}
+                          >
+                            {session.title}
+                          </span>
+                          <span
+                            className="text-[9.5px] shrink-0"
+                            style={{ color: 'var(--muted)' }}
+                          >
+                            {formatSessionTime(session.updatedAt)}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })
+      )}
+
+      <button
+        type="button"
+        data-nav-action="add-workspace"
+        onClick={onAddWorkspace}
+        className="mt-1 w-full flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
+        style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+      >
+        <FolderPlus size={13} />
+        <span>添加工作区</span>
+      </button>
+    </nav>
+  );
+}

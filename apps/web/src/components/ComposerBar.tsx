@@ -34,6 +34,8 @@ export interface ComposerBarProps {
   placeholder?: string;
   /** 左侧扩展槽位（用于 S11 工作流下拉或 S8 发起讨论按钮） */
   leftSlot?: ReactNode;
+  /** 右侧扩展槽位（用于 Code 的权限 / Agent / 模型胶囊） */
+  rightSlot?: ReactNode;
   /** 可选自定义语音捕获器（用于原生桥接与测试） */
   customVoiceCapture?: CustomVoiceCapture;
 }
@@ -47,9 +49,11 @@ export function ComposerBar({
   disabledHint,
   placeholder = '输入消息，或按住说话转文字后确认发送...',
   leftSlot,
+  rightSlot,
   customVoiceCapture,
   allowImages = false,
 }: ComposerBarProps) {
+  const isCodeLayout = Boolean(leftSlot || rightSlot);
   const [submitting, setSubmitting] = useState(false);
   const [images, setImages] = useState<ChatImageAttachment[]>([]);
   const [imageError, setImageError] = useState<string | null>(null);
@@ -198,14 +202,25 @@ export function ComposerBar({
       )}
 
       <div
-        className="w-full max-w-3xl mx-auto rounded-3xl border px-3 py-2 flex items-end gap-2"
+        data-testid="composer-shell"
+        className={`w-full max-w-3xl mx-auto rounded-3xl border px-3 py-2 flex items-end gap-2 ${
+          isCodeLayout ? 'flex-wrap' : ''
+        }`}
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--border)',
           boxShadow: 'var(--shadow-pill)',
         }}
       >
-        {leftSlot && <div className="shrink-0 pb-0.5">{leftSlot}</div>}
+        {leftSlot && (
+          <div
+            className={`shrink-0 pb-0.5 ${
+              isCodeLayout ? 'order-2 min-[900px]:order-none' : ''
+            }`}
+          >
+            {leftSlot}
+          </div>
+        )}
 
         {allowImages && (
           <>
@@ -253,9 +268,25 @@ export function ComposerBar({
           }}
           placeholder={disabled && disabledHint ? disabledHint : placeholder}
           aria-label="消息输入框"
-          className="flex-1 resize-none bg-transparent outline-none text-sm py-1.5 px-1 max-h-32"
+          className={`flex-1 resize-none bg-transparent outline-none text-sm py-1.5 px-1 max-h-32 ${
+            isCodeLayout
+              ? 'w-full order-1 min-[900px]:order-none min-[900px]:w-auto'
+              : ''
+          }`}
           style={{ color: 'var(--text)' }}
         />
+
+        {rightSlot && (
+          <div
+            className={`shrink-0 pb-0.5 ${
+              isCodeLayout
+                ? 'order-3 ml-auto min-[900px]:order-none min-[900px]:ml-0'
+                : ''
+            }`}
+          >
+            {rightSlot}
+          </div>
+        )}
 
         {/* 按住说话按钮：同时监听 pointerUp / pointerCancel / pointerLeave 杜绝滑出卡死 */}
         <button
@@ -290,7 +321,11 @@ export function ComposerBar({
             transcribing ? '正在转文字' : recording ? '松开结束说话' : '按住说话'
           }
           title="按住说话（转文字先填入输入框确认）"
-          className="w-9 h-9 rounded-full border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+          className={`w-9 h-9 rounded-full border items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 ${
+            isCodeLayout
+              ? 'hidden min-[900px]:flex order-4 min-[900px]:order-none'
+              : 'flex'
+          }`}
           style={{
             backgroundColor: recording ? 'var(--orange-soft)' : 'var(--subtle-bg)',
             borderColor: recording ? 'var(--orange)' : 'var(--border)',
@@ -308,7 +343,9 @@ export function ComposerBar({
           }
           onClick={() => void handleSubmit()}
           aria-label="发送消息"
-          className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+          className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 ${
+            isCodeLayout ? 'order-5 min-[900px]:order-none' : ''
+          }`}
           style={{
             backgroundColor: 'var(--ink-btn)',
             color: 'var(--ink-btn-text)',

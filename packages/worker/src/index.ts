@@ -9,6 +9,7 @@ import { WorkerClient, type WorkerClientOptions } from './client.js';
 export * from './pathGuard.js';
 export * from './diffBuilder.js';
 export * from './approvalGate.js';
+export * from './permissionPolicy.js';
 export * from './workflowEngine.js';
 export * from './adapters/index.js';
 export * from './client.js';

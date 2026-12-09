@@ -32,6 +32,7 @@ const emptyProjectsStatus: CodeWorkspaceStatusDto = {
     workbuddy: { id: 'workbuddy', name: 'WorkBuddy', ready: false, reason: '未安装', transport: 'acp' },
     agy: { id: 'agy', name: 'agy', ready: true, transport: 'acp' },
     dsh: { id: 'dsh', name: 'dsh', ready: true, transport: 'acp' },
+    opencode: { id: 'opencode', name: 'OpenCode', ready: true, transport: 'acp' },
   },
   projects: [],
 };
@@ -58,7 +59,7 @@ describe('S14 Tauri 2 桌面端桥接、原生目录授权与 Rust 薄壳规范�
       })
     );
     await user.click(
-      screen.getByRole('button', { name: '主力电脑与 6 大外部助手状态' })
+      screen.getByRole('button', { name: '主力电脑与 7 大外部助手状态' })
     );
     expect(
       screen.queryByRole('button', { name: /选择并授权本地项目目录/ })
@@ -132,7 +133,7 @@ describe('S14 Tauri 2 桌面端桥接、原生目录授权与 Rust 薄壳规范�
       })
     );
     await user.click(
-      screen.getByRole('button', { name: '主力电脑与 6 大外部助手状态' })
+      screen.getByRole('button', { name: '主力电脑与 7 大外部助手状态' })
     );
     expect(await screen.findByText(/本机代理边车：运行中/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /重启代理/ })).toBeInTheDocument();

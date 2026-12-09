@@ -13,7 +13,7 @@ function normalizeForCompare(absPath: string): string {
 }
 
 /** 尽可能解析符号链接真实路径；对于尚未新建的目标文件则解析其最近的已存在祖先目录再拼接剩余段 */
-function resolveCanonicalPath(targetPath: string): string {
+export function resolveCanonicalPath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
   try {
     return fs.realpathSync(resolved);
@@ -75,6 +75,16 @@ export class PathGuard {
       }
     }
     return false;
+  }
+
+  /** M9：解析路径并返回是否位于授权工作区内；区外路径不抛错，交由权限策略决定是否审批 */
+  public resolveTarget(
+    targetPath: string,
+    baseDir?: string
+  ): { absPath: string; inside: boolean } {
+    const joined = baseDir ? path.resolve(baseDir, targetPath) : path.resolve(targetPath);
+    const canonical = resolveCanonicalPath(joined);
+    return { absPath: canonical, inside: this.isPathAuthorized(canonical) };
   }
 
   /** 强校验路径归属授权白名单；越界立即抛出明确异常 */

@@ -8,9 +8,18 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ApprovalDecision, CodeApprovalActionType } from '@nbot/shared';
+import type {
+  ApprovalDecision,
+  CodeApprovalActionType,
+  CodePermissionMode,
+} from '@nbot/shared';
 import { buildUnifiedDiff } from './diffBuilder.js';
 import type { PathGuard } from './pathGuard.js';
+import {
+  decidePermission,
+  resolveOperation,
+  type SessionPermissionPolicy,
+} from './permissionPolicy.js';
 
 export interface OutboundApprovalPayload {
   sessionId: string;
@@ -19,6 +28,10 @@ export interface OutboundApprovalPayload {
   targetPath: string | null;
   diffText: string | null;
   commandText: string | null;
+  /** M9：inside / outside；老 Hub 可忽略 */
+  scope: 'inside' | 'outside';
+  permissionMode: CodePermissionMode;
+  matchKey: string;
 }
 
 interface PendingApprovalEntry {
@@ -30,6 +43,7 @@ export class ApprovalGate {
   private readonly pathGuard: PathGuard;
   private readonly onEmitRequest: (payload: OutboundApprovalPayload) => boolean;
   private readonly pending = new Map<string, PendingApprovalEntry>();
+  private readonly sessionPolicies = new Map<string, SessionPermissionPolicy>();
 
   constructor(options: {
     pathGuard: PathGuard;
@@ -43,8 +57,27 @@ export class ApprovalGate {
     return this.pending.size;
   }
 
+  /** M9：由 Worker 客户端在 code.run_turn / code.session_settings 时写入会话权限与规则快照 */
+  public setSessionPolicy(
+    sessionId: string,
+    policy: {
+      permissionMode: CodePermissionMode;
+      ruleMatchKeys: Iterable<string>;
+    }
+  ): void {
+    this.sessionPolicies.set(sessionId, {
+      permissionMode: policy.permissionMode,
+      ruleMatchKeys: new Set(policy.ruleMatchKeys),
+    });
+  }
+
+  public clearSessionPolicy(sessionId: string): void {
+    this.sessionPolicies.delete(sessionId);
+  }
+
   /**
-   * 拦截敏感操作 -> 生成 Diff 上报 Hub -> 永久挂起等待主人决议 -> 仅在 approve 后落盘。
+   * M9 权限策略：完全访问下工作区内直接放行；区外/需审批挂起等待主人决议；
+   * 区外命中当前工作区「总是允许」matchKey 时直接放行；只读直接拒绝。
    * 注意：本函数绝不设置任何超时自动放行定时器！
    */
   public async requestAndApply(params: {
@@ -58,27 +91,52 @@ export class ApprovalGate {
     applyFileChangeOnApprove?: boolean;
   }): Promise<{ decision: ApprovalDecision; workerReqId: string; diffText: string | null }> {
     const workerReqId = `apv-${crypto.randomUUID()}`;
-    let safeAbsTarget: string | null = null;
-    let displayRelPath: string | null = params.targetPath ?? null;
-    let diffText: string | null = null;
+    const policy =
+      this.sessionPolicies.get(params.sessionId) ??
+      ({ permissionMode: 'approval', ruleMatchKeys: new Set<string>() } as SessionPermissionPolicy);
+    const operation = resolveOperation({
+      actionType: params.actionType,
+      cwd: params.cwd,
+      pathGuard: this.pathGuard,
+      targetPath: params.targetPath,
+      commandText: params.commandText,
+    });
 
+    let diffText: string | null = null;
     if (params.actionType === 'file_write' || params.actionType === 'file_delete') {
       if (!params.targetPath) {
         throw new Error('文件敏感操作必须提供目标文件路径');
       }
-      safeAbsTarget = this.pathGuard.assertAuthorized(params.targetPath, params.cwd);
-      displayRelPath = path.relative(params.cwd, safeAbsTarget).replace(/\\/g, '/') || params.targetPath;
-
-      const existing = fs.existsSync(safeAbsTarget)
-        ? fs.readFileSync(safeAbsTarget, 'utf8')
-        : null;
-
+      const absTarget = operation.absPath;
+      const displayRelPath = operation.displayPath ?? params.targetPath;
+      const existing =
+        absTarget && fs.existsSync(absTarget)
+          ? fs.readFileSync(absTarget, 'utf8')
+          : null;
       diffText =
         params.actionType === 'file_delete'
           ? buildUnifiedDiff(displayRelPath, existing ?? '', null)
           : params.newContent !== undefined
             ? buildUnifiedDiff(displayRelPath, existing, params.newContent)
             : `--- a/${displayRelPath}\n+++ b/${displayRelPath}\n（外部代码助手请求修改该文件权限，批准后由助手写入改动）`;
+    }
+
+    const decision = decidePermission({
+      permissionMode: policy.permissionMode,
+      scope: operation.scope,
+      matchKey: operation.matchKey,
+      ruleMatchKeys: policy.ruleMatchKeys,
+    });
+
+    if (decision === 'deny') {
+      return { decision: 'reject', workerReqId, diffText };
+    }
+
+    if (decision === 'auto-approve') {
+      if (params.applyFileChangeOnApprove !== false) {
+        this.applyApproved(params, operation.absPath);
+      }
+      return { decision: 'approve', workerReqId, diffText };
     }
 
     // 挂起永久等待 Promise（绝无自动批准定时器）
@@ -90,9 +148,12 @@ export class ApprovalGate {
       sessionId: params.sessionId,
       workerReqId,
       actionType: params.actionType,
-      targetPath: displayRelPath,
+      targetPath: operation.displayPath,
       diffText,
       commandText: params.commandText ?? null,
+      scope: operation.scope,
+      permissionMode: policy.permissionMode,
+      matchKey: operation.matchKey,
     });
 
     if (!sent) {
@@ -100,23 +161,30 @@ export class ApprovalGate {
       return { decision: 'abort', workerReqId, diffText };
     }
 
-    const decision = await decisionPromise;
+    const approved = await decisionPromise;
 
-    // 红线 3：仅主人明确 approve 且网关负责落盘、同时存在明确新正文时才写盘；严禁缺正文时用空串清空原文件
-    if (
-      decision === 'approve' &&
-      params.applyFileChangeOnApprove !== false &&
-      safeAbsTarget
-    ) {
-      if (params.actionType === 'file_write' && params.newContent !== undefined) {
-        fs.mkdirSync(path.dirname(safeAbsTarget), { recursive: true });
-        fs.writeFileSync(safeAbsTarget, params.newContent, 'utf8');
-      } else if (params.actionType === 'file_delete' && fs.existsSync(safeAbsTarget)) {
-        fs.rmSync(safeAbsTarget, { force: true });
-      }
+    if (approved === 'approve' && params.applyFileChangeOnApprove !== false) {
+      this.applyApproved(params, operation.absPath);
     }
 
-    return { decision, workerReqId, diffText };
+    return { decision: approved, workerReqId, diffText };
+  }
+
+  /** 仅在 approve / 自动放行时落盘；拒绝、只读、断线均不触碰磁盘 */
+  private applyApproved(
+    params: {
+      actionType: CodeApprovalActionType;
+      newContent?: string;
+    },
+    absTarget: string | null
+  ): void {
+    if (!absTarget) return;
+    if (params.actionType === 'file_write' && params.newContent !== undefined) {
+      fs.mkdirSync(path.dirname(absTarget), { recursive: true });
+      fs.writeFileSync(absTarget, params.newContent, 'utf8');
+    } else if (params.actionType === 'file_delete' && fs.existsSync(absTarget)) {
+      fs.rmSync(absTarget, { force: true });
+    }
   }
 
   /** 收到 Hub 下发的人工审批决议后解除对应挂起 Promise */

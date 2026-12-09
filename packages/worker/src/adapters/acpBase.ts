@@ -1,5 +1,5 @@
 /**
- * 6 大外部代码助手统一 ProviderAdapter 与标准 ACP v1 JSON-RPC 2.0 传输基座（packages/worker）
+ * 7 大外部代码助手统一 ProviderAdapter 与标准 ACP v1 JSON-RPC 2.0 传输基座（packages/worker）
  * 职责：
  * 1) 统一 CodingAgentAdapter 契约（detect + runTurn）；
  * 2) 对齐标准 ACP v1 线协议（initialize / session/new(mcpServers:[]) / session/prompt(ContentBlock[]) /
@@ -517,7 +517,7 @@ export async function* runAcpStdioTurn(
   }
 }
 
-/** 构造具备 ACP v1 优先 + 只读安全 stdin CLI 降级的标准适配器工厂，供 6 大外部代码助手共享 */
+/** 构造具备 ACP v1 优先 + 只读安全 stdin CLI 降级的标准适配器工厂，供 7 大外部代码助手共享 */
 export function createStandardAcpAdapter(config: {
   id: CodeAgentId;
   displayName: string;

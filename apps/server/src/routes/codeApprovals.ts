@@ -8,7 +8,8 @@
  */
 import type { FastifyInstance } from 'fastify';
 import {
-  ApprovalDecisionReqSchema,
+  buildApprovalMatchKey,
+  CodeApprovalDecisionReqSchema,
   CODE_AGENT_DISPLAY_NAMES,
   createSuccess,
   ErrorCode,
@@ -17,7 +18,9 @@ import {
   type CodeAgentId,
   type CodeApprovalActionType,
   type CodeApprovalDto,
+  type CodeApprovalScope,
   type CodeApprovalStatus,
+  type CodePermissionMode,
   type NotifyChannelDto,
   type NotifyChannelType,
 } from '@nbot/shared';
@@ -42,8 +45,23 @@ interface ApprovalJoinedRow {
   diff_text: string | null;
   command_text: string | null;
   status: CodeApprovalStatus;
+  scope: CodeApprovalScope;
+  permission_mode: CodePermissionMode | null;
+  decision_kind: string | null;
+  match_key: string | null;
+  rule_id: string | null;
+  project_id: string;
+  worker_node_id: string;
   decided_at: Date | string | null;
   created_at: Date | string;
+}
+
+function computeMatchKey(
+  actionType: CodeApprovalActionType,
+  targetPath: string | null,
+  commandText: string | null
+): string {
+  return buildApprovalMatchKey(actionType, targetPath, commandText);
 }
 
 interface NotifyChannelDbRow {
@@ -74,6 +92,15 @@ function toApprovalDto(row: ApprovalJoinedRow): CodeApprovalDto {
     diffText: row.diff_text,
     commandText: row.command_text,
     status: row.status,
+    scope: row.scope,
+    permissionMode: row.permission_mode ?? undefined,
+    decisionKind:
+      row.decision_kind === 'once' ||
+      row.decision_kind === 'always' ||
+      row.decision_kind === 'deny'
+        ? row.decision_kind
+        : null,
+    ruleId: row.rule_id,
     decidedAt: row.decided_at ? toIso(row.decided_at) : null,
     createdAt: toIso(row.created_at),
   };
@@ -150,8 +177,12 @@ export function registerCodeApprovalRoutes(
       title: string;
       agent_id: CodeAgentId;
       project_name: string;
+      project_id: string;
+      worker_node_id: string;
+      permission_mode: CodePermissionMode | null;
     }>(
-      `SELECT s.id, s.title, s.agent_id, p.name AS project_name
+      `SELECT s.id, s.title, s.agent_id, s.project_id, s.permission_mode,
+              p.name AS project_name, p.worker_node_id
        FROM code_sessions s
        JOIN authorized_projects p ON p.id = s.project_id
        WHERE s.id = $1`,
@@ -163,8 +194,9 @@ export function registerCodeApprovalRoutes(
     const inserted = await dbContext.withTransaction(async (tx) => {
       const rows = await tx.query<{ id: string; created_at: Date | string }>(
         `INSERT INTO code_approvals
-           (code_session_id, worker_req_id, action_type, target_path, diff_text, command_text, status)
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+           (code_session_id, worker_req_id, action_type, target_path, diff_text, command_text,
+            status, scope, permission_mode, match_key)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)
          ON CONFLICT (worker_req_id) DO NOTHING
          RETURNING id, created_at`,
         [
@@ -174,6 +206,14 @@ export function registerCodeApprovalRoutes(
           req.targetPath ?? null,
           req.diffText ?? null,
           req.commandText ?? null,
+          req.scope ?? 'inside',
+          req.permissionMode ?? sess.permission_mode ?? null,
+          req.matchKey ??
+            computeMatchKey(
+              req.actionType,
+              req.targetPath ?? null,
+              req.commandText ?? null
+            ),
         ]
       );
       await tx.query(
@@ -197,6 +237,10 @@ export function registerCodeApprovalRoutes(
       diffText: req.diffText ?? null,
       commandText: req.commandText ?? null,
       status: 'pending',
+      scope: req.scope ?? 'inside',
+      permissionMode: req.permissionMode ?? sess.permission_mode ?? undefined,
+      decisionKind: null,
+      ruleId: null,
       decidedAt: null,
       createdAt: toIso(inserted.created_at),
     };
@@ -263,7 +307,9 @@ export function registerCodeApprovalRoutes(
       >(
         `SELECT a.id, a.code_session_id, s.title AS session_title, p.name AS project_name,
                 s.agent_id, a.worker_req_id, a.action_type, a.target_path, a.diff_text,
-                a.command_text, a.status, a.decided_at, a.created_at
+                a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
+                a.match_key, a.rule_id, s.project_id, p.worker_node_id,
+                a.decided_at, a.created_at
          FROM code_approvals a
          JOIN code_sessions s ON s.id = a.code_session_id
          JOIN authorized_projects p ON p.id = s.project_id
@@ -283,7 +329,16 @@ export function registerCodeApprovalRoutes(
     async (request) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-      const body = ApprovalDecisionReqSchema.parse(request.body);
+      const body = CodeApprovalDecisionReqSchema.parse(request.body);
+      const actorId = request.authUser?.id;
+      if (!actorId) {
+        throw new AppError({
+          statusCode: 401,
+          code: ErrorCode.UNAUTHORIZED,
+          message: 'Approval decision requires an authenticated owner',
+          userMessage: '请先登录主人账号',
+        });
+      }
 
       if (!workerHub.isOnline()) {
         throw new AppError({
@@ -294,12 +349,65 @@ export function registerCodeApprovalRoutes(
         });
       }
 
+      const detailRows = await dbContext.query<
+        ApprovalJoinedRow & Record<string, unknown>
+      >(
+        `SELECT a.id, a.code_session_id, s.title AS session_title, p.name AS project_name,
+                s.agent_id, a.worker_req_id, a.action_type, a.target_path, a.diff_text,
+                a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
+                a.match_key, a.rule_id, s.project_id, p.worker_node_id,
+                a.decided_at, a.created_at
+         FROM code_approvals a
+         JOIN code_sessions s ON s.id = a.code_session_id
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE a.id = $1`,
+        [id]
+      );
+      const detail = detailRows[0];
+      if (!detail) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Approval ${id} not found`,
+          userMessage: '未找到该条审批记录',
+        });
+      }
+      const isOutside = detail.scope === 'outside';
+      const allowed = isOutside
+        ? ['allow_once', 'always_allow', 'deny']
+        : ['approve', 'reject', 'abort'];
+      if (!allowed.includes(body.decision)) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Decision ${body.decision} is not valid for ${detail.scope} approval`,
+          userMessage: isOutside
+            ? '工作区外操作请选择本次同意、总是允许或不允许'
+            : '工作区内审批请选择批准、拒绝或中止任务',
+        });
+      }
+
       const nextStatus: CodeApprovalStatus =
-        body.decision === 'approve'
-          ? 'approved'
-          : body.decision === 'reject'
+        body.decision === 'abort'
+          ? 'aborted'
+          : body.decision === 'reject' || body.decision === 'deny'
             ? 'rejected'
-            : 'aborted';
+            : 'approved';
+      const decisionKind =
+        body.decision === 'allow_once'
+          ? 'once'
+          : body.decision === 'always_allow'
+            ? 'always'
+            : body.decision === 'deny'
+              ? 'deny'
+              : null;
+      const workerDecision: 'approve' | 'reject' | 'abort' =
+        body.decision === 'allow_once' || body.decision === 'always_allow'
+          ? 'approve'
+          : body.decision === 'deny'
+            ? 'reject'
+            : (body.decision as 'approve' | 'reject' | 'abort');
+      let createdRuleId: string | null = null;
 
       const resolved = await dbContext.withTransaction(async (tx) => {
         const updated = await tx.query<{
@@ -310,10 +418,10 @@ export function registerCodeApprovalRoutes(
           decided_at: Date | string;
         }>(
           `UPDATE code_approvals
-           SET status = $1, decided_at = NOW()
+           SET status = $1, decided_at = NOW(), decision_kind = $3
            WHERE id = $2 AND status = 'pending'
            RETURNING id, code_session_id, worker_req_id, status, decided_at`,
-          [nextStatus, id]
+          [nextStatus, id, decisionKind]
         );
 
         if (updated.length === 0) {
@@ -338,6 +446,53 @@ export function registerCodeApprovalRoutes(
         }
 
         const row = updated[0];
+
+        // M9：工作区外「总是允许」在同一事务内按工作区精确建规则，避免审批已通过但规则丢失
+        if (body.decision === 'always_allow') {
+          const matchKey =
+            detail.match_key ??
+            computeMatchKey(
+              detail.action_type,
+              detail.target_path,
+              detail.command_text
+            );
+          const existing = await tx.query<{ id: string }>(
+            `SELECT id FROM code_permission_rules
+             WHERE project_id = $1 AND match_key = $2 AND revoked_at IS NULL`,
+            [detail.project_id, matchKey]
+          );
+          if (existing[0]) {
+            createdRuleId = existing[0].id;
+            await tx.query(
+              `UPDATE code_permission_rules
+               SET last_used_at = NOW(), use_count = use_count + 1
+               WHERE id = $1`,
+              [createdRuleId]
+            );
+          } else {
+            const ruleRows = await tx.query<{ id: string }>(
+              `INSERT INTO code_permission_rules
+                 (worker_node_id, project_id, action_type, match_key, target_path, command_text, created_by)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)
+               RETURNING id`,
+              [
+                detail.worker_node_id,
+                detail.project_id,
+                detail.action_type,
+                matchKey,
+                detail.target_path,
+                detail.command_text,
+                actorId,
+              ]
+            );
+            createdRuleId = ruleRows[0].id;
+          }
+          await tx.query(
+            `UPDATE code_approvals SET rule_id = $2 WHERE id = $1`,
+            [id, createdRuleId]
+          );
+        }
+
         let extraAborted: Array<{ id: string; worker_req_id: string }> = [];
         if (body.decision === 'abort') {
           await tx.query(
@@ -373,7 +528,7 @@ export function registerCodeApprovalRoutes(
         workerHub.sendToWorker('code.approval_decision', {
           sessionId: primary.code_session_id,
           workerReqId: primary.worker_req_id,
-          decision: body.decision,
+          decision: workerDecision,
         });
         if (body.decision === 'abort') {
           workerHub.sendToWorker('code.abort_session', {
@@ -409,11 +564,58 @@ export function registerCodeApprovalRoutes(
         throw err;
       }
 
+      const auditEvent =
+        body.decision === 'always_allow'
+          ? 'always_allowed'
+          : body.decision === 'allow_once' || body.decision === 'approve'
+            ? 'approved_once'
+            : body.decision === 'deny' || body.decision === 'reject'
+              ? 'denied'
+              : null;
+      if (auditEvent) {
+        await dbContext.query(
+          `INSERT INTO code_permission_audit
+             (worker_node_id, project_id, code_session_id, actor_user_id, event_type,
+              action_type, target_path, command_text, rule_id, metadata)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)`,
+          [
+            detail.worker_node_id,
+            detail.project_id,
+            primary.code_session_id,
+            actorId,
+            auditEvent,
+            detail.action_type,
+            detail.target_path,
+            detail.command_text,
+            createdRuleId,
+            JSON.stringify({ decision: body.decision, scope: detail.scope }),
+          ]
+        );
+      }
+
+      if (createdRuleId) {
+        try {
+          const active = await dbContext.query<{ match_key: string }>(
+            `SELECT match_key FROM code_permission_rules
+             WHERE project_id = $1 AND revoked_at IS NULL`,
+            [detail.project_id]
+          );
+          workerHub.sendToWorker('code.rules.sync', {
+            projectId: detail.project_id,
+            rules: active.map((r) => r.match_key),
+          });
+        } catch {
+          // Worker 重连后会全量同步
+        }
+      }
+
       const decidedAt = toIso(primary.decided_at);
       clientHub.broadcastToRole('owner', 'code.approval.resolved', {
         approvalId: primary.id,
         codeSessionId: primary.code_session_id,
         status: primary.status,
+        decisionKind,
+        ruleId: createdRuleId,
         decidedAt,
       });
       for (const extra of resolved.extraAborted) {
@@ -428,6 +630,8 @@ export function registerCodeApprovalRoutes(
       return createSuccess({
         approvalId: primary.id,
         status: primary.status,
+        decisionKind,
+        ruleId: createdRuleId,
         decidedAt,
       });
     }
