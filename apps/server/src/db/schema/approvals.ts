@@ -10,7 +10,7 @@ import {
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
-import { codeSessions } from './code.js';
+import { codePermissionRules, codeSessions } from './code.js';
 
 export const codeApprovals = pgTable('code_approvals', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -23,6 +23,12 @@ export const codeApprovals = pgTable('code_approvals', {
   diffText: text('diff_text'),
   commandText: text('command_text'),
   status: varchar('status', { length: 24 }).notNull().default('pending'),
+  scope: varchar('scope', { length: 16 }).notNull().default('inside'),
+  permissionMode: varchar('permission_mode', { length: 16 }),
+  decisionKind: varchar('decision_kind', { length: 24 }),
+  ruleId: uuid('rule_id').references(() => codePermissionRules.id, {
+    onDelete: 'set null',
+  }),
   decidedAt: timestamp('decided_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });

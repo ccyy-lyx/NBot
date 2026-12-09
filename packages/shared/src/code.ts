@@ -34,6 +34,13 @@ export const CODE_AGENT_DISPLAY_NAMES: Record<CodeAgentId, string> = {
   opencode: 'OpenCode',
 };
 
+/** 单个外部代码助手可选的模型 */
+export interface CodeAgentModelDto {
+  id: string;
+  name: string;
+  tag?: string;
+}
+
 /** 单个外部代码助手在本机的探测状态 */
 export interface CodeAgentStatusDto {
   id: CodeAgentId;
@@ -42,6 +49,12 @@ export interface CodeAgentStatusDto {
   version?: string;
   reason?: string;
   transport: 'acp' | 'cli';
+  /** S4 模型能力探测：该助手本机可用模型（取不到时可为空） */
+  models?: CodeAgentModelDto[];
+  /** S4 模型能力探测：该助手支持的思考强度子集 */
+  reasoningEfforts?: string[];
+  modelListSource?: 'acp' | 'cli' | 'default';
+  modelListNote?: string;
 }
 
 /** 已授权本地项目目录展示结构 */
@@ -78,6 +91,14 @@ export const CodeSessionStatusSchema = z.enum([
 ]);
 export type CodeSessionStatus = z.infer<typeof CodeSessionStatusSchema>;
 
+/** 会话权限模式：完全访问（工作区内免审批）/ 需审批 / 只读分析 */
+export const CodePermissionModeSchema = z.enum(['full', 'approval', 'readonly']);
+export type CodePermissionMode = z.infer<typeof CodePermissionModeSchema>;
+
+/** 审批作用域：工作区内 / 工作区外 */
+export const CodeApprovalScopeSchema = z.enum(['inside', 'outside']);
+export type CodeApprovalScope = z.infer<typeof CodeApprovalScopeSchema>;
+
 /** 敏感操作类型 */
 export const CodeApprovalActionTypeSchema = z.enum([
   'file_write',
@@ -99,6 +120,23 @@ export type CodeApprovalStatus = z.infer<typeof CodeApprovalStatusSchema>;
 export const ApprovalDecisionSchema = z.enum(['approve', 'reject', 'abort']);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 
+/** 工作区外审批决议：本次同意 / 总是允许（按工作区精确记住）/ 不允许 */
+export const OutsideApprovalDecisionSchema = z.enum([
+  'allow_once',
+  'always_allow',
+  'deny',
+]);
+export type OutsideApprovalDecision = z.infer<
+  typeof OutsideApprovalDecisionSchema
+>;
+
+/** 审批接口统一决议：工作区内使用 approve/reject/abort，工作区外使用 allow_once/always_allow/deny */
+export const CodeApprovalDecisionSchema = z.union([
+  ApprovalDecisionSchema,
+  OutsideApprovalDecisionSchema,
+]);
+export type CodeApprovalDecision = z.infer<typeof CodeApprovalDecisionSchema>;
+
 /** 注册授权本地项目目录入参 */
 export const AuthorizedProjectCreateReqSchema = z.object({
   name: z.string().trim().min(1, '请填写项目名称').max(80),
@@ -114,8 +152,41 @@ export const CodeSessionCreateReqSchema = z.object({
   agentId: CodeAgentIdSchema,
   title: z.string().trim().min(1, '请填写会话名称').max(120).optional(),
   workflowSkill: WorkflowSkillIdSchema.default('auto'),
+  /** M9：新建会话默认完全访问；模型/思考强度为空时使用该 Agent 默认值 */
+  permissionMode: CodePermissionModeSchema.optional(),
+  modelId: z.string().trim().max(128).optional(),
+  reasoningEffort: z.string().trim().max(16).optional(),
 });
 export type CodeSessionCreateReq = z.infer<typeof CodeSessionCreateReqSchema>;
+
+/** M9：会话中途调整模型 / 思考强度 / 权限 / 工作流 */
+export const CodeSessionSettingsReqSchema = z.object({
+  modelId: z.string().trim().max(128).optional(),
+  reasoningEffort: z.string().trim().max(16).optional(),
+  permissionMode: CodePermissionModeSchema.optional(),
+  workflowSkill: WorkflowSkillIdSchema.optional(),
+});
+export type CodeSessionSettingsReq = z.infer<
+  typeof CodeSessionSettingsReqSchema
+>;
+
+/** M9：Agent 中途切换（保留 NBot 会话，由服务端生成交接摘要） */
+export const CodeSessionSwitchAgentReqSchema = z.object({
+  agentId: CodeAgentIdSchema,
+  modelId: z.string().trim().max(128).optional(),
+  reasoningEffort: z.string().trim().max(16).optional(),
+});
+export type CodeSessionSwitchAgentReq = z.infer<
+  typeof CodeSessionSwitchAgentReqSchema
+>;
+
+/** M9：审批接口统一决议入参（服务端按审批 scope 校验允许值） */
+export const CodeApprovalDecisionReqSchema = z.object({
+  decision: CodeApprovalDecisionSchema,
+});
+export type CodeApprovalDecisionReq = z.infer<
+  typeof CodeApprovalDecisionReqSchema
+>;
 
 /** Code 会话发送任务入参 */
 export const CodeSendMessageReqSchema = z.object({
@@ -196,6 +267,11 @@ export interface CodeSessionDto {
   status: CodeSessionStatus;
   externalSessionRef: string | null;
   pendingApprovalCount?: number;
+  /** M9：默认完全访问；历史会话迁移为 approval */
+  permissionMode?: CodePermissionMode;
+  modelId?: string | null;
+  reasoningEffort?: string | null;
+  agentSwitchedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -235,6 +311,61 @@ export interface CodeApprovalDto {
   commandText: string | null;
   status: CodeApprovalStatus;
   decidedAt: string | null;
+  /** M9：工作区内 / 工作区外 */
+  scope?: CodeApprovalScope;
+  permissionMode?: CodePermissionMode;
+  /** 工作区外决议：once / always / deny */
+  decisionKind?: 'once' | 'always' | 'deny' | null;
+  ruleId?: string | null;
+  createdAt: string;
+}
+
+/** M9：按工作区隔离的「总是允许」规则 */
+export interface CodePermissionRuleDto {
+  id: string;
+  workerNodeId: string;
+  projectId: string;
+  projectName?: string;
+  actionType: CodeApprovalActionType;
+  matchKey: string;
+  targetPath: string | null;
+  commandText: string | null;
+  createdBy: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  useCount: number;
+  revokedAt: string | null;
+}
+
+/** M9：审批 / 规则 / Agent 切换审计 */
+export interface CodePermissionAuditDto {
+  id: string;
+  workerNodeId: string;
+  projectId: string;
+  codeSessionId: string | null;
+  actorUserId: string;
+  eventType:
+    | 'approval_created'
+    | 'approved_once'
+    | 'always_allowed'
+    | 'denied'
+    | 'rule_revoked'
+    | 'agent_switched';
+  actionType: CodeApprovalActionType | null;
+  targetPath: string | null;
+  commandText: string | null;
+  ruleId: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+/** M9：Agent 切换交接摘要 */
+export interface CodeAgentHandoffDto {
+  id: string;
+  codeSessionId: string;
+  fromAgentId: CodeAgentId;
+  toAgentId: CodeAgentId;
+  summaryText: string;
   createdAt: string;
 }
 
