@@ -27,7 +27,9 @@ import {
   type CodeApprovalStatus,
   type CodeMessageDto,
   type CodePermissionRuleDto,
+  type CodeQuestionDto,
   type CodeSessionDto,
+  type CodeStreamEventDto,
   type CodeWorkspaceStatusDto,
   type ConversationDto,
   type ConversationOptionsResp,
@@ -199,6 +201,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
     Record<string, CodeMessageDto[]>
   >({});
   const [codeApprovals, setCodeApprovals] = useState<CodeApprovalDto[]>([]);
+  /** S3：按会话缓存的原生结构化提问与持久事件 */
+  const [codeQuestionsBySession, setCodeQuestionsBySession] = useState<
+    Record<string, CodeQuestionDto[]>
+  >({});
+  const [codeRuntimeEventsBySession, setCodeRuntimeEventsBySession] = useState<
+    Record<string, CodeStreamEventDto[]>
+  >({});
   /** M9 S6：按工作区隔离的「总是允许」规则（全部未撤销规则） */
   const [codeRules, setCodeRules] = useState<CodePermissionRuleDto[]>([]);
   const [codeWorkflowSkills, setCodeWorkflowSkills] = useState<
@@ -840,6 +849,26 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api, showToast]
   );
 
+  /** S3：提交原生结构化提问答复；成功后从待决列表移除并保留已回答状态 */
+  const handleAnswerCodeQuestion = useCallback(
+    async (questionId: string, answers: CodeQuestionDto['answers']) => {
+      const updated = await api.answerCodeQuestion(questionId, {
+        answers: answers ?? [],
+      });
+      setCodeQuestionsBySession((prev) => {
+        const list = prev[updated.codeSessionId] ?? [];
+        return {
+          ...prev,
+          [updated.codeSessionId]: list.map((item) =>
+            item.id === updated.id ? updated : item
+          ),
+        };
+      });
+      showToast('已回答助手提问', '答复已按原生选项提交给执行中的助手');
+    },
+    [api, showToast]
+  );
+
   /** S5：首条消息才创建会话；创建后工作区锁定并进入会话页 */
   const handleCreateDraftSession = useCallback(
     async (params: CodeDraftCreateParams) => {
@@ -969,17 +998,38 @@ export function AppContent({ initialPath }: AppRouterProps) {
     });
   }, [userId, isOwnerRole, navigate, refreshCodeWorkspace]);
 
-  // 主人切换 Code 会话时加载历史消息与改动事件（离线同样可读）
+  // 主人切换 Code 会话时加载历史消息、持久事件与未决提问（离线同样可读）
   useEffect(() => {
     if (!userId || !isOwnerRole || !activeCodeSessionId) return;
     let active = true;
+    const sessionId = activeCodeSessionId;
     api
-      .listCodeMessages(activeCodeSessionId)
+      .listCodeMessages(sessionId)
       .then((res) => {
         if (!active) return;
         setCodeMessagesBySession((prev) => ({
           ...prev,
-          [activeCodeSessionId]: Array.isArray(res?.items) ? res.items : [],
+          [sessionId]: Array.isArray(res?.items) ? res.items : [],
+        }));
+      })
+      .catch(() => undefined);
+    api
+      .listCodeSessionEvents(sessionId, 0, 500)
+      .then((replay) => {
+        if (!active) return;
+        setCodeRuntimeEventsBySession((prev) => ({
+          ...prev,
+          [sessionId]: Array.isArray(replay?.items) ? replay.items : [],
+        }));
+      })
+      .catch(() => undefined);
+    api
+      .listCodeQuestions(sessionId, 'pending')
+      .then((res) => {
+        if (!active) return;
+        setCodeQuestionsBySession((prev) => ({
+          ...prev,
+          [sessionId]: Array.isArray(res?.items) ? res.items : [],
         }));
       })
       .catch(() => undefined);
@@ -1289,7 +1339,54 @@ export function AppContent({ initialPath }: AppRouterProps) {
         const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
         const kind = typeof p.kind === 'string' ? p.kind : '';
         const content = typeof p.content === 'string' ? p.content : '';
+        const eventId = typeof p.eventId === 'string' ? p.eventId : '';
+        const seq = typeof p.seq === 'number' ? p.seq : undefined;
         if (sid) {
+          // 持久事件按 eventId/seq 去重后缓存，供计划/用量/子代理/回退提示展示
+          if (
+            eventId &&
+            kind !== 'text' &&
+            kind !== 'thought' &&
+            kind !== 'done' &&
+            kind !== 'error'
+          ) {
+            setCodeRuntimeEventsBySession((prev) => {
+              const list = prev[sid] ?? [];
+              if (list.some((item) => item.eventId === eventId)) return prev;
+              const nextEvent: CodeStreamEventDto = {
+                sessionId: sid,
+                seq: seq ?? (list[list.length - 1]?.seq ?? 0) + 1,
+                eventId,
+                kind: kind as CodeStreamEventDto['kind'],
+                content: content || undefined,
+                title:
+                  typeof p.title === 'string' ? p.title : undefined,
+                targetPath:
+                  typeof p.targetPath === 'string' ? p.targetPath : undefined,
+                diffText:
+                  typeof p.diffText === 'string' ? p.diffText : undefined,
+                commandText:
+                  typeof p.commandText === 'string' ? p.commandText : undefined,
+                payload:
+                  typeof p.payload === 'object' && p.payload
+                    ? (p.payload as Record<string, unknown>)
+                    : undefined,
+                runId: typeof p.runId === 'string' ? p.runId : null,
+                providerItemId:
+                  typeof p.providerItemId === 'string' ? p.providerItemId : null,
+                parentId:
+                  typeof p.parentId === 'string' ? p.parentId : null,
+                timestamp:
+                  typeof p.timestamp === 'string'
+                    ? p.timestamp
+                    : new Date().toISOString(),
+              };
+              return {
+                ...prev,
+                [sid]: [...list, nextEvent].sort((a, b) => a.seq - b.seq),
+              };
+            });
+          }
           if (kind === 'text' || kind === 'thought') {
             setCodeStreamBySession((prev) => ({
               ...prev,
@@ -1310,8 +1407,70 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 }))
               )
               .catch(() => undefined);
+            void api
+              .listCodeSessionEvents(sid, 0, 500)
+              .then((replay) =>
+                setCodeRuntimeEventsBySession((prev) => ({
+                  ...prev,
+                  [sid]: Array.isArray(replay?.items) ? replay.items : [],
+                }))
+              )
+              .catch(() => undefined);
+            void api
+              .listCodeQuestions(sid, 'pending')
+              .then((res) =>
+                setCodeQuestionsBySession((prev) => ({
+                  ...prev,
+                  [sid]: Array.isArray(res?.items) ? res.items : [],
+                }))
+              )
+              .catch(() => undefined);
             void refreshCodeWorkspace();
           }
+        }
+      } else if (isOwnerRole && event.type === 'code.session_ref') {
+        const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+        const ref =
+          typeof p.externalSessionRef === 'string'
+            ? p.externalSessionRef
+            : null;
+        if (sid && ref) {
+          setCodeSessions((prev) =>
+            prev.map((s) =>
+              s.id === sid ? { ...s, externalSessionRef: ref } : s
+            )
+          );
+        }
+      } else if (isOwnerRole && event.type === 'code.question.requested') {
+        const question = p as unknown as CodeQuestionDto;
+        if (question?.id && question.codeSessionId) {
+          setCodeQuestionsBySession((prev) => {
+            const list = prev[question.codeSessionId] ?? [];
+            if (list.some((item) => item.id === question.id)) return prev;
+            return {
+              ...prev,
+              [question.codeSessionId]: [question, ...list],
+            };
+          });
+          void showApprovalNotification({
+            approvalId: question.id,
+            sessionId: question.codeSessionId,
+            title: 'NBot · Code 助手提问待回答',
+            body: question.title || '助手需要你确认后才会继续执行',
+          });
+        }
+      } else if (isOwnerRole && event.type === 'code.question.answered') {
+        const question = p as unknown as CodeQuestionDto;
+        if (question?.id && question.codeSessionId) {
+          setCodeQuestionsBySession((prev) => {
+            const list = prev[question.codeSessionId] ?? [];
+            return {
+              ...prev,
+              [question.codeSessionId]: list.map((item) =>
+                item.id === question.id ? question : item
+              ),
+            };
+          });
         }
       } else if (isOwnerRole && event.type === 'code.approval.requested') {
         const approval = p.approval as CodeApprovalDto | undefined;
@@ -1888,7 +2047,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 if (!sid) return;
                 setCodeDraftBySession((prev) => ({ ...prev, [sid]: next }));
               }}
-              onSend={async (content, clientMsgId) => {
+              onSend={async (content, clientMsgId, attachments) => {
                 if (!sid) return;
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
                 try {
@@ -1896,6 +2055,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     content,
                     workflowSkill: activeSkill,
                     clientMsgId,
+                    attachments,
                   });
                   setCodeMessagesBySession((prev) => {
                     const list = prev[sid] ?? [];
@@ -2012,6 +2172,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   showToast('已拒绝本次操作', '本地文件保持零改动');
                 }
               }}
+              questions={
+                activeCodeSessionId
+                  ? codeQuestionsBySession[activeCodeSessionId] ?? []
+                  : []
+              }
+              runtimeEvents={
+                activeCodeSessionId
+                  ? codeRuntimeEventsBySession[activeCodeSessionId] ?? []
+                  : []
+              }
+              onAnswerQuestion={handleAnswerCodeQuestion}
               onInjectWorkflow={(projectId) =>
                 api.injectProjectWorkflow(projectId)
               }

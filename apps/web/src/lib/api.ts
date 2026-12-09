@@ -19,13 +19,18 @@ import {
   type ChatMessageDto,
   type CodeApprovalDecision,
   type CodeApprovalDto,
+  type CodeAgentCapabilitiesDto,
+  type CodeAttachmentMetaDto,
   type CodeMessageDto,
   type CodePermissionRuleDto,
+  type CodeQuestionAnswerReq,
+  type CodeQuestionDto,
   type CodeSendMessageReq,
   type CodeSessionCreateReq,
   type CodeSessionDto,
   type CodeSessionSettingsReq,
   type CodeSessionSwitchAgentReq,
+  type CodeStreamReplayDto,
   type CodeWorkspaceStatusDto,
   type ConversationCreateReq,
   type ConversationDto,
@@ -816,7 +821,8 @@ export class NBotApiClient {
 
   public decideCodeApproval(
     approvalId: string,
-    decision: CodeApprovalDecision
+    decision: CodeApprovalDecision,
+    options?: { optionId?: string; feedback?: string }
   ): Promise<{
     approvalId: string;
     status: string;
@@ -826,8 +832,68 @@ export class NBotApiClient {
   }> {
     return this.request(`/api/v1/code/approvals/${approvalId}/decision`, {
       method: 'POST',
-      body: JSON.stringify({ decision }),
+      body: JSON.stringify({ decision, ...options }),
     });
+  }
+
+  /** S1：读取 Agent 原生能力目录（refresh 时向在线 Worker 主动探测） */
+  public getCodeAgentCapabilities(
+    agentId: string,
+    refresh = false
+  ): Promise<CodeAgentCapabilitiesDto> {
+    return this.request(
+      `/api/v1/code/agents/${encodeURIComponent(agentId)}/capabilities${refresh ? '?refresh=true' : ''}`
+    );
+  }
+
+  /** S1：按持久游标补拉会话事件（断线/刷新后不丢历史） */
+  public listCodeSessionEvents(
+    sessionId: string,
+    afterSeq = 0,
+    limit = 200
+  ): Promise<CodeStreamReplayDto> {
+    const qs = new URLSearchParams({
+      afterSeq: String(afterSeq),
+      limit: String(limit),
+    });
+    return this.request(
+      `/api/v1/code/sessions/${sessionId}/events?${qs.toString()}`
+    );
+  }
+
+  /** S3：回答原生结构化提问 */
+  public answerCodeQuestion(
+    questionId: string,
+    body: CodeQuestionAnswerReq
+  ): Promise<CodeQuestionDto> {
+    return this.request(`/api/v1/code/questions/${questionId}/answer`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** S11：上传附件到主力电脑 NBot 数据目录（Hub 仅中转，不长期保存） */
+  public async uploadCodeAttachment(
+    sessionId: string,
+    file: File
+  ): Promise<CodeAttachmentMetaDto> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    return this.request(
+      `/api/v1/code/sessions/${sessionId}/attachments`,
+      { method: 'POST', body: form }
+    );
+  }
+
+  /** S3：列出会话提问（默认只看未决） */
+  public listCodeQuestions(
+    sessionId: string,
+    status?: 'pending' | 'answered' | 'closed'
+  ): Promise<{ items: CodeQuestionDto[] }> {
+    const qs = status ? `?status=${status}` : '';
+    return this.request(
+      `/api/v1/code/sessions/${sessionId}/questions${qs}`
+    );
   }
 
   public getCodeWorkflows(): Promise<WorkflowBundleDto> {

@@ -234,8 +234,32 @@ export const CodeSendMessageReqSchema = z.object({
   content: z.string(),
   workflowSkill: WorkflowSkillIdSchema.optional(),
   clientMsgId: z.string().trim().min(1, '缺少幂等消息标识').max(64),
+  /** S11：已上传到本机 NBot 数据目录的附件元数据（不存大文件内容） */
+  attachments: z
+    .array(
+      z.object({
+        id: z.string().trim().min(1).max(128),
+        name: z.string().trim().min(1).max(255),
+        mime: z.string().trim().min(1).max(128),
+        size: z.number().int().min(0).max(50 * 1024 * 1024),
+        localPath: z.string().max(2048).optional(),
+        remoteRef: z.string().max(2048).optional(),
+      })
+    )
+    .max(10)
+    .optional(),
 });
 export type CodeSendMessageReq = z.infer<typeof CodeSendMessageReqSchema>;
+
+/** S11：附件元数据（Hub 只临时中转，不长期保存文件内容） */
+export interface CodeAttachmentMetaDto {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  localPath?: string;
+  remoteRef?: string;
+}
 
 /** 审批决议入参 */
 export const ApprovalDecisionReqSchema = z.object({
@@ -346,6 +370,8 @@ export interface CodeMessageDto {
   workflowSkill: WorkflowSkillId | null;
   content: string;
   events: CodeMessageEventItem[];
+  /** S11：附件元数据（不存大文件内容） */
+  attachments?: CodeAttachmentMetaDto[];
   clientMsgId: string | null;
   createdAt: string;
 }

@@ -261,6 +261,11 @@ export class WorkerHub {
           return;
         }
 
+        if (msg.type === 'code.session_ref' && msg.payload) {
+          void this.handleSessionRef(msg.payload);
+          return;
+        }
+
         if (msg.type === 'rpc.response' && msg.reqId) {
           const pending = this.pendingRpcs.get(msg.reqId);
           if (pending) {
@@ -689,6 +694,32 @@ export class WorkerHub {
     if (!persisted) return;
     if (isTerminal) this.sessionBuffers.delete(sessionId);
 
+    // 原生通道回退显式落库，会话徽标与原因随刷新保留
+    const eventPayloadObject =
+      typeof payload.payload === 'object' && payload.payload
+        ? (payload.payload as Record<string, unknown>)
+        : null;
+    if (kind === 'status' && eventPayloadObject?.fallback === true) {
+      await this.dbContext
+        .query(
+          `UPDATE code_sessions
+           SET runtime_impl = 'fallback-acp',
+               provider_meta = provider_meta || $2::jsonb,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [
+            sessionId,
+            JSON.stringify({
+              runtimeReason:
+                typeof eventPayloadObject.reason === 'string'
+                  ? eventPayloadObject.reason
+                  : '原生通道不可用',
+            }),
+          ]
+        )
+        .catch(() => undefined);
+    }
+
     // 落库提交后再 ACK；Worker 收到确认才清理本地待发记录
     if (persisted.inserted && this.socket && this.socket.readyState === 1) {
       try {
@@ -785,6 +816,27 @@ export class WorkerHub {
       title,
       questions,
       responseMode,
+    });
+  }
+
+  /** S1：原生会话 ID 首次取得后尽早保存，Worker 重启时按此续接 */
+  private async handleSessionRef(payload: Record<string, unknown>): Promise<void> {
+    if (this.closed) return;
+    const sessionId = String(payload.sessionId ?? '');
+    const externalSessionRef = String(payload.externalSessionRef ?? '').slice(
+      0,
+      128
+    );
+    if (!sessionId || !externalSessionRef) return;
+    await this.dbContext.query(
+      `UPDATE code_sessions
+       SET external_session_ref = $2, updated_at = NOW()
+       WHERE id = $1 AND status NOT IN ('aborted', 'interrupted_offline')`,
+      [sessionId, externalSessionRef]
+    );
+    this.clientHub.broadcastToRole('owner', 'code.session_ref', {
+      sessionId,
+      externalSessionRef,
     });
   }
 }

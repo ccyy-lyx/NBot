@@ -198,9 +198,11 @@ describe('S1 运行时契约：三轮上下文、恢复、单轮并发、审批/
     });
     await manager.open(runtime, optionsFor('s2'));
 
-    let releaseApproval: (() => void) | null = null;
+    const approvalDeferred: { release: () => void } = {
+      release: () => undefined,
+    };
     const approvalPromise = new Promise<void>((resolve) => {
-      releaseApproval = resolve;
+      approvalDeferred.release = resolve;
     });
     let approvalStarted = false;
 
@@ -242,7 +244,7 @@ describe('S1 运行时契约：三轮上下文、恢复、单轮并发、审批/
     expect(sessions[0].closed).toBe(false);
 
     manager.markApprovalPending('s2', 'req-1');
-    releaseApproval?.();
+    approvalDeferred.release();
     await firstTurn;
     manager.clearApprovalPending('s2', 'req-1');
     expect(sessions[0].approvals.some((a) => a.decision.decision === 'approve')).toBe(

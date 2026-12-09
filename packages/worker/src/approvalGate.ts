@@ -32,6 +32,9 @@ export interface OutboundApprovalPayload {
   scope: 'inside' | 'outside';
   permissionMode: CodePermissionMode;
   matchKey: string;
+  /** S3：provider 原始请求 ID 与完整选项（原生审批卡使用） */
+  providerReqId?: string | null;
+  options?: Array<{ kind: string; label: string; optionId: string }>;
 }
 
 interface PendingApprovalEntry {
@@ -89,6 +92,9 @@ export class ApprovalGate {
     commandText?: string;
     /** 若为 false 则仅等待决议由外部工具自行执行（默认 true：网关自身在 approve 后落盘文件） */
     applyFileChangeOnApprove?: boolean;
+    /** S3：provider 原始请求 ID / 选项，供原生审批卡展示与回传 */
+    providerReqId?: string | null;
+    providerOptions?: Array<{ kind: string; label: string; optionId: string }>;
   }): Promise<{ decision: ApprovalDecision; workerReqId: string; diffText: string | null }> {
     const workerReqId = `apv-${crypto.randomUUID()}`;
     const policy =
@@ -154,6 +160,8 @@ export class ApprovalGate {
       scope: operation.scope,
       permissionMode: policy.permissionMode,
       matchKey: operation.matchKey,
+      providerReqId: params.providerReqId ?? null,
+      options: params.providerOptions,
     });
 
     if (!sent) {

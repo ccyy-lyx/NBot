@@ -36,7 +36,7 @@ export function normalizeEventKind(kind: string): AgentEventKind {
 
 /** 归一单条原始事件：缺 eventId 时生成，限制内容长度防爆库 */
 export function normalizeAgentEvent(
-  raw: Partial<AgentEvent> & { kind: string; content?: string },
+  raw: Omit<Partial<AgentEvent>, 'kind'> & { kind: string; content?: string },
   context: { runId?: string; providerItemId?: string; parentId?: string } = {}
 ): AgentEvent {
   return {

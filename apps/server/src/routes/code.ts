@@ -23,6 +23,7 @@ import {
   type CodeAgentCapabilitiesDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
+  type CodeAttachmentMetaDto,
   type CodeMessageDto,
   type CodeMessageEventItem,
   type CodePermissionMode,
@@ -109,6 +110,7 @@ interface CodeMessageRow {
   workflow_skill: WorkflowSkillId | null;
   content: string;
   events_json: CodeMessageEventItem[];
+  attachments?: CodeAttachmentMetaDto[];
   client_msg_id: string | null;
   created_at: Date | string;
 }
@@ -147,8 +149,11 @@ function toIso(v: Date | string): string {
 function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
   const runtimeKind: RuntimeKind = row.runtime_kind ?? 'acp';
   const runtimeImpl = row.runtime_impl ?? null;
-  const badge =
-    runtimeKind === 'acp'
+  const providerMeta = sanitizeProviderMeta(row.provider_meta);
+  const isFallback = runtimeImpl === 'fallback-acp';
+  const badge = isFallback
+    ? 'fallback'
+    : runtimeKind === 'acp'
       ? 'acp'
       : runtimeKind === 'cursor-sdk' && !runtimeImpl
         ? 'fallback'
@@ -174,8 +179,12 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
     runtimeImpl,
     runtimeLabel: CODE_RUNTIME_LABELS[runtimeKind],
     runtimeBadge: badge,
-    runtimeReason: null,
-    providerMeta: sanitizeProviderMeta(row.provider_meta),
+    runtimeReason: isFallback
+      ? typeof providerMeta.runtimeReason === 'string'
+        ? providerMeta.runtimeReason
+        : '原生通道不可用，已回退'
+      : null,
+    providerMeta,
     agentSwitchedAt: row.agent_switched_at ? toIso(row.agent_switched_at) : null,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
@@ -233,6 +242,7 @@ function toMessageDto(row: CodeMessageRow): CodeMessageDto {
     workflowSkill: row.workflow_skill,
     content: row.content,
     events: Array.isArray(row.events_json) ? row.events_json : [],
+    attachments: Array.isArray(row.attachments) ? row.attachments : [],
     clientMsgId: row.client_msg_id,
     createdAt: toIso(row.created_at),
   };
@@ -269,7 +279,8 @@ export function registerCodeRoutes(
   options: CodeRoutesOptions = {}
 ): void {
   // S3：Worker 发来原生提问后先落库，再只向主人三端广播提问卡（断线后仍可看到未决提问）
-  workerHub.hooks.onQuestionRequested = async (req) => {
+  if (workerHub.hooks) {
+    workerHub.hooks.onQuestionRequested = async (req) => {
     const existing = await dbContext.query<CodeQuestionRow>(
       `SELECT id, code_session_id, req_id, title, questions_json, response_mode,
               status, answers_json, closed_reason, created_at, answered_at
@@ -302,7 +313,8 @@ export function registerCodeRoutes(
       'code.question.requested',
       toQuestionDto(row) as unknown as Record<string, unknown>
     );
-  };
+    };
+  }
 
   /** M9 S4a：用确定性模板生成 Agent 交接摘要（不调用大模型、不含密钥、最长 4KB） */
   async function buildHandoffSummary(
@@ -1254,12 +1266,13 @@ export function registerCodeRoutes(
       }
 
       const trimmed = body.content.trim();
-      if (trimmed.length === 0) {
+      const attachments = body.attachments ?? [];
+      if (trimmed.length === 0 && attachments.length === 0) {
         throw new AppError({
           statusCode: 400,
           code: ErrorCode.EMPTY_CONTENT,
           message: 'Code message content cannot be blank',
-          userMessage: '任务指令不能为空',
+          userMessage: '任务指令不能为空（可只发送附件）',
         });
       }
 
@@ -1317,15 +1330,15 @@ export function registerCodeRoutes(
       // 原子防并发双击幂等：依赖唯一部分索引 uq_code_msg_client + ON CONFLICT DO NOTHING，绝不撞 23505 抛 500
       const txResult = await dbContext.withTransaction(async (tx) => {
         const inserted = await tx.query<CodeMessageRow & Record<string, unknown>>(
-          `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, content, client_msg_id)
-           VALUES ($1, 'owner', $2, $3, $4)
+          `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, content, attachments, client_msg_id)
+           VALUES ($1, 'owner', $2, $3, $5::jsonb, $4)
            ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING
-           RETURNING id, code_session_id, sender_type, workflow_skill, content, events_json, client_msg_id, created_at`,
-          [id, effectiveSkill, trimmed, body.clientMsgId]
+           RETURNING id, code_session_id, sender_type, workflow_skill, content, events_json, attachments, client_msg_id, created_at`,
+          [id, effectiveSkill, trimmed, body.clientMsgId, JSON.stringify(attachments)]
         );
         if (inserted.length === 0) {
           const existing = await tx.query<CodeMessageRow & Record<string, unknown>>(
-            `SELECT id, code_session_id, sender_type, workflow_skill, content, events_json, client_msg_id, created_at
+            `SELECT id, code_session_id, sender_type, workflow_skill, content, events_json, attachments, client_msg_id, created_at
              FROM code_messages
              WHERE code_session_id = $1 AND client_msg_id = $2`,
             [id, body.clientMsgId]
@@ -1372,7 +1385,7 @@ export function registerCodeRoutes(
           sessionRef: session.external_session_ref,
           model: session.model_id,
           reasoningEffort: session.reasoning_effort,
-          attachments: [],
+          attachments,
           handoffSummary,
         });
       } catch (err) {
@@ -1561,6 +1574,117 @@ export function registerCodeRoutes(
         hasMore,
       };
       return createSuccess(dto);
+    }
+  );
+
+  // 9.1 S11：附件临时中转（Hub 不长期保存，转存到主力电脑 NBot 数据目录）
+  app.post(
+    '/api/v1/code/sessions/:id/attachments',
+    { preHandler: [guards.requireOwner] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Cannot upload attachment while worker is offline',
+          userMessage: '主力电脑离线，请先开机连接后再发送附件',
+        });
+      }
+      const sessionRows = await dbContext.query<{ id: string }>(
+        `SELECT id FROM code_sessions WHERE id = $1`,
+        [id]
+      );
+      if (sessionRows.length === 0) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+
+      const file = await request.file();
+      if (!file) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Attachment file is required',
+          userMessage: '请选择要发送的附件',
+        });
+      }
+      const allowedMime = new Set([
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+        'image/gif',
+        'text/plain',
+        'text/markdown',
+        'application/json',
+        'application/pdf',
+        'application/zip',
+      ]);
+      const mime = String(file.mimetype ?? '').toLowerCase();
+      if (!allowedMime.has(mime)) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Unsupported attachment mime ${mime}`,
+          userMessage: '该文件类型暂不支持，请上传图片、文本、JSON、PDF 或 ZIP',
+        });
+      }
+      const buffer = await file.toBuffer();
+      const maxSize = 10 * 1024 * 1024;
+      if (buffer.length > maxSize) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Attachment exceeds 10MB limit',
+          userMessage: '附件超过 10MB 上限，请压缩后再发送',
+        });
+      }
+
+      const saved = await workerHub.callWorkerRpc<CodeAttachmentMetaDto>(
+        'code.attachments.save',
+        {
+          sessionId: id,
+          name: String(file.filename ?? 'attachment').slice(0, 255),
+          mime,
+          size: buffer.length,
+          dataBase64: buffer.toString('base64'),
+        }
+      );
+      return reply.status(201).send(createSuccess(saved));
+    }
+  );
+
+  // 10.1 S3：按会话列出提问（刷新页面后仍能看到未决提问；默认只看 pending）
+  app.get(
+    '/api/v1/code/sessions/:id/questions',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const query = request.query as { status?: string };
+      const status =
+        query.status === 'answered' ||
+        query.status === 'closed' ||
+        query.status === 'pending'
+          ? query.status
+          : null;
+      const rows = await dbContext.query<CodeQuestionRow>(
+        `SELECT q.id, q.code_session_id, q.req_id, q.title, q.questions_json,
+                q.response_mode, q.status, q.answers_json, q.closed_reason,
+                q.created_at, q.answered_at
+         FROM code_questions q
+         JOIN code_sessions s ON s.id = q.code_session_id
+         WHERE q.code_session_id = $1 ${status ? 'AND q.status = $2' : ''}
+         ORDER BY q.created_at DESC
+         LIMIT 50`,
+        status ? [id, status] : [id]
+      );
+      return createSuccess({ items: rows.map(toQuestionDto) });
     }
   );
 

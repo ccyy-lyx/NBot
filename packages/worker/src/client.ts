@@ -11,6 +11,7 @@ import type {
   CodeAgentId,
   CodeAgentStatusDto,
   CodePermissionMode,
+  RuntimeKind,
   WorkflowSkillId,
 } from '@nbot/shared';
 import {
@@ -21,6 +22,20 @@ import {
 } from './adapters/index.js';
 import { ApprovalGate } from './approvalGate.js';
 import { PathGuard } from './pathGuard.js';
+import { SessionManager } from './runtime/sessionManager.js';
+import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
+import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
+import { AttachmentStore } from './runtime/attachments.js';
+import type {
+  AgentEvent,
+  AgentRuntime,
+  ApprovalDecisionInput,
+  NativeApprovalRequest,
+  NativeQuestionRequest,
+  QuestionAnswerInput,
+  SessionOptions,
+  TurnInput,
+} from './runtime/types.js';
 import {
   buildWorkflowWrappedPrompt,
   injectWorkflowSafely,
@@ -49,6 +64,10 @@ export interface WorkerClientOptions {
   }) => void;
   /** 可选：断线或停机时立即清理所有挂起审批回调（S10 接入 ApprovalGate.rejectAllOnDisconnect） */
   onDisconnectCleanup?: () => void;
+  /** S1：原生运行时列表（默认由 createDefaultWorkerRuntimes 提供，测试可注入 Mock） */
+  runtimes?: AgentRuntime[];
+  /** S1：真正空闲回收阈值；默认 30 分钟 */
+  idleTimeoutMs?: number;
 }
 
 interface HubIncomingMessage {
@@ -57,6 +76,24 @@ interface HubIncomingMessage {
   method?: string;
   params?: Record<string, unknown>;
   payload?: Record<string, unknown>;
+}
+
+/** 按 NBot 决议选择 provider 原生选项；保留 optionId，不伪造 */
+function pickNativeOptionId(
+  options: Array<{ kind: string; label: string; optionId: string }>,
+  decision: ApprovalDecision
+): string | null {
+  const preferred =
+    decision === 'approve'
+      ? ['allow_once', 'allow_always']
+      : decision === 'reject'
+        ? ['reject_once', 'reject_always']
+        : ['abort', 'cancel'];
+  for (const kind of preferred) {
+    const hit = options.find((option) => option.kind === kind);
+    if (hit?.optionId) return hit.optionId;
+  }
+  return options[0]?.optionId ?? null;
 }
 
 export class WorkerClient {
@@ -76,16 +113,50 @@ export class WorkerClient {
   private readonly sessionProjects = new Map<string, string>();
   private readonly sessionPermissionModes = new Map<string, CodePermissionMode>();
   private readonly rulesByProject = new Map<string, Set<string>>();
+  private readonly runtimeRegistry: RuntimeRegistry;
+  private readonly sessionManager: SessionManager;
+  private readonly attachmentStore: AttachmentStore;
+  /** 附件 id -> 本机绝对路径；只留在 Worker，不回传 Hub/Web */
+  private readonly attachmentPaths = new Map<string, string>();
+  private readonly pendingQuestions = new Map<
+    string,
+    {
+      resolve: (answer: QuestionAnswerInput) => void;
+      reject: (err: Error) => void;
+    }
+  >();
 
   constructor(options: WorkerClientOptions) {
     this.options = options;
     this.pathGuard = new PathGuard(options.authorizedDirs);
     this.approvalGate = new ApprovalGate({
       pathGuard: this.pathGuard,
-      onEmitRequest: (payload) =>
-        this.sendRaw({ type: 'code.approval.requested', payload }),
+      onEmitRequest: (payload) => {
+        this.sessionManager?.markApprovalPending(
+          payload.sessionId,
+          payload.workerReqId
+        );
+        return this.sendRaw({ type: 'code.approval.requested', payload });
+      },
     });
     this.adapters = createAdapterRegistry(options.adapterOverrides);
+    // 自动化测试默认不启动真实外部助手；生产/桌面运行使用原生运行时，旧适配器保留回退
+    const defaultRuntimes =
+      process.env.VITEST && !options.runtimes
+        ? []
+        : createDefaultWorkerRuntimes({ pathGuard: this.pathGuard });
+    this.runtimeRegistry = createRuntimeRegistry(
+      options.runtimes ?? defaultRuntimes
+    );
+    this.sessionManager = new SessionManager({
+      idleTimeoutMs: options.idleTimeoutMs,
+      onIdleClose: (sessionId) => {
+        this.sessionProjects.delete(sessionId);
+        this.sessionPermissionModes.delete(sessionId);
+        this.approvalGate.clearSessionPolicy(sessionId);
+      },
+    });
+    this.attachmentStore = new AttachmentStore();
 
     const builtinDir = resolveBuiltinCodingFlowDir();
     const initialLoad = validateAndLoadWorkflowBundle(builtinDir);
@@ -124,8 +195,60 @@ export class WorkerClient {
   /** 启动反向长连并在首次连接鉴权成功后 resolve */
   public async start(): Promise<void> {
     this.stopped = false;
-    this.lastAgentsStatus = await detectAllAgents(this.adapters);
+    this.lastAgentsStatus = await this.detectAgentStatuses();
     await this.connectOnce(true);
+  }
+
+  /** 合并旧适配器与原生运行时探测；原生能力目录写入 agents_status 供 Hub 缓存 */
+  private async detectAgentStatuses(): Promise<
+    Record<CodeAgentId, CodeAgentStatusDto>
+  > {
+    const base = await detectAllAgents(this.adapters);
+    for (const agentId of Object.keys(base) as CodeAgentId[]) {
+      const runtime = this.runtimeRegistry.resolve(agentId);
+      if (!runtime) continue;
+      try {
+        const native = await runtime.detect();
+        if (native.ready) {
+          const capabilities = await runtime
+            .listCapabilities()
+            .catch(() => null);
+          base[agentId] = {
+            ...base[agentId],
+            ready: true,
+            version: native.version ?? base[agentId].version,
+            transport: 'acp',
+            capabilities: capabilities ?? undefined,
+            models:
+              capabilities && capabilities.models.length > 0
+                ? capabilities.models
+                : base[agentId].models,
+            reasoningEfforts:
+              capabilities && capabilities.efforts.length > 0
+                ? capabilities.efforts
+                : base[agentId].reasoningEfforts,
+            modelListSource: capabilities ? 'acp' : base[agentId].modelListSource,
+            modelListNote: capabilities?.reason,
+          };
+        } else if (!base[agentId].ready) {
+          base[agentId] = {
+            ...base[agentId],
+            reason: native.reason ?? base[agentId].reason,
+          };
+        }
+      } catch (err) {
+        if (!base[agentId].ready) {
+          base[agentId] = {
+            ...base[agentId],
+            reason:
+              err instanceof Error
+                ? err.message
+                : '原生通道探测失败，且 ACP/CLI 回退不可用',
+          };
+        }
+      }
+    }
+    return base;
   }
 
   /** 优雅停机：立即中止全部在途任务、拒绝全部挂起审批并断开连接 */
@@ -142,6 +265,8 @@ export class WorkerClient {
     }
     this.abortAllActiveTurns();
     this.approvalGate.rejectAllOnDisconnect();
+    this.rejectPendingQuestions();
+    await this.sessionManager.closeAll('worker stopped');
     this.options.onDisconnectCleanup?.();
 
     const socket = this.ws;
@@ -239,6 +364,8 @@ export class WorkerClient {
         // 断线兜底红线：立即中止所有在途助手子进程并拒绝全部未放行本地审批 Promise
         this.abortAllActiveTurns();
         this.approvalGate.rejectAllOnDisconnect();
+        this.rejectPendingQuestions();
+        void this.sessionManager.closeAll('worker disconnected');
         this.options.onDisconnectCleanup?.();
 
         if (!this.stopped) {
@@ -255,7 +382,7 @@ export class WorkerClient {
     const interval = this.options.heartbeatIntervalMs ?? 15000;
     this.heartbeatTimer = setInterval(() => {
       if (this.stopped || !this.connected) return;
-      void detectAllAgents(this.adapters).then((agents) => {
+      void this.detectAgentStatuses().then((agents) => {
         this.lastAgentsStatus = agents;
         this.sendRaw({
           type: 'worker.heartbeat',
@@ -295,6 +422,14 @@ export class WorkerClient {
         this.sessionPermissionModes.set(sessionId, mode);
       }
       this.refreshSessionPolicy(sessionId);
+      // 模型/思考强度变化在下一条消息生效：无在途任务时关闭运行时，下轮按原生 ID 续接新配置
+      if (
+        (typeof msg.payload.modelId === 'string' ||
+          typeof msg.payload.reasoningEffort === 'string') &&
+        !this.sessionManager.hasActiveWork(sessionId)
+      ) {
+        void this.sessionManager.close(sessionId);
+      }
       return;
     }
 
@@ -318,11 +453,13 @@ export class WorkerClient {
       this.approvalGate.clearSessionPolicy(sessionId);
       this.sessionProjects.delete(sessionId);
       this.sessionPermissionModes.delete(sessionId);
+      this.rejectPendingQuestions(sessionId);
       const ctrl = this.activeTurns.get(sessionId);
       if (ctrl) {
         ctrl.abort();
         this.activeTurns.delete(sessionId);
       }
+      void this.sessionManager.cancel(sessionId);
       return;
     }
 
@@ -337,9 +474,11 @@ export class WorkerClient {
         this.approvalGate.clearSessionPolicy(sessionId);
         this.sessionProjects.delete(sessionId);
         this.sessionPermissionModes.delete(sessionId);
+        this.rejectPendingQuestions(sessionId);
         const ctrl = this.activeTurns.get(sessionId);
         ctrl?.abort();
         this.activeTurns.delete(sessionId);
+        void this.sessionManager.cancel(sessionId);
       }
       return;
     }
@@ -399,6 +538,67 @@ export class WorkerClient {
         workflowSkill,
         bundle: this.bundle,
       });
+
+      const requestedRuntimeKind =
+        typeof payload.runtimeKind === 'string'
+          ? (payload.runtimeKind as RuntimeKind)
+          : undefined;
+      let nativeRuntime = requestedRuntimeKind
+        ? this.runtimeRegistry.resolve(agentId, requestedRuntimeKind)
+        : undefined;
+      if (nativeRuntime) {
+        const nativeStatus = await nativeRuntime.detect().catch((err) => ({
+          ready: false,
+          reason: err instanceof Error ? err.message : String(err),
+        }));
+        if (!nativeStatus.ready) {
+          // 原生通道不可用时显式标记回退，绝不静默；随后走旧 ACP/CLI 路径
+          this.sendRaw({
+            type: 'code.stream',
+            payload: {
+              sessionId,
+              eventId: `fallback-${sessionId}-${Date.now()}`,
+              kind: 'status',
+              content: `原生通道不可用，已回退到 ACP/CLI：${
+                nativeStatus.reason ?? '未知原因'
+              }`,
+              payload: {
+                fallback: true,
+                runtimeKind: requestedRuntimeKind,
+                reason: nativeStatus.reason ?? '原生通道不可用',
+              },
+              externalSessionRef: undefined,
+            },
+          });
+          nativeRuntime = undefined;
+        }
+      }
+      if (nativeRuntime) {
+        await this.runNativeTurn(nativeRuntime, {
+          sessionId,
+          cwd: safeCwd,
+          prompt: wrapped.finalPrompt,
+          rawUserPrompt: userPrompt,
+          workflowSkill,
+          permissionMode:
+            this.sessionPermissionModes.get(sessionId) ?? 'approval',
+          model:
+            typeof payload.model === 'string' ? payload.model : undefined,
+          reasoningEffort:
+            typeof payload.reasoningEffort === 'string'
+              ? payload.reasoningEffort
+              : undefined,
+          resumeRef:
+            typeof payload.sessionRef === 'string'
+              ? payload.sessionRef
+              : undefined,
+          attachments: Array.isArray(payload.attachments)
+            ? (payload.attachments as TurnInput['attachments'])
+            : [],
+          signal: controller.signal,
+        });
+        return;
+      }
 
       let accumulatedText = '';
       let emittedDone = false;
@@ -484,6 +684,188 @@ export class WorkerClient {
     }
   }
 
+  /** S1：原生运行时执行一轮；事件逐条上报 Hub 分配游标，审批/提问保持原生归属 */
+  private async runNativeTurn(
+    runtime: AgentRuntime,
+    params: {
+      sessionId: string;
+      cwd: string;
+      prompt: string;
+      rawUserPrompt: string;
+      workflowSkill: WorkflowSkillId;
+      permissionMode: CodePermissionMode;
+      model?: string;
+      reasoningEffort?: string;
+      resumeRef?: string;
+      attachments?: TurnInput['attachments'];
+      signal: AbortSignal;
+    }
+  ): Promise<void> {
+    const options: SessionOptions = {
+      nbotSessionId: params.sessionId,
+      cwd: params.cwd,
+      permissionMode: params.permissionMode,
+      model: params.model ?? null,
+      reasoningEffort: params.reasoningEffort ?? null,
+      attachmentsDir: this.attachmentStore.rootDir,
+      onExternalRef: (ref) => {
+        // 原生会话 ID 拿到即尽早保存，Worker 重启后可续接
+        this.sendRaw({
+          type: 'code.session_ref',
+          payload: { sessionId: params.sessionId, externalSessionRef: ref },
+        });
+      },
+    };
+    const session = await this.sessionManager.ensure(
+      runtime,
+      options,
+      params.resumeRef
+    );
+
+    const runId = `run-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+    let accumulated = '';
+    let doneEmitted = false;
+
+    const requestApproval = async (
+      req: NativeApprovalRequest
+    ): Promise<ApprovalDecisionInput> => {
+      const result = await this.approvalGate.requestAndApply({
+        sessionId: params.sessionId,
+        cwd: params.cwd,
+        actionType: req.actionType,
+        targetPath: req.targetPath ?? undefined,
+        commandText: req.commandText ?? undefined,
+        // 原生通道由 provider 在批准后自行执行，网关绝不代写文件
+        applyFileChangeOnApprove: false,
+        providerReqId: req.reqId,
+        providerOptions: req.options,
+      });
+      this.sessionManager.clearApprovalPending(
+        params.sessionId,
+        result.workerReqId
+      );
+      return {
+        decision: result.decision,
+        optionId: pickNativeOptionId(req.options, result.decision),
+        feedback: null,
+      };
+    };
+
+    const requestQuestion = async (req: NativeQuestionRequest) =>
+      this.awaitNativeQuestion(params.sessionId, req);
+
+    try {
+      for await (const ev of this.sessionManager.runTurn(params.sessionId, {
+        text: params.prompt,
+        attachments: (params.attachments ?? []).map((attachment) => ({
+          ...attachment,
+          localPath:
+            attachment.localPath ?? this.attachmentPaths.get(attachment.id),
+        })),
+        workflowSkill: params.workflowSkill,
+        runId,
+        signal: params.signal,
+        requestApproval,
+        requestQuestion,
+      })) {
+        if (params.signal.aborted) break;
+        if (ev.kind === 'text') accumulated += ev.content ?? '';
+        if (ev.kind === 'done') {
+          doneEmitted = true;
+          accumulated = ev.content || accumulated;
+        }
+        this.emitNativeEvent(params.sessionId, ev, session.externalRef);
+      }
+      if (!doneEmitted && !params.signal.aborted) {
+        this.sendRaw({
+          type: 'code.stream',
+          payload: {
+            sessionId: params.sessionId,
+            eventId: `done-${runId}`,
+            kind: 'done',
+            content: accumulated,
+            runId,
+            externalSessionRef: session.externalRef,
+          },
+        });
+      } else if (params.signal.aborted) {
+        this.sendRaw({
+          type: 'code.stream',
+          payload: {
+            sessionId: params.sessionId,
+            eventId: `aborted-${runId}`,
+            kind: 'error',
+            content: '任务已被用户中止',
+            runId,
+            externalSessionRef: session.externalRef,
+          },
+        });
+      }
+    } finally {
+      void params.rawUserPrompt;
+    }
+  }
+
+  private emitNativeEvent(
+    sessionId: string,
+    ev: AgentEvent,
+    externalSessionRef: string
+  ): void {
+    this.sendRaw({
+      type: 'code.stream',
+      payload: {
+        sessionId,
+        eventId: ev.eventId,
+        kind: ev.kind,
+        content: ev.content,
+        title: ev.title,
+        targetPath: ev.targetPath,
+        diffText: ev.diffText,
+        commandText: ev.commandText,
+        payload: ev.payload,
+        runId: ev.runId,
+        providerItemId: ev.providerItemId,
+        parentId: ev.parentId,
+        externalSessionRef:
+          ev.kind === 'done' || ev.kind === 'error'
+            ? externalSessionRef
+            : undefined,
+      },
+    });
+  }
+
+  /** 原生提问挂起：Hub 回答后经 code.answer_question RPC 解除；断线/中止时拒绝 */
+  private async awaitNativeQuestion(
+    sessionId: string,
+    req: NativeQuestionRequest
+  ): Promise<QuestionAnswerInput> {
+    const key = `${sessionId}:${req.reqId}`;
+    this.sessionManager.markQuestionPending(sessionId, req.reqId);
+    this.sendRaw({
+      type: 'code.question.requested',
+      payload: {
+        sessionId,
+        reqId: req.reqId,
+        title: req.title,
+        questions: req.questions,
+        responseMode: req.responseMode,
+      },
+    });
+    return new Promise<QuestionAnswerInput>((resolve, reject) => {
+      this.pendingQuestions.set(key, { resolve, reject });
+    });
+  }
+
+  private rejectPendingQuestions(sessionId?: string): void {
+    for (const [key, waiter] of [...this.pendingQuestions.entries()]) {
+      if (sessionId && !key.startsWith(`${sessionId}:`)) continue;
+      this.pendingQuestions.delete(key);
+      waiter.reject(new Error('提问已因断线或任务中止而失效'));
+    }
+  }
+
   private async handleRpcRequest(
     reqId: string,
     method: string,
@@ -566,6 +948,80 @@ export class WorkerClient {
           reqId,
           ok: true,
           data: { authorizedDirs: this.pathGuard.getAuthorizedDirs() },
+        });
+        return;
+      }
+
+      if (method === 'code.answer_question') {
+        const sessionId = String(params.sessionId ?? '');
+        const questionReqId = String(params.reqId ?? '');
+        const answers = Array.isArray(params.answers)
+          ? (params.answers as QuestionAnswerInput['answers'])
+          : [];
+        const key = `${sessionId}:${questionReqId}`;
+        const waiter = this.pendingQuestions.get(key);
+        if (!waiter) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: '该提问已关闭或不属于当前会话',
+          });
+          return;
+        }
+        this.pendingQuestions.delete(key);
+        this.sessionManager.clearQuestionPending(sessionId, questionReqId);
+        waiter.resolve({ answers });
+        this.sendRaw({ type: 'rpc.response', reqId, ok: true, data: { answered: true } });
+        return;
+      }
+
+      if (method === 'code.capabilities') {
+        const agentId = String(params.agentId ?? '') as CodeAgentId;
+        const runtime = this.runtimeRegistry.resolve(agentId);
+        if (!runtime) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: '该助手未注册原生能力目录',
+          });
+          return;
+        }
+        const capabilities = await runtime.listCapabilities();
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: capabilities,
+        });
+        return;
+      }
+
+      if (method === 'code.attachments.save') {
+        const sessionId = String(params.sessionId ?? '');
+        const saved = this.attachmentStore.save(sessionId, {
+          name: String(params.name ?? 'attachment'),
+          mime: String(params.mime ?? 'application/octet-stream'),
+          size: Number(params.size ?? 0),
+          dataBase64:
+            typeof params.dataBase64 === 'string'
+              ? params.dataBase64
+              : undefined,
+        });
+        this.attachmentPaths.set(saved.id, saved.localPath);
+        // 只回传脱敏元数据；本机绝对路径留在 Worker
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: {
+            id: saved.id,
+            name: saved.name,
+            mime: saved.mime,
+            size: saved.size,
+            remoteRef: `nbot-attachment:${saved.id}`,
+          },
         });
         return;
       }
