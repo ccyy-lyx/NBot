@@ -166,6 +166,7 @@ export function CodeWorkspaceList({
           type="button"
           aria-label="添加工作区"
           title="添加工作区"
+          data-nav-action="add-workspace"
           onClick={onAddWorkspace}
           className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer"
           style={{ color: 'var(--text-2)' }}
@@ -190,6 +191,7 @@ export function CodeWorkspaceList({
           </span>
           <button
             type="button"
+            data-nav-action="add-workspace"
             onClick={onAddWorkspace}
             className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer"
             style={{
@@ -251,6 +253,7 @@ export function CodeWorkspaceList({
                   type="button"
                   aria-label={`在 ${workspace.name} 新建会话`}
                   title="在此工作区新建会话"
+                  data-nav-action="new-session"
                   onClick={() => onNewSession(workspace.id)}
                   className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer"
                   style={{ color: 'var(--text-2)' }}
@@ -288,6 +291,7 @@ export function CodeWorkspaceList({
                     <button
                       type="button"
                       role="menuitem"
+                      data-nav-action="new-session"
                       onClick={() => {
                         setMenuWorkspaceId(null);
                         onNewSession(workspace.id);
@@ -346,6 +350,7 @@ export function CodeWorkspaceList({
                           key={session.id}
                           type="button"
                           aria-current={active ? 'page' : undefined}
+                          data-nav-action="select-session"
                           onClick={() => onSelectSession(session.id)}
                           className="mx-1 ml-5 px-2 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer"
                           style={{
@@ -392,6 +397,7 @@ export function CodeWorkspaceList({
 
       <button
         type="button"
+        data-nav-action="add-workspace"
         onClick={onAddWorkspace}
         className="mt-1 w-full flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
         style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}

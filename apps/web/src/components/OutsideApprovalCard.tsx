@@ -97,7 +97,7 @@ export function OutsideApprovalCard({
 
   return (
     <article
-      className="rounded-3xl border p-4 flex flex-col gap-3 text-xs"
+      className="w-full rounded-3xl border p-4 flex flex-col gap-3 text-xs"
       style={{
         backgroundColor: 'var(--card-bg)',
         borderColor: isPending ? 'var(--orange)' : 'var(--border)',
@@ -179,7 +179,7 @@ export function OutsideApprovalCard({
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('allow_once')}
-              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-w-[96px] min-[900px]:flex-none items-center justify-center gap-1 px-3.5 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--ink-btn)',
                 color: 'var(--ink-btn-text)',
@@ -192,7 +192,7 @@ export function OutsideApprovalCard({
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('always_allow')}
-              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full border font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-w-[96px] min-[900px]:flex-none items-center justify-center gap-1 px-3.5 py-1.5 rounded-full border font-semibold cursor-pointer disabled:opacity-40"
               style={{
                 borderColor: 'var(--border)',
                 backgroundColor: 'var(--card-bg)',
@@ -205,7 +205,7 @@ export function OutsideApprovalCard({
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('deny')}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-w-[96px] min-[900px]:flex-none items-center justify-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--red-soft)',
                 color: 'var(--red)',

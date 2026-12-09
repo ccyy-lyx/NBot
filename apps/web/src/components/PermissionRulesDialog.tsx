@@ -96,7 +96,7 @@ export function PermissionRulesDialog({
         role="dialog"
         aria-modal="true"
         aria-label="权限规则"
-        className="w-full max-w-2xl max-h-[80vh] rounded-3xl border p-5 flex flex-col gap-3"
+        className="w-full max-w-2xl max-h-[90vh] min-[900px]:max-h-[80vh] rounded-3xl border p-4 min-[900px]:p-5 flex flex-col gap-3"
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--border)',

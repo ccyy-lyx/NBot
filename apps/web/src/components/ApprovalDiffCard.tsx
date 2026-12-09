@@ -86,7 +86,7 @@ export function ApprovalDiffCard({
 
   return (
     <article
-      className="rounded-3xl border p-4 flex flex-col gap-3 text-xs"
+      className="w-full rounded-3xl border p-4 flex flex-col gap-3 text-xs"
       style={{
         backgroundColor: 'var(--card-bg)',
         borderColor: isPending ? 'var(--orange)' : 'var(--border)',
@@ -143,12 +143,12 @@ export function ApprovalDiffCard({
               ? '绝不超时自动放行，等待你确认后再改动本地文件'
               : '主力电脑离线，暂无法批准或执行'}
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('approve')}
-              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-[900px]:flex-none items-center justify-center gap-1 px-3.5 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--ink-btn)',
                 color: 'var(--ink-btn-text)',
@@ -165,7 +165,7 @@ export function ApprovalDiffCard({
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('reject')}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full border font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-[900px]:flex-none items-center justify-center gap-1 px-3 py-1.5 rounded-full border font-semibold cursor-pointer disabled:opacity-40"
               style={{ borderColor: 'var(--border)' }}
             >
               <X size={13} />
@@ -175,7 +175,7 @@ export function ApprovalDiffCard({
               type="button"
               disabled={!canAct}
               onClick={() => void handleDecision('abort')}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
+              className="inline-flex flex-1 min-[900px]:flex-none items-center justify-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-40"
               style={{
                 backgroundColor: 'var(--red-soft)',
                 color: 'var(--red)',

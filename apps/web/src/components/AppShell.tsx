@@ -3,14 +3,16 @@
  * 职责：组合极简淡灰左侧栏与纯白主画布；支持桌面两栏与手机 390px 列表↔详情切换；
  * 强制落地前端路由守卫（家人直访 /code 或 /settings/system 直接展示无访问权限页）。
  */
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, Lock, Menu } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import type { BotDto } from '@nbot/shared';
 import { isPathForbiddenForUser, useAuth } from '../context/AuthContext';
+import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import type { ThemeMode } from '../hooks/useTheme';
 import { ForbiddenPage } from '../pages/ForbiddenPage';
 import { SettingsPage } from '../pages/SettingsPage';
 import { BotAvatar } from './BotAvatar';
+import { MobileCodeDrawer } from './MobileCodeDrawer';
 import { Sidebar, type SidebarItem } from './Sidebar';
 
 export interface AppShellProps {
@@ -29,6 +31,15 @@ export interface AppShellProps {
   /** Code 模式侧栏：工作区 + 会话列表由 App 组合后传入 */
   codeSidebar?: ReactNode;
   onNewCodeSession?: () => void;
+  /** Code 手机端顶部紧凑面包屑与锁定/主机状态 */
+  codeMobileHeader?: {
+    projectName: string;
+    title: string;
+    locked: boolean;
+    online: boolean;
+  };
+  /** 新建草稿后自动收起手机抽屉 */
+  codeDraftOpen?: boolean;
   workerOnline?: boolean;
   /** 侧栏会话右键菜单与已归档入口（由 App 统一持有状态） */
   archivedCount?: number;
@@ -56,6 +67,8 @@ export function AppShell({
   onNewGroup,
   codeSidebar,
   onNewCodeSession,
+  codeMobileHeader,
+  codeDraftOpen = false,
   workerOnline = false,
   archivedCount = 0,
   onCopyConversationId,
@@ -68,6 +81,9 @@ export function AppShell({
 }: AppShellProps) {
   const { user, logout, forbiddenNotice, clearForbiddenNotice } = useAuth();
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const compact = useIsCompactViewport();
+  const isCodePath = currentPath.startsWith('/code');
 
   // 新建群聊或编程式切换选中会话时，手机窄屏自动进入聊天详情页
   useEffect(() => {
@@ -75,6 +91,15 @@ export function AppShell({
       setMobileDetailOpen(true);
     }
   }, [activeItemId]);
+
+  // 手机 Code 抽屉：切会话、进新会话草稿或离开 Code 时自动收起
+  useEffect(() => {
+    setMobileDrawerOpen(false);
+  }, [currentPath, activeItemId, codeDraftOpen]);
+
+  useEffect(() => {
+    if (!compact || !isCodePath) setMobileDrawerOpen(false);
+  }, [compact, isCodePath]);
 
   if (!user) {
     return null;
@@ -89,6 +114,7 @@ export function AppShell({
     : currentPath.startsWith('/settings')
       ? 'settings'
       : 'chat';
+  const isCodeMode = isOwner && activeNav === 'code';
 
   // 手机窄屏下若命中无权拦截或直访非首页深链接，必须展示主区而非藏在侧栏后
   const showDetailOnMobile =
@@ -97,11 +123,13 @@ export function AppShell({
   const handleGoHome = () => {
     clearForbiddenNotice();
     setMobileDetailOpen(false);
+    setMobileDrawerOpen(false);
     onNavigate('/');
   };
 
   const handleSelectNav = (nav: 'chat' | 'code' | 'settings') => {
     clearForbiddenNotice();
+    setMobileDrawerOpen(false);
     if (nav === 'code') {
       onNavigate('/code');
     } else if (nav === 'settings') {
@@ -114,12 +142,14 @@ export function AppShell({
 
   const handleSelectItem = (id: string) => {
     clearForbiddenNotice();
+    setMobileDrawerOpen(false);
     onSelectItem?.(id);
     setMobileDetailOpen(true);
   };
 
   const handleSelectBot = (bot: BotDto) => {
     clearForbiddenNotice();
+    setMobileDrawerOpen(false);
     onSelectBot?.(bot);
     setMobileDetailOpen(true);
   };
@@ -157,60 +187,161 @@ export function AppShell({
     );
   };
 
+  const renderSidebar = () => (
+    <Sidebar
+      user={user}
+      theme={theme}
+      activeNav={activeNav}
+      activeItemId={activeItemId}
+      items={sidebarItems}
+      availableBots={availableBots}
+      onToggleTheme={onToggleTheme}
+      onSelectNav={handleSelectNav}
+      onSelectItem={handleSelectItem}
+      onSelectBot={onSelectBot ? handleSelectBot : undefined}
+      onNewConversation={
+        onNewConversation
+          ? () => {
+              setMobileDrawerOpen(false);
+              onNewConversation();
+            }
+          : undefined
+      }
+      onNewGroup={
+        onNewGroup
+          ? () => {
+              setMobileDrawerOpen(false);
+              onNewGroup();
+            }
+          : undefined
+      }
+      codeSidebar={codeSidebar}
+      onNewCodeSession={
+        onNewCodeSession
+          ? () => {
+              setMobileDrawerOpen(false);
+              onNewCodeSession();
+            }
+          : undefined
+      }
+      onCloseMobileNav={() => setMobileDrawerOpen(false)}
+      onLogout={() => logout(null)}
+      workerOnline={workerOnline}
+      archivedCount={archivedCount}
+      onCopyConversationId={onCopyConversationId}
+      onRequestRename={onRequestRename}
+      onPinConversation={onPinConversation}
+      onArchiveConversation={onArchiveConversation}
+      onRequestDelete={onRequestDelete}
+      onOpenArchived={onOpenArchived}
+    />
+  );
+
   return (
     <div
-      className="h-screen w-full grid grid-cols-1 md:grid-cols-[260px_minmax(0,1fr)] overflow-hidden"
+      className="h-screen w-full grid grid-cols-1 min-[900px]:grid-cols-[260px_minmax(0,1fr)] overflow-hidden"
       style={{ backgroundColor: 'var(--canvas-bg)', color: 'var(--text)' }}
     >
-      {/* 左侧栏：移动端在详情、深链接或无权拦截打开时隐藏 */}
-      <div className={`${showDetailOnMobile ? 'hidden md:block' : 'block'} h-full overflow-hidden`}>
-        <Sidebar
-          user={user}
-          theme={theme}
-          activeNav={activeNav}
-          activeItemId={activeItemId}
-          items={sidebarItems}
-          availableBots={availableBots}
-          onToggleTheme={onToggleTheme}
-          onSelectNav={handleSelectNav}
-          onSelectItem={handleSelectItem}
-          onSelectBot={onSelectBot ? handleSelectBot : undefined}
-          onNewConversation={onNewConversation}
-          onNewGroup={onNewGroup}
-          codeSidebar={codeSidebar}
-          onNewCodeSession={onNewCodeSession}
-          onLogout={() => logout(null)}
-          workerOnline={workerOnline}
-          archivedCount={archivedCount}
-          onCopyConversationId={onCopyConversationId}
-          onRequestRename={onRequestRename}
-          onPinConversation={onPinConversation}
-          onArchiveConversation={onArchiveConversation}
-          onRequestDelete={onRequestDelete}
-          onOpenArchived={onOpenArchived}
-        />
-      </div>
+      {/* 左侧栏：手机 Code 用抽屉；聊天详情或无权限页在窄屏隐藏 */}
+      {!(compact && isCodeMode) && (
+        <div
+          className={`${showDetailOnMobile ? 'hidden min-[900px]:block' : 'block'} h-full overflow-hidden`}
+        >
+          {renderSidebar()}
+        </div>
+      )}
+
+      {compact && isCodeMode && (
+        <MobileCodeDrawer
+          open={mobileDrawerOpen}
+          onClose={() => setMobileDrawerOpen(false)}
+        >
+          {renderSidebar()}
+        </MobileCodeDrawer>
+      )}
 
       {/* 主画布区：若普通家人越权访问主人路径，直接渲染无访问权限拦截页 */}
       <main
-        className={`${showDetailOnMobile ? 'flex' : 'hidden md:flex'} flex-col h-full min-w-0 overflow-hidden`}
+        className={`${showDetailOnMobile ? 'flex' : 'hidden min-[900px]:flex'} flex-col h-full min-w-0 overflow-hidden`}
         style={{ backgroundColor: 'var(--canvas-bg)' }}
       >
+        {compact && (
         <div
-          className="md:hidden flex items-center gap-2 px-4 py-2.5 border-b"
+          className="flex items-center gap-2 px-3 py-2 border-b"
           style={{ borderColor: 'var(--border)' }}
         >
-          <button
-            type="button"
-            onClick={handleGoHome}
-            aria-label="返回会话列表"
-            className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer"
-            style={{ borderColor: 'var(--border)' }}
-          >
-            <ArrowLeft size={14} />
-          </button>
-          <span className="text-xs font-semibold">返回列表</span>
+          {isCodeMode && !forbidden ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setMobileDrawerOpen(true)}
+                aria-label="打开 Code 导航"
+                className="w-8 h-8 rounded-full border flex items-center justify-center shrink-0 cursor-pointer"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <Menu size={14} />
+              </button>
+              <div className="min-w-0 flex-1 flex items-center gap-1 text-[11px]">
+                <span style={{ color: 'var(--muted)' }}>Code</span>
+                <span style={{ color: 'var(--muted)' }}>/</span>
+                <span
+                  className="truncate max-w-[76px]"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  {codeMobileHeader?.projectName ?? '工作区'}
+                </span>
+                <span style={{ color: 'var(--muted)' }}>/</span>
+                <b className="truncate">
+                  {codeMobileHeader?.title ?? '新会话'}
+                </b>
+              </div>
+              {codeMobileHeader?.locked && (
+                <span
+                  role="img"
+                  aria-label="工作区已锁定"
+                  className="shrink-0"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <Lock size={12} />
+                </span>
+              )}
+              <span
+                role="status"
+                aria-label="手机端主力电脑状态"
+                className="shrink-0 inline-flex items-center gap-1 text-[10px] font-semibold"
+                style={{
+                  color: codeMobileHeader?.online
+                    ? 'var(--green)'
+                    : 'var(--muted)',
+                }}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{
+                    backgroundColor: codeMobileHeader?.online
+                      ? 'var(--green)'
+                      : 'var(--red)',
+                  }}
+                />
+                {codeMobileHeader?.online ? '在线' : '离线'}
+              </span>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={handleGoHome}
+                aria-label="返回会话列表"
+                className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <ArrowLeft size={14} />
+              </button>
+              <span className="text-xs font-semibold">返回列表</span>
+            </>
+          )}
         </div>
+        )}
 
         {forbidden ? (
           <ForbiddenPage onGoHome={handleGoHome} />

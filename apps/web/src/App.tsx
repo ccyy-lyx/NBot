@@ -1466,6 +1466,19 @@ export function AppContent({ initialPath }: AppRouterProps) {
     () => conversations.find((c) => c.id === activeConvId) ?? null,
     [conversations, activeConvId]
   );
+
+  /** S7：手机端 Code 顶部紧凑面包屑（项目 / 会话标题 / 锁定 / 主机状态） */
+  const codeMobileSession = activeCodeSessionId
+    ? codeSessions.find((session) => session.id === activeCodeSessionId) ?? null
+    : null;
+  const codeMobileProjectName =
+    codeMobileSession?.projectName ??
+    codeStatus?.projects?.find((project) => project.id === codeDraftProjectId)
+      ?.name ??
+    codeStatus?.projects?.[0]?.name ??
+    '工作区';
+  const codeMobileTitle =
+    codeMobileSession && !codeDraftOpen ? codeMobileSession.title : '新会话';
   const activeConvKind = activeConversation?.kind ?? null;
   const activeBareModelName =
     activeConversation &&
@@ -1721,6 +1734,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
           ) : undefined
         }
         onNewCodeSession={() => handleNewCodeSession()}
+        codeDraftOpen={codeDraftOpen}
+        codeMobileHeader={
+          isOwner
+            ? {
+                projectName: codeMobileProjectName,
+                title: codeMobileTitle,
+                locked: Boolean(codeMobileSession && !codeDraftOpen),
+                online: Boolean(codeStatus?.online),
+              }
+            : undefined
+        }
         onSelectItem={(id) => {
           if (id.startsWith('code:') && isOwner) {
             setCodeDraftOpen(false);

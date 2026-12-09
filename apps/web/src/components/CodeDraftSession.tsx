@@ -7,6 +7,7 @@
  */
 import {
   ArrowUp,
+  Check,
   Folder,
   FolderPlus,
   Lock,
@@ -25,6 +26,8 @@ import {
   type WorkflowSkillId,
   type WorkflowSkillMeta,
 } from '@nbot/shared';
+import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import { MobileSheet } from './MobileSheet';
 import { WorkflowSkillDropdown } from './WorkflowSkillDropdown';
 
 export interface CodeDraftCreateParams {
@@ -118,7 +121,9 @@ export function CodeDraftSession({
   const [content, setContent] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [workspaceSheetOpen, setWorkspaceSheetOpen] = useState(false);
   const initialProjectAppliedRef = useRef<string | null>(null);
+  const isCompact = useIsCompactViewport();
 
   const agentStatuses = useMemo(
     () =>
@@ -209,8 +214,9 @@ export function CodeDraftSession({
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
+      {!isCompact && (
       <header
-        className="px-4 py-3 border-b flex items-center justify-between gap-2 flex-wrap"
+        className="flex px-4 py-3 border-b items-center justify-between gap-2 flex-wrap"
         style={{ borderColor: 'var(--border-soft)' }}
       >
         <div className="min-w-0">
@@ -244,9 +250,10 @@ export function CodeDraftSession({
           {status ? (online ? '主力电脑在线' : '主力电脑离线') : '正在读取主机状态'}
         </span>
       </header>
+      )}
 
-      <div className="flex-1 overflow-y-auto px-4 py-6">
-        <div className="w-full max-w-3xl mx-auto flex flex-col gap-5">
+      <div className="flex-1 overflow-y-auto px-3 py-4 min-[900px]:px-4 min-[900px]:py-6">
+        <div className="w-full max-w-3xl mx-auto flex flex-col gap-4 min-[900px]:gap-5">
           <div className="text-center flex flex-col items-center gap-2 py-2">
             <div
               className="w-11 h-11 rounded-2xl flex items-center justify-center"
@@ -300,7 +307,7 @@ export function CodeDraftSession({
             </div>
           ) : (
             <>
-              <div className="flex flex-wrap items-center justify-center gap-1.5">
+              <div className="flex flex-nowrap overflow-x-auto min-[900px]:flex-wrap items-center min-[900px]:justify-center gap-1.5 pb-1 min-[900px]:pb-0">
                 {projects.map((project) => {
                   const selected = project.id === projectId;
                   return (
@@ -416,7 +423,7 @@ export function CodeDraftSession({
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold max-w-[180px]"
+                    className="hidden min-[900px]:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold max-w-[180px]"
                     style={{
                       backgroundColor: 'var(--subtle-bg)',
                       borderColor: 'var(--border)',
@@ -428,6 +435,23 @@ export function CodeDraftSession({
                       {currentProject?.name ?? '选择工作区'}
                     </span>
                   </span>
+                  <button
+                    type="button"
+                    aria-label="选择工作区"
+                    aria-haspopup="dialog"
+                    onClick={() => setWorkspaceSheetOpen(true)}
+                    className="min-[900px]:hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold max-w-[132px] cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--subtle-bg)',
+                      borderColor: 'var(--border)',
+                    }}
+                    title={currentProject?.absPath}
+                  >
+                    <Folder size={11} className="shrink-0" />
+                    <span className="truncate">
+                      {currentProject?.name ?? '工作区'}
+                    </span>
+                  </button>
 
                   <WorkflowSkillDropdown
                     value={workflowSkill}
@@ -602,6 +626,67 @@ export function CodeDraftSession({
           )}
         </div>
       </div>
+
+      {isCompact && (
+        <MobileSheet
+          open={workspaceSheetOpen}
+          title="选择工作区"
+          onClose={() => setWorkspaceSheetOpen(false)}
+        >
+          <div className="flex flex-col gap-1.5">
+            {projects.map((item) => {
+              const selected = item.id === projectId;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => {
+                    setProjectId(item.id);
+                    setWorkspaceSheetOpen(false);
+                  }}
+                  className="w-full text-left px-3 py-2.5 rounded-2xl border flex items-center gap-2 cursor-pointer"
+                  style={{
+                    backgroundColor: selected
+                      ? 'var(--active-row)'
+                      : 'var(--card-bg)',
+                    borderColor: selected ? 'var(--ink-btn)' : 'var(--border)',
+                  }}
+                >
+                  <Folder size={14} className="shrink-0" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-semibold truncate">
+                      {item.name}
+                    </span>
+                    <span
+                      className="block text-[10px] truncate"
+                      style={{ color: 'var(--muted)' }}
+                    >
+                      {item.absPath}
+                    </span>
+                  </span>
+                  {selected && <Check size={13} className="shrink-0" />}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => {
+                setWorkspaceSheetOpen(false);
+                onAddWorkspace();
+              }}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-2xl border border-dashed text-xs font-semibold cursor-pointer"
+              style={{
+                borderColor: 'var(--border)',
+                color: 'var(--text-2)',
+              }}
+            >
+              <FolderPlus size={13} />
+              <span>添加工作区</span>
+            </button>
+          </div>
+        </MobileSheet>
+      )}
     </div>
   );
 }

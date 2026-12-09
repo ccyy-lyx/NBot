@@ -10,6 +10,8 @@ import {
   type WorkflowSkillId,
   type WorkflowSkillMeta,
 } from '@nbot/shared';
+import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import { MobileSheet } from './MobileSheet';
 
 export interface WorkflowSkillDropdownProps {
   value: WorkflowSkillId;
@@ -25,10 +27,44 @@ export function WorkflowSkillDropdown({
   onChange,
 }: WorkflowSkillDropdownProps) {
   const [open, setOpen] = useState(false);
+  const isCompact = useIsCompactViewport();
   const effectiveOptions =
     options.length === 10 ? options : BUILTIN_WORKFLOW_SKILLS;
   const current =
     effectiveOptions.find((item) => item.id === value) ?? effectiveOptions[0];
+
+  const optionList = (
+    <>
+      {effectiveOptions.map((item) => {
+        const selected = item.id === value;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            role="option"
+            aria-selected={selected}
+            onClick={() => {
+              onChange(item.id);
+              setOpen(false);
+            }}
+            className="w-full text-left px-3 py-2 rounded-2xl cursor-pointer flex flex-col gap-0.5 border"
+            style={{
+              backgroundColor: selected ? 'var(--active-row)' : 'transparent',
+              borderColor: selected ? 'var(--ink-btn)' : 'transparent',
+            }}
+          >
+            <span className="text-xs font-semibold">{item.shortName}</span>
+            <span
+              className="text-[11px] leading-snug"
+              style={{ color: 'var(--muted)' }}
+            >
+              {item.description}
+            </span>
+          </button>
+        );
+      })}
+    </>
+  );
 
   return (
     <div className="relative">
@@ -55,50 +91,36 @@ export function WorkflowSkillDropdown({
         />
       </button>
 
-      {/* 展开态：完整列齐 10 项与各自通俗简短描述 */}
-      {open && (
-        <div
-          role="listbox"
-          aria-label="内置编程工作流 10 项列表"
-          className="absolute left-0 bottom-full mb-2 w-80 max-w-[90vw] max-h-80 overflow-y-auto rounded-3xl border p-2 z-50 flex flex-col gap-1"
-          style={{
-            backgroundColor: 'var(--card-bg)',
-            borderColor: 'var(--border)',
-            boxShadow: 'var(--shadow-pill)',
-          }}
-        >
-          {effectiveOptions.map((item) => {
-            const selected = item.id === value;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                onClick={() => {
-                  onChange(item.id);
-                  setOpen(false);
-                }}
-                className="w-full text-left px-3 py-2 rounded-2xl cursor-pointer flex flex-col gap-0.5 border"
-                style={{
-                  backgroundColor: selected
-                    ? 'var(--active-row)'
-                    : 'transparent',
-                  borderColor: selected ? 'var(--ink-btn)' : 'transparent',
-                }}
-              >
-                <span className="text-xs font-semibold">{item.shortName}</span>
-                <span
-                  className="text-[11px] leading-snug"
-                  style={{ color: 'var(--muted)' }}
-                >
-                  {item.description}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {/* 展开态：桌面浮层 / 手机底部弹层，均完整列齐 10 项与描述 */}
+      {open &&
+        (isCompact ? (
+          <MobileSheet
+            open
+            title="内置工作流技能（10 项）"
+            onClose={() => setOpen(false)}
+          >
+            <div
+              role="listbox"
+              aria-label="内置编程工作流 10 项列表"
+              className="flex flex-col gap-1"
+            >
+              {optionList}
+            </div>
+          </MobileSheet>
+        ) : (
+          <div
+            role="listbox"
+            aria-label="内置编程工作流 10 项列表"
+            className="absolute left-0 bottom-full mb-2 w-80 max-w-[90vw] max-h-80 overflow-y-auto rounded-3xl border p-2 z-50 flex flex-col gap-1"
+            style={{
+              backgroundColor: 'var(--card-bg)',
+              borderColor: 'var(--border)',
+              boxShadow: 'var(--shadow-pill)',
+            }}
+          >
+            {optionList}
+          </div>
+        ))}
     </div>
   );
 }

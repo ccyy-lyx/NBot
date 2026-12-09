@@ -15,6 +15,7 @@ import {
   Settings2,
   Shield,
   Terminal,
+  X,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -26,6 +27,7 @@ import {
   type CodeSessionDto,
   type CodeWorkspaceStatusDto,
 } from '@nbot/shared';
+import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { ApiClientError } from '../lib/api';
 import {
   CODE_PERMISSION_META,
@@ -84,6 +86,7 @@ export function AgentModelControl({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const isCompact = useIsCompactViewport();
 
   const projectRules = useMemo(
     () => rules.filter((rule) => rule.projectId === session.projectId),
@@ -185,7 +188,7 @@ export function AgentModelControl({
   };
 
   return (
-    <div ref={rootRef} className="relative flex items-center gap-1.5">
+    <div ref={rootRef} className="relative flex flex-wrap items-center gap-1.5">
       <button
         type="button"
         aria-label="权限模式与规则"
@@ -211,7 +214,7 @@ export function AgentModelControl({
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
         title="选择 Agent、模型、思考强度与权限"
-        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer max-w-[280px]"
+        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer max-w-[210px] min-[900px]:max-w-[280px]"
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--border)',
@@ -231,7 +234,7 @@ export function AgentModelControl({
           {CODE_AGENT_DISPLAY_NAMES[session.agentId] ?? session.agentId} ·{' '}
           {modelLabel}
         </span>
-        <span style={{ color: 'var(--muted)' }}>
+        <span className="hidden min-[900px]:inline" style={{ color: 'var(--muted)' }}>
           {formatReasoningEffort(session.reasoningEffort)}
         </span>
         <ChevronUp
@@ -240,38 +243,68 @@ export function AgentModelControl({
         />
       </button>
 
+      {open && isCompact && (
+        <div
+          className="fixed inset-0 z-[59]"
+          style={{ backgroundColor: 'rgba(0, 0, 0, 0.36)' }}
+          onMouseDown={() => setOpen(false)}
+        />
+      )}
+
       {open && (
         <div
           role="dialog"
           aria-label="Agent、模型与权限设置"
-          className="absolute right-0 bottom-full mb-2 w-[min(760px,94vw)] max-h-[72vh] overflow-y-auto rounded-3xl border p-3 z-50 flex flex-col gap-3 text-xs"
+          data-testid={isCompact ? 'mobile-sheet' : undefined}
+          className={`${
+            isCompact
+              ? 'fixed left-1/2 -translate-x-1/2 bottom-0 w-[372px] max-w-[100vw] max-h-[620px] z-[60] rounded-t-3xl border-b-0'
+              : 'absolute right-0 bottom-full mb-2 w-[min(760px,94vw)] max-h-[72vh] z-50 rounded-3xl'
+          } overflow-y-auto border p-3 flex flex-col gap-3 text-xs`}
           style={{
             backgroundColor: 'var(--card-bg)',
             borderColor: 'var(--border)',
             boxShadow: '0 18px 48px rgba(0, 0, 0, 0.18)',
+            maxHeight: isCompact
+              ? 'min(620px, calc(100vh - 16px))'
+              : undefined,
           }}
         >
-          <div className="flex items-start justify-between gap-3">
-            <div>
+          <div className="flex items-start justify-between gap-2 flex-wrap">
+            <div className="min-w-0">
               <b className="text-sm">Agent、模型与权限</b>
               <div className="text-[10.5px] mt-0.5" style={{ color: 'var(--muted)' }}>
                 模型和思考强度来自所选 Agent 本机能力；取不到时不伪造，按默认执行。
               </div>
             </div>
-            {agentLocked && (
-              <span
-                className="shrink-0 px-2 py-1 rounded-full text-[10px] font-semibold"
+            <div className="flex items-center gap-1.5 shrink-0">
+              {agentLocked && (
+                <span
+                  className="px-2 py-1 rounded-full text-[10px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--warn-bg)',
+                    color: 'var(--warn-text)',
+                  }}
+                >
+                  任务执行中 / 待审批，切换 Agent 已暂锁
+                </span>
+              )}
+              <button
+                type="button"
+                aria-label="关闭 Agent 设置"
+                onClick={() => setOpen(false)}
+                className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer"
                 style={{
-                  backgroundColor: 'var(--warn-bg)',
-                  color: 'var(--warn-text)',
+                  backgroundColor: 'var(--subtle-bg)',
+                  color: 'var(--text-2)',
                 }}
               >
-                任务执行中 / 待审批，切换 Agent 已暂锁
-              </span>
-            )}
+                <X size={13} />
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-[160px_minmax(0,1fr)_210px] gap-2 min-h-0">
+          <div className="grid grid-cols-1 min-[900px]:grid-cols-[160px_minmax(0,1fr)_210px] gap-2 min-h-0">
             {/* Agent 列：7 助手就绪状态 */}
             <div className="flex flex-col gap-1 min-w-0">
               <div className="text-[10.5px] font-semibold px-1" style={{ color: 'var(--muted)' }}>

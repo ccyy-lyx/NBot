@@ -30,6 +30,7 @@ import {
   type WorkflowSkillId,
   type WorkflowSkillMeta,
 } from '@nbot/shared';
+import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import type { NBotApiClient } from '../lib/api';
 import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
@@ -107,6 +108,7 @@ export function CodeThread({
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const isCompact = useIsCompactViewport();
   const workerOnline = Boolean(status?.online);
   const isRunning =
     activeSession?.status === 'running' ||
@@ -128,9 +130,10 @@ export function CodeThread({
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      {/* 顶部栏：项目/会话标题 + 7 助手在线浮层 + 按需接入工作流入口 */}
+      {/* 顶部栏：桌面显示项目/会话标题 + 7 助手浮层；手机改用 AppShell 紧凑面包屑 */}
+      {!isCompact && (
       <header
-        className="px-4 py-3 border-b flex items-center justify-between gap-2 flex-wrap"
+        className="flex px-4 py-3 border-b items-center justify-between gap-2 flex-wrap"
         style={{ borderColor: 'var(--border-soft)' }}
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -198,11 +201,12 @@ export function CodeThread({
           />
         </div>
       </header>
+      )}
 
       {/* 多会话快速切换栏 */}
       {sessions.length > 0 && (
         <div
-          className="px-4 py-2 border-b flex items-center gap-1.5 overflow-x-auto"
+          className="px-3 min-[900px]:px-4 py-2 border-b flex items-center gap-1.5 overflow-x-auto"
           style={{ borderColor: 'var(--border-soft)' }}
         >
           {sessions.map((s) => {
@@ -232,7 +236,7 @@ export function CodeThread({
       {concurrentCount >= 2 && (
         <div
           role="status"
-          className="mx-4 mt-3 px-3.5 py-2 rounded-2xl border text-xs flex items-center gap-2"
+          className="mx-3 min-[900px]:mx-4 mt-3 px-3.5 py-2 rounded-2xl border text-xs flex items-center gap-2"
           style={{
             backgroundColor: 'var(--warn-bg)',
             color: 'var(--warn-text)',
@@ -248,7 +252,7 @@ export function CodeThread({
       )}
 
       {/* 消息、实时思考步骤与逐行 Diff 审批卡片流 */}
-      <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col gap-3.5">
+      <div className="flex-1 overflow-y-auto px-3 min-[900px]:px-5 py-4 flex flex-col gap-3.5">
         {outsideApprovals.length > 0 && (
           <div className="flex flex-col gap-2.5">
             {outsideApprovals.map((apv) => (

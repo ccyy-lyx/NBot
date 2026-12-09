@@ -66,6 +66,8 @@ export interface SidebarProps {
   codeSidebar?: ReactNode;
   /** Code 模式：新建 Code 会话（草稿页） */
   onNewCodeSession?: () => void;
+  /** 手机抽屉：点击会话/新建等导航动作后收起 */
+  onCloseMobileNav?: () => void;
   onLogout: () => void;
   workerOnline?: boolean;
   /** 会话右键菜单动作；未传的动作会自动隐藏对应菜单项 */
@@ -121,6 +123,7 @@ export function Sidebar({
   onNewGroup,
   codeSidebar,
   onNewCodeSession,
+  onCloseMobileNav,
   onLogout,
   workerOnline = false,
   onCopyConversationId,
@@ -529,17 +532,26 @@ export function Sidebar({
       {/* 会话列表：Code 模式为工作区 + 会话；聊天模式按底部胶囊分类过滤 */}
       <div className="flex-1 overflow-y-auto flex flex-col gap-3 pr-0.5">
         {isCodeMode ? (
-          codeSidebar ?? (
-            <div
-              className="px-3 py-4 rounded-2xl text-xs leading-relaxed"
-              style={{
-                backgroundColor: 'var(--card-bg)',
-                color: 'var(--muted)',
-              }}
-            >
-              还没有工作区。添加一个本地项目目录后即可新建 Code 会话。
-            </div>
-          )
+          <div
+            onClickCapture={(event) => {
+              const target = event.target as HTMLElement;
+              if (target.closest('[data-nav-action]')) {
+                onCloseMobileNav?.();
+              }
+            }}
+          >
+            {codeSidebar ?? (
+              <div
+                className="px-3 py-4 rounded-2xl text-xs leading-relaxed"
+                style={{
+                  backgroundColor: 'var(--card-bg)',
+                  color: 'var(--muted)',
+                }}
+              >
+                还没有工作区。添加一个本地项目目录后即可新建 Code 会话。
+              </div>
+            )}
+          </div>
         ) : (
           <>
         {isOwner && pendingItems.length > 0 && (
