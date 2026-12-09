@@ -1,7 +1,7 @@
 /**
  * Code 远程工作台核心路由（apps/server，全部严格限制仅主人访问）
  * 职责：
- * 1) 暴露主力电脑在线态、6 大外部代码助手状态与授权项目目录管理；
+ * 1) 暴露主力电脑在线态、7 大外部代码助手状态与授权项目目录管理；
  * 2) 落实离线硬拦截（409 WORKER_OFFLINE，绝不悄悄排队）但离线允许完整浏览历史消息与改动；
  * 3) 支持同目录多会话并行并实时返回 concurrentWarningCount 覆盖提醒计数，支持会话中途随时切换内置工作流技能。
  */
@@ -122,7 +122,7 @@ export function registerCodeRoutes(
   workerHub: WorkerHub,
   options: CodeRoutesOptions = {}
 ): void {
-  // 1. 查询主力电脑在线状态、6 助手状态与授权项目目录（仅主人）
+  // 1. 查询主力电脑在线状态、7 助手状态与授权项目目录（仅主人）
   app.get(
     '/api/v1/code/status',
     { preHandler: [guards.requireOwner] },

@@ -131,7 +131,7 @@ export function AppShell({
             <BotAvatar color="slate" size={44} label="Code 工作台" />
             <h2 className="text-base font-bold">Code 远程工作台</h2>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--muted)' }}>
-              主力电脑连接后即可在此选择已授权本地项目目录与 6 大外部代码助手开展远程开发。
+              主力电脑连接后即可在此选择已授权本地项目目录与 7 大外部代码助手开展远程开发。
             </p>
           </div>
         </div>

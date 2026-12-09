@@ -1,6 +1,6 @@
 /**
  * 主力电脑反向长连客户端（packages/worker）
- * 职责：主动向外连接云端 Hub（/ws/worker，零公网端口暴露）、15s 定时心跳上报 6 助手实时探测状态、
+ * 职责：主动向外连接云端 Hub（/ws/worker，零公网端口暴露）、15s 定时心跳上报 7 助手实时探测状态、
  * 守住目录白名单（PathGuard）、并发运行同目录多会话、内存中零污染包装 coding_flow 指令、
  * 处理工作流校验刷新与安全接入，并在断线或停机时秒级中止全部在途任务与挂起审批。
  */
@@ -36,7 +36,7 @@ export interface WorkerClientOptions {
   codingFlowSourcePath?: string;
   heartbeatIntervalMs?: number;
   reconnectBaseDelayMs?: number;
-  /** 可选自定义 6 助手适配器覆写（供自动化集成测试注入 Mock ACP） */
+  /** 可选自定义 7 助手适配器覆写（供自动化集成测试注入 Mock ACP） */
   adapterOverrides?: Partial<Record<CodeAgentId, CodingAgentAdapter>>;
   /** 可选敏感操作审批网关处理器（S10 接入 ApprovalGate） */
   requestApproval?: SensitiveOpHandler;

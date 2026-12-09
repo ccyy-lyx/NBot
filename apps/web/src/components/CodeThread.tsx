@@ -1,7 +1,7 @@
 /**
  * Code 远程工作台主会话视图（apps/web，仅主人挂载）
  * 职责：
- * 1) 顶部展示主力电脑在线/离线态、6 大外部代码助手浮层、当前授权项目与按需接入工作流入口；
+ * 1) 顶部展示主力电脑在线/离线态、7 大外部代码助手浮层、当前授权项目与按需接入工作流入口；
  * 2) 当同目录存在 >=2 活跃会话时醒目提示并发覆盖风险（通过审批把控写入顺序）；
  * 3) 嵌入逐行彩色 Diff 永久审批卡片、消息工作流技能标签、10 项带描述下拉；
  * 4) 主力电脑离线时明确禁用发送与语音并提示「主力电脑离线，请先开机连接」，但允许完整查阅历史记录与 Diff。
@@ -106,7 +106,7 @@ export function CodeThread({
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
-      {/* 顶部栏：项目/会话标题 + 6 助手在线浮层 + 按需接入工作流入口 */}
+      {/* 顶部栏：项目/会话标题 + 7 助手在线浮层 + 按需接入工作流入口 */}
       <header
         className="px-4 py-3 border-b flex items-center justify-between gap-2 flex-wrap"
         style={{ borderColor: 'var(--border-soft)' }}
@@ -128,7 +128,7 @@ export function CodeThread({
             >
               {activeSession
                 ? `${activeSession.projectName ?? ''} · ${CODE_AGENT_DISPLAY_NAMES[activeSession.agentId] ?? activeSession.agentId} · 默认零污染目标仓库`
-                : '选择或新建已授权本地项目会话，6 大外部助手免内网穿透协作'}
+                : '选择或新建已授权本地项目会话，7 大外部助手免内网穿透协作'}
             </div>
           </div>
         </div>

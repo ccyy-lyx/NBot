@@ -45,6 +45,7 @@ const sampleStatus: CodeWorkspaceStatusDto = {
     workbuddy: { id: 'workbuddy', name: 'WorkBuddy', ready: false, reason: '未安装', transport: 'acp' },
     agy: { id: 'agy', name: 'agy', ready: true, version: '1.0', transport: 'acp' },
     dsh: { id: 'dsh', name: 'dsh', ready: true, version: '1.0', transport: 'acp' },
+    opencode: { id: 'opencode', name: 'OpenCode', ready: true, version: '2.4.5', transport: 'acp' },
   },
   projects: [
     {
@@ -107,7 +108,7 @@ const historyMsg: CodeMessageDto = {
   createdAt: new Date().toISOString(),
 };
 
-describe('S11 Code 远程工作台：6 助手浮层、10 项带描述工作流下拉、审批卡片与离线禁用验证', () => {
+describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流下拉、审批卡片与离线禁用验证', () => {
   // 场景：完整闭环黄金成功样例 2、4 与失败样例 Code 界面部分
   it('展示同目录并发提示、展开 10 项带描述工作流下拉并切 wf-review 发送、审批批准更新状态、主机离线禁用发送但历史可读', async () => {
     const user = userEvent.setup();
@@ -240,9 +241,9 @@ describe('S11 Code 远程工作台：6 助手浮层、10 项带描述工作流�
       expect(screen.getByText('永久等待人工审批')).toBeInTheDocument();
       expect(screen.getAllByText(demoSession1.title).length).toBeGreaterThan(0);
 
-      // 2. 展开主力电脑状态浮层，核对全部 6 大外部代码助手及不可用原因展示齐备
+      // 2. 展开主力电脑状态浮层，核对全部 7 大外部代码助手及不可用原因展示齐备
       await user.click(
-        screen.getByRole('button', { name: '主力电脑与 6 大外部助手状态' })
+        screen.getByRole('button', { name: '主力电脑与 7 大外部助手状态' })
       );
       for (const agentName of ['Codex', 'Claude Code', 'Cursor', 'WorkBuddy', 'agy', 'dsh']) {
         expect(screen.getAllByText(agentName).length).toBeGreaterThan(0);
@@ -251,7 +252,7 @@ describe('S11 Code 远程工作台：6 助手浮层、10 项带描述工作流�
       expect(screen.getByText('未安装')).toBeInTheDocument();
       // 关浮层
       await user.click(
-        screen.getByRole('button', { name: '主力电脑与 6 大外部助手状态' })
+        screen.getByRole('button', { name: '主力电脑与 7 大外部助手状态' })
       );
 
       // 3. 展开内置工作流下拉列表：包含全部 10 项及其通俗简短描述，中途切 wf-review 发送

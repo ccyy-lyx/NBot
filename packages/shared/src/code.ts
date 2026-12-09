@@ -1,5 +1,5 @@
 /**
- * M5 Code 远程工作台、6 大外部代码助手、内置工作流与永久审批共享契约（packages/shared）
+ * M5 Code 远程工作台、7 大外部代码助手、内置工作流与分级审批共享契约（packages/shared）
  * 职责：统一云端 Hub、本地 Worker 与三端前端的 Code 接口、WS 协议及审批状态类型（全部仅主人可见）。
  */
 import { z } from 'zod';
@@ -10,7 +10,7 @@ import {
   type WorkflowSkillMeta,
 } from './codingFlowCatalog.js';
 
-/** 首版完整接入的 6 大外部代码助手枚举 */
+/** 首版完整接入的 7 大外部代码助手枚举 */
 export const CODE_AGENT_IDS = [
   'codex',
   'claude',
@@ -18,6 +18,7 @@ export const CODE_AGENT_IDS = [
   'workbuddy',
   'agy',
   'dsh',
+  'opencode',
 ] as const;
 
 export const CodeAgentIdSchema = z.enum(CODE_AGENT_IDS);
@@ -30,6 +31,7 @@ export const CODE_AGENT_DISPLAY_NAMES: Record<CodeAgentId, string> = {
   workbuddy: 'WorkBuddy',
   agy: 'agy',
   dsh: 'dsh',
+  opencode: 'OpenCode',
 };
 
 /** 单个外部代码助手在本机的探测状态 */
@@ -52,7 +54,7 @@ export interface AuthorizedProjectDto {
   createdAt: string;
 }
 
-/** 主力开发电脑在线状态与 6 助手快照 */
+/** 主力开发电脑在线状态与 7 助手快照 */
 export interface CodeWorkspaceStatusDto {
   online: boolean;
   nodeId: string | null;

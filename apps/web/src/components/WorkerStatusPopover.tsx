@@ -1,6 +1,6 @@
 /**
- * 主力电脑在线态与 6 大外部代码助手状态悬浮浮层（apps/web，仅主人挂载）
- * 职责：顶部展示主力电脑在线/离线状态与上次在线时间；点击展开展示全部 6 大外部助手（Codex/Claude Code/Cursor/WorkBuddy/agy/dsh）
+ * 主力电脑在线态与 7 大外部代码助手状态悬浮浮层（apps/web，仅主人挂载）
+ * 职责：顶部展示主力电脑在线/离线状态与上次在线时间；点击展开展示全部 7 大外部助手（Codex/Claude Code/Cursor/WorkBuddy/agy/dsh/OpenCode）
  * 在本机的就绪/不可用状态，并支持一键基于已授权项目 + 就绪助手创建新 Code 会话。
  */
 import { ChevronDown, FolderPlus, Laptop, Plus, RefreshCw } from 'lucide-react';
@@ -127,7 +127,7 @@ export function WorkerStatusPopover({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label="主力电脑与 6 大外部助手状态"
+        aria-label="主力电脑与 7 大外部助手状态"
         className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold cursor-pointer"
         style={{
           backgroundColor: 'var(--card-bg)',
@@ -217,9 +217,9 @@ export function WorkerStatusPopover({
             </div>
           )}
 
-          {/* 完整列齐 6 大外部代码助手就绪 / 不可用状态 */}
+          {/* 完整列齐 7 大外部代码助手就绪 / 不可用状态 */}
           <div className="flex flex-col gap-1">
-            <span className="font-semibold">6 大外部代码助手本机状态</span>
+            <span className="font-semibold">7 大外部代码助手本机状态</span>
             <div className="grid grid-cols-2 gap-1.5">
               {CODE_AGENT_IDS.map((id) => {
                 const st = status?.agents?.[id];

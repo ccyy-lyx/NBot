@@ -1,0 +1,2287 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NBot Code 模式改版原型</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: #EFEFF2;
+    color: #111114;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  :root {
+    --canvas: #FFFFFF;
+    --sidebar: #F7F7F8;
+    --card: #FFFFFF;
+    --subtle: #F3F3F5;
+    --hover: #EFEFF2;
+    --active: #EAEAED;
+    --border: #E8E8EC;
+    --border-soft: rgba(0,0,0,0.06);
+    --text: #111114;
+    --text-2: #52525B;
+    --muted: #8E8E93;
+    --ink: #141417;
+    --ink-text: #FFFFFF;
+    --green: #16A34A;
+    --green-soft: #ECFDF3;
+    --orange: #EA7A1F;
+    --orange-soft: #FFF4E8;
+    --blue: #2563EB;
+    --blue-soft: #EFF6FF;
+    --red: #DC2626;
+    --red-soft: #FEF2F2;
+    --red-border: #FECACA;
+    --warn-bg: #FFFBEB;
+    --warn-text: #92400E;
+    --warn-border: #F59E0B;
+    --shadow-pill: 0 2px 10px rgba(0,0,0,0.06);
+    --shadow-pop: 0 18px 50px rgba(0,0,0,0.16);
+    --shadow-app: 0 18px 60px rgba(0,0,0,0.12);
+  }
+
+  /* ========== 原型演示控制条（非正式界面元素） ========== */
+  .proto-bar {
+    position: sticky; top: 0; z-index: 200;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    padding: 8px 16px;
+    background: #141417; color: #E4E4E7;
+    font-size: 11.5px; border-bottom: 1px solid #27272A;
+  }
+  .proto-title { display: flex; align-items: center; gap: 7px; font-weight: 700; white-space: nowrap; }
+  .proto-badge { padding: 2px 7px; border-radius: 999px; background: #F59E0B; color: #18181B; font-size: 10px; font-weight: 800; }
+  .proto-group { display: inline-flex; gap: 2px; background: #222227; padding: 2px; border-radius: 8px; }
+  .proto-btn {
+    border: none; background: transparent; color: #A1A1AA;
+    font-size: 11px; padding: 4px 9px; border-radius: 6px; cursor: pointer; font-weight: 600;
+    white-space: nowrap;
+  }
+  .proto-btn:hover { color: #FFF; }
+  .proto-btn.active { background: #FFFFFF; color: #111114; }
+  .proto-btn.active-warn { background: #F59E0B; color: #18181B; }
+  .proto-btn.active-red { background: #EF4444; color: #FFFFFF; }
+  .proto-spacer { flex: 1; }
+  .proto-note { color: #8E8E93; font-size: 10.5px; }
+  .proto-notes-btn {
+    border: 1px solid #3F3F46; background: #27272A; color: #E4E4E7;
+    border-radius: 999px; padding: 4px 10px; font-size: 10.5px; font-weight: 600; cursor: pointer;
+  }
+  .proto-notes-btn:hover { background: #3F3F46; }
+
+  /* ========== 外框 ========== */
+  .stage { max-width: 1320px; margin: 18px auto 30px; padding: 0 16px; }
+  .app-frame {
+    display: grid; grid-template-columns: 276px minmax(0,1fr);
+    height: 820px;
+    background: var(--canvas);
+    border: 1px solid var(--border);
+    border-radius: 22px;
+    box-shadow: var(--shadow-app);
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* ========== 左侧栏 ========== */
+  .sidebar {
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    min-height: 0; padding: 13px 11px 11px; gap: 10px;
+    position: relative; z-index: 20;
+  }
+  .brand-row { display: flex; align-items: center; justify-content: space-between; padding: 0 3px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 15px; letter-spacing: -0.2px; }
+  .logo {
+    width: 30px; height: 30px; border-radius: 9px; background: var(--ink); color: #fff;
+    display: grid; place-items: center; font-size: 12px; font-weight: 800;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.16);
+  }
+  .brand-actions { display: flex; gap: 3px; }
+  .icon-btn {
+    width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--border);
+    background: var(--card); color: var(--text-2); display: grid; place-items: center;
+    cursor: pointer; padding: 0; font: inherit;
+  }
+  .icon-btn:hover { background: var(--hover); color: var(--text); }
+  .icon-btn .ic { width: 14px; height: 14px; }
+
+  .mode-wrap { position: relative; }
+  .mode-switch {
+    width: 100%; display: flex; align-items: center; gap: 9px;
+    padding: 9px 10px; border-radius: 15px;
+    border: 1px solid var(--border); background: var(--card);
+    box-shadow: var(--shadow-pill); cursor: pointer; text-align: left; font: inherit;
+    color: var(--text);
+  }
+  .mode-switch:hover { background: #FCFCFD; }
+  .mode-glyph {
+    width: 32px; height: 32px; border-radius: 9px; background: var(--ink); color: #fff;
+    display: grid; place-items: center; flex-shrink: 0;
+  }
+  .mode-glyph .ic { width: 16px; height: 16px; }
+  .mode-text { flex: 1; min-width: 0; }
+  .mode-text b { display: block; font-size: 12.5px; line-height: 1.35; }
+  .mode-text small { display: block; font-size: 10px; color: var(--muted); line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mode-switch > .ic { width: 14px; height: 14px; color: var(--muted); flex-shrink: 0; }
+
+  .mode-menu {
+    position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 90;
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    box-shadow: var(--shadow-pop); padding: 5px; display: none;
+  }
+  .mode-menu.open { display: block; }
+  .mode-item {
+    width: 100%; display: flex; align-items: center; gap: 9px; padding: 9px;
+    border-radius: 11px; border: none; background: transparent; cursor: pointer;
+    text-align: left; font: inherit; color: var(--text);
+  }
+  .mode-item:hover { background: var(--hover); }
+  .mode-item .mode-icon {
+    width: 30px; height: 30px; border-radius: 8px; background: var(--subtle);
+    display: grid; place-items: center; flex-shrink: 0; color: var(--text-2);
+  }
+  .mode-item .mode-icon .ic { width: 15px; height: 15px; }
+  .mode-item.selected .mode-icon { background: var(--ink); color: #fff; }
+  .mode-item .mi-text { flex: 1; min-width: 0; }
+  .mode-item .mi-text b { display: block; font-size: 12px; }
+  .mode-item .mi-text small { display: block; font-size: 10px; color: var(--muted); line-height: 1.35; margin-top: 1px; }
+  .mode-item .check { width: 14px; height: 14px; color: var(--text); visibility: hidden; }
+  .mode-item.selected .check { visibility: visible; }
+
+  .new-btn {
+    width: 100%; height: 39px; border-radius: 999px; border: none;
+    background: var(--ink); color: var(--ink-text);
+    font: inherit; font-size: 12.5px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    cursor: pointer; box-shadow: 0 3px 10px rgba(0,0,0,0.14);
+  }
+  .new-btn:hover { background: #26262B; }
+  .new-btn:disabled { background: #D4D4DA; color: #fff; cursor: not-allowed; box-shadow: none; }
+  .new-btn .ic { width: 14px; height: 14px; }
+
+  .side-scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; padding-right: 1px; }
+  .sec-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 7px 3px; font-size: 10.5px; font-weight: 700;
+    color: var(--muted); letter-spacing: 0.04em;
+  }
+  .sec-actions { display: flex; align-items: center; gap: 1px; }
+  .sec-head .icon-btn { width: 25px; height: 25px; border-color: transparent; background: transparent; }
+  .sec-head .icon-btn:hover { background: var(--active); }
+  .sec-head .icon-btn .ic { width: 13px; height: 13px; }
+
+  .ws-row {
+    display: flex; align-items: center; gap: 6px; padding: 7px 7px;
+    border-radius: 10px; cursor: pointer; position: relative; min-height: 33px;
+  }
+  .ws-row:hover { background: var(--hover); }
+  .ws-row.active { background: var(--active); }
+  .ws-row .ws-chev { width: 13px; height: 13px; color: var(--muted); flex-shrink: 0; transition: transform .15s; }
+  .ws-row.collapsed .ws-chev { transform: rotate(-90deg); }
+  .ws-row .ws-folder { width: 15px; height: 15px; color: var(--text-2); flex-shrink: 0; }
+  .ws-row .ws-name {
+    flex: 1; min-width: 0; font-size: 12.5px; font-weight: 650;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ws-row .ws-count { font-size: 9.5px; color: var(--muted); background: var(--card); border: 1px solid var(--border-soft); border-radius: 999px; padding: 0 5px; line-height: 15px; }
+  .ws-row .ws-actions { display: none; align-items: center; gap: 1px; }
+  .ws-row:hover .ws-actions, .ws-row.active .ws-actions { display: flex; }
+  .ws-row:hover .ws-count, .ws-row.active .ws-count { display: none; }
+  .ws-action {
+    width: 22px; height: 22px; border-radius: 6px; border: none; background: transparent;
+    color: var(--text-2); display: grid; place-items: center; cursor: pointer; padding: 0;
+  }
+  .ws-action:hover { background: rgba(0,0,0,0.07); color: var(--text); }
+  .ws-action .ic { width: 13px; height: 13px; }
+
+  .session-row {
+    display: flex; align-items: center; gap: 7px;
+    padding: 7px 8px 7px 27px; border-radius: 9px; cursor: pointer;
+    font-size: 12px; color: var(--text-2); min-height: 32px;
+  }
+  .session-row:hover { background: var(--hover); }
+  .session-row.active { background: var(--active); color: var(--text); font-weight: 650; }
+  .session-row .s-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .session-row .s-time { font-size: 9.5px; color: var(--muted); flex-shrink: 0; }
+  .session-row .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .dot-running { background: var(--blue); box-shadow: 0 0 0 3px var(--blue-soft); }
+  .dot-waiting { background: var(--orange); box-shadow: 0 0 0 3px var(--orange-soft); }
+  .dot-error { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+
+  .add-ws-row {
+    display: flex; align-items: center; gap: 7px; padding: 9px 8px;
+    margin-top: 3px; border: 1px dashed #D7D7DE; border-radius: 11px;
+    color: var(--muted); font-size: 11.5px; cursor: pointer; background: transparent; font: inherit;
+    width: 100%; text-align: left;
+  }
+  .add-ws-row:hover { background: var(--card); color: var(--text); border-color: #C6C6CF; }
+  .add-ws-row .ic { width: 14px; height: 14px; }
+
+  .side-empty {
+    margin: 8px 4px; padding: 16px 12px; border: 1px dashed #D7D7DE; border-radius: 14px;
+    text-align: center; color: var(--muted); font-size: 11px; line-height: 1.6; background: rgba(255,255,255,.45);
+  }
+  .side-empty b { display: block; color: var(--text-2); font-size: 12px; margin-bottom: 3px; }
+
+  /* chat sidebar */
+  .chat-bot-row { display: flex; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 10px; cursor: pointer; }
+  .chat-bot-row:hover { background: var(--hover); }
+  .chat-bot-row.active { background: var(--active); }
+  .bot-avatar {
+    width: 28px; height: 28px; border-radius: 9px; display: grid; place-items: center;
+    font-size: 10px; font-weight: 800; color: #fff; flex-shrink: 0;
+  }
+  .bot-meta { flex: 1; min-width: 0; }
+  .bot-meta b { display: block; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bot-meta small { display: block; font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chat-conv-row { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 9px; cursor: pointer; font-size: 12px; color: var(--text-2); }
+  .chat-conv-row:hover { background: var(--hover); }
+  .chat-conv-row .s-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chat-conv-row .s-time { font-size: 9.5px; color: var(--muted); }
+  .chat-filter { display: flex; gap: 3px; padding: 3px; background: var(--subtle); border-radius: 999px; margin: 2px 4px 6px; }
+  .chat-filter button {
+    flex: 1; border: none; background: transparent; border-radius: 999px;
+    padding: 4px 0; font: inherit; font-size: 10px; font-weight: 650; color: var(--muted); cursor: pointer;
+  }
+  .chat-filter button.active { background: var(--card); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+
+  .side-footer { border-top: 1px solid var(--border-soft); padding-top: 9px; display: flex; flex-direction: column; gap: 7px; flex-shrink: 0; }
+  .host-chip {
+    display: flex; align-items: center; gap: 6px; padding: 3px 5px;
+    font-size: 10.5px; color: var(--text-2); border: none; background: transparent;
+    font: inherit; cursor: pointer; width: 100%; text-align: left;
+  }
+  .host-chip .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
+  .host-chip.offline .dot { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+  .host-chip .sub { margin-left: auto; color: var(--muted); font-size: 9.5px; }
+  .user-row { display: flex; align-items: center; gap: 8px; padding: 3px 4px; border-radius: 10px; cursor: pointer; }
+  .user-row:hover { background: var(--hover); }
+  .user-avatar { width: 29px; height: 29px; border-radius: 50%; background: #E4E4E7; display: grid; place-items: center; font-size: 11.5px; font-weight: 700; flex-shrink: 0; }
+  .user-meta { flex: 1; min-width: 0; }
+  .user-meta b { display: block; font-size: 11.5px; }
+  .user-meta small { display: block; font-size: 9.5px; color: var(--muted); }
+
+  /* ========== 主区域 ========== */
+  .main-area { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--canvas); position: relative; }
+  .main-topbar {
+    height: 57px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 0 18px; border-bottom: 1px solid var(--border-soft); position: relative; z-index: 30;
+  }
+  .topbar-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .crumbs { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 11.5px; color: var(--muted); }
+  .crumbs b { color: var(--text); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .crumb-sep { color: #C7C7CE; }
+  .lock-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border-radius: 999px;
+    background: var(--subtle); color: var(--text-2); font-size: 9.5px; font-weight: 650; flex-shrink: 0;
+  }
+  .lock-chip .ic { width: 10px; height: 10px; }
+  .topbar-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+  .host-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border); background: var(--card); border-radius: 999px;
+    padding: 6px 10px; font-size: 10.5px; font-weight: 600; color: var(--text-2);
+    box-shadow: var(--shadow-pill); white-space: nowrap;
+  }
+  .host-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
+  .host-pill.offline .dot { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+  .host-pill .muted { color: var(--muted); font-weight: 500; }
+  .host-pill .ic { width: 11px; height: 11px; color: var(--muted); }
+  .memory-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 999px;
+    background: var(--subtle); color: var(--text-2); font-size: 10px; font-weight: 600;
+  }
+
+  .main-body { flex: 1; min-height: 0; display: flex; }
+  .screen { display: none; flex: 1; min-height: 0; flex-direction: column; }
+  .screen.active { display: flex; }
+
+  /* 新会话 */
+  .new-scroll { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; padding: 12px 0 8px; }
+  .new-wrap { width: min(820px, 92%); margin: 0 auto; min-height: 100%; display: flex; flex-direction: column; }
+  .new-hero-block { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; min-height: 250px; padding: 16px 0; }
+  .hero { display: flex; flex-direction: column; align-items: center; gap: 7px; text-align: center; }
+  .hero-glyph { width: 42px; height: 42px; border-radius: 13px; background: var(--subtle); display: grid; place-items: center; color: var(--text-2); margin-bottom: 2px; }
+  .hero-glyph .ic { width: 20px; height: 20px; }
+  .hero h1 { margin: 0; font-size: 23px; line-height: 1.3; letter-spacing: -0.02em; }
+  .hero p { margin: 0; max-width: 540px; font-size: 12px; line-height: 1.7; color: var(--muted); }
+  .ws-chips { display: flex; flex-wrap: wrap; gap: 5px; justify-content: center; }
+  .ws-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px;
+    border: 1px solid var(--border); border-radius: 999px; background: var(--card);
+    font: inherit; font-size: 10.5px; color: var(--text-2); cursor: pointer;
+  }
+  .ws-chip:hover { background: var(--hover); color: var(--text); }
+  .ws-chip .ic { width: 12px; height: 12px; }
+  .ws-chip .count { color: var(--muted); font-size: 9.5px; }
+  .ws-chip.active { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .ws-chip.active .count { color: rgba(255,255,255,.65); }
+  .draft-hint { display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 10px; color: var(--muted); text-align: center; }
+  .draft-hint .ic { width: 11px; height: 11px; }
+
+  /* 会话 */
+  .active-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+  .messages { width: min(860px, 92%); margin: 0 auto; padding: 22px 0 12px; display: flex; flex-direction: column; gap: 16px; }
+  .msg-user {
+    align-self: flex-end; max-width: 76%; background: var(--ink); color: #fff;
+    padding: 10px 14px; border-radius: 18px 18px 4px 18px;
+    font-size: 12.5px; line-height: 1.65; white-space: pre-wrap;
+  }
+  .msg-agent { align-self: flex-start; max-width: 88%; display: flex; gap: 8px; }
+  .agent-badge { width: 25px; height: 25px; border-radius: 8px; background: var(--ink); color: #fff; display: grid; place-items: center; font-size: 8.5px; font-weight: 800; flex-shrink: 0; margin-top: 2px; }
+  .agent-badge.claude { background: #D97757; }
+  .msg-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .agent-line { display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--muted); }
+  .agent-line b { color: var(--text); font-size: 10.5px; }
+  .agent-line .sep { color: #C7C7CE; }
+  .bubble { background: var(--subtle); border-radius: 4px 18px 18px 18px; padding: 10px 13px; font-size: 12.5px; line-height: 1.7; }
+  .steps { border: 1px solid var(--border-soft); background: #FAFAFB; border-radius: 11px; padding: 7px 9px; display: flex; flex-direction: column; gap: 4px; font-size: 10.5px; color: var(--text-2); }
+  .step { display: flex; align-items: flex-start; gap: 5px; }
+  .step .ic { width: 11px; height: 11px; color: var(--green); margin-top: 2px; flex-shrink: 0; }
+  .step.pending .ic { color: var(--muted); }
+  .sys-line { align-self: center; font-size: 10px; color: var(--muted); background: var(--subtle); padding: 3px 9px; border-radius: 999px; }
+  .sys-line.success { display: flex; align-items: center; gap: 4px; background: var(--green-soft); color: var(--green); }
+
+  .approval-card {
+    border: 1px solid #F0D9BE; background: #FFFBF5; border-radius: 15px;
+    padding: 11px; display: flex; flex-direction: column; gap: 9px; margin-left: 33px;
+  }
+  .approval-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .approval-title { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; }
+  .approval-title .ic { width: 13px; height: 13px; color: var(--orange); }
+  .approval-badge { font-size: 9px; color: var(--warn-text); background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 999px; padding: 1px 6px; font-weight: 650; }
+  .approval-file { font-size: 10px; color: var(--text-2); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .outside-tag { display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 999px; background: var(--red-soft); color: var(--red); font-family: inherit; font-size: 8.5px; }
+  .diff {
+    background: #14161A; border-radius: 9px; padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 10px; line-height: 1.6; color: #ECEFF4; overflow-x: auto;
+  }
+  .diff span { display: block; white-space: pre; }
+  .diff .ctx { color: #8B93A1; }
+  .diff .add { color: #86EFAC; }
+  .diff .del { color: #FCA5A5; }
+  .approval-actions { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .btn {
+    height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--card); color: var(--text); font: inherit; font-size: 10.5px; font-weight: 650; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .btn:hover { background: var(--hover); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.primary { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .btn.primary:hover { background: #26262B; }
+  .btn.ghost { background: transparent; }
+  .btn.danger { color: var(--red); border-color: var(--red-border); }
+  .btn .ic { width: 11px; height: 11px; }
+  .approval-note { font-size: 9.5px; color: var(--muted); }
+
+  /* 空态 */
+  .empty-wrap { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; padding: 40px 24px; }
+  .empty-ill { width: 76px; height: 76px; border-radius: 24px; border: 1px dashed #D7D7DE; background: var(--sidebar); display: grid; place-items: center; color: var(--muted); margin-bottom: 4px; }
+  .empty-ill .ic { width: 30px; height: 30px; }
+  .empty-wrap h2 { margin: 0; font-size: 21px; letter-spacing: -0.02em; }
+  .empty-wrap p { margin: 0; max-width: 440px; font-size: 12px; line-height: 1.7; color: var(--muted); }
+  .empty-actions { display: flex; gap: 7px; margin-top: 6px; flex-wrap: wrap; justify-content: center; }
+
+  /* 离线横幅 */
+  .offline-banner {
+    width: min(860px, 92%); margin: 13px auto 0; padding: 9px 11px;
+    border: 1px solid var(--red-border); background: var(--red-soft); color: #991B1B;
+    border-radius: 12px; display: flex; gap: 8px; align-items: flex-start;
+    font-size: 10.5px; line-height: 1.6;
+  }
+  .offline-banner .ic { width: 14px; height: 14px; flex-shrink: 0; margin-top: 1px; }
+  .offline-banner b { display: block; font-size: 11px; }
+  .offline-banner .retry { margin-left: auto; flex-shrink: 0; }
+
+  /* 聊天主区 */
+  .chat-header { display: flex; align-items: center; gap: 9px; width: min(820px, 92%); margin: 0 auto; padding: 18px 0 10px; }
+  .chat-header .bot-avatar { width: 36px; height: 36px; border-radius: 11px; font-size: 12px; }
+  .chat-header h2 { margin: 0; font-size: 16px; }
+  .chat-header p { margin: 2px 0 0; font-size: 10.5px; color: var(--muted); }
+  .chat-messages { width: min(820px, 92%); margin: 0 auto; display: flex; flex-direction: column; gap: 12px; padding-bottom: 12px; }
+  .chat-bubble-bot { align-self: flex-start; max-width: 82%; background: var(--subtle); border-radius: 4px 18px 18px 18px; padding: 10px 13px; font-size: 12.5px; line-height: 1.7; }
+  .chat-bubble-user { align-self: flex-end; max-width: 76%; background: var(--ink); color: #fff; border-radius: 18px 18px 4px 18px; padding: 10px 13px; font-size: 12.5px; line-height: 1.7; }
+  .chat-disclaimer { align-self: flex-start; margin-left: 4px; font-size: 9.5px; color: var(--muted); }
+  .chat-composer { width: min(820px, 92%); margin: auto auto 18px; }
+  .chat-composer .composer { padding: 12px 13px 9px; }
+  .chat-tools { display: flex; align-items: center; justify-content: space-between; padding-top: 6px; }
+  .chat-tools-left { display: flex; gap: 3px; align-items: center; }
+  .chat-tools-right { display: flex; gap: 6px; align-items: center; }
+  .chat-mode-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 9.5px; color: var(--muted); }
+
+  /* ========== 输入条 ========== */
+  .composer-slot { flex-shrink: 0; }
+  .composer-shell { width: min(820px, calc(100% - 44px)); margin: 8px auto 18px; position: relative; }
+  .composer-shell.active-shell { width: min(860px, calc(100% - 44px)); margin-top: 4px; }
+  .composer {
+    background: var(--card); border: 1px solid #E3E3E9; border-radius: 23px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.08); padding: 13px 13px 9px; position: relative;
+  }
+  .composer:focus-within { border-color: #CFCFD6; box-shadow: 0 12px 34px rgba(0,0,0,0.1); }
+  .composer textarea {
+    width: 100%; border: none; outline: none; resize: none; background: transparent;
+    font: inherit; font-size: 13px; line-height: 1.65; min-height: 52px; max-height: 150px; color: var(--text);
+  }
+  .composer textarea::placeholder { color: #A1A1AA; }
+  .composer-tools { display: flex; align-items: center; justify-content: space-between; gap: 7px; padding-top: 6px; }
+  .tools-left, .tools-right { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .tools-left { flex: 1; }
+  .tools-right { flex-shrink: 0; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px; height: 29px; padding: 0 9px;
+    border-radius: 999px; border: 1px solid var(--border); background: var(--card);
+    font: inherit; font-size: 10.5px; font-weight: 650; color: var(--text-2);
+    cursor: pointer; white-space: nowrap; max-width: 220px;
+  }
+  .pill:hover { background: var(--hover); color: var(--text); }
+  .pill.subtle { background: var(--subtle); border-color: transparent; }
+  .pill .ic { width: 12px; height: 12px; flex-shrink: 0; }
+  .pill .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pill .chev { width: 11px; height: 11px; color: var(--muted); flex-shrink: 0; }
+  .pill.ws-pill.locked { border-color: var(--border-soft); background: var(--subtle); color: var(--muted); cursor: default; }
+  .pill.model { background: var(--subtle); border-color: transparent; color: var(--text); max-width: 260px; }
+  .pill.model .agent-mini { width: 16px; height: 16px; border-radius: 5px; display: grid; place-items: center; color: #fff; font-size: 6.5px; font-weight: 800; flex-shrink: 0; }
+  .pill.model .effort { color: var(--muted); font-weight: 500; font-size: 9.5px; }
+  .pill.permission { border-color: transparent; background: transparent; color: var(--muted); font-weight: 500; padding-left: 3px; padding-right: 5px; }
+  .pill.permission:hover { background: var(--subtle); color: var(--text-2); }
+  .send-btn {
+    width: 33px; height: 33px; border-radius: 50%; border: none; background: var(--ink); color: #fff;
+    display: grid; place-items: center; cursor: pointer; flex-shrink: 0; padding: 0;
+  }
+  .send-btn:hover { background: #26262B; }
+  .send-btn:disabled { background: #D4D4DA; cursor: not-allowed; }
+  .send-btn .ic { width: 15px; height: 15px; }
+  .composer-hint { text-align: center; font-size: 9.5px; color: var(--muted); margin-top: 7px; display: flex; align-items: center; justify-content: center; gap: 4px; }
+  .composer-hint .ic { width: 10px; height: 10px; }
+  .composer-disabled { opacity: .66; }
+
+  /* ========== 浮层 ========== */
+  .popover {
+    position: absolute; z-index: 80; background: var(--card);
+    border: 1px solid var(--border); border-radius: 20px; box-shadow: var(--shadow-pop);
+    display: none; overflow: hidden;
+  }
+  .popover.open { display: block; }
+
+  /* 模型选择 */
+  .model-pop { right: 0; bottom: calc(100% + 8px); width: 690px; max-width: calc(100vw - 48px); }
+  .mp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px 8px; border-bottom: 1px solid var(--border-soft); }
+  .mp-head b { font-size: 11.5px; }
+  .mp-head small { font-size: 9.5px; color: var(--muted); }
+  .mp-cols { display: grid; grid-template-columns: 162px minmax(0,1fr) 214px; min-height: 322px; max-height: 420px; }
+  .mp-agents { border-right: 1px solid var(--border-soft); padding: 7px; display: flex; flex-direction: column; gap: 1px; overflow-y: auto; }
+  .mp-agent {
+    display: flex; align-items: center; gap: 7px; padding: 7px; border-radius: 9px;
+    border: 1px solid transparent; background: transparent; cursor: pointer; text-align: left;
+    font: inherit; color: var(--text); width: 100%;
+  }
+  .mp-agent:hover { background: var(--hover); }
+  .mp-agent.active { background: var(--active); border-color: #E4E4E9; }
+  .mp-agent.disabled { opacity: .42; cursor: not-allowed; }
+  .agent-avatar { width: 23px; height: 23px; border-radius: 7px; display: grid; place-items: center; color: #fff; font-size: 7.5px; font-weight: 800; flex-shrink: 0; }
+  .mp-agent .a-meta { flex: 1; min-width: 0; }
+  .mp-agent .a-name { display: block; font-size: 11px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mp-agent .a-state { display: block; font-size: 8.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mp-agent .a-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--green); flex-shrink: 0; }
+  .mp-agent.disabled .a-dot { background: var(--muted); }
+
+  .mp-models { padding: 10px; display: flex; flex-direction: column; min-height: 0; }
+  .mp-search {
+    display: flex; align-items: center; gap: 5px; border: 1px solid var(--border);
+    border-radius: 9px; padding: 5px 7px; margin-bottom: 7px; color: var(--muted);
+  }
+  .mp-search .ic { width: 11px; height: 11px; }
+  .mp-search input { border: none; outline: none; background: transparent; font: inherit; font-size: 10.5px; flex: 1; color: var(--text); }
+  .mp-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+  .mp-model {
+    display: flex; align-items: center; gap: 7px; padding: 7px 8px; border-radius: 8px;
+    border: none; background: transparent; cursor: pointer; text-align: left; font: inherit; color: var(--text); width: 100%;
+  }
+  .mp-model:hover { background: var(--hover); }
+  .mp-model.active { background: var(--active); }
+  .mp-model .m-name { flex: 1; min-width: 0; font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mp-model .m-tag { font-size: 8.5px; color: var(--muted); background: var(--subtle); border-radius: 999px; padding: 1px 5px; flex-shrink: 0; }
+  .mp-model .check { width: 12px; height: 12px; visibility: hidden; flex-shrink: 0; }
+  .mp-model.active .check { visibility: visible; }
+  .mp-empty { padding: 18px 8px; font-size: 10.5px; color: var(--muted); line-height: 1.6; text-align: center; }
+
+  .mp-side { border-left: 1px solid var(--border-soft); padding: 10px; display: flex; flex-direction: column; gap: 9px; overflow-y: auto; }
+  .mp-side h4 { margin: 0 0 3px; font-size: 9px; letter-spacing: .06em; color: var(--muted); font-weight: 700; }
+  .rule-box { border-top: 1px solid var(--border-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .rule-box-head { display: flex; justify-content: space-between; font-size: 9px; color: var(--muted); font-weight: 650; }
+  .rule-preview { display: flex; flex-direction: column; gap: 2px; }
+  .rule-preview .rule-item { font-size: 8.5px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rule-manage { align-self: flex-start; border: none; background: transparent; color: var(--link-blue); font: inherit; font-size: 9px; font-weight: 650; cursor: pointer; padding: 2px 0; }
+  .rule-manage:hover { text-decoration: underline; }
+  .opt {
+    display: flex; align-items: center; gap: 7px; padding: 5px 6px; border-radius: 7px;
+    border: none; background: transparent; cursor: pointer; font: inherit; color: var(--text-2);
+    text-align: left; width: 100%; font-size: 10.5px;
+  }
+  .opt:hover { background: var(--hover); }
+  .opt.active { color: var(--text); font-weight: 650; }
+  .opt .radio { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid #C9C9D2; display: grid; place-items: center; flex-shrink: 0; }
+  .opt.active .radio { border-color: var(--ink); }
+  .opt.active .radio::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ink); }
+  .opt .ic { width: 12px; height: 12px; flex-shrink: 0; }
+  .opt .opt-sub { display: block; font-size: 8.5px; color: var(--muted); font-weight: 400; margin-top: 1px; }
+  .opt-tag { display: inline-block; margin-left: 3px; padding: 0 5px; border-radius: 999px; background: var(--green-soft); color: var(--green); font-size: 8px; font-weight: 650; vertical-align: 1px; }
+  .opt.disabled { opacity: .45; cursor: not-allowed; }
+  .assumption {
+    display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 999px;
+    background: var(--warn-bg); color: var(--warn-text); border: 1px dashed var(--warn-border);
+    font-size: 8.5px; font-weight: 600; line-height: 1.5;
+  }
+  .mp-foot { border-top: 1px solid var(--border-soft); padding: 7px 11px; display: flex; align-items: center; justify-content: space-between; gap: 7px; font-size: 9px; color: var(--muted); }
+  .mp-foot .left { display: flex; align-items: center; gap: 5px; min-width: 0; }
+
+  /* 工作区选择 */
+  .ws-pop { left: 0; bottom: calc(100% + 8px); width: 310px; max-width: calc(100vw - 40px); padding: 6px; }
+  .ws-pop-head { padding: 6px 8px 4px; font-size: 9.5px; color: var(--muted); font-weight: 650; }
+  .ws-item {
+    display: flex; align-items: center; gap: 7px; padding: 7px 8px; border-radius: 8px;
+    border: none; background: transparent; cursor: pointer; text-align: left; font: inherit;
+    color: var(--text); width: 100%;
+  }
+  .ws-item:hover { background: var(--hover); }
+  .ws-item.active { background: var(--active); }
+  .ws-item.disabled { opacity: .5; cursor: not-allowed; }
+  .ws-item .ic { width: 13px; height: 13px; color: var(--text-2); flex-shrink: 0; }
+  .ws-item .wi-meta { flex: 1; min-width: 0; }
+  .ws-item .wi-name { display: block; font-size: 10.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ws-item .wi-path { display: block; font-size: 8.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+  .ws-item .check { width: 12px; height: 12px; flex-shrink: 0; }
+  .ws-lock-note {
+    margin: 2px 4px 5px; padding: 7px 8px; border-radius: 8px;
+    background: var(--subtle); color: var(--muted); font-size: 9px; line-height: 1.5;
+    display: flex; gap: 5px; align-items: flex-start;
+  }
+  .ws-lock-note .ic { width: 11px; height: 11px; margin-top: 1px; flex-shrink: 0; }
+
+  /* 工作流选择 */
+  .wf-pop { left: 0; bottom: calc(100% + 8px); width: 384px; max-width: calc(100vw - 40px); display: none; flex-direction: column; max-height: 440px; }
+  .wf-pop.open { display: flex; }
+  .wf-head { padding: 10px 11px 7px; border-bottom: 1px solid var(--border-soft); }
+  .wf-head b { display: block; font-size: 10.5px; }
+  .wf-head small { display: block; font-size: 8.5px; color: var(--muted); margin-top: 2px; }
+  .wf-list { flex: 1; min-height: 0; overflow-y: auto; padding: 5px; }
+  .wf-item {
+    display: flex; align-items: flex-start; gap: 7px; width: 100%; padding: 7px 8px;
+    border-radius: 9px; border: 1px solid transparent; background: transparent;
+    cursor: pointer; text-align: left; font: inherit; color: var(--text);
+  }
+  .wf-item:hover { background: var(--hover); }
+  .wf-item.active { background: var(--active); border-color: #E4E4E9; }
+  .wf-item .wf-ic { width: 22px; height: 22px; border-radius: 7px; background: var(--subtle); display: grid; place-items: center; color: var(--text-2); flex-shrink: 0; margin-top: 1px; }
+  .wf-item.active .wf-ic { background: var(--ink); color: #fff; }
+  .wf-item .wf-ic .ic { width: 11px; height: 11px; }
+  .wf-item .wf-meta { flex: 1; min-width: 0; }
+  .wf-item .wf-name { display: block; font-size: 10.5px; font-weight: 650; }
+  .wf-item .wf-desc { display: block; font-size: 9px; color: var(--muted); line-height: 1.45; margin-top: 1px; }
+  .wf-item .check { width: 12px; height: 12px; flex-shrink: 0; margin-top: 4px; visibility: hidden; }
+  .wf-item.active .check { visibility: visible; }
+
+  /* ========== 添加工作区弹窗 ========== */
+  .overlay {
+    position: fixed; inset: 0; z-index: 300; display: none;
+    align-items: center; justify-content: center; padding: 20px;
+    background: rgba(15,15,20,0.38); backdrop-filter: blur(4px);
+  }
+  .overlay.open { display: flex; }
+  .dialog {
+    width: 530px; max-width: 94vw; background: var(--card); border-radius: 23px;
+    box-shadow: 0 30px 90px rgba(0,0,0,0.32); padding: 20px;
+  }
+  .dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .dialog-head h2 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+  .dialog-head p { margin: 4px 0 0; font-size: 11px; line-height: 1.6; color: var(--muted); }
+  .dialog-close { width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--border); background: var(--card); color: var(--text-2); display: grid; place-items: center; cursor: pointer; flex-shrink: 0; }
+  .dialog-close .ic { width: 13px; height: 13px; }
+  .path-label { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 16px 0 5px; font-size: 10px; font-weight: 650; color: var(--text-2); }
+  .path-box {
+    display: flex; align-items: center; gap: 7px; padding: 8px 9px;
+    border: 1px solid var(--border); border-radius: 11px; background: #FCFCFD;
+  }
+  .path-box .ic { width: 15px; height: 15px; color: var(--text-2); flex-shrink: 0; }
+  .path-box input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; font: inherit; font-size: 11.5px; color: var(--text); }
+  .path-box .browse {
+    border: 1px solid var(--border); background: var(--card); border-radius: 999px;
+    padding: 4px 9px; font: inherit; font-size: 9.5px; font-weight: 650; cursor: pointer; flex-shrink: 0;
+  }
+  .path-box .browse:hover { background: var(--hover); }
+  .recent-title { margin: 13px 0 4px; font-size: 9.5px; font-weight: 650; color: var(--muted); }
+  .recent-dirs { display: flex; flex-direction: column; gap: 2px; }
+  .recent-dir {
+    display: flex; align-items: center; gap: 7px; padding: 6px 7px; border-radius: 8px;
+    border: none; background: transparent; cursor: pointer; text-align: left; font: inherit;
+    color: var(--text-2); width: 100%;
+  }
+  .recent-dir:hover { background: var(--hover); color: var(--text); }
+  .recent-dir .ic { width: 13px; height: 13px; flex-shrink: 0; }
+  .recent-dir .rd-name { flex: 1; min-width: 0; font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .recent-dir .rd-tag { font-size: 8.5px; color: var(--muted); flex-shrink: 0; }
+  .dialog-note {
+    margin-top: 12px; padding: 8px 9px; border-radius: 10px; background: var(--subtle);
+    font-size: 9.5px; line-height: 1.6; color: var(--muted); display: flex; gap: 6px; align-items: flex-start;
+  }
+  .dialog-note .ic { width: 12px; height: 12px; margin-top: 1px; flex-shrink: 0; }
+  .dialog-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 16px; }
+  .rules-dialog { width: 560px; }
+  .rules-filter { display: flex; gap: 3px; padding: 3px; margin-top: 13px; background: var(--subtle); border-radius: 999px; }
+  .rules-filter button { flex: 1; border: none; background: transparent; border-radius: 999px; padding: 5px 8px; font: inherit; font-size: 9.5px; font-weight: 650; color: var(--muted); cursor: pointer; }
+  .rules-filter button.active { background: var(--card); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .rules-scope-note { margin-top: 6px; font-size: 8.5px; color: var(--muted); }
+  .rules-list { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; max-height: 330px; overflow-y: auto; }
+  .rule-row { display: flex; align-items: center; gap: 8px; padding: 8px 9px; border: 1px solid var(--border-soft); border-radius: 11px; background: #FCFCFD; }
+  .rule-row .rule-icon { width: 26px; height: 26px; border-radius: 8px; background: var(--subtle); display: grid; place-items: center; color: var(--text-2); flex-shrink: 0; }
+  .rule-row .rule-icon .ic { width: 13px; height: 13px; }
+  .rule-row .rule-meta { flex: 1; min-width: 0; }
+  .rule-row .rule-op { font-size: 10.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rule-row .rule-sub { font-size: 8.5px; color: var(--muted); margin-top: 1px; }
+  .rule-row .btn { height: 26px; font-size: 9px; padding: 0 9px; flex-shrink: 0; }
+  .rules-empty { padding: 22px 10px; text-align: center; font-size: 10.5px; color: var(--muted); }
+
+  /* ========== 改动说明 ========== */
+  .notes-toggle {
+    position: fixed; right: 20px; bottom: 18px; z-index: 260;
+    border: 1px solid #2E2E34; background: #141417; color: #E4E4E7;
+    border-radius: 999px; padding: 8px 13px; font: inherit; font-size: 10.5px; font-weight: 650;
+    cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.25); display: flex; align-items: center; gap: 6px;
+  }
+  .notes-toggle .badge { background: #F59E0B; color: #18181B; border-radius: 999px; padding: 0 5px; font-size: 9px; font-weight: 800; }
+  .notes-card {
+    position: fixed; right: 20px; bottom: 56px; z-index: 260; width: 315px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 17px;
+    box-shadow: 0 18px 50px rgba(0,0,0,0.2); padding: 13px; display: none;
+  }
+  .notes-card.open { display: block; }
+  .notes-card h3 { margin: 0 0 8px; font-size: 12px; display: flex; align-items: center; justify-content: space-between; }
+  .notes-card h3 span { font-size: 8.5px; color: var(--muted); font-weight: 500; }
+  .notes-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 7px; }
+  .notes-list li { display: flex; gap: 7px; font-size: 10px; line-height: 1.55; color: var(--text-2); }
+  .notes-list .num {
+    width: 15px; height: 15px; border-radius: 50%; background: var(--ink); color: #fff;
+    font-size: 8px; font-weight: 800; display: grid; place-items: center; flex-shrink: 0; margin-top: 1px;
+  }
+  .notes-list b { color: var(--text); }
+  .notes-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border-soft); font-size: 9px; color: var(--muted); line-height: 1.55; }
+
+  /* toast */
+  .toast {
+    position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(10px);
+    background: #141417; color: #fff; border-radius: 999px; padding: 8px 14px;
+    font-size: 10.5px; font-weight: 600; z-index: 400; opacity: 0; pointer-events: none;
+    transition: opacity .18s, transform .18s; box-shadow: 0 10px 30px rgba(0,0,0,.25);
+    max-width: 90vw; text-align: center;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .ic { display: inline-block; vertical-align: middle; }
+  svg.ic { width: 14px; height: 14px; flex-shrink: 0; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+  @media (max-width: 1120px) {
+    .app-frame { grid-template-columns: 250px minmax(0,1fr); }
+    .model-pop { width: 640px; }
+    .mp-cols { grid-template-columns: 150px minmax(0,1fr) 200px; }
+  }
+  @media (max-width: 900px) {
+    .app-frame { height: auto; min-height: 760px; grid-template-columns: 1fr; }
+    .sidebar { display: none; }
+    .model-pop { position: fixed; left: 12px; right: 12px; bottom: 12px; width: auto; max-width: none; }
+    .mp-cols { grid-template-columns: 1fr; max-height: 520px; }
+    .mp-agents, .mp-models { border: none; }
+    .mp-side { border-left: none; border-top: 1px solid var(--border-soft); }
+    .notes-card { display: none !important; }
+    .notes-toggle { display: none; }
+    .proto-note { display: none; }
+  }
+
+  /* ================= 手机端演示（390px 手机框 + 抽屉 + 底部弹层） ================= */
+  .mobile-menu-btn { display: none; }
+  .drawer-backdrop { display: none; }
+  .sheet-backdrop {
+    display: none; position: fixed; inset: 0; z-index: 70;
+    background: rgba(15,15,20,.3);
+  }
+  .sheet-backdrop.open { display: block; }
+
+  body.mobile-demo .stage { max-width: 430px; margin: 16px auto 30px; padding: 0 10px; }
+  body.mobile-demo .app-frame {
+    width: 390px; max-width: 100%; height: 844px; margin: 0 auto;
+    grid-template-columns: 1fr;
+    border: 8px solid #1C1C20; border-radius: 46px;
+    box-shadow: 0 24px 70px rgba(0,0,0,.24);
+  }
+  body.mobile-demo .sidebar {
+    display: flex; position: absolute; top: 0; bottom: 0; left: 0;
+    width: 300px; max-width: 84%; z-index: 60;
+    transform: translateX(-104%); transition: transform .2s ease;
+    box-shadow: 18px 0 44px rgba(0,0,0,.18);
+  }
+  body.mobile-demo.drawer-open .sidebar { transform: translateX(0); }
+  body.mobile-demo .drawer-backdrop {
+    display: block; position: absolute; inset: 0; z-index: 55;
+    background: rgba(15,15,20,.35); opacity: 0; pointer-events: none;
+    transition: opacity .2s ease;
+  }
+  body.mobile-demo.drawer-open .drawer-backdrop { opacity: 1; pointer-events: auto; }
+  body.mobile-demo .main-area { width: 100%; }
+  body.mobile-demo .mobile-menu-btn { display: grid; width: 30px; height: 30px; flex-shrink: 0; }
+  body.mobile-demo .main-topbar { height: 54px; padding: 0 10px; gap: 5px; }
+  body.mobile-demo .topbar-left { flex: 1; min-width: 0; }
+  body.mobile-demo .crumbs { flex: 1; min-width: 0; gap: 4px; font-size: 10px; }
+  body.mobile-demo .crumbs b { font-size: 10.5px; max-width: 112px; }
+  body.mobile-demo .lock-chip { font-size: 0; padding: 3px 5px; gap: 0; }
+  body.mobile-demo .lock-chip .ic { width: 10px; height: 10px; margin: 0; }
+  body.mobile-demo .host-pill { padding: 4px 7px; font-size: 8.5px; gap: 4px; }
+  body.mobile-demo .host-pill .muted { display: none; }
+  body.mobile-demo .host-pill .ic { width: 9px; height: 9px; }
+
+  body.mobile-demo .new-wrap { width: calc(100% - 22px); }
+  body.mobile-demo .new-scroll { padding-top: 4px; }
+  body.mobile-demo .new-hero-block { min-height: 270px; gap: 13px; padding: 12px 0 6px; }
+  body.mobile-demo .hero-glyph { width: 34px; height: 34px; border-radius: 10px; }
+  body.mobile-demo .hero-glyph .ic { width: 17px; height: 17px; }
+  body.mobile-demo .hero h1 { font-size: 19px; }
+  body.mobile-demo .hero p { font-size: 10.5px; line-height: 1.65; max-width: 300px; }
+  body.mobile-demo .ws-chips { flex-wrap: nowrap; overflow-x: auto; justify-content: flex-start; width: 100%; padding: 2px 0 5px; }
+  body.mobile-demo .ws-chip { flex-shrink: 0; font-size: 9.5px; padding: 4px 8px; }
+
+  body.mobile-demo .composer-shell { width: calc(100% - 18px); margin: 4px auto 10px; }
+  body.mobile-demo .composer-shell.active-shell { width: calc(100% - 18px); }
+  body.mobile-demo .composer { padding: 9px 9px 7px; border-radius: 19px; }
+  body.mobile-demo .composer textarea { min-height: 46px; font-size: 11.5px; }
+  body.mobile-demo .composer-tools { flex-wrap: wrap; gap: 4px; padding-top: 5px; }
+  body.mobile-demo .tools-left { flex: 1 1 100%; overflow-x: auto; }
+  body.mobile-demo .tools-right { flex: 1 1 100%; justify-content: flex-end; }
+  body.mobile-demo .pill { height: 26px; padding: 0 7px; font-size: 9px; max-width: 150px; }
+  body.mobile-demo .pill.model { max-width: 205px; }
+  body.mobile-demo .pill .ic { width: 10px; height: 10px; }
+  body.mobile-demo .pill .chev { width: 9px; height: 9px; }
+  body.mobile-demo .send-btn { width: 29px; height: 29px; }
+  body.mobile-demo .send-btn .ic { width: 13px; height: 13px; }
+  body.mobile-demo .composer-hint { font-size: 8px; margin-top: 5px; }
+  body.mobile-demo .draft-hint { font-size: 8.5px; padding: 0 10px; }
+
+  body.mobile-demo .messages { width: calc(100% - 20px); padding: 12px 0 8px; gap: 12px; }
+  body.mobile-demo .msg-user { max-width: 88%; padding: 9px 11px; font-size: 11px; }
+  body.mobile-demo .msg-agent { max-width: 100%; gap: 6px; }
+  body.mobile-demo .agent-badge { width: 22px; height: 22px; font-size: 7.5px; }
+  body.mobile-demo .bubble { font-size: 11px; padding: 9px 11px; }
+  body.mobile-demo .agent-line { font-size: 9px; }
+  body.mobile-demo .agent-line b { font-size: 9.5px; }
+  body.mobile-demo .steps { font-size: 9px; padding: 6px 8px; }
+  body.mobile-demo .approval-card { margin-left: 0; padding: 9px; gap: 7px; }
+  body.mobile-demo .approval-title { font-size: 10.5px; }
+  body.mobile-demo .approval-badge { font-size: 8px; }
+  body.mobile-demo .approval-file { font-size: 8.5px; }
+  body.mobile-demo .diff { font-size: 8.5px; padding: 7px 8px; }
+  body.mobile-demo .approval-actions { gap: 4px; }
+  body.mobile-demo .btn { height: 27px; padding: 0 9px; font-size: 9px; }
+  body.mobile-demo .approval-note { font-size: 8px; }
+  body.mobile-demo .sys-line { font-size: 8.5px; padding: 3px 7px; }
+  body.mobile-demo .offline-banner { width: calc(100% - 20px); font-size: 9px; padding: 7px 8px; }
+  body.mobile-demo .offline-banner .retry { font-size: 8px; height: 24px; padding: 0 8px; }
+
+  body.mobile-demo .chat-header,
+  body.mobile-demo .chat-messages,
+  body.mobile-demo .chat-composer { width: calc(100% - 20px); }
+  body.mobile-demo .chat-header { padding: 10px 0 8px; }
+  body.mobile-demo .chat-bubble-bot,
+  body.mobile-demo .chat-bubble-user { font-size: 11px; padding: 9px 11px; }
+  body.mobile-demo .chat-composer { margin-bottom: 10px; }
+
+  body.mobile-demo .model-pop,
+  body.mobile-demo .wf-pop,
+  body.mobile-demo .ws-pop {
+    position: fixed; left: 50%; right: auto; bottom: 12px;
+    transform: translateX(-50%);
+    width: min(372px, calc(100vw - 20px));
+    max-height: 620px; border-radius: 22px;
+  }
+  body.mobile-demo .ws-pop { max-height: 420px; overflow-y: auto; }
+  body.mobile-demo .mp-cols { display: flex; flex-direction: column; max-height: 470px; overflow-y: auto; }
+  body.mobile-demo .mp-agents { flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border-soft); }
+  body.mobile-demo .mp-agent { min-width: 112px; }
+  body.mobile-demo .mp-models { min-height: 160px; }
+  body.mobile-demo .mp-side { border-left: none; border-top: 1px solid var(--border-soft); }
+  body.mobile-demo .mp-head .assumption { display: none; }
+  body.mobile-demo .mp-foot { flex-wrap: wrap; }
+
+  body.mobile-demo .dialog { width: calc(100% - 28px); max-width: 372px; padding: 16px; }
+  body.mobile-demo .rules-dialog { width: calc(100% - 28px); }
+  body.mobile-demo .overlay { padding: 12px; }
+</style>
+</head>
+<body>
+
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h4l2 2h7A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z"/></symbol>
+  <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h4l2 2h7A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z"/><path d="M12 11v5M9.5 13.5h5"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/><path d="M19 15l.7 2.3L22 18l-2.3.7L19 21l-.7-2.3L16 18l2.3-.7z"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.4-2.9 8.1-7 10-4.1-1.9-7-5.6-7-10V6z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></symbol>
+  <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="4.5" width="16" height="11.5" rx="1.5"/><path d="M2 19.5h20"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><path d="M7 10V8a5 5 0 0 1 10 0v2"/><rect x="5" y="10" width="14" height="10" rx="2"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m9 8-4 4 4 4M15 8l4 4-4 4"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2.4-2.9A8 8 0 1 1 21 12z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m8 9 3 3-3 3M13 15h3"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11h14V8M10 12h4"/></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3 2.5-5 6-5s6 2 6 5"/><circle cx="17" cy="9" r="2.5"/><path d="M16 15c3 0 5 1.7 5 4"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5M12 17.2v.1"/></symbol>
+  <symbol id="i-brain" viewBox="0 0 24 24"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-1 5.7A3 3 0 0 0 9 18h1V4zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 1 5.7A3 3 0 0 1 15 18h-1V4z"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="m21 3-9.5 9.5M21 3l-6 18-4-8-8-4z"/></symbol>
+</svg>
+
+<div class="proto-bar">
+  <div class="proto-title"><span class="proto-badge">原型</span> NBot Code 模式改版 · 演示控制条（非正式界面）</div>
+  <div class="proto-group" id="stateGroup">
+    <button class="proto-btn active" data-state="normal">正常态</button>
+    <button class="proto-btn" data-state="empty">空态</button>
+    <button class="proto-btn" data-state="offline">离线态</button>
+  </div>
+  <div class="proto-group" id="screenGroup">
+    <button class="proto-btn active" data-screen="new">① Code · 新会话</button>
+    <button class="proto-btn" data-screen="model">② 模型选择弹层</button>
+    <button class="proto-btn" data-screen="active">③ 对话中</button>
+    <button class="proto-btn" data-screen="chat">④ Chat 模式</button>
+  </div>
+  <div class="proto-group" id="deviceGroup">
+    <button class="proto-btn active" data-device="desktop">桌面端</button>
+    <button class="proto-btn" data-device="mobile">手机端</button>
+  </div>
+  <div class="proto-spacer"></div>
+  <span class="proto-note">按钮都可点：试试左上角模式下拉、工作区 + 号、模型胶囊</span>
+  <button class="proto-notes-btn" id="notesBtn">改动说明 · 6</button>
+</div>
+
+<div class="stage">
+  <div class="app-frame" id="appFrame">
+
+    <!-- ================= 侧栏 ================= -->
+    <aside class="sidebar">
+      <div class="brand-row">
+        <div class="brand"><div class="logo">N</div>NBot</div>
+        <div class="brand-actions">
+          <button class="icon-btn" title="搜索"><svg class="ic"><use href="#i-search"/></svg></button>
+          <button class="icon-btn" title="刷新"><svg class="ic"><use href="#i-refresh"/></svg></button>
+        </div>
+      </div>
+
+      <div class="mode-wrap">
+        <button class="mode-switch" id="modeSwitch">
+          <div class="mode-glyph" id="modeGlyph"><svg class="ic"><use href="#i-code"/></svg></div>
+          <div class="mode-text">
+            <b id="modeTitle">编程 Code</b>
+            <small id="modeSub">选工作区，派活给外部代码助手</small>
+          </div>
+          <svg class="ic"><use href="#i-chevron"/></svg>
+        </button>
+        <div class="mode-menu" id="modeMenu">
+          <button class="mode-item" data-mode="chat">
+            <div class="mode-icon"><svg class="ic"><use href="#i-chat"/></svg></div>
+            <div class="mi-text"><b>聊天 Chat</b><small>和助手、家人、群聊日常对话</small></div>
+            <svg class="ic check"><use href="#i-check"/></svg>
+          </button>
+          <button class="mode-item selected" data-mode="code">
+            <div class="mode-icon"><svg class="ic"><use href="#i-code"/></svg></div>
+            <div class="mi-text"><b>编程 Code</b><small>选工作区，派活给 7 大外部代码助手</small></div>
+            <svg class="ic check"><use href="#i-check"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <button class="new-btn" id="newBtn"><svg class="ic"><use href="#i-plus"/></svg><span id="newBtnLabel">新建会话</span></button>
+
+      <div class="side-scroll">
+        <div id="sideCode">
+          <div class="sec-head">
+            <span>工作区</span>
+            <div class="sec-actions">
+              <button class="icon-btn" title="搜索工作区"><svg class="ic"><use href="#i-search"/></svg></button>
+              <button class="icon-btn" title="添加工作区" id="addWsIcon"><svg class="ic"><use href="#i-folder-plus"/></svg></button>
+            </div>
+          </div>
+          <div id="wsList"></div>
+          <button class="add-ws-row" id="addWsRow"><svg class="ic"><use href="#i-folder-plus"/></svg>添加工作区</button>
+        </div>
+
+        <div id="sideChat" style="display:none">
+          <div class="sec-head"><span>助手与家人</span><div class="sec-actions"><button class="icon-btn" title="添加助手"><svg class="ic"><use href="#i-plus"/></svg></button></div></div>
+          <div class="chat-bot-row active">
+            <div class="bot-avatar" style="background:#0F766E">家</div>
+            <div class="bot-meta"><b>家庭医生</b><small>健康咨询 · 家庭共享记忆</small></div>
+          </div>
+          <div class="chat-bot-row">
+            <div class="bot-avatar" style="background:#7C3AED">情</div>
+            <div class="bot-meta"><b>家庭情报官</b><small>资讯与生活信息</small></div>
+          </div>
+          <div class="chat-bot-row">
+            <div class="bot-avatar" style="background:#B45309">管</div>
+            <div class="bot-meta"><b>管家助理</b><small>日程、提醒与家庭事务</small></div>
+          </div>
+          <div class="sec-head" style="margin-top:6px"><span>最近对话</span></div>
+          <div class="chat-filter"><button class="active">全部</button><button>私聊</button><button>群聊</button><button>Bot</button></div>
+          <div class="chat-conv-row"><span class="s-title">周末家庭聚餐安排</span><span class="s-time">2 小时</span></div>
+          <div class="chat-conv-row"><span class="s-title">爸的体检报告解读</span><span class="s-time">昨天</span></div>
+          <div class="chat-conv-row"><span class="s-title">群聊 · 家庭事务</span><span class="s-time">3 天</span></div>
+          <div class="chat-conv-row"><span class="s-title">妈的高血压用药提醒</span><span class="s-time">5 天</span></div>
+          <div class="sec-head" style="margin-top:8px"><span>其他</span></div>
+          <div class="chat-conv-row"><svg class="ic" style="width:13px;height:13px"><use href="#i-archive"/></svg><span class="s-title">已归档</span></div>
+        </div>
+      </div>
+
+      <div class="side-footer">
+        <button class="host-chip" id="hostChip"><span class="dot"></span><span id="hostChipText">主力电脑在线</span><span class="sub" id="hostChipSub">6/7 助手就绪</span></button>
+        <div class="user-row">
+          <div class="user-avatar">刘</div>
+          <div class="user-meta"><b>刘岩鑫</b><small>主人 · 全部权限</small></div>
+          <button class="icon-btn" title="设置"><svg class="ic"><use href="#i-settings"/></svg></button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ================= 主区域 ================= -->
+    <section class="main-area">
+      <div class="main-topbar">
+        <button class="icon-btn mobile-menu-btn" id="mobileMenuBtn" title="打开导航"><svg class="ic"><use href="#i-menu"/></svg></button>
+        <div class="topbar-left">
+          <div class="crumbs" id="crumbs">
+            <span>Code</span><span class="crumb-sep">/</span><span>whdqh</span><span class="crumb-sep">/</span><b>新会话</b>
+          </div>
+          <span class="lock-chip" id="lockChip" style="display:none"><svg class="ic"><use href="#i-lock"/></svg>工作区已锁定</span>
+        </div>
+        <div class="topbar-right" id="topbarRight">
+          <div class="host-pill" id="hostPill"><span class="dot"></span><span id="hostPillText">主力电脑在线</span><span class="muted" id="hostPillSub">6/7 助手</span></div>
+        </div>
+      </div>
+
+      <div class="main-body">
+        <!-- 新会话 -->
+        <section class="screen active" id="screen-new">
+          <div class="new-scroll">
+            <div class="new-wrap">
+              <div class="new-hero-block">
+                <div class="hero">
+                  <div class="hero-glyph"><svg class="ic"><use href="#i-terminal"/></svg></div>
+                  <h1>今天想改哪个项目？</h1>
+                  <p>选好工作区和代码助手，写下第一条任务。发出后工作区会锁定，保证助手只在你批准的目录里干活。</p>
+                </div>
+                <div class="ws-chips" id="wsChips"></div>
+              </div>
+              <div class="composer-slot" id="newComposerSlot"></div>
+              <div class="draft-hint"><svg class="ic"><use href="#i-lock"/></svg>发出第一条消息后，工作区不可再切换；如需换目录请新建会话</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 会话中 -->
+        <section class="screen" id="screen-active">
+          <div id="offlineBanner" class="offline-banner" style="display:none">
+            <svg class="ic"><use href="#i-warn"/></svg>
+            <div style="flex:1;min-width:0">
+              <b>主力电脑离线，已自动中断当前任务</b>
+              上次心跳 22:01:57 · 本地文件保持原样，可浏览历史；恢复连接后再重试。
+            </div>
+            <button class="btn ghost retry" onclick="toast('原型演示：重新连接主力电脑')">重新连接</button>
+          </div>
+          <div class="active-scroll">
+            <div class="messages" id="messages">
+              <div class="msg-user">登录接口在 token 过期时返回 500，帮我定位并修复；改完跑一下相关测试。</div>
+
+              <div class="msg-agent">
+                <div class="agent-badge">Cx</div>
+                <div class="msg-card">
+                  <div class="agent-line"><b>Codex</b><span class="sep">·</span>GPT-5.3-Codex<span class="sep">·</span>High 思考强度</div>
+                  <div class="bubble">我先看一下鉴权中间件和 token 解析路径。已读取 <b>src/auth/session.ts</b>、<b>src/auth/middleware.ts</b> 和对应测试。</div>
+                  <div class="steps">
+                    <div class="step"><svg class="ic"><use href="#i-check"/></svg>已读取 3 个文件，定位到 token 过期分支仍在抛原始错误</div>
+                    <div class="step"><svg class="ic"><use href="#i-check"/></svg>已确认修复方式：过期时返回 401 并附带可读错误码</div>
+                    <div class="step"><svg class="ic"><use href="#i-check"/></svg>已确认修改方案：src/auth/session.ts</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="sys-line success" id="insideAutoLine" style="display:none">
+                <svg class="ic"><use href="#i-check"/></svg>工作区内写入 src/auth/session.ts 已直接执行 · 完全访问，无需审批
+              </div>
+
+              <div class="approval-card" id="approvalOutside">
+                <div class="approval-head">
+                  <div class="approval-title"><svg class="ic"><use href="#i-shield"/></svg>需要你决定 · 工作区外操作</div>
+                  <span class="approval-badge">工作区外</span>
+                </div>
+                <div class="approval-file">D:\works\shared\release-notes.md <span class="outside-tag">不在 whdqh 目录内</span></div>
+                <div class="diff">
+<span class="ctx"># Release 2026-12-08</span>
+<span class="del">- token 过期返回 500</span>
+<span class="add">+ token 过期返回 401，并补充回归测试</span>
+                </div>
+                <div class="approval-actions">
+                  <button class="btn primary" onclick="decideOutside('once')"><svg class="ic"><use href="#i-check"/></svg>本次同意</button>
+                  <button class="btn" onclick="decideOutside('always')">总是允许</button>
+                  <button class="btn danger" onclick="decideOutside('deny')">不允许</button>
+                </div>
+                <div class="approval-note">「总是允许」只在当前工作区生效，且只匹配完全相同的操作；可随时在「模型权限」里撤销。</div>
+              </div>
+
+              <div class="approval-card" id="approvalInside" style="display:none">
+                <div class="approval-head">
+                  <div class="approval-title"><svg class="ic"><use href="#i-shield"/></svg>需要你批准 · 写入文件</div>
+                  <span class="approval-badge">永久等待 · 不会超时</span>
+                </div>
+                <div class="approval-file">src/auth/session.ts</div>
+                <div class="diff">
+<span class="ctx">  if (!session) {</span>
+<span class="del">-   throw new Error('invalid token');</span>
+<span class="add">+   throw new UnauthorizedError('TOKEN_EXPIRED');</span>
+<span class="ctx">  }</span>
+<span class="ctx">  return session.user;</span>
+                </div>
+                <div class="approval-actions">
+                  <button class="btn primary" onclick="toast('原型演示：已批准写入，本地才会真正落盘')"><svg class="ic"><use href="#i-check"/></svg>批准写入</button>
+                  <button class="btn" onclick="toast('原型演示：已拒绝，本地文件零改动')">拒绝</button>
+                  <button class="btn danger" onclick="toast('原型演示：已中止整个任务')">中止任务</button>
+                  <span class="approval-note">批准前本地文件字节不变</span>
+                </div>
+              </div>
+
+              <div class="sys-line" id="approvalStatusLine">工作区外操作 · 等待你的决定</div>
+            </div>
+            <div class="messages" id="freshThread" style="display:none">
+              <div class="msg-user" id="freshUser"></div>
+              <div class="msg-agent">
+                <div class="agent-badge" id="freshBadge">Cx</div>
+                <div class="msg-card">
+                  <div class="agent-line"><b id="freshAgentName">Codex</b><span class="sep">·</span><span id="freshModelName">GPT-5.3-Codex</span><span class="sep">·</span><span id="freshEffortName">High 思考强度</span></div>
+                  <div class="bubble">收到。我先读一下项目结构和相关文件，定位到最可能的改动点，再给你一个最小改动方案。写文件前会按当前权限策略处理：工作区内按所选权限执行，工作区外会先问你。</div>
+                  <div class="steps">
+                    <div class="step"><svg class="ic"><use href="#i-check"/></svg>已连接工作区 <b id="freshWsName">whdqh</b>，目录白名单校验通过</div>
+                    <div class="step pending"><svg class="ic"><use href="#i-refresh"/></svg>正在读取项目文件与相关测试…</div>
+                  </div>
+                </div>
+              </div>
+              <div class="sys-line">首条任务已发送 · 工作区已锁定</div>
+            </div>
+          </div>
+          <div class="composer-slot" id="activeComposerSlot"></div>
+        </section>
+
+        <!-- 空态 -->
+        <section class="screen" id="screen-empty">
+          <div class="empty-wrap">
+            <div class="empty-ill"><svg class="ic"><use href="#i-folder-plus"/></svg></div>
+            <h2>还没有工作区</h2>
+            <p>添加一个本地项目目录，Codex、Claude Code 等 7 个助手才能在里面干活。工作区只是授权目录：区内可免审批，区外操作仍会逐次询问你。</p>
+            <div class="empty-actions">
+              <button class="btn primary" onclick="openAddWs()"><svg class="ic"><use href="#i-folder-plus"/></svg>添加第一个工作区</button>
+              <button class="btn ghost" onclick="toast('原型演示：工作区安全边界说明')">了解安全边界</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Chat 模式 -->
+        <section class="screen" id="screen-chat">
+          <div class="active-scroll">
+            <div class="chat-header">
+              <div class="bot-avatar" style="background:#0F766E">家</div>
+              <div><h2>家庭医生</h2><p>家庭共享记忆 · 最近同步 2 分钟前</p></div>
+            </div>
+            <div class="chat-messages">
+              <div class="chat-bubble-user">爸这两天有点咳嗽，家里的止咳药和降压药能一起吃吗？</div>
+              <div class="chat-bubble-bot">不建议自行叠加。部分止咳药含伪麻黄碱，可能让血压升高，和降压药同用要特别小心。<br><br>先量一下血压；如果咳嗽持续或血压波动明显，尽快让医生当面看一下。我把这次问题记到家庭共享记忆里了，下次复诊可以直接问。</div>
+              <div class="chat-disclaimer">内容仅供参考，不能替代医生诊断。</div>
+              <div class="sys-line">已写入家庭共享记忆 · 家人可见</div>
+            </div>
+          </div>
+          <div class="chat-composer">
+            <div class="composer">
+              <textarea rows="2" placeholder="输入消息，或按住说话转文字后确认发送..."></textarea>
+              <div class="chat-tools">
+                <div class="chat-tools-left">
+                  <button class="icon-btn" title="添加图片"><svg class="ic"><use href="#i-image"/></svg></button>
+                  <button class="icon-btn" title="语音"><svg class="ic"><use href="#i-mic"/></svg></button>
+                  <span class="chat-mode-chip"><svg class="ic" style="width:11px;height:11px"><use href="#i-people"/></svg>家庭共享记忆</span>
+                </div>
+                <div class="chat-tools-right"><button class="send-btn" title="发送" onclick="toast('原型演示：聊天消息发送')"><svg class="ic"><use href="#i-arrow-up"/></svg></button></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  </div>
+</div>
+
+<div class="sheet-backdrop" id="sheetBackdrop"></div>
+
+<!-- ================= 共享 Code 输入条（在新建/会话中之间移动） ================= -->
+<div id="codeComposerShell" class="composer-shell">
+  <div class="composer" id="composerBox">
+    <textarea id="composerText" rows="2" placeholder="描述你要完成的开发任务，例如：修复登录接口在 token 过期时返回 500 的问题，并补一条回归测试…"></textarea>
+    <div class="composer-tools">
+      <div class="tools-left">
+        <button class="pill ws-pill" id="wsPill" title="切换工作区（仅首条消息前可切换）">
+          <svg class="ic"><use href="#i-folder"/></svg><span class="label" id="wsPillLabel">whdqh</span><svg class="ic chev"><use href="#i-chevron"/></svg>
+        </button>
+        <button class="pill subtle" id="wfPill" title="内置工作流技能">
+          <svg class="ic"><use href="#i-spark"/></svg><span class="label" id="wfPillLabel">自动分流</span><svg class="ic chev"><use href="#i-chevron"/></svg>
+        </button>
+      </div>
+      <div class="tools-right">
+        <button class="pill permission" id="permPill" title="模型权限"><svg class="ic"><use href="#i-shield"/></svg><span class="label" id="permPillLabel">需审批</span></button>
+        <button class="pill model" id="modelPill" title="选择 Agent、模型、思考强度与权限">
+          <span class="agent-mini" id="modelPillAgent" style="background:#111">Cx</span>
+          <span class="label" id="modelPillLabel">Codex · GPT-5.3-Codex</span>
+          <span class="effort" id="modelPillEffort">High</span>
+          <svg class="ic chev"><use href="#i-chevron"/></svg>
+        </button>
+        <button class="send-btn" id="sendBtn" title="发送"><svg class="ic"><use href="#i-arrow-up"/></svg></button>
+      </div>
+    </div>
+    <div class="composer-hint" id="composerHint"><svg class="ic"><use href="#i-shield"/></svg>写文件 / 执行命令前会暂停，永久等你远程审批</div>
+
+    <!-- 工作区浮层 -->
+    <div class="popover ws-pop" id="wsPop">
+      <div class="ws-pop-head" id="wsPopHead">切换到其他工作区（首条消息前可切换）</div>
+      <div id="wsPopList"></div>
+      <button class="ws-item" onclick="closePops();openAddWs()"><svg class="ic"><use href="#i-folder-plus"/></svg><div class="wi-meta"><span class="wi-name">添加工作区…</span><span class="wi-path">选择一个本地项目目录</span></div></button>
+    </div>
+
+    <!-- 工作流浮层 -->
+    <div class="popover wf-pop" id="wfPop">
+      <div class="wf-head">
+        <b>内置工作流技能（10 项）</b>
+        <small>会话中途也能切换，只影响后续消息；不用手敲 /wf 命令</small>
+      </div>
+      <div class="wf-list" id="wfList"></div>
+    </div>
+
+    <!-- 模型浮层 -->
+    <div class="popover model-pop" id="modelPop">
+      <div class="mp-head">
+        <div><b>7 大外部代码助手 · 本机状态</b><br><small id="modelPopSub">模型列表由所选 Agent 本机实时提供</small></div>
+        <span class="assumption">假设：取不到模型时显示不可用</span>
+      </div>
+      <div class="mp-cols">
+        <div class="mp-agents" id="mpAgents"></div>
+        <div class="mp-models">
+          <div class="mp-search"><svg class="ic"><use href="#i-search"/></svg><input id="modelSearch" placeholder="搜索模型…" /></div>
+          <div class="mp-list" id="mpModels"></div>
+        </div>
+        <div class="mp-side">
+          <div>
+            <h4>思考强度</h4>
+            <div id="mpEfforts"></div>
+          </div>
+          <div>
+            <h4>模型权限</h4>
+            <div id="mpPerms"></div>
+            <div style="margin-top:5px"><span class="assumption">假设：总是允许仅匹配完全相同操作，可随时撤销</span></div>
+          </div>
+          <div class="rule-box">
+            <div class="rule-box-head"><span>当前工作区 · 总是允许</span><span id="ruleCount">1 条</span></div>
+            <div class="rule-preview" id="rulePreview"></div>
+            <button class="rule-manage" onclick="openRules()">管理 / 撤销</button>
+          </div>
+        </div>
+      </div>
+      <div class="mp-foot">
+        <div class="left"><span class="assumption">假设：列表来自 Agent 本机</span><span id="modelPopFoot">Codex · 4 个模型</span></div>
+        <button class="btn primary" style="height:26px;font-size:9.5px" onclick="closePops();toast('原型演示：已应用 Agent / 模型 / 思考强度 / 权限')">完成</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 添加工作区弹窗 ================= -->
+<div class="overlay" id="addWsOverlay">
+  <div class="dialog">
+    <div class="dialog-head">
+      <div>
+        <h2>添加工作区</h2>
+        <p>选择一个本地项目目录，Code 会话将在这个目录内运行。工作区内按会话所选权限执行；工作区外操作仍会逐次询问。</p>
+      </div>
+      <button class="dialog-close" onclick="closeAddWs()"><svg class="ic"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="path-label"><span>项目目录</span><span class="assumption">假设：桌面端调系统原生选择器；网页端可粘贴路径</span></div>
+    <div class="path-box">
+      <svg class="ic"><use href="#i-folder"/></svg>
+      <input id="wsPathInput" value="D:\works\workspace\myProject\whdqh" />
+      <button class="browse" onclick="toast('桌面端会打开系统原生文件夹选择器')">浏览…</button>
+    </div>
+    <div class="recent-title">最近的目录</div>
+    <div class="recent-dirs">
+      <button class="recent-dir" onclick="pickRecent('D:\\works\\workspace\\myProject\\whdqh')"><svg class="ic"><use href="#i-folder"/></svg><span class="rd-name">D:\works\workspace\myProject\whdqh</span><span class="rd-tag">已添加</span></button>
+      <button class="recent-dir" onclick="pickRecent('D:\\works\\workspace\\obsidian-online')"><svg class="ic"><use href="#i-folder"/></svg><span class="rd-name">D:\works\workspace\obsidian-online</span><span class="rd-tag">已添加</span></button>
+      <button class="recent-dir" onclick="pickRecent('D:\\works\\workspace\\myProject\\new-demo')"><svg class="ic"><use href="#i-folder"/></svg><span class="rd-name">D:\works\workspace\myProject\new-demo</span><span class="rd-tag">新建</span></button>
+    </div>
+    <div class="dialog-note"><svg class="ic"><use href="#i-shield"/></svg><div>授权目录只代表「允许在这里工作」。完全访问下工作区内可免审批；工作区外操作仍会暂停，等你选择本次同意 / 总是允许 / 不允许。</div></div>
+    <div class="dialog-actions">
+      <button class="btn ghost" onclick="closeAddWs()">取消</button>
+      <button class="btn primary" onclick="confirmAddWs()"><svg class="ic"><use href="#i-folder-plus"/></svg>添加工作区</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 权限规则弹窗 ================= -->
+<div class="overlay" id="rulesOverlay">
+  <div class="dialog rules-dialog">
+    <div class="dialog-head">
+      <div>
+        <h2>权限规则</h2>
+        <p>这些是你选择「总是允许」后记住的工作区外操作。只匹配完全相同的操作；撤销后下次会重新询问。</p>
+      </div>
+      <button class="dialog-close" onclick="closeRules()"><svg class="ic"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="rules-filter">
+      <button class="active" data-rules-filter="current" id="rulesCurrentBtn">当前工作区 · whdqh</button>
+      <button data-rules-filter="all" id="rulesAllBtn">全部工作区</button>
+    </div>
+    <div class="rules-scope-note">规则按工作区隔离，只在添加它的工作区内生效。</div>
+    <div class="rules-list" id="rulesList"></div>
+    <div class="dialog-note"><svg class="ic"><use href="#i-shield"/></svg><div>规则按「工作区 + 工具 + 标准化绝对路径 + 完整命令」精确匹配，不支持通配符，避免一次放行扩大成永久大权限。</div></div>
+    <div class="dialog-actions"><button class="btn" onclick="closeRules()">关闭</button></div>
+  </div>
+</div>
+
+<div class="notes-card" id="notesCard">
+  <h3>本次改版 6 个要点 <span>点击右上角可收起</span></h3>
+  <ol class="notes-list">
+    <li><span class="num">1</span><div><b>顶部下拉切换「聊天 / 编程」</b>：切换后左侧整体换成工作区 + 会话列表，不再是单独一个「Code 远程工作台」入口。</div></li>
+    <li><span class="num">2</span><div><b>工作区有醒目的添加入口</b>：标题栏 + 号、底部虚线行、空态大按钮；每个工作区悬停出现「+」，点一下直接在该目录新建会话。</div></li>
+    <li><span class="num">3</span><div><b>新会话页可选 Agent / 模型 / 思考强度 / 权限</b>：模型列表按所选 Agent 本机实时拉取；Agent 不再锁定，对话中途也可切换并交接当前会话摘要。</div></li>
+    <li><span class="num">4</span><div><b>权限模型改成三段</b>：完全访问（工作区内免审批，工作区外逐次询问）、需审批、只读分析；工作区外可本次同意 / 总是允许 / 不允许，总是允许按工作区隔离且可随时撤销。</div></li>
+    <li><span class="num">5</span><div><b>工作区仅首条消息前可切换</b>：发出后输入框工作区胶囊变锁，顶部出现「工作区已锁定」；要换目录只能新建会话。</div></li>
+    <li><span class="num">6</span><div><b>wf 工作流固定在输入框左下角 + 手机端适配</b>：10 项都带一句中文说明；手机端侧栏收进抽屉，模型 / 工作流改用底部弹层，审批卡与输入条全宽。</div></li>
+  </ol>
+  <div class="notes-foot">其他假设：模型列表取不到时显示不可用；网页端添加工作区先粘贴绝对路径；手机端为本轮新增范围。点页面里的按钮都能真点。</div>
+</div>
+
+<button class="notes-toggle" id="notesToggle"><span class="badge">6</span>改动说明</button>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.prototype.slice.call((root || document).querySelectorAll(sel));
+
+  const AGENTS = [
+    { id:'codex', name:'Codex', short:'Cx', color:'#111114', ready:true, models:[
+      { id:'gpt-5.3-codex', name:'GPT-5.3-Codex', tag:'默认' },
+      { id:'gpt-5.2-codex', name:'GPT-5.2-Codex', tag:'稳定' },
+      { id:'gpt-5.2', name:'GPT-5.2', tag:'' },
+      { id:'gpt-5.1-codex-mini', name:'GPT-5.1-Codex-Mini', tag:'轻量' }
+    ]},
+    { id:'claude', name:'Claude Code', short:'Cl', color:'#D97757', ready:true, models:[
+      { id:'claude-opus-4-6', name:'Claude Opus 4.6', tag:'默认' },
+      { id:'claude-sonnet-4-6', name:'Claude Sonnet 4.6', tag:'均衡' },
+      { id:'claude-haiku-4-5', name:'Claude Haiku 4.5', tag:'快速' }
+    ]},
+    { id:'cursor', name:'Cursor', short:'Cu', color:'#1F2937', ready:true, models:[
+      { id:'composer-2', name:'Composer 2', tag:'默认' },
+      { id:'claude-opus-4-6', name:'Claude Opus 4.6', tag:'' },
+      { id:'gpt-5.3-codex', name:'GPT-5.3-Codex', tag:'' }
+    ]},
+    { id:'workbuddy', name:'WorkBuddy', short:'WB', color:'#94A3B8', ready:false, reason:'本机未检测到可用命令', models:[] },
+    { id:'agy', name:'agy', short:'ag', color:'#7C3AED', ready:true, models:[
+      { id:'gemini-3.1-pro', name:'Gemini 3.1 Pro', tag:'默认' },
+      { id:'gemini-3-flash', name:'Gemini 3 Flash', tag:'快速' }
+    ]},
+    { id:'dsh', name:'dsh', short:'ds', color:'#0EA5E9', ready:true, models:[
+      { id:'deepseek-v4.1', name:'DeepSeek V4.1', tag:'默认' },
+      { id:'deepseek-v4.1-flash', name:'DeepSeek V4.1 Flash', tag:'快速' },
+      { id:'glm-5.3', name:'GLM-5.3', tag:'' }
+    ]},
+    { id:'opencode', name:'OpenCode', short:'OC', color:'#0F766E', ready:true, models:[
+      { id:'opencode-go/deepseek-v4.1-flash', name:'DeepSeek V4.1 Flash', tag:'默认' },
+      { id:'opencode-go/claude-haiku-5-5', name:'Claude Haiku 5.5', tag:'快速' },
+      { id:'opencode-go/gpt-6-luna', name:'GPT-6 Luna', tag:'强力' }
+    ]}
+  ];
+
+  const WF_SKILLS = [
+    { id:'auto', name:'自动按工作流分流（默认）', pill:'自动分流', desc:'自动携带总入口门禁与双通道规则，由助手判断走修护轻量流还是新功能六阶段' },
+    { id:'wf-init', name:'wf-init · 老项目体检建档', pill:'wf-init', desc:'冷启动摸清老项目技术栈、验证命令与红线禁区，生成或刷新项目基线' },
+    { id:'wf-fix', name:'wf-fix · 修 Bug / 局部微调', pill:'wf-fix', desc:'理清现象与预期，先定位根因出轻量方案确认后再做最小修改与验证' },
+    { id:'wf-clarify', name:'wf-clarify · 需求澄清成稿', pill:'wf-clarify', desc:'梳理想法或既有需求材料，找出矛盾与缺口并沉淀大白话需求说明' },
+    { id:'wf-design', name:'wf-design · 方案设计与原型', pill:'wf-design', desc:'把需求转为大白话与技术方案、选型推荐卡片及三态交互原型' },
+    { id:'wf-plan', name:'wf-plan · 垂直切片规划', pill:'wf-plan', desc:'将方案拆解为可独立验收的垂直切片任务清单与 6 态进度账本' },
+    { id:'wf-execute', name:'wf-execute · 开发执行与验证', pill:'wf-execute', desc:'按切片小步实现、跑新鲜验证测试并维护进度账本与提测证据' },
+    { id:'wf-review', name:'wf-review · 双轴独立审查', pill:'wf-review', desc:'严格只读检查业务契约与工程安全底线，绝不修改项目源码' },
+    { id:'wf-ship', name:'wf-ship · 交付沉淀与交接', pill:'wf-ship', desc:'产出使用指南或发布回滚清单，校验脱敏并沉淀跨设备交接卡' },
+    { id:'none', name:'不使用工作流（自由对话）', pill:'自由对话', desc:'关闭工作流附加规范，直接按普通自由指令发给外部代码助手' }
+  ];
+
+  let workspaces = [
+    { id:'whdqh', name:'whdqh', path:'D:\\works\\workspace\\myProject\\whdqh', collapsed:false, sessions:[
+      { id:'s1', title:'修复登录接口 token 过期报错', time:'刚刚', status:'running' },
+      { id:'s2', title:'检查 skills 文档修改', time:'2 小时', status:'idle' },
+      { id:'s3', title:'检查技能设计优化点', time:'4 天', status:'idle' },
+      { id:'s4', title:'whdqh AI 编程工作流建设-ds...', time:'6 天', status:'idle' },
+      { id:'s5', title:'调度指挥概要设计生成', time:'8 天', status:'idle' }
+    ]},
+    { id:'obsidian', name:'obsidian-online', path:'D:\\works\\workspace\\obsidian-online', collapsed:false, sessions:[
+      { id:'s6', title:'知识库同步冲突排查', time:'昨天', status:'waiting' }
+    ]},
+    { id:'dsh', name:'dsh-public-space', path:'D:\\works\\workspace\\dsh-public-space', collapsed:false, sessions:[] }
+  ];
+
+  const state = {
+    demoState: 'normal',
+    mode: 'code',
+    screen: 'new',
+    activeWs: 'whdqh',
+    activeSessionId: null,
+    activeTitle: '新会话',
+    agent: 'codex',
+    model: 'gpt-5.3-codex',
+    effort: 'High',
+    permission: 'full',
+    workflow: 'auto',
+    locked: false,
+    openPop: null,
+    search: '',
+    outsideDecision: null,
+    rulesFilter: 'current',
+    alwaysRules: [
+      { id:'r1', wsId:'whdqh', op:'读取 C:\\Users\\liuya\\Documents\\家庭资料\\体检报告.pdf', scope:'本机 · 仅 whdqh', time:'昨天' },
+      { id:'r2', wsId:'obsidian', op:'执行命令 git push origin main', scope:'本机 · 仅 obsidian-online', time:'3 天前' }
+    ]
+  };
+
+  const EFFORTS = ['Default','Low','Medium','High','Max'];
+  const PERMISSIONS = [
+    { id:'full', name:'完全访问', sub:'工作区内免审批；工作区外逐次询问', icon:'i-shield', tag:'推荐' },
+    { id:'approval', name:'需审批', sub:'写文件 / 跑命令前都暂停等你批准', icon:'i-shield' },
+    { id:'readonly', name:'只读分析', sub:'只读代码，不写文件、不执行命令', icon:'i-eye' }
+  ];
+
+  function agentById(id) { return AGENTS.find(a => a.id === id) || AGENTS[0]; }
+  function modelById(agentId, modelId) {
+    const a = agentById(agentId);
+    return a.models.find(m => m.id === modelId) || a.models[0] || null;
+  }
+  function wsById(id) { return workspaces.find(w => w.id === id) || workspaces[0] || null; }
+  function currentWf() { return WF_SKILLS.find(w => w.id === state.workflow) || WF_SKILLS[0]; }
+  function currentPerm() { return PERMISSIONS.find(p => p.id === state.permission) || PERMISSIONS[0]; }
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+  }
+  function icon(id, cls) { return '<svg class="ic ' + (cls || '') + '"><use href="#' + id + '"/></svg>'; }
+
+  let toastTimer = null;
+  window.toast = function (msg) {
+    const el = $('#toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  };
+
+  /* ============ 侧栏渲染 ============ */
+  function renderSidebar() {
+    const list = $('#wsList');
+    if (!list) return;
+    if (state.demoState === 'empty') {
+      list.innerHTML = '<div class="side-empty"><b>还没有工作区</b>添加一个本地项目目录后，就能在这里新建 Code 会话。</div>';
+      $('#newBtn').disabled = true;
+      return;
+    }
+    $('#newBtn').disabled = state.mode !== 'code' ? false : false;
+    list.innerHTML = workspaces.map(ws => {
+      const isActive = ws.id === state.activeWs && state.mode === 'code';
+      const rows = [];
+      rows.push(
+        '<div class="ws-row ' + (isActive ? 'active ' : '') + (ws.collapsed ? 'collapsed' : '') + '" data-ws="' + ws.id + '">' +
+          icon('i-chevron','ws-chev') +
+          icon('i-folder','ws-folder') +
+          '<span class="ws-name" title="' + esc(ws.path) + '">' + esc(ws.name) + '</span>' +
+          '<span class="ws-count">' + ws.sessions.length + '</span>' +
+          '<span class="ws-actions">' +
+            '<button class="ws-action" data-more="' + ws.id + '" title="工作区菜单">' + icon('i-more') + '</button>' +
+            '<button class="ws-action" data-newin="' + ws.id + '" title="在此工作区新建会话">' + icon('i-plus') + '</button>' +
+          '</span>' +
+        '</div>'
+      );
+      if (!ws.collapsed) {
+        ws.sessions.forEach(s => {
+          const active = isActive && s.id === state.activeSessionId && state.screen === 'active';
+          const dot = s.status === 'running' ? '<span class="dot dot-running"></span>' :
+                      s.status === 'waiting' ? '<span class="dot dot-waiting"></span>' :
+                      s.status === 'error' ? '<span class="dot dot-error"></span>' : '';
+          rows.push(
+            '<div class="session-row ' + (active ? 'active' : '') + '" data-session="' + s.id + '" data-ws="' + ws.id + '">' +
+              dot + '<span class="s-title">' + esc(s.title) + '</span><span class="s-time">' + esc(s.time) + '</span>' +
+            '</div>'
+          );
+        });
+      }
+      return rows.join('');
+    }).join('');
+  }
+
+  function renderChips() {
+    const box = $('#wsChips');
+    if (!box) return;
+    if (state.demoState === 'empty') { box.innerHTML = ''; return; }
+    box.innerHTML = workspaces.map(ws =>
+      '<button class="ws-chip ' + (ws.id === state.activeWs ? 'active' : '') + '" data-chip="' + ws.id + '">' +
+        icon('i-folder') + esc(ws.name) + '<span class="count">' + ws.sessions.length + '</span>' +
+      '</button>'
+    ).join('');
+  }
+
+  /* ============ 顶部栏 ============ */
+  function renderTopbar() {
+    const crumbs = $('#crumbs');
+    const right = $('#topbarRight');
+    const offline = state.demoState === 'offline';
+    const lock = $('#lockChip');
+    if (state.mode === 'chat') {
+      crumbs.innerHTML = '<span>Chat</span><span class="crumb-sep">/</span><b>家庭医生</b>';
+      right.innerHTML = '<span class="memory-chip">' + icon('i-people') + '家庭共享记忆</span>';
+      return;
+    }
+    if (state.screen === 'empty' || state.demoState === 'empty') {
+      crumbs.innerHTML = '<span>Code</span><span class="crumb-sep">/</span><b>工作区</b>';
+      right.innerHTML = hostPillHtml(offline);
+      return;
+    }
+    if (state.screen === 'active') {
+      crumbs.innerHTML = '<span>Code</span><span class="crumb-sep">/</span><span>' + esc(wsById(state.activeWs).name) + '</span><span class="crumb-sep">/</span><b>' + esc(state.activeTitle || '新会话') + '</b>';
+      right.innerHTML = hostPillHtml(offline);
+      if (lock) lock.style.display = 'inline-flex';
+      return;
+    }
+    crumbs.innerHTML = '<span>Code</span><span class="crumb-sep">/</span><span>' + esc(wsById(state.activeWs).name) + '</span><span class="crumb-sep">/</span><b>新会话</b>';
+    right.innerHTML = hostPillHtml(offline);
+    if (lock) lock.style.display = 'none';
+  }
+
+  function hostPillHtml(offline) {
+    return '<div class="host-pill ' + (offline ? 'offline' : '') + '"><span class="dot"></span>' +
+      '<span>' + (offline ? '主力电脑离线' : '主力电脑在线') + '</span>' +
+      '<span class="muted">' + (offline ? '上次心跳 22:01' : '6/7 助手') + '</span>' +
+      icon('i-chevron') + '</div>';
+  }
+
+  /* ============ 输入条 ============ */
+  function renderComposer() {
+    const ws = wsById(state.activeWs);
+    const agent = agentById(state.agent);
+    const model = modelById(state.agent, state.model);
+    const offline = state.demoState === 'offline';
+    const wf = currentWf();
+    const perm = currentPerm();
+
+    $('#wsPillLabel').textContent = ws ? ws.name : '选择工作区';
+    const wsPill = $('#wsPill');
+    wsPill.classList.toggle('locked', state.locked);
+    wsPill.title = state.locked ? '已有对话，工作区已锁定；如需换目录请新建会话' : '切换工作区（仅首条消息前可切换）';
+    const lockIcon = wsPill.querySelector('use');
+    lockIcon.setAttribute('href', state.locked ? '#i-lock' : '#i-folder');
+
+    $('#wfPillLabel').textContent = wf.pill;
+    $('#permPillLabel').textContent = perm.name;
+    $('#modelPillAgent').textContent = agent.short;
+    $('#modelPillAgent').style.background = agent.color;
+    $('#modelPillLabel').textContent = agent.name + ' · ' + (model ? model.name : '无可用模型');
+    $('#modelPillEffort').textContent = state.effort === 'Default' ? '' : state.effort;
+
+    const send = $('#sendBtn');
+    send.disabled = offline || state.demoState === 'empty' || !workspaces.length;
+    const ta = $('#composerText');
+    ta.disabled = offline;
+    ta.placeholder = state.screen === 'active'
+      ? '继续补充需求，或让它解释某段改动…'
+      : '描述你要完成的开发任务，例如：修复登录接口在 token 过期时返回 500 的问题，并补一条回归测试…';
+    $('#composerBox').classList.toggle('composer-disabled', offline);
+    $('#composerHint').innerHTML = offline
+      ? icon('i-warn') + '主力电脑离线，请先开机连接（当前仅可浏览历史）'
+      : state.permission === 'full'
+        ? icon('i-shield') + '工作区内操作免审批；工作区外操作会暂停等你决定'
+        : state.permission === 'readonly'
+          ? icon('i-eye') + '只读分析：不会写文件或执行命令'
+          : icon('i-shield') + '所有写文件 / 命令前暂停，永久等你批准';
+    $('#hostChip').classList.toggle('offline', offline);
+    $('#hostChipText').textContent = offline ? '主力电脑离线' : '主力电脑在线';
+    $('#hostChipSub').textContent = offline ? '上次心跳 22:01' : '6/7 助手就绪';
+  }
+
+  function renderApproval() {
+    const auto = document.getElementById('insideAutoLine');
+    const outside = document.getElementById('approvalOutside');
+    const inside = document.getElementById('approvalInside');
+    const status = document.getElementById('approvalStatusLine');
+    if (!auto || !outside || !inside || !status) return;
+    const full = state.permission === 'full';
+    const readonly = state.permission === 'readonly';
+    auto.style.display = full ? 'flex' : 'none';
+    outside.style.display = full && !state.outsideDecision ? 'flex' : 'none';
+    inside.style.display = !full && !readonly ? 'flex' : 'none';
+    if (readonly) status.textContent = '只读分析 · 不会写文件或执行命令';
+    else if (state.outsideDecision === 'once') status.textContent = '已同意本次工作区外操作 · 助手继续';
+    else if (state.outsideDecision === 'always') status.textContent = '已总是允许 · 下次相同操作不再询问';
+    else if (state.outsideDecision === 'deny') status.textContent = '已拒绝本次操作 · 本地文件零改动';
+    else if (full) status.textContent = '工作区外操作 · 等待你的决定';
+    else status.textContent = '等待审批 · 助手已暂停，批准后继续';
+  }
+
+  window.decideOutside = function (kind) {
+    if (state.demoState === 'offline') { toast('主力电脑离线，恢复连接后再决定'); return; }
+    state.outsideDecision = kind;
+    if (kind === 'always') {
+      const ws = wsById(state.activeWs);
+      state.alwaysRules.unshift({
+        id: 'r' + Date.now(),
+        wsId: state.activeWs,
+        op: '写入 D:\\works\\shared\\release-notes.md',
+        scope: '本机 · 仅 ' + ws.name,
+        time: '刚刚'
+      });
+      toast('已记住规则（仅 ' + ws.name + '）：下次完全相同的操作不再询问');
+    } else if (kind === 'once') {
+      toast('已同意本次工作区外操作');
+    } else {
+      toast('已拒绝，本地文件零改动');
+    }
+    renderApproval();
+    renderModelPop();
+    renderRules();
+  };
+
+  function currentWsRules() {
+    return state.alwaysRules.filter(r => r.wsId === state.activeWs);
+  }
+
+  function renderRulesSummary() {
+    const count = $('#ruleCount');
+    const preview = $('#rulePreview');
+    if (!count || !preview) return;
+    const rules = currentWsRules();
+    count.textContent = rules.length + ' 条';
+    preview.innerHTML = rules.slice(0, 2).map(r =>
+      '<span class="rule-item">' + esc(r.op) + '</span>'
+    ).join('') || '<span class="rule-item">当前工作区暂无规则</span>';
+  }
+
+  function renderRules() {
+    const list = $('#rulesList');
+    if (!list) return;
+    const currentBtn = $('#rulesCurrentBtn');
+    const allBtn = $('#rulesAllBtn');
+    if (currentBtn) {
+      currentBtn.textContent = '当前工作区 · ' + wsById(state.activeWs).name;
+      currentBtn.classList.toggle('active', state.rulesFilter === 'current');
+    }
+    if (allBtn) allBtn.classList.toggle('active', state.rulesFilter === 'all');
+    const rules = state.rulesFilter === 'all' ? state.alwaysRules : currentWsRules();
+    if (!rules.length) {
+      list.innerHTML = '<div class="rules-empty">' + (state.rulesFilter === 'all' ? '还没有记住任何规则。' : '当前工作区还没有记住任何规则。') + '</div>';
+      return;
+    }
+    list.innerHTML = rules.map(r =>
+      '<div class="rule-row">' +
+        '<div class="rule-icon">' + icon(r.op.indexOf('执行') === 0 ? 'i-terminal' : 'i-folder') + '</div>' +
+        '<div class="rule-meta"><div class="rule-op">' + esc(r.op) + '</div><div class="rule-sub">' + esc(r.scope) + ' · ' + esc(r.time) + '</div></div>' +
+        '<button class="btn danger" onclick="revokeRule(\'' + r.id + '\')">撤销</button>' +
+      '</div>'
+    ).join('');
+  }
+
+  window.openRules = function () {
+    const el = $('#rulesOverlay');
+    if (!el) return;
+    state.rulesFilter = 'current';
+    el.classList.add('open');
+    renderRules();
+  };
+  window.closeRules = function () {
+    const el = $('#rulesOverlay');
+    if (el) el.classList.remove('open');
+  };
+  window.revokeRule = function (id) {
+    state.alwaysRules = state.alwaysRules.filter(r => r.id !== id);
+    renderRules();
+    renderRulesSummary();
+    toast('已撤销该规则，下次相同操作会重新询问');
+  };
+
+  function renderWsPop() {
+    const list = $('#wsPopList');
+    const head = $('#wsPopHead');
+    if (!list) return;
+    if (state.locked) {
+      head.textContent = '工作区已锁定';
+    } else {
+      head.textContent = '切换到其他工作区（首条消息前可切换）';
+    }
+    let html = '';
+    if (state.locked) {
+      html += '<div class="ws-lock-note">' + icon('i-lock') + '<span>已有对话，工作区不可再切换。要换目录，请在左侧工作区点「+」新建会话。</span></div>';
+    }
+    html += workspaces.map(ws => {
+      const active = ws.id === state.activeWs;
+      return '<button class="ws-item ' + (active ? 'active ' : '') + (state.locked ? 'disabled' : '') + '" data-wsselect="' + ws.id + '">' +
+        icon('i-folder') +
+        '<div class="wi-meta"><span class="wi-name">' + esc(ws.name) + '</span><span class="wi-path">' + esc(ws.path) + '</span></div>' +
+        (active ? icon('i-check','check') : '') +
+      '</button>';
+    }).join('');
+    list.innerHTML = html;
+  }
+
+  function renderWfList() {
+    const list = $('#wfList');
+    if (!list) return;
+    list.innerHTML = WF_SKILLS.map(w => {
+      const active = w.id === state.workflow;
+      return '<button class="wf-item ' + (active ? 'active' : '') + '" data-wf="' + w.id + '">' +
+        '<span class="wf-ic">' + icon(w.id === 'auto' ? 'i-spark' : 'i-code') + '</span>' +
+        '<span class="wf-meta"><span class="wf-name">' + esc(w.name) + '</span><span class="wf-desc">' + esc(w.desc) + '</span></span>' +
+        icon('i-check','check') +
+      '</button>';
+    }).join('');
+  }
+
+  function renderModelPop() {
+    const agents = $('#mpAgents');
+    const models = $('#mpModels');
+    const efforts = $('#mpEfforts');
+    const perms = $('#mpPerms');
+    if (!agents || !models) return;
+    const offline = state.demoState === 'offline';
+    const selectable = a => a.ready && !offline;
+
+    agents.innerHTML = AGENTS.map(a => {
+      const ready = selectable(a);
+      return '<button class="mp-agent ' + (a.id === state.agent ? 'active ' : '') + (ready ? '' : 'disabled') + '" data-agent="' + a.id + '">' +
+        '<span class="agent-avatar" style="background:' + (ready ? a.color : '#B4B4BE') + '">' + a.short + '</span>' +
+        '<span class="a-meta"><span class="a-name">' + a.name + '</span><span class="a-state">' + (onlineText(a, offline)) + '</span></span>' +
+        '<span class="a-dot"></span>' +
+      '</button>';
+    }).join('');
+
+    const agent = agentById(state.agent);
+    const filtered = agent.models.filter(m => !state.search || m.name.toLowerCase().indexOf(state.search.toLowerCase()) >= 0);
+    if (!agent.ready || offline) {
+      models.innerHTML = '<div class="mp-empty">' + (offline ? '主力电脑离线，恢复连接后才能读取模型列表。' : esc(agent.reason || '该助手当前不可用')) + '</div>';
+    } else if (!filtered.length) {
+      models.innerHTML = '<div class="mp-empty">没有匹配的模型</div>';
+    } else {
+      models.innerHTML = filtered.map(m =>
+        '<button class="mp-model ' + (m.id === state.model ? 'active' : '') + '" data-model="' + m.id + '">' +
+          '<span class="m-name">' + esc(m.name) + '</span>' +
+          (m.tag ? '<span class="m-tag">' + m.tag + '</span>' : '') +
+          icon('i-check','check') +
+        '</button>'
+      ).join('');
+    }
+
+    efforts.innerHTML = EFFORTS.map(e =>
+      '<button class="opt ' + (e === state.effort ? 'active' : '') + '" data-effort="' + e + '"><span class="radio"></span>' + e + (e === 'High' ? ' <span style="font-size:8.5px;color:var(--muted)">推荐</span>' : '') + '</button>'
+    ).join('');
+
+    perms.innerHTML = PERMISSIONS.map(p =>
+      '<button class="opt ' + (p.id === state.permission ? 'active ' : '') + '" data-perm="' + p.id + '">' +
+        icon(p.icon) + '<span>' + p.name + (p.tag ? ' <span class="opt-tag">' + p.tag + '</span>' : '') + '<span class="opt-sub">' + p.sub + '</span></span>' +
+      '</button>'
+    ).join('');
+
+    $('#modelPopSub').textContent = state.screen === 'active'
+      ? '可随时切换 Agent / 模型；切换 Agent 会交接当前会话摘要'
+      : '模型列表由 ' + agent.name + ' 本机实时提供';
+    $('#modelPopFoot').textContent = agent.ready && !offline ? (agent.name + ' · ' + agent.models.length + ' 个模型') : (offline ? '离线，暂不可用' : '本机不可用');
+    renderRulesSummary();
+  }
+
+  function onlineText(a, offline) {
+    if (offline) return '主机离线';
+    if (!a.ready) return a.reason || '不可用';
+    return '就绪 · 本机已登录';
+  }
+
+  /* ============ 屏幕渲染 ============ */
+  function renderScreens() {
+    $$('.screen').forEach(el => el.classList.remove('active'));
+    let id = 'screen-new';
+    if (state.demoState === 'empty') id = 'screen-empty';
+    else if (state.demoState === 'offline') id = 'screen-active';
+    else if (state.mode === 'chat') id = 'screen-chat';
+    else if (state.screen === 'active') id = 'screen-active';
+    else if (state.screen === 'empty') id = 'screen-empty';
+    const el = $('#' + id);
+    if (el) el.classList.add('active');
+
+    const shell = $('#codeComposerShell');
+    const inChat = state.mode === 'chat';
+    if (shell) shell.style.display = inChat || state.demoState === 'empty' ? 'none' : 'block';
+    if (shell && !inChat && state.demoState !== 'empty') {
+      const slot = state.screen === 'active' || state.demoState === 'offline'
+        ? $('#activeComposerSlot') : $('#newComposerSlot');
+      if (slot && shell.parentElement !== slot) slot.appendChild(shell);
+      shell.classList.toggle('active-shell', state.screen === 'active' || state.demoState === 'offline');
+    }
+    const byId = id => document.getElementById(id);
+    const offlineBanner = byId('offlineBanner');
+    const lockChip = byId('lockChip');
+    const newBtnLabel = byId('newBtnLabel');
+    const sideCode = byId('sideCode');
+    const sideChat = byId('sideChat');
+    const modeTitle = byId('modeTitle');
+    const modeSub = byId('modeSub');
+    const modeGlyph = byId('modeGlyph');
+    if (offlineBanner) offlineBanner.style.display = state.demoState === 'offline' ? 'flex' : 'none';
+    if (lockChip) lockChip.style.display = state.screen === 'active' && state.mode === 'code' ? 'inline-flex' : 'none';
+    $$('.approval-actions .btn').forEach(btn => { btn.disabled = state.demoState === 'offline'; });
+    if (newBtnLabel) newBtnLabel.textContent = state.mode === 'chat' ? '新建对话' : '新建会话';
+    if (sideCode) sideCode.style.display = state.mode === 'chat' ? 'none' : 'block';
+    if (sideChat) sideChat.style.display = state.mode === 'chat' ? 'block' : 'none';
+    if (modeTitle) modeTitle.textContent = state.mode === 'chat' ? '聊天 Chat' : '编程 Code';
+    if (modeSub) modeSub.textContent = state.mode === 'chat' ? '和助手、家人、群聊日常对话' : '选工作区，派活给外部代码助手';
+    if (modeGlyph) modeGlyph.innerHTML = icon(state.mode === 'chat' ? 'i-chat' : 'i-code');
+    $$('.mode-item').forEach(el => el.classList.toggle('selected', el.dataset.mode === state.mode));
+    $$('.proto-btn[data-state]').forEach(el => {
+      const active = el.dataset.state === state.demoState;
+      el.classList.toggle('active', active && state.demoState === 'normal');
+      el.classList.toggle('active-warn', active && state.demoState === 'empty');
+      el.classList.toggle('active-red', active && state.demoState === 'offline');
+    });
+    $$('.proto-btn[data-screen]').forEach(el => {
+      let active = false;
+      if (state.demoState === 'normal') {
+        if (el.dataset.screen === 'model') active = state.openPop === 'model';
+        else if (el.dataset.screen === 'chat') active = state.mode === 'chat';
+        else active = state.mode === 'code' && state.screen === el.dataset.screen;
+      }
+      el.classList.toggle('active', active);
+    });
+    updateSheetBackdrop();
+  }
+
+  function renderAll() {
+    renderSidebar();
+    renderChips();
+    renderTopbar();
+    renderComposer();
+    renderApproval();
+    renderWsPop();
+    renderWfList();
+    renderModelPop();
+    renderScreens();
+  }
+
+  /* ============ 交互 ============ */
+  function closeMenus() {
+    $('#modeMenu').classList.remove('open');
+  }
+  function closeDrawer() {
+    document.body.classList.remove('drawer-open');
+  }
+  function updateSheetBackdrop() {
+    const b = $('#sheetBackdrop');
+    if (!b) return;
+    b.classList.toggle('open', document.body.classList.contains('mobile-demo') && !!state.openPop);
+  }
+  function closePops() {
+    $$('.popover').forEach(el => el.classList.remove('open'));
+    state.openPop = null;
+    updateSheetBackdrop();
+  }
+  window.closePops = closePops;
+
+  function togglePop(name, anchor) {
+    const map = { model:'#modelPop', wf:'#wfPop', ws:'#wsPop' };
+    const el = $(map[name]);
+    if (!el) return;
+    const wasOpen = el.classList.contains('open');
+    closePops();
+    if (!wasOpen) {
+      el.classList.add('open');
+      state.openPop = name;
+      if (name === 'model') renderModelPop();
+      if (name === 'ws') renderWsPop();
+    }
+    renderScreens();
+  }
+
+  function openModelPop() {
+    closePops();
+    closeDrawer();
+    const el = $('#modelPop');
+    el.classList.add('open');
+    state.openPop = 'model';
+    renderModelPop();
+    renderScreens();
+  }
+  window.openModelPop = openModelPop;
+
+  function showNewSession(wsId) {
+    if (wsId) state.activeWs = wsId;
+    if (state.demoState === 'empty') { toast('请先添加一个工作区'); return; }
+    state.mode = 'code';
+    state.screen = 'new';
+    state.locked = false;
+    state.activeSessionId = null;
+    state.activeTitle = '新会话';
+    closePops();
+    closeMenus();
+    closeDrawer();
+    renderAll();
+    setTimeout(() => { const ta = $('#composerText'); if (ta) ta.focus(); }, 40);
+  }
+
+  function showDemoThread() {
+    const demo = $('#messages');
+    const fresh = $('#freshThread');
+    if (demo) demo.style.display = 'flex';
+    if (fresh) fresh.style.display = 'none';
+  }
+
+  function appendSystemLine(text) {
+    const fresh = $('#freshThread');
+    const wrap = fresh && fresh.style.display !== 'none' ? fresh : $('#messages');
+    if (!wrap) return;
+    const el = document.createElement('div');
+    el.className = 'sys-line';
+    el.textContent = text;
+    wrap.appendChild(el);
+    const sc = $('.active-scroll');
+    if (sc) sc.scrollTop = sc.scrollHeight;
+  }
+
+  function updateFreshAgent(agent, model) {
+    if ($('#freshBadge')) {
+      $('#freshBadge').textContent = agent.short;
+      $('#freshBadge').style.background = agent.color;
+    }
+    if ($('#freshAgentName')) $('#freshAgentName').textContent = agent.name;
+    if ($('#freshModelName')) $('#freshModelName').textContent = model ? model.name : '';
+    if ($('#freshEffortName')) $('#freshEffortName').textContent = state.effort === 'Default' ? '默认思考强度' : state.effort + ' 思考强度';
+  }
+
+  function showActiveSession(title, wsId, sessionId) {
+    if (wsId) state.activeWs = wsId;
+    state.mode = 'code';
+    state.screen = 'active';
+    state.locked = true;
+    state.activeSessionId = sessionId || 's1';
+    state.activeTitle = title || '修复登录接口 token 过期报错';
+    closePops();
+    closeMenus();
+    closeDrawer();
+    showDemoThread();
+    renderAll();
+    const sc = $('.active-scroll');
+    if (sc) sc.scrollTop = 0;
+  }
+
+  function showChat() {
+    state.mode = 'chat';
+    state.screen = 'chat';
+    closePops();
+    closeMenus();
+    closeDrawer();
+    renderAll();
+  }
+
+  function showEmpty() {
+    state.demoState = 'empty';
+    state.mode = 'code';
+    state.screen = 'empty';
+    closePops();
+    closeMenus();
+    closeDrawer();
+    renderAll();
+  }
+
+  function showOffline() {
+    state.demoState = 'offline';
+    state.mode = 'code';
+    state.screen = 'active';
+    state.locked = true;
+    state.activeSessionId = 's1';
+    state.activeTitle = '修复登录接口 token 过期报错';
+    closePops();
+    closeMenus();
+    closeDrawer();
+    showDemoThread();
+    renderAll();
+  }
+
+  function showNormal(screen) {
+    state.demoState = 'normal';
+    state.mode = 'code';
+    if (screen === 'active') {
+      state.screen = 'active';
+      state.locked = true;
+      state.activeSessionId = 's1';
+      state.activeTitle = '修复登录接口 token 过期报错';
+    } else {
+      state.screen = 'new';
+      state.locked = false;
+      state.activeSessionId = null;
+      state.activeTitle = '新会话';
+    }
+    closePops();
+    closeMenus();
+    closeDrawer();
+    if (screen === 'active') showDemoThread();
+    renderAll();
+    if (screen === 'model') {
+      state.screen = 'new';
+      renderAll();
+      setTimeout(openModelPop, 30);
+    }
+  }
+
+  window.openAddWs = function () {
+    if (state.demoState === 'offline') { toast('主力电脑离线，恢复连接后再添加工作区'); return; }
+    closeDrawer();
+    const overlay = $('#addWsOverlay');
+    overlay.classList.add('open');
+    const input = $('#wsPathInput');
+    if (input) input.setSelectionRange(0, 0);
+  };
+  window.closeAddWs = function () {
+    $('#addWsOverlay').classList.remove('open');
+  };
+  window.pickRecent = function (path) {
+    $('#wsPathInput').value = path;
+  };
+  window.confirmAddWs = function () {
+    const raw = ($('#wsPathInput').value || '').trim();
+    if (!raw) { toast('请填写项目目录的绝对路径'); return; }
+    const name = raw.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '未命名工作区';
+    const existing = workspaces.find(w => w.path.toLowerCase() === raw.toLowerCase());
+    if (!existing) {
+      workspaces.push({ id: 'ws-' + Date.now(), name: name, path: raw, collapsed: false, sessions: [] });
+      state.activeWs = workspaces[workspaces.length - 1].id;
+    } else {
+      state.activeWs = existing.id;
+    }
+    state.demoState = 'normal';
+    state.mode = 'code';
+    state.screen = 'new';
+    state.locked = false;
+    state.activeTitle = '新会话';
+    closeAddWs();
+    renderAll();
+    toast('已添加工作区：' + name);
+  };
+
+  function sendCurrent() {
+    if (state.demoState === 'offline') { toast('主力电脑离线，请先开机连接'); return; }
+    if (!workspaces.length) { toast('请先添加一个工作区'); return; }
+    const ta = $('#composerText');
+    const text = (ta.value || '').trim() || '修复登录接口在 token 过期时返回 500 的问题，并补一条回归测试。';
+    if (state.mode === 'chat') return;
+    if (state.screen === 'new') {
+      const ws = wsById(state.activeWs);
+      const agent = agentById(state.agent);
+      const model = modelById(state.agent, state.model);
+      const title = text.replace(/\s+/g, ' ').slice(0, 18) + (text.length > 18 ? '…' : '');
+      const newSessionId = 'demo-' + Date.now();
+      ws.sessions.unshift({ id: newSessionId, title: title, time: '刚刚', status: 'running' });
+      state.activeSessionId = newSessionId;
+      state.activeTitle = title;
+      state.screen = 'active';
+      state.locked = true;
+      ta.value = '';
+      const demo = $('#messages');
+      const fresh = $('#freshThread');
+      if (demo) demo.style.display = 'none';
+      if (fresh) fresh.style.display = 'flex';
+      if ($('#freshUser')) $('#freshUser').textContent = text;
+      updateFreshAgent(agent, model);
+      if ($('#freshWsName')) $('#freshWsName').textContent = ws.name;
+      renderAll();
+      const sc = $('.active-scroll');
+      if (sc) sc.scrollTop = 0;
+      toast('已在新会话中发送 · 工作区已锁定');
+      return;
+    }
+    // 已有会话：追加一条演示消息
+    const freshPanel = $('#freshThread');
+    const wrap = freshPanel && freshPanel.style.display !== 'none' ? freshPanel : $('#messages');
+    if (wrap) {
+      const u = document.createElement('div');
+      u.className = 'msg-user';
+      u.textContent = text;
+      wrap.appendChild(u);
+      const a = document.createElement('div');
+      a.className = 'msg-agent';
+      a.innerHTML = '<div class="agent-badge">Cx</div><div class="msg-card"><div class="agent-line"><b>Codex</b><span class="sep">·</span>收到，继续处理</div><div class="bubble">收到。我先按你补充的要求继续排查，写入前仍会停下来等你批准。</div></div>';
+      wrap.appendChild(a);
+    }
+    ta.value = '';
+    toast('已发送（原型演示）');
+  }
+
+  /* ============ 事件绑定 ============ */
+  $('#modeSwitch').addEventListener('click', e => {
+    e.stopPropagation();
+    const menu = $('#modeMenu');
+    const open = menu.classList.contains('open');
+    closeMenus();
+    if (!open) menu.classList.add('open');
+    closePops();
+  });
+  $('#modeMenu').addEventListener('click', e => {
+    const item = e.target.closest('.mode-item');
+    if (!item) return;
+    closeMenus();
+    if (item.dataset.mode === 'chat') showChat();
+    else showNewSession();
+  });
+
+  $('#newBtn').addEventListener('click', () => {
+    if (state.demoState === 'empty') { toast('请先添加一个工作区'); openAddWs(); return; }
+    if (state.mode === 'chat') { toast('原型演示：新的聊天会话'); return; }
+    showNewSession();
+  });
+
+  $('#wsList').addEventListener('click', e => {
+    const plus = e.target.closest('[data-newin]');
+    if (plus) {
+      e.stopPropagation();
+      showNewSession(plus.dataset.newin);
+      toast('已在该工作区新建会话');
+      return;
+    }
+    const more = e.target.closest('[data-more]');
+    if (more) { e.stopPropagation(); toast('原型演示：工作区菜单（接入工作流 / 重命名 / 取消授权）'); return; }
+    const row = e.target.closest('.ws-row');
+    if (row) {
+      const ws = wsById(row.dataset.ws);
+      if (ws) { ws.collapsed = !ws.collapsed; renderSidebar(); }
+      return;
+    }
+    const session = e.target.closest('[data-session]');
+    if (session) {
+      const wsId = session.dataset.ws;
+      const t = session.querySelector('.s-title').textContent;
+      showActiveSession(t, wsId, session.dataset.session);
+    }
+  });
+
+  $('#wsChips').addEventListener('click', e => {
+    const chip = e.target.closest('[data-chip]');
+    if (!chip) return;
+    state.activeWs = chip.dataset.chip;
+    state.locked = false;
+    state.screen = 'new';
+    renderAll();
+  });
+
+  $('#addWsIcon').addEventListener('click', openAddWs);
+  $('#addWsRow').addEventListener('click', openAddWs);
+
+  $('#wsPill').addEventListener('click', e => {
+    e.stopPropagation();
+    togglePop('ws');
+  });
+  $('#wfPill').addEventListener('click', e => {
+    e.stopPropagation();
+    togglePop('wf');
+  });
+  $('#modelPill').addEventListener('click', e => {
+    e.stopPropagation();
+    togglePop('model');
+  });
+  $('#permPill').addEventListener('click', e => {
+    e.stopPropagation();
+    togglePop('model');
+  });
+
+  $('#wsPopList').addEventListener('click', e => {
+    const item = e.target.closest('[data-wsselect]');
+    if (!item) return;
+    if (state.locked) { toast('已有对话，工作区已锁定；请新建会话再换目录'); return; }
+    state.activeWs = item.dataset.wsselect;
+    closePops();
+    renderAll();
+    toast('已切换到工作区：' + wsById(state.activeWs).name);
+  });
+
+  $('#wfList').addEventListener('click', e => {
+    const item = e.target.closest('[data-wf]');
+    if (!item) return;
+    state.workflow = item.dataset.wf;
+    closePops();
+    renderAll();
+    toast('工作流：' + currentWf().name);
+  });
+
+  $('#modelPop').addEventListener('click', e => {
+    e.stopPropagation();
+    const agentBtn = e.target.closest('[data-agent]');
+    if (agentBtn) {
+      const a = agentById(agentBtn.dataset.agent);
+      if (!a.ready || state.demoState === 'offline') { toast(a.reason || '主力电脑离线，该助手当前不可用'); return; }
+      const prev = agentById(state.agent);
+      const switching = state.screen === 'active' && state.mode === 'code' && a.id !== state.agent;
+      state.agent = a.id;
+      state.model = a.models[0] ? a.models[0].id : '';
+      state.search = '';
+      $('#modelSearch').value = '';
+      renderModelPop();
+      renderComposer();
+      renderApproval();
+      if (switching) {
+        updateFreshAgent(a, modelById(a.id, state.model));
+        appendSystemLine('已切换 Agent：' + prev.name + ' → ' + a.name + ' · 当前会话摘要已交接，继续执行');
+        toast('已切换到 ' + a.name + '，会话上下文已交接');
+      }
+      return;
+    }
+    const modelBtn = e.target.closest('[data-model]');
+    if (modelBtn) {
+      state.model = modelBtn.dataset.model;
+      renderModelPop();
+      renderComposer();
+      return;
+    }
+    const effortBtn = e.target.closest('[data-effort]');
+    if (effortBtn) {
+      state.effort = effortBtn.dataset.effort;
+      renderModelPop();
+      renderComposer();
+      return;
+    }
+    const permBtn = e.target.closest('[data-perm]');
+    if (permBtn) {
+      state.permission = permBtn.dataset.perm;
+      state.outsideDecision = null;
+      renderModelPop();
+      renderComposer();
+      renderApproval();
+      toast('模型权限：' + currentPerm().name);
+      return;
+    }
+  });
+
+  $('#modelSearch').addEventListener('input', e => {
+    state.search = e.target.value || '';
+    renderModelPop();
+  });
+
+  $('#sendBtn').addEventListener('click', sendCurrent);
+  $('#composerText').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendCurrent();
+    }
+  });
+
+  $('#hostChip').addEventListener('click', () => {
+    if (state.mode === 'code') openModelPop();
+    else toast('聊天模式不涉及外部代码助手');
+  });
+
+  $('#mobileMenuBtn').addEventListener('click', e => {
+    e.stopPropagation();
+    document.body.classList.toggle('drawer-open');
+  });
+  $('#drawerBackdrop').addEventListener('click', closeDrawer);
+  $('#sheetBackdrop').addEventListener('click', () => {
+    closePops();
+    renderScreens();
+  });
+  $$('[data-device]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const mobile = btn.dataset.device === 'mobile';
+      document.body.classList.toggle('mobile-demo', mobile);
+      $$('[data-device]').forEach(b => b.classList.toggle('active', b === btn));
+      closeDrawer();
+      closePops();
+      closeMenus();
+      renderScreens();
+      updateSheetBackdrop();
+    });
+  });
+  $('#rulesOverlay').addEventListener('click', e => {
+    if (e.target === $('#rulesOverlay')) closeRules();
+    const filterBtn = e.target.closest('[data-rules-filter]');
+    if (filterBtn) {
+      state.rulesFilter = filterBtn.dataset.rulesFilter;
+      renderRules();
+    }
+  });
+
+  $('#notesBtn').addEventListener('click', () => {
+    const card = $('#notesCard');
+    card.classList.toggle('open');
+  });
+  $('#notesToggle').addEventListener('click', () => {
+    $('#notesCard').classList.toggle('open');
+  });
+
+  $('#addWsOverlay').addEventListener('click', e => {
+    if (e.target === $('#addWsOverlay')) closeAddWs();
+  });
+  $('#wsPathInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') confirmAddWs();
+  });
+
+  $$('.proto-btn[data-state]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const s = btn.dataset.state;
+      if (s === 'empty') showEmpty();
+      else if (s === 'offline') showOffline();
+      else showNormal('new');
+    });
+  });
+  $$('.proto-btn[data-screen]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const s = btn.dataset.screen;
+      if (s === 'chat') { showNormal('new'); showChat(); }
+      else if (s === 'model') showNormal('model');
+      else if (s === 'active') showNormal('active');
+      else showNormal('new');
+    });
+  });
+
+  document.addEventListener('click', e => {
+    if (!e.target.closest('.mode-wrap')) closeMenus();
+    if (!e.target.closest('.composer') && !e.target.closest('#modelPop') && !e.target.closest('#wfPop') && !e.target.closest('#wsPop')) {
+      if (state.openPop) { closePops(); renderScreens(); }
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { closeMenus(); closePops(); closeDrawer(); closeAddWs(); closeRules(); $('#notesCard').classList.remove('open'); renderScreens(); }
+  });
+
+  // 初始渲染
+  renderAll();
+  // 初始把输入条放进新会话槽
+  const initialSlot = $('#newComposerSlot');
+  const shell = $('#codeComposerShell');
+  if (initialSlot && shell.parentElement !== initialSlot) initialSlot.appendChild(shell);
+})();
+</script>
+</body>
+</html>

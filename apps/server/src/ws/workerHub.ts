@@ -2,7 +2,7 @@
  * 主力电脑反向长连网关（apps/server /ws/worker）
  * 职责：
  * 1) 使用固定时间对比校验 X-Worker-Token 认证，拒绝未授权接入；
- * 2) 维护单机在线状态、6 大外部助手快照与 45s 心跳超时检测；
+ * 2) 维护单机在线状态、7 大外部助手快照与 45s 心跳超时检测；
  * 3) 断线或超时瞬间将全部 running/waiting_approval 会话与挂起审批标记为 interrupted_offline，
  *    并仅向 role==='owner' 推送 worker.status / code.stream / code.approval.* 事件（严禁向普通家人暴露）。
  */
@@ -57,7 +57,7 @@ function safeTokenEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ba, bb);
 }
 
-/** 构造默认 6 助手离线占位快照，保证前端始终完整展示 6 个外部助手条目 */
+/** 构造默认 7 助手离线占位快照，保证前端始终完整展示 7 个外部助手条目 */
 export function buildDefaultAgentsStatus(
   raw?: Record<string, Partial<CodeAgentStatusDto>>
 ): Record<CodeAgentId, CodeAgentStatusDto> {

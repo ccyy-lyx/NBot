@@ -14,7 +14,7 @@ import {
   validateAndLoadWorkflowBundle,
 } from '../src/index.js';
 
-describe('S9 本地 Worker：目录白名单、内置 coding_flow 零污染与 6 助手 ACP 协议验证', () => {
+describe('S9 本地 Worker：目录白名单、内置 coding_flow 零污染与 7 助手 ACP 协议验证', () => {
   // 场景：PathGuard 严格拦断 ../ 越界访问与未授权目录
   it('PathGuard 放行授权目录内部文件并硬拦截 ../ 逃逸与未授权路径', () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-pg-'));
@@ -166,8 +166,8 @@ describe('S9 本地 Worker：目录白名单、内置 coding_flow 零污染与 6
     }
   });
 
-  // 场景：6 大外部代码助手全部注册探测且隔离失败 + 真实子进程 JSON-RPC 2.0 ACP 协议往返与敏感权限拦截
-  it('6 大助手适配器 detect() 全部正常返回且真实 stdio ACP 协议与权限回调往返闭环', async () => {
+  // 场景：7 大外部代码助手全部注册探测且隔离失败 + 真实子进程 JSON-RPC 2.0 ACP 协议往返与敏感权限拦截
+  it('7 大助手适配器 detect() 全部正常返回且真实 stdio ACP 协议与权限回调往返闭环', async () => {
     const registry = createAdapterRegistry();
     expect(Object.keys(registry).sort()).toEqual([...CODE_AGENT_IDS].sort());
 
