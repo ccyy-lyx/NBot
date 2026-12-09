@@ -11,6 +11,7 @@ import {
   CodeSendMessageReqSchema,
   CodeSessionCreateReqSchema,
   CodeSessionSettingsReqSchema,
+  CodeSessionSwitchAgentReqSchema,
   createSuccess,
   ErrorCode,
   UuidSchema,
@@ -167,6 +168,97 @@ export function registerCodeRoutes(
   workerHub: WorkerHub,
   options: CodeRoutesOptions = {}
 ): void {
+  /** M9 S4a：用确定性模板生成 Agent 交接摘要（不调用大模型、不含密钥、最长 4KB） */
+  async function buildHandoffSummary(
+    session: SessionJoinedRow & { project_abs_path: string }
+  ): Promise<string> {
+    const truncate = (text: string, max: number) =>
+      text.length > max ? `${text.slice(0, max)}…` : text;
+    const messages = await dbContext.query<{
+      sender_type: string;
+      content: string;
+    }>(
+      `SELECT sender_type, content FROM code_messages
+       WHERE code_session_id = $1
+       ORDER BY created_at DESC
+       LIMIT 20`,
+      [session.id]
+    );
+    const ownerMessages = messages
+      .filter((m) => m.sender_type === 'owner')
+      .slice(0, 4)
+      .reverse();
+    const agentMessages = messages
+      .filter((m) => m.sender_type === 'agent')
+      .slice(0, 3)
+      .reverse();
+    const approvals = await dbContext.query<{
+      action_type: string;
+      target_path: string | null;
+      command_text: string | null;
+    }>(
+      `SELECT action_type, target_path, command_text FROM code_approvals
+       WHERE code_session_id = $1 AND status = 'approved'
+       ORDER BY decided_at DESC
+       LIMIT 8`,
+      [session.id]
+    );
+    const previous = await dbContext.query<{
+      from_agent_id: string;
+      to_agent_id: string;
+    }>(
+      `SELECT from_agent_id, to_agent_id FROM code_session_handoffs
+       WHERE code_session_id = $1
+       ORDER BY created_at DESC
+       LIMIT 3`,
+      [session.id]
+    );
+    const permissionLabel =
+      session.permission_mode === 'full'
+        ? '完全访问（工作区内免审批，工作区外逐次询问）'
+        : session.permission_mode === 'readonly'
+          ? '只读分析（不写文件、不执行命令）'
+          : '需审批（工作区内与工作区外均逐次审批）';
+    const lines: string[] = [
+      '你是接手 NBot Code 会话的外部代码助手。以下是由 NBot 生成的交接摘要：',
+      `- 工作区：${session.project_abs_path}`,
+      `- 会话标题：${session.title}`,
+      `- 当前权限：${permissionLabel}`,
+      `- 当前工作流：${session.active_workflow_skill}`,
+    ];
+    if (ownerMessages.length > 0) {
+      lines.push('- 原任务/最近用户消息：');
+      ownerMessages.forEach((m, i) => {
+        lines.push(`  ${i + 1}. ${truncate(m.content, 400)}`);
+      });
+    }
+    if (agentMessages.length > 0) {
+      lines.push('- 前一位助手最近进展：');
+      agentMessages.forEach((m, i) => {
+        lines.push(`  ${i + 1}. ${truncate(m.content, 400)}`);
+      });
+    }
+    if (approvals.length > 0) {
+      lines.push('- 已批准的改动：');
+      approvals.forEach((a) => {
+        lines.push(
+          `  - ${a.action_type}: ${a.target_path ?? a.command_text ?? ''}`
+        );
+      });
+    }
+    if (previous.length > 0) {
+      lines.push(
+        `- 此前切换：${previous
+          .map((p) => `${p.from_agent_id}→${p.to_agent_id}`)
+          .join('；')}`
+      );
+    }
+    lines.push(
+      '请在以上基础上继续，不要重复已经完成的改动；写文件或执行命令仍按当前权限策略处理。'
+    );
+    return truncate(lines.join('\n'), 4000);
+  }
+
   // 1. 查询主力电脑在线状态、7 助手状态与授权项目目录（仅主人）
   app.get(
     '/api/v1/code/status',
@@ -726,6 +818,212 @@ export function registerCodeRoutes(
     }
   );
 
+  // 5.4 M9 S4a：Agent 中途切换（保留会话，生成摘要交接；运行中/待审批时禁止）
+  app.post(
+    '/api/v1/code/sessions/:id/switch-agent',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = CodeSessionSwitchAgentReqSchema.parse(request.body);
+
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Cannot switch agent while worker is offline',
+          userMessage: '主力电脑离线，请先开机连接',
+        });
+      }
+
+      const sessionRows = await dbContext.query<
+        SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
+      >(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                p.worker_node_id,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      const session = sessionRows[0];
+      if (!session) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      if (session.status === 'running' || session.status === 'waiting_approval') {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.SESSION_BUSY,
+          message: `Cannot switch agent while session is ${session.status}`,
+          userMessage:
+            session.status === 'waiting_approval'
+              ? '当前有等待处理的审批，请先处理后再切换 Agent'
+              : '当前任务仍在执行，请等这一轮结束再切换 Agent',
+        });
+      }
+      const pending = await dbContext.query<{ id: string }>(
+        `SELECT id FROM code_approvals
+         WHERE code_session_id = $1 AND status = 'pending' LIMIT 1`,
+        [id]
+      );
+      if (pending.length > 0) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.PENDING_APPROVAL,
+          message: `Session ${id} still has pending approvals`,
+          userMessage: '当前有等待处理的审批，请先处理后再切换 Agent',
+        });
+      }
+      if (body.agentId === session.agent_id) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Target agent is already active',
+          userMessage: '该会话已在使用此助手，可直接调整模型或思考强度',
+        });
+      }
+
+      const activeNodeId = workerHub.getActiveNodeId() ?? session.worker_node_id;
+      const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
+        `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
+         FROM worker_nodes WHERE id = $1`,
+        [activeNodeId]
+      );
+      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const targetAgent = agents[body.agentId];
+      if (!targetAgent?.ready) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Agent ${body.agentId} is not ready`,
+          userMessage: `所选外部代码助手（${targetAgent?.name ?? body.agentId}）在主力电脑上当前不可用`,
+        });
+      }
+      const modelId = body.modelId?.trim() || null;
+      const reasoningEffort = body.reasoningEffort?.trim() || null;
+      const availableModels = targetAgent.models ?? [];
+      if (
+        modelId &&
+        availableModels.length > 0 &&
+        !availableModels.some((m) => m.id === modelId)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Model ${modelId} is not available for agent ${body.agentId}`,
+          userMessage: '所选模型不在该助手当前可用模型列表中',
+        });
+      }
+      const availableEfforts = targetAgent.reasoningEfforts ?? [];
+      if (
+        reasoningEffort &&
+        availableEfforts.length > 0 &&
+        !availableEfforts.includes(reasoningEffort)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Reasoning effort ${reasoningEffort} is not supported`,
+          userMessage: '所选思考强度不被该助手支持',
+        });
+      }
+
+      const summaryText = await buildHandoffSummary(session);
+      const fromAgentName = agents[session.agent_id]?.name ?? session.agent_id;
+      const actorId = request.authUser?.id;
+
+      const switched = await dbContext.withTransaction(async (tx) => {
+        const handoffRows = await tx.query<{ id: string }>(
+          `INSERT INTO code_session_handoffs
+             (code_session_id, from_agent_id, to_agent_id, summary_text)
+           VALUES ($1, $2, $3, $4)
+           RETURNING id`,
+          [id, session.agent_id, body.agentId, summaryText]
+        );
+        const systemRows = await tx.query<
+          CodeMessageRow & Record<string, unknown>
+        >(
+          `INSERT INTO code_messages
+             (code_session_id, sender_type, workflow_skill, content, events_json)
+           VALUES ($1, 'system', $2, $3, '[]'::jsonb)
+           RETURNING id, code_session_id, sender_type, workflow_skill, content,
+                     events_json, client_msg_id, created_at`,
+          [
+            id,
+            session.active_workflow_skill,
+            `已切换 Agent：${fromAgentName} → ${targetAgent.name}，会话摘要已交接`,
+          ]
+        );
+        await tx.query(
+          `UPDATE code_sessions
+           SET agent_id = $2, model_id = $3, reasoning_effort = $4,
+               external_session_ref = NULL, agent_switched_at = NOW(),
+               status = 'idle', updated_at = NOW()
+           WHERE id = $1`,
+          [id, body.agentId, modelId, reasoningEffort]
+        );
+        if (actorId) {
+          await tx.query(
+            `INSERT INTO code_permission_audit
+               (worker_node_id, project_id, code_session_id, actor_user_id, event_type, metadata)
+             VALUES ($1, $2, $3, $4, 'agent_switched', $5::jsonb)`,
+            [
+              activeNodeId,
+              session.project_id,
+              id,
+              actorId,
+              JSON.stringify({
+                from: session.agent_id,
+                to: body.agentId,
+                handoffId: handoffRows[0].id,
+              }),
+            ]
+          );
+        }
+        return { handoffId: handoffRows[0].id, systemMessage: systemRows[0] };
+      });
+
+      if (workerHub.isOnline()) {
+        try {
+          workerHub.sendToWorker('code.session_settings', {
+            sessionId: id,
+            projectId: session.project_id,
+            modelId,
+            reasoningEffort,
+            permissionMode: session.permission_mode,
+            workflowSkill: session.active_workflow_skill,
+          });
+        } catch {
+          // 重连后以会话记录为准
+        }
+      }
+
+      const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      return createSuccess({
+        session: toSessionDto(loaded[0]),
+        handoffId: switched.handoffId,
+        systemMessage: toMessageDto(switched.systemMessage),
+      });
+    }
+  );
+
   // 6. 读取 Code 会话历史消息（主力电脑离线时依然完整可读）
   app.get(
     '/api/v1/code/sessions/:id/messages',
@@ -812,6 +1110,30 @@ export function registerCodeRoutes(
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
 
+      // M9 S4a：切换 Agent 后，仅在下一条用户消息携带一次交接摘要；之后不重复灌入
+      const lastHandoff = await dbContext.query<{
+        summary_text: string;
+        created_at: Date | string;
+      }>(
+        `SELECT summary_text, created_at FROM code_session_handoffs
+         WHERE code_session_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [id]
+      );
+      let handoffSummary: string | undefined;
+      if (lastHandoff[0]) {
+        const laterOwnerMessage = await dbContext.query<{ id: string }>(
+          `SELECT id FROM code_messages
+           WHERE code_session_id = $1 AND sender_type = 'owner' AND created_at > $2
+           LIMIT 1`,
+          [id, lastHandoff[0].created_at]
+        );
+        if (laterOwnerMessage.length === 0) {
+          handoffSummary = lastHandoff[0].summary_text;
+        }
+      }
+
       // 原子防并发双击幂等：依赖唯一部分索引 uq_code_msg_client + ON CONFLICT DO NOTHING，绝不撞 23505 抛 500
       const txResult = await dbContext.withTransaction(async (tx) => {
         const inserted = await tx.query<CodeMessageRow & Record<string, unknown>>(
@@ -866,6 +1188,7 @@ export function registerCodeRoutes(
           prompt: trimmed,
           workflowSkill: effectiveSkill,
           permissionMode: session.permission_mode,
+          handoffSummary,
         });
       } catch (err) {
         await dbContext

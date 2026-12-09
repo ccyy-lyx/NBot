@@ -385,9 +385,17 @@ export class WorkerClient {
       }
 
       // 内存中包装 coding_flow 规范（红线 4：严禁向目标目录写入任何工作流文件）
+      // M9 S4a：Agent 切换后的第一条消息先注入交接摘要，让新助手接上原任务上下文
+      const handoffSummary =
+        typeof payload.handoffSummary === 'string'
+          ? payload.handoffSummary
+          : '';
+      const promptForAgent = handoffSummary
+        ? `${handoffSummary}\n\n用户新消息：\n${userPrompt}`
+        : userPrompt;
       const wrapped = buildWorkflowWrappedPrompt({
         cwd: safeCwd,
-        userPrompt,
+        userPrompt: promptForAgent,
         workflowSkill,
         bundle: this.bundle,
       });
