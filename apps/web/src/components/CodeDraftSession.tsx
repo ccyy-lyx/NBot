@@ -273,6 +273,20 @@ export function CodeDraftSession({
             </p>
           </div>
 
+          {!online && (
+            <div
+              role="status"
+              className="rounded-2xl border px-3 py-2 text-[11px] text-center"
+              style={{
+                backgroundColor: 'var(--warn-bg)',
+                color: 'var(--warn-text)',
+                borderColor: 'var(--warn-border)',
+              }}
+            >
+              主力电脑离线，请先开机连接；当前可以查看工作区与历史，但暂时不能添加工作区或发送任务。
+            </div>
+          )}
+
           {projects.length === 0 ? (
             <div
               className="rounded-3xl border px-5 py-6 flex flex-col items-center gap-3 text-center"
@@ -295,7 +309,9 @@ export function CodeDraftSession({
               <button
                 type="button"
                 onClick={onAddWorkspace}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold cursor-pointer"
+                disabled={!online}
+                title={!online ? '主力电脑离线，连接后才能添加工作区' : undefined}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 style={{
                   backgroundColor: 'var(--ink-btn)',
                   color: 'var(--ink-btn-text)',
@@ -354,7 +370,9 @@ export function CodeDraftSession({
                   type="button"
                   onClick={onAddWorkspace}
                   aria-label="添加工作区"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-dashed text-[11px] font-semibold cursor-pointer"
+                  disabled={!online}
+                  title={!online ? '主力电脑离线，连接后才能添加工作区' : undefined}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-dashed text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   style={{
                     borderColor: 'var(--border)',
                     color: 'var(--muted)',
@@ -364,20 +382,6 @@ export function CodeDraftSession({
                   <span>添加</span>
                 </button>
               </div>
-
-              {!online && status && (
-                <div
-                  role="status"
-                  className="rounded-2xl border px-3 py-2 text-[11px] text-center"
-                  style={{
-                    backgroundColor: 'var(--warn-bg)',
-                    color: 'var(--warn-text)',
-                    borderColor: 'var(--warn-border)',
-                  }}
-                >
-                  主力电脑离线，请先开机连接；当前可以查看工作区与历史，但暂时不能发送任务。
-                </div>
-              )}
 
               {online && readyAgents.length === 0 && agentStatuses.length > 0 && (
                 <div
@@ -675,7 +679,8 @@ export function CodeDraftSession({
                 setWorkspaceSheetOpen(false);
                 onAddWorkspace();
               }}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-2xl border border-dashed text-xs font-semibold cursor-pointer"
+              disabled={!online}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-2xl border border-dashed text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               style={{
                 borderColor: 'var(--border)',
                 color: 'var(--text-2)',

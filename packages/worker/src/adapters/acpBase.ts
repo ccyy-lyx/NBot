@@ -9,6 +9,7 @@
  *    排空 stderr、核验退出码并在 spawn error / abort 时安全回收子进程。
  */
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
 import type {
@@ -71,7 +72,18 @@ export async function detectBinary(
   for (const cmd of commands) {
     try {
       const { stdout } = await execFileAsync(lookupCmd, [cmd], { timeout: 3000 });
-      const resolved = stdout.trim().split(/\r?\n/)[0]?.trim();
+      const resolvedLines = stdout
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      // Windows 的 where 会同时列出 npm 的无扩展名 shim 与 .cmd 包装；
+      // 无扩展名 shim 不能被 spawn，必须优先选择真实可执行文件，否则 Codex app-server 启动即退出。
+      const candidates =
+        process.platform === 'win32'
+          ? rankCommandCandidates(resolvedLines)
+          : resolvedLines.slice(0, 1);
+      const resolved = candidates[0];
       if (!resolved) continue;
 
       let version: string | undefined;
@@ -96,6 +108,23 @@ export async function detectBinary(
     found: false,
     reason: `本机未检测到可用命令（${commands.join(' / ')}）`,
   };
+}
+
+/**
+ * 按「能否被 child_process 直接启动」给候选路径排序：
+ * exe > cmd/bat > com > 其他扩展名 > 无扩展名（npm bash shim 常见） > ps1。
+ * 纯函数，便于跨平台单测；仅 Windows 的 where 多行输出会用到。
+ */
+export function rankCommandCandidates(paths: string[]): string[] {
+  const score = (candidate: string): number => {
+    const ext = path.extname(candidate).toLowerCase();
+    if (ext === '.exe') return 0;
+    if (ext === '.cmd' || ext === '.bat') return 1;
+    if (ext === '.com') return 2;
+    if (ext === '.ps1') return 5;
+    return ext ? 3 : 4;
+  };
+  return [...new Set(paths)].sort((a, b) => score(a) - score(b));
 }
 
 interface JsonRpcMessage {

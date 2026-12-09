@@ -264,8 +264,15 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       ).toBeInTheDocument();
       await user.click(screen.getByRole('option', { name: /wf-review/ }));
 
+      // S3：等待审批属于运行中，默认排队；这里显式选择打断以验证工作流随发送落库
+      await user.click(
+        screen.getByRole('button', { name: '打断并发送' })
+      );
+
       const composer = screen.getByLabelText('消息输入框');
       await user.type(composer, '审查刚才的改动');
+      // S3：等待审批/运行中默认排队，显式选择「打断并发送」才立即发送
+      await user.click(screen.getByRole('button', { name: '打断并发送' }));
       await user.click(screen.getByRole('button', { name: '发送消息' }));
 
       expect(captured.sendBody?.workflowSkill).toBe('wf-review');

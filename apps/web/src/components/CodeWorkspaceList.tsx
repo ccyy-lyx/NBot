@@ -74,6 +74,8 @@ export interface CodeWorkspaceListProps {
   onAddWorkspace: () => void;
   onInjectWorkflow: (projectId: string) => Promise<void>;
   onRemoveWorkspace: (projectId: string) => Promise<void>;
+  /** 主力电脑离线时置灰新建会话 / 添加工作区入口；历史浏览不受影响 */
+  workerOnline?: boolean;
 }
 
 export function CodeWorkspaceList({
@@ -85,7 +87,10 @@ export function CodeWorkspaceList({
   onAddWorkspace,
   onInjectWorkflow,
   onRemoveWorkspace,
+  workerOnline = true,
 }: CodeWorkspaceListProps) {
+  const offline = !workerOnline;
+  const offlineHint = '主力电脑离线，连接后才能添加工作区或新建会话';
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(readCollapsed);
   const [menuWorkspaceId, setMenuWorkspaceId] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -165,15 +170,30 @@ export function CodeWorkspaceList({
         <button
           type="button"
           aria-label="添加工作区"
-          title="添加工作区"
+          title={offline ? offlineHint : '添加工作区'}
           data-nav-action="add-workspace"
           onClick={onAddWorkspace}
-          className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer"
+          disabled={offline}
+          className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           style={{ color: 'var(--text-2)' }}
         >
           <FolderPlus size={13} />
         </button>
       </div>
+
+      {offline && (
+        <p
+          role="status"
+          className="mx-1 mb-1 px-2 py-1.5 rounded-xl text-[10.5px] leading-relaxed"
+          style={{
+            backgroundColor: 'var(--warn-bg)',
+            color: 'var(--warn-text)',
+            border: '1px solid var(--warn-border)',
+          }}
+        >
+          {offlineHint}
+        </p>
+      )}
 
       {workspaces.length === 0 ? (
         <div
@@ -193,7 +213,9 @@ export function CodeWorkspaceList({
             type="button"
             data-nav-action="add-workspace"
             onClick={onAddWorkspace}
-            className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer"
+            disabled={offline}
+            title={offline ? offlineHint : undefined}
+            className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             style={{
               backgroundColor: 'var(--ink-btn)',
               color: 'var(--ink-btn-text)',
@@ -252,10 +274,11 @@ export function CodeWorkspaceList({
                 <button
                   type="button"
                   aria-label={`在 ${workspace.name} 新建会话`}
-                  title="在此工作区新建会话"
+                  title={offline ? offlineHint : '在此工作区新建会话'}
                   data-nav-action="new-session"
                   onClick={() => onNewSession(workspace.id)}
-                  className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer"
+                  disabled={offline}
+                  className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   style={{ color: 'var(--text-2)' }}
                 >
                   <Plus size={13} />
@@ -292,11 +315,13 @@ export function CodeWorkspaceList({
                       type="button"
                       role="menuitem"
                       data-nav-action="new-session"
+                      disabled={offline}
+                      title={offline ? offlineHint : undefined}
                       onClick={() => {
                         setMenuWorkspaceId(null);
                         onNewSession(workspace.id);
                       }}
-                      className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer"
+                      className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Plus size={12} />
                       <span>在此工作区新建会话</span>
@@ -337,7 +362,9 @@ export function CodeWorkspaceList({
                     <button
                       type="button"
                       onClick={() => onNewSession(workspace.id)}
-                      className="mx-2 ml-7 px-2 py-1.5 rounded-lg text-left text-[10.5px] cursor-pointer"
+                      disabled={offline}
+                      title={offline ? offlineHint : undefined}
+                      className="mx-2 ml-7 px-2 py-1.5 rounded-lg text-left text-[10.5px] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                       style={{ color: 'var(--muted)' }}
                     >
                       暂无会话，点 + 新建
@@ -399,7 +426,9 @@ export function CodeWorkspaceList({
         type="button"
         data-nav-action="add-workspace"
         onClick={onAddWorkspace}
-        className="mt-1 w-full flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
+        disabled={offline}
+        title={offline ? offlineHint : undefined}
+        className="mt-1 w-full flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
         style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
       >
         <FolderPlus size={13} />
