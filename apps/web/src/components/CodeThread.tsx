@@ -38,6 +38,7 @@ import {
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import type { NBotApiClient } from '../lib/api';
+import type { QueuedCodeSend } from '../lib/codeSendQueue';
 import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
@@ -85,6 +86,16 @@ export interface CodeThreadProps {
     attachments?: CodeAttachmentMetaDto[]
   ) => Promise<void>;
   onAbort: () => Promise<void>;
+  /** S3：运行中默认排队，只有显式「打断并发送」才调用 onSend */
+  queuedSends?: QueuedCodeSend[];
+  onQueueSend?: (
+    content: string,
+    clientMsgId: string,
+    attachments?: CodeAttachmentMetaDto[]
+  ) => void;
+  onRemoveQueued?: (queueItemId: string) => void;
+  /** 失败队首的人工重试入口；不传时只展示错误 */
+  onFlushQueued?: () => void;
   onDecideApproval: (
     approvalId: string,
     decision: CodeApprovalDecision
@@ -127,6 +138,10 @@ export function CodeThread({
   onDraftChange,
   onSend,
   onAbort,
+  queuedSends = [],
+  onQueueSend,
+  onRemoveQueued,
+  onFlushQueued,
   onDecideApproval,
   onUpdateSettings,
   onRevokeRule,
@@ -142,6 +157,9 @@ export function CodeThread({
   const [attachError, setAttachError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isCompact = useIsCompactViewport();
+  const [runningSendMode, setRunningSendMode] = useState<'queue' | 'interrupt'>(
+    'queue'
+  );
   const workerOnline = Boolean(status?.online);
   const isRunning =
     activeSession?.status === 'running' ||
@@ -610,16 +628,185 @@ export function CodeThread({
 
       {/* 底部输入条：集成 10 项带描述工作流下拉；主机离线时明确禁用发送与语音 */}
       {activeSession && (
-        <ComposerBar
-          api={api}
-          draft={draft}
-          onDraftChange={onDraftChange}
-          onSend={async (content, clientMsgId) => {
-            const current = attachments;
-            await onSend(content, clientMsgId, current);
-            setAttachments([]);
-            setAttachError(null);
-          }}
+        <>
+          {/* S3 止血：运行中发消息先选排队或打断，默认排队不中止当前轮次 */}
+          {isRunning && (
+            <div className="px-4 pt-2" aria-label="运行中发送方式">
+              <div
+                className="w-full max-w-3xl mx-auto rounded-2xl border px-3 py-2 flex items-center gap-2 flex-wrap text-[11px]"
+                style={{
+                  backgroundColor: 'var(--subtle-bg)',
+                  borderColor: 'var(--border)',
+                }}
+              >
+                <span style={{ color: 'var(--muted)' }}>
+                  当前轮次运行中，发送时：
+                </span>
+                <button
+                  type="button"
+                  aria-pressed={runningSendMode === 'queue'}
+                  onClick={() => setRunningSendMode('queue')}
+                  className="px-2.5 py-1 rounded-full border font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      runningSendMode === 'queue'
+                        ? 'var(--ink-btn)'
+                        : 'var(--card-bg)',
+                    color:
+                      runningSendMode === 'queue'
+                        ? 'var(--ink-btn-text)'
+                        : 'var(--text)',
+                    borderColor:
+                      runningSendMode === 'queue'
+                        ? 'var(--ink-btn)'
+                        : 'var(--border)',
+                  }}
+                >
+                  排队发送（默认）
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={runningSendMode === 'interrupt'}
+                  onClick={() => setRunningSendMode('interrupt')}
+                  className="px-2.5 py-1 rounded-full border font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      runningSendMode === 'interrupt'
+                        ? 'var(--orange-soft)'
+                        : 'var(--card-bg)',
+                    color:
+                      runningSendMode === 'interrupt'
+                        ? 'var(--orange)'
+                        : 'var(--text)',
+                    borderColor:
+                      runningSendMode === 'interrupt'
+                        ? 'var(--orange)'
+                        : 'var(--border)',
+                  }}
+                >
+                  打断并发送
+                </button>
+                {workerOnline && (
+                  <button
+                    type="button"
+                    onClick={() => void onAbort()}
+                    className="ml-auto px-2.5 py-1 rounded-full border font-semibold cursor-pointer inline-flex items-center gap-1"
+                    style={{
+                      backgroundColor: 'var(--card-bg)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--red)',
+                    }}
+                  >
+                    <Square size={10} />
+                    <span>停止当前轮次</span>
+                  </button>
+                )}
+              </div>
+              {runningSendMode === 'interrupt' && (
+                <p
+                  className="w-full max-w-3xl mx-auto mt-1 text-[10.5px]"
+                  style={{ color: 'var(--orange)' }}
+                >
+                  发送会停止当前轮次并开始新任务，不是在同一轮里追加要求。
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* 排队列表：只存在前端内存，刷新会丢失；失败任务不自动重投 */}
+          {queuedSends.length > 0 && (
+            <div className="px-4 pt-2" aria-label="排队中的任务">
+              <div
+                className="w-full max-w-3xl mx-auto rounded-2xl border px-3 py-2 flex flex-col gap-1.5"
+                style={{
+                  backgroundColor: 'var(--card-bg)',
+                  borderColor: 'var(--border)',
+                }}
+              >
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="font-semibold">
+                    排队 {queuedSends.length} 条
+                  </span>
+                  <span style={{ color: 'var(--muted)' }}>
+                    当前轮次结束后自动发送，刷新页面会丢失
+                  </span>
+                  {!isRunning && onFlushQueued && (
+                    <button
+                      type="button"
+                      onClick={onFlushQueued}
+                      className="ml-auto px-2 py-0.5 rounded-full border text-[10.5px] font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--subtle-bg)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text)',
+                      }}
+                    >
+                      继续发送队首
+                    </button>
+                  )}
+                </div>
+                {queuedSends.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-2 text-[11px]"
+                  >
+                    <span
+                      className="flex-1 min-w-0 truncate"
+                      title={item.content}
+                    >
+                      {item.content.split(/\r?\n/)[0].slice(0, 60)}
+                    </span>
+                    {item.status === 'sending' && (
+                      <span style={{ color: 'var(--muted)' }}>发送中…</span>
+                    )}
+                    {item.status === 'failed' && (
+                      <span style={{ color: 'var(--red)' }}>
+                        发送失败：{item.error ?? '请重试'}
+                      </span>
+                    )}
+                    {onRemoveQueued && (
+                      <button
+                        type="button"
+                        aria-label={`删除排队任务 ${item.content
+                          .split(/\r?\n/)[0]
+                          .slice(0, 60)}`}
+                        onClick={() => onRemoveQueued(item.id)}
+                        className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--subtle-bg)',
+                          color: 'var(--muted)',
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <ComposerBar
+            api={api}
+            draft={draft}
+            onDraftChange={onDraftChange}
+            onSend={async (content, clientMsgId) => {
+              // 运行中默认只入队；用户显式切到「打断并发送」才走原有发送
+              if (isRunning && runningSendMode === 'queue' && onQueueSend) {
+                onQueueSend(
+                  content,
+                  clientMsgId,
+                  attachments.length > 0 ? attachments : undefined
+                );
+                setAttachments([]);
+                setAttachError(null);
+                return;
+              }
+              const current = attachments;
+              await onSend(content, clientMsgId, current);
+              setAttachments([]);
+              setAttachError(null);
+            }}
           disabled={!workerOnline || uploading}
           disabledHint="主力电脑离线，请先开机连接（当前仅可浏览历史记录）"
           placeholder="直接输入开发任务（免敲 /wf 命令，发送即按所选工作流执行）..."
@@ -738,6 +925,7 @@ export function CodeThread({
             />
           }
         />
+        </>
       )}
 
       {activeProject && (

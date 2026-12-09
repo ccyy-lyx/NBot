@@ -65,7 +65,8 @@ import {
   type StoredSession,
 } from './context/AuthContext';
 import { useTheme } from './hooks/useTheme';
-import { ApiClientError } from './lib/api';
+import { useCodeSendQueue } from './hooks/useCodeSendQueue';
+import { ApiClientError, type NBotApiClient } from './lib/api';
 import {
   registerNotificationClickHandler,
   showApprovalNotification,
@@ -863,6 +864,53 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api, showToast]
   );
 
+  /** S3：一次成功的 Code 发送（手动 / 首条 / 排队）统一并入消息与会话状态 */
+  const applyCodeSendSuccess = useCallback(
+    (
+      targetSid: string,
+      res: Awaited<ReturnType<NBotApiClient['sendCodeMessage']>>,
+      skill: WorkflowSkillId
+    ) => {
+      setCodeMessagesBySession((prev) => {
+        const list = prev[targetSid] ?? [];
+        if (list.some((m) => m.id === res.message.id)) return prev;
+        return { ...prev, [targetSid]: [...list, res.message] };
+      });
+      setCodeConcurrentBySession((prev) => ({
+        ...prev,
+        [targetSid]: res.concurrentWarningCount,
+      }));
+      setCodeSessions((prev) =>
+        prev.map((s) =>
+          s.id === targetSid
+            ? { ...s, activeWorkflowSkill: skill, status: 'running' }
+            : s
+        )
+      );
+    },
+    []
+  );
+
+  const handleQueueSendError = useCallback(
+    (targetSid: string, message: string) => {
+      setCodeErrorBySession((prev) => ({
+        ...prev,
+        [targetSid]: `排队任务发送失败：${message}`,
+      }));
+    },
+    []
+  );
+
+  // S3：运行中默认排队；当前轮次正常结束后按 FIFO 自动发送队首
+  const codeSendQueue = useCodeSendQueue({
+    api,
+    onSent: applyCodeSendSuccess,
+    onError: handleQueueSendError,
+  });
+  // 事件订阅只依赖稳定的 flush 函数与队列快照，避免每次渲染重连 WS
+  const { flush: flushQueuedCodeSend, bySession: codeQueueBySession } =
+    codeSendQueue;
+
   /** S3：提交原生结构化提问答复；成功后从待决列表移除并保留已回答状态 */
   const handleAnswerCodeQuestion = useCallback(
     async (questionId: string, answers: CodeQuestionDto['answers']) => {
@@ -932,28 +980,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           workflowSkill: params.workflowSkill,
           clientMsgId: params.clientMsgId,
         });
-        setCodeMessagesBySession((prev) => {
-          const list = prev[created.id] ?? [];
-          if (list.some((message) => message.id === res.message.id)) {
-            return prev;
-          }
-          return { ...prev, [created.id]: [...list, res.message] };
-        });
-        setCodeConcurrentBySession((prev) => ({
-          ...prev,
-          [created.id]: res.concurrentWarningCount,
-        }));
-        setCodeSessions((prev) =>
-          prev.map((session) =>
-            session.id === created.id
-              ? {
-                  ...session,
-                  activeWorkflowSkill: params.workflowSkill,
-                  status: 'running',
-                }
-              : session
-          )
-        );
+        applyCodeSendSuccess(created.id, res, params.workflowSkill);
         await refreshCodeWorkspace();
       } catch (err) {
         setCodeErrorBySession((prev) => ({
@@ -965,7 +992,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }));
       }
     },
-    [api, navigate, refreshCodeWorkspace]
+    [api, navigate, refreshCodeWorkspace, applyCodeSendSuccess]
   );
 
   // 仅在 userId 真实变化（登出或切号）时清空全部用户态缓存；同账号静默续期/冷启动核验绝不误清草稿与流式回复
@@ -1458,6 +1485,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               )
               .catch(() => undefined);
             void refreshCodeWorkspace();
+            // S3：当前轮次正常结束后按 FIFO 自动发送排队队首（失败不自动重投）
+            void flushQueuedCodeSend(sid);
           }
         }
       } else if (isOwnerRole && event.type === 'code.session_ref') {
@@ -1586,6 +1615,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     refreshCodeWorkspace,
     refreshCodeRules,
     navigate,
+    flushQueuedCodeSend,
   ]);
 
   const sidebarItems = useMemo<SidebarItem[]>(() => {
@@ -2090,26 +2120,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     clientMsgId,
                     attachments,
                   });
-                  setCodeMessagesBySession((prev) => {
-                    const list = prev[sid] ?? [];
-                    if (list.some((m) => m.id === res.message.id)) return prev;
-                    return { ...prev, [sid]: [...list, res.message] };
-                  });
-                  setCodeConcurrentBySession((prev) => ({
-                    ...prev,
-                    [sid]: res.concurrentWarningCount,
-                  }));
-                  setCodeSessions((prev) =>
-                    prev.map((s) =>
-                      s.id === sid
-                        ? {
-                            ...s,
-                            activeWorkflowSkill: activeSkill,
-                            status: 'running',
-                          }
-                        : s
-                    )
-                  );
+                  applyCodeSendSuccess(sid, res, activeSkill);
                 } catch (err) {
                   setCodeErrorBySession((prev) => ({
                     ...prev,
@@ -2120,6 +2131,26 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   }));
                   throw err;
                 }
+              }}
+              queuedSends={
+                sid ? codeQueueBySession[sid] ?? [] : []
+              }
+              onQueueSend={(content, clientMsgId, attachments) => {
+                if (!sid) return;
+                codeSendQueue.enqueue(sid, {
+                  content,
+                  clientMsgId,
+                  attachments,
+                  workflowSkill: activeSkill,
+                });
+              }}
+              onRemoveQueued={(queueItemId) => {
+                if (!sid) return;
+                codeSendQueue.remove(sid, queueItemId);
+              }}
+              onFlushQueued={() => {
+                if (!sid) return;
+                void codeSendQueue.retry(sid);
               }}
               onUpdateSettings={handleApplyCodeSettings}
               onRevokeRule={handleRevokeCodeRule}
