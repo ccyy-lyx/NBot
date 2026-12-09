@@ -43,3 +43,6 @@ deploy/Caddyfile.vps
 deploy/docker-compose.vps.yml
 scripts/deploy-vps.ps1
 scripts/remote-deploy.sh
+scripts/start-code-worker.ps1
+scripts/start-code-worker.cmd
+/启动Code工作台.cmd
