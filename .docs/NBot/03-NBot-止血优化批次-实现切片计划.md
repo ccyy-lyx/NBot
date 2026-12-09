@@ -45,7 +45,7 @@
 | S1 | M1 运行前置 | Windows 命令探测修复 | `packages/worker` | — | Windows 下 `codex` 不再被 npm 无扩展名 shim 抢占；真实 Codex 能启动，而不是 `JSONL_RPC_EXITED` | 自测通过 | 2026-12-09：`npx vitest run packages/worker/tests/binaryDetect.test.ts` 2/2 通过；`codexAppServerRuntime.test.ts` 8/8 通过；`@nbot/worker` typecheck 通过 |
 | S2 | M1 运行前置 | 主力电脑离线禁用新建/添加入口 | `apps/web` | — | 离线时「新建会话」「添加工作区」置灰并写明原因；在线自动恢复；历史浏览不受影响 | 自测通过 | 2026-12-09：`codeOfflineGates.test.tsx` 4/4；`sidebarNav`/`codeWorkspaceRedesign`/`codeMobileUi`/`codeRuntimeUi` 20/20；`@nbot/web` typecheck 通过 |
 | S3 | M2 运行中体验 | 运行中三选一 + 客户端排队（先止血） | `apps/web` | — | 运行中发消息先选「排队（默认）/ 打断并发送」；可看排队列表并删除；当前轮结束后按顺序自动发送 | 自测通过 | 2026-12-09：`codeSendQueue.test.tsx` 4/4、`codeQueueComposer.test.tsx` 4/4；既有 Code UI 回归 19/19；`@nbot/web` typecheck 与定向 eslint 通过 |
-| S4 | M2 运行中体验 | 审批/提问卡生命周期收口 | `apps/server` + `apps/web` | — | 停止会话或主力电脑断线时，审批卡与提问卡同时失效；再点批准返回 409；卡片不再「点了才失效」 | 待开工 | — |
+| S4 | M2 运行中体验 | 审批/提问卡生命周期收口 | `apps/server` + `apps/web` | — | 停止会话或主力电脑断线时，审批卡与提问卡同时失效；再点批准返回 409；卡片不再「点了才失效」 | 自测通过 | 2026-12-09：`codeQuestionLifecycle.test.ts` 1/1；`codeApprovals`/`codeCore` 回归 2/2；`@nbot/server` typecheck 通过 |
 
 ### 2.2 断点续跑记录
 

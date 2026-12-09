@@ -177,15 +177,32 @@ export function registerCodeApprovalRoutes(
     return Number(rows[0]?.cnt ?? 0);
   };
 
-  // 挂载会话中止联动钩子：原子将目标会话全部 pending 审批置为 aborted 并推送主人三端
+  // 挂载会话中止联动钩子：原子关闭目标会话全部 pending 审批与提问卡并推送主人三端
   codeRoutesOptions.onSessionAborted = async (sessionId: string) => {
-    const cancelled = await dbContext.query<{ id: string }>(
-      `UPDATE code_approvals
-       SET status = 'aborted', decided_at = NOW()
-       WHERE code_session_id = $1 AND status = 'pending'
-       RETURNING id`,
-      [sessionId]
+    const { cancelled, closedQuestions } = await dbContext.withTransaction(
+      async (tx) => {
+        const cancelled = await tx.query<{ id: string }>(
+          `UPDATE code_approvals
+           SET status = 'aborted', decided_at = NOW()
+           WHERE code_session_id = $1 AND status = 'pending'
+           RETURNING id`,
+          [sessionId]
+        );
+        // 提问卡与审批卡同一事务失效，杜绝「审批已关、提问还能点」的中间态
+        const closedQuestions = await tx.query<{
+          id: string;
+          code_session_id: string;
+        }>(
+          `UPDATE code_questions
+           SET status = 'closed', closed_reason = $2, answered_at = NOW()
+           WHERE code_session_id = $1 AND status = 'pending'
+           RETURNING id, code_session_id`,
+          [sessionId, '会话已中止，提问失效']
+        );
+        return { cancelled, closedQuestions };
+      }
     );
+
     const decidedAt = new Date().toISOString();
     for (const row of cancelled) {
       clientHub.broadcastToRole('owner', 'code.approval.resolved', {
@@ -193,6 +210,14 @@ export function registerCodeApprovalRoutes(
         codeSessionId: sessionId,
         status: 'aborted',
         decidedAt,
+      });
+    }
+    for (const row of closedQuestions) {
+      clientHub.broadcastToRole('owner', 'code.question.closed', {
+        questionId: row.id,
+        codeSessionId: row.code_session_id,
+        status: 'closed',
+        closedReason: '会话已中止，提问失效',
       });
     }
   };
@@ -294,22 +319,46 @@ export function registerCodeApprovalRoutes(
     });
   };
 
-  // 挂载主机断线兜底钩子：全部 pending 审批标记为 interrupted_offline 并广播给主人
+  // 挂载主机断线兜底钩子：全部 pending 审批与提问卡在同一事务内失效并广播给主人
   workerHub.hooks.onWorkerOffline = async () => {
-    const updated = await dbContext.query<{
-      id: string;
-      code_session_id: string;
-    }>(
-      `UPDATE code_approvals
-       SET status = 'interrupted_offline', decided_at = NOW()
-       WHERE status = 'pending'
-       RETURNING id, code_session_id`
+    const { updated, closedQuestions } = await dbContext.withTransaction(
+      async (tx) => {
+        const updated = await tx.query<{
+          id: string;
+          code_session_id: string;
+        }>(
+          `UPDATE code_approvals
+           SET status = 'interrupted_offline', decided_at = NOW()
+           WHERE status = 'pending'
+           RETURNING id, code_session_id`
+        );
+        const closedQuestions = await tx.query<{
+          id: string;
+          code_session_id: string;
+        }>(
+          `UPDATE code_questions
+           SET status = 'closed', closed_reason = $1, answered_at = NOW()
+           WHERE status = 'pending'
+           RETURNING id, code_session_id`,
+          ['主力电脑离线，提问失效']
+        );
+        return { updated, closedQuestions };
+      }
     );
+
     for (const row of updated) {
       clientHub.broadcastToRole('owner', 'code.approval.resolved', {
         approvalId: row.id,
         codeSessionId: row.code_session_id,
         status: 'interrupted_offline',
+      });
+    }
+    for (const row of closedQuestions) {
+      clientHub.broadcastToRole('owner', 'code.question.closed', {
+        questionId: row.id,
+        codeSessionId: row.code_session_id,
+        status: 'closed',
+        closedReason: '主力电脑离线，提问失效',
       });
     }
   };

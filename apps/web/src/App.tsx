@@ -1533,6 +1533,29 @@ export function AppContent({ initialPath }: AppRouterProps) {
             };
           });
         }
+      } else if (isOwnerRole && event.type === 'code.question.closed') {
+        // S4：停止会话 / 主力电脑断线时，提问卡与审批卡同时失效
+        const questionId =
+          typeof p.questionId === 'string' ? p.questionId : '';
+        const closedSid =
+          typeof p.codeSessionId === 'string' ? p.codeSessionId : '';
+        const closedReason =
+          typeof p.closedReason === 'string' && p.closedReason.trim()
+            ? p.closedReason
+            : '会话已结束，提问失效';
+        if (questionId && closedSid) {
+          setCodeQuestionsBySession((prev) => {
+            const list = prev[closedSid] ?? [];
+            return {
+              ...prev,
+              [closedSid]: list.map((item) =>
+                item.id === questionId
+                  ? { ...item, status: 'closed', closedReason }
+                  : item
+              ),
+            };
+          });
+        }
       } else if (isOwnerRole && event.type === 'code.approval.requested') {
         const approval = p.approval as CodeApprovalDto | undefined;
         if (approval?.id) {
