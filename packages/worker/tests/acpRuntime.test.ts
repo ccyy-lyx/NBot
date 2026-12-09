@@ -70,8 +70,9 @@ afterEach(async () => {
 });
 
 function makeRuntime(options: {
-  id?: 'agy' | 'dsh' | 'claude';
+  id?: 'agy' | 'dsh' | 'claude' | 'workbuddy';
   storePath?: string;
+  env?: Record<string, string>;
 } = {}): AcpRuntime {
   return new AcpRuntime({
     id: options.id ?? 'agy',
@@ -79,7 +80,7 @@ function makeRuntime(options: {
     providerLabel: 'Mock ACP',
     command: process.execPath,
     args: [FIXTURE],
-    env: options.storePath ? { MOCK_ACP_STORE: options.storePath } : {},
+    env: options.env ?? (options.storePath ? { MOCK_ACP_STORE: options.storePath } : {}),
   });
 }
 
@@ -247,6 +248,17 @@ describe('S8/S16 持久 ACP 运行时', () => {
       'low',
       'high',
     ]);
+  });
+
+  it('fast-model 独立模型按普通模型展示并加 Fast 标签', async () => {
+    const cwd = await makeTempDir();
+    const runtime = makeRuntime({
+      id: 'workbuddy',
+      env: { MOCK_ACP_MODEL_ID: 'fast-model' },
+    });
+    const capabilities = await runtime.listCapabilities({ cwd });
+    expect(capabilities.models[0]?.id).toBe('fast-model');
+    expect(capabilities.models[0]?.tag).toBe('Fast');
   });
 
   it('ACP setOptions 走 session/set_config_option，并在 config_option_update 后刷新档位', async () => {

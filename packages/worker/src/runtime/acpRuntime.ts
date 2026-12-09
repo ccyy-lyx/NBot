@@ -1353,6 +1353,10 @@ function extractModels(
       id: modelId,
       name:
         typeof name === 'string' && name.trim() ? name.trim() : modelId,
+      // CodeBuddy 的 fast-model 等独立快速版模型按普通模型展示并加 Fast 标签
+      ...(/fast[\s_-]?model|fast/i.test(`${modelId} ${name ?? ''}`)
+        ? { tag: 'Fast' }
+        : {}),
     });
   };
 
