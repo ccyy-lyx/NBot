@@ -223,6 +223,8 @@ npm run build       # 全 4 个工作区生产构建（shared / worker / server 
 npm run db:migrate  # 对 DATABASE_URL 显式执行全部增量 DDL 迁移
 ```
 
+> M9 Code 工作区改版的人工验收清单、7 助手矩阵与当前缺口见 [`.docs/NBot/审查/最新提测.md`](.docs/NBot/审查/最新提测.md)。
+
 ---
 
 ## 七、安全与隐私底线

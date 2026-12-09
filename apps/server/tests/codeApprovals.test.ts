@@ -183,7 +183,13 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
         method: 'POST',
         url: '/api/v1/code/sessions',
         headers: { authorization: `Bearer ${ownerToken}` },
-        payload: { projectId: projId, agentId: 'codex', title: '审批测试会话' },
+        // M9 起新会话默认 full；本用例验证工作区内逐次审批，必须显式选择 approval
+        payload: {
+          projectId: projId,
+          agentId: 'codex',
+          title: '审批测试会话',
+          permissionMode: 'approval',
+        },
       });
       const sessId: string = sessRes.json().data.id;
 
