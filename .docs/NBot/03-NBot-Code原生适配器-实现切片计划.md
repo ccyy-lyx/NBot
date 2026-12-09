@@ -86,9 +86,9 @@
 | S11 | M6 横切能力 | 附件 + 工作流目录 | `packages/worker` + `apps/server` + `apps/web` | S3/S5/S7/S10 | 真实图片和文件可按能力发送，项目目录零污染；覆盖 Cursor、agy 及工作流切换（01 样例 4、02 样例 4 图片部分） | 自测通过 | 2026-12-09 · `attachments` 7/7 + `workflowBundleMount` 3/3；Hub 附件中转、Web 选择/上传/移除、Worker `%NBOT_HOME%/attachments`；真实图片传输与真机零污染待人工复验 |
 | S12 | M6 横切能力 | 多助手恢复、断线补拉与空闲回收 | `packages/worker` + `apps/server` + `apps/web` | S3/S5/S7/S10/S16 | 各通道独立验证恢复和补拉；Claude 重启后保留原上下文，dsh ACP 分别验证停止本轮和关闭会话 | 自测通过 | 2026-12-09 · `SessionManager` 30 分钟空闲/审批保活/断线清理、Hub 游标补拉与 eventId 去重、`code.session_ref` 早期绑定；多通道真机重启待人工 |
 | S13 | M7 可选能力 | dsh SDK 观测与交互（默认关闭） | `packages/worker` + `apps/server` + `apps/web` | S8/S10/S12 | SDK 单独验证审批、结构化提问、子代理事件和进程收尾；门禁未通过时显示具体原因，ACP 可继续使用 | 自测通过 | 2026-12-09 · `dshSdkRuntime` 3/3：默认 `DSH_SDK_DISABLED`，门禁缺项逐项原因，缺已验证 worker 入口不报告可用；ACP 默认链路不受影响 |
-| S14 | M8 交付 | 7 助手真机矩阵、兼容回归与文档 | 全仓 | S1–S12、S16；S13 启用则实测，否则验禁用状态 | 逐助手验证权限和实际能力；Claude 持久 ACP 和 dsh ACP 必验；完成迁移、回归与手机端验收 | 受阻 | 2026-12-09 · 自动化全绿（worker 12 文件/67 用例、server 18 文件/31 用例、web 19 文件/81 用例）；本机缺 `codebuddy`、`claude-agent-acp`，真实 7 助手矩阵与手机真机未完成，待安装登录后复验 |
+| S14 | M8 交付 | 7 助手真机矩阵、兼容回归与文档 | 全仓 | S1–S12、S16；S13 启用则实测，否则验禁用状态 | 逐助手验证权限和实际能力；Claude 持久 ACP 和 dsh ACP 必验；完成迁移、回归与手机端验收 | 受阻 | 2026-12-09 · 自动化全绿（worker 12 文件/67 用例、server 18 文件/31 用例、web 19 文件/81 用例）；Claude ACP 真实握手与只读提示通过，CodeBuddy 真实 prompt 仍有上游 `finalOutput` 问题；`@cursor/sdk` 未安装，7 助手真机矩阵、真实图片、手机/桌面与真实 PostgreSQL 16 未完成 |
 | S15 | M9 补充 | M9 S4b 模型能力/思考强度接线 | `packages/worker` + `apps/server` + `apps/web` | S14（原生能力稳定后） | 用原生能力目录渲染模型/思考强度/权限，取不到显示默认或不可用原因，不伪造 | 自测通过 | 2026-12-09 · Worker 探测合并 `AgentCapabilities` 到 agents_status；Hub `GET /agents/:id/capabilities` 与模型/强度校验沿用；Web 模型弹层复用能力目录，空态/原因可见；7 助手真机回归并入 S14 |
-| S16 | M10 Claude Code | 持久 ACP 与真实续接 | `packages/worker` + `apps/server` + `apps/web` | S8 | 同一 Claude 原生会话多轮派活，重启 Worker 后按原生 ID 继续，审批按实际权限显示与执行 | 自测通过 | 2026-12-09 · `createClaudeAcpRuntime` + `acpRuntime` 8/8（三轮/resume/审批/关闭回放）；本机缺 `claude-agent-acp`，真机续接与审批待安装登录后复验 |
+| S16 | M10 Claude Code | 持久 ACP 与真实续接 | `packages/worker` + `apps/server` + `apps/web` | S8 | 同一 Claude 原生会话多轮派活，重启 Worker 后按原生 ID 继续，审批按实际权限显示与执行 | 自测通过 | 2026-12-09 · `createClaudeAcpRuntime` + `acpRuntime` 8/8（三轮/resume/审批/关闭回放）；已安装官方 `@agentclientprotocol/claude-agent-acp@0.115.1`，`claude` 2.1.337 已登录；真实 ACP 握手/session-new/能力回读通过，只读提示返回 `OK`。同一原生 ID 多轮、Worker 重启续接与真实审批仍待人工复验 |
 
 执行按依赖排序。S8 完成后可执行 S16。S12、S14 均以 S16 为前置，S15 仍在 S14 之后。
 
@@ -100,7 +100,7 @@
 | 当前验收状态 | `待人工测试`（S1–S13/S15/S16）；S14 `受阻` |
 | 当前关联审查报告状态 | `未触发`（可运行 `wf-review` 做双轴终审） |
 | 本轮改动摘要与人工前置项 | 原生运行时（Codex/OpenCode/Cursor/ACP/WorkBuddy/Claude/dsh 门禁）、持久事件与补拉、能力目录、提问卡、运行时徽标、计划/用量/子代理、附件中转、OpenCode 分叉、Agent 切换兼容；人工前置：安装并登录 `codebuddy`、`claude-agent-acp`，准备真实 7 助手与手机/桌面矩阵 |
-| 已启用外部降级占位 / 遗留说明 | Cursor SDK 未安装（fail-closed 回退 ACP）；dsh SDK 默认关闭（门禁未通过）；WorkBuddy 官方 CLI 已安装并完成真实 ACP 握手/能力回读，但 prompt 文本为空且上游报 `finalOutput` 错误，待复验；WorkBuddy 命令/配置/Agent Teams 与 OpenCode 命令/技能的原生 UI 入口尚未接入；02 §1.3 的回写与真实通道证据随 S14 补齐 |
+| 已启用外部降级占位 / 遗留说明 | Cursor SDK 未安装（fail-closed 回退 ACP）；dsh SDK 默认关闭（门禁未通过）；Claude `claude-agent-acp@0.115.1` 已安装并完成真实 ACP 握手/只读提示；WorkBuddy 官方 CLI 已安装并完成真实 ACP 握手/能力回读，但 prompt 文本为空且上游报 `finalOutput` 错误，待复验；WorkBuddy 命令/配置/Agent Teams 与 OpenCode 命令/技能的原生 UI 入口尚未接入；02 §1.3 的回写与真实通道证据随 S14 补齐 |
 | 下一轮续跑入口 | S14 真机矩阵与 02 §1.3 回写；随后按 §5 记录补齐 OpenCode 命令/技能与 WorkBuddy 命令/配置/团队 UI |
 | 更新日期 | 2026-12-09 |
 
