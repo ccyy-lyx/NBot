@@ -189,6 +189,8 @@ export interface AgentRuntime {
   forkSession?(ref: string, options: SessionOptions): Promise<AgentSession>;
   listCapabilities(options?: {
     cwd?: string;
+    /** true 时绕过 Worker 侧 TTL 缓存，强制重新探测 */
+    refresh?: boolean;
   }): Promise<CodeAgentCapabilitiesDto>;
 }
 

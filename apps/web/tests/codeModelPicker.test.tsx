@@ -135,6 +135,97 @@ describe('S3 模型选择器：只渲染模型真实声明的档位', () => {
     ).toBeInTheDocument();
   });
 
+  it('Context 选“默认”时移除该档位，而不是回传 provider 不认识的 default 值', async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <CodeModelPicker
+        agentId="codex"
+        agentName="Codex"
+        models={[model]}
+        selectedModelId="gpt-sol"
+        selections={[
+          { id: 'reasoningEffort', value: 'medium' },
+          { id: 'contextWindow', value: '272k' },
+        ]}
+        onSelect={onSelect}
+      />
+    );
+    await user.click(
+      screen.getByRole('button', { name: '选择模型与档位' })
+    );
+    const dialog = screen.getByRole('dialog', { name: '模型与档位' });
+    await user.click(within(dialog).getByRole('button', { name: '默认' }));
+    expect(onSelect).toHaveBeenCalledWith('gpt-sol', [
+      { id: 'reasoningEffort', value: 'medium' },
+    ]);
+  });
+
+  it('默认模型行可清除模型，保留历史会话的默认行为', async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <CodeModelPicker
+        agentId="codex"
+        agentName="Codex"
+        models={[model]}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'ultra' }]}
+        onSelect={onSelect}
+      />
+    );
+    await user.click(
+      screen.getByRole('button', { name: '选择模型与档位' })
+    );
+    const dialog = screen.getByRole('dialog', { name: '模型与档位' });
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: /默认模型（由助手决定）/,
+      })
+    );
+    expect(onSelect).toHaveBeenCalledWith('', []);
+  });
+
+  it('非当前模型的 chips 使用自己的默认档位，不串当前模型的 Ultra', async () => {
+    const user = userEvent.setup();
+    const luna: CodeAgentModelDto = {
+      id: 'gpt-luna',
+      name: 'GPT Luna',
+      options: [
+        {
+          id: 'reasoningEffort',
+          label: 'Reasoning',
+          kind: 'select',
+          role: 'reasoning',
+          values: [
+            { value: 'low', label: 'Low' },
+            { value: 'medium', label: 'Medium' },
+            { value: 'max', label: 'Max' },
+          ],
+          defaultValue: 'medium',
+          source: 'provider',
+        },
+      ],
+    };
+    render(
+      <CodeModelPicker
+        agentId="codex"
+        agentName="Codex"
+        models={[model, luna]}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'ultra' }]}
+        onSelect={() => undefined}
+      />
+    );
+    await user.click(
+      screen.getByRole('button', { name: '选择模型与档位' })
+    );
+    const dialog = screen.getByRole('dialog', { name: '模型与档位' });
+    const lunaRow = within(dialog).getByRole('button', { name: /GPT Luna/ });
+    expect(lunaRow).not.toHaveTextContent('Ultra');
+    expect(lunaRow).toHaveTextContent('Medium');
+  });
+
   it('display stale warning and keep explicit reason when directory is unavailable', async () => {
     const user = userEvent.setup();
     render(

@@ -443,15 +443,6 @@ function formatEffortLabel(value: string): string {
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }
 
-/** token 数展示：272000 -> 272K，1000000 -> 1M；无法解析时原样返回 */
-function formatTokenCount(value: string | number): string {
-  const numeric = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(numeric) || numeric <= 0) return String(value);
-  if (numeric >= 1_000_000) return `${Math.round(numeric / 1_000_000)}M`;
-  if (numeric >= 1000) return `${Math.round(numeric / 1000)}K`;
-  return String(numeric);
-}
-
 /** 从 provider 返回的数组里提取去重后的字符串标识 */
 function uniqueStrings(values: unknown[]): string[] {
   const seen = new Set<string>();
@@ -525,27 +516,6 @@ function extractServiceTiers(
   return tiers;
 }
 
-/** 模型返回多档上下文时提取出来；单档不生成控件（01 §3.11-4） */
-function extractContexts(row: Record<string, unknown>): string[] {
-  const keys = [
-    'contextWindow',
-    'context_window',
-    'contextWindows',
-    'context_windows',
-    'maxContextWindow',
-    'max_context_window',
-    'contextLength',
-    'context_length',
-  ];
-  const values: unknown[] = [];
-  for (const key of keys) {
-    const raw = row[key];
-    if (Array.isArray(raw)) values.push(...raw);
-    else if (typeof raw === 'string' || typeof raw === 'number') values.push(raw);
-  }
-  return uniqueStrings(values);
-}
-
 /** 把 Codex model/list 的一行转成模型级档位描述符；没有声明就不生成 */
 function buildCodexModelOptions(
   row: Record<string, unknown>,
@@ -608,28 +578,6 @@ function buildCodexModelOptions(
       defaultValue: currentValue,
       source: 'provider',
       note: 'serviceTiers',
-    });
-  }
-
-  const contexts = extractContexts(row);
-  if (contexts.length > 1) {
-    const currentValue =
-      asString(row.defaultContextWindow) ??
-      asString(row.default_context_window) ??
-      contexts[0];
-    options.push({
-      id: 'contextWindow',
-      label: 'Context',
-      kind: 'select',
-      role: 'context',
-      values: contexts.map((value) => ({
-        value,
-        label: formatTokenCount(value),
-      })),
-      currentValue,
-      defaultValue: currentValue,
-      source: 'provider',
-      note: 'provider context fields',
     });
   }
 
@@ -724,6 +672,11 @@ export class CodexAppServerRuntime implements AgentRuntime {
   public readonly runtimeKind = 'codex-app-server' as const;
   public readonly implementation = 'codex-app-server';
   private readonly options: CodexAppServerRuntimeOptions;
+  /** 模型目录 TTL 缓存：60 秒内复用，refresh=true 强制重探 */
+  private capabilityCache: {
+    at: number;
+    value: CodeAgentCapabilitiesDto;
+  } | null = null;
 
   constructor(options: CodexAppServerRuntimeOptions = {}) {
     this.options = options;
@@ -802,7 +755,15 @@ export class CodexAppServerRuntime implements AgentRuntime {
   /** 临时启动一个 app-server 查询 model/list + config；失败返回默认能力并附原因 */
   public async listCapabilities(options?: {
     cwd?: string;
+    refresh?: boolean;
   }): Promise<CodeAgentCapabilitiesDto> {
+    if (
+      !options?.refresh &&
+      this.capabilityCache &&
+      Date.now() - this.capabilityCache.at < 60_000
+    ) {
+      return this.capabilityCache.value;
+    }
     const base = {
       agentId: 'codex' as const,
       runtimeKind: 'codex-app-server' as const,
@@ -885,6 +846,7 @@ export class CodexAppServerRuntime implements AgentRuntime {
           ? { note: 'model/list 为空，使用 config/read 的当前模型' }
           : {}),
       };
+      this.capabilityCache = { at: Date.now(), value: capabilities };
       return capabilities;
     } catch (error) {
       return buildDefaultCapabilities({
@@ -1299,14 +1261,14 @@ class CodexAppServerSession implements AgentSession {
     return this.options.reasoningEffort ?? null;
   }
 
-  /** Codex 的服务档位：字符串直接透传，布尔 true/false 映射 fast/standard */
+  /** Codex 的服务档位：标准档显式发 default 以清除旧 fast；布尔 true/false 映射 fast/default */
   private resolveServiceTier(): string | null {
     const value = this.optionValue('speed');
     if (typeof value === 'string' && value.trim()) {
-      if (value === 'default' || value === 'standard') return null;
+      if (value === 'standard' || value === 'default') return 'default';
       return value;
     }
-    if (typeof value === 'boolean') return value ? 'fast' : null;
+    if (typeof value === 'boolean') return value ? 'fast' : 'default';
     return null;
   }
 

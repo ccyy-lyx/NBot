@@ -285,7 +285,7 @@ export interface CodeAgentCapabilitiesDto {
 
 | 助手 | 目录来源 | Reasoning | Context | Fast / Speed | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| Codex | app-server `model/list` + `config/read` | `supportedReasoningEfforts` / `defaultReasoningEffort` | 模型返回多档 context 字段时映射 `contextWindow` | `serviceTiers` / `additionalSpeedTiers` / `defaultServiceTier` 映射 `speed` | `thread/start`/`thread/resume` 用 `config.model_reasoning_effort` 与 `serviceTier`；`turn/start` 用 `effort` 与 `serviceTier`；不再发顶层 `reasoningEffort` |
+| Codex | app-server `model/list` + `config/read` | `supportedReasoningEfforts` / `defaultReasoningEffort` | 仅当存在可写入字段时映射 `contextWindow`；0.175.0 暂不生成不可执行控件 | `serviceTiers` / `additionalSpeedTiers` / `defaultServiceTier` 映射 `speed` | `thread/start`/`thread/resume` 用 `config.model_reasoning_effort` 与 `serviceTier`；`turn/start` 用 `effort` 与 `serviceTier`；不再发顶层 `reasoningEffort` |
 | Cursor | `@cursor/sdk` `models.list` → `cursor-agent models` 回退 | `parameters` 中 reasoning/effort 类 | `parameters` 中 context/context_window 类 | `parameters` 中 fast/speed 类；`variants.isMaxMode` 映射 Max Mode | SDK 缺失/未登录走 CLI 回退，只列 ID |
 | Claude | ACP `session/new` 模型 + 打包 T3 manifest | manifest `effort` | manifest `contextWindow` | manifest `fastMode` | 清单版本不匹配标 stale，不阻塞 |
 | WorkBuddy / CodeBuddy | ACP `session/new` `configOptions` | `thought_level` / reasoning 类 | `context_window`（模型声明多档时） | 无标准 Fast；`fast-model` 是独立模型，加 Fast 标签 | 统一入口以 `codebuddy --acp` 为准（Q-03） |

@@ -297,6 +297,53 @@ describe('S1 运行时契约：三轮上下文、恢复、单轮并发、审批/
     await manager.closeAll('test');
   });
 
+  it('ensure 跨 Agent 切换不复用旧会话（同 runtimeKind 也必须重建）', async () => {
+    let refSeq = 0;
+    const closed: string[] = [];
+    const makeRuntime = (id: 'claude' | 'agy'): AgentRuntime => ({
+      id,
+      runtimeKind: 'acp',
+      implementation: `mock-${id}`,
+      async detect() {
+        return { ready: true };
+      },
+      async openSession() {
+        const ref = `ref-${++refSeq}`;
+        const session: AgentSession = {
+          externalRef: ref,
+          runtimeKind: 'acp',
+          implementation: `mock-${id}`,
+          async *send(): AsyncIterable<AgentEvent> {
+            yield normalizeAgentEvent({ kind: 'done' });
+          },
+          async respondApproval(): Promise<void> {},
+          async cancel(): Promise<void> {},
+          async close(): Promise<void> {
+            closed.push(ref);
+          },
+        };
+        return session;
+      },
+      async resumeSession() {
+        throw new Error('跨 Agent 切换不应续接旧引用');
+      },
+      async listCapabilities() {
+        return buildDefaultCapabilities({
+          agentId: id,
+          runtimeKind: 'acp',
+          implementation: `mock-${id}`,
+          providerLabel: id,
+        });
+      },
+    });
+    const manager = new SessionManager();
+    const first = await manager.ensure(makeRuntime('claude'), optionsFor('s4'));
+    const second = await manager.ensure(makeRuntime('agy'), optionsFor('s4'));
+    expect(second.session.externalRef).not.toBe(first.session.externalRef);
+    expect(closed).toContain(first.session.externalRef);
+    await manager.closeAll('test');
+  });
+
   it('同一会话禁止并行轮次；审批与提问挂起时保留运行时，完成后才允许空闲回收', async () => {
     const { runtime, sessions } = makeMockRuntime();
     let now = 1_000;

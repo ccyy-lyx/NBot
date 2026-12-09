@@ -1374,6 +1374,7 @@ export class AcpRuntime implements AgentRuntime {
   private readonly unavailableReasonCode?: string;
   private readonly toolProxy?: AcpToolProxy;
   private lastCapabilities: CodeAgentCapabilitiesDto | null = null;
+  private lastCapabilitiesAt = 0;
 
   constructor(options: AcpRuntimeOptions) {
     this.id = options.id;
@@ -1390,6 +1391,7 @@ export class AcpRuntime implements AgentRuntime {
 
   public rememberCapabilities(capabilities: CodeAgentCapabilitiesDto): void {
     this.lastCapabilities = capabilities;
+    this.lastCapabilitiesAt = Date.now();
   }
 
   private async resolveCommand(): Promise<string | null> {
@@ -1619,8 +1621,15 @@ export class AcpRuntime implements AgentRuntime {
 
   public async listCapabilities(options?: {
     cwd?: string;
+    refresh?: boolean;
   }): Promise<CodeAgentCapabilitiesDto> {
-    if (this.lastCapabilities) return this.lastCapabilities;
+    if (
+      !options?.refresh &&
+      this.lastCapabilities &&
+      Date.now() - this.lastCapabilitiesAt < 60_000
+    ) {
+      return this.lastCapabilities;
+    }
 
     const emptyFallback = (reason: string): CodeAgentCapabilitiesDto =>
       buildDefaultCapabilities({
@@ -1668,6 +1677,7 @@ export class AcpRuntime implements AgentRuntime {
           '握手未声明模型/模式，打开会话后可刷新能力目录';
       }
       this.lastCapabilities = capabilities;
+      this.lastCapabilitiesAt = Date.now();
       return capabilities;
     } catch (err) {
       return emptyFallback(

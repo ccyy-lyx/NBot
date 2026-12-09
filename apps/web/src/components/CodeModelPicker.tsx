@@ -42,12 +42,12 @@ function prettyEffort(value: string): string {
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }
 
-/** 模型自己声明的 options 优先；旧 Worker 未声明时用 Agent 级强度兜底 */
+/** 模型自己声明的 options 优先；只有旧 Worker 完全缺失 options 时才用 Agent 级强度兜底 */
 function optionsForModel(
   model: CodeAgentModelDto,
   legacyReasoningEfforts?: string[]
 ): CodeModelOptionDescriptorDto[] {
-  if (model.options && model.options.length > 0) return model.options;
+  if (model.options !== undefined) return model.options;
   if (!legacyReasoningEfforts || legacyReasoningEfforts.length === 0) return [];
   return [
     {
@@ -97,7 +97,16 @@ function optionValueOf(
   descriptor: CodeModelOptionDescriptorDto
 ): string | boolean | null {
   const match = selections.find((selection) => selection.id === descriptor.id);
-  if (match) return match.value;
+  if (match) {
+    if (descriptor.kind === 'boolean') return match.value;
+    if (
+      descriptor.values?.some(
+        (value) => String(value.value) === String(match.value)
+      )
+    ) {
+      return match.value;
+    }
+  }
   if (descriptor.role === 'context') return 'default';
   if (descriptor.defaultValue !== undefined) return descriptor.defaultValue;
   return descriptor.values?.[0]?.value ?? null;
@@ -108,6 +117,7 @@ function displayValue(
   value: string | boolean | null
 ): string {
   if (value === null) return '默认';
+  if (value === 'default') return '默认';
   const match = option.values?.find((item) => item.value === String(value));
   return match?.label ?? valueLabel(value);
 }
@@ -153,7 +163,7 @@ export function CodeModelPicker({
   const isCompact = useIsCompactViewport();
 
   const selectedModel = useMemo(
-    () => models.find((model) => model.id === selectedModelId) ?? models[0] ?? null,
+    () => models.find((model) => model.id === selectedModelId) ?? null,
     [models, selectedModelId]
   );
   const filteredModels = useMemo(() => {
@@ -191,6 +201,14 @@ export function CodeModelPicker({
     value: string | boolean
   ) => {
     if (!selectedModel) return;
+    // Context 的“默认”= 不显式发送该选项；不要存成 provider 不认识的 'default' 值
+    if (descriptor.role === 'context' && value === 'default') {
+      const next = selections.filter(
+        (selection) => selection.id !== descriptor.id
+      );
+      onSelect(selectedModel.id, next);
+      return;
+    }
     const next = selections.filter((selection) => selection.id !== descriptor.id);
     next.push({ id: descriptor.id, value });
     onSelect(selectedModel.id, next);
@@ -339,16 +357,54 @@ export function CodeModelPicker({
             </div>
           ) : (
             <div className="flex flex-col gap-0.5 max-h-40 overflow-y-auto">
+              <button
+                type="button"
+                aria-pressed={!selectedModelId}
+                onClick={() => onSelect('', [])}
+                className="w-full text-left px-2 py-1.5 rounded-xl border cursor-pointer"
+                style={{
+                  backgroundColor: !selectedModelId
+                    ? 'var(--active-row)'
+                    : 'transparent',
+                  borderColor: !selectedModelId
+                    ? 'var(--ink-btn)'
+                    : 'transparent',
+                }}
+              >
+                <span className="block text-[11px] font-semibold">
+                  默认模型（由助手决定）
+                </span>
+                <span
+                  className="block text-[9.5px]"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  保留历史会话的“默认模型”，不强制迁移
+                </span>
+              </button>
               {filteredModels.map((model) => {
                 const active = model.id === selectedModel?.id;
-                const chips = chipsForModel(model, selections, legacyReasoningEfforts);
+                const rowSelections = active
+                  ? selections
+                  : defaultSelectionsForModel(
+                      model,
+                      legacyReasoningEfforts
+                    );
+                const chips = chipsForModel(
+                  model,
+                  rowSelections,
+                  legacyReasoningEfforts
+                );
                 return (
                   <button
                     key={model.id}
                     type="button"
                     aria-pressed={active}
                     onClick={() => {
-                      const next = defaultSelectionsForModel(model, legacyReasoningEfforts);
+                      if (active) return;
+                      const next = defaultSelectionsForModel(
+                        model,
+                        legacyReasoningEfforts
+                      );
                       onSelect(model.id, next);
                     }}
                     className="w-full text-left px-2 py-1.5 rounded-xl border flex items-center gap-2 cursor-pointer"
@@ -412,6 +468,35 @@ export function CodeModelPicker({
                       >
                         {option.label}
                       </div>
+                      {option.kind === 'boolean' ? (
+                        <div className="flex flex-wrap gap-1">
+                          {[true, false].map((value) => {
+                            const active = current === value;
+                            return (
+                              <button
+                                key={String(value)}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => updateOption(option, value)}
+                                className="px-2 py-1 rounded-lg border text-[10.5px] font-semibold cursor-pointer"
+                                style={{
+                                  backgroundColor: active
+                                    ? 'var(--ink-btn)'
+                                    : 'transparent',
+                                  borderColor: active
+                                    ? 'var(--ink-btn)'
+                                    : 'var(--border)',
+                                  color: active
+                                    ? 'var(--ink-btn-text)'
+                                    : 'var(--text-2)',
+                                }}
+                              >
+                                {value ? '开' : '关'}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
                       <div className="flex flex-wrap gap-1">
                         {isContext && (
                           <button
@@ -464,6 +549,7 @@ export function CodeModelPicker({
                           );
                         })}
                       </div>
+                      )}
                     </div>
                   );
                 })

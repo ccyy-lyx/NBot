@@ -89,8 +89,9 @@ describe('S2 Codex app-server 原生运行时契约', () => {
       'priority',
     ]);
     expect(speedA?.defaultValue).toBe('fast');
-    const contextA = mockA?.options?.find((option) => option.role === 'context');
-    expect(contextA?.values?.map((value) => value.label)).toEqual(['272K', '1M']);
+    // Codex 0.175.0 的 model/list 可能带 context 元数据，但没有可写入的请求字段；
+    // 不生成不可执行的 Context 控件，避免伪造可选项。
+    expect(mockA?.options?.some((option) => option.role === 'context')).toBe(false);
 
     // 旧形状仍兼容：B 只有三档，且没有服务档位
     const mockB = capabilities.models.find((model) => model.id === 'gpt-mock-b');
@@ -326,6 +327,31 @@ describe('S2 Codex app-server 原生运行时契约', () => {
       expect(text).toContain('model=gpt-mock-b');
       expect(text).toContain('effort=ultra');
       expect(text).toContain('serviceTier=fast');
+    } finally {
+      await session.close();
+    }
+  }, 10000);
+
+  it('从快速切回标准时显式发送 serviceTier=default，避免旧线程沿用 fast', async () => {
+    const runtime = createRuntime();
+    const session = await runtime.openSession(
+      sessionOptions({
+        model: 'gpt-mock-a',
+        modelOptions: [{ id: 'speed', value: 'fast' }],
+      })
+    );
+    try {
+      let events = await collect(
+        session.send({ text: '快速', workflowSkill: 'auto' })
+      );
+      expect(textOf(events)).toContain('serviceTier=fast');
+      await session.setOptions?.({
+        modelOptions: [{ id: 'speed', value: 'standard' }],
+      });
+      events = await collect(
+        session.send({ text: '标准', workflowSkill: 'auto' })
+      );
+      expect(textOf(events)).toContain('serviceTier=default');
     } finally {
       await session.close();
     }

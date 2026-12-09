@@ -145,6 +145,11 @@ export class WorkerHub {
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private rpcSeq = 0;
   private readonly pendingRpcs = new Map<string, PendingRpc>();
+  /** 同一 Agent 的模型目录探测单飞，避免并发刷新起多个临时会话 */
+  private readonly capabilityProbes = new Map<
+    string,
+    Promise<CodeAgentCapabilitiesDto>
+  >();
   /** 正在流式执行中的会话事件缓冲，在 done/error 时写入 code_messages */
   private readonly sessionBuffers = new Map<
     string,
@@ -192,6 +197,28 @@ export class WorkerHub {
 
   public findCapabilities(agentId: CodeAgentId): CodeAgentCapabilitiesDto | null {
     return this.lastAgentsStatus?.[agentId]?.capabilities ?? null;
+  }
+
+  /** 同一 Agent 的并发探测合并为一次，避免打开多个 app-server/临时 ACP 会话 */
+  public probeCapabilities(
+    agentId: CodeAgentId,
+    cwd?: string
+  ): Promise<CodeAgentCapabilitiesDto> {
+    const key = `${agentId}:${cwd ?? ''}`;
+    const existing = this.capabilityProbes.get(key);
+    if (existing) return existing;
+    const probe = this.callWorkerRpc<CodeAgentCapabilitiesDto>(
+      'code.capabilities',
+      {
+        agentId,
+        ...(cwd ? { cwd } : {}),
+        refresh: true,
+      }
+    ).finally(() => {
+      this.capabilityProbes.delete(key);
+    });
+    this.capabilityProbes.set(key, probe);
+    return probe;
   }
 
   /** 缓存一次成功探测的模型目录，供会话创建/切换校验立即使用 */
@@ -436,13 +463,25 @@ export class WorkerHub {
     const nodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
     const hostname = String(payload.hostname ?? 'dev-pc').slice(0, 128);
     const platform = String(payload.platform ?? 'unknown').slice(0, 32);
+    // Hub 重启或 Worker 重连时，用 DB 里上次已知的目录兜底，避免无 capabilities 的 hello 清空缓存
+    const previousRows = await this.dbContext.query<{
+      agents_status: Record<string, Partial<CodeAgentStatusDto>> | null;
+    }>(
+      `SELECT agents_status FROM worker_nodes WHERE node_key = $1 LIMIT 1`,
+      [nodeKey]
+    );
+    const previousAgents =
+      this.lastAgentsStatus ??
+      (previousRows[0]?.agents_status
+        ? buildDefaultAgentsStatus(previousRows[0].agents_status)
+        : null);
     const agents = mergeCachedCapabilities(
       buildDefaultAgentsStatus(
         payload.agents as
           | Record<string, Partial<CodeAgentStatusDto>>
           | undefined
       ),
-      this.lastAgentsStatus
+      previousAgents
     );
 
     this.nodeKey = nodeKey;

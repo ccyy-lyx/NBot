@@ -60,8 +60,8 @@ describe('M9 S4a：Agent 中途切换、摘要交接、运行中/待审批拦截
       );
       const projectId = projectRows[0].id;
       const sessionRows = await db.query<{ id: string }>(
-        `INSERT INTO code_sessions (project_id, agent_id, title, permission_mode, status)
-         VALUES ($1, 'codex', '登录修复', 'full', 'idle') RETURNING id`,
+        `INSERT INTO code_sessions (project_id, agent_id, title, permission_mode, status, runtime_kind)
+         VALUES ($1, 'codex', '登录修复', 'full', 'idle', 'codex-app-server') RETURNING id`,
         [projectId]
       );
       const sessionId = sessionRows[0].id;
@@ -103,6 +103,7 @@ describe('M9 S4a：Agent 中途切换、摘要交接、运行中/待审批拦截
       expect(res.statusCode).toBe(200);
       const data = res.json().data;
       expect(data.session.agentId).toBe('claude');
+      expect(data.session.runtimeKind).toBe('acp');
       expect(data.session.status).toBe('idle');
       expect(data.systemMessage.content).toContain('已切换 Agent');
       expect(data.handoffId).toBeTruthy();

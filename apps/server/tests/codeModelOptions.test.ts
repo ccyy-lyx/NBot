@@ -34,6 +34,7 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
 
     const opens: SessionOptions[] = [];
     const setOptionsCalls: unknown[] = [];
+    let capsMode: 'ok' | 'fail' = 'ok';
     const model: CodeAgentModelDto = {
       id: 'gpt-sol',
       name: 'GPT Sol',
@@ -67,6 +68,12 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
       ],
     };
 
+    const otherModel: CodeAgentModelDto = {
+      id: 'gpt-other',
+      name: 'GPT Other',
+      options: [],
+    };
+
     const fakeSession: AgentSession = {
       externalRef: 'thread-model-1',
       runtimeKind: 'codex-app-server',
@@ -96,12 +103,23 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
         return { ready: true, version: 'mock-model-1' };
       },
       async listCapabilities() {
+        if (capsMode === 'fail') {
+          return buildDefaultCapabilities({
+            agentId: 'codex',
+            runtimeKind: 'codex-app-server',
+            implementation: 'mock-model',
+            providerLabel: 'Codex',
+            models: [],
+            efforts: [],
+            reason: '模拟未登录，无法读取模型目录',
+          });
+        }
         const capabilities = buildDefaultCapabilities({
           agentId: 'codex',
           runtimeKind: 'codex-app-server',
           implementation: 'mock-model',
           providerLabel: 'Codex',
-          models: [model],
+          models: [model, otherModel],
           efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           supportsQuestions: true,
           supportsResume: true,
@@ -177,7 +195,7 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
       // 能力接口：真实返回模型级档位，并写入 Hub 内存缓存
       const capsRes = await bundle.app.inject({
         method: 'GET',
-        url: `/api/v1/code/agents/codex/capabilities?refresh=true&cwd=${encodeURIComponent(demoRepo)}`,
+        url: `/api/v1/code/agents/codex/capabilities?cwd=${encodeURIComponent(demoRepo)}`,
         headers: auth,
       });
       expect(capsRes.statusCode).toBe(200);
@@ -282,6 +300,35 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
       expect(lastOptions.modelOptions).toEqual([
         { id: 'reasoningEffort', value: 'high' },
       ]);
+
+      // 只改模型、不传 options：必须清空旧档位，不能被旧档位卡住 400
+      const modelChangeRes = await bundle.app.inject({
+        method: 'PATCH',
+        url: `/api/v1/code/sessions/${session.id}/settings`,
+        headers: auth,
+        payload: { modelId: 'gpt-other' },
+      });
+      expect(modelChangeRes.statusCode).toBe(200);
+      expect(modelChangeRes.json().data.modelOptions).toEqual([]);
+      const cleared = await bundle.dbContext.query<{
+        model_options: Record<string, unknown>;
+      }>(
+        `SELECT model_options FROM code_sessions WHERE id = $1`,
+        [session.id]
+      );
+      expect(cleared[0].model_options).toEqual({});
+
+      // 刷新失败（Worker 返回空目录 + reason）不能覆盖上次成功目录，必须标 stale
+      capsMode = 'fail';
+      const staleRes = await bundle.app.inject({
+        method: 'GET',
+        url: `/api/v1/code/agents/codex/capabilities?refresh=true&cwd=${encodeURIComponent(demoRepo)}`,
+        headers: auth,
+      });
+      expect(staleRes.statusCode).toBe(200);
+      const stale = staleRes.json().data;
+      expect(stale.models.length).toBeGreaterThan(0);
+      expect(stale.catalog?.stale).toBe(true);
     } finally {
       await workerRuntime?.stop();
       await bundle.app.close();

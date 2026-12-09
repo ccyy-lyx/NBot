@@ -3,3 +3,7 @@
 
 ALTER TABLE code_sessions
   ADD COLUMN IF NOT EXISTS model_options JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- 部分 provider 的 effort 标识可能超过 16 字符；只加宽，不改变历史值。
+ALTER TABLE code_sessions
+  ALTER COLUMN reasoning_effort TYPE VARCHAR(64);

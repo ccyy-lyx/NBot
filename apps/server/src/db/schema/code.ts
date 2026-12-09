@@ -52,7 +52,7 @@ export const codeSessions = pgTable('code_sessions', {
     .notNull()
     .default('approval'),
   modelId: varchar('model_id', { length: 128 }),
-  reasoningEffort: varchar('reasoning_effort', { length: 16 }),
+  reasoningEffort: varchar('reasoning_effort', { length: 64 }),
   /** 模型级档位对象；历史会话默认空对象，按助手默认值处理 */
   modelOptions: jsonb('model_options').notNull().default({}),
   agentSwitchedAt: timestamp('agent_switched_at', { withTimezone: true }),

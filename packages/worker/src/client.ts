@@ -1010,8 +1010,26 @@ export class WorkerClient {
           });
           return;
         }
+        // 探测目录也必须在授权目录内；未传时用临时目录，绝不在任意 cwd 起进程
+        const requestedCwd =
+          typeof params.cwd === 'string' ? params.cwd.trim() : '';
+        let cwd: string;
+        try {
+          cwd = requestedCwd
+            ? this.pathGuard.assertAuthorized(requestedCwd)
+            : os.tmpdir();
+        } catch {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: '模型目录探测目录未授权，请在已授权工作区内重试',
+          });
+          return;
+        }
         const capabilities = await runtime.listCapabilities({
-          cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
+          cwd,
+          refresh: params.refresh === true,
         });
         this.sendRaw({
           type: 'rpc.response',
@@ -1051,6 +1069,7 @@ export class WorkerClient {
             typeof params.reasoningEffort === 'string'
               ? params.reasoningEffort
               : null,
+          modelOptions: readModelOptions(params.modelOptions),
         });
         const externalRef = forked.externalRef;
         // 分叉出的原生会话由 provider 持久化；这里只释放本地句柄

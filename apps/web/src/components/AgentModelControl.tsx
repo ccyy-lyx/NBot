@@ -34,7 +34,7 @@ import {
   CODE_PERMISSION_META,
   formatReasoningEffort,
 } from './codePermissionMeta';
-import { CodeModelPicker, defaultSelectionsForModel } from './CodeModelPicker';
+import { CodeModelPicker } from './CodeModelPicker';
 
 export interface CodeAgentSettingsParams {
   agentId: CodeAgentId;
@@ -96,6 +96,7 @@ export function AgentModelControl({
   >({});
   const [capLoading, setCapLoading] = useState(false);
   const [capError, setCapError] = useState<string | null>(null);
+  const capRequestRef = useRef(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -112,14 +113,41 @@ export function AgentModelControl({
   const modelLabel = session.modelId
     ? currentModel?.name ?? session.modelId
     : '默认模型';
+  const sessionSelections = session.modelOptions ?? [];
+  const sessionReasoning = sessionSelections.find(
+    (option) => option.id === 'reasoningEffort'
+  )?.value;
+  const sessionSpeed = sessionSelections.find(
+    (option) => option.id === 'speed'
+  )?.value;
+  const sessionContext = sessionSelections.find(
+    (option) => option.id === 'contextWindow'
+  )?.value;
+  const sessionSpeedLabel =
+    sessionSpeed === 'fast'
+      ? '快速'
+      : sessionSpeed === 'priority'
+        ? '优先'
+        : sessionSpeed === 'standard'
+          ? '标准'
+          : '';
+  const sessionContextLabel =
+    typeof sessionContext === 'string' && sessionContext !== 'default'
+      ? sessionContext.replace(/k$/i, 'K').replace(/m$/i, 'M')
+      : '';
   const permission = CODE_PERMISSION_META[session.permissionMode ?? 'full'];
   const selectedAgent = status?.agents?.[draftAgentId] ?? null;
   const selectedCapabilities =
     capsByAgent[draftAgentId] ?? selectedAgent?.capabilities ?? null;
-  const models = useMemo(
-    () => selectedCapabilities?.models ?? selectedAgent?.models ?? [],
-    [selectedCapabilities, selectedAgent]
-  );
+  const models = useMemo(() => {
+    if (selectedCapabilities?.models && selectedCapabilities.models.length > 0) {
+      return selectedCapabilities.models;
+    }
+    if (selectedCapabilities?.catalog?.stale) {
+      return selectedAgent?.models ?? [];
+    }
+    return selectedCapabilities?.models ?? selectedAgent?.models ?? [];
+  }, [selectedCapabilities, selectedAgent]);
   const catalog = selectedCapabilities?.catalog ?? null;
   const agentLocked =
     session.status === 'running' || session.status === 'waiting_approval';
@@ -127,6 +155,7 @@ export function AgentModelControl({
 
   const loadCapabilities = async (agentId: CodeAgentId, refresh: boolean) => {
     if (!onLoadCapabilities) return;
+    const requestId = ++capRequestRef.current;
     setCapLoading(true);
     setCapError(null);
     try {
@@ -135,15 +164,17 @@ export function AgentModelControl({
         refresh,
         session.projectAbsPath
       );
+      if (requestId !== capRequestRef.current) return;
       setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
     } catch (err) {
+      if (requestId !== capRequestRef.current) return;
       setCapError(
         err instanceof ApiClientError
           ? err.userMessage
           : '读取模型目录失败，请稍后重试'
       );
     } finally {
-      setCapLoading(false);
+      if (requestId === capRequestRef.current) setCapLoading(false);
     }
   };
 
@@ -170,16 +201,6 @@ export function AgentModelControl({
     void loadCapabilities(draftAgentId, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, draftAgentId, onLoadCapabilities, session.projectAbsPath]);
-
-  // 目录就绪后默认选中第一个模型；已选中的模型保持不变
-  useEffect(() => {
-    if (!open || models.length === 0 || draftModelId) return;
-    const first = models[0];
-    setDraftModelId(first.id);
-    setDraftModelOptions(
-      defaultSelectionsForModel(first, selectedAgent?.reasoningEfforts)
-    );
-  }, [open, models, draftModelId, selectedAgent?.reasoningEfforts]);
 
   useEffect(() => {
     if (!open) return;
@@ -288,7 +309,13 @@ export function AgentModelControl({
           {modelLabel}
         </span>
         <span className="hidden min-[900px]:inline" style={{ color: 'var(--muted)' }}>
-          {formatReasoningEffort(session.reasoningEffort)}
+          {formatReasoningEffort(
+            typeof sessionReasoning === 'string'
+              ? sessionReasoning
+              : session.reasoningEffort
+          )}
+          {sessionSpeedLabel ? ` · ${sessionSpeedLabel}` : ''}
+          {sessionContextLabel ? ` · ${sessionContextLabel}` : ''}
         </span>
         <ChevronUp
           size={12}

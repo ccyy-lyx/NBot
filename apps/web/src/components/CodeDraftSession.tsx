@@ -29,6 +29,7 @@ import {
   type WorkflowSkillMeta,
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import { ApiClientError } from '../lib/api';
 import { CodeModelPicker, defaultSelectionsForModel } from './CodeModelPicker';
 import { MobileSheet } from './MobileSheet';
 import { WorkflowSkillDropdown } from './WorkflowSkillDropdown';
@@ -149,10 +150,16 @@ export function CodeDraftSession({
     agentStatuses.find((item) => item.id === agentId) ?? null;
   // 优先用按需探测到的 capabilities（含模型级档位），旧 Worker 回退到 agents_status.models
   const capabilities = capsByAgent[agentId] ?? currentAgent?.capabilities ?? null;
-  const models = useMemo(
-    () => capabilities?.models ?? currentAgent?.models ?? [],
-    [capabilities, currentAgent]
-  );
+  const models = useMemo(() => {
+    if (capabilities?.models && capabilities.models.length > 0) {
+      return capabilities.models;
+    }
+    // 刷新失败（stale）且本次为空时保留上次已知模型，不让空态覆盖旧结果
+    if (capabilities?.catalog?.stale) {
+      return currentAgent?.models ?? [];
+    }
+    return capabilities?.models ?? currentAgent?.models ?? [];
+  }, [capabilities, currentAgent]);
   const catalog = capabilities?.catalog ?? null;
   const currentProject =
     projects.find((item) => item.id === projectId) ?? null;
@@ -286,7 +293,13 @@ export function CodeDraftSession({
         clientMsgId: makeClientMsgId(),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建 Code 会话失败，请重试');
+      setError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : err instanceof Error
+            ? err.message
+            : '创建 Code 会话失败，请重试'
+      );
     } finally {
       setSubmitting(false);
     }

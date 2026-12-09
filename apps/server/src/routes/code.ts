@@ -187,6 +187,15 @@ function recordToModelOptions(
   return result;
 }
 
+/** 每个助手默认原生通道；切换 Agent 时也必须同步更新，不能沿用旧 Agent 的 runtime_kind */
+function defaultRuntimeKindForAgent(agentId: CodeAgentId): RuntimeKind {
+  if (agentId === 'codex') return 'codex-app-server';
+  if (agentId === 'opencode') return 'opencode-server';
+  if (agentId === 'cursor') return 'cursor-sdk';
+  if (agentId === 'dsh') return 'acp';
+  return 'acp';
+}
+
 /** 从档位选择中取思考强度，兼容旧的 reasoningEffort 字段 */
 function reasoningFromOptions(
   options: CodeModelOptionSelection[] | undefined
@@ -205,8 +214,17 @@ function assertModelOptions(
   options: CodeModelOptionSelection[] | undefined
 ): void {
   if (!options || options.length === 0) return;
-  const descriptors = model?.options ?? [];
-  if (descriptors.length === 0) return;
+  // 旧 Worker/旧缓存没有 options 字段：无法校验，按旧逻辑放行
+  if (!model || model.options === undefined) return;
+  const descriptors = model.options;
+  if (descriptors.length === 0) {
+    throw new AppError({
+      statusCode: 400,
+      code: ErrorCode.VALIDATION_ERROR,
+      message: `Model ${model.id} declares no options`,
+      userMessage: '该模型没有声明额外档位，请移除所选档位后重试',
+    });
+  }
   for (const selection of options) {
     const descriptor = descriptors.find((item) => item.id === selection.id);
     if (!descriptor) {
@@ -537,7 +555,7 @@ export function registerCodeRoutes(
       const node = nodeRows[0];
       const online = workerHub.isOnline();
       const agents = resolveAgentsStatus(
-        online ? node?.agents_status : undefined
+        node?.agents_status
       );
 
       const projRows = await dbContext.query<ProjectRow & Record<string, unknown>>(
@@ -775,14 +793,7 @@ export function registerCodeRoutes(
       const permissionMode: CodePermissionMode = body.permissionMode ?? 'full';
       const modelId = body.modelId?.trim() || null;
       const reasoningEffort = body.reasoningEffort?.trim() || null;
-      const defaultRuntimeKind: RuntimeKind =
-        body.agentId === 'codex'
-          ? 'codex-app-server'
-          : body.agentId === 'opencode'
-            ? 'opencode-server'
-            : body.agentId === 'cursor'
-              ? 'cursor-sdk'
-              : 'acp';
+      const defaultRuntimeKind = defaultRuntimeKindForAgent(body.agentId);
       const runtimeKind: RuntimeKind = body.runtimeKind ?? defaultRuntimeKind;
       const allowedRuntimes: Record<CodeAgentId, RuntimeKind[]> = {
         codex: ['codex-app-server', 'acp'],
@@ -931,17 +942,24 @@ export function registerCodeRoutes(
         body.modelId !== undefined
           ? body.modelId.trim() || null
           : session.model_id;
+      const modelChanged =
+        body.modelId !== undefined &&
+        (body.modelId.trim() || null) !== session.model_id;
       const nextModelOptions =
         body.modelOptions !== undefined
           ? modelOptionsToRecord(body.modelOptions)
-          : ((session.model_options as Record<string, unknown> | null) ??
-            {});
+          : modelChanged
+            ? {}
+            : ((session.model_options as Record<string, unknown> | null) ??
+              {});
       const nextSelections = recordToModelOptions(nextModelOptions);
       const nextEffort =
         reasoningFromOptions(nextSelections) ??
         (body.reasoningEffort !== undefined
           ? body.reasoningEffort.trim() || null
-          : session.reasoning_effort);
+          : modelChanged
+            ? null
+            : session.reasoning_effort);
       const nextPermission = body.permissionMode ?? session.permission_mode;
       const nextWorkflow = body.workflowSkill ?? session.active_workflow_skill;
 
@@ -1264,6 +1282,7 @@ export function registerCodeRoutes(
         });
       }
       const modelId = body.modelId?.trim() || null;
+      const nextRuntimeKind = defaultRuntimeKindForAgent(body.agentId);
       const requestedModelOptions = body.modelOptions ?? [];
       const reasoningEffort =
         reasoningFromOptions(requestedModelOptions) ??
@@ -1341,6 +1360,7 @@ export function registerCodeRoutes(
           `UPDATE code_sessions
            SET agent_id = $2, model_id = $3, reasoning_effort = $4,
                model_options = $5::jsonb,
+               runtime_kind = $6, runtime_impl = NULL,
                external_session_ref = NULL, agent_switched_at = NOW(),
                status = 'idle', updated_at = NOW()
            WHERE id = $1`,
@@ -1350,6 +1370,7 @@ export function registerCodeRoutes(
             modelId,
             reasoningEffort,
             JSON.stringify(modelOptionsToRecord(requestedModelOptions)),
+            nextRuntimeKind,
           ]
         );
         if (actorId) {
@@ -1659,16 +1680,19 @@ export function registerCodeRoutes(
         typeof query.cwd === 'string' && query.cwd.trim()
           ? query.cwd.trim().slice(0, 1024)
           : undefined;
+      const cached = workerHub.findCapabilities(agentId as CodeAgentId);
       let refreshFailed = false;
+      // 没有缓存时也必须探测一次；有缓存时只有显式 refresh 才主动刷新
+      const shouldProbe = workerHub.isOnline() && (wantRefresh || !cached);
 
-      if (wantRefresh && workerHub.isOnline()) {
+      if (shouldProbe) {
         try {
-          const fresh = await workerHub.callWorkerRpc<CodeAgentCapabilitiesDto>(
-            'code.capabilities',
-            { agentId, ...(cwd ? { cwd } : {}) }
+          const fresh = await workerHub.probeCapabilities(
+            agentId as CodeAgentId,
+            cwd
           );
-          if (fresh && fresh.agentId === agentId) {
-            // 旧 Worker 不返回 catalog 时补一个“本次成功”的默认标记，前端仍能显示来源
+          // 只有真实模型列表才算成功；失败 DTO（models=[] / source=default）不得覆盖上次成功缓存
+          if (fresh && fresh.agentId === agentId && fresh.models.length > 0) {
             const dto: CodeAgentCapabilitiesDto = {
               ...fresh,
               catalog: {
@@ -1685,12 +1709,12 @@ export function registerCodeRoutes(
             workerHub.cacheCapabilities(agentId as CodeAgentId, dto);
             return createSuccess(dto);
           }
+          refreshFailed = true;
         } catch {
           refreshFailed = true;
         }
       }
 
-      const cached = workerHub.findCapabilities(agentId as CodeAgentId);
       if (cached) {
         const fetchedAt = cached.catalog?.fetchedAt ?? cached.fetchedAt;
         const ageMs = Math.max(0, Date.now() - new Date(fetchedAt).getTime());

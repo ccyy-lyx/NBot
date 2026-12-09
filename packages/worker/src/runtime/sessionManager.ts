@@ -120,6 +120,12 @@ export class SessionManager {
     resumeRef?: string | null
   ): Promise<{ session: AgentSession; rebuilt: boolean }> {
     const existing = this.entries.get(options.nbotSessionId);
+    // 跨 Agent 切换时绝不复用旧助手会话：同 runtimeKind（如 Claude/agy/dsh 都是 acp）
+    // 不代表同一个 Agent，必须关闭旧会话后按新 Agent 新建。
+    if (existing && existing.runtime.id !== runtime.id) {
+      await this.close(options.nbotSessionId);
+      return { session: await this.open(runtime, options), rebuilt: false };
+    }
     if (existing && existing.session.runtimeKind === runtime.runtimeKind) {
       if (!existing.activeTurn && !sameSessionOptions(existing.options, options)) {
         const applied = await this.applyOptions(existing, options);

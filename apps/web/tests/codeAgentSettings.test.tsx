@@ -319,6 +319,66 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
     }
   });
 
+  it('历史默认模型会话只改权限，不自动固化模型与档位', async () => {
+    const user = userEvent.setup();
+    let session = makeSession();
+    const captured = { patchBody: null as Record<string, unknown> | null };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/settings') && method === 'PATCH') {
+          captured.patchBody = JSON.parse(String(init?.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          session = {
+            ...session,
+            permissionMode: captured.patchBody
+              .permissionMode as CodeSessionDto['permissionMode'],
+            updatedAt: new Date().toISOString(),
+          };
+          return json(session);
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [session] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(within(dialog).getByRole('button', { name: /^需审批/ }));
+      await user.click(
+        within(dialog).getByRole('button', { name: '应用设置' })
+      );
+      await waitFor(() => expect(captured.patchBody).not.toBeNull());
+      expect(captured.patchBody?.modelId).toBe('');
+      expect(captured.patchBody?.modelOptions).toEqual([]);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it('Agent 未上报模型时明确显示默认模型与原因，不伪造模型列表', async () => {
     const user = userEvent.setup();
     const session = makeSession();
