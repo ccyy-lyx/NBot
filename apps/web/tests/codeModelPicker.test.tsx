@@ -261,6 +261,40 @@ describe('S3 模型选择器：只渲染模型真实声明的档位', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('隐藏模型默认不展示，收藏模型排在最前', async () => {
+    const user = userEvent.setup();
+    const hidden: CodeAgentModelDto = {
+      ...model,
+      id: 'hidden-model',
+      name: 'Hidden Model',
+      hidden: true,
+    };
+    const favorite: CodeAgentModelDto = {
+      ...model,
+      id: 'fav-model',
+      name: 'Favorite Model',
+      favorite: true,
+    };
+    render(
+      <CodeModelPicker
+        agentId="codex"
+        agentName="Codex"
+        models={[model, hidden, favorite]}
+        selectedModelId="gpt-sol"
+        selections={[]}
+        onSelect={() => undefined}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '选择模型与档位' }));
+    const dialog = screen.getByRole('dialog', { name: '模型与档位' });
+    expect(within(dialog).queryByText('Hidden Model')).not.toBeInTheDocument();
+    const text = dialog.textContent ?? '';
+    expect(text.indexOf('Favorite Model')).toBeLessThan(
+      text.indexOf('GPT Sol')
+    );
+  });
+
   it('旧 Worker 只有 Agent 级强度时，按兜底描述符渲染，不伪造 Context/Fast', () => {
     const legacy = defaultSelectionsForModel(
       { id: 'gpt-old', name: 'GPT Old' },

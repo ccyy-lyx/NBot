@@ -238,7 +238,7 @@ export function CodeDraftSession({
     onLoadCapabilities,
   ]);
 
-  // 目录就绪后默认选中第一个可见模型；目录为空时保留“默认模型（由助手决定）”
+  // 目录就绪后默认选中第一个可见模型；隐藏模型不参与自动选择
   useEffect(() => {
     if (manualDefaultRef.current) return;
     if (models.length === 0) {
@@ -246,11 +246,19 @@ export function CodeDraftSession({
       if (modelOptions.length > 0) setModelOptions([]);
       return;
     }
-    const current = models.find((model) => model.id === modelId) ?? models[0];
-    if (current.id !== modelId) {
-      setModelId(current.id);
+    const current = modelId
+      ? models.find((model) => model.id === modelId) ?? null
+      : null;
+    // 已显式选中的模型即使被隐藏也保留，避免会话中途被切走
+    const fallback =
+      models.find((model) => !model.hidden && model.favorite) ??
+      models.find((model) => !model.hidden) ??
+      models[0];
+    const target = current ?? fallback;
+    if (target && target.id !== modelId) {
+      setModelId(target.id);
       setModelOptions(
-        defaultSelectionsForModel(current, currentAgent?.reasoningEfforts)
+        defaultSelectionsForModel(target, currentAgent?.reasoningEfforts)
       );
     }
   }, [models, modelId, modelOptions.length, currentAgent?.reasoningEfforts]);

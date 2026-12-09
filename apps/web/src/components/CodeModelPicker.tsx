@@ -185,15 +185,30 @@ export function CodeModelPicker({
     () => models.find((model) => model.id === selectedModelId) ?? null,
     [models, selectedModelId]
   );
+  // 隐藏模型默认不展示；当前已选中的隐藏模型保留，避免会话中途被切走
+  const orderedModels = useMemo(() => {
+    const visible = models.filter(
+      (model) => !model.hidden || model.id === selectedModelId
+    );
+    return [...visible].sort((a, b) => {
+      if (Boolean(a.favorite) !== Boolean(b.favorite)) {
+        return a.favorite ? -1 : 1;
+      }
+      const orderA = typeof a.order === 'number' ? a.order : Number.MAX_SAFE_INTEGER;
+      const orderB = typeof b.order === 'number' ? b.order : Number.MAX_SAFE_INTEGER;
+      if (orderA !== orderB) return orderA - orderB;
+      return 0;
+    });
+  }, [models, selectedModelId]);
   const filteredModels = useMemo(() => {
     const keyword = search.trim().toLowerCase();
-    if (!keyword) return models;
-    return models.filter(
+    if (!keyword) return orderedModels;
+    return orderedModels.filter(
       (model) =>
         model.name.toLowerCase().includes(keyword) ||
         model.id.toLowerCase().includes(keyword)
     );
-  }, [models, search]);
+  }, [orderedModels, search]);
 
   useEffect(() => {
     if (!open) return;
@@ -365,7 +380,14 @@ export function CodeModelPicker({
             </div>
           )}
 
-          {models.length === 0 && !loading ? (
+          {models.length > 0 && filteredModels.length === 0 && !loading ? (
+            <div
+              className="rounded-xl px-2 py-3 text-[10.5px] leading-relaxed"
+              style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--muted)' }}
+            >
+              没有符合条件或全部已隐藏的模型；可到「设置 · 模型可见性」恢复显示。
+            </div>
+          ) : models.length === 0 && !loading ? (
             <div
               className="rounded-xl px-2 py-3 text-[10.5px] leading-relaxed"
               style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--muted)' }}
@@ -462,6 +484,14 @@ export function CodeModelPicker({
                   </button>
                 );
               })}
+              {filteredModels.length === 0 && (
+                <div
+                  className="px-2 py-2 text-[10px]"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  没有匹配的可见模型；被隐藏的模型可在「设置 → 模型可见性」恢复。
+                </div>
+              )}
             </div>
           )}
 

@@ -22,6 +22,9 @@ import {
   type CodeAgentCapabilitiesDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
+  type CodeModelPreferencesDto,
+  type CodeModelPreferencesListDto,
+  type CodeModelPreferencesUpdateReq,
   type CodePermissionRuleDto,
   type CodeQuestionAnswerReq,
   type CodeQuestionDto,
@@ -849,6 +852,32 @@ export class NBotApiClient {
     return this.request(
       `/api/v1/code/agents/${encodeURIComponent(agentId)}/capabilities${qs ? `?${qs}` : ''}`
     );
+  }
+
+  /** S8：读取当前账号的 7 助手模型偏好（无记录返回 revision=0） */
+  public listCodeModelPreferences(): Promise<CodeModelPreferencesListDto> {
+    return this.request('/api/v1/code/model-preferences');
+  }
+
+  /** S8：保存单个助手的隐藏/收藏/排序；expectedRevision 冲突返回 409 */
+  public saveCodeModelPreferences(
+    agentId: string,
+    body: CodeModelPreferencesUpdateReq
+  ): Promise<CodeModelPreferencesDto> {
+    return this.request(
+      `/api/v1/code/agents/${encodeURIComponent(agentId)}/model-preferences`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    );
+  }
+
+  /** S8：手动检查 Claude 模型清单更新（MIT 快照） */
+  public refreshClaudeManifest(): Promise<{
+    version: number | string;
+    updatedAt: string;
+  }> {
+    return this.request('/api/v1/code/agents/claude/manifest/refresh', {
+      method: 'POST',
+    });
   }
 
   /** S1：按持久游标补拉会话事件（断线/刷新后不丢历史） */
