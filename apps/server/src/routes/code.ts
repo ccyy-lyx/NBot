@@ -16,6 +16,7 @@ import {
   CodeSessionCreateReqSchema,
   CodeSessionSettingsReqSchema,
   CodeSessionSwitchAgentReqSchema,
+  CodeModelPreferencesUpdateReqSchema,
   createSuccess,
   ErrorCode,
   UuidSchema,
@@ -28,6 +29,8 @@ import {
   type CodeMessageDto,
   type CodeMessageEventItem,
   type CodeModelOptionSelection,
+  type CodeModelPreferencesDto,
+  type CodeModelPreferencesListDto,
   type CodePermissionMode,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
@@ -89,6 +92,92 @@ interface SessionJoinedRow {
   effective_permission_mode: CodePermissionMode | null;
   created_at: Date | string;
   updated_at: Date | string;
+}
+
+interface ModelPreferenceRow extends Record<string, unknown> {
+  agent_id: string;
+  hidden_models: string[] | null;
+  favorite_models: string[] | null;
+  model_order: string[] | null;
+  revision: number | string;
+  updated_at: Date | string;
+}
+
+/** 无记录时返回默认空偏好；revision=0 让前端首次保存可走 expectedRevision=0 */
+function emptyModelPreferences(agentId: CodeAgentId): CodeModelPreferencesDto {
+  return {
+    agentId,
+    hiddenModels: [],
+    favoriteModels: [],
+    modelOrder: [],
+    revision: 0,
+    updatedAt: '',
+  };
+}
+
+function toModelPreferences(
+  agentId: CodeAgentId,
+  row: ModelPreferenceRow | undefined
+): CodeModelPreferencesDto {
+  if (!row) return emptyModelPreferences(agentId);
+  return {
+    agentId,
+    hiddenModels: Array.isArray(row.hidden_models) ? row.hidden_models : [],
+    favoriteModels: Array.isArray(row.favorite_models)
+      ? row.favorite_models
+      : [],
+    modelOrder: Array.isArray(row.model_order) ? row.model_order : [],
+    revision: Number(row.revision) || 0,
+    updatedAt:
+      row.updated_at instanceof Date
+        ? row.updated_at.toISOString()
+        : String(row.updated_at ?? ''),
+  };
+}
+
+/** 把账号偏好注入能力目录；隐藏项保留在列表里，只打 hidden 标记 */
+function applyModelPreferences(
+  capabilities: CodeAgentCapabilitiesDto,
+  preferences: CodeModelPreferencesDto
+): CodeAgentCapabilitiesDto {
+  if (
+    preferences.hiddenModels.length === 0 &&
+    preferences.favoriteModels.length === 0 &&
+    preferences.modelOrder.length === 0
+  ) {
+    return capabilities;
+  }
+  const hidden = new Set(preferences.hiddenModels);
+  const favorite = new Set(preferences.favoriteModels);
+  const orderIndex = new Map(
+    preferences.modelOrder.map((modelId, index) => [modelId, index])
+  );
+  return {
+    ...capabilities,
+    models: capabilities.models.map((model) => ({
+      ...model,
+      hidden: hidden.has(model.id),
+      favorite: favorite.has(model.id),
+      ...(orderIndex.has(model.id)
+        ? { order: orderIndex.get(model.id) ?? 0 }
+        : {}),
+    })),
+  };
+}
+
+/** 读取当前账号对单个助手的偏好；无记录返回 revision=0 默认值 */
+async function loadModelPreferences(
+  dbContext: DbContext,
+  userId: string,
+  agentId: CodeAgentId
+): Promise<CodeModelPreferencesDto> {
+  const rows = await dbContext.query<ModelPreferenceRow>(
+    `SELECT agent_id, hidden_models, favorite_models, model_order, revision, updated_at
+     FROM code_model_preferences
+     WHERE user_id = $1 AND agent_id = $2`,
+    [userId, agentId]
+  );
+  return toModelPreferences(agentId, rows[0]);
 }
 
 interface PermissionRuleJoinedRow {
@@ -1662,6 +1751,93 @@ export function registerCodeRoutes(
     }
   );
 
+  // 8.5 S8：账号级模型偏好（隐藏/收藏/排序）读写；无记录返回 revision=0
+  app.get(
+    '/api/v1/code/model-preferences',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const ownerId = request.authUser!.id;
+      const rows = await dbContext.query<ModelPreferenceRow>(
+        `SELECT agent_id, hidden_models, favorite_models, model_order, revision, updated_at
+         FROM code_model_preferences
+         WHERE user_id = $1`,
+        [ownerId]
+      );
+      const byAgent = new Map(rows.map((row) => [row.agent_id, row]));
+      const items: CodeModelPreferencesListDto['items'] = CODE_AGENT_IDS.map(
+        (agentId) => toModelPreferences(agentId, byAgent.get(agentId))
+      );
+      return createSuccess({ items });
+    }
+  );
+
+  // 8.6 S8：保存单个助手偏好；expectedRevision 不一致返回 409
+  app.put(
+    '/api/v1/code/agents/:agentId/model-preferences',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { agentId } = request.params as { agentId: string };
+      if (!CODE_AGENT_IDS.includes(agentId as CodeAgentId)) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Unknown code agent ${agentId}`,
+          userMessage: '未知的外部代码助手标识',
+        });
+      }
+      const body = CodeModelPreferencesUpdateReqSchema.parse(request.body);
+      const ownerId = request.authUser!.id;
+      const current = await loadModelPreferences(
+        dbContext,
+        ownerId,
+        agentId as CodeAgentId
+      );
+      if (
+        body.expectedRevision !== undefined &&
+        body.expectedRevision !== current.revision
+      ) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.CONFLICT,
+          message: `Model preferences revision conflict: expected ${body.expectedRevision}, current ${current.revision}`,
+          userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
+        });
+      }
+      const updated = await dbContext.query<ModelPreferenceRow>(
+        `INSERT INTO code_model_preferences
+           (user_id, agent_id, hidden_models, favorite_models, model_order, revision)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, 1)
+         ON CONFLICT (user_id, agent_id) DO UPDATE SET
+           hidden_models = EXCLUDED.hidden_models,
+           favorite_models = EXCLUDED.favorite_models,
+           model_order = EXCLUDED.model_order,
+           revision = code_model_preferences.revision + 1,
+           updated_at = NOW()
+         RETURNING agent_id, hidden_models, favorite_models, model_order, revision, updated_at`,
+        [
+          ownerId,
+          agentId,
+          JSON.stringify(body.hiddenModels),
+          JSON.stringify(body.favoriteModels),
+          JSON.stringify(body.modelOrder),
+        ]
+      );
+      return createSuccess(
+        toModelPreferences(agentId as CodeAgentId, updated[0])
+      );
+    }
+  );
+
+  // 8.7 S8：手动检查 Claude 清单更新（仅主人；失败保留内置快照）
+  app.post(
+    '/api/v1/code/agents/claude/manifest/refresh',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      const result = await workerHub.refreshClaudeManifest();
+      return createSuccess(result);
+    }
+  );
+
   // 9. S1：查询单个 Agent 的原生能力目录（读 Worker 缓存；refresh=true 时向在线 Worker 主动探测）
   app.get(
     '/api/v1/code/agents/:agentId/capabilities',
@@ -1682,6 +1858,11 @@ export function registerCodeRoutes(
         typeof query.cwd === 'string' && query.cwd.trim()
           ? query.cwd.trim().slice(0, 1024)
           : undefined;
+      const preferences = await loadModelPreferences(
+        dbContext,
+        request.authUser!.id,
+        agentId as CodeAgentId
+      );
       const cached = workerHub.findCapabilities(agentId as CodeAgentId);
       let refreshFailed = false;
       // 没有缓存时也必须探测一次；有缓存时只有显式 refresh 才主动刷新
@@ -1709,7 +1890,7 @@ export function registerCodeRoutes(
             };
             // 缓存成功探测结果，下一次建会话/切模型可直接按新目录校验
             workerHub.cacheCapabilities(agentId as CodeAgentId, dto);
-            return createSuccess(dto);
+            return createSuccess(applyModelPreferences(dto, preferences));
           }
           refreshFailed = true;
         } catch {
@@ -1720,7 +1901,7 @@ export function registerCodeRoutes(
       if (cached) {
         const fetchedAt = cached.catalog?.fetchedAt ?? cached.fetchedAt;
         const ageMs = Math.max(0, Date.now() - new Date(fetchedAt).getTime());
-        return createSuccess({
+        const cachedDto: CodeAgentCapabilitiesDto = {
           ...cached,
           catalog: {
             source: cached.catalog?.source ?? 'default',
@@ -1734,7 +1915,8 @@ export function registerCodeRoutes(
               ? { note: '刷新失败，显示上次成功目录' }
               : {}),
           },
-        });
+        };
+        return createSuccess(applyModelPreferences(cachedDto, preferences));
       }
 
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
@@ -1771,7 +1953,7 @@ export function registerCodeRoutes(
           note: reason,
         },
       };
-      return createSuccess(dto);
+      return createSuccess(applyModelPreferences(dto, preferences));
     }
   );
 

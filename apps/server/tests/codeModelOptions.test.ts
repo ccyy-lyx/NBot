@@ -209,6 +209,63 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
         'ultra'
       );
 
+      // S8：偏好 GET 默认 revision=0；保存后能力目录按账号注入 hidden/favorite/order
+      const prefsEmpty = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/code/model-preferences',
+        headers: auth,
+      });
+      expect(prefsEmpty.statusCode).toBe(200);
+      const codexEmpty = prefsEmpty
+        .json()
+        .data.items.find((item: { agentId: string }) => item.agentId === 'codex');
+      expect(codexEmpty.revision).toBe(0);
+      expect(codexEmpty.hiddenModels).toEqual([]);
+
+      const savePrefs = await bundle.app.inject({
+        method: 'PUT',
+        url: '/api/v1/code/agents/codex/model-preferences',
+        headers: auth,
+        payload: {
+          hiddenModels: ['gpt-other'],
+          favoriteModels: ['gpt-sol'],
+          modelOrder: ['gpt-sol', 'gpt-other'],
+          expectedRevision: 0,
+        },
+      });
+      expect(savePrefs.statusCode).toBe(200);
+      expect(savePrefs.json().data.revision).toBe(1);
+
+      const capsWithPrefs = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/code/agents/codex/capabilities',
+        headers: auth,
+      });
+      expect(capsWithPrefs.statusCode).toBe(200);
+      const preferredModels = capsWithPrefs.json().data.models;
+      expect(
+        preferredModels.find((item: { id: string }) => item.id === 'gpt-sol')
+          ?.favorite
+      ).toBe(true);
+      expect(
+        preferredModels.find((item: { id: string }) => item.id === 'gpt-other')
+          ?.hidden
+      ).toBe(true);
+
+      const staleConflict = await bundle.app.inject({
+        method: 'PUT',
+        url: '/api/v1/code/agents/codex/model-preferences',
+        headers: auth,
+        payload: {
+          hiddenModels: [],
+          favoriteModels: [],
+          modelOrder: [],
+          expectedRevision: 0,
+        },
+      });
+      expect(staleConflict.statusCode).toBe(409);
+      expect(staleConflict.json().error.code).toBe('CONFLICT');
+
       // 合法组合：落库为 JSONB 对象，响应转回数组
       const createRes = await bundle.app.inject({
         method: 'POST',

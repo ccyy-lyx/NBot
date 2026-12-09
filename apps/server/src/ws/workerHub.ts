@@ -222,6 +222,18 @@ export class WorkerHub {
     return probe;
   }
 
+  /** 手动检查 Claude 清单更新：拉取 T3 MIT 清单并写 Worker 本地缓存 */
+  public refreshClaudeManifest(): Promise<{
+    version: number | string;
+    updatedAt: string;
+  }> {
+    return this.callWorkerRpc<{ version: number | string; updatedAt: string }>(
+      'code.claude_manifest_refresh',
+      {},
+      20_000
+    );
+  }
+
   /** 缓存一次成功探测的模型目录，供会话创建/切换校验立即使用 */
   public cacheCapabilities(
     agentId: CodeAgentId,

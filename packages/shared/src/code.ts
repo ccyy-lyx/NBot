@@ -249,6 +249,37 @@ export type CodeModelOptionSelectionInput = z.infer<
   typeof CodeModelOptionSelectionSchema
 >;
 
+/** 模型偏好引用：去重后最多 500 项、每项 128 字符（孤儿 ID 保留，仅展示时过滤） */
+const CodeModelRefListSchema = z
+  .array(z.string().trim().min(1).max(128))
+  .max(500)
+  .transform((values) => Array.from(new Set(values)));
+
+/** 当前账号在单个助手上的模型偏好（按账号跨端同步） */
+export interface CodeModelPreferencesDto {
+  agentId: CodeAgentId;
+  hiddenModels: string[];
+  favoriteModels: string[];
+  modelOrder: string[];
+  revision: number;
+  updatedAt: string;
+}
+
+export interface CodeModelPreferencesListDto {
+  items: CodeModelPreferencesDto[];
+}
+
+/** 更新模型偏好：expectedRevision 用于乐观锁，冲突返回 409 + 最新值 */
+export const CodeModelPreferencesUpdateReqSchema = z.object({
+  hiddenModels: CodeModelRefListSchema,
+  favoriteModels: CodeModelRefListSchema,
+  modelOrder: CodeModelRefListSchema,
+  expectedRevision: z.number().int().min(0).optional(),
+});
+export type CodeModelPreferencesUpdateReq = z.infer<
+  typeof CodeModelPreferencesUpdateReqSchema
+>;
+
 /** 创建 Code 会话入参 */
 export const CodeSessionCreateReqSchema = z.object({
   projectId: UuidSchema,
