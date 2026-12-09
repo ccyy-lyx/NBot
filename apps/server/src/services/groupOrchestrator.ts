@@ -7,6 +7,9 @@
 import type { FastifyBaseLogger } from 'fastify';
 import {
   ErrorCode,
+  IMAGE_ONLY_PLACEHOLDER,
+  isGptImageModel,
+  readMessageImages,
   redactSensitiveText,
   SILENT_SKIP_MARKER,
   type ChatMessageDto,
@@ -28,6 +31,8 @@ import {
   type LlmMessage,
 } from './llmClient.js';
 import { buildMemoryContext } from './memoryContext.js';
+import { generateGptImage } from './modelProbe.js';
+import { buildChatSearchSupplement } from './webSearch.js';
 import type { MemoryExtractor } from './memoryExtractor.js';
 
 const COLLAB_DONE_MARKER = '[[COLLAB_DONE]]';
@@ -961,6 +966,14 @@ export class GroupOrchestrator {
     if (memCtx.promptText) {
       systemParts.push(memCtx.promptText);
     }
+    if (!isGptImageModel(target.modelName)) {
+      const searchBlock = await buildChatSearchSupplement(
+        this.dbContext,
+        this.masterKey,
+        userMessage.content
+      );
+      if (searchBlock) systemParts.push(searchBlock);
+    }
 
     const historyRows = await this.dbContext.query<{
       sender_type: 'user' | 'bot' | 'system';
@@ -995,6 +1008,16 @@ export class GroupOrchestrator {
             : `[${h.sender_name ?? '成员'}] ${h.content}`,
       })),
     ];
+    const turnImages = readMessageImages(userMessage.meta);
+    if (turnImages.length > 0) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const item = messages[i];
+        if (item?.role === 'user') {
+          messages[i] = { ...item, images: turnImages };
+          break;
+        }
+      }
+    }
 
     const sid = ++this.streamSeq;
     let buffered = '';
@@ -1030,6 +1053,57 @@ export class GroupOrchestrator {
         delta: emitNow,
       });
     };
+
+    if (isGptImageModel(target.modelName)) {
+      const prompt = userMessage.content.trim();
+      if (!prompt || prompt === IMAGE_ONLY_PLACEHOLDER) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Image generation needs a text prompt',
+          userMessage: '生图需要一段文字描述，请写清想画的内容。',
+        });
+      }
+      const generated = await generateGptImage({
+        baseUrl: target.baseUrl,
+        apiKey: target.apiKey,
+        model: target.modelName,
+        prompt,
+        signal,
+      });
+      if (signal.aborted || !isCurrent()) {
+        return { aborted: true, silentSkipped: false, explicitDone: false, rawText: '' };
+      }
+      const cleanedContent = '已按你的描述生成图片';
+      const saved = await this.dbContext.query<ChatMessageRow & Record<string, unknown>>(
+        `INSERT INTO chat_messages (conversation_id, sender_type, sender_bot_id, content, meta_json)
+         VALUES ($1, 'bot', $2, $3, $4::jsonb)
+         RETURNING id, conversation_id, sender_type, sender_user_id, sender_bot_id, content, mentions_json, client_msg_id, meta_json, created_at`,
+        [
+          conversation.id,
+          bot.id,
+          cleanedContent,
+          JSON.stringify({
+            ...(collabMeta ?? {}),
+            imageGen: true,
+            images: [generated],
+          }),
+        ]
+      );
+      const botMsg = toChatMessageDto({ ...saved[0], sender_name: bot.name });
+      this.clientHub.sendToUsers(memberUserIds, 'chat.done', {
+        conversationId: conversation.id,
+        streamId: sid,
+        message: botMsg,
+        aborted: false,
+      });
+      return {
+        aborted: false,
+        silentSkipped: false,
+        explicitDone: false,
+        rawText: cleanedContent,
+      };
+    }
 
     const res = await streamLlmReply({
       target,

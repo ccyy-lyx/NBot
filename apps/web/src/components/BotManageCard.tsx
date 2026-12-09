@@ -4,11 +4,12 @@
  */
 import { Eye, EyeOff, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import type {
-  AvatarColor,
-  BotDto,
-  BotVisibility,
-  ProviderSummary,
+import {
+  isGptImageModel,
+  type AvatarColor,
+  type BotDto,
+  type BotVisibility,
+  type ProviderSummary,
 } from '@nbot/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError } from '../lib/api';
@@ -313,6 +314,7 @@ export function BotManageCard({ onBotsChanged }: BotManageCardProps) {
           </select>
           <input
             type="text"
+            list="bot-model-suggestions"
             placeholder="专属模型名（留空跟随默认）"
             value={boundModelName}
             onChange={(e) => setBoundModelName(e.target.value)}
@@ -322,7 +324,19 @@ export function BotManageCard({ onBotsChanged }: BotManageCardProps) {
               borderColor: 'var(--border)',
             }}
           />
+          <datalist id="bot-model-suggestions">
+            {(providers.find((p) => p.id === boundProviderId)?.models ?? []).map(
+              (modelName) => (
+                <option key={modelName} value={modelName} />
+              )
+            )}
+          </datalist>
         </div>
+        {isGptImageModel(boundModelName) && (
+          <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
+            这个助手会专门用来生图：你发的文字会画成图片。它不能识别图片，发图时会提醒你。
+          </p>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             {AVATAR_COLORS.map((c) => (

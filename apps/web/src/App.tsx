@@ -15,7 +15,9 @@ import {
 import {
   BUILTIN_WORKFLOW_SKILLS,
   type AvatarColor,
+  type BareModelOption,
   type BotDto,
+  type ChatImageAttachment,
   type ChatMessageDto,
   type CodeAgentStatusDto,
   type CodeApprovalDto,
@@ -24,6 +26,7 @@ import {
   type CodeSessionDto,
   type CodeWorkspaceStatusDto,
   type ConversationDto,
+  type ConversationOptionsResp,
   type GroupCollabStateDto,
   type GroupMode,
   type MemoryDto,
@@ -39,6 +42,7 @@ import { CreateGroupModal } from './components/CreateGroupModal';
 import { GroupCollabPopover } from './components/GroupCollabPopover';
 import { MemoryInlineToast } from './components/MemoryInlineToast';
 import { MentionPicker } from './components/MentionPicker';
+import { NewConversationModal } from './components/NewConversationModal';
 import type { SidebarItem } from './components/Sidebar';
 import {
   AuthProvider,
@@ -74,6 +78,15 @@ function makeRetryMsgId(): string {
   return `retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** 从 /chat/<uuid> 深链里取出会话 ID；其他路径返回 null */
+function conversationIdFromPath(path: string): string | null {
+  const normalized = path.replace(/\/+$/, '') || '/';
+  const match = /^\/chat\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(
+    normalized
+  );
+  return match?.[1] ?? null;
+}
+
 export function AppContent({ initialPath }: AppRouterProps) {
   const { user, api, subscribeWs } = useAuth();
   const { theme, toggleTheme } = useTheme();
@@ -83,10 +96,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const userId = user?.id ?? null;
   const isOwnerRole = user?.role === 'owner';
   const prevUserIdRef = useRef<string | null>(userId);
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
 
   const [bots, setBots] = useState<BotDto[]>([]);
   const [conversations, setConversations] = useState<ConversationDto[]>([]);
-  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [bareModels, setBareModels] = useState<BareModelOption[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string | null>(() =>
+    conversationIdFromPath(initialPath ?? window.location.pathname)
+  );
+  const activeConvIdRef = useRef(activeConvId);
+  activeConvIdRef.current = activeConvId;
+  const [newConversationOpen, setNewConversationOpen] = useState(false);
+  const [newConversationError, setNewConversationError] = useState<
+    string | null
+  >(null);
   const [messagesByConv, setMessagesByConv] = useState<
     Record<string, ChatMessageDto[]>
   >({});
@@ -157,10 +181,24 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const collabVersionRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
-    const onPopState = () => setPathname(window.location.pathname);
+    const onPopState = () => {
+      const nextPath = window.location.pathname;
+      setPathname(nextPath);
+      setActiveConvId(conversationIdFromPath(nextPath));
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  // 深链 /chat/<id> 与首页互相切换时同步选中项；聊天会话选择由 onSelectItem 主动写入 URL
+  useEffect(() => {
+    const fromPath = conversationIdFromPath(pathname);
+    if (fromPath) {
+      setActiveConvId(fromPath);
+    } else if (pathname === '/') {
+      setActiveConvId(null);
+    }
+  }, [pathname]);
 
   const navigate = useCallback((nextPath: string) => {
     setPathname(nextPath);
@@ -180,22 +218,32 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const refreshLists = useCallback(async () => {
     if (!userId) return;
     try {
-      const [bRes, cRes] = await Promise.all([
+      const [bRes, cRes, oRes] = await Promise.all([
         api.listBots(),
         api.listConversations(),
+        api.getConversationOptions().catch(() => null),
       ]);
       const nextBots = Array.isArray(bRes?.items) ? bRes.items : [];
       const nextConvs = Array.isArray(cRes?.items) ? cRes.items : [];
       setBots(nextBots);
-      setConversations(nextConvs);
-      // 若当前选中的单聊因助手改仅主人可见而被过滤，及时清除选中避免残留在失效窗口
-      setActiveConvId((cur) =>
-        cur && !nextConvs.some((c) => c.id === cur) ? null : cur
+      setBareModels(
+        Array.isArray((oRes as ConversationOptionsResp | null)?.models)
+          ? (oRes as ConversationOptionsResp).models
+          : []
       );
+      setConversations(nextConvs);
+      // 若当前选中的会话被归档或助手改仅主人可见而被过滤，清除选中并退回首页，避免留在失效深链
+      const currentActive = activeConvIdRef.current;
+      if (currentActive && !nextConvs.some((c) => c.id === currentActive)) {
+        setActiveConvId(null);
+        if (conversationIdFromPath(pathnameRef.current) === currentActive) {
+          navigate('/');
+        }
+      }
     } catch {
       // 无网络或离线态保持现有列表不崩溃
     }
-  }, [api, userId]);
+  }, [api, userId, navigate]);
 
   const refreshCodeWorkspace = useCallback(async () => {
     if (!userId || !isOwnerRole) return;
@@ -236,7 +284,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
   useEffect(() => {
     setBots([]);
     setConversations([]);
-    setActiveConvId(null);
+    setBareModels([]);
+    // 保留 /chat/<id> 深链：账号切换后由列表刷新决定该会话是否仍属于当前用户
+    setActiveConvId(
+      userId ? conversationIdFromPath(pathnameRef.current) : null
+    );
+    setNewConversationOpen(false);
+    setNewConversationError(null);
     setMessagesByConv({});
     setStreamingByConv({});
     setDraftByConv({});
@@ -530,6 +584,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
             ? prev
             : [createdConv, ...prev]
         );
+      } else if (event.type === 'conversation.updated' && p.conversation) {
+        const updatedConv = p.conversation as ConversationDto;
+        setConversations((prev) =>
+          prev.some((c) => c.id === updatedConv.id)
+            ? prev.map((c) => (c.id === updatedConv.id ? updatedConv : c))
+            : [updatedConv, ...prev]
+        );
+      } else if (event.type === 'conversation.archived' && convId) {
+        setConversations((prev) => prev.filter((c) => c.id !== convId));
+        setActiveConvId((cur) => (cur === convId ? null : cur));
+        if (window.location.pathname === `/chat/${convId}`) {
+          navigate('/');
+        }
+      } else if (event.type === 'provider.access_changed') {
+        void refreshLists();
       } else if (event.type === 'bot.visibility_changed') {
         void refreshLists();
       } else if (isOwnerRole && event.type === 'worker.status') {
@@ -649,7 +718,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         setBackupFailedAlert({ message: msg, detail });
       }
     });
-  }, [userId, isOwnerRole, api, subscribeWs, refreshLists, refreshCodeWorkspace]);
+  }, [userId, isOwnerRole, api, subscribeWs, refreshLists, refreshCodeWorkspace, navigate]);
 
   const sidebarItems = useMemo<SidebarItem[]>(() => {
     const items: SidebarItem[] = [];
@@ -685,6 +754,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     }
 
     for (const c of conversations) {
+      const dmBot = c.members.find((m) => m.memberType === 'bot');
       const groupBots =
         c.kind === 'group'
           ? c.members
@@ -701,7 +771,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
         subtitle:
           c.kind === 'group'
             ? `模式 ${c.groupMode} · ${c.members.length} 成员`
-            : 'AI 助手单聊',
+            : dmBot
+              ? dmBot.name
+              : c.modelName
+                ? c.modelName
+                : 'AI 助手单聊',
+        kind: c.kind,
         groupBots,
         group: 'chat',
       });
@@ -714,6 +789,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [conversations, activeConvId]
   );
   const activeConvKind = activeConversation?.kind ?? null;
+  const activeBareModelName =
+    activeConversation &&
+    activeConversation.kind === 'dm' &&
+    !activeConversation.members.some((m) => m.memberType === 'bot')
+      ? activeConversation.modelName ?? null
+      : null;
+  // 裸模型没测过识图（或权限被撤销）时先关掉附图入口；服务端还会再拦一次
+  const activeAllowImages = activeBareModelName
+    ? bareModels.some(
+        (m) =>
+          m.providerId === activeConversation?.providerId &&
+          m.modelName === activeBareModelName &&
+          m.vision === 'yes'
+      )
+    : true;
 
   // 仅在切换群聊会话时拉取活跃协作状态，并按版本号丢弃晚到响应避免覆盖实时 WS 进度
   useEffect(() => {
@@ -741,21 +831,38 @@ export function AppContent({ initialPath }: AppRouterProps) {
     };
   }, [api, userId, activeConvId, activeConvKind]);
 
+  // 多会话不再复用，创建入口需要防抖，避免双击产生两条重复会话
+  const creatingConversationRef = useRef(false);
+
+  const openConversation = (conv: ConversationDto) => {
+    setConversations((prev) =>
+      prev.some((c) => c.id === conv.id) ? prev : [conv, ...prev]
+    );
+    setActiveConvId(conv.id);
+    setNewConversationOpen(false);
+    setNewConversationError(null);
+    navigate(`/chat/${conv.id}`);
+  };
+
   const handleOpenBotDm = async (bot: BotDto) => {
+    if (creatingConversationRef.current) return;
+    creatingConversationRef.current = true;
     try {
+      setNewConversationError(null);
       const conv = await api.createConversation({
         kind: 'dm',
-        title: bot.name,
         memberUserIds: [],
         botIds: [bot.id],
       });
-      setConversations((prev) =>
-        prev.some((c) => c.id === conv.id) ? prev : [conv, ...prev]
-      );
-      setActiveConvId(conv.id);
-      navigate('/');
+      openConversation(conv);
     } catch (err) {
-      if (activeConvId) {
+      const message =
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '打开对话失败，请稍后重试';
+      if (newConversationOpen) {
+        setNewConversationError(message);
+      } else if (activeConvId) {
         setErrorByConv((prev) => ({
           ...prev,
           [activeConvId]:
@@ -764,13 +871,40 @@ export function AppContent({ initialPath }: AppRouterProps) {
               : { userMessage: '打开对话失败，请稍后重试' },
         }));
       }
+    } finally {
+      creatingConversationRef.current = false;
+    }
+  };
+
+  const handleOpenModelDm = async (model: BareModelOption) => {
+    if (creatingConversationRef.current) return;
+    creatingConversationRef.current = true;
+    try {
+      setNewConversationError(null);
+      const conv = await api.createConversation({
+        kind: 'dm',
+        memberUserIds: [],
+        botIds: [],
+        providerId: model.providerId,
+        modelName: model.modelName,
+      });
+      openConversation(conv);
+    } catch (err) {
+      setNewConversationError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '打开模型对话失败，请稍后重试'
+      );
+    } finally {
+      creatingConversationRef.current = false;
     }
   };
 
   const sendToConversation = async (
     conv: ConversationDto,
     content: string,
-    clientMsgId: string
+    clientMsgId: string,
+    images?: ChatImageAttachment[]
   ) => {
     const cid = conv.id;
     const primaryBot = conv.members.find((m) => m.memberType === 'bot');
@@ -812,6 +946,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         clientMsgId,
         mentionBotIds,
         triggerCollab,
+        ...(images && images.length > 0 ? { images } : {}),
       });
       if (conv.kind === 'group') {
         setTriggerCollabArmedByConv((prev) => ({ ...prev, [cid]: false }));
@@ -898,9 +1033,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
             return;
           }
           setActiveConvId(id);
-          navigate('/');
+          navigate(`/chat/${id}`);
         }}
-        onSelectBot={(bot) => void handleOpenBotDm(bot)}
+        onSelectBot={(bot) => {
+          void handleOpenBotDm(bot);
+        }}
+        onNewConversation={() => {
+          setNewConversationError(null);
+          setNewConversationOpen(true);
+        }}
         onNewGroup={() => setCreateGroupOpen(true)}
         workerOnline={isOwner ? Boolean(codeStatus?.online) : false}
         renderMain={(nav) => {
@@ -1191,10 +1332,35 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onDraftChange={(next) =>
                 setDraftByConv((prev) => ({ ...prev, [cid]: next }))
               }
-              onSend={(content, clientMsgId) =>
-                sendToConversation(activeConversation, content, clientMsgId)
+              onSend={(content, clientMsgId, images) =>
+                sendToConversation(activeConversation, content, clientMsgId, images)
               }
               onStop={handleStopActive}
+              allowImages={activeAllowImages}
+              onRenameConversation={
+                isGroup && !isOwner
+                  ? undefined
+                  : async (title) => {
+                      const updated = await api.renameConversation(cid, {
+                        title,
+                      });
+                      setConversations((prev) =>
+                        prev.map((c) => (c.id === updated.id ? updated : c))
+                      );
+                    }
+              }
+              onArchiveConversation={
+                isGroup && !isOwner
+                  ? undefined
+                  : async () => {
+                      await api.archiveConversation(cid);
+                      setConversations((prev) =>
+                        prev.filter((c) => c.id !== cid)
+                      );
+                      setActiveConvId(null);
+                      navigate('/');
+                    }
+              }
               chatError={errorByConv[cid]}
               headerRightSlot={
                 isGroup ? (
@@ -1360,16 +1526,24 @@ export function AppContent({ initialPath }: AppRouterProps) {
         );
       }}
       />
+      <NewConversationModal
+        open={newConversationOpen}
+        bots={bots}
+        models={bareModels}
+        error={newConversationError}
+        onClose={() => {
+          setNewConversationOpen(false);
+          setNewConversationError(null);
+        }}
+        onPickBot={handleOpenBotDm}
+        onPickModel={handleOpenModelDm}
+      />
       <CreateGroupModal
         open={createGroupOpen}
         bots={bots}
         onClose={() => setCreateGroupOpen(false)}
         onCreated={(created) => {
-          setConversations((prev) =>
-            prev.some((c) => c.id === created.id) ? prev : [created, ...prev]
-          );
-          setActiveConvId(created.id);
-          navigate('/');
+          openConversation(created);
         }}
       />
     </>

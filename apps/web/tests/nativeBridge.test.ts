@@ -240,7 +240,7 @@ describe('S13 Capacitor 7 安卓桥接层（原生录音/本地通知）与云�
     expect(getApiBaseUrl()).toBe('https://nbot.example.com');
 
     await user.type(screen.getByPlaceholderText('例如：owner'), 'owner');
-    await user.type(screen.getByPlaceholderText('输入口令'), 'Password#2026');
+    await user.type(screen.getByPlaceholderText('输入密码'), 'Password#2026');
     await user.click(screen.getByRole('button', { name: '登录 NBot' }));
 
     expect(captured.url).toBe('https://nbot.example.com/api/v1/auth/login');

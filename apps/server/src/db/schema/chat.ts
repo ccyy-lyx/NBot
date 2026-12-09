@@ -4,6 +4,7 @@
  */
 import {
   boolean,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -22,6 +23,8 @@ export const providerConfigs = pgTable('provider_configs', {
   apiKeyEnc: text('api_key_enc').notNull(),
   apiKeyMask: varchar('api_key_mask', { length: 32 }).notNull(),
   modelsJson: jsonb('models_json').notNull().default([]),
+  modelCapsJson: jsonb('model_caps_json').notNull().default({}),
+  familyModelsJson: jsonb('family_models_json').notNull().default([]),
   enabled: boolean('enabled').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -62,10 +65,18 @@ export const conversations = pgTable('conversations', {
   groupMode: varchar('group_mode', { length: 8 }).notNull().default('A'),
   coordinatorBotId: uuid('coordinator_bot_id').references(() => bots.id),
   maxRounds: integer('max_rounds').notNull().default(5),
+  providerId: uuid('provider_id').references(() => providerConfigs.id, {
+    onDelete: 'set null',
+  }),
+  modelName: varchar('model_name', { length: 128 }),
+  titleSource: varchar('title_source', { length: 8 }).notNull().default('auto'),
+  titleGeneratedAt: timestamp('title_generated_at', { withTimezone: true }),
   archivedAt: timestamp('archived_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('idx_conversations_provider').on(table.providerId),
+]);
 
 export const conversationMembers = pgTable('conversation_members', {
   id: uuid('id').defaultRandom().primaryKey(),

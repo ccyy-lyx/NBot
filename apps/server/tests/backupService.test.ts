@@ -234,6 +234,8 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
         payload: {
           inviteCode: invRes.json().data.code,
           displayName: '伴侣',
+          username: 'partner',
+          password: 'Family#2026',
           deviceType: 'android',
         },
       });

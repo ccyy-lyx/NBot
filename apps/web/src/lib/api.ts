@@ -26,6 +26,8 @@ import {
   type CodeWorkspaceStatusDto,
   type ConversationCreateReq,
   type ConversationDto,
+  type ConversationOptionsResp,
+  type ConversationRenameReq,
   type CreateInviteReq,
   type GroupCollabStateDto,
   type GroupModePatchReq,
@@ -43,7 +45,18 @@ import {
   type ModelRouteUpsertReq,
   type NotifyChannelDto,
   type NotifyChannelUpsertReq,
+  type ModelCapability,
+  type BotScheduleDto,
+  type BotScheduleUpsert,
+  type ScheduleTargetDto,
+  type SearchGrokDiscoverReq,
+  type SearchHit,
+  type SearchSettingsDto,
+  type SearchSettingsUpdate,
   type ProviderCreateReq,
+  type ProviderDiscoverModelsReq,
+  type ProviderDiscoverModelsResp,
+  type ProviderProbeModelReq,
   type ProviderSummary,
   type ProviderUpdateReq,
   type RemoveMemberReq,
@@ -343,6 +356,33 @@ export class NBotApiClient {
 
   // ---------- M2 模型源、助手、单聊流式与语音转字接口 ----------
 
+  public getSearchSettings(): Promise<SearchSettingsDto> {
+    return this.request('/api/v1/settings/search');
+  }
+
+  public updateSearchSettings(body: SearchSettingsUpdate): Promise<SearchSettingsDto> {
+    return this.request('/api/v1/settings/search', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public discoverSearchGrokModels(
+    body: SearchGrokDiscoverReq
+  ): Promise<{ models: string[] }> {
+    return this.request('/api/v1/settings/search/grok-models', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public trySearch(query: string): Promise<{ items: SearchHit[] }> {
+    return this.request('/api/v1/settings/search/try', {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    });
+  }
+
   public listProviders(): Promise<{ items: ProviderSummary[] }> {
     return this.request('/api/v1/settings/providers');
   }
@@ -364,6 +404,28 @@ export class NBotApiClient {
     });
   }
 
+  /** 向上游拉取模型名（不落库）。编辑已保存服务商时可以不传 apiKey。 */
+  public discoverProviderModels(
+    body: ProviderDiscoverModelsReq
+  ): Promise<ProviderDiscoverModelsResp> {
+    return this.request('/api/v1/settings/providers/discover-models', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** 测试某个模型能不能看图。已保存的服务商会把结果记下来。 */
+  public probeProviderModel(body: ProviderProbeModelReq): Promise<{
+    model: string;
+    capability: ModelCapability;
+    persisted: boolean;
+  }> {
+    return this.request('/api/v1/settings/providers/probe-model', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
   public deleteProvider(id: string): Promise<{ deletedId: string }> {
     return this.request(`/api/v1/settings/providers/${id}`, {
       method: 'DELETE',
@@ -378,6 +440,32 @@ export class NBotApiClient {
     return this.request('/api/v1/settings/routes', {
       method: 'PUT',
       body: JSON.stringify(body),
+    });
+  }
+
+  public listBotSchedules(botId: string): Promise<{
+    items: BotScheduleDto[];
+    targets: ScheduleTargetDto[];
+  }> {
+    return this.request(`/api/v1/bots/${botId}/schedules`);
+  }
+
+  public createBotSchedule(
+    botId: string,
+    body: BotScheduleUpsert
+  ): Promise<BotScheduleDto> {
+    return this.request(`/api/v1/bots/${botId}/schedules`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteBotSchedule(
+    botId: string,
+    scheduleId: string
+  ): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/bots/${botId}/schedules/${scheduleId}`, {
+      method: 'DELETE',
     });
   }
 
@@ -415,6 +503,38 @@ export class NBotApiClient {
     return this.request('/api/v1/conversations', {
       method: 'POST',
       body: JSON.stringify(body),
+    });
+  }
+
+  /** 新建会话选择器：当前角色可用的助手与裸模型 */
+  public getConversationOptions(): Promise<ConversationOptionsResp> {
+    return this.request('/api/v1/conversation-options');
+  }
+
+  public renameConversation(
+    conversationId: string,
+    body: ConversationRenameReq
+  ): Promise<ConversationDto> {
+    return this.request(`/api/v1/conversations/${conversationId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public archiveConversation(
+    conversationId: string
+  ): Promise<{ archivedId: string }> {
+    return this.request(`/api/v1/conversations/${conversationId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /** 恢复软归档会话（当前界面未提供入口，预留给后续“已归档”列表） */
+  public restoreConversation(
+    conversationId: string
+  ): Promise<ConversationDto> {
+    return this.request(`/api/v1/conversations/${conversationId}/restore`, {
+      method: 'POST',
     });
   }
 

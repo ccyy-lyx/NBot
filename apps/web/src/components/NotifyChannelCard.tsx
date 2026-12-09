@@ -139,7 +139,8 @@ export function NotifyChannelCard({
     <div className="flex flex-col gap-5">
       {/* 内置 coding_flow 源目录绑定与一键刷新 */}
       <section
-        className="rounded-3xl border p-5 flex flex-col gap-3.5 text-xs"
+        id="settings-workflow"
+        className="scroll-mt-14 md:scroll-mt-2 rounded-3xl border p-5 flex flex-col gap-3.5 text-xs"
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--border)',
@@ -209,7 +210,8 @@ export function NotifyChannelCard({
 
       {/* 可选备用外部提醒通道 */}
       <section
-        className="rounded-3xl border p-5 flex flex-col gap-3.5 text-xs"
+        id="settings-notify"
+        className="scroll-mt-14 md:scroll-mt-2 rounded-3xl border p-5 flex flex-col gap-3.5 text-xs"
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--border)',

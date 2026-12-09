@@ -117,6 +117,8 @@ describe('S9 Code 远程工作台：主力电脑反向长连、离线拦截、�
         payload: {
           inviteCode: invRes.json().data.code,
           displayName: '伴侣',
+          username: 'partner',
+          password: 'Family#2026',
           deviceType: 'android',
         },
       });

@@ -21,7 +21,8 @@ const EXTRACT_TIMEOUT_MS = 15000;
 export interface MemoryExtractJob {
   conversation: ConversationRow;
   senderUserId: string;
-  botId: string;
+  /** 绑定的助手；裸模型会话为 null */
+  botId: string | null;
   userMessageId: string;
   userContent: string;
   assistantContent: string;
@@ -146,12 +147,15 @@ export class MemoryExtractor {
         job.hasFamilyMember ??
         convMembers.some((m) => m.memberType === 'user' && m.role === 'family');
       let isOwnerOnlyBot = job.botVisibility === 'owner_only';
-      if (!job.botVisibility) {
+      if (job.botId && !job.botVisibility) {
         const botVisRows = await this.dbContext.query<{ visibility: string }>(
           `SELECT visibility FROM bots WHERE id = $1`,
           [job.botId]
         );
         isOwnerOnlyBot = botVisRows[0]?.visibility === 'owner_only';
+      }
+      if (!job.botId) {
+        isOwnerOnlyBot = false;
       }
       // 仅含普通家人且使用开放助手的家庭群才强制写入 shared；主人专属单人群或私密助手一律锁死为 private，绝不泄露给家人
       const isFamilySharedGroup =

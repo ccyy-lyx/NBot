@@ -71,9 +71,11 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
   const [password, setPassword] = useState('');
   const [ownerDisplayName, setOwnerDisplayName] = useState('主人');
 
-  // 家人邀请码加入表单
+  // 家人邀请码注册：自己设置登录账号和密码，退出后走账号登录
   const [inviteCode, setInviteCode] = useState(initialInvite);
   const [familyDisplayName, setFamilyDisplayName] = useState('');
+  const [familyUsername, setFamilyUsername] = useState('');
+  const [familyPassword, setFamilyPassword] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -173,6 +175,8 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
       } else {
         const resp = await api.joinInvite({
           inviteCode: inviteCode.trim().toUpperCase(),
+          username: familyUsername.trim(),
+          password: familyPassword,
           displayName: familyDisplayName.trim(),
           deviceType: inviteDeviceType,
           deviceLabel: inviteDeviceLabel,
@@ -301,7 +305,7 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
               color: tab === 'login' ? 'var(--text)' : 'var(--text-2)',
             }}
           >
-            主人登录
+            账号登录
           </button>
           <button
             type="button"
@@ -331,6 +335,46 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
                   placeholder="输入主人分享的 8 位邀请码"
                   value={inviteCode}
                   onChange={(e) => setInviteCode(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-xl border text-sm outline-none"
+                  style={{
+                    backgroundColor: 'var(--canvas-bg)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--text)',
+                  }}
+                />
+              </label>
+              <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                邀请码只用来注册。请设置自己的登录账号和密码，退出后在「账号登录」里再次进入，不用再找主人要新邀请码。
+              </p>
+              <label className="flex flex-col gap-1.5 text-xs font-medium">
+                <span>登录账号</span>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={64}
+                  autoComplete="username"
+                  placeholder="字母、数字或 _ . -，至少 2 位"
+                  value={familyUsername}
+                  onChange={(e) => setFamilyUsername(e.target.value)}
+                  className="px-3.5 py-2.5 rounded-xl border text-sm outline-none"
+                  style={{
+                    backgroundColor: 'var(--canvas-bg)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--text)',
+                  }}
+                />
+              </label>
+              <label className="flex flex-col gap-1.5 text-xs font-medium">
+                <span>登录密码</span>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  placeholder="设置至少 6 位密码"
+                  value={familyPassword}
+                  onChange={(e) => setFamilyPassword(e.target.value)}
                   className="px-3.5 py-2.5 rounded-xl border text-sm outline-none"
                   style={{
                     backgroundColor: 'var(--canvas-bg)',
@@ -395,12 +439,12 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
                 </label>
               )}
               <label className="flex flex-col gap-1.5 text-xs font-medium">
-                <span>登录口令</span>
+                <span>登录密码</span>
                 <input
                   type="password"
                   required
                   minLength={tab === 'setup' ? 6 : 1}
-                  placeholder={tab === 'setup' ? '设置至少 6 位口令' : '输入口令'}
+                  placeholder={tab === 'setup' ? '设置至少 6 位密码' : '输入密码'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="px-3.5 py-2.5 rounded-xl border text-sm outline-none"
@@ -411,6 +455,11 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
                   }}
                 />
               </label>
+              {tab === 'login' && (
+                <p className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                  主人和已经注册过的家庭成员，都用加入时设置的账号和密码在这里登录。
+                </p>
+              )}
             </>
           )}
 
@@ -441,7 +490,7 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
               : tab === 'setup'
                 ? '初始化主人账号并进入'
                 : tab === 'invite'
-                  ? '立即加入家庭空间'
+                  ? '注册并加入家庭空间'
                   : '登录 NBot'}
           </button>
         </form>

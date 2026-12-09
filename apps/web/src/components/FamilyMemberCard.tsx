@@ -219,7 +219,7 @@ export function FamilyMemberCard() {
         <div>
           <h3 className="text-sm font-bold">家庭成员与邀请码管理</h3>
           <p className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
-            生成一次性邀请码让家人扫码或输码加入；停用或移除成员后其全部设备立即下线
+            生成邀请码让家人注册自己的账号和密码；注册后退出可直接登录。停用或移除成员后其全部设备立即下线
           </p>
         </div>
         <button
@@ -440,7 +440,7 @@ export function FamilyMemberCard() {
               {activeInviteModal.code}
             </div>
             <p className="text-xs" style={{ color: 'var(--muted)' }}>
-              手机扫码自动带入邀请码，填写称呼即可进入极简主页（可用{' '}
+              手机扫码自动带入邀请码。家人注册时自己设置登录账号和密码，之后可反复登录（可用{' '}
               {activeInviteModal.maxUses} 次）
             </p>
             <button

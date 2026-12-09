@@ -31,6 +31,7 @@ import {
 import { registerFamilyRoutes } from './routes/family.js';
 import { registerMemoryRoutes } from './routes/memories.js';
 import { registerProfileRoutes } from './routes/profiles.js';
+import { registerSearchRoutes } from './routes/searchSettings.js';
 import { registerProviderRoutes } from './routes/settingsProviders.js';
 import { registerVoiceRoutes } from './routes/voice.js';
 import {
@@ -39,9 +40,12 @@ import {
 } from './services/authService.js';
 import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
+import { BotScheduleRunner } from './services/botScheduleService.js';
+import { registerBotScheduleRoutes } from './routes/botSchedules.js';
 import { GroupOrchestrator } from './services/groupOrchestrator.js';
 import { buildMemoryContext } from './services/memoryContext.js';
 import { MemoryExtractor } from './services/memoryExtractor.js';
+import { ConversationTitleService } from './services/conversationTitle.js';
 import { ClientHub, registerClientWsRoute } from './ws/clientHub.js';
 import { WorkerHub } from './ws/workerHub.js';
 
@@ -86,9 +90,11 @@ export interface ServerBundle {
   activeDmStreams: ActiveDmStreams;
   chatHooks: ChatRuntimeHooks;
   memoryExtractor: MemoryExtractor;
+  conversationTitleService: ConversationTitleService;
   groupOrchestrator: GroupOrchestrator;
   backupNotifier: BackupNotifier;
   backupService: BackupService;
+  botScheduleRunner: BotScheduleRunner;
   close(): Promise<void>;
 }
 
@@ -128,6 +134,8 @@ export async function createApp(
   }
 
   const app = Fastify({
+    // 聊天图片以 base64 放在 JSON 里，默认 1MB 不够用
+    bodyLimit: 8 * 1024 * 1024,
     logger:
       options.logger === false
         ? false
@@ -150,6 +158,7 @@ export async function createApp(
               '*.backupKey',
               '*.accessKey',
               '*.secretKey',
+              '*.dataBase64',
             ],
             serializers: {
               req(req) {
@@ -307,6 +316,13 @@ export async function createApp(
     masterKey: runtimeConfig.masterKey,
   });
 
+  const conversationTitleService = new ConversationTitleService({
+    dbContext,
+    clientHub,
+    logger: app.log,
+    masterKey: runtimeConfig.masterKey,
+  });
+
   const groupOrchestrator = new GroupOrchestrator({
     dbContext,
     clientHub,
@@ -329,6 +345,12 @@ export async function createApp(
   };
   chatHooks.afterTurnCompleted = (job) => {
     memoryExtractor.enqueue(job);
+    // 只有单聊自动起短标题；群聊标题由用户自己填
+    if (job.conversation.kind === 'dm') {
+      conversationTitleService.enqueue({
+        conversation: job.conversation,
+      });
+    }
   };
   chatHooks.handleGroupMessage = (params) =>
     groupOrchestrator.handleGroupMessage(params);
@@ -338,7 +360,15 @@ export async function createApp(
   chatHooks.getGroupCollabState = (conversationId) =>
     groupOrchestrator.getActiveState(conversationId);
 
-  registerProviderRoutes(app, dbContext, guards, runtimeConfig.masterKey);
+  registerProviderRoutes(
+    app,
+    dbContext,
+    guards,
+    runtimeConfig.masterKey,
+    (providerId) => activeDmStreams.abortByProviderForFamily(providerId),
+    clientHub
+  );
+  registerSearchRoutes(app, dbContext, guards, runtimeConfig.masterKey);
   registerBotRoutes(app, dbContext, guards, clientHub, activeDmStreams, (botId) => {
     groupOrchestrator.abortByBotForFamily(botId);
   });
@@ -397,6 +427,15 @@ export async function createApp(
   });
   registerBackupRoutes(app, guards, backupService);
 
+  const botScheduleRunner = new BotScheduleRunner({
+    db: dbContext,
+    clientHub,
+    masterKey: runtimeConfig.masterKey,
+    logger: app.log,
+    enableScheduler: options.enableBackupScheduler,
+  });
+  registerBotScheduleRoutes(app, guards, botScheduleRunner);
+
   // 成员移除选择 purge 时同步删除该成员专属单聊会话及全部个人私密记忆
   purgeHooks.push(async (tx, userId) => {
     await tx.query(
@@ -424,15 +463,19 @@ export async function createApp(
     activeDmStreams,
     chatHooks,
     memoryExtractor,
+    conversationTitleService,
     groupOrchestrator,
     backupNotifier,
     backupService,
+    botScheduleRunner,
     async close() {
+      botScheduleRunner.close();
       backupService.close();
       backupNotifier.close();
       workerHub.close();
       groupOrchestrator.abortAll();
       memoryExtractor.close();
+      conversationTitleService.close();
       activeDmStreams.abortAll();
       clientHub.closeAll();
       await app.close();

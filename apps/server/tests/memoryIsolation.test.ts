@@ -132,6 +132,8 @@ describe('S5 三层家人记忆存储、AI 对话层隐私硬隔离与后台静�
         payload: {
           inviteCode: invRes.json().data.code,
           displayName: '伴侣',
+          username: 'partner',
+          password: 'Family#2026',
           deviceType: 'android',
         },
       });
@@ -384,6 +386,10 @@ describe('S5 三层家人记忆存储、AI 对话层隐私硬隔离与后台静�
           group_mode: 'A',
           coordinator_bot_id: null,
           max_rounds: 5,
+          provider_id: null,
+          model_name: null,
+          title_source: 'auto',
+          title_generated_at: null,
           archived_at: null,
           created_at: new Date(),
           updated_at: new Date(),
@@ -601,6 +607,8 @@ describe('S5 三层家人记忆存储、AI 对话层隐私硬隔离与后台静�
         payload: {
           inviteCode: invRes.json().data.code,
           displayName: '伴侣',
+          username: 'partner_web',
+          password: 'Family#2026',
           deviceType: 'web',
         },
       });
