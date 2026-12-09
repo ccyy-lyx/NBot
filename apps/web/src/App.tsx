@@ -674,6 +674,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const handleNewCodeSession = useCallback(
     (projectId?: string, agentId?: CodeAgentId) => {
       if (!isOwnerRole) return;
+      // S2：7 大助手都跑在主力电脑上，离线时新建会话无法执行，必须明确拦下
+      if (!codeStatus?.online) {
+        showToast('主力电脑离线', '连接后才能添加工作区或新建会话');
+        return;
+      }
       const projects = codeStatus?.projects ?? [];
       if (projects.length === 0) {
         setAddWorkspaceOpen(true);
@@ -700,6 +705,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
     },
     [navigate]
   );
+
+  /** S2：添加工作区同样依赖主力电脑在线，离线时统一拦截并说明原因 */
+  const handleOpenAddWorkspace = useCallback(() => {
+    if (!codeStatus?.online) {
+      showToast('主力电脑离线', '连接后才能添加工作区或新建会话');
+      return;
+    }
+    setAddWorkspaceOpen(true);
+  }, [codeStatus, showToast]);
 
   const handleAddWorkspace = useCallback(
     async (body: AuthorizedProjectCreateReq) => {
@@ -1904,9 +1918,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
               activeSessionId={codeDraftOpen ? null : activeCodeSessionId}
               onSelectSession={handleSelectCodeSession}
               onNewSession={handleNewCodeSession}
-              onAddWorkspace={() => setAddWorkspaceOpen(true)}
+              onAddWorkspace={handleOpenAddWorkspace}
               onInjectWorkflow={handleInjectCodeWorkflow}
               onRemoveWorkspace={handleRemoveWorkspace}
+              workerOnline={Boolean(codeStatus?.online)}
             />
           ) : undefined
         }
@@ -2037,7 +2052,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               draftOpen={codeDraftOpen || !activeCodeSession}
               draftProjectId={codeDraftProjectId}
               draftAgentId={codeDraftAgentId}
-              onAddWorkspace={() => setAddWorkspaceOpen(true)}
+              onAddWorkspace={handleOpenAddWorkspace}
               onCreateDraftSession={handleCreateDraftSession}
               api={api}
               status={codeStatus}

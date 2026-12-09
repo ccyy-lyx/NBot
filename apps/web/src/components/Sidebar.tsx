@@ -499,19 +499,36 @@ export function Sidebar({
       {/* 新会话主入口：聊天模式选助手/裸模型；Code 模式进入新会话草稿页 */}
       {isCodeMode
         ? onNewCodeSession && (
-            <button
-              type="button"
-              onClick={onNewCodeSession}
-              aria-label="新建会话"
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold cursor-pointer"
-              style={{
-                backgroundColor: 'var(--ink-btn)',
-                color: 'var(--ink-btn-text)',
-              }}
-            >
-              <Plus size={14} strokeWidth={2.5} />
-              <span>新建会话</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onNewCodeSession}
+                disabled={!workerOnline}
+                aria-label="新建会话"
+                title={
+                  workerOnline
+                    ? undefined
+                    : '主力电脑离线，连接后才能新建会话'
+                }
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                style={{
+                  backgroundColor: 'var(--ink-btn)',
+                  color: 'var(--ink-btn-text)',
+                }}
+              >
+                <Plus size={14} strokeWidth={2.5} />
+                <span>新建会话</span>
+              </button>
+              {!workerOnline && (
+                <p
+                  role="status"
+                  className="px-1 pt-1 text-[10.5px] leading-relaxed"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  主力电脑离线，连接后才能新建会话
+                </p>
+              )}
+            </>
           )
         : onNewConversation && (
             <button
