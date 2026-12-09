@@ -287,6 +287,9 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       expect(within(dialog).getByText('只读分析')).toBeInTheDocument();
 
       await user.click(
+        within(dialog).getByRole('button', { name: '选择模型与档位' })
+      );
+      await user.click(
         within(dialog).getByRole('button', { name: /GPT-5.3-Codex/ })
       );
       await user.click(
@@ -351,13 +354,11 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       const dialog = screen.getByRole('dialog', {
         name: 'Agent、模型与权限设置',
       });
+      await user.click(
+        within(dialog).getByRole('button', { name: '选择模型与档位' })
+      );
       expect(
         within(dialog).getByText(/未探测到模型列表.*将使用默认模型/)
-      ).toBeInTheDocument();
-      expect(
-        within(dialog).getByText(
-          '该助手暂未提供强度选项，将使用默认值。'
-        )
       ).toBeInTheDocument();
       expect(
         within(dialog).queryByRole('button', { name: /gpt-5/i })

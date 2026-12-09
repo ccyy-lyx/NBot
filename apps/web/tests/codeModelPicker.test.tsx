@@ -1,0 +1,183 @@
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import type { CodeAgentModelDto } from '@nbot/shared';
+import {
+  CodeModelPicker,
+  defaultSelectionsForModel,
+} from '../src/components/CodeModelPicker';
+
+const model: CodeAgentModelDto = {
+  id: 'gpt-sol',
+  name: 'GPT Sol',
+  tag: '推荐',
+  options: [
+    {
+      id: 'reasoningEffort',
+      label: 'Reasoning',
+      kind: 'select',
+      role: 'reasoning',
+      values: [
+        { value: 'low', label: 'Low' },
+        { value: 'medium', label: 'Medium' },
+        { value: 'high', label: 'High' },
+        { value: 'xhigh', label: 'Extra High' },
+        { value: 'max', label: 'Max' },
+        { value: 'ultra', label: 'Ultra' },
+      ],
+      defaultValue: 'medium',
+      source: 'provider',
+    },
+    {
+      id: 'contextWindow',
+      label: 'Context',
+      kind: 'select',
+      role: 'context',
+      values: [
+        { value: '272k', label: '272K' },
+        { value: '1m', label: '1M' },
+      ],
+      defaultValue: '272k',
+      source: 'provider',
+    },
+    {
+      id: 'speed',
+      label: 'Fast',
+      kind: 'select',
+      role: 'speed',
+      values: [
+        { value: 'standard', label: '标准' },
+        { value: 'fast', label: '快速' },
+        { value: 'priority', label: '优先' },
+      ],
+      defaultValue: 'standard',
+      source: 'provider',
+    },
+  ],
+};
+
+describe('S3 模型选择器：只渲染模型真实声明的档位', () => {
+  it('展示六档 Reasoning、Context 与 Fast，并把选择回传给父组件', async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <CodeModelPicker
+        agentId="codex"
+        agentName="Codex"
+        models={[model]}
+        selectedModelId="gpt-sol"
+        selections={[]}
+        onSelect={onSelect}
+      />
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: '选择模型与档位' })
+    );
+    const dialog = screen.getByRole('dialog', { name: '模型与档位' });
+
+    expect(within(dialog).getByText('GPT Sol')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Low' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Ultra' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '272K' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '1M' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '快速' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '优先' })).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Ultra' }));
+    expect(onSelect).toHaveBeenCalledWith('gpt-sol', [
+      { id: 'reasoningEffort', value: 'ultra' },
+    ]);
+  });
+
+  it('切到不声明 Ultra 的模型时不显示 Ultra，避免把 A 的档位带到 B', async () => {
+    const user = userEvent.setup();
+    const luna: CodeAgentModelDto = {
+      id: 'gpt-luna',
+      name: 'GPT Luna',
+      options: [
+        {
+          id: 'reasoningEffort',
+          label: 'Reasoning',
+          kind: 'select',
+          role: 'reasoning',
+          values: ['low', 'medium', 'high', 'xhigh', 'max'].map((value) => ({
+            value,
+            label:
+              value === 'xhigh'
+                ? 'Extra High'
+                : value.charAt(0).toUpperCase() + value.slice(1),
+          })),
+          defaultValue: 'medium',
+          source: 'provider',
+        },
+      ],
+    };
+    render(
+      <CodeModelPicker
+        agentId="codex"
+        agentName="Codex"
+        models={[model, luna]}
+        selectedModelId="gpt-luna"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={() => undefined}
+      />
+    );
+    await user.click(
+      screen.getByRole('button', { name: '选择模型与档位' })
+    );
+    const dialog = screen.getByRole('dialog', { name: '模型与档位' });
+    expect(
+      within(dialog).queryByRole('button', { name: 'Ultra' })
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: 'Max' })
+    ).toBeInTheDocument();
+  });
+
+  it('display stale warning and keep explicit reason when directory is unavailable', async () => {
+    const user = userEvent.setup();
+    render(
+      <CodeModelPicker
+        agentId="cursor"
+        agentName="Cursor"
+        models={[]}
+        catalog={{
+          source: 'cursor-sdk',
+          fetchedAt: new Date().toISOString(),
+          stale: true,
+          note: '上次成功目录',
+        }}
+        selectedModelId=""
+        selections={[]}
+        emptyHint="未探测到模型列表"
+        onSelect={() => undefined}
+      />
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: '选择模型与档位' })
+    );
+    const dialog = screen.getByRole('dialog', { name: '模型与档位' });
+    expect(
+      within(dialog).getByText('可能已过期：上次成功目录')
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByText('未探测到模型列表；将使用默认模型。')
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole('button', { name: /gpt|sonnet/i })
+    ).not.toBeInTheDocument();
+  });
+
+  it('旧 Worker 只有 Agent 级强度时，按兜底描述符渲染，不伪造 Context/Fast', () => {
+    const legacy = defaultSelectionsForModel(
+      { id: 'gpt-old', name: 'GPT Old' },
+      ['Low', 'High']
+    );
+    expect(legacy).toEqual([{ id: 'reasoningEffort', value: 'Low' }]);
+    expect(
+      defaultSelectionsForModel({ id: 'gpt-old', name: 'GPT Old' })
+    ).toEqual([]);
+  });
+});

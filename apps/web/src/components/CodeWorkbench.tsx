@@ -32,6 +32,7 @@ export function CodeWorkbench({
         initialAgentId={draftAgentId}
         onAddWorkspace={onAddWorkspace}
         onCreateAndSend={onCreateDraftSession}
+        onLoadCapabilities={threadProps.onLoadCapabilities}
       />
     );
   }

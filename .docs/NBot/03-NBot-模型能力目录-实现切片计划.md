@@ -50,7 +50,7 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | S1 | M1 Codex | 目录解析 + 协议修正 + 会话应用 | `packages/shared` + `packages/worker` | — | 单测/集成可证：Sol 六档、Luna 五档、默认 Medium；`thread/start`/`turn/start` 实际透传 Ultra 生效 | 自测通过 | 2026-12-09；`npm run typecheck`、`npm run lint` 通过；`npx vitest run packages/worker/tests` 71/71 通过 |
 | S2 | M1 Codex | Hub 能力刷新 + 会话校验 + `model_options` 落库 | `apps/server` | S1 | 接口返回模型级档位；非法档位 400；建会话/改设置能存能读 | 自测通过 | 2026-12-09；`npm run typecheck`、`npm run lint` 通过；`npx vitest run apps/server/tests` 33/33 通过；新增 `codeModelOptions.test.ts` |
-| S3 | M1 Codex | Web 通用模型选择器 + 草稿页/会话弹层接入 | `apps/web` | S2 | 新会话选 Codex：六档/五档 + Fast 三档；选 Ultra 应用；失败有原因（黄金样例 6 前半） | 待开工 | — |
+| S3 | M1 Codex | Web 通用模型选择器 + 草稿页/会话弹层接入 | `apps/web` | S2 | 新会话选 Codex：六档/五档 + Fast 三档；选 Ultra 应用；失败有原因（黄金样例 6 前半） | 自测通过 | 2026-12-09；`npm run typecheck`、`npm run lint`、`npm run build` 通过；`npx vitest run apps/web/tests` 97/97 通过；新增 `codeModelPicker.test.tsx` |
 | S4 | M2 Cursor | SDK 优先 + CLI 回退 + parameters/variants 解析 | `packages/worker` | S3 | 选 Cursor：装 SDK 显示 272K/1M + 标准/快速；没装只列模型并说明（黄金样例 6 后半） | 待开工 | — |
 | S5 | M3 ACP 通用 | `session/new` 探测 + `set_config_option` + 快照刷新 | `packages/worker` | S3 | 选 CodeBuddy/agy/dsh：模型可列；CodeBuddy 200K/1M；`fast-model` 独立带 Fast 标签；声明才显示 | 待开工 | — |
 | S6 | M4 Claude | ACP 模型 + T3 清单映射 + stale 提示 | `packages/worker` | S5 | 选 Claude：Opus 4.6 双档 + Fast；Opus 5.5 固定 1M；清单过期有提示（黄金样例 7） | 待开工 | — |
@@ -63,12 +63,12 @@
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | M1 / S2（已完成自测，待 S3 前端接入） |
+| 最近停机模块与切片 | M1 / S3（M1 三片自测通过，待内部自审后推进 S4） |
 | 当前验收状态 | `自测通过` |
 | 当前关联审查报告状态 | `未触发` |
-| 本轮改动摘要与人工前置项 | S1：共享 DTO、Codex 解析/协议、SessionManager 切档；S2：能力接口缓存 options/catalog、会话 `model_options` 落库与按模型校验、Hub 内存/DB 快照合并 |
+| 本轮改动摘要与人工前置项 | S1：共享 DTO、Codex 解析/协议、SessionManager 切档；S2：能力接口缓存 options/catalog、会话 `model_options` 落库与按模型校验、Hub 内存/DB 快照合并；S3：新增 `CodeModelPicker`，草稿页/会话弹层接入，支持六档/五档、Context/Fast、空态/过期/刷新 |
 | 已启用外部降级占位 / 遗留说明 | `@cursor/sdk` 未安装、`cursor-agent` 未登录；S4 需按 CLI 回退验证 |
-| 下一轮续跑入口 | `S3` |
+| 下一轮续跑入口 | `S4` |
 | 更新日期 | 2026-12-09 |
 
 ---

@@ -19,14 +19,17 @@ import {
   BUILTIN_WORKFLOW_SKILLS,
   CODE_AGENT_DISPLAY_NAMES,
   CODE_AGENT_IDS,
+  type CodeAgentCapabilitiesDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
+  type CodeModelOptionSelection,
   type CodePermissionMode,
   type CodeWorkspaceStatusDto,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import { CodeModelPicker, defaultSelectionsForModel } from './CodeModelPicker';
 import { MobileSheet } from './MobileSheet';
 import { WorkflowSkillDropdown } from './WorkflowSkillDropdown';
 
@@ -35,6 +38,7 @@ export interface CodeDraftCreateParams {
   agentId: CodeAgentId;
   modelId?: string;
   reasoningEffort?: string;
+  modelOptions?: CodeModelOptionSelection[];
   permissionMode: CodePermissionMode;
   workflowSkill: WorkflowSkillId;
   title: string;
@@ -49,6 +53,12 @@ export interface CodeDraftSessionProps {
   initialAgentId?: CodeAgentId | null;
   onAddWorkspace: () => void;
   onCreateAndSend: (params: CodeDraftCreateParams) => Promise<void>;
+  /** 按需读取模型目录；打开/切换助手时调用，失败不阻塞发送 */
+  onLoadCapabilities?: (
+    agentId: CodeAgentId,
+    refresh?: boolean,
+    cwd?: string
+  ) => Promise<CodeAgentCapabilitiesDto>;
 }
 
 function makeClientMsgId(): string {
@@ -80,19 +90,6 @@ const PERMISSION_OPTIONS: Array<{
   },
 ];
 
-const EFFORT_LABELS: Record<string, string> = {
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'XHigh',
-  max: 'Max',
-};
-
-function effortLabel(value: string): string {
-  return EFFORT_LABELS[value.toLowerCase()] ?? value;
-}
-
 const fieldStyle = {
   backgroundColor: 'var(--canvas-bg)',
   borderColor: 'var(--border)',
@@ -106,6 +103,7 @@ export function CodeDraftSession({
   initialAgentId,
   onAddWorkspace,
   onCreateAndSend,
+  onLoadCapabilities,
 }: CodeDraftSessionProps) {
   const projects = useMemo(() => status?.projects ?? [], [status]);
   const [projectId, setProjectId] = useState(initialProjectId ?? '');
@@ -113,7 +111,14 @@ export function CodeDraftSession({
     initialAgentId ?? 'codex'
   );
   const [modelId, setModelId] = useState('');
-  const [reasoningEffort, setReasoningEffort] = useState('');
+  const [modelOptions, setModelOptions] = useState<CodeModelOptionSelection[]>(
+    []
+  );
+  const [capsByAgent, setCapsByAgent] = useState<
+    Partial<Record<CodeAgentId, CodeAgentCapabilitiesDto>>
+  >({});
+  const [capLoading, setCapLoading] = useState(false);
+  const [capError, setCapError] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] =
     useState<CodePermissionMode>('full');
   const [workflowSkill, setWorkflowSkill] =
@@ -142,8 +147,13 @@ export function CodeDraftSession({
   );
   const currentAgent =
     agentStatuses.find((item) => item.id === agentId) ?? null;
-  const models = currentAgent?.models ?? [];
-  const efforts = currentAgent?.reasoningEfforts ?? [];
+  // 优先用按需探测到的 capabilities（含模型级档位），旧 Worker 回退到 agents_status.models
+  const capabilities = capsByAgent[agentId] ?? currentAgent?.capabilities ?? null;
+  const models = useMemo(
+    () => capabilities?.models ?? currentAgent?.models ?? [],
+    [capabilities, currentAgent]
+  );
+  const catalog = capabilities?.catalog ?? null;
   const currentProject =
     projects.find((item) => item.id === projectId) ?? null;
   const online = Boolean(status?.online);
@@ -180,10 +190,80 @@ export function CodeDraftSession({
     );
   }, [readyAgentIds]);
 
+  // 切换助手时清空旧助手的模型与档位，避免把 A 的档位带到 B
   useEffect(() => {
     setModelId('');
-    setReasoningEffort('');
+    setModelOptions([]);
+    setCapError(null);
   }, [agentId]);
+
+  // 打开草稿页或切换工作区时按需读取该助手的真实目录；失败只提示，不阻塞发送
+  useEffect(() => {
+    if (!onLoadCapabilities || !currentAgent?.ready) return;
+    let cancelled = false;
+    setCapLoading(true);
+    setCapError(null);
+    void onLoadCapabilities(agentId, false, currentProject?.absPath)
+      .then((caps) => {
+        if (!cancelled) {
+          setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setCapError(
+            err instanceof Error ? err.message : '读取模型目录失败，请稍后重试'
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCapLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    agentId,
+    currentAgent?.ready,
+    currentProject?.absPath,
+    onLoadCapabilities,
+  ]);
+
+  // 目录就绪后默认选中第一个可见模型；目录为空时保留“默认模型（由助手决定）”
+  useEffect(() => {
+    if (models.length === 0) {
+      if (modelId) setModelId('');
+      if (modelOptions.length > 0) setModelOptions([]);
+      return;
+    }
+    const current = models.find((model) => model.id === modelId) ?? models[0];
+    if (current.id !== modelId) {
+      setModelId(current.id);
+      setModelOptions(
+        defaultSelectionsForModel(current, currentAgent?.reasoningEfforts)
+      );
+    }
+  }, [models, modelId, modelOptions.length, currentAgent?.reasoningEfforts]);
+
+  const refreshCapabilities = async () => {
+    if (!onLoadCapabilities) return;
+    setCapLoading(true);
+    setCapError(null);
+    try {
+      const caps = await onLoadCapabilities(
+        agentId,
+        true,
+        currentProject?.absPath
+      );
+      setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
+    } catch (err) {
+      setCapError(
+        err instanceof Error ? err.message : '刷新模型目录失败，请稍后重试'
+      );
+    } finally {
+      setCapLoading(false);
+    }
+  };
 
   const handleSend = async () => {
     const trimmed = content.trim();
@@ -198,7 +278,7 @@ export function CodeDraftSession({
         projectId: currentProject.id,
         agentId,
         modelId: modelId || undefined,
-        reasoningEffort: reasoningEffort || undefined,
+        modelOptions,
         permissionMode,
         workflowSkill,
         title: title || `${currentProject.name} · ${CODE_AGENT_DISPLAY_NAMES[agentId]}`,
@@ -522,52 +602,30 @@ export function CodeDraftSession({
                     </select>
                   </label>
 
-                  <select
-                    aria-label="选择模型"
-                    value={modelId}
-                    disabled={!online || submitting || models.length === 0}
-                    onChange={(event) => setModelId(event.target.value)}
-                    title={
-                      models.length === 0
-                        ? currentAgent?.modelListNote ??
-                          '该助手暂未提供模型列表，将使用默认模型'
-                        : undefined
-                    }
-                    className="px-2 py-1 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed max-w-[160px]"
-                    style={fieldStyle}
-                  >
-                    <option value="">
-                      {models.length === 0 ? '默认模型' : '选择模型'}
-                    </option>
-                    {models.map((model) => (
-                      <option key={model.id} value={model.id}>
-                        {model.name}
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    aria-label="选择思考强度"
-                    value={reasoningEffort}
-                    disabled={!online || submitting || efforts.length === 0}
-                    onChange={(event) => setReasoningEffort(event.target.value)}
-                    title={
-                      efforts.length === 0
-                        ? '该助手暂未提供思考强度选项，将使用默认值'
-                        : undefined
-                    }
-                    className="px-2 py-1 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed"
-                    style={fieldStyle}
-                  >
-                    <option value="">
-                      {efforts.length === 0 ? '默认强度' : '思考强度'}
-                    </option>
-                    {efforts.map((effort) => (
-                      <option key={effort} value={effort}>
-                        {effortLabel(effort)}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="min-w-[150px] max-w-[220px]">
+                    <CodeModelPicker
+                      agentId={agentId}
+                      agentName={CODE_AGENT_DISPLAY_NAMES[agentId] ?? agentId}
+                      models={models}
+                      catalog={catalog}
+                      selectedModelId={modelId}
+                      selections={modelOptions}
+                      legacyReasoningEfforts={currentAgent?.reasoningEfforts}
+                      emptyHint={currentAgent?.modelListNote}
+                      disabled={!online || submitting}
+                      loading={capLoading}
+                      error={capError}
+                      onSelect={(nextModelId, nextOptions) => {
+                        setModelId(nextModelId);
+                        setModelOptions(nextOptions);
+                      }}
+                      onRefresh={
+                        onLoadCapabilities
+                          ? () => void refreshCapabilities()
+                          : undefined
+                      }
+                    />
+                  </div>
 
                   <button
                     type="button"

@@ -41,8 +41,9 @@ const EFFORT_LABELS: Record<string, string> = {
   low: 'Low',
   medium: 'Medium',
   high: 'High',
-  xhigh: 'XHigh',
+  xhigh: 'Extra High',
   max: 'Max',
+  ultra: 'Ultra',
 };
 
 /** 思考强度展示名；未知值原样返回，绝不把 High 伪装成别的档位 */

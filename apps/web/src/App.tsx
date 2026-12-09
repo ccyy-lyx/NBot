@@ -795,6 +795,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
     }
   }, [api]);
 
+  const handleLoadCodeCapabilities = useCallback(
+    (agentId: CodeAgentId, refresh = false, cwd?: string) =>
+      api.getCodeAgentCapabilities(agentId, refresh, cwd),
+    [api]
+  );
+
   /** M9 S6：同 Agent 改模型/强度/权限，或中途切换 Agent 并接续摘要 */
   const handleApplyCodeSettings = useCallback(
     async (params: CodeAgentSettingsParams) => {
@@ -820,6 +826,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           agentId: params.agentId,
           modelId: params.modelId,
           reasoningEffort: params.reasoningEffort,
+          modelOptions: params.modelOptions,
         });
         applySession(switched.session);
         setCodeMessagesBySession((prev) => {
@@ -847,10 +854,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
       const updated = await api.updateCodeSessionSettings(session.id, {
         modelId: params.modelId ?? '',
         reasoningEffort: params.reasoningEffort ?? '',
+        modelOptions: params.modelOptions,
         permissionMode: params.permissionMode,
       });
       applySession(updated);
-      showToast('已更新会话设置', '模型、思考强度与权限已保存，后续操作按新设置执行');
+      showToast('已更新会话设置', '模型、档位与权限已保存，后续操作按新设置执行');
     },
     [activeCodeSessionId, api, codeSessions, showToast]
   );
@@ -960,6 +968,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         permissionMode: params.permissionMode,
         modelId: params.modelId,
         reasoningEffort: params.reasoningEffort,
+        modelOptions: params.modelOptions,
       });
       setCodeSessions((prev) => [
         created,
@@ -2176,6 +2185,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 void codeSendQueue.retry(sid);
               }}
               onUpdateSettings={handleApplyCodeSettings}
+              onLoadCapabilities={handleLoadCodeCapabilities}
               onRevokeRule={handleRevokeCodeRule}
               onAbort={async () => {
                 if (!sid) return;

@@ -839,10 +839,15 @@ export class NBotApiClient {
   /** S1：读取 Agent 原生能力目录（refresh 时向在线 Worker 主动探测） */
   public getCodeAgentCapabilities(
     agentId: string,
-    refresh = false
+    refresh = false,
+    cwd?: string
   ): Promise<CodeAgentCapabilitiesDto> {
+    const params = new URLSearchParams();
+    if (refresh) params.set('refresh', 'true');
+    if (cwd) params.set('cwd', cwd);
+    const qs = params.toString();
     return this.request(
-      `/api/v1/code/agents/${encodeURIComponent(agentId)}/capabilities${refresh ? '?refresh=true' : ''}`
+      `/api/v1/code/agents/${encodeURIComponent(agentId)}/capabilities${qs ? `?${qs}` : ''}`
     );
   }
 

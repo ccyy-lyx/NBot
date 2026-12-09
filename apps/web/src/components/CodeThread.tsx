@@ -22,6 +22,7 @@ import {
   BUILTIN_WORKFLOW_SKILLS,
   CODE_AGENT_DISPLAY_NAMES,
   getWorkflowSkillMeta,
+  type CodeAgentCapabilitiesDto,
   type CodeAgentId,
   type CodeApprovalDecision,
   type CodeApprovalDto,
@@ -102,6 +103,12 @@ export interface CodeThreadProps {
   ) => Promise<void>;
   /** M9 S6：应用 Agent / 模型 / 思考强度 / 权限 */
   onUpdateSettings: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** 按需读取模型目录；打开选择器或点刷新时调用 */
+  onLoadCapabilities?: (
+    agentId: CodeAgentId,
+    refresh?: boolean,
+    cwd?: string
+  ) => Promise<CodeAgentCapabilitiesDto>;
   /** M9 S6：撤销「总是允许」规则 */
   onRevokeRule: (ruleId: string) => Promise<void>;
   onInjectWorkflow: (projectId: string) => Promise<InjectWorkflowResp>;
@@ -144,6 +151,7 @@ export function CodeThread({
   onFlushQueued,
   onDecideApproval,
   onUpdateSettings,
+  onLoadCapabilities,
   onRevokeRule,
   onInjectWorkflow,
   onAnswerQuestion,
@@ -921,6 +929,7 @@ export function CodeThread({
               rules={rules}
               disabled={!workerOnline}
               onApply={onUpdateSettings}
+              onLoadCapabilities={onLoadCapabilities}
               onManageRules={() => setRulesOpen(true)}
             />
           }
