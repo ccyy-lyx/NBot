@@ -176,6 +176,8 @@ export interface AgentRuntime {
   openSession(options: SessionOptions): Promise<AgentSession>;
   /** ref 为空/失效时显式报错，绝不静默新建 */
   resumeSession(ref: string, options: SessionOptions): Promise<AgentSession>;
+  /** 可选：分叉会话（OpenCode 等）；失败时显式报错，父会话不受影响 */
+  forkSession?(ref: string, options: SessionOptions): Promise<AgentSession>;
   listCapabilities(options?: {
     cwd?: string;
   }): Promise<CodeAgentCapabilitiesDto>;

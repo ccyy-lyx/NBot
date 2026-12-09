@@ -872,6 +872,13 @@ export class NBotApiClient {
     });
   }
 
+  /** S5：分叉原生会话（OpenCode）；返回新会话 */
+  public forkCodeSession(sessionId: string): Promise<CodeSessionDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/fork`, {
+      method: 'POST',
+    });
+  }
+
   /** S11：上传附件到主力电脑 NBot 数据目录（Hub 仅中转，不长期保存） */
   public async uploadCodeAttachment(
     sessionId: string,

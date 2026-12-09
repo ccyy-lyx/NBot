@@ -998,6 +998,48 @@ export class WorkerClient {
         return;
       }
 
+      if (method === 'code.fork_session') {
+        const agentId = String(params.agentId ?? '') as CodeAgentId;
+        const runtimeKind = params.runtimeKind as RuntimeKind | undefined;
+        const runtime = this.runtimeRegistry.resolve(agentId, runtimeKind);
+        if (!runtime?.forkSession) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: '该助手当前通道不支持分叉会话',
+          });
+          return;
+        }
+        const cwd = this.pathGuard.assertAuthorized(String(params.cwd ?? ''));
+        const forked = await runtime.forkSession(String(params.sessionRef ?? ''), {
+          nbotSessionId: `${String(params.sessionId ?? 'fork')}-fork`,
+          cwd,
+          permissionMode:
+            params.permissionMode === 'full' ||
+            params.permissionMode === 'approval' ||
+            params.permissionMode === 'readonly'
+              ? params.permissionMode
+              : 'approval',
+          model:
+            typeof params.model === 'string' ? params.model : null,
+          reasoningEffort:
+            typeof params.reasoningEffort === 'string'
+              ? params.reasoningEffort
+              : null,
+        });
+        const externalRef = forked.externalRef;
+        // 分叉出的原生会话由 provider 持久化；这里只释放本地句柄
+        await forked.close().catch(() => undefined);
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: { externalRef },
+        });
+        return;
+      }
+
       if (method === 'code.attachments.save') {
         const sessionId = String(params.sessionId ?? '');
         const saved = this.attachmentStore.save(sessionId, {

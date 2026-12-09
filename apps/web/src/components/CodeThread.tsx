@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   Folder,
   FolderGit2,
+  GitBranch,
   Lock,
   Paperclip,
   Square,
@@ -98,6 +99,8 @@ export interface CodeThreadProps {
     questionId: string,
     answers: CodeQuestionDto['answers']
   ) => Promise<void>;
+  /** S5：分叉原生会话（OpenCode 等支持的通道） */
+  onForkSession?: () => Promise<void>;
   /** S14 桌面端原生授权新本地目录后回调刷新状态 */
   onProjectsChanged?: () => void;
 }
@@ -129,6 +132,7 @@ export function CodeThread({
   onRevokeRule,
   onInjectWorkflow,
   onAnswerQuestion,
+  onForkSession,
   onProjectsChanged,
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
@@ -257,6 +261,23 @@ export function CodeThread({
               reason={activeSession.runtimeReason}
             />
           )}
+          {activeSession?.runtimeKind === 'opencode-server' &&
+            activeSession.externalSessionRef &&
+            !isRunning &&
+            onForkSession && (
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold"
+                style={{
+                  backgroundColor: 'var(--card-bg)',
+                  borderColor: 'var(--border)',
+                }}
+                onClick={() => void onForkSession()}
+              >
+                <GitBranch size={11} />
+                分叉会话
+              </button>
+            )}
           {activeSession && runtimeEvents.length > 0 && (
             <CodeUsageBadge usage={usageInfo} />
           )}

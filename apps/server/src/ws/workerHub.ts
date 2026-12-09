@@ -670,7 +670,11 @@ export class WorkerHub {
         await tx.query(
           `UPDATE code_sessions
            SET status = $1,
-               external_session_ref = COALESCE($2, external_session_ref),
+               external_session_ref = CASE
+                 WHEN external_session_ref IS NULL OR external_session_ref = $2
+                   THEN COALESCE($2, external_session_ref)
+                 ELSE external_session_ref
+               END,
                updated_at = NOW()
            WHERE id = $3 AND status NOT IN ('aborted', 'interrupted_offline')`,
           [kind === 'done' ? 'idle' : 'failed', extRef, sessionId]
@@ -831,7 +835,9 @@ export class WorkerHub {
     await this.dbContext.query(
       `UPDATE code_sessions
        SET external_session_ref = $2, updated_at = NOW()
-       WHERE id = $1 AND status NOT IN ('aborted', 'interrupted_offline')`,
+       WHERE id = $1
+         AND (external_session_ref IS NULL OR external_session_ref = $2)
+         AND status NOT IN ('aborted', 'interrupted_offline')`,
       [sessionId, externalSessionRef]
     );
     this.clientHub.broadcastToRole('owner', 'code.session_ref', {

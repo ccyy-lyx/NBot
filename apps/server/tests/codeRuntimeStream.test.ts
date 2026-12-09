@@ -151,6 +151,11 @@ describe('S3 原生事件、提问与审批端到端：Hub 落库、游标补拉
         if (!histories.has(ref)) throw new Error('thread-not-found');
         return mockSession(ref, options);
       },
+      async forkSession(ref, options) {
+        if (!histories.has(ref)) throw new Error('thread-not-found');
+        histories.set('thread-fork-1', [...(histories.get(ref) ?? [])]);
+        return mockSession('thread-fork-1', options);
+      },
       async listCapabilities() {
         return capabilities;
       },
@@ -277,6 +282,18 @@ describe('S3 原生事件、提问与审批端到端：Hub 落库、游标补拉
       });
       expect(approvals[0]?.decision).toBe('approve');
       expect(approvals[0]?.optionId).toBeTruthy();
+
+      // 分叉：新会话独立原生引用，父会话保持不变
+      const forkRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${session.id}/fork`,
+        headers: auth,
+      });
+      expect(forkRes.statusCode).toBe(201);
+      const forked = forkRes.json().data;
+      expect(forked.id).not.toBe(session.id);
+      expect(forked.externalSessionRef).toBe('thread-fork-1');
+      expect(forked.runtimeKind).toBe('codex-app-server');
 
       // 第二轮：原生提问 -> Hub 提问卡 -> 回答 -> 重复回答 409
       await send('needs-question 选择环境', 's3-msg-2');

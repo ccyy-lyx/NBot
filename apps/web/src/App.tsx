@@ -869,6 +869,24 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api, showToast]
   );
 
+  /** S5：分叉原生会话并切到新会话 */
+  const handleForkCodeSession = useCallback(async () => {
+    if (!activeCodeSessionId) return;
+    try {
+      const created = await api.forkCodeSession(activeCodeSessionId);
+      setCodeSessions((prev) => [created, ...prev]);
+      setActiveCodeSessionId(created.id);
+      setCodeDraftOpen(false);
+      navigate('/code');
+      showToast('已分叉会话', '新会话拥有独立原生上下文，父会话历史不受影响');
+    } catch (err) {
+      showToast(
+        '分叉失败',
+        err instanceof Error ? err.message : '该通道暂不支持分叉'
+      );
+    }
+  }, [activeCodeSessionId, api, navigate, showToast]);
+
   /** S5：首条消息才创建会话；创建后工作区锁定并进入会话页 */
   const handleCreateDraftSession = useCallback(
     async (params: CodeDraftCreateParams) => {
@@ -2183,6 +2201,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   : []
               }
               onAnswerQuestion={handleAnswerCodeQuestion}
+              onForkSession={handleForkCodeSession}
               onInjectWorkflow={(projectId) =>
                 api.injectProjectWorkflow(projectId)
               }

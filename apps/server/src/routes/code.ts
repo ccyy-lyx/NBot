@@ -1659,6 +1659,118 @@ export function registerCodeRoutes(
     }
   );
 
+  // 9.2 S5：分叉原生会话（OpenCode）；父会话历史不受影响
+  app.post(
+    '/api/v1/code/sessions/:id/fork',
+    { preHandler: [guards.requireOwner] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Cannot fork session while worker is offline',
+          userMessage: '主力电脑离线，请先开机连接',
+        });
+      }
+      const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.runtime_kind, s.runtime_impl, s.provider_meta,
+                s.requested_permission_mode, s.effective_permission_mode,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      const session = rows[0];
+      if (!session) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      if (
+        session.status === 'running' ||
+        session.status === 'waiting_approval'
+      ) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Cannot fork a running session',
+          userMessage: '当前任务运行中，请等待完成或中止后再分叉',
+        });
+      }
+      if (!session.external_session_ref) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Session has no native reference to fork',
+          userMessage: '该会话尚未建立原生上下文，无法分叉',
+        });
+      }
+      const forked = await workerHub.callWorkerRpc<{ externalRef: string }>(
+        'code.fork_session',
+        {
+          sessionId: session.id,
+          agentId: session.agent_id,
+          runtimeKind: session.runtime_kind,
+          sessionRef: session.external_session_ref,
+          cwd: session.project_abs_path,
+          permissionMode: session.permission_mode,
+          model: session.model_id,
+          reasoningEffort: session.reasoning_effort,
+        }
+      );
+      if (!forked?.externalRef) {
+        throw new AppError({
+          statusCode: 502,
+          code: ErrorCode.INTERNAL_ERROR,
+          message: 'Worker returned no forked session reference',
+          userMessage: '分叉失败：助手未返回新的原生会话标识',
+        });
+      }
+      const inserted = await dbContext.query<{ id: string }>(
+        `INSERT INTO code_sessions
+           (project_id, agent_id, title, active_workflow_skill, permission_mode,
+            model_id, reasoning_effort, status, runtime_kind, runtime_impl,
+            external_session_ref, requested_permission_mode, effective_permission_mode)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'idle', $8, $9, $10, $5, $5)
+         RETURNING id`,
+        [
+          session.project_id,
+          session.agent_id,
+          `${session.title} · 分叉`,
+          session.active_workflow_skill,
+          session.permission_mode,
+          session.model_id,
+          session.reasoning_effort,
+          session.runtime_kind,
+          session.runtime_impl,
+          forked.externalRef.slice(0, 128),
+        ]
+      );
+      const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.runtime_kind, s.runtime_impl, s.provider_meta,
+                s.requested_permission_mode, s.effective_permission_mode,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [inserted[0].id]
+      );
+      return reply.status(201).send(createSuccess(toSessionDto(loaded[0])));
+    }
+  );
+
   // 10.1 S3：按会话列出提问（刷新页面后仍能看到未决提问；默认只看 pending）
   app.get(
     '/api/v1/code/sessions/:id/questions',
