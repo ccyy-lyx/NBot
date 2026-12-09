@@ -25,7 +25,7 @@
 
 ## 三、自动化证据（同一提交树）
 
-- Worker：`89/89` 通过（含 `acpRuntime.test.ts 13/13`、`claudeManifest.test.ts 7/7`、`opencodeServerRuntime.test.ts 14/14`、`cursorSdkRuntime.test.ts 10/10`）。
+- Worker：`90/90` 通过（含 `acpRuntime.test.ts 14/14`、`claudeManifest.test.ts 7/7`、`opencodeServerRuntime.test.ts 14/14`、`cursorSdkRuntime.test.ts 10/10`）。
 - Server：`33/33` 通过（含偏好 GET/PUT、能力响应注入 hidden/favorite/order、过期 revision 409）。
 - Web：`102/102` 通过（含 `codeModelPicker.test.tsx 8/8`，覆盖隐藏过滤与收藏置顶）。
 - `npm run typecheck`（shared/worker/server/web）、`npm run lint`、`npm run build` 全部通过。
