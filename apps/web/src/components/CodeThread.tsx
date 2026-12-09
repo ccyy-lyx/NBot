@@ -8,7 +8,9 @@
  */
 import {
   AlertTriangle,
+  Folder,
   FolderGit2,
+  Lock,
   Square,
   Terminal,
 } from 'lucide-react';
@@ -133,7 +135,23 @@ export function CodeThread({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {activeSession && (
+            <span
+              role="status"
+              aria-label="工作区已锁定"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold"
+              style={{
+                backgroundColor: 'var(--subtle-bg)',
+                borderColor: 'var(--border)',
+                color: 'var(--text-2)',
+              }}
+              title="会话创建后工作区固定；如需换目录请新建会话"
+            >
+              <Lock size={11} />
+              <span>工作区已锁定</span>
+            </span>
+          )}
           {activeProject && workerOnline && (
             <button
               type="button"
@@ -398,12 +416,30 @@ export function CodeThread({
           disabledHint="主力电脑离线，请先开机连接（当前仅可浏览历史记录）"
           placeholder="直接输入开发任务（免敲 /wf 命令，发送即按所选工作流执行）..."
           leftSlot={
-            <WorkflowSkillDropdown
-              value={selectedWorkflowSkill}
-              options={workflowSkills}
-              disabled={!workerOnline}
-              onChange={onWorkflowSkillChange}
-            />
+            <div className="flex items-center gap-1.5">
+              <span
+                aria-label="当前工作区"
+                title="会话创建后工作区已锁定；如需换目录请新建会话"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold max-w-[160px]"
+                style={{
+                  backgroundColor: 'var(--subtle-bg)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-2)',
+                }}
+              >
+                <Folder size={11} className="shrink-0" />
+                <span className="truncate">
+                  {activeProject?.name ?? activeSession.projectName ?? '工作区'}
+                </span>
+                <Lock size={9} className="shrink-0" />
+              </span>
+              <WorkflowSkillDropdown
+                value={selectedWorkflowSkill}
+                options={workflowSkills}
+                disabled={!workerOnline}
+                onChange={onWorkflowSkillChange}
+              />
+            </div>
           }
         />
       )}

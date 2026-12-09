@@ -13,7 +13,6 @@ import {
   Plus,
   Settings,
   Sun,
-  Terminal,
   UserRound,
   Users,
 } from 'lucide-react';
@@ -23,6 +22,7 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from 'react';
 import type { BotDto, UserSummary } from '@nbot/shared';
 import logoUrl from '../assets/nbot-logo.png';
@@ -30,6 +30,7 @@ import type { ThemeMode } from '../hooks/useTheme';
 import { BotAvatar } from './BotAvatar';
 import { ConversationContextMenu } from './ConversationContextMenu';
 import { GroupAvatar, type GroupAvatarItem } from './GroupAvatar';
+import { ModeSwitcher } from './ModeSwitcher';
 
 export interface SidebarItem {
   id: string;
@@ -61,6 +62,10 @@ export interface SidebarProps {
   onSelectBot?: (bot: BotDto) => void;
   onNewConversation?: () => void;
   onNewGroup?: () => void;
+  /** Code 模式：由 App 组合的工作区 + 会话列表 */
+  codeSidebar?: ReactNode;
+  /** Code 模式：新建 Code 会话（草稿页） */
+  onNewCodeSession?: () => void;
   onLogout: () => void;
   workerOnline?: boolean;
   /** 会话右键菜单动作；未传的动作会自动隐藏对应菜单项 */
@@ -114,6 +119,8 @@ export function Sidebar({
   onSelectBot,
   onNewConversation,
   onNewGroup,
+  codeSidebar,
+  onNewCodeSession,
   onLogout,
   workerOnline = false,
   onCopyConversationId,
@@ -124,6 +131,7 @@ export function Sidebar({
   onOpenArchived,
 }: SidebarProps) {
   const isOwner = user.role === 'owner';
+  const isCodeMode = isOwner && activeNav === 'code';
   const [filter, setFilter] = useState<ConversationFilter>(readStoredFilter);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuView, setMenuView] = useState<'menu' | 'profile'>('menu');
@@ -434,7 +442,7 @@ export function Sidebar({
         </div>
 
         <div className="flex items-center gap-1.5">
-          {onNewGroup && (
+          {!isCodeMode && onNewGroup && (
             <button
               type="button"
               onClick={onNewGroup}
@@ -477,65 +485,63 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* 新会话主入口：点开选择「助手」或「裸模型」 */}
-      {onNewConversation && (
-        <button
-          type="button"
-          onClick={onNewConversation}
-          aria-label="新建会话"
-          className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold cursor-pointer"
-          style={{
-            backgroundColor: 'var(--ink-btn)',
-            color: 'var(--ink-btn-text)',
-          }}
-        >
-          <Plus size={14} strokeWidth={2.5} />
-          <span>新会话</span>
-        </button>
-      )}
-
-      {/* 主人专属 Code 工作台快捷入口（家人端严禁挂载到 DOM） */}
+      {/* 主人专属「聊天 / 编程」模式切换；家人端不渲染 Code 入口 */}
       {isOwner && (
-        <button
-          type="button"
-          onClick={() => onSelectNav('code')}
-          className="w-full flex items-center justify-between px-3 py-2 rounded-2xl text-xs font-semibold border cursor-pointer"
-          style={{
-            backgroundColor:
-              activeNav === 'code' ? 'var(--ink-btn)' : 'var(--card-bg)',
-            color:
-              activeNav === 'code' ? 'var(--ink-btn-text)' : 'var(--text)',
-            borderColor: 'var(--border)',
-          }}
-        >
-          <span className="inline-flex items-center gap-2">
-            <Terminal size={14} />
-            <span>Code 远程工作台</span>
-          </span>
-          <span
-            className="inline-flex items-center gap-1 text-[11px]"
-            style={{
-              color:
-                activeNav === 'code'
-                  ? 'var(--ink-btn-text)'
-                  : workerOnline
-                    ? 'var(--green)'
-                    : 'var(--muted)',
-            }}
-          >
-            <span
-              className="w-1.5 h-1.5 rounded-full"
-              style={{
-                backgroundColor: workerOnline ? 'var(--green)' : 'var(--red)',
-              }}
-            />
-            {workerOnline ? '主机在线' : '主机离线'}
-          </span>
-        </button>
+        <ModeSwitcher
+          mode={activeNav === 'code' ? 'code' : 'chat'}
+          onSelectMode={(mode) => onSelectNav(mode)}
+        />
       )}
 
-      {/* 会话列表：Code 待办常驻，聊天按底部胶囊分类过滤 */}
+      {/* 新会话主入口：聊天模式选助手/裸模型；Code 模式进入新会话草稿页 */}
+      {isCodeMode
+        ? onNewCodeSession && (
+            <button
+              type="button"
+              onClick={onNewCodeSession}
+              aria-label="新建会话"
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold cursor-pointer"
+              style={{
+                backgroundColor: 'var(--ink-btn)',
+                color: 'var(--ink-btn-text)',
+              }}
+            >
+              <Plus size={14} strokeWidth={2.5} />
+              <span>新建会话</span>
+            </button>
+          )
+        : onNewConversation && (
+            <button
+              type="button"
+              onClick={onNewConversation}
+              aria-label="新建会话"
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-2xl text-xs font-bold cursor-pointer"
+              style={{
+                backgroundColor: 'var(--ink-btn)',
+                color: 'var(--ink-btn-text)',
+              }}
+            >
+              <Plus size={14} strokeWidth={2.5} />
+              <span>新会话</span>
+            </button>
+          )}
+
+      {/* 会话列表：Code 模式为工作区 + 会话；聊天模式按底部胶囊分类过滤 */}
       <div className="flex-1 overflow-y-auto flex flex-col gap-3 pr-0.5">
+        {isCodeMode ? (
+          codeSidebar ?? (
+            <div
+              className="px-3 py-4 rounded-2xl text-xs leading-relaxed"
+              style={{
+                backgroundColor: 'var(--card-bg)',
+                color: 'var(--muted)',
+              }}
+            >
+              还没有工作区。添加一个本地项目目录后即可新建 Code 会话。
+            </div>
+          )
+        ) : (
+          <>
         {isOwner && pendingItems.length > 0 && (
           <div>
             <div
@@ -655,9 +661,11 @@ export function Sidebar({
             </div>
           )}
         </div>
+          </>
+        )}
       </div>
 
-      {onOpenArchived && (
+      {!isCodeMode && onOpenArchived && (
         <button
           type="button"
           onClick={onOpenArchived}
@@ -805,35 +813,62 @@ export function Sidebar({
           )}
         </div>
 
-        <div
-          role="tablist"
-          aria-label="会话分类"
-          className="flex-1 min-w-0 flex items-center p-0.5 rounded-full border"
-          style={{
-            backgroundColor: 'var(--card-bg)',
-            borderColor: 'var(--border)',
-          }}
-        >
-          {FILTER_TABS.map((tab) => {
-            const selected = filter === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                onClick={() => setFilter(tab.id)}
-                className="flex-1 min-w-0 py-1.5 px-1 rounded-full text-[11px] font-bold cursor-pointer truncate"
-                style={{
-                  backgroundColor: selected ? 'var(--ink-btn)' : 'transparent',
-                  color: selected ? 'var(--ink-btn-text)' : 'var(--text-2)',
-                }}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
+        {isCodeMode ? (
+          <div
+            role="status"
+            aria-label="Code 主力电脑状态"
+            className="flex-1 min-w-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold"
+            style={{
+              backgroundColor: 'var(--card-bg)',
+              borderColor: 'var(--border)',
+              color: workerOnline ? 'var(--green)' : 'var(--muted)',
+            }}
+          >
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{
+                backgroundColor: workerOnline
+                  ? 'var(--green)'
+                  : 'var(--red)',
+              }}
+            />
+            <span className="truncate">
+              {workerOnline ? '主力电脑在线' : '主力电脑离线'}
+            </span>
+          </div>
+        ) : (
+          <div
+            role="tablist"
+            aria-label="会话分类"
+            className="flex-1 min-w-0 flex items-center p-0.5 rounded-full border"
+            style={{
+              backgroundColor: 'var(--card-bg)',
+              borderColor: 'var(--border)',
+            }}
+          >
+            {FILTER_TABS.map((tab) => {
+              const selected = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setFilter(tab.id)}
+                  className="flex-1 min-w-0 py-1.5 px-1 rounded-full text-[11px] font-bold cursor-pointer truncate"
+                  style={{
+                    backgroundColor: selected
+                      ? 'var(--ink-btn)'
+                      : 'transparent',
+                    color: selected ? 'var(--ink-btn-text)' : 'var(--text-2)',
+                  }}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <ConversationContextMenu

@@ -209,7 +209,9 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
         />
       );
 
-      expect(screen.getByText('Code 远程工作台')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: '切换工作模式' })
+      ).toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: '打开个人菜单' }));
       await user.click(screen.getByRole('menuitem', { name: '设置' }));
       expect(await screen.findByText('家庭成员与邀请码管理')).toBeInTheDocument();

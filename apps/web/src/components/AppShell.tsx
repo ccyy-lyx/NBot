@@ -26,6 +26,9 @@ export interface AppShellProps {
   onSelectBot?: (bot: BotDto) => void;
   onNewConversation?: () => void;
   onNewGroup?: () => void;
+  /** Code 模式侧栏：工作区 + 会话列表由 App 组合后传入 */
+  codeSidebar?: ReactNode;
+  onNewCodeSession?: () => void;
   workerOnline?: boolean;
   /** 侧栏会话右键菜单与已归档入口（由 App 统一持有状态） */
   archivedCount?: number;
@@ -51,6 +54,8 @@ export function AppShell({
   onSelectBot,
   onNewConversation,
   onNewGroup,
+  codeSidebar,
+  onNewCodeSession,
   workerOnline = false,
   archivedCount = 0,
   onCopyConversationId,
@@ -172,6 +177,8 @@ export function AppShell({
           onSelectBot={onSelectBot ? handleSelectBot : undefined}
           onNewConversation={onNewConversation}
           onNewGroup={onNewGroup}
+          codeSidebar={codeSidebar}
+          onNewCodeSession={onNewCodeSession}
           onLogout={() => logout(null)}
           workerOnline={workerOnline}
           archivedCount={archivedCount}

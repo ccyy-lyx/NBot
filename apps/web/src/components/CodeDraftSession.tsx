@@ -1,0 +1,607 @@
+/**
+ * Code 新会话草稿页（apps/web，仅主人挂载）
+ * 职责：
+ * 1) 草稿不落库：工作区 / Agent / 模型 / 思考强度 / 权限 / 工作流都在前端选好；
+ * 2) 首条消息发送时才创建会话，创建后工作区立即锁定；
+ * 3) 主力电脑离线、无工作区、无可用助手时明确禁用并说明原因。
+ */
+import {
+  ArrowUp,
+  Folder,
+  FolderPlus,
+  Lock,
+  Shield,
+  Terminal,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BUILTIN_WORKFLOW_SKILLS,
+  CODE_AGENT_DISPLAY_NAMES,
+  CODE_AGENT_IDS,
+  type CodeAgentId,
+  type CodeAgentStatusDto,
+  type CodePermissionMode,
+  type CodeWorkspaceStatusDto,
+  type WorkflowSkillId,
+  type WorkflowSkillMeta,
+} from '@nbot/shared';
+import { WorkflowSkillDropdown } from './WorkflowSkillDropdown';
+
+export interface CodeDraftCreateParams {
+  projectId: string;
+  agentId: CodeAgentId;
+  modelId?: string;
+  reasoningEffort?: string;
+  permissionMode: CodePermissionMode;
+  workflowSkill: WorkflowSkillId;
+  title: string;
+  content: string;
+  clientMsgId: string;
+}
+
+export interface CodeDraftSessionProps {
+  status: CodeWorkspaceStatusDto | null;
+  workflowSkills?: readonly WorkflowSkillMeta[];
+  initialProjectId?: string | null;
+  initialAgentId?: CodeAgentId | null;
+  onAddWorkspace: () => void;
+  onCreateAndSend: (params: CodeDraftCreateParams) => Promise<void>;
+}
+
+function makeClientMsgId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `code-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const PERMISSION_OPTIONS: Array<{
+  value: CodePermissionMode;
+  label: string;
+  short: string;
+}> = [
+  {
+    value: 'full',
+    label: '完全访问（推荐）',
+    short: '工作区内免审批；工作区外逐次询问',
+  },
+  {
+    value: 'approval',
+    label: '需审批',
+    short: '每次写文件 / 执行命令前都询问',
+  },
+  {
+    value: 'readonly',
+    label: '只读分析',
+    short: '只读，不写文件、不执行命令',
+  },
+];
+
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+};
+
+function effortLabel(value: string): string {
+  return EFFORT_LABELS[value.toLowerCase()] ?? value;
+}
+
+const fieldStyle = {
+  backgroundColor: 'var(--canvas-bg)',
+  borderColor: 'var(--border)',
+  color: 'var(--text)',
+} as const;
+
+export function CodeDraftSession({
+  status,
+  workflowSkills = BUILTIN_WORKFLOW_SKILLS,
+  initialProjectId,
+  initialAgentId,
+  onAddWorkspace,
+  onCreateAndSend,
+}: CodeDraftSessionProps) {
+  const projects = useMemo(() => status?.projects ?? [], [status]);
+  const [projectId, setProjectId] = useState(initialProjectId ?? '');
+  const [agentId, setAgentId] = useState<CodeAgentId>(
+    initialAgentId ?? 'codex'
+  );
+  const [modelId, setModelId] = useState('');
+  const [reasoningEffort, setReasoningEffort] = useState('');
+  const [permissionMode, setPermissionMode] =
+    useState<CodePermissionMode>('full');
+  const [workflowSkill, setWorkflowSkill] =
+    useState<WorkflowSkillId>('auto');
+  const [content, setContent] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const initialProjectAppliedRef = useRef<string | null>(null);
+
+  const agentStatuses = useMemo(
+    () =>
+      CODE_AGENT_IDS.map((id) => status?.agents?.[id]).filter(
+        (item): item is CodeAgentStatusDto => Boolean(item)
+      ),
+    [status]
+  );
+  const readyAgents = useMemo(
+    () => agentStatuses.filter((item) => item.ready),
+    [agentStatuses]
+  );
+  const readyAgentIds = useMemo(
+    () => readyAgents.map((item) => item.id),
+    [readyAgents]
+  );
+  const currentAgent =
+    agentStatuses.find((item) => item.id === agentId) ?? null;
+  const models = currentAgent?.models ?? [];
+  const efforts = currentAgent?.reasoningEfforts ?? [];
+  const currentProject =
+    projects.find((item) => item.id === projectId) ?? null;
+  const online = Boolean(status?.online);
+  const canSend =
+    Boolean(currentProject) &&
+    Boolean(currentAgent?.ready) &&
+    online &&
+    content.trim().length > 0 &&
+    !submitting;
+
+  // 工作区选择：首次进入可带入行尾「+」指定的目录；之后保留用户手动切换
+  useEffect(() => {
+    const list = projects;
+    if (
+      initialProjectId &&
+      initialProjectAppliedRef.current !== initialProjectId &&
+      list.some((item) => item.id === initialProjectId)
+    ) {
+      initialProjectAppliedRef.current = initialProjectId;
+      setProjectId(initialProjectId);
+      return;
+    }
+    setProjectId((current) =>
+      current && list.some((item) => item.id === current)
+        ? current
+        : list[0]?.id ?? ''
+    );
+  }, [projects, initialProjectId]);
+
+  // 助手默认选第一个就绪项；当前项失效时自动回退，不伪造就绪状态
+  useEffect(() => {
+    setAgentId((current) =>
+      readyAgentIds.includes(current) ? current : readyAgentIds[0] ?? current
+    );
+  }, [readyAgentIds]);
+
+  useEffect(() => {
+    setModelId('');
+    setReasoningEffort('');
+  }, [agentId]);
+
+  const handleSend = async () => {
+    const trimmed = content.trim();
+    if (!trimmed || !canSend || !currentProject) return;
+    setSubmitting(true);
+    setError(null);
+    const firstLine = trimmed.split(/\r?\n/)[0].trim();
+    const title =
+      firstLine.length > 48 ? `${firstLine.slice(0, 48)}…` : firstLine;
+    try {
+      await onCreateAndSend({
+        projectId: currentProject.id,
+        agentId,
+        modelId: modelId || undefined,
+        reasoningEffort: reasoningEffort || undefined,
+        permissionMode,
+        workflowSkill,
+        title: title || `${currentProject.name} · ${CODE_AGENT_DISPLAY_NAMES[agentId]}`,
+        content: trimmed,
+        clientMsgId: makeClientMsgId(),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建 Code 会话失败，请重试');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0">
+      <header
+        className="px-4 py-3 border-b flex items-center justify-between gap-2 flex-wrap"
+        style={{ borderColor: 'var(--border-soft)' }}
+      >
+        <div className="min-w-0">
+          <div className="text-xs font-semibold flex items-center gap-1.5 min-w-0">
+            <span style={{ color: 'var(--muted)' }}>Code</span>
+            <span style={{ color: 'var(--muted)' }}>/</span>
+            <span className="truncate">{currentProject?.name ?? '工作区'}</span>
+            <span style={{ color: 'var(--muted)' }}>/</span>
+            <b className="truncate">新会话</b>
+          </div>
+          <div className="text-[11px] mt-0.5" style={{ color: 'var(--muted)' }}>
+            首条消息发出后工作区将锁定
+          </div>
+        </div>
+        <span
+          role="status"
+          aria-label="主力电脑状态"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold"
+          style={{
+            backgroundColor: 'var(--card-bg)',
+            borderColor: 'var(--border)',
+            color: online ? 'var(--green)' : 'var(--red)',
+          }}
+        >
+          <span
+            className="w-1.5 h-1.5 rounded-full"
+            style={{
+              backgroundColor: online ? 'var(--green)' : 'var(--red)',
+            }}
+          />
+          {status ? (online ? '主力电脑在线' : '主力电脑离线') : '正在读取主机状态'}
+        </span>
+      </header>
+
+      <div className="flex-1 overflow-y-auto px-4 py-6">
+        <div className="w-full max-w-3xl mx-auto flex flex-col gap-5">
+          <div className="text-center flex flex-col items-center gap-2 py-2">
+            <div
+              className="w-11 h-11 rounded-2xl flex items-center justify-center"
+              style={{
+                backgroundColor: 'var(--subtle-bg)',
+                color: 'var(--text-2)',
+              }}
+            >
+              <Terminal size={20} />
+            </div>
+            <h1 className="text-lg font-bold">今天想改哪个项目？</h1>
+            <p
+              className="text-xs leading-relaxed max-w-md"
+              style={{ color: 'var(--muted)' }}
+            >
+              选好工作区和代码助手，写下第一条任务。发出后工作区会锁定，保证助手只在你批准的目录里干活。
+            </p>
+          </div>
+
+          {projects.length === 0 ? (
+            <div
+              className="rounded-3xl border px-5 py-6 flex flex-col items-center gap-3 text-center"
+              style={{
+                backgroundColor: 'var(--card-bg)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <Folder size={26} style={{ color: 'var(--muted)' }} />
+              <div>
+                <h2 className="text-sm font-bold">还没有工作区</h2>
+                <p
+                  className="text-xs leading-relaxed mt-1 max-w-sm"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  添加一个本地项目目录后，就能在这里选择 7
+                  大外部代码助手开始干活。授权目录之外的操作仍会逐次询问你。
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onAddWorkspace}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--ink-btn)',
+                  color: 'var(--ink-btn-text)',
+                }}
+              >
+                <FolderPlus size={14} />
+                <span>添加第一个工作区</span>
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {projects.map((project) => {
+                  const selected = project.id === projectId;
+                  return (
+                    <button
+                      key={project.id}
+                      type="button"
+                      aria-pressed={selected}
+                      aria-label={`选择工作区 ${project.name}`}
+                      onClick={() => setProjectId(project.id)}
+                      title={project.absPath}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: selected
+                          ? 'var(--ink-btn)'
+                          : 'var(--card-bg)',
+                        borderColor: selected
+                          ? 'var(--ink-btn)'
+                          : 'var(--border)',
+                        color: selected
+                          ? 'var(--ink-btn-text)'
+                          : 'var(--text)',
+                      }}
+                    >
+                      <Folder size={11} />
+                      <span className="max-w-[170px] truncate">
+                        {project.name}
+                      </span>
+                      {project.activeSessionCount > 0 && (
+                        <span
+                          className="text-[9.5px]"
+                          style={{
+                            color: selected
+                              ? 'rgba(255,255,255,0.7)'
+                              : 'var(--muted)',
+                          }}
+                        >
+                          {project.activeSessionCount} 活跃
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={onAddWorkspace}
+                  aria-label="添加工作区"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-dashed text-[11px] font-semibold cursor-pointer"
+                  style={{
+                    borderColor: 'var(--border)',
+                    color: 'var(--muted)',
+                  }}
+                >
+                  <FolderPlus size={11} />
+                  <span>添加</span>
+                </button>
+              </div>
+
+              {!online && status && (
+                <div
+                  role="status"
+                  className="rounded-2xl border px-3 py-2 text-[11px] text-center"
+                  style={{
+                    backgroundColor: 'var(--warn-bg)',
+                    color: 'var(--warn-text)',
+                    borderColor: 'var(--warn-border)',
+                  }}
+                >
+                  主力电脑离线，请先开机连接；当前可以查看工作区与历史，但暂时不能发送任务。
+                </div>
+              )}
+
+              {online && readyAgents.length === 0 && agentStatuses.length > 0 && (
+                <div
+                  role="status"
+                  className="rounded-2xl border px-3 py-2 text-[11px] text-center"
+                  style={{
+                    backgroundColor: 'var(--warn-bg)',
+                    color: 'var(--warn-text)',
+                    borderColor: 'var(--warn-border)',
+                  }}
+                >
+                  主力电脑在线，但 7 大外部代码助手都未就绪。请先在主力电脑检查安装与登录状态。
+                </div>
+              )}
+
+              <div
+                className="rounded-3xl border p-3 flex flex-col gap-2"
+                style={{
+                  backgroundColor: 'var(--card-bg)',
+                  borderColor: 'var(--border)',
+                  boxShadow: 'var(--shadow-pill)',
+                }}
+              >
+                <textarea
+                  aria-label="新会话任务输入框"
+                  value={content}
+                  disabled={!online || submitting}
+                  onChange={(event) => {
+                    setContent(event.target.value);
+                    setError(null);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                      event.preventDefault();
+                      void handleSend();
+                    }
+                  }}
+                  rows={3}
+                  placeholder="描述你要完成的开发任务，例如：修复登录接口在 token 过期时返回 500 的问题，并补一条回归测试…"
+                  className="w-full resize-none bg-transparent outline-none text-sm leading-relaxed"
+                  style={{ color: 'var(--text)' }}
+                />
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold max-w-[180px]"
+                    style={{
+                      backgroundColor: 'var(--subtle-bg)',
+                      borderColor: 'var(--border)',
+                    }}
+                    title={currentProject?.absPath}
+                  >
+                    <Folder size={11} className="shrink-0" />
+                    <span className="truncate">
+                      {currentProject?.name ?? '选择工作区'}
+                    </span>
+                  </span>
+
+                  <WorkflowSkillDropdown
+                    value={workflowSkill}
+                    options={workflowSkills}
+                    disabled={!online || submitting}
+                    onChange={setWorkflowSkill}
+                  />
+
+                  <div className="flex-1" />
+
+                  <label className="inline-flex items-center gap-1">
+                    <span className="sr-only">选择权限模式</span>
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10.5px] font-semibold"
+                      style={{
+                        backgroundColor: 'var(--subtle-bg)',
+                        borderColor: 'var(--border)',
+                      }}
+                    >
+                      <Shield size={10} />
+                      <select
+                        aria-label="选择权限模式"
+                        value={permissionMode}
+                        disabled={!online || submitting}
+                        onChange={(event) =>
+                          setPermissionMode(
+                            event.target.value as CodePermissionMode
+                          )
+                        }
+                        className="bg-transparent outline-none text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed"
+                        style={{ color: 'var(--text)' }}
+                      >
+                        {PERMISSION_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    </span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-1">
+                    <span className="sr-only">选择代码助手</span>
+                    <select
+                      aria-label="选择代码助手"
+                      value={agentId}
+                      disabled={!online || submitting}
+                      onChange={(event) =>
+                        setAgentId(event.target.value as CodeAgentId)
+                      }
+                      className="px-2 py-1 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed"
+                      style={fieldStyle}
+                    >
+                      {agentStatuses.map((agent) => (
+                        <option
+                          key={agent.id}
+                          value={agent.id}
+                          disabled={!agent.ready}
+                        >
+                          {CODE_AGENT_DISPLAY_NAMES[agent.id] ?? agent.name}
+                          {agent.ready ? '' : '（不可用）'}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <select
+                    aria-label="选择模型"
+                    value={modelId}
+                    disabled={!online || submitting || models.length === 0}
+                    onChange={(event) => setModelId(event.target.value)}
+                    title={
+                      models.length === 0
+                        ? currentAgent?.modelListNote ??
+                          '该助手暂未提供模型列表，将使用默认模型'
+                        : undefined
+                    }
+                    className="px-2 py-1 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed max-w-[160px]"
+                    style={fieldStyle}
+                  >
+                    <option value="">
+                      {models.length === 0 ? '默认模型' : '选择模型'}
+                    </option>
+                    {models.map((model) => (
+                      <option key={model.id} value={model.id}>
+                        {model.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="选择思考强度"
+                    value={reasoningEffort}
+                    disabled={!online || submitting || efforts.length === 0}
+                    onChange={(event) => setReasoningEffort(event.target.value)}
+                    title={
+                      efforts.length === 0
+                        ? '该助手暂未提供思考强度选项，将使用默认值'
+                        : undefined
+                    }
+                    className="px-2 py-1 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed"
+                    style={fieldStyle}
+                  >
+                    <option value="">
+                      {efforts.length === 0 ? '默认强度' : '思考强度'}
+                    </option>
+                    {efforts.map((effort) => (
+                      <option key={effort} value={effort}>
+                        {effortLabel(effort)}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    aria-label="发送第一条任务"
+                    disabled={!canSend}
+                    onClick={() => void handleSend()}
+                    className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+                    style={{
+                      backgroundColor: 'var(--ink-btn)',
+                      color: 'var(--ink-btn-text)',
+                    }}
+                  >
+                    <ArrowUp size={15} strokeWidth={2.5} />
+                  </button>
+                </div>
+
+                <div
+                  className="text-[10.5px] flex items-center gap-1"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  <Shield size={10} />
+                  <span>
+                    {PERMISSION_OPTIONS.find(
+                      (option) => option.value === permissionMode
+                    )?.short ?? ''}
+                  </span>
+                  {currentAgent && !currentAgent.ready && (
+                    <span style={{ color: 'var(--red)' }}>
+                      · {currentAgent.reason ?? '该助手不可用'}
+                    </span>
+                  )}
+                </div>
+
+              </div>
+
+              <div
+                className="flex items-center justify-center gap-1 text-[10.5px]"
+                style={{ color: 'var(--muted)' }}
+              >
+                <Lock size={10} />
+                <span>
+                  发出第一条消息后，工作区不可再切换；如需换目录请新建会话
+                </span>
+              </div>
+            </>
+          )}
+
+          {error && (
+            <div
+              role="alert"
+              className="rounded-2xl border px-3 py-2 text-xs text-center"
+              style={{
+                backgroundColor: 'var(--red-soft)',
+                color: 'var(--red)',
+                borderColor: 'var(--red-border)',
+              }}
+            >
+              {error}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
