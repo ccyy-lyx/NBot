@@ -43,7 +43,7 @@
 | S2 | 服务端 | 工作区/会话设置/规则/审批 API | `apps/server` | S1 | 新会话可带 Agent/模型/思考/权限；规则可按工作区列出/撤销；审批可本次/总是/不允许 | 自测通过 | 2026-12-09 · `codePermissions.test.ts` 1/1（释放 dev 内存后 PGlite 通过）；`codeCore`/`codeApprovals` 2/2；`typecheck`/`lint` 通过；覆盖会话设置、规则列表/撤销、审计 |
 | S3 | 本地 Worker | 权限引擎：区内免审批、区外三选一、规则命中 | `packages/worker` | S1/S2 | 完全访问下区内写文件/跑命令直接执行；区外挂起；总是允许后同一工作区不再问 | 自测通过 | 2026-12-09 · 新增 `permissionPolicy.test.ts` 3/3；`approvalGate.test.ts` 2/2、`workerCore.test.ts` 4/4；`typecheck`/`lint` 通过；覆盖区内自动落盘、区外挂起批准、规则命中免问、只读拒绝、命令路径启发式 |
 | S4a | 本地 Worker + 服务端 | Agent 切换 + 摘要交接 | `packages/worker` + `apps/server` | S2/S3 | 会话中途切 Agent，消息保留，系统提示摘要已交接；运行中/待审批禁止切换 | 自测通过 | 2026-12-09 · `codeAgentSwitch.test.ts` 1/1；摘要含原任务/已批准改动；切换写 handoff、系统消息与 `agent_switched` 审计；`typecheck`/`lint` 通过 |
-| S4b | 本地 Worker + 服务端 | 模型能力 + 思考强度探测 | `packages/worker` + `apps/server` | S4a | 模型列表/思考强度来自对应 Agent；取不到显示默认/不可用原因 | 待开工（与原生适配器能力接口对齐） | — |
+| S4b | 本地 Worker + 服务端 | 模型能力 + 思考强度探测 | `packages/worker` + `apps/server` | S4a | 模型列表/思考强度来自对应 Agent；取不到显示默认/不可用原因 | 待开工（已登记为原生适配器计划 §7 / S15，S14 完成后补充） | 见 `.docs/NBot/03-NBot-Code原生适配器-实现切片计划.md` §7 与 S15 |
 | S5 | Web 桌面端 | 模式切换 + 工作区侧栏 + 新会话页 | `apps/web` | S2 | 顶部下拉切聊天/编程；左侧工作区+会话；工作区 + 新建会话；工作区首条消息后锁定 | 待开工 | — |
 | S6 | Web 桌面端 | Agent/模型/思考/权限 + 规则 + 区外审批卡 | `apps/web` | S3/S4/S5 | 模型弹层可选 Agent/模型/强度/权限；规则按工作区筛选/撤销；区外卡三按钮 | 待开工 | — |
 | S7 | Web 手机端 | 抽屉 + 底部弹层 + 全宽审批 + 两行输入条 | `apps/web` | S6 | 手机上汉堡开抽屉、模型/工作流底部弹层、审批卡全宽、输入条两行 | 待开工 | — |
