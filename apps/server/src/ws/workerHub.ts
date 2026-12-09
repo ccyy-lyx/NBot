@@ -86,6 +86,25 @@ function safeTokenEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ba, bb);
 }
 
+/** 心跳不带 capabilities 时保留上次探测结果，避免刚拿到的模型目录被下一次心跳覆盖 */
+function mergeCachedCapabilities(
+  incoming: Record<CodeAgentId, CodeAgentStatusDto>,
+  previous: Record<CodeAgentId, CodeAgentStatusDto> | null
+): Record<CodeAgentId, CodeAgentStatusDto> {
+  if (!previous) return incoming;
+  for (const id of CODE_AGENT_IDS) {
+    const prev = previous[id];
+    const next = incoming[id];
+    if (!prev?.capabilities || next.capabilities) continue;
+    next.capabilities = prev.capabilities;
+    next.models = next.models ?? prev.models;
+    next.reasoningEfforts = next.reasoningEfforts ?? prev.reasoningEfforts;
+    next.modelListSource = next.modelListSource ?? prev.modelListSource;
+    next.modelListNote = next.modelListNote ?? prev.modelListNote;
+  }
+  return incoming;
+}
+
 /** 构造默认 7 助手离线占位快照，保证前端始终完整展示 7 个外部助手条目 */
 export function buildDefaultAgentsStatus(
   raw?: Record<string, Partial<CodeAgentStatusDto>>
@@ -173,6 +192,30 @@ export class WorkerHub {
 
   public findCapabilities(agentId: CodeAgentId): CodeAgentCapabilitiesDto | null {
     return this.lastAgentsStatus?.[agentId]?.capabilities ?? null;
+  }
+
+  /** 缓存一次成功探测的模型目录，供会话创建/切换校验立即使用 */
+  public cacheCapabilities(
+    agentId: CodeAgentId,
+    capabilities: CodeAgentCapabilitiesDto
+  ): void {
+    const status = this.lastAgentsStatus ?? buildDefaultAgentsStatus();
+    const current = status[agentId];
+    status[agentId] = {
+      ...current,
+      capabilities,
+      models:
+        capabilities.models.length > 0
+          ? capabilities.models
+          : current?.models,
+      reasoningEfforts:
+        capabilities.efforts.length > 0
+          ? capabilities.efforts
+          : current?.reasoningEfforts,
+      modelListSource: current?.modelListSource,
+      modelListNote: capabilities.catalog?.note ?? capabilities.reason,
+    };
+    this.lastAgentsStatus = status;
   }
 
   /** 供 Code 路由在落库后向主人三端广播（仅 owner） */
@@ -393,8 +436,13 @@ export class WorkerHub {
     const nodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
     const hostname = String(payload.hostname ?? 'dev-pc').slice(0, 128);
     const platform = String(payload.platform ?? 'unknown').slice(0, 32);
-    const agents = buildDefaultAgentsStatus(
-      payload.agents as Record<string, Partial<CodeAgentStatusDto>> | undefined
+    const agents = mergeCachedCapabilities(
+      buildDefaultAgentsStatus(
+        payload.agents as
+          | Record<string, Partial<CodeAgentStatusDto>>
+          | undefined
+      ),
+      this.lastAgentsStatus
     );
 
     this.nodeKey = nodeKey;
@@ -455,8 +503,13 @@ export class WorkerHub {
   ): Promise<void> {
     if (this.closed || this.socket !== socket) return;
     this.lastHeartbeatAt = Date.now();
-    const agents = buildDefaultAgentsStatus(
-      payload.agents as Record<string, Partial<CodeAgentStatusDto>> | undefined
+    const agents = mergeCachedCapabilities(
+      buildDefaultAgentsStatus(
+        payload.agents as
+          | Record<string, Partial<CodeAgentStatusDto>>
+          | undefined
+      ),
+      this.lastAgentsStatus
     );
     this.lastAgentsStatus = agents;
     if (this.nodeId) {
