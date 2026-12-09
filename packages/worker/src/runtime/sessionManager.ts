@@ -18,11 +18,32 @@ interface SessionEntry {
   nbotSessionId: string;
   runtime: AgentRuntime;
   session: AgentSession;
+  /** 打开/续接时的设置快照；用于判断下一条消息前是否需要应用新模型/档位 */
+  options: SessionOptions;
   lastActivityAt: number;
   activeTurn: boolean;
   pendingApprovals: Set<string>;
   pendingQuestions: Set<string>;
   idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/** 模型级档位排序后比较，避免数组顺序造成误判 */
+function normalizeModelOptions(
+  selections: SessionOptions['modelOptions']
+): string {
+  return JSON.stringify(
+    [...(selections ?? [])].sort((a, b) => a.id.localeCompare(b.id))
+  );
+}
+
+/** 只比较会影响原生会话行为的字段；权限与工作流由网关单独处理 */
+function sameSessionOptions(a: SessionOptions, b: SessionOptions): boolean {
+  return (
+    a.cwd === b.cwd &&
+    (a.model ?? null) === (b.model ?? null) &&
+    (a.reasoningEffort ?? null) === (b.reasoningEffort ?? null) &&
+    normalizeModelOptions(a.modelOptions) === normalizeModelOptions(b.modelOptions)
+  );
 }
 
 async function closeQuietly(session: AgentSession): Promise<void> {
@@ -66,7 +87,7 @@ export class SessionManager {
     this.assertNotClosed();
     await this.close(options.nbotSessionId);
     const session = await runtime.openSession(options);
-    this.register(runtime, session, options.nbotSessionId);
+    this.register(runtime, session, options.nbotSessionId, options);
     return session;
   }
 
@@ -85,26 +106,76 @@ export class SessionManager {
     }
     await this.close(options.nbotSessionId);
     const session = await runtime.resumeSession(ref, options);
-    this.register(runtime, session, options.nbotSessionId);
+    this.register(runtime, session, options.nbotSessionId, options);
     return session;
   }
 
-  /** 复用同一原生会话；不存在时按 resumeRef 续接或新建 */
+  /**
+   * 复用同一原生会话；不存在时按 resumeRef 续接或新建。
+   * 模型/档位有变化时先尝试原地切，失败再续接，最后才新建（rebuilt=true 供 UI 提示）。
+   */
   public async ensure(
     runtime: AgentRuntime,
     options: SessionOptions,
     resumeRef?: string | null
-  ): Promise<AgentSession> {
+  ): Promise<{ session: AgentSession; rebuilt: boolean }> {
     const existing = this.entries.get(options.nbotSessionId);
     if (existing && existing.session.runtimeKind === runtime.runtimeKind) {
+      if (!existing.activeTurn && !sameSessionOptions(existing.options, options)) {
+        const applied = await this.applyOptions(existing, options);
+        return { session: applied.session, rebuilt: applied.rebuilt };
+      }
       this.touch(existing);
-      return existing.session;
+      return { session: existing.session, rebuilt: false };
     }
     if (resumeRef && resumeRef.trim()) {
       // 续接失败时显式提示，由上层决定摘要交接，不静默新建
-      return this.resume(runtime, resumeRef, options);
+      return { session: await this.resume(runtime, resumeRef, options), rebuilt: false };
     }
-    return this.open(runtime, options);
+    return { session: await this.open(runtime, options), rebuilt: false };
+  }
+
+  /**
+   * 会话内应用新模型/档位：优先调用运行时 setOptions；
+   * 不支持或换工作目录时关闭并按原生引用续接，续接失败才新建。
+   */
+  private async applyOptions(
+    entry: SessionEntry,
+    options: SessionOptions
+  ): Promise<{ session: AgentSession; rebuilt: boolean }> {
+    const cwdChanged = entry.options.cwd !== options.cwd;
+    if (!cwdChanged && entry.session.setOptions) {
+      try {
+        await entry.session.setOptions({
+          model: options.model ?? null,
+          reasoningEffort: options.reasoningEffort ?? null,
+          modelOptions: options.modelOptions ?? [],
+        });
+        entry.options = options;
+        this.touch(entry);
+        return { session: entry.session, rebuilt: false };
+      } catch (error) {
+        // 只有明确“不支持原地切”才降级；其他错误保持可见，避免静默吞掉
+        if (!(error instanceof RuntimeError) || error.code !== 'OPTIONS_UNSUPPORTED') {
+          throw error;
+        }
+      }
+    }
+
+    const ref = entry.session.externalRef;
+    const runtime = entry.runtime;
+    const nbotSessionId = entry.nbotSessionId;
+    await this.close(nbotSessionId);
+    if (ref && ref.trim()) {
+      try {
+        const session = await this.resume(runtime, ref, options);
+        return { session, rebuilt: false };
+      } catch {
+        // 续接失败才新建；保留 NBot 消息由上层负责
+      }
+    }
+    const session = await this.open(runtime, options);
+    return { session, rebuilt: true };
   }
 
   /** 执行一轮；同一会话只允许一个活动轮次 */
@@ -266,12 +337,14 @@ export class SessionManager {
   private register(
     runtime: AgentRuntime,
     session: AgentSession,
-    nbotSessionId: string
+    nbotSessionId: string,
+    options: SessionOptions
   ): void {
     const entry: SessionEntry = {
       nbotSessionId,
       runtime,
       session,
+      options,
       lastActivityAt: this.now(),
       activeTurn: false,
       pendingApprovals: new Set(),

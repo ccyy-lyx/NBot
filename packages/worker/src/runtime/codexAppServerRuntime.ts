@@ -11,6 +11,8 @@ import type {
   CodeAgentCapabilitiesDto,
   CodeAgentModelDto,
   CodeApprovalDecision,
+  CodeModelOptionDescriptorDto,
+  CodeModelOptionSelection,
   CodePermissionMode,
 } from '@nbot/shared';
 import { detectBinary } from '../adapters/acpBase.js';
@@ -431,7 +433,213 @@ function buildNativeQuestionRequest(
   };
 }
 
-function parseModels(raw: unknown[]): CodeAgentModelDto[] {
+/** 思考强度展示名：xhigh/ultra 与 T3 文案对齐，未知值原样返回 */
+function formatEffortLabel(value: string): string {
+  const lower = value.toLowerCase();
+  if (lower === 'xhigh') return 'Extra High';
+  if (lower === 'ultra') return 'Ultra';
+  if (lower === 'none') return 'None';
+  if (lower === 'minimal') return 'Minimal';
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+/** token 数展示：272000 -> 272K，1000000 -> 1M；无法解析时原样返回 */
+function formatTokenCount(value: string | number): string {
+  const numeric = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) return String(value);
+  if (numeric >= 1_000_000) return `${Math.round(numeric / 1_000_000)}M`;
+  if (numeric >= 1000) return `${Math.round(numeric / 1000)}K`;
+  return String(numeric);
+}
+
+/** 从 provider 返回的数组里提取去重后的字符串标识 */
+function uniqueStrings(values: unknown[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    const id = asId(value);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
+}
+
+/** 兼容 provider 的 supportedReasoningEfforts / 旧 reasoningEfforts 两种形状 */
+function extractReasoningEfforts(row: Record<string, unknown>): string[] {
+  const candidates = [
+    row.supportedReasoningEfforts,
+    row.supported_reasoning_efforts,
+    row.reasoningEfforts,
+    row.reasoning_efforts,
+    row.efforts,
+  ];
+  const values: unknown[] = [];
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate)) continue;
+    for (const entry of candidate) {
+      const record = asRecord(entry);
+      values.push(
+        record?.reasoningEffort ??
+          record?.effort ??
+          record?.id ??
+          record?.value ??
+          entry
+      );
+    }
+  }
+  return uniqueStrings(values);
+}
+
+/** provider 的 serviceTiers / additionalSpeedTiers 统一成 {id,name,description} */
+function extractServiceTiers(
+  row: Record<string, unknown>
+): Array<{ id: string; name: string; description?: string }> {
+  const raw = Array.isArray(row.serviceTiers)
+    ? row.serviceTiers
+    : Array.isArray(row.service_tiers)
+      ? row.service_tiers
+      : Array.isArray(row.additionalSpeedTiers)
+        ? row.additionalSpeedTiers
+        : Array.isArray(row.additional_speed_tiers)
+          ? row.additional_speed_tiers
+          : [];
+  const seen = new Set<string>();
+  const tiers: Array<{ id: string; name: string; description?: string }> = [];
+  for (const entry of raw) {
+    const record = asRecord(entry);
+    const id = asId(record?.id ?? record?.value ?? entry);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    tiers.push({
+      id,
+      name:
+        asString(record?.name) ??
+        asString(record?.label) ??
+        (id === 'fast' ? '快速' : id === 'priority' ? '优先' : id),
+      ...(asString(record?.description)
+        ? { description: asString(record?.description) as string }
+        : {}),
+    });
+  }
+  return tiers;
+}
+
+/** 模型返回多档上下文时提取出来；单档不生成控件（01 §3.11-4） */
+function extractContexts(row: Record<string, unknown>): string[] {
+  const keys = [
+    'contextWindow',
+    'context_window',
+    'contextWindows',
+    'context_windows',
+    'maxContextWindow',
+    'max_context_window',
+    'contextLength',
+    'context_length',
+  ];
+  const values: unknown[] = [];
+  for (const key of keys) {
+    const raw = row[key];
+    if (Array.isArray(raw)) values.push(...raw);
+    else if (typeof raw === 'string' || typeof raw === 'number') values.push(raw);
+  }
+  return uniqueStrings(values);
+}
+
+/** 把 Codex model/list 的一行转成模型级档位描述符；没有声明就不生成 */
+function buildCodexModelOptions(
+  row: Record<string, unknown>,
+  config: Record<string, unknown> | null
+): CodeModelOptionDescriptorDto[] {
+  const options: CodeModelOptionDescriptorDto[] = [];
+
+  const efforts = extractReasoningEfforts(row);
+  if (efforts.length > 0) {
+    const defaultEffort =
+      asString(row.defaultReasoningEffort) ??
+      asString(row.default_reasoning_effort) ??
+      asString(config?.model_reasoning_effort) ??
+      null;
+    const currentValue =
+      defaultEffort && efforts.includes(defaultEffort) ? defaultEffort : efforts[0];
+    options.push({
+      id: 'reasoningEffort',
+      label: 'Reasoning',
+      kind: 'select',
+      role: 'reasoning',
+      values: efforts.map((value) => ({
+        value,
+        label: formatEffortLabel(value),
+      })),
+      currentValue,
+      defaultValue: currentValue,
+      source: 'provider',
+      note: 'supportedReasoningEfforts',
+    });
+  }
+
+  const tiers = extractServiceTiers(row);
+  if (tiers.length > 0) {
+    const values: Array<{ value: string; label: string; description?: string }> = [
+      { value: 'standard', label: '标准' },
+    ];
+    for (const tier of tiers) {
+      if (tier.id === 'standard') continue;
+      values.push({
+        value: tier.id,
+        label: tier.name,
+        ...(tier.description ? { description: tier.description } : {}),
+      });
+    }
+    const defaultTier =
+      asString(row.defaultServiceTier) ??
+      asString(row.default_service_tier) ??
+      'standard';
+    const currentValue = values.some((value) => value.value === defaultTier)
+      ? defaultTier
+      : 'standard';
+    options.push({
+      id: 'speed',
+      label: 'Fast',
+      kind: 'select',
+      role: 'speed',
+      values,
+      currentValue,
+      defaultValue: currentValue,
+      source: 'provider',
+      note: 'serviceTiers',
+    });
+  }
+
+  const contexts = extractContexts(row);
+  if (contexts.length > 1) {
+    const currentValue =
+      asString(row.defaultContextWindow) ??
+      asString(row.default_context_window) ??
+      contexts[0];
+    options.push({
+      id: 'contextWindow',
+      label: 'Context',
+      kind: 'select',
+      role: 'context',
+      values: contexts.map((value) => ({
+        value,
+        label: formatTokenCount(value),
+      })),
+      currentValue,
+      defaultValue: currentValue,
+      source: 'provider',
+      note: 'provider context fields',
+    });
+  }
+
+  return options;
+}
+
+function parseModels(
+  raw: unknown[],
+  config: Record<string, unknown> | null
+): CodeAgentModelDto[] {
   const models: CodeAgentModelDto[] = [];
   const seen = new Set<string>();
   for (const entry of raw) {
@@ -451,6 +659,7 @@ function parseModels(raw: unknown[]): CodeAgentModelDto[] {
       asString(row.name);
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const options = buildCodexModelOptions(row, config);
     models.push({
       id,
       name:
@@ -460,6 +669,7 @@ function parseModels(raw: unknown[]): CodeAgentModelDto[] {
         asString(row.title) ??
         id,
       tag: asString(row.tag) ?? asString(row.provider) ?? undefined,
+      ...(options.length > 0 ? { options } : {}),
     });
   }
   return models;
@@ -473,11 +683,24 @@ function parseEfforts(
   const push = (raw: unknown) => {
     if (!Array.isArray(raw)) return;
     for (const value of raw) {
-      if (typeof value === 'string' && value.trim()) values.add(value);
+      if (typeof value === 'string' && value.trim()) {
+        values.add(value);
+        continue;
+      }
+      const record = asRecord(value);
+      const id = asId(
+        record?.reasoningEffort ??
+          record?.effort ??
+          record?.id ??
+          record?.value
+      );
+      if (id) values.add(id);
     }
   };
 
   if (config) {
+    push(config.supportedReasoningEfforts);
+    push(config.supported_reasoning_efforts);
     push(config.reasoningEfforts);
     push(config.reasoning_efforts);
     push(config.efforts);
@@ -486,6 +709,8 @@ function parseEfforts(
   for (const entry of rawModels) {
     const row = asRecord(entry);
     if (!row) continue;
+    push(row.supportedReasoningEfforts);
+    push(row.supported_reasoning_efforts);
     push(row.reasoningEfforts);
     push(row.reasoning_efforts);
     push(row.efforts);
@@ -619,7 +844,6 @@ export class CodexAppServerRuntime implements AgentRuntime {
           : Array.isArray(modelResult.items)
             ? modelResult.items
             : [];
-      const models = parseModels(rawModels);
 
       let config: Record<string, unknown> | null = null;
       try {
@@ -633,11 +857,35 @@ export class CodexAppServerRuntime implements AgentRuntime {
         // config 读取失败不影响模型列表
       }
 
-      return buildDefaultCapabilities({
+      const models = parseModels(rawModels, config);
+      // model/list 不可用时用 config 的当前模型作为单模型目录，避免整页空白
+      if (models.length === 0) {
+        const currentModel = asString(config?.model);
+        if (currentModel) {
+          models.push({
+            id: currentModel,
+            name: currentModel,
+            options: buildCodexModelOptions(
+              { id: currentModel, ...config },
+              config
+            ),
+          });
+        }
+      }
+      const capabilities = buildDefaultCapabilities({
         ...base,
         models,
         efforts: parseEfforts(rawModels, config),
       });
+      capabilities.catalog = {
+        source: rawModels.length > 0 ? 'codex-model-list' : 'default',
+        fetchedAt: capabilities.fetchedAt,
+        stale: false,
+        ...(rawModels.length === 0
+          ? { note: 'model/list 为空，使用 config/read 的当前模型' }
+          : {}),
+      };
+      return capabilities;
     } catch (error) {
       return buildDefaultCapabilities({
         ...base,
@@ -778,7 +1026,7 @@ class CodexAppServerSession implements AgentSession {
   constructor(
     private readonly runtime: CodexAppServerRuntime,
     private readonly rpc: JsonlRpcClient,
-    private readonly options: SessionOptions,
+    private options: SessionOptions,
     threadId: string | null
   ) {
     this.threadId = threadId;
@@ -827,6 +1075,24 @@ class CodexAppServerSession implements AgentSession {
       15_000
     );
     this.threadId = pickThreadId(result) ?? ref;
+  }
+
+  /** 会话内改模型/档位：Codex 的 turn/start 支持按轮传参，原地更新即可 */
+  public async setOptions(input: {
+    model?: string | null;
+    reasoningEffort?: string | null;
+    modelOptions?: CodeModelOptionSelection[];
+  }): Promise<void> {
+    this.options = {
+      ...this.options,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.reasoningEffort !== undefined
+        ? { reasoningEffort: input.reasoningEffort }
+        : {}),
+      ...(input.modelOptions !== undefined
+        ? { modelOptions: input.modelOptions }
+        : {}),
+    };
   }
 
   public async *send(input: TurnInput): AsyncIterable<AgentEvent> {
@@ -1018,6 +1284,32 @@ class CodexAppServerSession implements AgentSession {
     }
   }
 
+  /** 从模型级选择中取值；缺省回退到旧的 reasoningEffort 字段 */
+  private optionValue(id: string): string | boolean | null {
+    const match = (this.options.modelOptions ?? []).find(
+      (option) => option.id === id
+    );
+    return match ? match.value : null;
+  }
+
+  /** Codex 的思考强度：模型级选择优先，其次旧字段 */
+  private resolveReasoningEffort(): string | null {
+    const value = this.optionValue('reasoningEffort');
+    if (typeof value === 'string' && value.trim()) return value;
+    return this.options.reasoningEffort ?? null;
+  }
+
+  /** Codex 的服务档位：字符串直接透传，布尔 true/false 映射 fast/standard */
+  private resolveServiceTier(): string | null {
+    const value = this.optionValue('speed');
+    if (typeof value === 'string' && value.trim()) {
+      if (value === 'default' || value === 'standard') return null;
+      return value;
+    }
+    if (typeof value === 'boolean') return value ? 'fast' : null;
+    return null;
+  }
+
   private buildThreadParams(): Record<string, unknown> {
     const permission = mapCodexPermissionMode(
       this.options.permissionMode,
@@ -1030,12 +1322,17 @@ class CodexAppServerSession implements AgentSession {
     if (this.options.attachmentsDir) {
       extraDirectories.push(this.options.attachmentsDir);
     }
+    const effort = this.resolveReasoningEffort();
+    const serviceTier = this.resolveServiceTier();
+    const config: Record<string, unknown> = {};
+    if (effort) config.model_reasoning_effort = effort;
     return {
       cwd: this.options.cwd,
       approvalPolicy: permission.approvalPolicy,
       sandbox: permission.sandbox,
       model: this.options.model ?? undefined,
-      reasoningEffort: this.options.reasoningEffort ?? undefined,
+      ...(Object.keys(config).length > 0 ? { config } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
       mcpServers: this.options.mcpServers ?? [],
       additionalDirectories: extraDirectories.length > 0 ? extraDirectories : undefined,
     };
@@ -1061,12 +1358,15 @@ class CodexAppServerSession implements AgentSession {
       }
     }
 
+    const effort = this.resolveReasoningEffort();
+    const serviceTier = this.resolveServiceTier();
     return {
       threadId: this.threadId,
       input: items,
       cwd: this.options.cwd,
       model: this.options.model ?? undefined,
-      reasoningEffort: this.options.reasoningEffort ?? undefined,
+      ...(effort ? { effort } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
     };
   }
 

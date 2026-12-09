@@ -5,6 +5,7 @@ import {
   buildDefaultCapabilities,
   createEventId,
   normalizeAgentEvent,
+  RuntimeError,
   type AgentEvent,
   type AgentRuntime,
   type AgentSession,
@@ -184,6 +185,115 @@ describe('S1 运行时契约：三轮上下文、恢复、单轮并发、审批/
     for await (const ev of manager.runTurn('s1', { text: '四', workflowSkill: 'auto' })) {
       if (ev.kind === 'done') expect(ev.content).toContain('第 4 轮');
     }
+    await manager.closeAll('test');
+  });
+
+  it('ensure 在模型/档位变化时优先原地切，不支持才续接，续接失败才重建', async () => {
+    const opened: Array<{
+      ref: string;
+      model?: string | null;
+      closed: boolean;
+      setOptionsCalls: number;
+      unsupported: boolean;
+    }> = [];
+    let nextRef = 1;
+    let failResume = false;
+    const makeSession = (state: (typeof opened)[number]): AgentSession => ({
+      externalRef: state.ref,
+      runtimeKind: 'codex-app-server',
+      implementation: 'mock-options',
+      async *send(): AsyncIterable<AgentEvent> {
+        yield normalizeAgentEvent({ kind: 'done', content: state.model ?? '' });
+      },
+      async setOptions(input): Promise<void> {
+        state.setOptionsCalls += 1;
+        if (state.unsupported) {
+          throw new RuntimeError('OPTIONS_UNSUPPORTED', '该通道不支持原地切换');
+        }
+        state.model = input.model ?? state.model;
+      },
+      async respondApproval(): Promise<void> {
+        // 本测试不涉及审批
+      },
+      async cancel(): Promise<void> {
+        // 本测试不涉及取消
+      },
+      async close(): Promise<void> {
+        state.closed = true;
+      },
+    });
+    const runtime: AgentRuntime = {
+      id: 'codex',
+      runtimeKind: 'codex-app-server',
+      implementation: 'mock-options',
+      async detect() {
+        return { ready: true };
+      },
+      async openSession(options: SessionOptions) {
+        const state = {
+          ref: `ref-${nextRef++}`,
+          model: options.model,
+          closed: false,
+          setOptionsCalls: 0,
+          unsupported: false,
+        };
+        opened.push(state);
+        return makeSession(state);
+      },
+      async resumeSession(ref: string, options: SessionOptions) {
+        if (failResume) throw new Error('THREAD_NOT_FOUND');
+        const state = opened.find((entry) => entry.ref === ref);
+        if (!state) throw new Error('THREAD_NOT_FOUND');
+        state.closed = false;
+        state.model = options.model;
+        return makeSession(state);
+      },
+      async listCapabilities() {
+        return buildDefaultCapabilities({
+          agentId: 'codex',
+          runtimeKind: 'codex-app-server',
+          implementation: 'mock-options',
+          providerLabel: 'Codex',
+        });
+      },
+    };
+
+    const manager = new SessionManager();
+    const first = await manager.ensure(
+      runtime,
+      optionsFor('s3', { model: 'a' })
+    );
+    expect(first.rebuilt).toBe(false);
+    expect(first.session.externalRef).toBe('ref-1');
+
+    // 原地切：不换线程，只调用 setOptions
+    const applied = await manager.ensure(
+      runtime,
+      optionsFor('s3', { model: 'b' })
+    );
+    expect(applied.rebuilt).toBe(false);
+    expect(applied.session.externalRef).toBe('ref-1');
+    expect(opened[0].setOptionsCalls).toBe(1);
+    expect(opened[0].model).toBe('b');
+
+    // 不支持原地切：关闭并按引用续接，引用不变
+    opened[0].unsupported = true;
+    const resumed = await manager.ensure(
+      runtime,
+      optionsFor('s3', { model: 'c' })
+    );
+    expect(resumed.rebuilt).toBe(false);
+    expect(resumed.session.externalRef).toBe('ref-1');
+    expect(opened[0].model).toBe('c');
+
+    // 续接也失败：才新建，并用 rebuilt 标记提示 UI
+    failResume = true;
+    const rebuilt = await manager.ensure(
+      runtime,
+      optionsFor('s3', { model: 'd' })
+    );
+    expect(rebuilt.rebuilt).toBe(true);
+    expect(rebuilt.session.externalRef).toBe('ref-2');
     await manager.closeAll('test');
   });
 

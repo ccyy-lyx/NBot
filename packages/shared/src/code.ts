@@ -39,6 +39,73 @@ export interface CodeAgentModelDto {
   id: string;
   name: string;
   tag?: string;
+  /** 该模型真实声明的档位；没有声明时为空数组（不伪造默认档） */
+  options?: CodeModelOptionDescriptorDto[];
+  /** 以下字段由 Hub 按当前账号偏好注入，Worker/全局缓存不写入 */
+  hidden?: boolean;
+  favorite?: boolean;
+  order?: number;
+}
+
+/** 模型档位类型：下拉选择或布尔开关 */
+export type CodeModelOptionKind = 'select' | 'boolean';
+
+/** 模型档位角色：UI 与运行时按角色识别，不依赖 provider 的具体 id */
+export type CodeModelOptionRole =
+  | 'reasoning'
+  | 'context'
+  | 'speed'
+  | 'variant'
+  | 'other';
+
+/** 单个可选档位值 */
+export interface CodeModelOptionValueDto {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+/** 某个模型自带的档位描述符（例如 Reasoning / Context / Fast） */
+export interface CodeModelOptionDescriptorDto {
+  /** 归一化 id：reasoningEffort / contextWindow / speed / variant / raw:<providerId> */
+  id: string;
+  label: string;
+  kind: CodeModelOptionKind;
+  role: CodeModelOptionRole;
+  /** select 必填；至少一项 */
+  values?: CodeModelOptionValueDto[];
+  /** 当前值；缺省表示由助手决定 */
+  currentValue?: string | boolean | null;
+  /** 助手返回的默认值；优先于 UI 自行猜测 */
+  defaultValue?: string | boolean | null;
+  /** provider：真实返回；manifest：内置清单；default：兜底默认 */
+  source: 'provider' | 'manifest' | 'default';
+  /** 原始 provider id/说明，便于排查与真机核对 */
+  note?: string;
+}
+
+/** 会话中已显式选择的模型档位 */
+export interface CodeModelOptionSelection {
+  id: string;
+  value: string | boolean;
+}
+
+/** 模型目录来源与新鲜度（Hub 返回时按本次探测结果重算 stale） */
+export interface CodeAgentCatalogMetaDto {
+  source:
+    | 'codex-model-list'
+    | 'cursor-sdk'
+    | 'cursor-cli'
+    | 'acp-session'
+    | 'opencode-server'
+    | 'opencode-cli'
+    | 'claude-manifest'
+    | 'default';
+  fetchedAt: string;
+  stale: boolean;
+  note?: string;
+  /** Claude 清单版本；其他来源为空 */
+  manifestVersion?: string;
 }
 
 /** 单个外部代码助手在本机的探测状态 */
@@ -173,6 +240,15 @@ export type AuthorizedProjectCreateReq = z.infer<
   typeof AuthorizedProjectCreateReqSchema
 >;
 
+/** 模型级档位选择（建会话/改设置共用；值类型由运行时会按目录再校验） */
+export const CodeModelOptionSelectionSchema = z.object({
+  id: z.string().trim().min(1, '档位标识不能为空').max(64),
+  value: z.union([z.string().max(128), z.boolean()]),
+});
+export type CodeModelOptionSelectionInput = z.infer<
+  typeof CodeModelOptionSelectionSchema
+>;
+
 /** 创建 Code 会话入参 */
 export const CodeSessionCreateReqSchema = z.object({
   projectId: UuidSchema,
@@ -183,6 +259,8 @@ export const CodeSessionCreateReqSchema = z.object({
   permissionMode: CodePermissionModeSchema.optional(),
   modelId: z.string().trim().max(128).optional(),
   reasoningEffort: z.string().trim().max(16).optional(),
+  /** 模型级档位：Reasoning / Context / Fast 等 */
+  modelOptions: z.array(CodeModelOptionSelectionSchema).max(16).optional(),
   /** S3：新会话可选原生运行时；缺省按 Agent 通道选路 */
   runtimeKind: z
     .enum([
@@ -200,6 +278,8 @@ export type CodeSessionCreateReq = z.infer<typeof CodeSessionCreateReqSchema>;
 export const CodeSessionSettingsReqSchema = z.object({
   modelId: z.string().trim().max(128).optional(),
   reasoningEffort: z.string().trim().max(16).optional(),
+  /** 模型级档位：Reasoning / Context / Fast 等 */
+  modelOptions: z.array(CodeModelOptionSelectionSchema).max(16).optional(),
   permissionMode: CodePermissionModeSchema.optional(),
   workflowSkill: WorkflowSkillIdSchema.optional(),
 });
@@ -212,6 +292,8 @@ export const CodeSessionSwitchAgentReqSchema = z.object({
   agentId: CodeAgentIdSchema,
   modelId: z.string().trim().max(128).optional(),
   reasoningEffort: z.string().trim().max(16).optional(),
+  /** 模型级档位：切换 Agent 时一并带上新助手的档位 */
+  modelOptions: z.array(CodeModelOptionSelectionSchema).max(16).optional(),
 });
 export type CodeSessionSwitchAgentReq = z.infer<
   typeof CodeSessionSwitchAgentReqSchema
@@ -340,6 +422,8 @@ export interface CodeSessionDto {
   effectivePermissionMode?: CodePermissionMode | null;
   modelId?: string | null;
   reasoningEffort?: string | null;
+  /** 模型级档位选择；缺省 = 由助手默认值决定 */
+  modelOptions?: CodeModelOptionSelection[];
   /** S1：真实运行时通道与实现标识 */
   runtimeKind?: RuntimeKind;
   runtimeImpl?: string | null;
@@ -546,6 +630,8 @@ export interface CodeAgentCapabilitiesDto {
   fetchedAt: string;
   /** worker：来自真实 Worker 探测；default：占位默认 */
   source: 'worker' | 'default';
+  /** 模型目录来源与新鲜度；旧 Worker 不返回时为空 */
+  catalog?: CodeAgentCatalogMetaDto;
 }
 
 /** 持久化会话事件类型：旧 5 类保留，新增 6 类 */

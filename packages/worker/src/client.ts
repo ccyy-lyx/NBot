@@ -10,6 +10,7 @@ import type {
   ApprovalDecision,
   CodeAgentId,
   CodeAgentStatusDto,
+  CodeModelOptionSelection,
   CodePermissionMode,
   RuntimeKind,
   WorkflowSkillId,
@@ -68,6 +69,25 @@ export interface WorkerClientOptions {
   runtimes?: AgentRuntime[];
   /** S1：真正空闲回收阈值；默认 30 分钟 */
   idleTimeoutMs?: number;
+}
+
+/** 从 Hub 消息里读出模型级档位；非法项直接丢弃，避免把脏数据透传给运行时 */
+function readModelOptions(
+  value: unknown
+): CodeModelOptionSelection[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const result: CodeModelOptionSelection[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const id = typeof record.id === 'string' ? record.id.trim() : '';
+    const optionValue = record.value;
+    if (!id) continue;
+    if (typeof optionValue === 'string' || typeof optionValue === 'boolean') {
+      result.push({ id, value: optionValue });
+    }
+  }
+  return result;
 }
 
 interface HubIncomingMessage {
@@ -210,25 +230,16 @@ export class WorkerClient {
       try {
         const native = await runtime.detect();
         if (native.ready) {
-          const capabilities = await runtime
-            .listCapabilities()
-            .catch(() => null);
+          // S1：启动只探测可用性/版本，不在连接时对 7 个助手逐个建临时会话；
+          // 完整模型目录由打开选择器时的 code.capabilities 按需探测。
           base[agentId] = {
             ...base[agentId],
             ready: true,
             version: native.version ?? base[agentId].version,
             transport: 'acp',
-            capabilities: capabilities ?? undefined,
-            models:
-              capabilities && capabilities.models.length > 0
-                ? capabilities.models
-                : base[agentId].models,
-            reasoningEfforts:
-              capabilities && capabilities.efforts.length > 0
-                ? capabilities.efforts
-                : base[agentId].reasoningEfforts,
-            modelListSource: capabilities ? 'acp' : base[agentId].modelListSource,
-            modelListNote: capabilities?.reason,
+            modelListNote:
+              base[agentId].modelListNote ??
+              '打开模型选择器时按需读取目录',
           };
         } else if (!base[agentId].ready) {
           base[agentId] = {
@@ -422,14 +433,8 @@ export class WorkerClient {
         this.sessionPermissionModes.set(sessionId, mode);
       }
       this.refreshSessionPolicy(sessionId);
-      // 模型/思考强度变化在下一条消息生效：无在途任务时关闭运行时，下轮按原生 ID 续接新配置
-      if (
-        (typeof msg.payload.modelId === 'string' ||
-          typeof msg.payload.reasoningEffort === 'string') &&
-        !this.sessionManager.hasActiveWork(sessionId)
-      ) {
-        void this.sessionManager.close(sessionId);
-      }
+      // 模型/档位变化不在这里直接关闭会话：下一条消息由 ensure 比较选项，
+      // 优先原地切，必要时才续接或重建，避免设置一改就丢上下文。
       return;
     }
 
@@ -495,6 +500,7 @@ export class WorkerClient {
     const cwd = String(payload.cwd ?? '');
     const userPrompt = String(payload.prompt ?? '');
     const workflowSkill = (payload.workflowSkill as WorkflowSkillId) ?? 'auto';
+    const modelOptions = readModelOptions(payload.modelOptions);
     const projectId = String(payload.projectId ?? '');
     if (projectId) this.sessionProjects.set(sessionId, projectId);
     const permissionMode = payload.permissionMode;
@@ -588,6 +594,7 @@ export class WorkerClient {
             typeof payload.reasoningEffort === 'string'
               ? payload.reasoningEffort
               : undefined,
+          modelOptions,
           resumeRef:
             typeof payload.sessionRef === 'string'
               ? payload.sessionRef
@@ -696,6 +703,7 @@ export class WorkerClient {
       permissionMode: CodePermissionMode;
       model?: string;
       reasoningEffort?: string;
+      modelOptions?: CodeModelOptionSelection[];
       resumeRef?: string;
       attachments?: TurnInput['attachments'];
       signal: AbortSignal;
@@ -707,6 +715,7 @@ export class WorkerClient {
       permissionMode: params.permissionMode,
       model: params.model ?? null,
       reasoningEffort: params.reasoningEffort ?? null,
+      modelOptions: params.modelOptions,
       attachmentsDir: this.attachmentStore.rootDir,
       onExternalRef: (ref) => {
         // 原生会话 ID 拿到即尽早保存，Worker 重启后可续接
@@ -716,11 +725,24 @@ export class WorkerClient {
         });
       },
     };
-    const session = await this.sessionManager.ensure(
+    const { session, rebuilt } = await this.sessionManager.ensure(
       runtime,
       options,
       params.resumeRef
     );
+
+    // 续接失败、只能新建原生会话时明确提示；不重放已执行工具
+    if (rebuilt) {
+      this.sendRaw({
+        type: 'code.stream',
+        payload: {
+          sessionId: params.sessionId,
+          eventId: `rebuilt-${params.sessionId}-${Date.now()}`,
+          kind: 'status',
+          content: '助手会话已重建，可能丢失部分上下文；NBot 聊天记录已保留',
+        },
+      });
+    }
 
     const runId = `run-${Date.now().toString(36)}-${Math.random()
       .toString(36)
@@ -988,7 +1010,9 @@ export class WorkerClient {
           });
           return;
         }
-        const capabilities = await runtime.listCapabilities();
+        const capabilities = await runtime.listCapabilities({
+          cwd: typeof params.cwd === 'string' ? params.cwd : undefined,
+        });
         this.sendRaw({
           type: 'rpc.response',
           reqId,
