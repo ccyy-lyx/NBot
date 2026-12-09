@@ -8,6 +8,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uuid,
@@ -88,6 +89,26 @@ export const conversationMembers = pgTable('conversation_members', {
   botId: uuid('bot_id').references(() => bots.id, { onDelete: 'cascade' }),
   joinedAt: timestamp('joined_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+/** 会话置顶：按「会话 + 用户」唯一，只影响该用户自己的列表 */
+export const conversationPins = pgTable(
+  'conversation_pins',
+  {
+    conversationId: uuid('conversation_id')
+      .notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    pinnedAt: timestamp('pinned_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.conversationId, table.userId] }),
+    index('idx_conversation_pins_user').on(table.userId, table.pinnedAt),
+  ]
+);
 
 export const chatMessages = pgTable('chat_messages', {
   id: uuid('id').defaultRandom().primaryKey(),

@@ -94,3 +94,20 @@ body,
     "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
+
+/* 会话行尾「更多」按钮：桌面悬停/聚焦出现，触屏常显，避免只有隐藏手势 */
+.nbot-conv-row .nbot-row-more {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.nbot-conv-row:hover .nbot-row-more,
+.nbot-conv-row:focus-within .nbot-row-more {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .nbot-row-more {
+    opacity: 1;
+  }
+}

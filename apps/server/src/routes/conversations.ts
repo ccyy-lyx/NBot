@@ -6,6 +6,8 @@
 import type { FastifyInstance } from 'fastify';
 import {
   ConversationCreateReqSchema,
+  ConversationPinReqSchema,
+  ConversationPurgeReqSchema,
   ConversationRenameReqSchema,
   createSuccess,
   DEFAULT_GROUP_MAX_ROUNDS,
@@ -51,6 +53,8 @@ export interface ConversationRow {
   title_source: 'auto' | 'manual';
   title_generated_at: Date | string | null;
   archived_at: Date | string | null;
+  /** 仅查询当前用户置顶的列表接口会带上；其他返回路径省略 */
+  pinned_at?: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -315,6 +319,15 @@ export function toConversationDto(
   row: ConversationRow,
   members: ConversationMemberSummary[]
 ): ConversationDto {
+  // pinned_at 只有列表接口查询；其他接口不返回该字段，前端据此保留已有置顶状态
+  const pinnedAt =
+    row.pinned_at === undefined
+      ? undefined
+      : row.pinned_at
+        ? row.pinned_at instanceof Date
+          ? row.pinned_at.toISOString()
+          : new Date(row.pinned_at).toISOString()
+        : null;
   return {
     id: row.id,
     kind: row.kind,
@@ -327,6 +340,12 @@ export function toConversationDto(
     providerId: row.provider_id,
     modelName: row.model_name,
     titleSource: row.title_source,
+    archivedAt: row.archived_at
+      ? row.archived_at instanceof Date
+        ? row.archived_at.toISOString()
+        : new Date(row.archived_at).toISOString()
+      : null,
+    ...(pinnedAt !== undefined ? { pinnedAt } : {}),
     createdAt:
       row.created_at instanceof Date
         ? row.created_at.toISOString()
@@ -501,14 +520,17 @@ export function buildProvisionalTitle(
 export async function assertConversationMember(
   dbContext: DbContext,
   conversationId: string,
-  userId: string
+  userId: string,
+  options?: { includeArchived?: boolean }
 ): Promise<ConversationRow> {
   const rows = await dbContext.query<ConversationRow & Record<string, unknown>>(
     `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at
      FROM conversations c
      JOIN conversation_members cm ON cm.conversation_id = c.id
-     WHERE c.id = $1 AND c.archived_at IS NULL AND cm.member_type = 'user' AND cm.user_id = $2`,
-    [conversationId, userId]
+     WHERE c.id = $1
+       AND ($3::boolean OR c.archived_at IS NULL)
+       AND cm.member_type = 'user' AND cm.user_id = $2`,
+    [conversationId, userId, Boolean(options?.includeArchived)]
   );
   const conv = rows[0];
   if (!conv) {
@@ -533,11 +555,13 @@ export function registerConversationRoutes(
     async (request) => {
       const user = request.authUser!;
       const rows = await dbContext.query<ConversationRow & Record<string, unknown>>(
-        `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at
+        `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at, p.pinned_at
          FROM conversations c
          JOIN conversation_members cm ON cm.conversation_id = c.id
+         LEFT JOIN conversation_pins p
+           ON p.conversation_id = c.id AND p.user_id = $1
          WHERE c.archived_at IS NULL AND cm.member_type = 'user' AND cm.user_id = $1
-         ORDER BY c.updated_at DESC`,
+         ORDER BY p.pinned_at DESC NULLS LAST, c.updated_at DESC`,
         [user.id]
       );
 
@@ -552,6 +576,46 @@ export function registerConversationRoutes(
         const dto = sanitizeConversationForViewer(
           row,
           allMembers,
+          user.role
+        );
+        if (dto) items.push(dto);
+      }
+      return createSuccess({ items });
+    }
+  );
+
+  // 已归档会话：单聊成员可看，群聊仅主人可看；用于侧栏「已归档」抽屉
+  app.get(
+    '/api/v1/conversations/archived',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const user = request.authUser!;
+      const rows = await dbContext.query<
+        ConversationRow & Record<string, unknown>
+      >(
+        `SELECT c.id, c.kind, c.title, c.created_by, c.group_mode, c.coordinator_bot_id, c.max_rounds, c.provider_id, c.model_name, c.title_source, c.title_generated_at, c.archived_at, c.created_at, c.updated_at, p.pinned_at
+         FROM conversations c
+         JOIN conversation_members cm
+           ON cm.conversation_id = c.id
+          AND cm.member_type = 'user'
+          AND cm.user_id = $1
+         LEFT JOIN conversation_pins p
+           ON p.conversation_id = c.id AND p.user_id = $1
+         WHERE c.archived_at IS NOT NULL
+           AND (c.kind = 'dm' OR $2 = 'owner')
+         ORDER BY c.archived_at DESC`,
+        [user.id, user.role]
+      );
+
+      const memberMap = await loadConversationMembersBatch(
+        dbContext,
+        rows.map((row) => row.id)
+      );
+      const items: ConversationDto[] = [];
+      for (const row of rows) {
+        const dto = sanitizeConversationForViewer(
+          row,
+          memberMap.get(row.id) ?? [],
           user.role
         );
         if (dto) items.push(dto);
@@ -801,6 +865,49 @@ export function registerConversationRoutes(
     }
   );
 
+  // 置顶 / 取消置顶：每人独立，只向当前用户广播，绝不影响其他家庭成员的列表
+  app.patch(
+    '/api/v1/conversations/:id/pin',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const user = request.authUser!;
+      const body = ConversationPinReqSchema.parse(request.body);
+      await assertConversationMember(dbContext, id, user.id);
+
+      let pinnedAt: string | null = null;
+      if (body.pinned) {
+        const rows = await dbContext.query<{ pinned_at: Date | string }>(
+          `INSERT INTO conversation_pins (conversation_id, user_id, pinned_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (conversation_id, user_id)
+           DO UPDATE SET pinned_at = NOW()
+           RETURNING pinned_at`,
+          [id, user.id]
+        );
+        const value = rows[0]?.pinned_at;
+        pinnedAt = value
+          ? value instanceof Date
+            ? value.toISOString()
+            : new Date(value).toISOString()
+          : new Date().toISOString();
+      } else {
+        await dbContext.query(
+          `DELETE FROM conversation_pins
+           WHERE conversation_id = $1 AND user_id = $2`,
+          [id, user.id]
+        );
+      }
+
+      clientHub.sendToUser(user.id, 'conversation.pin_changed', {
+        conversationId: id,
+        pinnedAt,
+      });
+      return createSuccess({ conversationId: id, pinnedAt });
+    }
+  );
+
   // 软归档会话：单聊成员可删，群聊仅主人可删；历史数据保留，可恢复
   app.delete(
     '/api/v1/conversations/:id',
@@ -828,6 +935,36 @@ export function registerConversationRoutes(
         { conversationId: id }
       );
       return createSuccess({ archivedId: id });
+    }
+  );
+
+  // 永久删除会话：单聊本人 / 群聊主人；必须显式 confirm，服务端二次校验后级联清理
+  app.post(
+    '/api/v1/conversations/:id/purge',
+    { preHandler: [guards.requireAuth] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      ConversationPurgeReqSchema.parse(request.body);
+      const user = request.authUser!;
+      const conv = await assertConversationMember(dbContext, id, user.id, {
+        includeArchived: true,
+      });
+      if (conv.kind === 'group' && user.role !== 'owner') {
+        throw forbiddenError('只有主人可以永久删除群聊');
+      }
+
+      const members = await loadConversationMembers(dbContext, id);
+      activeDmStreams.abort(id);
+      await hooks.stopGroupCollab?.(id);
+      await dbContext.query(`DELETE FROM conversations WHERE id = $1`, [id]);
+
+      clientHub.sendToUsers(
+        members.filter((m) => m.memberType === 'user').map((m) => m.id),
+        'conversation.deleted',
+        { conversationId: id }
+      );
+      return createSuccess({ deletedId: id });
     }
   );
 
@@ -923,13 +1060,31 @@ export function registerConversationRoutes(
           userMessage: '该助手已设为仅主人可见，无法恢复该会话',
         });
       }
+
+      // 恢复后把当前用户的置顶状态带回，避免刷新前置顶“看起来丢了”
+      const pinRows = await dbContext.query<{ pinned_at: Date | string }>(
+        `SELECT pinned_at FROM conversation_pins
+         WHERE conversation_id = $1 AND user_id = $2`,
+        [id, user.id]
+      );
+      const pinnedAt = pinRows[0]
+        ? pinRows[0].pinned_at instanceof Date
+          ? pinRows[0].pinned_at.toISOString()
+          : new Date(pinRows[0].pinned_at).toISOString()
+        : null;
+      const restoredDto = { ...dto, archivedAt: null, pinnedAt };
+
       broadcastConversationToMembers(
         clientHub,
         'conversation.created',
         updatedRows[0],
         members
       );
-      return createSuccess(dto);
+      clientHub.sendToUser(user.id, 'conversation.pin_changed', {
+        conversationId: id,
+        pinnedAt,
+      });
+      return createSuccess(restoredDto);
     }
   );
 

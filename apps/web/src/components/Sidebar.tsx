@@ -4,9 +4,12 @@
  * 底部胶囊切换「全部 / 单聊 / 群聊 / Bot」，左下角头像弹出「个人信息 / 设置 / 退出登录」小菜单。
  */
 import {
+  Archive,
   ChevronLeft,
   LogOut,
   Moon,
+  MoreHorizontal,
+  Pin,
   Plus,
   Settings,
   Sun,
@@ -14,11 +17,18 @@ import {
   UserRound,
   Users,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import type { BotDto, UserSummary } from '@nbot/shared';
 import logoUrl from '../assets/nbot-logo.png';
 import type { ThemeMode } from '../hooks/useTheme';
 import { BotAvatar } from './BotAvatar';
+import { ConversationContextMenu } from './ConversationContextMenu';
 import { GroupAvatar, type GroupAvatarItem } from './GroupAvatar';
 
 export interface SidebarItem {
@@ -30,6 +40,8 @@ export interface SidebarItem {
   groupBots?: GroupAvatarItem[];
   /** 会话类型；旧调用方未传时按是否带群助手头像回退判断 */
   kind?: 'dm' | 'group';
+  /** 当前用户自己的置顶时间；为空表示未置顶（每人独立） */
+  pinnedAt?: string | null;
   group: 'code_pending' | 'active' | 'chat';
 }
 
@@ -41,6 +53,8 @@ export interface SidebarProps {
   items: SidebarItem[];
   /** 可随时发起单聊的可见助手列表（支持 390px 手机端与桌面端随时点开任意助手） */
   availableBots?: BotDto[];
+  /** 侧栏底部「已归档」入口；未传时不渲染 */
+  archivedCount?: number;
   onToggleTheme: () => void;
   onSelectNav: (nav: 'chat' | 'code' | 'settings') => void;
   onSelectItem: (id: string) => void;
@@ -49,6 +63,13 @@ export interface SidebarProps {
   onNewGroup?: () => void;
   onLogout: () => void;
   workerOnline?: boolean;
+  /** 会话右键菜单动作；未传的动作会自动隐藏对应菜单项 */
+  onCopyConversationId?: (id: string) => void;
+  onRequestRename?: (id: string) => void;
+  onPinConversation?: (id: string, pinned: boolean) => void;
+  onArchiveConversation?: (id: string) => void;
+  onRequestDelete?: (id: string) => void;
+  onOpenArchived?: () => void;
 }
 
 type ConversationFilter = 'all' | 'dm' | 'group' | 'bot';
@@ -86,6 +107,7 @@ export function Sidebar({
   activeItemId,
   items,
   availableBots = [],
+  archivedCount = 0,
   onToggleTheme,
   onSelectNav,
   onSelectItem,
@@ -94,16 +116,114 @@ export function Sidebar({
   onNewGroup,
   onLogout,
   workerOnline = false,
+  onCopyConversationId,
+  onRequestRename,
+  onPinConversation,
+  onArchiveConversation,
+  onRequestDelete,
+  onOpenArchived,
 }: SidebarProps) {
   const isOwner = user.role === 'owner';
   const [filter, setFilter] = useState<ConversationFilter>(readStoredFilter);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuView, setMenuView] = useState<'menu' | 'profile'>('menu');
+  const [contextMenu, setContextMenu] = useState<{
+    item: SidebarItem;
+    x: number;
+    y: number;
+  } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const contextTriggerRef = useRef<HTMLElement | null>(null);
+  const pressTimerRef = useRef<number | null>(null);
+  const pressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const pressItemRef = useRef<SidebarItem | null>(null);
+  const suppressSelectUntilRef = useRef(0);
+
+  const cancelLongPress = useCallback(() => {
+    if (pressTimerRef.current !== null) {
+      window.clearTimeout(pressTimerRef.current);
+      pressTimerRef.current = null;
+    }
+    pressStartRef.current = null;
+    pressItemRef.current = null;
+  }, []);
+
+  useEffect(() => cancelLongPress, [cancelLongPress]);
+
+  // 右键 / 长按 / 行尾 ⋯ 共用同一个菜单；关闭时把焦点还给触发元素
+  const openContextMenu = useCallback(
+    (
+      item: SidebarItem,
+      x: number,
+      y: number,
+      trigger?: HTMLElement | null
+    ) => {
+      contextTriggerRef.current = trigger ?? null;
+      setContextMenu({ item, x, y });
+    },
+    []
+  );
+
+  const closeContextMenu = useCallback(() => {
+    const trigger = contextTriggerRef.current;
+    contextTriggerRef.current = null;
+    setContextMenu(null);
+    if (trigger) {
+      window.requestAnimationFrame(() => trigger.focus());
+    }
+  }, []);
+
+  const startLongPress = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    item: SidebarItem
+  ) => {
+    if (event.pointerType !== 'touch') return;
+    cancelLongPress();
+    const { clientX, clientY } = event;
+    pressStartRef.current = { x: clientX, y: clientY };
+    pressItemRef.current = item;
+    pressTimerRef.current = window.setTimeout(() => {
+      pressTimerRef.current = null;
+      // 长按已打开菜单，松手后的 click 不应再切换会话
+      suppressSelectUntilRef.current = Date.now() + 900;
+      openContextMenu(item, clientX, clientY);
+      navigator.vibrate?.(10);
+    }, 520);
+  };
+
+  const moveLongPress = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (pressTimerRef.current === null || !pressStartRef.current) return;
+    const deltaX = event.clientX - pressStartRef.current.x;
+    const deltaY = event.clientY - pressStartRef.current.y;
+    if (Math.hypot(deltaX, deltaY) > 8) {
+      cancelLongPress();
+    }
+  };
+
+  const handleSelectItem = (id: string) => {
+    if (Date.now() < suppressSelectUntilRef.current) return;
+    onSelectItem(id);
+  };
 
   const chatItems = items.filter((item) => item.group === 'chat');
-  const groupItems = chatItems.filter((item) => itemKind(item) === 'group');
-  const dmItems = chatItems.filter((item) => itemKind(item) === 'dm');
+  const pinnedChatItems = chatItems
+    .filter((item) => Boolean(item.pinnedAt))
+    .sort(
+      (a, b) =>
+        (Date.parse(b.pinnedAt ?? '') || 0) -
+        (Date.parse(a.pinnedAt ?? '') || 0)
+    );
+  const unpinnedChatItems = chatItems.filter((item) => !item.pinnedAt);
+  const groupItems = unpinnedChatItems.filter(
+    (item) => itemKind(item) === 'group'
+  );
+  const dmItems = unpinnedChatItems.filter((item) => itemKind(item) === 'dm');
+  const visiblePinnedItems =
+    filter === 'bot'
+      ? []
+      : pinnedChatItems.filter(
+          (item) => filter === 'all' || itemKind(item) === filter
+        );
   const pendingItems = isOwner
     ? items.filter((item) => item.group === 'code_pending')
     : [];
@@ -162,29 +282,89 @@ export function Sidebar({
   const initial = user.displayName.slice(0, 1);
 
   const renderChatRow = (item: SidebarItem) => (
-    <button
+    <div
       key={item.id}
-      type="button"
-      onClick={() => onSelectItem(item.id)}
-      className="w-full text-left px-2.5 py-2 rounded-xl cursor-pointer flex items-center gap-2"
-      style={{
-        backgroundColor:
-          activeItemId === item.id ? 'var(--active-row)' : 'transparent',
+      className="nbot-conv-row relative"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        openContextMenu(item, event.clientX, event.clientY);
       }}
+      onPointerDown={(event) => startLongPress(event, item)}
+      onPointerMove={moveLongPress}
+      onPointerUp={cancelLongPress}
+      onPointerCancel={cancelLongPress}
+      onPointerLeave={cancelLongPress}
     >
-      {item.groupBots && item.groupBots.length > 0 && (
-        <GroupAvatar bots={item.groupBots} size={20} />
-      )}
-      <div className="min-w-0 flex-1">
-        <div className="text-xs font-semibold truncate">{item.title}</div>
-        <div
-          className="text-[11px] truncate"
-          style={{ color: 'var(--muted)' }}
-        >
-          {item.subtitle}
+      <button
+        type="button"
+        onClick={() => handleSelectItem(item.id)}
+        onKeyDown={(event) => {
+          if (
+            event.key === 'ContextMenu' ||
+            (event.shiftKey && event.key === 'F10')
+          ) {
+            event.preventDefault();
+            const rect = event.currentTarget.getBoundingClientRect();
+            openContextMenu(
+              item,
+              rect.left + 24,
+              rect.top + 8,
+              event.currentTarget
+            );
+          }
+        }}
+        className="w-full text-left pl-2.5 pr-8 py-2 rounded-xl cursor-pointer flex items-center gap-2"
+        style={{
+          backgroundColor:
+            activeItemId === item.id ? 'var(--active-row)' : 'transparent',
+        }}
+      >
+        {item.groupBots && item.groupBots.length > 0 && (
+          <GroupAvatar bots={item.groupBots} size={20} />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-semibold flex items-center gap-1 min-w-0">
+            <span className="truncate">{item.title}</span>
+            {item.pinnedAt && (
+              <Pin
+                size={10}
+                className="shrink-0"
+                style={{ color: 'var(--text-2)', opacity: 0.65 }}
+                aria-label="已置顶"
+              />
+            )}
+          </div>
+          <div
+            className="text-[11px] truncate"
+            style={{ color: 'var(--muted)' }}
+          >
+            {item.subtitle}
+          </div>
         </div>
-      </div>
-    </button>
+      </button>
+
+      <button
+        type="button"
+        aria-label={`${item.title} 更多操作`}
+        aria-haspopup="menu"
+        aria-expanded={contextMenu?.item.id === item.id}
+        title="更多操作"
+        onClick={(event) => {
+          event.stopPropagation();
+          const rect = event.currentTarget.getBoundingClientRect();
+          openContextMenu(
+            item,
+            rect.right - 4,
+            rect.bottom + 4,
+            event.currentTarget
+          );
+        }}
+        className="nbot-row-more absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer"
+        style={{ color: 'var(--muted)' }}
+      >
+        <MoreHorizontal size={14} />
+      </button>
+    </div>
   );
 
   const renderBotRow = (bot: BotDto) => (
@@ -229,9 +409,9 @@ export function Sidebar({
     filter === 'all'
       ? chatItems.length === 0 && availableBots.length === 0
       : filter === 'group'
-        ? groupItems.length === 0
+        ? groupItems.length === 0 && visiblePinnedItems.length === 0
         : filter === 'dm'
-          ? dmItems.length === 0
+          ? dmItems.length === 0 && visiblePinnedItems.length === 0
           : availableBots.length === 0 || !onSelectBot;
 
   return (
@@ -431,6 +611,19 @@ export function Sidebar({
         )}
 
         <div className="flex flex-col gap-0.5">
+          {visiblePinnedItems.length > 0 && (
+            <div className="flex flex-col gap-0.5">
+              <div
+                className="text-[11px] font-semibold px-2 pt-1 pb-0.5 flex items-center gap-1"
+                style={{ color: 'var(--muted)' }}
+              >
+                <Pin size={10} />
+                <span>置顶</span>
+              </div>
+              {visiblePinnedItems.map(renderChatRow)}
+            </div>
+          )}
+
           {filter === 'all' ? (
             <>
               {groupItems.length > 0 && sectionLabel('群聊')}
@@ -463,6 +656,29 @@ export function Sidebar({
           )}
         </div>
       </div>
+
+      {onOpenArchived && (
+        <button
+          type="button"
+          onClick={onOpenArchived}
+          className="w-full shrink-0 flex items-center gap-2 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
+          style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+        >
+          <Archive size={13} />
+          <span>已归档</span>
+          {archivedCount > 0 && (
+            <span
+              className="ml-auto rounded-full px-1.5 py-0.5 text-[9.5px] font-bold"
+              style={{
+                backgroundColor: 'var(--subtle-bg)',
+                color: 'var(--text-2)',
+              }}
+            >
+              {archivedCount}
+            </span>
+          )}
+        </button>
+      )}
 
       {/* 底部：头像菜单 + 会话分类胶囊 */}
       <div
@@ -619,6 +835,51 @@ export function Sidebar({
           })}
         </div>
       </div>
+
+      <ConversationContextMenu
+        open={Boolean(contextMenu)}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        title={contextMenu?.item.title ?? ''}
+        kind={contextMenu ? itemKind(contextMenu.item) : 'dm'}
+        pinned={Boolean(contextMenu?.item.pinnedAt)}
+        onClose={closeContextMenu}
+        onCopy={
+          contextMenu && onCopyConversationId
+            ? () => onCopyConversationId(contextMenu.item.id)
+            : undefined
+        }
+        onRename={
+          contextMenu &&
+          onRequestRename &&
+          (itemKind(contextMenu.item) === 'dm' || isOwner)
+            ? () => onRequestRename(contextMenu.item.id)
+            : undefined
+        }
+        onTogglePin={
+          contextMenu && onPinConversation
+            ? () =>
+                onPinConversation(
+                  contextMenu.item.id,
+                  !contextMenu.item.pinnedAt
+                )
+            : undefined
+        }
+        onArchive={
+          contextMenu &&
+          onArchiveConversation &&
+          (itemKind(contextMenu.item) === 'dm' || isOwner)
+            ? () => onArchiveConversation(contextMenu.item.id)
+            : undefined
+        }
+        onDelete={
+          contextMenu &&
+          onRequestDelete &&
+          (itemKind(contextMenu.item) === 'dm' || isOwner)
+            ? () => onRequestDelete(contextMenu.item.id)
+            : undefined
+        }
+      />
     </aside>
   );
 }

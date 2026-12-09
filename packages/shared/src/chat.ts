@@ -211,6 +211,28 @@ export const ConversationRenameReqSchema = z.object({
 });
 export type ConversationRenameReq = z.infer<typeof ConversationRenameReqSchema>;
 
+/** 会话置顶入参：置顶是每个用户自己的列表偏好，不影响其他家庭成员 */
+export const ConversationPinReqSchema = z.object({
+  pinned: z.boolean(),
+});
+export type ConversationPinReq = z.infer<typeof ConversationPinReqSchema>;
+
+/** 会话置顶响应（pinned 为 false 时 pinnedAt 为 null） */
+export interface ConversationPinResp {
+  conversationId: string;
+  pinnedAt: string | null;
+}
+
+/** 永久删除会话入参：必须显式确认，服务端仍会二次校验权限 */
+export const ConversationPurgeReqSchema = z.object({
+  confirm: z.literal(true),
+});
+export type ConversationPurgeReq = z.infer<typeof ConversationPurgeReqSchema>;
+
+export interface ConversationPurgeResp {
+  deletedId: string;
+}
+
 /** 发送聊天消息入参（空内容由业务层返回 400 EMPTY_CONTENT） */
 export const SendMessageReqSchema = z.object({
   content: z.string(),
@@ -287,6 +309,10 @@ export interface ConversationDto {
   modelName?: string | null;
   /** 标题来源：auto 可被自动标题覆盖，manual 手动改名后锁定 */
   titleSource?: 'auto' | 'manual';
+  /** 当前用户自己的置顶时间；未查询置顶的接口会省略该字段 */
+  pinnedAt?: string | null;
+  /** 软归档时间；主列表为 null，已归档列表有值 */
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
