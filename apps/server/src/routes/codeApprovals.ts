@@ -40,6 +40,10 @@ interface ApprovalJoinedRow {
   project_name: string;
   agent_id: CodeAgentId;
   worker_req_id: string;
+  provider_req_id: string | null;
+  provider_option_id: string | null;
+  options_json: Array<{ kind: string; label: string; optionId: string }>;
+  feedback: string | null;
   action_type: CodeApprovalActionType;
   target_path: string | null;
   diff_text: string | null;
@@ -62,6 +66,25 @@ function computeMatchKey(
   commandText: string | null
 ): string {
   return buildApprovalMatchKey(actionType, targetPath, commandText);
+}
+
+/** 按 NBot 决议挑选 provider 原生选项；优先精确 kind，其次首个同向选项 */
+function pickProviderOptionId(
+  options: Array<{ kind: string; label: string; optionId: string }> | undefined,
+  decision: 'approve' | 'reject' | 'abort'
+): string | null {
+  if (!Array.isArray(options) || options.length === 0) return null;
+  const preferredKinds =
+    decision === 'approve'
+      ? ['allow_once', 'allow_always']
+      : decision === 'reject'
+        ? ['reject_once', 'reject_always']
+        : ['abort', 'cancel'];
+  for (const kind of preferredKinds) {
+    const hit = options.find((o) => o.kind === kind);
+    if (hit?.optionId) return hit.optionId;
+  }
+  return options[0]?.optionId ?? null;
 }
 
 interface NotifyChannelDbRow {
@@ -87,6 +110,7 @@ function toApprovalDto(row: ApprovalJoinedRow): CodeApprovalDto {
     projectName: row.project_name,
     agentId: row.agent_id,
     workerReqId: row.worker_req_id,
+    providerReqId: row.provider_req_id,
     actionType: row.action_type,
     targetPath: row.target_path,
     diffText: row.diff_text,
@@ -101,6 +125,9 @@ function toApprovalDto(row: ApprovalJoinedRow): CodeApprovalDto {
         ? row.decision_kind
         : null,
     ruleId: row.rule_id,
+    options: Array.isArray(row.options_json) ? row.options_json : [],
+    providerOptionId: row.provider_option_id,
+    feedback: row.feedback,
     decidedAt: row.decided_at ? toIso(row.decided_at) : null,
     createdAt: toIso(row.created_at),
   };
@@ -194,14 +221,15 @@ export function registerCodeApprovalRoutes(
     const inserted = await dbContext.withTransaction(async (tx) => {
       const rows = await tx.query<{ id: string; created_at: Date | string }>(
         `INSERT INTO code_approvals
-           (code_session_id, worker_req_id, action_type, target_path, diff_text, command_text,
-            status, scope, permission_mode, match_key)
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)
+           (code_session_id, worker_req_id, provider_req_id, action_type, target_path, diff_text, command_text,
+            status, scope, permission_mode, match_key, options_json)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10, $11::jsonb)
          ON CONFLICT (worker_req_id) DO NOTHING
          RETURNING id, created_at`,
         [
           req.sessionId,
           req.workerReqId,
+          req.providerReqId ?? null,
           req.actionType,
           req.targetPath ?? null,
           req.diffText ?? null,
@@ -214,6 +242,7 @@ export function registerCodeApprovalRoutes(
               req.targetPath ?? null,
               req.commandText ?? null
             ),
+          JSON.stringify(req.options ?? []),
         ]
       );
       await tx.query(
@@ -232,6 +261,7 @@ export function registerCodeApprovalRoutes(
       projectName: sess.project_name,
       agentId: sess.agent_id,
       workerReqId: req.workerReqId,
+      providerReqId: req.providerReqId ?? null,
       actionType: req.actionType,
       targetPath: req.targetPath ?? null,
       diffText: req.diffText ?? null,
@@ -241,6 +271,9 @@ export function registerCodeApprovalRoutes(
       permissionMode: req.permissionMode ?? sess.permission_mode ?? undefined,
       decisionKind: null,
       ruleId: null,
+      options: req.options ?? [],
+      providerOptionId: null,
+      feedback: null,
       decidedAt: null,
       createdAt: toIso(inserted.created_at),
     };
@@ -306,7 +339,8 @@ export function registerCodeApprovalRoutes(
         ApprovalJoinedRow & Record<string, unknown>
       >(
         `SELECT a.id, a.code_session_id, s.title AS session_title, p.name AS project_name,
-                s.agent_id, a.worker_req_id, a.action_type, a.target_path, a.diff_text,
+                s.agent_id, a.worker_req_id, a.provider_req_id, a.provider_option_id,
+                a.options_json, a.feedback, a.action_type, a.target_path, a.diff_text,
                 a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
                 a.match_key, a.rule_id, s.project_id, p.worker_node_id,
                 a.decided_at, a.created_at
@@ -353,7 +387,8 @@ export function registerCodeApprovalRoutes(
         ApprovalJoinedRow & Record<string, unknown>
       >(
         `SELECT a.id, a.code_session_id, s.title AS session_title, p.name AS project_name,
-                s.agent_id, a.worker_req_id, a.action_type, a.target_path, a.diff_text,
+                s.agent_id, a.worker_req_id, a.provider_req_id, a.provider_option_id,
+                a.options_json, a.feedback, a.action_type, a.target_path, a.diff_text,
                 a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
                 a.match_key, a.rule_id, s.project_id, p.worker_node_id,
                 a.decided_at, a.created_at
@@ -407,6 +442,9 @@ export function registerCodeApprovalRoutes(
           : body.decision === 'deny'
             ? 'reject'
             : (body.decision as 'approve' | 'reject' | 'abort');
+      const providerOptionId =
+        body.optionId?.trim() ||
+        pickProviderOptionId(detail.options_json, workerDecision);
       let createdRuleId: string | null = null;
 
       const resolved = await dbContext.withTransaction(async (tx) => {
@@ -418,10 +456,17 @@ export function registerCodeApprovalRoutes(
           decided_at: Date | string;
         }>(
           `UPDATE code_approvals
-           SET status = $1, decided_at = NOW(), decision_kind = $3
+           SET status = $1, decided_at = NOW(), decision_kind = $3,
+               provider_option_id = $4, feedback = $5
            WHERE id = $2 AND status = 'pending'
            RETURNING id, code_session_id, worker_req_id, status, decided_at`,
-          [nextStatus, id, decisionKind]
+          [
+            nextStatus,
+            id,
+            decisionKind,
+            providerOptionId,
+            body.feedback?.trim() || null,
+          ]
         );
 
         if (updated.length === 0) {
@@ -529,6 +574,8 @@ export function registerCodeApprovalRoutes(
           sessionId: primary.code_session_id,
           workerReqId: primary.worker_req_id,
           decision: workerDecision,
+          optionId: providerOptionId,
+          feedback: body.feedback?.trim() || null,
         });
         if (body.decision === 'abort') {
           workerHub.sendToWorker('code.abort_session', {

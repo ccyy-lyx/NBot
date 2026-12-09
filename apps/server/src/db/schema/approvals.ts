@@ -4,6 +4,7 @@
  */
 import {
   boolean,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -30,6 +31,11 @@ export const codeApprovals = pgTable('code_approvals', {
   ruleId: uuid('rule_id').references(() => codePermissionRules.id, {
     onDelete: 'set null',
   }),
+  /** S3：provider 原始请求/选项与完整选项列表 */
+  providerReqId: varchar('provider_req_id', { length: 128 }),
+  providerOptionId: varchar('provider_option_id', { length: 128 }),
+  optionsJson: jsonb('options_json').notNull().default([]),
+  feedback: text('feedback'),
   decidedAt: timestamp('decided_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
