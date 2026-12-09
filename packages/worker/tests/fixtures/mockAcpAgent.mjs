@@ -374,6 +374,30 @@ function handleRequest(id, method, params) {
       sendAvailableCommands(sessionId);
       return;
     }
+    case 'session/set_config_option': {
+      const sessionId = String(params.sessionId ?? '');
+      const session = sessions[sessionId];
+      if (!session) {
+        send({
+          id,
+          error: { code: -32002, message: `session not found: ${sessionId}` },
+        });
+        return;
+      }
+      const configId = String(params.configId ?? '');
+      const value = String(params.value ?? '');
+      session.lastConfig = { configId, value };
+      const capabilities = sessionCapabilities(sessionId);
+      for (const option of capabilities.configOptions) {
+        if (option.id === configId) option.currentValue = value;
+      }
+      send({ id, result: { ok: true } });
+      sendUpdate(sessionId, {
+        sessionUpdate: 'config_option_update',
+        configOptions: capabilities.configOptions,
+      });
+      return;
+    }
     case 'session/resume':
     case 'session/load': {
       const sessionId = String(params.sessionId ?? '');

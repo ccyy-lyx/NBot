@@ -196,10 +196,52 @@ describe('S8/S16 持久 ACP 运行时', () => {
     );
     expect(capabilities?.modes).toContain('default');
     expect(capabilities?.efforts).toContain('high');
+    const reasoning = capabilities?.models[0]?.options?.find(
+      (option) => option.role === 'reasoning'
+    );
+    expect(reasoning?.id).toBe('reasoning_effort');
+    expect(reasoning?.values?.map((value) => value.value)).toEqual([
+      'low',
+      'high',
+    ]);
+    expect(capabilities?.catalog?.source).toBe('acp-session');
     expect(
       capabilities?.actions.some((action) => action.id === 'command:review')
     ).toBe(true);
     expect(capabilities?.supportsResume).toBe(true);
+  });
+
+  it('runtime.listCapabilities 通过 session/new 探测模型与档位，再关闭临时会话', async () => {
+    const cwd = await makeTempDir();
+    const runtime = makeRuntime({ id: 'agy' });
+    const capabilities = await runtime.listCapabilities({ cwd });
+    expect(capabilities.models.some((model) => model.id === 'mock-model')).toBe(
+      true
+    );
+    expect(capabilities.catalog?.source).toBe('acp-session');
+    const reasoning = capabilities.models[0]?.options?.find(
+      (option) => option.role === 'reasoning'
+    );
+    expect(reasoning?.values?.map((value) => value.value)).toEqual([
+      'low',
+      'high',
+    ]);
+  });
+
+  it('ACP setOptions 走 session/set_config_option，并在 config_option_update 后刷新档位', async () => {
+    const cwd = await makeTempDir();
+    const runtime = makeRuntime({ id: 'agy' });
+    const session = await openSession(runtime, sessionOptions(cwd));
+
+    await session.setOptions?.({
+      modelOptions: [{ id: 'reasoning_effort', value: 'high' }],
+    });
+    await delay(30);
+    const capabilities = await session.listCapabilities?.();
+    const reasoning = capabilities?.models[0]?.options?.find(
+      (option) => option.role === 'reasoning'
+    );
+    expect(reasoning?.currentValue).toBe('high');
   });
 
   it('dsh 能力目录按 automation-only 标记原生模式与提问不可用', async () => {
