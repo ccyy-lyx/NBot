@@ -57,18 +57,18 @@
 | S7 | M5 OpenCode | `/config/providers` + `opencode models` 回退 | `packages/worker` | S3 | 选 OpenCode：模型与 context 可见；CLI 回退只列 ID、不伪造档位 | 自测通过 | 2026-12-10；`npm run typecheck`（worker/web）、`npm run lint`、`npm run build` 通过；worker 89/89；`opencodeServerRuntime.test.ts` 14/14（`limit.context` 只读 Context、CLI 回退仅 ID、`setOptions` 下一轮透传）；web 7/7 |
 | S8 | M6 可见性 | 偏好表 + API + 能力响应合并偏好 + Claude 清单更新接口 | `apps/server` | S3、S6 | 隐藏/收藏/排序可读写；revision 冲突 409；能力响应带偏好；Claude 清单可刷新 | 自测通过 | 2026-12-10；`npm run typecheck`（shared/server/web）、`npm run lint`、`npm run build` 通过；server 33/33（`codeModelOptions` 覆盖偏好 GET、PUT revision=1、能力响应 hidden/favorite、旧 revision 409）；迁移 `0017` 在 pglite 启动时实际执行；`code.claude_manifest_refresh` RPC 已接通 |
 | S9 | M6 可见性 | 设置页模型面板 + 选择器过滤/默认跳过 + 清单更新按钮 | `apps/web` | S8 | 设置里逐个开关；关掉的进“已隐藏”；收藏置顶；换端一致（黄金样例 6 设置部分） | 自测通过 | 2026-12-10；`npm run typecheck`（web）、`npm run lint`、`npm run build` 通过；web 102/102（`codeModelPicker` 8/8 覆盖隐藏过滤与收藏排序）；设置页新增「模型可见性」卡片，逐个显示/隐藏、收藏、上下排序、全部显示/隐藏、>8 模型筛选；Claude 清单检查按钮；默认模型跳过隐藏并优先收藏 |
-| S10 | M7 验收 | 7 助手真机矩阵 + 交付证据 | 文档/真机 | S4–S9 | 7 个助手逐项有证据；缺环境标“环境未就绪”；失败有具体原因（黄金失败样例 2） | 待开工 | — |
+| S10 | M7 验收 | 7 助手真机矩阵 + 交付证据 | 文档/真机 | S4–S9 | 7 个助手逐项有证据；缺环境标“环境未就绪”；失败有具体原因（黄金失败样例 2） | 自测通过（部分环境未就绪） | 2026-12-10；新增 `.docs/NBot/04-NBot-模型能力目录-真机验收矩阵.md`；真实探测：Codex 8 模型（Reasoning/Speed）、agy 25 模型、Claude 9 模型 + 清单版本 1、OpenCode 44 模型（CLI 回退）、WorkBuddy `Authentication required`、dsh ACP 退出码 1、Cursor SDK 未安装/未登录；Claude 清单真实刷新 14 模型（MIT）；自动化 shared/worker/server/web typecheck+lint+build 通过，worker 89/89、server 33/33、web 102/102 |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | M6 / S9（设置面板与选择器自测通过，待 S10 真机矩阵） |
-| 当前验收状态 | `自测通过` |
+| 最近停机模块与切片 | M7 / S10（真机矩阵已归档，部分环境未就绪） |
+| 当前验收状态 | `自测通过（部分环境未就绪）` |
 | 当前关联审查报告状态 | M1 独立只读自审：`NO-GO` → 修复 `5112bf4`/`572a9fb` → 复评 `GO（条件）`，三个重要项已修复 |
-| 本轮改动摘要与人工前置项 | S9：设置页新增「模型可见性」卡片（7 助手、逐个隐藏/收藏/上下排序、全部显示/隐藏、>8 模型筛选、Claude 清单检查更新）；选择器默认过滤隐藏模型、当前已选隐藏模型保留、收藏置顶+order 排序；草稿默认模型跳过隐藏并优先收藏；API 增加偏好读写与 Claude 清单刷新；409 时刷新偏好 |
-| 已启用外部降级占位 / 遗留说明 | 设置卡片模型列表来自 `/code/status` 的最近探测缓存，未探测到会提示先打开选择器；真实 7 助手可见性与跨端一致性待 S10 真机复核 |
-| 下一轮续跑入口 | `S10` |
+| 本轮改动摘要与人工前置项 | S10：新增 `04-NBot-模型能力目录-真机验收矩阵.md`；真实探测 Codex 8 模型、agy 25 模型、Claude 9 模型 + 清单 v1、OpenCode 44 模型（CLI 回退）；Cursor、CodeBuddy、dsh 标环境未就绪并给具体原因；Claude 清单真实拉取 14 模型（MIT）。自动化：worker 89/89、server 33/33、web 102/102，typecheck/lint/build 通过 |
+| 已启用外部降级占位 / 遗留说明 | 待人工补齐：Cursor SDK 安装/登录；CodeBuddy 登录；dsh ACP 登录；OpenCode provider 鉴权后复验 Context；原生 Claude 账号复验 Opus 4.6 双档；设置页与选择器真机点检 |
+| 下一轮续跑入口 | S10 证据已归档；等待真机环境补齐后复验，再进入 `wf-review` 终审 |
 | 更新日期 | 2026-12-10 |
 
 ---
