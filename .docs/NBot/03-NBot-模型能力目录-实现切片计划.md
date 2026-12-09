@@ -54,7 +54,7 @@
 | S4 | M2 Cursor | SDK 优先 + CLI 回退 + parameters/variants 解析 | `packages/worker` | S3 | 选 Cursor：装 SDK 显示 272K/1M + 标准/快速；没装只列模型并说明（黄金样例 6 后半） | 自测通过 | 2026-12-09；`npm run typecheck`、`npm run lint`、`npm run build` 通过；worker 75/75；`cursorSdkRuntime.test.ts` 10/10（含 CLI 回退 mock） |
 | S5 | M3 ACP 通用 | `session/new` 探测 + `set_config_option` + 快照刷新 | `packages/worker` | S3 | 选 CodeBuddy/agy/dsh：模型可列；CodeBuddy 200K/1M；`fast-model` 独立带 Fast 标签；声明才显示 | 自测通过 | 2026-12-10；`npm run typecheck`、`npm run lint`、`npm run build` 通过；worker 77/77；`acpRuntime.test.ts` 10/10（含 session/new 探测、档位写回、agy CLI 回退代码） |
 | S6 | M4 Claude | ACP 模型 + T3 清单映射 + stale 提示 | `packages/worker` | S5 | 选 Claude：Opus 4.6 双档 + Fast；Opus 5.5 固定 1M；清单过期有提示（黄金样例 7） | 自测通过 | 2026-12-10；`npm run typecheck`、`npm run lint`、`npm run build` 通过；worker 87/87；`claudeManifest.test.ts` 7/7、`acpRuntime.test.ts` 13/13（含清单 Reason/Context/Fast、固定 1M 标签、stale、`fastMode`→ACP `fast`、Context 1M→`[1m]` 模型后缀、草稿首轮透传）；真机 `claude-agent-acp 0.115.1` 探测佐证 Fast 仅在当前模型支持时由 provider 返回 |
-| S7 | M5 OpenCode | `/config/providers` + `opencode models` 回退 | `packages/worker` | S3 | 选 OpenCode：模型与 context 可见；CLI 回退只列 ID、不伪造档位 | 待开工 | — |
+| S7 | M5 OpenCode | `/config/providers` + `opencode models` 回退 | `packages/worker` | S3 | 选 OpenCode：模型与 context 可见；CLI 回退只列 ID、不伪造档位 | 自测通过 | 2026-12-10；`npm run typecheck`（worker/web）、`npm run lint`、`npm run build` 通过；worker 89/89；`opencodeServerRuntime.test.ts` 14/14（`limit.context` 只读 Context、CLI 回退仅 ID、`setOptions` 下一轮透传）；web 7/7 |
 | S8 | M6 可见性 | 偏好表 + API + 能力响应合并偏好 + Claude 清单更新接口 | `apps/server` | S3、S6 | 隐藏/收藏/排序可读写；revision 冲突 409；能力响应带偏好；Claude 清单可刷新 | 待开工 | — |
 | S9 | M6 可见性 | 设置页模型面板 + 选择器过滤/默认跳过 + 清单更新按钮 | `apps/web` | S8 | 设置里逐个开关；关掉的进“已隐藏”；收藏置顶；换端一致（黄金样例 6 设置部分） | 待开工 | — |
 | S10 | M7 验收 | 7 助手真机矩阵 + 交付证据 | 文档/真机 | S4–S9 | 7 个助手逐项有证据；缺环境标“环境未就绪”；失败有具体原因（黄金失败样例 2） | 待开工 | — |
@@ -63,12 +63,12 @@
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | M4 / S6（Claude 清单自测通过，待 S7 OpenCode） |
+| 最近停机模块与切片 | M5 / S7（OpenCode 自测通过，待 S8 偏好后端） |
 | 当前验收状态 | `自测通过` |
 | 当前关联审查报告状态 | M1 独立只读自审：`NO-GO` → 修复 `5112bf4`/`572a9fb` → 复评 `GO（条件）`，三个重要项已修复 |
-| 本轮改动摘要与人工前置项 | S6：打包 T3 MIT Claude 清单快照（含来源/版本/Context 后缀）；ACP 模型 + 清单补齐 Reason/Context/Fast；Opus 5.5 固定 1M 标签；stale 按本机 `claude --version` 判定，读不到不谎报；`code.claude_manifest_refresh` 手动更新写 `NBOT_HOME/claude/modelManifest.json`；异步 `applyInitialOptions` 让草稿模型/档位首轮前透传；`fastMode` 映射 ACP `fast`，Context 1M 映射模型 `[1m]` 后缀；构建复制 JSON 资源 |
-| 已启用外部降级占位 / 遗留说明 | 本机 Claude 走网关模型，`claude-agent-acp` 仅对支持的模型返回 `fast`；清单 Fast 仍按 T3 口径展示但服务端来源标注 `claude-manifest`。Cursor SDK 未安装/未登录；CodeBuddy/agy/dsh 真机目录待 S10 复核 |
-| 下一轮续跑入口 | `S7` |
+| 本轮改动摘要与人工前置项 | S7：模型目录优先 `/config/providers`，解析 `limit.context` 为只读 Context（模型行 chip 展示，单档不渲染控件）；provider 不可用回退 `opencode models`，只列 `provider/model` ID，catalog 标 `opencode-cli` 并保留原因；`setOptions` 原地更新模型/思考强度，下一轮 prompt 透传；模型是否可见仍由 S8/S9 偏好控制 |
+| 已启用外部降级占位 / 遗留说明 | 本机 `opencode v2.4.5` 可列 44 个模型；provider 元数据仅回退时无档位。S10 需真机验证 `limit.context` 与 CLI 回退路径 |
+| 下一轮续跑入口 | `S8` |
 | 更新日期 | 2026-12-10 |
 
 ---

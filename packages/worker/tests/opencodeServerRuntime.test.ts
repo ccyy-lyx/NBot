@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 // @ts-expect-error 测试夹具是无类型声明的 .mjs 文件，仅测试进程内使用
 import { startMockOpenCodeServer } from './fixtures/mockOpenCodeServer.mjs';
 import { OpenCodeServerRuntime } from '../src/runtime/opencodeServerRuntime.js';
+import type { OpenCodeServerRuntimeOptions } from '../src/runtime/opencodeServerRuntime.js';
 import { parseOpenCodeSse } from '../src/runtime/opencodeSse.js';
 import type {
   AgentEvent,
@@ -26,6 +27,7 @@ interface MockSessionState {
     at: string;
   }>;
   interrupts: number;
+  lastPrompt?: { model?: unknown; reasoningEffort?: unknown } | null;
   children: string[];
 }
 
@@ -60,8 +62,11 @@ async function startMock(options: { version?: string } = {}): Promise<MockServer
   return server;
 }
 
-function makeRuntime(baseUrl: string): OpenCodeServerRuntime {
-  const runtime = new OpenCodeServerRuntime({ baseUrl });
+function makeRuntime(
+  baseUrl: string,
+  extra: Partial<OpenCodeServerRuntimeOptions> = {}
+): OpenCodeServerRuntime {
+  const runtime = new OpenCodeServerRuntime({ baseUrl, ...extra });
   runtimes.push(runtime);
   return runtime;
 }
@@ -438,6 +443,56 @@ describe('OpenCode server 原生运行时（mock HTTP/SSE）', () => {
     ).toBe('supported');
     expect(capabilities.supportsFork).toBe(true);
     expect(capabilities.supportsResume).toBe(true);
+    const large = capabilities.models.find(
+      (model) => model.id === 'mock/mock-large'
+    );
+    const context = large?.options?.find((option) => option.role === 'context');
+    expect(context?.values).toEqual([{ value: '200000', label: '200K' }]);
+    expect(context?.note).toContain('limit.context');
+    expect(capabilities.catalog?.source).toBe('opencode-server');
+  });
+
+  it('provider 元数据失败时回退 opencode models：只列 ID，不伪造档位', async () => {
+    const runtime = makeRuntime('http://127.0.0.1:1', {
+      fetchImpl: async () =>
+        new Response('provider metadata unavailable', { status: 503 }),
+      listModelsCli: async () =>
+        'cli/model-a\ncli/model-b\nopencode/cli-c\n',
+    });
+    const capabilities = await runtime.listCapabilities();
+    expect(capabilities.models.map((model) => model.id)).toEqual([
+      'cli/model-a',
+      'cli/model-b',
+      'opencode/cli-c',
+    ]);
+    expect(
+      capabilities.models.every((model) => (model.options?.length ?? 0) === 0)
+    ).toBe(true);
+    expect(capabilities.catalog?.source).toBe('opencode-cli');
+    expect(capabilities.catalog?.note).toContain('仅模型 ID');
+    expect(capabilities.source).toBe('worker');
+    expect(capabilities.reason).toContain('OPENCODE_CAPABILITIES_PARTIAL');
+  });
+
+  it('会话内 setOptions 原地更新下一轮 prompt 的模型与思考强度', async () => {
+    const mock = await startMock();
+    const runtime = makeRuntime(mock.url);
+    const session = await runtime.openSession(sessionOptions('set-options'));
+    await session.setOptions?.({
+      model: 'mock/mock-small',
+      reasoningEffort: 'high',
+    });
+    const events = await collectEvents(session, {
+      text: '切模型后继续',
+      workflowSkill: 'auto',
+    });
+    expect(textOf(events)).toContain('切模型后继续');
+    const state = mock.getState();
+    expect(state.sessions[0].lastPrompt?.model).toEqual({
+      providerID: 'mock',
+      modelID: 'mock-small',
+    });
+    expect(state.sessions[0].lastPrompt?.reasoningEffort).toBe('high');
   });
 
   it('版本低于 2.0.0 时 detect 返回 OPENCODE_VERSION_UNSUPPORTED', async () => {

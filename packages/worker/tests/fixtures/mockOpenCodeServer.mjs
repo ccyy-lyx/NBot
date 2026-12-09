@@ -77,6 +77,7 @@ export async function startMockOpenCodeServer(options = {}) {
       permissionReplies: [],
       interrupts: 0,
       interruptWaiter: null,
+      lastPrompt: null,
     };
     sessions.set(id, session);
     return session;
@@ -95,6 +96,7 @@ export async function startMockOpenCodeServer(options = {}) {
         ...reply,
       })),
       interrupts: session.interrupts,
+      lastPrompt: session.lastPrompt ? { ...session.lastPrompt } : null,
       children: [...sessions.values()]
         .filter((child) => child.parentID === session.id)
         .map((child) => child.id),
@@ -149,6 +151,14 @@ export async function startMockOpenCodeServer(options = {}) {
     const turn = session.history.length + 1;
     session.history.push(prompt);
     session.messages.push({ role: 'user', text: prompt });
+    session.lastPrompt = {
+      model: body?.model ?? null,
+      reasoningEffort: body?.reasoningEffort ?? null,
+    };
+    session.lastPrompt = {
+      model: body?.model ?? null,
+      reasoningEffort: body?.reasoningEffort ?? null,
+    };
 
     res.writeHead(200, SSE_HEADERS);
     res.flushHeaders?.();
@@ -336,8 +346,16 @@ export async function startMockOpenCodeServer(options = {}) {
             id: 'mock',
             name: 'Mock Provider',
             models: {
-              'mock-large': { id: 'mock-large', name: 'Mock Large' },
-              'mock-small': { id: 'mock-small', name: 'Mock Small' },
+              'mock-large': {
+                id: 'mock-large',
+                name: 'Mock Large',
+                limit: { context: 200000 },
+              },
+              'mock-small': {
+                id: 'mock-small',
+                name: 'Mock Small',
+                limit: { context: 128000 },
+              },
             },
           },
         ],

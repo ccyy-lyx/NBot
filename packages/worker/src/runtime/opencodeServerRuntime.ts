@@ -13,6 +13,8 @@ import type {
   CodeAgentId,
   CodeAgentModelDto,
   CodeApprovalActionType,
+  CodeModelOptionDescriptorDto,
+  CodeModelOptionSelection,
 } from '@nbot/shared';
 import { mapApprovalDecisionToOptionKind } from '@nbot/shared';
 import type {
@@ -55,6 +57,8 @@ export interface OpenCodeServerRuntimeOptions {
   fetchImpl?: typeof fetch;
   /** 仅测试：跳过二进制版本门禁，允许通过 command 注入启动脚本 */
   spawnServerForTest?: boolean;
+  /** 仅测试/诊断：注入 `opencode models` 的输出获取器 */
+  listModelsCli?: () => Promise<string>;
 }
 
 /** 归一后的权限请求（保留原生 permissionId 与选项） */
@@ -94,6 +98,61 @@ function firstNumber(...values: unknown[]): number | undefined {
     if (typeof value === 'number' && Number.isFinite(value)) return value;
   }
   return undefined;
+}
+
+/** 上下文档位的短标签：200000 -> 200K，1048576 -> 1M */
+function formatContextLabel(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000;
+    return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`;
+  }
+  return `${Math.round(tokens / 1000)}K`;
+}
+
+/** 解析 OpenCode provider 元数据里的 limit.context（只读，不生成可写档位） */
+function readModelContextTokens(
+  model: Record<string, unknown> | null
+): number | null {
+  if (!model) return null;
+  const limit = asRecord(model.limit);
+  const raw = firstNumber(
+    limit?.context,
+    limit?.context_window,
+    model.context,
+    model.contextWindow,
+    model.context_window
+  );
+  return raw && raw > 0 ? raw : null;
+}
+
+function contextDescriptor(
+  tokens: number
+): CodeModelOptionDescriptorDto {
+  return {
+    id: 'contextWindow',
+    label: 'Context',
+    kind: 'select',
+    role: 'context',
+    values: [{ value: String(tokens), label: formatContextLabel(tokens) }],
+    currentValue: String(tokens),
+    defaultValue: String(tokens),
+    source: 'provider',
+    note: 'OpenCode limit.context（固定，只读）',
+  };
+}
+
+/** `opencode models` 的每行一个 `provider/model`；只列 ID，不补档位 */
+function parseCliModelIds(text: string): CodeAgentModelDto[] {
+  const models: CodeAgentModelDto[] = [];
+  const seen = new Set<string>();
+  for (const line of text.split(/\r?\n/)) {
+    const id = line.split('\t')[0]?.trim();
+    if (!id || /\s/.test(id) || id.startsWith('#')) continue;
+    if (!id.includes('/') || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id, name: id });
+  }
+  return models;
 }
 
 function errorText(error: unknown): string {
@@ -384,7 +443,8 @@ export class OpenCodeServerRuntime implements AgentRuntime {
   ): Promise<CodeAgentCapabilitiesDto> {
     void options;
     const reasons: string[] = [];
-    const models = await this.fetchModels(reasons);
+    const modelCatalog = await this.fetchModels(reasons);
+    const models = modelCatalog.models;
     const modes = await this.fetchAgentModes(reasons);
     const actions: CodeAgentActionDto[] = [];
 
@@ -424,7 +484,7 @@ export class OpenCodeServerRuntime implements AgentRuntime {
     });
 
     // buildDefaultCapabilities 在有 reason 时自动标记 source=default
-    return buildDefaultCapabilities({
+    const capabilities = buildDefaultCapabilities({
       agentId: 'opencode',
       runtimeKind: 'opencode-server',
       implementation: IMPLEMENTATION,
@@ -439,6 +499,15 @@ export class OpenCodeServerRuntime implements AgentRuntime {
           ? `OPENCODE_CAPABILITIES_PARTIAL: ${reasons.join('；')}`
           : undefined,
     });
+    capabilities.catalog = {
+      source: modelCatalog.source,
+      fetchedAt: capabilities.fetchedAt,
+      stale: false,
+      ...(modelCatalog.note ? { note: modelCatalog.note } : {}),
+    };
+    // 部分目录失败但模型是真实探测结果时，不降级成 default
+    if (models.length > 0) capabilities.source = 'worker';
+    return capabilities;
   }
 
   /** 关闭运行时与自建 server；注入的 baseUrl server 由调用方自行管理 */
@@ -1218,16 +1287,17 @@ export class OpenCodeServerRuntime implements AgentRuntime {
     }
   }
 
-  private async fetchModels(
-    reasons: string[]
-  ): Promise<CodeAgentModelDto[]> {
+  private async fetchModels(reasons: string[]): Promise<{
+    models: CodeAgentModelDto[];
+    source: 'opencode-server' | 'opencode-cli';
+    note?: string;
+  }> {
     const data = await this.fetchJsonCandidates(
-      ['/models', '/model', '/config/providers'],
+      ['/config/providers', '/models', '/model'],
       'models',
       reasons
     );
     const root = asRecord(data);
-    if (!root && !Array.isArray(data)) return [];
     const rootProviders = root?.providers;
     const rawProviders = Array.isArray(data)
       ? data
@@ -1252,10 +1322,14 @@ export class OpenCodeServerRuntime implements AgentRuntime {
           : modelId;
       if (seen.has(id)) return;
       seen.add(id);
+      const contextTokens = readModelContextTokens(model);
       models.push({
         id,
         name: firstString(model?.name, modelId) ?? id,
         tag: firstString(model?.tag, providerName),
+        ...(contextTokens
+          ? { options: [contextDescriptor(contextTokens)] }
+          : {}),
       });
     };
 
@@ -1293,7 +1367,57 @@ export class OpenCodeServerRuntime implements AgentRuntime {
         }
       }
     }
-    return models;
+
+    if (models.length > 0) {
+      return { models, source: 'opencode-server' };
+    }
+
+    // server 元数据不可用或为空时回退 CLI：只列 ID，不伪造上下文/速度档位
+    try {
+      const text = this.options.listModelsCli
+        ? await this.options.listModelsCli()
+        : await this.runCliModels();
+      const cliModels = parseCliModelIds(text);
+      if (cliModels.length > 0) {
+        const note =
+          'provider 元数据未返回模型，已回退 opencode models（仅模型 ID，无档位）';
+        reasons.push(note);
+        return { models: cliModels, source: 'opencode-cli', note };
+      }
+    } catch (error) {
+      reasons.push(`opencode models: ${errorText(error)}`);
+    }
+    return { models, source: 'opencode-server' };
+  }
+
+  /** 调用本机 `opencode models`；只取标准输出文本 */
+  private runCliModels(): Promise<string> {
+    const command = this.options.command?.trim() || 'opencode';
+    return new Promise<string>((resolve, reject) => {
+      execFile(
+        command,
+        ['models'],
+        {
+          timeout: 15000,
+          windowsHide: true,
+          shell: process.platform === 'win32',
+        },
+        (error, stdout, stderr) => {
+          if (error) {
+            reject(
+              new RuntimeError(
+                'OPENCODE_MODELS_CLI_FAILED',
+                `opencode models 执行失败（${command}）：${
+                  firstString(stderr, error.message) ?? '未知错误'
+                }`
+              )
+            );
+            return;
+          }
+          resolve(stdout ?? '');
+        }
+      );
+    });
   }
 
   private async fetchAgentModes(reasons: string[]): Promise<string[]> {
@@ -1749,8 +1873,26 @@ class OpenCodeAgentSession implements AgentSession {
   constructor(
     private readonly runtime: OpenCodeServerRuntime,
     public readonly externalRef: string,
-    private readonly options: SessionOptions
+    private options: SessionOptions
   ) {}
+
+  /** 会话内切模型/档位：OpenCode 每次 prompt 都带 model，原地更新下一次即生效 */
+  public async setOptions(input: {
+    model?: string | null;
+    reasoningEffort?: string | null;
+    modelOptions?: CodeModelOptionSelection[];
+  }): Promise<void> {
+    this.options = {
+      ...this.options,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.reasoningEffort !== undefined
+        ? { reasoningEffort: input.reasoningEffort }
+        : {}),
+      ...(input.modelOptions !== undefined
+        ? { modelOptions: input.modelOptions }
+        : {}),
+    };
+  }
 
   public async *send(input: TurnInput): AsyncIterable<AgentEvent> {
     if (this.closed) {
@@ -2010,9 +2152,15 @@ class OpenCodeAgentSession implements AgentSession {
             }
           : { modelID: model };
     }
-    if (this.options.reasoningEffort) {
-      body.reasoningEffort = this.options.reasoningEffort;
-    }
+    const reasoningOption = this.options.modelOptions?.find(
+      (option) => option.id === 'reasoningEffort'
+    );
+    const reasoning =
+      this.options.reasoningEffort ??
+      (typeof reasoningOption?.value === 'string'
+        ? reasoningOption.value
+        : undefined);
+    if (reasoning) body.reasoningEffort = reasoning;
     if (input.systemContext) body.system = input.systemContext;
     if (input.attachments?.length) {
       body.attachments = input.attachments.map((attachment) => ({

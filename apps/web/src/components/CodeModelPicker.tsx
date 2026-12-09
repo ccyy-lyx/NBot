@@ -64,6 +64,17 @@ function optionsForModel(
   ];
 }
 
+/** 单档 Context 是只读事实，模型行 chip 已展示，不再渲染无意义的单选项控件 */
+function interactiveOptionsForModel(
+  model: CodeAgentModelDto,
+  legacyReasoningEfforts?: string[]
+): CodeModelOptionDescriptorDto[] {
+  return optionsForModel(model, legacyReasoningEfforts).filter(
+    (option) =>
+      !(option.role === 'context' && (option.values?.length ?? 0) <= 1)
+  );
+}
+
 /** 按模型声明生成默认选择：上下文默认不显式发送，由助手决定 */
 export function defaultSelectionsForModel(
   model: CodeAgentModelDto | null | undefined,
@@ -107,7 +118,11 @@ function optionValueOf(
       return match.value;
     }
   }
-  if (descriptor.role === 'context') return 'default';
+  if (descriptor.role === 'context') {
+    return descriptor.values?.length === 1
+      ? descriptor.values[0].value
+      : 'default';
+  }
   if (descriptor.defaultValue !== undefined) return descriptor.defaultValue;
   return descriptor.values?.[0]?.value ?? null;
 }
@@ -455,12 +470,13 @@ export function CodeModelPicker({
               className="border-t pt-2 flex flex-col gap-1.5"
               style={{ borderColor: 'var(--border)' }}
             >
-              {optionsForModel(selectedModel, legacyReasoningEfforts).length === 0 ? (
+              {interactiveOptionsForModel(selectedModel, legacyReasoningEfforts)
+                .length === 0 ? (
                 <div className="text-[10px] px-1" style={{ color: 'var(--muted)' }}>
                   该模型没有声明额外档位；选择后按助手默认执行。
                 </div>
               ) : (
-                optionsForModel(selectedModel, legacyReasoningEfforts).map((option) => {
+                interactiveOptionsForModel(selectedModel, legacyReasoningEfforts).map((option) => {
                   const current = optionValueOf(selections, option);
                   const isContext = option.role === 'context';
                   const values = option.values ?? [];
