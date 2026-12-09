@@ -10,6 +10,7 @@ import {
   AuthorizedProjectCreateReqSchema,
   CodeSendMessageReqSchema,
   CodeSessionCreateReqSchema,
+  CodeSessionSettingsReqSchema,
   createSuccess,
   ErrorCode,
   UuidSchema,
@@ -18,6 +19,8 @@ import {
   type CodeAgentStatusDto,
   type CodeMessageDto,
   type CodeMessageEventItem,
+  type CodePermissionMode,
+  type CodePermissionRuleDto,
   type CodeSessionDto,
   type CodeSessionStatus,
   type CodeWorkspaceStatusDto,
@@ -60,8 +63,28 @@ interface SessionJoinedRow {
   active_workflow_skill: WorkflowSkillId;
   status: CodeSessionStatus;
   external_session_ref: string | null;
+  permission_mode: CodePermissionMode;
+  model_id: string | null;
+  reasoning_effort: string | null;
+  agent_switched_at: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
+}
+
+interface PermissionRuleJoinedRow {
+  id: string;
+  worker_node_id: string;
+  project_id: string;
+  project_name: string;
+  action_type: CodePermissionRuleDto['actionType'];
+  match_key: string;
+  target_path: string | null;
+  command_text: string | null;
+  created_by: string;
+  created_at: Date | string;
+  last_used_at: Date | string | null;
+  use_count: number | string;
+  revoked_at: Date | string | null;
 }
 
 interface CodeMessageRow {
@@ -90,8 +113,30 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
     activeWorkflowSkill: row.active_workflow_skill,
     status: row.status,
     externalSessionRef: row.external_session_ref,
+    permissionMode: row.permission_mode,
+    modelId: row.model_id,
+    reasoningEffort: row.reasoning_effort,
+    agentSwitchedAt: row.agent_switched_at ? toIso(row.agent_switched_at) : null,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
+  };
+}
+
+function toPermissionRuleDto(row: PermissionRuleJoinedRow): CodePermissionRuleDto {
+  return {
+    id: row.id,
+    workerNodeId: row.worker_node_id,
+    projectId: row.project_id,
+    projectName: row.project_name,
+    actionType: row.action_type,
+    matchKey: row.match_key,
+    targetPath: row.target_path,
+    commandText: row.command_text,
+    createdBy: row.created_by,
+    createdAt: toIso(row.created_at),
+    lastUsedAt: row.last_used_at ? toIso(row.last_used_at) : null,
+    useCount: Number(row.use_count ?? 0),
+    revokedAt: row.revoked_at ? toIso(row.revoked_at) : null,
   };
 }
 
@@ -299,6 +344,7 @@ export function registerCodeRoutes(
         projectId
           ? `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                    s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
@@ -306,6 +352,7 @@ export function registerCodeRoutes(
              ORDER BY s.updated_at DESC`
           : `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                    s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
@@ -364,18 +411,58 @@ export function registerCodeRoutes(
         });
       }
 
+      const permissionMode: CodePermissionMode = body.permissionMode ?? 'full';
+      const modelId = body.modelId?.trim() || null;
+      const reasoningEffort = body.reasoningEffort?.trim() || null;
+      const availableModels = targetAgent.models ?? [];
+      if (
+        modelId &&
+        availableModels.length > 0 &&
+        !availableModels.some((m) => m.id === modelId)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Model ${modelId} is not available for agent ${body.agentId}`,
+          userMessage: '所选模型不在该助手当前可用模型列表中',
+        });
+      }
+      const availableEfforts = targetAgent.reasoningEfforts ?? [];
+      if (
+        reasoningEffort &&
+        availableEfforts.length > 0 &&
+        !availableEfforts.includes(reasoningEffort)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Reasoning effort ${reasoningEffort} is not supported by agent ${body.agentId}`,
+          userMessage: '所选思考强度不被该助手支持',
+        });
+      }
+
       const title =
         body.title?.trim() || `${proj.name} · ${targetAgent.name}`;
       const inserted = await dbContext.query<{ id: string }>(
-        `INSERT INTO code_sessions (project_id, agent_id, title, active_workflow_skill, status)
-         VALUES ($1, $2, $3, $4, 'idle')
+        `INSERT INTO code_sessions
+           (project_id, agent_id, title, active_workflow_skill, permission_mode, model_id, reasoning_effort, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'idle')
          RETURNING id`,
-        [proj.id, body.agentId, title, body.workflowSkill]
+        [
+          proj.id,
+          body.agentId,
+          title,
+          body.workflowSkill,
+          permissionMode,
+          modelId,
+          reasoningEffort,
+        ]
       );
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -383,6 +470,258 @@ export function registerCodeRoutes(
         [inserted[0].id]
       );
       return reply.status(201).send(createSuccess(toSessionDto(loaded[0])));
+    }
+  );
+
+  // 5.1 M9：会话中途调整模型 / 思考强度 / 权限 / 工作流（只影响后续操作）
+  app.patch(
+    '/api/v1/code/sessions/:id/settings',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = CodeSessionSettingsReqSchema.parse(request.body);
+
+      const sessionRows = await dbContext.query<
+        SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
+      >(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                p.worker_node_id,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      const session = sessionRows[0];
+      if (!session) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+
+      const activeNodeId = workerHub.getActiveNodeId() ?? session.worker_node_id;
+      const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
+        `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
+         FROM worker_nodes WHERE id = $1`,
+        [activeNodeId]
+      );
+      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const targetAgent = agents[session.agent_id];
+
+      const nextModel =
+        body.modelId !== undefined
+          ? body.modelId.trim() || null
+          : session.model_id;
+      const nextEffort =
+        body.reasoningEffort !== undefined
+          ? body.reasoningEffort.trim() || null
+          : session.reasoning_effort;
+      const nextPermission = body.permissionMode ?? session.permission_mode;
+      const nextWorkflow = body.workflowSkill ?? session.active_workflow_skill;
+
+      const availableModels = targetAgent?.models ?? [];
+      if (
+        nextModel &&
+        availableModels.length > 0 &&
+        !availableModels.some((m) => m.id === nextModel)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Model ${nextModel} is not available for agent ${session.agent_id}`,
+          userMessage: '所选模型不在该助手当前可用模型列表中',
+        });
+      }
+      const availableEfforts = targetAgent?.reasoningEfforts ?? [];
+      if (
+        nextEffort &&
+        availableEfforts.length > 0 &&
+        !availableEfforts.includes(nextEffort)
+      ) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Reasoning effort ${nextEffort} is not supported by agent ${session.agent_id}`,
+          userMessage: '所选思考强度不被该助手支持',
+        });
+      }
+
+      await dbContext.query(
+        `UPDATE code_sessions
+         SET model_id = $2, reasoning_effort = $3, permission_mode = $4,
+             active_workflow_skill = $5, updated_at = NOW()
+         WHERE id = $1`,
+        [id, nextModel, nextEffort, nextPermission, nextWorkflow]
+      );
+
+      if (
+        body.permissionMode &&
+        body.permissionMode !== session.permission_mode &&
+        request.authUser?.id
+      ) {
+        await dbContext.query(
+          `INSERT INTO code_permission_audit
+             (worker_node_id, project_id, code_session_id, actor_user_id, event_type, metadata)
+           VALUES ($1, $2, $3, $4, 'permission_changed', $5::jsonb)`,
+          [
+            activeNodeId,
+            session.project_id,
+            session.id,
+            request.authUser.id,
+            JSON.stringify({
+              from: session.permission_mode,
+              to: body.permissionMode,
+            }),
+          ]
+        );
+      }
+
+      if (workerHub.isOnline()) {
+        try {
+          workerHub.sendToWorker('code.session_settings', {
+            sessionId: id,
+            modelId: nextModel,
+            reasoningEffort: nextEffort,
+            permissionMode: nextPermission,
+            workflowSkill: nextWorkflow,
+          });
+        } catch {
+          // 离线瞬间忽略；Worker 重连后以会话记录为准
+        }
+      }
+
+      const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      return createSuccess(toSessionDto(loaded[0]));
+    }
+  );
+
+  // 5.2 M9：按工作区列出「总是允许」规则（默认只看未撤销；可含历史）
+  app.get(
+    '/api/v1/code/permission-rules',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const query = request.query as {
+        projectId?: string;
+        includeRevoked?: string;
+      };
+      const projectId = query.projectId
+        ? UuidSchema.parse(query.projectId)
+        : undefined;
+      const includeRevoked = query.includeRevoked === 'true';
+      const params: unknown[] = [];
+      const conditions: string[] = [];
+      if (projectId) {
+        params.push(projectId);
+        conditions.push(`r.project_id = $${params.length}`);
+      }
+      if (!includeRevoked) {
+        conditions.push('r.revoked_at IS NULL');
+      }
+      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+      const rows = await dbContext.query<
+        PermissionRuleJoinedRow & Record<string, unknown>
+      >(
+        `SELECT r.id, r.worker_node_id, r.project_id, p.name AS project_name,
+                r.action_type, r.match_key, r.target_path, r.command_text,
+                r.created_by, r.created_at, r.last_used_at, r.use_count, r.revoked_at
+         FROM code_permission_rules r
+         JOIN authorized_projects p ON p.id = r.project_id
+         ${where}
+         ORDER BY r.created_at DESC`,
+        params
+      );
+      return createSuccess({ items: rows.map(toPermissionRuleDto) });
+    }
+  );
+
+  // 5.3 M9：撤销「总是允许」规则（软删除 + 审计 + 实时同步 Worker）
+  app.delete(
+    '/api/v1/code/permission-rules/:id',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const rows = await dbContext.query<
+        PermissionRuleJoinedRow & Record<string, unknown>
+      >(
+        `SELECT r.id, r.worker_node_id, r.project_id, p.name AS project_name,
+                r.action_type, r.match_key, r.target_path, r.command_text,
+                r.created_by, r.created_at, r.last_used_at, r.use_count, r.revoked_at
+         FROM code_permission_rules r
+         JOIN authorized_projects p ON p.id = r.project_id
+         WHERE r.id = $1`,
+        [id]
+      );
+      const rule = rows[0];
+      if (!rule) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Permission rule ${id} not found`,
+          userMessage: '未找到该权限规则',
+        });
+      }
+      if (rule.revoked_at) {
+        return createSuccess({ revokedId: id });
+      }
+
+      const actorId = request.authUser?.id;
+      await dbContext.query(
+        `UPDATE code_permission_rules
+         SET revoked_at = NOW(), revoked_by = $2
+         WHERE id = $1 AND revoked_at IS NULL`,
+        [id, actorId ?? null]
+      );
+      if (actorId) {
+        await dbContext.query(
+          `INSERT INTO code_permission_audit
+             (worker_node_id, project_id, code_session_id, actor_user_id, event_type,
+              action_type, target_path, command_text, rule_id, metadata)
+           VALUES ($1, $2, NULL, $3, 'rule_revoked', $4, $5, $6, $7, $8::jsonb)`,
+          [
+            rule.worker_node_id,
+            rule.project_id,
+            actorId,
+            rule.action_type,
+            rule.target_path,
+            rule.command_text,
+            rule.id,
+            JSON.stringify({ matchKey: rule.match_key }),
+          ]
+        );
+      }
+
+      if (workerHub.isOnline()) {
+        try {
+          const active = await dbContext.query<{ match_key: string }>(
+            `SELECT match_key FROM code_permission_rules
+             WHERE project_id = $1 AND revoked_at IS NULL`,
+            [rule.project_id]
+          );
+          workerHub.sendToWorker('code.rules.sync', {
+            projectId: rule.project_id,
+            rules: active.map((r) => r.match_key),
+          });
+        } catch {
+          // Worker 离线时下次心跳/重连会全量同步
+        }
+      }
+      return createSuccess({ revokedId: id });
     }
   );
 
@@ -452,6 +791,7 @@ export function registerCodeRoutes(
       >(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id

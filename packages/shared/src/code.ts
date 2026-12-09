@@ -350,7 +350,8 @@ export interface CodePermissionAuditDto {
     | 'always_allowed'
     | 'denied'
     | 'rule_revoked'
-    | 'agent_switched';
+    | 'agent_switched'
+    | 'permission_changed';
   actionType: CodeApprovalActionType | null;
   targetPath: string | null;
   commandText: string | null;

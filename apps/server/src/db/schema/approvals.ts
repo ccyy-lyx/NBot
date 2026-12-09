@@ -26,6 +26,7 @@ export const codeApprovals = pgTable('code_approvals', {
   scope: varchar('scope', { length: 16 }).notNull().default('inside'),
   permissionMode: varchar('permission_mode', { length: 16 }),
   decisionKind: varchar('decision_kind', { length: 24 }),
+  matchKey: varchar('match_key', { length: 128 }),
   ruleId: uuid('rule_id').references(() => codePermissionRules.id, {
     onDelete: 'set null',
   }),

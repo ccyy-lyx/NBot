@@ -41,6 +41,10 @@ export interface WorkerApprovalInbound {
   targetPath?: string | null;
   diffText?: string | null;
   commandText?: string | null;
+  /** M9：工作区内 / 工作区外；老 Worker 缺省按 inside */
+  scope?: 'inside' | 'outside';
+  permissionMode?: 'full' | 'approval' | 'readonly';
+  matchKey?: string | null;
 }
 
 export interface WorkerHubHooks {
@@ -71,6 +75,10 @@ export function buildDefaultAgentsStatus(
       version: item?.version,
       reason: item?.reason ?? (item?.ready ? undefined : '主力电脑离线或未就绪'),
       transport: item?.transport === 'cli' ? 'cli' : 'acp',
+      models: item?.models,
+      reasoningEfforts: item?.reasoningEfforts,
+      modelListSource: item?.modelListSource,
+      modelListNote: item?.modelListNote,
     };
   }
   return result;
@@ -584,6 +592,15 @@ export class WorkerHub {
       diffText: typeof payload.diffText === 'string' ? payload.diffText : null,
       commandText:
         typeof payload.commandText === 'string' ? payload.commandText : null,
+      scope: payload.scope === 'outside' ? 'outside' : 'inside',
+      permissionMode:
+        payload.permissionMode === 'full' ||
+        payload.permissionMode === 'approval' ||
+        payload.permissionMode === 'readonly'
+          ? payload.permissionMode
+          : undefined,
+      matchKey:
+        typeof payload.matchKey === 'string' ? payload.matchKey : null,
     };
     if (!req.sessionId || !req.workerReqId) return;
     await this.hooks.onApprovalRequested?.(req);

@@ -16,6 +16,7 @@ ALTER TABLE code_approvals
   ADD COLUMN IF NOT EXISTS scope VARCHAR(16) NOT NULL DEFAULT 'inside',
   ADD COLUMN IF NOT EXISTS permission_mode VARCHAR(16),
   ADD COLUMN IF NOT EXISTS decision_kind VARCHAR(24),
+  ADD COLUMN IF NOT EXISTS match_key VARCHAR(128),
   ADD COLUMN IF NOT EXISTS rule_id UUID;
 
 ALTER TABLE code_approvals DROP CONSTRAINT IF EXISTS code_approvals_scope_check;
@@ -69,7 +70,8 @@ CREATE TABLE IF NOT EXISTS code_permission_audit (
   code_session_id  UUID,
   actor_user_id    UUID NOT NULL,
   event_type       VARCHAR(32) NOT NULL CHECK (event_type IN (
-    'approval_created', 'approved_once', 'always_allowed', 'denied', 'rule_revoked', 'agent_switched'
+    'approval_created', 'approved_once', 'always_allowed', 'denied', 'rule_revoked',
+    'agent_switched', 'permission_changed'
   )),
   action_type      VARCHAR(24),
   target_path      TEXT,
