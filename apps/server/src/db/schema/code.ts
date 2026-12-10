@@ -62,6 +62,8 @@ export const codeSessions = pgTable('code_sessions', {
   providerMeta: jsonb('provider_meta').notNull().default({}),
   requestedPermissionMode: varchar('requested_permission_mode', { length: 16 }),
   effectivePermissionMode: varchar('effective_permission_mode', { length: 16 }),
+  /** 软归档时间；null = 未归档，历史会话默认 null */
+  archivedAt: timestamp('archived_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });

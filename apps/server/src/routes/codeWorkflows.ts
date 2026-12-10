@@ -8,6 +8,7 @@
 import type { FastifyInstance } from 'fastify';
 import {
   BUILTIN_WORKFLOW_SKILLS,
+  CodeInjectionPreviewReqSchema,
   createSuccess,
   ErrorCode,
   InjectWorkflowReqSchema,
@@ -130,6 +131,65 @@ export function registerCodeWorkflowRoutes(
         ]
       );
       return createSuccess(toBundleDto(updated[0]));
+    }
+  );
+
+  // 2.1 注入只读预览：由 Worker 按当前技能拼接，未上线时明确拒绝，绝不缓存假数据
+  app.post(
+    '/api/v1/code/workflow/injection-preview',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const body = CodeInjectionPreviewReqSchema.parse(request.body ?? {});
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Primary development worker is offline',
+          userMessage: '主力电脑离线，无法读取注入内容',
+        });
+      }
+      let cwd: string | undefined;
+      if (body.projectId) {
+        const project = await dbContext.query<{ abs_path: string }>(
+          `SELECT abs_path FROM authorized_projects WHERE id = $1`,
+          [body.projectId]
+        );
+        if (project.length === 0) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: `Authorized project ${body.projectId} not found`,
+            userMessage: '所选项目目录未在授权清单中',
+          });
+        }
+        cwd = project[0].abs_path;
+      }
+      try {
+        const preview = await workerHub.callWorkerRpc<{
+          finalPrompt: string;
+          sources: string[];
+          bundleVersion: string;
+          detectedProjectRules: string[];
+          truncated: boolean;
+        }>(
+          'workflow.preview_injection',
+          {
+            skill: body.skill ?? 'auto',
+            cwd,
+            userPrompt: body.userPrompt,
+          },
+          8000
+        );
+        return createSuccess(preview);
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: err instanceof Error ? err.message : 'Injection preview failed',
+          userMessage: '无法读取注入内容，请确认主力电脑在线后重试',
+        });
+      }
     }
   );
 

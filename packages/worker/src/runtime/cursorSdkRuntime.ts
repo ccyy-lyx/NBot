@@ -19,6 +19,7 @@ import {
   type CodeApprovalActionType,
   type CodeModelOptionDescriptorDto,
   type CodeModelOptionSelection,
+  type CodeToolMeta,
 } from '@nbot/shared';
 import { createEventId, normalizeAgentEvent } from './eventNormalizer.js';
 import {
@@ -300,6 +301,10 @@ interface TurnContext {
   queue: EventQueue;
   /** 已发过 approval 事件的 provider 请求 ID，避免通知与 server request 重复展示 */
   approvalReqIds: Set<string>;
+  /** 本轮是否出现过助手正文；只有思考没有正文时由运行时补明确错误 */
+  sawText: boolean;
+  /** 本轮是否已出现 error 事件，避免重复补错 */
+  sawError: boolean;
 }
 
 /** 把子进程原始通知映射为统一 AgentEvent */
@@ -334,15 +339,44 @@ function mapCursorNotification(
         { ...shared, kind: 'thought', content: readString(event.content) ?? '' },
         { runId }
       );
-    case 'tool_call':
+    case 'tool_call': {
+      const name =
+        readString(event.name) ??
+        readString(event.title) ??
+        readString(event.tool) ??
+        '工具调用';
+      const lower = name.toLowerCase();
+      const kind: CodeToolMeta['kind'] = /command|shell|terminal|exec/.test(lower)
+        ? 'command'
+        : /mcp/.test(lower)
+          ? 'mcp'
+          : /search|web/.test(lower)
+            ? 'search'
+            : 'other';
+      const statusRaw = readString(event.status);
+      const tool: CodeToolMeta = {
+        kind,
+        name,
+        status:
+          statusRaw === 'failed' || statusRaw === 'error'
+            ? 'failed'
+            : statusRaw === 'running'
+              ? 'running'
+              : 'completed',
+      };
+      const duration =
+        typeof event.durationMs === 'number' ? event.durationMs : undefined;
+      if (duration !== undefined && duration >= 0) tool.durationMs = duration;
       return normalizeAgentEvent(
         {
           ...shared,
           kind: 'tool_call',
-          title: shared.title ?? readString(event.name) ?? '工具调用',
+          title: shared.title ?? name,
+          payload: { ...payload, tool },
         },
         { runId }
       );
+    }
     case 'diff':
       return normalizeAgentEvent({ ...shared, kind: 'diff' }, { runId });
     case 'usage':
@@ -620,6 +654,8 @@ class CursorSdkSession implements AgentSession {
       requestQuestion: input.requestQuestion,
       queue,
       approvalReqIds: new Set<string>(),
+      sawText: false,
+      sawError: false,
     };
     this.activeTurn = context;
     const abortHandler = (): void => {
@@ -641,6 +677,23 @@ class CursorSdkSession implements AgentSession {
         undefined
       )
       .then((): RuntimeError | null => {
+        // 只有思考没有正文时补一条明确错误，避免把思考当最终答复
+        if (!context.sawText && !context.sawError && !queue.isFinished()) {
+          queue.push(
+            normalizeAgentEvent(
+              {
+                kind: 'error',
+                content:
+                  '当前 Cursor 通道未返回助手正文，请重试或切换到 cursor-agent 通道',
+                payload: {
+                  code: 'CURSOR_NO_ASSISTANT_TEXT',
+                  fallbackRuntime: 'acp',
+                },
+              },
+              { runId: context.runId }
+            )
+          );
+        }
         // 子进程若只回响应没发 done，也要保证迭代器正常收尾
         if (!queue.isFinished()) {
           queue.push(
@@ -783,7 +836,28 @@ class CursorSdkSession implements AgentSession {
       if (context.approvalReqIds.has(reqId)) return;
       context.approvalReqIds.add(reqId);
     }
-    context.queue.push(mapCursorNotification(type, rawEvent, context.runId));
+    // done 之前若只有思考没有正文，先补明确错误，避免把思考当最终答复
+    if (type === 'done' && !context.sawText && !context.sawError) {
+      context.sawError = true;
+      context.queue.push(
+        normalizeAgentEvent(
+          {
+            kind: 'error',
+            content:
+              '当前 Cursor 通道未返回助手正文，请重试或切换到 cursor-agent 通道',
+            payload: {
+              code: 'CURSOR_NO_ASSISTANT_TEXT',
+              fallbackRuntime: 'acp',
+            },
+          },
+          { runId: context.runId }
+        )
+      );
+    }
+    const mapped = mapCursorNotification(type, rawEvent, context.runId);
+    if (mapped.kind === 'text' && mapped.content?.trim()) context.sawText = true;
+    if (mapped.kind === 'error') context.sawError = true;
+    context.queue.push(mapped);
     if (type === 'done') context.queue.finish();
   }
 

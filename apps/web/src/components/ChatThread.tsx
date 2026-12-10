@@ -715,6 +715,7 @@ export function ChatThread({
       {/* 底部悬浮输入条 */}
       <ComposerBar
         api={api}
+        layout="chat"
         draft={draft}
         onDraftChange={onDraftChange}
         onSend={onSend}

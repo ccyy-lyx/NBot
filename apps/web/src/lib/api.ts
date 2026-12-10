@@ -722,10 +722,32 @@ export class NBotApiClient {
   }
 
   public listCodeSessions(
-    projectId?: string
+    projectId?: string,
+    archived = false
   ): Promise<{ items: CodeSessionDto[] }> {
-    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
-    return this.request(`/api/v1/code/sessions${qs}`);
+    const params = new URLSearchParams();
+    if (projectId) params.set('projectId', projectId);
+    if (archived) params.set('archived', '1');
+    const qs = params.toString();
+    return this.request(`/api/v1/code/sessions${qs ? `?${qs}` : ''}`);
+  }
+
+  public archiveCodeSession(sessionId: string): Promise<CodeSessionDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/archive`, {
+      method: 'POST',
+    });
+  }
+
+  public unarchiveCodeSession(sessionId: string): Promise<CodeSessionDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/unarchive`, {
+      method: 'POST',
+    });
+  }
+
+  public deleteCodeSession(sessionId: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/code/sessions/${sessionId}`, {
+      method: 'DELETE',
+    });
   }
 
   public createCodeSession(
@@ -893,6 +915,40 @@ export class NBotApiClient {
     return this.request(
       `/api/v1/code/sessions/${sessionId}/events?${qs.toString()}`
     );
+  }
+
+  /** S3：按 eventId 读取单条事件（结果卡展开完整输出） */
+  public getCodeSessionEvent(
+    sessionId: string,
+    eventId: string
+  ): Promise<CodeStreamReplayDto> {
+    const qs = new URLSearchParams({ eventId });
+    return this.request(
+      `/api/v1/code/sessions/${sessionId}/events?${qs.toString()}`
+    );
+  }
+
+  /** S9：只读预览当前技能会注入的工作流内容 */
+  public previewCodeInjection(body: {
+    skill?: string;
+    projectId?: string;
+    userPrompt?: string;
+  }): Promise<{
+    finalPrompt: string;
+    sources: string[];
+    bundleVersion: string;
+    detectedProjectRules: string[];
+    truncated: boolean;
+  }> {
+    return this.request('/api/v1/code/workflow/injection-preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** S7：全局待回答提问（刷新后铃铛不漏算其他会话） */
+  public listPendingCodeQuestions(): Promise<{ items: CodeQuestionDto[] }> {
+    return this.request('/api/v1/code/questions?status=pending');
   }
 
   /** S3：回答原生结构化提问 */

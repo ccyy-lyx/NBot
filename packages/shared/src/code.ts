@@ -464,16 +464,47 @@ export interface CodeSessionDto {
   /** 脱敏后的 provider 元数据（严禁含 token/凭据） */
   providerMeta?: Record<string, unknown>;
   agentSwitchedAt?: string | null;
+  /** 软归档时间；null = 未归档 */
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** 工具调用元数据（工具时间线与结果卡共用；脱敏后写入事件 payload） */
+export interface CodeToolMeta {
+  kind: 'command' | 'file' | 'mcp' | 'search' | 'subagent' | 'other';
+  /** MCP 服务名；非 MCP 为空 */
+  server?: string;
+  /** MCP 工具名 / 命令首行 / 搜索词 */
+  name?: string;
+  status?: 'running' | 'completed' | 'failed' | 'cancelled';
+  /** 非负；缺失不伪造 0 */
+  durationMs?: number;
+  risk?: 'read' | 'write' | 'unknown';
+  /** 脱敏后参数预览，≤2KB */
+  argumentsPreview?: string;
+  /** 脱敏后结果预览，≤4KB */
+  resultPreview?: string;
+  /** 任一预览被截断 */
+  truncated?: boolean;
 }
 
 /** Code 对话消息事件项 */
 export interface CodeMessageEventItem {
   kind: 'thought' | 'text' | 'tool_call' | 'diff' | 'approval' | 'error';
+  /** 指向 code_session_events.event_id；用于按需加载完整内容 */
+  eventId?: string;
+  /** provider 原始条目 ID；同一工具的 started/completed 用它合并 */
+  providerItemId?: string;
   title?: string;
   detail: string;
+  commandText?: string;
+  diffText?: string;
   targetPath?: string;
+  /** 内容形态：普通文本 / 二进制 / UTF-16；后两者前端按附件处理 */
+  contentKind?: 'text' | 'binary' | 'utf16';
+  /** 工具元数据；旧消息可能缺失，展示层按旧事件降级 */
+  tool?: CodeToolMeta;
   timestamp: string;
 }
 
@@ -560,7 +591,10 @@ export interface CodePermissionAuditDto {
     | 'denied'
     | 'rule_revoked'
     | 'agent_switched'
-    | 'permission_changed';
+    | 'permission_changed'
+    | 'code_session.archive'
+    | 'code_session.unarchive'
+    | 'code_session.delete';
   actionType: CodeApprovalActionType | null;
   targetPath: string | null;
   commandText: string | null;
@@ -767,8 +801,20 @@ export type CodeQuestionAnswerReq = z.infer<
 export const CodeEventsQuerySchema = z.object({
   afterSeq: z.coerce.number().int().min(0).default(0),
   limit: z.coerce.number().int().min(1).max(500).default(200),
+  /** 指定事件 ID 时只返回该条（用于按需加载完整输出） */
+  eventId: z.string().trim().max(128).optional(),
 });
 export type CodeEventsQuery = z.infer<typeof CodeEventsQuerySchema>;
+
+/** 注入只读预览请求 */
+export const CodeInjectionPreviewReqSchema = z.object({
+  skill: WorkflowSkillIdSchema.optional(),
+  projectId: z.string().uuid().optional(),
+  userPrompt: z.string().trim().max(2000).optional(),
+});
+export type CodeInjectionPreviewReq = z.infer<
+  typeof CodeInjectionPreviewReqSchema
+>;
 
 /** Worker 上报单条流事件时的载荷（Hub 负责分配 seq 与落库） */
 export interface CodeStreamIngestPayload {

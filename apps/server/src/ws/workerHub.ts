@@ -20,6 +20,7 @@ import {
   type CodeMessageEventItem,
   type CodeStreamEventDto,
   type CodeStreamEventKind,
+  type CodeToolMeta,
 } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
@@ -28,8 +29,119 @@ import type { ClientHub } from './clientHub.js';
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
 const RPC_TIMEOUT_MS = 20_000;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
+const MAX_EVENT_TEXT_BYTES = 64 * 1024;
+const MAX_EVENT_DIFF_BYTES = 256 * 1024;
+const MAX_SUMMARY_DETAIL_CHARS = 8 * 1024;
+const WORKFLOW_PREAMBLE_MARKER = '【NBot 内置编程工作流运行时指令';
+const WORKFLOW_USER_TASK_MARKER = '【主人原始任务指令】';
 const OFFLINE_INTERRUPT_NOTICE =
   '因开发电脑离线已中断，请检查本地改动后决定是否重试';
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * 防御层：运行时若把注入的工作流前言当作正文回传，从气泡与事件里移除。
+ * 只移除 NBot 自己生成的固定标记段，不误删正常回答。
+ */
+export function stripInjectedPreamble(text: string): string {
+  if (!text.includes(WORKFLOW_PREAMBLE_MARKER)) return text;
+  const start = text.indexOf(WORKFLOW_PREAMBLE_MARKER);
+  const endMarker = text.indexOf(WORKFLOW_USER_TASK_MARKER, start);
+  const end =
+    endMarker >= 0
+      ? endMarker + WORKFLOW_USER_TASK_MARKER.length
+      : text.length;
+  return `${text.slice(0, start)}${text.slice(end)}`.trim();
+}
+
+/** 按事件类型截断内容；消息摘要只保留 8KB 预览，完整内容按 eventId 读取 */
+export function capStreamContent(
+  text: string,
+  kind: CodeStreamEventKind,
+  toolKind?: string
+): { text: string; truncated: boolean; originalBytes?: number } {
+  if (!text) return { text, truncated: false };
+  const limit =
+    kind === 'diff' || toolKind === 'file'
+      ? MAX_EVENT_DIFF_BYTES
+      : MAX_EVENT_TEXT_BYTES;
+  // 按 UTF-8 字节判断，避免中文/emoji 超出标称 KB
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes <= limit) return { text, truncated: false };
+  let cut = text;
+  while (Buffer.byteLength(cut, 'utf8') > limit && cut.length > 0) {
+    cut = cut.slice(0, Math.floor(cut.length * 0.9));
+  }
+  return {
+    text: `${cut}\n…[已截断]`,
+    truncated: true,
+    originalBytes: bytes,
+  };
+}
+
+/** 终态正文：优先本轮累计正文，done 的「本轮完成」只当状态不覆盖正文 */
+export function resolveFinalTurnText(
+  kind: CodeStreamEventKind,
+  bufferText: string,
+  eventContent: string
+): string {
+  if (kind !== 'done' && kind !== 'error') return eventContent;
+  if (kind === 'error') {
+    return stripInjectedPreamble(
+      eventContent.trim() || bufferText.trim()
+    ).trim();
+  }
+  const statusOnly = /^(本轮完成|任务已完成|回合完成|Turn 结束)$/.test(
+    eventContent.trim()
+  );
+  const base =
+    bufferText.trim() ||
+    (statusOnly ? '' : eventContent.trim());
+  return stripInjectedPreamble(base).trim();
+}
+
+/** 识别二进制 / UTF-16 输出；这类内容不在文本卡里直接渲染 */
+export function detectContentKind(text: string): 'text' | 'binary' | 'utf16' {
+  if (!text) return 'text';
+  if (text.charCodeAt(0) === 0xfeff || text.startsWith('\uFFFE')) return 'utf16';
+  if (text.includes('\u0000')) return 'binary';
+  return 'text';
+}
+
+const SENSITIVE_KEY_PATTERN =
+  /token|secret|password|authorization|credential|api[_-]?key|private[_-]?key/i;
+
+/** 对事件 payload 做深度受限的脱敏与字段白名单，避免把 provider 原始对象整段落库 */
+function sanitizeEventPayload(value: unknown, depth = 0): unknown {
+  if (depth > 4) return undefined;
+  if (typeof value === 'string') return redactSensitiveText(value);
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 50)
+      .map((item) => sanitizeEventPayload(item, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (value && typeof value === 'object') {
+    const result: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>).slice(
+      0,
+      50
+    )) {
+      if (SENSITIVE_KEY_PATTERN.test(key)) continue;
+      const next = sanitizeEventPayload(item, depth + 1);
+      if (next !== undefined) result[key] = next;
+    }
+    return result;
+  }
+  return undefined;
+}
 
 interface PendingRpc {
   resolve: (data: unknown) => void;
@@ -676,38 +788,107 @@ export class WorkerHub {
     ).includes(rawKind as CodeStreamEventKind)
       ? (rawKind as CodeStreamEventKind)
       : 'tool_call';
-    const content = String(payload.content ?? '');
+    const rawContent = String(payload.content ?? '');
     const eventId =
       typeof payload.eventId === 'string' && payload.eventId.trim()
         ? payload.eventId.trim().slice(0, 128)
         : `hub-${crypto.randomUUID()}`;
     const timestamp = new Date().toISOString();
     const isTerminal = kind === 'done' || kind === 'error';
+    const toolPayload = asObject(asObject(payload.payload)?.tool);
+    const toolMeta =
+      toolPayload && typeof toolPayload.kind === 'string'
+        ? (toolPayload as unknown as CodeToolMeta)
+        : undefined;
+    const toolKind = toolMeta?.kind;
+    // 注入前言只可能出现在 text；防御运行时把它当正文回传
+    const content = kind === 'text' ? stripInjectedPreamble(rawContent) : rawContent;
+
+    const storedDiffText =
+      typeof payload.diffText === 'string'
+        ? capStreamContent(redactSensitiveText(payload.diffText), 'diff').text
+        : undefined;
+    const storedCommandText =
+      typeof payload.commandText === 'string'
+        ? redactSensitiveText(payload.commandText).slice(0, 2048)
+        : undefined;
+    const providerItemId =
+      typeof payload.providerItemId === 'string'
+        ? payload.providerItemId.slice(0, 128)
+        : undefined;
+    const safeToolMeta = toolMeta
+      ? {
+          ...toolMeta,
+          ...(toolMeta.name
+            ? { name: redactSensitiveText(toolMeta.name) }
+            : {}),
+          ...(toolMeta.argumentsPreview
+            ? { argumentsPreview: redactSensitiveText(toolMeta.argumentsPreview) }
+            : {}),
+          ...(toolMeta.resultPreview
+            ? { resultPreview: redactSensitiveText(toolMeta.resultPreview) }
+            : {}),
+        }
+      : undefined;
 
     let buf = this.sessionBuffers.get(sessionId);
     if (!buf) {
       buf = { text: '', events: [] };
       this.sessionBuffers.set(sessionId, buf);
     }
-    if (kind === 'thought' || kind === 'tool_call' || kind === 'diff') {
+    const capped = capStreamContent(redactSensitiveText(content), kind, toolKind);
+    const contentKind = detectContentKind(capped.text);
+    const previewText =
+      contentKind === 'text'
+        ? capped.text
+        : '[二进制/UTF-16 输出，已按附件处理]';
+    if (
+      kind === 'thought' ||
+      kind === 'tool_call' ||
+      kind === 'diff' ||
+      kind === 'error'
+    ) {
       if (buf.events.length < 200) {
         buf.events.push({
           kind,
-          detail: content.slice(0, 4000),
+          eventId,
+          providerItemId,
+          title:
+            typeof payload.title === 'string'
+              ? redactSensitiveText(payload.title)
+              : undefined,
+          detail: previewText.slice(0, MAX_SUMMARY_DETAIL_CHARS),
+          commandText: storedCommandText,
+          diffText: storedDiffText
+            ? storedDiffText.slice(0, MAX_SUMMARY_DETAIL_CHARS)
+            : undefined,
           targetPath:
             typeof payload.targetPath === 'string'
               ? payload.targetPath
               : undefined,
+          contentKind,
+          tool: safeToolMeta,
           timestamp,
         });
       }
     } else if (kind === 'text') {
-      if (buf.text.length < MAX_STREAM_BUFFER_BYTES) {
-        buf.text += content.slice(0, MAX_STREAM_BUFFER_BYTES - buf.text.length);
+      if (contentKind === 'text' && buf.text.length < MAX_STREAM_BUFFER_BYTES) {
+        buf.text += capped.text.slice(
+          0,
+          MAX_STREAM_BUFFER_BYTES - buf.text.length
+        );
       }
     }
 
-    const finalText = isTerminal ? (content || buf.text).trim() : content;
+    const finalCapped = isTerminal
+      ? capStreamContent(
+          resolveFinalTurnText(kind, buf.text, capped.text),
+          'text'
+        )
+      : capped;
+    const finalText = isTerminal
+      ? finalCapped.text.trim()
+      : finalCapped.text;
     const bufferedEvents = isTerminal ? buf.events : [];
     const extRef =
       typeof payload.externalSessionRef === 'string'
@@ -739,14 +920,24 @@ export class WorkerHub {
         );
         seq = Number(maxRows[0]?.max_seq ?? 0) + 1;
         const eventPayload: Record<string, unknown> = {
-          ...(typeof payload.payload === 'object' && payload.payload
-            ? (payload.payload as Record<string, unknown>)
-            : {}),
+          ...((sanitizeEventPayload(payload.payload) as
+            | Record<string, unknown>
+            | undefined) ?? {}),
           content: finalText,
-          title: payload.title,
+          contentKind,
+          ...(finalCapped.truncated
+            ? {
+                truncated: true,
+                originalBytes: finalCapped.originalBytes,
+              }
+            : {}),
+          title:
+            typeof payload.title === 'string'
+              ? redactSensitiveText(payload.title)
+              : undefined,
           targetPath: payload.targetPath,
-          diffText: payload.diffText,
-          commandText: payload.commandText,
+          diffText: storedDiffText,
+          commandText: storedCommandText,
           externalSessionRef: extRef ?? undefined,
         };
         await tx.query(
@@ -792,7 +983,7 @@ export class WorkerHub {
             [
               sessionId,
               kind === 'done' ? 'agent' : 'system',
-              finalText || '任务已完成',
+              finalText,
               JSON.stringify(bufferedEvents),
             ]
           );
@@ -850,17 +1041,23 @@ export class WorkerHub {
       eventId,
       kind,
       content: finalText,
-      title: typeof payload.title === 'string' ? payload.title : undefined,
+      title:
+        typeof payload.title === 'string'
+          ? redactSensitiveText(payload.title)
+          : undefined,
       targetPath:
         typeof payload.targetPath === 'string' ? payload.targetPath : undefined,
-      diffText:
-        typeof payload.diffText === 'string' ? payload.diffText : undefined,
-      commandText:
-        typeof payload.commandText === 'string' ? payload.commandText : undefined,
-      payload:
-        typeof payload.payload === 'object' && payload.payload
-          ? (payload.payload as Record<string, unknown>)
-          : undefined,
+      diffText: storedDiffText,
+      commandText: storedCommandText,
+      payload: {
+        ...((sanitizeEventPayload(payload.payload) as
+          | Record<string, unknown>
+          | undefined) ?? {}),
+        contentKind,
+        ...(finalCapped.truncated
+          ? { truncated: true, originalBytes: finalCapped.originalBytes }
+          : {}),
+      },
       runId: typeof payload.runId === 'string' ? payload.runId : null,
       providerItemId:
         typeof payload.providerItemId === 'string'

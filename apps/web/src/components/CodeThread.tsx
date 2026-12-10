@@ -12,12 +12,13 @@ import {
   FolderGit2,
   GitBranch,
   Lock,
+  MoreHorizontal,
   Paperclip,
   Square,
   Terminal,
   X,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useRef, useState, useMemo, useEffect } from 'react';
 import {
   BUILTIN_WORKFLOW_SKILLS,
   CODE_AGENT_DISPLAY_NAMES,
@@ -28,10 +29,12 @@ import {
   type CodeApprovalDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
+  type CodeMessageEventItem,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
   type CodeSessionDto,
   type CodeStreamEventDto,
+  type CodeToolMeta,
   type CodeWorkspaceStatusDto,
   type InjectWorkflowResp,
   type WorkflowSkillId,
@@ -44,6 +47,8 @@ import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { CodePlanPanel, type CodePlanStep } from './CodePlanPanel';
+import { CodeMessageProcess } from './CodeMessageProcess';
+import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
 import { CodeUsageBadge, type CodeUsageInfo } from './CodeUsageBadge';
@@ -68,6 +73,10 @@ export interface CodeThreadProps {
   /** S3：当前会话持久事件（计划/用量/子代理/提问/审批） */
   runtimeEvents?: CodeStreamEventDto[];
   streamingText?: string;
+  /** 流式思考；与正文分开，默认折叠，不拼进气泡 */
+  streamingThought?: string;
+  /** 按 eventId 读取单条完整事件（结果卡「展开完整输出」） */
+  onLoadEvent?: (eventId: string) => Promise<CodeStreamEventDto | null>;
   workflowSkills?: readonly WorkflowSkillMeta[];
   selectedWorkflowSkill: WorkflowSkillId;
   draft: string;
@@ -119,6 +128,12 @@ export interface CodeThreadProps {
   ) => Promise<void>;
   /** S5：分叉原生会话（OpenCode 等支持的通道） */
   onForkSession?: () => Promise<void>;
+  /** 会话生命周期：归档 / 删除 / 复制 ID */
+  onArchiveSession?: (sessionId: string) => void;
+  onDeleteSession?: (sessionId: string) => void;
+  onCopySessionId?: (sessionId: string) => void;
+  /** Cursor 无正文时：打开 cursor-agent 草稿（不自动重放上一轮） */
+  onFallbackCursorAgent?: () => void;
   /** S14 桌面端原生授权新本地目录后回调刷新状态 */
   onProjectsChanged?: () => void;
 }
@@ -134,6 +149,8 @@ export function CodeThread({
   questions = [],
   runtimeEvents = [],
   streamingText = '',
+  streamingThought = '',
+  onLoadEvent,
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
   selectedWorkflowSkill,
   draft,
@@ -156,6 +173,10 @@ export function CodeThread({
   onInjectWorkflow,
   onAnswerQuestion,
   onForkSession,
+  onArchiveSession,
+  onDeleteSession,
+  onCopySessionId,
+  onFallbackCursorAgent,
   onProjectsChanged,
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
@@ -168,6 +189,25 @@ export function CodeThread({
   const [runningSendMode, setRunningSendMode] = useState<'queue' | 'interrupt'>(
     'queue'
   );
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const headerMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (!headerMenuRef.current?.contains(event.target as Node)) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setHeaderMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [headerMenuOpen]);
   const workerOnline = Boolean(status?.online);
   const isRunning =
     activeSession?.status === 'running' ||
@@ -247,6 +287,52 @@ export function CodeThread({
   const subagentEvents = runtimeEvents.filter(
     (event) => event.kind === 'subagent'
   );
+
+  // 流式阶段：只取最近一轮的工具事件，避免把历史轮次混进“正在执行”
+  const liveProcessEvents = useMemo<CodeMessageEventItem[]>(() => {
+    const toolEvents = runtimeEvents.filter(
+      (event) =>
+        event.kind === 'tool_call' ||
+        event.kind === 'diff' ||
+        event.kind === 'error'
+    );
+    const lastRunId = [...toolEvents].reverse().find((event) => event.runId)?.runId;
+    const scoped = lastRunId
+      ? toolEvents.filter((event) => event.runId === lastRunId)
+      : toolEvents.slice(-50);
+    const mapped: CodeMessageEventItem[] = scoped.map((event) => ({
+      kind: event.kind as CodeMessageEventItem['kind'],
+      eventId: event.eventId,
+      providerItemId: event.providerItemId ?? undefined,
+      title: event.title,
+      detail: event.content ?? '',
+      commandText: event.commandText,
+      diffText: event.diffText,
+      targetPath: event.targetPath,
+      tool:
+        event.payload && typeof event.payload.tool === 'object'
+          ? (event.payload.tool as CodeToolMeta)
+          : undefined,
+      contentKind:
+        (event.payload?.contentKind as
+          | 'text'
+          | 'binary'
+          | 'utf16'
+          | undefined) ?? 'text',
+      timestamp: event.timestamp,
+    }));
+    if (streamingThought.trim()) {
+      return [
+        {
+          kind: 'thought',
+          detail: streamingThought,
+          timestamp: new Date().toISOString(),
+        },
+        ...mapped,
+      ];
+    }
+    return mapped;
+  }, [runtimeEvents, streamingThought]);
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
@@ -337,6 +423,51 @@ export function CodeThread({
               <span>接入工作流到项目</span>
             </button>
           )}
+          {activeSession &&
+            (onArchiveSession || onDeleteSession || onCopySessionId) && (
+              <div className="relative" ref={headerMenuRef}>
+                <button
+                  type="button"
+                  aria-label="会话操作"
+                  aria-haspopup="menu"
+                  onClick={() => setHeaderMenuOpen((value) => !value)}
+                  className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer"
+                  style={{
+                    borderColor: 'var(--border)',
+                    backgroundColor: 'var(--card-bg)',
+                    color: 'var(--text-2)',
+                  }}
+                >
+                  <MoreHorizontal size={14} />
+                </button>
+                {headerMenuOpen ? (
+                  <div
+                    className="absolute right-0 top-9 z-30 min-w-[160px] rounded-xl border p-1"
+                    style={{
+                      backgroundColor: 'var(--card-bg)',
+                      borderColor: 'var(--border)',
+                      boxShadow: 'var(--shadow-pop)',
+                    }}
+                  >
+                    <CodeSessionMenu
+                      session={activeSession}
+                      onArchive={() => {
+                        setHeaderMenuOpen(false);
+                        onArchiveSession?.(activeSession.id);
+                      }}
+                      onDelete={() => {
+                        setHeaderMenuOpen(false);
+                        onDeleteSession?.(activeSession.id);
+                      }}
+                      onCopy={() => {
+                        setHeaderMenuOpen(false);
+                        onCopySessionId?.(activeSession.id);
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            )}
           <WorkerStatusPopover
             status={status}
             onCreateSession={onCreateSession}
@@ -489,16 +620,27 @@ export function CodeThread({
         ) : (
           messages.map((msg) => {
             if (msg.senderType === 'system') {
+              if (!msg.content.trim() && msg.events.length === 0) return null;
               return (
-                <div
-                  key={msg.id}
-                  className="self-center text-xs px-3 py-1.5 rounded-full"
-                  style={{
-                    backgroundColor: 'var(--subtle-bg)',
-                    color: 'var(--text-2)',
-                  }}
-                >
-                  {msg.content}
+                <div key={msg.id} className="self-center flex flex-col items-center gap-1.5 max-w-[90%]">
+                  {msg.content.trim() ? (
+                    <div
+                      className="text-xs px-3 py-1.5 rounded-full"
+                      style={{
+                        backgroundColor: 'var(--subtle-bg)',
+                        color: 'var(--text-2)',
+                      }}
+                    >
+                      {msg.content}
+                    </div>
+                  ) : null}
+                  {msg.events.length > 0 ? (
+                    <CodeMessageProcess
+                      events={msg.events}
+                      endedAt={msg.createdAt}
+                      onLoadEvent={onLoadEvent}
+                    />
+                  ) : null}
                 </div>
               );
             }
@@ -549,37 +691,32 @@ export function CodeThread({
                   {CODE_AGENT_DISPLAY_NAMES[activeSession.agentId] ??
                     activeSession.agentId}
                 </span>
-                {msg.events.length > 0 && (
+                {msg.content.trim() ? (
                   <div
-                    className="rounded-2xl border px-3 py-2 text-[11px] flex flex-col gap-1"
+                    className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed whitespace-pre-wrap break-words"
                     style={{
-                      backgroundColor: 'var(--subtle-bg)',
-                      borderColor: 'var(--border-soft)',
-                      color: 'var(--text-2)',
+                      backgroundColor: 'var(--bot-bubble)',
+                      color: 'var(--bot-bubble-text)',
                     }}
                   >
-                    {msg.events.map((ev, i) => (
-                      <div key={i} className="truncate">
-                        [{ev.kind}] {ev.detail}
-                      </div>
-                    ))}
+                    {msg.content}
                   </div>
+                ) : null}
+                {msg.events.length > 0 && (
+                  <CodeMessageProcess
+                    events={msg.events}
+                    endedAt={msg.createdAt}
+                    onLoadEvent={onLoadEvent}
+                    onFallbackCursorAgent={onFallbackCursorAgent}
+                  />
                 )}
-                <div
-                  className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed whitespace-pre-wrap break-words"
-                  style={{
-                    backgroundColor: 'var(--bot-bubble)',
-                    color: 'var(--bot-bubble-text)',
-                  }}
-                >
-                  {msg.content}
-                </div>
               </div>
             );
           })
         )}
 
-        {(streamingText || isRunning) && activeSession && (
+        {(streamingText || streamingThought || isRunning) &&
+          activeSession && (
           <div className="self-start max-w-[90%] flex flex-col gap-1.5">
             <div className="flex items-center gap-2 pl-1">
               <span
@@ -605,6 +742,13 @@ export function CodeThread({
                 </button>
               )}
             </div>
+            {liveProcessEvents.length > 0 && (
+              <CodeMessageProcess
+                events={liveProcessEvents}
+                live
+                onLoadEvent={onLoadEvent}
+              />
+            )}
             {streamingText && (
               <div
                 className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm whitespace-pre-wrap break-words"
@@ -796,6 +940,8 @@ export function CodeThread({
 
           <ComposerBar
             api={api}
+            layout="code"
+            hasAttachments={attachments.length > 0}
             draft={draft}
             onDraftChange={onDraftChange}
             onSend={async (content, clientMsgId) => {
@@ -815,9 +961,15 @@ export function CodeThread({
               setAttachments([]);
               setAttachError(null);
             }}
-          disabled={!workerOnline || uploading}
-          disabledHint="主力电脑离线，请先开机连接（当前仅可浏览历史记录）"
-          placeholder="直接输入开发任务（免敲 /wf 命令，发送即按所选工作流执行）..."
+          disabled={
+            !workerOnline || uploading || Boolean(activeSession?.archivedAt)
+          }
+          disabledHint={
+            activeSession?.archivedAt
+              ? '该会话已归档，请先在「已归档」中恢复后再发送（历史仍可查看）'
+              : '主力电脑离线，请先开机连接（当前仅可浏览历史记录）'
+          }
+          placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."
           leftSlot={
             <div className="flex items-center gap-1.5 flex-wrap">
               <span

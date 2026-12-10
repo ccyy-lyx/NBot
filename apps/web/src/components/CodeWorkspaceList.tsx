@@ -6,6 +6,7 @@
  * 3) 没有工作区时给出添加引导，底部常驻「添加工作区」。
  */
 import {
+  Archive,
   ChevronDown,
   Folder,
   FolderGit2,
@@ -20,6 +21,7 @@ import {
   type AuthorizedProjectDto,
   type CodeSessionDto,
 } from '@nbot/shared';
+import { CodeSessionMenu } from './CodeSessionMenu';
 
 const COLLAPSED_STORAGE_KEY = 'nbot.code.collapsedWorkspaces';
 
@@ -74,6 +76,13 @@ export interface CodeWorkspaceListProps {
   onAddWorkspace: () => void;
   onInjectWorkflow: (projectId: string) => Promise<void>;
   onRemoveWorkspace: (projectId: string) => Promise<void>;
+  /** 归档 / 删除 / 复制会话 ID */
+  onArchiveSession?: (sessionId: string) => void;
+  onDeleteSession?: (sessionId: string) => void;
+  onCopySessionId?: (sessionId: string) => void;
+  /** 打开「已归档」抽屉与数量 */
+  archivedCount?: number;
+  onOpenArchived?: () => void;
   /** 主力电脑离线时置灰新建会话 / 添加工作区入口；历史浏览不受影响 */
   workerOnline?: boolean;
 }
@@ -87,13 +96,20 @@ export function CodeWorkspaceList({
   onAddWorkspace,
   onInjectWorkflow,
   onRemoveWorkspace,
+  onArchiveSession,
+  onDeleteSession,
+  onCopySessionId,
+  archivedCount = 0,
+  onOpenArchived,
   workerOnline = true,
 }: CodeWorkspaceListProps) {
   const offline = !workerOnline;
   const offlineHint = '主力电脑离线，连接后才能添加工作区或新建会话';
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(readCollapsed);
   const [menuWorkspaceId, setMenuWorkspaceId] = useState<string | null>(null);
+  const [menuSessionId, setMenuSessionId] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const sessionMenuRef = useRef<HTMLDivElement>(null);
 
   const sessionsByProject = useMemo(() => {
     const map = new Map<string, CodeSessionDto[]>();
@@ -136,6 +152,24 @@ export function CodeWorkspaceList({
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [menuWorkspaceId]);
+
+  useEffect(() => {
+    if (!menuSessionId) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (!sessionMenuRef.current?.contains(event.target as Node)) {
+        setMenuSessionId(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuSessionId(null);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [menuSessionId]);
 
   const toggleCollapsed = (projectId: string) => {
     setCollapsedIds((prev) => {
@@ -373,45 +407,95 @@ export function CodeWorkspaceList({
                     workspaceSessions.map((session) => {
                       const active = activeSessionId === session.id;
                       return (
-                        <button
-                          key={session.id}
-                          type="button"
-                          aria-current={active ? 'page' : undefined}
-                          data-nav-action="select-session"
-                          onClick={() => onSelectSession(session.id)}
-                          className="mx-1 ml-5 px-2 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer"
-                          style={{
-                            backgroundColor: active
-                              ? 'var(--active-row)'
-                              : 'transparent',
-                            color: active ? 'var(--text)' : 'var(--text-2)',
-                          }}
-                          title={`${session.title} · ${
-                            CODE_AGENT_DISPLAY_NAMES[session.agentId] ??
-                            session.agentId
-                          }`}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                        <div key={session.id} className="relative">
+                          <div
+                            className="mx-1 ml-5 rounded-lg flex items-center gap-2"
                             style={{
-                              backgroundColor: statusDotColor(session.status),
+                              backgroundColor: active ? 'var(--active-row)' : 'transparent',
                             }}
-                          />
-                          <span
-                            className={`flex-1 min-w-0 truncate text-[11.5px] ${
-                              active ? 'font-semibold' : ''
-                            }`}
                           >
-                            {session.title}
-                          </span>
-                          <span
-                            className="text-[9.5px] shrink-0"
-                            style={{ color: 'var(--muted)' }}
-                          >
-                            {formatSessionTime(session.updatedAt)}
-                          </span>
-                        </button>
+                            <button
+                              type="button"
+                              aria-current={active ? 'page' : undefined}
+                              data-nav-action="select-session"
+                              onClick={() => {
+                                setMenuSessionId(null);
+                                onSelectSession(session.id);
+                              }}
+                              className="flex-1 min-w-0 px-2 py-1.5 flex items-center gap-2 text-left cursor-pointer"
+                              style={{
+                                color: active ? 'var(--text)' : 'var(--text-2)',
+                              }}
+                              title={`${session.title} · ${
+                                CODE_AGENT_DISPLAY_NAMES[session.agentId] ??
+                                session.agentId
+                              }`}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{
+                                  backgroundColor: statusDotColor(session.status),
+                                }}
+                              />
+                              <span
+                                className={`flex-1 min-w-0 truncate text-[11.5px] ${
+                                  active ? 'font-semibold' : ''
+                                }`}
+                              >
+                                {session.title}
+                              </span>
+                              <span
+                                className="text-[9.5px] shrink-0"
+                                style={{ color: 'var(--muted)' }}
+                              >
+                                {formatSessionTime(session.updatedAt)}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="会话操作"
+                              aria-haspopup="menu"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setMenuSessionId((current) =>
+                                  current === session.id ? null : session.id
+                                );
+                              }}
+                              className="w-6 h-6 mr-1 rounded-md flex items-center justify-center shrink-0 cursor-pointer"
+                              style={{ color: 'var(--muted)' }}
+                            >
+                              <MoreHorizontal size={13} />
+                            </button>
+                          </div>
+                          {menuSessionId === session.id ? (
+                            <div
+                              ref={sessionMenuRef}
+                              className="absolute right-2 top-8 z-20 min-w-[150px] rounded-xl border p-1 shadow-lg"
+                              style={{
+                                backgroundColor: 'var(--card-bg)',
+                                borderColor: 'var(--border)',
+                                boxShadow: 'var(--shadow-pop)',
+                              }}
+                            >
+                              <CodeSessionMenu
+                                session={session}
+                                onArchive={() => {
+                                  setMenuSessionId(null);
+                                  onArchiveSession?.(session.id);
+                                }}
+                                onDelete={() => {
+                                  setMenuSessionId(null);
+                                  onDeleteSession?.(session.id);
+                                }}
+                                onCopy={() => {
+                                  setMenuSessionId(null);
+                                  onCopySessionId?.(session.id);
+                                }}
+                              />
+                            </div>
+                          ) : null}
+                        </div>
                       );
                     })
                   )}
@@ -421,6 +505,24 @@ export function CodeWorkspaceList({
           );
         })
       )}
+
+      {onOpenArchived ? (
+        <button
+          type="button"
+          onClick={onOpenArchived}
+          className="mt-1 w-full flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
+          style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+        >
+          <Archive size={13} />
+          <span>已归档</span>
+          <span
+            className="ml-auto min-w-[18px] h-[18px] px-1 rounded-full inline-flex items-center justify-center text-[10px]"
+            style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--muted)' }}
+          >
+            {archivedCount}
+          </span>
+        </button>
+      ) : null}
 
       <button
         type="button"

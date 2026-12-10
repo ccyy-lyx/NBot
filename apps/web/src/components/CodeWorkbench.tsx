@@ -3,7 +3,7 @@
  * 职责：根据是否处于新会话草稿态，切换 CodeDraftSession 与 CodeThread；
  * 草稿态提供面包屑与主机状态，活跃态沿用 CodeThread 的会话头与输入条。
  */
-import type { CodeAgentId } from '@nbot/shared';
+import type { CodeAgentId, RuntimeKind } from '@nbot/shared';
 import { CodeDraftSession, type CodeDraftCreateParams } from './CodeDraftSession';
 import { CodeThread, type CodeThreadProps } from './CodeThread';
 
@@ -11,6 +11,7 @@ export interface CodeWorkbenchProps extends CodeThreadProps {
   draftOpen: boolean;
   draftProjectId: string | null;
   draftAgentId: CodeAgentId | null;
+  draftRuntimeKind?: RuntimeKind | null;
   onAddWorkspace: () => void;
   onCreateDraftSession: (params: CodeDraftCreateParams) => Promise<void>;
 }
@@ -19,6 +20,7 @@ export function CodeWorkbench({
   draftOpen,
   draftProjectId,
   draftAgentId,
+  draftRuntimeKind,
   onAddWorkspace,
   onCreateDraftSession,
   ...threadProps
@@ -27,9 +29,11 @@ export function CodeWorkbench({
     return (
       <CodeDraftSession
         status={threadProps.status}
+        api={threadProps.api}
         workflowSkills={threadProps.workflowSkills}
         initialProjectId={draftProjectId}
         initialAgentId={draftAgentId}
+        initialRuntimeKind={draftRuntimeKind}
         onAddWorkspace={onAddWorkspace}
         onCreateAndSend={onCreateDraftSession}
         onLoadCapabilities={threadProps.onLoadCapabilities}

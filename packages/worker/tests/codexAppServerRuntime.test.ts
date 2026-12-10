@@ -382,6 +382,58 @@ describe('S2 Codex app-server 原生运行时契约', () => {
     });
     expect(command.kind).toBe('tool_call');
     expect(command.commandText).toBe('echo hi');
+    const commandTool = command.payload?.tool as {
+      kind?: string;
+      name?: string;
+      status?: string;
+    };
+    expect(commandTool.kind).toBe('command');
+    expect(commandTool.name).toBe('echo hi');
+    expect(commandTool.status).toBe('running');
+
+    const userMessage = normalizeCodexNotification('item/completed', {
+      item: {
+        id: 'user-1',
+        type: 'userMessage',
+        content: '【NBot 内置编程工作流运行时指令】不应显示',
+      },
+    });
+    expect(userMessage.kind).toBe('status');
+    expect(userMessage.content).toBeUndefined();
+    expect(userMessage.payload?.suppressed).toBe(true);
+
+    const mcp = normalizeCodexNotification('item/completed', {
+      item: {
+        id: 'mcp-1',
+        type: 'mcpToolCall',
+        server: 'github',
+        tool: 'search_repositories',
+        status: 'completed',
+        arguments: { token: 'Bearer abcdef123456' },
+        output: 'ok',
+      },
+    });
+    const mcpTool = mcp.payload?.tool as {
+      kind?: string;
+      server?: string;
+      name?: string;
+      status?: string;
+      risk?: string;
+      argumentsPreview?: string;
+    };
+    expect(mcpTool.kind).toBe('mcp');
+    expect(mcpTool.server).toBe('github');
+    expect(mcpTool.name).toBe('search_repositories');
+    expect(mcpTool.status).toBe('completed');
+    expect(mcpTool.risk).toBe('unknown');
+    expect(mcpTool.argumentsPreview).not.toContain('abcdef123456');
+
+    const search = normalizeCodexNotification('item/completed', {
+      item: { id: 'search-1', type: 'webSearch', query: 'nbot', status: 'completed' },
+    });
+    const searchTool = search.payload?.tool as { kind?: string; name?: string };
+    expect(searchTool.kind).toBe('search');
+    expect(searchTool.name).toBe('nbot');
 
     const diff = normalizeCodexNotification('item/completed', {
       item: {
@@ -425,5 +477,48 @@ describe('S2 Codex app-server 原生运行时契约', () => {
     });
     expect(unknown.kind).toBe('status');
     expect(unknown.payload?.method).toBe('provider/newThing');
+  });
+
+  it('工具预览脱敏并截断，diff 附带 file 元数据', () => {
+    const longArgs = 'a'.repeat(3000);
+    const truncated = normalizeCodexNotification('item/completed', {
+      item: {
+        id: 'mcp-long',
+        type: 'mcpToolCall',
+        server: 'github',
+        tool: 'run',
+        arguments: { token: 'ghp_abcdefghijklmnop', payload: longArgs },
+        output: 'done',
+      },
+    });
+    const tool = truncated.payload?.tool as {
+      argumentsPreview?: string;
+      truncated?: boolean;
+    };
+    expect(tool.argumentsPreview).toContain('[已截断]');
+    expect(tool.argumentsPreview).not.toContain('ghp_abcdefghijklmnop');
+    expect(tool.truncated).toBe(true);
+
+    const secretCommand = normalizeCodexNotification('item/completed', {
+      item: {
+        id: 'cmd-secret',
+        type: 'commandExecution',
+        command: 'curl -H "Authorization: Bearer sk-abcdefgh123456"',
+        output: 'ok',
+      },
+    });
+    expect(secretCommand.commandText).not.toContain('sk-abcdefgh123456');
+    expect(secretCommand.commandText).toContain('Bearer [REDACTED]');
+
+    const diff = normalizeCodexNotification('item/completed', {
+      item: {
+        id: 'diff-2',
+        type: 'fileChange',
+        changes: [{ path: 'src/b.ts', diff: '+b' }],
+      },
+    });
+    const diffTool = diff.payload?.tool as { kind?: string; status?: string };
+    expect(diffTool.kind).toBe('file');
+    expect(diffTool.status).toBe('completed');
   });
 });

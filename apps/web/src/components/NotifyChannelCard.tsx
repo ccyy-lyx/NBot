@@ -4,7 +4,7 @@
  * 1) 管理 ntfy / 飞书 / 企微 / 通用 Webhook 备用提醒（加密存储、脱敏展示、报错不阻塞主审批）；
  * 2) 绑定本地 coding_flow 源目录并支持「一键刷新内置工作流」（缺核心文件保留旧副本并报明缺失原因）。
  */
-import { Bell, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Bell, Eye, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type {
   NotifyChannelDto,
@@ -13,6 +13,7 @@ import type {
 } from '@nbot/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError } from '../lib/api';
+import { InjectionPreviewModal } from './InjectionPreviewModal';
 
 const CHANNEL_LABEL: Record<NotifyChannelType, string> = {
   ntfy: 'ntfy 推送',
@@ -36,6 +37,7 @@ export function NotifyChannelCard({
   const [refreshingWf, setRefreshingWf] = useState(false);
   const [wfNotice, setWfNotice] = useState<string | null>(null);
   const [wfError, setWfError] = useState<string | null>(null);
+  const [injectOpen, setInjectOpen] = useState(false);
 
   const [channelType, setChannelType] =
     useState<NotifyChannelType>('feishu_webhook');
@@ -160,6 +162,18 @@ export function NotifyChannelCard({
             {new Date(workflowBundle.refreshedAt).toLocaleString('zh-CN')}
           </div>
         )}
+
+        <div>
+          <button
+            type="button"
+            onClick={() => setInjectOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+          >
+            <Eye size={12} />
+            查看注入内容（只读）
+          </button>
+        </div>
 
         <div className="flex gap-2">
           <input
@@ -348,6 +362,11 @@ export function NotifyChannelCard({
           </button>
         </form>
       </section>
+
+      <InjectionPreviewModal
+        open={injectOpen}
+        onClose={() => setInjectOpen(false)}
+      />
     </div>
   );
 }

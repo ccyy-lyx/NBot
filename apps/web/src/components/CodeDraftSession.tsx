@@ -11,7 +11,9 @@ import {
   Folder,
   FolderPlus,
   Lock,
+  Mic,
   Shield,
+  Square,
   Terminal,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -25,10 +27,13 @@ import {
   type CodeModelOptionSelection,
   type CodePermissionMode,
   type CodeWorkspaceStatusDto,
+  type RuntimeKind,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
+import type { NBotApiClient } from '../lib/api';
 import { ApiClientError } from '../lib/api';
 import { CodeModelPicker, defaultSelectionsForModel } from './CodeModelPicker';
 import { MobileSheet } from './MobileSheet';
@@ -45,13 +50,17 @@ export interface CodeDraftCreateParams {
   title: string;
   content: string;
   clientMsgId: string;
+  runtimeKind?: RuntimeKind;
 }
 
 export interface CodeDraftSessionProps {
   status: CodeWorkspaceStatusDto | null;
+  /** 语音转写需要；未传时保留麦克风但会提示不可用（测试/裸组件） */
+  api?: NBotApiClient;
   workflowSkills?: readonly WorkflowSkillMeta[];
   initialProjectId?: string | null;
   initialAgentId?: CodeAgentId | null;
+  initialRuntimeKind?: RuntimeKind | null;
   onAddWorkspace: () => void;
   onCreateAndSend: (params: CodeDraftCreateParams) => Promise<void>;
   /** 按需读取模型目录；打开/切换助手时调用，失败不阻塞发送 */
@@ -99,9 +108,11 @@ const fieldStyle = {
 
 export function CodeDraftSession({
   status,
+  api,
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
   initialProjectId,
   initialAgentId,
+  initialRuntimeKind,
   onAddWorkspace,
   onCreateAndSend,
   onLoadCapabilities,
@@ -131,6 +142,21 @@ export function CodeDraftSession({
   const [workspaceSheetOpen, setWorkspaceSheetOpen] = useState(false);
   const initialProjectAppliedRef = useRef<string | null>(null);
   const isCompact = useIsCompactViewport();
+  const {
+    recording,
+    transcribing,
+    voiceError,
+    startRecording,
+    stopRecording,
+  } = useVoiceRecorder({
+    api: api ?? ({} as NBotApiClient),
+    onTranscript: (text) => {
+      setContent((current) =>
+        current.trim() ? `${current.trimEnd()} ${text}` : text
+      );
+      setError(null);
+    },
+  });
 
   const agentStatuses = useMemo(
     () =>
@@ -302,6 +328,7 @@ export function CodeDraftSession({
         title: title || `${currentProject.name} · ${CODE_AGENT_DISPLAY_NAMES[agentId]}`,
         content: trimmed,
         clientMsgId: makeClientMsgId(),
+        runtimeKind: initialRuntimeKind ?? undefined,
       });
     } catch (err) {
       setError(
@@ -518,13 +545,14 @@ export function CodeDraftSession({
                     setError(null);
                   }}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === 'Enter' && !event.shiftKey) {
                       event.preventDefault();
                       void handleSend();
                     }
                   }}
                   rows={3}
-                  placeholder="描述你要完成的开发任务，例如：修复登录接口在 token 过期时返回 500 的问题，并补一条回归测试…"
+                  placeholder="描述你要完成的开发任务（@ 引用文件，$ 使用技能，/ 输入命令）…"
                   className="w-full resize-none bg-transparent outline-none text-sm leading-relaxed"
                   style={{ color: 'var(--text)' }}
                 />
@@ -655,6 +683,38 @@ export function CodeDraftSession({
 
                   <button
                     type="button"
+                    aria-label={
+                      transcribing
+                        ? '正在转文字'
+                        : recording
+                          ? '松开结束说话'
+                          : '按住说话'
+                    }
+                    disabled={!online || submitting || transcribing || !api}
+                    onPointerDown={() => {
+                      if (!online || !api) return;
+                      void startRecording();
+                    }}
+                    onPointerUp={() => stopRecording()}
+                    onPointerCancel={() => stopRecording()}
+                    onPointerLeave={() => {
+                      if (recording) stopRecording();
+                    }}
+                    className="w-8 h-8 rounded-full border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+                    style={{
+                      backgroundColor: recording
+                        ? 'var(--orange-soft)'
+                        : 'var(--subtle-bg)',
+                      borderColor: recording ? 'var(--orange)' : 'var(--border)',
+                      color: recording ? 'var(--orange)' : 'var(--text)',
+                    }}
+                    title="按住说话（转文字先填入输入框确认）"
+                  >
+                    {recording ? <Square size={12} /> : <Mic size={14} />}
+                  </button>
+
+                  <button
+                    type="button"
                     aria-label="发送第一条任务"
                     disabled={!canSend}
                     onClick={() => void handleSend()}
@@ -710,6 +770,20 @@ export function CodeDraftSession({
               }}
             >
               {error}
+            </div>
+          )}
+
+          {voiceError && (
+            <div
+              role="alert"
+              className="rounded-2xl border px-3 py-2 text-xs text-center"
+              style={{
+                backgroundColor: 'var(--red-soft)',
+                color: 'var(--red)',
+                borderColor: 'var(--red-border)',
+              }}
+            >
+              {voiceError}
             </div>
           )}
         </div>

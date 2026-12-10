@@ -41,6 +41,8 @@ export interface SidebarItem {
   groupBots?: GroupAvatarItem[];
   /** 会话类型；旧调用方未传时按是否带群助手头像回退判断 */
   kind?: 'dm' | 'group';
+  /** 该条目属于哪个模式；Chat 只显示 chat，Code 只显示 code */
+  mode?: 'chat' | 'code';
   /** 当前用户自己的置顶时间；为空表示未置顶（每人独立） */
   pinnedAt?: string | null;
   group: 'code_pending' | 'active' | 'chat';
@@ -80,6 +82,15 @@ export interface SidebarProps {
 }
 
 type ConversationFilter = 'all' | 'dm' | 'group' | 'bot';
+
+/** 只保留当前模式可见的条目；旧条目没有 mode 时保持兼容 */
+export function filterSidebarItemsByMode(
+  items: SidebarItem[],
+  activeNav: 'chat' | 'code' | 'settings'
+): SidebarItem[] {
+  const mode: 'chat' | 'code' = activeNav === 'code' ? 'code' : 'chat';
+  return items.filter((item) => !item.mode || item.mode === mode);
+}
 
 const FILTER_STORAGE_KEY = 'nbot.sidebar.conversationFilter';
 
@@ -216,7 +227,8 @@ export function Sidebar({
     onSelectItem(id);
   };
 
-  const chatItems = items.filter((item) => item.group === 'chat');
+  const visibleItems = filterSidebarItemsByMode(items, activeNav);
+  const chatItems = visibleItems.filter((item) => item.group === 'chat');
   const pinnedChatItems = chatItems
     .filter((item) => Boolean(item.pinnedAt))
     .sort(
@@ -236,10 +248,10 @@ export function Sidebar({
           (item) => filter === 'all' || itemKind(item) === filter
         );
   const pendingItems = isOwner
-    ? items.filter((item) => item.group === 'code_pending')
+    ? visibleItems.filter((item) => item.group === 'code_pending')
     : [];
   const activeItems = isOwner
-    ? items.filter((item) => item.group === 'active')
+    ? visibleItems.filter((item) => item.group === 'active')
     : [];
 
   useEffect(() => {

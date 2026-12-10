@@ -3,6 +3,7 @@
  * 职责：把 item/*、turn/*、usage、子代理/子线程等通知映射为统一 AgentEvent；
  * 保留 item.id 作为 providerItemId、子线程父线程作为 parentId，未知通知降级为 status 不吞掉。
  */
+import { redactSensitiveText, type CodeToolMeta } from '@nbot/shared';
 import type { AgentEvent, AgentEventKind } from './types.js';
 import { createEventId, normalizeAgentEvent } from './eventNormalizer.js';
 
@@ -158,15 +159,156 @@ function normalizePlanEntries(value: unknown): Array<Record<string, unknown>> {
   });
 }
 
+const ARG_PREVIEW_LIMIT = 2048;
+const RESULT_PREVIEW_LIMIT = 4096;
+
+/** 把任意参数/结果转成可读预览，统一脱敏并截断 */
+function makeToolPreview(
+  value: unknown,
+  limit: number
+): { text?: string; truncated: boolean } {
+  if (value === undefined || value === null || value === '') {
+    return { truncated: false };
+  }
+  let raw: string;
+  if (typeof value === 'string') {
+    raw = value;
+  } else {
+    try {
+      raw = JSON.stringify(value);
+    } catch {
+      raw = String(value);
+    }
+  }
+  const redacted = redactSensitiveText(raw);
+  if (redacted.length <= limit) {
+    return { text: redacted, truncated: false };
+  }
+  return { text: `${redacted.slice(0, limit)}…[已截断]`, truncated: true };
+}
+
+function toolKindFromItemType(itemType: string): CodeToolMeta['kind'] {
+  if (
+    itemType.includes('commandexecution') ||
+    itemType.includes('command') ||
+    itemType.includes('shellexecution') ||
+    itemType.includes('terminal')
+  ) {
+    return 'command';
+  }
+  if (
+    itemType.includes('filechange') ||
+    itemType.includes('file_change') ||
+    itemType.includes('patch') ||
+    itemType.includes('diff')
+  ) {
+    return 'file';
+  }
+  if (itemType.includes('mcp')) return 'mcp';
+  if (itemType.includes('websearch') || itemType.includes('search')) return 'search';
+  if (itemType.includes('subagent') || itemType.includes('collab') || itemType === 'agent') {
+    return 'subagent';
+  }
+  return 'other';
+}
+
+function toolStatusFromItem(
+  status: string | null,
+  phase: 'started' | 'completed' | 'updated'
+): CodeToolMeta['status'] {
+  const normalized = (status ?? '').toLowerCase();
+  if (normalized === 'in_progress' || normalized === 'running') return 'running';
+  if (normalized === 'success' || normalized === 'completed' || normalized === 'finished') {
+    return 'completed';
+  }
+  if (normalized === 'error' || normalized === 'failed') return 'failed';
+  if (normalized === 'canceled' || normalized === 'cancelled' || normalized === 'aborted') {
+    return 'cancelled';
+  }
+  if (phase === 'started') return 'running';
+  if (phase === 'completed') return 'completed';
+  return undefined;
+}
+
+/** 从 Codex item 提取工具元数据；缺失字段不伪造 0，只保留真实值 */
+function buildToolMeta(params: {
+  item: Record<string, unknown>;
+  itemType: string;
+  phase: 'started' | 'completed' | 'updated';
+  status: string | null;
+  text: string | null;
+  commandText: string | null;
+  diffText: string | null;
+}): CodeToolMeta {
+  const { item, itemType, phase, status, text, commandText, diffText } = params;
+  const kind = toolKindFromItemType(itemType);
+  const annotations = asRecord(item.annotations);
+  const args = makeToolPreview(
+    item.arguments ?? item.input ?? item.params ?? item.args,
+    ARG_PREVIEW_LIMIT
+  );
+  const result = makeToolPreview(
+    item.result ??
+      item.output ??
+      item.aggregatedOutput ??
+      (kind === 'file' ? diffText : undefined) ??
+      text,
+    RESULT_PREVIEW_LIMIT
+  );
+  const server =
+    asString(item.server) ?? asString(item.serverName) ?? asString(item.mcpServer) ?? undefined;
+  const rawName =
+    asString(item.tool) ??
+    asString(item.toolName) ??
+    asString(item.name) ??
+    (kind === 'command' ? commandText?.split(/\r?\n/)[0]?.slice(0, 120) : undefined) ??
+    (kind === 'search' ? asString(item.query) ?? undefined : undefined);
+  const name = rawName ? redactSensitiveText(rawName) : undefined;
+  const readOnly =
+    item.readOnlyHint === true ||
+    item.readOnly === true ||
+    annotations?.readOnlyHint === true;
+  const destructive =
+    item.destructiveHint === true ||
+    item.destructive === true ||
+    annotations?.destructiveHint === true;
+  const risk =
+    readOnly ? 'read' : destructive ? 'write' : kind === 'mcp' ? 'unknown' : undefined;
+
+  const tool: CodeToolMeta = { kind };
+  if (server) tool.server = server;
+  if (name) tool.name = name;
+  const normalizedStatus = toolStatusFromItem(status, phase);
+  if (normalizedStatus) tool.status = normalizedStatus;
+  const duration = pickNumber(item, ['durationMs', 'duration_ms', 'duration']);
+  if (duration !== undefined && duration >= 0) tool.durationMs = duration;
+  if (risk) tool.risk = risk;
+  if (args.text) tool.argumentsPreview = args.text;
+  if (result.text) tool.resultPreview = result.text;
+  if (args.truncated || result.truncated) tool.truncated = true;
+  return tool;
+}
+
+
 function makeEvent(
   raw: Partial<AgentEvent> & { kind: AgentEventKind },
   context: CodexNormalizeContext
 ): AgentEvent {
-  return normalizeAgentEvent(raw, {
-    runId: context.runId ?? undefined,
-    providerItemId: raw.providerItemId ?? undefined,
-    parentId: raw.parentId ?? undefined,
-  });
+  return normalizeAgentEvent(
+    {
+      ...raw,
+      ...(raw.content ? { content: redactSensitiveText(raw.content) } : {}),
+      ...(raw.title ? { title: redactSensitiveText(raw.title) } : {}),
+      ...(raw.commandText
+        ? { commandText: redactSensitiveText(raw.commandText) }
+        : {}),
+    },
+    {
+      runId: context.runId ?? undefined,
+      providerItemId: raw.providerItemId ?? undefined,
+      parentId: raw.parentId ?? undefined,
+    }
+  );
 }
 
 /** 归一 item/*：按 item.type 映射文本、思考、工具、diff、计划与子代理 */
@@ -231,11 +373,17 @@ function normalizeItemEvent(
   let commandText: string | null = null;
   let eventTitle: string | undefined = title ?? undefined;
 
-  if (
+  if (itemType.includes('usermessage')) {
+    // Codex 会把本轮用户输入（含 NBot 注入的工作流全文）作为 item 回传；
+    // 它不是助手正文，必须降级为内部 status，避免把注入内容显示进会话。
+    kind = 'status';
+    content = undefined;
+    payload.suppressed = true;
+    eventTitle = undefined;
+  } else if (
     itemType.includes('agentmessage') ||
     itemType === 'message' ||
-    itemType.includes('assistant') ||
-    itemType.includes('usermessage')
+    itemType.includes('assistant')
   ) {
     kind = 'text';
     content = text ?? undefined;
@@ -311,6 +459,21 @@ function normalizeItemEvent(
     kind = text ? 'text' : 'tool_call';
     content = text ?? title ?? undefined;
     payload.status = status ?? phase;
+  }
+
+  // 工具/diff/子代理事件附统一元数据；text/thought/plan/status 不带
+  if (kind === 'tool_call' || kind === 'diff' || kind === 'subagent') {
+    const tool = buildToolMeta({
+      item,
+      itemType,
+      phase,
+      status,
+      text,
+      commandText,
+      diffText,
+    });
+    payload.tool = tool;
+    if (tool.status) payload.status = tool.status;
   }
 
   return makeEvent(

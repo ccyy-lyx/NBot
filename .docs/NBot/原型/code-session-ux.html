@@ -1,0 +1,752 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NBot Code 会话体验原型（可丢弃确认件）</title>
+<style>
+  :root{
+    --outer-bg:#efeff2; --sidebar-bg:#f7f7f8; --canvas-bg:#fff; --card-bg:#fff;
+    --subtle-bg:#f3f3f5; --active-row:#eaeaed; --hover-row:#efeff2;
+    --border:#e8e8ec; --border-soft:rgba(0,0,0,.06); --text:#111114; --text-2:#52525b;
+    --muted:#8e8e93; --ink-btn:#141417; --ink-btn-text:#fff;
+    --user-bubble:#18181b; --user-bubble-text:#fff; --bot-bubble:#f3f3f5; --bot-bubble-text:#18181b;
+    --link-blue:#2563eb; --orange:#ea7a1f; --orange-soft:#fff4e8; --green:#16a34a; --green-soft:#ecfdf3;
+    --red:#dc2626; --red-soft:#fef2f2; --red-border:#fecaca; --warn-bg:#fffbeb; --warn-text:#92400e; --warn-border:#f59e0b;
+    --code-bg:#14161a; --code-head:#1e2128; --code-text:#eceff4; --code-muted:#8b93a1;
+    --shadow-pill:0 2px 10px rgba(0,0,0,.06); --shadow-pop:0 12px 36px rgba(0,0,0,.12);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--outer-bg);color:var(--text);font-size:14px}
+  button{font:inherit;color:inherit}
+  .proto-bar{position:sticky;top:0;z-index:99;display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:8px 16px;background:#1e293b;color:#f8fafc;font-size:12.5px}
+  .proto-bar strong{font-size:12.5px}
+  .proto-bar .group{display:flex;gap:6px;align-items:center}
+  .proto-bar button{padding:4px 10px;border-radius:7px;border:1px solid #475569;background:#334155;color:#fff;cursor:pointer}
+  .proto-bar button.active{background:#2563eb;border-color:#2563eb}
+  .proto-bar label{display:flex;gap:6px;align-items:center;cursor:pointer}
+  .proto-bar .hint{color:#94a3b8;font-size:11.5px}
+
+  .stage{padding:18px;display:flex;justify-content:center}
+  .app{width:100%;max-width:1200px;height:calc(100vh - 118px);min-height:640px;display:grid;grid-template-columns:260px minmax(0,1fr);
+    border:1px solid var(--border);border-radius:18px;overflow:hidden;background:var(--canvas-bg);box-shadow:0 18px 50px rgba(0,0,0,.08)}
+  .app.mobile{width:390px;max-width:390px;grid-template-columns:1fr}
+  .app.mobile .sidebar{display:none}
+  .app.mobile .mobile-head{display:flex}
+  .app.mobile .main{padding-bottom:0}
+  .sidebar{background:var(--sidebar-bg);border-right:1px solid var(--border);display:flex;flex-direction:column;min-width:0}
+  .side-head{padding:14px 14px 8px;display:flex;align-items:center;gap:8px;justify-content:space-between}
+  .brand{display:flex;align-items:center;gap:8px;font-weight:800;letter-spacing:.2px}
+  .brand .logo{width:22px;height:22px;border-radius:7px;background:var(--ink-btn);color:var(--ink-btn-text);display:grid;place-items:center;font-size:12px}
+  .mode-switch{display:flex;gap:4px;background:var(--subtle-bg);border-radius:999px;padding:3px;margin:0 14px 10px}
+  .mode-switch button{flex:1;border:0;background:transparent;padding:5px 8px;border-radius:999px;font-size:11.5px;font-weight:700;color:var(--text-2);cursor:pointer}
+  .mode-switch button.active{background:var(--card-bg);color:var(--text);box-shadow:var(--shadow-pill)}
+  .side-scroll{flex:1;overflow:auto;padding:0 10px 10px}
+  .side-label{display:flex;align-items:center;justify-content:space-between;font-size:10.5px;font-weight:800;letter-spacing:.4px;color:var(--muted);padding:8px 6px 5px;text-transform:uppercase}
+  .ws{border-radius:12px;padding:4px 4px 6px}
+  .ws-head{display:flex;align-items:center;gap:6px;padding:6px 6px;font-size:12px;font-weight:700;color:var(--text-2)}
+  .ws-head .dot{width:7px;height:7px;border-radius:50%;background:var(--green)}
+  .ws-head .count{margin-left:auto;color:var(--muted);font-weight:600;font-size:10.5px}
+  .session-row{display:flex;align-items:center;gap:6px;padding:6px 8px 6px 18px;border-radius:9px;cursor:pointer;position:relative}
+  .session-row:hover{background:var(--hover-row)}
+  .session-row.active{background:var(--active-row)}
+  .session-row .sdot{width:6px;height:6px;border-radius:50%;background:var(--muted);flex:none}
+  .session-row .sdot.running{background:var(--green)}
+  .session-row .sdot.waiting{background:var(--orange)}
+  .session-row .stitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:var(--text-2)}
+  .session-row.active .stitle{color:var(--text);font-weight:700}
+  .session-row .stime{font-size:9.5px;color:var(--muted);flex:none}
+  .row-menu-btn{border:0;background:transparent;width:20px;height:20px;border-radius:6px;display:none;place-items:center;cursor:pointer;color:var(--muted)}
+  .session-row:hover .row-menu-btn,.session-row.menu-open .row-menu-btn{display:grid}
+  .session-row:hover .stime,.session-row.menu-open .stime{display:none}
+  .row-menu{position:absolute;right:2px;top:26px;z-index:20;min-width:132px;background:var(--card-bg);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow-pop);padding:4px;display:none}
+  .session-row.menu-open .row-menu{display:block}
+  .row-menu button{display:flex;width:100%;align-items:center;gap:7px;border:0;background:transparent;text-align:left;padding:7px 9px;border-radius:8px;font-size:11.5px;cursor:pointer}
+  .row-menu button:hover{background:var(--subtle-bg)}
+  .row-menu button.danger{color:var(--red)}
+  .archived-entry{margin:10px 6px 0;display:flex;align-items:center;gap:7px;padding:8px 10px;border-radius:10px;border:1px dashed var(--border);background:transparent;color:var(--text-2);font-size:11.5px;font-weight:700;cursor:pointer;width:calc(100% - 12px)}
+  .archived-entry .badge{margin-left:auto;min-width:18px;height:18px;border-radius:999px;background:var(--subtle-bg);display:grid;place-items:center;font-size:10px;color:var(--muted)}
+  .side-foot{padding:10px 14px;border-top:1px solid var(--border);display:flex;gap:8px;align-items:center;font-size:11px;color:var(--muted)}
+  .side-foot .online{width:7px;height:7px;border-radius:50%;background:var(--green)}
+  .side-foot .bell{margin-left:auto;position:relative;width:28px;height:28px;border-radius:50%;border:1px solid var(--border);background:var(--card-bg);display:grid;place-items:center;cursor:pointer}
+  .side-foot .bell .n{position:absolute;top:-4px;right:-4px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--red);color:#fff;font-size:9.5px;font-weight:800;display:grid;place-items:center}
+  .chat-list .chat-row{display:flex;align-items:center;gap:8px;padding:8px 8px;border-radius:9px;cursor:pointer;font-size:11.5px;color:var(--text-2)}
+  .chat-list .chat-row:hover{background:var(--hover-row)}
+  .chat-list .avatar{width:22px;height:22px;border-radius:50%;background:var(--subtle-bg);display:grid;place-items:center;font-size:10px;font-weight:800;color:var(--text-2);flex:none}
+  .chat-list .meta{margin-left:auto;font-size:9.5px;color:var(--muted)}
+  .chat-list .code-hidden-hint{margin:10px 6px 0;padding:9px 10px;border-radius:10px;background:var(--subtle-bg);color:var(--muted);font-size:10.5px;line-height:1.45}
+
+  .main{display:flex;flex-direction:column;min-width:0;background:var(--canvas-bg);position:relative}
+  .mobile-head{display:none;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--border);font-size:11.5px}
+  .mobile-head .crumb{display:flex;gap:4px;align-items:center;min-width:0;flex:1;color:var(--muted)}
+  .mobile-head .crumb b{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mobile-head .bell{position:relative;width:28px;height:28px;border-radius:50%;border:1px solid var(--border);background:var(--card-bg);display:grid;place-items:center;cursor:pointer}
+  .mobile-head .bell .n{position:absolute;top:-3px;right:-3px;min-width:15px;height:15px;border-radius:999px;background:var(--red);color:#fff;font-size:9px;display:grid;place-items:center;font-weight:800}
+  .thread-head{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--border);min-height:48px}
+  .thread-head .back{border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:12px}
+  .thread-head .title{font-weight:800;font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .thread-head .sub{color:var(--muted);font-size:10.5px;white-space:nowrap}
+  .thread-head .spacer{flex:1}
+  .pill{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--card-bg);font-size:10.5px;font-weight:700;color:var(--text-2);white-space:nowrap}
+  .pill.subtle{background:var(--subtle-bg);border-color:transparent}
+  .pill.green{background:var(--green-soft);color:var(--green);border-color:transparent}
+  .pill.orange{background:var(--orange-soft);color:var(--orange);border-color:transparent}
+  .pill.red{background:var(--red-soft);color:var(--red);border-color:var(--red-border)}
+  .more-wrap{position:relative}
+  .more-btn{width:30px;height:30px;border-radius:50%;border:1px solid var(--border);background:var(--card-bg);cursor:pointer;font-weight:800;letter-spacing:1px;color:var(--text-2)}
+  .more-menu{position:absolute;right:0;top:36px;z-index:30;min-width:170px;background:var(--card-bg);border:1px solid var(--border);border-radius:13px;box-shadow:var(--shadow-pop);padding:5px;display:none}
+  .more-wrap.open .more-menu{display:block}
+  .more-menu button{display:flex;width:100%;align-items:center;gap:8px;border:0;background:transparent;text-align:left;padding:8px 10px;border-radius:9px;font-size:12px;cursor:pointer}
+  .more-menu button:hover{background:var(--subtle-bg)}
+  .more-menu button.danger{color:var(--red)}
+  .more-menu .sep{height:1px;background:var(--border);margin:4px 6px}
+
+  .messages{flex:1;overflow:auto;padding:16px 18px 26px;display:flex;flex-direction:column;gap:14px}
+  .msg{display:flex;flex-direction:column;gap:6px;max-width:86%}
+  .msg.user{align-self:flex-end;align-items:flex-end}
+  .msg.agent{align-self:flex-start;align-items:flex-start}
+  .msg .who{font-size:10.5px;font-weight:800;color:var(--link-blue);padding-left:3px}
+  .msg .tagrow{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+  .tag{font-size:9.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:var(--subtle-bg);color:var(--text-2)}
+  .tag.inject{background:var(--green-soft);color:var(--green)}
+  .bubble{padding:10px 14px;border-radius:20px;font-size:13px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+  .user .bubble{background:var(--user-bubble);color:var(--user-bubble-text);border-bottom-right-radius:6px}
+  .agent .bubble{background:var(--bot-bubble);color:var(--bot-bubble-text);border-bottom-left-radius:6px}
+  .summary{border:1px solid var(--border);background:var(--card-bg);border-radius:13px;padding:9px 11px;font-size:11.5px;color:var(--text-2);box-shadow:var(--shadow-pill);width:min(560px,100%)}
+  .summary-head{display:flex;align-items:center;gap:8px;cursor:pointer}
+  .summary-head .chev{transition:transform .15s;color:var(--muted);font-size:10px}
+  .summary.open .summary-head .chev{transform:rotate(90deg)}
+  .summary-title{font-weight:800;color:var(--text)}
+  .summary-metrics{display:flex;gap:8px;flex-wrap:wrap;color:var(--muted);font-size:10.5px}
+  .summary-body{display:none;border-top:1px solid var(--border);margin-top:8px;padding-top:8px;flex-direction:column;gap:7px}
+  .summary.open .summary-body{display:flex}
+  .tool-row{border:1px solid var(--border-soft);border-radius:10px;padding:7px 9px;background:var(--subtle-bg)}
+  .tool-row .line{display:flex;align-items:center;gap:6px;font-size:11px}
+  .tool-row .name{font-weight:700;color:var(--text);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tool-row .meta{margin-left:auto;color:var(--muted);font-size:9.5px;white-space:nowrap}
+  .tool-row .preview{margin-top:5px;color:var(--text-2);font-size:10.5px;line-height:1.45;max-height:52px;overflow:hidden;white-space:pre-wrap;word-break:break-word}
+  .tool-row.failed{border-color:var(--red-border);background:var(--red-soft)}
+  .tool-row.failed .name{color:var(--red)}
+  .codebox{margin-top:6px;background:var(--code-bg);color:var(--code-text);border-radius:8px;padding:8px 10px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:10.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;max-height:150px;overflow:auto}
+  .trunc{font-size:9.5px;color:var(--orange);font-weight:700}
+  .thought{border:1px dashed var(--border);border-radius:10px;padding:7px 9px;font-size:10.5px;color:var(--muted);cursor:pointer;width:min(560px,100%)}
+  .thought-body{display:none;margin-top:6px;color:var(--text-2);white-space:pre-wrap}
+  .thought.open .thought-body{display:block}
+  .empty-state{margin:auto;text-align:center;color:var(--muted);font-size:12px;line-height:1.7;padding:40px 20px}
+  .empty-state .big{font-size:30px;margin-bottom:8px;opacity:.35}
+  .error-banner{margin:0 16px;border:1px solid var(--red-border);background:var(--red-soft);color:var(--red);border-radius:12px;padding:9px 11px;font-size:11.5px;line-height:1.5}
+  .error-banner b{font-weight:800}
+
+  .composer-wrap{border-top:1px solid var(--border);padding:10px 16px 14px;background:var(--canvas-bg)}
+  .composer{border:1px solid var(--border);border-radius:18px;background:var(--card-bg);box-shadow:var(--shadow-pill);padding:9px 10px 8px;display:flex;flex-direction:column;gap:7px}
+  .composer textarea{width:100%;border:0;outline:0;resize:none;background:transparent;font:inherit;font-size:13px;line-height:1.5;min-height:38px;max-height:96px;color:var(--text)}
+  .composer .row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .composer .row .right{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .chip{display:inline-flex;align-items:center;gap:5px;padding:5px 9px;border-radius:999px;border:1px solid var(--border);background:var(--card-bg);font-size:10.5px;font-weight:700;color:var(--text-2);white-space:nowrap}
+  .chip.primary{background:var(--subtle-bg);border-color:transparent}
+  .chip button{border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:11px;padding:0}
+  .icon-btn{width:32px;height:32px;border-radius:50%;border:1px solid var(--border);background:var(--subtle-bg);display:grid;place-items:center;cursor:pointer;flex:none}
+  .send-btn{width:34px;height:34px;border-radius:50%;border:0;background:var(--ink-btn);color:var(--ink-btn-text);display:grid;place-items:center;cursor:pointer;flex:none}
+  .composer.disabled{opacity:.55}
+  .composer .hint{font-size:10px;color:var(--muted)}
+  .attach-chip{background:var(--subtle-bg);border-color:transparent}
+
+  /* 管理页 */
+  .manage-wrap{flex:1;overflow:auto;padding:18px;display:flex;flex-direction:column;gap:12px}
+  .card{border:1px solid var(--border);background:var(--card-bg);border-radius:16px;padding:14px;box-shadow:var(--shadow-pill)}
+  .card h3{margin:0 0 6px;font-size:13px}
+  .card p{margin:0;color:var(--muted);font-size:11.5px;line-height:1.6}
+  .session-table{width:100%;border-collapse:collapse;font-size:11.5px}
+  .session-table th{text-align:left;color:var(--muted);font-size:10px;font-weight:800;padding:6px 8px;border-bottom:1px solid var(--border)}
+  .session-table td{padding:8px;border-bottom:1px solid var(--border-soft);color:var(--text-2)}
+  .session-table tr:last-child td{border-bottom:0}
+  .session-table .t{font-weight:700;color:var(--text)}
+  .session-table .actions{display:flex;gap:5px;justify-content:flex-end}
+  .mini-btn{border:1px solid var(--border);background:var(--card-bg);border-radius:7px;padding:3px 7px;font-size:10px;font-weight:700;cursor:pointer;color:var(--text-2)}
+  .mini-btn.danger{color:var(--red);border-color:var(--red-border)}
+  .assumption{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--warn-bg);color:var(--warn-text);border:1px dashed var(--warn-border);font-size:10px;font-weight:700}
+
+  /* 抽屉 / 弹窗 */
+  .overlay{position:absolute;inset:0;background:rgba(15,23,42,.34);display:none;z-index:40}
+  .overlay.open{display:block}
+  .drawer{position:absolute;right:0;top:0;bottom:0;width:min(360px,92%);background:var(--card-bg);border-left:1px solid var(--border);box-shadow:var(--shadow-pop);display:flex;flex-direction:column;z-index:41;transform:translateX(100%);transition:transform .18s}
+  .overlay.open .drawer{transform:translateX(0)}
+  .drawer-head{display:flex;align-items:center;gap:8px;padding:13px 14px;border-bottom:1px solid var(--border);font-weight:800;font-size:12.5px}
+  .drawer-head button{margin-left:auto;border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:16px}
+  .drawer-body{flex:1;overflow:auto;padding:10px}
+  .arch-row{border:1px solid var(--border);border-radius:12px;padding:9px 10px;display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+  .arch-row .top{display:flex;align-items:center;gap:6px}
+  .arch-row .t{font-weight:700;font-size:11.5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .arch-row .meta{font-size:9.5px;color:var(--muted)}
+  .arch-row .ops{display:flex;gap:5px;margin-left:auto}
+  .dialog{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(420px,92%);background:var(--card-bg);border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow-pop);padding:16px;z-index:42;display:none}
+  .dialog.open{display:block}
+  .dialog h3{margin:0 0 8px;font-size:14px}
+  .dialog p{margin:0 0 10px;font-size:11.5px;color:var(--text-2);line-height:1.6}
+  .dialog .impact{background:var(--red-soft);border:1px solid var(--red-border);color:var(--red);border-radius:10px;padding:8px 10px;font-size:11px;line-height:1.55;margin-bottom:12px}
+  .dialog .ops{display:flex;gap:8px;justify-content:flex-end}
+  .dialog .ops button{padding:7px 13px;border-radius:9px;font-size:11.5px;font-weight:800;cursor:pointer}
+  .dialog .cancel{border:1px solid var(--border);background:var(--card-bg)}
+  .dialog .danger{border:0;background:var(--red);color:#fff}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(12px);background:#111114;color:#fff;padding:9px 14px;border-radius:999px;font-size:11.5px;font-weight:700;opacity:0;pointer-events:none;transition:.18s;z-index:80}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+  /* 设置 / 注入 */
+  .settings-wrap{flex:1;overflow:auto;padding:18px;display:grid;grid-template-columns:150px minmax(0,1fr);gap:16px}
+  .settings-nav{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--text-2)}
+  .settings-nav .item{padding:6px 9px;border-radius:8px}
+  .settings-nav .item.active{background:var(--ink-btn);color:var(--ink-btn-text);font-weight:700}
+  .settings-content{display:flex;flex-direction:column;gap:12px;min-width:0}
+  .setting-card{border:1px solid var(--border);border-radius:16px;padding:14px;background:var(--card-bg);box-shadow:var(--shadow-pill)}
+  .setting-card .head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .setting-card .head h3{margin:0;font-size:13px}
+  .setting-card .line{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11.5px;color:var(--text-2);line-height:1.6}
+  .setting-card .mono{font-family:ui-monospace,Consolas,monospace;font-size:11px}
+  .setting-card .btn{border:0;background:var(--ink-btn);color:var(--ink-btn-text);border-radius:9px;padding:7px 11px;font-size:11px;font-weight:800;cursor:pointer}
+  .setting-card .btn.ghost{background:var(--subtle-bg);color:var(--text)}
+  .modal{position:absolute;inset:0;background:rgba(15,23,42,.34);display:none;z-index:50;align-items:center;justify-content:center;padding:20px}
+  .modal.open{display:flex}
+  .modal-card{width:min(720px,96%);max-height:88%;background:var(--card-bg);border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow-pop);display:flex;flex-direction:column;overflow:hidden}
+  .modal-head{display:flex;align-items:center;gap:8px;padding:13px 15px;border-bottom:1px solid var(--border);font-weight:800;font-size:12.5px}
+  .modal-head button{margin-left:auto;border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:16px}
+  .modal-body{padding:12px 15px;overflow:auto;display:flex;flex-direction:column;gap:9px}
+  .modal-body .tabs{display:flex;gap:5px;flex-wrap:wrap}
+  .modal-body .tabs button{border:1px solid var(--border);background:var(--card-bg);border-radius:999px;padding:4px 9px;font-size:10.5px;font-weight:700;cursor:pointer;color:var(--text-2)}
+  .modal-body .tabs button.active{background:var(--ink-btn);color:var(--ink-btn-text);border-color:var(--ink-btn)}
+  .modal-body .preview{border:1px solid var(--border);background:var(--subtle-bg);border-radius:10px;padding:10px;font-size:10.5px;line-height:1.6;white-space:pre-wrap;color:var(--text-2);max-height:300px;overflow:auto}
+  .modal-foot{display:flex;align-items:center;gap:8px;padding:10px 15px;border-top:1px solid var(--border);font-size:10px;color:var(--muted)}
+  .modal-foot .grow{flex:1}
+  .badge-dot{width:6px;height:6px;border-radius:50%;background:var(--orange);display:inline-block}
+  .state-empty,.state-error{display:none}
+  .state-empty-only{display:none}
+  body[data-state="empty"] .state-normal{display:none!important}
+  body[data-state="empty"] .state-empty{display:flex!important}
+  body[data-state="empty"] .state-empty-only{display:flex!important}
+  body[data-state="empty"] .state-normal-only{display:none!important}
+  body[data-state="error"] .state-normal{display:none!important}
+  body[data-state="error"] .state-error{display:flex!important}
+  body[data-state="error"] .state-normal-only{display:none!important}
+  body[data-state="empty"] .state-normal-block{display:none!important}
+  body[data-state="empty"] .state-empty-block{display:block!important}
+  body[data-state="error"] .state-normal-block{display:none!important}
+  body[data-state="error"] .state-error-block{display:block!important}
+  .state-empty-block,.state-error-block{display:none}
+  .page{display:none;flex:1;min-height:0;flex-direction:column}
+  .page.active{display:flex}
+  .app.mobile .settings-wrap{grid-template-columns:1fr;padding:12px}
+  .app.mobile .settings-nav{flex-direction:row;overflow:auto}
+  .app.mobile .messages{padding:12px}
+  .app.mobile .composer-wrap{padding:8px 10px 10px}
+  .app.mobile .thread-head{padding:8px 10px}
+  .app.mobile .thread-head .sub{display:none}
+  .app.mobile .manage-wrap{padding:12px}
+  .app.mobile .summary{width:100%}
+  .app.mobile .msg{max-width:94%}
+</style>
+</head>
+<body data-state="normal">
+<div class="proto-bar">
+  <strong>原型演示控制条（非正式界面元素）</strong>
+  <div class="group">
+    <span class="hint">状态</span>
+    <button data-state-btn="normal" class="active">正常态</button>
+    <button data-state-btn="empty">无数据 / 空态</button>
+    <button data-state-btn="error">报错 / 无权态</button>
+  </div>
+  <div class="group">
+    <span class="hint">页面</span>
+    <button data-page-btn="thread" class="active">会话消息</button>
+    <button data-page-btn="manage">会话管理</button>
+    <button data-page-btn="inject">注入与边界</button>
+  </div>
+  <label><input type="checkbox" id="mobileToggle" /> 手机 390px</label>
+  <span class="hint">假设标签见画面内黄色徽章</span>
+</div>
+
+<div class="stage">
+  <div class="app" id="app">
+    <aside class="sidebar">
+      <div class="side-head">
+        <div class="brand"><span class="logo">N</span><span>NBot</span></div>
+      </div>
+      <div class="mode-switch" role="tablist" aria-label="模式切换">
+        <button type="button" data-mode="chat">聊天</button>
+        <button type="button" data-mode="code" class="active">编程</button>
+      </div>
+      <div class="side-scroll">
+        <div class="state-normal-block" id="codeSidebar">
+          <div class="side-label"><span>工作区</span><span>3 个会话</span></div>
+          <div class="ws">
+            <div class="ws-head"><span class="dot"></span><span>demo-repo</span><span class="count">3</span></div>
+            <div class="session-row active" data-session="s1">
+              <span class="sdot running"></span>
+              <span class="stitle">修复登录跳转</span>
+              <span class="stime">刚刚</span>
+              <button type="button" class="row-menu-btn" data-row-menu="s1" aria-label="会话操作">⋯</button>
+              <div class="row-menu">
+                <button type="button" data-action="archive" data-target="s1">归档会话</button>
+                <button type="button" data-action="copy" data-target="s1">复制会话 ID</button>
+                <button type="button" class="danger" data-action="delete" data-target="s1">删除会话</button>
+              </div>
+            </div>
+            <div class="session-row" data-session="s2">
+              <span class="sdot"></span>
+              <span class="stitle">整理 README 示例</span>
+              <span class="stime">12 分钟前</span>
+              <button type="button" class="row-menu-btn" data-row-menu="s2" aria-label="会话操作">⋯</button>
+              <div class="row-menu">
+                <button type="button" data-action="archive" data-target="s2">归档会话</button>
+                <button type="button" data-action="copy" data-target="s2">复制会话 ID</button>
+                <button type="button" class="danger" data-action="delete" data-target="s2">删除会话</button>
+              </div>
+            </div>
+            <div class="session-row" data-session="s3">
+              <span class="sdot waiting"></span>
+              <span class="stitle">审查未提交改动</span>
+              <span class="stime">1 小时前</span>
+              <button type="button" class="row-menu-btn" data-row-menu="s3" aria-label="会话操作">⋯</button>
+              <div class="row-menu">
+                <button type="button" data-action="archive" data-target="s3">归档会话</button>
+                <button type="button" data-action="copy" data-target="s3">复制会话 ID</button>
+                <button type="button" class="danger" data-action="delete" data-target="s3">删除会话</button>
+              </div>
+            </div>
+          </div>
+          <button type="button" class="archived-entry" id="openArchived">已归档 <span class="badge" id="archivedCount">1</span></button>
+          <div class="assumption" style="margin:10px 6px 0">假设：归档不计入活跃并发</div>
+        </div>
+
+        <div class="state-empty-block" id="codeSidebarEmpty" style="display:none">
+          <div class="side-label"><span>工作区</span><span>0 个会话</span></div>
+          <div class="ws">
+            <div class="ws-head"><span class="dot" style="background:var(--muted)"></span><span>demo-repo</span><span class="count">0</span></div>
+            <button type="button" class="chat-row" style="width:100%;border:0;background:transparent;text-align:left;padding:8px 18px;color:var(--muted);font-size:11px">暂无会话，点 + 新建</button>
+          </div>
+          <button type="button" class="archived-entry" id="openArchivedEmpty">已归档 <span class="badge">0</span></button>
+        </div>
+
+        <div class="chat-list" id="chatSidebar" style="display:none">
+          <div class="side-label"><span>最近</span><span>仅聊天</span></div>
+          <div class="chat-row"><span class="avatar">家</span><span>家庭生活助理</span><span class="meta">刚刚</span></div>
+          <div class="chat-row"><span class="avatar">技</span><span>个人技术助手</span><span class="meta">昨天</span></div>
+          <div class="code-hidden-hint">Code 会话不会出现在这里；有待审批时由右上角铃铛提醒，点击直达。</div>
+        </div>
+      </div>
+      <div class="side-foot">
+        <span class="online"></span><span>主力电脑在线</span>
+        <button type="button" class="bell" id="globalBell" aria-label="Code 待办">
+          <span style="font-size:13px">🔔</span><span class="n" id="bellCount">1</span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="mobile-head">
+        <span class="crumb"><span>Code</span><span>/</span><span>demo-repo</span><span>/</span><b>修复登录跳转</b></span>
+        <button type="button" class="bell" id="mobileBell" aria-label="Code 待办"><span style="font-size:12px">🔔</span><span class="n" id="mobileBellCount">1</span></button>
+      </div>
+
+      <!-- 页面 1：会话消息 -->
+      <section class="page active" data-page="thread">
+        <div class="thread-head">
+          <div>
+            <div class="title">修复登录跳转</div>
+            <div class="sub">demo-repo · Codex · GPT-6.2-Sol · High</div>
+          </div>
+          <span class="spacer"></span>
+          <span class="pill green state-normal"><span style="width:6px;height:6px;border-radius:50%;background:var(--green);display:inline-block"></span>主力电脑在线</span>
+          <span class="pill red state-error"><span style="width:6px;height:6px;border-radius:50%;background:var(--red);display:inline-block"></span>主力电脑离线</span>
+          <div class="more-wrap" id="threadMore">
+            <button type="button" class="more-btn" id="threadMoreBtn" aria-label="会话操作">⋯</button>
+            <div class="more-menu">
+              <button type="button" data-action="archive" data-target="s1">归档会话</button>
+              <button type="button" data-action="copy" data-target="s1">复制会话 ID</button>
+              <div class="sep"></div>
+              <button type="button" class="danger" data-action="delete" data-target="s1">删除会话</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="messages">
+          <div class="state-empty" style="flex-direction:column;align-items:center;justify-content:center">
+            <div class="empty-state"><div class="big">💬</div><div><b>还没有消息</b></div><div>在下方输入任务，发送后开始本轮会话。</div></div>
+          </div>
+
+          <div class="state-normal" style="flex-direction:column;gap:14px;display:flex">
+            <div class="msg user">
+              <div class="tagrow">
+                <span class="tag">工作流：auto（自动分流）</span>
+                <span class="tag inject">已注入 NBot 工作流（auto）</span>
+              </div>
+              <div class="bubble">看一下当前目录，然后在 README.md 末尾加一行 “NBot 展示验收通过”。</div>
+            </div>
+
+            <div class="msg agent">
+              <div class="who">Codex</div>
+              <div class="bubble">已检查当前目录，共 3 个文件。已在 README.md 末尾新增一行 `NBot 展示验收通过`，并确认文件编码未变化。</div>
+              <div class="summary" id="summary1">
+                <div class="summary-head" data-toggle="summary1">
+                  <span class="chev">▶</span>
+                  <span class="summary-title">本轮执行摘要</span>
+                  <span class="summary-metrics">工作了 2 分 18 秒 · 运行 3 条命令 · 修改 1 个文件 · 2 个其他工具</span>
+                </div>
+                <div class="summary-body">
+                  <div class="tool-row">
+                    <div class="line"><span class="name">Get-ChildItem -Force</span><span class="meta">命令 · 0.4 秒 · 已完成</span></div>
+                    <div class="preview">README.md
+src/
+package.json</div>
+                  </div>
+                  <div class="tool-row">
+                    <div class="line"><span class="name">Get-Content README.md</span><span class="meta">命令 · 0.2 秒 · 已完成</span></div>
+                    <div class="preview"># demo-repo
+示例项目说明。</div>
+                  </div>
+                  <div class="tool-row">
+                    <div class="line"><span class="name">README.md</span><span class="meta">文件改动 · 已完成</span></div>
+                    <div class="codebox">@@ -1,3 +1,4 @@
+ # demo-repo
+ 示例项目说明。
++NBot 展示验收通过</div>
+                    <div class="trunc">Diff 共 1 行 · 未截断</div>
+                  </div>
+                  <div class="tool-row">
+                    <div class="line"><span class="name">GitHub · search_repositories</span><span class="meta">MCP · 1.2 秒 · 已完成</span></div>
+                    <div class="preview">返回 3 个结果，已按相关度排序；结果摘要已脱敏。</div>
+                  </div>
+                  <div class="tool-row">
+                    <div class="line"><span class="name">搜索：NBot 展示验收通过</span><span class="meta">网页搜索 · 0.8 秒 · 已完成</span></div>
+                    <div class="preview">来源：example.com/docs · 摘要：展示验收的写法说明。</div>
+                  </div>
+                  <div class="tool-row failed">
+                    <div class="line"><span class="name">Get-ChildItem D:\missing</span><span class="meta">命令 · 失败</span></div>
+                    <div class="preview">路径不存在。建议先确认目录是否已授权。</div>
+                  </div>
+                  <div class="trunc">长输出超过 64KB 时显示「已截断」，可展开或下载；本页为原型假数据。</div>
+                </div>
+              </div>
+              <div class="thought" data-toggle="thought1">
+                <div>思考过程（18 条，默认折叠）<span class="trunc" style="margin-left:6px">点击展开</span></div>
+                <div class="thought-body" id="thought1">我先确认目录结构，再读取 README，最后追加一行并检查编码。这里只展示摘要，不把碎片铺进正文。</div>
+              </div>
+              <div class="assumption">假设：折叠摘要默认收起，刷新不记忆展开状态</div>
+            </div>
+          </div>
+
+          <div class="state-error" style="flex-direction:column;gap:10px">
+            <div class="error-banner"><b>未获取到助手正文。</b>Cursor SDK 通道只返回了思考内容，已自动回退到 cursor-agent 通道；可点击「重试」重新获取本轮回复。思考内容不会当作最终答复显示。</div>
+            <div class="msg agent">
+              <div class="who">Cursor</div>
+              <div class="summary open">
+                <div class="summary-head"><span class="chev">▶</span><span class="summary-title">本轮执行摘要</span><span class="summary-metrics">工作了 0 分 6 秒 · 0 条命令 · 0 个文件</span></div>
+                <div class="summary-body">
+                  <div class="tool-row failed">
+                    <div class="line"><span class="name">assistant 正文</span><span class="meta">失败</span></div>
+                    <div class="preview">通道未返回正文；已标记失败，不伪造回复。</div>
+                  </div>
+                </div>
+              </div>
+              <div class="bubble" style="background:var(--red-soft);color:var(--red)">本轮没有可展示的助手正文。请重试，或切换到其他助手继续。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer-wrap">
+          <div class="composer state-normal-only" style="display:flex">
+            <textarea rows="2" placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..." aria-label="消息输入框">看一下当前目录，然后在 README.md 末尾加一行 “NBot 展示验收通过”。</textarea>
+            <div class="row">
+              <span class="chip attach-chip">📎 附件 <button type="button" aria-label="移除附件">×</button></span>
+              <span class="chip">技能：自动分流</span>
+              <span class="chip">📁 demo-repo 🔒</span>
+              <span class="chip" style="background:var(--green-soft);color:var(--green);border-color:transparent">完全访问</span>
+              <div class="right">
+                <span class="chip primary">Codex · GPT-6.2-Sol · High</span>
+                <button type="button" class="icon-btn" aria-label="按住说话">🎙</button>
+                <button type="button" class="send-btn" aria-label="发送">↑</button>
+              </div>
+            </div>
+            <div class="hint">Enter 发送 · Shift+Enter 换行 · 输入法选词时不误发</div>
+          </div>
+          <div class="composer state-empty-only" style="flex-direction:column">
+            <textarea rows="2" placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..." aria-label="消息输入框"></textarea>
+            <div class="row">
+              <span class="chip">📎 附件</span>
+              <span class="chip">技能：自动分流</span>
+              <span class="chip">📁 demo-repo</span>
+              <div class="right">
+                <span class="chip primary">Codex · GPT-6.2-Sol · High</span>
+                <button type="button" class="icon-btn" aria-label="按住说话">🎙</button>
+                <button type="button" class="send-btn" aria-label="发送">↑</button>
+              </div>
+            </div>
+            <div class="hint">Enter 发送 · Shift+Enter 换行 · 输入法选词时不误发</div>
+          </div>
+          <div class="composer state-error-block" style="opacity:.55">
+            <textarea rows="2" placeholder="主力电脑离线，请先开机连接（当前仅可浏览历史记录）" disabled></textarea>
+            <div class="row">
+              <span class="chip">📎 附件</span>
+              <span class="chip">技能：自动分流</span>
+              <span class="chip">📁 demo-repo</span>
+              <div class="right">
+                <span class="chip primary">Codex · GPT-6.2-Sol · High</span>
+                <button type="button" class="icon-btn" disabled aria-label="按住说话">🎙</button>
+                <button type="button" class="send-btn" disabled aria-label="发送">↑</button>
+              </div>
+            </div>
+            <div class="hint" style="color:var(--red)">主力电脑离线，发送与语音均被禁用；历史记录仍可查看。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 2：会话管理 -->
+      <section class="page" data-page="manage">
+        <div class="thread-head">
+          <div><div class="title">会话管理</div><div class="sub">归档 / 永久删除 / 复制会话 ID / 模式隔离</div></div>
+        </div>
+        <div class="manage-wrap">
+          <div class="card state-normal-block">
+            <h3>Code 会话列表</h3>
+            <p>桌面端在会话行尾与会话顶部「⋯」提供归档、删除与复制；移动端使用同一套菜单。删除运行中的会话会被拦下，必须先停止。</p>
+            <div class="assumption" style="margin-top:8px">假设：永久删除只在「已归档」中提供</div>
+          </div>
+          <div class="card state-normal-block" style="padding:8px 10px">
+            <table class="session-table">
+              <thead><tr><th>会话</th><th>助手 / 模型</th><th>状态</th><th style="text-align:right">操作</th></tr></thead>
+              <tbody>
+                <tr><td class="t">修复登录跳转</td><td>Codex · Sol High</td><td><span class="pill orange">待审批</span></td><td><div class="actions"><button class="mini-btn" data-action="archive" data-target="s1">归档</button><button class="mini-btn" data-action="copy" data-target="s1">复制 ID</button><button class="mini-btn danger" data-action="delete" data-target="s1">删除</button></div></td></tr>
+                <tr><td class="t">整理 README 示例</td><td>Claude · Opus 1M</td><td><span class="pill">空闲</span></td><td><div class="actions"><button class="mini-btn" data-action="archive" data-target="s2">归档</button><button class="mini-btn" data-action="copy" data-target="s2">复制 ID</button><button class="mini-btn danger" data-action="delete" data-target="s2">删除</button></div></td></tr>
+                <tr><td class="t">审查未提交改动</td><td>Cursor · 272K</td><td><span class="pill green">运行中</span></td><td><div class="actions"><button class="mini-btn" data-action="archive" data-target="s3">归档</button><button class="mini-btn" data-action="copy" data-target="s3">复制 ID</button><button class="mini-btn danger" data-action="delete" data-target="s3">删除</button></div></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="card state-normal-block">
+            <h3>模式隔离与全局待办</h3>
+            <p>切到「聊天」模式时，侧栏只显示 Chat 会话；Code 会话不会混入最近列表。Code 有审批或提问时，右上角铃铛显示未读数量，点击直达对应会话；处理完后数量同步消失。</p>
+            <div class="assumption" style="margin-top:8px">假设：铃铛只统计待审批与待回答，不含完成/失败</div>
+          </div>
+          <div class="state-error-block">
+            <div class="card" style="border-color:var(--red-border);background:var(--red-soft)">
+              <h3 style="color:var(--red)">运行中会话被拦下</h3>
+              <p style="color:var(--red)">「审查未提交改动」正在运行：请先停止当前任务，再归档或删除。历史消息仍可查看，不会因为这次操作被清空。</p>
+            </div>
+          </div>
+          <div class="state-empty-block">
+            <div class="card"><h3>暂无会话</h3><p>当前工作区还没有会话，点工作区行尾的 + 新建。已归档列表为空。</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 页面 3：注入与边界 -->
+      <section class="page" data-page="inject">
+        <div class="thread-head">
+          <div><div class="title">注入内容与边界</div><div class="sub">设置页只读查看 · 不在会话正文回显</div></div>
+        </div>
+        <div class="settings-wrap">
+          <div class="settings-nav">
+            <div class="item">记忆与档案</div>
+            <div class="item">家庭成员</div>
+            <div class="item">模型服务商</div>
+            <div class="item">模型可见性</div>
+            <div class="item active">编程工作流</div>
+            <div class="item">提醒通道</div>
+          </div>
+          <div class="settings-content">
+            <div class="setting-card state-normal-block">
+              <div class="head"><h3>内置编程工作流（coding_flow）同步</h3><span class="pill green">已加载</span></div>
+              <div class="line">当前版本：<span class="mono">2026.12.10-a5dd882</span> · 共 10 项技能 · 上次刷新：2026-12-10 21:18</div>
+              <div class="line" style="margin-top:8px;color:var(--muted)">注入只读预览用于确认“这次到底给助手灌了什么”，不会修改任何项目文件。</div>
+              <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn" id="openInject">查看注入内容</button>
+                <button class="btn ghost">刷新内置工作流</button>
+              </div>
+            </div>
+            <div class="setting-card state-normal-block">
+              <div class="head"><h3>回显边界</h3></div>
+              <div class="line">会话正文只显示用户原文与助手最终正文；注入指令、系统提示与 AGENTS.md 片段不进入气泡，最多显示一条「已注入 NBot 工作流」轻标签。</div>
+            </div>
+            <div class="state-empty-block">
+              <div class="setting-card"><h3>内置工作流未加载</h3><p>当前没有可预览的注入内容；请先在主力电脑点击「刷新内置工作流」，失败时保留上次版本。</p></div>
+            </div>
+            <div class="state-error-block">
+              <div class="setting-card"><h3>无法读取注入内容</h3><p style="color:var(--red)">主力电脑离线，已保留上次成功版本；恢复在线后可重试。预览失败不会影响历史会话与发送。</p></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal" id="injectModal">
+          <div class="modal-card">
+            <div class="modal-head">本次注入内容（只读）<button type="button" id="closeInject">×</button></div>
+            <div class="modal-body">
+              <div class="tabs">
+                <button class="active">固定前导</button><button>技能规范</button><button>通用底线</button><button>项目规则</button>
+              </div>
+              <div class="preview" id="injectPreview">【NBot 内置编程工作流运行时指令（免斜杠命令 · 跨助手统一生效）】
+- 当前选用技能：auto
+- 【零污染铁律】严禁擅自在当前目标项目目录中新建、修改或覆盖 AGENTS.md 或 .agents/ 下的任何工作流文件。
+- 【项目自有规则优先】检测到当前项目已存在自有规则文件（AGENTS.md）：请优先遵守目标项目已有基线与约定，严禁覆盖或忽略项目自有约束。
+
+【入口门禁与双通道分流规范（摘自内置 AGENTS.md）】
+（此处为截断后的只读预览，实际注入按技能截取；不会写入目标项目）</div>
+              <div class="line" style="font-size:11px;color:var(--muted)">来源：随仓内置 coding_flow · 版本 2026.12.10-a5dd882 · 只读。项目规则仅读取检测，不修改文件。</div>
+            </div>
+            <div class="modal-foot"><span class="grow">非技术人员只需确认：注入内容不应出现在会话正文。</span><button class="mini-btn" id="closeInject2">关闭</button></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 抽屉与弹窗 -->
+    <div class="overlay" id="archivedOverlay">
+      <div class="drawer">
+        <div class="drawer-head">已归档的 Code 会话<button type="button" id="closeArchived">×</button></div>
+        <div class="drawer-body" id="archivedBody">
+          <div class="arch-row">
+            <div class="top"><span class="sdot"></span><span class="t">旧的冒烟测试</span><span class="ops"><button class="mini-btn" data-action="restore" data-target="a1">恢复</button><button class="mini-btn danger" data-action="purge" data-target="a1">永久删除</button></span></div>
+            <div class="meta">归档于 2026-12-10 18:02 · Codex · demo-repo</div>
+          </div>
+          <div class="assumption">假设：归档会话仍可只读查看历史，不计入活跃并发</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="dialog" id="deleteDialog">
+      <h3>永久删除这个 Code 会话？</h3>
+      <p>删除后不可恢复。会话消息、事件、审批与提问记录都会一并清理。</p>
+      <div class="impact">只清理 NBot 记录；助手本机原生历史不受影响。若会话正在运行，必须先停止当前任务。</div>
+      <div class="ops"><button class="cancel" id="cancelDelete">取消</button><button class="danger" id="confirmDelete">永久删除</button></div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+  </div>
+</div>
+
+<script>
+(function(){
+  const app = document.getElementById('app');
+  const toast = document.getElementById('toast');
+  let toastTimer = 0;
+  function showToast(text){
+    toast.textContent = text;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 1800);
+  }
+
+  // 三态切换
+  document.querySelectorAll('[data-state-btn]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-state-btn]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.body.dataset.state = btn.dataset.stateBtn;
+      showToast(btn.textContent);
+    });
+  });
+
+  // 页面切换
+  document.querySelectorAll('[data-page-btn]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-page-btn]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('.page').forEach(p => p.classList.toggle('active', p.dataset.page === btn.dataset.pageBtn));
+    });
+  });
+
+  // 手机框
+  document.getElementById('mobileToggle').addEventListener('change', e => {
+    app.classList.toggle('mobile', e.target.checked);
+  });
+
+  // 模式切换（聊天 / 编程）
+  document.querySelectorAll('[data-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-mode]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const chat = btn.dataset.mode === 'chat';
+      document.getElementById('codeSidebar').style.display = chat ? 'none' : '';
+      const empty = document.getElementById('codeSidebarEmpty');
+      if (empty) empty.style.display = 'none';
+      document.getElementById('chatSidebar').style.display = chat ? 'block' : 'none';
+      if (chat) showToast('聊天模式：只显示 Chat 会话，Code 审批由铃铛提醒');
+    });
+  });
+
+  // 折叠摘要 / 思考
+  document.querySelectorAll('[data-toggle]').forEach(el => {
+    el.addEventListener('click', () => {
+      const id = el.dataset.toggle;
+      const target = id === 'summary1' ? document.getElementById('summary1') : document.getElementById('thought1').parentElement;
+      target.classList.toggle('open');
+    });
+  });
+
+  // 会话菜单
+  function closeMenus(){
+    document.querySelectorAll('.session-row.menu-open').forEach(r => r.classList.remove('menu-open'));
+    document.getElementById('threadMore').classList.remove('open');
+  }
+  document.querySelectorAll('[data-row-menu]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const row = btn.closest('.session-row');
+      const open = row.classList.contains('menu-open');
+      closeMenus();
+      if (!open) row.classList.add('menu-open');
+    });
+  });
+  document.getElementById('threadMoreBtn').addEventListener('click', e => {
+    e.stopPropagation();
+    const was = document.getElementById('threadMore').classList.contains('open');
+    closeMenus();
+    if (!was) document.getElementById('threadMore').classList.add('open');
+  });
+  document.addEventListener('click', closeMenus);
+
+  // 归档抽屉
+  const overlay = document.getElementById('archivedOverlay');
+  document.getElementById('openArchived').addEventListener('click', () => overlay.classList.add('open'));
+  const emptyArchiveBtn = document.getElementById('openArchivedEmpty');
+  if (emptyArchiveBtn) emptyArchiveBtn.addEventListener('click', () => overlay.classList.add('open'));
+  document.getElementById('closeArchived').addEventListener('click', () => overlay.classList.remove('open'));
+  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.classList.remove('open'); });
+
+  // 删除弹窗
+  const dialog = document.getElementById('deleteDialog');
+  document.getElementById('cancelDelete').addEventListener('click', () => dialog.classList.remove('open'));
+  document.getElementById('confirmDelete').addEventListener('click', () => {
+    dialog.classList.remove('open');
+    showToast(document.body.dataset.state === 'error' ? '请先停止当前任务，再归档或删除' : '已删除会话（原型演示）');
+  });
+
+  // 操作按钮
+  document.querySelectorAll('[data-action]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      closeMenus();
+      const action = btn.dataset.action;
+      if (action === 'copy') { showToast('已复制会话 ID'); return; }
+      if (action === 'archive' || action === 'delete') {
+        if (document.body.dataset.state === 'error') { showToast('请先停止当前任务，再归档或删除'); return; }
+        if (action === 'delete') { dialog.classList.add('open'); return; }
+        showToast('已归档会话，可在「已归档」恢复');
+        return;
+      }
+      if (action === 'restore') { showToast('已恢复会话'); return; }
+      if (action === 'purge') { showToast('请在确认弹窗中永久删除'); return; }
+    });
+  });
+
+  // 注入弹窗
+  const injectModal = document.getElementById('injectModal');
+  document.getElementById('openInject').addEventListener('click', () => injectModal.classList.add('open'));
+  document.getElementById('closeInject').addEventListener('click', () => injectModal.classList.remove('open'));
+  document.getElementById('closeInject2').addEventListener('click', () => injectModal.classList.remove('open'));
+  injectModal.addEventListener('click', e => { if (e.target === injectModal) injectModal.classList.remove('open'); });
+
+  // 铃铛
+  function goPending(){ showToast('直达待审批的 Code 会话'); }
+  document.getElementById('globalBell').addEventListener('click', goPending);
+  document.getElementById('mobileBell').addEventListener('click', goPending);
+})();
+</script>
+</body>
+</html>
