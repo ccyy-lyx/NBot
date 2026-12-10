@@ -928,6 +928,24 @@ export class NBotApiClient {
     );
   }
 
+  /** S9：只读预览当前技能会注入的工作流内容 */
+  public previewCodeInjection(body: {
+    skill?: string;
+    projectId?: string;
+    userPrompt?: string;
+  }): Promise<{
+    finalPrompt: string;
+    sources: string[];
+    bundleVersion: string;
+    detectedProjectRules: string[];
+    truncated: boolean;
+  }> {
+    return this.request('/api/v1/code/workflow/injection-preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
   /** S3：回答原生结构化提问 */
   public answerCodeQuestion(
     questionId: string,
