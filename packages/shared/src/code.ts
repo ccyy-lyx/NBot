@@ -591,7 +591,10 @@ export interface CodePermissionAuditDto {
     | 'denied'
     | 'rule_revoked'
     | 'agent_switched'
-    | 'permission_changed';
+    | 'permission_changed'
+    | 'code_session.archive'
+    | 'code_session.unarchive'
+    | 'code_session.delete';
   actionType: CodeApprovalActionType | null;
   targetPath: string | null;
   commandText: string | null;
