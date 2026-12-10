@@ -895,6 +895,17 @@ export class NBotApiClient {
     );
   }
 
+  /** S3：按 eventId 读取单条事件（结果卡展开完整输出） */
+  public getCodeSessionEvent(
+    sessionId: string,
+    eventId: string
+  ): Promise<CodeStreamReplayDto> {
+    const qs = new URLSearchParams({ eventId });
+    return this.request(
+      `/api/v1/code/sessions/${sessionId}/events?${qs.toString()}`
+    );
+  }
+
   /** S3：回答原生结构化提问 */
   public answerCodeQuestion(
     questionId: string,

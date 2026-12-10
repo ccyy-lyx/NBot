@@ -738,6 +738,19 @@ export class WorkerHub {
     // 注入前言只可能出现在 text；防御运行时把它当正文回传
     const content = kind === 'text' ? stripInjectedPreamble(rawContent) : rawContent;
 
+    const storedDiffText =
+      typeof payload.diffText === 'string'
+        ? capStreamContent(payload.diffText, 'diff').text
+        : undefined;
+    const storedCommandText =
+      typeof payload.commandText === 'string'
+        ? payload.commandText.slice(0, 2048)
+        : undefined;
+    const providerItemId =
+      typeof payload.providerItemId === 'string'
+        ? payload.providerItemId.slice(0, 128)
+        : undefined;
+
     let buf = this.sessionBuffers.get(sessionId);
     if (!buf) {
       buf = { text: '', events: [] };
@@ -754,12 +767,11 @@ export class WorkerHub {
         buf.events.push({
           kind,
           eventId,
+          providerItemId,
           title: typeof payload.title === 'string' ? payload.title : undefined,
           detail: capped.text.slice(0, MAX_SUMMARY_DETAIL_CHARS),
-          commandText:
-            typeof payload.commandText === 'string'
-              ? payload.commandText.slice(0, 2048)
-              : undefined,
+          commandText: storedCommandText,
+          diffText: storedDiffText,
           targetPath:
             typeof payload.targetPath === 'string'
               ? payload.targetPath
@@ -787,15 +799,6 @@ export class WorkerHub {
       typeof payload.externalSessionRef === 'string'
         ? payload.externalSessionRef
         : null;
-
-    const storedDiffText =
-      typeof payload.diffText === 'string'
-        ? capStreamContent(payload.diffText, 'diff').text
-        : undefined;
-    const storedCommandText =
-      typeof payload.commandText === 'string'
-        ? payload.commandText.slice(0, 2048)
-        : undefined;
 
     // 事务内锁定会话行后分配游标：同会话并发帧严格串行，eventId 幂等去重
     const persisted = await this.dbContext.withTransaction(async (tx) => {

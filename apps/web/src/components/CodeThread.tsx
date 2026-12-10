@@ -17,7 +17,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useRef, useState, useMemo } from 'react';
 import {
   BUILTIN_WORKFLOW_SKILLS,
   CODE_AGENT_DISPLAY_NAMES,
@@ -28,10 +28,12 @@ import {
   type CodeApprovalDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
+  type CodeMessageEventItem,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
   type CodeSessionDto,
   type CodeStreamEventDto,
+  type CodeToolMeta,
   type CodeWorkspaceStatusDto,
   type InjectWorkflowResp,
   type WorkflowSkillId,
@@ -44,6 +46,7 @@ import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { CodePlanPanel, type CodePlanStep } from './CodePlanPanel';
+import { CodeMessageProcess } from './CodeMessageProcess';
 import { CodeQuestionCard } from './CodeQuestionCard';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
 import { CodeUsageBadge, type CodeUsageInfo } from './CodeUsageBadge';
@@ -68,6 +71,10 @@ export interface CodeThreadProps {
   /** S3：当前会话持久事件（计划/用量/子代理/提问/审批） */
   runtimeEvents?: CodeStreamEventDto[];
   streamingText?: string;
+  /** 流式思考；与正文分开，默认折叠，不拼进气泡 */
+  streamingThought?: string;
+  /** 按 eventId 读取单条完整事件（结果卡「展开完整输出」） */
+  onLoadEvent?: (eventId: string) => Promise<CodeStreamEventDto | null>;
   workflowSkills?: readonly WorkflowSkillMeta[];
   selectedWorkflowSkill: WorkflowSkillId;
   draft: string;
@@ -134,6 +141,8 @@ export function CodeThread({
   questions = [],
   runtimeEvents = [],
   streamingText = '',
+  streamingThought = '',
+  onLoadEvent,
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
   selectedWorkflowSkill,
   draft,
@@ -247,6 +256,46 @@ export function CodeThread({
   const subagentEvents = runtimeEvents.filter(
     (event) => event.kind === 'subagent'
   );
+
+  // 流式阶段：只取最近一轮的工具事件，避免把历史轮次混进“正在执行”
+  const liveProcessEvents = useMemo<CodeMessageEventItem[]>(() => {
+    const toolEvents = runtimeEvents.filter(
+      (event) =>
+        event.kind === 'tool_call' ||
+        event.kind === 'diff' ||
+        event.kind === 'error'
+    );
+    const lastRunId = [...toolEvents].reverse().find((event) => event.runId)?.runId;
+    const scoped = lastRunId
+      ? toolEvents.filter((event) => event.runId === lastRunId)
+      : toolEvents.slice(-50);
+    const mapped: CodeMessageEventItem[] = scoped.map((event) => ({
+      kind: event.kind as CodeMessageEventItem['kind'],
+      eventId: event.eventId,
+      providerItemId: event.providerItemId ?? undefined,
+      title: event.title,
+      detail: event.content ?? '',
+      commandText: event.commandText,
+      diffText: event.diffText,
+      targetPath: event.targetPath,
+      tool:
+        event.payload && typeof event.payload.tool === 'object'
+          ? (event.payload.tool as CodeToolMeta)
+          : undefined,
+      timestamp: event.timestamp,
+    }));
+    if (streamingThought.trim()) {
+      return [
+        {
+          kind: 'thought',
+          detail: streamingThought,
+          timestamp: new Date().toISOString(),
+        },
+        ...mapped,
+      ];
+    }
+    return mapped;
+  }, [runtimeEvents, streamingThought]);
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
@@ -549,22 +598,6 @@ export function CodeThread({
                   {CODE_AGENT_DISPLAY_NAMES[activeSession.agentId] ??
                     activeSession.agentId}
                 </span>
-                {msg.events.length > 0 && (
-                  <div
-                    className="rounded-2xl border px-3 py-2 text-[11px] flex flex-col gap-1"
-                    style={{
-                      backgroundColor: 'var(--subtle-bg)',
-                      borderColor: 'var(--border-soft)',
-                      color: 'var(--text-2)',
-                    }}
-                  >
-                    {msg.events.map((ev, i) => (
-                      <div key={i} className="truncate">
-                        [{ev.kind}] {ev.detail}
-                      </div>
-                    ))}
-                  </div>
-                )}
                 <div
                   className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed whitespace-pre-wrap break-words"
                   style={{
@@ -574,12 +607,22 @@ export function CodeThread({
                 >
                   {msg.content}
                 </div>
+                {msg.events.length > 0 && (
+                  <CodeMessageProcess
+                    events={msg.events}
+                    onLoadEvent={onLoadEvent}
+                  />
+                )}
               </div>
             );
           })
         )}
 
-        {(streamingText || isRunning) && activeSession && (
+        {(streamingText ||
+          streamingThought ||
+          isRunning ||
+          liveProcessEvents.length > 0) &&
+          activeSession && (
           <div className="self-start max-w-[90%] flex flex-col gap-1.5">
             <div className="flex items-center gap-2 pl-1">
               <span
@@ -605,6 +648,13 @@ export function CodeThread({
                 </button>
               )}
             </div>
+            {liveProcessEvents.length > 0 && (
+              <CodeMessageProcess
+                events={liveProcessEvents}
+                live
+                onLoadEvent={onLoadEvent}
+              />
+            )}
             {streamingText && (
               <div
                 className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm whitespace-pre-wrap break-words"

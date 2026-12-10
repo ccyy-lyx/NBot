@@ -218,6 +218,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeStreamBySession, setCodeStreamBySession] = useState<
     Record<string, string>
   >({});
+  const [codeThoughtBySession, setCodeThoughtBySession] = useState<
+    Record<string, string>
+  >({});
   const [codeDraftBySession, setCodeDraftBySession] = useState<
     Record<string, string>
   >({});
@@ -1039,6 +1042,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeRules([]);
     setCodeWorkflowSkills(BUILTIN_WORKFLOW_SKILLS);
     setCodeStreamBySession({});
+    setCodeThoughtBySession({});
     setCodeDraftBySession({});
     setCodeSkillBySession({});
     setCodeErrorBySession({});
@@ -1461,13 +1465,23 @@ export function AppContent({ initialPath }: AppRouterProps) {
               };
             });
           }
-          if (kind === 'text' || kind === 'thought') {
+          if (kind === 'text') {
             setCodeStreamBySession((prev) => ({
+              ...prev,
+              [sid]: (prev[sid] ?? '') + content,
+            }));
+          } else if (kind === 'thought') {
+            setCodeThoughtBySession((prev) => ({
               ...prev,
               [sid]: (prev[sid] ?? '') + content,
             }));
           } else if (kind === 'done' || kind === 'error') {
             setCodeStreamBySession((prev) => {
+              const next = { ...prev };
+              delete next[sid];
+              return next;
+            });
+            setCodeThoughtBySession((prev) => {
               const next = { ...prev };
               delete next[sid];
               return next;
@@ -2130,6 +2144,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
               approvals={codeApprovals}
               rules={codeRules}
               streamingText={sid ? codeStreamBySession[sid] ?? '' : ''}
+              streamingThought={
+                sid ? codeThoughtBySession[sid] ?? '' : ''
+              }
+              onLoadEvent={async (eventId) => {
+                if (!sid) return null;
+                const replay = await api.getCodeSessionEvent(sid, eventId);
+                return replay.items[0] ?? null;
+              }}
               workflowSkills={codeWorkflowSkills}
               selectedWorkflowSkill={activeSkill}
               draft={sid ? codeDraftBySession[sid] ?? '' : ''}

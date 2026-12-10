@@ -492,9 +492,12 @@ export interface CodeMessageEventItem {
   kind: 'thought' | 'text' | 'tool_call' | 'diff' | 'approval' | 'error';
   /** 指向 code_session_events.event_id；用于按需加载完整内容 */
   eventId?: string;
+  /** provider 原始条目 ID；同一工具的 started/completed 用它合并 */
+  providerItemId?: string;
   title?: string;
   detail: string;
   commandText?: string;
+  diffText?: string;
   targetPath?: string;
   /** 工具元数据；旧消息可能缺失，展示层按旧事件降级 */
   tool?: CodeToolMeta;
