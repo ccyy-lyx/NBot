@@ -79,14 +79,21 @@ function readCursorParameters(raw: JsonObject): CodeModelOptionDescriptorDto[] {
     const id = readString(parameter.id);
     if (!id) continue;
     const rawValues = Array.isArray(parameter.values) ? parameter.values : [];
+    const role = cursorParameterRole(id);
     const values = rawValues.flatMap((value) => {
       const valueId = isJsonObject(value)
         ? readString(value.value) ?? readString(value.id)
         : readString(value);
       if (!valueId) return [];
-      const label = isJsonObject(value)
+      const rawLabel = isJsonObject(value)
         ? readString(value.displayName) ?? readString(value.label) ?? valueId
         : valueId;
+      const label =
+        role === 'speed' && /^(false|true)$/i.test(valueId)
+          ? valueId.toLowerCase() === 'true'
+            ? '快速'
+            : '标准'
+          : rawLabel;
       return [{ value: valueId, label }];
     });
     if (values.length === 0) continue;
@@ -99,7 +106,7 @@ function readCursorParameters(raw: JsonObject): CodeModelOptionDescriptorDto[] {
         readString(parameter.name) ??
         id,
       kind: 'select',
-      role: cursorParameterRole(id),
+      role,
       values,
       currentValue: defaultValue,
       defaultValue,
@@ -1052,7 +1059,8 @@ export class CursorSdkRuntime implements AgentRuntime {
       const result = await this.request(
         'models.list',
         { cwd },
-        DEFAULT_RPC_TIMEOUT_MS
+        // Cursor 首次拉取可能较慢（认证/团队目录），给 30s，避免误回退 CLI
+        30_000
       );
       const record = isJsonObject(result) ? result : {};
       const models: CodeAgentModelDto[] = Array.isArray(record.models)
