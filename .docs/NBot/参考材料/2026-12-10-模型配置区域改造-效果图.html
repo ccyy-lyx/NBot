@@ -1,0 +1,1244 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NBot 模型配置效果图</title>
+<style>
+  :root{
+    --nb-outer:#efeff2;
+    --nb-sidebar:#f7f7f8;
+    --nb-canvas:#ffffff;
+    --nb-card:#ffffff;
+    --nb-subtle:#f3f3f5;
+    --nb-active-row:#eaeaed;
+    --nb-hover-row:#efeff2;
+    --nb-border:#e8e8ec;
+    --nb-border-strong:#d6d6dc;
+    --nb-border-soft:rgba(0,0,0,.06);
+    --nb-text:#111114;
+    --nb-text-2:#52525b;
+    --nb-muted:#8e8e93;
+    --nb-ink:#141417;
+    --nb-ink-text:#ffffff;
+    --nb-green:#16a34a;
+    --nb-green-soft:#ecfdf3;
+    --nb-orange:#ea7a1f;
+    --nb-orange-soft:#fff4e8;
+    --nb-red:#dc2626;
+    --nb-red-soft:#fef2f2;
+    --nb-blue:#2563eb;
+    --nb-blue-soft:rgba(37,99,235,.09);
+    --nb-shadow-pill:0 2px 10px rgba(0,0,0,.06);
+    --nb-shadow-pop:0 12px 36px rgba(0,0,0,.12);
+    --nb-radius:20px;
+    --nb-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  [data-theme="dark"]{
+    --nb-outer:#08080a;
+    --nb-sidebar:#131316;
+    --nb-canvas:#0c0c0e;
+    --nb-card:#17171b;
+    --nb-subtle:#1e1e24;
+    --nb-active-row:#25252d;
+    --nb-hover-row:#1d1d23;
+    --nb-border:#27272f;
+    --nb-border-strong:#3a3a44;
+    --nb-border-soft:rgba(255,255,255,.08);
+    --nb-text:#f4f4f6;
+    --nb-text-2:#b4b4be;
+    --nb-muted:#7c7c88;
+    --nb-ink:#f4f4f6;
+    --nb-ink-text:#111114;
+    --nb-green:#34d399;
+    --nb-green-soft:rgba(52,211,153,.14);
+    --nb-orange:#fb923c;
+    --nb-orange-soft:rgba(251,146,60,.14);
+    --nb-red:#f87171;
+    --nb-red-soft:rgba(248,113,113,.14);
+    --nb-blue:#60a5fa;
+    --nb-blue-soft:rgba(96,165,250,.14);
+    --nb-shadow-pill:0 2px 12px rgba(0,0,0,.38);
+    --nb-shadow-pop:0 16px 42px rgba(0,0,0,.55);
+  }
+  *{box-sizing:border-box}
+  html{background:var(--nb-outer)}
+  body{
+    margin:0;
+    background:var(--nb-outer);
+    color:var(--nb-text);
+    font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+    font-size:13px;
+    line-height:1.5;
+  }
+  button,input{font:inherit;color:inherit}
+  button{cursor:pointer;border:0;background:none}
+  .i{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none;display:block}
+  .i.sm{width:12px;height:12px}
+  .muted{color:var(--nb-muted)}
+  .mono{font-family:var(--nb-mono)}
+
+  /* ---------- review shell ---------- */
+  .review{max-width:1180px;margin:0 auto;padding:26px clamp(10px,3vw,24px) 48px}
+  .rhead{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;margin-bottom:18px}
+  .eyebrow{font-size:10.5px;font-weight:700;letter-spacing:.08em;color:var(--nb-muted)}
+  .rhead h1{font-size:23px;line-height:1.25;margin:6px 0 6px;letter-spacing:-.02em}
+  .rhead p{margin:0;max-width:640px;font-size:12px;color:var(--nb-text-2)}
+  .rhead-side{display:flex;align-items:center;gap:8px;flex:none;padding-top:4px}
+  .demo-chip{font-size:10.5px;color:var(--nb-muted);border:1px dashed var(--nb-border-strong);border-radius:999px;padding:3px 9px;white-space:nowrap}
+  .theme-btn{width:34px;height:34px;border-radius:11px;border:1px solid var(--nb-border);background:var(--nb-card);display:grid;place-items:center;color:var(--nb-text-2);box-shadow:var(--nb-shadow-pill)}
+  .theme-btn:hover{background:var(--nb-subtle)}
+
+  .viewbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;flex-wrap:wrap}
+  .viewtabs{display:inline-flex;gap:3px;padding:3px;border-radius:999px;background:var(--nb-subtle);border:1px solid var(--nb-border-soft)}
+  .viewtab{font-size:11.5px;font-weight:600;color:var(--nb-text-2);padding:5px 12px;border-radius:999px;white-space:nowrap;transition:background .15s,color .15s}
+  .viewtab[aria-selected="true"]{background:var(--nb-ink);color:var(--nb-ink-text);box-shadow:var(--nb-shadow-pill)}
+  .viewhint{font-size:10.5px;color:var(--nb-muted)}
+
+  .stage{background:var(--nb-canvas);border:1px solid var(--nb-border);border-radius:26px;overflow:hidden;box-shadow:0 18px 50px rgba(17,17,20,.07)}
+  [data-theme="dark"] .stage{box-shadow:0 18px 50px rgba(0,0,0,.42)}
+  .view{display:none}
+  [data-view="providers"] .view-providers,
+  [data-view="models"] .view-models,
+  [data-view="test"] .view-models{display:block}
+
+  /* ---------- app frame ---------- */
+  .app{display:flex;min-height:640px}
+  .appnav{width:168px;flex:none;border-right:1px solid var(--nb-border);background:var(--nb-sidebar);padding:16px 12px;display:flex;flex-direction:column;gap:2px}
+  .brand{display:flex;align-items:center;gap:8px;padding:0 6px 14px;font-size:13px;font-weight:800;letter-spacing:-.01em}
+  .brand-mark{width:22px;height:22px;border-radius:7px;background:var(--nb-ink);color:var(--nb-ink-text);display:grid;place-items:center;font-size:11px;font-weight:800}
+  .brand-sub{font-size:10px;color:var(--nb-muted);font-weight:500;margin-left:auto}
+  .navitem{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:10px;font-size:11.5px;color:var(--nb-text-2);text-align:left}
+  .navitem:hover{background:var(--nb-hover-row)}
+  .navitem[aria-current="true"]{background:var(--nb-active-row);color:var(--nb-text);font-weight:650}
+  .navsep{height:1px;background:var(--nb-border);margin:8px 4px}
+  .navlabel{font-size:9.5px;letter-spacing:.08em;color:var(--nb-muted);font-weight:700;padding:4px 9px}
+  .appmain{flex:1;min-width:0;padding:20px 22px 24px}
+
+  .phead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+  .phead h2{font-size:20px;line-height:1.2;margin:0 0 5px;letter-spacing:-.02em}
+  .phead p{margin:0;font-size:11.5px;color:var(--nb-muted);max-width:560px}
+  .meta-pill{font-size:10.5px;color:var(--nb-text-2);background:var(--nb-subtle);border-radius:999px;padding:4px 9px;white-space:nowrap;margin-top:2px}
+
+  .ptoolbar{display:flex;align-items:center;gap:8px;margin:16px 0 10px}
+  .search{display:flex;align-items:center;gap:8px;flex:1;min-width:0;height:34px;padding:0 11px;border:1px solid var(--nb-border);border-radius:12px;background:var(--nb-subtle);color:var(--nb-muted)}
+  .search input{flex:1;min-width:0;border:0;outline:0;background:transparent;font-size:11.5px;color:var(--nb-text)}
+  .search input::placeholder{color:var(--nb-muted)}
+  .icon-btn{width:31px;height:31px;flex:none;border-radius:10px;border:1px solid var(--nb-border);background:var(--nb-card);display:grid;place-items:center;color:var(--nb-text-2)}
+  .icon-btn:hover{background:var(--nb-subtle)}
+  .icon-btn.sm{width:26px;height:26px;border-radius:8px}
+  .btn-ink{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:32px;padding:0 13px;border-radius:999px;background:var(--nb-ink);color:var(--nb-ink-text);font-size:11.5px;font-weight:650;white-space:nowrap;box-shadow:var(--nb-shadow-pill)}
+  .btn-ink:hover{opacity:.92}
+  .btn-ghost{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 11px;border-radius:999px;border:1px solid var(--nb-border);background:transparent;font-size:11px;font-weight:600;color:var(--nb-text-2)}
+  .btn-ghost:hover{background:var(--nb-subtle)}
+
+  .tabs-line{display:flex;align-items:center;gap:16px;border-bottom:1px solid var(--nb-border);margin-top:6px;padding:0 2px}
+  .tline{position:relative;font-size:11.5px;color:var(--nb-muted);padding:7px 1px 9px;font-weight:600;display:inline-flex;align-items:center;gap:4px}
+  .tline span{font-size:9.5px;font-weight:700;background:var(--nb-subtle);color:var(--nb-muted);border-radius:999px;padding:1px 5px}
+  .tline[aria-selected="true"]{color:var(--nb-text)}
+  .tline[aria-selected="true"]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;border-radius:2px;background:var(--nb-ink)}
+  .group-line{display:flex;align-items:center;gap:6px;font-size:10.5px;font-weight:650;color:var(--nb-text-2);margin:12px 0 8px}
+  .dot{width:6px;height:6px;border-radius:50%;background:var(--nb-green);flex:none}
+  .dot.gray{background:var(--nb-muted)}
+  .dot.orange{background:var(--nb-orange)}
+
+  /* ---------- provider cards ---------- */
+  .pgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .pcard{background:var(--nb-card);border:1px solid var(--nb-border);border-radius:18px;padding:13px;display:flex;flex-direction:column;gap:9px;min-width:0;transition:box-shadow .15s,border-color .15s}
+  .pcard:hover{box-shadow:var(--nb-shadow-pop);border-color:var(--nb-border-strong)}
+  .pcard.off{opacity:.82}
+  .pctop{display:flex;align-items:flex-start;gap:9px}
+  .pavatar{width:36px;height:36px;border-radius:11px;background:var(--nb-subtle);display:grid;place-items:center;font-size:13px;font-weight:800;flex:none;letter-spacing:-.02em}
+  .pavatar.blue{background:rgba(37,99,235,.09);color:#2563eb}
+  .pavatar.green{background:rgba(22,163,74,.09);color:var(--nb-green)}
+  .pavatar.purple{background:rgba(124,58,237,.09);color:#7c3aed}
+  .pavatar.gray{background:var(--nb-subtle);color:var(--nb-text-2)}
+  [data-theme="dark"] .pavatar.blue{background:rgba(96,165,250,.14);color:#93c5fd}
+  [data-theme="dark"] .pavatar.green{background:rgba(52,211,153,.12);color:var(--nb-green)}
+  [data-theme="dark"] .pavatar.purple{background:rgba(167,139,250,.14);color:#c4b5fd}
+  .pinfo{min-width:0;flex:1}
+  .pname{font-size:12.5px;font-weight:700;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .psum{display:flex;align-items:center;gap:5px;margin-top:2px;flex-wrap:wrap}
+  .pstatus{display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--nb-muted)}
+  .chip{display:inline-flex;align-items:center;gap:3px;font-size:9.5px;line-height:1.4;padding:1px 6px;border-radius:5px;background:var(--nb-subtle);color:var(--nb-text-2);border:1px solid transparent;white-space:nowrap}
+  .chip.warn{background:var(--nb-orange-soft);color:var(--nb-orange)}
+  .pactions{display:flex;align-items:center;gap:2px;flex:none}
+  .pactions .icon-btn{border:0;background:transparent;width:24px;height:24px;border-radius:7px;color:var(--nb-muted)}
+  .pactions .icon-btn:hover{background:var(--nb-subtle);color:var(--nb-text)}
+
+  .switch{width:32px;height:18px;border-radius:999px;background:var(--nb-active-row);position:relative;flex:none;transition:background .15s;border:0;padding:0}
+  .switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.18);transition:transform .15s}
+  .switch[data-on="true"]{background:var(--nb-ink)}
+  .switch[data-on="true"]::after{transform:translateX(14px);background:var(--nb-ink-text)}
+  .switch.lg{width:36px;height:20px}
+  .switch.lg::after{width:16px;height:16px}
+  .switch.lg[data-on="true"]::after{transform:translateX(16px)}
+
+  .field{background:var(--nb-subtle);border:1px solid transparent;border-radius:10px;padding:6px 9px;min-width:0}
+  .field .lab{font-size:9px;color:var(--nb-muted);line-height:1.2;margin-bottom:1px;letter-spacing:.02em}
+  .field .val{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--nb-text-2);min-width:0}
+  .field .val .txt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .field .val .txt.mono{font-size:10px;letter-spacing:-.01em}
+  .field .link{font-size:9.5px;color:var(--nb-text);font-weight:650;text-decoration:underline;text-underline-offset:2px;flex:none}
+  .field .link:hover{color:var(--nb-text-2)}
+
+  .pmodels{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--nb-card);border:1px solid var(--nb-border);border-radius:10px;padding:7px 9px;font-size:11px;font-weight:650;text-align:left;min-width:0}
+  .pmodels:hover{background:var(--nb-subtle)}
+  .pmodels .left{display:inline-flex;align-items:center;gap:5px;min-width:0}
+  .pmodels .count{color:var(--nb-muted);font-weight:500;font-size:10px}
+  .pmodels .right{display:inline-flex;align-items:center;gap:7px;flex:none}
+  .pfoot{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:9.5px;color:var(--nb-muted);min-height:18px}
+  .pfoot .warn{color:var(--nb-orange);display:inline-flex;align-items:center;gap:4px}
+  .more-btn{width:22px;height:22px;border-radius:7px;display:grid;place-items:center;color:var(--nb-muted)}
+  .more-btn:hover{background:var(--nb-subtle);color:var(--nb-text)}
+
+  /* ---------- routes ---------- */
+  .routes{background:var(--nb-card);border:1px solid var(--nb-border);border-radius:18px;padding:13px 14px;margin-top:12px}
+  .routes-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:9px}
+  .routes-head h3{font-size:12px;font-weight:700;margin:0}
+  .routes-head p{font-size:10px;color:var(--nb-muted);margin:2px 0 0}
+  .rrow{display:grid;grid-template-columns:120px minmax(0,1fr);gap:8px;align-items:center;padding:6px 0;border-top:1px solid var(--nb-border-soft)}
+  .rrow:first-of-type{border-top:0;padding-top:0}
+  .rlabel{font-size:10.5px;color:var(--nb-text-2)}
+  .rpill{display:flex;align-items:center;gap:6px;font-size:10px;color:var(--nb-text-2);background:var(--nb-subtle);border-radius:8px;padding:5px 8px;min-width:0}
+  .rpill .prov{font-weight:650;color:var(--nb-text);white-space:nowrap}
+  .rpill .arrow{color:var(--nb-muted)}
+  .rpill .model{font-family:var(--nb-mono);font-size:9.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .rpill .tag{margin-left:auto;flex:none;font-size:9px;color:var(--nb-muted)}
+
+  /* ---------- modal ---------- */
+  .modal-stage{background:var(--nb-outer);padding:18px;display:flex;justify-content:center;align-items:flex-start;min-height:660px}
+  .modal{width:100%;max-width:880px;background:var(--nb-card);border:1px solid var(--nb-border);border-radius:24px;box-shadow:var(--nb-shadow-pop);overflow:hidden}
+  .mhead{display:flex;align-items:flex-start;gap:11px;padding:17px 18px 12px}
+  .mhead .pavatar{width:38px;height:38px;border-radius:12px}
+  .mhead-copy{flex:1;min-width:0}
+  .mhead-copy h2{font-size:15px;line-height:1.3;margin:0;letter-spacing:-.01em}
+  .mhead-copy h2 .thin{font-weight:500;color:var(--nb-muted)}
+  .mhead-copy p{font-size:10.5px;color:var(--nb-muted);margin:3px 0 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mhead .icon-btn{width:28px;height:28px;border-radius:9px;border:0;background:var(--nb-subtle);color:var(--nb-text-2)}
+
+  .mtools{display:flex;align-items:center;gap:8px;padding:0 18px 10px;flex-wrap:wrap}
+  .mtools .search{height:33px;flex:1;min-width:180px}
+  .onlyline{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;color:var(--nb-text-2);white-space:nowrap}
+  .toolgroup{display:inline-flex;gap:4px}
+
+  .fchips{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:0 18px 8px}
+  .fchip{font-size:10px;padding:3px 8px;border-radius:999px;border:1px solid var(--nb-border);color:var(--nb-text-2);background:transparent;display:inline-flex;align-items:center;gap:4px}
+  .fchip span{font-size:9px;color:var(--nb-muted);font-weight:600}
+  .fchip[aria-pressed="true"]{background:var(--nb-ink);border-color:var(--nb-ink);color:var(--nb-ink-text)}
+  .fchip[aria-pressed="true"] span{color:currentColor;opacity:.65}
+  .legend{display:flex;align-items:center;gap:12px;padding:0 18px 10px;font-size:9.5px;color:var(--nb-muted);flex-wrap:wrap}
+  .legend .lg{display:inline-flex;align-items:center;gap:4px}
+  .legend .dot{width:5px;height:5px}
+
+  .mlist{display:flex;flex-direction:column;gap:7px;padding:0 18px 12px}
+  .mrow{border:1px solid var(--nb-border);border-radius:14px;padding:10px 12px;display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px 12px;align-items:center;background:var(--nb-card);transition:border-color .15s,box-shadow .15s}
+  .mrow:hover{border-color:var(--nb-border-strong)}
+  .mrow.open{border-color:var(--nb-border-strong);box-shadow:0 1px 0 var(--nb-border-soft)}
+  .mrow[hidden]{display:none}
+  .mmain{min-width:0}
+  .mtitle{display:flex;align-items:center;gap:6px;min-width:0}
+  .mname{font-size:12px;font-weight:700;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .newtag{font-size:8.5px;font-weight:700;line-height:1.4;padding:0 5px;border-radius:4px;background:var(--nb-blue-soft);color:var(--nb-blue);flex:none}
+  .mid{font-family:var(--nb-mono);font-size:9px;color:var(--nb-muted);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .caps{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:5px}
+  .cap{display:inline-flex;align-items:center;gap:4px;font-size:9.5px;line-height:1.5;padding:1px 6px;border-radius:5px;border:1px solid var(--nb-border);background:var(--nb-subtle);color:var(--nb-text-2);white-space:nowrap}
+  .cap .i{width:10px;height:10px;color:var(--nb-muted)}
+  .cap::after{content:"";width:4px;height:4px;border-radius:50%;background:var(--nb-muted);opacity:0;flex:none}
+  .cap[data-state="ok"]::after{opacity:1;background:var(--nb-green)}
+  .cap[data-state="unknown"]{border-style:dashed;background:transparent;color:var(--nb-muted)}
+  .cap[data-state="unknown"]::after{opacity:1;background:var(--nb-orange)}
+  .cap[data-state="no"]{color:var(--nb-muted)}
+  .cap[data-state="no"]::after{opacity:1;background:var(--nb-red)}
+  .cap[data-state="no"] .i{color:var(--nb-muted)}
+  .cap .cap-note{color:var(--nb-muted);font-size:8.5px}
+
+  .mmeta{display:flex;align-items:center;gap:14px}
+  .mstat{display:flex;flex-direction:column;gap:0}
+  .mstat .k{font-size:8.5px;color:var(--nb-muted);line-height:1.3}
+  .mstat .v{font-size:10.5px;font-weight:650;color:var(--nb-text-2);line-height:1.3}
+  .mact{display:flex;align-items:center;gap:6px}
+  .btn-test{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;border-radius:999px;border:1px solid var(--nb-border);background:transparent;font-size:9.5px;font-weight:650;color:var(--nb-text-2);white-space:nowrap}
+  .btn-test:hover{background:var(--nb-subtle);color:var(--nb-text)}
+  .fam{display:inline-flex;align-items:center;gap:3px;height:24px;padding:0 7px;border-radius:999px;border:1px dashed var(--nb-border-strong);background:transparent;font-size:9.5px;color:var(--nb-muted);white-space:nowrap}
+  .fam .i{width:10px;height:10px}
+  .fam.on{border-style:solid;border-color:var(--nb-border);background:var(--nb-subtle);color:var(--nb-text-2);font-weight:600}
+  .fam.on::after{content:"";width:4px;height:4px;border-radius:50%;background:var(--nb-green);margin-left:1px}
+  .fam:hover{background:var(--nb-subtle)}
+
+  .tpanel{grid-column:1/-1;display:none;border-top:1px dashed var(--nb-border);margin-top:2px;padding-top:10px}
+  .mrow.open .tpanel{display:block}
+  .tphead{display:flex;align-items:flex-start;gap:10px;justify-content:space-between;margin-bottom:2px}
+  .tphead h3{font-size:11.5px;font-weight:700;margin:0}
+  .tphead h3 .muted{font-weight:500}
+  .tphead p{font-size:9.5px;color:var(--nb-muted);margin:2px 0 0;line-height:1.5}
+  .tpacts{display:flex;align-items:center;gap:5px;flex:none}
+  .btn-mini{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:24px;padding:0 9px;border-radius:8px;border:1px solid var(--nb-border);background:var(--nb-card);font-size:9.5px;font-weight:600;color:var(--nb-text-2);white-space:nowrap}
+  .btn-mini:hover{background:var(--nb-subtle);color:var(--nb-text)}
+  .btn-mini:disabled{opacity:.55;cursor:default}
+  .btn-mini.ink{background:var(--nb-ink);color:var(--nb-ink-text);border-color:var(--nb-ink)}
+  .btn-mini.ink:hover{opacity:.92;background:var(--nb-ink);color:var(--nb-ink-text)}
+
+  .probe{display:grid;grid-template-columns:26px minmax(0,1fr) auto;gap:9px;align-items:start;padding:8px 0;border-top:1px solid var(--nb-border-soft)}
+  .probe:first-of-type{border-top:0}
+  .pic{width:26px;height:26px;border-radius:8px;background:var(--nb-subtle);display:grid;place-items:center;color:var(--nb-text-2)}
+  .pic .i{width:12px;height:12px}
+  .pmain{min-width:0}
+  .pt{display:flex;align-items:center;gap:6px;font-size:10.5px;font-weight:650;flex-wrap:wrap}
+  .pt .st{font-size:8.5px;font-weight:700;padding:0 5px;border-radius:999px;line-height:1.6;background:var(--nb-subtle);color:var(--nb-muted);border:1px solid transparent}
+  .st[data-state="ok"]{background:var(--nb-green-soft);color:var(--nb-green)}
+  .st[data-state="unknown"]{background:var(--nb-orange-soft);color:var(--nb-orange)}
+  .st[data-state="no"]{background:var(--nb-red-soft);color:var(--nb-red)}
+  .st[data-state="running"]{background:var(--nb-subtle);color:var(--nb-text-2)}
+  .pmain p{font-size:9.5px;color:var(--nb-muted);margin:1px 0 2px;line-height:1.5}
+  .pmeta{font-size:9px;color:var(--nb-muted);line-height:1.5;font-family:var(--nb-mono)}
+  .pmeta.ok{color:var(--nb-green);font-family:inherit}
+  .pmeta.bad{color:var(--nb-red);font-family:inherit}
+  .tpfoot{display:flex;align-items:flex-start;gap:5px;font-size:9px;color:var(--nb-muted);border-top:1px solid var(--nb-border-soft);margin-top:4px;padding-top:7px;line-height:1.5}
+  .tpfoot .i{width:11px;height:11px;margin-top:1px;color:var(--nb-green)}
+
+  .mfoot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 18px 13px;border-top:1px solid var(--nb-border)}
+  .mfoot .hint{font-size:9.5px;color:var(--nb-muted)}
+  .pager{display:inline-flex;align-items:center;gap:3px}
+  .pager button{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;color:var(--nb-muted);font-size:10px}
+  .pager button[aria-current="true"]{background:var(--nb-ink);color:var(--nb-ink-text);font-weight:700}
+  .pager button:hover{background:var(--nb-subtle)}
+  .pager button[aria-current="true"]:hover{background:var(--nb-ink)}
+
+  /* ---------- notes ---------- */
+  .notes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px}
+  .note{background:var(--nb-card);border:1px solid var(--nb-border);border-radius:16px;padding:13px 14px}
+  .note-tag{display:inline-flex;font-size:9px;font-weight:700;letter-spacing:.04em;padding:1px 6px;border-radius:5px;background:var(--nb-subtle);color:var(--nb-text-2);margin-bottom:6px}
+  .note h3{font-size:11.5px;margin:0 0 5px;letter-spacing:-.01em}
+  .note ul{margin:0;padding-left:14px;display:flex;flex-direction:column;gap:4px}
+  .note li{font-size:10px;color:var(--nb-text-2);line-height:1.55}
+  .confirm{background:var(--nb-card);border:1px solid var(--nb-border);border-radius:16px;padding:14px 16px;margin-top:10px}
+  .confirm-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+  .confirm-head h3{font-size:12px;margin:0}
+  .confirm-head p{font-size:10px;color:var(--nb-muted);margin:0}
+  .confirm ol{margin:0;padding-left:18px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 22px}
+  .confirm li{font-size:10.5px;color:var(--nb-text-2);line-height:1.55;padding-right:6px}
+
+  @media (max-width:900px){
+    .appnav{display:none}
+    .appmain{padding:16px}
+    .notes{grid-template-columns:1fr}
+  }
+  @media (max-width:720px){
+    .review{padding-top:18px}
+    .rhead h1{font-size:19px}
+    .rhead-side .demo-chip{display:none}
+    .pgrid{grid-template-columns:1fr}
+    .modal-stage{padding:8px}
+    .modal{border-radius:18px}
+    .mrow{grid-template-columns:1fr auto}
+    .mmeta{grid-column:1/-1;order:2}
+    .mact{order:3;grid-column:1/-1}
+    .mhead{padding:14px 14px 10px}
+    .mtools,.fchips,.legend{padding-left:14px;padding-right:14px}
+    .mlist{padding:0 14px 10px}
+    .mfoot{padding-left:14px;padding-right:14px}
+    .confirm ol{grid-template-columns:1fr}
+    .rrow{grid-template-columns:1fr;gap:4px}
+  }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-wand" viewBox="0 0 24 24"><path d="m4 20 10-10"/><path d="m14 4 1.4 3.6L19 9l-3.6 1.4L14 14l-1.4-3.6L9 9l3.6-1.4z"/><path d="M19 15v4M17 17h4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.8"/><path d="m21 15-5-5L6 21"/></symbol>
+  <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14.7 6.3a4.5 4.5 0 0 0 5.9 5.9l-8.3 8.3a2.1 2.1 0 0 1-3-3l8.3-8.3a4.5 4.5 0 0 1-2.9-2.9z"/><path d="m14 4 2 2"/></symbol>
+  <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 7V5h16v2"/><path d="M12 5v14"/><path d="M9 19h6"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3 2.7-5 6-5s6 2 6 5"/><circle cx="17" cy="9" r="2.4"/><path d="M21 20c0-2.3-1.7-4-4-4"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 13 4 4L19 7"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18"/><path d="M6 12h12"/><path d="M10 19h4"/></symbol>
+  <symbol id="i-sort" viewBox="0 0 24 24"><path d="M4 6h9M4 12h6M4 18h4"/><path d="m16 8 3-3 3 3"/><path d="M19 5v14"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L20 8l-4-4L4 16z"/><path d="m14 6 4 4"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19z"/><path d="M12 9v5"/><circle cx="12" cy="17.2" r=".6"/></symbol>
+</svg>
+
+<div class="review">
+  <header class="rhead">
+    <div class="rhead-copy">
+      <div class="eyebrow">NBot · 设置 · 模型服务商</div>
+      <h1>模型配置区域改造效果图</h1>
+      <p>参照 QwenPaw 的服务商卡片与模型管理弹窗；白卡片、炭黑主按钮、圆角与状态色全部沿用 NBot 现有主题。点上方标签可切换三个状态，都是可点的示意。</p>
+    </div>
+    <div class="rhead-side">
+      <span class="demo-chip">示意数据 · 非真实配置</span>
+      <button class="theme-btn" id="themeBtn" title="切换浅色 / 深色" aria-label="切换浅色或深色">
+        <svg class="i" id="themeIcon"><use href="#i-moon"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="viewbar">
+    <div class="viewtabs" role="tablist" aria-label="效果图状态">
+      <button class="viewtab" role="tab" data-view="providers" aria-selected="true">① 服务商列表</button>
+      <button class="viewtab" role="tab" data-view="models" aria-selected="false">② 模型管理</button>
+      <button class="viewtab" role="tab" data-view="test" aria-selected="false">③ 能力测试</button>
+    </div>
+    <span class="viewhint">点击标签切换 · 模型行里的「测试 / 家人 / 开关」都能点</span>
+  </div>
+
+  <div class="stage" id="stage" data-view="providers">
+
+    <!-- ================= ① 服务商列表 ================= -->
+    <div class="view view-providers">
+      <div class="app">
+        <aside class="appnav">
+          <div class="brand">
+            <span class="brand-mark">N</span>
+            NBot
+            <span class="brand-sub">设置</span>
+          </div>
+          <div class="navlabel">记忆与成员</div>
+          <button class="navitem">记忆与档案</button>
+          <button class="navitem">家庭成员</button>
+          <div class="navsep"></div>
+          <div class="navlabel">模型与能力</div>
+          <button class="navitem" aria-current="true">模型服务商</button>
+          <button class="navitem">模型可见性</button>
+          <button class="navitem">联网搜索</button>
+          <div class="navsep"></div>
+          <div class="navlabel">助手与系统</div>
+          <button class="navitem">AI 助手</button>
+          <button class="navitem">编程工作流</button>
+          <button class="navitem">提醒通道</button>
+          <button class="navitem">加密备份</button>
+        </aside>
+
+        <main class="appmain">
+          <div class="phead">
+            <div>
+              <h2>模型服务商</h2>
+              <p>所有 API Key 经 AES-256-GCM 加密存库，界面始终脱敏显示；编辑留空不会覆盖原密钥。</p>
+            </div>
+            <span class="meta-pill">4 个服务商 · 12 个模型</span>
+          </div>
+
+          <div class="ptoolbar">
+            <label class="search">
+              <svg class="i sm"><use href="#i-search"/></svg>
+              <input id="providerSearch" placeholder="搜索服务商…" aria-label="搜索服务商">
+            </label>
+            <button class="icon-btn" title="刷新全部服务商" aria-label="刷新全部服务商">
+              <svg class="i"><use href="#i-refresh"/></svg>
+            </button>
+            <button class="btn-ink">
+              <svg class="i sm"><use href="#i-plus"/></svg>
+              添加服务商
+            </button>
+          </div>
+
+          <div class="tabs-line" role="tablist" aria-label="服务商分组">
+            <button class="tline" aria-selected="true">全部 <span>4</span></button>
+            <button class="tline">云端 <span>3</span></button>
+            <button class="tline">本地 &amp; 自定义 <span>1</span></button>
+          </div>
+
+          <div class="group-line"><span class="dot"></span> 已配置</div>
+
+          <div class="pgrid">
+            <!-- newapi -->
+            <article class="pcard" data-provider="自建 newapi">
+              <div class="pctop">
+                <div class="pavatar blue">N</div>
+                <div class="pinfo">
+                  <div class="pname">自建 newapi</div>
+                  <div class="psum">
+                    <span class="pstatus"><span class="dot"></span>已配置</span>
+                    <span class="chip">OpenAI 兼容</span>
+                  </div>
+                </div>
+                <div class="pactions">
+                  <button class="icon-btn" title="编辑服务商"><svg class="i sm"><use href="#i-gear"/></svg></button>
+                  <button class="switch" data-on="true" aria-label="启用自建 newapi" title="启用 / 停用"></button>
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="lab">基础 URL</div>
+                <div class="val"><span class="txt mono">https://api.liuyanxin.top/v1</span></div>
+              </div>
+              <div class="field">
+                <div class="lab">API Key</div>
+                <div class="val">
+                  <span class="txt mono">sk-••••••••••••••3f9a</span>
+                  <button class="link">修改</button>
+                </div>
+              </div>
+
+              <button class="pmodels" data-open-models="self">
+                <span class="left">
+                  模型 <span class="count">5</span>
+                  <svg class="i sm"><use href="#i-chev"/></svg>
+                </span>
+                <span class="right">
+                  <span class="chip">家人 2</span>
+                  <span class="chip warn">待测试 2</span>
+                </span>
+              </button>
+
+              <div class="pfoot">
+                <span>最后同步 12-10 14:22</span>
+                <button class="more-btn" title="更多操作"><svg class="i sm"><use href="#i-more"/></svg></button>
+              </div>
+            </article>
+
+            <!-- siliconflow -->
+            <article class="pcard" data-provider="硅基流动">
+              <div class="pctop">
+                <div class="pavatar green">硅</div>
+                <div class="pinfo">
+                  <div class="pname">硅基流动</div>
+                  <div class="psum">
+                    <span class="pstatus"><span class="dot"></span>已配置</span>
+                    <span class="chip">语音转写</span>
+                  </div>
+                </div>
+                <div class="pactions">
+                  <button class="icon-btn" title="编辑服务商"><svg class="i sm"><use href="#i-gear"/></svg></button>
+                  <button class="switch" data-on="true" aria-label="启用硅基流动" title="启用 / 停用"></button>
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="lab">基础 URL</div>
+                <div class="val"><span class="txt mono">https://api.siliconflow.cn/v1</span></div>
+              </div>
+              <div class="field">
+                <div class="lab">API Key</div>
+                <div class="val">
+                  <span class="txt mono">sk-••••••••••••••1c7d</span>
+                  <button class="link">修改</button>
+                </div>
+              </div>
+
+              <button class="pmodels" data-open-models="asr">
+                <span class="left">
+                  模型 <span class="count">1</span>
+                  <svg class="i sm"><use href="#i-chev"/></svg>
+                </span>
+                <span class="right">
+                  <span class="chip">免费路由</span>
+                </span>
+              </button>
+
+              <div class="pfoot">
+                <span>语音源不参与看图 / 工具测试</span>
+                <button class="more-btn" title="更多操作"><svg class="i sm"><use href="#i-more"/></svg></button>
+              </div>
+            </article>
+
+            <!-- company gateway -->
+            <article class="pcard" data-provider="公司网关">
+              <div class="pctop">
+                <div class="pavatar purple">L</div>
+                <div class="pinfo">
+                  <div class="pname">公司网关</div>
+                  <div class="psum">
+                    <span class="pstatus"><span class="dot"></span>已配置</span>
+                    <span class="chip">Anthropic 兼容</span>
+                  </div>
+                </div>
+                <div class="pactions">
+                  <button class="icon-btn" title="编辑服务商"><svg class="i sm"><use href="#i-gear"/></svg></button>
+                  <button class="switch" data-on="true" aria-label="启用公司网关" title="启用 / 停用"></button>
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="lab">基础 URL</div>
+                <div class="val"><span class="txt mono">https://llm.company.dev/anthropic</span></div>
+              </div>
+              <div class="field">
+                <div class="lab">API Key</div>
+                <div class="val">
+                  <span class="txt mono">sk-ant-••••••••7b21</span>
+                  <button class="link">修改</button>
+                </div>
+              </div>
+
+              <button class="pmodels" data-open-models="company">
+                <span class="left">
+                  模型 <span class="count">3</span>
+                  <svg class="i sm"><use href="#i-chev"/></svg>
+                </span>
+                <span class="right">
+                  <span class="chip">家人 1</span>
+                  <span class="chip warn">待测试 1</span>
+                </span>
+              </button>
+
+              <div class="pfoot">
+                <span>最后同步 12-10 11:05</span>
+                <button class="more-btn" title="更多操作"><svg class="i sm"><use href="#i-more"/></svg></button>
+              </div>
+            </article>
+
+            <!-- ollama -->
+            <article class="pcard off" data-provider="本地 Ollama">
+              <div class="pctop">
+                <div class="pavatar gray">O</div>
+                <div class="pinfo">
+                  <div class="pname">本地 Ollama</div>
+                  <div class="psum">
+                    <span class="pstatus"><span class="dot gray"></span>未启动</span>
+                    <span class="chip">本地</span>
+                  </div>
+                </div>
+                <div class="pactions">
+                  <button class="icon-btn" title="编辑服务商"><svg class="i sm"><use href="#i-gear"/></svg></button>
+                  <button class="switch" data-on="false" aria-label="启用本地 Ollama" title="启用 / 停用"></button>
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="lab">基础 URL</div>
+                <div class="val"><span class="txt mono">http://127.0.0.1:11434/v1</span></div>
+              </div>
+              <div class="field">
+                <div class="lab">API Key</div>
+                <div class="val"><span class="txt">无需配置 · 仅本机 Worker 可访问</span></div>
+              </div>
+
+              <button class="pmodels" data-open-models="ollama">
+                <span class="left">
+                  模型 <span class="count">3</span>
+                  <svg class="i sm"><use href="#i-chev"/></svg>
+                </span>
+                <span class="right">
+                  <span class="chip">本地回环</span>
+                </span>
+              </button>
+
+              <div class="pfoot">
+                <span class="warn"><svg class="i sm"><use href="#i-alert"/></svg> Worker 没检测到本地服务，点刷新重试</span>
+                <button class="more-btn" title="更多操作"><svg class="i sm"><use href="#i-more"/></svg></button>
+              </div>
+            </article>
+          </div>
+
+          <section class="routes">
+            <div class="routes-head">
+              <div>
+                <h3>分层模型指派</h3>
+                <p>按用途指定默认模型；和聊天里手动选模型互不影响。</p>
+              </div>
+              <button class="btn-ghost">更新指派</button>
+            </div>
+            <div class="rrow">
+              <span class="rlabel">日常对话主力模型</span>
+              <span class="rpill"><span class="prov">自建 newapi</span><span class="arrow">/</span><span class="model">deepseek-v4.1-flash</span><span class="tag">当前</span></span>
+            </div>
+            <div class="rrow">
+              <span class="rlabel">后台记忆提炼</span>
+              <span class="rpill"><span class="prov">自建 newapi</span><span class="arrow">/</span><span class="model">grok-4.6</span><span class="tag">低价</span></span>
+            </div>
+            <div class="rrow">
+              <span class="rlabel">免费语音转文字</span>
+              <span class="rpill"><span class="prov">硅基流动</span><span class="arrow">/</span><span class="model">FunAudioLLM/SenseVoiceSmall</span><span class="tag">硅基流动</span></span>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <!-- ================= ② 模型管理 / ③ 能力测试 ================= -->
+    <div class="view view-models">
+      <div class="modal-stage">
+        <section class="modal" role="dialog" aria-modal="true" aria-label="自建 newapi 模型管理">
+          <header class="mhead">
+            <div class="pavatar blue">N</div>
+            <div class="mhead-copy">
+              <h2>自建 newapi <span class="thin">— 模型管理</span></h2>
+              <p>OpenAI 兼容 · api.liuyanxin.top/v1 · 5 个模型，2 个待测试</p>
+            </div>
+            <button class="icon-btn" aria-label="关闭" title="关闭">
+              <svg class="i"><use href="#i-x"/></svg>
+            </button>
+          </header>
+
+          <div class="mtools">
+            <label class="search">
+              <svg class="i sm"><use href="#i-search"/></svg>
+              <input id="modelSearch" placeholder="搜索模型…" aria-label="搜索模型">
+            </label>
+            <label class="onlyline">
+              只看已启用
+              <button class="switch" data-on="false" aria-label="只看已启用"></button>
+            </label>
+            <div class="toolgroup">
+              <button class="icon-btn sm" title="筛选"><svg class="i sm"><use href="#i-filter"/></svg></button>
+              <button class="icon-btn sm" title="排序"><svg class="i sm"><use href="#i-sort"/></svg></button>
+              <button class="icon-btn sm" title="重新拉取模型列表"><svg class="i sm"><use href="#i-refresh"/></svg></button>
+            </div>
+          </div>
+
+          <div class="fchips" role="group" aria-label="模型筛选">
+            <button class="fchip" data-filter="all" aria-pressed="true">全部 <span>5</span></button>
+            <button class="fchip" data-filter="enabled" aria-pressed="false">已启用 <span>5</span></button>
+            <button class="fchip" data-filter="family" aria-pressed="false">家人可用 <span>2</span></button>
+            <button class="fchip" data-filter="pending" aria-pressed="false">待测试 <span>2</span></button>
+            <button class="fchip" data-filter="no" aria-pressed="false">不支持 <span>1</span></button>
+          </div>
+
+          <div class="legend">
+            <span class="lg"><span class="dot"></span>已测试支持</span>
+            <span class="lg"><span class="dot orange"></span>待测试 · 聊天里会先提醒</span>
+            <span class="lg"><span class="dot gray"></span>不支持</span>
+            <span class="lg" style="margin-left:auto">上下文 / 最大输出来自上游模型元数据，读不到显示「未知」</span>
+          </div>
+
+          <div class="mlist" id="modelList">
+            <!-- deepseek -->
+            <article class="mrow" data-model="deepseek-v4.1-flash" data-name="deepseek-v4.1-flash" data-family="1" data-pending="1" data-enabled="1" data-no="0" data-default-open="1">
+              <div class="mmain">
+                <div class="mtitle"><span class="mname">deepseek-v4.1-flash</span></div>
+                <div class="mid">deepseek-v4.1-flash</div>
+                <div class="caps">
+                  <span class="cap" data-cap="text"><svg class="i"><use href="#i-text"/></svg>文本</span>
+                  <span class="cap" data-cap="tools" data-state="ok"><svg class="i"><use href="#i-tools"/></svg>工具调用</span>
+                  <span class="cap" data-cap="vision" data-state="unknown"><svg class="i"><use href="#i-image"/></svg>视觉<span class="cap-note">待测试</span></span>
+                  <span class="cap" data-cap="multi" data-state="unknown"><svg class="i"><use href="#i-layers"/></svg>多模态<span class="cap-note">待测试</span></span>
+                </div>
+              </div>
+              <div class="mmeta">
+                <span class="mstat"><span class="k">上下文</span><span class="v">1M</span></span>
+                <span class="mstat"><span class="k">最大输出</span><span class="v">128K</span></span>
+              </div>
+              <div class="mact">
+                <button class="btn-test"><svg class="i sm"><use href="#i-wand"/></svg>测试</button>
+                <button class="fam on" aria-pressed="true" title="家人新建会话时可以选这个裸模型"><svg class="i"><use href="#i-users"/></svg>家人</button>
+                <button class="switch" data-on="true" aria-label="启用 deepseek-v4.1-flash"></button>
+              </div>
+
+              <div class="tpanel">
+                <div class="tphead">
+                  <div>
+                    <h3>能力测试 <span class="muted">· deepseek-v4.1-flash</span></h3>
+                    <p>三项都是真实小额调用，约消耗 300–600 tokens；只使用临时图片和无副作用的测试工具，不读项目、不改配置。</p>
+                  </div>
+                  <div class="tpacts">
+                    <button class="btn-mini ink" data-run-all>全部测试</button>
+                    <button class="icon-btn sm" data-close-panel aria-label="收起测试面板"><svg class="i sm"><use href="#i-x"/></svg></button>
+                  </div>
+                </div>
+
+                <div class="probe" data-probe="vision" data-state="unknown">
+                  <div class="pic"><svg class="i"><use href="#i-image"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>视觉 · 看图</span><span class="st" data-state="unknown">未测试</span></div>
+                    <p>发一张 64×64 的测试图，要求它说出颜色和形状。</p>
+                    <div class="pmeta">还没测过：聊天里发图前会提醒你先测试</div>
+                  </div>
+                  <button class="btn-mini run">开始测试</button>
+                </div>
+
+                <div class="probe" data-probe="multi" data-state="unknown">
+                  <div class="pic"><svg class="i"><use href="#i-layers"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>多模态 · 图文混排</span><span class="st" data-state="unknown">未测试</span></div>
+                    <p>同一轮同时发图和文字，要求它按图中顺序读出内容，验证图文一起理解。</p>
+                    <div class="pmeta">还没测过：多模态模型才需要这一项</div>
+                  </div>
+                  <button class="btn-mini run">开始测试</button>
+                </div>
+
+                <div class="probe" data-probe="tools" data-state="ok">
+                  <div class="pic"><svg class="i"><use href="#i-tools"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>工具调用 · Function Calling</span><span class="st" data-state="ok">已支持</span></div>
+                    <p>提供一个无副作用的 get_test_color 工具，要求它必须调用；校验 tool_calls 结构是否合法。</p>
+                    <div class="pmeta ok">12-10 14:22 · 1.2s · tool_calls: get_test_color({})</div>
+                  </div>
+                  <button class="btn-mini run">重测</button>
+                </div>
+
+                <div class="tpfoot">
+                  <svg class="i"><use href="#i-check"/></svg>
+                  <span>结果会写进模型能力表，重启和换端都保留；聊天发图、派工具前按结果提示或拦截，不再靠模型名猜。</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- gpt-6.2-sol -->
+            <article class="mrow" data-model="gpt-6.2-sol" data-name="gpt-6.2-sol" data-family="0" data-pending="0" data-enabled="1" data-no="0">
+              <div class="mmain">
+                <div class="mtitle"><span class="mname">gpt-6.2-sol</span><span class="newtag">New</span></div>
+                <div class="mid">gpt-6.2-sol</div>
+                <div class="caps">
+                  <span class="cap" data-cap="vision" data-state="ok"><svg class="i"><use href="#i-image"/></svg>视觉</span>
+                  <span class="cap" data-cap="multi" data-state="ok"><svg class="i"><use href="#i-layers"/></svg>多模态</span>
+                  <span class="cap" data-cap="tools" data-state="ok"><svg class="i"><use href="#i-tools"/></svg>工具调用</span>
+                </div>
+              </div>
+              <div class="mmeta">
+                <span class="mstat"><span class="k">上下文</span><span class="v">922K</span></span>
+                <span class="mstat"><span class="k">最大输出</span><span class="v">128K</span></span>
+              </div>
+              <div class="mact">
+                <button class="btn-test"><svg class="i sm"><use href="#i-wand"/></svg>测试</button>
+                <button class="fam" aria-pressed="false" title="家人新建会话时可以选这个裸模型"><svg class="i"><use href="#i-users"/></svg>家人</button>
+                <button class="switch" data-on="true" aria-label="启用 gpt-6.2-sol"></button>
+              </div>
+              <div class="tpanel">
+                <div class="tphead">
+                  <div>
+                    <h3>能力测试 <span class="muted">· gpt-6.2-sol</span></h3>
+                    <p>三项都是真实小额调用，约消耗 300–600 tokens；结果写回模型能力表。</p>
+                  </div>
+                  <div class="tpacts">
+                    <button class="btn-mini ink" data-run-all>全部测试</button>
+                    <button class="icon-btn sm" data-close-panel aria-label="收起测试面板"><svg class="i sm"><use href="#i-x"/></svg></button>
+                  </div>
+                </div>
+                <div class="probe" data-probe="vision" data-state="ok">
+                  <div class="pic"><svg class="i"><use href="#i-image"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>视觉 · 看图</span><span class="st" data-state="ok">已支持</span></div>
+                    <p>发一张 64×64 的测试图，要求它说出颜色和形状。</p>
+                    <div class="pmeta ok">12-10 10:04 · 1.8s · 回答「红色圆形」</div>
+                  </div>
+                  <button class="btn-mini run">重测</button>
+                </div>
+                <div class="probe" data-probe="multi" data-state="ok">
+                  <div class="pic"><svg class="i"><use href="#i-layers"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>多模态 · 图文混排</span><span class="st" data-state="ok">已支持</span></div>
+                    <p>同一轮同时发图和文字，要求它按图中顺序读出内容。</p>
+                    <div class="pmeta ok">12-10 10:05 · 2.4s · 回答「3、7、1」</div>
+                  </div>
+                  <button class="btn-mini run">重测</button>
+                </div>
+                <div class="probe" data-probe="tools" data-state="ok">
+                  <div class="pic"><svg class="i"><use href="#i-tools"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>工具调用 · Function Calling</span><span class="st" data-state="ok">已支持</span></div>
+                    <p>提供一个无副作用的 get_test_color 工具，要求它必须调用。</p>
+                    <div class="pmeta ok">12-10 10:06 · 1.1s · tool_calls: get_test_color({})</div>
+                  </div>
+                  <button class="btn-mini run">重测</button>
+                </div>
+                <div class="tpfoot">
+                  <svg class="i"><use href="#i-check"/></svg>
+                  <span>结果会写进模型能力表，重启和换端都保留；聊天发图、派工具前按结果提示或拦截。</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- gpt-6.1-terra -->
+            <article class="mrow" data-model="gpt-6.1-terra" data-name="gpt-6.1-terra" data-family="0" data-pending="0" data-enabled="1" data-no="0">
+              <div class="mmain">
+                <div class="mtitle"><span class="mname">gpt-6.1-terra</span></div>
+                <div class="mid">gpt-6.1-terra</div>
+                <div class="caps">
+                  <span class="cap" data-cap="vision" data-state="ok"><svg class="i"><use href="#i-image"/></svg>视觉</span>
+                  <span class="cap" data-cap="tools" data-state="ok"><svg class="i"><use href="#i-tools"/></svg>工具调用</span>
+                </div>
+              </div>
+              <div class="mmeta">
+                <span class="mstat"><span class="k">上下文</span><span class="v">1M</span></span>
+                <span class="mstat"><span class="k">最大输出</span><span class="v">128K</span></span>
+              </div>
+              <div class="mact">
+                <button class="btn-test"><svg class="i sm"><use href="#i-wand"/></svg>测试</button>
+                <button class="fam" aria-pressed="false" title="家人新建会话时可以选这个裸模型"><svg class="i"><use href="#i-users"/></svg>家人</button>
+                <button class="switch" data-on="true" aria-label="启用 gpt-6.1-terra"></button>
+              </div>
+              <div class="tpanel">
+                <div class="tphead">
+                  <div>
+                    <h3>能力测试 <span class="muted">· gpt-6.1-terra</span></h3>
+                    <p>三项都是真实小额调用，约消耗 300–600 tokens；结果写回模型能力表。</p>
+                  </div>
+                  <div class="tpacts">
+                    <button class="btn-mini ink" data-run-all>全部测试</button>
+                    <button class="icon-btn sm" data-close-panel aria-label="收起测试面板"><svg class="i sm"><use href="#i-x"/></svg></button>
+                  </div>
+                </div>
+                <div class="probe" data-probe="vision" data-state="ok">
+                  <div class="pic"><svg class="i"><use href="#i-image"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>视觉 · 看图</span><span class="st" data-state="ok">已支持</span></div>
+                    <p>发一张 64×64 的测试图，要求它说出颜色和形状。</p>
+                    <div class="pmeta ok">12-10 10:22 · 1.6s · 回答「蓝色方块」</div>
+                  </div>
+                  <button class="btn-mini run">重测</button>
+                </div>
+                <div class="probe" data-probe="multi" data-state="unknown">
+                  <div class="pic"><svg class="i"><use href="#i-layers"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>多模态 · 图文混排</span><span class="st" data-state="unknown">未测试</span></div>
+                    <p>同一轮同时发图和文字，要求它按图中顺序读出内容。</p>
+                    <div class="pmeta">还没测过：多模态模型才需要这一项</div>
+                  </div>
+                  <button class="btn-mini run">开始测试</button>
+                </div>
+                <div class="probe" data-probe="tools" data-state="ok">
+                  <div class="pic"><svg class="i"><use href="#i-tools"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>工具调用 · Function Calling</span><span class="st" data-state="ok">已支持</span></div>
+                    <p>提供一个无副作用的 get_test_color 工具，要求它必须调用。</p>
+                    <div class="pmeta ok">12-10 10:23 · 1.3s · tool_calls: get_test_color({})</div>
+                  </div>
+                  <button class="btn-mini run">重测</button>
+                </div>
+                <div class="tpfoot">
+                  <svg class="i"><use href="#i-check"/></svg>
+                  <span>结果会写进模型能力表，重启和换端都保留。</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- grok-4.7 -->
+            <article class="mrow" data-model="grok-4.7" data-name="grok-4.7" data-family="1" data-pending="1" data-enabled="1" data-no="0">
+              <div class="mmain">
+                <div class="mtitle"><span class="mname">grok-4.7</span><span class="newtag">New</span></div>
+                <div class="mid">grok-4.7</div>
+                <div class="caps">
+                  <span class="cap" data-cap="text"><svg class="i"><use href="#i-text"/></svg>文本</span>
+                  <span class="cap" data-cap="vision" data-state="unknown"><svg class="i"><use href="#i-image"/></svg>视觉<span class="cap-note">待测试</span></span>
+                  <span class="cap" data-cap="tools" data-state="ok"><svg class="i"><use href="#i-tools"/></svg>工具调用</span>
+                </div>
+              </div>
+              <div class="mmeta">
+                <span class="mstat"><span class="k">上下文</span><span class="v">256K</span></span>
+                <span class="mstat"><span class="k">最大输出</span><span class="v">64K</span></span>
+              </div>
+              <div class="mact">
+                <button class="btn-test"><svg class="i sm"><use href="#i-wand"/></svg>测试</button>
+                <button class="fam on" aria-pressed="true" title="家人新建会话时可以选这个裸模型"><svg class="i"><use href="#i-users"/></svg>家人</button>
+                <button class="switch" data-on="true" aria-label="启用 grok-4.7"></button>
+              </div>
+              <div class="tpanel">
+                <div class="tphead">
+                  <div>
+                    <h3>能力测试 <span class="muted">· grok-4.7</span></h3>
+                    <p>三项都是真实小额调用，约消耗 300–600 tokens；结果写回模型能力表。</p>
+                  </div>
+                  <div class="tpacts">
+                    <button class="btn-mini ink" data-run-all>全部测试</button>
+                    <button class="icon-btn sm" data-close-panel aria-label="收起测试面板"><svg class="i sm"><use href="#i-x"/></svg></button>
+                  </div>
+                </div>
+                <div class="probe" data-probe="vision" data-state="unknown">
+                  <div class="pic"><svg class="i"><use href="#i-image"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>视觉 · 看图</span><span class="st" data-state="unknown">未测试</span></div>
+                    <p>发一张 64×64 的测试图，要求它说出颜色和形状。</p>
+                    <div class="pmeta">还没测过：聊天里发图前会提醒你先测试</div>
+                  </div>
+                  <button class="btn-mini run">开始测试</button>
+                </div>
+                <div class="probe" data-probe="multi" data-state="unknown">
+                  <div class="pic"><svg class="i"><use href="#i-layers"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>多模态 · 图文混排</span><span class="st" data-state="unknown">未测试</span></div>
+                    <p>同一轮同时发图和文字，要求它按图中顺序读出内容。</p>
+                    <div class="pmeta">还没测过：多模态模型才需要这一项</div>
+                  </div>
+                  <button class="btn-mini run">开始测试</button>
+                </div>
+                <div class="probe" data-probe="tools" data-state="ok">
+                  <div class="pic"><svg class="i"><use href="#i-tools"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>工具调用 · Function Calling</span><span class="st" data-state="ok">已支持</span></div>
+                    <p>提供一个无副作用的 get_test_color 工具，要求它必须调用。</p>
+                    <div class="pmeta ok">12-09 18:40 · 1.5s · tool_calls: get_test_color({})</div>
+                  </div>
+                  <button class="btn-mini run">重测</button>
+                </div>
+                <div class="tpfoot">
+                  <svg class="i"><use href="#i-check"/></svg>
+                  <span>结果会写进模型能力表，重启和换端都保留。</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- grok-4.6 -->
+            <article class="mrow" data-model="grok-4.6" data-name="grok-4.6" data-family="0" data-pending="0" data-enabled="1" data-no="1">
+              <div class="mmain">
+                <div class="mtitle"><span class="mname">grok-4.6</span></div>
+                <div class="mid">grok-4.6</div>
+                <div class="caps">
+                  <span class="cap" data-cap="text"><svg class="i"><use href="#i-text"/></svg>文本</span>
+                  <span class="cap" data-cap="tools" data-state="no"><svg class="i"><use href="#i-tools"/></svg>工具调用<span class="cap-note">不支持</span></span>
+                  <span class="cap" data-cap="vision" data-state="no"><svg class="i"><use href="#i-image"/></svg>视觉<span class="cap-note">不支持</span></span>
+                </div>
+              </div>
+              <div class="mmeta">
+                <span class="mstat"><span class="k">上下文</span><span class="v">128K</span></span>
+                <span class="mstat"><span class="k">最大输出</span><span class="v">32K</span></span>
+              </div>
+              <div class="mact">
+                <button class="btn-test"><svg class="i sm"><use href="#i-wand"/></svg>测试</button>
+                <button class="fam" aria-pressed="false" title="家人新建会话时可以选这个裸模型"><svg class="i"><use href="#i-users"/></svg>家人</button>
+                <button class="switch" data-on="true" aria-label="启用 grok-4.6"></button>
+              </div>
+              <div class="tpanel">
+                <div class="tphead">
+                  <div>
+                    <h3>能力测试 <span class="muted">· grok-4.6</span></h3>
+                    <p>三项都是真实小额调用；失败会写明上游原因，不会伪造成「支持」。</p>
+                  </div>
+                  <div class="tpacts">
+                    <button class="btn-mini ink" data-run-all>全部测试</button>
+                    <button class="icon-btn sm" data-close-panel aria-label="收起测试面板"><svg class="i sm"><use href="#i-x"/></svg></button>
+                  </div>
+                </div>
+                <div class="probe" data-probe="tools" data-state="no">
+                  <div class="pic"><svg class="i"><use href="#i-tools"/></svg></div>
+                  <div class="pmain">
+                    <div class="pt"><span>工具调用 · Function Calling</span><span class="st" data-state="no">不支持</span></div>
+                    <p>提供一个无副作用的 get_test_color 工具，要求它必须调用。</p>
+                    <div class="pmeta bad">12-09 18:36 · 上游 400：tools is not supported for this model</div>
+                  </div>
+                  <button class="btn-mini run">重测</button>
+                </div>
+                <div class="tpfoot">
+                  <svg class="i"><use href="#i-check"/></svg>
+                  <span>已记录为不支持；把它绑给助手时不会显示工具入口，也不影响纯聊天。</span>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <footer class="mfoot">
+            <button class="btn-ghost"><svg class="i sm"><use href="#i-plus"/></svg>添加模型</button>
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="hint">共 5 个 · 已选 5 个</span>
+              <div class="pager">
+                <button aria-label="上一页">‹</button>
+                <button aria-current="true">1</button>
+                <button>2</button>
+                <button aria-label="下一页">›</button>
+              </div>
+            </div>
+          </footer>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <section class="notes">
+    <article class="note">
+      <div class="note-tag">借 QwenPaw</div>
+      <h3>服务商卡片 + 模型管理弹窗</h3>
+      <ul>
+        <li>服务商从「一行一条」改成卡片网格，带搜索、分组、添加入口。</li>
+        <li>模型从表单里的逗号串改成独立弹窗：搜索、只看已启用、筛选、排序、分页。</li>
+        <li>每行直接看到能力徽标、上下文、最大输出；每个模型一个测试入口。</li>
+      </ul>
+    </article>
+    <article class="note">
+      <div class="note-tag">保持 NBot</div>
+      <h3>极简灵偶风，不改成奶油橙</h3>
+      <ul>
+        <li>白卡片、炭黑主按钮、淡冷灰底；橙 / 绿 / 红只做状态色，不铺大面积。</li>
+        <li>密钥始终脱敏；家人可用、分层指派、获取模型列表、三种协议都保留。</li>
+        <li>弹窗沿用 24px 圆角与 11–13px 字号；手机端复用底部弹层。</li>
+      </ul>
+    </article>
+    <article class="note">
+      <div class="note-tag">能力测试</div>
+      <h3>视觉 / 多模态 / 工具调用</h3>
+      <ul>
+        <li>三项都做真实小额探针，不靠模型名猜；没测过就显示「待测试」。</li>
+        <li>测试用临时图片 + 无副作用工具，不读项目、不改配置；结果写回模型能力表。</li>
+        <li>聊天发图、派工具前按结果提示或拦截；ASR 语音源自动跳过。</li>
+      </ul>
+    </article>
+  </section>
+
+  <section class="confirm">
+    <div class="confirm-head">
+      <h3>登记进优化清单前，想先确认 4 件事</h3>
+      <p>你拍板后我再写进「后续优化清单.md」，不先动业务代码。</p>
+    </div>
+    <ol>
+      <li>「视觉」和「多模态」要保留两个独立徽标 / 测试，还是合并成一个「识图」？（上图先按两个展示）</li>
+      <li>工具调用测试允许每次真实消耗约 300–600 tokens 吗？还是只在点「全部测试」时才跑？</li>
+      <li>「家人可用」从独立区域挪到每个模型行的小开关，可以接受吗？</li>
+      <li>服务商卡片上要不要保留「最后同步 / N 个待测试」这类运维角标？</li>
+    </ol>
+  </section>
+</div>
+
+<script>
+(function(){
+  var root = document.documentElement;
+  var stage = document.getElementById('stage');
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('.viewtab'));
+  var rows = Array.prototype.slice.call(document.querySelectorAll('.mrow'));
+  var chips = Array.prototype.slice.call(document.querySelectorAll('.fchip'));
+
+  function closeAll(){
+    rows.forEach(function(row){ row.classList.remove('open'); });
+  }
+
+  function setView(name){
+    tabs.forEach(function(t){ t.setAttribute('aria-selected', String(t.dataset.view === name)); });
+    stage.dataset.view = name;
+    if(name === 'test'){
+      closeAll();
+      var first = document.querySelector('.mrow[data-default-open="1"]');
+      if(first) first.classList.add('open');
+      setFilter('all');
+    } else {
+      closeAll();
+    }
+  }
+
+  tabs.forEach(function(t){
+    t.addEventListener('click', function(){ setView(t.dataset.view); });
+  });
+
+  // 展开 / 收起测试面板
+  document.querySelectorAll('.btn-test').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var row = btn.closest('.mrow');
+      var willOpen = !row.classList.contains('open');
+      closeAll();
+      if(willOpen) row.classList.add('open');
+    });
+  });
+  document.querySelectorAll('[data-close-panel]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var row = btn.closest('.mrow');
+      if(row) row.classList.remove('open');
+    });
+  });
+
+  // 开关
+  document.querySelectorAll('.switch').forEach(function(sw){
+    sw.addEventListener('click', function(e){
+      e.preventDefault();
+      sw.dataset.on = sw.dataset.on === 'true' ? 'false' : 'true';
+      sw.setAttribute('aria-pressed', sw.dataset.on);
+    });
+  });
+
+  // 家人
+  document.querySelectorAll('.fam').forEach(function(f){
+    f.addEventListener('click', function(){
+      var on = f.getAttribute('aria-pressed') === 'true';
+      f.setAttribute('aria-pressed', String(!on));
+      f.classList.toggle('on', !on);
+    });
+  });
+
+  // 筛选
+  function setFilter(filter){
+    chips.forEach(function(c){ c.setAttribute('aria-pressed', String(c.dataset.filter === filter)); });
+    rows.forEach(function(row){
+      var show = true;
+      if(filter === 'enabled') show = row.dataset.enabled === '1';
+      if(filter === 'family') show = row.dataset.family === '1';
+      if(filter === 'pending') show = row.dataset.pending === '1';
+      if(filter === 'no') show = row.dataset.no === '1';
+      row.hidden = !show;
+    });
+  }
+  chips.forEach(function(c){
+    c.addEventListener('click', function(){ setFilter(c.dataset.filter); });
+  });
+
+  // 搜索模型
+  var search = document.getElementById('modelSearch');
+  if(search){
+    search.addEventListener('input', function(){
+      var q = search.value.trim().toLowerCase();
+      rows.forEach(function(row){
+        row.hidden = q ? row.dataset.name.toLowerCase().indexOf(q) === -1 : false;
+      });
+    });
+  }
+
+  // 能力测试演示
+  function probeResult(kind){
+    if(kind === 'vision') return '刚刚 · 1.6s · 回答「蓝色方块」';
+    if(kind === 'multi') return '刚刚 · 2.2s · 回答「3、7、1」';
+    return '刚刚 · 1.1s · tool_calls: get_test_color({})';
+  }
+
+  function runProbe(probe, done){
+    if(!probe || probe.dataset.running === '1') { if(done) done(); return; }
+    probe.dataset.running = '1';
+    var st = probe.querySelector('.st');
+    var meta = probe.querySelector('.pmeta');
+    var btn = probe.querySelector('.run');
+    st.dataset.state = 'running';
+    st.textContent = '测试中…';
+    meta.className = 'pmeta';
+    meta.textContent = '正在调用上游，请稍候…';
+    if(btn){ btn.disabled = true; btn.textContent = '测试中'; }
+    setTimeout(function(){
+      st.dataset.state = 'ok';
+      st.textContent = '已支持';
+      meta.className = 'pmeta ok';
+      meta.textContent = probeResult(probe.dataset.probe);
+      probe.dataset.state = 'ok';
+      probe.dataset.running = '0';
+      if(btn){ btn.disabled = false; btn.textContent = '重测'; }
+      var row = probe.closest('.mrow');
+      var cap = row ? row.querySelector('[data-cap="' + probe.dataset.probe + '"]') : null;
+      if(cap){
+        cap.dataset.state = 'ok';
+        var note = cap.querySelector('.cap-note');
+        if(note) note.remove();
+      }
+      if(done) done();
+    }, 1400);
+  }
+
+  document.querySelectorAll('.probe .run').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      runProbe(btn.closest('.probe'));
+    });
+  });
+
+  document.querySelectorAll('[data-run-all]').forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var panel = btn.closest('.tpanel');
+      if(!panel) return;
+      var all = Array.prototype.slice.call(panel.querySelectorAll('.probe'));
+      var i = 0;
+      function next(){
+        if(i >= all.length) return;
+        runProbe(all[i++], next);
+      }
+      next();
+    });
+  });
+
+  // 主题
+  var themeBtn = document.getElementById('themeBtn');
+  var themeIcon = document.getElementById('themeIcon');
+  function paintTheme(){
+    var dark = root.dataset.theme === 'dark';
+    themeIcon.innerHTML = '<use href="' + (dark ? '#i-sun' : '#i-moon') + '"/>';
+  }
+  themeBtn.addEventListener('click', function(){
+    root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    paintTheme();
+  });
+  paintTheme();
+})();
+</script>
+</body>
+</html>
