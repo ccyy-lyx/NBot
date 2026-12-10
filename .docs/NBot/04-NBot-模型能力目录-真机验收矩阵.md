@@ -15,7 +15,7 @@
 | WorkBuddy / CodeBuddy | `codebuddy 2.190.0`，已登录 | 17 | `acp-session` | `thought_level`（high/enabled）等原生选项；当前模型未声明 `context_window`，按“声明才显示”不伪造；`fast-model` 独立模型会带 Fast 标签 | 通过（按声明显示） |
 | agy | `1.5.27` | 25 | `acp-session` | 真实 ACP 模型列表；未从 ID 反推档位 | 通过 |
 | dsh | `0.2.2-rc.5` | 11 | `acp-session` | `reasoning_effort`（off/low/high/max）；修复 Windows `.cmd` 路径空格与 `DSH_HOME` 后 ACP 可握手；原生模式/提问仍按 automation-only 标记不可用 | 通过（声明档位） |
-| OpenCode | `2.4.5`，已登录 OpenCode Go | 44 | `opencode-cli` | `/config/providers` 仍未返回模型，回退 `opencode models`；只列 `provider/model` ID，无伪造档位 | 部分通过（CLI 回退；Context 未验证） |
+| OpenCode | `2.4.5`，已登录 OpenCode Go | 44 | `opencode-cli`（`opencode api /api/model` 回退） | HTTP `/config/providers` 返回 401，回退 `opencode api GET /api/model` 读取真实 `limit.context`（如 1M / 262K）并显示为只读 Context；模型 ID 与 `opencode models` 一致 | 通过（CLI API 回退） |
 
 ## 二、Claude 清单手动更新实测
 
@@ -36,5 +36,5 @@
 2. **WorkBuddy / CodeBuddy**：已登录并列出 17 个模型；当前模型未声明 `context_window`，后续在声明多档上下文的模型上复验 200K/1M 与写回。
 3. **dsh**：已修复并通过（11 个模型，`reasoning_effort` 可选 off/low/high/max）；原生模式/提问仍按 automation-only 不可用。
 4. **Claude（原生账号）**：用户暂无原生 Claude 账号，本轮**暂不验证**；本机为网关模型，Opus 4.6 双档 Context / Fast 待有原生环境再补。
-5. **OpenCode**：已登录 OpenCode Go，CLI 可列 44 个模型；`/config/providers` 仍未返回模型，Context 需后续复验。
+5. **OpenCode**：已登录 OpenCode Go；HTTP provider 元数据返回 401，已回退 `opencode api /api/model`，真实 Context（1M / 262K 等）已能显示；若后续修复 HTTP 鉴权可再验证 server 直连路径。
 6. **UI 人工点检**：设置页「模型可见性」逐项开关、收藏置顶、排序、跨端同步，以及选择器 3 态/空态/过期提示，建议在桌面与手机端各点一次。

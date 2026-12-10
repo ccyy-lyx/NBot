@@ -7,6 +7,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type {
   CodeAgentActionDto,
   CodeAgentCapabilitiesDto,
@@ -38,6 +39,7 @@ import {
 const IMPLEMENTATION = 'opencode-server';
 const PROVIDER_LABEL = 'OpenCode';
 const MIN_MAJOR_VERSION = 2;
+const execFileAsync = promisify(execFile);
 
 /** 默认原生权限选项；真实事件带 options 时永远优先使用原生选项 */
 const DEFAULT_PERMISSION_OPTIONS: NativeApprovalRequest['options'] = [
@@ -548,7 +550,11 @@ export class OpenCodeServerRuntime implements AgentRuntime {
       accept: init.accept ?? 'application/json',
     };
     if (init.body !== undefined) headers['content-type'] = 'application/json';
-    if (this.password) headers.authorization = `Bearer ${this.password}`;
+    if (this.password) {
+      headers.authorization = `Basic ${Buffer.from(
+        `nbot:${this.password}`
+      ).toString('base64')}`;
+    }
     let signal = init.signal;
     if (!signal && init.timeoutMs && init.timeoutMs > 0) {
       signal = AbortSignal.timeout(init.timeoutMs);
@@ -1293,12 +1299,13 @@ export class OpenCodeServerRuntime implements AgentRuntime {
     note?: string;
   }> {
     const data = await this.fetchJsonCandidates(
-      ['/config/providers', '/models', '/model'],
+      ['/api/model', '/config/providers', '/models', '/model'],
       'models',
       reasons
     );
     const root = asRecord(data);
     const rootProviders = root?.providers;
+    const rootDataModels = Array.isArray(root?.data) ? root.data : [];
     const rawProviders = Array.isArray(data)
       ? data
       : Array.isArray(rootProviders)
@@ -1353,6 +1360,21 @@ export class OpenCodeServerRuntime implements AgentRuntime {
       }
     }
 
+    // OpenCode v2 `/api/model` 直接返回扁平模型数组（含 limit.context）
+    for (const rawModel of rootDataModels) {
+      const model = asRecord(rawModel);
+      if (!model) continue;
+      const providerId =
+        firstString(model.providerID, model.providerId, model.provider) ??
+        'opencode';
+      pushModel(
+        providerId,
+        providerId,
+        firstString(model.id, model.modelID) ?? '',
+        rawModel
+      );
+    }
+
     if (models.length === 0) {
       const rootModels = root?.models;
       if (Array.isArray(rootModels)) {
@@ -1372,7 +1394,23 @@ export class OpenCodeServerRuntime implements AgentRuntime {
       return { models, source: 'opencode-server' };
     }
 
-    // server 元数据不可用或为空时回退 CLI：只列 ID，不伪造上下文/速度档位
+    // 生产环境（非测试 baseUrl）优先用 `opencode api` 读取完整模型元数据；
+    // OpenCode v2 的 /api/model 带 limit.context，CLI `opencode models` 只有 ID。
+    if (!this.options.baseUrl) {
+      try {
+        const apiModels = await this.runCliModelMetadata();
+        if (apiModels.length > 0) {
+          const note =
+            'HTTP provider 元数据不可用，已回退 opencode api（含 Context 元数据）';
+          reasons.push(note);
+          return { models: apiModels, source: 'opencode-cli', note };
+        }
+      } catch (error) {
+        reasons.push(`opencode api 回退失败：${errorText(error)}`);
+      }
+    }
+
+    // 最后回退 CLI：只列 ID，不伪造上下文/速度档位
     try {
       const text = this.options.listModelsCli
         ? await this.options.listModelsCli()
@@ -1391,6 +1429,52 @@ export class OpenCodeServerRuntime implements AgentRuntime {
   }
 
   /** 调用本机 `opencode models`；只取标准输出文本 */
+  /** 通过本机 `opencode api GET /api/model` 读取含 limit.context 的模型元数据 */
+  private async runCliModelMetadata(): Promise<CodeAgentModelDto[]> {
+    const command = this.options.command?.trim() || 'opencode';
+    const { stdout } = await execFileAsync(
+      command,
+      ['api', 'GET', '/api/model'],
+      {
+        timeout: 15000,
+        windowsHide: true,
+        shell: process.platform === 'win32',
+      }
+    );
+    const text = stdout ?? '';
+    const start = text.indexOf('{');
+    if (start < 0) return [];
+    const parsed = JSON.parse(text.slice(start)) as unknown;
+    const root = asRecord(parsed);
+    const list = Array.isArray(root?.data) ? root.data : [];
+    const models: CodeAgentModelDto[] = [];
+    const seen = new Set<string>();
+    for (const entry of list) {
+      const raw = asRecord(entry);
+      if (!raw) continue;
+      const modelId = firstString(raw.modelID, raw.id);
+      if (!modelId) continue;
+      const providerId =
+        firstString(raw.providerID, raw.providerId) ?? 'opencode';
+      const id =
+        providerId !== 'opencode' && !modelId.includes('/')
+          ? `${providerId}/${modelId}`
+          : modelId;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const contextTokens = readModelContextTokens(raw);
+      models.push({
+        id,
+        name: firstString(raw.name, modelId) ?? id,
+        tag: firstString(raw.name, providerId),
+        ...(contextTokens
+          ? { options: [contextDescriptor(contextTokens)] }
+          : {}),
+      });
+    }
+    return models;
+  }
+
   private runCliModels(): Promise<string> {
     const command = this.options.command?.trim() || 'opencode';
     return new Promise<string>((resolve, reject) => {

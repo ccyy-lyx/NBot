@@ -57,18 +57,18 @@
 | S7 | M5 OpenCode | `/config/providers` + `opencode models` 回退 | `packages/worker` | S3 | 选 OpenCode：模型与 context 可见；CLI 回退只列 ID、不伪造档位 | 自测通过 | 2026-12-10；`npm run typecheck`（worker/web）、`npm run lint`、`npm run build` 通过；worker 90/90；`opencodeServerRuntime.test.ts` 14/14（`limit.context` 只读 Context、CLI 回退仅 ID、`setOptions` 下一轮透传）；web 7/7 |
 | S8 | M6 可见性 | 偏好表 + API + 能力响应合并偏好 + Claude 清单更新接口 | `apps/server` | S3、S6 | 隐藏/收藏/排序可读写；revision 冲突 409；能力响应带偏好；Claude 清单可刷新 | 自测通过 | 2026-12-10；`npm run typecheck`（shared/server/web）、`npm run lint`、`npm run build` 通过；server 33/33（`codeModelOptions` 覆盖偏好 GET、PUT revision=1、能力响应 hidden/favorite、旧 revision 409）；迁移 `0017` 在 pglite 启动时实际执行；`code.claude_manifest_refresh` RPC 已接通 |
 | S9 | M6 可见性 | 设置页模型面板 + 选择器过滤/默认跳过 + 清单更新按钮 | `apps/web` | S8 | 设置里逐个开关；关掉的进“已隐藏”；收藏置顶；换端一致（黄金样例 6 设置部分） | 自测通过 | 2026-12-10；`npm run typecheck`（web）、`npm run lint`、`npm run build` 通过；web 102/102（`codeModelPicker` 8/8 覆盖隐藏过滤与收藏排序）；设置页新增「模型可见性」卡片，逐个显示/隐藏、收藏、上下排序、全部显示/隐藏、>8 模型筛选；Claude 清单检查按钮；默认模型跳过隐藏并优先收藏 |
-| S10 | M7 验收 | 7 助手真机矩阵 + 交付证据 | 文档/真机 | S4–S9 | 7 个助手逐项有证据；缺环境标“环境未就绪”；失败有具体原因（黄金失败样例 2） | 自测通过（部分环境待复验） | 2026-12-10；真机：Codex 8 模型、agy 25、Claude 9 + 清单 v1、WorkBuddy 17（thought_level）、dsh 11（reasoning_effort）、Cursor 59（SDK，Context 272K/1M + Fast）、OpenCode 44（CLI 回退）；Claude 清单真实刷新 14 模型（MIT）；worker 90/90、server 33/33、web 102/102 |
+| S10 | M7 验收 | 7 助手真机矩阵 + 交付证据 | 文档/真机 | S4–S9 | 7 个助手逐项有证据；缺环境标“环境未就绪”；失败有具体原因（黄金失败样例 2） | 自测通过（原生 Claude 暂不验证） | 2026-12-10；真机：Codex 8 模型、agy 25、Claude 9 + 清单 v1、WorkBuddy 17（thought_level）、dsh 11（reasoning_effort）、Cursor 59（SDK，Context 272K/1M + Fast）、OpenCode 44（`opencode api` 回退，Context 1M/262K）；Claude 清单真实刷新 14 模型（MIT）；worker 90/90、server 33/33、web 102/102 |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | M7 / S10（Cursor SDK 已登录，7 助手证据已更新） |
-| 当前验收状态 | `自测通过（部分环境待复验）` |
+| 最近停机模块与切片 | M7 / S10（7 助手真机证据已完成，原生 Claude 暂不验证） |
+| 当前验收状态 | `自测通过（原生 Claude 暂不验证）` |
 | 当前关联审查报告状态 | M1 独立只读自审：`NO-GO` → 修复 `5112bf4`/`572a9fb` → 复评 `GO（条件）`，三个重要项已修复 |
-| 本轮改动摘要与人工前置项 | S10 复测：Codex 8、agy 25、Claude 9 + 清单 v1、WorkBuddy 17、dsh 11、Cursor SDK 59（Context 272K/1M + Fast）、OpenCode 44（CLI 回退）；修复 Cursor SDK 1.5.x API、Windows `.cmd` 空格与 dsh `DSH_HOME`；worker 90/90、server 33/33、web 102/102 |
-| 已启用外部降级占位 / 遗留说明 | OpenCode `/config/providers` 仍未返回模型；原生 Claude 暂不验证；UI 人工点检待做；Cursor 可再补一条真实会话发送验证 |
-| 下一轮续跑入口 | 完成 OpenCode Context 与 UI 点检后进入 `wf-review` 终审 |
+| 本轮改动摘要与人工前置项 | S10 复测：Codex 8、agy 25、Claude 9 + 清单 v1、WorkBuddy 17、dsh 11、Cursor SDK 59（Context 272K/1M + Fast）、OpenCode 44（`opencode api` 回退，Context 1M/262K）；修复 Cursor SDK 1.5.x API、Windows `.cmd` 空格、dsh `DSH_HOME`、OpenCode v2 `/api/model` 回退；worker 90/90、server 33/33、web 102/102 |
+| 已启用外部降级占位 / 遗留说明 | 原生 Claude 暂不验证（无账号）；OpenCode HTTP provider 仍 401，已用 `opencode api` 回退；UI 人工点检待做 |
+| 下一轮续跑入口 | 完成 UI 人工点检后进入 `wf-review` 终审 |
 | 更新日期 | 2026-12-10 |
 
 ---
