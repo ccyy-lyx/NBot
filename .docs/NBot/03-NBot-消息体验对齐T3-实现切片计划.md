@@ -54,7 +54,7 @@
 | 编号 | 功能模块分组 | 切片标题 | 仓库/端 | 前置依赖 | 做完你能看到/点到什么（人话效果与黄金样例） | 状态 | 验收证据（日期/命令/结果） |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | M1 | Code 消息基础 | 思考归一与流式契约 | `packages/shared` + `packages/worker` + `apps/server` + `apps/web`（旧 UI 兜底） | — | 一轮 80 个思考碎片在消息里合并成 1 条（旧 UI 显示「思考过程（1 条）」，M3 再换成「已思考（×80）」）；旧会话 40 个碎块合并为 1 条；正文/思考带 offset，断线不重复（样例 14、16） | 自测通过 | 2026-12-10 · `npm run typecheck && npm run lint` 全绿 · `codeEvents` 9 + `codeThoughtMerge` 1 + `codeTurnSummary` 7 定向通过 |
-| M2 | Code 正文 | Markdown 与流式分块 | `apps/web` | M1 | Code 回复的标题、列表、表格、代码块正常；代码可复制；流式只更新最后一块，不闪、不重复（样例 10、14） | 待开工 | — |
+| M2 | Code 正文 | Markdown 与流式分块 | `apps/web` | M1 | Code 回复的标题、列表、表格、代码块正常；代码可复制；流式只更新最后一块，不闪、不重复（样例 10、14） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `apps/web/tests` 149/149 · 构建通过（TEMP 指向 `tmp/esbuild-temp` 绕开本机临时文件锁；code-workbench 151.72KB gzip，>500KB 警告留 M6） |
 | M3 | Code 过程 | 工作日志与思考折叠 | `apps/web` | M1、M2 | 正文前一行工作日志；执行中一行思考首句 +「正在思考」；结束后「已思考（×N）」；展开看命令/文件/搜索/MCP/错误与思考全文（样例 10、14、16） | 待开工 | — |
 | M4 | Code 布局 | 全宽布局、hover 元信息与跟随滚动 | `apps/web` | M3 | Code 助手全宽无气泡、作者名隐藏；hover 出复制/时间；上滚不被拉回并出现「回到底部」；390px 不横向溢出（样例 10、14） | 待开工 | — |
 | M5 | Chat 消息 | 助手全宽 Markdown 与流式 | `apps/web` | M2、M4（复用组件） | Chat 助手全宽、头像与名字保留；用户消息仍是气泡；表格/代码块正常；群聊两个助手身份清晰；手机不溢出（样例 11、15） | 待开工 | — |
@@ -64,12 +64,12 @@
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | M1 思考归一与流式契约（自测通过） |
+| 最近停机模块与切片 | M2 Markdown 与流式分块（自测通过） |
 | 当前验收状态 | `自测通过` |
 | 当前关联审查报告状态 | `未触发`（触发 `wf-review` 后记 `通过 / 不通过 + 日期`） |
-| 本轮改动摘要与人工前置项 | shared DTO 可选字段；Worker offset/itemId；Hub thought 合并；events 过滤；Web 旧消息归一与 offset 应用；人工项：真实 Codex/Cursor 一轮 80+ thought 的视觉点检 |
-| 已启用外部降级占位 / 遗留说明 | 无 |
-| 下一轮续跑入口 | `M2` |
+| 本轮改动摘要与人工前置项 | 新增 `react-markdown/remark-gfm/rehype-sanitize/rehype-highlight`；`MessageMarkdown` + 流式分块 + 代码块/表格/链接安全；Code 正文接入；人工项：真实 Codex/Cursor 的 Markdown 视觉与复制 |
+| 已启用外部降级占位 / 遗留说明 | 构建需把 TEMP 指向 `tmp/esbuild-temp`（本机 esbuild 临时文件锁）；M6 评估 chunk 拆分 |
+| 下一轮续跑入口 | `M3` |
 | 更新日期 | 2026-12-10 |
 
 ---

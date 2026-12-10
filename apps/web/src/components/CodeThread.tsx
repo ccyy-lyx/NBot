@@ -49,6 +49,7 @@ import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelCon
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { CodePlanPanel, type CodePlanStep } from './CodePlanPanel';
 import { CodeMessageProcess } from './CodeMessageProcess';
+import { MessageMarkdown } from './message/MessageMarkdown';
 import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
@@ -705,13 +706,13 @@ export function CodeThread({
                 </span>
                 {msg.content.trim() ? (
                   <div
-                    className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed whitespace-pre-wrap break-words"
+                    className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed break-words max-w-full"
                     style={{
                       backgroundColor: 'var(--bot-bubble)',
                       color: 'var(--bot-bubble-text)',
                     }}
                   >
-                    {msg.content}
+                    <MessageMarkdown text={msg.content} />
                   </div>
                 ) : null}
                 {msg.events.length > 0 && (
@@ -763,13 +764,17 @@ export function CodeThread({
             )}
             {streamingText && (
               <div
-                className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm whitespace-pre-wrap break-words"
+                className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm break-words max-w-full"
                 style={{
                   backgroundColor: 'var(--bot-bubble)',
                   color: 'var(--bot-bubble-text)',
                 }}
               >
-                {streamingText}
+                <MessageMarkdown
+                  text={streamingText}
+                  isStreaming
+                  streamingId={activeSession.id}
+                />
               </div>
             )}
           </div>
