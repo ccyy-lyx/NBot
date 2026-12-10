@@ -370,6 +370,9 @@ export class SessionManager {
   }
 
   private touch(entry: SessionEntry): void {
+    // closeAll 后旧轮次收尾仍可能持有已作废的 entry；只有当前 map 中的实例
+    // 才允许重挂空闲定时器，避免误关同 ID 的重连后新会话。
+    if (this.entries.get(entry.nbotSessionId) !== entry) return;
     entry.lastActivityAt = this.now();
     this.clearIdleTimer(entry);
     if (
@@ -382,6 +385,7 @@ export class SessionManager {
     }
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
+      if (this.entries.get(entry.nbotSessionId) !== entry) return;
       if (
         entry.activeTurn ||
         entry.pendingApprovals.size > 0 ||

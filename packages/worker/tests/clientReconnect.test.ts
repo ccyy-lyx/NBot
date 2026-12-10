@@ -42,6 +42,8 @@ function listen(wss: WebSocketServer): Promise<number> {
 describe('Worker 断线重连后运行时恢复', () => {
   it('Hub 瞬断并自动重连后，新会话派活不再报 SESSION_MANAGER_CLOSED', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-reconnect-'));
+    const previousNbotHome = process.env.NBOT_HOME;
+    process.env.NBOT_HOME = path.join(tmpDir, 'home');
     const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     const connections: WebSocket[] = [];
     const hellosBySocket: number[] = [];
@@ -193,6 +195,11 @@ describe('Worker 断线重连后运行时恢复', () => {
         socket.terminate();
       }
       await new Promise<void>((resolve) => wss.close(() => resolve()));
+      if (previousNbotHome === undefined) {
+        delete process.env.NBOT_HOME;
+      } else {
+        process.env.NBOT_HOME = previousNbotHome;
+      }
       fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
