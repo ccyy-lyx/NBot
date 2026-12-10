@@ -454,7 +454,7 @@ export function CodeWorkspaceList({
                             </button>
                             <button
                               type="button"
-                              aria-label={`会话操作 ${session.title}`}
+                              aria-label="会话操作"
                               aria-haspopup="menu"
                               onClick={(event) => {
                                 event.stopPropagation();

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ComposerBar } from '../src/components/ComposerBar';
 import type { NBotApiClient } from '../src/lib/api';
@@ -27,7 +27,7 @@ describe('S4 Code 输入区两层布局与键盘契约', () => {
     expect(screen.getByLabelText('按住说话').className).not.toContain('hidden');
   });
 
-  it('Enter 发送、Shift+Enter 换行、输入法选词不发送', () => {
+  it('Enter 发送、Shift+Enter 换行、输入法选词不发送', async () => {
     const onSend = vi.fn(async () => undefined);
     render(
       <ComposerBar
@@ -43,7 +43,9 @@ describe('S4 Code 输入区两层布局与键盘契约', () => {
     expect(onSend).not.toHaveBeenCalled();
     fireEvent.keyDown(textarea, { key: 'Enter', isComposing: true });
     expect(onSend).not.toHaveBeenCalled();
-    fireEvent.keyDown(textarea, { key: 'Enter' });
+    await act(async () => {
+      fireEvent.keyDown(textarea, { key: 'Enter' });
+    });
     expect(onSend).toHaveBeenCalledTimes(1);
   });
 

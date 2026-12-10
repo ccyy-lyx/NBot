@@ -55,18 +55,18 @@
 | S7 | M3 会话生命周期 | Chat/Code 模式隔离 + 全局待办铃铛 | `apps/web` | S6 | Chat 侧栏看不到 Code 会话；Code 待审批时任意模式右上角铃铛有数字，点击直达，处理完消失（黄金样例 12） | 自测通过 | 2026-12-10：`npx vitest run apps/web/tests/codeModeIsolation.test.tsx apps/web/tests/sidebarNav.test.tsx` 8/8 通过；`npm run typecheck --workspace @nbot/web` 退出码 0 |
 | S8 | M4 注入可见性 | 注入预览 RPC + 接口 | `packages/worker`、`apps/server` | — | 设置页请求时按当前技能拼接只读预览；Worker 离线给明确原因，不写项目文件（黄金样例 11/13） | 自测通过 | 2026-12-10：`npx vitest run packages/worker/tests/workflowPreview.test.ts apps/server/tests/codeWorkflowPreview.test.ts` 4/4 通过；worker/server typecheck 退出码 0 |
 | S9 | M4 注入可见性 | 设置页「查看注入内容」弹窗 | `apps/web` | S8 | 只读查看固定前导/技能规范/通用底线/项目规则与版本来源；空态/离线态有说明（黄金样例 11/13） | 自测通过 | 2026-12-10：`npx vitest run apps/web/tests/codeInjectionPreview.test.tsx` 3/3 通过；`npm run typecheck --workspace @nbot/web` 退出码 0 |
-| S10 | M5 回归交付 | 自动化回归 + 真机矩阵 + 文档回写 | 全仓 | S3、S4、S7、S9 | 自动测试全绿；Codex/Cursor 各跑一轮真实会话；优化清单写回已处理（黄金样例 11～13） | 待开工 | — |
+| S10 | M5 回归交付 | 自动化回归 + 真机矩阵 + 文档回写 | 全仓 | S3、S4、S7、S9 | 自动测试全绿；Codex/Cursor 各跑一轮真实会话；优化清单写回已处理（黄金样例 11～13） | 待人工测试 | 2026-12-10：`npm run typecheck && npm run lint && npm run build` 通过；`npm test` 254/254 通过；Codex 真机回复「你好」、Cursor 真机回复正常正文，均无注入前言/原始标记；桌面多分辨率与手机点检待人工 |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | —（尚未开工） |
-| 当前验收状态 | `待开工` |
-| 当前关联审查报告状态 | `未触发`（触发 `wf-review` 后记 `通过 / 不通过 + 日期`） |
-| 本轮改动摘要与人工前置项 | 需求/方案/原型已定稿；本批不改 Chat、记忆、备份与审批语义 |
-| 已启用外部降级占位 / 遗留说明 | 无；Cursor 真实事件形状按 Q-06 先修映射，仍取不到正文时显示原因并提供切换通道 |
-| 下一轮续跑入口 | `S1` |
+| 最近停机模块与切片 | M5 / S10（自动回归完成，等待人工点检） |
+| 当前验收状态 | `待人工测试` |
+| 当前关联审查报告状态 | `未触发`（建议运行 `wf-review`；触发后记 `通过 / 不通过 + 日期`） |
+| 本轮改动摘要与人工前置项 | 消息摘要/时间线/结果卡、输入区两层布局、会话归档/删除/复制、Chat/Code 隔离与铃铛、注入只读预览；迁移 `0018` 需在联调库执行 |
+| 已启用外部降级占位 / 遗留说明 | 无；Cursor 无正文时显示原因并提示切换 `cursor-agent` |
+| 下一轮续跑入口 | `S10` 人工点检 → `wf-review` → `wf-ship` |
 | 更新日期 | 2026-12-10 |
 
 ---

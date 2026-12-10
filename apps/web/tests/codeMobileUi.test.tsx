@@ -399,11 +399,8 @@ describe('S7 Code 手机端抽屉、底部弹层、全宽审批与两行输入�
     try {
       renderApp();
       const shell = await screen.findByTestId('composer-shell');
-      expect(shell).toHaveClass('flex-wrap');
-      expect(screen.getByLabelText('消息输入框')).toHaveClass(
-        'w-full',
-        'order-1'
-      );
+      expect(shell).toHaveClass('flex-col');
+      expect(screen.getByLabelText('消息输入框')).toHaveClass('w-full');
       expect(screen.getByLabelText('当前工作区')).toBeInTheDocument();
       expect(
         screen.getByRole('button', { name: '选择内置工作流技能' })
