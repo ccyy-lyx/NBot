@@ -2,7 +2,7 @@
  * Code 已归档会话抽屉（apps/web）
  * 职责：展示已归档 Code 会话，支持恢复与永久删除；空态明确，不显示假数据。
  */
-import { Archive, RotateCcw, Trash2, X } from 'lucide-react';
+import { Archive, Eye, RotateCcw, Trash2, X } from 'lucide-react';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   type CodeSessionDto,
@@ -24,6 +24,7 @@ export function CodeArchivedSheet({
   onClose,
   onRestore,
   onPurge,
+  onOpen,
 }: {
   open: boolean;
   items: CodeSessionDto[];
@@ -32,6 +33,7 @@ export function CodeArchivedSheet({
   onClose: () => void;
   onRestore: (session: CodeSessionDto) => void;
   onPurge: (session: CodeSessionDto) => void;
+  onOpen?: (session: CodeSessionDto) => void;
 }) {
   if (!open) return null;
 
@@ -125,6 +127,17 @@ export function CodeArchivedSheet({
                     {session.projectName ?? 'Code'}
                   </div>
                   <div className="flex items-center gap-2 justify-end">
+                    {onOpen ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onOpen(session)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
+                        style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+                      >
+                        <Eye size={11} /> 查看历史
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       disabled={busy}

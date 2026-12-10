@@ -310,6 +310,12 @@ export function CodeThread({
         event.payload && typeof event.payload.tool === 'object'
           ? (event.payload.tool as CodeToolMeta)
           : undefined,
+      contentKind:
+        (event.payload?.contentKind as
+          | 'text'
+          | 'binary'
+          | 'utf16'
+          | undefined) ?? 'text',
       timestamp: event.timestamp,
     }));
     if (streamingThought.trim()) {
@@ -611,16 +617,27 @@ export function CodeThread({
         ) : (
           messages.map((msg) => {
             if (msg.senderType === 'system') {
+              if (!msg.content.trim() && msg.events.length === 0) return null;
               return (
-                <div
-                  key={msg.id}
-                  className="self-center text-xs px-3 py-1.5 rounded-full"
-                  style={{
-                    backgroundColor: 'var(--subtle-bg)',
-                    color: 'var(--text-2)',
-                  }}
-                >
-                  {msg.content}
+                <div key={msg.id} className="self-center flex flex-col items-center gap-1.5 max-w-[90%]">
+                  {msg.content.trim() ? (
+                    <div
+                      className="text-xs px-3 py-1.5 rounded-full"
+                      style={{
+                        backgroundColor: 'var(--subtle-bg)',
+                        color: 'var(--text-2)',
+                      }}
+                    >
+                      {msg.content}
+                    </div>
+                  ) : null}
+                  {msg.events.length > 0 ? (
+                    <CodeMessageProcess
+                      events={msg.events}
+                      endedAt={msg.createdAt}
+                      onLoadEvent={onLoadEvent}
+                    />
+                  ) : null}
                 </div>
               );
             }
@@ -671,18 +688,21 @@ export function CodeThread({
                   {CODE_AGENT_DISPLAY_NAMES[activeSession.agentId] ??
                     activeSession.agentId}
                 </span>
-                <div
-                  className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed whitespace-pre-wrap break-words"
-                  style={{
-                    backgroundColor: 'var(--bot-bubble)',
-                    color: 'var(--bot-bubble-text)',
-                  }}
-                >
-                  {msg.content}
-                </div>
+                {msg.content.trim() ? (
+                  <div
+                    className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed whitespace-pre-wrap break-words"
+                    style={{
+                      backgroundColor: 'var(--bot-bubble)',
+                      color: 'var(--bot-bubble-text)',
+                    }}
+                  >
+                    {msg.content}
+                  </div>
+                ) : null}
                 {msg.events.length > 0 && (
                   <CodeMessageProcess
                     events={msg.events}
+                    endedAt={msg.createdAt}
                     onLoadEvent={onLoadEvent}
                   />
                 )}
@@ -691,10 +711,7 @@ export function CodeThread({
           })
         )}
 
-        {(streamingText ||
-          streamingThought ||
-          isRunning ||
-          liveProcessEvents.length > 0) &&
+        {(streamingText || streamingThought || isRunning) &&
           activeSession && (
           <div className="self-start max-w-[90%] flex flex-col gap-1.5">
             <div className="flex items-center gap-2 pl-1">
@@ -920,6 +937,7 @@ export function CodeThread({
           <ComposerBar
             api={api}
             layout="code"
+            hasAttachments={attachments.length > 0}
             draft={draft}
             onDraftChange={onDraftChange}
             onSend={async (content, clientMsgId) => {
@@ -939,8 +957,14 @@ export function CodeThread({
               setAttachments([]);
               setAttachError(null);
             }}
-          disabled={!workerOnline || uploading}
-          disabledHint="主力电脑离线，请先开机连接（当前仅可浏览历史记录）"
+          disabled={
+            !workerOnline || uploading || Boolean(activeSession?.archivedAt)
+          }
+          disabledHint={
+            activeSession?.archivedAt
+              ? '该会话已归档，请先在「已归档」中恢复后再发送（历史仍可查看）'
+              : '主力电脑离线，请先开机连接（当前仅可浏览历史记录）'
+          }
           placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."
           leftSlot={
             <div className="flex items-center gap-1.5 flex-wrap">

@@ -30,6 +30,16 @@ describe('S8 注入预览接口：Worker 离线明确拒绝', () => {
       });
       expect(res.statusCode).toBe(409);
       expect(res.json().error.userMessage).toContain('主力电脑离线');
+
+      const invalid = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/code/workflow/injection-preview',
+        headers: {
+          authorization: `Bearer ${owner.json().data.accessToken as string}`,
+        },
+        payload: { skill: 'not-a-skill' },
+      });
+      expect(invalid.statusCode).toBe(400);
     } finally {
       await bundle.close();
     }

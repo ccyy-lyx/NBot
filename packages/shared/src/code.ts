@@ -501,6 +501,8 @@ export interface CodeMessageEventItem {
   commandText?: string;
   diffText?: string;
   targetPath?: string;
+  /** 内容形态：普通文本 / 二进制 / UTF-16；后两者前端按附件处理 */
+  contentKind?: 'text' | 'binary' | 'utf16';
   /** 工具元数据；旧消息可能缺失，展示层按旧事件降级 */
   tool?: CodeToolMeta;
   timestamp: string;
@@ -803,7 +805,7 @@ export type CodeEventsQuery = z.infer<typeof CodeEventsQuerySchema>;
 
 /** 注入只读预览请求 */
 export const CodeInjectionPreviewReqSchema = z.object({
-  skill: z.string().trim().max(32).optional(),
+  skill: WorkflowSkillIdSchema.optional(),
   projectId: z.string().uuid().optional(),
   userPrompt: z.string().trim().max(2000).optional(),
 });

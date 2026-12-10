@@ -20,7 +20,8 @@ export interface TurnSummaryMetrics {
 }
 
 export function summarizeTurn(
-  events: CodeMessageEventItem[]
+  events: CodeMessageEventItem[],
+  endedAt?: string
 ): TurnSummaryMetrics {
   const rows = buildToolRows(events);
   const processed = events.filter(
@@ -29,22 +30,30 @@ export function summarizeTurn(
   const timestamps = processed
     .map((event) => Date.parse(event.timestamp))
     .filter((value) => Number.isFinite(value));
+  const endTimestamp = endedAt ? Date.parse(endedAt) : NaN;
   const durationMs =
-    timestamps.length >= 2
-      ? Math.max(0, timestamps[timestamps.length - 1] - timestamps[0])
-      : null;
+    timestamps.length > 0 && Number.isFinite(endTimestamp)
+      ? Math.max(0, endTimestamp - timestamps[0])
+      : timestamps.length >= 2
+        ? Math.max(0, timestamps[timestamps.length - 1] - timestamps[0])
+        : null;
   const filePaths = new Set(
     rows
       .filter((row) => row.kind === 'file' && row.targetPath)
       .map((row) => row.targetPath as string)
   );
+  const otherTools = rows.filter(
+    (row) =>
+      ['mcp', 'search', 'subagent', 'other'].includes(row.kind) ||
+      (row.kind === 'file' && !row.targetPath)
+  );
   return {
     durationMs,
-    commands: rows.filter((row) => row.kind === 'command').length,
-    files: filePaths.size,
-    otherTools: rows.filter((row) =>
-      ['mcp', 'search', 'subagent', 'other'].includes(row.kind)
+    commands: rows.filter(
+      (row) => row.kind === 'command' && row.status !== 'cancelled'
     ).length,
+    files: filePaths.size,
+    otherTools: otherTools.length,
     failed: rows.filter(
       (row) => row.status === 'failed' || row.kind === 'error'
     ).length,
@@ -62,15 +71,17 @@ export function formatTurnDuration(value: number | null): string {
 export function CodeTurnSummary({
   events,
   live = false,
+  endedAt,
   onLoadEvent,
 }: {
   events: CodeMessageEventItem[];
   live?: boolean;
+  endedAt?: string;
   onLoadEvent?: (eventId: string) => Promise<CodeStreamEventDto | null>;
 }) {
   const [open, setOpen] = useState(false);
   const rows = useMemo(() => buildToolRows(events), [events]);
-  const metrics = useMemo(() => summarizeTurn(events), [events]);
+  const metrics = useMemo(() => summarizeTurn(events, endedAt), [events, endedAt]);
   const latest = rows[rows.length - 1];
 
   if (rows.length === 0 && !live) return null;

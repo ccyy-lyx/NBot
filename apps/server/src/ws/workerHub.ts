@@ -69,12 +69,78 @@ export function capStreamContent(
     kind === 'diff' || toolKind === 'file'
       ? MAX_EVENT_DIFF_BYTES
       : MAX_EVENT_TEXT_BYTES;
-  if (text.length <= limit) return { text, truncated: false };
+  // 按 UTF-8 字节判断，避免中文/emoji 超出标称 KB
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes <= limit) return { text, truncated: false };
+  let cut = text;
+  while (Buffer.byteLength(cut, 'utf8') > limit && cut.length > 0) {
+    cut = cut.slice(0, Math.floor(cut.length * 0.9));
+  }
   return {
-    text: `${text.slice(0, limit)}\n…[已截断]`,
+    text: `${cut}\n…[已截断]`,
     truncated: true,
-    originalBytes: Buffer.byteLength(text, 'utf8'),
+    originalBytes: bytes,
   };
+}
+
+/** 终态正文：优先本轮累计正文，done 的「本轮完成」只当状态不覆盖正文 */
+export function resolveFinalTurnText(
+  kind: CodeStreamEventKind,
+  bufferText: string,
+  eventContent: string
+): string {
+  if (kind !== 'done' && kind !== 'error') return eventContent;
+  if (kind === 'error') {
+    return stripInjectedPreamble(
+      eventContent.trim() || bufferText.trim()
+    ).trim();
+  }
+  const statusOnly = /^(本轮完成|任务已完成|回合完成|Turn 结束)$/.test(
+    eventContent.trim()
+  );
+  const base =
+    bufferText.trim() ||
+    (statusOnly ? '' : eventContent.trim());
+  return stripInjectedPreamble(base).trim();
+}
+
+/** 识别二进制 / UTF-16 输出；这类内容不在文本卡里直接渲染 */
+export function detectContentKind(text: string): 'text' | 'binary' | 'utf16' {
+  if (!text) return 'text';
+  if (text.charCodeAt(0) === 0xfeff || text.startsWith('\uFFFE')) return 'utf16';
+  if (text.includes('\u0000')) return 'binary';
+  return 'text';
+}
+
+const SENSITIVE_KEY_PATTERN =
+  /token|secret|password|authorization|credential|api[_-]?key|private[_-]?key/i;
+
+/** 对事件 payload 做深度受限的脱敏与字段白名单，避免把 provider 原始对象整段落库 */
+function sanitizeEventPayload(value: unknown, depth = 0): unknown {
+  if (depth > 4) return undefined;
+  if (typeof value === 'string') return redactSensitiveText(value);
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 50)
+      .map((item) => sanitizeEventPayload(item, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (value && typeof value === 'object') {
+    const result: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>).slice(
+      0,
+      50
+    )) {
+      if (SENSITIVE_KEY_PATTERN.test(key)) continue;
+      const next = sanitizeEventPayload(item, depth + 1);
+      if (next !== undefined) result[key] = next;
+    }
+    return result;
+  }
+  return undefined;
 }
 
 interface PendingRpc {
@@ -740,23 +806,42 @@ export class WorkerHub {
 
     const storedDiffText =
       typeof payload.diffText === 'string'
-        ? capStreamContent(payload.diffText, 'diff').text
+        ? capStreamContent(redactSensitiveText(payload.diffText), 'diff').text
         : undefined;
     const storedCommandText =
       typeof payload.commandText === 'string'
-        ? payload.commandText.slice(0, 2048)
+        ? redactSensitiveText(payload.commandText).slice(0, 2048)
         : undefined;
     const providerItemId =
       typeof payload.providerItemId === 'string'
         ? payload.providerItemId.slice(0, 128)
         : undefined;
+    const safeToolMeta = toolMeta
+      ? {
+          ...toolMeta,
+          ...(toolMeta.name
+            ? { name: redactSensitiveText(toolMeta.name) }
+            : {}),
+          ...(toolMeta.argumentsPreview
+            ? { argumentsPreview: redactSensitiveText(toolMeta.argumentsPreview) }
+            : {}),
+          ...(toolMeta.resultPreview
+            ? { resultPreview: redactSensitiveText(toolMeta.resultPreview) }
+            : {}),
+        }
+      : undefined;
 
     let buf = this.sessionBuffers.get(sessionId);
     if (!buf) {
       buf = { text: '', events: [] };
       this.sessionBuffers.set(sessionId, buf);
     }
-    const capped = capStreamContent(content, kind, toolKind);
+    const capped = capStreamContent(redactSensitiveText(content), kind, toolKind);
+    const contentKind = detectContentKind(capped.text);
+    const previewText =
+      contentKind === 'text'
+        ? capped.text
+        : '[二进制/UTF-16 输出，已按附件处理]';
     if (
       kind === 'thought' ||
       kind === 'tool_call' ||
@@ -768,20 +853,26 @@ export class WorkerHub {
           kind,
           eventId,
           providerItemId,
-          title: typeof payload.title === 'string' ? payload.title : undefined,
-          detail: capped.text.slice(0, MAX_SUMMARY_DETAIL_CHARS),
+          title:
+            typeof payload.title === 'string'
+              ? redactSensitiveText(payload.title)
+              : undefined,
+          detail: previewText.slice(0, MAX_SUMMARY_DETAIL_CHARS),
           commandText: storedCommandText,
-          diffText: storedDiffText,
+          diffText: storedDiffText
+            ? storedDiffText.slice(0, MAX_SUMMARY_DETAIL_CHARS)
+            : undefined,
           targetPath:
             typeof payload.targetPath === 'string'
               ? payload.targetPath
               : undefined,
-          tool: toolMeta,
+          contentKind,
+          tool: safeToolMeta,
           timestamp,
         });
       }
     } else if (kind === 'text') {
-      if (buf.text.length < MAX_STREAM_BUFFER_BYTES) {
+      if (contentKind === 'text' && buf.text.length < MAX_STREAM_BUFFER_BYTES) {
         buf.text += capped.text.slice(
           0,
           MAX_STREAM_BUFFER_BYTES - buf.text.length
@@ -789,11 +880,15 @@ export class WorkerHub {
       }
     }
 
-    const finalCapped =
-      isTerminal && !capped.text
-        ? capStreamContent(buf.text, 'text')
-        : capped;
-    const finalText = isTerminal ? finalCapped.text.trim() : finalCapped.text;
+    const finalCapped = isTerminal
+      ? capStreamContent(
+          resolveFinalTurnText(kind, buf.text, capped.text),
+          'text'
+        )
+      : capped;
+    const finalText = isTerminal
+      ? finalCapped.text.trim()
+      : finalCapped.text;
     const bufferedEvents = isTerminal ? buf.events : [];
     const extRef =
       typeof payload.externalSessionRef === 'string'
@@ -825,17 +920,21 @@ export class WorkerHub {
         );
         seq = Number(maxRows[0]?.max_seq ?? 0) + 1;
         const eventPayload: Record<string, unknown> = {
-          ...(typeof payload.payload === 'object' && payload.payload
-            ? (payload.payload as Record<string, unknown>)
-            : {}),
+          ...((sanitizeEventPayload(payload.payload) as
+            | Record<string, unknown>
+            | undefined) ?? {}),
           content: finalText,
+          contentKind,
           ...(finalCapped.truncated
             ? {
                 truncated: true,
                 originalBytes: finalCapped.originalBytes,
               }
             : {}),
-          title: payload.title,
+          title:
+            typeof payload.title === 'string'
+              ? redactSensitiveText(payload.title)
+              : undefined,
           targetPath: payload.targetPath,
           diffText: storedDiffText,
           commandText: storedCommandText,
@@ -884,7 +983,7 @@ export class WorkerHub {
             [
               sessionId,
               kind === 'done' ? 'agent' : 'system',
-              finalText || '任务已完成',
+              finalText,
               JSON.stringify(bufferedEvents),
             ]
           );
@@ -942,15 +1041,19 @@ export class WorkerHub {
       eventId,
       kind,
       content: finalText,
-      title: typeof payload.title === 'string' ? payload.title : undefined,
+      title:
+        typeof payload.title === 'string'
+          ? redactSensitiveText(payload.title)
+          : undefined,
       targetPath:
         typeof payload.targetPath === 'string' ? payload.targetPath : undefined,
       diffText: storedDiffText,
       commandText: storedCommandText,
       payload: {
-        ...(typeof payload.payload === 'object' && payload.payload
-          ? (payload.payload as Record<string, unknown>)
-          : {}),
+        ...((sanitizeEventPayload(payload.payload) as
+          | Record<string, unknown>
+          | undefined) ?? {}),
+        contentKind,
         ...(finalCapped.truncated
           ? { truncated: true, originalBytes: finalCapped.originalBytes }
           : {}),

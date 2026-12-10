@@ -330,23 +330,6 @@ export function AppShell({
                 />
                 {codeMobileHeader?.online ? '在线' : '离线'}
               </span>
-              {isOwner && codeAttentionCount > 0 && onOpenCodeAttention ? (
-                <button
-                  type="button"
-                  onClick={onOpenCodeAttention}
-                  aria-label={`Code 待办 ${codeAttentionCount} 条`}
-                  className="relative shrink-0 w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer"
-                  style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
-                >
-                  <span style={{ fontSize: 12 }}>🔔</span>
-                  <span
-                    className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 rounded-full text-[9px] font-bold flex items-center justify-center"
-                    style={{ backgroundColor: 'var(--red)', color: '#fff' }}
-                  >
-                    {codeAttentionCount > 99 ? '99+' : codeAttentionCount}
-                  </span>
-                </button>
-              ) : null}
             </>
           ) : (
             <>
@@ -362,6 +345,23 @@ export function AppShell({
               <span className="text-xs font-semibold">返回列表</span>
             </>
           )}
+          {isOwner && codeAttentionCount > 0 && onOpenCodeAttention ? (
+            <button
+              type="button"
+              onClick={onOpenCodeAttention}
+              aria-label={`Code 待办 ${codeAttentionCount} 条`}
+              className="relative shrink-0 w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer"
+              style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+            >
+              <span style={{ fontSize: 12 }}>🔔</span>
+              <span
+                className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 rounded-full text-[9px] font-bold flex items-center justify-center"
+                style={{ backgroundColor: 'var(--red)', color: '#fff' }}
+              >
+                {codeAttentionCount > 99 ? '99+' : codeAttentionCount}
+              </span>
+            </button>
+          ) : null}
         </div>
         )}
 

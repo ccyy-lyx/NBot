@@ -27,6 +27,7 @@ export function CodeWorkbench({
     return (
       <CodeDraftSession
         status={threadProps.status}
+        api={threadProps.api}
         workflowSkills={threadProps.workflowSkills}
         initialProjectId={draftProjectId}
         initialAgentId={draftAgentId}

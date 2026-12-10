@@ -11,7 +11,9 @@ import {
   Folder,
   FolderPlus,
   Lock,
+  Mic,
   Shield,
+  Square,
   Terminal,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -29,6 +31,8 @@ import {
   type WorkflowSkillMeta,
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
+import type { NBotApiClient } from '../lib/api';
 import { ApiClientError } from '../lib/api';
 import { CodeModelPicker, defaultSelectionsForModel } from './CodeModelPicker';
 import { MobileSheet } from './MobileSheet';
@@ -49,6 +53,8 @@ export interface CodeDraftCreateParams {
 
 export interface CodeDraftSessionProps {
   status: CodeWorkspaceStatusDto | null;
+  /** 语音转写需要；未传时保留麦克风但会提示不可用（测试/裸组件） */
+  api?: NBotApiClient;
   workflowSkills?: readonly WorkflowSkillMeta[];
   initialProjectId?: string | null;
   initialAgentId?: CodeAgentId | null;
@@ -99,6 +105,7 @@ const fieldStyle = {
 
 export function CodeDraftSession({
   status,
+  api,
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
   initialProjectId,
   initialAgentId,
@@ -131,6 +138,21 @@ export function CodeDraftSession({
   const [workspaceSheetOpen, setWorkspaceSheetOpen] = useState(false);
   const initialProjectAppliedRef = useRef<string | null>(null);
   const isCompact = useIsCompactViewport();
+  const {
+    recording,
+    transcribing,
+    voiceError,
+    startRecording,
+    stopRecording,
+  } = useVoiceRecorder({
+    api: api ?? ({} as NBotApiClient),
+    onTranscript: (text) => {
+      setContent((current) =>
+        current.trim() ? `${current.trimEnd()} ${text}` : text
+      );
+      setError(null);
+    },
+  });
 
   const agentStatuses = useMemo(
     () =>
@@ -656,6 +678,38 @@ export function CodeDraftSession({
 
                   <button
                     type="button"
+                    aria-label={
+                      transcribing
+                        ? '正在转文字'
+                        : recording
+                          ? '松开结束说话'
+                          : '按住说话'
+                    }
+                    disabled={!online || submitting || transcribing || !api}
+                    onPointerDown={() => {
+                      if (!online || !api) return;
+                      void startRecording();
+                    }}
+                    onPointerUp={() => stopRecording()}
+                    onPointerCancel={() => stopRecording()}
+                    onPointerLeave={() => {
+                      if (recording) stopRecording();
+                    }}
+                    className="w-8 h-8 rounded-full border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+                    style={{
+                      backgroundColor: recording
+                        ? 'var(--orange-soft)'
+                        : 'var(--subtle-bg)',
+                      borderColor: recording ? 'var(--orange)' : 'var(--border)',
+                      color: recording ? 'var(--orange)' : 'var(--text)',
+                    }}
+                    title="按住说话（转文字先填入输入框确认）"
+                  >
+                    {recording ? <Square size={12} /> : <Mic size={14} />}
+                  </button>
+
+                  <button
+                    type="button"
                     aria-label="发送第一条任务"
                     disabled={!canSend}
                     onClick={() => void handleSend()}
@@ -711,6 +765,20 @@ export function CodeDraftSession({
               }}
             >
               {error}
+            </div>
+          )}
+
+          {voiceError && (
+            <div
+              role="alert"
+              className="rounded-2xl border px-3 py-2 text-xs text-center"
+              style={{
+                backgroundColor: 'var(--red-soft)',
+                color: 'var(--red)',
+                borderColor: 'var(--red-border)',
+              }}
+            >
+              {voiceError}
             </div>
           )}
         </div>

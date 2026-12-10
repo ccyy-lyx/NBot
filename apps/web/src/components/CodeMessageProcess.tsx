@@ -14,10 +14,12 @@ import { CodeTurnSummary } from './CodeTurnSummary';
 export function CodeMessageProcess({
   events,
   live = false,
+  endedAt,
   onLoadEvent,
 }: {
   events: CodeMessageEventItem[];
   live?: boolean;
+  endedAt?: string;
   onLoadEvent?: (eventId: string) => Promise<CodeStreamEventDto | null>;
 }) {
   const [thoughtOpen, setThoughtOpen] = useState(false);
@@ -65,7 +67,12 @@ export function CodeMessageProcess({
           ) : null}
         </div>
       ) : null}
-      <CodeTurnSummary events={events} live={live} onLoadEvent={onLoadEvent} />
+      <CodeTurnSummary
+        events={events}
+        live={live}
+        endedAt={endedAt}
+        onLoadEvent={onLoadEvent}
+      />
     </div>
   );
 }

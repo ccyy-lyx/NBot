@@ -664,7 +664,7 @@ export function registerCodeRoutes(
         `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
                 COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
          FROM authorized_projects p
-         LEFT JOIN code_sessions s ON s.project_id = p.id
+         LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
          GROUP BY p.id
          ORDER BY p.created_at ASC`
       );
@@ -764,7 +764,8 @@ export function registerCodeRoutes(
 
       const activeSessions = await dbContext.query<{ id: string }>(
         `SELECT id FROM code_sessions
-         WHERE project_id = $1 AND status IN ('running', 'waiting_approval')`,
+         WHERE project_id = $1 AND status IN ('running', 'waiting_approval')
+           AND archived_at IS NULL`,
         [id]
       );
       for (const s of activeSessions) {
@@ -1226,7 +1227,7 @@ export function registerCodeRoutes(
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.created_at, s.updated_at
+                s.archived_at, s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -1254,7 +1255,7 @@ export function registerCodeRoutes(
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.created_at, s.updated_at
+                s.archived_at, s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -1408,7 +1409,7 @@ export function registerCodeRoutes(
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.created_at, s.updated_at
+                s.archived_at, s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -1560,7 +1561,7 @@ export function registerCodeRoutes(
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.created_at, s.updated_at
+                s.archived_at, s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -1759,7 +1760,7 @@ export function registerCodeRoutes(
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.created_at, s.updated_at
+                s.archived_at, s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -1842,13 +1843,22 @@ export function registerCodeRoutes(
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
         [id]
       );
+      const archivedSession = sessionRows[0];
+      if (archivedSession?.archived_at) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Code session ${id} is archived`,
+          userMessage: '该会话已归档，请先在「已归档」中恢复后再发送',
+        });
+      }
       const session = sessionRows[0];
       if (!session) {
         throw new AppError({
@@ -1915,7 +1925,8 @@ export function registerCodeRoutes(
 
       const activeCountRows = await dbContext.query<{ cnt: string | number }>(
         `SELECT COUNT(*) AS cnt FROM code_sessions
-         WHERE project_id = $1 AND status IN ('running', 'waiting_approval')`,
+         WHERE project_id = $1 AND status IN ('running', 'waiting_approval')
+           AND archived_at IS NULL`,
         [session.project_id]
       );
       const concurrentWarningCount = Number(activeCountRows[0]?.cnt ?? 1);
@@ -2408,7 +2419,7 @@ export function registerCodeRoutes(
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.created_at, s.updated_at
+                s.archived_at, s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -2491,13 +2502,40 @@ export function registerCodeRoutes(
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.created_at, s.updated_at
+                s.archived_at, s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
         [inserted[0].id]
       );
       return reply.status(201).send(createSuccess(toSessionDto(loaded[0])));
+    }
+  );
+
+  // 10.0 全局待回答提问：供跨模式铃铛在刷新后仍能统计所有会话
+  app.get(
+    '/api/v1/code/questions',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const query = request.query as { status?: string };
+      const status =
+        query.status === 'answered' ||
+        query.status === 'closed' ||
+        query.status === 'pending'
+          ? query.status
+          : 'pending';
+      const rows = await dbContext.query<CodeQuestionRow>(
+        `SELECT q.id, q.code_session_id, q.req_id, q.title, q.questions_json,
+                q.response_mode, q.status, q.answers_json, q.closed_reason,
+                q.created_at, q.answered_at
+         FROM code_questions q
+         JOIN code_sessions s ON s.id = q.code_session_id
+         WHERE q.status = $1 AND s.archived_at IS NULL
+         ORDER BY q.created_at ASC
+         LIMIT 200`,
+        [status]
+      );
+      return createSuccess({ items: rows.map(toQuestionDto) });
     }
   );
 

@@ -499,6 +499,17 @@ describe('S2 Codex app-server 原生运行时契约', () => {
     expect(tool.argumentsPreview).not.toContain('ghp_abcdefghijklmnop');
     expect(tool.truncated).toBe(true);
 
+    const secretCommand = normalizeCodexNotification('item/completed', {
+      item: {
+        id: 'cmd-secret',
+        type: 'commandExecution',
+        command: 'curl -H "Authorization: Bearer sk-abcdefgh123456"',
+        output: 'ok',
+      },
+    });
+    expect(secretCommand.commandText).not.toContain('sk-abcdefgh123456');
+    expect(secretCommand.commandText).toContain('Bearer [REDACTED]');
+
     const diff = normalizeCodexNotification('item/completed', {
       item: {
         id: 'diff-2',

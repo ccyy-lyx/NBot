@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   capStreamContent,
+  detectContentKind,
+  resolveFinalTurnText,
   stripInjectedPreamble,
 } from '../src/ws/workerHub.js';
 
@@ -50,5 +52,36 @@ describe('S2 Code 流事件注入清洗与长内容上限', () => {
     const large = capStreamContent('b'.repeat(300 * 1024), 'diff', 'file');
     expect(large.truncated).toBe(true);
     expect(large.text.length).toBeLessThanOrEqual(256 * 1024 + 16);
+  });
+
+  it('终态正文优先累计正文，done 的「本轮完成」不覆盖真实回复', () => {
+    expect(resolveFinalTurnText('done', '你好', '本轮完成')).toBe('你好');
+    expect(resolveFinalTurnText('done', '', '本轮完成')).toBe('');
+    expect(resolveFinalTurnText('done', '', '真实最终文本')).toBe(
+      '真实最终文本'
+    );
+    expect(resolveFinalTurnText('error', '', '通道失败')).toBe('通道失败');
+    expect(
+      resolveFinalTurnText(
+        'done',
+        '',
+        '【NBot 内置编程工作流运行时指令】注入内容【主人原始任务指令】真实回答'
+      )
+    ).toBe('真实回答');
+  });
+
+  it('中文长文本按 UTF-8 字节截断，而不是按字符数', () => {
+    const content = '中'.repeat(30 * 1024);
+    const capped = capStreamContent(content, 'tool_call', 'command');
+    expect(capped.truncated).toBe(true);
+    expect(Buffer.byteLength(capped.text, 'utf8')).toBeLessThanOrEqual(
+      64 * 1024 + 32
+    );
+  });
+
+  it('识别二进制与 UTF-16 内容，前端按附件处理', () => {
+    expect(detectContentKind('普通输出')).toBe('text');
+    expect(detectContentKind('\u0000\u0001binary')).toBe('binary');
+    expect(detectContentKind('\uFEFFutf16')).toBe('utf16');
   });
 });

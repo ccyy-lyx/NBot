@@ -19,6 +19,7 @@ import {
   type CodeApprovalActionType,
   type CodeModelOptionDescriptorDto,
   type CodeModelOptionSelection,
+  type CodeToolMeta,
 } from '@nbot/shared';
 import { createEventId, normalizeAgentEvent } from './eventNormalizer.js';
 import {
@@ -338,15 +339,44 @@ function mapCursorNotification(
         { ...shared, kind: 'thought', content: readString(event.content) ?? '' },
         { runId }
       );
-    case 'tool_call':
+    case 'tool_call': {
+      const name =
+        readString(event.name) ??
+        readString(event.title) ??
+        readString(event.tool) ??
+        '工具调用';
+      const lower = name.toLowerCase();
+      const kind: CodeToolMeta['kind'] = /command|shell|terminal|exec/.test(lower)
+        ? 'command'
+        : /mcp/.test(lower)
+          ? 'mcp'
+          : /search|web/.test(lower)
+            ? 'search'
+            : 'other';
+      const statusRaw = readString(event.status);
+      const tool: CodeToolMeta = {
+        kind,
+        name,
+        status:
+          statusRaw === 'failed' || statusRaw === 'error'
+            ? 'failed'
+            : statusRaw === 'running'
+              ? 'running'
+              : 'completed',
+      };
+      const duration =
+        typeof event.durationMs === 'number' ? event.durationMs : undefined;
+      if (duration !== undefined && duration >= 0) tool.durationMs = duration;
       return normalizeAgentEvent(
         {
           ...shared,
           kind: 'tool_call',
-          title: shared.title ?? readString(event.name) ?? '工具调用',
+          title: shared.title ?? name,
+          payload: { ...payload, tool },
         },
         { runId }
       );
+    }
     case 'diff':
       return normalizeAgentEvent({ ...shared, kind: 'diff' }, { runId });
     case 'usage':

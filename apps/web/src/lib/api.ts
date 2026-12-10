@@ -946,6 +946,11 @@ export class NBotApiClient {
     });
   }
 
+  /** S7：全局待回答提问（刷新后铃铛不漏算其他会话） */
+  public listPendingCodeQuestions(): Promise<{ items: CodeQuestionDto[] }> {
+    return this.request('/api/v1/code/questions?status=pending');
+  }
+
   /** S3：回答原生结构化提问 */
   public answerCodeQuestion(
     questionId: string,

@@ -899,13 +899,28 @@ export class WorkerClient {
       if (method === 'workflow.preview_injection') {
         const rawSkill =
           typeof params.skill === 'string' ? params.skill : 'auto';
-        const workflowSkill = (
-          ['auto', 'wf-init', 'wf-fix', 'wf-clarify', 'wf-design', 'wf-plan', 'wf-execute', 'wf-review', 'wf-ship', 'none'].includes(
-            rawSkill
-          )
-            ? rawSkill
-            : 'auto'
-        ) as WorkflowSkillId;
+        const allowedSkills = [
+          'auto',
+          'wf-init',
+          'wf-fix',
+          'wf-clarify',
+          'wf-design',
+          'wf-plan',
+          'wf-execute',
+          'wf-review',
+          'wf-ship',
+          'none',
+        ];
+        if (!allowedSkills.includes(rawSkill)) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: `未知工作流技能：${rawSkill}`,
+          });
+          return;
+        }
+        const workflowSkill = rawSkill as WorkflowSkillId;
         const cwd =
           typeof params.cwd === 'string' && params.cwd.trim()
             ? params.cwd.trim()

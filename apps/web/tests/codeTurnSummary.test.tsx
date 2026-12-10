@@ -79,6 +79,7 @@ describe('S3 Code 执行摘要、时间线与结果卡', () => {
     expect(metrics.otherTools).toBe(2);
     expect(metrics.failed).toBe(1);
     expect(metrics.durationMs).toBe(5000);
+    expect(summarizeTurn(events, at(10)).durationMs).toBe(10000);
   });
 
   it('默认折叠，展开后显示分类时间线与失败状态', async () => {
@@ -130,10 +131,31 @@ describe('S3 Code 执行摘要、时间线与结果卡', () => {
     };
     const onLoadEvent = vi.fn(async () => loaded);
     render(<ToolResultCard row={row} onLoadEvent={onLoadEvent} />);
+    expect(screen.getByText('npm test')).toBeTruthy();
+    expect(screen.getByText('部分输出')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: /展开完整输出/ }));
     await waitFor(() => {
       expect(onLoadEvent).toHaveBeenCalledWith('e-long');
       expect(screen.getByText(/完整输出：全部通过/)).toBeTruthy();
     });
+  });
+
+  it('二进制/UTF-16 输出只显示附件卡，不把原文塞进正文', () => {
+    const row: ToolRow = {
+      key: 'e-bin',
+      kind: 'command',
+      title: 'cat binary',
+      detail: '\u0000\u0001秘密二进制',
+      commandText: 'cat binary',
+      eventId: 'e-bin',
+      timestamp: at(1),
+      status: 'completed',
+      contentKind: 'binary',
+      tool: { kind: 'command', status: 'completed' },
+    };
+    render(<ToolResultCard row={row} />);
+    expect(screen.getByText(/二进制/)).toBeTruthy();
+    expect(screen.queryByText(/秘密二进制/)).toBeNull();
+    expect(screen.getByRole('button', { name: /读取并下载/ })).toBeTruthy();
   });
 });

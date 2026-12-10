@@ -22,6 +22,7 @@ export interface ToolRow {
   eventId?: string;
   timestamp: string;
   tool?: CodeToolMeta;
+  contentKind?: 'text' | 'binary' | 'utf16';
   status: NonNullable<CodeToolMeta['status']> | 'failed';
 }
 
@@ -63,6 +64,7 @@ export function buildToolRows(events: CodeMessageEventItem[]): ToolRow[] {
       eventId: event.eventId,
       timestamp: event.timestamp,
       tool: event.tool,
+      contentKind: event.contentKind,
       status: eventStatus(event),
     };
     const existing = rows.get(key);

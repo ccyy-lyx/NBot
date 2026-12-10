@@ -36,8 +36,10 @@ export interface ComposerBarProps {
   leftSlot?: ReactNode;
   /** 右侧扩展槽位（用于 Code 的权限 / Agent / 模型胶囊） */
   rightSlot?: ReactNode;
-  /** 显式布局：Code 使用两层（输入框独占一行 + 控件行）；缺省按槽位推断 */
+  /** 显式布局：Code 使用两层（输入框独占一行 + 控件行）；缺省为 Chat 单行 */
   layout?: 'chat' | 'code';
+  /** 外部附件槽已有内容时，允许空文字只发附件 */
+  hasAttachments?: boolean;
   /** 可选自定义语音捕获器（用于原生桥接与测试） */
   customVoiceCapture?: CustomVoiceCapture;
 }
@@ -55,8 +57,9 @@ export function ComposerBar({
   customVoiceCapture,
   allowImages = false,
   layout,
+  hasAttachments = false,
 }: ComposerBarProps) {
-  const isCodeLayout = layout === 'code' || Boolean(leftSlot || rightSlot);
+  const isCodeLayout = layout === 'code';
   const [submitting, setSubmitting] = useState(false);
   const [images, setImages] = useState<ChatImageAttachment[]>([]);
   const [imageError, setImageError] = useState<string | null>(null);
@@ -108,7 +111,12 @@ export function ComposerBar({
 
   const handleSubmit = async () => {
     const trimmed = draft.trim();
-    if ((!trimmed && images.length === 0) || submittingRef.current || disabled) return;
+    if (
+      (!trimmed && images.length === 0 && !hasAttachments) ||
+      submittingRef.current ||
+      disabled
+    )
+      return;
 
     // 同步互斥锁 + 稳定 clientMsgId 防止同帧双击产生重复消息
     submittingRef.current = true;
@@ -206,7 +214,9 @@ export function ComposerBar({
     <button
       type="button"
       disabled={
-        disabled || submitting || (draft.trim().length === 0 && images.length === 0)
+        disabled ||
+        submitting ||
+        (draft.trim().length === 0 && images.length === 0 && !hasAttachments)
       }
       onClick={() => void handleSubmit()}
       aria-label="发送消息"

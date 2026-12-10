@@ -257,12 +257,13 @@ function buildToolMeta(params: {
   );
   const server =
     asString(item.server) ?? asString(item.serverName) ?? asString(item.mcpServer) ?? undefined;
-  const name =
+  const rawName =
     asString(item.tool) ??
     asString(item.toolName) ??
     asString(item.name) ??
     (kind === 'command' ? commandText?.split(/\r?\n/)[0]?.slice(0, 120) : undefined) ??
     (kind === 'search' ? asString(item.query) ?? undefined : undefined);
+  const name = rawName ? redactSensitiveText(rawName) : undefined;
   const readOnly =
     item.readOnlyHint === true ||
     item.readOnly === true ||
@@ -293,11 +294,21 @@ function makeEvent(
   raw: Partial<AgentEvent> & { kind: AgentEventKind },
   context: CodexNormalizeContext
 ): AgentEvent {
-  return normalizeAgentEvent(raw, {
-    runId: context.runId ?? undefined,
-    providerItemId: raw.providerItemId ?? undefined,
-    parentId: raw.parentId ?? undefined,
-  });
+  return normalizeAgentEvent(
+    {
+      ...raw,
+      ...(raw.content ? { content: redactSensitiveText(raw.content) } : {}),
+      ...(raw.title ? { title: redactSensitiveText(raw.title) } : {}),
+      ...(raw.commandText
+        ? { commandText: redactSensitiveText(raw.commandText) }
+        : {}),
+    },
+    {
+      runId: context.runId ?? undefined,
+      providerItemId: raw.providerItemId ?? undefined,
+      parentId: raw.parentId ?? undefined,
+    }
+  );
 }
 
 /** 归一 item/*：按 item.type 映射文本、思考、工具、diff、计划与子代理 */

@@ -50,10 +50,45 @@ describe('S6 Code 会话菜单、归档抽屉与删除确认', () => {
     );
     await user.click(screen.getByRole('menuitem', { name: /恢复会话/ }));
     await user.click(screen.getByRole('menuitem', { name: /复制会话 ID/ }));
-    await user.click(screen.getByRole('menuitem', { name: /删除会话/ }));
+    await user.click(screen.getByRole('menuitem', { name: /永久删除/ }));
     expect(onArchive).toHaveBeenCalledTimes(1);
     expect(onCopy).toHaveBeenCalledTimes(1);
     expect(onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it('运行中会话禁用归档与删除，并提示先停止', () => {
+    render(
+      <CodeSessionMenu
+        session={{ ...session, archivedAt: null, status: 'running' }}
+        onArchive={vi.fn()}
+        onCopy={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+    expect(
+      (screen.getByRole('menuitem', { name: /归档会话/ }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+    expect(
+      (screen.getByRole('menuitem', { name: /永久删除/ }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+  });
+
+  it('未归档会话的永久删除保持禁用，引导先归档', () => {
+    render(
+      <CodeSessionMenu
+        session={{ ...session, archivedAt: null, status: 'idle' }}
+        onArchive={vi.fn()}
+        onCopy={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+    expect(
+      (screen.getByRole('menuitem', { name: /永久删除/ }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true);
+    expect(screen.getByText(/永久删除/)).toBeTruthy();
   });
 
   it('已归档抽屉可恢复或永久删除，空态有说明', async () => {
