@@ -768,19 +768,16 @@ export function CodeThread({
           activeSession && (
           <div className="code-assistant-row self-start w-full flex flex-col gap-1.5">
             <div className="flex items-center gap-2 pl-1">
-              <span
-                className="text-xs font-semibold"
-                style={{ color: 'var(--link-blue)' }}
-              >
-                {activeSession.status === 'waiting_approval'
-                  ? '已暂停，等待你的远程审批...'
-                  : '代码助手正在执行...'}
-              </span>
+              {activeSession.status === 'waiting_approval' ? (
+                <span className="text-xs font-semibold" style={{ color: 'var(--orange)' }}>
+                  已暂停，等待你的远程审批...
+                </span>
+              ) : null}
               {workerOnline && (
                 <button
                   type="button"
                   onClick={() => void onAbort()}
-                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold cursor-pointer"
+                  className="ml-auto inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold cursor-pointer"
                   style={{
                     backgroundColor: 'var(--card-bg)',
                     borderColor: 'var(--border)',

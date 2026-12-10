@@ -64,7 +64,7 @@ function mergeThoughtItem(
   const mergedDetail = previousDetail
     ? nextDetail.startsWith(previousDetail)
       ? nextDetail
-      : `${previousDetail}\n${nextDetail}`
+      : `${previousDetail}${nextDetail}`
     : nextDetail;
   const nextEventIds = next.eventIds ?? (next.eventId ? [next.eventId] : []);
   const eventIds = [...(previous.eventIds ?? []), ...nextEventIds].slice(0, 20);

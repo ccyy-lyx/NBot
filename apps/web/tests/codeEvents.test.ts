@@ -29,7 +29,7 @@ describe('Code 流式事件归一', () => {
     expect(merged).toHaveLength(1);
     expect(merged[0].kind).toBe('thought');
     expect(merged[0].itemType).toBe('reasoning');
-    expect(merged[0].detail).toBe('先看目录\n再跑测试\n定位失败分支');
+    expect(merged[0].detail).toBe('先看目录再跑测试定位失败分支');
     expect(merged[0].eventCount).toBe(3);
     expect(merged[0].eventIds).toEqual(['a', 'b', 'c']);
     expect(merged[0].firstEventId).toBe('a');

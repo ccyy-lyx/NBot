@@ -88,7 +88,7 @@ export function mergeThoughtDetail(
   current: string,
   next: string
 ): { text: string; truncated: boolean } {
-  const joined = current ? `${current}\n${next}` : next;
+  const joined = current && next.startsWith(current) ? next : `${current}${next}`;
   if (Buffer.byteLength(joined, 'utf8') <= MAX_SUMMARY_DETAIL_CHARS) {
     return { text: joined, truncated: false };
   }

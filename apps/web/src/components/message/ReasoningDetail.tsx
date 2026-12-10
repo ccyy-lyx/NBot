@@ -47,8 +47,11 @@ export function ReasoningDetail({
           setTruncated(true);
           break;
         }
-        if (item.eventIds && item.eventIds.length > 0) {
-          for (const eventId of item.eventIds) {
+        const eventIds = item.eventIds ?? [];
+        const needsFullRange =
+          (item.eventCount ?? 0) > eventIds.length;
+        if (!needsFullRange && eventIds.length > 0) {
+          for (const eventId of eventIds) {
             if (bytes >= MAX_REASONING_BYTES) break;
             const replay = await api.getCodeSessionEvent(sessionId, eventId);
             append(replay.items[0]?.content);
@@ -102,6 +105,14 @@ export function ReasoningDetail({
               if (!replay.hasMore || replay.items.length === 0) break;
               afterSeq = replay.lastSeq;
             }
+          }
+          continue;
+        }
+        if (eventIds.length > 0) {
+          for (const eventId of eventIds) {
+            if (bytes >= MAX_REASONING_BYTES) break;
+            const replay = await api.getCodeSessionEvent(sessionId, eventId);
+            append(replay.items[0]?.content);
           }
           continue;
         }

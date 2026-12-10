@@ -19,6 +19,7 @@ import {
   hasUnclosedFence,
   splitMarkdownBlocks,
 } from './markdownStreamBlocks';
+import { copyTextToClipboard } from '../../lib/clipboard';
 
 export interface MessageMarkdownProps {
   text: string;
@@ -83,7 +84,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const copy = async () => {
     const text = preRef.current?.innerText ?? extractText(children);
     try {
-      await navigator.clipboard.writeText(text);
+      await copyTextToClipboard(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 1200);
     } catch {

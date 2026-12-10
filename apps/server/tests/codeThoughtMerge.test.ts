@@ -189,7 +189,7 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
       const detail = String(events[0].detail ?? '');
       expect(detail).toContain('思考段落01');
       expect(detail).toContain('思考段落80');
-      expect(detail.split('\n')).toHaveLength(80);
+      expect(detail).not.toContain('\n');
 
       const replay = await bundle.app.inject({
         method: 'GET',

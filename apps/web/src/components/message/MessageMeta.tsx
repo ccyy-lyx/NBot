@@ -4,6 +4,7 @@
  */
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { copyTextToClipboard } from '../../lib/clipboard';
 
 function formatTime(value: string): string {
   const date = new Date(value);
@@ -29,7 +30,7 @@ export function MessageMeta({
   const copy = async () => {
     if (!text.trim()) return;
     try {
-      await navigator.clipboard.writeText(text);
+      await copyTextToClipboard(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 1200);
     } catch {

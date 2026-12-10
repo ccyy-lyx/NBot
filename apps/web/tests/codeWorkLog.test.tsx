@@ -9,6 +9,7 @@ import type { NBotApiClient } from '../src/lib/api';
 import { buildWorkLog, thoughtPreview } from '../src/lib/codeWorkLog';
 import { CodeWorkLog } from '../src/components/message/CodeWorkLog';
 import { CodeThinkingRow } from '../src/components/message/CodeThinkingRow';
+import { ReasoningDetail } from '../src/components/message/ReasoningDetail';
 
 const base = '2026-12-10T10:00:00.000Z';
 const at = (seconds: number) =>
@@ -165,5 +166,62 @@ describe('CodeThinkingRow', () => {
       />
     );
     expect(container.querySelector('.code-thinking')).toBeNull();
+  });
+});
+
+describe('ReasoningDetail', () => {
+  it('eventCount 超过 eventIds 时按 runId + providerItemId 读取全部', async () => {
+    const listCodeSessionEvents = vi.fn(async () => ({
+      items: [
+        {
+          sessionId: 's1',
+          seq: 1,
+          eventId: 'thought-1',
+          kind: 'thought',
+          content: '第一段；',
+          timestamp: base,
+        },
+        {
+          sessionId: 's1',
+          seq: 80,
+          eventId: 'thought-80',
+          kind: 'thought',
+          content: '第八十段。',
+          timestamp: base,
+        },
+      ],
+      lastSeq: 80,
+      hasMore: false,
+    }));
+    const detailApi = {
+      getCodeSessionEvent: vi.fn(),
+      listCodeSessionEvents,
+    } as unknown as NBotApiClient;
+    render(
+      <ReasoningDetail
+        api={detailApi}
+        sessionId="s1"
+        items={[
+          {
+            kind: 'thought',
+            eventId: 'thought-1',
+            eventIds: ['thought-1'],
+            eventCount: 80,
+            runId: 'run-1',
+            providerItemId: 'part-1',
+            detail: '预览',
+            timestamp: base,
+          },
+        ]}
+      />
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/第一段；第八十段。/)).toBeTruthy();
+    });
+    expect(listCodeSessionEvents).toHaveBeenCalledWith('s1', 0, 500, {
+      kind: 'thought',
+      runId: 'run-1',
+      providerItemId: 'part-1',
+    });
   });
 });
