@@ -56,7 +56,7 @@
   - `[修改]` `apps/web/src/components/CodeDraftSession.tsx` / `CodeWorkbench.tsx`：草稿页接入同一面板、偏好保存与按需读取。
   - `[修改]` `apps/web/src/components/CodeThread.tsx` / `src/App.tsx`：透传模型快速生效、偏好保存/读取回调。
   - `[修改]` `apps/web/src/components/CodeModelPicker.tsx`：导出面板复用的显示/档位 helper；旧选择器保留兼容。
-  - `[新增/修改]` 测试：`apps/web/tests/codeModelPreferences.test.ts`（5）、`apps/web/tests/codeModelPanel.test.tsx`（8）、`apps/web/tests/codeModelDialog.test.tsx`（2）、`apps/web/tests/codeAgentSettings.test.tsx`（10，含 390px 两步）、`apps/server/tests/codeModelOptions.test.ts`（1，含 409）。
+  - `[新增/修改]` 测试：`apps/web/tests/codeModelPreferences.test.ts`（5）、`apps/web/tests/codeModelPanel.test.tsx`（12，含 agy/键盘/409 重读/500 人话）、`apps/web/tests/codeModelDialog.test.tsx`（2）、`apps/web/tests/codeAgentSettings.test.tsx`（12，含默认模型/Agent 切换/390px 两步）、`apps/server/tests/codeModelOptions.test.ts`（1，含 409）。
   - `[文档]` `.docs/NBot/03-NBot-模型选择器两栏-实现切片计划.md`、`.docs/NBot/04-NBot-模型选择器两栏-交付说明.md`、`.docs/NBot/参考材料/后续优化清单.md`、`.docs/NBot/审查/最新提测.md`。
 - **需人工执行的外部脚本 / 数据库 DDL**：无（本批无迁移）。
 - **已启用外部降级占位 / 遗留说明**：旧服务端无偏好快照时按需读取一次，仍失败则只读；Q-13 窄桌面断点、Q-14 草稿页居中弹层、Q-15 手机外层保持现有弹层均按默认实现。
@@ -74,7 +74,7 @@
   - 体积提示：`code-workbench` 529.86 kB（gzip 156.45 kB），Vite >500KB 警告为既有 chunk 体积提示，不阻塞构建。
 - `[自动]` `.` → `python -B .agents/skills/wf-review/scripts/preflight.py`
   - 结果摘要：机械红线命中 `0 / 0`；工作区无未提交代码/未跟踪文件（提交前快照）。
-- **定向测试证据**：`codeModelPreferences` 5/5；`codeModelPanel` 8/8（含 409、500、空态、旧服务端回退）；`codeModelDialog` 2/2（桌面 + 390px 两步）；`codeAgentSettings` 10/10（含 390px 会话内两步）；`codeModelOptions` 1/1（含 409 冲突）。
+- **定向测试证据**：`codeModelPreferences` 5/5；`codeModelPanel` 12/12（含 409、500 人话、空态、旧服务端回退、agy 全量组、键盘、可见性入口）；`codeModelDialog` 2/2（桌面 + 390px 两步）；`codeAgentSettings` 12/12（含默认模型清空、Agent 切换保护、390px 会话内两步）；`codeModelOptions` 1/1（含 409 冲突）。
 - **内部自审状态**：S1～S4 已按切片自测；独立业务契约审查已执行并回修 5 项 `[重要]`（默认模型清空、Agent 切换保护、agy 全量组 ID、旧服务端/409 重读、人话错误文案），同时补键盘/24px/可见性入口/全隐藏回退；工程规范审查结论见 `.docs/NBot/审查/最新审查.md`。
 
 ### 6. 无法仅凭自动化验证的项（须人工实机确认）

@@ -288,15 +288,10 @@ export function CodeModelPanel({
     ? agyModelDisplay(selectedModel, agentId)
     : null;
   const modelCount = decoratedModels.length;
-  const selectedHidden = selectedGroup
-    ? selectedGroup.levels.every(
-        (level) =>
-          decoratedModels.find((model) => model.id === level.model.id)?.hidden
-      )
-    : Boolean(
-        selectedModel &&
-          decoratedModels.find((model) => model.id === selectedModel.id)?.hidden
-      );
+  const selectedHidden = Boolean(
+    selectedModelId &&
+      decoratedModels.find((model) => model.id === selectedModelId)?.hidden
+  );
 
   const applyPatch = async (patch: Partial<CodeModelPreferencePatch>) => {
     if (disabled || saving || !canManagePreferences) return;
