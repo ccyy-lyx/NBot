@@ -148,7 +148,7 @@ export async function resolveModelTarget(
       message: `Model route ${options.purpose} is not configured or provider disabled`,
       userMessage:
         options.purpose === 'asr_voice'
-          ? '语音转文字暂时不可用，请直接打字发送'
+          ? '语音识别还没配置好，请到「设置 → 模型服务商」检查语音路由和密钥'
           : '助手暂时开小差了，请稍后再试',
     });
   }

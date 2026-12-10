@@ -7,7 +7,7 @@ import { streamLlmReply } from '../src/services/llmClient.js';
 
 /** 启动本地 Mock LLM 与 Mock ASR HTTP 服务，真实走完加密解密、HTTP 请求与 SSE 流解析 */
 function startMockUpstream() {
-  let asrMode: 'ok' | 'rate_limit' = 'ok';
+  let asrMode: 'ok' | 'rate_limit' | 'unauthorized' | 'server_error' = 'ok';
   let streamMode: 'normal' | 'slow' | 'hang_after_headers' = 'normal';
   let lastAuthHeader = '';
 
@@ -22,6 +22,16 @@ function startMockUpstream() {
       if (asrMode === 'rate_limit') {
         res.writeHead(429, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'rate limit exceeded' }));
+        return;
+      }
+      if (asrMode === 'unauthorized') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid api key' }));
+        return;
+      }
+      if (asrMode === 'server_error') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'upstream exploded' }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -70,7 +80,9 @@ function startMockUpstream() {
   return new Promise<{
     baseUrl: string;
     getLastAuthHeader: () => string;
-    setAsrMode: (m: 'ok' | 'rate_limit') => void;
+    setAsrMode: (
+      m: 'ok' | 'rate_limit' | 'unauthorized' | 'server_error'
+    ) => void;
     setStreamMode: (m: 'normal' | 'slow' | 'hang_after_headers') => void;
     close: () => Promise<void>;
   }>((resolve) => {
@@ -530,8 +542,47 @@ describe('S3 模型源脱敏加密、助手可见性隔离、单聊流式/停止
       expect(asrFailRes.statusCode).toBe(503);
       expect(asrFailRes.json().error.code).toBe(ErrorCode.ASR_UNAVAILABLE);
       expect(asrFailRes.json().error.userMessage).toBe(
-        '语音转文字暂时不可用，请直接打字发送'
+        '语音识别额度或频率受限，请稍后再试'
       );
+
+      mock.setAsrMode('unauthorized');
+      const voiceUnauthorized = buildMultipartVoice(2000);
+      const asrUnauthorizedRes = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/voice/transcribe',
+        headers: {
+          authorization: `Bearer ${partnerToken}`,
+          ...voiceUnauthorized.headers,
+        },
+        payload: voiceUnauthorized.payload,
+      });
+      expect(asrUnauthorizedRes.statusCode).toBe(503);
+      expect(asrUnauthorizedRes.json().error.code).toBe(
+        ErrorCode.ASR_UNAVAILABLE
+      );
+      expect(asrUnauthorizedRes.json().error.userMessage).toBe(
+        '语音识别密钥无效或无权限，请检查服务商配置'
+      );
+
+      mock.setAsrMode('server_error');
+      const voiceServerError = buildMultipartVoice(2000);
+      const asrServerErrorRes = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/voice/transcribe',
+        headers: {
+          authorization: `Bearer ${partnerToken}`,
+          ...voiceServerError.headers,
+        },
+        payload: voiceServerError.payload,
+      });
+      expect(asrServerErrorRes.statusCode).toBe(503);
+      expect(asrServerErrorRes.json().error.code).toBe(
+        ErrorCode.ASR_UNAVAILABLE
+      );
+      expect(asrServerErrorRes.json().error.userMessage).toBe(
+        '语音服务暂时不可用（上游异常），请稍后重试'
+      );
+      mock.setAsrMode('ok');
 
       // 6. 验证首包数据超时保护：上游仅回响应头后卡死仍按设定超时抛出 503 LLM_UNAVAILABLE
       mock.setStreamMode('hang_after_headers');

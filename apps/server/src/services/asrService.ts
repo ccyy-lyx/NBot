@@ -28,6 +28,35 @@ function joinAudioEndpoint(baseUrl: string): string {
   return `${clean}/v1/audio/transcriptions`;
 }
 
+export interface AsrFailureInput {
+  /** 上游 HTTP 状态码；没有响应时不传 */
+  status?: number;
+  /** 15 秒超时或本地 Abort */
+  timeout?: boolean;
+  /** fetch 网络错误 */
+  network?: boolean;
+}
+
+/** 把语音识别失败归一为人话提示；原始错误只进日志，不直接展示给用户 */
+export function asrFailureUserMessage(input: AsrFailureInput = {}): string {
+  if (input.timeout) return '语音识别超时，请重试或改用文字';
+  if (input.network) return '连不上语音服务，请检查网络后重试';
+  const status = input.status;
+  if (status === 401 || status === 403) {
+    return '语音识别密钥无效或无权限，请检查服务商配置';
+  }
+  if (status === 429) {
+    return '语音识别额度或频率受限，请稍后再试';
+  }
+  if (status === 400 || status === 415 || status === 422) {
+    return '录音格式不支持或没听清，请重试';
+  }
+  if (typeof status === 'number' && status >= 500) {
+    return '语音服务暂时不可用（上游异常），请稍后重试';
+  }
+  return '语音服务返回异常，请稍后重试或改用文字';
+}
+
 /**
  * 将上传音频转为纯文本；录音不足 1 秒返回 422 VOICE_TOO_SHORT，上游故障返回 503 ASR_UNAVAILABLE。
  */
@@ -90,7 +119,7 @@ export async function transcribeVoice(
         message: redactSensitiveText(
           `ASR upstream HTTP ${res.status}: ${errText.slice(0, 200)}`
         ),
-        userMessage: '语音转文字暂时不可用，请直接打字发送',
+        userMessage: asrFailureUserMessage({ status: res.status }),
       });
     }
 
@@ -110,13 +139,19 @@ export async function transcribeVoice(
     if (err instanceof AppError) {
       throw err;
     }
+    const timeout =
+      controller.signal.aborted ||
+      (err instanceof Error && err.name === 'AbortError');
     throw new AppError({
       statusCode: 503,
       code: ErrorCode.ASR_UNAVAILABLE,
       message: redactSensitiveText(
         `ASR request error: ${err instanceof Error ? err.message : String(err)}`
       ),
-      userMessage: '语音转文字暂时不可用，请直接打字发送',
+      userMessage: asrFailureUserMessage({
+        timeout,
+        network: err instanceof TypeError,
+      }),
     });
   } finally {
     clearTimeout(timer);

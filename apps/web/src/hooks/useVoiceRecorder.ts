@@ -96,7 +96,7 @@ export function useVoiceRecorder({
         if (err instanceof ApiClientError) {
           setVoiceError(err.userMessage);
         } else {
-          setVoiceError('语音转文字暂时不可用，请直接打字发送');
+          setVoiceError('连不上语音服务，请检查网络后重试');
         }
       } finally {
         if (mountedRef.current) {
@@ -132,7 +132,7 @@ export function useVoiceRecorder({
       } catch {
         if (mountedRef.current) {
           setRecording(false);
-          setVoiceError('语音转文字暂时不可用，请直接打字发送');
+          setVoiceError('录音启动失败，请检查麦克风权限后重试');
         }
         pendingStartRef.current = false;
       }
