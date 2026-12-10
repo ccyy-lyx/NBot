@@ -310,6 +310,14 @@ export class SessionManager {
     void reason;
   }
 
+  /**
+   * 瞬时断线重连后恢复可用：只复位「永久关闭」标记，不改其它生命周期语义。
+   * 永久停机不调用本方法，仍保持关闭。
+   */
+  public reopen(): void {
+    this.closed = false;
+  }
+
   /** 立即触发到期的空闲回收（测试用；生产由定时器驱动） */
   public async sweepIdle(): Promise<string[]> {
     const now = this.now();
@@ -362,6 +370,9 @@ export class SessionManager {
   }
 
   private touch(entry: SessionEntry): void {
+    // closeAll 后旧轮次收尾仍可能持有已作废的 entry；只有当前 map 中的实例
+    // 才允许重挂空闲定时器，避免误关同 ID 的重连后新会话。
+    if (this.entries.get(entry.nbotSessionId) !== entry) return;
     entry.lastActivityAt = this.now();
     this.clearIdleTimer(entry);
     if (
@@ -374,6 +385,7 @@ export class SessionManager {
     }
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
+      if (this.entries.get(entry.nbotSessionId) !== entry) return;
       if (
         entry.activeTurn ||
         entry.pendingApprovals.size > 0 ||

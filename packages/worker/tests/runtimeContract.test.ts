@@ -436,6 +436,138 @@ describe('S1 运行时契约：三轮上下文、恢复、单轮并发、审批/
     expect(normalized.kind).toBe('tool_call');
   });
 
+  it('瞬时断线后 reopen 可继续开会话；未 reopen 时仍报永久关闭', async () => {
+    const { runtime } = makeMockRuntime();
+    const manager = new SessionManager();
+    await manager.open(runtime, optionsFor('s5'));
+    await manager.closeAll('worker disconnected');
+
+    await expect(manager.open(runtime, optionsFor('s5'))).rejects.toMatchObject({
+      code: 'SESSION_MANAGER_CLOSED',
+    });
+
+    manager.reopen();
+    const reopened = await manager.open(runtime, optionsFor('s5'));
+    expect(reopened.externalRef).toBeTruthy();
+
+    // 永久停机语义不变：closeAll 后不 reopen 仍拒绝派活
+    await manager.closeAll('worker stopped');
+    await expect(
+      (async () => {
+        for await (const _ev of manager.runTurn('s5', {
+          text: '停机后不应执行',
+          workflowSkill: 'none',
+        })) {
+          // 不应产生任何事件
+        }
+      })()
+    ).rejects.toMatchObject({ code: 'SESSION_MANAGER_CLOSED' });
+  });
+
+  it('旧轮次慢收尾晚于 reopen 时，不会误关同 ID 的重连后新会话', async () => {
+    const idleTimeoutMs = 40;
+    let releaseOldSend: () => void = () => undefined;
+    let releaseNewSend: () => void = () => undefined;
+    const oldGate = new Promise<void>((resolve) => {
+      releaseOldSend = resolve;
+    });
+    const newGate = new Promise<void>((resolve) => {
+      releaseNewSend = resolve;
+    });
+    const sessionStates: Array<{ closed: boolean; id: number }> = [];
+    const capabilities = buildDefaultCapabilities({
+      agentId: 'codex',
+      runtimeKind: 'codex-app-server',
+      implementation: 'mock-slow-cancel',
+      providerLabel: 'Mock Slow Cancel',
+    });
+
+    const runtime: AgentRuntime = {
+      id: 'codex',
+      runtimeKind: 'codex-app-server',
+      implementation: 'mock-slow-cancel',
+      async detect() {
+        return { ready: true };
+      },
+      async openSession() {
+        const state = { closed: false, id: sessionStates.length + 1 };
+        sessionStates.push(state);
+        const isOld = state.id === 1;
+        return {
+          externalRef: `slow-ref-${state.id}`,
+          runtimeKind: 'codex-app-server',
+          implementation: 'mock-slow-cancel',
+          async *send(): AsyncIterable<AgentEvent> {
+            // 模拟 provider 取消耗时较长：取消后旧轮次仍会晚些收尾
+            await (isOld ? oldGate : newGate);
+            yield normalizeAgentEvent({
+              kind: 'done',
+              content: `会话 ${state.id} 结束`,
+            });
+          },
+          async respondApproval() {
+            // 本测试不涉及审批
+          },
+          async cancel() {
+            // 刻意不中断旧 generator，模拟慢取消
+          },
+          async close() {
+            state.closed = true;
+          },
+          async listCapabilities() {
+            return capabilities;
+          },
+        };
+      },
+      async resumeSession() {
+        throw new Error('本测试不应触发续接');
+      },
+      async listCapabilities() {
+        return capabilities;
+      },
+    };
+
+    const manager = new SessionManager({ idleTimeoutMs });
+    await manager.open(runtime, optionsFor('s6'));
+
+    const oldTurnDone = (async () => {
+      for await (const _ev of manager.runTurn('s6', {
+        text: '旧轮次',
+        workflowSkill: 'none',
+      })) {
+        // 消费旧轮次事件
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 5));
+
+    // 断线清理后立刻重连，并在同一个会话 ID 上开始新轮次
+    await manager.closeAll('worker disconnected');
+    manager.reopen();
+    const newSession = await manager.open(runtime, optionsFor('s6'));
+    const newTurnDone = (async () => {
+      for await (const _ev of manager.runTurn('s6', {
+        text: '新轮次',
+        workflowSkill: 'none',
+      })) {
+        // 消费新轮次事件
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 5));
+
+    // 旧轮次此时才收尾；若无归属保护，会给作废 entry 重挂空闲定时器
+    releaseOldSend();
+    await oldTurnDone;
+    await new Promise((r) => setTimeout(r, idleTimeoutMs * 2.5));
+
+    expect(sessionStates[0].closed).toBe(true);
+    expect(sessionStates[1].closed).toBe(false);
+    expect(manager.get('s6')).toBe(newSession);
+
+    releaseNewSend();
+    await newTurnDone;
+    await manager.closeAll('done');
+  });
+
   it('resumeSession 引用失效时显式报错，不静默新建', async () => {
     const { runtime } = makeMockRuntime();
     const manager = new SessionManager();
