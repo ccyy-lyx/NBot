@@ -90,6 +90,20 @@ describe('codeWorkLog', () => {
     expect(thoughtPreview('**先复现失败**\n\n然后修')).toBe('先复现失败');
     expect(thoughtPreview('- 先看目录\n- 再跑测试')).toBe('先看目录');
   });
+
+  it('旧工具事件没有 eventId/providerItemId 时也能进入工作日志', () => {
+    const workLog = buildWorkLog([
+      {
+        kind: 'tool_call',
+        title: '旧命令',
+        detail: '输出',
+        tool: { kind: 'command', name: '旧命令', status: 'completed' },
+        timestamp: at(0),
+      },
+    ]);
+    expect(workLog.items).toHaveLength(1);
+    expect(workLog.items[0].label).toContain('旧命令');
+  });
 });
 
 describe('CodeWorkLog', () => {

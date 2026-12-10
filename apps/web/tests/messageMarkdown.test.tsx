@@ -70,12 +70,13 @@ describe('MessageMarkdown', () => {
     const { container } = render(
       <MessageMarkdown
         text={
-          '<script>alert(1)</script>\n\n[bad](javascript:alert(1))\n\n<img src="http://x.test/a.png" onerror="alert(1)">'
+          '<script>alert(1)</script>\n\n[bad](javascript:alert(1))\n\n[proto](//evil.test/x)\n\n<img src="http://x.test/a.png" onerror="alert(1)">'
         }
       />
     );
     expect(container.querySelector('script')).toBeNull();
     expect(container.querySelector('a[href^="javascript"]')).toBeNull();
+    expect(container.querySelector('a[href^="//"]')).toBeNull();
     expect(container.querySelector('img[src^="http:"]')).toBeNull();
   });
 

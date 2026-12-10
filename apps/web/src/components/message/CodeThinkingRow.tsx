@@ -8,6 +8,7 @@ import { Brain, ChevronDown, ChevronRight } from 'lucide-react';
 import type { CodeMessageEventItem } from '@nbot/shared';
 import type { NBotApiClient } from '../../lib/api';
 import { thoughtPreview } from '../../lib/codeWorkLog';
+import { normalizeLegacyEvents } from '../../lib/codeEvents';
 import { ReasoningDetail } from './ReasoningDetail';
 
 export function CodeThinkingRow({
@@ -28,7 +29,7 @@ export function CodeThinkingRow({
   const [open, setOpen] = useState(false);
   const reasoningItems = useMemo(
     () =>
-      events.filter(
+      normalizeLegacyEvents(events).filter(
         (event) => event.kind === 'thought' && (event.detail ?? '').trim()
       ),
     [events]

@@ -6,6 +6,7 @@
 import type { CodeMessageEventItem } from '@nbot/shared';
 import { buildToolRows, type ToolRow } from '../components/ToolTimeline';
 import { formatTurnDuration } from '../components/CodeTurnSummary';
+import { normalizeLegacyEvents } from './codeEvents';
 
 export type WorkItemKind =
   | 'reasoning'
@@ -71,12 +72,13 @@ export function buildWorkLog(
   events: CodeMessageEventItem[],
   endedAt?: string
 ): WorkLog {
-  const toolRows = buildToolRows(events);
+  const normalizedEvents = normalizeLegacyEvents(events);
+  const toolRows = buildToolRows(normalizedEvents);
   const toolByKey = new Map(toolRows.map((row) => [row.key, row]));
   const items: WorkItem[] = [];
   const seenTools = new Set<string>();
 
-  for (const event of events) {
+  for (const [index, event] of normalizedEvents.entries()) {
     if (event.kind === 'thought') {
       const detail = (event.detail ?? '').trim();
       if (!detail) continue;
@@ -100,7 +102,7 @@ export function buildWorkLog(
       continue;
     }
     const key =
-      event.providerItemId ?? event.eventId ?? `${event.timestamp}-${items.length}`;
+      event.providerItemId ?? event.eventId ?? `${event.timestamp}-${index}`;
     const row = toolByKey.get(key);
     if (!row || seenTools.has(key)) continue;
     seenTools.add(key);
@@ -137,7 +139,7 @@ export function buildWorkLog(
     (row) => row.status === 'failed' || row.kind === 'error'
   ).length;
 
-  const timestamps = events
+  const timestamps = normalizedEvents
     .filter((event) => event.kind !== 'text' && event.kind !== 'approval')
     .map((event) => Date.parse(event.timestamp))
     .filter((value) => Number.isFinite(value));

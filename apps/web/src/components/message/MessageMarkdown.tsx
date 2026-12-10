@@ -54,11 +54,13 @@ const REHYPE_PLUGINS: PluggableList = [
 
 function isSafeHref(href: string | undefined): boolean {
   if (!href) return false;
+  if (href.startsWith('//')) return false;
   return /^(https?:|mailto:|#|\/|\.{1,2}\/)/i.test(href);
 }
 
 function isSafeImage(src: string | undefined): boolean {
   if (!src) return false;
+  if (src.startsWith('//')) return false;
   return /^(https:\/\/|\/|\.{1,2}\/)/i.test(src);
 }
 
@@ -119,7 +121,8 @@ const COMPONENTS = {
     children?: ReactNode;
     node?: unknown;
   }) => {
-    const block = /language-/.test(className ?? '');
+    const block =
+      /language-/.test(className ?? '') || String(children).includes('\n');
     return (
       <code
         className={block ? className : 'message-inline-code'}

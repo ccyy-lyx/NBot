@@ -40,7 +40,7 @@
 
 ### 4. 仓库与改动清单
 
-- **仓库 `.`**（分支 `feat/code-workspace-redesign`，HEAD `838bec9`，本地存档状态：M1～M5 已按 `slice-auto` 本地提交，未推送）：
+- **仓库 `.`**（分支 `feat/code-workspace-redesign`，HEAD `a2941c2`，本地存档状态：M1～M6 已按 `slice-auto` 本地提交，未推送）：
   - `[新增]` `apps/web/src/lib/codeEvents.ts`：旧 thought 归一 + offset 增量校验。
   - `[新增]` `apps/web/src/lib/codeWorkLog.ts`：工作日志归一、计数、摘要文案、思考首句。
   - `[新增]` `apps/web/src/components/message/MessageMarkdown.tsx`：GFM Markdown、sanitize、代码高亮、代码复制、表格滚动。
@@ -66,10 +66,10 @@
 - `[自动]` `.` → `npm run lint`
   - 退出码：`0`｜结果摘要：ESLint 无阻塞错误。
 - `[自动]` `.` → `npm test`
-  - 退出码：`0`｜结果摘要：`Test Files 77 passed (77)`、`Tests 310 passed (310)`。
+  - 退出码：`0`｜结果摘要：`Test Files 77 passed (77)`、`Tests 311 passed (311)`。
 - `[自动]` `.` → `npm run build`（本机需把 `TEMP`/`TMP` 指向 `tmp/esbuild-temp`，绕开 esbuild 临时文件锁）
   - 退出码：`0`｜结果摘要：shared / worker / server / web 全部构建成功；Web 产物 `apps/web/dist/` 生成。
-  - 体积提示：`code-workbench` 约 `521.56 kB`（gzip `154.72 kB`），Vite 提示 >500KB；不阻塞构建，M6 记录为后续拆分候选。
+  - 体积提示：`code-workbench` 约 `521.62 kB`（gzip `154.75 kB`），Vite 提示 >500KB；不阻塞构建，M6 记录为后续拆分候选。
 - `[自动]` `.` → `python -B .agents/skills/wf-review/scripts/preflight.py`
   - 结果摘要：机械红线命中 `0 / 0`；扫描到 untracked 的 `2026-12-10-回复内嵌过程区-效果图.html`（非本批产出，未纳入提交）。
 - **内部双轴自审摘要**：独立只读审查子代理已启动，结论待回填；当前自测无阻塞。

@@ -40,7 +40,7 @@ export function useStreamFollow({
   const frameRef = useRef<number | null>(null);
 
   const scrollToBottom = useCallback(
-    (smooth = true) => {
+    (smooth = false) => {
       const element = containerRef.current;
       if (!element) return;
       followRef.current = true;
