@@ -1107,6 +1107,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api]
   );
 
+  /** 旧服务端能力接口没有偏好快照时，按需读取当前账号偏好 */
+  const handleLoadCodeModelPreferences = useCallback(
+    async (agentId: CodeAgentId) => {
+      const result = await api.listCodeModelPreferences();
+      return result.items.find((item) => item.agentId === agentId) ?? null;
+    },
+    [api]
+  );
+
   const handleRevokeCodeRule = useCallback(
     async (ruleId: string) => {
       await api.revokeCodePermissionRule(ruleId);
@@ -2564,6 +2573,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onUpdateSettings={handleApplyCodeSettings}
               onUpdateModelSettings={handleApplyCodeModelSettings}
               onSaveModelPreferences={handleSaveCodeModelPreferences}
+              onLoadModelPreferences={handleLoadCodeModelPreferences}
               onLoadCapabilities={handleLoadCodeCapabilities}
               onRevokeRule={handleRevokeCodeRule}
               onArchiveSession={(sessionId) => {

@@ -713,6 +713,18 @@ export function CodeDraftSession({
                             )
                         : undefined
                     }
+                    onLoadPreferences={
+                      api
+                        ? async () => {
+                            const result = await api.listCodeModelPreferences();
+                            return (
+                              result.items.find(
+                                (item) => item.agentId === agentId
+                              ) ?? null
+                            );
+                          }
+                        : undefined
+                    }
                     onPreferencesSaved={(saved) => {
                       setCapsByAgent((prev) => {
                         const currentCaps = prev[agentId] ?? capabilities;

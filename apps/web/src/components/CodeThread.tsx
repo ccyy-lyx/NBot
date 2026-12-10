@@ -127,6 +127,10 @@ export interface CodeThreadProps {
     patch: CodeModelPreferencePatch,
     expectedRevision: number
   ) => Promise<CodeModelPreferencesDto>;
+  /** 旧服务端没有偏好快照时按需读取 */
+  onLoadModelPreferences?: (
+    agentId: CodeAgentId
+  ) => Promise<CodeModelPreferencesDto | null>;
   /** 按需读取模型目录；打开选择器或点刷新时调用 */
   onLoadCapabilities?: (
     agentId: CodeAgentId,
@@ -185,6 +189,7 @@ export function CodeThread({
   onUpdateSettings,
   onUpdateModelSettings,
   onSaveModelPreferences,
+  onLoadModelPreferences,
   onLoadCapabilities,
   onRevokeRule,
   onInjectWorkflow,
@@ -1188,6 +1193,7 @@ export function CodeThread({
               onApply={onUpdateSettings}
               onApplyModel={onUpdateModelSettings}
               onSaveModelPreferences={onSaveModelPreferences}
+              onLoadModelPreferences={onLoadModelPreferences}
               onLoadCapabilities={onLoadCapabilities}
               onManageRules={() => setRulesOpen(true)}
             />

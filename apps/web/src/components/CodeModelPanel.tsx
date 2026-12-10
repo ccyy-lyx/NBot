@@ -10,7 +10,7 @@ import {
   Search,
   Star,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CodeAgentCatalogMetaDto,
   CodeAgentId,
@@ -63,6 +63,8 @@ export interface CodeModelPanelProps {
     patch: CodeModelPreferencePatch,
     expectedRevision: number
   ) => Promise<CodeModelPreferencesDto>;
+  /** 旧服务端能力接口没有偏好快照时，按需读取一次；失败则只读 */
+  onLoadPreferences?: () => Promise<CodeModelPreferencesDto | null>;
   onPreferencesSaved?: (preferences: CodeModelPreferencesDto) => void;
   /** 手机第二步「完成」：关闭外层弹层；不传时回到第一步，便于独立测试 */
   onFinish?: () => void;
@@ -107,6 +109,7 @@ export function CodeModelPanel({
   onSelect,
   onRefresh,
   onSavePreferences,
+  onLoadPreferences,
   onPreferencesSaved,
   onFinish,
 }: CodeModelPanelProps) {
@@ -117,12 +120,40 @@ export function CodeModelPanel({
   const [step, setStep] = useState<1 | 2>(1);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [preferencesLoading, setPreferencesLoading] = useState(false);
+  const [preferencesUnavailable, setPreferencesUnavailable] = useState(false);
+  const preferenceLoadRef = useRef<string | null>(null);
   const [localPreferences, setLocalPreferences] =
     useState<CodeModelPreferencesDto | null>(preferences);
 
   useEffect(() => {
     setLocalPreferences(preferences);
+    if (preferences) setPreferencesUnavailable(false);
   }, [preferences]);
+
+  // 旧服务端能力接口没有偏好快照时，按需读取一次；每个助手只尝试一次
+  useEffect(() => {
+    if (preferences || !onLoadPreferences) return;
+    if (preferenceLoadRef.current === agentId) return;
+    preferenceLoadRef.current = agentId;
+    let cancelled = false;
+    setPreferencesLoading(true);
+    onLoadPreferences()
+      .then((loaded) => {
+        if (cancelled) return;
+        if (loaded) setLocalPreferences(loaded);
+        else setPreferencesUnavailable(true);
+      })
+      .catch(() => {
+        if (!cancelled) setPreferencesUnavailable(true);
+      })
+      .finally(() => {
+        if (!cancelled) setPreferencesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [preferences, onLoadPreferences, agentId]);
 
   useEffect(() => {
     setSearch('');
@@ -135,6 +166,13 @@ export function CodeModelPanel({
     () => localPreferences ?? preferences ?? emptyModelPreferences(agentId),
     [localPreferences, preferences, agentId]
   );
+  const preferencesReady = preferences != null || localPreferences != null;
+  const preferencesReadOnly = !preferencesReady && !preferencesLoading;
+  const canManagePreferences =
+    Boolean(onSavePreferences) &&
+    preferencesReady &&
+    !preferencesUnavailable &&
+    !preferencesLoading;
   const decoratedModels = useMemo(() => {
     const hidden = new Set(effectivePreferences.hiddenModels);
     const favorite = new Set(effectivePreferences.favoriteModels);
@@ -206,7 +244,7 @@ export function CodeModelPanel({
     : false;
 
   const applyPatch = async (patch: Partial<CodeModelPreferencePatch>) => {
-    if (disabled || saving) return;
+    if (disabled || saving || !canManagePreferences) return;
     const previous = effectivePreferences;
     const fullPatch: CodeModelPreferencePatch = {
       hiddenModels: patch.hiddenModels ?? previous.hiddenModels,
@@ -355,7 +393,7 @@ export function CodeModelPanel({
           <button
             type="button"
             aria-label={`${favorite ? '取消收藏' : '收藏'} ${label}`}
-            disabled={disabled || saving}
+            disabled={disabled || saving || !canManagePreferences}
             onClick={() => toggleFavorite(row)}
             className="w-[22px] h-[22px] rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
             style={{
@@ -369,7 +407,7 @@ export function CodeModelPanel({
           <button
             type="button"
             aria-label={`隐藏 ${label}`}
-            disabled={disabled || saving}
+            disabled={disabled || saving || !canManagePreferences}
             onClick={() => toggleHidden(row)}
             className="w-[22px] h-[22px] rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
             style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
@@ -443,7 +481,7 @@ export function CodeModelPanel({
                   <button
                     type="button"
                     aria-label={`${favorite ? '取消收藏' : '收藏'} ${label}`}
-                    disabled={disabled || saving}
+                    disabled={disabled || saving || !canManagePreferences}
                     onClick={() => toggleFavorite(row)}
                     className="w-[20px] h-[20px] rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40"
                     style={{
@@ -455,7 +493,7 @@ export function CodeModelPanel({
                   </button>
                   <button
                     type="button"
-                    disabled={disabled || saving}
+                    disabled={disabled || saving || !canManagePreferences}
                     onClick={() => restoreRow(row)}
                     className="px-1.5 py-0.5 rounded-full border text-[9.5px] cursor-pointer disabled:opacity-40"
                     style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
@@ -698,6 +736,23 @@ export function CodeModelPanel({
           style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
         >
           {saveError}
+        </div>
+      )}
+      {preferencesLoading && (
+        <div className="px-1 text-[9.5px]" style={{ color: 'var(--muted)' }}>
+          正在读取模型偏好…
+        </div>
+      )}
+      {(preferencesUnavailable || preferencesReadOnly) && (
+        <div
+          className="rounded-lg px-2 py-1 text-[9.5px] leading-relaxed"
+          style={{
+            backgroundColor: 'var(--warn-bg)',
+            color: 'var(--warn-text)',
+            border: '1px dashed var(--warn-border)',
+          }}
+        >
+          当前服务端未返回偏好快照；可先选模型/档位，收藏/隐藏请到设置页管理。
         </div>
       )}
 

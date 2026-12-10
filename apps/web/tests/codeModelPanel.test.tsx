@@ -6,6 +6,7 @@ import type {
   CodeModelPreferencesDto,
 } from '@nbot/shared';
 import { CodeModelPanel } from '../src/components/CodeModelPanel';
+import { ApiClientError } from '../src/lib/api';
 import type { CodeModelPreferencePatch } from '../src/lib/codeModelPreferences';
 
 const models: CodeAgentModelDto[] = [
@@ -182,5 +183,178 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
 
     expect(screen.getAllByText('已隐藏').length).toBeGreaterThan(0);
     expect(screen.getByRole('button', { name: 'GPT Sol' })).toBeInTheDocument();
+  });
+
+  it('409 冲突时回滚收藏并提示刷新，不静默覆盖', async () => {
+    const user = userEvent.setup();
+    const onRefresh = vi.fn();
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT',
+        message: 'conflict',
+        userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
+      });
+    });
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={() => undefined}
+        onSavePreferences={onSavePreferences}
+        onRefresh={onRefresh}
+        isCompact={false}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(
+      await screen.findByText(
+        '另一台设备刚改过模型设置，已刷新；请确认后再次操作'
+      )
+    ).toBeInTheDocument();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole('button', { name: '收藏 GPT Sol' })
+    ).toBeInTheDocument();
+  });
+
+  it('500/网络失败时回滚并保留原选择，不阻塞模型/档位', async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    const onSavePreferences = vi.fn(async () => {
+      throw new Error('网络暂时不可用');
+    });
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={onSelect}
+        onSavePreferences={onSavePreferences}
+        isCompact={false}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '隐藏 GPT Luna' }));
+    expect(await screen.findByText('网络暂时不可用')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'GPT Luna' })
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'High' }));
+    expect(onSelect).toHaveBeenCalledWith('gpt-sol', [
+      { id: 'reasoningEffort', value: 'high' },
+    ]);
+  });
+
+  it('旧服务端无偏好快照时按需读取一次，保存沿用读取到的 revision', async () => {
+    const user = userEvent.setup();
+    const loaded: CodeModelPreferencesDto = {
+      ...preferences,
+      hiddenModels: ['gpt-luna'],
+      revision: 5,
+    };
+    const onLoadPreferences = vi.fn(async () => loaded);
+    const onSavePreferences = vi.fn(async (patch: CodeModelPreferencePatch) => ({
+      ...loaded,
+      ...patch,
+      revision: 6,
+    }));
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={null}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={() => undefined}
+        onLoadPreferences={onLoadPreferences}
+        onSavePreferences={onSavePreferences}
+        isCompact={false}
+      />
+    );
+
+    await waitFor(() => {
+      expect(onLoadPreferences).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      screen.queryByRole('button', { name: 'GPT Luna' })
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(onSavePreferences).toHaveBeenCalledWith(
+      {
+        hiddenModels: ['gpt-luna'],
+        favoriteModels: ['gpt-sol'],
+        modelOrder: [],
+      },
+      5
+    );
+  });
+
+  it('偏好不可用时只读提示，但仍可选模型/档位', async () => {
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={null}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={onSelect}
+        isCompact={false}
+      />
+    );
+
+    expect(
+      screen.getByText(
+        '当前服务端未返回偏好快照；可先选模型/档位，收藏/隐藏请到设置页管理。'
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'GPT Luna' }));
+    expect(onSelect).toHaveBeenCalledWith('gpt-luna', [
+      { id: 'reasoningEffort', value: 'medium' },
+    ]);
+  });
+
+  it('目录为空时显示原因，不伪造模型', () => {
+    render(
+      <CodeModelPanel
+        agentId="cursor"
+        agentName="Cursor"
+        models={[]}
+        preferences={preferences}
+        catalog={{
+          source: 'cursor-sdk',
+          fetchedAt: new Date().toISOString(),
+          stale: true,
+          note: '上次成功目录',
+        }}
+        selectedModelId=""
+        selections={[]}
+        emptyHint="未探测到模型列表"
+        onSelect={() => undefined}
+        isCompact={false}
+      />
+    );
+
+    expect(
+      screen.getByText('未探测到模型列表；将使用默认模型。')
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('可能已过期：上次成功目录')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /gpt|sonnet/i })
+    ).not.toBeInTheDocument();
   });
 });

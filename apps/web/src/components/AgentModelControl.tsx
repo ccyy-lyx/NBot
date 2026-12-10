@@ -65,6 +65,10 @@ export interface AgentModelControlProps {
     patch: CodeModelPreferencePatch,
     expectedRevision: number
   ) => Promise<CodeModelPreferencesDto>;
+  /** 旧服务端没有偏好快照时按需读取 */
+  onLoadModelPreferences?: (
+    agentId: CodeAgentId
+  ) => Promise<CodeModelPreferencesDto | null>;
   onLoadCapabilities?: (
     agentId: CodeAgentId,
     refresh?: boolean,
@@ -102,6 +106,7 @@ export function AgentModelControl({
   onApply,
   onApplyModel,
   onSaveModelPreferences,
+  onLoadModelPreferences,
   onLoadCapabilities,
   onManageRules,
 }: AgentModelControlProps) {
@@ -598,6 +603,11 @@ export function AgentModelControl({
                   onRefresh={() => void loadCapabilities(draftAgentId, true)}
                   onSavePreferences={
                     onSaveModelPreferences ? saveModelPreferences : undefined
+                  }
+                  onLoadPreferences={
+                    onLoadModelPreferences
+                      ? () => onLoadModelPreferences(draftAgentId)
+                      : undefined
                   }
                   onPreferencesSaved={(saved) => {
                     setCapsByAgent((prev) => {
