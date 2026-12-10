@@ -717,6 +717,8 @@ export interface CodeAgentCapabilitiesDto {
   source: 'worker' | 'default';
   /** 模型目录来源与新鲜度；旧 Worker 不返回时为空 */
   catalog?: CodeAgentCatalogMetaDto;
+  /** 当前账号在该助手上的模型偏好快照；旧服务端可能不返回，前端按需回退读取 */
+  modelPreferences?: CodeModelPreferencesDto;
 }
 
 /** 持久化会话事件类型：旧 5 类保留，新增 6 类 */

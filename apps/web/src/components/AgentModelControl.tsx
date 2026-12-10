@@ -23,6 +23,7 @@ import {
   type CodeAgentCapabilitiesDto,
   type CodeAgentId,
   type CodeModelOptionSelection,
+  type CodeModelPreferencesDto,
   type CodePermissionMode,
   type CodePermissionRuleDto,
   type CodeSessionDto,
@@ -30,10 +31,12 @@ import {
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { ApiClientError } from '../lib/api';
+import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
 import {
   CODE_PERMISSION_META,
   formatReasoningEffort,
 } from './codePermissionMeta';
+import { CodeModelPanel } from './CodeModelPanel';
 import { CodeModelPicker } from './CodeModelPicker';
 
 export interface CodeAgentSettingsParams {
@@ -51,6 +54,14 @@ export interface AgentModelControlProps {
   /** 主力电脑离线时禁止调整，但仍展示当前设置 */
   disabled?: boolean;
   onApply: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** 点模型/档位立即生效；不传时保留“改完再点应用”的旧行为 */
+  onApplyModel?: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** 选择器内收藏/隐藏保存；不传时只做本地展示，便于独立组件测试 */
+  onSaveModelPreferences?: (
+    agentId: CodeAgentId,
+    patch: CodeModelPreferencePatch,
+    expectedRevision: number
+  ) => Promise<CodeModelPreferencesDto>;
   onLoadCapabilities?: (
     agentId: CodeAgentId,
     refresh?: boolean,
@@ -86,6 +97,8 @@ export function AgentModelControl({
   rules,
   disabled = false,
   onApply,
+  onApplyModel,
+  onSaveModelPreferences,
   onLoadCapabilities,
   onManageRules,
 }: AgentModelControlProps) {
@@ -239,6 +252,50 @@ export function AgentModelControl({
     setError(null);
   };
 
+  /** 点模型/档位立即写回当前会话；不关闭弹层，失败回滚到会话当前值 */
+  const applyModelSelection = async (
+    modelId: string,
+    options: CodeModelOptionSelection[]
+  ) => {
+    setDraftModelId(modelId);
+    setDraftModelOptions(options);
+    if (!onApplyModel || disabled || agentLocked) return;
+    setSubmitting(true);
+    setError(null);
+    const reasoning = options.find((option) => option.id === 'reasoningEffort');
+    try {
+      await onApplyModel({
+        agentId: session.agentId,
+        permissionMode: session.permissionMode ?? 'full',
+        modelId: modelId || undefined,
+        modelOptions: options,
+        ...(typeof reasoning?.value === 'string'
+          ? { reasoningEffort: reasoning.value }
+          : {}),
+      });
+    } catch (err) {
+      setDraftModelId(session.modelId ?? '');
+      setDraftModelOptions(session.modelOptions ?? []);
+      setError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '更新模型设置失败，请稍后重试'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const saveModelPreferences = async (
+    patch: CodeModelPreferencePatch,
+    expectedRevision: number
+  ) => {
+    if (!onSaveModelPreferences) {
+      throw new Error('当前环境无法保存模型设置');
+    }
+    return onSaveModelPreferences(draftAgentId, patch, expectedRevision);
+  };
+
   const handleApply = async () => {
     if (disabled || submitting) return;
     setSubmitting(true);
@@ -358,7 +415,7 @@ export function AgentModelControl({
           className={`${
             isCompact
               ? 'fixed left-1/2 -translate-x-1/2 bottom-0 w-[372px] max-w-[100vw] max-h-[620px] z-[60] rounded-t-3xl border-b-0'
-              : 'absolute right-0 bottom-full mb-2 w-[min(760px,94vw)] max-h-[72vh] z-50 rounded-3xl'
+              : 'absolute right-0 bottom-full mb-2 w-[min(940px,96vw)] max-h-[72vh] z-50 rounded-3xl'
           } overflow-y-auto border p-3 flex flex-col gap-3 text-xs`}
           style={{
             backgroundColor: 'var(--card-bg)',
@@ -462,24 +519,61 @@ export function AgentModelControl({
               <div className="text-[10.5px] font-semibold px-1" style={{ color: 'var(--muted)' }}>
                 模型与档位
               </div>
-              <CodeModelPicker
-                agentId={draftAgentId}
-                agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
-                models={models}
-                catalog={catalog}
-                selectedModelId={draftModelId}
-                selections={draftModelOptions}
-                legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
-                emptyHint={selectedAgent?.modelListNote}
-                disabled={disabled || agentLocked}
-                loading={capLoading}
-                error={capError}
-                onSelect={(modelId, options) => {
-                  setDraftModelId(modelId);
-                  setDraftModelOptions(options);
-                }}
-                onRefresh={() => void loadCapabilities(draftAgentId, true)}
-              />
+              {isCompact ? (
+                <CodeModelPicker
+                  agentId={draftAgentId}
+                  agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
+                  models={models}
+                  catalog={catalog}
+                  selectedModelId={draftModelId}
+                  selections={draftModelOptions}
+                  legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
+                  emptyHint={selectedAgent?.modelListNote}
+                  disabled={disabled || agentLocked || submitting}
+                  loading={capLoading}
+                  error={capError}
+                  onSelect={(modelId, options) => {
+                    void applyModelSelection(modelId, options);
+                  }}
+                  onRefresh={() => void loadCapabilities(draftAgentId, true)}
+                />
+              ) : (
+                <CodeModelPanel
+                  agentId={draftAgentId}
+                  agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
+                  models={models}
+                  preferences={selectedCapabilities?.modelPreferences ?? null}
+                  catalog={catalog}
+                  selectedModelId={draftModelId}
+                  selections={draftModelOptions}
+                  legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
+                  emptyHint={selectedAgent?.modelListNote}
+                  disabled={disabled || agentLocked || submitting}
+                  loading={capLoading}
+                  error={capError}
+                  onSelect={(modelId, options) => {
+                    void applyModelSelection(modelId, options);
+                  }}
+                  onRefresh={() => void loadCapabilities(draftAgentId, true)}
+                  onSavePreferences={
+                    onSaveModelPreferences ? saveModelPreferences : undefined
+                  }
+                  onPreferencesSaved={(saved) => {
+                    setCapsByAgent((prev) => {
+                      const currentCaps =
+                        prev[draftAgentId] ?? selectedCapabilities;
+                      if (!currentCaps) return prev;
+                      return {
+                        ...prev,
+                        [draftAgentId]: {
+                          ...currentCaps,
+                          modelPreferences: saved,
+                        },
+                      };
+                    });
+                  }}
+                />
+              )}
             </div>
 
             {/* 权限 / 规则摘要 */}

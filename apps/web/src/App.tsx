@@ -1054,6 +1054,59 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [activeCodeSessionId, api, codeSessions, showToast]
   );
 
+  /** 模型/档位点选即生效：只更新模型字段，不弹全局 toast，不关闭弹层 */
+  const handleApplyCodeModelSettings = useCallback(
+    async (params: CodeAgentSettingsParams) => {
+      if (!activeCodeSessionId) {
+        throw new Error('尚未选择 Code 会话');
+      }
+      const session = codeSessions.find(
+        (item) => item.id === activeCodeSessionId
+      );
+      if (!session) {
+        throw new Error('未找到当前 Code 会话');
+      }
+      if (params.agentId !== session.agentId) {
+        throw new Error('模型快速更新不处理 Agent 切换');
+      }
+      const updateBody: CodeSessionSettingsReq = {};
+      if (params.modelId !== undefined) updateBody.modelId = params.modelId;
+      if (params.reasoningEffort !== undefined) {
+        updateBody.reasoningEffort = params.reasoningEffort;
+      }
+      if (params.modelOptions !== undefined) {
+        updateBody.modelOptions = params.modelOptions;
+      }
+      if (Object.keys(updateBody).length === 0) return;
+      const updated = await api.updateCodeSessionSettings(
+        session.id,
+        updateBody
+      );
+      setCodeSessions((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+    },
+    [activeCodeSessionId, api, codeSessions]
+  );
+
+  /** 选择器内收藏/隐藏：复用账号级模型偏好接口与 revision 乐观锁 */
+  const handleSaveCodeModelPreferences = useCallback(
+    async (
+      agentId: CodeAgentId,
+      patch: {
+        hiddenModels: string[];
+        favoriteModels: string[];
+        modelOrder: string[];
+      },
+      expectedRevision: number
+    ) =>
+      api.saveCodeModelPreferences(agentId, {
+        ...patch,
+        expectedRevision,
+      }),
+    [api]
+  );
+
   const handleRevokeCodeRule = useCallback(
     async (ruleId: string) => {
       await api.revokeCodePermissionRule(ruleId);
@@ -2509,6 +2562,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 void codeSendQueue.retry(sid);
               }}
               onUpdateSettings={handleApplyCodeSettings}
+              onUpdateModelSettings={handleApplyCodeModelSettings}
+              onSaveModelPreferences={handleSaveCodeModelPreferences}
               onLoadCapabilities={handleLoadCodeCapabilities}
               onRevokeRule={handleRevokeCodeRule}
               onArchiveSession={(sessionId) => {
