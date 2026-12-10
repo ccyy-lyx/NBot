@@ -110,7 +110,49 @@ describe('S6 Cursor SDK 运行时：JSONL 子进程契约', () => {
       'mock-model-a',
       'mock-model-b',
     ]);
+    expect(capabilities.catalog?.source).toBe('cursor-sdk');
+    const optionModel = capabilities.models.find(
+      (model) => model.id === 'mock-model-b'
+    );
+    const contextOption = optionModel?.options?.find(
+      (option) => option.role === 'context'
+    );
+    expect(contextOption?.id).toBe('context');
+    expect(contextOption?.values?.map((value) => value.label)).toEqual([
+      '272K',
+      '1M',
+    ]);
+    expect(contextOption?.defaultValue).toBe('1m');
+    const fastOption = optionModel?.options?.find(
+      (option) => option.role === 'speed'
+    );
+    expect(fastOption?.defaultValue).toBe('fast');
+    expect(
+      optionModel?.options?.find((option) => option.id === 'maxMode')?.kind
+    ).toBe('boolean');
   });
+
+  it('setOptions 可原地更新模型与 params，下一轮正常完成', async () => {
+    const runtime = makeRuntime();
+    const session = await runtime.openSession(
+      sessionOptions({ nbotSessionId: 'set-options-1', model: 'mock-model-a' })
+    );
+    try {
+      await session.setOptions?.({
+        model: 'mock-model-b',
+        modelOptions: [
+          { id: 'context', value: '1m' },
+          { id: 'fast', value: 'fast' },
+        ],
+      });
+      const events = await collect(
+        session.send({ text: '切换档位', workflowSkill: 'auto' })
+      );
+      expect(events.some((event) => event.kind === 'done')).toBe(true);
+    } finally {
+      await session.close();
+    }
+  }, 15000);
 
   it('open 连续两轮保留上下文并透传模型，多会话互不串扰', async () => {
     const runtime = makeRuntime();
@@ -305,10 +347,33 @@ describe('S6 Cursor SDK 运行时：JSONL 子进程契约', () => {
     expect(runtime.childPid).toBeNull();
   });
 
+  it('SDK 不可用时回退 cursor-agent CLI，只列模型并说明无法读取档位', async () => {
+    const runtime = new CursorSdkRuntime({
+      command: process.execPath,
+      args: [fixturePath, '--unavailable'],
+      cliCommands: [
+        {
+          command: process.execPath,
+          args: ['-e', 'console.log("cli-model-a\\tCLI Model A")'],
+        },
+      ],
+    });
+    runtimes.push(runtime);
+
+    const capabilities = await runtime.listCapabilities({ cwd: CWD });
+    expect(capabilities.models).toEqual([
+      { id: 'cli-model-a', name: 'CLI Model A' },
+    ]);
+    expect(capabilities.catalog?.source).toBe('cursor-cli');
+    expect(capabilities.catalog?.note).toContain('SDK 未就绪');
+    expect(capabilities.reason).toContain('无法读取 Context / Fast');
+  }, 15000);
+
   it('SDK 缺失时 fail-closed：detect/list/open/resume 均给 CURSOR_SDK_UNAVAILABLE', async () => {
     const runtime = new CursorSdkRuntime({
       command: process.execPath,
       args: [fixturePath, '--unavailable'],
+      cliCommands: [{ command: 'nbot-missing-cursor-cli', args: [] }],
     });
     runtimes.push(runtime);
 

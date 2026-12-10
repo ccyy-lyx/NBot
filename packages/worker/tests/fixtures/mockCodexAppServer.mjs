@@ -87,7 +87,15 @@ function createThread(params = {}) {
     id,
     history: [],
     model: params.model ?? 'gpt-mock-a',
-    effort: params.reasoningEffort ?? 'medium',
+    // 兼容 0.175.0 的 config.model_reasoning_effort 与旧顶层字段
+    effort:
+      params.config?.model_reasoning_effort ??
+      params.reasoningEffort ??
+      'medium',
+    serviceTier:
+      params.serviceTier === null
+        ? 'standard'
+        : (params.serviceTier ?? 'standard'),
     turnSeq: 0,
     cwd: params.cwd ?? process.cwd(),
     approvalPolicy: params.approvalPolicy ?? 'never',
@@ -138,7 +146,7 @@ function finishTurn(thread, turnId, stopReason) {
 
 async function runNormalTurn(thread, turnId, prompt) {
   const itemId = `item-${thread.id}-${thread.turnSeq}-msg`;
-  const text = `history=${thread.history.length}; model=${thread.model}; effort=${thread.effort}; prompt=${prompt}`;
+  const text = `history=${thread.history.length}; model=${thread.model}; effort=${thread.effort}; serviceTier=${thread.serviceTier ?? 'standard'}; serviceTierCleared=${thread.serviceTierCleared === true}; prompt=${prompt}`;
   notify('item/started', {
     threadId: thread.id,
     turnId,
@@ -353,6 +361,7 @@ function handleRequest(id, method, params) {
         cwd: thread.cwd,
         model: thread.model,
         reasoningEffort: thread.effort,
+        serviceTier: thread.serviceTier,
         approvalPolicy: thread.approvalPolicy,
         sandbox: thread.sandbox,
       },
@@ -368,8 +377,15 @@ function handleRequest(id, method, params) {
       return;
     }
     if (typeof params.model === 'string') thread.model = params.model;
-    if (typeof params.reasoningEffort === 'string') {
-      thread.effort = params.reasoningEffort;
+    // 0.175.0 用 config.model_reasoning_effort；旧字段保留兼容
+    const nextEffort =
+      params.config?.model_reasoning_effort ?? params.reasoningEffort;
+    if (typeof nextEffort === 'string') {
+      thread.effort = nextEffort;
+    }
+    if (Object.prototype.hasOwnProperty.call(params, 'serviceTier')) {
+      thread.serviceTier =
+        params.serviceTier === null ? 'standard' : String(params.serviceTier);
     }
     thread.cwd = params.cwd ?? thread.cwd;
     saveState();
@@ -380,6 +396,7 @@ function handleRequest(id, method, params) {
         cwd: thread.cwd,
         model: thread.model,
         reasoningEffort: thread.effort,
+        serviceTier: thread.serviceTier,
         approvalPolicy: thread.approvalPolicy,
         sandbox: thread.sandbox,
       },
@@ -397,6 +414,14 @@ function handleRequest(id, method, params) {
     if (thread.current) {
       replyError(id, -32001, 'thread already has a running turn');
       return;
+    }
+    // 0.175.0 的 turn/start 用 effort + serviceTier；测试要能观察到真实透传
+    if (typeof params.model === 'string') thread.model = params.model;
+    if (typeof params.effort === 'string') thread.effort = params.effort;
+    if (Object.prototype.hasOwnProperty.call(params, 'serviceTier')) {
+      thread.serviceTierCleared = params.serviceTier === null;
+      thread.serviceTier =
+        params.serviceTier === null ? 'standard' : String(params.serviceTier);
     }
     const prompt = extractPrompt(params);
     thread.history.push(prompt);
@@ -427,11 +452,28 @@ function handleRequest(id, method, params) {
         {
           id: 'gpt-mock-a',
           displayName: 'GPT Mock A',
-          reasoningEfforts: ['low', 'high'],
+          // 0.175.0 真实形状：对象数组 + 默认档 + 服务档位 + 多档上下文
+          supportedReasoningEfforts: [
+            { reasoningEffort: 'low' },
+            { reasoningEffort: 'medium' },
+            { reasoningEffort: 'high' },
+            { reasoningEffort: 'xhigh' },
+            { reasoningEffort: 'max' },
+            { reasoningEffort: 'ultra' },
+          ],
+          defaultReasoningEffort: 'medium',
+          serviceTiers: [
+            { id: 'fast', name: 'Fast' },
+            { id: 'priority', name: 'Priority' },
+          ],
+          defaultServiceTier: 'fast',
+          contextWindow: 272000,
+          maxContextWindow: 1000000,
         },
         {
           id: 'gpt-mock-b',
           displayName: 'GPT Mock B',
+          // 旧形状保留，验证解析器向前兼容
           reasoningEfforts: ['low', 'medium', 'high'],
         },
       ],

@@ -16,16 +16,21 @@ import {
   CodeSessionCreateReqSchema,
   CodeSessionSettingsReqSchema,
   CodeSessionSwitchAgentReqSchema,
+  CodeModelPreferencesUpdateReqSchema,
   createSuccess,
   ErrorCode,
   UuidSchema,
   type AuthorizedProjectDto,
   type CodeAgentCapabilitiesDto,
   type CodeAgentId,
+  type CodeAgentModelDto,
   type CodeAgentStatusDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
   type CodeMessageEventItem,
+  type CodeModelOptionSelection,
+  type CodeModelPreferencesDto,
+  type CodeModelPreferencesListDto,
   type CodePermissionMode,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
@@ -77,6 +82,8 @@ interface SessionJoinedRow {
   permission_mode: CodePermissionMode;
   model_id: string | null;
   reasoning_effort: string | null;
+  /** 模型级档位对象：{ reasoningEffort: 'ultra', speed: 'fast' } */
+  model_options?: Record<string, unknown> | null;
   agent_switched_at: Date | string | null;
   runtime_kind: RuntimeKind;
   runtime_impl: string | null;
@@ -85,6 +92,92 @@ interface SessionJoinedRow {
   effective_permission_mode: CodePermissionMode | null;
   created_at: Date | string;
   updated_at: Date | string;
+}
+
+interface ModelPreferenceRow extends Record<string, unknown> {
+  agent_id: string;
+  hidden_models: string[] | null;
+  favorite_models: string[] | null;
+  model_order: string[] | null;
+  revision: number | string;
+  updated_at: Date | string;
+}
+
+/** 无记录时返回默认空偏好；revision=0 让前端首次保存可走 expectedRevision=0 */
+function emptyModelPreferences(agentId: CodeAgentId): CodeModelPreferencesDto {
+  return {
+    agentId,
+    hiddenModels: [],
+    favoriteModels: [],
+    modelOrder: [],
+    revision: 0,
+    updatedAt: '',
+  };
+}
+
+function toModelPreferences(
+  agentId: CodeAgentId,
+  row: ModelPreferenceRow | undefined
+): CodeModelPreferencesDto {
+  if (!row) return emptyModelPreferences(agentId);
+  return {
+    agentId,
+    hiddenModels: Array.isArray(row.hidden_models) ? row.hidden_models : [],
+    favoriteModels: Array.isArray(row.favorite_models)
+      ? row.favorite_models
+      : [],
+    modelOrder: Array.isArray(row.model_order) ? row.model_order : [],
+    revision: Number(row.revision) || 0,
+    updatedAt:
+      row.updated_at instanceof Date
+        ? row.updated_at.toISOString()
+        : String(row.updated_at ?? ''),
+  };
+}
+
+/** 把账号偏好注入能力目录；隐藏项保留在列表里，只打 hidden 标记 */
+function applyModelPreferences(
+  capabilities: CodeAgentCapabilitiesDto,
+  preferences: CodeModelPreferencesDto
+): CodeAgentCapabilitiesDto {
+  if (
+    preferences.hiddenModels.length === 0 &&
+    preferences.favoriteModels.length === 0 &&
+    preferences.modelOrder.length === 0
+  ) {
+    return capabilities;
+  }
+  const hidden = new Set(preferences.hiddenModels);
+  const favorite = new Set(preferences.favoriteModels);
+  const orderIndex = new Map(
+    preferences.modelOrder.map((modelId, index) => [modelId, index])
+  );
+  return {
+    ...capabilities,
+    models: capabilities.models.map((model) => ({
+      ...model,
+      hidden: hidden.has(model.id),
+      favorite: favorite.has(model.id),
+      ...(orderIndex.has(model.id)
+        ? { order: orderIndex.get(model.id) ?? 0 }
+        : {}),
+    })),
+  };
+}
+
+/** 读取当前账号对单个助手的偏好；无记录返回 revision=0 默认值 */
+async function loadModelPreferences(
+  dbContext: DbContext,
+  userId: string,
+  agentId: CodeAgentId
+): Promise<CodeModelPreferencesDto> {
+  const rows = await dbContext.query<ModelPreferenceRow>(
+    `SELECT agent_id, hidden_models, favorite_models, model_order, revision, updated_at
+     FROM code_model_preferences
+     WHERE user_id = $1 AND agent_id = $2`,
+    [userId, agentId]
+  );
+  return toModelPreferences(agentId, rows[0]);
 }
 
 interface PermissionRuleJoinedRow {
@@ -146,6 +239,116 @@ function toIso(v: Date | string): string {
   return v instanceof Date ? v.toISOString() : String(v);
 }
 
+/** DTO 数组 -> JSONB 对象；只保留字符串/布尔值，非法项丢弃 */
+function modelOptionsToRecord(
+  selections: CodeModelOptionSelection[] | undefined
+): Record<string, string | boolean> {
+  const record: Record<string, string | boolean> = {};
+  for (const selection of selections ?? []) {
+    const id = selection?.id?.trim();
+    if (!id) continue;
+    if (typeof selection.value === 'string' || typeof selection.value === 'boolean') {
+      record[id] = selection.value;
+    }
+  }
+  return record;
+}
+
+/** JSONB 对象 -> DTO 数组；旧会话空对象返回空数组 */
+function recordToModelOptions(
+  raw: Record<string, unknown> | null | undefined
+): CodeModelOptionSelection[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const result: CodeModelOptionSelection[] = [];
+  for (const [id, value] of Object.entries(raw)) {
+    if (!id.trim()) continue;
+    if (typeof value === 'string' || typeof value === 'boolean') {
+      result.push({ id, value });
+    }
+  }
+  // JSONB 不保证键顺序；按 UI 角色顺序稳定输出，避免每次刷新档位跳动
+  const roleOrder = ['reasoningEffort', 'contextWindow', 'speed', 'variant'];
+  result.sort((a, b) => {
+    const ai = roleOrder.indexOf(a.id);
+    const bi = roleOrder.indexOf(b.id);
+    return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi) || a.id.localeCompare(b.id);
+  });
+  return result;
+}
+
+/** 每个助手默认原生通道；切换 Agent 时也必须同步更新，不能沿用旧 Agent 的 runtime_kind */
+function defaultRuntimeKindForAgent(agentId: CodeAgentId): RuntimeKind {
+  if (agentId === 'codex') return 'codex-app-server';
+  if (agentId === 'opencode') return 'opencode-server';
+  if (agentId === 'cursor') return 'cursor-sdk';
+  if (agentId === 'dsh') return 'acp';
+  return 'acp';
+}
+
+/** 从档位选择中取思考强度，兼容旧的 reasoningEffort 字段 */
+function reasoningFromOptions(
+  options: CodeModelOptionSelection[] | undefined
+): string | null {
+  const match = (options ?? []).find(
+    (selection) => selection.id === 'reasoningEffort'
+  );
+  return typeof match?.value === 'string' && match.value.trim()
+    ? match.value.trim()
+    : null;
+}
+
+/** 校验档位属于该模型声明的范围；目录没有描述符时按旧逻辑放行 */
+function assertModelOptions(
+  model: CodeAgentModelDto | undefined,
+  options: CodeModelOptionSelection[] | undefined
+): void {
+  if (!options || options.length === 0) return;
+  // 旧 Worker/旧缓存没有 options 字段：无法校验，按旧逻辑放行
+  if (!model || model.options == null) return;
+  const descriptors = model.options;
+  if (descriptors.length === 0) {
+    throw new AppError({
+      statusCode: 400,
+      code: ErrorCode.VALIDATION_ERROR,
+      message: `Model ${model.id} declares no options`,
+      userMessage: '该模型没有声明额外档位，请移除所选档位后重试',
+    });
+  }
+  for (const selection of options) {
+    const descriptor = descriptors.find((item) => item.id === selection.id);
+    if (!descriptor) {
+      throw new AppError({
+        statusCode: 400,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: `Model option ${selection.id} is not declared by model ${model?.id ?? 'unknown'}`,
+        userMessage: '该模型不支持这个选项，请从可选档位中选择',
+      });
+    }
+    if (descriptor.kind === 'boolean') {
+      if (typeof selection.value !== 'boolean') {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Model option ${selection.id} expects boolean`,
+          userMessage: '该选项只接受开/关两种值',
+        });
+      }
+      continue;
+    }
+    const allowed = descriptor.values?.some(
+      (value) => value.value === selection.value
+    );
+    if (!allowed) {
+      throw new AppError({
+        statusCode: 400,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: `Model option ${selection.id} does not accept ${String(selection.value)}`,
+        userMessage: '该模型不支持这个档位，请从可选值中选择',
+      });
+    }
+  }
+}
+
 function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
   const runtimeKind: RuntimeKind = row.runtime_kind ?? 'acp';
   const runtimeImpl = row.runtime_impl ?? null;
@@ -175,6 +378,7 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
       row.effective_permission_mode ?? row.permission_mode,
     modelId: row.model_id,
     reasoningEffort: row.reasoning_effort,
+    modelOptions: recordToModelOptions(row.model_options),
     runtimeKind,
     runtimeImpl,
     runtimeLabel: CODE_RUNTIME_LABELS[runtimeKind],
@@ -407,6 +611,26 @@ export function registerCodeRoutes(
     return truncate(lines.join('\n'), 4000);
   }
 
+  /** 在线时优先用 WorkerHub 内存快照（含按需探测的模型目录），离线时回退 DB 上次状态 */
+  const resolveAgentsStatus = (
+    raw?: Record<string, Partial<CodeAgentStatusDto>>
+  ): Record<CodeAgentId, CodeAgentStatusDto> => {
+    // 测试替身可能没有内存快照方法，运行时降级到 DB 快照
+    const cached =
+      workerHub.isOnline() &&
+      typeof (
+        workerHub as unknown as {
+          getLastAgentsStatus?: () => Record<
+            CodeAgentId,
+            CodeAgentStatusDto
+          > | null;
+        }
+      ).getLastAgentsStatus === 'function'
+        ? workerHub.getLastAgentsStatus()
+        : null;
+    return cached ?? buildDefaultAgentsStatus(raw);
+  };
+
   // 1. 查询主力电脑在线状态、7 助手状态与授权项目目录（仅主人）
   app.get(
     '/api/v1/code/status',
@@ -419,8 +643,8 @@ export function registerCodeRoutes(
       );
       const node = nodeRows[0];
       const online = workerHub.isOnline();
-      const agents = buildDefaultAgentsStatus(
-        online ? node?.agents_status : undefined
+      const agents = resolveAgentsStatus(
+        node?.agents_status
       );
 
       const projRows = await dbContext.query<ProjectRow & Record<string, unknown>>(
@@ -584,7 +808,7 @@ export function registerCodeRoutes(
         projectId
           ? `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                    s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                    s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                     s.created_at, s.updated_at
@@ -594,7 +818,7 @@ export function registerCodeRoutes(
              ORDER BY s.updated_at DESC`
           : `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                    s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                    s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                     s.created_at, s.updated_at
@@ -644,7 +868,7 @@ export function registerCodeRoutes(
          FROM worker_nodes WHERE id = $1`,
         [activeNodeId]
       );
-      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const agents = resolveAgentsStatus(nodeRows[0]?.agents_status);
       const targetAgent = agents[body.agentId];
       if (!targetAgent?.ready) {
         throw new AppError({
@@ -658,14 +882,7 @@ export function registerCodeRoutes(
       const permissionMode: CodePermissionMode = body.permissionMode ?? 'full';
       const modelId = body.modelId?.trim() || null;
       const reasoningEffort = body.reasoningEffort?.trim() || null;
-      const defaultRuntimeKind: RuntimeKind =
-        body.agentId === 'codex'
-          ? 'codex-app-server'
-          : body.agentId === 'opencode'
-            ? 'opencode-server'
-            : body.agentId === 'cursor'
-              ? 'cursor-sdk'
-              : 'acp';
+      const defaultRuntimeKind = defaultRuntimeKindForAgent(body.agentId);
       const runtimeKind: RuntimeKind = body.runtimeKind ?? defaultRuntimeKind;
       const allowedRuntimes: Record<CodeAgentId, RuntimeKind[]> = {
         codex: ['codex-app-server', 'acp'],
@@ -697,16 +914,35 @@ export function registerCodeRoutes(
           userMessage: '所选模型不在该助手当前可用模型列表中',
         });
       }
+      const selectedModel = modelId
+        ? availableModels.find((m) => m.id === modelId)
+        : undefined;
+      const requestedModelOptions = body.modelOptions ?? [];
+      if (requestedModelOptions.length > 0 && !modelId) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'modelOptions requires modelId',
+          userMessage: '请先选择模型，再设置思考强度、上下文或快速档',
+        });
+      }
+      assertModelOptions(selectedModel, requestedModelOptions);
+      const effectiveReasoningEffort =
+        reasoningFromOptions(requestedModelOptions) ?? reasoningEffort;
+      const modelDeclaresReasoning = selectedModel?.options?.some(
+        (option) => option.role === 'reasoning' && (option.values?.length ?? 0) > 0
+      );
       const availableEfforts = targetAgent.reasoningEfforts ?? [];
       if (
-        reasoningEffort &&
+        !modelDeclaresReasoning &&
+        effectiveReasoningEffort &&
         availableEfforts.length > 0 &&
-        !availableEfforts.includes(reasoningEffort)
+        !availableEfforts.includes(effectiveReasoningEffort)
       ) {
         throw new AppError({
           statusCode: 400,
           code: ErrorCode.VALIDATION_ERROR,
-          message: `Reasoning effort ${reasoningEffort} is not supported by agent ${body.agentId}`,
+          message: `Reasoning effort ${effectiveReasoningEffort} is not supported by agent ${body.agentId}`,
           userMessage: '所选思考强度不被该助手支持',
         });
       }
@@ -715,9 +951,9 @@ export function registerCodeRoutes(
         body.title?.trim() || `${proj.name} · ${targetAgent.name}`;
       const inserted = await dbContext.query<{ id: string }>(
         `INSERT INTO code_sessions
-           (project_id, agent_id, title, active_workflow_skill, permission_mode, model_id, reasoning_effort, status,
-            runtime_kind, requested_permission_mode, effective_permission_mode)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'idle', $8, $5, $5)
+           (project_id, agent_id, title, active_workflow_skill, permission_mode, model_id, reasoning_effort,
+            model_options, status, runtime_kind, requested_permission_mode, effective_permission_mode)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'idle', $9, $5, $5)
          RETURNING id`,
         [
           proj.id,
@@ -726,7 +962,8 @@ export function registerCodeRoutes(
           body.workflowSkill,
           permissionMode,
           modelId,
-          reasoningEffort,
+          effectiveReasoningEffort,
+          JSON.stringify(modelOptionsToRecord(requestedModelOptions)),
           runtimeKind,
         ]
       );
@@ -734,7 +971,7 @@ export function registerCodeRoutes(
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                 s.created_at, s.updated_at
@@ -762,7 +999,7 @@ export function registerCodeRoutes(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 p.worker_node_id,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                 s.created_at, s.updated_at
@@ -787,17 +1024,31 @@ export function registerCodeRoutes(
          FROM worker_nodes WHERE id = $1`,
         [activeNodeId]
       );
-      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const agents = resolveAgentsStatus(nodeRows[0]?.agents_status);
       const targetAgent = agents[session.agent_id];
 
       const nextModel =
         body.modelId !== undefined
           ? body.modelId.trim() || null
           : session.model_id;
+      const modelChanged =
+        body.modelId !== undefined &&
+        (body.modelId.trim() || null) !== session.model_id;
+      const nextModelOptions =
+        body.modelOptions !== undefined
+          ? modelOptionsToRecord(body.modelOptions)
+          : modelChanged
+            ? {}
+            : ((session.model_options as Record<string, unknown> | null) ??
+              {});
+      const nextSelections = recordToModelOptions(nextModelOptions);
       const nextEffort =
-        body.reasoningEffort !== undefined
+        reasoningFromOptions(nextSelections) ??
+        (body.reasoningEffort !== undefined
           ? body.reasoningEffort.trim() || null
-          : session.reasoning_effort;
+          : modelChanged
+            ? null
+            : session.reasoning_effort);
       const nextPermission = body.permissionMode ?? session.permission_mode;
       const nextWorkflow = body.workflowSkill ?? session.active_workflow_skill;
 
@@ -814,8 +1065,26 @@ export function registerCodeRoutes(
           userMessage: '所选模型不在该助手当前可用模型列表中',
         });
       }
+      const selectedModel = nextModel
+        ? availableModels.find((m) => m.id === nextModel)
+        : undefined;
+      if (nextSelections.length > 0 && !nextModel) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'modelOptions requires modelId',
+          userMessage: '请先选择模型，再设置思考强度、上下文或快速档',
+        });
+      }
+      if (body.modelOptions !== undefined) {
+        assertModelOptions(selectedModel, nextSelections);
+      }
+      const modelDeclaresReasoning = selectedModel?.options?.some(
+        (option) => option.role === 'reasoning' && (option.values?.length ?? 0) > 0
+      );
       const availableEfforts = targetAgent?.reasoningEfforts ?? [];
       if (
+        !modelDeclaresReasoning &&
         nextEffort &&
         availableEfforts.length > 0 &&
         !availableEfforts.includes(nextEffort)
@@ -830,10 +1099,17 @@ export function registerCodeRoutes(
 
       await dbContext.query(
         `UPDATE code_sessions
-         SET model_id = $2, reasoning_effort = $3, permission_mode = $4,
-             active_workflow_skill = $5, updated_at = NOW()
+         SET model_id = $2, reasoning_effort = $3, model_options = $4::jsonb,
+             permission_mode = $5, active_workflow_skill = $6, updated_at = NOW()
          WHERE id = $1`,
-        [id, nextModel, nextEffort, nextPermission, nextWorkflow]
+        [
+          id,
+          nextModel,
+          nextEffort,
+          JSON.stringify(nextModelOptions),
+          nextPermission,
+          nextWorkflow,
+        ]
       );
 
       if (
@@ -865,6 +1141,7 @@ export function registerCodeRoutes(
             projectId: session.project_id,
             modelId: nextModel,
             reasoningEffort: nextEffort,
+            modelOptions: nextSelections,
             permissionMode: nextPermission,
             workflowSkill: nextWorkflow,
           });
@@ -876,7 +1153,7 @@ export function registerCodeRoutes(
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                 s.created_at, s.updated_at
@@ -1028,7 +1305,7 @@ export function registerCodeRoutes(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 p.worker_node_id,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                 s.created_at, s.updated_at
@@ -1085,7 +1362,7 @@ export function registerCodeRoutes(
          FROM worker_nodes WHERE id = $1`,
         [activeNodeId]
       );
-      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const agents = resolveAgentsStatus(nodeRows[0]?.agents_status);
       const targetAgent = agents[body.agentId];
       if (!targetAgent?.ready) {
         throw new AppError({
@@ -1096,7 +1373,11 @@ export function registerCodeRoutes(
         });
       }
       const modelId = body.modelId?.trim() || null;
-      const reasoningEffort = body.reasoningEffort?.trim() || null;
+      const nextRuntimeKind = defaultRuntimeKindForAgent(body.agentId);
+      const requestedModelOptions = body.modelOptions ?? [];
+      const reasoningEffort =
+        reasoningFromOptions(requestedModelOptions) ??
+        (body.reasoningEffort?.trim() || null);
       const availableModels = targetAgent.models ?? [];
       if (
         modelId &&
@@ -1110,8 +1391,24 @@ export function registerCodeRoutes(
           userMessage: '所选模型不在该助手当前可用模型列表中',
         });
       }
+      const selectedModel = modelId
+        ? availableModels.find((m) => m.id === modelId)
+        : undefined;
+      if (requestedModelOptions.length > 0 && !modelId) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'modelOptions requires modelId',
+          userMessage: '请先选择模型，再设置思考强度、上下文或快速档',
+        });
+      }
+      assertModelOptions(selectedModel, requestedModelOptions);
+      const modelDeclaresReasoning = selectedModel?.options?.some(
+        (option) => option.role === 'reasoning' && (option.values?.length ?? 0) > 0
+      );
       const availableEfforts = targetAgent.reasoningEfforts ?? [];
       if (
+        !modelDeclaresReasoning &&
         reasoningEffort &&
         availableEfforts.length > 0 &&
         !availableEfforts.includes(reasoningEffort)
@@ -1153,10 +1450,19 @@ export function registerCodeRoutes(
         await tx.query(
           `UPDATE code_sessions
            SET agent_id = $2, model_id = $3, reasoning_effort = $4,
+               model_options = $5::jsonb,
+               runtime_kind = $6, runtime_impl = NULL,
                external_session_ref = NULL, agent_switched_at = NOW(),
                status = 'idle', updated_at = NOW()
            WHERE id = $1`,
-          [id, body.agentId, modelId, reasoningEffort]
+          [
+            id,
+            body.agentId,
+            modelId,
+            reasoningEffort,
+            JSON.stringify(modelOptionsToRecord(requestedModelOptions)),
+            nextRuntimeKind,
+          ]
         );
         if (actorId) {
           await tx.query(
@@ -1186,6 +1492,7 @@ export function registerCodeRoutes(
             projectId: session.project_id,
             modelId,
             reasoningEffort,
+            modelOptions: requestedModelOptions,
             permissionMode: session.permission_mode,
             workflowSkill: session.active_workflow_skill,
           });
@@ -1197,7 +1504,7 @@ export function registerCodeRoutes(
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                 s.created_at, s.updated_at
@@ -1281,7 +1588,7 @@ export function registerCodeRoutes(
       >(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                 s.created_at, s.updated_at
@@ -1385,6 +1692,7 @@ export function registerCodeRoutes(
           sessionRef: session.external_session_ref,
           model: session.model_id,
           reasoningEffort: session.reasoning_effort,
+          modelOptions: recordToModelOptions(session.model_options),
           attachments,
           handoffSummary,
         });
@@ -1443,6 +1751,93 @@ export function registerCodeRoutes(
     }
   );
 
+  // 8.5 S8：账号级模型偏好（隐藏/收藏/排序）读写；无记录返回 revision=0
+  app.get(
+    '/api/v1/code/model-preferences',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const ownerId = request.authUser!.id;
+      const rows = await dbContext.query<ModelPreferenceRow>(
+        `SELECT agent_id, hidden_models, favorite_models, model_order, revision, updated_at
+         FROM code_model_preferences
+         WHERE user_id = $1`,
+        [ownerId]
+      );
+      const byAgent = new Map(rows.map((row) => [row.agent_id, row]));
+      const items: CodeModelPreferencesListDto['items'] = CODE_AGENT_IDS.map(
+        (agentId) => toModelPreferences(agentId, byAgent.get(agentId))
+      );
+      return createSuccess({ items });
+    }
+  );
+
+  // 8.6 S8：保存单个助手偏好；expectedRevision 不一致返回 409
+  app.put(
+    '/api/v1/code/agents/:agentId/model-preferences',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { agentId } = request.params as { agentId: string };
+      if (!CODE_AGENT_IDS.includes(agentId as CodeAgentId)) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Unknown code agent ${agentId}`,
+          userMessage: '未知的外部代码助手标识',
+        });
+      }
+      const body = CodeModelPreferencesUpdateReqSchema.parse(request.body);
+      const ownerId = request.authUser!.id;
+      const current = await loadModelPreferences(
+        dbContext,
+        ownerId,
+        agentId as CodeAgentId
+      );
+      if (
+        body.expectedRevision !== undefined &&
+        body.expectedRevision !== current.revision
+      ) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.CONFLICT,
+          message: `Model preferences revision conflict: expected ${body.expectedRevision}, current ${current.revision}`,
+          userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
+        });
+      }
+      const updated = await dbContext.query<ModelPreferenceRow>(
+        `INSERT INTO code_model_preferences
+           (user_id, agent_id, hidden_models, favorite_models, model_order, revision)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, 1)
+         ON CONFLICT (user_id, agent_id) DO UPDATE SET
+           hidden_models = EXCLUDED.hidden_models,
+           favorite_models = EXCLUDED.favorite_models,
+           model_order = EXCLUDED.model_order,
+           revision = code_model_preferences.revision + 1,
+           updated_at = NOW()
+         RETURNING agent_id, hidden_models, favorite_models, model_order, revision, updated_at`,
+        [
+          ownerId,
+          agentId,
+          JSON.stringify(body.hiddenModels),
+          JSON.stringify(body.favoriteModels),
+          JSON.stringify(body.modelOrder),
+        ]
+      );
+      return createSuccess(
+        toModelPreferences(agentId as CodeAgentId, updated[0])
+      );
+    }
+  );
+
+  // 8.7 S8：手动检查 Claude 清单更新（仅主人；失败保留内置快照）
+  app.post(
+    '/api/v1/code/agents/claude/manifest/refresh',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      const result = await workerHub.refreshClaudeManifest();
+      return createSuccess(result);
+    }
+  );
+
   // 9. S1：查询单个 Agent 的原生能力目录（读 Worker 缓存；refresh=true 时向在线 Worker 主动探测）
   app.get(
     '/api/v1/code/agents/:agentId/capabilities',
@@ -1457,37 +1852,85 @@ export function registerCodeRoutes(
           userMessage: '未知的外部代码助手标识',
         });
       }
-      const query = request.query as { refresh?: string };
+      const query = request.query as { refresh?: string; cwd?: string };
       const wantRefresh = query.refresh === 'true';
+      const cwd =
+        typeof query.cwd === 'string' && query.cwd.trim()
+          ? query.cwd.trim().slice(0, 1024)
+          : undefined;
+      const preferences = await loadModelPreferences(
+        dbContext,
+        request.authUser!.id,
+        agentId as CodeAgentId
+      );
+      const cached = workerHub.findCapabilities(agentId as CodeAgentId);
+      let refreshFailed = false;
+      // 没有缓存时也必须探测一次；有缓存时只有显式 refresh 才主动刷新
+      const shouldProbe = workerHub.isOnline() && (wantRefresh || !cached);
 
-      if (wantRefresh && workerHub.isOnline()) {
+      if (shouldProbe) {
         try {
-          const fresh = await workerHub.callWorkerRpc<CodeAgentCapabilitiesDto>(
-            'code.capabilities',
-            { agentId }
+          const fresh = await workerHub.probeCapabilities(
+            agentId as CodeAgentId,
+            cwd
           );
-          if (fresh && fresh.agentId === agentId) {
-            return createSuccess(fresh);
+          // 只有真实模型列表才算成功；失败 DTO（models=[] / source=default）不得覆盖上次成功缓存
+          if (fresh && fresh.agentId === agentId && fresh.models.length > 0) {
+            const dto: CodeAgentCapabilitiesDto = {
+              ...fresh,
+              catalog: {
+                source: fresh.catalog?.source ?? 'default',
+                fetchedAt: fresh.catalog?.fetchedAt ?? fresh.fetchedAt,
+                stale: false,
+                ...(fresh.catalog?.note ? { note: fresh.catalog.note } : {}),
+                ...(fresh.catalog?.manifestVersion
+                  ? { manifestVersion: fresh.catalog.manifestVersion }
+                  : {}),
+              },
+            };
+            // 缓存成功探测结果，下一次建会话/切模型可直接按新目录校验
+            workerHub.cacheCapabilities(agentId as CodeAgentId, dto);
+            return createSuccess(applyModelPreferences(dto, preferences));
           }
+          refreshFailed = true;
         } catch {
-          // 探测失败时回退到缓存/默认值并附原因
+          refreshFailed = true;
         }
       }
 
-      const cached = workerHub.findCapabilities(agentId as CodeAgentId);
       if (cached) {
-        return createSuccess(cached);
+        const fetchedAt = cached.catalog?.fetchedAt ?? cached.fetchedAt;
+        const ageMs = Math.max(0, Date.now() - new Date(fetchedAt).getTime());
+        const cachedDto: CodeAgentCapabilitiesDto = {
+          ...cached,
+          catalog: {
+            source: cached.catalog?.source ?? 'default',
+            fetchedAt,
+            stale: refreshFailed || ageMs > 60_000,
+            ...(cached.catalog?.note ? { note: cached.catalog.note } : {}),
+            ...(cached.catalog?.manifestVersion
+              ? { manifestVersion: cached.catalog.manifestVersion }
+              : {}),
+            ...(refreshFailed && !cached.catalog?.note
+              ? { note: '刷新失败，显示上次成功目录' }
+              : {}),
+          },
+        };
+        return createSuccess(applyModelPreferences(cachedDto, preferences));
       }
 
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes ORDER BY updated_at DESC LIMIT 1`
       );
-      const agents = buildDefaultAgentsStatus(nodeRows[0]?.agents_status);
+      const agents = resolveAgentsStatus(nodeRows[0]?.agents_status);
       const status = agents[agentId as CodeAgentId];
-      const reason = workerHub.isOnline()
-        ? '该助手暂未上报原生能力目录，当前显示默认或上次探测结果'
-        : '主力电脑离线，显示上次已知或默认能力';
+      const reason = refreshFailed
+        ? '刷新失败，且暂无上次成功目录；请检查助手登录或稍后重试'
+        : workerHub.isOnline()
+          ? '该助手暂未上报原生能力目录，当前显示默认或上次探测结果'
+          : '主力电脑离线，显示上次已知或默认能力';
+      const fetchedAt = new Date().toISOString();
       const dto: CodeAgentCapabilitiesDto = {
         agentId: agentId as CodeAgentId,
         runtimeKind: 'acp',
@@ -1501,10 +1944,16 @@ export function registerCodeRoutes(
         supportsFork: false,
         supportsResume: false,
         reason,
-        fetchedAt: new Date().toISOString(),
+        fetchedAt,
         source: 'default',
+        catalog: {
+          source: 'default',
+          fetchedAt,
+          stale: true,
+          note: reason,
+        },
       };
-      return createSuccess(dto);
+      return createSuccess(applyModelPreferences(dto, preferences));
     }
   );
 
@@ -1677,7 +2126,7 @@ export function registerCodeRoutes(
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                 s.created_at, s.updated_at
@@ -1725,6 +2174,7 @@ export function registerCodeRoutes(
           permissionMode: session.permission_mode,
           model: session.model_id,
           reasoningEffort: session.reasoning_effort,
+          modelOptions: recordToModelOptions(session.model_options),
         }
       );
       if (!forked?.externalRef) {
@@ -1738,9 +2188,9 @@ export function registerCodeRoutes(
       const inserted = await dbContext.query<{ id: string }>(
         `INSERT INTO code_sessions
            (project_id, agent_id, title, active_workflow_skill, permission_mode,
-            model_id, reasoning_effort, status, runtime_kind, runtime_impl,
+            model_id, reasoning_effort, model_options, status, runtime_kind, runtime_impl,
             external_session_ref, requested_permission_mode, effective_permission_mode)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'idle', $8, $9, $10, $5, $5)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'idle', $9, $10, $11, $5, $5)
          RETURNING id`,
         [
           session.project_id,
@@ -1750,6 +2200,7 @@ export function registerCodeRoutes(
           session.permission_mode,
           session.model_id,
           session.reasoning_effort,
+          JSON.stringify(session.model_options ?? {}),
           session.runtime_kind,
           session.runtime_impl,
           forked.externalRef.slice(0, 128),
@@ -1758,7 +2209,7 @@ export function registerCodeRoutes(
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
-                s.permission_mode, s.model_id, s.reasoning_effort, s.agent_switched_at,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
                 s.created_at, s.updated_at

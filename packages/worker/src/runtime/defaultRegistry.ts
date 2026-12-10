@@ -4,7 +4,6 @@
  * 旧 adapters/* 仍由 WorkerClient 保留为 ACP/CLI 回退。dsh SDK 默认关闭。
  */
 import os from 'node:os';
-import path from 'node:path';
 import type { AgentRuntime } from './types.js';
 import type { PathGuard } from '../pathGuard.js';
 import { CodexAppServerRuntime } from './codexAppServerRuntime.js';
@@ -14,7 +13,6 @@ import { AcpRuntime } from './acpRuntime.js';
 import { createClaudeAcpRuntime } from './claudeAcpRuntime.js';
 import { createWorkbuddyRuntime } from './workbuddyRuntime.js';
 import { DshSdkRuntime } from './dshSdkRuntime.js';
-import { resolveNbotHome } from './attachments.js';
 
 export interface DefaultWorkerRuntimesOptions {
   pathGuard: PathGuard;
@@ -32,8 +30,6 @@ export interface DefaultWorkerRuntimesOptions {
 export function createDefaultWorkerRuntimes(
   options: DefaultWorkerRuntimesOptions
 ): AgentRuntime[] {
-  const nbotHome = resolveNbotHome();
-  const dshHome = path.join(nbotHome, 'dsh');
   return [
     new CodexAppServerRuntime(
       options.codexCommand ? { command: options.codexCommand } : undefined
@@ -62,7 +58,6 @@ export function createDefaultWorkerRuntimes(
       providerLabel: 'DeepSeek Harness (ACP)',
       command: options.dshCommand ?? 'dsh',
       args: ['--profile', 'acp'],
-      env: { DSH_HOME: dshHome },
       runtimeKind: 'acp',
       unavailableReasonCode:
         'DSH_ACP_UNAVAILABLE: 本机未安装 dsh 或未完成登录，无法启用 DeepSeek Harness ACP',

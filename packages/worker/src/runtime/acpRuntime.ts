@@ -22,6 +22,8 @@ import type {
   CodeAgentCapabilitiesDto,
   CodeAgentId,
   CodeAgentModelDto,
+  CodeModelOptionDescriptorDto,
+  CodeModelOptionSelection,
   RuntimeKind,
 } from '@nbot/shared';
 import type {
@@ -104,6 +106,17 @@ async function resolveExecutable(command: string): Promise<string | null> {
   }
 }
 
+/** Windows cmd.exe 参数：含空格/引号的路径必须整体引号，否则 Program Files 会被截断 */
+function quoteCmdArg(value: string): string {
+  return /[\s"]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+function buildCmdCommandLine(command: string, args: string[]): string {
+  const tail = args.map(quoteCmdArg).join(' ');
+  // cmd.exe /c 需要外层再包一层引号；配合 windowsVerbatimArguments 使用
+  return `""${command}"${tail ? ` ${tail}` : ''}"`;
+}
+
 /** 运行 `<command> --version` 等探测命令；.cmd/.bat 通过 cmd.exe 转发 */
 async function runVersionCommand(
   command: string,
@@ -113,10 +126,15 @@ async function runVersionCommand(
     process.platform === 'win32' && /\.(cmd|bat)$/i.test(command);
   try {
     const { stdout, stderr } = isWinCmd
-      ? await execFileAsync('cmd.exe', ['/d', '/s', '/c', command, ...args], {
-          timeout: 5000,
-          windowsHide: true,
-        })
+      ? await execFileAsync(
+          'cmd.exe',
+          ['/d', '/s', '/c', buildCmdCommandLine(command, args)],
+          {
+            timeout: 5000,
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+          }
+        )
       : await execFileAsync(command, args, {
           timeout: 5000,
           windowsHide: true,
@@ -205,7 +223,11 @@ class AcpConnection {
       windowsHide: true,
     };
     this.child = isWinCmd
-      ? spawn('cmd.exe', ['/d', '/s', '/c', spec.command, ...spec.args], options)
+      ? spawn(
+          'cmd.exe',
+          ['/d', '/s', '/c', buildCmdCommandLine(spec.command, spec.args)],
+          { ...options, windowsVerbatimArguments: true }
+        )
       : spawn(spec.command, spec.args, {
           ...options,
           // POSIX 下建立独立进程组，便于关闭时整组回收
@@ -518,7 +540,7 @@ class AcpSession implements AgentSession {
   private readonly runtime: AcpRuntime;
   private readonly connection: AcpConnection;
   private readonly cwd: string;
-  private readonly options: SessionOptions;
+  private options: SessionOptions;
   private readonly initResult: Record<string, unknown>;
   private sessionResult: Record<string, unknown>;
   private readonly resumeMethod: 'new' | 'resume' | 'load';
@@ -546,6 +568,161 @@ class AcpSession implements AgentSession {
     this.resumeMethod = spec.resumeMethod ?? 'new';
     this.toolProxy = spec.toolProxy;
     this.commands = spec.initialCommands ?? [];
+    this.refreshCapabilities();
+  }
+
+  /** 会话内改模型/档位：ACP 走 session/set_config_option；不支持时交给管理器续接/重建 */
+  public async setOptions(input: {
+    model?: string | null;
+    reasoningEffort?: string | null;
+    modelOptions?: CodeModelOptionSelection[];
+  }): Promise<void> {
+    await this.applyOptionsInternal(input, true);
+  }
+
+  /**
+   * 打开/续接会话后应用初始模型与档位。
+   * 初始选择来自用户草稿，必须真实透传；个别档位当前会话未声明时跳过，
+   * 不让整个会话打开失败（能力目录仍按 provider 返回展示）。
+   */
+  public async applyInitialOptions(): Promise<void> {
+    const options = this.options;
+    if (
+      options.model === undefined &&
+      options.reasoningEffort === undefined &&
+      (options.modelOptions?.length ?? 0) === 0
+    ) {
+      return;
+    }
+    await this.applyOptionsInternal(
+      {
+        model: options.model ?? null,
+        reasoningEffort: options.reasoningEffort ?? null,
+        modelOptions: options.modelOptions ?? [],
+      },
+      false
+    );
+  }
+
+  private buildOptionRequests(input: {
+    model?: string | null;
+    reasoningEffort?: string | null;
+    modelOptions?: CodeModelOptionSelection[];
+  }): {
+    model?: string;
+    requests: Array<{ configId: string; value: string | boolean }>;
+  } {
+    const modelOptions = input.modelOptions ?? [];
+    const model =
+      input.model !== undefined && input.model !== null
+        ? this.runtime.encodeModelValue(input.model, modelOptions)
+        : undefined;
+    const byId = new Map<string, string | boolean>();
+    if (input.reasoningEffort !== undefined && input.reasoningEffort !== null) {
+      byId.set('effort', input.reasoningEffort);
+    }
+    for (const option of modelOptions) {
+      if (option.id === 'maxMode' || option.id === 'model') continue;
+      if (this.runtime.isModelEncodedOption(option.id)) continue;
+      byId.set(normalizeAcpConfigId(option.id), option.value);
+    }
+    return {
+      model,
+      requests: [...byId.entries()].map(([configId, value]) => ({
+        configId,
+        value,
+      })),
+    };
+  }
+
+  private async applyOptionsInternal(
+    input: {
+      model?: string | null;
+      reasoningEffort?: string | null;
+      modelOptions?: CodeModelOptionSelection[];
+    },
+    strict: boolean
+  ): Promise<void> {
+    const { model, requests } = this.buildOptionRequests(input);
+    const snapshots = readAcpConfigOptions(this.sessionResult);
+    const all: Array<{ configId: string; value: string | boolean }> = [
+      ...(model ? [{ configId: 'model', value: model }] : []),
+      ...requests,
+    ];
+    if (all.length === 0) return;
+
+    // 先做声明与取值校验，避免“改了一半才发现不支持”
+    for (const request of all) {
+      const snapshot = snapshots.get(request.configId);
+      if (!snapshot) {
+        if (!strict) continue;
+        throw new RuntimeError(
+          'OPTIONS_UNSUPPORTED',
+          `该 ACP 助手当前会话未声明 ${request.configId} 档位，无法原地切换`
+        );
+      }
+      if (request.configId === 'model' || snapshot.values.size === 0) {
+        // 模型允许 provider 的编码值（如 opus[1m]）；布尔档位无枚举
+        continue;
+      }
+      const coerced = coerceAcpOptionValue(
+        request.configId,
+        request.value,
+        snapshot
+      );
+      if (typeof coerced === 'boolean') continue;
+      if (!snapshot.values.has(coerced) && strict) {
+        throw new RuntimeError(
+          'OPTIONS_UNSUPPORTED',
+          `该 ACP 助手不接受 ${request.configId}=${coerced}；可选值：${[
+            ...snapshot.values,
+          ].join(' / ')}`
+        );
+      }
+    }
+
+    for (const request of all) {
+      const snapshot = snapshots.get(request.configId);
+      if (!snapshot) continue;
+      const value = coerceAcpOptionValue(
+        request.configId,
+        request.value,
+        snapshot
+      );
+      try {
+        const result = await this.connection.request(
+          'session/set_config_option',
+          {
+            sessionId: this.sessionId,
+            configId: request.configId,
+            value,
+          },
+          8000
+        );
+        if (Array.isArray(result.configOptions)) {
+          this.sessionResult = {
+            ...this.sessionResult,
+            configOptions: result.configOptions,
+          };
+        }
+      } catch (error) {
+        if (!strict) continue;
+        throw new RuntimeError(
+          'OPTIONS_UNSUPPORTED',
+          `该 ACP 助手不支持原地切换 ${request.configId}：${errorText(error)}`
+        );
+      }
+    }
+    this.options = {
+      ...this.options,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.reasoningEffort !== undefined
+        ? { reasoningEffort: input.reasoningEffort }
+        : {}),
+      ...(input.modelOptions !== undefined
+        ? { modelOptions: input.modelOptions }
+        : {}),
+    };
     this.refreshCapabilities();
   }
 
@@ -1107,6 +1284,80 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** 读取非空字符串；与 Codex/Cursor 运行时保持同一宽松口径 */
+function asString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+/** 规范化 ACP 配置 id：T3/清单语义与 ACP 原生 id 的桥接 */
+function normalizeAcpConfigId(id: string): string {
+  if (id === 'fastMode') return 'fast';
+  if (id === 'reasoningEffort') return 'effort';
+  return id;
+}
+
+/** 读取当前会话声明的 configOptions，供 setOptions 做真实性与取值校验 */
+interface AcpConfigOptionSnapshot {
+  id: string;
+  type?: string;
+  values: Set<string>;
+}
+
+function readAcpConfigOptions(
+  sessionResult: Record<string, unknown>
+): Map<string, AcpConfigOptionSnapshot> {
+  const map = new Map<string, AcpConfigOptionSnapshot>();
+  const list = Array.isArray(sessionResult.configOptions)
+    ? sessionResult.configOptions
+    : [];
+  for (const entry of list) {
+    const record = asRecord(entry);
+    if (!record) continue;
+    const id = asString(record.id);
+    if (!id) continue;
+    const values = new Set<string>();
+    if (Array.isArray(record.options)) {
+      for (const value of record.options) {
+        const valueRecord = asRecord(value);
+        const valueId = valueRecord
+          ? asString(valueRecord.value) ?? asString(valueRecord.id)
+          : asString(value);
+        if (valueId) values.add(valueId);
+      }
+    }
+    map.set(id, {
+      id,
+      type: asString(record.type) ?? undefined,
+      values,
+    });
+  }
+  return map;
+}
+
+/** 把清单/布尔语义映射成 ACP 实际接受的取值 */
+function coerceAcpOptionValue(
+  optionId: string,
+  raw: string | boolean,
+  snapshot: AcpConfigOptionSnapshot | undefined
+): string | boolean {
+  if (optionId === 'fast') {
+    const enabled =
+      raw === true ||
+      raw === 'true' ||
+      raw === 'on' ||
+      raw === 'fast' ||
+      raw === '快速';
+    if (snapshot?.type === 'boolean' || (!snapshot && typeof raw === 'boolean')) {
+      return enabled;
+    }
+    return enabled ? 'on' : 'off';
+  }
+  if (typeof raw === 'boolean' && snapshot?.type === 'select') {
+    return raw ? 'on' : 'off';
+  }
+  return raw;
+}
+
 /** 从握手与会话结果中提取模型列表（兼容 models / configOptions 两种声明） */
 function extractModels(
   initResult: Record<string, unknown>,
@@ -1122,6 +1373,10 @@ function extractModels(
       id: modelId,
       name:
         typeof name === 'string' && name.trim() ? name.trim() : modelId,
+      // CodeBuddy 的 fast-model 等独立快速版模型按普通模型展示并加 Fast 标签
+      ...(/fast[\s_-]?model|fast/i.test(`${modelId} ${name ?? ''}`)
+        ? { tag: 'Fast' }
+        : {}),
     });
   };
 
@@ -1152,14 +1407,20 @@ function extractModels(
     const categoryTag = String(record.category ?? '').toLowerCase();
     if (idTag !== 'model' && categoryTag !== 'model') continue;
     if (!Array.isArray(record.options)) continue;
-    for (const option of record.options) {
+    const pushOption = (option: unknown): void => {
       const optionRecord = asRecord(option);
-      if (!optionRecord) continue;
+      if (!optionRecord) return;
+      // dsh 等 ACP 会用 { group, options: [...] } 分组；递归展开，保留叶子值
+      if (Array.isArray(optionRecord.options)) {
+        for (const nested of optionRecord.options) pushOption(nested);
+        return;
+      }
       push(
         optionRecord.value ?? optionRecord.id,
         optionRecord.name ?? optionRecord.label ?? optionRecord.value
       );
-    }
+    };
+    for (const option of record.options) pushOption(option);
   }
   return models;
 }
@@ -1236,6 +1497,164 @@ function extractEfforts(sessionResult: Record<string, unknown>): string[] {
   return efforts;
 }
 
+/** ACP configOptions -> 模型级档位描述符；模型/模式/权限由其他字段处理 */
+function buildAcpOptionDescriptors(
+  configOptions: unknown
+): CodeModelOptionDescriptorDto[] {
+  if (!Array.isArray(configOptions)) return [];
+  const options: CodeModelOptionDescriptorDto[] = [];
+  for (const entry of configOptions) {
+    const record = asRecord(entry);
+    if (!record) continue;
+    const id = asString(record.id);
+    const category = asString(record.category)?.toLowerCase() ?? '';
+    const tag = `${id ?? ''} ${category}`.toLowerCase();
+    if (!id) continue;
+    if (
+      tag.includes('model') ||
+      tag.includes('mode') ||
+      tag.includes('permission') ||
+      id === 'agent'
+    ) {
+      continue;
+    }
+    const role: CodeModelOptionDescriptorDto['role'] = /context|window|token/.test(tag)
+      ? 'context'
+      : /fast|speed|service.?tier/.test(tag)
+        ? 'speed'
+        : /reason|effort|thought/.test(tag)
+          ? 'reasoning'
+          : 'other';
+    const kind: CodeModelOptionDescriptorDto['kind'] =
+      record.type === 'boolean' ? 'boolean' : 'select';
+    const rawValues = Array.isArray(record.options) ? record.options : [];
+    const values = rawValues.flatMap((value) => {
+      const valueRecord = asRecord(value);
+      const valueId = valueRecord
+        ? asString(valueRecord.value) ?? asString(valueRecord.id)
+        : asString(value);
+      if (!valueId) return [];
+      return [
+        {
+          value: valueId,
+          label:
+            (valueRecord
+              ? asString(valueRecord.name) ?? asString(valueRecord.label)
+              : null) ?? valueId,
+        },
+      ];
+    });
+    if (kind === 'boolean' && values.length === 0) {
+      values.push(
+        { value: 'true', label: role === 'speed' ? '快速' : '开' },
+        { value: 'false', label: role === 'speed' ? '标准' : '关' }
+      );
+    }
+    if (values.length === 0) continue;
+    if (role === 'speed') {
+      // 统一「标准 / 快速 / 优先」口径：只改展示，值仍保留 provider 原始枚举
+      for (const value of values) {
+        if (/^(off|false|standard|default)$/i.test(value.value)) {
+          value.label = '标准';
+        } else if (/^(on|true|fast|faster)$/i.test(value.value)) {
+          value.label = '快速';
+        } else if (/^(priority|prioritized)$/i.test(value.value)) {
+          value.label = '优先';
+        }
+      }
+    }
+    const rawCurrent =
+      record.currentValue ?? record.current_value ?? record.value;
+    const currentValue =
+      kind === 'boolean'
+        ? rawCurrent === true || rawCurrent === 'true'
+        : asString(rawCurrent) ?? values[0].value;
+    const rawDefault =
+      record.defaultValue ?? record.default_value ?? rawCurrent;
+    const defaultValue =
+      kind === 'boolean'
+        ? rawDefault === true || rawDefault === 'true'
+        : asString(rawDefault) ?? currentValue;
+    options.push({
+      id,
+      label:
+        asString(record.name) ??
+        asString(record.label) ??
+        id,
+      kind,
+      role,
+      values,
+      currentValue,
+      defaultValue,
+      source: 'provider',
+      note: `acp configOption: ${id}`,
+    });
+  }
+  return options;
+}
+
+/** agy 的 ACP 不返回模型时，用 `agy models` 的 id<TAB>名称 兜底；不从 ID 反推档位 */
+async function runAgyCliModels(cwd: string): Promise<CodeAgentModelDto[]> {
+  try {
+    const { stdout } = await execFileAsync('agy', ['models'], {
+      cwd,
+      timeout: 8000,
+      windowsHide: true,
+    });
+    const models: CodeAgentModelDto[] = [];
+    const seen = new Set<string>();
+    for (const line of stdout.split(/\r?\n/)) {
+      const parts = line.split('\t');
+      const id = parts[0]?.trim();
+      if (!id || seen.has(id)) continue;
+      if (/fetching|usage|available|error/i.test(id)) continue;
+      seen.add(id);
+      models.push({
+        id,
+        name: parts[1]?.trim() || id,
+      });
+    }
+    return models;
+  } catch {
+    return [];
+  }
+}
+
+/** 读取 configOptions 里当前选中的模型，用于把选项挂到正确的模型上 */
+function extractCurrentModelId(configOptions: unknown): string | null {
+  if (!Array.isArray(configOptions)) return null;
+  for (const entry of configOptions) {
+    const record = asRecord(entry);
+    if (!record) continue;
+    const tag = `${asString(record.id) ?? ''} ${asString(record.category) ?? ''}`.toLowerCase();
+    if (!tag.includes('model')) continue;
+    return (
+      asString(record.currentValue) ??
+      asString(record.current_value) ??
+      asString(record.value) ??
+      null
+    );
+  }
+  return null;
+}
+
+/** 从 ACP configOptions 解析模型并挂上当前模型的档位；其他模型等切换后刷新 */
+function attachAcpModelOptions(
+  models: CodeAgentModelDto[],
+  configOptions: unknown
+): void {
+  if (models.length === 0) return;
+  const descriptors = buildAcpOptionDescriptors(configOptions);
+  if (descriptors.length === 0) return;
+  const currentModelId = extractCurrentModelId(configOptions);
+  const target =
+    (currentModelId
+      ? models.find((model) => model.id === currentModelId)
+      : undefined) ?? models[0];
+  if (!target) return;
+  target.options = [...(target.options ?? []), ...descriptors];
+}
+
 /** 把 available_commands_update 的 commands 转为类型化动作 */
 function extractCommandActions(
   commands: Array<{ name?: string; description?: string }>
@@ -1270,6 +1689,7 @@ function buildAcpCapabilities(
   input: CapabilityInput
 ): CodeAgentCapabilitiesDto {
   const models = extractModels(input.initResult, input.sessionResult);
+  attachAcpModelOptions(models, input.sessionResult.configOptions);
   let modes = extractModes(input.sessionResult);
   const efforts = extractEfforts(input.sessionResult);
   const actions = extractCommandActions(input.commands);
@@ -1320,6 +1740,11 @@ function buildAcpCapabilities(
       reason: 'automation-only',
     });
   }
+  capabilities.catalog = {
+    source: 'acp-session',
+    fetchedAt: capabilities.fetchedAt,
+    stale: false,
+  };
   return capabilities;
 }
 
@@ -1374,6 +1799,7 @@ export class AcpRuntime implements AgentRuntime {
   private readonly unavailableReasonCode?: string;
   private readonly toolProxy?: AcpToolProxy;
   private lastCapabilities: CodeAgentCapabilitiesDto | null = null;
+  private lastCapabilitiesAt = 0;
 
   constructor(options: AcpRuntimeOptions) {
     this.id = options.id;
@@ -1390,6 +1816,23 @@ export class AcpRuntime implements AgentRuntime {
 
   public rememberCapabilities(capabilities: CodeAgentCapabilitiesDto): void {
     this.lastCapabilities = capabilities;
+    this.lastCapabilitiesAt = Date.now();
+  }
+
+  /**
+   * 子类可把某个档位编码进模型值（如 Claude 的 `[1m]` 后缀）。
+   * 默认原样返回；不得凭空改写模型。
+   */
+  public encodeModelValue(
+    model: string,
+    _modelOptions: CodeModelOptionSelection[]
+  ): string {
+    return model;
+  }
+
+  /** 子类声明哪些档位已编码进模型值，不再单独发 session/set_config_option */
+  public isModelEncodedOption(_id: string): boolean {
+    return false;
   }
 
   private async resolveCommand(): Promise<string | null> {
@@ -1558,6 +2001,8 @@ export class AcpRuntime implements AgentRuntime {
         }
       }
 
+      // 草稿里已选的模型/档位必须在首轮前真实透传；未声明的档位跳过并留给目录展示
+      await session.applyInitialOptions();
       await session.listCapabilities();
       return session;
     } catch (err) {
@@ -1619,8 +2064,15 @@ export class AcpRuntime implements AgentRuntime {
 
   public async listCapabilities(options?: {
     cwd?: string;
+    refresh?: boolean;
   }): Promise<CodeAgentCapabilitiesDto> {
-    if (this.lastCapabilities) return this.lastCapabilities;
+    if (
+      !options?.refresh &&
+      this.lastCapabilities &&
+      Date.now() - this.lastCapabilitiesAt < 60_000
+    ) {
+      return this.lastCapabilities;
+    }
 
     const emptyFallback = (reason: string): CodeAgentCapabilitiesDto =>
       buildDefaultCapabilities({
@@ -1646,34 +2098,77 @@ export class AcpRuntime implements AgentRuntime {
       env: this.env,
       cwd: options?.cwd ?? process.cwd(),
     });
+    let sessionId = '';
     try {
       const initResult = await connection.request(
         'initialize',
         buildInitializeParams(),
         15000
       );
+      let sessionResult: Record<string, unknown> = {};
+      let commands: Array<{ name?: string; description?: string }> = [];
+      try {
+        // 模型与 configOptions 通常只在 session/new 返回；必须临时建会话再关闭
+        const newResult = await connection.request(
+          'session/new',
+          { cwd: options?.cwd ?? process.cwd(), mcpServers: [] },
+          8000
+        );
+        sessionResult = asRecord(newResult) ?? {};
+        sessionId = asString(sessionResult.sessionId) ?? '';
+        commands = extractInitialCommands(sessionResult);
+      } catch (error) {
+        // session/new 失败时保留 initialize 的声明，并把原因附到能力目录
+        sessionResult = {
+          configOptions:
+            asRecord(initResult)?.configOptions ?? undefined,
+          probeError: errorText(error),
+        };
+      }
       const capabilities = buildAcpCapabilities({
         agentId: this.id,
         runtimeKind: this.runtimeKind,
         implementation: this.implementation,
         providerLabel: this.providerLabel,
-        initResult,
-        sessionResult: {},
-        commands: [],
+        initResult: asRecord(initResult) ?? {},
+        sessionResult,
+        commands,
         resumeMethod: 'new',
       });
-      if (capabilities.models.length === 0 && capabilities.modes.length === 0) {
+      if (this.id === 'agy' && capabilities.models.length === 0) {
+        const agyModels = await runAgyCliModels(
+          options?.cwd ?? process.cwd()
+        );
+        if (agyModels.length > 0) {
+          capabilities.models = agyModels;
+          capabilities.reason = undefined;
+          if (capabilities.catalog) {
+            capabilities.catalog.note = 'ACP 未返回模型，回退 agy models';
+          }
+        }
+      }
+      if (
+        capabilities.models.length === 0 &&
+        capabilities.modes.length === 0
+      ) {
         capabilities.reason =
           capabilities.reason ??
-          '握手未声明模型/模式，打开会话后可刷新能力目录';
+          asString(sessionResult.probeError) ??
+          '会话未声明模型/模式，打开会话后可刷新能力目录';
       }
       this.lastCapabilities = capabilities;
+      this.lastCapabilitiesAt = Date.now();
       return capabilities;
     } catch (err) {
       return emptyFallback(
         `ACP 能力探测失败：${err instanceof Error ? err.message : String(err)}`
       );
     } finally {
+      if (sessionId) {
+        await connection
+          .request('session/close', { sessionId }, 3000)
+          .catch(() => undefined);
+      }
       await connection.killTree();
     }
   }

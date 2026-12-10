@@ -287,6 +287,9 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       expect(within(dialog).getByText('只读分析')).toBeInTheDocument();
 
       await user.click(
+        within(dialog).getByRole('button', { name: '选择模型与档位' })
+      );
+      await user.click(
         within(dialog).getByRole('button', { name: /GPT-5.3-Codex/ })
       );
       await user.click(
@@ -311,6 +314,66 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       expect(
         screen.getByRole('button', { name: '权限模式与规则' })
       ).toHaveTextContent('需审批');
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('历史默认模型会话只改权限，不自动固化模型与档位', async () => {
+    const user = userEvent.setup();
+    let session = makeSession();
+    const captured = { patchBody: null as Record<string, unknown> | null };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/settings') && method === 'PATCH') {
+          captured.patchBody = JSON.parse(String(init?.body ?? '{}')) as Record<
+            string,
+            unknown
+          >;
+          session = {
+            ...session,
+            permissionMode: captured.patchBody
+              .permissionMode as CodeSessionDto['permissionMode'],
+            updatedAt: new Date().toISOString(),
+          };
+          return json(session);
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [session] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(within(dialog).getByRole('button', { name: /^需审批/ }));
+      await user.click(
+        within(dialog).getByRole('button', { name: '应用设置' })
+      );
+      await waitFor(() => expect(captured.patchBody).not.toBeNull());
+      expect(captured.patchBody?.modelId).toBeUndefined();
+      expect(captured.patchBody?.modelOptions).toBeUndefined();
     } finally {
       fetchMock.mockRestore();
     }
@@ -351,13 +414,11 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       const dialog = screen.getByRole('dialog', {
         name: 'Agent、模型与权限设置',
       });
+      await user.click(
+        within(dialog).getByRole('button', { name: '选择模型与档位' })
+      );
       expect(
         within(dialog).getByText(/未探测到模型列表.*将使用默认模型/)
-      ).toBeInTheDocument();
-      expect(
-        within(dialog).getByText(
-          '该助手暂未提供强度选项，将使用默认值。'
-        )
       ).toBeInTheDocument();
       expect(
         within(dialog).queryByRole('button', { name: /gpt-5/i })

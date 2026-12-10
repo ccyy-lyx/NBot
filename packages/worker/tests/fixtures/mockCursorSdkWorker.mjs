@@ -312,7 +312,45 @@ const handlers = {
   'models.list': async () => ({
     models: [
       { id: 'mock-model-a', name: 'Mock Model A' },
-      { id: 'mock-model-b', name: 'Mock Model B', tag: 'beta' },
+      {
+        id: 'mock-model-b',
+        name: 'Mock Model B',
+        tag: 'beta',
+        parameters: [
+          {
+            id: 'context',
+            displayName: 'Context',
+            values: [
+              { value: '272k', displayName: '272K' },
+              { value: '1m', displayName: '1M' },
+            ],
+          },
+          {
+            id: 'fast',
+            displayName: 'Fast',
+            values: [
+              { value: 'standard', displayName: '标准' },
+              { value: 'fast', displayName: '快速' },
+            ],
+          },
+        ],
+        variants: [
+          {
+            params: [
+              { id: 'context', value: '1m' },
+              { id: 'fast', value: 'fast' },
+            ],
+            displayName: '1M Fast',
+            isDefault: true,
+          },
+          {
+            params: [{ id: 'context', value: '272k' }],
+            displayName: '272K',
+            isMaxMode: false,
+          },
+        ],
+        aliases: ['mock-b'],
+      },
     ],
     defaultModel: 'mock-model-a',
   }),

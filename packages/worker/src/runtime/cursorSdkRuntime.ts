@@ -5,9 +5,11 @@
  * 安全：stdout 只走协议；stderr 只保留限长诊断；不打印凭据、附件与请求正文。
  */
 import {
+  execFile,
   spawn,
   type ChildProcessWithoutNullStreams,
 } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
@@ -15,6 +17,8 @@ import {
   type CodeAgentCapabilitiesDto,
   type CodeAgentModelDto,
   type CodeApprovalActionType,
+  type CodeModelOptionDescriptorDto,
+  type CodeModelOptionSelection,
 } from '@nbot/shared';
 import { createEventId, normalizeAgentEvent } from './eventNormalizer.js';
 import {
@@ -40,6 +44,170 @@ const DEFAULT_WORKER_SCRIPT = fileURLToPath(
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const DETECT_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 5_000;
+const CAPABILITY_TTL_MS = 60_000;
+const execFileAsync = promisify(execFile);
+
+/** Cursor 参数 id -> 归一化角色；UI 与运行时按 role 识别 */
+function cursorParameterRole(id: string): CodeModelOptionDescriptorDto['role'] {
+  const lower = id.toLowerCase();
+  if (/context|window|token/.test(lower)) return 'context';
+  if (/fast|speed|service.?tier/.test(lower)) return 'speed';
+  if (/reason|effort|thought/.test(lower)) return 'reasoning';
+  return 'other';
+}
+
+/** Cursor parameter 的原始 id 保留在选择值里，回传 SDK 时可直接作为 params */
+function readCursorParameters(raw: JsonObject): CodeModelOptionDescriptorDto[] {
+  const parameters = Array.isArray(raw.parameters) ? raw.parameters : [];
+  const variants = Array.isArray(raw.variants) ? raw.variants : [];
+  const defaultVariant = variants.find(
+    (variant) => isJsonObject(variant) && variant.isDefault === true
+  );
+  const defaultParams: Record<string, string> = {};
+  if (isJsonObject(defaultVariant) && Array.isArray(defaultVariant.params)) {
+    for (const param of defaultVariant.params) {
+      if (!isJsonObject(param)) continue;
+      const id = readString(param.id);
+      const value = readString(param.value);
+      if (id && value) defaultParams[id] = value;
+    }
+  }
+
+  const options: CodeModelOptionDescriptorDto[] = [];
+  for (const parameter of parameters) {
+    if (!isJsonObject(parameter)) continue;
+    const id = readString(parameter.id);
+    if (!id) continue;
+    const rawValues = Array.isArray(parameter.values) ? parameter.values : [];
+    const role = cursorParameterRole(id);
+    const values = rawValues.flatMap((value) => {
+      const valueId = isJsonObject(value)
+        ? readString(value.value) ?? readString(value.id)
+        : readString(value);
+      if (!valueId) return [];
+      const rawLabel = isJsonObject(value)
+        ? readString(value.displayName) ?? readString(value.label) ?? valueId
+        : valueId;
+      const label =
+        role === 'speed' && /^(false|true)$/i.test(valueId)
+          ? valueId.toLowerCase() === 'true'
+            ? '快速'
+            : '标准'
+          : rawLabel;
+      return [{ value: valueId, label }];
+    });
+    if (values.length === 0) continue;
+    const defaultValue =
+      defaultParams[id] ?? values[0]?.value ?? null;
+    options.push({
+      id,
+      label:
+        readString(parameter.displayName) ??
+        readString(parameter.name) ??
+        id,
+      kind: 'select',
+      role,
+      values,
+      currentValue: defaultValue,
+      defaultValue,
+      source: 'provider',
+      note: `cursor parameter: ${id}`,
+    });
+  }
+
+  // Max Mode 是 SDK 的布尔选择；仅当 variants 明确声明时展示
+  const hasMaxMode = variants.some(
+    (variant) => isJsonObject(variant) && typeof variant.isMaxMode === 'boolean'
+  );
+  if (hasMaxMode && !options.some((option) => option.id === 'maxMode')) {
+    const defaultMaxMode =
+      isJsonObject(defaultVariant) && defaultVariant.isMaxMode === true;
+    options.push({
+      id: 'maxMode',
+      label: 'Max Mode',
+      kind: 'boolean',
+      role: 'other',
+      currentValue: defaultMaxMode,
+      defaultValue: defaultMaxMode,
+      source: 'provider',
+      note: 'cursor variants.isMaxMode',
+    });
+  }
+  return options;
+}
+
+/** CLI 回退：解析 `cursor-agent models` 的 id/名称；认证失败显式返回未登录 */
+function parseCursorCliModels(stdout: string): CodeAgentModelDto[] {
+  const models: CodeAgentModelDto[] = [];
+  const seen = new Set<string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/authentication required|not logged in|unauthorized/i.test(trimmed)) {
+      continue;
+    }
+    if (/^(usage|options|available|models|error)\b/i.test(trimmed)) continue;
+    const match = trimmed.match(/^([^\s]+)\s+-\s+(.+)$/);
+    const parts = trimmed.split(/\t+|\s{2,}/).map((part) => part.trim());
+    const id = match?.[1] ?? parts[0];
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      name: (match?.[2] ?? parts.slice(1).join(' ')).trim() || id,
+    });
+  }
+  return models;
+}
+
+function isCursorAuthError(error: unknown): boolean {
+  const text = errorMessage(error);
+  return /authentication required|not logged in|unauthorized|cursor_api_key|auth/i.test(
+    text
+  );
+}
+
+async function runCursorCliModels(
+  cwd: string,
+  commands: Array<{ command: string; args: string[] }> = [
+    { command: 'cursor-agent', args: ['models'] },
+    { command: 'agent', args: ['models'] },
+  ]
+): Promise<{
+  models: CodeAgentModelDto[];
+  reason?: string;
+}> {
+  let lastReason = 'Cursor CLI 不可用';
+  for (const candidate of commands) {
+    try {
+      const useShell =
+        process.platform === 'win32' &&
+        !/\.exe$/i.test(candidate.command) &&
+        !/[\\/]/.test(candidate.command);
+      const result = await execFileAsync(candidate.command, candidate.args, {
+        cwd,
+        timeout: 8000,
+        windowsHide: true,
+        // 仅裸命令（cursor-agent 的 .cmd 垫片）需要 shell；node.exe 测试注入路径不能包 shell
+        shell: useShell,
+      });
+      const models = parseCursorCliModels(
+        `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+      );
+      if (models.length > 0) return { models };
+      lastReason = 'Cursor CLI 未返回模型，请确认已登录';
+    } catch (error) {
+      if (isCursorAuthError(error)) {
+        return {
+          models: [],
+          reason: 'Cursor 未登录，无法获取模型；请先运行 cursor-agent login',
+        };
+      }
+      lastReason = `Cursor CLI 不可用：${errorMessage(error).slice(0, 200)}`;
+    }
+  }
+  return { models: [], reason: lastReason };
+}
 
 type JsonObject = Record<string, unknown>;
 
@@ -55,6 +223,8 @@ export interface CursorSdkRuntimeOptions {
   env?: Record<string, string | undefined>;
   /** node 可执行文件别名 */
   nodePath?: string;
+  /** CLI 回退命令（测试可注入；默认 cursor-agent / agent） */
+  cliCommands?: Array<{ command: string; args: string[] }>;
 }
 
 interface JsonRpcError {
@@ -391,8 +561,47 @@ class CursorSdkSession implements AgentSession {
   constructor(
     private readonly runtime: CursorSdkRuntime,
     public readonly externalRef: string,
-    private readonly options: SessionOptions
+    private options: SessionOptions
   ) {}
+
+  /** Cursor SDK 的 send 支持按轮选择 ModelSelection；这里只更新本地选项 */
+  public async setOptions(input: {
+    model?: string | null;
+    reasoningEffort?: string | null;
+    modelOptions?: CodeModelOptionSelection[];
+  }): Promise<void> {
+    this.options = {
+      ...this.options,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.reasoningEffort !== undefined
+        ? { reasoningEffort: input.reasoningEffort }
+        : {}),
+      ...(input.modelOptions !== undefined
+        ? { modelOptions: input.modelOptions }
+        : {}),
+    };
+  }
+
+  /** 把 NBot 归一化选择还原成 Cursor SDK 的 ModelSelection */
+  private buildModelSelection(): Record<string, unknown> | null {
+    const model = this.options.model;
+    if (!model) return null;
+    const maxMode = (this.options.modelOptions ?? []).find(
+      (option) => option.id === 'maxMode'
+    )?.value;
+    const params = (this.options.modelOptions ?? [])
+      .filter(
+        (option) =>
+          option.id !== 'maxMode' &&
+          (typeof option.value === 'string' || typeof option.value === 'boolean')
+      )
+      .map((option) => ({ id: option.id, value: String(option.value) }));
+    return {
+      id: model,
+      ...(params.length > 0 ? { params } : {}),
+      ...(typeof maxMode === 'boolean' ? { maxMode } : {}),
+    };
+  }
 
   public async *send(input: TurnInput): AsyncIterable<AgentEvent> {
     if (this.closed) {
@@ -427,6 +636,7 @@ class CursorSdkSession implements AgentSession {
           attachments: input.attachments ?? [],
           workflowSkill: input.workflowSkill,
           systemContext: input.systemContext ?? null,
+          modelSelection: this.buildModelSelection(),
         },
         undefined
       )
@@ -668,6 +878,11 @@ export class CursorSdkRuntime implements AgentRuntime {
   public readonly implementation = 'cursor-sdk-worker';
 
   private readonly options: CursorSdkRuntimeOptions;
+  /** 模型目录 TTL 缓存：60 秒内复用，refresh=true 强制重探 */
+  private capabilityCache: {
+    at: number;
+    value: CodeAgentCapabilitiesDto;
+  } | null = null;
   private readonly workerScript: string;
   private child: ChildProcessWithoutNullStreams | null = null;
   private lastStatus: RuntimeStatus | null = null;
@@ -794,7 +1009,16 @@ export class CursorSdkRuntime implements AgentRuntime {
 
   public async listCapabilities(options: {
     cwd?: string;
+    refresh?: boolean;
   } = {}): Promise<CodeAgentCapabilitiesDto> {
+    if (
+      !options.refresh &&
+      this.capabilityCache &&
+      Date.now() - this.capabilityCache.at < CAPABILITY_TTL_MS
+    ) {
+      return this.capabilityCache.value;
+    }
+    const cwd = options.cwd ?? process.cwd();
     const base = {
       agentId: 'cursor' as const,
       runtimeKind: 'cursor-sdk' as const,
@@ -804,17 +1028,39 @@ export class CursorSdkRuntime implements AgentRuntime {
     try {
       const status = await this.initializeChild();
       if (!status.ready) {
+        const cli = await runCursorCliModels(cwd, this.options.cliCommands);
+        if (cli.models.length > 0) {
+          const capabilities = buildDefaultCapabilities({
+            ...base,
+            models: cli.models,
+            modes: ['full', 'approval', 'readonly'],
+            supportsQuestions: true,
+            supportsResume: true,
+            reason: `Cursor SDK 不可用（${status.reason ?? '未安装/未登录'}）；仅显示 CLI 模型，无法读取 Context / Fast`,
+          });
+          capabilities.catalog = {
+            source: 'cursor-cli',
+            fetchedAt: capabilities.fetchedAt,
+            stale: false,
+            note: 'SDK 未就绪，仅显示 cursor-agent CLI 模型列表',
+          };
+          this.capabilityCache = { at: Date.now(), value: capabilities };
+          return capabilities;
+        }
         return buildDefaultCapabilities({
           ...base,
-          reason: status.reason ?? 'CURSOR_SDK_UNAVAILABLE',
+          reason: cli.reason
+            ? `CURSOR_SDK_UNAVAILABLE: ${cli.reason}`
+            : (status.reason ?? 'CURSOR_SDK_UNAVAILABLE'),
           supportsQuestions: true,
           supportsResume: true,
         });
       }
       const result = await this.request(
         'models.list',
-        { cwd: options.cwd ?? null },
-        DEFAULT_RPC_TIMEOUT_MS
+        { cwd },
+        // Cursor 首次拉取可能较慢（认证/团队目录），给 30s，避免误回退 CLI
+        30_000
       );
       const record = isJsonObject(result) ? result : {};
       const models: CodeAgentModelDto[] = Array.isArray(record.models)
@@ -823,31 +1069,89 @@ export class CursorSdkRuntime implements AgentRuntime {
             const id = readString(raw.id);
             if (!id) return [];
             const tag = readString(raw.tag);
+            const options = readCursorParameters(raw);
             return [
               {
                 id,
                 name: readString(raw.name) ?? id,
                 ...(tag ? { tag } : {}),
+                ...(options.length > 0 ? { options } : {}),
               },
             ];
           })
         : [];
-      return buildDefaultCapabilities({
+      if (models.length === 0) {
+        const cli = await runCursorCliModels(cwd, this.options.cliCommands);
+        if (cli.models.length > 0) {
+          const capabilities = buildDefaultCapabilities({
+            ...base,
+            models: cli.models,
+            modes: ['full', 'approval', 'readonly'],
+            supportsQuestions: true,
+            supportsResume: true,
+            reason: `Cursor SDK 未返回模型（${readString(record.reason) ?? '未知原因'}）；仅显示 CLI 模型，无法读取 Context / Fast`,
+          });
+          capabilities.catalog = {
+            source: 'cursor-cli',
+            fetchedAt: capabilities.fetchedAt,
+            stale: false,
+            note: 'SDK 模型列表为空，回退 cursor-agent CLI',
+          };
+          this.capabilityCache = { at: Date.now(), value: capabilities };
+          return capabilities;
+        }
+        return buildDefaultCapabilities({
+          ...base,
+          reason: cli.reason
+            ? `CURSOR_SDK_UNAVAILABLE: ${cli.reason}`
+            : (readString(record.reason) ?? 'Cursor 未返回模型'),
+          supportsQuestions: true,
+          supportsResume: true,
+        });
+      }
+      const capabilities = buildDefaultCapabilities({
         ...base,
         models,
         // 已实测前先按 NBot 权限模式暴露；provider 实际兑现范围随 S6 真机结论收敛
         modes: ['full', 'approval', 'readonly'],
         supportsQuestions: true,
         supportsResume: true,
-        reason:
-          models.length === 0 && readString(record.reason)
-            ? readString(record.reason)
-            : undefined,
       });
+      capabilities.catalog = {
+        source: 'cursor-sdk',
+        fetchedAt: capabilities.fetchedAt,
+        stale: false,
+      };
+      this.capabilityCache = { at: Date.now(), value: capabilities };
+      return capabilities;
     } catch (error) {
+      const cli = await runCursorCliModels(cwd, this.options.cliCommands).catch(() => ({
+        models: [] as CodeAgentModelDto[],
+        reason: 'Cursor CLI 探测失败',
+      }));
+      if (cli.models.length > 0) {
+        const capabilities = buildDefaultCapabilities({
+          ...base,
+          models: cli.models,
+          modes: ['full', 'approval', 'readonly'],
+          supportsQuestions: true,
+          supportsResume: true,
+          reason: `Cursor SDK 不可用（${errorMessage(error).slice(0, 200)}）；仅显示 CLI 模型，无法读取 Context / Fast`,
+        });
+        capabilities.catalog = {
+          source: 'cursor-cli',
+          fetchedAt: capabilities.fetchedAt,
+          stale: false,
+          note: 'SDK 不可用，回退 cursor-agent CLI',
+        };
+        this.capabilityCache = { at: Date.now(), value: capabilities };
+        return capabilities;
+      }
       return buildDefaultCapabilities({
         ...base,
-        reason: `CURSOR_SDK_UNAVAILABLE: ${errorMessage(error)}`,
+        reason: cli.reason
+          ? `CURSOR_SDK_UNAVAILABLE: ${cli.reason}`
+          : `CURSOR_SDK_UNAVAILABLE: ${errorMessage(error).slice(0, 300)}`,
         supportsQuestions: true,
         supportsResume: true,
       });

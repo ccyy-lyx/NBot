@@ -70,6 +70,39 @@ describe('S2 Codex app-server 原生运行时契约', () => {
     expect(capabilities.supportsResume).toBe(true);
     expect(capabilities.source).toBe('worker');
 
+    // 0.175.0 真实形状：按模型返回六档、默认档、服务档位与多档上下文
+    const mockA = capabilities.models.find((model) => model.id === 'gpt-mock-a');
+    const reasoningA = mockA?.options?.find((option) => option.role === 'reasoning');
+    expect(reasoningA?.values?.map((value) => value.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'ultra',
+    ]);
+    expect(reasoningA?.defaultValue).toBe('medium');
+    const speedA = mockA?.options?.find((option) => option.role === 'speed');
+    expect(speedA?.values?.map((value) => value.value)).toEqual([
+      'standard',
+      'fast',
+      'priority',
+    ]);
+    expect(speedA?.defaultValue).toBe('fast');
+    // Codex 0.175.0 的 model/list 可能带 context 元数据，但没有可写入的请求字段；
+    // 不生成不可执行的 Context 控件，避免伪造可选项。
+    expect(mockA?.options?.some((option) => option.role === 'context')).toBe(false);
+
+    // 旧形状仍兼容：B 只有三档，且没有服务档位
+    const mockB = capabilities.models.find((model) => model.id === 'gpt-mock-b');
+    const reasoningB = mockB?.options?.find((option) => option.role === 'reasoning');
+    expect(reasoningB?.values?.map((value) => value.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+    ]);
+    expect(mockB?.options?.find((option) => option.role === 'speed')).toBeUndefined();
+
     const unavailable = new CodexAppServerRuntime({
       command: 'nbot-codex-missing-command-xyz',
     });
@@ -229,7 +262,11 @@ describe('S2 Codex app-server 原生运行时契约', () => {
     const runtime = createRuntime({ MOCK_CODEX_STATE_FILE: stateFile });
     try {
       const session = await runtime.openSession(
-        sessionOptions({ model: 'gpt-mock-a', reasoningEffort: 'low' })
+        sessionOptions({
+          model: 'gpt-mock-a',
+          reasoningEffort: 'low',
+          modelOptions: [{ id: 'speed', value: 'priority' }],
+        })
       );
       const ref = session.externalRef;
       let events = await collect(
@@ -239,11 +276,18 @@ describe('S2 Codex app-server 原生运行时契约', () => {
       expect(text).toContain('history=1');
       expect(text).toContain('model=gpt-mock-a');
       expect(text).toContain('effort=low');
+      expect(text).toContain('serviceTier=priority');
       await session.close();
 
       const resumed = await runtime.resumeSession(
         ref,
-        sessionOptions({ model: 'gpt-mock-b', reasoningEffort: 'high' })
+        sessionOptions({
+          model: 'gpt-mock-b',
+          modelOptions: [
+            { id: 'reasoningEffort', value: 'ultra' },
+            { id: 'speed', value: 'fast' },
+          ],
+        })
       );
       try {
         expect(resumed.externalRef).toBe(ref);
@@ -253,12 +297,65 @@ describe('S2 Codex app-server 原生运行时契约', () => {
         text = textOf(events);
         expect(text).toContain('history=2');
         expect(text).toContain('model=gpt-mock-b');
-        expect(text).toContain('effort=high');
+        expect(text).toContain('effort=ultra');
+        expect(text).toContain('serviceTier=fast');
       } finally {
         await resumed.close();
       }
     } finally {
       rmSync(stateFile, { force: true });
+    }
+  }, 10000);
+
+  it('setOptions 在下一轮生效，线程引用保持不变', async () => {
+    const runtime = createRuntime();
+    const session = await runtime.openSession(
+      sessionOptions({ model: 'gpt-mock-a', reasoningEffort: 'low' })
+    );
+    const ref = session.externalRef;
+    try {
+      await session.setOptions?.({
+        model: 'gpt-mock-b',
+        reasoningEffort: 'ultra',
+        modelOptions: [{ id: 'speed', value: 'fast' }],
+      });
+      const events = await collect(
+        session.send({ text: '切换档位', workflowSkill: 'auto' })
+      );
+      const text = textOf(events);
+      expect(session.externalRef).toBe(ref);
+      expect(text).toContain('model=gpt-mock-b');
+      expect(text).toContain('effort=ultra');
+      expect(text).toContain('serviceTier=fast');
+    } finally {
+      await session.close();
+    }
+  }, 10000);
+
+  it('从快速切回标准时显式发送 serviceTier=default，避免旧线程沿用 fast', async () => {
+    const runtime = createRuntime();
+    const session = await runtime.openSession(
+      sessionOptions({
+        model: 'gpt-mock-a',
+        modelOptions: [{ id: 'speed', value: 'fast' }],
+      })
+    );
+    try {
+      let events = await collect(
+        session.send({ text: '快速', workflowSkill: 'auto' })
+      );
+      expect(textOf(events)).toContain('serviceTier=fast');
+      expect(textOf(events)).toContain('serviceTierCleared=false');
+      await session.setOptions?.({
+        modelOptions: [{ id: 'speed', value: 'standard' }],
+      });
+      events = await collect(
+        session.send({ text: '标准', workflowSkill: 'auto' })
+      );
+      expect(textOf(events)).toContain('serviceTier=standard');
+      expect(textOf(events)).toContain('serviceTierCleared=true');
+    } finally {
+      await session.close();
     }
   }, 10000);
 

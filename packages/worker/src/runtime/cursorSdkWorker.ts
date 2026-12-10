@@ -98,6 +98,12 @@ function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** SDK 的 Agent/Cursor 是 class（function），不能按普通 object 判断 */
+function asNamespace(value: unknown): JsonObject | null {
+  if (typeof value === 'function') return value as unknown as JsonObject;
+  return isJsonObject(value) ? value : null;
+}
+
 function readString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
@@ -134,9 +140,15 @@ async function probeSdk(): Promise<void> {
       const moduleName = ['@cursor', 'sdk'].join('/');
       const imported = (await import(moduleName)) as JsonObject;
       const root = isJsonObject(imported.default) ? imported.default : imported;
+      const agentClass =
+        asNamespace(root.Agent) ?? asNamespace(imported.Agent) ?? null;
+      const cursorClass =
+        asNamespace(root.Cursor) ?? asNamespace(imported.Cursor) ?? null;
       const rawFactory =
-        pickFunction(root, ['createAgent', 'createLocalAgent', 'openAgent']) ??
-        pickFunction(imported, ['createAgent', 'createLocalAgent', 'openAgent']);
+        agentClass && typeof agentClass.create === 'function'
+          ? (agentClass.create as SdkFunction)
+          : (pickFunction(root, ['createAgent', 'createLocalAgent', 'openAgent']) ??
+            pickFunction(imported, ['createAgent', 'createLocalAgent', 'openAgent']));
       sdkVersion =
         readString(root.version) ?? readString(imported.version) ?? 'unknown';
       if (!rawFactory) {
@@ -145,20 +157,39 @@ async function probeSdk(): Promise<void> {
         diag(sdkFailure);
         return;
       }
-      sdkFactory = async (options) =>
-        (await rawFactory.call(root, options)) as SdkAgent;
+      sdkFactory = async (options) => {
+        // SDK 1.5.x: Agent.create({ model: { id }, local: { cwd } })
+        const model = readString(options.model);
+        const cwd = readString(options.cwd);
+        const createOptions: JsonObject = {
+          ...(model ? { model: { id: model } } : {}),
+          ...(cwd ? { local: { cwd } } : {}),
+        };
+        return (await rawFactory.call(agentClass ?? root, createOptions)) as SdkAgent;
+      };
       const rawResume =
-        pickFunction(root, ['resumeAgent', 'resumeSession', 'resume']) ??
-        pickFunction(imported, ['resumeAgent', 'resumeSession', 'resume']);
+        agentClass && typeof agentClass.resume === 'function'
+          ? (agentClass.resume as SdkFunction)
+          : (pickFunction(root, ['resumeAgent', 'resumeSession', 'resume']) ??
+            pickFunction(imported, ['resumeAgent', 'resumeSession', 'resume']));
       if (rawResume) {
-        sdkResume = async (ref, options) =>
-          (await rawResume.call(root, ref, options)) as SdkAgent;
+        sdkResume = async (ref, options) => {
+          const model = readString(options.model);
+          const cwd = readString(options.cwd);
+          return (await rawResume.call(agentClass ?? root, ref, {
+            ...(model ? { model: { id: model } } : {}),
+            ...(cwd ? { local: { cwd } } : {}),
+          })) as SdkAgent;
+        };
       }
-      sdkModels = isJsonObject(root.models)
-        ? root.models
-        : isJsonObject(imported.models)
-          ? imported.models
-          : null;
+      const cursorModels = cursorClass ? cursorClass.models : null;
+      sdkModels = isJsonObject(cursorModels)
+        ? cursorModels
+        : isJsonObject(root.models)
+          ? root.models
+          : isJsonObject(imported.models)
+            ? imported.models
+            : null;
       sdkFailure = '';
     } catch (error) {
       // 真实 SDK 未安装是 S6 的预期路径：保持不可用，不伪造 ready
@@ -291,6 +322,38 @@ async function translateSdkItem(
     return;
   }
   const type = readString(item.type) ?? readString(item.kind) ?? 'status';
+  if (type === 'assistant' && isJsonObject(item.message)) {
+    const content = Array.isArray(item.message.content)
+      ? item.message.content
+      : [];
+    for (const block of content) {
+      if (!isJsonObject(block)) continue;
+      if (block.type === 'text' && readString(block.text)) {
+        emitEvent(session, 'text', { content: readString(block.text) });
+      } else if (block.type === 'tool_use') {
+        emitEvent(session, 'tool_call', {
+          title: readString(block.name) ?? '工具调用',
+          payload: block,
+        });
+      }
+    }
+    return;
+  }
+  if (type === 'thinking' && readString(item.text)) {
+    emitEvent(session, 'thought', { content: readString(item.text) });
+    return;
+  }
+  if (type === 'tool_call') {
+    emitEvent(session, 'tool_call', {
+      title: readString(item.name) ?? '工具调用',
+      payload: item,
+    });
+    return;
+  }
+  if (type === 'usage' && isJsonObject(item.usage)) {
+    emitEvent(session, 'usage', { payload: item.usage });
+    return;
+  }
   switch (type) {
     case 'text':
     case 'message':
@@ -398,16 +461,32 @@ async function runSdkPrompt(
       '当前 @cursor/sdk 会话不支持发送消息'
     );
   }
+  const modelSelection = isJsonObject(params.modelSelection)
+    ? params.modelSelection
+    : undefined;
   const output = await (send as SdkFunction).call(agent, text, {
     attachments: Array.isArray(params.attachments) ? params.attachments : [],
     workflowSkill: readString(params.workflowSkill) ?? 'auto',
     systemContext: readString(params.systemContext) ?? null,
-    model: session.model ?? undefined,
+    model: modelSelection ?? session.model ?? undefined,
   });
   if (isAsyncIterable(output)) {
     for await (const item of output) {
       if (turn.cancelled || !sessions.has(session.id)) break;
       await translateSdkItem(session, item);
+    }
+    return;
+  }
+  if (isJsonObject(output) && typeof output.stream === 'function') {
+    // SDK 1.5.x: agent.send() 返回 Run；用 run.stream() 消费实时事件
+    const stream = output.stream as SdkFunction;
+    for await (const item of stream.call(output) as AsyncIterable<unknown>) {
+      if (turn.cancelled || !sessions.has(session.id)) break;
+      await translateSdkItem(session, item);
+    }
+    if (typeof output.wait === 'function') {
+      const wait = output.wait as SdkFunction;
+      await Promise.resolve(wait.call(output)).catch(() => undefined);
     }
     return;
   }
@@ -623,8 +702,14 @@ function normalizeModels(raw: unknown): JsonObject[] {
     return [
       {
         id,
-        name: readString(item.name) ?? id,
+        name: readString(item.name) ?? readString(item.displayName) ?? id,
         ...(tag ? { tag } : {}),
+        // 保留 SDK 原始能力声明，运行时按 parameters/variants 生成模型级档位
+        ...(Array.isArray(item.parameters)
+          ? { parameters: item.parameters }
+          : {}),
+        ...(Array.isArray(item.variants) ? { variants: item.variants } : {}),
+        ...(Array.isArray(item.aliases) ? { aliases: item.aliases } : {}),
       },
     ];
   });

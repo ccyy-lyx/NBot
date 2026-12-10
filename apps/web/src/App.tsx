@@ -29,6 +29,7 @@ import {
   type CodePermissionRuleDto,
   type CodeQuestionDto,
   type CodeSessionDto,
+  type CodeSessionSettingsReq,
   type CodeStreamEventDto,
   type CodeWorkspaceStatusDto,
   type ConversationDto,
@@ -795,6 +796,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
     }
   }, [api]);
 
+  const handleLoadCodeCapabilities = useCallback(
+    (agentId: CodeAgentId, refresh = false, cwd?: string) =>
+      api.getCodeAgentCapabilities(agentId, refresh, cwd),
+    [api]
+  );
+
   /** M9 S6：同 Agent 改模型/强度/权限，或中途切换 Agent 并接续摘要 */
   const handleApplyCodeSettings = useCallback(
     async (params: CodeAgentSettingsParams) => {
@@ -820,6 +827,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           agentId: params.agentId,
           modelId: params.modelId,
           reasoningEffort: params.reasoningEffort,
+          modelOptions: params.modelOptions,
         });
         applySession(switched.session);
         setCodeMessagesBySession((prev) => {
@@ -844,13 +852,19 @@ export function AppContent({ initialPath }: AppRouterProps) {
         return;
       }
 
-      const updated = await api.updateCodeSessionSettings(session.id, {
-        modelId: params.modelId ?? '',
-        reasoningEffort: params.reasoningEffort ?? '',
+      const updateBody: CodeSessionSettingsReq = {
         permissionMode: params.permissionMode,
-      });
+      };
+      if (params.modelId !== undefined) updateBody.modelId = params.modelId;
+      if (params.reasoningEffort !== undefined) {
+        updateBody.reasoningEffort = params.reasoningEffort;
+      }
+      if (params.modelOptions !== undefined) {
+        updateBody.modelOptions = params.modelOptions;
+      }
+      const updated = await api.updateCodeSessionSettings(session.id, updateBody);
       applySession(updated);
-      showToast('已更新会话设置', '模型、思考强度与权限已保存，后续操作按新设置执行');
+      showToast('已更新会话设置', '模型、档位与权限已保存，后续操作按新设置执行');
     },
     [activeCodeSessionId, api, codeSessions, showToast]
   );
@@ -960,6 +974,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         permissionMode: params.permissionMode,
         modelId: params.modelId,
         reasoningEffort: params.reasoningEffort,
+        modelOptions: params.modelOptions,
       });
       setCodeSessions((prev) => [
         created,
@@ -2176,6 +2191,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 void codeSendQueue.retry(sid);
               }}
               onUpdateSettings={handleApplyCodeSettings}
+              onLoadCapabilities={handleLoadCodeCapabilities}
               onRevokeRule={handleRevokeCodeRule}
               onAbort={async () => {
                 if (!sid) return;

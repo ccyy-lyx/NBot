@@ -67,6 +67,7 @@ function sendThought(sessionId, text) {
 }
 
 function sessionCapabilities(sessionId) {
+  const modelId = process.env.MOCK_ACP_MODEL_ID ?? 'mock-model';
   return {
     sessionId,
     modes: {
@@ -74,8 +75,8 @@ function sessionCapabilities(sessionId) {
       currentModeId: 'default',
     },
     models: {
-      availableModels: [{ modelId: 'mock-model', name: 'Mock Model' }],
-      currentModelId: 'mock-model',
+      availableModels: [{ modelId, name: `Mock ${modelId}` }],
+      currentModelId: modelId,
     },
     configOptions: [
       {
@@ -83,7 +84,8 @@ function sessionCapabilities(sessionId) {
         name: '模型',
         category: 'model',
         type: 'select',
-        options: [{ value: 'mock-model', name: 'Mock Model' }],
+        options: [{ value: modelId, name: `Mock ${modelId}` }],
+        currentValue: modelId,
       },
       {
         id: 'reasoning_effort',
@@ -94,6 +96,18 @@ function sessionCapabilities(sessionId) {
           { value: 'low', name: '低' },
           { value: 'high', name: '高' },
         ],
+        currentValue: 'low',
+      },
+      {
+        id: 'fast',
+        name: 'Fast',
+        category: 'speed',
+        type: 'select',
+        options: [
+          { value: 'off', name: 'Off' },
+          { value: 'on', name: 'On' },
+        ],
+        currentValue: 'off',
       },
     ],
   };
@@ -372,6 +386,48 @@ function handleRequest(id, method, params) {
       persist();
       send({ id, result: sessionCapabilities(sessionId) });
       sendAvailableCommands(sessionId);
+      return;
+    }
+    case 'session/set_config_option': {
+      const sessionId = String(params.sessionId ?? '');
+      const session = sessions[sessionId];
+      if (!session) {
+        send({
+          id,
+          error: { code: -32002, message: `session not found: ${sessionId}` },
+        });
+        return;
+      }
+      const configId = String(params.configId ?? '');
+      const value = String(params.value ?? '');
+      const declared = sessionCapabilities(sessionId).configOptions.some(
+        (option) => option.id === configId
+      );
+      if (!declared) {
+        send({
+          id,
+          error: {
+            code: -32602,
+            message: `unknown config option: ${configId}`,
+          },
+        });
+        return;
+      }
+      session.lastConfig = { configId, value };
+      session.configHistory = [
+        ...(Array.isArray(session.configHistory) ? session.configHistory : []),
+        { configId, value },
+      ];
+      const capabilities = sessionCapabilities(sessionId);
+      for (const option of capabilities.configOptions) {
+        if (option.id === configId) option.currentValue = value;
+      }
+      persist();
+      send({ id, result: { configOptions: capabilities.configOptions } });
+      sendUpdate(sessionId, {
+        sessionUpdate: 'config_option_update',
+        configOptions: capabilities.configOptions,
+      });
       return;
     }
     case 'session/resume':

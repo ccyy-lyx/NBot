@@ -11,7 +11,6 @@ import {
   ChevronUp,
   Cpu,
   Folder,
-  Search,
   Settings2,
   Shield,
   Terminal,
@@ -21,7 +20,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   CODE_AGENT_IDS,
+  type CodeAgentCapabilitiesDto,
   type CodeAgentId,
+  type CodeModelOptionSelection,
   type CodePermissionMode,
   type CodePermissionRuleDto,
   type CodeSessionDto,
@@ -33,11 +34,13 @@ import {
   CODE_PERMISSION_META,
   formatReasoningEffort,
 } from './codePermissionMeta';
+import { CodeModelPicker } from './CodeModelPicker';
 
 export interface CodeAgentSettingsParams {
   agentId: CodeAgentId;
   modelId?: string;
   reasoningEffort?: string;
+  modelOptions?: CodeModelOptionSelection[];
   permissionMode: CodePermissionMode;
 }
 
@@ -48,12 +51,26 @@ export interface AgentModelControlProps {
   /** 主力电脑离线时禁止调整，但仍展示当前设置 */
   disabled?: boolean;
   onApply: (params: CodeAgentSettingsParams) => Promise<void>;
+  onLoadCapabilities?: (
+    agentId: CodeAgentId,
+    refresh?: boolean,
+    cwd?: string
+  ) => Promise<CodeAgentCapabilitiesDto>;
   onManageRules: () => void;
 }
 
 function agentInitials(id: CodeAgentId): string {
   const name = CODE_AGENT_DISPLAY_NAMES[id] ?? id;
   return name.slice(0, 2);
+}
+
+/** 模型档位按 id 排序后比较，避免数组顺序造成误判 */
+function selectionKey(
+  selections: CodeModelOptionSelection[] | undefined
+): string {
+  return JSON.stringify(
+    [...(selections ?? [])].sort((a, b) => a.id.localeCompare(b.id))
+  );
 }
 
 function ruleText(rule: CodePermissionRuleDto): string {
@@ -69,6 +86,7 @@ export function AgentModelControl({
   rules,
   disabled = false,
   onApply,
+  onLoadCapabilities,
   onManageRules,
 }: AgentModelControlProps) {
   const [open, setOpen] = useState(false);
@@ -76,13 +94,18 @@ export function AgentModelControl({
     session.agentId
   );
   const [draftModelId, setDraftModelId] = useState(session.modelId ?? '');
-  const [draftEffort, setDraftEffort] = useState(
-    session.reasoningEffort ?? ''
-  );
+  const [draftModelOptions, setDraftModelOptions] = useState<
+    CodeModelOptionSelection[]
+  >(session.modelOptions ?? []);
   const [draftPermission, setDraftPermission] = useState<CodePermissionMode>(
     session.permissionMode ?? 'full'
   );
-  const [search, setSearch] = useState('');
+  const [capsByAgent, setCapsByAgent] = useState<
+    Partial<Record<CodeAgentId, CodeAgentCapabilitiesDto>>
+  >({});
+  const [capLoading, setCapLoading] = useState(false);
+  const [capError, setCapError] = useState<string | null>(null);
+  const capRequestRef = useRef(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -99,43 +122,94 @@ export function AgentModelControl({
   const modelLabel = session.modelId
     ? currentModel?.name ?? session.modelId
     : '默认模型';
+  const sessionSelections = session.modelOptions ?? [];
+  const sessionReasoning = sessionSelections.find(
+    (option) => option.id === 'reasoningEffort'
+  )?.value;
+  const sessionSpeed = sessionSelections.find(
+    (option) => option.id === 'speed'
+  )?.value;
+  const sessionContext = sessionSelections.find(
+    (option) => option.id === 'contextWindow'
+  )?.value;
+  const sessionSpeedLabel =
+    sessionSpeed === 'fast'
+      ? '快速'
+      : sessionSpeed === 'priority'
+        ? '优先'
+        : sessionSpeed === 'standard'
+          ? '标准'
+          : '';
+  const sessionContextLabel =
+    typeof sessionContext === 'string' && sessionContext !== 'default'
+      ? sessionContext.replace(/k$/i, 'K').replace(/m$/i, 'M')
+      : '';
   const permission = CODE_PERMISSION_META[session.permissionMode ?? 'full'];
   const selectedAgent = status?.agents?.[draftAgentId] ?? null;
-  const models = useMemo(
-    () => selectedAgent?.models ?? [],
-    [selectedAgent]
-  );
-  const efforts = selectedAgent?.reasoningEfforts ?? [];
+  const selectedCapabilities =
+    capsByAgent[draftAgentId] ?? selectedAgent?.capabilities ?? null;
+  const models = useMemo(() => {
+    if (selectedCapabilities?.models && selectedCapabilities.models.length > 0) {
+      return selectedCapabilities.models;
+    }
+    if (selectedCapabilities?.catalog?.stale) {
+      return selectedAgent?.models ?? [];
+    }
+    return selectedCapabilities?.models ?? selectedAgent?.models ?? [];
+  }, [selectedCapabilities, selectedAgent]);
+  const catalog = selectedCapabilities?.catalog ?? null;
   const agentLocked =
     session.status === 'running' || session.status === 'waiting_approval';
   const agentChanged = draftAgentId !== session.agentId;
 
-  const filteredModels = useMemo(() => {
-    const keyword = search.trim().toLowerCase();
-    if (!keyword) return models;
-    return models.filter(
-      (model) =>
-        model.name.toLowerCase().includes(keyword) ||
-        model.id.toLowerCase().includes(keyword)
-    );
-  }, [models, search]);
+  const loadCapabilities = async (agentId: CodeAgentId, refresh: boolean) => {
+    if (!onLoadCapabilities) return;
+    const requestId = ++capRequestRef.current;
+    setCapLoading(true);
+    setCapError(null);
+    try {
+      const caps = await onLoadCapabilities(
+        agentId,
+        refresh,
+        session.projectAbsPath
+      );
+      if (requestId !== capRequestRef.current) return;
+      setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
+    } catch (err) {
+      if (requestId !== capRequestRef.current) return;
+      setCapError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '读取模型目录失败，请稍后重试'
+      );
+    } finally {
+      if (requestId === capRequestRef.current) setCapLoading(false);
+    }
+  };
 
   // 每次打开都从当前会话重新取快照，避免上次取消的草稿串到下一次
   useEffect(() => {
     if (!open) return;
     setDraftAgentId(session.agentId);
     setDraftModelId(session.modelId ?? '');
-    setDraftEffort(session.reasoningEffort ?? '');
+    setDraftModelOptions(session.modelOptions ?? []);
     setDraftPermission(session.permissionMode ?? 'full');
-    setSearch('');
     setError(null);
+    setCapError(null);
   }, [
     open,
     session.agentId,
     session.modelId,
-    session.reasoningEffort,
+    session.modelOptions,
     session.permissionMode,
   ]);
+
+  // 打开弹层或切换助手时按需读取真实模型目录
+  useEffect(() => {
+    if (!open || !onLoadCapabilities) return;
+    void loadCapabilities(draftAgentId, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, draftAgentId, onLoadCapabilities, session.projectAbsPath]);
 
   useEffect(() => {
     if (!open) return;
@@ -158,9 +232,10 @@ export function AgentModelControl({
   const selectAgent = (agentId: CodeAgentId) => {
     if (disabled || agentLocked) return;
     setDraftAgentId(agentId);
-    // 切 Agent 后模型/强度必须按新助手能力重新选，绝不沿用旧助手模型
+    // 切 Agent 后模型/档位必须按新助手能力重新选，绝不沿用旧助手模型
     setDraftModelId('');
-    setDraftEffort('');
+    setDraftModelOptions([]);
+    setCapError(null);
     setError(null);
   };
 
@@ -168,13 +243,31 @@ export function AgentModelControl({
     if (disabled || submitting) return;
     setSubmitting(true);
     setError(null);
+    const reasoningSelection = draftModelOptions.find(
+      (option) => option.id === 'reasoningEffort'
+    );
+    const reasoningValue =
+      typeof reasoningSelection?.value === 'string'
+        ? reasoningSelection.value
+        : undefined;
+    const modelIdChanged = draftModelId !== (session.modelId ?? '');
+    const optionsChanged =
+      selectionKey(draftModelOptions) !== selectionKey(session.modelOptions);
+    const params: CodeAgentSettingsParams = {
+      agentId: draftAgentId,
+      permissionMode: draftPermission,
+    };
+    // 只提交真正变化的字段；权限-only 不把旧模型/旧档位重新发回，避免被旧目录卡住
+    if (modelIdChanged) params.modelId = draftModelId || undefined;
+    if (optionsChanged) params.modelOptions = draftModelOptions;
+    if (
+      reasoningValue &&
+      (optionsChanged || reasoningValue !== (session.reasoningEffort ?? ''))
+    ) {
+      params.reasoningEffort = reasoningValue;
+    }
     try {
-      await onApply({
-        agentId: draftAgentId,
-        modelId: draftModelId || undefined,
-        reasoningEffort: draftEffort || undefined,
-        permissionMode: draftPermission,
-      });
+      await onApply(params);
       setOpen(false);
     } catch (err) {
       setError(
@@ -235,7 +328,13 @@ export function AgentModelControl({
           {modelLabel}
         </span>
         <span className="hidden min-[900px]:inline" style={{ color: 'var(--muted)' }}>
-          {formatReasoningEffort(session.reasoningEffort)}
+          {formatReasoningEffort(
+            typeof sessionReasoning === 'string'
+              ? sessionReasoning
+              : session.reasoningEffort
+          )}
+          {sessionSpeedLabel ? ` · ${sessionSpeedLabel}` : ''}
+          {sessionContextLabel ? ` · ${sessionContextLabel}` : ''}
         </span>
         <ChevronUp
           size={12}
@@ -358,151 +457,33 @@ export function AgentModelControl({
               })}
             </div>
 
-            {/* 模型列：按 Agent 能力列出，空列表显示默认模型说明 */}
+            {/* 模型列：按 Agent 能力列出模型与模型级档位 */}
             <div className="flex flex-col gap-1 min-w-0">
               <div className="text-[10.5px] font-semibold px-1" style={{ color: 'var(--muted)' }}>
-                模型
+                模型与档位
               </div>
-              <div
-                className="flex items-center gap-1.5 px-2 py-1 rounded-xl border"
-                style={{ borderColor: 'var(--border)' }}
-              >
-                <Search size={11} style={{ color: 'var(--muted)' }} />
-                <input
-                  aria-label="搜索模型"
-                  value={search}
-                  disabled={models.length === 0}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="搜索模型…"
-                  className="flex-1 min-w-0 bg-transparent outline-none text-[11px]"
-                  style={{ color: 'var(--text)' }}
-                />
-              </div>
-
-              <button
-                type="button"
-                aria-pressed={!draftModelId}
-                onClick={() => setDraftModelId('')}
-                className="w-full text-left px-2 py-1.5 rounded-xl border cursor-pointer"
-                style={{
-                  backgroundColor: !draftModelId
-                    ? 'var(--active-row)'
-                    : 'transparent',
-                  borderColor: !draftModelId ? 'var(--ink-btn)' : 'transparent',
+              <CodeModelPicker
+                agentId={draftAgentId}
+                agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
+                models={models}
+                catalog={catalog}
+                selectedModelId={draftModelId}
+                selections={draftModelOptions}
+                legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
+                emptyHint={selectedAgent?.modelListNote}
+                disabled={disabled || agentLocked}
+                loading={capLoading}
+                error={capError}
+                onSelect={(modelId, options) => {
+                  setDraftModelId(modelId);
+                  setDraftModelOptions(options);
                 }}
-              >
-                <span className="block text-[11px] font-semibold">默认模型</span>
-                <span className="block text-[9.5px]" style={{ color: 'var(--muted)' }}>
-                  由 {CODE_AGENT_DISPLAY_NAMES[draftAgentId]} 自行决定
-                </span>
-              </button>
-
-              <div className="flex flex-col gap-0.5 max-h-44 overflow-y-auto">
-                {filteredModels.map((model) => {
-                  const selected = draftModelId === model.id;
-                  return (
-                    <button
-                      key={model.id}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => setDraftModelId(model.id)}
-                      className="w-full text-left px-2 py-1.5 rounded-xl border flex items-center gap-2 cursor-pointer"
-                      style={{
-                        backgroundColor: selected
-                          ? 'var(--active-row)'
-                          : 'transparent',
-                        borderColor: selected
-                          ? 'var(--ink-btn)'
-                          : 'transparent',
-                      }}
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span className="block text-[11px] font-semibold truncate">
-                          {model.name}
-                        </span>
-                        {model.tag && (
-                          <span
-                            className="block text-[9.5px] truncate"
-                            style={{ color: 'var(--muted)' }}
-                          >
-                            {model.tag}
-                          </span>
-                        )}
-                      </span>
-                      {selected && <Check size={11} className="shrink-0" />}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {models.length === 0 && (
-                <div
-                  className="rounded-xl px-2 py-2 text-[10px] leading-relaxed"
-                  style={{
-                    backgroundColor: 'var(--subtle-bg)',
-                    color: 'var(--muted)',
-                  }}
-                >
-                  {selectedAgent?.modelListNote
-                    ? `${selectedAgent.modelListNote}；将使用默认模型。`
-                    : '该助手暂未上报模型列表，将使用其默认模型。'}
-                </div>
-              )}
+                onRefresh={() => void loadCapabilities(draftAgentId, true)}
+              />
             </div>
 
-            {/* 思考强度 / 权限 / 规则摘要 */}
+            {/* 权限 / 规则摘要 */}
             <div className="flex flex-col gap-2 min-w-0">
-              <div>
-                <div className="text-[10.5px] font-semibold px-1 mb-1" style={{ color: 'var(--muted)' }}>
-                  思考强度
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  <button
-                    type="button"
-                    aria-pressed={!draftEffort}
-                    onClick={() => setDraftEffort('')}
-                    className="w-full text-left px-2 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer"
-                    style={{
-                      backgroundColor: !draftEffort
-                        ? 'var(--active-row)'
-                        : 'transparent',
-                      borderColor: !draftEffort
-                        ? 'var(--ink-btn)'
-                        : 'transparent',
-                    }}
-                  >
-                    默认强度
-                  </button>
-                  {efforts.map((effort) => {
-                    const selected = draftEffort === effort;
-                    return (
-                      <button
-                        key={effort}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => setDraftEffort(effort)}
-                        className="w-full text-left px-2 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer"
-                        style={{
-                          backgroundColor: selected
-                            ? 'var(--active-row)'
-                            : 'transparent',
-                          borderColor: selected
-                            ? 'var(--ink-btn)'
-                            : 'transparent',
-                        }}
-                      >
-                        {formatReasoningEffort(effort)}
-                      </button>
-                    );
-                  })}
-                  {efforts.length === 0 && (
-                    <span className="text-[9.5px] px-1" style={{ color: 'var(--muted)' }}>
-                      该助手暂未提供强度选项，将使用默认值。
-                    </span>
-                  )}
-                </div>
-              </div>
-
               <div>
                 <div className="text-[10.5px] font-semibold px-1 mb-1" style={{ color: 'var(--muted)' }}>
                   权限模式

@@ -86,6 +86,25 @@ function safeTokenEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ba, bb);
 }
 
+/** 心跳不带 capabilities 时保留上次探测结果，避免刚拿到的模型目录被下一次心跳覆盖 */
+function mergeCachedCapabilities(
+  incoming: Record<CodeAgentId, CodeAgentStatusDto>,
+  previous: Record<CodeAgentId, CodeAgentStatusDto> | null
+): Record<CodeAgentId, CodeAgentStatusDto> {
+  if (!previous) return incoming;
+  for (const id of CODE_AGENT_IDS) {
+    const prev = previous[id];
+    const next = incoming[id];
+    if (!prev?.capabilities || next.capabilities) continue;
+    next.capabilities = prev.capabilities;
+    next.models = next.models ?? prev.models;
+    next.reasoningEfforts = next.reasoningEfforts ?? prev.reasoningEfforts;
+    next.modelListSource = next.modelListSource ?? prev.modelListSource;
+    next.modelListNote = next.modelListNote ?? prev.modelListNote;
+  }
+  return incoming;
+}
+
 /** 构造默认 7 助手离线占位快照，保证前端始终完整展示 7 个外部助手条目 */
 export function buildDefaultAgentsStatus(
   raw?: Record<string, Partial<CodeAgentStatusDto>>
@@ -126,6 +145,11 @@ export class WorkerHub {
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private rpcSeq = 0;
   private readonly pendingRpcs = new Map<string, PendingRpc>();
+  /** 同一 Agent 的模型目录探测单飞，避免并发刷新起多个临时会话 */
+  private readonly capabilityProbes = new Map<
+    string,
+    Promise<CodeAgentCapabilitiesDto>
+  >();
   /** 正在流式执行中的会话事件缓冲，在 done/error 时写入 code_messages */
   private readonly sessionBuffers = new Map<
     string,
@@ -173,6 +197,65 @@ export class WorkerHub {
 
   public findCapabilities(agentId: CodeAgentId): CodeAgentCapabilitiesDto | null {
     return this.lastAgentsStatus?.[agentId]?.capabilities ?? null;
+  }
+
+  /** 同一 Agent 的并发探测合并为一次，避免打开多个 app-server/临时 ACP 会话 */
+  public probeCapabilities(
+    agentId: CodeAgentId,
+    cwd?: string
+  ): Promise<CodeAgentCapabilitiesDto> {
+    const key = `${agentId}:${cwd ?? ''}`;
+    const existing = this.capabilityProbes.get(key);
+    if (existing) return existing;
+    const probe = this.callWorkerRpc<CodeAgentCapabilitiesDto>(
+      'code.capabilities',
+      {
+        agentId,
+        ...(cwd ? { cwd } : {}),
+        refresh: true,
+      },
+      10_000
+    ).finally(() => {
+      this.capabilityProbes.delete(key);
+    });
+    this.capabilityProbes.set(key, probe);
+    return probe;
+  }
+
+  /** 手动检查 Claude 清单更新：拉取 T3 MIT 清单并写 Worker 本地缓存 */
+  public refreshClaudeManifest(): Promise<{
+    version: number | string;
+    updatedAt: string;
+  }> {
+    return this.callWorkerRpc<{ version: number | string; updatedAt: string }>(
+      'code.claude_manifest_refresh',
+      {},
+      20_000
+    );
+  }
+
+  /** 缓存一次成功探测的模型目录，供会话创建/切换校验立即使用 */
+  public cacheCapabilities(
+    agentId: CodeAgentId,
+    capabilities: CodeAgentCapabilitiesDto
+  ): void {
+    const status = this.lastAgentsStatus ?? buildDefaultAgentsStatus();
+    const current = status[agentId];
+    status[agentId] = {
+      ...current,
+      capabilities,
+      models:
+        capabilities.models.length > 0
+          ? capabilities.models
+          : current?.models,
+      reasoningEfforts:
+        capabilities.efforts.length > 0
+          ? capabilities.efforts
+          : current?.reasoningEfforts,
+      modelListSource: current?.modelListSource,
+      modelListNote: capabilities.catalog?.note ?? capabilities.reason,
+    };
+    this.lastAgentsStatus = status;
   }
 
   /** 供 Code 路由在落库后向主人三端广播（仅 owner） */
@@ -305,7 +388,8 @@ export class WorkerHub {
   /** 向在线本地 Worker 发起带超时的 RPC 请求（工作流刷新/安全接入等） */
   public callWorkerRpc<T = unknown>(
     method: string,
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    timeoutMs = RPC_TIMEOUT_MS
   ): Promise<T> {
     if (!this.isOnline() || !this.socket) {
       return Promise.reject(
@@ -329,7 +413,7 @@ export class WorkerHub {
             userMessage: '主力电脑响应超时，请确认开发电脑在线后重试',
           })
         );
-      }, RPC_TIMEOUT_MS);
+      }, timeoutMs);
 
       this.pendingRpcs.set(reqId, {
         resolve: (v) => resolve(v as T),
@@ -393,8 +477,25 @@ export class WorkerHub {
     const nodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
     const hostname = String(payload.hostname ?? 'dev-pc').slice(0, 128);
     const platform = String(payload.platform ?? 'unknown').slice(0, 32);
-    const agents = buildDefaultAgentsStatus(
-      payload.agents as Record<string, Partial<CodeAgentStatusDto>> | undefined
+    // Hub 重启或 Worker 重连时，用 DB 里上次已知的目录兜底，避免无 capabilities 的 hello 清空缓存
+    const previousRows = await this.dbContext.query<{
+      agents_status: Record<string, Partial<CodeAgentStatusDto>> | null;
+    }>(
+      `SELECT agents_status FROM worker_nodes WHERE node_key = $1 LIMIT 1`,
+      [nodeKey]
+    );
+    const previousAgents =
+      this.lastAgentsStatus ??
+      (previousRows[0]?.agents_status
+        ? buildDefaultAgentsStatus(previousRows[0].agents_status)
+        : null);
+    const agents = mergeCachedCapabilities(
+      buildDefaultAgentsStatus(
+        payload.agents as
+          | Record<string, Partial<CodeAgentStatusDto>>
+          | undefined
+      ),
+      previousAgents
     );
 
     this.nodeKey = nodeKey;
@@ -455,8 +556,13 @@ export class WorkerHub {
   ): Promise<void> {
     if (this.closed || this.socket !== socket) return;
     this.lastHeartbeatAt = Date.now();
-    const agents = buildDefaultAgentsStatus(
-      payload.agents as Record<string, Partial<CodeAgentStatusDto>> | undefined
+    const agents = mergeCachedCapabilities(
+      buildDefaultAgentsStatus(
+        payload.agents as
+          | Record<string, Partial<CodeAgentStatusDto>>
+          | undefined
+      ),
+      this.lastAgentsStatus
     );
     this.lastAgentsStatus = agents;
     if (this.nodeId) {

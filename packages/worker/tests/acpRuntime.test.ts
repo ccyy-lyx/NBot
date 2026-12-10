@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,19 @@ function withTimeout<T>(promise: Promise<T>, ms = 8000): Promise<T> {
 const tempDirs: string[] = [];
 const openSessions: AgentSession[] = [];
 
+interface MockStoreSession {
+  configHistory?: Array<{ configId: string; value: string }>;
+}
+
+async function readMockStore(
+  storePath: string
+): Promise<{ sessions: Record<string, MockStoreSession> }> {
+  const parsed = JSON.parse(await readFile(storePath, 'utf8')) as {
+    sessions?: Record<string, MockStoreSession>;
+  };
+  return { sessions: parsed.sessions ?? {} };
+}
+
 async function makeTempDir(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'nbot-acp-'));
   tempDirs.push(dir);
@@ -57,8 +70,9 @@ afterEach(async () => {
 });
 
 function makeRuntime(options: {
-  id?: 'agy' | 'dsh' | 'claude';
+  id?: 'agy' | 'dsh' | 'claude' | 'workbuddy';
   storePath?: string;
+  env?: Record<string, string>;
 } = {}): AcpRuntime {
   return new AcpRuntime({
     id: options.id ?? 'agy',
@@ -66,7 +80,7 @@ function makeRuntime(options: {
     providerLabel: 'Mock ACP',
     command: process.execPath,
     args: [FIXTURE],
-    env: options.storePath ? { MOCK_ACP_STORE: options.storePath } : {},
+    env: options.env ?? (options.storePath ? { MOCK_ACP_STORE: options.storePath } : {}),
   });
 }
 
@@ -196,10 +210,149 @@ describe('S8/S16 持久 ACP 运行时', () => {
     );
     expect(capabilities?.modes).toContain('default');
     expect(capabilities?.efforts).toContain('high');
+    const reasoning = capabilities?.models[0]?.options?.find(
+      (option) => option.role === 'reasoning'
+    );
+    expect(reasoning?.id).toBe('reasoning_effort');
+    expect(reasoning?.values?.map((value) => value.value)).toEqual([
+      'low',
+      'high',
+    ]);
+    const speed = capabilities?.models[0]?.options?.find(
+      (option) => option.role === 'speed'
+    );
+    expect(speed?.id).toBe('fast');
+    expect(speed?.values?.map((value) => value.label)).toEqual([
+      '标准',
+      '快速',
+    ]);
+    expect(capabilities?.catalog?.source).toBe('acp-session');
     expect(
       capabilities?.actions.some((action) => action.id === 'command:review')
     ).toBe(true);
     expect(capabilities?.supportsResume).toBe(true);
+  });
+
+  it('runtime.listCapabilities 通过 session/new 探测模型与档位，再关闭临时会话', async () => {
+    const cwd = await makeTempDir();
+    const runtime = makeRuntime({ id: 'agy' });
+    const capabilities = await runtime.listCapabilities({ cwd });
+    expect(capabilities.models.some((model) => model.id === 'mock-model')).toBe(
+      true
+    );
+    expect(capabilities.catalog?.source).toBe('acp-session');
+    const reasoning = capabilities.models[0]?.options?.find(
+      (option) => option.role === 'reasoning'
+    );
+    expect(reasoning?.values?.map((value) => value.value)).toEqual([
+      'low',
+      'high',
+    ]);
+  });
+
+  it('fast-model 独立模型按普通模型展示并加 Fast 标签', async () => {
+    const cwd = await makeTempDir();
+    const runtime = makeRuntime({
+      id: 'workbuddy',
+      env: { MOCK_ACP_MODEL_ID: 'fast-model' },
+    });
+    const capabilities = await runtime.listCapabilities({ cwd });
+    expect(capabilities.models[0]?.id).toBe('fast-model');
+    expect(capabilities.models[0]?.tag).toBe('Fast');
+  });
+
+  it('ACP setOptions 走 session/set_config_option，并在 config_option_update 后刷新档位', async () => {
+    const cwd = await makeTempDir();
+    const runtime = makeRuntime({ id: 'agy' });
+    const session = await openSession(runtime, sessionOptions(cwd));
+
+    await session.setOptions?.({
+      modelOptions: [{ id: 'reasoning_effort', value: 'high' }],
+    });
+    await delay(30);
+    const capabilities = await session.listCapabilities?.();
+    const reasoning = capabilities?.models[0]?.options?.find(
+      (option) => option.role === 'reasoning'
+    );
+    expect(reasoning?.currentValue).toBe('high');
+  });
+
+  it('fastMode 语义映射到 ACP 原生 fast：快速写 on，标准写 off', async () => {
+    const cwd = await makeTempDir();
+    const storePath = path.join(cwd, 'store.json');
+    const runtime = makeRuntime({ id: 'agy', storePath });
+    const session = await openSession(runtime, sessionOptions(cwd));
+
+    await session.setOptions?.({
+      modelOptions: [{ id: 'fastMode', value: 'fast' }],
+    });
+    const store = await readMockStore(storePath);
+    const state = Object.values(store.sessions)[0];
+    expect(state?.configHistory).toContainEqual({
+      configId: 'fast',
+      value: 'on',
+    });
+
+    await session.setOptions?.({
+      modelOptions: [{ id: 'fastMode', value: 'standard' }],
+    });
+    const updated = await readMockStore(storePath);
+    const updatedState = Object.values(updated.sessions)[0];
+    expect(updatedState?.configHistory).toContainEqual({
+      configId: 'fast',
+      value: 'off',
+    });
+  });
+
+  it('Claude 草稿模型 + Context 1M 在首轮前真实透传为模型后缀', async () => {
+    const cwd = await makeTempDir();
+    const storePath = path.join(cwd, 'store.json');
+    const runtime = createClaudeAcpRuntime({
+      command: process.execPath,
+      args: [FIXTURE],
+      env: {
+        MOCK_ACP_MODEL_ID: 'claude-opus-4-6',
+        MOCK_ACP_STORE: storePath,
+      },
+    });
+    const session = await openSession(runtime, {
+      ...sessionOptions(cwd),
+      model: 'claude-opus-4-6',
+      modelOptions: [
+        { id: 'contextWindow', value: '1m' },
+        { id: 'fastMode', value: 'fast' },
+      ],
+    });
+
+    const store = await readMockStore(storePath);
+    const state = Object.values(store.sessions)[0];
+    expect(state?.configHistory).toContainEqual({
+      configId: 'model',
+      value: 'claude-opus-4-6[1m]',
+    });
+    expect(state?.configHistory).toContainEqual({
+      configId: 'fast',
+      value: 'on',
+    });
+    expect(session.externalRef).toBeTruthy();
+  });
+
+  it('Claude ACP 返回模型时合并 T3 清单的 Reasoning / Context / Fast', async () => {
+    const cwd = await makeTempDir();
+    const runtime = createClaudeAcpRuntime({
+      command: process.execPath,
+      args: [FIXTURE],
+      env: { MOCK_ACP_MODEL_ID: 'claude-opus-4-6' },
+    });
+    const capabilities = await runtime.listCapabilities({ cwd });
+    expect(capabilities.models[0]?.id).toBe('claude-opus-4-6');
+    const roles = new Set(
+      (capabilities.models[0]?.options ?? []).map((option) => option.role)
+    );
+    expect(roles.has('reasoning')).toBe(true);
+    expect(roles.has('context')).toBe(true);
+    expect(roles.has('speed')).toBe(true);
+    expect(capabilities.catalog?.source).toBe('claude-manifest');
   });
 
   it('dsh 能力目录按 automation-only 标记原生模式与提问不可用', async () => {

@@ -11,6 +11,7 @@ import type {
   CodeAgentModelDto,
   CodeApprovalActionType,
   CodeApprovalDecision,
+  CodeModelOptionSelection,
   CodePermissionMode,
   RuntimeKind,
 } from '@nbot/shared';
@@ -140,6 +141,8 @@ export interface SessionOptions {
   permissionMode: CodePermissionMode;
   model?: string | null;
   reasoningEffort?: string | null;
+  /** 模型级档位选择；由 Hub 透传，缺省表示使用助手默认值 */
+  modelOptions?: CodeModelOptionSelection[];
   mcpServers?: unknown[];
   additionalDirectories?: string[];
   workflowBundleDir?: string;
@@ -157,6 +160,12 @@ export interface AgentSession {
   readonly runtimeKind: RuntimeKind;
   readonly implementation: string;
   send(input: TurnInput): AsyncIterable<AgentEvent>;
+  /** 会话内改模型/档位：能原地切就原地切；不支持时抛 OPTIONS_UNSUPPORTED 由管理器续接/重建 */
+  setOptions?(input: {
+    model?: string | null;
+    reasoningEffort?: string | null;
+    modelOptions?: CodeModelOptionSelection[];
+  }): Promise<void>;
   respondApproval(
     reqId: string,
     decision: ApprovalDecisionInput
@@ -180,6 +189,8 @@ export interface AgentRuntime {
   forkSession?(ref: string, options: SessionOptions): Promise<AgentSession>;
   listCapabilities(options?: {
     cwd?: string;
+    /** true 时绕过 Worker 侧 TTL 缓存，强制重新探测 */
+    refresh?: boolean;
   }): Promise<CodeAgentCapabilitiesDto>;
 }
 
