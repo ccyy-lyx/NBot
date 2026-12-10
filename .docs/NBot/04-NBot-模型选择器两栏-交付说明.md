@@ -47,7 +47,7 @@
 
 ### 4. 仓库与改动清单
 
-- **仓库 `.`**（分支 `feat/code-workspace-redesign`，代码 HEAD `04d4953`；S1～S4 已按 `slice-auto` 本地提交，未推送）：
+- **仓库 `.`**（分支 `feat/code-workspace-redesign`，代码 HEAD `d26f0ba`，文档 HEAD `593e473`；S1～S4 已按 `slice-auto` 本地提交，未推送）：
   - `[修改]` `packages/shared/src/code.ts`：`CodeAgentCapabilitiesDto` 增加可选 `modelPreferences` 快照（含 revision）。
   - `[修改]` `apps/server/src/routes/code.ts`：能力接口 fresh / cached / fallback 三分支统一附带偏好快照；不改偏好 PUT 逻辑。
   - `[新增]` `apps/web/src/components/CodeModelPanel.tsx`：桌面两栏、手机两步、搜索、收藏/隐藏、已隐藏分组、409/500 回滚、旧服务端回退。
@@ -91,5 +91,5 @@
 
 - **无数据库迁移**：回滚只需回退 Web/Hub 代码或部署上一版 Web 构建。
 - **共享契约可选字段**：旧前端/旧 Hub 不传/不读 `modelPreferences` 仍兼容；不影响会话、消息、审批与权限。
-- **代码回滚点**：S1 `ab19f9e`、S2 `a6e8e5a`、S3 `2c5e566`、S4 `04d4953`；S5 为文档与验证收口。
+- **代码回滚点**：S1 `ab19f9e`、S2 `a6e8e5a`、S3 `2c5e566`、S4 `04d4953`；审查回修 `bfe28c9`、`7236fa8`、`d26f0ba`；S5 文档收口 `c91fe9a`、`6bcf10a`、`593e473`。
 - **禁止**：自动 `git push`、合并主干、强推、`git reset --hard`；如需回滚由主人手动决定。
