@@ -67,7 +67,7 @@
 | 当前验收状态 | `自测通过（部分环境未就绪）` |
 | 当前关联审查报告状态 | M1 独立只读自审：`NO-GO` → 修复 `5112bf4`/`572a9fb` → 复评 `GO（条件）`，三个重要项已修复 |
 | 本轮改动摘要与人工前置项 | S10：新增 `04-NBot-模型能力目录-真机验收矩阵.md`；真实探测 Codex 8 模型、agy 25 模型、Claude 9 模型 + 清单 v1、OpenCode 44 模型（CLI 回退）；Cursor、CodeBuddy、dsh 标环境未就绪并给具体原因；Claude 清单真实拉取 14 模型（MIT）。自动化：worker 90/90、server 33/33、web 102/102，typecheck/lint/build 通过 |
-| 已启用外部降级占位 / 遗留说明 | 待人工补齐：Cursor SDK 安装/登录；CodeBuddy 登录；dsh ACP 登录；OpenCode provider 鉴权后复验 Context；原生 Claude 账号复验 Opus 4.6 双档；设置页与选择器真机点检 |
+| 已启用外部降级占位 / 遗留说明 | 待人工补齐：Cursor SDK 安装/登录；CodeBuddy 登录；dsh ACP 登录；OpenCode provider 鉴权后复验 Context；原生 Claude 暂不验证（用户无原生账号）；设置页与选择器真机点检 |
 | 下一轮续跑入口 | S10 证据已归档；等待真机环境补齐后复验，再进入 `wf-review` 终审 |
 | 更新日期 | 2026-12-10 |
 

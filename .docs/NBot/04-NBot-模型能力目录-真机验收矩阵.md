@@ -35,6 +35,6 @@
 1. **Cursor**：安装并登录 `@cursor/sdk`（或 `cursor-agent login`）后复验 Context（272K / 1M）与 Fast（标准 / 快速），确认 SDK 路径能真实透传。
 2. **WorkBuddy / CodeBuddy**：登录后复验模型目录、`context_window` 200K/1M、`fast-model` 作为独立模型带 Fast 标签。
 3. **dsh**：完成 `dsh --profile acp` 登录/配置后复验模型与档位写回。
-4. **Claude（原生账号）**：在非网关环境复验 Opus 4.6 双档 Context、Fast 两档与清单版本提示。
+4. **Claude（原生账号）**：用户暂无原生 Claude 账号，本轮**暂不验证**；本机为网关模型，Opus 4.6 双档 Context / Fast 待有原生环境再补。
 5. **OpenCode**：provider 元数据鉴权配置完成后复验 `limit.context` 展示；当前只确认 CLI 回退只列 ID。
 6. **UI 人工点检**：设置页「模型可见性」逐项开关、收藏置顶、排序、跨端同步，以及选择器 3 态/空态/过期提示，建议在桌面与手机端各点一次。
