@@ -106,6 +106,17 @@ async function resolveExecutable(command: string): Promise<string | null> {
   }
 }
 
+/** Windows cmd.exe 参数：含空格/引号的路径必须整体引号，否则 Program Files 会被截断 */
+function quoteCmdArg(value: string): string {
+  return /[\s"]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+function buildCmdCommandLine(command: string, args: string[]): string {
+  const tail = args.map(quoteCmdArg).join(' ');
+  // cmd.exe /c 需要外层再包一层引号；配合 windowsVerbatimArguments 使用
+  return `""${command}"${tail ? ` ${tail}` : ''}"`;
+}
+
 /** 运行 `<command> --version` 等探测命令；.cmd/.bat 通过 cmd.exe 转发 */
 async function runVersionCommand(
   command: string,
@@ -115,10 +126,15 @@ async function runVersionCommand(
     process.platform === 'win32' && /\.(cmd|bat)$/i.test(command);
   try {
     const { stdout, stderr } = isWinCmd
-      ? await execFileAsync('cmd.exe', ['/d', '/s', '/c', command, ...args], {
-          timeout: 5000,
-          windowsHide: true,
-        })
+      ? await execFileAsync(
+          'cmd.exe',
+          ['/d', '/s', '/c', buildCmdCommandLine(command, args)],
+          {
+            timeout: 5000,
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+          }
+        )
       : await execFileAsync(command, args, {
           timeout: 5000,
           windowsHide: true,
@@ -207,7 +223,11 @@ class AcpConnection {
       windowsHide: true,
     };
     this.child = isWinCmd
-      ? spawn('cmd.exe', ['/d', '/s', '/c', spec.command, ...spec.args], options)
+      ? spawn(
+          'cmd.exe',
+          ['/d', '/s', '/c', buildCmdCommandLine(spec.command, spec.args)],
+          { ...options, windowsVerbatimArguments: true }
+        )
       : spawn(spec.command, spec.args, {
           ...options,
           // POSIX 下建立独立进程组，便于关闭时整组回收
@@ -1387,14 +1407,20 @@ function extractModels(
     const categoryTag = String(record.category ?? '').toLowerCase();
     if (idTag !== 'model' && categoryTag !== 'model') continue;
     if (!Array.isArray(record.options)) continue;
-    for (const option of record.options) {
+    const pushOption = (option: unknown): void => {
       const optionRecord = asRecord(option);
-      if (!optionRecord) continue;
+      if (!optionRecord) return;
+      // dsh 等 ACP 会用 { group, options: [...] } 分组；递归展开，保留叶子值
+      if (Array.isArray(optionRecord.options)) {
+        for (const nested of optionRecord.options) pushOption(nested);
+        return;
+      }
       push(
         optionRecord.value ?? optionRecord.id,
         optionRecord.name ?? optionRecord.label ?? optionRecord.value
       );
-    }
+    };
+    for (const option of record.options) pushOption(option);
   }
   return models;
 }

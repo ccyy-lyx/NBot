@@ -9,13 +9,13 @@
 
 | 助手 | 本机版本 | 模型数 | 目录来源 | 档位观察 | 结论 |
 | --- | --- | --- | --- | --- | --- |
-| Codex | `codex-cli 0.175.0` | 8 | `codex-model-list` | 首批模型返回 `reasoning` + `speed`；0.175.0 无可写 Context 字段，按设计不生成假控件 | 通过 |
-| Cursor | `cursor-agent 2026.12.04`；`@cursor/sdk` 未安装/未登录 | 0 | — | SDK 子进程退出 `code=1`，返回 `CURSOR_SDK_UNAVAILABLE` | 环境未就绪 |
+| Codex | `codex-cli 0.175.0` | 8 | `codex-model-list` | 首批模型返回 `reasoning`（low/medium/high/xhigh/max/ultra）+ `speed`（standard/priority）；0.175.0 无可写 Context 字段，按设计不生成假控件 | 通过 |
+| Cursor | `cursor-agent 2026.12.04`；`@cursor/sdk 1.5.6` 已安装，CLI 已登录 | 363（CLI 变体） | `cursor-cli` | CLI 能列出模型；SDK 独立登录尚未完成（`Cursor.auth.status = logged-out`），当前只显示 CLI 模型，Context / Fast 仍不可用 | 部分通过（模型可列；SDK 登录待完成） |
 | Claude | `claude-agent-acp 0.115.1`；`claude --version 2.1.337` | 9 | `claude-manifest`（清单 v1，14 个模型，MIT） | ACP 模型 + T3 清单 Reasoning/Fast；Opus 5.5 固定 1M 标签；清单版本匹配不标 stale | 通过（本机为网关模型，原生 Opus 4.6 双档 Context 无法在本环境复核） |
-| WorkBuddy / CodeBuddy | `codebuddy 2.190.0` | 0 | `acp-session` | ACP 返回 `Authentication required`，未伪造模型 | 环境未就绪（未登录） |
+| WorkBuddy / CodeBuddy | `codebuddy 2.190.0`，已登录 | 17 | `acp-session` | `thought_level`（high/enabled）等原生选项；当前模型未声明 `context_window`，按“声明才显示”不伪造；`fast-model` 独立模型会带 Fast 标签 | 通过（按声明显示） |
 | agy | `1.5.27` | 25 | `acp-session` | 真实 ACP 模型列表；未从 ID 反推档位 | 通过 |
-| dsh | `0.2.2-rc.5` | 0 | — | ACP 子进程退出码 1，返回 `ACP 能力探测失败：ACP 子进程已退出（退出码 1）`；SDK 通道默认关闭 | 环境未就绪 |
-| OpenCode | `2.4.5` | 44 | `opencode-cli` | `/config/providers` 未返回模型，已回退 `opencode models`；只列 `provider/model` ID，无伪造档位 | 部分通过（CLI 回退；Context 未验证） |
+| dsh | `0.2.2-rc.5` | 11 | `acp-session` | `reasoning_effort`（off/low/high/max）；修复 Windows `.cmd` 路径空格与 `DSH_HOME` 后 ACP 可握手；原生模式/提问仍按 automation-only 标记不可用 | 通过（声明档位） |
+| OpenCode | `2.4.5`，已登录 OpenCode Go | 44 | `opencode-cli` | `/config/providers` 仍未返回模型，回退 `opencode models`；只列 `provider/model` ID，无伪造档位 | 部分通过（CLI 回退；Context 未验证） |
 
 ## 二、Claude 清单手动更新实测
 
@@ -32,9 +32,9 @@
 
 ## 四、仍需人工/环境补齐
 
-1. **Cursor**：安装并登录 `@cursor/sdk`（或 `cursor-agent login`）后复验 Context（272K / 1M）与 Fast（标准 / 快速），确认 SDK 路径能真实透传。
-2. **WorkBuddy / CodeBuddy**：登录后复验模型目录、`context_window` 200K/1M、`fast-model` 作为独立模型带 Fast 标签。
-3. **dsh**：完成 `dsh --profile acp` 登录/配置后复验模型与档位写回。
+1. **Cursor**：CLI 已登录、`@cursor/sdk` 已安装，但 SDK 使用独立登录存储（`Cursor.auth.status` 仍为 `logged-out`）。需执行一次 `Cursor.auth.login()`（不是 `cursor-agent login`）后复验 Context（272K / 1M）与 Fast。
+2. **WorkBuddy / CodeBuddy**：已登录并列出 17 个模型；当前模型未声明 `context_window`，后续在声明多档上下文的模型上复验 200K/1M 与写回。
+3. **dsh**：已修复并通过（11 个模型，`reasoning_effort` 可选 off/low/high/max）；原生模式/提问仍按 automation-only 不可用。
 4. **Claude（原生账号）**：用户暂无原生 Claude 账号，本轮**暂不验证**；本机为网关模型，Opus 4.6 双档 Context / Fast 待有原生环境再补。
-5. **OpenCode**：provider 元数据鉴权配置完成后复验 `limit.context` 展示；当前只确认 CLI 回退只列 ID。
+5. **OpenCode**：已登录 OpenCode Go，CLI 可列 44 个模型；`/config/providers` 仍未返回模型，Context 需后续复验。
 6. **UI 人工点检**：设置页「模型可见性」逐项开关、收藏置顶、排序、跨端同步，以及选择器 3 态/空态/过期提示，建议在桌面与手机端各点一次。

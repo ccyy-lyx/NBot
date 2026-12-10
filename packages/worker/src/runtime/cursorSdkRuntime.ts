@@ -140,13 +140,14 @@ function parseCursorCliModels(stdout: string): CodeAgentModelDto[] {
       continue;
     }
     if (/^(usage|options|available|models|error)\b/i.test(trimmed)) continue;
+    const match = trimmed.match(/^([^\s]+)\s+-\s+(.+)$/);
     const parts = trimmed.split(/\t+|\s{2,}/).map((part) => part.trim());
-    const id = parts[0];
+    const id = match?.[1] ?? parts[0];
     if (!id || seen.has(id)) continue;
     seen.add(id);
     models.push({
       id,
-      name: parts.slice(1).join(' ').trim() || id,
+      name: (match?.[2] ?? parts.slice(1).join(' ')).trim() || id,
     });
   }
   return models;
@@ -172,10 +173,16 @@ async function runCursorCliModels(
   let lastReason = 'Cursor CLI 不可用';
   for (const candidate of commands) {
     try {
+      const useShell =
+        process.platform === 'win32' &&
+        !/\.exe$/i.test(candidate.command) &&
+        !/[\\/]/.test(candidate.command);
       const result = await execFileAsync(candidate.command, candidate.args, {
         cwd,
         timeout: 8000,
         windowsHide: true,
+        // 仅裸命令（cursor-agent 的 .cmd 垫片）需要 shell；node.exe 测试注入路径不能包 shell
+        shell: useShell,
       });
       const models = parseCursorCliModels(
         `${result.stdout ?? ''}\n${result.stderr ?? ''}`
