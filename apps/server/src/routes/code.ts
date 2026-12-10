@@ -90,6 +90,7 @@ interface SessionJoinedRow {
   provider_meta: Record<string, unknown>;
   requested_permission_mode: CodePermissionMode | null;
   effective_permission_mode: CodePermissionMode | null;
+  archived_at: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -101,6 +102,17 @@ interface ModelPreferenceRow extends Record<string, unknown> {
   model_order: string[] | null;
   revision: number | string;
   updated_at: Date | string;
+}
+
+/** 归档/删除生命周期所需的会话裸字段 */
+interface LifecycleSessionRow extends Record<string, unknown> {
+  id: string;
+  project_id: string;
+  worker_node_id: string;
+  title: string;
+  agent_id: CodeAgentId;
+  status: CodeSessionStatus;
+  archived_at: Date | string | null;
 }
 
 /** 无记录时返回默认空偏好；revision=0 让前端首次保存可走 expectedRevision=0 */
@@ -390,6 +402,7 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
       : null,
     providerMeta,
     agentSwitchedAt: row.agent_switched_at ? toIso(row.agent_switched_at) : null,
+    archivedAt: row.archived_at ? toIso(row.archived_at) : null,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -799,10 +812,18 @@ export function registerCodeRoutes(
     '/api/v1/code/sessions',
     { preHandler: [guards.requireOwner] },
     async (request) => {
-      const query = request.query as { projectId?: string };
+      const query = request.query as {
+        projectId?: string;
+        archived?: string;
+      };
       const projectId = query.projectId
         ? UuidSchema.parse(query.projectId)
         : undefined;
+      const archivedOnly = query.archived === '1' || query.archived === 'true';
+      const archivedWhere = archivedOnly
+        ? 's.archived_at IS NOT NULL'
+        : 's.archived_at IS NULL';
+      const orderBy = archivedOnly ? 's.archived_at DESC' : 's.updated_at DESC';
 
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         projectId
@@ -810,24 +831,255 @@ export function registerCodeRoutes(
                     s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
-             WHERE s.project_id = $1
-             ORDER BY s.updated_at DESC`
+             WHERE s.project_id = $1 AND ${archivedWhere}
+             ORDER BY ${orderBy}`
           : `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
-             ORDER BY s.updated_at DESC`,
+             WHERE ${archivedWhere}
+             ORDER BY ${orderBy}`,
         projectId ? [projectId] : []
       );
       return createSuccess({ items: rows.map(toSessionDto) });
+    }
+  );
+
+  // 4.1 Code 会话软归档：只移出主列表，不停止运行、不删除历史
+  app.post(
+    '/api/v1/code/sessions/:id/archive',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const actor = request.authUser!.id;
+
+      await dbContext.withTransaction(async (tx) => {
+        const rows = await tx.query<LifecycleSessionRow>(
+          `SELECT s.id, s.project_id, p.worker_node_id, s.title, s.agent_id,
+                  s.status, s.archived_at
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+           WHERE s.id = $1
+           FOR UPDATE OF s`,
+          [id]
+        );
+        const session = rows[0];
+        if (!session) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: `Code session ${id} not found`,
+            userMessage: '未找到该 Code 会话',
+          });
+        }
+        if (session.status === 'running' || session.status === 'waiting_approval') {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `Cannot archive active code session ${id}`,
+            userMessage: '请先停止当前任务，再归档该会话',
+          });
+        }
+        if (session.archived_at) return;
+        await tx.query(
+          `UPDATE code_sessions SET archived_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [id]
+        );
+        await tx.query(
+          `INSERT INTO code_permission_audit
+             (worker_node_id, project_id, code_session_id, actor_user_id, event_type, metadata)
+           VALUES ($1, $2, $3, $4, 'code_session.archive', $5::jsonb)`,
+          [
+            session.worker_node_id,
+            session.project_id,
+            session.id,
+            actor,
+            JSON.stringify({
+              sessionId: session.id,
+              title: session.title,
+              agentId: session.agent_id,
+              previousStatus: session.status,
+              projectId: session.project_id,
+            }),
+          ]
+        );
+      });
+
+      const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
+                s.runtime_kind, s.runtime_impl, s.provider_meta,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      const dto = toSessionDto(loaded[0]);
+      workerHub.broadcastToOwner('code.session.archived', {
+        sessionId: id,
+        archivedAt: dto.archivedAt ?? null,
+      });
+      return createSuccess(dto);
+    }
+  );
+
+  // 4.2 恢复归档会话
+  app.post(
+    '/api/v1/code/sessions/:id/unarchive',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const actor = request.authUser!.id;
+
+      await dbContext.withTransaction(async (tx) => {
+        const rows = await tx.query<LifecycleSessionRow>(
+          `SELECT s.id, s.project_id, p.worker_node_id, s.title, s.agent_id,
+                  s.status, s.archived_at
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+           WHERE s.id = $1
+           FOR UPDATE OF s`,
+          [id]
+        );
+        const session = rows[0];
+        if (!session) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: `Code session ${id} not found`,
+            userMessage: '未找到该 Code 会话',
+          });
+        }
+        if (!session.archived_at) return;
+        await tx.query(
+          `UPDATE code_sessions SET archived_at = NULL, updated_at = NOW() WHERE id = $1`,
+          [id]
+        );
+        await tx.query(
+          `INSERT INTO code_permission_audit
+             (worker_node_id, project_id, code_session_id, actor_user_id, event_type, metadata)
+           VALUES ($1, $2, $3, $4, 'code_session.unarchive', $5::jsonb)`,
+          [
+            session.worker_node_id,
+            session.project_id,
+            session.id,
+            actor,
+            JSON.stringify({
+              sessionId: session.id,
+              title: session.title,
+              agentId: session.agent_id,
+              previousStatus: session.status,
+              projectId: session.project_id,
+            }),
+          ]
+        );
+      });
+
+      const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
+                s.runtime_kind, s.runtime_impl, s.provider_meta,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.created_at, s.updated_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE s.id = $1`,
+        [id]
+      );
+      const dto = toSessionDto(loaded[0]);
+      workerHub.broadcastToOwner('code.session.unarchived', {
+        sessionId: id,
+        archivedAt: null,
+      });
+      return createSuccess(dto);
+    }
+  );
+
+  // 4.3 永久删除：仅允许已归档；消息/事件/审批/提问由外键级联删除，审计保留
+  app.delete(
+    '/api/v1/code/sessions/:id',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const actor = request.authUser!.id;
+
+      await dbContext.withTransaction(async (tx) => {
+        const rows = await tx.query<LifecycleSessionRow>(
+          `SELECT s.id, s.project_id, p.worker_node_id, s.title, s.agent_id,
+                  s.status, s.archived_at
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+           WHERE s.id = $1
+           FOR UPDATE OF s`,
+          [id]
+        );
+        const session = rows[0];
+        if (!session) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: `Code session ${id} not found`,
+            userMessage: '未找到该 Code 会话',
+          });
+        }
+        if (session.status === 'running' || session.status === 'waiting_approval') {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `Cannot delete active code session ${id}`,
+            userMessage: '请先停止当前任务，再删除该会话',
+          });
+        }
+        if (!session.archived_at) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `Code session ${id} is not archived`,
+            userMessage: '请先归档，再从「已归档」中永久删除',
+          });
+        }
+        await tx.query(
+          `INSERT INTO code_permission_audit
+             (worker_node_id, project_id, code_session_id, actor_user_id, event_type, metadata)
+           VALUES ($1, $2, $3, $4, 'code_session.delete', $5::jsonb)`,
+          [
+            session.worker_node_id,
+            session.project_id,
+            session.id,
+            actor,
+            JSON.stringify({
+              sessionId: session.id,
+              title: session.title,
+              agentId: session.agent_id,
+              previousStatus: session.status,
+              projectId: session.project_id,
+              archivedAt:
+                session.archived_at instanceof Date
+                  ? session.archived_at.toISOString()
+                  : session.archived_at,
+            }),
+          ]
+        );
+        await tx.query(`DELETE FROM code_sessions WHERE id = $1`, [id]);
+      });
+
+      workerHub.broadcastToOwner('code.session.deleted', { sessionId: id });
+      return createSuccess({ deletedId: id });
     }
   );
 

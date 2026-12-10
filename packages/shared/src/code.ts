@@ -464,6 +464,8 @@ export interface CodeSessionDto {
   /** 脱敏后的 provider 元数据（严禁含 token/凭据） */
   providerMeta?: Record<string, unknown>;
   agentSwitchedAt?: string | null;
+  /** 软归档时间；null = 未归档 */
+  archivedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
