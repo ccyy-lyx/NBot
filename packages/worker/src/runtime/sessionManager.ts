@@ -310,6 +310,14 @@ export class SessionManager {
     void reason;
   }
 
+  /**
+   * 瞬时断线重连后恢复可用：只复位「永久关闭」标记，不改其它生命周期语义。
+   * 永久停机不调用本方法，仍保持关闭。
+   */
+  public reopen(): void {
+    this.closed = false;
+  }
+
   /** 立即触发到期的空闲回收（测试用；生产由定时器驱动） */
   public async sweepIdle(): Promise<string[]> {
     const now = this.now();

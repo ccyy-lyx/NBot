@@ -333,6 +333,10 @@ export class WorkerClient {
         this.connected = true;
         this.reconnectAttempt = 0;
 
+        // 断线时 closeAll 会把会话管理器标记为永久关闭；重连成功后必须复位，
+        // 否则之后所有新建/续接会话都会报「本地 Worker 已断开」。永久停机不重连，不受影响。
+        this.sessionManager.reopen();
+
         this.sendRaw({
           type: 'worker.hello',
           payload: {

@@ -436,6 +436,34 @@ describe('S1 运行时契约：三轮上下文、恢复、单轮并发、审批/
     expect(normalized.kind).toBe('tool_call');
   });
 
+  it('瞬时断线后 reopen 可继续开会话；未 reopen 时仍报永久关闭', async () => {
+    const { runtime } = makeMockRuntime();
+    const manager = new SessionManager();
+    await manager.open(runtime, optionsFor('s5'));
+    await manager.closeAll('worker disconnected');
+
+    await expect(manager.open(runtime, optionsFor('s5'))).rejects.toMatchObject({
+      code: 'SESSION_MANAGER_CLOSED',
+    });
+
+    manager.reopen();
+    const reopened = await manager.open(runtime, optionsFor('s5'));
+    expect(reopened.externalRef).toBeTruthy();
+
+    // 永久停机语义不变：closeAll 后不 reopen 仍拒绝派活
+    await manager.closeAll('worker stopped');
+    await expect(
+      (async () => {
+        for await (const _ev of manager.runTurn('s5', {
+          text: '停机后不应执行',
+          workflowSkill: 'none',
+        })) {
+          // 不应产生任何事件
+        }
+      })()
+    ).rejects.toMatchObject({ code: 'SESSION_MANAGER_CLOSED' });
+  });
+
   it('resumeSession 引用失效时显式报错，不静默新建', async () => {
     const { runtime } = makeMockRuntime();
     const manager = new SessionManager();
