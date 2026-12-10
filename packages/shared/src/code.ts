@@ -791,6 +791,8 @@ export type CodeQuestionAnswerReq = z.infer<
 export const CodeEventsQuerySchema = z.object({
   afterSeq: z.coerce.number().int().min(0).default(0),
   limit: z.coerce.number().int().min(1).max(500).default(200),
+  /** 指定事件 ID 时只返回该条（用于按需加载完整输出） */
+  eventId: z.string().trim().max(128).optional(),
 });
 export type CodeEventsQuery = z.infer<typeof CodeEventsQuerySchema>;
 

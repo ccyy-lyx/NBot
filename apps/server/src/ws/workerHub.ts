@@ -20,6 +20,7 @@ import {
   type CodeMessageEventItem,
   type CodeStreamEventDto,
   type CodeStreamEventKind,
+  type CodeToolMeta,
 } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
@@ -28,8 +29,53 @@ import type { ClientHub } from './clientHub.js';
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
 const RPC_TIMEOUT_MS = 20_000;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
+const MAX_EVENT_TEXT_BYTES = 64 * 1024;
+const MAX_EVENT_DIFF_BYTES = 256 * 1024;
+const MAX_SUMMARY_DETAIL_CHARS = 8 * 1024;
+const WORKFLOW_PREAMBLE_MARKER = '【NBot 内置编程工作流运行时指令';
+const WORKFLOW_USER_TASK_MARKER = '【主人原始任务指令】';
 const OFFLINE_INTERRUPT_NOTICE =
   '因开发电脑离线已中断，请检查本地改动后决定是否重试';
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * 防御层：运行时若把注入的工作流前言当作正文回传，从气泡与事件里移除。
+ * 只移除 NBot 自己生成的固定标记段，不误删正常回答。
+ */
+export function stripInjectedPreamble(text: string): string {
+  if (!text.includes(WORKFLOW_PREAMBLE_MARKER)) return text;
+  const start = text.indexOf(WORKFLOW_PREAMBLE_MARKER);
+  const endMarker = text.indexOf(WORKFLOW_USER_TASK_MARKER, start);
+  const end =
+    endMarker >= 0
+      ? endMarker + WORKFLOW_USER_TASK_MARKER.length
+      : text.length;
+  return `${text.slice(0, start)}${text.slice(end)}`.trim();
+}
+
+/** 按事件类型截断内容；消息摘要只保留 8KB 预览，完整内容按 eventId 读取 */
+export function capStreamContent(
+  text: string,
+  kind: CodeStreamEventKind,
+  toolKind?: string
+): { text: string; truncated: boolean; originalBytes?: number } {
+  if (!text) return { text, truncated: false };
+  const limit =
+    kind === 'diff' || toolKind === 'file'
+      ? MAX_EVENT_DIFF_BYTES
+      : MAX_EVENT_TEXT_BYTES;
+  if (text.length <= limit) return { text, truncated: false };
+  return {
+    text: `${text.slice(0, limit)}\n…[已截断]`,
+    truncated: true,
+    originalBytes: Buffer.byteLength(text, 'utf8'),
+  };
+}
 
 interface PendingRpc {
   resolve: (data: unknown) => void;
@@ -676,43 +722,80 @@ export class WorkerHub {
     ).includes(rawKind as CodeStreamEventKind)
       ? (rawKind as CodeStreamEventKind)
       : 'tool_call';
-    const content = String(payload.content ?? '');
+    const rawContent = String(payload.content ?? '');
     const eventId =
       typeof payload.eventId === 'string' && payload.eventId.trim()
         ? payload.eventId.trim().slice(0, 128)
         : `hub-${crypto.randomUUID()}`;
     const timestamp = new Date().toISOString();
     const isTerminal = kind === 'done' || kind === 'error';
+    const toolPayload = asObject(asObject(payload.payload)?.tool);
+    const toolMeta =
+      toolPayload && typeof toolPayload.kind === 'string'
+        ? (toolPayload as unknown as CodeToolMeta)
+        : undefined;
+    const toolKind = toolMeta?.kind;
+    // 注入前言只可能出现在 text；防御运行时把它当正文回传
+    const content = kind === 'text' ? stripInjectedPreamble(rawContent) : rawContent;
 
     let buf = this.sessionBuffers.get(sessionId);
     if (!buf) {
       buf = { text: '', events: [] };
       this.sessionBuffers.set(sessionId, buf);
     }
-    if (kind === 'thought' || kind === 'tool_call' || kind === 'diff') {
+    const capped = capStreamContent(content, kind, toolKind);
+    if (
+      kind === 'thought' ||
+      kind === 'tool_call' ||
+      kind === 'diff' ||
+      kind === 'error'
+    ) {
       if (buf.events.length < 200) {
         buf.events.push({
           kind,
-          detail: content.slice(0, 4000),
+          eventId,
+          title: typeof payload.title === 'string' ? payload.title : undefined,
+          detail: capped.text.slice(0, MAX_SUMMARY_DETAIL_CHARS),
+          commandText:
+            typeof payload.commandText === 'string'
+              ? payload.commandText.slice(0, 2048)
+              : undefined,
           targetPath:
             typeof payload.targetPath === 'string'
               ? payload.targetPath
               : undefined,
+          tool: toolMeta,
           timestamp,
         });
       }
     } else if (kind === 'text') {
       if (buf.text.length < MAX_STREAM_BUFFER_BYTES) {
-        buf.text += content.slice(0, MAX_STREAM_BUFFER_BYTES - buf.text.length);
+        buf.text += capped.text.slice(
+          0,
+          MAX_STREAM_BUFFER_BYTES - buf.text.length
+        );
       }
     }
 
-    const finalText = isTerminal ? (content || buf.text).trim() : content;
+    const finalCapped =
+      isTerminal && !capped.text
+        ? capStreamContent(buf.text, 'text')
+        : capped;
+    const finalText = isTerminal ? finalCapped.text.trim() : finalCapped.text;
     const bufferedEvents = isTerminal ? buf.events : [];
     const extRef =
       typeof payload.externalSessionRef === 'string'
         ? payload.externalSessionRef
         : null;
+
+    const storedDiffText =
+      typeof payload.diffText === 'string'
+        ? capStreamContent(payload.diffText, 'diff').text
+        : undefined;
+    const storedCommandText =
+      typeof payload.commandText === 'string'
+        ? payload.commandText.slice(0, 2048)
+        : undefined;
 
     // 事务内锁定会话行后分配游标：同会话并发帧严格串行，eventId 幂等去重
     const persisted = await this.dbContext.withTransaction(async (tx) => {
@@ -743,10 +826,16 @@ export class WorkerHub {
             ? (payload.payload as Record<string, unknown>)
             : {}),
           content: finalText,
+          ...(finalCapped.truncated
+            ? {
+                truncated: true,
+                originalBytes: finalCapped.originalBytes,
+              }
+            : {}),
           title: payload.title,
           targetPath: payload.targetPath,
-          diffText: payload.diffText,
-          commandText: payload.commandText,
+          diffText: storedDiffText,
+          commandText: storedCommandText,
           externalSessionRef: extRef ?? undefined,
         };
         await tx.query(
@@ -853,14 +942,16 @@ export class WorkerHub {
       title: typeof payload.title === 'string' ? payload.title : undefined,
       targetPath:
         typeof payload.targetPath === 'string' ? payload.targetPath : undefined,
-      diffText:
-        typeof payload.diffText === 'string' ? payload.diffText : undefined,
-      commandText:
-        typeof payload.commandText === 'string' ? payload.commandText : undefined,
-      payload:
-        typeof payload.payload === 'object' && payload.payload
+      diffText: storedDiffText,
+      commandText: storedCommandText,
+      payload: {
+        ...(typeof payload.payload === 'object' && payload.payload
           ? (payload.payload as Record<string, unknown>)
-          : undefined,
+          : {}),
+        ...(finalCapped.truncated
+          ? { truncated: true, originalBytes: finalCapped.originalBytes }
+          : {}),
+      },
       runId: typeof payload.runId === 'string' ? payload.runId : null,
       providerItemId:
         typeof payload.providerItemId === 'string'

@@ -47,7 +47,7 @@
 | 编号 | 功能模块分组 | 切片标题 | 仓库/端 | 前置依赖 | 做完你能看到/点到什么（人话效果与黄金样例） | 状态 | 验收证据（日期/命令/结果） |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | S1 | M1 消息呈现 | Worker 事件归一化与注入抑制 | `packages/shared`、`packages/worker` | — | Codex 注入提示不再当正文；命令/文件/MCP/搜索事件带工具类型、状态、耗时与脱敏摘要（黄金样例 11/13） | 自测通过 | 2026-12-10：`npx vitest run packages/worker/tests/codexAppServerRuntime.test.ts packages/worker/tests/cursorSdkRuntime.test.ts` 22/22 通过；`npm run typecheck --workspace @nbot/worker` 退出码 0 |
-| S2 | M1 消息呈现 | Hub 事件落盘、注入清洗与长内容上限 | `apps/server` | S1 | 消息事件带工具元数据；注入前言被二次清洗；命令 64KB / Diff 256KB 截断，可按 `eventId` 读取完整内容（黄金样例 11/13） | 待开工 | — |
+| S2 | M1 消息呈现 | Hub 事件落盘、注入清洗与长内容上限 | `apps/server` | S1 | 消息事件带工具元数据；注入前言被二次清洗；命令 64KB / Diff 256KB 截断，可按 `eventId` 读取完整内容（黄金样例 11/13） | 自测通过 | 2026-12-10：`npx vitest run apps/server/tests/codeStreamSanitize.test.ts apps/server/tests/codeRuntimeStream.test.ts` 6/6 通过；`npm run typecheck --workspace @nbot/server` 退出码 0 |
 | S3 | M1 消息呈现 | Web 执行摘要 + 时间线 + 结果卡 | `apps/web` | S2 | 发一轮「看目录 + 改文件」，默认只看到正文和一条折叠摘要；展开有命令/Diff/MCP/搜索/错误卡，手机不溢出（黄金样例 11/13） | 待开工 | — |
 | S4 | M2 输入区 | 两层布局 + 键盘契约 | `apps/web` | — | 1280/1440/1920 与 390px 下输入框完整可读；附件/技能/工作区/模型/语音/发送分层；Enter 发送、Shift+Enter 换行、输入法不误发（黄金样例 11） | 待开工 | — |
 | S5 | M3 会话生命周期 | 归档/恢复/永久删除后端 | `apps/server` | — | 归档后从主列表消失、可在已归档恢复；永久删除二次确认后清记录；运行中被拦下；审计可查（黄金样例 12/13） | 待开工 | — |

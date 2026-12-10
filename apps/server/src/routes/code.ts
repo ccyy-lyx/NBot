@@ -1979,17 +1979,7 @@ export function registerCodeRoutes(
         });
       }
 
-      const rows = await dbContext.query<CodeSessionEventRow>(
-        `SELECT seq, event_id, kind, payload, run_id, provider_item_id, parent_id, created_at
-         FROM code_session_events
-         WHERE code_session_id = $1 AND seq > $2
-         ORDER BY seq ASC
-         LIMIT $3`,
-        [id, query.afterSeq, query.limit + 1]
-      );
-      const hasMore = rows.length > query.limit;
-      const visible = hasMore ? rows.slice(0, query.limit) : rows;
-      const items: CodeStreamEventDto[] = visible.map((row) => {
+      const toEventDto = (row: CodeSessionEventRow): CodeStreamEventDto => {
         const payload = row.payload ?? {};
         return {
           sessionId: id,
@@ -2016,7 +2006,44 @@ export function registerCodeRoutes(
           parentId: row.parent_id,
           timestamp: toIso(row.created_at),
         };
-      });
+      };
+
+      // 单事件按需读取：长输出不在消息摘要里重复传输，点开时再取
+      if (query.eventId) {
+        const single = await dbContext.query<CodeSessionEventRow>(
+          `SELECT seq, event_id, kind, payload, run_id, provider_item_id, parent_id, created_at
+           FROM code_session_events
+           WHERE code_session_id = $1 AND event_id = $2
+           LIMIT 1`,
+          [id, query.eventId]
+        );
+        if (single.length === 0) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: `Code event ${query.eventId} not found`,
+            userMessage: '未找到该事件，可能已被清理',
+          });
+        }
+        const item = toEventDto(single[0]);
+        return createSuccess({
+          items: [item],
+          lastSeq: item.seq,
+          hasMore: false,
+        } satisfies CodeStreamReplayDto);
+      }
+
+      const rows = await dbContext.query<CodeSessionEventRow>(
+        `SELECT seq, event_id, kind, payload, run_id, provider_item_id, parent_id, created_at
+         FROM code_session_events
+         WHERE code_session_id = $1 AND seq > $2
+         ORDER BY seq ASC
+         LIMIT $3`,
+        [id, query.afterSeq, query.limit + 1]
+      );
+      const hasMore = rows.length > query.limit;
+      const visible = hasMore ? rows.slice(0, query.limit) : rows;
+      const items: CodeStreamEventDto[] = visible.map(toEventDto);
       const dto: CodeStreamReplayDto = {
         items,
         lastSeq: items.length > 0 ? items[items.length - 1].seq : query.afterSeq,
