@@ -337,6 +337,115 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
     }
   });
 
+  it('会话内点「默认模型（由助手决定）」会 PATCH 空 modelId 清空服务端模型', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/settings') && method === 'PATCH') {
+          patchBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          );
+          return json({ ...makeSession(), modelId: null, updatedAt: new Date().toISOString() });
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [makeSession()] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(
+        within(dialog).getByRole('button', {
+          name: /默认模型（由助手决定）/,
+        })
+      );
+      await waitFor(() => {
+        expect(patchBodies).toContainEqual(
+          expect.objectContaining({ modelId: '' })
+        );
+      });
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('切换 Agent 未应用时点模型只提示先应用，不按旧 Agent 提交', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/settings') && method === 'PATCH') {
+          patchBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          );
+          return json(makeSession());
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [makeSession()] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(
+        within(dialog).getByRole('button', { name: '选择 Claude Code' })
+      );
+      expect(
+        within(dialog).getByText(
+          '先点下方「应用设置」完成 Agent 切换，再选模型/档位。'
+        )
+      ).toBeInTheDocument();
+      expect(patchBodies).toHaveLength(0);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it('390px 会话内模型选择器走「先模型后档位」两步，完成关闭内层弹层', async () => {
     const user = userEvent.setup();
     const originalWidth = window.innerWidth;

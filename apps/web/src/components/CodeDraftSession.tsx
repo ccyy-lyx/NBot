@@ -78,6 +78,8 @@ export interface CodeDraftSessionProps {
     patch: CodeModelPreferencePatch,
     expectedRevision: number
   ) => Promise<CodeModelPreferencesDto>;
+  /** 跳转设置页「模型可见性」 */
+  onManageModelVisibility?: () => void;
 }
 
 function makeClientMsgId(): string {
@@ -126,6 +128,7 @@ export function CodeDraftSession({
   onCreateAndSend,
   onLoadCapabilities,
   onSaveModelPreferences,
+  onManageModelVisibility,
 }: CodeDraftSessionProps) {
   const projects = useMemo(() => status?.projects ?? [], [status]);
   const [projectId, setProjectId] = useState(initialProjectId ?? '');
@@ -258,7 +261,11 @@ export function CodeDraftSession({
       .catch((err) => {
         if (!cancelled) {
           setCapError(
-            err instanceof Error ? err.message : '读取模型目录失败，请稍后重试'
+            err instanceof ApiClientError
+              ? err.userMessage
+              : err instanceof Error
+                ? err.message
+                : '读取模型目录失败，请稍后重试'
           );
         }
       })
@@ -290,13 +297,17 @@ export function CodeDraftSession({
     const fallback =
       models.find((model) => !model.hidden && model.favorite) ??
       models.find((model) => !model.hidden) ??
-      models[0];
+      null;
     const target = current ?? fallback;
     if (target && target.id !== modelId) {
       setModelId(target.id);
       setModelOptions(
         defaultSelectionsForModel(target, currentAgent?.reasoningEfforts)
       );
+    } else if (!target && modelId && !models.some((model) => model.id === modelId)) {
+      // 所有模型都被隐藏时不要强行选 models[0]；回落到“默认模型”
+      setModelId('');
+      setModelOptions([]);
     }
   }, [models, modelId, modelOptions.length, currentAgent?.reasoningEfforts]);
 
@@ -313,7 +324,11 @@ export function CodeDraftSession({
       setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
     } catch (err) {
       setCapError(
-        err instanceof Error ? err.message : '刷新模型目录失败，请稍后重试'
+        err instanceof ApiClientError
+          ? err.userMessage
+          : err instanceof Error
+            ? err.message
+            : '刷新模型目录失败，请稍后重试'
       );
     } finally {
       setCapLoading(false);
@@ -725,6 +740,7 @@ export function CodeDraftSession({
                           }
                         : undefined
                     }
+                    onManageVisibility={onManageModelVisibility}
                     onPreferencesSaved={(saved) => {
                       setCapsByAgent((prev) => {
                         const currentCaps = prev[agentId] ?? capabilities;

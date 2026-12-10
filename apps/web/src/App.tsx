@@ -2494,6 +2494,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               draftRuntimeKind={codeDraftRuntimeKind}
               onAddWorkspace={handleOpenAddWorkspace}
               onCreateDraftSession={handleCreateDraftSession}
+              onManageModelVisibility={() => navigate('/settings')}
               api={api}
               status={codeStatus}
               sessions={codeSessions}

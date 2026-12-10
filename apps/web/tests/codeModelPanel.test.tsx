@@ -185,6 +185,99 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
     expect(screen.getByRole('button', { name: 'GPT Sol' })).toBeInTheDocument();
   });
 
+  it('agy 组行在设置页已隐藏一档时，收藏仍按整组全量 ID 生效', async () => {
+    const user = userEvent.setup();
+    const agyModels: CodeAgentModelDto[] = [
+      { id: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+      { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+      { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+    ];
+    const agyPreferences: CodeModelPreferencesDto = {
+      ...preferences,
+      agentId: 'agy',
+      hiddenModels: ['gemini-4-neon-high'],
+    };
+    const onSavePreferences = vi.fn(async (patch: CodeModelPreferencePatch) => ({
+      ...agyPreferences,
+      ...patch,
+      revision: 3,
+    }));
+    render(
+      <CodeModelPanel
+        agentId="agy"
+        agentName="agy"
+        models={agyModels}
+        preferences={agyPreferences}
+        selectedModelId="gemini-4-neon-medium"
+        selections={[]}
+        onSelect={() => undefined}
+        onSavePreferences={onSavePreferences}
+        isCompact={false}
+      />
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: '收藏 Gemini 4 Neon' })
+    );
+    expect(onSavePreferences).toHaveBeenCalledWith(
+      {
+        hiddenModels: ['gemini-4-neon-high'],
+        favoriteModels: [
+          'gemini-4-neon-low',
+          'gemini-4-neon-medium',
+          'gemini-4-neon-high',
+        ],
+        modelOrder: [],
+      },
+      2
+    );
+  });
+
+  it('键盘方向键可在模型之间移动焦点', async () => {
+    const user = userEvent.setup();
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={() => undefined}
+        isCompact={false}
+      />
+    );
+
+    const sol = screen.getByRole('button', { name: 'GPT Sol' });
+    const luna = screen.getByRole('button', { name: 'GPT Luna' });
+    sol.focus();
+    await user.keyboard('{ArrowDown}');
+    expect(luna).toHaveFocus();
+    await user.keyboard('{ArrowUp}');
+    expect(sol).toHaveFocus();
+  });
+
+  it('点击「管理模型可见性」交给父级跳转设置页', async () => {
+    const user = userEvent.setup();
+    const onManageVisibility = vi.fn();
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={() => undefined}
+        onManageVisibility={onManageVisibility}
+        isCompact={false}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '管理模型可见性' }));
+    expect(onManageVisibility).toHaveBeenCalledTimes(1);
+  });
+
   it('409 冲突时回滚收藏并提示刷新，不静默覆盖', async () => {
     const user = userEvent.setup();
     const onRefresh = vi.fn();
@@ -226,7 +319,11 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
     const user = userEvent.setup();
     const onSelect = vi.fn();
     const onSavePreferences = vi.fn(async () => {
-      throw new Error('网络暂时不可用');
+      throw new ApiClientError(500, {
+        code: 'INTERNAL',
+        message: 'Internal Server Error',
+        userMessage: '网络不太顺畅，请稍后再试',
+      });
     });
     render(
       <CodeModelPanel
@@ -243,7 +340,9 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
     );
 
     await user.click(screen.getByRole('button', { name: '隐藏 GPT Luna' }));
-    expect(await screen.findByText('网络暂时不可用')).toBeInTheDocument();
+    expect(
+      await screen.findByText('网络不太顺畅，请稍后再试')
+    ).toBeInTheDocument();
     expect(
       screen.getByRole('button', { name: 'GPT Luna' })
     ).toBeInTheDocument();
@@ -251,6 +350,46 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
     expect(onSelect).toHaveBeenCalledWith('gpt-sol', [
       { id: 'reasoningEffort', value: 'high' },
     ]);
+  });
+
+  it('旧服务端 409 后会重新读取偏好，避免卡在旧 revision', async () => {
+    const user = userEvent.setup();
+    const onLoadPreferences = vi.fn(async () => ({
+      ...preferences,
+      revision: 2,
+    }));
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT',
+        message: 'conflict',
+        userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
+      });
+    });
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={null}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={() => undefined}
+        onLoadPreferences={onLoadPreferences}
+        onSavePreferences={onSavePreferences}
+        isCompact={false}
+      />
+    );
+
+    await waitFor(() => {
+      expect(onLoadPreferences).toHaveBeenCalledTimes(1);
+    });
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    await waitFor(() => {
+      expect(onLoadPreferences).toHaveBeenCalledTimes(2);
+    });
+    expect(
+      screen.getByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作')
+    ).toBeInTheDocument();
   });
 
   it('旧服务端无偏好快照时按需读取一次，保存沿用读取到的 revision', async () => {

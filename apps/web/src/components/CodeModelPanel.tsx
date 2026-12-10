@@ -10,7 +10,13 @@ import {
   Search,
   Star,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import type {
   CodeAgentCatalogMetaDto,
   CodeAgentId,
@@ -22,7 +28,6 @@ import type {
 import { ApiClientError } from '../lib/api';
 import {
   emptyModelPreferences,
-  hasAllIds,
   matchesModelQuery,
   sortModelsForPicker,
   toggleIds,
@@ -32,6 +37,7 @@ import {
   agyModelDisplay,
   findAgyThinkingGroup,
   groupAgyThinkingModels,
+  parseAgyThinkingModel,
   type AgyThinkingGroup,
   type CodeModelDisplayRow,
 } from '../lib/codeModelVariants';
@@ -68,12 +74,34 @@ export interface CodeModelPanelProps {
   onPreferencesSaved?: (preferences: CodeModelPreferencesDto) => void;
   /** 手机第二步「完成」：关闭外层弹层；不传时回到第一步，便于独立测试 */
   onFinish?: () => void;
+  /** 跳转设置页「模型可见性」；不传时不显示入口 */
+  onManageVisibility?: () => void;
 }
 
-function rowIds(row: CodeModelDisplayRow): string[] {
-  return row.kind === 'group'
-    ? row.group.levels.map((level) => level.model.id)
-    : [row.model.id];
+function rowIds(
+  row: CodeModelDisplayRow,
+  allModels: readonly CodeAgentModelDto[]
+): string[] {
+  if (row.kind === 'single') return [row.model.id];
+  // 设置页可能已单独隐藏组内某一档，整组操作必须从全量目录取 ID，不能用过滤后的 levels
+  const ids = allModels
+    .filter((model) => parseAgyThinkingModel(model)?.baseId === row.group.key)
+    .map((model) => model.id);
+  return ids.length > 0
+    ? ids
+    : row.group.levels.map((level) => level.model.id);
+}
+
+function rowFlag(
+  row: CodeModelDisplayRow,
+  allModels: readonly CodeAgentModelDto[],
+  flag: 'favorite' | 'hidden'
+): boolean {
+  const ids = rowIds(row, allModels);
+  return (
+    ids.length > 0 &&
+    ids.every((id) => Boolean(allModels.find((model) => model.id === id)?.[flag]))
+  );
 }
 
 function rowLabel(row: CodeModelDisplayRow): string {
@@ -112,6 +140,7 @@ export function CodeModelPanel({
   onLoadPreferences,
   onPreferencesSaved,
   onFinish,
+  onManageVisibility,
 }: CodeModelPanelProps) {
   const detectedCompact = useIsCompactViewport();
   const compact = isCompact ?? detectedCompact;
@@ -162,6 +191,25 @@ export function CodeModelPanel({
     setSaveError(null);
   }, [agentId]);
 
+  /** 409 后旧服务端不会随能力目录返回新快照，需要主动再读一次偏好 */
+  const reloadPreferences = async () => {
+    if (!onLoadPreferences) return;
+    setPreferencesLoading(true);
+    try {
+      const loaded = await onLoadPreferences();
+      if (loaded) {
+        setLocalPreferences(loaded);
+        setPreferencesUnavailable(false);
+      } else {
+        setPreferencesUnavailable(true);
+      }
+    } catch {
+      setPreferencesUnavailable(true);
+    } finally {
+      setPreferencesLoading(false);
+    }
+  };
+
   const effectivePreferences = useMemo(
     () => localPreferences ?? preferences ?? emptyModelPreferences(agentId),
     [localPreferences, preferences, agentId]
@@ -174,6 +222,8 @@ export function CodeModelPanel({
     !preferencesUnavailable &&
     !preferencesLoading;
   const decoratedModels = useMemo(() => {
+    // 旧服务端没有偏好快照时，保留 DTO 自带的 hidden/favorite/order，不能静默抹掉
+    if (!preferencesReady) return models;
     const hidden = new Set(effectivePreferences.hiddenModels);
     const favorite = new Set(effectivePreferences.favoriteModels);
     const orderIndex = new Map(
@@ -187,7 +237,7 @@ export function CodeModelPanel({
         ? { order: orderIndex.get(model.id) ?? 0 }
         : { order: undefined }),
     }));
-  }, [models, effectivePreferences]);
+  }, [models, effectivePreferences, preferencesReady]);
   const selectedModel = useMemo(
     () => models.find((model) => model.id === selectedModelId) ?? null,
     [models, selectedModelId]
@@ -238,10 +288,15 @@ export function CodeModelPanel({
     ? agyModelDisplay(selectedModel, agentId)
     : null;
   const modelCount = decoratedModels.length;
-  const selectedHidden = selectedModel
-    ? effectivePreferences.hiddenModels.includes(selectedModel.id) ||
-      Boolean(selectedGroup && hasAllIds(effectivePreferences.hiddenModels, selectedGroup.levels.map((level) => level.model.id)))
-    : false;
+  const selectedHidden = selectedGroup
+    ? selectedGroup.levels.every(
+        (level) =>
+          decoratedModels.find((model) => model.id === level.model.id)?.hidden
+      )
+    : Boolean(
+        selectedModel &&
+          decoratedModels.find((model) => model.id === selectedModel.id)?.hidden
+      );
 
   const applyPatch = async (patch: Partial<CodeModelPreferencePatch>) => {
     if (disabled || saving || !canManagePreferences) return;
@@ -264,10 +319,16 @@ export function CodeModelPanel({
       setLocalPreferences(previous);
       if (err instanceof ApiClientError && err.status === 409) {
         setSaveError('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
+        preferenceLoadRef.current = null;
+        void reloadPreferences();
         onRefresh?.();
       } else {
         setSaveError(
-          err instanceof Error ? err.message : '保存模型设置失败，请重试'
+          err instanceof ApiClientError
+            ? err.userMessage
+            : err instanceof Error
+              ? err.message
+              : '保存模型设置失败，请重试'
         );
       }
     } finally {
@@ -276,21 +337,21 @@ export function CodeModelPanel({
   };
 
   const toggleFavorite = (row: CodeModelDisplayRow) => {
-    const ids = rowIds(row);
+    const ids = rowIds(row, decoratedModels);
     void applyPatch({
       favoriteModels: toggleIds(effectivePreferences.favoriteModels, ids),
     });
   };
 
   const toggleHidden = (row: CodeModelDisplayRow) => {
-    const ids = rowIds(row);
+    const ids = rowIds(row, decoratedModels);
     void applyPatch({
       hiddenModels: toggleIds(effectivePreferences.hiddenModels, ids),
     });
   };
 
   const restoreRow = (row: CodeModelDisplayRow) => {
-    const ids = rowIds(row);
+    const ids = rowIds(row, decoratedModels);
     void applyPatch({
       hiddenModels: effectivePreferences.hiddenModels.filter(
         (id) => !ids.includes(id)
@@ -340,15 +401,36 @@ export function CodeModelPanel({
     onSelect(selectedModel.id, next);
   };
 
+  const handleNavKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>('[data-nav-item]')
+    ).filter((item) => !item.hasAttribute('disabled'));
+    if (items.length === 0) return;
+    const active = document.activeElement as HTMLElement | null;
+    const currentIndex = active ? items.indexOf(active) : -1;
+    let nextIndex = currentIndex < 0 ? 0 : currentIndex;
+    if (event.key === 'ArrowDown') {
+      nextIndex = Math.min(items.length - 1, currentIndex + 1);
+    } else if (event.key === 'ArrowUp') {
+      nextIndex = Math.max(0, currentIndex - 1);
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = items.length - 1;
+    }
+    event.preventDefault();
+    items[Math.max(0, nextIndex)]?.focus();
+  };
+
   const renderRow = (row: CodeModelDisplayRow) => {
-    const ids = rowIds(row);
     const active =
       row.kind === 'group'
         ? groupSelected(selectedGroup, selectedModelId) &&
           selectedGroup?.key === row.group.key
         : row.model.id === selectedModelId;
-    const favorite = hasAllIds(effectivePreferences.favoriteModels, ids);
-    const hidden = hasAllIds(effectivePreferences.hiddenModels, ids);
+    const favorite = rowFlag(row, decoratedModels, 'favorite');
+    const hidden = rowFlag(row, decoratedModels, 'hidden');
     const label = rowLabel(row);
     return (
       <div
@@ -365,6 +447,7 @@ export function CodeModelPanel({
             aria-label={label}
             aria-pressed={active}
             disabled={disabled}
+            data-nav-item
             onClick={() => selectRow(row)}
             className="min-w-0 flex-1 text-left cursor-pointer disabled:opacity-50"
           >
@@ -395,7 +478,7 @@ export function CodeModelPanel({
             aria-label={`${favorite ? '取消收藏' : '收藏'} ${label}`}
             disabled={disabled || saving || !canManagePreferences}
             onClick={() => toggleFavorite(row)}
-            className="w-[22px] h-[22px] rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
+            className="w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
             style={{
               borderColor: favorite ? 'var(--orange)' : 'var(--border)',
               backgroundColor: favorite ? 'var(--orange-soft)' : 'transparent',
@@ -409,7 +492,7 @@ export function CodeModelPanel({
             aria-label={`隐藏 ${label}`}
             disabled={disabled || saving || !canManagePreferences}
             onClick={() => toggleHidden(row)}
-            className="w-[22px] h-[22px] rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
+            className="w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40 shrink-0"
             style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
           >
             <EyeOff size={10} />
@@ -426,6 +509,7 @@ export function CodeModelPanel({
                   aria-label={`${row.group.baseName} ${level.label}`}
                   aria-pressed={levelActive}
                   disabled={disabled}
+                  data-nav-item
                   onClick={() => selectGroupLevel(row.group, level.model)}
                   className="px-1.5 py-0.5 rounded-full border text-[9px] font-semibold cursor-pointer disabled:opacity-50"
                   style={{
@@ -465,9 +549,8 @@ export function CodeModelPanel({
         {hiddenExpanded && (
           <div className="flex flex-col gap-1 pt-1">
             {hiddenRows.map((row) => {
-              const ids = rowIds(row);
               const label = rowLabel(row);
-              const favorite = hasAllIds(effectivePreferences.favoriteModels, ids);
+              const favorite = rowFlag(row, decoratedModels, 'favorite');
               return (
                 <div
                   key={row.key}
@@ -483,7 +566,7 @@ export function CodeModelPanel({
                     aria-label={`${favorite ? '取消收藏' : '收藏'} ${label}`}
                     disabled={disabled || saving || !canManagePreferences}
                     onClick={() => toggleFavorite(row)}
-                    className="w-[20px] h-[20px] rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40"
+                    className="w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-40"
                     style={{
                       borderColor: favorite ? 'var(--orange)' : 'var(--border)',
                       color: favorite ? 'var(--orange)' : 'var(--muted)',
@@ -598,6 +681,7 @@ export function CodeModelPanel({
                           type="button"
                           aria-pressed={active}
                           disabled={disabled}
+                          data-nav-item
                           onClick={() => updateOption(option, value)}
                           className="px-2 py-1 rounded-lg border text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
                           style={{
@@ -625,6 +709,7 @@ export function CodeModelPanel({
                       type="button"
                       aria-pressed={current === 'default'}
                       disabled={disabled}
+                      data-nav-item
                       onClick={() => updateOption(option, 'default')}
                       className="px-2 py-1 rounded-lg border text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
                       style={{
@@ -650,6 +735,7 @@ export function CodeModelPanel({
                         aria-pressed={active}
                         title={value.description}
                         disabled={disabled}
+                        data-nav-item
                         onClick={() => updateOption(option, value.value)}
                         className="px-2 py-1 rounded-lg border text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
                         style={{
@@ -774,6 +860,7 @@ export function CodeModelPanel({
             type="button"
             aria-pressed={!selectedModelId}
             disabled={disabled}
+            data-nav-item
             onClick={() => {
               onSelect('', []);
               if (compact) setStep(2);
@@ -793,6 +880,16 @@ export function CodeModelPanel({
         </div>
       )}
       {renderHiddenGroup()}
+      {onManageVisibility && (
+        <button
+          type="button"
+          onClick={onManageVisibility}
+          className="self-start px-1 py-1 text-[9.5px] font-semibold cursor-pointer"
+          style={{ color: 'var(--link-blue)' }}
+        >
+          管理模型可见性
+        </button>
+      )}
     </>
   );
 
@@ -809,7 +906,10 @@ export function CodeModelPanel({
 
   if (compact) {
     return (
-      <div className="flex flex-col gap-2 text-xs min-w-0">
+      <div
+        className="flex flex-col gap-2 text-xs min-w-0"
+        onKeyDown={handleNavKeyDown}
+      >
         {title}
         {step === 1 ? (
           <>
@@ -857,7 +957,10 @@ export function CodeModelPanel({
   }
 
   return (
-    <div className="grid grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] gap-2 min-h-[330px] min-w-0">
+    <div
+      className="grid grid-cols-[minmax(0,0.96fr)_minmax(0,1.04fr)] gap-2 min-h-[330px] min-w-0"
+      onKeyDown={handleNavKeyDown}
+    >
       <div
         className="min-w-0 rounded-2xl border p-2 flex flex-col gap-2"
         style={{ borderColor: 'var(--border)', backgroundColor: 'var(--card-bg)' }}

@@ -14,7 +14,8 @@
 - **收藏/隐藏**：选择器内可直接收藏或隐藏；收藏置顶；隐藏的模型进入左栏底部「已隐藏 (N)」分组，可逐行恢复；隐藏当前正在用的模型时不打断会话，只标「已隐藏」。
 - **agy 思考族**：合并行按整组收藏/隐藏；设置页仍按真实 flat 模型逐个管理。
 - **手机 390px**：底部弹层分两步——先选模型、再选档位；有「返回模型 / 完成」；完成关闭。
-- **异常与兼容**：保存冲突 409 会提示「另一台设备刚改过」并刷新；500/网络失败回滚到上一次成功状态；目录为空只显示原因，不伪造模型；旧服务端没有偏好快照时按需读取，失败则只读但仍可选模型/档位。
+- **异常与兼容**：保存冲突 409 会提示「另一台设备刚改过」并刷新/重读偏好；500/网络失败回滚到上一次成功状态并显示中文 `userMessage`；目录为空只显示原因，不伪造模型；旧服务端没有偏好快照时按需读取，失败则只读但仍可选模型/档位。
+- **审查回修**：默认模型会真正清空服务端模型；Agent 未应用切换时模型面板禁用并提示先应用；agy 组行按全量 flat ID 收藏/隐藏；模型/档位支持方向键移动；星标/隐藏触控目标 ≥24px；面板内提供「管理模型可见性」入口；所有模型被隐藏时不再强行选中隐藏模型。
 - **数据与兼容**：无数据库迁移；无新接口；能力接口只多一个可选 `modelPreferences` 快照字段；不改变模型校验、会话创建/切换、Worker 探测与设置页排序/批量。
 
 ### 2. 怎么打开 & 照着点这几步
@@ -54,7 +55,9 @@
   - `[修改]` `apps/web/src/components/AgentModelControl.tsx`：桌面弹层加宽到约 940px，中间列内联两栏面板；手机改为触发器 + 内层两步弹层；点模型/档位立即写回会话。
   - `[修改]` `apps/web/src/components/CodeDraftSession.tsx` / `CodeWorkbench.tsx`：草稿页接入同一面板、偏好保存与按需读取。
   - `[修改]` `apps/web/src/components/CodeThread.tsx` / `src/App.tsx`：透传模型快速生效、偏好保存/读取回调。
-  - `[新增/修改]` 测试：`codeModelPreferences` 5、`codeModelPanel` 8、`codeModelDialog` 2、`codeAgentSettings` 10（含 390px 两步）、`codeModelOptions` 1（含 409）。
+  - `[修改]` `apps/web/src/components/CodeModelPicker.tsx`：导出面板复用的显示/档位 helper；旧选择器保留兼容。
+  - `[新增/修改]` 测试：`apps/web/tests/codeModelPreferences.test.ts`（5）、`apps/web/tests/codeModelPanel.test.tsx`（8）、`apps/web/tests/codeModelDialog.test.tsx`（2）、`apps/web/tests/codeAgentSettings.test.tsx`（10，含 390px 两步）、`apps/server/tests/codeModelOptions.test.ts`（1，含 409）。
+  - `[文档]` `.docs/NBot/03-NBot-模型选择器两栏-实现切片计划.md`、`.docs/NBot/04-NBot-模型选择器两栏-交付说明.md`、`.docs/NBot/参考材料/后续优化清单.md`、`.docs/NBot/审查/最新提测.md`。
 - **需人工执行的外部脚本 / 数据库 DDL**：无（本批无迁移）。
 - **已启用外部降级占位 / 遗留说明**：旧服务端无偏好快照时按需读取一次，仍失败则只读；Q-13 窄桌面断点、Q-14 草稿页居中弹层、Q-15 手机外层保持现有弹层均按默认实现。
 
@@ -65,14 +68,14 @@
 - `[自动]` `.` → `npm run lint`
   - 退出码：`0`｜结果摘要：ESLint 无阻塞错误。
 - `[自动]` `.` → `npm test`
-  - 退出码：`0`｜结果摘要：`Test Files 80 passed (80)`、`Tests 333 passed (333)`。
+  - 退出码：`0`｜结果摘要：`Test Files 80 passed (80)`、`Tests 339 passed (339)`（含审查回修新增用例）。
 - `[自动]` `.` → `npm run build`（本机需把 `TEMP`/`TMP` 指向 `tmp/esbuild-temp`）
   - 退出码：`0`｜结果摘要：shared / worker / server / web 全部构建成功；Web 产物 `apps/web/dist/` 生成。
-  - 体积提示：`code-workbench` 528.06 kB（gzip 155.87 kB），Vite >500KB 警告为既有 chunk 体积提示，不阻塞构建。
+  - 体积提示：`code-workbench` 529.86 kB（gzip 156.45 kB），Vite >500KB 警告为既有 chunk 体积提示，不阻塞构建。
 - `[自动]` `.` → `python -B .agents/skills/wf-review/scripts/preflight.py`
   - 结果摘要：机械红线命中 `0 / 0`；工作区无未提交代码/未跟踪文件（提交前快照）。
 - **定向测试证据**：`codeModelPreferences` 5/5；`codeModelPanel` 8/8（含 409、500、空态、旧服务端回退）；`codeModelDialog` 2/2（桌面 + 390px 两步）；`codeAgentSettings` 10/10（含 390px 会话内两步）；`codeModelOptions` 1/1（含 409 冲突）。
-- **内部自审状态**：S1～S4 已按切片自测；整批内部独立只读自审/终审尚未在本轮 auto 流程内单独执行，可在人工验收前补 `wf-review`。
+- **内部自审状态**：S1～S4 已按切片自测；独立业务契约审查已执行并回修 5 项 `[重要]`（默认模型清空、Agent 切换保护、agy 全量组 ID、旧服务端/409 重读、人话错误文案），同时补键盘/24px/可见性入口/全隐藏回退；工程规范审查结论见 `.docs/NBot/审查/最新审查.md`。
 
 ### 6. 无法仅凭自动化验证的项（须人工实机确认）
 
@@ -81,6 +84,7 @@
 - 两台设备同时改偏好的真实 409 流程（自动化用 ApiClientError 模拟）。
 - 旧服务端没有 `modelPreferences` 时的真实按需读取/只读降级（自动化用 mock 覆盖）。
 - agy 整组收藏/隐藏后设置页仍按 flat 模型显示的实机确认。
+- **遗留风险（非本批 diff）**：服务端偏好 PUT 仍是「先读 revision、再比较、再写入」的非原子乐观锁；极端并发双写可能双方都 200 并后写覆盖。本批不改服务端偏好 PUT，后续建议用事务内 `SELECT ... FOR UPDATE` 或 `UPDATE ... WHERE revision = expectedRevision` 修复，并补并发测试。
 
 ### 7. 回滚
 

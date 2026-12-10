@@ -69,6 +69,8 @@ export interface AgentModelControlProps {
   onLoadModelPreferences?: (
     agentId: CodeAgentId
   ) => Promise<CodeModelPreferencesDto | null>;
+  /** 跳转设置页「模型可见性」 */
+  onManageModelVisibility?: () => void;
   onLoadCapabilities?: (
     agentId: CodeAgentId,
     refresh?: boolean,
@@ -107,6 +109,7 @@ export function AgentModelControl({
   onApplyModel,
   onSaveModelPreferences,
   onLoadModelPreferences,
+  onManageModelVisibility,
   onLoadCapabilities,
   onManageRules,
 }: AgentModelControlProps) {
@@ -273,6 +276,8 @@ export function AgentModelControl({
   ) => {
     setDraftModelId(modelId);
     setDraftModelOptions(options);
+    // Agent 还没应用切换时，模型只能作为草稿展示；先应用 Agent，避免拿旧 Agent 提交新模型
+    if (draftAgentId !== session.agentId) return;
     if (!onApplyModel || disabled || agentLocked) return;
     setSubmitting(true);
     setError(null);
@@ -281,7 +286,7 @@ export function AgentModelControl({
       await onApplyModel({
         agentId: session.agentId,
         permissionMode: session.permissionMode ?? 'full',
-        modelId: modelId || undefined,
+        modelId,
         modelOptions: options,
         ...(typeof reasoning?.value === 'string'
           ? { reasoningEffort: reasoning.value }
@@ -329,7 +334,8 @@ export function AgentModelControl({
       permissionMode: draftPermission,
     };
     // 只提交真正变化的字段；权限-only 不把旧模型/旧档位重新发回，避免被旧目录卡住
-    if (modelIdChanged) params.modelId = draftModelId || undefined;
+    // 空字符串表示“默认模型（由助手决定）”；不能转成 undefined，否则服务端会保留旧模型
+    if (modelIdChanged) params.modelId = draftModelId;
     if (optionsChanged) params.modelOptions = draftModelOptions;
     if (
       reasoningValue &&
@@ -533,6 +539,18 @@ export function AgentModelControl({
               <div className="text-[10.5px] font-semibold px-1" style={{ color: 'var(--muted)' }}>
                 模型与档位
               </div>
+              {agentChanged && (
+                <div
+                  className="mx-1 rounded-lg px-2 py-1 text-[9.5px] leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--warn-bg)',
+                    color: 'var(--warn-text)',
+                    border: '1px dashed var(--warn-border)',
+                  }}
+                >
+                  先点下方「应用设置」完成 Agent 切换，再选模型/档位。
+                </div>
+              )}
               {isCompact ? (
                 <>
                   <CodeModelTrigger
@@ -542,7 +560,7 @@ export function AgentModelControl({
                     selectedModelId={draftModelId}
                     selections={draftModelOptions}
                     legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
-                    disabled={disabled || agentLocked || submitting}
+                    disabled={disabled || agentLocked || submitting || agentChanged}
                     onClick={() => setModelPanelOpen(true)}
                   />
                   <CodeModelDialog
@@ -557,7 +575,7 @@ export function AgentModelControl({
                     selections={draftModelOptions}
                     legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
                     emptyHint={selectedAgent?.modelListNote}
-                    disabled={disabled || agentLocked || submitting}
+                    disabled={disabled || agentLocked || submitting || agentChanged}
                     loading={capLoading}
                     error={capError}
                     onSelect={(modelId, options) => {
@@ -567,6 +585,12 @@ export function AgentModelControl({
                     onSavePreferences={
                       onSaveModelPreferences ? saveModelPreferences : undefined
                     }
+                    onLoadPreferences={
+                      onLoadModelPreferences
+                        ? () => onLoadModelPreferences(draftAgentId)
+                        : undefined
+                    }
+                    onManageVisibility={onManageModelVisibility}
                     onPreferencesSaved={(saved) => {
                       setCapsByAgent((prev) => {
                         const currentCaps =
@@ -594,7 +618,7 @@ export function AgentModelControl({
                   selections={draftModelOptions}
                   legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
                   emptyHint={selectedAgent?.modelListNote}
-                  disabled={disabled || agentLocked || submitting}
+                  disabled={disabled || agentLocked || submitting || agentChanged}
                   loading={capLoading}
                   error={capError}
                   onSelect={(modelId, options) => {
@@ -609,6 +633,7 @@ export function AgentModelControl({
                       ? () => onLoadModelPreferences(draftAgentId)
                       : undefined
                   }
+                  onManageVisibility={onManageModelVisibility}
                   onPreferencesSaved={(saved) => {
                     setCapsByAgent((prev) => {
                       const currentCaps =

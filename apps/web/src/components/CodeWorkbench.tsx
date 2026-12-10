@@ -38,6 +38,7 @@ export function CodeWorkbench({
         onCreateAndSend={onCreateDraftSession}
         onLoadCapabilities={threadProps.onLoadCapabilities}
         onSaveModelPreferences={threadProps.onSaveModelPreferences}
+        onManageModelVisibility={threadProps.onManageModelVisibility}
       />
     );
   }

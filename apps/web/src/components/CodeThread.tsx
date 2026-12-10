@@ -131,6 +131,8 @@ export interface CodeThreadProps {
   onLoadModelPreferences?: (
     agentId: CodeAgentId
   ) => Promise<CodeModelPreferencesDto | null>;
+  /** 跳转设置页「模型可见性」 */
+  onManageModelVisibility?: () => void;
   /** 按需读取模型目录；打开选择器或点刷新时调用 */
   onLoadCapabilities?: (
     agentId: CodeAgentId,
@@ -190,6 +192,7 @@ export function CodeThread({
   onUpdateModelSettings,
   onSaveModelPreferences,
   onLoadModelPreferences,
+  onManageModelVisibility,
   onLoadCapabilities,
   onRevokeRule,
   onInjectWorkflow,
@@ -1194,6 +1197,7 @@ export function CodeThread({
               onApplyModel={onUpdateModelSettings}
               onSaveModelPreferences={onSaveModelPreferences}
               onLoadModelPreferences={onLoadModelPreferences}
+              onManageModelVisibility={onManageModelVisibility}
               onLoadCapabilities={onLoadCapabilities}
               onManageRules={() => setRulesOpen(true)}
             />
