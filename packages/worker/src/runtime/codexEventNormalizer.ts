@@ -3,7 +3,7 @@
  * 职责：把 item/*、turn/*、usage、子代理/子线程等通知映射为统一 AgentEvent；
  * 保留 item.id 作为 providerItemId、子线程父线程作为 parentId，未知通知降级为 status 不吞掉。
  */
-import type { CodeToolMeta } from '@nbot/shared';
+import { redactSensitiveText, type CodeToolMeta } from '@nbot/shared';
 import type { AgentEvent, AgentEventKind } from './types.js';
 import { createEventId, normalizeAgentEvent } from './eventNormalizer.js';
 
@@ -161,19 +161,6 @@ function normalizePlanEntries(value: unknown): Array<Record<string, unknown>> {
 
 const ARG_PREVIEW_LIMIT = 2048;
 const RESULT_PREVIEW_LIMIT = 4096;
-
-/** 工具预览统一脱敏：常见 Bearer / sk- / ghp_ / AKIA 与 key=value 形态 */
-function redactSensitiveText(text: string): string {
-  return text
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]')
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-[redacted]')
-    .replace(/\bghp_[A-Za-z0-9]{8,}\b/g, 'ghp_[redacted]')
-    .replace(/\bAKIA[0-9A-Z]{12,}\b/g, 'AKIA[redacted]')
-    .replace(
-      /((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;]+/gi,
-      '$1[redacted]'
-    );
-}
 
 /** 把任意参数/结果转成可读预览，统一脱敏并截断 */
 function makeToolPreview(

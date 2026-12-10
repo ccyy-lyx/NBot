@@ -846,6 +846,7 @@ export function CodeThread({
 
           <ComposerBar
             api={api}
+            layout="code"
             draft={draft}
             onDraftChange={onDraftChange}
             onSend={async (content, clientMsgId) => {
@@ -867,7 +868,7 @@ export function CodeThread({
             }}
           disabled={!workerOnline || uploading}
           disabledHint="主力电脑离线，请先开机连接（当前仅可浏览历史记录）"
-          placeholder="直接输入开发任务（免敲 /wf 命令，发送即按所选工作流执行）..."
+          placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."
           leftSlot={
             <div className="flex items-center gap-1.5 flex-wrap">
               <span

@@ -36,6 +36,8 @@ export interface ComposerBarProps {
   leftSlot?: ReactNode;
   /** 右侧扩展槽位（用于 Code 的权限 / Agent / 模型胶囊） */
   rightSlot?: ReactNode;
+  /** 显式布局：Code 使用两层（输入框独占一行 + 控件行）；缺省按槽位推断 */
+  layout?: 'chat' | 'code';
   /** 可选自定义语音捕获器（用于原生桥接与测试） */
   customVoiceCapture?: CustomVoiceCapture;
 }
@@ -52,8 +54,9 @@ export function ComposerBar({
   rightSlot,
   customVoiceCapture,
   allowImages = false,
+  layout,
 }: ComposerBarProps) {
-  const isCodeLayout = Boolean(leftSlot || rightSlot);
+  const isCodeLayout = layout === 'code' || Boolean(leftSlot || rightSlot);
   const [submitting, setSubmitting] = useState(false);
   const [images, setImages] = useState<ChatImageAttachment[]>([]);
   const [imageError, setImageError] = useState<string | null>(null);
@@ -131,6 +134,92 @@ export function ComposerBar({
     }
   };
 
+  const renderTextarea = (extraClass: string) => (
+    <textarea
+      rows={1}
+      value={draft}
+      disabled={disabled}
+      onChange={(e) => {
+        // 用户修改草稿内容后清除旧幂等键，防止新文案复用旧 clientMsgId 被误去重
+        pendingMsgIdRef.current = null;
+        onDraftChange(e.target.value);
+      }}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          void handleSubmit();
+        }
+      }}
+      placeholder={disabled && disabledHint ? disabledHint : placeholder}
+      aria-label="消息输入框"
+      className={`resize-none bg-transparent outline-none text-sm py-1.5 px-1 max-h-32 min-h-[44px] ${extraClass}`}
+      style={{ color: 'var(--text)' }}
+    />
+  );
+
+  const voiceButton = (
+    <button
+      type="button"
+      disabled={disabled || transcribing}
+      onPointerDown={() => {
+        if (!customVoiceCapture) {
+          void startRecording();
+        }
+      }}
+      onPointerUp={() => {
+        if (!customVoiceCapture) {
+          stopRecording();
+        }
+      }}
+      onPointerCancel={() => {
+        if (!customVoiceCapture) {
+          stopRecording();
+        }
+      }}
+      onPointerLeave={() => {
+        if (!customVoiceCapture && recording) {
+          stopRecording();
+        }
+      }}
+      onClick={() => {
+        if (customVoiceCapture) {
+          void startRecording();
+        }
+      }}
+      aria-label={
+        transcribing ? '正在转文字' : recording ? '松开结束说话' : '按住说话'
+      }
+      title="按住说话（转文字先填入输入框确认）"
+      className="w-9 h-9 rounded-full border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+      style={{
+        backgroundColor: recording ? 'var(--orange-soft)' : 'var(--subtle-bg)',
+        borderColor: recording ? 'var(--orange)' : 'var(--border)',
+        color: recording ? 'var(--orange)' : 'var(--text)',
+      }}
+    >
+      {recording ? <Square size={14} /> : <Mic size={16} />}
+    </button>
+  );
+
+  const sendButton = (
+    <button
+      type="button"
+      disabled={
+        disabled || submitting || (draft.trim().length === 0 && images.length === 0)
+      }
+      onClick={() => void handleSubmit()}
+      aria-label="发送消息"
+      className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+      style={{
+        backgroundColor: 'var(--ink-btn)',
+        color: 'var(--ink-btn-text)',
+      }}
+    >
+      <ArrowUp size={16} />
+    </button>
+  );
+
   return (
     <div className="px-4 pb-4 pt-2 flex flex-col gap-2">
       {disabled && disabledHint && (
@@ -203,8 +292,8 @@ export function ComposerBar({
 
       <div
         data-testid="composer-shell"
-        className={`w-full max-w-3xl mx-auto rounded-3xl border px-3 py-2 flex items-end gap-2 ${
-          isCodeLayout ? 'flex-wrap' : ''
+        className={`w-full max-w-3xl mx-auto rounded-3xl border px-3 py-2 ${
+          isCodeLayout ? 'flex flex-col gap-2' : 'flex items-end gap-2'
         }`}
         style={{
           backgroundColor: 'var(--card-bg)',
@@ -212,147 +301,63 @@ export function ComposerBar({
           boxShadow: 'var(--shadow-pill)',
         }}
       >
-        {leftSlot && (
-          <div
-            className={`shrink-0 pb-0.5 ${
-              isCodeLayout ? 'order-2 min-[900px]:order-none' : ''
-            }`}
-          >
-            {leftSlot}
-          </div>
-        )}
-
-        {allowImages && (
+        {isCodeLayout ? (
           <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                e.target.value = '';
-                void handlePickImage(file);
-              }}
-            />
-            <button
-              type="button"
-              aria-label="添加图片"
-              disabled={disabled || images.length >= 3}
-              onClick={() => fileInputRef.current?.click()}
-              className="w-9 h-9 rounded-full border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
-              style={{
-                backgroundColor: 'var(--subtle-bg)',
-                borderColor: 'var(--border)',
-              }}
-            >
-              <ImagePlus size={16} />
-            </button>
+            {renderTextarea('w-full')}
+            <div className="w-full flex items-end gap-2 flex-wrap">
+              {leftSlot ? <div className="shrink-0 pb-0.5">{leftSlot}</div> : null}
+              {rightSlot ? (
+                <div className="shrink-0 pb-0.5 ml-auto">{rightSlot}</div>
+              ) : null}
+              {voiceButton}
+              {sendButton}
+            </div>
+          </>
+        ) : (
+          <>
+            {leftSlot && (
+              <div className="shrink-0 pb-0.5">{leftSlot}</div>
+            )}
+
+            {allowImages && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    void handlePickImage(file);
+                  }}
+                />
+                <button
+                  type="button"
+                  aria-label="添加图片"
+                  disabled={disabled || images.length >= 3}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="w-9 h-9 rounded-full border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--subtle-bg)',
+                    borderColor: 'var(--border)',
+                  }}
+                >
+                  <ImagePlus size={16} />
+                </button>
+              </>
+            )}
+
+            {renderTextarea('flex-1')}
+
+            {rightSlot && (
+              <div className="shrink-0 pb-0.5">{rightSlot}</div>
+            )}
+
+            {voiceButton}
+            {sendButton}
           </>
         )}
-
-        <textarea
-          rows={1}
-          value={draft}
-          disabled={disabled}
-          onChange={(e) => {
-            // 用户修改草稿内容后清除旧幂等键，防止新文案复用旧 clientMsgId 被误去重
-            pendingMsgIdRef.current = null;
-            onDraftChange(e.target.value);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              void handleSubmit();
-            }
-          }}
-          placeholder={disabled && disabledHint ? disabledHint : placeholder}
-          aria-label="消息输入框"
-          className={`flex-1 resize-none bg-transparent outline-none text-sm py-1.5 px-1 max-h-32 ${
-            isCodeLayout
-              ? 'w-full order-1 min-[900px]:order-none min-[900px]:w-auto'
-              : ''
-          }`}
-          style={{ color: 'var(--text)' }}
-        />
-
-        {rightSlot && (
-          <div
-            className={`shrink-0 pb-0.5 ${
-              isCodeLayout
-                ? 'order-3 ml-auto min-[900px]:order-none min-[900px]:ml-0'
-                : ''
-            }`}
-          >
-            {rightSlot}
-          </div>
-        )}
-
-        {/* 按住说话按钮：同时监听 pointerUp / pointerCancel / pointerLeave 杜绝滑出卡死 */}
-        <button
-          type="button"
-          disabled={disabled || transcribing}
-          onPointerDown={() => {
-            if (!customVoiceCapture) {
-              void startRecording();
-            }
-          }}
-          onPointerUp={() => {
-            if (!customVoiceCapture) {
-              stopRecording();
-            }
-          }}
-          onPointerCancel={() => {
-            if (!customVoiceCapture) {
-              stopRecording();
-            }
-          }}
-          onPointerLeave={() => {
-            if (!customVoiceCapture && recording) {
-              stopRecording();
-            }
-          }}
-          onClick={() => {
-            if (customVoiceCapture) {
-              void startRecording();
-            }
-          }}
-          aria-label={
-            transcribing ? '正在转文字' : recording ? '松开结束说话' : '按住说话'
-          }
-          title="按住说话（转文字先填入输入框确认）"
-          className={`w-9 h-9 rounded-full border items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 ${
-            isCodeLayout
-              ? 'hidden min-[900px]:flex order-4 min-[900px]:order-none'
-              : 'flex'
-          }`}
-          style={{
-            backgroundColor: recording ? 'var(--orange-soft)' : 'var(--subtle-bg)',
-            borderColor: recording ? 'var(--orange)' : 'var(--border)',
-            color: recording ? 'var(--orange)' : 'var(--text)',
-          }}
-        >
-          {recording ? <Square size={14} /> : <Mic size={16} />}
-        </button>
-
-        {/* 炭黑主发送按钮 */}
-        <button
-          type="button"
-          disabled={
-            disabled || submitting || (draft.trim().length === 0 && images.length === 0)
-          }
-          onClick={() => void handleSubmit()}
-          aria-label="发送消息"
-          className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40 ${
-            isCodeLayout ? 'order-5 min-[900px]:order-none' : ''
-          }`}
-          style={{
-            backgroundColor: 'var(--ink-btn)',
-            color: 'var(--ink-btn-text)',
-          }}
-        >
-          <ArrowUp size={16} />
-        </button>
       </div>
     </div>
   );

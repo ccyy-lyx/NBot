@@ -518,13 +518,14 @@ export function CodeDraftSession({
                     setError(null);
                   }}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === 'Enter' && !event.shiftKey) {
                       event.preventDefault();
                       void handleSend();
                     }
                   }}
                   rows={3}
-                  placeholder="描述你要完成的开发任务，例如：修复登录接口在 token 过期时返回 500 的问题，并补一条回归测试…"
+                  placeholder="描述你要完成的开发任务（@ 引用文件，$ 使用技能，/ 输入命令）…"
                   className="w-full resize-none bg-transparent outline-none text-sm leading-relaxed"
                   style={{ color: 'var(--text)' }}
                 />
