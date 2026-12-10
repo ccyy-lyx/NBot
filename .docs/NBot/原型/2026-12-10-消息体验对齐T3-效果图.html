@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NBot 消息体验对齐 T3 · 交互原型（可丢弃确认件）</title>
+<style>
+  :root,
+  [data-theme="light"] {
+    --outer-bg: #efeff2;
+    --sidebar-bg: #f7f7f8;
+    --canvas-bg: #ffffff;
+    --card-bg: #ffffff;
+    --subtle-bg: #f3f3f5;
+    --active-row: #eaeaed;
+    --border: #e8e8ec;
+    --border-soft: rgba(0, 0, 0, 0.06);
+    --text: #111114;
+    --text-2: #52525b;
+    --muted: #8e8e93;
+    --ink-btn: #141417;
+    --ink-btn-text: #ffffff;
+    --user-bubble: #18181b;
+    --user-bubble-text: #ffffff;
+    --link-blue: #2563eb;
+    --orange: #ea7a1f;
+    --orange-soft: #fff4e8;
+    --green: #16a34a;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --warn-bg: #fffbeb;
+    --warn-text: #92400e;
+    --warn-border: #f59e0b;
+    --code-bg: #14161a;
+    --code-head: #1e2128;
+    --code-text: #eceff4;
+    --code-muted: #8b93a1;
+    --shadow-pop: 0 12px 36px rgba(0, 0, 0, 0.12);
+    --mark-bg: #fef3c7;
+    --mark-text: #92400e;
+  }
+  [data-theme="dark"] {
+    --outer-bg: #08080a;
+    --sidebar-bg: #131316;
+    --canvas-bg: #0c0c0e;
+    --card-bg: #17171b;
+    --subtle-bg: #1e1e24;
+    --active-row: #25252d;
+    --border: #27272f;
+    --border-soft: rgba(255, 255, 255, 0.08);
+    --text: #f4f4f6;
+    --text-2: #b4b4be;
+    --muted: #7c7c88;
+    --ink-btn: #f4f4f6;
+    --ink-btn-text: #111114;
+    --user-bubble: #272730;
+    --user-bubble-text: #f8f8fa;
+    --link-blue: #60a5fa;
+    --orange: #fb923c;
+    --orange-soft: rgba(251, 146, 60, 0.14);
+    --green: #34d399;
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.14);
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-text: #fcd34d;
+    --warn-border: rgba(245, 158, 11, 0.45);
+    --code-bg: #090a0d;
+    --code-head: #13151b;
+    --code-text: #e5e7eb;
+    --code-muted: #71717a;
+    --shadow-pop: 0 16px 42px rgba(0, 0, 0, 0.55);
+    --mark-bg: rgba(245, 158, 11, 0.18);
+    --mark-text: #fcd34d;
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--outer-bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    font-size: 14px;
+  }
+  button { font: inherit; }
+
+  .proto-bar {
+    position: sticky;
+    top: 0;
+    z-index: 99;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    padding: 8px 16px;
+    background: #1e293b;
+    color: #f8fafc;
+    font-size: 12.5px;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+  }
+  .proto-bar strong { font-weight: 700; letter-spacing: 0.2px; }
+  .proto-bar .sep { width: 1px; height: 20px; background: #475569; margin: 0 4px; }
+  .proto-bar button {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid #475569;
+    background: #334155;
+    color: #fff;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .proto-bar button.active { background: #2563eb; border-color: #2563eb; }
+  .proto-bar .hint { margin-left: auto; color: #cbd5e1; font-size: 11.5px; }
+
+  .stage { max-width: 1320px; margin: 18px auto 30px; padding: 0 18px; }
+  .stage.mobile { max-width: 470px; }
+  .app {
+    display: flex;
+    height: 810px;
+    min-height: 620px;
+    border-radius: 18px;
+    overflow: hidden;
+    background: var(--canvas-bg);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-pop);
+  }
+  .stage.mobile .app { width: 390px; margin: 0 auto; height: 780px; }
+  .stage.mobile .sidebar { display: none; }
+  .stage.mobile .thread-head { flex-wrap: wrap; gap: 8px; }
+  .stage.mobile .thread-head .chip-row { width: 100%; margin-left: 0; justify-content: flex-start; }
+
+  .sidebar {
+    width: 232px;
+    flex: 0 0 232px;
+    background: var(--sidebar-bg);
+    border-right: 1px solid var(--border);
+    padding: 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow: hidden;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; padding: 2px 8px 8px; }
+  .brand-dot {
+    width: 26px; height: 26px; border-radius: 8px; background: var(--ink-btn);
+    color: var(--ink-btn-text); display: grid; place-items: center; font-weight: 800; font-size: 12px;
+  }
+  .brand b { font-size: 13px; }
+  .brand span { color: var(--muted); font-size: 11px; display: block; }
+  .side-label { color: var(--muted); font-size: 10.5px; font-weight: 700; letter-spacing: .5px; padding: 6px 8px 2px; }
+  .side-item {
+    display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 8px;
+    color: var(--text-2); font-size: 12.5px; cursor: pointer; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .side-item.active { background: var(--active-row); color: var(--text); font-weight: 600; }
+  .side-item small { margin-left: auto; color: var(--muted); font-weight: 500; }
+  .side-spacer { flex: 1; }
+  .side-foot { border-top: 1px solid var(--border); padding-top: 10px; }
+  .side-foot .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; margin-right: 6px; }
+
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .thread-head {
+    display: flex; align-items: center; gap: 10px; padding: 14px 20px;
+    border-bottom: 1px solid var(--border-soft); min-height: 58px;
+  }
+  .thread-head .t { font-weight: 700; font-size: 13.5px; }
+  .thread-head .s { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  .chip-row { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    border: 1px solid var(--border); background: var(--subtle-bg); color: var(--text-2);
+    border-radius: 999px; padding: 4px 9px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  }
+  .chip.ink { background: var(--ink-btn); color: var(--ink-btn-text); border-color: var(--ink-btn); }
+
+  .thread {
+    flex: 1; overflow-y: auto; padding: 20px 22px 26px; display: flex; flex-direction: column; gap: 16px;
+    scroll-behavior: smooth;
+  }
+  .stage.mobile .thread { padding: 16px 14px 20px; }
+  .msg-user { align-self: flex-end; max-width: 78%; }
+  .bubble {
+    background: var(--user-bubble); color: var(--user-bubble-text);
+    border-radius: 18px 18px 4px 18px; padding: 9px 13px; font-size: 13.5px;
+    line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+  }
+  .assistant { width: 100%; min-width: 0; }
+  .assistant-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .avatar {
+    width: 24px; height: 24px; border-radius: 8px; display: grid; place-items: center;
+    color: #fff; font-size: 11px; font-weight: 800; flex: 0 0 auto;
+    background: linear-gradient(135deg, #6d5efc, #3b82f6);
+  }
+  .avatar.green { background: linear-gradient(135deg, #10b981, #0ea5e9); }
+  .assistant-name { font-weight: 700; font-size: 12px; }
+  .assistant-name small { color: var(--muted); font-weight: 500; margin-left: 6px; }
+  .code-assistant .assistant-head { display: none; }
+
+  .markdown { font-size: 14px; line-height: 1.75; min-width: 0; overflow-wrap: anywhere; }
+  .markdown p { margin: 0 0 9px; }
+  .markdown p:last-child { margin-bottom: 0; }
+  .markdown h3 { font-size: 16px; margin: 4px 0 8px; }
+  .markdown ul, .markdown ol { margin: 0 0 10px; padding-left: 22px; }
+  .markdown li { margin: 3px 0; }
+  .markdown strong { font-weight: 700; }
+  .markdown a { color: var(--link-blue); text-decoration: none; }
+  .markdown code.inline {
+    background: var(--subtle-bg); border: 1px solid var(--border-soft); border-radius: 4px;
+    padding: 1px 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+  }
+  .table-wrap { overflow-x: auto; margin: 8px 0 12px; border: 1px solid var(--border); border-radius: 10px; }
+  .markdown table { border-collapse: collapse; width: 100%; min-width: 520px; font-size: 12.5px; }
+  .markdown th, .markdown td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border-soft); }
+  .markdown th { background: var(--subtle-bg); font-weight: 700; color: var(--text-2); }
+  .markdown tr:last-child td { border-bottom: 0; }
+
+  .codeblock { margin: 8px 0 12px; border-radius: 10px; overflow: hidden; background: var(--code-bg); border: 1px solid var(--border); }
+  .code-head {
+    display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    background: var(--code-head); color: var(--code-muted); font-size: 10.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .code-head .lang { color: var(--code-text); font-weight: 600; }
+  .code-copy {
+    margin-left: auto; border: 1px solid rgba(255,255,255,.16); background: transparent;
+    color: var(--code-muted); border-radius: 6px; padding: 2px 8px; font-size: 10px; cursor: pointer;
+  }
+  .code-copy:hover { color: var(--code-text); border-color: rgba(255,255,255,.35); }
+  .codeblock pre {
+    margin: 0; padding: 11px 12px; overflow-x: auto; color: var(--code-text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px; line-height: 1.6;
+  }
+
+  .worklog { margin: 2px 0 4px; min-width: 0; }
+  .worklog-toggle, .thinking-toggle {
+    display: flex; align-items: center; gap: 7px; width: 100%; min-height: 27px;
+    padding: 2px 4px; border: 0; background: transparent; color: var(--text-2);
+    font-size: 12.5px; text-align: left; cursor: pointer; border-radius: 6px;
+  }
+  .worklog-toggle:hover, .thinking-toggle:hover { background: var(--subtle-bg); }
+  .chev { width: 13px; height: 13px; color: var(--muted); flex: 0 0 auto; transition: transform .12s ease; }
+  .open > .worklog-toggle .chev, .open > .thinking-toggle .chev { transform: rotate(90deg); }
+  .worklog-toggle .summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .worklog-toggle .summary b { color: var(--text); font-weight: 700; }
+  .worklog-detail, .thinking-detail {
+    display: none; margin: 2px 0 6px 20px; padding-left: 12px;
+    border-left: 1px solid var(--border); max-height: 230px; overflow: auto;
+  }
+  .open > .worklog-detail, .open > .thinking-detail { display: block; }
+  .worklog-row {
+    display: flex; align-items: baseline; gap: 7px; min-height: 24px;
+    font-size: 12.5px; color: var(--text-2); padding: 1px 0;
+  }
+  .worklog-row .wicon { width: 15px; color: var(--muted); font-size: 11px; flex: 0 0 15px; text-align: center; }
+  .worklog-row .wlabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .worklog-row .wtail { margin-left: auto; color: var(--muted); font-size: 10.5px; flex: 0 0 auto; }
+  .worklog-row.fail .wlabel, .worklog-row.fail .wicon { color: var(--red); }
+  .worklog-row.ok .wicon { color: var(--green); }
+  .thinking-toggle .brain { width: 16px; color: var(--muted); flex: 0 0 auto; }
+  .thinking-toggle .preview {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--muted); font-style: italic;
+  }
+  .thinking-toggle .status { margin-left: auto; color: var(--muted); font-size: 11px; flex: 0 0 auto; }
+  .thinking-detail .thought { color: var(--text-2); font-size: 12.5px; line-height: 1.7; white-space: pre-wrap; }
+  .shimmer { position: relative; overflow: hidden; }
+  .shimmer::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,.45), transparent);
+    transform: translateX(-100%); animation: shine 1.5s infinite;
+  }
+  @keyframes shine { 100% { transform: translateX(100%); } }
+
+  .assistant-meta {
+    display: flex; align-items: center; gap: 8px; margin-top: 7px; min-height: 18px;
+    color: var(--muted); font-size: 10.5px; opacity: 0; transition: opacity .14s ease;
+  }
+  .assistant:hover .assistant-meta, .assistant:focus-within .assistant-meta { opacity: 1; }
+  .assistant-meta button {
+    border: 0; background: transparent; color: var(--muted); font-size: 10.5px; cursor: pointer; padding: 0;
+  }
+  .assistant-meta button:hover { color: var(--text); }
+
+  .assumption {
+    display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+    margin: 2px 0 4px; padding: 2px 8px; border-radius: 999px;
+    background: var(--mark-bg); color: var(--mark-text);
+    border: 1px dashed var(--warn-border); font-size: 10px; font-weight: 600;
+  }
+
+  .composer { margin: 0 20px 16px; border: 1px solid var(--border); border-radius: 16px; background: var(--card-bg); }
+  .composer textarea {
+    width: 100%; resize: none; border: 0; outline: none; background: transparent; color: var(--text);
+    font: inherit; font-size: 13px; line-height: 1.5; padding: 12px 14px 4px; min-height: 46px;
+  }
+  .composer textarea::placeholder { color: var(--muted); }
+  .composer-bar {
+    display: flex; align-items: center; gap: 7px; padding: 6px 9px 9px 10px; flex-wrap: wrap;
+  }
+  .composer-bar .pill {
+    border: 1px solid var(--border); background: var(--subtle-bg); color: var(--text-2);
+    border-radius: 999px; padding: 4px 9px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  }
+  .composer-bar .grow { flex: 1; }
+  .send {
+    width: 30px; height: 30px; border-radius: 50%; border: 0; background: var(--ink-btn);
+    color: var(--ink-btn-text); display: grid; place-items: center; font-size: 14px; cursor: pointer;
+  }
+  .stop { background: var(--red); }
+  .icon-btn { width: 28px; height: 28px; border-radius: 50%; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+
+  .scroll-pill {
+    position: absolute; right: 28px; bottom: 96px; z-index: 5;
+    border: 1px solid var(--border); background: var(--card-bg); color: var(--text-2);
+    border-radius: 999px; padding: 6px 10px; font-size: 11px; font-weight: 600;
+    box-shadow: var(--shadow-pop); cursor: pointer; display: none;
+  }
+  .scroll-pill.show { display: inline-flex; align-items: center; gap: 5px; }
+  .thread-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+  .live-demo { display: none; }
+  body.live .live-demo { display: block; }
+  body.live .settled-demo { display: none; }
+  .live-text {
+    margin: 8px 0 10px; padding: 9px 12px; border: 1px solid var(--border);
+    border-radius: 10px; background: var(--subtle-bg); color: var(--text-2); font-size: 13px;
+  }
+  .live-cursor { display: inline-block; width: 6px; height: 14px; background: var(--text-2); vertical-align: -2px; animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .view-empty, .view-error { display: none; }
+  body[data-state="empty"] .view-normal,
+  body[data-state="error"] .view-normal { display: none !important; }
+  body[data-state="empty"] .view-empty { display: flex; }
+  body[data-state="error"] .view-error { display: flex; }
+  .view-empty, .view-error { flex: 1; align-items: center; justify-content: center; flex-direction: column; gap: 8px; padding: 30px; text-align: center; }
+  .empty-icon { width: 42px; height: 42px; border-radius: 14px; background: var(--subtle-bg); display: grid; place-items: center; color: var(--muted); font-size: 20px; }
+  .empty-title { font-weight: 700; font-size: 14px; }
+  .empty-sub { color: var(--muted); font-size: 12px; max-width: 330px; line-height: 1.6; }
+  .error-card {
+    width: min(440px, 100%); text-align: left; border: 1px solid var(--red-soft); background: var(--red-soft);
+    color: var(--red); border-radius: 14px; padding: 12px 14px; font-size: 12.5px; line-height: 1.6;
+  }
+  .error-card b { display: block; margin-bottom: 3px; }
+  .error-card .muted { color: var(--text-2); }
+
+  .chat-only, .code-only { /* 可见性由 renderViews() 统一控制，避免覆盖组件自身的 display */ }
+  .view-normal { display: flex; flex-direction: column; gap: 16px; }
+
+  .model-pill { display: inline-flex; align-items: center; gap: 5px; }
+  .model-pill .mini { width: 13px; height: 13px; border-radius: 4px; background: var(--ink-btn); color: var(--ink-btn-text); display: grid; place-items: center; font-size: 8px; font-weight: 800; }
+
+  @media (max-width: 860px) {
+    .sidebar { display: none; }
+    .stage { padding: 0 8px; }
+    .app { border-radius: 14px; }
+    .proto-bar .hint { display: none; }
+  }
+</style>
+</head>
+<body data-state="normal" data-mode="code">
+  <div class="proto-bar">
+    <strong>原型演示控制条（非正式界面元素）</strong>
+    <span class="sep"></span>
+    <button data-state-btn="normal" class="active">正常态</button>
+    <button data-state-btn="empty">无数据 / 空态</button>
+    <button data-state-btn="error">报错 / 无权态</button>
+    <span class="sep"></span>
+    <button data-mode-btn="code" class="active">Code</button>
+    <button data-mode-btn="chat">Chat</button>
+    <span class="sep"></span>
+    <button id="viewportBtn">切到手机 390px</button>
+    <button id="themeBtn">切到深色</button>
+    <button id="liveBtn">演示执行中</button>
+    <span class="hint">假设标签用黄色虚线标出；点工作日志 / 已思考可展开</span>
+  </div>
+
+  <div class="stage" id="stage">
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-dot">N</div>
+          <div><b>NBot</b><span>消息体验演示</span></div>
+        </div>
+        <div class="side-label code-only">工作区</div>
+        <div class="side-item code-only active">▣ demo-repo <small>3</small></div>
+        <div class="side-item code-only">▣ family-site <small>1</small></div>
+        <div class="side-item code-only">＋ 添加工作区</div>
+        <div class="side-label chat-only">聊天</div>
+        <div class="side-item chat-only active">家庭群 · 周末预算</div>
+        <div class="side-item chat-only">和妈妈的私聊</div>
+        <div class="side-label code-only">最近会话</div>
+        <div class="side-item code-only active">修复登录重试分支</div>
+        <div class="side-item code-only">检查 README 排版</div>
+        <div class="side-spacer"></div>
+        <div class="side-foot">
+          <div class="side-item"><span class="dot"></span>主力电脑在线</div>
+          <div class="side-item">⚙ 设置</div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="thread-head">
+          <div>
+            <div class="t code-only">修复登录重试分支</div>
+            <div class="t chat-only">家庭群 · 周末预算</div>
+            <div class="s code-only">demo-repo · Codex · 完全访问</div>
+            <div class="s chat-only">模式 C 圆桌讨论 · 2 位助手参与</div>
+          </div>
+          <div class="chip-row">
+            <span class="chip code-only">工作区已锁定</span>
+            <span class="chip code-only">已用 12.4K tokens</span>
+            <span class="chip chat-only">模式 C</span>
+            <span class="chip ink model-pill"><span class="mini">D</span>DeepSeek V4.1</span>
+          </div>
+        </header>
+
+        <div class="thread-wrap">
+          <div class="thread" id="thread">
+            <!-- ================= 正常态 ================= -->
+            <div class="view-normal code-only">
+              <div class="msg-user">
+                <div class="bubble">检查项目结构，修复两个测试失败，最后给出改动说明。</div>
+              </div>
+
+              <div class="assistant code-assistant">
+                <div class="assistant-head"><span class="assistant-name">Codex</span></div>
+
+                <div class="live-demo">
+                  <div class="thinking-toggle" style="cursor:default;">
+                    <span class="brain">✳</span>
+                    <span class="preview">先复现两个失败用例，再定位 refresh token 的过期分支。</span>
+                    <span class="status shimmer">正在思考</span>
+                  </div>
+                  <div class="live-text">我正在检查 <code class="inline">src/auth/session.ts</code> 的刷新分支，并对照测试输出定位失败断言<span class="live-cursor"></span></div>
+                  <span class="assumption">假设：正文流式后隐藏思考预览</span>
+                </div>
+
+                <div class="settled-demo">
+                  <div class="worklog" id="worklog">
+                    <button class="worklog-toggle" type="button" aria-expanded="false">
+                      <span class="chev">›</span>
+                      <span class="summary"><b>工作了 5 分 30 秒</b> · 运行 26 条命令 · 修改 5 个文件 · 3 个其他操作</span>
+                    </button>
+                    <div class="worklog-detail">
+                      <div class="worklog-row ok"><span class="wicon">✓</span><span class="wlabel">读取 src/auth/session.ts</span><span class="wtail">12ms</span></div>
+                      <div class="worklog-row ok"><span class="wicon">❯</span><span class="wlabel">运行 npm test -- --run</span><span class="wtail">2 个失败</span></div>
+                      <div class="worklog-row ok"><span class="wicon">▤</span><span class="wlabel">修改 src/auth/session.ts</span><span class="wtail">+12 −4</span></div>
+                      <div class="worklog-row ok"><span class="wicon">▤</span><span class="wlabel">修改 src/auth/session.test.ts</span><span class="wtail">+8 −2</span></div>
+                      <div class="worklog-row ok"><span class="wicon">⌕</span><span class="wlabel">搜索 refreshToken</span><span class="wtail">8 处</span></div>
+                      <div class="worklog-row ok"><span class="wicon">⚙</span><span class="wlabel">MCP github.get_pull_request</span><span class="wtail">#184</span></div>
+                      <div class="worklog-row fail"><span class="wicon">!</span><span class="wlabel">运行 npm run lint</span><span class="wtail">1 个 error · 已修复</span></div>
+                    </div>
+                    <span class="assumption">假设：摘要保留四项计数，旧消息显示“未记录”</span>
+                  </div>
+
+                  <div class="worklog" id="thinking">
+                    <button class="thinking-toggle" type="button" aria-expanded="false">
+                      <span class="chev">›</span>
+                      <span class="brain">✳</span>
+                      <span class="preview">先复现两个失败用例，再定位 refresh token 的过期分支。</span>
+                      <span class="status">已思考（×12）</span>
+                    </button>
+                    <div class="thinking-detail">
+                      <div class="thought">先复现两个失败用例，确认失败都落在 refresh token 过期后的重试分支。
+
+对照 src/auth/session.ts 的 shouldRefreshToken：当前只比较 expiresAt，没有留出 60 秒的提前刷新窗口。测试里的 fake timer 正好卡在这个边界上。
+
+修复方案：把提前刷新窗口抽成常量，并在测试里覆盖“刚过期 / 即将过期 / 仍然有效”三种情况。lint 的 no-unused-vars 是改完常量后遗留的，已一并清理。</div>
+                    </div>
+                    <span class="assumption">假设：旧消息相邻 thought 合并为一条</span>
+                  </div>
+
+                  <div class="markdown">
+                    <h3>改动说明</h3>
+                    <p>我把失败原因定位在 refresh token 过期后的重试分支：旧逻辑没有留出提前刷新窗口，导致 fake timer 刚好卡在边界时不会触发刷新。</p>
+                    <ul>
+                      <li>把 60 秒提前刷新窗口抽成 <code class="inline">REFRESH_SKEW_MS</code>，避免魔法数字散落。</li>
+                      <li>补充“刚过期 / 即将过期 / 仍然有效”三个测试用例。</li>
+                      <li>清理 lint 报出的未使用变量，不改变对外行为。</li>
+                    </ul>
+                    <div class="table-wrap">
+                      <table>
+                        <thead><tr><th>文件</th><th>改动</th><th>说明</th></tr></thead>
+                        <tbody>
+                          <tr><td><code class="inline">src/auth/session.ts</code></td><td>+12 −4</td><td>新增提前刷新窗口常量与判断</td></tr>
+                          <tr><td><code class="inline">src/auth/session.test.ts</code></td><td>+8 −2</td><td>覆盖三种过期边界</td></tr>
+                          <tr><td><code class="inline">src/auth/constants.ts</code></td><td>+3 −0</td><td>导出 <code class="inline">REFRESH_SKEW_MS</code></td></tr>
+                        </tbody>
+                      </table>
+                    </div>
+                    <div class="codeblock">
+                      <div class="code-head"><span class="lang">ts</span><span>src/auth/session.ts</span><button class="code-copy" type="button">复制</button></div>
+                      <pre><code>export const REFRESH_SKEW_MS = 60_000;
+
+export function shouldRefreshToken(expiresAt: number, now = Date.now()) {
+  return now &gt;= expiresAt - REFRESH_SKEW_MS;
+}</code></pre>
+                    </div>
+                    <p>验证：<code class="inline">npm test</code> 26/26 通过，<code class="inline">npm run lint</code> 通过。刷新页面后折叠状态与内容不会重复。</p>
+                  </div>
+                  <div class="assistant-meta">
+                    <button type="button" class="copy-msg">复制</button>
+                    <span>·</span><span>14:32</span>
+                  </div>
+                  <span class="assumption">假设：hover 显示复制/时间</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="view-normal chat-only">
+              <div class="msg-user">
+                <div class="bubble">比较一下周末露营和民宿的预算，用表格列出来。</div>
+              </div>
+
+              <div class="assistant">
+                <div class="assistant-head">
+                  <span class="avatar">家</span>
+                  <span class="assistant-name">家庭生活助理 <small>· 刚刚</small></span>
+                </div>
+                <div class="markdown">
+                  <p>按两人两天一夜、含往返交通与三餐估算：</p>
+                  <div class="table-wrap">
+                    <table>
+                      <thead><tr><th>项目</th><th>露营</th><th>民宿</th></tr></thead>
+                      <tbody>
+                        <tr><td>住宿</td><td>¥180（营位）</td><td>¥620（一晚）</td></tr>
+                        <tr><td>交通</td><td>¥160</td><td>¥160</td></tr>
+                        <tr><td>餐饮</td><td>¥220</td><td>¥260</td></tr>
+                        <tr><td>活动 / 杂项</td><td>¥120</td><td>¥80</td></tr>
+                        <tr><td><strong>合计</strong></td><td><strong>¥680</strong></td><td><strong>¥1,120</strong></td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                  <p>结论：露营比民宿省约 <strong>¥440</strong>，但需要自带装备；如果只住一晚、想省心，民宿更合适。</p>
+                </div>
+                <span class="assumption">假设：Chat 助手全宽、保留头像名字</span>
+              </div>
+
+              <div class="assistant">
+                <div class="assistant-head">
+                  <span class="avatar green">预</span>
+                  <span class="assistant-name">预算顾问 <small>· 刚刚</small></span>
+                </div>
+                <div class="markdown">
+                  <p>补一个快速公式，方便你下次自己估：</p>
+                  <div class="codeblock">
+                    <div class="code-head"><span class="lang">text</span><span>预算公式</span><button class="code-copy" type="button">复制</button></div>
+                    <pre><code>总预算 = 交通 + 住宿 + 餐饮 + 活动 + 10% 机动</code></pre>
+                  </div>
+                  <ul>
+                    <li>露营：<code class="inline">160 + 180 + 220 + 120 = 680</code>，再加 10% 机动约 <strong>¥748</strong>。</li>
+                    <li>民宿：<code class="inline">160 + 620 + 260 + 80 = 1,120</code>，再加 10% 机动约 <strong>¥1,232</strong>。</li>
+                  </ul>
+                  <p>如果预算卡在 ¥1,000，建议选露营，并把省下的钱留给装备租赁。</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- ================= 空态 ================= -->
+            <div class="view-empty">
+              <div class="empty-icon">◌</div>
+              <div class="empty-title">这里还没有消息</div>
+              <div class="empty-sub">直接输入任务，或从左侧选择一个工作区 / 会话。空态不伪造历史记录，也不会显示假的 0 条统计。</div>
+              <span class="assumption">假设：空态不生成“本轮完成”气泡</span>
+            </div>
+
+            <!-- ================= 报错态 ================= -->
+            <div class="view-error">
+              <div class="error-card">
+                <b>主力电脑离线，运行时不可用</b>
+                <div class="muted">当前仅可浏览历史记录与改动；开机连接后即可继续发送。不会偷偷排队，也不会在后台执行。</div>
+              </div>
+              <div class="error-card" style="margin-top:10px;background:var(--warn-bg);color:var(--warn-text);border-color:var(--warn-border);">
+                <b>Cursor 当前通道没有返回正文</b>
+                <div class="muted">可以改用 cursor-agent 通道新建会话继续；不会自动重放上一轮已执行的工具。</div>
+              </div>
+              <span class="assumption">假设：离线可翻阅历史；错误不显示英文堆栈</span>
+            </div>
+          </div>
+
+          <button class="scroll-pill" id="scrollPill" type="button">↓ 回到底部</button>
+        </div>
+
+        <div class="composer">
+          <textarea rows="2" placeholder="问问什么都可以。@ 引用文件，$ 使用技能，/ 输入命令"></textarea>
+          <div class="composer-bar">
+            <span class="pill">📎 附件</span>
+            <span class="pill code-only">⚒ wf-fix</span>
+            <span class="pill code-only">▣ demo-repo</span>
+            <span class="pill chat-only">家庭群</span>
+            <span class="grow"></span>
+            <span class="pill model-pill"><span class="mini">D</span>DeepSeek V4.1</span>
+            <button class="icon-btn" type="button" title="语音">🎙</button>
+            <button class="send" type="button" title="发送">↑</button>
+          </div>
+        </div>
+      </main>
+    </div>
+    <div style="text-align:center;color:var(--muted);font-size:11px;margin-top:10px;">
+      原型演示控制条与黄色假设标签均非正式界面元素；正式实现按 01 需求 §3.13 与 02 方案执行。
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const body = document.body;
+      const stage = document.getElementById('stage');
+      const buttons = (selector) => Array.from(document.querySelectorAll(selector));
+
+      let state = 'normal';
+      let mode = 'code';
+
+      function renderViews() {
+        document.querySelectorAll('.code-only').forEach((el) => {
+          el.hidden = mode !== 'code';
+        });
+        document.querySelectorAll('.chat-only').forEach((el) => {
+          el.hidden = mode !== 'chat';
+        });
+        document.querySelectorAll('.view-normal').forEach((el) => {
+          el.hidden = state !== 'normal' || el.hidden;
+        });
+        const empty = document.querySelector('.view-empty');
+        const error = document.querySelector('.view-error');
+        if (empty) empty.hidden = state !== 'empty';
+        if (error) error.hidden = state !== 'error';
+      }
+
+      function setActive(selector, active) {
+        buttons(selector).forEach((btn) => btn.classList.toggle('active', btn === active));
+      }
+
+      buttons('[data-state-btn]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state = btn.dataset.stateBtn;
+          body.dataset.state = state;
+          setActive('[data-state-btn]', btn);
+          renderViews();
+        });
+      });
+
+      buttons('[data-mode-btn]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          mode = btn.dataset.modeBtn;
+          body.dataset.mode = mode;
+          setActive('[data-mode-btn]', btn);
+          renderViews();
+        });
+      });
+
+      renderViews();
+
+      document.getElementById('viewportBtn').addEventListener('click', (event) => {
+        stage.classList.toggle('mobile');
+        event.currentTarget.textContent = stage.classList.contains('mobile') ? '切回桌面' : '切到手机 390px';
+      });
+
+      document.getElementById('themeBtn').addEventListener('click', (event) => {
+        const dark = document.documentElement.dataset.theme === 'dark';
+        document.documentElement.dataset.theme = dark ? 'light' : 'dark';
+        event.currentTarget.textContent = dark ? '切到深色' : '切到浅色';
+      });
+
+      document.getElementById('liveBtn').addEventListener('click', (event) => {
+        body.classList.toggle('live');
+        event.currentTarget.classList.toggle('active', body.classList.contains('live'));
+        event.currentTarget.textContent = body.classList.contains('live') ? '看结束状态' : '演示执行中';
+      });
+
+      buttons('.worklog-toggle, .thinking-toggle').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const wrap = btn.parentElement;
+          if (!wrap || btn.style.cursor === 'default') return;
+          wrap.classList.toggle('open');
+          btn.setAttribute('aria-expanded', wrap.classList.contains('open') ? 'true' : 'false');
+        });
+      });
+
+      buttons('.code-copy').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const pre = btn.closest('.codeblock').querySelector('pre');
+          const text = pre ? pre.innerText : '';
+          try { await navigator.clipboard.writeText(text); } catch (_) {}
+          const old = btn.textContent;
+          btn.textContent = '已复制';
+          setTimeout(() => { btn.textContent = old; }, 1200);
+        });
+      });
+
+      buttons('.copy-msg').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const assistant = btn.closest('.assistant');
+          const text = assistant ? assistant.querySelector('.markdown').innerText : '';
+          try { await navigator.clipboard.writeText(text); } catch (_) {}
+          const old = btn.textContent;
+          btn.textContent = '已复制';
+          setTimeout(() => { btn.textContent = old; }, 1200);
+        });
+      });
+
+      const thread = document.getElementById('thread');
+      const pill = document.getElementById('scrollPill');
+      function updatePill() {
+        const distance = thread.scrollHeight - thread.scrollTop - thread.clientHeight;
+        pill.classList.toggle('show', distance > 80);
+      }
+      thread.addEventListener('scroll', updatePill);
+      pill.addEventListener('click', () => thread.scrollTo({ top: thread.scrollHeight, behavior: 'smooth' }));
+      updatePill();
+    })();
+  </script>
+</body>
+</html>
