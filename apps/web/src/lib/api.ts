@@ -722,10 +722,32 @@ export class NBotApiClient {
   }
 
   public listCodeSessions(
-    projectId?: string
+    projectId?: string,
+    archived = false
   ): Promise<{ items: CodeSessionDto[] }> {
-    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
-    return this.request(`/api/v1/code/sessions${qs}`);
+    const params = new URLSearchParams();
+    if (projectId) params.set('projectId', projectId);
+    if (archived) params.set('archived', '1');
+    const qs = params.toString();
+    return this.request(`/api/v1/code/sessions${qs ? `?${qs}` : ''}`);
+  }
+
+  public archiveCodeSession(sessionId: string): Promise<CodeSessionDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/archive`, {
+      method: 'POST',
+    });
+  }
+
+  public unarchiveCodeSession(sessionId: string): Promise<CodeSessionDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/unarchive`, {
+      method: 'POST',
+    });
+  }
+
+  public deleteCodeSession(sessionId: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/code/sessions/${sessionId}`, {
+      method: 'DELETE',
+    });
   }
 
   public createCodeSession(

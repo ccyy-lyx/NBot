@@ -51,7 +51,7 @@
 | S3 | M1 消息呈现 | Web 执行摘要 + 时间线 + 结果卡 | `apps/web` | S2 | 发一轮「看目录 + 改文件」，默认只看到正文和一条折叠摘要；展开有命令/Diff/MCP/搜索/错误卡，手机不溢出（黄金样例 11/13） | 自测通过 | 2026-12-10：`npx vitest run apps/web/tests/codeTurnSummary.test.tsx apps/web/tests/codeRuntimeUi.test.tsx apps/web/tests/codeWorkspaceRedesign.test.tsx` 12/12 通过；`npm run typecheck --workspace @nbot/web` 退出码 0 |
 | S4 | M2 输入区 | 两层布局 + 键盘契约 | `apps/web` | — | 1280/1440/1920 与 390px 下输入框完整可读；附件/技能/工作区/模型/语音/发送分层；Enter 发送、Shift+Enter 换行、输入法不误发（黄金样例 11） | 自测通过 | 2026-12-10：`npx vitest run apps/web/tests/codeComposerLayout.test.tsx apps/web/tests/codeQueueComposer.test.tsx apps/web/tests/chatDmVoice.test.tsx` 9/9 通过；`npm run typecheck --workspace @nbot/web` 退出码 0 |
 | S5 | M3 会话生命周期 | 归档/恢复/永久删除后端 | `apps/server` | — | 归档后从主列表消失、可在已归档恢复；永久删除二次确认后清记录；运行中被拦下；审计可查（黄金样例 12/13） | 自测通过 | 2026-12-10：`npx vitest run apps/server/tests/codeSessionLifecycle.test.ts` 1/1 通过；`npm run typecheck --workspace @nbot/server` 退出码 0 |
-| S6 | M3 会话生命周期 | 会话菜单 / 归档抽屉 / 删除弹窗 / 复制 ID | `apps/web` | S5 | 会话行与顶部「⋯」完成归档/删除/复制；已归档抽屉可恢复或永久删除；复制有轻提示（黄金样例 12） | 待开工 | — |
+| S6 | M3 会话生命周期 | 会话菜单 / 归档抽屉 / 删除弹窗 / 复制 ID | `apps/web` | S5 | 会话行与顶部「⋯」完成归档/删除/复制；已归档抽屉可恢复或永久删除；复制有轻提示（黄金样例 12） | 自测通过 | 2026-12-10：`npx vitest run apps/web/tests/codeSessionManagement.test.tsx` 4/4 通过；`npm run typecheck --workspace @nbot/web` 退出码 0 |
 | S7 | M3 会话生命周期 | Chat/Code 模式隔离 + 全局待办铃铛 | `apps/web` | S6 | Chat 侧栏看不到 Code 会话；Code 待审批时任意模式右上角铃铛有数字，点击直达，处理完消失（黄金样例 12） | 待开工 | — |
 | S8 | M4 注入可见性 | 注入预览 RPC + 接口 | `packages/worker`、`apps/server` | — | 设置页请求时按当前技能拼接只读预览；Worker 离线给明确原因，不写项目文件（黄金样例 11/13） | 待开工 | — |
 | S9 | M4 注入可见性 | 设置页「查看注入内容」弹窗 | `apps/web` | S8 | 只读查看固定前导/技能规范/通用底线/项目规则与版本来源；空态/离线态有说明（黄金样例 11/13） | 待开工 | — |

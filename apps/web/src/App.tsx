@@ -52,6 +52,8 @@ import { CodeWorkbench } from './components/CodeWorkbench';
 import { CodeWorkspaceList } from './components/CodeWorkspaceList';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { DeleteConversationDialog } from './components/DeleteConversationDialog';
+import { CodeArchivedSheet } from './components/CodeArchivedSheet';
+import { DeleteCodeSessionDialog } from './components/DeleteCodeSessionDialog';
 import { GroupCollabPopover } from './components/GroupCollabPopover';
 import { MemoryInlineToast } from './components/MemoryInlineToast';
 import { MentionPicker } from './components/MentionPicker';
@@ -196,6 +198,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
     null
   );
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
+  const [archivedCodeSessions, setArchivedCodeSessions] = useState<
+    CodeSessionDto[]
+  >([]);
+  const [archivedCodeOpen, setArchivedCodeOpen] = useState(false);
+  const [archivedCodeBusyId, setArchivedCodeBusyId] = useState<string | null>(
+    null
+  );
+  const [deleteCodeTarget, setDeleteCodeTarget] =
+    useState<CodeSessionDto | null>(null);
+  const [deleteCodeBusy, setDeleteCodeBusy] = useState(false);
+  const [deleteCodeError, setDeleteCodeError] = useState<string | null>(null);
   const [activeCodeSessionId, setActiveCodeSessionId] = useState<string | null>(
     null
   );
@@ -711,6 +724,115 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [navigate]
   );
 
+  const refreshArchivedCodeSessions = useCallback(async () => {
+    const res = await api.listCodeSessions(undefined, true);
+    setArchivedCodeSessions(Array.isArray(res.items) ? res.items : []);
+  }, [api]);
+
+  const handleOpenArchivedCode = useCallback(() => {
+    setArchivedCodeOpen(true);
+    void refreshArchivedCodeSessions().catch((err) => {
+      showToast(
+        '读取已归档失败',
+        err instanceof ApiClientError ? err.userMessage : '请稍后重试'
+      );
+    });
+  }, [refreshArchivedCodeSessions, showToast]);
+
+  const handleArchiveCodeSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const updated = await api.archiveCodeSession(sessionId);
+        setCodeSessions((prev) => prev.filter((item) => item.id !== sessionId));
+        setArchivedCodeSessions((prev) => [
+          updated,
+          ...prev.filter((item) => item.id !== sessionId),
+        ]);
+        if (activeCodeSessionId === sessionId) {
+          setActiveCodeSessionId(null);
+          setCodeDraftOpen(true);
+        }
+        showToast('已归档会话', '可在「已归档」抽屉恢复或永久删除');
+      } catch (err) {
+        showToast(
+          '归档失败',
+          err instanceof ApiClientError ? err.userMessage : '请稍后重试'
+        );
+      }
+    },
+    [activeCodeSessionId, api, showToast]
+  );
+
+  const handleUnarchiveCodeSession = useCallback(
+    async (sessionId: string) => {
+      setArchivedCodeBusyId(sessionId);
+      try {
+        const updated = await api.unarchiveCodeSession(sessionId);
+        setArchivedCodeSessions((prev) =>
+          prev.filter((item) => item.id !== sessionId)
+        );
+        setCodeSessions((prev) => [
+          updated,
+          ...prev.filter((item) => item.id !== sessionId),
+        ]);
+        showToast('已恢复会话', updated.title);
+      } catch (err) {
+        showToast(
+          '恢复失败',
+          err instanceof ApiClientError ? err.userMessage : '请稍后重试'
+        );
+      } finally {
+        setArchivedCodeBusyId(null);
+      }
+    },
+    [api, showToast]
+  );
+
+  const handleRequestDeleteCodeSession = useCallback(
+    (session: CodeSessionDto) => {
+      if (!session.archivedAt) {
+        showToast('请先归档', '永久删除只在「已归档」中提供');
+        return;
+      }
+      setDeleteCodeError(null);
+      setDeleteCodeTarget(session);
+    },
+    [showToast]
+  );
+
+  const handleConfirmDeleteCodeSession = useCallback(async () => {
+    const target = deleteCodeTarget;
+    if (!target) return;
+    setDeleteCodeBusy(true);
+    setDeleteCodeError(null);
+    try {
+      await api.deleteCodeSession(target.id);
+      setArchivedCodeSessions((prev) =>
+        prev.filter((item) => item.id !== target.id)
+      );
+      setCodeSessions((prev) => prev.filter((item) => item.id !== target.id));
+      if (activeCodeSessionId === target.id) {
+        setActiveCodeSessionId(null);
+        setCodeDraftOpen(true);
+      }
+      setDeleteCodeTarget(null);
+      showToast('已永久删除会话', 'NBot 记录已清理；助手本机历史未受影响');
+    } catch (err) {
+      setDeleteCodeError(
+        err instanceof ApiClientError ? err.userMessage : '删除失败，请稍后重试'
+      );
+    } finally {
+      setDeleteCodeBusy(false);
+    }
+  }, [activeCodeSessionId, api, deleteCodeTarget, showToast]);
+
+  const handleCopyCodeSessionId = useCallback(
+    (sessionId: string) => {
+      void handleCopyConversationId(sessionId);
+    },
+    [handleCopyConversationId]
+  );
+
   /** S2：添加工作区同样依赖主力电脑在线，离线时统一拦截并说明原因 */
   const handleOpenAddWorkspace = useCallback(() => {
     if (!codeStatus?.online) {
@@ -1036,6 +1158,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCreateGroupOpen(false);
     setCodeStatus(null);
     setCodeSessions([]);
+    setArchivedCodeSessions([]);
+    setArchivedCodeOpen(false);
+    setDeleteCodeTarget(null);
     setActiveCodeSessionId(null);
     setCodeMessagesBySession({});
     setCodeApprovals([]);
@@ -1413,6 +1538,36 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }
             : prev
         );
+      } else if (isOwnerRole && event.type === 'code.session.archived') {
+        const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+        if (sid) {
+          setCodeSessions((prev) => prev.filter((item) => item.id !== sid));
+          if (activeCodeSessionId === sid) {
+            setActiveCodeSessionId(null);
+            setCodeDraftOpen(true);
+          }
+          void refreshArchivedCodeSessions().catch(() => undefined);
+        }
+      } else if (isOwnerRole && event.type === 'code.session.unarchived') {
+        const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+        if (sid) {
+          setArchivedCodeSessions((prev) =>
+            prev.filter((item) => item.id !== sid)
+          );
+          void refreshCodeWorkspace().catch(() => undefined);
+        }
+      } else if (isOwnerRole && event.type === 'code.session.deleted') {
+        const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+        if (sid) {
+          setCodeSessions((prev) => prev.filter((item) => item.id !== sid));
+          setArchivedCodeSessions((prev) =>
+            prev.filter((item) => item.id !== sid)
+          );
+          if (activeCodeSessionId === sid) {
+            setActiveCodeSessionId(null);
+            setCodeDraftOpen(true);
+          }
+        }
       } else if (isOwnerRole && event.type === 'code.stream') {
         const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
         const kind = typeof p.kind === 'string' ? p.kind : '';
@@ -1666,6 +1821,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     refreshArchived,
     refreshCodeWorkspace,
     refreshCodeRules,
+    refreshArchivedCodeSessions,
+    activeCodeSessionId,
     navigate,
     flushQueuedCodeSend,
   ]);
@@ -2003,6 +2160,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onAddWorkspace={handleOpenAddWorkspace}
               onInjectWorkflow={handleInjectCodeWorkflow}
               onRemoveWorkspace={handleRemoveWorkspace}
+              onArchiveSession={(sessionId) =>
+                void handleArchiveCodeSession(sessionId)
+              }
+              onDeleteSession={(sessionId) => {
+                const target = codeSessions.find(
+                  (session) => session.id === sessionId
+                );
+                if (target) handleRequestDeleteCodeSession(target);
+              }}
+              onCopySessionId={handleCopyCodeSessionId}
+              archivedCount={archivedCodeSessions.length}
+              onOpenArchived={handleOpenArchivedCode}
               workerOnline={Boolean(codeStatus?.online)}
             />
           ) : undefined
@@ -2215,6 +2384,16 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onUpdateSettings={handleApplyCodeSettings}
               onLoadCapabilities={handleLoadCodeCapabilities}
               onRevokeRule={handleRevokeCodeRule}
+              onArchiveSession={(sessionId) =>
+                void handleArchiveCodeSession(sessionId)
+              }
+              onDeleteSession={(sessionId) => {
+                const target = codeSessions.find(
+                  (session) => session.id === sessionId
+                );
+                if (target) handleRequestDeleteCodeSession(target);
+              }}
+              onCopySessionId={handleCopyCodeSessionId}
               onAbort={async () => {
                 if (!sid) return;
                 await api.abortCodeSession(sid);
@@ -2610,6 +2789,28 @@ export function AppContent({ initialPath }: AppRouterProps) {
           }
         }}
         onConfirm={() => void handleDeleteConfirm()}
+      />
+      <CodeArchivedSheet
+        open={archivedCodeOpen}
+        items={archivedCodeSessions}
+        busyId={archivedCodeBusyId}
+        error={null}
+        onClose={() => setArchivedCodeOpen(false)}
+        onRestore={(session) => void handleUnarchiveCodeSession(session.id)}
+        onPurge={(session) => handleRequestDeleteCodeSession(session)}
+      />
+      <DeleteCodeSessionDialog
+        open={Boolean(deleteCodeTarget)}
+        sessionTitle={deleteCodeTarget?.title ?? ''}
+        busy={deleteCodeBusy}
+        error={deleteCodeError}
+        onCancel={() => {
+          if (!deleteCodeBusy) {
+            setDeleteCodeTarget(null);
+            setDeleteCodeError(null);
+          }
+        }}
+        onConfirm={() => void handleConfirmDeleteCodeSession()}
       />
       <RenameConversationDialog
         open={Boolean(renameTarget)}

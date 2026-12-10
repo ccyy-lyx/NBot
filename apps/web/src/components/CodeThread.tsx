@@ -12,12 +12,13 @@ import {
   FolderGit2,
   GitBranch,
   Lock,
+  MoreHorizontal,
   Paperclip,
   Square,
   Terminal,
   X,
 } from 'lucide-react';
-import { useRef, useState, useMemo } from 'react';
+import { useRef, useState, useMemo, useEffect } from 'react';
 import {
   BUILTIN_WORKFLOW_SKILLS,
   CODE_AGENT_DISPLAY_NAMES,
@@ -47,6 +48,7 @@ import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelCon
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { CodePlanPanel, type CodePlanStep } from './CodePlanPanel';
 import { CodeMessageProcess } from './CodeMessageProcess';
+import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
 import { CodeUsageBadge, type CodeUsageInfo } from './CodeUsageBadge';
@@ -126,6 +128,10 @@ export interface CodeThreadProps {
   ) => Promise<void>;
   /** S5：分叉原生会话（OpenCode 等支持的通道） */
   onForkSession?: () => Promise<void>;
+  /** 会话生命周期：归档 / 删除 / 复制 ID */
+  onArchiveSession?: (sessionId: string) => void;
+  onDeleteSession?: (sessionId: string) => void;
+  onCopySessionId?: (sessionId: string) => void;
   /** S14 桌面端原生授权新本地目录后回调刷新状态 */
   onProjectsChanged?: () => void;
 }
@@ -165,6 +171,9 @@ export function CodeThread({
   onInjectWorkflow,
   onAnswerQuestion,
   onForkSession,
+  onArchiveSession,
+  onDeleteSession,
+  onCopySessionId,
   onProjectsChanged,
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
@@ -177,6 +186,25 @@ export function CodeThread({
   const [runningSendMode, setRunningSendMode] = useState<'queue' | 'interrupt'>(
     'queue'
   );
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const headerMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (!headerMenuRef.current?.contains(event.target as Node)) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setHeaderMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [headerMenuOpen]);
   const workerOnline = Boolean(status?.online);
   const isRunning =
     activeSession?.status === 'running' ||
@@ -386,6 +414,51 @@ export function CodeThread({
               <span>接入工作流到项目</span>
             </button>
           )}
+          {activeSession &&
+            (onArchiveSession || onDeleteSession || onCopySessionId) && (
+              <div className="relative" ref={headerMenuRef}>
+                <button
+                  type="button"
+                  aria-label="会话操作"
+                  aria-haspopup="menu"
+                  onClick={() => setHeaderMenuOpen((value) => !value)}
+                  className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer"
+                  style={{
+                    borderColor: 'var(--border)',
+                    backgroundColor: 'var(--card-bg)',
+                    color: 'var(--text-2)',
+                  }}
+                >
+                  <MoreHorizontal size={14} />
+                </button>
+                {headerMenuOpen ? (
+                  <div
+                    className="absolute right-0 top-9 z-30 min-w-[160px] rounded-xl border p-1"
+                    style={{
+                      backgroundColor: 'var(--card-bg)',
+                      borderColor: 'var(--border)',
+                      boxShadow: 'var(--shadow-pop)',
+                    }}
+                  >
+                    <CodeSessionMenu
+                      session={activeSession}
+                      onArchive={() => {
+                        setHeaderMenuOpen(false);
+                        onArchiveSession?.(activeSession.id);
+                      }}
+                      onDelete={() => {
+                        setHeaderMenuOpen(false);
+                        onDeleteSession?.(activeSession.id);
+                      }}
+                      onCopy={() => {
+                        setHeaderMenuOpen(false);
+                        onCopySessionId?.(activeSession.id);
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            )}
           <WorkerStatusPopover
             status={status}
             onCreateSession={onCreateSession}
