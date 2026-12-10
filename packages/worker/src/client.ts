@@ -147,6 +147,8 @@ export class WorkerClient {
       reject: (err: Error) => void;
     }
   >();
+  /** 文本/思考流式累计长度；key = sessionId:kind:providerItemId，done/error 清理 */
+  private readonly streamOffsets = new Map<string, number>();
 
   constructor(options: WorkerClientOptions) {
     this.options = options;
@@ -843,23 +845,39 @@ export class WorkerClient {
     ev: AgentEvent,
     externalSessionRef: string
   ): void {
+    // 文本/思考是增量流：在 Worker 侧补累计 offset，Hub/Web 可据此校验乱序与丢包。
+    // providerItemId 缺失时退化到会话级 key，保证旧 runtime 也能有 offset。
+    let event = ev;
+    const streamKey = `${sessionId}:${ev.kind}:${ev.providerItemId ?? 'default'}`;
+    if ((ev.kind === 'text' || ev.kind === 'thought') && ev.content) {
+      const offset = this.streamOffsets.get(streamKey) ?? 0;
+      this.streamOffsets.set(streamKey, offset + ev.content.length);
+      event = { ...ev, offset };
+    }
+    if (ev.kind === 'done' || ev.kind === 'error') {
+      for (const key of this.streamOffsets.keys()) {
+        if (key.startsWith(`${sessionId}:`)) this.streamOffsets.delete(key);
+      }
+    }
     this.sendRaw({
       type: 'code.stream',
       payload: {
         sessionId,
-        eventId: ev.eventId,
-        kind: ev.kind,
-        content: ev.content,
-        title: ev.title,
-        targetPath: ev.targetPath,
-        diffText: ev.diffText,
-        commandText: ev.commandText,
-        payload: ev.payload,
-        runId: ev.runId,
-        providerItemId: ev.providerItemId,
-        parentId: ev.parentId,
+        eventId: event.eventId,
+        kind: event.kind,
+        content: event.content,
+        title: event.title,
+        targetPath: event.targetPath,
+        diffText: event.diffText,
+        commandText: event.commandText,
+        payload: event.payload,
+        runId: event.runId,
+        providerItemId: event.providerItemId,
+        itemId: event.providerItemId ?? undefined,
+        offset: event.offset,
+        parentId: event.parentId,
         externalSessionRef:
-          ev.kind === 'done' || ev.kind === 'error'
+          event.kind === 'done' || event.kind === 'error'
             ? externalSessionRef
             : undefined,
       },

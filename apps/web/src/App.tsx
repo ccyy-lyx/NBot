@@ -71,6 +71,7 @@ import {
 import { useTheme } from './hooks/useTheme';
 import { useCodeSendQueue } from './hooks/useCodeSendQueue';
 import { ApiClientError, type NBotApiClient } from './lib/api';
+import { applyStreamDelta } from './lib/codeEvents';
 import {
   registerNotificationClickHandler,
   showApprovalNotification,
@@ -272,6 +273,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   // 记录已收尾与最新看到的 streamId，防止 HTTP 201 回执晚于快速 WS chat.done/chat.error 复活「思考中...」气泡
   const settledStreamIdRef = useRef<Record<string, number>>({});
   const latestStreamIdRef = useRef<Record<string, number>>({});
+  /** Code 文本流当前 itemId；offset 校验与 done 后清理 */
+  const codeStreamItemRef = useRef<Record<string, string | undefined>>({});
   // 按会话递增协作态版本号，丢弃晚到的 GET /collab 过期响应防止覆盖实时 WS 状态
   const collabVersionRef = useRef<Record<string, number>>({});
 
@@ -1076,6 +1079,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
         ...prev,
         [targetSid]: res.concurrentWarningCount,
       }));
+      delete codeStreamItemRef.current[targetSid];
+      setCodeStreamBySession((prev) => ({ ...prev, [targetSid]: '' }));
+      setCodeThoughtBySession((prev) => ({ ...prev, [targetSid]: '' }));
       setCodeSessions((prev) =>
         prev.map((s) =>
           s.id === targetSid
@@ -1228,6 +1234,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeWorkflowSkills(BUILTIN_WORKFLOW_SKILLS);
     setCodeStreamBySession({});
     setCodeThoughtBySession({});
+    codeStreamItemRef.current = {};
     setCodeDraftBySession({});
     setCodeSkillBySession({});
     setCodeErrorBySession({});
@@ -1635,6 +1642,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         const content = typeof p.content === 'string' ? p.content : '';
         const eventId = typeof p.eventId === 'string' ? p.eventId : '';
         const seq = typeof p.seq === 'number' ? p.seq : undefined;
+        const itemId = typeof p.itemId === 'string' ? p.itemId : undefined;
+        const offset = typeof p.offset === 'number' ? p.offset : undefined;
         if (sid) {
           // 持久事件按 eventId/seq 去重后缓存，供计划/用量/子代理/回退提示展示
           if (
@@ -1682,16 +1691,22 @@ export function AppContent({ initialPath }: AppRouterProps) {
             });
           }
           if (kind === 'text') {
-            setCodeStreamBySession((prev) => ({
-              ...prev,
-              [sid]: (prev[sid] ?? '') + content,
-            }));
+            setCodeStreamBySession((prev) => {
+              const applied = applyStreamDelta(prev[sid] ?? '', codeStreamItemRef.current[sid], {
+                content,
+                itemId,
+                offset,
+              });
+              if (applied.itemId) codeStreamItemRef.current[sid] = applied.itemId;
+              return { ...prev, [sid]: applied.text };
+            });
           } else if (kind === 'thought') {
             setCodeThoughtBySession((prev) => ({
               ...prev,
               [sid]: (prev[sid] ?? '') + content,
             }));
           } else if (kind === 'done' || kind === 'error') {
+            delete codeStreamItemRef.current[sid];
             setCodeStreamBySession((prev) => {
               const next = { ...prev };
               delete next[sid];

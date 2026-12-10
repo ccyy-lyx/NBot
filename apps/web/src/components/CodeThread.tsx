@@ -43,6 +43,7 @@ import {
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import type { NBotApiClient } from '../lib/api';
 import type { QueuedCodeSend } from '../lib/codeSendQueue';
+import { normalizeLegacyEvents } from '../lib/codeEvents';
 import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
@@ -286,6 +287,17 @@ export function CodeThread({
 
   const subagentEvents = runtimeEvents.filter(
     (event) => event.kind === 'subagent'
+  );
+
+  // 旧消息的 thought 可能是一条 delta 一个事件；展示前合并，避免「N 条」碎块。
+  const normalizedMessages = useMemo(
+    () =>
+      messages.map((message) =>
+        message.events.length > 0
+          ? { ...message, events: normalizeLegacyEvents(message.events) }
+          : message
+      ),
+    [messages]
   );
 
   // 流式阶段：只取最近一轮的工具事件，避免把历史轮次混进“正在执行”
@@ -610,7 +622,7 @@ export function CodeThread({
               点击右上角主力电脑状态胶囊，选择已授权本地项目与任意就绪外部助手即可开始远程开发。
             </p>
           </div>
-        ) : messages.length === 0 && !streamingText ? (
+        ) : normalizedMessages.length === 0 && !streamingText ? (
           <div className="my-auto text-center flex flex-col items-center gap-2 py-8">
             <p className="text-sm font-semibold">{activeSession.title}</p>
             <p className="text-xs max-w-sm" style={{ color: 'var(--muted)' }}>
@@ -618,7 +630,7 @@ export function CodeThread({
             </p>
           </div>
         ) : (
-          messages.map((msg) => {
+          normalizedMessages.map((msg) => {
             if (msg.senderType === 'system') {
               if (!msg.content.trim() && msg.events.length === 0) return null;
               return (

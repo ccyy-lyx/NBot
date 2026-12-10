@@ -83,6 +83,21 @@ export function capStreamContent(
   };
 }
 
+/** 合并思考 delta 为一条消息摘要；按 UTF-8 字节上限截断，不把全文塞进 events_json */
+export function mergeThoughtDetail(
+  current: string,
+  next: string
+): { text: string; truncated: boolean } {
+  const joined = current ? `${current}\n${next}` : next;
+  if (Buffer.byteLength(joined, 'utf8') <= MAX_SUMMARY_DETAIL_CHARS) {
+    return { text: joined, truncated: false };
+  }
+  const cut = Buffer.from(joined, 'utf8')
+    .subarray(0, MAX_SUMMARY_DETAIL_CHARS)
+    .toString('utf8');
+  return { text: cut, truncated: true };
+}
+
 /** 终态正文：优先本轮累计正文，done 的「本轮完成」只当状态不覆盖正文 */
 export function resolveFinalTurnText(
   kind: CodeStreamEventKind,
@@ -265,7 +280,12 @@ export class WorkerHub {
   /** 正在流式执行中的会话事件缓冲，在 done/error 时写入 code_messages */
   private readonly sessionBuffers = new Map<
     string,
-    { text: string; events: CodeMessageEventItem[] }
+    {
+      text: string;
+      events: CodeMessageEventItem[];
+      /** 上一条事件类型：text 不写入 events，但会打断 thought 合并 */
+      lastKind?: CodeStreamEventKind;
+    }
   >();
   /** S1：最近一次 Worker 上报的 7 助手能力快照（离线时仍可展示上次已知能力） */
   private lastAgentsStatus: Record<CodeAgentId, CodeAgentStatusDto> | null = null;
@@ -816,6 +836,28 @@ export class WorkerHub {
       typeof payload.providerItemId === 'string'
         ? payload.providerItemId.slice(0, 128)
         : undefined;
+    const itemId =
+      typeof payload.itemId === 'string'
+        ? payload.itemId.slice(0, 128)
+        : providerItemId;
+    const runId =
+      typeof payload.runId === 'string'
+        ? payload.runId.slice(0, 128)
+        : null;
+    const itemType =
+      kind === 'thought'
+        ? ('reasoning' as const)
+        : kind === 'text'
+          ? ('text' as const)
+          : kind === 'diff'
+            ? ('diff' as const)
+            : kind === 'error'
+              ? ('error' as const)
+              : ('tool' as const);
+    const offset =
+      typeof payload.offset === 'number' && Number.isFinite(payload.offset)
+        ? Math.max(0, Math.floor(payload.offset))
+        : undefined;
     const safeToolMeta = toolMeta
       ? {
           ...toolMeta,
@@ -836,6 +878,7 @@ export class WorkerHub {
       buf = { text: '', events: [] };
       this.sessionBuffers.set(sessionId, buf);
     }
+    const previousKind = buf.lastKind;
     const capped = capStreamContent(redactSensitiveText(content), kind, toolKind);
     const contentKind = detectContentKind(capped.text);
     const previewText =
@@ -848,11 +891,54 @@ export class WorkerHub {
       kind === 'diff' ||
       kind === 'error'
     ) {
-      if (buf.events.length < 200) {
+      // 思考 delta 在消息摘要里合并为一条 reasoning；原始 delta 仍逐条落在事件表。
+      if (kind === 'thought') {
+        const last = buf.events[buf.events.length - 1];
+        const canMerge =
+          previousKind === 'thought' &&
+          last?.kind === 'thought' &&
+          (last.providerItemId ?? null) === (providerItemId ?? null) &&
+          (last.runId ?? null) === runId;
+        if (canMerge) {
+          const merged = mergeThoughtDetail(last.detail, previewText);
+          last.detail = merged.text;
+          last.truncated = Boolean(
+            last.truncated || merged.truncated || capped.truncated
+          );
+          last.lastEventId = eventId;
+          last.eventIds = [
+            ...(last.eventIds ?? (last.eventId ? [last.eventId] : [])),
+            eventId,
+          ].slice(0, 20);
+          last.eventCount = (last.eventCount ?? 1) + 1;
+          last.offset = offset;
+        } else if (buf.events.length < 200) {
+          buf.events.push({
+            kind,
+            eventId,
+            providerItemId,
+            runId,
+            itemType,
+            status: 'completed',
+            offset,
+            eventIds: [eventId],
+            firstEventId: eventId,
+            lastEventId: eventId,
+            eventCount: 1,
+            detail: previewText.slice(0, MAX_SUMMARY_DETAIL_CHARS),
+            contentKind,
+            timestamp,
+          });
+        }
+      } else if (buf.events.length < 200) {
         buf.events.push({
           kind,
           eventId,
           providerItemId,
+          runId,
+          itemType,
+          status: safeToolMeta?.status ?? 'completed',
+          offset,
           title:
             typeof payload.title === 'string'
               ? redactSensitiveText(payload.title)
@@ -879,6 +965,7 @@ export class WorkerHub {
         );
       }
     }
+    buf.lastKind = kind;
 
     const finalCapped = isTerminal
       ? capStreamContent(
@@ -938,6 +1025,9 @@ export class WorkerHub {
           targetPath: payload.targetPath,
           diffText: storedDiffText,
           commandText: storedCommandText,
+          itemId,
+          itemType,
+          offset,
           externalSessionRef: extRef ?? undefined,
         };
         await tx.query(
@@ -1063,6 +1153,9 @@ export class WorkerHub {
         typeof payload.providerItemId === 'string'
           ? payload.providerItemId
           : null,
+      itemId: itemId ?? null,
+      itemType,
+      offset,
       parentId:
         typeof payload.parentId === 'string' ? payload.parentId : null,
       timestamp,

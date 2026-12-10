@@ -12,6 +12,7 @@ import {
 import { CodeMessageProcess } from '../src/components/CodeMessageProcess';
 import { ToolResultCard } from '../src/components/ToolResultCard';
 import type { ToolRow } from '../src/components/ToolTimeline';
+import { normalizeLegacyEvents } from '../src/lib/codeEvents';
 
 const base = '2026-12-10T10:00:00.000Z';
 const at = (seconds: number) =>
@@ -106,6 +107,28 @@ describe('S3 Code 执行摘要、时间线与结果卡', () => {
     expect(screen.queryByText('先看目录')).toBeNull();
     await user.click(screen.getByRole('button', { name: /思考过程/ }));
     expect(screen.getByText('先看目录')).toBeTruthy();
+  });
+
+  it('旧消息 40 个 thought 碎块合并后只显示 1 条思考卡', async () => {
+    const user = userEvent.setup();
+    const legacy = Array.from({ length: 40 }, (_, index) => ({
+      kind: 'thought' as const,
+      eventId: `legacy-${index}`,
+      detail: `片段${index}`,
+      timestamp: at(index),
+    }));
+    const merged = normalizeLegacyEvents(legacy);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].eventCount).toBe(40);
+    render(<CodeMessageProcess events={merged} />);
+    expect(screen.getByText(/思考过程（1 条/)).toBeTruthy();
+    expect(screen.queryByText('片段0')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /思考过程/ }));
+    expect(
+      screen.getByText(
+        (content) => content.includes('片段0') && content.includes('片段39')
+      )
+    ).toBeTruthy();
   });
 
   it('结果卡可按 eventId 读取完整输出', async () => {

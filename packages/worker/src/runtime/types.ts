@@ -103,6 +103,8 @@ export interface AgentEvent {
   payload?: Record<string, unknown>;
   runId?: string | null;
   providerItemId?: string | null;
+  /** 文本已累计长度（UTF-16）；由 Worker 在发送前补齐 */
+  offset?: number;
   parentId?: string | null;
 }
 
