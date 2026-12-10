@@ -202,6 +202,14 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
       const caps = capsRes.json().data;
       expect(caps.catalog?.source).toBe('codex-model-list');
       expect(caps.catalog?.stale).toBe(false);
+      // fresh 分支也要带偏好快照，不能只有 cached 分支带
+      expect(caps.modelPreferences).toMatchObject({
+        agentId: 'codex',
+        hiddenModels: [],
+        favoriteModels: [],
+        modelOrder: [],
+        revision: 0,
+      });
       const reasoning = caps.models[0].options.find(
         (option: { role: string }) => option.role === 'reasoning'
       );

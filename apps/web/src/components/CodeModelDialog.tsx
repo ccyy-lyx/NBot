@@ -4,7 +4,8 @@
  * 不负责会话创建与消息发送。
  */
 import { X } from 'lucide-react';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import type {
   CodeAgentId,
   CodeAgentModelDto,
@@ -117,35 +118,74 @@ export function CodeModelDialog({
   ...panelProps
 }: CodeModelDialogProps) {
   const isCompact = useIsCompactViewport();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) return;
+    const dialog = dialogRef.current;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const focusables = () =>
+      Array.from(
+        dialog?.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        ) ?? []
+      );
+    (focusables()[0] ?? dialog)?.focus();
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const nodes = focusables();
+      if (nodes.length === 0) return;
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      previousFocus?.focus?.();
+    };
+  }, [open]);
 
   if (!open) return null;
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-[70] flex items-end justify-center sm:items-center sm:p-4"
+      className={`fixed inset-0 z-[70] flex justify-center ${
+        isCompact ? 'items-end' : 'items-center p-4'
+      }`}
       style={{ backgroundColor: 'rgba(0, 0, 0, 0.36)' }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
+        aria-modal="true"
         aria-label="模型与档位"
+        tabIndex={-1}
         data-testid={isCompact ? 'mobile-sheet' : undefined}
         className={`${
           isCompact
             ? 'w-[372px] max-w-[100vw] max-h-[86vh] rounded-t-3xl border-b-0'
             : 'w-[min(680px,94vw)] max-h-[86vh] rounded-3xl'
-        } overflow-y-auto border p-3 flex flex-col gap-2 text-xs`}
+        } overflow-y-auto border p-3 flex flex-col gap-2 text-xs outline-none`}
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--border)',
@@ -170,6 +210,7 @@ export function CodeModelDialog({
           onFinish={onClose}
         />
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

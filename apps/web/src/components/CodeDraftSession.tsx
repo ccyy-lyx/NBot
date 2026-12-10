@@ -36,7 +36,10 @@ import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import type { NBotApiClient } from '../lib/api';
 import { ApiClientError } from '../lib/api';
-import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
+import {
+  decorateModelsWithPreferences,
+  type CodeModelPreferencePatch,
+} from '../lib/codeModelPreferences';
 import { defaultSelectionsForModel } from './CodeModelPicker';
 import { CodeModelDialog, CodeModelTrigger } from './CodeModelDialog';
 import { MobileSheet } from './MobileSheet';
@@ -750,6 +753,10 @@ export function CodeDraftSession({
                           [agentId]: {
                             ...currentCaps,
                             modelPreferences: saved,
+                            models: decorateModelsWithPreferences(
+                              currentCaps.models,
+                              saved
+                            ),
                           },
                         };
                       });

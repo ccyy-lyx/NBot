@@ -453,6 +453,7 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       configurable: true,
       value: 390,
     });
+    const patchBodies: Array<Record<string, unknown>> = [];
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
       .mockImplementation(async (input, init) => {
@@ -460,6 +461,9 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
         const method = init?.method ?? 'GET';
         if (url.includes('/api/v1/code/status')) return json(makeStatus());
         if (url.includes('/settings') && method === 'PATCH') {
+          patchBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          );
           return json(makeSession());
         }
         if (url.includes('/messages')) return json({ items: [] });
@@ -493,13 +497,31 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
         within(agentSheet).getByRole('button', { name: '选择模型与档位' })
       );
       const inner = screen.getByRole('dialog', { name: '模型与档位' });
+      expect(inner).toHaveAttribute('aria-modal', 'true');
       expect(within(inner).getByText('1/2 选择模型')).toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('dialog', { name: '模型与档位' })
+      ).not.toBeInTheDocument();
+      expect(agentSheet).toBeInTheDocument();
       await user.click(
-        within(inner).getByRole('button', { name: 'GPT-5.3-Codex' })
+        within(agentSheet).getByRole('button', { name: '选择模型与档位' })
       );
-      expect(within(inner).getByText('2/2 选择档位')).toBeInTheDocument();
-      await user.click(within(inner).getByRole('button', { name: 'High' }));
-      await user.click(within(inner).getByRole('button', { name: '完成' }));
+      const reopened = screen.getByRole('dialog', { name: '模型与档位' });
+      await user.click(
+        within(reopened).getByRole('button', { name: 'GPT-5.3-Codex' })
+      );
+      expect(within(reopened).getByText('2/2 选择档位')).toBeInTheDocument();
+      await user.click(within(reopened).getByRole('button', { name: 'High' }));
+      await waitFor(() => {
+        expect(patchBodies).toContainEqual(
+          expect.objectContaining({
+            modelId: 'gpt-5.3-codex',
+            reasoningEffort: 'High',
+          })
+        );
+      });
+      await user.click(within(reopened).getByRole('button', { name: '完成' }));
       expect(
         screen.queryByRole('dialog', { name: '模型与档位' })
       ).not.toBeInTheDocument();

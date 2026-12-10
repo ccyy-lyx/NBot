@@ -151,62 +151,112 @@ export function CodeModelPanel({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [preferencesLoading, setPreferencesLoading] = useState(false);
   const [preferencesUnavailable, setPreferencesUnavailable] = useState(false);
-  const preferenceLoadRef = useRef<string | null>(null);
+  const preferenceRequestRef = useRef(0);
+  const attemptedAgentRef = useRef<string | null>(null);
+  const previousAgentRef = useRef(agentId);
+  const mountedRef = useRef(true);
+  const loadPreferencesRef = useRef(onLoadPreferences);
   const [localPreferences, setLocalPreferences] =
     useState<CodeModelPreferencesDto | null>(preferences);
 
   useEffect(() => {
-    setLocalPreferences(preferences);
-    if (preferences) setPreferencesUnavailable(false);
+    loadPreferencesRef.current = onLoadPreferences;
+  }, [onLoadPreferences]);
+
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    []
+  );
+
+  // 只接受比本地更新的能力快照，避免保存/刷新交错时旧 revision 把新值打回去
+  useEffect(() => {
+    if (!preferences) return;
+    preferenceRequestRef.current += 1;
+    setLocalPreferences((prev) =>
+      !prev || preferences.revision >= prev.revision ? preferences : prev
+    );
+    setPreferencesUnavailable(false);
+    setPreferencesLoading(false);
   }, [preferences]);
 
-  // 旧服务端能力接口没有偏好快照时，按需读取一次；每个助手只尝试一次
+  // 旧服务端没有偏好快照时按需读取一次；loader 用 ref 保存，父级重渲染不会取消请求
   useEffect(() => {
-    if (preferences || !onLoadPreferences) return;
-    if (preferenceLoadRef.current === agentId) return;
-    preferenceLoadRef.current = agentId;
-    let cancelled = false;
+    if (preferences) {
+      setPreferencesLoading(false);
+      return;
+    }
+    const loader = loadPreferencesRef.current;
+    if (!loader) {
+      setPreferencesLoading(false);
+      return;
+    }
+    if (attemptedAgentRef.current === agentId) return;
+    attemptedAgentRef.current = agentId;
+    const token = ++preferenceRequestRef.current;
     setPreferencesLoading(true);
-    onLoadPreferences()
+    loader()
       .then((loaded) => {
-        if (cancelled) return;
-        if (loaded) setLocalPreferences(loaded);
-        else setPreferencesUnavailable(true);
+        if (!mountedRef.current || token !== preferenceRequestRef.current) return;
+        if (loaded && loaded.agentId === agentId) {
+          setLocalPreferences(loaded);
+          setPreferencesUnavailable(false);
+        } else {
+          setPreferencesUnavailable(true);
+        }
       })
       .catch(() => {
-        if (!cancelled) setPreferencesUnavailable(true);
+        if (mountedRef.current && token === preferenceRequestRef.current) {
+          setPreferencesUnavailable(true);
+        }
       })
       .finally(() => {
-        if (!cancelled) setPreferencesLoading(false);
+        if (mountedRef.current && token === preferenceRequestRef.current) {
+          setPreferencesLoading(false);
+        }
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [preferences, onLoadPreferences, agentId]);
+  }, [preferences, agentId]);
 
   useEffect(() => {
+    if (previousAgentRef.current === agentId) return;
+    previousAgentRef.current = agentId;
     setSearch('');
     setHiddenOpen(false);
     setStep(1);
     setSaveError(null);
+    setLocalPreferences(preferences);
+    setPreferencesUnavailable(false);
+    setPreferencesLoading(false);
+    attemptedAgentRef.current = null;
+    preferenceRequestRef.current += 1;
+    // 只在助手切换时重置；preferences 单独由上面的 revision 合并 effect 处理
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentId]);
 
   /** 409 后旧服务端不会随能力目录返回新快照，需要主动再读一次偏好 */
   const reloadPreferences = async () => {
-    if (!onLoadPreferences) return;
+    const loader = loadPreferencesRef.current;
+    if (!loader) return;
+    const token = ++preferenceRequestRef.current;
     setPreferencesLoading(true);
     try {
-      const loaded = await onLoadPreferences();
-      if (loaded) {
+      const loaded = await loader();
+      if (!mountedRef.current || token !== preferenceRequestRef.current) return;
+      if (loaded && loaded.agentId === agentId) {
         setLocalPreferences(loaded);
         setPreferencesUnavailable(false);
       } else {
         setPreferencesUnavailable(true);
       }
     } catch {
-      setPreferencesUnavailable(true);
+      if (mountedRef.current && token === preferenceRequestRef.current) {
+        setPreferencesUnavailable(true);
+      }
     } finally {
-      setPreferencesLoading(false);
+      if (mountedRef.current && token === preferenceRequestRef.current) {
+        setPreferencesLoading(false);
+      }
     }
   };
 
@@ -311,12 +361,13 @@ export function CodeModelPanel({
       setLocalPreferences(saved);
       onPreferencesSaved?.(saved);
     } catch (err) {
-      setLocalPreferences(previous);
+      // 若失败期间已到达更新的快照，不要用旧 previous 覆盖它
+      setLocalPreferences((current) =>
+        current && current.revision > previous.revision ? current : previous
+      );
       if (err instanceof ApiClientError && err.status === 409) {
         setSaveError('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
-        preferenceLoadRef.current = null;
-        void reloadPreferences();
-        onRefresh?.();
+        void reloadPreferences().finally(() => onRefresh?.());
       } else {
         setSaveError(
           err instanceof ApiClientError
@@ -398,6 +449,10 @@ export function CodeModelPanel({
 
   const handleNavKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const target = event.target as HTMLElement;
+    // 搜索框/输入控件里的方向键和 Home/End 必须保留给光标
+    if (target.closest('input, textarea, select')) return;
+    if (!target.closest('[data-nav-item]')) return;
     const items = Array.from(
       event.currentTarget.querySelectorAll<HTMLElement>('[data-nav-item]')
     ).filter((item) => !item.hasAttribute('disabled'));
@@ -506,7 +561,7 @@ export function CodeModelPanel({
                   disabled={disabled}
                   data-nav-item
                   onClick={() => selectGroupLevel(row.group, level.model)}
-                  className="px-1.5 py-0.5 rounded-full border text-[9px] font-semibold cursor-pointer disabled:opacity-50"
+                  className="min-h-6 px-2 py-1 rounded-full border text-[9px] font-semibold cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: levelActive ? 'var(--ink-btn)' : 'transparent',
                     borderColor: levelActive ? 'var(--ink-btn)' : 'var(--border)',
@@ -529,12 +584,14 @@ export function CodeModelPanel({
       <div className="border-t pt-1.5" style={{ borderColor: 'var(--border)' }}>
         <button
           type="button"
+          aria-expanded={hiddenExpanded}
+          aria-controls="code-model-hidden-list"
           onClick={() => setHiddenOpen((value) => !value)}
-          className="w-full flex items-center justify-between gap-1 px-1 py-1 text-[10px] cursor-pointer"
+          className="w-full min-h-6 flex items-center justify-between gap-1 px-1 py-1 text-[10px] cursor-pointer"
           style={{ color: 'var(--muted)' }}
         >
           <span>
-            已隐藏 <b style={{ color: 'var(--text-2)' }}>({hiddenRows.length})</b>
+            已隐藏 <b style={{ color: 'var(--text-2)' }}>({hiddenModels.length})</b>
           </span>
           <ChevronDown
             size={11}
@@ -542,7 +599,10 @@ export function CodeModelPanel({
           />
         </button>
         {hiddenExpanded && (
-          <div className="flex flex-col gap-1 pt-1">
+          <div
+            id="code-model-hidden-list"
+            className="flex flex-col gap-1 pt-1"
+          >
             {hiddenRows.map((row) => {
               const label = rowLabel(row);
               const favorite = rowFlag(row, decoratedModels, 'favorite');
@@ -573,7 +633,7 @@ export function CodeModelPanel({
                     type="button"
                     disabled={disabled || saving || !canManagePreferences}
                     onClick={() => restoreRow(row)}
-                    className="px-1.5 py-0.5 rounded-full border text-[9.5px] cursor-pointer disabled:opacity-40"
+                    className="min-h-6 px-2 py-1 rounded-full border text-[9.5px] cursor-pointer disabled:opacity-40"
                     style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
                   >
                     恢复
@@ -592,9 +652,13 @@ export function CodeModelPanel({
       return (
         <div className="flex-1 flex flex-col items-center justify-center gap-1 text-center px-3 py-6" style={{ color: 'var(--muted)' }}>
           <span className="text-xl opacity-50">◇</span>
-          <b className="text-[11px]" style={{ color: 'var(--text-2)' }}>先选择一个模型</b>
+          <b className="text-[11px]" style={{ color: 'var(--text-2)' }}>
+            {selectedModelId ? '正在读取模型' : '默认模型（由助手决定）'}
+          </b>
           <span className="text-[10px] leading-relaxed">
-            选择后这里只显示它真实声明的档位。
+            {selectedModelId
+              ? '模型信息暂不可用，请刷新目录。'
+              : '默认模型无需选择额外档位；点「完成」即可。'}
           </span>
         </div>
       );
@@ -780,7 +844,7 @@ export function CodeModelPanel({
             type="button"
             aria-label="刷新模型目录"
             onClick={onRefresh}
-            disabled={disabled || loading}
+            disabled={disabled || loading || saving}
             className="px-2 py-1 rounded-lg border text-[10px] font-semibold cursor-pointer disabled:opacity-50"
             style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
           >
@@ -879,7 +943,7 @@ export function CodeModelPanel({
         <button
           type="button"
           onClick={onManageVisibility}
-          className="self-start px-1 py-1 text-[9.5px] font-semibold cursor-pointer"
+          className="self-start min-h-6 px-1.5 py-1 text-[9.5px] font-semibold cursor-pointer"
           style={{ color: 'var(--link-blue)' }}
         >
           管理模型可见性

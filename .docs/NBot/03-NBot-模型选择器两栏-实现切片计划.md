@@ -51,7 +51,7 @@
 | S2 | M2 草稿页 | 草稿页居中弹层接入 | `apps/web` | S1 | 新会话页点模型胶囊打开同一块两栏面板；桌面居中、关闭后回到草稿；选中值与会话内一致（成功样例 12 草稿页部分；Q-14） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `codeModelDialog` 1/1 · `codeWorkspaceRedesign` 4/4 · `codeComposerLayout` 3/3 · `codeMobileUi` 7/7 |
 | S3 | M2 手机端 | 390px 两步选择器 | `apps/web` | S1、S2 | 手机先选模型、再选档位；有「返回模型 / 完成」；收藏/隐藏/已隐藏分组可用；390px 不横向溢出（成功样例 12 手机部分；Q-13、Q-15） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `codeModelDialog` 2/2 · `codeAgentSettings` 10/10（含 390px 会话内两步） · `codeMobileUi` 7/7 |
 | S4 | M3 异常与兼容 | 409/500、空态与旧服务端回退 | `apps/web` + `apps/server` | S1～S3 | 目录为空不显示假模型；保存 409 提示「另一台设备刚改过」并刷新；500 回滚上次状态；旧服务端无偏好快照时仍能选模型/档位（失败样例 5） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `codeModelPanel` 8/8（409/500/空态/旧服务端回退） · `codeModelOptions` 409 冲突用例通过 |
-| S5 | M3 收口 | 全量回归与交付 | `apps/web` + `.docs` | S1～S4 | 桌面 1280/1440/1920 + 手机 390、深浅色、Codex/Cursor/agy 真机点检；typecheck/lint/test/build 全绿；交付说明与清单回写 | 待人工测试 | 2026-12-10 · `typecheck/lint` 全绿 · `npm test` 80 文件 / 339 用例全绿（含审查回修） · `npm run build` 全 workspace 通过（code-workbench 529.86KB / gzip 156.45KB，>500KB 为既有警告） · `preflight` 0/0 · 人工视觉/409 模拟待验收 |
+| S5 | M3 收口 | 全量回归与交付 | `apps/web` + `.docs` | S1～S4 | 桌面 1280/1440/1920 + 手机 390、深浅色、Codex/Cursor/agy 真机点检；typecheck/lint/test/build 全绿；交付说明与清单回写 | 待人工测试 | 2026-12-10 · `typecheck/lint` 全绿 · `npm test` 80 文件 / 342 用例全绿（含双轴审查回修） · `npm run build` 全 workspace 通过（code-workbench 531.70KB / gzip 157.04KB，>500KB 为既有警告） · `preflight` 0/0 · 人工视觉/409 模拟待验收 |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
@@ -359,6 +359,7 @@
 | 2026-12-10 | S2 | Q-14 草稿页默认居中弹层 | 只影响宿主样式，不需回写 01/02 | `仅记录(不改契约)` |
 | 2026-12-10 | S3 | Q-15 手机外层保持现有底部弹层，不改为 tabs | 只影响移动端外壳，不需回写 01/02 | `仅记录(不改契约)` |
 | 2026-12-10 | S1～S4 | 业务契约审查回修：默认模型清空、Agent 切换前禁用模型面板、agy 全量组 ID、旧服务端/409 重读偏好、500 人话文案、方向键与 24px 触控、模型可见性入口、全隐藏回退 | 覆盖 D-53/D-54/D-56/D-57；不改 01/02 契约，只修实现 | `已拍板(覆盖契约)` |
+| 2026-12-10 | S1～S4 | 工程规范审查回修：首开回退稳定 loader/请求 token、Agent 切换重置偏好、保存/刷新 revision 竞态、手机 portal/Esc/aria-modal/焦点、搜索框方向键、关键回退测试 | 覆盖 01 §3.14-4/8/10 与 02 §6.2/§7；不改 01/02 契约，只修实现与测试 | `已拍板(覆盖契约)` |
 
 ---
 

@@ -31,7 +31,10 @@ import {
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { ApiClientError } from '../lib/api';
-import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
+import {
+  decorateModelsWithPreferences,
+  type CodeModelPreferencePatch,
+} from '../lib/codeModelPreferences';
 import {
   CODE_PERMISSION_META,
   formatReasoningEffort,
@@ -243,12 +246,15 @@ export function AgentModelControl({
   useEffect(() => {
     if (!open) return;
     const handleMouseDown = (event: MouseEvent) => {
+      // 内层弹层已 portal 到 body，点击它不应被当成“点了外层外部”
+      if (modelPanelOpen) return;
       if (!rootRef.current?.contains(event.target as Node)) {
         setOpen(false);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      // 内层模型弹层打开时，Esc 只关最上层，不要连外层 Agent/权限一起关
+      if (event.key === 'Escape' && !modelPanelOpen) setOpen(false);
     };
     document.addEventListener('mousedown', handleMouseDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -256,7 +262,7 @@ export function AgentModelControl({
       document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open]);
+  }, [open, modelPanelOpen]);
 
   const selectAgent = (agentId: CodeAgentId) => {
     if (disabled || agentLocked) return;
@@ -601,6 +607,10 @@ export function AgentModelControl({
                           [draftAgentId]: {
                             ...currentCaps,
                             modelPreferences: saved,
+                            models: decorateModelsWithPreferences(
+                              currentCaps.models,
+                              saved
+                            ),
                           },
                         };
                       });
@@ -644,6 +654,10 @@ export function AgentModelControl({
                         [draftAgentId]: {
                           ...currentCaps,
                           modelPreferences: saved,
+                          models: decorateModelsWithPreferences(
+                            currentCaps.models,
+                            saved
+                          ),
                         },
                       };
                     });

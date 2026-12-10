@@ -1,5 +1,6 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   CodeAgentModelDto,
@@ -185,6 +186,78 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
     expect(screen.getByRole('button', { name: 'GPT Sol' })).toBeInTheDocument();
   });
 
+  it('父级在偏好 loader pending 时重渲染，不会取消回退或卡在“正在读取”', async () => {
+    const user = userEvent.setup();
+    let resolveLoader: ((value: CodeModelPreferencesDto) => void) | null = null;
+    const loader = vi.fn(
+      () =>
+        new Promise<CodeModelPreferencesDto>((resolve) => {
+          resolveLoader = resolve;
+        })
+    );
+    function Harness() {
+      const [, setTick] = useState(0);
+      return (
+        <div>
+          <button type="button" onClick={() => setTick((value) => value + 1)}>
+            触发父级重渲染
+          </button>
+          <CodeModelPanel
+            agentId="codex"
+            agentName="Codex"
+            models={models}
+            preferences={null}
+            selectedModelId="gpt-sol"
+            selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+            onSelect={() => undefined}
+            onLoadPreferences={() => loader()}
+            onSavePreferences={async (patch: CodeModelPreferencePatch) => ({
+              ...preferences,
+              ...patch,
+              revision: 3,
+            })}
+            isCompact={false}
+          />
+        </div>
+      );
+    }
+    render(<Harness />);
+
+    await user.click(screen.getByRole('button', { name: '触发父级重渲染' }));
+    expect(loader).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveLoader?.({ ...preferences, revision: 2 });
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: '收藏 GPT Sol' })
+      ).toBeEnabled();
+    });
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('正在读取模型偏好…')).not.toBeInTheDocument();
+  });
+
+  it('搜索框里的方向键/Home 不被模型列表导航抢走', async () => {
+    const user = userEvent.setup();
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[{ id: 'reasoningEffort', value: 'medium' }]}
+        onSelect={() => undefined}
+        isCompact={false}
+      />
+    );
+
+    const search = screen.getByLabelText('搜索模型');
+    search.focus();
+    await user.keyboard('{ArrowDown}{Home}');
+    expect(search).toHaveFocus();
+  });
+
   it('agy 组行在设置页已隐藏一档时，收藏仍按整组全量 ID 生效', async () => {
     const user = userEvent.setup();
     const agyModels: CodeAgentModelDto[] = [
@@ -276,6 +349,52 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
 
     await user.click(screen.getByRole('button', { name: '管理模型可见性' }));
     expect(onManageVisibility).toHaveBeenCalledTimes(1);
+  });
+
+  it('保存中禁用刷新，迟到的旧偏好快照不会覆盖新 revision', async () => {
+    const user = userEvent.setup();
+    let resolveSave: ((value: CodeModelPreferencesDto) => void) | null = null;
+    const onSavePreferences = vi.fn(
+      () =>
+        new Promise<CodeModelPreferencesDto>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+    const baseProps = {
+      agentId: 'codex' as const,
+      agentName: 'Codex',
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [{ id: 'reasoningEffort', value: 'medium' }],
+      onSelect: () => undefined,
+      onRefresh: vi.fn(),
+      onSavePreferences,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...baseProps} preferences={preferences} />
+    );
+
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(
+      screen.getByRole('button', { name: '刷新模型目录' })
+    ).toBeDisabled();
+    await act(async () => {
+      resolveSave?.({
+        ...preferences,
+        favoriteModels: ['gpt-sol'],
+        revision: 3,
+      });
+    });
+    expect(
+      await screen.findByRole('button', { name: '取消收藏 GPT Sol' })
+    ).toBeInTheDocument();
+
+    // 迟到的旧能力快照 revision=2 不应把已保存的 revision=3 打回去
+    rerender(<CodeModelPanel {...baseProps} preferences={preferences} />);
+    expect(
+      screen.getByRole('button', { name: '取消收藏 GPT Sol' })
+    ).toBeInTheDocument();
   });
 
   it('409 冲突时回滚收藏并提示刷新，不静默覆盖', async () => {
