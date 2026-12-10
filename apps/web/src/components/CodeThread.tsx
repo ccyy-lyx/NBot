@@ -41,6 +41,7 @@ import {
   type WorkflowSkillMeta,
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import { useStreamFollow } from '../hooks/useStreamFollow';
 import type { NBotApiClient } from '../lib/api';
 import type { QueuedCodeSend } from '../lib/codeSendQueue';
 import { normalizeLegacyEvents } from '../lib/codeEvents';
@@ -52,6 +53,7 @@ import { CodeMessageProcess } from './CodeMessageProcess';
 import { MessageMarkdown } from './message/MessageMarkdown';
 import { CodeWorkLog } from './message/CodeWorkLog';
 import { CodeThinkingRow } from './message/CodeThinkingRow';
+import { MessageMeta } from './message/MessageMeta';
 import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
@@ -303,6 +305,17 @@ export function CodeThread({
     [messages]
   );
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const lastMessageLength = normalizedMessages[normalizedMessages.length - 1]?.content.length ?? 0;
+  const lastOwnerMessageId =
+    [...normalizedMessages].reverse().find((message) => message.senderType === 'owner')?.id ?? null;
+  const { showPill, onScroll, scrollToBottom } = useStreamFollow({
+    containerRef: scrollRef,
+    contentKey: `${normalizedMessages.length}:${lastMessageLength}:${streamingText.length}:${runtimeEvents.length}`,
+    resetKey: `${activeSession?.id ?? ''}:${lastOwnerMessageId ?? ''}`,
+    enabled: Boolean(activeSession),
+  });
+
   // 流式阶段：只取最近一轮的工具事件，避免把历史轮次混进“正在执行”
   const liveProcessEvents = useMemo<CodeMessageEventItem[]>(() => {
     const toolEvents = runtimeEvents.filter(
@@ -546,7 +559,12 @@ export function CodeThread({
       )}
 
       {/* 消息、实时思考步骤与逐行 Diff 审批卡片流 */}
-      <div className="flex-1 overflow-y-auto px-3 min-[900px]:px-5 py-4 flex flex-col gap-3.5">
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollRef}
+          onScroll={onScroll}
+          className="flex-1 overflow-y-auto px-3 min-[900px]:px-5 py-4 flex flex-col gap-3.5"
+        >
         {pendingQuestions.map((question) => (
           <CodeQuestionCard
             key={question.id}
@@ -697,15 +715,9 @@ export function CodeThread({
             return (
               <div
                 key={msg.id}
-                className="self-start max-w-[90%] flex flex-col gap-1.5"
+                data-testid="code-assistant-message"
+                className="code-assistant-row self-start w-full flex flex-col gap-1.5"
               >
-                <span
-                  className="text-xs font-semibold pl-1"
-                  style={{ color: 'var(--link-blue)' }}
-                >
-                  {CODE_AGENT_DISPLAY_NAMES[activeSession.agentId] ??
-                    activeSession.agentId}
-                </span>
                 {msg.events.length > 0 && (
                   <CodeWorkLog
                     events={msg.events}
@@ -742,16 +754,11 @@ export function CodeThread({
                   </div>
                 ) : null}
                 {msg.content.trim() ? (
-                  <div
-                    className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed break-words max-w-full"
-                    style={{
-                      backgroundColor: 'var(--bot-bubble)',
-                      color: 'var(--bot-bubble-text)',
-                    }}
-                  >
+                  <div className="code-assistant-content w-full">
                     <MessageMarkdown text={msg.content} />
                   </div>
                 ) : null}
+                <MessageMeta text={msg.content} timestamp={msg.createdAt} />
               </div>
             );
           })
@@ -759,7 +766,7 @@ export function CodeThread({
 
         {(streamingText || streamingThought || isRunning) &&
           activeSession && (
-          <div className="self-start max-w-[90%] flex flex-col gap-1.5">
+          <div className="code-assistant-row self-start w-full flex flex-col gap-1.5">
             <div className="flex items-center gap-2 pl-1">
               <span
                 className="text-xs font-semibold"
@@ -801,13 +808,7 @@ export function CodeThread({
               />
             ) : null}
             {streamingText && (
-              <div
-                className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm break-words max-w-full"
-                style={{
-                  backgroundColor: 'var(--bot-bubble)',
-                  color: 'var(--bot-bubble-text)',
-                }}
-              >
+              <div className="code-assistant-content w-full">
                 <MessageMarkdown
                   text={streamingText}
                   isStreaming
@@ -831,6 +832,16 @@ export function CodeThread({
             {codeError}
           </div>
         )}
+        </div>
+        {showPill ? (
+          <button
+            type="button"
+            className="code-scroll-pill"
+            onClick={() => scrollToBottom()}
+          >
+            ↓ 回到底部
+          </button>
+        ) : null}
       </div>
 
       {/* 底部输入条：集成 10 项带描述工作流下拉；主机离线时明确禁用发送与语音 */}
