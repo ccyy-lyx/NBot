@@ -78,6 +78,7 @@ export async function startMockOpenCodeServer(options = {}) {
       interrupts: 0,
       interruptWaiter: null,
       lastPrompt: null,
+      lastModelSwitch: null,
     };
     sessions.set(id, session);
     return session;
@@ -97,6 +98,9 @@ export async function startMockOpenCodeServer(options = {}) {
       })),
       interrupts: session.interrupts,
       lastPrompt: session.lastPrompt ? { ...session.lastPrompt } : null,
+      lastModelSwitch: session.lastModelSwitch
+        ? { ...session.lastModelSwitch }
+        : null,
       children: [...sessions.values()]
         .filter((child) => child.parentID === session.id)
         .map((child) => child.id),
@@ -151,10 +155,6 @@ export async function startMockOpenCodeServer(options = {}) {
     const turn = session.history.length + 1;
     session.history.push(prompt);
     session.messages.push({ role: 'user', text: prompt });
-    session.lastPrompt = {
-      model: body?.model ?? null,
-      reasoningEffort: body?.reasoningEffort ?? null,
-    };
     session.lastPrompt = {
       model: body?.model ?? null,
       reasoningEffort: body?.reasoningEffort ?? null,
@@ -350,11 +350,21 @@ export async function startMockOpenCodeServer(options = {}) {
                 id: 'mock-large',
                 name: 'Mock Large',
                 limit: { context: 200000 },
+                variants: [
+                  { id: 'low', settings: { reasoningEffort: 'low' } },
+                  { id: 'medium', settings: { reasoningEffort: 'medium' } },
+                  { id: 'high', settings: { reasoningEffort: 'high' } },
+                  { id: 'xhigh', settings: { reasoningEffort: 'xhigh' } },
+                ],
               },
               'mock-small': {
                 id: 'mock-small',
                 name: 'Mock Small',
                 limit: { context: 128000 },
+                variants: [
+                  { id: 'none', settings: { thinking: false } },
+                  { id: 'thinking', settings: { thinking: true } },
+                ],
               },
             },
           },
@@ -423,21 +433,30 @@ export async function startMockOpenCodeServer(options = {}) {
       return;
     }
 
-    if (segments[0] === 'session' && segments.length >= 2) {
-      const session = sessions.get(decodeURIComponent(segments[1]));
+    const routeSegments = segments[0] === 'api' ? segments.slice(1) : segments;
+    if (routeSegments[0] === 'session' && routeSegments.length >= 2) {
+      const session = sessions.get(decodeURIComponent(routeSegments[1]));
       if (!session) {
         sendJson(res, 404, { error: 'session not found' });
         return;
       }
 
-      if (method === 'GET' && segments.length === 2) {
+      if (method === 'GET' && routeSegments.length === 2) {
         sendJson(res, 200, sessionSnapshot(session));
+        return;
+      }
+
+      if (method === 'POST' && routeSegments[2] === 'model') {
+        const body = await readBody(req);
+        session.lastModelSwitch = body?.model ?? null;
+        res.writeHead(204);
+        res.end();
         return;
       }
 
       if (
         method === 'POST' &&
-        (segments[2] === 'fork' || segments[2] === 'branch')
+        (routeSegments[2] === 'fork' || routeSegments[2] === 'branch')
       ) {
         const body = await readBody(req);
         const child = createSession({
@@ -453,7 +472,7 @@ export async function startMockOpenCodeServer(options = {}) {
 
       if (
         method === 'POST' &&
-        (segments[2] === 'prompt' || segments[2] === 'message')
+        (routeSegments[2] === 'prompt' || routeSegments[2] === 'message')
       ) {
         await handlePrompt(req, res, session);
         return;
@@ -461,7 +480,7 @@ export async function startMockOpenCodeServer(options = {}) {
 
       if (
         method === 'POST' &&
-        (segments[2] === 'interrupt' || segments[2] === 'abort')
+        (routeSegments[2] === 'interrupt' || routeSegments[2] === 'abort')
       ) {
         session.interrupts += 1;
         if (session.interruptWaiter) session.interruptWaiter();
@@ -471,11 +490,12 @@ export async function startMockOpenCodeServer(options = {}) {
 
       if (
         method === 'POST' &&
-        (segments[2] === 'permission' || segments[2] === 'permissions') &&
-        segments[3] &&
-        segments[4] === 'reply'
+        (routeSegments[2] === 'permission' ||
+          routeSegments[2] === 'permissions') &&
+        routeSegments[3] &&
+        routeSegments[4] === 'reply'
       ) {
-        await handlePermissionReply(req, res, session, segments[3]);
+        await handlePermissionReply(req, res, session, routeSegments[3]);
         return;
       }
     }

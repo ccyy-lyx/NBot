@@ -305,4 +305,48 @@ describe('S3 模型选择器：只渲染模型真实声明的档位', () => {
       defaultSelectionsForModel({ id: 'gpt-old', name: 'GPT Old' })
     ).toEqual([]);
   });
+
+  it('agy 同族思考档合并为一行，选档位回传真实 flat 模型 ID', async () => {
+    const user = userEvent.setup();
+    const agyModels: CodeAgentModelDto[] = [
+      { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+      { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+      { id: 'gemini-4-neon-low', name: 'Gemini 4 Neon (Low)' },
+      { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+    ];
+    const onSelect = vi.fn();
+    render(
+      <CodeModelPicker
+        agentId="agy"
+        agentName="agy"
+        models={agyModels}
+        selectedModelId="gemini-4-neon-medium"
+        selections={[]}
+        onSelect={onSelect}
+      />
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: '选择模型与档位' })
+    );
+    const dialog = screen.getByRole('dialog', { name: '模型与档位' });
+    expect(within(dialog).getByText('Gemini 4 Neon')).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText('Gemini 4 Neon (High)')
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByText('Orchestrator (Neon)')
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: 'Gemini 4 Neon High' })
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: 'Thinking High' })
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Gemini 4 Neon High' })
+    );
+    expect(onSelect).toHaveBeenCalledWith('gemini-4-neon-high', []);
+  });
 });

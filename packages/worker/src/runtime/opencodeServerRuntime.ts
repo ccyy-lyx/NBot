@@ -143,6 +143,53 @@ function contextDescriptor(
   };
 }
 
+/** OpenCode variant 的展示名；未知值原样返回，不猜语义 */
+function formatVariantLabel(value: string): string {
+  const lower = value.toLowerCase();
+  if (lower === 'xhigh') return 'Extra High';
+  if (lower === 'ultra') return 'Ultra';
+  if (lower === 'none') return 'None';
+  if (lower === 'minimal') return 'Minimal';
+  if (lower === 'max') return 'Max';
+  if (lower === 'thinking') return 'Thinking';
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+/**
+ * 把 OpenCode `/api/model` 的 variants 转为模型级 Reasoning 档位。
+ * 值保留 provider 原始 variant id；默认优先 medium，其次 high，再取第一项。
+ */
+function variantDescriptor(
+  rawVariants: unknown
+): CodeModelOptionDescriptorDto | null {
+  if (!Array.isArray(rawVariants)) return null;
+  const seen = new Set<string>();
+  const values: NonNullable<CodeModelOptionDescriptorDto['values']> = [];
+  for (const raw of rawVariants) {
+    const variant = asRecord(raw);
+    const id = firstString(variant?.id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    values.push({ value: id, label: formatVariantLabel(id) });
+  }
+  if (values.length === 0) return null;
+  const defaultValue =
+    values.find((value) => value.value === 'medium')?.value ??
+    values.find((value) => value.value === 'high')?.value ??
+    values[0].value;
+  return {
+    id: 'reasoningEffort',
+    label: 'Reasoning',
+    kind: 'select',
+    role: 'reasoning',
+    values,
+    currentValue: defaultValue,
+    defaultValue,
+    source: 'provider',
+    note: 'OpenCode variants（值为 provider variant id）',
+  };
+}
+
 /** `opencode models` 的每行一个 `provider/model`；只列 ID，不补档位 */
 function parseCliModelIds(text: string): CodeAgentModelDto[] {
   const models: CodeAgentModelDto[] = [];
@@ -1330,13 +1377,16 @@ export class OpenCodeServerRuntime implements AgentRuntime {
       if (seen.has(id)) return;
       seen.add(id);
       const contextTokens = readModelContextTokens(model);
+      const variantOption = variantDescriptor(model?.variants);
+      const options: CodeModelOptionDescriptorDto[] = [
+        ...(contextTokens ? [contextDescriptor(contextTokens)] : []),
+        ...(variantOption ? [variantOption] : []),
+      ];
       models.push({
         id,
         name: firstString(model?.name, modelId) ?? id,
         tag: firstString(model?.tag, providerName),
-        ...(contextTokens
-          ? { options: [contextDescriptor(contextTokens)] }
-          : {}),
+        ...(options.length > 0 ? { options } : {}),
       });
     };
 
@@ -1953,6 +2003,8 @@ class OpenCodeAgentSession implements AgentSession {
   private active: { controller: AbortController; cancelled: boolean } | null =
     null;
   private closed = false;
+  /** 已成功写入 OpenCode 会话的 model+variant，避免每轮重复切模型 */
+  private lastAppliedModelKey: string | null = null;
 
   constructor(
     private readonly runtime: OpenCodeServerRuntime,
@@ -1978,6 +2030,64 @@ class OpenCodeAgentSession implements AgentSession {
     };
   }
 
+  /** 当前选中的 OpenCode variant（兼容旧 reasoningEffort 字段） */
+  private selectedVariant(): string | null {
+    const option = this.options.modelOptions?.find(
+      (item) => item.id === 'reasoningEffort' || item.id === 'variant'
+    );
+    if (typeof option?.value === 'string' && option.value.trim()) {
+      return option.value.trim();
+    }
+    const legacy = this.options.reasoningEffort?.trim();
+    return legacy || null;
+  }
+
+  /** 把 catalog 的 provider/model 拆成 OpenCode Model.Ref 需要的两部分 */
+  private modelRefParts(): { providerID: string; id: string } | null {
+    const model = this.options.model?.trim();
+    if (!model) return null;
+    const slash = model.indexOf('/');
+    return slash > 0
+      ? { providerID: model.slice(0, slash), id: model.slice(slash + 1) }
+      : { providerID: 'opencode', id: model };
+  }
+
+  /**
+   * OpenCode v2 用 Model.Ref.variant 表达思考强度；优先调用 session 切模型接口，
+   * 旧 server 没有该接口时静默回退到 prompt body 里的 model/variant。
+   */
+  private async applyModelVariant(): Promise<void> {
+    const ref = this.modelRefParts();
+    const variant = this.selectedVariant();
+    if (!ref || !variant) return;
+    const key = `${ref.providerID}/${ref.id}#${variant}`;
+    if (this.lastAppliedModelKey === key) return;
+    const body = {
+      model: { id: ref.id, providerID: ref.providerID, variant },
+    };
+    try {
+      const response = await this.runtime.requestFirst(
+        'POST',
+        [
+          {
+            path: `/api/session/${encodeURIComponent(this.externalRef)}/model`,
+            body,
+          },
+          {
+            path: `/session/${encodeURIComponent(this.externalRef)}/model`,
+            body,
+          },
+        ],
+        'OPENCODE_MODEL_SWITCH_FAILED',
+        { timeoutMs: 8000 }
+      );
+      await response.body?.cancel().catch(() => undefined);
+      if (response.ok) this.lastAppliedModelKey = key;
+    } catch {
+      // 旧 server 没有切模型接口：继续用 prompt 里的 model/variant 兼容
+    }
+  }
+
   public async *send(input: TurnInput): AsyncIterable<AgentEvent> {
     if (this.closed) {
       throw new RuntimeError(
@@ -1994,8 +2104,9 @@ class OpenCodeAgentSession implements AgentSession {
     const controller = new AbortController();
     const state = { controller, cancelled: false };
     this.active = state;
-    const body = this.buildPromptBody(input);
     try {
+      await this.applyModelVariant();
+      const body = this.buildPromptBody(input);
       const response = await this.runtime.requestFirst(
         'POST',
         [
@@ -2225,26 +2336,20 @@ class OpenCodeAgentSession implements AgentSession {
       permissionMode: this.options.permissionMode,
       agent: this.options.permissionMode === 'readonly' ? 'plan' : 'build',
     };
-    const model = this.options.model?.trim();
-    if (model) {
-      const slash = model.indexOf('/');
-      body.model =
-        slash > 0
-          ? {
-              providerID: model.slice(0, slash),
-              modelID: model.slice(slash + 1),
-            }
-          : { modelID: model };
+    const ref = this.modelRefParts();
+    const variant = this.selectedVariant();
+    if (ref) {
+      const modelBody =
+        ref.providerID === 'opencode'
+          ? { modelID: ref.id }
+          : { providerID: ref.providerID, modelID: ref.id };
+      body.model = variant ? { ...modelBody, variant } : modelBody;
     }
-    const reasoningOption = this.options.modelOptions?.find(
-      (option) => option.id === 'reasoningEffort'
-    );
-    const reasoning =
-      this.options.reasoningEffort ??
-      (typeof reasoningOption?.value === 'string'
-        ? reasoningOption.value
-        : undefined);
-    if (reasoning) body.reasoningEffort = reasoning;
+    // v1 prompt 仍接受 reasoningEffort；variant 可能是 none/thinking 等非 effort 值，
+    // 只在确实是标准 effort 时附带，避免把非法枚举发给旧通道。
+    if (variant && /^(minimal|low|medium|high|xhigh|max|ultra)$/i.test(variant)) {
+      body.reasoningEffort = variant;
+    }
     if (input.systemContext) body.system = input.systemContext;
     if (input.attachments?.length) {
       body.attachments = input.attachments.map((attachment) => ({
