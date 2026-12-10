@@ -13,6 +13,11 @@ import type {
   CodeModelOptionSelection,
 } from '@nbot/shared';
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
+import {
+  agyModelDisplay,
+  findAgyThinkingGroup,
+  groupAgyThinkingModels,
+} from '../lib/codeModelVariants';
 
 export interface CodeModelPickerProps {
   agentId: CodeAgentId;
@@ -163,6 +168,7 @@ function chipsForModel(
 }
 
 export function CodeModelPicker({
+  agentId,
   agentName,
   models,
   catalog,
@@ -209,6 +215,18 @@ export function CodeModelPicker({
         model.id.toLowerCase().includes(keyword)
     );
   }, [orderedModels, search]);
+  const displayRows = useMemo(
+    () => groupAgyThinkingModels(filteredModels, agentId, selectedModelId),
+    [filteredModels, agentId, selectedModelId]
+  );
+  const selectedGroup = useMemo(
+    () => findAgyThinkingGroup(orderedModels, agentId, selectedModelId),
+    [orderedModels, agentId, selectedModelId]
+  );
+  const selectedDisplay = useMemo(
+    () => (selectedModel ? agyModelDisplay(selectedModel, agentId) : null),
+    [selectedModel, agentId]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -227,7 +245,21 @@ export function CodeModelPicker({
   }, [open]);
 
   const triggerChips = selectedModel
-    ? chipsForModel(selectedModel, selections, legacyReasoningEfforts)
+    ? [
+        ...(selectedGroup
+          ? [
+              {
+                key: 'agy-thinking',
+                label:
+                  selectedGroup.levels.find(
+                    (level) => level.level === selectedGroup.selectedLevel
+                  )?.label ?? 'Thinking',
+                color: 'var(--link-blue)',
+              },
+            ]
+          : []),
+        ...chipsForModel(selectedModel, selections, legacyReasoningEfforts),
+      ]
     : [];
 
   const updateOption = (
@@ -266,7 +298,8 @@ export function CodeModelPicker({
       >
         <span className="min-w-0 flex-1">
           <span className="block text-[11px] font-semibold truncate">
-            {selectedModel?.name ?? (models.length === 0 ? '默认模型（由助手决定）' : '选择模型')}
+            {selectedDisplay?.name ??
+              (models.length === 0 ? '默认模型（由助手决定）' : '选择模型')}
           </span>
           <span
             className="block text-[9.5px] truncate"
@@ -380,7 +413,7 @@ export function CodeModelPicker({
             </div>
           )}
 
-          {models.length > 0 && filteredModels.length === 0 && !loading ? (
+          {models.length > 0 && displayRows.length === 0 && !loading ? (
             <div
               className="rounded-xl px-2 py-3 text-[10.5px] leading-relaxed"
               style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--muted)' }}
@@ -422,7 +455,76 @@ export function CodeModelPicker({
                   保留历史会话的“默认模型”，不强制迁移
                 </span>
               </button>
-              {filteredModels.map((model) => {
+              {displayRows.map((row) => {
+                if (row.kind === 'group') {
+                  return (
+                    <div
+                      key={row.key}
+                      className="w-full px-2 py-1.5 rounded-xl border flex items-center gap-2"
+                      style={{ borderColor: 'transparent' }}
+                    >
+                      <button
+                        type="button"
+                        aria-label={`选择 ${row.group.baseName}`}
+                        onClick={() => {
+                          const next = defaultSelectionsForModel(
+                            row.group.representative,
+                            legacyReasoningEfforts
+                          );
+                          onSelect(row.group.representative.id, next);
+                        }}
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <span className="block text-[11px] font-semibold truncate">
+                          {row.group.baseName}
+                        </span>
+                        <span
+                          className="block text-[9.5px] truncate"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          {row.group.representative.tag ??
+                            row.group.representative.id}
+                        </span>
+                      </button>
+                      <span className="flex items-center gap-0.5 shrink-0 flex-wrap justify-end">
+                        {row.group.levels.map((level) => {
+                          const active =
+                            row.group.selectedLevel === level.level;
+                          return (
+                            <button
+                              key={level.level}
+                              type="button"
+                              aria-label={`${row.group.baseName} ${level.label}`}
+                              aria-pressed={active}
+                              onClick={() => {
+                                const next = defaultSelectionsForModel(
+                                  level.model,
+                                  legacyReasoningEfforts
+                                );
+                                onSelect(level.model.id, next);
+                              }}
+                              className="px-1.5 py-0.5 rounded-full border text-[9px] font-semibold cursor-pointer"
+                              style={{
+                                backgroundColor: active
+                                  ? 'var(--ink-btn)'
+                                  : 'transparent',
+                                borderColor: active
+                                  ? 'var(--ink-btn)'
+                                  : 'var(--border)',
+                                color: active
+                                  ? 'var(--card-bg)'
+                                  : 'var(--muted)',
+                              }}
+                            >
+                              {level.label}
+                            </button>
+                          );
+                        })}
+                      </span>
+                    </div>
+                  );
+                }
+                const model = row.model;
                 const active = model.id === selectedModel?.id;
                 const rowSelections = active
                   ? selections
@@ -484,7 +586,7 @@ export function CodeModelPicker({
                   </button>
                 );
               })}
-              {filteredModels.length === 0 && (
+              {displayRows.length === 0 && (
                 <div
                   className="px-2 py-2 text-[10px]"
                   style={{ color: 'var(--muted)' }}
@@ -500,7 +602,51 @@ export function CodeModelPicker({
               className="border-t pt-2 flex flex-col gap-1.5"
               style={{ borderColor: 'var(--border)' }}
             >
-              {interactiveOptionsForModel(selectedModel, legacyReasoningEfforts)
+              {selectedGroup ? (
+                <div className="flex flex-col gap-1">
+                  <div
+                    className="text-[10px] font-semibold px-1"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    Thinking
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {selectedGroup.levels.map((level) => {
+                      const active =
+                        selectedGroup.selectedLevel === level.level;
+                      return (
+                        <button
+                          key={level.level}
+                          type="button"
+                          aria-label={`Thinking ${level.label}`}
+                          aria-pressed={active}
+                          onClick={() => {
+                            const next = defaultSelectionsForModel(
+                              level.model,
+                              legacyReasoningEfforts
+                            );
+                            onSelect(level.model.id, next);
+                          }}
+                          className="px-2 py-1 rounded-lg border text-[10.5px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: active
+                              ? 'var(--ink-btn)'
+                              : 'transparent',
+                            borderColor: active
+                              ? 'var(--ink-btn)'
+                              : 'var(--border)',
+                            color: active
+                              ? 'var(--ink-btn-text)'
+                              : 'var(--text-2)',
+                          }}
+                        >
+                          {level.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : interactiveOptionsForModel(selectedModel, legacyReasoningEfforts)
                 .length === 0 ? (
                 <div className="text-[10px] px-1" style={{ color: 'var(--muted)' }}>
                   该模型没有声明额外档位；选择后按助手默认执行。

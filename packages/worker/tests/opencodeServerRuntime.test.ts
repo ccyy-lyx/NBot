@@ -28,6 +28,7 @@ interface MockSessionState {
   }>;
   interrupts: number;
   lastPrompt?: { model?: unknown; reasoningEffort?: unknown } | null;
+  lastModelSwitch?: Record<string, unknown> | null;
   children: string[];
 }
 
@@ -449,6 +450,31 @@ describe('OpenCode server 原生运行时（mock HTTP/SSE）', () => {
     const context = large?.options?.find((option) => option.role === 'context');
     expect(context?.values).toEqual([{ value: '200000', label: '200K' }]);
     expect(context?.note).toContain('limit.context');
+    const reasoning = large?.options?.find(
+      (option) => option.role === 'reasoning'
+    );
+    expect(reasoning?.id).toBe('reasoningEffort');
+    expect(reasoning?.values?.map((value) => value.value)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(reasoning?.defaultValue).toBe('medium');
+    expect(
+      reasoning?.values?.find((value) => value.value === 'xhigh')?.label
+    ).toBe('Extra High');
+    const small = capabilities.models.find(
+      (model) => model.id === 'mock/mock-small'
+    );
+    const smallReasoning = small?.options?.find(
+      (option) => option.role === 'reasoning'
+    );
+    expect(smallReasoning?.values?.map((value) => value.value)).toEqual([
+      'none',
+      'thinking',
+    ]);
+    expect(smallReasoning?.defaultValue).toBe('none');
     expect(capabilities.catalog?.source).toBe('opencode-server');
   });
 
@@ -491,8 +517,41 @@ describe('OpenCode server 原生运行时（mock HTTP/SSE）', () => {
     expect(state.sessions[0].lastPrompt?.model).toEqual({
       providerID: 'mock',
       modelID: 'mock-small',
+      variant: 'high',
     });
     expect(state.sessions[0].lastPrompt?.reasoningEffort).toBe('high');
+    expect(state.sessions[0].lastModelSwitch).toEqual({
+      id: 'mock-small',
+      providerID: 'mock',
+      variant: 'high',
+    });
+  });
+
+  it('OpenCode variant 走 v2 切模型；thinking 不冒充 reasoningEffort', async () => {
+    const mock = await startMock();
+    const runtime = makeRuntime(mock.url);
+    const session = await runtime.openSession(sessionOptions('variant-switch'));
+    await session.setOptions?.({
+      model: 'mock/mock-small',
+      modelOptions: [{ id: 'reasoningEffort', value: 'thinking' }],
+    });
+    const events = await collectEvents(session, {
+      text: '切到 thinking 后继续',
+      workflowSkill: 'auto',
+    });
+    expect(textOf(events)).toContain('切到 thinking 后继续');
+    const state = mock.getState();
+    expect(state.sessions[0].lastModelSwitch).toEqual({
+      id: 'mock-small',
+      providerID: 'mock',
+      variant: 'thinking',
+    });
+    expect(state.sessions[0].lastPrompt?.model).toEqual({
+      providerID: 'mock',
+      modelID: 'mock-small',
+      variant: 'thinking',
+    });
+    expect(state.sessions[0].lastPrompt?.reasoningEffort).toBeNull();
   });
 
   it('版本低于 2.0.0 时 detect 返回 OPENCODE_VERSION_UNSUPPORTED', async () => {
