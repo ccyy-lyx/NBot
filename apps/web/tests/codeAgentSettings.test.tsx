@@ -337,6 +337,72 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
     }
   });
 
+  it('390px 会话内模型选择器走「先模型后档位」两步，完成关闭内层弹层', async () => {
+    const user = userEvent.setup();
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      value: 390,
+    });
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/settings') && method === 'PATCH') {
+          return json(makeSession());
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) {
+          return json({ items: [makeSession()] });
+        }
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const agentSheet = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(
+        within(agentSheet).getByRole('button', { name: '选择模型与档位' })
+      );
+      const inner = screen.getByRole('dialog', { name: '模型与档位' });
+      expect(within(inner).getByText('1/2 选择模型')).toBeInTheDocument();
+      await user.click(
+        within(inner).getByRole('button', { name: 'GPT-5.3-Codex' })
+      );
+      expect(within(inner).getByText('2/2 选择档位')).toBeInTheDocument();
+      await user.click(within(inner).getByRole('button', { name: 'High' }));
+      await user.click(within(inner).getByRole('button', { name: '完成' }));
+      expect(
+        screen.queryByRole('dialog', { name: '模型与档位' })
+      ).not.toBeInTheDocument();
+    } finally {
+      fetchMock.mockRestore();
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: originalWidth,
+      });
+    }
+  });
+
   it('历史默认模型会话只改权限，不自动固化模型与档位', async () => {
     const user = userEvent.setup();
     let session = makeSession();

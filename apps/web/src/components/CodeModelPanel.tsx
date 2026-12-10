@@ -64,6 +64,8 @@ export interface CodeModelPanelProps {
     expectedRevision: number
   ) => Promise<CodeModelPreferencesDto>;
   onPreferencesSaved?: (preferences: CodeModelPreferencesDto) => void;
+  /** 手机第二步「完成」：关闭外层弹层；不传时回到第一步，便于独立测试 */
+  onFinish?: () => void;
 }
 
 function rowIds(row: CodeModelDisplayRow): string[] {
@@ -106,6 +108,7 @@ export function CodeModelPanel({
   onRefresh,
   onSavePreferences,
   onPreferencesSaved,
+  onFinish,
 }: CodeModelPanelProps) {
   const detectedCompact = useIsCompactViewport();
   const compact = isCompact ?? detectedCompact;
@@ -786,7 +789,7 @@ export function CodeModelPanel({
             </div>
             <button
               type="button"
-              onClick={() => setStep(1)}
+              onClick={() => (onFinish ? onFinish() : setStep(1))}
               className="w-full py-2 rounded-xl text-[11px] font-bold cursor-pointer"
               style={{ backgroundColor: 'var(--ink-btn)', color: 'var(--ink-btn-text)' }}
             >

@@ -164,7 +164,11 @@ export function CodeModelDialog({
             <X size={13} />
           </button>
         </div>
-        <CodeModelPanel {...panelProps} isCompact={isCompact} />
+        <CodeModelPanel
+          {...panelProps}
+          isCompact={isCompact}
+          onFinish={onClose}
+        />
       </div>
     </div>
   );

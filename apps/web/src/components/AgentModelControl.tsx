@@ -37,7 +37,10 @@ import {
   formatReasoningEffort,
 } from './codePermissionMeta';
 import { CodeModelPanel } from './CodeModelPanel';
-import { CodeModelPicker } from './CodeModelPicker';
+import {
+  CodeModelDialog,
+  CodeModelTrigger,
+} from './CodeModelDialog';
 
 export interface CodeAgentSettingsParams {
   agentId: CodeAgentId;
@@ -103,6 +106,7 @@ export function AgentModelControl({
   onManageRules,
 }: AgentModelControlProps) {
   const [open, setOpen] = useState(false);
+  const [modelPanelOpen, setModelPanelOpen] = useState(false);
   const [draftAgentId, setDraftAgentId] = useState<CodeAgentId>(
     session.agentId
   );
@@ -200,6 +204,10 @@ export function AgentModelControl({
     }
   };
 
+  useEffect(() => {
+    if (!open) setModelPanelOpen(false);
+  }, [open]);
+
   // 每次打开都从当前会话重新取快照，避免上次取消的草稿串到下一次
   useEffect(() => {
     if (!open) return;
@@ -250,6 +258,7 @@ export function AgentModelControl({
     setDraftModelOptions([]);
     setCapError(null);
     setError(null);
+    setModelPanelOpen(false);
   };
 
   /** 点模型/档位立即写回当前会话；不关闭弹层，失败回滚到会话当前值 */
@@ -520,23 +529,55 @@ export function AgentModelControl({
                 模型与档位
               </div>
               {isCompact ? (
-                <CodeModelPicker
-                  agentId={draftAgentId}
-                  agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
-                  models={models}
-                  catalog={catalog}
-                  selectedModelId={draftModelId}
-                  selections={draftModelOptions}
-                  legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
-                  emptyHint={selectedAgent?.modelListNote}
-                  disabled={disabled || agentLocked || submitting}
-                  loading={capLoading}
-                  error={capError}
-                  onSelect={(modelId, options) => {
-                    void applyModelSelection(modelId, options);
-                  }}
-                  onRefresh={() => void loadCapabilities(draftAgentId, true)}
-                />
+                <>
+                  <CodeModelTrigger
+                    agentId={draftAgentId}
+                    agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
+                    models={models}
+                    selectedModelId={draftModelId}
+                    selections={draftModelOptions}
+                    legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
+                    disabled={disabled || agentLocked || submitting}
+                    onClick={() => setModelPanelOpen(true)}
+                  />
+                  <CodeModelDialog
+                    open={modelPanelOpen}
+                    onClose={() => setModelPanelOpen(false)}
+                    agentId={draftAgentId}
+                    agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
+                    models={models}
+                    preferences={selectedCapabilities?.modelPreferences ?? null}
+                    catalog={catalog}
+                    selectedModelId={draftModelId}
+                    selections={draftModelOptions}
+                    legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
+                    emptyHint={selectedAgent?.modelListNote}
+                    disabled={disabled || agentLocked || submitting}
+                    loading={capLoading}
+                    error={capError}
+                    onSelect={(modelId, options) => {
+                      void applyModelSelection(modelId, options);
+                    }}
+                    onRefresh={() => void loadCapabilities(draftAgentId, true)}
+                    onSavePreferences={
+                      onSaveModelPreferences ? saveModelPreferences : undefined
+                    }
+                    onPreferencesSaved={(saved) => {
+                      setCapsByAgent((prev) => {
+                        const currentCaps =
+                          prev[draftAgentId] ?? selectedCapabilities;
+                        if (!currentCaps) return prev;
+                        return {
+                          ...prev,
+                          [draftAgentId]: {
+                            ...currentCaps,
+                            modelPreferences: saved,
+                          },
+                        };
+                      });
+                    }}
+                  />
+                </>
               ) : (
                 <CodeModelPanel
                   agentId={draftAgentId}
