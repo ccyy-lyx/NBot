@@ -1848,6 +1848,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
             subtitle: `${pendingCnt} 条敏感改动待审批`,
             attention: true,
             group: 'code_pending',
+            mode: 'code',
           });
         } else {
           items.push({
@@ -1855,6 +1856,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
             title: s.title,
             subtitle: `${s.projectName ?? 'Code'} · ${s.status === 'running' ? '执行中' : '就绪'}`,
             group: 'active',
+            mode: 'code',
           });
         }
       }
@@ -1887,6 +1889,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         pinnedAt: c.pinnedAt ?? null,
         groupBots,
         group: 'chat',
+        mode: 'chat',
       });
     }
     return items;
@@ -1896,6 +1899,29 @@ export function AppContent({ initialPath }: AppRouterProps) {
     () => conversations.find((c) => c.id === activeConvId) ?? null,
     [conversations, activeConvId]
   );
+
+  // Code 待办：Chat 模式不混列表，但用全局铃铛提醒；点击直达最近待办会话
+  const codeAttention = useMemo(() => {
+    const approvals = codeApprovals.filter((item) => item.status === 'pending');
+    const questions = Object.values(codeQuestionsBySession)
+      .flat()
+      .filter((item) => item.status === 'pending');
+    return {
+      count: approvals.length + questions.length,
+      firstSessionId:
+        approvals[0]?.codeSessionId ??
+        questions[0]?.codeSessionId ??
+        null,
+    };
+  }, [codeApprovals, codeQuestionsBySession]);
+
+  const handleOpenCodeAttention = useCallback(() => {
+    if (codeAttention.firstSessionId) {
+      handleSelectCodeSession(codeAttention.firstSessionId);
+      return;
+    }
+    navigate('/code');
+  }, [codeAttention.firstSessionId, handleSelectCodeSession, navigate]);
 
   /** S7：手机端 Code 顶部紧凑面包屑（项目 / 会话标题 / 锁定 / 主机状态） */
   const codeMobileSession = activeCodeSessionId
@@ -2207,6 +2233,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }}
         onNewGroup={() => setCreateGroupOpen(true)}
         workerOnline={isOwner ? Boolean(codeStatus?.online) : false}
+        codeAttentionCount={isOwnerRole ? codeAttention.count : 0}
+        onOpenCodeAttention={handleOpenCodeAttention}
         onCopyConversationId={(id) => void handleCopyConversationId(id)}
         onRequestRename={handleRequestRename}
         onPinConversation={handlePinConversation}

@@ -41,6 +41,9 @@ export interface AppShellProps {
   /** 新建草稿后自动收起手机抽屉 */
   codeDraftOpen?: boolean;
   workerOnline?: boolean;
+  /** Code 待审批/待回答的全局未读数量；>0 时显示铃铛 */
+  codeAttentionCount?: number;
+  onOpenCodeAttention?: () => void;
   /** 侧栏会话右键菜单与已归档入口（由 App 统一持有状态） */
   archivedCount?: number;
   onCopyConversationId?: (id: string) => void;
@@ -70,6 +73,8 @@ export function AppShell({
   codeMobileHeader,
   codeDraftOpen = false,
   workerOnline = false,
+  codeAttentionCount = 0,
+  onOpenCodeAttention,
   archivedCount = 0,
   onCopyConversationId,
   onRequestRename,
@@ -262,7 +267,7 @@ export function AppShell({
 
       {/* 主画布区：若普通家人越权访问主人路径，直接渲染无访问权限拦截页 */}
       <main
-        className={`${showDetailOnMobile ? 'flex' : 'hidden min-[900px]:flex'} flex-col h-full min-w-0 overflow-hidden`}
+        className={`${showDetailOnMobile ? 'flex' : 'hidden min-[900px]:flex'} flex-col h-full min-w-0 overflow-hidden relative`}
         style={{ backgroundColor: 'var(--canvas-bg)' }}
       >
         {compact && (
@@ -325,6 +330,23 @@ export function AppShell({
                 />
                 {codeMobileHeader?.online ? '在线' : '离线'}
               </span>
+              {isOwner && codeAttentionCount > 0 && onOpenCodeAttention ? (
+                <button
+                  type="button"
+                  onClick={onOpenCodeAttention}
+                  aria-label={`Code 待办 ${codeAttentionCount} 条`}
+                  className="relative shrink-0 w-7 h-7 rounded-full border flex items-center justify-center cursor-pointer"
+                  style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+                >
+                  <span style={{ fontSize: 12 }}>🔔</span>
+                  <span
+                    className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 rounded-full text-[9px] font-bold flex items-center justify-center"
+                    style={{ backgroundColor: 'var(--red)', color: '#fff' }}
+                  >
+                    {codeAttentionCount > 99 ? '99+' : codeAttentionCount}
+                  </span>
+                </button>
+              ) : null}
             </>
           ) : (
             <>
@@ -342,6 +364,24 @@ export function AppShell({
           )}
         </div>
         )}
+
+        {!compact && isOwner && codeAttentionCount > 0 && onOpenCodeAttention ? (
+          <button
+            type="button"
+            onClick={onOpenCodeAttention}
+            aria-label={`Code 待办 ${codeAttentionCount} 条`}
+            className="absolute top-2.5 right-3 z-30 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-bold cursor-pointer"
+            style={{
+              backgroundColor: 'var(--card-bg)',
+              borderColor: 'var(--orange)',
+              color: 'var(--orange)',
+              boxShadow: 'var(--shadow-pill)',
+            }}
+          >
+            <span>🔔</span>
+            <span>Code 待办 {codeAttentionCount}</span>
+          </button>
+        ) : null}
 
         {forbidden ? (
           <ForbiddenPage onGoHome={handleGoHome} />
