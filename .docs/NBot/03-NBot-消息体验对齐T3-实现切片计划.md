@@ -57,19 +57,19 @@
 | M2 | Code 正文 | Markdown 与流式分块 | `apps/web` | M1 | Code 回复的标题、列表、表格、代码块正常；代码可复制；流式只更新最后一块，不闪、不重复（样例 10、14） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `apps/web/tests` 149/149 · 构建通过（TEMP 指向 `tmp/esbuild-temp` 绕开本机临时文件锁；code-workbench 151.72KB gzip，>500KB 警告留 M6） |
 | M3 | Code 过程 | 工作日志与思考折叠 | `apps/web` | M1、M2 | 正文前一行工作日志；执行中一行思考首句 +「正在思考」；结束后「已思考（×N）」；展开看命令/文件/搜索/MCP/错误与思考全文（样例 10、14、16） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `apps/web/tests` 155/155 · 构建通过（code-workbench 154.49KB gzip，>500KB 警告留 M6） |
 | M4 | Code 布局 | 全宽布局、hover 元信息与跟随滚动 | `apps/web` | M3 | Code 助手全宽无气泡、作者名隐藏；hover 出复制/时间；上滚不被拉回并出现「回到底部」；390px 不横向溢出（样例 10、14） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `apps/web/tests` 160/160 · 构建通过（code-workbench 155.22KB gzip，>500KB 警告留 M6） |
-| M5 | Chat 消息 | 助手全宽 Markdown 与流式 | `apps/web` | M2、M4（复用组件） | Chat 助手全宽、头像与名字保留；用户消息仍是气泡；表格/代码块正常；群聊两个助手身份清晰；手机不溢出（样例 11、15） | 待开工 | — |
+| M5 | Chat 消息 | 助手全宽 Markdown 与流式 | `apps/web` | M2、M4（复用组件） | Chat 助手全宽、头像与名字保留；用户消息仍是气泡；表格/代码块正常；群聊两个助手身份清晰；手机不溢出（样例 11、15） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `apps/web/tests` 163/163 · 构建通过（code-workbench 154.55KB gzip，>500KB 警告留 M6） |
 | M6 | 收口 | 性能、回归与交付 | `apps/web` + 文档 | M1～M5 | 100+ 轮滚动/流式/展开不卡；深浅色、390px、断线、旧消息全部回归；全套测试绿；交付说明；可选补 `chat.delta` offset（Q-11）（样例 10、11、14、15、16，回归 8、11、13） | 待开工 | — |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | M4 Code 全宽布局与跟随滚动（自测通过） |
+| 最近停机模块与切片 | M5 Chat 助手全宽与流式（自测通过） |
 | 当前验收状态 | `自测通过` |
 | 当前关联审查报告状态 | `未触发`（触发 `wf-review` 后记 `通过 / 不通过 + 日期`） |
-| 本轮改动摘要与人工前置项 | Code 助手全宽无气泡/作者名隐藏；`MessageMeta` hover 复制/时间；`useStreamFollow` 跟随/上滚释放/回到底部；人工项：1280/1440/1920/390px 与深浅色真机视觉 |
-| 已启用外部降级占位 / 遗留说明 | 旧 `CodeTurnSummary`/`CodeMessageProcess` 仍保留给系统消息；构建需 TEMP 指向 `tmp/esbuild-temp` |
-| 下一轮续跑入口 | `M5` |
+| 本轮改动摘要与人工前置项 | `ChatMessageRow` 全宽 Markdown + 头像名字；用户气泡保留；流式全宽；`useStreamFollow` 接入 Chat；人工项：真实家庭群两助手、单聊、390px 与深浅色 |
+| 已启用外部降级占位 / 遗留说明 | `chat.delta` offset 未启用（Q-11 默认先做块级渲染与重连整段刷新）；构建 TEMP 指向 `tmp/esbuild-temp` |
+| 下一轮续跑入口 | `M6` |
 | 更新日期 | 2026-12-10 |
 
 ---

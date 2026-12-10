@@ -521,6 +521,44 @@ body,
     bottom: 10px;
   }
 }
+
+/* ===== Chat 助手全宽、头像名字与 hover 元信息（M5） ===== */
+.chat-assistant-row {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-assistant-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.chat-assistant-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+.chat-assistant-extra {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+.chat-assistant-content {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-assistant-row .message-meta {
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+.chat-assistant-row:hover .message-meta,
+.chat-assistant-row:focus-within .message-meta {
+  opacity: 1;
+}
+@media (pointer: coarse) {
+  .chat-assistant-row .message-meta {
+    opacity: 1;
+  }
+}
 .shimmer {
   position: relative;
   overflow: hidden;
