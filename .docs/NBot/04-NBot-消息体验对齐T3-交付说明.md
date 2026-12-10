@@ -40,7 +40,7 @@
 
 ### 4. 仓库与改动清单
 
-- **仓库 `.`**（分支 `feat/code-workspace-redesign`，HEAD `90bad6e`，本地存档状态：M1～M6 已按 `slice-auto` 本地提交，未推送）：
+- **仓库 `.`**（分支 `feat/code-workspace-redesign`，HEAD `c20f931`，本地存档状态：M1～M6 已按 `slice-auto` 本地提交，未推送）：
   - `[新增]` `apps/web/src/lib/codeEvents.ts`：旧 thought 归一 + offset 增量校验。
   - `[新增]` `apps/web/src/lib/codeWorkLog.ts`：工作日志归一、计数、摘要文案、思考首句。
   - `[新增]` `apps/web/src/components/message/MessageMarkdown.tsx`：GFM Markdown、sanitize、代码高亮、代码复制、表格滚动。
