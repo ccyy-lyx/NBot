@@ -95,7 +95,7 @@
 - `[自动]` `npm run typecheck` → 退出码 0（shared / worker / server / web 全部通过）
 - `[自动]` `npm run lint` → 退出码 0
 - `[自动]` `npm run build` → 退出码 0（Vite 产物生成）
-- `[自动]` `npm test` → `66` 个测试文件、`260` 个测试全部通过（本机实跑，2026-12-10；定向复审修复后复跑）
+- `[自动]` `npm test` → `66` 个测试文件、`262` 个测试全部通过（本机实跑，2026-12-10；定向复审修复后复跑）
 - `[自动]` 专项测试：
   - `npx vitest run packages/worker/tests/codexAppServerRuntime.test.ts packages/worker/tests/cursorSdkRuntime.test.ts packages/worker/tests/workflowPreview.test.ts`
   - `npx vitest run apps/server/tests/codeStreamSanitize.test.ts apps/server/tests/codeRuntimeStream.test.ts apps/server/tests/codeSessionLifecycle.test.ts apps/server/tests/codeWorkflowPreview.test.ts`
@@ -103,7 +103,7 @@
 - `[人工]` 真机冒烟（PGlite + 真实 Worker，本机）：
   - Codex：发送「你好」→ 助手回复「你好」；消息事件仅 `thought`/`tool_call`；无注入前言；无 `[thought]`/`[tool_call]` 原始标记。
   - Cursor：发送「你好」→ 助手回复正常正文（含 `AI Programming Workflow` 前缀）；事件仅 `thought`；无注入前言；无原始标记。
-- **内部自审**：`preflight.py` 机械命中 0 / 0；S1–S9 逐片自测通过；全量 260/260。定向复审后已修复 7 个阻塞项。剩余：Cursor 切换按钮、Hub 终态/归档完整集成测试待下一小批。
+- **内部自审**：`preflight.py` 机械命中 0 / 0；S1–S9 逐片自测通过；全量 262/262。定向复审后 7 个阻塞项与 2 个重要项均已补齐（Cursor 回退入口、Hub 终态/归档集成测试）。
 
 ### 8. 审查建议与残留风险
 

@@ -98,6 +98,26 @@ describe('S5 Code 会话归档、恢复与永久删除', () => {
         url: `/api/v1/code/sessions/${sessionId}/archive`,
         headers: auth,
       });
+      await bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'owner', '级联测试')`,
+        [sessionId]
+      );
+      await bundle.dbContext.query(
+        `INSERT INTO code_session_events (code_session_id, seq, event_id, kind, payload)
+         VALUES ($1, 1, 'cascade-event-1', 'text', '{}'::jsonb)`,
+        [sessionId]
+      );
+      await bundle.dbContext.query(
+        `INSERT INTO code_questions (code_session_id, req_id, title, questions_json)
+         VALUES ($1, 'cascade-q-1', '级联提问', '[]'::jsonb)`,
+        [sessionId]
+      );
+      await bundle.dbContext.query(
+        `INSERT INTO code_approvals (code_session_id, worker_req_id, action_type)
+         VALUES ($1, 'cascade-approval-1', 'file_write')`,
+        [sessionId]
+      );
       const deleted = await bundle.app.inject({
         method: 'DELETE',
         url: `/api/v1/code/sessions/${sessionId}`,
@@ -106,6 +126,19 @@ describe('S5 Code 会话归档、恢复与永久删除', () => {
       expect(deleted.statusCode).toBe(200);
       expect(deleted.json().data.deletedId).toBe(sessionId);
       expect((await list(true)).some((item) => item.id === sessionId)).toBe(false);
+
+      for (const table of [
+        'code_messages',
+        'code_session_events',
+        'code_questions',
+        'code_approvals',
+      ]) {
+        const rows = await bundle.dbContext.query<{ cnt: string | number }>(
+          `SELECT COUNT(*) AS cnt FROM ${table} WHERE code_session_id = $1`,
+          [sessionId]
+        );
+        expect(Number(rows[0]?.cnt ?? 0)).toBe(0);
+      }
 
       const audit = await bundle.dbContext.query<{ event_type: string }>(
         `SELECT event_type FROM code_permission_audit

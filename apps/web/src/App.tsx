@@ -37,6 +37,7 @@ import {
   type GroupCollabStateDto,
   type GroupMode,
   type MemoryDto,
+  type RuntimeKind,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
   type WsMemoryExtractedPayload,
@@ -260,6 +261,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeDraftAgentId, setCodeDraftAgentId] = useState<CodeAgentId | null>(
     null
   );
+  const [codeDraftRuntimeKind, setCodeDraftRuntimeKind] =
+    useState<RuntimeKind | null>(null);
   const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   /** 仅主人可见的异地加密备份失败告警条（普通家人严禁挂载与接收） */
   const [backupFailedAlert, setBackupFailedAlert] = useState<{
@@ -812,6 +815,28 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api, showToast]
   );
 
+  const handleFallbackToCursorAgent = useCallback(() => {
+    const current =
+      codeSessions.find((item) => item.id === activeCodeSessionId) ??
+      archivedCodeSessions.find((item) => item.id === activeCodeSessionId);
+    setCodeDraftProjectId(current?.projectId ?? null);
+    setCodeDraftAgentId('cursor');
+    setCodeDraftRuntimeKind('acp');
+    setCodeDraftOpen(true);
+    setActiveCodeSessionId(null);
+    navigate('/code');
+    showToast(
+      '已打开 cursor-agent 草稿',
+      '新会话走 ACP 通道；不会重放上一轮已执行工具'
+    );
+  }, [
+    activeCodeSessionId,
+    archivedCodeSessions,
+    codeSessions,
+    navigate,
+    showToast,
+  ]);
+
   const handleRequestDeleteCodeSession = useCallback(
     (session: CodeSessionDto) => {
       if (
@@ -880,6 +905,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       await refreshCodeWorkspace();
       setCodeDraftProjectId(created.id);
       setCodeDraftAgentId(null);
+      setCodeDraftRuntimeKind(null);
       setCodeDraftOpen(true);
       navigate('/code');
       showToast('已添加工作区', `${created.name} · ${created.absPath}`);
@@ -1131,6 +1157,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         modelId: params.modelId,
         reasoningEffort: params.reasoningEffort,
         modelOptions: params.modelOptions,
+        runtimeKind: params.runtimeKind,
       });
       setCodeSessions((prev) => [
         created,
@@ -1143,6 +1170,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       setCodeDraftOpen(false);
       setCodeDraftProjectId(null);
       setCodeDraftAgentId(null);
+      setCodeDraftRuntimeKind(null);
       setActiveCodeSessionId(created.id);
       navigate('/code');
       try {
@@ -1207,6 +1235,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeDraftOpen(false);
     setCodeDraftProjectId(null);
     setCodeDraftAgentId(null);
+    setCodeDraftRuntimeKind(null);
     setAddWorkspaceOpen(false);
     setBackupFailedAlert(null);
     settledStreamIdRef.current = {};
@@ -2383,6 +2412,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               draftOpen={codeDraftOpen || !activeCodeSession}
               draftProjectId={codeDraftProjectId}
               draftAgentId={codeDraftAgentId}
+              draftRuntimeKind={codeDraftRuntimeKind}
               onAddWorkspace={handleOpenAddWorkspace}
               onCreateDraftSession={handleCreateDraftSession}
               api={api}
@@ -2478,6 +2508,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 if (target) handleRequestDeleteCodeSession(target);
               }}
               onCopySessionId={handleCopyCodeSessionId}
+              onFallbackCursorAgent={handleFallbackToCursorAgent}
               onAbort={async () => {
                 if (!sid) return;
                 await api.abortCodeSession(sid);

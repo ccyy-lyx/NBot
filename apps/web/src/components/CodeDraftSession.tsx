@@ -27,6 +27,7 @@ import {
   type CodeModelOptionSelection,
   type CodePermissionMode,
   type CodeWorkspaceStatusDto,
+  type RuntimeKind,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
 } from '@nbot/shared';
@@ -49,6 +50,7 @@ export interface CodeDraftCreateParams {
   title: string;
   content: string;
   clientMsgId: string;
+  runtimeKind?: RuntimeKind;
 }
 
 export interface CodeDraftSessionProps {
@@ -58,6 +60,7 @@ export interface CodeDraftSessionProps {
   workflowSkills?: readonly WorkflowSkillMeta[];
   initialProjectId?: string | null;
   initialAgentId?: CodeAgentId | null;
+  initialRuntimeKind?: RuntimeKind | null;
   onAddWorkspace: () => void;
   onCreateAndSend: (params: CodeDraftCreateParams) => Promise<void>;
   /** 按需读取模型目录；打开/切换助手时调用，失败不阻塞发送 */
@@ -109,6 +112,7 @@ export function CodeDraftSession({
   workflowSkills = BUILTIN_WORKFLOW_SKILLS,
   initialProjectId,
   initialAgentId,
+  initialRuntimeKind,
   onAddWorkspace,
   onCreateAndSend,
   onLoadCapabilities,
@@ -324,6 +328,7 @@ export function CodeDraftSession({
         title: title || `${currentProject.name} · ${CODE_AGENT_DISPLAY_NAMES[agentId]}`,
         content: trimmed,
         clientMsgId: makeClientMsgId(),
+        runtimeKind: initialRuntimeKind ?? undefined,
       });
     } catch (err) {
       setError(

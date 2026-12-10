@@ -132,6 +132,8 @@ export interface CodeThreadProps {
   onArchiveSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
   onCopySessionId?: (sessionId: string) => void;
+  /** Cursor 无正文时：打开 cursor-agent 草稿（不自动重放上一轮） */
+  onFallbackCursorAgent?: () => void;
   /** S14 桌面端原生授权新本地目录后回调刷新状态 */
   onProjectsChanged?: () => void;
 }
@@ -174,6 +176,7 @@ export function CodeThread({
   onArchiveSession,
   onDeleteSession,
   onCopySessionId,
+  onFallbackCursorAgent,
   onProjectsChanged,
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
@@ -704,6 +707,7 @@ export function CodeThread({
                     events={msg.events}
                     endedAt={msg.createdAt}
                     onLoadEvent={onLoadEvent}
+                    onFallbackCursorAgent={onFallbackCursorAgent}
                   />
                 )}
               </div>

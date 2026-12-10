@@ -16,11 +16,13 @@ export function CodeMessageProcess({
   live = false,
   endedAt,
   onLoadEvent,
+  onFallbackCursorAgent,
 }: {
   events: CodeMessageEventItem[];
   live?: boolean;
   endedAt?: string;
   onLoadEvent?: (eventId: string) => Promise<CodeStreamEventDto | null>;
+  onFallbackCursorAgent?: () => void;
 }) {
   const [thoughtOpen, setThoughtOpen] = useState(false);
   const thoughtText = events
@@ -34,6 +36,12 @@ export function CodeMessageProcess({
       event.kind === 'tool_call' ||
       event.kind === 'diff' ||
       event.kind === 'error'
+  );
+  const cursorNoText = events.some(
+    (event) =>
+      event.kind === 'error' &&
+      (event.detail.includes('CURSOR_NO_ASSISTANT_TEXT') ||
+        event.detail.includes('未返回助手正文'))
   );
   if (processEvents.length === 0) return null;
 
@@ -65,6 +73,27 @@ export function CodeMessageProcess({
               {thoughtText}
             </div>
           ) : null}
+        </div>
+      ) : null}
+      {cursorNoText && onFallbackCursorAgent ? (
+        <div
+          className="rounded-2xl border px-3 py-2 flex flex-col gap-1.5"
+          style={{
+            borderColor: 'var(--orange)',
+            backgroundColor: 'var(--orange-soft)',
+          }}
+        >
+          <div className="text-[10.5px]" style={{ color: 'var(--orange)' }}>
+            当前 Cursor 通道没有返回正文。可改用 cursor-agent 通道新建会话继续；不会自动重放上一轮已执行的工具。
+          </div>
+          <button
+            type="button"
+            onClick={onFallbackCursorAgent}
+            className="self-start inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10.5px] font-bold cursor-pointer"
+            style={{ backgroundColor: 'var(--ink-btn)', color: 'var(--ink-btn-text)' }}
+          >
+            改用 cursor-agent 新建会话
+          </button>
         </div>
       ) : null}
       <CodeTurnSummary

@@ -140,6 +140,26 @@ describe('S3 Code 执行摘要、时间线与结果卡', () => {
     });
   });
 
+  it('Cursor 无正文时显示可点的 cursor-agent 回退入口', async () => {
+    const user = userEvent.setup();
+    const onFallback = vi.fn();
+    render(
+      <CodeMessageProcess
+        events={[
+          {
+            kind: 'error',
+            detail: '当前 Cursor 通道未返回助手正文，请重试',
+            timestamp: at(1),
+          },
+        ]}
+        onFallbackCursorAgent={onFallback}
+      />
+    );
+    const button = screen.getByRole('button', { name: /改用 cursor-agent 新建会话/ });
+    await user.click(button);
+    expect(onFallback).toHaveBeenCalledTimes(1);
+  });
+
   it('二进制/UTF-16 输出只显示附件卡，不把原文塞进正文', () => {
     const row: ToolRow = {
       key: 'e-bin',
