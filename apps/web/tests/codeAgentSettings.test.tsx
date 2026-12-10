@@ -227,7 +227,9 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
   it('三档权限与模型/思考强度可保存，应用到会话后胶囊同步更新', async () => {
     const user = userEvent.setup();
     let session = makeSession();
-    const captured = { patchBody: null as Record<string, unknown> | null };
+    const captured = {
+      patchBodies: [] as Array<Record<string, unknown>>,
+    };
 
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
@@ -238,23 +240,36 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
           return json(makeStatus());
         }
         if (url.includes('/settings') && method === 'PATCH') {
-          captured.patchBody = JSON.parse(String(init?.body ?? '{}')) as Record<
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<
             string,
             unknown
           >;
-          session = {
-            ...session,
-            modelId:
-              captured.patchBody.modelId === ''
-                ? null
-                : (captured.patchBody.modelId as string),
-            reasoningEffort:
-              captured.patchBody.reasoningEffort === ''
-                ? null
-                : (captured.patchBody.reasoningEffort as string),
-            permissionMode: captured.patchBody.permissionMode as CodeSessionDto['permissionMode'],
-            updatedAt: new Date().toISOString(),
-          };
+          captured.patchBodies.push(body);
+          // 模拟真实 PATCH：只更新请求里出现的字段，未出现的不清空
+          if ('modelId' in body) {
+            session = {
+              ...session,
+              modelId:
+                body.modelId === '' ? null : (body.modelId as string),
+            };
+          }
+          if ('reasoningEffort' in body) {
+            session = {
+              ...session,
+              reasoningEffort:
+                body.reasoningEffort === ''
+                  ? null
+                  : (body.reasoningEffort as string),
+            };
+          }
+          if ('permissionMode' in body) {
+            session = {
+              ...session,
+              permissionMode:
+                body.permissionMode as CodeSessionDto['permissionMode'],
+            };
+          }
+          session = { ...session, updatedAt: new Date().toISOString() };
           return json(session);
         }
         if (url.includes('/messages')) return json({ items: [] });
@@ -287,14 +302,19 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       expect(within(dialog).getByText('只读分析')).toBeInTheDocument();
 
       await user.click(
-        within(dialog).getByRole('button', { name: '选择模型与档位' })
-      );
-      await user.click(
-        within(dialog).getByRole('button', { name: /GPT-5.3-Codex/ })
+        within(dialog).getByRole('button', { name: 'GPT-5.3-Codex' })
       );
       await user.click(
         within(dialog).getByRole('button', { name: 'High' })
       );
+      await waitFor(() => {
+        expect(captured.patchBodies).toContainEqual(
+          expect.objectContaining({
+            modelId: 'gpt-5.3-codex',
+            reasoningEffort: 'High',
+          })
+        );
+      });
       await user.click(
         within(dialog).getByRole('button', { name: /^需审批/ })
       );
@@ -303,11 +323,9 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       );
 
       await waitFor(() => {
-        expect(captured.patchBody).toMatchObject({
-          modelId: 'gpt-5.3-codex',
-          reasoningEffort: 'High',
-          permissionMode: 'approval',
-        });
+        expect(captured.patchBodies).toContainEqual(
+          expect.objectContaining({ permissionMode: 'approval' })
+        );
       });
       expect(trigger).toHaveTextContent('GPT-5.3-Codex');
       expect(trigger).toHaveTextContent('High');
@@ -316,6 +334,203 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       ).toHaveTextContent('需审批');
     } finally {
       fetchMock.mockRestore();
+    }
+  });
+
+  it('会话内点「默认模型（由助手决定）」会 PATCH 空 modelId 清空服务端模型', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/settings') && method === 'PATCH') {
+          patchBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          );
+          return json({ ...makeSession(), modelId: null, updatedAt: new Date().toISOString() });
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [makeSession()] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(
+        within(dialog).getByRole('button', {
+          name: /默认模型（由助手决定）/,
+        })
+      );
+      await waitFor(() => {
+        expect(patchBodies).toContainEqual(
+          expect.objectContaining({ modelId: '' })
+        );
+      });
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('切换 Agent 未应用时点模型只提示先应用，不按旧 Agent 提交', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/settings') && method === 'PATCH') {
+          patchBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          );
+          return json(makeSession());
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [makeSession()] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(
+        within(dialog).getByRole('button', { name: '选择 Claude Code' })
+      );
+      expect(
+        within(dialog).getByText(
+          '先点下方「应用设置」完成 Agent 切换，再选模型/档位。'
+        )
+      ).toBeInTheDocument();
+      expect(patchBodies).toHaveLength(0);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('390px 会话内模型选择器走「先模型后档位」两步，完成关闭内层弹层', async () => {
+    const user = userEvent.setup();
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      value: 390,
+    });
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/settings') && method === 'PATCH') {
+          patchBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          );
+          return json(makeSession());
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) {
+          return json({ items: [makeSession()] });
+        }
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const agentSheet = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(
+        within(agentSheet).getByRole('button', { name: '选择模型与档位' })
+      );
+      const inner = screen.getByRole('dialog', { name: '模型与档位' });
+      expect(inner).toHaveAttribute('aria-modal', 'true');
+      expect(within(inner).getByText('1/2 选择模型')).toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('dialog', { name: '模型与档位' })
+      ).not.toBeInTheDocument();
+      expect(agentSheet).toBeInTheDocument();
+      await user.click(
+        within(agentSheet).getByRole('button', { name: '选择模型与档位' })
+      );
+      const reopened = screen.getByRole('dialog', { name: '模型与档位' });
+      await user.click(
+        within(reopened).getByRole('button', { name: 'GPT-5.3-Codex' })
+      );
+      expect(within(reopened).getByText('2/2 选择档位')).toBeInTheDocument();
+      await user.click(within(reopened).getByRole('button', { name: 'High' }));
+      await waitFor(() => {
+        expect(patchBodies).toContainEqual(
+          expect.objectContaining({
+            modelId: 'gpt-5.3-codex',
+            reasoningEffort: 'High',
+          })
+        );
+      });
+      await user.click(within(reopened).getByRole('button', { name: '完成' }));
+      expect(
+        screen.queryByRole('dialog', { name: '模型与档位' })
+      ).not.toBeInTheDocument();
+    } finally {
+      fetchMock.mockRestore();
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: originalWidth,
+      });
     }
   });
 
@@ -414,9 +629,6 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       const dialog = screen.getByRole('dialog', {
         name: 'Agent、模型与权限设置',
       });
-      await user.click(
-        within(dialog).getByRole('button', { name: '选择模型与档位' })
-      );
       expect(
         within(dialog).getByText(/未探测到模型列表.*将使用默认模型/)
       ).toBeInTheDocument();

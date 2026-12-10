@@ -25,6 +25,7 @@ import {
   type CodeAgentId,
   type CodeAgentStatusDto,
   type CodeModelOptionSelection,
+  type CodeModelPreferencesDto,
   type CodePermissionMode,
   type CodeWorkspaceStatusDto,
   type RuntimeKind,
@@ -35,7 +36,12 @@ import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import type { NBotApiClient } from '../lib/api';
 import { ApiClientError } from '../lib/api';
-import { CodeModelPicker, defaultSelectionsForModel } from './CodeModelPicker';
+import {
+  decorateModelsWithPreferences,
+  type CodeModelPreferencePatch,
+} from '../lib/codeModelPreferences';
+import { defaultSelectionsForModel } from './CodeModelPicker';
+import { CodeModelDialog, CodeModelTrigger } from './CodeModelDialog';
 import { MobileSheet } from './MobileSheet';
 import { WorkflowSkillDropdown } from './WorkflowSkillDropdown';
 
@@ -69,6 +75,14 @@ export interface CodeDraftSessionProps {
     refresh?: boolean,
     cwd?: string
   ) => Promise<CodeAgentCapabilitiesDto>;
+  /** 草稿页选择器内收藏/隐藏保存；不传时只做本地展示 */
+  onSaveModelPreferences?: (
+    agentId: CodeAgentId,
+    patch: CodeModelPreferencePatch,
+    expectedRevision: number
+  ) => Promise<CodeModelPreferencesDto>;
+  /** 跳转设置页「模型可见性」 */
+  onManageModelVisibility?: () => void;
 }
 
 function makeClientMsgId(): string {
@@ -116,12 +130,15 @@ export function CodeDraftSession({
   onAddWorkspace,
   onCreateAndSend,
   onLoadCapabilities,
+  onSaveModelPreferences,
+  onManageModelVisibility,
 }: CodeDraftSessionProps) {
   const projects = useMemo(() => status?.projects ?? [], [status]);
   const [projectId, setProjectId] = useState(initialProjectId ?? '');
   const [agentId, setAgentId] = useState<CodeAgentId>(
     initialAgentId ?? 'codex'
   );
+  const [modelPanelOpen, setModelPanelOpen] = useState(false);
   const [modelId, setModelId] = useState('');
   const [modelOptions, setModelOptions] = useState<CodeModelOptionSelection[]>(
     []
@@ -247,7 +264,11 @@ export function CodeDraftSession({
       .catch((err) => {
         if (!cancelled) {
           setCapError(
-            err instanceof Error ? err.message : '读取模型目录失败，请稍后重试'
+            err instanceof ApiClientError
+              ? err.userMessage
+              : err instanceof Error
+                ? err.message
+                : '读取模型目录失败，请稍后重试'
           );
         }
       })
@@ -279,13 +300,17 @@ export function CodeDraftSession({
     const fallback =
       models.find((model) => !model.hidden && model.favorite) ??
       models.find((model) => !model.hidden) ??
-      models[0];
+      null;
     const target = current ?? fallback;
     if (target && target.id !== modelId) {
       setModelId(target.id);
       setModelOptions(
         defaultSelectionsForModel(target, currentAgent?.reasoningEfforts)
       );
+    } else if (!target && modelId && !models.some((model) => model.id === modelId)) {
+      // 所有模型都被隐藏时不要强行选 models[0]；回落到“默认模型”
+      setModelId('');
+      setModelOptions([]);
     }
   }, [models, modelId, modelOptions.length, currentAgent?.reasoningEfforts]);
 
@@ -302,7 +327,11 @@ export function CodeDraftSession({
       setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
     } catch (err) {
       setCapError(
-        err instanceof Error ? err.message : '刷新模型目录失败，请稍后重试'
+        err instanceof ApiClientError
+          ? err.userMessage
+          : err instanceof Error
+            ? err.message
+            : '刷新模型目录失败，请稍后重试'
       );
     } finally {
       setCapLoading(false);
@@ -655,31 +684,84 @@ export function CodeDraftSession({
                   </label>
 
                   <div className="min-w-[150px] max-w-[220px]">
-                    <CodeModelPicker
+                    <CodeModelTrigger
                       agentId={agentId}
                       agentName={CODE_AGENT_DISPLAY_NAMES[agentId] ?? agentId}
                       models={models}
-                      catalog={catalog}
                       selectedModelId={modelId}
                       selections={modelOptions}
                       legacyReasoningEfforts={currentAgent?.reasoningEfforts}
-                      emptyHint={currentAgent?.modelListNote}
                       disabled={!online || submitting}
-                      loading={capLoading}
-                      error={capError}
-                      onSelect={(nextModelId, nextOptions) => {
-                        // 用户显式选择“默认模型”时，不要被后续自动选中逻辑改回第一个模型
-                        manualDefaultRef.current = nextModelId === '';
-                        setModelId(nextModelId);
-                        setModelOptions(nextOptions);
-                      }}
-                      onRefresh={
-                        onLoadCapabilities
-                          ? () => void refreshCapabilities()
-                          : undefined
-                      }
+                      onClick={() => setModelPanelOpen(true)}
                     />
                   </div>
+                  <CodeModelDialog
+                    open={modelPanelOpen}
+                    onClose={() => setModelPanelOpen(false)}
+                    agentId={agentId}
+                    agentName={CODE_AGENT_DISPLAY_NAMES[agentId] ?? agentId}
+                    models={models}
+                    preferences={capabilities?.modelPreferences ?? null}
+                    catalog={catalog}
+                    selectedModelId={modelId}
+                    selections={modelOptions}
+                    legacyReasoningEfforts={currentAgent?.reasoningEfforts}
+                    emptyHint={currentAgent?.modelListNote}
+                    disabled={!online || submitting}
+                    loading={capLoading}
+                    error={capError}
+                    onSelect={(nextModelId, nextOptions) => {
+                      // 用户显式选择“默认模型”时，不要被后续自动选中逻辑改回第一个模型
+                      manualDefaultRef.current = nextModelId === '';
+                      setModelId(nextModelId);
+                      setModelOptions(nextOptions);
+                    }}
+                    onRefresh={
+                      onLoadCapabilities
+                        ? () => void refreshCapabilities()
+                        : undefined
+                    }
+                    onSavePreferences={
+                      onSaveModelPreferences
+                        ? (patch, expectedRevision) =>
+                            onSaveModelPreferences(
+                              agentId,
+                              patch,
+                              expectedRevision
+                            )
+                        : undefined
+                    }
+                    onLoadPreferences={
+                      api
+                        ? async () => {
+                            const result = await api.listCodeModelPreferences();
+                            return (
+                              result.items.find(
+                                (item) => item.agentId === agentId
+                              ) ?? null
+                            );
+                          }
+                        : undefined
+                    }
+                    onManageVisibility={onManageModelVisibility}
+                    onPreferencesSaved={(saved) => {
+                      setCapsByAgent((prev) => {
+                        const currentCaps = prev[agentId] ?? capabilities;
+                        if (!currentCaps) return prev;
+                        return {
+                          ...prev,
+                          [agentId]: {
+                            ...currentCaps,
+                            modelPreferences: saved,
+                            models: decorateModelsWithPreferences(
+                              currentCaps.models,
+                              saved
+                            ),
+                          },
+                        };
+                      });
+                    }}
+                  />
 
                   <button
                     type="button"

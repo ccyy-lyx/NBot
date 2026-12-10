@@ -202,6 +202,14 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
       const caps = capsRes.json().data;
       expect(caps.catalog?.source).toBe('codex-model-list');
       expect(caps.catalog?.stale).toBe(false);
+      // fresh 分支也要带偏好快照，不能只有 cached 分支带
+      expect(caps.modelPreferences).toMatchObject({
+        agentId: 'codex',
+        hiddenModels: [],
+        favoriteModels: [],
+        modelOrder: [],
+        revision: 0,
+      });
       const reasoning = caps.models[0].options.find(
         (option: { role: string }) => option.role === 'reasoning'
       );
@@ -242,6 +250,14 @@ describe('S2 模型级档位：能力缓存、会话校验与落库', () => {
         headers: auth,
       });
       expect(capsWithPrefs.statusCode).toBe(200);
+      // 选择器内收藏/隐藏需要完整偏好快照与 revision，不能只靠模型上的布尔标记
+      expect(capsWithPrefs.json().data.modelPreferences).toMatchObject({
+        agentId: 'codex',
+        hiddenModels: ['gpt-other'],
+        favoriteModels: ['gpt-sol'],
+        modelOrder: ['gpt-sol', 'gpt-other'],
+        revision: 1,
+      });
       const preferredModels = capsWithPrefs.json().data.models;
       expect(
         preferredModels.find((item: { id: string }) => item.id === 'gpt-sol')

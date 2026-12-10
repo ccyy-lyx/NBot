@@ -152,12 +152,14 @@ function applyModelPreferences(
   capabilities: CodeAgentCapabilitiesDto,
   preferences: CodeModelPreferencesDto
 ): CodeAgentCapabilitiesDto {
+  // 偏好快照始终下发：选择器保存时需要完整的 hidden/favorite/order 与 revision，
+  // 只靠每个模型上的布尔标记无法还原隐藏项和自定义排序。
   if (
     preferences.hiddenModels.length === 0 &&
     preferences.favoriteModels.length === 0 &&
     preferences.modelOrder.length === 0
   ) {
-    return capabilities;
+    return { ...capabilities, modelPreferences: preferences };
   }
   const hidden = new Set(preferences.hiddenModels);
   const favorite = new Set(preferences.favoriteModels);
@@ -166,6 +168,7 @@ function applyModelPreferences(
   );
   return {
     ...capabilities,
+    modelPreferences: preferences,
     models: capabilities.models.map((model) => ({
       ...model,
       hidden: hidden.has(model.id),

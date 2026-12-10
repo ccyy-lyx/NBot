@@ -23,6 +23,7 @@ import {
   type CodeAgentCapabilitiesDto,
   type CodeAgentId,
   type CodeModelOptionSelection,
+  type CodeModelPreferencesDto,
   type CodePermissionMode,
   type CodePermissionRuleDto,
   type CodeSessionDto,
@@ -31,10 +32,18 @@ import {
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { ApiClientError } from '../lib/api';
 import {
+  decorateModelsWithPreferences,
+  type CodeModelPreferencePatch,
+} from '../lib/codeModelPreferences';
+import {
   CODE_PERMISSION_META,
   formatReasoningEffort,
 } from './codePermissionMeta';
-import { CodeModelPicker } from './CodeModelPicker';
+import { CodeModelPanel } from './CodeModelPanel';
+import {
+  CodeModelDialog,
+  CodeModelTrigger,
+} from './CodeModelDialog';
 
 export interface CodeAgentSettingsParams {
   agentId: CodeAgentId;
@@ -51,6 +60,20 @@ export interface AgentModelControlProps {
   /** 主力电脑离线时禁止调整，但仍展示当前设置 */
   disabled?: boolean;
   onApply: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** 点模型/档位立即生效；不传时保留“改完再点应用”的旧行为 */
+  onApplyModel?: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** 选择器内收藏/隐藏保存；不传时只做本地展示，便于独立组件测试 */
+  onSaveModelPreferences?: (
+    agentId: CodeAgentId,
+    patch: CodeModelPreferencePatch,
+    expectedRevision: number
+  ) => Promise<CodeModelPreferencesDto>;
+  /** 旧服务端没有偏好快照时按需读取 */
+  onLoadModelPreferences?: (
+    agentId: CodeAgentId
+  ) => Promise<CodeModelPreferencesDto | null>;
+  /** 跳转设置页「模型可见性」 */
+  onManageModelVisibility?: () => void;
   onLoadCapabilities?: (
     agentId: CodeAgentId,
     refresh?: boolean,
@@ -86,10 +109,15 @@ export function AgentModelControl({
   rules,
   disabled = false,
   onApply,
+  onApplyModel,
+  onSaveModelPreferences,
+  onLoadModelPreferences,
+  onManageModelVisibility,
   onLoadCapabilities,
   onManageRules,
 }: AgentModelControlProps) {
   const [open, setOpen] = useState(false);
+  const [modelPanelOpen, setModelPanelOpen] = useState(false);
   const [draftAgentId, setDraftAgentId] = useState<CodeAgentId>(
     session.agentId
   );
@@ -187,6 +215,10 @@ export function AgentModelControl({
     }
   };
 
+  useEffect(() => {
+    if (!open) setModelPanelOpen(false);
+  }, [open]);
+
   // 每次打开都从当前会话重新取快照，避免上次取消的草稿串到下一次
   useEffect(() => {
     if (!open) return;
@@ -214,12 +246,15 @@ export function AgentModelControl({
   useEffect(() => {
     if (!open) return;
     const handleMouseDown = (event: MouseEvent) => {
+      // 内层弹层已 portal 到 body，点击它不应被当成“点了外层外部”
+      if (modelPanelOpen) return;
       if (!rootRef.current?.contains(event.target as Node)) {
         setOpen(false);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      // 内层模型弹层打开时，Esc 只关最上层，不要连外层 Agent/权限一起关
+      if (event.key === 'Escape' && !modelPanelOpen) setOpen(false);
     };
     document.addEventListener('mousedown', handleMouseDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -227,7 +262,7 @@ export function AgentModelControl({
       document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open]);
+  }, [open, modelPanelOpen]);
 
   const selectAgent = (agentId: CodeAgentId) => {
     if (disabled || agentLocked) return;
@@ -237,6 +272,53 @@ export function AgentModelControl({
     setDraftModelOptions([]);
     setCapError(null);
     setError(null);
+    setModelPanelOpen(false);
+  };
+
+  /** 点模型/档位立即写回当前会话；不关闭弹层，失败回滚到会话当前值 */
+  const applyModelSelection = async (
+    modelId: string,
+    options: CodeModelOptionSelection[]
+  ) => {
+    setDraftModelId(modelId);
+    setDraftModelOptions(options);
+    // Agent 还没应用切换时，模型只能作为草稿展示；先应用 Agent，避免拿旧 Agent 提交新模型
+    if (draftAgentId !== session.agentId) return;
+    if (!onApplyModel || disabled || agentLocked) return;
+    setSubmitting(true);
+    setError(null);
+    const reasoning = options.find((option) => option.id === 'reasoningEffort');
+    try {
+      await onApplyModel({
+        agentId: session.agentId,
+        permissionMode: session.permissionMode ?? 'full',
+        modelId,
+        modelOptions: options,
+        ...(typeof reasoning?.value === 'string'
+          ? { reasoningEffort: reasoning.value }
+          : {}),
+      });
+    } catch (err) {
+      setDraftModelId(session.modelId ?? '');
+      setDraftModelOptions(session.modelOptions ?? []);
+      setError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '更新模型设置失败，请稍后重试'
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const saveModelPreferences = async (
+    patch: CodeModelPreferencePatch,
+    expectedRevision: number
+  ) => {
+    if (!onSaveModelPreferences) {
+      throw new Error('当前环境无法保存模型设置');
+    }
+    return onSaveModelPreferences(draftAgentId, patch, expectedRevision);
   };
 
   const handleApply = async () => {
@@ -258,7 +340,8 @@ export function AgentModelControl({
       permissionMode: draftPermission,
     };
     // 只提交真正变化的字段；权限-only 不把旧模型/旧档位重新发回，避免被旧目录卡住
-    if (modelIdChanged) params.modelId = draftModelId || undefined;
+    // 空字符串表示“默认模型（由助手决定）”；不能转成 undefined，否则服务端会保留旧模型
+    if (modelIdChanged) params.modelId = draftModelId;
     if (optionsChanged) params.modelOptions = draftModelOptions;
     if (
       reasoningValue &&
@@ -358,7 +441,7 @@ export function AgentModelControl({
           className={`${
             isCompact
               ? 'fixed left-1/2 -translate-x-1/2 bottom-0 w-[372px] max-w-[100vw] max-h-[620px] z-[60] rounded-t-3xl border-b-0'
-              : 'absolute right-0 bottom-full mb-2 w-[min(760px,94vw)] max-h-[72vh] z-50 rounded-3xl'
+              : 'absolute right-0 bottom-full mb-2 w-[min(940px,96vw)] max-h-[72vh] z-50 rounded-3xl'
           } overflow-y-auto border p-3 flex flex-col gap-3 text-xs`}
           style={{
             backgroundColor: 'var(--card-bg)',
@@ -462,24 +545,125 @@ export function AgentModelControl({
               <div className="text-[10.5px] font-semibold px-1" style={{ color: 'var(--muted)' }}>
                 模型与档位
               </div>
-              <CodeModelPicker
-                agentId={draftAgentId}
-                agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
-                models={models}
-                catalog={catalog}
-                selectedModelId={draftModelId}
-                selections={draftModelOptions}
-                legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
-                emptyHint={selectedAgent?.modelListNote}
-                disabled={disabled || agentLocked}
-                loading={capLoading}
-                error={capError}
-                onSelect={(modelId, options) => {
-                  setDraftModelId(modelId);
-                  setDraftModelOptions(options);
-                }}
-                onRefresh={() => void loadCapabilities(draftAgentId, true)}
-              />
+              {agentChanged && (
+                <div
+                  className="mx-1 rounded-lg px-2 py-1 text-[9.5px] leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--warn-bg)',
+                    color: 'var(--warn-text)',
+                    border: '1px dashed var(--warn-border)',
+                  }}
+                >
+                  先点下方「应用设置」完成 Agent 切换，再选模型/档位。
+                </div>
+              )}
+              {isCompact ? (
+                <>
+                  <CodeModelTrigger
+                    agentId={draftAgentId}
+                    agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
+                    models={models}
+                    selectedModelId={draftModelId}
+                    selections={draftModelOptions}
+                    legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
+                    disabled={disabled || agentLocked || submitting || agentChanged}
+                    onClick={() => setModelPanelOpen(true)}
+                  />
+                  <CodeModelDialog
+                    open={modelPanelOpen}
+                    onClose={() => setModelPanelOpen(false)}
+                    agentId={draftAgentId}
+                    agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
+                    models={models}
+                    preferences={selectedCapabilities?.modelPreferences ?? null}
+                    catalog={catalog}
+                    selectedModelId={draftModelId}
+                    selections={draftModelOptions}
+                    legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
+                    emptyHint={selectedAgent?.modelListNote}
+                    disabled={disabled || agentLocked || submitting || agentChanged}
+                    loading={capLoading}
+                    error={capError}
+                    onSelect={(modelId, options) => {
+                      void applyModelSelection(modelId, options);
+                    }}
+                    onRefresh={() => void loadCapabilities(draftAgentId, true)}
+                    onSavePreferences={
+                      onSaveModelPreferences ? saveModelPreferences : undefined
+                    }
+                    onLoadPreferences={
+                      onLoadModelPreferences
+                        ? () => onLoadModelPreferences(draftAgentId)
+                        : undefined
+                    }
+                    onManageVisibility={onManageModelVisibility}
+                    onPreferencesSaved={(saved) => {
+                      setCapsByAgent((prev) => {
+                        const currentCaps =
+                          prev[draftAgentId] ?? selectedCapabilities;
+                        if (!currentCaps) return prev;
+                        return {
+                          ...prev,
+                          [draftAgentId]: {
+                            ...currentCaps,
+                            modelPreferences: saved,
+                            models: decorateModelsWithPreferences(
+                              currentCaps.models,
+                              saved
+                            ),
+                          },
+                        };
+                      });
+                    }}
+                  />
+                </>
+              ) : (
+                <CodeModelPanel
+                  agentId={draftAgentId}
+                  agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
+                  models={models}
+                  preferences={selectedCapabilities?.modelPreferences ?? null}
+                  catalog={catalog}
+                  selectedModelId={draftModelId}
+                  selections={draftModelOptions}
+                  legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
+                  emptyHint={selectedAgent?.modelListNote}
+                  disabled={disabled || agentLocked || submitting || agentChanged}
+                  loading={capLoading}
+                  error={capError}
+                  onSelect={(modelId, options) => {
+                    void applyModelSelection(modelId, options);
+                  }}
+                  onRefresh={() => void loadCapabilities(draftAgentId, true)}
+                  onSavePreferences={
+                    onSaveModelPreferences ? saveModelPreferences : undefined
+                  }
+                  onLoadPreferences={
+                    onLoadModelPreferences
+                      ? () => onLoadModelPreferences(draftAgentId)
+                      : undefined
+                  }
+                  onManageVisibility={onManageModelVisibility}
+                  onPreferencesSaved={(saved) => {
+                    setCapsByAgent((prev) => {
+                      const currentCaps =
+                        prev[draftAgentId] ?? selectedCapabilities;
+                      if (!currentCaps) return prev;
+                      return {
+                        ...prev,
+                        [draftAgentId]: {
+                          ...currentCaps,
+                          modelPreferences: saved,
+                          models: decorateModelsWithPreferences(
+                            currentCaps.models,
+                            saved
+                          ),
+                        },
+                      };
+                    });
+                  }}
+                />
+              )}
             </div>
 
             {/* 权限 / 规则摘要 */}

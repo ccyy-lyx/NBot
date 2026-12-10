@@ -48,7 +48,7 @@ function prettyEffort(value: string): string {
 }
 
 /** 模型自己声明的 options 优先；只有旧 Worker 完全缺失 options 时才用 Agent 级强度兜底 */
-function optionsForModel(
+export function optionsForModel(
   model: CodeAgentModelDto,
   legacyReasoningEfforts?: string[]
 ): CodeModelOptionDescriptorDto[] {
@@ -70,7 +70,7 @@ function optionsForModel(
 }
 
 /** 单档 Context 是只读事实，模型行 chip 已展示，不再渲染无意义的单选项控件 */
-function interactiveOptionsForModel(
+export function interactiveOptionsForModel(
   model: CodeAgentModelDto,
   legacyReasoningEfforts?: string[]
 ): CodeModelOptionDescriptorDto[] {
@@ -108,7 +108,7 @@ function valueLabel(value: string | boolean | null | undefined): string {
   return String(value);
 }
 
-function optionValueOf(
+export function optionValueOf(
   selections: CodeModelOptionSelection[],
   descriptor: CodeModelOptionDescriptorDto
 ): string | boolean | null {
@@ -132,7 +132,7 @@ function optionValueOf(
   return descriptor.values?.[0]?.value ?? null;
 }
 
-function displayValue(
+export function displayValue(
   option: CodeModelOptionDescriptorDto,
   value: string | boolean | null
 ): string {
@@ -146,7 +146,7 @@ function displayValue(
   return valueLabel(value);
 }
 
-function chipsForModel(
+export function chipsForModel(
   model: CodeAgentModelDto,
   selections: CodeModelOptionSelection[],
   legacyReasoningEfforts?: string[]

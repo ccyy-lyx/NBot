@@ -30,6 +30,7 @@ import {
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
   type CodeMessageEventItem,
+  type CodeModelPreferencesDto,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
   type CodeSessionDto,
@@ -44,6 +45,7 @@ import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { useStreamFollow } from '../hooks/useStreamFollow';
 import type { NBotApiClient } from '../lib/api';
 import type { QueuedCodeSend } from '../lib/codeSendQueue';
+import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
 import { normalizeLegacyEvents } from '../lib/codeEvents';
 import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
@@ -117,6 +119,20 @@ export interface CodeThreadProps {
   ) => Promise<void>;
   /** M9 S6：应用 Agent / 模型 / 思考强度 / 权限 */
   onUpdateSettings: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** 模型/档位点选即生效；不传时回退到 onUpdateSettings 的“应用”按钮 */
+  onUpdateModelSettings?: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** 选择器内收藏/隐藏保存；组件独立测试可不传 */
+  onSaveModelPreferences?: (
+    agentId: CodeAgentId,
+    patch: CodeModelPreferencePatch,
+    expectedRevision: number
+  ) => Promise<CodeModelPreferencesDto>;
+  /** 旧服务端没有偏好快照时按需读取 */
+  onLoadModelPreferences?: (
+    agentId: CodeAgentId
+  ) => Promise<CodeModelPreferencesDto | null>;
+  /** 跳转设置页「模型可见性」 */
+  onManageModelVisibility?: () => void;
   /** 按需读取模型目录；打开选择器或点刷新时调用 */
   onLoadCapabilities?: (
     agentId: CodeAgentId,
@@ -173,6 +189,10 @@ export function CodeThread({
   onFlushQueued,
   onDecideApproval,
   onUpdateSettings,
+  onUpdateModelSettings,
+  onSaveModelPreferences,
+  onLoadModelPreferences,
+  onManageModelVisibility,
   onLoadCapabilities,
   onRevokeRule,
   onInjectWorkflow,
@@ -1174,6 +1194,10 @@ export function CodeThread({
               rules={rules}
               disabled={!workerOnline}
               onApply={onUpdateSettings}
+              onApplyModel={onUpdateModelSettings}
+              onSaveModelPreferences={onSaveModelPreferences}
+              onLoadModelPreferences={onLoadModelPreferences}
+              onManageModelVisibility={onManageModelVisibility}
               onLoadCapabilities={onLoadCapabilities}
               onManageRules={() => setRulesOpen(true)}
             />

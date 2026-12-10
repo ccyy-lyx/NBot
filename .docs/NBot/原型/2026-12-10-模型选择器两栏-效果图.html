@@ -1,0 +1,1495 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NBot 模型选择器两栏 · 交互原型（可丢弃确认件）</title>
+<style>
+  :root,
+  [data-theme="light"] {
+    --outer-bg: #efeff2;
+    --canvas-bg: #ffffff;
+    --card-bg: #ffffff;
+    --subtle-bg: #f3f3f5;
+    --active-row: #eaeaed;
+    --border: #e8e8ec;
+    --text: #111114;
+    --text-2: #52525b;
+    --muted: #8e8e93;
+    --ink-btn: #141417;
+    --ink-btn-text: #ffffff;
+    --link-blue: #2563eb;
+    --orange: #ea7a1f;
+    --orange-soft: #fff4e8;
+    --green: #16a34a;
+    --red: #dc2626;
+    --red-soft: #fef2f2;
+    --warn-bg: #fffbeb;
+    --warn-text: #92400e;
+    --warn-border: #f59e0b;
+    --shadow-pop: 0 18px 48px rgba(0, 0, 0, 0.16);
+  }
+  [data-theme="dark"] {
+    --outer-bg: #08080a;
+    --canvas-bg: #0c0c0e;
+    --card-bg: #17171b;
+    --subtle-bg: #1e1e24;
+    --active-row: #25252d;
+    --border: #27272f;
+    --text: #f4f4f6;
+    --text-2: #b4b4be;
+    --muted: #7c7c88;
+    --ink-btn: #f4f4f6;
+    --ink-btn-text: #111114;
+    --link-blue: #60a5fa;
+    --orange: #fb923c;
+    --orange-soft: rgba(251, 146, 60, 0.14);
+    --green: #34d399;
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.14);
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-text: #fcd34d;
+    --warn-border: rgba(245, 158, 11, 0.45);
+    --shadow-pop: 0 22px 60px rgba(0, 0, 0, 0.6);
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--outer-bg);
+    color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+  button, input { font: inherit; }
+  button { color: inherit; }
+
+  .proto-bar {
+    position: sticky;
+    top: 0;
+    z-index: 99;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    background: #1e293b;
+    color: #f8fafc;
+    font-size: 12px;
+  }
+  .proto-bar strong { margin-right: 4px; }
+  .proto-bar .grow { flex: 1; }
+  .proto-bar button {
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid #475569;
+    background: #334155;
+    color: #fff;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .proto-bar button.active { background: #2563eb; border-color: #2563eb; }
+  .proto-bar .hint { color: #94a3b8; font-size: 11px; }
+
+  .stage {
+    min-height: 760px;
+    padding: 22px;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+  }
+  .window {
+    width: min(1180px, 100%);
+    min-height: 720px;
+    background: var(--canvas-bg);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    overflow: hidden;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.06);
+    display: flex;
+    flex-direction: column;
+  }
+  .window-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card-bg);
+  }
+  .window-head .title { font-weight: 700; font-size: 13px; }
+  .window-head .sub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .window-head .grow { flex: 1; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--text-2);
+    font-size: 10.5px;
+    background: var(--subtle-bg);
+  }
+  .pill.green { color: var(--green); }
+  .window-body {
+    flex: 1;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    background:
+      radial-gradient(circle at 20% 0%, rgba(37, 99, 235, 0.05), transparent 34%),
+      var(--canvas-bg);
+  }
+  .thread-mock {
+    max-width: 860px;
+    margin: 0 auto;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .msg {
+    padding: 10px 13px;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+    color: var(--text-2);
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  .msg.user {
+    align-self: flex-end;
+    max-width: 70%;
+    background: var(--ink-btn);
+    color: var(--ink-btn-text);
+    border-color: transparent;
+  }
+  .composer-mock {
+    max-width: 860px;
+    margin: 0 auto;
+    width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--card-bg);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .composer-mock .line {
+    height: 34px;
+    border-radius: 10px;
+    background: var(--subtle-bg);
+    border: 1px solid var(--border);
+  }
+  .composer-mock .row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .trigger-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card-bg);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 11px;
+  }
+
+  .panel {
+    width: min(900px, 100%);
+    margin: 0 auto;
+    border: 1px solid var(--border);
+    border-radius: 24px;
+    background: var(--card-bg);
+    box-shadow: var(--shadow-pop);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .panel-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .panel-head b { font-size: 14px; }
+  .panel-head .sub { color: var(--muted); font-size: 10.5px; margin-top: 3px; line-height: 1.5; }
+  .icon-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--subtle-bg);
+    color: var(--text-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: 0 0 auto;
+    font-size: 12px;
+  }
+  .icon-btn:hover { background: var(--active-row); }
+  .icon-btn.star.on { color: var(--orange); border-color: var(--orange); background: var(--orange-soft); }
+  .assumption-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 4px 0 2px;
+  }
+  .assumption-tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    border: 1px dashed var(--warn-border);
+    font-size: 10px;
+  }
+  .panel-grid {
+    display: grid;
+    grid-template-columns: 160px minmax(0, 1fr) 210px;
+    gap: 10px;
+    min-height: 390px;
+  }
+  .col-title {
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 0 4px 5px;
+  }
+  .agent-col, .permission-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .agent-btn {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    background: transparent;
+    padding: 7px 7px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .agent-btn:hover { background: var(--subtle-bg); }
+  .agent-btn.active { background: var(--active-row); border-color: var(--border); }
+  .agent-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--border); flex: 0 0 auto; }
+  .agent-dot.ready { background: var(--green); }
+  .agent-name { display: block; font-size: 11.5px; font-weight: 700; min-width: 0; }
+  .agent-meta { display: block; color: var(--muted); font-size: 9.5px; margin-top: 1px; }
+  .agent-check { color: var(--green); font-size: 11px; }
+
+  .model-area {
+    min-width: 0;
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    background: var(--subtle-bg);
+    padding: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .model-area-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 2px;
+  }
+  .model-area-head .label { font-size: 10.5px; font-weight: 700; color: var(--muted); }
+  .model-area-head .note { font-size: 9.5px; color: var(--muted); }
+  .model-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr);
+    gap: 8px;
+    min-height: 330px;
+  }
+  .list-col, .options-col {
+    min-width: 0;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 5px 8px;
+    background: var(--subtle-bg);
+  }
+  .search-box span { color: var(--muted); font-size: 11px; }
+  .search-box input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: 11px;
+  }
+  .model-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    overflow-y: auto;
+    max-height: 292px;
+    padding-right: 2px;
+  }
+  .model-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    border: 1px solid transparent;
+    border-radius: 11px;
+    padding: 6px 6px;
+    background: transparent;
+    cursor: pointer;
+    text-align: left;
+  }
+  .model-row:hover { background: var(--subtle-bg); }
+  .model-row.active { background: var(--active-row); border-color: var(--border); }
+  .model-main { min-width: 0; flex: 1; }
+  .model-name {
+    display: block;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .model-meta {
+    display: block;
+    color: var(--muted);
+    font-size: 9px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin-top: 1px;
+  }
+  .row-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+  .row-actions .icon-btn { width: 21px; height: 21px; font-size: 10px; }
+  .hidden-badge {
+    display: inline-block;
+    margin-left: 4px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    border: 1px dashed var(--warn-border);
+    font-size: 8.5px;
+    font-weight: 700;
+  }
+  .hidden-group {
+    border-top: 1px solid var(--border);
+    padding-top: 6px;
+    margin-top: auto;
+  }
+  .hidden-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 10px;
+    cursor: pointer;
+    padding: 3px 2px;
+  }
+  .hidden-group-head b { color: var(--text-2); }
+  .hidden-list { display: flex; flex-direction: column; gap: 2px; padding-top: 3px; }
+  .hidden-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 6px;
+    border-radius: 9px;
+    background: var(--subtle-bg);
+    color: var(--text-2);
+    font-size: 10px;
+  }
+  .hidden-row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .restore-btn {
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card-bg);
+    color: var(--text-2);
+    font-size: 9.5px;
+    padding: 2px 7px;
+    cursor: pointer;
+  }
+  .restore-btn:hover { border-color: var(--ink-btn); color: var(--text); }
+
+  .selected-head {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 8px 9px;
+    background: var(--subtle-bg);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .selected-head .name { font-size: 12px; font-weight: 800; }
+  .selected-head .meta { color: var(--muted); font-size: 9.5px; }
+  .options-scroll { overflow-y: auto; max-height: 270px; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+  .options-group { display: flex; flex-direction: column; gap: 4px; }
+  .options-label {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+    color: var(--text-2);
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+  .options-label .hint { color: var(--muted); font-size: 9px; font-weight: 400; }
+  .option-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .option-btn {
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card-bg);
+    color: var(--text-2);
+    padding: 4px 8px;
+    font-size: 10px;
+    cursor: pointer;
+  }
+  .option-btn:hover { border-color: var(--muted); }
+  .option-btn.active {
+    background: var(--ink-btn);
+    color: var(--ink-btn-text);
+    border-color: var(--ink-btn);
+    font-weight: 700;
+  }
+  .option-current {
+    color: var(--muted);
+    font-size: 9px;
+    margin-top: 1px;
+  }
+  .empty-options {
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1.55;
+    text-align: center;
+  }
+  .save-state {
+    margin-top: auto;
+    padding-top: 7px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 9.5px;
+    line-height: 1.5;
+  }
+  .save-state.error { color: var(--red); }
+  .save-state.saving { color: var(--orange); }
+
+  .permission-btn {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 100%;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    background: transparent;
+    padding: 7px 7px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .permission-btn:hover { background: var(--subtle-bg); }
+  .permission-btn.active { background: var(--active-row); border-color: var(--border); }
+  .permission-btn b { font-size: 11px; }
+  .permission-btn span { color: var(--muted); font-size: 9.5px; line-height: 1.45; }
+  .rule-box {
+    margin-top: auto;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 8px;
+    background: var(--subtle-bg);
+    color: var(--text-2);
+    font-size: 9.5px;
+    line-height: 1.55;
+  }
+  .rule-box b { color: var(--text); }
+  .panel-foot {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    align-items: center;
+    color: var(--muted);
+    font-size: 9.5px;
+    padding: 0 2px;
+  }
+  .panel-foot .dot { color: var(--green); font-weight: 700; }
+
+  .error-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    border: 1px solid var(--red);
+    background: var(--red-soft);
+    color: var(--red);
+    border-radius: 12px;
+    padding: 8px 10px;
+    font-size: 10.5px;
+    line-height: 1.5;
+  }
+  .error-banner .grow { flex: 1; }
+  .error-banner button {
+    border: 1px solid var(--red);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--red);
+    font-size: 10px;
+    padding: 3px 8px;
+    cursor: pointer;
+    flex: 0 0 auto;
+  }
+  .empty-state {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 24px 12px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 10.5px;
+    line-height: 1.6;
+  }
+  .empty-state b { color: var(--text-2); font-size: 12px; }
+  .empty-state .big { font-size: 22px; opacity: 0.45; }
+
+  .phone-wrap { display: flex; justify-content: center; width: 100%; }
+  .phone {
+    width: 390px;
+    max-width: 100%;
+    height: 780px;
+    border: 1px solid var(--border);
+    border-radius: 34px;
+    background: var(--canvas-bg);
+    box-shadow: var(--shadow-pop);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .phone-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 14px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card-bg);
+  }
+  .phone-head .grow { flex: 1; }
+  .phone-head b { font-size: 13px; }
+  .phone-head .sub { color: var(--muted); font-size: 9.5px; margin-top: 2px; }
+  .phone-body { flex: 1; overflow-y: auto; padding: 11px 12px 14px; display: flex; flex-direction: column; gap: 9px; }
+  .mobile-agent-row { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; }
+  .agent-chip {
+    flex: 0 0 auto;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+    color: var(--text-2);
+    border-radius: 999px;
+    padding: 5px 9px;
+    font-size: 10px;
+    cursor: pointer;
+  }
+  .agent-chip.active { background: var(--ink-btn); color: var(--ink-btn-text); border-color: var(--ink-btn); font-weight: 700; }
+  .step-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 10px;
+  }
+  .step-bar b { color: var(--text); font-size: 11px; }
+  .step-bar button {
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card-bg);
+    color: var(--text-2);
+    font-size: 10px;
+    padding: 3px 8px;
+    cursor: pointer;
+  }
+  .mobile-list { display: flex; flex-direction: column; gap: 3px; }
+  .mobile-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    padding: 8px;
+    background: var(--card-bg);
+    cursor: pointer;
+  }
+  .mobile-row.active { background: var(--active-row); border-color: var(--border); }
+  .mobile-row .name { font-size: 11.5px; font-weight: 700; }
+  .mobile-row .meta { color: var(--muted); font-size: 9.5px; margin-top: 2px; }
+  .mobile-row .grow { flex: 1; min-width: 0; }
+  .mobile-row .arrow { color: var(--muted); font-size: 12px; }
+  .mobile-options { display: flex; flex-direction: column; gap: 9px; }
+  .mobile-foot {
+    margin-top: auto;
+    display: flex;
+    gap: 7px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .mobile-foot button {
+    flex: 1;
+    border-radius: 12px;
+    padding: 9px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .mobile-foot .back { background: var(--card-bg); border: 1px solid var(--border); color: var(--text-2); }
+  .mobile-foot .done { background: var(--ink-btn); border: 1px solid var(--ink-btn); color: var(--ink-btn-text); }
+  .mobile-note {
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+    padding: 7px 8px;
+    color: var(--muted);
+    font-size: 9.5px;
+    line-height: 1.5;
+  }
+
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 26px;
+    transform: translateX(-50%);
+    z-index: 120;
+    max-width: min(520px, calc(100vw - 30px));
+    padding: 9px 13px;
+    border-radius: 999px;
+    background: var(--ink-btn);
+    color: var(--ink-btn-text);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .toast.error { background: var(--red); color: #fff; }
+
+  @media (max-width: 980px) {
+    .stage { padding: 10px; }
+    .panel { padding: 10px; border-radius: 18px; }
+    .panel-grid { grid-template-columns: 140px minmax(0, 1fr) 180px; gap: 7px; }
+    .model-grid { grid-template-columns: 1fr; }
+    .model-list { max-height: 180px; }
+    .options-scroll { max-height: none; }
+  }
+</style>
+</head>
+<body>
+<div class="proto-bar">
+  <strong>原型演示控制条（非正式界面）</strong>
+  <button data-mode="normal" class="active">正常态（黄金成功样例）</button>
+  <button data-mode="empty">无数据 / 空态</button>
+  <button data-mode="error">报错 / 409 冲突</button>
+  <span class="grow"></span>
+  <button data-theme-toggle="1">浅色 / 深色</button>
+  <button data-device="desktop" class="active">桌面</button>
+  <button data-device="mobile">手机 390px</button>
+  <button data-host="session" class="active">会话内</button>
+  <button data-host="draft">草稿页</button>
+  <span class="hint">可点模型、星标、隐藏、已隐藏分组、档位</span>
+</div>
+
+<main class="stage">
+  <div id="app"></div>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+
+<script>
+  const AGENTS = [
+    { id: 'codex', name: 'Codex', ready: true, meta: 'app-server · 原生' },
+    { id: 'claude', name: 'Claude Code', ready: true, meta: 'ACP · 原生' },
+    { id: 'cursor', name: 'Cursor', ready: true, meta: 'cursor-sdk' },
+    { id: 'workbuddy', name: 'WorkBuddy', ready: true, meta: 'codebuddy --acp' },
+    { id: 'agy', name: 'agy', ready: true, meta: 'ACP · 25 模型' },
+    { id: 'dsh', name: 'dsh', ready: false, meta: '未启动' },
+    { id: 'opencode', name: 'OpenCode', ready: true, meta: 'server · 44 模型' }
+  ];
+
+  const MODELS = {
+    codex: [
+      {
+        id: 'gpt-6.2-sol',
+        name: 'GPT-6.2 Sol',
+        tag: '原生 · stable',
+        options: {
+          reasoning: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+          defaultReasoning: 'medium'
+        }
+      },
+      {
+        id: 'gpt-6.2-luna',
+        name: 'GPT-6.2 Luna',
+        tag: '原生 · fast',
+        options: {
+          reasoning: ['low', 'medium', 'high', 'xhigh', 'max'],
+          defaultReasoning: 'medium'
+        }
+      },
+      {
+        id: 'gpt-5.5-codex',
+        name: 'GPT-5.5 Codex',
+        tag: '原生',
+        options: {
+          reasoning: ['low', 'medium', 'high'],
+          defaultReasoning: 'medium'
+        }
+      }
+    ],
+    cursor: [
+      {
+        id: 'claude-opus-4.6',
+        name: 'Claude Opus 4.6',
+        tag: 'SDK · 1.5.6',
+        options: {
+          reasoning: ['low', 'medium', 'high'],
+          defaultReasoning: 'medium',
+          context: ['default', '200k', '1m'],
+          defaultContext: 'default',
+          speed: ['standard', 'fast'],
+          defaultSpeed: 'standard'
+        }
+      },
+      {
+        id: 'gpt-6.2-sol-cursor',
+        name: 'GPT-6.2 Sol',
+        tag: 'SDK · 1.5.6',
+        options: {
+          reasoning: ['low', 'medium', 'high', 'xhigh', 'max'],
+          defaultReasoning: 'medium',
+          context: ['default', '272k', '1m'],
+          defaultContext: 'default',
+          speed: ['standard', 'fast'],
+          defaultSpeed: 'standard'
+        }
+      },
+      {
+        id: 'grok-4.7',
+        name: 'Grok 4.7',
+        tag: 'SDK',
+        options: {
+          reasoning: ['low', 'medium', 'high'],
+          defaultReasoning: 'medium',
+          context: ['default', '256k', '500k'],
+          defaultContext: 'default',
+          speed: ['standard', 'fast'],
+          defaultSpeed: 'standard'
+        }
+      }
+    ],
+    agy: [
+      {
+        id: 'gemini-4-neon-low',
+        groupId: 'gemini-4-neon',
+        name: 'Gemini 4 Neon',
+        tag: 'ACP · 思考族',
+        groupLevels: [
+          { level: 'low', label: 'Low', id: 'gemini-4-neon-low' },
+          { level: 'medium', label: 'Medium', id: 'gemini-4-neon-medium' },
+          { level: 'high', label: 'High', id: 'gemini-4-neon-high' },
+          { level: 'xhigh', label: 'XHigh', id: 'gemini-4-neon-xhigh' }
+        ],
+        options: {
+          reasoning: ['low', 'medium', 'high', 'xhigh'],
+          defaultReasoning: 'medium'
+        }
+      },
+      {
+        id: 'orchestrator-neon',
+        name: 'Orchestrator (Neon)',
+        tag: 'ACP',
+        options: {
+          reasoning: ['low', 'medium', 'high'],
+          defaultReasoning: 'medium'
+        }
+      }
+    ],
+    claude: [
+      {
+        id: 'claude-opus-5.5',
+        name: 'Claude Opus 5.5',
+        tag: 'manifest',
+        options: {
+          reasoning: ['low', 'medium', 'high'],
+          defaultReasoning: 'medium',
+          context: ['default', '1m'],
+          defaultContext: 'default',
+          speed: ['standard', 'fast'],
+          defaultSpeed: 'standard'
+        }
+      }
+    ],
+    workbuddy: [
+      {
+        id: 'codebuddy-default',
+        name: 'CodeBuddy',
+        tag: 'ACP',
+        options: {
+          reasoning: ['low', 'medium', 'high'],
+          defaultReasoning: 'medium',
+          context: ['default', '200k', '1m'],
+          defaultContext: 'default'
+        }
+      },
+      {
+        id: 'fast-model',
+        name: 'Fast Model',
+        tag: 'ACP · 独立模型',
+        options: { reasoning: ['low', 'medium', 'high'], defaultReasoning: 'medium' }
+      }
+    ],
+    dsh: [],
+    opencode: [
+      {
+        id: 'opencode-go-default',
+        name: 'OpenCode Go',
+        tag: 'server · 262K',
+        options: {
+          reasoning: ['low', 'medium', 'high'],
+          defaultReasoning: 'medium',
+          context: ['default', '262k', '1m'],
+          defaultContext: 'default'
+        }
+      }
+    ]
+  };
+
+  const state = {
+    mode: 'normal',
+    theme: 'light',
+    device: 'desktop',
+    host: 'session',
+    agentId: 'codex',
+    modelId: 'gpt-6.2-sol',
+    options: { reasoning: 'medium', context: 'default', speed: 'standard' },
+    favorites: new Set(['gpt-6.2-sol']),
+    hidden: new Set(['gpt-6.2-luna']),
+    permission: 'full',
+    hiddenOpen: false,
+    query: '',
+    step: 1,
+    panelOpen: true,
+    saving: false,
+    error: null,
+    toast: null
+  };
+
+  const EFFORT_LABELS = {
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'Extra High',
+    max: 'Max',
+    ultra: 'Ultra',
+    default: '默认',
+    '200k': '200K',
+    '272k': '272K',
+    '256k': '256K',
+    '500k': '500K',
+    '1m': '1M',
+    standard: '标准',
+    fast: '快速'
+  };
+
+  function effortLabel(value) {
+    return EFFORT_LABELS[value] || value;
+  }
+
+  function agentModels(agentId) {
+    if (state.mode === 'empty') return [];
+    return MODELS[agentId] || [];
+  }
+
+  function modelById(id) {
+    for (const agentId of Object.keys(MODELS)) {
+      const found = MODELS[agentId].find((model) => model.id === id);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function groupIdsFor(model) {
+    return model.groupLevels ? model.groupLevels.map((level) => level.id) : [model.id];
+  }
+
+  function isFavorite(model) {
+    const ids = groupIdsFor(model);
+    return ids.every((id) => state.favorites.has(id));
+  }
+
+  function isHidden(model) {
+    const ids = groupIdsFor(model);
+    return ids.every((id) => state.hidden.has(id));
+  }
+
+  function currentModel() {
+    const models = agentModels(state.agentId);
+    return models.find((model) => model.id === state.modelId) || models[0] || null;
+  }
+
+  function displayName(model) {
+    if (!model) return '默认模型';
+    if (model.groupLevels) {
+      const level = model.groupLevels.find((item) => item.level === state.options.reasoning);
+      return level ? model.name + ' · ' + level.label : model.name;
+    }
+    return model.name;
+  }
+
+  function defaultOptionsFor(model) {
+    if (!model) return {};
+    const o = model.options || {};
+    return {
+      reasoning: o.defaultReasoning || (o.reasoning && o.reasoning[0]) || undefined,
+      context: o.defaultContext || 'default',
+      speed: o.defaultSpeed || 'standard'
+    };
+  }
+
+  function visibleModels() {
+    const models = agentModels(state.agentId);
+    const q = state.query.trim().toLowerCase();
+    const filtered = models.filter((model) => {
+      const hidden = isHidden(model);
+      if (hidden && model.id !== state.modelId) return false;
+      if (!q) return true;
+      return (
+        model.name.toLowerCase().includes(q) ||
+        model.id.toLowerCase().includes(q) ||
+        (model.tag || '').toLowerCase().includes(q)
+      );
+    });
+    return filtered.sort((a, b) => {
+      const fa = isFavorite(a) ? 1 : 0;
+      const fb = isFavorite(b) ? 1 : 0;
+      if (fa !== fb) return fb - fa;
+      return 0;
+    });
+  }
+
+  function hiddenModels() {
+    const models = agentModels(state.agentId);
+    const q = state.query.trim().toLowerCase();
+    const seenGroups = new Set();
+    const out = [];
+    for (const model of models) {
+      if (!isHidden(model)) continue;
+      if (model.groupLevels) {
+        if (seenGroups.has(model.groupId)) continue;
+        seenGroups.add(model.groupId);
+      }
+      if (q && !model.name.toLowerCase().includes(q) && !model.id.toLowerCase().includes(q)) continue;
+      out.push(model);
+    }
+    return out;
+  }
+
+  function hasHiddenMatch() {
+    return Boolean(state.query.trim()) && hiddenModels().length > 0;
+  }
+
+  function agentName(id) {
+    return (AGENTS.find((agent) => agent.id === id) || { name: id }).name;
+  }
+
+  function agentMeta(id) {
+    return (AGENTS.find((agent) => agent.id === id) || { meta: '' }).meta;
+  }
+
+  function toast(message, isError) {
+    state.toast = { message, isError: Boolean(isError) };
+    render();
+    window.clearTimeout(window.__toastTimer);
+    window.__toastTimer = window.setTimeout(() => {
+      state.toast = null;
+      render();
+    }, 2600);
+  }
+
+  function setAgent(agentId) {
+    if (!state.panelOpen) state.panelOpen = true;
+    state.agentId = agentId;
+    state.query = '';
+    state.step = 1;
+    const models = agentModels(agentId);
+    const first = models.find((model) => !isHidden(model)) || models[0] || null;
+    state.modelId = first ? first.id : '';
+    state.options = defaultOptionsFor(first);
+    render();
+  }
+
+  function selectModel(modelId) {
+    const model = modelById(modelId);
+    if (!model) return;
+    state.modelId = model.id;
+    state.options = defaultOptionsFor(model);
+    if (state.device === 'mobile') state.step = 2;
+    if (model.groupLevels) {
+      const level = model.groupLevels.find((item) => item.level === state.options.reasoning);
+      if (level) state.modelId = level.id;
+    }
+    toast('已选择 ' + displayName(model) + '；下一条消息生效');
+    render();
+  }
+
+  function selectOption(key, value) {
+    state.options[key] = value;
+    toast('已切换 ' + key + '：' + effortLabel(value) + '；下一条消息生效');
+    render();
+  }
+
+  function togglePreference(kind, modelId) {
+    const model = modelById(modelId) || (currentModel() && currentModel().groupLevels ? currentModel() : null);
+    if (!model) return;
+    if (state.mode === 'error') {
+      toast('保存失败：另一台设备刚改过模型设置，已刷新；本次操作未生效', true);
+      return;
+    }
+    const ids = groupIdsFor(model);
+    const set = kind === 'favorite' ? state.favorites : state.hidden;
+    const allIn = ids.every((id) => set.has(id));
+    ids.forEach((id) => {
+      if (allIn) set.delete(id);
+      else set.add(id);
+    });
+    if (kind === 'favorite') {
+      toast(allIn ? '已取消收藏' : '已收藏，选择器中置顶');
+    } else {
+      toast(allIn ? '已恢复显示' : '已隐藏；新会话不再出现，当前会话保留');
+    }
+    render();
+  }
+
+  function restoreModel(modelId) {
+    const model = modelById(modelId);
+    if (!model) return;
+    groupIdsFor(model).forEach((id) => state.hidden.delete(id));
+    toast('已恢复显示');
+    render();
+  }
+
+  function renderModelRow(model) {
+    const active = model.id === state.modelId || (model.groupLevels && groupIdsFor(model).includes(state.modelId));
+    const favorite = isFavorite(model);
+    const hidden = isHidden(model);
+    return (
+      '<div class="model-row ' + (active ? 'active' : '') + '" data-action="select-model" data-id="' + model.id + '">' +
+        '<div class="model-main">' +
+          '<span class="model-name">' + model.name + (hidden ? '<span class="hidden-badge">已隐藏</span>' : '') + '</span>' +
+          '<span class="model-meta">' + (model.tag || model.id) + '</span>' +
+        '</div>' +
+        '<div class="row-actions">' +
+          '<button class="icon-btn star ' + (favorite ? 'on' : '') + '" data-action="favorite" data-id="' + model.id + '" aria-label="' + (favorite ? '取消收藏 ' : '收藏 ') + model.name + '">★</button>' +
+          '<button class="icon-btn" data-action="hide" data-id="' + model.id + '" aria-label="隐藏 ' + model.name + '">⊘</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderHiddenGroup() {
+    const hidden = hiddenModels();
+    if (!hidden.length) return '';
+    const expanded = state.hiddenOpen || hasHiddenMatch();
+    return (
+      '<div class="hidden-group">' +
+        '<button class="hidden-group-head" data-action="toggle-hidden">' +
+          '<span>已隐藏 <b>(' + hidden.length + ')</b></span>' +
+          '<span>' + (expanded ? '收起' : '展开') + '</span>' +
+        '</button>' +
+        (expanded
+          ? '<div class="hidden-list">' + hidden.map((model) =>
+              '<div class="hidden-row">' +
+                '<span class="name">' + model.name + (model.groupLevels ? '（整组）' : '') + '</span>' +
+                '<button class="icon-btn star ' + (isFavorite(model) ? 'on' : '') + '" data-action="favorite" data-id="' + model.id + '" aria-label="收藏">★</button>' +
+                '<button class="restore-btn" data-action="restore" data-id="' + model.id + '">恢复</button>' +
+              '</div>'
+            ).join('') + '</div>'
+          : '') +
+      '</div>'
+    );
+  }
+
+  function optionGroups(model) {
+    if (!model) {
+      return '<div class="empty-state"><span class="big">◇</span><b>先选择一个模型</b>选择后这里只显示它真实声明的档位。</div>';
+    }
+    const o = model.options || {};
+    const groups = [];
+    if (o.reasoning && o.reasoning.length) {
+      groups.push({
+        key: 'reasoning',
+        label: 'Reasoning',
+        hint: '思考强度',
+        values: o.reasoning,
+        current: state.options.reasoning,
+        defaultValue: o.defaultReasoning
+      });
+    }
+    if (o.context && o.context.length) {
+      groups.push({
+        key: 'context',
+        label: 'Context',
+        hint: '上下文档位',
+        values: o.context,
+        current: state.options.context,
+        defaultValue: o.defaultContext
+      });
+    }
+    if (o.speed && o.speed.length) {
+      groups.push({
+        key: 'speed',
+        label: 'Fast',
+        hint: '速度档位',
+        values: o.speed,
+        current: state.options.speed,
+        defaultValue: o.defaultSpeed
+      });
+    }
+    if (!groups.length) {
+      return '<div class="empty-options">该模型没有声明额外档位；选择后按助手默认执行。<br />不显示灰死的假控件。</div>';
+    }
+    return groups.map((group) =>
+      '<div class="options-group">' +
+        '<div class="options-label"><span>' + group.label + '</span><span class="hint">' + group.hint + '</span></div>' +
+        '<div class="option-row">' + group.values.map((value) =>
+          '<button class="option-btn ' + (String(group.current) === String(value) ? 'active' : '') + '" data-action="option" data-key="' + group.key + '" data-value="' + value + '">' + effortLabel(value) + '</button>'
+        ).join('') + '</div>' +
+        '<div class="option-current">当前：' + effortLabel(group.current) + (group.defaultValue ? ' · 默认：' + effortLabel(group.defaultValue) : '') + '</div>' +
+      '</div>'
+    ).join('');
+  }
+
+  function renderAgentCol() {
+    return (
+      '<div class="agent-col">' +
+        '<div class="col-title">外部代码助手</div>' +
+        AGENTS.map((agent) =>
+          '<button class="agent-btn ' + (state.agentId === agent.id ? 'active' : '') + '" data-action="agent" data-id="' + agent.id + '" ' + (!agent.ready ? 'disabled' : '') + '>' +
+            '<span class="agent-dot ' + (agent.ready ? 'ready' : '') + '"></span>' +
+            '<span class="min-w-0" style="flex:1;min-width:0;display:flex;flex-direction:column">' +
+              '<span class="agent-name">' + agent.name + '</span>' +
+              '<span class="agent-meta">' + (agent.ready ? agent.meta : '不可用') + '</span>' +
+            '</span>' +
+            (state.agentId === agent.id ? '<span class="agent-check">✓</span>' : '') +
+          '</button>'
+        ).join('') +
+      '</div>'
+    );
+  }
+
+  function renderPermissionCol() {
+    const modes = [
+      { id: 'full', label: '完全访问', desc: '工作区内写文件 / 跑命令免审批' },
+      { id: 'approval', label: '需审批', desc: '写入与命令逐次确认' },
+      { id: 'readonly', label: '只读分析', desc: '拒绝写入与命令' }
+    ];
+    return (
+      '<div class="permission-col">' +
+        '<div class="col-title">权限模式</div>' +
+        modes.map((mode) =>
+          '<button class="permission-btn ' + (state.permission === mode.id ? 'active' : '') + '" data-action="permission" data-id="' + mode.id + '">' +
+            '<b>' + mode.label + '</b><span>' + mode.desc + '</span>' +
+          '</button>'
+        ).join('') +
+        '<div class="rule-box"><b>工作区外操作</b><br />本次同意 / 总是允许 / 不允许；不自动批准，不超时放行。</div>' +
+      '</div>'
+    );
+  }
+
+  function renderErrorBanner() {
+    if (state.mode !== 'error') return '';
+    return (
+      '<div class="error-banner">' +
+        '<span class="grow"><b>保存失败：</b>另一台设备刚改过这个助手的模型设置，已刷新到最新值；请确认后再次操作。本次星标 / 隐藏未生效。</span>' +
+        '<button data-action="retry">重试</button>' +
+      '</div>'
+    );
+  }
+
+  function renderDesktop() {
+    const model = currentModel();
+    const models = visibleModels();
+    const empty = state.mode === 'empty' || !models.length;
+    return (
+      '<div class="window">' +
+        '<div class="window-head">' +
+          '<div>' +
+            '<div class="title">' + (state.host === 'draft' ? '新建 Code 会话' : 'Code 会话 · 给我一个 Markdown 格式的个人简介模板') + '</div>' +
+            '<div class="sub">' + (state.host === 'draft' ? '草稿页使用同一面板；桌面用居中弹层，避免输入条过窄被裁切。' : '会话内使用 AgentModelControl 弹层；中间模型区扩成左右两栏。') + '</div>' +
+          '</div>' +
+          '<div class="grow"></div>' +
+          '<span class="pill green">● 主力电脑在线</span>' +
+          '<span class="pill">Codex · 8 模型</span>' +
+        '</div>' +
+        '<div class="window-body">' +
+          (state.host === 'session'
+            ? '<div class="thread-mock"><div class="msg user">给我一个 Markdown 格式的个人简介模板</div><div class="msg">我会先查看会话技能指引，再给你一份可直接复制的 Markdown 个人简介模板。</div></div>'
+            : '<div class="composer-mock"><div class="line"></div><div class="row"><span class="trigger-btn">＋ 附件</span><span class="trigger-btn">技能：auto</span><span class="trigger-btn">NBotSpace</span><span class="grow"></span><button class="trigger-btn" data-action="open-panel">Codex · GPT-6.2 Sol · Medium ▴</button><span class="trigger-btn">语音</span><span class="trigger-btn">发送 ↑</span></div></div>') +
+          (state.panelOpen
+            ? '<div class="panel">' +
+                '<div class="panel-head">' +
+                  '<div><b>Agent、模型与权限</b><div class="sub">模型和档位来自所选 Agent 本机能力；点模型 / 档位立即生效，弹层保持打开。</div></div>' +
+                  '<button class="icon-btn" data-action="close-panel" aria-label="关闭">×</button>' +
+                '</div>' +
+                '<div class="assumption-row">' +
+                  '<span class="assumption-tag">假设：桌面弹层约 900px，窄屏按视口收缩</span>' +
+                  '<span class="assumption-tag">假设：agy 收藏 / 隐藏按整组生效</span>' +
+                  '<span class="assumption-tag">假设：保存失败回滚并提示</span>' +
+                  '<span class="assumption-tag">假设：草稿页用居中弹层</span>' +
+                '</div>' +
+                renderErrorBanner() +
+                '<div class="panel-grid">' +
+                  renderAgentCol() +
+                  '<div class="model-area">' +
+                    '<div class="model-area-head"><span class="label">模型与档位</span><span class="note">' + agentName(state.agentId) + ' · ' + (models.length + hiddenModels().length) + ' 个模型</span></div>' +
+                    '<div class="model-grid">' +
+                      '<div class="list-col">' +
+                        '<div class="search-box"><span>⌕</span><input id="model-search" aria-label="搜索模型" placeholder="搜索模型…" value="' + state.query.replace(/"/g, '&quot;') + '" /></div>' +
+                        (empty
+                          ? '<div class="empty-state"><span class="big">◇</span><b>该助手暂未返回模型</b>目录为空时不显示猜测模型；可点刷新重新探测。<br /><button class="restore-btn" data-action="retry" style="margin-top:4px">重新探测</button></div>'
+                          : '<div class="model-list">' + models.map(renderModelRow).join('') + '</div>' + renderHiddenGroup()) +
+                      '</div>' +
+                      '<div class="options-col">' +
+                        '<div class="selected-head"><span class="name">' + displayName(model) + (model && isHidden(model) ? '<span class="hidden-badge">已隐藏</span>' : '') + '</span><span class="meta">' + (model ? (model.tag || model.id) : '目录为空') + (model && model.groupLevels ? ' · 底层使用真实 flat 模型 ID' : '') + '</span></div>' +
+                        '<div class="options-scroll">' + optionGroups(model) + '</div>' +
+                        '<div class="save-state ' + (state.mode === 'error' ? 'error' : '') + '">' + (state.mode === 'error' ? '保存失败：已回滚到上一次成功状态' : '点选即生效 · 收藏 / 隐藏按账号保存') + '</div>' +
+                      '</div>' +
+                    '</div>' +
+                  '</div>' +
+                  renderPermissionCol() +
+                '</div>' +
+                '<div class="panel-foot"><span><span class="dot">●</span> 点模型 / 档位立即生效</span><span>点外部或 Esc 关闭</span><span>收藏 / 隐藏保存失败会回滚</span></div>' +
+              '</div>'
+            : '<div style="display:flex;justify-content:center;padding:30px 0"><button class="trigger-btn" data-action="open-panel">重新打开模型选择器</button></div>') +
+        '</div>' +
+      '</div>'
+    );
+  }
+
+  function renderMobile() {
+    const model = currentModel();
+    const models = visibleModels();
+    const empty = state.mode === 'empty' || !models.length;
+    if (!state.panelOpen) {
+      return (
+        '<div class="phone-wrap"><div class="phone">' +
+          '<div class="phone-head"><div class="grow"><b>Code 会话</b><div class="sub">手机 390px · 底部弹层</div></div><button class="icon-btn" data-action="close-panel">×</button></div>' +
+          '<div class="phone-body"><div class="mobile-note">模型选择器已关闭。点下方按钮重新打开。</div><button class="trigger-btn" data-action="open-panel">打开模型选择器</button></div>' +
+        '</div></div>'
+      );
+    }
+    const step1 = state.step === 1;
+    return (
+      '<div class="phone-wrap"><div class="phone">' +
+        '<div class="phone-head">' +
+          '<div class="grow"><b>Agent、模型与权限</b><div class="sub">' + (step1 ? '第 1 步：选模型' : '第 2 步：选档位') + ' · 点选即生效</div></div>' +
+          '<button class="icon-btn" data-action="close-panel" aria-label="关闭">×</button>' +
+        '</div>' +
+        '<div class="phone-body">' +
+          '<div class="mobile-agent-row">' + AGENTS.map((agent) =>
+            '<button class="agent-chip ' + (state.agentId === agent.id ? 'active' : '') + '" data-action="agent" data-id="' + agent.id + '" ' + (!agent.ready ? 'disabled' : '') + '>' + agent.name + '</button>'
+          ).join('') + '</div>' +
+          (step1
+            ? '<div class="step-bar"><b>1/2 选择模型</b><span>' + agentName(state.agentId) + ' · ' + (models.length + hiddenModels().length) + ' 个</span></div>' +
+              '<div class="search-box"><span>⌕</span><input id="model-search" aria-label="搜索模型" placeholder="搜索模型…" value="' + state.query.replace(/"/g, '&quot;') + '" /></div>' +
+              (empty
+                ? '<div class="empty-state"><span class="big">◇</span><b>该助手暂未返回模型</b>目录为空时不显示猜测模型。</div>'
+                : '<div class="mobile-list">' + models.map((m) =>
+                    '<div class="mobile-row ' + ((m.id === state.modelId || (m.groupLevels && groupIdsFor(m).includes(state.modelId))) ? 'active' : '') + '" data-action="select-model" data-id="' + m.id + '">' +
+                      '<div class="grow"><div class="name">' + m.name + (isHidden(m) ? '<span class="hidden-badge">已隐藏</span>' : '') + '</div><div class="meta">' + (m.tag || m.id) + '</div></div>' +
+                      '<div class="row-actions">' +
+                        '<button class="icon-btn star ' + (isFavorite(m) ? 'on' : '') + '" data-action="favorite" data-id="' + m.id + '">★</button>' +
+                        '<button class="icon-btn" data-action="hide" data-id="' + m.id + '">⊘</button>' +
+                      '</div>' +
+                      '<span class="arrow">›</span>' +
+                    '</div>'
+                  ).join('') + '</div>' + renderHiddenGroup()) +
+              '<div class="mobile-note">点模型立即生效并进入档位页；新会话不再显示已隐藏模型，当前会话保留。</div>'
+            : '<div class="step-bar"><b>2/2 档位</b><button data-action="back-step">← 返回模型</button></div>' +
+              '<div class="selected-head"><span class="name">' + displayName(model) + (model && isHidden(model) ? '<span class="hidden-badge">已隐藏</span>' : '') + '</span><span class="meta">' + (model ? (model.tag || model.id) : '') + '</span></div>' +
+              '<div class="mobile-options">' + optionGroups(model) + '</div>' +
+              '<div class="mobile-foot"><button class="back" data-action="back-step">返回模型</button><button class="done" data-action="finish">完成</button></div>'
+          ) +
+        '</div>' +
+      '</div></div>'
+    );
+  }
+
+  function render() {
+    document.documentElement.setAttribute('data-theme', state.theme);
+    document.querySelectorAll('[data-mode]').forEach((btn) => btn.classList.toggle('active', btn.getAttribute('data-mode') === state.mode));
+    document.querySelectorAll('[data-device]').forEach((btn) => btn.classList.toggle('active', btn.getAttribute('data-device') === state.device));
+    document.querySelectorAll('[data-host]').forEach((btn) => btn.classList.toggle('active', btn.getAttribute('data-host') === state.host));
+    const app = document.getElementById('app');
+    app.innerHTML = state.device === 'desktop' ? renderDesktop() : renderMobile();
+    const input = document.getElementById('model-search');
+    if (input) {
+      input.addEventListener('input', (event) => {
+        state.query = event.target.value;
+        if (hasHiddenMatch()) state.hiddenOpen = true;
+        render();
+      });
+      if (document.activeElement && document.activeElement.id === 'model-search') {
+        input.focus();
+        const len = input.value.length;
+        input.setSelectionRange(len, len);
+      }
+    }
+    const toastEl = document.getElementById('toast');
+    if (state.toast) {
+      toastEl.hidden = false;
+      toastEl.className = 'toast' + (state.toast.isError ? ' error' : '');
+      toastEl.textContent = (state.toast.isError ? '✕ ' : '✓ ') + state.toast.message;
+    } else {
+      toastEl.hidden = true;
+    }
+  }
+
+  document.addEventListener('click', (event) => {
+    const target = event.target.closest('[data-action]');
+    if (!target) return;
+    const action = target.getAttribute('data-action');
+    const id = target.getAttribute('data-id');
+    if (action === 'select-model') {
+      selectModel(id);
+      return;
+    }
+    if (action === 'favorite') {
+      event.stopPropagation();
+      togglePreference('favorite', id);
+      return;
+    }
+    if (action === 'hide') {
+      event.stopPropagation();
+      togglePreference('hidden', id);
+      return;
+    }
+    if (action === 'restore') {
+      event.stopPropagation();
+      restoreModel(id);
+      return;
+    }
+    if (action === 'toggle-hidden') {
+      state.hiddenOpen = !state.hiddenOpen;
+      render();
+      return;
+    }
+    if (action === 'option') {
+      selectOption(target.getAttribute('data-key'), target.getAttribute('data-value'));
+      return;
+    }
+    if (action === 'agent') {
+      if (target.disabled) return;
+      setAgent(id);
+      return;
+    }
+    if (action === 'permission') {
+      state.permission = id;
+      toast('权限模式已切换（原型演示，不写入真实会话）');
+      render();
+      return;
+    }
+    if (action === 'close-panel') {
+      state.panelOpen = false;
+      render();
+      return;
+    }
+    if (action === 'open-panel') {
+      state.panelOpen = true;
+      render();
+      return;
+    }
+    if (action === 'retry') {
+      state.mode = 'normal';
+      state.error = null;
+      toast('已重新探测 / 刷新到最新模型设置');
+      render();
+      return;
+    }
+    if (action === 'back-step') {
+      state.step = 1;
+      render();
+      return;
+    }
+    if (action === 'finish') {
+      state.panelOpen = false;
+      state.step = 1;
+      toast('已保存并关闭；下一条消息生效');
+      render();
+      return;
+    }
+  });
+
+  document.addEventListener('click', (event) => {
+    const modeBtn = event.target.closest('[data-mode]');
+    if (modeBtn) {
+      state.mode = modeBtn.getAttribute('data-mode');
+      if (state.mode === 'empty') {
+        state.hiddenOpen = false;
+        state.query = '';
+      }
+      document.querySelectorAll('[data-mode]').forEach((btn) => btn.classList.toggle('active', btn === modeBtn));
+      render();
+      return;
+    }
+    const deviceBtn = event.target.closest('[data-device]');
+    if (deviceBtn) {
+      state.device = deviceBtn.getAttribute('data-device');
+      state.step = 1;
+      state.panelOpen = true;
+      document.querySelectorAll('[data-device]').forEach((btn) => btn.classList.toggle('active', btn === deviceBtn));
+      render();
+      return;
+    }
+    const themeBtn = event.target.closest('[data-theme-toggle]');
+    if (themeBtn) {
+      state.theme = state.theme === 'light' ? 'dark' : 'light';
+      render();
+      return;
+    }
+    const hostBtn = event.target.closest('[data-host]');
+    if (hostBtn) {
+      state.host = hostBtn.getAttribute('data-host');
+      state.panelOpen = true;
+      document.querySelectorAll('[data-host]').forEach((btn) => btn.classList.toggle('active', btn === hostBtn));
+      render();
+    }
+  });
+
+  render();
+</script>
+</body>
+</html>
