@@ -28,6 +28,9 @@ import { BotSchedulePanel } from './BotSchedulePanel';
 import { ComposerBar } from './ComposerBar';
 import { GroupAvatar } from './GroupAvatar';
 import { renderContentWithMentions } from './MentionPicker';
+import { ChatMessageRow } from './message/ChatMessageRow';
+import { useStreamFollow } from '../hooks/useStreamFollow';
+import { copyTextToClipboard } from '../lib/clipboard';
 
 export interface ChatDisplayError {
   userMessage: string;
@@ -88,34 +91,6 @@ function MessageImages({ meta }: { meta: ChatMessageDto['meta'] }) {
   );
 }
 
-/** 复制文本：优先 Clipboard API，桌面/安卓 WebView 不支持时回退到隐藏文本域 */
-async function copyTextToClipboard(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return;
-    } catch {
-      // 继续走下面的回退方案
-    }
-  }
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.opacity = '0';
-  document.body.appendChild(area);
-  area.select();
-  let ok = false;
-  try {
-    ok =
-      typeof document.execCommand === 'function' &&
-      document.execCommand('copy');
-  } finally {
-    document.body.removeChild(area);
-  }
-  if (!ok) throw new Error('copy failed');
-}
-
 export function ChatThread({
   api,
   userRole,
@@ -163,6 +138,17 @@ export function ChatThread({
   const displayAvatarColor: AvatarColor = isBareModel
     ? 'slate'
     : ((primaryBot?.avatarColor as AvatarColor) ?? 'teal');
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const lastUserMessageId =
+    [...messages].reverse().find((msg) => msg.senderType === 'user')?.id ?? null;
+  const lastMessageLength = messages[messages.length - 1]?.content.length ?? 0;
+  const { showPill, onScroll, scrollToBottom } = useStreamFollow({
+    containerRef: scrollRef,
+    contentKey: `${messages.length}:${lastMessageLength}:${streamingText.length}`,
+    resetKey: `${conversation.id}:${lastUserMessageId ?? ''}`,
+    enabled: true,
+  });
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -501,7 +487,12 @@ export function ChatThread({
       )}
 
       {/* 消息滚动流 */}
-      <div className="flex-1 overflow-y-auto px-5 py-3 flex flex-col gap-3.5">
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollRef}
+          onScroll={onScroll}
+          className="flex-1 overflow-y-auto px-5 py-3 flex flex-col gap-3.5"
+        >
         {messages.length === 0 && !streamingText && !isStreaming ? (
           <div className="my-auto text-center flex flex-col items-center gap-2.5 py-8">
             <BotAvatar
@@ -577,34 +568,19 @@ export function ChatThread({
                     </div>
                   </div>
                 ) : (
-                  <div className="self-start max-w-[88%] flex flex-col gap-1">
-                    <span
-                      className="text-xs font-semibold pl-1"
-                      style={{ color: 'var(--link-blue)' }}
-                    >
-                      {msg.senderName ?? botMember?.name ?? 'AI 助手'}
-                    </span>
-                    <div className="flex items-end gap-2">
-                      <BotAvatar
-                        color={
-                          (botMember?.avatarColor as AvatarColor) ??
-                          displayAvatarColor
-                        }
-                        size={28}
-                        label={msg.senderName ?? 'AI 助手'}
-                      />
-                      <div
-                        className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed whitespace-pre-wrap break-words"
-                        style={{
-                          backgroundColor: 'var(--bot-bubble)',
-                          color: 'var(--bot-bubble-text)',
-                        }}
-                      >
-                        <MessageImages meta={msg.meta} />
-                        {msg.content !== IMAGE_ONLY_PLACEHOLDER && msg.content}
-                      </div>
-                    </div>
-                  </div>
+                  <ChatMessageRow
+                    senderName={msg.senderName ?? botMember?.name ?? 'AI 助手'}
+                    avatarColor={
+                      (botMember?.avatarColor as AvatarColor) ??
+                      displayAvatarColor
+                    }
+                    content={
+                      msg.content === IMAGE_ONLY_PLACEHOLDER ? '' : msg.content
+                    }
+                    createdAt={msg.createdAt}
+                  >
+                    <MessageImages meta={msg.meta} />
+                  </ChatMessageRow>
                 )}
 
                 {renderMessageFooter?.(msg)}
@@ -615,15 +591,15 @@ export function ChatThread({
 
         {/* 流式生成中（含首包等待期）气泡 + 一键停止生成 */}
         {(isStreaming || streamingText) && (
-          <div className="self-start max-w-[88%] flex flex-col gap-1.5">
-            <div className="flex items-center gap-2 pl-1">
-              <span
-                className="text-xs font-semibold"
-                style={{ color: 'var(--link-blue)' }}
-              >
-                {streamingBotName ?? primaryBot?.name ?? 'AI 助手'}
-                {streamingText ? '（正在回复）' : '（正在思考...）'}
-              </span>
+          <ChatMessageRow
+            senderName={streamingBotName ?? primaryBot?.name ?? 'AI 助手'}
+            avatarColor={
+              (streamingBotColor as AvatarColor) || displayAvatarColor
+            }
+            content={streamingText || '思考中...'}
+            streaming
+            streamingId={conversation.id}
+            headerExtra={
               <button
                 type="button"
                 onClick={() => void onStop()}
@@ -637,28 +613,8 @@ export function ChatThread({
                 <Square size={10} />
                 <span>停止生成</span>
               </button>
-            </div>
-            <div className="flex items-end gap-2">
-              <BotAvatar
-                color={
-                  streamingBotColor ||
-                  (primaryBot?.avatarColor as AvatarColor) ||
-                  displayAvatarColor
-                }
-                size={28}
-                label={streamingBotName ?? 'AI 助手'}
-              />
-              <div
-                className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed whitespace-pre-wrap break-words"
-                style={{
-                  backgroundColor: 'var(--bot-bubble)',
-                  color: 'var(--bot-bubble-text)',
-                }}
-              >
-                {streamingText || '思考中...'}
-              </div>
-            </div>
-          </div>
+            }
+          />
         )}
 
         {/* 报错提示：家人端严格只展示通俗中文 userMessage，主人端可展开排查详情与重试 */}
@@ -707,6 +663,16 @@ export function ChatThread({
             )}
           </div>
         )}
+        </div>
+        {showPill ? (
+          <button
+            type="button"
+            className="code-scroll-pill"
+            onClick={() => scrollToBottom()}
+          >
+            ↓ 回到底部
+          </button>
+        ) : null}
       </div>
 
       {/* 输入框上方扩展槽（如 @ 助手选择浮层） */}

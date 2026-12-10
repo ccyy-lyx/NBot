@@ -2266,6 +2266,14 @@ export function registerCodeRoutes(
           payload,
           runId: row.run_id,
           providerItemId: row.provider_item_id,
+          itemId:
+            typeof payload.itemId === 'string' ? payload.itemId : null,
+          itemType:
+            typeof payload.itemType === 'string'
+              ? (payload.itemType as CodeStreamEventDto['itemType'])
+              : undefined,
+          offset:
+            typeof payload.offset === 'number' ? payload.offset : undefined,
           parentId: row.parent_id,
           timestamp: toIso(row.created_at),
         };
@@ -2296,13 +2304,28 @@ export function registerCodeRoutes(
         } satisfies CodeStreamReplayDto);
       }
 
+      const conditions = ['code_session_id = $1', 'seq > $2'];
+      const params: unknown[] = [id, query.afterSeq];
+      if (query.kind) {
+        params.push(query.kind);
+        conditions.push(`kind = $${params.length}`);
+      }
+      if (query.runId) {
+        params.push(query.runId);
+        conditions.push(`run_id = $${params.length}`);
+      }
+      if (query.providerItemId) {
+        params.push(query.providerItemId);
+        conditions.push(`provider_item_id = $${params.length}`);
+      }
+      params.push(query.limit + 1);
       const rows = await dbContext.query<CodeSessionEventRow>(
         `SELECT seq, event_id, kind, payload, run_id, provider_item_id, parent_id, created_at
          FROM code_session_events
-         WHERE code_session_id = $1 AND seq > $2
+         WHERE ${conditions.join(' AND ')}
          ORDER BY seq ASC
-         LIMIT $3`,
-        [id, query.afterSeq, query.limit + 1]
+         LIMIT $${params.length}`,
+        params
       );
       const hasMore = rows.length > query.limit;
       const visible = hasMore ? rows.slice(0, query.limit) : rows;

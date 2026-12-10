@@ -31,7 +31,7 @@ const RPC_TIMEOUT_MS = 20_000;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
 const MAX_EVENT_TEXT_BYTES = 64 * 1024;
 const MAX_EVENT_DIFF_BYTES = 256 * 1024;
-const MAX_SUMMARY_DETAIL_CHARS = 8 * 1024;
+const MAX_SUMMARY_DETAIL_BYTES = 8 * 1024;
 const WORKFLOW_PREAMBLE_MARKER = '【NBot 内置编程工作流运行时指令';
 const WORKFLOW_USER_TASK_MARKER = '【主人原始任务指令】';
 const OFFLINE_INTERRUPT_NOTICE =
@@ -81,6 +81,30 @@ export function capStreamContent(
     truncated: true,
     originalBytes: bytes,
   };
+}
+
+/** 按 UTF-8 字节截断摘要；events_json 单项 ≤8KB 的硬约束 */
+export function capSummaryDetail(value: string): {
+  text: string;
+  truncated: boolean;
+} {
+  if (Buffer.byteLength(value, 'utf8') <= MAX_SUMMARY_DETAIL_BYTES) {
+    return { text: value, truncated: false };
+  }
+  const buffer = Buffer.from(value, 'utf8');
+  let end = MAX_SUMMARY_DETAIL_BYTES;
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1;
+  const cut = buffer.subarray(0, end).toString('utf8');
+  return { text: cut, truncated: true };
+}
+
+/** 合并思考 delta 为一条消息摘要；按 UTF-8 字节上限截断，不把全文塞进 events_json */
+export function mergeThoughtDetail(
+  current: string,
+  next: string
+): { text: string; truncated: boolean } {
+  const joined = current && next.startsWith(current) ? next : `${current}${next}`;
+  return capSummaryDetail(joined);
 }
 
 /** 终态正文：优先本轮累计正文，done 的「本轮完成」只当状态不覆盖正文 */
@@ -265,8 +289,15 @@ export class WorkerHub {
   /** 正在流式执行中的会话事件缓冲，在 done/error 时写入 code_messages */
   private readonly sessionBuffers = new Map<
     string,
-    { text: string; events: CodeMessageEventItem[] }
+    {
+      text: string;
+      events: CodeMessageEventItem[];
+      /** 上一条事件类型：text 不写入 events，但会打断 thought 合并 */
+      lastKind?: CodeStreamEventKind;
+    }
   >();
+  /** Hub 侧文本累计长度：Worker offset 基于原始 content，Hub 脱敏/截断后长度会变 */
+  private readonly hubStreamOffsets = new Map<string, number>();
   /** S1：最近一次 Worker 上报的 7 助手能力快照（离线时仍可展示上次已知能力） */
   private lastAgentsStatus: Record<CodeAgentId, CodeAgentStatusDto> | null = null;
   private closed = false;
@@ -731,6 +762,9 @@ export class WorkerHub {
 
       for (const row of interrupted) {
         this.sessionBuffers.delete(row.id);
+        for (const key of this.hubStreamOffsets.keys()) {
+          if (key.startsWith(`${row.id}:`)) this.hubStreamOffsets.delete(key);
+        }
         await this.dbContext.query(
           `INSERT INTO code_messages (code_session_id, sender_type, content)
            VALUES ($1, 'system', $2)`,
@@ -816,6 +850,28 @@ export class WorkerHub {
       typeof payload.providerItemId === 'string'
         ? payload.providerItemId.slice(0, 128)
         : undefined;
+    const itemId =
+      typeof payload.itemId === 'string'
+        ? payload.itemId.slice(0, 128)
+        : providerItemId;
+    const runId =
+      typeof payload.runId === 'string'
+        ? payload.runId.slice(0, 128)
+        : null;
+    const itemType =
+      kind === 'thought'
+        ? ('reasoning' as const)
+        : kind === 'text'
+          ? ('text' as const)
+          : kind === 'diff'
+            ? ('diff' as const)
+            : kind === 'error'
+              ? ('error' as const)
+              : ('tool' as const);
+    const offset =
+      typeof payload.offset === 'number' && Number.isFinite(payload.offset)
+        ? Math.max(0, Math.floor(payload.offset))
+        : undefined;
     const safeToolMeta = toolMeta
       ? {
           ...toolMeta,
@@ -836,32 +892,93 @@ export class WorkerHub {
       buf = { text: '', events: [] };
       this.sessionBuffers.set(sessionId, buf);
     }
+    const previousKind = buf.lastKind;
     const capped = capStreamContent(redactSensitiveText(content), kind, toolKind);
     const contentKind = detectContentKind(capped.text);
     const previewText =
       contentKind === 'text'
         ? capped.text
         : '[二进制/UTF-16 输出，已按附件处理]';
+    // Worker offset 基于原始 content；Hub 会脱敏/截断，必须在广播文本上重新累计。
+    const hubStreamKey = `${sessionId}:${kind}:${itemId ?? 'default'}`;
+    let effectiveOffset = offset;
+    if (isTerminal) {
+      for (const key of this.hubStreamOffsets.keys()) {
+        if (key.startsWith(`${sessionId}:`)) this.hubStreamOffsets.delete(key);
+      }
+    } else if (kind === 'text' || kind === 'thought') {
+      const current = this.hubStreamOffsets.get(hubStreamKey) ?? 0;
+      effectiveOffset = current;
+      this.hubStreamOffsets.set(hubStreamKey, current + capped.text.length);
+    }
     if (
       kind === 'thought' ||
       kind === 'tool_call' ||
       kind === 'diff' ||
       kind === 'error'
     ) {
-      if (buf.events.length < 200) {
+      // 思考 delta 在消息摘要里合并为一条 reasoning；原始 delta 仍逐条落在事件表。
+      if (kind === 'thought') {
+        const last = buf.events[buf.events.length - 1];
+        const canMerge =
+          previousKind === 'thought' &&
+          last?.kind === 'thought' &&
+          (last.providerItemId ?? null) === (providerItemId ?? null) &&
+          (last.runId ?? null) === runId;
+        if (canMerge) {
+          const merged = mergeThoughtDetail(last.detail, previewText);
+          last.detail = merged.text;
+          last.truncated = Boolean(
+            last.truncated || merged.truncated || capped.truncated
+          );
+          last.lastEventId = eventId;
+          last.eventIds = [
+            ...(last.eventIds ?? (last.eventId ? [last.eventId] : [])),
+            eventId,
+          ].slice(0, 20);
+          last.eventCount = (last.eventCount ?? 1) + 1;
+          last.offset = effectiveOffset;
+        } else if (buf.events.length < 200) {
+          const thoughtDetail = capSummaryDetail(previewText);
+          buf.events.push({
+            kind,
+            eventId,
+            providerItemId,
+            runId,
+            itemType,
+            status: 'completed',
+            offset: effectiveOffset,
+            eventIds: [eventId],
+            firstEventId: eventId,
+            lastEventId: eventId,
+            eventCount: 1,
+            detail: thoughtDetail.text,
+            truncated: thoughtDetail.truncated,
+            contentKind,
+            timestamp,
+          });
+        }
+      } else if (buf.events.length < 200) {
+        const toolDetail = capSummaryDetail(previewText);
+        const diffPreview = storedDiffText
+          ? capSummaryDetail(storedDiffText)
+          : null;
         buf.events.push({
           kind,
           eventId,
           providerItemId,
+          runId,
+          itemType,
+          status: safeToolMeta?.status ?? 'completed',
+          offset: effectiveOffset,
           title:
             typeof payload.title === 'string'
-              ? redactSensitiveText(payload.title)
+              ? capSummaryDetail(redactSensitiveText(payload.title)).text
               : undefined,
-          detail: previewText.slice(0, MAX_SUMMARY_DETAIL_CHARS),
+          detail: toolDetail.text,
           commandText: storedCommandText,
-          diffText: storedDiffText
-            ? storedDiffText.slice(0, MAX_SUMMARY_DETAIL_CHARS)
-            : undefined,
+          diffText: diffPreview?.text,
+          truncated: Boolean(toolDetail.truncated || diffPreview?.truncated),
           targetPath:
             typeof payload.targetPath === 'string'
               ? payload.targetPath
@@ -879,6 +996,7 @@ export class WorkerHub {
         );
       }
     }
+    buf.lastKind = kind;
 
     const finalCapped = isTerminal
       ? capStreamContent(
@@ -933,11 +1051,14 @@ export class WorkerHub {
             : {}),
           title:
             typeof payload.title === 'string'
-              ? redactSensitiveText(payload.title)
+              ? capSummaryDetail(redactSensitiveText(payload.title)).text
               : undefined,
           targetPath: payload.targetPath,
           diffText: storedDiffText,
           commandText: storedCommandText,
+          itemId,
+          itemType,
+          offset: effectiveOffset,
           externalSessionRef: extRef ?? undefined,
         };
         await tx.query(
@@ -1063,6 +1184,9 @@ export class WorkerHub {
         typeof payload.providerItemId === 'string'
           ? payload.providerItemId
           : null,
+      itemId: itemId ?? null,
+      itemType,
+      offset: effectiveOffset,
       parentId:
         typeof payload.parentId === 'string' ? payload.parentId : null,
       timestamp,

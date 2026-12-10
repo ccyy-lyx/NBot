@@ -496,6 +496,26 @@ export interface CodeMessageEventItem {
   eventId?: string;
   /** provider 原始条目 ID；同一工具的 started/completed 用它合并 */
   providerItemId?: string;
+  /** 事件所属轮次；旧消息可能缺失 */
+  runId?: string | null;
+  /** 归一后的条目类型；旧消息按 kind + tool 推断 */
+  itemType?: 'reasoning' | 'text' | 'tool' | 'diff' | 'error';
+  /** 工具/思考状态；缺失按 completed，不伪造耗时 */
+  status?: 'running' | 'completed' | 'failed' | 'cancelled';
+  /** 是否仍在流式；仅实时事件使用 */
+  streaming?: boolean;
+  /** 文本已累计长度（UTF-16）；用于流式 offset 校验 */
+  offset?: number;
+  /** 合并后的原始事件 ID（最多 20 条） */
+  eventIds?: string[];
+  /** 合并组第一条原始事件 ID */
+  firstEventId?: string;
+  /** 合并组最后一条原始事件 ID */
+  lastEventId?: string;
+  /** 合并前的 delta 条数；用于「×N」 */
+  eventCount?: number;
+  /** 摘要是否被截断 */
+  truncated?: boolean;
   title?: string;
   detail: string;
   commandText?: string;
@@ -732,6 +752,12 @@ export interface CodeStreamEventDto {
   payload?: Record<string, unknown>;
   runId?: string | null;
   providerItemId?: string | null;
+  /** provider 条目 ID；与 providerItemId 同值时为新版事件 */
+  itemId?: string | null;
+  /** 归一后的条目类型 */
+  itemType?: 'reasoning' | 'text' | 'tool' | 'diff' | 'error';
+  /** 文本已累计长度（UTF-16）；旧事件缺省 */
+  offset?: number;
   parentId?: string | null;
   timestamp: string;
 }
@@ -803,6 +829,12 @@ export const CodeEventsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(200),
   /** 指定事件 ID 时只返回该条（用于按需加载完整输出） */
   eventId: z.string().trim().max(128).optional(),
+  /** 按事件类型过滤；仅允许已知 kind，避免任意值 */
+  kind: z.enum(CODE_STREAM_EVENT_KINDS).optional(),
+  /** 按轮次过滤；旧事件可能为空 */
+  runId: z.string().trim().max(128).optional(),
+  /** 按 provider 条目过滤；旧事件可能为空 */
+  providerItemId: z.string().trim().max(128).optional(),
 });
 export type CodeEventsQuery = z.infer<typeof CodeEventsQuerySchema>;
 
