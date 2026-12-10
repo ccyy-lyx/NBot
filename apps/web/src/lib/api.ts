@@ -906,12 +906,20 @@ export class NBotApiClient {
   public listCodeSessionEvents(
     sessionId: string,
     afterSeq = 0,
-    limit = 200
+    limit = 200,
+    filters?: {
+      kind?: string;
+      runId?: string;
+      providerItemId?: string;
+    }
   ): Promise<CodeStreamReplayDto> {
     const qs = new URLSearchParams({
       afterSeq: String(afterSeq),
       limit: String(limit),
     });
+    if (filters?.kind) qs.set('kind', filters.kind);
+    if (filters?.runId) qs.set('runId', filters.runId);
+    if (filters?.providerItemId) qs.set('providerItemId', filters.providerItemId);
     return this.request(
       `/api/v1/code/sessions/${sessionId}/events?${qs.toString()}`
     );

@@ -50,6 +50,8 @@ import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { CodePlanPanel, type CodePlanStep } from './CodePlanPanel';
 import { CodeMessageProcess } from './CodeMessageProcess';
 import { MessageMarkdown } from './message/MessageMarkdown';
+import { CodeWorkLog } from './message/CodeWorkLog';
+import { CodeThinkingRow } from './message/CodeThinkingRow';
 import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
@@ -704,6 +706,41 @@ export function CodeThread({
                   {CODE_AGENT_DISPLAY_NAMES[activeSession.agentId] ??
                     activeSession.agentId}
                 </span>
+                {msg.events.length > 0 && (
+                  <CodeWorkLog
+                    events={msg.events}
+                    endedAt={msg.createdAt}
+                    onLoadEvent={onLoadEvent}
+                  />
+                )}
+                {msg.events.length > 0 && (
+                  <CodeThinkingRow
+                    api={api}
+                    sessionId={activeSession.id}
+                    events={msg.events}
+                  />
+                )}
+                {onFallbackCursorAgent &&
+                msg.events.some(
+                  (event) =>
+                    event.kind === 'error' &&
+                    (event.detail.includes('CURSOR_NO_ASSISTANT_TEXT') ||
+                      event.detail.includes('未返回助手正文'))
+                ) ? (
+                  <div className="rounded-2xl border px-3 py-2 flex flex-col gap-1.5" style={{ borderColor: 'var(--orange)', backgroundColor: 'var(--orange-soft)' }}>
+                    <div className="text-[10.5px]" style={{ color: 'var(--orange)' }}>
+                      当前 Cursor 通道没有返回正文。可改用 cursor-agent 通道新建会话继续；不会自动重放上一轮已执行的工具。
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onFallbackCursorAgent}
+                      className="self-start inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10.5px] font-bold cursor-pointer"
+                      style={{ backgroundColor: 'var(--ink-btn)', color: 'var(--ink-btn-text)' }}
+                    >
+                      改用 cursor-agent 新建会话
+                    </button>
+                  </div>
+                ) : null}
                 {msg.content.trim() ? (
                   <div
                     className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm leading-relaxed break-words max-w-full"
@@ -715,14 +752,6 @@ export function CodeThread({
                     <MessageMarkdown text={msg.content} />
                   </div>
                 ) : null}
-                {msg.events.length > 0 && (
-                  <CodeMessageProcess
-                    events={msg.events}
-                    endedAt={msg.createdAt}
-                    onLoadEvent={onLoadEvent}
-                    onFallbackCursorAgent={onFallbackCursorAgent}
-                  />
-                )}
               </div>
             );
           })
@@ -755,13 +784,22 @@ export function CodeThread({
                 </button>
               )}
             </div>
-            {liveProcessEvents.length > 0 && (
-              <CodeMessageProcess
+            {liveProcessEvents.some((event) => event.kind !== 'thought') && (
+              <CodeWorkLog
                 events={liveProcessEvents}
                 live
                 onLoadEvent={onLoadEvent}
               />
             )}
+            {streamingThought.trim() && !streamingText ? (
+              <CodeThinkingRow
+                api={api}
+                sessionId={activeSession.id}
+                events={[]}
+                live
+                streamingThought={streamingThought}
+              />
+            ) : null}
             {streamingText && (
               <div
                 className="px-4 py-2.5 rounded-3xl rounded-bl-md text-sm break-words max-w-full"
