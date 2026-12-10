@@ -203,7 +203,7 @@ flowchart LR
 - 新增 `itemId`、`itemType`、`offset`、`runId`（均可选）。
 - Worker 在每个 text delta 上带 `itemId`（provider 的 part/item ID）与累计 `offset`；thought 同理。
 - Hub 原样透传并落 `code_session_events`；对 `text` 继续累计 `buf.text`，对 `thought` 做合并摘要（`eventIds` 最多 20 条，始终更新 `firstEventId`/`lastEventId`/`eventCount`）。
-- 前端：`applyStreamDelta` 按 `itemId` 找到当前流式条目；`offset` 匹配则追加，不匹配则标记 `needsResync` 并在 `done` 后重拉；无 offset 走旧追加。
+- 前端：`applyStreamTextPart` 按 `itemId` 分别维护文本与累计长度；同一 item 内 `offset` 不匹配才标记 `needsResync`，`done` 后重拉；无 offset 走旧追加。
 
 ##### 6.2.5 WS `chat.delta`（可选增强）
 
@@ -257,7 +257,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | 样例 10（Code Markdown / 思考折叠 / 工作日志） | `MessageMarkdown` 单测与组件测试；`workerHub` 集成测试；`CodeThread` 组件测试 | 80 个 thought delta → 1 条「已思考（×12 或实际数）」；工作日志在正文前；表格/代码块渲染；未闭合围栏不闪；复制内容正确 | 1280/1440/1920 与 390px 真机视觉；深色对比度 |
 | 样例 11（Chat 全宽 / 群聊 Markdown） | `ChatThread` 组件测试；`MessageMarkdown` 表格/代码块测试 | 助手全宽 + 头像名字；用户气泡；表格/代码块不撑破；两个助手身份清晰 | 群聊滚动、手机输入法、长消息阅读 |
-| 样例 14（流式中断 / 重复 / 旧消息） | Hub 集成测试 + 前端 `applyStreamDelta` 单测 | offset 不匹配触发 resync；重复事件不重复；旧 40 个 thought 合并为 1；旧工具降级文本行 | 真实 WS 断网 10 秒的时序 |
+| 样例 14（流式中断 / 重复 / 旧消息） | Hub 集成测试 + 前端 `applyStreamTextPart` 单测 | offset 不匹配触发 resync；重复事件不重复；旧 40 个 thought 合并为 1；旧工具降级文本行 | 真实 WS 断网 10 秒的时序 |
 | 样例 15（Chat 群聊） | `ChatThread` 组件测试 | 头像/名字、顺序、Markdown、滚动 | 390px 真机 |
 | 样例 16（长过程 / 失败） | `CodeWorkLog` 单测 + `workerHub` 集成 | 失败红标、结果卡入口、计数不伪造 | 长日志展开性能 |
 

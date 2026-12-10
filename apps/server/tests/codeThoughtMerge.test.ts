@@ -13,6 +13,7 @@ import {
   type TurnInput,
 } from '@nbot/worker';
 import { createApp } from '../src/app.js';
+import { capSummaryDetail } from '../src/ws/workerHub.js';
 
 async function waitFor<T>(
   fn: () => Promise<T | null | undefined>,
@@ -28,6 +29,12 @@ async function waitFor<T>(
 }
 
 describe('Code 思考 delta 合并为一条消息摘要', () => {
+  it('按 UTF-8 字节截断摘要，中文不会膨胀到 24KB', () => {
+    const capped = capSummaryDetail('中'.repeat(4000));
+    expect(Buffer.byteLength(capped.text, 'utf8')).toBeLessThanOrEqual(8 * 1024);
+    expect(capped.truncated).toBe(true);
+  });
+
   it('80 个 thought delta 落库后只有 1 条 reasoning，事件表仍保留 80 条', async () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-thought-merge-'));
     const demoRepo = path.join(tmpBase, 'demo-repo');
@@ -86,6 +93,18 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
               { runId: 'run-thought-1', providerItemId: 'part-thought-1' }
             );
           }
+          yield normalizeAgentEvent(
+            { kind: 'text', content: '普通正文' },
+            { runId: 'run-thought-1', providerItemId: 'part-text-1' }
+          );
+          yield normalizeAgentEvent(
+            { kind: 'text', content: ' Bearer sk-secret-123' },
+            { runId: 'run-thought-1', providerItemId: 'part-text-1' }
+          );
+          yield normalizeAgentEvent(
+            { kind: 'text', content: ' 结束' },
+            { runId: 'run-thought-1', providerItemId: 'part-text-1' }
+          );
           yield normalizeAgentEvent(
             { kind: 'done', content: '本轮完成' },
             { runId: 'run-thought-1' }
@@ -204,6 +223,23 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
       expect(replayItems[0].itemId).toBe('part-thought-1');
       expect(replayItems[1].offset).toBe('思考段落01'.length);
       expect(replayItems[79].content).toBe('思考段落80');
+
+      const textReplay = await bundle.app.inject({
+        method: 'GET',
+        url: `/api/v1/code/sessions/${sessionId}/events?kind=text&runId=run-thought-1&providerItemId=part-text-1&limit=500`,
+        headers: auth,
+      });
+      expect(textReplay.statusCode).toBe(200);
+      const textItems = textReplay.json().data.items as Array<Record<string, unknown>>;
+      expect(textItems).toHaveLength(3);
+      expect(textItems[0].offset).toBe(0);
+      expect(textItems[1].offset).toBe(String(textItems[0].content ?? '').length);
+      expect(textItems[2].offset).toBe(
+        String(textItems[0].content ?? '').length +
+          String(textItems[1].content ?? '').length
+      );
+      expect(JSON.stringify(textItems)).not.toContain('sk-secret-123');
+      expect(JSON.stringify(textItems)).toContain('[REDACTED]');
     } finally {
       if (worker) await worker.stop().catch(() => undefined);
       await bundle.close().catch(() => undefined);

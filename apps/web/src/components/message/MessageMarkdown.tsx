@@ -13,6 +13,7 @@ import {
 import ReactMarkdown from 'react-markdown';
 import type { PluggableList } from 'unified';
 import remarkGfm from 'remark-gfm';
+import remarkBreaks from 'remark-breaks';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import rehypeHighlight from 'rehype-highlight';
 import {
@@ -46,7 +47,7 @@ const sanitizeSchema = {
   },
 };
 
-const REMARK_PLUGINS: PluggableList = [remarkGfm];
+const REMARK_PLUGINS: PluggableList = [remarkGfm, remarkBreaks];
 const REHYPE_PLUGINS: PluggableList = [
   [rehypeSanitize, sanitizeSchema],
   rehypeHighlight,
@@ -55,7 +56,7 @@ const REHYPE_PLUGINS: PluggableList = [
 function isSafeHref(href: string | undefined): boolean {
   if (!href) return false;
   if (href.startsWith('//')) return false;
-  return /^(https?:|mailto:|#|\/|\.{1,2}\/)/i.test(href);
+  return /^(https?:|#|\/|\.{1,2}\/)/i.test(href);
 }
 
 function isSafeImage(src: string | undefined): boolean {

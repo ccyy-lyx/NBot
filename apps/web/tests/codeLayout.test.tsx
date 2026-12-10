@@ -87,7 +87,7 @@ const agentMessage: CodeMessageDto = {
 
 const api = { uploadCodeAttachment: vi.fn() } as unknown as NBotApiClient;
 
-function renderThread() {
+function renderThread(overrides: Record<string, unknown> = {}) {
   return render(
     <CodeThread
       api={api}
@@ -109,6 +109,7 @@ function renderThread() {
       onUpdateSettings={vi.fn()}
       onRevokeRule={vi.fn()}
       onInjectWorkflow={vi.fn()}
+      {...overrides}
     />
   );
 }
@@ -144,5 +145,41 @@ describe('M4 Code 全宽布局与过程顺序', () => {
     const bubble = container.querySelector('.rounded-3xl.rounded-br-md');
     expect(bubble).toBeTruthy();
     expect(bubble?.textContent).toContain('检查项目结构');
+  });
+
+  it('正文开始流式后隐藏思考预览', () => {
+    const { container } = renderThread({
+      messages: [ownerMessage],
+      streamingText: '### 正在输出\n\n第一段',
+      streamingThought: '先复现两个失败用例。',
+      activeSession: { ...session, status: 'running' },
+    });
+    expect(container.querySelector('.code-thinking')).toBeNull();
+    expect(container.querySelector('.message-markdown')).toBeTruthy();
+  });
+
+  it('system 错误轮也能看到 Cursor 回退入口', () => {
+    const systemMessage = {
+      ...agentMessage,
+      id: 'msg-system-error',
+      senderType: 'system' as const,
+      content: '当前 Cursor 通道未返回助手正文',
+      events: [
+        {
+          kind: 'error' as const,
+          eventId: 'err-1',
+          detail: 'CURSOR_NO_ASSISTANT_TEXT：当前 Cursor 通道未返回助手正文',
+          timestamp: '2026-12-10T00:00:06.000Z',
+        },
+      ],
+    };
+    renderThread({
+      messages: [systemMessage],
+      onFallbackCursorAgent: vi.fn(),
+    });
+    expect(
+      screen.getByRole('button', { name: /改用 cursor-agent 新建会话/ })
+    ).toBeTruthy();
+    expect(document.querySelector('.code-worklog')).toBeTruthy();
   });
 });

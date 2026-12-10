@@ -60,11 +60,13 @@ function toolKind(row: ToolRow): WorkItemKind {
 
 function toolLabel(row: ToolRow): string {
   const raw =
-    row.kind === 'mcp'
-      ? [row.tool?.server, row.tool?.name ?? row.title].filter(Boolean).join(' · ')
-      : row.kind === 'file'
-        ? row.targetPath ?? row.title
-        : row.title || row.tool?.name || '工具';
+    row.kind === 'error'
+      ? row.title || '错误'
+      : row.kind === 'mcp'
+        ? [row.tool?.server, row.tool?.name ?? row.title].filter(Boolean).join(' · ')
+        : row.kind === 'file'
+          ? row.targetPath ?? row.title
+          : row.title || row.tool?.name || '工具';
   return raw.length > 140 ? `${raw.slice(0, 137)}…` : raw;
 }
 
@@ -109,7 +111,7 @@ export function buildWorkLog(
     items.push({
       id: key,
       kind: toolKind(row),
-      label: toolLabel(row),
+      label: row.tool ? toolLabel(row) : `${toolLabel(row)}（旧记录）`,
       detail: row.detail,
       status: row.status,
       timestamp: row.timestamp,
@@ -157,7 +159,6 @@ export function buildWorkLog(
   if (commands > 0) parts.push(`运行 ${commands} 条命令`);
   if (filePaths.size > 0) parts.push(`修改 ${filePaths.size} 个文件`);
   if (other > 0) parts.push(`${other} 个其他操作`);
-  if (failed > 0) parts.push(`${failed} 个失败`);
 
   return {
     items,

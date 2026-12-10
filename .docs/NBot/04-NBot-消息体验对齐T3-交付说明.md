@@ -66,13 +66,13 @@
 - `[自动]` `.` → `npm run lint`
   - 退出码：`0`｜结果摘要：ESLint 无阻塞错误。
 - `[自动]` `.` → `npm test`
-  - 退出码：`0`｜结果摘要：`Test Files 77 passed (77)`、`Tests 311 passed (311)`。
+  - 退出码：`0`｜结果摘要：`Test Files 77 passed (77)`、`Tests 317 passed (317)`。
 - `[自动]` `.` → `npm run build`（本机需把 `TEMP`/`TMP` 指向 `tmp/esbuild-temp`，绕开 esbuild 临时文件锁）
   - 退出码：`0`｜结果摘要：shared / worker / server / web 全部构建成功；Web 产物 `apps/web/dist/` 生成。
-  - 体积提示：`code-workbench` 约 `521.62 kB`（gzip `154.75 kB`），Vite 提示 >500KB；不阻塞构建，M6 记录为后续拆分候选。
+  - 体积提示：`code-workbench` 约 `517.06 kB`（gzip `153.32 kB`），Vite 提示 >500KB；不阻塞构建，M6 记录为后续拆分候选。
 - `[自动]` `.` → `python -B .agents/skills/wf-review/scripts/preflight.py`
   - 结果摘要：机械红线命中 `0 / 0`；扫描到 untracked 的 `2026-12-10-回复内嵌过程区-效果图.html`（非本批产出，未纳入提交）。
-- **内部双轴自审摘要**：独立只读审查子代理已启动，结论待回填；当前自测无阻塞。
+- **内部双轴自审摘要**：独立只读审查子代理已完成，结论「无阻塞」；审查提出的 6 项重要问题（多 text part 流式、Hub offset 失真、思考摘要拼接、8KB 字节截断、旧文本换行、system error/Cursor 回退）已回修并补测试；`preflight.py` 机械命中 `0 / 0`。
 - **⚠️ 无法仅凭自动化命令验证的项（须人工实机确认）**：
   - 真实 Codex / Cursor / Chat 群聊的视觉排版、390px 与深浅色对比、hover 复制/时间、代码块横向滚动手感。
   - 真实 100+ 轮长会话滚动/流式/展开是否卡顿。

@@ -73,7 +73,7 @@ export function CodeThinkingRow({
           className={`code-thinking-preview${live ? ' shimmer' : ''}`}
           title={preview}
         >
-          {preview || '正在思考'}
+          {preview || (live ? '正在思考' : '')}
         </span>
         <span className="code-thinking-status">
           {live ? '正在思考' : `已思考（×${count}）`}

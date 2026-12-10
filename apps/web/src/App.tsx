@@ -71,7 +71,7 @@ import {
 import { useTheme } from './hooks/useTheme';
 import { useCodeSendQueue } from './hooks/useCodeSendQueue';
 import { ApiClientError, type NBotApiClient } from './lib/api';
-import { applyStreamDelta } from './lib/codeEvents';
+import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
 import {
   registerNotificationClickHandler,
   showApprovalNotification,
@@ -273,8 +273,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   // 记录已收尾与最新看到的 streamId，防止 HTTP 201 回执晚于快速 WS chat.done/chat.error 复活「思考中...」气泡
   const settledStreamIdRef = useRef<Record<string, number>>({});
   const latestStreamIdRef = useRef<Record<string, number>>({});
-  /** Code 文本流当前 itemId；offset 校验与 done 后清理 */
-  const codeStreamItemRef = useRef<Record<string, string | undefined>>({});
+  /** Code 文本流按 itemId 分段的累计状态；offset 校验与 done 后清理 */
+  const codeStreamPartsRef = useRef<Record<string, StreamTextState>>({});
   // 按会话递增协作态版本号，丢弃晚到的 GET /collab 过期响应防止覆盖实时 WS 状态
   const collabVersionRef = useRef<Record<string, number>>({});
 
@@ -1079,7 +1079,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         ...prev,
         [targetSid]: res.concurrentWarningCount,
       }));
-      delete codeStreamItemRef.current[targetSid];
+      delete codeStreamPartsRef.current[targetSid];
       setCodeStreamBySession((prev) => ({ ...prev, [targetSid]: '' }));
       setCodeThoughtBySession((prev) => ({ ...prev, [targetSid]: '' }));
       setCodeSessions((prev) =>
@@ -1234,7 +1234,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeWorkflowSkills(BUILTIN_WORKFLOW_SKILLS);
     setCodeStreamBySession({});
     setCodeThoughtBySession({});
-    codeStreamItemRef.current = {};
+    codeStreamPartsRef.current = {};
     setCodeDraftBySession({});
     setCodeSkillBySession({});
     setCodeErrorBySession({});
@@ -1691,22 +1691,24 @@ export function AppContent({ initialPath }: AppRouterProps) {
             });
           }
           if (kind === 'text') {
-            setCodeStreamBySession((prev) => {
-              const applied = applyStreamDelta(prev[sid] ?? '', codeStreamItemRef.current[sid], {
-                content,
-                itemId,
-                offset,
-              });
-              if (applied.itemId) codeStreamItemRef.current[sid] = applied.itemId;
-              return { ...prev, [sid]: applied.text };
+            const state = codeStreamPartsRef.current[sid] ?? createStreamTextState();
+            const next = applyStreamTextPart(state, {
+              content,
+              itemId,
+              offset,
             });
+            codeStreamPartsRef.current[sid] = next;
+            setCodeStreamBySession((prev) => ({
+              ...prev,
+              [sid]: streamTextOf(next),
+            }));
           } else if (kind === 'thought') {
             setCodeThoughtBySession((prev) => ({
               ...prev,
               [sid]: (prev[sid] ?? '') + content,
             }));
           } else if (kind === 'done' || kind === 'error') {
-            delete codeStreamItemRef.current[sid];
+            delete codeStreamPartsRef.current[sid];
             setCodeStreamBySession((prev) => {
               const next = { ...prev };
               delete next[sid];
@@ -2545,6 +2547,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   return next;
                 });
                 setCodeStreamBySession((prev) => {
+                  const next = { ...prev };
+                  delete next[sid];
+                  return next;
+                });
+                delete codeStreamPartsRef.current[sid];
+                setCodeThoughtBySession((prev) => {
                   const next = { ...prev };
                   delete next[sid];
                   return next;

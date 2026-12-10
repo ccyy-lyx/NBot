@@ -80,6 +80,20 @@ describe('MessageMarkdown', () => {
     expect(container.querySelector('img[src^="http:"]')).toBeNull();
   });
 
+  it('旧纯文本单换行保留为换行', () => {
+    const { container } = render(
+      <MessageMarkdown text={'第一行\n第二行'} />
+    );
+    expect(container.querySelector('br')).toBeTruthy();
+  });
+
+  it('Markdown 的 http 图片不渲染', () => {
+    const { container } = render(
+      <MessageMarkdown text={'![x](http://x.test/a.png)'} />
+    );
+    expect(container.querySelector('img')).toBeNull();
+  });
+
   it('未闭合围栏在流式时先按纯文本展示', () => {
     const { container } = render(
       <MessageMarkdown text={'```ts\nconst a = 1;'} isStreaming />

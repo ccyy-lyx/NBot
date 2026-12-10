@@ -49,7 +49,6 @@ import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
 import { CodePlanPanel, type CodePlanStep } from './CodePlanPanel';
-import { CodeMessageProcess } from './CodeMessageProcess';
 import { MessageMarkdown } from './message/MessageMarkdown';
 import { CodeWorkLog } from './message/CodeWorkLog';
 import { CodeThinkingRow } from './message/CodeThinkingRow';
@@ -643,7 +642,10 @@ export function CodeThread({
               点击右上角主力电脑状态胶囊，选择已授权本地项目与任意就绪外部助手即可开始远程开发。
             </p>
           </div>
-        ) : normalizedMessages.length === 0 && !streamingText ? (
+        ) : normalizedMessages.length === 0 &&
+          !streamingText &&
+          !streamingThought &&
+          !isRunning ? (
           <div className="my-auto text-center flex flex-col items-center gap-2 py-8">
             <p className="text-sm font-semibold">{activeSession.title}</p>
             <p className="text-xs max-w-sm" style={{ color: 'var(--muted)' }}>
@@ -655,7 +657,7 @@ export function CodeThread({
             if (msg.senderType === 'system') {
               if (!msg.content.trim() && msg.events.length === 0) return null;
               return (
-                <div key={msg.id} className="self-center flex flex-col items-center gap-1.5 max-w-[90%]">
+                <div key={msg.id} className="self-center w-full flex flex-col items-center gap-1.5 max-w-[90%]">
                   {msg.content.trim() ? (
                     <div
                       className="text-xs px-3 py-1.5 rounded-full"
@@ -668,11 +670,39 @@ export function CodeThread({
                     </div>
                   ) : null}
                   {msg.events.length > 0 ? (
-                    <CodeMessageProcess
+                    <CodeWorkLog
                       events={msg.events}
                       endedAt={msg.createdAt}
                       onLoadEvent={onLoadEvent}
                     />
+                  ) : null}
+                  {msg.events.length > 0 ? (
+                    <CodeThinkingRow
+                      api={api}
+                      sessionId={activeSession.id}
+                      events={msg.events}
+                    />
+                  ) : null}
+                  {onFallbackCursorAgent &&
+                  msg.events.some(
+                    (event) =>
+                      event.kind === 'error' &&
+                      (event.detail.includes('CURSOR_NO_ASSISTANT_TEXT') ||
+                        event.detail.includes('未返回助手正文'))
+                  ) ? (
+                    <div className="self-start rounded-2xl border px-3 py-2 flex flex-col gap-1.5" style={{ borderColor: 'var(--orange)', backgroundColor: 'var(--orange-soft)' }}>
+                      <div className="text-[10.5px]" style={{ color: 'var(--orange)' }}>
+                        当前 Cursor 通道没有返回正文。可改用 cursor-agent 通道新建会话继续；不会自动重放上一轮已执行的工具。
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onFallbackCursorAgent}
+                        className="self-start inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10.5px] font-bold cursor-pointer"
+                        style={{ backgroundColor: 'var(--ink-btn)', color: 'var(--ink-btn-text)' }}
+                      >
+                        改用 cursor-agent 新建会话
+                      </button>
+                    </div>
                   ) : null}
                 </div>
               );

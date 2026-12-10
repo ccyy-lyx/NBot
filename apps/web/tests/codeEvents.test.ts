@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { CodeMessageEventItem } from '@nbot/shared';
 import {
-  applyStreamDelta,
+  applyStreamTextPart,
+  createStreamTextState,
   joinThoughtChunks,
   normalizeLegacyEvents,
+  streamTextOf,
 } from '../src/lib/codeEvents';
 
 const base = '2026-12-10T10:00:00.000Z';
@@ -80,40 +82,40 @@ describe('Code 流式事件归一', () => {
   });
 });
 
-describe('applyStreamDelta', () => {
+describe('applyStreamTextPart', () => {
+  it('同一 item 内按 offset 追加', () => {
+    let state = createStreamTextState();
+    state = applyStreamTextPart(state, { content: '你好', itemId: 'p1', offset: 0 });
+    state = applyStreamTextPart(state, { content: '世界', itemId: 'p1', offset: 2 });
+    expect(streamTextOf(state)).toBe('你好世界');
+    expect(state.needsResync).toBe(false);
+  });
+
+  it('新 text part 从 0 开始时允许切换，并按出现顺序拼接', () => {
+    let state = createStreamTextState();
+    state = applyStreamTextPart(state, { content: '第一段', itemId: 'p1', offset: 0 });
+    state = applyStreamTextPart(state, { content: '第二段', itemId: 'p2', offset: 0 });
+    state = applyStreamTextPart(state, { content: '继续', itemId: 'p2', offset: 3 });
+    expect(streamTextOf(state)).toBe('第一段第二段继续');
+    expect(state.needsResync).toBe(false);
+  });
+
+  it('同一条目 offset 不匹配时保留原文，标记 resync', () => {
+    let state = createStreamTextState();
+    state = applyStreamTextPart(state, { content: '你好', itemId: 'p1', offset: 0 });
+    state = applyStreamTextPart(state, { content: '世界', itemId: 'p1', offset: 1 });
+    expect(streamTextOf(state)).toBe('你好');
+    expect(state.needsResync).toBe(true);
+    // resync 后不再盲拼，等 done 重拉
+    state = applyStreamTextPart(state, { content: '世界', itemId: 'p1', offset: 2 });
+    expect(streamTextOf(state)).toBe('你好');
+  });
+
   it('没有 offset 时按旧逻辑追加', () => {
-    expect(applyStreamDelta('你好', undefined, { content: '，世界' })).toEqual({
-      text: '你好，世界',
-      itemId: undefined,
-      needsResync: false,
-    });
-  });
-
-  it('offset 匹配时追加并记录 itemId', () => {
-    expect(
-      applyStreamDelta('你好', 'p1', {
-        content: '世界',
-        itemId: 'p1',
-        offset: 2,
-      })
-    ).toEqual({ text: '你好世界', itemId: 'p1', needsResync: false });
-  });
-
-  it('offset 不匹配或 itemId 变化时不追加，标记 resync', () => {
-    expect(
-      applyStreamDelta('你好', 'p1', {
-        content: '世界',
-        itemId: 'p1',
-        offset: 1,
-      })
-    ).toEqual({ text: '你好', itemId: 'p1', needsResync: true });
-    expect(
-      applyStreamDelta('你好', 'p1', {
-        content: '世界',
-        itemId: 'p2',
-        offset: 2,
-      })
-    ).toEqual({ text: '你好', itemId: 'p1', needsResync: true });
+    let state = createStreamTextState();
+    state = applyStreamTextPart(state, { content: '你好' });
+    state = applyStreamTextPart(state, { content: '世界' });
+    expect(streamTextOf(state)).toBe('你好世界');
   });
 });
 

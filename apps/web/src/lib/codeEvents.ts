@@ -95,42 +95,48 @@ export interface StreamDeltaInput {
   offset?: number;
 }
 
-export interface StreamDeltaResult {
-  text: string;
-  itemId?: string;
+export interface StreamTextState {
+  /** 按首次出现顺序保存 itemId，最终正文按此顺序拼接 */
+  order: string[];
+  /** itemId -> 该条目已累计文本 */
+  parts: Record<string, string>;
+  /** 当前正在写入的 itemId */
+  currentItemId?: string;
+  /** 是否发生 offset 断层；done 后由消息接口重拉 */
   needsResync: boolean;
+}
+
+export function createStreamTextState(): StreamTextState {
+  return { order: [], parts: {}, needsResync: false };
+}
+
+/** 把各 item 的文本按出现顺序拼成最终正文 */
+export function streamTextOf(state: StreamTextState): string {
+  return state.order.map((key) => state.parts[key] ?? '').join('');
 }
 
 /**
  * 应用一次 text 增量。
- * - 没有 offset（旧 Worker）：按现状追加；
- * - offset 与当前文本长度不一致，或 itemId 变化：不追加，标记 resync；
- * - 正常：追加并记录 itemId。
+ * - offset 按 itemId 分别累计：同一 item 内必须匹配；
+ * - itemId 变化且 offset=0 时视为新段落，允许切换（OpenCode 多 text part）；
+ * - 没有 offset（旧 Worker）直接追加到当前 item；
+ * - 真正断层时保留 needsResync，done 后重拉，不盲拼。
  */
-export function applyStreamDelta(
-  currentText: string,
-  currentItemId: string | undefined,
+export function applyStreamTextPart(
+  state: StreamTextState,
   delta: StreamDeltaInput
-): StreamDeltaResult {
-  const nextItemId = delta.itemId ?? currentItemId;
-  if (delta.offset === undefined) {
-    return {
-      text: currentText + delta.content,
-      itemId: nextItemId,
-      needsResync: false,
-    };
+): StreamTextState {
+  if (state.needsResync) return state;
+  const key = delta.itemId ?? state.currentItemId ?? '__default__';
+  const current = state.parts[key] ?? '';
+  if (delta.offset !== undefined && current.length !== delta.offset) {
+    return { ...state, needsResync: true };
   }
-  const mismatch =
-    (currentItemId !== undefined &&
-      delta.itemId != null &&
-      delta.itemId !== currentItemId) ||
-    currentText.length !== delta.offset;
-  if (mismatch) {
-    return { text: currentText, itemId: currentItemId, needsResync: true };
-  }
+  const order = state.order.includes(key) ? state.order : [...state.order, key];
   return {
-    text: currentText + delta.content,
-    itemId: nextItemId,
+    order,
+    parts: { ...state.parts, [key]: current + delta.content },
+    currentItemId: key,
     needsResync: false,
   };
 }

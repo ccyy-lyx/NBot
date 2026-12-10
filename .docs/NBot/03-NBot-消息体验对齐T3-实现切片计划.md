@@ -58,7 +58,7 @@
 | M3 | Code 过程 | 工作日志与思考折叠 | `apps/web` | M1、M2 | 正文前一行工作日志；执行中一行思考首句 +「正在思考」；结束后「已思考（×N）」；展开看命令/文件/搜索/MCP/错误与思考全文（样例 10、14、16） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `apps/web/tests` 155/155 · 构建通过（code-workbench 154.49KB gzip，>500KB 警告留 M6） |
 | M4 | Code 布局 | 全宽布局、hover 元信息与跟随滚动 | `apps/web` | M3 | Code 助手全宽无气泡、作者名隐藏；hover 出复制/时间；上滚不被拉回并出现「回到底部」；390px 不横向溢出（样例 10、14） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `apps/web/tests` 160/160 · 构建通过（code-workbench 155.22KB gzip，>500KB 警告留 M6） |
 | M5 | Chat 消息 | 助手全宽 Markdown 与流式 | `apps/web` | M2、M4（复用组件） | Chat 助手全宽、头像与名字保留；用户消息仍是气泡；表格/代码块正常；群聊两个助手身份清晰；手机不溢出（样例 11、15） | 自测通过 | 2026-12-10 · `typecheck/lint` 全绿 · `apps/web/tests` 163/163 · 构建通过（code-workbench 154.55KB gzip，>500KB 警告留 M6） |
-| M6 | 收口 | 性能、回归与交付 | `apps/web` + 文档 | M1～M5 | 100+ 轮滚动/流式/展开不卡；深浅色、390px、断线、旧消息全部回归；全套测试绿；交付说明；可选补 `chat.delta` offset（Q-11）（样例 10、11、14、15、16，回归 8、11、13） | 待人工测试 | 2026-12-10 · `typecheck/lint` 全绿 · `npm test` 77 文件 / 311 用例全绿 · `npm run build` 全 workspace 通过（Web `code-workbench` 154.75KB gzip 警告） · 人工视觉/100+ 轮待验收 |
+| M6 | 收口 | 性能、回归与交付 | `apps/web` + 文档 | M1～M5 | 100+ 轮滚动/流式/展开不卡；深浅色、390px、断线、旧消息全部回归；全套测试绿；交付说明；可选补 `chat.delta` offset（Q-11）（样例 10、11、14、15、16，回归 8、11、13） | 待人工测试 | 2026-12-10 · `typecheck/lint` 全绿 · `npm test` 77 文件 / 317 用例全绿 · `npm run build` 全 workspace 通过（Web `code-workbench` 153.32KB gzip 警告） · 人工视觉/100+ 轮待验收 |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
@@ -66,7 +66,7 @@
 | --- | --- |
 | 最近停机模块与切片 | M6 性能、回归与交付（待人工测试） |
 | 当前验收状态 | `待人工测试` |
-| 当前关联审查报告状态 | `未触发`（触发 `wf-review` 后记 `通过 / 不通过 + 日期`） |
+| 当前关联审查报告状态 | `通过（2026-12-10 独立只读审查：无阻塞；6 项重要已回修并补测）` |
 | 本轮改动摘要与人工前置项 | 全量回归与交付说明；人工项：真实 Codex/Cursor/Chat 群聊视觉、390px/深浅色、100+ 轮滚动、断网恢复、Cursor fallback |
 | 已启用外部降级占位 / 遗留说明 | `chat.delta` offset 未启用（Q-11）；数学/Mermaid 不支持；虚拟列表未启用；构建 TEMP 需指向 `tmp/esbuild-temp`；>500KB chunk 警告留后续拆分 |
 | 下一轮续跑入口 | 用户人工验收（M6）；若需修复，按 `wf-execute` 分支 A 原地修 |
@@ -144,8 +144,8 @@
      | Worker | `packages/worker/src/runtime/types.ts`、`packages/worker/src/client.ts` | 事件带 `itemId` / `itemType` / `offset` / `runId`；旧 runtime 缺省允许 |
      | Hub | `apps/server/src/ws/workerHub.ts` → `handleCodeStream`、`sessionBuffers` | 合并 thought 摘要；透传 offset；保持终态正文规则 |
      | Hub | `apps/server/src/routes/code.ts` → events 路由 | 按 `kind/runId/providerItemId` 过滤；分页与单条读取不变 |
-     | Web | `apps/web/src/lib/codeEvents.ts`（新增） | `normalizeLegacyEvents` 合并旧 thought；`applyStreamDelta` offset 校验 |
-     | Web | `apps/web/src/App.tsx` | `code.stream` 的 text/thought 走 `applyStreamDelta`；offset 不匹配标记 resync，`done` 后重拉 |
+     | Web | `apps/web/src/lib/codeEvents.ts`（新增） | `normalizeLegacyEvents` 合并旧 thought；`applyStreamTextPart` 按 item 校验 offset |
+     | Web | `apps/web/src/App.tsx` | `code.stream` 的 text 按 item 分段应用；offset 不匹配标记 resync，`done` 后重拉 |
      | Web | `apps/web/src/components/CodeThread.tsx` | 仅接旧消息归一（`normalizeLegacyEvents`），不改样式/布局 |
      | 测试 | `packages/worker/tests/*`、`apps/server/tests/codeCore.test.ts`、`apps/web/tests/codeEvents.test.ts`（新增） | 覆盖合并、过滤、offset、旧消息 |
 
@@ -177,7 +177,7 @@
    - 观察接缝：Hub 落库后的 `code_messages.events_json`、`code_session_events` 查询、前端归一函数输出、WS payload。
    - **前提**同一 run 同一 `providerItemId` 的 80 个 thought delta，**操作**走完一轮 `done`，**预期**`events_json` 只有 1 条 thought，`eventCount=80`，`detail` ≤8KB，`eventIds` ≤20，`firstEventId/lastEventId` 正确；事件表仍有 80 条原始 thought；旧 UI 的思考卡从 80 条碎块变为 1 条合并预览。
    - **前提**旧消息 40 个 thought 碎块且无 `providerItemId`，**操作**调用 `normalizeLegacyEvents` 并打开旧会话，**预期**合并为 1 条、顺序不变、无多余空行；旧 UI 的思考卡显示 1 条合并预览；工具事件不被合并进思考。
-   - **前提** text delta 的 offset 依次为 0/5/10，**操作**`applyStreamDelta` 与 App.tsx 流式应用，**预期**文本精确拼接；offset 不匹配（如 8）→ `needsResync=true` 且不追加；`done` 后消息接口重拉，最终正文与落库一致、不重复。
+   - **前提** text delta 的 offset 依次为 0/5/10，**操作**`applyStreamTextPart` 与 App.tsx 流式应用，**预期**文本精确拼接；offset 不匹配（如 8）→ `needsResync=true` 且不追加；`done` 后消息接口重拉，最终正文与落库一致、不重复。
    - **前提**两个 run 各有 thought，**操作**合并，**预期**不跨 run 合并；**前提**thought 中间插入 tool 事件，**预期**生成两条 thought 条目。
    - **前提**调用 events 接口带 `kind=thought&runId=…&providerItemId=…`，**预期**只返回对应事件，按 seq 升序，分页 `hasMore` 正确。
 7. **验证命令与证据边界**：

@@ -81,7 +81,7 @@ describe('codeWorkLog', () => {
     expect(workLog.summary.label).toContain('运行 2 条命令');
     expect(workLog.summary.label).toContain('修改 1 个文件');
     expect(workLog.summary.label).toContain('2 个其他操作');
-    expect(workLog.summary.label).toContain('1 个失败');
+    expect(workLog.summary.failed).toBe(1);
     expect(workLog.items.filter((item) => item.kind === 'reasoning')).toHaveLength(1);
     expect(workLog.items.find((item) => item.kind === 'reasoning')?.eventCount).toBe(80);
   });
@@ -97,12 +97,11 @@ describe('codeWorkLog', () => {
         kind: 'tool_call',
         title: '旧命令',
         detail: '输出',
-        tool: { kind: 'command', name: '旧命令', status: 'completed' },
         timestamp: at(0),
       },
     ]);
     expect(workLog.items).toHaveLength(1);
-    expect(workLog.items[0].label).toContain('旧命令');
+    expect(workLog.items[0].label).toContain('旧记录');
   });
 });
 

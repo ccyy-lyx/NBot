@@ -29,24 +29,34 @@ export function ReasoningDetail({
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    setTruncated(false);
+    setTruncated(items.some((item) => item.truncated));
     try {
       const chunks: string[] = [];
+      const encoder = new TextEncoder();
       let bytes = 0;
       const append = (value: string | undefined) => {
         if (!value || bytes >= MAX_REASONING_BYTES) return;
         const available = MAX_REASONING_BYTES - bytes;
-        const slice = value.slice(0, available);
+        let used = 0;
+        let end = 0;
+        for (const char of value) {
+          const size = encoder.encode(char).length;
+          if (used + size > available) break;
+          used += size;
+          end += char.length;
+        }
+        const slice = value.slice(0, end);
         chunks.push(slice);
-        bytes += new TextEncoder().encode(slice).length;
-        if (bytes >= MAX_REASONING_BYTES) setTruncated(true);
+        bytes += used;
+        if (end < value.length) setTruncated(true);
       };
 
-      for (const item of items) {
+      for (const [index, item] of items.entries()) {
         if (bytes >= MAX_REASONING_BYTES) {
           setTruncated(true);
           break;
         }
+        if (index > 0) append('\n\n');
         const eventIds = item.eventIds ?? [];
         const needsFullRange =
           (item.eventCount ?? 0) > eventIds.length;
@@ -96,7 +106,6 @@ export function ReasoningDetail({
               for (const event of replay.items) {
                 if (item.lastEventId && event.eventId === item.lastEventId) {
                   append(event.content);
-                  setTruncated(false);
                   afterSeq = replay.lastSeq;
                   break;
                 }
