@@ -909,7 +909,7 @@ export class WorkerClient {
         const cwd =
           typeof params.cwd === 'string' && params.cwd.trim()
             ? params.cwd.trim()
-            : process.cwd();
+            : os.tmpdir();
         const userPrompt =
           typeof params.userPrompt === 'string' && params.userPrompt.trim()
             ? params.userPrompt.trim()
