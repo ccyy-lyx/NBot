@@ -11,7 +11,7 @@ import {
   RefreshCw,
   Star,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   CODE_AGENT_IDS,
@@ -61,6 +61,11 @@ export function CodeModelSettingsCard() {
   const [notice, setNotice] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
   const [manifestBusy, setManifestBusy] = useState(false);
+  // 409 后只有读到比冲突版本更新的快照，才允许继续保存；避免用旧 revision 反复重试
+  const staleAgentsRef = useRef<Partial<Record<CodeAgentId, number>>>({});
+  const [staleAgents, setStaleAgents] = useState<
+    Partial<Record<CodeAgentId, number>>
+  >({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -72,7 +77,7 @@ export function CodeModelSettingsCard() {
         typeof api.listCodeModelPreferences !== 'function'
       ) {
         setItems({});
-        return;
+        return false;
       }
       const [status, preferences] = await Promise.all([
         api.getCodeStatus(),
@@ -96,9 +101,41 @@ export function CodeModelSettingsCard() {
           preference,
         };
       }
-      setItems(next);
+      // 只有读到比冲突版本更新的快照才解除只读，避免用旧 revision 继续提交
+      const nextStale = { ...staleAgentsRef.current };
+      let staleChanged = false;
+      for (const id of CODE_AGENT_IDS) {
+        const blockedRevision = nextStale[id];
+        if (
+          blockedRevision !== undefined &&
+          next[id].preference.revision > blockedRevision
+        ) {
+          delete nextStale[id];
+          staleChanged = true;
+        }
+      }
+      if (staleChanged) {
+        staleAgentsRef.current = nextStale;
+        setStaleAgents(nextStale);
+      }
+      setItems((previous) => {
+        const merged = { ...next };
+        for (const id of CODE_AGENT_IDS) {
+          const known = previous[id]?.preference;
+          if (known && known.revision > next[id].preference.revision) {
+            merged[id] = {
+              ...next[id],
+              preference: known,
+              models: applyOrder(next[id].models, known.modelOrder),
+            };
+          }
+        }
+        return merged;
+      });
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : '读取模型设置失败');
+      return false;
     } finally {
       setLoading(false);
     }
@@ -108,7 +145,16 @@ export function CodeModelSettingsCard() {
     void load();
   }, [load]);
 
+  const refresh = useCallback(async () => {
+    const loaded = await load();
+    if (!loaded) return;
+    if (staleAgentsRef.current[agentId] !== undefined) {
+      setError('读取到的偏好仍是旧版本，暂不能保存；请稍后再次刷新');
+    }
+  }, [agentId, load]);
+
   const current = items[agentId];
+  const actionsBlocked = saving || staleAgents[agentId] !== undefined;
   const visibleModels = useMemo(() => {
     if (!current) return [];
     const hidden = new Set(current.preference.hiddenModels);
@@ -139,7 +185,13 @@ export function CodeModelSettingsCard() {
       >
     ) => {
       const state = items[targetAgentId];
-      if (!state || saving) return;
+      if (
+        !state ||
+        saving ||
+        staleAgentsRef.current[targetAgentId] !== undefined
+      ) {
+        return;
+      }
       const nextPreference: CodeModelPreferencesDto = {
         ...state.preference,
         ...patch,
@@ -154,19 +206,36 @@ export function CodeModelSettingsCard() {
           modelOrder: nextPreference.modelOrder,
           expectedRevision: state.preference.revision,
         });
-        setItems((prev) => ({
-          ...prev,
-          [targetAgentId]: {
-            ...prev[targetAgentId],
-            preference: saved,
-            models: applyOrder(prev[targetAgentId].models, saved.modelOrder),
-          },
-        }));
+        setItems((prev) => {
+          const current = prev[targetAgentId];
+          if (!current || saved.agentId !== targetAgentId || current.preference.revision > saved.revision) return prev;
+          return {
+            ...prev,
+            [targetAgentId]: {
+              ...current,
+              preference: saved,
+              models: applyOrder(current.models, saved.modelOrder),
+            },
+          };
+        });
         setNotice('模型设置已同步');
       } catch (err) {
         if (err instanceof ApiClientError && err.status === 409) {
-          setError('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
-          await load();
+          // 记录冲突版本；重读失败时禁止继续用旧版本保存
+          staleAgentsRef.current = {
+            ...staleAgentsRef.current,
+            [targetAgentId]: state.preference.revision,
+          };
+          setStaleAgents(staleAgentsRef.current);
+          const refreshed = await load();
+          const resolved = staleAgentsRef.current[targetAgentId] === undefined;
+          setError(
+            resolved
+              ? '另一台设备刚改过模型设置，已刷新；请确认后再次操作'
+              : refreshed
+                ? '读取到的偏好仍是旧版本，未完成刷新；请稍后再次刷新'
+                : '另一台设备刚改过模型设置，刷新失败；请检查网络后重试'
+          );
         } else {
           setError(err instanceof Error ? err.message : '保存模型设置失败');
         }
@@ -197,7 +266,7 @@ export function CodeModelSettingsCard() {
   };
 
   const move = (modelId: string, delta: -1 | 1) => {
-    if (!current) return;
+    if (!current || actionsBlocked) return;
     const order = current.models.map((model) => model.id);
     const index = order.indexOf(modelId);
     const target = index + delta;
@@ -257,7 +326,7 @@ export function CodeModelSettingsCard() {
         </div>
         <button
           type="button"
-          onClick={() => void load()}
+          onClick={() => void refresh()}
           disabled={loading}
           className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer disabled:opacity-50"
           style={{ borderColor: 'var(--border)' }}
@@ -327,7 +396,7 @@ export function CodeModelSettingsCard() {
               <button
                 type="button"
                 onClick={() => setAllHidden(false)}
-                disabled={saving}
+                disabled={actionsBlocked}
                 className="px-2 py-1 rounded-lg border text-[10.5px] cursor-pointer disabled:opacity-50"
                 style={{ borderColor: 'var(--border)' }}
               >
@@ -336,7 +405,7 @@ export function CodeModelSettingsCard() {
               <button
                 type="button"
                 onClick={() => setAllHidden(true)}
-                disabled={saving}
+                disabled={actionsBlocked}
                 className="px-2 py-1 rounded-lg border text-[10.5px] cursor-pointer disabled:opacity-50"
                 style={{ borderColor: 'var(--border)' }}
               >
@@ -363,7 +432,8 @@ export function CodeModelSettingsCard() {
                     type="button"
                     aria-label={`收藏 ${model.name}`}
                     onClick={() => toggleFavorite(model.id)}
-                    className="p-0.5 cursor-pointer"
+                    disabled={actionsBlocked}
+                    className="p-0.5 cursor-pointer disabled:opacity-50"
                     style={{ color: favorite ? 'var(--orange)' : 'var(--muted)' }}
                   >
                     <Star size={12} fill={favorite ? 'currentColor' : 'none'} />
@@ -382,7 +452,7 @@ export function CodeModelSettingsCard() {
                   <button
                     type="button"
                     aria-label={`上移 ${model.name}`}
-                    disabled={saving || index === 0}
+                    disabled={actionsBlocked || index === 0}
                     onClick={() => move(model.id, -1)}
                     className="p-0.5 cursor-pointer disabled:opacity-30"
                   >
@@ -391,7 +461,7 @@ export function CodeModelSettingsCard() {
                   <button
                     type="button"
                     aria-label={`下移 ${model.name}`}
-                    disabled={saving || index === visibleModels.length - 1}
+                    disabled={actionsBlocked || index === visibleModels.length - 1}
                     onClick={() => move(model.id, 1)}
                     className="p-0.5 cursor-pointer disabled:opacity-30"
                   >
@@ -400,7 +470,7 @@ export function CodeModelSettingsCard() {
                   <button
                     type="button"
                     aria-label={`隐藏 ${model.name}`}
-                    disabled={saving}
+                    disabled={actionsBlocked}
                     onClick={() => toggleHidden(model.id)}
                     className="p-0.5 cursor-pointer disabled:opacity-50"
                     style={{ color: 'var(--muted)' }}
@@ -430,7 +500,7 @@ export function CodeModelSettingsCard() {
                     <button
                       type="button"
                       aria-label={`显示 ${model.name}`}
-                      disabled={saving}
+                      disabled={actionsBlocked}
                       onClick={() => toggleHidden(model.id)}
                       className="p-0.5 cursor-pointer disabled:opacity-50"
                       style={{ color: 'var(--muted)' }}

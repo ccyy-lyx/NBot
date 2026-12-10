@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -63,6 +64,9 @@ export interface CodeModelPanelProps {
   loading?: boolean;
   error?: string | null;
   isCompact?: boolean;
+  /** 隐藏弹层时复位搜索与手机步骤，不中断偏好请求 */
+  active?: boolean;
+  preferenceController?: CodeModelPreferenceController;
   onSelect: (modelId: string, selections: CodeModelOptionSelection[]) => void;
   onRefresh?: () => void;
   onSavePreferences?: (
@@ -120,76 +124,105 @@ function groupSelected(group: AgyThinkingGroup | null, modelId: string): boolean
   return group.levels.some((level) => level.model.id === modelId);
 }
 
-export function CodeModelPanel({
+type PreferenceControllerOptions = Pick<
+  CodeModelPanelProps,
+  'agentId' | 'preferences' | 'disabled' | 'onSavePreferences' |
+  'onLoadPreferences' | 'onPreferencesSaved' | 'onRefresh'
+> & { enabled?: boolean };
+
+export type CodeModelPreferenceController = ReturnType<typeof useCodeModelPreferenceController>;
+
+/** 将偏好请求及版本状态保留在响应式布局切换之上。 */
+export function useCodeModelPreferenceController({
   agentId,
-  agentName,
-  models,
   preferences = null,
-  catalog = null,
-  selectedModelId,
-  selections,
-  legacyReasoningEfforts,
-  emptyHint,
   disabled = false,
-  loading = false,
-  error = null,
-  isCompact,
-  onSelect,
-  onRefresh,
   onSavePreferences,
   onLoadPreferences,
   onPreferencesSaved,
-  onFinish,
-  onManageVisibility,
-}: CodeModelPanelProps) {
-  const detectedCompact = useIsCompactViewport();
-  const compact = isCompact ?? detectedCompact;
-  const [search, setSearch] = useState('');
-  const [hiddenOpen, setHiddenOpen] = useState(false);
-  const [step, setStep] = useState<1 | 2>(1);
-  const [saving, setSaving] = useState(false);
+  onRefresh,
+  enabled = true,
+}: PreferenceControllerOptions) {
+  const [savingAgents, setSavingAgents] = useState<Set<CodeAgentId>>(() => new Set());
+  const saving = savingAgents.has(agentId);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [preferencesLoading, setPreferencesLoading] = useState(false);
   const [preferencesUnavailable, setPreferencesUnavailable] = useState(false);
   const preferenceRequestRef = useRef(0);
+  const saveRequestRef = useRef(0);
+  const saveTokensByAgentRef = useRef<Partial<Record<CodeAgentId, number>>>({});
+  const conflictRevisionsRef = useRef<Partial<Record<CodeAgentId, number>>>({});
+  const errorsByAgentRef = useRef<Partial<Record<CodeAgentId, string>>>({});
+  const snapshotsByAgentRef = useRef<Partial<Record<CodeAgentId, CodeModelPreferencesDto>>>(
+    preferences?.agentId === agentId ? { [agentId]: preferences } : {}
+  );
+  // 保存进行中的乐观值：同 revision 的迟到目录/刷新不能把它打回
+  const optimisticByAgentRef = useRef<
+    Partial<Record<CodeAgentId, CodeModelPreferencesDto>>
+  >({});
+  const conflictRef = useRef<{ agentId: CodeAgentId; revision: number } | null>(null);
   const attemptedAgentRef = useRef<string | null>(null);
   const previousAgentRef = useRef(agentId);
   const mountedRef = useRef(true);
   const loadPreferencesRef = useRef(onLoadPreferences);
+  const onPreferencesSavedRef = useRef(onPreferencesSaved);
   const [localPreferences, setLocalPreferences] =
     useState<CodeModelPreferencesDto | null>(preferences);
+  const latestPreferencesRef = useRef<CodeModelPreferencesDto | null>(preferences);
 
   useEffect(() => {
     loadPreferencesRef.current = onLoadPreferences;
   }, [onLoadPreferences]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    onPreferencesSavedRef.current = onPreferencesSaved;
+  }, [onPreferencesSaved]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    []
-  );
+    };
+  }, []);
 
   // 只接受比本地更新的能力快照，避免保存/刷新交错时旧 revision 把新值打回去
   useEffect(() => {
-    if (!preferences) return;
+    if (!preferences || preferences.agentId !== agentId) return;
+    const optimistic = optimisticByAgentRef.current[agentId];
+    if (optimistic && preferences.revision <= optimistic.revision) return;
+    const conflict = conflictRef.current;
+    if (conflict?.agentId === agentId && preferences.revision <= conflict.revision) return;
+    const latest = latestPreferencesRef.current;
+    if (latest?.agentId === agentId && preferences.revision < latest.revision) return;
+    latestPreferencesRef.current = preferences;
+    snapshotsByAgentRef.current[agentId] = preferences;
     preferenceRequestRef.current += 1;
     setLocalPreferences((prev) =>
-      !prev || preferences.revision >= prev.revision ? preferences : prev
+      !prev || prev.agentId !== agentId || preferences.revision >= prev.revision
+        ? preferences
+        : prev
     );
     setPreferencesUnavailable(false);
     setPreferencesLoading(false);
-  }, [preferences]);
+    if (conflict?.agentId === agentId) {
+      conflictRef.current = null;
+      delete conflictRevisionsRef.current[agentId];
+      delete errorsByAgentRef.current[agentId];
+      setSaveError('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
+    }
+  }, [preferences, agentId]);
 
   // 旧服务端没有偏好快照时按需读取一次；loader 用 ref 保存，父级重渲染不会取消请求
   useEffect(() => {
-    if (preferences) {
+    if (!enabled) return;
+    if (preferences?.agentId === agentId && !conflictRef.current) {
       setPreferencesLoading(false);
       return;
     }
     const loader = loadPreferencesRef.current;
     if (!loader) {
       setPreferencesLoading(false);
+      if (conflictRef.current?.agentId === agentId) setPreferencesUnavailable(true);
       return;
     }
     if (attemptedAgentRef.current === agentId) return;
@@ -200,8 +233,33 @@ export function CodeModelPanel({
       .then((loaded) => {
         if (!mountedRef.current || token !== preferenceRequestRef.current) return;
         if (loaded && loaded.agentId === agentId) {
-          setLocalPreferences(loaded);
+          const optimistic = optimisticByAgentRef.current[agentId];
+          if (optimistic && loaded.revision <= optimistic.revision) {
+            // 保存中的乐观值优先；同/旧版本 loader 结果不能把它打回
+            setPreferencesUnavailable(false);
+            return;
+          }
+          const latest = latestPreferencesRef.current;
+          const fresh = latest?.agentId === agentId && latest.revision >= loaded.revision
+            ? latest
+            : loaded;
+          const conflict = conflictRef.current;
+          if (conflict?.agentId === agentId && fresh.revision <= conflict.revision) {
+            setPreferencesUnavailable(true);
+            setSaveError('另一台设备刚改过模型设置，读取到旧数据；请刷新后重试');
+            return;
+          }
+          latestPreferencesRef.current = fresh;
+          snapshotsByAgentRef.current[agentId] = fresh;
+          setLocalPreferences(fresh);
           setPreferencesUnavailable(false);
+          onPreferencesSavedRef.current?.(fresh);
+          if (conflict?.agentId === agentId) {
+            conflictRef.current = null;
+            delete conflictRevisionsRef.current[agentId];
+            delete errorsByAgentRef.current[agentId];
+            setSaveError('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
+          }
         } else {
           setPreferencesUnavailable(true);
         }
@@ -216,43 +274,100 @@ export function CodeModelPanel({
           setPreferencesLoading(false);
         }
       });
-  }, [preferences, agentId]);
+  }, [preferences, agentId, enabled]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (previousAgentRef.current === agentId) return;
     previousAgentRef.current = agentId;
-    setSearch('');
-    setHiddenOpen(false);
-    setStep(1);
-    setSaveError(null);
-    setLocalPreferences(preferences);
-    setPreferencesUnavailable(false);
+    const incoming = preferences?.agentId === agentId ? preferences : null;
+    const cached = snapshotsByAgentRef.current[agentId] ?? null;
+    const optimistic = optimisticByAgentRef.current[agentId] ?? null;
+    const nextPreferences =
+      optimistic &&
+      (!incoming || optimistic.revision >= incoming.revision) &&
+      (!cached || optimistic.revision >= cached.revision)
+        ? optimistic
+        : cached && (!incoming || cached.revision > incoming.revision)
+          ? cached
+          : incoming;
+    const conflictRevision = conflictRevisionsRef.current[agentId];
+    const conflictResolved =
+      conflictRevision !== undefined &&
+      nextPreferences !== null &&
+      nextPreferences.revision > conflictRevision;
+    conflictRef.current = conflictRevision !== undefined && !conflictResolved
+      ? { agentId, revision: conflictRevision }
+      : null;
+    if (conflictResolved) {
+      delete conflictRevisionsRef.current[agentId];
+      delete errorsByAgentRef.current[agentId];
+    }
+    if (nextPreferences !== optimistic) {
+      latestPreferencesRef.current = nextPreferences;
+      if (nextPreferences) {
+        snapshotsByAgentRef.current[agentId] = nextPreferences;
+      }
+    }
+    setSaveError(
+      conflictResolved
+        ? '另一台设备刚改过模型设置，已刷新；请确认后再次操作'
+        : errorsByAgentRef.current[agentId] ?? null
+    );
+    setLocalPreferences(nextPreferences);
+    setPreferencesUnavailable(conflictRef.current !== null);
     setPreferencesLoading(false);
     attemptedAgentRef.current = null;
     preferenceRequestRef.current += 1;
+    if (
+      !optimistic &&
+      cached &&
+      (!incoming || cached.revision > incoming.revision)
+    ) {
+      onPreferencesSaved?.(cached);
+    }
     // 只在助手切换时重置；preferences 单独由上面的 revision 合并 effect 处理
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentId]);
 
   /** 409 后旧服务端不会随能力目录返回新快照，需要主动再读一次偏好 */
-  const reloadPreferences = async () => {
+  const reloadPreferences = async (
+    expectedRevision: number
+  ): Promise<'loaded' | 'failed' | 'old' | 'stale' | 'no-loader'> => {
     const loader = loadPreferencesRef.current;
-    if (!loader) return;
+    if (!loader) return 'no-loader';
     const token = ++preferenceRequestRef.current;
     setPreferencesLoading(true);
     try {
       const loaded = await loader();
-      if (!mountedRef.current || token !== preferenceRequestRef.current) return;
+      if (!mountedRef.current || token !== preferenceRequestRef.current) return 'stale';
       if (loaded && loaded.agentId === agentId) {
-        setLocalPreferences(loaded);
+        const latest = latestPreferencesRef.current;
+        const fresh = latest?.agentId === agentId && latest.revision > loaded.revision
+          ? latest
+          : loaded;
+        if (fresh.revision <= expectedRevision) {
+          setPreferencesUnavailable(true);
+          return 'old';
+        }
+        latestPreferencesRef.current = fresh;
+        snapshotsByAgentRef.current[agentId] = fresh;
+        conflictRef.current = null;
+        delete conflictRevisionsRef.current[agentId];
+        delete errorsByAgentRef.current[agentId];
+        setLocalPreferences(fresh);
         setPreferencesUnavailable(false);
+        onPreferencesSaved?.(fresh);
+        return 'loaded';
       } else {
         setPreferencesUnavailable(true);
+        return 'failed';
       }
     } catch {
       if (mountedRef.current && token === preferenceRequestRef.current) {
         setPreferencesUnavailable(true);
+        return 'failed';
       }
+      return 'stale';
     } finally {
       if (mountedRef.current && token === preferenceRequestRef.current) {
         setPreferencesLoading(false);
@@ -261,16 +376,221 @@ export function CodeModelPanel({
   };
 
   const effectivePreferences = useMemo(
-    () => localPreferences ?? preferences ?? emptyModelPreferences(agentId),
+    () =>
+      (localPreferences?.agentId === agentId ? localPreferences : null) ??
+      (preferences?.agentId === agentId ? preferences : null) ??
+      emptyModelPreferences(agentId),
     [localPreferences, preferences, agentId]
   );
-  const preferencesReady = preferences != null || localPreferences != null;
+  const preferencesReady =
+    preferences?.agentId === agentId || localPreferences?.agentId === agentId;
   const preferencesReadOnly = !preferencesReady && !preferencesLoading;
   const canManagePreferences =
     Boolean(onSavePreferences) &&
     preferencesReady &&
     !preferencesUnavailable &&
     !preferencesLoading;
+
+  const canRetryPreferences =
+    Boolean(onLoadPreferences) &&
+    preferencesUnavailable &&
+    (conflictRef.current?.agentId === agentId || !preferencesReady);
+  const retryPreferences = () => {
+    if (!canRetryPreferences || preferencesLoading) return;
+    const conflict = conflictRef.current?.agentId === agentId ? conflictRef.current : null;
+    void reloadPreferences(conflict?.revision ?? -1).then((result) => {
+      if (!mountedRef.current || previousAgentRef.current !== agentId || result === 'stale') return;
+      if (result === 'loaded') {
+        setSaveError(conflict ? '另一台设备刚改过模型设置，已刷新；请确认后再次操作' : null);
+      } else if (result === 'failed') {
+        setSaveError(conflict
+          ? '另一台设备刚改过模型设置，刷新失败；请检查网络后重试'
+          : '读取模型设置失败，请检查网络后重试');
+      } else if (result === 'old') {
+        setSaveError('另一台设备刚改过模型设置，读取到旧数据；请刷新后重试');
+      }
+    });
+  };
+
+  const applyPatch = async (patch: Partial<CodeModelPreferencePatch>) => {
+    if (disabled || saving || !canManagePreferences) return;
+    const previous = effectivePreferences;
+    const fullPatch: CodeModelPreferencePatch = {
+      hiddenModels: patch.hiddenModels ?? previous.hiddenModels,
+      favoriteModels: patch.favoriteModels ?? previous.favoriteModels,
+      modelOrder: patch.modelOrder ?? previous.modelOrder,
+    };
+    const next: CodeModelPreferencesDto = { ...previous, ...fullPatch };
+    optimisticByAgentRef.current[agentId] = next;
+    setLocalPreferences(next);
+    setSaveError(null);
+    if (!onSavePreferences) return;
+    const saveToken = ++saveRequestRef.current;
+    saveTokensByAgentRef.current[agentId] = saveToken;
+    delete errorsByAgentRef.current[agentId];
+    const isLiveRequest = () =>
+      mountedRef.current && saveTokensByAgentRef.current[agentId] === saveToken;
+    const isCurrentSave = () =>
+      isLiveRequest() && previousAgentRef.current === agentId;
+    setSavingAgents((current) => new Set(current).add(agentId));
+    try {
+      const saved = await onSavePreferences(fullPatch, previous.revision);
+      if (!isLiveRequest() || saved.agentId !== agentId) return;
+      const cached = snapshotsByAgentRef.current[agentId];
+      if (cached && cached.revision > saved.revision) {
+        return;
+      }
+      snapshotsByAgentRef.current[agentId] = saved;
+      if (!isCurrentSave()) return;
+      latestPreferencesRef.current = saved;
+      setLocalPreferences(saved);
+      setPreferencesUnavailable(false);
+      onPreferencesSaved?.(saved);
+    } catch (err) {
+      if (!isLiveRequest()) return;
+      const isConflict = err instanceof ApiClientError && err.status === 409;
+      const errorMessage =
+        err instanceof ApiClientError
+          ? err.userMessage
+          : err instanceof Error
+            ? err.message
+            : '保存模型设置失败，请重试';
+      if (!isCurrentSave()) {
+        const cached = snapshotsByAgentRef.current[agentId];
+        if (isConflict && (!cached || cached.revision <= previous.revision)) {
+          conflictRevisionsRef.current[agentId] = previous.revision;
+          errorsByAgentRef.current[agentId] = '另一台设备刚改过模型设置，请确认最新状态后再次操作';
+        } else if (!isConflict) {
+          errorsByAgentRef.current[agentId] = errorMessage;
+        }
+        return;
+      }
+      // 若失败期间已到达更新的快照，不要用旧 previous 覆盖它
+      setLocalPreferences((current) =>
+        current && current.agentId === agentId && current.revision > previous.revision
+          ? current
+          : previous
+      );
+      if (isConflict) {
+        const latest = latestPreferencesRef.current;
+        if (latest?.agentId === agentId && latest.revision > previous.revision) {
+          setLocalPreferences(latest);
+          setPreferencesUnavailable(false);
+          setSaveError('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
+          return;
+        }
+        conflictRef.current = { agentId, revision: previous.revision };
+        conflictRevisionsRef.current[agentId] = previous.revision;
+        errorsByAgentRef.current[agentId] = '另一台设备刚改过模型设置，请确认最新状态后再次操作';
+        setPreferencesUnavailable(true);
+        setSaveError('另一台设备刚改过模型设置，请确认最新状态后再次操作');
+        void reloadPreferences(previous.revision)
+          .then((result) => {
+            if (!mountedRef.current || previousAgentRef.current !== agentId || result === 'stale') return;
+            if (result === 'loaded') {
+              setSaveError('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
+            } else if (result === 'failed') {
+              setSaveError('另一台设备刚改过模型设置，刷新失败；请检查网络后重试');
+            } else if (result === 'old') {
+              setSaveError('另一台设备刚改过模型设置，读取到旧数据；请刷新后重试');
+            }
+            onRefresh?.();
+          });
+      } else {
+        setSaveError(errorMessage);
+      }
+    } finally {
+      if (isLiveRequest()) {
+        const optimistic = optimisticByAgentRef.current[agentId];
+        if (optimistic && latestPreferencesRef.current === optimistic) {
+          latestPreferencesRef.current = snapshotsByAgentRef.current[agentId] ?? null;
+        }
+        if (optimistic && snapshotsByAgentRef.current[agentId] === optimistic) {
+          delete snapshotsByAgentRef.current[agentId];
+        }
+        delete optimisticByAgentRef.current[agentId];
+        delete saveTokensByAgentRef.current[agentId];
+        setSavingAgents((current) => {
+          const nextSaving = new Set(current);
+          nextSaving.delete(agentId);
+          return nextSaving;
+        });
+      }
+    }
+  };
+
+  return {
+    saving,
+    saveError,
+    preferencesLoading,
+    preferencesUnavailable,
+    effectivePreferences,
+    preferencesReady,
+    preferencesReadOnly,
+    canManagePreferences,
+    canRetryPreferences,
+    retryPreferences,
+    applyPatch,
+  };
+}
+
+export function CodeModelPanel(props: CodeModelPanelProps) {
+  if (props.preferenceController) {
+    return <CodeModelPanelView {...props} preferenceController={props.preferenceController} />;
+  }
+  return <SelfManagedCodeModelPanel {...props} />;
+}
+
+function SelfManagedCodeModelPanel(props: CodeModelPanelProps) {
+  const preferenceController = useCodeModelPreferenceController(props);
+  return <CodeModelPanelView {...props} preferenceController={preferenceController} />;
+}
+
+function CodeModelPanelView({
+  agentId,
+  agentName,
+  models,
+  catalog = null,
+  selectedModelId,
+  selections,
+  legacyReasoningEfforts,
+  emptyHint,
+  disabled = false,
+  loading = false,
+  error = null,
+  isCompact,
+  active = true,
+  onSelect,
+  onRefresh,
+  onFinish,
+  onManageVisibility,
+  preferenceController,
+}: CodeModelPanelProps & { preferenceController: CodeModelPreferenceController }) {
+  const detectedCompact = useIsCompactViewport();
+  const compact = isCompact ?? detectedCompact;
+  const [search, setSearch] = useState('');
+  const [hiddenOpen, setHiddenOpen] = useState(false);
+  const [step, setStep] = useState<1 | 2>(1);
+  const {
+    saving, saveError, preferencesLoading, preferencesUnavailable,
+    effectivePreferences, preferencesReady, preferencesReadOnly,
+    canManagePreferences, canRetryPreferences, retryPreferences, applyPatch,
+  } = preferenceController;
+
+  useLayoutEffect(() => {
+    if (!active) {
+      setSearch('');
+      setHiddenOpen(false);
+      setStep(1);
+    }
+  }, [active]);
+
+  useLayoutEffect(() => {
+    setSearch('');
+    setHiddenOpen(false);
+    setStep(1);
+  }, [agentId]);
+
   const decoratedModels = useMemo(() => {
     // 旧服务端没有偏好快照时，保留 DTO 自带的 hidden/favorite/order，不能静默抹掉
     if (!preferencesReady) return models;
@@ -342,45 +662,6 @@ export function CodeModelPanel({
     selectedModelId &&
       decoratedModels.find((model) => model.id === selectedModelId)?.hidden
   );
-
-  const applyPatch = async (patch: Partial<CodeModelPreferencePatch>) => {
-    if (disabled || saving || !canManagePreferences) return;
-    const previous = effectivePreferences;
-    const fullPatch: CodeModelPreferencePatch = {
-      hiddenModels: patch.hiddenModels ?? previous.hiddenModels,
-      favoriteModels: patch.favoriteModels ?? previous.favoriteModels,
-      modelOrder: patch.modelOrder ?? previous.modelOrder,
-    };
-    const next: CodeModelPreferencesDto = { ...previous, ...fullPatch };
-    setLocalPreferences(next);
-    setSaveError(null);
-    if (!onSavePreferences) return;
-    setSaving(true);
-    try {
-      const saved = await onSavePreferences(fullPatch, previous.revision);
-      setLocalPreferences(saved);
-      onPreferencesSaved?.(saved);
-    } catch (err) {
-      // 若失败期间已到达更新的快照，不要用旧 previous 覆盖它
-      setLocalPreferences((current) =>
-        current && current.revision > previous.revision ? current : previous
-      );
-      if (err instanceof ApiClientError && err.status === 409) {
-        setSaveError('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
-        void reloadPreferences().finally(() => onRefresh?.());
-      } else {
-        setSaveError(
-          err instanceof ApiClientError
-            ? err.userMessage
-            : err instanceof Error
-              ? err.message
-              : '保存模型设置失败，请重试'
-        );
-      }
-    } finally {
-      setSaving(false);
-    }
-  };
 
   const toggleFavorite = (row: CodeModelDisplayRow) => {
     const ids = rowIds(row, decoratedModels);
@@ -839,12 +1120,15 @@ export function CodeModelPanel({
             style={{ color: 'var(--text)' }}
           />
         </div>
-        {onRefresh && (
+        {(onRefresh || canRetryPreferences) && (
           <button
             type="button"
-            aria-label="刷新模型目录"
-            onClick={onRefresh}
-            disabled={disabled || loading || saving}
+            aria-label={onRefresh ? '刷新模型目录' : '重新读取模型偏好'}
+            onClick={() => {
+              onRefresh?.();
+              retryPreferences();
+            }}
+            disabled={disabled || loading || saving || preferencesLoading}
             className="px-2 py-1 rounded-lg border text-[10px] font-semibold cursor-pointer disabled:opacity-50"
             style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
           >
@@ -990,6 +1274,38 @@ export function CodeModelPanel({
                 ← 返回模型
               </button>
             </div>
+            {saveError && (
+              <div
+                role="alert"
+                className="rounded-lg px-2 py-1 text-[9.5px] leading-relaxed"
+                style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
+              >
+                {saveError}
+              </div>
+            )}
+            {preferencesUnavailable && (
+              <div
+                className="rounded-lg px-2 py-1 text-[9.5px] leading-relaxed flex items-center justify-between gap-2"
+                style={{
+                  backgroundColor: 'var(--warn-bg)',
+                  color: 'var(--warn-text)',
+                  border: '1px dashed var(--warn-border)',
+                }}
+              >
+                <span>未读到最新偏好；收藏/隐藏已暂停，避免覆盖另一台设备。</span>
+                {canRetryPreferences && (
+                  <button
+                    type="button"
+                    onClick={retryPreferences}
+                    disabled={preferencesLoading || saving}
+                    className="shrink-0 px-1.5 py-0.5 rounded border text-[9px] font-semibold cursor-pointer disabled:opacity-50"
+                    style={{ borderColor: 'var(--warn-border)' }}
+                  >
+                    重新读取
+                  </button>
+                )}
+              </div>
+            )}
             {selectedHidden && (
               <div
                 className="rounded-lg px-2 py-1 text-[9.5px]"

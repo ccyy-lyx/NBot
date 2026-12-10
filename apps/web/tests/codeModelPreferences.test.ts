@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { CodeAgentModelDto } from '@nbot/shared';
+import type { CodeAgentCapabilitiesDto, CodeAgentModelDto } from '@nbot/shared';
 import {
   decorateModelsWithPreferences,
   emptyModelPreferences,
   hasAllIds,
   matchesModelQuery,
+  mergeCapabilityPreferences,
   sortModelsForPicker,
   toggleIds,
   visiblePickerModels,
@@ -17,6 +18,39 @@ const models: CodeAgentModelDto[] = [
 ];
 
 describe('codeModelPreferences 纯函数', () => {
+  it('合并迟到目录时只沿用同一助手的较新偏好并同步模型标记', () => {
+    const older = { ...emptyModelPreferences('codex'), revision: 1 };
+    const newer = {
+      ...older,
+      hiddenModels: ['a'],
+      favoriteModels: ['b'],
+      modelOrder: ['b', 'a'],
+      revision: 2,
+    };
+    const capabilities: CodeAgentCapabilitiesDto = {
+      agentId: 'codex',
+      runtimeKind: 'codex-app-server',
+      implementation: 'test',
+      providerLabel: 'Codex',
+      models,
+      modes: [],
+      efforts: [],
+      actions: [],
+      supportsQuestions: false,
+      supportsFork: false,
+      supportsResume: true,
+      fetchedAt: '',
+      source: 'worker',
+      modelPreferences: older,
+    };
+    const merged = mergeCapabilityPreferences(capabilities, newer);
+    expect(merged.modelPreferences).toEqual(newer);
+    expect(merged.models[0]).toMatchObject({ id: 'a', hidden: true, order: 1 });
+    expect(merged.models[1]).toMatchObject({ id: 'b', favorite: true, order: 0 });
+    expect(mergeCapabilityPreferences({ ...capabilities, modelPreferences: newer }, older).modelPreferences).toEqual(newer);
+    expect(mergeCapabilityPreferences(capabilities, { ...newer, agentId: 'claude' })).toBe(capabilities);
+  });
+
   it('默认快照 revision=0，收藏/隐藏/排序都为空', () => {
     expect(emptyModelPreferences('codex')).toEqual({
       agentId: 'codex',

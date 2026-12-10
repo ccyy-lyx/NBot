@@ -16,7 +16,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   CODE_AGENT_IDS,
@@ -32,14 +32,14 @@ import {
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { ApiClientError } from '../lib/api';
 import {
-  decorateModelsWithPreferences,
+  mergeCapabilityPreferences,
   type CodeModelPreferencePatch,
 } from '../lib/codeModelPreferences';
 import {
   CODE_PERMISSION_META,
   formatReasoningEffort,
 } from './codePermissionMeta';
-import { CodeModelPanel } from './CodeModelPanel';
+import { CodeModelPanel, useCodeModelPreferenceController } from './CodeModelPanel';
 import {
   CodeModelDialog,
   CodeModelTrigger,
@@ -117,6 +117,7 @@ export function AgentModelControl({
   onManageRules,
 }: AgentModelControlProps) {
   const [open, setOpen] = useState(false);
+  const [hasOpened, setHasOpened] = useState(false);
   const [modelPanelOpen, setModelPanelOpen] = useState(false);
   const [draftAgentId, setDraftAgentId] = useState<CodeAgentId>(
     session.agentId
@@ -131,6 +132,7 @@ export function AgentModelControl({
   const [capsByAgent, setCapsByAgent] = useState<
     Partial<Record<CodeAgentId, CodeAgentCapabilitiesDto>>
   >({});
+  const knownPreferencesRef = useRef<Partial<Record<CodeAgentId, CodeModelPreferencesDto>>>({});
   const [capLoading, setCapLoading] = useState(false);
   const [capError, setCapError] = useState<string | null>(null);
   const capRequestRef = useRef(0);
@@ -190,6 +192,33 @@ export function AgentModelControl({
     session.status === 'running' || session.status === 'waiting_approval';
   const agentChanged = draftAgentId !== session.agentId;
 
+  // 状态推送可能早于在途目录返回，按助手保存已知的最新偏好。
+  useLayoutEffect(() => {
+    const snapshots: CodeModelPreferencesDto[] = [];
+    for (const id of CODE_AGENT_IDS) {
+      const incoming = status?.agents?.[id]?.capabilities?.modelPreferences;
+      if (!incoming || incoming.agentId !== id) continue;
+      const known = knownPreferencesRef.current[id];
+      const latest = known && known.revision > incoming.revision ? known : incoming;
+      knownPreferencesRef.current[id] = latest;
+      snapshots.push(latest);
+    }
+    if (snapshots.length === 0) return;
+    setCapsByAgent((previous) => {
+      let merged = previous;
+      for (const snapshot of snapshots) {
+        const current = previous[snapshot.agentId];
+        if (!current) continue;
+        const next = mergeCapabilityPreferences(current, snapshot);
+        if (next !== current) {
+          if (merged === previous) merged = { ...previous };
+          merged[snapshot.agentId] = next;
+        }
+      }
+      return merged;
+    });
+  }, [status?.agents]);
+
   const loadCapabilities = async (agentId: CodeAgentId, refresh: boolean) => {
     if (!onLoadCapabilities) return;
     const requestId = ++capRequestRef.current;
@@ -202,7 +231,14 @@ export function AgentModelControl({
         session.projectAbsPath
       );
       if (requestId !== capRequestRef.current) return;
-      setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
+      const known = knownPreferencesRef.current[agentId];
+      setCapsByAgent((prev) => ({
+        ...prev,
+        [agentId]: mergeCapabilityPreferences(
+          mergeCapabilityPreferences(caps, known),
+          prev[agentId]?.modelPreferences
+        ),
+      }));
     } catch (err) {
       if (requestId !== capRequestRef.current) return;
       setCapError(
@@ -216,6 +252,7 @@ export function AgentModelControl({
   };
 
   useEffect(() => {
+    if (open) setHasOpened(true);
     if (!open) setModelPanelOpen(false);
   }, [open]);
 
@@ -363,6 +400,30 @@ export function AgentModelControl({
     }
   };
 
+  const preferenceController = useCodeModelPreferenceController({
+    agentId: draftAgentId,
+    preferences: selectedCapabilities?.modelPreferences ?? null,
+    disabled: disabled || agentLocked || submitting || agentChanged,
+    enabled: open,
+    onSavePreferences: onSaveModelPreferences ? saveModelPreferences : undefined,
+    onLoadPreferences: onLoadModelPreferences
+      ? () => onLoadModelPreferences(draftAgentId)
+      : undefined,
+    onRefresh: () => void loadCapabilities(draftAgentId, true),
+    onPreferencesSaved: (saved) => {
+      const known = knownPreferencesRef.current[saved.agentId];
+      if (!known || saved.revision >= known.revision) {
+        knownPreferencesRef.current[saved.agentId] = saved;
+      }
+      const latest = knownPreferencesRef.current[saved.agentId];
+      setCapsByAgent((prev) => {
+        const currentCaps = prev[saved.agentId] ?? status?.agents?.[saved.agentId]?.capabilities;
+        if (!currentCaps) return prev;
+        return { ...prev, [saved.agentId]: mergeCapabilityPreferences(currentCaps, latest) };
+      });
+    },
+  });
+
   return (
     <div ref={rootRef} className="relative flex flex-wrap items-center gap-1.5">
       <button
@@ -433,10 +494,11 @@ export function AgentModelControl({
         />
       )}
 
-      {open && (
+      {(open || hasOpened) && (
         <div
           role="dialog"
           aria-label="Agent、模型与权限设置"
+          aria-hidden={!open}
           data-testid={isCompact ? 'mobile-sheet' : undefined}
           className={`${
             isCompact
@@ -444,6 +506,7 @@ export function AgentModelControl({
               : 'absolute right-0 bottom-full mb-2 w-[min(940px,96vw)] max-h-[72vh] z-50 rounded-3xl'
           } overflow-y-auto border p-3 flex flex-col gap-3 text-xs`}
           style={{
+            display: open ? undefined : 'none',
             backgroundColor: 'var(--card-bg)',
             borderColor: 'var(--border)',
             boxShadow: '0 18px 48px rgba(0, 0, 0, 0.18)',
@@ -570,7 +633,8 @@ export function AgentModelControl({
                     onClick={() => setModelPanelOpen(true)}
                   />
                   <CodeModelDialog
-                    open={modelPanelOpen}
+                    open={open && modelPanelOpen}
+                    preferenceController={preferenceController}
                     onClose={() => setModelPanelOpen(false)}
                     agentId={draftAgentId}
                     agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
@@ -588,37 +652,13 @@ export function AgentModelControl({
                       void applyModelSelection(modelId, options);
                     }}
                     onRefresh={() => void loadCapabilities(draftAgentId, true)}
-                    onSavePreferences={
-                      onSaveModelPreferences ? saveModelPreferences : undefined
-                    }
-                    onLoadPreferences={
-                      onLoadModelPreferences
-                        ? () => onLoadModelPreferences(draftAgentId)
-                        : undefined
-                    }
                     onManageVisibility={onManageModelVisibility}
-                    onPreferencesSaved={(saved) => {
-                      setCapsByAgent((prev) => {
-                        const currentCaps =
-                          prev[draftAgentId] ?? selectedCapabilities;
-                        if (!currentCaps) return prev;
-                        return {
-                          ...prev,
-                          [draftAgentId]: {
-                            ...currentCaps,
-                            modelPreferences: saved,
-                            models: decorateModelsWithPreferences(
-                              currentCaps.models,
-                              saved
-                            ),
-                          },
-                        };
-                      });
-                    }}
                   />
                 </>
               ) : (
                 <CodeModelPanel
+                  active={open}
+                  preferenceController={preferenceController}
                   agentId={draftAgentId}
                   agentName={CODE_AGENT_DISPLAY_NAMES[draftAgentId]}
                   models={models}
@@ -635,33 +675,7 @@ export function AgentModelControl({
                     void applyModelSelection(modelId, options);
                   }}
                   onRefresh={() => void loadCapabilities(draftAgentId, true)}
-                  onSavePreferences={
-                    onSaveModelPreferences ? saveModelPreferences : undefined
-                  }
-                  onLoadPreferences={
-                    onLoadModelPreferences
-                      ? () => onLoadModelPreferences(draftAgentId)
-                      : undefined
-                  }
                   onManageVisibility={onManageModelVisibility}
-                  onPreferencesSaved={(saved) => {
-                    setCapsByAgent((prev) => {
-                      const currentCaps =
-                        prev[draftAgentId] ?? selectedCapabilities;
-                      if (!currentCaps) return prev;
-                      return {
-                        ...prev,
-                        [draftAgentId]: {
-                          ...currentCaps,
-                          modelPreferences: saved,
-                          models: decorateModelsWithPreferences(
-                            currentCaps.models,
-                            saved
-                          ),
-                        },
-                      };
-                    });
-                  }}
                 />
               )}
             </div>
