@@ -801,6 +801,16 @@ export const CodeEventsQuerySchema = z.object({
 });
 export type CodeEventsQuery = z.infer<typeof CodeEventsQuerySchema>;
 
+/** 注入只读预览请求 */
+export const CodeInjectionPreviewReqSchema = z.object({
+  skill: z.string().trim().max(32).optional(),
+  projectId: z.string().uuid().optional(),
+  userPrompt: z.string().trim().max(2000).optional(),
+});
+export type CodeInjectionPreviewReq = z.infer<
+  typeof CodeInjectionPreviewReqSchema
+>;
+
 /** Worker 上报单条流事件时的载荷（Hub 负责分配 seq 与落库） */
 export interface CodeStreamIngestPayload {
   sessionId: string;

@@ -230,6 +230,46 @@ export function buildWorkflowWrappedPrompt(params: {
   };
 }
 
+/** 注入只读预览：复用真实拼接逻辑，额外给出人话来源与版本；绝不写目标项目 */
+export function buildWorkflowInjectionPreview(params: {
+  cwd: string;
+  workflowSkill: WorkflowSkillId;
+  bundle: LoadedWorkflowBundle;
+  userPrompt?: string;
+}): {
+  finalPrompt: string;
+  sources: string[];
+  bundleVersion: string;
+  detectedProjectRules: string[];
+  truncated: boolean;
+} {
+  const wrapped = buildWorkflowWrappedPrompt({
+    cwd: params.cwd,
+    userPrompt: params.userPrompt?.trim() || '（示例任务）',
+    workflowSkill: params.workflowSkill,
+    bundle: params.bundle,
+  });
+  const sources = [
+    '固定前导：零污染铁律与项目自有规则优先',
+    params.workflowSkill === 'auto'
+      ? '内置 AGENTS.md 入口门禁摘要'
+      : params.workflowSkill === 'none'
+        ? '不使用工作流（自由对话）'
+        : `指定技能规范：${params.workflowSkill}`,
+    params.workflowSkill === 'auto'
+      ? '未附加通用底线（auto 模式）'
+      : '通用工程与表达底线摘要',
+    ...wrapped.detectedProjectRules.map((rule) => `项目规则：${rule}`),
+  ];
+  return {
+    finalPrompt: wrapped.finalPrompt,
+    sources,
+    bundleVersion: params.bundle.bundleVersion,
+    detectedProjectRules: wrapped.detectedProjectRules,
+    truncated: false,
+  };
+}
+
 const IGNORED_INJECT_SEGMENTS = new Set([
   '.git',
   'node_modules',

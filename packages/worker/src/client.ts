@@ -40,6 +40,7 @@ import type {
 } from './runtime/types.js';
 import {
   buildWorkflowWrappedPrompt,
+  buildWorkflowInjectionPreview,
   injectWorkflowSafely,
   resolveBuiltinCodingFlowDir,
   validateAndLoadWorkflowBundle,
@@ -895,6 +896,38 @@ export class WorkerClient {
     params: Record<string, unknown>
   ): Promise<void> {
     try {
+      if (method === 'workflow.preview_injection') {
+        const rawSkill =
+          typeof params.skill === 'string' ? params.skill : 'auto';
+        const workflowSkill = (
+          ['auto', 'wf-init', 'wf-fix', 'wf-clarify', 'wf-design', 'wf-plan', 'wf-execute', 'wf-review', 'wf-ship', 'none'].includes(
+            rawSkill
+          )
+            ? rawSkill
+            : 'auto'
+        ) as WorkflowSkillId;
+        const cwd =
+          typeof params.cwd === 'string' && params.cwd.trim()
+            ? params.cwd.trim()
+            : process.cwd();
+        const userPrompt =
+          typeof params.userPrompt === 'string' && params.userPrompt.trim()
+            ? params.userPrompt.trim()
+            : '（示例任务）';
+        const preview = buildWorkflowInjectionPreview({
+          cwd,
+          workflowSkill,
+          bundle: this.bundle,
+          userPrompt,
+        });
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: preview,
+        });
+        return;
+      }
       if (method === 'workflow.refresh') {
         const sourcePath =
           typeof params.sourcePath === 'string' && params.sourcePath.trim()
