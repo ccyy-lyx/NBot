@@ -357,9 +357,19 @@ async function translateSdkItem(
   switch (type) {
     case 'text':
     case 'message':
-    case 'assistant': {
+    case 'assistant':
+    case 'assistant_message':
+    case 'output_text':
+    case 'text_delta':
+    case 'content_block_delta': {
+      // 兼容 SDK 1.5.x 多种正文形态：content / text / delta.text
+      const delta = isJsonObject(item.delta) ? item.delta : null;
       const content =
-        readString(item.content) ?? readString(item.text) ?? readString(item.delta);
+        readString(item.content) ??
+        readString(item.text) ??
+        readString(item.delta) ??
+        readString(delta?.text) ??
+        null;
       if (content) emitEvent(session, 'text', { content });
       return;
     }
@@ -490,12 +500,12 @@ async function runSdkPrompt(
     }
     return;
   }
-  // 非流式兼容：字符串或单条结构化结果
+  // 非流式兼容：字符串或单条结构化结果；事件可能已通过 session.event 先行推送
   if (typeof output === 'string') {
     if (output) emitEvent(session, 'text', { content: output });
-    return;
+  } else if (isJsonObject(output)) {
+    await translateSdkItem(session, output);
   }
-  if (isJsonObject(output)) await translateSdkItem(session, output);
 }
 
 async function handleInitialize(): Promise<JsonObject> {

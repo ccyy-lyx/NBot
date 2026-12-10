@@ -163,9 +163,12 @@ async function handlePrompt(params) {
   await delay(5);
   if (turn.cancelled) return finishTurn(session, turn, true);
 
-  emitEvent(session.id, 'text', {
-    content: `第 ${round} 轮（模型：${model}）：${text}；上下文：${context}`,
-  });
+  // 测试“只有思考没有正文”的通道异常；真实 SDK 若形状变化也走同一兜底
+  if (!text.includes('only-thought')) {
+    emitEvent(session.id, 'text', {
+      content: `第 ${round} 轮（模型：${model}）：${text}；上下文：${context}`,
+    });
+  }
   emitEvent(session.id, 'usage', {
     inputTokens: round * 10,
     outputTokens: 6,

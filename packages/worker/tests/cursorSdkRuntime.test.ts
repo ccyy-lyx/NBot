@@ -335,6 +335,22 @@ describe('S6 Cursor SDK 运行时：JSONL 子进程契约', () => {
     expect(nextEvents.some((event) => event.kind === 'done')).toBe(true);
   });
 
+  it('只有思考没有正文时明确报 CURSOR_NO_ASSISTANT_TEXT，不伪造回复', async () => {
+    const runtime = makeRuntime();
+    const session = await runtime.openSession(
+      sessionOptions({ nbotSessionId: 'no-text-1' })
+    );
+    const events = await collect(
+      session.send({ text: 'only-thought 你好', workflowSkill: 'auto' })
+    );
+    const error = events.find((event) => event.kind === 'error');
+    expect(error).toBeDefined();
+    expect(error?.payload?.code).toBe('CURSOR_NO_ASSISTANT_TEXT');
+    expect(textOf(events)).not.toContain('only-thought');
+    expect(events.some((event) => event.kind === 'thought')).toBe(true);
+    await session.close();
+  });
+
   it('close 回收子进程，不残留进程树', async () => {
     const runtime = makeRuntime();
     await runtime.detect();
