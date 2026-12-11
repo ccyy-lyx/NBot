@@ -94,6 +94,8 @@ export interface CodeThreadProps {
   questions?: CodeQuestionDto[];
   /** S3：当前会话持久事件（计划/用量/子代理/提问/审批） */
   runtimeEvents?: CodeStreamEventDto[];
+  /** M1 S5：WS 连接态；非 online 时显示顶部状态条 */
+  connectionState?: 'connecting' | 'online' | 'syncing' | 'offline';
   streamingText?: string;
   /** 流式思考；与正文分开，默认折叠，不拼进气泡 */
   streamingThought?: string;
@@ -191,6 +193,7 @@ export function CodeThread({
   rules = [],
   questions = [],
   runtimeEvents = [],
+  connectionState = 'online',
   streamingText = '',
   streamingThought = '',
   onLoadEvent,
@@ -718,6 +721,42 @@ export function CodeThread({
           <span>
             当前目录已有 {concurrentCount}{' '}
             个活跃会话，若同时修改文件可能互相覆盖，请通过审批把控写入顺序
+          </span>
+        </div>
+      )}
+
+      {/* M1 S5：WS 重连/同步状态条；不阻塞浏览，只暂停发送 */}
+      {connectionState !== 'online' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mx-3 min-[900px]:mx-4 mt-3 px-3.5 py-2 rounded-2xl border text-xs flex items-center gap-2"
+          style={{
+            backgroundColor:
+              connectionState === 'offline'
+                ? 'var(--warn-bg)'
+                : 'var(--subtle-bg)',
+            color:
+              connectionState === 'offline'
+                ? 'var(--warn-text)'
+                : 'var(--text-2)',
+            borderColor:
+              connectionState === 'offline'
+                ? 'var(--warn-border)'
+                : 'var(--border-soft)',
+          }}
+        >
+          {connectionState === 'offline' ? (
+            <AlertTriangle size={14} className="shrink-0" />
+          ) : (
+            <RotateCcw size={14} className="shrink-0 animate-spin" />
+          )}
+          <span>
+            {connectionState === 'offline'
+              ? '连接已断开，正在自动重连；历史内容仍可查看，发送暂不可用'
+              : connectionState === 'syncing'
+                ? '正在同步会话、审批与提问，发送暂不可用；完成后自动恢复'
+                : '正在连接云端…'}
           </span>
         </div>
       )}

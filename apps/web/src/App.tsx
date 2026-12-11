@@ -2704,6 +2704,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               draft={sid ? codeDraftBySession[sid] ?? '' : ''}
               codeError={sid ? codeErrorBySession[sid] : null}
               concurrentCount={sameProjectActive}
+              connectionState={wsConnectionState}
               onSelectSession={handleSelectCodeSession}
               onCreateSession={async (params) => {
                 // S5：快捷入口也统一进入草稿页，首条消息才真正创建会话

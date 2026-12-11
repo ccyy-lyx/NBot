@@ -209,4 +209,68 @@ describe('S3 原生运行时 UI：徽标、计划、用量、子代理、提问�
     expect(screen.getByText('子任务：补测试')).toBeInTheDocument();
     expect(screen.getByText('需要确认执行范围')).toBeInTheDocument();
   });
+
+  it('CodeThread 连接非 online 时显示重连/同步状态条', () => {
+    const api = {
+      getCodeAgentCapabilities: vi.fn(),
+      listCodeQuestions: vi.fn(),
+    } as unknown as NBotApiClient;
+    const { rerender } = render(
+      <CodeThread
+        api={api}
+        status={status}
+        sessions={[session]}
+        activeSession={session}
+        messages={[]}
+        approvals={[]}
+        workflowSkills={BUILTIN_WORKFLOW_SKILLS}
+        selectedWorkflowSkill="auto"
+        draft=""
+        concurrentCount={1}
+        connectionState="offline"
+        onSelectSession={() => undefined}
+        onCreateSession={async () => undefined}
+        onWorkflowSkillChange={() => undefined}
+        onDraftChange={() => undefined}
+        onSend={async () => undefined}
+        onAbort={async () => undefined}
+        onDecideApproval={async () => undefined}
+        onUpdateSettings={async () => undefined}
+        onRevokeRule={async () => undefined}
+        onInjectWorkflow={async () => ({ copiedFiles: [], skippedExistingFiles: [] })}
+        onAnswerQuestion={async () => undefined}
+      />
+    );
+    expect(
+      screen.getByText(/连接已断开，正在自动重连/)
+    ).toBeInTheDocument();
+
+    rerender(
+      <CodeThread
+        api={api}
+        status={status}
+        sessions={[session]}
+        activeSession={session}
+        messages={[]}
+        approvals={[]}
+        workflowSkills={BUILTIN_WORKFLOW_SKILLS}
+        selectedWorkflowSkill="auto"
+        draft=""
+        concurrentCount={1}
+        connectionState="syncing"
+        onSelectSession={() => undefined}
+        onCreateSession={async () => undefined}
+        onWorkflowSkillChange={() => undefined}
+        onDraftChange={() => undefined}
+        onSend={async () => undefined}
+        onAbort={async () => undefined}
+        onDecideApproval={async () => undefined}
+        onUpdateSettings={async () => undefined}
+        onRevokeRule={async () => undefined}
+        onInjectWorkflow={async () => ({ copiedFiles: [], skippedExistingFiles: [] })}
+        onAnswerQuestion={async () => undefined}
+      />
+    );
+    expect(screen.getByText(/正在同步会话、审批与提问/)).toBeInTheDocument();
+  });
 });
