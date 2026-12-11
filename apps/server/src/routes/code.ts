@@ -80,6 +80,7 @@ interface ProjectRow {
 interface SessionJoinedRow {
   id: string;
   project_id: string;
+  worker_node_id: string;
   project_name: string;
   project_abs_path: string;
   agent_id: CodeAgentId;
@@ -644,6 +645,21 @@ export function registerCodeRoutes(
   workerHub: WorkerHub,
   options: CodeRoutesOptions = {}
 ): void {
+  /**
+   * M1 S12：派活/改设置前校验“当前连接的安装”就是工作区/会话所属安装。
+   * 同名机器重装后，新安装不会接管旧安装的目录、任务与审批。
+   */
+  const assertActiveInstallOwns = (workerNodeId: string, label: string): void => {
+    const activeNodeId = workerHub.getActiveNodeId();
+    if (!activeNodeId || activeNodeId !== workerNodeId) {
+      throw new AppError({
+        statusCode: 409,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: `Active worker install ${activeNodeId ?? 'none'} does not own ${workerNodeId}`,
+        userMessage: `该${label}属于另一台安装，请在当前安装重新授权后再试`,
+      });
+    }
+  };
   // S3：Worker 发来原生提问后先落库，再只向主人三端广播提问卡（断线后仍可看到未决提问）
   if (workerHub.hooks) {
     workerHub.hooks.onQuestionRequested = async (req) => {
@@ -809,14 +825,26 @@ export function registerCodeRoutes(
         node?.agents_status
       );
 
-      const projRows = await dbContext.query<ProjectRow & Record<string, unknown>>(
-        `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
-                COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
-         FROM authorized_projects p
-         LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
-         GROUP BY p.id
-         ORDER BY p.created_at ASC`
-      );
+      const activeNodeId = workerHub.getActiveNodeId() ?? node?.id ?? null;
+      const projRows = activeNodeId
+        ? await dbContext.query<ProjectRow & Record<string, unknown>>(
+            `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
+                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
+             FROM authorized_projects p
+             LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
+             WHERE p.worker_node_id = $1
+             GROUP BY p.id
+             ORDER BY p.created_at ASC`,
+            [activeNodeId]
+          )
+        : await dbContext.query<ProjectRow & Record<string, unknown>>(
+            `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
+                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
+             FROM authorized_projects p
+             LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
+             GROUP BY p.id
+             ORDER BY p.created_at ASC`
+          );
 
       const projects: AuthorizedProjectDto[] = projRows.map((p) => ({
         id: p.id,
@@ -943,14 +971,18 @@ export function registerCodeRoutes(
 
       // 实时下发剩余授权目录白名单覆盖本机 PathGuard，确保撤销授权立即生效
       if (workerHub.isOnline()) {
-        const remain = await dbContext.query<{ abs_path: string }>(
-          `SELECT abs_path FROM authorized_projects`
-        );
-        await workerHub
-          .callWorkerRpc('projects.sync_dirs', {
-            authorizedDirs: remain.map((r) => r.abs_path),
-          })
-          .catch(() => undefined);
+        const activeNodeId = workerHub.getActiveNodeId();
+        if (activeNodeId) {
+          const remain = await dbContext.query<{ abs_path: string }>(
+            `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1`,
+            [activeNodeId]
+          );
+          await workerHub
+            .callWorkerRpc('projects.sync_dirs', {
+              authorizedDirs: remain.map((r) => r.abs_path),
+            })
+            .catch(() => undefined);
+        }
       }
 
       return createSuccess({ deletedId: id });
@@ -977,7 +1009,7 @@ export function registerCodeRoutes(
 
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         projectId
-          ? `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+          ? `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -987,7 +1019,7 @@ export function registerCodeRoutes(
              JOIN authorized_projects p ON p.id = s.project_id
              WHERE s.project_id = $1 AND ${archivedWhere}
              ORDER BY ${orderBy}`
-          : `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+          : `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -1065,7 +1097,7 @@ export function registerCodeRoutes(
       });
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -1139,7 +1171,7 @@ export function registerCodeRoutes(
       });
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -1264,7 +1296,8 @@ export function registerCodeRoutes(
         });
       }
 
-      const activeNodeId = workerHub.getActiveNodeId() ?? proj.worker_node_id;
+      const activeNodeId = proj.worker_node_id;
+      assertActiveInstallOwns(activeNodeId, '工作区');
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
@@ -1374,7 +1407,7 @@ export function registerCodeRoutes(
       );
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -1401,7 +1434,7 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 p.worker_node_id,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
@@ -1423,7 +1456,8 @@ export function registerCodeRoutes(
         });
       }
 
-      const activeNodeId = workerHub.getActiveNodeId() ?? session.worker_node_id;
+      const activeNodeId = session.worker_node_id;
+      assertActiveInstallOwns(activeNodeId, '会话');
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
@@ -1564,7 +1598,7 @@ export function registerCodeRoutes(
       }
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -1897,7 +1931,7 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 p.worker_node_id,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
@@ -1951,7 +1985,8 @@ export function registerCodeRoutes(
         });
       }
 
-      const activeNodeId = workerHub.getActiveNodeId() ?? session.worker_node_id;
+      const activeNodeId = session.worker_node_id;
+      assertActiveInstallOwns(activeNodeId, '会话');
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
@@ -2097,7 +2132,7 @@ export function registerCodeRoutes(
       }
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -2370,7 +2405,7 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -2399,6 +2434,7 @@ export function registerCodeRoutes(
           userMessage: '未找到该 Code 会话',
         });
       }
+      assertActiveInstallOwns(session.worker_node_id, '会话');
 
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
@@ -3035,7 +3071,7 @@ export function registerCodeRoutes(
         });
       }
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -3118,7 +3154,7 @@ export function registerCodeRoutes(
         ]
       );
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,

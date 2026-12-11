@@ -27,6 +27,7 @@ import {
   type SensitiveOpHandler,
 } from './adapters/index.js';
 import { ApprovalGate } from './approvalGate.js';
+import { loadOrCreateInstallId } from './installIdentity.js';
 import { PathGuard } from './pathGuard.js';
 import { SessionManager } from './runtime/sessionManager.js';
 import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
@@ -74,6 +75,10 @@ export interface WorkerClientOptions {
   workerToken: string;
   nodeKey: string;
   authorizedDirs: string[];
+  /** M1 S10：安装身份；缺省从 %NBOT_HOME%/install.json 读取或生成 */
+  installId?: string;
+  /** M1 S10：覆盖 NBOT_HOME（测试隔离用） */
+  nbotHome?: string;
   codingFlowSourcePath?: string;
   heartbeatIntervalMs?: number;
   reconnectBaseDelayMs?: number;
@@ -177,6 +182,8 @@ export class WorkerClient {
   private reconnectAttempt = 0;
   private stopped = false;
   private connected = false;
+  /** M1 S10：本安装持久身份，随 hello 上报给 Hub */
+  private readonly installId: string;
   private readonly activeTurns = new Map<string, AbortController>();
   /** M1 S3：断线期间暂存持久帧，重连后按原顺序补发；Hub 按 eventId 去重 */
   private readonly replayBuffer: Array<Record<string, unknown>> = [];
@@ -203,6 +210,8 @@ export class WorkerClient {
 
   constructor(options: WorkerClientOptions) {
     this.options = options;
+    this.installId =
+      options.installId?.trim() || loadOrCreateInstallId(options.nbotHome);
     this.pathGuard = new PathGuard(options.authorizedDirs);
     this.approvalGate = new ApprovalGate({
       pathGuard: this.pathGuard,
@@ -489,6 +498,10 @@ export class WorkerClient {
       socket.terminate();
     }
   }
+  public getInstallId(): string {
+    return this.installId;
+  }
+
   public sendRaw(msg: Record<string, unknown>, allowBuffer = true): boolean {
     const key = allowBuffer ? this.persistentKey(msg) : null;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -582,6 +595,7 @@ export class WorkerClient {
           payload: {
             token: this.options.workerToken,
             nodeKey: this.options.nodeKey,
+            installId: this.installId,
             hostname: os.hostname(),
             platform: process.platform,
             agents: this.lastAgentsStatus ?? {},

@@ -669,14 +669,28 @@ export class WorkerHub {
     }
 
     const nodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
+    const installId =
+      typeof payload.installId === 'string' && payload.installId.trim()
+        ? payload.installId.trim().slice(0, 64)
+        : null;
     const hostname = String(payload.hostname ?? 'dev-pc').slice(0, 128);
     const platform = String(payload.platform ?? 'unknown').slice(0, 32);
     // Hub 重启或 Worker 重连时，用 DB 里上次已知的目录兜底，避免无 capabilities 的 hello 清空缓存
     const previousRows = await this.dbContext.query<{
+      id: string;
       agents_status: Record<string, Partial<CodeAgentStatusDto>> | null;
     }>(
-      `SELECT agents_status FROM worker_nodes WHERE node_key = $1 LIMIT 1`,
-      [nodeKey]
+      installId
+        ? `SELECT id, agents_status FROM worker_nodes
+            WHERE install_id = $1
+               OR (node_key = $2 AND install_id IS NULL)
+            ORDER BY (install_id IS NOT NULL) DESC, last_seen_at DESC NULLS LAST
+            LIMIT 1`
+        : `SELECT id, agents_status FROM worker_nodes
+            WHERE node_key = $1
+            ORDER BY (install_id IS NULL) DESC, last_seen_at DESC NULLS LAST
+            LIMIT 1`,
+      installId ? [installId, nodeKey] : [nodeKey]
     );
     const previousAgents =
       this.lastAgentsStatus ??
@@ -699,20 +713,62 @@ export class WorkerHub {
     this.lastHeartbeatAt = Date.now();
     this.lastAgentsStatus = agents;
 
-    const rows = await this.dbContext.query<{ id: string }>(
-      `INSERT INTO worker_nodes (node_key, hostname, platform, online, agents_status, last_seen_at, updated_at)
-       VALUES ($1, $2, $3, TRUE, $4::jsonb, NOW(), NOW())
-       ON CONFLICT (node_key) DO UPDATE
-         SET hostname = EXCLUDED.hostname,
-             platform = EXCLUDED.platform,
-             online = TRUE,
-             agents_status = EXCLUDED.agents_status,
-             last_seen_at = NOW(),
-             updated_at = NOW()
-       RETURNING id`,
-      [nodeKey, hostname, platform, JSON.stringify(agents)]
-    );
-    this.nodeId = rows[0].id;
+    // M1 S11：按 installId 识别安装；旧 Worker 无 installId 时兼容认领/复用同一 node_key 行。
+    const nodeId = await this.dbContext.withTransaction(async (tx) => {
+      let targetId: string | null = null;
+      if (installId) {
+        const byInstall = await tx.query<{ id: string }>(
+          `SELECT id FROM worker_nodes WHERE install_id = $1 LIMIT 1`,
+          [installId]
+        );
+        targetId = byInstall[0]?.id ?? null;
+        if (!targetId) {
+          const legacy = await tx.query<{ id: string }>(
+            `SELECT id FROM worker_nodes
+              WHERE node_key = $1 AND install_id IS NULL
+              ORDER BY last_seen_at DESC NULLS LAST
+              LIMIT 1`,
+            [nodeKey]
+          );
+          targetId = legacy[0]?.id ?? null;
+        }
+      } else {
+        const sameKey = await tx.query<{ id: string }>(
+          `SELECT id FROM worker_nodes
+            WHERE node_key = $1
+            ORDER BY (install_id IS NULL) DESC, last_seen_at DESC NULLS LAST
+            LIMIT 1`,
+          [nodeKey]
+        );
+        targetId = sameKey[0]?.id ?? null;
+      }
+
+      if (targetId) {
+        await tx.query(
+          `UPDATE worker_nodes
+              SET install_id = COALESCE(install_id, $2),
+                  hostname = $3,
+                  platform = $4,
+                  online = TRUE,
+                  agents_status = $5::jsonb,
+                  last_seen_at = NOW(),
+                  updated_at = NOW()
+            WHERE id = $1`,
+          [targetId, installId, hostname, platform, JSON.stringify(agents)]
+        );
+        return targetId;
+      }
+
+      const inserted = await tx.query<{ id: string }>(
+        `INSERT INTO worker_nodes
+           (node_key, install_id, hostname, platform, online, agents_status, last_seen_at, updated_at)
+         VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, NOW(), NOW())
+         RETURNING id`,
+        [nodeKey, installId, hostname, platform, JSON.stringify(agents)]
+      );
+      return inserted[0].id;
+    });
+    this.nodeId = nodeId;
 
     // 写库后复核 socket 仍为当前活跃连接，防止握手瞬间断连误报在线
     if (this.closed || this.socket !== socket || socket.readyState !== 1) {
@@ -721,7 +777,8 @@ export class WorkerHub {
 
     // 同步云端已落库的离线授权目录至本机 PathGuard（与本机初始白名单取并集，避免离线新增目录派活被拒）
     const dbProjRows = await this.dbContext.query<{ abs_path: string }>(
-      `SELECT abs_path FROM authorized_projects`
+      `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1`,
+      [this.nodeId]
     );
     if (dbProjRows.length > 0 && this.socket === socket && socket.readyState === 1) {
       const workerInitDirs = Array.isArray(payload.authorizedDirs)
@@ -1501,6 +1558,21 @@ export class WorkerHub {
           : null,
     };
     if (!req.sessionId || !req.workerReqId) return;
+    // M1 S12：只接受当前安装所属会话的审批，避免同名重装旧连接串入。
+    const ownerRows = await this.dbContext.query<{ worker_node_id: string }>(
+      `SELECT p.worker_node_id
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.id = $1`,
+      [req.sessionId]
+    );
+    if (!ownerRows[0] || ownerRows[0].worker_node_id !== this.nodeId) {
+      this.logger.warn(
+        { sessionId: req.sessionId, workerNodeId: this.nodeId },
+        '忽略非当前安装的会话审批请求'
+      );
+      return;
+    }
     await this.hooks.onApprovalRequested?.(req);
   }
 

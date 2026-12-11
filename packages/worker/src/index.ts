@@ -18,6 +18,7 @@ export * from './runtime/sessionManager.js';
 export * from './runtime/index.js';
 export * from './runtime/defaultRegistry.js';
 export * from './client.js';
+export * from './installIdentity.js';
 
 /** 本地 Worker 运行配置 */
 export interface WorkerConfig extends WorkerClientOptions {

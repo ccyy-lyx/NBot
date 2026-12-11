@@ -17,7 +17,9 @@ import { users } from './auth.js';
 
 export const workerNodes = pgTable('worker_nodes', {
   id: uuid('id').defaultRandom().primaryKey(),
-  nodeKey: varchar('node_key', { length: 64 }).notNull().unique(),
+  nodeKey: varchar('node_key', { length: 64 }).notNull(),
+  /** M1 S11：Worker 安装身份；旧版 Worker 首次接入前为空 */
+  installId: varchar('install_id', { length: 64 }),
   hostname: varchar('hostname', { length: 128 }).notNull(),
   platform: varchar('platform', { length: 32 }).notNull(),
   online: boolean('online').notNull().default(false),

@@ -481,6 +481,16 @@ export function registerCodeApprovalRoutes(
         });
       }
       const isOutside = detail.scope === 'outside';
+      const activeNodeId = workerHub.getActiveNodeId();
+      if (!activeNodeId || activeNodeId !== detail.worker_node_id) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Approval ${id} belongs to another worker install`,
+          userMessage:
+            '该审批属于另一台安装，请在当前安装重新处理；旧决议不会下发到新安装',
+        });
+      }
       const allowed = isOutside
         ? ['allow_once', 'always_allow', 'deny']
         : ['approve', 'reject', 'abort'];

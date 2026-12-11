@@ -11,12 +11,15 @@ import { WorkerHub } from '../src/ws/workerHub.js';
  */
 function createFakeHub(graceMs: number) {
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  const dbQuery = async (sql: string) => {
+    if (sql.includes('INSERT INTO worker_nodes')) return [{ id: 'node-1' }];
+    return [];
+  };
   const dbContext = {
     driver: 'pglite',
-    query: async (sql: string) => {
-      if (sql.includes('INSERT INTO worker_nodes')) return [{ id: 'node-1' }];
-      return [];
-    },
+    query: dbQuery,
+    withTransaction: async <T>(fn: (tx: { query: typeof dbQuery }) => Promise<T>) =>
+      fn({ query: dbQuery }),
   } as unknown as ConstructorParameters<typeof WorkerHub>[0]['dbContext'];
   const clientHub = {
     broadcastToRole: (

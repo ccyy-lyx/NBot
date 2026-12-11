@@ -242,7 +242,8 @@ export function CodeWorkspaceList({
             还没有工作区
           </b>
           <span>
-            添加一个本地项目目录后，就能在这里新建 Code 会话。仅主人可授权目录。
+            该安装尚未授权任何工作区；添加一个本地项目目录后，就能在这里新建 Code
+            会话。仅主人可授权目录。
           </span>
           <button
             type="button"
