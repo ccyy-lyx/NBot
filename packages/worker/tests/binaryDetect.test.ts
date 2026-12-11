@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   detectBinary,
   rankCommandCandidates,
+  windowsDesktopInstallCandidates,
 } from '../src/adapters/acpBase.js';
 
 /**
@@ -18,8 +19,7 @@ describe.sequential('Windows 命令探测优先真实可执行文件', () => {
     process.env.PATH = originalPath;
   });
 
-  it('候选排序：exe > cmd/bat > 其他扩展名 > 无扩展名 > ps1', () => {
-    const ranked = rankCommandCandidates([
+  it('候选排序：exe > cmd/bat > 其他扩展名 > 无扩展名 > ps1', () => {    const ranked = rankCommandCandidates([
       'C:\\Users\\demo\\AppData\\Roaming\\npm\\codex',
       'C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.ps1',
       'C:\\tools\\codex.cmd',
@@ -35,6 +35,27 @@ describe.sequential('Windows 命令探测优先真实可执行文件', () => {
       'C:\\Users\\demo\\AppData\\Roaming\\npm\\codex',
       'C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.ps1',
     ]);
+  });
+
+  it('Windows 桌面/Store 候选包含 Codex 与 OpenCode 已知安装路径', () => {
+    const env = {
+      LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local',
+      ProgramFiles: 'C:\\Program Files',
+    } as NodeJS.ProcessEnv;
+    expect(windowsDesktopInstallCandidates('codex', env)).toEqual(
+      expect.arrayContaining([
+        'C:\\Users\\demo\\AppData\\Local\\Microsoft\\WindowsApps\\codex.exe',
+        'C:\\Users\\demo\\AppData\\Local\\Programs\\codex\\codex.exe',
+        'C:\\Program Files\\Codex\\codex.exe',
+      ])
+    );
+    expect(windowsDesktopInstallCandidates('opencode', env)).toEqual(
+      expect.arrayContaining([
+        'C:\\Users\\demo\\AppData\\Local\\Programs\\opencode\\opencode.exe',
+        'C:\\Program Files\\OpenCode\\opencode.exe',
+      ])
+    );
+    expect(windowsDesktopInstallCandidates('claude', env)).toEqual([]);
   });
 
   it.skipIf(process.platform !== 'win32')(

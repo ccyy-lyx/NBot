@@ -45,6 +45,11 @@ import {
 } from '@nbot/shared';
 import { AddWorkspaceDialog } from './components/AddWorkspaceDialog';
 import type { WsConnectionState } from './lib/wsClient';
+import {
+  clearLastCodeSession,
+  readLastCodeSession,
+  writeLastCodeSession,
+} from './lib/lastCodeSession';
 import type { CodeAgentSettingsParams } from './components/AgentModelControl';
 import { AppShell } from './components/AppShell';
 import { ArchivedConversationsSheet } from './components/ArchivedConversationsSheet';
@@ -1408,6 +1413,54 @@ export function AppContent({ initialPath }: AppRouterProps) {
       void refreshCodeWorkspace();
     });
   }, [userId, isOwnerRole, navigate, refreshCodeWorkspace]);
+
+  // M1 S26：按设备 + 工作区记住最近 Code 会话；显式通知/链接优先，不覆盖。
+  useEffect(() => {
+    if (!isOwnerRole || !activeCodeSessionId) return;
+    const session = codeSessions.find(
+      (item) => item.id === activeCodeSessionId
+    );
+    if (!session || session.archivedAt) return;
+    writeLastCodeSession(window.localStorage, {
+      sessionId: session.id,
+      projectId: session.projectId,
+      workerNodeId: codeStatus?.nodeId ?? null,
+    });
+  }, [isOwnerRole, activeCodeSessionId, codeSessions, codeStatus?.nodeId]);
+
+  const lastCodeSessionRestoreRef = useRef(false);
+  useEffect(() => {
+    if (!userId || !isOwnerRole) return;
+    if (activeCodeSessionId || codeDraftOpen) return;
+    if (!pathname.startsWith('/code')) return;
+    if (!codeStatus || codeSessions.length === 0) return;
+    if (lastCodeSessionRestoreRef.current) return;
+    lastCodeSessionRestoreRef.current = true;
+    const record = readLastCodeSession(
+      window.localStorage,
+      codeStatus.nodeId
+    );
+    if (!record) return;
+    const session = codeSessions.find(
+      (item) => item.id === record.sessionId && !item.archivedAt
+    );
+    if (session) {
+      setCodeDraftOpen(false);
+      setActiveCodeSessionId(session.id);
+    } else {
+      clearLastCodeSession(window.localStorage);
+      showToast('上次 Code 会话不可用', '可能已归档或删除，已回到工作区');
+    }
+  }, [
+    userId,
+    isOwnerRole,
+    activeCodeSessionId,
+    codeDraftOpen,
+    pathname,
+    codeStatus,
+    codeSessions,
+    showToast,
+  ]);
 
   // 主人切换 Code 会话时加载历史消息、持久事件与未决提问（离线同样可读）
   useEffect(() => {

@@ -15,6 +15,7 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type {
   AvatarColor,
+  BotAvatarId,
   ChatImageAttachment,
   ChatMessageDto,
   ConversationDto,
@@ -47,6 +48,7 @@ export interface ChatThreadProps {
   streamingText?: string;
   streamingBotName?: string;
   streamingBotColor?: AvatarColor;
+  streamingBotAvatarId?: BotAvatarId | null;
   draft: string;
   onDraftChange: (next: string) => void;
   onSend: (
@@ -84,6 +86,8 @@ function MessageImages({ meta }: { meta: ChatMessageDto['meta'] }) {
           key={`${img.mime}-${index}`}
           alt="聊天图片"
           src={`data:${img.mime};base64,${img.dataBase64}`}
+          loading="lazy"
+          decoding="async"
           className="max-w-full max-h-64 rounded-2xl object-contain"
         />
       ))}
@@ -100,6 +104,7 @@ export function ChatThread({
   streamingText = '',
   streamingBotName,
   streamingBotColor = 'teal',
+  streamingBotAvatarId,
   draft,
   onDraftChange,
   onSend,
@@ -497,6 +502,7 @@ export function ChatThread({
         {messages.length === 0 && !streamingText && !isStreaming ? (
           <div className="my-auto text-center flex flex-col items-center gap-2.5 py-8">
             <BotAvatar
+              avatarId={primaryBot?.avatarId}
               color={displayAvatarColor}
               size={46}
               label={conversation.title}
@@ -575,6 +581,7 @@ export function ChatThread({
                       (botMember?.avatarColor as AvatarColor) ??
                       displayAvatarColor
                     }
+                    avatarId={botMember?.avatarId}
                     content={
                       msg.content === IMAGE_ONLY_PLACEHOLDER ? '' : msg.content
                     }
@@ -597,6 +604,7 @@ export function ChatThread({
             avatarColor={
               (streamingBotColor as AvatarColor) || displayAvatarColor
             }
+            avatarId={streamingBotAvatarId ?? primaryBot?.avatarId}
             content={streamingText || '思考中...'}
             streaming
             streamingId={conversation.id}
