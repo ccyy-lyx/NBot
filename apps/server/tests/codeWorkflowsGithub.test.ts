@@ -280,7 +280,7 @@ describe('S2/S5 工作流 GitHub 接口', () => {
       headers: OWNER_TOKEN_HEADER(ownerToken),
     });
     expect(second.statusCode).toBe(409);
-    expect(second.json().error.userMessage).toContain('正在检查');
+    expect(second.json().error.userMessage).toContain('正在处理');
 
     resolveRpc({
       state: SUCCESS_STATE,
@@ -323,6 +323,112 @@ describe('S2/S5 工作流 GitHub 接口', () => {
     expect(message).not.toContain('ENOENT');
     expect(message).not.toContain('C:\\Users');
     expect(message).toContain('已保留当前版本');
+  });
+
+  it('GET 在线时从 Worker 同步真实来源，离线/失败回退 DB', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    vi.spyOn(app.workerHub, 'callWorkerRpc').mockImplementation(async (method) => {
+      if (method === 'workflow.state') {
+        return {
+          state: { ...SUCCESS_STATE, sourceKind: 'cache' },
+          skills: [...BUILTIN_WORKFLOW_SKILLS],
+        };
+      }
+      throw new Error('unexpected method');
+    });
+
+    const synced = await getWorkflow(app, ownerToken);
+    expect(synced.sourceKind).toBe('cache');
+    expect(synced.upstreamRef).toBe('main@a5dd882');
+
+    const rpc = vi.mocked(app.workerHub.callWorkerRpc);
+    rpc.mockRejectedValue(new Error('state failed'));
+    const fallback = await getWorkflow(app, ownerToken);
+    expect(fallback.sourceKind).toBe('cache');
+    expect(fallback.bundleVersion).toBe(SUCCESS_STATE.bundleVersion);
+  });
+
+  it('回滚到内置成功，来源/上游/错误同步更新', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    vi.spyOn(app.workerHub, 'callWorkerRpc').mockResolvedValue({
+      state: {
+        sourceKind: 'builtin',
+        bundleVersion: 'cf-builtin-new',
+        sourcePath: '/repo/packages/shared/builtin-coding-flow',
+        upstreamRef: null,
+        checkedAt: '2026-12-11T12:00:00.000Z',
+        lastError: null,
+      },
+      skills: [...BUILTIN_WORKFLOW_SKILLS],
+    });
+
+    const res = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/use-builtin',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(res.statusCode).toBe(200);
+    const dto = res.json().data as Record<string, unknown>;
+    expect(dto.sourceKind).toBe('builtin');
+    expect(dto.upstreamRef).toBeNull();
+    expect(dto.lastError).toBeNull();
+    expect(dto.bundleVersion).toBe('cf-builtin-new');
+  });
+
+  it('回滚失败保留当前 GitHub 版本', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    const rpc = vi.spyOn(app.workerHub, 'callWorkerRpc');
+    rpc.mockResolvedValue({
+      state: SUCCESS_STATE,
+      skills: [...BUILTIN_WORKFLOW_SKILLS],
+    });
+    const checked = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(checked.statusCode).toBe(200);
+
+    rpc.mockRejectedValue(new Error('回滚随仓内置工作流失败'));
+    const failed = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/use-builtin',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(failed.statusCode).toBe(400);
+
+    const after = await getWorkflow(app, ownerToken);
+    expect(after.sourceKind).toBe('github');
+    expect(after.bundleVersion).toBe(SUCCESS_STATE.bundleVersion);
+  });
+
+  it('回滚返回非 builtin 或离线时明确失败', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    const online = vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    vi.spyOn(app.workerHub, 'callWorkerRpc').mockResolvedValue({
+      state: { ...SUCCESS_STATE, sourceKind: 'github' },
+      skills: [...BUILTIN_WORKFLOW_SKILLS],
+    });
+
+    const wrongSource = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/use-builtin',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(wrongSource.statusCode).toBe(502);
+    expect(wrongSource.json().error.userMessage).toContain('不完整');
+
+    online.mockReturnValue(false);
+    const offline = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/use-builtin',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(offline.statusCode).toBe(409);
+    expect(offline.json().error.userMessage).toContain('离线');
   });
 
   it('本地源目录刷新成功后标记 sourceKind=local 并清空上游/错误', async () => {

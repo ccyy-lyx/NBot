@@ -95,7 +95,8 @@ function normalizeSkills(value: unknown): WorkflowSkillMeta[] {
 /** Worker 返回的状态可能来自旧版/异常包；不完整时返回 null 由调用方保留旧版本 */
 function parseWorkerWorkflowState(
   payload: WorkerWorkflowStatePayload,
-  fallbackSkills: WorkflowSkillMeta[]
+  fallbackSkills: WorkflowSkillMeta[],
+  refreshedAt: string = new Date().toISOString()
 ): WorkflowStateWrite | null {
   const state = payload?.state;
   if (
@@ -129,7 +130,7 @@ function parseWorkerWorkflowState(
     upstreamRef,
     lastCheckedAt: checkedAt,
     lastError,
-    refreshedAt: new Date().toISOString(),
+    refreshedAt,
   };
 }
 
@@ -269,27 +270,49 @@ export function registerCodeWorkflowRoutes(
     '/api/v1/code/workflows',
     { preHandler: [guards.requireOwner] },
     async () => {
-      const row = await ensureWorkflowBundleRow(dbContext);
-      return createSuccess(toBundleDto(row));
+      const current = await ensureWorkflowBundleRow(dbContext);
+      // Worker 在线时以 Worker 内存状态为准（重启后可能是 cache/builtin/local），
+      // 同步失败/离线则回退 DB 上次状态，不阻塞设置页。
+      if (workerHub.isOnline()) {
+        try {
+          const payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+            'workflow.state',
+            {},
+            2000
+          );
+          const parsed = parseWorkerWorkflowState(
+            payload,
+            normalizeSkills(current.skills_json),
+            toIsoString(current.refreshed_at) ?? new Date().toISOString()
+          );
+          if (parsed) {
+            const synced = await upsertWorkflowState(dbContext, parsed);
+            return createSuccess(toBundleDto(synced));
+          }
+        } catch {
+          // 旧 Worker / 离线 / 超时：保留 DB 上次状态
+        }
+      }
+      return createSuccess(toBundleDto(current));
     }
   );
 
   // 2. 从固定 GitHub 仓库手动检查更新（Worker 直连；成功才切版本，失败保留旧版本并写原因）
-  let workflowCheckInFlight = false;
+  let workflowMutationInFlight = false;
   app.post(
     '/api/v1/code/workflows/check-github',
     { preHandler: [guards.requireOwner] },
     async () => {
       // Hub 侧单飞：两个标签页同时点也只允许一个检查进入 Worker
-      if (workflowCheckInFlight) {
+      if (workflowMutationInFlight) {
         throw new AppError({
           statusCode: 409,
           code: ErrorCode.VALIDATION_ERROR,
           message: 'Workflow check already in progress',
-          userMessage: '正在检查工作流更新，请稍候',
+          userMessage: '正在处理工作流更新，请稍候',
         });
       }
-      workflowCheckInFlight = true;
+      workflowMutationInFlight = true;
       try {
         const current = await ensureWorkflowBundleRow(dbContext);
         if (!workerHub.isOnline()) {
@@ -347,7 +370,71 @@ export function registerCodeWorkflowRoutes(
         const updated = await upsertWorkflowState(dbContext, parsed);
         return createSuccess(toBundleDto(updated));
       } finally {
-        workflowCheckInFlight = false;
+        workflowMutationInFlight = false;
+      }
+    }
+  );
+
+  // 2.1 回滚到随仓内置（仅主人；Worker 写 active.json 持久化，缓存保留）
+  app.post(
+    '/api/v1/code/workflows/use-builtin',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      if (workflowMutationInFlight) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Workflow mutation already in progress',
+          userMessage: '正在处理工作流更新，请稍候',
+        });
+      }
+      workflowMutationInFlight = true;
+      try {
+        const current = await ensureWorkflowBundleRow(dbContext);
+        if (!workerHub.isOnline()) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Primary development worker is offline',
+            userMessage: '主力电脑离线，请先开机连接后再回滚工作流',
+          });
+        }
+
+        let payload: WorkerWorkflowStatePayload;
+        try {
+          payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+            'workflow.use_builtin',
+            {},
+            8000
+          );
+        } catch (err) {
+          const userMessage = humanWorkflowError(err);
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: userMessage,
+            userMessage,
+          });
+        }
+
+        const parsed = parseWorkerWorkflowState(
+          payload,
+          normalizeSkills(current.skills_json)
+        );
+        if (!parsed || parsed.sourceKind !== 'builtin') {
+          const userMessage = '主力电脑返回的回滚状态不完整，已保留当前版本';
+          throw new AppError({
+            statusCode: 502,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: userMessage,
+            userMessage,
+          });
+        }
+
+        const updated = await upsertWorkflowState(dbContext, parsed);
+        return createSuccess(toBundleDto(updated));
+      } finally {
+        workflowMutationInFlight = false;
       }
     }
   );
