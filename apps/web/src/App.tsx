@@ -59,6 +59,7 @@ import { ArchivedConversationsSheet } from './components/ArchivedConversationsSh
 import { BotAvatar } from './components/BotAvatar';
 import { ChatThread, type ChatDisplayError } from './components/ChatThread';
 import { ChatSearchModal } from './components/ChatSearchModal';
+import { ChatToCodeModal } from './components/ChatToCodeModal';
 import type { CodeDraftCreateParams } from './components/CodeDraftSession';
 import { CodeWorkbench } from './components/CodeWorkbench';
 import { CodeWorkspaceList } from './components/CodeWorkspaceList';
@@ -194,6 +195,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
     Record<string, ChatConversationSummaryDto | null>
   >({});
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
+  const [chatToCodeSource, setChatToCodeSource] = useState<{
+    title: string;
+    content: string;
+  } | null>(null);
   const [chatFocusByConv, setChatFocusByConv] = useState<
     Record<string, string | null>
   >({});
@@ -3154,6 +3159,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onOpenSearch={() => setChatSearchOpen(true)}
               focusMessageId={chatFocusByConv[cid] ?? null}
               summary={chatSummaryByConv[cid] ?? null}
+              onHandoffToCode={
+                isOwnerRole
+                  ? (content) =>
+                      setChatToCodeSource({
+                        title: activeConversation.title,
+                        content,
+                      })
+                  : undefined
+              }
               headerRightSlot={
                 isGroup ? (
                   <GroupCollabPopover
@@ -3446,6 +3460,27 @@ export function AppContent({ initialPath }: AppRouterProps) {
               [hit.conversationId]: hit.messageId,
             }));
             setChatSearchOpen(false);
+          }}
+        />
+      )}
+      {chatToCodeSource && (
+        <ChatToCodeModal
+          online={codeStatus?.online ?? false}
+          projects={codeStatus?.projects ?? []}
+          sourceTitle={chatToCodeSource.title}
+          initialContent={chatToCodeSource.content}
+          onClose={() => setChatToCodeSource(null)}
+          onSubmit={async ({ projectId, content }) => {
+            await handleCreateDraftSession({
+              projectId,
+              agentId: 'codex',
+              permissionMode: 'approval',
+              workflowSkill: 'auto',
+              title: `Chat 转交：${chatToCodeSource.title}`.slice(0, 120),
+              content,
+              clientMsgId: crypto.randomUUID(),
+            });
+            setChatToCodeSource(null);
           }}
         />
       )}

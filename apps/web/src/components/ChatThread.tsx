@@ -6,6 +6,7 @@
 import {
   Archive,
   Check,
+  Code2,
   Copy,
   MoreHorizontal,
   Pencil,
@@ -82,6 +83,8 @@ export interface ChatThreadProps {
   focusMessageId?: string | null;
   /** B1-1：较早消息的压缩摘要 */
   summary?: ChatConversationSummaryDto | null;
+  /** B4-4：把当前 Chat 中确认的内容转交 Code 执行 */
+  onHandoffToCode?: (content: string) => void;
 }
 
 function MessageImages({ meta }: { meta: ChatMessageDto['meta'] }) {
@@ -130,6 +133,7 @@ export function ChatThread({
   onOpenSearch,
   focusMessageId,
   summary,
+  onHandoffToCode,
 }: ChatThreadProps) {
   const [showTechDetail, setShowTechDetail] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -161,6 +165,9 @@ export function ChatThread({
   );
   const lastUserMessageId =
     [...messages].reverse().find((msg) => msg.senderType === 'user')?.id ?? null;
+  const lastAssistantContent =
+    [...messages].reverse().find((msg) => msg.senderType === 'bot')?.content ??
+    '';
   const lastMessageLength = messages[messages.length - 1]?.content.length ?? 0;
   const { showPill, onScroll, scrollToBottom } = useStreamFollow({
     containerRef: scrollRef,
@@ -437,6 +444,27 @@ export function ChatThread({
                     </div>
                   ) : (
                     <>
+                      {onHandoffToCode && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!lastAssistantContent.trim()}
+                          title={
+                            lastAssistantContent.trim()
+                              ? '把最近一条助手回复转交 Code 执行'
+                              : '当前会话还没有可转交的助手回复'
+                          }
+                          onClick={() => {
+                            if (!lastAssistantContent.trim()) return;
+                            onHandoffToCode(lastAssistantContent);
+                            setMenuOpen(false);
+                          }}
+                          className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer hover:opacity-80 disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <Code2 size={13} />
+                          <span>转交 Code</span>
+                        </button>
+                      )}
                       {onRenameConversation && (
                         <button
                           type="button"
