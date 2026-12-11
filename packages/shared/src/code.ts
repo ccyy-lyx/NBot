@@ -182,6 +182,7 @@ export const CodeApprovalStatusSchema = z.enum([
   'approved',
   'rejected',
   'aborted',
+  'withdrawn',
   'interrupted_offline',
 ]);
 export type CodeApprovalStatus = z.infer<typeof CodeApprovalStatusSchema>;
@@ -280,7 +281,19 @@ export type CodeModelPreferencesUpdateReq = z.infer<
   typeof CodeModelPreferencesUpdateReqSchema
 >;
 
-/** 创建 Code 会话入参 */
+/** O9 / S4：Code 会话工作流模式；nbot 注入内置规范，native/off 不注入 */
+export const CodeWorkflowModeSchema = z.enum(['nbot', 'native', 'off']);
+export type CodeWorkflowMode = z.infer<typeof CodeWorkflowModeSchema>;
+
+/** O9 / S6：Code 会话联网搜索三态；inherit 跟随助手，on/off 显式覆盖 */
+export const CodeWebSearchModeSchema = z.enum(['inherit', 'on', 'off']);
+export type CodeWebSearchMode = z.infer<typeof CodeWebSearchModeSchema>;
+
+/** O9 / S10：工作区 MCP 策略 */
+export const CodeMcpPolicyModeSchema = z.enum(['all', 'allowlist']);
+export type CodeMcpPolicyMode = z.infer<typeof CodeMcpPolicyModeSchema>;
+
+/** 创建一个 Code 会话入参 */
 export const CodeSessionCreateReqSchema = z.object({
   projectId: UuidSchema,
   agentId: CodeAgentIdSchema,
@@ -302,6 +315,10 @@ export const CodeSessionCreateReqSchema = z.object({
       'dsh-sdk',
     ])
     .optional(),
+  /** O9：工作流三模式，缺省 nbot */
+  workflowMode: CodeWorkflowModeSchema.optional(),
+  /** O9：联网搜索三态，缺省 inherit */
+  webSearchMode: CodeWebSearchModeSchema.optional(),
 });
 export type CodeSessionCreateReq = z.infer<typeof CodeSessionCreateReqSchema>;
 
@@ -313,6 +330,9 @@ export const CodeSessionSettingsReqSchema = z.object({
   modelOptions: z.array(CodeModelOptionSelectionSchema).max(16).optional(),
   permissionMode: CodePermissionModeSchema.optional(),
   workflowSkill: WorkflowSkillIdSchema.optional(),
+  /** O9：工作流三模式 / 联网三态，切换后下一条消息生效 */
+  workflowMode: CodeWorkflowModeSchema.optional(),
+  webSearchMode: CodeWebSearchModeSchema.optional(),
 });
 export type CodeSessionSettingsReq = z.infer<
   typeof CodeSessionSettingsReqSchema
@@ -433,6 +453,118 @@ export interface NotifyChannelDto {
   updatedAt: string;
 }
 
+/** O9：能力透视里的技能条目 */
+export interface CodeCapabilitySkillDto {
+  name: string;
+  source?: string;
+}
+
+/** O9：能力透视里的 MCP 服务条目（不包含参数/凭据） */
+export interface CodeMcpServerDto {
+  name: string;
+  toolCount: number;
+  enabled: boolean;
+}
+
+/** O9：最近一次能力探测快照；失败时 reason 有值、列表为空，不伪造 0 */
+export interface CodeCapabilitySnapshotDto {
+  workflowMode?: CodeWorkflowMode;
+  webSearchMode?: CodeWebSearchMode;
+  skills: CodeCapabilitySkillDto[];
+  mcpServers: CodeMcpServerDto[];
+  webSearchSupported?: boolean | null;
+  reason?: string | null;
+  probedAt?: string | null;
+}
+
+/** O9 / S10：工作区 MCP 策略 */
+export interface CodeMcpPolicyDto {
+  mode: CodeMcpPolicyMode;
+  /** allowlist 模式下允许的服务名；all 模式忽略 */
+  servers: string[];
+}
+
+export const CodeMcpPolicyUpdateReqSchema = z.object({
+  mode: CodeMcpPolicyModeSchema,
+  servers: z.array(z.string().trim().min(1).max(128)).max(100),
+});
+export type CodeMcpPolicyUpdateReq = z.infer<typeof CodeMcpPolicyUpdateReqSchema>;
+
+/** O9 / S11：MCP 审计行（脱敏预览） */
+export interface CodeMcpAuditDto {
+  id: string;
+  codeSessionId: string | null;
+  sessionTitle: string;
+  projectId: string | null;
+  eventId: string;
+  serverName: string;
+  toolName: string;
+  risk: 'read' | 'write' | 'unknown';
+  status: 'completed' | 'failed' | 'cancelled';
+  durationMs: number | null;
+  argumentsPreview: string;
+  resultPreview: string;
+  actorUserId: string | null;
+  createdAt: string;
+}
+
+/** O10：Code 运行中发送的持久队列项 */
+export interface CodeQueuedSendDto {
+  id: string;
+  sessionId: string;
+  clientMsgId: string;
+  content: string;
+  workflowSkill: WorkflowSkillId;
+  attachments: CodeAttachmentMetaDto[];
+  status: 'queued' | 'sending' | 'sent' | 'canceled';
+  position: number;
+  error?: string | null;
+  /** M1 S14：Worker 接收回执 */
+  workerAckAt?: string | null;
+  runId?: string | null;
+  attempts?: number;
+  lastAttemptAt?: string | null;
+  lastError?: string | null;
+  createdAt: string;
+}
+
+/** M1 S2：运行轮次快照（断线续跑/重连对账） */
+export interface CodeTurnRunSnapshotDto {
+  runId: string;
+  status:
+    | 'running'
+    | 'waiting_approval'
+    | 'waiting_question'
+    | 'done'
+    | 'error'
+    | 'interrupted';
+  lastSeq: number;
+  currentTool: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+}
+
+/** M1 S2：会话状态快照，客户端重连/回前台对账的第一跳 */
+export interface CodeSessionStateDto {
+  session: {
+    id: string;
+    status: CodeSessionStatus;
+    activeRunId: string | null;
+    archivedAt: string | null;
+    workerNodeId: string;
+  };
+  activeRun: CodeTurnRunSnapshotDto | null;
+  lastEventSeq: number;
+  pendingApprovals: number;
+  pendingQuestions: number;
+  worker: {
+    online: boolean;
+    state: 'online' | 'reconnecting' | 'offline';
+    graceMs: number;
+    graceRemainingMs: number;
+  };
+}
+
 /** Code 会话展示结构 */
 export interface CodeSessionDto {
   id: string;
@@ -466,6 +598,14 @@ export interface CodeSessionDto {
   agentSwitchedAt?: string | null;
   /** 软归档时间；null = 未归档 */
   archivedAt?: string | null;
+  /** M1 S15：用户请求停止时间；15 秒内显示“正在停止” */
+  stopRequestedAt?: string | null;
+  /** O9：工作流三模式；历史会话缺省 nbot */
+  workflowMode?: CodeWorkflowMode;
+  /** O9：联网搜索三态；历史会话缺省 inherit */
+  webSearchMode?: CodeWebSearchMode;
+  /** O9：最近一次能力探测快照（技能 / MCP / 失败原因） */
+  capabilitySnapshot?: CodeCapabilitySnapshotDto | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -534,6 +674,8 @@ export interface CodeMessageDto {
   codeSessionId: string;
   senderType: 'owner' | 'agent' | 'system';
   workflowSkill: WorkflowSkillId | null;
+  /** O9：发送时的工作流模式；历史消息为空 */
+  workflowMode?: CodeWorkflowMode | null;
   content: string;
   events: CodeMessageEventItem[];
   /** S11：附件元数据（不存大文件内容） */
@@ -570,6 +712,15 @@ export interface CodeApprovalDto {
   providerOptionId?: string | null;
   /** S3：拒绝并反馈的原因 */
   feedback?: string | null;
+  /** M1 S7：审批决议下发回执；pending 表示尚未下发 */
+  deliveryStatus?: 'pending' | 'submitted' | 'received' | 'stale';
+  /** M1 S7：Worker 确认收到决议时间 */
+  receivedAt?: string | null;
+  /** M1 S7：审批关闭原因（撤回/中断等） */
+  closedReason?: string | null;
+  /** M1 S7：MCP 服务与工具（仅 MCP 审批存在） */
+  mcpServer?: string | null;
+  mcpTool?: string | null;
   createdAt: string;
 }
 

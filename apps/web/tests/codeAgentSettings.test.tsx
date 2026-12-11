@@ -437,10 +437,96 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       );
       expect(
         within(dialog).getByText(
-          '先点下方「应用设置」完成 Agent 切换，再选模型/档位。'
+          '点下方「切换并应用」后生效；可以继续比较其他 Agent 的模型与档位。'
         )
       ).toBeInTheDocument();
       expect(patchBodies).toHaveLength(0);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('切换 Agent 后可先浏览并试选模型，点「切换并应用」才提交', async () => {
+    const user = userEvent.setup();
+    const switchBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/code/status')) return json(makeStatus());
+        if (url.includes('/switch-agent') && method === 'POST') {
+          switchBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          );
+          const now = new Date().toISOString();
+          return json({
+            session: makeSession({
+              agentId: 'claude',
+              modelId: 'claude-opus-4-6',
+              updatedAt: now,
+            }),
+            handoffId: 'handoff-1',
+            systemMessage: {
+              id: 'sys-switch-1',
+              codeSessionId: 'sess-demo-1',
+              senderType: 'system',
+              workflowSkill: 'auto',
+              content: '已切换 Agent：Codex → Claude Code，会话摘要已交接',
+              events: [],
+              clientMsgId: null,
+              createdAt: now,
+            },
+          });
+        }
+        if (url.includes('/settings') && method === 'PATCH') {
+          return json(makeSession());
+        }
+        if (url.includes('/messages')) return json({ items: [] });
+        if (url.includes('/permission-rules')) return json({ items: [] });
+        if (url.includes('/approvals')) return json({ items: [] });
+        if (url.includes('/workflows')) {
+          return json({
+            sourcePath: 'coding_flow',
+            bundleVersion: 'cf-test',
+            skills: BUILTIN_WORKFLOW_SKILLS,
+            refreshedAt: new Date().toISOString(),
+          });
+        }
+        if (url.includes('/code/sessions')) return json({ items: [makeSession()] });
+        return json({ items: [] });
+      });
+
+    try {
+      renderApp();
+      await user.click(
+        await screen.findByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const dialog = screen.getByRole('dialog', {
+        name: 'Agent、模型与权限设置',
+      });
+      await user.click(
+        within(dialog).getByRole('button', { name: '选择 Claude Code' })
+      );
+
+      // 未应用 Agent 时模型仍可浏览/试选，只更新草稿，不发请求。
+      const claudeModel = within(dialog).getByRole('button', {
+        name: 'Claude Opus 4.6',
+      });
+      expect(claudeModel).toBeEnabled();
+      await user.click(claudeModel);
+      expect(switchBodies).toHaveLength(0);
+
+      await user.click(
+        within(dialog).getByRole('button', { name: '切换并应用' })
+      );
+      await waitFor(() => expect(switchBodies).toHaveLength(1));
+      expect(switchBodies[0]).toMatchObject({
+        agentId: 'claude',
+        modelId: 'claude-opus-4-6',
+      });
     } finally {
       fetchMock.mockRestore();
     }

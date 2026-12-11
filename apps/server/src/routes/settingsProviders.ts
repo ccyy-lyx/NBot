@@ -5,6 +5,7 @@
 import type { FastifyInstance } from 'fastify';
 import {
   createSuccess,
+  applyUpstreamModelMetadata,
   effectiveModelCapability,
   ErrorCode,
   isGptImageModel,
@@ -13,9 +14,12 @@ import {
   ProviderCreateReqSchema,
   ProviderDiscoverModelsReqSchema,
   ProviderProbeModelReqSchema,
+  ProviderProbeModelsReqSchema,
   ProviderUpdateReqSchema,
   UuidSchema,
   type ModelCapability,
+  type ModelProbeKind,
+  type ModelProbeResultDto,
   type ModelRouteDto,
   type ProviderKind,
   type ProviderSummary,
@@ -23,7 +27,7 @@ import {
 import type { DbContext } from '../db/index.js';
 import { decryptSecret, encryptSecret, maskApiKey } from '../lib/crypto.js';
 import { discoverUpstreamModels } from '../services/providerModelCatalog.js';
-import { probeVision } from '../services/modelProbe.js';
+import { probeToolCall, probeVision } from '../services/modelProbe.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
 import type { ClientHub } from '../ws/clientHub.js';
@@ -85,6 +89,158 @@ function toRouteDto(row: RouteDbRow): ModelRouteDto {
         ? row.updated_at.toISOString()
         : String(row.updated_at),
   };
+}
+
+interface ProbeRunInput {
+  kind: ProviderKind;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  probe: ModelProbeKind;
+  baseCapability: ModelCapability;
+}
+
+/**
+ * 单模型能力测试（M1 B3）。识图与工具调用共用一次入口：
+ * 成功写回三态与证据；失败只写 probeNote/probedAt，保留上次成功并标 stale。
+ */
+async function runModelProbe(input: ProbeRunInput): Promise<{
+  capability: ModelCapability;
+  results: ModelProbeResultDto[];
+}> {
+  const testedAt = new Date().toISOString();
+  const base: ModelCapability = {
+    multimodal: 'untested',
+    toolCall: 'untested',
+    contextSource: 'unknown',
+    stale: false,
+    ...input.baseCapability,
+  };
+
+  if (input.kind === 'siliconflow_asr') {
+    return {
+      capability: {
+        ...base,
+        vision: 'no',
+        imageGen: false,
+        multimodal: 'no',
+        toolCall: 'no',
+        testedAt,
+        probeNote: '语音转写服务不能识别图片，也不能生图',
+      },
+      results: [
+        {
+          probe: 'vision',
+          status: 'no',
+          latencyMs: 0,
+          evidence: '语音转写服务不参与识图/工具测试',
+        },
+      ],
+    };
+  }
+  if (isGptImageModel(input.model)) {
+    return {
+      capability: {
+        ...base,
+        vision: 'no',
+        imageGen: true,
+        multimodal: 'no',
+        toolCall: 'no',
+        testedAt,
+        probeNote: 'GPT 生图模型，不能识别图片',
+      },
+      results: [
+        {
+          probe: 'vision',
+          status: 'no',
+          latencyMs: 0,
+          evidence: 'GPT 生图模型不参与识图测试',
+        },
+      ],
+    };
+  }
+
+  const probes: Array<'vision' | 'tool'> =
+    input.probe === 'all'
+      ? ['vision', 'tool']
+      : input.probe === 'tool'
+        ? ['tool']
+        : ['vision'];
+  let capability: ModelCapability = { ...base, imageGen: false };
+  const results: ModelProbeResultDto[] = [];
+
+  for (const probe of probes) {
+    const startedAt = Date.now();
+    try {
+      if (probe === 'vision') {
+        const outcome = await probeVision({
+          kind: input.kind,
+          baseUrl: input.baseUrl,
+          apiKey: input.apiKey,
+          model: input.model,
+        });
+        capability = {
+          ...capability,
+          vision: outcome.vision,
+          multimodal: outcome.vision,
+          probeNote: outcome.note,
+          probedAt: testedAt,
+          stale: false,
+          testedAt,
+        };
+        results.push({
+          probe: 'vision',
+          status: outcome.vision,
+          latencyMs: Date.now() - startedAt,
+          evidence: outcome.note,
+        });
+      } else {
+        const outcome = await probeToolCall({
+          kind: input.kind,
+          baseUrl: input.baseUrl,
+          apiKey: input.apiKey,
+          model: input.model,
+        });
+        capability = {
+          ...capability,
+          toolCall: outcome.toolCall,
+          probeNote: outcome.note,
+          probedAt: testedAt,
+          stale: false,
+          testedAt,
+        };
+        results.push({
+          probe: 'tool',
+          status: outcome.toolCall,
+          latencyMs: Date.now() - startedAt,
+          evidence: outcome.note,
+        });
+      }
+    } catch (err) {
+      const userMessage =
+        err instanceof AppError
+          ? err.userMessage
+          : '测试没有完成。请检查网络、模型名和协议类型后再试';
+      const errorCode = err instanceof AppError ? err.code : 'PROBE_FAILED';
+      // 失败不覆盖上次成功：保留 yes/no，仅标记 stale 并写失败原因
+      const keepSuccess = capability[probe === 'vision' ? 'vision' : 'toolCall'] === 'yes';
+      capability = {
+        ...capability,
+        probeNote: userMessage,
+        probedAt: testedAt,
+        stale: keepSuccess,
+        testedAt,
+      };
+      results.push({
+        probe,
+        status: 'error',
+        latencyMs: Date.now() - startedAt,
+        errorCode,
+        userMessage,
+      });
+    }
+  }
+  return { capability, results };
 }
 
 export function registerProviderRoutes(
@@ -181,11 +337,53 @@ export function registerProviderRoutes(
         baseUrl: body.baseUrl,
         apiKey,
       });
-      return createSuccess(found);
+
+      // 已保存的服务商：把上游元数据合并进能力表（手动值优先），不覆盖行为测试结果
+      if (!body.providerId) {
+        return createSuccess(found);
+      }
+      const capsRows = await dbContext.query<{
+        model_caps_json: unknown;
+      }>(
+        `SELECT model_caps_json FROM provider_configs WHERE id = $1`,
+        [body.providerId]
+      );
+      const capsRow = capsRows[0];
+      if (!capsRow) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Provider ${body.providerId} not found`,
+          userMessage: '未找到对应的模型服务商配置',
+        });
+      }
+      let merged = normalizeModelCaps(capsRow.model_caps_json);
+      for (const model of found.models) {
+        merged = applyUpstreamModelMetadata(
+          merged,
+          model,
+          found.metadata[model]
+        );
+      }
+      await dbContext.query(
+        `UPDATE provider_configs
+         SET model_caps_json = $2::jsonb, updated_at = NOW()
+         WHERE id = $1`,
+        [body.providerId, JSON.stringify(merged)]
+      );
+      return createSuccess({ ...found, modelCaps: merged, persisted: true });
     }
   );
 
-  // 点模型名测试识图。已保存的服务商会把结果写进 model_caps_json，聊天发图时以此提醒。
+  // 点模型名测试识图/工具调用。已保存的服务商会把结果写进 model_caps_json，聊天发图时以此提醒。
+  const activeProbes = new Set<string>();
+  const probeKey = (
+    providerId: string | undefined,
+    kind: ProviderKind,
+    baseUrl: string,
+    model: string
+  ) => `${providerId ?? `${kind}|${baseUrl}`}:${model}`;
+
   app.post(
     '/api/v1/settings/providers/probe-model',
     { preHandler: [guards.requireOwner] },
@@ -218,62 +416,166 @@ export function registerProviderRoutes(
         apiKey = decryptSecret(row.api_key_enc, masterKey);
       }
 
-      const testedAt = new Date().toISOString();
-      let capability: ModelCapability;
-      if (body.kind === 'siliconflow_asr') {
-        capability = {
-          vision: 'no',
-          imageGen: false,
-          testedAt,
-          note: '语音转写服务不能识别图片，也不能生图',
-        };
-      } else if (isGptImageModel(body.model)) {
-        capability = effectiveModelCapability(body.model, {});
-        capability = { ...capability, testedAt };
-      } else {
-        const outcome = await probeVision({
+      const currentCapsRows = body.providerId
+        ? await dbContext.query<{ model_caps_json: unknown }>(
+            `SELECT model_caps_json FROM provider_configs WHERE id = $1`,
+            [body.providerId]
+          )
+        : [];
+      if (body.providerId && !currentCapsRows[0]) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Provider ${body.providerId} not found`,
+          userMessage: '未找到对应的模型服务商配置',
+        });
+      }
+      const currentCaps = normalizeModelCaps(currentCapsRows[0]?.model_caps_json);
+      const key = probeKey(body.providerId, body.kind, body.baseUrl, body.model);
+      if (activeProbes.has(key)) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.CONFLICT,
+          message: `Probe already running for ${body.model}`,
+          userMessage: '这个模型正在测试中，请等当前测试结束后再试',
+        });
+      }
+      activeProbes.add(key);
+      try {
+        const ran = await runModelProbe({
           kind: body.kind,
           baseUrl: body.baseUrl,
           apiKey,
           model: body.model,
+          probe: body.probe ?? 'vision',
+          baseCapability:
+            currentCaps[body.model] ??
+            effectiveModelCapability(body.model, currentCaps),
         });
-        capability = {
-          vision: outcome.vision,
-          imageGen: false,
-          testedAt,
-          note: outcome.note,
-        };
-      }
-
-      let persisted = false;
-      if (body.providerId) {
-        const current = await dbContext.query<{ model_caps_json: unknown }>(
-          `SELECT model_caps_json FROM provider_configs WHERE id = $1`,
-          [body.providerId]
-        );
-        if (!current[0]) {
-          throw new AppError({
-            statusCode: 404,
-            code: ErrorCode.NOT_FOUND,
-            message: `Provider ${body.providerId} not found`,
-            userMessage: '未找到对应的模型服务商配置',
-          });
+        let persisted = false;
+        if (body.providerId) {
+          const nextCaps = { ...currentCaps, [body.model]: ran.capability };
+          await dbContext.query(
+            `UPDATE provider_configs
+             SET model_caps_json = $2::jsonb, updated_at = NOW()
+             WHERE id = $1`,
+            [body.providerId, JSON.stringify(nextCaps)]
+          );
+          persisted = true;
         }
-        const nextCaps = normalizeModelCaps(current[0].model_caps_json);
-        nextCaps[body.model] = capability;
-        await dbContext.query(
-          `UPDATE provider_configs
-           SET model_caps_json = $2::jsonb, updated_at = NOW()
-           WHERE id = $1`,
-          [body.providerId, JSON.stringify(nextCaps)]
-        );
-        persisted = true;
+        return createSuccess({
+          model: body.model,
+          capability: ran.capability,
+          persisted,
+          results: ran.results,
+        });
+      } finally {
+        activeProbes.delete(key);
       }
+    }
+  );
 
+  // 批量测试（M1 B3）：按传入顺序串行，单模型 20 秒超时；每个模型独立写回，失败不覆盖上次成功。
+  app.post(
+    '/api/v1/settings/providers/probe-models',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const body = ProviderProbeModelsReqSchema.parse(request.body);
+      const rows = await dbContext.query<{
+        kind: ProviderKind;
+        base_url: string;
+        api_key_enc: string;
+        models_json: string[];
+        model_caps_json: unknown;
+      }>(
+        `SELECT kind, base_url, api_key_enc, models_json, model_caps_json
+         FROM provider_configs WHERE id = $1`,
+        [body.providerId]
+      );
+      const provider = rows[0];
+      if (!provider) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Provider ${body.providerId} not found`,
+          userMessage: '未找到对应的模型服务商配置',
+        });
+      }
+      const savedModels = Array.isArray(provider.models_json)
+        ? provider.models_json
+        : [];
+      const unknown = body.modelIds.filter((id) => !savedModels.includes(id));
+      if (unknown.length > 0) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Models not in provider: ${unknown.join(',')}`,
+          userMessage: '所选模型不在这个服务商的已保存清单里，请先保存模型列表',
+        });
+      }
+      const apiKey = decryptSecret(provider.api_key_enc, masterKey);
+      let caps = normalizeModelCaps(provider.model_caps_json);
+      const items: Array<{
+        model: string;
+        capability: ModelCapability;
+        persisted: boolean;
+        results: ModelProbeResultDto[];
+      }> = [];
+      const seen = new Set<string>();
+      for (const model of body.modelIds) {
+        if (seen.has(model)) continue;
+        seen.add(model);
+        const key = probeKey(body.providerId, provider.kind, provider.base_url, model);
+        if (activeProbes.has(key)) {
+          items.push({
+            model,
+            capability: caps[model] ?? effectiveModelCapability(model, caps),
+            persisted: false,
+            results: [
+              {
+                probe: 'vision',
+                status: 'error',
+                latencyMs: 0,
+                errorCode: 'PROBE_BUSY',
+                userMessage: '这个模型正在测试中，已跳过本轮',
+              },
+            ],
+          });
+          continue;
+        }
+        activeProbes.add(key);
+        try {
+          const ran = await runModelProbe({
+            kind: provider.kind,
+            baseUrl: provider.base_url,
+            apiKey,
+            model,
+            probe: body.probe ?? 'vision',
+            baseCapability: caps[model] ?? effectiveModelCapability(model, caps),
+          });
+          caps = { ...caps, [model]: ran.capability };
+          await dbContext.query(
+            `UPDATE provider_configs
+             SET model_caps_json = $2::jsonb, updated_at = NOW()
+             WHERE id = $1`,
+            [body.providerId, JSON.stringify(caps)]
+          );
+          items.push({
+            model,
+            capability: ran.capability,
+            persisted: true,
+            results: ran.results,
+          });
+        } finally {
+          activeProbes.delete(key);
+        }
+      }
       return createSuccess({
-        model: body.model,
-        capability,
-        persisted,
+        items,
+        total: items.length,
+        failed: items.filter((item) =>
+          item.results.some((result) => result.status === 'error')
+        ).length,
       });
     }
   );

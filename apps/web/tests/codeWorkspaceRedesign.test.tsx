@@ -356,6 +356,9 @@ describe('S5 Code 模式切换、工作区侧栏与新会话草稿页', () => {
       expect(
         await screen.findByRole('heading', { name: '还没有工作区' })
       ).toBeInTheDocument();
+      expect(
+        screen.getByText(/该安装尚未授权任何工作区/)
+      ).toBeInTheDocument();
       const addButtons = screen.getAllByRole('button', {
         name: '添加第一个工作区',
       });

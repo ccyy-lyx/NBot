@@ -18,6 +18,7 @@ export const ErrorCode = {
   ALREADY_RESOLVED: 'ALREADY_RESOLVED',
   SESSION_BUSY: 'SESSION_BUSY',
   PENDING_APPROVAL: 'PENDING_APPROVAL',
+  PENDING_QUESTION: 'PENDING_QUESTION',
   AGENT_SWITCH_FAILED: 'AGENT_SWITCH_FAILED',
   NOT_FOUND: 'NOT_FOUND',
   VALIDATION_ERROR: 'VALIDATION_ERROR',
@@ -49,6 +50,42 @@ export const AvatarColorSchema = z.enum([
   'slate',
 ]);
 export type AvatarColor = z.infer<typeof AvatarColorSchema>;
+
+/** 内置 3D 机器人头像编号（与 apps/web/src/assets/bot-avatars/bot_01~30.png 一一对应） */
+export const BOT_AVATAR_IDS = [
+  'bot_01',
+  'bot_02',
+  'bot_03',
+  'bot_04',
+  'bot_05',
+  'bot_06',
+  'bot_07',
+  'bot_08',
+  'bot_09',
+  'bot_10',
+  'bot_11',
+  'bot_12',
+  'bot_13',
+  'bot_14',
+  'bot_15',
+  'bot_16',
+  'bot_17',
+  'bot_18',
+  'bot_19',
+  'bot_20',
+  'bot_21',
+  'bot_22',
+  'bot_23',
+  'bot_24',
+  'bot_25',
+  'bot_26',
+  'bot_27',
+  'bot_28',
+  'bot_29',
+  'bot_30',
+] as const;
+export const BotAvatarIdSchema = z.enum(BOT_AVATAR_IDS);
+export type BotAvatarId = z.infer<typeof BotAvatarIdSchema>;
 
 /** UUID 参数格式校验（避免非法格式打到 PostgreSQL 触发 22P02 异常） */
 export const UuidSchema = z.string().uuid('无效的资源标识');

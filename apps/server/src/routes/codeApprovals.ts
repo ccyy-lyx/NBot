@@ -54,6 +54,11 @@ interface ApprovalJoinedRow {
   decision_kind: string | null;
   match_key: string | null;
   rule_id: string | null;
+  delivery_status: string;
+  received_at: Date | string | null;
+  closed_reason: string | null;
+  mcp_server: string | null;
+  mcp_tool: string | null;
   project_id: string;
   worker_node_id: string;
   decided_at: Date | string | null;
@@ -128,6 +133,16 @@ function toApprovalDto(row: ApprovalJoinedRow): CodeApprovalDto {
     options: Array.isArray(row.options_json) ? row.options_json : [],
     providerOptionId: row.provider_option_id,
     feedback: row.feedback,
+    deliveryStatus:
+      row.delivery_status === 'submitted' ||
+      row.delivery_status === 'received' ||
+      row.delivery_status === 'stale'
+        ? row.delivery_status
+        : 'pending',
+    receivedAt: row.received_at ? toIso(row.received_at) : null,
+    closedReason: row.closed_reason,
+    mcpServer: row.mcp_server,
+    mcpTool: row.mcp_tool,
     decidedAt: row.decided_at ? toIso(row.decided_at) : null,
     createdAt: toIso(row.created_at),
   };
@@ -247,8 +262,8 @@ export function registerCodeApprovalRoutes(
       const rows = await tx.query<{ id: string; created_at: Date | string }>(
         `INSERT INTO code_approvals
            (code_session_id, worker_req_id, provider_req_id, action_type, target_path, diff_text, command_text,
-            status, scope, permission_mode, match_key, options_json)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10, $11::jsonb)
+            status, scope, permission_mode, match_key, options_json, mcp_server, mcp_tool)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10, $11::jsonb, $12, $13)
          ON CONFLICT (worker_req_id) DO NOTHING
          RETURNING id, created_at`,
         [
@@ -268,6 +283,8 @@ export function registerCodeApprovalRoutes(
               req.commandText ?? null
             ),
           JSON.stringify(req.options ?? []),
+          req.mcpServer ?? null,
+          req.mcpTool ?? null,
         ]
       );
       await tx.query(
@@ -299,6 +316,11 @@ export function registerCodeApprovalRoutes(
       options: req.options ?? [],
       providerOptionId: null,
       feedback: null,
+      deliveryStatus: 'pending',
+      receivedAt: null,
+      closedReason: null,
+      mcpServer: req.mcpServer ?? null,
+      mcpTool: req.mcpTool ?? null,
       decidedAt: null,
       createdAt: toIso(inserted.created_at),
     };
@@ -392,6 +414,7 @@ export function registerCodeApprovalRoutes(
                 a.options_json, a.feedback, a.action_type, a.target_path, a.diff_text,
                 a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
                 a.match_key, a.rule_id, s.project_id, p.worker_node_id,
+                a.delivery_status, a.received_at, a.closed_reason, a.mcp_server, a.mcp_tool,
                 a.decided_at, a.created_at
          FROM code_approvals a
          JOIN code_sessions s ON s.id = a.code_session_id
@@ -440,6 +463,7 @@ export function registerCodeApprovalRoutes(
                 a.options_json, a.feedback, a.action_type, a.target_path, a.diff_text,
                 a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
                 a.match_key, a.rule_id, s.project_id, p.worker_node_id,
+                a.delivery_status, a.received_at, a.closed_reason, a.mcp_server, a.mcp_tool,
                 a.decided_at, a.created_at
          FROM code_approvals a
          JOIN code_sessions s ON s.id = a.code_session_id
@@ -457,6 +481,16 @@ export function registerCodeApprovalRoutes(
         });
       }
       const isOutside = detail.scope === 'outside';
+      const activeNodeId = workerHub.getActiveNodeId();
+      if (!activeNodeId || activeNodeId !== detail.worker_node_id) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Approval ${id} belongs to another worker install`,
+          userMessage:
+            '该审批属于另一台安装，请在当前安装重新处理；旧决议不会下发到新安装',
+        });
+      }
       const allowed = isOutside
         ? ['allow_once', 'always_allow', 'deny']
         : ['approve', 'reject', 'abort'];
@@ -506,7 +540,8 @@ export function registerCodeApprovalRoutes(
         }>(
           `UPDATE code_approvals
            SET status = $1, decided_at = NOW(), decision_kind = $3,
-               provider_option_id = $4, feedback = $5
+               provider_option_id = $4, feedback = $5,
+               delivery_status = 'submitted'
            WHERE id = $2 AND status = 'pending'
            RETURNING id, code_session_id, worker_req_id, status, decided_at`,
           [
@@ -631,6 +666,11 @@ export function registerCodeApprovalRoutes(
             sessionId: primary.code_session_id,
           });
         }
+        clientHub.broadcastToRole('owner', 'code.approval.delivery', {
+          approvalId: primary.id,
+          codeSessionId: primary.code_session_id,
+          deliveryStatus: 'submitted',
+        });
       } catch (err) {
         const affectedIds = [
           primary.id,

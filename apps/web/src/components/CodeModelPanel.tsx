@@ -76,6 +76,8 @@ export interface CodeModelPanelProps {
   /** 旧服务端能力接口没有偏好快照时，按需读取一次；失败则只读 */
   onLoadPreferences?: () => Promise<CodeModelPreferencesDto | null>;
   onPreferencesSaved?: (preferences: CodeModelPreferencesDto) => void;
+  /** O3：跨 Agent 预览态，点选只更新草稿，由外层「切换并应用」统一提交 */
+  deferApply?: boolean;
   /** 手机第二步「完成」：关闭外层弹层；不传时回到第一步，便于独立测试 */
   onFinish?: () => void;
   /** 跳转设置页「模型可见性」；不传时不显示入口 */
@@ -558,6 +560,7 @@ function CodeModelPanelView({
   disabled = false,
   loading = false,
   error = null,
+  deferApply = false,
   isCompact,
   active = true,
   onSelect,
@@ -1258,7 +1261,9 @@ function CodeModelPanelView({
           <>
             {listBody}
             <div className="text-[9.5px] leading-relaxed" style={{ color: 'var(--muted)' }}>
-              点模型立即生效并进入档位页；新会话不再显示已隐藏模型，当前会话保留。
+              {deferApply
+                ? '点模型只更新草稿；点下方「切换并应用」后生效，可继续比较其他 Agent。'
+                : '点模型立即生效并进入档位页；新会话不再显示已隐藏模型，当前会话保留。'}
             </div>
           </>
         ) : (
@@ -1369,7 +1374,11 @@ function CodeModelPanelView({
         </div>
         <div className="overflow-y-auto max-h-[270px] pr-0.5">{renderOptions()}</div>
         <div className="mt-auto pt-1.5 border-t text-[9px]" style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}>
-          {saving ? '保存中…' : '点选即生效 · 收藏 / 隐藏按账号保存'}
+          {saving
+            ? '保存中…'
+            : deferApply
+              ? '点选只更新草稿 · 点「切换并应用」后生效'
+              : '点选即生效 · 收藏 / 隐藏按账号保存'}
         </div>
       </div>
     </div>

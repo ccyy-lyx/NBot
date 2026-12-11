@@ -57,6 +57,7 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
       masterKey: testMasterKey,
       jwtSecret: testJwtSecret,
       workerToken: testWorkerToken,
+      workerGraceMs: 200,
     });
 
     // 构造每次运行都尝试追加指定一行到 README.md 的 Mock 外部代码助手
@@ -302,6 +303,7 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
         method: 'POST',
         url: `/api/v1/code/sessions/${sessId}/abort`,
         headers: { authorization: `Bearer ${ownerToken}` },
+        payload: { force: true },
       });
       expect(sessAbortRes.statusCode).toBe(200);
       const lateApprove = await bundle.app.inject({
@@ -326,7 +328,8 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
       const apv4 = await waitForPendingApproval(fetchApprovals);
       expect(workerRuntime.client.approvalGate.getPendingCount()).toBe(1);
       workerRuntime.client.simulateUnexpectedDisconnectForTest();
-      await new Promise((r) => setTimeout(r, 160));
+      // S1 宽限后 Hub 先标记 interrupted_offline；Worker 重连并收到 abort，再清本地挂起
+      await new Promise((r) => setTimeout(r, 2500));
 
       expect(workerRuntime.client.approvalGate.getPendingCount()).toBe(0);
       const afterDisc = await fetchApprovals();

@@ -20,6 +20,7 @@ import {
   SendMessageReqSchema,
   UuidSchema,
   type BareModelOption,
+  type BotAvatarId,
   type ChatMessageDto,
   type ConversationDto,
   type ConversationMemberSummary,
@@ -267,11 +268,13 @@ export async function loadConversationMembersBatch(
     user_role: 'owner' | 'family' | null;
     bot_name: string | null;
     bot_color: string | null;
+    bot_avatar_id: BotAvatarId | null;
     bot_visibility: 'owner_only' | 'family_shared' | null;
   }>(
     `SELECT cm.conversation_id, cm.member_type, cm.user_id, cm.bot_id,
             u.display_name AS user_name, u.avatar_color AS user_color, u.role AS user_role,
-            b.name AS bot_name, b.avatar_color AS bot_color, b.visibility AS bot_visibility
+            b.name AS bot_name, b.avatar_color AS bot_color, b.avatar_id AS bot_avatar_id,
+            b.visibility AS bot_visibility
      FROM conversation_members cm
      LEFT JOIN users u ON u.id = cm.user_id
      LEFT JOIN bots b ON b.id = cm.bot_id
@@ -299,6 +302,7 @@ export async function loadConversationMembersBatch(
         id: r.bot_id,
         name: r.bot_name,
         avatarColor: r.bot_color ?? 'teal',
+        avatarId: r.bot_avatar_id,
         visibility: r.bot_visibility ?? 'family_shared',
       });
     }
@@ -633,9 +637,9 @@ export function registerConversationRoutes(
       const isOwner = user.role === 'owner';
       const botRows = await dbContext.query<BotDbRow & Record<string, unknown>>(
         isOwner
-          ? `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+          ? `SELECT id, name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
              FROM bots WHERE archived_at IS NULL ORDER BY created_at ASC`
-          : `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+          : `SELECT id, name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
              FROM bots WHERE archived_at IS NULL AND visibility = 'family_shared' ORDER BY created_at ASC`
       );
       const bots = botRows.map((row) => {
@@ -1323,7 +1327,7 @@ export function registerConversationRoutes(
             });
           }
           const botRows = await dbContext.query<BotDbRow & Record<string, unknown>>(
-            `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+            `SELECT id, name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
              FROM bots WHERE id = $1 AND archived_at IS NULL`,
             [botMember.id]
           );
@@ -1504,6 +1508,7 @@ export function registerConversationRoutes(
       const targetBot = dmBotRow;
       const replyName = targetBot?.name ?? bareDm!.modelName;
       const replyColor = targetBot?.avatar_color ?? 'slate';
+      const replyAvatarId = targetBot?.avatar_id ?? null;
       const streamId = activeDmStreams.start(
         id,
         {
@@ -1710,6 +1715,13 @@ export function registerConversationRoutes(
               target,
               messages,
               signal,
+              dbContext,
+              usageContext: {
+                userId: user.id,
+                conversationId: id,
+                botId: targetBot?.id ?? null,
+                purpose: 'chat',
+              },
               onDelta: (delta) => {
                 if (!isCurrent() || signal.aborted) return;
                 streamed += delta;
@@ -1719,6 +1731,7 @@ export function registerConversationRoutes(
                   botId: targetBot?.id ?? null,
                   botName: replyName,
                   botColor: replyColor,
+                  botAvatarId: replyAvatarId,
                   delta,
                 });
               },

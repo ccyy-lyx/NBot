@@ -11,6 +11,7 @@ import {
   CODE_AGENT_IDS,
   CODE_RUNTIME_LABELS,
   CodeEventsQuerySchema,
+  CodeMcpPolicyUpdateReqSchema,
   CodeQuestionAnswerReqSchema,
   CodeSendMessageReqSchema,
   CodeSessionCreateReqSchema,
@@ -26,6 +27,10 @@ import {
   type CodeAgentModelDto,
   type CodeAgentStatusDto,
   type CodeAttachmentMetaDto,
+  type CodeCapabilitySnapshotDto,
+  type CodeMcpAuditDto,
+  type CodeMcpPolicyDto,
+  type CodeMcpPolicyMode,
   type CodeMessageDto,
   type CodeMessageEventItem,
   type CodeModelOptionSelection,
@@ -34,11 +39,14 @@ import {
   type CodePermissionMode,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
+  type CodeQueuedSendDto,
   type CodeSessionDto,
   type CodeSessionStatus,
   type CodeStreamEventDto,
   type CodeStreamReplayDto,
+  type CodeWebSearchMode,
   type CodeWorkspaceStatusDto,
+  type CodeWorkflowMode,
   type RuntimeKind,
   type WorkflowSkillId,
 } from '@nbot/shared';
@@ -72,6 +80,7 @@ interface ProjectRow {
 interface SessionJoinedRow {
   id: string;
   project_id: string;
+  worker_node_id: string;
   project_name: string;
   project_abs_path: string;
   agent_id: CodeAgentId;
@@ -91,6 +100,11 @@ interface SessionJoinedRow {
   requested_permission_mode: CodePermissionMode | null;
   effective_permission_mode: CodePermissionMode | null;
   archived_at: Date | string | null;
+  stop_requested_at?: Date | string | null;
+  /** O9：工作流 / 联网 / 能力快照；旧查询缺失时按默认值处理 */
+  workflow_mode?: CodeWorkflowMode | null;
+  web_search_mode?: CodeWebSearchMode | null;
+  capability_snapshot?: Record<string, unknown> | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -104,8 +118,43 @@ interface ModelPreferenceRow extends Record<string, unknown> {
   updated_at: Date | string;
 }
 
-/** 归档/删除生命周期所需的会话裸字段 */
-interface LifecycleSessionRow extends Record<string, unknown> {
+interface QueuedSendRow {
+  [key: string]: unknown;
+  id: string;
+  code_session_id: string;
+  client_msg_id: string;
+  content: string;
+  workflow_skill: WorkflowSkillId;
+  attachments: CodeAttachmentMetaDto[];
+  status: CodeQueuedSendDto['status'];
+  position: number | string;
+  error: string | null;
+  worker_ack_at?: Date | string | null;
+  run_id?: string | null;
+  attempts?: number | string | null;
+  last_attempt_at?: Date | string | null;
+  last_error?: string | null;
+  created_at: Date | string;
+}
+
+interface McpAuditRow {
+  [key: string]: unknown;
+  id: string;  code_session_id: string | null;
+  session_title: string;
+  project_id: string | null;
+  event_id: string;
+  server_name: string;
+  tool_name: string;
+  risk: 'read' | 'write' | 'unknown';
+  status: 'completed' | 'failed' | 'cancelled';
+  duration_ms: number | string | null;
+  arguments_preview: string;
+  result_preview: string;
+  actor_user_id: string | null;
+  created_at: Date | string;
+}
+
+/** 归档/删除生命周期所需的会话裸字段 */interface LifecycleSessionRow extends Record<string, unknown> {
   id: string;
   project_id: string;
   worker_node_id: string;
@@ -216,6 +265,7 @@ interface CodeMessageRow {
   code_session_id: string;
   sender_type: 'owner' | 'agent' | 'system';
   workflow_skill: WorkflowSkillId | null;
+  workflow_mode?: CodeWorkflowMode | null;
   content: string;
   events_json: CodeMessageEventItem[];
   attachments?: CodeAttachmentMetaDto[];
@@ -364,6 +414,110 @@ function assertModelOptions(
   }
 }
 
+/** O9：读取工作区 MCP 策略；缺省 all，未探测到服务时返回空数组 */
+async function getMcpPolicy(
+  dbContext: DbContext,
+  projectId: string
+): Promise<CodeMcpPolicyDto> {
+  const projectRows = await dbContext.query<{ mcp_policy_mode: CodeMcpPolicyMode }>(
+    `SELECT mcp_policy_mode FROM authorized_projects WHERE id = $1`,
+    [projectId]
+  );
+  const serverRows = await dbContext.query<{ server_name: string }>(
+    `SELECT server_name FROM code_mcp_server_policies WHERE project_id = $1 ORDER BY server_name`,
+    [projectId]
+  );
+  return {
+    mode: projectRows[0]?.mcp_policy_mode ?? 'all',
+    servers: serverRows.map((row) => row.server_name),
+  };
+}
+
+/** O10：持久队列行转 DTO；附件只保留元数据 */
+function toQueuedSendDto(row: QueuedSendRow): CodeQueuedSendDto {
+  return {
+    id: row.id,
+    sessionId: row.code_session_id,
+    clientMsgId: row.client_msg_id,
+    content: row.content,
+    workflowSkill: row.workflow_skill,
+    attachments: Array.isArray(row.attachments) ? row.attachments : [],
+    status: row.status,
+    position: Number(row.position) || 1,
+    error: row.error,
+    workerAckAt: row.worker_ack_at ? toIso(row.worker_ack_at) : null,
+    runId: row.run_id ?? null,
+    attempts: Number(row.attempts ?? 0),
+    lastAttemptAt: row.last_attempt_at ? toIso(row.last_attempt_at) : null,
+    lastError: row.last_error ?? null,
+    createdAt: toIso(row.created_at),
+  };
+}
+
+function toMcpAuditDto(row: McpAuditRow): CodeMcpAuditDto {  return {
+    id: row.id,
+    codeSessionId: row.code_session_id,
+    sessionTitle: row.session_title,
+    projectId: row.project_id,
+    eventId: row.event_id,
+    serverName: row.server_name,
+    toolName: row.tool_name,
+    risk: row.risk,
+    status: row.status,
+    durationMs:
+      row.duration_ms === null || row.duration_ms === undefined
+        ? null
+        : Math.max(0, Number(row.duration_ms) || 0),
+    argumentsPreview: row.arguments_preview ?? '',
+    resultPreview: row.result_preview ?? '',
+    actorUserId: row.actor_user_id,
+    createdAt: toIso(row.created_at),
+  };
+}
+
+/** O9：能力快照只接受白名单字段；旧数据/缺字段返回 null，前端显示未探测 */
+function toCapabilitySnapshot(
+  value: Record<string, unknown> | null | undefined
+): CodeCapabilitySnapshotDto | null {
+  if (!value || typeof value !== 'object') return null;
+  const skills = Array.isArray(value.skills)
+    ? value.skills
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+        .map((item) => ({
+          name: typeof item.name === 'string' ? item.name.slice(0, 128) : '',
+          ...(typeof item.source === 'string' ? { source: item.source.slice(0, 64) } : {}),
+        }))
+        .filter((item) => item.name)
+    : [];
+  const mcpServers = Array.isArray(value.mcpServers)
+    ? value.mcpServers
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+        .map((item) => ({
+          name: typeof item.name === 'string' ? item.name.slice(0, 128) : '',
+          toolCount: typeof item.toolCount === 'number' && item.toolCount >= 0 ? item.toolCount : 0,
+          enabled: item.enabled !== false,
+        }))
+        .filter((item) => item.name)
+    : [];
+  const probedAt = typeof value.probedAt === 'string' ? value.probedAt : null;
+  if (skills.length === 0 && mcpServers.length === 0 && !probedAt) return null;
+  return {
+    skills,
+    mcpServers,
+    ...(value.workflowMode === 'nbot' || value.workflowMode === 'native' || value.workflowMode === 'off'
+      ? { workflowMode: value.workflowMode }
+      : {}),
+    ...(value.webSearchMode === 'inherit' || value.webSearchMode === 'on' || value.webSearchMode === 'off'
+      ? { webSearchMode: value.webSearchMode }
+      : {}),
+    ...(typeof value.webSearchSupported === 'boolean'
+      ? { webSearchSupported: value.webSearchSupported }
+      : {}),
+    ...(typeof value.reason === 'string' ? { reason: value.reason.slice(0, 300) } : {}),
+    probedAt,
+  };
+}
+
 function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
   const runtimeKind: RuntimeKind = row.runtime_kind ?? 'acp';
   const runtimeImpl = row.runtime_impl ?? null;
@@ -406,6 +560,10 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
     providerMeta,
     agentSwitchedAt: row.agent_switched_at ? toIso(row.agent_switched_at) : null,
     archivedAt: row.archived_at ? toIso(row.archived_at) : null,
+    stopRequestedAt: row.stop_requested_at ? toIso(row.stop_requested_at) : null,
+    workflowMode: row.workflow_mode ?? 'nbot',
+    webSearchMode: row.web_search_mode ?? 'inherit',
+    capabilitySnapshot: toCapabilitySnapshot(row.capability_snapshot),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -460,6 +618,7 @@ function toMessageDto(row: CodeMessageRow): CodeMessageDto {
     codeSessionId: row.code_session_id,
     senderType: row.sender_type,
     workflowSkill: row.workflow_skill,
+    workflowMode: row.workflow_mode ?? null,
     content: row.content,
     events: Array.isArray(row.events_json) ? row.events_json : [],
     attachments: Array.isArray(row.attachments) ? row.attachments : [],
@@ -498,6 +657,22 @@ export function registerCodeRoutes(
   workerHub: WorkerHub,
   options: CodeRoutesOptions = {}
 ): void {
+  /**
+   * M1 S12：派活/改设置前校验“当前连接的安装”就是工作区/会话所属安装。
+   * 同名机器重装后，新安装不会接管旧安装的目录、任务与审批。
+   */
+  const assertActiveInstallOwns = (workerNodeId: string, label: string): void => {
+    const activeNodeId = workerHub.getActiveNodeId();
+    // 没有 Worker 连接时允许改设置（离线仍可浏览/调整偏好）；只有“另一台安装在线”才拦截
+    if (activeNodeId && activeNodeId !== workerNodeId) {
+      throw new AppError({
+        statusCode: 409,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: `Active worker install ${activeNodeId ?? 'none'} does not own ${workerNodeId}`,
+        userMessage: `该${label}属于另一台安装，请在当前安装重新授权后再试`,
+      });
+    }
+  };
   // S3：Worker 发来原生提问后先落库，再只向主人三端广播提问卡（断线后仍可看到未决提问）
   if (workerHub.hooks) {
     workerHub.hooks.onQuestionRequested = async (req) => {
@@ -663,14 +838,26 @@ export function registerCodeRoutes(
         node?.agents_status
       );
 
-      const projRows = await dbContext.query<ProjectRow & Record<string, unknown>>(
-        `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
-                COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
-         FROM authorized_projects p
-         LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
-         GROUP BY p.id
-         ORDER BY p.created_at ASC`
-      );
+      const activeNodeId = workerHub.getActiveNodeId() ?? node?.id ?? null;
+      const projRows = activeNodeId
+        ? await dbContext.query<ProjectRow & Record<string, unknown>>(
+            `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
+                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
+             FROM authorized_projects p
+             LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
+             WHERE p.worker_node_id = $1
+             GROUP BY p.id
+             ORDER BY p.created_at ASC`,
+            [activeNodeId]
+          )
+        : await dbContext.query<ProjectRow & Record<string, unknown>>(
+            `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
+                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
+             FROM authorized_projects p
+             LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
+             GROUP BY p.id
+             ORDER BY p.created_at ASC`
+          );
 
       const projects: AuthorizedProjectDto[] = projRows.map((p) => ({
         id: p.id,
@@ -797,14 +984,18 @@ export function registerCodeRoutes(
 
       // 实时下发剩余授权目录白名单覆盖本机 PathGuard，确保撤销授权立即生效
       if (workerHub.isOnline()) {
-        const remain = await dbContext.query<{ abs_path: string }>(
-          `SELECT abs_path FROM authorized_projects`
-        );
-        await workerHub
-          .callWorkerRpc('projects.sync_dirs', {
-            authorizedDirs: remain.map((r) => r.abs_path),
-          })
-          .catch(() => undefined);
+        const activeNodeId = workerHub.getActiveNodeId();
+        if (activeNodeId) {
+          const remain = await dbContext.query<{ abs_path: string }>(
+            `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1`,
+            [activeNodeId]
+          );
+          await workerHub
+            .callWorkerRpc('projects.sync_dirs', {
+              authorizedDirs: remain.map((r) => r.abs_path),
+            })
+            .catch(() => undefined);
+        }
       }
 
       return createSuccess({ deletedId: id });
@@ -831,21 +1022,21 @@ export function registerCodeRoutes(
 
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         projectId
-          ? `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                    s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+          ? `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                    s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
              WHERE s.project_id = $1 AND ${archivedWhere}
              ORDER BY ${orderBy}`
-          : `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                    s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+          : `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                    s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
@@ -919,11 +1110,11 @@ export function registerCodeRoutes(
       });
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -993,11 +1184,11 @@ export function registerCodeRoutes(
       });
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -1118,7 +1309,8 @@ export function registerCodeRoutes(
         });
       }
 
-      const activeNodeId = workerHub.getActiveNodeId() ?? proj.worker_node_id;
+      const activeNodeId = proj.worker_node_id;
+      assertActiveInstallOwns(activeNodeId, '工作区');
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
@@ -1208,8 +1400,9 @@ export function registerCodeRoutes(
       const inserted = await dbContext.query<{ id: string }>(
         `INSERT INTO code_sessions
            (project_id, agent_id, title, active_workflow_skill, permission_mode, model_id, reasoning_effort,
-            model_options, status, runtime_kind, requested_permission_mode, effective_permission_mode)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'idle', $9, $5, $5)
+            model_options, status, runtime_kind, requested_permission_mode, effective_permission_mode,
+            workflow_mode, web_search_mode)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'idle', $9, $5, $5, $10, $11)
          RETURNING id`,
         [
           proj.id,
@@ -1221,12 +1414,14 @@ export function registerCodeRoutes(
           effectiveReasoningEffort,
           JSON.stringify(modelOptionsToRecord(requestedModelOptions)),
           runtimeKind,
+          body.workflowMode ?? 'nbot',
+          body.webSearchMode ?? 'inherit',
         ]
       );
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
@@ -1252,9 +1447,9 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 p.worker_node_id,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
@@ -1274,7 +1469,8 @@ export function registerCodeRoutes(
         });
       }
 
-      const activeNodeId = workerHub.getActiveNodeId() ?? session.worker_node_id;
+      const activeNodeId = session.worker_node_id;
+      assertActiveInstallOwns(activeNodeId, '会话');
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
@@ -1307,6 +1503,9 @@ export function registerCodeRoutes(
             : session.reasoning_effort);
       const nextPermission = body.permissionMode ?? session.permission_mode;
       const nextWorkflow = body.workflowSkill ?? session.active_workflow_skill;
+      const nextWorkflowMode = body.workflowMode ?? session.workflow_mode ?? 'nbot';
+      const nextWebSearchMode =
+        body.webSearchMode ?? session.web_search_mode ?? 'inherit';
 
       const availableModels = targetAgent?.models ?? [];
       if (
@@ -1356,7 +1555,8 @@ export function registerCodeRoutes(
       await dbContext.query(
         `UPDATE code_sessions
          SET model_id = $2, reasoning_effort = $3, model_options = $4::jsonb,
-             permission_mode = $5, active_workflow_skill = $6, updated_at = NOW()
+             permission_mode = $5, active_workflow_skill = $6,
+             workflow_mode = $7, web_search_mode = $8, updated_at = NOW()
          WHERE id = $1`,
         [
           id,
@@ -1365,6 +1565,8 @@ export function registerCodeRoutes(
           JSON.stringify(nextModelOptions),
           nextPermission,
           nextWorkflow,
+          nextWorkflowMode,
+          nextWebSearchMode,
         ]
       );
 
@@ -1400,6 +1602,8 @@ export function registerCodeRoutes(
             modelOptions: nextSelections,
             permissionMode: nextPermission,
             workflowSkill: nextWorkflow,
+            workflowMode: nextWorkflowMode,
+            webSearchMode: nextWebSearchMode,
           });
         } catch {
           // 离线瞬间忽略；Worker 重连后以会话记录为准
@@ -1407,8 +1611,8 @@ export function registerCodeRoutes(
       }
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
@@ -1537,6 +1741,188 @@ export function registerCodeRoutes(
     }
   );
 
+  // 5.3b O9：工作区 MCP 策略与检测到的服务清单（仅主人）
+  app.get(
+    '/api/v1/code/mcp/servers',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      const rows = await dbContext.query<{ mcp_servers: unknown }>(
+        `SELECT mcp_servers FROM worker_nodes WHERE online = TRUE
+         ORDER BY last_seen_at DESC LIMIT 1`
+      );
+      const raw = Array.isArray(rows[0]?.mcp_servers) ? rows[0].mcp_servers : [];
+      const items = raw
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+        .map((item) => ({
+          name: typeof item.name === 'string' ? item.name.slice(0, 128) : '',
+          toolCount:
+            typeof item.toolCount === 'number' && item.toolCount >= 0
+              ? item.toolCount
+              : 0,
+          enabled: item.enabled !== false,
+        }))
+        .filter((item) => item.name);
+      return createSuccess({ items });
+    }
+  );
+
+  app.get(
+    '/api/v1/code/projects/:id/mcp-policy',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const project = await dbContext.query<{ id: string }>(
+        `SELECT id FROM authorized_projects WHERE id = $1`,
+        [id]
+      );
+      if (!project[0]) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Authorized project ${id} not found`,
+          userMessage: '未找到该工作区',
+        });
+      }
+      return createSuccess(await getMcpPolicy(dbContext, id));
+    }
+  );
+
+  app.put(
+    '/api/v1/code/projects/:id/mcp-policy',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = CodeMcpPolicyUpdateReqSchema.parse(request.body);
+      const project = await dbContext.query<{ id: string }>(
+        `SELECT id FROM authorized_projects WHERE id = $1`,
+        [id]
+      );
+      if (!project[0]) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Authorized project ${id} not found`,
+          userMessage: '未找到该工作区',
+        });
+      }
+
+      const nodeRows = await dbContext.query<{ mcp_servers: unknown }>(
+        `SELECT mcp_servers FROM worker_nodes WHERE online = TRUE
+         ORDER BY last_seen_at DESC LIMIT 1`
+      );
+      const detected = new Set(
+        (Array.isArray(nodeRows[0]?.mcp_servers) ? nodeRows[0].mcp_servers : [])
+          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+          .map((item) => (typeof item.name === 'string' ? item.name : ''))
+          .filter(Boolean)
+      );
+      const unknown = body.servers.filter((name) => !detected.has(name));
+      if (unknown.length > 0) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Unknown MCP servers: ${unknown.join(', ')}`,
+          userMessage: '所选 MCP 服务尚未在当前电脑探测到，请先刷新服务列表',
+        });
+      }
+
+      await dbContext.withTransaction(async (tx) => {
+        await tx.query(
+          `UPDATE authorized_projects SET mcp_policy_mode = $2 WHERE id = $1`,
+          [id, body.mode]
+        );
+        await tx.query(
+          `DELETE FROM code_mcp_server_policies WHERE project_id = $1`,
+          [id]
+        );
+        for (const serverName of Array.from(new Set(body.servers))) {
+          await tx.query(
+            `INSERT INTO code_mcp_server_policies (project_id, server_name, mode)
+             VALUES ($1, $2, 'allow')
+             ON CONFLICT (project_id, server_name) DO NOTHING`,
+            [id, serverName]
+          );
+        }
+      });
+      return createSuccess(await getMcpPolicy(dbContext, id));
+    }
+  );
+
+  // 5.3c O9：MCP 审计（仅主人；脱敏预览，分页）
+  app.get(
+    '/api/v1/code/mcp/audit',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const query = request.query as {
+        sessionId?: string;
+        server?: string;
+        status?: string;
+        limit?: string;
+        cursor?: string;
+      };
+      const limit = Math.min(
+        200,
+        Math.max(1, Number(query.limit ?? 50) || 50)
+      );
+      const conditions: string[] = [];
+      const params: unknown[] = [];
+      if (query.sessionId) {
+        UuidSchema.parse(query.sessionId);
+        params.push(query.sessionId);
+        conditions.push(`code_session_id = $${params.length}`);
+      }
+      if (query.server) {
+        params.push(query.server.slice(0, 128));
+        conditions.push(`server_name = $${params.length}`);
+      }
+      if (query.status) {
+        if (!['completed', 'failed', 'cancelled'].includes(query.status)) {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: `Invalid MCP audit status ${query.status}`,
+            userMessage: '审计状态筛选无效',
+          });
+        }
+        params.push(query.status);
+        conditions.push(`status = $${params.length}`);
+      }
+      if (query.cursor) {
+        const cursorDate = new Date(query.cursor);
+        if (Number.isNaN(cursorDate.getTime())) {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'Invalid audit cursor',
+            userMessage: '审计分页参数无效',
+          });
+        }
+        params.push(cursorDate);
+        conditions.push(`created_at < $${params.length}`);
+      }
+      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+      params.push(limit + 1);
+      const rows = await dbContext.query<McpAuditRow>(
+        `SELECT id, code_session_id, session_title, project_id, event_id,
+                server_name, tool_name, risk, status, duration_ms,
+                arguments_preview, result_preview, actor_user_id, created_at
+         FROM code_mcp_audit
+         ${where}
+         ORDER BY created_at DESC
+         LIMIT $${params.length}`,
+        params
+      );
+      const hasMore = rows.length > limit;
+      const items = rows.slice(0, limit).map(toMcpAuditDto);
+      return createSuccess({
+        items,
+        nextCursor: hasMore ? items[items.length - 1]?.createdAt ?? null : null,
+      });
+    }
+  );
+
   // 5.4 M9 S4a：Agent 中途切换（保留会话，生成摘要交接；运行中/待审批时禁止）
   app.post(
     '/api/v1/code/sessions/:id/switch-agent',
@@ -1558,9 +1944,9 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
                 p.worker_node_id,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
@@ -1612,7 +1998,8 @@ export function registerCodeRoutes(
         });
       }
 
-      const activeNodeId = workerHub.getActiveNodeId() ?? session.worker_node_id;
+      const activeNodeId = session.worker_node_id;
+      assertActiveInstallOwns(activeNodeId, '会话');
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
         `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
          FROM worker_nodes WHERE id = $1`,
@@ -1758,8 +2145,8 @@ export function registerCodeRoutes(
       }
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
@@ -1799,13 +2186,202 @@ export function registerCodeRoutes(
       }
 
       const rows = await dbContext.query<CodeMessageRow & Record<string, unknown>>(
-        `SELECT id, code_session_id, sender_type, workflow_skill, content, events_json, client_msg_id, created_at
+        `SELECT id, code_session_id, sender_type, workflow_skill, workflow_mode, content, events_json, client_msg_id, created_at
          FROM code_messages
          WHERE code_session_id = $1
          ORDER BY created_at ASC`,
         [id]
       );
       return createSuccess({ items: rows.map(toMessageDto) });
+    }
+  );
+
+  // 6.8 M1 S2：会话状态快照（重连/回前台对账第一跳）
+  app.get(
+    '/api/v1/code/sessions/:id/state',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+
+      const rows = await dbContext.query<{
+        id: string;
+        status: string;
+        active_run_id: string | null;
+        archived_at: Date | string | null;
+        worker_node_id: string;
+        run_id: string | null;
+        run_status: string | null;
+        last_seq: string | number | null;
+        current_tool: string | null;
+        run_started_at: Date | string | null;
+        run_ended_at: Date | string | null;
+        last_event_seq: string | number | null;
+        pending_approvals: string | number;
+        pending_questions: string | number;
+      }>(
+        `SELECT s.id, s.status, s.active_run_id, s.archived_at,
+                p.worker_node_id,
+                r.run_id, r.status AS run_status, r.last_seq,
+                r.current_tool, r.started_at AS run_started_at,
+                r.ended_at AS run_ended_at,
+                (SELECT COALESCE(MAX(seq), 0) FROM code_session_events e
+                  WHERE e.code_session_id = s.id) AS last_event_seq,
+                (SELECT COUNT(*) FROM code_approvals a
+                  WHERE a.code_session_id = s.id AND a.status = 'pending') AS pending_approvals,
+                (SELECT COUNT(*) FROM code_questions q
+                  WHERE q.code_session_id = s.id AND q.status = 'pending') AS pending_questions
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+           LEFT JOIN LATERAL (
+             SELECT run_id, status, last_seq, current_tool, started_at, ended_at
+               FROM code_turn_runs
+              WHERE code_session_id = s.id
+                AND run_id = s.active_run_id
+              ORDER BY started_at DESC
+              LIMIT 1
+           ) r ON TRUE
+          WHERE s.id = $1`,
+        [id]
+      );
+      const row = rows[0];
+      if (!row) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+
+      return createSuccess({
+        session: {
+          id: row.id,
+          status: row.status,
+          activeRunId: row.active_run_id,
+          archivedAt: row.archived_at,
+          workerNodeId: row.worker_node_id,
+        },
+        activeRun: row.run_id
+          ? {
+              runId: row.run_id,
+              status: row.run_status ?? 'running',
+              lastSeq: Number(row.last_seq ?? 0),
+              currentTool: row.current_tool,
+              startedAt: row.run_started_at,
+              endedAt: row.run_ended_at,
+            }
+          : null,
+        lastEventSeq: Number(row.last_event_seq ?? 0),
+        pendingApprovals: Number(row.pending_approvals ?? 0),
+        pendingQuestions: Number(row.pending_questions ?? 0),
+        worker: {
+          online: workerHub.isOnline(),
+          state: workerHub.getConnectionState(),
+          graceMs: workerHub.getGraceMs(),
+          graceRemainingMs: workerHub.getGraceRemainingMs(),
+        },
+      });
+    }
+  );
+
+  // 6.9 O10：运行中发送的 Hub 持久队列（刷新/换端不丢；幂等键与消息发送共用）
+  app.get(
+    '/api/v1/code/sessions/:id/send-queue',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const rows = await dbContext.query<QueuedSendRow>(
+        `SELECT id, code_session_id, client_msg_id, content, workflow_skill, attachments,
+                status, position, error, worker_ack_at, run_id, attempts, last_attempt_at, last_error, created_at
+         FROM code_send_queue
+         WHERE code_session_id = $1 AND status IN ('queued', 'sending')
+         ORDER BY position ASC, created_at ASC`,
+        [id]
+      );
+      return createSuccess({ items: rows.map(toQueuedSendDto) });
+    }
+  );
+
+  app.post(
+    '/api/v1/code/sessions/:id/send-queue',
+    { preHandler: [guards.requireOwner] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = CodeSendMessageReqSchema.parse(request.body);
+      const sessionRows = await dbContext.query<{ id: string }>(
+        `SELECT id FROM code_sessions WHERE id = $1 AND archived_at IS NULL`,
+        [id]
+      );
+      if (!sessionRows[0]) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      // M1 S8：待回答提问时不允许把后续消息塞进队列；先回答再排队。
+      const pendingQuestionRows = await dbContext.query<{
+        id: string;
+        title: string | null;
+      }>(
+        `SELECT id, title FROM code_questions
+          WHERE code_session_id = $1 AND status = 'pending'
+          ORDER BY created_at ASC LIMIT 1`,
+        [id]
+      );
+      const pendingQuestion = pendingQuestionRows[0];
+      if (pendingQuestion) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.PENDING_QUESTION,
+          message: `Session ${id} has pending question ${pendingQuestion.id}`,
+          userMessage: `请先回答助手提问「${pendingQuestion.title ?? '待回答'}」后再排队`,
+        });
+      }
+      const rows = await dbContext.query<QueuedSendRow>(
+        `INSERT INTO code_send_queue
+           (code_session_id, client_msg_id, content, workflow_skill, attachments, position)
+         VALUES ($1, $2, $3, $4, $5::jsonb,
+                 COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1)
+         ON CONFLICT (code_session_id, client_msg_id) DO NOTHING
+         RETURNING id, code_session_id, client_msg_id, content, workflow_skill, attachments,
+                   status, position, error, created_at`,
+        [
+          id,
+          body.clientMsgId,
+          body.content,
+          body.workflowSkill ?? 'auto',
+          JSON.stringify(body.attachments ?? []),
+        ]
+      );
+      if (rows[0]) return reply.status(201).send(createSuccess(toQueuedSendDto(rows[0])));
+      const existing = await dbContext.query<QueuedSendRow>(
+        `SELECT id, code_session_id, client_msg_id, content, workflow_skill, attachments,
+                status, position, error, created_at
+         FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2`,
+        [id, body.clientMsgId]
+      );
+      return createSuccess(toQueuedSendDto(existing[0]));
+    }
+  );
+
+  app.delete(
+    '/api/v1/code/sessions/:id/send-queue/:itemId',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id, itemId } = request.params as { id: string; itemId: string };
+      UuidSchema.parse(id);
+      UuidSchema.parse(itemId);
+      await dbContext.query(
+        `DELETE FROM code_send_queue
+         WHERE id = $1 AND code_session_id = $2 AND status <> 'sending'`,
+        [itemId, id]
+      );
+      return createSuccess({ deletedId: itemId });
     }
   );
 
@@ -1842,11 +2418,11 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -1871,9 +2447,41 @@ export function registerCodeRoutes(
           userMessage: '未找到该 Code 会话',
         });
       }
+      assertActiveInstallOwns(session.worker_node_id, '会话');
+      if (session.stop_requested_at) {
+        const stopAt = new Date(session.stop_requested_at).getTime();
+        if (Number.isFinite(stopAt) && Date.now() - stopAt < 15_000) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.SESSION_BUSY,
+            message: `Session ${id} is stopping`,
+            userMessage: '当前任务正在停止，请稍候 15 秒后再发送',
+          });
+        }
+      }
 
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
+
+      // M1 S8：存在待回答提问时，普通消息/插话先定位提问卡，避免把回答当普通消息消费。
+      const pendingQuestionRows = await dbContext.query<{
+        id: string;
+        title: string | null;
+      }>(
+        `SELECT id, title FROM code_questions
+          WHERE code_session_id = $1 AND status = 'pending'
+          ORDER BY created_at ASC LIMIT 1`,
+        [id]
+      );
+      const pendingQuestion = pendingQuestionRows[0];
+      if (pendingQuestion) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.PENDING_QUESTION,
+          message: `Session ${id} has pending question ${pendingQuestion.id}`,
+          userMessage: `请先回答助手提问「${pendingQuestion.title ?? '待回答'}」后再发送`,
+        });
+      }
 
       // M9 S4a：切换 Agent 后，仅在下一条用户消息携带一次交接摘要；之后不重复灌入
       const lastHandoff = await dbContext.query<{
@@ -1902,15 +2510,22 @@ export function registerCodeRoutes(
       // 原子防并发双击幂等：依赖唯一部分索引 uq_code_msg_client + ON CONFLICT DO NOTHING，绝不撞 23505 抛 500
       const txResult = await dbContext.withTransaction(async (tx) => {
         const inserted = await tx.query<CodeMessageRow & Record<string, unknown>>(
-          `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, content, attachments, client_msg_id)
-           VALUES ($1, 'owner', $2, $3, $5::jsonb, $4)
+          `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments, client_msg_id)
+           VALUES ($1, 'owner', $2, $6, $3, $5::jsonb, $4)
            ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING
-           RETURNING id, code_session_id, sender_type, workflow_skill, content, events_json, attachments, client_msg_id, created_at`,
-          [id, effectiveSkill, trimmed, body.clientMsgId, JSON.stringify(attachments)]
+           RETURNING id, code_session_id, sender_type, workflow_skill, workflow_mode, content, events_json, attachments, client_msg_id, created_at`,
+          [
+            id,
+            effectiveSkill,
+            trimmed,
+            body.clientMsgId,
+            JSON.stringify(attachments),
+            session.workflow_mode ?? 'nbot',
+          ]
         );
         if (inserted.length === 0) {
           const existing = await tx.query<CodeMessageRow & Record<string, unknown>>(
-            `SELECT id, code_session_id, sender_type, workflow_skill, content, events_json, attachments, client_msg_id, created_at
+            `SELECT id, code_session_id, sender_type, workflow_skill, workflow_mode, content, events_json, attachments, client_msg_id, created_at
              FROM code_messages
              WHERE code_session_id = $1 AND client_msg_id = $2`,
             [id, body.clientMsgId]
@@ -1935,6 +2550,87 @@ export function registerCodeRoutes(
       const concurrentWarningCount = Number(activeCountRows[0]?.cnt ?? 1);
 
       if (txResult.deduplicated) {
+        // M1 S14：消息已入库但队列项仍是 sending 时，先查运行轮次；
+        // 有 run 说明 Worker 已收到（仅 ack 丢失），直接判 sent；没有才按原 ID 重派。
+        const queueRows = await dbContext.query<{
+          content: string;
+          workflow_skill: WorkflowSkillId;
+          attachments: CodeAttachmentMetaDto[];
+          last_attempt_at: Date | string | null;
+        }>(
+          `SELECT content, workflow_skill, attachments, last_attempt_at
+             FROM code_send_queue
+            WHERE code_session_id = $1 AND client_msg_id = $2
+              AND status = 'sending' AND run_id IS NULL
+            LIMIT 1`,
+          [id, body.clientMsgId]
+        );
+        const queued = queueRows[0];
+        if (queued) {
+          const runRows = queued.last_attempt_at
+            ? await dbContext.query<{ run_id: string }>(
+                `SELECT run_id FROM code_turn_runs
+                  WHERE code_session_id = $1 AND started_at >= $2
+                  ORDER BY started_at DESC LIMIT 1`,
+                [id, queued.last_attempt_at]
+              )
+            : [];
+          if (runRows[0]) {
+            await dbContext
+              .query(
+                `UPDATE code_send_queue
+                    SET status = 'sent', run_id = $3, worker_ack_at = NOW(), updated_at = NOW()
+                  WHERE code_session_id = $1 AND client_msg_id = $2`,
+                [id, body.clientMsgId, runRows[0].run_id]
+              )
+              .catch(() => undefined);
+          } else if (workerHub.isOnline()) {
+            try {
+              workerHub.sendToWorker('code.run_turn', {
+                sessionId: id,
+                projectId: session.project_id,
+                agentId: session.agent_id,
+                cwd: session.project_abs_path,
+                prompt: queued.content,
+                workflowSkill: queued.workflow_skill,
+                permissionMode: session.permission_mode,
+                runtimeKind: session.runtime_kind,
+                sessionRef: session.external_session_ref,
+                model: session.model_id,
+                reasoningEffort: session.reasoning_effort,
+                modelOptions: recordToModelOptions(session.model_options),
+                workflowMode: session.workflow_mode ?? 'nbot',
+                webSearchMode: session.web_search_mode ?? 'inherit',
+                mcpPolicy: await getMcpPolicy(dbContext, session.project_id),
+                attachments: queued.attachments,
+                handoffSummary,
+                clientMsgId: body.clientMsgId,
+              });
+              await dbContext
+                .query(
+                  `UPDATE code_send_queue
+                      SET attempts = attempts + 1, last_attempt_at = NOW(),
+                          last_error = NULL, updated_at = NOW()
+                    WHERE code_session_id = $1 AND client_msg_id = $2`,
+                  [id, body.clientMsgId]
+                )
+                .catch(() => undefined);
+            } catch (err) {
+              await dbContext
+                .query(
+                  `UPDATE code_send_queue
+                      SET last_error = $3, updated_at = NOW()
+                    WHERE code_session_id = $1 AND client_msg_id = $2`,
+                  [
+                    id,
+                    body.clientMsgId,
+                    err instanceof Error ? err.message.slice(0, 1000) : '重派失败',
+                  ]
+                )
+                .catch(() => undefined);
+            }
+          }
+        }
         return reply.status(200).send(
           createSuccess({
             message: toMessageDto(txResult.row),
@@ -1943,6 +2639,18 @@ export function registerCodeRoutes(
           })
         );
       }
+
+      // M1 S14：消息已入库，把队列项置为 sending 并等待 Worker 回执；不再发送成功即删除。
+      await dbContext
+        .query(
+          `UPDATE code_send_queue
+              SET status = 'sending', attempts = attempts + 1,
+                  last_attempt_at = NOW(), last_error = NULL, updated_at = NOW()
+            WHERE code_session_id = $1 AND client_msg_id = $2
+              AND status IN ('queued', 'sending')`,
+          [id, body.clientMsgId]
+        )
+        .catch(() => undefined);
 
       // 实时派发给主力电脑本地 Worker；若提交后瞬间掉线则立刻补偿状态为 interrupted_offline 避免脏 running
       try {
@@ -1959,10 +2667,26 @@ export function registerCodeRoutes(
           model: session.model_id,
           reasoningEffort: session.reasoning_effort,
           modelOptions: recordToModelOptions(session.model_options),
+          workflowMode: session.workflow_mode ?? 'nbot',
+          webSearchMode: session.web_search_mode ?? 'inherit',
+          mcpPolicy: await getMcpPolicy(dbContext, session.project_id),
           attachments,
           handoffSummary,
+          clientMsgId: body.clientMsgId,
         });
       } catch (err) {
+        await dbContext
+          .query(
+            `UPDATE code_send_queue
+                SET status = 'queued', last_error = $3, updated_at = NOW()
+              WHERE code_session_id = $1 AND client_msg_id = $2`,
+            [
+              id,
+              body.clientMsgId,
+              err instanceof Error ? err.message.slice(0, 1000) : '派发失败',
+            ]
+          )
+          .catch(() => undefined);
         await dbContext
           .query(
             `UPDATE code_sessions SET status = 'interrupted_offline', updated_at = NOW() WHERE id = $1`,
@@ -1989,11 +2713,20 @@ export function registerCodeRoutes(
     async (request) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
+      const body = (request.body ?? {}) as { force?: boolean };
+      const force = body.force === true;
 
-      const updated = await dbContext.query<{ id: string }>(
-        `UPDATE code_sessions SET status = 'aborted', updated_at = NOW()
-         WHERE id = $1 RETURNING id`,
-        [id]
+      const updated = await dbContext.query<{
+        id: string;
+        stop_requested_at: Date | string | null;
+      }>(
+        `UPDATE code_sessions
+            SET status = 'aborted',
+                stop_requested_at = CASE WHEN $2::boolean THEN NULL ELSE NOW() END,
+                updated_at = NOW()
+          WHERE id = $1
+          RETURNING id, stop_requested_at`,
+        [id, force]
       );
       if (updated.length === 0) {
         throw new AppError({
@@ -2013,7 +2746,13 @@ export function registerCodeRoutes(
           // 忽略瞬间离线
         }
       }
-      return createSuccess({ aborted: true, sessionId: id });
+      const stopRequestedAt = updated[0].stop_requested_at;
+      return createSuccess({
+        aborted: true,
+        stopping: !force && workerHub.isOnline(),
+        stopRequestedAt: stopRequestedAt ? toIso(stopRequestedAt) : null,
+        sessionId: id,
+      });
     }
   );
 
@@ -2067,9 +2806,9 @@ export function registerCodeRoutes(
       let updated: ModelPreferenceRow[];
       if (
         body.expectedRevision !== undefined &&
-        body.expectedRevision >= 2_147_483_647
+        body.expectedRevision >= Number.MAX_SAFE_INTEGER
       ) {
-        // revision 是 PostgreSQL INTEGER，达到上限后不可能再安全 +1；按冲突处理。
+        // revision 已升 BIGINT（O7）；仍以 JS 安全整数为界，超过后按冲突处理，避免精度丢失。
         updated = [];
       } else if (body.expectedRevision === 0) {
         updated = await dbContext.query<ModelPreferenceRow>(
@@ -2104,7 +2843,7 @@ export function registerCodeRoutes(
              model_order = EXCLUDED.model_order,
              revision = code_model_preferences.revision + 1,
              updated_at = NOW()
-           WHERE code_model_preferences.revision < 2147483647
+           WHERE code_model_preferences.revision < 9007199254740991
            ${returning}`,
           values
         );
@@ -2329,6 +3068,44 @@ export function registerCodeRoutes(
           });
         }
         const item = toEventDto(single[0]);
+        // M1 S22/S23：若该事件有完整 artifact，按 eventId 从 Worker 读取后替换预览；
+        // 现有「展开完整输出」入口因此无需新增交互。
+        const artifactRows = await dbContext.query<{
+          relative_path: string;
+          encoding: string;
+          is_binary: boolean;
+        }>(
+          `SELECT relative_path, encoding, is_binary
+             FROM code_event_artifacts
+            WHERE code_session_id = $1 AND event_id = $2
+            LIMIT 1`,
+          [id, query.eventId]
+        );
+        if (artifactRows[0] && workerHub.isOnline()) {
+          const full = await workerHub
+            .callWorkerRpc<{
+              content: string;
+              encoding: string;
+              isBinary: boolean;
+            }>('code.artifact.read', {
+              sessionId: id,
+              eventId: query.eventId,
+            })
+            .catch(() => null);
+          if (full?.content) {
+            if (item.kind === 'diff') {
+              item.diffText = full.content;
+            } else {
+              item.content = full.content;
+            }
+            item.payload = {
+              ...(item.payload ?? {}),
+              artifact: true,
+              truncated: false,
+              contentKind: full.isBinary ? 'binary' : 'text',
+            };
+          }
+        }
         return createSuccess({
           items: [item],
           lastSeq: item.seq,
@@ -2469,8 +3246,8 @@ export function registerCodeRoutes(
         });
       }
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
@@ -2552,8 +3329,8 @@ export function registerCodeRoutes(
         ]
       );
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                s.agent_id, s.title, s.active_workflow_skill, s.status, s.external_session_ref,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,

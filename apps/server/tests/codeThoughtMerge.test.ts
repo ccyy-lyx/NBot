@@ -62,14 +62,6 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
       const auth = {
         authorization: `Bearer ${owner.json().data.accessToken as string}`,
       };
-      const project = await bundle.app.inject({
-        method: 'POST',
-        url: '/api/v1/code/projects',
-        headers: auth,
-        payload: { name: 'demo', absPath: demoRepo },
-      });
-      const projectId = project.json().data.id as string;
-
       const capabilities = buildDefaultCapabilities({
         agentId: 'codex',
         runtimeKind: 'codex-app-server',
@@ -154,6 +146,14 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
         });
         return status.json().data?.agents?.codex?.ready ? true : null;
       });
+
+      const project = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/code/projects',
+        headers: auth,
+        payload: { name: 'demo', absPath: demoRepo },
+      });
+      const projectId = project.json().data.id as string;
 
       const created = await bundle.app.inject({
         method: 'POST',

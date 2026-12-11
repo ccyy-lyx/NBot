@@ -46,6 +46,7 @@ export const bots = pgTable('bots', {
   name: varchar('name', { length: 64 }).notNull(),
   roleDesc: varchar('role_desc', { length: 160 }).notNull().default(''),
   avatarColor: varchar('avatar_color', { length: 24 }).notNull().default('teal'),
+  avatarId: varchar('avatar_id', { length: 24 }),
   systemPrompt: text('system_prompt').notNull(),
   visibility: varchar('visibility', { length: 16 }).notNull(),
   providerId: uuid('provider_id').references(() => providerConfigs.id),
@@ -128,3 +129,42 @@ export const chatMessages = pgTable('chat_messages', {
   metaJson: jsonb('meta_json').notNull().default({}),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+/** M1 S18：Chat Token 用量账本（一次上游调用一条；不存内容与凭据） */
+export const chatUsageLedger = pgTable(
+  'chat_usage_ledger',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    requestId: varchar('request_id', { length: 128 }).notNull().unique(),
+    retryOf: varchar('retry_of', { length: 128 }),
+    providerId: uuid('provider_id'),
+    model: varchar('model', { length: 128 }).notNull(),
+    userId: uuid('user_id'),
+    conversationId: uuid('conversation_id'),
+    botId: uuid('bot_id'),
+    purpose: varchar('purpose', { length: 32 }).notNull(),
+    inputTokens: integer('input_tokens'),
+    outputTokens: integer('output_tokens'),
+    cachedInputTokens: integer('cached_input_tokens'),
+    cacheWriteTokens: integer('cache_write_tokens'),
+    usageKnown: boolean('usage_known').notNull().default(false),
+    status: varchar('status', { length: 16 }).notNull().default('success'),
+    errorCode: varchar('error_code', { length: 64 }),
+    startedAt: timestamp('started_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_usage_user_time').on(table.userId, table.createdAt),
+    index('idx_chat_usage_conversation_time').on(
+      table.conversationId,
+      table.createdAt
+    ),
+    index('idx_chat_usage_model_time').on(table.model, table.createdAt),
+    index('idx_chat_usage_purpose_time').on(table.purpose, table.createdAt),
+  ]
+);

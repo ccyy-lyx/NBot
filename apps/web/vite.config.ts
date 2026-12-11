@@ -28,6 +28,20 @@ export default defineConfig({
           if (id.includes('node_modules/zod') || id.includes('node_modules/uqr')) {
             return 'vendor';
           }
+          // 代码高亮（highlight.js/lowlight）单独成块：它是 Markdown 依赖里最大的一块，
+          // 不拆会超过 1MB 触发 esbuild 临时文件路径的问题，也能按需独立缓存。
+          if (/node_modules\/(highlight\.js|lowlight[^/]*)\//.test(id)) {
+            return 'highlight';
+          }
+          // Markdown 渲染依赖单独成块：避免全部挤进 Code 工作台切片（会超过 1MB
+          // 触发 esbuild 临时文件路径），同时让历史消息与 Markdown 库独立缓存。
+          if (
+            /node_modules\/(react-markdown|remark[^/]*|rehype[^/]*|unified|micromark[^/]*|mdast[^/]*|hast[^/]*|unist[^/]*|vfile[^/]*)\//.test(
+              id,
+            )
+          ) {
+            return 'markdown';
+          }
           if (
             id.includes('CodeThread') ||
             id.includes('ApprovalDiffCard') ||

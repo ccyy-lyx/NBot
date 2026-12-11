@@ -108,12 +108,38 @@ const historyMsg: CodeMessageDto = {
   createdAt: new Date().toISOString(),
 };
 
+/** jsdom 没有真实 WS；用最小假连接让 M1 的「同步期禁发」进入 online 态 */
+class FakeWebSocket {
+  static readonly OPEN = 1;
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+
+  constructor(public readonly url: string) {
+    queueMicrotask(() => {
+      this.readyState = 1;
+      this.onopen?.(new Event('open'));
+    });
+  }
+
+  send(_data: string): void {
+    // 鉴权帧与心跳在本用例不产生额外响应
+  }
+
+  close(): void {
+    this.readyState = 3;
+  }
+}
+
 describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流下拉、审批卡片与离线禁用验证', () => {
   // 场景：完整闭环黄金成功样例 2、4 与失败样例 Code 界面部分
   it('展示同目录并发提示、展开 10 项带描述工作流下拉并切 wf-review 发送、审批批准更新状态、主机离线禁用发送但历史可读', async () => {
     const user = userEvent.setup();
     const captured = {
       sendBody: null as Record<string, unknown> | null,
+      sendBodies: [] as Array<Record<string, unknown>>,
       decision: null as string | null,
     };
 
@@ -122,17 +148,30 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       .mockImplementation(async (input, init) => {
         const url = String(input);
         const method = init?.method ?? 'GET';
+        if (url.includes('/api/v1/auth/me')) {
+          return new Response(JSON.stringify({ ok: true, data: { user: ownerUser } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         if (url.includes('/api/v1/code/status')) {
           return new Response(JSON.stringify({ ok: true, data: sampleStatus }), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
         }
+        if (url.includes('/api/v1/code/sessions/') && url.endsWith('/state')) {
+          return new Response(
+            JSON.stringify({ ok: true, data: { session: demoSession1 } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         if (url.includes('/api/v1/code/sessions') && url.includes('/messages') && method === 'POST') {
           captured.sendBody = JSON.parse(String(init?.body ?? '{}')) as Record<
             string,
             unknown
           >;
+          captured.sendBodies.push(captured.sendBody);
           return new Response(
             JSON.stringify({
               ok: true,
@@ -219,9 +258,9 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
     }
 
     try {
+      vi.stubGlobal('WebSocket', FakeWebSocket);
       render(
         <AuthProvider
-          disableAutoWs
           initialSession={{
             accessToken: 'owner-token',
             refreshToken: 'r',
@@ -275,7 +314,10 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       await user.click(screen.getByRole('button', { name: '打断并发送' }));
       await user.click(screen.getByRole('button', { name: '发送消息' }));
 
-      expect(captured.sendBody?.workflowSkill).toBe('wf-review');
+      const reviewSend = captured.sendBodies.find(
+        (body) => body.content === '审查刚才的改动'
+      );
+      expect(reviewSend?.workflowSkill).toBe('wf-review');
       expect(await screen.findByText(/工作流：wf-review/)).toBeInTheDocument();
 
       // 4. 点击「批准写入」调用审批决议接口并更新卡片状态为「已批准落盘」
@@ -296,6 +338,7 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       ).toBeInTheDocument();
     } finally {
       fetchMock.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 

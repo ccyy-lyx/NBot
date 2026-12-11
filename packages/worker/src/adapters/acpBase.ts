@@ -9,6 +9,7 @@
  *    排空 stderr、核验退出码并在 spawn error / abort 时安全回收子进程。
  */
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
@@ -67,7 +68,13 @@ export interface CodingAgentAdapter {
 export async function detectBinary(
   commands: string[],
   versionArgs: string[] = ['--version']
-): Promise<{ found: boolean; command?: string; version?: string; reason?: string }> {
+): Promise<{
+  found: boolean;
+  command?: string;
+  version?: string;
+  reason?: string;
+  source?: 'path' | 'store' | 'desktop';
+}> {
   const lookupCmd = process.platform === 'win32' ? 'where' : 'which';
   for (const cmd of commands) {
     try {
@@ -99,15 +106,77 @@ export async function detectBinary(
       } catch {
         version = 'installed';
       }
-      return { found: true, command: resolved, version };
+      return { found: true, command: resolved, version, source: 'path' };
     } catch {
       // 继续检查下一个候选命令名
     }
   }
+
+  // M1 S25：Windows 桌面安装包/Store 版通常不在 PATH；PATH 失败后补查已知安装路径。
+  if (process.platform === 'win32') {
+    for (const cmd of commands) {
+      for (const candidate of windowsDesktopInstallCandidates(cmd)) {
+        if (!fs.existsSync(candidate)) continue;
+        let version: string | undefined;
+        try {
+          const ver = await execFileAsync(candidate, versionArgs, { timeout: 3000 });
+          version = (ver.stdout || ver.stderr || '')
+            .trim()
+            .split(/\r?\n/)[0]
+            ?.slice(0, 64);
+        } catch {
+          version = 'installed';
+        }
+        return {
+          found: true,
+          command: candidate,
+          version,
+          source: candidate.toLowerCase().includes('windowsapps')
+            ? 'store'
+            : 'desktop',
+        };
+      }
+    }
+  }
+
   return {
     found: false,
     reason: `本机未检测到可用命令（${commands.join(' / ')}）`,
   };
+}
+
+/**
+ * Windows 桌面安装包/Store 版 CLI 的已知安装位置。
+ * 纯函数导出便于测试；不存在的路径会在 detectBinary 中跳过。
+ */
+export function windowsDesktopInstallCandidates(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const local = env.LOCALAPPDATA?.trim();
+  const programFiles = env.ProgramFiles?.trim();
+  if (!local && !programFiles) return [];
+  const lower = command.toLowerCase();
+  const candidates: string[] = [];
+  const push = (p: string | undefined) => {
+    if (p && !candidates.includes(p)) candidates.push(p);
+  };
+
+  if (lower.includes('codex')) {
+    if (local) {
+      push(path.join(local, 'Microsoft', 'WindowsApps', 'codex.exe'));
+      push(path.join(local, 'Programs', 'codex', 'codex.exe'));
+    }
+    if (programFiles) push(path.join(programFiles, 'Codex', 'codex.exe'));
+  }
+  if (lower.includes('opencode')) {
+    if (local) {
+      push(path.join(local, 'Programs', 'opencode', 'opencode.exe'));
+      push(path.join(local, 'opencode', 'opencode.exe'));
+    }
+    if (programFiles) push(path.join(programFiles, 'OpenCode', 'opencode.exe'));
+  }
+  return candidates;
 }
 
 /**

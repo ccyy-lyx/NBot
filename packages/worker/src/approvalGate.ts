@@ -35,6 +35,9 @@ export interface OutboundApprovalPayload {
   /** S3：provider 原始请求 ID 与完整选项（原生审批卡使用） */
   providerReqId?: string | null;
   options?: Array<{ kind: string; label: string; optionId: string }>;
+  /** M1 S7：MCP 服务/工具来源 */
+  mcpServer?: string | null;
+  mcpTool?: string | null;
 }
 
 interface PendingApprovalEntry {
@@ -90,13 +93,18 @@ export class ApprovalGate {
     targetPath?: string;
     newContent?: string;
     commandText?: string;
+    /** M1 S6：复用 runtime 生成的审批 ID，保证 provider 撤回时能定位同一审批 */
+    workerReqId?: string;
     /** 若为 false 则仅等待决议由外部工具自行执行（默认 true：网关自身在 approve 后落盘文件） */
     applyFileChangeOnApprove?: boolean;
     /** S3：provider 原始请求 ID / 选项，供原生审批卡展示与回传 */
     providerReqId?: string | null;
     providerOptions?: Array<{ kind: string; label: string; optionId: string }>;
+    /** M1 S7：MCP 服务/工具来源 */
+    mcpServer?: string | null;
+    mcpTool?: string | null;
   }): Promise<{ decision: ApprovalDecision; workerReqId: string; diffText: string | null }> {
-    const workerReqId = `apv-${crypto.randomUUID()}`;
+    const workerReqId = params.workerReqId ?? `apv-${crypto.randomUUID()}`;
     const policy =
       this.sessionPolicies.get(params.sessionId) ??
       ({ permissionMode: 'approval', ruleMatchKeys: new Set<string>() } as SessionPermissionPolicy);
@@ -162,6 +170,8 @@ export class ApprovalGate {
       matchKey: operation.matchKey,
       providerReqId: params.providerReqId ?? null,
       options: params.providerOptions,
+      mcpServer: params.mcpServer ?? null,
+      mcpTool: params.mcpTool ?? null,
     });
 
     if (!sent) {
@@ -201,6 +211,15 @@ export class ApprovalGate {
     if (!entry) return false;
     this.pending.delete(workerReqId);
     entry.resolve(decision);
+    return true;
+  }
+
+  /** M1 S6：provider 撤回工具调用时以 abort 解除挂起，防止旧审批继续消费 */
+  public withdraw(workerReqId: string): boolean {
+    const entry = this.pending.get(workerReqId);
+    if (!entry) return false;
+    this.pending.delete(workerReqId);
+    entry.resolve('abort');
     return true;
   }
 

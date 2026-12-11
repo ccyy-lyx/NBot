@@ -18,6 +18,7 @@ import {
   type AuthorizedProjectCreateReq,
   type AvatarColor,
   type BareModelOption,
+  type BotAvatarId,
   type BotDto,
   type ChatImageAttachment,
   type ChatMessageDto,
@@ -44,6 +45,12 @@ import {
   type WsMemoryExtractedPayload,
 } from '@nbot/shared';
 import { AddWorkspaceDialog } from './components/AddWorkspaceDialog';
+import type { WsConnectionState } from './lib/wsClient';
+import {
+  clearLastCodeSession,
+  readLastCodeSession,
+  writeLastCodeSession,
+} from './lib/lastCodeSession';
 import type { CodeAgentSettingsParams } from './components/AgentModelControl';
 import { AppShell } from './components/AppShell';
 import { ArchivedConversationsSheet } from './components/ArchivedConversationsSheet';
@@ -91,6 +98,7 @@ interface StreamSlot {
   text: string;
   botName?: string;
   botColor?: AvatarColor;
+  botAvatarId?: BotAvatarId;
 }
 
 function makeRetryMsgId(): string {
@@ -133,7 +141,14 @@ function conversationIdFromPath(path: string): string | null {
 }
 
 export function AppContent({ initialPath }: AppRouterProps) {
-  const { user, api, subscribeWs } = useAuth();
+  const {
+    user,
+    api,
+    subscribeWs,
+    subscribeWsState,
+    setWsSyncing,
+    wsConnectionState,
+  } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [pathname, setPathname] = useState<string>(
     () => initialPath ?? window.location.pathname
@@ -233,6 +248,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeRuntimeEventsBySession, setCodeRuntimeEventsBySession] = useState<
     Record<string, CodeStreamEventDto[]>
   >({});
+  const codeRuntimeEventsRef = useRef(codeRuntimeEventsBySession);
+  codeRuntimeEventsRef.current = codeRuntimeEventsBySession;
   /** M9 S6：按工作区隔离的「总是允许」规则（全部未撤销规则） */
   const [codeRules, setCodeRules] = useState<CodePermissionRuleDto[]>([]);
   const [codeWorkflowSkills, setCodeWorkflowSkills] = useState<
@@ -1108,6 +1125,26 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [activeCodeSessionId, api, codeSessions]
   );
 
+  /** O9：工作流三模式 / 联网三态；保存后下一条消息生效，失败原样抛出由菜单提示 */
+  const handleUpdateCodeSessionModes = useCallback(
+    async (patch: {
+      workflowMode?: import('@nbot/shared').CodeWorkflowMode;
+      webSearchMode?: import('@nbot/shared').CodeWebSearchMode;
+    }) => {
+      if (!activeCodeSessionId) {
+        throw new Error('尚未选择 Code 会话');
+      }
+      const updated = await api.updateCodeSessionSettings(
+        activeCodeSessionId,
+        patch
+      );
+      setCodeSessions((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+    },
+    [activeCodeSessionId, api]
+  );
+
   /** 选择器内收藏/隐藏：复用账号级模型偏好接口与 revision 乐观锁 */
   const handleSaveCodeModelPreferences = useCallback(
     async (
@@ -1151,6 +1188,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
       res: Awaited<ReturnType<NBotApiClient['sendCodeMessage']>>,
       skill: WorkflowSkillId
     ) => {
+      // 旧服务端/异常响应可能缺少 message；不要往消息流塞 undefined 污染渲染。
+      if (!res?.message?.id) return;
       setCodeMessagesBySession((prev) => {
         const list = prev[targetSid] ?? [];
         if (list.some((m) => m.id === res.message.id)) return prev;
@@ -1191,8 +1230,35 @@ export function AppContent({ initialPath }: AppRouterProps) {
     onError: handleQueueSendError,
   });
   // 事件订阅只依赖稳定的 flush 函数与队列快照，避免每次渲染重连 WS
-  const { flush: flushQueuedCodeSend, bySession: codeQueueBySession } =
-    codeSendQueue;
+  const {
+    flush: flushQueuedCodeSend,
+    bySession: codeQueueBySession,
+    hydrate: hydrateQueuedCodeSend,
+  } = codeSendQueue;
+
+  // O10：切换会话时从 Hub 恢复该会话的持久队列；失败不影响本地使用。
+  useEffect(() => {
+    if (activeCodeSessionId) {
+      void hydrateQueuedCodeSend(activeCodeSessionId);
+    }
+  }, [activeCodeSessionId, hydrateQueuedCodeSend]);
+
+  // O10：恢复后若会话已空闲，自动排空队首；运行中仍等待 done/error 再发。
+  useEffect(() => {
+    if (!activeCodeSessionId) return;
+    const session = codeSessions.find(
+      (item) => item.id === activeCodeSessionId
+    );
+    const queued = codeQueueBySession[activeCodeSessionId] ?? [];
+    if (session?.status === 'idle' && queued.length > 0) {
+      void flushQueuedCodeSend(activeCodeSessionId);
+    }
+  }, [
+    activeCodeSessionId,
+    codeSessions,
+    codeQueueBySession,
+    flushQueuedCodeSend,
+  ]);
 
   /** S3：提交原生结构化提问答复；成功后从待决列表移除并保留已回答状态 */
   const handleAnswerCodeQuestion = useCallback(
@@ -1350,6 +1416,54 @@ export function AppContent({ initialPath }: AppRouterProps) {
     });
   }, [userId, isOwnerRole, navigate, refreshCodeWorkspace]);
 
+  // M1 S26：按设备 + 工作区记住最近 Code 会话；显式通知/链接优先，不覆盖。
+  useEffect(() => {
+    if (!isOwnerRole || !activeCodeSessionId) return;
+    const session = codeSessions.find(
+      (item) => item.id === activeCodeSessionId
+    );
+    if (!session || session.archivedAt) return;
+    writeLastCodeSession(window.localStorage, {
+      sessionId: session.id,
+      projectId: session.projectId,
+      workerNodeId: codeStatus?.nodeId ?? null,
+    });
+  }, [isOwnerRole, activeCodeSessionId, codeSessions, codeStatus?.nodeId]);
+
+  const lastCodeSessionRestoreRef = useRef(false);
+  useEffect(() => {
+    if (!userId || !isOwnerRole) return;
+    if (activeCodeSessionId || codeDraftOpen) return;
+    if (!pathname.startsWith('/code')) return;
+    if (!codeStatus || codeSessions.length === 0) return;
+    if (lastCodeSessionRestoreRef.current) return;
+    lastCodeSessionRestoreRef.current = true;
+    const record = readLastCodeSession(
+      window.localStorage,
+      codeStatus.nodeId
+    );
+    if (!record) return;
+    const session = codeSessions.find(
+      (item) => item.id === record.sessionId && !item.archivedAt
+    );
+    if (session) {
+      setCodeDraftOpen(false);
+      setActiveCodeSessionId(session.id);
+    } else {
+      clearLastCodeSession(window.localStorage);
+      showToast('上次 Code 会话不可用', '可能已归档或删除，已回到工作区');
+    }
+  }, [
+    userId,
+    isOwnerRole,
+    activeCodeSessionId,
+    codeDraftOpen,
+    pathname,
+    codeStatus,
+    codeSessions,
+    showToast,
+  ]);
+
   // 主人切换 Code 会话时加载历史消息、持久事件与未决提问（离线同样可读）
   useEffect(() => {
     if (!userId || !isOwnerRole || !activeCodeSessionId) return;
@@ -1441,6 +1555,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
           typeof p.botColor === 'string'
             ? (p.botColor as AvatarColor)
             : undefined;
+        const botAvatarId =
+          typeof p.botAvatarId === 'string'
+            ? (p.botAvatarId as BotAvatarId)
+            : undefined;
         if (evStreamId !== undefined) {
           latestStreamIdRef.current[convId] = Math.max(
             latestStreamIdRef.current[convId] ?? 0,
@@ -1468,6 +1586,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               text: (resetText ? '' : cur?.text ?? '') + delta,
               botName: botName ?? cur?.botName,
               botColor: botColor ?? cur?.botColor,
+              botAvatarId: botAvatarId ?? cur?.botAvatarId,
             },
           };
         });
@@ -1771,7 +1890,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
               };
             });
           }
-          if (kind === 'text') {
+          if (kind === 'capability_update') {
+            const snapshot =
+              typeof p.payload === 'object' && p.payload
+                ? (p.payload as CodeSessionDto['capabilitySnapshot'])
+                : null;
+            if (snapshot) {
+              setCodeSessions((prev) =>
+                prev.map((session) =>
+                  session.id === sid
+                    ? { ...session, capabilitySnapshot: snapshot }
+                    : session
+                )
+              );
+            }
+          } else if (kind === 'text') {
             const state = codeStreamPartsRef.current[sid] ?? createStreamTextState();
             const next = applyStreamTextPart(state, {
               content,
@@ -1922,6 +2055,31 @@ export function AppContent({ initialPath }: AppRouterProps) {
             body: `${approval.projectName ?? '本地项目'} 请求 ${approval.targetPath || approval.commandText || '敏感改动'}，点击查看 Diff`,
           });
         }
+      } else if (isOwnerRole && event.type === 'code.approval.delivery') {
+        const approvalId =
+          typeof p.approvalId === 'string' ? p.approvalId : '';
+        const deliveryStatus =
+          p.deliveryStatus === 'received' ||
+          p.deliveryStatus === 'submitted' ||
+          p.deliveryStatus === 'stale'
+            ? p.deliveryStatus
+            : null;
+        if (approvalId && deliveryStatus) {
+          setCodeApprovals((prev) =>
+            prev.map((a) =>
+              a.id === approvalId
+                ? {
+                    ...a,
+                    deliveryStatus,
+                    receivedAt:
+                      typeof p.receivedAt === 'string'
+                        ? p.receivedAt
+                        : a.receivedAt,
+                  }
+                : a
+            )
+          );
+        }
       } else if (isOwnerRole && event.type === 'code.approval.resolved') {
         const approvalId =
           typeof p.approvalId === 'string' ? p.approvalId : '';
@@ -1935,7 +2093,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
         if (approvalId && nextStatus) {
           setCodeApprovals((prev) =>
             prev.map((a) =>
-              a.id === approvalId ? { ...a, status: nextStatus } : a
+              a.id === approvalId
+                ? {
+                    ...a,
+                    status: nextStatus,
+                    closedReason:
+                      typeof p.reason === 'string' ? p.reason : a.closedReason,
+                  }
+                : a
             )
           );
           if (resolvedSid) {
@@ -1990,6 +2155,96 @@ export function AppContent({ initialPath }: AppRouterProps) {
     flushQueuedCodeSend,
   ]);
 
+  // M1 S4：重连/回前台后先拉状态快照，再按 seq 补事件与待决卡；对账期间置 syncing 暂停发送
+  const reconcileCodeSession = useCallback(
+    async (sessionId: string) => {
+      setWsSyncing(true);
+      try {
+        const state = await api.getCodeSessionState(sessionId);
+        setCodeSessions((prev) =>
+          prev.map((session) =>
+            session.id === sessionId
+              ? {
+                  ...session,
+                  status: state.session.status,
+                  ...(state.session.archivedAt
+                    ? { archivedAt: state.session.archivedAt }
+                    : {}),
+                }
+              : session
+          )
+        );
+        const cached = codeRuntimeEventsRef.current[sessionId] ?? [];
+        const lastSeq = cached.reduce(
+          (max, item) => Math.max(max, item.seq ?? 0),
+          0
+        );
+        const [replay, messages, approvals, questions] = await Promise.all([
+          api.listCodeSessionEvents(sessionId, lastSeq, 500),
+          api.listCodeMessages(sessionId),
+          api.listCodeApprovals({ sessionId }),
+          api.listCodeQuestions(sessionId, 'pending'),
+        ]);
+        if (replay.items.length > 0) {
+          setCodeRuntimeEventsBySession((prev) => {
+            const list = prev[sessionId] ?? [];
+            const seen = new Set(list.map((item) => item.eventId));
+            const merged = [...list];
+            for (const item of replay.items) {
+              if (!seen.has(item.eventId)) {
+                seen.add(item.eventId);
+                merged.push(item);
+              }
+            }
+            merged.sort((a, b) => a.seq - b.seq);
+            return { ...prev, [sessionId]: merged };
+          });
+        }
+        setCodeMessagesBySession((prev) => ({
+          ...prev,
+          [sessionId]: Array.isArray(messages.items) ? messages.items : [],
+        }));
+        const pendingApprovals = approvals.items.filter(
+          (item) => item.status === 'pending'
+        );
+        setCodeApprovals((prev) => [
+          ...pendingApprovals,
+          ...prev.filter((item) => item.codeSessionId !== sessionId),
+        ]);
+        setCodeQuestionsBySession((prev) => ({
+          ...prev,
+          [sessionId]: Array.isArray(questions.items) ? questions.items : [],
+        }));
+      } catch {
+        // 对账失败不阻塞浏览；下一次 online/回前台会重试
+      } finally {
+        setWsSyncing(false);
+      }
+    },
+    [api, setWsSyncing]
+  );
+
+  useEffect(() => {
+    if (!isOwnerRole) return;
+    let previous: WsConnectionState = 'offline';
+    return subscribeWsState((state) => {
+      const before = previous;
+      previous = state;
+      if (
+        state === 'online' &&
+        (before === 'offline' || before === 'connecting') &&
+        activeCodeSessionId
+      ) {
+        void reconcileCodeSession(activeCodeSessionId);
+      }
+    });
+  }, [
+    isOwnerRole,
+    subscribeWsState,
+    activeCodeSessionId,
+    reconcileCodeSession,
+  ]);
+
   useEffect(() => {
     if (!userId || !isOwnerRole) return;
     void refreshGlobalCodeQuestions().catch(() => undefined);
@@ -2040,6 +2295,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 id: m.id,
                 name: m.name,
                 avatarColor: m.avatarColor,
+                avatarId: m.avatarId,
               }))
           : undefined;
       items.push({
@@ -2241,6 +2497,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           text: '',
           botName: primaryBot?.name,
           botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
+          botAvatarId: primaryBot?.avatarId ?? undefined,
         },
       }));
     }
@@ -2298,6 +2555,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               text: cur.streamId === ackStreamId ? cur.text : '',
               botName: primaryBot?.name,
               botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
+              botAvatarId: primaryBot?.avatarId ?? undefined,
             },
           };
         });
@@ -2379,8 +2637,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 if (target) handleRequestDeleteCodeSession(target);
               }}
               onCopySessionId={handleCopyCodeSessionId}
-              archivedCount={archivedCodeSessions.length}
-              onOpenArchived={handleOpenArchivedCode}
               workerOnline={Boolean(codeStatus?.online)}
             />
           ) : undefined
@@ -2422,6 +2678,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         onRequestRename={handleRequestRename}
         onPinConversation={handlePinConversation}
         archivedCount={archivedConversations.length}
+        codeArchivedCount={archivedCodeSessions.length}
+        onOpenCodeArchived={handleOpenArchivedCode}
         onArchiveConversation={(id) => {
           // 侧栏没有本地错误条，失败提示已由 toast 兜底；这里接住 rejection 防止控制台噪音
           void handleArchiveConversation(id).catch(() => undefined);
@@ -2541,6 +2799,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               draft={sid ? codeDraftBySession[sid] ?? '' : ''}
               codeError={sid ? codeErrorBySession[sid] : null}
               concurrentCount={sameProjectActive}
+              connectionState={wsConnectionState}
               onSelectSession={handleSelectCodeSession}
               onCreateSession={async (params) => {
                 // S5：快捷入口也统一进入草稿页，首条消息才真正创建会话
@@ -2556,6 +2815,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onSend={async (content, clientMsgId, attachments) => {
                 if (!sid) return;
+                if (wsConnectionState !== 'online') {
+                  showToast(
+                    '连接正在恢复',
+                    '正在与主力电脑同步，请稍候再发送；已输入内容不会丢失'
+                  );
+                  throw new Error('WS_NOT_ONLINE');
+                }
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
                 try {
                   const res = await api.sendCodeMessage(sid, {
@@ -2573,11 +2839,22 @@ export function AppContent({ initialPath }: AppRouterProps) {
                         ? err.userMessage
                         : '发送 Code 任务失败，请稍后重试',
                   }));
+                  if (
+                    err instanceof ApiClientError &&
+                    err.code === 'PENDING_QUESTION'
+                  ) {
+                    void refreshGlobalCodeQuestions().catch(() => undefined);
+                    showToast('请先回答助手提问', err.userMessage);
+                  }
                   throw err;
                 }
               }}
               onRetryLast={async () => {
                 if (!sid) return;
+                if (wsConnectionState !== 'online') {
+                  showToast('连接正在恢复', '请稍候再重试；已执行的操作不会自动撤销');
+                  return;
+                }
                 const lastUserMessage = [
                   ...(codeMessagesBySession[sid] ?? []),
                 ]
@@ -2640,6 +2917,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onUpdateSettings={handleApplyCodeSettings}
               onUpdateModelSettings={handleApplyCodeModelSettings}
+              onUpdateSessionModes={handleUpdateCodeSessionModes}
               onSaveModelPreferences={handleSaveCodeModelPreferences}
               onLoadModelPreferences={handleLoadCodeModelPreferences}
               onLoadCapabilities={handleLoadCodeCapabilities}
@@ -2661,12 +2939,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onFallbackCursorAgent={handleFallbackToCursorAgent}
               onAbort={async () => {
                 if (!sid) return;
-                await api.abortCodeSession(sid);
+                const result = await api.abortCodeSession(sid);
                 setCodeSessions((prev) =>
                   prev.map((s) =>
-                    s.id === sid ? { ...s, status: 'aborted' } : s
+                    s.id === sid
+                      ? {
+                          ...s,
+                          status: 'aborted',
+                          stopRequestedAt: result.stopRequestedAt ?? null,
+                        }
+                      : s
                   )
                 );
+                if (result.stopping) {
+                  showToast('正在停止当前任务', '15 秒内请勿重复发送');
+                }
                 setCodeApprovals((prev) =>
                   prev.map((a) =>
                     a.codeSessionId === sid && a.status === 'pending'
@@ -2817,6 +3104,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               streamingText={slot?.text ?? ''}
               streamingBotName={slot?.botName}
               streamingBotColor={slot?.botColor}
+              streamingBotAvatarId={slot?.botAvatarId}
               draft={draft}
               onDraftChange={(next) =>
                 setDraftByConv((prev) => ({ ...prev, [cid]: next }))

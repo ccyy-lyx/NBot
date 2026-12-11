@@ -180,6 +180,7 @@ export function NewConversationModal({
                     style={{ backgroundColor: 'var(--subtle-bg)' }}
                   >
                     <BotAvatar
+                      avatarId={bot.avatarId}
                       color={bot.avatarColor}
                       size={30}
                       label={bot.name}

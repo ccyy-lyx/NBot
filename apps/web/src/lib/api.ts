@@ -19,19 +19,27 @@ import {
   type ChatMessageDto,
   type CodeApprovalDecision,
   type CodeApprovalDto,
+  type ChatUsageListDto,
+  type ChatUsageStatsDto,
   type CodeAgentCapabilitiesDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
+  type CodeMcpAuditDto,
+  type CodeMcpPolicyDto,
+  type CodeMcpPolicyUpdateReq,
+  type CodeMcpServerDto,
   type CodeModelPreferencesDto,
   type CodeModelPreferencesListDto,
   type CodeModelPreferencesUpdateReq,
   type CodePermissionRuleDto,
   type CodeQuestionAnswerReq,
   type CodeQuestionDto,
+  type CodeQueuedSendDto,
   type CodeSendMessageReq,
   type CodeSessionCreateReq,
   type CodeSessionDto,
   type CodeSessionSettingsReq,
+  type CodeSessionStateDto,
   type CodeSessionSwitchAgentReq,
   type CodeStreamReplayDto,
   type CodeWorkspaceStatusDto,
@@ -60,7 +68,6 @@ import {
   type ModelRouteUpsertReq,
   type NotifyChannelDto,
   type NotifyChannelUpsertReq,
-  type ModelCapability,
   type BotScheduleDto,
   type BotScheduleUpsert,
   type ScheduleTargetDto,
@@ -72,6 +79,9 @@ import {
   type ProviderDiscoverModelsReq,
   type ProviderDiscoverModelsResp,
   type ProviderProbeModelReq,
+  type ProviderProbeModelResp,
+  type ProviderProbeModelsReq,
+  type ProviderProbeModelsResp,
   type ProviderSummary,
   type ProviderUpdateReq,
   type RemoveMemberReq,
@@ -438,13 +448,21 @@ export class NBotApiClient {
     });
   }
 
-  /** 测试某个模型能不能看图。已保存的服务商会把结果记下来。 */
-  public probeProviderModel(body: ProviderProbeModelReq): Promise<{
-    model: string;
-    capability: ModelCapability;
-    persisted: boolean;
-  }> {
+  /** 测试某个模型能不能看图或调用工具。已保存的服务商会把结果记下来。 */
+  public probeProviderModel(
+    body: ProviderProbeModelReq
+  ): Promise<ProviderProbeModelResp> {
     return this.request('/api/v1/settings/providers/probe-model', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** 批量测试（串行）：一次最多 20 个模型 */
+  public probeProviderModels(
+    body: ProviderProbeModelsReq
+  ): Promise<ProviderProbeModelsResp> {
+    return this.request('/api/v1/settings/providers/probe-models', {
       method: 'POST',
       body: JSON.stringify(body),
     });
@@ -819,6 +837,46 @@ export class NBotApiClient {
     return this.request(`/api/v1/code/sessions/${sessionId}/messages`);
   }
 
+  /** M1 S18/S19：Chat Token 用量 */
+  public getChatUsage(params?: {
+    from?: string;
+    to?: string;
+    model?: string;
+    purpose?: string;
+    before?: string;
+    limit?: number;
+  }): Promise<ChatUsageListDto> {
+    const sp = new URLSearchParams();
+    if (params?.from) sp.set('from', params.from);
+    if (params?.to) sp.set('to', params.to);
+    if (params?.model) sp.set('model', params.model);
+    if (params?.purpose) sp.set('purpose', params.purpose);
+    if (params?.before) sp.set('before', params.before);
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    return this.request(`/api/v1/usage/chat${qs ? `?${qs}` : ''}`);
+  }
+
+  public getChatUsageSummary(params?: {
+    from?: string;
+    to?: string;
+  }): Promise<ChatUsageStatsDto> {
+    const sp = new URLSearchParams();
+    if (params?.from) sp.set('from', params.from);
+    if (params?.to) sp.set('to', params.to);
+    const qs = sp.toString();
+    return this.request(
+      `/api/v1/usage/chat/summary${qs ? `?${qs}` : ''}`
+    );
+  }
+
+  /** M1 S2/S4：会话状态快照，重连/回前台对账第一跳 */
+  public getCodeSessionState(
+    sessionId: string
+  ): Promise<CodeSessionStateDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/state`);
+  }
+
   public sendCodeMessage(
     sessionId: string,
     body: CodeSendMessageReq
@@ -835,10 +893,17 @@ export class NBotApiClient {
   }
 
   public abortCodeSession(
-    sessionId: string
-  ): Promise<{ aborted: boolean; sessionId: string }> {
+    sessionId: string,
+    options?: { force?: boolean }
+  ): Promise<{
+    aborted: boolean;
+    stopping?: boolean;
+    stopRequestedAt?: string | null;
+    sessionId: string;
+  }> {
     return this.request(`/api/v1/code/sessions/${sessionId}/abort`, {
       method: 'POST',
+      body: JSON.stringify({ force: options?.force === true }),
     });
   }
 
@@ -909,6 +974,76 @@ export class NBotApiClient {
     return this.request('/api/v1/code/agents/claude/manifest/refresh', {
       method: 'POST',
     });
+  }
+
+  /** O9：读取当前在线 Worker 探测到的 MCP 服务清单 */
+  public listCodeMcpServers(): Promise<{ items: CodeMcpServerDto[] }> {
+    return this.request('/api/v1/code/mcp/servers');
+  }
+
+  /** O9：读取工作区 MCP 策略 */
+  public getCodeMcpPolicy(projectId: string): Promise<CodeMcpPolicyDto> {
+    return this.request(
+      `/api/v1/code/projects/${encodeURIComponent(projectId)}/mcp-policy`
+    );
+  }
+
+  /** O9：保存工作区 MCP 策略；保存后对新会话生效 */
+  public updateCodeMcpPolicy(
+    projectId: string,
+    body: CodeMcpPolicyUpdateReq
+  ): Promise<CodeMcpPolicyDto> {
+    return this.request(
+      `/api/v1/code/projects/${encodeURIComponent(projectId)}/mcp-policy`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    );
+  }
+
+  /** O9：按条件读取 MCP 审计（脱敏预览） */
+  public listCodeMcpAudit(params?: {
+    sessionId?: string;
+    server?: string;
+    status?: string;
+    limit?: number;
+    cursor?: string | null;
+  }): Promise<{ items: CodeMcpAuditDto[]; nextCursor: string | null }> {
+    const query = new URLSearchParams();
+    if (params?.sessionId) query.set('sessionId', params.sessionId);
+    if (params?.server) query.set('server', params.server);
+    if (params?.status) query.set('status', params.status);
+    if (params?.limit) query.set('limit', String(params.limit));
+    if (params?.cursor) query.set('cursor', params.cursor);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return this.request(`/api/v1/code/mcp/audit${suffix}`);
+  }
+
+  /** O10：持久队列（刷新/换端不丢） */
+  public listCodeSendQueue(
+    sessionId: string
+  ): Promise<{ items: CodeQueuedSendDto[] }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue`
+    );
+  }
+
+  public enqueueCodeSendQueue(
+    sessionId: string,
+    body: CodeSendMessageReq
+  ): Promise<CodeQueuedSendDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue`,
+      { method: 'POST', body: JSON.stringify(body) }
+    );
+  }
+
+  public deleteCodeSendQueueItem(
+    sessionId: string,
+    itemId: string
+  ): Promise<{ deletedId: string }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' }
+    );
   }
 
   /** S1：按持久游标补拉会话事件（断线/刷新后不丢历史） */

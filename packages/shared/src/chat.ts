@@ -3,10 +3,15 @@
  * 职责：统一前后端的模型源脱敏结构、助手可见性、单聊/群聊消息与流式事件协议。
  */
 import { z } from 'zod';
-import { AvatarColorSchema, UuidSchema } from './common.js';
+import {
+  AvatarColorSchema,
+  BotAvatarIdSchema,
+  UuidSchema,
+} from './common.js';
 import {
   ChatImageAttachmentSchema,
   ModelCapsSchema,
+  type ModelCapability,
   type ModelCaps,
 } from './modelCapability.js';
 
@@ -104,19 +109,86 @@ export type ProviderDiscoverModelsReq = z.infer<
   typeof ProviderDiscoverModelsReqSchema
 >;
 
+/** 上游 /v1/models 附带的模型元数据；读不到就留空，不按模型名猜 */
+export interface ProviderModelMetadata {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  inputModalities?: string[];
+  supportedParameters?: string[];
+  metadataSource: 'upstream' | 'unknown';
+}
+
 /** 上游模型名拉取结果（尚未写入服务商配置） */
 export interface ProviderDiscoverModelsResp {
   models: string[];
   truncated: boolean;
+  metadata?: Record<string, ProviderModelMetadata>;
+  /** 编辑已保存服务商时，本次同步合并后的能力表 */
+  modelCaps?: ModelCaps;
+  persisted?: boolean;
 }
+
+export const ModelProbeKindSchema = z.enum([
+  'vision',
+  'multimodal',
+  'tool',
+  'all',
+]);
+export type ModelProbeKind = z.infer<typeof ModelProbeKindSchema>;
 
 /** 点某个模型名，测试它能不能看图。gpt-image 不会真的发测试图，只标成生图模型。 */
 export const ProviderProbeModelReqSchema = ProviderDiscoverModelsReqSchema.and(
   z.object({
     model: z.string().trim().min(1, '请填写模型名').max(128),
+    /** M1 B3：默认识图；tool/all 用于工具调用测试 */
+    probe: ModelProbeKindSchema.optional(),
   })
 );
 export type ProviderProbeModelReq = z.infer<typeof ProviderProbeModelReqSchema>;
+
+/** 单项能力测试结果（供设置页展示耗时、证据与失败原因） */
+export interface ModelProbeResultDto {
+  probe: 'vision' | 'tool';
+  status: 'yes' | 'no' | 'error';
+  latencyMs: number;
+  evidence?: string;
+  errorCode?: string;
+  userMessage?: string;
+}
+
+export interface ProviderProbeModelResp {
+  model: string;
+  capability: ModelCapability;
+  persisted: boolean;
+  results: ModelProbeResultDto[];
+}
+
+/** 批量测试：按 modelIds 顺序串行，单次最多 20 个模型 */
+export const ProviderProbeModelsReqSchema = z.object({
+  providerId: UuidSchema,
+  modelIds: z
+    .array(z.string().trim().min(1, '模型名不能为空').max(128))
+    .min(1, '至少选择一个模型')
+    .max(20, '一次最多测试 20 个模型'),
+  probe: ModelProbeKindSchema.optional(),
+});
+export type ProviderProbeModelsReq = z.infer<typeof ProviderProbeModelsReqSchema>;
+
+export interface ProviderProbeModelsResp {
+  items: ProviderProbeModelResp[];
+  total: number;
+  failed: number;
+}
+
+/** 手动填写上下文/最大输出（M1 B2）；留空按未知处理 */
+export const ProviderModelCapNoteReqSchema = z.object({
+  model: z.string().trim().min(1).max(128),
+  contextWindow: z.number().int().min(1).max(100_000_000).optional(),
+  maxOutputTokens: z.number().int().min(1).max(100_000_000).optional(),
+});
+export type ProviderModelCapNoteReq = z.infer<
+  typeof ProviderModelCapNoteReqSchema
+>;
 
 /** 分层模型路由保存入参 */
 export const ModelRouteUpsertReqSchema = z.object({
@@ -132,6 +204,8 @@ export const BotUpsertReqSchema = z.object({
   name: z.string().trim().min(1, '请填写助手名称').max(64, '助手名称最多 64 字'),
   roleDesc: z.string().trim().max(160).default(''),
   avatarColor: AvatarColorSchema.default('teal'),
+  /** 内置机器人头像编号；不传或 null 时前端按助手名稳定挑选一款 */
+  avatarId: BotAvatarIdSchema.nullable().optional(),
   systemPrompt: z.string().trim().min(1, '请填写助手人设指令').max(8000),
   visibility: BotVisibilitySchema,
   providerId: UuidSchema.nullable().optional(),
@@ -274,6 +348,8 @@ export interface BotDto {
   name: string;
   roleDesc: string;
   avatarColor: z.infer<typeof AvatarColorSchema>;
+  /** 内置机器人头像编号；历史助手可能为空 */
+  avatarId?: z.infer<typeof BotAvatarIdSchema> | null;
   systemPrompt: string;
   visibility: BotVisibility;
   providerId: string | null;
@@ -289,6 +365,8 @@ export interface ConversationMemberSummary {
   id: string;
   name: string;
   avatarColor: string;
+  /** 助手内置头像编号；用户成员为空 */
+  avatarId?: z.infer<typeof BotAvatarIdSchema> | null;
   role?: 'owner' | 'family';
   visibility?: BotVisibility;
 }

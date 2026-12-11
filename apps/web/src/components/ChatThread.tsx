@@ -15,6 +15,7 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type {
   AvatarColor,
+  BotAvatarId,
   ChatImageAttachment,
   ChatMessageDto,
   ConversationDto,
@@ -47,6 +48,7 @@ export interface ChatThreadProps {
   streamingText?: string;
   streamingBotName?: string;
   streamingBotColor?: AvatarColor;
+  streamingBotAvatarId?: BotAvatarId | null;
   draft: string;
   onDraftChange: (next: string) => void;
   onSend: (
@@ -84,6 +86,8 @@ function MessageImages({ meta }: { meta: ChatMessageDto['meta'] }) {
           key={`${img.mime}-${index}`}
           alt="聊天图片"
           src={`data:${img.mime};base64,${img.dataBase64}`}
+          loading="lazy"
+          decoding="async"
           className="max-w-full max-h-64 rounded-2xl object-contain"
         />
       ))}
@@ -100,6 +104,7 @@ export function ChatThread({
   streamingText = '',
   streamingBotName,
   streamingBotColor = 'teal',
+  streamingBotAvatarId,
   draft,
   onDraftChange,
   onSend,
@@ -235,7 +240,8 @@ export function ChatThread({
   return (
     <div className="flex-1 flex flex-col min-h-0 relative">
       {/* 顶部居中悬浮胶囊。主人点助手名字可配置定时推送；右侧是群协作与会话菜单。 */}
-      <header className="px-4 md:px-12 py-3 flex items-center justify-center gap-2 relative">
+      {/* O1：header 建立独立 stacking context，弹层始终高于下方消息内容 */}
+      <header className="nbot-layer-header px-4 md:px-12 py-3 flex items-center justify-center gap-2">
         {isOwner && groupBots.length > 0 ? (
         <button
           type="button"
@@ -486,8 +492,8 @@ export function ChatThread({
         />
       )}
 
-      {/* 消息滚动流 */}
-      <div className="relative flex-1 min-h-0 flex flex-col">
+      {/* 消息滚动流：O1 固定为最低层，内部代码块/表格不能越过 header 弹层 */}
+      <div className="nbot-layer-content flex-1 min-h-0 flex flex-col">
         <div
           ref={scrollRef}
           onScroll={onScroll}
@@ -496,6 +502,7 @@ export function ChatThread({
         {messages.length === 0 && !streamingText && !isStreaming ? (
           <div className="my-auto text-center flex flex-col items-center gap-2.5 py-8">
             <BotAvatar
+              avatarId={primaryBot?.avatarId}
               color={displayAvatarColor}
               size={46}
               label={conversation.title}
@@ -574,6 +581,7 @@ export function ChatThread({
                       (botMember?.avatarColor as AvatarColor) ??
                       displayAvatarColor
                     }
+                    avatarId={botMember?.avatarId}
                     content={
                       msg.content === IMAGE_ONLY_PLACEHOLDER ? '' : msg.content
                     }
@@ -596,6 +604,7 @@ export function ChatThread({
             avatarColor={
               (streamingBotColor as AvatarColor) || displayAvatarColor
             }
+            avatarId={streamingBotAvatarId ?? primaryBot?.avatarId}
             content={streamingText || '思考中...'}
             streaming
             streamingId={conversation.id}

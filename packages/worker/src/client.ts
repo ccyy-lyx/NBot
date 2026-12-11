@@ -12,8 +12,11 @@ import type {
   ApprovalDecision,
   CodeAgentId,
   CodeAgentStatusDto,
+  CodeMcpPolicyDto,
   CodeModelOptionSelection,
   CodePermissionMode,
+  CodeWebSearchMode,
+  CodeWorkflowMode,
   RuntimeKind,
   WorkflowSkillId,
 } from '@nbot/shared';
@@ -24,6 +27,12 @@ import {
   type SensitiveOpHandler,
 } from './adapters/index.js';
 import { ApprovalGate } from './approvalGate.js';
+import {
+  cleanupEventArtifacts,
+  readEventArtifact,
+  writeEventArtifact,
+} from './eventArtifact.js';
+import { loadOrCreateInstallId } from './installIdentity.js';
 import { PathGuard } from './pathGuard.js';
 import { SessionManager } from './runtime/sessionManager.js';
 import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
@@ -71,6 +80,10 @@ export interface WorkerClientOptions {
   workerToken: string;
   nodeKey: string;
   authorizedDirs: string[];
+  /** M1 S10：安装身份；缺省从 %NBOT_HOME%/install.json 读取或生成 */
+  installId?: string;
+  /** M1 S10：覆盖 NBOT_HOME（测试隔离用） */
+  nbotHome?: string;
   codingFlowSourcePath?: string;
   heartbeatIntervalMs?: number;
   reconnectBaseDelayMs?: number;
@@ -109,6 +122,28 @@ function readModelOptions(
     }
   }
   return result;
+}
+
+/** 从 Hub 消息里读出工作流模式；非法值回退 nbot，保持旧客户端行为 */
+function readWorkflowMode(value: unknown): CodeWorkflowMode {
+  return value === 'native' || value === 'off' ? value : 'nbot';
+}
+
+/** 从 Hub 消息里读出联网三态；非法值回退 inherit */
+function readWebSearchMode(value: unknown): CodeWebSearchMode {
+  return value === 'on' || value === 'off' ? value : 'inherit';
+}
+
+/** 从 Hub 消息里读出 MCP 策略；缺省 all，不静默收紧 */
+function readMcpPolicy(value: unknown): CodeMcpPolicyDto {
+  if (!value || typeof value !== 'object') return { mode: 'all', servers: [] };
+  const record = value as Record<string, unknown>;
+  return {
+    mode: record.mode === 'allowlist' ? 'allowlist' : 'all',
+    servers: Array.isArray(record.servers)
+      ? record.servers.filter((item): item is string => typeof item === 'string')
+      : [],
+  };
 }
 
 interface HubIncomingMessage {
@@ -152,7 +187,13 @@ export class WorkerClient {
   private reconnectAttempt = 0;
   private stopped = false;
   private connected = false;
+  /** M1 S10：本安装持久身份，随 hello 上报给 Hub */
+  private readonly installId: string;
   private readonly activeTurns = new Map<string, AbortController>();
+  /** M1 S3：断线期间暂存持久帧，重连后按原顺序补发；Hub 按 eventId 去重 */
+  private readonly replayBuffer: Array<Record<string, unknown>> = [];
+  private readonly replayKeys = new Set<string>();
+  private static readonly MAX_REPLAY_FRAMES = 2000;
   private lastAgentsStatus: Record<CodeAgentId, CodeAgentStatusDto> | null = null;
   private readonly sessionProjects = new Map<string, string>();
   private readonly sessionPermissionModes = new Map<string, CodePermissionMode>();
@@ -174,6 +215,8 @@ export class WorkerClient {
 
   constructor(options: WorkerClientOptions) {
     this.options = options;
+    this.installId =
+      options.installId?.trim() || loadOrCreateInstallId(options.nbotHome);
     this.pathGuard = new PathGuard(options.authorizedDirs);
     this.approvalGate = new ApprovalGate({
       pathGuard: this.pathGuard,
@@ -377,6 +420,8 @@ export class WorkerClient {
   /** 启动反向长连并在首次连接鉴权成功后 resolve */
   public async start(): Promise<void> {
     this.stopped = false;
+    // M1 S21：尽力清理超过 30 天的本地完整输出 artifact；失败不影响启动。
+    cleanupEventArtifacts();
     this.lastAgentsStatus = await this.detectAgentStatuses();
     await this.connectOnce(true);
   }
@@ -460,12 +505,65 @@ export class WorkerClient {
       socket.terminate();
     }
   }
-  public sendRaw(msg: Record<string, unknown>): boolean {
+  public getInstallId(): string {
+    return this.installId;
+  }
+
+  public sendRaw(msg: Record<string, unknown>, allowBuffer = true): boolean {
+    const key = allowBuffer ? this.persistentKey(msg) : null;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (key) this.bufferPersistent(msg, key);
       return false;
     }
     this.ws.send(JSON.stringify(msg));
     return true;
+  }
+
+  /** 只有会改变会话事实的帧才需要断线补发；心跳/RPC 不缓存 */
+  private persistentKey(msg: Record<string, unknown>): string | null {
+    const type = typeof msg.type === 'string' ? msg.type : '';
+    const payload =
+      msg.payload && typeof msg.payload === 'object'
+        ? (msg.payload as Record<string, unknown>)
+        : {};
+    if (type === 'code.stream') {
+      return `${type}:${String(payload.sessionId ?? '')}:${String(payload.eventId ?? '')}`;
+    }
+    if (type === 'code.approval.requested') {
+      return `${type}:${String(payload.workerReqId ?? '')}`;
+    }
+    if (type === 'code.question.requested') {
+      return `${type}:${String(payload.sessionId ?? '')}:${String(payload.reqId ?? '')}`;
+    }
+    if (type === 'code.session_ref') {
+      return `${type}:${String(payload.sessionId ?? '')}`;
+    }
+    return null;
+  }
+
+  private bufferPersistent(msg: Record<string, unknown>, key: string): void {
+    if (this.replayKeys.has(key)) return;
+    this.replayBuffer.push(msg);
+    this.replayKeys.add(key);
+    while (this.replayBuffer.length > WorkerClient.MAX_REPLAY_FRAMES) {
+      const dropped = this.replayBuffer.shift();
+      const droppedKey = dropped ? this.persistentKey(dropped) : null;
+      if (droppedKey) this.replayKeys.delete(droppedKey);
+    }
+  }
+
+  private flushReplayBuffer(): void {
+    const frames = this.replayBuffer.splice(0);
+    this.replayKeys.clear();
+    for (let i = 0; i < frames.length; i += 1) {
+      if (!this.sendRaw(frames[i], false)) {
+        for (let j = i; j < frames.length; j += 1) {
+          const key = this.persistentKey(frames[j]);
+          if (key) this.bufferPersistent(frames[j], key);
+        }
+        break;
+      }
+    }
   }
 
   private abortAllActiveTurns(): void {
@@ -504,6 +602,7 @@ export class WorkerClient {
           payload: {
             token: this.options.workerToken,
             nodeKey: this.options.nodeKey,
+            installId: this.installId,
             hostname: os.hostname(),
             platform: process.platform,
             agents: this.lastAgentsStatus ?? {},
@@ -512,6 +611,7 @@ export class WorkerClient {
         });
 
         this.startHeartbeat();
+        this.flushReplayBuffer();
         if (awaitFirstOpen && !settled) {
           settled = true;
           resolve();
@@ -540,13 +640,16 @@ export class WorkerClient {
           clearInterval(this.heartbeatTimer);
           this.heartbeatTimer = null;
         }
-        // 断线兜底红线：立即中止所有在途助手子进程并拒绝全部未放行本地审批 Promise
-        this.abortAllActiveTurns();
-        this.approvalGate.rejectAllOnDisconnect();
-        this.rejectPendingQuestions();
-        void this.sessionManager.closeAll('worker disconnected');
-        this.options.onDisconnectCleanup?.();
-
+        if (this.stopped) {
+          // 优雅停机：立即中止全部在途任务、拒绝挂起审批并关闭会话。
+          this.abortAllActiveTurns();
+          this.approvalGate.rejectAllOnDisconnect();
+          this.rejectPendingQuestions();
+          void this.sessionManager.closeAll('worker stopped');
+          this.options.onDisconnectCleanup?.();
+        }
+        // 非停机断线：保留在途任务与挂起审批，持久帧进入 replay 缓冲，
+        // 等 Hub 宽限期内重连后补发；超过宽限由 Hub 下发 code.abort_session。
         if (!this.stopped) {
           this.scheduleReconnect();
         }
@@ -641,6 +744,14 @@ export class WorkerClient {
       const workerReqId = String(msg.payload.workerReqId ?? '');
       const decision = msg.payload.decision as ApprovalDecision;
       this.approvalGate.resolveDecision(workerReqId, decision);
+      this.sendRaw({
+        type: 'code.approval_ack',
+        payload: {
+          sessionId,
+          workerReqId,
+          receivedAt: new Date().toISOString(),
+        },
+      });
       this.options.onApprovalDecision?.({ sessionId, workerReqId, decision });
       if (decision === 'abort') {
         this.approvalGate.rejectBySession(sessionId);
@@ -668,6 +779,9 @@ export class WorkerClient {
     const cwd = String(payload.cwd ?? '');
     const userPrompt = String(payload.prompt ?? '');
     const workflowSkill = (payload.workflowSkill as WorkflowSkillId) ?? 'auto';
+    const workflowMode = readWorkflowMode(payload.workflowMode);
+    const webSearchMode = readWebSearchMode(payload.webSearchMode);
+    const mcpPolicy = readMcpPolicy(payload.mcpPolicy);
     const modelOptions = readModelOptions(payload.modelOptions);
     const projectId = String(payload.projectId ?? '');
     if (projectId) this.sessionProjects.set(sessionId, projectId);
@@ -710,6 +824,7 @@ export class WorkerClient {
         cwd: safeCwd,
         userPrompt: promptForAgent,
         workflowSkill,
+        workflowMode,
         bundle: this.bundle,
       });
 
@@ -754,8 +869,15 @@ export class WorkerClient {
           prompt: wrapped.finalPrompt,
           rawUserPrompt: userPrompt,
           workflowSkill,
+          workflowMode,
+          webSearchMode,
+          mcpPolicy,
           permissionMode:
             this.sessionPermissionModes.get(sessionId) ?? 'approval',
+          clientMsgId:
+            typeof payload.clientMsgId === 'string'
+              ? payload.clientMsgId
+              : undefined,
           model:
             typeof payload.model === 'string' ? payload.model : undefined,
           reasoningEffort:
@@ -868,7 +990,12 @@ export class WorkerClient {
       prompt: string;
       rawUserPrompt: string;
       workflowSkill: WorkflowSkillId;
+      workflowMode: CodeWorkflowMode;
+      webSearchMode: CodeWebSearchMode;
+      mcpPolicy: CodeMcpPolicyDto;
       permissionMode: CodePermissionMode;
+      /** M1 S14：排队消息幂等键，用于 Worker 回执 */
+      clientMsgId?: string;
       model?: string;
       reasoningEffort?: string;
       modelOptions?: CodeModelOptionSelection[];
@@ -884,6 +1011,9 @@ export class WorkerClient {
       model: params.model ?? null,
       reasoningEffort: params.reasoningEffort ?? null,
       modelOptions: params.modelOptions,
+      workflowMode: params.workflowMode,
+      webSearchMode: params.webSearchMode,
+      mcpPolicy: params.mcpPolicy,
       attachmentsDir: this.attachmentStore.rootDir,
       onExternalRef: (ref) => {
         // 原生会话 ID 拿到即尽早保存，Worker 重启后可续接
@@ -915,6 +1045,17 @@ export class WorkerClient {
     const runId = `run-${Date.now().toString(36)}-${Math.random()
       .toString(36)
       .slice(2, 8)}`;
+    // M1 S14：收到派活后立即回执队列项，Hub 据此把 sending 置为 sent。
+    if (params.clientMsgId) {
+      this.sendRaw({
+        type: 'code.queue_ack',
+        payload: {
+          sessionId: params.sessionId,
+          clientMsgId: params.clientMsgId,
+          runId,
+        },
+      });
+    }
     let accumulated = '';
     let doneEmitted = false;
 
@@ -929,8 +1070,11 @@ export class WorkerClient {
         commandText: req.commandText ?? undefined,
         // 原生通道由 provider 在批准后自行执行，网关绝不代写文件
         applyFileChangeOnApprove: false,
+        workerReqId: req.workerReqId,
         providerReqId: req.reqId,
         providerOptions: req.options,
+        mcpServer: req.mcpServer ?? null,
+        mcpTool: req.mcpTool ?? null,
       });
       this.sessionManager.clearApprovalPending(
         params.sessionId,
@@ -958,6 +1102,17 @@ export class WorkerClient {
         runId,
         signal: params.signal,
         requestApproval,
+        withdrawApproval: (workerReqId, reason) => {
+          this.approvalGate.withdraw(workerReqId);
+          this.sendRaw({
+            type: 'code.approval.withdrawn',
+            payload: {
+              sessionId: params.sessionId,
+              workerReqId,
+              reason,
+            },
+          });
+        },
         requestQuestion,
       })) {
         if (params.signal.aborted) break;
@@ -966,7 +1121,7 @@ export class WorkerClient {
           doneEmitted = true;
           accumulated = ev.content || accumulated;
         }
-        this.emitNativeEvent(params.sessionId, ev, session.externalRef);
+        this.emitNativeEvent(params.sessionId, ev, session.externalRef, runId);
       }
       if (!doneEmitted && !params.signal.aborted) {
         this.sendRaw({
@@ -1001,7 +1156,8 @@ export class WorkerClient {
   private emitNativeEvent(
     sessionId: string,
     ev: AgentEvent,
-    externalSessionRef: string
+    externalSessionRef: string,
+    runId: string
   ): void {
     // 文本/思考是增量流：在 Worker 侧补累计 offset，Hub/Web 可据此校验乱序与丢包。
     // providerItemId 缺失时退化到会话级 key，保证旧 runtime 也能有 offset。
@@ -1017,6 +1173,14 @@ export class WorkerClient {
         if (key.startsWith(`${sessionId}:`)) this.streamOffsets.delete(key);
       }
     }
+    // M1 S21：超过预览上限的命令/Diff 完整内容落本地 artifact，只把引用发给 Hub。
+    const fullArtifactText =
+      ev.kind === 'diff' || ev.kind === 'tool_call'
+        ? ev.fullDiffText ?? ev.fullContent
+        : undefined;
+    const artifact = fullArtifactText
+      ? writeEventArtifact(sessionId, event.eventId, fullArtifactText)
+      : undefined;
     this.sendRaw({
       type: 'code.stream',
       payload: {
@@ -1029,11 +1193,12 @@ export class WorkerClient {
         diffText: event.diffText,
         commandText: event.commandText,
         payload: event.payload,
-        runId: event.runId,
+        runId: event.runId ?? runId,
         providerItemId: event.providerItemId,
         itemId: event.providerItemId ?? undefined,
         offset: event.offset,
         parentId: event.parentId,
+        ...(artifact ? { artifact } : {}),
         externalSessionRef:
           event.kind === 'done' || event.kind === 'error'
             ? externalSessionRef
@@ -1333,6 +1498,31 @@ export class WorkerClient {
           reqId,
           ok: true,
           data: injected,
+        });
+        return;
+      }
+
+      if (method === 'code.artifact.read') {
+        const sessionId = String(params.sessionId ?? '');
+        const eventId = String(params.eventId ?? '');
+        const artifact =
+          sessionId && eventId
+            ? readEventArtifact(sessionId, eventId)
+            : null;
+        if (!artifact) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: 'ARTIFACT_NOT_FOUND',
+          });
+          return;
+        }
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: artifact,
         });
         return;
       }

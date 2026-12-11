@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NBot · 远程可靠性与体验补强 · 效果图（讨论稿）</title>
+<style>
+  :root{
+    --bg:#f6f5f2; --panel:#ffffff; --ink:#1f2328; --muted:#6b7280; --line:#e5e2dc;
+    --accent:#2f6f5e; --accent-soft:#e8f3ef; --warn:#b7791f; --warn-soft:#fdf6e7;
+    --danger:#b42318; --danger-soft:#fef3f2; --shadow:0 10px 30px rgba(31,35,40,.08);
+    --radius:16px; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  html[data-theme="dark"]{
+    --bg:#16181b; --panel:#1f2226; --ink:#eceff3; --muted:#9aa3ad; --line:#30353b;
+    --accent:#7fd1b9; --accent-soft:#1d3731; --warn:#f5c46b; --warn-soft:#3a2f1a;
+    --danger:#ff8a80; --danger-soft:#3a1f1d; --shadow:0 10px 30px rgba(0,0,0,.35);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif}
+  .wrap{max-width:1080px;margin:0 auto;padding:28px 20px 60px}
+  .kicker{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+  h1{font-size:22px;margin:6px 0 4px}
+  .sub{color:var(--muted);margin:0 0 18px}
+  .toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:18px}
+  .tabs{display:flex;flex-wrap:wrap;gap:6px;background:var(--panel);border:1px solid var(--line);padding:6px;border-radius:999px;box-shadow:var(--shadow)}
+  .tab{border:0;background:transparent;color:var(--muted);padding:8px 14px;border-radius:999px;cursor:pointer;font:inherit}
+  .tab[aria-selected="true"]{background:var(--accent);color:#fff}
+  html[data-theme="dark"] .tab[aria-selected="true"]{color:#10211c}
+  .seg{display:flex;gap:4px;background:var(--panel);border:1px solid var(--line);padding:4px;border-radius:999px}
+  .seg button{border:0;background:transparent;color:var(--muted);padding:7px 12px;border-radius:999px;cursor:pointer;font:inherit}
+  .seg button[aria-pressed="true"]{background:var(--accent-soft);color:var(--accent);font-weight:600}
+  .theme{margin-left:auto}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:20px;box-shadow:var(--shadow)}
+  .muted{color:var(--muted)}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .spread{justify-content:space-between}
+  .banner{display:flex;gap:10px;align-items:center;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--warn-soft);color:var(--warn)}
+  .banner.ok{background:var(--accent-soft);color:var(--accent)}
+  .banner.bad{background:var(--danger-soft);color:var(--danger)}
+  .dot{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+  .card{border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px;background:var(--panel)}
+  .card h3{margin:0 0 4px;font-size:14px}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .chip{font-size:12px;padding:3px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);border:1px solid transparent}
+  .chip.warn{background:var(--warn-soft);color:var(--warn)}
+  .chip.bad{background:var(--danger-soft);color:var(--danger)}
+  .btn{border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:7px 12px;border-radius:10px;cursor:pointer;font:inherit}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  html[data-theme="dark"] .btn.primary{color:#10211c}
+  .btn.ghost{background:transparent;color:var(--muted)}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .code{font-family:var(--mono);font-size:12px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px;white-space:pre-wrap;max-height:150px;overflow:auto}
+  .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:12px}
+  .stat{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--bg)}
+  .stat b{display:block;font-size:18px;margin-top:2px}
+  .table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px}
+  .table th,.table td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  .table th{color:var(--muted);font-weight:500}
+  .hidden{display:none!important}
+  .wire{border:1px dashed var(--line);border-radius:12px;padding:12px;margin-top:12px;color:var(--muted)}
+  .switches{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px}
+  .switch{display:flex;gap:8px;align-items:center;font-size:13px}
+  .switch input{accent-color:var(--accent)}
+  .toast{margin-top:10px;font-size:12px;color:var(--muted)}
+  .cap-row{display:flex;gap:8px;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);padding:10px 0}
+  .cap-row:last-child{border-bottom:0}
+  .ok{color:var(--accent)} .warnc{color:var(--warn)} .badc{color:var(--danger)}
+  .mono{font-family:var(--mono)}
+  @media (max-width:720px){
+    .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .wrap{padding:18px 12px 40px}
+    .panel{padding:14px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kicker">讨论稿 · 非正式需求或设计</div>
+  <h1>NBot 远程可靠性与体验补强 · 效果图</h1>
+  <p class="sub">三态可切换：正常 / 空态 / 报错或无权限。仅用于确认信息层级与交互，不代表最终视觉。</p>
+
+  <div class="toolbar">
+    <div class="tabs" role="tablist" aria-label="页面">
+      <button class="tab" role="tab" aria-selected="true" data-tab="conn">连接状态</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="approval">审批卡</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="usage">聊天用量</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="cap">模型能力测试</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="restore">恢复会话</button>
+    </div>
+    <div class="seg" aria-label="状态">
+      <button data-state="normal" aria-pressed="true">正常</button>
+      <button data-state="empty" aria-pressed="false">空态</button>
+      <button data-state="error" aria-pressed="false">报错/无权</button>
+    </div>
+    <button class="btn ghost theme" id="themeBtn">深色</button>
+  </div>
+
+  <!-- 连接状态 -->
+  <section class="panel" data-panel="conn">
+    <div class="row spread">
+      <div><b>Code · 远程可靠性</b><div class="muted">断线先保留任务，重连后按事件序号补齐</div></div>
+      <span class="chip">会话 demo-repo · Codex</span>
+    </div>
+
+    <div class="banner" data-state-panel="normal"><span class="dot"></span> 重连中 · 剩余 72 秒 · 已保留当前任务，正在等待主力电脑恢复</div>
+    <div class="banner ok" data-state-panel="normal"><span class="dot"></span> 已恢复 · 刚刚同步了 3 条消息、1 条审批 · 发送已恢复</div>
+    <div class="banner bad" data-state-panel="error"><span class="dot"></span> 已离线 · 超过宽限时间，当前轮次已标记中断 · <button class="btn">继续会话</button> <button class="btn ghost">重试</button> <button class="btn ghost">放弃</button></div>
+    <div class="wire" data-state-panel="empty">暂无进行中的 Code 会话。新建会话后，这里会显示连接与同步状态。</div>
+
+    <div class="card" data-state-panel="normal">
+      <div class="row spread"><b>会话状态</b><span class="chip warn">正在同步</span></div>
+      <p class="muted">同步期间输入区禁用并显示原因；已完成对账后自动恢复，不会把缓存里的 running 先当成 Done。</p>
+      <div class="code">GET /api/v1/code/sessions/:id/state
+{
+  "worker": { "state": "reconnecting", "graceRemainingMs": 72000 },
+  "activeRun": { "runId": "run_01", "status": "running", "lastSeq": 128 },
+  "pendingApprovals": 1,
+  "pendingQuestions": 0
+}</div>
+    </div>
+    <div class="row" style="margin-top:12px" data-state-panel="normal">
+      <button class="btn primary" disabled>发送（同步中）</button>
+      <span class="muted">同步完成后可发送；断线期间的审批与消息不会重复。</span>
+    </div>
+  </section>
+
+  <!-- 审批卡 -->
+  <section class="panel hidden" data-panel="approval">
+    <div class="row spread">
+      <div><b>Code · 审批卡</b><div class="muted">动作、目标、MCP 来源与决议回执</div></div>
+      <span class="chip">需审批模式</span>
+    </div>
+
+    <div class="card" data-state-panel="normal">
+      <div class="row spread">
+        <h3>执行命令</h3>
+        <span class="chip warn">已提交 · 等待 Agent 收到</span>
+      </div>
+      <div class="chips">
+        <span class="chip">terminal_exec</span>
+        <span class="chip">MCP · filesystem / read_file</span>
+        <span class="chip warn">工作区外</span>
+      </div>
+      <div class="code">npm run build --workspace apps/web</div>
+      <div class="muted mono" style="margin-top:8px;word-break:break-all">D:\works\workspace\myProject\NBot\apps\web</div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary">本次同意</button>
+        <button class="btn">总是允许</button>
+        <button class="btn ghost">不允许</button>
+      </div>
+      <div class="toast">若 15 秒内没有收到 Worker 回执，会显示「待对账」，不会自动重复执行。</div>
+    </div>
+
+    <div class="card" data-state-panel="normal">
+      <div class="row spread"><h3>写文件</h3><span class="chip bad">已撤回</span></div>
+      <p class="muted">工具调用已取消，审批自动关闭；再提交旧决议会返回 409。</p>
+    </div>
+
+    <div class="wire" data-state-panel="empty">当前没有待处理审批。</div>
+    <div class="banner bad" data-state-panel="error"><span class="dot"></span> 审批加载失败 · 请检查主力电脑是否在线 · <button class="btn ghost">重试</button></div>
+
+    <div class="card" data-state-panel="error">
+      <h3>待回答提问</h3>
+      <p class="muted">助手正在等待你的回答。普通消息/插话会先返回 409，并定位到下面这张提问卡。</p>
+      <div class="row"><button class="btn primary">回答问题</button><button class="btn ghost">稍后</button></div>
+    </div>
+  </section>
+
+  <!-- 聊天用量 -->
+  <section class="panel hidden" data-panel="usage">
+    <div class="row spread">
+      <div><b>设置 · 聊天用量</b><div class="muted">v1 只统计 Token，不做费用估算</div></div>
+      <span class="chip">最近 7 天</span>
+    </div>
+
+    <div data-state-panel="normal">
+      <div class="stats">
+        <div class="stat">输入 Token<b>128,400</b></div>
+        <div class="stat">输出 Token<b>32,180</b></div>
+        <div class="stat">缓存读取<b>41,200</b></div>
+        <div class="stat">未知调用<b>3</b></div>
+      </div>
+      <table class="table">
+        <thead><tr><th>模型</th><th>调用</th><th>输入</th><th>输出</th><th>用途</th></tr></thead>
+        <tbody>
+          <tr><td>gpt-6.2-sol</td><td>18</td><td>96,200</td><td>24,100</td><td>单聊 / 群聊</td></tr>
+          <tr><td>claude-opus-4.6</td><td>6</td><td>32,200</td><td>8,080</td><td>摘要 / 记忆</td></tr>
+          <tr><td>未知</td><td>3</td><td class="warnc">未知</td><td class="warnc">未知</td><td>上游未返回</td></tr>
+        </tbody>
+      </table>
+      <div class="toast">未知显示「未知」而不是 0；重试各算一次，通过 retry_of 关联，不合并计数。</div>
+    </div>
+    <div class="wire" data-state-panel="empty">最近 7 天暂无用量。发起一次聊天后，这里会按模型/会话/用途汇总。</div>
+    <div class="banner bad" data-state-panel="error"><span class="dot"></span> 家人账号只能查看本人的用量；请求他人汇总会返回 403。</div>
+  </section>
+
+  <!-- 模型能力测试 -->
+  <section class="panel hidden" data-panel="cap">
+    <div class="row spread">
+      <div><b>设置 · 模型服务商 · 能力测试</b><div class="muted">识图与工具调用分开测；多模态只作徽标</div></div>
+      <span class="chip">仅主人可操作</span>
+    </div>
+
+    <div data-state-panel="normal">
+      <div class="card">
+        <div class="row spread">
+          <div><h3>gpt-6.2-sol</h3><div class="muted mono">gpt-6.2-sol</div></div>
+          <div class="chips"><span class="chip">文本</span><span class="chip">识图</span><span class="chip">工具调用</span></div>
+        </div>
+        <div class="cap-row"><span>识图 · 64×64 测试图</span><span class="ok">支持 · 320ms · 红色圆形</span><button class="btn ghost">重测</button></div>
+        <div class="cap-row"><span>工具调用 · get_test_color</span><span class="ok">支持 · 410ms · tool_calls 合法</span><button class="btn ghost">重测</button></div>
+        <div class="cap-row"><span>上下文 / 最大输出</span><span class="muted">1M / 未知（手动）</span><button class="btn ghost">编辑</button></div>
+        <div class="row" style="margin-top:12px"><button class="btn primary">全部测试</button><span class="muted">单模型 20 秒超时；失败不覆盖上次成功。</span></div>
+      </div>
+      <div class="card">
+        <div class="row spread"><h3>grok-4-fast</h3><span class="chip bad">工具调用不支持</span></div>
+        <p class="muted">上游返回 400 tools not supported；普通文本聊天仍可用，保存设置不被阻断。</p>
+      </div>
+    </div>
+
+    <div class="wire" data-state-panel="empty">还没有模型。点「重新拉取」从服务商获取模型列表。</div>
+    <div class="banner bad" data-state-panel="error"><span class="dot"></span> 本地源未启动 · Worker 没检测到本地服务 · <button class="btn ghost">刷新重试</button></div>
+  </section>
+
+  <!-- 恢复会话 -->
+  <section class="panel hidden" data-panel="restore">
+    <div class="row spread">
+      <div><b>Code · 恢复上次会话</b><div class="muted">按设备 + 工作区记忆；显式链接优先</div></div>
+      <span class="chip">demo-repo</span>
+    </div>
+
+    <div class="card" data-state-panel="normal">
+      <h3>上次会话</h3>
+      <p class="muted">「修复登录跳转」 · Codex · 2 小时前</p>
+      <div class="row"><button class="btn primary">继续这个会话</button><button class="btn ghost">新建会话</button></div>
+    </div>
+    <div class="row" data-state-panel="normal">
+      <div class="card" style="flex:1;min-width:240px">
+        <h3>从通知进入</h3>
+        <p class="muted">显式指定会话时直达目标，不被上次会话覆盖。</p>
+        <button class="btn">打开通知中的会话</button>
+      </div>
+      <div class="card" style="flex:1;min-width:240px">
+        <h3>目标已归档/删除</h3>
+        <p class="muted">提示「上次会话已归档」，回退到工作区默认页。</p>
+        <button class="btn ghost">查看已归档</button>
+      </div>
+    </div>
+    <div class="wire" data-state-panel="empty">还没有 Code 会话。新建后会自动记住这台设备上的最近会话。</div>
+    <div class="banner bad" data-state-panel="error"><span class="dot"></span> 会话数据加载失败 · 请检查网络或主力电脑是否在线。</div>
+  </section>
+
+  <p class="toast">说明：本页为讨论稿，用于确认信息层级与状态文案；实际实现按 02 方案与 03 切片执行。</p>
+</div>
+
+<script>
+  const tabs = [...document.querySelectorAll('[data-tab]')];
+  const panels = [...document.querySelectorAll('[data-panel]')];
+  const stateBtns = [...document.querySelectorAll('[data-state]')];
+  let state = 'normal';
+  let tab = 'conn';
+
+  function render(){
+    tabs.forEach(b => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
+    panels.forEach(p => p.classList.toggle('hidden', p.dataset.panel !== tab));
+    stateBtns.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.state === state)));
+    document.querySelectorAll('[data-state-panel]').forEach(el => {
+      // 同一面板内多个同类块可共存（如两种 banner），只隐藏不匹配的
+      el.classList.toggle('hidden', el.dataset.statePanel !== state);
+    });
+  }
+  tabs.forEach(b => b.addEventListener('click', () => { tab = b.dataset.tab; render(); }));
+  stateBtns.forEach(b => b.addEventListener('click', () => { state = b.dataset.state; render(); }));
+  document.getElementById('themeBtn').addEventListener('click', (e) => {
+    const root = document.documentElement;
+    const dark = root.dataset.theme !== 'dark';
+    root.dataset.theme = dark ? 'dark' : 'light';
+    e.target.textContent = dark ? '浅色' : '深色';
+  });
+  render();
+</script>
+</body>
+</html>

@@ -1,7 +1,12 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { isGptImageModel, visionBlockUserMessage } from '@nbot/shared';
+import {
+  applyUpstreamModelMetadata,
+  isGptImageModel,
+  normalizeModelCaps,
+  visionBlockUserMessage,
+} from '@nbot/shared';
 import { createApp } from '../src/app.js';
 import { classifyVisionHttp, replyDeniesVision } from '../src/services/modelProbe.js';
 
@@ -46,6 +51,48 @@ describe('模型识图与生图口径', () => {
     expect(classifyVisionHttp(500, 'upstream exploded')).toBe('error');
     expect(replyDeniesVision('我看不到图片')).toBe(true);
     expect(replyDeniesVision('红色')).toBe(false);
+  });
+
+  it('旧能力数据兼容：缺省字段自动补 untested，JSON 字符串也能解析', () => {
+    const legacy = normalizeModelCaps(
+      '{"old-model":{"vision":"yes","imageGen":false}}'
+    );
+    expect(legacy['old-model']).toMatchObject({
+      vision: 'yes',
+      imageGen: false,
+      multimodal: 'untested',
+      toolCall: 'untested',
+      contextSource: 'unknown',
+      stale: false,
+    });
+    expect(normalizeModelCaps('{broken-json')).toEqual({});
+    expect(normalizeModelCaps(null)).toEqual({});
+  });
+
+  it('上游元数据只补空：手动上下文优先，缺字段保持未知', () => {    const manual = normalizeModelCaps({
+      'model-a': {
+        vision: 'yes',
+        imageGen: false,
+        contextWindow: 32000,
+        contextSource: 'manual',
+      },
+    });
+    const merged = applyUpstreamModelMetadata(manual, 'model-a', {
+      contextWindow: 128000,
+      maxOutputTokens: 8192,
+      inputModalities: ['text', 'image'],
+    });
+    expect(merged['model-a'].contextWindow).toBe(32000);
+    expect(merged['model-a'].contextSource).toBe('manual');
+    expect(merged['model-a'].maxOutputTokens).toBe(8192);
+    expect(merged['model-a'].multimodal).toBe('yes');
+
+    const empty = applyUpstreamModelMetadata({}, 'model-b', {
+      inputModalities: ['text'],
+    });
+    expect(empty['model-b'].contextWindow).toBeUndefined();
+    expect(empty['model-b'].contextSource).toBe('unknown');
+    expect(empty['model-b'].multimodal).toBe('untested');
   });
 
   it('不能看图就拒绝发图；测过能看图才把图片交给模型；gpt-image 按文字生图', async () => {

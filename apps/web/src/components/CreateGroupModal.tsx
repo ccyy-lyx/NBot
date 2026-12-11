@@ -280,6 +280,7 @@ export function CreateGroupModal({
                         onChange={() => toggleBot(bot.id)}
                       />
                       <BotAvatar
+                        avatarId={bot.avatarId}
                         color={bot.avatarColor}
                         size={24}
                         label={bot.name}

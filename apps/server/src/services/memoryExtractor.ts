@@ -173,6 +173,13 @@ export class MemoryExtractor {
         target,
         signal: this.shutdownController.signal,
         firstByteTimeoutMs: this.timeoutMs,
+        dbContext: this.dbContext,
+        usageContext: {
+          userId: job.senderUserId,
+          conversationId: job.conversation.id,
+          botId: job.botId,
+          purpose: 'memory',
+        },
         messages: [
           {
             role: 'system',

@@ -8,7 +8,9 @@ import type { WorkflowBundleDto } from '@nbot/shared';
 import { useAuth } from '../context/AuthContext';
 import { BackupSettingsCard } from '../components/BackupSettingsCard';
 import { BotManageCard } from '../components/BotManageCard';
+import { ChatUsageCard } from '../components/ChatUsageCard';
 import { CodeModelSettingsCard } from '../components/CodeModelSettingsCard';
+import { McpSettingsCard } from '../components/McpSettingsCard';
 import { FamilyMemberCard } from '../components/FamilyMemberCard';
 import { MemberProfileCard } from '../components/MemberProfileCard';
 import { MemoryManagerCard } from '../components/MemoryManagerCard';
@@ -53,15 +55,20 @@ export function SettingsPage({
   const scrollerRef = useRef<HTMLDivElement>(null);
   const sections = useMemo<SettingsSectionLink[]>(() => {
     const memoryLinks: SettingsSectionLink[] = memorySlot
-      ? [{ id: 'settings-memory', label: '记忆与档案' }]
+      ? [
+          { id: 'settings-memory', label: '记忆与档案' },
+          { id: 'settings-usage', label: '用量' },
+        ]
       : isOwner
         ? [
             { id: 'settings-memory', label: '长期记忆' },
             { id: 'settings-profile', label: '成员档案' },
+            { id: 'settings-usage', label: '用量' },
           ]
         : [
             { id: 'settings-memory', label: '我的记忆' },
             { id: 'settings-profile', label: '基础档案' },
+            { id: 'settings-usage', label: '用量' },
           ];
     if (!isOwner) return memoryLinks;
     const ownerLinks: SettingsSectionLink[] = [
@@ -69,6 +76,7 @@ export function SettingsPage({
       { id: 'settings-family', label: '家庭成员' },
       { id: 'settings-providers', label: '模型服务商' },
       { id: 'settings-code-models', label: '模型可见性' },
+      { id: 'settings-mcp', label: 'MCP 安全' },
       { id: 'settings-search', label: '联网搜索' },
       { id: 'settings-bots', label: 'AI 助手' },
       { id: 'settings-workflow', label: '编程工作流' },
@@ -175,6 +183,10 @@ export function SettingsPage({
             </>
           )}
 
+          <SettingsAnchor id="settings-usage">
+            <ChatUsageCard />
+          </SettingsAnchor>
+
           {/* 严禁向家人角色挂载任何技术配置、模型源、助手管理或成员管理组件 */}
           {isOwner && (
             <>
@@ -186,6 +198,9 @@ export function SettingsPage({
               </SettingsAnchor>
               <SettingsAnchor id="settings-code-models">
                 <CodeModelSettingsCard />
+              </SettingsAnchor>
+              <SettingsAnchor id="settings-mcp">
+                <McpSettingsCard />
               </SettingsAnchor>
               <SettingsAnchor id="settings-search">
                 <SearchSettingsCard />

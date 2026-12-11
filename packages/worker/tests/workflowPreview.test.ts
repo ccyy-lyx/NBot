@@ -46,8 +46,22 @@ describe('S8 注入只读预览', () => {
     expect(fs.readdirSync(tempDir).sort()).toEqual(before);
   });
 
-  it('none 模式只返回用户原文，不注入任何工作流', () => {
-    const preview = buildWorkflowInjectionPreview({
+  it('O9 native / off 模式只返回用户原文，不注入内置规范', () => {
+    const bundle = loadBundle();
+    for (const workflowMode of ['native', 'off'] as const) {
+      const preview = buildWorkflowInjectionPreview({
+        cwd: tempDir,
+        workflowSkill: 'auto',
+        workflowMode,
+        bundle,
+        userPrompt: '只看项目文件',
+      });
+      expect(preview.finalPrompt).toBe('只看项目文件');
+      expect(preview.detectedProjectRules).toEqual([]);
+    }
+  });
+
+  it('none 模式只返回用户原文，不注入任何工作流', () => {    const preview = buildWorkflowInjectionPreview({
       cwd: tempDir,
       workflowSkill: 'none',
       bundle: loadBundle(),

@@ -215,4 +215,26 @@ describe('侧栏会话分类与头像菜单', () => {
     expect(screen.getByText('@family_partner')).toBeInTheDocument();
     expect(screen.getByText('身份 · 家庭成员')).toBeInTheDocument();
   });
+
+  it('Code 模式已归档固定在滚动区外、账号栏上方', async () => {
+    const user = userEvent.setup();
+    const onOpenCodeArchived = vi.fn();
+    renderSidebar({
+      activeNav: 'code',
+      codeSidebar: <div data-testid="code-list">工作区列表</div>,
+      codeArchivedCount: 3,
+      onOpenCodeArchived,
+    });
+
+    const archived = screen.getByRole('button', { name: /已归档/ });
+    expect(archived).toHaveTextContent('3');
+    // 归档入口不能跟随工作区列表滚动
+    expect(archived.closest('.overflow-y-auto')).toBeNull();
+    expect(
+      screen.getByTestId('code-list').closest('.overflow-y-auto')
+    ).not.toBeNull();
+
+    await user.click(archived);
+    expect(onOpenCodeArchived).toHaveBeenCalledTimes(1);
+  });
 });

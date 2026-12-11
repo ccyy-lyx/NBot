@@ -39,19 +39,28 @@ export function normalizeAgentEvent(
   raw: Omit<Partial<AgentEvent>, 'kind'> & { kind: string; content?: string },
   context: { runId?: string; providerItemId?: string; parentId?: string } = {}
 ): AgentEvent {
+  const rawContent =
+    typeof raw.content === 'string' ? raw.content : undefined;
+  const rawDiffText =
+    typeof raw.diffText === 'string' ? raw.diffText : undefined;
   return {
     eventId: raw.eventId ?? createEventId(),
     kind: normalizeEventKind(raw.kind),
-    content:
-      typeof raw.content === 'string' ? raw.content.slice(0, 64 * 1024) : undefined,
+    content: rawContent ? rawContent.slice(0, 64 * 1024) : undefined,
     title: raw.title,
     targetPath: raw.targetPath,
-    diffText: typeof raw.diffText === 'string' ? raw.diffText.slice(0, 256 * 1024) : undefined,
+    diffText: rawDiffText ? rawDiffText.slice(0, 256 * 1024) : undefined,
     commandText: raw.commandText,
     payload: raw.payload,
     runId: raw.runId ?? context.runId ?? null,
     providerItemId: raw.providerItemId ?? context.providerItemId ?? null,
     parentId: raw.parentId ?? context.parentId ?? null,
+    ...(rawContent && rawContent.length > 64 * 1024
+      ? { fullContent: rawContent }
+      : {}),
+    ...(rawDiffText && rawDiffText.length > 256 * 1024
+      ? { fullDiffText: rawDiffText }
+      : {}),
   };
 }
 

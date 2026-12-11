@@ -318,10 +318,21 @@ export function registerClientWsRoute(
       // 已鉴权连接刷新活跃时间戳并响应心跳
       authenticatedEntry.lastActivityAt = Date.now();
       if (msg.type === 'ping' && socket.readyState === 1) {
+        const pingMsg = msg as {
+          nonce?: unknown;
+          payload?: { nonce?: unknown };
+        };
         socket.send(
           JSON.stringify({
             type: 'pong',
-            payload: {},
+            payload: {
+              nonce:
+                typeof pingMsg.nonce === 'string'
+                  ? pingMsg.nonce
+                  : typeof pingMsg.payload?.nonce === 'string'
+                    ? pingMsg.payload.nonce
+                    : undefined,
+            },
             timestamp: new Date().toISOString(),
           })
         );

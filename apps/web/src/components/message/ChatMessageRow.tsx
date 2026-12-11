@@ -4,7 +4,7 @@
  * 不引入思考过程；流式时按块渲染。
  */
 import type { ReactNode } from 'react';
-import type { AvatarColor } from '@nbot/shared';
+import type { AvatarColor, BotAvatarId } from '@nbot/shared';
 import { BotAvatar } from '../BotAvatar';
 import { MessageMeta } from './MessageMeta';
 import { MessageMarkdown } from './MessageMarkdown';
@@ -12,6 +12,7 @@ import { MessageMarkdown } from './MessageMarkdown';
 export function ChatMessageRow({
   senderName,
   avatarColor,
+  avatarId,
   content,
   createdAt,
   streaming = false,
@@ -21,6 +22,7 @@ export function ChatMessageRow({
 }: {
   senderName: string;
   avatarColor: AvatarColor;
+  avatarId?: BotAvatarId | string | null;
   content: string;
   createdAt?: string;
   streaming?: boolean;
@@ -31,7 +33,12 @@ export function ChatMessageRow({
   return (
     <div className="chat-assistant-row self-start w-full flex flex-col gap-1.5">
       <div className="chat-assistant-head">
-        <BotAvatar color={avatarColor} size={28} label={senderName} />
+        <BotAvatar
+          avatarId={avatarId}
+          color={avatarColor}
+          size={28}
+          label={senderName}
+        />
         <span className="chat-assistant-name">{senderName}</span>
         {headerExtra ? <div className="chat-assistant-extra">{headerExtra}</div> : null}
       </div>

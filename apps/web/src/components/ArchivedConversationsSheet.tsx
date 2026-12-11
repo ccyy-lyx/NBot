@@ -28,6 +28,7 @@ function botItems(conversation: ConversationDto): GroupAvatarItem[] {
       id: member.id,
       name: member.name,
       avatarColor: member.avatarColor,
+      avatarId: member.avatarId,
     }));
 }
 
@@ -150,6 +151,7 @@ export function ArchivedConversationsSheet({
                       <GroupAvatar bots={bots} size={26} />
                     ) : (
                       <BotAvatar
+                        avatarId={bots[0]?.avatarId}
                         color={bots[0]?.avatarColor ?? 'slate'}
                         size={26}
                         label={conversation.title}

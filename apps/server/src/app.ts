@@ -21,6 +21,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
+import { registerUsageRoutes } from './routes/usage.js';
 import { registerCodeApprovalRoutes } from './routes/codeApprovals.js';
 import { registerCodeWorkflowRoutes } from './routes/codeWorkflows.js';
 import {
@@ -71,6 +72,8 @@ export interface CreateAppOptions extends AppRuntimeConfig {
   autoMigrate?: boolean;
   /** 可选：Worker 心跳超时毫秒（默认 45000，测试可调小） */
   workerHeartbeatTimeoutMs?: number;
+  /** 可选：Worker 断线宽限毫秒（默认 90000，测试可调小） */
+  workerGraceMs?: number;
   /** 可选：异地备份网络超时毫秒（测试加速用） */
   backupStorageTimeoutMs?: number;
   /** 可选：是否启用备份定时巡检（默认 true） */
@@ -393,6 +396,7 @@ export async function createApp(
     logger: app.log,
     workerToken: runtimeConfig.workerToken,
     heartbeatTimeoutMs: options.workerHeartbeatTimeoutMs,
+    graceMs: options.workerGraceMs,
   });
   workerHub.registerRoute(app);
   const codeRoutesOptions: CodeRoutesOptions = {};
@@ -412,6 +416,7 @@ export async function createApp(
     runtimeConfig.masterKey
   );
   registerCodeRoutes(app, dbContext, guards, workerHub, codeRoutesOptions);
+  registerUsageRoutes(app, dbContext, guards);
   registerCodeWorkflowRoutes(app, dbContext, guards, workerHub);
 
   // M6 S12：挂载 PostgreSQL 每日加密异地备份与校验恢复服务（全部路由严格仅主人可用）

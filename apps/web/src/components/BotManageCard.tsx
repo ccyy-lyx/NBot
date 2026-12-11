@@ -5,24 +5,16 @@
 import { Eye, EyeOff, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  BOT_AVATAR_IDS,
   isGptImageModel,
-  type AvatarColor,
+  type BotAvatarId,
   type BotDto,
   type BotVisibility,
   type ProviderSummary,
 } from '@nbot/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError } from '../lib/api';
-import { BotAvatar } from './BotAvatar';
-
-const AVATAR_COLORS: AvatarColor[] = [
-  'teal',
-  'blue',
-  'purple',
-  'amber',
-  'mint',
-  'slate',
-];
+import { BotAvatar, resolveBotAvatarId } from './BotAvatar';
 
 export interface BotManageCardProps {
   onBotsChanged?: () => void;
@@ -39,7 +31,7 @@ export function BotManageCard({ onBotsChanged }: BotManageCardProps) {
   const [name, setName] = useState('');
   const [roleDesc, setRoleDesc] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
-  const [avatarColor, setAvatarColor] = useState<AvatarColor>('teal');
+  const [avatarId, setAvatarId] = useState<BotAvatarId>('bot_01');
   const [visibility, setVisibility] = useState<BotVisibility>('family_shared');
   const [boundProviderId, setBoundProviderId] = useState('');
   const [boundModelName, setBoundModelName] = useState('');
@@ -72,7 +64,7 @@ export function BotManageCard({ onBotsChanged }: BotManageCardProps) {
     setName('');
     setRoleDesc('');
     setSystemPrompt('');
-    setAvatarColor('teal');
+    setAvatarId('bot_01');
     setVisibility('family_shared');
     setBoundProviderId('');
     setBoundModelName('');
@@ -83,7 +75,7 @@ export function BotManageCard({ onBotsChanged }: BotManageCardProps) {
     setName(bot.name);
     setRoleDesc(bot.roleDesc);
     setSystemPrompt(bot.systemPrompt);
-    setAvatarColor(bot.avatarColor);
+    setAvatarId(bot.avatarId ?? resolveBotAvatarId(bot.name));
     setVisibility(bot.visibility);
     setBoundProviderId(bot.providerId ?? '');
     setBoundModelName(bot.modelName ?? '');
@@ -96,7 +88,8 @@ export function BotManageCard({ onBotsChanged }: BotManageCardProps) {
     const payload = {
       name: name.trim(),
       roleDesc: roleDesc.trim(),
-      avatarColor,
+      avatarColor: 'teal' as const,
+      avatarId,
       systemPrompt: systemPrompt.trim(),
       visibility,
       providerId: boundProviderId || null,
@@ -187,6 +180,7 @@ export function BotManageCard({ onBotsChanged }: BotManageCardProps) {
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <BotAvatar
+                  avatarId={bot.avatarId}
                   color={bot.avatarColor}
                   size={30}
                   label={bot.name}
@@ -337,37 +331,52 @@ export function BotManageCard({ onBotsChanged }: BotManageCardProps) {
             这个助手会专门用来生图：你发的文字会画成图片。它不能识别图片，发图时会提醒你。
           </p>
         )}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            {AVATAR_COLORS.map((c) => (
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span
+              className="text-[11px] font-semibold"
+              style={{ color: 'var(--muted)' }}
+            >
+              助手头像（30 款内置 3D 机器人）
+            </span>
+            <select
+              aria-label="助手可见范围"
+              value={visibility}
+              onChange={(e) => setVisibility(e.target.value as BotVisibility)}
+              className="px-3 py-1.5 rounded-xl border text-xs"
+              style={{
+                backgroundColor: 'var(--canvas-bg)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <option value="family_shared">对家人开放</option>
+              <option value="owner_only">仅主人可见</option>
+            </select>
+          </div>
+
+          <div
+            role="radiogroup"
+            aria-label="选择助手头像"
+            className="grid grid-cols-6 sm:grid-cols-10 gap-1.5"
+          >
+            {BOT_AVATAR_IDS.map((id) => (
               <button
-                key={c}
+                key={id}
                 type="button"
-                onClick={() => setAvatarColor(c)}
-                aria-label={`灵偶颜色 ${c}`}
-                className="p-0.5 rounded-full border-2 cursor-pointer"
+                role="radio"
+                aria-checked={avatarId === id}
+                aria-label={`助手头像 ${id}`}
+                onClick={() => setAvatarId(id)}
+                className="p-0.5 rounded-2xl border-2 cursor-pointer"
                 style={{
-                  borderColor: avatarColor === c ? 'var(--text)' : 'transparent',
+                  borderColor:
+                    avatarId === id ? 'var(--text)' : 'transparent',
                 }}
               >
-                <BotAvatar color={c} size={22} />
+                <BotAvatar avatarId={id} size={36} label={`助手头像 ${id}`} />
               </button>
             ))}
           </div>
-
-          <select
-            aria-label="助手可见范围"
-            value={visibility}
-            onChange={(e) => setVisibility(e.target.value as BotVisibility)}
-            className="px-3 py-1.5 rounded-xl border text-xs"
-            style={{
-              backgroundColor: 'var(--canvas-bg)',
-              borderColor: 'var(--border)',
-            }}
-          >
-            <option value="family_shared">对家人开放</option>
-            <option value="owner_only">仅主人可见</option>
-          </select>
         </div>
 
         <div className="flex items-center gap-2">

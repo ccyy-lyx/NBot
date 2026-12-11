@@ -27,6 +27,9 @@ import { AppError } from '../lib/errors.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
+const DEFAULT_WORKER_GRACE_MS = 90_000;
+const MIN_WORKER_GRACE_MS = 60_000;
+const MAX_WORKER_GRACE_MS = 120_000;
 const RPC_TIMEOUT_MS = 20_000;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
 const MAX_EVENT_TEXT_BYTES = 64 * 1024;
@@ -187,6 +190,9 @@ export interface WorkerApprovalInbound {
   /** S3：provider 原始请求 ID 与选项列表 */
   providerReqId?: string | null;
   options?: Array<{ kind: string; label: string; optionId: string }>;
+  /** M1 S7：MCP 服务/工具来源 */
+  mcpServer?: string | null;
+  mcpTool?: string | null;
 }
 
 export interface WorkerHubHooks {
@@ -277,6 +283,11 @@ export class WorkerHub {
   private nodeId: string | null = null;
   private nodeKey = 'primary-pc';
   private online = false;
+  /** online | reconnecting | offline；reconnecting 期间保留在途任务，等待 Worker 重连 */
+  private connectionState: 'online' | 'reconnecting' | 'offline' = 'offline';
+  private reconnectDeadlineAt: number | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly graceMs: number;
   private lastHeartbeatAt = 0;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private rpcSeq = 0;
@@ -308,6 +319,8 @@ export class WorkerHub {
     logger: FastifyBaseLogger;
     workerToken?: string;
     heartbeatTimeoutMs?: number;
+    /** 断线宽限毫秒；不传时读 NBOT_WORKER_GRACE_MS，缺省 90 秒，环境值夹在 60–120 秒 */
+    graceMs?: number;
   }) {
     this.dbContext = options.dbContext;
     this.clientHub = options.clientHub;
@@ -319,6 +332,13 @@ export class WorkerHub {
         : '');
     this.heartbeatTimeoutMs =
       options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    if (typeof options.graceMs === 'number' && Number.isFinite(options.graceMs)) {
+      this.graceMs = Math.max(10, Math.floor(options.graceMs));
+    } else {
+      const raw = Number(process.env.NBOT_WORKER_GRACE_MS);
+      const parsed = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_WORKER_GRACE_MS;
+      this.graceMs = Math.min(MAX_WORKER_GRACE_MS, Math.max(MIN_WORKER_GRACE_MS, parsed));
+    }
   }
 
   public getExpectedToken(): string {
@@ -331,6 +351,24 @@ export class WorkerHub {
 
   public getActiveNodeId(): string | null {
     return this.nodeId;
+  }
+
+  /** 当前连接态：online / reconnecting / offline */
+  public getConnectionState(): 'online' | 'reconnecting' | 'offline' {
+    return this.connectionState;
+  }
+
+  /** 宽限期剩余毫秒；非重连态返回 0 */
+  public getGraceRemainingMs(): number {
+    if (this.connectionState !== 'reconnecting' || this.reconnectDeadlineAt === null) {
+      return 0;
+    }
+    return Math.max(0, this.reconnectDeadlineAt - Date.now());
+  }
+
+  /** 当前宽限毫秒配置，供状态接口/测试读取 */
+  public getGraceMs(): number {
+    return this.graceMs;
   }
 
   /** S1：读取最近一次 Worker 上报的能力快照（离线时返回上次已知值） */
@@ -482,6 +520,21 @@ export class WorkerHub {
           return;
         }
 
+        if (msg.type === 'code.approval_ack' && msg.payload) {
+          void this.handleApprovalAck(msg.payload);
+          return;
+        }
+
+        if (msg.type === 'code.approval.withdrawn' && msg.payload) {
+          void this.handleApprovalWithdrawn(msg.payload);
+          return;
+        }
+
+        if (msg.type === 'code.queue_ack' && msg.payload) {
+          void this.handleQueueAck(msg.payload);
+          return;
+        }
+
         if (msg.type === 'code.question.requested' && msg.payload) {
           void this.handleQuestionRequested(msg.payload);
           return;
@@ -508,8 +561,8 @@ export class WorkerHub {
 
       socket.once('close', () => {
         clearTimeout(authTimer);
-        if (this.socket === socket) {
-          void this.handleWorkerOffline('socket_closed');
+        if (this.socket === socket || this.socket === null) {
+          this.handleWorkerDisconnect('socket_closed');
         }
       });
     });
@@ -570,6 +623,9 @@ export class WorkerHub {
   /** 停机清理 */
   public close(): void {
     this.closed = true;
+    this.clearReconnectTimer();
+    this.reconnectDeadlineAt = null;
+    this.connectionState = 'offline';
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
@@ -592,9 +648,9 @@ export class WorkerHub {
     this.watchdogTimer = setInterval(() => {
       if (this.closed || !this.online) return;
       if (Date.now() - this.lastHeartbeatAt > this.heartbeatTimeoutMs) {
-        this.logger.warn('主力电脑心跳超时，判定离线并中断在途 Code 任务');
+        this.logger.warn('主力电脑心跳超时，先进入重连宽限，宽限后再判定离线');
         const old = this.socket;
-        void this.handleWorkerOffline('heartbeat_timeout');
+        this.handleWorkerDisconnect('heartbeat_timeout');
         if (old && old.readyState === 1) {
           old.close(4008, 'Heartbeat timeout');
         }
@@ -618,14 +674,28 @@ export class WorkerHub {
     }
 
     const nodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
+    const installId =
+      typeof payload.installId === 'string' && payload.installId.trim()
+        ? payload.installId.trim().slice(0, 64)
+        : null;
     const hostname = String(payload.hostname ?? 'dev-pc').slice(0, 128);
     const platform = String(payload.platform ?? 'unknown').slice(0, 32);
     // Hub 重启或 Worker 重连时，用 DB 里上次已知的目录兜底，避免无 capabilities 的 hello 清空缓存
     const previousRows = await this.dbContext.query<{
+      id: string;
       agents_status: Record<string, Partial<CodeAgentStatusDto>> | null;
     }>(
-      `SELECT agents_status FROM worker_nodes WHERE node_key = $1 LIMIT 1`,
-      [nodeKey]
+      installId
+        ? `SELECT id, agents_status FROM worker_nodes
+            WHERE install_id = $1
+               OR (node_key = $2 AND install_id IS NULL)
+            ORDER BY (install_id IS NOT NULL) DESC, last_seen_at DESC NULLS LAST
+            LIMIT 1`
+        : `SELECT id, agents_status FROM worker_nodes
+            WHERE node_key = $1
+            ORDER BY (install_id IS NULL) DESC, last_seen_at DESC NULLS LAST
+            LIMIT 1`,
+      installId ? [installId, nodeKey] : [nodeKey]
     );
     const previousAgents =
       this.lastAgentsStatus ??
@@ -643,23 +713,67 @@ export class WorkerHub {
 
     this.nodeKey = nodeKey;
     this.online = true;
+    this.connectionState = 'online';
+    this.clearReconnectTimer();
     this.lastHeartbeatAt = Date.now();
     this.lastAgentsStatus = agents;
 
-    const rows = await this.dbContext.query<{ id: string }>(
-      `INSERT INTO worker_nodes (node_key, hostname, platform, online, agents_status, last_seen_at, updated_at)
-       VALUES ($1, $2, $3, TRUE, $4::jsonb, NOW(), NOW())
-       ON CONFLICT (node_key) DO UPDATE
-         SET hostname = EXCLUDED.hostname,
-             platform = EXCLUDED.platform,
-             online = TRUE,
-             agents_status = EXCLUDED.agents_status,
-             last_seen_at = NOW(),
-             updated_at = NOW()
-       RETURNING id`,
-      [nodeKey, hostname, platform, JSON.stringify(agents)]
-    );
-    this.nodeId = rows[0].id;
+    // M1 S11：按 installId 识别安装；旧 Worker 无 installId 时兼容认领/复用同一 node_key 行。
+    const nodeId = await this.dbContext.withTransaction(async (tx) => {
+      let targetId: string | null = null;
+      if (installId) {
+        const byInstall = await tx.query<{ id: string }>(
+          `SELECT id FROM worker_nodes WHERE install_id = $1 LIMIT 1`,
+          [installId]
+        );
+        targetId = byInstall[0]?.id ?? null;
+        if (!targetId) {
+          const legacy = await tx.query<{ id: string }>(
+            `SELECT id FROM worker_nodes
+              WHERE node_key = $1 AND install_id IS NULL
+              ORDER BY last_seen_at DESC NULLS LAST
+              LIMIT 1`,
+            [nodeKey]
+          );
+          targetId = legacy[0]?.id ?? null;
+        }
+      } else {
+        const sameKey = await tx.query<{ id: string }>(
+          `SELECT id FROM worker_nodes
+            WHERE node_key = $1
+            ORDER BY (install_id IS NULL) DESC, last_seen_at DESC NULLS LAST
+            LIMIT 1`,
+          [nodeKey]
+        );
+        targetId = sameKey[0]?.id ?? null;
+      }
+
+      if (targetId) {
+        await tx.query(
+          `UPDATE worker_nodes
+              SET install_id = COALESCE(install_id, $2),
+                  hostname = $3,
+                  platform = $4,
+                  online = TRUE,
+                  agents_status = $5::jsonb,
+                  last_seen_at = NOW(),
+                  updated_at = NOW()
+            WHERE id = $1`,
+          [targetId, installId, hostname, platform, JSON.stringify(agents)]
+        );
+        return targetId;
+      }
+
+      const inserted = await tx.query<{ id: string }>(
+        `INSERT INTO worker_nodes
+           (node_key, install_id, hostname, platform, online, agents_status, last_seen_at, updated_at)
+         VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, NOW(), NOW())
+         RETURNING id`,
+        [nodeKey, installId, hostname, platform, JSON.stringify(agents)]
+      );
+      return inserted[0].id;
+    });
+    this.nodeId = nodeId;
 
     // 写库后复核 socket 仍为当前活跃连接，防止握手瞬间断连误报在线
     if (this.closed || this.socket !== socket || socket.readyState !== 1) {
@@ -668,7 +782,8 @@ export class WorkerHub {
 
     // 同步云端已落库的离线授权目录至本机 PathGuard（与本机初始白名单取并集，避免离线新增目录派活被拒）
     const dbProjRows = await this.dbContext.query<{ abs_path: string }>(
-      `SELECT abs_path FROM authorized_projects`
+      `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1`,
+      [this.nodeId]
     );
     if (dbProjRows.length > 0 && this.socket === socket && socket.readyState === 1) {
       const workerInitDirs = Array.isArray(payload.authorizedDirs)
@@ -682,9 +797,32 @@ export class WorkerHub {
       }).catch(() => undefined);
     }
 
+    // M1 S3：宽限已超时的会话在 Worker 重连后取消，避免“Hub 已标中断、Worker 还在跑”。
+    if (this.nodeId && this.socket === socket && socket.readyState === 1) {
+      const staleRows = await this.dbContext.query<{ id: string }>(
+        `SELECT s.id
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+          WHERE p.worker_node_id = $1
+            AND s.status = 'interrupted_offline'
+          ORDER BY s.updated_at DESC
+          LIMIT 50`,
+        [this.nodeId]
+      );
+      for (const row of staleRows) {
+        try {
+          this.sendToWorker('code.abort_session', { sessionId: row.id });
+        } catch {
+          // 刚重连瞬间再次掉线时忽略，下一次重连继续对账
+        }
+      }
+    }
+
     // 仅向主人三端推送主机上线状态，绝不推送给普通家人
     this.clientHub.broadcastToRole('owner', 'worker.status', {
       online: true,
+      state: 'online',
+      graceRemainingMs: 0,
       nodeKey,
       hostname,
       platform,
@@ -699,6 +837,7 @@ export class WorkerHub {
   ): Promise<void> {
     if (this.closed || this.socket !== socket) return;
     this.lastHeartbeatAt = Date.now();
+    this.connectionState = 'online';
     const agents = mergeCachedCapabilities(
       buildDefaultAgentsStatus(
         payload.agents as
@@ -718,18 +857,51 @@ export class WorkerHub {
     }
     this.clientHub.broadcastToRole('owner', 'worker.status', {
       online: true,
+      state: 'online',
+      graceRemainingMs: 0,
       nodeKey: this.nodeKey,
       agents,
       lastSeenAt: new Date().toISOString(),
     });
   }
 
-  /** 断线或心跳超时兜底：标记离线、中断在途会话与挂起审批、仅推主人提醒 */
-  private async handleWorkerOffline(reason: string): Promise<void> {
-    const wasOnline = this.online;
+  /** 连接断开：先进入 reconnecting 宽限，保留在途任务；宽限到期才走 handleWorkerOffline */
+  private handleWorkerDisconnect(reason: string): void {
+    if (this.closed) return;
+    if (this.connectionState === 'reconnecting') return;
+    const wasOnline = this.online || this.connectionState === 'online';
     this.online = false;
     this.socket = null;
+    this.connectionState = 'reconnecting';
+    this.reconnectDeadlineAt = Date.now() + this.graceMs;
+    this.rejectPendingRpcs(reason);
+    this.clientHub.broadcastToRole('owner', 'worker.status', {
+      online: false,
+      state: 'reconnecting',
+      nodeKey: this.nodeKey,
+      graceRemainingMs: this.graceMs,
+      reason,
+      lastSeenAt: new Date().toISOString(),
+    });
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.reconnectDeadlineAt = null;
+      void this.handleWorkerOffline(reason, { wasOnline });
+    }, this.graceMs);
+    this.reconnectTimer.unref?.();
+  }
 
+  /** 清理重连宽限定时器 */
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  /** 断线瞬间拒绝所有未完成 RPC，避免调用方一直等到超时 */
+  private rejectPendingRpcs(reason: string): void {
     for (const [reqId, pending] of this.pendingRpcs) {
       clearTimeout(pending.timer);
       pending.reject(
@@ -737,11 +909,25 @@ export class WorkerHub {
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
           message: `Worker disconnected (${reason})`,
-          userMessage: '主力电脑离线，请先开机连接',
+          userMessage: '主力电脑连接中断，正在尝试重连',
         })
       );
       this.pendingRpcs.delete(reqId);
     }
+  }
+
+  /** 宽限到期或停机兜底：标记离线、中断在途会话与挂起审批、仅推主人提醒 */
+  private async handleWorkerOffline(
+    reason: string,
+    options?: { wasOnline?: boolean }
+  ): Promise<void> {
+    const wasOnline = options?.wasOnline ?? this.online;
+    this.clearReconnectTimer();
+    this.reconnectDeadlineAt = null;
+    this.online = false;
+    this.socket = null;
+    this.connectionState = 'offline';
+    this.rejectPendingRpcs(reason);
 
     if (this.closed) return;
 
@@ -759,6 +945,18 @@ export class WorkerHub {
          WHERE status IN ('running', 'waiting_approval')
          RETURNING id`
       );
+
+      if (interrupted.length > 0) {
+        await this.dbContext
+          .query(
+            `UPDATE code_turn_runs
+                SET status = 'interrupted', ended_at = NOW()
+              WHERE code_session_id = ANY($1::uuid[])
+                AND status IN ('running', 'waiting_approval', 'waiting_question')`,
+            [interrupted.map((row) => row.id)]
+          )
+          .catch(() => undefined);
+      }
 
       for (const row of interrupted) {
         this.sessionBuffers.delete(row.id);
@@ -783,6 +981,8 @@ export class WorkerHub {
       if (wasOnline) {
         this.clientHub.broadcastToRole('owner', 'worker.status', {
           online: false,
+          state: 'offline',
+          graceRemainingMs: 0,
           nodeKey: this.nodeKey,
           reason,
           notice: OFFLINE_INTERRUPT_NOTICE,
@@ -1015,11 +1215,18 @@ export class WorkerHub {
 
     // 事务内锁定会话行后分配游标：同会话并发帧严格串行，eventId 幂等去重
     const persisted = await this.dbContext.withTransaction(async (tx) => {
-      const locked = await tx.query<{ id: string }>(
-        `SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE`,
+      const locked = await tx.query<{
+        id: string;
+        status: string;
+        stop_requested_at: Date | string | null;
+      }>(
+        `SELECT id, status, stop_requested_at FROM code_sessions WHERE id = $1 FOR UPDATE`,
         [sessionId]
       );
       if (locked.length === 0) return null;
+      // 宽限超时后会话已标中断：丢弃迟到的非终态补发事件；用户主动中止时只保留终态说明。
+      if (locked[0].status === 'interrupted_offline') return null;
+      if (locked[0].status === 'aborted' && !isTerminal) return null;
 
       const existing = await tx.query<{ seq: string | number }>(
         `SELECT seq FROM code_session_events
@@ -1084,18 +1291,64 @@ export class WorkerHub {
         inserted = true;
       }
 
+      // M1 S22：长输出完整内容只存引用；文件在 Worker 本地，Hub 不存大文本。
+      const artifactMeta =
+        payload.artifact && typeof payload.artifact === 'object'
+          ? (payload.artifact as Record<string, unknown>)
+          : null;
+      if (
+        artifactMeta &&
+        typeof artifactMeta.relativePath === 'string' &&
+        typeof artifactMeta.sha256 === 'string'
+      ) {
+        await tx.query(
+          `INSERT INTO code_event_artifacts
+             (code_session_id, event_id, worker_node_id, relative_path, byte_size,
+              encoding, is_binary, sha256, expires_at)
+           SELECT $1, $2, p.worker_node_id, $3, $4, $5, $6, $7,
+                  NOW() + INTERVAL '30 days'
+             FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+            WHERE s.id = $1
+           ON CONFLICT (code_session_id, event_id) DO UPDATE
+             SET relative_path = EXCLUDED.relative_path,
+                 byte_size = EXCLUDED.byte_size,
+                 encoding = EXCLUDED.encoding,
+                 is_binary = EXCLUDED.is_binary,
+                 sha256 = EXCLUDED.sha256,
+                 expires_at = EXCLUDED.expires_at`,
+          [
+            sessionId,
+            eventId,
+            artifactMeta.relativePath.slice(0, 2000),
+            Number(artifactMeta.byteSize ?? 0) || 0,
+            typeof artifactMeta.encoding === 'string'
+              ? artifactMeta.encoding.slice(0, 32)
+              : 'utf-8',
+            artifactMeta.isBinary === true,
+            artifactMeta.sha256.slice(0, 64),
+          ]
+        );
+      }
+
       if (isTerminal) {
+        const nextStatus = locked[0].stop_requested_at
+          ? 'aborted'
+          : kind === 'done'
+            ? 'idle'
+            : 'failed';
         await tx.query(
           `UPDATE code_sessions
-           SET status = $1,
+           SET status = $1::varchar,
+               stop_requested_at = CASE WHEN $1::varchar = 'aborted' THEN NULL ELSE stop_requested_at END,
                external_session_ref = CASE
                  WHEN external_session_ref IS NULL OR external_session_ref = $2
                    THEN COALESCE($2, external_session_ref)
                  ELSE external_session_ref
                END,
                updated_at = NOW()
-           WHERE id = $3 AND status NOT IN ('aborted', 'interrupted_offline')`,
-          [kind === 'done' ? 'idle' : 'failed', extRef, sessionId]
+           WHERE id = $3 AND status NOT IN ('interrupted_offline')`,
+          [nextStatus, extRef, sessionId]
         );
         if (finalText || bufferedEvents.length > 0) {
           await tx.query(
@@ -1110,11 +1363,138 @@ export class WorkerHub {
           );
         }
       }
+
+      // M1 S2：每个带 runId 的持久事件都刷新运行快照，供重连/断线对账读取。
+      const runIdForSnapshot =
+        typeof payload.runId === 'string'
+          ? payload.runId.slice(0, 128)
+          : null;
+      if (runIdForSnapshot) {
+        const runStatus =
+          kind === 'done' ? 'done' : kind === 'error' ? 'error' : 'running';
+        const currentTool =
+          kind === 'tool_call' && safeToolMeta?.name
+            ? safeToolMeta.name.slice(0, 512)
+            : null;
+        await tx.query(
+          `INSERT INTO code_turn_runs
+             (code_session_id, worker_node_id, run_id, status, last_seq, current_tool, started_at, ended_at)
+           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, $4::bigint, $5::text, NOW(),
+                  CASE WHEN $3::varchar IN ('done', 'error') THEN NOW() ELSE NULL END
+             FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+            WHERE s.id = $1::uuid
+           ON CONFLICT (code_session_id, run_id) DO UPDATE
+             SET status = EXCLUDED.status,
+                 last_seq = GREATEST(code_turn_runs.last_seq, EXCLUDED.last_seq),
+                 current_tool = COALESCE(EXCLUDED.current_tool, code_turn_runs.current_tool),
+                 ended_at = CASE
+                   WHEN EXCLUDED.status IN ('done', 'error') THEN NOW()
+                   ELSE code_turn_runs.ended_at
+                 END`,
+          [sessionId, runIdForSnapshot, runStatus, seq, currentTool]
+        );
+        await tx.query(
+          `UPDATE code_sessions
+              SET active_run_id = CASE
+                    WHEN $2::varchar IN ('done', 'error') THEN NULL
+                    ELSE $1::varchar
+                  END,
+                  updated_at = NOW()
+            WHERE id = $3::uuid`,
+          [runIdForSnapshot, runStatus, sessionId]
+        );
+      }
       return { seq, inserted };
     });
 
     if (!persisted) return;
     if (isTerminal) this.sessionBuffers.delete(sessionId);
+
+    // O9 / S8：worker 探测到的能力快照落库；失败只影响展示，不阻塞主事件。
+    if (kind === 'capability_update' && payload.payload && typeof payload.payload === 'object') {
+      const snapshot = sanitizeEventPayload(payload.payload) as Record<string, unknown>;
+      const servers = Array.isArray(snapshot.mcpServers) ? snapshot.mcpServers : [];
+      await this.dbContext
+        .query(
+          `UPDATE code_sessions SET capability_snapshot = $2::jsonb, updated_at = NOW()
+           WHERE id = $1`,
+          [sessionId, JSON.stringify(snapshot)]
+        )
+        .catch(() => undefined);
+      await this.dbContext
+        .query(
+          `UPDATE worker_nodes SET mcp_servers = $1::jsonb, updated_at = NOW()
+           WHERE id = (SELECT worker_node_id FROM authorized_projects p
+                       JOIN code_sessions s ON s.project_id = p.id WHERE s.id = $2)`,
+          [JSON.stringify(servers), sessionId]
+        )
+        .catch(() => undefined);
+    }
+
+    // O9 / S11：MCP 终态写一条脱敏审计；started 不写，eventId 幂等。
+    if (kind === 'tool_call' && payload.payload && typeof payload.payload === 'object') {
+      const tool = (payload.payload as Record<string, unknown>).tool;
+      if (tool && typeof tool === 'object' && !Array.isArray(tool)) {
+        const meta = tool as Record<string, unknown>;
+        const status = meta.status;
+        if (
+          meta.kind === 'mcp' &&
+          (status === 'completed' || status === 'failed' || status === 'cancelled')
+        ) {
+          const serverName =
+            typeof meta.server === 'string' ? meta.server.slice(0, 128) : 'unknown';
+          const toolName =
+            typeof meta.name === 'string' ? meta.name.slice(0, 128) : 'unknown';
+          const sessionRows = await this.dbContext.query<{
+            title: string;
+            project_id: string;
+            actor_user_id: string | null;
+          }>(
+            `SELECT s.title, s.project_id,
+                    (SELECT created_by FROM authorized_projects p2 WHERE p2.id = s.project_id) AS actor_user_id
+             FROM code_sessions s WHERE s.id = $1`,
+            [sessionId]
+          );
+          const session = sessionRows[0];
+          const argumentsPreview = capSummaryDetail(
+            redactSensitiveText(
+              typeof meta.argumentsPreview === 'string' ? meta.argumentsPreview : ''
+            )
+          ).text.slice(0, 2000);
+          const resultPreview = capSummaryDetail(
+            redactSensitiveText(
+              typeof meta.resultPreview === 'string' ? meta.resultPreview : ''
+            )
+          ).text.slice(0, 4000);
+          await this.dbContext
+            .query(
+              `INSERT INTO code_mcp_audit
+                 (code_session_id, session_title, project_id, event_id, server_name, tool_name,
+                  risk, status, duration_ms, arguments_preview, result_preview, actor_user_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+               ON CONFLICT (event_id) DO NOTHING`,
+              [
+                sessionId,
+                session?.title ?? '已删除会话',
+                session?.project_id ?? null,
+                eventId,
+                serverName,
+                toolName,
+                meta.risk === 'read' || meta.risk === 'write' ? meta.risk : 'unknown',
+                status,
+                typeof meta.durationMs === 'number' && meta.durationMs >= 0
+                  ? Math.round(meta.durationMs)
+                  : null,
+                argumentsPreview,
+                resultPreview,
+                session?.actor_user_id ?? null,
+              ]
+            )
+            .catch(() => undefined);
+        }
+      }
+    }
 
     // 原生通道回退显式落库，会话徽标与原因随刷新保留
     const eventPayloadObject =
@@ -1223,9 +1603,124 @@ export class WorkerHub {
       options: Array.isArray(payload.options)
         ? (payload.options as WorkerApprovalInbound['options'])
         : undefined,
+      mcpServer:
+        typeof payload.mcpServer === 'string'
+          ? payload.mcpServer.slice(0, 128)
+          : null,
+      mcpTool:
+        typeof payload.mcpTool === 'string'
+          ? payload.mcpTool.slice(0, 128)
+          : null,
     };
     if (!req.sessionId || !req.workerReqId) return;
+    // M1 S12：只接受当前安装所属会话的审批，避免同名重装旧连接串入。
+    const ownerRows = await this.dbContext.query<{ worker_node_id: string }>(
+      `SELECT p.worker_node_id
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.id = $1`,
+      [req.sessionId]
+    );
+    if (!ownerRows[0] || ownerRows[0].worker_node_id !== this.nodeId) {
+      this.logger.warn(
+        { sessionId: req.sessionId, workerNodeId: this.nodeId },
+        '忽略非当前安装的会话审批请求'
+      );
+      return;
+    }
     await this.hooks.onApprovalRequested?.(req);
+  }
+
+  /** M1 S14：Worker 确认收到派活，队列项 sending → sent */
+  private async handleQueueAck(
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    const sessionId = String(payload.sessionId ?? '');
+    const clientMsgId = String(payload.clientMsgId ?? '');
+    const runId =
+      typeof payload.runId === 'string' ? payload.runId.slice(0, 128) : null;
+    if (!sessionId || !clientMsgId) return;
+    const rows = await this.dbContext.query<{
+      id: string;
+      code_session_id: string;
+    }>(
+      `UPDATE code_send_queue
+          SET status = 'sent', worker_ack_at = NOW(), run_id = $3, updated_at = NOW()
+        WHERE code_session_id = $1 AND client_msg_id = $2
+          AND status IN ('queued', 'sending')
+        RETURNING id, code_session_id`,
+      [sessionId, clientMsgId, runId]
+    );
+    const row = rows[0];
+    if (!row) return;
+    this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
+      sessionId: row.code_session_id,
+      itemId: row.id,
+      clientMsgId,
+      status: 'sent',
+      runId,
+    });
+  }
+
+  /** M1 S7：Worker 确认收到审批决议，更新下发回执并广播 */
+  private async handleApprovalAck(
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    const workerReqId = String(payload.workerReqId ?? '');
+    if (!workerReqId) return;
+    const receivedAt =
+      typeof payload.receivedAt === 'string'
+        ? payload.receivedAt
+        : new Date().toISOString();
+    const rows = await this.dbContext.query<{
+      id: string;
+      code_session_id: string;
+    }>(
+      `UPDATE code_approvals
+          SET delivery_status = 'received', received_at = $2
+        WHERE worker_req_id = $1 AND status <> 'pending'
+        RETURNING id, code_session_id`,
+      [workerReqId, receivedAt]
+    );
+    const row = rows[0];
+    if (!row) return;
+    this.clientHub.broadcastToRole('owner', 'code.approval.delivery', {
+      approvalId: row.id,
+      codeSessionId: row.code_session_id,
+      deliveryStatus: 'received',
+      receivedAt,
+    });
+  }
+
+  /** M1 S6：Worker 报告工具调用撤回，关闭待决审批并广播 */
+  private async handleApprovalWithdrawn(
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    const workerReqId = String(payload.workerReqId ?? '');
+    if (!workerReqId) return;
+    const reason =
+      typeof payload.reason === 'string' && payload.reason.trim()
+        ? payload.reason.trim().slice(0, 500)
+        : '工具调用已撤回';
+    const rows = await this.dbContext.query<{
+      id: string;
+      code_session_id: string;
+    }>(
+      `UPDATE code_approvals
+          SET status = 'withdrawn', delivery_status = 'received',
+              closed_reason = $2, received_at = NOW(), decided_at = NOW()
+        WHERE worker_req_id = $1 AND status = 'pending'
+        RETURNING id, code_session_id`,
+      [workerReqId, reason]
+    );
+    for (const row of rows) {
+      this.clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+        approvalId: row.id,
+        codeSessionId: row.code_session_id,
+        status: 'withdrawn',
+        reason,
+      });
+    }
   }
 
   private async handleQuestionRequested(

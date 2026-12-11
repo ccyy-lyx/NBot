@@ -353,6 +353,12 @@ export class BotScheduleRunner {
       : bot.system_prompt;
     const reply = await streamLlmReply({
       target,
+      dbContext: this.options.db,
+      usageContext: {
+        conversationId: row.conversation_id,
+        botId: bot.id,
+        purpose: 'schedule',
+      },
       messages: [
         { role: 'system', content: system },
         {
