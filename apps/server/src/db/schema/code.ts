@@ -120,7 +120,11 @@ export const codeQuestions = pgTable('code_questions', {
 export const workflowBundleState = pgTable('workflow_bundle_state', {
   id: integer('id').primaryKey(),
   sourcePath: text('source_path').notNull().default('../AICodingWorkFlow/coding_flow'),
+  sourceKind: varchar('source_kind', { length: 16 }).notNull().default('builtin'),
   bundleVersion: varchar('bundle_version', { length: 64 }).notNull(),
+  upstreamRef: varchar('upstream_ref', { length: 128 }),
+  lastCheckedAt: timestamp('last_checked_at', { withTimezone: true }),
+  lastError: text('last_error'),
   skillsJson: jsonb('skills_json').notNull(),
   refreshedAt: timestamp('refreshed_at', { withTimezone: true }).defaultNow().notNull(),
 });

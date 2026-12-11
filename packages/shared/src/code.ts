@@ -633,10 +633,21 @@ export interface CodeAgentHandoffDto {
   createdAt: string;
 }
 
+/** 工作流来源：GitHub 刚拉取 / 本机缓存 / 随仓内置 / 本地源目录 */
+export type WorkflowSourceKind = 'github' | 'cache' | 'builtin' | 'local';
+
 /** 内置工作流快照展示结构 */
 export interface WorkflowBundleDto {
   sourcePath: string;
+  /** 来源类型；旧服务端缺省按 builtin 处理 */
+  sourceKind?: WorkflowSourceKind;
   bundleVersion: string;
+  /** `main@<7 位提交短号>`；非 GitHub 来源为 null */
+  upstreamRef?: string | null;
+  /** 上次检查/切换时间 ISO；从未检查为 null */
+  lastCheckedAt?: string | null;
+  /** 最近一次失败的人话原因；成功为 null */
+  lastError?: string | null;
   skills: WorkflowSkillMeta[];
   refreshedAt: string;
 }

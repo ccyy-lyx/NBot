@@ -17,6 +17,7 @@ import {
   type InjectWorkflowResp,
   type WorkflowBundleDto,
   type WorkflowSkillMeta,
+  type WorkflowSourceKind,
 } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
@@ -25,15 +26,124 @@ import type { WorkerHub } from '../ws/workerHub.js';
 
 interface BundleStateRow {
   source_path: string;
+  source_kind: string | null;
   bundle_version: string;
+  upstream_ref: string | null;
+  last_checked_at: Date | string | null;
+  last_error: string | null;
   skills_json: WorkflowSkillMeta[];
   refreshed_at: Date | string;
+}
+
+interface WorkerWorkflowStatePayload {
+  state?: {
+    sourceKind?: unknown;
+    bundleVersion?: unknown;
+    sourcePath?: unknown;
+    upstreamRef?: unknown;
+    checkedAt?: unknown;
+    lastError?: unknown;
+  };
+  skills?: unknown;
+}
+
+interface WorkflowStateWrite {
+  sourcePath: string;
+  bundleVersion: string;
+  skills: WorkflowSkillMeta[];
+  sourceKind: WorkflowSourceKind;
+  upstreamRef: string | null;
+  lastCheckedAt: string;
+  lastError: string | null;
+  refreshedAt: string;
+}
+
+const WORKFLOW_SOURCE_KINDS: readonly WorkflowSourceKind[] = [
+  'github',
+  'cache',
+  'builtin',
+  'local',
+];
+const BUNDLE_STATE_COLUMNS = `source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at`;
+
+function normalizeSourceKind(value: unknown): WorkflowSourceKind {
+  return typeof value === 'string' &&
+    (WORKFLOW_SOURCE_KINDS as readonly string[]).includes(value)
+    ? (value as WorkflowSourceKind)
+    : 'builtin';
+}
+
+function toIsoString(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : String(value);
+}
+
+function normalizeSkills(value: unknown): WorkflowSkillMeta[] {
+  return Array.isArray(value) && value.length === 10
+    ? (value as WorkflowSkillMeta[])
+    : [...BUILTIN_WORKFLOW_SKILLS];
+}
+
+/** Worker 返回的状态可能来自旧版/异常包；不完整时返回 null 由调用方保留旧版本 */
+function parseWorkerWorkflowState(
+  payload: WorkerWorkflowStatePayload,
+  fallbackSkills: WorkflowSkillMeta[]
+): WorkflowStateWrite | null {
+  const state = payload?.state;
+  if (
+    !state ||
+    typeof state.bundleVersion !== 'string' ||
+    !state.bundleVersion.trim() ||
+    typeof state.sourcePath !== 'string' ||
+    !state.sourcePath.trim()
+  ) {
+    return null;
+  }
+  const sourceKind = normalizeSourceKind(state.sourceKind);
+  const upstreamRef =
+    typeof state.upstreamRef === 'string' && state.upstreamRef.trim()
+      ? state.upstreamRef.slice(0, 128)
+      : null;
+  const checkedAt =
+    typeof state.checkedAt === 'string' && Number.isFinite(Date.parse(state.checkedAt))
+      ? new Date(state.checkedAt).toISOString()
+      : new Date().toISOString();
+  const lastError =
+    typeof state.lastError === 'string' && state.lastError.trim()
+      ? state.lastError.slice(0, 2000)
+      : null;
+  return {
+    sourcePath: state.sourcePath,
+    bundleVersion: state.bundleVersion,
+    skills: normalizeSkills(payload.skills ?? fallbackSkills),
+    sourceKind,
+    upstreamRef,
+    lastCheckedAt: checkedAt,
+    lastError,
+    refreshedAt: new Date().toISOString(),
+  };
+}
+
+/** 把英文/空错误统一成家用人话，避免设置页出现堆栈 */
+function humanWorkflowError(value: unknown): string {
+  const message = value instanceof Error ? value.message : String(value ?? '');
+  return /[\u4e00-\u9fa5]/.test(message)
+    ? message.slice(0, 2000)
+    : '从 GitHub 检查更新失败，请稍后重试，已保留当前版本';
 }
 
 function toBundleDto(row: BundleStateRow): WorkflowBundleDto {
   return {
     sourcePath: row.source_path,
+    sourceKind: normalizeSourceKind(row.source_kind),
     bundleVersion: row.bundle_version,
+    upstreamRef: row.upstream_ref ?? null,
+    lastCheckedAt: toIsoString(row.last_checked_at),
+    lastError: row.last_error ?? null,
     skills:
       Array.isArray(row.skills_json) && row.skills_json.length === 10
         ? row.skills_json
@@ -45,22 +155,56 @@ function toBundleDto(row: BundleStateRow): WorkflowBundleDto {
   };
 }
 
+/** 统一 upsert 单例行；成功/失败都复用同一事务外更新，避免两套 SQL 漂移 */
+async function upsertWorkflowState(
+  dbContext: DbContext,
+  input: WorkflowStateWrite
+): Promise<BundleStateRow> {
+  const rows = await dbContext.query<BundleStateRow & Record<string, unknown>>(
+    `INSERT INTO workflow_bundle_state
+       (id, source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at)
+     VALUES (1, $1, $2, $3, $4, $5::timestamptz, $6, $7::jsonb, $8::timestamptz)
+     ON CONFLICT (id) DO UPDATE
+       SET source_path = EXCLUDED.source_path,
+           source_kind = EXCLUDED.source_kind,
+           bundle_version = EXCLUDED.bundle_version,
+           upstream_ref = EXCLUDED.upstream_ref,
+           last_checked_at = EXCLUDED.last_checked_at,
+           last_error = EXCLUDED.last_error,
+           skills_json = EXCLUDED.skills_json,
+           refreshed_at = EXCLUDED.refreshed_at
+     RETURNING ${BUNDLE_STATE_COLUMNS}`,
+    [
+      input.sourcePath,
+      input.sourceKind,
+      input.bundleVersion,
+      input.upstreamRef,
+      input.lastCheckedAt,
+      input.lastError,
+      JSON.stringify(input.skills),
+      input.refreshedAt,
+    ]
+  );
+  return rows[0];
+}
+
 /** 确保 workflow_bundle_state 单例行已初始化（随仓默认 10 项技能元数据） */
 async function ensureWorkflowBundleRow(
   dbContext: DbContext
 ): Promise<BundleStateRow> {
   const rows = await dbContext.query<BundleStateRow & Record<string, unknown>>(
-    `SELECT source_path, bundle_version, skills_json, refreshed_at
+    `SELECT ${BUNDLE_STATE_COLUMNS}
      FROM workflow_bundle_state WHERE id = 1`
   );
   if (rows[0]) {
     return rows[0];
   }
   const inserted = await dbContext.query<BundleStateRow & Record<string, unknown>>(
-    `INSERT INTO workflow_bundle_state (id, source_path, bundle_version, skills_json)
-     VALUES (1, '../AICodingWorkFlow/coding_flow', 'builtin-v1', $1::jsonb)
+    `INSERT INTO workflow_bundle_state
+       (id, source_path, source_kind, bundle_version, skills_json)
+     VALUES (1, '../AICodingWorkFlow/coding_flow', 'builtin', 'builtin-v1', $1::jsonb)
      ON CONFLICT (id) DO UPDATE SET id = 1
-     RETURNING source_path, bundle_version, skills_json, refreshed_at`,
+     RETURNING ${BUNDLE_STATE_COLUMNS}`,
     [JSON.stringify(BUILTIN_WORKFLOW_SKILLS)]
   );
   return inserted[0];
@@ -82,7 +226,81 @@ export function registerCodeWorkflowRoutes(
     }
   );
 
-  // 2. 从主力电脑本地源目录校验并刷新内置工作流副本（缺任何核心文件均保留原副本不覆盖）
+  // 2. 从固定 GitHub 仓库手动检查更新（Worker 直连；成功才切版本，失败保留旧版本并写原因）
+  app.post(
+    '/api/v1/code/workflows/check-github',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      const current = await ensureWorkflowBundleRow(dbContext);
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Primary development worker is offline',
+          userMessage: '主力电脑离线，请先开机连接后再检查工作流更新',
+        });
+      }
+
+      let payload: WorkerWorkflowStatePayload;
+      try {
+        payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+          'workflow.check_github',
+          {},
+          20000
+        );
+      } catch (err) {
+        const userMessage = humanWorkflowError(err);
+        // 失败只更新“上次检查/失败原因”，保留旧来源、旧版本与上次成功刷新时间
+        await upsertWorkflowState(dbContext, {
+          sourcePath: current.source_path,
+          bundleVersion: current.bundle_version,
+          skills: normalizeSkills(current.skills_json),
+          sourceKind: normalizeSourceKind(current.source_kind),
+          upstreamRef: current.upstream_ref ?? null,
+          lastCheckedAt: new Date().toISOString(),
+          lastError: userMessage,
+          refreshedAt:
+            toIsoString(current.refreshed_at) ?? new Date().toISOString(),
+        });
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: userMessage,
+          userMessage,
+        });
+      }
+
+      const parsed = parseWorkerWorkflowState(
+        payload,
+        normalizeSkills(current.skills_json)
+      );
+      if (!parsed) {
+        const userMessage = '主力电脑返回的工作流状态不完整，已保留当前版本';
+        await upsertWorkflowState(dbContext, {
+          sourcePath: current.source_path,
+          bundleVersion: current.bundle_version,
+          skills: normalizeSkills(current.skills_json),
+          sourceKind: normalizeSourceKind(current.source_kind),
+          upstreamRef: current.upstream_ref ?? null,
+          lastCheckedAt: new Date().toISOString(),
+          lastError: userMessage,
+          refreshedAt:
+            toIsoString(current.refreshed_at) ?? new Date().toISOString(),
+        });
+        throw new AppError({
+          statusCode: 502,
+          code: ErrorCode.INTERNAL_ERROR,
+          message: userMessage,
+          userMessage,
+        });
+      }
+
+      const updated = await upsertWorkflowState(dbContext, parsed);
+      return createSuccess(toBundleDto(updated));
+    }
+  );
+
+  // 3. 从主力电脑本地源目录校验并刷新内置工作流副本（缺任何核心文件均保留原副本不覆盖）
   app.post(
     '/api/v1/code/workflows/refresh',
     { preHandler: [guards.requireOwner] },
@@ -116,14 +334,19 @@ export function registerCodeWorkflowRoutes(
       }
 
       const updated = await dbContext.query<BundleStateRow & Record<string, unknown>>(
-        `INSERT INTO workflow_bundle_state (id, source_path, bundle_version, skills_json, refreshed_at)
-         VALUES (1, $1, $2, $3::jsonb, NOW())
+        `INSERT INTO workflow_bundle_state
+           (id, source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at)
+         VALUES (1, $1, 'local', $2, NULL, NOW(), NULL, $3::jsonb, NOW())
          ON CONFLICT (id) DO UPDATE
            SET source_path = EXCLUDED.source_path,
+               source_kind = 'local',
                bundle_version = EXCLUDED.bundle_version,
+               upstream_ref = NULL,
+               last_checked_at = NOW(),
+               last_error = NULL,
                skills_json = EXCLUDED.skills_json,
                refreshed_at = NOW()
-         RETURNING source_path, bundle_version, skills_json, refreshed_at`,
+         RETURNING ${BUNDLE_STATE_COLUMNS}`,
         [
           refreshed.sourcePath,
           refreshed.bundleVersion,
@@ -134,7 +357,7 @@ export function registerCodeWorkflowRoutes(
     }
   );
 
-  // 2.1 注入只读预览：由 Worker 按当前技能拼接，未上线时明确拒绝，绝不缓存假数据
+  // 3.1 注入只读预览：由 Worker 按当前技能拼接，未上线时明确拒绝，绝不缓存假数据
   app.post(
     '/api/v1/code/workflow/injection-preview',
     { preHandler: [guards.requireOwner] },
@@ -193,7 +416,7 @@ export function registerCodeWorkflowRoutes(
     }
   );
 
-  // 3. 按需将内置工作流安全接入指定已授权项目（必须 confirmed=true，绝不覆盖项目已有同名规则文件）
+  // 4. 按需将内置工作流安全接入指定已授权项目（必须 confirmed=true，绝不覆盖项目已有同名规则文件）
   app.post(
     '/api/v1/code/projects/:id/inject-workflow',
     { preHandler: [guards.requireOwner] },
