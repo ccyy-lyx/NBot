@@ -3,15 +3,25 @@
  * 职责：解密数据库中的服务商 API Key，支持 OpenAI 兼容与 Anthropic 兼容协议的流式与非流式推理，
  * 内置 30 秒真实首包数据超时、流 Reader 安全释放、EOF 尾行刷新与 AbortSignal 中断，所有上游异常均脱敏并附带家人端中文兜底。
  */
+import crypto from 'node:crypto';
 import {
   ErrorCode,
   redactSensitiveText,
   type ChatImageAttachment,
+  type ChatUsagePurpose,
+  type ChatUsageStatus,
   type ProviderKind,
 } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { decryptSecret } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
+import {
+  extractUsageFromPayload,
+  extractUsageFromSsePayload,
+  mergeUsage,
+  recordChatUsage,
+  type LlmUsage,
+} from './chatUsage.js';
 
 /** 外部大模型首包数据超时时间（30 秒，对齐 02 §7） */
 const FIRST_BYTE_TIMEOUT_MS = 30000;
@@ -74,6 +84,16 @@ export interface StreamTurnOptions {
   signal?: AbortSignal;
   onDelta?: (chunk: string) => void;
   firstByteTimeoutMs?: number;
+  /** M1 S18：可选用量账本上下文；缺省不记账 */
+  dbContext?: DbContext;
+  usageContext?: {
+    requestId?: string;
+    userId?: string | null;
+    conversationId?: string | null;
+    botId?: string | null;
+    purpose: ChatUsagePurpose;
+    retryOf?: string | null;
+  };
 }
 
 interface ProviderWithRouteRow {
@@ -168,7 +188,7 @@ export async function resolveModelTarget(
  */
 export async function streamLlmReply(
   options: StreamTurnOptions
-): Promise<{ text: string; aborted: boolean }> {
+): Promise<{ text: string; aborted: boolean; usage: LlmUsage | null }> {
   const {
     target,
     messages,
@@ -176,6 +196,27 @@ export async function streamLlmReply(
     onDelta,
     firstByteTimeoutMs = FIRST_BYTE_TIMEOUT_MS,
   } = options;
+
+  const startedAt = new Date();
+  const requestId = options.usageContext?.requestId ?? crypto.randomUUID();
+  let usageAccum: LlmUsage | null = null;
+  let usageRecorded = false;
+
+  const recordUsage = (status: ChatUsageStatus, errorCode?: string | null) => {
+    if (usageRecorded || !options.dbContext || !options.usageContext) return;
+    usageRecorded = true;
+    void recordChatUsage(options.dbContext, {
+      requestId,
+      providerId: target.providerId,
+      model: target.modelName,
+      ...options.usageContext,
+      usage: usageAccum,
+      status,
+      startedAt,
+      finishedAt: new Date(),
+      errorCode: errorCode ?? null,
+    });
+  };
 
   const controller = new AbortController();
   let timedOut = false;
@@ -185,7 +226,8 @@ export async function streamLlmReply(
   const onExternalAbort = () => controller.abort();
   if (signal) {
     if (signal.aborted) {
-      return { text: '', aborted: true };
+      recordUsage('aborted');
+      return { text: '', aborted: true, usage: usageAccum };
     }
     signal.addEventListener('abort', onExternalAbort, { once: true });
   }
@@ -238,6 +280,7 @@ export async function streamLlmReply(
         model: target.modelName,
         messages: messages.map((m) => toWireMessage(m, false)),
         stream: true,
+        stream_options: { include_usage: true },
       };
     }
 
@@ -267,12 +310,17 @@ export async function streamLlmReply(
     if (contentType.includes('application/json') || !res.body) {
       const data = (await res.json()) as Record<string, unknown>;
       clearFirstByteTimer();
+      usageAccum = mergeUsage(
+        usageAccum,
+        extractUsageFromPayload(data, isAnthropic)
+      );
       const text = extractNonStreamText(data, isAnthropic);
       if (text) {
         accumulated = text;
         onDelta?.(text);
       }
-      return { text: accumulated, aborted: false };
+      recordUsage('success');
+      return { text: accumulated, aborted: false, usage: usageAccum };
     }
 
     // 逐行解析 SSE 流式数据块，并保证 EOF 残余尾行不丢字
@@ -285,6 +333,15 @@ export async function streamLlmReply(
       if (!line.startsWith('data:')) return;
       const payload = line.slice(5).trim();
       if (!payload || payload === '[DONE]') return;
+      try {
+        const parsed = JSON.parse(payload) as Record<string, unknown>;
+        usageAccum = mergeUsage(
+          usageAccum,
+          extractUsageFromSsePayload(parsed, isAnthropic)
+        );
+      } catch {
+        // 非 JSON data 行忽略；正文解析仍走下方 extractSseDelta
+      }
       const delta = extractSseDelta(payload, isAnthropic);
       if (delta) {
         accumulated += delta;
@@ -315,14 +372,18 @@ export async function streamLlmReply(
     }
 
     clearFirstByteTimer();
-    return { text: accumulated, aborted: false };
+    recordUsage('success');
+    return { text: accumulated, aborted: false, usage: usageAccum };
   } catch (err) {
     if (err instanceof AppError) {
+      recordUsage('error', err.code);
       throw err;
     }
     if (signal?.aborted && !timedOut) {
-      return { text: accumulated, aborted: true };
+      recordUsage('aborted');
+      return { text: accumulated, aborted: true, usage: usageAccum };
     }
+    recordUsage('error', ErrorCode.LLM_UNAVAILABLE);
     throw new AppError({
       statusCode: 503,
       code: ErrorCode.LLM_UNAVAILABLE,

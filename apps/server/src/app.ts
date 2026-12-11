@@ -21,6 +21,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
+import { registerUsageRoutes } from './routes/usage.js';
 import { registerCodeApprovalRoutes } from './routes/codeApprovals.js';
 import { registerCodeWorkflowRoutes } from './routes/codeWorkflows.js';
 import {
@@ -415,6 +416,7 @@ export async function createApp(
     runtimeConfig.masterKey
   );
   registerCodeRoutes(app, dbContext, guards, workerHub, codeRoutesOptions);
+  registerUsageRoutes(app, dbContext, guards);
   registerCodeWorkflowRoutes(app, dbContext, guards, workerHub);
 
   // M6 S12：挂载 PostgreSQL 每日加密异地备份与校验恢复服务（全部路由严格仅主人可用）

@@ -133,6 +133,11 @@ export class ConversationTitleService {
         target,
         signal: this.shutdownController.signal,
         firstByteTimeoutMs: this.timeoutMs,
+        dbContext: this.dbContext,
+        usageContext: {
+          conversationId: job.conversation.id,
+          purpose: 'summary',
+        },
         messages: [
           {
             role: 'system',

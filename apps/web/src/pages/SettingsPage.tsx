@@ -8,6 +8,7 @@ import type { WorkflowBundleDto } from '@nbot/shared';
 import { useAuth } from '../context/AuthContext';
 import { BackupSettingsCard } from '../components/BackupSettingsCard';
 import { BotManageCard } from '../components/BotManageCard';
+import { ChatUsageCard } from '../components/ChatUsageCard';
 import { CodeModelSettingsCard } from '../components/CodeModelSettingsCard';
 import { McpSettingsCard } from '../components/McpSettingsCard';
 import { FamilyMemberCard } from '../components/FamilyMemberCard';
@@ -54,15 +55,20 @@ export function SettingsPage({
   const scrollerRef = useRef<HTMLDivElement>(null);
   const sections = useMemo<SettingsSectionLink[]>(() => {
     const memoryLinks: SettingsSectionLink[] = memorySlot
-      ? [{ id: 'settings-memory', label: '记忆与档案' }]
+      ? [
+          { id: 'settings-memory', label: '记忆与档案' },
+          { id: 'settings-usage', label: '用量' },
+        ]
       : isOwner
         ? [
             { id: 'settings-memory', label: '长期记忆' },
             { id: 'settings-profile', label: '成员档案' },
+            { id: 'settings-usage', label: '用量' },
           ]
         : [
             { id: 'settings-memory', label: '我的记忆' },
             { id: 'settings-profile', label: '基础档案' },
+            { id: 'settings-usage', label: '用量' },
           ];
     if (!isOwner) return memoryLinks;
     const ownerLinks: SettingsSectionLink[] = [
@@ -176,6 +182,10 @@ export function SettingsPage({
               </SettingsAnchor>
             </>
           )}
+
+          <SettingsAnchor id="settings-usage">
+            <ChatUsageCard />
+          </SettingsAnchor>
 
           {/* 严禁向家人角色挂载任何技术配置、模型源、助手管理或成员管理组件 */}
           {isOwner && (

@@ -209,7 +209,7 @@ export class GroupOrchestrator {
 
     // 严格按可见性过滤群内可用助手：含普通家人时物理排除 owner_only 助手
     const groupBots = await this.dbContext.query<BotDbRow & Record<string, unknown>>(
-      `SELECT b.id, b.name, b.role_desc, b.avatar_color, b.system_prompt, b.visibility,
+      `SELECT b.id, b.name, b.role_desc, b.avatar_color, b.avatar_id, b.system_prompt, b.visibility,
               b.provider_id, b.model_name, b.capabilities, b.archived_at, b.created_at, b.updated_at
        FROM conversation_members cm
        JOIN bots b ON b.id = cm.bot_id
@@ -1050,6 +1050,7 @@ export class GroupOrchestrator {
         botId: bot.id,
         botName: bot.name,
         botColor: bot.avatar_color,
+        botAvatarId: bot.avatar_id,
         delta: emitNow,
       });
     };
@@ -1109,6 +1110,13 @@ export class GroupOrchestrator {
       target,
       messages,
       signal,
+      dbContext: this.dbContext,
+      usageContext: {
+        userId: senderUserId,
+        conversationId: conversation.id,
+        botId: bot.id,
+        purpose: 'group_bot',
+      },
       onDelta: (delta) => {
         if (signal.aborted || !isCurrent()) return;
         if (!streamingStarted) {

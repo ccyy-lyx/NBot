@@ -5,6 +5,7 @@
 export * from './common.js';
 export * from './auth.js';
 export * from './chat.js';
+export * from './usage.js';
 export * from './modelCapability.js';
 export * from './memory.js';
 export * from './codingFlowCatalog.js';

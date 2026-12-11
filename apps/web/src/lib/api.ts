@@ -19,6 +19,8 @@ import {
   type ChatMessageDto,
   type CodeApprovalDecision,
   type CodeApprovalDto,
+  type ChatUsageListDto,
+  type ChatUsageStatsDto,
   type CodeAgentCapabilitiesDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
@@ -823,6 +825,39 @@ export class NBotApiClient {
     sessionId: string
   ): Promise<{ items: CodeMessageDto[] }> {
     return this.request(`/api/v1/code/sessions/${sessionId}/messages`);
+  }
+
+  /** M1 S18/S19：Chat Token 用量 */
+  public getChatUsage(params?: {
+    from?: string;
+    to?: string;
+    model?: string;
+    purpose?: string;
+    before?: string;
+    limit?: number;
+  }): Promise<ChatUsageListDto> {
+    const sp = new URLSearchParams();
+    if (params?.from) sp.set('from', params.from);
+    if (params?.to) sp.set('to', params.to);
+    if (params?.model) sp.set('model', params.model);
+    if (params?.purpose) sp.set('purpose', params.purpose);
+    if (params?.before) sp.set('before', params.before);
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    return this.request(`/api/v1/usage/chat${qs ? `?${qs}` : ''}`);
+  }
+
+  public getChatUsageSummary(params?: {
+    from?: string;
+    to?: string;
+  }): Promise<ChatUsageStatsDto> {
+    const sp = new URLSearchParams();
+    if (params?.from) sp.set('from', params.from);
+    if (params?.to) sp.set('to', params.to);
+    const qs = sp.toString();
+    return this.request(
+      `/api/v1/usage/chat/summary${qs ? `?${qs}` : ''}`
+    );
   }
 
   /** M1 S2/S4：会话状态快照，重连/回前台对账第一跳 */
