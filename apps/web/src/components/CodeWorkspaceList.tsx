@@ -13,6 +13,7 @@ import {
   FolderPlus,
   MoreHorizontal,
   Plus,
+  RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -75,6 +76,8 @@ export interface CodeWorkspaceListProps {
   onNewSession: (projectId?: string) => void;
   onAddWorkspace: () => void;
   onInjectWorkflow: (projectId: string) => Promise<void>;
+  /** 打开「升级已接入工作流」预览弹窗 */
+  onUpgradeWorkflow?: (projectId: string) => void;
   onRemoveWorkspace: (projectId: string) => Promise<void>;
   /** 归档 / 删除 / 复制会话 ID */
   onArchiveSession?: (sessionId: string) => void;
@@ -95,6 +98,7 @@ export function CodeWorkspaceList({
   onNewSession,
   onAddWorkspace,
   onInjectWorkflow,
+  onUpgradeWorkflow,
   onRemoveWorkspace,
   onArchiveSession,
   onDeleteSession,
@@ -372,6 +376,23 @@ export function CodeWorkspaceList({
                       <FolderGit2 size={12} />
                       <span>接入工作流到项目</span>
                     </button>
+                    {onUpgradeWorkflow ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-nav-action="upgrade-workflow"
+                        disabled={offline}
+                        title={offline ? offlineHint : undefined}
+                        onClick={() => {
+                          setMenuWorkspaceId(null);
+                          onUpgradeWorkflow(workspace.id);
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <RefreshCw size={12} />
+                        <span>升级已接入工作流</span>
+                      </button>
+                    ) : null}
                     <div
                       className="h-px mx-2 my-1"
                       style={{ backgroundColor: 'var(--border)' }}

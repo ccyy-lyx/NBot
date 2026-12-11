@@ -80,6 +80,7 @@ import {
   type UserSummary,
   type VoiceTranscribeResp,
   type WorkflowBundleDto,
+  type WorkflowUpgradeReport,
 } from '@nbot/shared';
 
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -1040,6 +1041,30 @@ export class NBotApiClient {
     return this.request(`/api/v1/code/projects/${projectId}/inject-workflow`, {
       method: 'POST',
       body: JSON.stringify({ confirmed: true }),
+    });
+  }
+
+  /** 只读生成工作流升级预览，不写项目、不写清单 */
+  public previewCodeWorkflowUpgrade(
+    projectId: string
+  ): Promise<WorkflowUpgradeReport> {
+    return this.request(
+      `/api/v1/code/projects/${projectId}/workflow-upgrade/preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+  }
+
+  /** 确认执行工作流升级；expectedBundleVersion 必须来自预览结果 */
+  public applyCodeWorkflowUpgrade(
+    projectId: string,
+    expectedBundleVersion: string
+  ): Promise<WorkflowUpgradeReport> {
+    return this.request(`/api/v1/code/projects/${projectId}/workflow-upgrade`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true, expectedBundleVersion }),
     });
   }
 
