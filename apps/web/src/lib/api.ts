@@ -43,6 +43,7 @@ import {
   type CodeSessionCreateReq,
   type CodeSessionDto,
   type CodeSessionSettingsReq,
+  type CodeContextScanDto,
   type CodeSessionStateDto,
   type CodeSessionSwitchAgentReq,
   type CodeStreamReplayDto,
@@ -923,6 +924,11 @@ export class NBotApiClient {
     sessionId: string
   ): Promise<CodeSessionStateDto> {
     return this.request(`/api/v1/code/sessions/${sessionId}/state`);
+  }
+
+  /** B3-8：仓库规则文件只读扫描（Worker 本地执行） */
+  public getCodeContext(sessionId: string): Promise<CodeContextScanDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/context`);
   }
 
   public sendCodeMessage(

@@ -477,6 +477,20 @@ export interface CodeCapabilitySnapshotDto {
   probedAt?: string | null;
 }
 
+/** B3-8：仓库规则文件清单（只读扫描，不上传内容） */
+export interface CodeContextFileDto {
+  path: string;
+  relativePath: string;
+  size: number;
+  mtime: string;
+}
+
+export interface CodeContextScanDto {
+  cwd: string;
+  files: CodeContextFileDto[];
+  scannedAt: string;
+}
+
 /** O9 / S10：工作区 MCP 策略 */
 export interface CodeMcpPolicyDto {
   mode: CodeMcpPolicyMode;

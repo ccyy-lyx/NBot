@@ -679,6 +679,11 @@ export function CodeThread({
                     ? async () => (await api.listCodeMcpServers()).items
                     : undefined
                 }
+                onLoadContext={
+                  api
+                    ? async () => api.getCodeContext(activeSession.id)
+                    : undefined
+                }
               />
             </>
           )}
@@ -1335,6 +1340,11 @@ export function CodeThread({
                 onLoadServers={
                   api
                     ? async () => (await api.listCodeMcpServers()).items
+                    : undefined
+                }
+                onLoadContext={
+                  api
+                    ? async () => api.getCodeContext(activeSession.id)
                     : undefined
                 }
               />

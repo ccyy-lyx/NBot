@@ -38,6 +38,7 @@ import { SessionManager } from './runtime/sessionManager.js';
 import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
+import { scanContextFiles } from './runtime/contextFiles.js';
 import { AttachmentStore } from './runtime/attachments.js';
 import {
   fetchGithubWorkflowSnapshot,
@@ -1621,6 +1622,31 @@ export class WorkerClient {
           ok: true,
           data: capabilities,
         });
+        return;
+      }
+
+      if (method === 'code.context_scan') {
+        try {
+          const cwd = this.pathGuard.assertAuthorized(
+            String(params.cwd ?? '')
+          );
+          const result = await scanContextFiles(cwd);
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data: result,
+          });
+        } catch (error) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: `仓库规则扫描失败：${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          });
+        }
         return;
       }
 

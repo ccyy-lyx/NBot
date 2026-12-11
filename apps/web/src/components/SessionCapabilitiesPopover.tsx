@@ -5,6 +5,7 @@
 import { CheckCircle2, ChevronDown, RefreshCw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type {
+  CodeContextScanDto,
   CodeMcpServerDto,
   CodeSessionDto,
   CodeWorkflowMode,
@@ -32,14 +33,19 @@ const PERMISSION_LABELS: Record<string, string> = {
 export function SessionCapabilitiesPopover({
   session,
   onLoadServers,
+  onLoadContext,
 }: {
   session: CodeSessionDto;
   onLoadServers?: () => Promise<CodeMcpServerDto[]>;
+  onLoadContext?: () => Promise<CodeContextScanDto>;
 }) {
   const [open, setOpen] = useState(false);
   const [servers, setServers] = useState<CodeMcpServerDto[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [context, setContext] = useState<CodeContextScanDto | null>(null);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextError, setContextError] = useState<string | null>(null);
   const [showAllSkills, setShowAllSkills] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const isCompact = useIsCompactViewport();
@@ -60,9 +66,25 @@ export function SessionCapabilitiesPopover({
     }
   };
 
+  const refreshContext = async () => {
+    if (!onLoadContext) return;
+    setContextLoading(true);
+    setContextError(null);
+    try {
+      setContext(await onLoadContext());
+    } catch (err) {
+      setContextError(
+        err instanceof Error ? err.message : '读取仓库规则失败'
+      );
+    } finally {
+      setContextLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (!open) return;
     void refresh();
+    void refreshContext();
     const onMouseDown = (event: MouseEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
@@ -164,6 +186,69 @@ export function SessionCapabilitiesPopover({
             ))}
           </ul>
         )}
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between">
+          <b>仓库规则 · {context?.files.length ?? 0}</b>
+          <button
+            type="button"
+            onClick={() => void refreshContext()}
+            disabled={contextLoading}
+            className="inline-flex items-center gap-1 text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+            style={{ color: 'var(--link-blue)' }}
+          >
+            <RefreshCw
+              size={10}
+              className={contextLoading ? 'animate-spin' : ''}
+            />
+            {contextLoading ? '读取中…' : '刷新'}
+          </button>
+        </div>
+        {!onLoadContext ? (
+          <div
+            className="rounded-xl px-2.5 py-2"
+            style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--muted)' }}
+          >
+            当前入口未接入仓库规则扫描
+          </div>
+        ) : contextError ? (
+          <div
+            className="rounded-xl px-2.5 py-2"
+            style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
+          >
+            {contextError}
+          </div>
+        ) : !context || context.files.length === 0 ? (
+          <div
+            className="rounded-xl px-2.5 py-2"
+            style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--muted)' }}
+          >
+            {contextLoading
+              ? '正在扫描…'
+              : '未发现 AGENTS.md / CLAUDE.md / .cursor/rules 等规则文件'}
+          </div>
+        ) : (
+          <ul className="flex flex-col gap-1">
+            {context.files.map((file) => (
+              <li key={file.path} className="flex items-center gap-1.5 truncate">
+                <CheckCircle2 size={10} style={{ color: 'var(--green)' }} />
+                <span className="truncate" title={file.path}>
+                  {file.relativePath}
+                </span>
+                <span
+                  className="ml-auto shrink-0"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  {Math.max(1, Math.round(file.size / 1024))}KB
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="text-[10px]" style={{ color: 'var(--muted)' }}>
+          只读展示；不会把规则文件内容上传到 Hub。
+        </p>
       </div>
 
       {snapshot?.reason && (
