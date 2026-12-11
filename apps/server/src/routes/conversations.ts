@@ -44,6 +44,7 @@ import {
   maybeSummarizeConversation,
   searchChatMessages,
 } from '../services/chatSummary.js';
+import { buildLinkContext } from '../services/chatLinkReader.js';
 import { buildChatSearchSupplement } from '../services/webSearch.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import { toBotDto, type BotDbRow } from './bots.js';
@@ -1679,6 +1680,8 @@ export function registerConversationRoutes(
                 trimmed
               );
               if (searchBlock) systemPrompt = `${systemPrompt}\n\n${searchBlock}`;
+              const linkBlock = await buildLinkContext(trimmed);
+              if (linkBlock) systemPrompt = `${systemPrompt}\n\n${linkBlock}`;
             }
 
             const { summary, rows: historyRows } = await loadSummaryContext(

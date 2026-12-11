@@ -37,6 +37,7 @@ import {
   loadSummaryContext,
   maybeSummarizeConversation,
 } from './chatSummary.js';
+import { buildLinkContext } from './chatLinkReader.js';
 import { buildChatSearchSupplement } from './webSearch.js';
 import type { MemoryExtractor } from './memoryExtractor.js';
 
@@ -978,6 +979,8 @@ export class GroupOrchestrator {
         userMessage.content
       );
       if (searchBlock) systemParts.push(searchBlock);
+      const linkBlock = await buildLinkContext(userMessage.content);
+      if (linkBlock) systemParts.push(linkBlock);
     }
 
     const { summary, rows: historyRows } = await loadSummaryContext(
