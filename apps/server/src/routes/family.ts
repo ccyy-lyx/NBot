@@ -62,17 +62,35 @@ export function registerFamilyRoutes(
   clientHub: ClientHub,
   purgeHooks: UserPurgeHook[]
 ): void {
-  // 列出全部家庭邀请码（仅主人）
+  // 列出家庭邀请码（仅主人）：默认只返回当前可用；includeHistory=1 才返回历史记录
   app.get(
     '/api/v1/family/invites',
     { preHandler: [guards.requireOwner] },
-    async () => {
+    async (request) => {
+      const query = request.query as { includeHistory?: string };
+      const includeHistory = query.includeHistory === '1';
       const rows = await dbContext.query<InviteDbRow & Record<string, unknown>>(
         `SELECT id, code, max_uses, used_count, expires_at, revoked_at, created_at
          FROM family_invites
+         ${
+           includeHistory
+             ? ''
+             : 'WHERE revoked_at IS NULL AND used_count < max_uses AND expires_at > NOW()'
+         }
          ORDER BY created_at DESC`
       );
-      return createSuccess({ items: rows.map(toInviteSummary) });
+      const historyRows = await dbContext.query<{ exists: boolean }>(
+        `SELECT EXISTS(
+           SELECT 1 FROM family_invites
+           WHERE revoked_at IS NOT NULL
+              OR used_count >= max_uses
+              OR expires_at <= NOW()
+         ) AS exists`
+      );
+      return createSuccess({
+        items: rows.map(toInviteSummary),
+        hasHistory: historyRows[0]?.exists === true,
+      });
     }
   );
 
@@ -123,17 +141,26 @@ export function registerFamilyRoutes(
     }
   );
 
-  // 查看家庭成员列表（仅主人；严禁返回 password_hash）
+  // 查看家庭成员列表（仅主人；默认隐藏已移除；includeRemoved=1 才返回历史记录；严禁返回 password_hash）
   app.get(
     '/api/v1/family/members',
     { preHandler: [guards.requireOwner] },
-    async () => {
+    async (request) => {
+      const query = request.query as { includeRemoved?: string };
+      const includeRemoved = query.includeRemoved === '1';
       const rows = await dbContext.query<UserRow & Record<string, unknown>>(
         `SELECT id, username, display_name, NULL::text AS password_hash, role, status, token_version, avatar_color, created_at
          FROM users
+         ${includeRemoved ? '' : "WHERE status <> 'removed'"}
          ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC`
       );
-      return createSuccess({ items: rows.map(toUserSummary) });
+      const historyRows = await dbContext.query<{ exists: boolean }>(
+        `SELECT EXISTS(SELECT 1 FROM users WHERE status = 'removed') AS exists`
+      );
+      return createSuccess({
+        items: rows.map(toUserSummary),
+        hasHistory: historyRows[0]?.exists === true,
+      });
     }
   );
 

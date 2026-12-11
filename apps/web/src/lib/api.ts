@@ -328,8 +328,12 @@ export class NBotApiClient {
     return this.request('/api/v1/auth/me');
   }
 
-  public listInvites(): Promise<{ items: InviteSummary[] }> {
-    return this.request('/api/v1/family/invites');
+  public listInvites(
+    includeHistory = false
+  ): Promise<{ items: InviteSummary[]; hasHistory?: boolean }> {
+    return this.request(
+      `/api/v1/family/invites${includeHistory ? '?includeHistory=1' : ''}`
+    );
   }
 
   public createInvite(
@@ -347,8 +351,12 @@ export class NBotApiClient {
     });
   }
 
-  public listMembers(): Promise<{ items: UserSummary[] }> {
-    return this.request('/api/v1/family/members');
+  public listMembers(
+    includeRemoved = false
+  ): Promise<{ items: UserSummary[]; hasHistory?: boolean }> {
+    return this.request(
+      `/api/v1/family/members${includeRemoved ? '?includeRemoved=1' : ''}`
+    );
   }
 
   public disableMember(

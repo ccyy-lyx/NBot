@@ -437,7 +437,7 @@
    | 同上 | `favorite_models` | jsonb | 必填；默认 `[]` | 6.1 |
    | 同上 | `model_order` | jsonb | 必填；默认 `[]` | 6.1 |
    | 同上 | `revision` | integer | 必填；默认 1；每次写 +1 | 6.1 |
-   | `PUT /model-preferences` | `expectedRevision` | integer | 可选；不匹配返回 409 + 最新行 | 6.2 C3 |
+   | `PUT /model-preferences` | `expectedRevision` | integer | 可选；不匹配返回 409 统一错误，前端重新读取最新偏好 | 6.2 C3 |
    | capabilities 响应 | `hidden/favorite/order` | `boolean/boolean/number` | 按当前用户计算；不写回全局缓存 | 6.2 C2 |
    | `POST claude/manifest/refresh` | `version` | string | 可选；返回新版本/失败原因 | 6.2 C10 |
 
@@ -447,7 +447,7 @@
 6. **验收断言与测试接缝**：
    - **前提** 无偏好记录；**操作** `GET /model-preferences`；**预期** 7 个助手空数组 + `revision=0`。
    - **前提** `PUT` 隐藏/收藏/排序；**操作** 再次 GET；**预期** 原样返回；capabilities 响应带 `hidden/favorite/order`。
-   - **前提** 两端同时改，第二端带旧 `expectedRevision`；**操作** PUT；**预期** 409 + 最新行；不覆盖第一端。
+   - **前提** 两端同时改，第二端带旧 `expectedRevision`；**操作** PUT；**预期** 409 统一错误后重新读取最新行；不覆盖第一端。
    - **前提** Claude 清单刷新成功/失败；**操作** POST；**预期** 成功返回新版本，失败保留内置快照 + 原因。
 7. **验证命令与证据边界**：
    - `[自动]` `[待核实]` `npm run typecheck --workspace @nbot/server`。
