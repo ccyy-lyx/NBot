@@ -25,10 +25,10 @@
 
 | 编号 | 模块 | 切片 | 仓库/端 | 前置 | 做完能看到/点到什么 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| S1 | M1 升级判定 | Worker 分类/预览/执行 + 清单 + RPC | shared + Worker | — | 单元测试覆盖新增/更新/已是新版/已修改/无清单/上游移除/失败/幂等/版本不一致/路径穿越；预览不写盘 | 自测通过 | 2026-12-11：`npx vitest run packages/worker/tests/workflowUpgrade.test.ts` → 7 用例通过；shared/worker typecheck 与全仓 lint 通过 |
-| S2 | M1 清单与接口 | Hub 表/迁移 + 预览/执行 API | Server | S1 | preview 不写库；apply 写清单；版本冲突/并发 409；旧接口兼容 | 自测通过 | 2026-12-11：`npx vitest run apps/server/tests/codeWorkflowUpgrade.test.ts` → 7 用例通过；旧 inject/GitHub/预览回归 19 用例通过；server typecheck 与全仓 lint 通过 |
+| S1 | M1 升级判定 | Worker 分类/预览/执行 + 清单 + RPC | shared + Worker | — | 单元测试覆盖新增/更新/已是新版/已修改/无清单/上游移除/失败/幂等/版本不一致/路径穿越；预览不写盘 | 自测通过 | 2026-12-11：`npx vitest run packages/worker/tests/workflowUpgrade.test.ts` → 8 用例通过；shared/worker typecheck 与全仓 lint 通过 |
+| S2 | M1 清单与接口 | Hub 表/迁移 + 预览/执行 API | Server | S1 | preview 不写库；apply 写清单；版本冲突/并发 409；旧接口兼容 | 自测通过 | 2026-12-11：`npx vitest run apps/server/tests/codeWorkflowUpgrade.test.ts` → 8 用例通过；旧 inject/GitHub/预览回归 19 用例通过；server typecheck 与全仓 lint 通过 |
 | S3 | M2 用户入口 | 工作区菜单 + 预览/结果弹窗 | Web | S2 | 先看分类再确认；无更新/无清单/版本冲突状态明确；390px 不溢出 | 自测通过 | 2026-12-11：`npx vitest run apps/web/tests/workflowUpgradeModal.test.tsx` → 7 用例通过；离线/会话/工作区回归 13 用例通过；web typecheck 与全仓 lint 通过 |
-| S4 | M3 收口 | 集成回归 + 真机/文档 | 全仓/文档 | S1–S3 | 全量测试通过；真实项目手改不被覆盖、未改能升级；清单落库；提测文档 | 自测通过（待人工验收） | 2026-12-11：`npm test` 96 文件 / 478 用例通过；typecheck/lint/build 通过；真实目录脚本验证手改保护、未改升级、移除保留、幂等；提测快照与人工清单已落盘 |
+| S4 | M3 收口 | 集成回归 + 真机/文档 | 全仓/文档 | S1–S3 | 全量测试通过；真实项目手改不被覆盖、未改能升级；清单落库；提测文档 | 自测通过（待人工验收） | 2026-12-11：`npm test` 96 文件 / 480 用例通过；typecheck/lint/build 通过；真实目录脚本验证手改保护、未改升级、移除保留、幂等；提测快照与人工清单已落盘 |
 
 ### 2.2 断点续跑
 

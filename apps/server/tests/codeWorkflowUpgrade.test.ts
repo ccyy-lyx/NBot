@@ -192,6 +192,45 @@ describe('S2 工作流项目升级接口', () => {
     expect(await injectionRows(app, projectId)).toHaveLength(0);
   });
 
+  it('清单中的穿越路径与非法哈希不会传给 Worker', async () => {
+    const { bundle: app, ownerToken, projectId } = await setupApp();
+    await app.dbContext.query(
+      `INSERT INTO code_workflow_injections
+         (project_id, bundle_version, manifest_json)
+       VALUES ($1, $2, $3::jsonb)`,
+      [
+        projectId,
+        'cf-old-version',
+        JSON.stringify({
+          '../evil.md': 'a'.repeat(64),
+          'AGENTS.md': 'not-a-hash',
+          '.agents/skills/wf-plan/SKILL.md': 'b'.repeat(64),
+        }),
+      ]
+    );
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    const rpc = vi
+      .spyOn(app.workerHub, 'callWorkerRpc')
+      .mockResolvedValue(PREVIEW_REPORT);
+
+    const res = await app.app.inject({
+      method: 'POST',
+      url: `/api/v1/code/projects/${projectId}/workflow-upgrade/preview`,
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(rpc).toHaveBeenCalledWith(
+      'workflow.upgrade_preview',
+      {
+        targetDir: 'D:/works/demo-repo',
+        previousManifest: {
+          '.agents/skills/wf-plan/SKILL.md': 'b'.repeat(64),
+        },
+      },
+      15000
+    );
+  });
+
   it('预览会携带上次清单；执行成功后写回版本与文件哈希', async () => {
     const { bundle: app, ownerToken, projectId } = await setupApp();
     await app.dbContext.query(

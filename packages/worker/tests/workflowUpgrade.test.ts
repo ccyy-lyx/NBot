@@ -276,4 +276,25 @@ describe('S1 工作流项目升级', () => {
       preview.files.some((file) => file.path.includes('evil'))
     ).toBe(false);
   });
+
+  it('目标子目录是指向项目外的符号链接时拒绝升级', () => {
+    const source = makeDir('source');
+    const target = makeDir('target');
+    const outside = makeDir('outside');
+    createWorkflowFixture(source);
+    const linkPath = path.join(target, '.agents');
+    try {
+      fs.symlinkSync(
+        outside,
+        linkPath,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+    } catch {
+      // 当前环境不允许创建符号链接时跳过，生产环境仍由真实路径校验兜底
+      return;
+    }
+    expect(() =>
+      previewWorkflowUpgrade(upgradeParams(source, target, {}))
+    ).toThrow(/符号链接/);
+  });
 });

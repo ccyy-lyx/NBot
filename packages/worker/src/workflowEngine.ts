@@ -20,7 +20,7 @@ import {
   type WorkflowUpgradeFileReport,
   type WorkflowUpgradeReport,
 } from '@nbot/shared';
-import type { PathGuard } from './pathGuard.js';
+import { resolveCanonicalPath, type PathGuard } from './pathGuard.js';
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -457,7 +457,7 @@ function normalizePreviousManifest(
   return result;
 }
 
-/** 解析目标文件路径并确保它在项目目录内 */
+/** 解析目标文件路径并确保它在项目目录内（含符号链接真实路径） */
 function resolveUpgradeTarget(
   targetDir: string,
   relativePath: string
@@ -468,6 +468,20 @@ function resolveUpgradeTarget(
     throw new WorkflowUpgradeError(
       'WORKFLOW_UPGRADE_PATH_TRAVERSAL',
       `升级目标越出项目目录，已拒绝：${relativePath}`
+    );
+  }
+  // 目录或文件本身可能是符号链接：按真实路径再校验一次，防止借软链写到项目外
+  const canonicalRelative = path.relative(
+    resolveCanonicalPath(targetDir),
+    resolveCanonicalPath(full)
+  );
+  if (
+    canonicalRelative.startsWith('..') ||
+    path.isAbsolute(canonicalRelative)
+  ) {
+    throw new WorkflowUpgradeError(
+      'WORKFLOW_UPGRADE_PATH_TRAVERSAL',
+      `升级目标通过符号链接越出项目目录，已拒绝：${relativePath}`
     );
   }
   return full;

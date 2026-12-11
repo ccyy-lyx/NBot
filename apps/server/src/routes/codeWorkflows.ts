@@ -288,6 +288,23 @@ interface WorkflowInjectionState {
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
 const WORKFLOW_UPGRADE_VERSION_CODE = 'WORKFLOW_UPGRADE_VERSION_CHANGED';
 
+/** 清单只接受顶层 AGENTS.md 与 .agents/ 下安全相对路径，防止异常数据进入分类 */
+function isManagedManifestPath(filePath: string): boolean {
+  if (filePath !== 'AGENTS.md' && !filePath.startsWith('.agents/')) {
+    return false;
+  }
+  if (filePath.includes('\\') || filePath.includes('\u0000')) return false;
+  return filePath
+    .split('/')
+    .every(
+      (segment) =>
+        Boolean(segment) &&
+        segment !== '.' &&
+        segment !== '..' &&
+        !/[<>:"|?*]/.test(segment)
+    );
+}
+
 /** 只保留“受管相对路径 → SHA-256”，防止异常清单污染分类与落库 */
 function normalizeInjectionManifest(value: unknown): Record<string, string> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -297,7 +314,7 @@ function normalizeInjectionManifest(value: unknown): Record<string, string> {
   )) {
     if (
       typeof filePath === 'string' &&
-      filePath.length > 0 &&
+      isManagedManifestPath(filePath) &&
       typeof hash === 'string' &&
       SHA256_HEX_PATTERN.test(hash)
     ) {
