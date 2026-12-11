@@ -715,6 +715,7 @@ export function injectWorkflowSafely(params: {
   const allFiles = listAllowedWorkflowFiles(srcRoot);
   const copiedFiles: string[] = [];
   const skippedExistingFiles: string[] = [];
+  const manifest: Record<string, string> = {};
 
   for (const rel of allFiles) {
     const srcFile = path.join(srcRoot, rel);
@@ -723,10 +724,17 @@ export function injectWorkflowSafely(params: {
       skippedExistingFiles.push(rel);
       continue;
     }
+    const content = fs.readFileSync(srcFile);
     fs.mkdirSync(path.dirname(dstFile), { recursive: true });
-    fs.copyFileSync(srcFile, dstFile);
+    fs.writeFileSync(dstFile, content);
     copiedFiles.push(rel);
+    manifest[rel] = sha256(content);
   }
 
-  return { copiedFiles, skippedExistingFiles };
+  return {
+    copiedFiles,
+    skippedExistingFiles,
+    manifest,
+    bundleVersion: computeWorkflowBundleVersion(srcRoot),
+  };
 }

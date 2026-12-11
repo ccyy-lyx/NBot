@@ -129,9 +129,26 @@ export const workflowBundleState = pgTable('workflow_bundle_state', {
   refreshedAt: timestamp('refreshed_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+/** 已接入项目的工作流升级清单：只记录 NBot 成功写入的文件哈希 */
+export const codeWorkflowInjections = pgTable('code_workflow_injections', {
+  projectId: uuid('project_id')
+    .primaryKey()
+    .references(() => authorizedProjects.id, { onDelete: 'cascade' }),
+  bundleVersion: varchar('bundle_version', { length: 64 }).notNull(),
+  manifestJson: jsonb('manifest_json').notNull().default({}),
+  injectedAt: timestamp('injected_at', { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  createdBy: uuid('created_by').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+});
+
 /** M9：按工作区隔离的「总是允许」规则（只能由一次真实审批的 always_allow 产生） */
-export const codePermissionRules = pgTable('code_permission_rules', {
-  id: uuid('id').defaultRandom().primaryKey(),
+export const codePermissionRules = pgTable('code_permission_rules', {  id: uuid('id').defaultRandom().primaryKey(),
   workerNodeId: uuid('worker_node_id')
     .notNull()
     .references(() => workerNodes.id, { onDelete: 'cascade' }),

@@ -656,6 +656,10 @@ export interface WorkflowBundleDto {
 export interface InjectWorkflowResp {
   copiedFiles: string[];
   skippedExistingFiles: string[];
+  /** 本次成功复制文件的 SHA-256 清单（旧 Worker 不返回，旧客户端可忽略） */
+  manifest?: Record<string, string>;
+  /** 本次写入对应的 bundle 版本（旧 Worker 不返回） */
+  bundleVersion?: string;
 }
 
 /** 已接入项目的工作流升级分类 */

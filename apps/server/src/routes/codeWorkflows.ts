@@ -3,7 +3,8 @@
  * 职责：
  * 1) 返回 10 项带通俗简短描述的工作流下拉元数据（auto + 8 项 wf-* + none）；
  * 2) 手动刷新内置副本时由 Worker 校验源目录必备核心文件，任一缺失即原样保留旧副本并报明缺失项；
- * 3) 按需将工作流接入目标项目时强制二次确认 confirmed=true，并跳过已存在同名规则文件绝不覆盖。
+ * 3) 按需将工作流接入目标项目时强制二次确认 confirmed=true，并跳过已存在同名规则文件绝不覆盖；
+ * 4) 已接入项目按 Hub 清单做预览/确认式安全升级，只覆盖 NBot 写入且未改动的文件。
  */
 import type { FastifyInstance } from 'fastify';
 import {
@@ -14,10 +15,12 @@ import {
   InjectWorkflowReqSchema,
   UuidSchema,
   WorkflowRefreshReqSchema,
+  WorkflowUpgradeApplyReqSchema,
   type InjectWorkflowResp,
   type WorkflowBundleDto,
   type WorkflowSkillMeta,
   type WorkflowSourceKind,
+  type WorkflowUpgradeReport,
 } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
@@ -269,6 +272,163 @@ async function ensureWorkflowBundleRow(
   return inserted[0];
 }
 
+interface WorkflowInjectionRow {
+  project_id: string;
+  bundle_version: string;
+  manifest_json: unknown;
+  injected_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface WorkflowInjectionState {
+  bundleVersion: string;
+  manifest: Record<string, string>;
+}
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+const WORKFLOW_UPGRADE_VERSION_CODE = 'WORKFLOW_UPGRADE_VERSION_CHANGED';
+
+/** 只保留“受管相对路径 → SHA-256”，防止异常清单污染分类与落库 */
+function normalizeInjectionManifest(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const manifest: Record<string, string> = {};
+  for (const [filePath, hash] of Object.entries(
+    value as Record<string, unknown>
+  )) {
+    if (
+      typeof filePath === 'string' &&
+      filePath.length > 0 &&
+      typeof hash === 'string' &&
+      SHA256_HEX_PATTERN.test(hash)
+    ) {
+      manifest[filePath] = hash.toLowerCase();
+    }
+  }
+  return manifest;
+}
+
+async function loadWorkflowInjection(
+  dbContext: DbContext,
+  projectId: string
+): Promise<WorkflowInjectionState | null> {
+  const rows = await dbContext.query<
+    WorkflowInjectionRow & Record<string, unknown>
+  >(
+    `SELECT project_id, bundle_version, manifest_json, injected_at, updated_at
+       FROM code_workflow_injections
+      WHERE project_id = $1`,
+    [projectId]
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    bundleVersion: row.bundle_version,
+    manifest: normalizeInjectionManifest(row.manifest_json),
+  };
+}
+
+async function saveWorkflowInjection(
+  dbContext: DbContext,
+  input: {
+    projectId: string;
+    bundleVersion: string;
+    manifest: Record<string, string>;
+    createdBy: string | null;
+  }
+): Promise<void> {
+  await dbContext.query(
+    `INSERT INTO code_workflow_injections
+       (project_id, bundle_version, manifest_json, injected_at, updated_at, created_by)
+     VALUES ($1, $2, $3::jsonb, NOW(), NOW(), $4)
+     ON CONFLICT (project_id) DO UPDATE
+       SET bundle_version = EXCLUDED.bundle_version,
+           manifest_json = EXCLUDED.manifest_json,
+           created_by = COALESCE(EXCLUDED.created_by, code_workflow_injections.created_by),
+           updated_at = NOW()`,
+    [
+      input.projectId,
+      input.bundleVersion,
+      JSON.stringify(input.manifest),
+      input.createdBy,
+    ]
+  );
+}
+
+async function requireAuthorizedProject(
+  dbContext: DbContext,
+  projectId: string
+): Promise<{ id: string; abs_path: string }> {
+  const rows = await dbContext.query<{ id: string; abs_path: string }>(
+    `SELECT id, abs_path FROM authorized_projects WHERE id = $1`,
+    [projectId]
+  );
+  const project = rows[0];
+  if (!project) {
+    throw new AppError({
+      statusCode: 404,
+      code: ErrorCode.NOT_FOUND,
+      message: `Authorized project ${projectId} not found`,
+      userMessage: '未找到该授权项目目录',
+    });
+  }
+  return project;
+}
+
+function workflowWorkerOfflineError(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: ErrorCode.WORKER_OFFLINE,
+    message: 'Primary development worker is offline',
+    userMessage: '主力电脑离线，请先开机连接后再升级工作流',
+  });
+}
+
+/** 把 Worker 升级错误映射为 409 版本冲突或 400 人话失败，不泄露路径/堆栈 */
+function toWorkflowUpgradeAppError(err: unknown): AppError {
+  if (err instanceof AppError) return err;
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const separator = raw.indexOf('|');
+  const code = separator >= 0 ? raw.slice(0, separator) : '';
+  const message = (separator >= 0 ? raw.slice(separator + 1) : raw).trim();
+  if (code === WORKFLOW_UPGRADE_VERSION_CODE) {
+    return new AppError({
+      statusCode: 409,
+      code: ErrorCode.VALIDATION_ERROR,
+      message: raw || 'Workflow bundle changed before apply',
+      userMessage: message || '工作流已更新，请重新预览',
+    });
+  }
+  const safeMessage =
+    !message ||
+    /[\r\n]/.test(message) ||
+    /(Error:|at\s+\S+\s*\(|[A-Za-z]:[\\/]|\\\\[^\\s]+\\)/.test(message)
+      ? '升级工作流失败，请检查主力电脑在线与项目目录权限后重试'
+      : message.slice(0, 300);
+  return new AppError({
+    statusCode: 400,
+    code: ErrorCode.VALIDATION_ERROR,
+    message: raw || 'Workflow upgrade failed',
+    userMessage: safeMessage,
+  });
+}
+
+/** Worker 内存里的当前 bundle 版本；读不到时交给 upgrade 自身再次校验 */
+async function readWorkerBundleVersion(
+  workerHub: WorkerHub
+): Promise<string | null> {
+  try {
+    const payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+      'workflow.state',
+      {},
+      2000
+    );
+    const version = payload?.state?.bundleVersion;
+    return typeof version === 'string' && version.trim() ? version : null;
+  } catch {
+    return null;
+  }
+}
+
 export function registerCodeWorkflowRoutes(
   app: FastifyInstance,
   dbContext: DbContext,
@@ -277,6 +437,8 @@ export function registerCodeWorkflowRoutes(
 ): void {
   // Hub 侧工作流变更单飞：检查、回滚、本地刷新共用，防止 GET 同步用旧状态覆盖新状态
   let workflowMutationInFlight = false;
+  // 项目级升级单飞：同一项目不允许并发预览确认后重复写盘
+  const workflowUpgradeInFlight = new Set<string>();
 
   // 1. 获取 10 项内置工作流元数据列表（仅主人）
   app.get(
@@ -591,19 +753,7 @@ export function registerCodeWorkflowRoutes(
       UuidSchema.parse(id);
       const body = InjectWorkflowReqSchema.parse(request.body);
 
-      const projRows = await dbContext.query<{ id: string; abs_path: string }>(
-        `SELECT id, abs_path FROM authorized_projects WHERE id = $1`,
-        [id]
-      );
-      const proj = projRows[0];
-      if (!proj) {
-        throw new AppError({
-          statusCode: 404,
-          code: ErrorCode.NOT_FOUND,
-          message: `Authorized project ${id} not found`,
-          userMessage: '未找到该授权项目目录',
-        });
-      }
+      const proj = await requireAuthorizedProject(dbContext, id);
 
       try {
         const res = await workerHub.callWorkerRpc<InjectWorkflowResp>(
@@ -613,6 +763,27 @@ export function registerCodeWorkflowRoutes(
             confirmed: body.confirmed,
           }
         );
+        // 新 Worker 会回传本次复制文件的哈希；与旧清单合并，保留此前已记录的受管文件，
+        // 让后续「升级已接入工作流」能安全判断哪些文件仍是 NBot 写入且未改动。
+        if (res.manifest && res.bundleVersion) {
+          try {
+            const existing = await loadWorkflowInjection(dbContext, id);
+            await saveWorkflowInjection(dbContext, {
+              projectId: id,
+              bundleVersion: res.bundleVersion,
+              manifest: {
+                ...(existing?.manifest ?? {}),
+                ...normalizeInjectionManifest(res.manifest),
+              },
+              createdBy: request.authUser?.id ?? null,
+            });
+          } catch (err) {
+            request.log.error(
+              { err },
+              '工作流接入成功但升级清单保存失败，下次升级会按无清单安全跳过'
+            );
+          }
+        }
         return createSuccess(res);
       } catch (err) {
         if (err instanceof AppError) {
@@ -627,6 +798,108 @@ export function registerCodeWorkflowRoutes(
               ? err.message
               : '接入内置工作流失败，请检查主力电脑目录权限',
         });
+      }
+    }
+  );
+
+  // 5. 已接入项目的工作流升级预览（只读：不写项目、不写清单）
+  app.post(
+    '/api/v1/code/projects/:id/workflow-upgrade/preview',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const project = await requireAuthorizedProject(dbContext, id);
+      if (!workerHub.isOnline()) {
+        throw workflowWorkerOfflineError();
+      }
+      const previous = await loadWorkflowInjection(dbContext, id);
+      try {
+        const report = await workerHub.callWorkerRpc<WorkflowUpgradeReport>(
+          'workflow.upgrade_preview',
+          {
+            targetDir: project.abs_path,
+            previousManifest: previous?.manifest ?? {},
+          },
+          15000
+        );
+        return createSuccess(report);
+      } catch (err) {
+        throw toWorkflowUpgradeAppError(err);
+      }
+    }
+  );
+
+  // 6. 确认执行升级：只覆盖 NBot 写入且未改动的文件，成功后写回合清单
+  app.post(
+    '/api/v1/code/projects/:id/workflow-upgrade',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = WorkflowUpgradeApplyReqSchema.parse(request.body ?? {});
+      if (workflowUpgradeInFlight.has(id)) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Workflow upgrade already in progress for this project',
+          userMessage: '该项目正在升级工作流，请稍候',
+        });
+      }
+      workflowUpgradeInFlight.add(id);
+
+      try {
+        const project = await requireAuthorizedProject(dbContext, id);
+        if (!workerHub.isOnline()) {
+          throw workflowWorkerOfflineError();
+        }
+
+        // 预览后工作流可能已更新：先按 Worker 当前版本做一次快速校验，
+        // Worker 在执行时还会再次校验，避免预览与写入不一致。
+        const currentVersion = await readWorkerBundleVersion(workerHub);
+        if (
+          currentVersion &&
+          currentVersion !== body.expectedBundleVersion
+        ) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'Workflow bundle changed before apply',
+            userMessage: '工作流已更新，请重新预览',
+          });
+        }
+
+        const previous = await loadWorkflowInjection(dbContext, id);
+        const report = await workerHub.callWorkerRpc<WorkflowUpgradeReport>(
+          'workflow.upgrade',
+          {
+            targetDir: project.abs_path,
+            previousManifest: previous?.manifest ?? {},
+            expectedBundleVersion: body.expectedBundleVersion,
+          },
+          30000
+        );
+
+        // 清单只记录执行后 Worker 回报的成功写入哈希；保存失败不改变本次文件结果，
+        // 下次预览会按“已是新版”重新对齐清单。
+        try {
+          await saveWorkflowInjection(dbContext, {
+            projectId: id,
+            bundleVersion: report.bundleVersion,
+            manifest: normalizeInjectionManifest(report.manifest),
+            createdBy: request.authUser?.id ?? null,
+          });
+        } catch (err) {
+          request.log.error(
+            { err },
+            '工作流升级成功但清单保存失败，下次升级会按无清单/已是新版安全处理'
+          );
+        }
+        return createSuccess(report);
+      } catch (err) {
+        throw toWorkflowUpgradeAppError(err);
+      } finally {
+        workflowUpgradeInFlight.delete(id);
       }
     }
   );
