@@ -178,6 +178,10 @@ export class WorkerClient {
   private stopped = false;
   private connected = false;
   private readonly activeTurns = new Map<string, AbortController>();
+  /** M1 S3：断线期间暂存持久帧，重连后按原顺序补发；Hub 按 eventId 去重 */
+  private readonly replayBuffer: Array<Record<string, unknown>> = [];
+  private readonly replayKeys = new Set<string>();
+  private static readonly MAX_REPLAY_FRAMES = 2000;
   private lastAgentsStatus: Record<CodeAgentId, CodeAgentStatusDto> | null = null;
   private readonly sessionProjects = new Map<string, string>();
   private readonly sessionPermissionModes = new Map<string, CodePermissionMode>();
@@ -485,12 +489,61 @@ export class WorkerClient {
       socket.terminate();
     }
   }
-  public sendRaw(msg: Record<string, unknown>): boolean {
+  public sendRaw(msg: Record<string, unknown>, allowBuffer = true): boolean {
+    const key = allowBuffer ? this.persistentKey(msg) : null;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (key) this.bufferPersistent(msg, key);
       return false;
     }
     this.ws.send(JSON.stringify(msg));
     return true;
+  }
+
+  /** 只有会改变会话事实的帧才需要断线补发；心跳/RPC 不缓存 */
+  private persistentKey(msg: Record<string, unknown>): string | null {
+    const type = typeof msg.type === 'string' ? msg.type : '';
+    const payload =
+      msg.payload && typeof msg.payload === 'object'
+        ? (msg.payload as Record<string, unknown>)
+        : {};
+    if (type === 'code.stream') {
+      return `${type}:${String(payload.sessionId ?? '')}:${String(payload.eventId ?? '')}`;
+    }
+    if (type === 'code.approval.requested') {
+      return `${type}:${String(payload.workerReqId ?? '')}`;
+    }
+    if (type === 'code.question.requested') {
+      return `${type}:${String(payload.sessionId ?? '')}:${String(payload.reqId ?? '')}`;
+    }
+    if (type === 'code.session_ref') {
+      return `${type}:${String(payload.sessionId ?? '')}`;
+    }
+    return null;
+  }
+
+  private bufferPersistent(msg: Record<string, unknown>, key: string): void {
+    if (this.replayKeys.has(key)) return;
+    this.replayBuffer.push(msg);
+    this.replayKeys.add(key);
+    while (this.replayBuffer.length > WorkerClient.MAX_REPLAY_FRAMES) {
+      const dropped = this.replayBuffer.shift();
+      const droppedKey = dropped ? this.persistentKey(dropped) : null;
+      if (droppedKey) this.replayKeys.delete(droppedKey);
+    }
+  }
+
+  private flushReplayBuffer(): void {
+    const frames = this.replayBuffer.splice(0);
+    this.replayKeys.clear();
+    for (let i = 0; i < frames.length; i += 1) {
+      if (!this.sendRaw(frames[i], false)) {
+        for (let j = i; j < frames.length; j += 1) {
+          const key = this.persistentKey(frames[j]);
+          if (key) this.bufferPersistent(frames[j], key);
+        }
+        break;
+      }
+    }
   }
 
   private abortAllActiveTurns(): void {
@@ -537,6 +590,7 @@ export class WorkerClient {
         });
 
         this.startHeartbeat();
+        this.flushReplayBuffer();
         if (awaitFirstOpen && !settled) {
           settled = true;
           resolve();
@@ -565,13 +619,16 @@ export class WorkerClient {
           clearInterval(this.heartbeatTimer);
           this.heartbeatTimer = null;
         }
-        // 断线兜底红线：立即中止所有在途助手子进程并拒绝全部未放行本地审批 Promise
-        this.abortAllActiveTurns();
-        this.approvalGate.rejectAllOnDisconnect();
-        this.rejectPendingQuestions();
-        void this.sessionManager.closeAll('worker disconnected');
-        this.options.onDisconnectCleanup?.();
-
+        if (this.stopped) {
+          // 优雅停机：立即中止全部在途任务、拒绝挂起审批并关闭会话。
+          this.abortAllActiveTurns();
+          this.approvalGate.rejectAllOnDisconnect();
+          this.rejectPendingQuestions();
+          void this.sessionManager.closeAll('worker stopped');
+          this.options.onDisconnectCleanup?.();
+        }
+        // 非停机断线：保留在途任务与挂起审批，持久帧进入 replay 缓冲，
+        // 等 Hub 宽限期内重连后补发；超过宽限由 Hub 下发 code.abort_session。
         if (!this.stopped) {
           this.scheduleReconnect();
         }

@@ -722,6 +722,28 @@ export class WorkerHub {
       }).catch(() => undefined);
     }
 
+    // M1 S3：宽限已超时的会话在 Worker 重连后取消，避免“Hub 已标中断、Worker 还在跑”。
+    if (this.nodeId && this.socket === socket && socket.readyState === 1) {
+      const staleRows = await this.dbContext.query<{ id: string }>(
+        `SELECT s.id
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+          WHERE p.worker_node_id = $1
+            AND s.status = 'interrupted_offline'
+            AND s.active_run_id IS NOT NULL
+          ORDER BY s.updated_at DESC
+          LIMIT 50`,
+        [this.nodeId]
+      );
+      for (const row of staleRows) {
+        try {
+          this.sendToWorker('code.abort_session', { sessionId: row.id });
+        } catch {
+          // 刚重连瞬间再次掉线时忽略，下一次重连继续对账
+        }
+      }
+    }
+
     // 仅向主人三端推送主机上线状态，绝不推送给普通家人
     this.clientHub.broadcastToRole('owner', 'worker.status', {
       online: true,
@@ -849,6 +871,18 @@ export class WorkerHub {
          WHERE status IN ('running', 'waiting_approval')
          RETURNING id`
       );
+
+      if (interrupted.length > 0) {
+        await this.dbContext
+          .query(
+            `UPDATE code_turn_runs
+                SET status = 'interrupted', ended_at = NOW()
+              WHERE code_session_id = ANY($1::uuid[])
+                AND status IN ('running', 'waiting_approval', 'waiting_question')`,
+            [interrupted.map((row) => row.id)]
+          )
+          .catch(() => undefined);
+      }
 
       for (const row of interrupted) {
         this.sessionBuffers.delete(row.id);
@@ -1107,11 +1141,14 @@ export class WorkerHub {
 
     // 事务内锁定会话行后分配游标：同会话并发帧严格串行，eventId 幂等去重
     const persisted = await this.dbContext.withTransaction(async (tx) => {
-      const locked = await tx.query<{ id: string }>(
-        `SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE`,
+      const locked = await tx.query<{ id: string; status: string }>(
+        `SELECT id, status FROM code_sessions WHERE id = $1 FOR UPDATE`,
         [sessionId]
       );
       if (locked.length === 0) return null;
+      // 宽限超时后会话已标中断：丢弃迟到的非终态补发事件；用户主动中止时只保留终态说明。
+      if (locked[0].status === 'interrupted_offline') return null;
+      if (locked[0].status === 'aborted' && !isTerminal) return null;
 
       const existing = await tx.query<{ seq: string | number }>(
         `SELECT seq FROM code_session_events
