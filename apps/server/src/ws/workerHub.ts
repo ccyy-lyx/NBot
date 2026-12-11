@@ -1215,8 +1215,12 @@ export class WorkerHub {
 
     // 事务内锁定会话行后分配游标：同会话并发帧严格串行，eventId 幂等去重
     const persisted = await this.dbContext.withTransaction(async (tx) => {
-      const locked = await tx.query<{ id: string; status: string }>(
-        `SELECT id, status FROM code_sessions WHERE id = $1 FOR UPDATE`,
+      const locked = await tx.query<{
+        id: string;
+        status: string;
+        stop_requested_at: Date | string | null;
+      }>(
+        `SELECT id, status, stop_requested_at FROM code_sessions WHERE id = $1 FOR UPDATE`,
         [sessionId]
       );
       if (locked.length === 0) return null;
@@ -1288,17 +1292,23 @@ export class WorkerHub {
       }
 
       if (isTerminal) {
+        const nextStatus = locked[0].stop_requested_at
+          ? 'aborted'
+          : kind === 'done'
+            ? 'idle'
+            : 'failed';
         await tx.query(
           `UPDATE code_sessions
-           SET status = $1,
+           SET status = $1::varchar,
+               stop_requested_at = CASE WHEN $1::varchar = 'aborted' THEN NULL ELSE stop_requested_at END,
                external_session_ref = CASE
                  WHEN external_session_ref IS NULL OR external_session_ref = $2
                    THEN COALESCE($2, external_session_ref)
                  ELSE external_session_ref
                END,
                updated_at = NOW()
-           WHERE id = $3 AND status NOT IN ('aborted', 'interrupted_offline')`,
-          [kind === 'done' ? 'idle' : 'failed', extRef, sessionId]
+           WHERE id = $3 AND status NOT IN ('interrupted_offline')`,
+          [nextStatus, extRef, sessionId]
         );
         if (finalText || bufferedEvents.length > 0) {
           await tx.query(

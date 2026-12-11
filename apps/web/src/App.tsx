@@ -2876,12 +2876,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onFallbackCursorAgent={handleFallbackToCursorAgent}
               onAbort={async () => {
                 if (!sid) return;
-                await api.abortCodeSession(sid);
+                const result = await api.abortCodeSession(sid);
                 setCodeSessions((prev) =>
                   prev.map((s) =>
-                    s.id === sid ? { ...s, status: 'aborted' } : s
+                    s.id === sid
+                      ? {
+                          ...s,
+                          status: 'aborted',
+                          stopRequestedAt: result.stopRequestedAt ?? null,
+                        }
+                      : s
                   )
                 );
+                if (result.stopping) {
+                  showToast('正在停止当前任务', '15 秒内请勿重复发送');
+                }
                 setCodeApprovals((prev) =>
                   prev.map((a) =>
                     a.codeSessionId === sid && a.status === 'pending'

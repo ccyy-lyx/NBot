@@ -848,10 +848,17 @@ export class NBotApiClient {
   }
 
   public abortCodeSession(
-    sessionId: string
-  ): Promise<{ aborted: boolean; sessionId: string }> {
+    sessionId: string,
+    options?: { force?: boolean }
+  ): Promise<{
+    aborted: boolean;
+    stopping?: boolean;
+    stopRequestedAt?: string | null;
+    sessionId: string;
+  }> {
     return this.request(`/api/v1/code/sessions/${sessionId}/abort`, {
       method: 'POST',
+      body: JSON.stringify({ force: options?.force === true }),
     });
   }
 

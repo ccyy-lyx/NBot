@@ -598,6 +598,8 @@ export interface CodeSessionDto {
   agentSwitchedAt?: string | null;
   /** 软归档时间；null = 未归档 */
   archivedAt?: string | null;
+  /** M1 S15：用户请求停止时间；15 秒内显示“正在停止” */
+  stopRequestedAt?: string | null;
   /** O9：工作流三模式；历史会话缺省 nbot */
   workflowMode?: CodeWorkflowMode;
   /** O9：联网搜索三态；历史会话缺省 inherit */

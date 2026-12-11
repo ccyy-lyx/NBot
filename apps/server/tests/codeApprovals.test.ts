@@ -303,6 +303,7 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
         method: 'POST',
         url: `/api/v1/code/sessions/${sessId}/abort`,
         headers: { authorization: `Bearer ${ownerToken}` },
+        payload: { force: true },
       });
       expect(sessAbortRes.statusCode).toBe(200);
       const lateApprove = await bundle.app.inject({

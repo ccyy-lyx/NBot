@@ -100,6 +100,7 @@ interface SessionJoinedRow {
   requested_permission_mode: CodePermissionMode | null;
   effective_permission_mode: CodePermissionMode | null;
   archived_at: Date | string | null;
+  stop_requested_at?: Date | string | null;
   /** O9：工作流 / 联网 / 能力快照；旧查询缺失时按默认值处理 */
   workflow_mode?: CodeWorkflowMode | null;
   web_search_mode?: CodeWebSearchMode | null;
@@ -559,6 +560,7 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
     providerMeta,
     agentSwitchedAt: row.agent_switched_at ? toIso(row.agent_switched_at) : null,
     archivedAt: row.archived_at ? toIso(row.archived_at) : null,
+    stopRequestedAt: row.stop_requested_at ? toIso(row.stop_requested_at) : null,
     workflowMode: row.workflow_mode ?? 'nbot',
     webSearchMode: row.web_search_mode ?? 'inherit',
     capabilitySnapshot: toCapabilitySnapshot(row.capability_snapshot),
@@ -1023,7 +1025,7 @@ export function registerCodeRoutes(
                     s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
@@ -1033,7 +1035,7 @@ export function registerCodeRoutes(
                     s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                     s.created_at, s.updated_at
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
@@ -1111,7 +1113,7 @@ export function registerCodeRoutes(
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -1185,7 +1187,7 @@ export function registerCodeRoutes(
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -2419,7 +2421,7 @@ export function registerCodeRoutes(
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at,
+                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -2445,6 +2447,17 @@ export function registerCodeRoutes(
         });
       }
       assertActiveInstallOwns(session.worker_node_id, '会话');
+      if (session.stop_requested_at) {
+        const stopAt = new Date(session.stop_requested_at).getTime();
+        if (Number.isFinite(stopAt) && Date.now() - stopAt < 15_000) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.SESSION_BUSY,
+            message: `Session ${id} is stopping`,
+            userMessage: '当前任务正在停止，请稍候 15 秒后再发送',
+          });
+        }
+      }
 
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
@@ -2699,11 +2712,20 @@ export function registerCodeRoutes(
     async (request) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
+      const body = (request.body ?? {}) as { force?: boolean };
+      const force = body.force === true;
 
-      const updated = await dbContext.query<{ id: string }>(
-        `UPDATE code_sessions SET status = 'aborted', updated_at = NOW()
-         WHERE id = $1 RETURNING id`,
-        [id]
+      const updated = await dbContext.query<{
+        id: string;
+        stop_requested_at: Date | string | null;
+      }>(
+        `UPDATE code_sessions
+            SET status = 'aborted',
+                stop_requested_at = CASE WHEN $2::boolean THEN NULL ELSE NOW() END,
+                updated_at = NOW()
+          WHERE id = $1
+          RETURNING id, stop_requested_at`,
+        [id, force]
       );
       if (updated.length === 0) {
         throw new AppError({
@@ -2723,7 +2745,13 @@ export function registerCodeRoutes(
           // 忽略瞬间离线
         }
       }
-      return createSuccess({ aborted: true, sessionId: id });
+      const stopRequestedAt = updated[0].stop_requested_at;
+      return createSuccess({
+        aborted: true,
+        stopping: !force && workerHub.isOnline(),
+        stopRequestedAt: stopRequestedAt ? toIso(stopRequestedAt) : null,
+        sessionId: id,
+      });
     }
   );
 

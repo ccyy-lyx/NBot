@@ -72,6 +72,8 @@ export const codeSessions = pgTable('code_sessions', {
   effectivePermissionMode: varchar('effective_permission_mode', { length: 16 }),
   /** 软归档时间；null = 未归档，历史会话默认 null */
   archivedAt: timestamp('archived_at', { withTimezone: true }),
+  /** M1 S15：用户请求停止的时间；15 秒内 UI 显示“正在停止” */
+  stopRequestedAt: timestamp('stop_requested_at', { withTimezone: true }),
   /** O9：工作流三模式 / 联网三态 / 能力透视快照 */
   workflowMode: varchar('workflow_mode', { length: 16 }).notNull().default('nbot'),
   webSearchMode: varchar('web_search_mode', { length: 16 }).notNull().default('inherit'),

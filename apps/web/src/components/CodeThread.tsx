@@ -233,6 +233,7 @@ export function CodeThread({
 }: CodeThreadProps) {
   const [injectOpen, setInjectOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
+  const [stoppingExpired, setStoppingExpired] = useState(false);
   const [attachments, setAttachments] = useState<CodeAttachmentMetaDto[]>([]);
   const [uploading, setUploading] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -241,6 +242,24 @@ export function CodeThread({
   const [runningSendMode, setRunningSendMode] = useState<'queue' | 'interrupt'>(
     'queue'
   );
+
+  // M1 S16：停止请求 15 秒内显示“正在停止”；超时显示“待确认”，不永久卡住
+  useEffect(() => {
+    const requestedAt = activeSession?.stopRequestedAt;
+    if (!requestedAt) {
+      setStoppingExpired(false);
+      return;
+    }
+    const elapsed = Date.now() - new Date(requestedAt).getTime();
+    const remaining = 15_000 - elapsed;
+    if (remaining <= 0) {
+      setStoppingExpired(true);
+      return;
+    }
+    setStoppingExpired(false);
+    const timer = setTimeout(() => setStoppingExpired(true), remaining);
+    return () => clearTimeout(timer);
+  }, [activeSession?.stopRequestedAt]);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const headerMenuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -721,6 +740,35 @@ export function CodeThread({
           <span>
             当前目录已有 {concurrentCount}{' '}
             个活跃会话，若同时修改文件可能互相覆盖，请通过审批把控写入顺序
+          </span>
+        </div>
+      )}
+
+      {/* M1 S16：停止请求状态条；15 秒内“正在停止”，超时“待确认” */}
+      {activeSession?.stopRequestedAt && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mx-3 min-[900px]:mx-4 mt-3 px-3.5 py-2 rounded-2xl border text-xs flex items-center gap-2"
+          style={{
+            backgroundColor: stoppingExpired
+              ? 'var(--warn-bg)'
+              : 'var(--subtle-bg)',
+            color: stoppingExpired ? 'var(--warn-text)' : 'var(--text-2)',
+            borderColor: stoppingExpired
+              ? 'var(--warn-border)'
+              : 'var(--border-soft)',
+          }}
+        >
+          {stoppingExpired ? (
+            <AlertTriangle size={14} className="shrink-0" />
+          ) : (
+            <RotateCcw size={14} className="shrink-0 animate-spin" />
+          )}
+          <span>
+            {stoppingExpired
+              ? '停止请求待确认：助手尚未返回终止回执；可等待电脑恢复或重新发送'
+              : '正在停止当前任务，请稍候；15 秒内请勿重复发送'}
           </span>
         </div>
       )}

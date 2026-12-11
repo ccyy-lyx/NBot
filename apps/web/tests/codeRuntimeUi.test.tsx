@@ -275,6 +275,41 @@ describe('S3 原生运行时 UI：徽标、计划、用量、子代理、提问�
     expect(screen.getByText(/正在同步会话、审批与提问/)).toBeInTheDocument();
   });
 
+  it('停止请求中显示正在停止状态条', () => {
+    const api = {
+      getCodeAgentCapabilities: vi.fn(),
+      listCodeQuestions: vi.fn(),
+    } as unknown as NBotApiClient;
+    render(
+      <CodeThread
+        api={api}
+        status={status}
+        sessions={[session]}
+        activeSession={{ ...session, stopRequestedAt: new Date().toISOString() }}
+        messages={[]}
+        approvals={[]}
+        workflowSkills={BUILTIN_WORKFLOW_SKILLS}
+        selectedWorkflowSkill="auto"
+        draft=""
+        concurrentCount={1}
+        onSelectSession={() => undefined}
+        onCreateSession={async () => undefined}
+        onWorkflowSkillChange={() => undefined}
+        onDraftChange={() => undefined}
+        onSend={async () => undefined}
+        onAbort={async () => undefined}
+        onDecideApproval={async () => undefined}
+        onUpdateSettings={async () => undefined}
+        onRevokeRule={async () => undefined}
+        onInjectWorkflow={async () => ({ copiedFiles: [], skippedExistingFiles: [] })}
+        onAnswerQuestion={async () => undefined}
+      />
+    );
+    expect(
+      screen.getByText(/正在停止当前任务，请稍候/)
+    ).toBeInTheDocument();
+  });
+
   it('审批卡显示 MCP 来源、下发回执与撤回状态', () => {
     const approval = {
       id: 'apv-1',
