@@ -36,6 +36,15 @@ export const codeApprovals = pgTable('code_approvals', {
   providerOptionId: varchar('provider_option_id', { length: 128 }),
   optionsJson: jsonb('options_json').notNull().default([]),
   feedback: text('feedback'),
+  /** M1 S7：决议下发回执与关闭原因 */
+  deliveryStatus: varchar('delivery_status', { length: 16 })
+    .notNull()
+    .default('pending'),
+  receivedAt: timestamp('received_at', { withTimezone: true }),
+  closedReason: text('closed_reason'),
+  /** M1 S7：MCP 服务/工具来源（仅 MCP 审批存在） */
+  mcpServer: varchar('mcp_server', { length: 128 }),
+  mcpTool: varchar('mcp_tool', { length: 128 }),
   decidedAt: timestamp('decided_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });

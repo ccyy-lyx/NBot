@@ -182,6 +182,7 @@ export const CodeApprovalStatusSchema = z.enum([
   'approved',
   'rejected',
   'aborted',
+  'withdrawn',
   'interrupted_offline',
 ]);
 export type CodeApprovalStatus = z.infer<typeof CodeApprovalStatusSchema>;
@@ -703,6 +704,15 @@ export interface CodeApprovalDto {
   providerOptionId?: string | null;
   /** S3：拒绝并反馈的原因 */
   feedback?: string | null;
+  /** M1 S7：审批决议下发回执；pending 表示尚未下发 */
+  deliveryStatus?: 'pending' | 'submitted' | 'received' | 'stale';
+  /** M1 S7：Worker 确认收到决议时间 */
+  receivedAt?: string | null;
+  /** M1 S7：审批关闭原因（撤回/中断等） */
+  closedReason?: string | null;
+  /** M1 S7：MCP 服务与工具（仅 MCP 审批存在） */
+  mcpServer?: string | null;
+  mcpTool?: string | null;
   createdAt: string;
 }
 

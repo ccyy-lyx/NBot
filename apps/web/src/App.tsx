@@ -1995,6 +1995,31 @@ export function AppContent({ initialPath }: AppRouterProps) {
             body: `${approval.projectName ?? '本地项目'} 请求 ${approval.targetPath || approval.commandText || '敏感改动'}，点击查看 Diff`,
           });
         }
+      } else if (isOwnerRole && event.type === 'code.approval.delivery') {
+        const approvalId =
+          typeof p.approvalId === 'string' ? p.approvalId : '';
+        const deliveryStatus =
+          p.deliveryStatus === 'received' ||
+          p.deliveryStatus === 'submitted' ||
+          p.deliveryStatus === 'stale'
+            ? p.deliveryStatus
+            : null;
+        if (approvalId && deliveryStatus) {
+          setCodeApprovals((prev) =>
+            prev.map((a) =>
+              a.id === approvalId
+                ? {
+                    ...a,
+                    deliveryStatus,
+                    receivedAt:
+                      typeof p.receivedAt === 'string'
+                        ? p.receivedAt
+                        : a.receivedAt,
+                  }
+                : a
+            )
+          );
+        }
       } else if (isOwnerRole && event.type === 'code.approval.resolved') {
         const approvalId =
           typeof p.approvalId === 'string' ? p.approvalId : '';
@@ -2008,7 +2033,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
         if (approvalId && nextStatus) {
           setCodeApprovals((prev) =>
             prev.map((a) =>
-              a.id === approvalId ? { ...a, status: nextStatus } : a
+              a.id === approvalId
+                ? {
+                    ...a,
+                    status: nextStatus,
+                    closedReason:
+                      typeof p.reason === 'string' ? p.reason : a.closedReason,
+                  }
+                : a
             )
           );
           if (resolvedSid) {
@@ -2744,6 +2776,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
                         ? err.userMessage
                         : '发送 Code 任务失败，请稍后重试',
                   }));
+                  if (
+                    err instanceof ApiClientError &&
+                    err.code === 'PENDING_QUESTION'
+                  ) {
+                    void refreshGlobalCodeQuestions().catch(() => undefined);
+                    showToast('请先回答助手提问', err.userMessage);
+                  }
                   throw err;
                 }
               }}

@@ -38,6 +38,11 @@ export interface NativeApprovalRequest {
   options: Array<{ kind: string; label: string; optionId: string }>;
   /** NBot 内部审批单 ID（由运行时/网关生成，用于 Hub 落库关联） */
   workerReqId: string;
+  /** M1 S6：provider 工具调用 ID，用于工具撤回时定位审批 */
+  toolCallId?: string | null;
+  /** M1 S7：MCP 服务与工具来源；非 MCP 审批为空 */
+  mcpServer?: string | null;
+  mcpTool?: string | null;
   scope?: 'inside' | 'outside';
   permissionMode?: CodePermissionMode;
   matchKey?: string | null;
@@ -133,6 +138,8 @@ export interface TurnInput {
   requestApproval?: (
     req: NativeApprovalRequest
   ) => Promise<ApprovalDecisionInput>;
+  /** M1 S6：provider 撤回工具调用时通知 Hub 关闭对应审批卡 */
+  withdrawApproval?: (workerReqId: string, reason: string) => void;
   /** 结构化提问回调；不支持提问的通道不调用 */
   requestQuestion?: (
     req: NativeQuestionRequest

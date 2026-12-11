@@ -2275,6 +2275,25 @@ export function registerCodeRoutes(
           userMessage: '未找到该 Code 会话',
         });
       }
+      // M1 S8：待回答提问时不允许把后续消息塞进队列；先回答再排队。
+      const pendingQuestionRows = await dbContext.query<{
+        id: string;
+        title: string | null;
+      }>(
+        `SELECT id, title FROM code_questions
+          WHERE code_session_id = $1 AND status = 'pending'
+          ORDER BY created_at ASC LIMIT 1`,
+        [id]
+      );
+      const pendingQuestion = pendingQuestionRows[0];
+      if (pendingQuestion) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.PENDING_QUESTION,
+          message: `Session ${id} has pending question ${pendingQuestion.id}`,
+          userMessage: `请先回答助手提问「${pendingQuestion.title ?? '待回答'}」后再排队`,
+        });
+      }
       const rows = await dbContext.query<QueuedSendRow>(
         `INSERT INTO code_send_queue
            (code_session_id, client_msg_id, content, workflow_skill, attachments, position)
@@ -2383,6 +2402,26 @@ export function registerCodeRoutes(
 
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
+
+      // M1 S8：存在待回答提问时，普通消息/插话先定位提问卡，避免把回答当普通消息消费。
+      const pendingQuestionRows = await dbContext.query<{
+        id: string;
+        title: string | null;
+      }>(
+        `SELECT id, title FROM code_questions
+          WHERE code_session_id = $1 AND status = 'pending'
+          ORDER BY created_at ASC LIMIT 1`,
+        [id]
+      );
+      const pendingQuestion = pendingQuestionRows[0];
+      if (pendingQuestion) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.PENDING_QUESTION,
+          message: `Session ${id} has pending question ${pendingQuestion.id}`,
+          userMessage: `请先回答助手提问「${pendingQuestion.title ?? '待回答'}」后再发送`,
+        });
+      }
 
       // M9 S4a：切换 Agent 后，仅在下一条用户消息携带一次交接摘要；之后不重复灌入
       const lastHandoff = await dbContext.query<{

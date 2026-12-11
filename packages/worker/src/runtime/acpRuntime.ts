@@ -549,6 +549,10 @@ class AcpSession implements AgentSession {
   private closed = false;
   private activeTurn: TurnState | null = null;
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  private readonly pendingPermissionToolCalls = new Map<
+    string,
+    { reqId: string; workerReqId: string }
+  >();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly earlyNotifications: Array<{
     method: string;
@@ -792,7 +796,21 @@ class AcpSession implements AgentSession {
     }
 
     const event = normalizeAcpSessionUpdate(params, this.normalizeContext);
-    if (event) this.pushEvent(event);
+    if (event) {
+      this.pushEvent(event);
+      // M1 S6：provider 撤回/取消工具调用时，关闭对应待决审批，避免旧卡继续可点。
+      const toolStatus =
+        event.kind === 'tool_call' || event.kind === 'diff'
+          ? event.payload?.status
+          : undefined;
+      if (
+        event.providerItemId &&
+        typeof toolStatus === 'string' &&
+        (toolStatus === 'cancelled' || toolStatus === 'failed')
+      ) {
+        this.withdrawPermissionForToolCall(event.providerItemId);
+      }
+    }
   }
 
   /** 处理 ACP 服务端发起的客户端请求（权限、提问、fs/terminal 代理） */
@@ -840,6 +858,12 @@ class AcpSession implements AgentSession {
 
     const decision = await new Promise<ApprovalDecisionInput>((resolve) => {
       this.pendingPermissions.set(reqId, { request, settle: resolve });
+      if (request.toolCallId) {
+        this.pendingPermissionToolCalls.set(request.toolCallId, {
+          reqId,
+          workerReqId: request.workerReqId,
+        });
+      }
       const callback = this.activeTurn?.input.requestApproval;
       if (callback) {
         callback(request)
@@ -907,6 +931,24 @@ class AcpSession implements AgentSession {
     return buildAcpElicitationResponse(answer, request.questions);
   }
 
+  /** M1 S6：provider 撤回工具调用时，关闭对应待决审批并通知 Hub */
+  private withdrawPermissionForToolCall(toolCallId: string): boolean {
+    const mapping = this.pendingPermissionToolCalls.get(toolCallId);
+    if (!mapping) return false;
+    this.pendingPermissionToolCalls.delete(toolCallId);
+    const settled = this.settlePermission(mapping.reqId, {
+      decision: 'abort',
+      feedback: '工具调用已撤回',
+    });
+    if (settled) {
+      this.activeTurn?.input.withdrawApproval?.(
+        mapping.workerReqId,
+        '工具调用已撤回'
+      );
+    }
+    return settled;
+  }
+
   private settlePermission(
     reqId: string,
     decision: ApprovalDecisionInput
@@ -914,6 +956,12 @@ class AcpSession implements AgentSession {
     const pending = this.pendingPermissions.get(reqId);
     if (!pending) return false;
     this.pendingPermissions.delete(reqId);
+    for (const [toolCallId, mapping] of this.pendingPermissionToolCalls) {
+      if (mapping.reqId === reqId) {
+        this.pendingPermissionToolCalls.delete(toolCallId);
+        break;
+      }
+    }
     pending.settle(decision);
     return true;
   }

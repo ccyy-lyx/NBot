@@ -13,6 +13,7 @@ import { CodeQuestionCard } from '../src/components/CodeQuestionCard';
 import { CodeRuntimeBadge } from '../src/components/CodeRuntimeBadge';
 import { CodeThread } from '../src/components/CodeThread';
 import { CodeUsageBadge } from '../src/components/CodeUsageBadge';
+import { OutsideApprovalCard } from '../src/components/OutsideApprovalCard';
 import type { NBotApiClient } from '../src/lib/api';
 
 const now = '2026-12-09T00:00:00.000Z';
@@ -272,5 +273,46 @@ describe('S3 原生运行时 UI：徽标、计划、用量、子代理、提问�
       />
     );
     expect(screen.getByText(/正在同步会话、审批与提问/)).toBeInTheDocument();
+  });
+
+  it('审批卡显示 MCP 来源、下发回执与撤回状态', () => {
+    const approval = {
+      id: 'apv-1',
+      codeSessionId: session.id,
+      sessionTitle: 'demo',
+      projectName: 'demo',
+      agentId: 'codex' as const,
+      workerReqId: 'w-1',
+      actionType: 'file_write' as const,
+      targetPath: 'D:/demo/a.ts',
+      diffText: '+a',
+      commandText: null,
+      status: 'pending' as const,
+      scope: 'outside' as const,
+      options: [],
+      deliveryStatus: 'received' as const,
+      mcpServer: 'filesystem',
+      mcpTool: 'write_file',
+      decidedAt: null,
+      createdAt: now,
+    };
+    const { rerender } = render(
+      <OutsideApprovalCard
+        approval={approval}
+        workerOnline
+        onDecide={async () => undefined}
+      />
+    );
+    expect(screen.getByText(/MCP · filesystem \/ write_file/)).toBeInTheDocument();
+    expect(screen.getByText('Agent 已收到')).toBeInTheDocument();
+
+    rerender(
+      <OutsideApprovalCard
+        approval={{ ...approval, status: 'withdrawn' }}
+        workerOnline
+        onDecide={async () => undefined}
+      />
+    );
+    expect(screen.getByText('工具调用已撤回')).toBeInTheDocument();
   });
 });

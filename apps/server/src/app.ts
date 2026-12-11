@@ -71,6 +71,8 @@ export interface CreateAppOptions extends AppRuntimeConfig {
   autoMigrate?: boolean;
   /** 可选：Worker 心跳超时毫秒（默认 45000，测试可调小） */
   workerHeartbeatTimeoutMs?: number;
+  /** 可选：Worker 断线宽限毫秒（默认 90000，测试可调小） */
+  workerGraceMs?: number;
   /** 可选：异地备份网络超时毫秒（测试加速用） */
   backupStorageTimeoutMs?: number;
   /** 可选：是否启用备份定时巡检（默认 true） */
@@ -393,6 +395,7 @@ export async function createApp(
     logger: app.log,
     workerToken: runtimeConfig.workerToken,
     heartbeatTimeoutMs: options.workerHeartbeatTimeoutMs,
+    graceMs: options.workerGraceMs,
   });
   workerHub.registerRoute(app);
   const codeRoutesOptions: CodeRoutesOptions = {};

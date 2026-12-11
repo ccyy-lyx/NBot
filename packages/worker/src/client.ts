@@ -723,6 +723,14 @@ export class WorkerClient {
       const workerReqId = String(msg.payload.workerReqId ?? '');
       const decision = msg.payload.decision as ApprovalDecision;
       this.approvalGate.resolveDecision(workerReqId, decision);
+      this.sendRaw({
+        type: 'code.approval_ack',
+        payload: {
+          sessionId,
+          workerReqId,
+          receivedAt: new Date().toISOString(),
+        },
+      });
       this.options.onApprovalDecision?.({ sessionId, workerReqId, decision });
       if (decision === 'abort') {
         this.approvalGate.rejectBySession(sessionId);
@@ -1024,8 +1032,11 @@ export class WorkerClient {
         commandText: req.commandText ?? undefined,
         // 原生通道由 provider 在批准后自行执行，网关绝不代写文件
         applyFileChangeOnApprove: false,
+        workerReqId: req.workerReqId,
         providerReqId: req.reqId,
         providerOptions: req.options,
+        mcpServer: req.mcpServer ?? null,
+        mcpTool: req.mcpTool ?? null,
       });
       this.sessionManager.clearApprovalPending(
         params.sessionId,
@@ -1053,6 +1064,17 @@ export class WorkerClient {
         runId,
         signal: params.signal,
         requestApproval,
+        withdrawApproval: (workerReqId, reason) => {
+          this.approvalGate.withdraw(workerReqId);
+          this.sendRaw({
+            type: 'code.approval.withdrawn',
+            payload: {
+              sessionId: params.sessionId,
+              workerReqId,
+              reason,
+            },
+          });
+        },
         requestQuestion,
       })) {
         if (params.signal.aborted) break;

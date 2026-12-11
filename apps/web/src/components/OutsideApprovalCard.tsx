@@ -49,6 +49,11 @@ const STATUS_LABEL: Record<
     bg: 'var(--red-soft)',
     color: 'var(--red)',
   },
+  withdrawn: {
+    label: '工具调用已撤回',
+    bg: 'var(--subtle-bg)',
+    color: 'var(--text-2)',
+  },
   interrupted_offline: {
     label: '因电脑离线已中断',
     bg: 'var(--red-soft)',
@@ -67,6 +72,14 @@ export function OutsideApprovalCard({
   const isPending = approval.status === 'pending';
   const canAct = isPending && workerOnline && !submitting;
   const badge = STATUS_LABEL[approval.status];
+  const deliveryLabel =
+    approval.deliveryStatus === 'received'
+      ? 'Agent 已收到'
+      : approval.deliveryStatus === 'submitted'
+        ? '已提交，等待 Agent 收到'
+        : approval.deliveryStatus === 'stale'
+          ? '待对账（未收到 Agent 回执）'
+          : null;
   const decisionLabel =
     approval.decisionKind === 'always'
       ? '已保存为「总是允许」规则'
@@ -147,6 +160,26 @@ export function OutsideApprovalCard({
           </span>
         </div>
       </div>
+
+      {(approval.mcpServer || approval.mcpTool || deliveryLabel) && (
+        <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+          {approval.mcpServer && (
+            <span
+              className="px-2 py-0.5 rounded-full"
+              style={{
+                backgroundColor: 'var(--subtle-bg)',
+                color: 'var(--text-2)',
+              }}
+            >
+              MCP · {approval.mcpServer}
+              {approval.mcpTool ? ` / ${approval.mcpTool}` : ''}
+            </span>
+          )}
+          {deliveryLabel && (
+            <span style={{ color: 'var(--muted)' }}>{deliveryLabel}</span>
+          )}
+        </div>
+      )}
 
       <ApprovalTargetPreview approval={approval} />
 

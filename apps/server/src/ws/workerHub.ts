@@ -190,6 +190,9 @@ export interface WorkerApprovalInbound {
   /** S3：provider 原始请求 ID 与选项列表 */
   providerReqId?: string | null;
   options?: Array<{ kind: string; label: string; optionId: string }>;
+  /** M1 S7：MCP 服务/工具来源 */
+  mcpServer?: string | null;
+  mcpTool?: string | null;
 }
 
 export interface WorkerHubHooks {
@@ -517,6 +520,16 @@ export class WorkerHub {
           return;
         }
 
+        if (msg.type === 'code.approval_ack' && msg.payload) {
+          void this.handleApprovalAck(msg.payload);
+          return;
+        }
+
+        if (msg.type === 'code.approval.withdrawn' && msg.payload) {
+          void this.handleApprovalWithdrawn(msg.payload);
+          return;
+        }
+
         if (msg.type === 'code.question.requested' && msg.payload) {
           void this.handleQuestionRequested(msg.payload);
           return;
@@ -730,7 +743,6 @@ export class WorkerHub {
            JOIN authorized_projects p ON p.id = s.project_id
           WHERE p.worker_node_id = $1
             AND s.status = 'interrupted_offline'
-            AND s.active_run_id IS NOT NULL
           ORDER BY s.updated_at DESC
           LIMIT 50`,
         [this.nodeId]
@@ -1479,9 +1491,78 @@ export class WorkerHub {
       options: Array.isArray(payload.options)
         ? (payload.options as WorkerApprovalInbound['options'])
         : undefined,
+      mcpServer:
+        typeof payload.mcpServer === 'string'
+          ? payload.mcpServer.slice(0, 128)
+          : null,
+      mcpTool:
+        typeof payload.mcpTool === 'string'
+          ? payload.mcpTool.slice(0, 128)
+          : null,
     };
     if (!req.sessionId || !req.workerReqId) return;
     await this.hooks.onApprovalRequested?.(req);
+  }
+
+  /** M1 S7：Worker 确认收到审批决议，更新下发回执并广播 */
+  private async handleApprovalAck(
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    const workerReqId = String(payload.workerReqId ?? '');
+    if (!workerReqId) return;
+    const receivedAt =
+      typeof payload.receivedAt === 'string'
+        ? payload.receivedAt
+        : new Date().toISOString();
+    const rows = await this.dbContext.query<{
+      id: string;
+      code_session_id: string;
+    }>(
+      `UPDATE code_approvals
+          SET delivery_status = 'received', received_at = $2
+        WHERE worker_req_id = $1 AND status <> 'pending'
+        RETURNING id, code_session_id`,
+      [workerReqId, receivedAt]
+    );
+    const row = rows[0];
+    if (!row) return;
+    this.clientHub.broadcastToRole('owner', 'code.approval.delivery', {
+      approvalId: row.id,
+      codeSessionId: row.code_session_id,
+      deliveryStatus: 'received',
+      receivedAt,
+    });
+  }
+
+  /** M1 S6：Worker 报告工具调用撤回，关闭待决审批并广播 */
+  private async handleApprovalWithdrawn(
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    const workerReqId = String(payload.workerReqId ?? '');
+    if (!workerReqId) return;
+    const reason =
+      typeof payload.reason === 'string' && payload.reason.trim()
+        ? payload.reason.trim().slice(0, 500)
+        : '工具调用已撤回';
+    const rows = await this.dbContext.query<{
+      id: string;
+      code_session_id: string;
+    }>(
+      `UPDATE code_approvals
+          SET status = 'withdrawn', delivery_status = 'received',
+              closed_reason = $2, received_at = NOW(), decided_at = NOW()
+        WHERE worker_req_id = $1 AND status = 'pending'
+        RETURNING id, code_session_id`,
+      [workerReqId, reason]
+    );
+    for (const row of rows) {
+      this.clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+        approvalId: row.id,
+        codeSessionId: row.code_session_id,
+        status: 'withdrawn',
+        reason,
+      });
+    }
   }
 
   private async handleQuestionRequested(
