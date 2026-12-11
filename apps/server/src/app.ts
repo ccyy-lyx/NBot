@@ -42,6 +42,7 @@ import {
 import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
+import { FamilyDateReminderRunner } from './services/familyDateReminderService.js';
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
 import { GroupOrchestrator } from './services/groupOrchestrator.js';
 import { buildMemoryContext } from './services/memoryContext.js';
@@ -98,6 +99,7 @@ export interface ServerBundle {
   backupNotifier: BackupNotifier;
   backupService: BackupService;
   botScheduleRunner: BotScheduleRunner;
+  familyDateReminderRunner: FamilyDateReminderRunner;
   close(): Promise<void>;
 }
 
@@ -441,6 +443,13 @@ export async function createApp(
   });
   registerBotScheduleRoutes(app, guards, botScheduleRunner);
 
+  const familyDateReminderRunner = new FamilyDateReminderRunner({
+    db: dbContext,
+    clientHub,
+    logger: app.log,
+    enableScheduler: options.enableBackupScheduler,
+  });
+
   // 成员移除选择 purge 时同步删除该成员专属单聊会话及全部个人私密记忆
   purgeHooks.push(async (tx, userId) => {
     await tx.query(
@@ -473,8 +482,10 @@ export async function createApp(
     backupNotifier,
     backupService,
     botScheduleRunner,
+    familyDateReminderRunner,
     async close() {
       botScheduleRunner.close();
+      familyDateReminderRunner.close();
       backupService.close();
       backupNotifier.close();
       workerHub.close();

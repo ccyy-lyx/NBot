@@ -4,6 +4,7 @@
  */
 import {
   boolean,
+  date,
   index,
   integer,
   jsonb,
@@ -12,6 +13,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
@@ -171,6 +173,35 @@ export const chatUsageLedger = pgTable(
 );
 
 /** Chat 费用估算：按模型维护多版本参考单价（只新增，不覆盖历史） */
+/** B4-5：生日/纪念日提醒去重；同一天同一日期只发一次 */
+export const familyDateReminders = pgTable(
+  'family_date_reminders',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    profileUserId: uuid('profile_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    label: varchar('label', { length: 40 }).notNull(),
+    dateMd: varchar('date_md', { length: 5 }).notNull(),
+    sentOn: date('sent_on').notNull(),
+    conversationId: uuid('conversation_id').references(() => conversations.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex('family_date_reminders_unique').on(
+      table.profileUserId,
+      table.label,
+      table.dateMd,
+      table.sentOn
+    ),
+    index('idx_family_date_reminders_sent_on').on(table.sentOn),
+  ]
+);
+
 /** B1-1：Chat 长对话压缩摘要；原始消息仍保留在 chat_messages */
 export const chatConversationSummaries = pgTable(
   'chat_conversation_summaries',
