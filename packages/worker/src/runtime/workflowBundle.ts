@@ -15,7 +15,12 @@ import {
   type WorkflowSkillMeta,
 } from '@nbot/shared';
 import { resolveCanonicalPath } from '../pathGuard.js';
-import { validateAndLoadWorkflowBundle } from '../workflowEngine.js';
+import {
+  isUtf16WorkflowBuffer,
+  isWorkflowTextFile,
+  normalizeWorkflowText,
+  validateAndLoadWorkflowBundle,
+} from '../workflowEngine.js';
 import { resolveNbotHome } from './attachments.js';
 
 /** 目标项目零污染红线文件：根 AGENTS.md 与 .agents/ 目录 */
@@ -715,7 +720,20 @@ export class WorkflowBundleMount {
 
     if (stat.isFile()) {
       fs.mkdirSync(path.dirname(destPath), { recursive: true });
-      fs.copyFileSync(canonicalSource, destPath);
+      if (isWorkflowTextFile(relativePath)) {
+        const raw = fs.readFileSync(canonicalSource);
+        if (!isUtf16WorkflowBuffer(raw)) {
+          fs.writeFileSync(
+            destPath,
+            normalizeWorkflowText(raw.toString('utf8')),
+            'utf8'
+          );
+        } else {
+          fs.writeFileSync(destPath, raw);
+        }
+      } else {
+        fs.copyFileSync(canonicalSource, destPath);
+      }
       try {
         fs.chmodSync(destPath, 0o644);
       } catch {
@@ -781,7 +799,12 @@ export class WorkflowBundleMount {
 
       if (stat.isFile()) {
         hash.update(`F:${relativePath}\0`);
-        hash.update(fs.readFileSync(fullPath));
+        const raw = fs.readFileSync(fullPath);
+        if (isWorkflowTextFile(relativePath) && !isUtf16WorkflowBuffer(raw)) {
+          hash.update(normalizeWorkflowText(raw.toString('utf8')));
+        } else {
+          hash.update(raw);
+        }
         hash.update('\0');
         return;
       }

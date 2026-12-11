@@ -36,6 +36,55 @@ export function resolveBuiltinCodingFlowDir(): string {
   return candidates[0];
 }
 
+/** 工作流文本扩展名：仅这些文件做换行/BOM 归一，其他文件按原始字节处理 */
+const WORKFLOW_TEXT_EXTENSIONS = new Set([
+  '.md',
+  '.markdown',
+  '.txt',
+  '.py',
+  '.json',
+  '.jsonc',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.sh',
+  '.bash',
+  '.ps1',
+  '.bat',
+  '.cmd',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.css',
+  '.html',
+  '.htm',
+  '.xml',
+  '.ini',
+  '.cfg',
+  '.conf',
+]);
+
+/** 工作流文本文件判定：用于版本哈希与复制时的跨平台归一 */
+export function isWorkflowTextFile(relativePath: string): boolean {
+  return WORKFLOW_TEXT_EXTENSIONS.has(path.extname(relativePath).toLowerCase());
+}
+
+/** 统一工作流文本：去掉 UTF-8 BOM，CRLF/CR 统一为 LF（不改变语义） */
+export function normalizeWorkflowText(text: string): string {
+  return text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+}
+
+/** UTF-16 BOM 文件不按 UTF-8 文本处理，避免错误解码 */
+export function isUtf16WorkflowBuffer(buffer: Buffer): boolean {
+  return (
+    (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) ||
+    (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff)
+  );
+}
+
 export interface LoadedWorkflowBundle {
   sourcePath: string;
   bundleVersion: string;
@@ -124,13 +173,12 @@ export function validateAndLoadWorkflowBundle(
     };
   }
 
-  const hash = crypto.createHash('sha256');
-  const agentsMd = fs.readFileSync(path.join(absDir, 'AGENTS.md'), 'utf8');
-  const generalRulesMd = fs.readFileSync(
-    path.join(absDir, '.agents/rules/通用工程与表达底线.md'),
-    'utf8'
+  const agentsMd = normalizeWorkflowText(
+    fs.readFileSync(path.join(absDir, 'AGENTS.md'), 'utf8')
   );
-  hash.update(agentsMd).update(generalRulesMd);
+  const generalRulesMd = normalizeWorkflowText(
+    fs.readFileSync(path.join(absDir, '.agents/rules/通用工程与表达底线.md'), 'utf8')
+  );
 
   const skillDocs: Record<string, string> = {};
   const skills: WorkflowSkillMeta[] = BUILTIN_WORKFLOW_SKILLS.map((base) => {
@@ -138,8 +186,7 @@ export function validateAndLoadWorkflowBundle(
       return { ...base };
     }
     const skillPath = path.join(absDir, `.agents/skills/${base.id}/SKILL.md`);
-    const content = fs.readFileSync(skillPath, 'utf8');
-    hash.update(content);
+    const content = normalizeWorkflowText(fs.readFileSync(skillPath, 'utf8'));
     skillDocs[base.id] = content;
     return {
       ...base,
@@ -147,7 +194,7 @@ export function validateAndLoadWorkflowBundle(
     };
   });
 
-  const bundleVersion = `cf-${hash.digest('hex').slice(0, 12)}`;
+  const bundleVersion = computeWorkflowBundleVersion(absDir);
   return {
     ok: true,
     bundle: {
@@ -303,6 +350,28 @@ function listAllowedWorkflowFiles(rootDir: string): string[] {
 
   walk('.agents');
   return result;
+}
+
+/**
+ * 计算受管文件全量版本哈希：
+ * - 覆盖顶层 AGENTS.md 与 .agents/**（与复制白名单一致）；
+ * - 按相对路径排序，路径与归一后内容都参与哈希；
+ * - 文本统一 LF 且去 BOM，确保 Windows CRLF 与 Linux LF 同内容同版本。
+ */
+export function computeWorkflowBundleVersion(rootDir: string): string {
+  const hash = crypto.createHash('sha256');
+  for (const relativePath of listAllowedWorkflowFiles(rootDir).sort()) {
+    const fullPath = path.join(rootDir, ...relativePath.split('/'));
+    const raw = fs.readFileSync(fullPath);
+    hash.update(`F:${relativePath}\0`);
+    if (isWorkflowTextFile(relativePath) && !isUtf16WorkflowBuffer(raw)) {
+      hash.update(normalizeWorkflowText(raw.toString('utf8')));
+    } else {
+      hash.update(raw);
+    }
+    hash.update('\0');
+  }
+  return `cf-${hash.digest('hex').slice(0, 12)}`;
 }
 
 /**
