@@ -7,6 +7,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
   primaryKey,
   text,
@@ -166,5 +167,44 @@ export const chatUsageLedger = pgTable(
     ),
     index('idx_chat_usage_model_time').on(table.model, table.createdAt),
     index('idx_chat_usage_purpose_time').on(table.purpose, table.createdAt),
+  ]
+);
+
+/** Chat 费用估算：按模型维护多版本参考单价（只新增，不覆盖历史） */
+export const chatModelPrices = pgTable(
+  'chat_model_prices',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    model: varchar('model', { length: 128 }).notNull(),
+    currency: varchar('currency', { length: 3 }).notNull().default('CNY'),
+    inputPerMillion: numeric('input_per_million', {
+      precision: 18,
+      scale: 6,
+    }).notNull(),
+    outputPerMillion: numeric('output_per_million', {
+      precision: 18,
+      scale: 6,
+    }).notNull(),
+    cachedInputPerMillion: numeric('cached_input_per_million', {
+      precision: 18,
+      scale: 6,
+    }),
+    cacheWritePerMillion: numeric('cache_write_per_million', {
+      precision: 18,
+      scale: 6,
+    }),
+    effectiveFrom: timestamp('effective_from', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    createdBy: uuid('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_model_prices_model_effective').on(
+      table.model,
+      table.effectiveFrom
+    ),
   ]
 );

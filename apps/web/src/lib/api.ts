@@ -17,6 +17,7 @@ import {
   type BotPatchReq,
   type BotUpsertReq,
   type ChatMessageDto,
+  type ChatModelPriceDto,
   type CodeApprovalDecision,
   type CodeApprovalDto,
   type ChatUsageListDto,
@@ -868,6 +869,34 @@ export class NBotApiClient {
     return this.request(
       `/api/v1/usage/chat/summary${qs ? `?${qs}` : ''}`
     );
+  }
+
+  /** B1-2：模型参考单价（仅主人） */
+  public listChatModelPrices(): Promise<{ items: ChatModelPriceDto[] }> {
+    return this.request('/api/v1/usage/chat/prices');
+  }
+
+  public saveChatModelPrice(input: {
+    model: string;
+    currency: 'CNY' | 'USD';
+    inputPerMillion: number;
+    outputPerMillion: number;
+    cachedInputPerMillion?: number | null;
+    cacheWritePerMillion?: number | null;
+    effectiveFrom?: string;
+  }): Promise<ChatModelPriceDto> {
+    return this.request('/api/v1/usage/chat/prices', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  }
+
+  public deleteChatModelPrice(
+    id: string
+  ): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/usage/chat/prices/${id}`, {
+      method: 'DELETE',
+    });
   }
 
   /** M1 S2/S4：会话状态快照，重连/回前台对账第一跳 */
