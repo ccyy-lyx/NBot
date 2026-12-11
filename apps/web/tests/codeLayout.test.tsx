@@ -1,4 +1,5 @@
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   CodeMessageDto,
@@ -86,6 +87,24 @@ const agentMessage: CodeMessageDto = {
 };
 
 const api = { uploadCodeAttachment: vi.fn() } as unknown as NBotApiClient;
+
+const abortMessage: CodeMessageDto = {
+  id: 'msg-system-abort',
+  codeSessionId: session.id,
+  senderType: 'system',
+  workflowSkill: null,
+  content: '任务已被用户中止',
+  events: [
+    {
+      kind: 'error',
+      eventId: 'aborted-1',
+      detail: '任务已被用户中止',
+      timestamp: '2026-12-10T00:00:06.000Z',
+    },
+  ],
+  clientMsgId: null,
+  createdAt: '2026-12-10T00:00:06.000Z',
+};
 
 function renderThread(overrides: Record<string, unknown> = {}) {
   return render(
@@ -181,5 +200,28 @@ describe('M4 Code 全宽布局与过程顺序', () => {
       screen.getByRole('button', { name: /改用 cursor-agent 新建会话/ })
     ).toBeTruthy();
     expect(document.querySelector('.code-worklog')).toBeTruthy();
+  });
+
+  it('用户中止后可从上一条系统消息直接重试任务', async () => {
+    const user = userEvent.setup();
+    const onRetryLast = vi.fn();
+    renderThread({
+      activeSession: { ...session, status: 'aborted' },
+      messages: [ownerMessage, abortMessage],
+      onRetryLast,
+    });
+    await user.click(screen.getByRole('button', { name: '重试本任务' }));
+    expect(onRetryLast).toHaveBeenCalledTimes(1);
+  });
+
+  it('运行中不显示重试按钮', () => {
+    renderThread({
+      activeSession: { ...session, status: 'running' },
+      messages: [ownerMessage, abortMessage],
+      onRetryLast: vi.fn(),
+    });
+    expect(
+      screen.queryByRole('button', { name: '重试本任务' })
+    ).not.toBeInTheDocument();
   });
 });

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type {
@@ -258,5 +258,117 @@ describe('会话模型弹层的偏好请求生命周期', () => {
     expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
     await act(async () => finishLoad({ ...preferences, revision: 2 }));
     expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled();
+  });
+
+  it('过期模型目录会在打开时自动刷新，Codex 不再显示旧 Provider 模型', async () => {
+    const user = userEvent.setup();
+    const staleCapabilities: CodeAgentCapabilitiesDto = {
+      ...capabilities,
+      models: [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { id: 'claude-opus-5.5', name: 'Claude Opus 5.5' },
+      ],
+      catalog: {
+        source: 'codex-model-list',
+        fetchedAt: '2026-12-10T00:00:00.000Z',
+        stale: true,
+      },
+    };
+    const freshCapabilities: CodeAgentCapabilitiesDto = {
+      ...capabilities,
+      models: [{ id: 'gpt-sol', name: 'GPT Sol' }],
+      catalog: {
+        source: 'codex-model-list',
+        fetchedAt: new Date().toISOString(),
+        stale: false,
+      },
+    };
+    const staleStatus = {
+      agents: {
+        codex: {
+          id: 'codex',
+          ready: true,
+          capabilities: staleCapabilities,
+          models: staleCapabilities.models,
+        },
+      },
+    } as unknown as CodeWorkspaceStatusDto;
+    const onLoadCapabilities = vi.fn().mockResolvedValue(freshCapabilities);
+
+    render(
+      <AgentModelControl
+        status={staleStatus}
+        session={session}
+        rules={[]}
+        onApply={async () => undefined}
+        onManageRules={() => undefined}
+        onLoadCapabilities={onLoadCapabilities}
+      />
+    );
+
+    await user.click(
+      screen.getByRole('button', {
+        name: '选择 Agent、模型、思考强度与权限',
+      })
+    );
+    await waitFor(() =>
+      expect(onLoadCapabilities).toHaveBeenCalledWith(
+        'codex',
+        true,
+        'D:/test-project'
+      )
+    );
+    expect(
+      await screen.findByRole('button', { name: 'GPT Sol' })
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Gemini 4 Neon' })
+      ).not.toBeInTheDocument()
+    );
+  });
+
+  it('390px 底部弹层内容滚动且操作栏固定，不被权限文案盖住', async () => {
+    const user = userEvent.setup();
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      value: 390,
+    });
+    try {
+      render(
+        <AgentModelControl
+          status={status}
+          session={session}
+          rules={[]}
+          onApply={async () => undefined}
+          onManageRules={() => undefined}
+        />
+      );
+      await user.click(
+        screen.getByRole('button', {
+          name: '选择 Agent、模型、思考强度与权限',
+        })
+      );
+      const sheet = screen.getByTestId('mobile-sheet');
+      const scroll = screen.getByTestId('agent-model-scroll');
+      const footer = screen.getByTestId('agent-model-footer');
+      expect(scroll.className).toContain('overflow-y-auto');
+      expect(sheet.className).toContain('overflow-hidden');
+      expect(scroll.contains(footer)).toBe(false);
+      expect(sheet.contains(footer)).toBe(true);
+      expect(screen.getByTestId('agent-model-agent-list')).toHaveAttribute(
+        'data-compact',
+        'true'
+      );
+      expect(
+        within(footer).getByRole('button', { name: '应用设置' })
+      ).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: originalWidth,
+      });
+    }
   });
 });

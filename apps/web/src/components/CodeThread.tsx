@@ -14,6 +14,7 @@ import {
   Lock,
   MoreHorizontal,
   Paperclip,
+  RotateCcw,
   Square,
   Terminal,
   X,
@@ -103,6 +104,8 @@ export interface CodeThreadProps {
     attachments?: CodeAttachmentMetaDto[]
   ) => Promise<void>;
   onAbort: () => Promise<void>;
+  /** 中止/失败后重新发送上一条用户任务（不自动撤销已执行操作） */
+  onRetryLast?: () => Promise<void> | void;
   /** S3：运行中默认排队，只有显式「打断并发送」才调用 onSend */
   queuedSends?: QueuedCodeSend[];
   onQueueSend?: (
@@ -183,6 +186,7 @@ export function CodeThread({
   onDraftChange,
   onSend,
   onAbort,
+  onRetryLast,
   queuedSends = [],
   onQueueSend,
   onRemoveQueued,
@@ -326,6 +330,11 @@ export function CodeThread({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastMessageLength = normalizedMessages[normalizedMessages.length - 1]?.content.length ?? 0;
+  const lastMessageId = normalizedMessages[normalizedMessages.length - 1]?.id ?? null;
+  const canRetryLast =
+    activeSession?.status === 'aborted' ||
+    activeSession?.status === 'failed' ||
+    activeSession?.status === 'interrupted_offline';
   const lastOwnerMessageId =
     [...normalizedMessages].reverse().find((message) => message.senderType === 'owner')?.id ?? null;
   const { showPill, onScroll, scrollToBottom } = useStreamFollow({
@@ -702,6 +711,21 @@ export function CodeThread({
                       sessionId={activeSession.id}
                       events={msg.events}
                     />
+                  ) : null}
+                  {onRetryLast && canRetryLast && msg.id === lastMessageId ? (
+                    <button
+                      type="button"
+                      onClick={() => void onRetryLast()}
+                      title="会重新发送上一条任务；已执行的操作不会自动撤销"
+                      className="self-center inline-flex items-center gap-1 px-3 py-1 rounded-full text-[10.5px] font-bold cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--ink-btn)',
+                        color: 'var(--ink-btn-text)',
+                      }}
+                    >
+                      <RotateCcw size={10} />
+                      <span>重试本任务</span>
+                    </button>
                   ) : null}
                   {onFallbackCursorAgent &&
                   msg.events.some(

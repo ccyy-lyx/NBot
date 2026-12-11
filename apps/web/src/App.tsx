@@ -2576,6 +2576,48 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   throw err;
                 }
               }}
+              onRetryLast={async () => {
+                if (!sid) return;
+                const lastUserMessage = [
+                  ...(codeMessagesBySession[sid] ?? []),
+                ]
+                  .reverse()
+                  .find(
+                    (message) =>
+                      message.senderType === 'owner' &&
+                      message.content.trim()
+                  );
+                if (!lastUserMessage) {
+                  showToast('没有可重试的任务', '请直接输入新的任务');
+                  return;
+                }
+                const retrySkill =
+                  lastUserMessage.workflowSkill ?? activeSkill;
+                setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
+                try {
+                  const res = await api.sendCodeMessage(sid, {
+                    content: lastUserMessage.content,
+                    workflowSkill: retrySkill,
+                    clientMsgId: makeRetryMsgId(),
+                    attachments: lastUserMessage.attachments,
+                  });
+                  applyCodeSendSuccess(sid, res, retrySkill);
+                  showToast(
+                    '已重新发送任务',
+                    '会按原任务重新执行；已执行的操作不会自动撤销'
+                  );
+                } catch (err) {
+                  const message =
+                    err instanceof ApiClientError
+                      ? err.userMessage
+                      : '重试失败，请稍后重试';
+                  setCodeErrorBySession((prev) => ({
+                    ...prev,
+                    [sid]: message,
+                  }));
+                  showToast('重试失败', message);
+                }
+              }}
               queuedSends={
                 sid ? codeQueueBySession[sid] ?? [] : []
               }

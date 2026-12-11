@@ -273,10 +273,12 @@ export function AgentModelControl({
     session.permissionMode,
   ]);
 
-  // 打开弹层或切换助手时按需读取真实模型目录
+  // 打开弹层或切换助手时向 Worker 读取真实模型目录（Worker 内部有 60 秒缓存）。
+  // 必须带 refresh=true：否则会长期展示上次 Provider 留下的过期目录，
+  // 例如切换回 Codex 后仍看到 Gemini/Claude 等旧模型。
   useEffect(() => {
     if (!open || !onLoadCapabilities) return;
-    void loadCapabilities(draftAgentId, false);
+    void loadCapabilities(draftAgentId, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, draftAgentId, onLoadCapabilities, session.projectAbsPath]);
 
@@ -504,7 +506,7 @@ export function AgentModelControl({
             isCompact
               ? 'fixed left-1/2 -translate-x-1/2 bottom-0 w-[372px] max-w-[100vw] max-h-[620px] z-[60] rounded-t-3xl border-b-0'
               : 'absolute right-0 bottom-full mb-2 w-[min(940px,96vw)] max-h-[72vh] z-50 rounded-3xl'
-          } overflow-y-auto border p-3 flex flex-col gap-3 text-xs`}
+          } overflow-hidden border p-3 flex flex-col gap-3 text-xs`}
           style={{
             display: open ? undefined : 'none',
             backgroundColor: 'var(--card-bg)',
@@ -549,12 +551,25 @@ export function AgentModelControl({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 min-[900px]:grid-cols-[160px_minmax(0,1fr)_210px] gap-2 min-h-0">
-            {/* Agent 列：7 助手就绪状态 */}
-            <div className="flex flex-col gap-1 min-w-0">
-              <div className="text-[10.5px] font-semibold px-1" style={{ color: 'var(--muted)' }}>
-                外部代码助手
-              </div>
+          <div
+            data-testid="agent-model-scroll"
+            className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-3"
+          >
+            <div className="grid grid-cols-1 min-[900px]:grid-cols-[160px_minmax(0,1fr)_210px] gap-2 min-h-0">
+              {/* Agent 列：7 助手就绪状态 */}
+              <div className="flex flex-col gap-1 min-w-0">
+                <div className="text-[10.5px] font-semibold px-1" style={{ color: 'var(--muted)' }}>
+                  外部代码助手
+                </div>
+                <div
+                  data-testid="agent-model-agent-list"
+                  data-compact={isCompact ? 'true' : 'false'}
+                  className={
+                    isCompact
+                      ? 'grid grid-cols-2 gap-1.5 min-w-0'
+                      : 'flex flex-col gap-1 min-w-0'
+                  }
+                >
               {CODE_AGENT_IDS.map((agentId) => {
                 const agent = status?.agents?.[agentId];
                 const ready = Boolean(agent?.ready);
@@ -601,7 +616,8 @@ export function AgentModelControl({
                   </button>
                 );
               })}
-            </div>
+                </div>
+              </div>
 
             {/* 模型列：按 Agent 能力列出模型与模型级档位 */}
             <div className="flex flex-col gap-1 min-w-0">
@@ -766,10 +782,25 @@ export function AgentModelControl({
                 </button>
               </div>
             </div>
+            </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="rounded-xl px-3 py-1.5 text-[10.5px]"
+                style={{
+                  backgroundColor: 'var(--red-soft)',
+                  color: 'var(--red)',
+                }}
+              >
+                {error}
+              </div>
+            )}
           </div>
 
           <div
-            className="flex items-center justify-between gap-2 flex-wrap pt-2 border-t"
+            data-testid="agent-model-footer"
+            className="shrink-0 flex items-center justify-between gap-2 flex-wrap pt-2 border-t"
             style={{ borderColor: 'var(--border-soft)' }}
           >
             <div className="text-[10px] min-w-0" style={{ color: 'var(--muted)' }}>
@@ -812,19 +843,6 @@ export function AgentModelControl({
               </button>
             </div>
           </div>
-
-          {error && (
-            <div
-              role="alert"
-              className="rounded-xl px-3 py-1.5 text-[10.5px]"
-              style={{
-                backgroundColor: 'var(--red-soft)',
-                color: 'var(--red)',
-              }}
-            >
-              {error}
-            </div>
-          )}
         </div>
       )}
     </div>
