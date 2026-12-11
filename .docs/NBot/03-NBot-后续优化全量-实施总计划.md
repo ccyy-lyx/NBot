@@ -73,12 +73,12 @@
 | --- | --- | --- | --- | --- |
 | B3-1 | 变更总览 + 行内 Diff 评论 + 版本绑定 | 远程接管 P1 + 竞品增量 | 未开始 | 按会话聚合 diff、评论表、行内容哈希、刷新/换版不串行。 |
 | B3-2 | 检查点与回滚 + 配额清理 | 远程接管 P1 | 未开始 | 只快照触碰文件、5 秒保护、refs 清理、大仓库降级。 |
-| B3-3 | 「需要你」事件收件箱 | 远程接管 P1 | 未开始 | 审批/提问/完成/失败聚合、免打扰、未读、键盘处理。 |
+| B3-3 | 「需要你」事件收件箱 | 远程接管 P1 | **部分完成** | 应用内收件箱聚合待审批/待回答/最近中断失败，免打扰与直达会话；`codeAttentionInbox.test.tsx` 2/2，提交 `5569359`。未做独立事件表、去重/聚合/跨端已读与推送。 |
 | B3-4 | 运行中纠偏（steer） | 远程接管 P1 + 原生适配器 | 未开始 | Codex/agy 同轮追加、按 Agent 能力矩阵、重复提交幂等。 |
 | B3-5 | 设备配对与单设备吊销 | 远程接管 P2 | 未开始 | `user_devices`、一次性配对码、推送 token、单设备吊销。 |
 | B3-6 | 多 Worker / 跨机转交 | Code 工作区 + 竞品 P3 | 未开始 | 多机在线、目标校验、分支/工作树一致性、失败保留源端。 |
 | B3-7 | Git/PR/CI 闭环：提交、推送、开 PR、等待当前提交、CI 失败回流 | 远程接管 P1 + 竞品增量 P2 | 未开始 | push/PR 必须人工确认；凭据留 Worker；旧提交失败只进历史。 |
-| B3-8 | 上下文透视补全：仓库规则文件清单、冲突检测、本次不注入 | 远程接管 P1 | 部分完成 | O9 已做「本次加载」工作流/技能/MCP/联网/权限；仓库 `AGENTS.md`/`CLAUDE.md`/`.cursor/rules` 清单、冲突检测与「本次不注入」未做。 |
+| B3-8 | 上下文透视补全：仓库规则文件清单、冲突检测、本次不注入 | 远程接管 P1 | **部分完成** | Worker `code.context_scan` + Hub `GET /sessions/:id/context` + 「本次加载」仓库规则区；`contextFiles.test.ts` 2/2，提交 `409242a`。未做冲突检测、最后读取时间、本次不注入。 |
 | B3-9 | Code 用量与订阅额度 | Code 用量与订阅额度 | 未开始 | 只读、低频、凭据不出 Worker；低风险源 agy/OpenCode 先行，Cursor 暂缓。 |
 | B3-10 | 手机后台推送与可操作审批（通知 outbox、签名短链、去重/跨端已读） | 远程接管 P0 | 阻塞 | 需 FCM / Web Push 凭据；审批/提问/完成/失败分类，重复点击 409，推送失败不阻塞应用内审批。 |
 
@@ -122,6 +122,8 @@
 | 2026-12-11 | B4-2 | 系统 TTS | `messageMetaTts.test.tsx` 2/2；web typecheck + eslint 通过 | 已完成 |
 | 2026-12-11 | B4-4 | Chat 转 Code | `chatToCodeModal.test.tsx` 2/2；web typecheck + eslint 通过 | 已完成 |
 | 2026-12-11 | B4-5 | 生日/纪念日提醒 | `familyDateReminder.test.ts` 2/2；server typecheck + eslint 通过 | 已完成 |
+| 2026-12-12 | B3-8 | 仓库规则清单 | `contextFiles.test.ts` 2/2；worker/server/web typecheck + eslint 通过 | 部分完成 |
+| 2026-12-12 | B3-3 | 应用内事件收件箱 | `codeAttentionInbox.test.tsx` 2/2；web typecheck + eslint 通过 | 部分完成 |
 
 ---
 
