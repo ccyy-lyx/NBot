@@ -19,6 +19,7 @@ export * from './runtime/index.js';
 export * from './runtime/defaultRegistry.js';
 export * from './client.js';
 export * from './installIdentity.js';
+export * from './eventArtifact.js';
 
 /** 本地 Worker 运行配置 */
 export interface WorkerConfig extends WorkerClientOptions {

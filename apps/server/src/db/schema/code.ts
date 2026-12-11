@@ -288,3 +288,20 @@ export const codeTurnRuns = pgTable('code_turn_runs', {
   startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
   endedAt: timestamp('ended_at', { withTimezone: true }),
 });
+
+/** M1 S22：长输出完整内容引用（文件在 Worker 本地） */
+export const codeEventArtifacts = pgTable('code_event_artifacts', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  eventId: varchar('event_id', { length: 128 }).notNull(),
+  workerNodeId: uuid('worker_node_id').notNull(),
+  relativePath: text('relative_path').notNull(),
+  byteSize: bigint('byte_size', { mode: 'number' }).notNull().default(0),
+  encoding: varchar('encoding', { length: 32 }).notNull().default('utf-8'),
+  isBinary: boolean('is_binary').notNull().default(false),
+  sha256: varchar('sha256', { length: 64 }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+});

@@ -1291,6 +1291,46 @@ export class WorkerHub {
         inserted = true;
       }
 
+      // M1 S22：长输出完整内容只存引用；文件在 Worker 本地，Hub 不存大文本。
+      const artifactMeta =
+        payload.artifact && typeof payload.artifact === 'object'
+          ? (payload.artifact as Record<string, unknown>)
+          : null;
+      if (
+        artifactMeta &&
+        typeof artifactMeta.relativePath === 'string' &&
+        typeof artifactMeta.sha256 === 'string'
+      ) {
+        await tx.query(
+          `INSERT INTO code_event_artifacts
+             (code_session_id, event_id, worker_node_id, relative_path, byte_size,
+              encoding, is_binary, sha256, expires_at)
+           SELECT $1, $2, p.worker_node_id, $3, $4, $5, $6, $7,
+                  NOW() + INTERVAL '30 days'
+             FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+            WHERE s.id = $1
+           ON CONFLICT (code_session_id, event_id) DO UPDATE
+             SET relative_path = EXCLUDED.relative_path,
+                 byte_size = EXCLUDED.byte_size,
+                 encoding = EXCLUDED.encoding,
+                 is_binary = EXCLUDED.is_binary,
+                 sha256 = EXCLUDED.sha256,
+                 expires_at = EXCLUDED.expires_at`,
+          [
+            sessionId,
+            eventId,
+            artifactMeta.relativePath.slice(0, 2000),
+            Number(artifactMeta.byteSize ?? 0) || 0,
+            typeof artifactMeta.encoding === 'string'
+              ? artifactMeta.encoding.slice(0, 32)
+              : 'utf-8',
+            artifactMeta.isBinary === true,
+            artifactMeta.sha256.slice(0, 64),
+          ]
+        );
+      }
+
       if (isTerminal) {
         const nextStatus = locked[0].stop_requested_at
           ? 'aborted'

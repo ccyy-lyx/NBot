@@ -27,6 +27,11 @@ import {
   type SensitiveOpHandler,
 } from './adapters/index.js';
 import { ApprovalGate } from './approvalGate.js';
+import {
+  cleanupEventArtifacts,
+  readEventArtifact,
+  writeEventArtifact,
+} from './eventArtifact.js';
 import { loadOrCreateInstallId } from './installIdentity.js';
 import { PathGuard } from './pathGuard.js';
 import { SessionManager } from './runtime/sessionManager.js';
@@ -415,6 +420,8 @@ export class WorkerClient {
   /** 启动反向长连并在首次连接鉴权成功后 resolve */
   public async start(): Promise<void> {
     this.stopped = false;
+    // M1 S21：尽力清理超过 30 天的本地完整输出 artifact；失败不影响启动。
+    cleanupEventArtifacts();
     this.lastAgentsStatus = await this.detectAgentStatuses();
     await this.connectOnce(true);
   }
@@ -1166,6 +1173,14 @@ export class WorkerClient {
         if (key.startsWith(`${sessionId}:`)) this.streamOffsets.delete(key);
       }
     }
+    // M1 S21：超过预览上限的命令/Diff 完整内容落本地 artifact，只把引用发给 Hub。
+    const fullArtifactText =
+      ev.kind === 'diff' || ev.kind === 'tool_call'
+        ? ev.fullDiffText ?? ev.fullContent
+        : undefined;
+    const artifact = fullArtifactText
+      ? writeEventArtifact(sessionId, event.eventId, fullArtifactText)
+      : undefined;
     this.sendRaw({
       type: 'code.stream',
       payload: {
@@ -1183,6 +1198,7 @@ export class WorkerClient {
         itemId: event.providerItemId ?? undefined,
         offset: event.offset,
         parentId: event.parentId,
+        ...(artifact ? { artifact } : {}),
         externalSessionRef:
           event.kind === 'done' || event.kind === 'error'
             ? externalSessionRef
@@ -1482,6 +1498,31 @@ export class WorkerClient {
           reqId,
           ok: true,
           data: injected,
+        });
+        return;
+      }
+
+      if (method === 'code.artifact.read') {
+        const sessionId = String(params.sessionId ?? '');
+        const eventId = String(params.eventId ?? '');
+        const artifact =
+          sessionId && eventId
+            ? readEventArtifact(sessionId, eventId)
+            : null;
+        if (!artifact) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: 'ARTIFACT_NOT_FOUND',
+          });
+          return;
+        }
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: artifact,
         });
         return;
       }

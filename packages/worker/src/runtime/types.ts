@@ -114,6 +114,9 @@ export interface AgentEvent {
   /** 文本已累计长度（UTF-16）；由 Worker 在发送前补齐 */
   offset?: number;
   parentId?: string | null;
+  /** M1 S21：被预览上限截断前的完整内容；只供 Worker 落 artifact，不直接发给 Hub */
+  fullContent?: string;
+  fullDiffText?: string;
 }
 
 /** 附件输入（S11 完整校验） */

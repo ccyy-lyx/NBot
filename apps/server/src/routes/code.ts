@@ -3067,6 +3067,44 @@ export function registerCodeRoutes(
           });
         }
         const item = toEventDto(single[0]);
+        // M1 S22/S23：若该事件有完整 artifact，按 eventId 从 Worker 读取后替换预览；
+        // 现有「展开完整输出」入口因此无需新增交互。
+        const artifactRows = await dbContext.query<{
+          relative_path: string;
+          encoding: string;
+          is_binary: boolean;
+        }>(
+          `SELECT relative_path, encoding, is_binary
+             FROM code_event_artifacts
+            WHERE code_session_id = $1 AND event_id = $2
+            LIMIT 1`,
+          [id, query.eventId]
+        );
+        if (artifactRows[0] && workerHub.isOnline()) {
+          const full = await workerHub
+            .callWorkerRpc<{
+              content: string;
+              encoding: string;
+              isBinary: boolean;
+            }>('code.artifact.read', {
+              sessionId: id,
+              eventId: query.eventId,
+            })
+            .catch(() => null);
+          if (full?.content) {
+            if (item.kind === 'diff') {
+              item.diffText = full.content;
+            } else {
+              item.content = full.content;
+            }
+            item.payload = {
+              ...(item.payload ?? {}),
+              artifact: true,
+              truncated: false,
+              contentKind: full.isBinary ? 'binary' : 'text',
+            };
+          }
+        }
         return createSuccess({
           items: [item],
           lastSeq: item.seq,
