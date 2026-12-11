@@ -44,6 +44,7 @@ import {
   type WsMemoryExtractedPayload,
 } from '@nbot/shared';
 import { AddWorkspaceDialog } from './components/AddWorkspaceDialog';
+import type { WsConnectionState } from './lib/wsClient';
 import type { CodeAgentSettingsParams } from './components/AgentModelControl';
 import { AppShell } from './components/AppShell';
 import { ArchivedConversationsSheet } from './components/ArchivedConversationsSheet';
@@ -133,7 +134,14 @@ function conversationIdFromPath(path: string): string | null {
 }
 
 export function AppContent({ initialPath }: AppRouterProps) {
-  const { user, api, subscribeWs } = useAuth();
+  const {
+    user,
+    api,
+    subscribeWs,
+    subscribeWsState,
+    setWsSyncing,
+    wsConnectionState,
+  } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [pathname, setPathname] = useState<string>(
     () => initialPath ?? window.location.pathname
@@ -233,6 +241,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeRuntimeEventsBySession, setCodeRuntimeEventsBySession] = useState<
     Record<string, CodeStreamEventDto[]>
   >({});
+  const codeRuntimeEventsRef = useRef(codeRuntimeEventsBySession);
+  codeRuntimeEventsRef.current = codeRuntimeEventsBySession;
   /** M9 S6：按工作区隔离的「总是允许」规则（全部未撤销规则） */
   const [codeRules, setCodeRules] = useState<CodePermissionRuleDto[]>([]);
   const [codeWorkflowSkills, setCodeWorkflowSkills] = useState<
@@ -2053,6 +2063,96 @@ export function AppContent({ initialPath }: AppRouterProps) {
     flushQueuedCodeSend,
   ]);
 
+  // M1 S4：重连/回前台后先拉状态快照，再按 seq 补事件与待决卡；对账期间置 syncing 暂停发送
+  const reconcileCodeSession = useCallback(
+    async (sessionId: string) => {
+      setWsSyncing(true);
+      try {
+        const state = await api.getCodeSessionState(sessionId);
+        setCodeSessions((prev) =>
+          prev.map((session) =>
+            session.id === sessionId
+              ? {
+                  ...session,
+                  status: state.session.status,
+                  ...(state.session.archivedAt
+                    ? { archivedAt: state.session.archivedAt }
+                    : {}),
+                }
+              : session
+          )
+        );
+        const cached = codeRuntimeEventsRef.current[sessionId] ?? [];
+        const lastSeq = cached.reduce(
+          (max, item) => Math.max(max, item.seq ?? 0),
+          0
+        );
+        const [replay, messages, approvals, questions] = await Promise.all([
+          api.listCodeSessionEvents(sessionId, lastSeq, 500),
+          api.listCodeMessages(sessionId),
+          api.listCodeApprovals({ sessionId }),
+          api.listCodeQuestions(sessionId, 'pending'),
+        ]);
+        if (replay.items.length > 0) {
+          setCodeRuntimeEventsBySession((prev) => {
+            const list = prev[sessionId] ?? [];
+            const seen = new Set(list.map((item) => item.eventId));
+            const merged = [...list];
+            for (const item of replay.items) {
+              if (!seen.has(item.eventId)) {
+                seen.add(item.eventId);
+                merged.push(item);
+              }
+            }
+            merged.sort((a, b) => a.seq - b.seq);
+            return { ...prev, [sessionId]: merged };
+          });
+        }
+        setCodeMessagesBySession((prev) => ({
+          ...prev,
+          [sessionId]: Array.isArray(messages.items) ? messages.items : [],
+        }));
+        const pendingApprovals = approvals.items.filter(
+          (item) => item.status === 'pending'
+        );
+        setCodeApprovals((prev) => [
+          ...pendingApprovals,
+          ...prev.filter((item) => item.codeSessionId !== sessionId),
+        ]);
+        setCodeQuestionsBySession((prev) => ({
+          ...prev,
+          [sessionId]: Array.isArray(questions.items) ? questions.items : [],
+        }));
+      } catch {
+        // 对账失败不阻塞浏览；下一次 online/回前台会重试
+      } finally {
+        setWsSyncing(false);
+      }
+    },
+    [api, setWsSyncing]
+  );
+
+  useEffect(() => {
+    if (!isOwnerRole) return;
+    let previous: WsConnectionState = 'offline';
+    return subscribeWsState((state) => {
+      const before = previous;
+      previous = state;
+      if (
+        state === 'online' &&
+        (before === 'offline' || before === 'connecting') &&
+        activeCodeSessionId
+      ) {
+        void reconcileCodeSession(activeCodeSessionId);
+      }
+    });
+  }, [
+    isOwnerRole,
+    subscribeWsState,
+    activeCodeSessionId,
+    reconcileCodeSession,
+  ]);
+
   useEffect(() => {
     if (!userId || !isOwnerRole) return;
     void refreshGlobalCodeQuestions().catch(() => undefined);
@@ -2619,6 +2719,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onSend={async (content, clientMsgId, attachments) => {
                 if (!sid) return;
+                if (wsConnectionState !== 'online') {
+                  showToast(
+                    '连接正在恢复',
+                    '正在与主力电脑同步，请稍候再发送；已输入内容不会丢失'
+                  );
+                  throw new Error('WS_NOT_ONLINE');
+                }
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
                 try {
                   const res = await api.sendCodeMessage(sid, {
@@ -2641,6 +2748,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onRetryLast={async () => {
                 if (!sid) return;
+                if (wsConnectionState !== 'online') {
+                  showToast('连接正在恢复', '请稍候再重试；已执行的操作不会自动撤销');
+                  return;
+                }
                 const lastUserMessage = [
                   ...(codeMessagesBySession[sid] ?? []),
                 ]

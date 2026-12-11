@@ -14,7 +14,12 @@ import {
 } from 'react';
 import type { AuthResp, UserSummary, WsEvent } from '@nbot/shared';
 import { NBotApiClient } from '../lib/api';
-import { NBotWsClient, type WsListener } from '../lib/wsClient';
+import {
+  NBotWsClient,
+  type WsConnectionState,
+  type WsListener,
+  type WsStateListener,
+} from '../lib/wsClient';
 
 /** 仅主人可访问的受限路径前缀（家人直访必拦截至无访问权限页） */
 export const OWNER_ONLY_PATHS = ['/code', '/settings/system'] as const;
@@ -66,6 +71,11 @@ export interface AuthContextValue {
   clearRevokedReason: () => void;
   clearForbiddenNotice: () => void;
   subscribeWs: (listener: WsListener) => () => void;
+  /** WS 连接状态：connecting / online / syncing / offline */
+  wsConnectionState: WsConnectionState;
+  subscribeWsState: (listener: WsStateListener) => () => void;
+  /** 对账期间置为 syncing，结束后恢复 online */
+  setWsSyncing: (syncing: boolean) => void;
   /** 仅供测试注入实时事件，验证 session.revoked 等响应 */
   emitWsEventForTest: (event: WsEvent) => void;
 }
@@ -96,6 +106,11 @@ export function AuthProvider({
 
   const wsRef = useRef<NBotWsClient | null>(null);
   const listenersRef = useRef<Set<WsListener>>(new Set());
+  const stateListenersRef = useRef<Set<WsStateListener>>(new Set());
+  const [wsConnectionState, setWsConnectionState] =
+    useState<WsConnectionState>('offline');
+  const wsConnectionStateRef = useRef<WsConnectionState>('offline');
+  wsConnectionStateRef.current = wsConnectionState;
 
   const [sessionReadyForWs, setSessionReadyForWs] = useState<boolean>(
     () => disableAutoWs || !session?.accessToken
@@ -222,6 +237,12 @@ export function AuthProvider({
           fn(event);
         }
       },
+      onStateChange: (state) => {
+        setWsConnectionState(state);
+        for (const fn of stateListenersRef.current) {
+          fn(state);
+        }
+      },
     });
     wsRef.current = client;
     if (!disableAutoWs && sessionReadyForWs) {
@@ -241,6 +262,18 @@ export function AuthProvider({
     return () => {
       listenersRef.current.delete(listener);
     };
+  }, []);
+
+  const subscribeWsState = useCallback((listener: WsStateListener) => {
+    stateListenersRef.current.add(listener);
+    listener(wsConnectionStateRef.current);
+    return () => {
+      stateListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const setWsSyncing = useCallback((syncing: boolean) => {
+    wsRef.current?.setSyncing(syncing);
   }, []);
 
   const emitWsEventForTest = useCallback(
@@ -273,6 +306,9 @@ export function AuthProvider({
       clearRevokedReason,
       clearForbiddenNotice,
       subscribeWs,
+      wsConnectionState,
+      subscribeWsState,
+      setWsSyncing,
       emitWsEventForTest,
     }),
     [
@@ -285,6 +321,9 @@ export function AuthProvider({
       clearRevokedReason,
       clearForbiddenNotice,
       subscribeWs,
+      wsConnectionState,
+      subscribeWsState,
+      setWsSyncing,
       emitWsEventForTest,
     ]
   );

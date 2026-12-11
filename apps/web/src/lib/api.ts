@@ -37,6 +37,7 @@ import {
   type CodeSessionCreateReq,
   type CodeSessionDto,
   type CodeSessionSettingsReq,
+  type CodeSessionStateDto,
   type CodeSessionSwitchAgentReq,
   type CodeStreamReplayDto,
   type CodeWorkspaceStatusDto,
@@ -822,6 +823,13 @@ export class NBotApiClient {
     sessionId: string
   ): Promise<{ items: CodeMessageDto[] }> {
     return this.request(`/api/v1/code/sessions/${sessionId}/messages`);
+  }
+
+  /** M1 S2/S4：会话状态快照，重连/回前台对账第一跳 */
+  public getCodeSessionState(
+    sessionId: string
+  ): Promise<CodeSessionStateDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/state`);
   }
 
   public sendCodeMessage(
