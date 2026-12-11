@@ -68,7 +68,10 @@ describe('设置页自动获取模型列表', () => {
 
     const user = userEvent.setup();
     renderCard();
-    expect(await screen.findByText(/暂未添加模型服务商/)).toBeInTheDocument();
+    expect(await screen.findByText(/还没有服务商/)).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: '添加第一个服务商' })
+    );
 
     await user.type(
       screen.getByPlaceholderText(/接口地址/),
@@ -143,6 +146,7 @@ describe('设置页自动获取模型列表', () => {
 
     const user = userEvent.setup();
     renderCard();
+    await user.click(await screen.findByRole('button', { name: '添加服务商' }));
     const modelsInput = await screen.findByPlaceholderText(/可用模型列表/);
     await user.type(modelsInput, 'my-custom-model');
     await user.type(
@@ -220,6 +224,9 @@ describe('设置页自动获取模型列表', () => {
 
     const user = userEvent.setup();
     renderCard();
+    await user.click(
+      await screen.findByRole('button', { name: '模型管理' })
+    );
 
     const familyModel = await screen.findByRole('checkbox', {
       name: '家人可用模型 chat-main',
@@ -233,10 +240,9 @@ describe('设置页自动获取模型列表', () => {
     ).not.toBeChecked();
 
     await user.click(familyModel);
-    await user.click(
-      screen.getByRole('button', { name: '保存家人可用范围' })
-    );
-    expect(await screen.findByText('家人可用的裸模型范围已保存')).toBeInTheDocument();
+    expect(
+      await screen.findByText('家人现在可以使用「chat-main」')
+    ).toBeInTheDocument();
     expect(patchBodies).toHaveLength(1);
     expect(patchBodies[0]).toEqual({ familyModels: ['chat-main'] });
   });

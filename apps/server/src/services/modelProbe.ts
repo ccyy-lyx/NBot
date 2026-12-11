@@ -265,6 +265,185 @@ export async function probeVision(options: {
   }
 }
 
+export type ToolProbeVerdict = 'yes' | 'no';
+
+export interface ToolProbeOutcome {
+  toolCall: ToolProbeVerdict;
+  note: string;
+}
+
+/**
+ * 工具调用探测（M1 B3）：提供一个无副作用的 get_test_color，要求模型必须调用。
+ * OpenAI 兼容走 tools + tool_choice，Anthropic 兼容走 tools + tool_choice: any。
+ */
+export async function probeToolCall(options: {
+  kind: ProviderKind;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  fetchImpl?: typeof fetch;
+}): Promise<ToolProbeOutcome> {
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const isAnthropic = options.kind === 'anthropic_compat';
+  const endpoint = isAnthropic
+    ? joinApiPath(options.baseUrl, '/v1/messages')
+    : joinApiPath(options.baseUrl, '/v1/chat/completions');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  let body: Record<string, unknown>;
+  const tool = {
+    name: 'get_test_color',
+    description: '返回本次测试使用的颜色，无副作用；调用时必须传空对象参数。',
+    input_schema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  };
+  if (isAnthropic) {
+    headers['x-api-key'] = options.apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+    body = {
+      model: options.model,
+      max_tokens: 128,
+      messages: [
+        {
+          role: 'user',
+          content:
+            '请调用 get_test_color 工具，参数传空对象 {}；不要直接用文字回答。',
+        },
+      ],
+      tools: [tool],
+      tool_choice: { type: 'any' },
+    };
+  } else {
+    headers.Authorization = `Bearer ${options.apiKey}`;
+    body = {
+      model: options.model,
+      max_tokens: 128,
+      stream: false,
+      messages: [
+        {
+          role: 'user',
+          content:
+            '请调用 get_test_color 工具，参数传空对象 {}；不要直接用文字回答。',
+        },
+      ],
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.input_schema,
+          },
+        },
+      ],
+      tool_choice: 'required',
+    };
+  }
+
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    if (
+      res.status === 0 ||
+      res.type === 'opaqueredirect' ||
+      (res.status >= 300 && res.status < 400)
+    ) {
+      throw new AppError({
+        statusCode: 503,
+        code: ErrorCode.LLM_UNAVAILABLE,
+        message: `Tool probe blocked redirect status ${res.status}`,
+        userMessage: '该地址发生了跳转，已停止请求，避免密钥被带到其他网站',
+      });
+    }
+    const rawText = await readText(res, 200_000);
+    if (!res.ok) {
+      const lower = rawText.toLowerCase();
+      if (
+        res.status === 400 &&
+        (lower.includes('tool') ||
+          lower.includes('function') ||
+          lower.includes('not support'))
+      ) {
+        return {
+          toolCall: 'no',
+          note: `上游不支持工具调用（HTTP ${res.status}）`,
+        };
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new AppError({
+          statusCode: 503,
+          code: ErrorCode.LLM_UNAVAILABLE,
+          message: `Tool probe HTTP ${res.status}`,
+          userMessage: '密钥无效或没有调用这个模型的权限',
+        });
+      }
+      throw new AppError({
+        statusCode: 503,
+        code: ErrorCode.LLM_UNAVAILABLE,
+        message: `Tool probe HTTP ${res.status}: ${scrubSecret(rawText.slice(0, 180), options.apiKey)}`,
+        userMessage: '工具调用测试没有完成。请检查模型名、协议类型和接口是否可从服务器访问',
+      });
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText) as unknown;
+    } catch {
+      return { toolCall: 'no', note: '上游返回的不是 JSON，无法确认工具调用' };
+    }
+    const called = isAnthropic
+      ? hasAnthropicToolUse(parsed)
+      : hasOpenAiToolCall(parsed);
+    return called
+      ? { toolCall: 'yes', note: '上游返回了 get_test_color 工具调用' }
+      : { toolCall: 'no', note: '上游没有返回合法的 get_test_color 工具调用' };
+  } catch (err) {
+    throw mapTransportError(err, options.apiKey, PROBE_TIMEOUT_MS);
+  }
+}
+
+function hasOpenAiToolCall(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const choices = (payload as { choices?: unknown }).choices;
+  if (!Array.isArray(choices) || choices.length === 0) return false;
+  const message =
+    choices[0] && typeof choices[0] === 'object'
+      ? (choices[0] as { message?: Record<string, unknown> }).message
+      : null;
+  const toolCalls = message?.tool_calls;
+  if (Array.isArray(toolCalls)) {
+    return toolCalls.some(
+      (call) =>
+        call &&
+        typeof call === 'object' &&
+        (call as { function?: { name?: string } }).function?.name ===
+          'get_test_color'
+    );
+  }
+  const fn = message?.function_call as { name?: string } | undefined;
+  return fn?.name === 'get_test_color';
+}
+
+function hasAnthropicToolUse(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const content = (payload as { content?: unknown }).content;
+  if (!Array.isArray(content)) return false;
+  return content.some(
+    (block) =>
+      block &&
+      typeof block === 'object' &&
+      (block as { type?: string }).type === 'tool_use' &&
+      (block as { name?: string }).name === 'get_test_color'
+  );
+}
+
 function mimeFromBase64(dataBase64: string): 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' {
   if (dataBase64.startsWith('iVBORw0')) return 'image/png';
   if (dataBase64.startsWith('/9j/')) return 'image/jpeg';

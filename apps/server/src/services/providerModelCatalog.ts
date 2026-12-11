@@ -3,7 +3,12 @@
  * 职责：用主人填写的接口地址和密钥，按 OpenAI / Anthropic 兼容协议请求模型列表。
  * 不落库、不回显密钥；遇到跳转立即停止，避免把密钥带到别的主机。
  */
-import { ErrorCode, redactSensitiveText, type ProviderKind } from '@nbot/shared';
+import {
+  ErrorCode,
+  redactSensitiveText,
+  type ProviderKind,
+  type ProviderModelMetadata,
+} from '@nbot/shared';
 import { AppError } from '../lib/errors.js';
 
 /** 单次最多采纳的模型名数量，避免把超长目录整段塞进表单 */
@@ -20,6 +25,7 @@ const ACTION_SUFFIX =
 
 export interface ModelCatalogPage {
   ids: string[];
+  metadata: Record<string, ProviderModelMetadata>;
   hasMore: boolean;
   lastId?: string;
 }
@@ -27,6 +33,7 @@ export interface ModelCatalogPage {
 export interface DiscoverModelsResult {
   models: string[];
   truncated: boolean;
+  metadata: Record<string, ProviderModelMetadata>;
 }
 
 export interface DiscoverUpstreamOptions {
@@ -99,13 +106,104 @@ function collectIds(list: unknown[]): string[] {
   return ids;
 }
 
-/** 从 OpenAI 兼容或 Anthropic 的一页 JSON 里抽出模型 id */
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function positiveInt(value: unknown): number | undefined {
+  const num = typeof value === 'string' ? Number(value) : value;
+  if (typeof num !== 'number' || !Number.isFinite(num)) return undefined;
+  const rounded = Math.floor(num);
+  return rounded > 0 && rounded <= 100_000_000 ? rounded : undefined;
+}
+
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const list = value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+    .slice(0, 24);
+  return list.length > 0 ? Array.from(new Set(list)) : undefined;
+}
+
+/**
+ * 解析上游 /v1/models 单个条目的上下文/最大输出/输入模态。
+ * 兼容 OpenRouter 风格（context_length / top_provider / architecture）与 Anthropic（max_input_tokens / capabilities）。
+ * 读不到就返回 null，绝不按模型名猜测。
+ */
+export function parseModelMetadata(item: unknown): ProviderModelMetadata | null {
+  const obj = asRecord(item);
+  if (!obj) return null;
+  const topProvider = asRecord(obj.top_provider);
+  const architecture = asRecord(obj.architecture);
+  const capabilities = asRecord(obj.capabilities);
+
+  const contextWindow =
+    positiveInt(obj.context_length) ??
+    positiveInt(obj.context_window) ??
+    positiveInt(obj.max_input_tokens) ??
+    positiveInt(topProvider?.context_length);
+  const maxOutputTokens =
+    positiveInt(obj.max_completion_tokens) ??
+    positiveInt(obj.max_output_tokens) ??
+    positiveInt(obj.max_tokens) ??
+    positiveInt(topProvider?.max_completion_tokens);
+
+  let inputModalities =
+    stringList(architecture?.input_modalities) ??
+    stringList(obj.input_modalities);
+  if (!inputModalities) {
+    const imageInput = asRecord(capabilities?.image_input);
+    if (imageInput?.supported === true) inputModalities = ['text', 'image'];
+  }
+  const supportedParameters = stringList(obj.supported_parameters);
+
+  if (
+    contextWindow === undefined &&
+    maxOutputTokens === undefined &&
+    inputModalities === undefined &&
+    supportedParameters === undefined
+  ) {
+    return null;
+  }
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(inputModalities ? { inputModalities } : {}),
+    ...(supportedParameters ? { supportedParameters } : {}),
+    metadataSource: 'upstream',
+  };
+}
+
+function collectMetadata(
+  list: unknown[]
+): Record<string, ProviderModelMetadata> {
+  const metadata: Record<string, ProviderModelMetadata> = {};
+  for (const item of list) {
+    const obj = asRecord(item);
+    if (!obj) continue;
+    const id = acceptModelId(String(obj.id ?? ''));
+    if (!id || metadata[id]) continue;
+    const parsed = parseModelMetadata(obj);
+    if (parsed) metadata[id] = parsed;
+  }
+  return metadata;
+}
+
+/** 从 OpenAI 兼容或 Anthropic 的一页 JSON 里抽出模型 id 与可用元数据 */
 export function parseModelCatalogPage(payload: unknown): ModelCatalogPage {
   if (Array.isArray(payload)) {
-    return { ids: collectIds(payload), hasMore: false };
+    return {
+      ids: collectIds(payload),
+      metadata: collectMetadata(payload),
+      hasMore: false,
+    };
   }
   if (!payload || typeof payload !== 'object') {
-    return { ids: [], hasMore: false };
+    return { ids: [], metadata: {}, hasMore: false };
   }
   const obj = payload as Record<string, unknown>;
   const rawList = Array.isArray(obj.data)
@@ -119,6 +217,7 @@ export function parseModelCatalogPage(payload: unknown): ModelCatalogPage {
       : undefined;
   return {
     ids: collectIds(rawList),
+    metadata: collectMetadata(rawList),
     hasMore: obj.has_more === true && Boolean(lastId),
     lastId,
   };
@@ -326,6 +425,7 @@ export async function discoverUpstreamModels(
   const headers = catalogHeaders(kind, apiKey);
   const seen = new Set<string>();
   const models: string[] = [];
+  const metadata: Record<string, ProviderModelMetadata> = {};
   let truncated = false;
   let afterId: string | undefined;
 
@@ -401,6 +501,8 @@ export async function discoverUpstreamModels(
         }
         seen.add(id);
         models.push(id);
+        const meta = parsed.metadata[id];
+        if (meta) metadata[id] = meta;
       }
 
       if (truncated) break;
@@ -422,5 +524,5 @@ export async function discoverUpstreamModels(
     });
   }
 
-  return { models, truncated };
+  return { models, truncated, metadata };
 }

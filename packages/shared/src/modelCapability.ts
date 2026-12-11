@@ -11,6 +11,16 @@ export type ModelVision = z.infer<typeof ModelVisionSchema>;
 export const ModelCapabilitySchema = z.object({
   vision: ModelVisionSchema,
   imageGen: z.boolean(),
+  /** M1 B1：多模态仅作元数据徽标，不单独测试 */
+  multimodal: ModelVisionSchema.optional(),
+  /** M1 B1：工具调用能力 */
+  toolCall: ModelVisionSchema.optional(),
+  contextWindow: z.number().int().positive().optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+  contextSource: z.enum(['upstream', 'manual', 'unknown']).optional(),
+  probeNote: z.string().max(500).optional(),
+  probedAt: z.string().max(40).optional(),
+  stale: z.boolean().optional(),
   testedAt: z.string().max(40).optional(),
   note: z.string().max(200).optional(),
 });
@@ -54,11 +64,19 @@ export function normalizeModelCaps(raw: unknown): ModelCaps {
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   const out: ModelCaps = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
     const name = key.trim();
     if (!name || name.length > 128) continue;
-    const parsed = ModelCapabilitySchema.safeParse(value);
-    if (parsed.success) out[name] = parsed.data;
+    const parsed = ModelCapabilitySchema.safeParse(entry);
+    if (parsed.success) {
+      out[name] = {
+        multimodal: 'untested',
+        toolCall: 'untested',
+        contextSource: 'unknown',
+        stale: false,
+        ...parsed.data,
+      };
+    }
   }
   return out;
 }
@@ -73,11 +91,89 @@ export function effectiveModelCapability(
     return {
       vision: 'no',
       imageGen: true,
+      multimodal: 'no',
+      toolCall: 'no',
+      contextSource: 'unknown',
+      stale: false,
       testedAt: saved?.testedAt,
       note: saved?.note ?? 'GPT 生图模型，不能识别图片',
     };
   }
-  return saved ?? { vision: 'untested', imageGen: false };
+  return (
+    saved
+      ? {
+          multimodal: 'untested',
+          toolCall: 'untested',
+          contextSource: 'unknown',
+          stale: false,
+          ...saved,
+        }
+      : {
+          vision: 'untested',
+          imageGen: false,
+          multimodal: 'untested',
+          toolCall: 'untested',
+          contextSource: 'unknown',
+          stale: false,
+        }
+  );
+}
+
+/**
+ * 把上游 /v1/models 的元数据合并进能力表（M1 B2）。
+ * 规则：手动填写的上下文/最大输出优先；上游值只补空；读不到保持未知。
+ */
+export interface UpstreamModelMetadataLike {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  inputModalities?: string[];
+  supportedParameters?: string[];
+}
+
+export function applyUpstreamModelMetadata(
+  caps: ModelCaps,
+  model: string,
+  meta: UpstreamModelMetadataLike | undefined
+): ModelCaps {
+  if (!meta) return caps;
+  const prev = caps[model];
+  const base: ModelCapability = prev
+    ? {
+        multimodal: 'untested',
+        toolCall: 'untested',
+        contextSource: 'unknown',
+        stale: false,
+        ...prev,
+      }
+    : {
+        vision: 'untested',
+        imageGen: false,
+        multimodal: 'untested',
+        toolCall: 'untested',
+        contextSource: 'unknown',
+        stale: false,
+      };
+  const next: ModelCapability = { ...base };
+  if (base.contextSource !== 'manual') {
+    if (meta.contextWindow !== undefined) {
+      next.contextWindow = meta.contextWindow;
+    }
+    if (next.contextWindow !== undefined) {
+      next.contextSource = 'upstream';
+    }
+  }
+  if (base.maxOutputTokens === undefined && meta.maxOutputTokens !== undefined) {
+    next.maxOutputTokens = meta.maxOutputTokens;
+  }
+  // 上游只用来补「多模态」徽标；是否能看图仍以真实识图测试为准
+  if (
+    next.multimodal === 'untested' &&
+    Array.isArray(meta.inputModalities) &&
+    meta.inputModalities.includes('image')
+  ) {
+    next.multimodal = 'yes';
+  }
+  return { ...caps, [model]: next };
 }
 
 /**

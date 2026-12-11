@@ -68,7 +68,6 @@ import {
   type ModelRouteUpsertReq,
   type NotifyChannelDto,
   type NotifyChannelUpsertReq,
-  type ModelCapability,
   type BotScheduleDto,
   type BotScheduleUpsert,
   type ScheduleTargetDto,
@@ -80,6 +79,9 @@ import {
   type ProviderDiscoverModelsReq,
   type ProviderDiscoverModelsResp,
   type ProviderProbeModelReq,
+  type ProviderProbeModelResp,
+  type ProviderProbeModelsReq,
+  type ProviderProbeModelsResp,
   type ProviderSummary,
   type ProviderUpdateReq,
   type RemoveMemberReq,
@@ -446,13 +448,21 @@ export class NBotApiClient {
     });
   }
 
-  /** 测试某个模型能不能看图。已保存的服务商会把结果记下来。 */
-  public probeProviderModel(body: ProviderProbeModelReq): Promise<{
-    model: string;
-    capability: ModelCapability;
-    persisted: boolean;
-  }> {
+  /** 测试某个模型能不能看图或调用工具。已保存的服务商会把结果记下来。 */
+  public probeProviderModel(
+    body: ProviderProbeModelReq
+  ): Promise<ProviderProbeModelResp> {
     return this.request('/api/v1/settings/providers/probe-model', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** 批量测试（串行）：一次最多 20 个模型 */
+  public probeProviderModels(
+    body: ProviderProbeModelsReq
+  ): Promise<ProviderProbeModelsResp> {
+    return this.request('/api/v1/settings/providers/probe-models', {
       method: 'POST',
       body: JSON.stringify(body),
     });
