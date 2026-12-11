@@ -27,6 +27,9 @@ import { AppError } from '../lib/errors.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
+const DEFAULT_WORKER_GRACE_MS = 90_000;
+const MIN_WORKER_GRACE_MS = 60_000;
+const MAX_WORKER_GRACE_MS = 120_000;
 const RPC_TIMEOUT_MS = 20_000;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
 const MAX_EVENT_TEXT_BYTES = 64 * 1024;
@@ -277,6 +280,11 @@ export class WorkerHub {
   private nodeId: string | null = null;
   private nodeKey = 'primary-pc';
   private online = false;
+  /** online | reconnecting | offline；reconnecting 期间保留在途任务，等待 Worker 重连 */
+  private connectionState: 'online' | 'reconnecting' | 'offline' = 'offline';
+  private reconnectDeadlineAt: number | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly graceMs: number;
   private lastHeartbeatAt = 0;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private rpcSeq = 0;
@@ -308,6 +316,8 @@ export class WorkerHub {
     logger: FastifyBaseLogger;
     workerToken?: string;
     heartbeatTimeoutMs?: number;
+    /** 断线宽限毫秒；不传时读 NBOT_WORKER_GRACE_MS，缺省 90 秒，环境值夹在 60–120 秒 */
+    graceMs?: number;
   }) {
     this.dbContext = options.dbContext;
     this.clientHub = options.clientHub;
@@ -319,6 +329,13 @@ export class WorkerHub {
         : '');
     this.heartbeatTimeoutMs =
       options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    if (typeof options.graceMs === 'number' && Number.isFinite(options.graceMs)) {
+      this.graceMs = Math.max(10, Math.floor(options.graceMs));
+    } else {
+      const raw = Number(process.env.NBOT_WORKER_GRACE_MS);
+      const parsed = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_WORKER_GRACE_MS;
+      this.graceMs = Math.min(MAX_WORKER_GRACE_MS, Math.max(MIN_WORKER_GRACE_MS, parsed));
+    }
   }
 
   public getExpectedToken(): string {
@@ -331,6 +348,24 @@ export class WorkerHub {
 
   public getActiveNodeId(): string | null {
     return this.nodeId;
+  }
+
+  /** 当前连接态：online / reconnecting / offline */
+  public getConnectionState(): 'online' | 'reconnecting' | 'offline' {
+    return this.connectionState;
+  }
+
+  /** 宽限期剩余毫秒；非重连态返回 0 */
+  public getGraceRemainingMs(): number {
+    if (this.connectionState !== 'reconnecting' || this.reconnectDeadlineAt === null) {
+      return 0;
+    }
+    return Math.max(0, this.reconnectDeadlineAt - Date.now());
+  }
+
+  /** 当前宽限毫秒配置，供状态接口/测试读取 */
+  public getGraceMs(): number {
+    return this.graceMs;
   }
 
   /** S1：读取最近一次 Worker 上报的能力快照（离线时返回上次已知值） */
@@ -508,8 +543,8 @@ export class WorkerHub {
 
       socket.once('close', () => {
         clearTimeout(authTimer);
-        if (this.socket === socket) {
-          void this.handleWorkerOffline('socket_closed');
+        if (this.socket === socket || this.socket === null) {
+          this.handleWorkerDisconnect('socket_closed');
         }
       });
     });
@@ -570,6 +605,9 @@ export class WorkerHub {
   /** 停机清理 */
   public close(): void {
     this.closed = true;
+    this.clearReconnectTimer();
+    this.reconnectDeadlineAt = null;
+    this.connectionState = 'offline';
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
@@ -592,9 +630,9 @@ export class WorkerHub {
     this.watchdogTimer = setInterval(() => {
       if (this.closed || !this.online) return;
       if (Date.now() - this.lastHeartbeatAt > this.heartbeatTimeoutMs) {
-        this.logger.warn('主力电脑心跳超时，判定离线并中断在途 Code 任务');
+        this.logger.warn('主力电脑心跳超时，先进入重连宽限，宽限后再判定离线');
         const old = this.socket;
-        void this.handleWorkerOffline('heartbeat_timeout');
+        this.handleWorkerDisconnect('heartbeat_timeout');
         if (old && old.readyState === 1) {
           old.close(4008, 'Heartbeat timeout');
         }
@@ -643,6 +681,8 @@ export class WorkerHub {
 
     this.nodeKey = nodeKey;
     this.online = true;
+    this.connectionState = 'online';
+    this.clearReconnectTimer();
     this.lastHeartbeatAt = Date.now();
     this.lastAgentsStatus = agents;
 
@@ -685,6 +725,8 @@ export class WorkerHub {
     // 仅向主人三端推送主机上线状态，绝不推送给普通家人
     this.clientHub.broadcastToRole('owner', 'worker.status', {
       online: true,
+      state: 'online',
+      graceRemainingMs: 0,
       nodeKey,
       hostname,
       platform,
@@ -699,6 +741,7 @@ export class WorkerHub {
   ): Promise<void> {
     if (this.closed || this.socket !== socket) return;
     this.lastHeartbeatAt = Date.now();
+    this.connectionState = 'online';
     const agents = mergeCachedCapabilities(
       buildDefaultAgentsStatus(
         payload.agents as
@@ -718,18 +761,51 @@ export class WorkerHub {
     }
     this.clientHub.broadcastToRole('owner', 'worker.status', {
       online: true,
+      state: 'online',
+      graceRemainingMs: 0,
       nodeKey: this.nodeKey,
       agents,
       lastSeenAt: new Date().toISOString(),
     });
   }
 
-  /** 断线或心跳超时兜底：标记离线、中断在途会话与挂起审批、仅推主人提醒 */
-  private async handleWorkerOffline(reason: string): Promise<void> {
-    const wasOnline = this.online;
+  /** 连接断开：先进入 reconnecting 宽限，保留在途任务；宽限到期才走 handleWorkerOffline */
+  private handleWorkerDisconnect(reason: string): void {
+    if (this.closed) return;
+    if (this.connectionState === 'reconnecting') return;
+    const wasOnline = this.online || this.connectionState === 'online';
     this.online = false;
     this.socket = null;
+    this.connectionState = 'reconnecting';
+    this.reconnectDeadlineAt = Date.now() + this.graceMs;
+    this.rejectPendingRpcs(reason);
+    this.clientHub.broadcastToRole('owner', 'worker.status', {
+      online: false,
+      state: 'reconnecting',
+      nodeKey: this.nodeKey,
+      graceRemainingMs: this.graceMs,
+      reason,
+      lastSeenAt: new Date().toISOString(),
+    });
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.reconnectDeadlineAt = null;
+      void this.handleWorkerOffline(reason, { wasOnline });
+    }, this.graceMs);
+    this.reconnectTimer.unref?.();
+  }
 
+  /** 清理重连宽限定时器 */
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  /** 断线瞬间拒绝所有未完成 RPC，避免调用方一直等到超时 */
+  private rejectPendingRpcs(reason: string): void {
     for (const [reqId, pending] of this.pendingRpcs) {
       clearTimeout(pending.timer);
       pending.reject(
@@ -737,11 +813,25 @@ export class WorkerHub {
           statusCode: 409,
           code: ErrorCode.WORKER_OFFLINE,
           message: `Worker disconnected (${reason})`,
-          userMessage: '主力电脑离线，请先开机连接',
+          userMessage: '主力电脑连接中断，正在尝试重连',
         })
       );
       this.pendingRpcs.delete(reqId);
     }
+  }
+
+  /** 宽限到期或停机兜底：标记离线、中断在途会话与挂起审批、仅推主人提醒 */
+  private async handleWorkerOffline(
+    reason: string,
+    options?: { wasOnline?: boolean }
+  ): Promise<void> {
+    const wasOnline = options?.wasOnline ?? this.online;
+    this.clearReconnectTimer();
+    this.reconnectDeadlineAt = null;
+    this.online = false;
+    this.socket = null;
+    this.connectionState = 'offline';
+    this.rejectPendingRpcs(reason);
 
     if (this.closed) return;
 
@@ -783,6 +873,8 @@ export class WorkerHub {
       if (wasOnline) {
         this.clientHub.broadcastToRole('owner', 'worker.status', {
           online: false,
+          state: 'offline',
+          graceRemainingMs: 0,
           nodeKey: this.nodeKey,
           reason,
           notice: OFFLINE_INTERRUPT_NOTICE,
