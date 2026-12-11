@@ -60,6 +60,7 @@ import { BotAvatar } from './components/BotAvatar';
 import { ChatThread, type ChatDisplayError } from './components/ChatThread';
 import { ChatSearchModal } from './components/ChatSearchModal';
 import { ChatToCodeModal } from './components/ChatToCodeModal';
+import { CodeAttentionInbox } from './components/CodeAttentionInbox';
 import type { CodeDraftCreateParams } from './components/CodeDraftSession';
 import { CodeWorkbench } from './components/CodeWorkbench';
 import { CodeWorkspaceList } from './components/CodeWorkspaceList';
@@ -199,6 +200,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     title: string;
     content: string;
   } | null>(null);
+  const [codeInboxOpen, setCodeInboxOpen] = useState(false);
   const [chatFocusByConv, setChatFocusByConv] = useState<
     Record<string, string | null>
   >({});
@@ -2364,12 +2366,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }, [codeApprovals, codeQuestionsBySession, globalPendingCodeQuestions]);
 
   const handleOpenCodeAttention = useCallback(() => {
-    if (codeAttention.firstSessionId) {
-      handleSelectCodeSession(codeAttention.firstSessionId);
-      return;
-    }
-    navigate('/code');
-  }, [codeAttention.firstSessionId, handleSelectCodeSession, navigate]);
+    setCodeInboxOpen(true);
+  }, []);
 
   /** S7：手机端 Code 顶部紧凑面包屑（项目 / 会话标题 / 锁定 / 主机状态） */
   const codeMobileSession = activeCodeSessionId
@@ -3484,6 +3482,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
           }}
         />
       )}
+      <CodeAttentionInbox
+        open={codeInboxOpen}
+        approvals={codeApprovals}
+        questions={globalPendingCodeQuestions}
+        sessions={codeSessions}
+        onClose={() => setCodeInboxOpen(false)}
+        onOpenSession={(sessionId) => {
+          setCodeInboxOpen(false);
+          handleSelectCodeSession(sessionId);
+        }}
+      />
     </>
   );
 }
