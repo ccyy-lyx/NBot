@@ -245,7 +245,7 @@ export interface CodeAgentCapabilitiesDto {
 
 - 处理逻辑：
   1. 校验 agentId 与数组长度/类型。
-  2. 读取当前行；若 `expectedRevision` 存在且不等于当前 `revision`，返回 409 + 最新行，前端提示“另一台设备刚改过，已刷新”。
+  2. 读取当前行；若 `expectedRevision` 存在且不等于当前 `revision`，返回 409 统一错误；前端收到后重新读取最新偏好，再提示“另一台设备刚改过，已刷新”。
   3. `INSERT ... ON CONFLICT (user_id, agent_id) DO UPDATE`，`revision = revision + 1`，返回最新行。
 - 出参：与 GET 单行相同。
 - 不影响会话合法性：隐藏只影响展示与默认选择，不阻止显式选择隐藏模型（Q-04 默认保留当前会话）。
@@ -307,7 +307,7 @@ export interface CodeAgentCapabilitiesDto {
 | 模型不在目录内 | 400 | `VALIDATION_ERROR` | 所选模型不在该助手当前可用模型列表中 |
 | 选项 id 不被该模型声明 | 400 | `VALIDATION_ERROR` | 该模型不支持这个选项 |
 | 选项值不在声明范围 | 400 | `VALIDATION_ERROR` | 该模型不支持这个档位，请从可选值中选择 |
-| 偏好 revision 冲突 | 409 | `CONFLICT` | 另一台设备刚改过，已刷新最新设置 |
+| 偏好 revision 冲突 | 409 | `CONFLICT` | 另一台设备刚改过；前端重新读取最新偏好后重试 |
 | 目录暂不可用 | 200 + `stale/reason` | — | 显示具体原因，不阻塞切助手与发送 |
 
 ##### C9 会话内选项生效流程
@@ -381,7 +381,7 @@ sequenceDiagram
 
 - **可靠性与安全设计**：
   - **探测单飞 + TTL + 超时**：同一助手并发探测合并；60 秒缓存；10 秒超时；失败保留上次好值并标 `stale`，绝不伪造模型或档位。
-  - **偏好并发**：`revision` 乐观锁；不传 `expectedRevision` 时最后写入生效；冲突返回 409 + 最新值，前端就地刷新，不丢另一端的改动。
+  - **偏好并发**：`revision` 乐观锁；不传 `expectedRevision` 时最后写入生效；冲突返回 409 统一错误，前端重新读取最新值后就地刷新，不丢另一端的改动。
   - **会话设置原子性**：先校验再写 DB；Worker 离线只落库，下一轮以 DB 为准；绝不因为通知失败而回滚已保存的设置。
   - **不中断在途轮次**：有在途任务时只存待生效设置，轮次结束再应用；不自动重放已执行工具。
   - **权限边界不变**：模型/档位不是权限开关；写文件、命令与工作区外操作仍由 Worker 审批策略硬拦截。

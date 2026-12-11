@@ -120,14 +120,35 @@ export const codeQuestions = pgTable('code_questions', {
 export const workflowBundleState = pgTable('workflow_bundle_state', {
   id: integer('id').primaryKey(),
   sourcePath: text('source_path').notNull().default('../AICodingWorkFlow/coding_flow'),
+  sourceKind: varchar('source_kind', { length: 16 }).notNull().default('builtin'),
   bundleVersion: varchar('bundle_version', { length: 64 }).notNull(),
+  upstreamRef: varchar('upstream_ref', { length: 128 }),
+  lastCheckedAt: timestamp('last_checked_at', { withTimezone: true }),
+  lastError: text('last_error'),
   skillsJson: jsonb('skills_json').notNull(),
   refreshedAt: timestamp('refreshed_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+/** 已接入项目的工作流升级清单：只记录 NBot 成功写入的文件哈希 */
+export const codeWorkflowInjections = pgTable('code_workflow_injections', {
+  projectId: uuid('project_id')
+    .primaryKey()
+    .references(() => authorizedProjects.id, { onDelete: 'cascade' }),
+  bundleVersion: varchar('bundle_version', { length: 64 }).notNull(),
+  manifestJson: jsonb('manifest_json').notNull().default({}),
+  injectedAt: timestamp('injected_at', { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  createdBy: uuid('created_by').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+});
+
 /** M9：按工作区隔离的「总是允许」规则（只能由一次真实审批的 always_allow 产生） */
-export const codePermissionRules = pgTable('code_permission_rules', {
-  id: uuid('id').defaultRandom().primaryKey(),
+export const codePermissionRules = pgTable('code_permission_rules', {  id: uuid('id').defaultRandom().primaryKey(),
   workerNodeId: uuid('worker_node_id')
     .notNull()
     .references(() => workerNodes.id, { onDelete: 'cascade' }),

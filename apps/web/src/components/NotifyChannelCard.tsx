@@ -4,12 +4,13 @@
  * 1) 管理 ntfy / 飞书 / 企微 / 通用 Webhook 备用提醒（加密存储、脱敏展示、报错不阻塞主审批）；
  * 2) 绑定本地 coding_flow 源目录并支持「一键刷新内置工作流」（缺核心文件保留旧副本并报明缺失原因）。
  */
-import { Bell, Eye, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Bell, Eye, Github, Plus, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type {
   NotifyChannelDto,
   NotifyChannelType,
   WorkflowBundleDto,
+  WorkflowSourceKind,
 } from '@nbot/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError } from '../lib/api';
@@ -21,6 +22,29 @@ const CHANNEL_LABEL: Record<NotifyChannelType, string> = {
   wecom_webhook: '企业微信机器人 Webhook',
   generic_webhook: '通用自定义 Webhook',
 };
+
+const WORKFLOW_SOURCE_LABEL: Record<WorkflowSourceKind, string> = {
+  github: 'GitHub',
+  cache: '本机缓存',
+  builtin: '随仓内置',
+  local: '本地源目录',
+};
+
+const WORKFLOW_SOURCE_DOT: Record<WorkflowSourceKind, string> = {
+  github: 'var(--green)',
+  cache: 'var(--orange)',
+  builtin: 'var(--muted)',
+  local: 'var(--link-blue)',
+};
+
+/** 统一展示检查/刷新时间；空值不伪造当前时间 */
+function formatWorkflowTime(value: string | null | undefined): string {
+  if (!value) return '尚未检查';
+  const parsed = new Date(value);
+  return Number.isFinite(parsed.getTime())
+    ? parsed.toLocaleString('zh-CN')
+    : '时间未知';
+}
 
 export interface NotifyChannelCardProps {
   onWorkflowsChanged?: (bundle: WorkflowBundleDto) => void;
@@ -35,9 +59,20 @@ export function NotifyChannelCard({
     useState<WorkflowBundleDto | null>(null);
   const [sourcePath, setSourcePath] = useState('../AICodingWorkFlow/coding_flow');
   const [refreshingWf, setRefreshingWf] = useState(false);
+  const [checkingGithub, setCheckingGithub] = useState(false);
+  const [usingBuiltin, setUsingBuiltin] = useState(false);
   const [wfNotice, setWfNotice] = useState<string | null>(null);
   const [wfError, setWfError] = useState<string | null>(null);
   const [injectOpen, setInjectOpen] = useState(false);
+
+  const workflowBusy = refreshingWf || checkingGithub || usingBuiltin;
+  const workflowSourceKind: WorkflowSourceKind =
+    workflowBundle?.sourceKind ?? 'builtin';
+  const workflowSourceLabel =
+    WORKFLOW_SOURCE_LABEL[workflowSourceKind] ?? WORKFLOW_SOURCE_LABEL.builtin;
+  const workflowSourceDot =
+    WORKFLOW_SOURCE_DOT[workflowSourceKind] ?? WORKFLOW_SOURCE_DOT.builtin;
+  const workflowError = wfError ?? workflowBundle?.lastError ?? null;
 
   const [channelType, setChannelType] =
     useState<NotifyChannelType>('feishu_webhook');
@@ -57,7 +92,8 @@ export function NotifyChannelCard({
       setChannels(Array.isArray(chRes?.items) ? chRes.items : []);
       if (wfRes && Array.isArray(wfRes.skills)) {
         setWorkflowBundle(wfRes);
-        if (typeof wfRes.sourcePath === 'string') {
+        // 只有本地源目录才把实际路径回填输入框；GitHub/缓存/内置路径不应覆盖用户的本地兜底配置
+        if (wfRes.sourceKind === 'local' && typeof wfRes.sourcePath === 'string') {
           setSourcePath(wfRes.sourcePath);
         }
       }
@@ -70,8 +106,74 @@ export function NotifyChannelCard({
     void loadAll();
   }, [loadAll]);
 
+  const handleCheckGithub = async () => {
+    if (workflowBusy) return;
+    const previousBundle = workflowBundle;
+    setCheckingGithub(true);
+    setWfNotice(null);
+    setWfError(null);
+    try {
+      const updated = await api.checkCodeWorkflowsGithub();
+      setWorkflowBundle(updated);
+      onWorkflowsChanged?.(updated);
+      const unchanged =
+        previousBundle != null &&
+        previousBundle.bundleVersion === updated.bundleVersion &&
+        (previousBundle.upstreamRef ?? null) ===
+          (updated.upstreamRef ?? null);
+      if (unchanged) {
+        setWfNotice(
+          `已是最新（${updated.upstreamRef ?? updated.bundleVersion}）`
+        );
+      } else {
+        const ref = updated.upstreamRef ? `（${updated.upstreamRef}）` : '';
+        setWfNotice(
+          `已从 GitHub 检查并启用${ref}，版本 ${updated.bundleVersion}，共 ${updated.skills.length} 项`
+        );
+      }
+    } catch (err) {
+      setWfError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '从 GitHub 检查更新失败，已保留当前版本'
+      );
+      // 服务端已写入新的 lastCheckedAt/lastError；失败后重新读一次，避免时间停在旧值
+      try {
+        const latest = await api.getCodeWorkflows();
+        if (latest && Array.isArray(latest.skills)) {
+          setWorkflowBundle(latest);
+        }
+      } catch {
+        // 保留当前显示，不覆盖已展示的错误
+      }
+    } finally {
+      setCheckingGithub(false);
+    }
+  };
+
+  const handleUseBuiltin = async () => {
+    if (workflowBusy) return;
+    setUsingBuiltin(true);
+    setWfNotice(null);
+    setWfError(null);
+    try {
+      const updated = await api.useBuiltinCodeWorkflows();
+      setWorkflowBundle(updated);
+      onWorkflowsChanged?.(updated);
+      setWfNotice(`已回滚到随仓内置（版本 ${updated.bundleVersion}）`);
+    } catch (err) {
+      setWfError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '回滚到内置失败，已保留当前版本'
+      );
+    } finally {
+      setUsingBuiltin(false);
+    }
+  };
+
   const handleRefreshWorkflow = async () => {
-    if (refreshingWf) return;
+    if (workflowBusy) return;
     setRefreshingWf(true);
     setWfNotice(null);
     setWfError(null);
@@ -80,7 +182,7 @@ export function NotifyChannelCard({
       setWorkflowBundle(updated);
       onWorkflowsChanged?.(updated);
       setWfNotice(
-        `已同步最新内置工作流（版本 ${updated.bundleVersion}，共 ${updated.skills.length} 项）`
+        `已同步本地工作流（版本 ${updated.bundleVersion}，共 ${updated.skills.length} 项）`
       );
     } catch (err) {
       setWfError(
@@ -151,23 +253,98 @@ export function NotifyChannelCard({
         <div>
           <h3 className="text-sm font-bold">内置编程工作流（coding_flow）同步</h3>
           <p className="text-xs mt-0.5" style={{ color: 'var(--muted)' }}>
-            默认采用随仓完整副本并零污染目标项目；更新源目录后可一键校验刷新（缺核心文件自动保留原副本）
+            默认采用随仓完整副本并零污染目标项目；可从固定 GitHub 仓库手动检查更新，失败保留当前版本。
           </p>
         </div>
 
         {workflowBundle && Array.isArray(workflowBundle.skills) && (
-          <div style={{ color: 'var(--text-2)' }}>
-            当前版本：<strong>{workflowBundle.bundleVersion}</strong> · 共{' '}
-            {workflowBundle.skills.length} 项技能 · 上次刷新：
-            {new Date(workflowBundle.refreshedAt).toLocaleString('zh-CN')}
-          </div>
+          <>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div
+                className="rounded-xl px-3 py-2"
+                style={{ backgroundColor: 'var(--subtle-bg)' }}
+              >
+                <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                  当前来源
+                </div>
+                <div className="font-semibold inline-flex items-center gap-1.5">
+                  <span
+                    className="inline-block w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: workflowSourceDot }}
+                  />
+                  {workflowSourceLabel}
+                </div>
+              </div>
+              <div
+                className="rounded-xl px-3 py-2"
+                style={{ backgroundColor: 'var(--subtle-bg)' }}
+              >
+                <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                  当前版本
+                </div>
+                <div className="font-semibold break-all">
+                  {workflowBundle.bundleVersion}
+                </div>
+              </div>
+              <div
+                className="rounded-xl px-3 py-2"
+                style={{ backgroundColor: 'var(--subtle-bg)' }}
+              >
+                <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                  上游提交
+                </div>
+                <div className="font-semibold break-all">
+                  {workflowBundle.upstreamRef ?? '—'}
+                </div>
+              </div>
+              <div
+                className="rounded-xl px-3 py-2"
+                style={{ backgroundColor: 'var(--subtle-bg)' }}
+              >
+                <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                  上次检查
+                </div>
+                <div className="font-semibold">
+                  {formatWorkflowTime(workflowBundle.lastCheckedAt)}
+                </div>
+              </div>
+            </div>
+            <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+              共 {workflowBundle.skills.length} 项技能 · 上次成功刷新：
+              {formatWorkflowTime(workflowBundle.refreshedAt)}
+            </div>
+          </>
         )}
 
-        <div>
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
+            disabled={workflowBusy}
+            onClick={() => void handleCheckGithub()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full font-semibold cursor-pointer disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--ink-btn)',
+              color: 'var(--ink-btn-text)',
+            }}
+          >
+            <Github size={13} />
+            <span>{checkingGithub ? '正在检查...' : '从 GitHub 检查更新'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={workflowBusy || workflowSourceKind === 'builtin'}
+            onClick={() => void handleUseBuiltin()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-default"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+          >
+            <RotateCcw size={12} />
+            <span>{usingBuiltin ? '正在回滚...' : '回滚到内置'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={workflowBusy}
             onClick={() => setInjectOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-default"
             style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
           >
             <Eye size={12} />
@@ -175,32 +352,37 @@ export function NotifyChannelCard({
           </button>
         </div>
 
-        <div className="flex gap-2">
-          <input
-            type="text"
-            aria-label="本地 coding_flow 源目录"
-            value={sourcePath}
-            onChange={(e) => setSourcePath(e.target.value)}
-            placeholder="例如：../AICodingWorkFlow/coding_flow"
-            className="flex-1 px-3 py-2 rounded-xl border text-xs"
-            style={{
-              backgroundColor: 'var(--canvas-bg)',
-              borderColor: 'var(--border)',
-            }}
-          />
-          <button
-            type="button"
-            disabled={refreshingWf}
-            onClick={() => void handleRefreshWorkflow()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full font-semibold cursor-pointer disabled:opacity-50 shrink-0"
-            style={{
-              backgroundColor: 'var(--ink-btn)',
-              color: 'var(--ink-btn-text)',
-            }}
-          >
-            <RefreshCw size={13} />
-            <span>{refreshingWf ? '校验同步中...' : '一键刷新内置工作流'}</span>
-          </button>
+        <div>
+          <div className="text-[10.5px] mb-1.5" style={{ color: 'var(--muted)' }}>
+            本地源目录兜底（可选）
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              aria-label="本地 coding_flow 源目录"
+              value={sourcePath}
+              onChange={(e) => setSourcePath(e.target.value)}
+              placeholder="例如：../AICodingWorkFlow/coding_flow"
+              className="w-full sm:flex-1 px-3 py-2 rounded-xl border text-xs"
+              style={{
+                backgroundColor: 'var(--canvas-bg)',
+                borderColor: 'var(--border)',
+              }}
+            />
+            <button
+              type="button"
+              disabled={workflowBusy}
+              onClick={() => void handleRefreshWorkflow()}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full border font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+              style={{
+                borderColor: 'var(--border)',
+                color: 'var(--text-2)',
+              }}
+            >
+              <RefreshCw size={13} />
+              <span>{refreshingWf ? '校验同步中...' : '一键刷新本地工作流'}</span>
+            </button>
+          </div>
         </div>
 
         {wfNotice && (
@@ -211,13 +393,13 @@ export function NotifyChannelCard({
             {wfNotice}
           </div>
         )}
-        {wfError && (
+        {workflowError && (
           <div
             role="alert"
             className="rounded-xl px-3 py-2"
             style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
           >
-            {wfError}
+            {workflowError}
           </div>
         )}
       </section>

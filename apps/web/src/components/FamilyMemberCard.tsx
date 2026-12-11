@@ -89,6 +89,17 @@ export function FamilyMemberCard() {
     'archive'
   );
   const [busy, setBusy] = useState(false);
+  const [hasMemberHistory, setHasMemberHistory] = useState(false);
+  const [hasInviteHistory, setHasInviteHistory] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyMembers, setHistoryMembers] = useState<UserSummary[] | null>(
+    null
+  );
+  const [historyInvites, setHistoryInvites] = useState<InviteSummary[] | null>(
+    null
+  );
 
   // 请求序号防并发覆写：丢弃晚到的旧拉取响应
   const loadSeqRef = useRef(0);
@@ -105,6 +116,8 @@ export function FamilyMemberCard() {
       if (seq !== loadSeqRef.current) return;
       setMembers(mRes.items);
       setInvites(iRes.items);
+      setHasMemberHistory(Boolean(mRes.hasHistory));
+      setHasInviteHistory(Boolean(iRes.hasHistory));
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setErrorMsg(
@@ -120,6 +133,41 @@ export function FamilyMemberCard() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  /** 历史记录按需加载：默认不请求；点「历史记录」才拉 includeRemoved/includeHistory */
+  const loadHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const [mRes, iRes] = await Promise.all([
+        api.listMembers(true),
+        api.listInvites(true),
+      ]);
+      setHistoryMembers(mRes.items.filter((m) => m.status === 'removed'));
+      setHistoryInvites(
+        iRes.items.filter((inv) => !getInviteStatus(inv).active)
+      );
+    } catch (err) {
+      setHistoryError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '加载历史记录失败'
+      );
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [api]);
+
+  const toggleHistory = () => {
+    if (historyOpen) {
+      setHistoryOpen(false);
+      return;
+    }
+    setHistoryOpen(true);
+    if (historyMembers === null || historyInvites === null) {
+      void loadHistory();
+    }
+  };
 
   const handleGenerateInvite = async () => {
     if (busy || loading) return;
@@ -149,6 +197,7 @@ export function FamilyMemberCard() {
       setInvites((prev) =>
         prev.map((item) => (item.id === updated.id ? updated : item))
       );
+      if (historyOpen) void loadHistory();
     } catch (err) {
       setErrorMsg(
         err instanceof ApiClientError ? err.userMessage : '作废邀请码失败'
@@ -166,6 +215,7 @@ export function FamilyMemberCard() {
       await api.removeMember(removingMember.id, { dataPolicy: removePolicy });
       setRemovingMember(null);
       await loadData();
+      if (historyOpen) await loadHistory();
     } catch (err) {
       setErrorMsg(
         err instanceof ApiClientError ? err.userMessage : '移除成员失败'
@@ -331,7 +381,13 @@ export function FamilyMemberCard() {
         </div>
       )}
 
-      {/* 最近邀请码清单（展示有效/已用完/已过期/已作废状态，并支持一键作废） */}
+      {!loading && invites.length === 0 && (
+        <p className="text-xs" style={{ color: 'var(--muted)' }}>
+          暂无可用邀请码，点右上角「生成邀请码」创建一个。
+        </p>
+      )}
+
+      {/* 可用邀请码清单（默认只显示当前有效，支持一键作废） */}
       {invites.length > 0 && (
         <div
           className="pt-2 border-t flex flex-col gap-2"
@@ -341,7 +397,7 @@ export function FamilyMemberCard() {
             className="text-xs font-semibold"
             style={{ color: 'var(--text-2)' }}
           >
-            最近生成的邀请码
+            可用邀请码
           </span>
           {invites.slice(0, 8).map((inv) => {
             const st = getInviteStatus(inv);
@@ -413,6 +469,142 @@ export function FamilyMemberCard() {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* 历史记录：默认不展示、不请求；点底部低调入口才按需加载 */}
+      {!historyOpen && (hasMemberHistory || hasInviteHistory) && (
+        <button
+          type="button"
+          onClick={toggleHistory}
+          className="self-start text-[11px] underline underline-offset-2 cursor-pointer"
+          style={{ color: 'var(--muted)' }}
+        >
+          历史记录
+        </button>
+      )}
+
+      {historyOpen && (
+        <div
+          className="pt-2 border-t flex flex-col gap-2"
+          style={{ borderColor: 'var(--border-soft)' }}
+        >
+          <div className="flex items-center justify-between">
+            <span
+              className="text-xs font-semibold"
+              style={{ color: 'var(--text-2)' }}
+            >
+              历史记录
+            </span>
+            <button
+              type="button"
+              onClick={toggleHistory}
+              className="text-[11px] underline underline-offset-2 cursor-pointer"
+              style={{ color: 'var(--muted)' }}
+            >
+              收起
+            </button>
+          </div>
+
+          {historyLoading ? (
+            <p className="text-xs" style={{ color: 'var(--muted)' }}>
+              正在读取历史记录...
+            </p>
+          ) : historyError ? (
+            <div
+              role="alert"
+              className="rounded-xl px-3 py-2 text-xs"
+              style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
+            >
+              {historyError}
+            </div>
+          ) : (
+            <>
+              {historyMembers && historyMembers.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <span
+                    className="text-[11px] font-semibold"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    已移除成员
+                  </span>
+                  {historyMembers.map((m) => (
+                    <div
+                      key={m.id}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-2xl"
+                      style={{ backgroundColor: 'var(--subtle-bg)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold truncate">
+                            {m.displayName}
+                          </span>
+                          <span
+                            className="text-[11px] px-2 py-0.5 rounded-full font-medium"
+                            style={{
+                              backgroundColor: 'var(--red-soft)',
+                              color: 'var(--red)',
+                            }}
+                          >
+                            已移除
+                          </span>
+                        </div>
+                        <p
+                          className="text-xs"
+                          style={{ color: 'var(--muted)' }}
+                        >
+                          账号标识：{m.username}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {historyInvites && historyInvites.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <span
+                    className="text-[11px] font-semibold"
+                    style={{ color: 'var(--muted)' }}
+                  >
+                    失效邀请码
+                  </span>
+                  {historyInvites.map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="flex items-center justify-between gap-2 text-xs px-3 py-2 rounded-xl"
+                      style={{ backgroundColor: 'var(--subtle-bg)' }}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold tracking-wider">
+                          {inv.code}
+                        </span>
+                        <span
+                          className="text-[11px] px-2 py-0.5 rounded-full font-medium"
+                          style={{
+                            backgroundColor: 'var(--card-bg)',
+                            color: 'var(--muted)',
+                          }}
+                        >
+                          {getInviteStatus(inv).label}
+                        </span>
+                      </div>
+                      <span style={{ color: 'var(--muted)' }}>
+                        已用 {inv.usedCount}/{inv.maxUses}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {historyMembers?.length === 0 &&
+                historyInvites?.length === 0 && (
+                  <p className="text-xs" style={{ color: 'var(--muted)' }}>
+                    暂无历史记录
+                  </p>
+                )}
+            </>
+          )}
         </div>
       )}
 

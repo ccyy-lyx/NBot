@@ -3,7 +3,8 @@
  * 职责：
  * 1) 返回 10 项带通俗简短描述的工作流下拉元数据（auto + 8 项 wf-* + none）；
  * 2) 手动刷新内置副本时由 Worker 校验源目录必备核心文件，任一缺失即原样保留旧副本并报明缺失项；
- * 3) 按需将工作流接入目标项目时强制二次确认 confirmed=true，并跳过已存在同名规则文件绝不覆盖。
+ * 3) 按需将工作流接入目标项目时强制二次确认 confirmed=true，并跳过已存在同名规则文件绝不覆盖；
+ * 4) 已接入项目按 Hub 清单做预览/确认式安全升级，只覆盖 NBot 写入且未改动的文件。
  */
 import type { FastifyInstance } from 'fastify';
 import {
@@ -14,9 +15,12 @@ import {
   InjectWorkflowReqSchema,
   UuidSchema,
   WorkflowRefreshReqSchema,
+  WorkflowUpgradeApplyReqSchema,
   type InjectWorkflowResp,
   type WorkflowBundleDto,
   type WorkflowSkillMeta,
+  type WorkflowSourceKind,
+  type WorkflowUpgradeReport,
 } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
@@ -25,15 +29,168 @@ import type { WorkerHub } from '../ws/workerHub.js';
 
 interface BundleStateRow {
   source_path: string;
+  source_kind: string | null;
   bundle_version: string;
+  upstream_ref: string | null;
+  last_checked_at: Date | string | null;
+  last_error: string | null;
   skills_json: WorkflowSkillMeta[];
   refreshed_at: Date | string;
+}
+
+interface WorkerWorkflowStatePayload {
+  state?: {
+    sourceKind?: unknown;
+    bundleVersion?: unknown;
+    sourcePath?: unknown;
+    upstreamRef?: unknown;
+    checkedAt?: unknown;
+    lastError?: unknown;
+  };
+  skills?: unknown;
+}
+
+interface WorkflowStateWrite {
+  sourcePath: string;
+  bundleVersion: string;
+  skills: WorkflowSkillMeta[];
+  sourceKind: WorkflowSourceKind;
+  upstreamRef: string | null;
+  lastCheckedAt: string;
+  lastError: string | null;
+  refreshedAt: string;
+}
+
+const WORKFLOW_SOURCE_KINDS: readonly WorkflowSourceKind[] = [
+  'github',
+  'cache',
+  'builtin',
+  'local',
+];
+const BUNDLE_STATE_COLUMNS = `source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at`;
+
+function isWorkflowSourceKind(value: unknown): value is WorkflowSourceKind {
+  return (
+    typeof value === 'string' &&
+    (WORKFLOW_SOURCE_KINDS as readonly string[]).includes(value)
+  );
+}
+
+function normalizeSourceKind(value: unknown): WorkflowSourceKind {
+  return isWorkflowSourceKind(value) ? value : 'builtin';
+}
+
+function toIsoString(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : String(value);
+}
+
+function normalizeSkills(value: unknown): WorkflowSkillMeta[] {
+  return Array.isArray(value) && value.length === 10
+    ? (value as WorkflowSkillMeta[])
+    : [...BUILTIN_WORKFLOW_SKILLS];
+}
+
+/** Worker 返回的状态可能来自旧版/异常包；不完整时返回 null 由调用方保留旧版本 */
+function parseWorkerWorkflowState(
+  payload: WorkerWorkflowStatePayload,
+  fallbackSkills: WorkflowSkillMeta[],
+  refreshedAt: string = new Date().toISOString()
+): WorkflowStateWrite | null {
+  const state = payload?.state;
+  if (
+    !state ||
+    !isWorkflowSourceKind(state.sourceKind) ||
+    typeof state.bundleVersion !== 'string' ||
+    !state.bundleVersion.trim() ||
+    typeof state.sourcePath !== 'string' ||
+    !state.sourcePath.trim()
+  ) {
+    return null;
+  }
+  const sourceKind = state.sourceKind;
+  const upstreamRef =
+    typeof state.upstreamRef === 'string' && state.upstreamRef.trim()
+      ? state.upstreamRef.slice(0, 128)
+      : null;
+  const checkedAt =
+    typeof state.checkedAt === 'string' && Number.isFinite(Date.parse(state.checkedAt))
+      ? new Date(state.checkedAt).toISOString()
+      : new Date().toISOString();
+  const lastError =
+    typeof state.lastError === 'string' && state.lastError.trim()
+      ? humanWorkflowError(new Error(state.lastError))
+      : null;
+  return {
+    sourcePath: state.sourcePath,
+    bundleVersion: state.bundleVersion,
+    skills: normalizeSkills(payload.skills ?? fallbackSkills),
+    sourceKind,
+    upstreamRef,
+    lastCheckedAt: checkedAt,
+    lastError,
+    refreshedAt,
+  };
+}
+
+/** 把英文/堆栈/文件系统错误统一成家用人话，避免设置页出现英文路径或 ENOENT */
+const WORKFLOW_ERROR_FALLBACK =
+  '从 GitHub 检查更新失败，请稍后重试，已保留当前版本';
+const WORKFLOW_ERROR_ALLOWED_PREFIXES = [
+  '网络超时',
+  'GitHub 接口限流',
+  '仓库或 main 分支不存在',
+  '无法连接 GitHub',
+  '上游',
+  '本地工作流',
+  '主力电脑',
+  '工作流',
+  '从 GitHub',
+  '上次',
+  '本机工作流状态',
+  '随仓内置',
+  '缓存',
+];
+
+function humanWorkflowError(value: unknown): string {
+  if (value instanceof AppError && value.userMessage.trim()) {
+    return value.userMessage.slice(0, 2000);
+  }
+  const raw = value instanceof Error ? value.message : String(value ?? '');
+  const message = raw.trim().slice(0, 500);
+  if (!message) return WORKFLOW_ERROR_FALLBACK;
+  if (/[\r\n]/.test(message)) return WORKFLOW_ERROR_FALLBACK;
+  if (/(ENOENT|EPERM|EACCES|Error:|at\s+\S+\s*\()/.test(message)) {
+    return WORKFLOW_ERROR_FALLBACK;
+  }
+  // Windows 盘符、POSIX 绝对路径、UNC 路径都不允许出现在设置页
+  if (
+    /(^|[\s：:])([A-Za-z]:[\\/]|\/[^\s/]+\/|\\\\[^\\\s]+\\)/.test(message)
+  ) {
+    return WORKFLOW_ERROR_FALLBACK;
+  }
+  if (
+    !WORKFLOW_ERROR_ALLOWED_PREFIXES.some((prefix) =>
+      message.includes(prefix)
+    )
+  ) {
+    return WORKFLOW_ERROR_FALLBACK;
+  }
+  return message;
 }
 
 function toBundleDto(row: BundleStateRow): WorkflowBundleDto {
   return {
     sourcePath: row.source_path,
+    sourceKind: normalizeSourceKind(row.source_kind),
     bundleVersion: row.bundle_version,
+    upstreamRef: row.upstream_ref ?? null,
+    lastCheckedAt: toIsoString(row.last_checked_at),
+    lastError: row.last_error ?? null,
     skills:
       Array.isArray(row.skills_json) && row.skills_json.length === 10
         ? row.skills_json
@@ -45,25 +202,248 @@ function toBundleDto(row: BundleStateRow): WorkflowBundleDto {
   };
 }
 
+/** 失败只更新检查时间与原因，绝不覆盖并发成功写入的版本/来源/成功刷新时间 */
+async function updateWorkflowCheckFailure(
+  dbContext: DbContext,
+  lastCheckedAt: string,
+  lastError: string
+): Promise<void> {
+  await dbContext.query(
+    `UPDATE workflow_bundle_state
+        SET last_checked_at = $1::timestamptz,
+            last_error = $2
+      WHERE id = 1`,
+    [lastCheckedAt, lastError]
+  );
+}
+
+/** 统一 upsert 单例行；成功/失败都复用同一事务外更新，避免两套 SQL 漂移 */
+async function upsertWorkflowState(
+  dbContext: DbContext,
+  input: WorkflowStateWrite
+): Promise<BundleStateRow> {
+  const rows = await dbContext.query<BundleStateRow & Record<string, unknown>>(
+    `INSERT INTO workflow_bundle_state
+       (id, source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at)
+     VALUES (1, $1, $2, $3, $4, $5::timestamptz, $6, $7::jsonb, $8::timestamptz)
+     ON CONFLICT (id) DO UPDATE
+       SET source_path = EXCLUDED.source_path,
+           source_kind = EXCLUDED.source_kind,
+           bundle_version = EXCLUDED.bundle_version,
+           upstream_ref = EXCLUDED.upstream_ref,
+           last_checked_at = EXCLUDED.last_checked_at,
+           last_error = EXCLUDED.last_error,
+           skills_json = EXCLUDED.skills_json,
+           refreshed_at = EXCLUDED.refreshed_at
+     RETURNING ${BUNDLE_STATE_COLUMNS}`,
+    [
+      input.sourcePath,
+      input.sourceKind,
+      input.bundleVersion,
+      input.upstreamRef,
+      input.lastCheckedAt,
+      input.lastError,
+      JSON.stringify(input.skills),
+      input.refreshedAt,
+    ]
+  );
+  return rows[0];
+}
+
 /** 确保 workflow_bundle_state 单例行已初始化（随仓默认 10 项技能元数据） */
 async function ensureWorkflowBundleRow(
   dbContext: DbContext
 ): Promise<BundleStateRow> {
   const rows = await dbContext.query<BundleStateRow & Record<string, unknown>>(
-    `SELECT source_path, bundle_version, skills_json, refreshed_at
+    `SELECT ${BUNDLE_STATE_COLUMNS}
      FROM workflow_bundle_state WHERE id = 1`
   );
   if (rows[0]) {
     return rows[0];
   }
   const inserted = await dbContext.query<BundleStateRow & Record<string, unknown>>(
-    `INSERT INTO workflow_bundle_state (id, source_path, bundle_version, skills_json)
-     VALUES (1, '../AICodingWorkFlow/coding_flow', 'builtin-v1', $1::jsonb)
+    `INSERT INTO workflow_bundle_state
+       (id, source_path, source_kind, bundle_version, skills_json)
+     VALUES (1, '../AICodingWorkFlow/coding_flow', 'builtin', 'builtin-v1', $1::jsonb)
      ON CONFLICT (id) DO UPDATE SET id = 1
-     RETURNING source_path, bundle_version, skills_json, refreshed_at`,
+     RETURNING ${BUNDLE_STATE_COLUMNS}`,
     [JSON.stringify(BUILTIN_WORKFLOW_SKILLS)]
   );
   return inserted[0];
+}
+
+interface WorkflowInjectionRow {
+  project_id: string;
+  bundle_version: string;
+  manifest_json: unknown;
+  injected_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface WorkflowInjectionState {
+  bundleVersion: string;
+  manifest: Record<string, string>;
+}
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+const WORKFLOW_UPGRADE_VERSION_CODE = 'WORKFLOW_UPGRADE_VERSION_CHANGED';
+
+/** 清单只接受顶层 AGENTS.md 与 .agents/ 下安全相对路径，防止异常数据进入分类 */
+function isManagedManifestPath(filePath: string): boolean {
+  if (filePath !== 'AGENTS.md' && !filePath.startsWith('.agents/')) {
+    return false;
+  }
+  if (filePath.includes('\\') || filePath.includes('\u0000')) return false;
+  return filePath
+    .split('/')
+    .every(
+      (segment) =>
+        Boolean(segment) &&
+        segment !== '.' &&
+        segment !== '..' &&
+        !/[<>:"|?*]/.test(segment)
+    );
+}
+
+/** 只保留“受管相对路径 → SHA-256”，防止异常清单污染分类与落库 */
+function normalizeInjectionManifest(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const manifest: Record<string, string> = {};
+  for (const [filePath, hash] of Object.entries(
+    value as Record<string, unknown>
+  )) {
+    if (
+      typeof filePath === 'string' &&
+      isManagedManifestPath(filePath) &&
+      typeof hash === 'string' &&
+      SHA256_HEX_PATTERN.test(hash)
+    ) {
+      manifest[filePath] = hash.toLowerCase();
+    }
+  }
+  return manifest;
+}
+
+async function loadWorkflowInjection(
+  dbContext: DbContext,
+  projectId: string
+): Promise<WorkflowInjectionState | null> {
+  const rows = await dbContext.query<
+    WorkflowInjectionRow & Record<string, unknown>
+  >(
+    `SELECT project_id, bundle_version, manifest_json, injected_at, updated_at
+       FROM code_workflow_injections
+      WHERE project_id = $1`,
+    [projectId]
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    bundleVersion: row.bundle_version,
+    manifest: normalizeInjectionManifest(row.manifest_json),
+  };
+}
+
+async function saveWorkflowInjection(
+  dbContext: DbContext,
+  input: {
+    projectId: string;
+    bundleVersion: string;
+    manifest: Record<string, string>;
+    createdBy: string | null;
+  }
+): Promise<void> {
+  await dbContext.query(
+    `INSERT INTO code_workflow_injections
+       (project_id, bundle_version, manifest_json, injected_at, updated_at, created_by)
+     VALUES ($1, $2, $3::jsonb, NOW(), NOW(), $4)
+     ON CONFLICT (project_id) DO UPDATE
+       SET bundle_version = EXCLUDED.bundle_version,
+           manifest_json = EXCLUDED.manifest_json,
+           created_by = COALESCE(EXCLUDED.created_by, code_workflow_injections.created_by),
+           updated_at = NOW()`,
+    [
+      input.projectId,
+      input.bundleVersion,
+      JSON.stringify(input.manifest),
+      input.createdBy,
+    ]
+  );
+}
+
+async function requireAuthorizedProject(
+  dbContext: DbContext,
+  projectId: string
+): Promise<{ id: string; abs_path: string }> {
+  const rows = await dbContext.query<{ id: string; abs_path: string }>(
+    `SELECT id, abs_path FROM authorized_projects WHERE id = $1`,
+    [projectId]
+  );
+  const project = rows[0];
+  if (!project) {
+    throw new AppError({
+      statusCode: 404,
+      code: ErrorCode.NOT_FOUND,
+      message: `Authorized project ${projectId} not found`,
+      userMessage: '未找到该授权项目目录',
+    });
+  }
+  return project;
+}
+
+function workflowWorkerOfflineError(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: ErrorCode.WORKER_OFFLINE,
+    message: 'Primary development worker is offline',
+    userMessage: '主力电脑离线，请先开机连接后再升级工作流',
+  });
+}
+
+/** 把 Worker 升级错误映射为 409 版本冲突或 400 人话失败，不泄露路径/堆栈 */
+function toWorkflowUpgradeAppError(err: unknown): AppError {
+  if (err instanceof AppError) return err;
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const separator = raw.indexOf('|');
+  const code = separator >= 0 ? raw.slice(0, separator) : '';
+  const message = (separator >= 0 ? raw.slice(separator + 1) : raw).trim();
+  if (code === WORKFLOW_UPGRADE_VERSION_CODE) {
+    return new AppError({
+      statusCode: 409,
+      code: ErrorCode.VALIDATION_ERROR,
+      message: raw || 'Workflow bundle changed before apply',
+      userMessage: message || '工作流已更新，请重新预览',
+    });
+  }
+  const safeMessage =
+    !message ||
+    /[\r\n]/.test(message) ||
+    /(Error:|at\s+\S+\s*\(|[A-Za-z]:[\\/]|\\\\[^\\s]+\\)/.test(message)
+      ? '升级工作流失败，请检查主力电脑在线与项目目录权限后重试'
+      : message.slice(0, 300);
+  return new AppError({
+    statusCode: 400,
+    code: ErrorCode.VALIDATION_ERROR,
+    message: raw || 'Workflow upgrade failed',
+    userMessage: safeMessage,
+  });
+}
+
+/** Worker 内存里的当前 bundle 版本；读不到时交给 upgrade 自身再次校验 */
+async function readWorkerBundleVersion(
+  workerHub: WorkerHub
+): Promise<string | null> {
+  try {
+    const payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+      'workflow.state',
+      {},
+      2000
+    );
+    const version = payload?.state?.bundleVersion;
+    return typeof version === 'string' && version.trim() ? version : null;
+  } catch {
+    return null;
+  }
 }
 
 export function registerCodeWorkflowRoutes(
@@ -72,69 +452,257 @@ export function registerCodeWorkflowRoutes(
   guards: AuthGuards,
   workerHub: WorkerHub
 ): void {
+  // Hub 侧工作流变更单飞：检查、回滚、本地刷新共用，防止 GET 同步用旧状态覆盖新状态
+  let workflowMutationInFlight = false;
+  // 项目级升级单飞：同一项目不允许并发预览确认后重复写盘
+  const workflowUpgradeInFlight = new Set<string>();
+
   // 1. 获取 10 项内置工作流元数据列表（仅主人）
   app.get(
     '/api/v1/code/workflows',
     { preHandler: [guards.requireOwner] },
     async () => {
-      const row = await ensureWorkflowBundleRow(dbContext);
-      return createSuccess(toBundleDto(row));
+      const current = await ensureWorkflowBundleRow(dbContext);
+      // Worker 在线时以 Worker 内存状态为准（重启后可能是 cache/builtin/local），
+      // 同步失败/离线则回退 DB 上次状态，不阻塞设置页。
+      if (workerHub.isOnline() && !workflowMutationInFlight) {
+        try {
+          const payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+            'workflow.state',
+            {},
+            2000
+          );
+          const parsed = parseWorkerWorkflowState(
+            payload,
+            normalizeSkills(current.skills_json),
+            toIsoString(current.refreshed_at) ?? new Date().toISOString()
+          );
+          if (parsed) {
+            const synced = await upsertWorkflowState(dbContext, parsed);
+            return createSuccess(toBundleDto(synced));
+          }
+        } catch {
+          // 旧 Worker / 离线 / 超时：保留 DB 上次状态
+        }
+      }
+      return createSuccess(toBundleDto(current));
     }
   );
 
-  // 2. 从主力电脑本地源目录校验并刷新内置工作流副本（缺任何核心文件均保留原副本不覆盖）
+  // 2. 从固定 GitHub 仓库手动检查更新（Worker 直连；成功才切版本，失败保留旧版本并写原因）
+  app.post(
+    '/api/v1/code/workflows/check-github',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      // Hub 侧单飞：两个标签页同时点也只允许一个检查进入 Worker
+      if (workflowMutationInFlight) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Workflow check already in progress',
+          userMessage: '正在处理工作流更新，请稍候',
+        });
+      }
+      workflowMutationInFlight = true;
+      try {
+        const current = await ensureWorkflowBundleRow(dbContext);
+        if (!workerHub.isOnline()) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Primary development worker is offline',
+            userMessage: '主力电脑离线，请先开机连接后再检查工作流更新',
+          });
+        }
+
+        let payload: WorkerWorkflowStatePayload;
+        try {
+          payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+            'workflow.check_github',
+            {},
+            20000
+          );
+        } catch (err) {
+          const userMessage = humanWorkflowError(err);
+          // 失败只更新检查时间/原因，不碰版本、来源与上次成功刷新时间
+          await updateWorkflowCheckFailure(
+            dbContext,
+            new Date().toISOString(),
+            userMessage
+          );
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: userMessage,
+            userMessage,
+          });
+        }
+
+        const parsed = parseWorkerWorkflowState(
+          payload,
+          normalizeSkills(current.skills_json)
+        );
+        // 检查更新的成功响应必须明确是 github 且带合法 main@<sha>；缺字段一律按失败处理
+        if (
+          !parsed ||
+          parsed.sourceKind !== 'github' ||
+          !parsed.upstreamRef ||
+          !/^main@[0-9a-f]{7,64}$/i.test(parsed.upstreamRef)
+        ) {
+          const userMessage = '主力电脑返回的工作流状态不完整，已保留当前版本';
+          await updateWorkflowCheckFailure(
+            dbContext,
+            new Date().toISOString(),
+            userMessage
+          );
+          throw new AppError({
+            statusCode: 502,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: userMessage,
+            userMessage,
+          });
+        }
+
+        const updated = await upsertWorkflowState(dbContext, parsed);
+        return createSuccess(toBundleDto(updated));
+      } finally {
+        workflowMutationInFlight = false;
+      }
+    }
+  );
+
+  // 2.1 回滚到随仓内置（仅主人；Worker 写 active.json 持久化，缓存保留）
+  app.post(
+    '/api/v1/code/workflows/use-builtin',
+    { preHandler: [guards.requireOwner] },
+    async () => {
+      if (workflowMutationInFlight) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Workflow mutation already in progress',
+          userMessage: '正在处理工作流更新，请稍候',
+        });
+      }
+      workflowMutationInFlight = true;
+      try {
+        const current = await ensureWorkflowBundleRow(dbContext);
+        if (!workerHub.isOnline()) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Primary development worker is offline',
+            userMessage: '主力电脑离线，请先开机连接后再回滚工作流',
+          });
+        }
+
+        let payload: WorkerWorkflowStatePayload;
+        try {
+          payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+            'workflow.use_builtin',
+            {},
+            8000
+          );
+        } catch (err) {
+          const userMessage = humanWorkflowError(err);
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: userMessage,
+            userMessage,
+          });
+        }
+
+        const parsed = parseWorkerWorkflowState(
+          payload,
+          normalizeSkills(current.skills_json)
+        );
+        if (!parsed || parsed.sourceKind !== 'builtin') {
+          const userMessage = '主力电脑返回的回滚状态不完整，已保留当前版本';
+          throw new AppError({
+            statusCode: 502,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: userMessage,
+            userMessage,
+          });
+        }
+
+        const updated = await upsertWorkflowState(dbContext, parsed);
+        return createSuccess(toBundleDto(updated));
+      } finally {
+        workflowMutationInFlight = false;
+      }
+    }
+  );
+
+  // 3. 从主力电脑本地源目录校验并刷新内置工作流副本（缺任何核心文件均保留原副本不覆盖）
   app.post(
     '/api/v1/code/workflows/refresh',
     { preHandler: [guards.requireOwner] },
     async (request) => {
-      const body = WorkflowRefreshReqSchema.parse(request.body ?? {});
-      const current = await ensureWorkflowBundleRow(dbContext);
-      const targetSourcePath = body.sourcePath ?? current.source_path;
-
-      let refreshed: {
-        sourcePath: string;
-        bundleVersion: string;
-        skills: WorkflowSkillMeta[];
-      };
-      try {
-        refreshed = await workerHub.callWorkerRpc('workflow.refresh', {
-          sourcePath: targetSourcePath,
-        });
-      } catch (err) {
-        if (err instanceof AppError) {
-          throw err;
-        }
+      if (workflowMutationInFlight) {
         throw new AppError({
-          statusCode: 400,
+          statusCode: 409,
           code: ErrorCode.VALIDATION_ERROR,
-          message: err instanceof Error ? err.message : 'Workflow refresh failed',
-          userMessage:
-            err instanceof Error
-              ? err.message
-              : '工作流源目录校验失败，已保留原有内置副本不变',
+          message: 'Workflow mutation already in progress',
+          userMessage: '正在处理工作流更新，请稍候',
         });
       }
+      workflowMutationInFlight = true;
+      try {
+        const body = WorkflowRefreshReqSchema.parse(request.body ?? {});
+        const current = await ensureWorkflowBundleRow(dbContext);
+        const targetSourcePath = body.sourcePath ?? current.source_path;
 
-      const updated = await dbContext.query<BundleStateRow & Record<string, unknown>>(
-        `INSERT INTO workflow_bundle_state (id, source_path, bundle_version, skills_json, refreshed_at)
-         VALUES (1, $1, $2, $3::jsonb, NOW())
-         ON CONFLICT (id) DO UPDATE
-           SET source_path = EXCLUDED.source_path,
-               bundle_version = EXCLUDED.bundle_version,
-               skills_json = EXCLUDED.skills_json,
-               refreshed_at = NOW()
-         RETURNING source_path, bundle_version, skills_json, refreshed_at`,
-        [
-          refreshed.sourcePath,
-          refreshed.bundleVersion,
-          JSON.stringify(refreshed.skills),
-        ]
-      );
-      return createSuccess(toBundleDto(updated[0]));
+        let refreshed: {
+          sourcePath: string;
+          bundleVersion: string;
+          skills: WorkflowSkillMeta[];
+        };
+        try {
+          refreshed = await workerHub.callWorkerRpc('workflow.refresh', {
+            sourcePath: targetSourcePath,
+          });
+        } catch (err) {
+          if (err instanceof AppError) {
+            throw err;
+          }
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: err instanceof Error ? err.message : 'Workflow refresh failed',
+            userMessage: humanWorkflowError(err),
+          });
+        }
+
+        const updated = await dbContext.query<BundleStateRow & Record<string, unknown>>(
+          `INSERT INTO workflow_bundle_state
+             (id, source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at)
+           VALUES (1, $1, 'local', $2, NULL, NOW(), NULL, $3::jsonb, NOW())
+           ON CONFLICT (id) DO UPDATE
+             SET source_path = EXCLUDED.source_path,
+                 source_kind = 'local',
+                 bundle_version = EXCLUDED.bundle_version,
+                 upstream_ref = NULL,
+                 last_checked_at = NOW(),
+                 last_error = NULL,
+                 skills_json = EXCLUDED.skills_json,
+                 refreshed_at = NOW()
+           RETURNING ${BUNDLE_STATE_COLUMNS}`,
+          [
+            refreshed.sourcePath,
+            refreshed.bundleVersion,
+            JSON.stringify(refreshed.skills),
+          ]
+        );
+        return createSuccess(toBundleDto(updated[0]));
+      } finally {
+        workflowMutationInFlight = false;
+      }
     }
   );
 
-  // 2.1 注入只读预览：由 Worker 按当前技能拼接，未上线时明确拒绝，绝不缓存假数据
+  // 3.1 注入只读预览：由 Worker 按当前技能拼接，未上线时明确拒绝，绝不缓存假数据
   app.post(
     '/api/v1/code/workflow/injection-preview',
     { preHandler: [guards.requireOwner] },
@@ -193,7 +761,7 @@ export function registerCodeWorkflowRoutes(
     }
   );
 
-  // 3. 按需将内置工作流安全接入指定已授权项目（必须 confirmed=true，绝不覆盖项目已有同名规则文件）
+  // 4. 按需将内置工作流安全接入指定已授权项目（必须 confirmed=true，绝不覆盖项目已有同名规则文件）
   app.post(
     '/api/v1/code/projects/:id/inject-workflow',
     { preHandler: [guards.requireOwner] },
@@ -202,19 +770,7 @@ export function registerCodeWorkflowRoutes(
       UuidSchema.parse(id);
       const body = InjectWorkflowReqSchema.parse(request.body);
 
-      const projRows = await dbContext.query<{ id: string; abs_path: string }>(
-        `SELECT id, abs_path FROM authorized_projects WHERE id = $1`,
-        [id]
-      );
-      const proj = projRows[0];
-      if (!proj) {
-        throw new AppError({
-          statusCode: 404,
-          code: ErrorCode.NOT_FOUND,
-          message: `Authorized project ${id} not found`,
-          userMessage: '未找到该授权项目目录',
-        });
-      }
+      const proj = await requireAuthorizedProject(dbContext, id);
 
       try {
         const res = await workerHub.callWorkerRpc<InjectWorkflowResp>(
@@ -224,6 +780,27 @@ export function registerCodeWorkflowRoutes(
             confirmed: body.confirmed,
           }
         );
+        // 新 Worker 会回传本次复制文件的哈希；与旧清单合并，保留此前已记录的受管文件，
+        // 让后续「升级已接入工作流」能安全判断哪些文件仍是 NBot 写入且未改动。
+        if (res.manifest && res.bundleVersion) {
+          try {
+            const existing = await loadWorkflowInjection(dbContext, id);
+            await saveWorkflowInjection(dbContext, {
+              projectId: id,
+              bundleVersion: res.bundleVersion,
+              manifest: {
+                ...(existing?.manifest ?? {}),
+                ...normalizeInjectionManifest(res.manifest),
+              },
+              createdBy: request.authUser?.id ?? null,
+            });
+          } catch (err) {
+            request.log.error(
+              { err },
+              '工作流接入成功但升级清单保存失败，下次升级会按无清单安全跳过'
+            );
+          }
+        }
         return createSuccess(res);
       } catch (err) {
         if (err instanceof AppError) {
@@ -238,6 +815,108 @@ export function registerCodeWorkflowRoutes(
               ? err.message
               : '接入内置工作流失败，请检查主力电脑目录权限',
         });
+      }
+    }
+  );
+
+  // 5. 已接入项目的工作流升级预览（只读：不写项目、不写清单）
+  app.post(
+    '/api/v1/code/projects/:id/workflow-upgrade/preview',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const project = await requireAuthorizedProject(dbContext, id);
+      if (!workerHub.isOnline()) {
+        throw workflowWorkerOfflineError();
+      }
+      const previous = await loadWorkflowInjection(dbContext, id);
+      try {
+        const report = await workerHub.callWorkerRpc<WorkflowUpgradeReport>(
+          'workflow.upgrade_preview',
+          {
+            targetDir: project.abs_path,
+            previousManifest: previous?.manifest ?? {},
+          },
+          15000
+        );
+        return createSuccess(report);
+      } catch (err) {
+        throw toWorkflowUpgradeAppError(err);
+      }
+    }
+  );
+
+  // 6. 确认执行升级：只覆盖 NBot 写入且未改动的文件，成功后写回合清单
+  app.post(
+    '/api/v1/code/projects/:id/workflow-upgrade',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = WorkflowUpgradeApplyReqSchema.parse(request.body ?? {});
+      if (workflowUpgradeInFlight.has(id)) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Workflow upgrade already in progress for this project',
+          userMessage: '该项目正在升级工作流，请稍候',
+        });
+      }
+      workflowUpgradeInFlight.add(id);
+
+      try {
+        const project = await requireAuthorizedProject(dbContext, id);
+        if (!workerHub.isOnline()) {
+          throw workflowWorkerOfflineError();
+        }
+
+        // 预览后工作流可能已更新：先按 Worker 当前版本做一次快速校验，
+        // Worker 在执行时还会再次校验，避免预览与写入不一致。
+        const currentVersion = await readWorkerBundleVersion(workerHub);
+        if (
+          currentVersion &&
+          currentVersion !== body.expectedBundleVersion
+        ) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'Workflow bundle changed before apply',
+            userMessage: '工作流已更新，请重新预览',
+          });
+        }
+
+        const previous = await loadWorkflowInjection(dbContext, id);
+        const report = await workerHub.callWorkerRpc<WorkflowUpgradeReport>(
+          'workflow.upgrade',
+          {
+            targetDir: project.abs_path,
+            previousManifest: previous?.manifest ?? {},
+            expectedBundleVersion: body.expectedBundleVersion,
+          },
+          30000
+        );
+
+        // 清单只记录执行后 Worker 回报的成功写入哈希；保存失败不改变本次文件结果，
+        // 下次预览会按“已是新版”重新对齐清单。
+        try {
+          await saveWorkflowInjection(dbContext, {
+            projectId: id,
+            bundleVersion: report.bundleVersion,
+            manifest: normalizeInjectionManifest(report.manifest),
+            createdBy: request.authUser?.id ?? null,
+          });
+        } catch (err) {
+          request.log.error(
+            { err },
+            '工作流升级成功但清单保存失败，下次升级会按无清单/已是新版安全处理'
+          );
+        }
+        return createSuccess(report);
+      } catch (err) {
+        throw toWorkflowUpgradeAppError(err);
+      } finally {
+        workflowUpgradeInFlight.delete(id);
       }
     }
   );

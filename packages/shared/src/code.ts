@@ -633,10 +633,21 @@ export interface CodeAgentHandoffDto {
   createdAt: string;
 }
 
+/** 工作流来源：GitHub 刚拉取 / 本机缓存 / 随仓内置 / 本地源目录 */
+export type WorkflowSourceKind = 'github' | 'cache' | 'builtin' | 'local';
+
 /** 内置工作流快照展示结构 */
 export interface WorkflowBundleDto {
   sourcePath: string;
+  /** 来源类型；旧服务端缺省按 builtin 处理 */
+  sourceKind?: WorkflowSourceKind;
   bundleVersion: string;
+  /** `main@<7 位提交短号>`；非 GitHub 来源为 null */
+  upstreamRef?: string | null;
+  /** 上次检查/切换时间 ISO；从未检查为 null */
+  lastCheckedAt?: string | null;
+  /** 最近一次失败的人话原因；成功为 null */
+  lastError?: string | null;
   skills: WorkflowSkillMeta[];
   refreshedAt: string;
 }
@@ -645,7 +656,49 @@ export interface WorkflowBundleDto {
 export interface InjectWorkflowResp {
   copiedFiles: string[];
   skippedExistingFiles: string[];
+  /** 本次成功复制文件的 SHA-256 清单（旧 Worker 不返回，旧客户端可忽略） */
+  manifest?: Record<string, string>;
+  /** 本次写入对应的 bundle 版本（旧 Worker 不返回） */
+  bundleVersion?: string;
 }
+
+/** 已接入项目的工作流升级分类 */
+export type WorkflowUpgradeCategory =
+  | 'add'
+  | 'update'
+  | 'latest'
+  | 'modified'
+  | 'unmanaged'
+  | 'removed'
+  | 'failed';
+
+/** 单个受管文件的升级结论 */
+export interface WorkflowUpgradeFileReport {
+  path: string;
+  category: WorkflowUpgradeCategory;
+  reason?: string;
+}
+
+/** 升级预览/执行报告 */
+export interface WorkflowUpgradeReport {
+  bundleVersion: string;
+  hasManifest: boolean;
+  files: WorkflowUpgradeFileReport[];
+  counts: Record<WorkflowUpgradeCategory, number>;
+  /** 预览为预计清单，执行为成功写入后的新清单 */
+  manifest: Record<string, string>;
+}
+
+/** 执行升级入参：必须确认，并携带预览时的 bundle 版本 */
+export const WorkflowUpgradeApplyReqSchema = z.object({
+  confirmed: z.literal(true, {
+    errorMap: () => ({ message: '必须经预览确认后才能执行工作流升级' }),
+  }),
+  expectedBundleVersion: z.string().trim().min(1).max(64),
+});
+export type WorkflowUpgradeApplyReq = z.infer<
+  typeof WorkflowUpgradeApplyReqSchema
+>;
 
 /* ==========================================================================
  * 原生运行时与持久事件契约（S1）

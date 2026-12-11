@@ -80,6 +80,7 @@ import {
   type UserSummary,
   type VoiceTranscribeResp,
   type WorkflowBundleDto,
+  type WorkflowUpgradeReport,
 } from '@nbot/shared';
 
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -328,8 +329,12 @@ export class NBotApiClient {
     return this.request('/api/v1/auth/me');
   }
 
-  public listInvites(): Promise<{ items: InviteSummary[] }> {
-    return this.request('/api/v1/family/invites');
+  public listInvites(
+    includeHistory = false
+  ): Promise<{ items: InviteSummary[]; hasHistory?: boolean }> {
+    return this.request(
+      `/api/v1/family/invites${includeHistory ? '?includeHistory=1' : ''}`
+    );
   }
 
   public createInvite(
@@ -347,8 +352,12 @@ export class NBotApiClient {
     });
   }
 
-  public listMembers(): Promise<{ items: UserSummary[] }> {
-    return this.request('/api/v1/family/members');
+  public listMembers(
+    includeRemoved = false
+  ): Promise<{ items: UserSummary[]; hasHistory?: boolean }> {
+    return this.request(
+      `/api/v1/family/members${includeRemoved ? '?includeRemoved=1' : ''}`
+    );
   }
 
   public disableMember(
@@ -1005,6 +1014,22 @@ export class NBotApiClient {
     return this.request('/api/v1/code/workflows');
   }
 
+  /** 从固定 GitHub 仓库手动检查更新；失败时后端保留旧版本并返回人话原因 */
+  public checkCodeWorkflowsGithub(): Promise<WorkflowBundleDto> {
+    return this.request('/api/v1/code/workflows/check-github', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
+  /** 回滚到随仓内置；Worker 会持久化，重启仍用内置 */
+  public useBuiltinCodeWorkflows(): Promise<WorkflowBundleDto> {
+    return this.request('/api/v1/code/workflows/use-builtin', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
   public refreshCodeWorkflows(sourcePath?: string): Promise<WorkflowBundleDto> {
     return this.request('/api/v1/code/workflows/refresh', {
       method: 'POST',
@@ -1016,6 +1041,30 @@ export class NBotApiClient {
     return this.request(`/api/v1/code/projects/${projectId}/inject-workflow`, {
       method: 'POST',
       body: JSON.stringify({ confirmed: true }),
+    });
+  }
+
+  /** 只读生成工作流升级预览，不写项目、不写清单 */
+  public previewCodeWorkflowUpgrade(
+    projectId: string
+  ): Promise<WorkflowUpgradeReport> {
+    return this.request(
+      `/api/v1/code/projects/${projectId}/workflow-upgrade/preview`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+  }
+
+  /** 确认执行工作流升级；expectedBundleVersion 必须来自预览结果 */
+  public applyCodeWorkflowUpgrade(
+    projectId: string,
+    expectedBundleVersion: string
+  ): Promise<WorkflowUpgradeReport> {
+    return this.request(`/api/v1/code/projects/${projectId}/workflow-upgrade`, {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true, expectedBundleVersion }),
     });
   }
 

@@ -39,6 +39,7 @@ import {
   type MemoryDto,
   type RuntimeKind,
   type WorkflowSkillId,
+  type WorkflowUpgradeReport,
   type WorkflowSkillMeta,
   type WsMemoryExtractedPayload,
 } from '@nbot/shared';
@@ -51,6 +52,7 @@ import { ChatThread, type ChatDisplayError } from './components/ChatThread';
 import type { CodeDraftCreateParams } from './components/CodeDraftSession';
 import { CodeWorkbench } from './components/CodeWorkbench';
 import { CodeWorkspaceList } from './components/CodeWorkspaceList';
+import { WorkflowUpgradeModal } from './components/WorkflowUpgradeModal';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { DeleteConversationDialog } from './components/DeleteConversationDialog';
 import { CodeArchivedSheet } from './components/CodeArchivedSheet';
@@ -265,6 +267,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeDraftRuntimeKind, setCodeDraftRuntimeKind] =
     useState<RuntimeKind | null>(null);
   const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
+  /** 正在查看「升级已接入工作流」预览的项目 ID */
+  const [workflowUpgradeProjectId, setWorkflowUpgradeProjectId] = useState<
+    string | null
+  >(null);
   /** 仅主人可见的异地加密备份失败告警条（普通家人严禁挂载与接收） */
   const [backupFailedAlert, setBackupFailedAlert] = useState<{
     message: string;
@@ -970,6 +976,19 @@ export function AppContent({ initialPath }: AppRouterProps) {
       }
     },
     [api, refreshCodeWorkspace, showToast]
+  );
+
+  const handleWorkflowUpgradeApplied = useCallback(
+    (report: WorkflowUpgradeReport) => {
+      const failed =
+        report.counts.failed > 0 ? `、失败 ${report.counts.failed}` : '';
+      showToast(
+        '工作流升级完成',
+        `新增 ${report.counts.add}、更新 ${report.counts.update}${failed}；已修改与无清单文件保持不动`
+      );
+      void refreshCodeWorkspace();
+    },
+    [refreshCodeWorkspace, showToast]
   );
 
   const refreshCodeRules = useCallback(async () => {
@@ -2312,6 +2331,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }
 
   const isOwner = user.role === 'owner';
+  const workflowUpgradeTarget = workflowUpgradeProjectId
+    ? codeStatus?.projects.find(
+        (project) => project.id === workflowUpgradeProjectId
+      ) ?? null
+    : null;
 
   return (
     <>
@@ -2339,6 +2363,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onNewSession={handleNewCodeSession}
               onAddWorkspace={handleOpenAddWorkspace}
               onInjectWorkflow={handleInjectCodeWorkflow}
+              onUpgradeWorkflow={setWorkflowUpgradeProjectId}
               onRemoveWorkspace={handleRemoveWorkspace}
               onArchiveSession={(sessionId) => {
                 if (archivedCodeSessions.some((item) => item.id === sessionId)) {
@@ -3033,6 +3058,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }}
         onSave={(title) => void handleRenameSave(title)}
       />
+      {isOwner && (
+        <WorkflowUpgradeModal
+          open={Boolean(workflowUpgradeTarget)}
+          projectId={workflowUpgradeTarget?.id ?? null}
+          projectName={workflowUpgradeTarget?.name ?? ''}
+          projectPath={workflowUpgradeTarget?.absPath ?? ''}
+          onClose={() => setWorkflowUpgradeProjectId(null)}
+          onPreview={(projectId) => api.previewCodeWorkflowUpgrade(projectId)}
+          onApply={(projectId, expectedBundleVersion) =>
+            api.applyCodeWorkflowUpgrade(projectId, expectedBundleVersion)
+          }
+          onApplied={handleWorkflowUpgradeApplied}
+        />
+      )}
       {isOwner && (
         <AddWorkspaceDialog
           open={addWorkspaceOpen}

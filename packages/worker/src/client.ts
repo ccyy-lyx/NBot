@@ -4,7 +4,9 @@
  * 守住目录白名单（PathGuard）、并发运行同目录多会话、内存中零污染包装 coding_flow 指令、
  * 处理工作流校验刷新与安全接入，并在断线或停机时秒级中止全部在途任务与挂起审批。
  */
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import WebSocket from 'ws';
 import type {
   ApprovalDecision,
@@ -28,6 +30,20 @@ import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js'
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { AttachmentStore } from './runtime/attachments.js';
+import {
+  fetchGithubWorkflowSnapshot,
+  GithubWorkflowError,
+} from './runtime/githubWorkflowSource.js';
+import { WorkflowBundleMount } from './runtime/workflowBundle.js';
+import {
+  loadStartupWorkflow,
+  makeBuiltinWorkflowState,
+  makeGithubWorkflowState,
+  makeLocalWorkflowState,
+  resolveWorkflowCacheRoot,
+  writeActiveWorkflowState,
+  type ActiveWorkflowState,
+} from './runtime/workflowState.js';
 import type {
   AgentEvent,
   AgentRuntime,
@@ -42,8 +58,11 @@ import {
   buildWorkflowWrappedPrompt,
   buildWorkflowInjectionPreview,
   injectWorkflowSafely,
+  applyWorkflowUpgrade,
+  previewWorkflowUpgrade,
   resolveBuiltinCodingFlowDir,
   validateAndLoadWorkflowBundle,
+  WorkflowUpgradeError,
   type LoadedWorkflowBundle,
 } from './workflowEngine.js';
 
@@ -124,6 +143,9 @@ export class WorkerClient {
   private readonly options: WorkerClientOptions;
   private readonly adapters: Record<CodeAgentId, CodingAgentAdapter>;
   private bundle: LoadedWorkflowBundle;
+  private workflowState: ActiveWorkflowState;
+  private readonly workflowMount: WorkflowBundleMount;
+  private workflowCheckInFlight = false;
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -181,13 +203,12 @@ export class WorkerClient {
       },
     });
     this.attachmentStore = new AttachmentStore();
+    this.workflowMount = new WorkflowBundleMount();
 
-    const builtinDir = resolveBuiltinCodingFlowDir();
-    const initialLoad = validateAndLoadWorkflowBundle(builtinDir);
-    if (!initialLoad.ok) {
-      throw new Error(`内置 coding_flow 副本加载失败：${initialLoad.reason}`);
-    }
-    this.bundle = initialLoad.bundle;
+    // 启动优先上次成功缓存/本地源目录，失败回退随仓内置；启动过程不联网
+    const startup = loadStartupWorkflow();
+    this.bundle = startup.bundle;
+    this.workflowState = startup.state;
   }
 
   public isConnected(): boolean {
@@ -210,6 +231,143 @@ export class WorkerClient {
 
   public getBundle(): LoadedWorkflowBundle {
     return this.bundle;
+  }
+
+  /** 当前工作流来源/版本/SHA/检查状态；供 Hub 同步与设置页展示 */
+  public getWorkflowState(): ActiveWorkflowState {
+    return this.workflowState;
+  }
+
+  /** 写盘成功后才切换内存状态；写盘失败抛错，由调用方保留旧 bundle/state */
+  private writeWorkflowState(state: ActiveWorkflowState): void {
+    writeActiveWorkflowState(state);
+    this.workflowState = state;
+  }
+
+  private stateWriteError(): GithubWorkflowError {
+    return new GithubWorkflowError(
+      'GITHUB_WORKFLOW_STATE_WRITE_FAILED',
+      '工作流状态写入失败，已保留当前版本'
+    );
+  }
+
+  /**
+   * 从固定 GitHub 仓库手动检查更新：
+   * 拉取 → 临时目录 → prepare 写 cf-<hash> 缓存 → 二次校验 → 原子切换内存 → 写 active.json。
+   * 失败只更新 lastError/checkedAt，bundle 与版本保持不变。
+   */
+  public async checkGithubWorkflow(): Promise<{
+    state: ActiveWorkflowState;
+    skills: LoadedWorkflowBundle['skills'];
+  }> {
+    if (this.workflowCheckInFlight) {
+      throw new GithubWorkflowError(
+        'GITHUB_WORKFLOW_CHECK_IN_PROGRESS',
+        '正在检查工作流更新，请稍候'
+      );
+    }
+    this.workflowCheckInFlight = true;
+    const checkedAt = new Date().toISOString();
+
+    try {
+      const snapshot = await fetchGithubWorkflowSnapshot();
+      const root = resolveWorkflowCacheRoot();
+      fs.mkdirSync(root, { recursive: true });
+      const tempDir = fs.mkdtempSync(path.join(root, '.github-'));
+      try {
+        for (const file of snapshot.files) {
+          const full = path.join(tempDir, ...file.path.split('/'));
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(full, file.content);
+        }
+        const prepared = this.workflowMount.prepare(tempDir);
+        const loaded = validateAndLoadWorkflowBundle(prepared.dir);
+        if (!loaded.ok) {
+          throw new GithubWorkflowError(
+            'GITHUB_WORKFLOW_BAD_PACKAGE',
+            `缓存校验失败：${loaded.reason}`
+          );
+        }
+        const state = makeGithubWorkflowState(
+          loaded.bundle,
+          checkedAt,
+          `main@${snapshot.commitSha.slice(0, 7)}`
+        );
+        try {
+          this.writeWorkflowState(state);
+        } catch {
+          throw this.stateWriteError();
+        }
+        this.bundle = loaded.bundle;
+        return { state, skills: this.bundle.skills };
+      } finally {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // 临时目录清理失败不影响已完成的缓存切换
+        }
+      }
+    } catch (err) {
+      // 状态写盘失败直接上抛，避免误报“检查/回滚成功”
+      if (
+        err instanceof GithubWorkflowError &&
+        err.code === 'GITHUB_WORKFLOW_STATE_WRITE_FAILED'
+      ) {
+        throw err;
+      }
+      const message =
+        err instanceof GithubWorkflowError
+          ? err.message
+          : err instanceof Error && /[\u4e00-\u9fa5]/.test(err.message)
+            ? err.message
+            : '从 GitHub 检查更新失败，请稍后重试，已保留当前版本';
+      // 失败只更新检查时间与原因，保留当前来源/版本
+      try {
+        this.writeWorkflowState({
+          ...this.workflowState,
+          checkedAt,
+          lastError: message,
+        });
+      } catch {
+        throw this.stateWriteError();
+      }
+      throw new GithubWorkflowError(
+        err instanceof GithubWorkflowError
+          ? err.code
+          : 'GITHUB_WORKFLOW_CHECK_FAILED',
+        message
+      );
+    } finally {
+      this.workflowCheckInFlight = false;
+    }
+  }
+
+  /** 回滚到随仓内置并持久化；缓存保留，重启后仍用内置 */
+  public useBuiltinWorkflow(): {
+    state: ActiveWorkflowState;
+    skills: LoadedWorkflowBundle['skills'];
+  } {
+    if (this.workflowCheckInFlight) {
+      throw new GithubWorkflowError(
+        'GITHUB_WORKFLOW_CHECK_IN_PROGRESS',
+        '正在检查工作流更新，请稍候'
+      );
+    }
+    const result = validateAndLoadWorkflowBundle(resolveBuiltinCodingFlowDir());
+    if (!result.ok) {
+      throw new Error(`随仓内置工作流不可用：${result.reason}`);
+    }
+    const state = makeBuiltinWorkflowState(
+      result.bundle,
+      new Date().toISOString()
+    );
+    try {
+      this.writeWorkflowState(state);
+    } catch {
+      throw this.stateWriteError();
+    }
+    this.bundle = result.bundle;
+    return { state, skills: this.bundle.skills };
   }
 
   public updateAuthorizedDirs(dirs: string[]): void {
@@ -967,7 +1125,28 @@ export class WorkerClient {
         });
         return;
       }
+      if (method === 'workflow.state') {
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: {
+            state: this.workflowState,
+            skills: this.bundle.skills,
+          },
+        });
+        return;
+      }
       if (method === 'workflow.refresh') {
+        if (this.workflowCheckInFlight) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: '正在检查工作流更新，请稍候',
+          });
+          return;
+        }
         const sourcePath =
           typeof params.sourcePath === 'string' && params.sourcePath.trim()
             ? params.sourcePath.trim()
@@ -983,7 +1162,22 @@ export class WorkerClient {
           });
           return;
         }
-        // 全量必备文件核验通过后才原子切换内存副本
+        // 先写盘再切换内存；写盘失败时保留旧 bundle，不误报成功
+        const state = makeLocalWorkflowState(
+          result.bundle,
+          new Date().toISOString()
+        );
+        try {
+          this.writeWorkflowState(state);
+        } catch {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: '工作流状态写入失败，已保留当前版本',
+          });
+          return;
+        }
         this.bundle = result.bundle;
         this.sendRaw({
           type: 'rpc.response',
@@ -993,8 +1187,135 @@ export class WorkerClient {
             sourcePath: result.bundle.sourcePath,
             bundleVersion: result.bundle.bundleVersion,
             skills: result.bundle.skills,
+            state,
           },
         });
+        return;
+      }
+
+      if (method === 'workflow.check_github') {
+        try {
+          const data = await this.checkGithubWorkflow();
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data,
+          });
+        } catch (err) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : '从 GitHub 检查更新失败，已保留当前版本',
+          });
+        }
+        return;
+      }
+
+      if (method === 'workflow.use_builtin') {
+        try {
+          const data = this.useBuiltinWorkflow();
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data,
+          });
+        } catch (err) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error:
+              err instanceof Error ? err.message : '回滚随仓内置工作流失败',
+          });
+        }
+        return;
+      }
+
+      if (method === 'workflow.upgrade_preview') {
+        try {
+          const targetDir = String(params.targetDir ?? '');
+          const previousManifest =
+            typeof params.previousManifest === 'object' &&
+            params.previousManifest !== null
+              ? (params.previousManifest as Record<string, string>)
+              : {};
+          const report = previewWorkflowUpgrade({
+            targetDir,
+            sourceDir: this.bundle.sourcePath,
+            bundleVersion: this.bundle.bundleVersion,
+            previousManifest,
+            pathGuard: this.pathGuard,
+          });
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data: report,
+          });
+        } catch (err) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error:
+              err instanceof Error ? err.message : '预览工作流升级失败',
+          });
+        }
+        return;
+      }
+
+      if (method === 'workflow.upgrade') {
+        try {
+          const targetDir = String(params.targetDir ?? '');
+          const expectedBundleVersion =
+            typeof params.expectedBundleVersion === 'string'
+              ? params.expectedBundleVersion
+              : '';
+          if (!expectedBundleVersion) {
+            throw new WorkflowUpgradeError(
+              'WORKFLOW_UPGRADE_VERSION_CHANGED',
+              '缺少预览版本，请重新预览'
+            );
+          }
+          const previousManifest =
+            typeof params.previousManifest === 'object' &&
+            params.previousManifest !== null
+              ? (params.previousManifest as Record<string, string>)
+              : {};
+          const report = applyWorkflowUpgrade({
+            targetDir,
+            sourceDir: this.bundle.sourcePath,
+            bundleVersion: this.bundle.bundleVersion,
+            previousManifest,
+            pathGuard: this.pathGuard,
+            expectedBundleVersion,
+          });
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data: report,
+          });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : '执行工作流升级失败';
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error:
+              err instanceof WorkflowUpgradeError &&
+              err.code === 'WORKFLOW_UPGRADE_VERSION_CHANGED'
+                ? `WORKFLOW_UPGRADE_VERSION_CHANGED|${message}`
+                : message,
+          });
+        }
         return;
       }
 

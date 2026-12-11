@@ -312,6 +312,12 @@ export function registerProviderRoutes(
     const nextFamilyModels = (
       body.familyModels ?? cur.family_models_json ?? []
     ).filter((m) => nextModels.includes(m));
+    // 模型改名/删除时清理孤儿能力记录，避免能力徽标挂到不存在的模型上
+    const nextModelCaps = Object.fromEntries(
+      Object.entries(
+        normalizeModelCaps(body.modelCaps ?? cur.model_caps_json)
+      ).filter(([model]) => nextModels.includes(model))
+    );
 
     const rows = await dbContext.query<ProviderDbRow & Record<string, unknown>>(
       `UPDATE provider_configs
@@ -327,9 +333,7 @@ export function registerProviderRoutes(
         nextEnc,
         nextMask,
         JSON.stringify(nextModels),
-        JSON.stringify(
-          body.modelCaps ?? normalizeModelCaps(cur.model_caps_json)
-        ),
+        JSON.stringify(nextModelCaps),
         JSON.stringify(nextFamilyModels),
         body.enabled ?? cur.enabled,
         id,
