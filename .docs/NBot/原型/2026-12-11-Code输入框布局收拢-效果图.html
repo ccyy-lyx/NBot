@@ -1,0 +1,783 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code 输入框布局收拢 · 效果图</title>
+<style>
+  :root {
+    --page-bg: #efeff2;
+    --canvas: #ffffff;
+    --card: #ffffff;
+    --subtle: #f3f3f5;
+    --hover: #efeff2;
+    --border: #e8e8ec;
+    --border-soft: rgba(0, 0, 0, .06);
+    --text: #111114;
+    --text2: #52525b;
+    --muted: #8e8e93;
+    --ink: #141417;
+    --ink-text: #ffffff;
+    --green: #16a34a;
+    --green-soft: rgba(22, 163, 74, .1);
+    --green-line: rgba(22, 163, 74, .55);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, .08);
+    --red-line: rgba(220, 38, 38, .5);
+    --orange: #d97706;
+    --shadow-pill: 0 2px 10px rgba(0, 0, 0, .06);
+    --shadow-pop: 0 18px 44px rgba(0, 0, 0, .16);
+    --panel-shadow: 0 10px 30px rgba(0, 0, 0, .05);
+    font-family: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  [data-palette="dark"] {
+    --page-bg: #08080a;
+    --canvas: #0c0c0e;
+    --card: #17171b;
+    --subtle: #1e1e24;
+    --hover: #24242b;
+    --border: #27272f;
+    --border-soft: rgba(255, 255, 255, .08);
+    --text: #f4f4f6;
+    --text2: #b4b4be;
+    --muted: #7c7c88;
+    --ink: #f4f4f6;
+    --ink-text: #111114;
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, .12);
+    --green-line: rgba(52, 211, 153, .5);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, .1);
+    --red-line: rgba(248, 113, 113, .45);
+    --orange: #fbbf24;
+    --shadow-pill: 0 2px 12px rgba(0, 0, 0, .38);
+    --shadow-pop: 0 20px 48px rgba(0, 0, 0, .55);
+    --panel-shadow: 0 12px 34px rgba(0, 0, 0, .28);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--page-bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, textarea { font: inherit; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 34px 22px 70px; }
+
+  /* ---------- 页头 ---------- */
+  .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  .eyebrow { font-size: 10.5px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+  h1 { margin: 7px 0 8px; font-size: 25px; line-height: 1.25; letter-spacing: -.025em; }
+  .sub { margin: 0; max-width: 660px; font-size: 12.5px; line-height: 1.75; color: var(--text2); }
+  .sub b { color: var(--text); font-weight: 750; }
+  .pills-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 12px; }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 6px; height: 23px; padding: 0 9px;
+    border-radius: 999px; border: 1px solid var(--border); background: var(--card);
+    font-size: 10.5px; font-weight: 700; color: var(--text2);
+  }
+  .status-pill i { width: 6px; height: 6px; border-radius: 999px; background: var(--orange); display: inline-block; }
+  .status-pill.ok i { background: var(--green); }
+  .status-pill.soft { color: var(--muted); font-weight: 600; }
+  .seg { display: inline-flex; padding: 3px; border: 1px solid var(--border); border-radius: 999px; background: var(--card); flex: none; }
+  .seg button {
+    border: 0; background: transparent; padding: 6px 14px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; color: var(--muted); cursor: pointer;
+  }
+  .seg button.on { background: var(--ink); color: var(--ink-text); }
+
+  .legend { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin: 22px 2px 4px; font-size: 10.5px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 7px; height: 7px; border-radius: 999px; display: inline-block; }
+  .legend i.red { background: var(--red); }
+  .legend i.green { background: var(--green); }
+
+  /* ---------- 区块 ---------- */
+  .block { margin-top: 28px; }
+  .block-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin: 0 2px 11px; }
+  .step { font-size: 10px; font-weight: 900; letter-spacing: .12em; color: var(--muted); }
+  .block-head h2 { margin: 0; font-size: 15px; line-height: 1.4; letter-spacing: -.01em; }
+  .block-desc { margin-left: auto; font-size: 11px; color: var(--muted); }
+  .demo-row { display: grid; grid-template-columns: minmax(0, 1fr) 224px; gap: 22px; align-items: start; }
+  .canvas {
+    border: 1px solid var(--border); border-radius: 24px; background: var(--canvas);
+    padding: 20px 20px 18px; box-shadow: var(--panel-shadow); min-width: 0;
+  }
+  .canvas-inner { max-width: 760px; margin: 0 auto; }
+  .canvas-caption { margin-top: 12px; text-align: center; font-size: 10px; color: var(--muted); }
+  .messages { display: flex; flex-direction: column; gap: 9px; margin-bottom: 18px; }
+  .msg { display: flex; align-items: flex-end; gap: 7px; max-width: 86%; }
+  .msg.user { align-self: flex-end; justify-content: flex-end; }
+  .msg-avatar {
+    width: 21px; height: 21px; border-radius: 7px; flex: none;
+    display: grid; place-items: center; background: var(--subtle); border: 1px solid var(--border-soft);
+    font-size: 8.5px; font-weight: 850; color: var(--text2);
+  }
+  .bubble {
+    padding: 8px 11px; border-radius: 13px; font-size: 11.5px; line-height: 1.6;
+    background: var(--subtle); color: var(--text2); max-width: 100%;
+  }
+  .msg.user .bubble { background: var(--ink); color: var(--ink-text); border-bottom-right-radius: 5px; }
+  .msg.bot .bubble { border-bottom-left-radius: 5px; }
+
+  /* ---------- 输入框骨架 ---------- */
+  .composer {
+    position: relative; width: 100%; border-radius: 22px; border: 1px solid var(--border);
+    background: var(--card); box-shadow: var(--shadow-pill); padding: 9px 14px 11px; min-width: 0;
+  }
+  .composer-meta { display: flex; align-items: center; gap: 2px; min-width: 0; margin: 0 -4px; }
+  .meta-group { display: flex; align-items: center; gap: 2px; min-width: 0; }
+  .meta-btn {
+    appearance: none; border: 0; background: transparent; color: var(--text2);
+    height: 30px; padding: 0 7px; border-radius: 9px; display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 650; cursor: pointer; min-width: 0;
+  }
+  .meta-btn:hover { background: var(--subtle); }
+  .meta-btn.workspace { color: var(--text); max-width: 280px; }
+  .ws-logo {
+    width: 22px; height: 22px; border-radius: 7px; flex: none;
+    display: grid; place-items: center; background: var(--subtle);
+    border: 1px solid var(--border-soft); color: var(--text2);
+  }
+  .meta-btn .ws-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 750; }
+  .meta-btn .chev { color: var(--muted); flex: none; }
+  .meta-sep { width: 1px; height: 14px; background: var(--border); margin: 0 4px; flex: none; }
+  .workflow-btn { color: var(--muted); font-weight: 600; max-width: 300px; }
+  .workflow-btn .spark { color: var(--orange); flex: none; }
+  .workflow-btn .wf-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wf-short { display: none; }
+
+  .composer-field {
+    display: block; width: 100%; min-height: 58px; border: 0; outline: 0; resize: none;
+    background: transparent; color: var(--text); font-size: 14px; line-height: 1.62;
+    padding: 10px 2px 8px;
+  }
+  .composer-field::placeholder { color: var(--muted); opacity: .92; }
+
+  .composer-bottom { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .attach-zone { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; overflow: hidden; }
+  .ghost-btn {
+    display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px;
+    border: 0; border-radius: 999px; background: transparent; color: var(--text2);
+    font-size: 12px; font-weight: 650; cursor: pointer; flex: none;
+  }
+  .ghost-btn:hover { background: var(--subtle); color: var(--text); }
+  .ghost-btn svg { color: var(--muted); }
+  .chips { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 5px; max-width: 128px; height: 26px;
+    padding: 0 8px; border-radius: 8px; background: var(--subtle); color: var(--text2);
+    font-size: 10.5px; font-weight: 600; flex: none;
+  }
+  .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chip .x { color: var(--muted); display: inline-flex; }
+  .attach-count {
+    display: none; align-items: center; justify-content: center; min-width: 15px; height: 15px;
+    padding: 0 4px; border-radius: 999px; background: var(--subtle); color: var(--muted);
+    font-size: 9px; font-weight: 800;
+  }
+  .action-zone { display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; }
+  .perm-btn { color: var(--muted); font-weight: 600; }
+  .perm-btn:hover { color: var(--text); }
+  .model-btn {
+    display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 8px;
+    border: 0; border-radius: 999px; background: var(--subtle); color: var(--text);
+    font-size: 11.5px; font-weight: 650; cursor: pointer; max-width: 252px; min-width: 0;
+  }
+  .model-btn:hover { background: var(--hover); }
+  .agent-dot {
+    width: 18px; height: 18px; border-radius: 999px; flex: none; display: grid; place-items: center;
+    background: var(--ink); color: var(--ink-text); font-size: 8.5px; font-weight: 850;
+  }
+  .model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .model-btn .chev { color: var(--muted); flex: none; }
+  .icon-btn {
+    width: 32px; height: 32px; border-radius: 999px; border: 0; background: transparent;
+    color: var(--text2); display: grid; place-items: center; cursor: pointer; flex: none;
+  }
+  .icon-btn:hover { background: var(--subtle); }
+  .send-btn {
+    width: 34px; height: 34px; border-radius: 999px; border: 0; flex: none;
+    background: var(--ink); color: var(--ink-text); display: grid; place-items: center;
+    cursor: pointer; box-shadow: 0 1px 2px rgba(0, 0, 0, .14);
+  }
+  .send-btn:disabled { opacity: .38; cursor: default; }
+
+  /* ---------- 现状：旧排法 ---------- */
+  .composer.legacy { border-radius: 20px; padding: 8px 12px 11px; }
+  .composer.legacy .composer-field { min-height: 42px; padding: 8px 2px 4px; font-size: 13px; }
+  .legacy-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+    border-radius: 999px; border: 1px solid var(--border); background: var(--card);
+    font-size: 11px; font-weight: 650; color: var(--text2); white-space: nowrap; flex: none;
+  }
+  .pill .clip { max-width: 136px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill .clip.wf { max-width: 112px; }
+  .pill.model { color: var(--text); max-width: 224px; }
+  .pill.model .clip { max-width: 166px; }
+  .legacy-right { display: flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }
+  .legacy-send-line { flex-basis: 100%; display: flex; align-items: center; margin-top: 2px; }
+  .legacy-send-line .send-btn { width: 32px; height: 32px; }
+
+  .mark { position: relative; }
+  .mark::after {
+    content: attr(data-mark); position: absolute; top: -7px; right: -7px; z-index: 5;
+    width: 16px; height: 16px; border-radius: 999px; display: grid; place-items: center;
+    font-size: 9px; font-weight: 900; color: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .22);
+  }
+  .mark.red { outline: 1px dashed var(--red-line); outline-offset: 3px; border-radius: 999px; }
+  .mark.red::after { background: var(--red); }
+  .mark.green { outline: 1px dashed var(--green-line); outline-offset: 4px; border-radius: 16px; }
+  .mark.green::after { background: var(--green); }
+
+  /* ---------- 说明列 ---------- */
+  .notes { list-style: none; padding: 0; margin: 3px 0 0; display: flex; flex-direction: column; gap: 13px; }
+  .notes li { position: relative; padding-left: 25px; font-size: 11.5px; line-height: 1.72; color: var(--muted); }
+  .notes li b { color: var(--text2); font-weight: 750; }
+  .notes li::before {
+    content: attr(data-n); position: absolute; left: 0; top: 1px;
+    width: 17px; height: 17px; border-radius: 999px; display: grid; place-items: center;
+    font-size: 9px; font-weight: 900; color: #fff;
+  }
+  .notes.now li::before { background: var(--red); }
+  .notes.next li::before { background: var(--green); }
+
+  /* ---------- 细节状态 ---------- */
+  .states { padding: 6px 20px 4px; }
+  .state { padding: 20px 0 22px; border-top: 1px solid var(--border-soft); }
+  .state:first-child { border-top: 0; padding-top: 12px; }
+  .state-label { display: flex; align-items: center; gap: 7px; margin-bottom: 12px; font-size: 11px; font-weight: 750; color: var(--text2); }
+  .state-label .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--green); display: inline-block; }
+  .state-label .tag-mini {
+    margin-left: 4px; height: 19px; padding: 0 7px; border-radius: 999px; display: inline-flex; align-items: center;
+    background: var(--subtle); color: var(--muted); font-size: 9.5px; font-weight: 700;
+  }
+  .state-note { margin: 10px 2px 0; font-size: 10.5px; line-height: 1.65; color: var(--muted); }
+  .state-a { position: relative; padding-bottom: 0; }
+  .state-stage { position: relative; padding-bottom: 158px; }
+  .state-b { padding-bottom: 6px; }
+
+  /* 工作区下拉浮层 */
+  .ws-pop {
+    position: absolute; top: 43px; left: 4px; z-index: 12; width: 330px; max-width: calc(100% - 8px);
+    border: 1px solid var(--border); border-radius: 16px; background: var(--card);
+    box-shadow: var(--shadow-pop); padding: 8px;
+  }
+  .ws-search {
+    display: flex; align-items: center; gap: 7px; height: 31px; padding: 0 9px; margin-bottom: 6px;
+    border-radius: 9px; background: var(--subtle); color: var(--muted); font-size: 11px;
+  }
+  .ws-search .ph { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ws-group { padding: 2px 7px 4px; font-size: 9.5px; font-weight: 800; letter-spacing: .04em; color: var(--muted); }
+  .ws-item {
+    display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 8px;
+    border: 0; border-radius: 10px; background: transparent; color: var(--text);
+    text-align: left; cursor: pointer;
+  }
+  .ws-item:hover, .ws-item.active { background: var(--subtle); }
+  .ws-avatar {
+    width: 27px; height: 27px; border-radius: 8px; flex: none; display: grid; place-items: center;
+    background: var(--subtle); border: 1px solid var(--border-soft); color: var(--text2);
+  }
+  .ws-item.active .ws-avatar { background: var(--ink); border-color: var(--ink); color: var(--ink-text); }
+  .ws-meta { min-width: 0; flex: 1; }
+  .ws-meta b { display: block; font-size: 11.5px; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ws-meta small { display: block; margin-top: 1px; font-size: 9.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ws-item .check { color: var(--green); flex: none; }
+  .ws-foot {
+    display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; padding: 8px 7px 2px;
+    border-top: 1px solid var(--border-soft); font-size: 9.5px; line-height: 1.55; color: var(--muted);
+  }
+  .ws-foot svg { flex: none; margin-top: 1px; }
+
+  /* 390px 窄屏示意 */
+  .phone { width: 390px; max-width: 100%; margin: 0 auto; position: relative; }
+  .width-tag {
+    position: absolute; top: -9px; left: 16px; z-index: 2; padding: 2px 7px; border-radius: 999px;
+    background: var(--canvas); border: 1px solid var(--border); font-size: 9px; font-weight: 700;
+    color: var(--muted); letter-spacing: .04em;
+  }
+  .composer.compact { border-radius: 20px; padding: 8px 11px 10px; }
+  .composer.compact .meta-btn.workspace { max-width: 170px; }
+  .composer.compact .ws-name { max-width: 84px; }
+  .composer.compact .workflow-btn { max-width: 104px; }
+  .composer.compact .wf-full { display: none; }
+  .composer.compact .wf-short { display: inline; }
+  .composer.compact .composer-field { min-height: 46px; font-size: 13px; padding: 8px 1px 5px; }
+  .composer.compact .attach-btn .label { display: none; }
+  .composer.compact .attach-btn { padding: 0 7px; }
+  .composer.compact .attach-count { display: inline-flex; }
+  .composer.compact .chips { display: none; }
+  .composer.compact .perm-btn { padding: 0 7px; }
+  .composer.compact .perm-btn .label, .composer.compact .perm-btn .chev { display: none; }
+  .composer.compact .model-btn { max-width: 132px; padding: 0 7px; }
+  .composer.compact .model-name { max-width: 78px; }
+  .composer.compact .send-btn { width: 32px; height: 32px; }
+  .composer.compact .icon-btn { width: 30px; height: 30px; }
+
+  /* ---------- 交互口径 ---------- */
+  .rules { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .rule {
+    border: 1px solid var(--border); border-radius: 14px; background: var(--canvas);
+    padding: 12px 14px; min-width: 0;
+  }
+  .rule b { display: block; font-size: 11.5px; font-weight: 800; margin-bottom: 3px; }
+  .rule span { display: block; font-size: 10.5px; line-height: 1.65; color: var(--muted); }
+  .rule b code {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    font-size: 10px; padding: 1px 4px; border-radius: 5px; background: var(--subtle); color: var(--text2);
+  }
+  .not-do {
+    margin-top: 12px; border: 1px dashed var(--border); border-radius: 14px;
+    padding: 12px 14px; font-size: 10.5px; line-height: 1.7; color: var(--muted);
+  }
+  .not-do b { color: var(--text2); }
+  .footnote { margin: 34px auto 0; max-width: 780px; text-align: center; font-size: 10.5px; line-height: 1.75; color: var(--muted); }
+
+  @media (max-width: 860px) {
+    .demo-row { grid-template-columns: minmax(0, 1fr); }
+    .notes { margin-top: 14px; }
+    .rules { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 560px) {
+    .wrap { padding: 24px 12px 50px; }
+    h1 { font-size: 20px; }
+    .canvas { padding: 14px 12px; border-radius: 20px; }
+    .states { padding-left: 12px; padding-right: 12px; }
+    .legend { gap: 10px; }
+    .ws-pop { width: 100%; }
+    .composer { padding: 8px 11px 10px; }
+    .meta-btn.workspace { max-width: 168px; }
+    .meta-btn .ws-name { max-width: 82px; }
+    .workflow-btn { max-width: 150px; }
+    .workflow-btn .wf-full { display: none; }
+    .workflow-btn .wf-short { display: inline; }
+    .attach-btn .label { display: none; }
+    .chips { display: none; }
+    .perm-btn .label, .perm-btn .chev { display: none; }
+    .model-btn { max-width: 138px; }
+    .model-btn .model-name { max-width: 80px; }
+    .action-zone { gap: 2px; }
+    .icon-btn { width: 30px; height: 30px; }
+    .send-btn { width: 32px; height: 32px; }
+    .pill .clip { max-width: 92px; }
+    .pill .clip.wf { max-width: 76px; }
+    .pill.model { max-width: 156px; }
+    .pill.model .clip { max-width: 96px; }
+    .legacy-right { gap: 4px; }
+  }
+</style>
+</head>
+<body>
+<main class="wrap">
+  <header class="head">
+    <div>
+      <div class="eyebrow">NBot · Code 模式 · 输入框改版</div>
+      <h1>把元信息收上去，把动作固定在右下</h1>
+      <p class="sub">
+        按参考图重排：<b>左上角</b>是工作区下拉 + 当前工作流，<b>左下角</b>是附件，<b>右下角</b>从右到左固定为「发送 → 语音 → 模型 → 完全访问」。
+        这一版只动位置和视觉层级，不改发送、语音、附件、权限与模型的业务逻辑。
+      </p>
+      <div class="pills-line">
+        <span class="status-pill ok"><i></i>效果图 · 已确认</span>
+        <span class="status-pill soft">会话内 + 新会话草稿页</span>
+        <span class="status-pill soft">浅色 / 深色</span>
+      </div>
+    </div>
+    <div class="seg" role="group" aria-label="配色">
+      <button type="button" class="on" data-palette-btn="light" aria-pressed="true">浅色</button>
+      <button type="button" data-palette-btn="dark" aria-pressed="false">深色</button>
+    </div>
+  </header>
+
+  <div class="legend">
+    <span><i class="red"></i>现状问题</span>
+    <span><i class="green"></i>建议改动</span>
+    <span>静态示意 · 2026-12-11 已确认</span>
+  </div>
+
+  <!-- ================= 01 现状 ================= -->
+  <section class="block">
+    <div class="block-head">
+      <span class="step">01</span>
+      <h2>现状：七种控件挤成一排</h2>
+      <span class="block-desc">宽度一紧就换行，发送键掉到左下角</span>
+    </div>
+    <div class="demo-row">
+      <div class="canvas">
+        <div class="canvas-inner">
+          <div class="messages" aria-hidden="true">
+            <div class="msg bot"><span class="msg-avatar">N</span><div class="bubble">我先看一下现在的输入框结构。</div></div>
+            <div class="msg user"><div class="bubble">按参考图重排一版，先出个效果图。</div></div>
+          </div>
+
+          <div class="composer legacy" aria-label="现状输入框示意">
+            <textarea class="composer-field" rows="2" readonly placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."></textarea>
+            <div class="legacy-row">
+              <span class="pill">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                <span class="clip">NBotSpace</span>
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
+              </span>
+              <span class="pill mark red" data-mark="2">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.7 4.6 4.8 1.7-4.8 1.7L12 16.1l-1.7-4.6-4.8-1.7 4.8-1.7z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg>
+                <span class="clip wf">自动按工作流分流（默认）</span>
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="pill">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5l-8.7 8.7a5 5 0 0 1-7.1-7.1l8.7-8.7a3.4 3.4 0 0 1 4.8 4.8l-8.7 8.7a1.8 1.8 0 0 1-2.5-2.5l8-8"/></svg>
+                附件
+              </span>
+              <div class="legacy-right">
+                <span class="pill">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.3-2.9 7.6-7 9.5-4.1-1.9-7-5.2-7-9.5V6z"/></svg>
+                  完全访问
+                </span>
+                <span class="pill model mark red" data-mark="3">
+                  <span class="agent-dot">C</span>
+                  <span class="clip">Cursor · 默认模型 默认强度</span>
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg>
+                </span>
+                <span class="pill" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0"/><path d="M12 17v4"/></svg>
+                </span>
+              </div>
+              <div class="legacy-send-line">
+                <button type="button" class="send-btn mark red" data-mark="1" disabled aria-label="发送消息（现状示意）">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m6 11 6-6 6 6"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="canvas-caption">会话内输入框 · 桌面宽度（示意）</div>
+        </div>
+      </div>
+
+      <ul class="notes now">
+        <li data-n="1"><b>发送键被挤到下一行。</b>底行没有固定分区，宽度一紧就换行；发送键脱离右侧动作组，落在左下角，看起来很别扭。</li>
+        <li data-n="2"><b>七种控件同一优先级。</b>工作区、工作流、附件、权限、模型、语音、发送全部用同一种描边胶囊，找不到主次。</li>
+        <li data-n="3"><b>触发器太长。</b>模型胶囊里还塞着「默认强度」等细节；名称一长就挤压旁边的控件。</li>
+        <li data-n="4"><b>两套输入框。</b>新会话草稿页又是另一种排法，工作区在上面一排、权限 / 助手 / 模型在下面一排，和会话内不一致。</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ================= 02 建议 ================= -->
+  <section class="block">
+    <div class="block-head">
+      <span class="step">02</span>
+      <h2>建议：三区布局，底行永不换行</h2>
+      <span class="block-desc">左上元信息 · 左下附件 · 右下动作</span>
+    </div>
+    <div class="demo-row">
+      <div class="canvas">
+        <div class="canvas-inner">
+          <div class="messages" aria-hidden="true">
+            <div class="msg bot"><span class="msg-avatar">N</span><div class="bubble">我先看一下现在的输入框结构。</div></div>
+            <div class="msg user"><div class="bubble">按参考图重排一版，先出个效果图。</div></div>
+          </div>
+
+          <div class="composer" aria-label="建议输入框示意">
+            <div class="composer-meta">
+              <div class="meta-group mark green" data-mark="1">
+                <button type="button" class="meta-btn workspace" aria-label="当前工作区 NBotSpace，点击查看工作区">
+                  <span class="ws-logo">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                  </span>
+                  <span class="ws-name">NBotSpace</span>
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
+                  <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <span class="meta-sep" aria-hidden="true"></span>
+                <button type="button" class="meta-btn workflow-btn" aria-label="选择内置工作流技能，当前为自动按工作流分流">
+                  <svg class="spark" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.7 4.6 4.8 1.7-4.8 1.7L12 16.1l-1.7-4.6-4.8-1.7 4.8-1.7z"/></svg>
+                  <span class="wf-name wf-full">自动按工作流分流（默认）</span>
+                  <span class="wf-name wf-short">自动分流</span>
+                  <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <textarea class="composer-field" rows="2" readonly placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."></textarea>
+
+            <div class="composer-bottom">
+              <div class="attach-zone">
+                <button type="button" class="ghost-btn attach-btn mark green" data-mark="2" aria-label="添加附件">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5l-8.7 8.7a5 5 0 0 1-7.1-7.1l8.7-8.7a3.4 3.4 0 0 1 4.8 4.8l-8.7 8.7a1.8 1.8 0 0 1-2.5-2.5l8-8"/></svg>
+                  <span class="label">附件</span>
+                  <span class="attach-count">0</span>
+                </button>
+              </div>
+
+              <div class="action-zone mark green" data-mark="3">
+                <button type="button" class="ghost-btn perm-btn" aria-label="权限模式：完全访问，点击查看权限规则">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.3-2.9 7.6-7 9.5-4.1-1.9-7-5.2-7-9.5V6z"/></svg>
+                  <span class="label">完全访问</span>
+                  <svg class="chev" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg>
+                </button>
+                <button type="button" class="model-btn" aria-label="选择 Agent、模型与思考强度，当前为 Cursor · 默认模型">
+                  <span class="agent-dot">C</span>
+                  <span class="model-name">Cursor · 默认模型</span>
+                  <svg class="chev" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg>
+                </button>
+                <button type="button" class="icon-btn" aria-label="按住说话">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0"/><path d="M12 17v4"/></svg>
+                </button>
+                <button type="button" class="send-btn" disabled aria-label="发送消息（空输入）">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m6 11 6-6 6 6"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="canvas-caption">同一段对话 · 只改了输入框内部布局</div>
+        </div>
+      </div>
+
+      <ul class="notes next">
+        <li data-n="1"><b>左上只放元信息。</b>工作区（图标 + 名称 + 锁）与工作流下拉并列；点工作区可快速查看或切换。</li>
+        <li data-n="2"><b>左下只放附件。</b>附件按钮与已选文件都在左侧；文件多时横向收纳，不挤占右侧动作。</li>
+        <li data-n="3"><b>右下固定四件套。</b>从右到左：发送 → 语音 → 模型 → 完全访问；底行不换行，窄屏只截断文字。</li>
+        <li data-n="4"><b>触发器只留必要信息。</b>模型只显示 Agent 图标 + 模型名，强度 / 上下文 / Fast 收进现有弹窗。</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ================= 03 细节状态 ================= -->
+  <section class="block">
+    <div class="block-head">
+      <span class="step">03</span>
+      <h2>三种关键状态</h2>
+      <span class="block-desc">工作区下拉 · 附件与长模型名 · 390px 窄屏</span>
+    </div>
+
+    <div class="canvas states">
+      <div class="state state-a">
+        <div class="state-label"><span class="dot"></span>A · 点开工作区 <span class="tag-mini">快速查看 / 切换</span></div>
+        <div class="state-stage">
+        <div class="composer">
+          <div class="composer-meta">
+            <button type="button" class="meta-btn workspace" aria-haspopup="dialog" aria-expanded="true">
+              <span class="ws-logo">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+              </span>
+              <span class="ws-name">NBotSpace</span>
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <span class="meta-sep" aria-hidden="true"></span>
+            <button type="button" class="meta-btn workflow-btn">
+              <svg class="spark" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.7 4.6 4.8 1.7-4.8 1.7L12 16.1l-1.7-4.6-4.8-1.7 4.8-1.7z"/></svg>
+              <span class="wf-name wf-full">自动按工作流分流（默认）</span>
+              <span class="wf-name wf-short">自动分流</span>
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
+
+          <textarea class="composer-field" rows="2" readonly placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."></textarea>
+
+          <div class="composer-bottom">
+            <div class="attach-zone">
+              <button type="button" class="ghost-btn attach-btn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5l-8.7 8.7a5 5 0 0 1-7.1-7.1l8.7-8.7a3.4 3.4 0 0 1 4.8 4.8l-8.7 8.7a1.8 1.8 0 0 1-2.5-2.5l8-8"/></svg>
+                <span class="label">附件</span>
+              </button>
+            </div>
+            <div class="action-zone">
+              <button type="button" class="ghost-btn perm-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.3-2.9 7.6-7 9.5-4.1-1.9-7-5.2-7-9.5V6z"/></svg><span class="label">完全访问</span><svg class="chev" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg></button>
+              <button type="button" class="model-btn"><span class="agent-dot">C</span><span class="model-name">Cursor · 默认模型</span><svg class="chev" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg></button>
+              <button type="button" class="icon-btn" aria-label="按住说话"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0"/><path d="M12 17v4"/></svg></button>
+              <button type="button" class="send-btn" disabled aria-label="发送消息"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m6 11 6-6 6 6"/></svg></button>
+            </div>
+          </div>
+
+          <div class="ws-pop" role="dialog" aria-label="工作区快速查看">
+            <div class="ws-search">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>
+              <span class="ph">搜索工作区</span>
+            </div>
+            <div class="ws-group">快速查看</div>
+            <button type="button" class="ws-item active">
+              <span class="ws-avatar">N</span>
+              <span class="ws-meta"><b>NBotSpace</b><small>D:\works\workspace\myProject\NBot</small></span>
+              <svg class="check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4.5 4.5L19 7"/></svg>
+            </button>
+            <button type="button" class="ws-item">
+              <span class="ws-avatar">C</span>
+              <span class="ws-meta"><b>coding_flow</b><small>D:\works\workspace\coding_flow</small></span>
+            </button>
+            <button type="button" class="ws-item">
+              <span class="ws-avatar">W</span>
+              <span class="ws-meta"><b>workbench</b><small>D:\works\workspace\workbench</small></span>
+            </button>
+            <div class="ws-foot">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
+              <span>当前会话已锁定工作区，换目录请新建会话；草稿页可直接切换。</span>
+            </div>
+          </div>
+        </div>
+        </div>
+        <p class="state-note">浮层只是「快速查看」：显示路径、当前项和锁状态。会话内不允许换目录，草稿页才允许切换。</p>
+      </div>
+
+      <div class="state state-b">
+        <div class="state-label"><span class="dot"></span>B · 有附件 / 模型名很长</div>
+        <div class="composer">
+          <div class="composer-meta">
+            <button type="button" class="meta-btn workspace">
+              <span class="ws-logo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+              <span class="ws-name">NBotSpace</span>
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <span class="meta-sep" aria-hidden="true"></span>
+            <button type="button" class="meta-btn workflow-btn">
+              <svg class="spark" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.7 4.6 4.8 1.7-4.8 1.7L12 16.1l-1.7-4.6-4.8-1.7 4.8-1.7z"/></svg>
+              <span class="wf-name wf-full">自动按工作流分流（默认）</span>
+              <span class="wf-name wf-short">自动分流</span>
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+          </div>
+
+          <textarea class="composer-field" rows="2" readonly>把 Code 输入框按参考图重排：工作区和工作流放左上，附件放左下，发送、语音、模型、完全访问固定在右下。</textarea>
+
+          <div class="composer-bottom">
+            <div class="attach-zone">
+              <button type="button" class="ghost-btn attach-btn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5l-8.7 8.7a5 5 0 0 1-7.1-7.1l8.7-8.7a3.4 3.4 0 0 1 4.8 4.8l-8.7 8.7a1.8 1.8 0 0 1-2.5-2.5l8-8"/></svg>
+                <span class="label">附件</span>
+              </button>
+              <div class="chips">
+                <span class="chip"><span>AGENTS.md</span><span class="x"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></span></span>
+                <span class="chip"><span>输入框参考.png</span><span class="x"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></span></span>
+              </div>
+            </div>
+
+            <div class="action-zone">
+              <button type="button" class="ghost-btn perm-btn">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.3-2.9 7.6-7 9.5-4.1-1.9-7-5.2-7-9.5V6z"/></svg>
+                <span class="label">完全访问</span>
+                <svg class="chev" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg>
+              </button>
+              <button type="button" class="model-btn">
+                <span class="agent-dot">C</span>
+                <span class="model-name">Cursor · DeepSeek V4.1 Flash 1017 Max</span>
+                <svg class="chev" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg>
+              </button>
+              <button type="button" class="icon-btn" aria-label="按住说话">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0"/><path d="M12 17v4"/></svg>
+              </button>
+              <button type="button" class="send-btn" aria-label="发送消息">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m6 11 6-6 6 6"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+        <p class="state-note">附件再多也只占左侧；模型名过长时自动省略，右侧动作区不被挤走，也不换行。</p>
+      </div>
+
+      <div class="state state-c">
+        <div class="state-label"><span class="dot"></span>C · 手机 390px</div>
+        <div class="phone">
+          <span class="width-tag">390 px</span>
+          <div class="composer compact">
+            <div class="composer-meta">
+              <button type="button" class="meta-btn workspace">
+                <span class="ws-logo"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+                <span class="ws-name">NBotSpace</span>
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
+                <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <span class="meta-sep" aria-hidden="true"></span>
+              <button type="button" class="meta-btn workflow-btn">
+                <svg class="spark" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l1.7 4.6 4.8 1.7-4.8 1.7L12 16.1l-1.7-4.6-4.8-1.7 4.8-1.7z"/></svg>
+                <span class="wf-name wf-full">自动按工作流分流（默认）</span>
+                <span class="wf-name wf-short">自动分流</span>
+                <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+
+            <textarea class="composer-field" rows="2" readonly>看一下窄屏下的输入框布局。</textarea>
+
+            <div class="composer-bottom">
+              <div class="attach-zone">
+                <button type="button" class="ghost-btn attach-btn" aria-label="附件 2 个">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5l-8.7 8.7a5 5 0 0 1-7.1-7.1l8.7-8.7a3.4 3.4 0 0 1 4.8 4.8l-8.7 8.7a1.8 1.8 0 0 1-2.5-2.5l8-8"/></svg>
+                  <span class="label">附件</span>
+                  <span class="attach-count">2</span>
+                </button>
+                <div class="chips">
+                  <span class="chip"><span>AGENTS.md</span></span>
+                </div>
+              </div>
+              <div class="action-zone">
+                <button type="button" class="ghost-btn perm-btn" aria-label="完全访问">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.5c0 4.3-2.9 7.6-7 9.5-4.1-1.9-7-5.2-7-9.5V6z"/></svg>
+                  <span class="label">完全访问</span>
+                  <svg class="chev" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg>
+                </button>
+                <button type="button" class="model-btn">
+                  <span class="agent-dot">C</span>
+                  <span class="model-name">Cursor · DeepSeek V4.1…</span>
+                  <svg class="chev" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m18 15-6-6-6 6"/></svg>
+                </button>
+                <button type="button" class="icon-btn" aria-label="按住说话">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0"/><path d="M12 17v4"/></svg>
+                </button>
+                <button type="button" class="send-btn" aria-label="发送消息">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m6 11 6-6 6 6"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="state-note">390px：权限只留盾牌、附件只留回形针并显示数量、工作流用短名、模型名省略；底行仍然不换行。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 04 交互口径 ================= -->
+  <section class="block">
+    <div class="block-head">
+      <span class="step">04</span>
+      <h2>交互口径（不改现有行为）</h2>
+      <span class="block-desc">先确认视觉，再决定是否进入开发</span>
+    </div>
+
+    <div class="rules">
+      <div class="rule"><b>工作区</b><span>草稿页可切换；会话内已锁定，点开只读查看路径与当前项。换目录仍需新建会话。</span></div>
+      <div class="rule"><b>工作流</b><span>沿用现有下拉与选项，只把位置挪到工作区右侧，改成无边框的轻量触发器。</span></div>
+      <div class="rule"><b>附件</b><span>仍走现有上传接口与数量限制；上传中 / 失败提示留在框内，不改变文件大小与格式规则。</span></div>
+      <div class="rule"><b>完全访问</b><span>只显示当前权限模式；点击仍打开现有「Agent、模型与权限」弹窗，权限规则与审批逻辑不变。</span></div>
+      <div class="rule"><b>模型</b><span>触发器只留 Agent 图标 + 模型名；思考强度 / 上下文 / Fast 仍可在现有弹窗里选。</span></div>
+      <div class="rule"><b>语音与发送</b><span>行为不变；发送永远最右、语音永远其左，窄屏也不移动、不换行。</span></div>
+      <div class="rule"><b>新会话页</b><span>与会话内共用同一套三区骨架；工作区在发出第一条消息前仍可切换，发出后锁定规则不变。</span></div>
+      <div class="rule"><b>禁用态</b><span>离线、归档、运行中排队、上传中等状态沿用现有提示；禁用只降透明度，不改变控件位置。</span></div>
+    </div>
+
+    <div class="not-do">
+      <b>本版不做：</b>不改发送 / 语音 / 附件 / 权限 / 模型的接口与数据结构；不改 Chat 模式的输入框；不新增“工作区内切换目录”的能力；不把权限弹窗和模型弹窗拆成两套新面板。
+    </div>
+  </section>
+
+  <p class="footnote">
+    本页是已确认的静态效果图（2026-12-11）。优化项已登记到《后续优化清单》，下一步按通道二走需求澄清 → 方案设计 → 切片计划；当前不直接改业务代码。
+  </p>
+</main>
+
+<script>
+  const root = document.documentElement;
+  document.querySelectorAll('[data-palette-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.paletteBtn;
+      root.dataset.palette = mode;
+      document.querySelectorAll('[data-palette-btn]').forEach((item) => {
+        const on = item === btn;
+        item.classList.toggle('on', on);
+        item.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    });
+  });
+</script>
+</body>
+</html>
