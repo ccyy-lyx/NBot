@@ -663,7 +663,8 @@ export function registerCodeRoutes(
    */
   const assertActiveInstallOwns = (workerNodeId: string, label: string): void => {
     const activeNodeId = workerHub.getActiveNodeId();
-    if (!activeNodeId || activeNodeId !== workerNodeId) {
+    // 没有 Worker 连接时允许改设置（离线仍可浏览/调整偏好）；只有“另一台安装在线”才拦截
+    if (activeNodeId && activeNodeId !== workerNodeId) {
       throw new AppError({
         statusCode: 409,
         code: ErrorCode.VALIDATION_ERROR,

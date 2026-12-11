@@ -10,7 +10,7 @@ describe('S0 前端灵偶主题与 Logo 基线验证', () => {
     const { unmount } = render(<App />);
 
     expect(screen.getByAltText('NBot Logo')).toBeInTheDocument();
-    expect(screen.getByLabelText('家庭生活助理')).toBeInTheDocument();
+    expect(screen.getByAltText('家庭生活助理')).toBeInTheDocument();
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
 
     const toggleBtn = screen.getByRole('button', { name: '切换深浅色主题' });
