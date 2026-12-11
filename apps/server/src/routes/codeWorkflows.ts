@@ -66,11 +66,15 @@ const WORKFLOW_SOURCE_KINDS: readonly WorkflowSourceKind[] = [
 ];
 const BUNDLE_STATE_COLUMNS = `source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at`;
 
-function normalizeSourceKind(value: unknown): WorkflowSourceKind {
-  return typeof value === 'string' &&
+function isWorkflowSourceKind(value: unknown): value is WorkflowSourceKind {
+  return (
+    typeof value === 'string' &&
     (WORKFLOW_SOURCE_KINDS as readonly string[]).includes(value)
-    ? (value as WorkflowSourceKind)
-    : 'builtin';
+  );
+}
+
+function normalizeSourceKind(value: unknown): WorkflowSourceKind {
+  return isWorkflowSourceKind(value) ? value : 'builtin';
 }
 
 function toIsoString(value: Date | string | null | undefined): string | null {
@@ -96,6 +100,7 @@ function parseWorkerWorkflowState(
   const state = payload?.state;
   if (
     !state ||
+    !isWorkflowSourceKind(state.sourceKind) ||
     typeof state.bundleVersion !== 'string' ||
     !state.bundleVersion.trim() ||
     typeof state.sourcePath !== 'string' ||
@@ -103,7 +108,7 @@ function parseWorkerWorkflowState(
   ) {
     return null;
   }
-  const sourceKind = normalizeSourceKind(state.sourceKind);
+  const sourceKind = state.sourceKind;
   const upstreamRef =
     typeof state.upstreamRef === 'string' && state.upstreamRef.trim()
       ? state.upstreamRef.slice(0, 128)
@@ -128,12 +133,40 @@ function parseWorkerWorkflowState(
   };
 }
 
-/** 把英文/空错误统一成家用人话，避免设置页出现堆栈 */
+/** 把英文/堆栈/文件系统错误统一成家用人话，避免设置页出现英文路径或 ENOENT */
+const WORKFLOW_ERROR_FALLBACK =
+  '从 GitHub 检查更新失败，请稍后重试，已保留当前版本';
+const WORKFLOW_ERROR_ALLOWED_PREFIXES = [
+  '网络超时',
+  'GitHub 接口限流',
+  '仓库或 main 分支不存在',
+  '无法连接 GitHub',
+  '上游',
+  '本地工作流',
+  '主力电脑',
+  '工作流',
+];
+
 function humanWorkflowError(value: unknown): string {
-  const message = value instanceof Error ? value.message : String(value ?? '');
-  return /[\u4e00-\u9fa5]/.test(message)
-    ? message.slice(0, 2000)
-    : '从 GitHub 检查更新失败，请稍后重试，已保留当前版本';
+  if (value instanceof AppError && value.userMessage.trim()) {
+    return value.userMessage.slice(0, 2000);
+  }
+  const raw = value instanceof Error ? value.message : String(value ?? '');
+  const message = raw.trim().slice(0, 500);
+  if (!message) return WORKFLOW_ERROR_FALLBACK;
+  if (/[\r\n]/.test(message)) return WORKFLOW_ERROR_FALLBACK;
+  if (/(ENOENT|EPERM|EACCES|Error:|at\s+\S+\s*\()/.test(message)) {
+    return WORKFLOW_ERROR_FALLBACK;
+  }
+  if (/[A-Za-z]:\\/.test(message)) return WORKFLOW_ERROR_FALLBACK;
+  if (
+    !WORKFLOW_ERROR_ALLOWED_PREFIXES.some((prefix) =>
+      message.includes(prefix)
+    )
+  ) {
+    return WORKFLOW_ERROR_FALLBACK;
+  }
+  return message;
 }
 
 function toBundleDto(row: BundleStateRow): WorkflowBundleDto {
@@ -153,6 +186,21 @@ function toBundleDto(row: BundleStateRow): WorkflowBundleDto {
         ? row.refreshed_at.toISOString()
         : String(row.refreshed_at),
   };
+}
+
+/** 失败只更新检查时间与原因，绝不覆盖并发成功写入的版本/来源/成功刷新时间 */
+async function updateWorkflowCheckFailure(
+  dbContext: DbContext,
+  lastCheckedAt: string,
+  lastError: string
+): Promise<void> {
+  await dbContext.query(
+    `UPDATE workflow_bundle_state
+        SET last_checked_at = $1::timestamptz,
+            last_error = $2
+      WHERE id = 1`,
+    [lastCheckedAt, lastError]
+  );
 }
 
 /** 统一 upsert 单例行；成功/失败都复用同一事务外更新，避免两套 SQL 漂移 */
@@ -227,76 +275,80 @@ export function registerCodeWorkflowRoutes(
   );
 
   // 2. 从固定 GitHub 仓库手动检查更新（Worker 直连；成功才切版本，失败保留旧版本并写原因）
+  let workflowCheckInFlight = false;
   app.post(
     '/api/v1/code/workflows/check-github',
     { preHandler: [guards.requireOwner] },
     async () => {
-      const current = await ensureWorkflowBundleRow(dbContext);
-      if (!workerHub.isOnline()) {
+      // Hub 侧单飞：两个标签页同时点也只允许一个检查进入 Worker
+      if (workflowCheckInFlight) {
         throw new AppError({
           statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Primary development worker is offline',
-          userMessage: '主力电脑离线，请先开机连接后再检查工作流更新',
-        });
-      }
-
-      let payload: WorkerWorkflowStatePayload;
-      try {
-        payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
-          'workflow.check_github',
-          {},
-          20000
-        );
-      } catch (err) {
-        const userMessage = humanWorkflowError(err);
-        // 失败只更新“上次检查/失败原因”，保留旧来源、旧版本与上次成功刷新时间
-        await upsertWorkflowState(dbContext, {
-          sourcePath: current.source_path,
-          bundleVersion: current.bundle_version,
-          skills: normalizeSkills(current.skills_json),
-          sourceKind: normalizeSourceKind(current.source_kind),
-          upstreamRef: current.upstream_ref ?? null,
-          lastCheckedAt: new Date().toISOString(),
-          lastError: userMessage,
-          refreshedAt:
-            toIsoString(current.refreshed_at) ?? new Date().toISOString(),
-        });
-        throw new AppError({
-          statusCode: 400,
           code: ErrorCode.VALIDATION_ERROR,
-          message: userMessage,
-          userMessage,
+          message: 'Workflow check already in progress',
+          userMessage: '正在检查工作流更新，请稍候',
         });
       }
+      workflowCheckInFlight = true;
+      try {
+        const current = await ensureWorkflowBundleRow(dbContext);
+        if (!workerHub.isOnline()) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Primary development worker is offline',
+            userMessage: '主力电脑离线，请先开机连接后再检查工作流更新',
+          });
+        }
 
-      const parsed = parseWorkerWorkflowState(
-        payload,
-        normalizeSkills(current.skills_json)
-      );
-      if (!parsed) {
-        const userMessage = '主力电脑返回的工作流状态不完整，已保留当前版本';
-        await upsertWorkflowState(dbContext, {
-          sourcePath: current.source_path,
-          bundleVersion: current.bundle_version,
-          skills: normalizeSkills(current.skills_json),
-          sourceKind: normalizeSourceKind(current.source_kind),
-          upstreamRef: current.upstream_ref ?? null,
-          lastCheckedAt: new Date().toISOString(),
-          lastError: userMessage,
-          refreshedAt:
-            toIsoString(current.refreshed_at) ?? new Date().toISOString(),
-        });
-        throw new AppError({
-          statusCode: 502,
-          code: ErrorCode.INTERNAL_ERROR,
-          message: userMessage,
-          userMessage,
-        });
+        let payload: WorkerWorkflowStatePayload;
+        try {
+          payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
+            'workflow.check_github',
+            {},
+            20000
+          );
+        } catch (err) {
+          const userMessage = humanWorkflowError(err);
+          // 失败只更新检查时间/原因，不碰版本、来源与上次成功刷新时间
+          await updateWorkflowCheckFailure(
+            dbContext,
+            new Date().toISOString(),
+            userMessage
+          );
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: userMessage,
+            userMessage,
+          });
+        }
+
+        const parsed = parseWorkerWorkflowState(
+          payload,
+          normalizeSkills(current.skills_json)
+        );
+        // 检查更新的成功响应必须明确是 github；缺来源或来源不明一律按失败处理
+        if (!parsed || parsed.sourceKind !== 'github') {
+          const userMessage = '主力电脑返回的工作流状态不完整，已保留当前版本';
+          await updateWorkflowCheckFailure(
+            dbContext,
+            new Date().toISOString(),
+            userMessage
+          );
+          throw new AppError({
+            statusCode: 502,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: userMessage,
+            userMessage,
+          });
+        }
+
+        const updated = await upsertWorkflowState(dbContext, parsed);
+        return createSuccess(toBundleDto(updated));
+      } finally {
+        workflowCheckInFlight = false;
       }
-
-      const updated = await upsertWorkflowState(dbContext, parsed);
-      return createSuccess(toBundleDto(updated));
     }
   );
 

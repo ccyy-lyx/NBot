@@ -14,6 +14,7 @@ import {
   type LoadedWorkflowBundle,
 } from '../workflowEngine.js';
 import { resolveNbotHome } from './attachments.js';
+import { isSafeWorkflowBundleVersion } from './workflowBundle.js';
 
 export type WorkflowSourceKind = 'github' | 'cache' | 'builtin' | 'local';
 
@@ -44,7 +45,6 @@ const WORKFLOW_SOURCE_KINDS: readonly WorkflowSourceKind[] = [
   'builtin',
   'local',
 ];
-const VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** 工作流缓存根目录：所有版本目录都必须位于此目录内 */
 export function resolveWorkflowCacheRoot(
@@ -60,9 +60,9 @@ export function resolveActiveWorkflowStatePath(
   return path.join(resolveWorkflowCacheRoot(nbotHome), 'active.json');
 }
 
-/** 版本目录名只允许字母数字开头，阻断 ..、盘符、分隔符与尾随点 */
+/** 版本目录名只允许字母数字开头，阻断 ..、盘符、分隔符、尾随点与 Windows 保留名 */
 export function isSafeWorkflowVersion(version: string): boolean {
-  return VERSION_PATTERN.test(version);
+  return isSafeWorkflowBundleVersion(version);
 }
 
 function isWorkflowSourceKind(value: unknown): value is WorkflowSourceKind {

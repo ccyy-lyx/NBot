@@ -6,8 +6,9 @@
  * - 本地源目录刷新标记为 local。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BUILTIN_WORKFLOW_SKILLS } from '@nbot/shared';
+import { BUILTIN_WORKFLOW_SKILLS, ErrorCode } from '@nbot/shared';
 import { createApp, type ServerBundle } from '../src/app.js';
+import { AppError } from '../src/lib/errors.js';
 
 const OWNER_TOKEN_HEADER = (token: string) => ({
   authorization: `Bearer ${token}`,
@@ -194,6 +195,134 @@ describe('S2/S5 工作流 GitHub 接口', () => {
       headers: OWNER_TOKEN_HEADER(familyToken),
     });
     expect(res.statusCode).toBe(403);
+  });
+
+  it('成功后再失败不会覆盖已启用的 GitHub 版本', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    const isOnline = vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    const rpc = vi
+      .spyOn(app.workerHub, 'callWorkerRpc')
+      .mockResolvedValue({
+        state: SUCCESS_STATE,
+        skills: [...BUILTIN_WORKFLOW_SKILLS],
+      });
+
+    const first = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(first.statusCode).toBe(200);
+
+    rpc.mockRejectedValue(new Error('网络超时（15 秒），已保留当前版本'));
+    isOnline.mockReturnValue(true);
+    const second = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(second.statusCode).toBe(400);
+
+    const after = await getWorkflow(app, ownerToken);
+    expect(after.sourceKind).toBe('github');
+    expect(after.bundleVersion).toBe(SUCCESS_STATE.bundleVersion);
+    expect(after.upstreamRef).toBe('main@a5dd882');
+    expect(after.lastError).toContain('网络超时');
+  });
+
+  it('Worker 返回缺失/非法 sourceKind 时按失败处理，不写假 builtin', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    vi.spyOn(app.workerHub, 'callWorkerRpc').mockResolvedValue({
+      state: { ...SUCCESS_STATE, sourceKind: undefined },
+      skills: [...BUILTIN_WORKFLOW_SKILLS],
+    });
+
+    const res = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json().error.userMessage).toContain('不完整');
+
+    const after = await getWorkflow(app, ownerToken);
+    expect(after.sourceKind).toBe('builtin');
+    expect(after.bundleVersion).not.toBe(SUCCESS_STATE.bundleVersion);
+  });
+
+  it('并发检查只放行一个，第二个返回 409', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+
+    let markStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let resolveRpc: (value: unknown) => void = () => undefined;
+    const rpcPromise = new Promise<unknown>((resolve) => {
+      resolveRpc = resolve;
+    });
+    vi.spyOn(app.workerHub, 'callWorkerRpc').mockImplementation(async () => {
+      markStarted();
+      return rpcPromise;
+    });
+
+    const first = app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    await started;
+    const second = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(second.statusCode).toBe(409);
+    expect(second.json().error.userMessage).toContain('正在检查');
+
+    resolveRpc({
+      state: SUCCESS_STATE,
+      skills: [...BUILTIN_WORKFLOW_SKILLS],
+    });
+    expect((await first).statusCode).toBe(200);
+  });
+
+  it('AppError 用人话 userMessage，英文/路径/堆栈错误回退固定提示', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    const rpc = vi.spyOn(app.workerHub, 'callWorkerRpc');
+
+    rpc.mockRejectedValue(
+      new AppError({
+        statusCode: 504,
+        code: ErrorCode.INTERNAL_ERROR,
+        message: 'Worker RPC timeout',
+        userMessage: '主力电脑响应超时，请确认开发电脑在线后重试',
+      })
+    );
+    const timeoutRes = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(timeoutRes.statusCode).toBe(400);
+    expect(timeoutRes.json().error.userMessage).toContain('主力电脑响应超时');
+
+    rpc.mockRejectedValue(
+      new Error("ENOENT: no such file or directory, open 'C:\\Users\\张三\\x'")
+    );
+    const leakyRes = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(leakyRes.statusCode).toBe(400);
+    const message = leakyRes.json().error.userMessage as string;
+    expect(message).not.toContain('ENOENT');
+    expect(message).not.toContain('C:\\Users');
+    expect(message).toContain('已保留当前版本');
   });
 
   it('本地源目录刷新成功后标记 sourceKind=local 并清空上游/错误', async () => {

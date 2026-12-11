@@ -372,6 +372,179 @@ describe('S1 GitHub 工作流拉取', () => {
     );
   });
 
+  it('Windows 非法字符与大小写重复路径被拒绝', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFixtureFiles(source);
+    const entries = treeFromFiles(files);
+
+    await expectGithubError(
+      fetchGithubWorkflowSnapshot({
+        fetchImpl: makeFetch(files, {
+          treeEntries: [
+            ...entries,
+            {
+              path: '.agents/foo:bar.md',
+              type: 'blob',
+              mode: '100644',
+              size: 10,
+            },
+          ],
+        }),
+      }),
+      'GITHUB_WORKFLOW_UNSAFE_PATH'
+    );
+
+    await expectGithubError(
+      fetchGithubWorkflowSnapshot({
+        fetchImpl: makeFetch(files, {
+          treeEntries: [
+            ...entries,
+            {
+              path: '.agents/Rules/../foo.md',
+              type: 'blob',
+              mode: '100644',
+              size: 10,
+            },
+          ],
+        }),
+      }),
+      'GITHUB_WORKFLOW_UNSAFE_PATH'
+    );
+
+    await expectGithubError(
+      fetchGithubWorkflowSnapshot({
+        fetchImpl: makeFetch(files, {
+          treeEntries: [
+            ...entries,
+            {
+              path: '.agents/SKILLS/README.md',
+              type: 'blob',
+              mode: '100644',
+              size: 10,
+            },
+            {
+              path: '.agents/skills/readme.md',
+              type: 'blob',
+              mode: '100644',
+              size: 10,
+            },
+          ],
+        }),
+      }),
+      'GITHUB_WORKFLOW_BAD_PACKAGE'
+    );
+  });
+
+  it('Content-Length 与实际流式字节都受单文件 1MB 上限约束', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFixtureFiles(source);
+    const entries = treeFromFiles(files);
+
+    // 元数据 size 很小，但实际响应体 2MB：必须在流式读取时拒绝
+    const bigContent = 'x'.repeat(2 * 1024 * 1024);
+    const bigFiles = new Map(files);
+    bigFiles.set('.agents/big.md', bigContent);
+    await expectGithubError(
+      fetchGithubWorkflowSnapshot({
+        fetchImpl: makeFetch(bigFiles, {
+          treeEntries: [
+            ...entries,
+            {
+              path: '.agents/big.md',
+              type: 'blob',
+              mode: '100644',
+              size: 10,
+            },
+          ],
+        }),
+      }),
+      'GITHUB_WORKFLOW_FILE_TOO_LARGE'
+    );
+
+    // Content-Length 直接声明超过 1MB：不读 body 就拒绝
+    const contentLengthFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/commits/main')) {
+        return new Response(
+          JSON.stringify({
+            sha: COMMIT_SHA,
+            commit: { tree: { sha: TREE_SHA } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/git/trees/')) {
+        return new Response(
+          JSON.stringify({
+            truncated: false,
+            tree: [
+              ...entries,
+              {
+                path: '.agents/declared.md',
+                type: 'blob',
+                mode: '100644',
+                size: 10,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('x', {
+        status: 200,
+        headers: { 'content-length': String(2 * 1024 * 1024) },
+      });
+    };
+    await expectGithubError(
+      fetchGithubWorkflowSnapshot({ fetchImpl: contentLengthFetch }),
+      'GITHUB_WORKFLOW_FILE_TOO_LARGE'
+    );
+  });
+
+  it('响应头到达后 body 变慢也受 15 秒总超时约束', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFixtureFiles(source);
+    const entries = treeFromFiles(files);
+
+    const slowBodyFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/commits/main')) {
+        return new Response(
+          JSON.stringify({
+            sha: COMMIT_SHA,
+            commit: { tree: { sha: TREE_SHA } },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/git/trees/')) {
+        return new Response(
+          JSON.stringify({ truncated: false, tree: entries }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener('abort', () => {
+            controller.error(new DOMException('Aborted', 'AbortError'));
+          });
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+
+    await expectGithubError(
+      fetchGithubWorkflowSnapshot({
+        fetchImpl: slowBodyFetch,
+        timeoutMs: 50,
+      }),
+      'GITHUB_WORKFLOW_TIMEOUT'
+    );
+  });
+
   it('同内容 LF / CRLF / BOM 生成同一缓存版本', async () => {
     const lfSource = makeDir('lf');
     const crlfSource = makeDir('crlf');

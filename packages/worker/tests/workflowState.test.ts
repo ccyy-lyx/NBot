@@ -81,6 +81,8 @@ describe('S1/S4 本机工作流启动状态', () => {
     expect(isSafeWorkflowVersion('cf-abc123')).toBe(true);
     expect(isSafeWorkflowVersion('../escape')).toBe(false);
     expect(isSafeWorkflowVersion('..')).toBe(false);
+    expect(isSafeWorkflowVersion('cf-abc.')).toBe(false);
+    expect(isSafeWorkflowVersion('CON')).toBe(false);
     expect(resolveCachedWorkflowDir(home, 'cf-abc123')).toContain(
       path.join('workflows', 'coding_flow', 'cf-abc123')
     );

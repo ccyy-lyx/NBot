@@ -107,6 +107,7 @@ export function NotifyChannelCard({
 
   const handleCheckGithub = async () => {
     if (workflowBusy) return;
+    const previousBundle = workflowBundle;
     setCheckingGithub(true);
     setWfNotice(null);
     setWfError(null);
@@ -114,10 +115,21 @@ export function NotifyChannelCard({
       const updated = await api.checkCodeWorkflowsGithub();
       setWorkflowBundle(updated);
       onWorkflowsChanged?.(updated);
-      const ref = updated.upstreamRef ? `（${updated.upstreamRef}）` : '';
-      setWfNotice(
-        `已从 GitHub 检查并启用${ref}，版本 ${updated.bundleVersion}，共 ${updated.skills.length} 项`
-      );
+      const unchanged =
+        previousBundle != null &&
+        previousBundle.bundleVersion === updated.bundleVersion &&
+        (previousBundle.upstreamRef ?? null) ===
+          (updated.upstreamRef ?? null);
+      if (unchanged) {
+        setWfNotice(
+          `已是最新（${updated.upstreamRef ?? updated.bundleVersion}）`
+        );
+      } else {
+        const ref = updated.upstreamRef ? `（${updated.upstreamRef}）` : '';
+        setWfNotice(
+          `已从 GitHub 检查并启用${ref}，版本 ${updated.bundleVersion}，共 ${updated.skills.length} 项`
+        );
+      }
     } catch (err) {
       setWfError(
         err instanceof ApiClientError
@@ -289,8 +301,9 @@ export function NotifyChannelCard({
           </button>
           <button
             type="button"
+            disabled={workflowBusy}
             onClick={() => setInjectOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-default"
             style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
           >
             <Eye size={12} />

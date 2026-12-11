@@ -116,6 +116,9 @@ describe('S3/S6 工作流 GitHub 设置卡片', () => {
 
     const busyButton = screen.getByRole('button', { name: /正在检查/ });
     expect(busyButton).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: /查看注入内容/ })
+    ).toBeDisabled();
     await user.click(busyButton);
     expect(mocks.checkCodeWorkflowsGithub).toHaveBeenCalledTimes(1);
 
@@ -125,6 +128,48 @@ describe('S3/S6 工作流 GitHub 设置卡片', () => {
         screen.getByRole('button', { name: /从 GitHub 检查更新/ })
       ).not.toBeDisabled()
     );
+  });
+
+  it('重复检查同一版本显示已是最新', async () => {
+    const user = userEvent.setup();
+    mocks.getCodeWorkflows.mockResolvedValue(GITHUB_BUNDLE);
+    mocks.checkCodeWorkflowsGithub.mockResolvedValue(GITHUB_BUNDLE);
+    render(<NotifyChannelCard />);
+
+    await screen.findByText('cf-9679704bc3ba');
+    await user.click(
+      screen.getByRole('button', { name: /从 GitHub 检查更新/ })
+    );
+
+    expect(
+      await screen.findByText(/已是最新（main@a5dd882）/)
+    ).toBeTruthy();
+    expect(screen.getByText('cf-9679704bc3ba')).toBeTruthy();
+  });
+
+  it('展示本机缓存来源与 SHA', async () => {
+    mocks.getCodeWorkflows.mockResolvedValue({
+      ...GITHUB_BUNDLE,
+      sourceKind: 'cache',
+    });
+    render(<NotifyChannelCard />);
+    expect(await screen.findByText('本机缓存')).toBeTruthy();
+    expect(screen.getByText('main@a5dd882')).toBeTruthy();
+  });
+
+  it('展示本地源目录来源并回填本地路径', async () => {
+    mocks.getCodeWorkflows.mockResolvedValue({
+      ...GITHUB_BUNDLE,
+      sourceKind: 'local',
+      sourcePath: '../AICodingWorkFlow/coding_flow',
+      upstreamRef: null,
+    });
+    render(<NotifyChannelCard />);
+    expect(await screen.findByText('本地源目录')).toBeTruthy();
+    expect(
+      (screen.getByLabelText('本地 coding_flow 源目录') as HTMLInputElement)
+        .value
+    ).toBe('../AICodingWorkFlow/coding_flow');
   });
 
   it('检查失败保留旧版本并显示人话原因', async () => {

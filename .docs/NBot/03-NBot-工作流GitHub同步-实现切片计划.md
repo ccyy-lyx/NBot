@@ -48,7 +48,7 @@
 | S1 | M1 检查更新闭环 | GitHub 拉取 + 本机缓存 + 状态文件 | Worker | — | 用假 GitHub 返回能生成 `cf-...` 缓存；403/404/超时/缺文件/符号链接/超大包都被拒绝并给人话原因；单元测试全绿 | 自测通过 | 2026-12-11：`npx vitest run packages/worker/tests/githubWorkflowSource.test.ts packages/worker/tests/workflowState.test.ts` → 2 文件 / 14 用例通过；worker typecheck 与全仓 lint 通过 |
 | S2 | M1 检查更新闭环 | 共享契约 + 迁移 + 检查更新接口 | shared + Hub | S1 | `GET /code/workflows` 返回来源/版本/SHA/时间/错误；`POST /check-github` 成功落库、失败保留旧版本并写 `last_error`；API 测试全绿 | 自测通过 | 2026-12-11：`npx vitest run apps/server/tests/codeWorkflowsGithub.test.ts` → 6 用例通过；`codeCore` / `codeWorkflowPreview` 回归通过；server typecheck 与全仓 lint 通过 |
 | S3 | M1 检查更新闭环 | 设置页检查更新卡片 | Web | S2 | 设置页看到来源/版本/SHA/上次检查；点按钮成功显示新版本，失败显示原因且旧版本不变；390px 不溢出（黄金样例 19、21） | 自测通过 | 2026-12-11：`npx vitest run apps/web/tests/codeWorkflowGithub.test.tsx` → 6 用例通过；`settingsNav` / `codeInjectionPreview` 回归通过；web typecheck 与全仓 lint 通过 |
-| S4 | M2 回滚与重启 | Worker 回滚 + 启动加载 | Worker | S1 | 点回滚后用内置；重启后仍内置；再次检查成功可切回 GitHub；缓存保留；单元测试全绿（黄金样例 20） | 待开工 | — |
+| S4 | M2 回滚与重启 | Worker 检查/回滚 + 启动加载 | Worker | S1 | 检查更新 RPC 能拉取并切换 GitHub 版本；点回滚后用内置；重启后仍内置；再次检查成功可切回 GitHub；缓存保留；单元测试全绿（黄金样例 20） | 自测通过 | 2026-12-11：`npx vitest run packages/worker/tests/clientWorkflowState.test.ts` → 5 用例通过；`workerCore` / `clientReconnect` / `workflowBundleMount` / `workflowState` 回归通过；worker typecheck 与全仓 lint 通过 |
 | S5 | M2 回滚与重启 | 回滚接口 + GET 同步 + 错误落库 | Hub | S2、S4 | `POST /use-builtin` 可用；Worker 重启后 GET 能同步真实来源；失败检查写入 `last_error`/检查时间；API 测试全绿 | 待开工 | — |
 | S6 | M2 回滚与重启 | 回滚按钮 + 四态展示 + 无权 | Web | S3、S5 | 可回滚；GitHub/缓存/内置/本地四种来源显示正确；空态/报错/家人 403 符合原型；390px 不溢出（黄金样例 20、22） | 待开工 | — |
 | S7 | M3 收口 | 全量回归 + 真机验收 + 文档回写 | 全仓/文档 | S1–S6 | 全量测试通过；真实 GitHub `main` 拉取、断网/404、重启 Worker、回滚重启各跑一遍；清单与交付文档回写 | 待开工 | — |
@@ -57,12 +57,12 @@
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | `M1 / S3`（M1 三片自测通过，准备 M2/S4） |
+| 最近停机模块与切片 | `M2 / S4`（S4 自测通过，准备 S5） |
 | 当前验收状态 | `自测通过` |
 | 当前关联审查报告状态 | `未触发`（触发 `wf-review` 后记 `通过 / 不通过 + 日期`） |
-| 本轮改动摘要与人工前置项 | S1–S3：GitHub 拉取/状态 + 共享契约/迁移/检查接口 + 设置页卡片；新增 26 条测试；无人工前置项 |
+| 本轮改动摘要与人工前置项 | S1–S4：GitHub 拉取/状态 + 契约/迁移/检查接口 + 设置页卡片 + Worker 检查/回滚/启动；含 M1 审查回修（超时/大小、sourceKind、并发、脱敏）；无人工前置项 |
 | 已启用外部降级占位 / 遗留说明 | — |
-| 下一轮续跑入口 | `S4` |
+| 下一轮续跑入口 | `S5` |
 | 更新日期 | 2026-12-11 |
 
 ---
@@ -233,26 +233,28 @@
    - `[自动]` `[已核实]` `npm run typecheck --workspace @nbot/web && npm run lint` → 退出码 0。
    - 收尾：贴新鲜输出、补中文注释、即时回写 2.1 账本。
 
-### S4 M2：Worker 回滚 + 启动加载（Worker）
+### S4 M2：Worker 检查/回滚 + 启动加载（Worker）
 
-1. **交付结果（人话）**：Worker 启动时能按 `active.json` 加载上次 GitHub 缓存或本地源目录；回滚到内置后重启仍用内置；再次检查成功可切回 GitHub；缓存保留。
+1. **交付结果（人话）**：Worker 的 `workflow.check_github` 能把 GitHub 受管文件拉取、校验并切到本机缓存；启动时能按 `active.json` 加载上次 GitHub 缓存或本地源目录；回滚到内置后重启仍用内置；再次检查成功可切回 GitHub；缓存保留。
 2. **范围与依赖**：`packages/worker`｜新建数据结构：无（复用 S1 的 `active.json`）｜前置依赖：S1。
 3. **必读上下文清单**：
    - 需求说明：`.docs/NBot/01-NBot-需求说明.md` → §3.15-5～§3.15-7、D-59、Q-14、黄金样例 20
    - 方案设计：`.docs/NBot/02-NBot-工作流GitHub同步-方案设计.md` → 6.1-A、6.2 Worker RPC、6.3、第 7 章
-   - 代码参考：`packages/worker/src/client.ts`、`packages/worker/src/runtime/workflowState.ts`、`packages/worker/src/runtime/workflowBundle.ts`
+   - 代码参考：`packages/worker/src/client.ts`、`packages/worker/src/runtime/workflowState.ts`、`packages/worker/src/runtime/workflowBundle.ts`、`packages/worker/src/runtime/githubWorkflowSource.ts`
 4. **关键模块与输入输出契约**：
 
    | 角色 | 相对路径与模块/类/组件名 | 核心职责与协作对象 |
    | --- | --- | --- |
    | 启动加载 | `packages/worker/src/client.ts` 构造函数 | 读 `active.json`；加载 github/cache/local/builtin；失败回退内置 |
+   | 检查 RPC | `client.ts` → `workflow.check_github` | 单飞拉取、临时目录、prepare 缓存、二次校验、切换、写 `active.json`；失败只写 lastError |
    | 状态 RPC | `client.ts` → `workflow.state` | 返回当前 state + skills；不联网 |
    | 回滚 RPC | `client.ts` → `workflow.use_builtin` | 加载内置、切换、写 `active.json`；缓存保留 |
    | 本地刷新扩展 | `client.ts` → `workflow.refresh` | 成功后写 `sourceKind=local` |
-   | 测试 | `packages/worker/tests/clientWorkflowState.test.ts` | 启动/回滚/重启/缓存损坏/本地加载 |
+   | 测试 | `packages/worker/tests/clientWorkflowState.test.ts` | 检查/启动/回滚/重启/缓存损坏/单飞 |
 
    | 对象/契约名 | 字段或状态名 | 类型 | 校验 / 约束 / 边界说明 | 对应 `02` 节号 |
    | --- | --- | --- | --- | --- |
+   | RPC `workflow.check_github` | `state` / `skills` | `WorkflowActiveState` + 10 项技能 | 成功 `sourceKind=github`；失败保留旧 bundle 并抛人话错误 | 6.2 |
    | RPC `workflow.state` | `state` | `WorkflowActiveState` | 当前内存状态 | 6.2 |
    | RPC `workflow.use_builtin` | `state` | `WorkflowActiveState` | `sourceKind=builtin`；写盘 | 6.2 |
    | RPC `workflow.refresh` | `state` | `WorkflowActiveState` | `sourceKind=local`；保留旧字段 | 6.2 |
@@ -379,4 +381,4 @@
 
 | 日期 | 受影响切片 | 变更或受阻描述 | 覆盖条款与是否需回写 `01`/`02` | 处理状态（4 态选一） |
 | --- | --- | --- | --- | --- |
-| — | — | — | — | — |
+| 2026-12-11 | S1–S4 | M1 独立审查发现 Worker 未实现 `workflow.check_github`；已在 S4 按 02 6.2 补齐并接入启动/回滚，M1 端到端链路接通；同时修复超时/大小、`sourceKind`、并发覆盖与错误脱敏问题 | 与 02 6.2 一致，不需回写 01/02 | 仅记录(不改契约) |

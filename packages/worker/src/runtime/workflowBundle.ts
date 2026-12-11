@@ -120,8 +120,7 @@ function isInsideRoot(root: string, candidate: string): boolean {
 }
 
 /** 校验工作流版本目录名；拒绝 ..、绝对路径、盘符与 Windows 尾随点 */
-function assertSafeBundleVersion(rawVersion: string): string {
-  if (typeof rawVersion !== 'string') {
+function assertSafeBundleVersion(rawVersion: string): string {  if (typeof rawVersion !== 'string') {
     throw new WorkflowBundleError(
       'WORKFLOW_BUNDLE_INVALID_VERSION',
       '工作流版本号不合法：必须为字符串'
@@ -141,6 +140,16 @@ function assertSafeBundleVersion(rawVersion: string): string {
     );
   }
   return version;
+}
+
+/** 供状态文件等其他模块复用的版本目录名校验（不抛异常） */
+export function isSafeWorkflowBundleVersion(rawVersion: string): boolean {
+  try {
+    assertSafeBundleVersion(rawVersion);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 校验单个相对路径片段，彻底阻断 ../、绝对路径、盘符与分隔符注入 */

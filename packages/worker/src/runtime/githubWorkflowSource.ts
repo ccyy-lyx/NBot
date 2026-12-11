@@ -29,11 +29,7 @@ export interface GithubWorkflowSnapshot {
 }
 
 export interface GithubWorkflowFetchOptions {
-  /** 固定仓库，默认 ccyy-lyx/coding_flow；测试可注入 */
-  repo?: string;
-  /** 固定分支，默认 main */
-  branch?: string;
-  /** 测试注入；默认使用 Node 全局 fetch */
+  /** 测试注入；默认使用 Node 全局 fetch。生产入口固定仓库与 main，不开放覆盖 */
   fetchImpl?: FetchLike;
   /** 整次检查总超时，默认 15 秒（含元数据与全部文件） */
   timeoutMs?: number;
@@ -67,30 +63,10 @@ export const GITHUB_WORKFLOW_DEFAULT_MAX_FILE_BYTES = 1024 * 1024;
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com';
 const DEFAULT_CONCURRENCY = 4;
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/i;
-const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const BRANCH_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const WINDOWS_RESERVED_NAME_PATTERN =
   /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-
-/** 只允许固定仓库与 main，拒绝协议、空格、额外斜杠等注入 */
-function assertSafeRepo(repo: string): void {
-  if (!REPO_PATTERN.test(repo)) {
-    throw new GithubWorkflowError(
-      'GITHUB_WORKFLOW_BAD_SOURCE',
-      'GitHub 仓库地址不合法：只允许 owner/repo 形式'
-    );
-  }
-}
-
-function assertSafeBranch(branch: string): void {
-  if (!BRANCH_PATTERN.test(branch)) {
-    throw new GithubWorkflowError(
-      'GITHUB_WORKFLOW_BAD_SOURCE',
-      'GitHub 分支名不合法：本版只允许 main 这类简单分支名'
-    );
-  }
-}
 
 /** 检测控制字符，避免 no-control-regex 规则并阻断路径注入 */
 function hasControlCharacters(value: string): boolean {
@@ -121,6 +97,7 @@ function assertSafeWorkflowPath(relativePath: string): void {
       segment === '.' ||
       segment === '..' ||
       hasControlCharacters(segment) ||
+      /[<>:"|?*]/.test(segment) ||
       WINDOWS_RESERVED_NAME_PATTERN.test(segment) ||
       /[. ]$/.test(segment)
     ) {
@@ -187,35 +164,102 @@ function remainingMs(deadline: number, now: () => number): number {
   return deadline - now();
 }
 
-/** 单次请求带剩余总超时；任何中断都归为“网络超时”而不是泄露底层异常 */
+/** 浏览器/Node 的 AbortError、DOMException 与自定义超时都归为超时 */
+function isAbortError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const name = (error as { name?: unknown }).name;
+  return name === 'AbortError' || name === 'TimeoutError';
+}
+
+interface TimedResponse {
+  response: Response;
+  /** 清掉总超时计时器；必须在 body 读取完成后调用 */
+  dispose: () => void;
+}
+
+/**
+ * 单次请求带剩余总超时。
+ * 关键：计时器保持到调用方读完 body 才释放，避免“响应头到了但 body 慢”绕过 15 秒限制。
+ */
 async function fetchWithTimeout(
   fetchImpl: FetchLike,
   url: string,
   init: RequestInit,
   deadline: number,
   now: () => number
-): Promise<Response> {
+): Promise<TimedResponse> {
   const remaining = remainingMs(deadline, now);
   if (remaining <= 0) throw timeoutError();
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), remaining);
-  try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
-  } catch (err) {
-    if (
-      controller.signal.aborted ||
-      (err instanceof Error && err.name === 'AbortError')
-    ) {
-      throw timeoutError();
-    }
-    throw networkError();
-  } finally {
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
     clearTimeout(timer);
+  };
+
+  try {
+    const response = await fetchImpl(url, { ...init, signal: controller.signal });
+    return { response, dispose };
+  } catch (err) {
+    dispose();
+    if (controller.signal.aborted || isAbortError(err)) throw timeoutError();
+    throw networkError();
   }
 }
 
-/** 拉取并解析 JSON 元数据；坏包与 HTTP 错误都给出稳定错误码 */
+/** 流式读取响应体并限制大小；Content-Length 与累计字节双重兜底 */
+async function readResponseBuffer(
+  response: Response,
+  maxBytes: number,
+  onTooLarge: () => GithubWorkflowError
+): Promise<Buffer> {
+  const contentLengthRaw = response.headers.get('content-length');
+  if (contentLengthRaw) {
+    const contentLength = Number(contentLengthRaw);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      throw onTooLarge();
+    }
+  }
+
+  const body = response.body;
+  if (!body) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > maxBytes) throw onTooLarge();
+    return buffer;
+  }
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw onTooLarge();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // 读取失败时锁可能已释放
+    }
+  }
+  return Buffer.concat(
+    chunks.map((chunk) => Buffer.from(chunk)),
+    total
+  );
+}
+
+/** 拉取并解析 JSON 元数据；坏包、超限与 HTTP 错误都给出稳定错误码 */
 async function fetchJson(
   fetchImpl: FetchLike,
   url: string,
@@ -223,7 +267,7 @@ async function fetchJson(
   now: () => number,
   context: string
 ): Promise<unknown> {
-  const response = await fetchWithTimeout(
+  const timed = await fetchWithTimeout(
     fetchImpl,
     url,
     {
@@ -236,14 +280,33 @@ async function fetchJson(
     deadline,
     now
   );
-  if (!response.ok) throw httpError(response.status, context);
   try {
-    return await response.json();
-  } catch {
-    throw new GithubWorkflowError(
-      'GITHUB_WORKFLOW_BAD_PACKAGE',
-      '上游返回的数据格式不正确'
+    if (!timed.response.ok) {
+      throw httpError(timed.response.status, context);
+    }
+    const buffer = await readResponseBuffer(
+      timed.response,
+      MAX_JSON_BYTES,
+      () =>
+        new GithubWorkflowError(
+          'GITHUB_WORKFLOW_BAD_PACKAGE',
+          '上游元数据超过 2MB 上限'
+        )
     );
+    try {
+      return JSON.parse(buffer.toString('utf8')) as unknown;
+    } catch {
+      throw new GithubWorkflowError(
+        'GITHUB_WORKFLOW_BAD_PACKAGE',
+        '上游返回的数据格式不正确'
+      );
+    }
+  } catch (err) {
+    if (err instanceof GithubWorkflowError) throw err;
+    if (isAbortError(err)) throw timeoutError();
+    throw networkError();
+  } finally {
+    timed.dispose();
   }
 }
 
@@ -253,6 +316,7 @@ async function fetchRawFile(
   repo: string,
   commitSha: string,
   relativePath: string,
+  maxFileBytes: number,
   deadline: number,
   now: () => number
 ): Promise<Buffer> {
@@ -261,15 +325,28 @@ async function fetchRawFile(
     .map((segment) => encodeURIComponent(segment))
     .join('/');
   const url = `${GITHUB_RAW_BASE}/${repo}/${commitSha}/${encodedPath}`;
-  const response = await fetchWithTimeout(
+  const timed = await fetchWithTimeout(
     fetchImpl,
     url,
     { headers: { 'User-Agent': 'NBot-Worker' } },
     deadline,
     now
   );
-  if (!response.ok) throw httpError(response.status, relativePath);
-  return Buffer.from(await response.arrayBuffer());
+  try {
+    if (!timed.response.ok) throw httpError(timed.response.status, relativePath);
+    return await readResponseBuffer(timed.response, maxFileBytes, () =>
+      new GithubWorkflowError(
+        'GITHUB_WORKFLOW_FILE_TOO_LARGE',
+        `上游单文件超过 1MB 上限：${relativePath}`
+      )
+    );
+  } catch (err) {
+    if (err instanceof GithubWorkflowError) throw err;
+    if (isAbortError(err)) throw timeoutError();
+    throw networkError();
+  } finally {
+    timed.dispose();
+  }
 }
 
 /** 小并发池：避免 27 个文件串行拖过 15 秒，也避免瞬时打爆网络 */
@@ -304,6 +381,7 @@ interface GithubTreeEntry {
 /** 从 GitHub tree 响应中筛出受管文件，并在下载前完成路径与类型安全检查 */
 function parseManagedTreeEntries(rawTree: unknown[]): GithubTreeEntry[] {
   const byPath = new Map<string, GithubTreeEntry>();
+  const foldedPaths = new Set<string>();
 
   for (const rawEntry of rawTree) {
     const entry = asRecord(rawEntry);
@@ -337,14 +415,15 @@ function parseManagedTreeEntries(rawTree: unknown[]): GithubTreeEntry[] {
       );
     }
 
-    if (byPath.has(relativePath)) {
+    const size = typeof entry.size === 'number' && entry.size >= 0 ? entry.size : null;
+    const folded = relativePath.toLowerCase();
+    if (byPath.has(relativePath) || foldedPaths.has(folded)) {
       throw new GithubWorkflowError(
         'GITHUB_WORKFLOW_BAD_PACKAGE',
         `上游文件清单包含重复路径：${relativePath}`
       );
     }
-
-    const size = typeof entry.size === 'number' && entry.size >= 0 ? entry.size : null;
+    foldedPaths.add(folded);
     byPath.set(relativePath, { path: relativePath, type, mode, size });
   }
 
@@ -374,10 +453,9 @@ function parseManagedTreeEntries(rawTree: unknown[]): GithubTreeEntry[] {
 export async function fetchGithubWorkflowSnapshot(
   options: GithubWorkflowFetchOptions = {}
 ): Promise<GithubWorkflowSnapshot> {
-  const repo = options.repo ?? GITHUB_WORKFLOW_DEFAULT_REPO;
-  const branch = options.branch ?? GITHUB_WORKFLOW_DEFAULT_BRANCH;
-  assertSafeRepo(repo);
-  assertSafeBranch(branch);
+  // 生产入口固定仓库与 main；不读取外部配置，避免被误传成任意 URL
+  const repo = GITHUB_WORKFLOW_DEFAULT_REPO;
+  const branch = GITHUB_WORKFLOW_DEFAULT_BRANCH;
 
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? GITHUB_WORKFLOW_DEFAULT_TIMEOUT_MS;
@@ -456,6 +534,7 @@ export async function fetchGithubWorkflowSnapshot(
       repo,
       commitSha,
       entry.path,
+      maxFileBytes,
       deadline,
       now
     );

@@ -4,7 +4,9 @@
  * 守住目录白名单（PathGuard）、并发运行同目录多会话、内存中零污染包装 coding_flow 指令、
  * 处理工作流校验刷新与安全接入，并在断线或停机时秒级中止全部在途任务与挂起审批。
  */
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import WebSocket from 'ws';
 import type {
   ApprovalDecision,
@@ -28,6 +30,20 @@ import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js'
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { AttachmentStore } from './runtime/attachments.js';
+import {
+  fetchGithubWorkflowSnapshot,
+  GithubWorkflowError,
+} from './runtime/githubWorkflowSource.js';
+import { WorkflowBundleMount } from './runtime/workflowBundle.js';
+import {
+  loadStartupWorkflow,
+  makeBuiltinWorkflowState,
+  makeGithubWorkflowState,
+  makeLocalWorkflowState,
+  resolveWorkflowCacheRoot,
+  writeActiveWorkflowState,
+  type ActiveWorkflowState,
+} from './runtime/workflowState.js';
 import type {
   AgentEvent,
   AgentRuntime,
@@ -124,6 +140,9 @@ export class WorkerClient {
   private readonly options: WorkerClientOptions;
   private readonly adapters: Record<CodeAgentId, CodingAgentAdapter>;
   private bundle: LoadedWorkflowBundle;
+  private workflowState: ActiveWorkflowState;
+  private readonly workflowMount: WorkflowBundleMount;
+  private workflowCheckInFlight = false;
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -181,13 +200,12 @@ export class WorkerClient {
       },
     });
     this.attachmentStore = new AttachmentStore();
+    this.workflowMount = new WorkflowBundleMount();
 
-    const builtinDir = resolveBuiltinCodingFlowDir();
-    const initialLoad = validateAndLoadWorkflowBundle(builtinDir);
-    if (!initialLoad.ok) {
-      throw new Error(`内置 coding_flow 副本加载失败：${initialLoad.reason}`);
-    }
-    this.bundle = initialLoad.bundle;
+    // 启动优先上次成功缓存/本地源目录，失败回退随仓内置；启动过程不联网
+    const startup = loadStartupWorkflow();
+    this.bundle = startup.bundle;
+    this.workflowState = startup.state;
   }
 
   public isConnected(): boolean {
@@ -210,6 +228,115 @@ export class WorkerClient {
 
   public getBundle(): LoadedWorkflowBundle {
     return this.bundle;
+  }
+
+  /** 当前工作流来源/版本/SHA/检查状态；供 Hub 同步与设置页展示 */
+  public getWorkflowState(): ActiveWorkflowState {
+    return this.workflowState;
+  }
+
+  /** 状态落盘失败不阻塞主流程；下次启动会按旧状态回退内置 */
+  private persistWorkflowState(state: ActiveWorkflowState): void {
+    this.workflowState = state;
+    try {
+      writeActiveWorkflowState(state);
+    } catch {
+      // 启动/检查不因状态文件写入失败而中断
+    }
+  }
+
+  /**
+   * 从固定 GitHub 仓库手动检查更新：
+   * 拉取 → 临时目录 → prepare 写 cf-<hash> 缓存 → 二次校验 → 原子切换内存 → 写 active.json。
+   * 失败只更新 lastError/checkedAt，bundle 与版本保持不变。
+   */
+  public async checkGithubWorkflow(): Promise<{
+    state: ActiveWorkflowState;
+    skills: LoadedWorkflowBundle['skills'];
+  }> {
+    if (this.workflowCheckInFlight) {
+      throw new GithubWorkflowError(
+        'GITHUB_WORKFLOW_CHECK_IN_PROGRESS',
+        '正在检查工作流更新，请稍候'
+      );
+    }
+    this.workflowCheckInFlight = true;
+    const checkedAt = new Date().toISOString();
+
+    try {
+      const snapshot = await fetchGithubWorkflowSnapshot();
+      const root = resolveWorkflowCacheRoot();
+      fs.mkdirSync(root, { recursive: true });
+      const tempDir = fs.mkdtempSync(path.join(root, '.github-'));
+      try {
+        for (const file of snapshot.files) {
+          const full = path.join(tempDir, ...file.path.split('/'));
+          fs.mkdirSync(path.dirname(full), { recursive: true });
+          fs.writeFileSync(full, file.content);
+        }
+        const prepared = this.workflowMount.prepare(tempDir);
+        const loaded = validateAndLoadWorkflowBundle(prepared.dir);
+        if (!loaded.ok) {
+          throw new GithubWorkflowError(
+            'GITHUB_WORKFLOW_BAD_PACKAGE',
+            `缓存校验失败：${loaded.reason}`
+          );
+        }
+        this.bundle = loaded.bundle;
+        const state = makeGithubWorkflowState(
+          loaded.bundle,
+          checkedAt,
+          `main@${snapshot.commitSha.slice(0, 7)}`
+        );
+        this.persistWorkflowState(state);
+        return { state, skills: this.bundle.skills };
+      } finally {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // 临时目录清理失败不影响已完成的缓存切换
+        }
+      }
+    } catch (err) {
+      const message =
+        err instanceof GithubWorkflowError
+          ? err.message
+          : err instanceof Error && /[\u4e00-\u9fa5]/.test(err.message)
+            ? err.message
+            : '从 GitHub 检查更新失败，请稍后重试，已保留当前版本';
+      // 失败只更新检查时间与原因，保留当前来源/版本
+      this.persistWorkflowState({
+        ...this.workflowState,
+        checkedAt,
+        lastError: message,
+      });
+      throw new GithubWorkflowError(
+        err instanceof GithubWorkflowError
+          ? err.code
+          : 'GITHUB_WORKFLOW_CHECK_FAILED',
+        message
+      );
+    } finally {
+      this.workflowCheckInFlight = false;
+    }
+  }
+
+  /** 回滚到随仓内置并持久化；缓存保留，重启后仍用内置 */
+  public useBuiltinWorkflow(): {
+    state: ActiveWorkflowState;
+    skills: LoadedWorkflowBundle['skills'];
+  } {
+    const result = validateAndLoadWorkflowBundle(resolveBuiltinCodingFlowDir());
+    if (!result.ok) {
+      throw new Error(`随仓内置工作流不可用：${result.reason}`);
+    }
+    this.bundle = result.bundle;
+    const state = makeBuiltinWorkflowState(
+      result.bundle,
+      new Date().toISOString()
+    );
+    this.persistWorkflowState(state);
+    return { state, skills: this.bundle.skills };
   }
 
   public updateAuthorizedDirs(dirs: string[]): void {
@@ -967,6 +1094,18 @@ export class WorkerClient {
         });
         return;
       }
+      if (method === 'workflow.state') {
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: {
+            state: this.workflowState,
+            skills: this.bundle.skills,
+          },
+        });
+        return;
+      }
       if (method === 'workflow.refresh') {
         const sourcePath =
           typeof params.sourcePath === 'string' && params.sourcePath.trim()
@@ -983,8 +1122,13 @@ export class WorkerClient {
           });
           return;
         }
-        // 全量必备文件核验通过后才原子切换内存副本
+        // 全量必备文件核验通过后才原子切换内存副本，并记录本地来源
         this.bundle = result.bundle;
+        const state = makeLocalWorkflowState(
+          result.bundle,
+          new Date().toISOString()
+        );
+        this.persistWorkflowState(state);
         this.sendRaw({
           type: 'rpc.response',
           reqId,
@@ -993,8 +1137,53 @@ export class WorkerClient {
             sourcePath: result.bundle.sourcePath,
             bundleVersion: result.bundle.bundleVersion,
             skills: result.bundle.skills,
+            state,
           },
         });
+        return;
+      }
+
+      if (method === 'workflow.check_github') {
+        try {
+          const data = await this.checkGithubWorkflow();
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data,
+          });
+        } catch (err) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : '从 GitHub 检查更新失败，已保留当前版本',
+          });
+        }
+        return;
+      }
+
+      if (method === 'workflow.use_builtin') {
+        try {
+          const data = this.useBuiltinWorkflow();
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data,
+          });
+        } catch (err) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error:
+              err instanceof Error ? err.message : '回滚随仓内置工作流失败',
+          });
+        }
         return;
       }
 
