@@ -530,6 +530,11 @@ export class WorkerHub {
           return;
         }
 
+        if (msg.type === 'code.queue_ack' && msg.payload) {
+          void this.handleQueueAck(msg.payload);
+          return;
+        }
+
         if (msg.type === 'code.question.requested' && msg.payload) {
           void this.handleQuestionRequested(msg.payload);
           return;
@@ -1574,6 +1579,37 @@ export class WorkerHub {
       return;
     }
     await this.hooks.onApprovalRequested?.(req);
+  }
+
+  /** M1 S14：Worker 确认收到派活，队列项 sending → sent */
+  private async handleQueueAck(
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    const sessionId = String(payload.sessionId ?? '');
+    const clientMsgId = String(payload.clientMsgId ?? '');
+    const runId =
+      typeof payload.runId === 'string' ? payload.runId.slice(0, 128) : null;
+    if (!sessionId || !clientMsgId) return;
+    const rows = await this.dbContext.query<{
+      id: string;
+      code_session_id: string;
+    }>(
+      `UPDATE code_send_queue
+          SET status = 'sent', worker_ack_at = NOW(), run_id = $3, updated_at = NOW()
+        WHERE code_session_id = $1 AND client_msg_id = $2
+          AND status IN ('queued', 'sending')
+        RETURNING id, code_session_id`,
+      [sessionId, clientMsgId, runId]
+    );
+    const row = rows[0];
+    if (!row) return;
+    this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
+      sessionId: row.code_session_id,
+      itemId: row.id,
+      clientMsgId,
+      status: 'sent',
+      runId,
+    });
   }
 
   /** M1 S7：Worker 确认收到审批决议，更新下发回执并广播 */

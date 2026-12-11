@@ -867,6 +867,10 @@ export class WorkerClient {
           mcpPolicy,
           permissionMode:
             this.sessionPermissionModes.get(sessionId) ?? 'approval',
+          clientMsgId:
+            typeof payload.clientMsgId === 'string'
+              ? payload.clientMsgId
+              : undefined,
           model:
             typeof payload.model === 'string' ? payload.model : undefined,
           reasoningEffort:
@@ -983,6 +987,8 @@ export class WorkerClient {
       webSearchMode: CodeWebSearchMode;
       mcpPolicy: CodeMcpPolicyDto;
       permissionMode: CodePermissionMode;
+      /** M1 S14：排队消息幂等键，用于 Worker 回执 */
+      clientMsgId?: string;
       model?: string;
       reasoningEffort?: string;
       modelOptions?: CodeModelOptionSelection[];
@@ -1032,6 +1038,17 @@ export class WorkerClient {
     const runId = `run-${Date.now().toString(36)}-${Math.random()
       .toString(36)
       .slice(2, 8)}`;
+    // M1 S14：收到派活后立即回执队列项，Hub 据此把 sending 置为 sent。
+    if (params.clientMsgId) {
+      this.sendRaw({
+        type: 'code.queue_ack',
+        payload: {
+          sessionId: params.sessionId,
+          clientMsgId: params.clientMsgId,
+          runId,
+        },
+      });
+    }
     let accumulated = '';
     let doneEmitted = false;
 

@@ -261,6 +261,12 @@ export const codeSendQueue = pgTable('code_send_queue', {
   status: varchar('status', { length: 16 }).notNull().default('queued'),
   position: integer('position').notNull().default(1),
   error: text('error'),
+  /** M1 S14：Worker 接收回执、运行轮次归属与重启对账 */
+  workerAckAt: timestamp('worker_ack_at', { withTimezone: true }),
+  runId: varchar('run_id', { length: 128 }),
+  attempts: integer('attempts').notNull().default(0),
+  lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
+  lastError: text('last_error'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });

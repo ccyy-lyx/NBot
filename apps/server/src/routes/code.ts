@@ -128,6 +128,11 @@ interface QueuedSendRow {
   status: CodeQueuedSendDto['status'];
   position: number | string;
   error: string | null;
+  worker_ack_at?: Date | string | null;
+  run_id?: string | null;
+  attempts?: number | string | null;
+  last_attempt_at?: Date | string | null;
+  last_error?: string | null;
   created_at: Date | string;
 }
 
@@ -439,6 +444,11 @@ function toQueuedSendDto(row: QueuedSendRow): CodeQueuedSendDto {
     status: row.status,
     position: Number(row.position) || 1,
     error: row.error,
+    workerAckAt: row.worker_ack_at ? toIso(row.worker_ack_at) : null,
+    runId: row.run_id ?? null,
+    attempts: Number(row.attempts ?? 0),
+    lastAttemptAt: row.last_attempt_at ? toIso(row.last_attempt_at) : null,
+    lastError: row.last_error ?? null,
     createdAt: toIso(row.created_at),
   };
 }
@@ -2281,7 +2291,7 @@ export function registerCodeRoutes(
       UuidSchema.parse(id);
       const rows = await dbContext.query<QueuedSendRow>(
         `SELECT id, code_session_id, client_msg_id, content, workflow_skill, attachments,
-                status, position, error, created_at
+                status, position, error, worker_ack_at, run_id, attempts, last_attempt_at, last_error, created_at
          FROM code_send_queue
          WHERE code_session_id = $1 AND status IN ('queued', 'sending')
          ORDER BY position ASC, created_at ASC`,
@@ -2526,6 +2536,87 @@ export function registerCodeRoutes(
       const concurrentWarningCount = Number(activeCountRows[0]?.cnt ?? 1);
 
       if (txResult.deduplicated) {
+        // M1 S14：消息已入库但队列项仍是 sending 时，先查运行轮次；
+        // 有 run 说明 Worker 已收到（仅 ack 丢失），直接判 sent；没有才按原 ID 重派。
+        const queueRows = await dbContext.query<{
+          content: string;
+          workflow_skill: WorkflowSkillId;
+          attachments: CodeAttachmentMetaDto[];
+          last_attempt_at: Date | string | null;
+        }>(
+          `SELECT content, workflow_skill, attachments, last_attempt_at
+             FROM code_send_queue
+            WHERE code_session_id = $1 AND client_msg_id = $2
+              AND status = 'sending' AND run_id IS NULL
+            LIMIT 1`,
+          [id, body.clientMsgId]
+        );
+        const queued = queueRows[0];
+        if (queued) {
+          const runRows = queued.last_attempt_at
+            ? await dbContext.query<{ run_id: string }>(
+                `SELECT run_id FROM code_turn_runs
+                  WHERE code_session_id = $1 AND started_at >= $2
+                  ORDER BY started_at DESC LIMIT 1`,
+                [id, queued.last_attempt_at]
+              )
+            : [];
+          if (runRows[0]) {
+            await dbContext
+              .query(
+                `UPDATE code_send_queue
+                    SET status = 'sent', run_id = $3, worker_ack_at = NOW(), updated_at = NOW()
+                  WHERE code_session_id = $1 AND client_msg_id = $2`,
+                [id, body.clientMsgId, runRows[0].run_id]
+              )
+              .catch(() => undefined);
+          } else if (workerHub.isOnline()) {
+            try {
+              workerHub.sendToWorker('code.run_turn', {
+                sessionId: id,
+                projectId: session.project_id,
+                agentId: session.agent_id,
+                cwd: session.project_abs_path,
+                prompt: queued.content,
+                workflowSkill: queued.workflow_skill,
+                permissionMode: session.permission_mode,
+                runtimeKind: session.runtime_kind,
+                sessionRef: session.external_session_ref,
+                model: session.model_id,
+                reasoningEffort: session.reasoning_effort,
+                modelOptions: recordToModelOptions(session.model_options),
+                workflowMode: session.workflow_mode ?? 'nbot',
+                webSearchMode: session.web_search_mode ?? 'inherit',
+                mcpPolicy: await getMcpPolicy(dbContext, session.project_id),
+                attachments: queued.attachments,
+                handoffSummary,
+                clientMsgId: body.clientMsgId,
+              });
+              await dbContext
+                .query(
+                  `UPDATE code_send_queue
+                      SET attempts = attempts + 1, last_attempt_at = NOW(),
+                          last_error = NULL, updated_at = NOW()
+                    WHERE code_session_id = $1 AND client_msg_id = $2`,
+                  [id, body.clientMsgId]
+                )
+                .catch(() => undefined);
+            } catch (err) {
+              await dbContext
+                .query(
+                  `UPDATE code_send_queue
+                      SET last_error = $3, updated_at = NOW()
+                    WHERE code_session_id = $1 AND client_msg_id = $2`,
+                  [
+                    id,
+                    body.clientMsgId,
+                    err instanceof Error ? err.message.slice(0, 1000) : '重派失败',
+                  ]
+                )
+                .catch(() => undefined);
+            }
+          }
+        }
         return reply.status(200).send(
           createSuccess({
             message: toMessageDto(txResult.row),
@@ -2535,10 +2626,14 @@ export function registerCodeRoutes(
         );
       }
 
-      // O10：消息已入库，清理同一幂等键的持久队列项（重试/排空不重复）。
+      // M1 S14：消息已入库，把队列项置为 sending 并等待 Worker 回执；不再发送成功即删除。
       await dbContext
         .query(
-          `DELETE FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2`,
+          `UPDATE code_send_queue
+              SET status = 'sending', attempts = attempts + 1,
+                  last_attempt_at = NOW(), last_error = NULL, updated_at = NOW()
+            WHERE code_session_id = $1 AND client_msg_id = $2
+              AND status IN ('queued', 'sending')`,
           [id, body.clientMsgId]
         )
         .catch(() => undefined);
@@ -2563,8 +2658,21 @@ export function registerCodeRoutes(
           mcpPolicy: await getMcpPolicy(dbContext, session.project_id),
           attachments,
           handoffSummary,
+          clientMsgId: body.clientMsgId,
         });
       } catch (err) {
+        await dbContext
+          .query(
+            `UPDATE code_send_queue
+                SET status = 'queued', last_error = $3, updated_at = NOW()
+              WHERE code_session_id = $1 AND client_msg_id = $2`,
+            [
+              id,
+              body.clientMsgId,
+              err instanceof Error ? err.message.slice(0, 1000) : '派发失败',
+            ]
+          )
+          .catch(() => undefined);
         await dbContext
           .query(
             `UPDATE code_sessions SET status = 'interrupted_offline', updated_at = NOW() WHERE id = $1`,

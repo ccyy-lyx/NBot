@@ -519,6 +519,12 @@ export interface CodeQueuedSendDto {
   status: 'queued' | 'sending' | 'sent' | 'canceled';
   position: number;
   error?: string | null;
+  /** M1 S14：Worker 接收回执 */
+  workerAckAt?: string | null;
+  runId?: string | null;
+  attempts?: number;
+  lastAttemptAt?: string | null;
+  lastError?: string | null;
   createdAt: string;
 }
 
