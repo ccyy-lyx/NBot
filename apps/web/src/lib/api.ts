@@ -1005,6 +1005,14 @@ export class NBotApiClient {
     return this.request('/api/v1/code/workflows');
   }
 
+  /** 从固定 GitHub 仓库手动检查更新；失败时后端保留旧版本并返回人话原因 */
+  public checkCodeWorkflowsGithub(): Promise<WorkflowBundleDto> {
+    return this.request('/api/v1/code/workflows/check-github', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
   public refreshCodeWorkflows(sourcePath?: string): Promise<WorkflowBundleDto> {
     return this.request('/api/v1/code/workflows/refresh', {
       method: 'POST',

@@ -47,7 +47,7 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | S1 | M1 检查更新闭环 | GitHub 拉取 + 本机缓存 + 状态文件 | Worker | — | 用假 GitHub 返回能生成 `cf-...` 缓存；403/404/超时/缺文件/符号链接/超大包都被拒绝并给人话原因；单元测试全绿 | 自测通过 | 2026-12-11：`npx vitest run packages/worker/tests/githubWorkflowSource.test.ts packages/worker/tests/workflowState.test.ts` → 2 文件 / 14 用例通过；worker typecheck 与全仓 lint 通过 |
 | S2 | M1 检查更新闭环 | 共享契约 + 迁移 + 检查更新接口 | shared + Hub | S1 | `GET /code/workflows` 返回来源/版本/SHA/时间/错误；`POST /check-github` 成功落库、失败保留旧版本并写 `last_error`；API 测试全绿 | 自测通过 | 2026-12-11：`npx vitest run apps/server/tests/codeWorkflowsGithub.test.ts` → 6 用例通过；`codeCore` / `codeWorkflowPreview` 回归通过；server typecheck 与全仓 lint 通过 |
-| S3 | M1 检查更新闭环 | 设置页检查更新卡片 | Web | S2 | 设置页看到来源/版本/SHA/上次检查；点按钮成功显示新版本，失败显示原因且旧版本不变；390px 不溢出（黄金样例 19、21） | 待开工 | — |
+| S3 | M1 检查更新闭环 | 设置页检查更新卡片 | Web | S2 | 设置页看到来源/版本/SHA/上次检查；点按钮成功显示新版本，失败显示原因且旧版本不变；390px 不溢出（黄金样例 19、21） | 自测通过 | 2026-12-11：`npx vitest run apps/web/tests/codeWorkflowGithub.test.tsx` → 6 用例通过；`settingsNav` / `codeInjectionPreview` 回归通过；web typecheck 与全仓 lint 通过 |
 | S4 | M2 回滚与重启 | Worker 回滚 + 启动加载 | Worker | S1 | 点回滚后用内置；重启后仍内置；再次检查成功可切回 GitHub；缓存保留；单元测试全绿（黄金样例 20） | 待开工 | — |
 | S5 | M2 回滚与重启 | 回滚接口 + GET 同步 + 错误落库 | Hub | S2、S4 | `POST /use-builtin` 可用；Worker 重启后 GET 能同步真实来源；失败检查写入 `last_error`/检查时间；API 测试全绿 | 待开工 | — |
 | S6 | M2 回滚与重启 | 回滚按钮 + 四态展示 + 无权 | Web | S3、S5 | 可回滚；GitHub/缓存/内置/本地四种来源显示正确；空态/报错/家人 403 符合原型；390px 不溢出（黄金样例 20、22） | 待开工 | — |
@@ -57,12 +57,12 @@
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | `M1 / S2`（S2 自测通过，准备 S3） |
+| 最近停机模块与切片 | `M1 / S3`（M1 三片自测通过，准备 M2/S4） |
 | 当前验收状态 | `自测通过` |
 | 当前关联审查报告状态 | `未触发`（触发 `wf-review` 后记 `通过 / 不通过 + 日期`） |
-| 本轮改动摘要与人工前置项 | S1+S2：GitHub 拉取/本地状态 + 共享契约/迁移/检查更新接口；新增 20 条测试；无人工前置项 |
+| 本轮改动摘要与人工前置项 | S1–S3：GitHub 拉取/状态 + 共享契约/迁移/检查接口 + 设置页卡片；新增 26 条测试；无人工前置项 |
 | 已启用外部降级占位 / 遗留说明 | — |
-| 下一轮续跑入口 | `S3` |
+| 下一轮续跑入口 | `S4` |
 | 更新日期 | 2026-12-11 |
 
 ---
