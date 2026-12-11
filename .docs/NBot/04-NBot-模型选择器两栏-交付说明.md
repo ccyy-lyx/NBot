@@ -1,6 +1,7 @@
 # 本轮交付提测：模型选择器两栏（状态：待人工测试）
 
 > 依据计划：`.docs/NBot/03-NBot-模型选择器两栏-实现切片计划.md`｜执行模式：`auto`｜涵盖切片：`S1～S5`｜生成时间：`2026-12-10 20:30`
+> **发布阻断**：S1～S4 仅 `自测通过`、S5 `待人工测试`，未达到 `wf-ship` 模式 A「全部已验收」条件；本文件仅作提测/验收快照，人工验收通过前不得合并主干或发布。
 > **本文件为跨工具提测交接快照（非进度账本），前半截供非技术人员验收点检，后半截供开发与独立审查核对。**
 
 ---
@@ -46,7 +47,7 @@
 
 ### 4. 仓库与改动清单
 
-- **仓库 `.`**（分支 `feat/code-workspace-redesign`，代码 HEAD `04d4953`；S1～S4 已按 `slice-auto` 本地提交，未推送）：
+- **仓库 `.`**（分支 `feat/code-workspace-redesign`，代码 HEAD `d26f0ba`，文档 HEAD `593e473`；S1～S4 已按 `slice-auto` 本地提交，未推送）：
   - `[修改]` `packages/shared/src/code.ts`：`CodeAgentCapabilitiesDto` 增加可选 `modelPreferences` 快照（含 revision）。
   - `[修改]` `apps/server/src/routes/code.ts`：能力接口 fresh / cached / fallback 三分支统一附带偏好快照；不改偏好 PUT 逻辑。
   - `[新增]` `apps/web/src/components/CodeModelPanel.tsx`：桌面两栏、手机两步、搜索、收藏/隐藏、已隐藏分组、409/500 回滚、旧服务端回退。
@@ -84,11 +85,11 @@
 - 两台设备同时改偏好的真实 409 流程（自动化用 ApiClientError 模拟）。
 - 旧服务端没有 `modelPreferences` 时的真实按需读取/只读降级（自动化用 mock 覆盖）。
 - agy 整组收藏/隐藏后设置页仍按 flat 模型显示的实机确认。
-- **遗留风险（非本批 diff）**：服务端偏好 PUT 仍是「先读 revision、再比较、再写入」的非原子乐观锁；极端并发双写可能双方都 200 并后写覆盖。本批不改服务端偏好 PUT，后续建议用事务内 `SELECT ... FOR UPDATE` 或 `UPDATE ... WHERE revision = expectedRevision` 修复，并补并发测试。
+- **原遗留风险（2026-12-10 后续已修复）**：本批交付时，服务端偏好 PUT 的非原子乐观锁可能导致并发覆盖。后续修护已将携带版本号的首次创建和更新改为原子条件写入，并补充落库并发测试；人工点检见 [待人工测试清单](待人工测试清单.md) A1、A2、A5。
 
 ### 7. 回滚
 
 - **无数据库迁移**：回滚只需回退 Web/Hub 代码或部署上一版 Web 构建。
 - **共享契约可选字段**：旧前端/旧 Hub 不传/不读 `modelPreferences` 仍兼容；不影响会话、消息、审批与权限。
-- **代码回滚点**：S1 `ab19f9e`、S2 `a6e8e5a`、S3 `2c5e566`、S4 `04d4953`；S5 为文档与验证收口。
+- **代码回滚点**：S1 `ab19f9e`、S2 `a6e8e5a`、S3 `2c5e566`、S4 `04d4953`；审查回修 `bfe28c9`、`7236fa8`、`d26f0ba`；S5 文档收口 `c91fe9a`、`6bcf10a`、`593e473`。
 - **禁止**：自动 `git push`、合并主干、强推、`git reset --hard`；如需回滚由主人手动决定。

@@ -2053,41 +2053,70 @@ export function registerCodeRoutes(
       }
       const body = CodeModelPreferencesUpdateReqSchema.parse(request.body);
       const ownerId = request.authUser!.id;
-      const current = await loadModelPreferences(
-        dbContext,
+      const values = [
         ownerId,
-        agentId as CodeAgentId
-      );
+        agentId,
+        JSON.stringify(body.hiddenModels),
+        JSON.stringify(body.favoriteModels),
+        JSON.stringify(body.modelOrder),
+      ];
+      const returning =
+        'RETURNING agent_id, hidden_models, favorite_models, model_order, revision, updated_at';
+
+      // 首次创建与已有记录更新分别使用条件写入，保证并发请求不能同时通过同一版本检查。
+      let updated: ModelPreferenceRow[];
       if (
         body.expectedRevision !== undefined &&
-        body.expectedRevision !== current.revision
+        body.expectedRevision >= 2_147_483_647
       ) {
+        // revision 是 PostgreSQL INTEGER，达到上限后不可能再安全 +1；按冲突处理。
+        updated = [];
+      } else if (body.expectedRevision === 0) {
+        updated = await dbContext.query<ModelPreferenceRow>(
+          `INSERT INTO code_model_preferences
+             (user_id, agent_id, hidden_models, favorite_models, model_order, revision)
+           VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, 1)
+           ON CONFLICT (user_id, agent_id) DO NOTHING
+           ${returning}`,
+          values
+        );
+      } else if (body.expectedRevision !== undefined) {
+        updated = await dbContext.query<ModelPreferenceRow>(
+          `UPDATE code_model_preferences
+           SET hidden_models = $3::jsonb,
+               favorite_models = $4::jsonb,
+               model_order = $5::jsonb,
+               revision = revision + 1,
+               updated_at = NOW()
+           WHERE user_id = $1 AND agent_id = $2 AND revision = $6
+           ${returning}`,
+          [...values, body.expectedRevision]
+        );
+      } else {
+        // 兼容未携带版本号的旧客户端，继续按原行为保存。
+        updated = await dbContext.query<ModelPreferenceRow>(
+          `INSERT INTO code_model_preferences
+             (user_id, agent_id, hidden_models, favorite_models, model_order, revision)
+           VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, 1)
+           ON CONFLICT (user_id, agent_id) DO UPDATE SET
+             hidden_models = EXCLUDED.hidden_models,
+             favorite_models = EXCLUDED.favorite_models,
+             model_order = EXCLUDED.model_order,
+             revision = code_model_preferences.revision + 1,
+             updated_at = NOW()
+           WHERE code_model_preferences.revision < 2147483647
+           ${returning}`,
+          values
+        );
+      }
+      if (updated.length === 0) {
         throw new AppError({
           statusCode: 409,
           code: ErrorCode.CONFLICT,
-          message: `Model preferences revision conflict: expected ${body.expectedRevision}, current ${current.revision}`,
+          message: `Model preferences revision conflict: expected ${body.expectedRevision}`,
           userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
         });
       }
-      const updated = await dbContext.query<ModelPreferenceRow>(
-        `INSERT INTO code_model_preferences
-           (user_id, agent_id, hidden_models, favorite_models, model_order, revision)
-         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, 1)
-         ON CONFLICT (user_id, agent_id) DO UPDATE SET
-           hidden_models = EXCLUDED.hidden_models,
-           favorite_models = EXCLUDED.favorite_models,
-           model_order = EXCLUDED.model_order,
-           revision = code_model_preferences.revision + 1,
-           updated_at = NOW()
-         RETURNING agent_id, hidden_models, favorite_models, model_order, revision, updated_at`,
-        [
-          ownerId,
-          agentId,
-          JSON.stringify(body.hiddenModels),
-          JSON.stringify(body.favoriteModels),
-          JSON.stringify(body.modelOrder),
-        ]
-      );
       return createSuccess(
         toModelPreferences(agentId as CodeAgentId, updated[0])
       );

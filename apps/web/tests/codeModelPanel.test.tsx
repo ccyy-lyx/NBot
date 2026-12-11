@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
+import { StrictMode, useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   CodeAgentModelDto,
@@ -425,13 +425,693 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
     await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
     expect(
       await screen.findByText(
-        '另一台设备刚改过模型设置，已刷新；请确认后再次操作'
+        '另一台设备刚改过模型设置，请确认最新状态后再次操作'
       )
     ).toBeInTheDocument();
     expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(
       screen.getByRole('button', { name: '收藏 GPT Sol' })
+    ).toBeDisabled();
+  });
+
+  it('409 后重新读取失败时提示失败，旧版本不能继续保存', async () => {
+    const user = userEvent.setup();
+    const onLoadPreferences = vi.fn(async () => {
+      throw new Error('network failure');
+    });
+    const onRefresh = vi.fn();
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT',
+        message: 'conflict',
+        userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
+      });
+    });
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[]}
+        onSelect={() => undefined}
+        onLoadPreferences={onLoadPreferences}
+        onSavePreferences={onSavePreferences}
+        onRefresh={onRefresh}
+        isCompact={false}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(
+      await screen.findByText('另一台设备刚改过模型设置，刷新失败；请检查网络后重试')
     ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('409 后读取到更旧版本时拒绝将旧快照当成刷新成功', async () => {
+    const user = userEvent.setup();
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT', message: 'conflict', userMessage: '冲突',
+      });
+    });
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[]}
+        onSelect={() => undefined}
+        onLoadPreferences={async () => ({ ...preferences, revision: 1 })}
+        onSavePreferences={onSavePreferences}
+        isCompact={false}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(
+      await screen.findByText('另一台设备刚改过模型设置，读取到旧数据；请刷新后重试')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
+  });
+
+  it('重读失败后收到新偏好快照时恢复可操作并更新提示', async () => {
+    const user = userEvent.setup();
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT', message: 'conflict', userMessage: '冲突',
+      });
+    });
+    const shared = {
+      agentId: 'codex' as const,
+      agentName: 'Codex',
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onLoadPreferences: async () => { throw new Error('network failure'); },
+      onSavePreferences,
+      isCompact: false,
+    };
+    const { rerender } = render(<CodeModelPanel {...shared} preferences={preferences} />);
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    await screen.findByText('另一台设备刚改过模型设置，刷新失败；请检查网络后重试');
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        preferences={{ ...preferences, favoriteModels: ['gpt-luna'], revision: 3 }}
+      />
+    );
+    expect(
+      await screen.findByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Luna' })).toBeInTheDocument();
+  });
+
+  it('409 后等待读取成功才提示已刷新，重试使用最新版本', async () => {
+    const user = userEvent.setup();
+    let finishReload: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onLoadPreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((resolve) => { finishReload = resolve; })
+    );
+    const onSavePreferences = vi.fn()
+      .mockRejectedValueOnce(new ApiClientError(409, {
+        code: 'CONFLICT',
+        message: 'conflict',
+        userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
+      }))
+      .mockResolvedValueOnce({ ...preferences, favoriteModels: ['gpt-sol'], revision: 4 });
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[]}
+        onSelect={() => undefined}
+        onLoadPreferences={onLoadPreferences}
+        onSavePreferences={onSavePreferences}
+        isCompact={false}
+      />
+    );
+
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(
+      await screen.findByText('另一台设备刚改过模型设置，请确认最新状态后再次操作')
+    ).toBeInTheDocument();
+    expect(screen.queryByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作')).not.toBeInTheDocument();
+
+    await act(async () => finishReload({ ...preferences, revision: 3 }));
+    expect(
+      await screen.findByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作')
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(onSavePreferences).toHaveBeenLastCalledWith(
+      expect.objectContaining({ favoriteModels: ['gpt-sol'] }),
+      3
+    );
+  });
+
+  it('409 重读期间旧快照不会解除保护或取消最新偏好读取', async () => {
+    const user = userEvent.setup();
+    let finishReload: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onLoadPreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((resolve) => { finishReload = resolve; })
+    );
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT', message: 'conflict', userMessage: '冲突',
+      });
+    });
+    const shared = {
+      agentId: 'codex' as const,
+      agentName: 'Codex',
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onLoadPreferences,
+      onSavePreferences,
+      isCompact: false,
+    };
+    const { rerender } = render(<CodeModelPanel {...shared} preferences={preferences} />);
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    await waitFor(() => expect(onLoadPreferences).toHaveBeenCalledTimes(1));
+    rerender(<CodeModelPanel {...shared} preferences={{ ...preferences }} />);
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
+    await act(async () => finishReload({ ...preferences, revision: 3 }));
+    expect(
+      await screen.findByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled();
+  });
+
+  it('较新快照先到、旧保存随后冲突时直接使用较新快照', async () => {
+    const user = userEvent.setup();
+    let failSave: (reason: Error) => void = () => undefined;
+    const onSavePreferences = vi.fn()
+      .mockImplementationOnce(() => new Promise<CodeModelPreferencesDto>((_resolve, reject) => { failSave = reject; }))
+      .mockResolvedValueOnce({ ...preferences, favoriteModels: ['gpt-sol', 'gpt-luna'], revision: 4 });
+    const onLoadPreferences = vi.fn(async () => { throw new Error('network failure'); });
+    const shared = {
+      agentId: 'codex' as const,
+      agentName: 'Codex',
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onLoadPreferences,
+      onSavePreferences,
+      isCompact: false,
+    };
+    const { rerender } = render(<CodeModelPanel {...shared} preferences={preferences} />);
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        preferences={{ ...preferences, favoriteModels: ['gpt-luna'], revision: 3 }}
+      />
+    );
+    await act(async () => failSave(new ApiClientError(409, {
+      code: 'CONFLICT', message: 'conflict', userMessage: '冲突',
+    })));
+    expect(screen.getByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Luna' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled();
+    expect(onLoadPreferences).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(onSavePreferences).toHaveBeenLastCalledWith(
+      expect.objectContaining({ favoriteModels: ['gpt-luna', 'gpt-sol'] }),
+      3
+    );
+  });
+
+  it('冲突重读期间切走再切回，保留该助手的旧版本保护', async () => {
+    const user = userEvent.setup();
+    let finishReload: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const pending = new Promise<CodeModelPreferencesDto>((resolve) => { finishReload = resolve; });
+    const onLoadPreferences = vi.fn(() => pending);
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT', message: 'conflict', userMessage: '冲突',
+      });
+    });
+    const shared = {
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onLoadPreferences,
+      onSavePreferences,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    await waitFor(() => expect(onLoadPreferences).toHaveBeenCalledTimes(1));
+    rerender(
+      <CodeModelPanel {...shared} agentId="claude" agentName="Claude" preferences={{ ...preferences, agentId: 'claude' }} />
+    );
+    rerender(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
+    await waitFor(() => expect(onLoadPreferences).toHaveBeenCalledTimes(2));
+    await act(async () => finishReload({ ...preferences, revision: 3 }));
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled();
+  });
+
+  it('保存未结束时切走再切回，不允许对同一助手重复保存', async () => {
+    const user = userEvent.setup();
+    let finishSave: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onSavePreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((resolve) => { finishSave = resolve; })
+    );
+    const shared = {
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onSavePreferences,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    rerender(
+      <CodeModelPanel {...shared} agentId="claude" agentName="Claude" preferences={{ ...preferences, agentId: 'claude' }} />
+    );
+    rerender(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeDisabled();
+    await act(async () => finishSave({ ...preferences, favoriteModels: ['gpt-sol'], revision: 3 }));
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeEnabled();
+    expect(onSavePreferences).toHaveBeenCalledTimes(1);
+  });
+
+  it('保存进行中收到同 revision 的迟到快照不覆盖乐观收藏', async () => {
+    const user = userEvent.setup();
+    let finishSave: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onSavePreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((resolve) => { finishSave = resolve; })
+    );
+    const shared = {
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onSavePreferences,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeDisabled();
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        agentId="codex"
+        agentName="Codex"
+        preferences={{ ...preferences }}
+      />
+    );
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeDisabled();
+    await act(async () => finishSave({ ...preferences, favoriteModels: ['gpt-sol'], revision: 2 }));
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeEnabled();
+  });
+
+  it('旧服务端保存中切换助手，慢 loader 在 500 回滚后才返回也不复活乐观值', async () => {
+    const user = userEvent.setup();
+    let rejectSave: (err: Error) => void = () => undefined;
+    let finishSecondLoad: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onSavePreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((_resolve, reject) => { rejectSave = reject; })
+    );
+    const onLoadPreferences = vi.fn()
+      .mockResolvedValueOnce({ ...preferences, revision: 1 })
+      .mockImplementationOnce(
+        () => new Promise<CodeModelPreferencesDto>((resolve) => {
+          finishSecondLoad = resolve;
+        })
+      )
+      .mockResolvedValue({ ...preferences, revision: 1 });
+    const onPreferencesSaved = vi.fn();
+    const shared = {
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onSavePreferences,
+      onLoadPreferences,
+      onPreferencesSaved,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={null} />
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled()
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeDisabled();
+
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        agentId="claude"
+        agentName="Claude"
+        preferences={{ ...preferences, agentId: 'claude' }}
+      />
+    );
+    rerender(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={null} />
+    );
+    await waitFor(() => expect(onLoadPreferences).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeDisabled();
+
+    await act(async () => {
+      rejectSave(new ApiClientError(500, {
+        code: 'INTERNAL_ERROR',
+        message: 'save failed',
+        userMessage: '保存模型设置失败',
+      }));
+    });
+    // 回滚后 loader 仍 pending，按钮暂时禁用是预期；关键是失败值不能重新出现
+    await waitFor(() =>
+      expect(screen.getByText('保存模型设置失败')).toBeInTheDocument()
+    );
+    expect(screen.queryByRole('button', { name: '取消收藏 GPT Sol' })).not.toBeInTheDocument();
+
+    // 失败回滚后，较早发起的 loader 才返回同版本旧快照，不能把失败收藏复活
+    await act(async () => finishSecondLoad({ ...preferences, revision: 1 }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled()
+    );
+    expect(screen.queryByRole('button', { name: '取消收藏 GPT Sol' })).not.toBeInTheDocument();
+    expect(
+      onPreferencesSaved.mock.calls.some(
+        ([saved]) => saved.favoriteModels.includes('gpt-sol')
+      )
+    ).toBe(false);
+
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        agentId="claude"
+        agentName="Claude"
+        preferences={{ ...preferences, agentId: 'claude' }}
+      />
+    );
+    rerender(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={null} />
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled()
+    );
+    expect(screen.queryByRole('button', { name: '取消收藏 GPT Sol' })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['空偏好', null],
+    ['其他助手偏好', { ...preferences, agentId: 'claude' as const }],
+  ])('409 后读取到%s时不宣称刷新成功', async (_label, loaded) => {
+    const user = userEvent.setup();
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT',
+        message: 'conflict',
+        userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
+      });
+    });
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={preferences}
+        selectedModelId="gpt-sol"
+        selections={[]}
+        onSelect={() => undefined}
+        onLoadPreferences={async () => loaded}
+        onSavePreferences={onSavePreferences}
+        isCompact={false}
+      />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(
+      await screen.findByText('另一台设备刚改过模型设置，刷新失败；请检查网络后重试')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
+  });
+
+  it('冲突重读时切换助手，迟到结果不会污染新助手', async () => {
+    const user = userEvent.setup();
+    let finishReload: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onLoadPreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((resolve) => { finishReload = resolve; })
+    );
+    const onRefresh = vi.fn();
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT',
+        message: 'conflict',
+        userMessage: '另一台设备刚改过模型偏好，请刷新后重试',
+      });
+    });
+    const sharedProps = {
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onLoadPreferences,
+      onSavePreferences,
+      onRefresh,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...sharedProps} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    await waitFor(() => expect(onLoadPreferences).toHaveBeenCalledTimes(1));
+    rerender(
+      <CodeModelPanel
+        {...sharedProps}
+        agentId="claude"
+        agentName="Claude"
+        preferences={{ ...preferences, agentId: 'claude', revision: 3 }}
+      />
+    );
+    await act(async () => finishReload({ ...preferences, favoriteModels: ['gpt-sol'], revision: 4 }));
+    expect(screen.queryByText(/另一台设备刚改过模型设置/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeInTheDocument();
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('保存过程中切换助手，迟到成功不会污染新助手', async () => {
+    const user = userEvent.setup();
+    let finishSave: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onSavePreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((resolve) => { finishSave = resolve; })
+    );
+    const onPreferencesSaved = vi.fn();
+    const shared = {
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onSavePreferences,
+      onPreferencesSaved,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        agentId="claude"
+        agentName="Claude"
+        preferences={{ ...preferences, agentId: 'claude' }}
+      />
+    );
+    await act(async () => finishSave({ ...preferences, favoriteModels: ['gpt-sol'], revision: 3 }));
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled();
+    expect(onPreferencesSaved).not.toHaveBeenCalled();
+  });
+
+  it('保存过程中切换助手，迟到冲突不触发旧助手重读或提示', async () => {
+    const user = userEvent.setup();
+    let failSave: (reason: Error) => void = () => undefined;
+    const onSavePreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((_resolve, reject) => { failSave = reject; })
+    );
+    const onLoadPreferences = vi.fn(async () => preferences);
+    const onRefresh = vi.fn();
+    const shared = {
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onSavePreferences,
+      onLoadPreferences,
+      onRefresh,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        agentId="claude"
+        agentName="Claude"
+        preferences={{ ...preferences, agentId: 'claude' }}
+      />
+    );
+    await act(async () => failSave(new ApiClientError(409, {
+      code: 'CONFLICT', message: 'conflict', userMessage: '冲突',
+    })));
+    expect(screen.queryByText(/另一台设备刚改过模型设置/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled();
+    expect(onLoadPreferences).not.toHaveBeenCalled();
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('旧助手保存结束时不会结束新助手正在进行的保存', async () => {
+    const user = userEvent.setup();
+    let finishOld: (value: CodeModelPreferencesDto) => void = () => undefined;
+    let finishNew: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onSavePreferences = vi.fn()
+      .mockImplementationOnce(() => new Promise<CodeModelPreferencesDto>((resolve) => { finishOld = resolve; }))
+      .mockImplementationOnce(() => new Promise<CodeModelPreferencesDto>((resolve) => { finishNew = resolve; }));
+    const shared = {
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onSavePreferences,
+      isCompact: false,
+    };
+    const { rerender } = render(
+      <CodeModelPanel {...shared} agentId="codex" agentName="Codex" preferences={preferences} />
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        agentId="claude"
+        agentName="Claude"
+        preferences={{ ...preferences, agentId: 'claude' }}
+      />
+    );
+    const newFavorite = screen.getByRole('button', { name: '收藏 GPT Sol' });
+    expect(newFavorite).toBeEnabled();
+    await user.click(newFavorite);
+    expect(onSavePreferences).toHaveBeenCalledTimes(2);
+    await act(async () => finishOld({ ...preferences, favoriteModels: ['gpt-sol'], revision: 3 }));
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeDisabled();
+    await act(async () => finishNew({ ...preferences, agentId: 'claude', favoriteModels: ['gpt-sol'], revision: 3 }));
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Sol' })).toBeEnabled();
+  });
+
+  it('同助手较旧的保存响应不会覆盖先到的较新快照', async () => {
+    const user = userEvent.setup();
+    let finishSave: (value: CodeModelPreferencesDto) => void = () => undefined;
+    const onSavePreferences = vi.fn(
+      () => new Promise<CodeModelPreferencesDto>((resolve) => { finishSave = resolve; })
+    );
+    const onPreferencesSaved = vi.fn();
+    const shared = {
+      agentId: 'codex' as const,
+      agentName: 'Codex',
+      models,
+      selectedModelId: 'gpt-sol',
+      selections: [],
+      onSelect: () => undefined,
+      onSavePreferences,
+      onPreferencesSaved,
+      isCompact: false,
+    };
+    const { rerender } = render(<CodeModelPanel {...shared} preferences={preferences} />);
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    rerender(
+      <CodeModelPanel
+        {...shared}
+        preferences={{ ...preferences, favoriteModels: ['gpt-luna'], revision: 4 }}
+      />
+    );
+    await act(async () => finishSave({ ...preferences, favoriteModels: ['gpt-sol'], revision: 3 }));
+    expect(screen.getByRole('button', { name: '取消收藏 GPT Luna' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeInTheDocument();
+    expect(onPreferencesSaved).not.toHaveBeenCalled();
+  });
+
+  it('StrictMode 下 409 后能完成偏好重读并刷新提示', async () => {
+    const user = userEvent.setup();
+    const onLoadPreferences = vi.fn(async () => ({ ...preferences, revision: 3 }));
+    const onRefresh = vi.fn();
+    const onSavePreferences = vi.fn(async () => {
+      throw new ApiClientError(409, {
+        code: 'CONFLICT', message: 'conflict', userMessage: '冲突',
+      });
+    });
+    render(
+      <StrictMode>
+        <CodeModelPanel
+          agentId="codex"
+          agentName="Codex"
+          models={models}
+          preferences={preferences}
+          selectedModelId="gpt-sol"
+          selections={[]}
+          onSelect={() => undefined}
+          onLoadPreferences={onLoadPreferences}
+          onSavePreferences={onSavePreferences}
+          onRefresh={onRefresh}
+          isCompact={false}
+        />
+      </StrictMode>
+    );
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(
+      await screen.findByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作')
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('StrictMode 下首次读取偏好能结束加载', async () => {
+    const onLoadPreferences = vi.fn(async () => preferences);
+    render(
+      <StrictMode>
+        <CodeModelPanel
+          agentId="codex"
+          agentName="Codex"
+          models={models}
+          preferences={null}
+          selectedModelId="gpt-sol"
+          selections={[]}
+          onSelect={() => undefined}
+          onLoadPreferences={onLoadPreferences}
+          onSavePreferences={async () => preferences}
+          isCompact={false}
+        />
+      </StrictMode>
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled());
+    expect(screen.queryByText('正在读取模型偏好…')).not.toBeInTheDocument();
   });
 
   it('500/网络失败时回滚并保留原选择，不阻塞模型/档位', async () => {
@@ -473,10 +1153,9 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
 
   it('旧服务端 409 后会重新读取偏好，避免卡在旧 revision', async () => {
     const user = userEvent.setup();
-    const onLoadPreferences = vi.fn(async () => ({
-      ...preferences,
-      revision: 2,
-    }));
+    const onLoadPreferences = vi.fn()
+      .mockResolvedValueOnce(preferences)
+      .mockResolvedValueOnce({ ...preferences, revision: 3 });
     const onSavePreferences = vi.fn(async () => {
       throw new ApiClientError(409, {
         code: 'CONFLICT',
@@ -509,6 +1188,75 @@ describe('CodeModelPanel 两栏与偏好操作', () => {
     expect(
       screen.getByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作')
     ).toBeInTheDocument();
+  });
+
+  it.each(['失败', '旧版本'] as const)('旧服务端冲突重读返回%s后可手动刷新并使用新版本重试', async (outcome) => {
+    const user = userEvent.setup();
+    const onLoadPreferences = vi.fn().mockResolvedValueOnce(preferences);
+    if (outcome === '失败') onLoadPreferences.mockRejectedValueOnce(new Error('network failure'));
+    else onLoadPreferences.mockResolvedValueOnce({ ...preferences, revision: 1 });
+    onLoadPreferences.mockResolvedValueOnce({ ...preferences, favoriteModels: ['gpt-luna'], revision: 3 });
+    const onSavePreferences = vi.fn()
+      .mockRejectedValueOnce(new ApiClientError(409, {
+        code: 'CONFLICT', message: 'conflict', userMessage: '冲突',
+      }))
+      .mockImplementationOnce(async (patch: CodeModelPreferencePatch) => ({
+        ...preferences, ...patch, revision: 4,
+      }));
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={null}
+        selectedModelId="gpt-sol"
+        selections={[]}
+        onSelect={() => undefined}
+        onLoadPreferences={onLoadPreferences}
+        onSavePreferences={onSavePreferences}
+        onRefresh={() => undefined}
+        isCompact={false}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    await screen.findByText(outcome === '失败'
+      ? '另一台设备刚改过模型设置，刷新失败；请检查网络后重试'
+      : '另一台设备刚改过模型设置，读取到旧数据；请刷新后重试');
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '刷新模型目录' }));
+    await screen.findByText('另一台设备刚改过模型设置，已刷新；请确认后再次操作');
+    await user.click(screen.getByRole('button', { name: '收藏 GPT Sol' }));
+    expect(onLoadPreferences).toHaveBeenCalledTimes(3);
+    expect(onSavePreferences).toHaveBeenLastCalledWith(
+      expect.objectContaining({ favoriteModels: ['gpt-luna', 'gpt-sol'] }), 3
+    );
+  });
+
+  it('初次读取偏好失败时无目录刷新接口也能重试', async () => {
+    const user = userEvent.setup();
+    const onLoadPreferences = vi.fn()
+      .mockRejectedValueOnce(new Error('network failure'))
+      .mockResolvedValueOnce(preferences);
+    render(
+      <CodeModelPanel
+        agentId="codex"
+        agentName="Codex"
+        models={models}
+        preferences={null}
+        selectedModelId="gpt-sol"
+        selections={[]}
+        onSelect={() => undefined}
+        onLoadPreferences={onLoadPreferences}
+        onSavePreferences={async (patch) => ({ ...preferences, ...patch, revision: 3 })}
+        isCompact={false}
+      />
+    );
+    const retry = await screen.findByRole('button', { name: '重新读取模型偏好' });
+    expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeDisabled();
+    await user.click(retry);
+    await waitFor(() => expect(screen.getByRole('button', { name: '收藏 GPT Sol' })).toBeEnabled());
+    expect(onLoadPreferences).toHaveBeenCalledTimes(2);
   });
 
   it('旧服务端无偏好快照时按需读取一次，保存沿用读取到的 revision', async () => {

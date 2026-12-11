@@ -16,7 +16,7 @@ import {
   Square,
   Terminal,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BUILTIN_WORKFLOW_SKILLS,
   CODE_AGENT_DISPLAY_NAMES,
@@ -38,6 +38,7 @@ import type { NBotApiClient } from '../lib/api';
 import { ApiClientError } from '../lib/api';
 import {
   decorateModelsWithPreferences,
+  mergeCapabilityPreferences,
   type CodeModelPreferencePatch,
 } from '../lib/codeModelPreferences';
 import { defaultSelectionsForModel } from './CodeModelPicker';
@@ -146,9 +147,27 @@ export function CodeDraftSession({
   const [capsByAgent, setCapsByAgent] = useState<
     Partial<Record<CodeAgentId, CodeAgentCapabilitiesDto>>
   >({});
+  const knownPreferencesRef = useRef<Partial<Record<CodeAgentId, CodeModelPreferencesDto>>>({});
+  // 偏好快照参与渲染，确保目录缺失时也能按最新 hidden/favorite 标记模型
+  const [knownPreferences, setKnownPreferences] = useState<
+    Partial<Record<CodeAgentId, CodeModelPreferencesDto>>
+  >({});
+  const rememberPreferences = useCallback((snapshot: CodeModelPreferencesDto) => {
+    const known = knownPreferencesRef.current[snapshot.agentId];
+    const latest = known && known.revision > snapshot.revision ? known : snapshot;
+    knownPreferencesRef.current[snapshot.agentId] = latest;
+    setKnownPreferences((previous) => {
+      const current = previous[snapshot.agentId];
+      if (current && current.revision >= latest.revision) return previous;
+      return { ...previous, [snapshot.agentId]: latest };
+    });
+    return latest;
+  }, []);
   const [capLoading, setCapLoading] = useState(false);
   const [capError, setCapError] = useState<string | null>(null);
   const manualDefaultRef = useRef(false);
+  // 记录最近一次“自动”选中的模型；用户显式选择后清空，隐藏时不强制切走
+  const autoSelectedModelRef = useRef<string | null>(null);
   const [permissionMode, setPermissionMode] =
     useState<CodePermissionMode>('full');
   const [workflowSkill, setWorkflowSkill] =
@@ -194,16 +213,20 @@ export function CodeDraftSession({
     agentStatuses.find((item) => item.id === agentId) ?? null;
   // 优先用按需探测到的 capabilities（含模型级档位），旧 Worker 回退到 agents_status.models
   const capabilities = capsByAgent[agentId] ?? currentAgent?.capabilities ?? null;
+  const currentPreferences =
+    knownPreferences[agentId] ?? capabilities?.modelPreferences ?? null;
   const models = useMemo(() => {
+    let base = capabilities?.models ?? currentAgent?.models ?? [];
     if (capabilities?.models && capabilities.models.length > 0) {
-      return capabilities.models;
+      base = capabilities.models;
+    } else if (capabilities?.catalog?.stale) {
+      // 刷新失败（stale）且本次为空时保留上次已知模型，不让空态覆盖旧结果
+      base = currentAgent?.models ?? [];
     }
-    // 刷新失败（stale）且本次为空时保留上次已知模型，不让空态覆盖旧结果
-    if (capabilities?.catalog?.stale) {
-      return currentAgent?.models ?? [];
-    }
-    return capabilities?.models ?? currentAgent?.models ?? [];
-  }, [capabilities, currentAgent]);
+    return currentPreferences
+      ? decorateModelsWithPreferences(base, currentPreferences)
+      : base;
+  }, [capabilities, currentAgent, currentPreferences]);
   const catalog = capabilities?.catalog ?? null;
   const currentProject =
     projects.find((item) => item.id === projectId) ?? null;
@@ -214,6 +237,30 @@ export function CodeDraftSession({
     online &&
     content.trim().length > 0 &&
     !submitting;
+
+  // 状态更新与目录请求可能交错，状态中已经到达的较新偏好也要参与合并。
+  useLayoutEffect(() => {
+    const snapshots: CodeModelPreferencesDto[] = [];
+    for (const id of CODE_AGENT_IDS) {
+      const incoming = status?.agents?.[id]?.capabilities?.modelPreferences;
+      if (!incoming || incoming.agentId !== id) continue;
+      snapshots.push(rememberPreferences(incoming));
+    }
+    if (snapshots.length === 0) return;
+    setCapsByAgent((previous) => {
+      let merged = previous;
+      for (const snapshot of snapshots) {
+        const current = previous[snapshot.agentId];
+        if (!current) continue;
+        const next = mergeCapabilityPreferences(current, snapshot);
+        if (next !== current) {
+          if (merged === previous) merged = { ...previous };
+          merged[snapshot.agentId] = next;
+        }
+      }
+      return merged;
+    });
+  }, [status?.agents, rememberPreferences]);
 
   // 工作区选择：首次进入可带入行尾「+」指定的目录；之后保留用户手动切换
   useEffect(() => {
@@ -244,6 +291,7 @@ export function CodeDraftSession({
   // 切换助手时清空旧助手的模型与档位，避免把 A 的档位带到 B
   useEffect(() => {
     manualDefaultRef.current = false;
+    autoSelectedModelRef.current = null;
     setModelId('');
     setModelOptions([]);
     setCapError(null);
@@ -258,7 +306,16 @@ export function CodeDraftSession({
     void onLoadCapabilities(agentId, false, currentProject?.absPath)
       .then((caps) => {
         if (!cancelled) {
-          setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
+          const known = caps.modelPreferences
+            ? rememberPreferences(caps.modelPreferences)
+            : knownPreferencesRef.current[agentId];
+          setCapsByAgent((prev) => ({
+            ...prev,
+            [agentId]: mergeCapabilityPreferences(
+              mergeCapabilityPreferences(caps, known),
+              prev[agentId]?.modelPreferences
+            ),
+          }));
         }
       })
       .catch((err) => {
@@ -283,12 +340,14 @@ export function CodeDraftSession({
     currentAgent?.ready,
     currentProject?.absPath,
     onLoadCapabilities,
+    rememberPreferences,
   ]);
 
   // 目录就绪后默认选中第一个可见模型；隐藏模型不参与自动选择
   useEffect(() => {
     if (manualDefaultRef.current) return;
     if (models.length === 0) {
+      autoSelectedModelRef.current = null;
       if (modelId) setModelId('');
       if (modelOptions.length > 0) setModelOptions([]);
       return;
@@ -296,19 +355,24 @@ export function CodeDraftSession({
     const current = modelId
       ? models.find((model) => model.id === modelId) ?? null
       : null;
+    // 自动选中的模型随后被隐藏：改选可见模型；用户显式选中的隐藏模型仍保留
+    const currentAutoHidden =
+      Boolean(current?.hidden) && autoSelectedModelRef.current === current?.id;
     // 已显式选中的模型即使被隐藏也保留，避免会话中途被切走
     const fallback =
       models.find((model) => !model.hidden && model.favorite) ??
       models.find((model) => !model.hidden) ??
       null;
-    const target = current ?? fallback;
+    const target = currentAutoHidden ? fallback : current ?? fallback;
     if (target && target.id !== modelId) {
+      autoSelectedModelRef.current = target.id;
       setModelId(target.id);
       setModelOptions(
         defaultSelectionsForModel(target, currentAgent?.reasoningEfforts)
       );
-    } else if (!target && modelId && !models.some((model) => model.id === modelId)) {
-      // 所有模型都被隐藏时不要强行选 models[0]；回落到“默认模型”
+    } else if (!target && modelId) {
+      // 所有可用模型都被隐藏时不要强行选 models[0]；回落到“默认模型”
+      autoSelectedModelRef.current = null;
       setModelId('');
       setModelOptions([]);
     }
@@ -324,7 +388,16 @@ export function CodeDraftSession({
         true,
         currentProject?.absPath
       );
-      setCapsByAgent((prev) => ({ ...prev, [agentId]: caps }));
+      const known = caps.modelPreferences
+        ? rememberPreferences(caps.modelPreferences)
+        : knownPreferencesRef.current[agentId];
+      setCapsByAgent((prev) => ({
+        ...prev,
+        [agentId]: mergeCapabilityPreferences(
+          mergeCapabilityPreferences(caps, known),
+          prev[agentId]?.modelPreferences
+        ),
+      }));
     } catch (err) {
       setCapError(
         err instanceof ApiClientError
@@ -701,7 +774,7 @@ export function CodeDraftSession({
                     agentId={agentId}
                     agentName={CODE_AGENT_DISPLAY_NAMES[agentId] ?? agentId}
                     models={models}
-                    preferences={capabilities?.modelPreferences ?? null}
+                    preferences={currentPreferences}
                     catalog={catalog}
                     selectedModelId={modelId}
                     selections={modelOptions}
@@ -713,6 +786,7 @@ export function CodeDraftSession({
                     onSelect={(nextModelId, nextOptions) => {
                       // 用户显式选择“默认模型”时，不要被后续自动选中逻辑改回第一个模型
                       manualDefaultRef.current = nextModelId === '';
+                      autoSelectedModelRef.current = null;
                       setModelId(nextModelId);
                       setModelOptions(nextOptions);
                     }}
@@ -745,19 +819,13 @@ export function CodeDraftSession({
                     }
                     onManageVisibility={onManageModelVisibility}
                     onPreferencesSaved={(saved) => {
+                      const latest = rememberPreferences(saved);
                       setCapsByAgent((prev) => {
-                        const currentCaps = prev[agentId] ?? capabilities;
+                        const currentCaps = prev[saved.agentId] ?? (saved.agentId === agentId ? capabilities : null);
                         if (!currentCaps) return prev;
                         return {
                           ...prev,
-                          [agentId]: {
-                            ...currentCaps,
-                            modelPreferences: saved,
-                            models: decorateModelsWithPreferences(
-                              currentCaps.models,
-                              saved
-                            ),
-                          },
+                          [saved.agentId]: mergeCapabilityPreferences(currentCaps, latest),
                         };
                       });
                     }}

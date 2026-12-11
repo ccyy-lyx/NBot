@@ -4,7 +4,7 @@
  * 不负责会话创建与消息发送。
  */
 import { X } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type {
   CodeAgentId,
@@ -23,7 +23,7 @@ import {
 } from './CodeModelPanel';
 
 export interface CodeModelDialogProps
-  extends Omit<CodeModelPanelProps, 'isCompact'> {
+  extends Omit<CodeModelPanelProps, 'isCompact' | 'active'> {
   open: boolean;
   onClose: () => void;
 }
@@ -120,6 +120,11 @@ export function CodeModelDialog({
   const isCompact = useIsCompactViewport();
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
+  const [hasOpened, setHasOpened] = useState(open);
+
+  useEffect(() => {
+    if (open) setHasOpened(true);
+  }, [open]);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -162,14 +167,18 @@ export function CodeModelDialog({
     };
   }, [open]);
 
-  if (!open) return null;
+  if (!open && !hasOpened) return null;
 
   return createPortal(
     <div
       className={`fixed inset-0 z-[70] flex justify-center ${
         isCompact ? 'items-end' : 'items-center p-4'
       }`}
-      style={{ backgroundColor: 'rgba(0, 0, 0, 0.36)' }}
+      aria-hidden={!open}
+      style={{
+        backgroundColor: 'rgba(0, 0, 0, 0.36)',
+        display: open ? undefined : 'none',
+      }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -207,6 +216,7 @@ export function CodeModelDialog({
         <CodeModelPanel
           {...panelProps}
           isCompact={isCompact}
+          active={open}
           onFinish={onClose}
         />
       </div>

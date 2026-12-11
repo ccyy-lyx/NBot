@@ -5,6 +5,7 @@
  */
 import type {
   CodeAgentId,
+  CodeAgentCapabilitiesDto,
   CodeAgentModelDto,
   CodeModelPreferencesDto,
 } from '@nbot/shared';
@@ -69,6 +70,26 @@ export function decorateModelsWithPreferences(
       ? { order: orderIndex.get(model.id) ?? 0 }
       : { order: undefined }),
   }));
+}
+
+/** 目录结果迟到时保留同一助手已知的较新偏好，并重新应用到新目录。 */
+export function mergeCapabilityPreferences(
+  capabilities: CodeAgentCapabilitiesDto,
+  known: CodeModelPreferencesDto | null | undefined
+): CodeAgentCapabilitiesDto {
+  if (known && known.agentId !== capabilities.agentId) return capabilities;
+  const target =
+    !known ||
+    (capabilities.modelPreferences &&
+      capabilities.modelPreferences.revision >= known.revision)
+      ? capabilities.modelPreferences
+      : known;
+  if (!target) return capabilities;
+  return {
+    ...capabilities,
+    modelPreferences: target,
+    models: decorateModelsWithPreferences(capabilities.models, target),
+  };
 }
 
 /** 选择器展示顺序：收藏置顶，其次按账号自定义 order，最后保持目录原序 */
