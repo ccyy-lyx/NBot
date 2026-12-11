@@ -2148,6 +2148,95 @@ export function registerCodeRoutes(
     }
   );
 
+  // 6.8 M1 S2：会话状态快照（重连/回前台对账第一跳）
+  app.get(
+    '/api/v1/code/sessions/:id/state',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+
+      const rows = await dbContext.query<{
+        id: string;
+        status: string;
+        active_run_id: string | null;
+        archived_at: Date | string | null;
+        worker_node_id: string;
+        run_id: string | null;
+        run_status: string | null;
+        last_seq: string | number | null;
+        current_tool: string | null;
+        run_started_at: Date | string | null;
+        run_ended_at: Date | string | null;
+        last_event_seq: string | number | null;
+        pending_approvals: string | number;
+        pending_questions: string | number;
+      }>(
+        `SELECT s.id, s.status, s.active_run_id, s.archived_at,
+                p.worker_node_id,
+                r.run_id, r.status AS run_status, r.last_seq,
+                r.current_tool, r.started_at AS run_started_at,
+                r.ended_at AS run_ended_at,
+                (SELECT COALESCE(MAX(seq), 0) FROM code_session_events e
+                  WHERE e.code_session_id = s.id) AS last_event_seq,
+                (SELECT COUNT(*) FROM code_approvals a
+                  WHERE a.code_session_id = s.id AND a.status = 'pending') AS pending_approvals,
+                (SELECT COUNT(*) FROM code_questions q
+                  WHERE q.code_session_id = s.id AND q.status = 'pending') AS pending_questions
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+           LEFT JOIN LATERAL (
+             SELECT run_id, status, last_seq, current_tool, started_at, ended_at
+               FROM code_turn_runs
+              WHERE code_session_id = s.id
+                AND run_id = s.active_run_id
+              ORDER BY started_at DESC
+              LIMIT 1
+           ) r ON TRUE
+          WHERE s.id = $1`,
+        [id]
+      );
+      const row = rows[0];
+      if (!row) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+
+      return createSuccess({
+        session: {
+          id: row.id,
+          status: row.status,
+          activeRunId: row.active_run_id,
+          archivedAt: row.archived_at,
+          workerNodeId: row.worker_node_id,
+        },
+        activeRun: row.run_id
+          ? {
+              runId: row.run_id,
+              status: row.run_status ?? 'running',
+              lastSeq: Number(row.last_seq ?? 0),
+              currentTool: row.current_tool,
+              startedAt: row.run_started_at,
+              endedAt: row.run_ended_at,
+            }
+          : null,
+        lastEventSeq: Number(row.last_event_seq ?? 0),
+        pendingApprovals: Number(row.pending_approvals ?? 0),
+        pendingQuestions: Number(row.pending_questions ?? 0),
+        worker: {
+          online: workerHub.isOnline(),
+          state: workerHub.getConnectionState(),
+          graceMs: workerHub.getGraceMs(),
+          graceRemainingMs: workerHub.getGraceRemainingMs(),
+        },
+      });
+    }
+  );
+
   // 6.9 O10：运行中发送的 Hub 持久队列（刷新/换端不丢；幂等键与消息发送共用）
   app.get(
     '/api/v1/code/sessions/:id/send-queue',

@@ -1202,6 +1202,48 @@ export class WorkerHub {
           );
         }
       }
+
+      // M1 S2：每个带 runId 的持久事件都刷新运行快照，供重连/断线对账读取。
+      const runIdForSnapshot =
+        typeof payload.runId === 'string'
+          ? payload.runId.slice(0, 128)
+          : null;
+      if (runIdForSnapshot) {
+        const runStatus =
+          kind === 'done' ? 'done' : kind === 'error' ? 'error' : 'running';
+        const currentTool =
+          kind === 'tool_call' && safeToolMeta?.name
+            ? safeToolMeta.name.slice(0, 512)
+            : null;
+        await tx.query(
+          `INSERT INTO code_turn_runs
+             (code_session_id, worker_node_id, run_id, status, last_seq, current_tool, started_at, ended_at)
+           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, $4::bigint, $5::text, NOW(),
+                  CASE WHEN $3::varchar IN ('done', 'error') THEN NOW() ELSE NULL END
+             FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+            WHERE s.id = $1::uuid
+           ON CONFLICT (code_session_id, run_id) DO UPDATE
+             SET status = EXCLUDED.status,
+                 last_seq = GREATEST(code_turn_runs.last_seq, EXCLUDED.last_seq),
+                 current_tool = COALESCE(EXCLUDED.current_tool, code_turn_runs.current_tool),
+                 ended_at = CASE
+                   WHEN EXCLUDED.status IN ('done', 'error') THEN NOW()
+                   ELSE code_turn_runs.ended_at
+                 END`,
+          [sessionId, runIdForSnapshot, runStatus, seq, currentTool]
+        );
+        await tx.query(
+          `UPDATE code_sessions
+              SET active_run_id = CASE
+                    WHEN $2::varchar IN ('done', 'error') THEN NULL
+                    ELSE $1::varchar
+                  END,
+                  updated_at = NOW()
+            WHERE id = $3::uuid`,
+          [runIdForSnapshot, runStatus, sessionId]
+        );
+      }
       return { seq, inserted };
     });
 

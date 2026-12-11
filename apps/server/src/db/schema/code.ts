@@ -51,6 +51,8 @@ export const codeSessions = pgTable('code_sessions', {
     .notNull()
     .default('auto'),
   status: varchar('status', { length: 24 }).notNull().default('idle'),
+  /** M1 S2：当前运行轮次；终态时清空，供重连对账 */
+  activeRunId: varchar('active_run_id', { length: 128 }),
   externalSessionRef: varchar('external_session_ref', { length: 128 }),
   permissionMode: varchar('permission_mode', { length: 16 })
     .notNull()
@@ -259,4 +261,20 @@ export const codeSendQueue = pgTable('code_send_queue', {
   error: text('error'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** M1 S2：运行轮次快照（断线续跑/重连对账的事实来源） */
+export const codeTurnRuns = pgTable('code_turn_runs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  workerNodeId: uuid('worker_node_id').notNull(),
+  runId: varchar('run_id', { length: 128 }).notNull(),
+  status: varchar('status', { length: 24 }).notNull().default('running'),
+  lastSeq: bigint('last_seq', { mode: 'number' }).notNull().default(0),
+  currentTool: text('current_tool'),
+  errorReason: text('error_reason'),
+  startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+  endedAt: timestamp('ended_at', { withTimezone: true }),
 });

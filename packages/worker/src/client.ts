@@ -1004,7 +1004,7 @@ export class WorkerClient {
           doneEmitted = true;
           accumulated = ev.content || accumulated;
         }
-        this.emitNativeEvent(params.sessionId, ev, session.externalRef);
+        this.emitNativeEvent(params.sessionId, ev, session.externalRef, runId);
       }
       if (!doneEmitted && !params.signal.aborted) {
         this.sendRaw({
@@ -1039,7 +1039,8 @@ export class WorkerClient {
   private emitNativeEvent(
     sessionId: string,
     ev: AgentEvent,
-    externalSessionRef: string
+    externalSessionRef: string,
+    runId: string
   ): void {
     // 文本/思考是增量流：在 Worker 侧补累计 offset，Hub/Web 可据此校验乱序与丢包。
     // providerItemId 缺失时退化到会话级 key，保证旧 runtime 也能有 offset。
@@ -1067,7 +1068,7 @@ export class WorkerClient {
         diffText: event.diffText,
         commandText: event.commandText,
         payload: event.payload,
-        runId: event.runId,
+        runId: event.runId ?? runId,
         providerItemId: event.providerItemId,
         itemId: event.providerItemId ?? undefined,
         offset: event.offset,

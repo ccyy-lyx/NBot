@@ -521,6 +521,43 @@ export interface CodeQueuedSendDto {
   createdAt: string;
 }
 
+/** M1 S2：运行轮次快照（断线续跑/重连对账） */
+export interface CodeTurnRunSnapshotDto {
+  runId: string;
+  status:
+    | 'running'
+    | 'waiting_approval'
+    | 'waiting_question'
+    | 'done'
+    | 'error'
+    | 'interrupted';
+  lastSeq: number;
+  currentTool: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+}
+
+/** M1 S2：会话状态快照，客户端重连/回前台对账的第一跳 */
+export interface CodeSessionStateDto {
+  session: {
+    id: string;
+    status: CodeSessionStatus;
+    activeRunId: string | null;
+    archivedAt: string | null;
+    workerNodeId: string;
+  };
+  activeRun: CodeTurnRunSnapshotDto | null;
+  lastEventSeq: number;
+  pendingApprovals: number;
+  pendingQuestions: number;
+  worker: {
+    online: boolean;
+    state: 'online' | 'reconnecting' | 'offline';
+    graceMs: number;
+    graceRemainingMs: number;
+  };
+}
+
 /** Code 会话展示结构 */
 export interface CodeSessionDto {
   id: string;
