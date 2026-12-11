@@ -51,18 +51,18 @@
 | S4 | M2 回滚与重启 | Worker 检查/回滚 + 启动加载 | Worker | S1 | 检查更新 RPC 能拉取并切换 GitHub 版本；点回滚后用内置；重启后仍内置；再次检查成功可切回 GitHub；缓存保留；单元测试全绿（黄金样例 20） | 自测通过 | 2026-12-11：`npx vitest run packages/worker/tests/clientWorkflowState.test.ts` → 5 用例通过；`workerCore` / `clientReconnect` / `workflowBundleMount` / `workflowState` 回归通过；worker typecheck 与全仓 lint 通过 |
 | S5 | M2 回滚与重启 | 回滚接口 + GET 同步 + 错误落库 | Hub | S2、S4 | `POST /use-builtin` 可用；Worker 重启后 GET 能同步真实来源；失败检查写入 `last_error`/检查时间；API 测试全绿 | 自测通过 | 2026-12-11：`npx vitest run apps/server/tests/codeWorkflowsGithub.test.ts` → 14 用例通过；server typecheck 与全仓 lint 通过 |
 | S6 | M2 回滚与重启 | 回滚按钮 + 四态展示 + 无权 | Web | S3、S5 | 可回滚；GitHub/缓存/内置/本地四种来源显示正确；空态/报错/家人 403 符合原型；390px 不溢出（黄金样例 20、22） | 自测通过 | 2026-12-11：`npx vitest run apps/web/tests/codeWorkflowGithub.test.tsx` → 12 用例通过；web typecheck 与全仓 lint 通过；390px 真实视觉点检留 S7 |
-| S7 | M3 收口 | 全量回归 + 真机验收 + 文档回写 | 全仓/文档 | S1–S6 | 全量测试通过；真实 GitHub `main` 拉取、断网/404、重启 Worker、回滚重启各跑一遍；清单与交付文档回写 | 待开工 | — |
+| S7 | M3 收口 | 全量回归 + 真机验收 + 文档回写 | 全仓/文档 | S1–S6 | 全量测试通过；真实 GitHub `main` 拉取、断网/404、重启 Worker、回滚重启各跑一遍；清单与交付文档回写 | 待人工测试 | 2026-12-11：`npm test` 90 文件 / 452 用例通过；typecheck / lint / build 通过；真实 GitHub 当前出口 IP 返回 403 限流，成功链路待主力电脑网络复验 |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | `M2 / S6`（M2 三片自测通过，准备 M3/S7） |
-| 当前验收状态 | `自测通过` |
-| 当前关联审查报告状态 | `未触发`（触发 `wf-review` 后记 `通过 / 不通过 + 日期`） |
-| 本轮改动摘要与人工前置项 | S1–S6：GitHub 拉取/状态 + 契约/迁移/检查接口 + 设置页卡片 + Worker 检查/回滚/启动 + Hub 回滚/同步 + Web 回滚/四态；含 M1 审查回修；S7 需真机与 390px 点检 |
-| 已启用外部降级占位 / 遗留说明 | — |
-| 下一轮续跑入口 | `S7` |
+| 最近停机模块与切片 | `M3 / S7`（自动化回归通过；真实 GitHub / 390px / 生产迁移待人工） |
+| 当前验收状态 | `待人工测试` |
+| 当前关联审查报告状态 | `内部自审通过（M1 阻塞/重要、M2 有条件通过的重要项均已回修）` |
+| 本轮改动摘要与人工前置项 | S1–S7 全部实现；人工项：真实 GitHub 成功拉取、Worker 重启缓存/回滚、390px 视觉、生产 PostgreSQL 迁移 |
+| 已启用外部降级占位 / 遗留说明 | 当前出口 IP 被 GitHub 限流（403），真实成功链路待主力电脑网络复验；旧缓存目录本批不自动删除（Q-14） |
+| 下一轮续跑入口 | `S7 人工点检` |
 | 更新日期 | 2026-12-11 |
 
 ---
