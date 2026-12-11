@@ -42,6 +42,7 @@ export function MentionPicker({ bots, visible, onSelect }: MentionPickerProps) {
           }}
         >
           <BotAvatar
+            avatarId={bot.avatarId}
             color={(bot.avatarColor as AvatarColor) ?? 'teal'}
             size={18}
             label={bot.name}
@@ -83,6 +84,7 @@ export function renderContentWithMentions(
             className="inline-flex items-center gap-1 px-1.5 py-0.5 mx-0.5 rounded-full text-xs font-semibold align-baseline bg-white/15"
           >
             <BotAvatar
+              avatarId={matched.avatarId}
               color={(matched.avatarColor as AvatarColor) ?? 'teal'}
               size={14}
               label={matched.name}

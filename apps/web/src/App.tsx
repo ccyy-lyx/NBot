@@ -18,6 +18,7 @@ import {
   type AuthorizedProjectCreateReq,
   type AvatarColor,
   type BareModelOption,
+  type BotAvatarId,
   type BotDto,
   type ChatImageAttachment,
   type ChatMessageDto,
@@ -97,6 +98,7 @@ interface StreamSlot {
   text: string;
   botName?: string;
   botColor?: AvatarColor;
+  botAvatarId?: BotAvatarId;
 }
 
 function makeRetryMsgId(): string {
@@ -1553,6 +1555,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
           typeof p.botColor === 'string'
             ? (p.botColor as AvatarColor)
             : undefined;
+        const botAvatarId =
+          typeof p.botAvatarId === 'string'
+            ? (p.botAvatarId as BotAvatarId)
+            : undefined;
         if (evStreamId !== undefined) {
           latestStreamIdRef.current[convId] = Math.max(
             latestStreamIdRef.current[convId] ?? 0,
@@ -1580,6 +1586,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               text: (resetText ? '' : cur?.text ?? '') + delta,
               botName: botName ?? cur?.botName,
               botColor: botColor ?? cur?.botColor,
+              botAvatarId: botAvatarId ?? cur?.botAvatarId,
             },
           };
         });
@@ -2288,6 +2295,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 id: m.id,
                 name: m.name,
                 avatarColor: m.avatarColor,
+                avatarId: m.avatarId,
               }))
           : undefined;
       items.push({
@@ -2489,6 +2497,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           text: '',
           botName: primaryBot?.name,
           botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
+          botAvatarId: primaryBot?.avatarId ?? undefined,
         },
       }));
     }
@@ -2546,6 +2555,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               text: cur.streamId === ackStreamId ? cur.text : '',
               botName: primaryBot?.name,
               botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
+              botAvatarId: primaryBot?.avatarId ?? undefined,
             },
           };
         });
@@ -3094,6 +3104,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               streamingText={slot?.text ?? ''}
               streamingBotName={slot?.botName}
               streamingBotColor={slot?.botColor}
+              streamingBotAvatarId={slot?.botAvatarId}
               draft={draft}
               onDraftChange={(next) =>
                 setDraftByConv((prev) => ({ ...prev, [cid]: next }))

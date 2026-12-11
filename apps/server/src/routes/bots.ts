@@ -11,6 +11,7 @@ import {
   ErrorCode,
   UuidSchema,
   type AvatarColor,
+  type BotAvatarId,
   type BotDto,
   type BotVisibility,
 } from '@nbot/shared';
@@ -25,6 +26,7 @@ export interface BotDbRow {
   name: string;
   role_desc: string;
   avatar_color: AvatarColor;
+  avatar_id: BotAvatarId | null;
   system_prompt: string;
   visibility: BotVisibility;
   provider_id: string | null;
@@ -41,6 +43,7 @@ export function toBotDto(row: BotDbRow): BotDto {
     name: row.name,
     roleDesc: row.role_desc,
     avatarColor: row.avatar_color,
+    avatarId: row.avatar_id,
     systemPrompt: row.system_prompt,
     visibility: row.visibility,
     providerId: row.provider_id,
@@ -93,11 +96,11 @@ export function registerBotRoutes(
       const isOwner = request.authUser!.role === 'owner';
       const rows = isOwner
         ? await dbContext.query<BotDbRow & Record<string, unknown>>(
-            `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+            `SELECT id, name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
              FROM bots WHERE archived_at IS NULL ORDER BY created_at ASC`
           )
         : await dbContext.query<BotDbRow & Record<string, unknown>>(
-            `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+            `SELECT id, name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
              FROM bots WHERE archived_at IS NULL AND visibility = 'family_shared' ORDER BY created_at ASC`
           );
 
@@ -126,13 +129,14 @@ export function registerBotRoutes(
       await assertProviderExists(dbContext, body.providerId);
 
       const rows = await dbContext.query<BotDbRow & Record<string, unknown>>(
-        `INSERT INTO bots (name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
-         RETURNING id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at`,
+        `INSERT INTO bots (name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+         RETURNING id, name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at`,
         [
           body.name,
           body.roleDesc,
           body.avatarColor,
+          body.avatarId ?? null,
           body.systemPrompt,
           body.visibility,
           body.providerId ?? null,
@@ -154,7 +158,7 @@ export function registerBotRoutes(
       const body = BotPatchReqSchema.parse(request.body);
 
       const existing = await dbContext.query<BotDbRow & Record<string, unknown>>(
-        `SELECT id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
+        `SELECT id, name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at
          FROM bots WHERE id = $1 AND archived_at IS NULL`,
         [id]
       );
@@ -178,18 +182,20 @@ export function registerBotRoutes(
          SET name = $1,
              role_desc = $2,
              avatar_color = $3,
-             system_prompt = $4,
-             visibility = $5,
-             provider_id = $6,
-             model_name = $7,
-             capabilities = $8::jsonb,
+             avatar_id = $4,
+             system_prompt = $5,
+             visibility = $6,
+             provider_id = $7,
+             model_name = $8,
+             capabilities = $9::jsonb,
              updated_at = NOW()
-         WHERE id = $9
-         RETURNING id, name, role_desc, avatar_color, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at`,
+         WHERE id = $10
+         RETURNING id, name, role_desc, avatar_color, avatar_id, system_prompt, visibility, provider_id, model_name, capabilities, archived_at, created_at, updated_at`,
         [
           body.name ?? cur.name,
           body.roleDesc ?? cur.role_desc,
           body.avatarColor ?? cur.avatar_color,
+          body.avatarId !== undefined ? body.avatarId : cur.avatar_id,
           body.systemPrompt ?? cur.system_prompt,
           nextVisibility,
           body.providerId !== undefined ? body.providerId : cur.provider_id,

@@ -402,7 +402,12 @@ export function Sidebar({
       onClick={() => onSelectBot?.(bot)}
       className="w-full flex items-center gap-2 text-left px-2.5 py-2 rounded-xl cursor-pointer hover:opacity-90"
     >
-      <BotAvatar color={bot.avatarColor} size={26} label={bot.name} />
+      <BotAvatar
+        avatarId={bot.avatarId}
+        color={bot.avatarColor}
+        size={26}
+        label={bot.name}
+      />
       <div className="min-w-0 flex-1">
         <div className="text-xs font-semibold truncate">{bot.name}</div>
         <div
