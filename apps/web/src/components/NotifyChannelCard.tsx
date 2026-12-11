@@ -4,7 +4,7 @@
  * 1) 管理 ntfy / 飞书 / 企微 / 通用 Webhook 备用提醒（加密存储、脱敏展示、报错不阻塞主审批）；
  * 2) 绑定本地 coding_flow 源目录并支持「一键刷新内置工作流」（缺核心文件保留旧副本并报明缺失原因）。
  */
-import { Bell, Eye, Github, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Bell, Eye, Github, Plus, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type {
   NotifyChannelDto,
@@ -60,11 +60,12 @@ export function NotifyChannelCard({
   const [sourcePath, setSourcePath] = useState('../AICodingWorkFlow/coding_flow');
   const [refreshingWf, setRefreshingWf] = useState(false);
   const [checkingGithub, setCheckingGithub] = useState(false);
+  const [usingBuiltin, setUsingBuiltin] = useState(false);
   const [wfNotice, setWfNotice] = useState<string | null>(null);
   const [wfError, setWfError] = useState<string | null>(null);
   const [injectOpen, setInjectOpen] = useState(false);
 
-  const workflowBusy = refreshingWf || checkingGithub;
+  const workflowBusy = refreshingWf || checkingGithub || usingBuiltin;
   const workflowSourceKind: WorkflowSourceKind =
     workflowBundle?.sourceKind ?? 'builtin';
   const workflowSourceLabel =
@@ -138,6 +139,27 @@ export function NotifyChannelCard({
       );
     } finally {
       setCheckingGithub(false);
+    }
+  };
+
+  const handleUseBuiltin = async () => {
+    if (workflowBusy) return;
+    setUsingBuiltin(true);
+    setWfNotice(null);
+    setWfError(null);
+    try {
+      const updated = await api.useBuiltinCodeWorkflows();
+      setWorkflowBundle(updated);
+      onWorkflowsChanged?.(updated);
+      setWfNotice(`已回滚到随仓内置（版本 ${updated.bundleVersion}）`);
+    } catch (err) {
+      setWfError(
+        err instanceof ApiClientError
+          ? err.userMessage
+          : '回滚到内置失败，已保留当前版本'
+      );
+    } finally {
+      setUsingBuiltin(false);
     }
   };
 
@@ -298,6 +320,16 @@ export function NotifyChannelCard({
           >
             <Github size={13} />
             <span>{checkingGithub ? '正在检查...' : '从 GitHub 检查更新'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={workflowBusy || workflowSourceKind === 'builtin'}
+            onClick={() => void handleUseBuiltin()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-default"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+          >
+            <RotateCcw size={12} />
+            <span>{usingBuiltin ? '正在回滚...' : '回滚到内置'}</span>
           </button>
           <button
             type="button"

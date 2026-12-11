@@ -1013,6 +1013,14 @@ export class NBotApiClient {
     });
   }
 
+  /** 回滚到随仓内置；Worker 会持久化，重启仍用内置 */
+  public useBuiltinCodeWorkflows(): Promise<WorkflowBundleDto> {
+    return this.request('/api/v1/code/workflows/use-builtin', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  }
+
   public refreshCodeWorkflows(sourcePath?: string): Promise<WorkflowBundleDto> {
     return this.request('/api/v1/code/workflows/refresh', {
       method: 'POST',

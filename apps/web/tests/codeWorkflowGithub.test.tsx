@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   listNotifyChannels: vi.fn(),
   getCodeWorkflows: vi.fn(),
   checkCodeWorkflowsGithub: vi.fn(),
+  useBuiltinCodeWorkflows: vi.fn(),
   refreshCodeWorkflows: vi.fn(),
   upsertNotifyChannel: vi.fn(),
   deleteNotifyChannel: vi.fn(),
@@ -119,6 +120,9 @@ describe('S3/S6 工作流 GitHub 设置卡片', () => {
     expect(
       screen.getByRole('button', { name: /查看注入内容/ })
     ).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: /回滚到内置/ })
+    ).toBeDisabled();
     await user.click(busyButton);
     expect(mocks.checkCodeWorkflowsGithub).toHaveBeenCalledTimes(1);
 
@@ -170,6 +174,55 @@ describe('S3/S6 工作流 GitHub 设置卡片', () => {
       (screen.getByLabelText('本地 coding_flow 源目录') as HTMLInputElement)
         .value
     ).toBe('../AICodingWorkFlow/coding_flow');
+  });
+
+  it('回滚到内置成功并禁用回滚按钮', async () => {
+    const user = userEvent.setup();
+    mocks.getCodeWorkflows.mockResolvedValue(GITHUB_BUNDLE);
+    mocks.useBuiltinCodeWorkflows.mockResolvedValue(BUILTIN_BUNDLE);
+    render(<NotifyChannelCard />);
+
+    await screen.findByText('cf-9679704bc3ba');
+    const rollback = screen.getByRole('button', { name: /回滚到内置/ });
+    expect(rollback).not.toBeDisabled();
+    await user.click(rollback);
+
+    expect(await screen.findByText(/已回滚到随仓内置/)).toBeTruthy();
+    expect(screen.getByText('随仓内置')).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: /回滚到内置/ })
+    ).toBeDisabled();
+  });
+
+  it('内置状态默认禁用回滚按钮', async () => {
+    mocks.getCodeWorkflows.mockResolvedValue(BUILTIN_BUNDLE);
+    render(<NotifyChannelCard />);
+    expect(await screen.findByText('随仓内置')).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: /回滚到内置/ })
+    ).toBeDisabled();
+  });
+
+  it('回滚失败保留 GitHub 版本并显示原因', async () => {
+    const user = userEvent.setup();
+    mocks.getCodeWorkflows.mockResolvedValue(GITHUB_BUNDLE);
+    mocks.useBuiltinCodeWorkflows.mockRejectedValue(
+      new ApiClientError(400, {
+        code: 'VALIDATION_ERROR',
+        message: 'rollback failed',
+        userMessage: '回滚随仓内置工作流失败，已保留当前版本',
+      })
+    );
+    render(<NotifyChannelCard />);
+
+    await screen.findByText('cf-9679704bc3ba');
+    await user.click(screen.getByRole('button', { name: /回滚到内置/ }));
+
+    expect(
+      await screen.findByText(/回滚随仓内置工作流失败/)
+    ).toBeTruthy();
+    expect(screen.getByText('cf-9679704bc3ba')).toBeTruthy();
+    expect(screen.getByText('GitHub')).toBeTruthy();
   });
 
   it('检查失败保留旧版本并显示人话原因', async () => {
