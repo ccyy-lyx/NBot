@@ -151,14 +151,19 @@ describe('S3/S6 工作流 GitHub 设置卡片', () => {
     expect(screen.getByText('cf-9679704bc3ba')).toBeTruthy();
   });
 
-  it('展示本机缓存来源与 SHA', async () => {
+  it('展示本机缓存来源与 SHA，且不覆盖本地输入框', async () => {
     mocks.getCodeWorkflows.mockResolvedValue({
       ...GITHUB_BUNDLE,
       sourceKind: 'cache',
+      sourcePath: 'C:/Users/me/.nbot/workflows/coding_flow/cf-9679704bc3ba',
     });
     render(<NotifyChannelCard />);
     expect(await screen.findByText('本机缓存')).toBeTruthy();
     expect(screen.getByText('main@a5dd882')).toBeTruthy();
+    expect(
+      (screen.getByLabelText('本地 coding_flow 源目录') as HTMLInputElement)
+        .value
+    ).toBe('../AICodingWorkFlow/coding_flow');
   });
 
   it('展示本地源目录来源并回填本地路径', async () => {
@@ -244,6 +249,34 @@ describe('S3/S6 工作流 GitHub 设置卡片', () => {
 
     expect(await screen.findByText(/网络超时/)).toBeTruthy();
     expect(screen.getByText('cf-9679704bc3ba')).toBeTruthy();
+  });
+
+  it('检查失败后重新读取 DTO，更新时间与错误不留在旧值', async () => {
+    const user = userEvent.setup();
+    mocks.getCodeWorkflows
+      .mockResolvedValueOnce(GITHUB_BUNDLE)
+      .mockResolvedValueOnce({
+        ...GITHUB_BUNDLE,
+        bundleVersion: 'cf-after-failed-check',
+        lastCheckedAt: '2026-12-11T11:00:00.000Z',
+        lastError: '网络超时（15 秒），已保留当前版本',
+      });
+    mocks.checkCodeWorkflowsGithub.mockRejectedValue(
+      new ApiClientError(400, {
+        code: 'VALIDATION_ERROR',
+        message: 'timeout',
+        userMessage: '网络超时（15 秒），已保留当前版本',
+      })
+    );
+    render(<NotifyChannelCard />);
+
+    await screen.findByText('cf-9679704bc3ba');
+    await user.click(
+      screen.getByRole('button', { name: /从 GitHub 检查更新/ })
+    );
+
+    expect(await screen.findByText('cf-after-failed-check')).toBeTruthy();
+    expect(screen.getByText(/网络超时/)).toBeTruthy();
   });
 
   it('内置空态显示尚未检查，且不把内置路径写进本地输入框', async () => {

@@ -235,14 +235,17 @@ export class WorkerClient {
     return this.workflowState;
   }
 
-  /** 状态落盘失败不阻塞主流程；下次启动会按旧状态回退内置 */
-  private persistWorkflowState(state: ActiveWorkflowState): void {
+  /** 写盘成功后才切换内存状态；写盘失败抛错，由调用方保留旧 bundle/state */
+  private writeWorkflowState(state: ActiveWorkflowState): void {
+    writeActiveWorkflowState(state);
     this.workflowState = state;
-    try {
-      writeActiveWorkflowState(state);
-    } catch {
-      // 启动/检查不因状态文件写入失败而中断
-    }
+  }
+
+  private stateWriteError(): GithubWorkflowError {
+    return new GithubWorkflowError(
+      'GITHUB_WORKFLOW_STATE_WRITE_FAILED',
+      '工作流状态写入失败，已保留当前版本'
+    );
   }
 
   /**
@@ -282,13 +285,17 @@ export class WorkerClient {
             `缓存校验失败：${loaded.reason}`
           );
         }
-        this.bundle = loaded.bundle;
         const state = makeGithubWorkflowState(
           loaded.bundle,
           checkedAt,
           `main@${snapshot.commitSha.slice(0, 7)}`
         );
-        this.persistWorkflowState(state);
+        try {
+          this.writeWorkflowState(state);
+        } catch {
+          throw this.stateWriteError();
+        }
+        this.bundle = loaded.bundle;
         return { state, skills: this.bundle.skills };
       } finally {
         try {
@@ -298,6 +305,13 @@ export class WorkerClient {
         }
       }
     } catch (err) {
+      // 状态写盘失败直接上抛，避免误报“检查/回滚成功”
+      if (
+        err instanceof GithubWorkflowError &&
+        err.code === 'GITHUB_WORKFLOW_STATE_WRITE_FAILED'
+      ) {
+        throw err;
+      }
       const message =
         err instanceof GithubWorkflowError
           ? err.message
@@ -305,11 +319,15 @@ export class WorkerClient {
             ? err.message
             : '从 GitHub 检查更新失败，请稍后重试，已保留当前版本';
       // 失败只更新检查时间与原因，保留当前来源/版本
-      this.persistWorkflowState({
-        ...this.workflowState,
-        checkedAt,
-        lastError: message,
-      });
+      try {
+        this.writeWorkflowState({
+          ...this.workflowState,
+          checkedAt,
+          lastError: message,
+        });
+      } catch {
+        throw this.stateWriteError();
+      }
       throw new GithubWorkflowError(
         err instanceof GithubWorkflowError
           ? err.code
@@ -326,16 +344,26 @@ export class WorkerClient {
     state: ActiveWorkflowState;
     skills: LoadedWorkflowBundle['skills'];
   } {
+    if (this.workflowCheckInFlight) {
+      throw new GithubWorkflowError(
+        'GITHUB_WORKFLOW_CHECK_IN_PROGRESS',
+        '正在检查工作流更新，请稍候'
+      );
+    }
     const result = validateAndLoadWorkflowBundle(resolveBuiltinCodingFlowDir());
     if (!result.ok) {
       throw new Error(`随仓内置工作流不可用：${result.reason}`);
     }
-    this.bundle = result.bundle;
     const state = makeBuiltinWorkflowState(
       result.bundle,
       new Date().toISOString()
     );
-    this.persistWorkflowState(state);
+    try {
+      this.writeWorkflowState(state);
+    } catch {
+      throw this.stateWriteError();
+    }
+    this.bundle = result.bundle;
     return { state, skills: this.bundle.skills };
   }
 
@@ -1107,6 +1135,15 @@ export class WorkerClient {
         return;
       }
       if (method === 'workflow.refresh') {
+        if (this.workflowCheckInFlight) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: '正在检查工作流更新，请稍候',
+          });
+          return;
+        }
         const sourcePath =
           typeof params.sourcePath === 'string' && params.sourcePath.trim()
             ? params.sourcePath.trim()
@@ -1122,13 +1159,23 @@ export class WorkerClient {
           });
           return;
         }
-        // 全量必备文件核验通过后才原子切换内存副本，并记录本地来源
-        this.bundle = result.bundle;
+        // 先写盘再切换内存；写盘失败时保留旧 bundle，不误报成功
         const state = makeLocalWorkflowState(
           result.bundle,
           new Date().toISOString()
         );
-        this.persistWorkflowState(state);
+        try {
+          this.writeWorkflowState(state);
+        } catch {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: '工作流状态写入失败，已保留当前版本',
+          });
+          return;
+        }
+        this.bundle = result.bundle;
         this.sendRaw({
           type: 'rpc.response',
           reqId,

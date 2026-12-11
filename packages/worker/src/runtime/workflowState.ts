@@ -182,9 +182,10 @@ export function writeActiveWorkflowState(
   try {
     fs.renameSync(temp, target);
   } catch {
-    // Windows 下目标已存在时 rename 可能失败，退化为覆盖写并清理临时文件
-    fs.copyFileSync(temp, target);
-    fs.rmSync(temp, { force: true });
+    // Windows 下目标已存在时 rename 可能失败；先移除旧文件再原子替换。
+    // 若移除后替换仍失败，保留临时文件并抛错，由调用方明确提示，不写半截 JSON。
+    fs.rmSync(target, { force: true });
+    fs.renameSync(temp, target);
   }
 }
 

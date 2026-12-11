@@ -169,6 +169,32 @@ describe('S1/S4 本机工作流启动状态', () => {
     expect(broken.warning).toContain('本地工作流源目录不可用');
   });
 
+  it('local 相对路径启动时会解析为绝对路径', () => {
+    const home = makeDir('home');
+    const relativeDir = path.join('tmp', `nbot-workflow-relative-${Date.now()}`);
+    const local = path.resolve(relativeDir);
+    fs.mkdirSync(local, { recursive: true });
+    createWorkflowFixture(local);
+    try {
+      writeState(home, {
+        sourceKind: 'local',
+        bundleVersion: 'cf-local',
+        sourcePath: relativeDir,
+        upstreamRef: null,
+        checkedAt: '2026-12-11T10:30:00.000Z',
+        lastError: null,
+      });
+      const result = loadStartupWorkflow({ nbotHome: home });
+      expect(result.state.sourceKind).toBe('local');
+      expect(path.isAbsolute(result.bundle.sourcePath)).toBe(true);
+      expect(result.bundle.sourcePath.toLowerCase()).toBe(
+        local.toLowerCase()
+      );
+    } finally {
+      removeDir(local);
+    }
+  });
+
   it('builtin 状态会用当前内置版本纠正旧版本号', () => {
     const home = makeDir('home');
     writeState(home, {

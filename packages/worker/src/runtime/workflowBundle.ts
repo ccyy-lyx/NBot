@@ -120,7 +120,8 @@ function isInsideRoot(root: string, candidate: string): boolean {
 }
 
 /** 校验工作流版本目录名；拒绝 ..、绝对路径、盘符与 Windows 尾随点 */
-function assertSafeBundleVersion(rawVersion: string): string {  if (typeof rawVersion !== 'string') {
+function assertSafeBundleVersion(rawVersion: string): string {
+  if (typeof rawVersion !== 'string') {
     throw new WorkflowBundleError(
       'WORKFLOW_BUNDLE_INVALID_VERSION',
       '工作流版本号不合法：必须为字符串'

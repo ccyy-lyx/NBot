@@ -198,7 +198,7 @@ export function validateAndLoadWorkflowBundle(
   return {
     ok: true,
     bundle: {
-      sourcePath: sourceDir,
+      sourcePath: absDir,
       bundleVersion,
       skills,
       agentsMd,

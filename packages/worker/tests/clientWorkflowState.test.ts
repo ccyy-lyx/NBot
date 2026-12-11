@@ -137,16 +137,23 @@ describe('S4 Worker 工作流启动/回滚/检查', () => {
     expect(result.state.upstreamRef).toBe(`main@${COMMIT_SHA.slice(0, 7)}`);
     expect(result.skills).toHaveLength(10);
     expect(result.state.bundleVersion).toBe(client.getBundle().bundleVersion);
+    const cacheDir = path.join(
+      process.env.NBOT_HOME as string,
+      'workflows',
+      'coding_flow',
+      result.state.bundleVersion
+    );
+    expect(fs.existsSync(cacheDir)).toBe(true);
+    const cacheRoot = path.join(
+      process.env.NBOT_HOME as string,
+      'workflows',
+      'coding_flow'
+    );
     expect(
-      fs.existsSync(
-        path.join(
-          process.env.NBOT_HOME as string,
-          'workflows',
-          'coding_flow',
-          result.state.bundleVersion
-        )
-      )
-    ).toBe(true);
+      fs
+        .readdirSync(cacheRoot)
+        .some((name) => name.startsWith('.github-'))
+    ).toBe(false);
 
     const restarted = createClient();
     expect(restarted.getWorkflowState().sourceKind).toBe('cache');
@@ -156,18 +163,26 @@ describe('S4 Worker 工作流启动/回滚/检查', () => {
     expect(restarted.getBundle().bundleVersion).toBe(
       result.state.bundleVersion
     );
+    expect(fs.existsSync(cacheDir)).toBe(true);
   });
 
-  it('回滚内置后重启仍内置，再次检查可切回 GitHub', async () => {
+  it('回滚内置后缓存保留，重启仍内置，再次检查可切回 GitHub', async () => {
     const source = makeDir('source');
     createWorkflowFixture(source);
     const files = readFiles(source);
     vi.stubGlobal('fetch', fakeGithubFetch(files));
 
     const client = createClient();
-    await client.checkGithubWorkflow();
+    const checked = await client.checkGithubWorkflow();
+    const cacheDir = path.join(
+      process.env.NBOT_HOME as string,
+      'workflows',
+      'coding_flow',
+      checked.state.bundleVersion
+    );
     client.useBuiltinWorkflow();
     expect(client.getWorkflowState().sourceKind).toBe('builtin');
+    expect(fs.existsSync(cacheDir)).toBe(true);
 
     const afterRollback = createClient();
     expect(afterRollback.getWorkflowState().sourceKind).toBe('builtin');
@@ -198,6 +213,41 @@ describe('S4 Worker 工作流启动/回滚/检查', () => {
     const restarted = createClient();
     expect(restarted.getWorkflowState().sourceKind).toBe('builtin');
     expect(restarted.getWorkflowState().lastError).toContain('回退');
+  });
+
+  it('状态文件不可写时检查失败且不切换 bundle', async () => {
+    const statePath = activeStatePath();
+    fs.mkdirSync(statePath, { recursive: true });
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFiles(source);
+    vi.stubGlobal('fetch', fakeGithubFetch(files));
+
+    const client = createClient();
+    const before = client.getBundle().bundleVersion;
+    await expect(client.checkGithubWorkflow()).rejects.toThrow(
+      '状态写入失败'
+    );
+    expect(client.getWorkflowState().sourceKind).toBe('builtin');
+    expect(client.getBundle().bundleVersion).toBe(before);
+  });
+
+  it('检查进行中回滚会被拒绝', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFiles(source);
+    let releaseGate: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    vi.stubGlobal('fetch', fakeGithubFetch(files, gate));
+
+    const client = createClient();
+    const first = client.checkGithubWorkflow();
+    expect(() => client.useBuiltinWorkflow()).toThrow('正在检查工作流更新');
+    releaseGate();
+    const result = await first;
+    expect(result.state.sourceKind).toBe('github');
   });
 
   it('同一时刻只允许一个 GitHub 检查', async () => {

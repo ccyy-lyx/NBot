@@ -545,6 +545,52 @@ describe('S1 GitHub 工作流拉取', () => {
     );
   });
 
+  it('受管文件数量超过 500 时拒绝', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFixtureFiles(source);
+    const entries = treeFromFiles(files);
+    const extras = Array.from({ length: 500 }, (_, index) => ({
+      path: `.agents/dummy-${index}.md`,
+      type: 'blob',
+      mode: '100644',
+      size: 0,
+    }));
+    await expectGithubError(
+      fetchGithubWorkflowSnapshot({
+        fetchImpl: makeFetch(files, { treeEntries: [...entries, ...extras] }),
+      }),
+      'GITHUB_WORKFLOW_TOO_MANY_FILES'
+    );
+  });
+
+  it('总大小 5MB 按实际流式累计字节生效', async () => {
+    const source = makeDir('source');
+    createWorkflowFixture(source);
+    const files = readFixtureFiles(source);
+    const entries = treeFromFiles(files);
+    const bigFiles = new Map(files);
+    const bigEntries = [...entries];
+    for (let index = 0; index < 3; index += 1) {
+      const rel = `.agents/total-${index}.md`;
+      bigFiles.set(rel, 'x'.repeat(2 * 1024 * 1024));
+      bigEntries.push({
+        path: rel,
+        type: 'blob',
+        mode: '100644',
+        size: 10,
+      });
+    }
+    await expectGithubError(
+      fetchGithubWorkflowSnapshot({
+        fetchImpl: makeFetch(bigFiles, { treeEntries: bigEntries }),
+        maxBytes: 5 * 1024 * 1024,
+        maxFileBytes: 3 * 1024 * 1024,
+      }),
+      'GITHUB_WORKFLOW_TOO_LARGE'
+    );
+  });
+
   it('同内容 LF / CRLF / BOM 生成同一缓存版本', async () => {
     const lfSource = makeDir('lf');
     const crlfSource = makeDir('crlf');

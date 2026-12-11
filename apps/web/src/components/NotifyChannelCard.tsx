@@ -137,6 +137,15 @@ export function NotifyChannelCard({
           ? err.userMessage
           : '从 GitHub 检查更新失败，已保留当前版本'
       );
+      // 服务端已写入新的 lastCheckedAt/lastError；失败后重新读一次，避免时间停在旧值
+      try {
+        const latest = await api.getCodeWorkflows();
+        if (latest && Array.isArray(latest.skills)) {
+          setWorkflowBundle(latest);
+        }
+      } catch {
+        // 保留当前显示，不覆盖已展示的错误
+      }
     } finally {
       setCheckingGithub(false);
     }

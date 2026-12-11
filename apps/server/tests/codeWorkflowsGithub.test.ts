@@ -282,6 +282,10 @@ describe('S2/S5 工作流 GitHub 接口', () => {
     expect(second.statusCode).toBe(409);
     expect(second.json().error.userMessage).toContain('正在处理');
 
+    // 检查进行中 GET 不做 Worker 同步，避免用旧状态覆盖
+    const during = await getWorkflow(app, ownerToken);
+    expect(during.sourceKind).toBe('builtin');
+
     resolveRpc({
       state: SUCCESS_STATE,
       skills: [...BUILTIN_WORKFLOW_SKILLS],
@@ -347,6 +351,62 @@ describe('S2/S5 工作流 GitHub 接口', () => {
     const fallback = await getWorkflow(app, ownerToken);
     expect(fallback.sourceKind).toBe('cache');
     expect(fallback.bundleVersion).toBe(SUCCESS_STATE.bundleVersion);
+  });
+
+  it('GET 同步对 Worker lastError 脱敏，不把绝对路径写回设置页', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    vi.spyOn(app.workerHub, 'callWorkerRpc').mockResolvedValue({
+      state: {
+        ...SUCCESS_STATE,
+        sourceKind: 'cache',
+        lastError:
+          "指定的工作流源目录不存在或无法访问：C:\\Users\\张三\\secret\\coding_flow",
+      },
+      skills: [...BUILTIN_WORKFLOW_SKILLS],
+    });
+
+    const dto = await getWorkflow(app, ownerToken);
+    expect(dto.lastError).not.toContain('C:\\Users');
+    expect(dto.lastError).not.toContain('张三');
+    expect(dto.lastError).toContain('已保留当前版本');
+  });
+
+  it('check 成功但缺 upstreamRef 时按失败处理', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    vi.spyOn(app.workerHub, 'callWorkerRpc').mockResolvedValue({
+      state: { ...SUCCESS_STATE, upstreamRef: null },
+      skills: [...BUILTIN_WORKFLOW_SKILLS],
+    });
+
+    const res = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/check-github',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json().error.userMessage).toContain('不完整');
+  });
+
+  it('本地刷新失败时错误也走脱敏，不直出源目录路径', async () => {
+    const { bundle: app, ownerToken } = await setupApp();
+    vi.spyOn(app.workerHub, 'isOnline').mockReturnValue(true);
+    vi.spyOn(app.workerHub, 'callWorkerRpc').mockRejectedValue(
+      new Error("ENOENT: no such file or directory, open 'C:\\Users\\张三\\x'")
+    );
+
+    const res = await app.app.inject({
+      method: 'POST',
+      url: '/api/v1/code/workflows/refresh',
+      headers: OWNER_TOKEN_HEADER(ownerToken),
+      payload: { sourcePath: '../AICodingWorkFlow/coding_flow' },
+    });
+    expect(res.statusCode).toBe(400);
+    const message = res.json().error.userMessage as string;
+    expect(message).not.toContain('ENOENT');
+    expect(message).not.toContain('C:\\Users');
+    expect(message).toContain('已保留当前版本');
   });
 
   it('回滚到内置成功，来源/上游/错误同步更新', async () => {

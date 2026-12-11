@@ -120,7 +120,7 @@ function parseWorkerWorkflowState(
       : new Date().toISOString();
   const lastError =
     typeof state.lastError === 'string' && state.lastError.trim()
-      ? state.lastError.slice(0, 2000)
+      ? humanWorkflowError(new Error(state.lastError))
       : null;
   return {
     sourcePath: state.sourcePath,
@@ -146,6 +146,11 @@ const WORKFLOW_ERROR_ALLOWED_PREFIXES = [
   '本地工作流',
   '主力电脑',
   '工作流',
+  '从 GitHub',
+  '上次',
+  '本机工作流状态',
+  '随仓内置',
+  '缓存',
 ];
 
 function humanWorkflowError(value: unknown): string {
@@ -159,7 +164,12 @@ function humanWorkflowError(value: unknown): string {
   if (/(ENOENT|EPERM|EACCES|Error:|at\s+\S+\s*\()/.test(message)) {
     return WORKFLOW_ERROR_FALLBACK;
   }
-  if (/[A-Za-z]:\\/.test(message)) return WORKFLOW_ERROR_FALLBACK;
+  // Windows 盘符、POSIX 绝对路径、UNC 路径都不允许出现在设置页
+  if (
+    /(^|[\s：:])([A-Za-z]:[\\/]|\/[^\s/]+\/|\\\\[^\\\s]+\\)/.test(message)
+  ) {
+    return WORKFLOW_ERROR_FALLBACK;
+  }
   if (
     !WORKFLOW_ERROR_ALLOWED_PREFIXES.some((prefix) =>
       message.includes(prefix)
@@ -265,6 +275,9 @@ export function registerCodeWorkflowRoutes(
   guards: AuthGuards,
   workerHub: WorkerHub
 ): void {
+  // Hub 侧工作流变更单飞：检查、回滚、本地刷新共用，防止 GET 同步用旧状态覆盖新状态
+  let workflowMutationInFlight = false;
+
   // 1. 获取 10 项内置工作流元数据列表（仅主人）
   app.get(
     '/api/v1/code/workflows',
@@ -273,7 +286,7 @@ export function registerCodeWorkflowRoutes(
       const current = await ensureWorkflowBundleRow(dbContext);
       // Worker 在线时以 Worker 内存状态为准（重启后可能是 cache/builtin/local），
       // 同步失败/离线则回退 DB 上次状态，不阻塞设置页。
-      if (workerHub.isOnline()) {
+      if (workerHub.isOnline() && !workflowMutationInFlight) {
         try {
           const payload = await workerHub.callWorkerRpc<WorkerWorkflowStatePayload>(
             'workflow.state',
@@ -298,7 +311,6 @@ export function registerCodeWorkflowRoutes(
   );
 
   // 2. 从固定 GitHub 仓库手动检查更新（Worker 直连；成功才切版本，失败保留旧版本并写原因）
-  let workflowMutationInFlight = false;
   app.post(
     '/api/v1/code/workflows/check-github',
     { preHandler: [guards.requireOwner] },
@@ -351,8 +363,13 @@ export function registerCodeWorkflowRoutes(
           payload,
           normalizeSkills(current.skills_json)
         );
-        // 检查更新的成功响应必须明确是 github；缺来源或来源不明一律按失败处理
-        if (!parsed || parsed.sourceKind !== 'github') {
+        // 检查更新的成功响应必须明确是 github 且带合法 main@<sha>；缺字段一律按失败处理
+        if (
+          !parsed ||
+          parsed.sourceKind !== 'github' ||
+          !parsed.upstreamRef ||
+          !/^main@[0-9a-f]{7,64}$/i.test(parsed.upstreamRef)
+        ) {
           const userMessage = '主力电脑返回的工作流状态不完整，已保留当前版本';
           await updateWorkflowCheckFailure(
             dbContext,
@@ -444,55 +461,65 @@ export function registerCodeWorkflowRoutes(
     '/api/v1/code/workflows/refresh',
     { preHandler: [guards.requireOwner] },
     async (request) => {
-      const body = WorkflowRefreshReqSchema.parse(request.body ?? {});
-      const current = await ensureWorkflowBundleRow(dbContext);
-      const targetSourcePath = body.sourcePath ?? current.source_path;
-
-      let refreshed: {
-        sourcePath: string;
-        bundleVersion: string;
-        skills: WorkflowSkillMeta[];
-      };
-      try {
-        refreshed = await workerHub.callWorkerRpc('workflow.refresh', {
-          sourcePath: targetSourcePath,
-        });
-      } catch (err) {
-        if (err instanceof AppError) {
-          throw err;
-        }
+      if (workflowMutationInFlight) {
         throw new AppError({
-          statusCode: 400,
+          statusCode: 409,
           code: ErrorCode.VALIDATION_ERROR,
-          message: err instanceof Error ? err.message : 'Workflow refresh failed',
-          userMessage:
-            err instanceof Error
-              ? err.message
-              : '工作流源目录校验失败，已保留原有内置副本不变',
+          message: 'Workflow mutation already in progress',
+          userMessage: '正在处理工作流更新，请稍候',
         });
       }
+      workflowMutationInFlight = true;
+      try {
+        const body = WorkflowRefreshReqSchema.parse(request.body ?? {});
+        const current = await ensureWorkflowBundleRow(dbContext);
+        const targetSourcePath = body.sourcePath ?? current.source_path;
 
-      const updated = await dbContext.query<BundleStateRow & Record<string, unknown>>(
-        `INSERT INTO workflow_bundle_state
-           (id, source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at)
-         VALUES (1, $1, 'local', $2, NULL, NOW(), NULL, $3::jsonb, NOW())
-         ON CONFLICT (id) DO UPDATE
-           SET source_path = EXCLUDED.source_path,
-               source_kind = 'local',
-               bundle_version = EXCLUDED.bundle_version,
-               upstream_ref = NULL,
-               last_checked_at = NOW(),
-               last_error = NULL,
-               skills_json = EXCLUDED.skills_json,
-               refreshed_at = NOW()
-         RETURNING ${BUNDLE_STATE_COLUMNS}`,
-        [
-          refreshed.sourcePath,
-          refreshed.bundleVersion,
-          JSON.stringify(refreshed.skills),
-        ]
-      );
-      return createSuccess(toBundleDto(updated[0]));
+        let refreshed: {
+          sourcePath: string;
+          bundleVersion: string;
+          skills: WorkflowSkillMeta[];
+        };
+        try {
+          refreshed = await workerHub.callWorkerRpc('workflow.refresh', {
+            sourcePath: targetSourcePath,
+          });
+        } catch (err) {
+          if (err instanceof AppError) {
+            throw err;
+          }
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: err instanceof Error ? err.message : 'Workflow refresh failed',
+            userMessage: humanWorkflowError(err),
+          });
+        }
+
+        const updated = await dbContext.query<BundleStateRow & Record<string, unknown>>(
+          `INSERT INTO workflow_bundle_state
+             (id, source_path, source_kind, bundle_version, upstream_ref, last_checked_at, last_error, skills_json, refreshed_at)
+           VALUES (1, $1, 'local', $2, NULL, NOW(), NULL, $3::jsonb, NOW())
+           ON CONFLICT (id) DO UPDATE
+             SET source_path = EXCLUDED.source_path,
+                 source_kind = 'local',
+                 bundle_version = EXCLUDED.bundle_version,
+                 upstream_ref = NULL,
+                 last_checked_at = NOW(),
+                 last_error = NULL,
+                 skills_json = EXCLUDED.skills_json,
+                 refreshed_at = NOW()
+           RETURNING ${BUNDLE_STATE_COLUMNS}`,
+          [
+            refreshed.sourcePath,
+            refreshed.bundleVersion,
+            JSON.stringify(refreshed.skills),
+          ]
+        );
+        return createSuccess(toBundleDto(updated[0]));
+      } finally {
+        workflowMutationInFlight = false;
+      }
     }
   );
 

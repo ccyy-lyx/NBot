@@ -64,6 +64,7 @@ const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com';
 const DEFAULT_CONCURRENCY = 4;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_MANAGED_FILES = 500;
 const SHA_PATTERN = /^[0-9a-f]{40,64}$/i;
 const WINDOWS_RESERVED_NAME_PATTERN =
   /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
@@ -220,6 +221,11 @@ async function readResponseBuffer(
   if (contentLengthRaw) {
     const contentLength = Number(contentLengthRaw);
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // 取消失败不掩盖大小超限错误
+      }
       throw onTooLarge();
     }
   }
@@ -416,6 +422,12 @@ function parseManagedTreeEntries(rawTree: unknown[]): GithubTreeEntry[] {
     }
 
     const size = typeof entry.size === 'number' && entry.size >= 0 ? entry.size : null;
+    if (byPath.size >= MAX_MANAGED_FILES) {
+      throw new GithubWorkflowError(
+        'GITHUB_WORKFLOW_TOO_MANY_FILES',
+        `上游受管文件超过 ${MAX_MANAGED_FILES} 个上限`
+      );
+    }
     const folded = relativePath.toLowerCase();
     if (byPath.has(relativePath) || foldedPaths.has(folded)) {
       throw new GithubWorkflowError(
