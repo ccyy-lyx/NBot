@@ -23,7 +23,15 @@ type SendCodeMessageResult = Awaited<
 >;
 
 export interface UseCodeSendQueueOptions {
-  api: Pick<NBotApiClient, 'sendCodeMessage'>;
+  api: Pick<NBotApiClient, 'sendCodeMessage'> &
+    Partial<
+      Pick<
+        NBotApiClient,
+        | 'enqueueCodeSendQueue'
+        | 'listCodeSendQueue'
+        | 'deleteCodeSendQueueItem'
+      >
+    >;
   onSent: (
     sessionId: string,
     result: SendCodeMessageResult,
@@ -40,6 +48,8 @@ export interface UseCodeSendQueueResult {
   flush: (sessionId: string) => Promise<SendCodeMessageResult | undefined>;
   /** 用户显式重试失败队首（不跳过、不重排） */
   retry: (sessionId: string) => Promise<SendCodeMessageResult | undefined>;
+  /** O10：从 Hub 持久队列恢复（刷新/换端后调用） */
+  hydrate: (sessionId: string) => Promise<void>;
 }
 
 export function useCodeSendQueue({
@@ -55,20 +65,88 @@ export function useCodeSendQueue({
   bySessionRef.current = bySession;
   const inFlightRef = useRef<Set<string>>(new Set());
 
-  const enqueue = useCallback((sessionId: string, input: EnqueueCodeSendInput) => {
-    const item = createQueuedCodeSend(sessionId, input);
-    setBySession((prev) => ({
-      ...prev,
-      [sessionId]: enqueueQueuedCodeSend(prev[sessionId] ?? [], item),
-    }));
-  }, []);
+  const enqueue = useCallback(
+    (sessionId: string, input: EnqueueCodeSendInput) => {
+      const item = createQueuedCodeSend(sessionId, input);
+      setBySession((prev) => ({
+        ...prev,
+        [sessionId]: enqueueQueuedCodeSend(prev[sessionId] ?? [], item),
+      }));
+      // O10：先本地入队保证交互即时，再异步写 Hub；失败不阻塞发送。
+      void api
+        .enqueueCodeSendQueue?.(sessionId, {
+          content: input.content,
+          clientMsgId: input.clientMsgId,
+          workflowSkill: input.workflowSkill,
+          attachments: input.attachments,
+        })
+        .then((saved) => {
+          setBySession((prev) => ({
+            ...prev,
+            [sessionId]: updateQueuedCodeSend(prev[sessionId] ?? [], item.id, {
+              serverId: saved.id,
+            }),
+          }));
+        })
+        .catch(() => undefined);
+    },
+    [api]
+  );
 
-  const remove = useCallback((sessionId: string, queueItemId: string) => {
-    setBySession((prev) => ({
-      ...prev,
-      [sessionId]: removeQueuedCodeSend(prev[sessionId] ?? [], queueItemId),
-    }));
-  }, []);
+  const remove = useCallback(
+    (sessionId: string, queueItemId: string) => {
+      const target = (bySessionRef.current[sessionId] ?? []).find(
+        (item) => item.id === queueItemId
+      );
+      setBySession((prev) => ({
+        ...prev,
+        [sessionId]: removeQueuedCodeSend(prev[sessionId] ?? [], queueItemId),
+      }));
+      if (target?.serverId) {
+        void api
+          .deleteCodeSendQueueItem?.(sessionId, target.serverId)
+          .catch(() => undefined);
+      }
+    },
+    [api]
+  );
+
+  /** O10：把 Hub 持久队列合并回本地；按 clientMsgId 去重，失败项保持在本地位次 */
+  const hydrate = useCallback(
+    async (sessionId: string) => {
+      if (!api.listCodeSendQueue) return;
+      try {
+        const result = await api.listCodeSendQueue(sessionId);
+        setBySession((prev) => {
+          const current = prev[sessionId] ?? [];
+          const known = new Set(current.map((item) => item.clientMsgId));
+          const restored: QueuedCodeSend[] = result.items
+            .filter(
+              (item) =>
+                !known.has(item.clientMsgId) &&
+                Boolean(item.clientMsgId) &&
+                typeof item.content === 'string'
+            )
+            .map((item) => ({
+              id: item.id,
+              serverId: item.id,
+              sessionId,
+              content: item.content,
+              clientMsgId: item.clientMsgId,
+              attachments: item.attachments,
+              workflowSkill: item.workflowSkill,
+              createdAt: item.createdAt,
+              status: 'queued',
+            }));
+          if (restored.length === 0) return prev;
+          return { ...prev, [sessionId]: [...current, ...restored] };
+        });
+      } catch {
+        // 离线/旧服务端：保留本地队列，不打断使用
+      }
+    },
+    [api]
+  );
 
   const sendHead = useCallback(
     async (sessionId: string, allowRetryFailedHead: boolean) => {
@@ -129,5 +207,5 @@ export function useCodeSendQueue({
     [sendHead]
   );
 
-  return { bySession, enqueue, remove, flush, retry };
+  return { bySession, enqueue, remove, flush, retry, hydrate };
 }

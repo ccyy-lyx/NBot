@@ -82,6 +82,30 @@
   --shadow-pop: 0 16px 42px rgba(0, 0, 0, 0.55);
 }
 
+/* ===== 统一层级基线（O1） =====
+ * 消息内容固定在 0，sticky header 20，popover/dropdown 40–50，modal 60–70，toast 80。
+ * header 与消息区各自建立 stacking context，避免消息里的长代码块/表格压过头部弹层。
+ */
+:root {
+  --z-message: 0;
+  --z-header: 20;
+  --z-popover: 40;
+  --z-modal: 60;
+  --z-toast: 80;
+}
+
+.nbot-layer-header {
+  position: relative;
+  z-index: var(--z-header);
+  isolation: isolate;
+}
+
+.nbot-layer-content {
+  position: relative;
+  z-index: var(--z-message);
+  isolation: isolate;
+}
+
 html,
 body,
 #root {

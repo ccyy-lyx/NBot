@@ -58,6 +58,9 @@ export interface SidebarProps {
   availableBots?: BotDto[];
   /** 侧栏底部「已归档」入口；未传时不渲染 */
   archivedCount?: number;
+  /** Code 模式专用已归档数量与打开回调（O2：固定在账号栏上方） */
+  codeArchivedCount?: number;
+  onOpenCodeArchived?: () => void;
   onToggleTheme: () => void;
   onSelectNav: (nav: 'chat' | 'code' | 'settings') => void;
   onSelectItem: (id: string) => void;
@@ -126,6 +129,8 @@ export function Sidebar({
   items,
   availableBots = [],
   archivedCount = 0,
+  codeArchivedCount = 0,
+  onOpenCodeArchived,
   onToggleTheme,
   onSelectNav,
   onSelectItem,
@@ -705,6 +710,29 @@ export function Sidebar({
           </>
         )}
       </div>
+
+      {/* O2：Code 与 Chat 的「已归档」都固定在滚动区外、账号栏上方；Code 保留 0 徽标现状 */}
+      {isCodeMode && onOpenCodeArchived && (
+        <button
+          type="button"
+          onClick={onOpenCodeArchived}
+          data-nav-action="open-code-archived"
+          className="w-full shrink-0 flex items-center gap-2 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
+          style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+        >
+          <Archive size={13} />
+          <span>已归档</span>
+          <span
+            className="ml-auto rounded-full px-1.5 py-0.5 text-[9.5px] font-bold"
+            style={{
+              backgroundColor: 'var(--subtle-bg)',
+              color: 'var(--text-2)',
+            }}
+          >
+            {codeArchivedCount}
+          </span>
+        </button>
+      )}
 
       {!isCodeMode && onOpenArchived && (
         <button

@@ -14,6 +14,7 @@ import {
   BUILTIN_WORKFLOW_SKILLS,
   CODING_FLOW_REQUIRED_FILES,
   type InjectWorkflowResp,
+  type CodeWorkflowMode,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
   type WorkflowUpgradeCategory,
@@ -216,19 +217,21 @@ export function buildWorkflowWrappedPrompt(params: {
   cwd: string;
   userPrompt: string;
   workflowSkill: WorkflowSkillId;
+  /** O9：native/off 不注入内置规范；缺省 nbot 保持旧行为 */
+  workflowMode?: CodeWorkflowMode;
   bundle: LoadedWorkflowBundle;
 }): {
   finalPrompt: string;
   detectedProjectRules: string[];
   appliedSkill: WorkflowSkillId;
 } {
-  const { cwd, userPrompt, workflowSkill, bundle } = params;
+  const { cwd, userPrompt, workflowSkill, workflowMode = 'nbot', bundle } = params;
 
-  if (workflowSkill === 'none') {
+  if (workflowMode === 'native' || workflowMode === 'off' || workflowSkill === 'none') {
     return {
       finalPrompt: userPrompt,
       detectedProjectRules: [],
-      appliedSkill: 'none',
+      appliedSkill: workflowSkill,
     };
   }
 
@@ -284,6 +287,7 @@ export function buildWorkflowWrappedPrompt(params: {
 export function buildWorkflowInjectionPreview(params: {
   cwd: string;
   workflowSkill: WorkflowSkillId;
+  workflowMode?: CodeWorkflowMode;
   bundle: LoadedWorkflowBundle;
   userPrompt?: string;
 }): {
@@ -297,6 +301,7 @@ export function buildWorkflowInjectionPreview(params: {
     cwd: params.cwd,
     userPrompt: params.userPrompt?.trim() || '（示例任务）',
     workflowSkill: params.workflowSkill,
+    workflowMode: params.workflowMode,
     bundle: params.bundle,
   });
   const sources = [

@@ -32,8 +32,10 @@ export interface ComposerBarProps {
   disabled?: boolean;
   disabledHint?: string;
   placeholder?: string;
-  /** 左侧扩展槽位（用于 S11 工作流下拉或 S8 发起讨论按钮） */
+  /** 左侧扩展槽位（Code 底行左侧：附件；Chat 单行左侧） */
   leftSlot?: ReactNode;
+  /** Code 顶行元信息槽位：工作区 + 工作流（O4） */
+  metaSlot?: ReactNode;
   /** 右侧扩展槽位（用于 Code 的权限 / Agent / 模型胶囊） */
   rightSlot?: ReactNode;
   /** 显式布局：Code 使用两层（输入框独占一行 + 控件行）；缺省为 Chat 单行 */
@@ -53,6 +55,7 @@ export function ComposerBar({
   disabledHint,
   placeholder = '输入消息，或按住说话转文字后确认发送...',
   leftSlot,
+  metaSlot,
   rightSlot,
   customVoiceCapture,
   allowImages = false,
@@ -313,14 +316,22 @@ export function ComposerBar({
       >
         {isCodeLayout ? (
           <>
+            {/* O4：顶行放工作区 + 工作流，中间输入框，底行附件在左、动作固定在右且永不换行 */}
+            {metaSlot ? (
+              <div className="w-full flex items-center gap-1.5 min-w-0 overflow-x-auto pb-0.5">
+                {metaSlot}
+              </div>
+            ) : null}
             {renderTextarea('w-full')}
-            <div className="w-full flex items-end gap-2 flex-wrap">
-              {leftSlot ? <div className="shrink-0 pb-0.5">{leftSlot}</div> : null}
-              {rightSlot ? (
-                <div className="shrink-0 pb-0.5 ml-auto">{rightSlot}</div>
-              ) : null}
-              {voiceButton}
-              {sendButton}
+            <div className="w-full flex items-center gap-1.5 flex-nowrap min-w-0">
+              <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto">
+                {leftSlot ?? null}
+              </div>
+              <div className="shrink-0 flex items-center gap-1.5 min-w-0">
+                {rightSlot ? <div className="min-w-0">{rightSlot}</div> : null}
+                {voiceButton}
+                {sendButton}
+              </div>
             </div>
           </>
         ) : (

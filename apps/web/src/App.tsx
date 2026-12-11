@@ -1108,6 +1108,26 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [activeCodeSessionId, api, codeSessions]
   );
 
+  /** O9：工作流三模式 / 联网三态；保存后下一条消息生效，失败原样抛出由菜单提示 */
+  const handleUpdateCodeSessionModes = useCallback(
+    async (patch: {
+      workflowMode?: import('@nbot/shared').CodeWorkflowMode;
+      webSearchMode?: import('@nbot/shared').CodeWebSearchMode;
+    }) => {
+      if (!activeCodeSessionId) {
+        throw new Error('尚未选择 Code 会话');
+      }
+      const updated = await api.updateCodeSessionSettings(
+        activeCodeSessionId,
+        patch
+      );
+      setCodeSessions((prev) =>
+        prev.map((item) => (item.id === updated.id ? updated : item))
+      );
+    },
+    [activeCodeSessionId, api]
+  );
+
   /** 选择器内收藏/隐藏：复用账号级模型偏好接口与 revision 乐观锁 */
   const handleSaveCodeModelPreferences = useCallback(
     async (
@@ -1151,6 +1171,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
       res: Awaited<ReturnType<NBotApiClient['sendCodeMessage']>>,
       skill: WorkflowSkillId
     ) => {
+      // 旧服务端/异常响应可能缺少 message；不要往消息流塞 undefined 污染渲染。
+      if (!res?.message?.id) return;
       setCodeMessagesBySession((prev) => {
         const list = prev[targetSid] ?? [];
         if (list.some((m) => m.id === res.message.id)) return prev;
@@ -1191,8 +1213,35 @@ export function AppContent({ initialPath }: AppRouterProps) {
     onError: handleQueueSendError,
   });
   // 事件订阅只依赖稳定的 flush 函数与队列快照，避免每次渲染重连 WS
-  const { flush: flushQueuedCodeSend, bySession: codeQueueBySession } =
-    codeSendQueue;
+  const {
+    flush: flushQueuedCodeSend,
+    bySession: codeQueueBySession,
+    hydrate: hydrateQueuedCodeSend,
+  } = codeSendQueue;
+
+  // O10：切换会话时从 Hub 恢复该会话的持久队列；失败不影响本地使用。
+  useEffect(() => {
+    if (activeCodeSessionId) {
+      void hydrateQueuedCodeSend(activeCodeSessionId);
+    }
+  }, [activeCodeSessionId, hydrateQueuedCodeSend]);
+
+  // O10：恢复后若会话已空闲，自动排空队首；运行中仍等待 done/error 再发。
+  useEffect(() => {
+    if (!activeCodeSessionId) return;
+    const session = codeSessions.find(
+      (item) => item.id === activeCodeSessionId
+    );
+    const queued = codeQueueBySession[activeCodeSessionId] ?? [];
+    if (session?.status === 'idle' && queued.length > 0) {
+      void flushQueuedCodeSend(activeCodeSessionId);
+    }
+  }, [
+    activeCodeSessionId,
+    codeSessions,
+    codeQueueBySession,
+    flushQueuedCodeSend,
+  ]);
 
   /** S3：提交原生结构化提问答复；成功后从待决列表移除并保留已回答状态 */
   const handleAnswerCodeQuestion = useCallback(
@@ -1771,7 +1820,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
               };
             });
           }
-          if (kind === 'text') {
+          if (kind === 'capability_update') {
+            const snapshot =
+              typeof p.payload === 'object' && p.payload
+                ? (p.payload as CodeSessionDto['capabilitySnapshot'])
+                : null;
+            if (snapshot) {
+              setCodeSessions((prev) =>
+                prev.map((session) =>
+                  session.id === sid
+                    ? { ...session, capabilitySnapshot: snapshot }
+                    : session
+                )
+              );
+            }
+          } else if (kind === 'text') {
             const state = codeStreamPartsRef.current[sid] ?? createStreamTextState();
             const next = applyStreamTextPart(state, {
               content,
@@ -2379,8 +2442,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 if (target) handleRequestDeleteCodeSession(target);
               }}
               onCopySessionId={handleCopyCodeSessionId}
-              archivedCount={archivedCodeSessions.length}
-              onOpenArchived={handleOpenArchivedCode}
               workerOnline={Boolean(codeStatus?.online)}
             />
           ) : undefined
@@ -2422,6 +2483,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         onRequestRename={handleRequestRename}
         onPinConversation={handlePinConversation}
         archivedCount={archivedConversations.length}
+        codeArchivedCount={archivedCodeSessions.length}
+        onOpenCodeArchived={handleOpenArchivedCode}
         onArchiveConversation={(id) => {
           // 侧栏没有本地错误条，失败提示已由 toast 兜底；这里接住 rejection 防止控制台噪音
           void handleArchiveConversation(id).catch(() => undefined);
@@ -2640,6 +2703,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onUpdateSettings={handleApplyCodeSettings}
               onUpdateModelSettings={handleApplyCodeModelSettings}
+              onUpdateSessionModes={handleUpdateCodeSessionModes}
               onSaveModelPreferences={handleSaveCodeModelPreferences}
               onLoadModelPreferences={handleLoadCodeModelPreferences}
               onLoadCapabilities={handleLoadCodeCapabilities}

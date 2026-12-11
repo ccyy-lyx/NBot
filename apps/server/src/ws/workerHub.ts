@@ -1116,6 +1116,91 @@ export class WorkerHub {
     if (!persisted) return;
     if (isTerminal) this.sessionBuffers.delete(sessionId);
 
+    // O9 / S8：worker 探测到的能力快照落库；失败只影响展示，不阻塞主事件。
+    if (kind === 'capability_update' && payload.payload && typeof payload.payload === 'object') {
+      const snapshot = sanitizeEventPayload(payload.payload) as Record<string, unknown>;
+      const servers = Array.isArray(snapshot.mcpServers) ? snapshot.mcpServers : [];
+      await this.dbContext
+        .query(
+          `UPDATE code_sessions SET capability_snapshot = $2::jsonb, updated_at = NOW()
+           WHERE id = $1`,
+          [sessionId, JSON.stringify(snapshot)]
+        )
+        .catch(() => undefined);
+      await this.dbContext
+        .query(
+          `UPDATE worker_nodes SET mcp_servers = $1::jsonb, updated_at = NOW()
+           WHERE id = (SELECT worker_node_id FROM authorized_projects p
+                       JOIN code_sessions s ON s.project_id = p.id WHERE s.id = $2)`,
+          [JSON.stringify(servers), sessionId]
+        )
+        .catch(() => undefined);
+    }
+
+    // O9 / S11：MCP 终态写一条脱敏审计；started 不写，eventId 幂等。
+    if (kind === 'tool_call' && payload.payload && typeof payload.payload === 'object') {
+      const tool = (payload.payload as Record<string, unknown>).tool;
+      if (tool && typeof tool === 'object' && !Array.isArray(tool)) {
+        const meta = tool as Record<string, unknown>;
+        const status = meta.status;
+        if (
+          meta.kind === 'mcp' &&
+          (status === 'completed' || status === 'failed' || status === 'cancelled')
+        ) {
+          const serverName =
+            typeof meta.server === 'string' ? meta.server.slice(0, 128) : 'unknown';
+          const toolName =
+            typeof meta.name === 'string' ? meta.name.slice(0, 128) : 'unknown';
+          const sessionRows = await this.dbContext.query<{
+            title: string;
+            project_id: string;
+            actor_user_id: string | null;
+          }>(
+            `SELECT s.title, s.project_id,
+                    (SELECT created_by FROM authorized_projects p2 WHERE p2.id = s.project_id) AS actor_user_id
+             FROM code_sessions s WHERE s.id = $1`,
+            [sessionId]
+          );
+          const session = sessionRows[0];
+          const argumentsPreview = capSummaryDetail(
+            redactSensitiveText(
+              typeof meta.argumentsPreview === 'string' ? meta.argumentsPreview : ''
+            )
+          ).text.slice(0, 2000);
+          const resultPreview = capSummaryDetail(
+            redactSensitiveText(
+              typeof meta.resultPreview === 'string' ? meta.resultPreview : ''
+            )
+          ).text.slice(0, 4000);
+          await this.dbContext
+            .query(
+              `INSERT INTO code_mcp_audit
+                 (code_session_id, session_title, project_id, event_id, server_name, tool_name,
+                  risk, status, duration_ms, arguments_preview, result_preview, actor_user_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+               ON CONFLICT (event_id) DO NOTHING`,
+              [
+                sessionId,
+                session?.title ?? '已删除会话',
+                session?.project_id ?? null,
+                eventId,
+                serverName,
+                toolName,
+                meta.risk === 'read' || meta.risk === 'write' ? meta.risk : 'unknown',
+                status,
+                typeof meta.durationMs === 'number' && meta.durationMs >= 0
+                  ? Math.round(meta.durationMs)
+                  : null,
+                argumentsPreview,
+                resultPreview,
+                session?.actor_user_id ?? null,
+              ]
+            )
+            .catch(() => undefined);
+        }
+      }
+    }
+
     // 原生通道回退显式落库，会话徽标与原因随刷新保留
     const eventPayloadObject =
       typeof payload.payload === 'object' && payload.payload

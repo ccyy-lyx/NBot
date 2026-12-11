@@ -46,6 +46,9 @@ export interface AppShellProps {
   onOpenCodeAttention?: () => void;
   /** 侧栏会话右键菜单与已归档入口（由 App 统一持有状态） */
   archivedCount?: number;
+  /** Code 模式已归档入口（O2：固定在侧栏 footer） */
+  codeArchivedCount?: number;
+  onOpenCodeArchived?: () => void;
   onCopyConversationId?: (id: string) => void;
   onRequestRename?: (id: string) => void;
   onPinConversation?: (id: string, pinned: boolean) => void;
@@ -76,6 +79,8 @@ export function AppShell({
   codeAttentionCount = 0,
   onOpenCodeAttention,
   archivedCount = 0,
+  codeArchivedCount = 0,
+  onOpenCodeArchived,
   onCopyConversationId,
   onRequestRename,
   onPinConversation,
@@ -233,6 +238,15 @@ export function AppShell({
       onLogout={() => logout(null)}
       workerOnline={workerOnline}
       archivedCount={archivedCount}
+      codeArchivedCount={codeArchivedCount}
+      onOpenCodeArchived={
+        onOpenCodeArchived
+          ? () => {
+              setMobileDrawerOpen(false);
+              onOpenCodeArchived();
+            }
+          : undefined
+      }
       onCopyConversationId={onCopyConversationId}
       onRequestRename={onRequestRename}
       onPinConversation={onPinConversation}

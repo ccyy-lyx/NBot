@@ -22,12 +22,17 @@ import {
   type CodeAgentCapabilitiesDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
+  type CodeMcpAuditDto,
+  type CodeMcpPolicyDto,
+  type CodeMcpPolicyUpdateReq,
+  type CodeMcpServerDto,
   type CodeModelPreferencesDto,
   type CodeModelPreferencesListDto,
   type CodeModelPreferencesUpdateReq,
   type CodePermissionRuleDto,
   type CodeQuestionAnswerReq,
   type CodeQuestionDto,
+  type CodeQueuedSendDto,
   type CodeSendMessageReq,
   type CodeSessionCreateReq,
   type CodeSessionDto,
@@ -909,6 +914,76 @@ export class NBotApiClient {
     return this.request('/api/v1/code/agents/claude/manifest/refresh', {
       method: 'POST',
     });
+  }
+
+  /** O9：读取当前在线 Worker 探测到的 MCP 服务清单 */
+  public listCodeMcpServers(): Promise<{ items: CodeMcpServerDto[] }> {
+    return this.request('/api/v1/code/mcp/servers');
+  }
+
+  /** O9：读取工作区 MCP 策略 */
+  public getCodeMcpPolicy(projectId: string): Promise<CodeMcpPolicyDto> {
+    return this.request(
+      `/api/v1/code/projects/${encodeURIComponent(projectId)}/mcp-policy`
+    );
+  }
+
+  /** O9：保存工作区 MCP 策略；保存后对新会话生效 */
+  public updateCodeMcpPolicy(
+    projectId: string,
+    body: CodeMcpPolicyUpdateReq
+  ): Promise<CodeMcpPolicyDto> {
+    return this.request(
+      `/api/v1/code/projects/${encodeURIComponent(projectId)}/mcp-policy`,
+      { method: 'PUT', body: JSON.stringify(body) }
+    );
+  }
+
+  /** O9：按条件读取 MCP 审计（脱敏预览） */
+  public listCodeMcpAudit(params?: {
+    sessionId?: string;
+    server?: string;
+    status?: string;
+    limit?: number;
+    cursor?: string | null;
+  }): Promise<{ items: CodeMcpAuditDto[]; nextCursor: string | null }> {
+    const query = new URLSearchParams();
+    if (params?.sessionId) query.set('sessionId', params.sessionId);
+    if (params?.server) query.set('server', params.server);
+    if (params?.status) query.set('status', params.status);
+    if (params?.limit) query.set('limit', String(params.limit));
+    if (params?.cursor) query.set('cursor', params.cursor);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return this.request(`/api/v1/code/mcp/audit${suffix}`);
+  }
+
+  /** O10：持久队列（刷新/换端不丢） */
+  public listCodeSendQueue(
+    sessionId: string
+  ): Promise<{ items: CodeQueuedSendDto[] }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue`
+    );
+  }
+
+  public enqueueCodeSendQueue(
+    sessionId: string,
+    body: CodeSendMessageReq
+  ): Promise<CodeQueuedSendDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue`,
+      { method: 'POST', body: JSON.stringify(body) }
+    );
+  }
+
+  public deleteCodeSendQueueItem(
+    sessionId: string,
+    itemId: string
+  ): Promise<{ deletedId: string }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' }
+    );
   }
 
   /** S1：按持久游标补拉会话事件（断线/刷新后不丢历史） */

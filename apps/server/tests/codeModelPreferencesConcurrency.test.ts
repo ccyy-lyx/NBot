@@ -153,17 +153,19 @@ describe('模型偏好并发保存', () => {
 
     expect((await save('opencode', [], ['max-initial'], 0)).statusCode).toBe(200);
     await bundle.dbContext.query(
-      `UPDATE code_model_preferences SET revision = 2147483647 WHERE agent_id = 'opencode'`
+      `UPDATE code_model_preferences SET revision = 9007199254740990 WHERE agent_id = 'opencode'`
     );
-    expect((await save('opencode', [], ['max-expected'], 2_147_483_647)).statusCode).toBe(409);
+    // O7：revision 已升 BIGINT，旧的 INTEGER 上限不再是天花板；到 JS 安全整数上限才按冲突处理。
+    expect((await save('opencode', [], ['near-max'], 9007199254740990)).statusCode).toBe(200);
+    expect((await save('opencode', [], ['max-expected'], 9007199254740991)).statusCode).toBe(409);
     expect((await save('opencode', [], ['legacy-max'])).statusCode).toBe(409);
-    const maxRows = await bundle.dbContext.query<{ favorite_models: string[]; revision: number }>(
+    const maxRows = await bundle.dbContext.query<{ favorite_models: string[]; revision: number | string }>(
       `SELECT favorite_models, revision FROM code_model_preferences WHERE agent_id = 'opencode'`
     );
     expect(maxRows[0]).toMatchObject({
-      favorite_models: ['max-initial'],
-      revision: 2_147_483_647,
+      favorite_models: ['near-max'],
     });
+    expect(Number(maxRows[0].revision)).toBe(9007199254740991);
   });
 
   it('旧客户端未提供版本号时仍可创建和更新', async () => {

@@ -124,7 +124,7 @@ export function OutsideApprovalCard({
               </span>
             )}
             {approval.targetPath && (
-              <span> · 目标：{approval.targetPath}</span>
+              <span className="break-all"> · 目标：{approval.targetPath}</span>
             )}
           </div>
         </div>
@@ -173,7 +173,10 @@ export function OutsideApprovalCard({
       )}
 
       {isPending && (
-        <div className="flex flex-col gap-2 pt-1">
+        <div
+          className="flex flex-col gap-2 pt-1 sticky bottom-0 -mx-1 px-1 pb-1"
+          style={{ backgroundColor: 'var(--card-bg)' }}
+        >
           <div className="flex items-center gap-1.5 flex-wrap">
             <button
               type="button"

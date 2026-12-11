@@ -22,6 +22,8 @@ export const workerNodes = pgTable('worker_nodes', {
   platform: varchar('platform', { length: 32 }).notNull(),
   online: boolean('online').notNull().default(false),
   agentsStatus: jsonb('agents_status').notNull().default({}),
+  /** O9：最近一次 MCP 服务探测快照（不存凭据/参数） */
+  mcpServers: jsonb('mcp_servers').notNull().default([]),
   lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -33,6 +35,8 @@ export const authorizedProjects = pgTable('authorized_projects', {
     .references(() => workerNodes.id, { onDelete: 'cascade' }),
   name: varchar('name', { length: 80 }).notNull(),
   absPath: text('abs_path').notNull().unique(),
+  /** O9：工作区 MCP 策略；历史工作区默认全部允许 */
+  mcpPolicyMode: varchar('mcp_policy_mode', { length: 16 }).notNull().default('all'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -64,6 +68,10 @@ export const codeSessions = pgTable('code_sessions', {
   effectivePermissionMode: varchar('effective_permission_mode', { length: 16 }),
   /** 软归档时间；null = 未归档，历史会话默认 null */
   archivedAt: timestamp('archived_at', { withTimezone: true }),
+  /** O9：工作流三模式 / 联网三态 / 能力透视快照 */
+  workflowMode: varchar('workflow_mode', { length: 16 }).notNull().default('nbot'),
+  webSearchMode: varchar('web_search_mode', { length: 16 }).notNull().default('inherit'),
+  capabilitySnapshot: jsonb('capability_snapshot').notNull().default({}),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -75,6 +83,8 @@ export const codeMessages = pgTable('code_messages', {
     .references(() => codeSessions.id, { onDelete: 'cascade' }),
   senderType: varchar('sender_type', { length: 16 }).notNull(),
   workflowSkill: varchar('workflow_skill', { length: 32 }),
+  /** O9：发送这条消息时的工作流模式；历史消息为空 */
+  workflowMode: varchar('workflow_mode', { length: 16 }),
   content: text('content').notNull(),
   eventsJson: jsonb('events_json').notNull().default([]),
   attachments: jsonb('attachments').notNull().default([]),
@@ -195,4 +205,58 @@ export const codeSessionHandoffs = pgTable('code_session_handoffs', {
   toAgentId: varchar('to_agent_id', { length: 24 }).notNull(),
   summaryText: text('summary_text').notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** O9 / S10：工作区 MCP 白名单（allowlist 模式下允许加载的服务） */
+export const codeMcpServerPolicies = pgTable(
+  'code_mcp_server_policies',
+  {
+    projectId: uuid('project_id')
+      .notNull()
+      .references(() => authorizedProjects.id, { onDelete: 'cascade' }),
+    serverName: varchar('server_name', { length: 128 }).notNull(),
+    mode: varchar('mode', { length: 16 }).notNull().default('allow'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  }
+);
+
+/** O9 / S11：MCP 调用审计（脱敏预览；会话删除后保留） */export const codeMcpAudit = pgTable('code_mcp_audit', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id').references(() => codeSessions.id, {
+    onDelete: 'set null',
+  }),
+  sessionTitle: varchar('session_title', { length: 120 }).notNull(),
+  projectId: uuid('project_id').references(() => authorizedProjects.id, {
+    onDelete: 'set null',
+  }),
+  eventId: varchar('event_id', { length: 128 }).notNull().unique(),
+  serverName: varchar('server_name', { length: 128 }).notNull(),
+  toolName: varchar('tool_name', { length: 128 }).notNull(),
+  risk: varchar('risk', { length: 16 }).notNull().default('unknown'),
+  status: varchar('status', { length: 32 }).notNull(),
+  durationMs: integer('duration_ms'),
+  argumentsPreview: text('arguments_preview').notNull().default(''),
+  resultPreview: text('result_preview').notNull().default(''),
+  actorUserId: uuid('actor_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** O10：Code 运行中发送的持久队列（幂等键 + FIFO 顺序） */
+export const codeSendQueue = pgTable('code_send_queue', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  codeSessionId: uuid('code_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  clientMsgId: varchar('client_msg_id', { length: 64 }).notNull(),
+  content: text('content').notNull(),
+  workflowSkill: varchar('workflow_skill', { length: 32 }).notNull().default('auto'),
+  attachments: jsonb('attachments').notNull().default([]),
+  status: varchar('status', { length: 16 }).notNull().default('queued'),
+  position: integer('position').notNull().default(1),
+  error: text('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });

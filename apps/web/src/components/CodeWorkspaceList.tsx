@@ -3,10 +3,9 @@
  * 职责：
  * 1) 每个工作区一行，支持折叠、行尾「更多」与「+ 新建会话」；
  * 2) 会话按工作区嵌套，展示运行/待审批/失败状态点与活跃高亮；
- * 3) 没有工作区时给出添加引导，底部常驻「添加工作区」。
+ * 3) 没有工作区时给出添加引导，添加入口只保留标题右侧方形按钮（O2：去掉底部重复长条，已归档移到 Sidebar footer）。
  */
 import {
-  Archive,
   ChevronDown,
   Folder,
   FolderGit2,
@@ -83,7 +82,7 @@ export interface CodeWorkspaceListProps {
   onArchiveSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
   onCopySessionId?: (sessionId: string) => void;
-  /** 打开「已归档」抽屉与数量 */
+  /** 旧版 Code 侧栏归档入口；O2 起由 Sidebar footer 统一渲染，保留字段兼容旧调用方 */
   archivedCount?: number;
   onOpenArchived?: () => void;
   /** 主力电脑离线时置灰新建会话 / 添加工作区入口；历史浏览不受影响 */
@@ -103,8 +102,6 @@ export function CodeWorkspaceList({
   onArchiveSession,
   onDeleteSession,
   onCopySessionId,
-  archivedCount = 0,
-  onOpenArchived,
   workerOnline = true,
 }: CodeWorkspaceListProps) {
   const offline = !workerOnline;
@@ -526,37 +523,6 @@ export function CodeWorkspaceList({
           );
         })
       )}
-
-      {onOpenArchived ? (
-        <button
-          type="button"
-          onClick={onOpenArchived}
-          className="mt-1 w-full flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer"
-          style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
-        >
-          <Archive size={13} />
-          <span>已归档</span>
-          <span
-            className="ml-auto min-w-[18px] h-[18px] px-1 rounded-full inline-flex items-center justify-center text-[10px]"
-            style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--muted)' }}
-          >
-            {archivedCount}
-          </span>
-        </button>
-      ) : null}
-
-      <button
-        type="button"
-        data-nav-action="add-workspace"
-        onClick={onAddWorkspace}
-        disabled={offline}
-        title={offline ? offlineHint : undefined}
-        className="mt-1 w-full flex items-center gap-1.5 px-2.5 py-2 rounded-xl border border-dashed text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-        style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
-      >
-        <FolderPlus size={13} />
-        <span>添加工作区</span>
-      </button>
     </nav>
   );
 }

@@ -556,66 +556,6 @@ export function CodeDraftSession({
             </div>
           ) : (
             <>
-              <div className="flex flex-nowrap overflow-x-auto min-[900px]:flex-wrap items-center min-[900px]:justify-center gap-1.5 pb-1 min-[900px]:pb-0">
-                {projects.map((project) => {
-                  const selected = project.id === projectId;
-                  return (
-                    <button
-                      key={project.id}
-                      type="button"
-                      aria-pressed={selected}
-                      aria-label={`选择工作区 ${project.name}`}
-                      onClick={() => setProjectId(project.id)}
-                      title={project.absPath}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer"
-                      style={{
-                        backgroundColor: selected
-                          ? 'var(--ink-btn)'
-                          : 'var(--card-bg)',
-                        borderColor: selected
-                          ? 'var(--ink-btn)'
-                          : 'var(--border)',
-                        color: selected
-                          ? 'var(--ink-btn-text)'
-                          : 'var(--text)',
-                      }}
-                    >
-                      <Folder size={11} />
-                      <span className="max-w-[170px] truncate">
-                        {project.name}
-                      </span>
-                      {project.activeSessionCount > 0 && (
-                        <span
-                          className="text-[9.5px]"
-                          style={{
-                            color: selected
-                              ? 'rgba(255,255,255,0.7)'
-                              : 'var(--muted)',
-                          }}
-                        >
-                          {project.activeSessionCount} 活跃
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={onAddWorkspace}
-                  aria-label="添加工作区"
-                  disabled={!online}
-                  title={!online ? '主力电脑离线，连接后才能添加工作区' : undefined}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-dashed text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                  style={{
-                    borderColor: 'var(--border)',
-                    color: 'var(--muted)',
-                  }}
-                >
-                  <FolderPlus size={11} />
-                  <span>添加</span>
-                </button>
-              </div>
-
               {online && readyAgents.length === 0 && agentStatuses.length > 0 && (
                 <div
                   role="status"
@@ -638,6 +578,92 @@ export function CodeDraftSession({
                   boxShadow: 'var(--shadow-pill)',
                 }}
               >
+                {/* O4：顶行元信息 = 工作区 + 工作流；底行只留权限/助手/模型/语音/发送 */}
+                <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto pb-0.5">
+                  <button
+                    type="button"
+                    aria-label="选择工作区"
+                    aria-haspopup="dialog"
+                    onClick={() => setWorkspaceSheetOpen(true)}
+                    className="min-[900px]:hidden inline-flex shrink-0 items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold max-w-[150px] cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--subtle-bg)',
+                      borderColor: 'var(--border)',
+                    }}
+                    title={currentProject?.absPath}
+                  >
+                    <Folder size={11} className="shrink-0" />
+                    <span className="truncate">
+                      {currentProject?.name ?? '工作区'}
+                    </span>
+                  </button>
+                  <div className="hidden min-[900px]:flex items-center gap-1.5 min-w-0">
+                  {projects.map((project) => {
+                    const selected = project.id === projectId;
+                    return (
+                      <button
+                        key={project.id}
+                        type="button"
+                        aria-pressed={selected}
+                        aria-label={`选择工作区 ${project.name}`}
+                        onClick={() => setProjectId(project.id)}
+                        title={project.absPath}
+                        className="inline-flex shrink-0 items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: selected
+                            ? 'var(--ink-btn)'
+                            : 'var(--card-bg)',
+                          borderColor: selected
+                            ? 'var(--ink-btn)'
+                            : 'var(--border)',
+                          color: selected
+                            ? 'var(--ink-btn-text)'
+                            : 'var(--text)',
+                        }}
+                      >
+                        <Folder size={11} />
+                        <span className="max-w-[150px] truncate">
+                          {project.name}
+                        </span>
+                        {project.activeSessionCount > 0 && (
+                          <span
+                            className="text-[9.5px]"
+                            style={{
+                              color: selected
+                                ? 'rgba(255,255,255,0.7)'
+                                : 'var(--muted)',
+                            }}
+                          >
+                            {project.activeSessionCount} 活跃
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={onAddWorkspace}
+                    aria-label="添加工作区"
+                    disabled={!online}
+                    title={!online ? '主力电脑离线，连接后才能添加工作区' : undefined}
+                    className="inline-flex shrink-0 items-center gap-1 px-2.5 py-1 rounded-full border border-dashed text-[11px] font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    style={{
+                      borderColor: 'var(--border)',
+                      color: 'var(--muted)',
+                    }}
+                  >
+                    <FolderPlus size={11} />
+                    <span>添加</span>
+                  </button>
+                  </div>
+                  <WorkflowSkillDropdown
+                    value={workflowSkill}
+                    options={workflowSkills}
+                    disabled={!online || submitting}
+                    onChange={setWorkflowSkill}
+                  />
+                </div>
+
                 <textarea
                   aria-label="新会话任务输入框"
                   value={content}
@@ -659,48 +685,10 @@ export function CodeDraftSession({
                   style={{ color: 'var(--text)' }}
                 />
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span
-                    className="hidden min-[900px]:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold max-w-[180px]"
-                    style={{
-                      backgroundColor: 'var(--subtle-bg)',
-                      borderColor: 'var(--border)',
-                    }}
-                    title={currentProject?.absPath}
-                  >
-                    <Folder size={11} className="shrink-0" />
-                    <span className="truncate">
-                      {currentProject?.name ?? '选择工作区'}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    aria-label="选择工作区"
-                    aria-haspopup="dialog"
-                    onClick={() => setWorkspaceSheetOpen(true)}
-                    className="min-[900px]:hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold max-w-[132px] cursor-pointer"
-                    style={{
-                      backgroundColor: 'var(--subtle-bg)',
-                      borderColor: 'var(--border)',
-                    }}
-                    title={currentProject?.absPath}
-                  >
-                    <Folder size={11} className="shrink-0" />
-                    <span className="truncate">
-                      {currentProject?.name ?? '工作区'}
-                    </span>
-                  </button>
+                <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
+                  <div className="flex-1 min-w-0" />
 
-                  <WorkflowSkillDropdown
-                    value={workflowSkill}
-                    options={workflowSkills}
-                    disabled={!online || submitting}
-                    onChange={setWorkflowSkill}
-                  />
-
-                  <div className="flex-1" />
-
-                  <label className="inline-flex items-center gap-1">
+                  <label className="inline-flex items-center gap-1 shrink-0">
                     <span className="sr-only">选择权限模式</span>
                     <span
                       className="inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[10.5px] font-semibold"
@@ -719,7 +707,7 @@ export function CodeDraftSession({
                             event.target.value as CodePermissionMode
                           )
                         }
-                        className="bg-transparent outline-none text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed"
+                        className="bg-transparent outline-none text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed max-w-[74px] min-[900px]:max-w-none"
                         style={{ color: 'var(--text)' }}
                       >
                         {PERMISSION_OPTIONS.map((option) => (
@@ -731,7 +719,7 @@ export function CodeDraftSession({
                     </span>
                   </label>
 
-                  <label className="inline-flex items-center gap-1">
+                  <label className="inline-flex items-center gap-1 shrink-0">
                     <span className="sr-only">选择代码助手</span>
                     <select
                       aria-label="选择代码助手"
@@ -740,7 +728,7 @@ export function CodeDraftSession({
                       onChange={(event) =>
                         setAgentId(event.target.value as CodeAgentId)
                       }
-                      className="px-2 py-1 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed"
+                      className="px-2 py-1 rounded-full border text-[10.5px] font-semibold cursor-pointer disabled:cursor-not-allowed max-w-[96px] min-[900px]:max-w-none"
                       style={fieldStyle}
                     >
                       {agentStatuses.map((agent) => (
@@ -756,7 +744,7 @@ export function CodeDraftSession({
                     </select>
                   </label>
 
-                  <div className="min-w-[150px] max-w-[220px]">
+                  <div className="flex-1 min-w-[90px] max-w-[190px]">
                     <CodeModelTrigger
                       agentId={agentId}
                       agentName={CODE_AGENT_DISPLAY_NAMES[agentId] ?? agentId}

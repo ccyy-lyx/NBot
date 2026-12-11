@@ -112,7 +112,9 @@ export function ApprovalDiffCard({
                 助手：{CODE_AGENT_DISPLAY_NAMES[approval.agentId] ?? approval.agentId}
               </span>
             )}
-            {approval.targetPath && <span> · 文件：{approval.targetPath}</span>}
+            {approval.targetPath && (
+              <span className="break-all"> · 文件：{approval.targetPath}</span>
+            )}
           </div>
         </div>
 
@@ -137,7 +139,10 @@ export function ApprovalDiffCard({
       )}
 
       {isPending && (
-        <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+        <div
+          className="flex items-center justify-between gap-2 flex-wrap pt-1 sticky bottom-0 -mx-1 px-1 pb-1"
+          style={{ backgroundColor: 'var(--card-bg)' }}
+        >
           <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
             {workerOnline
               ? '绝不超时自动放行，等待你确认后再改动本地文件'

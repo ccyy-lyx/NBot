@@ -11,8 +11,11 @@ import type {
   CodeAgentModelDto,
   CodeApprovalActionType,
   CodeApprovalDecision,
+  CodeMcpPolicyDto,
   CodeModelOptionSelection,
   CodePermissionMode,
+  CodeWebSearchMode,
+  CodeWorkflowMode,
   RuntimeKind,
 } from '@nbot/shared';
 
@@ -145,6 +148,10 @@ export interface SessionOptions {
   reasoningEffort?: string | null;
   /** 模型级档位选择；由 Hub 透传，缺省表示使用助手默认值 */
   modelOptions?: CodeModelOptionSelection[];
+  /** O9：工作流 / 联网 / MCP 策略；仅支持原生运行时的部分生效 */
+  workflowMode?: CodeWorkflowMode;
+  webSearchMode?: CodeWebSearchMode;
+  mcpPolicy?: CodeMcpPolicyDto;
   mcpServers?: unknown[];
   additionalDirectories?: string[];
   workflowBundleDir?: string;

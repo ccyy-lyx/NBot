@@ -14,7 +14,8 @@ describe('S4 Code 输入区两层布局与键盘契约', () => {
         draft="看一下当前目录"
         onDraftChange={() => undefined}
         onSend={vi.fn()}
-        leftSlot={<span>附件/技能/工作区</span>}
+        leftSlot={<span>附件</span>}
+        metaSlot={<span>工作区/工作流</span>}
         rightSlot={<span>模型/档位</span>}
       />
     );
@@ -22,8 +23,11 @@ describe('S4 Code 输入区两层布局与键盘契约', () => {
     expect(shell.className).toContain('flex-col');
     const textarea = screen.getByLabelText('消息输入框');
     expect(textarea.className).toContain('w-full');
-    expect(screen.getByText('附件/技能/工作区')).toBeTruthy();
+    expect(screen.getByText('工作区/工作流')).toBeTruthy();
+    expect(screen.getByText('附件')).toBeTruthy();
     expect(screen.getByText('模型/档位')).toBeTruthy();
+    // O4：底行永不换行，附件在左、动作固定在右
+    expect(screen.getByText('模型/档位').closest('.flex-nowrap')).not.toBeNull();
     expect(screen.getByLabelText('按住说话').className).not.toContain('hidden');
   });
 

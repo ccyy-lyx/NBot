@@ -7,7 +7,6 @@
  * 4) Agent 切换失败时保留原 Agent，弹层内明确报错。
  */
 import {
-  Check,
   ChevronUp,
   Cpu,
   Folder,
@@ -40,6 +39,7 @@ import {
   formatReasoningEffort,
 } from './codePermissionMeta';
 import { CodeModelPanel, useCodeModelPreferenceController } from './CodeModelPanel';
+import { AgentLogo } from './AgentLogo';
 import {
   CodeModelDialog,
   CodeModelTrigger,
@@ -80,11 +80,6 @@ export interface AgentModelControlProps {
     cwd?: string
   ) => Promise<CodeAgentCapabilitiesDto>;
   onManageRules: () => void;
-}
-
-function agentInitials(id: CodeAgentId): string {
-  const name = CODE_AGENT_DISPLAY_NAMES[id] ?? id;
-  return name.slice(0, 2);
 }
 
 /** 模型档位按 id 排序后比较，避免数组顺序造成误判 */
@@ -129,6 +124,12 @@ export function AgentModelControl({
   const [draftPermission, setDraftPermission] = useState<CodePermissionMode>(
     session.permissionMode ?? 'full'
   );
+  /** O3：按 Agent 保存已浏览的模型/档位，切回时恢复；点「切换并应用」前不写会话 */
+  const [draftsByAgent, setDraftsByAgent] = useState<
+    Partial<
+      Record<CodeAgentId, { modelId: string; options: CodeModelOptionSelection[] }>
+    >
+  >({});
   const [capsByAgent, setCapsByAgent] = useState<
     Partial<Record<CodeAgentId, CodeAgentCapabilitiesDto>>
   >({});
@@ -262,6 +263,7 @@ export function AgentModelControl({
     setDraftAgentId(session.agentId);
     setDraftModelId(session.modelId ?? '');
     setDraftModelOptions(session.modelOptions ?? []);
+    setDraftsByAgent({});
     setDraftPermission(session.permissionMode ?? 'full');
     setError(null);
     setCapError(null);
@@ -305,23 +307,37 @@ export function AgentModelControl({
 
   const selectAgent = (agentId: CodeAgentId) => {
     if (disabled || agentLocked) return;
+    // O3：先保存当前 Agent 的浏览草稿，再恢复目标 Agent 的草稿；
+    // 切回会话 Agent 时恢复会话真实值，取消/关闭则整体丢弃。
+    setDraftsByAgent((previous) => ({
+      ...previous,
+      [draftAgentId]: { modelId: draftModelId, options: draftModelOptions },
+    }));
+    if (agentId === session.agentId) {
+      setDraftModelId(session.modelId ?? '');
+      setDraftModelOptions(session.modelOptions ?? []);
+    } else {
+      const saved = draftsByAgent[agentId];
+      setDraftModelId(saved?.modelId ?? '');
+      setDraftModelOptions(saved?.options ?? []);
+    }
     setDraftAgentId(agentId);
-    // 切 Agent 后模型/档位必须按新助手能力重新选，绝不沿用旧助手模型
-    setDraftModelId('');
-    setDraftModelOptions([]);
     setCapError(null);
     setError(null);
     setModelPanelOpen(false);
   };
 
-  /** 点模型/档位立即写回当前会话；不关闭弹层，失败回滚到会话当前值 */
+  /** 点模型/档位：会话 Agent 内立即生效；跨 Agent 只更新草稿，等「切换并应用」统一提交 */
   const applyModelSelection = async (
     modelId: string,
     options: CodeModelOptionSelection[]
   ) => {
     setDraftModelId(modelId);
     setDraftModelOptions(options);
-    // Agent 还没应用切换时，模型只能作为草稿展示；先应用 Agent，避免拿旧 Agent 提交新模型
+    setDraftsByAgent((previous) => ({
+      ...previous,
+      [draftAgentId]: { modelId, options },
+    }));
     if (draftAgentId !== session.agentId) return;
     if (!onApplyModel || disabled || agentLocked) return;
     setSubmitting(true);
@@ -380,8 +396,9 @@ export function AgentModelControl({
     };
     // 只提交真正变化的字段；权限-only 不把旧模型/旧档位重新发回，避免被旧目录卡住
     // 空字符串表示“默认模型（由助手决定）”；不能转成 undefined，否则服务端会保留旧模型
-    if (modelIdChanged) params.modelId = draftModelId;
-    if (optionsChanged) params.modelOptions = draftModelOptions;
+    // O3：跨 Agent 应用时必须把草稿模型/档位一起提交，否则会沿用旧 Agent 的模型。
+    if (modelIdChanged || agentChanged) params.modelId = draftModelId;
+    if (optionsChanged || agentChanged) params.modelOptions = draftModelOptions;
     if (
       reasoningValue &&
       (optionsChanged || reasoningValue !== (session.reasoningEffort ?? ''))
@@ -405,7 +422,7 @@ export function AgentModelControl({
   const preferenceController = useCodeModelPreferenceController({
     agentId: draftAgentId,
     preferences: selectedCapabilities?.modelPreferences ?? null,
-    disabled: disabled || agentLocked || submitting || agentChanged,
+    disabled: disabled || agentLocked || submitting,
     enabled: open,
     onSavePreferences: onSaveModelPreferences ? saveModelPreferences : undefined,
     onLoadPreferences: onLoadModelPreferences
@@ -427,7 +444,7 @@ export function AgentModelControl({
   });
 
   return (
-    <div ref={rootRef} className="relative flex flex-wrap items-center gap-1.5">
+    <div ref={rootRef} className="relative flex flex-nowrap items-center gap-1.5 min-w-0">
       <button
         type="button"
         aria-label="权限模式与规则"
@@ -443,7 +460,7 @@ export function AgentModelControl({
         }}
       >
         <Shield size={11} />
-        <span>{permission.label}</span>
+        <span className="hidden min-[900px]:inline">{permission.label}</span>
       </button>
 
       <button
@@ -453,7 +470,7 @@ export function AgentModelControl({
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
         title="选择 Agent、模型、思考强度与权限"
-        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer max-w-[210px] min-[900px]:max-w-[280px]"
+        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-[11px] font-semibold cursor-pointer max-w-[150px] min-[900px]:max-w-[280px] min-w-0"
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--border)',
@@ -461,13 +478,13 @@ export function AgentModelControl({
         }}
       >
         <span
-          className="w-4 h-4 rounded-full flex items-center justify-center text-[8.5px] font-bold shrink-0"
+          className="w-4 h-4 rounded-full flex items-center justify-center shrink-0"
           style={{
-            backgroundColor: 'var(--ink-btn)',
-            color: 'var(--ink-btn-text)',
+            backgroundColor: 'var(--subtle-bg)',
+            color: 'var(--ink-btn)',
           }}
         >
-          {agentInitials(session.agentId)}
+          <AgentLogo agentId={session.agentId} size={12} />
         </span>
         <span className="truncate">
           {CODE_AGENT_DISPLAY_NAMES[session.agentId] ?? session.agentId} ·{' '}
@@ -555,35 +572,38 @@ export function AgentModelControl({
             data-testid="agent-model-scroll"
             className="flex-1 min-h-0 overflow-y-auto flex flex-col gap-3"
           >
-            <div className="grid grid-cols-1 min-[900px]:grid-cols-[160px_minmax(0,1fr)_210px] gap-2 min-h-0">
-              {/* Agent 列：7 助手就绪状态 */}
-              <div className="flex flex-col gap-1 min-w-0">
-                <div className="text-[10.5px] font-semibold px-1" style={{ color: 'var(--muted)' }}>
-                  外部代码助手
+            <div className="grid grid-cols-1 min-[900px]:grid-cols-[56px_minmax(0,1fr)_210px] gap-2 min-h-0">
+              {/* O5：Agent 列桌面只显示 Logo 图标栏；手机改为横向图标条 */}
+              <div className="flex flex-col gap-1 min-w-0 items-center">
+                <div className="hidden min-[900px]:block text-[9.5px] font-semibold" style={{ color: 'var(--muted)' }}>
+                  助手
                 </div>
                 <div
                   data-testid="agent-model-agent-list"
                   data-compact={isCompact ? 'true' : 'false'}
                   className={
                     isCompact
-                      ? 'grid grid-cols-2 gap-1.5 min-w-0'
-                      : 'flex flex-col gap-1 min-w-0'
+                      ? 'w-full flex items-center gap-1.5 overflow-x-auto pb-0.5 min-w-0'
+                      : 'flex flex-col gap-1.5 min-w-0'
                   }
                 >
               {CODE_AGENT_IDS.map((agentId) => {
                 const agent = status?.agents?.[agentId];
                 const ready = Boolean(agent?.ready);
                 const selected = draftAgentId === agentId;
+                const name = CODE_AGENT_DISPLAY_NAMES[agentId];
                 return (
                   <button
                     key={agentId}
                     type="button"
-                    aria-label={`选择 ${CODE_AGENT_DISPLAY_NAMES[agentId]}`}
+                    aria-label={`选择 ${name}`}
                     aria-pressed={selected}
                     disabled={disabled || agentLocked || !ready}
                     onClick={() => selectAgent(agentId)}
-                    title={!ready ? agent?.reason : agent?.version}
-                    className="w-full text-left px-2 py-1.5 rounded-xl border flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    title={`${name} · ${ready ? '就绪' : agent?.reason ?? '不可用'}`}
+                    className={`relative shrink-0 w-10 h-10 min-[900px]:w-11 min-[900px]:h-11 rounded-xl border flex items-center justify-center cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                      isCompact ? '' : 'mx-auto'
+                    }`}
                     style={{
                       backgroundColor: selected
                         ? 'var(--active-row)'
@@ -591,28 +611,24 @@ export function AgentModelControl({
                       borderColor: selected
                         ? 'var(--ink-btn)'
                         : 'transparent',
+                      color: 'var(--text-2)',
                     }}
                   >
+                    <AgentLogo agentId={agentId} size={20} />
                     <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      aria-hidden="true"
+                      className="absolute right-1 bottom-1 w-1.5 h-1.5 rounded-full"
                       style={{
-                        backgroundColor: ready
-                          ? 'var(--green)'
-                          : 'var(--border)',
+                        backgroundColor: ready ? 'var(--green)' : 'var(--border)',
                       }}
                     />
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-[11px] font-semibold truncate">
-                        {CODE_AGENT_DISPLAY_NAMES[agentId]}
-                      </span>
+                    {selected && (
                       <span
-                        className="block text-[9.5px] truncate"
-                        style={{ color: 'var(--muted)' }}
-                      >
-                        {ready ? '就绪' : agent?.reason ?? '不可用'}
-                      </span>
-                    </span>
-                    {selected && <Check size={11} className="shrink-0" />}
+                        aria-hidden="true"
+                        className="absolute -right-1.5 top-1/2 -translate-y-1/2 w-0.5 h-5 rounded-full"
+                        style={{ backgroundColor: 'var(--ink-btn)' }}
+                      />
+                    )}
                   </button>
                 );
               })}
@@ -633,7 +649,7 @@ export function AgentModelControl({
                     border: '1px dashed var(--warn-border)',
                   }}
                 >
-                  先点下方「应用设置」完成 Agent 切换，再选模型/档位。
+                  点下方「切换并应用」后生效；可以继续比较其他 Agent 的模型与档位。
                 </div>
               )}
               {isCompact ? (
@@ -645,7 +661,7 @@ export function AgentModelControl({
                     selectedModelId={draftModelId}
                     selections={draftModelOptions}
                     legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
-                    disabled={disabled || agentLocked || submitting || agentChanged}
+                    disabled={disabled || agentLocked || submitting}
                     onClick={() => setModelPanelOpen(true)}
                   />
                   <CodeModelDialog
@@ -661,9 +677,10 @@ export function AgentModelControl({
                     selections={draftModelOptions}
                     legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
                     emptyHint={selectedAgent?.modelListNote}
-                    disabled={disabled || agentLocked || submitting || agentChanged}
+                    disabled={disabled || agentLocked || submitting}
                     loading={capLoading}
                     error={capError}
+                    deferApply={agentChanged}
                     onSelect={(modelId, options) => {
                       void applyModelSelection(modelId, options);
                     }}
@@ -684,9 +701,10 @@ export function AgentModelControl({
                   selections={draftModelOptions}
                   legacyReasoningEfforts={selectedAgent?.reasoningEfforts}
                   emptyHint={selectedAgent?.modelListNote}
-                  disabled={disabled || agentLocked || submitting || agentChanged}
+                  disabled={disabled || agentLocked || submitting}
                   loading={capLoading}
                   error={capError}
+                  deferApply={agentChanged}
                   onSelect={(modelId, options) => {
                     void applyModelSelection(modelId, options);
                   }}

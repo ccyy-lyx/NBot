@@ -9,6 +9,7 @@ import { useAuth } from '../context/AuthContext';
 import { BackupSettingsCard } from '../components/BackupSettingsCard';
 import { BotManageCard } from '../components/BotManageCard';
 import { CodeModelSettingsCard } from '../components/CodeModelSettingsCard';
+import { McpSettingsCard } from '../components/McpSettingsCard';
 import { FamilyMemberCard } from '../components/FamilyMemberCard';
 import { MemberProfileCard } from '../components/MemberProfileCard';
 import { MemoryManagerCard } from '../components/MemoryManagerCard';
@@ -69,6 +70,7 @@ export function SettingsPage({
       { id: 'settings-family', label: '家庭成员' },
       { id: 'settings-providers', label: '模型服务商' },
       { id: 'settings-code-models', label: '模型可见性' },
+      { id: 'settings-mcp', label: 'MCP 安全' },
       { id: 'settings-search', label: '联网搜索' },
       { id: 'settings-bots', label: 'AI 助手' },
       { id: 'settings-workflow', label: '编程工作流' },
@@ -186,6 +188,9 @@ export function SettingsPage({
               </SettingsAnchor>
               <SettingsAnchor id="settings-code-models">
                 <CodeModelSettingsCard />
+              </SettingsAnchor>
+              <SettingsAnchor id="settings-mcp">
+                <McpSettingsCard />
               </SettingsAnchor>
               <SettingsAnchor id="settings-search">
                 <SearchSettingsCard />

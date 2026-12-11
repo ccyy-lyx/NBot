@@ -37,7 +37,9 @@ import {
   type CodeSessionDto,
   type CodeStreamEventDto,
   type CodeToolMeta,
+  type CodeWebSearchMode,
   type CodeWorkspaceStatusDto,
+  type CodeWorkflowMode,
   type InjectWorkflowResp,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
@@ -48,9 +50,14 @@ import type { NBotApiClient } from '../lib/api';
 import type { QueuedCodeSend } from '../lib/codeSendQueue';
 import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
 import { normalizeLegacyEvents } from '../lib/codeEvents';
+import { deriveCodeTimelineItems } from '../lib/codeTimeline';
 import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
+import { CodeTimelineMinimap } from './CodeTimelineMinimap';
+import { SessionCapabilitiesPopover } from './SessionCapabilitiesPopover';
+import { WebSearchMenu } from './WebSearchMenu';
+import { WorkflowModeMenu } from './WorkflowModeMenu';
 import { CodePlanPanel, type CodePlanStep } from './CodePlanPanel';
 import { MessageMarkdown } from './message/MessageMarkdown';
 import { CodeWorkLog } from './message/CodeWorkLog';
@@ -66,6 +73,13 @@ import { OutsideApprovalCard } from './OutsideApprovalCard';
 import { PermissionRulesDialog } from './PermissionRulesDialog';
 import { WorkerStatusPopover } from './WorkerStatusPopover';
 import { WorkflowSkillDropdown } from './WorkflowSkillDropdown';
+
+/** O9：消息旁的模式标签；历史消息无值时省略 */
+const WORKFLOW_MODE_SHORT: Record<CodeWorkflowMode, string> = {
+  nbot: 'NBot',
+  native: '原生',
+  off: '关闭',
+};
 
 export interface CodeThreadProps {
   api: NBotApiClient;
@@ -124,6 +138,11 @@ export interface CodeThreadProps {
   onUpdateSettings: (params: CodeAgentSettingsParams) => Promise<void>;
   /** 模型/档位点选即生效；不传时回退到 onUpdateSettings 的“应用”按钮 */
   onUpdateModelSettings?: (params: CodeAgentSettingsParams) => Promise<void>;
+  /** O9：工作流三模式 / 联网三态；保存后下一条消息生效 */
+  onUpdateSessionModes?: (patch: {
+    workflowMode?: CodeWorkflowMode;
+    webSearchMode?: CodeWebSearchMode;
+  }) => Promise<void>;
   /** 选择器内收藏/隐藏保存；组件独立测试可不传 */
   onSaveModelPreferences?: (
     agentId: CodeAgentId,
@@ -194,6 +213,7 @@ export function CodeThread({
   onDecideApproval,
   onUpdateSettings,
   onUpdateModelSettings,
+  onUpdateSessionModes,
   onSaveModelPreferences,
   onLoadModelPreferences,
   onManageModelVisibility,
@@ -320,11 +340,13 @@ export function CodeThread({
   // 旧消息的 thought 可能是一条 delta 一个事件；展示前合并，避免「N 条」碎块。
   const normalizedMessages = useMemo(
     () =>
-      messages.map((message) =>
-        message.events.length > 0
-          ? { ...message, events: normalizeLegacyEvents(message.events) }
-          : message
-      ),
+      (messages ?? [])
+        .filter((message): message is CodeMessageDto => Boolean(message))
+        .map((message) =>
+          message.events.length > 0
+            ? { ...message, events: normalizeLegacyEvents(message.events) }
+            : message
+        ),
     [messages]
   );
 
@@ -343,6 +365,90 @@ export function CodeThread({
     resetKey: `${activeSession?.id ?? ''}:${lastOwnerMessageId ?? ''}`,
     enabled: Boolean(activeSession),
   });
+
+  // O8：会话内用户轮次导轨；只锚 owner 消息，预览取该轮最后一条助手正文。
+  const timelineItems = useMemo(
+    () => deriveCodeTimelineItems(normalizedMessages),
+    [normalizedMessages]
+  );
+  const [activeTimelineIndex, setActiveTimelineIndex] = useState(0);
+  const timelineFrameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setActiveTimelineIndex(0);
+  }, [activeSession?.id]);
+
+  useEffect(
+    () => () => {
+      if (timelineFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(timelineFrameRef.current);
+      }
+    },
+    []
+  );
+
+  const jumpToTimeline = (index: number) => {
+    const item = timelineItems[index];
+    const container = scrollRef.current;
+    if (!item || !container) return;
+    setActiveTimelineIndex(index);
+    const target = container.querySelector<HTMLElement>(
+      `[data-code-message-id="${item.messageId}"]`
+    );
+    if (!target) return;
+    const reduced =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const top = Math.max(0, target.offsetTop - 24);
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({ top, behavior: reduced ? 'auto' : 'smooth' });
+    } else {
+      container.scrollTop = top;
+    }
+  };
+
+  const updateActiveTimeline = () => {
+    const container = scrollRef.current;
+    if (!container || timelineItems.length === 0) return;
+    const anchor = container.scrollTop + 80;
+    let next = 0;
+    timelineItems.forEach((item, index) => {
+      const target = container.querySelector<HTMLElement>(
+        `[data-code-message-id="${item.messageId}"]`
+      );
+      if (target && target.offsetTop <= anchor) next = index;
+    });
+    setActiveTimelineIndex((current) => (current === next ? current : next));
+  };
+
+  const handleMessageScroll = () => {
+    onScroll();
+    if (timelineItems.length < 2) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      updateActiveTimeline();
+      return;
+    }
+    if (timelineFrameRef.current !== null) return;
+    timelineFrameRef.current = requestAnimationFrame(() => {
+      timelineFrameRef.current = null;
+      updateActiveTimeline();
+    });
+  };
+
+  // O9：模式切换只 PATCH 当前会话；失败由菜单展示，父层保持旧值。
+  const [modePending, setModePending] = useState(false);
+  const updateSessionMode = async (patch: {
+    workflowMode?: CodeWorkflowMode;
+    webSearchMode?: CodeWebSearchMode;
+  }) => {
+    if (!onUpdateSessionModes) return;
+    setModePending(true);
+    try {
+      await onUpdateSessionModes(patch);
+    } finally {
+      setModePending(false);
+    }
+  };
 
   // 流式阶段：只取最近一轮的工具事件，避免把历史轮次混进“正在执行”
   const liveProcessEvents = useMemo<CodeMessageEventItem[]>(() => {
@@ -395,7 +501,7 @@ export function CodeThread({
       {/* 顶部栏：桌面显示项目/会话标题 + 7 助手浮层；手机改用 AppShell 紧凑面包屑 */}
       {!isCompact && (
       <header
-        className="flex px-4 py-3 border-b items-center justify-between gap-2 flex-wrap"
+        className="nbot-layer-header flex px-4 py-3 border-b items-center justify-between gap-2 flex-wrap"
         style={{ borderColor: 'var(--border-soft)' }}
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -524,6 +630,36 @@ export function CodeThread({
                 ) : null}
               </div>
             )}
+          {activeSession && (
+            <>
+              <WorkflowModeMenu
+                value={activeSession.workflowMode ?? 'nbot'}
+                onChange={(mode) => updateSessionMode({ workflowMode: mode })}
+                disabled={!onUpdateSessionModes}
+                pending={modePending}
+              />
+              <WebSearchMenu
+                value={activeSession.webSearchMode ?? 'inherit'}
+                onChange={(mode) => updateSessionMode({ webSearchMode: mode })}
+                disabledReason={
+                  !onUpdateSessionModes
+                    ? '当前环境不能修改联网设置'
+                    : activeSession.agentId !== 'codex'
+                      ? '当前助手暂不支持原生联网开关'
+                      : null
+                }
+                pending={modePending}
+              />
+              <SessionCapabilitiesPopover
+                session={activeSession}
+                onLoadServers={
+                  api
+                    ? async () => (await api.listCodeMcpServers()).items
+                    : undefined
+                }
+              />
+            </>
+          )}
           <WorkerStatusPopover
             status={status}
             onCreateSession={onCreateSession}
@@ -586,12 +722,12 @@ export function CodeThread({
         </div>
       )}
 
-      {/* 消息、实时思考步骤与逐行 Diff 审批卡片流 */}
-      <div className="relative flex-1 min-h-0 flex flex-col">
+      {/* 消息、实时思考步骤与逐行 Diff 审批卡片流；O1 固定为最低层 */}
+      <div className="nbot-layer-content flex-1 min-h-0 flex flex-col">
         <div
           ref={scrollRef}
-          onScroll={onScroll}
-          className="flex-1 overflow-y-auto px-3 min-[900px]:px-5 py-4 flex flex-col gap-3.5"
+          onScroll={handleMessageScroll}
+          className="flex-1 overflow-y-auto px-3 min-[900px]:pl-12 min-[900px]:pr-5 py-4 flex flex-col gap-3.5"
         >
         {pendingQuestions.map((question) => (
           <CodeQuestionCard
@@ -759,6 +895,7 @@ export function CodeThread({
               return (
                 <div
                   key={msg.id}
+                  data-code-message-id={msg.id}
                   className="self-end max-w-[84%] flex flex-col items-end gap-1"
                 >
                   {msg.workflowSkill && (
@@ -771,6 +908,9 @@ export function CodeThread({
                     >
                       工作流：{msg.workflowSkill}
                       {skillMeta ? `（${skillMeta.shortName}）` : ''}
+                      {msg.workflowMode
+                        ? ` · ${WORKFLOW_MODE_SHORT[msg.workflowMode]}`
+                        : ''}
                     </span>
                   )}
                   <div
@@ -904,6 +1044,11 @@ export function CodeThread({
           </div>
         )}
         </div>
+        <CodeTimelineMinimap
+          items={timelineItems}
+          activeIndex={activeTimelineIndex}
+          onJump={jumpToTimeline}
+        />
         {showPill ? (
           <button
             type="button"
@@ -1043,7 +1188,7 @@ export function CodeThread({
                       className="flex-1 min-w-0 truncate"
                       title={item.content}
                     >
-                      {item.content.split(/\r?\n/)[0].slice(0, 60)}
+                      {(item.content ?? '').split(/\r?\n/)[0].slice(0, 60)}
                     </span>
                     {item.status === 'sending' && (
                       <span style={{ color: 'var(--muted)' }}>发送中…</span>
@@ -1056,9 +1201,9 @@ export function CodeThread({
                     {onRemoveQueued && (
                       <button
                         type="button"
-                        aria-label={`删除排队任务 ${item.content
-                          .split(/\r?\n/)[0]
-                          .slice(0, 60)}`}
+                        aria-label={`删除排队任务 ${(item.content ?? '')
+                        .split(/\r?\n/)[0]
+                        .slice(0, 60)}`}
                         onClick={() => onRemoveQueued(item.id)}
                         className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
                         style={{
@@ -1072,6 +1217,74 @@ export function CodeThread({
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {isCompact && activeSession && (
+            <div
+              className="flex items-center gap-1.5 px-4 pt-1 overflow-x-auto"
+              aria-label="会话模式"
+            >
+              <WorkflowModeMenu
+                value={activeSession.workflowMode ?? 'nbot'}
+                onChange={(mode) => updateSessionMode({ workflowMode: mode })}
+                disabled={!onUpdateSessionModes}
+                pending={modePending}
+              />
+              <WebSearchMenu
+                value={activeSession.webSearchMode ?? 'inherit'}
+                onChange={(mode) => updateSessionMode({ webSearchMode: mode })}
+                disabledReason={
+                  !onUpdateSessionModes
+                    ? '当前环境不能修改联网设置'
+                    : activeSession.agentId !== 'codex'
+                      ? '当前助手暂不支持原生联网开关'
+                      : null
+                }
+                pending={modePending}
+              />
+              <SessionCapabilitiesPopover
+                session={activeSession}
+                onLoadServers={
+                  api
+                    ? async () => (await api.listCodeMcpServers()).items
+                    : undefined
+                }
+              />
+            </div>
+          )}
+
+          {isCompact && timelineItems.length >= 2 && (
+            <div
+              className="flex items-center justify-end gap-1.5 px-4 pt-1"
+              aria-label="会话轮次导航"
+            >
+              <button
+                type="button"
+                disabled={activeTimelineIndex <= 0}
+                onClick={() => jumpToTimeline(activeTimelineIndex - 1)}
+                className="px-2 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer disabled:opacity-30"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+              >
+                上一轮
+              </button>
+              <button
+                type="button"
+                disabled={activeTimelineIndex >= timelineItems.length - 1}
+                onClick={() => jumpToTimeline(activeTimelineIndex + 1)}
+                className="px-2 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer disabled:opacity-30"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+              >
+                下一轮
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollToBottom()}
+                className="px-2 py-0.5 rounded-full border text-[10px] font-semibold cursor-pointer"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
+              >
+                最新
+              </button>
             </div>
           )}
 
@@ -1107,8 +1320,8 @@ export function CodeThread({
               : '主力电脑离线，请先开机连接（当前仅可浏览历史记录）'
           }
           placeholder="直接输入开发任务（@ 引用文件，$ 使用技能，/ 输入命令）..."
-          leftSlot={
-            <div className="flex items-center gap-1.5 flex-wrap">
+          metaSlot={
+            <div className="flex items-center gap-1.5 min-w-0">
               <span
                 aria-label="当前工作区"
                 title="会话创建后工作区已锁定；如需换目录请新建会话"
@@ -1131,6 +1344,10 @@ export function CodeThread({
                 disabled={!workerOnline}
                 onChange={onWorkflowSkillChange}
               />
+            </div>
+          }
+          leftSlot={
+            <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
               <input
                 ref={fileInputRef}
                 type="file"

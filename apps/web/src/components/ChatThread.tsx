@@ -235,7 +235,8 @@ export function ChatThread({
   return (
     <div className="flex-1 flex flex-col min-h-0 relative">
       {/* 顶部居中悬浮胶囊。主人点助手名字可配置定时推送；右侧是群协作与会话菜单。 */}
-      <header className="px-4 md:px-12 py-3 flex items-center justify-center gap-2 relative">
+      {/* O1：header 建立独立 stacking context，弹层始终高于下方消息内容 */}
+      <header className="nbot-layer-header px-4 md:px-12 py-3 flex items-center justify-center gap-2">
         {isOwner && groupBots.length > 0 ? (
         <button
           type="button"
@@ -486,8 +487,8 @@ export function ChatThread({
         />
       )}
 
-      {/* 消息滚动流 */}
-      <div className="relative flex-1 min-h-0 flex flex-col">
+      {/* 消息滚动流：O1 固定为最低层，内部代码块/表格不能越过 header 弹层 */}
+      <div className="nbot-layer-content flex-1 min-h-0 flex flex-col">
         <div
           ref={scrollRef}
           onScroll={onScroll}

@@ -11,6 +11,8 @@ export type QueuedCodeSendStatus = 'queued' | 'sending' | 'failed';
 
 export interface QueuedCodeSend {
   id: string;
+  /** Hub 持久队列行 id；未落库时为空 */
+  serverId?: string;
   sessionId: string;
   content: string;
   clientMsgId: string;
@@ -75,9 +77,8 @@ export function headQueuedCodeSend(
 export function updateQueuedCodeSend(
   list: QueuedCodeSend[],
   id: string,
-  patch: Partial<Pick<QueuedCodeSend, 'status' | 'error'>>
+  patch: Partial<Pick<QueuedCodeSend, 'status' | 'error' | 'serverId'>>
 ): QueuedCodeSend[] {
   return list.map((item) =>
     item.id === id ? { ...item, ...patch, error: patch.error } : item
-  );
-}
+  );}

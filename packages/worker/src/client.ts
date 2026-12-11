@@ -12,8 +12,11 @@ import type {
   ApprovalDecision,
   CodeAgentId,
   CodeAgentStatusDto,
+  CodeMcpPolicyDto,
   CodeModelOptionSelection,
   CodePermissionMode,
+  CodeWebSearchMode,
+  CodeWorkflowMode,
   RuntimeKind,
   WorkflowSkillId,
 } from '@nbot/shared';
@@ -109,6 +112,28 @@ function readModelOptions(
     }
   }
   return result;
+}
+
+/** 从 Hub 消息里读出工作流模式；非法值回退 nbot，保持旧客户端行为 */
+function readWorkflowMode(value: unknown): CodeWorkflowMode {
+  return value === 'native' || value === 'off' ? value : 'nbot';
+}
+
+/** 从 Hub 消息里读出联网三态；非法值回退 inherit */
+function readWebSearchMode(value: unknown): CodeWebSearchMode {
+  return value === 'on' || value === 'off' ? value : 'inherit';
+}
+
+/** 从 Hub 消息里读出 MCP 策略；缺省 all，不静默收紧 */
+function readMcpPolicy(value: unknown): CodeMcpPolicyDto {
+  if (!value || typeof value !== 'object') return { mode: 'all', servers: [] };
+  const record = value as Record<string, unknown>;
+  return {
+    mode: record.mode === 'allowlist' ? 'allowlist' : 'all',
+    servers: Array.isArray(record.servers)
+      ? record.servers.filter((item): item is string => typeof item === 'string')
+      : [],
+  };
 }
 
 interface HubIncomingMessage {
@@ -668,6 +693,9 @@ export class WorkerClient {
     const cwd = String(payload.cwd ?? '');
     const userPrompt = String(payload.prompt ?? '');
     const workflowSkill = (payload.workflowSkill as WorkflowSkillId) ?? 'auto';
+    const workflowMode = readWorkflowMode(payload.workflowMode);
+    const webSearchMode = readWebSearchMode(payload.webSearchMode);
+    const mcpPolicy = readMcpPolicy(payload.mcpPolicy);
     const modelOptions = readModelOptions(payload.modelOptions);
     const projectId = String(payload.projectId ?? '');
     if (projectId) this.sessionProjects.set(sessionId, projectId);
@@ -710,6 +738,7 @@ export class WorkerClient {
         cwd: safeCwd,
         userPrompt: promptForAgent,
         workflowSkill,
+        workflowMode,
         bundle: this.bundle,
       });
 
@@ -754,6 +783,9 @@ export class WorkerClient {
           prompt: wrapped.finalPrompt,
           rawUserPrompt: userPrompt,
           workflowSkill,
+          workflowMode,
+          webSearchMode,
+          mcpPolicy,
           permissionMode:
             this.sessionPermissionModes.get(sessionId) ?? 'approval',
           model:
@@ -868,6 +900,9 @@ export class WorkerClient {
       prompt: string;
       rawUserPrompt: string;
       workflowSkill: WorkflowSkillId;
+      workflowMode: CodeWorkflowMode;
+      webSearchMode: CodeWebSearchMode;
+      mcpPolicy: CodeMcpPolicyDto;
       permissionMode: CodePermissionMode;
       model?: string;
       reasoningEffort?: string;
@@ -884,6 +919,9 @@ export class WorkerClient {
       model: params.model ?? null,
       reasoningEffort: params.reasoningEffort ?? null,
       modelOptions: params.modelOptions,
+      workflowMode: params.workflowMode,
+      webSearchMode: params.webSearchMode,
+      mcpPolicy: params.mcpPolicy,
       attachmentsDir: this.attachmentStore.rootDir,
       onExternalRef: (ref) => {
         // 原生会话 ID 拿到即尽早保存，Worker 重启后可续接

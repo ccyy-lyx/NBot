@@ -984,6 +984,8 @@ class CodexAppServerSession implements AgentSession {
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly closeDeferred = createDeferred<boolean>();
+  /** O9：能力探测一轮只做一次；失败保留 reason，不阻塞后续消息 */
+  private capabilityProbed = false;
 
   constructor(
     private readonly runtime: CodexAppServerRuntime,
@@ -1014,13 +1016,87 @@ class CodexAppServerSession implements AgentSession {
     );
   }
 
+  /** O9：探测本次 Codex 会话可用的技能与 MCP 服务；失败只返回 reason */
+  private async probeCapabilitySnapshot(): Promise<Record<string, unknown> | null> {
+    if (this.capabilityProbed) return null;
+    this.capabilityProbed = true;
+    const probedAt = new Date().toISOString();
+    let reason: string | null = null;
+    let skills: Array<{ name: string; source?: string }> = [];
+    let mcpServers: Array<{ name: string; toolCount: number; enabled: boolean }> = [];
+    try {
+      const skillsResult = await this.rpc
+        .request<Record<string, unknown>>('skills/list', {}, 5_000)
+        .catch((error) => {
+          reason = errorText(error);
+          return null;
+        });
+      const rawSkills = Array.isArray(skillsResult?.skills)
+        ? skillsResult.skills
+        : Array.isArray(skillsResult?.items)
+          ? skillsResult.items
+          : [];
+      skills = rawSkills
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+        .map((item) => ({
+          name: typeof item.name === 'string' ? item.name.slice(0, 128) : '',
+          ...(typeof item.source === 'string' ? { source: item.source.slice(0, 64) } : {}),
+        }))
+        .filter((item) => item.name);
+    } catch (error) {
+      reason = errorText(error);
+    }
+    try {
+      const mcpResult = await this.rpc
+        .request<Record<string, unknown>>('mcpServerStatus/list', {}, 5_000)
+        .catch((error) => {
+          reason = errorText(error);
+          return null;
+        });
+      const rawServers = Array.isArray(mcpResult?.servers)
+        ? mcpResult.servers
+        : Array.isArray(mcpResult?.mcpServers)
+          ? mcpResult.mcpServers
+          : Array.isArray(mcpResult?.items)
+            ? mcpResult.items
+            : [];
+      mcpServers = rawServers
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+        .map((item) => {
+          const tools = Array.isArray(item.tools) ? item.tools.length : 0;
+          return {
+            name:
+              typeof item.name === 'string'
+                ? item.name.slice(0, 128)
+                : typeof item.serverName === 'string'
+                  ? item.serverName.slice(0, 128)
+                  : '',
+            toolCount:
+              typeof item.toolCount === 'number' && item.toolCount >= 0
+                ? item.toolCount
+                : tools,
+            enabled: item.enabled !== false,
+          };
+        })
+        .filter((item) => item.name);
+    } catch (error) {
+      reason = errorText(error);
+    }
+    return {
+      skills,
+      mcpServers,
+      webSearchSupported: null,
+      ...(reason ? { reason: reason.slice(0, 300) } : {}),
+      probedAt,
+    };
+  }
+
   public async startThread(): Promise<void> {
     const result = await this.rpc.request<Record<string, unknown>>(
       'thread/start',
       this.buildThreadParams(),
       15_000
-    );
-    const threadId = pickThreadId(result);
+    );    const threadId = pickThreadId(result);
     if (!threadId) {
       throw new RuntimeError(
         'CODEX_THREAD_START_FAILED',
@@ -1090,6 +1166,15 @@ class CodexAppServerSession implements AgentSession {
           { runId: input.runId }
         );
         return;
+      }
+
+      // O9 / S8：每会话探测一次能力快照；失败带 reason，不影响本轮执行。
+      const capability = await this.probeCapabilitySnapshot();
+      if (capability) {
+        yield normalizeAgentEvent(
+          { kind: 'capability_update', payload: capability },
+          { runId: input.runId }
+        );
       }
 
       try {
@@ -1296,6 +1381,26 @@ class CodexAppServerSession implements AgentSession {
     const serviceTier = this.resolveServiceTier();
     const config: Record<string, unknown> = {};
     if (effort) config.model_reasoning_effort = effort;
+    // O9 / S6：联网三态；inherit 不写，避免覆盖用户本机配置。
+    const webSearchMode = this.options.webSearchMode ?? 'inherit';
+    if (webSearchMode === 'on' || webSearchMode === 'off') {
+      config.tools = { web_search: webSearchMode === 'on' };
+    }
+    // O9 / S10：白名单外 MCP 服务显式 enabled=false；all 模式原样透传。
+    const policy = this.options.mcpPolicy;
+    const mcpServers = (this.options.mcpServers ?? []).map((server) => {
+      if (
+        policy?.mode === 'allowlist' &&
+        server &&
+        typeof server === 'object' &&
+        !Array.isArray(server)
+      ) {
+        const record = server as Record<string, unknown>;
+        const name = typeof record.name === 'string' ? record.name : '';
+        return { ...record, enabled: name ? policy.servers.includes(name) : false };
+      }
+      return server;
+    });
     return {
       cwd: this.options.cwd,
       approvalPolicy: permission.approvalPolicy,
@@ -1303,7 +1408,7 @@ class CodexAppServerSession implements AgentSession {
       model: this.options.model ?? undefined,
       ...(Object.keys(config).length > 0 ? { config } : {}),
       ...(serviceTier.present ? { serviceTier: serviceTier.value } : {}),
-      mcpServers: this.options.mcpServers ?? [],
+      mcpServers,
       additionalDirectories: extraDirectories.length > 0 ? extraDirectories : undefined,
     };
   }
@@ -1330,6 +1435,8 @@ class CodexAppServerSession implements AgentSession {
 
     const effort = this.resolveReasoningEffort();
     const serviceTier = this.resolveServiceTier();
+    // O9 / S4：NBot 模式禁用冲突的 superpowers 插件；native/off 不注入也不禁用。
+    const workflowMode = this.options.workflowMode ?? 'nbot';
     return {
       threadId: this.threadId,
       input: items,
@@ -1337,6 +1444,9 @@ class CodexAppServerSession implements AgentSession {
       model: this.options.model ?? undefined,
       ...(effort ? { effort } : {}),
       ...(serviceTier.present ? { serviceTier: serviceTier.value } : {}),
+      ...(workflowMode === 'nbot'
+        ? { disabledPluginIds: ['superpowers@openai-api-curated'] }
+        : { disabledPluginIds: [] }),
     };
   }
 
