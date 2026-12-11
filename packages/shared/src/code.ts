@@ -658,6 +658,44 @@ export interface InjectWorkflowResp {
   skippedExistingFiles: string[];
 }
 
+/** 已接入项目的工作流升级分类 */
+export type WorkflowUpgradeCategory =
+  | 'add'
+  | 'update'
+  | 'latest'
+  | 'modified'
+  | 'unmanaged'
+  | 'removed'
+  | 'failed';
+
+/** 单个受管文件的升级结论 */
+export interface WorkflowUpgradeFileReport {
+  path: string;
+  category: WorkflowUpgradeCategory;
+  reason?: string;
+}
+
+/** 升级预览/执行报告 */
+export interface WorkflowUpgradeReport {
+  bundleVersion: string;
+  hasManifest: boolean;
+  files: WorkflowUpgradeFileReport[];
+  counts: Record<WorkflowUpgradeCategory, number>;
+  /** 预览为预计清单，执行为成功写入后的新清单 */
+  manifest: Record<string, string>;
+}
+
+/** 执行升级入参：必须确认，并携带预览时的 bundle 版本 */
+export const WorkflowUpgradeApplyReqSchema = z.object({
+  confirmed: z.literal(true, {
+    errorMap: () => ({ message: '必须经预览确认后才能执行工作流升级' }),
+  }),
+  expectedBundleVersion: z.string().trim().min(1).max(64),
+});
+export type WorkflowUpgradeApplyReq = z.infer<
+  typeof WorkflowUpgradeApplyReqSchema
+>;
+
 /* ==========================================================================
  * 原生运行时与持久事件契约（S1）
  * 说明：以下类型被 Worker、Hub、Web 共用，严禁引入 provider 私有类型。

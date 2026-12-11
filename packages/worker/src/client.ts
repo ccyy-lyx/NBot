@@ -58,8 +58,11 @@ import {
   buildWorkflowWrappedPrompt,
   buildWorkflowInjectionPreview,
   injectWorkflowSafely,
+  applyWorkflowUpgrade,
+  previewWorkflowUpgrade,
   resolveBuiltinCodingFlowDir,
   validateAndLoadWorkflowBundle,
+  WorkflowUpgradeError,
   type LoadedWorkflowBundle,
 } from './workflowEngine.js';
 
@@ -1229,6 +1232,88 @@ export class WorkerClient {
             ok: false,
             error:
               err instanceof Error ? err.message : '回滚随仓内置工作流失败',
+          });
+        }
+        return;
+      }
+
+      if (method === 'workflow.upgrade_preview') {
+        try {
+          const targetDir = String(params.targetDir ?? '');
+          const previousManifest =
+            typeof params.previousManifest === 'object' &&
+            params.previousManifest !== null
+              ? (params.previousManifest as Record<string, string>)
+              : {};
+          const report = previewWorkflowUpgrade({
+            targetDir,
+            sourceDir: this.bundle.sourcePath,
+            bundleVersion: this.bundle.bundleVersion,
+            previousManifest,
+            pathGuard: this.pathGuard,
+          });
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data: report,
+          });
+        } catch (err) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error:
+              err instanceof Error ? err.message : '预览工作流升级失败',
+          });
+        }
+        return;
+      }
+
+      if (method === 'workflow.upgrade') {
+        try {
+          const targetDir = String(params.targetDir ?? '');
+          const expectedBundleVersion =
+            typeof params.expectedBundleVersion === 'string'
+              ? params.expectedBundleVersion
+              : '';
+          if (!expectedBundleVersion) {
+            throw new WorkflowUpgradeError(
+              'WORKFLOW_UPGRADE_VERSION_CHANGED',
+              '缺少预览版本，请重新预览'
+            );
+          }
+          const previousManifest =
+            typeof params.previousManifest === 'object' &&
+            params.previousManifest !== null
+              ? (params.previousManifest as Record<string, string>)
+              : {};
+          const report = applyWorkflowUpgrade({
+            targetDir,
+            sourceDir: this.bundle.sourcePath,
+            bundleVersion: this.bundle.bundleVersion,
+            previousManifest,
+            pathGuard: this.pathGuard,
+            expectedBundleVersion,
+          });
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data: report,
+          });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : '执行工作流升级失败';
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error:
+              err instanceof WorkflowUpgradeError &&
+              err.code === 'WORKFLOW_UPGRADE_VERSION_CHANGED'
+                ? `WORKFLOW_UPGRADE_VERSION_CHANGED|${message}`
+                : message,
           });
         }
         return;

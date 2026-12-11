@@ -16,6 +16,9 @@ import {
   type InjectWorkflowResp,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
+  type WorkflowUpgradeCategory,
+  type WorkflowUpgradeFileReport,
+  type WorkflowUpgradeReport,
 } from '@nbot/shared';
 import type { PathGuard } from './pathGuard.js';
 
@@ -372,6 +375,319 @@ export function computeWorkflowBundleVersion(rootDir: string): string {
     hash.update('\0');
   }
   return `cf-${hash.digest('hex').slice(0, 12)}`;
+}
+
+/** 已接入项目清单式升级错误：稳定错误码 + 人话原因 */
+export class WorkflowUpgradeError extends Error {
+  public readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'WorkflowUpgradeError';
+    this.code = code;
+  }
+}
+
+export interface WorkflowUpgradeParams {
+  targetDir: string;
+  sourceDir: string;
+  bundleVersion: string;
+  previousManifest?: Record<string, string> | null;
+  pathGuard: PathGuard;
+  /** 执行时携带预览版本；不一致拒绝写入 */
+  expectedBundleVersion?: string;
+}
+
+const UPGRADE_CATEGORIES: readonly WorkflowUpgradeCategory[] = [
+  'add',
+  'update',
+  'latest',
+  'modified',
+  'unmanaged',
+  'removed',
+  'failed',
+];
+const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
+
+function sha256(content: Buffer): string {
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
+/** 只接受顶层 AGENTS.md 与 .agents/ 下安全相对路径 */
+function isManagedSafeRelativePath(relativePath: string): boolean {
+  if (
+    relativePath !== 'AGENTS.md' &&
+    !relativePath.startsWith('.agents/')
+  ) {
+    return false;
+  }
+  if (
+    relativePath.includes('\\') ||
+    relativePath.includes('\u0000') ||
+    path.isAbsolute(relativePath)
+  ) {
+    return false;
+  }
+  return relativePath
+    .split('/')
+    .every(
+      (segment) =>
+        Boolean(segment) &&
+        segment !== '.' &&
+        segment !== '..' &&
+        !/[<>:"|?*]/.test(segment)
+    );
+}
+
+/** 只保留合法的上次清单，避免被篡改的清单触发越界路径 */
+function normalizePreviousManifest(
+  raw: Record<string, string> | null | undefined
+): Record<string, string> {
+  if (!raw || typeof raw !== 'object') return {};
+  const result: Record<string, string> = {};
+  for (const [relativePath, hash] of Object.entries(raw)) {
+    if (
+      isManagedSafeRelativePath(relativePath) &&
+      typeof hash === 'string' &&
+      SHA256_PATTERN.test(hash)
+    ) {
+      result[relativePath] = hash.toLowerCase();
+    }
+  }
+  return result;
+}
+
+/** 解析目标文件路径并确保它在项目目录内 */
+function resolveUpgradeTarget(
+  targetDir: string,
+  relativePath: string
+): string {
+  const full = path.resolve(targetDir, ...relativePath.split('/'));
+  const relative = path.relative(targetDir, full);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new WorkflowUpgradeError(
+      'WORKFLOW_UPGRADE_PATH_TRAVERSAL',
+      `升级目标越出项目目录，已拒绝：${relativePath}`
+    );
+  }
+  return full;
+}
+
+/** 写入目标文件；失败时尽量恢复旧内容，绝不谎报成功 */
+function writeUpgradeTarget(
+  targetPath: string,
+  content: Buffer,
+  previousBytes: Buffer | null
+): string | null {
+  try {
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, content);
+    return null;
+  } catch {
+    if (previousBytes) {
+      try {
+        fs.writeFileSync(targetPath, previousBytes);
+      } catch {
+        // 恢复失败也只能如实报告失败
+      }
+    } else {
+      try {
+        fs.rmSync(targetPath, { force: true });
+      } catch {
+        // 清理失败不掩盖写入错误
+      }
+    }
+    return '文件写入失败，请检查目录权限或文件是否被占用';
+  }
+}
+
+/**
+ * 预览/执行已接入项目的工作流升级。
+ * dryRun=true 时绝不写盘；dryRun=false 只写 add/update，其他类一律不动。
+ */
+function planWorkflowUpgrade(
+  params: WorkflowUpgradeParams,
+  dryRun: boolean
+): WorkflowUpgradeReport {
+  if (
+    !dryRun &&
+    params.expectedBundleVersion &&
+    params.expectedBundleVersion !== params.bundleVersion
+  ) {
+    throw new WorkflowUpgradeError(
+      'WORKFLOW_UPGRADE_VERSION_CHANGED',
+      '工作流已更新，请重新预览'
+    );
+  }
+
+  const targetDir = params.pathGuard.assertAuthorized(params.targetDir);
+  const previousManifest = normalizePreviousManifest(params.previousManifest);
+  const sourceDir = path.resolve(params.sourceDir);
+  const files: WorkflowUpgradeFileReport[] = [];
+  const manifest: Record<string, string> = {};
+  const counts = Object.fromEntries(
+    UPGRADE_CATEGORIES.map((category) => [category, 0])
+  ) as Record<WorkflowUpgradeCategory, number>;
+
+  const sourcePaths = listAllowedWorkflowFiles(sourceDir).sort();
+  const sourceSet = new Set(sourcePaths);
+
+  for (const relativePath of sourcePaths) {
+    if (!isManagedSafeRelativePath(relativePath)) {
+      continue;
+    }
+    const sourceFull = path.join(sourceDir, ...relativePath.split('/'));
+    let sourceBytes: Buffer;
+    try {
+      sourceBytes = fs.readFileSync(sourceFull);
+    } catch {
+      throw new WorkflowUpgradeError(
+        'WORKFLOW_UPGRADE_SOURCE_UNAVAILABLE',
+        `当前工作流文件不可读：${relativePath}`
+      );
+    }
+    const sourceHash = sha256(sourceBytes);
+    const targetPath = resolveUpgradeTarget(targetDir, relativePath);
+
+    let targetStat: fs.Stats | null = null;
+    try {
+      targetStat = fs.lstatSync(targetPath);
+    } catch {
+      targetStat = null;
+    }
+
+    if (!targetStat) {
+      if (dryRun) {
+        files.push({ path: relativePath, category: 'add' });
+        counts.add += 1;
+        manifest[relativePath] = sourceHash;
+        continue;
+      }
+      const error = writeUpgradeTarget(targetPath, sourceBytes, null);
+      if (error) {
+        files.push({
+          path: relativePath,
+          category: 'failed',
+          reason: error,
+        });
+        counts.failed += 1;
+      } else {
+        files.push({ path: relativePath, category: 'add' });
+        counts.add += 1;
+        manifest[relativePath] = sourceHash;
+      }
+      continue;
+    }
+
+    if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+      files.push({
+        path: relativePath,
+        category: 'failed',
+        reason: '目标路径不是普通文件（可能是目录或符号链接），已拒绝',
+      });
+      counts.failed += 1;
+      continue;
+    }
+
+    let targetBytes: Buffer;
+    try {
+      targetBytes = fs.readFileSync(targetPath);
+    } catch {
+      files.push({
+        path: relativePath,
+        category: 'failed',
+        reason: '目标文件无法读取，请检查权限',
+      });
+      counts.failed += 1;
+      continue;
+    }
+    const targetHash = sha256(targetBytes);
+    const previousHash = previousManifest[relativePath];
+
+    if (previousHash && targetHash === sourceHash) {
+      files.push({ path: relativePath, category: 'latest' });
+      counts.latest += 1;
+      manifest[relativePath] = sourceHash;
+      continue;
+    }
+
+    if (previousHash && targetHash === previousHash) {
+      if (dryRun) {
+        files.push({ path: relativePath, category: 'update' });
+        counts.update += 1;
+        manifest[relativePath] = sourceHash;
+        continue;
+      }
+      const error = writeUpgradeTarget(targetPath, sourceBytes, targetBytes);
+      if (error) {
+        files.push({
+          path: relativePath,
+          category: 'failed',
+          reason: error,
+        });
+        counts.failed += 1;
+        manifest[relativePath] = previousHash;
+      } else {
+        files.push({ path: relativePath, category: 'update' });
+        counts.update += 1;
+        manifest[relativePath] = sourceHash;
+      }
+      continue;
+    }
+
+    if (previousHash) {
+      files.push({
+        path: relativePath,
+        category: 'modified',
+        reason: '文件已被用户修改，保留不动',
+      });
+      counts.modified += 1;
+      manifest[relativePath] = previousHash;
+      continue;
+    }
+
+    files.push({
+      path: relativePath,
+      category: 'unmanaged',
+      reason: '没有上次接入清单，保留现状',
+    });
+    counts.unmanaged += 1;
+  }
+
+  // 上次清单有、当前 bundle 没有：保留文件与清单条目，只报告
+  for (const relativePath of Object.keys(previousManifest).sort()) {
+    if (sourceSet.has(relativePath)) continue;
+    files.push({
+      path: relativePath,
+      category: 'removed',
+      reason: '上游已移除该文件，保留不动',
+    });
+    counts.removed += 1;
+    manifest[relativePath] = previousManifest[relativePath];
+  }
+
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return {
+    bundleVersion: params.bundleVersion,
+    hasManifest: Object.keys(previousManifest).length > 0,
+    files,
+    counts,
+    manifest,
+  };
+}
+
+/** 只读预览：不写目标项目、不写清单 */
+export function previewWorkflowUpgrade(
+  params: WorkflowUpgradeParams
+): WorkflowUpgradeReport {
+  return planWorkflowUpgrade(params, true);
+}
+
+/** 执行升级：只写 add/update；返回新清单与分类报告 */
+export function applyWorkflowUpgrade(
+  params: WorkflowUpgradeParams
+): WorkflowUpgradeReport {
+  return planWorkflowUpgrade(params, false);
 }
 
 /**
