@@ -171,6 +171,32 @@ export const chatUsageLedger = pgTable(
 );
 
 /** Chat 费用估算：按模型维护多版本参考单价（只新增，不覆盖历史） */
+/** B1-1：Chat 长对话压缩摘要；原始消息仍保留在 chat_messages */
+export const chatConversationSummaries = pgTable(
+  'chat_conversation_summaries',
+  {
+    conversationId: uuid('conversation_id')
+      .primaryKey()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    summary: text('summary').notNull(),
+    coveredUntilMessageId: uuid('covered_until_message_id'),
+    coveredUntilCreatedAt: timestamp('covered_until_created_at', {
+      withTimezone: true,
+    }).notNull(),
+    coveredMessageCount: integer('covered_message_count').notNull().default(0),
+    model: varchar('model', { length: 128 }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_conversation_summaries_updated').on(table.updatedAt),
+  ]
+);
+
 export const chatModelPrices = pgTable(
   'chat_model_prices',
   {

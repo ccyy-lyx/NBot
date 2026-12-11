@@ -427,6 +427,35 @@ export interface ChatMessageDto {
 }
 
 /** 免费语音转文字响应结构（仅返回文字供确认，服务端绝不直接发消息） */
+/** Chat 长对话压缩摘要（B1-1）；原始消息仍保留 */
+export interface ChatConversationSummaryDto {
+  conversationId: string;
+  summary: string;
+  coveredUntilMessageId: string | null;
+  coveredUntilCreatedAt: string;
+  coveredMessageCount: number;
+  model: string | null;
+  updatedAt: string;
+}
+
+/** Chat 历史检索命中项（B1-1） */
+export interface ChatSearchHitDto {
+  messageId: string;
+  conversationId: string;
+  conversationTitle: string;
+  senderType: 'user' | 'bot' | 'system';
+  senderName: string;
+  content: string;
+  snippet: string;
+  createdAt: string;
+}
+
+/** 会话消息响应：摘要用于提示早期消息已压缩 */
+export interface ChatMessagesResp {
+  items: ChatMessageDto[];
+  summary: ChatConversationSummaryDto | null;
+}
+
 export interface VoiceTranscribeResp {
   text: string;
 }

@@ -18,6 +18,9 @@ import {
   type BotUpsertReq,
   type ChatMessageDto,
   type ChatModelPriceDto,
+  type ChatConversationSummaryDto,
+  type ChatMessagesResp,
+  type ChatSearchHitDto,
   type CodeApprovalDecision,
   type CodeApprovalDto,
   type ChatUsageListDto,
@@ -611,8 +614,24 @@ export class NBotApiClient {
 
   public listMessages(
     conversationId: string
-  ): Promise<{ items: ChatMessageDto[] }> {
+  ): Promise<ChatMessagesResp> {
     return this.request(`/api/v1/conversations/${conversationId}/messages`);
+  }
+
+  public getConversationSummary(
+    conversationId: string
+  ): Promise<{ summary: ChatConversationSummaryDto | null }> {
+    return this.request(`/api/v1/conversations/${conversationId}/summary`);
+  }
+
+  public searchChatMessages(
+    query: string,
+    conversationId?: string,
+    limit = 20
+  ): Promise<{ items: ChatSearchHitDto[] }> {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    if (conversationId) params.set('conversationId', conversationId);
+    return this.request(`/api/v1/chat/search?${params.toString()}`);
   }
 
   public sendMessage(

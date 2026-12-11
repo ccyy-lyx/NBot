@@ -10,12 +10,14 @@ import {
   MoreHorizontal,
   Pencil,
   RefreshCw,
+  Search,
   Square,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type {
   AvatarColor,
   BotAvatarId,
+  ChatConversationSummaryDto,
   ChatImageAttachment,
   ChatMessageDto,
   ConversationDto,
@@ -74,6 +76,12 @@ export interface ChatThreadProps {
   /** 会话右上角 ⋯ 菜单：重命名与软归档；不传则隐藏对应菜单 */
   onRenameConversation?: (title: string) => Promise<void>;
   onArchiveConversation?: () => Promise<void>;
+  /** B1-1：打开历史检索 */
+  onOpenSearch?: () => void;
+  /** B1-1：从检索结果跳转后高亮的消息 ID */
+  focusMessageId?: string | null;
+  /** B1-1：较早消息的压缩摘要 */
+  summary?: ChatConversationSummaryDto | null;
 }
 
 function MessageImages({ meta }: { meta: ChatMessageDto['meta'] }) {
@@ -119,6 +127,9 @@ export function ChatThread({
   allowImages = true,
   onRenameConversation,
   onArchiveConversation,
+  onOpenSearch,
+  focusMessageId,
+  summary,
 }: ChatThreadProps) {
   const [showTechDetail, setShowTechDetail] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -145,6 +156,9 @@ export function ChatThread({
     : ((primaryBot?.avatarColor as AvatarColor) ?? 'teal');
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [highlightMessageId, setHighlightMessageId] = useState<string | null>(
+    null
+  );
   const lastUserMessageId =
     [...messages].reverse().find((msg) => msg.senderType === 'user')?.id ?? null;
   const lastMessageLength = messages[messages.length - 1]?.content.length ?? 0;
@@ -154,6 +168,20 @@ export function ChatThread({
     resetKey: `${conversation.id}:${lastUserMessageId ?? ''}`,
     enabled: true,
   });
+
+  useEffect(() => {
+    if (!focusMessageId) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(
+      `[data-chat-message-id="${focusMessageId}"]`
+    );
+    if (!target) return;
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setHighlightMessageId(focusMessageId);
+    const timer = window.setTimeout(() => setHighlightMessageId(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [focusMessageId, messages.length]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -315,6 +343,22 @@ export function ChatThread({
         </div>
         )}
         <div className="absolute right-3 md:right-4 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+          {onOpenSearch && (
+            <button
+              type="button"
+              aria-label="搜索聊天记录"
+              title="搜索聊天记录"
+              onClick={onOpenSearch}
+              className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer"
+              style={{
+                backgroundColor: 'var(--card-bg)',
+                borderColor: 'var(--border)',
+                color: 'var(--text)',
+              }}
+            >
+              <Search size={15} />
+            </button>
+          )}
           {headerRightSlot}
           <div ref={menuRef} className="relative">
               <button
@@ -499,6 +543,23 @@ export function ChatThread({
           onScroll={onScroll}
           className="flex-1 overflow-y-auto px-5 py-3 flex flex-col gap-3.5"
         >
+        {summary && (
+          <details
+            className="self-center max-w-2xl w-full rounded-2xl border px-3.5 py-2.5 text-xs"
+            style={{
+              backgroundColor: 'var(--subtle-bg)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-2)',
+            }}
+          >
+            <summary className="cursor-pointer font-semibold">
+              较早消息已压缩为摘要 · 覆盖 {summary.coveredMessageCount} 条
+            </summary>
+            <p className="mt-2 whitespace-pre-wrap leading-relaxed">
+              {summary.summary}
+            </p>
+          </details>
+        )}
         {messages.length === 0 && !streamingText && !isStreaming ? (
           <div className="my-auto text-center flex flex-col items-center gap-2.5 py-8">
             <BotAvatar
@@ -525,10 +586,17 @@ export function ChatThread({
               return (
                 <div
                   key={msg.id}
+                  data-chat-message-id={msg.id}
                   className="self-center text-xs px-3 py-1 rounded-full"
                   style={{
                     backgroundColor: 'var(--subtle-bg)',
                     color: 'var(--text-2)',
+                    ...(highlightMessageId === msg.id
+                      ? {
+                          outline: '2px solid #3b82f6',
+                          outlineOffset: '3px',
+                        }
+                      : {}),
                   }}
                 >
                   {msg.content}
@@ -541,7 +609,19 @@ export function ChatThread({
             );
 
             return (
-              <div key={msg.id} className="flex flex-col gap-1.5">
+              <div
+                key={msg.id}
+                data-chat-message-id={msg.id}
+                className="flex flex-col gap-1.5 rounded-2xl"
+                style={
+                  highlightMessageId === msg.id
+                    ? {
+                        outline: '2px solid #3b82f6',
+                        outlineOffset: '4px',
+                      }
+                    : undefined
+                }
+              >
                 {idx === messages.length - 1 && isUser && messages.length > 1 && (
                   <div className="flex items-center gap-2 text-[11px] font-semibold text-blue-500 my-1">
                     <span className="flex-1 h-px bg-blue-500/25" />

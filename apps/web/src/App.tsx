@@ -20,8 +20,10 @@ import {
   type BareModelOption,
   type BotAvatarId,
   type BotDto,
+  type ChatConversationSummaryDto,
   type ChatImageAttachment,
   type ChatMessageDto,
+  type ChatSearchHitDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
   type CodeApprovalDto,
@@ -56,6 +58,7 @@ import { AppShell } from './components/AppShell';
 import { ArchivedConversationsSheet } from './components/ArchivedConversationsSheet';
 import { BotAvatar } from './components/BotAvatar';
 import { ChatThread, type ChatDisplayError } from './components/ChatThread';
+import { ChatSearchModal } from './components/ChatSearchModal';
 import type { CodeDraftCreateParams } from './components/CodeDraftSession';
 import { CodeWorkbench } from './components/CodeWorkbench';
 import { CodeWorkspaceList } from './components/CodeWorkspaceList';
@@ -186,6 +189,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
   >(null);
   const [messagesByConv, setMessagesByConv] = useState<
     Record<string, ChatMessageDto[]>
+  >({});
+  const [chatSummaryByConv, setChatSummaryByConv] = useState<
+    Record<string, ChatConversationSummaryDto | null>
+  >({});
+  const [chatSearchOpen, setChatSearchOpen] = useState(false);
+  const [chatFocusByConv, setChatFocusByConv] = useState<
+    Record<string, string | null>
   >({});
   const [streamingByConv, setStreamingByConv] = useState<
     Record<string, StreamSlot>
@@ -1515,6 +1525,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
         setMessagesByConv((prev) => ({
           ...prev,
           [activeConvId]: Array.isArray(res?.items) ? res.items : [],
+        }));
+        setChatSummaryByConv((prev) => ({
+          ...prev,
+          [activeConvId]: res?.summary ?? null,
         }));
       })
       .catch((err) => {
@@ -3137,6 +3151,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
                       handleArchiveConversation(cid, { silentError: true })
               }
               chatError={errorByConv[cid]}
+              onOpenSearch={() => setChatSearchOpen(true)}
+              focusMessageId={chatFocusByConv[cid] ?? null}
+              summary={chatSummaryByConv[cid] ?? null}
               headerRightSlot={
                 isGroup ? (
                   <GroupCollabPopover
@@ -3410,6 +3427,28 @@ export function AppContent({ initialPath }: AppRouterProps) {
         />
       )}
       <ToastHost toast={toast} onDismiss={dismissToast} />
+      {chatSearchOpen && (
+        <ChatSearchModal
+          api={api}
+          conversationId={activeConvId ?? undefined}
+          onClose={() => setChatSearchOpen(false)}
+          onSelect={(hit: ChatSearchHitDto) => {
+            const conv = conversations.find(
+              (c) => c.id === hit.conversationId
+            );
+            if (conv) {
+              openConversation(conv);
+            } else {
+              setActiveConvId(hit.conversationId);
+            }
+            setChatFocusByConv((prev) => ({
+              ...prev,
+              [hit.conversationId]: hit.messageId,
+            }));
+            setChatSearchOpen(false);
+          }}
+        />
+      )}
     </>
   );
 }

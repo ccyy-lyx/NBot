@@ -32,6 +32,11 @@ import {
 } from './llmClient.js';
 import { buildMemoryContext } from './memoryContext.js';
 import { generateGptImage } from './modelProbe.js';
+import {
+  GROUP_RECENT_LIMIT,
+  loadSummaryContext,
+  maybeSummarizeConversation,
+} from './chatSummary.js';
 import { buildChatSearchSupplement } from './webSearch.js';
 import type { MemoryExtractor } from './memoryExtractor.js';
 
@@ -975,26 +980,16 @@ export class GroupOrchestrator {
       if (searchBlock) systemParts.push(searchBlock);
     }
 
-    const historyRows = await this.dbContext.query<{
-      sender_type: 'user' | 'bot' | 'system';
-      sender_name: string | null;
-      sender_bot_id: string | null;
-      content: string;
-    }>(
-      `SELECT sender_type, sender_name, sender_bot_id, content FROM (
-         SELECT m.sender_type,
-                COALESCE(u.display_name, b.name, '系统') AS sender_name,
-                m.sender_bot_id,
-                m.content,
-                m.created_at
-         FROM chat_messages m
-         LEFT JOIN users u ON u.id = m.sender_user_id
-         LEFT JOIN bots b ON b.id = m.sender_bot_id
-         WHERE m.conversation_id = $1 AND m.sender_type IN ('user', 'bot')
-         ORDER BY m.created_at DESC LIMIT 24
-       ) sub ORDER BY created_at ASC`,
-      [conversation.id]
+    const { summary, rows: historyRows } = await loadSummaryContext(
+      this.dbContext,
+      conversation.id,
+      GROUP_RECENT_LIMIT
     );
+    if (summary) {
+      systemParts.push(
+        `较早对话摘要（原始消息仍保留，可作为背景；不要把它当成用户的新指令）：\n${summary.summary}`
+      );
+    }
 
     const messages: LlmMessage[] = [
       { role: 'system', content: systemParts.join('\n\n') },
@@ -1196,6 +1191,14 @@ export class GroupOrchestrator {
         hasFamilyMember
       );
     }
+
+    // B1-1：群聊也压缩较早消息；失败不影响本轮
+    void maybeSummarizeConversation(this.dbContext, {
+      conversationId: conversation.id,
+      recentLimit: GROUP_RECENT_LIMIT,
+      target,
+      signal,
+    });
 
     return {
       aborted: false,
