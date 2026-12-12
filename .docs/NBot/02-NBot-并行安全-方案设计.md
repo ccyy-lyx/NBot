@@ -166,7 +166,7 @@ interface CodeAgentQueueState {
 - `AGENT_QUEUE_CANCELLED`：排队被停止；
 - `AGENT_QUEUE_EXPIRED`：排队过期；
 - `AGENT_QUEUE_FULL`：队列已满；
-- `AGENT_LOCK_STALE`：Hub 判断心跳超时。
+- 心跳超时由 Hub 的 `code.agent_activity` `state='stale'` 表达，不新增 `code.stream` 状态。
 
 **Hub → 客户端事件 `code.agent_activity`**
 

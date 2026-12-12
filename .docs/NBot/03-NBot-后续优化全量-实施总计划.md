@@ -61,7 +61,7 @@
 | ID | 事项 | 来源 | 状态 | 依赖/下一步 |
 | --- | --- | --- | --- | --- |
 | B2-1 | Code 子智能体 P1：父子会话 + 等待中 + 结果回灌 + 血缘 | Code 子智能体 P1 | 未开始 | 数据模型、Hub 编排、等待态查询补齐、级联停止、幂等恢复、UI 血缘。 |
-| B2-2 | 并行安全：agy 单登录互踢、写者可见性、安全停止 | 远程接管 P0 | **部分完成** | Worker `agentConcurrency.ts`：agy 单活动轮次，第二个会话收到 `AGENT_BUSY` 安全拒绝（提交 `bcc6099`）。S2 已完成：锁带 `turnId` 防旧轮次误清、15 秒活动心跳、Hub `agent.activity` 聚合与 `code.agent_activity` 广播、Code 会话行 agy 徽标与跨会话提示条；`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 1/1。S3 已完成：FIFO 队列（5 条/10 分钟/TTL/去重/同会话替换）、自动推进、排队/满/过期/取消状态、Code 排队徽标与会话提示条；`agentTurnQueue.test.ts` 8/8、`codeAgentActivity.test.tsx` 2/2。未做安全停止排除当前会话；切片计划见 `01/02/03-NBot-并行安全-*`，下一步 S4。 |
+| B2-2 | 并行安全：agy 单登录互踢、写者可见性、安全停止 | 远程接管 P0 | **部分完成** | Worker `agentConcurrency.ts`：agy 单活动轮次，第二个会话收到 `AGENT_BUSY` 安全拒绝（提交 `bcc6099`）。S2 已完成：锁带 `turnId` 防旧轮次误清、15 秒活动心跳、Hub `agent.activity` 聚合与 `code.agent_activity` 广播、Code 会话行 agy 徽标与跨会话提示条；`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 1/1。S3 已完成：FIFO 队列（5 条/10 分钟/TTL/去重/同会话替换）、自动推进、排队/满/过期/取消状态、Code 排队徽标与会话提示条；`agentTurnQueue.test.ts` 8/8、`codeAgentActivity.test.tsx` 2/2。S4 已完成：安全停止只影响目标会话、锁归属竞态回归、Hub 45 秒活动心跳 stale 与未知态 UI；`clientAgentQueue.test.ts` 3/3、`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 3/3。切片计划见 `01/02/03-NBot-并行安全-*`，下一步 S5。 |
 | B2-3 | 会话级 Git worktree 隔离 | 远程接管 P0/P1 | 未开始 | 创建/清理安全、未提交/未合并/被引用/被占用默认保留、Windows 路径、失败回退。 |
 | B2-4 | 原生进程所有权恢复与继续会话完整版 | 远程接管 P0/P1 | 未开始 | 先停旧进程/账号校验/原生会话恢复、90 秒超时、摘要接力、工具不重放。 |
 | B2-5 | Hub 侧队列自动派活 | O10 尾巴 | 未开始 | 抽出派活服务、原子领取队首、`sending/sent` 幂等、重启对账、前端并发兼容。 |
@@ -130,6 +130,7 @@
 | 2026-12-12 | B2-2 | agy 单活动轮次 | `agentConcurrency.test.ts` 3/3；worker typecheck + eslint 通过 | 部分完成 |
 | 2026-12-12 | B2-2 S2 | 锁归属 + 心跳 + Code 可见性 | `AgentTurnLock`/turnId；`agent.activity` + `code.agent_activity` + 快照接口 + Code 徽标；`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 1/1；全量 608/608；typecheck/eslint 通过 | 已完成 |
 | 2026-12-12 | B2-2 S3 | agy FIFO 等待队列 + 自动推进 | `agentTurnQueue.ts`；队列 5 条/10 分钟/TTL/去重/同会话替换；`AGENT_QUEUED` / `AGENT_STARTED` / `AGENT_QUEUE_FULL` / `AGENT_QUEUE_EXPIRED` / `AGENT_QUEUE_CANCELLED`；Code 排队徽标与会话提示条；`agentTurnQueue.test.ts` 8/8、`codeAgentActivity.test.tsx` 2/2；全量 617/617；typecheck/eslint 通过 | 已完成 |
+| 2026-12-12 | B2-2 S4 | 安全停止 + 竞态回归 + 状态恢复 | `abortSessionRun` 只停目标会话；锁由 finally 释放并推进队列；Hub 45 秒 stale 与未知态 UI；`clientAgentQueue.test.ts` 3/3、`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 3/3；全量 621/621；typecheck/eslint 通过 | 已完成 |
 | 2026-12-12 | B1-4 / B2-2 | 补 01/02/03 切片计划 | 新增 `01/02/03-NBot-Chat工具箱-*` 与 `01/02/03-NBot-并行安全-*`；只写文档，不改业务代码 | 已完成 |
 | 2026-12-12 | B1-4 S4 | MCP 服务器持久化 + 设置页 | `0038` 迁移、`chatMcpServers.ts`、`chatMcpServers` 路由、`ChatMcpServerCard`；`chatMcpServers.test.ts` 5/5、`mcpClient.test.ts` 4/4、`chatMcpServerCard.test.tsx` 2/2；全量 585/585；typecheck/eslint 通过 | 已完成 |
 | 2026-12-12 | B1-4 S5 | OpenAI 工具循环 + 审计 + 工具卡 | `0039` 迁移、`chatToolLoop.ts`、LLM 工具协议、`ChatToolCallCard`；`chatToolLoop.test.ts` 6/6、`llmClientTools.test.ts` 3/3、`chatToolCallCard.test.tsx` 3/3；全量 597/597；typecheck/eslint 通过 | 已完成 |
@@ -155,7 +156,7 @@
 
 1. **B1-4 收尾**：功能与文档已完成；按 `04-NBot-Chat工具箱-交付说明.md` 第 3/10 节做真实 MCP、真实模型、家人/群聊与视觉人工点检，并运行 `wf-review`；通过后再标「已验收」。
 2. **B1-3 收尾**：本地 PDF 附件上传、扫描件 OCR、浏览器 DOM 读取。
-3. **B2 可靠性**：B2-1 子智能体 P1 → B2-2（S2/S3 已完成，按 `03-NBot-并行安全-实现切片计划.md` 从 S4 安全停止开始）→ B2-3 worktree → B2-4 原生续接 → B2-5 Hub 队列；B2-6 子智能体 P2/P3 随后。
+3. **B2 可靠性**：B2-1 子智能体 P1 → B2-2（S2–S4 已完成，按 `03-NBot-并行安全-实现切片计划.md` 做 S5 收尾与人工验收）→ B2-3 worktree → B2-4 原生续接 → B2-5 Hub 队列；B2-6 子智能体 P2/P3 随后。
 4. **B3 审查协作**：B3-1 Diff 评论 → B3-2 检查点 → B3-3 收件箱 → B3-4 纠偏 → B3-7 Git/PR/CI → B3-8 上下文透视 → B3-9 订阅额度 → B3-6 多 Worker；B3-10 推送待凭据。
 5. **B4 家庭触达**：B4-3 群任务板；其余已完成。
 6. **B5 长尾**：B5-2 低风险外观/多语言 → B5-8 多助手串联 → B5-9 原生常用操作；B5-4 待产品确认。
