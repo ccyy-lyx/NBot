@@ -28,17 +28,17 @@
 | S1 | worktree 数据模型 + 新建会话勾选 + cwd/PathGuard | shared / server / worker | — | 新建会话可勾选隔离；勾选后会话用独立目录执行；失败回退主目录 | 自测通过 | 2026-12-12；`codeWorktreeSchema.test.ts` 2/2、`worktreeManager.test.ts` 2/2；typecheck/eslint 通过 |
 | S2 | Worker `WorktreeManager` 创建/状态/安全删除 | worker | S1 | 能为会话建独立 worktree 与分支；能看脏/未推送/已合并；风险时保留 | 自测通过 | 2026-12-12；`worktreeManager.test.ts` 3/3、`codeWorktreeSchema.test.ts` 3/3；typecheck/eslint 通过 |
 | S3 | 合并回主分支 + 冲突中止 + 自动清理 | worker / server | S2 | 主项目干净时可一键合并；冲突保留 worktree；成功后自动清理 | 自测通过 | 2026-12-12；`worktreeManager.test.ts` 4/4、`codeWorktreeSchema.test.ts` 3/3；typecheck/eslint 通过 |
-| S4 | Web worktree 徽标/面板/合并/删除 | web | S1、S3 | 会话显示隔离工作树；可看状态、合并、保留、删除；冲突有列表 | 待开工 | — |
+| S4 | Web worktree 徽标/面板/合并/删除 | web | S1、S3 | 会话显示隔离工作树；可看状态、合并、保留、删除；冲突有列表 | 自测通过 | 2026-12-12；`codeWorktreePanel.test.tsx` 4/4；web 60 文件 / 323 用例；typecheck/eslint 通过 |
 | S5 | 全量回归 + 交付说明 + 人工验收 | 全仓 | S1–S4 | 全量通过；04 与待测清单同步；人工验收项列清 | 待开工 | — |
 
 ### 断点记录
 
 | 字段 | 当前 |
 | --- | --- |
-| 最近停机模块与切片 | S1–S3 已完成并自测通过；下一片 `S4`（尚未开工） |
-| 当前验收状态 | `自测通过`（S1–S3）；S4 待开工 |
+| 最近停机模块与切片 | S1–S4 已完成并自测通过；下一片 `S5`（尚未开工） |
+| 当前验收状态 | `自测通过`（S1–S4）；S5 待开工 |
 | 审查状态 | `未触发` |
-| 下一轮入口 | `S4` |
+| 下一轮入口 | `S5` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -126,3 +126,4 @@
 | 2026-12-12 | S1 | 已新增 `0041` worktree 字段、`CodeSessionCreateReq.worktree`、Worker `worktree.create`、cwd 优先 worktree、PathGuard/`projects.sync_dirs` 同步、创建失败回退；`codeWorktreeSchema.test.ts` 2/2、`worktreeManager.test.ts` 2/2；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S2 | 已新增 `worktree.status` / `worktree.remove` RPC、脏/未推送/已合并判定、风险保留、Hub `GET /worktree` 与 `POST /worktree/cleanup`；`worktreeManager.test.ts` 3/3、`codeWorktreeSchema.test.ts` 3/3；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S3 | 已新增 `mergeWorktree`：主项目干净/基线分支/无进行中操作检查、`merge --no-ff`、冲突 abort、合并后自动清理；Hub `POST /worktree/merge` 二次确认；`worktreeManager.test.ts` 4/4、`codeWorktreeSchema.test.ts` 3/3；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-12 | S4 | 已新增新建会话「隔离 worktree」勾选、`CodeWorktreePanel`、状态/路径/分支/脏/冲突展示、合并/清理确认、App 状态刷新；`codeWorktreePanel.test.tsx` 4/4；web 60 文件 / 323 用例；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
