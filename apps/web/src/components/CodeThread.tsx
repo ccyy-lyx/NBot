@@ -26,6 +26,7 @@ import {
   getWorkflowSkillMeta,
   type CodeAgentCapabilitiesDto,
   type CodeAgentActivityDto,
+  type CodeAgentQueueStateDto,
   type CodeAgentId,
   type CodeApprovalDecision,
   type CodeApprovalDto,
@@ -87,6 +88,8 @@ export interface CodeThreadProps {
   status: CodeWorkspaceStatusDto | null;
   /** B2-2：agy 等活动锁状态；其他会话运行中时显示提示条 */
   agentActivity?: CodeAgentActivityDto | null;
+  /** B2-2 S3：当前会话的 agy 排队态 */
+  agentQueueInfo?: CodeAgentQueueStateDto | null;
   sessions: CodeSessionDto[];
   activeSession: CodeSessionDto | null;
   messages: CodeMessageDto[];
@@ -190,6 +193,7 @@ export function CodeThread({
   api,
   status,
   agentActivity = null,
+  agentQueueInfo = null,
   sessions,
   activeSession,
   messages,
@@ -723,10 +727,30 @@ export function CodeThread({
             <span className="truncate">
               {CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 会话《
               {agentActivity.sessionTitle ?? agentActivity.sessionId}》正在运行；
-              当前会话发送会被安全拒绝。
+              当前会话的新任务会进入排队。
             </span>
           </div>
         )}
+      {agentQueueInfo && (
+        <div
+          className="px-4 py-2 text-[11px] border-b flex items-center gap-1.5"
+          style={{
+            borderColor: 'var(--border-soft)',
+            backgroundColor: agentQueueInfo.full
+              ? 'var(--red-soft, #fee2e2)'
+              : 'var(--amber-soft, #fef3c7)',
+            color: agentQueueInfo.full
+              ? 'var(--red)'
+              : 'var(--amber, #b45309)',
+          }}
+        >
+          <span className="truncate">
+            {agentQueueInfo.full
+              ? `agy 队列已满（${agentQueueInfo.queueLength} 个等待），请稍后再试。`
+              : `当前 agy 任务排队第 ${agentQueueInfo.position ?? 1} 位（共 ${agentQueueInfo.queueLength} 个等待）；前面的任务结束后会自动开始。`}
+          </span>
+        </div>
+      )}
 
       {/* 多会话快速切换栏 */}
       {sessions.length > 0 && (

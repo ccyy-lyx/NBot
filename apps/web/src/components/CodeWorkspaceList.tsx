@@ -20,6 +20,7 @@ import {
   CODE_AGENT_DISPLAY_NAMES,
   type AuthorizedProjectDto,
   type CodeAgentActivityDto,
+  type CodeAgentQueueStateDto,
   type CodeSessionDto,
 } from '@nbot/shared';
 import { CodeSessionMenu } from './CodeSessionMenu';
@@ -90,6 +91,8 @@ export interface CodeWorkspaceListProps {
   workerOnline?: boolean;
   /** B2-2：agy 等活动锁状态；用于会话行「运行中」徽标 */
   agentActivity?: CodeAgentActivityDto | null;
+  /** B2-2 S3：按会话的 agy 排队态 */
+  agentQueueBySession?: Record<string, CodeAgentQueueStateDto>;
 }
 
 export function CodeWorkspaceList({
@@ -107,6 +110,7 @@ export function CodeWorkspaceList({
   onCopySessionId,
   workerOnline = true,
   agentActivity = null,
+  agentQueueBySession = {},
 }: CodeWorkspaceListProps) {
   const offline = !workerOnline;
   const offlineHint = '主力电脑离线，连接后才能添加工作区或新建会话';
@@ -429,6 +433,7 @@ export function CodeWorkspaceList({
                   ) : (
                     workspaceSessions.map((session) => {
                       const active = activeSessionId === session.id;
+                      const queue = agentQueueBySession[session.id];
                       return (
                         <div key={session.id} className="relative">
                           <div
@@ -458,7 +463,10 @@ export function CodeWorkspaceList({
                                 aria-hidden="true"
                                 className="w-1.5 h-1.5 rounded-full shrink-0"
                                 style={{
-                                  backgroundColor: statusDotColor(session.status),
+                                  backgroundColor:
+                                    queue && !queue.full
+                                      ? 'var(--amber, #D97706)'
+                                      : statusDotColor(session.status),
                                 }}
                               />
                               <span
@@ -483,6 +491,28 @@ export function CodeWorkspaceList({
                                     {CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]}
                                   </span>
                                 )}
+                              {queue && (
+                                <span
+                                  className="text-[9px] px-1 py-0.5 rounded-full shrink-0"
+                                  aria-label={
+                                    queue.full
+                                      ? 'agy 队列已满'
+                                      : `agy 排队第 ${queue.position ?? 1} 位`
+                                  }
+                                  style={{
+                                    backgroundColor: queue.full
+                                      ? 'var(--red-soft, #fee2e2)'
+                                      : 'var(--amber-soft, #fef3c7)',
+                                    color: queue.full
+                                      ? 'var(--red)'
+                                      : 'var(--amber, #b45309)',
+                                  }}
+                                >
+                                  {queue.full
+                                    ? '队列满'
+                                    : `排队 ${queue.position ?? 1}`}
+                                </span>
+                              )}
                               <span
                                 className="text-[9.5px] shrink-0"
                                 style={{ color: 'var(--muted)' }}

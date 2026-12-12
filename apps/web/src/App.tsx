@@ -27,6 +27,7 @@ import {
   type ChatSearchHitDto,
   type CodeAgentId,
   type CodeAgentActivityDto,
+  type CodeAgentQueueStateDto,
   type CodeAgentStatusDto,
   type CodeApprovalDto,
   type CodeApprovalStatus,
@@ -109,6 +110,8 @@ interface StreamSlot {
   /** B1-4 S5：本轮实时工具调用卡 */
   toolCalls?: ChatToolCallInfo[];
 }
+
+/** B2-2 S3：agy 排队态；full=true 表示队列已满 */
 
 function makeRetryMsgId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -240,6 +243,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** B2-2：agy 等活动锁实时状态；null 表示当前空闲 */
   const [codeAgentActivity, setCodeAgentActivity] =
     useState<CodeAgentActivityDto | null>(null);
+  /** B2-2 S3：按 Code 会话记录 agy 排队态 */
+  const [codeAgentQueueBySession, setCodeAgentQueueBySession] = useState<
+    Record<string, CodeAgentQueueStateDto>
+  >({});
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
   const [archivedCodeSessions, setArchivedCodeSessions] = useState<
     CodeSessionDto[]
@@ -1956,6 +1963,48 @@ export function AppContent({ initialPath }: AppRouterProps) {
         const itemId = typeof p.itemId === 'string' ? p.itemId : undefined;
         const offset = typeof p.offset === 'number' ? p.offset : undefined;
         if (sid) {
+          const statusPayload =
+            typeof p.payload === 'object' && p.payload
+              ? (p.payload as Record<string, unknown>)
+              : undefined;
+          const queueCode =
+            typeof statusPayload?.code === 'string'
+              ? statusPayload.code
+              : '';
+          if (queueCode === 'AGENT_QUEUED') {
+            const position =
+              typeof statusPayload?.position === 'number'
+                ? statusPayload.position
+                : 1;
+            const queueLength =
+              typeof statusPayload?.queueLength === 'number'
+                ? statusPayload.queueLength
+                : 1;
+            setCodeAgentQueueBySession((prev) => ({
+              ...prev,
+              [sid]: { position, queueLength },
+            }));
+          } else if (queueCode === 'AGENT_QUEUE_FULL') {
+            const queueLength =
+              typeof statusPayload?.queueLength === 'number'
+                ? statusPayload.queueLength
+                : 5;
+            setCodeAgentQueueBySession((prev) => ({
+              ...prev,
+              [sid]: { position: null, queueLength, full: true },
+            }));
+          } else if (
+            queueCode === 'AGENT_STARTED' ||
+            queueCode === 'AGENT_QUEUE_CANCELLED' ||
+            queueCode === 'AGENT_QUEUE_EXPIRED'
+          ) {
+            setCodeAgentQueueBySession((prev) => {
+              if (!(sid in prev)) return prev;
+              const next = { ...prev };
+              delete next[sid];
+              return next;
+            });
+          }
           // 持久事件按 eventId/seq 去重后缓存，供计划/用量/子代理/回退提示展示
           if (
             eventId &&
@@ -2746,6 +2795,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onCopySessionId={handleCopyCodeSessionId}
               workerOnline={Boolean(codeStatus?.online)}
               agentActivity={codeAgentActivity}
+              agentQueueBySession={codeAgentQueueBySession}
             />
           ) : undefined
         }
@@ -2889,6 +2939,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
               api={api}
               status={codeStatus}
               agentActivity={codeAgentActivity}
+              agentQueueInfo={
+                activeCodeSession
+                  ? codeAgentQueueBySession[activeCodeSession.id] ?? null
+                  : null
+              }
               sessions={codeSessions}
               activeSession={activeCodeSession}
               messages={sid ? codeMessagesBySession[sid] ?? [] : []}

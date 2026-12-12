@@ -141,6 +141,14 @@ export interface CodeAgentActivityDto {
   updatedAt: string;
 }
 
+/** B2-2 S3：某个 Code 会话的 agy 排队态（Worker 内存队列） */
+export interface CodeAgentQueueStateDto {
+  position: number | null;
+  queueLength: number;
+  /** true 表示队列已满，当前发送被拒绝 */
+  full?: boolean;
+}
+
 /** 已授权本地项目目录展示结构 */
 export interface AuthorizedProjectDto {
   id: string;

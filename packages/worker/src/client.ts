@@ -47,6 +47,13 @@ import {
   touchAgentHeartbeat,
   type AgentTurnLock,
 } from './runtime/agentConcurrency.js';
+import {
+  cancelQueuedAgentTurns,
+  enqueueAgentTurn,
+  pruneAgentQueue,
+  takeNextAgentTurn,
+  type QueuedAgentTurn,
+} from './runtime/agentTurnQueue.js';
 import { AttachmentStore } from './runtime/attachments.js';
 import {
   fetchGithubWorkflowSnapshot,
@@ -201,6 +208,8 @@ export class WorkerClient {
   private readonly activeTurns = new Map<string, AbortController>();
   /** B2-2：按 Agent 的活动轮次归属（目前只限制 agy 单活动轮次）；锁带 turnId 防旧轮次误清 */
   private readonly agentActiveSessions = new Map<string, AgentTurnLock>();
+  /** B2-2 S3：单活动轮次 Agent 的 FIFO 等待队列（agentId -> 队列） */
+  private readonly agentTurnQueues = new Map<string, QueuedAgentTurn[]>();
   /** M1 S3：断线期间暂存持久帧，重连后按原顺序补发；Hub 按 eventId 去重 */
   private readonly replayBuffer: Array<Record<string, unknown>> = [];
   private readonly replayKeys = new Set<string>();
@@ -583,6 +592,7 @@ export class WorkerClient {
     }
     this.activeTurns.clear();
     this.agentActiveSessions.clear();
+    this.agentTurnQueues.clear();
   }
 
   private connectOnce(awaitFirstOpen: boolean): Promise<void> {
@@ -727,6 +737,156 @@ export class WorkerClient {
     }
   }
 
+  private sendAgentQueueStatus(
+    sessionId: string,
+    code: string,
+    content: string,
+    extra?: Record<string, unknown>
+  ): void {
+    this.sendRaw({
+      type: 'code.stream',
+      payload: {
+        sessionId,
+        eventId: `agent-queue-${sessionId}-${code}-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 6)}`,
+        kind: 'status',
+        content,
+        payload: {
+          code,
+          agentId: 'agy',
+          ...extra,
+        },
+      },
+    });
+  }
+
+  private reportExpiredQueueItems(items: QueuedAgentTurn[]): void {
+    for (const item of items) {
+      this.sendAgentQueueStatus(
+        item.sessionId,
+        'AGENT_QUEUE_EXPIRED',
+        '等待超时，请重新发送。'
+      );
+    }
+  }
+
+  /** S3：第二个 agy 会话不再硬失败，而是进入 FIFO 队列 */
+  private enqueueAgentRun(params: {
+    agentId: string;
+    sessionId: string;
+    payload: Record<string, unknown>;
+  }): void {
+    const queue = this.agentTurnQueues.get(params.agentId) ?? [];
+    const clientMsgId =
+      typeof params.payload.clientMsgId === 'string'
+        ? params.payload.clientMsgId
+        : null;
+    const item: QueuedAgentTurn = {
+      queueId: randomUUID(),
+      agentId: params.agentId,
+      sessionId: params.sessionId,
+      turnId: randomUUID(),
+      payload: params.payload,
+      clientMsgId,
+      enqueuedAt: Date.now(),
+    };
+    const result = enqueueAgentTurn(queue, item);
+    this.agentTurnQueues.set(params.agentId, result.queue);
+    this.reportExpiredQueueItems(result.expired);
+    if (result.reason === 'full') {
+      this.sendAgentQueueStatus(
+        params.sessionId,
+        'AGENT_QUEUE_FULL',
+        '前面还有 5 个 agy 任务在等待，请稍后再试。'
+      );
+      return;
+    }
+    if (result.reason === 'duplicate' && result.position !== null) {
+      this.sendAgentQueueStatus(
+        params.sessionId,
+        'AGENT_QUEUED',
+        `排队第 ${result.position} 位`,
+        { position: result.position, queueLength: result.queue.length }
+      );
+      return;
+    }
+    if (result.position !== null) {
+      this.sendAgentQueueStatus(
+        params.sessionId,
+        'AGENT_QUEUED',
+        `排队第 ${result.position} 位`,
+        { position: result.position, queueLength: result.queue.length }
+      );
+    }
+  }
+
+  /** 当前轮次结束后自动推进队首；锁获取失败时放回队首等下一次 */
+  private pumpAgentQueue(agentId: string): void {
+    if (this.stopped) return;
+    const queue = this.agentTurnQueues.get(agentId) ?? [];
+    const taken = takeNextAgentTurn(queue);
+    this.agentTurnQueues.set(agentId, taken.queue);
+    this.reportExpiredQueueItems(taken.expired);
+    const item = taken.item;
+    if (!item) return;
+    if (
+      !acquireAgentTurn(
+        this.agentActiveSessions,
+        agentId,
+        item.sessionId,
+        item.turnId
+      )
+    ) {
+      this.agentTurnQueues.set(agentId, [item, ...taken.queue]);
+      return;
+    }
+    this.reportAgentRunning(agentId);
+    this.sendAgentQueueStatus(
+      item.sessionId,
+      'AGENT_STARTED',
+      '前面的 agy 任务已结束，开始执行。'
+    );
+    void this.handleRunTurn(item.payload, {
+      fromQueue: true,
+      turnId: item.turnId,
+    }).catch(() => undefined);
+  }
+
+  private pruneAgentQueues(): void {
+    for (const [agentId, queue] of this.agentTurnQueues) {
+      const pruned = pruneAgentQueue(queue);
+      if (pruned.expired.length === 0) continue;
+      this.agentTurnQueues.set(agentId, pruned.queue);
+      this.reportExpiredQueueItems(pruned.expired);
+    }
+  }
+
+  /** 停止/审批中止：活动锁交给 finally 释放并推进队列；仅取消该会话的排队项 */
+  private abortSessionRun(sessionId: string): void {
+    const ctrl = this.activeTurns.get(sessionId);
+    if (ctrl) {
+      ctrl.abort();
+      this.activeTurns.delete(sessionId);
+    } else {
+      const cleared = clearAgentSession(this.agentActiveSessions, sessionId);
+      this.reportAgentIdle(cleared);
+      for (const lock of cleared) this.pumpAgentQueue(lock.agentId);
+    }
+    for (const [agentId, queue] of this.agentTurnQueues) {
+      const cancelled = cancelQueuedAgentTurns(queue, sessionId);
+      if (cancelled.removed.length === 0) continue;
+      this.agentTurnQueues.set(agentId, cancelled.queue);
+      for (const item of cancelled.removed) {
+        this.sendAgentQueueStatus(
+          item.sessionId,
+          'AGENT_QUEUE_CANCELLED',
+          '排队已取消。'
+        );
+      }
+    }
+  }
+
   private startHeartbeat(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -735,6 +895,7 @@ export class WorkerClient {
     this.heartbeatTimer = setInterval(() => {
       if (this.stopped || !this.connected) return;
       this.reportAgentHeartbeat();
+      this.pruneAgentQueues();
       void this.detectAgentStatuses().then((agents) => {
         this.lastAgentsStatus = agents;
         this.sendRaw({
@@ -801,13 +962,7 @@ export class WorkerClient {
       this.sessionProjects.delete(sessionId);
       this.sessionPermissionModes.delete(sessionId);
       this.rejectPendingQuestions(sessionId);
-      const ctrl = this.activeTurns.get(sessionId);
-      if (ctrl) {
-        ctrl.abort();
-        this.activeTurns.delete(sessionId);
-      }
-      const clearedLocks = clearAgentSession(this.agentActiveSessions, sessionId);
-      this.reportAgentIdle(clearedLocks);
+      this.abortSessionRun(sessionId);
       void this.sessionManager.cancel(sessionId);
       return;
     }
@@ -832,11 +987,7 @@ export class WorkerClient {
         this.sessionProjects.delete(sessionId);
         this.sessionPermissionModes.delete(sessionId);
         this.rejectPendingQuestions(sessionId);
-        const ctrl = this.activeTurns.get(sessionId);
-        ctrl?.abort();
-        this.activeTurns.delete(sessionId);
-        const clearedLocks = clearAgentSession(this.agentActiveSessions, sessionId);
-        this.reportAgentIdle(clearedLocks);
+        this.abortSessionRun(sessionId);
         void this.sessionManager.cancel(sessionId);
       }
       return;
@@ -848,7 +999,10 @@ export class WorkerClient {
   }
 
   /** 执行单次 Code 会话派活（按 sessionId 独立运行，允许同目录多会话并行互不阻塞） */
-  private async handleRunTurn(payload: Record<string, unknown>): Promise<void> {
+  private async handleRunTurn(
+    payload: Record<string, unknown>,
+    options?: { fromQueue?: boolean; turnId?: string }
+  ): Promise<void> {
     const sessionId = String(payload.sessionId ?? '');
     const agentId = payload.agentId as CodeAgentId;
     const cwd = String(payload.cwd ?? '');
@@ -860,29 +1014,25 @@ export class WorkerClient {
     const modelOptions = readModelOptions(payload.modelOptions);
     const projectId = String(payload.projectId ?? '');
     if (projectId) this.sessionProjects.set(sessionId, projectId);
-    const turnId = randomUUID();
-    if (
-      !acquireAgentTurn(
-        this.agentActiveSessions,
-        String(agentId),
-        sessionId,
-        turnId
-      )
-    ) {
-      this.sendRaw({
-        type: 'code.stream',
-        payload: {
+    const turnId = options?.turnId ?? randomUUID();
+    if (!options?.fromQueue) {
+      if (
+        !acquireAgentTurn(
+          this.agentActiveSessions,
+          String(agentId),
           sessionId,
-          eventId: `agent-busy-${sessionId}-${Date.now()}`,
-          kind: 'error',
-          content:
-            '同一时间只允许一个 agy 会话运行；另一个会话正在执行，请等它结束后再发送。',
-          payload: { code: 'AGENT_BUSY' },
-        },
-      });
-      return;
+          turnId
+        )
+      ) {
+        this.enqueueAgentRun({
+          agentId: String(agentId),
+          sessionId,
+          payload,
+        });
+        return;
+      }
+      this.reportAgentRunning(String(agentId));
     }
-    this.reportAgentRunning(String(agentId));
     const permissionMode = payload.permissionMode;
     if (
       permissionMode === 'full' ||
@@ -1078,6 +1228,7 @@ export class WorkerClient {
       }
       if (releaseAgentTurn(this.agentActiveSessions, String(agentId), turnId)) {
         this.reportAgentIdle([{ agentId: String(agentId), sessionId }]);
+        this.pumpAgentQueue(String(agentId));
       }
     }
   }

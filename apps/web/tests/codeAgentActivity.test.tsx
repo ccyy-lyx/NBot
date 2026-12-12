@@ -78,4 +78,23 @@ describe('B2-2 Code 会话活动徽标', () => {
     );
     expect(screen.queryByLabelText('agy 正在运行')).not.toBeInTheDocument();
   });
+
+  it('排队中的会话显示排队位置', () => {
+    render(
+      <CodeWorkspaceList
+        workspaces={[workspace]}
+        sessions={[session]}
+        activeSessionId={null}
+        agentActivity={null}
+        agentQueueBySession={{ [session.id]: { position: 2, queueLength: 3 } }}
+        onSelectSession={vi.fn()}
+        onNewSession={vi.fn()}
+        onAddWorkspace={vi.fn()}
+        onInjectWorkflow={async () => undefined}
+        onRemoveWorkspace={async () => undefined}
+        workerOnline
+      />
+    );
+    expect(screen.getByLabelText('agy 排队第 2 位')).toBeInTheDocument();
+  });
 });
