@@ -42,18 +42,18 @@
 | S2 | M2 可见性 | 锁归属 + 心跳 + 活动状态上报 + 列表徽标 | worker / shared / server / web | S1 | A 在跑时，B 能看到「会话《A》正在运行」并可跳转；A 结束后提示消失；旧轮次不会误清新锁 | 自测通过 | 2026-12-12；`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 1/1；全量 608/608；typecheck/eslint 通过 |
 | S3 | M3 排队 | FIFO 等待队列 + 自动推进 + 排队状态 | worker / shared / server / web | S2 | B 发送后显示「排队第 1 位」；A 结束后 B 自动开始；队列满/过期有明确提示 | 自测通过 | 2026-12-12；`agentTurnQueue.test.ts` 8/8、`codeAgentActivity.test.tsx` 2/2；全量 617/617；typecheck/eslint 通过 |
 | S4 | M4 安全停止 | 停止只影响目标会话 + 竞态回归 + 状态恢复 | worker / server / web | S2、S3 | 停止排队中的 B 只移除 B；停止 A 后 B 自动开始；旧轮次不会误清新锁 | 自测通过 | 2026-12-12；`clientAgentQueue.test.ts` 3/3、`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 3/3；全量 621/621；typecheck/eslint 通过 |
-| S5 | M5 收尾 | 全量回归 + 文档回写 + 人工验收清单 | 全仓 | S2–S4 | 全量测试通过；总账/清单/交付说明同步；人工验收项列清 | 待开工 | — |
+| S5 | M5 收尾 | 全量回归 + 文档回写 + 人工验收清单 | 全仓 | S2–S4 | 全量测试通过；总账/清单/交付说明同步；人工验收项列清 | 待人工测试 | 2026-12-12；`04-NBot-并行安全-交付说明.md`、`待人工测试清单.md` I 节；全量 621/621；typecheck/lint/build 通过 |
 
 ### 2.2 断点续跑记录（由阶段 4 `wf-execute` 自动维护）
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | S4 已完成并自测通过；下一片 `S5`（尚未开工） |
-| 当前验收状态 | `自测通过`（S4）；S5 待开工 |
-| 当前关联审查报告状态 | `未触发` |
-| 本轮改动摘要与人工前置项 | 安全停止只影响目标会话；活动锁由 finally 释放并推进队列；Hub 45 秒无活动心跳标记 stale；Code 列表/会话内未知态提示 |
-| 已启用外部降级占位 / 遗留说明 | 队列仍为 Worker 内存，重启失效；刷新页面后排队位置依赖实时事件 |
-| 下一轮续跑入口 | `S5` |
+| 最近停机模块与切片 | S1–S4 自测通过；S5 文档/回归完成，进入人工验收 |
+| 当前验收状态 | `待人工测试`（S5）；人工点检通过后再标 `已验收` |
+| 当前关联审查报告状态 | `未触发`（建议下一步运行 `wf-review`） |
+| 本轮改动摘要与人工前置项 | 新增 `04` 交付说明、`待人工测试清单` I 节；全量 621/621；真实双 agy/掉线/视觉待人工点检 |
+| 已启用外部降级占位 / 遗留说明 | 队列仅 Worker 内存；stale 不自动杀；单 Worker；刷新后排队位置依赖实时事件 |
+| 下一轮续跑入口 | `S5 人工验收` / `wf-review` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -256,6 +256,7 @@
 | 2026-12-12 | S2 | 已实现 Worker `AgentTurnLock` + turnId 归属校验、15 秒活动心跳、Hub `agent.activity` 聚合与 `code.agent_activity` 广播、Code 会话行 agy 徽标与跨会话提示条；`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 1/1；全量 608/608；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S3 | 已实现 agy FIFO 等待队列（5 条/10 分钟/TTL/去重/同会话替换）、自动推进、队列满/过期/取消状态、Code 列表排队徽标与会话提示条；`agentTurnQueue.test.ts` 8/8、`codeAgentActivity.test.tsx` 2/2；全量 617/617；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S4 | 已实现安全停止只影响目标会话、活动锁由 finally 释放并推进队列、排队项精确取消、Hub 45 秒无活动心跳标记 stale、Code 列表/会话内未知态提示；`clientAgentQueue.test.ts` 3/3、`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 3/3；全量 621/621；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-12 | S5 | 已新增 `04` 交付说明与人工验收清单，完成全量回归（621/621）、typecheck、lint、build；独立审查与真实双 agy/掉线/视觉点检待做 | 不覆盖；发布门禁见 `04` 第 10 节 | `仅记录(不改契约)` |
 | 2026-12-12 | S3、S4 | 队列为 Worker 内存，重启失效；按 `01` Q-04 默认执行，B2-5 再做持久化 | 若用户改口径，回写 `01` 第 5 节与 `02` 6.1 | `仅记录(不改契约)` |
 | 2026-12-12 | S4 | 心跳超时只标记未知、不自动杀；按 `01` Q-03 默认执行 | 若用户改口径，回写 `01` 第 5 节 | `仅记录(不改契约)` |
 | — | — | — | — | — |
