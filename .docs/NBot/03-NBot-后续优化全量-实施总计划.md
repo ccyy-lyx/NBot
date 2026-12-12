@@ -54,7 +54,7 @@
 | B1-1 | 长对话自动压缩 + 中文历史检索 | DS-Bot 第一批 1 | **已完成** | `0035` 迁移、`chat_conversation_summaries`、`chatSummary.ts`；单聊保留 20 条/群聊 24 条原文，摘要失败保留旧摘要；`GET /summary`、`GET /api/v1/chat/search`、检索弹层与摘要折叠条。`chatSummary.test.ts` 5/5、`chatSearchModal.test.tsx` 2/2；提交 `7e42345`。 |
 | B1-2 | Chat 费用估算 | DS-Bot 第一批 3 | **已完成** | 新增 `chat_model_prices` 迁移、按调用时间取生效单价、按币种聚合、主人专属价格管理与看板；家人不返回费用。`chatPricing.test.ts` 4/4、`chatCosts.test.ts` 1/1、`chatUsage.test.ts` 4/4、`chatUsageCard.test.tsx` 4/4；四端 typecheck 与变更文件 eslint 通过。 |
 | B1-3 | 网页正文 + PDF/图片读取 | DS-Bot 第二批 6 | **部分完成** | 已做消息内 http(s) 链接抓取：SSRF/内网拦截、逐跳重定向校验、1MB/10 秒/2 条限制、HTML 正文与 PDF 文本提取、不可信资料注入；`chatLinkReader.test.ts` 5/5，提交 `4376755`。未做：本地 PDF 附件上传、扫描件 OCR、浏览器 DOM 读取。 |
-| B1-4 | Chat 工具箱：MCP + 技能包 + 主人只读本机 | DS-Bot 第一批 2/4 | **部分完成** | 技能包已完成：`0037` 迁移、`chat_skill_packs`、CRUD、按主人/家人可见性注入、设置页卡片；`chatSkillPacks.test.ts` 1/1，提交 `a43b2b1`。未做：MCP 客户端、工具循环、主人只读本机文件。 |
+| B1-4 | Chat 工具箱：MCP + 技能包 + 主人只读本机 | DS-Bot 第一批 2/4 | **部分完成** | 技能包：`0037` 迁移、CRUD、可见性注入、设置页卡片；主人只读本机：Worker `chat.read_file` + `/read <路径>`（授权目录、200KB）；`chatSkillPacks.test.ts` 1/1、`chatLinkReader.test.ts` 6/6，提交 `a43b2b1`、`de70af6`。未做：MCP 客户端与模型驱动工具循环。 |
 
 ### B2 Code 可靠性与安全
 
@@ -125,6 +125,7 @@
 | 2026-12-12 | B3-8 | 仓库规则清单 | `contextFiles.test.ts` 2/2；worker/server/web typecheck + eslint 通过 | 部分完成 |
 | 2026-12-12 | B3-3 | 应用内事件收件箱 | `codeAttentionInbox.test.tsx` 2/2；web typecheck + eslint 通过 | 部分完成 |
 | 2026-12-12 | B1-4 | Chat 技能包 | `chatSkillPacks.test.ts` 1/1；shared/server/web typecheck + eslint 通过 | 部分完成 |
+| 2026-12-12 | B1-4 | 主人只读本机文件 | `chatLinkReader.test.ts` 6/6；worker/server typecheck + eslint 通过 | 部分完成 |
 
 ---
 
