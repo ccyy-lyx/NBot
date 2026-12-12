@@ -148,6 +148,7 @@ export class CodeSendDispatcher {
         WHERE s.archived_at IS NULL
           AND s.active_run_id IS NULL
           AND s.status NOT IN ('running', 'waiting_approval', 'waiting_subagent')
+          AND s.recovery_status NOT IN ('recovering', 'recovery_blocked', 'recovery_failed', 'reset_required')
           AND EXISTS (
             SELECT 1 FROM code_send_queue q
              WHERE q.code_session_id = s.id AND q.status = 'queued'
@@ -297,7 +298,8 @@ export class CodeSendDispatcher {
               s.agent_id, s.active_workflow_skill, s.status, s.external_session_ref,
               s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
               s.runtime_kind, s.workflow_mode, s.web_search_mode,
-              s.archived_at, s.stop_requested_at, s.active_run_id
+              s.archived_at, s.stop_requested_at, s.active_run_id,
+              s.recovery_status
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
         WHERE s.id = $1
@@ -314,6 +316,15 @@ export class CodeSendDispatcher {
       session.active_run_id
     ) {
       return { outcome: 'busy' };
+    }
+    // B2-4：恢复未完成（账号阻断/失败/恢复中/已放弃）时禁止直接派发
+    if (
+      session.recovery_status === 'recovering' ||
+      session.recovery_status === 'recovery_blocked' ||
+      session.recovery_status === 'recovery_failed' ||
+      session.recovery_status === 'reset_required'
+    ) {
+      return { outcome: 'blocked' };
     }
     if (session.stop_requested_at) {
       const stopAt = new Date(session.stop_requested_at).getTime();

@@ -244,6 +244,16 @@ describe('B2-4 S2 原生会话恢复状态与确认', () => {
         status: 'interrupted_offline',
       });
 
+      const sendRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/messages`,
+        headers: auth,
+        payload: { content: '继续执行', clientMsgId: 'blocked-send-1' },
+      });
+      expect(sendRes.statusCode).toBe(409);
+      expect(sendRes.json().error?.userMessage).toContain('恢复');
+      expect(rpc).toHaveBeenCalledTimes(1);
+
       const confirmRes = await bundle.app.inject({
         method: 'POST',
         url: `/api/v1/code/sessions/${sessionId}/recovery/confirm`,

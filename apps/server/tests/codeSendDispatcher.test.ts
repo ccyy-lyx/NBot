@@ -372,4 +372,34 @@ describe('B2-5 Hub 队列自动派活', () => {
       await fixture.bundle.close();
     }
   });
+
+  it('B2-4 恢复未完成时队列不派发，恢复后才继续', async () => {
+    const fixture = await createFixture();
+    try {
+      await enqueue(fixture, 'm1', 1);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET recovery_status = 'recovery_blocked'
+          WHERE id = $1`,
+        [fixture.sessionId]
+      );
+      expect(
+        await fixture.dispatcher.dispatchNext(fixture.sessionId)
+      ).toBe('blocked');
+      expect(fixture.sent).toHaveLength(0);
+      expect((await queueRow(fixture, 'm1')).status).toBe('queued');
+
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET recovery_status = 'recovered'
+          WHERE id = $1`,
+        [fixture.sessionId]
+      );
+      expect(
+        await fixture.dispatcher.dispatchNext(fixture.sessionId)
+      ).toBe('dispatched');
+      expect(fixture.sent).toHaveLength(1);
+      expect((await queueRow(fixture, 'm1')).status).toBe('sending');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
 });

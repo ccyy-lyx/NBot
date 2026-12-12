@@ -9,6 +9,7 @@ import type {
   CodeMcpPolicyMode,
   CodeModelOptionSelection,
   CodePermissionMode,
+  CodeRecoveryStatus,
   CodeWebSearchMode,
   CodeWorkflowMode,
   RuntimeKind,
@@ -67,6 +68,8 @@ export interface CodeTurnSessionRow {
   archived_at: Date | string | null;
   stop_requested_at?: Date | string | null;
   active_run_id?: string | null;
+  /** B2-4：恢复未完成时禁止派发新轮次 */
+  recovery_status?: CodeRecoveryStatus | null;
 }
 
 export interface CodeTurnPayloadInput {

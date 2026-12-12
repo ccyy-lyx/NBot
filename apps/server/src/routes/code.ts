@@ -3188,6 +3188,7 @@ export function registerCodeRoutes(
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
+                s.recovery_status,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -3223,6 +3224,21 @@ export function registerCodeRoutes(
             userMessage: '当前任务正在停止，请稍候 15 秒后再发送',
           });
         }
+      }
+      // B2-4：恢复未完成时禁止直接开新一轮，必须先确认/重试/放弃
+      if (
+        session.recovery_status === 'recovering' ||
+        session.recovery_status === 'recovery_blocked' ||
+        session.recovery_status === 'recovery_failed' ||
+        session.recovery_status === 'reset_required'
+      ) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.SESSION_BUSY,
+          message: `Session ${id} native recovery is not resolved`,
+          userMessage:
+            '上次原生会话尚未恢复完成，请先确认继续、重试恢复或放弃后新建会话',
+        });
       }
       // B2-1：等待子任务时不允许直接开新一轮；新消息应进入排队，等父会话唤醒后再派发
       if (session.status === 'waiting_subagent') {
