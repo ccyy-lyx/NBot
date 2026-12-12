@@ -127,6 +127,26 @@ export interface WorkerClientOptions {
   runtimes?: AgentRuntime[];
   /** S1：真正空闲回收阈值；默认 30 分钟 */
   idleTimeoutMs?: number;
+  /** B2-4：原生会话恢复超时；默认 90 秒 */
+  recoveryTimeoutMs?: number;
+}
+
+/** B2-4：恢复超时包装；超时后继续等待原 Promise 以便清理可能迟到的会话 */
+function withRecoveryTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`恢复超时（${timeoutMs}ms）`));
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 /** 从 Hub 消息里读出模型级档位；非法项直接丢弃，避免把脏数据透传给运行时 */
@@ -1363,11 +1383,15 @@ export class WorkerClient {
         });
       },
     };
+    const ensurePromise = this.sessionManager.ensure(
+      runtime,
+      options,
+      externalRef
+    );
     try {
-      const { session } = await this.sessionManager.ensure(
-        runtime,
-        options,
-        externalRef
+      const { session } = await withRecoveryTimeout(
+        ensurePromise,
+        this.options.recoveryTimeoutMs ?? 90_000
       );
       await this.processRegistry.register({
         sessionId,
@@ -1380,11 +1404,15 @@ export class WorkerClient {
       this.registeredPids.set(sessionId, session.processId ?? null);
       return { status: 'recovered', accountHash };
     } catch (error) {
-      return {
-        status: 'failed',
-        reason:
-          error instanceof Error ? error.message.slice(0, 2000) : '恢复失败',
-      };
+      const reason =
+        error instanceof Error ? error.message.slice(0, 2000) : '恢复失败';
+      if (reason.startsWith('恢复超时')) {
+        // 超时后若原生会话迟到成功，立即回收，避免脱离恢复状态继续存活
+        void ensurePromise
+          .then(() => this.sessionManager.close(sessionId))
+          .catch(() => undefined);
+      }
+      return { status: 'failed', reason };
     }
   }
 

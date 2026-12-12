@@ -70,6 +70,45 @@ async function loadRecoveryRow(
   return rows[0] ?? null;
 }
 
+/** 最近消息摘要；用于失败/放弃时接力上下文，不重放工具 */
+async function loadRecentSummary(
+  db: DbContext,
+  sessionId: string,
+  maxChars = 4000
+): Promise<string> {
+  const rows = await db.query<{ content: string }>(
+    `SELECT content FROM code_messages
+      WHERE code_session_id = $1
+      ORDER BY created_at DESC LIMIT 20`,
+    [sessionId]
+  );
+  return rows
+    .map((row) => row.content.trim())
+    .filter(Boolean)
+    .reverse()
+    .join('\n')
+    .slice(0, maxChars);
+}
+
+/** 恢复失败只写一次系统提示；重复重试不刷屏 */
+async function writeFailureNotice(
+  deps: RecoveryDeps,
+  sessionId: string,
+  previousStatus: CodeRecoveryStatus,
+  error: string
+): Promise<void> {
+  if (previousStatus === 'recovery_failed') return;
+  const summary = await loadRecentSummary(deps.db, sessionId, 2000);
+  await deps.db.query(
+    `INSERT INTO code_messages (code_session_id, sender_type, content)
+     VALUES ($1, 'system', $2)`,
+    [
+      sessionId,
+      `恢复原生会话失败：${error}\n崩溃前正在执行的工具结果未知，不会自动重放。可重试恢复或放弃后新建。\n最近上下文摘要：\n${summary || '（无可用消息）'}`,
+    ]
+  );
+}
+
 export async function recoverSession(
   deps: RecoveryDeps,
   sessionId: string,
@@ -90,6 +129,12 @@ export async function recoverSession(
         WHERE id = $1`,
       [sessionId]
     );
+    await writeFailureNotice(
+      deps,
+      sessionId,
+      row.recovery_status,
+      '缺少原生会话引用，无法恢复'
+    );
     return toRecoveryDto({
       ...row,
       recovery_status: 'recovery_failed',
@@ -105,6 +150,12 @@ export async function recoverSession(
               recovery_checked_at = NOW(), updated_at = NOW()
         WHERE id = $1`,
       [sessionId]
+    );
+    await writeFailureNotice(
+      deps,
+      sessionId,
+      row.recovery_status,
+      '主力电脑离线，无法恢复'
     );
     return toRecoveryDto({
       ...row,
@@ -178,8 +229,15 @@ export async function recoverSession(
          VALUES ($1, 'system', $2)`,
         [
           sessionId,
-          '已恢复上次原生会话；崩溃前的工具不会自动重放，请确认结果后再继续。',
+          '已恢复上次原生会话；如崩溃时有工具正在执行，其结果未知且不会自动重放，请确认后再继续。',
         ]
+      );
+    } else if (status === 'recovery_failed') {
+      await writeFailureNotice(
+        deps,
+        sessionId,
+        row.recovery_status,
+        result.reason ?? '恢复失败'
       );
     }
     const dto: CodeRecoveryDto = {
@@ -201,6 +259,7 @@ export async function recoverSession(
         WHERE id = $1`,
       [sessionId, message]
     );
+    await writeFailureNotice(deps, sessionId, row.recovery_status, message);
     const dto: CodeRecoveryDto = {
       sessionId,
       status: 'recovery_failed',
@@ -245,18 +304,7 @@ export async function abandonRecovery(
   if (existing.recovery_status === 'reset_required') {
     return toRecoveryDto(existing);
   }
-  const rows = await deps.db.query<{ content: string }>(
-    `SELECT content FROM code_messages
-      WHERE code_session_id = $1
-      ORDER BY created_at DESC LIMIT 20`,
-    [sessionId]
-  );
-  const summary = rows
-    .map((row) => row.content.trim())
-    .filter(Boolean)
-    .reverse()
-    .join('\n')
-    .slice(0, 4000);
+  const summary = await loadRecentSummary(deps.db, sessionId);
   await deps.db.query(
     `INSERT INTO code_messages (code_session_id, sender_type, content)
      VALUES ($1, 'system', $2)`,

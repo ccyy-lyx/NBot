@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
+import { recoverPendingSessions } from '../src/services/codeRecovery.js';
+import type { RecoveryWorkerHub } from '../src/services/codeRecovery.js';
 
 async function setupBundle() {
   const bundle = await createApp({
@@ -51,7 +53,11 @@ async function setupBundle() {
 async function insertSession(
   bundle: Awaited<ReturnType<typeof setupBundle>>['bundle'],
   projectId: string,
-  input: { status?: string; accountHash?: string | null } = {}
+  input: {
+    status?: string;
+    accountHash?: string | null;
+    externalRef?: string;
+  } = {}
 ) {
   const sessionId = randomUUID();
   await bundle.dbContext.query(
@@ -59,8 +65,14 @@ async function insertSession(
        (id, project_id, agent_id, title, status, permission_mode,
         external_session_ref, recovery_status, recovery_account_hash)
      VALUES ($1, $2, 'codex', '可恢复会话', $3, 'approval',
-             'thread-1', 'none', $4)`,
-    [sessionId, projectId, input.status ?? 'interrupted_offline', input.accountHash ?? null]
+             $4, 'none', $5)`,
+    [
+      sessionId,
+      projectId,
+      input.status ?? 'interrupted_offline',
+      input.externalRef ?? 'thread-1',
+      input.accountHash ?? null,
+    ]
   );
   return sessionId;
 }
@@ -142,8 +154,61 @@ describe('B2-4 S2 原生会话恢复状态与确认', () => {
     }
   });
 
-  it('账号不一致先阻断；确认强制继续后才恢复', async () => {
+  it('恢复失败写最近摘要与工具未知提示，重复重试不重复写', async () => {
     const { bundle, auth, projectId, hub } = await setupBundle();
+    try {
+      const sessionId = await insertSession(bundle, projectId, {
+        accountHash: 'hash-a',
+      });
+      await bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'owner', '请修改登录页'), ($1, 'agent', '正在执行测试')`,
+        [sessionId]
+      );
+      hub.callWorkerRpc = vi.fn(async () => ({
+        status: 'failed',
+        reason: '原生线程已失效',
+      }));
+
+      const retryRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/recovery/retry`,
+        headers: auth,
+      });
+      expect(retryRes.statusCode).toBe(200);
+      expect(retryRes.json().data).toMatchObject({
+        status: 'recovery_failed',
+        error: '原生线程已失效',
+      });
+      const systemMessages = await bundle.dbContext.query<{ content: string }>(
+        `SELECT content FROM code_messages
+          WHERE code_session_id = $1 AND sender_type = 'system'`,
+        [sessionId]
+      );
+      expect(systemMessages).toHaveLength(1);
+      expect(systemMessages[0].content).toContain('原生线程已失效');
+      expect(systemMessages[0].content).toContain('工具结果未知');
+      expect(systemMessages[0].content).toContain('请修改登录页');
+      expect(systemMessages[0].content).toContain('正在执行测试');
+
+      const repeatRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/recovery/retry`,
+        headers: auth,
+      });
+      expect(repeatRes.statusCode).toBe(200);
+      const stillOne = await bundle.dbContext.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM code_messages
+          WHERE code_session_id = $1 AND sender_type = 'system'`,
+        [sessionId]
+      );
+      expect(stillOne[0].count).toBe('1');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('账号不一致先阻断；确认强制继续后才恢复', async () => {    const { bundle, auth, projectId, hub } = await setupBundle();
     try {
       const sessionId = await insertSession(bundle, projectId, {
         accountHash: 'hash-a',
@@ -232,6 +297,72 @@ describe('B2-4 S2 原生会话恢复状态与确认', () => {
         [sessionId]
       );
       expect(stillOne[0].count).toBe('1');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('Worker 上线后批量恢复中断会话，单条失败不影响其他会话', async () => {
+    const { bundle, projectId } = await setupBundle();
+    try {
+      const okSession = await insertSession(bundle, projectId, {
+        externalRef: 'thread-ok',
+      });
+      const failedSession = await insertSession(bundle, projectId, {
+        externalRef: 'thread-failed',
+      });
+      const callWorkerRpc = vi.fn(
+        async (_method: string, params: Record<string, unknown>) => {
+          if (params.externalRef === 'thread-ok') {
+            return { status: 'recovered', accountHash: 'hash-ok' };
+          }
+          return { status: 'failed', reason: '线程不存在' };
+        }
+      );
+      const onlineHub: RecoveryWorkerHub = {
+        isOnline: () => true,
+        callWorkerRpc:
+          callWorkerRpc as unknown as RecoveryWorkerHub['callWorkerRpc'],
+      };
+      const offlineHub: RecoveryWorkerHub = {
+        isOnline: () => false,
+        callWorkerRpc:
+          callWorkerRpc as unknown as RecoveryWorkerHub['callWorkerRpc'],
+      };
+      const recovered = await recoverPendingSessions(
+        {
+          db: bundle.dbContext,
+          workerHub: onlineHub,
+          clientHub: { broadcastToRole: () => undefined },
+        },
+        10
+      );
+      expect(recovered).toBe(1);
+      const rows = await bundle.dbContext.query<{
+        id: string;
+        recovery_status: string;
+      }>(
+        `SELECT id, recovery_status FROM code_sessions
+          WHERE id = ANY($1::uuid[])`,
+        [[okSession, failedSession]]
+      );
+      expect(
+        rows.find((row) => row.id === okSession)?.recovery_status
+      ).toBe('recovered');
+      expect(
+        rows.find((row) => row.id === failedSession)?.recovery_status
+      ).toBe('recovery_failed');
+
+      const offline = await recoverPendingSessions(
+        {
+          db: bundle.dbContext,
+          workerHub: offlineHub,
+          clientHub: { broadcastToRole: () => undefined },
+        },
+        10
+      );
+      expect(offline).toBe(0);
+      expect(callWorkerRpc).toHaveBeenCalledTimes(2);
     } finally {
       await bundle.close();
     }
