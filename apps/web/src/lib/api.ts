@@ -23,6 +23,9 @@ import {
   type ChatSearchHitDto,
   type ChatSkillPackDto,
   type ChatSkillPackUpsert,
+  type ChatMcpServerDto,
+  type ChatMcpServerPatch,
+  type ChatMcpServerUpsert,
   type CodeApprovalDecision,
   type CodeApprovalDto,
   type ChatUsageListDto,
@@ -662,6 +665,41 @@ export class NBotApiClient {
 
   public deleteChatSkillPack(id: string): Promise<{ deletedId: string }> {
     return this.request(`/api/v1/chat/skills/${id}`, { method: 'DELETE' });
+  }
+
+  public listChatMcpServers(): Promise<{ items: ChatMcpServerDto[] }> {
+    return this.request('/api/v1/chat/mcp/servers');
+  }
+
+  public createChatMcpServer(
+    body: ChatMcpServerUpsert
+  ): Promise<ChatMcpServerDto> {
+    return this.request('/api/v1/chat/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public updateChatMcpServer(
+    id: string,
+    body: ChatMcpServerPatch
+  ): Promise<ChatMcpServerDto> {
+    return this.request(`/api/v1/chat/mcp/servers/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteChatMcpServer(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/chat/mcp/servers/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public probeChatMcpServer(id: string): Promise<ChatMcpServerDto> {
+    return this.request(`/api/v1/chat/mcp/servers/${id}/probe`, {
+      method: 'POST',
+    });
   }
 
   public sendMessage(

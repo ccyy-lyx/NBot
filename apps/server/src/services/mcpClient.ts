@@ -59,6 +59,7 @@ async function postJsonRpc(
         : {}),
     },
     body: JSON.stringify(body),
+    redirect: 'error',
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) {
@@ -141,6 +142,7 @@ export async function listMcpTools(
       name?: unknown;
       description?: unknown;
       inputSchema?: unknown;
+      annotations?: { readOnlyHint?: unknown } | null;
     }>;
   };
   return (result.tools ?? [])
@@ -153,6 +155,7 @@ export async function listMcpTools(
         tool.inputSchema && typeof tool.inputSchema === 'object'
           ? (tool.inputSchema as Record<string, unknown>)
           : {},
+      readOnly: tool.annotations?.readOnlyHint === true,
     }));
 }
 

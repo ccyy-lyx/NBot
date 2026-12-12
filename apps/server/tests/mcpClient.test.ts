@@ -63,6 +63,7 @@ describe('B1-4 MCP Streamable HTTP 客户端', () => {
         name: 'get_weather',
         description: '查天气',
         inputSchema: { type: 'object' },
+        readOnly: false,
       },
     ]);
 
@@ -77,6 +78,7 @@ describe('B1-4 MCP Streamable HTTP 客户端', () => {
     expect((initInit.headers as Record<string, string>).Authorization).toBe(
       'Bearer secret-token'
     );
+    expect(initInit.redirect).toBe('error');
     const toolsCall = fetchMock.mock.calls[2]!;
     expect(
       (toolsCall[1] as RequestInit).headers as Record<string, string>
@@ -100,6 +102,46 @@ describe('B1-4 MCP Streamable HTTP 客户端', () => {
       );
     const session = await openMcpHttpSession('https://mcp.example.com/mcp');
     expect(await listMcpTools(session)).toEqual([]);
+  });
+
+  it('解析 MCP annotations.readOnlyHint', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }), {
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 202 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            result: {
+              tools: [
+                {
+                  name: 'search_docs',
+                  description: '只读检索',
+                  inputSchema: { type: 'object' },
+                  annotations: { readOnlyHint: true },
+                },
+                {
+                  name: 'write_doc',
+                  description: '写入',
+                  inputSchema: { type: 'object' },
+                },
+              ],
+            },
+          }),
+          { headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    const session = await openMcpHttpSession('https://mcp.example.com/mcp');
+    const tools = await listMcpTools(session);
+    expect(tools.map((tool) => [tool.name, tool.readOnly])).toEqual([
+      ['search_docs', true],
+      ['write_doc', false],
+    ]);
   });
 
   it('拒绝非 http(s) 地址', async () => {

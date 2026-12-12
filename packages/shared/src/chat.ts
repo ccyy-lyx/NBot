@@ -482,12 +482,59 @@ export interface ChatMcpToolDto {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /** MCP annotations.readOnlyHint === true 时为 true；未声明按非只读处理 */
+  readOnly: boolean;
 }
 
 export interface ChatMcpProbeResp {
   url: string;
   tools: ChatMcpToolDto[];
 }
+
+/** B1-4：Chat MCP 服务器配置（令牌只回显掩码） */
+export interface ChatMcpServerDto {
+  id: string;
+  name: string;
+  url: string;
+  tokenMask: string | null;
+  enabled: boolean;
+  ownerOnly: boolean;
+  allowedTools: string[];
+  allowPrivateNetwork: boolean;
+  tools: ChatMcpToolDto[];
+  lastProbeAt: string | null;
+  lastProbeStatus: 'never' | 'ok' | 'error';
+  lastProbeError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const ChatMcpToolNameSchema = z.string().trim().min(1).max(200);
+
+export const ChatMcpServerUpsertSchema = z.object({
+  name: z.string().trim().min(1, '请填写名称').max(80),
+  url: z.string().trim().url('请填写有效的 http(s) 地址').max(2048),
+  token: z.string().trim().max(4096).optional(),
+  clearToken: z.boolean().optional(),
+  enabled: z.boolean().default(true),
+  ownerOnly: z.boolean().default(true),
+  allowedTools: z.array(ChatMcpToolNameSchema).max(100).default([]),
+  allowPrivateNetwork: z.boolean().default(false),
+});
+export type ChatMcpServerUpsert = z.infer<typeof ChatMcpServerUpsertSchema>;
+
+/** PATCH 不允许默认值覆盖未提交字段 */
+export const ChatMcpServerPatchSchema = z.object({
+  name: z.string().trim().min(1, '请填写名称').max(80).optional(),
+  url: z.string().trim().url('请填写有效的 http(s) 地址').max(2048).optional(),
+  token: z.string().trim().max(4096).optional(),
+  clearToken: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  ownerOnly: z.boolean().optional(),
+  allowedTools: z.array(ChatMcpToolNameSchema).max(100).optional(),
+  allowPrivateNetwork: z.boolean().optional(),
+});
+export type ChatMcpServerPatch = z.infer<typeof ChatMcpServerPatchSchema>;
 
 export interface VoiceTranscribeResp {
   text: string;

@@ -198,6 +198,42 @@ export const chatSkillPacks = pgTable(
   ]
 );
 
+/** B1-4：Chat MCP 服务器配置（令牌加密，工具目录缓存） */
+export const chatMcpServers = pgTable(
+  'chat_mcp_servers',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: varchar('name', { length: 80 }).notNull().unique(),
+    url: text('url').notNull(),
+    tokenEnc: text('token_enc'),
+    tokenMask: varchar('token_mask', { length: 24 }),
+    enabled: boolean('enabled').notNull().default(true),
+    ownerOnly: boolean('owner_only').notNull().default(true),
+    allowedTools: jsonb('allowed_tools').notNull().default([]),
+    allowPrivateNetwork: boolean('allow_private_network')
+      .notNull()
+      .default(false),
+    toolsJson: jsonb('tools_json').notNull().default([]),
+    lastProbeAt: timestamp('last_probe_at', { withTimezone: true }),
+    lastProbeStatus: varchar('last_probe_status', { length: 16 })
+      .notNull()
+      .default('never'),
+    lastProbeError: text('last_probe_error'),
+    createdBy: uuid('created_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_mcp_servers_enabled').on(table.enabled, table.updatedAt),
+  ]
+);
+
 /** B4-5：生日/纪念日提醒去重；同一天同一日期只发一次 */
 export const familyDateReminders = pgTable(
   'family_date_reminders',

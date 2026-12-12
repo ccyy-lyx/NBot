@@ -46,6 +46,7 @@ import { FamilyDateReminderRunner } from './services/familyDateReminderService.j
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
 import { registerChatSkillRoutes } from './routes/chatSkills.js';
 import { registerChatMcpRoutes } from './routes/chatMcp.js';
+import { registerChatMcpServerRoutes } from './routes/chatMcpServers.js';
 import { GroupOrchestrator } from './services/groupOrchestrator.js';
 import { buildMemoryContext } from './services/memoryContext.js';
 import { MemoryExtractor } from './services/memoryExtractor.js';
@@ -390,6 +391,7 @@ export async function createApp(
   );
   registerChatSkillRoutes(app, dbContext, guards);
   registerChatMcpRoutes(app, guards);
+  registerChatMcpServerRoutes(app, dbContext, guards, runtimeConfig.masterKey);
   registerVoiceRoutes(app, dbContext, guards, runtimeConfig.masterKey);
 
   registerMemoryRoutes(app, dbContext, guards, clientHub);
