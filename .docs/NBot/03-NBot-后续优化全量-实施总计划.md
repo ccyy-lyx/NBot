@@ -61,7 +61,7 @@
 | ID | 事项 | 来源 | 状态 | 依赖/下一步 |
 | --- | --- | --- | --- | --- |
 | B2-1 | Code 子智能体 P1：父子会话 + 等待中 + 结果回灌 + 血缘 | Code 子智能体 P1 | 未开始 | 数据模型、Hub 编排、等待态查询补齐、级联停止、幂等恢复、UI 血缘。 |
-| B2-2 | 并行安全：agy 单登录互踢、写者可见性、安全停止 | 远程接管 P0 | 未开始 | 按 Agent 并发策略、心跳上报、活跃会话展示、停止排除当前会话。 |
+| B2-2 | 并行安全：agy 单登录互踢、写者可见性、安全停止 | 远程接管 P0 | **部分完成** | Worker `agentConcurrency.ts`：agy 单活动轮次，第二个会话收到 `AGENT_BUSY` 安全拒绝；`agentConcurrency.test.ts` 3/3，提交 `bcc6099`。未做真正排队、心跳活跃会话、写者可见性与停止排除当前会话。 |
 | B2-3 | 会话级 Git worktree 隔离 | 远程接管 P0/P1 | 未开始 | 创建/清理安全、未提交/未合并/被引用/被占用默认保留、Windows 路径、失败回退。 |
 | B2-4 | 原生进程所有权恢复与继续会话完整版 | 远程接管 P0/P1 | 未开始 | 先停旧进程/账号校验/原生会话恢复、90 秒超时、摘要接力、工具不重放。 |
 | B2-5 | Hub 侧队列自动派活 | O10 尾巴 | 未开始 | 抽出派活服务、原子领取队首、`sending/sent` 幂等、重启对账、前端并发兼容。 |
@@ -127,6 +127,7 @@
 | 2026-12-12 | B1-4 | Chat 技能包 | `chatSkillPacks.test.ts` 1/1；shared/server/web typecheck + eslint 通过 | 部分完成 |
 | 2026-12-12 | B1-4 | 主人只读本机文件 | `chatLinkReader.test.ts` 6/6；worker/server typecheck + eslint 通过 | 部分完成 |
 | 2026-12-12 | B1-4 | MCP HTTP 客户端 | `mcpClient.test.ts` 3/3；shared/server typecheck + eslint 通过 | 部分完成 |
+| 2026-12-12 | B2-2 | agy 单活动轮次 | `agentConcurrency.test.ts` 3/3；worker typecheck + eslint 通过 | 部分完成 |
 
 ---
 
