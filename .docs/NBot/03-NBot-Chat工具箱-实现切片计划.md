@@ -43,7 +43,7 @@
 | S3 | M3 MCP 底座 | HTTP JSON-RPC 探测与手动调用 | server / shared | — | 主人用接口探测 MCP 工具并手动调用；JSON/SSE、`Mcp-Session-Id` 可用 | 自测通过 | 2026-12-12；`mcpClient.test.ts` 3/3；提交 `9f813d2` |
 | S4 | M4 MCP 管理 | 服务器持久化 + 令牌加密 + 设置页 UI | server / shared / web | S3 | 设置页能添加/编辑/探测/启停/删除 MCP 服务器；令牌只显示掩码；停用状态正确保存（Chat 工具目录消费在 S5） | 自测通过 | 2026-12-12；`chatMcpServers.test.ts` 5/5、`mcpClient.test.ts` 4/4、`chatMcpServerCard.test.tsx` 2/2；全量 585/585；typecheck/eslint 通过 |
 | S5 | M5 工具循环 | OpenAI 兼容有限轮次工具循环 + 审计落库 | server / shared | S4 | 主人提问后看到工具调用卡与基于结果的回答；超时/上限/失败有明确收尾 | 自测通过 | 2026-12-12；`chatToolLoop.test.ts` 6/6、`llmClientTools.test.ts` 3/3、`chatToolCallCard.test.tsx` 3/3；全量 597/597；typecheck/eslint 通过 |
-| S6 | M6 工具循环 | Anthropic 兼容工具循环 | server | S5 | 使用 Anthropic 兼容服务商时同样能调用工具并回答 | 待开工 | — |
+| S6 | M6 工具循环 | Anthropic 兼容工具循环 | server | S5 | 使用 Anthropic 兼容服务商时同样能调用工具并回答 | 自测通过 | 2026-12-12；`llmClientTools.test.ts` 5/5；全量 599/599；typecheck/eslint 通过 |
 | S7 | M7 可见性收口 | 工具卡完善 + 家人/群聊权限 + 失败态 | server / web | S5、S6 | 家人只能用共享只读工具；群聊只出现共享工具；失败/取消/空态清楚 | 待开工 | — |
 | S8 | M8 收尾 | 全量回归 + 文档回写 + 人工验收清单 | 全仓 | S4–S7 | 全量测试通过；总账/清单/04 交付说明同步；人工验收项列清 | 待开工 | — |
 
@@ -51,12 +51,12 @@
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | S5 已完成并自测通过；下一片 `S6`（尚未开工） |
-| 当前验收状态 | `自测通过`（S5）；S6 待开工 |
+| 最近停机模块与切片 | S6 已完成并自测通过；下一片 `S7`（尚未开工） |
+| 当前验收状态 | `自测通过`（S6）；S7 待开工 |
 | 当前关联审查报告状态 | `未触发` |
-| 本轮改动摘要与人工前置项 | 新增 `0039` 迁移、`chatToolLoop`、LLM 工具协议、Chat 工具卡与 WS 事件；无人工前置项 |
+| 本轮改动摘要与人工前置项 | 补齐 Anthropic `tools` / `tool_choice` / `tool_use` / `tool_result` 映射与测试；无人工前置项 |
 | 已启用外部降级占位 / 遗留说明 | 上游不支持 tools 时降级为普通文本；群聊与家人共享在 S7 |
-| 下一轮续跑入口 | `S6` |
+| 下一轮续跑入口 | `S7` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -68,11 +68,11 @@
 | 功能规则 3.1 | 技能包 CRUD、可见性、12000 字注入上限 | S1 | 已完成 |
 | 功能规则 3.2 | `/read`、授权目录、200KB、不可信资料 | S2 | 已完成 |
 | 功能规则 3.3 | MCP 服务器登记、令牌加密、探测缓存、只读工具、白名单、内网开关 | S4 | 已完成 |
-| 功能规则 3.4 | 有限轮次工具循环、超时、停止、结果不可信 | S5、S6 | S5 已完成；S6 待开工 |
+| 功能规则 3.4 | 有限轮次工具循环、超时、停止、结果不可信 | S5、S6 | S5/S6 已完成 |
 | 功能规则 3.5 | 工具调用可见、审计落库、群聊可见性 | S5、S7 | S5 已完成；S7 待开工 |
 | 功能规则 3.6 | MCP/Worker/模型/数据库不可用兜底 | S5、S7 | S5 已完成；S7 待开工 |
 | 数据结构 6.1 | `chat_mcp_servers`、`chat_tool_calls`、`meta_json.toolCalls` | S4、S5 | 已完成 |
-| 接口 6.2 | MCP 服务器 CRUD/探测、WS 工具事件、LLM 工具契约 | S4、S5、S6、S7 | S4/S5 已完成；S6/S7 待开工 |
+| 接口 6.2 | MCP 服务器 CRUD/探测、WS 工具事件、LLM 工具契约 | S4、S5、S6、S7 | S4/S5/S6 已完成；S7 待开工 |
 | 页面 3 | 设置页 MCP 卡片、Chat 工具卡、空态/失败态 | S4、S7 | S4 已完成；S7 待开工 |
 | 黄金样例 6.1 | 技能包生效 | S1 | 已完成 |
 | 黄金样例 6.2 | MCP 只读工具调用 | S5、S7 | S5 已完成；S7 待开工 |
@@ -309,5 +309,6 @@
 | 2026-12-12 | S1–S3 | 补录已落地能力；证据来自提交 `a43b2b1`、`de70af6`、`9f813d2`，本轮不改代码 | 不覆盖；`01`/`02` 新增 | `仅记录(不改契约)` |
 | 2026-12-12 | — | 本地 `stdio` MCP 明确后置，需单独安全拍板 | 不覆盖；`01` 2.2 已写明 | `仅记录(不改契约)` |
 | 2026-12-12 | S4 | 已实现 MCP 服务器持久化、令牌加密/掩码、出站地址校验、探测缓存与设置页卡片；新增 `0038` 迁移、`chatMcpServers` 服务/路由、`ChatMcpServerCard`；`chatMcpServers.test.ts` 5/5、`mcpClient.test.ts` 4/4、`chatMcpServerCard.test.tsx` 2/2；全量 585/585；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
-| 2026-12-12 | S5 | 已实现 OpenAI 兼容工具协议、只读工具目录、3 轮/8 次循环、15s 超时、审计落库、消息 meta 回填与 Chat 工具卡；新增 `0039` 迁移、`chatToolLoop`、`llmClient` 工具协议、`ChatToolCallCard`；`chatToolLoop.test.ts` 6/6、`llmClientTools.test.ts` 3/3、`chatToolCallCard.test.tsx` 3/3；全量 597/597；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-12 | S5 | 已实现 OpenAI 兼容工具协议、只读工具目录、3 轮/8 次循环、15s/60s 超时、审计落库、消息 meta 回填与 Chat 工具卡；新增 `0039` 迁移、`chatToolLoop`、`llmClient` 工具协议、`ChatToolCallCard`；`chatToolLoop.test.ts` 6/6、`llmClientTools.test.ts` 3/3、`chatToolCallCard.test.tsx` 3/3；全量 597/597；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-12 | S6 | 已补齐 Anthropic `tools`、`tool_choice`、`tool_use` 流式聚合、`tool_result` 回传与非流式解析；`llmClientTools.test.ts` 5/5；全量 599/599；typecheck/eslint 通过 | 不覆盖；按 `01` Q-05 实现 | `仅记录(不改契约)` |
 | — | — | — | — | — |
