@@ -178,6 +178,8 @@ export interface AgentSession {
   readonly externalRef: string;
   readonly runtimeKind: RuntimeKind;
   readonly implementation: string;
+  /** B2-4：原生子进程 PID；无独立进程的运行时为空 */
+  readonly processId?: number | null;
   send(input: TurnInput): AsyncIterable<AgentEvent>;
   /** 会话内改模型/档位：能原地切就原地切；不支持时抛 OPTIONS_UNSUPPORTED 由管理器续接/重建 */
   setOptions?(input: {

@@ -41,6 +41,7 @@ import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { scanContextFiles } from './runtime/contextFiles.js';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
+import { ProcessRegistry } from './runtime/processRegistry.js';
 import {
   createWorktree,
   getWorktreeStatus,
@@ -227,6 +228,9 @@ export class WorkerClient {
   private readonly rulesByProject = new Map<string, Set<string>>();
   private readonly runtimeRegistry: RuntimeRegistry;
   private readonly sessionManager: SessionManager;
+  /** B2-4：本安装原生进程所有权 */
+  private readonly processRegistry: ProcessRegistry;
+  private readonly registeredPids = new Map<string, number | null>();
   private readonly attachmentStore: AttachmentStore;
   /** 附件 id -> 本机绝对路径；只留在 Worker，不回传 Hub/Web */
   private readonly attachmentPaths = new Map<string, string>();
@@ -244,6 +248,13 @@ export class WorkerClient {
     this.options = options;
     this.installId =
       options.installId?.trim() || loadOrCreateInstallId(options.nbotHome);
+    this.processRegistry = new ProcessRegistry({
+      nbotHome:
+        options.nbotHome ??
+        process.env.NBOT_HOME ??
+        path.join(os.homedir(), '.nbot'),
+      installId: this.installId,
+    });
     this.pathGuard = new PathGuard(options.authorizedDirs);
     this.approvalGate = new ApprovalGate({
       pathGuard: this.pathGuard,
@@ -269,6 +280,8 @@ export class WorkerClient {
       onIdleClose: (sessionId) => {
         this.sessionProjects.delete(sessionId);
         this.sessionPermissionModes.delete(sessionId);
+        this.registeredPids.delete(sessionId);
+        void this.processRegistry.remove(sessionId);
         this.approvalGate.clearSessionPolicy(sessionId);
       },
     });
@@ -447,6 +460,14 @@ export class WorkerClient {
   /** 启动反向长连并在首次连接鉴权成功后 resolve */
   public async start(): Promise<void> {
     this.stopped = false;
+    // B2-4：先对账本安装遗留的原生进程，再接受新派活
+    await this.processRegistry.load();
+    const recovered = await this.processRegistry.reconcile();
+    if (recovered.stopped.length > 0 || recovered.failed.length > 0) {
+      console.warn(
+        `[worker] process recovery stopped=${recovered.stopped.length} failed=${recovered.failed.length}`
+      );
+    }
     // M1 S21：尽力清理超过 30 天的本地完整输出 artifact；失败不影响启动。
     cleanupEventArtifacts();
     this.lastAgentsStatus = await this.detectAgentStatuses();
@@ -512,6 +533,8 @@ export class WorkerClient {
     this.approvalGate.rejectAllOnDisconnect();
     this.rejectPendingQuestions();
     await this.sessionManager.closeAll('worker stopped');
+    await this.processRegistry.clear();
+    this.registeredPids.clear();
     this.options.onDisconnectCleanup?.();
 
     const socket = this.ws;
@@ -1309,6 +1332,19 @@ export class WorkerClient {
       options,
       params.resumeRef
     );
+
+    // B2-4：记录本安装的原生子进程所有权；PID 变化时更新
+    const processId = session.processId ?? null;
+    if (this.registeredPids.get(params.sessionId) !== processId) {
+      await this.processRegistry.register({
+        sessionId: params.sessionId,
+        runtimeKind: runtime.runtimeKind,
+        externalRef: session.externalRef,
+        cwd: params.cwd,
+        pid: processId,
+      });
+      this.registeredPids.set(params.sessionId, processId);
+    }
 
     // 续接失败、只能新建原生会话时明确提示；不重放已执行工具
     if (rebuilt) {
