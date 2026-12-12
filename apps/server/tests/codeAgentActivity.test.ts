@@ -15,6 +15,7 @@ describe('B2-2 agy 活动锁 Hub 状态', () => {
       const hub = bundle.workerHub as unknown as {
         online: boolean;
         handleAgentActivity(payload: Record<string, unknown>): void;
+        sweepStaleAgentActivities(now?: number): void;
         getAgentActivities(): CodeAgentActivityDto[];
       };
       hub.online = true;
@@ -33,6 +34,9 @@ describe('B2-2 agy 活动锁 Hub 状态', () => {
         sessionId: '11111111-1111-4111-8111-111111111111',
         state: 'running',
       });
+
+      hub.sweepStaleAgentActivities(Date.now() + 60_000);
+      expect(hub.getAgentActivities()[0]?.state).toBe('stale');
 
       hub.handleAgentActivity({
         agentId: 'agy',

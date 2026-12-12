@@ -708,26 +708,41 @@ export function CodeThread({
         </div>
       </header>
       )}
-      {agentActivity?.state === 'running' &&
+      {agentActivity &&
+        (agentActivity.state === 'running' ||
+          agentActivity.state === 'stale') &&
         agentActivity.sessionId &&
         agentActivity.sessionId !== activeSession?.id && (
           <div
             className="px-4 py-2 text-[11px] border-b flex items-center gap-1.5"
             style={{
               borderColor: 'var(--border-soft)',
-              backgroundColor: 'var(--subtle-bg)',
-              color: 'var(--text-2)',
+              backgroundColor:
+                agentActivity.state === 'stale'
+                  ? 'var(--red-soft, #fee2e2)'
+                  : 'var(--subtle-bg)',
+              color:
+                agentActivity.state === 'stale'
+                  ? 'var(--red)'
+                  : 'var(--text-2)',
             }}
           >
             <span
               aria-hidden="true"
               className="w-1.5 h-1.5 rounded-full shrink-0"
-              style={{ backgroundColor: 'var(--green)' }}
+              style={{
+                backgroundColor:
+                  agentActivity.state === 'stale'
+                    ? 'var(--red)'
+                    : 'var(--green)',
+              }}
             />
             <span className="truncate">
               {CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 会话《
-              {agentActivity.sessionTitle ?? agentActivity.sessionId}》正在运行；
-              当前会话的新任务会进入排队。
+              {agentActivity.sessionTitle ?? agentActivity.sessionId}》
+              {agentActivity.state === 'stale'
+                ? '运行状态未知；可停止后重试。'
+                : '正在运行；当前会话的新任务会进入排队。'}
             </span>
           </div>
         )}

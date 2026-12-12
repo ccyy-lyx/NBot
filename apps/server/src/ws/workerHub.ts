@@ -655,6 +655,7 @@ export class WorkerHub {
     const interval = Math.min(Math.max(Math.floor(this.heartbeatTimeoutMs / 3), 200), 10_000);
     this.watchdogTimer = setInterval(() => {
       if (this.closed || !this.online) return;
+      this.sweepStaleAgentActivities();
       if (Date.now() - this.lastHeartbeatAt > this.heartbeatTimeoutMs) {
         this.logger.warn('主力电脑心跳超时，先进入重连宽限，宽限后再判定离线');
         const old = this.socket;
@@ -948,6 +949,19 @@ export class WorkerHub {
       this.clientHub.broadcastToRole('owner', 'code.agent_activity', current);
     } catch {
       // 标题是可选展示信息，失败不影响锁状态
+    }
+  }
+
+  /** 45 秒没有新的 agent.activity 时标记 stale；不自动杀任务，交给主人停止 */
+  private sweepStaleAgentActivities(now = Date.now()): void {
+    for (const activity of this.agentActivities.values()) {
+      if (activity.state === 'stale') continue;
+      const updated = new Date(activity.updatedAt).getTime();
+      if (!Number.isFinite(updated)) continue;
+      if (now - updated <= this.heartbeatTimeoutMs) continue;
+      activity.state = 'stale';
+      activity.updatedAt = new Date(now).toISOString();
+      this.clientHub.broadcastToRole('owner', 'code.agent_activity', activity);
     }
   }
 

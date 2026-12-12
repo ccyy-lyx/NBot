@@ -477,18 +477,33 @@ export function CodeWorkspaceList({
                                 {session.title}
                               </span>
                               {agentActivity?.sessionId === session.id &&
-                                agentActivity.state === 'running' && (
+                                (agentActivity.state === 'running' ||
+                                  agentActivity.state === 'stale') && (
                                   <span
                                     className="text-[9px] px-1 py-0.5 rounded-full shrink-0"
-                                    aria-label={`${agentActivity.agentId} 正在运行`}
+                                    aria-label={
+                                      agentActivity.state === 'stale'
+                                        ? `${agentActivity.agentId} 状态未知`
+                                        : `${agentActivity.agentId} 正在运行`
+                                    }
                                     style={{
                                       backgroundColor:
-                                        'var(--green-soft, #dcfce7)',
-                                      color: 'var(--green)',
+                                        agentActivity.state === 'stale'
+                                          ? 'var(--red-soft, #fee2e2)'
+                                          : 'var(--green-soft, #dcfce7)',
+                                      color:
+                                        agentActivity.state === 'stale'
+                                          ? 'var(--red)'
+                                          : 'var(--green)',
                                     }}
-                                    title={`${CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 正在运行`}
+                                    title={
+                                      agentActivity.state === 'stale'
+                                        ? `${CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 运行状态未知`
+                                        : `${CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 正在运行`
+                                    }
                                   >
                                     {CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]}
+                                    {agentActivity.state === 'stale' ? ' 未知' : ''}
                                   </span>
                                 )}
                               {queue && (

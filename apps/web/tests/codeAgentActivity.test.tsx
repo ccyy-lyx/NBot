@@ -79,6 +79,11 @@ describe('B2-2 Code 会话活动徽标', () => {
     expect(screen.queryByLabelText('agy 正在运行')).not.toBeInTheDocument();
   });
 
+  it('状态未知的会话显示红色徽标', () => {
+    renderList({ ...activity, state: 'stale' });
+    expect(screen.getByLabelText('agy 状态未知')).toBeInTheDocument();
+  });
+
   it('排队中的会话显示排队位置', () => {
     render(
       <CodeWorkspaceList
