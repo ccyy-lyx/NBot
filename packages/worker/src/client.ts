@@ -1267,6 +1267,115 @@ export class WorkerClient {
     }
   }
 
+  /** B2-4：按 externalRef 恢复原生会话；不发送新一轮、不重放工具 */
+  private async resumeSessionForRecovery(
+    params: Record<string, unknown>
+  ): Promise<{
+    status: 'recovered' | 'blocked' | 'failed';
+    reason?: string;
+    accountHash?: string | null;
+  }> {
+    const agentId = String(params.agentId ?? '') as CodeAgentId;
+    const runtimeKind =
+      typeof params.runtimeKind === 'string'
+        ? (params.runtimeKind as RuntimeKind)
+        : undefined;
+    const runtime = this.runtimeRegistry.resolve(agentId, runtimeKind);
+    if (!runtime) {
+      return { status: 'failed', reason: '当前助手运行时不可用' };
+    }
+    const externalRef =
+      typeof params.externalRef === 'string' ? params.externalRef.trim() : '';
+    if (!externalRef) {
+      return { status: 'failed', reason: '缺少原生会话引用 externalRef' };
+    }
+    const forceAccount = params.forceAccount === true;
+    const expected =
+      typeof params.expectedAccountHash === 'string'
+        ? params.expectedAccountHash
+        : null;
+    const account = runtime.getAccountFingerprint
+      ? await runtime.getAccountFingerprint().catch(() => null)
+      : null;
+    const accountHash = account?.fingerprint ?? null;
+    if (!forceAccount) {
+      if (!accountHash) {
+        return { status: 'blocked', reason: '无法校验 provider 账号' };
+      }
+      if (expected && expected !== accountHash) {
+        return { status: 'blocked', reason: 'provider 账号与上次不一致' };
+      }
+    }
+    const sessionId = String(params.sessionId ?? '');
+    const cwd = String(params.cwd ?? '');
+    if (!sessionId || !cwd) {
+      return { status: 'failed', reason: '缺少 sessionId/cwd' };
+    }
+    const options: SessionOptions = {
+      nbotSessionId: sessionId,
+      cwd,
+      permissionMode:
+        params.permissionMode === 'full' ||
+        params.permissionMode === 'readonly'
+          ? params.permissionMode
+          : 'approval',
+      model: typeof params.model === 'string' ? params.model : null,
+      reasoningEffort:
+        typeof params.reasoningEffort === 'string'
+          ? params.reasoningEffort
+          : null,
+      modelOptions: Array.isArray(params.modelOptions)
+        ? (params.modelOptions as CodeModelOptionSelection[])
+        : [],
+      workflowMode:
+        params.workflowMode === 'off' || params.workflowMode === 'native'
+          ? params.workflowMode
+          : 'nbot',
+      webSearchMode:
+        params.webSearchMode === 'on' || params.webSearchMode === 'off'
+          ? params.webSearchMode
+          : 'inherit',
+      mcpPolicy:
+        params.mcpPolicy && typeof params.mcpPolicy === 'object'
+          ? (params.mcpPolicy as CodeMcpPolicyDto)
+          : { mode: 'all', servers: [] },
+      mcpServers: resolveMcpServerUrls(
+        params.mcpServers,
+        this.options.hubWsUrl
+      ),
+      attachmentsDir: this.attachmentStore.rootDir,
+      onExternalRef: (ref) => {
+        this.sendRaw({
+          type: 'code.session_ref',
+          payload: { sessionId, externalSessionRef: ref },
+        });
+      },
+    };
+    try {
+      const { session } = await this.sessionManager.ensure(
+        runtime,
+        options,
+        externalRef
+      );
+      await this.processRegistry.register({
+        sessionId,
+        runtimeKind: runtime.runtimeKind,
+        externalRef: session.externalRef,
+        cwd,
+        pid: session.processId ?? null,
+        accountFingerprint: accountHash,
+      });
+      this.registeredPids.set(sessionId, session.processId ?? null);
+      return { status: 'recovered', accountHash };
+    } catch (error) {
+      return {
+        status: 'failed',
+        reason:
+          error instanceof Error ? error.message.slice(0, 2000) : '恢复失败',
+      };
+    }
+  }
+
   /** S1：原生运行时执行一轮；事件逐条上报 Hub 分配游标，审批/提问保持原生归属 */
   private async runNativeTurn(
     runtime: AgentRuntime,
@@ -1336,14 +1445,34 @@ export class WorkerClient {
     // B2-4：记录本安装的原生子进程所有权；PID 变化时更新
     const processId = session.processId ?? null;
     if (this.registeredPids.get(params.sessionId) !== processId) {
+      let accountFingerprint: string | null = null;
+      if (session.getAccountFingerprint) {
+        accountFingerprint =
+          (await session.getAccountFingerprint().catch(() => null))
+            ?.fingerprint ?? null;
+      } else if (runtime.getAccountFingerprint) {
+        accountFingerprint =
+          (await runtime.getAccountFingerprint().catch(() => null))
+            ?.fingerprint ?? null;
+      }
       await this.processRegistry.register({
         sessionId: params.sessionId,
         runtimeKind: runtime.runtimeKind,
         externalRef: session.externalRef,
         cwd: params.cwd,
         pid: processId,
+        accountFingerprint,
       });
       this.registeredPids.set(params.sessionId, processId);
+      if (accountFingerprint) {
+        this.sendRaw({
+          type: 'code.session_account',
+          payload: {
+            sessionId: params.sessionId,
+            accountHash: accountFingerprint,
+          },
+        });
+      }
     }
 
     // 续接失败、只能新建原生会话时明确提示；不重放已执行工具
@@ -1972,6 +2101,17 @@ export class WorkerClient {
         this.sessionManager.clearQuestionPending(sessionId, questionReqId);
         waiter.resolve({ answers });
         this.sendRaw({ type: 'rpc.response', reqId, ok: true, data: { answered: true } });
+        return;
+      }
+
+      if (method === 'code.recovery.resume') {
+        const result = await this.resumeSessionForRecovery(params);
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: result,
+        });
         return;
       }
 

@@ -44,6 +44,7 @@ import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
 import { CodeSendDispatcher } from './services/codeSendDispatcher.js';
+import { recoverPendingSessions } from './services/codeRecovery.js';
 import { SubagentOrchestrator } from './services/subagentOrchestrator.js';
 import { FamilyDateReminderRunner } from './services/familyDateReminderService.js';
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
@@ -451,6 +452,21 @@ export async function createApp(
   workerHub.hooks.onWorkerOnline = async () => {
     await codeSendDispatcher.dispatchAllIdle();
     await subagentOrchestrator.reconcile();
+    // B2-4：尽力恢复上次中断的原生会话；单会话 90 秒超时，失败不自动新建
+    void recoverPendingSessions({
+      db: dbContext,
+      workerHub,
+      clientHub,
+      mcp: {
+        secret: runtimeConfig.masterKey ?? '',
+        enabled: Boolean(runtimeConfig.masterKey),
+      },
+    }).catch((err) => {
+      app.log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        '原生会话恢复对账失败'
+      );
+    });
   };
   codeSendDispatcher.start();
   void subagentOrchestrator.reconcile().catch((err) => {

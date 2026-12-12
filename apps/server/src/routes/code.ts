@@ -39,6 +39,7 @@ import {
   type CodePermissionRuleDto,
   type CodeQuestionDto,
   type CodeQueuedSendDto,
+  type CodeRecoveryStatus,
   type CodeSessionDto,
   type CodeSessionStatus,
   type CodeSubagentRunDto,
@@ -57,6 +58,11 @@ import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import type { SubagentOrchestrator } from '../services/subagentOrchestrator.js';
+import {
+  abandonRecovery,
+  recoverSession,
+  toRecoveryDto,
+} from '../services/codeRecovery.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
@@ -131,6 +137,10 @@ interface SessionJoinedRow {
   worktree_branch?: string | null;
   worktree_base_branch?: string | null;
   worktree_error?: string | null;
+  /** B2-4：恢复状态 */
+  recovery_status?: CodeRecoveryStatus | null;
+  recovery_error?: string | null;
+  recovery_checked_at?: Date | string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -565,6 +575,11 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
     worktreeBranch: row.worktree_branch ?? null,
     worktreeBaseBranch: row.worktree_base_branch ?? null,
     worktreeError: row.worktree_error ?? null,
+    recoveryStatus: row.recovery_status ?? 'none',
+    recoveryError: row.recovery_error ?? null,
+    recoveryCheckedAt: row.recovery_checked_at
+      ? toIso(row.recovery_checked_at)
+      : null,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -1047,6 +1062,7 @@ export function registerCodeRoutes(
                     s.parent_session_id, s.root_session_id, s.relationship_to_parent, s.depth,
                     s.worktree_status, s.worktree_path, s.worktree_branch,
                     s.worktree_base_branch, s.worktree_error,
+                    s.recovery_status, s.recovery_error, s.recovery_checked_at,
                     (SELECT COUNT(*) FROM code_subagent_runs r WHERE r.parent_session_id = s.id) AS subagent_count,
                     (SELECT COUNT(*) FROM code_subagent_runs r WHERE r.parent_session_id = s.id
                        AND r.status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')) AS awaiting_subagent_count,
@@ -1572,6 +1588,89 @@ export function registerCodeRoutes(
     }
   );
 
+  // B2-4：原生会话恢复状态与用户确认
+  const recoveryDeps = {
+    db: dbContext,
+    workerHub,
+    clientHub: {
+      broadcastToRole: (
+        _role: 'owner',
+        type: string,
+        payload: Record<string, unknown>
+      ) => workerHub.broadcastToOwner(type, payload),
+    },
+    mcp: options.mcp,
+  };
+
+  app.get(
+    '/api/v1/code/sessions/:id/recovery',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const rows = await dbContext.query<{
+        id: string;
+        recovery_status: CodeRecoveryStatus;
+        recovery_error: string | null;
+        recovery_account_hash: string | null;
+        recovery_checked_at: Date | string | null;
+      }>(
+        `SELECT id, recovery_status, recovery_error, recovery_account_hash,
+                recovery_checked_at
+           FROM code_sessions WHERE id = $1`,
+        [id]
+      );
+      if (!rows[0]) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      return createSuccess(
+        toRecoveryDto({
+          ...rows[0],
+          title: '',
+          status: '',
+          external_session_ref: null,
+        })
+      );
+    }
+  );
+
+  app.post(
+    '/api/v1/code/sessions/:id/recovery/confirm',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      return createSuccess(
+        await recoverSession(recoveryDeps, id, { forceAccount: true })
+      );
+    }
+  );
+
+  app.post(
+    '/api/v1/code/sessions/:id/recovery/retry',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      return createSuccess(await recoverSession(recoveryDeps, id));
+    }
+  );
+
+  app.post(
+    '/api/v1/code/sessions/:id/recovery/abandon',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      return createSuccess(await abandonRecovery(recoveryDeps, id));
+    }
+  );
+
   // 4.1 Code 会话软归档：只移出主列表，不停止运行、不删除历史
   app.post(
     '/api/v1/code/sessions/:id/archive',
@@ -2020,6 +2119,7 @@ export function registerCodeRoutes(
                 s.relationship_to_parent, s.depth,
                 s.worktree_status, s.worktree_path, s.worktree_branch,
                 s.worktree_base_branch, s.worktree_error,
+                s.recovery_status, s.recovery_error, s.recovery_checked_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -2052,6 +2152,7 @@ export function registerCodeRoutes(
                 s.relationship_to_parent, s.depth,
                 s.worktree_status, s.worktree_path, s.worktree_branch,
                 s.worktree_base_branch, s.worktree_error,
+                s.recovery_status, s.recovery_error, s.recovery_checked_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -2219,6 +2320,7 @@ export function registerCodeRoutes(
                 s.relationship_to_parent, s.depth,
                 s.worktree_status, s.worktree_path, s.worktree_branch,
                 s.worktree_base_branch, s.worktree_error,
+                s.recovery_status, s.recovery_error, s.recovery_checked_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -2557,6 +2659,7 @@ export function registerCodeRoutes(
                 s.relationship_to_parent, s.depth,
                 s.worktree_status, s.worktree_path, s.worktree_branch,
                 s.worktree_base_branch, s.worktree_error,
+                s.recovery_status, s.recovery_error, s.recovery_checked_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -2763,6 +2866,7 @@ export function registerCodeRoutes(
                 s.relationship_to_parent, s.depth,
                 s.worktree_status, s.worktree_path, s.worktree_branch,
                 s.worktree_base_branch, s.worktree_error,
+                s.recovery_status, s.recovery_error, s.recovery_checked_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -3836,6 +3940,7 @@ export function registerCodeRoutes(
                 s.relationship_to_parent, s.depth,
                 s.worktree_status, s.worktree_path, s.worktree_branch,
                 s.worktree_base_branch, s.worktree_error,
+                s.recovery_status, s.recovery_error, s.recovery_checked_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -3924,6 +4029,7 @@ export function registerCodeRoutes(
                 s.relationship_to_parent, s.depth,
                 s.worktree_status, s.worktree_path, s.worktree_branch,
                 s.worktree_base_branch, s.worktree_error,
+                s.recovery_status, s.recovery_error, s.recovery_checked_at,
                 s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id

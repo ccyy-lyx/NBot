@@ -180,6 +180,8 @@ export interface AgentSession {
   readonly implementation: string;
   /** B2-4：原生子进程 PID；无独立进程的运行时为空 */
   readonly processId?: number | null;
+  /** B2-4：当前会话所属 provider 账号指纹；无法获取返回 null */
+  getAccountFingerprint?(): Promise<{ fingerprint: string; label?: string } | null>;
   send(input: TurnInput): AsyncIterable<AgentEvent>;
   /** 会话内改模型/档位：能原地切就原地切；不支持时抛 OPTIONS_UNSUPPORTED 由管理器续接/重建 */
   setOptions?(input: {
@@ -208,6 +210,11 @@ export interface AgentRuntime {
   resumeSession(ref: string, options: SessionOptions): Promise<AgentSession>;
   /** 可选：分叉会话（OpenCode 等）；失败时显式报错，父会话不受影响 */
   forkSession?(ref: string, options: SessionOptions): Promise<AgentSession>;
+  /** B2-4：provider 账号指纹；无法获取返回 null（恢复时默认阻止） */
+  getAccountFingerprint?(): Promise<{
+    fingerprint: string;
+    label?: string;
+  } | null>;
   listCapabilities(options?: {
     cwd?: string;
     /** true 时绕过 Worker 侧 TTL 缓存，强制重新探测 */

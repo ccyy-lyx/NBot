@@ -660,6 +660,10 @@ export interface CodeSessionDto {
   worktreeBranch?: string | null;
   worktreeBaseBranch?: string | null;
   worktreeError?: string | null;
+  /** B2-4：恢复状态 */
+  recoveryStatus?: CodeRecoveryStatus;
+  recoveryError?: string | null;
+  recoveryCheckedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -691,6 +695,23 @@ export interface CodeWorktreeStatusDto {
   conflictFiles: string[];
   mergeCommit: string | null;
   error: string | null;
+  checkedAt: string | null;
+}
+
+/** B2-4：原生会话恢复状态 */
+export type CodeRecoveryStatus =
+  | 'none'
+  | 'recovering'
+  | 'recovered'
+  | 'recovery_blocked'
+  | 'recovery_failed'
+  | 'reset_required';
+
+export interface CodeRecoveryDto {
+  sessionId: string;
+  status: CodeRecoveryStatus;
+  error: string | null;
+  accountHash: string | null;
   checkedAt: string | null;
 }
 

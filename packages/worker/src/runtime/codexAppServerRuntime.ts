@@ -4,6 +4,7 @@
  * 审批/提问回调、模型能力探测；失败显式报 CODEX_* 错误，绝不静默新建会话。
  */
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -84,6 +85,25 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function asString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
+}
+
+/** B2-4：从 account/read 结果提取稳定账号标识并哈希；无法确定账号返回 null */
+function fingerprintAccountRead(
+  result: Record<string, unknown>
+): { fingerprint: string } | null {
+  const account = asRecord(result.account);
+  const identity = [
+    asString(account?.email),
+    asString(account?.accountId),
+    asString(account?.id),
+    asString(result.email),
+    asString(result.accountId),
+    asString(result.account_id),
+  ].find((value) => Boolean(value));
+  if (!identity) return null;
+  return {
+    fingerprint: createHash('sha256').update(identity).digest('hex').slice(0, 16),
+  };
 }
 
 /** provider 的 id/optionId 可能是数字，统一转字符串以保留原始标识 */
@@ -752,6 +772,39 @@ export class CodexAppServerRuntime implements AgentRuntime {
     }
   }
 
+  /**
+   * B2-4：读取 Codex 账号指纹。
+   * 只对稳定账号标识做 SHA-256 截断，不保存邮箱/凭据明文；无法确定账号时返回 null。
+   */
+  public async getAccountFingerprint(): Promise<{
+    fingerprint: string;
+    label?: string;
+  } | null> {
+    let rpc: JsonlRpcClient | null = null;
+    try {
+      const launch = await this.resolveLaunch();
+      rpc = this.createRpc(launch, process.cwd());
+      await rpc.request(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientInfo: { name: 'nbot-worker', version: WORKER_VERSION },
+        },
+        5000
+      );
+      const result = await rpc.request<Record<string, unknown>>(
+        'account/read',
+        {},
+        5000
+      );
+      return fingerprintAccountRead(result);
+    } catch {
+      return null;
+    } finally {
+      await rpc?.close().catch(() => undefined);
+    }
+  }
+
   /** 临时启动一个 app-server 查询 model/list + config；失败返回默认能力并附原因 */
   public async listCapabilities(options?: {
     cwd?: string;
@@ -1003,6 +1056,22 @@ class CodexAppServerSession implements AgentSession {
 
   public get externalRef(): string {
     return this.threadId ?? '';
+  }
+
+  /** B2-4：复用当前 app-server 连接读取账号指纹；失败按 unknown 处理 */
+  public async getAccountFingerprint(): Promise<{
+    fingerprint: string;
+  } | null> {
+    try {
+      const result = await this.rpc.request<Record<string, unknown>>(
+        'account/read',
+        {},
+        5000
+      );
+      return fingerprintAccountRead(result);
+    } catch {
+      return null;
+    }
   }
 
   public async initialize(): Promise<void> {

@@ -557,6 +557,11 @@ export class WorkerHub {
           return;
         }
 
+        if (msg.type === 'code.session_account' && msg.payload) {
+          void this.handleSessionAccount(msg.payload);
+          return;
+        }
+
         if (msg.type === 'rpc.response' && msg.reqId) {
           const pending = this.pendingRpcs.get(msg.reqId);
           if (pending) {
@@ -1912,5 +1917,20 @@ export class WorkerHub {
       sessionId,
       externalSessionRef,
     });
+  }
+
+  /** B2-4：记录会话所属 provider 账号指纹（哈希），供恢复时校验 */
+  private async handleSessionAccount(
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    const sessionId = String(payload.sessionId ?? '');
+    const accountHash = String(payload.accountHash ?? '').slice(0, 128);
+    if (!sessionId || !accountHash) return;
+    await this.dbContext.query(
+      `UPDATE code_sessions
+         SET recovery_account_hash = $2, updated_at = NOW()
+       WHERE id = $1`,
+      [sessionId, accountHash]
+    );
   }
 }

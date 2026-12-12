@@ -96,6 +96,13 @@ export const codeSessions = pgTable('code_sessions', {
   worktreeLastCheckedAt: timestamp('worktree_last_checked_at', {
     withTimezone: true,
   }),
+  /** B2-4：原生会话恢复状态与账号校验 */
+  recoveryStatus: varchar('recovery_status', { length: 24 })
+    .notNull()
+    .default('none'),
+  recoveryError: text('recovery_error'),
+  recoveryCheckedAt: timestamp('recovery_checked_at', { withTimezone: true }),
+  recoveryAccountHash: varchar('recovery_account_hash', { length: 128 }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
