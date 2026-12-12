@@ -174,7 +174,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_tool_calls_message
 | --- | --- | --- | --- | --- |
 | `GET /api/v1/chat/mcp/servers` | 主人 | — | `items: ChatMcpServerDto[]` | 按更新时间倒序；返回掩码、工具缓存、探测状态 |
 | `POST /api/v1/chat/mcp/servers` | 主人 | `name`、`url`、`token?`、`enabled?`、`ownerOnly?`、`allowedTools?`、`allowPrivateNetwork?` | `ChatMcpServerDto` | 校验 URL；加密令牌；名称唯一冲突返回 409 |
-| `PATCH /api/v1/chat/mcp/servers/:id` | 主人 | 同创建，字段可选；`token` 省略=保留，`clearToken=true`=清空 | `ChatMcpServerDto` | 更新后清空探测错误？保留旧工具缓存直到下次探测 |
+| `PATCH /api/v1/chat/mcp/servers/:id` | 主人 | 同创建，字段可选；`token` 省略=保留，`clearToken=true`=清空 | `ChatMcpServerDto` | 改名称/开关/可见性/白名单保留工具缓存；改 URL 或令牌时清空工具缓存与探测状态，避免旧目录误导 |
 | `DELETE /api/v1/chat/mcp/servers/:id` | 主人 | — | `{ deletedId }` | 删除只影响配置；历史 `chat_tool_calls` 保留快照 |
 | `POST /api/v1/chat/mcp/servers/:id/probe` | 主人 | — | `{ url, tools, probedAt }` | 解密令牌 → `initialize` → `tools/list`；成功写缓存，失败保留旧缓存并写错误 |
 
