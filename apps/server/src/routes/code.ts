@@ -823,6 +823,13 @@ export function registerCodeRoutes(
     return cached ?? buildDefaultAgentsStatus(raw);
   };
 
+  // B2-2：agy 等活动锁初始快照（仅主人）
+  app.get(
+    '/api/v1/code/agent-activity',
+    { preHandler: [guards.requireOwner] },
+    async () => createSuccess({ items: workerHub.getAgentActivities() })
+  );
+
   // 1. 查询主力电脑在线状态、7 助手状态与授权项目目录（仅主人）
   app.get(
     '/api/v1/code/status',

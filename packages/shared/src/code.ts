@@ -126,6 +126,21 @@ export interface CodeAgentStatusDto {
   capabilities?: CodeAgentCapabilitiesDto;
 }
 
+/** B2-2：agy 等单活动轮次 Agent 的实时活动状态 */
+export type CodeAgentActivityState = 'running' | 'queued' | 'idle' | 'stale';
+
+export interface CodeAgentActivityDto {
+  agentId: CodeAgentId;
+  sessionId: string | null;
+  sessionTitle?: string | null;
+  state: CodeAgentActivityState;
+  position?: number | null;
+  queueLength?: number;
+  startedAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  updatedAt: string;
+}
+
 /** 已授权本地项目目录展示结构 */
 export interface AuthorizedProjectDto {
   id: string;

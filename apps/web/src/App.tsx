@@ -26,6 +26,7 @@ import {
   type ChatToolCallInfo,
   type ChatSearchHitDto,
   type CodeAgentId,
+  type CodeAgentActivityDto,
   type CodeAgentStatusDto,
   type CodeApprovalDto,
   type CodeApprovalStatus,
@@ -236,6 +237,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeStatus, setCodeStatus] = useState<CodeWorkspaceStatusDto | null>(
     null
   );
+  /** B2-2：agy 等活动锁实时状态；null 表示当前空闲 */
+  const [codeAgentActivity, setCodeAgentActivity] =
+    useState<CodeAgentActivityDto | null>(null);
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
   const [archivedCodeSessions, setArchivedCodeSessions] = useState<
     CodeSessionDto[]
@@ -707,15 +711,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const refreshCodeWorkspace = useCallback(async () => {
     if (!userId || !isOwnerRole) return;
     try {
-      const [st, sRes, apvRes, wfRes, bkRes, rulesRes] = await Promise.all([
-        api.getCodeStatus(),
-        api.listCodeSessions(),
-        api.listCodeApprovals(),
-        api.getCodeWorkflows(),
-        api.listBackupRuns().catch(() => null),
-        api.listCodePermissionRules().catch(() => null),
-      ]);
+      const [st, sRes, apvRes, wfRes, bkRes, rulesRes, actRes] =
+        await Promise.all([
+          api.getCodeStatus(),
+          api.listCodeSessions(),
+          api.listCodeApprovals(),
+          api.getCodeWorkflows(),
+          api.listBackupRuns().catch(() => null),
+          api.listCodePermissionRules().catch(() => null),
+          api.getCodeAgentActivity().catch(() => null),
+        ]);
       if (st) setCodeStatus(st);
+      setCodeAgentActivity(
+        actRes?.items?.find((item) => item.state !== 'idle') ?? null
+      );
       const nextSessions = Array.isArray(sRes?.items) ? sRes.items : [];
       setCodeSessions(nextSessions);
       setActiveCodeSessionId((cur) =>
@@ -1927,6 +1936,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
             setCodeDraftOpen(true);
           }
         }
+      } else if (isOwnerRole && event.type === 'code.agent_activity') {
+        const activity = p as unknown as CodeAgentActivityDto;
+        if (
+          !activity ||
+          activity.state === 'idle' ||
+          !activity.sessionId
+        ) {
+          setCodeAgentActivity(null);
+        } else {
+          setCodeAgentActivity(activity);
+        }
       } else if (isOwnerRole && event.type === 'code.stream') {
         const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
         const kind = typeof p.kind === 'string' ? p.kind : '';
@@ -2725,6 +2745,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onCopySessionId={handleCopyCodeSessionId}
               workerOnline={Boolean(codeStatus?.online)}
+              agentActivity={codeAgentActivity}
             />
           ) : undefined
         }
@@ -2867,6 +2888,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onManageModelVisibility={() => navigate('/settings')}
               api={api}
               status={codeStatus}
+              agentActivity={codeAgentActivity}
               sessions={codeSessions}
               activeSession={activeCodeSession}
               messages={sid ? codeMessagesBySession[sid] ?? [] : []}

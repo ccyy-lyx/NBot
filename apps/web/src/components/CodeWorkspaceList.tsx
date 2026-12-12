@@ -19,6 +19,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   type AuthorizedProjectDto,
+  type CodeAgentActivityDto,
   type CodeSessionDto,
 } from '@nbot/shared';
 import { CodeSessionMenu } from './CodeSessionMenu';
@@ -87,6 +88,8 @@ export interface CodeWorkspaceListProps {
   onOpenArchived?: () => void;
   /** 主力电脑离线时置灰新建会话 / 添加工作区入口；历史浏览不受影响 */
   workerOnline?: boolean;
+  /** B2-2：agy 等活动锁状态；用于会话行「运行中」徽标 */
+  agentActivity?: CodeAgentActivityDto | null;
 }
 
 export function CodeWorkspaceList({
@@ -103,6 +106,7 @@ export function CodeWorkspaceList({
   onDeleteSession,
   onCopySessionId,
   workerOnline = true,
+  agentActivity = null,
 }: CodeWorkspaceListProps) {
   const offline = !workerOnline;
   const offlineHint = '主力电脑离线，连接后才能添加工作区或新建会话';
@@ -464,6 +468,21 @@ export function CodeWorkspaceList({
                               >
                                 {session.title}
                               </span>
+                              {agentActivity?.sessionId === session.id &&
+                                agentActivity.state === 'running' && (
+                                  <span
+                                    className="text-[9px] px-1 py-0.5 rounded-full shrink-0"
+                                    aria-label={`${agentActivity.agentId} 正在运行`}
+                                    style={{
+                                      backgroundColor:
+                                        'var(--green-soft, #dcfce7)',
+                                      color: 'var(--green)',
+                                    }}
+                                    title={`${CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 正在运行`}
+                                  >
+                                    {CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]}
+                                  </span>
+                                )}
                               <span
                                 className="text-[9.5px] shrink-0"
                                 style={{ color: 'var(--muted)' }}

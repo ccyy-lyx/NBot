@@ -31,6 +31,7 @@ import {
   type ChatUsageListDto,
   type ChatUsageStatsDto,
   type CodeAgentCapabilitiesDto,
+  type CodeAgentActivityDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
   type CodeMcpAuditDto,
@@ -819,6 +820,12 @@ export class NBotApiClient {
 
   public getCodeStatus(): Promise<CodeWorkspaceStatusDto> {
     return this.request('/api/v1/code/status');
+  }
+
+  public getCodeAgentActivity(): Promise<{
+    items: CodeAgentActivityDto[];
+  }> {
+    return this.request('/api/v1/code/agent-activity');
   }
 
   public createAuthorizedProject(

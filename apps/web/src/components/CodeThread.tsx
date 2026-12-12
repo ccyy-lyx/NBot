@@ -25,6 +25,7 @@ import {
   CODE_AGENT_DISPLAY_NAMES,
   getWorkflowSkillMeta,
   type CodeAgentCapabilitiesDto,
+  type CodeAgentActivityDto,
   type CodeAgentId,
   type CodeApprovalDecision,
   type CodeApprovalDto,
@@ -84,6 +85,8 @@ const WORKFLOW_MODE_SHORT: Record<CodeWorkflowMode, string> = {
 export interface CodeThreadProps {
   api: NBotApiClient;
   status: CodeWorkspaceStatusDto | null;
+  /** B2-2：agy 等活动锁状态；其他会话运行中时显示提示条 */
+  agentActivity?: CodeAgentActivityDto | null;
   sessions: CodeSessionDto[];
   activeSession: CodeSessionDto | null;
   messages: CodeMessageDto[];
@@ -186,6 +189,7 @@ export interface CodeThreadProps {
 export function CodeThread({
   api,
   status,
+  agentActivity = null,
   sessions,
   activeSession,
   messages,
@@ -700,6 +704,29 @@ export function CodeThread({
         </div>
       </header>
       )}
+      {agentActivity?.state === 'running' &&
+        agentActivity.sessionId &&
+        agentActivity.sessionId !== activeSession?.id && (
+          <div
+            className="px-4 py-2 text-[11px] border-b flex items-center gap-1.5"
+            style={{
+              borderColor: 'var(--border-soft)',
+              backgroundColor: 'var(--subtle-bg)',
+              color: 'var(--text-2)',
+            }}
+          >
+            <span
+              aria-hidden="true"
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{ backgroundColor: 'var(--green)' }}
+            />
+            <span className="truncate">
+              {CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 会话《
+              {agentActivity.sessionTitle ?? agentActivity.sessionId}》正在运行；
+              当前会话发送会被安全拒绝。
+            </span>
+          </div>
+        )}
 
       {/* 多会话快速切换栏 */}
       {sessions.length > 0 && (

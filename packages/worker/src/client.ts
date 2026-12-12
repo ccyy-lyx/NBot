@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import type {
   ApprovalDecision,
@@ -40,8 +41,11 @@ import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { scanContextFiles } from './runtime/contextFiles.js';
 import {
+  acquireAgentTurn,
   clearAgentSession,
-  isAgentTurnBusy,
+  releaseAgentTurn,
+  touchAgentHeartbeat,
+  type AgentTurnLock,
 } from './runtime/agentConcurrency.js';
 import { AttachmentStore } from './runtime/attachments.js';
 import {
@@ -195,8 +199,8 @@ export class WorkerClient {
   /** M1 S10：本安装持久身份，随 hello 上报给 Hub */
   private readonly installId: string;
   private readonly activeTurns = new Map<string, AbortController>();
-  /** B2-2：按 Agent 的活动轮次归属（目前只限制 agy 单活动轮次） */
-  private readonly agentActiveSessions = new Map<string, string>();
+  /** B2-2：按 Agent 的活动轮次归属（目前只限制 agy 单活动轮次）；锁带 turnId 防旧轮次误清 */
+  private readonly agentActiveSessions = new Map<string, AgentTurnLock>();
   /** M1 S3：断线期间暂存持久帧，重连后按原顺序补发；Hub 按 eventId 去重 */
   private readonly replayBuffer: Array<Record<string, unknown>> = [];
   private readonly replayKeys = new Set<string>();
@@ -619,6 +623,7 @@ export class WorkerClient {
         });
 
         this.startHeartbeat();
+        this.reportAgentSnapshot();
         this.flushReplayBuffer();
         if (awaitFirstOpen && !settled) {
           settled = true;
@@ -665,6 +670,63 @@ export class WorkerClient {
     });
   }
 
+  private sendAgentActivity(payload: Record<string, unknown>): void {
+    this.sendRaw({
+      type: 'agent.activity',
+      payload: {
+        ...payload,
+        at: new Date().toISOString(),
+      },
+    });
+  }
+
+  /** 单活动轮次 Agent 开始运行时上报；Hub 据此显示运行中徽标 */
+  private reportAgentRunning(agentId: string): void {
+    const lock = this.agentActiveSessions.get(agentId);
+    if (!lock) return;
+    this.sendAgentActivity({
+      agentId: lock.agentId,
+      sessionId: lock.sessionId,
+      state: 'running',
+      position: null,
+      queueLength: 0,
+      startedAt: new Date(lock.startedAt).toISOString(),
+      lastHeartbeatAt: new Date(lock.lastHeartbeatAt).toISOString(),
+    });
+  }
+
+  /** 轮次结束或被停止时上报 idle；未知状态不伪造 */
+  private reportAgentIdle(
+    locks: Array<Pick<AgentTurnLock, 'agentId' | 'sessionId'>>
+  ): void {
+    for (const lock of locks) {
+      this.sendAgentActivity({
+        agentId: lock.agentId,
+        sessionId: lock.sessionId,
+        state: 'idle',
+        position: null,
+        queueLength: 0,
+        startedAt: null,
+        lastHeartbeatAt: null,
+      });
+    }
+  }
+
+  /** 15 秒心跳：刷新活动锁时间并重报 running，Hub 45 秒收不到会标 stale */
+  private reportAgentHeartbeat(): void {
+    const locks = touchAgentHeartbeat(this.agentActiveSessions);
+    for (const lock of locks) {
+      this.reportAgentRunning(lock.agentId);
+    }
+  }
+
+  /** 重连后先上报快照，避免 Hub 重启或网络抖动后显示错误状态 */
+  private reportAgentSnapshot(): void {
+    for (const lock of this.agentActiveSessions.values()) {
+      this.reportAgentRunning(lock.agentId);
+    }
+  }
+
   private startHeartbeat(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -672,6 +734,7 @@ export class WorkerClient {
     const interval = this.options.heartbeatIntervalMs ?? 15000;
     this.heartbeatTimer = setInterval(() => {
       if (this.stopped || !this.connected) return;
+      this.reportAgentHeartbeat();
       void this.detectAgentStatuses().then((agents) => {
         this.lastAgentsStatus = agents;
         this.sendRaw({
@@ -743,7 +806,8 @@ export class WorkerClient {
         ctrl.abort();
         this.activeTurns.delete(sessionId);
       }
-      clearAgentSession(this.agentActiveSessions, sessionId);
+      const clearedLocks = clearAgentSession(this.agentActiveSessions, sessionId);
+      this.reportAgentIdle(clearedLocks);
       void this.sessionManager.cancel(sessionId);
       return;
     }
@@ -771,7 +835,8 @@ export class WorkerClient {
         const ctrl = this.activeTurns.get(sessionId);
         ctrl?.abort();
         this.activeTurns.delete(sessionId);
-        clearAgentSession(this.agentActiveSessions, sessionId);
+        const clearedLocks = clearAgentSession(this.agentActiveSessions, sessionId);
+        this.reportAgentIdle(clearedLocks);
         void this.sessionManager.cancel(sessionId);
       }
       return;
@@ -795,7 +860,15 @@ export class WorkerClient {
     const modelOptions = readModelOptions(payload.modelOptions);
     const projectId = String(payload.projectId ?? '');
     if (projectId) this.sessionProjects.set(sessionId, projectId);
-    if (isAgentTurnBusy(this.agentActiveSessions, String(agentId), sessionId)) {
+    const turnId = randomUUID();
+    if (
+      !acquireAgentTurn(
+        this.agentActiveSessions,
+        String(agentId),
+        sessionId,
+        turnId
+      )
+    ) {
       this.sendRaw({
         type: 'code.stream',
         payload: {
@@ -809,9 +882,7 @@ export class WorkerClient {
       });
       return;
     }
-    if (String(agentId) === 'agy') {
-      this.agentActiveSessions.set('agy', sessionId);
-    }
+    this.reportAgentRunning(String(agentId));
     const permissionMode = payload.permissionMode;
     if (
       permissionMode === 'full' ||
@@ -1005,7 +1076,9 @@ export class WorkerClient {
       if (this.activeTurns.get(sessionId) === controller) {
         this.activeTurns.delete(sessionId);
       }
-      clearAgentSession(this.agentActiveSessions, sessionId);
+      if (releaseAgentTurn(this.agentActiveSessions, String(agentId), turnId)) {
+        this.reportAgentIdle([{ agentId: String(agentId), sessionId }]);
+      }
     }
   }
 

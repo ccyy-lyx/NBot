@@ -15,6 +15,7 @@ import {
   ErrorCode,
   redactSensitiveText,
   type CodeAgentCapabilitiesDto,
+  type CodeAgentActivityDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
   type CodeMessageEventItem,
@@ -292,6 +293,8 @@ export class WorkerHub {
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private rpcSeq = 0;
   private readonly pendingRpcs = new Map<string, PendingRpc>();
+  /** B2-2：agy 等活动锁实时状态（agentId -> 活动会话） */
+  private readonly agentActivities = new Map<string, CodeAgentActivityDto>();
   /** 同一 Agent 的模型目录探测单飞，避免并发刷新起多个临时会话 */
   private readonly capabilityProbes = new Map<
     string,
@@ -507,6 +510,11 @@ export class WorkerHub {
 
         if (msg.type === 'worker.heartbeat' && msg.payload) {
           void this.handleWorkerHeartbeat(socket, msg.payload);
+          return;
+        }
+
+        if (msg.type === 'agent.activity' && msg.payload) {
+          this.handleAgentActivity(msg.payload);
           return;
         }
 
@@ -773,6 +781,7 @@ export class WorkerHub {
       );
       return inserted[0].id;
     });
+    this.agentActivities.clear();
     this.nodeId = nodeId;
 
     // 写库后复核 socket 仍为当前活跃连接，防止握手瞬间断连误报在线
@@ -865,6 +874,83 @@ export class WorkerHub {
     });
   }
 
+  /** B2-2：给设置页/Code 侧栏的初始快照；前端 WS 重连后拉取 */
+  getAgentActivities(): CodeAgentActivityDto[] {
+    return [...this.agentActivities.values()];
+  }
+
+  private handleAgentActivity(payload: Record<string, unknown>): void {
+    if (this.closed || !this.online) return;
+    const agentId = String(payload.agentId ?? '') as CodeAgentId;
+    if (!CODE_AGENT_IDS.includes(agentId)) return;
+    const rawState = String(payload.state ?? '');
+    if (
+      rawState !== 'running' &&
+      rawState !== 'queued' &&
+      rawState !== 'stale' &&
+      rawState !== 'idle'
+    ) {
+      return;
+    }
+    const sessionId =
+      typeof payload.sessionId === 'string' ? payload.sessionId : null;
+    const now = new Date().toISOString();
+    if (rawState === 'idle' || !sessionId) {
+      this.agentActivities.delete(agentId);
+      this.clientHub.broadcastToRole('owner', 'code.agent_activity', {
+        agentId,
+        sessionId,
+        sessionTitle: null,
+        state: 'idle',
+        position: null,
+        queueLength: 0,
+        startedAt: null,
+        lastHeartbeatAt: null,
+        updatedAt: now,
+      } satisfies CodeAgentActivityDto);
+      return;
+    }
+    const activity: CodeAgentActivityDto = {
+      agentId,
+      sessionId,
+      sessionTitle: null,
+      state: rawState,
+      position:
+        typeof payload.position === 'number' ? payload.position : null,
+      queueLength:
+        typeof payload.queueLength === 'number' ? payload.queueLength : 0,
+      startedAt:
+        typeof payload.startedAt === 'string' ? payload.startedAt : null,
+      lastHeartbeatAt:
+        typeof payload.lastHeartbeatAt === 'string'
+          ? payload.lastHeartbeatAt
+          : now,
+      updatedAt: now,
+    };
+    this.agentActivities.set(agentId, activity);
+    this.clientHub.broadcastToRole('owner', 'code.agent_activity', activity);
+    void this.fillAgentActivityTitle(activity);
+  }
+
+  /** 会话标题只用于主人侧展示；查询失败时保留 null，不阻塞活动事件 */
+  private async fillAgentActivityTitle(
+    activity: CodeAgentActivityDto
+  ): Promise<void> {
+    if (!activity.sessionId) return;
+    try {
+      const rows = await this.dbContext.query<{ title: string }>(
+        `SELECT title FROM code_sessions WHERE id = $1`,
+        [activity.sessionId]
+      );
+      const current = this.agentActivities.get(activity.agentId);
+      if (!current || current.sessionId !== activity.sessionId) return;
+      current.sessionTitle = rows[0]?.title ?? null;
+      this.clientHub.broadcastToRole('owner', 'code.agent_activity', current);
+    } catch {
+      // 标题是可选展示信息，失败不影响锁状态
+    }
+  }
+
   /** 连接断开：先进入 reconnecting 宽限，保留在途任务；宽限到期才走 handleWorkerOffline */
   private handleWorkerDisconnect(reason: string): void {
     if (this.closed) return;
@@ -928,6 +1014,18 @@ export class WorkerHub {
     this.socket = null;
     this.connectionState = 'offline';
     this.rejectPendingRpcs(reason);
+    for (const activity of this.agentActivities.values()) {
+      this.clientHub.broadcastToRole('owner', 'code.agent_activity', {
+        ...activity,
+        state: 'idle',
+        sessionId: null,
+        sessionTitle: null,
+        startedAt: null,
+        lastHeartbeatAt: null,
+        updatedAt: new Date().toISOString(),
+      } satisfies CodeAgentActivityDto);
+    }
+    this.agentActivities.clear();
 
     if (this.closed) return;
 
