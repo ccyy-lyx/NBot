@@ -54,7 +54,7 @@
 | B1-1 | 长对话自动压缩 + 中文历史检索 | DS-Bot 第一批 1 | **已完成** | `0035` 迁移、`chat_conversation_summaries`、`chatSummary.ts`；单聊保留 20 条/群聊 24 条原文，摘要失败保留旧摘要；`GET /summary`、`GET /api/v1/chat/search`、检索弹层与摘要折叠条。`chatSummary.test.ts` 5/5、`chatSearchModal.test.tsx` 2/2；提交 `7e42345`。 |
 | B1-2 | Chat 费用估算 | DS-Bot 第一批 3 | **已完成** | 新增 `chat_model_prices` 迁移、按调用时间取生效单价、按币种聚合、主人专属价格管理与看板；家人不返回费用。`chatPricing.test.ts` 4/4、`chatCosts.test.ts` 1/1、`chatUsage.test.ts` 4/4、`chatUsageCard.test.tsx` 4/4；四端 typecheck 与变更文件 eslint 通过。 |
 | B1-3 | 网页正文 + PDF/图片读取 | DS-Bot 第二批 6 | **部分完成** | 已做消息内 http(s) 链接抓取：SSRF/内网拦截、逐跳重定向校验、1MB/10 秒/2 条限制、HTML 正文与 PDF 文本提取、不可信资料注入；`chatLinkReader.test.ts` 5/5，提交 `4376755`。未做：本地 PDF 附件上传、扫描件 OCR、浏览器 DOM 读取。 |
-| B1-4 | Chat 工具箱：MCP + 技能包 + 主人只读本机 | DS-Bot 第一批 2/4 | **部分完成** | 技能包：`0037` 迁移、CRUD、可见性注入、设置页卡片；主人只读本机：Worker `chat.read_file` + `/read <路径>`；MCP：`mcpClient.ts` + `POST /chat/mcp/probe` / `call`（JSON/SSE、会话头）。`chatSkillPacks.test.ts` 1/1、`chatLinkReader.test.ts` 6/6、`mcpClient.test.ts` 3/3，提交 `a43b2b1`、`de70af6`、`9f813d2`。未做：本地 stdio、模型驱动工具循环（S5–S7）。切片计划见 `01/02/03-NBot-Chat工具箱-*`。S4 已完成：`0038` 迁移、`chatMcpServers` 服务/路由、设置页卡片、令牌加密与出站校验；`chatMcpServers.test.ts` 5/5、`mcpClient.test.ts` 4/4、`chatMcpServerCard.test.tsx` 2/2；下一步 S5。 |
+| B1-4 | Chat 工具箱：MCP + 技能包 + 主人只读本机 | DS-Bot 第一批 2/4 | **部分完成** | 技能包：`0037` 迁移、CRUD、可见性注入、设置页卡片；主人只读本机：Worker `chat.read_file` + `/read <路径>`；MCP：`mcpClient.ts` + `POST /chat/mcp/probe` / `call`（JSON/SSE、会话头）。`chatSkillPacks.test.ts` 1/1、`chatLinkReader.test.ts` 6/6、`mcpClient.test.ts` 3/3，提交 `a43b2b1`、`de70af6`、`9f813d2`。未做：本地 stdio、模型驱动工具循环（S5–S7）。切片计划见 `01/02/03-NBot-Chat工具箱-*`。S4 已完成：`0038` 迁移、`chatMcpServers` 服务/路由、设置页卡片、令牌加密与出站校验；S5 已完成：OpenAI 兼容工具循环、只读工具目录、3 轮/8 次上限、`0039` 审计表与 Chat 工具卡。`chatMcpServers.test.ts` 5/5、`mcpClient.test.ts` 4/4、`chatMcpServerCard.test.tsx` 2/2、`chatToolLoop.test.ts` 6/6、`llmClientTools.test.ts` 3/3、`chatToolCallCard.test.tsx` 3/3；下一步 S6。 |
 
 ### B2 Code 可靠性与安全
 
@@ -130,6 +130,7 @@
 | 2026-12-12 | B2-2 | agy 单活动轮次 | `agentConcurrency.test.ts` 3/3；worker typecheck + eslint 通过 | 部分完成 |
 | 2026-12-12 | B1-4 / B2-2 | 补 01/02/03 切片计划 | 新增 `01/02/03-NBot-Chat工具箱-*` 与 `01/02/03-NBot-并行安全-*`；只写文档，不改业务代码 | 已完成 |
 | 2026-12-12 | B1-4 S4 | MCP 服务器持久化 + 设置页 | `0038` 迁移、`chatMcpServers.ts`、`chatMcpServers` 路由、`ChatMcpServerCard`；`chatMcpServers.test.ts` 5/5、`mcpClient.test.ts` 4/4、`chatMcpServerCard.test.tsx` 2/2；全量 585/585；typecheck/eslint 通过 | 已完成 |
+| 2026-12-12 | B1-4 S5 | OpenAI 工具循环 + 审计 + 工具卡 | `0039` 迁移、`chatToolLoop.ts`、LLM 工具协议、`ChatToolCallCard`；`chatToolLoop.test.ts` 6/6、`llmClientTools.test.ts` 3/3、`chatToolCallCard.test.tsx` 3/3；全量 597/597；typecheck/eslint 通过 | 已完成 |
 
 ---
 
@@ -146,7 +147,7 @@
 
 ## 六、下一步
 
-1. **B1-4 收尾**：S4 已完成；按 `03-NBot-Chat工具箱-实现切片计划.md` 继续 S5（OpenAI 兼容工具循环）→ S6（Anthropic 兼容）→ S7（可见性收口）→ S8 回归。
+1. **B1-4 收尾**：S4、S5 已完成；按 `03-NBot-Chat工具箱-实现切片计划.md` 继续 S6（Anthropic 兼容工具循环）→ S7（家人/群聊可见性收口）→ S8 回归。
 2. **B1-3 收尾**：本地 PDF 附件上传、扫描件 OCR、浏览器 DOM 读取。
 3. **B2 可靠性**：B2-1 子智能体 P1 → B2-2（按 `03-NBot-并行安全-实现切片计划.md` 从 S2 开始）→ B2-3 worktree → B2-4 原生续接 → B2-5 Hub 队列；B2-6 子智能体 P2/P3 随后。
 4. **B3 审查协作**：B3-1 Diff 评论 → B3-2 检查点 → B3-3 收件箱 → B3-4 纠偏 → B3-7 Git/PR/CI → B3-8 上下文透视 → B3-9 订阅额度 → B3-6 多 Worker；B3-10 推送待凭据。

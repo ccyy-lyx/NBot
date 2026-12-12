@@ -158,6 +158,8 @@ CREATE INDEX IF NOT EXISTS idx_chat_tool_calls_message
 
 `status` 枚举：`running` / `ok` / `error` / `timeout` / `denied` / `cancelled`。
 
+> 本期 `result_preview` 只保留脱敏后的 4000 字预览，不存储完整工具响应；聊天正文与消息 meta 只放更短的摘要，避免审计表变成第二份原始数据。
+
 > 工具调用发生在助手消息落库之前，因此 `chat_tool_calls.message_id` 允许先为空；本轮助手消息保存后，按 `callId` 回填 `message_id`，再把摘要写入该消息的 `meta_json.toolCalls`。
 
 #### 6.2 接口 / 命令 / 模块契约
@@ -202,7 +204,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_tool_calls_message
 
 1. 查询 `enabled = TRUE` 且 `owner_only = FALSE`（家人）或全部（主人）的服务器。
 2. 只保留 `tools_json` 中 `readOnly === true` 的工具；若 `allowed_tools` 非空，再按名单过滤。
-3. 工具对外名使用 `mcp__<serverId 前 8 位>__<toolName>`，避免不同服务器重名；内部映射回原服务器与原工具名。
+3. 工具对外名使用稳定短别名 `mcp_<序号>`（如 `mcp_1`），由服务端映射回原服务器与原工具名；避免 OpenAI 64 字符函数名限制与长名/中文名冲突。
 4. 总数最多 20 个；超出按服务器更新时间倒序截断并记录日志。
 5. 服务器地址、令牌、探测错误不进入工具定义。
 
