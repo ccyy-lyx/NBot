@@ -25,7 +25,7 @@
 
 | 编号 | 切片标题 | 端 | 前置 | 人话效果 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- | --- |
-| S1 | worktree 数据模型 + 新建会话勾选 + cwd/PathGuard | shared / server / worker | — | 新建会话可勾选隔离；勾选后会话用独立目录执行；失败回退主目录 | 待开工 | — |
+| S1 | worktree 数据模型 + 新建会话勾选 + cwd/PathGuard | shared / server / worker | — | 新建会话可勾选隔离；勾选后会话用独立目录执行；失败回退主目录 | 自测通过 | 2026-12-12；`codeWorktreeSchema.test.ts` 2/2、`worktreeManager.test.ts` 2/2；typecheck/eslint 通过 |
 | S2 | Worker `WorktreeManager` 创建/状态/安全删除 | worker | S1 | 能为会话建独立 worktree 与分支；能看脏/未推送/已合并；风险时保留 | 待开工 | — |
 | S3 | 合并回主分支 + 冲突中止 + 自动清理 | worker / server | S2 | 主项目干净时可一键合并；冲突保留 worktree；成功后自动清理 | 待开工 | — |
 | S4 | Web worktree 徽标/面板/合并/删除 | web | S1、S3 | 会话显示隔离工作树；可看状态、合并、保留、删除；冲突有列表 | 待开工 | — |
@@ -35,10 +35,10 @@
 
 | 字段 | 当前 |
 | --- | --- |
-| 最近停机模块与切片 | S1 待开工 |
-| 当前验收状态 | `待开工` |
+| 最近停机模块与切片 | S1 已完成并自测通过；下一片 `S2`（尚未开工） |
+| 当前验收状态 | `自测通过`（S1）；S2 待开工 |
 | 审查状态 | `未触发` |
-| 下一轮入口 | `S1` |
+| 下一轮入口 | `S2` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -123,3 +123,4 @@
 | 日期 | 切片 | 描述 | 覆盖条款 | 状态 |
 | --- | --- | --- | --- | --- |
 | 2026-12-12 | S1–S5 | 新建 01/02/03；用户拍板包含合并回主分支、合并成功后自动清理 | 不覆盖；新增 | `仅记录(不改契约)` |
+| 2026-12-12 | S1 | 已新增 `0041` worktree 字段、`CodeSessionCreateReq.worktree`、Worker `worktree.create`、cwd 优先 worktree、PathGuard/`projects.sync_dirs` 同步、创建失败回退；`codeWorktreeSchema.test.ts` 2/2、`worktreeManager.test.ts` 2/2；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
