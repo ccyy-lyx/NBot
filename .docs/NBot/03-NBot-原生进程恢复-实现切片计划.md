@@ -27,16 +27,16 @@
 | S2 | 账号指纹 + Hub 恢复状态/确认路由 | worker / server / shared | S1 | 账号不一致或无法校验时阻止恢复；用户可确认继续或放弃 | 自测通过 | 2026-12-12；`0042_code_recovery.sql`、recovery DTO/路由/事件、Codex 账号哈希；`codeRecovery.test.ts` 3/3、Codex 指纹测试通过；全量 150 文件 / 669 用例；typecheck/eslint 通过 |
 | S3 | 90 秒 resume + 摘要接力 + 不重放 | worker / server | S2 | 恢复成功继续原会话；超时/失败明确提示，不自动新建、不重放工具 | 自测通过 | 2026-12-12；Worker 恢复超时与迟到会话回收、成功只 resume 不发轮次、账号阻断；失败摘要与工具未知提示；`nativeRecovery.test.ts` 3/3、`codeRecovery.test.ts` 5/5；全量 151 文件 / 674 用例；typecheck/eslint 通过 |
 | S4 | Web 恢复横幅/确认/放弃/重试 | web | S2、S3 | 四种恢复状态可见，可确认继续、重试或放弃新建 | 自测通过 | 2026-12-12；`CodeRecoveryBanner` 五态展示、二次确认、4 秒自动收起；App 拉取/WS 更新/确认/重试/放弃接线；`codeRecoveryBanner.test.tsx` 4/4；web 61 文件 / 327 用例；typecheck/eslint 通过 |
-| S5 | 全量回归 + 交付说明 + 人工验收 | 全仓 | S1–S4 | 全量通过；04 与 M 节验收清单同步 | 待开工 | — |
+| S5 | 全量回归 + 交付说明 + 人工验收 | 全仓 | S1–S4 | 全量通过；04 与 M 节验收清单同步 | 待人工测试 | 2026-12-12；`04-NBot-原生进程恢复-交付说明.md`、`待人工测试清单.md` M 节；全量 152 文件 / 679 用例；typecheck/lint/build 通过 |
 
 ### 断点记录
 
 | 字段 | 当前 |
 | --- | --- |
-| 最近停机模块与切片 | S4 已完成并自测通过；下一片 `S5`（尚未开工） |
-| 当前验收状态 | `自测通过`（S1–S4）；S5 待开工 |
-| 审查状态 | `未触发` |
-| 下一轮入口 | `S5` |
+| 最近停机模块与切片 | S1–S5 已完成；全量 152 文件 / 679 用例，进入人工验收 |
+| 当前验收状态 | `待人工测试`（S5）；人工点检通过后再标 `已验收` |
+| 审查状态 | `未触发`（建议下一步运行 `wf-review`） |
+| 下一轮入口 | `S5 人工验收` / `wf-review` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -124,3 +124,4 @@
 | 2026-12-12 | S1 修复 | 全量回归发现并行测试共享 `~/.nbot/processes.json` 导致原子写 rename 失败；已改为测试隔离 NBOT_HOME、同实例保存串行化、唯一临时文件、停止时只移除本 Worker 会话；补并发保存单测 | 不覆盖；修复 S1 实现缺陷 | `仅记录(不改契约)` |
 | 2026-12-12 | S3 | 已新增 Worker 恢复超时（默认 90 秒，可注入测试值）、超时后迟到会话回收、恢复成功只 resume 不发轮次；Hub 失败摘要与“工具结果未知、不自动重放”提示、失败提示去重、Worker 上线批量恢复；`nativeRecovery.test.ts` 3/3、`codeRecovery.test.ts` 5/5；全量 151 文件 / 674 用例；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S4 | 已新增 `CodeRecoveryBanner`：recovering/blocked/failed/recovered/reset_required 展示、账号/放弃二次确认、4 秒自动收起；App 切换会话拉取恢复状态、订阅 `code.recovery.updated`、确认/重试/放弃接线并刷新消息；`codeRecoveryBanner.test.tsx` 4/4；web 61 文件 / 327 用例；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-12 | S5 | 已新增 04 交付说明与 M 节验收清单；补恢复未完成发送/队列门禁（直接发送 409、队列不派发）；全量 152 文件 / 679 用例；typecheck/lint/build 通过；真实崩溃/账号/超时/迁移待人工验收 | 不覆盖；发布门禁见 `04` 第 10 节 | `仅记录(不改契约)` |
