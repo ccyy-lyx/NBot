@@ -19,6 +19,50 @@ const defaultMigrationsDir = path.resolve(currentDir, '../../drizzle');
 
 export type DatabaseDriver = 'postgres' | 'pglite';
 
+/** E-M03：只有这些 SQLSTATE 允许搜索索引迁移降级 */
+export const APPROVED_SEARCH_INDEX_DEGRADATIONS = [
+  '0A000',
+  '42501',
+  '42704',
+  '58P01',
+] as const;
+
+export function isApprovedSearchIndexSqlState(code: string): boolean {
+  return (APPROVED_SEARCH_INDEX_DEGRADATIONS as readonly string[]).includes(
+    code.toUpperCase()
+  );
+}
+
+export interface SearchIndexStatus {
+  ready: boolean;
+  degraded: boolean;
+  reason: string | null;
+}
+
+/** 可核验的搜索索引状态；不改表结构，仅查询 pg_indexes */
+export async function getSearchIndexStatus(
+  db: DbContext
+): Promise<SearchIndexStatus> {
+  try {
+    const rows = await db.query<{ count: string | number }>(
+      `SELECT COUNT(*) AS count FROM pg_indexes
+        WHERE indexname = 'idx_chat_messages_content_trgm'`
+    );
+    const ready = Number(rows[0]?.count ?? 0) > 0;
+    return {
+      ready,
+      degraded: !ready,
+      reason: ready ? null : 'pg_trgm 搜索索引不可用，中文检索已降级为 ILIKE',
+    };
+  } catch (err) {
+    return {
+      ready: false,
+      degraded: true,
+      reason: err instanceof Error ? err.message.slice(0, 300) : '索引状态未知',
+    };
+  }
+}
+
 /** 事务内查询接口（保证多条 SQL 严格绑定在同一物理连接上） */
 export interface DbTx {
   query<T extends Record<string, unknown> = Record<string, unknown>>(

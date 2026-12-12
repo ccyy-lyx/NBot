@@ -102,6 +102,52 @@ export function capSummaryDetail(value: string): {
   return { text: cut, truncated: true };
 }
 
+/** R3：单项摘要按整条对象 JSON.stringify 后的 UTF-8 字节 ≤ 8192 裁剪 */
+function enforceSummaryItemBudget(
+  item: CodeMessageEventItem
+): CodeMessageEventItem {
+  const bytes = (value: unknown): number =>
+    Buffer.byteLength(JSON.stringify(value), 'utf8');
+  if (bytes(item) <= MAX_SUMMARY_DETAIL_BYTES) return item;
+  const candidate: Record<string, unknown> = { ...item, truncated: true };
+  const trim = (value: string, limitBytes: number): string => {
+    if (Buffer.byteLength(value, 'utf8') <= limitBytes) return value;
+    const buffer = Buffer.from(value, 'utf8');
+    let end = limitBytes;
+    while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1;
+    return buffer.subarray(0, end).toString('utf8');
+  };
+  for (const limit of [4096, 1024, 256, 0]) {
+    for (const key of [
+      'detail',
+      'diffText',
+      'commandText',
+      'title',
+      'resultPreview',
+      'argumentsPreview',
+    ]) {
+      const value = candidate[key];
+      if (typeof value === 'string') candidate[key] = trim(value, limit);
+    }
+    if (bytes(candidate) <= MAX_SUMMARY_DETAIL_BYTES) {
+      return candidate as unknown as CodeMessageEventItem;
+    }
+  }
+  delete candidate.tool;
+  delete candidate.eventIds;
+  if (bytes(candidate) <= MAX_SUMMARY_DETAIL_BYTES) {
+    return candidate as unknown as CodeMessageEventItem;
+  }
+  return {
+    kind: (candidate.kind as CodeMessageEventItem['kind']) ?? 'tool_call',
+    eventId: String(candidate.eventId ?? 'summary'),
+    status: 'completed',
+    detail: '',
+    truncated: true,
+    timestamp: String(candidate.timestamp ?? new Date().toISOString()),
+  };
+}
+
 /** 合并思考 delta 为一条消息摘要；按 UTF-8 字节上限截断，不把全文塞进 events_json */
 export function mergeThoughtDetail(
   current: string,
@@ -143,9 +189,99 @@ export function detectContentKind(text: string): 'text' | 'binary' | 'utf16' {
 const SENSITIVE_KEY_PATTERN =
   /token|secret|password|authorization|credential|api[_-]?key|private[_-]?key/i;
 
-/** 对事件 payload 做深度受限的脱敏与字段白名单，避免把 provider 原始对象整段落库 */
+/** R3：事件 payload 显式允许字段；未声明字段一律丢弃，敏感值仍统一脱敏 */
+const EVENT_PAYLOAD_ALLOWED_KEYS = new Set([
+  'tool',
+  'kind',
+  'name',
+  'server',
+  'status',
+  'risk',
+  'durationMs',
+  'argumentsPreview',
+  'resultPreview',
+  'title',
+  'content',
+  'file',
+  'additions',
+  'deletions',
+  'path',
+  'targetPath',
+  'code',
+  'agentId',
+  'clientMsgId',
+  'position',
+  'queueLength',
+  'fallback',
+  'runtimeKind',
+  'reason',
+  'reqId',
+  'questions',
+  'responseMode',
+  'options',
+  'inputTokens',
+  'outputTokens',
+  'totalTokens',
+  'models',
+  'skills',
+  'mcpServers',
+  'probedAt',
+  'stale',
+  'error',
+  'message',
+  'itemId',
+  'providerItemId',
+  'parentId',
+  'offset',
+  'contentKind',
+  'truncated',
+  'originalBytes',
+  'externalSessionRef',
+  'sessionId',
+  'attachments',
+  'mode',
+  'servers',
+  'value',
+  'label',
+  'id',
+  'type',
+  'text',
+  'toolCount',
+  'enabled',
+  'readOnly',
+  'inputSchema',
+  'description',
+  'provider',
+  'version',
+  'model',
+  'supportsResume',
+  'reasoningEfforts',
+  'contextWindow',
+  'maxTokens',
+  'serviceTier',
+  'command',
+  'output',
+  'diff',
+  'filePath',
+  'bytes',
+  'sha256',
+  'relativePath',
+  'encoding',
+  'isBinary',
+  'byteSize',
+  'artifact',
+  'scope',
+  'actionType',
+  'permissionMode',
+  'matchKey',
+  'providerReqId',
+  'mcpServer',
+  'mcpTool',
+]);
+
+/** 对事件 payload 做显式字段白名单与脱敏；未声明字段绝不透出 */
 function sanitizeEventPayload(value: unknown, depth = 0): unknown {
-  if (depth > 4) return undefined;
+  if (depth > 3) return undefined;
   if (typeof value === 'string') return redactSensitiveText(value);
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
     return value;
@@ -162,6 +298,7 @@ function sanitizeEventPayload(value: unknown, depth = 0): unknown {
       0,
       50
     )) {
+      if (!EVENT_PAYLOAD_ALLOWED_KEYS.has(key)) continue;
       if (SENSITIVE_KEY_PATTERN.test(key)) continue;
       const next = sanitizeEventPayload(item, depth + 1);
       if (next !== undefined) result[key] = next;
@@ -1282,18 +1419,7 @@ export class WorkerHub {
         ? Math.max(0, Math.floor(payload.offset))
         : undefined;
     const safeToolMeta = toolMeta
-      ? {
-          ...toolMeta,
-          ...(toolMeta.name
-            ? { name: redactSensitiveText(toolMeta.name) }
-            : {}),
-          ...(toolMeta.argumentsPreview
-            ? { argumentsPreview: redactSensitiveText(toolMeta.argumentsPreview) }
-            : {}),
-          ...(toolMeta.resultPreview
-            ? { resultPreview: redactSensitiveText(toolMeta.resultPreview) }
-            : {}),
-        }
+      ? (sanitizeEventPayload(toolMeta) as Record<string, unknown> | undefined)
       : undefined;
 
     let buf = this.sessionBuffers.get(sessionId);
@@ -1347,55 +1473,62 @@ export class WorkerHub {
           ].slice(0, 20);
           last.eventCount = (last.eventCount ?? 1) + 1;
           last.offset = effectiveOffset;
+          Object.assign(last, enforceSummaryItemBudget({ ...last }));
         } else if (buf.events.length < 200) {
           const thoughtDetail = capSummaryDetail(previewText);
-          buf.events.push({
-            kind,
-            eventId,
-            providerItemId,
-            runId,
-            itemType,
-            status: 'completed',
-            offset: effectiveOffset,
-            eventIds: [eventId],
-            firstEventId: eventId,
-            lastEventId: eventId,
-            eventCount: 1,
-            detail: thoughtDetail.text,
-            truncated: thoughtDetail.truncated,
-            contentKind,
-            timestamp,
-          });
+          buf.events.push(
+            enforceSummaryItemBudget({
+              kind,
+              eventId,
+              providerItemId,
+              runId,
+              itemType,
+              status: 'completed',
+              offset: effectiveOffset,
+              eventIds: [eventId],
+              firstEventId: eventId,
+              lastEventId: eventId,
+              eventCount: 1,
+              detail: thoughtDetail.text,
+              truncated: thoughtDetail.truncated,
+              contentKind,
+              timestamp,
+            })
+          );
         }
       } else if (buf.events.length < 200) {
         const toolDetail = capSummaryDetail(previewText);
         const diffPreview = storedDiffText
           ? capSummaryDetail(storedDiffText)
           : null;
-        buf.events.push({
-          kind,
-          eventId,
-          providerItemId,
-          runId,
-          itemType,
-          status: safeToolMeta?.status ?? 'completed',
-          offset: effectiveOffset,
-          title:
-            typeof payload.title === 'string'
-              ? capSummaryDetail(redactSensitiveText(payload.title)).text
-              : undefined,
-          detail: toolDetail.text,
-          commandText: storedCommandText,
-          diffText: diffPreview?.text,
-          truncated: Boolean(toolDetail.truncated || diffPreview?.truncated),
-          targetPath:
-            typeof payload.targetPath === 'string'
-              ? payload.targetPath
-              : undefined,
-          contentKind,
-          tool: safeToolMeta,
-          timestamp,
-        });
+        buf.events.push(
+          enforceSummaryItemBudget({
+            kind,
+            eventId,
+            providerItemId,
+            runId,
+            itemType,
+            status:
+              (safeToolMeta?.status as CodeMessageEventItem['status']) ??
+              'completed',
+            offset: effectiveOffset,
+            title:
+              typeof payload.title === 'string'
+                ? capSummaryDetail(redactSensitiveText(payload.title)).text
+                : undefined,
+            detail: toolDetail.text,
+            commandText: storedCommandText,
+            diffText: diffPreview?.text,
+            truncated: Boolean(toolDetail.truncated || diffPreview?.truncated),
+            targetPath:
+              typeof payload.targetPath === 'string'
+                ? redactSensitiveText(payload.targetPath).slice(0, 2000)
+                : undefined,
+            contentKind,
+            tool: safeToolMeta as unknown as CodeToolMeta | undefined,
+            timestamp,
+          })
+        );
       }
     } else if (kind === 'text') {
       if (contentKind === 'text' && buf.text.length < MAX_STREAM_BUFFER_BYTES) {
@@ -1472,7 +1605,10 @@ export class WorkerHub {
             typeof payload.title === 'string'
               ? capSummaryDetail(redactSensitiveText(payload.title)).text
               : undefined,
-          targetPath: payload.targetPath,
+          targetPath:
+            typeof payload.targetPath === 'string'
+              ? redactSensitiveText(payload.targetPath).slice(0, 2000)
+              : undefined,
           diffText: storedDiffText,
           commandText: storedCommandText,
           itemId,
@@ -1592,8 +1728,8 @@ export class WorkerHub {
         const runStatus =
           kind === 'done' ? 'done' : kind === 'error' ? 'error' : 'running';
         const currentTool =
-          kind === 'tool_call' && safeToolMeta?.name
-            ? safeToolMeta.name.slice(0, 512)
+          kind === 'tool_call' && typeof safeToolMeta?.name === 'string'
+            ? String(safeToolMeta.name).slice(0, 512)
             : null;
         await tx.query(
           `INSERT INTO code_turn_runs
@@ -1688,7 +1824,7 @@ export class WorkerHub {
             actor_user_id: string | null;
           }>(
             `SELECT s.title, s.project_id,
-                    (SELECT created_by FROM authorized_projects p2 WHERE p2.id = s.project_id) AS actor_user_id
+                    NULL::uuid AS actor_user_id
              FROM code_sessions s WHERE s.id = $1`,
             [sessionId]
           );
@@ -1698,7 +1834,7 @@ export class WorkerHub {
               typeof meta.argumentsPreview === 'string' ? meta.argumentsPreview : ''
             )
           ).text.slice(0, 2000);
-          const resultPreview = capSummaryDetail(
+          const mcpResultPreview = capSummaryDetail(
             redactSensitiveText(
               typeof meta.resultPreview === 'string' ? meta.resultPreview : ''
             )
@@ -1723,7 +1859,7 @@ export class WorkerHub {
                   ? Math.round(meta.durationMs)
                   : null,
                 argumentsPreview,
-                resultPreview,
+                mcpResultPreview,
                 session?.actor_user_id ?? null,
               ]
             )
@@ -1772,7 +1908,9 @@ export class WorkerHub {
           ? redactSensitiveText(payload.title)
           : undefined,
       targetPath:
-        typeof payload.targetPath === 'string' ? payload.targetPath : undefined,
+        typeof payload.targetPath === 'string'
+          ? redactSensitiveText(payload.targetPath).slice(0, 2000)
+          : undefined,
       diffText: storedDiffText,
       commandText: storedCommandText,
       payload: {

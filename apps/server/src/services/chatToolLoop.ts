@@ -17,6 +17,7 @@ import {
 } from './chatMcpServers.js';
 import {
   callMcpTool,
+  McpHttpStatusError,
   openMcpHttpSession,
   type McpHttpSession,
 } from './mcpClient.js';
@@ -152,9 +153,37 @@ function mcpResultToText(result: unknown): string {
   }
 }
 
+/** R3：按当前 MCP 配置令牌原值做精确擦除，防止无前缀令牌被上游回显 */
+export function scrubRuntimeSecrets(text: string, secrets: Array<string | undefined>): string {
+  let output = redactSensitiveText(text);
+  for (const secret of secrets) {
+    const value = secret?.trim();
+    if (!value || value.length < 4) continue;
+    output = output.split(value).join('[REDACTED]');
+  }
+  return output;
+}
+
 function errorText(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   return redactSensitiveText(raw).slice(0, 500);
+}
+
+/** E-B03：外部工具错误只返回通俗中文，技术诊断仅进受限日志 */
+function mcpPublicError(error: unknown, timedOut: boolean): string {
+  if (timedOut) return '工具响应超时，请稍后重试。';
+  if (error instanceof McpHttpStatusError) {
+    return '外部工具服务暂时不可用，请稍后重试。';
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (/MCP 错误|JSON-RPC/i.test(message)) {
+    return '外部工具返回错误，未获取到结果。';
+  }
+  if (/SSE|JSON|解析|响应/i.test(message)) {
+    return '外部工具响应格式异常，请稍后重试。';
+  }
+  if (/abort|cancel|取消/i.test(message)) return '工具调用已取消。';
+  return '工具调用失败，请稍后重试。';
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -404,6 +433,7 @@ export async function runChatToolLoop(
             const deadline = new AbortController();
             const timer = setTimeout(() => deadline.abort(), remaining);
             const callSignal = combineAbortSignals([signal, deadline.signal]);
+            let mcpToken: string | undefined;
             try {
               const config = await getChatMcpServerExecutionConfig(
                 db,
@@ -411,6 +441,7 @@ export async function runChatToolLoop(
                 masterKey
               );
               if (!config) throw new Error('MCP 服务器配置已删除');
+              mcpToken = config.token ?? undefined;
               await assertMcpUrlAllowed(
                 config.url,
                 config.allowPrivateNetwork
@@ -420,7 +451,8 @@ export async function runChatToolLoop(
                 session = await openMcpHttpSession(
                   config.url,
                   config.token ?? undefined,
-                  callSignal
+                  callSignal,
+                  config.allowPrivateNetwork
                 );
                 sessions.set(entry.serverId, session);
               }
@@ -431,7 +463,24 @@ export async function runChatToolLoop(
                 callSignal
               );
               resultText = mcpResultToText(raw);
-              status = 'ok';
+              const toolIsError =
+                Boolean(raw) &&
+                typeof raw === 'object' &&
+                (raw as { isError?: unknown }).isError === true;
+              if (toolIsError) {
+                // S-B02：MCP 工具层 isError 必须按失败落库与展示
+                status = 'error';
+                errorCode = 'MCP_TOOL_ERROR';
+                resultText = '工具返回业务失败，未获取到有效结果。';
+                console.warn('[chat.mcp] tool business error', {
+                  serverId: entry.serverId,
+                  toolName: entry.toolName,
+                  errorCode: 'MCP_TOOL_ERROR',
+                  message: 'upstream tool reported isError',
+                });
+              } else {
+                status = 'ok';
+              }
             } catch (error) {
               sessions.delete(entry.serverId);
               status = signal?.aborted
@@ -447,7 +496,18 @@ export async function runChatToolLoop(
                       ? 'TOOL_TOTAL_TIMEOUT'
                       : 'MCP_TIMEOUT'
                     : 'MCP_TOOL_ERROR';
-              resultText = `工具调用失败：${errorText(error)}`;
+              resultText = `工具调用失败：${mcpPublicError(
+                error,
+                status === 'timeout'
+              )}`;
+              console.warn('[chat.mcp] tool call failed', {
+                serverId: entry.serverId,
+                toolName: entry.toolName,
+                errorCode,
+                diagnosis: scrubRuntimeSecrets(errorText(error), [
+                  mcpToken,
+                ]).slice(0, 300),
+              });
             } finally {
               clearTimeout(timer);
             }

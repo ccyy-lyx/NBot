@@ -2454,35 +2454,55 @@ export class WorkerClient {
       }
 
       if (method === 'chat.read_file') {
+        let handle: fs.promises.FileHandle | null = null;
         try {
-          const target = this.pathGuard.assertAuthorized(
-            String(params.path ?? '')
-          );
-          const stat = await fs.promises.stat(target);
-          if (!stat.isFile()) throw new Error('不是普通文件');
-          if (stat.size > 200 * 1024) {
-            throw new Error('文件超过 200KB，暂不读取');
+          const rawPath = String(params.path ?? '').trim();
+          if (!rawPath || !path.isAbsolute(rawPath)) {
+            throw new Error('CHAT_READ_FILE_RELATIVE|文件路径必须是绝对路径');
           }
-          const content = await fs.promises.readFile(target, 'utf8');
+          const canonical = resolveCanonicalPath(rawPath);
+          handle = await fs.promises.open(canonical, 'r');
+          const stat = await handle.stat();
+          const realPath = await fs.promises.realpath(canonical);
+          this.pathGuard.assertAuthorized(realPath);
+          if (!stat.isFile()) {
+            throw new Error('CHAT_READ_FILE_NOT_FILE|目标不是普通文件');
+          }
+          if (stat.size > 200 * 1024) {
+            throw new Error('CHAT_READ_FILE_TOO_LARGE|文件超过 200KB，暂不读取');
+          }
+          const buffer = await handle.readFile();
+          let content: string;
+          try {
+            content = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+          } catch {
+            throw new Error(
+              'CHAT_READ_FILE_NOT_UTF8|文件不是合法 UTF-8 文本，已拒绝读取'
+            );
+          }
           this.sendRaw({
             type: 'rpc.response',
             reqId,
             ok: true,
             data: {
-              path: target,
+              path: realPath,
               content: content.slice(0, 200_000),
               truncated: content.length > 200_000,
             },
           });
         } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
           this.sendRaw({
             type: 'rpc.response',
             reqId,
             ok: false,
-            error: `读取本机文件失败：${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            error: message.startsWith('CHAT_READ_FILE_')
+              ? message
+              : `CHAT_READ_FILE_FAILED|读取本机文件失败：${message.slice(0, 300)}`,
           });
+        } finally {
+          await handle?.close().catch(() => undefined);
         }
         return;
       }

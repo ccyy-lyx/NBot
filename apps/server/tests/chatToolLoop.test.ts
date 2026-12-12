@@ -5,6 +5,7 @@ import {
   attachChatToolCallsToMessage,
   buildChatToolCatalog,
   runChatToolLoop,
+  scrubRuntimeSecrets,
 } from '../src/services/chatToolLoop.js';
 import {
   callMcpTool,
@@ -510,6 +511,64 @@ describe('B1-4 S5 Chat 工具循环', () => {
       expect(result.toolCalls).toHaveLength(3);
       expect(result.text).toBe('按已有信息收尾。');
       expect(streamMock).toHaveBeenCalledTimes(4);
+    } finally {
+      await bundle.app.close();
+    }
+  });
+
+  it('R3 日志脱敏会精确擦除当前 MCP 令牌与短 sk-/ghp_', () => {
+    const scrubbed = scrubRuntimeSecrets(
+      'upstream 500 secret sk-live-x ghp_abcd Bearer abc opaque-token-777',
+      ['opaque-token-777']
+    );
+    expect(scrubbed).not.toContain('sk-live-x');
+    expect(scrubbed).not.toContain('ghp_abcd');
+    expect(scrubbed).not.toContain('Bearer abc');
+    expect(scrubbed).not.toContain('opaque-token-777');
+    expect(scrubbed).toContain('[REDACTED]');
+  });
+
+  it('R3 MCP 工具层 isError 按失败落库，界面只显示受控中文', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { bundle, conversationId } = await createBase({ withTool: true });
+    try {
+      streamMock
+        .mockResolvedValueOnce({
+          text: '',
+          aborted: false,
+          usage: null,
+          toolCalls: [
+            { id: 'call_e', name: 'mcp_1', argumentsJson: '{}' },
+          ],
+        })
+        .mockResolvedValueOnce({
+          text: '工具未成功。',
+          aborted: false,
+          usage: null,
+          toolCalls: [],
+        });
+      callToolMock.mockResolvedValueOnce({
+        isError: true,
+        content: [{ type: 'text', text: 'upstream 500 secret sk-live-x' }],
+      });      const result = await runChatToolLoop({
+        db: bundle.dbContext,
+        role: 'owner',
+        conversationId,
+        target,
+        messages: [{ role: 'user', content: '查天气' }],
+        usageContext: { conversationId, purpose: 'chat' },
+      });
+      expect(result.toolCalls[0]).toMatchObject({
+        status: 'error',
+        errorCode: 'MCP_TOOL_ERROR',
+      });
+      expect(result.toolCalls[0]?.resultPreview).toContain('业务失败');
+      expect(result.toolCalls[0]?.resultPreview).not.toContain('upstream');
+      expect(result.toolCalls[0]?.resultPreview).not.toContain('500');
+      expect(result.toolCalls[0]?.resultPreview).not.toContain('sk-live');
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('sk-live-x');
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('upstream 500');
+      warnSpy.mockRestore();
     } finally {
       await bundle.app.close();
     }

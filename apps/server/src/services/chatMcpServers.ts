@@ -5,6 +5,7 @@
  */
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { isPrivateAddress } from './outboundGuard.js';
 import {
   ErrorCode,
   redactSensitiveText,
@@ -224,6 +225,7 @@ function isAlwaysBlockedIpv6(address: string): boolean {
   if (lower === '::' || lower === '::1') return true;
   if (lower.startsWith('fe80:')) return true;
   if (lower.startsWith('ff')) return true;
+  if (lower.startsWith('2001:db8:')) return true;
   const mapped = ipv4FromMappedIpv6(lower);
   if (mapped) {
     const num = ipv4ToInt(mapped);
@@ -233,16 +235,8 @@ function isAlwaysBlockedIpv6(address: string): boolean {
 }
 
 function isPrivateIpv6(address: string): boolean {
-  const lower = address.toLowerCase();
-  if (lower === '::1') return true;
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
-  if (lower.startsWith('2001:db8:')) return true;
-  const mapped = ipv4FromMappedIpv6(lower);
-  if (mapped) {
-    const num = ipv4ToInt(mapped);
-    return num !== null && isPrivateIpv4(num);
-  }
-  return false;
+  // 统一使用 outboundGuard 的完整 IPv6 分类（链路本地/ULA/映射/组播/保留）
+  return isPrivateAddress(address);
 }
 
 /**
@@ -493,7 +487,8 @@ export async function deleteChatMcpServer(
 export async function probeChatMcpServer(
   db: DbContext,
   id: string,
-  masterKey?: string
+  masterKey?: string,
+  requestImpl?: Parameters<typeof openMcpHttpSession>[4]
 ): Promise<ChatMcpServerDto | null> {
   const existing = await getServerRow(db, id);
   if (!existing) return null;
@@ -503,7 +498,13 @@ export async function probeChatMcpServer(
     const token = existing.token_enc
       ? decryptSecret(existing.token_enc, masterKey)
       : undefined;
-    const session = await openMcpHttpSession(existing.url, token);
+    const session = await openMcpHttpSession(
+      existing.url,
+      token,
+      undefined,
+      existing.allow_private_network,
+      requestImpl
+    );
     const tools = await listMcpTools(session);
     const rows = await db.query<McpServerRow>(
       `UPDATE chat_mcp_servers

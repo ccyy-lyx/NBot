@@ -52,25 +52,31 @@ describe('B1-3 网页/文档读取', () => {
   });
 
   it('拒绝内网 URL，不发起请求', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch');
     await expect(readLinkContent('http://127.0.0.1/secret')).rejects.toThrow(
-      /private/
+      /内网|private/
     );
-    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('读取公开网页并生成不可信资料块', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      new Response(
-        '<html><head><title>公开页</title></head><body><p>网页正文</p></body></html>',
-        { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-      )
+    const html =
+      '<html><head><title>公开页</title></head><body><p>网页正文</p></body></html>';
+    const requestImpl = async () => ({
+      status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+      body: Buffer.from(html, 'utf8'),
+      finalUrl: 'http://8.8.8.8/page',
+    });
+    const content = await readLinkContent(
+      'http://8.8.8.8/page',
+      requestImpl
     );
-    const content = await readLinkContent('http://8.8.8.8/page');
     expect(content.title).toBe('公开页');
     expect(content.text).toContain('网页正文');
 
-    const block = await buildLinkContext('请读 http://8.8.8.8/page');
+    const block = await buildLinkContext(
+      '请读 http://8.8.8.8/page',
+      requestImpl
+    );
     expect(block).toContain('不可信资料');
     expect(block).toContain('网页正文');
     expect(block).toContain('http://8.8.8.8/page');

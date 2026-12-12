@@ -414,15 +414,31 @@ export async function createApp(
   });
   workerHub.registerRoute(app);
   chatHooks.readLocalFile = async ({ path }) => {
-    if (!workerHub.isOnline()) return null;
+    if (!workerHub.isOnline()) {
+      return {
+        ok: false as const,
+        error: '主力电脑当前离线，暂时无法读取本机文件',
+      };
+    }
     try {
-      return await workerHub.callWorkerRpc<{
+      const file = await workerHub.callWorkerRpc<{
         path: string;
         content: string;
         truncated: boolean;
       }>('chat.read_file', { path });
-    } catch {
-      return null;
+      return {
+        ok: true as const,
+        path: file.path,
+        content: file.content,
+        truncated: file.truncated,
+      };
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const friendly = raw.split('|').slice(1).join('|').trim();
+      return {
+        ok: false as const,
+        error: friendly || '读取本机文件失败，请检查路径或本机授权目录',
+      };
     }
   };
   let subagentOrchestratorRef: SubagentOrchestrator | null = null;

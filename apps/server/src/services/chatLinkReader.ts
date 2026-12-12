@@ -4,9 +4,10 @@
  * 安全边界：拒绝内网/元数据地址、手动跟随重定向并逐跳校验、限大小/超时/条数；
  * 网页内容标记为不可信资料，不执行其中指令。
  */
-import dns from 'node:dns/promises';
-import net from 'node:net';
 import { PDFParse } from 'pdf-parse';
+import { isPrivateAddress, requestOutbound, type OutboundResponse } from './outboundGuard.js';
+
+export { isPrivateAddress };
 
 const MAX_URLS = 2;
 const MAX_BYTES = 1_000_000;
@@ -31,81 +32,6 @@ export function extractHttpUrls(text: string): string[] {
     if (found.length >= MAX_URLS) break;
   }
   return found;
-}
-
-function ipv4ToInt(ip: string): number | null {
-  const parts = ip.split('.').map((part) => Number(part));
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part))) {
-    return null;
-  }
-  return (
-    ((parts[0]! << 24) >>> 0) +
-    ((parts[1]! << 16) >>> 0) +
-    ((parts[2]! << 8) >>> 0) +
-    parts[3]!
-  );
-}
-
-export function isPrivateAddress(address: string): boolean {
-  if (net.isIPv4(address)) {
-    const value = ipv4ToInt(address);
-    if (value === null) return true;
-    const inRange = (start: string, bits: number) => {
-      const base = ipv4ToInt(start);
-      if (base === null) return false;
-      const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-      return (value & mask) === (base & mask);
-    };
-    return (
-      inRange('0.0.0.0', 8) ||
-      inRange('10.0.0.0', 8) ||
-      inRange('100.64.0.0', 10) ||
-      inRange('127.0.0.0', 8) ||
-      inRange('169.254.0.0', 16) ||
-      inRange('172.16.0.0', 12) ||
-      inRange('192.168.0.0', 16) ||
-      inRange('198.18.0.0', 15) ||
-      inRange('224.0.0.0', 4) ||
-      inRange('240.0.0.0', 4)
-    );
-  }
-  if (net.isIPv6(address)) {
-    const lower = address.toLowerCase();
-    if (lower === '::1' || lower === '::') return true;
-    if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
-    if (lower.startsWith('fe8') || lower.startsWith('fe9') ||
-        lower.startsWith('fea') || lower.startsWith('feb')) {
-      return true;
-    }
-    const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isPrivateAddress(mapped[1]!);
-    return false;
-  }
-  return true;
-}
-
-async function assertPublicUrl(url: URL): Promise<void> {
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new Error('unsupported protocol');
-  }
-  const host = url.hostname.toLowerCase();
-  if (
-    host === 'localhost' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === 'metadata.google.internal'
-  ) {
-    throw new Error('private host');
-  }
-  if (net.isIP(host)) {
-    if (isPrivateAddress(host)) throw new Error('private address');
-    return;
-  }
-  const resolved = await dns.lookup(host, { all: true, verbatim: true });
-  if (resolved.length === 0) throw new Error('dns empty');
-  if (resolved.some((entry) => isPrivateAddress(entry.address))) {
-    throw new Error('private address');
-  }
 }
 
 function decodeHtmlEntities(value: string): string {
@@ -148,7 +74,7 @@ export function htmlToReadableText(html: string): {
   return { title, text: text.slice(0, MAX_TEXT) };
 }
 
-function decodeBody(buffer: ArrayBuffer, contentType: string): string {
+function decodeBody(buffer: Uint8Array, contentType: string): string {
   const charsetMatch = contentType.match(/charset=([^;]+)/i);
   const charset = charsetMatch?.[1]?.trim().toLowerCase() ?? 'utf-8';
   const normalized =
@@ -161,40 +87,43 @@ function decodeBody(buffer: ArrayBuffer, contentType: string): string {
 }
 
 async function fetchWithRedirects(
-  initialUrl: string
-): Promise<{ response: Response; finalUrl: string; buffer: ArrayBuffer }> {
-  let current = new URL(initialUrl);
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    await assertPublicUrl(current);
-    const response = await fetch(current, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (compatible; NBotLinkReader/1.0; +https://nbot.local)',
-        Accept: 'text/html,application/xhtml+xml,text/plain,application/pdf;q=0.9,*/*;q=0.1',
-      },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      if (!location) throw new Error('redirect without location');
-      current = new URL(location, current);
-      continue;
-    }
-    if (!response.ok) throw new Error(`http ${response.status}`);
-    const length = Number(response.headers.get('content-length') ?? 0);
-    if (length > MAX_BYTES) throw new Error('too large');
-    const buffer = await response.arrayBuffer();
-    if (buffer.byteLength > MAX_BYTES) throw new Error('too large');
-    return { response, finalUrl: current.toString(), buffer };
+  initialUrl: string,
+  requestImpl: typeof requestOutbound
+): Promise<{
+  contentType: string;
+  finalUrl: string;
+  buffer: Buffer;
+}> {
+  const response: OutboundResponse = await requestImpl(initialUrl, {
+    method: 'GET',
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (compatible; NBotLinkReader/1.0; +https://nbot.local)',
+      Accept:
+        'text/html,application/xhtml+xml,text/plain,application/pdf;q=0.9,*/*;q=0.1',
+    },
+    maxBytes: MAX_BYTES,
+    timeoutMs: FETCH_TIMEOUT_MS,
+    maxRedirects: MAX_REDIRECTS,
+  });
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error(`http ${response.status}`);
   }
-  throw new Error('too many redirects');
+  const contentTypeRaw = response.headers['content-type'];
+  const contentType = Array.isArray(contentTypeRaw)
+    ? (contentTypeRaw[0] ?? '')
+    : (contentTypeRaw ?? '');
+  return { contentType, finalUrl: response.finalUrl, buffer: response.body };
 }
 
-export async function readLinkContent(url: string): Promise<LinkContent> {
-  const { response, finalUrl, buffer } = await fetchWithRedirects(url);
-  const contentType = response.headers.get('content-type') ?? '';
+export async function readLinkContent(
+  url: string,
+  requestImpl: typeof requestOutbound = requestOutbound
+): Promise<LinkContent> {
+  const { contentType, finalUrl, buffer } = await fetchWithRedirects(
+    url,
+    requestImpl
+  );
   if (contentType.includes('application/pdf') || /\.pdf($|\?)/i.test(finalUrl)) {
     const parser = new PDFParse({ data: new Uint8Array(buffer) });
     try {
@@ -241,10 +170,15 @@ export function parseLocalFileCommand(text: string): string | null {
   return target ? target : null;
 }
 
-export async function buildLinkContext(userText: string): Promise<string> {
+export async function buildLinkContext(
+  userText: string,
+  requestImpl: typeof requestOutbound = requestOutbound
+): Promise<string> {
   const urls = extractHttpUrls(userText);
   if (urls.length === 0) return '';
-  const results = await Promise.allSettled(urls.map((url) => readLinkContent(url)));
+  const results = await Promise.allSettled(
+    urls.map((url) => readLinkContent(url, requestImpl))
+  );
   const blocks: string[] = [];
   for (const result of results) {
     if (result.status !== 'fulfilled') continue;

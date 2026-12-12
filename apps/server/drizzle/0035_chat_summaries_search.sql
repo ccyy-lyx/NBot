@@ -20,6 +20,8 @@ BEGIN
   CREATE EXTENSION IF NOT EXISTS pg_trgm;
   CREATE INDEX IF NOT EXISTS idx_chat_messages_content_trgm
     ON chat_messages USING gin (content gin_trgm_ops);
-EXCEPTION WHEN OTHERS THEN
-  NULL;
+EXCEPTION
+  -- 仅对明确批准的能力缺失/权限不足降级；其他意外错误必须失败以便重试
+  WHEN SQLSTATE '0A000' OR SQLSTATE '42501' OR SQLSTATE '42704' OR SQLSTATE '58P01' THEN
+    NULL;
 END $$;

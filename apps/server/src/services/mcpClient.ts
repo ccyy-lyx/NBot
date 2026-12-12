@@ -4,10 +4,18 @@
  * 本地 stdio 与模型驱动的多轮工具循环仍在后续切片。
  */
 import type { ChatMcpToolDto } from '@nbot/shared';
-
+import { requestOutbound } from './outboundGuard.js';
 const PROTOCOL_VERSION = '2025-03-26';
 const TIMEOUT_MS = 15_000;
 const MAX_BYTES = 1_000_000;
+
+export class McpHttpStatusError extends Error {
+  public readonly status: number;
+  constructor(status: number) {
+    super(`MCP HTTP ${status}`);
+    this.status = status;
+  }
+}
 
 interface JsonRpcResponse {
   jsonrpc?: string;
@@ -21,6 +29,8 @@ export interface McpHttpSession {
   sessionId: string | null;
   headers: Record<string, string>;
   nextId: number;
+  allowPrivateNetwork?: boolean;
+  requestImpl?: typeof requestOutbound;
 }
 
 function buildHeaders(token?: string): Record<string, string> {
@@ -67,7 +77,7 @@ async function postJsonRpc(
   body: Record<string, unknown>,
   signal?: AbortSignal
 ): Promise<JsonRpcResponse> {
-  const res = await fetch(session.url, {
+  const response = await (session.requestImpl ?? requestOutbound)(session.url, {
     method: 'POST',
     headers: {
       ...session.headers,
@@ -76,17 +86,23 @@ async function postJsonRpc(
         : {}),
     },
     body: JSON.stringify(body),
-    redirect: 'error',
+    maxBytes: MAX_BYTES,
+    timeoutMs: TIMEOUT_MS,
+    maxRedirects: 0,
+    allowPrivateNetwork: session.allowPrivateNetwork,
     signal: withMcpTimeout(signal),
   });
-  if (!res.ok) {
-    throw new Error(`MCP HTTP ${res.status}`);
+  if (response.status < 200 || response.status >= 300) {
+    throw new McpHttpStatusError(response.status);
   }
-  const sessionId = res.headers.get('mcp-session-id');
-  if (sessionId) session.sessionId = sessionId;
-  const contentType = res.headers.get('content-type') ?? '';
-  const text = await res.text();
-  if (text.length > MAX_BYTES) throw new Error('MCP 响应过大');
+  const sessionId = response.headers['mcp-session-id'];
+  const sessionIdText = Array.isArray(sessionId) ? sessionId[0] : sessionId;
+  if (sessionIdText) session.sessionId = sessionIdText;
+  const contentTypeRaw = response.headers['content-type'];
+  const contentType = Array.isArray(contentTypeRaw)
+    ? (contentTypeRaw[0] ?? '')
+    : (contentTypeRaw ?? '');
+  const text = response.body.toString('utf8');
   if (!text.trim()) {
     // 通知类请求允许空响应
     return {};
@@ -113,7 +129,9 @@ function assertResult(response: JsonRpcResponse): unknown {
 export async function openMcpHttpSession(
   url: string,
   token?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  allowPrivateNetwork = false,
+  requestImpl?: typeof requestOutbound
 ): Promise<McpHttpSession> {
   const parsed = new URL(url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -124,6 +142,8 @@ export async function openMcpHttpSession(
     sessionId: null,
     headers: buildHeaders(token),
     nextId: 1,
+    allowPrivateNetwork,
+    requestImpl,
   };
   const id = session.nextId++;
   const response = await postJsonRpc(session, {

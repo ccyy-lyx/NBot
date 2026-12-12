@@ -13,16 +13,6 @@ import {
 
 const MASTER_KEY = 'nbot-b14-mcp-master-key-32bytes!!';
 
-function jsonRpc(body: unknown, sessionId?: string): Response {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
-    },
-  });
-}
-
 async function createBase() {
   const bundle = await createApp({
     databaseUrl: 'pglite://memory',
@@ -176,38 +166,64 @@ describe('B1-4 Chat MCP 服务器配置', () => {
         MASTER_KEY
       );
 
-      const fetchMock = vi
-        .spyOn(globalThis, 'fetch')
-        .mockResolvedValueOnce(
-          jsonRpc({ jsonrpc: '2.0', id: 1, result: {} }, 'session-1')
-        )
-        .mockResolvedValueOnce(new Response(null, { status: 202 }))
-        .mockResolvedValueOnce(
-          jsonRpc({
-            jsonrpc: '2.0',
-            id: 2,
-            result: {
-              tools: [
-                {
-                  name: 'search_docs',
-                  description: '只读检索',
-                  inputSchema: { type: 'object' },
-                  annotations: { readOnlyHint: true },
-                },
-                {
-                  name: 'write_doc',
-                  description: '写入',
-                  inputSchema: { type: 'object' },
-                },
-              ],
-            },
-          })
-        );
+      const outbound = (
+        body: unknown,
+        sessionId?: string
+      ): {
+        status: number;
+        headers: Record<string, string>;
+        body: Buffer;
+        finalUrl: string;
+      } => ({
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+        },
+        body: Buffer.from(JSON.stringify(body), 'utf8'),
+        finalUrl: 'https://mcp.example.com/mcp',
+      });
+      const responses = [
+        outbound({ jsonrpc: '2.0', id: 1, result: {} }, 'session-1'),
+        {
+          status: 202,
+          headers: {},
+          body: Buffer.alloc(0),
+          finalUrl: 'https://mcp.example.com/mcp',
+        },
+        outbound({
+          jsonrpc: '2.0',
+          id: 2,
+          result: {
+            tools: [
+              {
+                name: 'search_docs',
+                description: '只读检索',
+                inputSchema: { type: 'object' },
+                annotations: { readOnlyHint: true },
+              },
+              {
+                name: 'write_doc',
+                description: '写入',
+                inputSchema: { type: 'object' },
+              },
+            ],
+          },
+        }),
+      ];
+      let requestIndex = 0;
+      const requestImpl = vi.fn(async () => {
+        const response = responses[requestIndex];
+        requestIndex += 1;
+        if (!response) throw new Error('no more responses');
+        return response;
+      });
 
       const probed = await probeChatMcpServer(
         bundle.dbContext,
         created.id,
-        MASTER_KEY
+        MASTER_KEY,
+        requestImpl
       );
       expect(probed?.lastProbeStatus).toBe('ok');
       expect(probed?.tools).toHaveLength(2);
@@ -219,13 +235,16 @@ describe('B1-4 Chat MCP 服务器配置', () => {
         name: 'write_doc',
         readOnly: false,
       });
-      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(requestImpl).toHaveBeenCalledTimes(3);
 
-      fetchMock.mockRejectedValueOnce(new Error('network down'));
+      const failedRequest = vi.fn(async () => {
+        throw new Error('network down');
+      });
       const failed = await probeChatMcpServer(
         bundle.dbContext,
         created.id,
-        MASTER_KEY
+        MASTER_KEY,
+        failedRequest
       );
       expect(failed?.lastProbeStatus).toBe('error');
       expect(failed?.lastProbeError).toContain('network down');
