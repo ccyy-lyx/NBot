@@ -713,6 +713,11 @@ export class SubagentOrchestrator {
       await this.failRun(claimed[0], '子会话不存在');
       return false;
     }
+    // B2-6：子会话默认继承父会话当前有效目录（父在 worktree 时也随之可见）
+    const parent = await this.loadSession(claimed[0].parent_session_id);
+    if (parent) {
+      child = { ...child, project_abs_path: parent.project_abs_path };
+    }
     // B2-6：reviewer 审查目标优先；越界在创建时已拒绝
     if (claimed[0].role === 'reviewer' && claimed[0].review_of_session_id) {
       const target = await this.loadSession(claimed[0].review_of_session_id);
@@ -722,7 +727,6 @@ export class SubagentOrchestrator {
     }
     // B2-6：可写子任务自动隔离；失败由 helper 回退主目录并写提示
     if (claimed[0].writable && claimed[0].role !== 'reviewer') {
-      const parent = await this.loadSession(claimed[0].parent_session_id);
       await createSessionWorktree({
         db: this.db,
         workerHub: this.workerHub,
