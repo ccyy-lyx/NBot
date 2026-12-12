@@ -39,7 +39,7 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | S1 | M1 数据模型 | 父子字段 + 子任务表 + `waiting_subagent` + 主列表过滤 | server / shared | — | 子会话有父子关系；主列表不再混入子会话；状态枚举与查询识别等待中 | 自测通过 | 2026-12-12；`codeSubagentSchema.test.ts` 1/1；typecheck/eslint 通过 |
 | S2 | M2 编排 | `SubagentOrchestrator` + 创建/派发/等待/回灌/级联停止 | server | S1 | 父会话派子任务后显示等待中；子任务完成后父会话自动继续；停父级联停子 | 自测通过 | 2026-12-12；`subagentOrchestrator.test.ts` 6/6；server 57 文件 / 161 用例；typecheck/eslint 通过 |
-| S3 | M3 触发 | MCP `delegate_task` + token + Worker MCP 配置透传 | server / worker | S2 | 支持 MCP 的助手能真正调用 `delegate_task`；不支持时明确提示 | 待开工 | — |
+| S3 | M3 触发 | MCP `delegate_task` + token + Worker MCP 配置透传 | server / worker | S2 | 支持 MCP 的助手能真正调用 `delegate_task`；不支持时明确提示 | 自测通过 | 2026-12-12；`codeSubagentMcp.test.ts` 2/2、`mcpServers.test.ts` 2/2；typecheck/eslint 通过 |
 | S4 | M4 前端 | 等待中徽标 + 子任务面板 + 血缘 + 停止 + 事件刷新 | web | S1、S2 | 列表/线程显示等待中；子任务卡片可看状态、详情、停止、进入子会话 | 待开工 | — |
 | S5 | M5 收尾 | 重启对账 + 全量回归 + 交付说明 + 人工验收 | 全仓 | S1–S4 | 刷新/重启不重复执行；总账/清单/04 同步；人工验收项列清 | 待开工 | — |
 
@@ -47,12 +47,12 @@
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | S1、S2 已完成并自测通过；下一片 `S3`（尚未开工） |
-| 当前验收状态 | `自测通过`（S1、S2）；S3 待开工 |
+| 最近停机模块与切片 | S1–S3 已完成并自测通过；下一片 `S4`（尚未开工） |
+| 当前验收状态 | `自测通过`（S1–S3）；S4 待开工 |
 | 当前关联审查报告状态 | `未触发` |
-| 本轮改动摘要与人工前置项 | S2 新增 `SubagentOrchestrator`、子任务列表/血缘接口、父/子终态编排、级联停止与掉线结算；MCP `delegate_task` 尚未接 |
-| 已启用外部降级占位 / 遗留说明 | MCP 注入仅计划覆盖 Codex app-server / ACP；其他 runtime 明确降级 |
-| 下一轮续跑入口 | `S3` |
+| 本轮改动摘要与人工前置项 | S3 新增 `codeMcp.ts`、`subagentToken.ts`、nbot-code MCP 配置下发与 Worker 相对 URL 补全；真实 Codex/Claude 调用待人工验收 |
+| 已启用外部降级占位 / 遗留说明 | MCP 注入仅覆盖 Codex app-server / ACP；OpenCode/Cursor/WorkBuddy/dsh 待验证并可降级 |
+| 下一轮续跑入口 | `S4` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -201,3 +201,4 @@
 | 2026-12-12 | S1–S5 | 新建 B2-1 需求/方案/切片计划；用户拍板：P1 包含 `delegate_task`、可写子任务同父串行、子会话只挂父下、完成后自动唤醒 | 不覆盖；`01`/`02` 新增 | `仅记录(不改契约)` |
 | 2026-12-12 | S1 | 已新增 `0040` 迁移、`code_sessions` 父子字段、`code_subagent_runs`、`waiting_subagent` 状态、主列表默认排除子会话、活动查询同步；`codeSubagentSchema.test.ts` 1/1；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S2 | 已新增 `SubagentOrchestrator`：创建子会话/继承权限、只读 3 并行、可写 1 串行、父终态等待、子终态回灌、全部完成后自动唤醒、级联停止、Worker 掉线结算；新增 subagents/lineage 接口；`subagentOrchestrator.test.ts` 6/6；server 57 文件 / 161 用例；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-12 | S3 | 已新增 nbot-code Streamable HTTP MCP（initialize/tools/list/tools/call）、短时签名 token、`mcpServers` 下发与 Worker 相对 URL 补全、nbot-code 不受 MCP allowlist 禁用；`codeSubagentMcp.test.ts` 2/2、`mcpServers.test.ts` 2/2；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |

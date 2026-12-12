@@ -280,6 +280,8 @@ Worker 侧新增 `resolveMcpServers`：把 `url` 以 `/` 开头的配置补成 `
 
 > **降级**：运行时不支持 MCP 时，`delegate_task` 工具不可见；父会话仍可正常使用，只是不能自动派子任务。UI 在子任务面板显示「当前助手不支持子任务」。
 
+> **白名单例外**：`nbot-code` 是 NBot 内部工具，不受工作区 MCP allowlist 禁用；Codex 运行时在应用策略前显式保留 `enabled=true`。
+
 ### 5.4 工具参数
 
 ```json
