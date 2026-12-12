@@ -25,7 +25,7 @@
 | 编号 | 切片标题 | 端 | 前置 | 人话效果 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- | --- |
 | S1 | 数据模型 + reviewer 角色 + reviewOf 校验 | server / shared | P1 | 能派审查子任务；reviewer 强制只读；越界审查被拒绝 | 自测通过 | 2026-12-12；`0043` 迁移、role/verdict/reviewOf DTO、MCP 参数、reviewer 强制 readonly 与同根校验、reviewer 提示词/cwd；schema 与 orchestrator 测试通过 |
-| S2 | 可写子会话自动 worktree | server / worker | S1 | 可写子任务在独立目录运行；失败回退主目录并提示 | 待开工 | — |
+| S2 | 可写子会话自动 worktree | server / worker | S1 | 可写子任务在独立目录运行；失败回退主目录并提示 | 自测通过 | 2026-12-12；`services/codeWorktree.ts` 抽取并复用到新建会话；可写子任务派发前自动 worktree、失败回退；orchestrator 9/9、worktree schema 3/3 |
 | S3 | 子会话追问与父唤醒延后 | server / web | S2 | 子会话可追问；有排队追问时父会话不提前总结 | 待开工 | — |
 | S4 | reviewer 结论与 UI | server / web | S1、S3 | GO/NO-GO 落库、父会话汇总、卡片徽标 | 待开工 | — |
 | S5 | 全量回归 + 交付说明 + 人工验收 | 全仓 | S1–S4 | 全量通过；04 与 N 节验收清单同步 | 待开工 | — |
@@ -34,10 +34,10 @@
 
 | 字段 | 当前 |
 | --- | --- |
-| 最近停机模块与切片 | S1 已完成并自测通过；下一片 `S2`（尚未开工） |
-| 当前验收状态 | `自测通过`（S1）；S2 待开工 |
+| 最近停机模块与切片 | S2 已完成并自测通过；下一片 `S3`（尚未开工） |
+| 当前验收状态 | `自测通过`（S1、S2）；S3 待开工 |
 | 审查状态 | `未触发` |
-| 下一轮入口 | `S2` |
+| 下一轮入口 | `S3` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -124,3 +124,4 @@
 | --- | --- | --- | --- | --- |
 | 2026-12-12 | S1–S5 | 新建 01/02/03；用户拍板 P2+reviewer、可写子任务自动 worktree、运行中追问排队 | 不覆盖；新增 | `仅记录(不改契约)` |
 | 2026-12-12 | S1 | 已新增 `0043` 迁移、role/verdict/reviewOf DTO、MCP role/reviewOf、reviewer 强制 readonly 与同根校验、reviewer 提示词与目标 cwd；schema + orchestrator 测试 11/11 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-12 | S2 | 已抽取 `services/codeWorktree.ts` 并复用到新建会话；可写子任务派发前自动 worktree，失败回退主目录并写提示；orchestrator 9/9、worktree schema 3/3 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
