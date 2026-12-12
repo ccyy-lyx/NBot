@@ -60,7 +60,7 @@
 
 | ID | 事项 | 来源 | 状态 | 依赖/下一步 |
 | --- | --- | --- | --- | --- |
-| B2-1 | Code 子智能体 P1：父子会话 + 等待中 + 结果回灌 + 血缘 | Code 子智能体 P1 | **进行中**（S1–S3 完成，下一步 S4） | S1 数据模型、S2 `SubagentOrchestrator`（只读并行/可写串行、等待、回灌、自动唤醒、级联停止、掉线结算）已完成。S3 已完成 nbot-code Streamable HTTP MCP、短时签名 token、`mcpServers` 下发与 Worker 相对 URL 补全；`codeSubagentMcp.test.ts` 2/2、`mcpServers.test.ts` 2/2。下一步 S4 Web 等待中徽标、子任务面板与血缘；真实 Codex/Claude 调用待人工验收。 |
+| B2-1 | Code 子智能体 P1：父子会话 + 等待中 + 结果回灌 + 血缘 | Code 子智能体 P1 | **进行中**（S1–S4 完成，下一步 S5） | S1 数据模型、S2 `SubagentOrchestrator`、S3 nbot-code MCP 已完成。S4 完成 Web 等待中徽标、子任务面板、停止/进入子会话与 `code.subagent.*` 事件刷新；`codeSubagentPanel.test.tsx` 3/3、`codeAgentActivity.test.tsx` 4/4；web 59 文件 / 319 用例。下一步 S5 重启对账、04 交付说明与人工验收；真实 Codex/Claude MCP 调用待人工验证。 |
 | B2-2 | 并行安全：agy 单登录互踢、写者可见性、安全停止 | 远程接管 P0 | **已完成**（待人工验收） | Worker `agentConcurrency.ts`：agy 单活动轮次，第二个会话收到 `AGENT_BUSY` 安全拒绝（提交 `bcc6099`）。S2 已完成：锁带 `turnId` 防旧轮次误清、15 秒活动心跳、Hub `agent.activity` 聚合与 `code.agent_activity` 广播、Code 会话行 agy 徽标与跨会话提示条；`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 1/1。S3 已完成：FIFO 队列（5 条/10 分钟/TTL/去重/同会话替换）、自动推进、排队/满/过期/取消状态、Code 排队徽标与会话提示条；`agentTurnQueue.test.ts` 8/8、`codeAgentActivity.test.tsx` 2/2。S4 已完成：安全停止只影响目标会话、锁归属竞态回归、Hub 45 秒活动心跳 stale 与未知态 UI；`clientAgentQueue.test.ts` 3/3、`agentConcurrency.test.ts` 5/5、`codeAgentActivity.test.ts` 2/2、`codeAgentActivity.test.tsx` 3/3。S5 已完成：04 交付说明、人工验收清单与全量 621/621；真实双 agy/掉线/视觉与 `wf-review` 待人工验收，见 `04-NBot-并行安全-交付说明.md`。 |
 | B2-3 | 会话级 Git worktree 隔离 | 远程接管 P0/P1 | 未开始 | 创建/清理安全、未提交/未合并/被引用/被占用默认保留、Windows 路径、失败回退。 |
 | B2-4 | 原生进程所有权恢复与继续会话完整版 | 远程接管 P0/P1 | 未开始 | 先停旧进程/账号校验/原生会话恢复、90 秒超时、摘要接力、工具不重放。 |
@@ -137,6 +137,7 @@
 | 2026-12-12 | B2-1 S1 | 子智能体数据模型 | `0040_code_subagents.sql`、`code_sessions` 父子字段、`code_subagent_runs`、`waiting_subagent`、主列表过滤；`codeSubagentSchema.test.ts` 1/1；typecheck/eslint 通过 | 已完成 |
 | 2026-12-12 | B2-1 S2 | 子智能体编排核心 | `SubagentOrchestrator`、subagents/lineage 接口、父/子终态编排、级联停止、掉线结算；`subagentOrchestrator.test.ts` 6/6；server 57 文件 / 161 用例；typecheck/eslint 通过 | 已完成 |
 | 2026-12-12 | B2-1 S3 | MCP `delegate_task` 与 Worker 注入 | `codeMcp.ts`、`subagentToken.ts`、`mcpServers` 下发、Worker 相对 URL 补全；`codeSubagentMcp.test.ts` 2/2、`mcpServers.test.ts` 2/2；typecheck/eslint 通过 | 已完成 |
+| 2026-12-12 | B2-1 S4 | Web 等待中与子任务面板 | 等待中徽标/提示条、`CodeSubagentPanel`、停止/进入子会话、`code.subagent.*` 事件刷新；`codeSubagentPanel.test.tsx` 3/3、`codeAgentActivity.test.tsx` 4/4；web 59 文件 / 319 用例；typecheck/eslint 通过 | 已完成 |
 | 2026-12-12 | B1-4 / B2-2 | 补 01/02/03 切片计划 | 新增 `01/02/03-NBot-Chat工具箱-*` 与 `01/02/03-NBot-并行安全-*`；只写文档，不改业务代码 | 已完成 |
 | 2026-12-12 | B1-4 S4 | MCP 服务器持久化 + 设置页 | `0038` 迁移、`chatMcpServers.ts`、`chatMcpServers` 路由、`ChatMcpServerCard`；`chatMcpServers.test.ts` 5/5、`mcpClient.test.ts` 4/4、`chatMcpServerCard.test.tsx` 2/2；全量 585/585；typecheck/eslint 通过 | 已完成 |
 | 2026-12-12 | B1-4 S5 | OpenAI 工具循环 + 审计 + 工具卡 | `0039` 迁移、`chatToolLoop.ts`、LLM 工具协议、`ChatToolCallCard`；`chatToolLoop.test.ts` 6/6、`llmClientTools.test.ts` 3/3、`chatToolCallCard.test.tsx` 3/3；全量 597/597；typecheck/eslint 通过 | 已完成 |
