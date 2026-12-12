@@ -369,6 +369,7 @@ export async function streamLlmReply(
                 description: tool.description,
                 input_schema: tool.parameters,
               })),
+              tool_choice: { type: 'auto' },
             }
           : {}),
       };

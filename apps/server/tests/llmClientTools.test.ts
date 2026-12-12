@@ -95,6 +95,120 @@ describe('B1-4 S5 LLM 工具调用协议', () => {
     ]);
   });
 
+  it('Anthropic 请求带 tools/tool_choice，工具结果以 tool_result 回传', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      sseResponse([
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"上海晴"}}\n\n',
+        'data: [DONE]\n\n',
+      ])
+    );
+    const result = await streamLlmReply({
+      target: anthropicTarget,
+      messages: [
+        { role: 'user', content: '查天气' },
+        {
+          role: 'assistant',
+          content: '',
+          toolCalls: [
+            {
+              id: 'toolu_1',
+              name: 'mcp_1',
+              argumentsJson: '{"city":"上海"}',
+            },
+          ],
+        },
+        {
+          role: 'tool',
+          content: '上海晴，25℃',
+          toolCallId: 'toolu_1',
+          name: 'mcp_1',
+        },
+      ],
+      tools: [
+        {
+          name: 'mcp_1',
+          description: '查天气',
+          parameters: { type: 'object' },
+        },
+      ],
+    });
+
+    expect(result.text).toBe('上海晴');
+    const body = JSON.parse(
+      String((fetchMock.mock.calls[0]![1] as RequestInit).body)
+    ) as {
+      tools: Array<{ name: string; input_schema: unknown }>;
+      tool_choice: { type: string };
+      messages: Array<{ role: string; content: unknown }>;
+    };
+    expect(body.tools[0]).toMatchObject({
+      name: 'mcp_1',
+      input_schema: { type: 'object' },
+    });
+    expect(body.tool_choice).toEqual({ type: 'auto' });
+    const assistant = body.messages.find(
+      (message) => message.role === 'assistant'
+    );
+    const assistantBlocks = Array.isArray(assistant?.content)
+      ? (assistant.content as Array<Record<string, unknown>>)
+      : [];
+    expect(
+      assistantBlocks.some(
+        (block) =>
+          block.type === 'tool_use' &&
+          block.id === 'toolu_1' &&
+          block.name === 'mcp_1'
+      )
+    ).toBe(true);
+    const allBlocks = body.messages.flatMap((message) =>
+      Array.isArray(message.content)
+        ? (message.content as Array<Record<string, unknown>>)
+        : []
+    );
+    expect(
+      allBlocks.some(
+        (block) =>
+          block.type === 'tool_result' && block.tool_use_id === 'toolu_1'
+      )
+    ).toBe(true);
+  });
+
+  it('非流式 Anthropic JSON 解析 tool_use', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          content: [
+            {
+              type: 'tool_use',
+              id: 'toolu_json',
+              name: 'mcp_1',
+              input: { q: 'x' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const result = await streamLlmReply({
+      target: anthropicTarget,
+      messages: [{ role: 'user', content: '查一下' }],
+      tools: [
+        {
+          name: 'mcp_1',
+          description: '检索',
+          parameters: { type: 'object' },
+        },
+      ],
+    });
+    expect(result.toolCalls).toEqual([
+      {
+        id: 'toolu_json',
+        name: 'mcp_1',
+        argumentsJson: '{"q":"x"}',
+      },
+    ]);
+  });
+
   it('非流式 JSON 也解析 tool_calls', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(
