@@ -303,6 +303,54 @@ describe('B2-1 S2 子智能体编排', () => {
     }
   });
 
+  it('重启对账：queued 子任务补派，running 无快照置中断', async () => {
+    const fixture = await createFixture();
+    try {
+      const queued = await createChild(fixture, 'reconcile-queued', 'readonly');
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'idle' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      fixture.setOnline(true);
+      await fixture.orchestrator.reconcile();
+      let runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(runs.find((run) => run.id === queued.run.id)?.status).toBe(
+        'running'
+      );
+
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'running' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      const running = await createChild(fixture, 'reconcile-running', 'readonly');
+      fixture.setOnline(false);
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_subagent_runs
+            SET status = 'running', updated_at = NOW() - INTERVAL '3 minutes'
+          WHERE id = $1`,
+        [running.run.id]
+      );
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      fixture.setOnline(true);
+      await fixture.orchestrator.reconcile();
+      runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(runs.find((run) => run.id === running.run.id)?.status).toBe(
+        'interrupted_offline'
+      );
+      const sessions = await fixture.bundle.dbContext.query<{ status: string }>(
+        `SELECT status FROM code_sessions WHERE id = $1`,
+        [fixture.parentId]
+      );
+      expect(sessions[0].status).toBe('failed');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
   it('超深度与超总数拒绝派发', async () => {
     const fixture = await createFixture();
     try {

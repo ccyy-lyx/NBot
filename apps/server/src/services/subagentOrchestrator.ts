@@ -531,6 +531,77 @@ export class SubagentOrchestrator {
     return rows.map(toSubagentRunDto);
   }
 
+  /** B2-1 S5：Hub 重启/Worker 上线后对账；不重复执行已完成子任务 */
+  async reconcile(): Promise<void> {
+    const queuedParents = await this.db.query<{ parent_session_id: string }>(
+      `SELECT DISTINCT parent_session_id FROM code_subagent_runs
+        WHERE status = 'queued'`
+    );
+    for (const row of queuedParents) {
+      await this.dispatchReadyChildren(row.parent_session_id).catch((err) => {
+        this.logger.warn(
+          {
+            parentSessionId: row.parent_session_id,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          '重启对账派发子任务失败'
+        );
+      });
+    }
+
+    const stale = await this.db.query<SubagentRow>(
+      `SELECT r.* FROM code_subagent_runs r
+        JOIN code_sessions s ON s.id = r.child_session_id
+       WHERE r.status = 'running'
+         AND s.active_run_id IS NULL
+         AND r.updated_at < NOW() - INTERVAL '2 minutes'`
+    );
+    for (const run of stale) {
+      const updated = await this.db.query<SubagentRow>(
+        `UPDATE code_subagent_runs
+            SET status = 'interrupted_offline',
+                error_reason = 'Hub 重启后未找到运行快照',
+                ended_at = NOW(), updated_at = NOW()
+          WHERE id = $1 AND status = 'running'
+          RETURNING *`,
+        [run.id]
+      );
+      if (!updated[0]) continue;
+      await this.db.query(
+        `UPDATE code_sessions SET status = 'interrupted_offline', updated_at = NOW()
+          WHERE id = $1 AND status NOT IN ('idle', 'failed', 'aborted')`,
+        [run.child_session_id]
+      );
+      await this.appendParentNotice(
+        updated[0],
+        `子任务《${updated[0].title}》重启对账失败：未找到运行快照，请重发`
+      );
+      await this.db.query(
+        `UPDATE code_sessions SET status = 'failed', updated_at = NOW()
+          WHERE id = $1 AND status = 'waiting_subagent'`,
+        [run.parent_session_id]
+      );
+      this.broadcast(updated[0], updated[0].parent_session_id);
+    }
+
+    const parents = await this.db.query<{ parent_session_id: string }>(
+      `SELECT DISTINCT parent_session_id FROM code_subagent_runs
+        WHERE awaited = TRUE
+          AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')`
+    );
+    for (const row of parents) {
+      await this.maybeWakeParent(row.parent_session_id).catch((err) => {
+        this.logger.warn(
+          {
+            parentSessionId: row.parent_session_id,
+            err: err instanceof Error ? err.message : String(err),
+          },
+          '重启对账唤醒父会话失败'
+        );
+      });
+    }
+  }
+
   private async dispatchOne(run: SubagentRow): Promise<boolean> {
     const claimed = await this.db.query<SubagentRow>(
       `UPDATE code_subagent_runs

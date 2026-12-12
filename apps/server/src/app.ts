@@ -450,8 +450,15 @@ export async function createApp(
   };
   workerHub.hooks.onWorkerOnline = async () => {
     await codeSendDispatcher.dispatchAllIdle();
+    await subagentOrchestrator.reconcile();
   };
   codeSendDispatcher.start();
+  void subagentOrchestrator.reconcile().catch((err) => {
+    app.log.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      '子智能体重启对账失败'
+    );
+  });
   app.addHook('onClose', async () => {
     codeSendDispatcher.stop();
   });
