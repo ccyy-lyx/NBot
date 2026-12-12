@@ -41,18 +41,18 @@
 | S2 | M2 编排 | `SubagentOrchestrator` + 创建/派发/等待/回灌/级联停止 | server | S1 | 父会话派子任务后显示等待中；子任务完成后父会话自动继续；停父级联停子 | 自测通过 | 2026-12-12；`subagentOrchestrator.test.ts` 6/6；server 57 文件 / 161 用例；typecheck/eslint 通过 |
 | S3 | M3 触发 | MCP `delegate_task` + token + Worker MCP 配置透传 | server / worker | S2 | 支持 MCP 的助手能真正调用 `delegate_task`；不支持时明确提示 | 自测通过 | 2026-12-12；`codeSubagentMcp.test.ts` 2/2、`mcpServers.test.ts` 2/2；typecheck/eslint 通过 |
 | S4 | M4 前端 | 等待中徽标 + 子任务面板 + 血缘 + 停止 + 事件刷新 | web | S1、S2 | 列表/线程显示等待中；子任务卡片可看状态、详情、停止、进入子会话 | 自测通过 | 2026-12-12；`codeSubagentPanel.test.tsx` 3/3、`codeAgentActivity.test.tsx` 4/4；web 59 文件 / 319 用例；typecheck/eslint 通过 |
-| S5 | M5 收尾 | 重启对账 + 全量回归 + 交付说明 + 人工验收 | 全仓 | S1–S4 | 刷新/重启不重复执行；总账/清单/04 同步；人工验收项列清 | 待开工 | — |
+| S5 | M5 收尾 | 重启对账 + 全量回归 + 交付说明 + 人工验收 | 全仓 | S1–S4 | 刷新/重启不重复执行；总账/清单/04 同步；人工验收项列清 | 待人工测试 | 2026-12-12；`04-NBot-子智能体P1-交付说明.md`、`待人工测试清单.md` K 节；全量 145 文件 / 650 用例；typecheck/lint/build 通过 |
 
 ### 2.2 断点续跑记录
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | S1–S4 已完成并自测通过；下一片 `S5`（尚未开工） |
-| 当前验收状态 | `自测通过`（S1–S4）；S5 待开工 |
-| 当前关联审查报告状态 | `未触发` |
-| 本轮改动摘要与人工前置项 | S4 新增等待中状态、子任务面板、停止/进入子会话、`code.subagent.*` 事件刷新；390px/深色待人工点检 |
-| 已启用外部降级占位 / 遗留说明 | MCP 注入仅覆盖 Codex app-server / ACP；其他 runtime 待验证 |
-| 下一轮续跑入口 | `S5` |
+| 最近停机模块与切片 | S1–S5 已完成；全量 145 文件 / 650 用例，进入人工验收 |
+| 当前验收状态 | `待人工测试`（S5）；人工点检通过后再标 `已验收` |
+| 当前关联审查报告状态 | `未触发`（建议下一步运行 `wf-review`） |
+| 本轮改动摘要与人工前置项 | 新增重启对账、04 交付说明、K 节验收清单；真实 MCP/父子会话/写串行/390px 待人工点检 |
+| 已启用外部降级占位 / 遗留说明 | MCP 注入仅覆盖 Codex app-server / ACP；不支持 runtime 明确降级；可写子任务无 worktree 隔离 |
+| 下一轮续跑入口 | `S5 人工验收` / `wf-review` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -203,3 +203,4 @@
 | 2026-12-12 | S2 | 已新增 `SubagentOrchestrator`：创建子会话/继承权限、只读 3 并行、可写 1 串行、父终态等待、子终态回灌、全部完成后自动唤醒、级联停止、Worker 掉线结算；新增 subagents/lineage 接口；`subagentOrchestrator.test.ts` 6/6；server 57 文件 / 161 用例；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S3 | 已新增 nbot-code Streamable HTTP MCP（initialize/tools/list/tools/call）、短时签名 token、`mcpServers` 下发与 Worker 相对 URL 补全、nbot-code 不受 MCP allowlist 禁用；`codeSubagentMcp.test.ts` 2/2、`mcpServers.test.ts` 2/2；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S4 | 已新增等待中徽标/提示条、`CodeSubagentPanel`、停止/进入子会话、`code.subagent.updated` / `code.subagent.completed` / `code.session.status` 消费；等待子任务时发送改走排队；`codeSubagentPanel.test.tsx` 3/3、`codeAgentActivity.test.tsx` 4/4；web 59 文件 / 319 用例；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-12 | S5 | 已新增 `reconcile`（queued 补派、running 无快照置中断、终态唤醒）与启动/Worker 上线对账；新增 `04` 交付说明、待测清单 K 节；全量 145 文件 / 650 用例；typecheck/lint/build 通过；真实 MCP/父子会话/写串行/视觉待人工验收 | 不覆盖；发布门禁见 `04` 第 10 节 | `仅记录(不改契约)` |
