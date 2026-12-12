@@ -907,7 +907,18 @@ export class NBotApiClient {
     );
   }
 
-  /** B2-3：安全清理 worktree */
+  /** B2-3：标记或取消保留，控制合并成功后的自动清理 */
+  public keepCodeWorktree(
+    sessionId: string,
+    keep: boolean
+  ): Promise<{ keep: boolean; worktree: CodeWorktreeStatusDto }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/keep`,
+      { method: 'POST', body: JSON.stringify({ keep }) }
+    );
+  }
+
+  /** B2-3：仅在界面二次确认后调用，向后端传递确认标记 */
   public cleanupCodeWorktree(sessionId: string): Promise<{
     removed: boolean;
     kept: boolean;
@@ -916,7 +927,7 @@ export class NBotApiClient {
   }> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/cleanup`,
-      { method: 'POST' }
+      { method: 'POST', body: JSON.stringify({ confirmed: true }) }
     );
   }
 

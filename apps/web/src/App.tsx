@@ -250,6 +250,16 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeAgentQueueBySession, setCodeAgentQueueBySession] = useState<
     Record<string, CodeAgentQueueStateDto>
   >({});
+  // 排队事件按会话和轮次归属；旧轮次的迟到终态不能清掉新队列。
+  const codeAgentQueueRunRef = useRef<
+    Record<string, { runId: string | null; clientMsgId?: string; seq?: number }>
+  >({});
+  // 开始或退出队列的轮次不能因迟到的位置广播重新进入排队态。
+  const codeRetiredQueueRunsRef = useRef<Record<string, Set<string>>>({});
+  // 终态可能先于发送回执到达，按消息标识记住已结束的请求。
+  const codeSettledMessageIdsRef = useRef<Record<string, Set<string>>>({});
+  const codeTerminalVersionRef = useRef<Record<string, number>>({});
+  const codeSendStartVersionsRef = useRef<Record<string, Record<string, number>>>({});
   /** B2-1：按父会话缓存子任务 */
   const [codeSubagentsByParent, setCodeSubagentsByParent] = useState<
     Record<string, CodeSubagentRunDto[]>
@@ -258,9 +268,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeWorktreeBySession, setCodeWorktreeBySession] = useState<
     Record<string, CodeWorktreeStatusDto>
   >({});
+  /** 保留、合并和清理互斥，避免保留设置尚未生效就清理目录。 */
+  const [codeWorktreeBusyBySession, setCodeWorktreeBusyBySession] = useState<
+    Record<string, boolean>
+  >({});
+  const codeWorktreeVersionRef = useRef<Record<string, number>>({});
   /** B2-4：按会话缓存原生恢复状态 */
   const [codeRecoveryBySession, setCodeRecoveryBySession] = useState<
     Record<string, CodeRecoveryDto>
+  >({});
+  // 恢复读取和实时事件按会话比对版本，防止旧响应回滚已确认状态。
+  const codeRecoveryVersionRef = useRef<Record<string, number>>({});
+  const codeRecoverySnapshotRef = useRef<Record<string, CodeRecoveryDto>>({});
+  const codeRecoverySyncPromiseRef = useRef<
+    Record<string, { version: number; promise: Promise<CodeRecoveryDto | null> }>
   >({});
   const [codeRecoveryBusy, setCodeRecoveryBusy] = useState(false);
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
@@ -268,6 +289,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeExtraSessions, setCodeExtraSessions] = useState<
     Record<string, CodeSessionDto>
   >({});
+  const codeExtraSessionsRef = useRef(codeExtraSessions);
+  codeExtraSessionsRef.current = codeExtraSessions;
   const [archivedCodeSessions, setArchivedCodeSessions] = useState<
     CodeSessionDto[]
   >([]);
@@ -291,6 +314,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeMessagesBySession, setCodeMessagesBySession] = useState<
     Record<string, CodeMessageDto[]>
   >({});
+  // 异步放弃响应应使用刚加载完成的消息，而不是点击时的旧闭包。
+  const codeMessagesBySessionRef = useRef(codeMessagesBySession);
+  codeMessagesBySessionRef.current = codeMessagesBySession;
   const [codeApprovals, setCodeApprovals] = useState<CodeApprovalDto[]>([]);
   /** S3：按会话缓存的原生结构化提问与持久事件 */
   const [codeQuestionsBySession, setCodeQuestionsBySession] = useState<
@@ -334,6 +360,34 @@ export function AppContent({ initialPath }: AppRouterProps) {
   );
   const [codeDraftRuntimeKind, setCodeDraftRuntimeKind] =
     useState<RuntimeKind | null>(null);
+  const [codeDraftInitialContent, setCodeDraftInitialContent] = useState('');
+  // 账号变化后，旧请求不能使用新账号凭据继续读取旧会话。
+  const codeAccountRef = useRef({ userId, version: 0 });
+  if (codeAccountRef.current.userId !== userId) {
+    codeAccountRef.current = { userId, version: codeAccountRef.current.version + 1 };
+  }
+  // 放弃请求期间主人可以离开会话；迟到结果不能替他切换页面或覆盖草稿。
+  const codeViewRef = useRef({
+    userId,
+    sessionId: activeCodeSessionId,
+    draftOpen: codeDraftOpen,
+    pathname,
+    version: 0,
+  });
+  if (
+    codeViewRef.current.userId !== userId ||
+    codeViewRef.current.sessionId !== activeCodeSessionId ||
+    codeViewRef.current.draftOpen !== codeDraftOpen ||
+    codeViewRef.current.pathname !== pathname
+  ) {
+    codeViewRef.current = {
+      userId,
+      sessionId: activeCodeSessionId,
+      draftOpen: codeDraftOpen,
+      pathname,
+      version: codeViewRef.current.version + 1,
+    };
+  }
   const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   /** 正在查看「升级已接入工作流」预览的项目 ID */
   const [workflowUpgradeProjectId, setWorkflowUpgradeProjectId] = useState<
@@ -754,11 +808,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
       );
       const nextSessions = Array.isArray(sRes?.items) ? sRes.items : [];
       setCodeSessions(nextSessions);
-      setActiveCodeSessionId((cur) =>
-        cur && nextSessions.some((s) => s.id === cur)
+      setActiveCodeSessionId((cur) => {
+        const extra = cur ? codeExtraSessionsRef.current[cur] : undefined;
+        // 已解析的子会话不在主列表；刷新列表时保留其当前视图。
+        const activeChild = extra?.relationshipToParent === 'subagent' && !extra.archivedAt;
+        return cur && (nextSessions.some((s) => s.id === cur) || activeChild)
           ? cur
-          : nextSessions[0]?.id ?? null
-      );
+          : nextSessions[0]?.id ?? null;
+      });
       setCodeApprovals(Array.isArray(apvRes?.items) ? apvRes.items : []);
       if (rulesRes && Array.isArray(rulesRes.items)) {
         setCodeRules(rulesRes.items);
@@ -800,6 +857,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
           : null
       );
       setCodeDraftAgentId(agentId ?? null);
+      setCodeDraftRuntimeKind(null);
+      setCodeDraftInitialContent('');
       setCodeDraftOpen(true);
       navigate('/code');
     },
@@ -904,6 +963,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeDraftProjectId(current?.projectId ?? null);
     setCodeDraftAgentId('cursor');
     setCodeDraftRuntimeKind('acp');
+    setCodeDraftInitialContent('');
     setCodeDraftOpen(true);
     setActiveCodeSessionId(null);
     navigate('/code');
@@ -988,6 +1048,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       setCodeDraftProjectId(created.id);
       setCodeDraftAgentId(null);
       setCodeDraftRuntimeKind(null);
+      setCodeDraftInitialContent('');
       setCodeDraftOpen(true);
       navigate('/code');
       showToast('已添加工作区', `${created.name} · ${created.absPath}`);
@@ -1237,6 +1298,46 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api, showToast]
   );
 
+  /** 记录发送时的终态版本，回执迟到时再向服务端核对真实状态。 */
+  const recordCodeSendStart = useCallback((sessionId: string, clientMsgId: string) => {
+    const versions = codeSendStartVersionsRef.current[sessionId] ?? {};
+    versions[clientMsgId] = codeTerminalVersionRef.current[sessionId] ?? 0;
+    codeSendStartVersionsRef.current[sessionId] = versions;
+  }, []);
+
+  const retireCodeQueueRun = useCallback((sessionId: string, runId: string | null) => {
+    if (!runId) return;
+    const retired = codeRetiredQueueRunsRef.current[sessionId] ?? new Set<string>();
+    retired.add(runId);
+    if (retired.size > 100) {
+      const oldest = retired.values().next().value;
+      if (oldest) retired.delete(oldest);
+    }
+    codeRetiredQueueRunsRef.current[sessionId] = retired;
+  }, []);
+
+  /** 新消息替换当前轮次时，先记录消息归属，避免旧终态抢先关闭新任务。 */
+  const beginDirectCodeSend = useCallback((sessionId: string, clientMsgId: string) => {
+    const previous = codeAgentQueueRunRef.current[sessionId];
+    const previousWasRetired = previous?.runId
+      ? Boolean(codeRetiredQueueRunsRef.current[sessionId]?.has(previous.runId))
+      : false;
+    retireCodeQueueRun(sessionId, previous?.runId ?? null);
+    const provisional = { runId: null, clientMsgId, seq: previous?.seq };
+    codeAgentQueueRunRef.current[sessionId] = provisional;
+    recordCodeSendStart(sessionId, clientMsgId);
+    return () => {
+      if (codeAgentQueueRunRef.current[sessionId] === provisional) {
+        if (previous) codeAgentQueueRunRef.current[sessionId] = previous;
+        else delete codeAgentQueueRunRef.current[sessionId];
+        if (previous?.runId && !previousWasRetired) {
+          codeRetiredQueueRunsRef.current[sessionId]?.delete(previous.runId);
+        }
+      }
+      delete codeSendStartVersionsRef.current[sessionId]?.[clientMsgId];
+    };
+  }, [recordCodeSendStart, retireCodeQueueRun]);
+
   /** S3：一次成功的 Code 发送（手动 / 首条 / 排队）统一并入消息与会话状态 */
   const applyCodeSendSuccess = useCallback(
     (
@@ -1251,13 +1352,51 @@ export function AppContent({ initialPath }: AppRouterProps) {
         if (list.some((m) => m.id === res.message.id)) return prev;
         return { ...prev, [targetSid]: [...list, res.message] };
       });
+      const clientMsgId = res.message.clientMsgId;
+      const startVersion = clientMsgId
+        ? codeSendStartVersionsRef.current[targetSid]?.[clientMsgId]
+        : undefined;
+      if (clientMsgId) delete codeSendStartVersionsRef.current[targetSid]?.[clientMsgId];
+      const trackedTurn = codeAgentQueueRunRef.current[targetSid];
+      if (clientMsgId && codeSettledMessageIdsRef.current[targetSid]?.has(clientMsgId)) {
+        // 消息仍需展示，但迟到回执不能复活已经结束的任务。
+        return;
+      }
+      const terminalVersion = codeTerminalVersionRef.current[targetSid] ?? 0;
+      const differsFromTracked = Boolean(
+        clientMsgId && trackedTurn?.clientMsgId && trackedTurn.clientMsgId !== clientMsgId
+      );
+      if (differsFromTracked || (startVersion !== undefined && startVersion !== terminalVersion)) {
+        // 普通终态可能没有消息 ID；排队自动推进后也可能先收到新回执，再收到新轮次事件。
+        void api.getCodeSessionState(targetSid).then((state) => {
+          if (
+            codeTerminalVersionRef.current[targetSid] !== terminalVersion ||
+            codeAgentQueueRunRef.current[targetSid] !== trackedTurn ||
+            !state?.session?.status
+          ) return;
+          setCodeSessions((prev) => prev.map((session) =>
+            session.id === targetSid ? { ...session, status: state.session.status } : session
+          ));
+          setCodeExtraSessions((prev) => {
+            const session = prev[targetSid];
+            return session
+              ? { ...prev, [targetSid]: { ...session, status: state.session.status } }
+              : prev;
+          });
+        }).catch(() => {
+          showToast('运行状态暂未同步', '请检查连接后重新打开会话查看状态');
+        });
+        return;
+      }
       setCodeConcurrentBySession((prev) => ({
         ...prev,
         [targetSid]: res.concurrentWarningCount,
       }));
-      delete codeStreamPartsRef.current[targetSid];
-      setCodeStreamBySession((prev) => ({ ...prev, [targetSid]: '' }));
-      setCodeThoughtBySession((prev) => ({ ...prev, [targetSid]: '' }));
+      if (!clientMsgId || trackedTurn?.clientMsgId !== clientMsgId) {
+        delete codeStreamPartsRef.current[targetSid];
+        setCodeStreamBySession((prev) => ({ ...prev, [targetSid]: '' }));
+        setCodeThoughtBySession((prev) => ({ ...prev, [targetSid]: '' }));
+      }
       setCodeSessions((prev) =>
         prev.map((s) =>
           s.id === targetSid
@@ -1266,7 +1405,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         )
       );
     },
-    []
+    [api, showToast]
   );
 
   const handleQueueSendError = useCallback(
@@ -1298,8 +1437,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** B2-3：刷新 worktree 状态；失败保留旧缓存 */
   const refreshCodeWorktree = useCallback(
     async (sessionId: string) => {
+      // 丢弃早于保留、合并或清理操作的慢响应。
+      const version = (codeWorktreeVersionRef.current[sessionId] ?? 0) + 1;
+      codeWorktreeVersionRef.current[sessionId] = version;
       try {
         const result = await api.getCodeWorktree(sessionId);
+        if (codeWorktreeVersionRef.current[sessionId] !== version) return;
         setCodeWorktreeBySession((prev) => ({
           ...prev,
           [sessionId]: result,
@@ -1314,8 +1457,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** B2-4：恢复动作后重新拉取消息，展示系统提示/摘要 */
   const refreshCodeMessages = useCallback(
     async (sessionId: string) => {
+      const accountVersion = codeAccountRef.current.version;
       try {
         const res = await api.listCodeMessages(sessionId);
+        if (codeAccountRef.current.version !== accountVersion) return;
         setCodeMessagesBySession((prev) => ({
           ...prev,
           [sessionId]: Array.isArray(res?.items) ? res.items : [],
@@ -1330,24 +1475,170 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** B2-4：把恢复动作结果写回横幅与会话列表 */
   const applyCodeRecovery = useCallback(
     (dto: CodeRecoveryDto) => {
+      const previous = codeRecoverySnapshotRef.current[dto.sessionId];
+      // 放弃是该会话的终态；更早的广播或查询不能重新开启恢复。
+      if (previous?.status === 'reset_required' && dto.status !== 'reset_required') {
+        return;
+      }
+      const next = dto.status === 'reset_required' && dto.handoffSummary === undefined
+        ? { ...dto, handoffSummary: previous?.handoffSummary }
+        : dto;
+      codeRecoveryVersionRef.current[dto.sessionId] =
+        (codeRecoveryVersionRef.current[dto.sessionId] ?? 0) + 1;
+      codeRecoverySnapshotRef.current[dto.sessionId] = next;
       setCodeRecoveryBySession((prev) => ({
         ...prev,
-        [dto.sessionId]: dto,
+        [dto.sessionId]: next,
       }));
       setCodeSessions((prev) =>
         prev.map((session) =>
           session.id === dto.sessionId
             ? {
                 ...session,
-                recoveryStatus: dto.status,
-                recoveryError: dto.error,
-                recoveryCheckedAt: dto.checkedAt,
+                recoveryStatus: next.status,
+                recoveryError: next.error,
+                recoveryCheckedAt: next.checkedAt,
               }
             : session
         )
       );
+      setCodeExtraSessions((prev) => {
+        const session = prev[dto.sessionId];
+        return session
+          ? { ...prev, [dto.sessionId]: {
+              ...session,
+              recoveryStatus: next.status,
+              recoveryError: next.error,
+              recoveryCheckedAt: next.checkedAt,
+            } }
+          : prev;
+      });
     },
     []
+  );
+
+  /** 恢复中/已恢复收到失败或阻断通知时，事件时间不能代表批次先后，需回读状态接口核对。 */
+  const shouldVerifyRecoveryUpdate = useCallback(
+    (previous: CodeRecoveryDto | undefined, incoming: CodeRecoveryDto) =>
+      (previous?.status === 'recovering' || previous?.status === 'recovered') &&
+      (incoming.status === 'recovery_failed' ||
+        incoming.status === 'recovery_blocked'),
+    []
+  );
+
+  /** 以当前恢复状态接口核对最新态；并发期间若已有更新或已切账号则放弃旧结果。 */
+  const syncCodeRecovery = useCallback(
+    async (
+      sessionId: string,
+      accountVersion: number,
+      options?: { notifyOnError?: boolean }
+    ): Promise<CodeRecoveryDto | null> => {
+      if (codeAccountRef.current.version !== accountVersion) return null;
+      const readVersion = (codeRecoveryVersionRef.current[sessionId] ?? 0) + 1;
+      codeRecoveryVersionRef.current[sessionId] = readVersion;
+      let settled = false;
+      const task = (async (): Promise<CodeRecoveryDto | null> => {
+        try {
+          const current = await api.getCodeRecovery(sessionId);
+          if (codeAccountRef.current.version !== accountVersion) return null;
+          if (codeRecoveryVersionRef.current[sessionId] === readVersion) {
+            if (current) {
+              applyCodeRecovery(current);
+            }
+            return codeRecoverySnapshotRef.current[sessionId] ?? null;
+          }
+          const newerSync = codeRecoverySyncPromiseRef.current[sessionId];
+          if (
+            newerSync &&
+            newerSync.version === codeRecoveryVersionRef.current[sessionId]
+          ) {
+            const latest = await newerSync.promise;
+            if (codeAccountRef.current.version !== accountVersion) return null;
+            if (
+              !latest &&
+              options?.notifyOnError &&
+              codeRecoveryVersionRef.current[sessionId] === newerSync.version
+            ) {
+              showToast('恢复状态暂未同步', '请稍后查看原会话');
+            }
+            return latest;
+          }
+          return codeRecoverySnapshotRef.current[sessionId] ?? null;
+        } catch {
+          if (codeAccountRef.current.version !== accountVersion) return null;
+          const newerSync = codeRecoverySyncPromiseRef.current[sessionId];
+          if (
+            newerSync &&
+            newerSync.version === codeRecoveryVersionRef.current[sessionId]
+          ) {
+            const latest = await newerSync.promise;
+            if (codeAccountRef.current.version !== accountVersion) return null;
+            if (
+              !latest &&
+              options?.notifyOnError &&
+              codeRecoveryVersionRef.current[sessionId] === newerSync.version
+            ) {
+              showToast('恢复状态暂未同步', '请稍后查看原会话');
+            }
+            return latest;
+          }
+          if (
+            options?.notifyOnError &&
+            codeRecoveryVersionRef.current[sessionId] === readVersion
+          ) {
+            showToast('恢复状态暂未同步', '请稍后查看原会话');
+          }
+          return null;
+        } finally {
+          settled = true;
+          if (
+            codeRecoverySyncPromiseRef.current[sessionId]?.version === readVersion
+          ) {
+            delete codeRecoverySyncPromiseRef.current[sessionId];
+          }
+        }
+      })();
+      if (!settled) {
+        codeRecoverySyncPromiseRef.current[sessionId] = {
+          version: readVersion,
+          promise: task,
+        };
+      }
+      return task;
+    },
+    [api, applyCodeRecovery, showToast]
+  );
+
+  /** 动作响应与实时广播交错时，以较新的状态或重新读取结果为准。 */
+  const resolveRecoveryAction = useCallback(
+    async (dto: CodeRecoveryDto, actionVersion: number, accountVersion: number) => {
+      const sid = dto.sessionId;
+      if (codeAccountRef.current.version !== accountVersion) return null;
+      const latest = codeRecoverySnapshotRef.current[sid];
+      if (latest?.status === 'reset_required' && dto.status !== 'reset_required') {
+        return latest;
+      }
+      if (shouldVerifyRecoveryUpdate(latest, dto)) {
+        return syncCodeRecovery(sid, accountVersion, { notifyOnError: true });
+      }
+      if (latest && codeRecoveryVersionRef.current[sid] !== actionVersion) {
+        if (latest.status === dto.status) return latest;
+        const latestTime = latest.checkedAt ? Date.parse(latest.checkedAt) : NaN;
+        const resultTime = dto.checkedAt ? Date.parse(dto.checkedAt) : NaN;
+        if (Number.isFinite(latestTime) && Number.isFinite(resultTime)) {
+          if (latestTime > resultTime) return latest;
+          if (resultTime > latestTime) {
+            applyCodeRecovery(dto);
+            return codeRecoverySnapshotRef.current[sid];
+          }
+        }
+        // 时间相同或缺失时重读，不猜测哪条消息更新。
+        return syncCodeRecovery(sid, accountVersion, { notifyOnError: true });
+      }
+      applyCodeRecovery(dto);
+      return codeRecoverySnapshotRef.current[sid];
+    },
+    [applyCodeRecovery, shouldVerifyRecoveryUpdate, syncCodeRecovery]
   );
 
   // S3：运行中默认排队；当前轮次正常结束后按 FIFO 自动发送队首
@@ -1467,8 +1758,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
       setCodeDraftProjectId(null);
       setCodeDraftAgentId(null);
       setCodeDraftRuntimeKind(null);
+      setCodeDraftInitialContent('');
       setActiveCodeSessionId(created.id);
       navigate('/code');
+      const rollbackSend = beginDirectCodeSend(created.id, params.clientMsgId);
       try {
         const res = await api.sendCodeMessage(created.id, {
           content: params.content,
@@ -1478,6 +1771,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         applyCodeSendSuccess(created.id, res, params.workflowSkill);
         await refreshCodeWorkspace();
       } catch (err) {
+        rollbackSend();
         setCodeErrorBySession((prev) => ({
           ...prev,
           [created.id]:
@@ -1487,7 +1781,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }));
       }
     },
-    [api, navigate, refreshCodeWorkspace, applyCodeSendSuccess]
+    [api, navigate, refreshCodeWorkspace, applyCodeSendSuccess, beginDirectCodeSend]
   );
 
   // 仅在 userId 真实变化（登出或切号）时清空全部用户态缓存；同账号静默续期/冷启动核验绝不误清草稿与流式回复
@@ -1522,6 +1816,16 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeMessagesBySession({});
     setCodeRecoveryBySession({});
     setCodeRecoveryBusy(false);
+    codeRecoveryVersionRef.current = {};
+    codeRecoverySnapshotRef.current = {};
+    codeRecoverySyncPromiseRef.current = {};
+    setCodeWorktreeBusyBySession({});
+    codeWorktreeVersionRef.current = {};
+    codeAgentQueueRunRef.current = {};
+    codeRetiredQueueRunsRef.current = {};
+    codeSettledMessageIdsRef.current = {};
+    codeTerminalVersionRef.current = {};
+    codeSendStartVersionsRef.current = {};
     setCodeApprovals([]);
     setCodeRules([]);
     setCodeWorkflowSkills(BUILTIN_WORKFLOW_SKILLS);
@@ -1536,6 +1840,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeDraftProjectId(null);
     setCodeDraftAgentId(null);
     setCodeDraftRuntimeKind(null);
+    setCodeDraftInitialContent('');
     setAddWorkspaceOpen(false);
     setBackupFailedAlert(null);
     settledStreamIdRef.current = {};
@@ -1615,6 +1920,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     if (!userId || !isOwnerRole || !activeCodeSessionId) return;
     let active = true;
     const sessionId = activeCodeSessionId;
+    const recoveryVersion = (codeRecoveryVersionRef.current[sessionId] ?? 0) + 1;
+    codeRecoveryVersionRef.current[sessionId] = recoveryVersion;
     api
       .listCodeMessages(sessionId)
       .then((res) => {
@@ -1648,14 +1955,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
     api
       .getCodeRecovery(sessionId)
       .then((dto) => {
-        if (!active || !dto) return;
-        setCodeRecoveryBySession((prev) => ({ ...prev, [sessionId]: dto }));
+        if (!active || !dto || codeRecoveryVersionRef.current[sessionId] !== recoveryVersion) return;
+        applyCodeRecovery(dto);
       })
       .catch(() => undefined);
     return () => {
       active = false;
     };
-  }, [api, userId, isOwnerRole, activeCodeSessionId]);
+  }, [api, userId, isOwnerRole, activeCodeSessionId, applyCodeRecovery]);
 
   // B2-6：子会话不进入主列表；选中未知 id 时按 id 拉取并缓存，避免回落到草稿页
   useEffect(() => {
@@ -2153,20 +2460,16 @@ export function AppContent({ initialPath }: AppRouterProps) {
             accountHash:
               typeof p.accountHash === 'string' ? p.accountHash : null,
             checkedAt: typeof p.checkedAt === 'string' ? p.checkedAt : null,
+            ...(typeof p.handoffSummary === 'string'
+              ? { handoffSummary: p.handoffSummary }
+              : {}),
           };
-          setCodeRecoveryBySession((prev) => ({ ...prev, [sid]: dto }));
-          setCodeSessions((prev) =>
-            prev.map((session) =>
-              session.id === sid
-                ? {
-                    ...session,
-                    recoveryStatus: dto.status,
-                    recoveryError: dto.error,
-                    recoveryCheckedAt: dto.checkedAt,
-                  }
-                : session
-            )
-          );
+          const previous = codeRecoverySnapshotRef.current[sid];
+          if (shouldVerifyRecoveryUpdate(previous, dto)) {
+            void syncCodeRecovery(sid, codeAccountRef.current.version);
+          } else {
+            applyCodeRecovery(dto);
+          }
         }
       } else if (isOwnerRole && event.type === 'code.subagent.updated') {
         const parentSessionId =
@@ -2207,7 +2510,70 @@ export function AppContent({ initialPath }: AppRouterProps) {
             typeof statusPayload?.code === 'string'
               ? statusPayload.code
               : '';
+          const runId = typeof p.runId === 'string' ? p.runId : null;
+          const clientMsgId =
+            typeof statusPayload?.clientMsgId === 'string'
+              ? statusPayload.clientMsgId
+              : typeof p.clientMsgId === 'string'
+                ? p.clientMsgId
+                : undefined;
+          const trackedQueue = codeAgentQueueRunRef.current[sid];
+          const isQueueClosure =
+            queueCode === 'AGENT_STARTED' ||
+            queueCode === 'AGENT_QUEUE_CANCELLED' ||
+            queueCode === 'AGENT_QUEUE_FULL' ||
+            queueCode === 'AGENT_QUEUE_EXPIRED';
+          const isTerminal = kind === 'done' || kind === 'error';
+          const wasRetiredQueueRun = Boolean(
+            runId && codeRetiredQueueRunsRef.current[sid]?.has(runId)
+          );
+          const matchesTrackedTurn = Boolean(
+            trackedQueue &&
+              (!runId || trackedQueue.runId === runId ||
+                (clientMsgId && trackedQueue.clientMsgId === clientMsgId))
+          );
+          if (isQueueClosure) retireCodeQueueRun(sid, runId);
+          if (
+            queueCode === 'AGENT_QUEUED' &&
+            wasRetiredQueueRun
+          ) return;
+          const terminalClientMsgId = clientMsgId ??
+            (matchesTrackedTurn ? trackedQueue?.clientMsgId : undefined);
+          if (isTerminal) {
+            codeTerminalVersionRef.current[sid] = (codeTerminalVersionRef.current[sid] ?? 0) + 1;
+          }
+          if (isTerminal && terminalClientMsgId) {
+            const settled = codeSettledMessageIdsRef.current[sid] ?? new Set<string>();
+            settled.add(terminalClientMsgId);
+            if (settled.size > 100) {
+              const oldest = settled.values().next().value;
+              if (oldest) settled.delete(oldest);
+            }
+            codeSettledMessageIdsRef.current[sid] = settled;
+          }
+          if (
+            isTerminal && runId && trackedQueue && trackedQueue.runId !== runId &&
+            wasRetiredQueueRun
+          ) {
+            // 已被新轮次替换的旧终态不能清掉新轮次正文或触发其队列派发。
+            return;
+          }
+          if (
+            isQueueClosure &&
+            ((trackedQueue?.runId && runId && trackedQueue.runId !== runId) ||
+              (trackedQueue?.clientMsgId && clientMsgId &&
+                trackedQueue.clientMsgId !== clientMsgId))
+          ) {
+            // Hub 仍可能广播旧轮次的终态，不能让它结束当前排队轮次。
+            return;
+          }
           if (queueCode === 'AGENT_QUEUED') {
+            if (
+              trackedQueue?.seq !== undefined &&
+              seq !== undefined &&
+              seq < trackedQueue.seq
+            ) return;
+            codeAgentQueueRunRef.current[sid] = { runId, clientMsgId, seq };
             const position =
               typeof statusPayload?.position === 'number'
                 ? statusPayload.position
@@ -2220,20 +2586,47 @@ export function AppContent({ initialPath }: AppRouterProps) {
               ...prev,
               [sid]: { position, queueLength },
             }));
-          } else if (queueCode === 'AGENT_QUEUE_FULL') {
-            const queueLength =
-              typeof statusPayload?.queueLength === 'number'
-                ? statusPayload.queueLength
-                : 5;
-            setCodeAgentQueueBySession((prev) => ({
-              ...prev,
-              [sid]: { position: null, queueLength, full: true },
-            }));
-          } else if (
-            queueCode === 'AGENT_STARTED' ||
-            queueCode === 'AGENT_QUEUE_CANCELLED' ||
-            queueCode === 'AGENT_QUEUE_EXPIRED'
-          ) {
+            setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
+          } else if (isQueueClosure) {
+            if (queueCode === 'AGENT_STARTED') {
+              // 开始后仍保存轮次归属，防止旧排队项的迟到终态误结束它。
+              codeAgentQueueRunRef.current[sid] = { runId, clientMsgId, seq };
+            } else {
+              delete codeAgentQueueRunRef.current[sid];
+            }
+            setCodeAgentQueueBySession((prev) => {
+              if (!(sid in prev)) return prev;
+              const next = { ...prev };
+              delete next[sid];
+              return next;
+            });
+            if (
+              kind === 'error' &&
+              (queueCode === 'AGENT_QUEUE_FULL' ||
+                queueCode === 'AGENT_QUEUE_EXPIRED')
+            ) {
+              // 队满和过期都是终态，不应继续显示“运行中”。
+              setCodeSessions((prev) =>
+                prev.map((session) =>
+                  session.id === sid ? { ...session, status: 'failed' } : session
+                )
+              );
+              setCodeExtraSessions((prev) => {
+                const session = prev[sid];
+                return session
+                  ? { ...prev, [sid]: { ...session, status: 'failed' } }
+                  : prev;
+              });
+              setCodeErrorBySession((prev) => ({
+                ...prev,
+                [sid]: queueCode === 'AGENT_QUEUE_FULL'
+                  ? 'agy 队列已满，前面还有 5 个任务等待，请稍后再试。'
+                  : '等待超时，已取消，请重新发送。',
+              }));
+            }
+          } else if (isTerminal && matchesTrackedTurn) {
+            // 普通终态也要释放当前排队身份；缺 runId 的旧帧沿用当前身份。
+            delete codeAgentQueueRunRef.current[sid];
             setCodeAgentQueueBySession((prev) => {
               if (!(sid in prev)) return prev;
               const next = { ...prev };
@@ -2550,7 +2943,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
     navigate,
     flushQueuedCodeSend,
     applyCodeQueueServerStatus,
+    applyCodeRecovery,
+    shouldVerifyRecoveryUpdate,
+    syncCodeRecovery,
     refreshCodeSubagents,
+    retireCodeQueueRun,
   ]);
 
   // M1 S4：重连/回前台后先拉状态快照，再按 seq 补事件与待决卡；对账期间置 syncing 暂停发送
@@ -3172,6 +3569,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               draftProjectId={codeDraftProjectId}
               draftAgentId={codeDraftAgentId}
               draftRuntimeKind={codeDraftRuntimeKind}
+              draftInitialContent={codeDraftInitialContent}
               onAddWorkspace={handleOpenAddWorkspace}
               onCreateDraftSession={handleCreateDraftSession}
               onManageModelVisibility={() => navigate('/settings')}
@@ -3241,6 +3639,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   throw new Error('WS_NOT_ONLINE');
                 }
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
+                const rollbackSend = beginDirectCodeSend(sid, clientMsgId);
                 try {
                   const res = await api.sendCodeMessage(sid, {
                     content,
@@ -3250,6 +3649,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   });
                   applyCodeSendSuccess(sid, res, activeSkill);
                 } catch (err) {
+                  rollbackSend();
                   setCodeErrorBySession((prev) => ({
                     ...prev,
                     [sid]:
@@ -3289,11 +3689,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 const retrySkill =
                   lastUserMessage.workflowSkill ?? activeSkill;
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
+                const clientMsgId = makeRetryMsgId();
+                const rollbackSend = beginDirectCodeSend(sid, clientMsgId);
                 try {
                   const res = await api.sendCodeMessage(sid, {
                     content: lastUserMessage.content,
                     workflowSkill: retrySkill,
-                    clientMsgId: makeRetryMsgId(),
+                    clientMsgId,
                     attachments: lastUserMessage.attachments,
                   });
                   applyCodeSendSuccess(sid, res, retrySkill);
@@ -3302,6 +3704,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     '会按原任务重新执行；已执行的操作不会自动撤销'
                   );
                 } catch (err) {
+                  rollbackSend();
                   const message =
                     err instanceof ApiClientError
                       ? err.userMessage
@@ -3318,6 +3721,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }
               onQueueSend={(content, clientMsgId, attachments) => {
                 if (!sid) return;
+                recordCodeSendStart(sid, clientMsgId);
                 codeSendQueue.enqueue(sid, {
                   content,
                   clientMsgId,
@@ -3374,69 +3778,160 @@ export function AppContent({ initialPath }: AppRouterProps) {
               recoveryBusy={codeRecoveryBusy}
               onConfirmRecovery={() => {
                 if (!sid) return;
+                const accountVersion = codeAccountRef.current.version;
+                const actionVersion = (codeRecoveryVersionRef.current[sid] ?? 0) + 1;
+                codeRecoveryVersionRef.current[sid] = actionVersion;
                 setCodeRecoveryBusy(true);
                 void api
                   .confirmCodeRecovery(sid)
-                  .then((dto) => {
-                    applyCodeRecovery(dto);
+                  .then(async (dto) => {
+                    if (codeAccountRef.current.version !== accountVersion) return;
+                    const current = await resolveRecoveryAction(dto, actionVersion, accountVersion);
+                    if (!current || codeAccountRef.current.version !== accountVersion) return;
                     void refreshCodeMessages(sid);
-                    showToast('已确认继续恢复原生会话');
+                    showToast(
+                      current.status === 'recovered'
+                        ? '原生会话已恢复'
+                        : current.status === 'recovering'
+                          ? '正在恢复原生会话'
+                          : current.status === 'recovery_blocked'
+                            ? '账号不一致，已暂停恢复'
+                            : current.status === 'reset_required'
+                              ? '已放弃恢复'
+                              : '恢复失败，请查看提示'
+                    );
                   })
                   .catch((err: unknown) => {
+                    if (codeAccountRef.current.version !== accountVersion) return;
+                    if (codeRecoveryVersionRef.current[sid] !== actionVersion) return;
                     showToast(
                       err instanceof ApiClientError
                         ? err.userMessage
                         : '恢复失败，请稍后重试'
                     );
                   })
-                  .finally(() => setCodeRecoveryBusy(false));
+                  .finally(() => {
+                    if (codeAccountRef.current.version === accountVersion) setCodeRecoveryBusy(false);
+                  });
               }}
               onRetryRecovery={() => {
                 if (!sid) return;
+                const accountVersion = codeAccountRef.current.version;
+                const actionVersion = (codeRecoveryVersionRef.current[sid] ?? 0) + 1;
+                codeRecoveryVersionRef.current[sid] = actionVersion;
                 setCodeRecoveryBusy(true);
                 void api
                   .retryCodeRecovery(sid)
-                  .then((dto) => {
-                    applyCodeRecovery(dto);
+                  .then(async (dto) => {
+                    if (codeAccountRef.current.version !== accountVersion) return;
+                    const current = await resolveRecoveryAction(dto, actionVersion, accountVersion);
+                    if (!current || codeAccountRef.current.version !== accountVersion) return;
                     void refreshCodeMessages(sid);
                     showToast(
-                      dto.status === 'recovered'
+                      current.status === 'recovered'
                         ? '原生会话已恢复'
-                        : dto.status === 'recovery_blocked'
+                        : current.status === 'recovering'
+                          ? '正在恢复原生会话'
+                          : current.status === 'recovery_blocked'
                           ? '账号不一致，已暂停恢复'
-                          : '恢复失败，请查看提示'
+                          : current.status === 'reset_required'
+                            ? '已放弃恢复'
+                            : '恢复失败，请查看提示'
                     );
                   })
                   .catch((err: unknown) => {
+                    if (codeAccountRef.current.version !== accountVersion) return;
+                    if (codeRecoveryVersionRef.current[sid] !== actionVersion) return;
                     showToast(
                       err instanceof ApiClientError
                         ? err.userMessage
                         : '恢复失败，请稍后重试'
                     );
                   })
-                  .finally(() => setCodeRecoveryBusy(false));
+                  .finally(() => {
+                    if (codeAccountRef.current.version === accountVersion) setCodeRecoveryBusy(false);
+                  });
               }}
               onAbandonRecovery={() => {
                 if (!sid) return;
+                const accountVersion = codeAccountRef.current.version;
+                const isOriginalAccount = () =>
+                  codeAccountRef.current.version === accountVersion;
+                const originViewVersion = codeViewRef.current.version;
+                const isOriginalView = () =>
+                  codeViewRef.current.version === originViewVersion &&
+                  codeViewRef.current.sessionId === sid &&
+                  !codeViewRef.current.draftOpen &&
+                  codeViewRef.current.pathname.startsWith('/code');
+                codeRecoveryVersionRef.current[sid] =
+                  (codeRecoveryVersionRef.current[sid] ?? 0) + 1;
                 setCodeRecoveryBusy(true);
                 void api
                   .abandonCodeRecovery(sid)
-                  .then((dto) => {
+                  .then(async (dto) => {
+                    if (!isOriginalAccount()) return;
                     applyCodeRecovery(dto);
                     void refreshCodeMessages(sid);
-                    showToast('已放弃恢复，摘要已写入聊天记录');
+                    if (dto.status !== 'reset_required') {
+                      showToast('恢复状态已变化', '请查看原会话的最新状态');
+                      return;
+                    }
+                    if (!isOriginalView()) {
+                      showToast('已放弃恢复', '可返回原会话新建并带摘要');
+                      return;
+                    }
+                    // 旧服务端未返回摘要时，先保留已加载的消息；尚未加载则补读。
+                    let oldMessages = codeMessagesBySessionRef.current[sid];
+                    if (!dto.handoffSummary?.trim() && oldMessages === undefined) {
+                      try {
+                        const result = await api.listCodeMessages(sid);
+                        if (!isOriginalAccount()) return;
+                        oldMessages = Array.isArray(result.items) ? result.items : [];
+                      } catch {
+                        if (!isOriginalAccount()) return;
+                        showToast('读取旧会话摘要失败', '放弃已成功，聊天记录已保留，请稍后重试');
+                        return;
+                      }
+                    }
+                    const summary = dto.handoffSummary?.trim()
+                      ? dto.handoffSummary
+                      : (oldMessages ?? [])
+                          .slice(-20)
+                          .map((message) => message.content.trim())
+                          .filter(Boolean)
+                          .join('\n')
+                          .slice(0, 4000);
+                    if (!isOriginalView()) {
+                      showToast('已放弃恢复', '可返回原会话新建并带摘要');
+                      return;
+                    }
+                    setCodeDraftProjectId(activeCodeSession?.projectId ?? null);
+                    setCodeDraftAgentId(activeCodeSession?.agentId ?? null);
+                    setCodeDraftRuntimeKind(activeCodeSession?.runtimeKind ?? null);
+                    setCodeDraftInitialContent(summary);
+                    setCodeDraftOpen(true);
+                    showToast(
+                      '已打开新会话草稿',
+                      summary ? '请确认摘要后再发送' : '旧会话暂无可用摘要，请输入任务后发送'
+                    );
                   })
                   .catch((err: unknown) => {
+                    if (!isOriginalAccount()) return;
                     showToast(
                       err instanceof ApiClientError
                         ? err.userMessage
                         : '放弃恢复失败，请稍后重试'
                     );
                   })
-                  .finally(() => setCodeRecoveryBusy(false));
+                  .finally(() => {
+                    if (isOriginalAccount()) setCodeRecoveryBusy(false);
+                  });
               }}
               onDismissRecovery={() => {
                 if (!sid) return;
+                codeRecoveryVersionRef.current[sid] =
+                  (codeRecoveryVersionRef.current[sid] ?? 0) + 1;
+                delete codeRecoverySnapshotRef.current[sid];
                 setCodeRecoveryBySession((prev) => {
                   const next = { ...prev };
                   delete next[sid];
@@ -3444,14 +3939,40 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 });
               }}
               worktree={sid ? codeWorktreeBySession[sid] ?? null : null}
+              worktreeBusy={sid ? Boolean(codeWorktreeBusyBySession[sid]) : false}
               onRefreshWorktree={() => {
                 if (sid) void refreshCodeWorktree(sid);
               }}
+              onKeepWorktree={(keep) => {
+                if (!sid || codeWorktreeBusyBySession[sid]) return;
+                codeWorktreeVersionRef.current[sid] =
+                  (codeWorktreeVersionRef.current[sid] ?? 0) + 1;
+                setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: true }));
+                void api
+                  .keepCodeWorktree(sid, keep)
+                  .then(async (res) => {
+                    setCodeWorktreeBySession((prev) => ({ ...prev, [sid]: res.worktree }));
+                    await refreshCodeWorktree(sid);
+                    showToast(keep ? '已保留隔离目录' : '已取消保留隔离目录');
+                  })
+                  .catch((err: unknown) => {
+                    showToast(
+                      '保留设置失败',
+                      err instanceof ApiClientError ? err.userMessage : '请稍后重试'
+                    );
+                  })
+                  .finally(() => {
+                    setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: false }));
+                  });
+              }}
               onMergeWorktree={() => {
-                if (!sid) return;
+                if (!sid || codeWorktreeBusyBySession[sid]) return;
+                codeWorktreeVersionRef.current[sid] =
+                  (codeWorktreeVersionRef.current[sid] ?? 0) + 1;
+                setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: true }));
                 void api
                   .mergeCodeWorktree(sid)
-                  .then((res) => {
+                  .then(async (res) => {
                     if (res.merged) {
                       showToast(
                         '已合并回主分支',
@@ -3467,37 +3988,46 @@ export function AppContent({ initialPath }: AppRouterProps) {
                           : res.error ?? '请检查主项目状态'
                       );
                     }
-                    void refreshCodeWorktree(sid);
+                    await refreshCodeWorktree(sid);
                     void refreshCodeWorkspace();
                   })
-                  .catch((err) => {
+                  .catch(async (err: unknown) => {
                     showToast(
                       '合并失败',
                       err instanceof Error ? err.message : '请检查主项目状态'
                     );
-                    void refreshCodeWorktree(sid);
+                    await refreshCodeWorktree(sid);
+                  })
+                  .finally(() => {
+                    setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: false }));
                   });
               }}
               onCleanupWorktree={() => {
-                if (!sid) return;
+                if (!sid || codeWorktreeBusyBySession[sid]) return;
+                codeWorktreeVersionRef.current[sid] =
+                  (codeWorktreeVersionRef.current[sid] ?? 0) + 1;
+                setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: true }));
                 void api
                   .cleanupCodeWorktree(sid)
-                  .then((res) => {
+                  .then(async (res) => {
                     showToast(
                       res.removed ? '已清理 worktree' : 'worktree 已保留',
                       res.removed
                         ? '分支与目录已删除'
                         : res.reasons.join('；') || '仍有风险，未删除'
                     );
-                    void refreshCodeWorktree(sid);
+                    await refreshCodeWorktree(sid);
                     void refreshCodeWorkspace();
                   })
-                  .catch((err) => {
+                  .catch(async (err: unknown) => {
                     showToast(
                       '清理失败',
                       err instanceof Error ? err.message : '请稍后重试'
                     );
-                    void refreshCodeWorktree(sid);
+                    await refreshCodeWorktree(sid);
+                  })
+                  .finally(() => {
+                    setCodeWorktreeBusyBySession((prev) => ({ ...prev, [sid]: false }));
                   });
               }}
               onAbort={async () => {

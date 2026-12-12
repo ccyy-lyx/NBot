@@ -100,7 +100,11 @@ describe('B2-2 Code 会话活动徽标', () => {
         workerOnline
       />
     );
-    expect(screen.getByLabelText('agy 排队第 2 位')).toBeInTheDocument();
+    const badge = screen.getByLabelText('agy 排队第 2 位');
+    expect(badge).toBeInTheDocument();
+    // 排队提示沿用深浅主题各自的警示色，避免深色模式出现浅色底。
+    expect(badge.getAttribute('style')).toContain('var(--warn-bg)');
+    expect(badge.getAttribute('style')).toContain('var(--warn-text)');
   });
 
   it('等待子任务的会话显示等待中徽标', () => {

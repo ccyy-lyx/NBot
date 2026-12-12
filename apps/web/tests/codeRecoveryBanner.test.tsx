@@ -22,6 +22,51 @@ afterEach(() => {
 });
 
 describe('B2-4 CodeRecoveryBanner', () => {
+  it('断线后待恢复时显示说明，允许重试或确认放弃并新建', () => {
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const onRetry = vi.fn();
+    const onAbandon = vi.fn();
+    render(
+      <CodeRecoveryBanner
+        recovery={recovery({ status: 'pending' })}
+        onRetry={onRetry}
+        onAbandon={onAbandon}
+      />
+    );
+    expect(screen.getByText(/断线.*待恢复校验/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '重试恢复' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '放弃并新建' }));
+    expect(onAbandon).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '放弃并新建' }));
+    expect(onAbandon).toHaveBeenCalledTimes(1);
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/草稿.*摘要/));
+  });
+
+  it('恢复操作进行中，待恢复状态的操作不能重复触发', () => {
+    const onRetry = vi.fn();
+    const onAbandon = vi.fn();
+    render(
+      <CodeRecoveryBanner
+        recovery={recovery({ status: 'pending' })}
+        busy
+        onRetry={onRetry}
+        onAbandon={onAbandon}
+      />
+    );
+    expect(screen.getByRole('button', { name: '重试恢复' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '放弃并新建' })).toBeDisabled();
+  });
+
+  it('待恢复时保留并显示服务端说明的阻断原因', () => {
+    render(
+      <CodeRecoveryBanner
+        recovery={recovery({ status: 'pending', error: '主力电脑离线，无法恢复' })}
+      />
+    );
+    expect(screen.getByText(/主力电脑离线，无法恢复/)).toBeInTheDocument();
+  });
+
   it('恢复中只展示进度，不提供操作', () => {
     render(<CodeRecoveryBanner recovery={recovery()} />);
     expect(screen.getByText('正在恢复上次原生会话…')).toBeInTheDocument();
@@ -86,5 +131,23 @@ describe('B2-4 CodeRecoveryBanner', () => {
       vi.advanceTimersByTime(4000);
     });
     expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('已放弃的会话保留摘要接力入口，等待主人主动打开草稿', () => {
+    vi.useFakeTimers();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const onDismiss = vi.fn();
+    const onAbandon = vi.fn();
+    render(
+      <CodeRecoveryBanner
+        recovery={recovery({ status: 'reset_required' })}
+        onDismiss={onDismiss}
+        onAbandon={onAbandon}
+      />
+    );
+    act(() => vi.advanceTimersByTime(5000));
+    expect(onDismiss).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '新建并带摘要' }));
+    expect(onAbandon).toHaveBeenCalledTimes(1);
   });
 });

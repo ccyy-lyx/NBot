@@ -467,7 +467,7 @@ export function CodeWorkspaceList({
                                 style={{
                                   backgroundColor:
                                     queue && !queue.full
-                                      ? 'var(--amber, #D97706)'
+                                      ? 'var(--warn-text)'
                                       : statusDotColor(session.status),
                                 }}
                               />
@@ -484,8 +484,8 @@ export function CodeWorkspaceList({
                                   aria-label="等待子任务"
                                   style={{
                                     backgroundColor:
-                                      'var(--amber-soft, #fef3c7)',
-                                    color: 'var(--orange, #b45309)',
+                                      'var(--warn-bg)',
+                                    color: 'var(--warn-text)',
                                   }}
                                 >
                                   等待中
@@ -532,10 +532,10 @@ export function CodeWorkspaceList({
                                   style={{
                                     backgroundColor: queue.full
                                       ? 'var(--red-soft, #fee2e2)'
-                                      : 'var(--amber-soft, #fef3c7)',
+                                      : 'var(--warn-bg)',
                                     color: queue.full
                                       ? 'var(--red)'
-                                      : 'var(--amber, #b45309)',
+                                      : 'var(--warn-text)',
                                   }}
                                 >
                                   {queue.full

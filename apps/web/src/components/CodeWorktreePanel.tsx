@@ -1,7 +1,7 @@
 /**
- * B2-3：会话级 worktree 面板（状态 / 合并 / 清理）。
+ * B2-3：会话级 worktree 面板（状态 / 合并 / 保留 / 清理）。
  */
-import { FolderGit2, GitBranch, GitMerge, RefreshCw, Trash2 } from 'lucide-react';
+import { Bookmark, FolderGit2, GitBranch, GitMerge, RefreshCw, Trash2 } from 'lucide-react';
 import type { CodeWorktreeStatusDto } from '@nbot/shared';
 
 const STATUS_LABEL: Record<CodeWorktreeStatusDto['status'], string> = {
@@ -35,6 +35,7 @@ export interface CodeWorktreePanelProps {
   busy?: boolean;
   onRefresh?: () => void;
   onMerge?: () => void;
+  onKeep?: (keep: boolean) => void;
   onCleanup?: () => void;
 }
 
@@ -43,6 +44,7 @@ export function CodeWorktreePanel({
   busy = false,
   onRefresh,
   onMerge,
+  onKeep,
   onCleanup,
 }: CodeWorktreePanelProps) {
   const worktree = {
@@ -75,7 +77,7 @@ export function CodeWorktreePanel({
         </span>
         {worktree.branch ? (
           <span
-            className="text-[10px] inline-flex items-center gap-1"
+            className="text-[10px] inline-flex items-center gap-1 min-w-0 break-all"
             style={{ color: 'var(--muted)' }}
           >
             <GitBranch size={10} />
@@ -104,6 +106,11 @@ export function CodeWorktreePanel({
           {worktree.path}
         </div>
       ) : null}
+      {active && worktree.keep ? (
+        <div className="text-[10.5px]" style={{ color: 'var(--muted)' }}>
+          已保留（合并后不自动清理）
+        </div>
+      ) : null}
       {worktree.dirtyFiles.length > 0 ? (
         <div className="text-[10.5px]" style={{ color: 'var(--orange, #b45309)' }}>
           未提交 {worktree.dirtyFiles.length} 个文件
@@ -115,7 +122,7 @@ export function CodeWorktreePanel({
         </div>
       ) : null}
       {worktree.conflictFiles.length > 0 ? (
-        <div className="text-[10.5px]" style={{ color: 'var(--red)' }}>
+        <div className="text-[10.5px] break-all" style={{ color: 'var(--red)' }}>
           冲突：{worktree.conflictFiles.slice(0, 6).join('、')}
           {worktree.conflictFiles.length > 6 ? ' 等' : ''}
         </div>
@@ -152,6 +159,19 @@ export function CodeWorktreePanel({
               合并回主分支
             </button>
           ) : null}
+          {onKeep ? (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-[10.5px] px-2 py-1 rounded-full border font-semibold cursor-pointer"
+              style={{ borderColor: 'var(--border)', backgroundColor: 'var(--card-bg)' }}
+              disabled={busy}
+              aria-pressed={Boolean(worktree.keep)}
+              onClick={() => onKeep(!worktree.keep)}
+            >
+              <Bookmark size={11} />
+              {worktree.keep ? '取消保留' : '保留'}
+            </button>
+          ) : null}
           {onCleanup ? (
             <button
               type="button"
@@ -164,7 +184,7 @@ export function CodeWorktreePanel({
               onClick={() => {
                 if (
                   window.confirm(
-                    '清理会删除该 worktree 与分支；有未提交/未合并/被引用时会保留。继续？'
+                    `${worktree.keep ? '当前目录已标记保留；手动清理仍会尝试删除。' : ''}清理会删除该 worktree 与分支；有未提交/未合并/被引用时会保留。继续？`
                   )
                 ) {
                   onCleanup();

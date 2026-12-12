@@ -114,4 +114,33 @@ describe('B2-1 CodeSubagentPanel', () => {
     const { container } = render(<CodeSubagentPanel runs={[]} />);
     expect(container).toBeEmptyDOMElement();
   });
+
+  it('等待审批与回答使用可随深浅色切换的警示色', () => {
+    render(
+      <CodeSubagentPanel
+        waiting
+        runs={[
+          run({ id: 'approval', status: 'waiting_approval' }),
+          run({ id: 'question', status: 'waiting_question' }),
+        ]}
+      />
+    );
+    for (const label of ['等待审批', '等待回答', '完成后自动继续']) {
+      const style = screen.getByText(label).getAttribute('style');
+      expect(style).toContain('var(--warn-bg)');
+      expect(style).toContain('var(--warn-text)');
+    }
+  });
+
+  it('隔离失败回退主目录时清楚显示未隔离，不误称独立目录', () => {
+    const { rerender } = render(
+      <CodeSubagentPanel runs={[run({ writable: true, worktreeFallback: true })]} />
+    );
+    expect(screen.getByText(/未隔离（已回退主目录）/)).toBeInTheDocument();
+    expect(screen.queryByText(/独立 worktree/)).not.toBeInTheDocument();
+
+    rerender(<CodeSubagentPanel runs={[run({ writable: true, worktreeFallback: false })]} />);
+    expect(screen.getByText(/独立 worktree/)).toBeInTheDocument();
+    expect(screen.queryByText(/未隔离（已回退主目录）/)).not.toBeInTheDocument();
+  });
 });

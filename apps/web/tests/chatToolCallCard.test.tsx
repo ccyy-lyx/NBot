@@ -54,10 +54,43 @@ describe('B1-4 S5 Chat 工具调用卡', () => {
         name: '工具调用 天气服务 get_weather，失败',
       })
     );
-    expect(screen.getByText('错误码：MCP_TOOL_ERROR')).toBeInTheDocument();
+    expect(screen.getByText('工具调用失败，请稍后重试。')).toBeInTheDocument();
+    expect(screen.queryByText(/MCP_TOOL_ERROR/)).not.toBeInTheDocument();
 
     rerender(<ChatToolCallCard call={{ ...base, status: 'denied' }} />);
     expect(screen.getByText('未授权')).toBeInTheDocument();
+  });
+
+  it('失败时优先显示受控中文预览，不显示内部错误码', () => {
+    render(
+      <ChatToolCallCard
+        call={{
+          ...base,
+          status: 'error',
+          errorCode: 'MCP_TOOL_ERROR',
+          resultPreview: '工具返回业务失败，未获取到有效结果。',
+        }}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: '工具调用 天气服务 get_weather，失败' }));
+    expect(screen.getByText('工具返回业务失败，未获取到有效结果。')).toBeInTheDocument();
+    expect(screen.queryByText(/MCP_TOOL_ERROR/)).not.toBeInTheDocument();
+  });
+
+  it('旧消息中含外部堆栈或状态码的失败预览使用中文兜底', () => {
+    render(
+      <ChatToolCallCard
+        call={{
+          ...base,
+          status: 'error',
+          errorCode: 'MCP_TOOL_ERROR',
+          resultPreview: 'Error: upstream HTTP 500\n    at callMcpTool (client.js:42)',
+        }}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: '工具调用 天气服务 get_weather，失败' }));
+    expect(screen.getByText('工具调用失败，请稍后重试。')).toBeInTheDocument();
+    expect(screen.queryByText(/MCP_TOOL_ERROR|HTTP 500|callMcpTool/)).not.toBeInTheDocument();
   });
 
   it('助手消息行同时渲染工具卡与正文', () => {

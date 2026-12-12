@@ -1,7 +1,7 @@
 /**
  * B2-4 S4：原生会话恢复状态横幅。
- * recovering / blocked / failed / recovered / reset_required 五种展示；
- * 账号阻断与失败提供确认、重试、放弃入口，不自动新建会话。
+ * 覆盖待恢复、恢复中、账号阻断、失败、恢复成功及放弃状态；
+ * 放弃前先确认，再由上层打开带摘要的新会话草稿。
  */
 import { AlertTriangle, CheckCircle2, Loader2, X } from 'lucide-react';
 import { useEffect } from 'react';
@@ -27,7 +27,8 @@ export function CodeRecoveryBanner({
   onDismiss,
 }: CodeRecoveryBannerProps) {
   const status = recovery.status ?? 'none';
-  const autoDismiss = status === 'recovered' || status === 'reset_required';
+  // 已放弃的会话仍需保留接力入口，不能像恢复成功提示一样自动消失。
+  const autoDismiss = status === 'recovered';
 
   useEffect(() => {
     if (!autoDismiss || !onDismiss) return;
@@ -38,11 +39,11 @@ export function CodeRecoveryBanner({
   if (status === 'none') return null;
 
   const tone =
-    status === 'recovery_blocked'
+    status === 'recovery_blocked' || status === 'pending'
       ? {
-          background: 'var(--amber-soft, #fef3c7)',
-          color: 'var(--amber, #b45309)',
-          border: 'var(--amber-border, #f59e0b)',
+          background: 'var(--warn-bg)',
+          color: 'var(--warn-text)',
+          border: 'var(--warn-border)',
           icon: <AlertTriangle size={14} className="shrink-0" />,
         }
       : status === 'recovery_failed'
@@ -76,22 +77,29 @@ export function CodeRecoveryBanner({
               };
 
   const text =
-    status === 'recovering'
-      ? '正在恢复上次原生会话…'
-      : status === 'recovery_blocked'
-        ? `上次会话所属账号与当前不一致或无法校验，继续可能串号。${
-            recovery.error ? `（${recovery.error}）` : ''
-          }`
-        : status === 'recovery_failed'
-          ? `恢复失败：${recovery.error ?? '未知原因'}。聊天记录已保留，崩溃前工具结果未知且不会自动重放。`
-          : status === 'recovered'
-            ? '已恢复上次原生会话；如崩溃时有工具在执行，其结果未知，请确认后再继续。'
-            : '已放弃恢复；最近上下文摘要已写入聊天记录，如需继续请新建会话。';
+    status === 'pending'
+      ? `会话断线后待恢复校验。${recovery.error ? `（${recovery.error}）` : ''}请重试恢复或选择放弃并新建。`
+      : status === 'recovering'
+        ? '正在恢复上次原生会话…'
+        : status === 'recovery_blocked'
+          ? `上次会话所属账号与当前不一致或无法校验，继续可能串号。${
+              recovery.error ? `（${recovery.error}）` : ''
+            }`
+          : status === 'recovery_failed'
+            ? `恢复失败：${recovery.error ?? '未知原因'}。聊天记录已保留，崩溃前工具结果未知且不会自动重放。`
+            : status === 'recovered'
+              ? '已恢复上次原生会话；如崩溃时有工具在执行，其结果未知，请确认后再继续。'
+              : '已放弃恢复；最近上下文摘要已保留，可带摘要新建会话。';
 
   const canConfirm = status === 'recovery_blocked' && onConfirm;
-  const canRetry = status === 'recovery_failed' && onRetry;
+  // 待恢复状态与失败状态都允许主动重试；请求期间按钮统一禁用。
+  const canRetry =
+    (status === 'pending' || status === 'recovery_failed') && onRetry;
   const canAbandon =
-    (status === 'recovery_blocked' || status === 'recovery_failed') &&
+    (status === 'pending' ||
+      status === 'recovery_blocked' ||
+      status === 'recovery_failed' ||
+      status === 'reset_required') &&
     onAbandon;
 
   return (
@@ -161,14 +169,16 @@ export function CodeRecoveryBanner({
               onClick={() => {
                 if (
                   window.confirm(
-                    '放弃后不会自动新建会话；会把最近上下文摘要写入聊天记录。继续？'
+                    status === 'reset_required'
+                      ? '将打开带摘要的新会话草稿，不会立即发送。继续？'
+                      : '放弃后将打开新会话草稿并带入最近上下文摘要，不会立即发送。继续？'
                   )
                 ) {
                   onAbandon?.();
                 }
               }}
             >
-              放弃并新建
+              {status === 'reset_required' ? '新建并带摘要' : '放弃并新建'}
             </button>
           ) : null}
         </div>

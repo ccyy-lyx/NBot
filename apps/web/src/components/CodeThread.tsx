@@ -192,8 +192,10 @@ export interface CodeThreadProps {
   onOpenSubagent?: (childSessionId: string) => void;
   /** B2-3：当前会话的 worktree 状态与操作 */
   worktree?: CodeWorktreeStatusDto | null;
+  worktreeBusy?: boolean;
   onRefreshWorktree?: () => void;
   onMergeWorktree?: () => void;
+  onKeepWorktree?: (keep: boolean) => void;
   onCleanupWorktree?: () => void;
   /** B2-4：原生会话恢复状态与操作 */
   recovery?: CodeRecoveryDto | null;
@@ -263,8 +265,10 @@ export function CodeThread({
   onStopSubagent,
   onOpenSubagent,
   worktree = null,
+  worktreeBusy = false,
   onRefreshWorktree,
   onMergeWorktree,
+  onKeepWorktree,
   onCleanupWorktree,
   recovery = null,
   recoveryBusy = false,
@@ -802,13 +806,13 @@ export function CodeThread({
             borderColor: 'var(--border-soft)',
             backgroundColor: agentQueueInfo.full
               ? 'var(--red-soft, #fee2e2)'
-              : 'var(--amber-soft, #fef3c7)',
+              : 'var(--warn-bg)',
             color: agentQueueInfo.full
               ? 'var(--red)'
-              : 'var(--amber, #b45309)',
+              : 'var(--warn-text)',
           }}
         >
-          <span className="truncate">
+          <span className="min-w-0 break-words">
             {agentQueueInfo.full
               ? `agy 队列已满（${agentQueueInfo.queueLength} 个等待），请稍后再试。`
               : `当前 agy 任务排队第 ${agentQueueInfo.position ?? 1} 位（共 ${agentQueueInfo.queueLength} 个等待）；前面的任务结束后会自动开始。`}
@@ -951,9 +955,9 @@ export function CodeThread({
             role="status"
             className="self-center rounded-full border px-3 py-1 text-[11px]"
             style={{
-              color: 'var(--orange, #b45309)',
-              backgroundColor: 'var(--amber-soft, #fef3c7)',
-              borderColor: 'var(--orange, #D97706)',
+              color: 'var(--warn-text)',
+              backgroundColor: 'var(--warn-bg)',
+              borderColor: 'var(--warn-border)',
             }}
           >
             正在等待子任务完成；全部结束后会自动继续
@@ -968,8 +972,10 @@ export function CodeThread({
         {worktree ? (
           <CodeWorktreePanel
             worktree={worktree}
+            busy={worktreeBusy}
             onRefresh={onRefreshWorktree}
             onMerge={onMergeWorktree}
+            onKeep={onKeepWorktree}
             onCleanup={onCleanupWorktree}
           />
         ) : null}

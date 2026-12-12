@@ -24,12 +24,12 @@ const STATUS_STYLE: Record<
   queued: { color: 'var(--muted)', background: 'var(--subtle-bg)' },
   running: { color: 'var(--green)', background: 'var(--green-soft, #dcfce7)' },
   waiting_approval: {
-    color: 'var(--orange, #b45309)',
-    background: 'var(--amber-soft, #fef3c7)',
+    color: 'var(--warn-text)',
+    background: 'var(--warn-bg)',
   },
   waiting_question: {
-    color: 'var(--orange, #b45309)',
-    background: 'var(--amber-soft, #fef3c7)',
+    color: 'var(--warn-text)',
+    background: 'var(--warn-bg)',
   },
   done: { color: 'var(--green)', background: 'var(--green-soft, #dcfce7)' },
   failed: { color: 'var(--red)', background: 'var(--red-soft, #fee2e2)' },
@@ -96,8 +96,8 @@ export function CodeSubagentPanel({
           <span
             className="text-[10px] px-1.5 py-0.5 rounded-full"
             style={{
-              color: 'var(--orange, #b45309)',
-              backgroundColor: 'var(--amber-soft, #fef3c7)',
+              color: 'var(--warn-text)',
+              backgroundColor: 'var(--warn-bg)',
             }}
           >
             完成后自动继续
@@ -208,7 +208,15 @@ export function CodeSubagentPanel({
                 </div>
               ) : null}
               <div className="text-[9.5px]" style={{ color: 'var(--muted)' }}>
-                {run.role === 'reviewer'
+                {/* 失败回退时不能仍显示独立目录，避免误判隔离状态。 */}
+                {run.worktreeFallback ? (
+                  <>
+                    {run.writable ? '可写' : '只读'} ·{' '}
+                    <span style={{ color: 'var(--orange, #b45309)' }}>
+                      未隔离（已回退主目录）
+                    </span>
+                  </>
+                ) : run.role === 'reviewer'
                   ? '审查 · 只读'
                   : run.writable
                     ? '可写 · 独立 worktree'

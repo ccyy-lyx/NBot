@@ -70,6 +70,8 @@ export interface CodeDraftSessionProps {
   initialProjectId?: string | null;
   initialAgentId?: CodeAgentId | null;
   initialRuntimeKind?: RuntimeKind | null;
+  /** 恢复放弃后带入的摘要，仍由主人确认再发送。 */
+  initialContent?: string;
   onAddWorkspace: () => void;
   onCreateAndSend: (params: CodeDraftCreateParams) => Promise<void>;
   /** 按需读取模型目录；打开/切换助手时调用，失败不阻塞发送 */
@@ -130,6 +132,7 @@ export function CodeDraftSession({
   initialProjectId,
   initialAgentId,
   initialRuntimeKind,
+  initialContent = '',
   onAddWorkspace,
   onCreateAndSend,
   onLoadCapabilities,
@@ -175,7 +178,7 @@ export function CodeDraftSession({
   const [workflowSkill, setWorkflowSkill] =
     useState<WorkflowSkillId>('auto');
   const [worktree, setWorktree] = useState(false);
-  const [content, setContent] = useState('');
+  const [content, setContent] = useState(initialContent);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [workspaceSheetOpen, setWorkspaceSheetOpen] = useState(false);
