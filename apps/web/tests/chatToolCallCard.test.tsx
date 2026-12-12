@@ -5,6 +5,7 @@ import {
   ChatToolCallCard,
   readChatToolCalls,
 } from '../src/components/message/ChatToolCallCard';
+import { ChatMessageRow } from '../src/components/message/ChatMessageRow';
 
 const base: ChatToolCallInfo = {
   callId: 'call-1',
@@ -57,6 +58,19 @@ describe('B1-4 S5 Chat 工具调用卡', () => {
 
     rerender(<ChatToolCallCard call={{ ...base, status: 'denied' }} />);
     expect(screen.getByText('未授权')).toBeInTheDocument();
+  });
+
+  it('助手消息行同时渲染工具卡与正文', () => {
+    render(
+      <ChatMessageRow
+        senderName="助手"
+        avatarColor="teal"
+        content="基于工具结果回答。"
+        toolCalls={[{ ...base, status: 'ok', resultPreview: '晴' }]}
+      />
+    );
+    expect(screen.getByText('天气服务 / get_weather')).toBeInTheDocument();
+    expect(screen.getByText('基于工具结果回答。')).toBeInTheDocument();
   });
 
   it('从消息 meta 还原时忽略坏数据', () => {

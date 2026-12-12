@@ -51,7 +51,8 @@ export interface ChatToolCatalog {
 /** 只把启用、当前用户可见、只读且在白名单内的工具交给模型 */
 export async function buildChatToolCatalog(
   db: DbContext,
-  role: 'owner' | 'family'
+  role: 'owner' | 'family',
+  scope: 'dm' | 'group' = 'dm'
 ): Promise<ChatToolCatalog> {
   const servers = await listChatMcpServers(db);
   const definitions: LlmToolDefinition[] = [];
@@ -59,7 +60,9 @@ export async function buildChatToolCatalog(
 
   outer: for (const server of servers) {
     if (!server.enabled) continue;
-    if (role !== 'owner' && server.ownerOnly) continue;
+    // 群聊只允许共享工具；主人专属 MCP 绝不进入群聊
+    if (scope === 'group' && server.ownerOnly) continue;
+    if (scope === 'dm' && role !== 'owner' && server.ownerOnly) continue;
     const allowed = new Set(server.allowedTools);
     for (const tool of server.tools) {
       if (!tool.readOnly) continue;
@@ -93,6 +96,8 @@ export interface RunChatToolLoopOptions {
   db: DbContext;
   masterKey?: string;
   role: 'owner' | 'family';
+  /** 单聊或群聊；群聊只组装共享工具 */
+  scope?: 'dm' | 'group';
   conversationId: string;
   target: ResolvedModelTarget;
   /** 已包含 system / history / 本轮用户消息 */
@@ -283,6 +288,7 @@ export async function runChatToolLoop(
     db,
     masterKey,
     role,
+    scope = 'dm',
     conversationId,
     target,
     signal,
@@ -290,7 +296,7 @@ export async function runChatToolLoop(
     onToolEvent,
     usageContext,
   } = options;
-  const catalog = await buildChatToolCatalog(db, role);
+  const catalog = await buildChatToolCatalog(db, role, scope);
   const messages: LlmMessage[] = [...options.messages];
   const sessions = new Map<string, McpHttpSession>();
   const toolCalls: ChatToolCallInfo[] = [];

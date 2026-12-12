@@ -41,7 +41,10 @@ const streamMock = vi.mocked(streamLlmReply);
 const openSessionMock = vi.mocked(openMcpHttpSession);
 const callToolMock = vi.mocked(callMcpTool);
 
-async function createBase(options: { withTool: boolean }) {
+async function createBase(options: {
+  withTool: boolean;
+  withSharedTool?: boolean;
+}) {
   const bundle = await createApp({
     databaseUrl: 'pglite://memory',
     logger: false,
@@ -83,6 +86,24 @@ async function createBase(options: { withTool: boolean }) {
       ]
     );
   }
+  if (options.withSharedTool) {
+    await bundle.dbContext.query(
+      `INSERT INTO chat_mcp_servers
+         (name, url, enabled, owner_only, tools_json, allowed_tools, created_by)
+       VALUES ('共享天气', 'https://8.8.4.4/mcp', TRUE, FALSE, $1::jsonb, '[]'::jsonb, $2)`,
+      [
+        JSON.stringify([
+          {
+            name: 'get_shared_weather',
+            description: '共享查天气',
+            inputSchema: { type: 'object' },
+            readOnly: true,
+          },
+        ]),
+        ownerId,
+      ]
+    );
+  }
   return { bundle, ownerId, conversationId: conversation[0]!.id };
 }
 
@@ -113,6 +134,148 @@ describe('B1-4 S5 Chat 工具循环', () => {
       expect(catalog.definitions).toHaveLength(1);
       expect(catalog.definitions[0]?.name).toBe('mcp_1');
       expect(catalog.byName.get('mcp_1')?.toolName).toBe('get_weather');
+    } finally {
+      await bundle.app.close();
+    }
+  });
+
+  it('家人单聊只看到共享工具，群聊始终排除主人专属工具', async () => {
+    const { bundle } = await createBase({
+      withTool: true,
+      withSharedTool: true,
+    });
+    try {
+      const ownerDm = await buildChatToolCatalog(
+        bundle.dbContext,
+        'owner',
+        'dm'
+      );
+      expect(
+        ownerDm.definitions
+          .map((definition) => ownerDm.byName.get(definition.name)?.toolName)
+          .sort()
+      ).toEqual(['get_shared_weather', 'get_weather']);
+
+      const familyDm = await buildChatToolCatalog(
+        bundle.dbContext,
+        'family',
+        'dm'
+      );
+      expect(familyDm.definitions).toHaveLength(1);
+      expect(familyDm.byName.get('mcp_1')?.toolName).toBe(
+        'get_shared_weather'
+      );
+
+      const group = await buildChatToolCatalog(
+        bundle.dbContext,
+        'owner',
+        'group'
+      );
+      expect(group.definitions).toHaveLength(1);
+      expect(group.byName.get('mcp_1')?.toolName).toBe('get_shared_weather');
+    } finally {
+      await bundle.app.close();
+    }
+  });
+
+  it('家人可使用共享只读工具，但不能使用主人专属工具', async () => {
+    const { bundle, conversationId } = await createBase({
+      withTool: true,
+      withSharedTool: true,
+    });
+    try {
+      streamMock
+        .mockResolvedValueOnce({
+          text: '',
+          aborted: false,
+          usage: null,
+          toolCalls: [
+            { id: 'call_s', name: 'mcp_1', argumentsJson: '{}' },
+          ],
+        })
+        .mockResolvedValueOnce({
+          text: '共享工具结果。',
+          aborted: false,
+          usage: null,
+          toolCalls: [],
+        });
+      const shared = await runChatToolLoop({
+        db: bundle.dbContext,
+        role: 'family',
+        conversationId,
+        target,
+        messages: [{ role: 'user', content: '查共享天气' }],
+        usageContext: { conversationId, purpose: 'chat' },
+      });
+      expect(shared.toolCalls[0]).toMatchObject({
+        serverName: '共享天气',
+        status: 'ok',
+      });
+
+      streamMock.mockReset();
+      streamMock
+        .mockResolvedValueOnce({
+          text: '',
+          aborted: false,
+          usage: null,
+          toolCalls: [
+            { id: 'call_o', name: 'mcp_2', argumentsJson: '{}' },
+          ],
+        })
+        .mockResolvedValueOnce({
+          text: '没有这个工具。',
+          aborted: false,
+          usage: null,
+          toolCalls: [],
+        });
+      const denied = await runChatToolLoop({
+        db: bundle.dbContext,
+        role: 'family',
+        conversationId,
+        target,
+        messages: [{ role: 'user', content: '查主人天气' }],
+        usageContext: { conversationId, purpose: 'chat' },
+      });
+      expect(denied.toolCalls[0]?.status).toBe('denied');
+      expect(denied.toolCalls[0]?.errorCode).toBe('MCP_TOOL_NOT_ALLOWED');
+    } finally {
+      await bundle.app.close();
+    }
+  });
+
+  it('群聊只执行共享工具，主人专属别名被拒绝', async () => {
+    const { bundle, conversationId } = await createBase({
+      withTool: true,
+      withSharedTool: true,
+    });
+    try {
+      streamMock
+        .mockResolvedValueOnce({
+          text: '',
+          aborted: false,
+          usage: null,
+          toolCalls: [
+            { id: 'call_g', name: 'mcp_2', argumentsJson: '{}' },
+          ],
+        })
+        .mockResolvedValueOnce({
+          text: '群聊没有这个工具。',
+          aborted: false,
+          usage: null,
+          toolCalls: [],
+        });
+      const result = await runChatToolLoop({
+        db: bundle.dbContext,
+        role: 'owner',
+        scope: 'group',
+        conversationId,
+        target,
+        messages: [{ role: 'user', content: '群里查主人工具' }],
+        usageContext: { conversationId, purpose: 'group_bot' },
+      });
+      expect(result.toolCalls[0]?.status).toBe('denied');
+      expect(result.toolCalls[0]?.errorCode).toBe('MCP_TOOL_NOT_ALLOWED');
+      expect(callToolMock).not.toHaveBeenCalled();
     } finally {
       await bundle.app.close();
     }

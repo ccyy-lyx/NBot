@@ -27,7 +27,6 @@ import {
 import type { ClientHub } from '../ws/clientHub.js';
 import {
   resolveModelTarget,
-  streamLlmReply,
   type LlmMessage,
 } from './llmClient.js';
 import { buildMemoryContext } from './memoryContext.js';
@@ -39,6 +38,10 @@ import {
 } from './chatSummary.js';
 import { buildLinkContext } from './chatLinkReader.js';
 import { buildChatSkillPrompt } from './chatSkillPacks.js';
+import {
+  attachChatToolCallsToMessage,
+  runChatToolLoop,
+} from './chatToolLoop.js';
 import { buildChatSearchSupplement } from './webSearch.js';
 import type { MemoryExtractor } from './memoryExtractor.js';
 
@@ -1110,11 +1113,15 @@ export class GroupOrchestrator {
       };
     }
 
-    const res = await streamLlmReply({
+    const res = await runChatToolLoop({
+      db: this.dbContext,
+      masterKey: this.masterKey,
+      role: hasFamilyMember ? 'family' : 'owner',
+      scope: 'group',
+      conversationId: conversation.id,
       target,
       messages,
       signal,
-      dbContext: this.dbContext,
       usageContext: {
         userId: senderUserId,
         conversationId: conversation.id,
@@ -1143,6 +1150,16 @@ export class GroupOrchestrator {
           pushDelta(delta);
         }
       },
+      onToolEvent: (event) => {
+        if (signal.aborted || !isCurrent()) return;
+        this.clientHub.sendToUsers(memberUserIds, event.type, {
+          conversationId: conversation.id,
+          streamId: sid,
+          botId: bot.id,
+          botName: bot.name,
+          ...event.payload,
+        });
+      },
     });
 
     if (res.aborted || signal.aborted || !isCurrent()) {
@@ -1150,21 +1167,34 @@ export class GroupOrchestrator {
     }
 
     const rawText = res.text.trim();
-    if (allowSilentSkip && isSilentSkipText(rawText)) {
-      // 静默丢弃：零落库、零推送
+    if (
+      allowSilentSkip &&
+      res.toolCalls.length === 0 &&
+      isSilentSkipText(rawText)
+    ) {
+      // 静默丢弃：零落库、零推送；工具调用属于真实活动，不参与静默跳过
       return { aborted: false, silentSkipped: true, explicitDone: false, rawText };
     }
 
     // 若整条响应很短且未在 onDelta 中冲刷，补发最终展示文案
     const explicitDone = rawText.includes(COLLAB_DONE_MARKER);
-    const cleanedContent = rawText
+    let cleanedContent = rawText
       .replaceAll(COLLAB_DONE_MARKER, '')
       .replaceAll(SILENT_SKIP_MARKER, '')
       .trim();
+    if (!cleanedContent && res.toolCalls.length > 0) {
+      cleanedContent = '（本轮完成了工具调用，但模型没有返回文字内容。）';
+    }
 
     if (!cleanedContent) {
       return { aborted: false, silentSkipped: true, explicitDone, rawText };
     }
+
+    const toolMeta = res.toolCalls.map((call) => ({
+      ...call,
+      // 消息 meta 只留短摘要，完整预览在 chat_tool_calls
+      resultPreview: call.resultPreview?.slice(0, 1000),
+    }));
 
     const saved = await this.dbContext.query<ChatMessageRow & Record<string, unknown>>(
       `INSERT INTO chat_messages (conversation_id, sender_type, sender_bot_id, content, meta_json)
@@ -1174,9 +1204,21 @@ export class GroupOrchestrator {
         conversation.id,
         bot.id,
         cleanedContent,
-        JSON.stringify(collabMeta ?? {}),
+        JSON.stringify({
+          ...(collabMeta ?? {}),
+          ...(toolMeta.length > 0 ? { toolCalls: toolMeta } : {}),
+        }),
       ]
     );
+    try {
+      await attachChatToolCallsToMessage(
+        this.dbContext,
+        res.toolCalls.map((call) => call.callId),
+        saved[0]!.id
+      );
+    } catch {
+      // 审计回填失败不阻塞群聊回复
+    }
     await this.dbContext.query(
       `UPDATE conversations SET updated_at = NOW() WHERE id = $1`,
       [conversation.id]
