@@ -1171,6 +1171,16 @@ export function registerCodeRoutes(
               row.permission_mode as CodeSubagentRunDto['permissionMode'],
             writable: Boolean(row.writable),
             awaited: Boolean(row.awaited),
+            role:
+              row.role === 'reviewer'
+                ? 'reviewer'
+                : ('worker' as CodeSubagentRunDto['role']),
+            verdict:
+              row.verdict === 'go' || row.verdict === 'no_go'
+                ? (row.verdict as CodeSubagentRunDto['verdict'])
+                : null,
+            reviewOfSessionId:
+              (row.review_of_session_id as string | null) ?? null,
             resultSummary: (row.result_summary as string | null) ?? null,
             errorReason: (row.error_reason as string | null) ?? null,
             startedAt: row.started_at ? toIso(row.started_at as Date | string) : null,

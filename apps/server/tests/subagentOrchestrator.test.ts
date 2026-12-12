@@ -96,6 +96,54 @@ async function createChild(
 }
 
 describe('B2-1 S2 子智能体编排', () => {
+  it('B2-6 reviewer 强制只读且只能审查同根会话', async () => {
+    const fixture = await createFixture();
+    try {
+      const worker = await createChild(fixture, 'review-worker', 'approval');
+      const reviewer = await fixture.orchestrator.createDelegatedTask({
+        parentSessionId: fixture.parentId,
+        prompt: '审查这次改动',
+        title: '审查改动',
+        role: 'reviewer',
+        permissionMode: 'full',
+        reviewOfSessionId: worker.childSessionId,
+        idempotencyKey: 'review-1',
+      });
+      expect(reviewer.run).toMatchObject({
+        role: 'reviewer',
+        permissionMode: 'readonly',
+        writable: false,
+        reviewOfSessionId: worker.childSessionId,
+        verdict: null,
+      });
+      const child = await fixture.bundle.dbContext.query<{
+        permission_mode: string;
+      }>(`SELECT permission_mode FROM code_sessions WHERE id = $1`, [
+        reviewer.childSessionId,
+      ]);
+      expect(child[0].permission_mode).toBe('readonly');
+
+      const otherRootId = randomUUID();
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_sessions
+           (id, project_id, agent_id, title, status, permission_mode)
+         VALUES ($1, $2, 'codex', '其他根会话', 'idle', 'readonly')`,
+        [otherRootId, fixture.projectId]
+      );
+      await expect(
+        fixture.orchestrator.createDelegatedTask({
+          parentSessionId: fixture.parentId,
+          prompt: '越界审查',
+          role: 'reviewer',
+          reviewOfSessionId: otherRootId,
+          idempotencyKey: 'review-cross-root',
+        })
+      ).rejects.toMatchObject({ statusCode: 409 });
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
   it('创建子会话并继承父会话配置，权限不得高于父会话', async () => {
     const fixture = await createFixture();
     try {

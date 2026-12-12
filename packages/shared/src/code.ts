@@ -729,6 +729,12 @@ export const CodeSubagentStatusSchema = z.enum([
 ]);
 export type CodeSubagentStatus = z.infer<typeof CodeSubagentStatusSchema>;
 
+/** B2-6：子任务角色与 reviewer 结论 */
+export const CodeSubagentRoleSchema = z.enum(['worker', 'reviewer']);
+export type CodeSubagentRole = z.infer<typeof CodeSubagentRoleSchema>;
+export const CodeSubagentVerdictSchema = z.enum(['go', 'no_go']);
+export type CodeSubagentVerdict = z.infer<typeof CodeSubagentVerdictSchema>;
+
 /** B2-1：子任务卡片/血缘 DTO */
 export interface CodeSubagentRunDto {
   id: string;
@@ -742,6 +748,10 @@ export interface CodeSubagentRunDto {
   permissionMode: CodePermissionMode;
   writable: boolean;
   awaited: boolean;
+  /** B2-6：worker 或 reviewer；旧数据按 worker */
+  role: CodeSubagentRole;
+  verdict: CodeSubagentVerdict | null;
+  reviewOfSessionId: string | null;
   resultSummary?: string | null;
   errorReason?: string | null;
   startedAt?: string | null;

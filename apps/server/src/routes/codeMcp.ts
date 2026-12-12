@@ -4,7 +4,10 @@
  */
 import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import type { CodePermissionMode } from '@nbot/shared';
+import type {
+  CodePermissionMode,
+  CodeSubagentRole,
+} from '@nbot/shared';
 import { AppError } from '../lib/errors.js';
 import type { SubagentOrchestrator } from '../services/subagentOrchestrator.js';
 import { verifySubagentToken } from '../services/subagentToken.js';
@@ -12,7 +15,7 @@ import { verifySubagentToken } from '../services/subagentToken.js';
 const DELEGATE_TOOL = {
   name: 'delegate_task',
   description:
-    'Delegate a subtask to a child Code session. The child inherits this session project and permissions (cannot exceed). Returns immediately with childSessionId; finish the current turn and wait for the child result.',
+    'Delegate a subtask to a child Code session. The child inherits this session project and permissions (cannot exceed). Use role=reviewer for a read-only review that must output VERDICT: GO or NO-GO; reviewOfSessionId targets a session in the same root task. Returns immediately with childSessionId; finish the current turn and wait for the child result.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -23,6 +26,17 @@ const DELEGATE_TOOL = {
       title: {
         type: 'string',
         description: 'Short title for the child task; defaults to the prompt prefix.',
+      },
+      role: {
+        type: 'string',
+        enum: ['worker', 'reviewer'],
+        description:
+          'worker (default) or reviewer. reviewer is forced read-only and must output VERDICT: GO/NO-GO.',
+      },
+      reviewOfSessionId: {
+        type: 'string',
+        description:
+          'Optional reviewer target session id in the same root task; defaults to this session cwd.',
       },
       permissionMode: {
         type: 'string',
@@ -149,6 +163,17 @@ export function registerCodeMcpRoute(
       }
       const title =
         typeof args.title === 'string' ? args.title.trim() : undefined;
+      const role: CodeSubagentRole | undefined =
+        args.role === 'reviewer'
+          ? 'reviewer'
+          : args.role === 'worker'
+            ? 'worker'
+            : undefined;
+      const reviewOfSessionId =
+        typeof args.reviewOfSessionId === 'string' &&
+        args.reviewOfSessionId.trim()
+          ? args.reviewOfSessionId.trim()
+          : undefined;
       const permissionMode =
         args.permissionMode === 'readonly' ||
         args.permissionMode === 'approval' ||
@@ -171,6 +196,8 @@ export function registerCodeMcpRoute(
             permissionMode ?? '',
             modelId ?? '',
             reasoningEffort ?? '',
+            role ?? '',
+            reviewOfSessionId ?? '',
           ].join('\u0000')
         )
         .digest('hex')
@@ -184,6 +211,8 @@ export function registerCodeMcpRoute(
           permissionMode,
           modelId,
           reasoningEffort,
+          role,
+          reviewOfSessionId,
           idempotencyKey,
           delegatedFrom: {
             tool: 'delegate_task',

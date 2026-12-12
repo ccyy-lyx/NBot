@@ -8,8 +8,10 @@
  */
 import type {
   CodePermissionMode,
+  CodeSubagentRole,
   CodeSubagentRunDto,
   CodeSubagentStatus,
+  CodeSubagentVerdict,
 } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
@@ -56,6 +58,10 @@ export interface CreateDelegatedTaskInput {
   permissionMode?: CodePermissionMode;
   modelId?: string | null;
   reasoningEffort?: string | null;
+  /** B2-6：worker / reviewer；reviewer 强制只读 */
+  role?: CodeSubagentRole;
+  /** B2-6：reviewer 审查目标会话；必须同根 */
+  reviewOfSessionId?: string | null;
   idempotencyKey: string;
   delegatedFrom?: Record<string, unknown>;
 }
@@ -79,6 +85,9 @@ interface SubagentRow extends Record<string, unknown> {
   permission_mode: CodePermissionMode;
   writable: boolean;
   awaited: boolean;
+  role: CodeSubagentRole;
+  verdict: CodeSubagentVerdict | null;
+  review_of_session_id: string | null;
   result_summary: string | null;
   error_reason: string | null;
   started_at: Date | string | null;
@@ -103,6 +112,19 @@ function minPermission(
     : parent;
 }
 
+/** B2-6：reviewer 固定提示词；只读、必须给出明确结论 */
+function buildReviewerPrompt(prompt: string, cwd: string): string {
+  return [
+    '你是只读审查者。只审查、不修改文件；如运行命令必须保持只读。',
+    `被审查目录：${cwd}`,
+    `审查要求：${prompt}`,
+    '',
+    '必须输出：',
+    'VERDICT: GO 或 VERDICT: NO-GO',
+    '随后列出问题清单；没有阻塞问题时写“无阻塞问题”。',
+  ].join('\n');
+}
+
 function toIso(value: Date | string | null | undefined): string | null {
   if (value === null || value === undefined) return null;
   return value instanceof Date ? value.toISOString() : String(value);
@@ -121,6 +143,9 @@ function toSubagentRunDto(row: SubagentRow): CodeSubagentRunDto {
     permissionMode: row.permission_mode,
     writable: Boolean(row.writable),
     awaited: Boolean(row.awaited),
+    role: row.role ?? 'worker',
+    verdict: row.verdict ?? null,
+    reviewOfSessionId: row.review_of_session_id ?? null,
     resultSummary: row.result_summary,
     errorReason: row.error_reason,
     startedAt: toIso(row.started_at),
@@ -171,7 +196,14 @@ export class SubagentOrchestrator {
         userMessage: '子任务内容不能为空',
       });
     }
-    const title = (input.title?.trim() || prompt.slice(0, 40)).slice(0, 120);
+    const role: CodeSubagentRole =
+      input.role === 'reviewer' ? 'reviewer' : 'worker';
+    const rawTitle = input.title?.trim() || prompt.slice(0, 40);
+    const title = (
+      role === 'reviewer' && !input.title?.trim()
+        ? `审查：${rawTitle}`
+        : rawTitle
+    ).slice(0, 120);
     const created = await this.db.withTransaction(async (tx) => {
       const parentRows = await tx.query<SessionRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.worker_node_id, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
@@ -221,6 +253,29 @@ export class SubagentOrchestrator {
         });
       }
 
+      // B2-6：reviewer 只能审查同一根任务下的会话；允许父会话自身
+      if (role === 'reviewer' && input.reviewOfSessionId) {
+        const targetRows = await tx.query<{
+          id: string;
+          root_session_id: string | null;
+          archived_at: Date | string | null;
+        }>(
+          `SELECT id, root_session_id, archived_at FROM code_sessions WHERE id = $1`,
+          [input.reviewOfSessionId]
+        );
+        const target = targetRows[0];
+        const parentRoot = parent.root_session_id ?? parent.id;
+        const targetRoot = target?.root_session_id ?? target?.id ?? '';
+        if (!target || target.archived_at || targetRoot !== parentRoot) {
+          throw new AppError({
+            statusCode: 409,
+            code: 'VALIDATION_ERROR',
+            message: 'Review target is not in the same root task',
+            userMessage: '只能审查同一根任务下的会话；目标不存在、已归档或跨根',
+          });
+        }
+      }
+
       const existing = await tx.query<SubagentRow>(
         `SELECT * FROM code_subagent_runs WHERE idempotency_key = $1`,
         [input.idempotencyKey]
@@ -245,16 +300,18 @@ export class SubagentOrchestrator {
         });
       }
 
-      const childPermission = minPermission(
-        parent.permission_mode,
-        input.permissionMode
-      );
-      const writable = childPermission !== 'readonly';
+      const childPermission =
+        role === 'reviewer'
+          ? 'readonly'
+          : minPermission(parent.permission_mode, input.permissionMode);
+      const writable = role !== 'reviewer' && childPermission !== 'readonly';
       const delegatedFrom = {
         parentSessionId: parent.id,
         parentClientMsgId: input.parentClientMsgId ?? null,
         parentRunId: input.parentRunId ?? null,
         trigger: 'delegate_task',
+        role,
+        reviewOfSessionId: input.reviewOfSessionId ?? null,
         ...(input.delegatedFrom ?? {}),
       };
 
@@ -303,8 +360,9 @@ export class SubagentOrchestrator {
       const runRows = await tx.query<SubagentRow>(
         `INSERT INTO code_subagent_runs
            (parent_session_id, child_session_id, parent_run_id, title, prompt,
-            status, permission_mode, writable, awaited, delegated_from, idempotency_key)
-         VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, TRUE, $8::jsonb, $9)
+            status, permission_mode, writable, awaited, role, review_of_session_id,
+            delegated_from, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, TRUE, $8, $9, $10::jsonb, $11)
          RETURNING *`,
         [
           parent.id,
@@ -314,13 +372,19 @@ export class SubagentOrchestrator {
           prompt,
           childPermission,
           writable,
+          role,
+          input.reviewOfSessionId ?? null,
           JSON.stringify(delegatedFrom),
           input.idempotencyKey,
         ]
       );
       const run = runRows[0];
       const notice = `已派生子任务《${title}》${
-        writable ? '（可写，将串行执行）' : '（只读）'
+        role === 'reviewer'
+          ? '（审查，只读）'
+          : writable
+            ? '（可写，将串行执行）'
+            : '（只读）'
       }`;
       await tx.query(
         `INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id)
@@ -612,11 +676,22 @@ export class SubagentOrchestrator {
       [run.id]
     );
     if (!claimed[0]) return false;
-    const child = await this.loadSession(claimed[0].child_session_id);
+    let child = await this.loadSession(claimed[0].child_session_id);
     if (!child) {
       await this.failRun(claimed[0], '子会话不存在');
       return false;
     }
+    // B2-6：reviewer 审查目标优先；越界在创建时已拒绝
+    if (claimed[0].role === 'reviewer' && claimed[0].review_of_session_id) {
+      const target = await this.loadSession(claimed[0].review_of_session_id);
+      if (target) {
+        child = { ...child, project_abs_path: target.project_abs_path };
+      }
+    }
+    const runPrompt =
+      claimed[0].role === 'reviewer'
+        ? buildReviewerPrompt(claimed[0].prompt, child.project_abs_path)
+        : claimed[0].prompt;
     try {
       await this.db.query(
         `INSERT INTO code_messages
@@ -627,7 +702,7 @@ export class SubagentOrchestrator {
           child.id,
           child.active_workflow_skill,
           child.workflow_mode ?? 'nbot',
-          claimed[0].prompt,
+          runPrompt,
           `subagent-run:${claimed[0].id}`,
         ]
       );
@@ -636,7 +711,7 @@ export class SubagentOrchestrator {
         [child.id]
       );
       const payload = await buildCodeRunTurnPayload(this.db, child, {
-        content: claimed[0].prompt,
+        content: runPrompt,
         workflowSkill: child.active_workflow_skill,
         attachments: [],
         clientMsgId: `subagent-run:${claimed[0].id}`,

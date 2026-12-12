@@ -317,6 +317,13 @@ export const codeSubagentRuns = pgTable('code_subagent_runs', {
     .default('readonly'),
   writable: boolean('writable').notNull().default(false),
   awaited: boolean('awaited').notNull().default(true),
+  /** B2-6：子任务角色与 reviewer 结论 */
+  role: varchar('role', { length: 16 }).notNull().default('worker'),
+  verdict: varchar('verdict', { length: 16 }),
+  reviewOfSessionId: uuid('review_of_session_id').references(
+    () => codeSessions.id,
+    { onDelete: 'set null' }
+  ),
   delegatedFrom: jsonb('delegated_from').notNull().default({}),
   resultSummary: text('result_summary'),
   errorReason: text('error_reason'),

@@ -103,11 +103,22 @@ describe('B2-1 S1 子智能体数据模型', () => {
         activeSessionCount: 1,
       });
 
-      const runRows = await bundle.dbContext.query<{ status: string }>(
-        `SELECT status FROM code_subagent_runs WHERE id = $1`,
+      const runRows = await bundle.dbContext.query<{
+        status: string;
+        role: string;
+        verdict: string | null;
+        review_of_session_id: string | null;
+      }>(
+        `SELECT status, role, verdict, review_of_session_id
+           FROM code_subagent_runs WHERE id = $1`,
         [runId]
       );
-      expect(runRows[0].status).toBe('running');
+      expect(runRows[0]).toMatchObject({
+        status: 'running',
+        role: 'worker',
+        verdict: null,
+        review_of_session_id: null,
+      });
     } finally {
       await bundle.close();
     }
