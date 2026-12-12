@@ -16,6 +16,7 @@ import type {
   WorkflowSkillId,
 } from '@nbot/shared';
 import type { DbTx } from '../db/index.js';
+import { AppError } from '../lib/errors.js';
 import { signSubagentToken } from './subagentToken.js';
 
 /** B2-1：Code 会话 MCP 注入配置；未配置时不注入 nbot-code */
@@ -144,6 +145,139 @@ export async function loadCodeTurnSession(
   return rows[0] ?? null;
 }
 
+const PERMISSION_RANK: Record<CodePermissionMode, number> = {
+  readonly: 0,
+  approval: 1,
+  full: 2,
+};
+
+/**
+ * R2/S-B14：统一解析会话有效工作目录。
+ * 顺序：reviewer 审查目标 → 自身有效 worktree → 父会话有效目录 → 项目主目录。
+ * 已清理/失败的 worktree 不再参与解析；creating 期间拒绝派发。
+ */
+export async function resolveSessionWorkdir(
+  db: DbTx,
+  sessionId: string,
+  depth = 0
+): Promise<string> {
+  if (depth > 6) {
+    throw new AppError({
+      statusCode: 409,
+      code: 'VALIDATION_ERROR',
+      message: 'Session lineage is too deep',
+      userMessage: '会话血缘层级异常，无法确定工作目录',
+    });
+  }
+  const rows = await db.query<{
+    id: string;
+    parent_session_id: string | null;
+    role: string | null;
+    review_of_session_id: string | null;
+    worktree_path: string | null;
+    worktree_status: string;
+    project_abs_path: string;
+  }>(
+    `WITH RECURSIVE chain AS (
+       SELECT id, parent_session_id, project_id, worktree_path, worktree_status, 0 AS depth
+         FROM code_sessions WHERE id = $1
+       UNION ALL
+       SELECT s.id, s.parent_session_id, s.project_id, s.worktree_path, s.worktree_status,
+              chain.depth + 1
+         FROM code_sessions s
+         JOIN chain ON s.id = chain.parent_session_id
+        WHERE chain.depth < 6
+     )
+     SELECT chain.id, chain.parent_session_id, chain.worktree_path,
+            chain.worktree_status, p.abs_path AS project_abs_path,
+            r.role, r.review_of_session_id
+       FROM chain
+       JOIN authorized_projects p ON p.id = chain.project_id
+       LEFT JOIN LATERAL (
+         SELECT role, review_of_session_id FROM code_subagent_runs
+          WHERE child_session_id = chain.id
+          ORDER BY created_at DESC LIMIT 1
+       ) r ON TRUE
+      ORDER BY chain.depth ASC`,
+    [sessionId]
+  );
+  if (rows.length === 0) {
+    throw new AppError({
+      statusCode: 404,
+      code: 'NOT_FOUND',
+      message: `Code session ${sessionId} not found`,
+      userMessage: '未找到该 Code 会话',
+    });
+  }
+  const self = rows[0];
+  if (self.role === 'reviewer' && self.review_of_session_id) {
+    return resolveSessionWorkdir(db, self.review_of_session_id, depth + 1);
+  }
+  for (const row of rows) {
+    if (row.worktree_status === 'creating') {
+      throw new AppError({
+        statusCode: 409,
+        code: 'SESSION_BUSY',
+        message: 'Worktree is being created',
+        userMessage: '隔离目录正在创建，请稍后再发送',
+      });
+    }
+    if (
+      row.worktree_path &&
+      row.worktree_status !== 'removed' &&
+      row.worktree_status !== 'failed' &&
+      row.worktree_status !== 'none'
+    ) {
+      return row.worktree_path;
+    }
+  }
+  return self.project_abs_path;
+}
+
+/**
+ * R2/E-B05：从持久化角色与父链推导有效权限；reviewer 永远只读，子任务不超过父上限。
+ */
+export async function resolveEffectivePermission(
+  db: DbTx,
+  sessionId: string
+): Promise<CodePermissionMode> {
+  const rows = await db.query<{
+    id: string;
+    permission_mode: CodePermissionMode;
+    depth: number | string;
+    role: string | null;
+  }>(
+    `WITH RECURSIVE chain AS (
+       SELECT id, parent_session_id, permission_mode, 0 AS depth
+         FROM code_sessions WHERE id = $1
+       UNION ALL
+       SELECT s.id, s.parent_session_id, s.permission_mode, chain.depth + 1
+         FROM code_sessions s
+         JOIN chain ON s.id = chain.parent_session_id
+        WHERE chain.depth < 6
+     )
+     SELECT chain.id, chain.permission_mode, chain.depth, r.role
+       FROM chain
+       LEFT JOIN LATERAL (
+         SELECT role FROM code_subagent_runs
+          WHERE child_session_id = chain.id
+          ORDER BY created_at DESC LIMIT 1
+       ) r ON TRUE
+      ORDER BY chain.depth ASC`,
+    [sessionId]
+  );
+  if (rows.length === 0) return 'readonly';
+  let effective: CodePermissionMode = 'full';
+  for (const row of rows) {
+    if (row.role === 'reviewer') return 'readonly';
+    const mode = row.permission_mode ?? 'readonly';
+    if (PERMISSION_RANK[mode] < PERMISSION_RANK[effective]) {
+      effective = mode;
+    }
+  }
+  return effective;
+}
+
 /** M9 S4a：切换 Agent 后，仅在下一条用户消息携带一次交接摘要；之后不重复灌入 */
 export async function loadHandoffSummary(
   db: DbTx,
@@ -176,14 +310,16 @@ export async function buildCodeRunTurnPayload(
   session: CodeTurnSessionRow,
   input: CodeTurnPayloadInput
 ): Promise<Record<string, unknown>> {
+  const cwd = await resolveSessionWorkdir(db, session.id);
+  const permissionMode = await resolveEffectivePermission(db, session.id);
   return {
     sessionId: session.id,
     projectId: session.project_id,
     agentId: session.agent_id,
-    cwd: session.project_abs_path,
+    cwd,
     prompt: input.content,
     workflowSkill: input.workflowSkill,
-    permissionMode: session.permission_mode,
+    permissionMode,
     runtimeKind: session.runtime_kind,
     sessionRef: session.external_session_ref,
     model: session.model_id,

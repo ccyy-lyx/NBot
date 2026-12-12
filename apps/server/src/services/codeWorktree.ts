@@ -14,6 +14,8 @@ export interface WorktreeRpcHub {
 
 export interface CreateSessionWorktreeResult {
   status: 'ready' | 'failed' | 'none';
+  /** 本次调用是否新建了 worktree（用于取消竞态时回收未使用的目录） */
+  created?: boolean;
   path?: string;
   branch?: string;
   baseRef?: string | null;
@@ -27,6 +29,8 @@ export async function createSessionWorktree(deps: {
   workerHub: WorktreeRpcHub;
   sessionId: string;
   repoPath: string;
+  /** R2：子任务运行记录；创建失败时写入未隔离标记 */
+  runId?: string;
 }): Promise<CreateSessionWorktreeResult> {
   const existing = await deps.db.query<{
     worktree_status: string;
@@ -44,6 +48,7 @@ export async function createSessionWorktree(deps: {
   if (row?.worktree_status === 'ready' && row.worktree_path) {
     return {
       status: 'ready',
+      created: false,
       path: row.worktree_path,
       branch: row.worktree_branch ?? undefined,
       baseRef: row.worktree_base_ref,
@@ -75,6 +80,7 @@ export async function createSessionWorktree(deps: {
       `UPDATE code_sessions
           SET worktree_path = $2, worktree_branch = $3,
               worktree_base_ref = $4, worktree_base_branch = $5,
+              worktree_base_path = $6,
               worktree_status = 'ready', worktree_error = NULL,
               worktree_last_checked_at = NOW(), updated_at = NOW()
         WHERE id = $1`,
@@ -84,6 +90,7 @@ export async function createSessionWorktree(deps: {
         created.branch,
         created.baseRef ?? null,
         created.baseBranch ?? null,
+        deps.repoPath,
       ]
     );
     await deps.db.query(
@@ -96,6 +103,7 @@ export async function createSessionWorktree(deps: {
     );
     return {
       status: 'ready',
+      created: true,
       path: created.path,
       branch: created.branch,
       baseRef: created.baseRef ?? null,
@@ -107,15 +115,29 @@ export async function createSessionWorktree(deps: {
     await deps.db.query(
       `UPDATE code_sessions
           SET worktree_status = 'failed', worktree_error = $2,
+              worktree_base_path = $3,
               worktree_last_checked_at = NOW(), updated_at = NOW()
         WHERE id = $1`,
-      [deps.sessionId, message]
+      [deps.sessionId, message, deps.repoPath]
     );
+    if (deps.runId) {
+      await deps.db
+        .query(
+          `UPDATE code_subagent_runs
+              SET worktree_fallback = TRUE, updated_at = NOW()
+            WHERE id = $1`,
+          [deps.runId]
+        )
+        .catch(() => undefined);
+    }
     await deps.db.query(
       `INSERT INTO code_messages (code_session_id, sender_type, content)
        VALUES ($1, 'system', $2)`,
-      [deps.sessionId, `隔离 worktree 创建失败，已回退主目录运行：${message}`]
+      [
+        deps.sessionId,
+        `隔离 worktree 创建失败，已回退主目录（未隔离）：${message}`,
+      ]
     );
-    return { status: 'failed', error: message };
+    return { status: 'failed', created: false, error: message };
   }
 }

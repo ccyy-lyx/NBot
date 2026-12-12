@@ -36,10 +36,11 @@ function normalizeModelOptions(
   );
 }
 
-/** 只比较会影响原生会话行为的字段；权限与工作流由网关单独处理 */
+/** 只比较会影响原生会话行为的字段；权限变化必须重建受限运行时 */
 function sameSessionOptions(a: SessionOptions, b: SessionOptions): boolean {
   return (
     a.cwd === b.cwd &&
+    a.permissionMode === b.permissionMode &&
     (a.model ?? null) === (b.model ?? null) &&
     (a.reasoningEffort ?? null) === (b.reasoningEffort ?? null) &&
     normalizeModelOptions(a.modelOptions) === normalizeModelOptions(b.modelOptions)
@@ -150,7 +151,8 @@ export class SessionManager {
     options: SessionOptions
   ): Promise<{ session: AgentSession; rebuilt: boolean }> {
     const cwdChanged = entry.options.cwd !== options.cwd;
-    if (!cwdChanged && entry.session.setOptions) {
+    const permissionChanged = entry.options.permissionMode !== options.permissionMode;
+    if (!cwdChanged && !permissionChanged && entry.session.setOptions) {
       try {
         await entry.session.setOptions({
           model: options.model ?? null,

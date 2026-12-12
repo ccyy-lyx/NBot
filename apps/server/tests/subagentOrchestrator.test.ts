@@ -17,6 +17,8 @@ interface Fixture {
   broadcasts: Array<{ type: string; payload: Record<string, unknown> }>;
   setOnline(value: boolean): void;
   setWorktreeFail(value: boolean): void;
+  setWorktreeGate(gate: Promise<void> | null): void;
+  getWorktreeStarted(): number;
 }
 
 async function createFixture(): Promise<Fixture> {
@@ -51,6 +53,8 @@ async function createFixture(): Promise<Fixture> {
   const broadcasts: Fixture['broadcasts'] = [];
   let online = false;
   let worktreeFail = false;
+  let worktreeGate: Promise<void> | null = null;
+  let worktreeStarted = 0;
   const workerHub: SubagentOrchestratorDeps['workerHub'] = {
     isOnline: () => online,
     getActiveNodeId: () => (online ? nodeId : null),
@@ -63,6 +67,8 @@ async function createFixture(): Promise<Fixture> {
       params: Record<string, unknown>
     ): Promise<T> => {
       if (method === 'worktree.create') {
+        worktreeStarted += 1;
+        if (worktreeGate) await worktreeGate;
         if (worktreeFail) {
           throw new Error('模拟 worktree 创建失败');
         }
@@ -102,6 +108,10 @@ async function createFixture(): Promise<Fixture> {
     setWorktreeFail: (value) => {
       worktreeFail = value;
     },
+    setWorktreeGate: (gate) => {
+      worktreeGate = gate;
+    },
+    getWorktreeStarted: () => worktreeStarted,
   };
 }
 
@@ -588,6 +598,162 @@ describe('B2-1 S2 子智能体编排', () => {
         [created.childSessionId]
       );
       expect(messages).toHaveLength(1);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R2/S-B10 30 分钟超时幂等结算并唤醒父会话', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const created = await createChild(fixture, 'timeout-child', 'readonly');
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_subagent_runs
+            SET status = 'running', started_at = NOW() - INTERVAL '31 minutes'
+          WHERE id = $1`,
+        [created.run.id]
+      );
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      const first = await fixture.orchestrator.expireTimedOutRuns();
+      const second = await fixture.orchestrator.expireTimedOutRuns();
+      expect(first).toBe(1);
+      expect(second).toBe(0);
+      const runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(runs.find((run) => run.id === created.run.id)).toMatchObject({
+        status: 'timeout',
+      });
+      const notices = await fixture.bundle.dbContext.query<{ content: string }>(
+        `SELECT content FROM code_messages
+          WHERE code_session_id = $1 AND sender_type = 'system'
+            AND content LIKE '%超时未完成%'`,
+        [fixture.parentId]
+      );
+      expect(notices).toHaveLength(1);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R2/S-B11 单子取消后推进下一个排队子任务', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const runs: Awaited<ReturnType<typeof createChild>>[] = [];
+      for (const key of ['p1', 'p2', 'p3', 'p4']) {
+        runs.push(await createChild(fixture, key, 'readonly'));
+      }
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      expect(fixture.sent.filter((item) => item.type === 'code.run_turn')).toHaveLength(3);
+      const canceled = await fixture.orchestrator.cancelChildSession(
+        runs[0].childSessionId
+      );
+      expect(canceled).toBe(true);
+      const deadline = Date.now() + 5000;
+      while (
+        fixture.sent.filter((item) => item.type === 'code.run_turn').length < 4 &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const sentAfter = fixture.sent.filter(
+        (item) => item.type === 'code.run_turn'
+      );
+      expect(sentAfter).toHaveLength(4);
+      const listed = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(listed.find((run) => run.id === runs[3].run.id)?.status).toBe(
+        'running'
+      );
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R2/E-B09 取消发生在目录准备期间时绝不下发任务', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      fixture.setWorktreeGate(gate);
+      const created = await createChild(fixture, 'cancel-race', 'approval');
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      const dispatch = fixture.orchestrator.dispatchReadyChildren(
+        fixture.parentId
+      );
+      const deadline = Date.now() + 5000;
+      while (fixture.getWorktreeStarted() === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(fixture.getWorktreeStarted()).toBe(1);
+      expect(
+        await fixture.orchestrator.cancelChildSession(created.childSessionId)
+      ).toBe(true);
+      release();
+      await dispatch;
+      expect(
+        fixture.sent.some(
+          (item) =>
+            item.type === 'code.run_turn' &&
+            item.payload.sessionId === created.childSessionId
+        )
+      ).toBe(false);
+      const run = (
+        await fixture.orchestrator.listSubagents(fixture.parentId)
+      ).find((item) => item.id === created.run.id);
+      expect(run?.status).toBe('canceled');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R2/S-B11 父唤醒失败后重启对账补发，不重复写汇总', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const created = await createChild(fixture, 'wake-retry', 'readonly');
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      fixture.setOnline(false);
+      await fixture.orchestrator.onTurnTerminal(created.childSessionId, 'done');
+      const before = await fixture.bundle.dbContext.query<{
+        wake_summary_written_at: Date | string | null;
+        wake_delivered_at: Date | string | null;
+      }>(
+        `SELECT wake_summary_written_at, wake_delivered_at
+           FROM code_sessions WHERE id = $1`,
+        [fixture.parentId]
+      );
+      expect(before[0].wake_summary_written_at).toBeTruthy();
+      expect(before[0].wake_delivered_at).toBeNull();
+
+      fixture.setOnline(true);
+      await fixture.orchestrator.reconcile();
+      const after = await fixture.bundle.dbContext.query<{
+        wake_delivered_at: Date | string | null;
+      }>(
+        `SELECT wake_delivered_at FROM code_sessions WHERE id = $1`,
+        [fixture.parentId]
+      );
+      expect(after[0].wake_delivered_at).toBeTruthy();
+      const summaries = await fixture.bundle.dbContext.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM code_messages
+          WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
+        [fixture.parentId]
+      );
+      expect(summaries[0].count).toBe('1');
     } finally {
       await fixture.bundle.close();
     }

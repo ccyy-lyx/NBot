@@ -34,7 +34,7 @@ import {
   writeEventArtifact,
 } from './eventArtifact.js';
 import { loadOrCreateInstallId } from './installIdentity.js';
-import { PathGuard } from './pathGuard.js';
+import { PathGuard, resolveCanonicalPath } from './pathGuard.js';
 import { SessionManager } from './runtime/sessionManager.js';
 import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
@@ -601,6 +601,50 @@ export class WorkerClient {
     return this.installId;
   }
 
+  /** R2/E-B02：Worktree RPC 的仓库根必须在本机授权目录内 */
+  private assertAuthorizedWorktreeRepo(repoPath: string): void {
+    if (!repoPath.trim()) {
+      throw new Error('Worktree RPC 缺少 repoPath');
+    }
+    this.pathGuard.assertAuthorized(repoPath);
+  }
+
+  /** R2/E-B02：worktree 必须位于 %NBOT_HOME%/worktrees 且属于对应会话 */
+  private assertAuthorizedWorktreePath(
+    worktreePath: string,
+    sessionId: string
+  ): void {
+    if (!worktreePath.trim()) {
+      throw new Error('Worktree RPC 缺少 worktreePath');
+    }
+    const home =
+      this.options.nbotHome ??
+      process.env.NBOT_HOME ??
+      path.join(os.homedir(), '.nbot');
+    const root = resolveCanonicalPath(path.join(home, 'worktrees'));
+    const target = resolveCanonicalPath(worktreePath);
+    const rel = path.relative(root, target);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error('worktreePath 不在本机隔离目录根内');
+    }
+    if (!this.pathGuard.isPathAuthorized(target)) {
+      throw new Error('worktreePath 不在本机已授权目录白名单内');
+    }
+    if (sessionId && path.basename(target) !== sessionId) {
+      throw new Error('worktreePath 与会话标识不匹配');
+    }
+  }
+
+  /** R2：分支名必须是本工具生成的 nbot/<session短标识> */
+  private assertNbotBranch(branch: string, sessionId: string): void {
+    if (!/^nbot\/[0-9a-z-]{8,64}$/i.test(branch)) {
+      throw new Error('隔离分支名非法');
+    }
+    if (sessionId && branch !== `nbot/${sessionId.slice(0, 8)}`) {
+      throw new Error('隔离分支与会话标识不匹配');
+    }
+  }
+
   public sendRaw(msg: Record<string, unknown>, allowBuffer = true): boolean {
     const key = allowBuffer ? this.persistentKey(msg) : null;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -1109,7 +1153,14 @@ export class WorkerClient {
       if (projectId) this.sessionProjects.set(sessionId, projectId);
       const mode = msg.payload.permissionMode;
       if (mode === 'full' || mode === 'approval' || mode === 'readonly') {
+        const previous = this.sessionPermissionModes.get(sessionId);
         this.sessionPermissionModes.set(sessionId, mode);
+        const rank = { readonly: 0, approval: 1, full: 2 } as const;
+        if (previous && rank[mode] < rank[previous]) {
+          // R2/E-B05：降权立即中止当前轮次，绝不让旧高权限进程继续执行
+          this.abortSessionRun(sessionId);
+          void this.sessionManager.cancel(sessionId).catch(() => undefined);
+        }
       }
       this.refreshSessionPolicy(sessionId);
       // 模型/档位变化不在这里直接关闭会话：下一条消息由 ensure 比较选项，
@@ -2215,6 +2266,10 @@ export class WorkerClient {
           this.options.nbotHome ??
           process.env.NBOT_HOME ??
           path.join(os.homedir(), '.nbot');
+        this.assertAuthorizedWorktreeRepo(repoPath);
+        if (!/^[0-9a-f-]{8,64}$/i.test(sessionId)) {
+          throw new Error('worktree.create 的 sessionId 非法');
+        }
         const result = await createWorktree({ repoPath, sessionId, nbotHome });
         if (result.ok && result.path) {
           this.pathGuard.setAuthorizedDirs([
@@ -2232,10 +2287,17 @@ export class WorkerClient {
       }
 
       if (method === 'worktree.status') {
+        const repoPath = String(params.repoPath ?? '');
+        const worktreePath = String(params.worktreePath ?? '');
+        const branch = String(params.branch ?? '');
+        const sessionId = String(params.sessionId ?? '');
+        this.assertAuthorizedWorktreeRepo(repoPath);
+        this.assertAuthorizedWorktreePath(worktreePath, sessionId);
+        this.assertNbotBranch(branch, sessionId);
         const result = await getWorktreeStatus({
-          repoPath: String(params.repoPath ?? ''),
-          worktreePath: String(params.worktreePath ?? ''),
-          branch: String(params.branch ?? ''),
+          repoPath,
+          worktreePath,
+          branch,
           baseRef: String(params.baseRef ?? ''),
           baseBranch: String(params.baseBranch ?? ''),
         });
@@ -2249,9 +2311,14 @@ export class WorkerClient {
       }
 
       if (method === 'worktree.merge') {
+        const repoPath = String(params.repoPath ?? '');
+        const branch = String(params.branch ?? '');
+        const sessionId = String(params.sessionId ?? '');
+        this.assertAuthorizedWorktreeRepo(repoPath);
+        this.assertNbotBranch(branch, sessionId);
         const result = await mergeWorktree({
-          repoPath: String(params.repoPath ?? ''),
-          branch: String(params.branch ?? ''),
+          repoPath,
+          branch,
           baseBranch: String(params.baseBranch ?? ''),
           message: String(params.message ?? 'NBot merge'),
         });
@@ -2265,11 +2332,17 @@ export class WorkerClient {
       }
 
       if (method === 'worktree.remove') {
+        const repoPath = String(params.repoPath ?? '');
         const worktreePath = String(params.worktreePath ?? '');
+        const branch = String(params.branch ?? '');
+        const sessionId = String(params.sessionId ?? '');
+        this.assertAuthorizedWorktreeRepo(repoPath);
+        this.assertAuthorizedWorktreePath(worktreePath, sessionId);
+        this.assertNbotBranch(branch, sessionId);
         const result = await removeWorktree({
-          repoPath: String(params.repoPath ?? ''),
+          repoPath,
           worktreePath,
-          branch: String(params.branch ?? ''),
+          branch,
           baseRef: String(params.baseRef ?? ''),
           baseBranch: String(params.baseBranch ?? ''),
         });

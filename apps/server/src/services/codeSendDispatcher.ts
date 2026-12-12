@@ -66,6 +66,8 @@ export interface CodeSendDispatcherDeps {
   sweepIntervalMs?: number;
   /** B2-1：nbot-code MCP 注入；未配置时不注入 */
   mcp?: CodeMcpRuntimeConfig;
+  /** R2：队列取消/耗尽后通知子任务编排器重新结算 */
+  onQueueChanged?: (sessionId: string) => void;
 }
 
 export interface ReconcileResult {
@@ -79,7 +81,7 @@ type ClaimResult =
   | { outcome: 'empty' | 'busy' | 'offline' | 'blocked' }
   | {
       outcome: 'claimed';
-      session: CodeTurnSessionRow;
+      session: CodeTurnSessionRow & { worktree_status?: string };
       item: QueuedSendRow;
       handoffSummary?: string;
     };
@@ -101,6 +103,7 @@ export class CodeSendDispatcher {
   private readonly maxAttempts: number;
   private readonly sweepIntervalMs: number;
   private readonly mcp?: CodeMcpRuntimeConfig;
+  private readonly onQueueChanged?: (sessionId: string) => void;
   private readonly chains = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private reconciling = false;
@@ -114,6 +117,7 @@ export class CodeSendDispatcher {
     this.maxAttempts = deps.maxAttempts ?? CODE_SEND_MAX_ATTEMPTS;
     this.sweepIntervalMs = deps.sweepIntervalMs ?? 30_000;
     this.mcp = deps.mcp;
+    this.onQueueChanged = deps.onQueueChanged;
   }
 
   /** 尝试派发某会话队首；同一会话串行，重复调用安全 */
@@ -334,7 +338,7 @@ export class CodeSendDispatcher {
               s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
               s.runtime_kind, s.workflow_mode, s.web_search_mode,
               s.archived_at, s.stop_requested_at, s.active_run_id,
-              s.recovery_status
+              s.recovery_status, s.worktree_status
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
         WHERE s.id = $1
@@ -360,6 +364,10 @@ export class CodeSendDispatcher {
       session.recovery_status === 'recovery_failed' ||
       session.recovery_status === 'reset_required'
     ) {
+      return { outcome: 'blocked' };
+    }
+    // R2：worktree 创建/清理互斥期间不派发
+    if ((session as { worktree_status?: string }).worktree_status === 'creating') {
       return { outcome: 'blocked' };
     }
     if (session.stop_requested_at) {
@@ -543,6 +551,8 @@ export class CodeSendDispatcher {
       );
     }
     this.broadcast(item, 'canceled', reason);
+    // R2/S-B12：追问取消后触发子任务结算/父唤醒判定
+    this.onQueueChanged?.(item.code_session_id);
     return true;
   }
 

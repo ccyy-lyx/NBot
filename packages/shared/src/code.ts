@@ -688,6 +688,10 @@ export interface CodeWorktreeStatusDto {
   branch: string | null;
   baseRef: string | null;
   baseBranch: string | null;
+  /** R2：实际基线工作目录（隔离父会话时为父 worktree 路径） */
+  basePath?: string | null;
+  /** R2：用户已标记保留，合并后不自动清理 */
+  keep?: boolean;
   dirtyFiles: string[];
   unpushedCommits: number;
   merged: boolean;
@@ -756,6 +760,8 @@ export interface CodeSubagentRunDto {
   role: CodeSubagentRole;
   verdict: CodeSubagentVerdict | null;
   reviewOfSessionId: string | null;
+  /** R2：可写子任务隔离失败已回退父目录 */
+  worktreeFallback?: boolean;
   resultSummary?: string | null;
   errorReason?: string | null;
   startedAt?: string | null;

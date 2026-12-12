@@ -425,6 +425,7 @@ export async function createApp(
       return null;
     }
   };
+  let subagentOrchestratorRef: SubagentOrchestrator | null = null;
   const codeSendDispatcher = new CodeSendDispatcher({
     db: dbContext,
     workerHub,
@@ -433,6 +434,9 @@ export async function createApp(
     mcp: {
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
+    },
+    onQueueChanged: (sessionId) => {
+      void subagentOrchestratorRef?.onQueueChanged(sessionId).catch(() => undefined);
     },
   });
   const subagentOrchestrator = new SubagentOrchestrator({
@@ -444,7 +448,11 @@ export async function createApp(
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
     },
+    requestDispatch: async (sessionId) => {
+      await codeSendDispatcher.dispatchNext(sessionId);
+    },
   });
+  subagentOrchestratorRef = subagentOrchestrator;
   workerHub.hooks.onTurnTerminal = async (sessionId, kind) => {
     await subagentOrchestrator.onTurnTerminal(sessionId, kind);
     await codeSendDispatcher.dispatchNext(sessionId);
@@ -469,6 +477,7 @@ export async function createApp(
     await subagentOrchestrator.reconcile();
   };
   codeSendDispatcher.start();
+  subagentOrchestrator.start();
   void subagentOrchestrator.reconcile().catch((err) => {
     app.log.warn(
       { err: err instanceof Error ? err.message : String(err) },
@@ -477,6 +486,7 @@ export async function createApp(
   });
   app.addHook('onClose', async () => {
     codeSendDispatcher.stop();
+    subagentOrchestrator.stop();
   });
   const codeRoutesOptions: CodeRoutesOptions = {
     dispatcher: codeSendDispatcher,

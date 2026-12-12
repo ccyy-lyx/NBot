@@ -96,6 +96,16 @@ export const codeSessions = pgTable('code_sessions', {
   worktreeLastCheckedAt: timestamp('worktree_last_checked_at', {
     withTimezone: true,
   }),
+  /** R2：实际基线工作目录（隔离父会话派生的子任务合回父 worktree） */
+  worktreeBasePath: text('worktree_base_path'),
+  /** R2：用户标记保留后跳过合并后的自动清理 */
+  worktreeKeep: boolean('worktree_keep').notNull().default(false),
+  /** R2：父会话唤醒汇总写入/送达分离持久化，断线后可重试 */
+  wakeSummaryWrittenAt: timestamp('wake_summary_written_at', {
+    withTimezone: true,
+  }),
+  wakeDeliveredAt: timestamp('wake_delivered_at', { withTimezone: true }),
+  wakeClientMsgId: varchar('wake_client_msg_id', { length: 128 }),
   /** B2-4：原生会话恢复状态与账号校验 */
   recoveryStatus: varchar('recovery_status', { length: 24 })
     .notNull()
@@ -332,6 +342,8 @@ export const codeSubagentRuns = pgTable('code_subagent_runs', {
     { onDelete: 'set null' }
   ),
   delegatedFrom: jsonb('delegated_from').notNull().default({}),
+  /** R2：可写子任务 worktree 创建失败回退父目录时置真，并写入父汇总 */
+  worktreeFallback: boolean('worktree_fallback').notNull().default(false),
   resultSummary: text('result_summary'),
   errorReason: text('error_reason'),
   idempotencyKey: varchar('idempotency_key', { length: 128 }).notNull().unique(),

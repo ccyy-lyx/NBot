@@ -177,6 +177,7 @@ describe('B2-3 S1 worktree 数据模型与 cwd', () => {
         method: 'POST',
         url: `/api/v1/code/sessions/${sessionId}/worktree/cleanup`,
         headers: auth,
+        payload: { confirmed: true },
       });
       expect(cleanupRes.statusCode).toBe(200);
       expect(cleanupRes.json().data).toMatchObject({

@@ -1,0 +1,397 @@
+/**
+ * R2：权限锁定、有效目录、worktree keep/cleanup 与归档删除防级联。
+ */
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import { createApp } from '../src/app.js';
+import { resolveSessionWorkdir } from '../src/services/codeTurnContext.js';
+
+async function setup() {
+  const bundle = await createApp({
+    databaseUrl: 'pglite://memory',
+    logger: false,
+    masterKey: 'nbot-r2-routes-master-key-32bytes!',
+    jwtSecret: 'nbot-r2-routes-jwt-secret-32bytes!',
+    workerToken: 'nbot-r2-routes-worker-token-2026!',
+  });
+  const ownerRes = await bundle.app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/setup-owner',
+    payload: {
+      username: `owner_r2_${Math.random().toString(36).slice(2, 8)}`,
+      displayName: '主人',
+      password: 'Password#2026',
+    },
+  });
+  const auth = {
+    authorization: `Bearer ${ownerRes.json().data.accessToken as string}`,
+  };
+  const nodeId = randomUUID();
+  const projectId = randomUUID();
+  await bundle.dbContext.query(
+    `INSERT INTO worker_nodes (id, node_key, hostname, platform, online)
+     VALUES ($1, 'primary-pc', 'test-pc', 'win32', TRUE)`,
+    [nodeId]
+  );
+  await bundle.dbContext.query(
+    `INSERT INTO authorized_projects (id, worker_node_id, name, abs_path)
+     VALUES ($1, $2, 'demo', $3)`,
+    [projectId, nodeId, `D:/r2/${projectId}`]
+  );
+  const hub = bundle.workerHub as unknown as {
+    online: boolean;
+    socket: { readyState: number; close: () => void; send: () => void } | null;
+    callWorkerRpc: ReturnType<typeof vi.fn>;
+  };
+  hub.online = true;
+  hub.socket = { readyState: 1, close: () => undefined, send: () => undefined };
+  hub.callWorkerRpc = vi.fn(async (method: string) => {
+    if (method === 'worktree.merge') {
+      return {
+        ok: true,
+        merged: true,
+        conflict: false,
+        conflictFiles: [],
+        mergeCommit: 'abc123',
+      };
+    }
+    if (method === 'worktree.remove') {
+      return { removed: true, kept: false, reasons: [] };
+    }
+    return { ok: true };
+  });
+  return { bundle, auth, nodeId, projectId, hub };
+}
+
+async function insertSession(
+  bundle: Awaited<ReturnType<typeof setup>>['bundle'],
+  projectId: string,
+  input: {
+    title: string;
+    permission?: string;
+    parentId?: string | null;
+    status?: string;
+    archivedAt?: Date | null;
+    worktreePath?: string | null;
+    worktreeStatus?: string;
+    worktreeBasePath?: string | null;
+  }
+) {
+  const id = randomUUID();
+  await bundle.dbContext.query(
+    `INSERT INTO code_sessions
+       (id, project_id, agent_id, title, status, permission_mode,
+        parent_session_id, root_session_id, relationship_to_parent, depth,
+        archived_at, worktree_path, worktree_branch, worktree_base_ref,
+        worktree_base_branch, worktree_base_path, worktree_status)
+     VALUES ($1, $2, 'codex', $3, $4, $5, $6, $6, $7, $8, $9,
+             $10, $11, $12, $13, $14, $15)`,
+    [
+      id,
+      projectId,
+      input.title,
+      input.status ?? 'idle',
+      input.permission ?? 'approval',
+      input.parentId ?? null,
+      input.parentId ? 'subagent' : null,
+      input.parentId ? 1 : 0,
+      input.archivedAt ?? null,
+      input.worktreePath ?? null,
+      input.worktreePath ? `nbot/${id.slice(0, 8)}` : null,
+      input.worktreePath ? 'abc123' : null,
+      input.worktreePath ? 'main' : null,
+      input.worktreeBasePath ?? null,
+      input.worktreeStatus ?? 'none',
+    ]
+  );
+  return id;
+}
+
+async function insertRun(
+  bundle: Awaited<ReturnType<typeof setup>>['bundle'],
+  parentId: string,
+  childId: string,
+  role: 'worker' | 'reviewer',
+  reviewOf: string | null = null
+) {
+  const id = randomUUID();
+  await bundle.dbContext.query(
+    `INSERT INTO code_subagent_runs
+       (id, parent_session_id, child_session_id, title, prompt, status,
+        permission_mode, writable, awaited, role, review_of_session_id, idempotency_key)
+     VALUES ($1, $2, $3, 'R2', '任务', 'running', 'readonly', FALSE, TRUE, $4, $5, $6)`,
+    [id, parentId, childId, role, reviewOf, `r2-${id}`]
+  );
+  return id;
+}
+
+describe('R2 子任务权限与目录', () => {
+  it('reviewer 与子任务设置提权被拒，降权可保存', async () => {
+    const { bundle, auth, projectId } = await setup();
+    try {
+      const parentId = await insertSession(bundle, projectId, {
+        title: '父',
+        permission: 'approval',
+      });
+      const reviewerId = await insertSession(bundle, projectId, {
+        title: '审查',
+        permission: 'readonly',
+        parentId,
+      });
+      await insertRun(bundle, parentId, reviewerId, 'reviewer', parentId);
+      const childId = await insertSession(bundle, projectId, {
+        title: '子任务',
+        permission: 'approval',
+        parentId,
+      });
+      await insertRun(bundle, parentId, childId, 'worker');
+
+      const reviewerUp = await bundle.app.inject({
+        method: 'PATCH',
+        url: `/api/v1/code/sessions/${reviewerId}/settings`,
+        headers: auth,
+        payload: { permissionMode: 'full' },
+      });
+      expect(reviewerUp.statusCode).toBe(409);
+      expect(reviewerUp.json().error?.userMessage).toContain('只读');
+
+      const childUp = await bundle.app.inject({
+        method: 'PATCH',
+        url: `/api/v1/code/sessions/${childId}/settings`,
+        headers: auth,
+        payload: { permissionMode: 'full' },
+      });
+      expect(childUp.statusCode).toBe(409);
+      expect(childUp.json().error?.userMessage).toContain('父会话');
+
+      const childDown = await bundle.app.inject({
+        method: 'PATCH',
+        url: `/api/v1/code/sessions/${childId}/settings`,
+        headers: auth,
+        payload: { permissionMode: 'readonly' },
+      });
+      expect(childDown.statusCode).toBe(200);
+      const rows = await bundle.dbContext.query<{ permission_mode: string }>(
+        `SELECT permission_mode FROM code_sessions WHERE id = $1`,
+        [childId]
+      );
+      expect(rows[0].permission_mode).toBe('readonly');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('追问继承父 worktree，reviewer 跟随审查目标，已清理 worktree 被跳过', async () => {
+    const { bundle, projectId } = await setup();
+    try {
+      const parentId = await insertSession(bundle, projectId, {
+        title: '父',
+        worktreePath: 'D:/nbot-home/worktrees/parent',
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      const childId = await insertSession(bundle, projectId, {
+        title: '子',
+        parentId,
+      });
+      await expect(resolveSessionWorkdir(bundle.dbContext, childId)).resolves.toBe(
+        'D:/nbot-home/worktrees/parent'
+      );
+      const reviewerId = await insertSession(bundle, projectId, {
+        title: '审查',
+        parentId,
+        permission: 'readonly',
+      });
+      await insertRun(bundle, parentId, reviewerId, 'reviewer', childId);
+      await expect(
+        resolveSessionWorkdir(bundle.dbContext, reviewerId)
+      ).resolves.toBe('D:/nbot-home/worktrees/parent');
+
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET worktree_status = 'removed' WHERE id = $1`,
+        [parentId]
+      );
+      await expect(resolveSessionWorkdir(bundle.dbContext, childId)).resolves.toBe(
+        `D:/r2/${projectId}`
+      );
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('worktree keep 跳过合并自动清理；手动清理必须确认且活动占用时保留', async () => {
+    const { bundle, auth, projectId, hub } = await setup();
+    try {
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '隔离',
+        worktreePath: 'D:/nbot-home/worktrees/r2-keep',
+        worktreeStatus: 'ready',
+        worktreeBasePath: 'D:/nbot-home/worktrees/parent',
+      });
+      const keepRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/keep`,
+        headers: auth,
+        payload: { keep: true },
+      });
+      expect(keepRes.statusCode).toBe(200);
+      expect(keepRes.json().data).toMatchObject({ keep: true });
+      const keepRow = await bundle.dbContext.query<{ worktree_keep: boolean }>(
+        `SELECT worktree_keep FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(keepRow[0].worktree_keep).toBe(true);
+
+      const mergeRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+        headers: auth,
+        payload: { confirm: true },
+      });
+      expect(mergeRes.statusCode).toBe(200);
+      expect(mergeRes.json().data.cleanup).toMatchObject({
+        removed: false,
+        kept: true,
+      });
+      const mergeCall = hub.callWorkerRpc.mock.calls.find(
+        ([method]) => method === 'worktree.merge'
+      );
+      expect(mergeCall?.[1]).toMatchObject({
+        repoPath: 'D:/nbot-home/worktrees/parent',
+        sessionId,
+      });
+      expect(
+        hub.callWorkerRpc.mock.calls.some(
+          ([method]) => method === 'worktree.remove'
+        )
+      ).toBe(false);
+
+      const noConfirm = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/cleanup`,
+        headers: auth,
+      });
+      expect(noConfirm.statusCode).toBe(400);
+
+      await bundle.dbContext.query(
+        `INSERT INTO code_send_queue
+           (code_session_id, client_msg_id, content, workflow_skill, position)
+         VALUES ($1, 'r2-active', '仍在排队', 'auto', 1)`,
+        [sessionId]
+      );
+      const busy = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/cleanup`,
+        headers: auth,
+        payload: { confirmed: true },
+      });
+      expect(busy.statusCode).toBe(200);
+      expect(busy.json().data).toMatchObject({ removed: false, kept: true });
+      expect(busy.json().data.reasons.join('；')).toContain('排队');
+
+      await bundle.dbContext.query(
+        `DELETE FROM code_send_queue WHERE code_session_id = $1`,
+        [sessionId]
+      );
+      const removed = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/cleanup`,
+        headers: auth,
+        payload: { confirmed: true },
+      });
+      expect(removed.statusCode).toBe(200);
+      expect(removed.json().data).toMatchObject({ removed: true });
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('删除最后一条排队追问后立即重新结算子任务', async () => {
+    const { bundle, auth, projectId } = await setup();
+    try {
+      const parentId = await insertSession(bundle, projectId, {
+        title: '父',
+        permission: 'approval',
+      });
+      const childId = await insertSession(bundle, projectId, {
+        title: '子',
+        permission: 'readonly',
+        parentId,
+      });
+      await insertRun(bundle, parentId, childId, 'worker');
+      const queue = await bundle.dbContext.query<{ id: string }>(
+        `INSERT INTO code_send_queue
+           (code_session_id, client_msg_id, content, workflow_skill, position)
+         VALUES ($1, 'r2-follow-up', '追问', 'auto', 1)
+         RETURNING id`,
+        [childId]
+      );
+      const res = await bundle.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/code/sessions/${childId}/send-queue/${queue[0].id}`,
+        headers: auth,
+      });
+      expect(res.statusCode).toBe(200);
+      const runs = await bundle.dbContext.query<{ status: string }>(
+        `SELECT status FROM code_subagent_runs WHERE child_session_id = $1`,
+        [childId]
+      );
+      expect(runs[0].status).toBe('done');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('删除已归档父会话：未归档或运行中子会话一律拒绝，全部归档空闲才删除整棵子树', async () => {
+    const { bundle, auth, projectId } = await setup();
+    try {
+      const parentId = await insertSession(bundle, projectId, {
+        title: '父',
+        archivedAt: new Date(),
+      });
+      const childId = await insertSession(bundle, projectId, {
+        title: '子',
+        parentId,
+      });
+
+      const blockedUnarchived = await bundle.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/code/sessions/${parentId}`,
+        headers: auth,
+      });
+      expect(blockedUnarchived.statusCode).toBe(409);
+      expect(blockedUnarchived.json().error?.userMessage).toContain('未归档');
+
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET archived_at = NOW(), status = 'running' WHERE id = $1`,
+        [childId]
+      );
+      const blockedRunning = await bundle.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/code/sessions/${parentId}`,
+        headers: auth,
+      });
+      expect(blockedRunning.statusCode).toBe(409);
+      expect(blockedRunning.json().error?.userMessage).toContain('运行中');
+
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'idle' WHERE id = $1`,
+        [childId]
+      );
+      const deleted = await bundle.app.inject({
+        method: 'DELETE',
+        url: `/api/v1/code/sessions/${parentId}`,
+        headers: auth,
+      });
+      expect(deleted.statusCode).toBe(200);
+      const rows = await bundle.dbContext.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM code_sessions
+          WHERE id = ANY($1::uuid[])`,
+        [[parentId, childId]]
+      );
+      expect(rows[0].count).toBe('0');
+    } finally {
+      await bundle.close();
+    }
+  });
+});
