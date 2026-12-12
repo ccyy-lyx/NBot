@@ -47,6 +47,7 @@ import {
   type CodeWebSearchMode,
   type CodeWorkspaceStatusDto,
   type CodeWorkflowMode,
+  type CodeWorktreeStatus,
   type RuntimeKind,
   type WorkflowSkillId,
 } from '@nbot/shared';
@@ -123,6 +124,12 @@ interface SessionJoinedRow {
   depth?: number | string | null;
   subagent_count?: number | string | null;
   awaiting_subagent_count?: number | string | null;
+  /** B2-3：worktree 摘要 */
+  worktree_status?: CodeWorktreeStatus | null;
+  worktree_path?: string | null;
+  worktree_branch?: string | null;
+  worktree_base_branch?: string | null;
+  worktree_error?: string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -552,6 +559,11 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
     row.awaiting_subagent_count !== null
       ? { awaitingSubagentCount: Number(row.awaiting_subagent_count) }
       : {}),
+    worktreeStatus: row.worktree_status ?? 'none',
+    worktreePath: row.worktree_path ?? null,
+    worktreeBranch: row.worktree_branch ?? null,
+    worktreeBaseBranch: row.worktree_base_branch ?? null,
+    worktreeError: row.worktree_error ?? null,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -1026,12 +1038,14 @@ export function registerCodeRoutes(
         ? ''
         : 'AND s.parent_session_id IS NULL';
       const orderBy = archivedOnly ? 's.archived_at DESC' : 's.updated_at DESC';
-      const selectColumns = `s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+      const selectColumns = `s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                     s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                     s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                     s.runtime_kind, s.runtime_impl, s.provider_meta,
                     s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
                     s.parent_session_id, s.root_session_id, s.relationship_to_parent, s.depth,
+                    s.worktree_status, s.worktree_path, s.worktree_branch,
+                    s.worktree_base_branch, s.worktree_error,
                     (SELECT COUNT(*) FROM code_subagent_runs r WHERE r.parent_session_id = s.id) AS subagent_count,
                     (SELECT COUNT(*) FROM code_subagent_runs r WHERE r.parent_session_id = s.id
                        AND r.status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')) AS awaiting_subagent_count,
@@ -1091,7 +1105,7 @@ export function registerCodeRoutes(
         SessionJoinedRow & Record<string, unknown>
       >(
         `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name,
-                p.abs_path AS project_abs_path, s.agent_id, s.title,
+                COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path, s.agent_id, s.title,
                 s.active_workflow_skill, s.workflow_mode, s.web_search_mode,
                 s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
@@ -1219,7 +1233,7 @@ export function registerCodeRoutes(
       });
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -1293,7 +1307,7 @@ export function registerCodeRoutes(
       });
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -1528,13 +1542,84 @@ export function registerCodeRoutes(
         ]
       );
 
+      // B2-3：显式勾选隔离时创建 worktree；失败回退主目录，不阻塞会话创建
+      if (body.worktree === true) {
+        const sessionId = inserted[0].id;
+        await dbContext.query(
+          `UPDATE code_sessions SET worktree_status = 'creating' WHERE id = $1`,
+          [sessionId]
+        );
+        try {
+          const created = await workerHub.callWorkerRpc<{
+            ok?: boolean;
+            path?: string;
+            branch?: string;
+            baseRef?: string;
+            baseBranch?: string;
+            error?: string;
+          }>(
+            'worktree.create',
+            { repoPath: proj.abs_path, sessionId },
+            45_000
+          );
+          if (!created?.path || !created.branch) {
+            throw new Error(created?.error || 'Worker 未返回 worktree 路径');
+          }
+          await dbContext.query(
+            `UPDATE code_sessions
+                SET worktree_path = $2, worktree_branch = $3,
+                    worktree_base_ref = $4, worktree_base_branch = $5,
+                    worktree_status = 'ready', worktree_error = NULL,
+                    worktree_last_checked_at = NOW(), updated_at = NOW()
+              WHERE id = $1`,
+            [
+              sessionId,
+              created.path,
+              created.branch,
+              created.baseRef ?? null,
+              created.baseBranch ?? null,
+            ]
+          );
+          await dbContext.query(
+            `INSERT INTO code_messages (code_session_id, sender_type, content)
+             VALUES ($1, 'system', $2)`,
+            [
+              sessionId,
+              `已创建隔离 worktree：${created.branch}（基于 ${created.baseBranch ?? 'HEAD'}）`,
+            ]
+          );
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message.slice(0, 2000) : '创建 worktree 失败';
+          await dbContext.query(
+            `UPDATE code_sessions
+                SET worktree_status = 'failed', worktree_error = $2,
+                    worktree_last_checked_at = NOW(), updated_at = NOW()
+              WHERE id = $1`,
+            [sessionId, message]
+          );
+          await dbContext.query(
+            `INSERT INTO code_messages (code_session_id, sender_type, content)
+             VALUES ($1, 'system', $2)`,
+            [
+              sessionId,
+              `隔离 worktree 创建失败，已回退主目录运行：${message}`,
+            ]
+          );
+        }
+      }
+
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.archived_at, s.created_at, s.updated_at
+                s.archived_at, s.parent_session_id, s.root_session_id,
+                s.relationship_to_parent, s.depth,
+                s.worktree_status, s.worktree_path, s.worktree_branch,
+                s.worktree_base_branch, s.worktree_error,
+                s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -1556,13 +1641,17 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 p.worker_node_id,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.archived_at, s.created_at, s.updated_at
+                s.archived_at, s.parent_session_id, s.root_session_id,
+                s.relationship_to_parent, s.depth,
+                s.worktree_status, s.worktree_path, s.worktree_branch,
+                s.worktree_base_branch, s.worktree_error,
+                s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -1720,12 +1809,16 @@ export function registerCodeRoutes(
       }
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.archived_at, s.created_at, s.updated_at
+                s.archived_at, s.parent_session_id, s.root_session_id,
+                s.relationship_to_parent, s.depth,
+                s.worktree_status, s.worktree_path, s.worktree_branch,
+                s.worktree_base_branch, s.worktree_error,
+                s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -2053,13 +2146,17 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & { worker_node_id: string } & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 p.worker_node_id,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.archived_at, s.created_at, s.updated_at
+                s.archived_at, s.parent_session_id, s.root_session_id,
+                s.relationship_to_parent, s.depth,
+                s.worktree_status, s.worktree_path, s.worktree_branch,
+                s.worktree_base_branch, s.worktree_error,
+                s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -2256,12 +2353,16 @@ export function registerCodeRoutes(
       }
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.archived_at, s.created_at, s.updated_at
+                s.archived_at, s.parent_session_id, s.root_session_id,
+                s.relationship_to_parent, s.depth,
+                s.worktree_status, s.worktree_path, s.worktree_branch,
+                s.worktree_base_branch, s.worktree_error,
+                s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -2415,7 +2516,7 @@ export function registerCodeRoutes(
       const rows = await dbContext.query<
         { project_abs_path: string } & Record<string, unknown>
       >(
-        `SELECT p.abs_path AS project_abs_path
+        `SELECT COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -2577,7 +2678,7 @@ export function registerCodeRoutes(
       const sessionRows = await dbContext.query<
         SessionJoinedRow & Record<string, unknown>
       >(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
@@ -3325,12 +3426,16 @@ export function registerCodeRoutes(
         });
       }
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.archived_at, s.created_at, s.updated_at
+                s.archived_at, s.parent_session_id, s.root_session_id,
+                s.relationship_to_parent, s.depth,
+                s.worktree_status, s.worktree_path, s.worktree_branch,
+                s.worktree_base_branch, s.worktree_error,
+                s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,
@@ -3409,12 +3514,16 @@ export function registerCodeRoutes(
         ]
       );
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
                 s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
                 s.runtime_kind, s.runtime_impl, s.provider_meta,
                 s.requested_permission_mode, s.effective_permission_mode,
-                s.archived_at, s.created_at, s.updated_at
+                s.archived_at, s.parent_session_id, s.root_session_id,
+                s.relationship_to_parent, s.depth,
+                s.worktree_status, s.worktree_path, s.worktree_branch,
+                s.worktree_base_branch, s.worktree_error,
+                s.created_at, s.updated_at
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE s.id = $1`,

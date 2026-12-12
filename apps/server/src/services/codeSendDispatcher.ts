@@ -293,7 +293,7 @@ export class CodeSendDispatcher {
 
   private async claimHead(tx: DbTx, sessionId: string): Promise<ClaimResult> {
     const sessions = await tx.query<CodeTurnSessionRow & Record<string, unknown>>(
-      `SELECT s.id, s.project_id, p.worker_node_id, p.abs_path AS project_abs_path,
+      `SELECT s.id, s.project_id, p.worker_node_id, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
               s.agent_id, s.active_workflow_skill, s.status, s.external_session_ref,
               s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
               s.runtime_kind, s.workflow_mode, s.web_search_mode,

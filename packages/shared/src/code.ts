@@ -343,6 +343,8 @@ export const CodeSessionCreateReqSchema = z.object({
   workflowMode: CodeWorkflowModeSchema.optional(),
   /** O9：联网搜索三态，缺省 inherit */
   webSearchMode: CodeWebSearchModeSchema.optional(),
+  /** B2-3：新会话是否创建隔离 worktree；缺省主目录 */
+  worktree: z.boolean().optional(),
 });
 export type CodeSessionCreateReq = z.infer<typeof CodeSessionCreateReqSchema>;
 
@@ -652,8 +654,44 @@ export interface CodeSessionDto {
   /** B2-1：父会话的子任务统计（仅父会话返回） */
   subagentCount?: number;
   awaitingSubagentCount?: number;
+  /** B2-3：worktree 摘要 */
+  worktreeStatus?: CodeWorktreeStatus;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  worktreeBaseBranch?: string | null;
+  worktreeError?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** B2-3：worktree 状态 */
+export type CodeWorktreeStatus =
+  | 'none'
+  | 'creating'
+  | 'ready'
+  | 'dirty'
+  | 'unpushed'
+  | 'merged'
+  | 'conflict'
+  | 'cleanup_failed'
+  | 'removed'
+  | 'failed';
+
+export interface CodeWorktreeStatusDto {
+  sessionId: string;
+  status: CodeWorktreeStatus;
+  path: string | null;
+  branch: string | null;
+  baseRef: string | null;
+  baseBranch: string | null;
+  dirtyFiles: string[];
+  unpushedCommits: number;
+  merged: boolean;
+  referencedBy: string[];
+  conflictFiles: string[];
+  mergeCommit: string | null;
+  error: string | null;
+  checkedAt: string | null;
 }
 
 /** B2-1：子任务运行状态 */

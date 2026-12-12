@@ -84,6 +84,18 @@ export const codeSessions = pgTable('code_sessions', {
   relationshipToParent: varchar('relationship_to_parent', { length: 16 }),
   delegatedFrom: jsonb('delegated_from').notNull().default({}),
   depth: integer('depth').notNull().default(0),
+  /** B2-3：会话级 Git worktree；none 表示主目录运行 */
+  worktreePath: text('worktree_path'),
+  worktreeBranch: varchar('worktree_branch', { length: 128 }),
+  worktreeBaseRef: varchar('worktree_base_ref', { length: 128 }),
+  worktreeBaseBranch: varchar('worktree_base_branch', { length: 128 }),
+  worktreeStatus: varchar('worktree_status', { length: 24 })
+    .notNull()
+    .default('none'),
+  worktreeError: text('worktree_error'),
+  worktreeLastCheckedAt: timestamp('worktree_last_checked_at', {
+    withTimezone: true,
+  }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });

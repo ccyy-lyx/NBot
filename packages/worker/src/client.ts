@@ -41,6 +41,7 @@ import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { scanContextFiles } from './runtime/contextFiles.js';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
+import { createWorktree } from './runtime/worktreeManager.js';
 import {
   acquireAgentTurn,
   clearAgentSession,
@@ -1801,6 +1802,38 @@ export class WorkerClient {
           reqId,
           ok: true,
           data: { authorizedDirs: this.pathGuard.getAuthorizedDirs() },
+        });
+        return;
+      }
+
+      if (method === 'worktree.create') {
+        const repoPath = String(params.repoPath ?? '');
+        const sessionId = String(params.sessionId ?? '');
+        if (!repoPath || !sessionId) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: 'worktree.create 缺少 repoPath/sessionId',
+          });
+          return;
+        }
+        const nbotHome =
+          this.options.nbotHome ??
+          process.env.NBOT_HOME ??
+          path.join(os.homedir(), '.nbot');
+        const result = await createWorktree({ repoPath, sessionId, nbotHome });
+        if (result.ok && result.path) {
+          this.pathGuard.setAuthorizedDirs([
+            ...this.pathGuard.getAuthorizedDirs(),
+            result.path,
+          ]);
+        }
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: result.ok,
+          ...(result.ok ? { data: result } : { error: result.error }),
         });
         return;
       }

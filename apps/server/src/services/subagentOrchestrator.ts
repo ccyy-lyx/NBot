@@ -174,7 +174,7 @@ export class SubagentOrchestrator {
     const title = (input.title?.trim() || prompt.slice(0, 40)).slice(0, 120);
     const created = await this.db.withTransaction(async (tx) => {
       const parentRows = await tx.query<SessionRow & Record<string, unknown>>(
-        `SELECT s.id, s.project_id, p.worker_node_id, p.abs_path AS project_abs_path,
+        `SELECT s.id, s.project_id, p.worker_node_id, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                 s.agent_id, s.title, s.active_workflow_skill, s.status,
                 s.external_session_ref, s.permission_mode, s.model_id,
                 s.reasoning_effort, s.model_options, s.runtime_kind,
@@ -877,7 +877,7 @@ export class SubagentOrchestrator {
     sessionId: string
   ): Promise<CodeTurnSessionRow | null> {
     const rows = await this.db.query<CodeTurnSessionRow & Record<string, unknown>>(
-      `SELECT s.id, s.project_id, p.worker_node_id, p.abs_path AS project_abs_path,
+      `SELECT s.id, s.project_id, p.worker_node_id, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
               s.agent_id, s.active_workflow_skill, s.status, s.external_session_ref,
               s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
               s.runtime_kind, s.workflow_mode, s.web_search_mode,

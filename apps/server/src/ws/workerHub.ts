@@ -796,7 +796,14 @@ export class WorkerHub {
 
     // 同步云端已落库的离线授权目录至本机 PathGuard（与本机初始白名单取并集，避免离线新增目录派活被拒）
     const dbProjRows = await this.dbContext.query<{ abs_path: string }>(
-      `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1`,
+      `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1
+       UNION
+       SELECT s.worktree_path AS abs_path
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE p.worker_node_id = $1
+          AND s.worktree_path IS NOT NULL
+          AND s.worktree_status NOT IN ('removed', 'failed')`,
       [this.nodeId]
     );
     if (dbProjRows.length > 0 && this.socket === socket && socket.readyState === 1) {
