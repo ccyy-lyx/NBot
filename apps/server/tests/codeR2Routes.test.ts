@@ -306,6 +306,61 @@ describe('R2 子任务权限与目录', () => {
     }
   });
 
+  it('GET worktree 迟到结果不覆盖清理中/已清理状态', async () => {
+    const { bundle, auth, projectId, hub } = await setup();
+    try {
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '迟到回写',
+        worktreePath: 'D:/nbot-home/worktrees/r2-race',
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      const deferred: { resolve?: (value: unknown) => void } = {};
+      hub.callWorkerRpc = vi.fn(
+        (method: string) =>
+          method === 'worktree.status'
+            ? new Promise((resolve) => {
+                deferred.resolve = resolve;
+              })
+            : Promise.resolve({ ok: true })
+      ) as unknown as typeof hub.callWorkerRpc;
+      const getPromise = bundle.app.inject({
+        method: 'GET',
+        url: `/api/v1/code/sessions/${sessionId}/worktree`,
+        headers: auth,
+      });
+      const deadline = Date.now() + 5000;
+      while (!deferred.resolve && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(deferred.resolve).toBeTruthy();
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET worktree_status = 'creating' WHERE id = $1`,
+        [sessionId]
+      );
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET worktree_status = 'removed' WHERE id = $1`,
+        [sessionId]
+      );
+      deferred.resolve?.({
+        status: 'ready',
+        dirtyFiles: [],
+        unpushedCommits: 0,
+        merged: false,
+      });
+      const res = await getPromise;
+      expect(res.statusCode).toBe(200);
+      expect(res.json().data.status).toBe('removed');
+      const rows = await bundle.dbContext.query<{ worktree_status: string }>(
+        `SELECT worktree_status FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(rows[0].worktree_status).toBe('removed');
+    } finally {
+      await bundle.close();
+    }
+  });
+
   it('删除最后一条排队追问后立即重新结算子任务', async () => {
     const { bundle, auth, projectId } = await setup();
     try {

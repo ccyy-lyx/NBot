@@ -442,15 +442,32 @@ export async function recoverPendingSessions(
   return recovered;
 }
 
+async function loadAbandonSummary(
+  db: DbContext,
+  sessionId: string
+): Promise<string> {
+  const rows = await db.query<{ content: string }>(
+    `SELECT content FROM code_messages
+      WHERE code_session_id = $1 AND sender_type = 'system'
+        AND content LIKE '已放弃恢复上次原生会话。最近上下文摘要：%'
+      ORDER BY created_at DESC LIMIT 1`,
+    [sessionId]
+  );
+  const saved = rows[0]?.content.split('最近上下文摘要：')[1]?.trim();
+  if (saved) return saved;
+  return (await loadRecentSummary(db, sessionId, 4000)) || '（无可用消息）';
+}
+
 export async function abandonRecovery(
   deps: RecoveryDeps,
   sessionId: string
 ): Promise<CodeRecoveryDto> {
   const existing = await loadRecoveryRow(deps.db, sessionId);
   if (!existing) throw new Error('会话不存在');
-  // R-10：已放弃时重复点击不再重复写摘要
+  // R-10：已放弃时重复点击不再重复写摘要，但仍返回最新终态与摘要
   if (existing.recovery_status === 'reset_required') {
-    return toRecoveryDto(existing);
+    const summary = await loadAbandonSummary(deps.db, sessionId);
+    return { ...toRecoveryDto(existing), handoffSummary: summary };
   }
   // 摘要先在事务外读取，真正写入时在行锁内复核状态，双端同时放弃只生效一次
   const summary = await loadRecentSummary(deps.db, sessionId, 4000);
@@ -463,9 +480,9 @@ export async function abandonRecovery(
       [sessionId]
     );
     const row = rows[0];
-    if (!row) return { applied: false as const, dto: null };
+    if (!row) return { applied: false as const };
     if (row.recovery_status === 'reset_required') {
-      return { applied: false as const, dto: null };
+      return { applied: false as const };
     }
     await tx.query(
       `UPDATE code_sessions
@@ -483,10 +500,14 @@ export async function abandonRecovery(
         `已放弃恢复上次原生会话。最近上下文摘要：\n${summary || '（无可用消息）'}`,
       ]
     );
-    return { applied: true as const, dto: null };
+    return { applied: true as const };
   });
   if (!result.applied) {
-    return result.dto ? toRecoveryDto(result.dto) : toRecoveryDto(existing);
+    // 并发后进事务必须回读数据库最新终态，绝不能返回事务前旧 pending
+    const latest = await loadRecoveryRow(deps.db, sessionId);
+    if (!latest) throw new Error('会话不存在');
+    const latestSummary = await loadAbandonSummary(deps.db, sessionId);
+    return { ...toRecoveryDto(latest), handoffSummary: latestSummary };
   }
   const dto: CodeRecoveryDto = {
     sessionId,
@@ -495,7 +516,7 @@ export async function abandonRecovery(
     accountHash: null,
     checkedAt: new Date().toISOString(),
     // R4/S-M03：给前端“放弃并新建”直接带入上下文
-    handoffSummary: summary,
+    handoffSummary: summary || '（无可用消息）',
   };
   deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', dto);
   return dto;

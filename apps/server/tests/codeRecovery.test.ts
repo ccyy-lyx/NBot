@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
-import { recoverPendingSessions } from '../src/services/codeRecovery.js';
+import {
+  abandonRecovery,
+  recoverPendingSessions,
+} from '../src/services/codeRecovery.js';
 import type { RecoveryWorkerHub } from '../src/services/codeRecovery.js';
 
 async function setupBundle() {
@@ -377,6 +380,47 @@ describe('B2-4 S2 原生会话恢复状态与确认', () => {
       );
       expect(offline).toBe(0);
       expect(callWorkerRpc).toHaveBeenCalledTimes(2);
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('双端并发放弃返回同一 reset_required 最新态且只写一条摘要', async () => {
+    const { bundle, projectId } = await setupBundle();
+    try {
+      const sessionId = await insertSession(bundle, projectId);
+      await bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'owner', '并发放弃前的上下文')`,
+        [sessionId]
+      );
+      const workerHub: RecoveryWorkerHub = {
+        isOnline: () => true,
+        callWorkerRpc: async <T>(): Promise<T> => ({}) as T,
+      };
+      const deps = {
+        db: bundle.dbContext,
+        workerHub,
+        clientHub: { broadcastToRole: () => undefined },
+      };
+      const [first, second] = await Promise.all([
+        abandonRecovery(deps, sessionId),
+        abandonRecovery(deps, sessionId),
+      ]);
+      expect(first.status).toBe('reset_required');
+      expect(second.status).toBe('reset_required');
+      expect(first.handoffSummary).toContain('并发放弃前的上下文');
+      expect(second.handoffSummary).toContain('并发放弃前的上下文');
+      const messages = await bundle.dbContext.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM code_messages
+          WHERE code_session_id = $1 AND sender_type = 'system'
+            AND content LIKE '已放弃恢复上次原生会话。最近上下文摘要：%'`,
+        [sessionId]
+      );
+      expect(messages[0].count).toBe('1');
+      const repeat = await abandonRecovery(deps, sessionId);
+      expect(repeat.status).toBe('reset_required');
+      expect(repeat.handoffSummary).toContain('并发放弃前的上下文');
     } finally {
       await bundle.close();
     }

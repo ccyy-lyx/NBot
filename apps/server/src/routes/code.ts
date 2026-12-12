@@ -1377,6 +1377,15 @@ export function registerCodeRoutes(
         });
       }
       if (
+        row.worktree_status === 'none' ||
+        row.worktree_status === 'creating' ||
+        row.worktree_status === 'removed' ||
+        row.worktree_status === 'failed'
+      ) {
+        // 清理占用/已清理期间不再探测 Worker，避免迟到状态复活目录
+        return createSuccess(await worktreeDto(row));
+      }
+      if (
         workerHub.isOnline() &&
         row.worktree_path &&
         row.worktree_branch &&
@@ -1402,17 +1411,23 @@ export function registerCodeRoutes(
             },
             20_000
           );
-          await dbContext.query(
+          const updated = await dbContext.query<{ id: string }>(
             `UPDATE code_sessions
                 SET worktree_status = $2, worktree_error = $3,
                     worktree_last_checked_at = NOW(), updated_at = NOW()
-              WHERE id = $1`,
+              WHERE id = $1
+                AND worktree_status NOT IN ('creating', 'removed', 'none')
+              RETURNING id`,
             [id, status.status, status.error ?? null]
           );
-          return createSuccess(await worktreeDto(row, status));
-        } catch (err) {
+          const latest = updated[0] ? row : await loadWorktreeSession(id);
           return createSuccess(
-            await worktreeDto(row, {
+            await worktreeDto(latest ?? row, updated[0] ? status : undefined)
+          );
+        } catch (err) {
+          const latest = await loadWorktreeSession(id);
+          return createSuccess(
+            await worktreeDto(latest ?? row, {
               error: err instanceof Error ? err.message : '读取 worktree 状态失败',
             })
           );
@@ -1522,37 +1537,47 @@ export function registerCodeRoutes(
           if (occupancy.length > 0) {
             cleanup = { removed: false, kept: true, reasons: occupancy };
           } else {
-            // 与派发互斥：清理期间标记 creating，派发入口会拒绝
-            await dbContext.query(
+            // 与派发互斥：条件占用 creating，避免清理竞态
+            const lock = await dbContext.query<{ id: string }>(
               `UPDATE code_sessions SET worktree_status = 'creating', updated_at = NOW()
-                WHERE id = $1`,
+                WHERE id = $1
+                  AND worktree_status NOT IN ('creating', 'removed', 'none')
+                RETURNING id`,
               [id]
             );
-            try {
-              cleanup = await workerHub.callWorkerRpc<{
-                removed: boolean;
-                kept: boolean;
-                reasons: string[];
-              }>(
-                'worktree.remove',
-                {
-                  repoPath: basePath,
-                  worktreePath: row.worktree_path,
-                  branch: row.worktree_branch,
-                  baseRef: row.worktree_base_ref,
-                  baseBranch: row.worktree_base_branch,
-                  sessionId: row.id,
-                },
-                30_000
-              );
-            } catch (err) {
+            if (!lock[0]) {
               cleanup = {
                 removed: false,
                 kept: true,
-                reasons: [
-                  err instanceof Error ? err.message : '合并后自动清理失败',
-                ],
+                reasons: ['隔离目录正在清理或已清理'],
               };
+            } else {
+              try {
+                cleanup = await workerHub.callWorkerRpc<{
+                  removed: boolean;
+                  kept: boolean;
+                  reasons: string[];
+                }>(
+                  'worktree.remove',
+                  {
+                    repoPath: basePath,
+                    worktreePath: row.worktree_path,
+                    branch: row.worktree_branch,
+                    baseRef: row.worktree_base_ref,
+                    baseBranch: row.worktree_base_branch,
+                    sessionId: row.id,
+                  },
+                  30_000
+                );
+              } catch (err) {
+                cleanup = {
+                  removed: false,
+                  kept: true,
+                  reasons: [
+                    err instanceof Error ? err.message : '合并后自动清理失败',
+                  ],
+                };
+              }
             }
           }
         }
@@ -1565,23 +1590,25 @@ export function registerCodeRoutes(
           `UPDATE code_sessions
               SET worktree_status = $2, worktree_error = $3,
                   worktree_last_checked_at = NOW(), updated_at = NOW()
-            WHERE id = $1`,
+            WHERE id = $1
+              AND worktree_status NOT IN ('removed', 'creating')`,
           [id, finalStatus, cleanup.removed ? null : cleanup.reasons.join('；')]
         );
+        const latest = (await loadWorktreeSession(id)) ?? {
+          ...row,
+          worktree_status: finalStatus,
+        };
         return createSuccess({
           merged: true,
           conflict: false,
           conflictFiles: [],
           mergeCommit: result.mergeCommit ?? null,
           cleanup,
-          worktree: await worktreeDto(
-            { ...row, worktree_status: finalStatus },
-            {
-              status: finalStatus,
-              merged: true,
-              error: cleanup.removed ? undefined : cleanup.reasons.join('；'),
-            }
-          ),
+          worktree: await worktreeDto(latest, {
+            status: latest.worktree_status,
+            merged: true,
+            error: cleanup.removed ? undefined : cleanup.reasons.join('；'),
+          }),
         });
       } catch (err) {
         const message =
@@ -1649,12 +1676,26 @@ export function registerCodeRoutes(
         });
       }
       const basePath = row.worktree_base_path ?? row.project_abs_path;
-      // 与派发互斥：短暂占用 creating 状态，派发入口会拒绝
-      await dbContext.query(
+      // 与派发互斥：条件占用 creating，避免并发清理互相踩踏
+      const lock = await dbContext.query<{ id: string }>(
         `UPDATE code_sessions SET worktree_status = 'creating', updated_at = NOW()
-          WHERE id = $1`,
+          WHERE id = $1
+            AND worktree_status NOT IN ('creating', 'removed', 'none')
+          RETURNING id`,
         [id]
       );
+      if (!lock[0]) {
+        const latest = (await loadWorktreeSession(id)) ?? row;
+        return createSuccess({
+          removed: false,
+          kept: true,
+          reasons: ['隔离目录正在清理或已清理'],
+          worktree: await worktreeDto(latest, {
+            status: latest.worktree_status,
+            error: '隔离目录正在清理或已清理',
+          }),
+        });
+      }
       try {
         const result = await workerHub.callWorkerRpc<{
           removed: boolean;
