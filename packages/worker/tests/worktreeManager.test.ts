@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createWorktree } from '../src/runtime/worktreeManager.js';
+import { createWorktree, getWorktreeStatus, removeWorktree } from '../src/runtime/worktreeManager.js';
 
 const tempDirs: string[] = [];
 
@@ -73,5 +73,53 @@ describe('B2-3 S1 Worker worktree 创建', () => {
       nbotHome: home,
     });
     expect(notGit.ok).toBe(false);
+  });
+
+  it('状态检查脏/未推送/已合并，风险时保留', async () => {
+    const repo = makeRepo();
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-home-'));
+    tempDirs.push(home);
+    const sessionId = '44444444-4444-4444-8444-444444444444';
+    const created = await createWorktree({
+      repoPath: repo,
+      sessionId,
+      nbotHome: home,
+    });
+    expect(created.ok).toBe(true);
+    const input = {
+      repoPath: repo,
+      worktreePath: created.path!,
+      branch: created.branch!,
+      baseRef: created.baseRef!,
+      baseBranch: created.baseBranch!,
+    };
+
+    fs.writeFileSync(path.join(created.path!, 'dirty.txt'), 'dirty\n');
+    const dirty = await getWorktreeStatus(input);
+    expect(dirty.status).toBe('dirty');
+    expect(dirty.dirtyFiles.length).toBe(1);
+    const keptDirty = await removeWorktree(input);
+    expect(keptDirty.kept).toBe(true);
+    expect(keptDirty.reasons.join('')).toContain('未提交');
+
+    execFileSync('git', ['add', '.'], { cwd: created.path! });
+    execFileSync('git', ['commit', '-m', 'child change'], {
+      cwd: created.path!,
+    });
+    const unpushed = await getWorktreeStatus(input);
+    expect(unpushed.status).toBe('unpushed');
+    expect(unpushed.unpushedCommits).toBe(1);
+    const keptUnpushed = await removeWorktree(input);
+    expect(keptUnpushed.kept).toBe(true);
+    expect(keptUnpushed.reasons.join('')).toContain('未推送');
+
+    execFileSync('git', ['merge', '--no-ff', created.branch!, '-m', 'merge'], {
+      cwd: repo,
+    });
+    const merged = await getWorktreeStatus(input);
+    expect(merged.merged).toBe(true);
+    const removed = await removeWorktree(input);
+    expect(removed.removed).toBe(true);
+    expect(fs.existsSync(created.path!)).toBe(false);
   });
 });

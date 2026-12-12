@@ -41,7 +41,11 @@ import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { scanContextFiles } from './runtime/contextFiles.js';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
-import { createWorktree } from './runtime/worktreeManager.js';
+import {
+  createWorktree,
+  getWorktreeStatus,
+  removeWorktree,
+} from './runtime/worktreeManager.js';
 import {
   acquireAgentTurn,
   clearAgentSession,
@@ -1834,6 +1838,48 @@ export class WorkerClient {
           reqId,
           ok: result.ok,
           ...(result.ok ? { data: result } : { error: result.error }),
+        });
+        return;
+      }
+
+      if (method === 'worktree.status') {
+        const result = await getWorktreeStatus({
+          repoPath: String(params.repoPath ?? ''),
+          worktreePath: String(params.worktreePath ?? ''),
+          branch: String(params.branch ?? ''),
+          baseRef: String(params.baseRef ?? ''),
+          baseBranch: String(params.baseBranch ?? ''),
+        });
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: result.ok,
+          ...(result.ok ? { data: result } : { error: result.error }),
+        });
+        return;
+      }
+
+      if (method === 'worktree.remove') {
+        const worktreePath = String(params.worktreePath ?? '');
+        const result = await removeWorktree({
+          repoPath: String(params.repoPath ?? ''),
+          worktreePath,
+          branch: String(params.branch ?? ''),
+          baseRef: String(params.baseRef ?? ''),
+          baseBranch: String(params.baseBranch ?? ''),
+        });
+        if (result.removed && worktreePath) {
+          this.pathGuard.setAuthorizedDirs(
+            this.pathGuard
+              .getAuthorizedDirs()
+              .filter((dir) => dir !== worktreePath)
+          );
+        }
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: result.ok,
+          ...(result.ok ? { data: result } : { error: result.reasons.join('；') }),
         });
         return;
       }

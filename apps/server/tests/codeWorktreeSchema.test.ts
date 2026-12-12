@@ -82,4 +82,105 @@ describe('B2-3 S1 worktree 数据模型与 cwd', () => {
     });
     expect(parsed.worktree).toBe(true);
   });
+
+  it('worktree 状态查询与安全清理路由', async () => {
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory',
+      logger: false,
+      masterKey: 'nbot-b23-route-master-key-32!',
+      jwtSecret: 'nbot-b23-route-jwt-secret-32!',
+      workerToken: 'nbot-b23-route-worker-token!',
+    });
+    try {
+      const ownerRes = await bundle.app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/setup-owner',
+        payload: {
+          username: 'owner_b23_route',
+          displayName: '主人',
+          password: 'Password#2026',
+        },
+      });
+      const auth = {
+        authorization: `Bearer ${ownerRes.json().data.accessToken as string}`,
+      };
+      const nodeId = randomUUID();
+      const projectId = randomUUID();
+      const sessionId = randomUUID();
+      await bundle.dbContext.query(
+        `INSERT INTO worker_nodes (id, node_key, hostname, platform, online)
+         VALUES ($1, 'primary-pc', 'test-pc', 'win32', TRUE)`,
+        [nodeId]
+      );
+      await bundle.dbContext.query(
+        `INSERT INTO authorized_projects (id, worker_node_id, name, abs_path)
+         VALUES ($1, $2, 'demo', $3)`,
+        [projectId, nodeId, `D:/repos/${projectId}`]
+      );
+      await bundle.dbContext.query(
+        `INSERT INTO code_sessions
+           (id, project_id, agent_id, title, status, permission_mode,
+            worktree_path, worktree_branch, worktree_base_ref,
+            worktree_base_branch, worktree_status)
+         VALUES ($1, $2, 'codex', '隔离会话', 'idle', 'approval',
+                 $3, 'nbot/abcdef12', 'abc123', 'main', 'ready')`,
+        [sessionId, projectId, `D:/nbot-home/worktrees/${sessionId}`]
+      );
+      const hub = bundle.workerHub as unknown as {
+        online: boolean;
+        socket: { readyState: number } | null;
+        callWorkerRpc: (
+          method: string,
+          params: Record<string, unknown>
+        ) => Promise<unknown>;
+      };
+      hub.online = true;
+      hub.socket = {
+        readyState: 1,
+        close: () => undefined,
+        send: () => undefined,
+      } as unknown as { readyState: number };
+      hub.callWorkerRpc = async (method) => {
+        if (method === 'worktree.status') {
+          return {
+            status: 'dirty',
+            dirtyFiles: ['src/app.ts'],
+            unpushedCommits: 1,
+            merged: false,
+          };
+        }
+        return { removed: true, kept: false, reasons: [] };
+      };
+
+      const statusRes = await bundle.app.inject({
+        method: 'GET',
+        url: `/api/v1/code/sessions/${sessionId}/worktree`,
+        headers: auth,
+      });
+      expect(statusRes.statusCode).toBe(200);
+      expect(statusRes.json().data).toMatchObject({
+        status: 'dirty',
+        dirtyFiles: ['src/app.ts'],
+        branch: 'nbot/abcdef12',
+      });
+
+      const cleanupRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/cleanup`,
+        headers: auth,
+      });
+      expect(cleanupRes.statusCode).toBe(200);
+      expect(cleanupRes.json().data).toMatchObject({
+        removed: true,
+        kept: false,
+      });
+      const rows = await bundle.dbContext.query<{ worktree_status: string }>(
+        `SELECT worktree_status FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(rows[0].worktree_status).toBe('removed');
+    } finally {
+      await bundle.close();
+    }
+  });
 });

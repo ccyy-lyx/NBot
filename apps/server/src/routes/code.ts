@@ -48,6 +48,7 @@ import {
   type CodeWorkspaceStatusDto,
   type CodeWorkflowMode,
   type CodeWorktreeStatus,
+  type CodeWorktreeStatusDto,
   type RuntimeKind,
   type WorkflowSkillId,
 } from '@nbot/shared';
@@ -1168,6 +1169,251 @@ export function registerCodeRoutes(
         children,
         grandchildren,
       });
+    }
+  );
+
+  // B2-3：worktree 状态与安全清理
+  const loadWorktreeSession = async (id: string) => {
+    const rows = await dbContext.query<{
+      id: string;
+      project_id: string;
+      worker_node_id: string;
+      project_abs_path: string;
+      worktree_path: string | null;
+      worktree_branch: string | null;
+      worktree_base_ref: string | null;
+      worktree_base_branch: string | null;
+      worktree_status: CodeWorktreeStatus;
+      worktree_error: string | null;
+      worktree_last_checked_at: Date | string | null;
+    }>(
+      `SELECT s.id, s.project_id, p.worker_node_id, p.abs_path AS project_abs_path,
+              s.worktree_path, s.worktree_branch, s.worktree_base_ref,
+              s.worktree_base_branch, s.worktree_status, s.worktree_error,
+              s.worktree_last_checked_at
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.id = $1`,
+      [id]
+    );
+    return rows[0] ?? null;
+  };
+
+  const worktreeDto = async (
+    row: NonNullable<Awaited<ReturnType<typeof loadWorktreeSession>>>,
+    onlineStatus?: {
+      status?: string;
+      dirtyFiles?: string[];
+      unpushedCommits?: number;
+      merged?: boolean;
+      error?: string;
+    }
+  ): Promise<CodeWorktreeStatusDto> => {
+    const referenced = row.worktree_path
+      ? await dbContext.query<{ id: string; title: string }>(
+          `SELECT id, title FROM code_sessions
+            WHERE worktree_path = $1 AND id <> $2
+              AND worktree_status NOT IN ('removed', 'failed')
+            LIMIT 20`,
+          [row.worktree_path, row.id]
+        )
+      : [];
+    const checkedAt = row.worktree_last_checked_at
+      ? toIso(row.worktree_last_checked_at)
+      : null;
+    return {
+      sessionId: row.id,
+      status:
+        (onlineStatus?.status as CodeWorktreeStatus | undefined) ??
+        row.worktree_status ??
+        'none',
+      path: row.worktree_path,
+      branch: row.worktree_branch,
+      baseRef: row.worktree_base_ref,
+      baseBranch: row.worktree_base_branch,
+      dirtyFiles: onlineStatus?.dirtyFiles ?? [],
+      unpushedCommits: onlineStatus?.unpushedCommits ?? 0,
+      merged: onlineStatus?.merged ?? false,
+      referencedBy: referenced.map((item) => item.id),
+      conflictFiles: [],
+      mergeCommit: null,
+      error: onlineStatus?.error ?? row.worktree_error,
+      checkedAt,
+    };
+  };
+
+  app.get(
+    '/api/v1/code/sessions/:id/worktree',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const row = await loadWorktreeSession(id);
+      if (!row) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      if (
+        workerHub.isOnline() &&
+        row.worktree_path &&
+        row.worktree_branch &&
+        row.worktree_base_ref &&
+        row.worktree_base_branch
+      ) {
+        try {
+          const status = await workerHub.callWorkerRpc<{
+            status: string;
+            dirtyFiles: string[];
+            unpushedCommits: number;
+            merged: boolean;
+            error?: string;
+          }>(
+            'worktree.status',
+            {
+              repoPath: row.project_abs_path,
+              worktreePath: row.worktree_path,
+              branch: row.worktree_branch,
+              baseRef: row.worktree_base_ref,
+              baseBranch: row.worktree_base_branch,
+            },
+            20_000
+          );
+          await dbContext.query(
+            `UPDATE code_sessions
+                SET worktree_status = $2, worktree_error = $3,
+                    worktree_last_checked_at = NOW(), updated_at = NOW()
+              WHERE id = $1`,
+            [id, status.status, status.error ?? null]
+          );
+          return createSuccess(await worktreeDto(row, status));
+        } catch (err) {
+          return createSuccess(
+            await worktreeDto(row, {
+              error: err instanceof Error ? err.message : '读取 worktree 状态失败',
+            })
+          );
+        }
+      }
+      return createSuccess(await worktreeDto(row));
+    }
+  );
+
+  app.post(
+    '/api/v1/code/sessions/:id/worktree/cleanup',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const row = await loadWorktreeSession(id);
+      if (!row) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      if (!row.worktree_path || !row.worktree_branch) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Session has no worktree',
+          userMessage: '该会话没有隔离 worktree',
+        });
+      }
+      const referenced = await dbContext.query<{ id: string }>(
+        `SELECT id FROM code_sessions
+          WHERE worktree_path = $1 AND id <> $2
+            AND worktree_status NOT IN ('removed', 'failed')
+          LIMIT 1`,
+        [row.worktree_path, row.id]
+      );
+      if (referenced.length > 0) {
+        return createSuccess({
+          removed: false,
+          kept: true,
+          reasons: ['worktree 仍被其他会话引用'],
+          worktree: await worktreeDto(row, {
+            status: 'cleanup_failed',
+          }),
+        });
+      }
+      try {
+        const result = await workerHub.callWorkerRpc<{
+          removed: boolean;
+          kept: boolean;
+          reasons: string[];
+        }>(
+          'worktree.remove',
+          {
+            repoPath: row.project_abs_path,
+            worktreePath: row.worktree_path,
+            branch: row.worktree_branch,
+            baseRef: row.worktree_base_ref,
+            baseBranch: row.worktree_base_branch,
+          },
+          30_000
+        );
+        if (result.removed) {
+          await dbContext.query(
+            `UPDATE code_sessions
+                SET worktree_status = 'removed', worktree_error = NULL,
+                    worktree_last_checked_at = NOW(), updated_at = NOW()
+              WHERE id = $1`,
+            [id]
+          );
+          return createSuccess({
+            removed: true,
+            kept: false,
+            reasons: [],
+            worktree: await worktreeDto({
+              ...row,
+              worktree_status: 'removed',
+              worktree_error: null,
+            }),
+          });
+        }
+        const reasons = result.reasons ?? ['worktree 仍有风险，已保留'];
+        await dbContext.query(
+          `UPDATE code_sessions
+              SET worktree_status = 'cleanup_failed', worktree_error = $2,
+                  worktree_last_checked_at = NOW(), updated_at = NOW()
+            WHERE id = $1`,
+          [id, reasons.join('；').slice(0, 2000)]
+        );
+        return createSuccess({
+          removed: false,
+          kept: true,
+          reasons,
+          worktree: await worktreeDto(row, {
+            status: 'cleanup_failed',
+            error: reasons.join('；'),
+          }),
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : '删除 worktree 失败';
+        await dbContext.query(
+          `UPDATE code_sessions
+              SET worktree_status = 'cleanup_failed', worktree_error = $2,
+                  worktree_last_checked_at = NOW(), updated_at = NOW()
+            WHERE id = $1`,
+          [id, message.slice(0, 2000)]
+        );
+        return createSuccess({
+          removed: false,
+          kept: true,
+          reasons: [message],
+          worktree: await worktreeDto(row, {
+            status: 'cleanup_failed',
+            error: message,
+          }),
+        });
+      }
     }
   );
 
