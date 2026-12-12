@@ -2,7 +2,7 @@
  * B2-1：父会话内的子任务面板。
  * 只展示父会话下的子任务；子会话本身不进左侧主列表。
  */
-import { Clock3, Square, Waypoints } from 'lucide-react';
+import { Clock3, MessageSquare, Square, Waypoints } from 'lucide-react';
 import type { CodeSubagentRunDto, CodeSubagentStatus } from '@nbot/shared';
 
 const STATUS_LABEL: Record<CodeSubagentStatus, string> = {
@@ -139,6 +139,17 @@ export function CodeSubagentPanel({
                   <Clock3 size={10} />
                   {formatDuration(run)}
                 </span>
+                {onOpen && (
+                  <button
+                    type="button"
+                    className="text-[10px] inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border cursor-pointer shrink-0"
+                    style={{ borderColor: 'var(--border)', color: 'var(--text)' }}
+                    onClick={() => onOpen(run.childSessionId)}
+                  >
+                    <MessageSquare size={9} />
+                    {active ? '追问' : '继续对话'}
+                  </button>
+                )}
                 {active && onStop && (
                   <button
                     type="button"

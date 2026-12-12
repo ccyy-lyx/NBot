@@ -874,6 +874,13 @@ export class NBotApiClient {
     );
   }
 
+  /** B2-6：按 id 读取会话；子会话不进入主列表时用于直达 */
+  public getCodeSession(sessionId: string): Promise<CodeSessionDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}`
+    );
+  }
+
   /** B2-3：worktree 状态 */
   public getCodeWorktree(sessionId: string): Promise<CodeWorktreeStatusDto> {
     return this.request(

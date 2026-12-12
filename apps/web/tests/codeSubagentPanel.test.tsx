@@ -50,6 +50,8 @@ describe('B2-1 CodeSubagentPanel', () => {
     expect(onStop).toHaveBeenCalledWith('child-1');
     fireEvent.click(screen.getByText('分析差异'));
     expect(onOpen).toHaveBeenCalledWith('child-1');
+    fireEvent.click(screen.getByText('追问'));
+    expect(onOpen).toHaveBeenCalledTimes(2);
   });
 
   it('完成/失败子任务展示结果或错误，不显示停止', () => {

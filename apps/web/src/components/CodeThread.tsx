@@ -71,6 +71,7 @@ import { MessageMeta } from './message/MessageMeta';
 import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
 import { CodeRecoveryBanner } from './CodeRecoveryBanner';
+import { CodeChildSessionBanner } from './CodeChildSessionBanner';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
 import { CodeSubagentPanel } from './CodeSubagentPanel';
 import { CodeWorktreePanel } from './CodeWorktreePanel';
@@ -201,6 +202,9 @@ export interface CodeThreadProps {
   onRetryRecovery?: () => void;
   onAbandonRecovery?: () => void;
   onDismissRecovery?: () => void;
+  /** B2-6：子会话身份与返回父会话 */
+  parentSessionTitle?: string | null;
+  onBackToParent?: () => void;
   /** 会话生命周期：归档 / 删除 / 复制 ID */
   onArchiveSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
@@ -268,6 +272,8 @@ export function CodeThread({
   onRetryRecovery,
   onAbandonRecovery,
   onDismissRecovery,
+  parentSessionTitle = null,
+  onBackToParent,
   onArchiveSession,
   onDeleteSession,
   onCopySessionId,
@@ -745,6 +751,12 @@ export function CodeThread({
         </div>
       </header>
       )}
+      {activeSession?.parentSessionId ? (
+        <CodeChildSessionBanner
+          parentTitle={parentSessionTitle}
+          onBackToParent={onBackToParent}
+        />
+      ) : null}
       {agentActivity &&
         (agentActivity.state === 'running' ||
           agentActivity.state === 'stale') &&

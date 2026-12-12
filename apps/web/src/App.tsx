@@ -264,6 +264,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   >({});
   const [codeRecoveryBusy, setCodeRecoveryBusy] = useState(false);
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
+  /** B2-6：子会话/直达会话不在主列表时按 id 缓存 */
+  const [codeExtraSessions, setCodeExtraSessions] = useState<
+    Record<string, CodeSessionDto>
+  >({});
   const [archivedCodeSessions, setArchivedCodeSessions] = useState<
     CodeSessionDto[]
   >([]);
@@ -1509,6 +1513,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCreateGroupOpen(false);
     setCodeStatus(null);
     setCodeSessions([]);
+    setCodeExtraSessions({});
     setArchivedCodeSessions([]);
     setArchivedCodeOpen(false);
     setDeleteCodeTarget(null);
@@ -1651,6 +1656,38 @@ export function AppContent({ initialPath }: AppRouterProps) {
       active = false;
     };
   }, [api, userId, isOwnerRole, activeCodeSessionId]);
+
+  // B2-6：子会话不进入主列表；选中未知 id 时按 id 拉取并缓存，避免回落到草稿页
+  useEffect(() => {
+    if (!userId || !isOwnerRole || !activeCodeSessionId) return;
+    const sessionId = activeCodeSessionId;
+    if (
+      codeSessions.some((session) => session.id === sessionId) ||
+      archivedCodeSessions.some((session) => session.id === sessionId) ||
+      codeExtraSessions[sessionId]
+    ) {
+      return;
+    }
+    let active = true;
+    api
+      .getCodeSession(sessionId)
+      .then((session) => {
+        if (!active) return;
+        setCodeExtraSessions((prev) => ({ ...prev, [sessionId]: session }));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [
+    api,
+    userId,
+    isOwnerRole,
+    activeCodeSessionId,
+    codeSessions,
+    archivedCodeSessions,
+    codeExtraSessions,
+  ]);
 
   // 加载选中会话历史消息（失败时明确写入错误提示，绝不静默吞错呈现假空态）
   useEffect(() => {
@@ -2092,6 +2129,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 ? { ...session, status: status as CodeSessionDto['status'] }
                 : session
             )
+          );
+          setCodeExtraSessions((prev) =>
+            prev[sid]
+              ? {
+                  ...prev,
+                  [sid]: {
+                    ...prev[sid],
+                    status: status as CodeSessionDto['status'],
+                  },
+                }
+              : prev
           );
         }
       } else if (isOwnerRole && event.type === 'code.recovery.updated') {
@@ -3093,6 +3141,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           const activeCodeSession = activeCodeSessionId
             ? codeSessions.find((s) => s.id === activeCodeSessionId) ??
               archivedCodeSessions.find((s) => s.id === activeCodeSessionId) ??
+              codeExtraSessions[activeCodeSessionId] ??
               null
             : null;
           const sid = activeCodeSession?.id ?? '';
@@ -3136,6 +3185,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }
               sessions={codeSessions}
               activeSession={activeCodeSession}
+              parentSessionTitle={
+                activeCodeSession?.parentSessionId
+                  ? codeSessions.find(
+                      (session) => session.id === activeCodeSession.parentSessionId
+                    )?.title ?? null
+                  : null
+              }
+              onBackToParent={
+                activeCodeSession?.parentSessionId
+                  ? () =>
+                      handleSelectCodeSession(
+                        activeCodeSession.parentSessionId as string
+                      )
+                  : undefined
+              }
               messages={sid ? codeMessagesBySession[sid] ?? [] : []}
               approvals={codeApprovals}
               rules={codeRules}

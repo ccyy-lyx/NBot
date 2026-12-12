@@ -466,6 +466,45 @@ describe('B2-1 S2 子智能体编排', () => {
     }
   });
 
+  it('子会话有排队追问时父会话不提前结算', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const created = await createChild(fixture, 'follow-up', 'readonly');
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_send_queue
+           (code_session_id, client_msg_id, content, workflow_skill, position)
+         VALUES ($1, 'follow-up-1', '补充看下测试', 'auto', 1)`,
+        [created.childSessionId]
+      );
+      await fixture.orchestrator.onTurnTerminal(
+        created.childSessionId,
+        'done'
+      );
+      let run = (
+        await fixture.orchestrator.listSubagents(fixture.parentId)
+      ).find((item) => item.id === created.run.id);
+      expect(run?.status).toBe('running');
+
+      await fixture.bundle.dbContext.query(
+        `DELETE FROM code_send_queue
+          WHERE code_session_id = $1 AND client_msg_id = 'follow-up-1'`,
+        [created.childSessionId]
+      );
+      await fixture.orchestrator.onTurnTerminal(
+        created.childSessionId,
+        'done'
+      );
+      run = (await fixture.orchestrator.listSubagents(fixture.parentId)).find(
+        (item) => item.id === created.run.id
+      );
+      expect(run?.status).toBe('done');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
   it('可写子任务 worktree 创建失败时回退主目录并继续派发', async () => {
     const fixture = await createFixture();
     try {

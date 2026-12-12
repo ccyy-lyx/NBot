@@ -483,7 +483,16 @@ export class SubagentOrchestrator {
       [sessionId]
     );
     if (childRows[0]) {
-      await this.settleChild(childRows[0], kind);
+      // B2-6：子会话仍有排队追问时先不结算；队列清空后的终态再回灌父会话
+      const queued = await this.db.query<{ id: string }>(
+        `SELECT id FROM code_send_queue
+          WHERE code_session_id = $1 AND status = 'queued'
+          ORDER BY position ASC, created_at ASC LIMIT 1`,
+        [sessionId]
+      );
+      if (!queued[0]) {
+        await this.settleChild(childRows[0], kind);
+      }
     }
     const parentRows = await this.db.query<{ id: string }>(
       `SELECT id FROM code_subagent_runs WHERE parent_session_id = $1 LIMIT 1`,
