@@ -34,6 +34,7 @@ import {
   type CodeMessageDto,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
+  type CodeRecoveryDto,
   type CodeSessionDto,
   type CodeSessionSettingsReq,
   type CodeStreamEventDto,
@@ -257,6 +258,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeWorktreeBySession, setCodeWorktreeBySession] = useState<
     Record<string, CodeWorktreeStatusDto>
   >({});
+  /** B2-4：按会话缓存原生恢复状态 */
+  const [codeRecoveryBySession, setCodeRecoveryBySession] = useState<
+    Record<string, CodeRecoveryDto>
+  >({});
+  const [codeRecoveryBusy, setCodeRecoveryBusy] = useState(false);
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
   const [archivedCodeSessions, setArchivedCodeSessions] = useState<
     CodeSessionDto[]
@@ -1301,6 +1307,45 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api]
   );
 
+  /** B2-4：恢复动作后重新拉取消息，展示系统提示/摘要 */
+  const refreshCodeMessages = useCallback(
+    async (sessionId: string) => {
+      try {
+        const res = await api.listCodeMessages(sessionId);
+        setCodeMessagesBySession((prev) => ({
+          ...prev,
+          [sessionId]: Array.isArray(res?.items) ? res.items : [],
+        }));
+      } catch {
+        // 离线/旧服务端：保留旧缓存
+      }
+    },
+    [api]
+  );
+
+  /** B2-4：把恢复动作结果写回横幅与会话列表 */
+  const applyCodeRecovery = useCallback(
+    (dto: CodeRecoveryDto) => {
+      setCodeRecoveryBySession((prev) => ({
+        ...prev,
+        [dto.sessionId]: dto,
+      }));
+      setCodeSessions((prev) =>
+        prev.map((session) =>
+          session.id === dto.sessionId
+            ? {
+                ...session,
+                recoveryStatus: dto.status,
+                recoveryError: dto.error,
+                recoveryCheckedAt: dto.checkedAt,
+              }
+            : session
+        )
+      );
+    },
+    []
+  );
+
   // S3：运行中默认排队；当前轮次正常结束后按 FIFO 自动发送队首
   const codeSendQueue = useCodeSendQueue({
     api,
@@ -1470,6 +1515,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setGlobalPendingCodeQuestions([]);
     setActiveCodeSessionId(null);
     setCodeMessagesBySession({});
+    setCodeRecoveryBySession({});
+    setCodeRecoveryBusy(false);
     setCodeApprovals([]);
     setCodeRules([]);
     setCodeWorkflowSkills(BUILTIN_WORKFLOW_SKILLS);
@@ -1591,6 +1638,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
           ...prev,
           [sessionId]: Array.isArray(res?.items) ? res.items : [],
         }));
+      })
+      .catch(() => undefined);
+    api
+      .getCodeRecovery(sessionId)
+      .then((dto) => {
+        if (!active || !dto) return;
+        setCodeRecoveryBySession((prev) => ({ ...prev, [sessionId]: dto }));
       })
       .catch(() => undefined);
     return () => {
@@ -2036,6 +2090,32 @@ export function AppContent({ initialPath }: AppRouterProps) {
             prev.map((session) =>
               session.id === sid
                 ? { ...session, status: status as CodeSessionDto['status'] }
+                : session
+            )
+          );
+        }
+      } else if (isOwnerRole && event.type === 'code.recovery.updated') {
+        const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+        const status = typeof p.status === 'string' ? p.status : '';
+        if (sid && status) {
+          const dto: CodeRecoveryDto = {
+            sessionId: sid,
+            status: status as CodeRecoveryDto['status'],
+            error: typeof p.error === 'string' ? p.error : null,
+            accountHash:
+              typeof p.accountHash === 'string' ? p.accountHash : null,
+            checkedAt: typeof p.checkedAt === 'string' ? p.checkedAt : null,
+          };
+          setCodeRecoveryBySession((prev) => ({ ...prev, [sid]: dto }));
+          setCodeSessions((prev) =>
+            prev.map((session) =>
+              session.id === sid
+                ? {
+                    ...session,
+                    recoveryStatus: dto.status,
+                    recoveryError: dto.error,
+                    recoveryCheckedAt: dto.checkedAt,
+                  }
                 : session
             )
           );
@@ -3225,6 +3305,79 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onOpenSubagent={(childSessionId) => {
                 handleSelectCodeSession(childSessionId);
+              }}
+              recovery={sid ? codeRecoveryBySession[sid] ?? null : null}
+              recoveryBusy={codeRecoveryBusy}
+              onConfirmRecovery={() => {
+                if (!sid) return;
+                setCodeRecoveryBusy(true);
+                void api
+                  .confirmCodeRecovery(sid)
+                  .then((dto) => {
+                    applyCodeRecovery(dto);
+                    void refreshCodeMessages(sid);
+                    showToast('已确认继续恢复原生会话');
+                  })
+                  .catch((err: unknown) => {
+                    showToast(
+                      err instanceof ApiClientError
+                        ? err.userMessage
+                        : '恢复失败，请稍后重试'
+                    );
+                  })
+                  .finally(() => setCodeRecoveryBusy(false));
+              }}
+              onRetryRecovery={() => {
+                if (!sid) return;
+                setCodeRecoveryBusy(true);
+                void api
+                  .retryCodeRecovery(sid)
+                  .then((dto) => {
+                    applyCodeRecovery(dto);
+                    void refreshCodeMessages(sid);
+                    showToast(
+                      dto.status === 'recovered'
+                        ? '原生会话已恢复'
+                        : dto.status === 'recovery_blocked'
+                          ? '账号不一致，已暂停恢复'
+                          : '恢复失败，请查看提示'
+                    );
+                  })
+                  .catch((err: unknown) => {
+                    showToast(
+                      err instanceof ApiClientError
+                        ? err.userMessage
+                        : '恢复失败，请稍后重试'
+                    );
+                  })
+                  .finally(() => setCodeRecoveryBusy(false));
+              }}
+              onAbandonRecovery={() => {
+                if (!sid) return;
+                setCodeRecoveryBusy(true);
+                void api
+                  .abandonCodeRecovery(sid)
+                  .then((dto) => {
+                    applyCodeRecovery(dto);
+                    void refreshCodeMessages(sid);
+                    showToast('已放弃恢复，摘要已写入聊天记录');
+                  })
+                  .catch((err: unknown) => {
+                    showToast(
+                      err instanceof ApiClientError
+                        ? err.userMessage
+                        : '放弃恢复失败，请稍后重试'
+                    );
+                  })
+                  .finally(() => setCodeRecoveryBusy(false));
+              }}
+              onDismissRecovery={() => {
+                if (!sid) return;
+                setCodeRecoveryBySession((prev) => {
+                  const next = { ...prev };
+                  delete next[sid];
+                  return next;
+                });
               }}
               worktree={sid ? codeWorktreeBySession[sid] ?? null : null}
               onRefreshWorktree={() => {

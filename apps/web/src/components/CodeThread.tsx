@@ -36,6 +36,7 @@ import {
   type CodeModelPreferencesDto,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
+  type CodeRecoveryDto,
   type CodeSessionDto,
   type CodeStreamEventDto,
   type CodeSubagentRunDto,
@@ -69,6 +70,7 @@ import { CodeThinkingRow } from './message/CodeThinkingRow';
 import { MessageMeta } from './message/MessageMeta';
 import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
+import { CodeRecoveryBanner } from './CodeRecoveryBanner';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
 import { CodeSubagentPanel } from './CodeSubagentPanel';
 import { CodeWorktreePanel } from './CodeWorktreePanel';
@@ -192,6 +194,13 @@ export interface CodeThreadProps {
   onRefreshWorktree?: () => void;
   onMergeWorktree?: () => void;
   onCleanupWorktree?: () => void;
+  /** B2-4：原生会话恢复状态与操作 */
+  recovery?: CodeRecoveryDto | null;
+  recoveryBusy?: boolean;
+  onConfirmRecovery?: () => void;
+  onRetryRecovery?: () => void;
+  onAbandonRecovery?: () => void;
+  onDismissRecovery?: () => void;
   /** 会话生命周期：归档 / 删除 / 复制 ID */
   onArchiveSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
@@ -253,6 +262,12 @@ export function CodeThread({
   onRefreshWorktree,
   onMergeWorktree,
   onCleanupWorktree,
+  recovery = null,
+  recoveryBusy = false,
+  onConfirmRecovery,
+  onRetryRecovery,
+  onAbandonRecovery,
+  onDismissRecovery,
   onArchiveSession,
   onDeleteSession,
   onCopySessionId,
@@ -788,6 +803,16 @@ export function CodeThread({
           </span>
         </div>
       )}
+      {recovery ? (
+        <CodeRecoveryBanner
+          recovery={recovery}
+          busy={recoveryBusy}
+          onConfirm={onConfirmRecovery}
+          onRetry={onRetryRecovery}
+          onAbandon={onAbandonRecovery}
+          onDismiss={onDismissRecovery}
+        />
+      ) : null}
 
       {/* 多会话快速切换栏 */}
       {sessions.length > 0 && (

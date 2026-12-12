@@ -45,6 +45,7 @@ import {
   type CodeQuestionAnswerReq,
   type CodeQuestionDto,
   type CodeQueuedSendDto,
+  type CodeRecoveryDto,
   type CodeSendMessageReq,
   type CodeSessionCreateReq,
   type CodeSessionDto,
@@ -908,6 +909,37 @@ export class NBotApiClient {
   }> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/cleanup`,
+      { method: 'POST' }
+    );
+  }
+
+  /** B2-4：原生会话恢复状态 */
+  public getCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery`
+    );
+  }
+
+  /** B2-4：账号不一致时用户确认强制继续 */
+  public confirmCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery/confirm`,
+      { method: 'POST' }
+    );
+  }
+
+  /** B2-4：重试恢复 */
+  public retryCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery/retry`,
+      { method: 'POST' }
+    );
+  }
+
+  /** B2-4：放弃恢复并写摘要 */
+  public abandonCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery/abandon`,
       { method: 'POST' }
     );
   }
