@@ -1066,7 +1066,7 @@ export class WorkerHub {
       const interrupted = await this.dbContext.query<{ id: string }>(
         `UPDATE code_sessions
          SET status = 'interrupted_offline', updated_at = NOW()
-         WHERE status IN ('running', 'waiting_approval')
+         WHERE status IN ('running', 'waiting_approval', 'waiting_subagent')
          RETURNING id`
       );
 

@@ -111,6 +111,14 @@ interface SessionJoinedRow {
   workflow_mode?: CodeWorkflowMode | null;
   web_search_mode?: CodeWebSearchMode | null;
   capability_snapshot?: Record<string, unknown> | null;
+  /** B2-1：父子会话与血缘 */
+  parent_session_id?: string | null;
+  root_session_id?: string | null;
+  relationship_to_parent?: 'subagent' | 'fork' | null;
+  delegated_from?: Record<string, unknown> | null;
+  depth?: number | string | null;
+  subagent_count?: number | string | null;
+  awaiting_subagent_count?: number | string | null;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -529,6 +537,17 @@ function toSessionDto(row: SessionJoinedRow): CodeSessionDto {
     workflowMode: row.workflow_mode ?? 'nbot',
     webSearchMode: row.web_search_mode ?? 'inherit',
     capabilitySnapshot: toCapabilitySnapshot(row.capability_snapshot),
+    parentSessionId: row.parent_session_id ?? null,
+    rootSessionId: row.root_session_id ?? row.id,
+    relationshipToParent: row.relationship_to_parent ?? null,
+    depth: Number(row.depth ?? 0),
+    ...(row.subagent_count !== undefined && row.subagent_count !== null
+      ? { subagentCount: Number(row.subagent_count) }
+      : {}),
+    ...(row.awaiting_subagent_count !== undefined &&
+    row.awaiting_subagent_count !== null
+      ? { awaitingSubagentCount: Number(row.awaiting_subagent_count) }
+      : {}),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -816,7 +835,7 @@ export function registerCodeRoutes(
       const projRows = activeNodeId
         ? await dbContext.query<ProjectRow & Record<string, unknown>>(
             `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
-                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
+                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval', 'waiting_subagent')) AS active_count
              FROM authorized_projects p
              LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
              WHERE p.worker_node_id = $1
@@ -826,7 +845,7 @@ export function registerCodeRoutes(
           )
         : await dbContext.query<ProjectRow & Record<string, unknown>>(
             `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
-                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval')) AS active_count
+                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval', 'waiting_subagent')) AS active_count
              FROM authorized_projects p
              LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
              GROUP BY p.id
@@ -928,7 +947,7 @@ export function registerCodeRoutes(
 
       const activeSessions = await dbContext.query<{ id: string }>(
         `SELECT id FROM code_sessions
-         WHERE project_id = $1 AND status IN ('running', 'waiting_approval')
+         WHERE project_id = $1 AND status IN ('running', 'waiting_approval', 'waiting_subagent')
            AND archived_at IS NULL`,
         [id]
       );
@@ -984,37 +1003,43 @@ export function registerCodeRoutes(
       const query = request.query as {
         projectId?: string;
         archived?: string;
+        includeSubagents?: string;
       };
       const projectId = query.projectId
         ? UuidSchema.parse(query.projectId)
         : undefined;
       const archivedOnly = query.archived === '1' || query.archived === 'true';
+      const includeSubagents =
+        query.includeSubagents === '1' || query.includeSubagents === 'true';
       const archivedWhere = archivedOnly
         ? 's.archived_at IS NOT NULL'
         : 's.archived_at IS NULL';
+      const parentWhere = includeSubagents
+        ? ''
+        : 'AND s.parent_session_id IS NULL';
       const orderBy = archivedOnly ? 's.archived_at DESC' : 's.updated_at DESC';
+      const selectColumns = `s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
+                    s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
+                    s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
+                    s.runtime_kind, s.runtime_impl, s.provider_meta,
+                    s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
+                    s.parent_session_id, s.root_session_id, s.relationship_to_parent, s.depth,
+                    (SELECT COUNT(*) FROM code_subagent_runs r WHERE r.parent_session_id = s.id) AS subagent_count,
+                    (SELECT COUNT(*) FROM code_subagent_runs r WHERE r.parent_session_id = s.id
+                       AND r.status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')) AS awaiting_subagent_count,
+                    s.created_at, s.updated_at`;
 
       const rows = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         projectId
-          ? `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                    s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
-                    s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
-                s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
-                    s.created_at, s.updated_at
+          ? `SELECT ${selectColumns}
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
-             WHERE s.project_id = $1 AND ${archivedWhere}
+             WHERE s.project_id = $1 AND ${archivedWhere} ${parentWhere}
              ORDER BY ${orderBy}`
-          : `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, p.abs_path AS project_abs_path,
-                    s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
-                    s.permission_mode, s.model_id, s.reasoning_effort, s.model_options, s.agent_switched_at,
-                s.runtime_kind, s.runtime_impl, s.provider_meta,
-                s.requested_permission_mode, s.effective_permission_mode, s.archived_at, s.stop_requested_at,
-                    s.created_at, s.updated_at
+          : `SELECT ${selectColumns}
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
-             WHERE ${archivedWhere}
+             WHERE ${archivedWhere} ${parentWhere}
              ORDER BY ${orderBy}`,
         projectId ? [projectId] : []
       );
@@ -1050,7 +1075,7 @@ export function registerCodeRoutes(
             userMessage: '未找到该 Code 会话',
           });
         }
-        if (session.status === 'running' || session.status === 'waiting_approval') {
+        if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'waiting_subagent') {
           throw new AppError({
             statusCode: 409,
             code: ErrorCode.VALIDATION_ERROR,
@@ -1206,7 +1231,7 @@ export function registerCodeRoutes(
             userMessage: '未找到该 Code 会话',
           });
         }
-        if (session.status === 'running' || session.status === 'waiting_approval') {
+        if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'waiting_subagent') {
           throw new AppError({
             statusCode: 409,
             code: ErrorCode.VALIDATION_ERROR,
@@ -1939,7 +1964,7 @@ export function registerCodeRoutes(
           userMessage: '未找到该 Code 会话',
         });
       }
-      if (session.status === 'running' || session.status === 'waiting_approval') {
+      if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'waiting_subagent') {
         throw new AppError({
           statusCode: 409,
           code: ErrorCode.SESSION_BUSY,
@@ -1947,7 +1972,9 @@ export function registerCodeRoutes(
           userMessage:
             session.status === 'waiting_approval'
               ? '当前有等待处理的审批，请先处理后再切换 Agent'
-              : '当前任务仍在执行，请等这一轮结束再切换 Agent',
+              : session.status === 'waiting_subagent'
+                ? '当前正在等待子任务完成，请先停止或等待完成后再切换 Agent'
+                : '当前任务仍在执行，请等这一轮结束再切换 Agent',
         });
       }
       const pending = await dbContext.query<{ id: string }>(
@@ -2547,7 +2574,7 @@ export function registerCodeRoutes(
 
       const activeCountRows = await dbContext.query<{ cnt: string | number }>(
         `SELECT COUNT(*) AS cnt FROM code_sessions
-         WHERE project_id = $1 AND status IN ('running', 'waiting_approval')
+         WHERE project_id = $1 AND status IN ('running', 'waiting_approval', 'waiting_subagent')
            AND archived_at IS NULL`,
         [session.project_id]
       );
@@ -3193,7 +3220,8 @@ export function registerCodeRoutes(
       }
       if (
         session.status === 'running' ||
-        session.status === 'waiting_approval'
+        session.status === 'waiting_approval' ||
+        session.status === 'waiting_subagent'
       ) {
         throw new AppError({
           statusCode: 409,

@@ -177,6 +177,7 @@ export const CodeSessionStatusSchema = z.enum([
   'idle',
   'running',
   'waiting_approval',
+  'waiting_subagent',
   'interrupted_offline',
   'aborted',
   'failed',
@@ -643,8 +644,58 @@ export interface CodeSessionDto {
   webSearchMode?: CodeWebSearchMode;
   /** O9：最近一次能力探测快照（技能 / MCP / 失败原因） */
   capabilitySnapshot?: CodeCapabilitySnapshotDto | null;
+  /** B2-1：父子会话与血缘；根会话为空 */
+  parentSessionId?: string | null;
+  rootSessionId?: string | null;
+  relationshipToParent?: 'subagent' | 'fork' | null;
+  depth?: number;
+  /** B2-1：父会话的子任务统计（仅父会话返回） */
+  subagentCount?: number;
+  awaitingSubagentCount?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** B2-1：子任务运行状态 */
+export const CodeSubagentStatusSchema = z.enum([
+  'queued',
+  'running',
+  'waiting_approval',
+  'waiting_question',
+  'done',
+  'failed',
+  'canceled',
+  'timeout',
+  'interrupted_offline',
+]);
+export type CodeSubagentStatus = z.infer<typeof CodeSubagentStatusSchema>;
+
+/** B2-1：子任务卡片/血缘 DTO */
+export interface CodeSubagentRunDto {
+  id: string;
+  parentSessionId: string;
+  childSessionId: string;
+  parentRunId: string | null;
+  childRunId: string | null;
+  title: string;
+  prompt: string;
+  status: CodeSubagentStatus;
+  permissionMode: CodePermissionMode;
+  writable: boolean;
+  awaited: boolean;
+  resultSummary?: string | null;
+  errorReason?: string | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** B2-1：血缘树（父 → 子 → 孙） */
+export interface CodeSubagentLineageDto {
+  parent: CodeSessionDto;
+  children: CodeSubagentRunDto[];
+  grandchildren: CodeSubagentRunDto[];
 }
 
 /** 工具调用元数据（工具时间线与结果卡共用；脱敏后写入事件 payload） */

@@ -141,7 +141,7 @@ export class CodeSendDispatcher {
          FROM code_sessions s
         WHERE s.archived_at IS NULL
           AND s.active_run_id IS NULL
-          AND s.status NOT IN ('running', 'waiting_approval')
+          AND s.status NOT IN ('running', 'waiting_approval', 'waiting_subagent')
           AND EXISTS (
             SELECT 1 FROM code_send_queue q
              WHERE q.code_session_id = s.id AND q.status = 'queued'
@@ -299,6 +299,7 @@ export class CodeSendDispatcher {
     if (
       session.status === 'running' ||
       session.status === 'waiting_approval' ||
+      session.status === 'waiting_subagent' ||
       session.active_run_id
     ) {
       return { outcome: 'busy' };

@@ -78,6 +78,12 @@ export const codeSessions = pgTable('code_sessions', {
   workflowMode: varchar('workflow_mode', { length: 16 }).notNull().default('nbot'),
   webSearchMode: varchar('web_search_mode', { length: 16 }).notNull().default('inherit'),
   capabilitySnapshot: jsonb('capability_snapshot').notNull().default({}),
+  /** B2-1：父子会话与血缘；根会话 parent 为空、root 指向自身或为空（历史兼容） */
+  parentSessionId: uuid('parent_session_id'),
+  rootSessionId: uuid('root_session_id'),
+  relationshipToParent: varchar('relationship_to_parent', { length: 16 }),
+  delegatedFrom: jsonb('delegated_from').notNull().default({}),
+  depth: integer('depth').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -273,9 +279,37 @@ export const codeSendQueue = pgTable('code_send_queue', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
-/** M1 S2：运行轮次快照（断线续跑/重连对账的事实来源） */
-export const codeTurnRuns = pgTable('code_turn_runs', {
+/** B2-1：子任务运行记录（父子会话、结果、幂等与重启对账的事实来源） */
+export const codeSubagentRuns = pgTable('code_subagent_runs', {
   id: uuid('id').defaultRandom().primaryKey(),
+  parentSessionId: uuid('parent_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  childSessionId: uuid('child_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  parentRunId: varchar('parent_run_id', { length: 128 }),
+  childRunId: varchar('child_run_id', { length: 128 }),
+  title: varchar('title', { length: 120 }).notNull(),
+  prompt: text('prompt').notNull(),
+  status: varchar('status', { length: 24 }).notNull().default('queued'),
+  permissionMode: varchar('permission_mode', { length: 16 })
+    .notNull()
+    .default('readonly'),
+  writable: boolean('writable').notNull().default(false),
+  awaited: boolean('awaited').notNull().default(true),
+  delegatedFrom: jsonb('delegated_from').notNull().default({}),
+  resultSummary: text('result_summary'),
+  errorReason: text('error_reason'),
+  idempotencyKey: varchar('idempotency_key', { length: 128 }).notNull().unique(),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  endedAt: timestamp('ended_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** M1 S2：运行轮次快照（断线续跑/重连对账的事实来源） */
+export const codeTurnRuns = pgTable('code_turn_runs', {  id: uuid('id').defaultRandom().primaryKey(),
   codeSessionId: uuid('code_session_id')
     .notNull()
     .references(() => codeSessions.id, { onDelete: 'cascade' }),
