@@ -14,7 +14,9 @@ import type {
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import {
+  buildCodeMcpServers,
   buildCodeRunTurnPayload,
+  type CodeMcpRuntimeConfig,
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
 
@@ -41,6 +43,8 @@ export interface SubagentOrchestratorDeps {
     error(obj: Record<string, unknown>, message?: string): void;
   };
   limits?: Partial<SubagentLimits>;
+  /** B2-1：nbot-code MCP 注入；未配置时不注入 */
+  mcp?: CodeMcpRuntimeConfig;
 }
 
 export interface CreateDelegatedTaskInput {
@@ -135,6 +139,7 @@ export class SubagentOrchestrator {
   private readonly clientHub: SubagentOrchestratorDeps['clientHub'];
   private readonly logger: SubagentOrchestratorDeps['logger'];
   private readonly limits: SubagentLimits;
+  private readonly mcp?: CodeMcpRuntimeConfig;
   private readonly chains = new Map<string, Promise<void>>();
 
   constructor(deps: SubagentOrchestratorDeps) {
@@ -150,6 +155,7 @@ export class SubagentOrchestrator {
       timeoutMs: 30 * 60_000,
       ...deps.limits,
     };
+    this.mcp = deps.mcp;
   }
 
   /** 创建子会话与子任务；同一幂等键返回已有记录 */
@@ -563,6 +569,11 @@ export class SubagentOrchestrator {
         workflowSkill: child.active_workflow_skill,
         attachments: [],
         clientMsgId: `subagent-run:${claimed[0].id}`,
+        mcpServers: buildCodeMcpServers(
+          this.mcp,
+          child.id,
+          `subagent-run:${claimed[0].id}`
+        ),
       });
       this.workerHub.sendToWorker('code.run_turn', payload);
       this.broadcast(claimed[0], claimed[0].parent_session_id);
@@ -701,6 +712,11 @@ export class SubagentOrchestrator {
         workflowSkill: parent.active_workflow_skill,
         attachments: [],
         clientMsgId,
+        mcpServers: buildCodeMcpServers(
+          this.mcp,
+          parentSessionId,
+          clientMsgId
+        ),
       });
       this.workerHub.sendToWorker('code.run_turn', payload);
       await this.db.query(

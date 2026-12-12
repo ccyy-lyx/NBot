@@ -21,6 +21,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
+import { registerCodeMcpRoute } from './routes/codeMcp.js';
 import { registerUsageRoutes } from './routes/usage.js';
 import { registerCodeApprovalRoutes } from './routes/codeApprovals.js';
 import { registerCodeWorkflowRoutes } from './routes/codeWorkflows.js';
@@ -428,12 +429,20 @@ export async function createApp(
     workerHub,
     clientHub,
     logger: app.log,
+    mcp: {
+      secret: runtimeConfig.masterKey ?? '',
+      enabled: Boolean(runtimeConfig.masterKey),
+    },
   });
   const subagentOrchestrator = new SubagentOrchestrator({
     db: dbContext,
     workerHub,
     clientHub,
     logger: app.log,
+    mcp: {
+      secret: runtimeConfig.masterKey ?? '',
+      enabled: Boolean(runtimeConfig.masterKey),
+    },
   });
   workerHub.hooks.onTurnTerminal = async (sessionId, kind) => {
     await subagentOrchestrator.onTurnTerminal(sessionId, kind);
@@ -449,6 +458,10 @@ export async function createApp(
   const codeRoutesOptions: CodeRoutesOptions = {
     dispatcher: codeSendDispatcher,
     subagentOrchestrator,
+    mcp: {
+      secret: runtimeConfig.masterKey ?? '',
+      enabled: Boolean(runtimeConfig.masterKey),
+    },
   };
   const backupNotifier = new BackupNotifier({
     dbContext,
@@ -472,6 +485,7 @@ export async function createApp(
     await subagentOrchestrator.onWorkerOffline(nodeId);
   };
   registerCodeRoutes(app, dbContext, guards, workerHub, codeRoutesOptions);
+  registerCodeMcpRoute(app, subagentOrchestrator, runtimeConfig.masterKey);
   registerUsageRoutes(app, dbContext, guards);
   registerCodeWorkflowRoutes(app, dbContext, guards, workerHub);
 

@@ -40,6 +40,7 @@ import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js'
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { scanContextFiles } from './runtime/contextFiles.js';
+import { resolveMcpServerUrls } from './runtime/mcpServers.js';
 import {
   acquireAgentTurn,
   clearAgentSession,
@@ -1120,6 +1121,10 @@ export class WorkerClient {
           workflowMode,
           webSearchMode,
           mcpPolicy,
+          mcpServers: resolveMcpServerUrls(
+            payload.mcpServers,
+            this.options.hubWsUrl
+          ),
           permissionMode:
             this.sessionPermissionModes.get(sessionId) ?? 'approval',
           clientMsgId:
@@ -1245,6 +1250,8 @@ export class WorkerClient {
       workflowMode: CodeWorkflowMode;
       webSearchMode: CodeWebSearchMode;
       mcpPolicy: CodeMcpPolicyDto;
+      /** B2-1：nbot-code MCP 配置；相对 URL 已在 Worker 侧补全 */
+      mcpServers?: unknown[];
       permissionMode: CodePermissionMode;
       /** M1 S14：排队消息幂等键，用于 Worker 回执 */
       clientMsgId?: string;
@@ -1266,6 +1273,7 @@ export class WorkerClient {
       workflowMode: params.workflowMode,
       webSearchMode: params.webSearchMode,
       mcpPolicy: params.mcpPolicy,
+      mcpServers: params.mcpServers,
       attachmentsDir: this.attachmentStore.rootDir,
       onExternalRef: (ref) => {
         // 原生会话 ID 拿到即尽早保存，Worker 重启后可续接

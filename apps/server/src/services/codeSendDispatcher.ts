@@ -9,8 +9,10 @@ import type { CodeAttachmentMetaDto } from '@nbot/shared';
 import type { WorkflowSkillId } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import {
+  buildCodeMcpServers,
   buildCodeRunTurnPayload,
   loadHandoffSummary,
+  type CodeMcpRuntimeConfig,
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
 
@@ -60,6 +62,8 @@ export interface CodeSendDispatcherDeps {
   maxAttempts?: number;
   /** 对账周期；默认 30 秒 */
   sweepIntervalMs?: number;
+  /** B2-1：nbot-code MCP 注入；未配置时不注入 */
+  mcp?: CodeMcpRuntimeConfig;
 }
 
 export interface ReconcileResult {
@@ -91,6 +95,7 @@ export class CodeSendDispatcher {
   private readonly leaseMs: number;
   private readonly maxAttempts: number;
   private readonly sweepIntervalMs: number;
+  private readonly mcp?: CodeMcpRuntimeConfig;
   private readonly chains = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private reconciling = false;
@@ -103,6 +108,7 @@ export class CodeSendDispatcher {
     this.leaseMs = deps.leaseMs ?? 90_000;
     this.maxAttempts = deps.maxAttempts ?? 3;
     this.sweepIntervalMs = deps.sweepIntervalMs ?? 30_000;
+    this.mcp = deps.mcp;
   }
 
   /** 尝试派发某会话队首；同一会话串行，重复调用安全 */
@@ -268,6 +274,11 @@ export class CodeSendDispatcher {
         attachments: claimed.item.attachments ?? [],
         clientMsgId: claimed.item.client_msg_id,
         handoffSummary: claimed.handoffSummary,
+        mcpServers: buildCodeMcpServers(
+          this.mcp,
+          claimed.session.id,
+          claimed.item.client_msg_id
+        ),
       });
       this.workerHub.sendToWorker('code.run_turn', payload);
       this.broadcast(claimed.item, 'sending', null);

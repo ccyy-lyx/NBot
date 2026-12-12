@@ -15,6 +15,38 @@ import type {
   WorkflowSkillId,
 } from '@nbot/shared';
 import type { DbTx } from '../db/index.js';
+import { signSubagentToken } from './subagentToken.js';
+
+/** B2-1：Code 会话 MCP 注入配置；未配置时不注入 nbot-code */
+export interface CodeMcpRuntimeConfig {
+  secret: string;
+  enabled: boolean;
+  /** token 有效期；默认 2 小时 */
+  ttlMs?: number;
+}
+
+export function buildCodeMcpServers(
+  config: CodeMcpRuntimeConfig | undefined,
+  sessionId: string,
+  clientMsgId: string | null | undefined
+): unknown[] {
+  if (!config?.enabled || !config.secret) return [];
+  const expiresAt = Date.now() + (config.ttlMs ?? 2 * 60 * 60_000);
+  const token = signSubagentToken(config.secret, {
+    sid: sessionId,
+    cid: clientMsgId ?? null,
+    expiresAt,
+  });
+  return [
+    {
+      name: 'nbot-code',
+      type: 'http',
+      transport: 'http',
+      url: '/api/v1/code/mcp',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  ];
+}
 
 export interface CodeTurnSessionRow {
   id: string;
@@ -43,6 +75,8 @@ export interface CodeTurnPayloadInput {
   attachments: CodeAttachmentMetaDto[];
   clientMsgId?: string;
   handoffSummary?: string;
+  /** B2-1：nbot-code MCP 配置；缺省不注入 */
+  mcpServers?: unknown[];
 }
 
 /** JSONB 对象 -> DTO 数组；旧会话空对象返回空数组 */
@@ -153,6 +187,7 @@ export async function buildCodeRunTurnPayload(
     workflowMode: session.workflow_mode ?? 'nbot',
     webSearchMode: session.web_search_mode ?? 'inherit',
     mcpPolicy: await getMcpPolicy(db, session.project_id),
+    mcpServers: input.mcpServers ?? [],
     attachments: input.attachments,
     handoffSummary: input.handoffSummary,
     clientMsgId: input.clientMsgId,

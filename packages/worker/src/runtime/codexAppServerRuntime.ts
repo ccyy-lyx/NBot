@@ -1390,6 +1390,15 @@ class CodexAppServerSession implements AgentSession {
     const policy = this.options.mcpPolicy;
     const mcpServers = (this.options.mcpServers ?? []).map((server) => {
       if (
+        server &&
+        typeof server === 'object' &&
+        !Array.isArray(server) &&
+        (server as Record<string, unknown>).name === 'nbot-code'
+      ) {
+        // B2-1：nbot-code 是 NBot 内部工具，不受工作区 MCP 白名单禁用
+        return { ...(server as Record<string, unknown>), enabled: true };
+      }
+      if (
         policy?.mode === 'allowlist' &&
         server &&
         typeof server === 'object' &&

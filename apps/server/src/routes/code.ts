@@ -56,10 +56,12 @@ import type { AuthGuards } from '../plugins/auth.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import type { SubagentOrchestrator } from '../services/subagentOrchestrator.js';
 import {
+  buildCodeMcpServers,
   buildCodeRunTurnPayload,
   getMcpPolicy,
   loadHandoffSummary,
   recordToModelOptions,
+  type CodeMcpRuntimeConfig,
 } from '../services/codeTurnContext.js';
 import {
   buildDefaultAgentsStatus,
@@ -638,6 +640,8 @@ export interface CodeRoutesOptions {
   dispatcher?: CodeSendDispatcher;
   /** B2-1：子智能体编排；未注入时不提供子任务能力 */
   subagentOrchestrator?: SubagentOrchestrator;
+  /** B2-1：nbot-code MCP 注入；未配置时不注入 */
+  mcp?: CodeMcpRuntimeConfig;
 }
 
 export function registerCodeRoutes(
@@ -2730,6 +2734,11 @@ export function registerCodeRoutes(
             attachments,
             handoffSummary,
             clientMsgId: body.clientMsgId,
+            mcpServers: buildCodeMcpServers(
+              options.mcp,
+              id,
+              body.clientMsgId
+            ),
           })
         );
       } catch (err) {
