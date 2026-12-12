@@ -1,0 +1,496 @@
+/**
+ * Hub 侧 Code 发送队列自动派活（apps/server）
+ * 职责：
+ * 1) 原子领取队首并派发 code.run_turn，结束“只能靠前端 flush”的历史；
+ * 2) 轮次终态 / Worker 上线 / 定时期对账，保证前端关闭、Hub 重启后仍能推进；
+ * 3) sending 租约与重试上限，避免回执丢失导致永久卡住或无限重发。
+ */
+import type { CodeAttachmentMetaDto } from '@nbot/shared';
+import type { WorkflowSkillId } from '@nbot/shared';
+import type { DbContext, DbTx } from '../db/index.js';
+import {
+  buildCodeRunTurnPayload,
+  loadHandoffSummary,
+  type CodeTurnSessionRow,
+} from './codeTurnContext.js';
+
+export type DispatchOutcome =
+  | 'dispatched'
+  | 'empty'
+  | 'busy'
+  | 'offline'
+  | 'blocked'
+  | 'failed';
+
+interface QueuedSendRow extends Record<string, unknown> {
+  id: string;
+  code_session_id: string;
+  client_msg_id: string;
+  content: string;
+  workflow_skill: WorkflowSkillId;
+  attachments: CodeAttachmentMetaDto[];
+  position: number | string;
+  attempts: number | string;
+}
+
+interface StaleSendingRow extends QueuedSendRow {
+  run_id: string | null;
+  last_attempt_at: Date | string | null;
+}
+
+interface DispatcherLogger {
+  warn(obj: Record<string, unknown>, message?: string): void;
+  error(obj: Record<string, unknown>, message?: string): void;
+}
+
+export interface CodeSendDispatcherDeps {
+  db: DbContext;
+  workerHub: {
+    isOnline(): boolean;
+    getActiveNodeId(): string | null;
+    sendToWorker(type: string, payload: Record<string, unknown>): void;
+  };
+  clientHub: {
+    broadcastToRole(role: 'owner', type: string, payload: unknown): void;
+  };
+  logger: DispatcherLogger;
+  /** sending 无回执的租约；默认 90 秒 */
+  leaseMs?: number;
+  /** 自动派发上限；默认 3 次 */
+  maxAttempts?: number;
+  /** 对账周期；默认 30 秒 */
+  sweepIntervalMs?: number;
+}
+
+export interface ReconcileResult {
+  sent: number;
+  retried: number;
+  canceled: number;
+  dispatched: number;
+}
+
+type ClaimResult =
+  | { outcome: 'empty' | 'busy' | 'offline' | 'blocked' }
+  | {
+      outcome: 'claimed';
+      session: CodeTurnSessionRow;
+      item: QueuedSendRow;
+      handoffSummary?: string;
+    };
+
+const QUEUE_CANCEL_NOTICE = '排队任务派发超时，已取消，请重发';
+
+/**
+ * 单一派活入口。同一会话的 dispatchNext 串行执行，避免重复领取。
+ */
+export class CodeSendDispatcher {
+  private readonly db: DbContext;
+  private readonly workerHub: CodeSendDispatcherDeps['workerHub'];
+  private readonly clientHub: CodeSendDispatcherDeps['clientHub'];
+  private readonly logger: DispatcherLogger;
+  private readonly leaseMs: number;
+  private readonly maxAttempts: number;
+  private readonly sweepIntervalMs: number;
+  private readonly chains = new Map<string, Promise<void>>();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private reconciling = false;
+
+  constructor(deps: CodeSendDispatcherDeps) {
+    this.db = deps.db;
+    this.workerHub = deps.workerHub;
+    this.clientHub = deps.clientHub;
+    this.logger = deps.logger;
+    this.leaseMs = deps.leaseMs ?? 90_000;
+    this.maxAttempts = deps.maxAttempts ?? 3;
+    this.sweepIntervalMs = deps.sweepIntervalMs ?? 30_000;
+  }
+
+  /** 尝试派发某会话队首；同一会话串行，重复调用安全 */
+  async dispatchNext(sessionId: string): Promise<DispatchOutcome> {
+    const previous = this.chains.get(sessionId) ?? Promise.resolve();
+    const current = previous.then(() => this.dispatchOnce(sessionId));
+    const tracked = current.then(
+      () => undefined,
+      () => undefined
+    );
+    this.chains.set(sessionId, tracked);
+    void tracked.then(() => {
+      if (this.chains.get(sessionId) === tracked) {
+        this.chains.delete(sessionId);
+      }
+    });
+    try {
+      return await current;
+    } catch (err) {
+      this.logger.warn(
+        {
+          sessionId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'Hub 自动派活失败'
+      );
+      return 'failed';
+    }
+  }
+
+  /** Hub 启动 / Worker 上线后补派所有空闲会话的队首 */
+  async dispatchAllIdle(limit = 20): Promise<number> {
+    if (!this.isWorkerReady()) return 0;
+    const rows = await this.db.query<{ id: string }>(
+      `SELECT s.id
+         FROM code_sessions s
+        WHERE s.archived_at IS NULL
+          AND s.active_run_id IS NULL
+          AND s.status NOT IN ('running', 'waiting_approval')
+          AND EXISTS (
+            SELECT 1 FROM code_send_queue q
+             WHERE q.code_session_id = s.id AND q.status = 'queued'
+          )
+        ORDER BY s.updated_at ASC
+        LIMIT $1`,
+      [Math.max(1, Math.min(100, Math.floor(limit)))]
+    );
+    let dispatched = 0;
+    for (const row of rows) {
+      const outcome = await this.dispatchNext(row.id);
+      if (outcome === 'dispatched') dispatched += 1;
+    }
+    return dispatched;
+  }
+
+  /** 租约与重启对账：超时 sending 判 sent / 重试 / 取消；空闲 queued 补派 */
+  async reconcileSweep(nowMs = Date.now()): Promise<ReconcileResult> {
+    const result: ReconcileResult = {
+      sent: 0,
+      retried: 0,
+      canceled: 0,
+      dispatched: 0,
+    };
+    if (this.reconciling) return result;
+    this.reconciling = true;
+    try {
+      const cutoff = new Date(nowMs - this.leaseMs);
+      const rows = await this.db.query<StaleSendingRow>(
+        `SELECT id, code_session_id, client_msg_id, content, workflow_skill,
+                attachments, position, attempts, run_id, last_attempt_at
+           FROM code_send_queue
+          WHERE status = 'sending'
+            AND last_attempt_at IS NOT NULL
+            AND last_attempt_at < $1
+          ORDER BY last_attempt_at ASC
+          LIMIT 50`,
+        [cutoff]
+      );
+      const retrySessions = new Set<string>();
+      for (const row of rows) {
+        if (row.run_id) {
+          const updated = await this.markSent(row.id, row.run_id);
+          result.sent += updated ? 1 : 0;
+          continue;
+        }
+        const runRows = await this.db.query<{ run_id: string }>(
+          `SELECT run_id FROM code_turn_runs
+            WHERE code_session_id = $1 AND started_at >= $2
+            ORDER BY started_at DESC
+            LIMIT 1`,
+          [row.code_session_id, row.last_attempt_at]
+        );
+        if (runRows[0]) {
+          const updated = await this.markSent(row.id, runRows[0].run_id);
+          result.sent += updated ? 1 : 0;
+          continue;
+        }
+        const attempts = Number(row.attempts ?? 0);
+        if (attempts >= this.maxAttempts) {
+          const canceled = await this.cancelItem(row);
+          result.canceled += canceled ? 1 : 0;
+          continue;
+        }
+        const requeued = await this.requeueItem(row);
+        if (requeued) {
+          result.retried += 1;
+          retrySessions.add(row.code_session_id);
+          this.broadcast(row, 'queued', null);
+        }
+      }
+      for (const sessionId of retrySessions) {
+        const outcome = await this.dispatchNext(sessionId);
+        if (outcome === 'dispatched') result.dispatched += 1;
+      }
+      result.dispatched += await this.dispatchAllIdle();
+      return result;
+    } finally {
+      this.reconciling = false;
+    }
+  }
+
+  start(): void {
+    if (this.timer) return;
+    void this.reconcileSweep().catch((err) => {
+      this.logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'Hub 队列启动对账失败'
+      );
+    });
+    this.timer = setInterval(() => {
+      void this.reconcileSweep().catch((err) => {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Hub 队列定时对账失败'
+        );
+      });
+    }, this.sweepIntervalMs);
+    (this.timer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private isWorkerReady(): boolean {
+    return this.workerHub.isOnline() && Boolean(this.workerHub.getActiveNodeId());
+  }
+
+  private async dispatchOnce(sessionId: string): Promise<DispatchOutcome> {
+    if (!this.isWorkerReady()) return 'offline';
+    const claimed = await this.db.withTransaction((tx) =>
+      this.claimHead(tx, sessionId)
+    );
+    if (claimed.outcome !== 'claimed') return claimed.outcome;
+
+    try {
+      const payload = await buildCodeRunTurnPayload(this.db, claimed.session, {
+        content: claimed.item.content,
+        workflowSkill: claimed.item.workflow_skill,
+        attachments: claimed.item.attachments ?? [],
+        clientMsgId: claimed.item.client_msg_id,
+        handoffSummary: claimed.handoffSummary,
+      });
+      this.workerHub.sendToWorker('code.run_turn', payload);
+      this.broadcast(claimed.item, 'sending', null);
+      return 'dispatched';
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message.slice(0, 1000) : '派发失败';
+      await this.revertToQueued(claimed.item, message);
+      return 'failed';
+    }
+  }
+
+  private async claimHead(tx: DbTx, sessionId: string): Promise<ClaimResult> {
+    const sessions = await tx.query<CodeTurnSessionRow & Record<string, unknown>>(
+      `SELECT s.id, s.project_id, p.worker_node_id, p.abs_path AS project_abs_path,
+              s.agent_id, s.active_workflow_skill, s.status, s.external_session_ref,
+              s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
+              s.runtime_kind, s.workflow_mode, s.web_search_mode,
+              s.archived_at, s.stop_requested_at, s.active_run_id
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.id = $1
+        FOR UPDATE OF s`,
+      [sessionId]
+    );
+    const session = sessions[0];
+    if (!session) return { outcome: 'empty' };
+    if (session.archived_at) return { outcome: 'blocked' };
+    if (
+      session.status === 'running' ||
+      session.status === 'waiting_approval' ||
+      session.active_run_id
+    ) {
+      return { outcome: 'busy' };
+    }
+    if (session.stop_requested_at) {
+      const stopAt = new Date(session.stop_requested_at).getTime();
+      if (Number.isFinite(stopAt) && Date.now() - stopAt < 15_000) {
+        return { outcome: 'blocked' };
+      }
+    }
+    const pendingQuestions = await tx.query<{ id: string }>(
+      `SELECT id FROM code_questions
+        WHERE code_session_id = $1 AND status = 'pending'
+        LIMIT 1`,
+      [sessionId]
+    );
+    if (pendingQuestions[0]) return { outcome: 'blocked' };
+    if (session.worker_node_id !== this.workerHub.getActiveNodeId()) {
+      return { outcome: 'offline' };
+    }
+
+    const rows = await tx.query<QueuedSendRow>(
+      `UPDATE code_send_queue
+          SET status = 'sending',
+              attempts = attempts + 1,
+              last_attempt_at = NOW(),
+              last_error = NULL,
+              updated_at = NOW()
+        WHERE id = (
+          SELECT id FROM code_send_queue
+           WHERE code_session_id = $1 AND status = 'queued'
+           ORDER BY position ASC, created_at ASC
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED
+        )
+          AND status = 'queued'
+        RETURNING id, code_session_id, client_msg_id, content, workflow_skill,
+                  attachments, position, attempts`,
+      [sessionId]
+    );
+    const item = rows[0];
+    if (!item) return { outcome: 'empty' };
+
+    const handoffSummary = await loadHandoffSummary(tx, sessionId);
+    await tx.query(
+      `INSERT INTO code_messages
+         (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments, client_msg_id)
+       VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6)
+       ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
+      [
+        sessionId,
+        item.workflow_skill,
+        session.workflow_mode ?? 'nbot',
+        item.content,
+        JSON.stringify(item.attachments ?? []),
+        item.client_msg_id,
+      ]
+    );
+    await tx.query(
+      `UPDATE code_sessions
+          SET active_workflow_skill = $1, status = 'running', updated_at = NOW()
+        WHERE id = $2`,
+      [item.workflow_skill, sessionId]
+    );
+    return { outcome: 'claimed', session, item, handoffSummary };
+  }
+
+  private async revertToQueued(
+    item: QueuedSendRow,
+    message: string
+  ): Promise<void> {
+    try {
+      await this.db.withTransaction(async (tx) => {
+        await tx.query(
+          `UPDATE code_send_queue
+              SET status = 'queued', last_error = $2, updated_at = NOW()
+            WHERE id = $1 AND status = 'sending'`,
+          [item.id, message]
+        );
+        await tx.query(
+          `UPDATE code_sessions
+              SET status = 'idle', updated_at = NOW()
+            WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
+          [item.code_session_id]
+        );
+      });
+    } catch (err) {
+      this.logger.error(
+        {
+          sessionId: item.code_session_id,
+          itemId: item.id,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        'Hub 队列派发失败后回滚异常'
+      );
+    }
+    this.broadcast(item, 'queued', message);
+  }
+
+  private async markSent(itemId: string, runId: string): Promise<boolean> {
+    const rows = await this.db.query<{ id: string }>(
+      `UPDATE code_send_queue
+          SET status = 'sent', run_id = $2, worker_ack_at = COALESCE(worker_ack_at, NOW()),
+              updated_at = NOW()
+        WHERE id = $1 AND status = 'sending'
+        RETURNING id`,
+      [itemId, runId]
+    );
+    return rows.length > 0;
+  }
+
+  private async requeueItem(item: StaleSendingRow): Promise<boolean> {
+    return this.db.withTransaction(async (tx) => {
+      const rows = await tx.query<{ id: string }>(
+        `UPDATE code_send_queue
+            SET status = 'queued', last_error = 'Worker 未确认，自动重试', updated_at = NOW()
+          WHERE id = $1 AND status = 'sending'
+          RETURNING id`,
+        [item.id]
+      );
+      if (rows.length === 0) return false;
+      await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
+      return true;
+    });
+  }
+
+  private async cancelItem(item: StaleSendingRow): Promise<boolean> {
+    const canceled = await this.db.withTransaction(async (tx) => {
+      const rows = await tx.query<{ id: string }>(
+        `UPDATE code_send_queue
+            SET status = 'canceled', error = $2, updated_at = NOW()
+          WHERE id = $1 AND status = 'sending'
+          RETURNING id`,
+        [item.id, QUEUE_CANCEL_NOTICE]
+      );
+      if (rows.length === 0) return false;
+      await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
+      return true;
+    });
+    if (!canceled) return false;
+    const notice = `${QUEUE_CANCEL_NOTICE}（${item.id.slice(0, 8)}）`;
+    try {
+      await this.db.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         SELECT $1, 'system', $2
+          WHERE NOT EXISTS (
+            SELECT 1 FROM code_messages
+             WHERE code_session_id = $1 AND sender_type = 'system' AND content = $2
+          )`,
+        [item.code_session_id, notice]
+      );
+    } catch (err) {
+      this.logger.warn(
+        {
+          sessionId: item.code_session_id,
+          itemId: item.id,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        '写入队列取消失败提示异常'
+      );
+    }
+    this.broadcast(item, 'canceled', QUEUE_CANCEL_NOTICE);
+    return true;
+  }
+
+  /** 派发中断后，仅当没有真实运行轮次时把会话恢复为空闲 */
+  private async resetIdleSessionIfNoRun(
+    tx: DbTx,
+    sessionId: string
+  ): Promise<void> {
+    await tx.query(
+      `UPDATE code_sessions
+          SET status = 'idle', updated_at = NOW()
+        WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
+      [sessionId]
+    );
+  }
+
+  private broadcast(
+    item: Pick<QueuedSendRow, 'id' | 'code_session_id' | 'client_msg_id'> & {
+      run_id?: string | null;
+    },
+    status: 'queued' | 'sending' | 'sent' | 'canceled',
+    error: string | null
+  ): void {
+    this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
+      sessionId: item.code_session_id,
+      itemId: item.id,
+      clientMsgId: item.client_msg_id,
+      status,
+      runId: item.run_id ?? null,
+      error,
+    });
+  }
+}

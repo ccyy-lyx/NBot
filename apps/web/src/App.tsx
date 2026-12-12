@@ -1270,6 +1270,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     flush: flushQueuedCodeSend,
     bySession: codeQueueBySession,
     hydrate: hydrateQueuedCodeSend,
+    applyServerStatus: applyCodeQueueServerStatus,
   } = codeSendQueue;
 
   // O10：切换会话时从 Hub 恢复该会话的持久队列；失败不影响本地使用。
@@ -1954,6 +1955,22 @@ export function AppContent({ initialPath }: AppRouterProps) {
         } else {
           setCodeAgentActivity(activity);
         }
+      } else if (isOwnerRole && event.type === 'code.queue.updated') {
+        const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+        const clientMsgId =
+          typeof p.clientMsgId === 'string' ? p.clientMsgId : '';
+        const status = typeof p.status === 'string' ? p.status : '';
+        const error = typeof p.error === 'string' ? p.error : undefined;
+        if (
+          sid &&
+          clientMsgId &&
+          (status === 'queued' ||
+            status === 'sending' ||
+            status === 'sent' ||
+            status === 'canceled')
+        ) {
+          applyCodeQueueServerStatus(sid, clientMsgId, status, error);
+        }
       } else if (isOwnerRole && event.type === 'code.stream') {
         const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
         const kind = typeof p.kind === 'string' ? p.kind : '';
@@ -2313,6 +2330,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     activeCodeSessionId,
     navigate,
     flushQueuedCodeSend,
+    applyCodeQueueServerStatus,
   ]);
 
   // M1 S4：重连/回前台后先拉状态快照，再按 seq 补事件与待决卡；对账期间置 syncing 暂停发送

@@ -1275,6 +1275,21 @@ export class WorkerClient {
         });
       },
     };
+    const runId = `run-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+    // B2-5：收到派活立即回执，避免 Hub 把冷启动 ensure() 误判为回执丢失。
+    // 该回执只表示 Worker 已接收，不表示 provider/agy 已开始执行。
+    if (params.clientMsgId) {
+      this.sendRaw({
+        type: 'code.queue_ack',
+        payload: {
+          sessionId: params.sessionId,
+          clientMsgId: params.clientMsgId,
+          runId,
+        },
+      });
+    }
     const { session, rebuilt } = await this.sessionManager.ensure(
       runtime,
       options,
@@ -1294,20 +1309,6 @@ export class WorkerClient {
       });
     }
 
-    const runId = `run-${Date.now().toString(36)}-${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    // M1 S14：收到派活后立即回执队列项，Hub 据此把 sending 置为 sent。
-    if (params.clientMsgId) {
-      this.sendRaw({
-        type: 'code.queue_ack',
-        payload: {
-          sessionId: params.sessionId,
-          clientMsgId: params.clientMsgId,
-          runId,
-        },
-      });
-    }
     let accumulated = '';
     let doneEmitted = false;
 

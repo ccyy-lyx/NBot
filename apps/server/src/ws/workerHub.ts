@@ -203,6 +203,10 @@ export interface WorkerHubHooks {
   onWorkerOffline?: (nodeId: string | null) => Promise<void>;
   /** S3 注册：收到原生结构化提问时落库并广播提问卡 */
   onQuestionRequested?: (req: WorkerQuestionInbound) => Promise<void>;
+  /** B2-5 注册：轮次终态落库并广播后，自动派发下一条排队消息 */
+  onTurnTerminal?: (sessionId: string, kind: 'done' | 'error') => Promise<void>;
+  /** B2-5 注册：Worker 上线后补派空闲会话的队首 */
+  onWorkerOnline?: () => Promise<void>;
 }
 
 /** 原生结构化提问入站载荷 */
@@ -838,6 +842,14 @@ export class WorkerHub {
       platform,
       agents,
       lastSeenAt: new Date().toISOString(),
+    });
+
+    // B2-5：Worker 重连后补派离线期间积压的队首
+    void this.hooks.onWorkerOnline?.().catch((err) => {
+      this.logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        'Worker 上线补派队列失败'
+      );
     });
   }
 
@@ -1684,6 +1696,21 @@ export class WorkerHub {
       timestamp,
     };
     this.clientHub.broadcastToRole('owner', 'code.stream', dto);
+
+    // B2-5：先广播终态，再自动推进队列；派发失败由服务自己记录，不影响流事件
+    if (isTerminal) {
+      void this.hooks
+        .onTurnTerminal?.(sessionId, kind === 'done' ? 'done' : 'error')
+        .catch((err) => {
+          this.logger.warn(
+            {
+              sessionId,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            '轮次终态后自动派发队列失败'
+          );
+        });
+    }
   }
 
   private async handleApprovalRequested(
@@ -1759,7 +1786,7 @@ export class WorkerHub {
       `UPDATE code_send_queue
           SET status = 'sent', worker_ack_at = NOW(), run_id = $3, updated_at = NOW()
         WHERE code_session_id = $1 AND client_msg_id = $2
-          AND status IN ('queued', 'sending')
+          AND status = 'sending'
         RETURNING id, code_session_id`,
       [sessionId, clientMsgId, runId]
     );

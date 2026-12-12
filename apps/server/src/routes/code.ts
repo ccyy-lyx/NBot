@@ -30,8 +30,6 @@ import {
   type CodeCapabilitySnapshotDto,
   type CodeContextScanDto,
   type CodeMcpAuditDto,
-  type CodeMcpPolicyDto,
-  type CodeMcpPolicyMode,
   type CodeMessageDto,
   type CodeMessageEventItem,
   type CodeModelOptionSelection,
@@ -54,6 +52,13 @@ import {
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
+import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
+import {
+  buildCodeRunTurnPayload,
+  getMcpPolicy,
+  loadHandoffSummary,
+  recordToModelOptions,
+} from '../services/codeTurnContext.js';
 import {
   buildDefaultAgentsStatus,
   type WorkerHub,
@@ -320,28 +325,6 @@ function modelOptionsToRecord(
   return record;
 }
 
-/** JSONB 对象 -> DTO 数组；旧会话空对象返回空数组 */
-function recordToModelOptions(
-  raw: Record<string, unknown> | null | undefined
-): CodeModelOptionSelection[] {
-  if (!raw || typeof raw !== 'object') return [];
-  const result: CodeModelOptionSelection[] = [];
-  for (const [id, value] of Object.entries(raw)) {
-    if (!id.trim()) continue;
-    if (typeof value === 'string' || typeof value === 'boolean') {
-      result.push({ id, value });
-    }
-  }
-  // JSONB 不保证键顺序；按 UI 角色顺序稳定输出，避免每次刷新档位跳动
-  const roleOrder = ['reasoningEffort', 'contextWindow', 'speed', 'variant'];
-  result.sort((a, b) => {
-    const ai = roleOrder.indexOf(a.id);
-    const bi = roleOrder.indexOf(b.id);
-    return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi) || a.id.localeCompare(b.id);
-  });
-  return result;
-}
-
 /** 每个助手默认原生通道；切换 Agent 时也必须同步更新，不能沿用旧 Agent 的 runtime_kind */
 function defaultRuntimeKindForAgent(agentId: CodeAgentId): RuntimeKind {
   if (agentId === 'codex') return 'codex-app-server';
@@ -413,25 +396,6 @@ function assertModelOptions(
       });
     }
   }
-}
-
-/** O9：读取工作区 MCP 策略；缺省 all，未探测到服务时返回空数组 */
-async function getMcpPolicy(
-  dbContext: DbContext,
-  projectId: string
-): Promise<CodeMcpPolicyDto> {
-  const projectRows = await dbContext.query<{ mcp_policy_mode: CodeMcpPolicyMode }>(
-    `SELECT mcp_policy_mode FROM authorized_projects WHERE id = $1`,
-    [projectId]
-  );
-  const serverRows = await dbContext.query<{ server_name: string }>(
-    `SELECT server_name FROM code_mcp_server_policies WHERE project_id = $1 ORDER BY server_name`,
-    [projectId]
-  );
-  return {
-    mode: projectRows[0]?.mcp_policy_mode ?? 'all',
-    servers: serverRows.map((row) => row.server_name),
-  };
 }
 
 /** O10：持久队列行转 DTO；附件只保留元数据 */
@@ -649,6 +613,8 @@ export interface CodeRoutesOptions {
   getPendingApprovalsCount?: () => Promise<number>;
   /** S10 注册：会话中止时同步将全部待处理审批置为 aborted 并广播给主人 */
   onSessionAborted?: (sessionId: string) => Promise<void>;
+  /** B2-5：Hub 侧队列自动派活；未注入时保持旧行为 */
+  dispatcher?: CodeSendDispatcher;
 }
 
 export function registerCodeRoutes(
@@ -2407,13 +2373,20 @@ export function registerCodeRoutes(
           JSON.stringify(body.attachments ?? []),
         ]
       );
-      if (rows[0]) return reply.status(201).send(createSuccess(toQueuedSendDto(rows[0])));
+      if (rows[0]) {
+        // B2-5：会话空闲时入队即派发；运行中会返回 busy，无副作用。
+        await options.dispatcher?.dispatchNext(id).catch(() => undefined);
+        return reply
+          .status(201)
+          .send(createSuccess(toQueuedSendDto(rows[0])));
+      }
       const existing = await dbContext.query<QueuedSendRow>(
         `SELECT id, code_session_id, client_msg_id, content, workflow_skill, attachments,
                 status, position, error, created_at
          FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2`,
         [id, body.clientMsgId]
       );
+      await options.dispatcher?.dispatchNext(id).catch(() => undefined);
       return createSuccess(toQueuedSendDto(existing[0]));
     }
   );
@@ -2532,32 +2505,14 @@ export function registerCodeRoutes(
         });
       }
 
-      // M9 S4a：切换 Agent 后，仅在下一条用户消息携带一次交接摘要；之后不重复灌入
-      const lastHandoff = await dbContext.query<{
-        summary_text: string;
-        created_at: Date | string;
-      }>(
-        `SELECT summary_text, created_at FROM code_session_handoffs
-         WHERE code_session_id = $1
-         ORDER BY created_at DESC
-         LIMIT 1`,
-        [id]
-      );
-      let handoffSummary: string | undefined;
-      if (lastHandoff[0]) {
-        const laterOwnerMessage = await dbContext.query<{ id: string }>(
-          `SELECT id FROM code_messages
-           WHERE code_session_id = $1 AND sender_type = 'owner' AND created_at > $2
-           LIMIT 1`,
-          [id, lastHandoff[0].created_at]
-        );
-        if (laterOwnerMessage.length === 0) {
-          handoffSummary = lastHandoff[0].summary_text;
-        }
-      }
+      // B2-5：与 Hub 派活服务使用同一把会话行锁，避免两端同时判定“由我派发”
+      const handoffSummary = await loadHandoffSummary(dbContext, id);
 
       // 原子防并发双击幂等：依赖唯一部分索引 uq_code_msg_client + ON CONFLICT DO NOTHING，绝不撞 23505 抛 500
       const txResult = await dbContext.withTransaction(async (tx) => {
+        await tx.query(`SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE`, [
+          id,
+        ]);
         const inserted = await tx.query<CodeMessageRow & Record<string, unknown>>(
           `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments, client_msg_id)
            VALUES ($1, 'owner', $2, $6, $3, $5::jsonb, $4)
@@ -2599,86 +2554,17 @@ export function registerCodeRoutes(
       const concurrentWarningCount = Number(activeCountRows[0]?.cnt ?? 1);
 
       if (txResult.deduplicated) {
-        // M1 S14：消息已入库但队列项仍是 sending 时，先查运行轮次；
-        // 有 run 说明 Worker 已收到（仅 ack 丢失），直接判 sent；没有才按原 ID 重派。
-        const queueRows = await dbContext.query<{
-          content: string;
-          workflow_skill: WorkflowSkillId;
-          attachments: CodeAttachmentMetaDto[];
-          last_attempt_at: Date | string | null;
-        }>(
-          `SELECT content, workflow_skill, attachments, last_attempt_at
-             FROM code_send_queue
+        // B2-5：消息已存在时不再由客户端重派。
+        // queued 交给 Hub 原子领取；sending 由租约/回执服务负责，避免双端同时 flush 造成重复执行。
+        const queueRows = await dbContext.query<{ status: string }>(
+          `SELECT status FROM code_send_queue
             WHERE code_session_id = $1 AND client_msg_id = $2
-              AND status = 'sending' AND run_id IS NULL
+              AND status IN ('queued', 'sending')
             LIMIT 1`,
           [id, body.clientMsgId]
         );
-        const queued = queueRows[0];
-        if (queued) {
-          const runRows = queued.last_attempt_at
-            ? await dbContext.query<{ run_id: string }>(
-                `SELECT run_id FROM code_turn_runs
-                  WHERE code_session_id = $1 AND started_at >= $2
-                  ORDER BY started_at DESC LIMIT 1`,
-                [id, queued.last_attempt_at]
-              )
-            : [];
-          if (runRows[0]) {
-            await dbContext
-              .query(
-                `UPDATE code_send_queue
-                    SET status = 'sent', run_id = $3, worker_ack_at = NOW(), updated_at = NOW()
-                  WHERE code_session_id = $1 AND client_msg_id = $2`,
-                [id, body.clientMsgId, runRows[0].run_id]
-              )
-              .catch(() => undefined);
-          } else if (workerHub.isOnline()) {
-            try {
-              workerHub.sendToWorker('code.run_turn', {
-                sessionId: id,
-                projectId: session.project_id,
-                agentId: session.agent_id,
-                cwd: session.project_abs_path,
-                prompt: queued.content,
-                workflowSkill: queued.workflow_skill,
-                permissionMode: session.permission_mode,
-                runtimeKind: session.runtime_kind,
-                sessionRef: session.external_session_ref,
-                model: session.model_id,
-                reasoningEffort: session.reasoning_effort,
-                modelOptions: recordToModelOptions(session.model_options),
-                workflowMode: session.workflow_mode ?? 'nbot',
-                webSearchMode: session.web_search_mode ?? 'inherit',
-                mcpPolicy: await getMcpPolicy(dbContext, session.project_id),
-                attachments: queued.attachments,
-                handoffSummary,
-                clientMsgId: body.clientMsgId,
-              });
-              await dbContext
-                .query(
-                  `UPDATE code_send_queue
-                      SET attempts = attempts + 1, last_attempt_at = NOW(),
-                          last_error = NULL, updated_at = NOW()
-                    WHERE code_session_id = $1 AND client_msg_id = $2`,
-                  [id, body.clientMsgId]
-                )
-                .catch(() => undefined);
-            } catch (err) {
-              await dbContext
-                .query(
-                  `UPDATE code_send_queue
-                      SET last_error = $3, updated_at = NOW()
-                    WHERE code_session_id = $1 AND client_msg_id = $2`,
-                  [
-                    id,
-                    body.clientMsgId,
-                    err instanceof Error ? err.message.slice(0, 1000) : '重派失败',
-                  ]
-                )
-                .catch(() => undefined);
-            }
-          }
+        if (queueRows[0]?.status === 'queued') {
+          await options.dispatcher?.dispatchNext(id).catch(() => undefined);
         }
         return reply.status(200).send(
           createSuccess({
@@ -2703,26 +2589,16 @@ export function registerCodeRoutes(
 
       // 实时派发给主力电脑本地 Worker；若提交后瞬间掉线则立刻补偿状态为 interrupted_offline 避免脏 running
       try {
-        workerHub.sendToWorker('code.run_turn', {
-          sessionId: id,
-          projectId: session.project_id,
-          agentId: session.agent_id,
-          cwd: session.project_abs_path,
-          prompt: trimmed,
-          workflowSkill: effectiveSkill,
-          permissionMode: session.permission_mode,
-          runtimeKind: session.runtime_kind,
-          sessionRef: session.external_session_ref,
-          model: session.model_id,
-          reasoningEffort: session.reasoning_effort,
-          modelOptions: recordToModelOptions(session.model_options),
-          workflowMode: session.workflow_mode ?? 'nbot',
-          webSearchMode: session.web_search_mode ?? 'inherit',
-          mcpPolicy: await getMcpPolicy(dbContext, session.project_id),
-          attachments,
-          handoffSummary,
-          clientMsgId: body.clientMsgId,
-        });
+        workerHub.sendToWorker(
+          'code.run_turn',
+          await buildCodeRunTurnPayload(dbContext, session, {
+            content: trimmed,
+            workflowSkill: effectiveSkill,
+            attachments,
+            handoffSummary,
+            clientMsgId: body.clientMsgId,
+          })
+        );
       } catch (err) {
         await dbContext
           .query(

@@ -50,6 +50,13 @@ export interface UseCodeSendQueueResult {
   retry: (sessionId: string) => Promise<SendCodeMessageResult | undefined>;
   /** O10：从 Hub 持久队列恢复（刷新/换端后调用） */
   hydrate: (sessionId: string) => Promise<void>;
+  /** B2-5：消费服务端 code.queue.updated，收口本地排队项 */
+  applyServerStatus: (
+    sessionId: string,
+    clientMsgId: string,
+    status: 'queued' | 'sending' | 'sent' | 'canceled',
+    error?: string
+  ) => void;
 }
 
 export function useCodeSendQueue({
@@ -207,5 +214,39 @@ export function useCodeSendQueue({
     [sendHead]
   );
 
-  return { bySession, enqueue, remove, flush, retry, hydrate };
+  const applyServerStatus = useCallback(
+    (
+      sessionId: string,
+      clientMsgId: string,
+      status: 'queued' | 'sending' | 'sent' | 'canceled',
+      error?: string
+    ) => {
+      const current = bySessionRef.current[sessionId] ?? [];
+      const target = current.find((item) => item.clientMsgId === clientMsgId);
+      if (!target) return;
+      if (status === 'sent' || status === 'canceled') {
+        setBySession((prev) => ({
+          ...prev,
+          [sessionId]: removeQueuedCodeSend(
+            prev[sessionId] ?? [],
+            target.id
+          ),
+        }));
+        if (status === 'canceled') {
+          onError(sessionId, error || '排队任务已取消，请重发');
+        }
+        return;
+      }
+      setBySession((prev) => ({
+        ...prev,
+        [sessionId]: updateQueuedCodeSend(prev[sessionId] ?? [], target.id, {
+          status,
+          error: status === 'queued' ? error : undefined,
+        }),
+      }));
+    },
+    [onError]
+  );
+
+  return { bySession, enqueue, remove, flush, retry, hydrate, applyServerStatus };
 }

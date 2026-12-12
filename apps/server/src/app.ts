@@ -42,6 +42,7 @@ import {
 import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
+import { CodeSendDispatcher } from './services/codeSendDispatcher.js';
 import { FamilyDateReminderRunner } from './services/familyDateReminderService.js';
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
 import { registerChatSkillRoutes } from './routes/chatSkills.js';
@@ -103,6 +104,7 @@ export interface ServerBundle {
   backupService: BackupService;
   botScheduleRunner: BotScheduleRunner;
   familyDateReminderRunner: FamilyDateReminderRunner;
+  codeSendDispatcher: CodeSendDispatcher;
   close(): Promise<void>;
 }
 
@@ -419,7 +421,25 @@ export async function createApp(
       return null;
     }
   };
-  const codeRoutesOptions: CodeRoutesOptions = {};
+  const codeSendDispatcher = new CodeSendDispatcher({
+    db: dbContext,
+    workerHub,
+    clientHub,
+    logger: app.log,
+  });
+  workerHub.hooks.onTurnTerminal = async (sessionId) => {
+    await codeSendDispatcher.dispatchNext(sessionId);
+  };
+  workerHub.hooks.onWorkerOnline = async () => {
+    await codeSendDispatcher.dispatchAllIdle();
+  };
+  codeSendDispatcher.start();
+  app.addHook('onClose', async () => {
+    codeSendDispatcher.stop();
+  });
+  const codeRoutesOptions: CodeRoutesOptions = {
+    dispatcher: codeSendDispatcher,
+  };
   const backupNotifier = new BackupNotifier({
     dbContext,
     logger: app.log,
@@ -501,7 +521,9 @@ export async function createApp(
     backupService,
     botScheduleRunner,
     familyDateReminderRunner,
+    codeSendDispatcher,
     async close() {
+      codeSendDispatcher.stop();
       botScheduleRunner.close();
       familyDateReminderRunner.close();
       backupService.close();
