@@ -21,6 +21,7 @@ import {
   type CodeMcpRuntimeConfig,
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
+import { createSessionWorktree } from './codeWorktree.js';
 
 export interface SubagentLimits {
   maxDepth: number;
@@ -36,6 +37,11 @@ export interface SubagentOrchestratorDeps {
     isOnline(): boolean;
     getActiveNodeId(): string | null;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
+    callWorkerRpc<T>(
+      method: string,
+      params: Record<string, unknown>,
+      timeoutMs?: number
+    ): Promise<T>;
   };
   clientHub: {
     broadcastToRole(role: 'owner', type: string, payload: unknown): void;
@@ -687,6 +693,18 @@ export class SubagentOrchestrator {
       if (target) {
         child = { ...child, project_abs_path: target.project_abs_path };
       }
+    }
+    // B2-6：可写子任务自动隔离；失败由 helper 回退主目录并写提示
+    if (claimed[0].writable && claimed[0].role !== 'reviewer') {
+      const parent = await this.loadSession(claimed[0].parent_session_id);
+      await createSessionWorktree({
+        db: this.db,
+        workerHub: this.workerHub,
+        sessionId: child.id,
+        repoPath: parent?.project_abs_path ?? child.project_abs_path,
+      });
+      const refreshed = await this.loadSession(child.id);
+      if (refreshed) child = refreshed;
     }
     const runPrompt =
       claimed[0].role === 'reviewer'

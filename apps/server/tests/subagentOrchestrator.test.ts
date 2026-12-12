@@ -15,6 +15,7 @@ interface Fixture {
   sent: Array<{ type: string; payload: Record<string, unknown> }>;
   broadcasts: Array<{ type: string; payload: Record<string, unknown> }>;
   setOnline(value: boolean): void;
+  setWorktreeFail(value: boolean): void;
 }
 
 async function createFixture(): Promise<Fixture> {
@@ -48,12 +49,31 @@ async function createFixture(): Promise<Fixture> {
   const sent: Fixture['sent'] = [];
   const broadcasts: Fixture['broadcasts'] = [];
   let online = false;
+  let worktreeFail = false;
   const workerHub: SubagentOrchestratorDeps['workerHub'] = {
     isOnline: () => online,
     getActiveNodeId: () => (online ? nodeId : null),
     sendToWorker: (type, payload) => {
       if (!online) throw new Error('worker offline');
       sent.push({ type, payload });
+    },
+    callWorkerRpc: async <T>(
+      method: string,
+      params: Record<string, unknown>
+    ): Promise<T> => {
+      if (method === 'worktree.create') {
+        if (worktreeFail) {
+          throw new Error('模拟 worktree 创建失败');
+        }
+        return {
+          ok: true,
+          path: `D:/nbot-b21-worktrees/${String(params.sessionId)}`,
+          branch: `nbot/${String(params.sessionId).slice(0, 8)}`,
+          baseRef: 'abc123',
+          baseBranch: 'main',
+        } as T;
+      }
+      throw new Error(`unexpected rpc: ${method}`);
     },
   };
   const orchestrator = new SubagentOrchestrator({
@@ -77,6 +97,9 @@ async function createFixture(): Promise<Fixture> {
     broadcasts,
     setOnline: (value) => {
       online = value;
+    },
+    setWorktreeFail: (value) => {
+      worktreeFail = value;
     },
   };
 }
@@ -228,6 +251,25 @@ describe('B2-1 S2 子智能体编排', () => {
         fixture.parentId
       );
       expect(writableCount).toBe(1);
+      const writableRun = (
+        await fixture.orchestrator.listSubagents(fixture.parentId)
+      ).find((run) => run.writable && run.status === 'running');
+      expect(writableRun).toBeTruthy();
+      const worktreeRow = await fixture.bundle.dbContext.query<{
+        worktree_status: string;
+        worktree_path: string | null;
+      }>(
+        `SELECT worktree_status, worktree_path FROM code_sessions WHERE id = $1`,
+        [writableRun!.childSessionId]
+      );
+      expect(worktreeRow[0].worktree_status).toBe('ready');
+      expect(worktreeRow[0].worktree_path).toBe(
+        `D:/nbot-b21-worktrees/${writableRun!.childSessionId}`
+      );
+      const runTurn = fixture.sent
+        .filter((item) => item.type === 'code.run_turn')
+        .at(-1);
+      expect(runTurn?.payload.cwd).toBe(worktreeRow[0].worktree_path);
       const runs = await fixture.orchestrator.listSubagents(fixture.parentId);
       expect(
         runs.filter((run) => run.writable && run.status === 'running')
@@ -419,6 +461,47 @@ describe('B2-1 S2 子智能体编排', () => {
       await expect(createChild(fixture, 'many-11')).rejects.toMatchObject({
         statusCode: 409,
       });
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('可写子任务 worktree 创建失败时回退主目录并继续派发', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      fixture.setWorktreeFail(true);
+      const created = await createChild(fixture, 'wt-fail', 'approval');
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      const dispatched = await fixture.orchestrator.dispatchReadyChildren(
+        fixture.parentId
+      );
+      expect(dispatched).toBe(1);
+      const rows = await fixture.bundle.dbContext.query<{
+        worktree_status: string;
+        worktree_error: string | null;
+      }>(
+        `SELECT worktree_status, worktree_error FROM code_sessions WHERE id = $1`,
+        [created.childSessionId]
+      );
+      expect(rows[0].worktree_status).toBe('failed');
+      expect(rows[0].worktree_error).toContain('模拟 worktree 创建失败');
+      const runTurn = fixture.sent.find(
+        (item) => item.type === 'code.run_turn'
+      );
+      expect(String(runTurn?.payload.cwd)).not.toContain(
+        'nbot-b21-worktrees'
+      );
+      const messages = await fixture.bundle.dbContext.query<{ content: string }>(
+        `SELECT content FROM code_messages
+          WHERE code_session_id = $1 AND sender_type = 'system'
+            AND content LIKE '%回退主目录%'`,
+        [created.childSessionId]
+      );
+      expect(messages).toHaveLength(1);
     } finally {
       await fixture.bundle.close();
     }
