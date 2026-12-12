@@ -39,6 +39,10 @@ import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js'
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { scanContextFiles } from './runtime/contextFiles.js';
+import {
+  clearAgentSession,
+  isAgentTurnBusy,
+} from './runtime/agentConcurrency.js';
 import { AttachmentStore } from './runtime/attachments.js';
 import {
   fetchGithubWorkflowSnapshot,
@@ -191,6 +195,8 @@ export class WorkerClient {
   /** M1 S10：本安装持久身份，随 hello 上报给 Hub */
   private readonly installId: string;
   private readonly activeTurns = new Map<string, AbortController>();
+  /** B2-2：按 Agent 的活动轮次归属（目前只限制 agy 单活动轮次） */
+  private readonly agentActiveSessions = new Map<string, string>();
   /** M1 S3：断线期间暂存持久帧，重连后按原顺序补发；Hub 按 eventId 去重 */
   private readonly replayBuffer: Array<Record<string, unknown>> = [];
   private readonly replayKeys = new Set<string>();
@@ -572,6 +578,7 @@ export class WorkerClient {
       controller.abort();
     }
     this.activeTurns.clear();
+    this.agentActiveSessions.clear();
   }
 
   private connectOnce(awaitFirstOpen: boolean): Promise<void> {
@@ -736,6 +743,7 @@ export class WorkerClient {
         ctrl.abort();
         this.activeTurns.delete(sessionId);
       }
+      clearAgentSession(this.agentActiveSessions, sessionId);
       void this.sessionManager.cancel(sessionId);
       return;
     }
@@ -763,6 +771,7 @@ export class WorkerClient {
         const ctrl = this.activeTurns.get(sessionId);
         ctrl?.abort();
         this.activeTurns.delete(sessionId);
+        clearAgentSession(this.agentActiveSessions, sessionId);
         void this.sessionManager.cancel(sessionId);
       }
       return;
@@ -786,6 +795,23 @@ export class WorkerClient {
     const modelOptions = readModelOptions(payload.modelOptions);
     const projectId = String(payload.projectId ?? '');
     if (projectId) this.sessionProjects.set(sessionId, projectId);
+    if (isAgentTurnBusy(this.agentActiveSessions, String(agentId), sessionId)) {
+      this.sendRaw({
+        type: 'code.stream',
+        payload: {
+          sessionId,
+          eventId: `agent-busy-${sessionId}-${Date.now()}`,
+          kind: 'error',
+          content:
+            '同一时间只允许一个 agy 会话运行；另一个会话正在执行，请等它结束后再发送。',
+          payload: { code: 'AGENT_BUSY' },
+        },
+      });
+      return;
+    }
+    if (String(agentId) === 'agy') {
+      this.agentActiveSessions.set('agy', sessionId);
+    }
     const permissionMode = payload.permissionMode;
     if (
       permissionMode === 'full' ||
@@ -979,6 +1005,7 @@ export class WorkerClient {
       if (this.activeTurns.get(sessionId) === controller) {
         this.activeTurns.delete(sessionId);
       }
+      clearAgentSession(this.agentActiveSessions, sessionId);
     }
   }
 
