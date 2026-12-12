@@ -27,16 +27,93 @@ import {
 const FIRST_BYTE_TIMEOUT_MS = 30000;
 
 export interface LlmMessage {
-  role: 'system' | 'user' | 'assistant';
+  role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
   /** 仅用户消息携带。没有图片时仍按纯文本发送，保持原有对话协议不变 */
   images?: ChatImageAttachment[];
+  /** assistant 消息携带：模型请求调用的工具 */
+  toolCalls?: LlmToolCall[];
+  /** tool 消息携带：对应的工具调用 ID */
+  toolCallId?: string;
+  /** tool 消息携带：工具名（便于日志与 Anthropic 映射） */
+  name?: string;
+}
+
+export interface LlmToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface LlmToolCall {
+  id: string;
+  name: string;
+  argumentsJson: string;
+}
+
+function safeJsonObject(value: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function toWireMessage(
   message: LlmMessage,
   anthropic: boolean
-): { role: string; content: unknown } {
+): Record<string, unknown> {
+  if (message.role === 'tool') {
+    if (anthropic) {
+      return {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: message.toolCallId,
+            content: message.content,
+          },
+        ],
+      };
+    }
+    return {
+      role: 'tool',
+      content: message.content,
+      tool_call_id: message.toolCallId,
+    };
+  }
+
+  if (message.role === 'assistant' && message.toolCalls?.length) {
+    if (anthropic) {
+      return {
+        role: 'assistant',
+        content: [
+          ...(message.content
+            ? [{ type: 'text', text: message.content }]
+            : []),
+          ...message.toolCalls.map((call) => ({
+            type: 'tool_use',
+            id: call.id,
+            name: call.name,
+            input: safeJsonObject(call.argumentsJson),
+          })),
+        ],
+      };
+    }
+    return {
+      role: 'assistant',
+      content: message.content || null,
+      tool_calls: message.toolCalls.map((call) => ({
+        id: call.id,
+        type: 'function',
+        function: { name: call.name, arguments: call.argumentsJson },
+      })),
+    };
+  }
+
   if (!message.images?.length || message.role !== 'user') {
     return { role: message.role, content: message.content };
   }
@@ -86,6 +163,9 @@ export interface StreamTurnOptions {
   firstByteTimeoutMs?: number;
   /** M1 S18：可选用量账本上下文；缺省不记账 */
   dbContext?: DbContext;
+  /** B1-4 S5：可选工具目录；空数组/未设置时不发送 tools 字段 */
+  tools?: LlmToolDefinition[];
+  toolChoice?: 'auto' | 'none';
   usageContext?: {
     requestId?: string;
     userId?: string | null;
@@ -94,6 +174,13 @@ export interface StreamTurnOptions {
     purpose: ChatUsagePurpose;
     retryOf?: string | null;
   };
+}
+
+export interface StreamLlmResult {
+  text: string;
+  aborted: boolean;
+  usage: LlmUsage | null;
+  toolCalls: LlmToolCall[];
 }
 
 interface ProviderWithRouteRow {
@@ -188,13 +275,14 @@ export async function resolveModelTarget(
  */
 export async function streamLlmReply(
   options: StreamTurnOptions
-): Promise<{ text: string; aborted: boolean; usage: LlmUsage | null }> {
+): Promise<StreamLlmResult> {
   const {
     target,
     messages,
     signal,
     onDelta,
     firstByteTimeoutMs = FIRST_BYTE_TIMEOUT_MS,
+    tools,
   } = options;
 
   const startedAt = new Date();
@@ -221,13 +309,14 @@ export async function streamLlmReply(
   const controller = new AbortController();
   let timedOut = false;
   let accumulated = '';
+  const toolCallAcc = new Map<number, ToolCallAccumulator>();
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
   const onExternalAbort = () => controller.abort();
   if (signal) {
     if (signal.aborted) {
       recordUsage('aborted');
-      return { text: '', aborted: true, usage: usageAccum };
+      return { text: '', aborted: true, usage: usageAccum, toolCalls: [] };
     }
     signal.addEventListener('abort', onExternalAbort, { once: true });
   }
@@ -273,6 +362,15 @@ export async function streamLlmReply(
         system: systemParts || undefined,
         messages: dialog,
         stream: true,
+        ...(tools?.length
+          ? {
+              tools: tools.map((tool) => ({
+                name: tool.name,
+                description: tool.description,
+                input_schema: tool.parameters,
+              })),
+            }
+          : {}),
       };
     } else {
       headers.Authorization = `Bearer ${target.apiKey}`;
@@ -281,6 +379,19 @@ export async function streamLlmReply(
         messages: messages.map((m) => toWireMessage(m, false)),
         stream: true,
         stream_options: { include_usage: true },
+        ...(tools?.length
+          ? {
+              tools: tools.map((tool) => ({
+                type: 'function',
+                function: {
+                  name: tool.name,
+                  description: tool.description,
+                  parameters: tool.parameters,
+                },
+              })),
+              tool_choice: options.toolChoice ?? 'auto',
+            }
+          : {}),
       };
     }
 
@@ -320,7 +431,12 @@ export async function streamLlmReply(
         onDelta?.(text);
       }
       recordUsage('success');
-      return { text: accumulated, aborted: false, usage: usageAccum };
+      return {
+        text: accumulated,
+        aborted: false,
+        usage: usageAccum,
+        toolCalls: extractNonStreamToolCalls(data, isAnthropic),
+      };
     }
 
     // 逐行解析 SSE 流式数据块，并保证 EOF 残余尾行不丢字
@@ -333,14 +449,18 @@ export async function streamLlmReply(
       if (!line.startsWith('data:')) return;
       const payload = line.slice(5).trim();
       if (!payload || payload === '[DONE]') return;
+      let parsed: Record<string, unknown> | null = null;
       try {
-        const parsed = JSON.parse(payload) as Record<string, unknown>;
+        parsed = JSON.parse(payload) as Record<string, unknown>;
         usageAccum = mergeUsage(
           usageAccum,
           extractUsageFromSsePayload(parsed, isAnthropic)
         );
       } catch {
         // 非 JSON data 行忽略；正文解析仍走下方 extractSseDelta
+      }
+      if (parsed) {
+        accumulateToolCallDelta(parsed, isAnthropic, toolCallAcc);
       }
       const delta = extractSseDelta(payload, isAnthropic);
       if (delta) {
@@ -373,7 +493,12 @@ export async function streamLlmReply(
 
     clearFirstByteTimer();
     recordUsage('success');
-    return { text: accumulated, aborted: false, usage: usageAccum };
+    return {
+      text: accumulated,
+      aborted: false,
+      usage: usageAccum,
+      toolCalls: finalizeToolCalls(toolCallAcc),
+    };
   } catch (err) {
     if (err instanceof AppError) {
       recordUsage('error', err.code);
@@ -381,7 +506,12 @@ export async function streamLlmReply(
     }
     if (signal?.aborted && !timedOut) {
       recordUsage('aborted');
-      return { text: accumulated, aborted: true, usage: usageAccum };
+      return {
+        text: accumulated,
+        aborted: true,
+        usage: usageAccum,
+        toolCalls: [],
+      };
     }
     recordUsage('error', ErrorCode.LLM_UNAVAILABLE);
     throw new AppError({
@@ -444,4 +574,139 @@ function extractSseDelta(payload: string, isAnthropic: boolean): string {
   } catch {
     return '';
   }
+}
+
+interface ToolCallAccumulator {
+  id: string;
+  name: string;
+  argumentsJson: string;
+}
+
+/** OpenAI 流式 tool_calls 按 index 聚合；Anthropic tool_use 按 content block index 聚合 */
+function accumulateToolCallDelta(
+  parsed: Record<string, unknown>,
+  isAnthropic: boolean,
+  acc: Map<number, ToolCallAccumulator>
+): void {
+  if (isAnthropic) {
+    if (parsed.type === 'content_block_start') {
+      const index = typeof parsed.index === 'number' ? parsed.index : 0;
+      const block = parsed.content_block as
+        | { type?: string; id?: string; name?: string }
+        | undefined;
+      if (block?.type === 'tool_use' && typeof block.name === 'string') {
+        acc.set(index, {
+          id: typeof block.id === 'string' ? block.id : `tool_${index}`,
+          name: block.name,
+          argumentsJson: '',
+        });
+      }
+      return;
+    }
+    if (parsed.type === 'content_block_delta') {
+      const index = typeof parsed.index === 'number' ? parsed.index : 0;
+      const delta = parsed.delta as
+        | { type?: string; partial_json?: string }
+        | undefined;
+      if (
+        delta?.type === 'input_json_delta' &&
+        typeof delta.partial_json === 'string'
+      ) {
+        const current = acc.get(index) ?? {
+          id: `tool_${index}`,
+          name: '',
+          argumentsJson: '',
+        };
+        current.argumentsJson += delta.partial_json;
+        acc.set(index, current);
+      }
+    }
+    return;
+  }
+
+  const choices = parsed.choices as
+    | Array<{
+        delta?: {
+          tool_calls?: Array<{
+            index?: number;
+            id?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+      }>
+    | undefined;
+  for (const call of choices?.[0]?.delta?.tool_calls ?? []) {
+    const index = typeof call.index === 'number' ? call.index : acc.size;
+    const current = acc.get(index) ?? {
+      id: '',
+      name: '',
+      argumentsJson: '',
+    };
+    if (typeof call.id === 'string' && call.id) current.id = call.id;
+    if (typeof call.function?.name === 'string' && call.function.name) {
+      current.name += call.function.name;
+    }
+    if (typeof call.function?.arguments === 'string') {
+      current.argumentsJson += call.function.arguments;
+    }
+    acc.set(index, current);
+  }
+}
+
+function finalizeToolCalls(
+  acc: Map<number, ToolCallAccumulator>
+): LlmToolCall[] {
+  return [...acc.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([index, call]) => ({
+      id: call.id || `tool_${index}`,
+      name: call.name,
+      argumentsJson: call.argumentsJson.trim() || '{}',
+    }))
+    .filter((call) => Boolean(call.name));
+}
+
+function extractNonStreamToolCalls(
+  data: Record<string, unknown>,
+  isAnthropic: boolean
+): LlmToolCall[] {
+  if (isAnthropic) {
+    const content = data.content as
+      | Array<{
+          type?: string;
+          id?: string;
+          name?: string;
+          input?: unknown;
+        }>
+      | undefined;
+    return (content ?? [])
+      .filter(
+        (item) => item.type === 'tool_use' && typeof item.name === 'string'
+      )
+      .map((item) => ({
+        id: typeof item.id === 'string' ? item.id : 'tool_0',
+        name: item.name!,
+        argumentsJson: JSON.stringify(item.input ?? {}),
+      }));
+  }
+  const choices = data.choices as
+    | Array<{
+        message?: {
+          tool_calls?: Array<{
+            id?: string;
+            function?: { name?: string; arguments?: unknown };
+          }>;
+        };
+      }>
+    | undefined;
+  return (choices?.[0]?.message?.tool_calls ?? [])
+    .filter((call) => typeof call.function?.name === 'string')
+    .map((call, index) => ({
+      id: typeof call.id === 'string' ? call.id : `tool_${index}`,
+      name: call.function!.name!,
+      argumentsJson:
+        typeof call.function?.arguments === 'string'
+          ? call.function.arguments
+          : JSON.stringify(call.function?.arguments ?? {}),
+    }));
 }

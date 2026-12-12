@@ -46,9 +46,26 @@ function parseSse(text: string, id: number): JsonRpcResponse | null {
   return null;
 }
 
+/** 组合单次请求的 15 秒超时与调用方中止信号 */
+function withMcpTimeout(signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  if (!signal) return timeout;
+  if (signal.aborted || timeout.aborted) {
+    const controller = new AbortController();
+    controller.abort();
+    return controller.signal;
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  timeout.addEventListener('abort', abort, { once: true });
+  signal.addEventListener('abort', abort, { once: true });
+  return controller.signal;
+}
+
 async function postJsonRpc(
   session: McpHttpSession,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  signal?: AbortSignal
 ): Promise<JsonRpcResponse> {
   const res = await fetch(session.url, {
     method: 'POST',
@@ -60,7 +77,7 @@ async function postJsonRpc(
     },
     body: JSON.stringify(body),
     redirect: 'error',
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: withMcpTimeout(signal),
   });
   if (!res.ok) {
     throw new Error(`MCP HTTP ${res.status}`);
@@ -95,7 +112,8 @@ function assertResult(response: JsonRpcResponse): unknown {
 
 export async function openMcpHttpSession(
   url: string,
-  token?: string
+  token?: string,
+  signal?: AbortSignal
 ): Promise<McpHttpSession> {
   const parsed = new URL(url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -117,18 +135,19 @@ export async function openMcpHttpSession(
       capabilities: {},
       clientInfo: { name: 'NBot', version: '1.0.0' },
     },
-  });
+  }, signal);
   assertResult(response);
   // initialized 通知不要求响应；失败不阻塞 tools/list
   await postJsonRpc(session, {
     jsonrpc: '2.0',
     method: 'notifications/initialized',
-  }).catch(() => undefined);
+  }, signal).catch(() => undefined);
   return session;
 }
 
 export async function listMcpTools(
-  session: McpHttpSession
+  session: McpHttpSession,
+  signal?: AbortSignal
 ): Promise<ChatMcpToolDto[]> {
   const id = session.nextId++;
   const response = await postJsonRpc(session, {
@@ -136,7 +155,7 @@ export async function listMcpTools(
     id,
     method: 'tools/list',
     params: {},
-  });
+  }, signal);
   const result = assertResult(response) as {
     tools?: Array<{
       name?: unknown;
@@ -162,7 +181,8 @@ export async function listMcpTools(
 export async function callMcpTool(
   session: McpHttpSession,
   tool: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  signal?: AbortSignal
 ): Promise<unknown> {
   const id = session.nextId++;
   const response = await postJsonRpc(session, {
@@ -170,6 +190,6 @@ export async function callMcpTool(
     id,
     method: 'tools/call',
     params: { name: tool, arguments: args },
-  });
+  }, signal);
   return assertResult(response);
 }

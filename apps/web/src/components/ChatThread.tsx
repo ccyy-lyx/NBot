@@ -21,6 +21,7 @@ import type {
   ChatConversationSummaryDto,
   ChatImageAttachment,
   ChatMessageDto,
+  ChatToolCallInfo,
   ConversationDto,
   UserRole,
 } from '@nbot/shared';
@@ -33,6 +34,7 @@ import { ComposerBar } from './ComposerBar';
 import { GroupAvatar } from './GroupAvatar';
 import { renderContentWithMentions } from './MentionPicker';
 import { ChatMessageRow } from './message/ChatMessageRow';
+import { readChatToolCalls } from './message/ChatToolCallCard';
 import { useStreamFollow } from '../hooks/useStreamFollow';
 import { copyTextToClipboard } from '../lib/clipboard';
 
@@ -52,6 +54,8 @@ export interface ChatThreadProps {
   streamingBotName?: string;
   streamingBotColor?: AvatarColor;
   streamingBotAvatarId?: BotAvatarId | null;
+  /** B1-4 S5：流式期间的实时工具调用卡 */
+  streamingToolCalls?: ChatToolCallInfo[];
   draft: string;
   onDraftChange: (next: string) => void;
   onSend: (
@@ -116,6 +120,7 @@ export function ChatThread({
   streamingBotName,
   streamingBotColor = 'teal',
   streamingBotAvatarId,
+  streamingToolCalls,
   draft,
   onDraftChange,
   onSend,
@@ -694,6 +699,7 @@ export function ChatThread({
                       msg.content === IMAGE_ONLY_PLACEHOLDER ? '' : msg.content
                     }
                     createdAt={msg.createdAt}
+                    toolCalls={readChatToolCalls(msg.meta?.toolCalls)}
                   >
                     <MessageImages meta={msg.meta} />
                   </ChatMessageRow>
@@ -716,6 +722,7 @@ export function ChatThread({
             content={streamingText || '思考中...'}
             streaming
             streamingId={conversation.id}
+            toolCalls={streamingToolCalls}
             headerExtra={
               <button
                 type="button"

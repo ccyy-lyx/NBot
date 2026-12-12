@@ -329,6 +329,31 @@ const RETURNING_COLUMNS = `id, name, url, token_enc, token_mask, enabled, owner_
   allowed_tools, allow_private_network, tools_json, last_probe_at,
   last_probe_status, last_probe_error, created_at, updated_at`;
 
+/** 工具循环执行时需要的最小配置；令牌仅在服务端内存中使用，不返回前端 */
+export interface ChatMcpServerExecutionConfig {
+  id: string;
+  name: string;
+  url: string;
+  token: string | null;
+  allowPrivateNetwork: boolean;
+}
+
+export async function getChatMcpServerExecutionConfig(
+  db: DbContext,
+  id: string,
+  masterKey?: string
+): Promise<ChatMcpServerExecutionConfig | null> {
+  const row = await getServerRow(db, id);
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    url: row.url,
+    token: row.token_enc ? decryptSecret(row.token_enc, masterKey) : null,
+    allowPrivateNetwork: row.allow_private_network,
+  };
+}
+
 export async function listChatMcpServers(
   db: DbContext
 ): Promise<ChatMcpServerDto[]> {

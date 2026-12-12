@@ -198,6 +198,40 @@ export const chatSkillPacks = pgTable(
   ]
 );
 
+/** B1-4：Chat 工具调用审计（仅预览，完整内容不入库） */
+export const chatToolCalls = pgTable(
+  'chat_tool_calls',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    conversationId: uuid('conversation_id')
+      .notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    messageId: uuid('message_id').references(() => chatMessages.id, {
+      onDelete: 'set null',
+    }),
+    serverId: uuid('server_id').references(() => chatMcpServers.id, {
+      onDelete: 'set null',
+    }),
+    serverName: varchar('server_name', { length: 80 }).notNull(),
+    toolName: varchar('tool_name', { length: 200 }).notNull(),
+    argumentsPreview: jsonb('arguments_preview').notNull().default({}),
+    resultPreview: text('result_preview'),
+    status: varchar('status', { length: 16 }).notNull(),
+    errorCode: varchar('error_code', { length: 64 }),
+    durationMs: integer('duration_ms'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_tool_calls_conversation').on(
+      table.conversationId,
+      table.createdAt
+    ),
+    index('idx_chat_tool_calls_message').on(table.messageId),
+  ]
+);
+
 /** B1-4：Chat MCP 服务器配置（令牌加密，工具目录缓存） */
 export const chatMcpServers = pgTable(
   'chat_mcp_servers',

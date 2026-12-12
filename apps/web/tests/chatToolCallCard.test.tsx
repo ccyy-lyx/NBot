@@ -1,0 +1,73 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import type { ChatToolCallInfo } from '@nbot/shared';
+import {
+  ChatToolCallCard,
+  readChatToolCalls,
+} from '../src/components/message/ChatToolCallCard';
+
+const base: ChatToolCallInfo = {
+  callId: 'call-1',
+  serverName: '天气服务',
+  toolName: 'get_weather',
+  status: 'running',
+};
+
+describe('B1-4 S5 Chat 工具调用卡', () => {
+  it('展示运行中、成功与耗时，展开后显示结果摘要', () => {
+    const { rerender } = render(<ChatToolCallCard call={base} />);
+    expect(screen.getByText('天气服务 / get_weather')).toBeInTheDocument();
+    expect(screen.getByText('运行中')).toBeInTheDocument();
+
+    rerender(
+      <ChatToolCallCard
+        call={{
+          ...base,
+          status: 'ok',
+          durationMs: 320,
+          resultPreview: '上海晴，25℃',
+        }}
+      />
+    );
+    expect(screen.getByText('成功')).toBeInTheDocument();
+    expect(screen.getByText('320ms')).toBeInTheDocument();
+    expect(screen.queryByText('上海晴，25℃')).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: '工具调用 天气服务 get_weather，成功',
+      })
+    );
+    expect(screen.getByText('上海晴，25℃')).toBeInTheDocument();
+  });
+
+  it('失败与未授权状态有明确文案', () => {
+    const { rerender } = render(
+      <ChatToolCallCard
+        call={{ ...base, status: 'error', errorCode: 'MCP_TOOL_ERROR' }}
+      />
+    );
+    expect(screen.getByText('失败')).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: '工具调用 天气服务 get_weather，失败',
+      })
+    );
+    expect(screen.getByText('错误码：MCP_TOOL_ERROR')).toBeInTheDocument();
+
+    rerender(<ChatToolCallCard call={{ ...base, status: 'denied' }} />);
+    expect(screen.getByText('未授权')).toBeInTheDocument();
+  });
+
+  it('从消息 meta 还原时忽略坏数据', () => {
+    expect(
+      readChatToolCalls([
+        base,
+        { callId: 'bad' },
+        { ...base, callId: 'call-2', status: 'unknown' },
+        null,
+      ])
+    ).toEqual([base]);
+    expect(readChatToolCalls(null)).toEqual([]);
+  });
+});

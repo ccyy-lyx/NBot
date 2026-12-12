@@ -33,7 +33,6 @@ import type { AuthGuards } from '../plugins/auth.js';
 import { assertImagesReadable } from '../services/imageGate.js';
 import {
   resolveModelTarget,
-  streamLlmReply,
   type LlmMessage,
 } from '../services/llmClient.js';
 import { generateGptImage } from '../services/modelProbe.js';
@@ -49,6 +48,10 @@ import {
   parseLocalFileCommand,
 } from '../services/chatLinkReader.js';
 import { buildChatSkillPrompt } from '../services/chatSkillPacks.js';
+import {
+  attachChatToolCallsToMessage,
+  runChatToolLoop,
+} from '../services/chatToolLoop.js';
 import { buildChatSearchSupplement } from '../services/webSearch.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import { toBotDto, type BotDbRow } from './bots.js';
@@ -1815,11 +1818,14 @@ export function registerConversationRoutes(
             }
 
             let streamed = '';
-            const res = await streamLlmReply({
+            const res = await runChatToolLoop({
+              db: dbContext,
+              masterKey,
+              role: user.role === 'owner' ? 'owner' : 'family',
+              conversationId: id,
               target,
               messages,
               signal,
-              dbContext,
               usageContext: {
                 userId: user.id,
                 conversationId: id,
@@ -1839,11 +1845,25 @@ export function registerConversationRoutes(
                   delta,
                 });
               },
+              onToolEvent: (event) => {
+                if (!isCurrent() || signal.aborted) return;
+                clientHub.sendToUsers(memberUserIds, event.type, {
+                  conversationId: id,
+                  streamId: sid,
+                  ...event.payload,
+                });
+              },
             });
 
             // 若流因可见性降级或被新消息顶替，绝不向被限制端覆盖状态
-            const finalContent = (res.text || streamed).trim();
-            if (finalContent.length > 0 && !signal.aborted) {
+            let finalContent = (res.text || streamed).trim();
+            if (!finalContent && res.toolCalls.length > 0) {
+              finalContent = '（本轮完成了工具调用，但模型没有返回文字内容。）';
+            }
+            if (
+              (finalContent.length > 0 || res.toolCalls.length > 0) &&
+              !signal.aborted
+            ) {
               const saved = await dbContext.query<
                 ChatMessageRow & Record<string, unknown>
               >(
@@ -1859,9 +1879,27 @@ export function registerConversationRoutes(
                     ...(bareDm
                       ? { modelName: bareDm.modelName, bareModel: true }
                       : {}),
+                    ...(res.toolCalls.length > 0
+                      ? {
+                          toolCalls: res.toolCalls.map((call) => ({
+                            ...call,
+                            // 消息 meta 只留短摘要，完整预览在 chat_tool_calls
+                            resultPreview: call.resultPreview?.slice(0, 1000),
+                          })),
+                        }
+                      : {}),
                   }),
                 ]
               );
+              try {
+                await attachChatToolCallsToMessage(
+                  dbContext,
+                  res.toolCalls.map((call) => call.callId),
+                  saved[0]!.id
+                );
+              } catch {
+                // 审计回填失败不阻塞本轮回复；调用记录仍可按会话追溯
+              }
               const botMessage = toChatMessageDto({
                 ...saved[0],
                 sender_name: replyName,

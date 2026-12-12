@@ -4,10 +4,15 @@
  * 不引入思考过程；流式时按块渲染。
  */
 import type { ReactNode } from 'react';
-import type { AvatarColor, BotAvatarId } from '@nbot/shared';
+import type {
+  AvatarColor,
+  BotAvatarId,
+  ChatToolCallInfo,
+} from '@nbot/shared';
 import { BotAvatar } from '../BotAvatar';
 import { MessageMeta } from './MessageMeta';
 import { MessageMarkdown } from './MessageMarkdown';
+import { ChatToolCallCard } from './ChatToolCallCard';
 
 export function ChatMessageRow({
   senderName,
@@ -18,6 +23,7 @@ export function ChatMessageRow({
   streaming = false,
   streamingId,
   headerExtra,
+  toolCalls,
   children,
 }: {
   senderName: string;
@@ -28,6 +34,7 @@ export function ChatMessageRow({
   streaming?: boolean;
   streamingId?: string;
   headerExtra?: ReactNode;
+  toolCalls?: ChatToolCallInfo[];
   children?: ReactNode;
 }) {
   return (
@@ -43,6 +50,13 @@ export function ChatMessageRow({
         {headerExtra ? <div className="chat-assistant-extra">{headerExtra}</div> : null}
       </div>
       <div className="chat-assistant-content">
+        {toolCalls && toolCalls.length > 0 && (
+          <div className="flex flex-col gap-1.5 mb-1.5">
+            {toolCalls.map((call) => (
+              <ChatToolCallCard key={call.callId} call={call} />
+            ))}
+          </div>
+        )}
         {children}
         <MessageMarkdown
           text={content}

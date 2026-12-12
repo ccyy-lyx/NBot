@@ -536,6 +536,27 @@ export const ChatMcpServerPatchSchema = z.object({
 });
 export type ChatMcpServerPatch = z.infer<typeof ChatMcpServerPatchSchema>;
 
+/** B1-4：Chat 工具调用状态（WS 事件与消息 meta 共用） */
+export type ChatToolCallStatus =
+  | 'running'
+  | 'ok'
+  | 'error'
+  | 'timeout'
+  | 'denied'
+  | 'cancelled';
+
+/** B1-4：Chat 工具调用摘要（刷新后由 meta.toolCalls 还原） */
+export interface ChatToolCallInfo {
+  callId: string;
+  serverName: string;
+  toolName: string;
+  status: ChatToolCallStatus;
+  durationMs?: number;
+  resultPreview?: string;
+  errorCode?: string;
+  startedAt?: string;
+}
+
 export interface VoiceTranscribeResp {
   text: string;
 }

@@ -23,6 +23,7 @@ import {
   type ChatConversationSummaryDto,
   type ChatImageAttachment,
   type ChatMessageDto,
+  type ChatToolCallInfo,
   type ChatSearchHitDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
@@ -104,6 +105,8 @@ interface StreamSlot {
   botName?: string;
   botColor?: AvatarColor;
   botAvatarId?: BotAvatarId;
+  /** B1-4 S5：本轮实时工具调用卡 */
+  toolCalls?: ChatToolCallInfo[];
 }
 
 function makeRetryMsgId(): string {
@@ -1608,7 +1611,74 @@ export function AppContent({ initialPath }: AppRouterProps) {
               botName: botName ?? cur?.botName,
               botColor: botColor ?? cur?.botColor,
               botAvatarId: botAvatarId ?? cur?.botAvatarId,
+              toolCalls: resetText ? undefined : cur?.toolCalls,
             },
+          };
+        });
+      } else if (
+        (event.type === 'chat.tool_call' ||
+          event.type === 'chat.tool_result') &&
+        convId
+      ) {
+        const callId = typeof p.callId === 'string' ? p.callId : '';
+        if (!callId) return;
+        const settled = settledStreamIdRef.current[convId] ?? 0;
+        if (evStreamId !== undefined && evStreamId <= settled) return;
+        const allowed = new Set<ChatToolCallInfo['status']>([
+          'running',
+          'ok',
+          'error',
+          'timeout',
+          'denied',
+          'cancelled',
+        ]);
+        const status =
+          typeof p.status === 'string' &&
+          allowed.has(p.status as ChatToolCallInfo['status'])
+            ? (p.status as ChatToolCallInfo['status'])
+            : 'running';
+        const call: ChatToolCallInfo = {
+          callId,
+          serverName:
+            typeof p.serverName === 'string' ? p.serverName : '未知服务器',
+          toolName: typeof p.toolName === 'string' ? p.toolName : '未知工具',
+          status,
+          ...(typeof p.durationMs === 'number'
+            ? { durationMs: p.durationMs }
+            : {}),
+          ...(typeof p.resultPreview === 'string'
+            ? { resultPreview: p.resultPreview }
+            : {}),
+          ...(typeof p.errorCode === 'string'
+            ? { errorCode: p.errorCode }
+            : {}),
+          ...(typeof p.startedAt === 'string'
+            ? { startedAt: p.startedAt }
+            : {}),
+        };
+        setStreamingByConv((prev) => {
+          const cur = prev[convId];
+          if (
+            cur?.streamId !== undefined &&
+            evStreamId !== undefined &&
+            evStreamId < cur.streamId
+          ) {
+            return prev;
+          }
+          const slot = cur ?? {
+            streamId: evStreamId,
+            pending: true,
+            text: '',
+          };
+          const existing = slot.toolCalls ?? [];
+          const toolCalls = existing.some((item) => item.callId === callId)
+            ? existing.map((item) =>
+                item.callId === callId ? { ...item, ...call } : item
+              )
+            : [...existing, call];
+          return {
+            ...prev,
+            [convId]: { ...slot, toolCalls },
           };
         });
       } else if (event.type === 'chat.done' && convId) {
@@ -3122,6 +3192,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               streamingBotName={slot?.botName}
               streamingBotColor={slot?.botColor}
               streamingBotAvatarId={slot?.botAvatarId}
+              streamingToolCalls={slot?.toolCalls}
               draft={draft}
               onDraftChange={(next) =>
                 setDraftByConv((prev) => ({ ...prev, [cid]: next }))
