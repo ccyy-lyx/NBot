@@ -72,6 +72,11 @@ describe('B2-1 S3 nbot-code MCP delegate_task', () => {
       });
       const tools = list.json().result.tools as Array<Record<string, unknown>>;
       expect(tools.map((tool) => tool.name)).toEqual(['delegate_task']);
+      const schema = tools[0].inputSchema as {
+        properties: Record<string, { enum?: string[] }>;
+      };
+      expect(schema.properties.role?.enum).toEqual(['worker', 'reviewer']);
+      expect(schema.properties.reviewOfSessionId).toBeTruthy();
 
       const call = await fixture.bundle.app.inject({
         method: 'POST',

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import {
   SubagentOrchestrator,
+  parseReviewerVerdict,
   type SubagentOrchestratorDeps,
 } from '../src/services/subagentOrchestrator.js';
 
@@ -461,6 +462,52 @@ describe('B2-1 S2 子智能体编排', () => {
       await expect(createChild(fixture, 'many-11')).rejects.toMatchObject({
         statusCode: 409,
       });
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('reviewer 结论解析并写入父会话汇总', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const reviewer = await fixture.orchestrator.createDelegatedTask({
+        parentSessionId: fixture.parentId,
+        prompt: '审查父会话改动',
+        title: '审查改动',
+        role: 'reviewer',
+        reviewOfSessionId: fixture.parentId,
+        idempotencyKey: 'review-verdict',
+      });
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'agent', 'VERDICT: NO-GO\n需要补测试')`,
+        [reviewer.childSessionId]
+      );
+      await fixture.orchestrator.onTurnTerminal(
+        reviewer.childSessionId,
+        'done'
+      );
+      const run = (
+        await fixture.orchestrator.listSubagents(fixture.parentId)
+      ).find((item) => item.id === reviewer.run.id);
+      expect(run).toMatchObject({ role: 'reviewer', verdict: 'no_go' });
+      const notices = await fixture.bundle.dbContext.query<{
+        content: string;
+      }>(
+        `SELECT content FROM code_messages
+          WHERE code_session_id = $1 AND sender_type = 'system'
+            AND content LIKE '%审查 NO-GO%'`,
+        [fixture.parentId]
+      );
+      expect(notices).toHaveLength(1);
+
+      expect(parseReviewerVerdict('VERDICT: GO\n无阻塞问题')).toBe('go');
+      expect(
+        parseReviewerVerdict('VERDICT: NO GO\n需要补测试')
+      ).toBe('no_go');
+      expect(parseReviewerVerdict('看起来可以')).toBeNull();
     } finally {
       await fixture.bundle.close();
     }

@@ -81,6 +81,35 @@ describe('B2-1 CodeSubagentPanel', () => {
     expect(screen.queryByText('停止')).not.toBeInTheDocument();
   });
 
+  it('reviewer 显示审查徽标与 GO/NO-GO 结论', () => {
+    render(
+      <CodeSubagentPanel
+        runs={[
+          run({
+            id: 'review-go',
+            title: '审查 A',
+            role: 'reviewer',
+            verdict: 'go',
+            status: 'done',
+            resultSummary: 'VERDICT: GO\n无阻塞问题',
+          }),
+          run({
+            id: 'review-no-go',
+            title: '审查 B',
+            role: 'reviewer',
+            verdict: 'no_go',
+            status: 'done',
+            resultSummary: 'VERDICT: NO-GO\n需要补测试',
+          }),
+        ]}
+      />
+    );
+    expect(screen.getAllByText('审查')).toHaveLength(2);
+    expect(screen.getByText('GO')).toBeInTheDocument();
+    expect(screen.getByText('NO-GO')).toBeInTheDocument();
+    expect(screen.getAllByText(/审查 · 只读/)).toHaveLength(2);
+  });
+
   it('没有子任务时不渲染', () => {
     const { container } = render(<CodeSubagentPanel runs={[]} />);
     expect(container).toBeEmptyDOMElement();

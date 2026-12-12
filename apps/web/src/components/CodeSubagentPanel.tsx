@@ -132,6 +132,32 @@ export function CodeSubagentPanel({
                 >
                   {STATUS_LABEL[run.status] ?? run.status}
                 </span>
+                {run.role === 'reviewer' ? (
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded-full shrink-0"
+                    style={{
+                      color: 'var(--accent)',
+                      backgroundColor: 'var(--subtle-bg)',
+                    }}
+                  >
+                    审查
+                  </span>
+                ) : null}
+                {run.verdict ? (
+                  <span
+                    className="text-[10px] px-1.5 py-0.5 rounded-full shrink-0"
+                    style={{
+                      color:
+                        run.verdict === 'go' ? 'var(--green)' : 'var(--red)',
+                      backgroundColor:
+                        run.verdict === 'go'
+                          ? 'var(--green-soft, #dcfce7)'
+                          : 'var(--red-soft, #fee2e2)',
+                    }}
+                  >
+                    {run.verdict === 'go' ? 'GO' : 'NO-GO'}
+                  </span>
+                ) : null}
                 <span
                   className="text-[10px] inline-flex items-center gap-1 shrink-0"
                   style={{ color: 'var(--muted)' }}
@@ -182,7 +208,12 @@ export function CodeSubagentPanel({
                 </div>
               ) : null}
               <div className="text-[9.5px]" style={{ color: 'var(--muted)' }}>
-                {run.writable ? '可写 · 串行' : '只读'} ·{' '}
+                {run.role === 'reviewer'
+                  ? '审查 · 只读'
+                  : run.writable
+                    ? '可写 · 独立 worktree'
+                    : '只读'}{' '}
+                ·{' '}
                 {run.permissionMode === 'readonly'
                   ? '只读权限'
                   : run.permissionMode === 'approval'

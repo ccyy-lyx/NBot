@@ -118,6 +118,23 @@ function minPermission(
     : parent;
 }
 
+/** B2-6：解析 reviewer 结论；只认明确的 VERDICT: GO / NO-GO */
+export function parseReviewerVerdict(
+  summary: string | null | undefined
+): CodeSubagentVerdict | null {
+  if (!summary) return null;
+  const match = summary.match(/VERDICT\s*[:：]\s*(GO|NO[\s-]?GO)/i);
+  if (!match) return null;
+  return /^NO/i.test(match[1]) ? 'no_go' : 'go';
+}
+
+function reviewTag(row: Pick<SubagentRow, 'role' | 'verdict'>): string {
+  if (row.role !== 'reviewer') return '';
+  if (row.verdict === 'go') return '[审查 GO]';
+  if (row.verdict === 'no_go') return '[审查 NO-GO]';
+  return '[审查未给出明确结论]';
+}
+
 /** B2-6：reviewer 固定提示词；只读、必须给出明确结论 */
 function buildReviewerPrompt(prompt: string, cwd: string): string {
   return [
@@ -793,22 +810,25 @@ export class SubagentOrchestrator {
         ? (messageRows[0]?.content ?? '子任务执行失败').slice(0, 2000)
         : null;
     const status: CodeSubagentStatus = kind === 'done' ? 'done' : 'failed';
+    const verdict =
+      run.role === 'reviewer' ? parseReviewerVerdict(summary) : null;
     const updated = await this.db.query<SubagentRow>(
       `UPDATE code_subagent_runs
           SET status = $2, result_summary = COALESCE($3, result_summary),
-              error_reason = COALESCE($4, error_reason), ended_at = NOW(),
-              updated_at = NOW()
+              error_reason = COALESCE($4, error_reason),
+              verdict = $5, ended_at = NOW(), updated_at = NOW()
         WHERE id = $1
           AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
         RETURNING *`,
-      [run.id, status, summary, errorReason]
+      [run.id, status, summary, errorReason, verdict]
     );
     if (!updated[0]) return;
+    const tag = reviewTag(updated[0]);
     await this.appendParentNotice(
       updated[0],
       status === 'done'
-        ? `子任务《${updated[0].title}》已完成${summary ? `：${summary.slice(0, 500)}` : ''}`
-        : `子任务《${updated[0].title}》失败：${errorReason ?? '未知原因'}`
+        ? `子任务《${updated[0].title}》已完成${tag}${summary ? `：${summary.slice(0, 500)}` : ''}`
+        : `子任务《${updated[0].title}》失败${tag}：${errorReason ?? '未知原因'}`
     );
     this.broadcast(updated[0], updated[0].parent_session_id);
     this.clientHub.broadcastToRole('owner', 'code.subagent.completed', {
@@ -863,7 +883,7 @@ export class SubagentOrchestrator {
           run.status === 'done'
             ? run.result_summary?.slice(0, 800) ?? '已完成'
             : `未完成（${run.status}）：${run.error_reason ?? '无详情'}`;
-        return `- 《${run.title}》${result}`;
+        return `- 《${run.title}》${reviewTag(run)}${result}`;
       })
       .join('\n');
     const prompt = `以下是子任务结果，请向用户总结并继续原任务；不要重复执行已完成的子任务。\n\n${summary}`;
