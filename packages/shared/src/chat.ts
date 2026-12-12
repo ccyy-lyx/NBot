@@ -477,6 +477,18 @@ export const ChatSkillPackUpsertSchema = z.object({
 });
 export type ChatSkillPackUpsert = z.infer<typeof ChatSkillPackUpsertSchema>;
 
+/** B1-4：MCP 工具目录项（Streamable HTTP） */
+export interface ChatMcpToolDto {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface ChatMcpProbeResp {
+  url: string;
+  tools: ChatMcpToolDto[];
+}
+
 export interface VoiceTranscribeResp {
   text: string;
 }
