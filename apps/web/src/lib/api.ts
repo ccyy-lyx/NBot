@@ -21,6 +21,8 @@ import {
   type ChatConversationSummaryDto,
   type ChatMessagesResp,
   type ChatSearchHitDto,
+  type ChatSkillPackDto,
+  type ChatSkillPackUpsert,
   type CodeApprovalDecision,
   type CodeApprovalDto,
   type ChatUsageListDto,
@@ -633,6 +635,33 @@ export class NBotApiClient {
     const params = new URLSearchParams({ q: query, limit: String(limit) });
     if (conversationId) params.set('conversationId', conversationId);
     return this.request(`/api/v1/chat/search?${params.toString()}`);
+  }
+
+  public listChatSkillPacks(): Promise<{ items: ChatSkillPackDto[] }> {
+    return this.request('/api/v1/chat/skills');
+  }
+
+  public createChatSkillPack(
+    body: ChatSkillPackUpsert
+  ): Promise<ChatSkillPackDto> {
+    return this.request('/api/v1/chat/skills', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public updateChatSkillPack(
+    id: string,
+    body: ChatSkillPackUpsert
+  ): Promise<ChatSkillPackDto> {
+    return this.request(`/api/v1/chat/skills/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteChatSkillPack(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/chat/skills/${id}`, { method: 'DELETE' });
   }
 
   public sendMessage(

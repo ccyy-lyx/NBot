@@ -173,6 +173,31 @@ export const chatUsageLedger = pgTable(
 );
 
 /** Chat 费用估算：按模型维护多版本参考单价（只新增，不覆盖历史） */
+/** B1-4：Chat 技能包（可审阅文本包，按需注入系统提示） */
+export const chatSkillPacks = pgTable(
+  'chat_skill_packs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: varchar('name', { length: 80 }).notNull().unique(),
+    description: varchar('description', { length: 240 }).notNull().default(''),
+    content: text('content').notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    ownerOnly: boolean('owner_only').notNull().default(true),
+    createdBy: uuid('created_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_skill_packs_enabled').on(table.enabled, table.updatedAt),
+  ]
+);
+
 /** B4-5：生日/纪念日提醒去重；同一天同一日期只发一次 */
 export const familyDateReminders = pgTable(
   'family_date_reminders',

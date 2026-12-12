@@ -44,6 +44,7 @@ import { BackupService } from './services/backupService.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
 import { FamilyDateReminderRunner } from './services/familyDateReminderService.js';
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
+import { registerChatSkillRoutes } from './routes/chatSkills.js';
 import { GroupOrchestrator } from './services/groupOrchestrator.js';
 import { buildMemoryContext } from './services/memoryContext.js';
 import { MemoryExtractor } from './services/memoryExtractor.js';
@@ -386,6 +387,7 @@ export async function createApp(
     chatHooks,
     runtimeConfig.masterKey
   );
+  registerChatSkillRoutes(app, dbContext, guards);
   registerVoiceRoutes(app, dbContext, guards, runtimeConfig.masterKey);
 
   registerMemoryRoutes(app, dbContext, guards, clientHub);

@@ -38,6 +38,7 @@ import {
   maybeSummarizeConversation,
 } from './chatSummary.js';
 import { buildLinkContext } from './chatLinkReader.js';
+import { buildChatSkillPrompt } from './chatSkillPacks.js';
 import { buildChatSearchSupplement } from './webSearch.js';
 import type { MemoryExtractor } from './memoryExtractor.js';
 
@@ -972,6 +973,11 @@ export class GroupOrchestrator {
     if (memCtx.promptText) {
       systemParts.push(memCtx.promptText);
     }
+    const skillBlock = await buildChatSkillPrompt(
+      this.dbContext,
+      hasFamilyMember ? 'family' : 'owner'
+    );
+    if (skillBlock) systemParts.push(skillBlock);
     if (!isGptImageModel(target.modelName)) {
       const searchBlock = await buildChatSearchSupplement(
         this.dbContext,

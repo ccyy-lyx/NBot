@@ -456,6 +456,27 @@ export interface ChatMessagesResp {
   summary: ChatConversationSummaryDto | null;
 }
 
+/** B1-4：Chat 技能包（可审阅文本包） */
+export interface ChatSkillPackDto {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+  enabled: boolean;
+  ownerOnly: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const ChatSkillPackUpsertSchema = z.object({
+  name: z.string().trim().min(1, '请填写名称').max(80),
+  description: z.string().trim().max(240).default(''),
+  content: z.string().trim().min(1, '请填写内容').max(20000),
+  enabled: z.boolean().default(true),
+  ownerOnly: z.boolean().default(true),
+});
+export type ChatSkillPackUpsert = z.infer<typeof ChatSkillPackUpsertSchema>;
+
 export interface VoiceTranscribeResp {
   text: string;
 }

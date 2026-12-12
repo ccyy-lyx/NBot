@@ -45,6 +45,7 @@ import {
   searchChatMessages,
 } from '../services/chatSummary.js';
 import { buildLinkContext } from '../services/chatLinkReader.js';
+import { buildChatSkillPrompt } from '../services/chatSkillPacks.js';
 import { buildChatSearchSupplement } from '../services/webSearch.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import { toBotDto, type BotDbRow } from './bots.js';
@@ -1672,6 +1673,15 @@ export function registerConversationRoutes(
               systemPrompt = systemPrompt
                 ? `${systemPrompt}\n\n${memoryBlock}`
                 : memoryBlock;
+            }
+            const skillBlock = await buildChatSkillPrompt(
+              dbContext,
+              user.role === 'owner' ? 'owner' : 'family'
+            );
+            if (skillBlock) {
+              systemPrompt = systemPrompt
+                ? `${systemPrompt}\n\n${skillBlock}`
+                : skillBlock;
             }
             if (!isGptImageModel(target.modelName)) {
               const searchBlock = await buildChatSearchSupplement(
