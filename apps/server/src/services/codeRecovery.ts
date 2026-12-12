@@ -5,6 +5,7 @@
 import type { CodeRecoveryDto, CodeRecoveryStatus } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import {
+  buildCodeMcpServers,
   buildCodeRunTurnPayload,
   loadCodeTurnSession,
   type CodeMcpRuntimeConfig,
@@ -132,7 +133,11 @@ export async function recoverSession(
       workflowSkill: session.active_workflow_skill,
       attachments: [],
       clientMsgId: `recovery:${sessionId}`,
-      mcpServers: [],
+      mcpServers: buildCodeMcpServers(
+        deps.mcp,
+        sessionId,
+        `recovery:${sessionId}`
+      ),
     });
     const result = await deps.workerHub.callWorkerRpc<{
       status: 'recovered' | 'blocked' | 'failed';

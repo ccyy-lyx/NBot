@@ -79,6 +79,9 @@ describe('B2-4 S2 原生会话恢复状态与确认', () => {
           expectedAccountHash: 'hash-a',
           forceAccount: false,
         });
+        expect(params.mcpServers).toEqual([
+          expect.objectContaining({ name: 'nbot-code' }),
+        ]);
         return { status: 'recovered', accountHash: 'hash-b' };
       });
       hub.callWorkerRpc = rpc;
