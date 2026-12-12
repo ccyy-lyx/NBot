@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createWorktree, getWorktreeStatus, removeWorktree } from '../src/runtime/worktreeManager.js';
+import {
+  createWorktree,
+  getWorktreeStatus,
+  mergeWorktree,
+  removeWorktree,
+} from '../src/runtime/worktreeManager.js';
 
 const tempDirs: string[] = [];
 
@@ -93,7 +98,6 @@ describe('B2-3 S1 Worker worktree 创建', () => {
       baseRef: created.baseRef!,
       baseBranch: created.baseBranch!,
     };
-
     fs.writeFileSync(path.join(created.path!, 'dirty.txt'), 'dirty\n');
     const dirty = await getWorktreeStatus(input);
     expect(dirty.status).toBe('dirty');
@@ -121,5 +125,67 @@ describe('B2-3 S1 Worker worktree 创建', () => {
     const removed = await removeWorktree(input);
     expect(removed.removed).toBe(true);
     expect(fs.existsSync(created.path!)).toBe(false);
+  });
+
+  it('合并回基线分支并自动满足清理条件；冲突时中止', async () => {
+    const repo = makeRepo();
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-home-'));
+    tempDirs.push(home);
+    const sessionId = '55555555-5555-4555-8555-555555555555';
+    const created = await createWorktree({
+      repoPath: repo,
+      sessionId,
+      nbotHome: home,
+    });
+    expect(created.ok).toBe(true);
+    fs.writeFileSync(path.join(created.path!, 'feature.txt'), 'feature\n');
+    execFileSync('git', ['add', '.'], { cwd: created.path! });
+    execFileSync('git', ['commit', '-m', 'feature'], { cwd: created.path! });
+
+    const merged = await mergeWorktree({
+      repoPath: repo,
+      branch: created.branch!,
+      baseBranch: created.baseBranch!,
+      message: 'test merge',
+    });
+    expect(merged.merged).toBe(true);
+    expect(merged.mergeCommit).toMatch(/^[0-9a-f]{40}$/);
+    const removed = await removeWorktree({
+      repoPath: repo,
+      worktreePath: created.path!,
+      branch: created.branch!,
+      baseRef: created.baseRef!,
+      baseBranch: created.baseBranch!,
+    });
+    expect(removed.removed).toBe(true);
+
+    const conflictSession = '66666666-6666-4666-8666-666666666666';
+    const child = await createWorktree({
+      repoPath: repo,
+      sessionId: conflictSession,
+      nbotHome: home,
+    });
+    expect(child.ok).toBe(true);
+    fs.writeFileSync(path.join(child.path!, 'README.md'), 'child\n');
+    execFileSync('git', ['add', '.'], { cwd: child.path! });
+    execFileSync('git', ['commit', '-m', 'child edit'], { cwd: child.path! });
+    fs.writeFileSync(path.join(repo, 'README.md'), 'main\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-m', 'main edit'], { cwd: repo });
+
+    const conflict = await mergeWorktree({
+      repoPath: repo,
+      branch: child.branch!,
+      baseBranch: child.baseBranch!,
+      message: 'conflict merge',
+    });
+    expect(conflict.merged).toBe(false);
+    expect(conflict.conflict).toBe(true);
+    expect(conflict.conflictFiles).toContain('README.md');
+    const status = execFileSync('git', ['status', '--porcelain'], {
+      cwd: repo,
+    }).toString();
+    expect(status.trim()).toBe('');
+    expect(fs.existsSync(child.path!)).toBe(true);
   });
 });

@@ -44,6 +44,7 @@ import { resolveMcpServerUrls } from './runtime/mcpServers.js';
 import {
   createWorktree,
   getWorktreeStatus,
+  mergeWorktree,
   removeWorktree,
 } from './runtime/worktreeManager.js';
 import {
@@ -1859,6 +1860,22 @@ export class WorkerClient {
         return;
       }
 
+      if (method === 'worktree.merge') {
+        const result = await mergeWorktree({
+          repoPath: String(params.repoPath ?? ''),
+          branch: String(params.branch ?? ''),
+          baseBranch: String(params.baseBranch ?? ''),
+          message: String(params.message ?? 'NBot merge'),
+        });
+        this.sendRaw({
+          type: 'rpc.response',
+          reqId,
+          ok: true,
+          data: result,
+        });
+        return;
+      }
+
       if (method === 'worktree.remove') {
         const worktreePath = String(params.worktreePath ?? '');
         const result = await removeWorktree({
@@ -1878,8 +1895,8 @@ export class WorkerClient {
         this.sendRaw({
           type: 'rpc.response',
           reqId,
-          ok: result.ok,
-          ...(result.ok ? { data: result } : { error: result.reasons.join('；') }),
+          ok: true,
+          data: result,
         });
         return;
       }

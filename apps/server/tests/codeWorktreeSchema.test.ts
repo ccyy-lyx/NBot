@@ -149,6 +149,15 @@ describe('B2-3 S1 worktree 数据模型与 cwd', () => {
             merged: false,
           };
         }
+        if (method === 'worktree.merge') {
+          return {
+            ok: true,
+            merged: true,
+            conflict: false,
+            conflictFiles: [],
+            mergeCommit: 'abc123',
+          };
+        }
         return { removed: true, kept: false, reasons: [] };
       };
 
@@ -179,6 +188,27 @@ describe('B2-3 S1 worktree 数据模型与 cwd', () => {
         [sessionId]
       );
       expect(rows[0].worktree_status).toBe('removed');
+
+      const noConfirm = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+        headers: auth,
+        payload: { confirm: false },
+      });
+      expect(noConfirm.statusCode).toBe(400);
+
+      const mergeRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+        headers: auth,
+        payload: { confirm: true },
+      });
+      expect(mergeRes.statusCode).toBe(200);
+      expect(mergeRes.json().data).toMatchObject({
+        merged: true,
+        mergeCommit: 'abc123',
+        cleanup: { removed: true },
+      });
     } finally {
       await bundle.close();
     }

@@ -1179,6 +1179,7 @@ export function registerCodeRoutes(
       project_id: string;
       worker_node_id: string;
       project_abs_path: string;
+      title: string;
       worktree_path: string | null;
       worktree_branch: string | null;
       worktree_base_ref: string | null;
@@ -1188,7 +1189,7 @@ export function registerCodeRoutes(
       worktree_last_checked_at: Date | string | null;
     }>(
       `SELECT s.id, s.project_id, p.worker_node_id, p.abs_path AS project_abs_path,
-              s.worktree_path, s.worktree_branch, s.worktree_base_ref,
+              s.title, s.worktree_path, s.worktree_branch, s.worktree_base_ref,
               s.worktree_base_branch, s.worktree_status, s.worktree_error,
               s.worktree_last_checked_at
          FROM code_sessions s
@@ -1299,6 +1300,160 @@ export function registerCodeRoutes(
         }
       }
       return createSuccess(await worktreeDto(row));
+    }
+  );
+
+  app.post(
+    '/api/v1/code/sessions/:id/worktree/merge',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const body = (request.body ?? {}) as { confirm?: boolean };
+      if (body.confirm !== true) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'merge requires confirm=true',
+          userMessage: '请二次确认后再合并回主分支',
+        });
+      }
+      const row = await loadWorktreeSession(id);
+      if (!row) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      if (!row.worktree_branch || !row.worktree_base_branch) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Session has no worktree branch',
+          userMessage: '该会话没有可合并的隔离分支',
+        });
+      }
+      try {
+        const result = await workerHub.callWorkerRpc<{
+          ok: boolean;
+          merged: boolean;
+          conflict: boolean;
+          conflictFiles: string[];
+          mergeCommit?: string;
+          error?: string;
+        }>(
+          'worktree.merge',
+          {
+            repoPath: row.project_abs_path,
+            branch: row.worktree_branch,
+            baseBranch: row.worktree_base_branch,
+            message: `NBot: merge ${row.title} (${row.worktree_branch})`,
+          },
+          60_000
+        );
+        if (!result.merged) {
+          const status: CodeWorktreeStatus = result.conflict
+            ? 'conflict'
+            : 'failed';
+          await dbContext.query(
+            `UPDATE code_sessions
+                SET worktree_status = $2, worktree_error = $3,
+                    worktree_last_checked_at = NOW(), updated_at = NOW()
+              WHERE id = $1`,
+            [id, status, result.error ?? '合并失败']
+          );
+          return createSuccess({
+            merged: false,
+            conflict: result.conflict,
+            conflictFiles: result.conflictFiles ?? [],
+            error: result.error ?? '合并失败',
+            worktree: await worktreeDto(row, {
+              status,
+              error: result.error ?? '合并失败',
+            }),
+          });
+        }
+        await dbContext.query(
+          `UPDATE code_sessions
+              SET worktree_status = 'merged', worktree_error = NULL,
+                  worktree_last_checked_at = NOW(), updated_at = NOW()
+            WHERE id = $1`,
+          [id]
+        );
+        let cleanup: { removed: boolean; kept: boolean; reasons: string[] } = {
+          removed: false,
+          kept: true,
+          reasons: ['未执行清理'],
+        };
+        try {
+          cleanup = await workerHub.callWorkerRpc<{
+            removed: boolean;
+            kept: boolean;
+            reasons: string[];
+          }>(
+            'worktree.remove',
+            {
+              repoPath: row.project_abs_path,
+              worktreePath: row.worktree_path,
+              branch: row.worktree_branch,
+              baseRef: row.worktree_base_ref,
+              baseBranch: row.worktree_base_branch,
+            },
+            30_000
+          );
+        } catch (err) {
+          cleanup = {
+            removed: false,
+            kept: true,
+            reasons: [
+              err instanceof Error ? err.message : '合并后自动清理失败',
+            ],
+          };
+        }
+        const finalStatus: CodeWorktreeStatus = cleanup.removed
+          ? 'removed'
+          : 'cleanup_failed';
+        await dbContext.query(
+          `UPDATE code_sessions
+              SET worktree_status = $2, worktree_error = $3,
+                  worktree_last_checked_at = NOW(), updated_at = NOW()
+            WHERE id = $1`,
+          [id, finalStatus, cleanup.removed ? null : cleanup.reasons.join('；')]
+        );
+        return createSuccess({
+          merged: true,
+          conflict: false,
+          conflictFiles: [],
+          mergeCommit: result.mergeCommit ?? null,
+          cleanup,
+          worktree: await worktreeDto(
+            { ...row, worktree_status: finalStatus },
+            {
+              status: finalStatus,
+              merged: true,
+              error: cleanup.removed ? undefined : cleanup.reasons.join('；'),
+            }
+          ),
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : '合并回主分支失败';
+        await dbContext.query(
+          `UPDATE code_sessions
+              SET worktree_status = 'failed', worktree_error = $2,
+                  worktree_last_checked_at = NOW(), updated_at = NOW()
+            WHERE id = $1`,
+          [id, message.slice(0, 2000)]
+        );
+        throw new AppError({
+          statusCode: 502,
+          code: ErrorCode.INTERNAL_ERROR,
+          message,
+          userMessage: `合并失败：${message.slice(0, 200)}`,
+        });
+      }
     }
   );
 

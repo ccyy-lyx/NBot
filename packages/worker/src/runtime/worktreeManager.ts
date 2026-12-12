@@ -136,6 +136,118 @@ export async function getWorktreeStatus(input: {
   }
 }
 
+export interface WorktreeMergeResult {
+  ok: boolean;
+  merged: boolean;
+  conflict: boolean;
+  conflictFiles: string[];
+  mergeCommit?: string;
+  error?: string;
+}
+
+export async function mergeWorktree(input: {
+  repoPath: string;
+  branch: string;
+  baseBranch: string;
+  message: string;
+}): Promise<WorktreeMergeResult> {
+  try {
+    const porcelain = await runGit(input.repoPath, ['status', '--porcelain']);
+    if (porcelain.trim()) {
+      return {
+        ok: false,
+        merged: false,
+        conflict: false,
+        conflictFiles: [],
+        error: '主项目有未提交改动，请先提交或暂存后再合并',
+      };
+    }
+    const current = await runGit(input.repoPath, [
+      'rev-parse',
+      '--abbrev-ref',
+      'HEAD',
+    ]);
+    if (current !== input.baseBranch) {
+      return {
+        ok: false,
+        merged: false,
+        conflict: false,
+        conflictFiles: [],
+        error: `主项目当前在 ${current}，请先切回基线分支 ${input.baseBranch}`,
+      };
+    }
+    const gitDirRaw = await runGit(input.repoPath, ['rev-parse', '--git-dir']);
+    const gitDir = path.resolve(input.repoPath, gitDirRaw);
+    for (const marker of [
+      'MERGE_HEAD',
+      'CHERRY_PICK_HEAD',
+      'REVERT_HEAD',
+      'rebase-merge',
+      'rebase-apply',
+    ]) {
+      if (fs.existsSync(path.join(gitDir, marker))) {
+        return {
+          ok: false,
+          merged: false,
+          conflict: false,
+          conflictFiles: [],
+          error: `主项目有进行中的 Git 操作（${marker}），请先处理`,
+        };
+      }
+    }
+    try {
+      await runGit(input.repoPath, [
+        'merge',
+        '--no-ff',
+        input.branch,
+        '-m',
+        input.message,
+      ]);
+      const mergeCommit = await runGit(input.repoPath, ['rev-parse', 'HEAD']);
+      return {
+        ok: true,
+        merged: true,
+        conflict: false,
+        conflictFiles: [],
+        mergeCommit,
+      };
+    } catch (error) {
+      const conflictText = await runGit(input.repoPath, [
+        'diff',
+        '--name-only',
+        '--diff-filter=U',
+      ]).catch(() => '');
+      const conflictFiles = conflictText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(0, 200);
+      await runGit(input.repoPath, ['merge', '--abort']).catch(() => undefined);
+      return {
+        ok: false,
+        merged: false,
+        conflict: conflictFiles.length > 0,
+        conflictFiles,
+        error:
+          conflictFiles.length > 0
+            ? '合并冲突，已中止合并并保留 worktree'
+            : error instanceof Error
+              ? error.message.slice(0, 2000)
+              : '合并失败，已中止',
+      };
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      merged: false,
+      conflict: false,
+      conflictFiles: [],
+      error:
+        error instanceof Error ? error.message.slice(0, 2000) : '合并失败',
+    };
+  }
+}
+
 export interface WorktreeRemoveResult {
   ok: boolean;
   removed: boolean;
