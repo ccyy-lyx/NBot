@@ -54,14 +54,14 @@
 | B1-1 | 长对话自动压缩 + 中文历史检索 | DS-Bot 第一批 1 | **已完成** | `0035` 迁移、`chat_conversation_summaries`、`chatSummary.ts`；单聊保留 20 条/群聊 24 条原文，摘要失败保留旧摘要；`GET /summary`、`GET /api/v1/chat/search`、检索弹层与摘要折叠条。`chatSummary.test.ts` 5/5、`chatSearchModal.test.tsx` 2/2；提交 `7e42345`。 |
 | B1-2 | Chat 费用估算 | DS-Bot 第一批 3 | **已完成** | 新增 `chat_model_prices` 迁移、按调用时间取生效单价、按币种聚合、主人专属价格管理与看板；家人不返回费用。`chatPricing.test.ts` 4/4、`chatCosts.test.ts` 1/1、`chatUsage.test.ts` 4/4、`chatUsageCard.test.tsx` 4/4；四端 typecheck 与变更文件 eslint 通过。 |
 | B1-3 | 网页正文 + PDF/图片读取 | DS-Bot 第二批 6 | **部分完成** | 已做消息内 http(s) 链接抓取：SSRF/内网拦截、逐跳重定向校验、1MB/10 秒/2 条限制、HTML 正文与 PDF 文本提取、不可信资料注入；`chatLinkReader.test.ts` 5/5，提交 `4376755`。未做：本地 PDF 附件上传、扫描件 OCR、浏览器 DOM 读取。 |
-| B1-4 | Chat 工具箱：MCP + 技能包 + 主人只读本机 | DS-Bot 第一批 2/4 | **部分完成** | 技能包：`0037` 迁移、CRUD、可见性注入、设置页卡片；主人只读本机：Worker `chat.read_file` + `/read <路径>`；MCP：`mcpClient.ts` + `POST /chat/mcp/probe` / `call`（JSON/SSE、会话头）。`chatSkillPacks.test.ts` 1/1、`chatLinkReader.test.ts` 6/6、`mcpClient.test.ts` 3/3，提交 `a43b2b1`、`de70af6`、`9f813d2`。未做：本地 stdio、MCP 设置 UI、模型驱动工具循环。 |
+| B1-4 | Chat 工具箱：MCP + 技能包 + 主人只读本机 | DS-Bot 第一批 2/4 | **部分完成** | 技能包：`0037` 迁移、CRUD、可见性注入、设置页卡片；主人只读本机：Worker `chat.read_file` + `/read <路径>`；MCP：`mcpClient.ts` + `POST /chat/mcp/probe` / `call`（JSON/SSE、会话头）。`chatSkillPacks.test.ts` 1/1、`chatLinkReader.test.ts` 6/6、`mcpClient.test.ts` 3/3，提交 `a43b2b1`、`de70af6`、`9f813d2`。未做：本地 stdio、MCP 设置 UI、模型驱动工具循环。切片计划见 `01/02/03-NBot-Chat工具箱-*`，下一步 S4。 |
 
 ### B2 Code 可靠性与安全
 
 | ID | 事项 | 来源 | 状态 | 依赖/下一步 |
 | --- | --- | --- | --- | --- |
 | B2-1 | Code 子智能体 P1：父子会话 + 等待中 + 结果回灌 + 血缘 | Code 子智能体 P1 | 未开始 | 数据模型、Hub 编排、等待态查询补齐、级联停止、幂等恢复、UI 血缘。 |
-| B2-2 | 并行安全：agy 单登录互踢、写者可见性、安全停止 | 远程接管 P0 | **部分完成** | Worker `agentConcurrency.ts`：agy 单活动轮次，第二个会话收到 `AGENT_BUSY` 安全拒绝；`agentConcurrency.test.ts` 3/3，提交 `bcc6099`。未做真正排队、心跳活跃会话、写者可见性与停止排除当前会话。 |
+| B2-2 | 并行安全：agy 单登录互踢、写者可见性、安全停止 | 远程接管 P0 | **部分完成** | Worker `agentConcurrency.ts`：agy 单活动轮次，第二个会话收到 `AGENT_BUSY` 安全拒绝；`agentConcurrency.test.ts` 3/3，提交 `bcc6099`。未做真正排队、心跳活跃会话、写者可见性与停止排除当前会话。切片计划见 `01/02/03-NBot-并行安全-*`，下一步 S2。 |
 | B2-3 | 会话级 Git worktree 隔离 | 远程接管 P0/P1 | 未开始 | 创建/清理安全、未提交/未合并/被引用/被占用默认保留、Windows 路径、失败回退。 |
 | B2-4 | 原生进程所有权恢复与继续会话完整版 | 远程接管 P0/P1 | 未开始 | 先停旧进程/账号校验/原生会话恢复、90 秒超时、摘要接力、工具不重放。 |
 | B2-5 | Hub 侧队列自动派活 | O10 尾巴 | 未开始 | 抽出派活服务、原子领取队首、`sending/sent` 幂等、重启对账、前端并发兼容。 |
@@ -128,6 +128,7 @@
 | 2026-12-12 | B1-4 | 主人只读本机文件 | `chatLinkReader.test.ts` 6/6；worker/server typecheck + eslint 通过 | 部分完成 |
 | 2026-12-12 | B1-4 | MCP HTTP 客户端 | `mcpClient.test.ts` 3/3；shared/server typecheck + eslint 通过 | 部分完成 |
 | 2026-12-12 | B2-2 | agy 单活动轮次 | `agentConcurrency.test.ts` 3/3；worker typecheck + eslint 通过 | 部分完成 |
+| 2026-12-12 | B1-4 / B2-2 | 补 01/02/03 切片计划 | 新增 `01/02/03-NBot-Chat工具箱-*` 与 `01/02/03-NBot-并行安全-*`；只写文档，不改业务代码 | 已完成 |
 
 ---
 
@@ -144,9 +145,9 @@
 
 ## 六、下一步
 
-1. **B1-4 收尾**：MCP 客户端、工具目录与有限轮次工具调用、主人只读本机文件。
+1. **B1-4 收尾**：按 `03-NBot-Chat工具箱-实现切片计划.md` 先做 S4（MCP 服务器持久化 + 设置 UI），再 S5～S7（工具循环、Anthropic 兼容、可见性收口），S8 回归。
 2. **B1-3 收尾**：本地 PDF 附件上传、扫描件 OCR、浏览器 DOM 读取。
-3. **B2 可靠性**：B2-1 子智能体 P1 → B2-2 并行安全 → B2-3 worktree → B2-4 原生续接 → B2-5 Hub 队列；B2-6 子智能体 P2/P3 随后。
+3. **B2 可靠性**：B2-1 子智能体 P1 → B2-2（按 `03-NBot-并行安全-实现切片计划.md` 从 S2 开始）→ B2-3 worktree → B2-4 原生续接 → B2-5 Hub 队列；B2-6 子智能体 P2/P3 随后。
 4. **B3 审查协作**：B3-1 Diff 评论 → B3-2 检查点 → B3-3 收件箱 → B3-4 纠偏 → B3-7 Git/PR/CI → B3-8 上下文透视 → B3-9 订阅额度 → B3-6 多 Worker；B3-10 推送待凭据。
 5. **B4 家庭触达**：B4-3 群任务板；其余已完成。
 6. **B5 长尾**：B5-2 低风险外观/多语言 → B5-8 多助手串联 → B5-9 原生常用操作；B5-4 待产品确认。
