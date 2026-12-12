@@ -38,6 +38,7 @@ import {
   type CodeSessionSettingsReq,
   type CodeStreamEventDto,
   type CodeSubagentRunDto,
+  type CodeWorktreeStatusDto,
   type CodeWorkspaceStatusDto,
   type ConversationDto,
   type ConversationOptionsResp,
@@ -251,6 +252,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** B2-1：按父会话缓存子任务 */
   const [codeSubagentsByParent, setCodeSubagentsByParent] = useState<
     Record<string, CodeSubagentRunDto[]>
+  >({});
+  /** B2-3：按会话缓存 worktree 状态 */
+  const [codeWorktreeBySession, setCodeWorktreeBySession] = useState<
+    Record<string, CodeWorktreeStatusDto>
   >({});
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
   const [archivedCodeSessions, setArchivedCodeSessions] = useState<
@@ -1280,6 +1285,22 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api]
   );
 
+  /** B2-3：刷新 worktree 状态；失败保留旧缓存 */
+  const refreshCodeWorktree = useCallback(
+    async (sessionId: string) => {
+      try {
+        const result = await api.getCodeWorktree(sessionId);
+        setCodeWorktreeBySession((prev) => ({
+          ...prev,
+          [sessionId]: result,
+        }));
+      } catch {
+        // 离线/旧服务端：保留旧缓存
+      }
+    },
+    [api]
+  );
+
   // S3：运行中默认排队；当前轮次正常结束后按 FIFO 自动发送队首
   const codeSendQueue = useCodeSendQueue({
     api,
@@ -1307,6 +1328,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
       void refreshCodeSubagents(activeCodeSessionId);
     }
   }, [activeCodeSessionId, refreshCodeSubagents]);
+
+  // B2-3：切换会话时恢复 worktree 面板
+  useEffect(() => {
+    if (activeCodeSessionId) {
+      void refreshCodeWorktree(activeCodeSessionId);
+    }
+  }, [activeCodeSessionId, refreshCodeWorktree]);
 
   // O10：恢复后若会话已空闲，自动排空队首；运行中仍等待 done/error 再发。
   useEffect(() => {
@@ -1372,6 +1400,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         title: params.title,
         workflowSkill: params.workflowSkill,
         permissionMode: params.permissionMode,
+        worktree: params.worktree,
         modelId: params.modelId,
         reasoningEffort: params.reasoningEffort,
         modelOptions: params.modelOptions,
@@ -3196,6 +3225,63 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onOpenSubagent={(childSessionId) => {
                 handleSelectCodeSession(childSessionId);
+              }}
+              worktree={sid ? codeWorktreeBySession[sid] ?? null : null}
+              onRefreshWorktree={() => {
+                if (sid) void refreshCodeWorktree(sid);
+              }}
+              onMergeWorktree={() => {
+                if (!sid) return;
+                void api
+                  .mergeCodeWorktree(sid)
+                  .then((res) => {
+                    if (res.merged) {
+                      showToast(
+                        '已合并回主分支',
+                        res.cleanup?.removed
+                          ? 'worktree 已自动清理'
+                          : `worktree 已保留：${res.cleanup?.reasons.join('；') ?? '清理未完成'}`
+                      );
+                    } else {
+                      showToast(
+                        res.conflict ? '合并冲突' : '合并失败',
+                        res.conflict
+                          ? `冲突文件：${res.conflictFiles.slice(0, 6).join('、')}`
+                          : res.error ?? '请检查主项目状态'
+                      );
+                    }
+                    void refreshCodeWorktree(sid);
+                    void refreshCodeWorkspace();
+                  })
+                  .catch((err) => {
+                    showToast(
+                      '合并失败',
+                      err instanceof Error ? err.message : '请检查主项目状态'
+                    );
+                    void refreshCodeWorktree(sid);
+                  });
+              }}
+              onCleanupWorktree={() => {
+                if (!sid) return;
+                void api
+                  .cleanupCodeWorktree(sid)
+                  .then((res) => {
+                    showToast(
+                      res.removed ? '已清理 worktree' : 'worktree 已保留',
+                      res.removed
+                        ? '分支与目录已删除'
+                        : res.reasons.join('；') || '仍有风险，未删除'
+                    );
+                    void refreshCodeWorktree(sid);
+                    void refreshCodeWorkspace();
+                  })
+                  .catch((err) => {
+                    showToast(
+                      '清理失败',
+                      err instanceof Error ? err.message : '请稍后重试'
+                    );
+                    void refreshCodeWorktree(sid);
+                  });
               }}
               onAbort={async () => {
                 if (!sid) return;

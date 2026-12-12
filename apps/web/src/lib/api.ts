@@ -55,6 +55,7 @@ import {
   type CodeStreamReplayDto,
   type CodeSubagentLineageDto,
   type CodeSubagentRunDto,
+  type CodeWorktreeStatusDto,
   type CodeWorkspaceStatusDto,
   type ConversationCreateReq,
   type ConversationDto,
@@ -869,6 +870,45 @@ export class NBotApiClient {
   public getCodeLineage(sessionId: string): Promise<CodeSubagentLineageDto> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/lineage`
+    );
+  }
+
+  /** B2-3：worktree 状态 */
+  public getCodeWorktree(sessionId: string): Promise<CodeWorktreeStatusDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree`
+    );
+  }
+
+  /** B2-3：合并回基线分支（必须二次确认） */
+  public mergeCodeWorktree(sessionId: string): Promise<{
+    merged: boolean;
+    conflict: boolean;
+    conflictFiles: string[];
+    mergeCommit?: string | null;
+    cleanup?: { removed: boolean; kept: boolean; reasons: string[] };
+    error?: string;
+    worktree?: CodeWorktreeStatusDto;
+  }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/merge`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ confirm: true }),
+      }
+    );
+  }
+
+  /** B2-3：安全清理 worktree */
+  public cleanupCodeWorktree(sessionId: string): Promise<{
+    removed: boolean;
+    kept: boolean;
+    reasons: string[];
+    worktree?: CodeWorktreeStatusDto;
+  }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/cleanup`,
+      { method: 'POST' }
     );
   }
 

@@ -39,6 +39,7 @@ import {
   type CodeSessionDto,
   type CodeStreamEventDto,
   type CodeSubagentRunDto,
+  type CodeWorktreeStatusDto,
   type CodeToolMeta,
   type CodeWebSearchMode,
   type CodeWorkspaceStatusDto,
@@ -70,6 +71,7 @@ import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
 import { CodeSubagentPanel } from './CodeSubagentPanel';
+import { CodeWorktreePanel } from './CodeWorktreePanel';
 import { CodeUsageBadge, type CodeUsageInfo } from './CodeUsageBadge';
 import { ComposerBar } from './ComposerBar';
 import { InjectWorkflowModal } from './InjectWorkflowModal';
@@ -185,6 +187,11 @@ export interface CodeThreadProps {
   subagentRuns?: CodeSubagentRunDto[];
   onStopSubagent?: (childSessionId: string) => void;
   onOpenSubagent?: (childSessionId: string) => void;
+  /** B2-3：当前会话的 worktree 状态与操作 */
+  worktree?: CodeWorktreeStatusDto | null;
+  onRefreshWorktree?: () => void;
+  onMergeWorktree?: () => void;
+  onCleanupWorktree?: () => void;
   /** 会话生命周期：归档 / 删除 / 复制 ID */
   onArchiveSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
@@ -242,6 +249,10 @@ export function CodeThread({
   subagentRuns = [],
   onStopSubagent,
   onOpenSubagent,
+  worktree = null,
+  onRefreshWorktree,
+  onMergeWorktree,
+  onCleanupWorktree,
   onArchiveSession,
   onDeleteSession,
   onCopySessionId,
@@ -917,6 +928,14 @@ export function CodeThread({
           onStop={onStopSubagent}
           onOpen={onOpenSubagent}
         />
+        {worktree ? (
+          <CodeWorktreePanel
+            worktree={worktree}
+            onRefresh={onRefreshWorktree}
+            onMerge={onMergeWorktree}
+            onCleanup={onCleanupWorktree}
+          />
+        ) : null}
         {pendingQuestions.map((question) => (
           <CodeQuestionCard
             key={question.id}

@@ -53,6 +53,8 @@ export interface CodeDraftCreateParams {
   reasoningEffort?: string;
   modelOptions?: CodeModelOptionSelection[];
   permissionMode: CodePermissionMode;
+  /** B2-3：是否在隔离 worktree 运行 */
+  worktree?: boolean;
   workflowSkill: WorkflowSkillId;
   title: string;
   content: string;
@@ -172,6 +174,7 @@ export function CodeDraftSession({
     useState<CodePermissionMode>('full');
   const [workflowSkill, setWorkflowSkill] =
     useState<WorkflowSkillId>('auto');
+  const [worktree, setWorktree] = useState(false);
   const [content, setContent] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -426,6 +429,7 @@ export function CodeDraftSession({
         modelId: modelId || undefined,
         modelOptions,
         permissionMode,
+        worktree,
         workflowSkill,
         title: title || `${currentProject.name} · ${CODE_AGENT_DISPLAY_NAMES[agentId]}`,
         content: trimmed,
@@ -717,6 +721,20 @@ export function CodeDraftSession({
                         ))}
                       </select>
                     </span>
+                  </label>
+
+                  <label
+                    className="inline-flex items-center gap-1 shrink-0 text-[10.5px] font-semibold"
+                    title="在独立目录与分支运行；完成后可合并回主分支"
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label="隔离 worktree"
+                      checked={worktree}
+                      disabled={!online || submitting}
+                      onChange={(event) => setWorktree(event.target.checked)}
+                    />
+                    <span>隔离 worktree</span>
                   </label>
 
                   <label className="inline-flex items-center gap-1 shrink-0">
