@@ -701,6 +701,8 @@ export interface CodeWorktreeStatusDto {
 /** B2-4：原生会话恢复状态 */
 export type CodeRecoveryStatus =
   | 'none'
+  /** R1：断线中断后待恢复门禁；用户确认/重试或放弃前禁止再次派发 */
+  | 'pending'
   | 'recovering'
   | 'recovered'
   | 'recovery_blocked'
@@ -713,6 +715,8 @@ export interface CodeRecoveryDto {
   error: string | null;
   accountHash: string | null;
   checkedAt: string | null;
+  /** R4：放弃恢复时返回最近摘要，供“放弃并新建”直接带入上下文 */
+  handoffSummary?: string | null;
 }
 
 /** B2-1：子任务运行状态 */

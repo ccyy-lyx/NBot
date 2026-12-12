@@ -120,6 +120,9 @@ describe('S2 Codex app-server 原生运行时契约', () => {
       sessionOptions({ model: 'gpt-mock-a' })
     );
     const ref = session.externalRef;
+    // R1：Codex app-server 子进程必须向注册表提供真实 PID
+    expect(typeof session.processId).toBe('number');
+    expect(session.processId).toBeGreaterThan(0);
     try {
       let allText = '';
       for (const text of ['第一轮', '第二轮', '第三轮']) {

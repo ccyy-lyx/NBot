@@ -103,6 +103,10 @@ export const codeSessions = pgTable('code_sessions', {
   recoveryError: text('recovery_error'),
   recoveryCheckedAt: timestamp('recovery_checked_at', { withTimezone: true }),
   recoveryAccountHash: varchar('recovery_account_hash', { length: 128 }),
+  /** R1：恢复批次号；中断/认领/放弃递增，用于条件写回防止双端覆盖 */
+  recoveryBatch: bigint('recovery_batch', { mode: 'number' })
+    .notNull()
+    .default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -294,6 +298,9 @@ export const codeSendQueue = pgTable('code_send_queue', {
   attempts: integer('attempts').notNull().default(0),
   lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
   lastError: text('last_error'),
+  /** R1：本次领取租约标识；回执/对账只处理同批租约，避免旧扫描覆盖新一轮 */
+  leaseToken: varchar('lease_token', { length: 64 }),
+  leaseVersion: bigint('lease_version', { mode: 'number' }).notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -341,6 +348,8 @@ export const codeTurnRuns = pgTable('code_turn_runs', {  id: uuid('id').defaultR
     .references(() => codeSessions.id, { onDelete: 'cascade' }),
   workerNodeId: uuid('worker_node_id').notNull(),
   runId: varchar('run_id', { length: 128 }).notNull(),
+  /** R1：回调队列消息标识；对账按消息关联而非同会话时间窗猜测 */
+  clientMsgId: varchar('client_msg_id', { length: 64 }),
   status: varchar('status', { length: 24 }).notNull().default('running'),
   lastSeq: bigint('last_seq', { mode: 'number' }).notNull().default(0),
   currentTool: text('current_tool'),

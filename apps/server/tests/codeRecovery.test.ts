@@ -40,8 +40,10 @@ async function setupBundle() {
     online: boolean;
     socket: { readyState: number } | null;
     callWorkerRpc: ReturnType<typeof vi.fn>;
+    getActiveNodeId: () => string | null;
   };
   hub.online = true;
+  hub.getActiveNodeId = () => nodeId;
   hub.socket = {
     readyState: 1,
     close: () => undefined,
@@ -313,7 +315,7 @@ describe('B2-4 S2 原生会话恢复状态与确认', () => {
   });
 
   it('Worker 上线后批量恢复中断会话，单条失败不影响其他会话', async () => {
-    const { bundle, projectId } = await setupBundle();
+    const { bundle, projectId, nodeId } = await setupBundle();
     try {
       const okSession = await insertSession(bundle, projectId, {
         externalRef: 'thread-ok',
@@ -331,11 +333,13 @@ describe('B2-4 S2 原生会话恢复状态与确认', () => {
       );
       const onlineHub: RecoveryWorkerHub = {
         isOnline: () => true,
+        getActiveNodeId: () => nodeId,
         callWorkerRpc:
           callWorkerRpc as unknown as RecoveryWorkerHub['callWorkerRpc'],
       };
       const offlineHub: RecoveryWorkerHub = {
         isOnline: () => false,
+        getActiveNodeId: () => nodeId,
         callWorkerRpc:
           callWorkerRpc as unknown as RecoveryWorkerHub['callWorkerRpc'],
       };

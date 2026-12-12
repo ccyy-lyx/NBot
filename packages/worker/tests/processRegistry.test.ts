@@ -170,4 +170,84 @@ describe('B2-4 S1 进程注册表', () => {
     ) as { entries: Array<{ sessionId: string }> };
     expect(parsed.entries.map((entry) => entry.sessionId)).toEqual(['b']);
   });
+
+  it('另一个仍存活的 Worker 持有的会话不被误杀', async () => {
+    const home = makeHome();
+    const file = path.join(home, 'processes.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            pid: 500,
+            startedAt: 't1',
+            installId: 'install-1',
+            sessionId: 'peer-session',
+            runtimeKind: 'acp',
+            externalRef: null,
+            cwd: 'D:/repo',
+            accountFingerprint: null,
+            updatedAt: new Date().toISOString(),
+            ownerPid: 4242,
+            ownerStartedAt: 'owner-t',
+          },
+        ],
+      })
+    );
+    const stopTree = vi.fn(async () => undefined);
+    const registry = new ProcessRegistry({
+      nbotHome: home,
+      installId: 'install-1',
+      isAlive: (pid) => pid === 500 || pid === 4242,
+      getStartTime: async (pid) => (pid === 4242 ? 'owner-t' : 't1'),
+      stopTree,
+    });
+    await registry.load();
+    const result = await registry.reconcile();
+    expect(result.stopped).toEqual([]);
+    expect(result.skipped).toContain('peer-session');
+    expect(stopTree).not.toHaveBeenCalled();
+    const remaining = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      entries: Array<{ sessionId: string }>;
+    };
+    expect(remaining.entries.map((entry) => entry.sessionId)).toContain(
+      'peer-session'
+    );
+  });
+
+  it('两个注册表实例并发写入时通过文件锁合并，不互相覆盖', async () => {
+    const home = makeHome();
+    const create = () =>
+      new ProcessRegistry({
+        nbotHome: home,
+        installId: 'install-1',
+        getStartTime: async () => 't1',
+      });
+    const first = create();
+    const second = create();
+    await Promise.all([first.load(), second.load()]);
+    await Promise.all([
+      first.register({
+        sessionId: 'one',
+        runtimeKind: 'acp',
+        externalRef: null,
+        cwd: 'D:/repo',
+        pid: 11,
+      }),
+      second.register({
+        sessionId: 'two',
+        runtimeKind: 'acp',
+        externalRef: null,
+        cwd: 'D:/repo',
+        pid: 22,
+      }),
+    ]);
+    const parsed = JSON.parse(
+      fs.readFileSync(path.join(home, 'processes.json'), 'utf8')
+    ) as { entries: Array<{ sessionId: string }> };
+    expect(
+      parsed.entries.map((entry) => entry.sessionId).sort()
+    ).toEqual(['one', 'two']);
+  });
 });

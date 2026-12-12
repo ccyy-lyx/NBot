@@ -1058,6 +1058,11 @@ class CodexAppServerSession implements AgentSession {
     return this.threadId ?? '';
   }
 
+  /** B2-4：向进程注册表提供真实 app-server 子进程 PID，崩溃后可对账停止 */
+  public get processId(): number | null {
+    return this.rpc.pid;
+  }
+
   /** B2-4：复用当前 app-server 连接读取账号指纹；失败按 unknown 处理 */
   public async getAccountFingerprint(): Promise<{
     fingerprint: string;

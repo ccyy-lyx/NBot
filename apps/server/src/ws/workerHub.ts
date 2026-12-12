@@ -844,6 +844,34 @@ export class WorkerHub {
       }
     }
 
+    // R1：Worker 报告旧进程停止失败的会话 → 阻断恢复，直到进程确认退出
+    const blockedSessions = Array.isArray(payload.blockedSessions)
+      ? payload.blockedSessions
+          .filter((item): item is string => typeof item === 'string')
+          .slice(0, 50)
+      : [];
+    if (
+      blockedSessions.length > 0 &&
+      this.nodeId &&
+      this.socket === socket &&
+      socket.readyState === 1
+    ) {
+      await this.dbContext
+        .query(
+          `UPDATE code_sessions s
+              SET recovery_status = 'recovery_blocked',
+                  recovery_error = '上次遗留的外部助手进程尚未确认退出',
+                  recovery_checked_at = NOW(), updated_at = NOW()
+             FROM authorized_projects p
+            WHERE p.id = s.project_id
+              AND p.worker_node_id = $2
+              AND s.id = ANY($1::uuid[])
+              AND s.recovery_status <> 'reset_required'`,
+          [blockedSessions, this.nodeId]
+        )
+        .catch(() => undefined);
+    }
+
     // 仅向主人三端推送主机上线状态，绝不推送给普通家人
     this.clientHub.broadcastToRole('owner', 'worker.status', {
       online: true,
@@ -1076,10 +1104,29 @@ export class WorkerHub {
       }
 
       const interrupted = await this.dbContext.query<{ id: string }>(
-        `UPDATE code_sessions
-         SET status = 'interrupted_offline', updated_at = NOW()
-         WHERE status IN ('running', 'waiting_approval', 'waiting_subagent')
-         RETURNING id`
+        `UPDATE code_sessions s
+            SET status = 'interrupted_offline',
+                active_run_id = NULL,
+                recovery_status = CASE
+                  WHEN s.external_session_ref IS NOT NULL THEN 'pending'
+                  ELSE s.recovery_status
+                END,
+                recovery_error = CASE
+                  WHEN s.external_session_ref IS NOT NULL THEN NULL
+                  ELSE s.recovery_error
+                END,
+                recovery_batch = CASE
+                  WHEN s.external_session_ref IS NOT NULL THEN s.recovery_batch + 1
+                  ELSE s.recovery_batch
+                END,
+                updated_at = NOW()
+           FROM authorized_projects p
+          WHERE p.id = s.project_id
+            AND p.worker_node_id = $1
+            AND s.archived_at IS NULL
+            AND s.status IN ('running', 'waiting_approval', 'waiting_subagent')
+          RETURNING s.id`,
+        [this.nodeId]
       );
 
       if (interrupted.length > 0) {
@@ -1133,6 +1180,21 @@ export class WorkerHub {
     }
   }
 
+  /** E-B06：事件确认回执；重复帧也只补发确认，不重复执行业务副作用 */
+  private sendStreamAck(sessionId: string, eventId: string, seq: number): void {
+    if (!this.socket || this.socket.readyState !== 1) return;
+    try {
+      this.socket.send(
+        JSON.stringify({
+          type: 'code.stream_ack',
+          payload: { sessionId, eventId, seq },
+        })
+      );
+    } catch {
+      // ACK 失败由 Worker 重连后重发，同一 eventId 幂等
+    }
+  }
+
   private async handleCodeStream(payload: Record<string, unknown>): Promise<void> {
     if (this.closed) return;
     const sessionId = String(payload.sessionId ?? '');
@@ -1165,6 +1227,17 @@ export class WorkerHub {
         : `hub-${crypto.randomUUID()}`;
     const timestamp = new Date().toISOString();
     const isTerminal = kind === 'done' || kind === 'error';
+    // E-B06：已入库事件只补发确认，绝不再走消息写入/状态推进/后续派发。
+    // 在改内存缓冲前先查重，避免重放帧污染本轮正文。
+    const duplicate = await this.dbContext.query<{ seq: string | number }>(
+      `SELECT seq FROM code_session_events
+        WHERE code_session_id = $1 AND event_id = $2`,
+      [sessionId, eventId]
+    );
+    if (duplicate[0]) {
+      this.sendStreamAck(sessionId, eventId, Number(duplicate[0].seq));
+      return;
+    }
     const toolPayload = asObject(asObject(payload.payload)?.tool);
     const toolMeta =
       toolPayload && typeof toolPayload.kind === 'string'
@@ -1355,8 +1428,10 @@ export class WorkerHub {
         id: string;
         status: string;
         stop_requested_at: Date | string | null;
+        active_run_id: string | null;
       }>(
-        `SELECT id, status, stop_requested_at FROM code_sessions WHERE id = $1 FOR UPDATE`,
+        `SELECT id, status, stop_requested_at, active_run_id
+           FROM code_sessions WHERE id = $1 FOR UPDATE`,
         [sessionId]
       );
       if (locked.length === 0) return null;
@@ -1372,7 +1447,8 @@ export class WorkerHub {
       let seq: number;
       let inserted = false;
       if (existing[0]) {
-        seq = Number(existing[0].seq);
+        // 并发同帧兜底：已由另一请求插入，直接复用游标且不做任何副作用
+        return { seq: Number(existing[0].seq), inserted: false, terminalApplied: false };
       } else {
         const maxRows = await tx.query<{ max_seq: string | number | null }>(
           `SELECT COALESCE(MAX(seq), 0) AS max_seq
@@ -1467,7 +1543,14 @@ export class WorkerHub {
         );
       }
 
-      if (isTerminal) {
+      // E-B06：终态副作用必须同时满足「事件首次应用」且「归属当前活动轮次」
+      const incomingRunId = runId;
+      const activeRunId = locked[0].active_run_id ?? null;
+      const runOwnsTurn =
+        !incomingRunId || !activeRunId || incomingRunId === activeRunId;
+      const terminalApplied = isTerminal && runOwnsTurn;
+
+      if (terminalApplied) {
         const nextStatus = locked[0].stop_requested_at
           ? 'aborted'
           : kind === 'done'
@@ -1514,38 +1597,55 @@ export class WorkerHub {
             : null;
         await tx.query(
           `INSERT INTO code_turn_runs
-             (code_session_id, worker_node_id, run_id, status, last_seq, current_tool, started_at, ended_at)
-           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, $4::bigint, $5::text, NOW(),
+             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, current_tool, started_at, ended_at)
+           SELECT $1::uuid, p.worker_node_id, $2::varchar, $6::varchar, $3::varchar, $4::bigint, $5::text, NOW(),
                   CASE WHEN $3::varchar IN ('done', 'error') THEN NOW() ELSE NULL END
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
             WHERE s.id = $1::uuid
            ON CONFLICT (code_session_id, run_id) DO UPDATE
              SET status = EXCLUDED.status,
+                 client_msg_id = COALESCE(EXCLUDED.client_msg_id, code_turn_runs.client_msg_id),
                  last_seq = GREATEST(code_turn_runs.last_seq, EXCLUDED.last_seq),
                  current_tool = COALESCE(EXCLUDED.current_tool, code_turn_runs.current_tool),
                  ended_at = CASE
                    WHEN EXCLUDED.status IN ('done', 'error') THEN NOW()
                    ELSE code_turn_runs.ended_at
                  END`,
-          [sessionId, runIdForSnapshot, runStatus, seq, currentTool]
+          [
+            sessionId,
+            runIdForSnapshot,
+            runStatus,
+            seq,
+            currentTool,
+            typeof payload.clientMsgId === 'string'
+              ? payload.clientMsgId.slice(0, 64)
+              : null,
+          ]
         );
-        await tx.query(
-          `UPDATE code_sessions
-              SET active_run_id = CASE
-                    WHEN $2::varchar IN ('done', 'error') THEN NULL
-                    ELSE $1::varchar
-                  END,
-                  updated_at = NOW()
-            WHERE id = $3::uuid`,
-          [runIdForSnapshot, runStatus, sessionId]
-        );
+        if (runOwnsTurn) {
+          await tx.query(
+            `UPDATE code_sessions
+                SET active_run_id = CASE
+                      WHEN $2::varchar IN ('done', 'error') THEN NULL
+                      ELSE $1::varchar
+                    END,
+                    updated_at = NOW()
+              WHERE id = $3::uuid`,
+            [runIdForSnapshot, runStatus, sessionId]
+          );
+        }
       }
-      return { seq, inserted };
+      return { seq, inserted, terminalApplied };
     });
 
     if (!persisted) return;
-    if (isTerminal) this.sessionBuffers.delete(sessionId);
+    if (!persisted.inserted) {
+      // 并发同帧兜底：只补确认
+      this.sendStreamAck(sessionId, eventId, persisted.seq);
+      return;
+    }
+    if (persisted.terminalApplied) this.sessionBuffers.delete(sessionId);
 
     // O9 / S8：worker 探测到的能力快照落库；失败只影响展示，不阻塞主事件。
     if (kind === 'capability_update' && payload.payload && typeof payload.payload === 'object') {
@@ -1659,18 +1759,7 @@ export class WorkerHub {
     }
 
     // 落库提交后再 ACK；Worker 收到确认才清理本地待发记录
-    if (persisted.inserted && this.socket && this.socket.readyState === 1) {
-      try {
-        this.socket.send(
-          JSON.stringify({
-            type: 'code.stream_ack',
-            payload: { sessionId, eventId, seq: persisted.seq },
-          })
-        );
-      } catch {
-        // ACK 失败由 Worker 重连后重发，同一 eventId 幂等
-      }
-    }
+    this.sendStreamAck(sessionId, eventId, persisted.seq);
 
     const dto: CodeStreamEventDto = {
       sessionId,
@@ -1710,7 +1799,7 @@ export class WorkerHub {
     this.clientHub.broadcastToRole('owner', 'code.stream', dto);
 
     // B2-5：先广播终态，再自动推进队列；派发失败由服务自己记录，不影响流事件
-    if (isTerminal) {
+    if (persisted.terminalApplied) {
       void this.hooks
         .onTurnTerminal?.(sessionId, kind === 'done' ? 'done' : 'error')
         .catch((err) => {
@@ -1790,20 +1879,55 @@ export class WorkerHub {
     const clientMsgId = String(payload.clientMsgId ?? '');
     const runId =
       typeof payload.runId === 'string' ? payload.runId.slice(0, 128) : null;
+    const leaseToken =
+      typeof payload.leaseToken === 'string' && payload.leaseToken.trim()
+        ? payload.leaseToken.trim().slice(0, 64)
+        : null;
     if (!sessionId || !clientMsgId) return;
+    // R1：有租约时必须匹配同一批租约；旧 Worker 无租约字段时保持兼容
     const rows = await this.dbContext.query<{
       id: string;
       code_session_id: string;
     }>(
       `UPDATE code_send_queue
-          SET status = 'sent', worker_ack_at = NOW(), run_id = $3, updated_at = NOW()
+          SET status = 'sent', worker_ack_at = NOW(), run_id = $3,
+              lease_token = NULL, updated_at = NOW()
         WHERE code_session_id = $1 AND client_msg_id = $2
           AND status = 'sending'
+          AND ($4::text IS NULL OR lease_token IS NOT DISTINCT FROM $4::text)
         RETURNING id, code_session_id`,
-      [sessionId, clientMsgId, runId]
+      [sessionId, clientMsgId, runId, leaseToken]
     );
     const row = rows[0];
     if (!row) return;
+    // R1：回执同时建立“消息 → 运行轮次”绑定，供断线对账按消息标识匹配
+    if (runId) {
+      await this.dbContext
+        .query(
+          `INSERT INTO code_turn_runs
+             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, started_at)
+           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, 'running', 0, NOW()
+             FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+            WHERE s.id = $1::uuid
+           ON CONFLICT (code_session_id, run_id) DO UPDATE
+             SET client_msg_id = COALESCE(EXCLUDED.client_msg_id, code_turn_runs.client_msg_id),
+                 status = CASE
+                   WHEN code_turn_runs.status IN ('done', 'error') THEN code_turn_runs.status
+                   ELSE EXCLUDED.status
+                 END`,
+          [sessionId, runId, clientMsgId]
+        )
+        .catch(() => undefined);
+      await this.dbContext
+        .query(
+          `UPDATE code_sessions
+              SET active_run_id = COALESCE(active_run_id, $2), updated_at = NOW()
+            WHERE id = $1 AND status = 'running'`,
+          [sessionId, runId]
+        )
+        .catch(() => undefined);
+    }
     this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
       sessionId: row.code_session_id,
       itemId: row.id,

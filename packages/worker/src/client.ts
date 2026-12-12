@@ -251,6 +251,10 @@ export class WorkerClient {
   /** B2-4：本安装原生进程所有权 */
   private readonly processRegistry: ProcessRegistry;
   private readonly registeredPids = new Map<string, number | null>();
+  /** R1：停止旧进程失败而暂被阻断恢复的会话 */
+  private readonly blockedSessions = new Set<string>();
+  /** R1：已接收的队列消息（session:clientMsgId -> runId），重发只补回执不重复执行 */
+  private readonly acceptedQueueMessages = new Map<string, string>();
   private readonly attachmentStore: AttachmentStore;
   /** 附件 id -> 本机绝对路径；只留在 Worker，不回传 Hub/Web */
   private readonly attachmentPaths = new Map<string, string>();
@@ -492,6 +496,12 @@ export class WorkerClient {
     // B2-4：先对账本安装遗留的原生进程，再接受新派活
     await this.processRegistry.load();
     const recovered = await this.processRegistry.reconcile();
+    if (recovered.failed.length > 0) {
+      // R1：旧进程停止失败必须阻断该会话恢复，不能只写日志后继续上线
+      for (const sessionId of recovered.failed) {
+        this.blockedSessions.add(sessionId);
+      }
+    }
     if (recovered.stopped.length > 0 || recovered.failed.length > 0) {
       console.warn(
         `[worker] process recovery stopped=${recovered.stopped.length} failed=${recovered.failed.length}`
@@ -691,6 +701,7 @@ export class WorkerClient {
             platform: process.platform,
             agents: this.lastAgentsStatus ?? {},
             authorizedDirs: this.pathGuard.getAuthorizedDirs(),
+            blockedSessions: [...this.blockedSessions],
           },
         });
 
@@ -803,7 +814,9 @@ export class WorkerClient {
     sessionId: string,
     code: string,
     content: string,
-    extra?: Record<string, unknown>
+    extra?: Record<string, unknown>,
+    turnId?: string,
+    clientMsgId?: string
   ): void {
     this.sendRaw({
       type: 'code.stream',
@@ -814,21 +827,119 @@ export class WorkerClient {
           .slice(2, 6)}`,
         kind: 'status',
         content,
+        ...(turnId ? { runId: turnId } : {}),
+        ...(clientMsgId ? { clientMsgId } : {}),
         payload: {
           code,
           agentId: 'agy',
+          ...(clientMsgId ? { clientMsgId } : {}),
           ...extra,
         },
       },
     });
   }
 
-  private reportExpiredQueueItems(items: QueuedAgentTurn[]): void {
-    for (const item of items) {
+  /** R1：统一发送队列接收回执，携带同一 clientMsgId + runId + 租约标识 */
+  private sendQueueAck(
+    sessionId: string,
+    clientMsgId: string,
+    runId: string,
+    leaseToken: string | null
+  ): void {
+    this.sendRaw({
+      type: 'code.queue_ack',
+      payload: {
+        sessionId,
+        clientMsgId,
+        runId,
+        ...(leaseToken ? { leaseToken } : {}),
+      },
+    });
+  }
+
+  /** R1：发送带轮次归属的终态帧，Hub 只结算当前活动轮次 */
+  private sendTurnTerminal(
+    sessionId: string,
+    runId: string,
+    content: string,
+    clientMsgId?: string,
+    code?: string
+  ): void {
+    this.sendRaw({
+      type: 'code.stream',
+      payload: {
+        sessionId,
+        eventId: `terminal-${runId}`,
+        kind: 'error',
+        content,
+        runId,
+        ...(clientMsgId ? { clientMsgId } : {}),
+        ...(code
+          ? { payload: { code, ...(clientMsgId ? { clientMsgId } : {}) } }
+          : {}),
+      },
+    });
+  }
+
+  /** R1：去重表只保留最近 500 条，避免长期运行无限增长 */
+  private trimAcceptedQueueMessages(): void {
+    while (this.acceptedQueueMessages.size > 500) {
+      const first = this.acceptedQueueMessages.keys().next().value as
+        | string
+        | undefined;
+      if (first === undefined) break;
+      this.acceptedQueueMessages.delete(first);
+    }
+  }
+
+  /**
+   * R1/B2-2：队满或等待过期必须发终态帧收口会话运行态。
+   * 使用该次排队项的 turnId 作为 runId，Hub 只结算归属当前轮次的终态。
+   */
+  private sendAgentQueueTerminal(
+    item: QueuedAgentTurn,
+    code: string,
+    content: string
+  ): void {
+    this.sendRaw({
+      type: 'code.stream',
+      payload: {
+        sessionId: item.sessionId,
+        eventId: `agent-queue-terminal-${item.turnId}`,
+        kind: 'error',
+        content,
+        runId: item.turnId,
+        ...(item.clientMsgId ? { clientMsgId: item.clientMsgId } : {}),
+        payload: {
+          code,
+          agentId: 'agy',
+          ...(item.clientMsgId ? { clientMsgId: item.clientMsgId } : {}),
+        },
+      },
+    });
+  }
+
+  /** S-M01：队列变化后刷新所有剩余排队项的 position / queueLength */
+  private reportQueuePositions(agentId: string): void {
+    const queue = this.agentTurnQueues.get(agentId) ?? [];
+    queue.forEach((item, index) => {
       this.sendAgentQueueStatus(
         item.sessionId,
+        'AGENT_QUEUED',
+        `排队第 ${index + 1} 位`,
+        { position: index + 1, queueLength: queue.length },
+        item.turnId,
+        item.clientMsgId ?? undefined
+      );
+    });
+  }
+
+  private reportExpiredQueueItems(items: QueuedAgentTurn[]): void {
+    for (const item of items) {
+      this.sendAgentQueueTerminal(
+        item,
         'AGENT_QUEUE_EXPIRED',
-        '等待超时，请重新发送。'
+        '等待超时，已取消，请重新发送。'
       );
     }
   }
@@ -856,31 +967,20 @@ export class WorkerClient {
     const result = enqueueAgentTurn(queue, item);
     this.agentTurnQueues.set(params.agentId, result.queue);
     this.reportExpiredQueueItems(result.expired);
+    if (result.expired.length > 0) {
+      this.reportQueuePositions(params.agentId);
+    }
     if (result.reason === 'full') {
-      this.sendAgentQueueStatus(
-        params.sessionId,
+      // S-B03：队满必须终态收口，避免 Hub 一直显示运行中
+      this.sendAgentQueueTerminal(
+        item,
         'AGENT_QUEUE_FULL',
-        '前面还有 5 个 agy 任务在等待，请稍后再试。'
+        '前面还有 5 个 agy 任务在等待，本次未执行，请稍后重试。'
       );
       return;
     }
-    if (result.reason === 'duplicate' && result.position !== null) {
-      this.sendAgentQueueStatus(
-        params.sessionId,
-        'AGENT_QUEUED',
-        `排队第 ${result.position} 位`,
-        { position: result.position, queueLength: result.queue.length }
-      );
-      return;
-    }
-    if (result.position !== null) {
-      this.sendAgentQueueStatus(
-        params.sessionId,
-        'AGENT_QUEUED',
-        `排队第 ${result.position} 位`,
-        { position: result.position, queueLength: result.queue.length }
-      );
-    }
+    // S-M01：入队/重复入队后统一刷新全部剩余项位置
+    this.reportQueuePositions(params.agentId);
   }
 
   /** 当前轮次结束后自动推进队首；锁获取失败时放回队首等下一次 */
@@ -891,7 +991,10 @@ export class WorkerClient {
     this.agentTurnQueues.set(agentId, taken.queue);
     this.reportExpiredQueueItems(taken.expired);
     const item = taken.item;
-    if (!item) return;
+    if (!item) {
+      if (taken.expired.length > 0) this.reportQueuePositions(agentId);
+      return;
+    }
     if (
       !acquireAgentTurn(
         this.agentActiveSessions,
@@ -901,13 +1004,19 @@ export class WorkerClient {
       )
     ) {
       this.agentTurnQueues.set(agentId, [item, ...taken.queue]);
+      this.reportQueuePositions(agentId);
       return;
     }
+    // S-M01：队首被取走后刷新剩余项位置
+    this.reportQueuePositions(agentId);
     this.reportAgentRunning(agentId);
     this.sendAgentQueueStatus(
       item.sessionId,
       'AGENT_STARTED',
-      '前面的 agy 任务已结束，开始执行。'
+      '前面的 agy 任务已结束，开始执行。',
+      undefined,
+      item.turnId,
+      item.clientMsgId ?? undefined
     );
     void this.handleRunTurn(item.payload, {
       fromQueue: true,
@@ -921,6 +1030,7 @@ export class WorkerClient {
       if (pruned.expired.length === 0) continue;
       this.agentTurnQueues.set(agentId, pruned.queue);
       this.reportExpiredQueueItems(pruned.expired);
+      this.reportQueuePositions(agentId);
     }
   }
 
@@ -943,9 +1053,13 @@ export class WorkerClient {
         this.sendAgentQueueStatus(
           item.sessionId,
           'AGENT_QUEUE_CANCELLED',
-          '排队已取消。'
+          '排队已取消。',
+          undefined,
+          item.turnId,
+          item.clientMsgId ?? undefined
         );
       }
+      this.reportQueuePositions(agentId);
     }
   }
 
@@ -1077,6 +1191,44 @@ export class WorkerClient {
     const projectId = String(payload.projectId ?? '');
     if (projectId) this.sessionProjects.set(sessionId, projectId);
     const turnId = options?.turnId ?? randomUUID();
+    const clientMsgId =
+      typeof payload.clientMsgId === 'string' && payload.clientMsgId.trim()
+        ? payload.clientMsgId.trim()
+        : '';
+    const leaseToken =
+      typeof payload.leaseToken === 'string' && payload.leaseToken.trim()
+        ? payload.leaseToken.trim()
+        : null;
+    // R1：旧进程未确认退出时阻断该会话，绝不带着不确定状态继续执行/恢复
+    if (this.blockedSessions.has(sessionId)) {
+      if (clientMsgId) {
+        // 先回执收口 Hub 队列项，再发终态说明，避免反复重派同一阻塞任务
+        this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken);
+        this.sendTurnTerminal(
+          sessionId,
+          turnId,
+          '未执行：上次遗留的外部助手进程尚未确认退出，请先处理恢复阻断后重试。',
+          clientMsgId,
+          'RECOVERY_BLOCKED'
+        );
+      }
+      return;
+    }
+    // R1：同一 clientMsgId 重发只补回执，绝不重复执行（本地队列推进除外）
+    if (clientMsgId && !options?.fromQueue) {
+      const dedupeKey = `${sessionId}:${clientMsgId}`;
+      const acceptedRunId = this.acceptedQueueMessages.get(dedupeKey);
+      if (acceptedRunId) {
+        this.sendQueueAck(sessionId, clientMsgId, acceptedRunId, leaseToken);
+        return;
+      }
+      this.acceptedQueueMessages.set(dedupeKey, turnId);
+      this.trimAcceptedQueueMessages();
+    }
+    // B2-5：收到派活立即回执（含各执行通道），表示 Worker 已接收并开始排队/执行
+    if (clientMsgId) {
+      this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken);
+    }
     if (!options?.fromQueue) {
       if (
         !acquireAgentTurn(
@@ -1192,6 +1344,8 @@ export class WorkerClient {
             typeof payload.clientMsgId === 'string'
               ? payload.clientMsgId
               : undefined,
+          // R1：回执、事件与运行快照共用同一轮次标识
+          runId: turnId,
           model:
             typeof payload.model === 'string' ? payload.model : undefined,
           reasoningEffort:
@@ -1213,6 +1367,7 @@ export class WorkerClient {
 
       let accumulatedText = '';
       let emittedDone = false;
+      let legacyEventSeq = 0;
 
       const effectiveApprovalHandler: SensitiveOpHandler =
         this.options.requestApproval ??
@@ -1248,20 +1403,27 @@ export class WorkerClient {
             type: 'code.stream',
             payload: {
               sessionId,
+              eventId: `done-${turnId}`,
               kind: 'done',
               content: ev.content || accumulatedText,
+              runId: turnId,
+              ...(clientMsgId ? { clientMsgId } : {}),
               externalSessionRef: ev.externalSessionRef,
             },
           });
         } else {
+          legacyEventSeq += 1;
           this.sendRaw({
             type: 'code.stream',
             payload: {
               sessionId,
+              eventId: `${turnId}-${legacyEventSeq}`,
               kind: ev.kind,
               content: ev.content,
               targetPath: ev.targetPath,
               diffText: ev.diffText,
+              runId: turnId,
+              ...(clientMsgId ? { clientMsgId } : {}),
             },
           });
         }
@@ -1272,8 +1434,11 @@ export class WorkerClient {
           type: 'code.stream',
           payload: {
             sessionId,
+            eventId: `done-${turnId}`,
             kind: 'done',
             content: accumulatedText,
+            runId: turnId,
+            ...(clientMsgId ? { clientMsgId } : {}),
           },
         });
       }
@@ -1283,8 +1448,11 @@ export class WorkerClient {
           type: 'code.stream',
           payload: {
             sessionId,
+            eventId: `error-${turnId}`,
             kind: 'error',
             content: err instanceof Error ? err.message : String(err),
+            runId: turnId,
+            ...(clientMsgId ? { clientMsgId } : {}),
           },
         });
       }
@@ -1326,26 +1494,50 @@ export class WorkerClient {
       typeof params.expectedAccountHash === 'string'
         ? params.expectedAccountHash
         : null;
-    const account = runtime.getAccountFingerprint
-      ? await runtime.getAccountFingerprint().catch(() => null)
-      : null;
-    const accountHash = account?.fingerprint ?? null;
-    if (!forceAccount) {
-      if (!accountHash) {
-        return { status: 'blocked', reason: '无法校验 provider 账号' };
-      }
-      if (expected && expected !== accountHash) {
-        return { status: 'blocked', reason: 'provider 账号与上次不一致' };
-      }
-    }
     const sessionId = String(params.sessionId ?? '');
     const cwd = String(params.cwd ?? '');
     if (!sessionId || !cwd) {
       return { status: 'failed', reason: '缺少 sessionId/cwd' };
     }
+    // R1：旧进程停止失败时阻断恢复，直到进程确认退出
+    if (this.blockedSessions.has(sessionId)) {
+      return {
+        status: 'blocked',
+        reason: '上次遗留的外部助手进程尚未确认退出，暂不能恢复',
+      };
+    }
+    const account = runtime.getAccountFingerprint
+      ? await runtime.getAccountFingerprint().catch(() => null)
+      : null;
+    const accountHash = account?.fingerprint ?? null;
+    if (!forceAccount) {
+      // R1：当前指纹或原始指纹任一缺失/未知都进入待确认阻断态，不静默续接
+      if (!accountHash) {
+        return { status: 'blocked', reason: '无法校验 provider 账号' };
+      }
+      if (!expected) {
+        return {
+          status: 'blocked',
+          reason: '缺少上次记录的 provider 账号指纹，需用户确认后继续',
+        };
+      }
+      if (expected !== accountHash) {
+        return { status: 'blocked', reason: 'provider 账号与上次不一致' };
+      }
+    }
+    // R1/E-B02：恢复启动前必须规范化并校验 cwd 在本机授权目录白名单内
+    let recoveryCwd: string;
+    try {
+      recoveryCwd = this.pathGuard.assertAuthorized(cwd);
+    } catch {
+      return {
+        status: 'failed',
+        reason: '恢复目录不在本机已授权项目目录白名单内',
+      };
+    }
     const options: SessionOptions = {
       nbotSessionId: sessionId,
-      cwd,
+      cwd: recoveryCwd,
       permissionMode:
         params.permissionMode === 'full' ||
         params.permissionMode === 'readonly'
@@ -1397,11 +1589,13 @@ export class WorkerClient {
         sessionId,
         runtimeKind: runtime.runtimeKind,
         externalRef: session.externalRef,
-        cwd,
+        cwd: recoveryCwd,
         pid: session.processId ?? null,
         accountFingerprint: accountHash,
       });
       this.registeredPids.set(sessionId, session.processId ?? null);
+      // R1：恢复成功后解除阻断
+      this.blockedSessions.delete(sessionId);
       return { status: 'recovered', accountHash };
     } catch (error) {
       const reason =
@@ -1433,6 +1627,8 @@ export class WorkerClient {
       permissionMode: CodePermissionMode;
       /** M1 S14：排队消息幂等键，用于 Worker 回执 */
       clientMsgId?: string;
+      /** R1：本次轮次标识；回执、事件、运行快照共用 */
+      runId: string;
       model?: string;
       reasoningEffort?: string;
       modelOptions?: CodeModelOptionSelection[];
@@ -1461,21 +1657,8 @@ export class WorkerClient {
         });
       },
     };
-    const runId = `run-${Date.now().toString(36)}-${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    // B2-5：收到派活立即回执，避免 Hub 把冷启动 ensure() 误判为回执丢失。
-    // 该回执只表示 Worker 已接收，不表示 provider/agy 已开始执行。
-    if (params.clientMsgId) {
-      this.sendRaw({
-        type: 'code.queue_ack',
-        payload: {
-          sessionId: params.sessionId,
-          clientMsgId: params.clientMsgId,
-          runId,
-        },
-      });
-    }
+    const runId = params.runId;
+    // B2-5：回执已在 handleRunTurn 入口统一发送，这里不再重复；该回执只表示已接收。
     const { session, rebuilt } = await this.sessionManager.ensure(
       runtime,
       options,

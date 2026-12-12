@@ -358,8 +358,8 @@ describe('B2-5 Hub 队列自动派活', () => {
       );
       await fixture.bundle.dbContext.query(
         `INSERT INTO code_turn_runs
-           (code_session_id, worker_node_id, run_id, status, started_at)
-         VALUES ($1, $2, 'run-recovered', 'running', NOW())`,
+           (code_session_id, worker_node_id, run_id, client_msg_id, status, started_at)
+         VALUES ($1, $2, 'run-recovered', 'm1', 'running', NOW())`,
         [fixture.sessionId, fixture.nodeId]
       );
       const result = await fixture.dispatcher.reconcileSweep();
@@ -398,6 +398,89 @@ describe('B2-5 Hub 队列自动派活', () => {
       ).toBe('dispatched');
       expect(fixture.sent).toHaveLength(1);
       expect((await queueRow(fixture, 'm1')).status).toBe('sending');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('即时派发连续失败 3 次后取消，不再无限回队', async () => {
+    const fixture = await createFixture();
+    try {
+      await enqueue(fixture, 'm-fail', 1);
+      fixture.setFail(true);
+      for (let i = 0; i < 3; i += 1) {
+        expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe(
+          'failed'
+        );
+      }
+      const queued = await queueRow(fixture, 'm-fail');
+      expect(queued.status).toBe('canceled');
+      expect(Number(queued.attempts)).toBe(3);
+      expect(queued.error).toContain('排队任务派发超时');
+      const sessions = await fixture.bundle.dbContext.query<{
+        status: string;
+      }>(`SELECT status FROM code_sessions WHERE id = $1`, [
+        fixture.sessionId,
+      ]);
+      expect(sessions[0].status).toBe('idle');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('超过一页不可派发会话时，后续可派发项仍能推进', async () => {
+    const fixture = await createFixture();
+    try {
+      // 25 个更早的会话都卡在待回答提问上，故意超过一页扫描上限
+      const blocked = await fixture.bundle.dbContext.query<{ id: string }>(
+        `INSERT INTO code_sessions
+           (project_id, agent_id, title, status, permission_mode, updated_at)
+         SELECT $1, 'codex', 'blocked', 'idle', 'approval',
+                NOW() - INTERVAL '10 minutes'
+           FROM generate_series(1, 25)
+         RETURNING id`,
+        [fixture.projectId]
+      );
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_send_queue
+           (code_session_id, client_msg_id, content, workflow_skill, position)
+         SELECT id, 'blocked-q', '阻塞内容', 'auto', 1 FROM code_sessions
+          WHERE project_id = $1 AND title = 'blocked'`,
+        [fixture.projectId]
+      );
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_questions
+           (code_session_id, req_id, title, questions_json)
+         SELECT id, 'q-blocked', '待回答', '[]'::jsonb FROM code_sessions
+          WHERE project_id = $1 AND title = 'blocked'`,
+        [fixture.projectId]
+      );
+      const target = await fixture.bundle.dbContext.query<{ id: string }>(
+        `INSERT INTO code_sessions
+           (project_id, agent_id, title, status, permission_mode, updated_at)
+         VALUES ($1, 'codex', 'dispatchable', 'idle', 'approval', NOW())
+         RETURNING id`,
+        [fixture.projectId]
+      );
+      const targetId = target[0].id;
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_send_queue
+           (code_session_id, client_msg_id, content, workflow_skill, position)
+         VALUES ($1, 'target-q', '可派发内容', 'auto', 1)`,
+        [targetId]
+      );
+      const dispatched = await fixture.dispatcher.dispatchAllIdle(5);
+      expect(dispatched).toBe(1);
+      expect(fixture.sent).toHaveLength(1);
+      expect(fixture.sent[0].payload.sessionId).toBe(targetId);
+      const blockedLeft = await fixture.bundle.dbContext.query<{
+        count: string;
+      }>(
+        `SELECT COUNT(*)::text AS count FROM code_send_queue
+          WHERE code_session_id = ANY($1::uuid[]) AND status = 'queued'`,
+        [blocked.map((row) => row.id)]
+      );
+      expect(blockedLeft[0].count).toBe('25');
     } finally {
       await fixture.bundle.close();
     }

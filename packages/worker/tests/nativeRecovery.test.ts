@@ -162,6 +162,7 @@ async function startHarness(input: {
           cwd: tmpDir,
           permissionMode: 'full',
           externalRef: 'ref-1',
+          expectedAccountHash: 'hash-a',
           ...params,
         },
       })
@@ -256,6 +257,45 @@ describe('B2-4 S3 原生会话恢复超时与不重放', () => {
       expect(unknown.state.resumeCalls).toBe(0);
     } finally {
       await unknown.close();
+    }
+  });
+
+  it('缺少原始账号指纹或恢复目录未授权时阻断恢复', async () => {
+    const missing = await startHarness({});
+    try {
+      missing.sendRecovery({ expectedAccountHash: null });
+      await waitFor(
+        () => missing.responses.length > 0,
+        '收到缺少原始指纹响应'
+      );
+      expect(missing.responses[0]).toMatchObject({
+        ok: true,
+        data: { status: 'blocked' },
+      });
+      expect(missing.state.resumeCalls).toBe(0);
+    } finally {
+      await missing.close();
+    }
+
+    const outside = await startHarness({});
+    try {
+      outside.sendRecovery({
+        cwd: path.join(os.tmpdir(), 'nbot-r1-not-authorized-dir'),
+      });
+      await waitFor(
+        () => outside.responses.length > 0,
+        '收到未授权目录响应'
+      );
+      expect(outside.responses[0]).toMatchObject({
+        ok: true,
+        data: { status: 'failed' },
+      });
+      expect(
+        String((outside.responses[0].data as { reason?: string }).reason)
+      ).toContain('已授权');
+      expect(outside.state.resumeCalls).toBe(0);
+    } finally {
+      await outside.close();
     }
   });
 });

@@ -57,6 +57,7 @@ import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
+import { CODE_SEND_MAX_ATTEMPTS } from '../services/codeSendDispatcher.js';
 import type { SubagentOrchestrator } from '../services/subagentOrchestrator.js';
 import {
   abandonRecovery,
@@ -1639,14 +1640,7 @@ export function registerCodeRoutes(
           userMessage: '未找到该 Code 会话',
         });
       }
-      return createSuccess(
-        toRecoveryDto({
-          ...rows[0],
-          title: '',
-          status: '',
-          external_session_ref: null,
-        })
-      );
+      return createSuccess(toRecoveryDto(rows[0]));
     }
   );
 
@@ -3181,6 +3175,7 @@ export function registerCodeRoutes(
       }
       // B2-4：恢复未完成时禁止直接开新一轮，必须先确认/重试/放弃
       if (
+        session.recovery_status === 'pending' ||
         session.recovery_status === 'recovering' ||
         session.recovery_status === 'recovery_blocked' ||
         session.recovery_status === 'recovery_failed' ||
@@ -3232,9 +3227,59 @@ export function registerCodeRoutes(
 
       // 原子防并发双击幂等：依赖唯一部分索引 uq_code_msg_client + ON CONFLICT DO NOTHING，绝不撞 23505 抛 500
       const txResult = await dbContext.withTransaction(async (tx) => {
-        await tx.query(`SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE`, [
-          id,
-        ]);
+        // R1：拿到会话行锁后用最新状态复核恢复门禁与停止态，避免预检后状态被改写
+        const lockedRows = await tx.query<{
+          status: string;
+          recovery_status: CodeRecoveryStatus | null;
+          stop_requested_at: Date | string | null;
+        }>(
+          `SELECT status, recovery_status, stop_requested_at
+             FROM code_sessions WHERE id = $1 FOR UPDATE`,
+          [id]
+        );
+        const locked = lockedRows[0];
+        if (!locked) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: `Code session ${id} not found`,
+            userMessage: '未找到该 Code 会话',
+          });
+        }
+        const recoveryGate =
+          locked.recovery_status === 'pending' ||
+          locked.recovery_status === 'recovering' ||
+          locked.recovery_status === 'recovery_blocked' ||
+          locked.recovery_status === 'recovery_failed' ||
+          locked.recovery_status === 'reset_required';
+        if (recoveryGate) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.SESSION_BUSY,
+            message: `Session ${id} native recovery is not resolved`,
+            userMessage:
+              '上次原生会话尚未恢复完成，请先确认继续、重试恢复或放弃后新建会话',
+          });
+        }
+        if (locked.status === 'waiting_subagent') {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.SESSION_BUSY,
+            message: `Session ${id} is waiting for subagents`,
+            userMessage: '当前正在等待子任务完成；新消息会进入排队，请稍后发送',
+          });
+        }
+        if (locked.stop_requested_at) {
+          const stopAt = new Date(locked.stop_requested_at).getTime();
+          if (Number.isFinite(stopAt) && Date.now() - stopAt < 15_000) {
+            throw new AppError({
+              statusCode: 409,
+              code: ErrorCode.SESSION_BUSY,
+              message: `Session ${id} is stopping`,
+              userMessage: '当前任务正在停止，请稍候 15 秒后再发送',
+            });
+          }
+        }
         const inserted = await tx.query<CodeMessageRow & Record<string, unknown>>(
           `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments, client_msg_id)
            VALUES ($1, 'owner', $2, $6, $3, $5::jsonb, $4)
@@ -3298,16 +3343,24 @@ export function registerCodeRoutes(
       }
 
       // M1 S14：消息已入库，把队列项置为 sending 并等待 Worker 回执；不再发送成功即删除。
-      await dbContext
-        .query(
-          `UPDATE code_send_queue
-              SET status = 'sending', attempts = attempts + 1,
-                  last_attempt_at = NOW(), last_error = NULL, updated_at = NOW()
-            WHERE code_session_id = $1 AND client_msg_id = $2
-              AND status IN ('queued', 'sending')`,
-          [id, body.clientMsgId]
-        )
-        .catch(() => undefined);
+      // R1：每次派发生成租约标识，ack/对账只确认同一批
+      const queueRows = await dbContext.query<{
+        lease_token: string | null;
+        attempts: number | string;
+      }>(
+        `UPDATE code_send_queue
+            SET status = 'sending', attempts = attempts + 1,
+                last_attempt_at = NOW(), last_error = NULL,
+                lease_token = gen_random_uuid()::text,
+                lease_version = lease_version + 1,
+                updated_at = NOW()
+          WHERE code_session_id = $1 AND client_msg_id = $2
+            AND status IN ('queued', 'sending')
+          RETURNING lease_token, attempts`,
+        [id, body.clientMsgId]
+      );
+      const leaseToken = queueRows[0]?.lease_token ?? null;
+      const attempts = Number(queueRows[0]?.attempts ?? 1);
 
       // 实时派发给主力电脑本地 Worker；若提交后瞬间掉线则立刻补偿状态为 interrupted_offline 避免脏 running
       try {
@@ -3319,6 +3372,7 @@ export function registerCodeRoutes(
             attachments,
             handoffSummary,
             clientMsgId: body.clientMsgId,
+            leaseToken,
             mcpServers: buildCodeMcpServers(
               options.mcp,
               id,
@@ -3327,18 +3381,39 @@ export function registerCodeRoutes(
           })
         );
       } catch (err) {
-        await dbContext
-          .query(
-            `UPDATE code_send_queue
-                SET status = 'queued', last_error = $3, updated_at = NOW()
-              WHERE code_session_id = $1 AND client_msg_id = $2`,
-            [
-              id,
-              body.clientMsgId,
-              err instanceof Error ? err.message.slice(0, 1000) : '派发失败',
-            ]
-          )
-          .catch(() => undefined);
+        // S-B05：即时派发失败达到重试上限后取消并提示，不再无限回队
+        if (attempts >= CODE_SEND_MAX_ATTEMPTS) {
+          await dbContext
+            .query(
+              `UPDATE code_send_queue
+                  SET status = 'canceled', error = '排队任务派发超时，已取消，请重发',
+                      lease_token = NULL, updated_at = NOW()
+                WHERE code_session_id = $1 AND client_msg_id = $2`,
+              [id, body.clientMsgId]
+            )
+            .catch(() => undefined);
+          await dbContext
+            .query(
+              `INSERT INTO code_messages (code_session_id, sender_type, content)
+               VALUES ($1, 'system', '排队任务连续派发失败，已取消，请重发')`,
+              [id]
+            )
+            .catch(() => undefined);
+        } else {
+          await dbContext
+            .query(
+              `UPDATE code_send_queue
+                  SET status = 'queued', last_error = $3, lease_token = NULL,
+                      updated_at = NOW()
+                WHERE code_session_id = $1 AND client_msg_id = $2`,
+              [
+                id,
+                body.clientMsgId,
+                err instanceof Error ? err.message.slice(0, 1000) : '派发失败',
+              ]
+            )
+            .catch(() => undefined);
+        }
         await dbContext
           .query(
             `UPDATE code_sessions SET status = 'interrupted_offline', updated_at = NOW() WHERE id = $1`,

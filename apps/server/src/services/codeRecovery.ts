@@ -1,9 +1,15 @@
 /**
  * B2-4：原生会话恢复（Hub 侧）。
  * 只 resume 原生会话，不重发上一轮、不重放工具。
+ *
+ * R1 增强：
+ * - 恢复状态按会话行锁 + 恢复批次做条件写回，双端同时确认/放弃不会互相覆盖；
+ * - 中断即进入 pending 门禁，登录恢复优先于队列派活；
+ * - 恢复入口校验会话所属安装与当前在线 Worker；
+ * - 放弃后自动扫描永久排除 reset_required。
  */
 import type { CodeRecoveryDto, CodeRecoveryStatus } from '@nbot/shared';
-import type { DbContext } from '../db/index.js';
+import type { DbContext, DbTx } from '../db/index.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
@@ -18,6 +24,8 @@ export interface RecoveryWorkerHub {
     params: Record<string, unknown>,
     timeoutMs?: number
   ): Promise<T>;
+  /** R1：会话所属安装必须与当前在线节点一致 */
+  getActiveNodeId?(): string | null;
 }
 
 export interface RecoveryClientHub {
@@ -32,6 +40,7 @@ export interface RecoveryDeps {
 }
 
 interface RecoverySessionRow {
+  [key: string]: unknown;
   id: string;
   title: string;
   status: string;
@@ -40,6 +49,8 @@ interface RecoverySessionRow {
   recovery_error: string | null;
   recovery_account_hash: string | null;
   recovery_checked_at: Date | string | null;
+  recovery_batch: number | string;
+  worker_node_id: string | null;
 }
 
 function toIso(value: Date | string | null | undefined): string | null {
@@ -47,7 +58,16 @@ function toIso(value: Date | string | null | undefined): string | null {
   return value instanceof Date ? value.toISOString() : String(value);
 }
 
-export function toRecoveryDto(row: RecoverySessionRow): CodeRecoveryDto {
+export function toRecoveryDto(
+  row: Pick<
+    RecoverySessionRow,
+    | 'id'
+    | 'recovery_status'
+    | 'recovery_error'
+    | 'recovery_account_hash'
+    | 'recovery_checked_at'
+  >
+): CodeRecoveryDto {
   return {
     sessionId: row.id,
     status: row.recovery_status ?? 'none',
@@ -57,14 +77,18 @@ export function toRecoveryDto(row: RecoverySessionRow): CodeRecoveryDto {
   };
 }
 
+const RECOVERY_SELECT = `SELECT s.id, s.title, s.status, s.external_session_ref,
+        s.recovery_status, s.recovery_error, s.recovery_account_hash,
+        s.recovery_checked_at, s.recovery_batch, p.worker_node_id
+   FROM code_sessions s
+   LEFT JOIN authorized_projects p ON p.id = s.project_id`;
+
 async function loadRecoveryRow(
   db: DbContext,
   sessionId: string
 ): Promise<RecoverySessionRow | null> {
-  const rows = await db.query<RecoverySessionRow & Record<string, unknown>>(
-    `SELECT id, title, status, external_session_ref, recovery_status,
-            recovery_error, recovery_account_hash, recovery_checked_at
-       FROM code_sessions WHERE id = $1`,
+  const rows = await db.query<RecoverySessionRow>(
+    `${RECOVERY_SELECT} WHERE s.id = $1`,
     [sessionId]
   );
   return rows[0] ?? null;
@@ -72,7 +96,7 @@ async function loadRecoveryRow(
 
 /** 最近消息摘要；用于失败/放弃时接力上下文，不重放工具 */
 async function loadRecentSummary(
-  db: DbContext,
+  db: DbContext | DbTx,
   sessionId: string,
   maxChars = 4000
 ): Promise<string> {
@@ -109,18 +133,121 @@ async function writeFailureNotice(
   );
 }
 
+async function broadcastAndPersistBlocked(
+  deps: RecoveryDeps,
+  sessionId: string,
+  error: string
+): Promise<CodeRecoveryDto> {
+  await deps.db.query(
+    `UPDATE code_sessions
+        SET recovery_status = 'recovery_blocked', recovery_error = $2,
+            recovery_checked_at = NOW(), updated_at = NOW()
+      WHERE id = $1 AND recovery_status <> 'reset_required'`,
+    [sessionId, error]
+  );
+  const row = await loadRecoveryRow(deps.db, sessionId);
+  const dto = row
+    ? toRecoveryDto(row)
+    : {
+        sessionId,
+        status: 'recovery_blocked' as const,
+        error,
+        accountHash: null,
+        checkedAt: new Date().toISOString(),
+      };
+  deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', dto);
+  return dto;
+}
+
+/**
+ * R1：原子认领一次恢复。
+ * 只有 pending / recovery_failed 可认领；recovering / reset_required / recovered 原样返回。
+ */
+async function claimRecovery(
+  deps: RecoveryDeps,
+  sessionId: string
+): Promise<{ row: RecoverySessionRow; batch: number | null } | null> {
+  return deps.db.withTransaction(async (tx) => {
+    const rows = await tx.query<RecoverySessionRow>(
+      `${RECOVERY_SELECT} WHERE s.id = $1 FOR UPDATE OF s`,
+      [sessionId]
+    );
+    const row = rows[0];
+    if (!row) return null;
+    if (
+      row.recovery_status === 'recovering' ||
+      row.recovery_status === 'recovered' ||
+      row.recovery_status === 'reset_required'
+    ) {
+      return { row, batch: null };
+    }
+    const updated = await tx.query<{ recovery_batch: string | number }>(
+      `UPDATE code_sessions
+          SET recovery_status = 'recovering', recovery_error = NULL,
+              recovery_batch = recovery_batch + 1,
+              recovery_checked_at = NOW(), updated_at = NOW()
+        WHERE id = $1
+        RETURNING recovery_batch`,
+      [sessionId]
+    );
+    return {
+      row: {
+        ...row,
+        recovery_status: 'recovering',
+        recovery_error: null,
+        recovery_batch: updated[0]?.recovery_batch ?? Number(row.recovery_batch) + 1,
+      },
+      batch: Number(updated[0]?.recovery_batch ?? Number(row.recovery_batch) + 1),
+    };
+  });
+}
+
+/** R1：只有仍处于本次恢复批次且仍在 recovering 时才允许写回结果 */
+async function finalizeRecovery(
+  deps: RecoveryDeps,
+  sessionId: string,
+  batch: number,
+  status: CodeRecoveryStatus,
+  error: string | null,
+  accountHash: string | null
+): Promise<boolean> {
+  const rows = await deps.db.query<{ id: string }>(
+    `UPDATE code_sessions
+        SET recovery_status = $2, recovery_error = $3,
+            recovery_account_hash = COALESCE($4, recovery_account_hash),
+            recovery_checked_at = NOW(), updated_at = NOW()
+      WHERE id = $1 AND recovery_status = 'recovering' AND recovery_batch = $5
+      RETURNING id`,
+    [sessionId, status, error, accountHash, batch]
+  );
+  return rows.length > 0;
+}
+
 export async function recoverSession(
   deps: RecoveryDeps,
   sessionId: string,
   options: { forceAccount?: boolean } = {}
 ): Promise<CodeRecoveryDto> {
-  const row = await loadRecoveryRow(deps.db, sessionId);
-  if (!row) throw new Error('会话不存在');
-  // R-10：已恢复会话重复确认/重试不再触发 resume
-  if (row.recovery_status === 'recovered') {
-    return toRecoveryDto(row);
+  const existing = await loadRecoveryRow(deps.db, sessionId);
+  if (!existing) throw new Error('会话不存在');
+  // R-10：已恢复/已放弃/恢复中重复点击不再触发 resume
+  if (
+    existing.recovery_status === 'recovered' ||
+    existing.recovery_status === 'recovering' ||
+    existing.recovery_status === 'reset_required'
+  ) {
+    return toRecoveryDto(existing);
   }
-  if (!row.external_session_ref) {
+  // R1：会话必须属于当前在线的 Worker 安装
+  const activeNodeId = deps.workerHub.getActiveNodeId?.() ?? null;
+  if (!activeNodeId || existing.worker_node_id !== activeNodeId) {
+    return broadcastAndPersistBlocked(
+      deps,
+      sessionId,
+      '该会话不属于当前在线的电脑，无法在此安装恢复'
+    );
+  }
+  if (!existing.external_session_ref) {
     await deps.db.query(
       `UPDATE code_sessions
           SET recovery_status = 'recovery_failed',
@@ -132,44 +259,29 @@ export async function recoverSession(
     await writeFailureNotice(
       deps,
       sessionId,
-      row.recovery_status,
+      existing.recovery_status,
       '缺少原生会话引用，无法恢复'
     );
     return toRecoveryDto({
-      ...row,
+      ...existing,
       recovery_status: 'recovery_failed',
       recovery_error: '缺少原生会话引用，无法恢复',
       recovery_checked_at: new Date(),
     });
   }
   if (!deps.workerHub.isOnline()) {
-    await deps.db.query(
-      `UPDATE code_sessions
-          SET recovery_status = 'recovery_failed',
-              recovery_error = '主力电脑离线，无法恢复',
-              recovery_checked_at = NOW(), updated_at = NOW()
-        WHERE id = $1`,
-      [sessionId]
-    );
-    await writeFailureNotice(
-      deps,
-      sessionId,
-      row.recovery_status,
-      '主力电脑离线，无法恢复'
-    );
+    // 离线时不认领批次也不改状态，保留 pending，等 Worker 上线自动恢复
     return toRecoveryDto({
-      ...row,
-      recovery_status: 'recovery_failed',
+      ...existing,
       recovery_error: '主力电脑离线，无法恢复',
     });
   }
-  await deps.db.query(
-    `UPDATE code_sessions
-        SET recovery_status = 'recovering', recovery_error = NULL,
-            recovery_checked_at = NOW(), updated_at = NOW()
-      WHERE id = $1`,
-    [sessionId]
-  );
+
+  const claimed = await claimRecovery(deps, sessionId);
+  if (!claimed) throw new Error('会话不存在');
+  if (claimed.batch === null) return toRecoveryDto(claimed.row);
+  const batch = claimed.batch;
+
   deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', {
     sessionId,
     status: 'recovering',
@@ -198,9 +310,9 @@ export async function recoverSession(
       'code.recovery.resume',
       {
         ...payload,
-        externalRef: row.external_session_ref,
+        externalRef: existing.external_session_ref,
         forceAccount: options.forceAccount === true,
-        expectedAccountHash: row.recovery_account_hash,
+        expectedAccountHash: existing.recovery_account_hash,
       },
       90_000
     );
@@ -210,18 +322,32 @@ export async function recoverSession(
         : result.status === 'blocked'
           ? 'recovery_blocked'
           : 'recovery_failed';
-    await deps.db.query(
-      `UPDATE code_sessions
-          SET recovery_status = $2, recovery_error = $3,
-              recovery_account_hash = COALESCE($4, recovery_account_hash),
-              recovery_checked_at = NOW(), updated_at = NOW()
-        WHERE id = $1`,
-      [sessionId, status, result.reason ?? null, result.accountHash ?? null]
+    const applied = await finalizeRecovery(
+      deps,
+      sessionId,
+      batch,
+      status,
+      result.reason ?? null,
+      result.accountHash ?? null
     );
+    if (!applied) {
+      // 已被另一端放弃或发起新一轮恢复：丢弃本次迟到结果，不覆盖状态
+      const latest = await loadRecoveryRow(deps.db, sessionId);
+      return latest
+        ? toRecoveryDto(latest)
+        : {
+            sessionId,
+            status,
+            error: result.reason ?? null,
+            accountHash: result.accountHash ?? null,
+            checkedAt: new Date().toISOString(),
+          };
+    }
     if (status === 'recovered') {
       await deps.db.query(
-        `UPDATE code_sessions SET status = 'idle', updated_at = NOW()
-          WHERE id = $1`,
+        `UPDATE code_sessions
+            SET status = 'idle', active_run_id = NULL, updated_at = NOW()
+          WHERE id = $1 AND status IN ('interrupted_offline', 'failed')`,
         [sessionId]
       );
       await deps.db.query(
@@ -236,7 +362,7 @@ export async function recoverSession(
       await writeFailureNotice(
         deps,
         sessionId,
-        row.recovery_status,
+        existing.recovery_status,
         result.reason ?? '恢复失败'
       );
     }
@@ -244,7 +370,7 @@ export async function recoverSession(
       sessionId,
       status,
       error: result.reason ?? null,
-      accountHash: result.accountHash ?? row.recovery_account_hash,
+      accountHash: result.accountHash ?? existing.recovery_account_hash,
       checkedAt: new Date().toISOString(),
     };
     deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', dto);
@@ -252,21 +378,27 @@ export async function recoverSession(
   } catch (error) {
     const message =
       error instanceof Error ? error.message.slice(0, 2000) : '恢复失败';
-    await deps.db.query(
-      `UPDATE code_sessions
-          SET recovery_status = 'recovery_failed', recovery_error = $2,
-              recovery_checked_at = NOW(), updated_at = NOW()
-        WHERE id = $1`,
-      [sessionId, message]
-    );
-    await writeFailureNotice(deps, sessionId, row.recovery_status, message);
-    const dto: CodeRecoveryDto = {
+    const applied = await finalizeRecovery(
+      deps,
       sessionId,
-      status: 'recovery_failed',
-      error: message,
-      accountHash: row.recovery_account_hash,
-      checkedAt: new Date().toISOString(),
-    };
+      batch,
+      'recovery_failed',
+      message,
+      null
+    );
+    if (applied) {
+      await writeFailureNotice(deps, sessionId, existing.recovery_status, message);
+    }
+    const latest = applied ? null : await loadRecoveryRow(deps.db, sessionId);
+    const dto: CodeRecoveryDto = latest
+      ? toRecoveryDto(latest)
+      : {
+          sessionId,
+          status: 'recovery_failed',
+          error: message,
+          accountHash: existing.recovery_account_hash,
+          checkedAt: new Date().toISOString(),
+        };
     deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', dto);
     return dto;
   }
@@ -277,19 +409,35 @@ export async function recoverPendingSessions(
   limit = 5
 ): Promise<number> {
   if (!deps.workerHub.isOnline()) return 0;
-  const rows = await deps.db.query<{ id: string }>(
-    `SELECT id FROM code_sessions
-      WHERE external_session_ref IS NOT NULL
-        AND status IN ('interrupted_offline', 'failed')
-        AND recovery_status NOT IN ('recovered', 'recovering')
-      ORDER BY updated_at ASC
-      LIMIT $1`,
-    [limit]
-  );
+  const activeNodeId = deps.workerHub.getActiveNodeId?.() ?? null;
+  if (!activeNodeId) return 0;
+  const pageSize = Math.max(1, Math.min(20, Math.floor(limit)));
   let recovered = 0;
-  for (const row of rows) {
-    const dto = await recoverSession(deps, row.id).catch(() => null);
-    if (dto?.status === 'recovered') recovered += 1;
+  let processed = 0;
+  // 分页处理，避免一次上线只恢复第一页导致其余 pending 会话长期不可派发
+  while (processed < 50) {
+    const rows = await deps.db.query<{ id: string }>(
+      `SELECT s.id
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.external_session_ref IS NOT NULL
+          AND s.status IN ('interrupted_offline', 'failed')
+          AND p.worker_node_id = $2
+          AND (
+            s.recovery_status = 'pending'
+            OR (s.recovery_status = 'none' AND s.status IN ('interrupted_offline', 'failed'))
+          )
+        ORDER BY s.updated_at ASC
+        LIMIT $1`,
+      [pageSize, activeNodeId]
+    );
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      const dto = await recoverSession(deps, row.id).catch(() => null);
+      processed += 1;
+      if (dto?.status === 'recovered') recovered += 1;
+    }
+    if (rows.length < pageSize) break;
   }
   return recovered;
 }
@@ -304,28 +452,50 @@ export async function abandonRecovery(
   if (existing.recovery_status === 'reset_required') {
     return toRecoveryDto(existing);
   }
-  const summary = await loadRecentSummary(deps.db, sessionId);
-  await deps.db.query(
-    `INSERT INTO code_messages (code_session_id, sender_type, content)
-     VALUES ($1, 'system', $2)`,
-    [
-      sessionId,
-      `已放弃恢复上次原生会话。最近上下文摘要：\n${summary || '（无可用消息）'}`,
-    ]
-  );
-  await deps.db.query(
-    `UPDATE code_sessions
-        SET recovery_status = 'reset_required', recovery_checked_at = NOW(),
-            updated_at = NOW()
-      WHERE id = $1`,
-    [sessionId]
-  );
+  // 摘要先在事务外读取，真正写入时在行锁内复核状态，双端同时放弃只生效一次
+  const summary = await loadRecentSummary(deps.db, sessionId, 4000);
+  const result = await deps.db.withTransaction(async (tx) => {
+    const rows = await tx.query<{
+      id: string;
+      recovery_status: CodeRecoveryStatus;
+    }>(
+      `SELECT id, recovery_status FROM code_sessions WHERE id = $1 FOR UPDATE`,
+      [sessionId]
+    );
+    const row = rows[0];
+    if (!row) return { applied: false as const, dto: null };
+    if (row.recovery_status === 'reset_required') {
+      return { applied: false as const, dto: null };
+    }
+    await tx.query(
+      `UPDATE code_sessions
+          SET recovery_status = 'reset_required', recovery_error = NULL,
+              recovery_batch = recovery_batch + 1,
+              recovery_checked_at = NOW(), updated_at = NOW()
+        WHERE id = $1`,
+      [sessionId]
+    );
+    await tx.query(
+      `INSERT INTO code_messages (code_session_id, sender_type, content)
+       VALUES ($1, 'system', $2)`,
+      [
+        sessionId,
+        `已放弃恢复上次原生会话。最近上下文摘要：\n${summary || '（无可用消息）'}`,
+      ]
+    );
+    return { applied: true as const, dto: null };
+  });
+  if (!result.applied) {
+    return result.dto ? toRecoveryDto(result.dto) : toRecoveryDto(existing);
+  }
   const dto: CodeRecoveryDto = {
     sessionId,
     status: 'reset_required',
     error: null,
     accountHash: null,
     checkedAt: new Date().toISOString(),
+    // R4/S-M03：给前端“放弃并新建”直接带入上下文
+    handoffSummary: summary,
   };
   deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', dto);
   return dto;

@@ -41,6 +41,8 @@ interface CapturedStream {
   sessionId: string;
   kind: string;
   content?: string;
+  runId?: string;
+  clientMsgId?: string;
   payload?: Record<string, unknown>;
 }
 
@@ -135,6 +137,14 @@ async function startHarness() {
               typeof msg.payload.content === 'string'
                 ? msg.payload.content
                 : undefined,
+            runId:
+              typeof msg.payload.runId === 'string'
+                ? msg.payload.runId
+                : undefined,
+            clientMsgId:
+              typeof msg.payload.clientMsgId === 'string'
+                ? msg.payload.clientMsgId
+                : undefined,
             payload:
               msg.payload.payload &&
               typeof msg.payload.payload === 'object'
@@ -165,7 +175,10 @@ async function startHarness() {
   const send = (type: string, payload: Record<string, unknown>) => {
     connections[0]!.send(JSON.stringify({ type, payload }));
   };
-  const runTurn = (sessionId: string) => {
+  const runTurn = (
+    sessionId: string,
+    extra?: Record<string, unknown>
+  ) => {
     send('code.run_turn', {
       sessionId,
       projectId: 'agy-queue-project',
@@ -175,6 +188,7 @@ async function startHarness() {
       workflowSkill: 'none',
       permissionMode: 'full',
       runtimeKind: 'acp',
+      ...extra,
     });
   };
   const close = async () => {
@@ -186,7 +200,7 @@ async function startHarness() {
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 });
   };
 
-  return { streamEvents, state, send, runTurn, close };
+  return { streamEvents, state, send, runTurn, close, runtime };
 }
 
 function queuedEvents(events: CapturedStream[], sessionId: string) {
@@ -306,6 +320,137 @@ describe('B2-2 S4 agy 队列安全停止', () => {
         'B 可完成'
       );
       harness.state.finish.get('B')?.();
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('队满时发送带轮次标识的终态错误，不让会话一直显示运行中', async () => {
+    const harness = await startHarness();
+    try {
+      harness.runTurn('A');
+      await waitFor(
+        () => harness.state.started.includes('A'),
+        'A 开始执行'
+      );
+      for (const id of ['B', 'C', 'D', 'E', 'F']) {
+        harness.runTurn(id, { clientMsgId: `msg-${id}` });
+      }
+      await waitFor(
+        () => queuedEvents(harness.streamEvents, 'F').length > 0,
+        'F 入队'
+      );
+      harness.runTurn('G', { clientMsgId: 'msg-G' });
+      await waitFor(
+        () => hasCode(harness.streamEvents, 'G', 'AGENT_QUEUE_FULL'),
+        'G 收到队满终态'
+      );
+      const terminal = harness.streamEvents.find(
+        (event) =>
+          event.sessionId === 'G' &&
+          event.payload?.code === 'AGENT_QUEUE_FULL'
+      );
+      expect(terminal?.kind).toBe('error');
+      expect(terminal?.runId).toBeTruthy();
+      expect(terminal?.clientMsgId).toBe('msg-G');
+      expect(harness.state.started).not.toContain('G');
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('队首变化后刷新剩余排队项位置', async () => {
+    const harness = await startHarness();
+    try {
+      harness.runTurn('A');
+      await waitFor(
+        () => harness.state.started.includes('A'),
+        'A 开始执行'
+      );
+      harness.runTurn('B');
+      harness.runTurn('C');
+      await waitFor(
+        () =>
+          queuedEvents(harness.streamEvents, 'C').some(
+            (event) => event.payload?.position === 2
+          ),
+        'C 初始排第 2'
+      );
+      harness.send('code.abort_session', { sessionId: 'B' });
+      await waitFor(
+        () =>
+          queuedEvents(harness.streamEvents, 'C').some(
+            (event) =>
+              event.payload?.position === 1 &&
+              event.payload?.queueLength === 1
+          ),
+        'C 位置刷新为第 1'
+      );
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('同一 clientMsgId 重发只补回执，不重复执行', async () => {
+    const harness = await startHarness();
+    try {
+      harness.runTurn('A', { clientMsgId: 'msg-A-once' });
+      await waitFor(
+        () => harness.state.started.includes('A'),
+        'A 开始执行'
+      );
+      harness.runTurn('A', { clientMsgId: 'msg-A-once' });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(
+        harness.state.started.filter((sessionId) => sessionId === 'A')
+      ).toHaveLength(1);
+      await waitFor(
+        () => harness.state.finish.has('A'),
+        'A 可完成'
+      );
+      harness.state.finish.get('A')?.();
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it('排队等待过期后发送终态错误并取消该次任务', async () => {
+    const harness = await startHarness();
+    try {
+      harness.runTurn('A');
+      await waitFor(
+        () => harness.state.started.includes('A'),
+        'A 开始执行'
+      );
+      harness.runTurn('B', { clientMsgId: 'msg-B-expired' });
+      await waitFor(
+        () => queuedEvents(harness.streamEvents, 'B').length > 0,
+        'B 入队'
+      );
+      const client = harness.runtime.client as unknown as {
+        agentTurnQueues: Map<
+          string,
+          Array<{ enqueuedAt: number; clientMsgId?: string | null }>
+        >;
+        pruneAgentQueues(): void;
+      };
+      const queue = client.agentTurnQueues.get('agy');
+      expect(queue).toHaveLength(1);
+      queue![0].enqueuedAt = Date.now() - 11 * 60_000;
+      client.pruneAgentQueues();
+      await waitFor(
+        () => hasCode(harness.streamEvents, 'B', 'AGENT_QUEUE_EXPIRED'),
+        'B 收到过期终态'
+      );
+      const terminal = harness.streamEvents.find(
+        (event) =>
+          event.sessionId === 'B' &&
+          event.payload?.code === 'AGENT_QUEUE_EXPIRED'
+      );
+      expect(terminal?.kind).toBe('error');
+      expect(terminal?.runId).toBeTruthy();
+      expect(terminal?.clientMsgId).toBe('msg-B-expired');
+      expect(harness.state.started).not.toContain('B');
     } finally {
       await harness.close();
     }

@@ -77,6 +77,8 @@ export interface CodeTurnPayloadInput {
   workflowSkill: WorkflowSkillId;
   attachments: CodeAttachmentMetaDto[];
   clientMsgId?: string;
+  /** R1：队列领取租约标识，Worker ack 原样回传，Hub 只确认同批租约 */
+  leaseToken?: string | null;
   handoffSummary?: string;
   /** B2-1：nbot-code MCP 配置；缺省不注入 */
   mcpServers?: unknown[];
@@ -194,5 +196,6 @@ export async function buildCodeRunTurnPayload(
     attachments: input.attachments,
     handoffSummary: input.handoffSummary,
     clientMsgId: input.clientMsgId,
+    ...(input.leaseToken ? { leaseToken: input.leaseToken } : {}),
   };
 }

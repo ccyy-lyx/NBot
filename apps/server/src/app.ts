@@ -450,10 +450,8 @@ export async function createApp(
     await codeSendDispatcher.dispatchNext(sessionId);
   };
   workerHub.hooks.onWorkerOnline = async () => {
-    await codeSendDispatcher.dispatchAllIdle();
-    await subagentOrchestrator.reconcile();
-    // B2-4：尽力恢复上次中断的原生会话；单会话 90 秒超时，失败不自动新建
-    void recoverPendingSessions({
+    // R1/S-B07：Worker 上线必须先完成恢复门禁对账，再派发队列，避免旧会话先跑后恢复
+    await recoverPendingSessions({
       db: dbContext,
       workerHub,
       clientHub,
@@ -467,6 +465,8 @@ export async function createApp(
         '原生会话恢复对账失败'
       );
     });
+    await codeSendDispatcher.dispatchAllIdle();
+    await subagentOrchestrator.reconcile();
   };
   codeSendDispatcher.start();
   void subagentOrchestrator.reconcile().catch((err) => {
