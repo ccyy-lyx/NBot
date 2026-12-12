@@ -235,6 +235,12 @@ export async function readLinkContent(url: string): Promise<LinkContent> {
  * 读取用户消息里的链接，返回可直接拼进系统提示的不可信资料块。
  * 任何一条失败都跳过，不阻塞聊天。
  */
+export function parseLocalFileCommand(text: string): string | null {
+  const match = text.trim().match(/^\/(?:read|读取)\s+(.+)$/i);
+  const target = match?.[1]?.trim();
+  return target ? target : null;
+}
+
 export async function buildLinkContext(userText: string): Promise<string> {
   const urls = extractHttpUrls(userText);
   if (urls.length === 0) return '';

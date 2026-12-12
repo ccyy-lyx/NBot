@@ -1625,6 +1625,40 @@ export class WorkerClient {
         return;
       }
 
+      if (method === 'chat.read_file') {
+        try {
+          const target = this.pathGuard.assertAuthorized(
+            String(params.path ?? '')
+          );
+          const stat = await fs.promises.stat(target);
+          if (!stat.isFile()) throw new Error('不是普通文件');
+          if (stat.size > 200 * 1024) {
+            throw new Error('文件超过 200KB，暂不读取');
+          }
+          const content = await fs.promises.readFile(target, 'utf8');
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: true,
+            data: {
+              path: target,
+              content: content.slice(0, 200_000),
+              truncated: content.length > 200_000,
+            },
+          });
+        } catch (error) {
+          this.sendRaw({
+            type: 'rpc.response',
+            reqId,
+            ok: false,
+            error: `读取本机文件失败：${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          });
+        }
+        return;
+      }
+
       if (method === 'code.context_scan') {
         try {
           const cwd = this.pathGuard.assertAuthorized(

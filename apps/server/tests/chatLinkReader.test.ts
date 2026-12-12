@@ -4,6 +4,7 @@ import {
   extractHttpUrls,
   htmlToReadableText,
   isPrivateAddress,
+  parseLocalFileCommand,
   readLinkContent,
 } from '../src/services/chatLinkReader.js';
 
@@ -18,6 +19,13 @@ describe('B1-3 网页/文档读取', () => {
         '看 https://example.com/a，和 http://example.com/b。重复 https://example.com/a'
       )
     ).toEqual(['https://example.com/a', 'http://example.com/b']);
+  });
+
+  it('解析主人只读文件命令', () => {
+    expect(parseLocalFileCommand('/read D:/notes.txt')).toBe('D:/notes.txt');
+    expect(parseLocalFileCommand('/读取  ./README.md')).toBe('./README.md');
+    expect(parseLocalFileCommand('普通消息 /read x')).toBeNull();
+    expect(parseLocalFileCommand('/read')).toBeNull();
   });
 
   it('识别内网与元数据地址', () => {

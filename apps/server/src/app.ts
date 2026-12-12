@@ -403,6 +403,18 @@ export async function createApp(
     graceMs: options.workerGraceMs,
   });
   workerHub.registerRoute(app);
+  chatHooks.readLocalFile = async ({ path }) => {
+    if (!workerHub.isOnline()) return null;
+    try {
+      return await workerHub.callWorkerRpc<{
+        path: string;
+        content: string;
+        truncated: boolean;
+      }>('chat.read_file', { path });
+    } catch {
+      return null;
+    }
+  };
   const codeRoutesOptions: CodeRoutesOptions = {};
   const backupNotifier = new BackupNotifier({
     dbContext,
