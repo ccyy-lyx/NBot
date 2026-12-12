@@ -1,0 +1,861 @@
+/**
+ * Code 子智能体编排（apps/server）
+ * 职责：
+ * 1) 创建父子会话与子任务运行记录；
+ * 2) 只读并行 / 可写串行派发；
+ * 3) 父会话等待、子任务终态结算、结果回灌与自动唤醒；
+ * 4) 级联停止与 Worker 掉线结算。
+ */
+import type {
+  CodePermissionMode,
+  CodeSubagentRunDto,
+  CodeSubagentStatus,
+} from '@nbot/shared';
+import type { DbContext } from '../db/index.js';
+import { AppError } from '../lib/errors.js';
+import {
+  buildCodeRunTurnPayload,
+  type CodeTurnSessionRow,
+} from './codeTurnContext.js';
+
+export interface SubagentLimits {
+  maxDepth: number;
+  maxTotal: number;
+  maxReadonlyParallel: number;
+  maxWritableParallel: number;
+  timeoutMs: number;
+}
+
+export interface SubagentOrchestratorDeps {
+  db: DbContext;
+  workerHub: {
+    isOnline(): boolean;
+    getActiveNodeId(): string | null;
+    sendToWorker(type: string, payload: Record<string, unknown>): void;
+  };
+  clientHub: {
+    broadcastToRole(role: 'owner', type: string, payload: unknown): void;
+  };
+  logger: {
+    warn(obj: Record<string, unknown>, message?: string): void;
+    error(obj: Record<string, unknown>, message?: string): void;
+  };
+  limits?: Partial<SubagentLimits>;
+}
+
+export interface CreateDelegatedTaskInput {
+  parentSessionId: string;
+  parentClientMsgId?: string | null;
+  parentRunId?: string | null;
+  prompt: string;
+  title?: string;
+  permissionMode?: CodePermissionMode;
+  modelId?: string | null;
+  reasoningEffort?: string | null;
+  idempotencyKey: string;
+  delegatedFrom?: Record<string, unknown>;
+}
+
+interface SessionRow extends CodeTurnSessionRow {
+  title: string;
+  depth: number | string;
+  root_session_id: string | null;
+  parent_session_id: string | null;
+}
+
+interface SubagentRow extends Record<string, unknown> {
+  id: string;
+  parent_session_id: string;
+  child_session_id: string;
+  parent_run_id: string | null;
+  child_run_id: string | null;
+  title: string;
+  prompt: string;
+  status: CodeSubagentStatus;
+  permission_mode: CodePermissionMode;
+  writable: boolean;
+  awaited: boolean;
+  result_summary: string | null;
+  error_reason: string | null;
+  started_at: Date | string | null;
+  ended_at: Date | string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+const PERMISSION_RANK: Record<CodePermissionMode, number> = {
+  readonly: 0,
+  approval: 1,
+  full: 2,
+};
+
+function minPermission(
+  parent: CodePermissionMode,
+  requested: CodePermissionMode | undefined
+): CodePermissionMode {
+  if (!requested) return parent;
+  return PERMISSION_RANK[requested] <= PERMISSION_RANK[parent]
+    ? requested
+    : parent;
+}
+
+function toIso(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+function toSubagentRunDto(row: SubagentRow): CodeSubagentRunDto {
+  return {
+    id: row.id,
+    parentSessionId: row.parent_session_id,
+    childSessionId: row.child_session_id,
+    parentRunId: row.parent_run_id,
+    childRunId: row.child_run_id,
+    title: row.title,
+    prompt: row.prompt,
+    status: row.status,
+    permissionMode: row.permission_mode,
+    writable: Boolean(row.writable),
+    awaited: Boolean(row.awaited),
+    resultSummary: row.result_summary,
+    errorReason: row.error_reason,
+    startedAt: toIso(row.started_at),
+    endedAt: toIso(row.ended_at),
+    createdAt: toIso(row.created_at) ?? new Date(0).toISOString(),
+    updatedAt: toIso(row.updated_at) ?? new Date(0).toISOString(),
+  };
+}
+
+/**
+ * 子智能体编排服务。同一父会话的派发/结算串行，避免重复唤醒。
+ */
+export class SubagentOrchestrator {
+  private readonly db: DbContext;
+  private readonly workerHub: SubagentOrchestratorDeps['workerHub'];
+  private readonly clientHub: SubagentOrchestratorDeps['clientHub'];
+  private readonly logger: SubagentOrchestratorDeps['logger'];
+  private readonly limits: SubagentLimits;
+  private readonly chains = new Map<string, Promise<void>>();
+
+  constructor(deps: SubagentOrchestratorDeps) {
+    this.db = deps.db;
+    this.workerHub = deps.workerHub;
+    this.clientHub = deps.clientHub;
+    this.logger = deps.logger;
+    this.limits = {
+      maxDepth: 2,
+      maxTotal: 10,
+      maxReadonlyParallel: 3,
+      maxWritableParallel: 1,
+      timeoutMs: 30 * 60_000,
+      ...deps.limits,
+    };
+  }
+
+  /** 创建子会话与子任务；同一幂等键返回已有记录 */
+  async createDelegatedTask(
+    input: CreateDelegatedTaskInput
+  ): Promise<{ run: CodeSubagentRunDto; childSessionId: string }> {
+    const prompt = input.prompt.trim();
+    if (!prompt) {
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_ERROR',
+        message: 'Subagent prompt is blank',
+        userMessage: '子任务内容不能为空',
+      });
+    }
+    const title = (input.title?.trim() || prompt.slice(0, 40)).slice(0, 120);
+    const created = await this.db.withTransaction(async (tx) => {
+      const parentRows = await tx.query<SessionRow & Record<string, unknown>>(
+        `SELECT s.id, s.project_id, p.worker_node_id, p.abs_path AS project_abs_path,
+                s.agent_id, s.title, s.active_workflow_skill, s.status,
+                s.external_session_ref, s.permission_mode, s.model_id,
+                s.reasoning_effort, s.model_options, s.runtime_kind,
+                s.workflow_mode, s.web_search_mode, s.archived_at,
+                s.stop_requested_at, s.active_run_id, s.depth,
+                s.parent_session_id, s.root_session_id
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+          WHERE s.id = $1
+          FOR UPDATE OF s`,
+        [input.parentSessionId]
+      );
+      const parent = parentRows[0];
+      if (!parent) {
+        throw new AppError({
+          statusCode: 404,
+          code: 'NOT_FOUND',
+          message: `Code session ${input.parentSessionId} not found`,
+          userMessage: '未找到父会话',
+        });
+      }
+      if (parent.archived_at) {
+        throw new AppError({
+          statusCode: 409,
+          code: 'VALIDATION_ERROR',
+          message: 'Parent session is archived',
+          userMessage: '父会话已归档，不能派生子任务',
+        });
+      }
+      if (parent.status !== 'running') {
+        throw new AppError({
+          statusCode: 409,
+          code: 'SESSION_BUSY',
+          message: `Parent session is ${parent.status}`,
+          userMessage: '父会话当前不在执行中，无法派生子任务',
+        });
+      }
+      if (Number(parent.depth ?? 0) >= this.limits.maxDepth) {
+        throw new AppError({
+          statusCode: 409,
+          code: 'VALIDATION_ERROR',
+          message: 'Subagent depth limit reached',
+          userMessage: `子任务最多支持 ${this.limits.maxDepth} 层`,
+        });
+      }
+
+      const existing = await tx.query<SubagentRow>(
+        `SELECT * FROM code_subagent_runs WHERE idempotency_key = $1`,
+        [input.idempotencyKey]
+      );
+      if (existing[0]) {
+        return {
+          run: toSubagentRunDto(existing[0]),
+          childSessionId: existing[0].child_session_id,
+        };
+      }
+
+      const countRows = await tx.query<{ cnt: string | number }>(
+        `SELECT COUNT(*) AS cnt FROM code_subagent_runs WHERE parent_session_id = $1`,
+        [input.parentSessionId]
+      );
+      if (Number(countRows[0]?.cnt ?? 0) >= this.limits.maxTotal) {
+        throw new AppError({
+          statusCode: 409,
+          code: 'VALIDATION_ERROR',
+          message: 'Subagent total limit reached',
+          userMessage: `同一父会话最多派发 ${this.limits.maxTotal} 个子任务`,
+        });
+      }
+
+      const childPermission = minPermission(
+        parent.permission_mode,
+        input.permissionMode
+      );
+      const writable = childPermission !== 'readonly';
+      const delegatedFrom = {
+        parentSessionId: parent.id,
+        parentClientMsgId: input.parentClientMsgId ?? null,
+        parentRunId: input.parentRunId ?? null,
+        trigger: 'delegate_task',
+        ...(input.delegatedFrom ?? {}),
+      };
+
+      const childRows = await tx.query<SessionRow & Record<string, unknown>>(
+        `INSERT INTO code_sessions
+           (project_id, agent_id, title, status, permission_mode,
+            requested_permission_mode, effective_permission_mode,
+            model_id, reasoning_effort, model_options,
+            runtime_kind, runtime_impl, provider_meta,
+            workflow_mode, web_search_mode, capability_snapshot,
+            parent_session_id, root_session_id, relationship_to_parent,
+            delegated_from, depth)
+         SELECT s.project_id, s.agent_id, $2, 'idle', $3, $3, $3,
+                COALESCE($4, s.model_id), COALESCE($5, s.reasoning_effort),
+                s.model_options, s.runtime_kind, s.runtime_impl, s.provider_meta,
+                s.workflow_mode, s.web_search_mode, s.capability_snapshot,
+                s.id, COALESCE(s.root_session_id, s.id), 'subagent',
+                $6::jsonb, s.depth + 1
+           FROM code_sessions s
+          WHERE s.id = $1
+          RETURNING id, project_id, agent_id,
+                    title, active_workflow_skill, status, external_session_ref,
+                    permission_mode, model_id, reasoning_effort, model_options,
+                    runtime_kind, workflow_mode, web_search_mode, archived_at,
+                    stop_requested_at, active_run_id, depth,
+                    parent_session_id, root_session_id`,
+        [
+          parent.id,
+          title,
+          childPermission,
+          input.modelId ?? null,
+          input.reasoningEffort ?? null,
+          JSON.stringify(delegatedFrom),
+        ]
+      );
+      const child = childRows[0];
+      if (!child) {
+        throw new AppError({
+          statusCode: 500,
+          code: 'INTERNAL_ERROR',
+          message: 'Failed to create child session',
+          userMessage: '创建子会话失败，请稍后重试',
+        });
+      }
+
+      const runRows = await tx.query<SubagentRow>(
+        `INSERT INTO code_subagent_runs
+           (parent_session_id, child_session_id, parent_run_id, title, prompt,
+            status, permission_mode, writable, awaited, delegated_from, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7, TRUE, $8::jsonb, $9)
+         RETURNING *`,
+        [
+          parent.id,
+          child.id,
+          input.parentRunId ?? null,
+          title,
+          prompt,
+          childPermission,
+          writable,
+          JSON.stringify(delegatedFrom),
+          input.idempotencyKey,
+        ]
+      );
+      const run = runRows[0];
+      const notice = `已派生子任务《${title}》${
+        writable ? '（可写，将串行执行）' : '（只读）'
+      }`;
+      await tx.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id)
+         VALUES ($1, 'system', $2, $3)
+         ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
+        [parent.id, notice, `subagent-created:${run.id}`]
+      );
+      return { run: toSubagentRunDto(run), childSessionId: child.id };
+    });
+
+    this.clientHub.broadcastToRole('owner', 'code.subagent.updated', {
+      parentSessionId: created.run.parentSessionId,
+      run: created.run,
+    });
+    void this.dispatchReadyChildren(created.run.parentSessionId).catch(
+      () => undefined
+    );
+    return created;
+  }
+
+  /** 派发当前满足条件的 queued 子任务 */
+  async dispatchReadyChildren(parentSessionId: string): Promise<number> {
+    if (!this.workerHub.isOnline()) return 0;
+    return this.withParentLock(parentSessionId, async () => {
+      const parentRows = await this.db.query<{ status: string }>(
+        `SELECT status FROM code_sessions WHERE id = $1`,
+        [parentSessionId]
+      );
+      const parentStatus = parentRows[0]?.status;
+      if (!parentStatus) return 0;
+      const runs = await this.db.query<SubagentRow>(
+        `SELECT * FROM code_subagent_runs
+          WHERE parent_session_id = $1 AND status = 'queued'
+          ORDER BY created_at ASC`,
+        [parentSessionId]
+      );
+      if (runs.length === 0) return 0;
+
+      const activeRows = await this.db.query<{
+        writable: boolean;
+        status: string;
+        cnt: string | number;
+      }>(
+        `SELECT writable, status, COUNT(*) AS cnt
+           FROM code_subagent_runs
+          WHERE parent_session_id = $1
+            AND status IN ('running', 'waiting_approval', 'waiting_question')
+          GROUP BY writable, status`,
+        [parentSessionId]
+      );
+      let readonlyRunning = 0;
+      let writableRunning = 0;
+      for (const row of activeRows) {
+        const count = Number(row.cnt);
+        if (row.writable) writableRunning += count;
+        else readonlyRunning += count;
+      }
+
+      let dispatched = 0;
+      for (const run of runs) {
+        const writable = Boolean(run.writable);
+        if (writable) {
+          if (parentStatus === 'running' || parentStatus === 'waiting_approval') {
+            continue;
+          }
+          if (writableRunning >= this.limits.maxWritableParallel) continue;
+        } else if (readonlyRunning >= this.limits.maxReadonlyParallel) {
+          continue;
+        }
+        const ok = await this.dispatchOne(run);
+        if (!ok) continue;
+        dispatched += 1;
+        if (writable) writableRunning += 1;
+        else readonlyRunning += 1;
+      }
+      return dispatched;
+    });
+  }
+
+  /** Worker 轮次终态：先结算子会话，再处理父会话等待/唤醒 */
+  async onTurnTerminal(
+    sessionId: string,
+    kind: 'done' | 'error'
+  ): Promise<void> {
+    const childRows = await this.db.query<SubagentRow>(
+      `SELECT * FROM code_subagent_runs
+        WHERE child_session_id = $1
+          AND status IN ('running', 'waiting_approval', 'waiting_question')
+        ORDER BY created_at DESC LIMIT 1`,
+      [sessionId]
+    );
+    if (childRows[0]) {
+      await this.settleChild(childRows[0], kind);
+    }
+    const parentRows = await this.db.query<{ id: string }>(
+      `SELECT id FROM code_subagent_runs WHERE parent_session_id = $1 LIMIT 1`,
+      [sessionId]
+    );
+    if (parentRows[0]) {
+      await this.onParentTurnTerminal(sessionId, kind);
+    }
+  }
+
+  async onParentTurnTerminal(
+    parentSessionId: string,
+    kind: 'done' | 'error'
+  ): Promise<void> {
+    if (kind === 'error') {
+      await this.cancelChildren(parentSessionId);
+      return;
+    }
+    const activeRows = await this.db.query<{ cnt: string | number }>(
+      `SELECT COUNT(*) AS cnt FROM code_subagent_runs
+        WHERE parent_session_id = $1 AND awaited = TRUE
+          AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')`,
+      [parentSessionId]
+    );
+    const activeCount = Number(activeRows[0]?.cnt ?? 0);
+    if (activeCount > 0) {
+      await this.db.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent', updated_at = NOW()
+          WHERE id = $1 AND status NOT IN ('aborted', 'interrupted_offline')`,
+        [parentSessionId]
+      );
+      await this.dispatchReadyChildren(parentSessionId);
+      this.broadcastStatus(parentSessionId, 'waiting_subagent');
+      return;
+    }
+    await this.maybeWakeParent(parentSessionId);
+  }
+
+  /** 停父会话时取消全部未终态子任务 */
+  async cancelChildren(parentSessionId: string): Promise<number> {
+    const rows = await this.db.query<SubagentRow>(
+      `SELECT * FROM code_subagent_runs
+        WHERE parent_session_id = $1
+          AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
+        ORDER BY created_at ASC`,
+      [parentSessionId]
+    );
+    let canceled = 0;
+    for (const run of rows) {
+      if (await this.cancelRun(run, '父会话已停止')) canceled += 1;
+    }
+    return canceled;
+  }
+
+  /** 停单个子会话 */
+  async cancelChildSession(childSessionId: string): Promise<boolean> {
+    const rows = await this.db.query<SubagentRow>(
+      `SELECT * FROM code_subagent_runs
+        WHERE child_session_id = $1
+          AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
+        ORDER BY created_at DESC LIMIT 1`,
+      [childSessionId]
+    );
+    return rows[0] ? this.cancelRun(rows[0], '用户停止') : false;
+  }
+
+  /** Worker 掉线：所有活动子任务置中断，父会话置失败并写提示 */
+  async onWorkerOffline(nodeId: string | null): Promise<void> {
+    const rows = await this.db.query<SubagentRow>(
+      `SELECT r.* FROM code_subagent_runs r
+        JOIN code_sessions s ON s.id = r.child_session_id
+        JOIN authorized_projects p ON p.id = s.project_id
+       WHERE r.status IN ('running', 'waiting_approval', 'waiting_question')
+         ${nodeId ? 'AND p.worker_node_id = $1' : ''}`,
+      nodeId ? [nodeId] : []
+    );
+    for (const run of rows) {
+      await this.db.query(
+        `UPDATE code_subagent_runs
+            SET status = 'interrupted_offline', error_reason = '主力电脑掉线，子任务中断',
+                ended_at = NOW(), updated_at = NOW()
+          WHERE id = $1 AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')`,
+        [run.id]
+      );
+      await this.db.query(
+        `UPDATE code_sessions
+            SET status = 'interrupted_offline', updated_at = NOW()
+          WHERE id = $1 AND status NOT IN ('idle', 'failed', 'aborted')`,
+        [run.child_session_id]
+      );
+      await this.appendParentNotice(
+        run,
+        `子任务《${run.title}》因主力电脑掉线中断`
+      );
+      await this.db.query(
+        `UPDATE code_sessions
+            SET status = 'failed', updated_at = NOW()
+          WHERE id = $1 AND status = 'waiting_subagent'`,
+        [run.parent_session_id]
+      );
+      this.broadcast(
+        { ...run, status: 'interrupted_offline' },
+        run.parent_session_id
+      );
+    }
+  }
+
+  async listSubagents(parentSessionId: string): Promise<CodeSubagentRunDto[]> {
+    const rows = await this.db.query<SubagentRow>(
+      `SELECT * FROM code_subagent_runs
+        WHERE parent_session_id = $1
+        ORDER BY created_at ASC`,
+      [parentSessionId]
+    );
+    return rows.map(toSubagentRunDto);
+  }
+
+  private async dispatchOne(run: SubagentRow): Promise<boolean> {
+    const claimed = await this.db.query<SubagentRow>(
+      `UPDATE code_subagent_runs
+          SET status = 'running', started_at = COALESCE(started_at, NOW()),
+              updated_at = NOW()
+        WHERE id = $1 AND status = 'queued'
+        RETURNING *`,
+      [run.id]
+    );
+    if (!claimed[0]) return false;
+    const child = await this.loadSession(claimed[0].child_session_id);
+    if (!child) {
+      await this.failRun(claimed[0], '子会话不存在');
+      return false;
+    }
+    try {
+      await this.db.query(
+        `INSERT INTO code_messages
+           (code_session_id, sender_type, workflow_skill, workflow_mode, content, client_msg_id)
+         VALUES ($1, 'owner', $2, $3, $4, $5)
+         ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
+        [
+          child.id,
+          child.active_workflow_skill,
+          child.workflow_mode ?? 'nbot',
+          claimed[0].prompt,
+          `subagent-run:${claimed[0].id}`,
+        ]
+      );
+      await this.db.query(
+        `UPDATE code_sessions SET status = 'running', updated_at = NOW() WHERE id = $1`,
+        [child.id]
+      );
+      const payload = await buildCodeRunTurnPayload(this.db, child, {
+        content: claimed[0].prompt,
+        workflowSkill: child.active_workflow_skill,
+        attachments: [],
+        clientMsgId: `subagent-run:${claimed[0].id}`,
+      });
+      this.workerHub.sendToWorker('code.run_turn', payload);
+      this.broadcast(claimed[0], claimed[0].parent_session_id);
+      return true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message.slice(0, 1000) : '派发失败';
+      await this.db.query(
+        `UPDATE code_subagent_runs
+            SET status = 'queued', error_reason = $2, updated_at = NOW()
+          WHERE id = $1 AND status = 'running'`,
+        [claimed[0].id, message]
+      );
+      await this.db.query(
+        `UPDATE code_sessions SET status = 'idle', updated_at = NOW()
+          WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
+        [child.id]
+      );
+      this.logger.warn(
+        { parentSessionId: run.parent_session_id, runId: run.id, err: message },
+        '子任务派发失败'
+      );
+      return false;
+    }
+  }
+
+  private async settleChild(
+    run: SubagentRow,
+    kind: 'done' | 'error'
+  ): Promise<void> {
+    const child = await this.loadSession(run.child_session_id);
+    if (!child) return;
+    const messageRows = await this.db.query<{ content: string }>(
+      `SELECT content FROM code_messages
+        WHERE code_session_id = $1 AND sender_type = $2
+        ORDER BY created_at DESC LIMIT 1`,
+      [run.child_session_id, kind === 'done' ? 'agent' : 'system']
+    );
+    const summary =
+      kind === 'done'
+        ? (messageRows[0]?.content ?? '').slice(0, 4000)
+        : null;
+    const errorReason =
+      kind === 'error'
+        ? (messageRows[0]?.content ?? '子任务执行失败').slice(0, 2000)
+        : null;
+    const status: CodeSubagentStatus = kind === 'done' ? 'done' : 'failed';
+    const updated = await this.db.query<SubagentRow>(
+      `UPDATE code_subagent_runs
+          SET status = $2, result_summary = COALESCE($3, result_summary),
+              error_reason = COALESCE($4, error_reason), ended_at = NOW(),
+              updated_at = NOW()
+        WHERE id = $1
+          AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
+        RETURNING *`,
+      [run.id, status, summary, errorReason]
+    );
+    if (!updated[0]) return;
+    await this.appendParentNotice(
+      updated[0],
+      status === 'done'
+        ? `子任务《${updated[0].title}》已完成${summary ? `：${summary.slice(0, 500)}` : ''}`
+        : `子任务《${updated[0].title}》失败：${errorReason ?? '未知原因'}`
+    );
+    this.broadcast(updated[0], updated[0].parent_session_id);
+    this.clientHub.broadcastToRole('owner', 'code.subagent.completed', {
+      parentSessionId: updated[0].parent_session_id,
+      childSessionId: updated[0].child_session_id,
+      status,
+      summary: summary ?? errorReason,
+    });
+    await this.dispatchReadyChildren(updated[0].parent_session_id);
+    await this.maybeWakeParent(updated[0].parent_session_id);
+  }
+
+  private async maybeWakeParent(parentSessionId: string): Promise<void> {
+    await this.withParentLock(parentSessionId, () =>
+      this.maybeWakeParentLocked(parentSessionId)
+    );
+  }
+
+  private async maybeWakeParentLocked(
+    parentSessionId: string
+  ): Promise<void> {
+    const pendingRows = await this.db.query<{ cnt: string | number }>(
+      `SELECT COUNT(*) AS cnt FROM code_subagent_runs
+        WHERE parent_session_id = $1 AND awaited = TRUE
+          AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')`,
+      [parentSessionId]
+    );
+    if (Number(pendingRows[0]?.cnt ?? 0) > 0) return;
+    const runs = await this.db.query<SubagentRow>(
+      `SELECT * FROM code_subagent_runs
+        WHERE parent_session_id = $1 AND awaited = TRUE
+        ORDER BY created_at ASC`,
+      [parentSessionId]
+    );
+    if (runs.length === 0) return;
+    const parent = await this.loadSession(parentSessionId);
+    if (!parent) return;
+    if (parent.status !== 'waiting_subagent' && parent.status !== 'idle') {
+      return;
+    }
+    const batchHash = this.batchHash(runs.map((run) => run.id));
+    const clientMsgId = `subagent-wake:${batchHash}`;
+    const existing = await this.db.query<{ id: string }>(
+      `SELECT id FROM code_messages
+        WHERE code_session_id = $1 AND client_msg_id = $2 LIMIT 1`,
+      [parentSessionId, clientMsgId]
+    );
+    if (existing[0]) return;
+    const summary = runs
+      .map((run) => {
+        const result =
+          run.status === 'done'
+            ? run.result_summary?.slice(0, 800) ?? '已完成'
+            : `未完成（${run.status}）：${run.error_reason ?? '无详情'}`;
+        return `- 《${run.title}》${result}`;
+      })
+      .join('\n');
+    const prompt = `以下是子任务结果，请向用户总结并继续原任务；不要重复执行已完成的子任务。\n\n${summary}`;
+    const notice = `子任务已全部结束，正在唤醒父会话；\n${summary}`;
+    try {
+      await this.db.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id)
+         VALUES ($1, 'system', $2, $3)
+         ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
+        [parentSessionId, notice, clientMsgId]
+      );
+      await this.db.query(
+        `UPDATE code_sessions SET status = 'running', updated_at = NOW()
+          WHERE id = $1 AND status IN ('waiting_subagent', 'idle')`,
+        [parentSessionId]
+      );
+      const payload = await buildCodeRunTurnPayload(this.db, parent, {
+        content: prompt,
+        workflowSkill: parent.active_workflow_skill,
+        attachments: [],
+        clientMsgId,
+      });
+      this.workerHub.sendToWorker('code.run_turn', payload);
+      await this.db.query(
+        `UPDATE code_subagent_runs SET awaited = FALSE, updated_at = NOW()
+          WHERE parent_session_id = $1 AND awaited = TRUE`,
+        [parentSessionId]
+      );
+      this.broadcastStatus(parentSessionId, 'running');
+    } catch (err) {
+      this.logger.warn(
+        {
+          parentSessionId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        '父会话唤醒失败'
+      );
+      await this.db.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent', updated_at = NOW()
+          WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
+        [parentSessionId]
+      );
+    }
+  }
+
+  private async cancelRun(run: SubagentRow, reason: string): Promise<boolean> {
+    const updated = await this.db.query<SubagentRow>(
+      `UPDATE code_subagent_runs
+          SET status = 'canceled', error_reason = $2, ended_at = NOW(), updated_at = NOW()
+        WHERE id = $1
+          AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
+        RETURNING *`,
+      [run.id, reason]
+    );
+    if (!updated[0]) return false;
+    await this.db.query(
+      `UPDATE code_sessions SET status = 'aborted', updated_at = NOW()
+        WHERE id = $1 AND status NOT IN ('idle', 'failed')`,
+      [run.child_session_id]
+    );
+    if (this.workerHub.isOnline()) {
+      try {
+        this.workerHub.sendToWorker('code.abort_session', {
+          sessionId: run.child_session_id,
+        });
+      } catch {
+        // 瞬时离线由掉线结算兜底
+      }
+    }
+    await this.appendParentNotice(
+      updated[0],
+      `子任务《${updated[0].title}》已取消：${reason}`
+    );
+    this.broadcast(updated[0], updated[0].parent_session_id);
+    return true;
+  }
+
+  private async failRun(run: SubagentRow, reason: string): Promise<void> {
+    await this.db.query(
+      `UPDATE code_subagent_runs
+          SET status = 'failed', error_reason = $2, ended_at = NOW(), updated_at = NOW()
+        WHERE id = $1
+          AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')`,
+      [run.id, reason]
+    );
+    await this.appendParentNotice(run, `子任务《${run.title}》失败：${reason}`);
+  }
+
+  private async appendParentNotice(
+    run: SubagentRow,
+    content: string
+  ): Promise<void> {
+    await this.db
+      .query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id)
+         VALUES ($1, 'system', $2, $3)
+         ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
+        [
+          run.parent_session_id,
+          content,
+          `subagent-notice:${run.id}:${this.batchHash([content])}`,
+        ]
+      )
+      .catch(() => undefined);
+  }
+
+  private async loadSession(
+    sessionId: string
+  ): Promise<CodeTurnSessionRow | null> {
+    const rows = await this.db.query<CodeTurnSessionRow & Record<string, unknown>>(
+      `SELECT s.id, s.project_id, p.worker_node_id, p.abs_path AS project_abs_path,
+              s.agent_id, s.active_workflow_skill, s.status, s.external_session_ref,
+              s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
+              s.runtime_kind, s.workflow_mode, s.web_search_mode,
+              s.archived_at, s.stop_requested_at, s.active_run_id
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.id = $1`,
+      [sessionId]
+    );
+    return rows[0] ?? null;
+  }
+
+  private batchHash(ids: string[]): string {
+    const text = [...ids].sort().join(',');
+    let hash = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+    }
+    return hash.toString(16).padStart(8, '0');
+  }
+
+  private broadcast(run: SubagentRow, parentSessionId: string): void {
+    this.clientHub.broadcastToRole('owner', 'code.subagent.updated', {
+      parentSessionId,
+      run: toSubagentRunDto(run),
+    });
+  }
+
+  private broadcastStatus(sessionId: string, status: string): void {
+    this.clientHub.broadcastToRole('owner', 'code.session.status', {
+      sessionId,
+      status,
+    });
+  }
+
+  private async withParentLock<T>(
+    parentSessionId: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const previous = this.chains.get(parentSessionId) ?? Promise.resolve();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const current = previous.then(() => gate);
+    this.chains.set(
+      parentSessionId,
+      current.then(
+        () => undefined,
+        () => undefined
+      )
+    );
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      const tracked = this.chains.get(parentSessionId);
+      if (tracked) {
+        void tracked.then(() => {
+          if (this.chains.get(parentSessionId) === tracked) {
+            this.chains.delete(parentSessionId);
+          }
+        });
+      }
+    }
+  }
+}

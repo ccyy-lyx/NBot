@@ -41,6 +41,7 @@ import {
   type CodeQueuedSendDto,
   type CodeSessionDto,
   type CodeSessionStatus,
+  type CodeSubagentRunDto,
   type CodeStreamEventDto,
   type CodeStreamReplayDto,
   type CodeWebSearchMode,
@@ -53,6 +54,7 @@ import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
+import type { SubagentOrchestrator } from '../services/subagentOrchestrator.js';
 import {
   buildCodeRunTurnPayload,
   getMcpPolicy,
@@ -634,6 +636,8 @@ export interface CodeRoutesOptions {
   onSessionAborted?: (sessionId: string) => Promise<void>;
   /** B2-5：Hub 侧队列自动派活；未注入时保持旧行为 */
   dispatcher?: CodeSendDispatcher;
+  /** B2-1：子智能体编排；未注入时不提供子任务能力 */
+  subagentOrchestrator?: SubagentOrchestrator;
 }
 
 export function registerCodeRoutes(
@@ -1044,6 +1048,108 @@ export function registerCodeRoutes(
         projectId ? [projectId] : []
       );
       return createSuccess({ items: rows.map(toSessionDto) });
+    }
+  );
+
+  // B2-1：父会话的子任务列表与血缘（子会话不进主列表，但可直达）
+  app.get(
+    '/api/v1/code/sessions/:id/subagents',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const exists = await dbContext.query<{ id: string }>(
+        `SELECT id FROM code_sessions WHERE id = $1`,
+        [id]
+      );
+      if (!exists[0]) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      const items = options.subagentOrchestrator
+        ? await options.subagentOrchestrator.listSubagents(id)
+        : [];
+      return createSuccess({ items });
+    }
+  );
+
+  app.get(
+    '/api/v1/code/sessions/:id/lineage',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      const parentRows = await dbContext.query<
+        SessionJoinedRow & Record<string, unknown>
+      >(
+        `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name,
+                p.abs_path AS project_abs_path, s.agent_id, s.title,
+                s.active_workflow_skill, s.workflow_mode, s.web_search_mode,
+                s.capability_snapshot, s.status, s.external_session_ref,
+                s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
+                s.agent_switched_at, s.runtime_kind, s.runtime_impl, s.provider_meta,
+                s.requested_permission_mode, s.effective_permission_mode,
+                s.archived_at, s.stop_requested_at, s.parent_session_id,
+                s.root_session_id, s.relationship_to_parent, s.depth,
+                s.created_at, s.updated_at
+           FROM code_sessions s
+           JOIN authorized_projects p ON p.id = s.project_id
+          WHERE s.id = $1`,
+        [id]
+      );
+      const parent = parentRows[0];
+      if (!parent) {
+        throw new AppError({
+          statusCode: 404,
+          code: ErrorCode.NOT_FOUND,
+          message: `Code session ${id} not found`,
+          userMessage: '未找到该 Code 会话',
+        });
+      }
+      const children = options.subagentOrchestrator
+        ? await options.subagentOrchestrator.listSubagents(id)
+        : [];
+      const grandchildren: CodeSubagentRunDto[] = [];
+      if (children.length > 0) {
+        const childIds = children.map((child) => child.childSessionId);
+        const rows = await dbContext.query<Record<string, unknown>>(
+          `SELECT * FROM code_subagent_runs
+            WHERE parent_session_id = ANY($1::uuid[])
+            ORDER BY created_at ASC`,
+          [childIds]
+        );
+        for (const row of rows) {
+          grandchildren.push({
+            id: String(row.id),
+            parentSessionId: String(row.parent_session_id),
+            childSessionId: String(row.child_session_id),
+            parentRunId: (row.parent_run_id as string | null) ?? null,
+            childRunId: (row.child_run_id as string | null) ?? null,
+            title: String(row.title),
+            prompt: String(row.prompt),
+            status: row.status as CodeSubagentRunDto['status'],
+            permissionMode:
+              row.permission_mode as CodeSubagentRunDto['permissionMode'],
+            writable: Boolean(row.writable),
+            awaited: Boolean(row.awaited),
+            resultSummary: (row.result_summary as string | null) ?? null,
+            errorReason: (row.error_reason as string | null) ?? null,
+            startedAt: row.started_at ? toIso(row.started_at as Date | string) : null,
+            endedAt: row.ended_at ? toIso(row.ended_at as Date | string) : null,
+            createdAt: toIso(row.created_at as Date | string),
+            updatedAt: toIso(row.updated_at as Date | string),
+          });
+        }
+      }
+      return createSuccess({
+        parent: toSessionDto(parent),
+        children,
+        grandchildren,
+      });
     }
   );
 
@@ -2690,6 +2796,9 @@ export function registerCodeRoutes(
       }
       // 联动将全部待审批单置为 aborted 并广播给主人，彻底杜绝已中止任务仍被批准改盘
       await options.onSessionAborted?.(id);
+      // B2-1：停父级联停子；停子会话时取消对应子任务
+      await options.subagentOrchestrator?.cancelChildSession(id).catch(() => false);
+      await options.subagentOrchestrator?.cancelChildren(id).catch(() => 0);
 
       if (workerHub.isOnline()) {
         try {

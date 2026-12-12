@@ -43,6 +43,7 @@ import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
 import { CodeSendDispatcher } from './services/codeSendDispatcher.js';
+import { SubagentOrchestrator } from './services/subagentOrchestrator.js';
 import { FamilyDateReminderRunner } from './services/familyDateReminderService.js';
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
 import { registerChatSkillRoutes } from './routes/chatSkills.js';
@@ -105,6 +106,7 @@ export interface ServerBundle {
   botScheduleRunner: BotScheduleRunner;
   familyDateReminderRunner: FamilyDateReminderRunner;
   codeSendDispatcher: CodeSendDispatcher;
+  subagentOrchestrator: SubagentOrchestrator;
   close(): Promise<void>;
 }
 
@@ -427,7 +429,14 @@ export async function createApp(
     clientHub,
     logger: app.log,
   });
-  workerHub.hooks.onTurnTerminal = async (sessionId) => {
+  const subagentOrchestrator = new SubagentOrchestrator({
+    db: dbContext,
+    workerHub,
+    clientHub,
+    logger: app.log,
+  });
+  workerHub.hooks.onTurnTerminal = async (sessionId, kind) => {
+    await subagentOrchestrator.onTurnTerminal(sessionId, kind);
     await codeSendDispatcher.dispatchNext(sessionId);
   };
   workerHub.hooks.onWorkerOnline = async () => {
@@ -439,6 +448,7 @@ export async function createApp(
   });
   const codeRoutesOptions: CodeRoutesOptions = {
     dispatcher: codeSendDispatcher,
+    subagentOrchestrator,
   };
   const backupNotifier = new BackupNotifier({
     dbContext,
@@ -455,6 +465,12 @@ export async function createApp(
     codeRoutesOptions,
     runtimeConfig.masterKey
   );
+  // B2-1：审批离线钩子之后，再结算子任务（保留原有审批兜底）
+  const approvalOnWorkerOffline = workerHub.hooks.onWorkerOffline;
+  workerHub.hooks.onWorkerOffline = async (nodeId) => {
+    await approvalOnWorkerOffline?.(nodeId);
+    await subagentOrchestrator.onWorkerOffline(nodeId);
+  };
   registerCodeRoutes(app, dbContext, guards, workerHub, codeRoutesOptions);
   registerUsageRoutes(app, dbContext, guards);
   registerCodeWorkflowRoutes(app, dbContext, guards, workerHub);
@@ -522,6 +538,7 @@ export async function createApp(
     botScheduleRunner,
     familyDateReminderRunner,
     codeSendDispatcher,
+    subagentOrchestrator,
     async close() {
       codeSendDispatcher.stop();
       botScheduleRunner.close();

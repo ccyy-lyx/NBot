@@ -1,0 +1,330 @@
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { createApp } from '../src/app.js';
+import {
+  SubagentOrchestrator,
+  type SubagentOrchestratorDeps,
+} from '../src/services/subagentOrchestrator.js';
+
+interface Fixture {
+  bundle: Awaited<ReturnType<typeof createApp>>;
+  orchestrator: SubagentOrchestrator;
+  nodeId: string;
+  projectId: string;
+  parentId: string;
+  sent: Array<{ type: string; payload: Record<string, unknown> }>;
+  broadcasts: Array<{ type: string; payload: Record<string, unknown> }>;
+  setOnline(value: boolean): void;
+}
+
+async function createFixture(): Promise<Fixture> {
+  const bundle = await createApp({
+    databaseUrl: 'pglite://memory',
+    logger: false,
+    masterKey: 'nbot-b21-orch-master-key-32!',
+    jwtSecret: 'nbot-b21-orch-jwt-secret-32!',
+    workerToken: 'nbot-b21-orch-worker-token!',
+  });
+  const nodeId = randomUUID();
+  const projectId = randomUUID();
+  const parentId = randomUUID();
+  await bundle.dbContext.query(
+    `INSERT INTO worker_nodes (id, node_key, hostname, platform, online)
+     VALUES ($1, 'primary-pc', 'test-pc', 'win32', TRUE)`,
+    [nodeId]
+  );
+  await bundle.dbContext.query(
+    `INSERT INTO authorized_projects (id, worker_node_id, name, abs_path)
+     VALUES ($1, $2, 'demo', $3)`,
+    [projectId, nodeId, `D:/nbot-b21-orch/${projectId}`]
+  );
+  await bundle.dbContext.query(
+    `INSERT INTO code_sessions
+       (id, project_id, agent_id, title, status, permission_mode, runtime_kind)
+     VALUES ($1, $2, 'codex', '父会话', 'running', 'approval', 'acp')`,
+    [parentId, projectId]
+  );
+
+  const sent: Fixture['sent'] = [];
+  const broadcasts: Fixture['broadcasts'] = [];
+  let online = false;
+  const workerHub: SubagentOrchestratorDeps['workerHub'] = {
+    isOnline: () => online,
+    getActiveNodeId: () => (online ? nodeId : null),
+    sendToWorker: (type, payload) => {
+      if (!online) throw new Error('worker offline');
+      sent.push({ type, payload });
+    },
+  };
+  const orchestrator = new SubagentOrchestrator({
+    db: bundle.dbContext,
+    workerHub,
+    clientHub: {
+      broadcastToRole: (_role, type, payload) => {
+        broadcasts.push({ type, payload: payload as Record<string, unknown> });
+      },
+    },
+    logger: { warn: () => undefined, error: () => undefined },
+  });
+
+  return {
+    bundle,
+    orchestrator,
+    nodeId,
+    projectId,
+    parentId,
+    sent,
+    broadcasts,
+    setOnline: (value) => {
+      online = value;
+    },
+  };
+}
+
+async function createChild(
+  fixture: Fixture,
+  key: string,
+  permissionMode: 'readonly' | 'approval' | 'full' = 'readonly'
+) {
+  return fixture.orchestrator.createDelegatedTask({
+    parentSessionId: fixture.parentId,
+    prompt: `任务-${key}`,
+    title: `子任务-${key}`,
+    permissionMode,
+    idempotencyKey: key,
+  });
+}
+
+describe('B2-1 S2 子智能体编排', () => {
+  it('创建子会话并继承父会话配置，权限不得高于父会话', async () => {
+    const fixture = await createFixture();
+    try {
+      const created = await createChild(fixture, 'perm', 'full');
+      const rows = await fixture.bundle.dbContext.query<{
+        parent_session_id: string;
+        root_session_id: string;
+        relationship_to_parent: string;
+        depth: number;
+        permission_mode: string;
+        status: string;
+      }>(
+        `SELECT parent_session_id, root_session_id, relationship_to_parent,
+                depth, permission_mode, status
+           FROM code_sessions WHERE id = $1`,
+        [created.childSessionId]
+      );
+      expect(rows[0]).toMatchObject({
+        parent_session_id: fixture.parentId,
+        root_session_id: fixture.parentId,
+        relationship_to_parent: 'subagent',
+        depth: 1,
+        permission_mode: 'approval',
+        status: 'idle',
+      });
+      expect(created.run).toMatchObject({
+        parentSessionId: fixture.parentId,
+        childSessionId: created.childSessionId,
+        status: 'queued',
+        permissionMode: 'approval',
+        writable: true,
+      });
+
+      const same = await createChild(fixture, 'perm', 'full');
+      expect(same.childSessionId).toBe(created.childSessionId);
+      expect(same.run.id).toBe(created.run.id);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('只读子任务可并行；可写子任务等父会话结束后串行', async () => {
+    const fixture = await createFixture();
+    try {
+      const readonly = await Promise.all([
+        createChild(fixture, 'r1', 'readonly'),
+        createChild(fixture, 'r2', 'readonly'),
+        createChild(fixture, 'r3', 'readonly'),
+        createChild(fixture, 'r4', 'readonly'),
+      ]);
+      fixture.setOnline(true);
+      const readonlyCount = await fixture.orchestrator.dispatchReadyChildren(
+        fixture.parentId
+      );
+      expect(readonlyCount).toBe(3);
+      const readonlyRuns = await fixture.orchestrator.listSubagents(
+        fixture.parentId
+      );
+      expect(readonlyRuns.filter((run) => run.status === 'running')).toHaveLength(
+        3
+      );
+      expect(readonlyRuns.filter((run) => run.status === 'queued')).toHaveLength(
+        1
+      );
+      expect(readonly.length).toBe(4);
+
+      const writable = await Promise.all([
+        createChild(fixture, 'w1', 'approval'),
+        createChild(fixture, 'w2', 'approval'),
+      ]);
+      const whileRunning = await fixture.orchestrator.dispatchReadyChildren(
+        fixture.parentId
+      );
+      expect(whileRunning).toBe(0);
+      expect(writable).toHaveLength(2);
+
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      const writableCount = await fixture.orchestrator.dispatchReadyChildren(
+        fixture.parentId
+      );
+      expect(writableCount).toBe(1);
+      const runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(
+        runs.filter((run) => run.writable && run.status === 'running')
+      ).toHaveLength(1);
+      expect(
+        runs.filter((run) => run.writable && run.status === 'queued')
+      ).toHaveLength(1);
+      expect(fixture.sent.filter((item) => item.type === 'code.run_turn').length).toBe(
+        4
+      );
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('子任务终态回灌父会话，全部结束后自动唤醒', async () => {
+    const fixture = await createFixture();
+    try {
+      const first = await createChild(fixture, 'c1', 'readonly');
+      const second = await createChild(fixture, 'c2', 'readonly');
+      fixture.setOnline(true);
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'agent', '第一个子任务结果')`,
+        [first.childSessionId]
+      );
+      await fixture.orchestrator.onTurnTerminal(first.childSessionId, 'done');
+      let runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(runs.find((run) => run.id === first.run.id)?.status).toBe('done');
+      expect(
+        fixture.sent.filter(
+          (item) =>
+            item.type === 'code.run_turn' &&
+            item.payload.sessionId === fixture.parentId
+        )
+      ).toHaveLength(0);
+
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'agent', '第二个子任务结果')`,
+        [second.childSessionId]
+      );
+      await fixture.orchestrator.onTurnTerminal(second.childSessionId, 'done');
+      runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(runs.every((run) => run.status === 'done')).toBe(true);
+      const wake = fixture.sent.find(
+        (item) =>
+          item.type === 'code.run_turn' &&
+          item.payload.sessionId === fixture.parentId
+      );
+      expect(wake).toBeTruthy();
+      expect(String(wake?.payload.prompt)).toContain('第一个子任务结果');
+      expect(String(wake?.payload.prompt)).toContain('第二个子任务结果');
+      const sessions = await fixture.bundle.dbContext.query<{ status: string }>(
+        `SELECT status FROM code_sessions WHERE id = $1`,
+        [fixture.parentId]
+      );
+      expect(sessions[0].status).toBe('running');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('停父会话级联取消全部未终态子任务', async () => {
+    const fixture = await createFixture();
+    try {
+      const a = await createChild(fixture, 'stop1', 'readonly');
+      const b = await createChild(fixture, 'stop2', 'readonly');
+      fixture.setOnline(true);
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      const canceled = await fixture.orchestrator.cancelChildren(fixture.parentId);
+      expect(canceled).toBe(2);
+      const runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(runs.every((run) => run.status === 'canceled')).toBe(true);
+      const aborts = fixture.sent.filter(
+        (item) => item.type === 'code.abort_session'
+      );
+      expect(aborts.map((item) => item.payload.sessionId)).toEqual(
+        expect.arrayContaining([a.childSessionId, b.childSessionId])
+      );
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('Worker 掉线时子任务中断、父会话失败并留提示', async () => {
+    const fixture = await createFixture();
+    try {
+      const child = await createChild(fixture, 'offline', 'readonly');
+      fixture.setOnline(true);
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      await fixture.orchestrator.onWorkerOffline(fixture.nodeId);
+      const runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      expect(runs.find((run) => run.id === child.run.id)?.status).toBe(
+        'interrupted_offline'
+      );
+      const sessions = await fixture.bundle.dbContext.query<{ status: string }>(
+        `SELECT status FROM code_sessions WHERE id = $1`,
+        [fixture.parentId]
+      );
+      expect(sessions[0].status).toBe('failed');
+      const notices = await fixture.bundle.dbContext.query<{ content: string }>(
+        `SELECT content FROM code_messages
+          WHERE code_session_id = $1 AND sender_type = 'system'
+            AND content LIKE '%掉线%'`,
+        [fixture.parentId]
+      );
+      expect(notices.length).toBeGreaterThan(0);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('超深度与超总数拒绝派发', async () => {
+    const fixture = await createFixture();
+    try {
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET depth = 2 WHERE id = $1`,
+        [fixture.parentId]
+      );
+      await expect(createChild(fixture, 'depth')).rejects.toMatchObject({
+        statusCode: 409,
+      });
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET depth = 0 WHERE id = $1`,
+        [fixture.parentId]
+      );
+      for (let i = 0; i < 10; i += 1) {
+        await createChild(fixture, `many-${i}`);
+      }
+      await expect(createChild(fixture, 'many-11')).rejects.toMatchObject({
+        statusCode: 409,
+      });
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+});
