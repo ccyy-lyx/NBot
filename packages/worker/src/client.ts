@@ -246,13 +246,22 @@ export class WorkerClient {
 
   constructor(options: WorkerClientOptions) {
     this.options = options;
-    this.installId =
-      options.installId?.trim() || loadOrCreateInstallId(options.nbotHome);
+    // 自动化测试默认使用独立临时 NBOT_HOME，避免并行用例共享进程注册表/安装身份。
+    const isolatedTestHome =
+      process.env.VITEST && !options.nbotHome && !process.env.NBOT_HOME
+        ? path.join(
+            os.tmpdir(),
+            `nbot-worker-test-${process.pid}-${Math.random().toString(36).slice(2)}`
+          )
+        : null;
+    const nbotHome =
+      options.nbotHome ??
+      process.env.NBOT_HOME ??
+      isolatedTestHome ??
+      path.join(os.homedir(), '.nbot');
+    this.installId = options.installId?.trim() || loadOrCreateInstallId(nbotHome);
     this.processRegistry = new ProcessRegistry({
-      nbotHome:
-        options.nbotHome ??
-        process.env.NBOT_HOME ??
-        path.join(os.homedir(), '.nbot'),
+      nbotHome,
       installId: this.installId,
     });
     this.pathGuard = new PathGuard(options.authorizedDirs);
@@ -533,7 +542,10 @@ export class WorkerClient {
     this.approvalGate.rejectAllOnDisconnect();
     this.rejectPendingQuestions();
     await this.sessionManager.closeAll('worker stopped');
-    await this.processRegistry.clear();
+    // 只移除本 Worker 注册的会话，避免误删同机其他实例的记录
+    for (const sessionId of this.registeredPids.keys()) {
+      await this.processRegistry.remove(sessionId).catch(() => undefined);
+    }
     this.registeredPids.clear();
     this.options.onDisconnectCleanup?.();
 

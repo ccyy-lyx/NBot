@@ -106,8 +106,7 @@ describe('B2-4 S1 进程注册表', () => {
     expect(stopTree).toHaveBeenCalledWith(100);
   });
 
-  it('PID 不存在不杀；损坏注册表备份并视为空', async () => {
-    const home = makeHome();
+  it('PID 不存在不杀；损坏注册表备份并视为空', async () => {    const home = makeHome();
     const file = path.join(home, 'processes.json');
     fs.writeFileSync(file, '{broken');
     const stopTree = vi.fn(async () => undefined);
@@ -136,5 +135,39 @@ describe('B2-4 S1 进程注册表', () => {
     const result = await registry.reconcile();
     expect(result.stopped).toEqual([]);
     expect(stopTree).not.toHaveBeenCalled();
+  });
+
+  it('并发保存串行化，不因临时文件冲突失败', async () => {
+    const home = makeHome();
+    const registry = new ProcessRegistry({
+      nbotHome: home,
+      installId: 'install-1',
+      getStartTime: async () => 't1',
+      isAlive: () => false,
+    });
+    await registry.load();
+    await expect(
+      Promise.all([
+        registry.register({
+          sessionId: 'a',
+          runtimeKind: 'acp',
+          externalRef: null,
+          cwd: 'D:/repo',
+          pid: 1,
+        }),
+        registry.register({
+          sessionId: 'b',
+          runtimeKind: 'acp',
+          externalRef: null,
+          cwd: 'D:/repo',
+          pid: 2,
+        }),
+      ])
+    ).resolves.toHaveLength(2);
+    await registry.remove('a');
+    const parsed = JSON.parse(
+      fs.readFileSync(path.join(home, 'processes.json'), 'utf8')
+    ) as { entries: Array<{ sessionId: string }> };
+    expect(parsed.entries.map((entry) => entry.sessionId)).toEqual(['b']);
   });
 });

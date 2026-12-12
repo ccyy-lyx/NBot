@@ -104,6 +104,8 @@ export class ProcessRegistry {
   private readonly getStartTime: (pid: number) => Promise<string | null>;
   private readonly stopTree: (pid: number) => Promise<void>;
   private entries: ProcessEntry[] = [];
+  /** 同一实例的并发保存串行化，避免 rename 竞态 */
+  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(options: ProcessRegistryOptions) {
     this.filePath = path.join(options.nbotHome, 'processes.json');
@@ -212,12 +214,20 @@ export class ProcessRegistry {
     return { stopped, skipped, failed };
   }
 
-  private async save(): Promise<void> {
-    const dir = path.dirname(this.filePath);
-    await fs.promises.mkdir(dir, { recursive: true });
-    const tmp = `${this.filePath}.${process.pid}.tmp`;
-    const payload: ProcessRegistryFile = { version: 1, entries: this.entries };
-    await fs.promises.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
-    await fs.promises.rename(tmp, this.filePath);
+  private save(): Promise<void> {
+    const snapshot = this.entries.map((entry) => ({ ...entry }));
+    const run = async (): Promise<void> => {
+      const dir = path.dirname(this.filePath);
+      await fs.promises.mkdir(dir, { recursive: true });
+      const tmp = `${this.filePath}.${process.pid}.${Math.random()
+        .toString(36)
+        .slice(2)}.tmp`;
+      const payload: ProcessRegistryFile = { version: 1, entries: snapshot };
+      await fs.promises.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
+      await fs.promises.rename(tmp, this.filePath);
+    };
+    const next = this.saveChain.catch(() => undefined).then(run);
+    this.saveChain = next.catch(() => undefined);
+    return next;
   }
 }
