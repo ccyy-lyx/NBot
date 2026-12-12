@@ -49,7 +49,7 @@ sequenceDiagram
     U->>H: 在 B 会话发送
     H->>W: code.run_turn(B)
     W->>W: agy 锁被 A 占用
-    W-->>H: agent.activity(B, queued, pos=1)
+    W-->>H: code.stream status AGENT_QUEUED(pos=1)
     H-->>U: B 显示排队第 1 位
     A-->>W: A 轮次结束
     W->>W: 释放 A 锁，取出队首 B
@@ -122,20 +122,26 @@ interface AgentSchedulerState {
 
 ```ts
 interface AgentActivityState {
-  workerNodeId: string;
   agentId: string;
   sessionId: string;
   sessionTitle: string | null;
-  state: 'running' | 'queued' | 'idle' | 'stale';
+  state: 'running' | 'idle' | 'stale';
   position: number | null;
   queueLength: number;
   startedAt: string | null;
   lastHeartbeatAt: string | null;
   updatedAt: string;
 }
+
+/** 前端排队态：来自 code.stream status，不进入 Hub 活动锁 */
+interface CodeAgentQueueState {
+  position: number | null;
+  queueLength: number;
+  full?: boolean;
+}
 ```
 
-`Map<workerNodeId, Map<agentId, AgentActivityState>>`；Worker 断开时删除该节点全部状态并广播 `idle`。
+`Map<agentId, AgentActivityState>`（当前 WorkerHub 单机连接）；Worker 断开时清空并广播 `idle`。排队态由 `code.stream` 状态事件维护，不占用活动锁。
 
 #### 6.2 接口 / 命令 / 模块契约
 
@@ -145,9 +151,9 @@ interface AgentActivityState {
 | --- | --- | --- |
 | `agentId` | string | 当前固定 `agy` |
 | `sessionId` | string | 活动或排队会话 |
-| `state` | `running` / `queued` / `idle` | 状态 |
-| `position` | number \| null | 排队位置，从 1 开始 |
-| `queueLength` | number | 当前队列长度 |
+| `state` | `running` / `idle` | 活动锁状态（本期） |
+| `position` | number \| null | 排队位置，从 1 开始（预留） |
+| `queueLength` | number | 当前队列长度（预留） |
 | `startedAt` | string \| null | 开始时间 |
 | `at` | string | 上报时间 |
 
@@ -165,6 +171,8 @@ interface AgentActivityState {
 **Hub → 客户端事件 `code.agent_activity`**
 
 载荷：`AgentActivityState` + `sessionTitle`。仅向 `role='owner'` 广播；不向家人暴露。
+
+> 本期 `agent.activity` 只承载「活动锁」的 `running` / `idle`；多个排队会话不写 Hub 活动锁，排队位置改由 `code.stream` 的 `AGENT_QUEUED` / `AGENT_STARTED` / `AGENT_QUEUE_CANCELLED` / `AGENT_QUEUE_EXPIRED` 状态事件表达，避免一个 Agent 只能保存一个活动对象。
 
 **HTTP 初始快照 `GET /api/v1/code/agent-activity`**
 
@@ -195,7 +203,7 @@ interface AgentActivityState {
 | `cancelQueuedTurn(sessionId)` | sessionId | 移除该会话排队项；返回被移除项 |
 | `pumpAgentQueue(agentId)` | agentId | 取队首、过期清理、启动执行；递归推进直到空 |
 | `startAgentHeartbeat()` | — | 每 15 秒上报活动锁；无锁时不报 |
-| `reportAgentActivity()` | — | 上报 `agent.activity`；Hub 更新内存并广播 |
+| `reportAgentActivity()` | — | 上报 `agent.activity` 的 running/idle 活动锁；Hub 更新内存并广播 |
 
 **改造点**
 
