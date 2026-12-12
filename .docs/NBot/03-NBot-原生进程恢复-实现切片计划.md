@@ -25,7 +25,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | S1 | 进程注册表 + 启动对账/安全停止 | worker | — | Worker 重启后识别并停止本安装遗留原生进程，不误杀其他进程 | 自测通过 | 2026-12-12；`processRegistry.test.ts` 4/4（含并发保存）；typecheck/eslint 通过 |
 | S2 | 账号指纹 + Hub 恢复状态/确认路由 | worker / server / shared | S1 | 账号不一致或无法校验时阻止恢复；用户可确认继续或放弃 | 自测通过 | 2026-12-12；`0042_code_recovery.sql`、recovery DTO/路由/事件、Codex 账号哈希；`codeRecovery.test.ts` 3/3、Codex 指纹测试通过；全量 150 文件 / 669 用例；typecheck/eslint 通过 |
-| S3 | 90 秒 resume + 摘要接力 + 不重放 | worker / server | S2 | 恢复成功继续原会话；超时/失败明确提示，不自动新建、不重放工具 | 待开工 | — |
+| S3 | 90 秒 resume + 摘要接力 + 不重放 | worker / server | S2 | 恢复成功继续原会话；超时/失败明确提示，不自动新建、不重放工具 | 自测通过 | 2026-12-12；Worker 恢复超时与迟到会话回收、成功只 resume 不发轮次、账号阻断；失败摘要与工具未知提示；`nativeRecovery.test.ts` 3/3、`codeRecovery.test.ts` 5/5；全量 151 文件 / 674 用例；typecheck/eslint 通过 |
 | S4 | Web 恢复横幅/确认/放弃/重试 | web | S2、S3 | 四种恢复状态可见，可确认继续、重试或放弃新建 | 待开工 | — |
 | S5 | 全量回归 + 交付说明 + 人工验收 | 全仓 | S1–S4 | 全量通过；04 与 M 节验收清单同步 | 待开工 | — |
 
@@ -33,10 +33,10 @@
 
 | 字段 | 当前 |
 | --- | --- |
-| 最近停机模块与切片 | S2 已完成并自测通过；下一片 `S3`（尚未开工） |
-| 当前验收状态 | `自测通过`（S1、S2）；S3 待开工 |
+| 最近停机模块与切片 | S3 已完成并自测通过；下一片 `S4`（尚未开工） |
+| 当前验收状态 | `自测通过`（S1–S3）；S4 待开工 |
 | 审查状态 | `未触发` |
-| 下一轮入口 | `S3` |
+| 下一轮入口 | `S4` |
 | 更新日期 | 2026-12-12 |
 
 ---
@@ -122,3 +122,4 @@
 | 2026-12-12 | S1 | 已新增 `ProcessRegistry`：`%NBOT_HOME%/processes.json` 原子写、installId/PID/启动时间匹配、安全停止进程树、损坏备份；Worker start 先对账、runNativeTurn 注册、idle/stop 清理；`processRegistry.test.ts` 4/4；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S2 | 已新增 `0042_code_recovery.sql`、`CodeRecoveryDto`、`GET /recovery` 与 confirm/retry/abandon 路由、Worker `code.recovery.resume`、Codex `account/read` 账号哈希、`code.session_account` 落库、Worker 上线恢复对账；`codeRecovery.test.ts` 3/3、Codex 指纹测试通过、`processRegistry.test.ts` 4/4；全量 150 文件 / 669 用例；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S1 修复 | 全量回归发现并行测试共享 `~/.nbot/processes.json` 导致原子写 rename 失败；已改为测试隔离 NBOT_HOME、同实例保存串行化、唯一临时文件、停止时只移除本 Worker 会话；补并发保存单测 | 不覆盖；修复 S1 实现缺陷 | `仅记录(不改契约)` |
+| 2026-12-12 | S3 | 已新增 Worker 恢复超时（默认 90 秒，可注入测试值）、超时后迟到会话回收、恢复成功只 resume 不发轮次；Hub 失败摘要与“工具结果未知、不自动重放”提示、失败提示去重、Worker 上线批量恢复；`nativeRecovery.test.ts` 3/3、`codeRecovery.test.ts` 5/5；全量 151 文件 / 674 用例；typecheck/eslint 通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
