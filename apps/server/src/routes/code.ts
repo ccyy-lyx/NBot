@@ -2618,6 +2618,15 @@ export function registerCodeRoutes(
           });
         }
       }
+      // B2-1：等待子任务时不允许直接开新一轮；新消息应进入排队，等父会话唤醒后再派发
+      if (session.status === 'waiting_subagent') {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.SESSION_BUSY,
+          message: `Session ${id} is waiting for subagents`,
+          userMessage: '当前正在等待子任务完成；新消息会进入排队，请稍后发送',
+        });
+      }
 
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;

@@ -37,6 +37,7 @@ import {
   type CodeSessionDto,
   type CodeSessionSettingsReq,
   type CodeStreamEventDto,
+  type CodeSubagentRunDto,
   type CodeWorkspaceStatusDto,
   type ConversationDto,
   type ConversationOptionsResp,
@@ -246,6 +247,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** B2-2 S3：按 Code 会话记录 agy 排队态 */
   const [codeAgentQueueBySession, setCodeAgentQueueBySession] = useState<
     Record<string, CodeAgentQueueStateDto>
+  >({});
+  /** B2-1：按父会话缓存子任务 */
+  const [codeSubagentsByParent, setCodeSubagentsByParent] = useState<
+    Record<string, CodeSubagentRunDto[]>
   >({});
   const [codeSessions, setCodeSessions] = useState<CodeSessionDto[]>([]);
   const [archivedCodeSessions, setArchivedCodeSessions] = useState<
@@ -1259,6 +1264,22 @@ export function AppContent({ initialPath }: AppRouterProps) {
     []
   );
 
+  /** B2-1：刷新父会话子任务列表；失败保留旧缓存 */
+  const refreshCodeSubagents = useCallback(
+    async (sessionId: string) => {
+      try {
+        const result = await api.listCodeSubagents(sessionId);
+        setCodeSubagentsByParent((prev) => ({
+          ...prev,
+          [sessionId]: result.items,
+        }));
+      } catch {
+        // 离线/旧服务端：保留旧缓存
+      }
+    },
+    [api]
+  );
+
   // S3：运行中默认排队；当前轮次正常结束后按 FIFO 自动发送队首
   const codeSendQueue = useCodeSendQueue({
     api,
@@ -1279,6 +1300,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
       void hydrateQueuedCodeSend(activeCodeSessionId);
     }
   }, [activeCodeSessionId, hydrateQueuedCodeSend]);
+
+  // B2-1：切换会话时恢复子任务面板
+  useEffect(() => {
+    if (activeCodeSessionId) {
+      void refreshCodeSubagents(activeCodeSessionId);
+    }
+  }, [activeCodeSessionId, refreshCodeSubagents]);
 
   // O10：恢复后若会话已空闲，自动排空队首；运行中仍等待 done/error 再发。
   useEffect(() => {
@@ -1971,6 +1999,40 @@ export function AppContent({ initialPath }: AppRouterProps) {
         ) {
           applyCodeQueueServerStatus(sid, clientMsgId, status, error);
         }
+      } else if (isOwnerRole && event.type === 'code.session.status') {
+        const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
+        const status = typeof p.status === 'string' ? p.status : '';
+        if (sid && status) {
+          setCodeSessions((prev) =>
+            prev.map((session) =>
+              session.id === sid
+                ? { ...session, status: status as CodeSessionDto['status'] }
+                : session
+            )
+          );
+        }
+      } else if (isOwnerRole && event.type === 'code.subagent.updated') {
+        const parentSessionId =
+          typeof p.parentSessionId === 'string' ? p.parentSessionId : '';
+        const run = p.run as CodeSubagentRunDto | undefined;
+        if (parentSessionId && run && typeof run.id === 'string') {
+          setCodeSubagentsByParent((prev) => {
+            const current = prev[parentSessionId] ?? [];
+            const index = current.findIndex((item) => item.id === run.id);
+            const next =
+              index >= 0
+                ? current.map((item) => (item.id === run.id ? run : item))
+                : [...current, run];
+            return { ...prev, [parentSessionId]: next };
+          });
+        }
+      } else if (isOwnerRole && event.type === 'code.subagent.completed') {
+        const parentSessionId =
+          typeof p.parentSessionId === 'string' ? p.parentSessionId : '';
+        if (parentSessionId) {
+          void refreshCodeSubagents(parentSessionId);
+          void refreshCodeWorkspace();
+        }
       } else if (isOwnerRole && event.type === 'code.stream') {
         const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
         const kind = typeof p.kind === 'string' ? p.kind : '';
@@ -2331,6 +2393,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     navigate,
     flushQueuedCodeSend,
     applyCodeQueueServerStatus,
+    refreshCodeSubagents,
   ]);
 
   // M1 S4：重连/回前台后先拉状态快照，再按 seq 补事件与待决卡；对账期间置 syncing 暂停发送
@@ -3119,6 +3182,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onCopySessionId={handleCopyCodeSessionId}
               onFallbackCursorAgent={handleFallbackToCursorAgent}
+              subagentRuns={
+                sid ? codeSubagentsByParent[sid] ?? [] : []
+              }
+              onStopSubagent={(childSessionId) => {
+                void api
+                  .abortCodeSession(childSessionId)
+                  .then(() => {
+                    if (sid) void refreshCodeSubagents(sid);
+                    void refreshCodeWorkspace();
+                  })
+                  .catch(() => undefined);
+              }}
+              onOpenSubagent={(childSessionId) => {
+                handleSelectCodeSession(childSessionId);
+              }}
               onAbort={async () => {
                 if (!sid) return;
                 const result = await api.abortCodeSession(sid);

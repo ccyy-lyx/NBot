@@ -53,6 +53,8 @@ import {
   type CodeSessionStateDto,
   type CodeSessionSwitchAgentReq,
   type CodeStreamReplayDto,
+  type CodeSubagentLineageDto,
+  type CodeSubagentRunDto,
   type CodeWorkspaceStatusDto,
   type ConversationCreateReq,
   type ConversationDto,
@@ -854,8 +856,23 @@ export class NBotApiClient {
     return this.request(`/api/v1/code/sessions${qs ? `?${qs}` : ''}`);
   }
 
-  public archiveCodeSession(sessionId: string): Promise<CodeSessionDto> {
-    return this.request(`/api/v1/code/sessions/${sessionId}/archive`, {
+  /** B2-1：父会话的子任务列表 */
+  public listCodeSubagents(
+    sessionId: string
+  ): Promise<{ items: CodeSubagentRunDto[] }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/subagents`
+    );
+  }
+
+  /** B2-1：父子血缘树 */
+  public getCodeLineage(sessionId: string): Promise<CodeSubagentLineageDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/lineage`
+    );
+  }
+
+  public archiveCodeSession(sessionId: string): Promise<CodeSessionDto> {    return this.request(`/api/v1/code/sessions/${sessionId}/archive`, {
       method: 'POST',
     });
   }

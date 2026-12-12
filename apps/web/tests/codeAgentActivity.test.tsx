@@ -102,4 +102,22 @@ describe('B2-2 Code 会话活动徽标', () => {
     );
     expect(screen.getByLabelText('agy 排队第 2 位')).toBeInTheDocument();
   });
+
+  it('等待子任务的会话显示等待中徽标', () => {
+    render(
+      <CodeWorkspaceList
+        workspaces={[workspace]}
+        sessions={[{ ...session, status: 'waiting_subagent' }]}
+        activeSessionId={null}
+        agentActivity={null}
+        onSelectSession={vi.fn()}
+        onNewSession={vi.fn()}
+        onAddWorkspace={vi.fn()}
+        onInjectWorkflow={async () => undefined}
+        onRemoveWorkspace={async () => undefined}
+        workerOnline
+      />
+    );
+    expect(screen.getByLabelText('等待子任务')).toBeInTheDocument();
+  });
 });

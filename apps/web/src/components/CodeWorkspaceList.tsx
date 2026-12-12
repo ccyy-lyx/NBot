@@ -63,7 +63,9 @@ function formatSessionTime(iso: string): string {
 }
 
 function statusDotColor(status: CodeSessionDto['status']): string {
-  if (status === 'waiting_approval') return 'var(--orange, #D97706)';
+  if (status === 'waiting_approval' || status === 'waiting_subagent') {
+    return 'var(--orange, #D97706)';
+  }
   if (status === 'running') return 'var(--green, #16A34A)';
   if (status === 'failed' || status === 'aborted') return 'var(--red, #DC2626)';
   return 'var(--border)';
@@ -476,6 +478,19 @@ export function CodeWorkspaceList({
                               >
                                 {session.title}
                               </span>
+                              {session.status === 'waiting_subagent' && (
+                                <span
+                                  className="text-[9px] px-1 py-0.5 rounded-full shrink-0"
+                                  aria-label="等待子任务"
+                                  style={{
+                                    backgroundColor:
+                                      'var(--amber-soft, #fef3c7)',
+                                    color: 'var(--orange, #b45309)',
+                                  }}
+                                >
+                                  等待中
+                                </span>
+                              )}
                               {agentActivity?.sessionId === session.id &&
                                 (agentActivity.state === 'running' ||
                                   agentActivity.state === 'stale') && (
