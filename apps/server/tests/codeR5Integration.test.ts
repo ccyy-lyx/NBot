@@ -95,6 +95,115 @@ async function waitFor<T>(
 }
 
 describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
+  it('R8 GET 队列只读区分五种持久状态，并保留原活动列表', async () => {
+    const { bundle, auth, parentId, projectId, sent } = await setup();
+    const dispatch = vi.spyOn(bundle.codeSendDispatcher, 'dispatchNext');
+    try {
+      const otherSessionId = randomUUID();
+      await bundle.dbContext.query(
+        `INSERT INTO code_sessions (id, project_id, agent_id, title)
+         VALUES ($1, $2, 'codex', '另一会话')`, [otherSessionId, projectId]
+      );
+      await bundle.dbContext.query(
+        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, status, error, last_error)
+         VALUES ($1, 'queued-input', '排队', 'auto', 2, 'queued', NULL, NULL),
+                ($1, 'sending-input', '在途', 'auto', 1, 'sending', NULL, NULL),
+                ($1, 'sent-input', '送达', 'auto', 3, 'sent', NULL, NULL),
+                ($1, 'canceled-input', '取消', 'auto', 4, 'canceled', '已取消', '历史重试原因'),
+                ($1, 'canceled-fallback', '取消', 'auto', 5, 'canceled', NULL, '重试耗尽'),
+                ($1, 'canceled-no-error', '取消', 'auto', 6, 'canceled', NULL, NULL),
+                ($2, 'other-input', '其他会话', 'auto', 1, 'sent', NULL, NULL)`, [parentId, otherSessionId]
+      );
+      await bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, client_msg_id, sender_type, content)
+         VALUES ($1, 'message-only', 'owner', '仅已写入消息')`, [parentId]
+      );
+      const url = `/api/v1/code/sessions/${parentId}/send-queue`;
+      const legacy = await bundle.app.inject({ method: 'GET', url, headers: auth });
+      expect(legacy.statusCode).toBe(200);
+      const { items } = legacy.json().data;
+      expect(legacy.json().data).toEqual({ items });
+      expect(items).toMatchObject([
+        { clientMsgId: 'sending-input', status: 'sending' },
+        { clientMsgId: 'queued-input', status: 'queued' },
+      ]);
+      const lookup = await bundle.app.inject({
+        method: 'GET', headers: auth,
+        url: `${url}?clientMsgIds=queued-input,sending-input,sent-input&clientMsgIds=canceled-input,canceled-fallback,canceled-no-error,message-only,other-input,__proto__&clientMsgIds=queued-input`,
+      });
+      expect(lookup.statusCode).toBe(200);
+      expect(lookup.json().data).toEqual({
+        items,
+        statuses: {
+          'queued-input': { status: 'queued' },
+          'sending-input': { status: 'sending' },
+          'sent-input': { status: 'sent' },
+          'canceled-input': { status: 'canceled', error: '已取消' },
+          'canceled-fallback': { status: 'canceled', error: '重试耗尽' },
+          'canceled-no-error': { status: 'canceled', error: null },
+          'message-only': { status: 'not_found' },
+          'other-input': { status: 'not_found' },
+          ['__proto__']: { status: 'not_found' },
+        },
+      });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(sent).toEqual([]);
+    } finally {
+      dispatch.mockRestore();
+      await bundle.close();
+    }
+  });
+
+  it('R8 GET 队列按去重后的标识数量和发送契约校验查询', async () => {
+    const { bundle, auth, parentId } = await setup();
+    try {
+      const url = `/api/v1/code/sessions/${parentId}/send-queue`;
+      const query = (ids: string) => bundle.app.inject({
+        method: 'GET', url: `${url}?clientMsgIds=${encodeURIComponent(ids)}`, headers: auth,
+      });
+      const ids = ['a'.repeat(64), ...Array.from({ length: 49 }, (_, i) => `lookup-${i}`)];
+      const accepted = await query(`${ids.join(',')}, ${ids[0]} `);
+      expect(accepted.statusCode).toBe(200);
+      expect(Object.keys(accepted.json().data.statuses)).toEqual(ids);
+      for (const invalid of [`${ids.join(',')},overflow`, 'a'.repeat(65), '', 'valid,  ', 'invalid\u0000id']) {
+        expect((await query(invalid)).statusCode).toBe(400);
+      }
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R8 DELETE 队列只删 queued，返回其他四种权威结果并保留终态行', async () => {
+    const { bundle, auth, parentId } = await setup();
+    const queueChanged = vi.spyOn(bundle.subagentOrchestrator, 'onQueueChanged');
+    try {
+      const rows = await bundle.dbContext.query<{ id: string; status: string }>(
+        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, status, last_error)
+         VALUES ($1, 'delete-queued', '排队', 'auto', 1, 'queued', NULL),
+                ($1, 'keep-sending', '在途', 'auto', 2, 'sending', NULL),
+                ($1, 'keep-sent', '送达', 'auto', 3, 'sent', NULL),
+                ($1, 'keep-canceled', '取消', 'auto', 4, 'canceled', '取消原因')
+         RETURNING id, status`, [parentId]
+      );
+      const url = `/api/v1/code/sessions/${parentId}/send-queue`;
+      const missingId = randomUUID();
+      for (const { id, status } of [...rows, { id: missingId, status: 'not_found' }]) {
+        const result = await bundle.app.inject({ method: 'DELETE', url: `${url}/${id}`, headers: auth });
+        expect(result.statusCode).toBe(200);
+        expect(result.json().data).toEqual(status === 'queued'
+          ? { deletedId: id, deleted: true, status: 'deleted' }
+          : { deletedId: id, deleted: false, status, error: status === 'canceled' ? '取消原因' : null });
+      }
+      expect(queueChanged).toHaveBeenCalledExactlyOnceWith(parentId);
+      expect(await bundle.dbContext.query(
+        'SELECT id, status FROM code_send_queue WHERE code_session_id = $1 ORDER BY position', [parentId]
+      )).toEqual(rows.filter(({ status }) => status !== 'queued'));
+    } finally {
+      queueChanged.mockRestore();
+      await bundle.close();
+    }
+  });
+
   it('R8 三轮追问失败级联取消首轮孙任务并唤醒根会话', async () => {
     const { bundle, auth, parentId, hub, sent } = await setup();
     try {

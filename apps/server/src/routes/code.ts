@@ -14,6 +14,7 @@ import {
   CodeMcpPolicyUpdateReqSchema,
   CodeQuestionAnswerReqSchema,
   CodeSendMessageReqSchema,
+  CodeSendQueueLookupQuerySchema,
   CodeSessionCreateReqSchema,
   CodeSessionSettingsReqSchema,
   CodeSessionSwitchAgentReqSchema,
@@ -40,6 +41,9 @@ import {
   type CodePermissionRuleDto,
   type CodeQuestionDto,
   type CodeQueuedSendDto,
+  type CodeSendQueueDeleteDto,
+  type CodeSendQueueListDto,
+  type CodeSendQueueLookupDto,
   type CodeRecoveryStatus,
   type CodeSessionDto,
   type CodeSessionStatus,
@@ -3428,15 +3432,27 @@ export function registerCodeRoutes(
     async (request) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
+      const { clientMsgIds } = CodeSendQueueLookupQuerySchema.parse(request.query ?? {});
+      // 活动列表和指定标识共用一次队列读取，保证同一响应内的状态一致。
       const rows = await dbContext.query<QueuedSendRow>(
         `SELECT id, code_session_id, client_msg_id, content, workflow_skill, attachments,
                 status, position, error, worker_ack_at, run_id, attempts, last_attempt_at, last_error, created_at
          FROM code_send_queue
-         WHERE code_session_id = $1 AND status IN ('queued', 'sending')
+         WHERE code_session_id = $1 AND (status IN ('queued', 'sending') OR client_msg_id = ANY($2::varchar[]))
          ORDER BY position ASC, created_at ASC`,
-        [id]
+        [id, clientMsgIds ?? []]
       );
-      return createSuccess({ items: rows.map(toQueuedSendDto) });
+      const items = rows.filter((row) => row.status === 'queued' || row.status === 'sending').map(toQueuedSendDto);
+      if (!clientMsgIds) return createSuccess<CodeSendQueueListDto>({ items });
+      const rowsByClientId = new Map(rows.map((row) => [row.client_msg_id, row]));
+      const statuses = Object.fromEntries<CodeSendQueueLookupDto>(clientMsgIds.map((clientMsgId) => {
+        const row = rowsByClientId.get(clientMsgId);
+        if (!row) return [clientMsgId, { status: 'not_found' }];
+        return [clientMsgId, row.status === 'canceled'
+          ? { status: row.status, error: row.error ?? row.last_error ?? null }
+          : { status: row.status }];
+      }));
+      return createSuccess<CodeSendQueueListDto>({ items, statuses });
     }
   );
 
@@ -3519,14 +3535,32 @@ export function registerCodeRoutes(
       const { id, itemId } = request.params as { id: string; itemId: string };
       UuidSchema.parse(id);
       UuidSchema.parse(itemId);
-      await dbContext.query(
-        `DELETE FROM code_send_queue
-         WHERE id = $1 AND code_session_id = $2 AND status <> 'sending'`,
-        [itemId, id]
-      );
-      // R2/S-B12：删除最后一条排队追问后重新判定子任务结算/父唤醒
-      await options.subagentOrchestrator?.onQueueChanged(id).catch(() => undefined);
-      return createSuccess({ deletedId: itemId });
+      const result = await dbContext.withTransaction<CodeSendQueueDeleteDto>(async (tx) => {
+        // 与派发领取、回执及租约对账共用会话行锁。
+        await tx.query('SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE', [id]);
+        const [deleted] = await tx.query<{ id: string }>(
+          `DELETE FROM code_send_queue
+            WHERE id = $1 AND code_session_id = $2 AND status = 'queued'
+            RETURNING id`,
+          [itemId, id]
+        );
+        if (deleted) return { deletedId: itemId, deleted: true, status: 'deleted' };
+        const [current] = await tx.query<Pick<QueuedSendRow, 'status' | 'error' | 'last_error'>>(
+          'SELECT status, error, last_error FROM code_send_queue WHERE id = $1 AND code_session_id = $2',
+          [itemId, id]
+        );
+        return {
+          deletedId: itemId,
+          deleted: false,
+          status: current?.status ?? 'not_found',
+          error: current?.status === 'canceled' ? current.error ?? current.last_error ?? null : null,
+        };
+      });
+      if (result.deleted) {
+        // R2/S-B12：删除最后一条排队追问后重新判定子任务结算/父唤醒。
+        await options.subagentOrchestrator?.onQueueChanged(id).catch(() => undefined);
+      }
+      return createSuccess(result);
     }
   );
 

@@ -388,11 +388,13 @@ export type CodeApprovalDecisionReq = z.infer<
   typeof CodeApprovalDecisionReqSchema
 >;
 
+const CodeClientMsgIdSchema = z.string().trim().min(1, '缺少幂等消息标识').max(64);
+
 /** Code 会话发送任务入参 */
 export const CodeSendMessageReqSchema = z.object({
   content: z.string(),
   workflowSkill: WorkflowSkillIdSchema.optional(),
-  clientMsgId: z.string().trim().min(1, '缺少幂等消息标识').max(64),
+  clientMsgId: CodeClientMsgIdSchema,
   /** S11：已上传到本机 NBot 数据目录的附件元数据（不存大文件内容） */
   attachments: z
     .array(
@@ -409,6 +411,16 @@ export const CodeSendMessageReqSchema = z.object({
     .optional(),
 });
 export type CodeSendMessageReq = z.infer<typeof CodeSendMessageReqSchema>;
+
+/** GET /send-queue 支持逗号分隔与重复参数，按去重后的标识数量限流。 */
+export const CodeSendQueueLookupQuerySchema = z.object({
+  clientMsgIds: z.union([z.string(), z.array(z.string())])
+    .transform((value) => [value].flat().flatMap((part) => part.split(',')))
+    .pipe(z.array(CodeClientMsgIdSchema.refine((id) => !id.includes('\0'), '消息标识不能包含空字符')))
+    .transform((ids) => [...new Set(ids)])
+    .pipe(z.array(z.string()).min(1).max(50, '最多查询 50 个不同的消息标识'))
+    .optional(),
+});
 
 /** S11：附件元数据（Hub 只临时中转，不长期保存文件内容） */
 export interface CodeAttachmentMetaDto {
@@ -567,6 +579,24 @@ export interface CodeQueuedSendDto {
   lastError?: string | null;
   createdAt: string;
 }
+
+/** 按消息标识查询的持久队列状态。取消时附上记录的原因。 */
+export interface CodeSendQueueLookupDto {
+  status: CodeQueuedSendDto['status'] | 'not_found';
+  error?: string | null;
+}
+
+export interface CodeSendQueueListDto {
+  items: CodeQueuedSendDto[];
+  /** 仅在请求包含 clientMsgIds 时返回。 */
+  statuses?: Record<string, CodeSendQueueLookupDto>;
+}
+
+/** 保留 deletedId 供旧客户端使用，deleted 表示本次是否实际删除。 */
+export type CodeSendQueueDeleteDto = { deletedId: string } & (
+  | { deleted: true; status: 'deleted' }
+  | { deleted: false; status: CodeSendQueueLookupDto['status']; error: string | null }
+);
 
 /** M1 S2：运行轮次快照（断线续跑/重连对账） */
 export interface CodeTurnRunSnapshotDto {
