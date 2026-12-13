@@ -116,6 +116,12 @@ export interface HealthData {
   status: 'ok';
   version: string;
   timestamp: string;
+  /** R5/E-M03：搜索索引就绪/降级状态 */
+  searchIndex?: {
+    ready: boolean;
+    degraded: boolean;
+    reason: string | null;
+  };
 }
 
 /** 构造统一成功响应 */

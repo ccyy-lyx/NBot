@@ -92,6 +92,40 @@ async function createFixture(): Promise<Fixture> {
       },
     },
     logger: { warn: () => undefined, error: () => undefined },
+    requestDispatch: async (sessionId) => {
+      if (!online) return;
+      const wake = await bundle.dbContext.query<{
+        wake_client_msg_id: string | null;
+      }>(
+        `SELECT wake_client_msg_id FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      const clientMsgId = wake[0]?.wake_client_msg_id;
+      if (!clientMsgId) return;
+      const queueRows = await bundle.dbContext.query<{ content: string }>(
+        `SELECT content FROM code_send_queue
+          WHERE code_session_id = $1 AND client_msg_id = $2`,
+        [sessionId, clientMsgId]
+      );
+      await bundle.dbContext.query(
+        `UPDATE code_send_queue SET status = 'sent', worker_ack_at = NOW()
+          WHERE code_session_id = $1 AND client_msg_id = $2`,
+        [sessionId, clientMsgId]
+      );
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET wake_delivered_at = NOW(), status = 'running'
+          WHERE id = $1 AND wake_client_msg_id = $2`,
+        [sessionId, clientMsgId]
+      );
+      sent.push({
+        type: 'code.run_turn',
+        payload: {
+          sessionId,
+          clientMsgId,
+          prompt: queueRows[0]?.content ?? '',
+        },
+      });
+    },
   });
 
   return {
@@ -598,6 +632,48 @@ describe('B2-1 S2 子智能体编排', () => {
         [created.childSessionId]
       );
       expect(messages).toHaveLength(1);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R5/S-B11 连续两批子任务各自唤醒一次且不复用送达标记', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const first = await createChild(fixture, 'batch-1', 'readonly');
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      await fixture.orchestrator.onTurnTerminal(first.childSessionId, 'done');
+      const firstWakes = await fixture.bundle.dbContext.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM code_messages
+          WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
+        [fixture.parentId]
+      );
+      expect(firstWakes[0].count).toBe('1');
+
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'running' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      const second = await createChild(fixture, 'batch-2', 'readonly');
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.orchestrator.onTurnTerminal(second.childSessionId, 'done');
+      const secondWakes = await fixture.bundle.dbContext.query<{
+        count: string;
+      }>(
+        `SELECT COUNT(*)::text AS count FROM code_messages
+          WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
+        [fixture.parentId]
+      );
+      expect(secondWakes[0].count).toBe('2');
     } finally {
       await fixture.bundle.close();
     }

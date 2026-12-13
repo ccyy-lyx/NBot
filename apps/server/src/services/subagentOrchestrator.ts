@@ -195,6 +195,8 @@ export class SubagentOrchestrator {
   private readonly mcp?: CodeMcpRuntimeConfig;
   private readonly requestDispatch?: (sessionId: string) => Promise<void>;
   private readonly chains = new Map<string, Promise<void>>();
+  /** R5：已取消子任务的进程内即时标记，关闭配置读取/构造载荷后的最后发送窗口 */
+  private readonly cancelledRuns = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(deps: SubagentOrchestratorDeps) {
@@ -342,14 +344,30 @@ export class SubagentOrchestrator {
       const countRows = await tx.query<{ cnt: string | number }>(
         `SELECT COUNT(*) AS cnt FROM code_subagent_runs WHERE parent_session_id = $1`,
         [input.parentSessionId]
-      );
-      if (Number(countRows[0]?.cnt ?? 0) >= this.limits.maxTotal) {
+      );      if (Number(countRows[0]?.cnt ?? 0) >= this.limits.maxTotal) {
         throw new AppError({
           statusCode: 409,
           code: 'VALIDATION_ERROR',
           message: 'Subagent total limit reached',
           userMessage: `同一父会话最多派发 ${this.limits.maxTotal} 个子任务`,
         });
+      }
+
+      // R5/S-B11：新一批子任务开始时重置上一批的汇总/送达标记
+      const pendingAwaited = await tx.query<{ cnt: string | number }>(
+        `SELECT COUNT(*) AS cnt FROM code_subagent_runs
+          WHERE parent_session_id = $1 AND awaited = TRUE
+            AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')`,
+        [input.parentSessionId]
+      );
+      if (Number(pendingAwaited[0]?.cnt ?? 0) === 0) {
+        await tx.query(
+          `UPDATE code_sessions
+              SET wake_summary_written_at = NULL, wake_delivered_at = NULL,
+                  wake_client_msg_id = NULL, updated_at = NOW()
+            WHERE id = $1`,
+          [input.parentSessionId]
+        );
       }
 
       const childPermission =
@@ -519,8 +537,29 @@ export class SubagentOrchestrator {
   /** Worker 轮次终态：先结算子会话，再处理父会话等待/唤醒 */
   async onTurnTerminal(
     sessionId: string,
-    kind: 'done' | 'error'
+    kind: 'done' | 'error',
+    clientMsgId?: string | null
   ): Promise<void> {
+    // R5/S-B11：只有匹配当前唤醒消息的真实运行记录才标记已送达
+    await this.db
+      .query(
+        `UPDATE code_sessions s
+            SET wake_delivered_at = COALESCE(s.wake_delivered_at, NOW()),
+                updated_at = NOW()
+          WHERE s.id = $1
+            AND s.wake_client_msg_id IS NOT NULL
+            AND s.wake_delivered_at IS NULL
+            AND (
+              ($2::text IS NOT NULL AND $2::text = s.wake_client_msg_id)
+              OR EXISTS (
+                SELECT 1 FROM code_turn_runs r
+                 WHERE r.code_session_id = s.id
+                   AND r.client_msg_id = s.wake_client_msg_id
+              )
+            )`,
+        [sessionId, clientMsgId ?? null]
+      )
+      .catch(() => undefined);
     const childRows = await this.db.query<SubagentRow>(
       `SELECT * FROM code_subagent_runs
         WHERE child_session_id = $1
@@ -529,8 +568,13 @@ export class SubagentOrchestrator {
       [sessionId]
     );
     if (childRows[0]) {
-      // B2-6：本层追问（queued/sending）或下层子任务未收口时先不结算
-      if (!(await this.hasPendingSettlementWork(sessionId))) {
+      // B2-6：本层追问（queued/sending）或下层子任务未收口时先不结算；
+      // onTurnTerminal 表示本轮已经结束，忽略 DB 中尚未刷新为 idle 的活动状态
+      if (
+        !(await this.hasPendingSettlementWork(sessionId, {
+          ignoreActiveTurn: true,
+        }))
+      ) {
         await this.settleChild(childRows[0], kind);
       }
     }
@@ -570,7 +614,10 @@ export class SubagentOrchestrator {
   }
 
   /** 本层追问（queued/sending）、待恢复门禁或下层未终态子任务任一存在即视为未收口 */
-  private async hasPendingSettlementWork(sessionId: string): Promise<boolean> {
+  private async hasPendingSettlementWork(
+    sessionId: string,
+    options: { ignoreActiveTurn?: boolean } = {}
+  ): Promise<boolean> {
     const queued = await this.db.query<{ id: string }>(
       `SELECT id FROM code_send_queue
         WHERE code_session_id = $1 AND status IN ('queued', 'sending')
@@ -586,6 +633,17 @@ export class SubagentOrchestrator {
       [sessionId]
     );
     if (recovery[0]) return true;
+    const activeTurn = options.ignoreActiveTurn
+      ? []
+      : await this.db.query<{ id: string }>(
+          `SELECT id FROM code_sessions
+            WHERE id = $1
+              AND (status IN ('running', 'waiting_approval', 'waiting_question')
+                   OR active_run_id IS NOT NULL)
+            LIMIT 1`,
+          [sessionId]
+        );
+    if (activeTurn[0]) return true;
     const descendants = await this.db.query<{ cnt: string | number }>(
       `SELECT COUNT(*) AS cnt FROM code_subagent_runs
         WHERE parent_session_id = $1 AND awaited = TRUE
@@ -930,6 +988,34 @@ export class SubagentOrchestrator {
       claimed[0].role === 'reviewer'
         ? buildReviewerPrompt(claimed[0].prompt, child.project_abs_path)
         : claimed[0].prompt;
+    const payload = await buildCodeRunTurnPayload(this.db, child, {
+      content: runPrompt,
+      workflowSkill: child.active_workflow_skill,
+      attachments: [],
+      clientMsgId: `subagent-run:${claimed[0].id}`,
+      mcpServers: buildCodeMcpServers(
+        this.mcp,
+        child.id,
+        `subagent-run:${claimed[0].id}`
+      ),
+    });
+    // R5/E-B09：载荷构造完成后再次复核取消标记与 DB 运行态
+    if (this.cancelledRuns.has(claimed[0].id)) {
+      if (createdWorktree) {
+        await this.removeUnusedWorktree(child.id, createdWorktree);
+      }
+      return false;
+    }
+    const afterBuild = await this.db.query<{ id: string }>(
+      `SELECT id FROM code_subagent_runs WHERE id = $1 AND status = 'running' LIMIT 1`,
+      [claimed[0].id]
+    );
+    if (!afterBuild[0]) {
+      if (createdWorktree) {
+        await this.removeUnusedWorktree(child.id, createdWorktree);
+      }
+      return false;
+    }
     try {
       const activated = await this.db.query<{ id: string }>(
         `UPDATE code_sessions
@@ -957,17 +1043,13 @@ export class SubagentOrchestrator {
           `subagent-run:${claimed[0].id}`,
         ]
       );
-      const payload = await buildCodeRunTurnPayload(this.db, child, {
-        content: runPrompt,
-        workflowSkill: child.active_workflow_skill,
-        attachments: [],
-        clientMsgId: `subagent-run:${claimed[0].id}`,
-        mcpServers: buildCodeMcpServers(
-          this.mcp,
-          child.id,
-          `subagent-run:${claimed[0].id}`
-        ),
-      });
+      // R5/E-B09：真正下发前做最后一次取消复核
+      if (this.cancelledRuns.has(claimed[0].id)) {
+        if (createdWorktree) {
+          await this.removeUnusedWorktree(child.id, createdWorktree);
+        }
+        return false;
+      }
       this.workerHub.sendToWorker('code.run_turn', payload);
       this.broadcast(claimed[0], claimed[0].parent_session_id);
       return true;
@@ -1198,37 +1280,52 @@ export class SubagentOrchestrator {
       ) {
         return;
       }
-      const claimed = await this.db.query<{ id: string }>(
-        `UPDATE code_sessions SET status = 'running', updated_at = NOW()
-          WHERE id = $1 AND status IN ('waiting_subagent', 'idle')
+      // R5/S-B11：唤醒走可靠队列，由 Worker 回执后再写 wake_delivered_at
+      const queueRow = await this.db.query<{
+        id: string;
+        status: string;
+      }>(
+        `SELECT id, status FROM code_send_queue
+          WHERE code_session_id = $1 AND client_msg_id = $2 LIMIT 1`,
+        [parentSessionId, clientMsgId]
+      );
+      if (!queueRow[0]) {
+        await this.db.query(
+          `INSERT INTO code_send_queue
+             (code_session_id, client_msg_id, content, workflow_skill, attachments, position)
+           VALUES ($1, $2, $3, $4, '[]'::jsonb,
+                   COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1)`,
+          [
+            parentSessionId,
+            clientMsgId,
+            prompt,
+            parent.active_workflow_skill,
+          ]
+        );
+      } else if (
+        queueRow[0].status === 'canceled' ||
+        queueRow[0].status === 'failed'
+      ) {
+        await this.db.query(
+          `UPDATE code_send_queue
+              SET status = 'queued', content = $3, error = NULL, last_error = NULL,
+                  attempts = 0, lease_token = NULL,
+                  position = COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1,
+                  updated_at = NOW()
+            WHERE id = $2`,
+          [parentSessionId, queueRow[0].id, prompt]
+        );
+      }
+      const toIdle = await this.db.query<{ id: string }>(
+        `UPDATE code_sessions SET status = 'idle', updated_at = NOW()
+          WHERE id = $1 AND status = 'waiting_subagent'
           RETURNING id`,
         [parentSessionId]
       );
-      if (!claimed[0]) return;
-      const payload = await buildCodeRunTurnPayload(this.db, parent, {
-        content: prompt,
-        workflowSkill: parent.active_workflow_skill,
-        attachments: [],
-        clientMsgId,
-        mcpServers: buildCodeMcpServers(
-          this.mcp,
-          parentSessionId,
-          clientMsgId
-        ),
-      });
-      this.workerHub.sendToWorker('code.run_turn', payload);
-      await this.db.query(
-        `UPDATE code_sessions
-            SET wake_delivered_at = NOW(), updated_at = NOW()
-          WHERE id = $1`,
-        [parentSessionId]
-      );
-      await this.db.query(
-        `UPDATE code_subagent_runs SET awaited = FALSE, updated_at = NOW()
-          WHERE parent_session_id = $1 AND awaited = TRUE`,
-        [parentSessionId]
-      );
-      this.broadcastStatus(parentSessionId, 'running');
+      if (toIdle[0]) {
+        this.broadcastStatus(parentSessionId, 'idle');
+      }
+      await this.requestDispatch?.(parentSessionId).catch(() => undefined);
     } catch (err) {
       this.logger.warn(
         {
@@ -1246,6 +1343,7 @@ export class SubagentOrchestrator {
   }
 
   private async cancelRun(run: SubagentRow, reason: string): Promise<boolean> {
+    this.cancelledRuns.add(run.id);
     const updated = await this.db.query<SubagentRow>(
       `UPDATE code_subagent_runs
           SET status = 'canceled', error_reason = $2, ended_at = NOW(), updated_at = NOW()

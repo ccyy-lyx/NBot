@@ -6,6 +6,7 @@ import {
   assertPublicUrl,
   isPrivateAddress,
   requestOutbound,
+  withOutboundDeadline,
 } from '../src/services/outboundGuard.js';
 import { writeLocalFileFailureNotice } from '../src/routes/conversations.js';
 
@@ -76,6 +77,12 @@ describe('R3 出站与 Provider 安全', () => {
     await expect(
       assertPublicUrl(new URL('http://metadata.google.internal'), true)
     ).rejects.toThrow(/元数据/);
+    await expect(
+      assertPublicUrl(new URL('http://169.254.169.254'), true)
+    ).rejects.toThrow(/链路本地|元数据/);
+    await expect(
+      assertPublicUrl(new URL('http://[fe80::1]'), true)
+    ).rejects.toThrow(/链路本地|元数据/);
 
     const server = http.createServer((_req, res) => {
       res.writeHead(302, { Location: '/next' });
@@ -243,6 +250,40 @@ describe('R3 出站与 Provider 安全', () => {
       }
     } finally {
       await bundle.close();
+    }
+  });
+
+  it('慢速 DNS/解析步骤受整次总截止时间约束', async () => {
+    await expect(
+      withOutboundDeadline(
+        new Promise(() => undefined),
+        80
+      )
+    ).rejects.toMatchObject({ code: 'OUTBOUND_TIMEOUT' });
+  });
+
+  it('慢速滴流响应触发整次总截止时间', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      const timer = setInterval(() => {
+        if (!res.writableEnded) res.write('a');
+      }, 50);
+      res.on('close', () => clearInterval(timer));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    const port =
+      typeof address === 'object' && address ? address.port : 0;
+    try {
+      await expect(
+        requestOutbound(`http://127.0.0.1:${port}/`, {
+          maxBytes: 100_000,
+          timeoutMs: 200,
+          allowPrivateNetwork: true,
+        })
+      ).rejects.toThrow(/超时/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 

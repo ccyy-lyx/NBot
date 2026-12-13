@@ -33,6 +33,28 @@ export function isApprovedSearchIndexSqlState(code: string): boolean {
   );
 }
 
+/** 迁移收尾/启动时幂等补建搜索索引；仅批准 SQLSTATE 降级，其余抛出 */
+export async function ensureChatSearchIndex(
+  db: DbContext
+): Promise<SearchIndexStatus> {
+  try {
+    await db.exec(`
+      CREATE EXTENSION IF NOT EXISTS pg_trgm;
+      CREATE INDEX IF NOT EXISTS idx_chat_messages_content_trgm
+        ON chat_messages USING gin (content gin_trgm_ops);
+    `);
+  } catch (error) {
+    const code = String((error as { code?: unknown }).code ?? '');
+    if (!isApprovedSearchIndexSqlState(code)) throw error;
+    return {
+      ready: false,
+      degraded: true,
+      reason: `搜索索引创建已降级（SQLSTATE ${code}）`,
+    };
+  }
+  return getSearchIndexStatus(db);
+}
+
 export interface SearchIndexStatus {
   ready: boolean;
   degraded: boolean;
@@ -148,7 +170,9 @@ export async function createDbContext(
         });
       },
       async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
-        return applySqlMigrations(ctx, migrationsDir);
+        const applied = await applySqlMigrations(ctx, migrationsDir);
+        await ensureChatSearchIndex(ctx);
+        return applied;
       },
       async close(): Promise<void> {
         await client.close();
@@ -202,7 +226,9 @@ export async function createDbContext(
       }
     },
     async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
-      return applySqlMigrations(ctx, migrationsDir);
+      const applied = await applySqlMigrations(ctx, migrationsDir);
+      await ensureChatSearchIndex(ctx);
+      return applied;
     },
     async close(): Promise<void> {
       await pool.end();

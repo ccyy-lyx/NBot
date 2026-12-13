@@ -225,6 +225,9 @@ function isAlwaysBlockedIpv6(address: string): boolean {
   if (lower === '::' || lower === '::1') return true;
   if (lower.startsWith('fe80:')) return true;
   if (lower.startsWith('ff')) return true;
+  if (lower === 'fd00:ec2::254' || lower.startsWith('fd00:ec2::254%')) {
+    return true;
+  }
   if (lower.startsWith('2001:db8:')) return true;
   const mapped = ipv4FromMappedIpv6(lower);
   if (mapped) {

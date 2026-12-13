@@ -341,7 +341,11 @@ export interface WorkerHubHooks {
   /** S3 注册：收到原生结构化提问时落库并广播提问卡 */
   onQuestionRequested?: (req: WorkerQuestionInbound) => Promise<void>;
   /** B2-5 注册：轮次终态落库并广播后，自动派发下一条排队消息 */
-  onTurnTerminal?: (sessionId: string, kind: 'done' | 'error') => Promise<void>;
+  onTurnTerminal?: (
+    sessionId: string,
+    kind: 'done' | 'error',
+    clientMsgId?: string | null
+  ) => Promise<void>;
   /** B2-5 注册：Worker 上线后补派空闲会话的队首 */
   onWorkerOnline?: () => Promise<void>;
 }
@@ -1939,7 +1943,11 @@ export class WorkerHub {
     // B2-5：先广播终态，再自动推进队列；派发失败由服务自己记录，不影响流事件
     if (persisted.terminalApplied) {
       void this.hooks
-        .onTurnTerminal?.(sessionId, kind === 'done' ? 'done' : 'error')
+        .onTurnTerminal?.(
+          sessionId,
+          kind === 'done' ? 'done' : 'error',
+          typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null
+        )
         .catch((err) => {
           this.logger.warn(
             {
@@ -2038,6 +2046,25 @@ export class WorkerHub {
     );
     const row = rows[0];
     if (!row) return;
+    // R5/S-B11：父唤醒以 Worker 回执确认送达
+    if (clientMsgId.startsWith('subagent-wake:')) {
+      await this.dbContext
+        .query(
+          `UPDATE code_sessions
+              SET wake_delivered_at = NOW(), updated_at = NOW()
+            WHERE id = $1 AND wake_client_msg_id = $2
+              AND wake_delivered_at IS NULL`,
+          [sessionId, clientMsgId]
+        )
+        .catch(() => undefined);
+      await this.dbContext
+        .query(
+          `UPDATE code_subagent_runs SET awaited = FALSE, updated_at = NOW()
+            WHERE parent_session_id = $1 AND awaited = TRUE`,
+          [sessionId]
+        )
+        .catch(() => undefined);
+    }
     // R1：回执同时建立“消息 → 运行轮次”绑定，供断线对账按消息标识匹配
     if (runId) {
       await this.dbContext

@@ -234,6 +234,8 @@ export class WorkerClient {
   /** M1 S10：本安装持久身份，随 hello 上报给 Hub */
   private readonly installId: string;
   private readonly activeTurns = new Map<string, AbortController>();
+  /** R5：会话当前工作目录，供 worktree.remove 复核本机占用 */
+  private readonly sessionCwds = new Map<string, string>();
   /** B2-2：按 Agent 的活动轮次归属（目前只限制 agy 单活动轮次）；锁带 turnId 防旧轮次误清 */
   private readonly agentActiveSessions = new Map<string, AgentTurnLock>();
   /** B2-2 S3：单活动轮次 Agent 的 FIFO 等待队列（agentId -> 队列） */
@@ -313,6 +315,7 @@ export class WorkerClient {
       onIdleClose: (sessionId) => {
         this.sessionProjects.delete(sessionId);
         this.sessionPermissionModes.delete(sessionId);
+        this.sessionCwds.delete(sessionId);
         this.registeredPids.delete(sessionId);
         void this.processRegistry.remove(sessionId);
         this.approvalGate.clearSessionPolicy(sessionId);
@@ -599,6 +602,32 @@ export class WorkerClient {
   }
   public getInstallId(): string {
     return this.installId;
+  }
+
+  /** R5：实际删除隔离目录前复核本机活动/排队任务占用 */
+  private isWorktreePathInUse(worktreePath: string): boolean {
+    const normalize = (value: string) =>
+      process.platform === 'win32'
+        ? path.resolve(value).toLowerCase()
+        : path.resolve(value);
+    const target = normalize(worktreePath);
+    const activeSessions = new Set<string>(this.activeTurns.keys());
+    for (const lock of this.agentActiveSessions.values()) {
+      activeSessions.add(lock.sessionId);
+    }
+    for (const [sessionId, cwd] of this.sessionCwds.entries()) {
+      if (normalize(cwd) === target && activeSessions.has(sessionId)) {
+        return true;
+      }
+    }
+    for (const queue of this.agentTurnQueues.values()) {
+      for (const item of queue) {
+        const cwd =
+          typeof item.payload.cwd === 'string' ? item.payload.cwd : '';
+        if (cwd && normalize(cwd) === target) return true;
+      }
+    }
+    return false;
   }
 
   /** R2/E-B02：Worktree RPC 的仓库根必须在本机授权目录内 */
@@ -993,6 +1022,7 @@ export class WorkerClient {
     agentId: string;
     sessionId: string;
     payload: Record<string, unknown>;
+    turnId: string;
   }): void {
     const queue = this.agentTurnQueues.get(params.agentId) ?? [];
     const clientMsgId =
@@ -1003,7 +1033,7 @@ export class WorkerClient {
       queueId: randomUUID(),
       agentId: params.agentId,
       sessionId: params.sessionId,
-      turnId: randomUUID(),
+      turnId: params.turnId,
       payload: params.payload,
       clientMsgId,
       enqueuedAt: Date.now(),
@@ -1241,6 +1271,8 @@ export class WorkerClient {
     const modelOptions = readModelOptions(payload.modelOptions);
     const projectId = String(payload.projectId ?? '');
     if (projectId) this.sessionProjects.set(sessionId, projectId);
+    const workloadCwd = String(payload.cwd ?? '');
+    if (workloadCwd) this.sessionCwds.set(sessionId, workloadCwd);
     const turnId = options?.turnId ?? randomUUID();
     const clientMsgId =
       typeof payload.clientMsgId === 'string' && payload.clientMsgId.trim()
@@ -1293,6 +1325,7 @@ export class WorkerClient {
           agentId: String(agentId),
           sessionId,
           payload,
+          turnId,
         });
         return;
       }
@@ -2339,6 +2372,9 @@ export class WorkerClient {
         this.assertAuthorizedWorktreeRepo(repoPath);
         this.assertAuthorizedWorktreePath(worktreePath, sessionId);
         this.assertNbotBranch(branch, sessionId);
+        if (this.isWorktreePathInUse(worktreePath)) {
+          throw new Error('隔离目录仍有本机任务运行或排队，已拒绝删除');
+        }
         const result = await removeWorktree({
           repoPath,
           worktreePath,
@@ -2464,17 +2500,46 @@ export class WorkerClient {
           handle = await fs.promises.open(canonical, 'r');
           const stat = await handle.stat();
           const realPath = await fs.promises.realpath(canonical);
+          const pathStat = await fs.promises.stat(realPath);
+          const sameObject =
+            (stat.dev === pathStat.dev &&
+              stat.ino === pathStat.ino &&
+              stat.ino !== 0) ||
+            (stat.size === pathStat.size &&
+              stat.mtimeMs === pathStat.mtimeMs);
+          if (!sameObject) {
+            throw new Error(
+              'CHAT_READ_FILE_RACE|文件在校验过程中发生变化，已拒绝读取'
+            );
+          }
           this.pathGuard.assertAuthorized(realPath);
           if (!stat.isFile()) {
             throw new Error('CHAT_READ_FILE_NOT_FILE|目标不是普通文件');
           }
-          if (stat.size > 200 * 1024) {
+          const maxBytes = 200 * 1024;
+          if (stat.size > maxBytes) {
             throw new Error('CHAT_READ_FILE_TOO_LARGE|文件超过 200KB，暂不读取');
           }
-          const buffer = await handle.readFile();
+          const buffer = Buffer.alloc(Math.min(stat.size, maxBytes) + 1);
+          let total = 0;
+          while (total < buffer.length) {
+            const { bytesRead } = await handle.read(
+              buffer,
+              total,
+              buffer.length - total,
+              total
+            );
+            if (bytesRead <= 0) break;
+            total += bytesRead;
+          }
+          if (total > maxBytes) {
+            throw new Error('CHAT_READ_FILE_TOO_LARGE|文件超过 200KB，暂不读取');
+          }
           let content: string;
           try {
-            content = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+            content = new TextDecoder('utf-8', { fatal: true }).decode(
+              buffer.subarray(0, total)
+            );
           } catch {
             throw new Error(
               'CHAT_READ_FILE_NOT_UTF8|文件不是合法 UTF-8 文本，已拒绝读取'

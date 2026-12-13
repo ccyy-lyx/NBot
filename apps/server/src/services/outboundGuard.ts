@@ -138,11 +138,30 @@ export async function assertPublicUrl(
     throw new OutboundError('OUTBOUND_DNS', '无法解析目标地址');
   }
   for (const address of addresses) {
+    if (isHardBlockedAddress(address)) {
+      throw new OutboundError('OUTBOUND_PRIVATE', '地址指向云元数据或链路本地，已拦截');
+    }
     if (isPrivateAddress(address) && !allowPrivateNetwork) {
       throw new OutboundError('OUTBOUND_PRIVATE', '地址指向本机或内网，已拦截');
     }
   }
   return addresses;
+}
+
+/** 无论是否允许内网，都必须硬拦截的链路本地/云元数据地址 */
+function isHardBlockedAddress(address: string): boolean {
+  if (net.isIPv4(address)) {
+    const value = ipv4ToInt(address);
+    return value !== null && ipv4InRange(value, '169.254.0.0', 16);
+  }
+  const lower = address.toLowerCase();
+  if (lower.startsWith('fe80:')) return true;
+  if (lower === 'fd00:ec2::254' || lower.startsWith('fd00:ec2::254%')) {
+    return true;
+  }
+  const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return isHardBlockedAddress(mapped[1]!);
+  return false;
 }
 
 function pinnedLookup(addresses: string[]) {
@@ -168,6 +187,33 @@ function pinnedLookup(addresses: string[]) {
   };
 }
 
+/** 在统一总截止时间内等待异步步骤（DNS/重定向等） */
+export async function withOutboundDeadline<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new OutboundError('OUTBOUND_TIMEOUT', '请求超时')),
+      Math.max(1, timeoutMs)
+    );
+    if (signal) {
+      onAbort = () =>
+        reject(new OutboundError('OUTBOUND_ABORTED', '请求已取消'));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
 export interface OutboundResponse {
   status: number;
   headers: Record<string, string | string[] | undefined>;
@@ -190,17 +236,27 @@ export async function requestOutbound(
 ): Promise<OutboundResponse> {
   let current = new URL(initialUrl);
   const maxRedirects = options.maxRedirects ?? 3;
+  const deadline = Date.now() + options.timeoutMs;
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const addresses = await assertPublicUrl(
-      current,
-      options.allowPrivateNetwork === true
+    if (Date.now() >= deadline) {
+      throw new OutboundError('OUTBOUND_TIMEOUT', '请求超时');
+    }
+    const addresses = await withOutboundDeadline(
+      assertPublicUrl(current, options.allowPrivateNetwork === true),
+      deadline - Date.now(),
+      options.signal
     );
+    if (Date.now() >= deadline) {
+      throw new OutboundError('OUTBOUND_TIMEOUT', '请求超时');
+    }
+    const remaining = Math.max(1, deadline - Date.now());
     const isHttps = current.protocol === 'https:';
     const transport = isHttps ? https : http;
     const bodyBuffer = options.body
       ? Buffer.from(options.body, 'utf8')
       : undefined;
     const response = await new Promise<OutboundResponse>((resolve, reject) => {
+      let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
       const req = transport.request(
         {
           protocol: current.protocol,
@@ -218,7 +274,8 @@ export async function requestOutbound(
           servername: net.isIP(current.hostname.replace(/^\[|\]$/g, ''))
             ? undefined
             : current.hostname,
-          timeout: options.timeoutMs,
+          timeout: remaining,
+          agent: false,
         },
         (res) => {
           const chunks: Buffer[] = [];
@@ -237,10 +294,12 @@ export async function requestOutbound(
             chunks.push(chunk);
           });
           res.on('error', (err) => {
+            if (deadlineTimer) clearTimeout(deadlineTimer);
             removeAbort();
             reject(err);
           });
           res.on('end', () => {
+            if (deadlineTimer) clearTimeout(deadlineTimer);
             removeAbort();
             resolve({
               status: res.statusCode ?? 0,
@@ -251,6 +310,9 @@ export async function requestOutbound(
           });
         }
       );
+      deadlineTimer = setTimeout(() => {
+        req.destroy(new OutboundError('OUTBOUND_TIMEOUT', '请求超时'));
+      }, remaining);
       req.on('timeout', () => {
         req.destroy(new OutboundError('OUTBOUND_TIMEOUT', '请求超时'));
       });
@@ -264,6 +326,7 @@ export async function requestOutbound(
         else options.signal.addEventListener('abort', onAbort, { once: true });
       }
       req.on('error', (err) => {
+        if (deadlineTimer) clearTimeout(deadlineTimer);
         removeAbort();
         reject(err);
       });

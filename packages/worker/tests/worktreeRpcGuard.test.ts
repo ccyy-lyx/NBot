@@ -71,4 +71,29 @@ describe('R2 Worker worktree RPC 路径守卫', () => {
       guard.assertAuthorizedWorktreePath(valid, 'ffffffff-0000-0000-0000-000000000000')
     ).toThrow(/不匹配/);
   });
+
+  it('worktree 删除前识别本机活动/排队占用', () => {
+    const home = makeHome();
+    const nbotHome = path.join(home, 'home');
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const valid = path.join(nbotHome, 'worktrees', 'repo', sessionId);
+    fs.mkdirSync(valid, { recursive: true });
+    const client = new WorkerClient({
+      hubWsUrl: 'ws://127.0.0.1:1',
+      workerToken: 'token',
+      nodeKey: 'test',
+      nbotHome,
+      authorizedDirs: [valid],
+    });
+    const internals = client as unknown as {
+      sessionCwds: Map<string, string>;
+      activeTurns: Map<string, unknown>;
+      isWorktreePathInUse(value: string): boolean;
+    };
+    internals.sessionCwds.set('s1', valid);
+    internals.activeTurns.set('s1', {});
+    expect(internals.isWorktreePathInUse(valid)).toBe(true);
+    internals.activeTurns.clear();
+    expect(internals.isWorktreePathInUse(valid)).toBe(false);
+  });
 });

@@ -306,6 +306,80 @@ describe('R2 子任务权限与目录', () => {
     }
   });
 
+  it('合并失败保留原隔离目录，不把状态降为 failed', async () => {
+    const { bundle, auth, projectId, hub } = await setup();
+    try {
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '合并失败',
+        worktreePath: 'D:/nbot-home/worktrees/r2-merge-fail',
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      hub.callWorkerRpc = vi.fn(async (method: string) =>
+        method === 'worktree.merge'
+          ? {
+              ok: false,
+              merged: false,
+              conflict: false,
+              conflictFiles: [],
+              error: '主项目有未提交改动',
+            }
+          : { ok: true }
+      ) as unknown as typeof hub.callWorkerRpc;
+      const res = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+        headers: auth,
+        payload: { confirm: true },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().data.merged).toBe(false);
+      const rows = await bundle.dbContext.query<{
+        worktree_status: string;
+        worktree_error: string | null;
+      }>(
+        `SELECT worktree_status, worktree_error FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(rows[0].worktree_status).toBe('ready');
+      expect(rows[0].worktree_error).toContain('未提交改动');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('Worktree 路由在另一安装在线时返回 409', async () => {
+    const { bundle, auth, projectId, nodeId, hub } = await setup();
+    try {
+      (hub as unknown as { nodeId: string }).nodeId = nodeId;
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '归属',
+        worktreePath: 'D:/nbot-home/worktrees/r2-owner',
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      const otherNodeId = randomUUID();
+      await bundle.dbContext.query(
+        `INSERT INTO worker_nodes (id, node_key, hostname, platform, online)
+         VALUES ($1, 'other-pc', 'other-pc', 'linux', TRUE)`,
+        [otherNodeId]
+      );
+      await bundle.dbContext.query(
+        `UPDATE authorized_projects SET worker_node_id = $2 WHERE id = $1`,
+        [projectId, otherNodeId]
+      );
+      const res = await bundle.app.inject({
+        method: 'GET',
+        url: `/api/v1/code/sessions/${sessionId}/worktree`,
+        headers: auth,
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error?.userMessage).toContain('另一台安装');
+    } finally {
+      await bundle.close();
+    }
+  });
+
   it('GET worktree 迟到结果不覆盖清理中/已清理状态', async () => {
     const { bundle, auth, projectId, hub } = await setup();
     try {

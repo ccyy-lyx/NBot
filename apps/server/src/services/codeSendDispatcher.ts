@@ -40,6 +40,7 @@ interface QueuedSendRow extends Record<string, unknown> {
 interface StaleSendingRow extends QueuedSendRow {
   run_id: string | null;
   last_attempt_at: Date | string | null;
+  lease_version: number | string;
 }
 
 interface DispatcherLogger {
@@ -199,7 +200,8 @@ export class CodeSendDispatcher {
       const cutoff = new Date(nowMs - this.leaseMs);
       const rows = await this.db.query<StaleSendingRow>(
         `SELECT id, code_session_id, client_msg_id, content, workflow_skill,
-                attachments, position, attempts, run_id, last_attempt_at, lease_token
+                attachments, position, attempts, run_id, last_attempt_at, lease_token,
+                lease_version
            FROM code_send_queue
           WHERE status = 'sending'
             AND last_attempt_at IS NOT NULL
@@ -224,7 +226,7 @@ export class CodeSendDispatcher {
         const runRows = await this.db.query<{ run_id: string }>(
           `SELECT run_id FROM code_turn_runs
             WHERE code_session_id = $1 AND client_msg_id = $2
-              AND status IN ('running', 'done')
+              AND status IN ('running', 'done', 'error')
             ORDER BY started_at DESC
             LIMIT 1`,
           [row.code_session_id, row.client_msg_id]
@@ -246,6 +248,15 @@ export class CodeSendDispatcher {
           continue;
         }
         const attempts = Number(row.attempts ?? 0);
+        // R5/0044：升级前旧格式在途项无法证明未执行，绝不自动重派
+        if (!row.lease_token && Number(row.lease_version ?? 0) === 0) {
+          const canceled = await this.cancelItem(
+            row,
+            '升级前在途排队任务执行结果未知，已暂停自动重发，请确认后重发'
+          );
+          result.canceled += canceled ? 1 : 0;
+          continue;
+        }
         if (attempts >= this.maxAttempts) {
           const canceled = await this.cancelItem(row);
           result.canceled += canceled ? 1 : 0;
@@ -444,15 +455,21 @@ export class CodeSendDispatcher {
       await this.cancelItem(item, `${QUEUE_CANCEL_NOTICE}：${message}`);
       return;
     }
+    let applied = true;
     try {
       await this.db.withTransaction(async (tx) => {
-        await tx.query(
+        const rows = await tx.query<{ id: string }>(
           `UPDATE code_send_queue
               SET status = 'queued', last_error = $2, updated_at = NOW()
             WHERE id = $1 AND status = 'sending'
-              AND lease_token IS NOT DISTINCT FROM $3::text`,
+              AND lease_token IS NOT DISTINCT FROM $3::text
+            RETURNING id`,
           [item.id, message, item.lease_token ?? null]
         );
+        if (rows.length === 0) {
+          applied = false;
+          return;
+        }
         await tx.query(
           `UPDATE code_sessions
               SET status = 'idle', updated_at = NOW()
@@ -461,6 +478,7 @@ export class CodeSendDispatcher {
         );
       });
     } catch (err) {
+      applied = false;
       this.logger.error(
         {
           sessionId: item.code_session_id,
@@ -470,6 +488,7 @@ export class CodeSendDispatcher {
         'Hub 队列派发失败后回滚异常'
       );
     }
+    if (!applied) return;
     this.broadcast(item, 'queued', message);
   }
 

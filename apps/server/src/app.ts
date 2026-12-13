@@ -14,7 +14,11 @@ import {
   redactSensitiveText,
   type HealthData,
 } from '@nbot/shared';
-import { createDbContext, type DbContext } from './db/index.js';
+import {
+  createDbContext,
+  getSearchIndexStatus,
+  type DbContext,
+} from './db/index.js';
 import { AppError } from './lib/errors.js';
 import { createAuthGuards, type AuthGuards } from './plugins/auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
@@ -302,6 +306,7 @@ export async function createApp(
       status: 'ok',
       version: '0.1.0',
       timestamp: new Date().toISOString(),
+      searchIndex: await getSearchIndexStatus(dbContext),
     };
     return createSuccess(payload);
   });
@@ -469,8 +474,8 @@ export async function createApp(
     },
   });
   subagentOrchestratorRef = subagentOrchestrator;
-  workerHub.hooks.onTurnTerminal = async (sessionId, kind) => {
-    await subagentOrchestrator.onTurnTerminal(sessionId, kind);
+  workerHub.hooks.onTurnTerminal = async (sessionId, kind, clientMsgId) => {
+    await subagentOrchestrator.onTurnTerminal(sessionId, kind, clientMsgId);
     await codeSendDispatcher.dispatchNext(sessionId);
   };
   workerHub.hooks.onWorkerOnline = async () => {

@@ -39,6 +39,15 @@ describe('R3 0035 搜索索引迁移可观测性', () => {
       expect(typeof status.ready).toBe('boolean');
       expect(typeof status.degraded).toBe('boolean');
       if (!status.ready) expect(status.reason).toBeTruthy();
+      const health = await bundle.app.inject({
+        method: 'GET',
+        url: '/api/v1/health',
+      });
+      expect(health.statusCode).toBe(200);
+      expect(health.json().data.searchIndex).toMatchObject({
+        ready: expect.any(Boolean),
+        degraded: expect.any(Boolean),
+      });
     } finally {
       await bundle.close();
     }

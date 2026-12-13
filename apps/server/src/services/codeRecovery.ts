@@ -248,14 +248,23 @@ export async function recoverSession(
     );
   }
   if (!existing.external_session_ref) {
-    await deps.db.query(
+    // R5/E-B10：仅当仍是同一恢复批次且未被放弃时才写失败
+    const updated = await deps.db.query<{ id: string }>(
       `UPDATE code_sessions
           SET recovery_status = 'recovery_failed',
               recovery_error = '缺少原生会话引用，无法恢复',
               recovery_checked_at = NOW(), updated_at = NOW()
-        WHERE id = $1`,
-      [sessionId]
+        WHERE id = $1
+          AND recovery_status <> 'reset_required'
+          AND recovery_batch = $2
+        RETURNING id`,
+      [sessionId, existing.recovery_batch]
     );
+    if (!updated[0]) {
+      const latest = await loadRecoveryRow(deps.db, sessionId);
+      if (!latest) throw new Error('会话不存在');
+      return toRecoveryDto(latest);
+    }
     await writeFailureNotice(
       deps,
       sessionId,

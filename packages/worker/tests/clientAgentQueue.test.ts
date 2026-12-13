@@ -114,6 +114,7 @@ async function startHarness() {
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   const connections: WebSocket[] = [];
   const streamEvents: CapturedStream[] = [];
+  const queueAcks: Array<Record<string, unknown>> = [];
   const state = {
     started: [] as string[],
     finish: new Map<string, () => void>(),
@@ -129,6 +130,9 @@ async function startHarness() {
           payload?: Record<string, unknown>;
         };
         if (msg.type === 'worker.hello') hello.count += 1;
+        if (msg.type === 'code.queue_ack' && msg.payload) {
+          queueAcks.push(msg.payload);
+        }
         if (msg.type === 'code.stream' && msg.payload) {
           streamEvents.push({
             sessionId: String(msg.payload.sessionId ?? ''),
@@ -200,7 +204,7 @@ async function startHarness() {
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 });
   };
 
-  return { streamEvents, state, send, runTurn, close, runtime };
+  return { streamEvents, state, send, runTurn, close, runtime, queueAcks };
 }
 
 function queuedEvents(events: CapturedStream[], sessionId: string) {
@@ -353,6 +357,10 @@ describe('B2-2 S4 agy 队列安全停止', () => {
       expect(terminal?.kind).toBe('error');
       expect(terminal?.runId).toBeTruthy();
       expect(terminal?.clientMsgId).toBe('msg-G');
+      const ack = harness.queueAcks.find(
+        (item) => item.clientMsgId === 'msg-G'
+      );
+      expect(ack?.runId).toBe(terminal?.runId);
       expect(harness.state.started).not.toContain('G');
     } finally {
       await harness.close();
