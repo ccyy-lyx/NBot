@@ -19,6 +19,85 @@ const defaultMigrationsDir = path.resolve(currentDir, '../../drizzle');
 
 export type DatabaseDriver = 'postgres' | 'pglite';
 
+/** E-M03：只有这些 SQLSTATE 允许搜索索引迁移降级 */
+export const APPROVED_SEARCH_INDEX_DEGRADATIONS = [
+  '0A000',
+  '42501',
+  '42704',
+  '58P01',
+] as const;
+
+export function isApprovedSearchIndexSqlState(code: string): boolean {
+  return (APPROVED_SEARCH_INDEX_DEGRADATIONS as readonly string[]).includes(
+    code.toUpperCase()
+  );
+}
+
+/** 迁移收尾/启动时幂等补建搜索索引；仅批准 SQLSTATE 降级，其余抛出 */
+export async function ensureChatSearchIndex(
+  db: DbContext
+): Promise<SearchIndexStatus> {
+  try {
+    await db.exec(`
+      CREATE EXTENSION IF NOT EXISTS pg_trgm;
+      CREATE INDEX IF NOT EXISTS idx_chat_messages_content_trgm
+        ON chat_messages USING gin (content gin_trgm_ops);
+    `);
+  } catch (error) {
+    const code = String((error as { code?: unknown }).code ?? '');
+    if (!isApprovedSearchIndexSqlState(code)) throw error;
+    return {
+      ready: false,
+      degraded: true,
+      reason: `搜索索引创建已降级（SQLSTATE ${code}）`,
+    };
+  }
+  return getSearchIndexStatus(db);
+}
+
+export interface SearchIndexStatus {
+  ready: boolean;
+  degraded: boolean;
+  reason: string | null;
+}
+
+/** 公开健康检查只暴露受控提示，原始数据库错误仅写服务端日志 */
+export const SEARCH_INDEX_ERROR_REASON = '搜索索引检查异常，请查看服务端日志';
+
+/** 可核验的搜索索引状态；不改表结构，仅查询 pg_indexes */
+export async function getSearchIndexStatus(
+  db: DbContext,
+  logger?: {
+    warn(obj: Record<string, unknown>, message?: string): void;
+  }
+): Promise<SearchIndexStatus> {
+  try {
+    // R6/E-M03：按 schema + 表名 + 索引名精确匹配，避免其他表同名索引误判就绪
+    const rows = await db.query<{ count: string | number }>(
+      `SELECT COUNT(*) AS count FROM pg_indexes
+        WHERE schemaname = current_schema()
+          AND tablename = 'chat_messages'
+          AND indexname = 'idx_chat_messages_content_trgm'`
+    );
+    const ready = Number(rows[0]?.count ?? 0) > 0;
+    return {
+      ready,
+      degraded: !ready,
+      reason: ready ? null : 'pg_trgm 搜索索引不可用，中文检索已降级为 ILIKE',
+    };
+  } catch (err) {
+    logger?.warn(
+      { err: err instanceof Error ? err : new Error(String(err)) },
+      '搜索索引状态检查异常'
+    );
+    return {
+      ready: false,
+      degraded: true,
+      reason: SEARCH_INDEX_ERROR_REASON,
+    };
+  }
+}
+
 /** 事务内查询接口（保证多条 SQL 严格绑定在同一物理连接上） */
 export interface DbTx {
   query<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -104,7 +183,9 @@ export async function createDbContext(
         });
       },
       async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
-        return applySqlMigrations(ctx, migrationsDir);
+        const applied = await applySqlMigrations(ctx, migrationsDir);
+        await ensureChatSearchIndex(ctx);
+        return applied;
       },
       async close(): Promise<void> {
         await client.close();
@@ -158,7 +239,9 @@ export async function createDbContext(
       }
     },
     async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
-      return applySqlMigrations(ctx, migrationsDir);
+      const applied = await applySqlMigrations(ctx, migrationsDir);
+      await ensureChatSearchIndex(ctx);
+      return applied;
     },
     async close(): Promise<void> {
       await pool.end();

@@ -33,6 +33,27 @@ export interface ChatUsageDto {
   createdAt: string;
 }
 
+export interface ChatUsageCostDto {
+  /** 币种（CNY / USD） */
+  currency: string;
+  /** 估算费用，按 1M Token 单价折算，保留 6 位小数 */
+  amount: number;
+  /** 已匹配单价且有真实用量的调用数 */
+  pricedCalls: number;
+}
+
+export interface ChatModelPriceDto {
+  id: string;
+  model: string;
+  currency: string;
+  inputPerMillion: number;
+  outputPerMillion: number;
+  cachedInputPerMillion: number | null;
+  cacheWritePerMillion: number | null;
+  effectiveFrom: string;
+  createdAt: string;
+}
+
 export interface ChatUsageSummaryDto {
   totalCalls: number;
   successCalls: number;
@@ -43,6 +64,10 @@ export interface ChatUsageSummaryDto {
   outputTokens: number;
   cachedInputTokens: number;
   cacheWriteTokens: number;
+  /** 仅主人响应返回；按币种分别汇总，不跨币种相加 */
+  costs?: ChatUsageCostDto[];
+  /** 仅主人响应返回；无单价或用量未知、无法计费的调用数 */
+  unpricedCalls?: number;
 }
 
 export interface ChatUsageListDto {

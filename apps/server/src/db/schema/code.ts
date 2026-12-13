@@ -78,6 +78,45 @@ export const codeSessions = pgTable('code_sessions', {
   workflowMode: varchar('workflow_mode', { length: 16 }).notNull().default('nbot'),
   webSearchMode: varchar('web_search_mode', { length: 16 }).notNull().default('inherit'),
   capabilitySnapshot: jsonb('capability_snapshot').notNull().default({}),
+  /** B2-1：父子会话与血缘；根会话 parent 为空、root 指向自身或为空（历史兼容） */
+  parentSessionId: uuid('parent_session_id'),
+  rootSessionId: uuid('root_session_id'),
+  relationshipToParent: varchar('relationship_to_parent', { length: 16 }),
+  delegatedFrom: jsonb('delegated_from').notNull().default({}),
+  depth: integer('depth').notNull().default(0),
+  /** B2-3：会话级 Git worktree；none 表示主目录运行 */
+  worktreePath: text('worktree_path'),
+  worktreeBranch: varchar('worktree_branch', { length: 128 }),
+  worktreeBaseRef: varchar('worktree_base_ref', { length: 128 }),
+  worktreeBaseBranch: varchar('worktree_base_branch', { length: 128 }),
+  worktreeStatus: varchar('worktree_status', { length: 24 })
+    .notNull()
+    .default('none'),
+  worktreeError: text('worktree_error'),
+  worktreeLastCheckedAt: timestamp('worktree_last_checked_at', {
+    withTimezone: true,
+  }),
+  /** R2：实际基线工作目录（隔离父会话派生的子任务合回父 worktree） */
+  worktreeBasePath: text('worktree_base_path'),
+  /** R2：用户标记保留后跳过合并后的自动清理 */
+  worktreeKeep: boolean('worktree_keep').notNull().default(false),
+  /** R2：父会话唤醒汇总写入/送达分离持久化，断线后可重试 */
+  wakeSummaryWrittenAt: timestamp('wake_summary_written_at', {
+    withTimezone: true,
+  }),
+  wakeDeliveredAt: timestamp('wake_delivered_at', { withTimezone: true }),
+  wakeClientMsgId: varchar('wake_client_msg_id', { length: 128 }),
+  /** B2-4：原生会话恢复状态与账号校验 */
+  recoveryStatus: varchar('recovery_status', { length: 24 })
+    .notNull()
+    .default('none'),
+  recoveryError: text('recovery_error'),
+  recoveryCheckedAt: timestamp('recovery_checked_at', { withTimezone: true }),
+  recoveryAccountHash: varchar('recovery_account_hash', { length: 128 }),
+  /** R1：恢复批次号；中断/认领/放弃递增，用于条件写回防止双端覆盖 */
+  recoveryBatch: bigint('recovery_batch', { mode: 'number' })
+    .notNull()
+    .default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -269,18 +308,60 @@ export const codeSendQueue = pgTable('code_send_queue', {
   attempts: integer('attempts').notNull().default(0),
   lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
   lastError: text('last_error'),
+  /** R1：本次领取租约标识；回执/对账只处理同批租约，避免旧扫描覆盖新一轮 */
+  leaseToken: varchar('lease_token', { length: 64 }),
+  leaseVersion: bigint('lease_version', { mode: 'number' }).notNull().default(0),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** B2-1：子任务运行记录（父子会话、结果、幂等与重启对账的事实来源） */
+export const codeSubagentRuns = pgTable('code_subagent_runs', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  parentSessionId: uuid('parent_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  childSessionId: uuid('child_session_id')
+    .notNull()
+    .references(() => codeSessions.id, { onDelete: 'cascade' }),
+  parentRunId: varchar('parent_run_id', { length: 128 }),
+  childRunId: varchar('child_run_id', { length: 128 }),
+  title: varchar('title', { length: 120 }).notNull(),
+  prompt: text('prompt').notNull(),
+  status: varchar('status', { length: 24 }).notNull().default('queued'),
+  permissionMode: varchar('permission_mode', { length: 16 })
+    .notNull()
+    .default('readonly'),
+  writable: boolean('writable').notNull().default(false),
+  awaited: boolean('awaited').notNull().default(true),
+  /** B2-6：子任务角色与 reviewer 结论 */
+  role: varchar('role', { length: 16 }).notNull().default('worker'),
+  verdict: varchar('verdict', { length: 16 }),
+  reviewOfSessionId: uuid('review_of_session_id').references(
+    () => codeSessions.id,
+    { onDelete: 'set null' }
+  ),
+  delegatedFrom: jsonb('delegated_from').notNull().default({}),
+  /** R2：可写子任务 worktree 创建失败回退父目录时置真，并写入父汇总 */
+  worktreeFallback: boolean('worktree_fallback').notNull().default(false),
+  resultSummary: text('result_summary'),
+  errorReason: text('error_reason'),
+  idempotencyKey: varchar('idempotency_key', { length: 128 }).notNull().unique(),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  endedAt: timestamp('ended_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 /** M1 S2：运行轮次快照（断线续跑/重连对账的事实来源） */
-export const codeTurnRuns = pgTable('code_turn_runs', {
-  id: uuid('id').defaultRandom().primaryKey(),
+export const codeTurnRuns = pgTable('code_turn_runs', {  id: uuid('id').defaultRandom().primaryKey(),
   codeSessionId: uuid('code_session_id')
     .notNull()
     .references(() => codeSessions.id, { onDelete: 'cascade' }),
   workerNodeId: uuid('worker_node_id').notNull(),
   runId: varchar('run_id', { length: 128 }).notNull(),
+  /** R1：回调队列消息标识；对账按消息关联而非同会话时间窗猜测 */
+  clientMsgId: varchar('client_msg_id', { length: 64 }),
   status: varchar('status', { length: 24 }).notNull().default('running'),
   lastSeq: bigint('last_seq', { mode: 'number' }).notNull().default(0),
   currentTool: text('current_tool'),

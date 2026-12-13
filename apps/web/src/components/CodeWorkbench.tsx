@@ -12,6 +12,7 @@ export interface CodeWorkbenchProps extends CodeThreadProps {
   draftProjectId: string | null;
   draftAgentId: CodeAgentId | null;
   draftRuntimeKind?: RuntimeKind | null;
+  draftInitialContent?: string;
   onAddWorkspace: () => void;
   onCreateDraftSession: (params: CodeDraftCreateParams) => Promise<void>;
 }
@@ -21,6 +22,7 @@ export function CodeWorkbench({
   draftProjectId,
   draftAgentId,
   draftRuntimeKind,
+  draftInitialContent,
   onAddWorkspace,
   onCreateDraftSession,
   ...threadProps
@@ -34,6 +36,7 @@ export function CodeWorkbench({
         initialProjectId={draftProjectId}
         initialAgentId={draftAgentId}
         initialRuntimeKind={draftRuntimeKind}
+        initialContent={draftInitialContent}
         onAddWorkspace={onAddWorkspace}
         onCreateAndSend={onCreateDraftSession}
         onLoadCapabilities={threadProps.onLoadCapabilities}

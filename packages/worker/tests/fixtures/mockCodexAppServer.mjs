@@ -446,6 +446,15 @@ function handleRequest(id, method, params) {
     return;
   }
 
+  if (method === 'account/read') {
+    const email = process.env.MOCK_CODEX_ACCOUNT ?? 'mock@example.com';
+    reply(id, {
+      account: email ? { type: 'chatgpt', email } : null,
+      requiresOpenaiAuth: false,
+    });
+    return;
+  }
+
   if (method === 'model/list') {
     reply(id, {
       models: [

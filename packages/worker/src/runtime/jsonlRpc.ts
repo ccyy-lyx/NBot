@@ -254,6 +254,11 @@ export class JsonlRpcClient {
     return this.stderrBuffer;
   }
 
+  /** B2-4：底层子进程 PID；用于 Worker 进程注册表登记与崩溃对账 */
+  public get pid(): number | null {
+    return this.child.pid ?? null;
+  }
+
   /** 关闭连接并尽力回收整个进程树；可重复调用 */
   public async close(): Promise<void> {
     if (this.closed) {

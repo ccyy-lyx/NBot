@@ -126,6 +126,29 @@ export interface CodeAgentStatusDto {
   capabilities?: CodeAgentCapabilitiesDto;
 }
 
+/** B2-2：agy 等单活动轮次 Agent 的实时活动状态 */
+export type CodeAgentActivityState = 'running' | 'queued' | 'idle' | 'stale';
+
+export interface CodeAgentActivityDto {
+  agentId: CodeAgentId;
+  sessionId: string | null;
+  sessionTitle?: string | null;
+  state: CodeAgentActivityState;
+  position?: number | null;
+  queueLength?: number;
+  startedAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  updatedAt: string;
+}
+
+/** B2-2 S3：某个 Code 会话的 agy 排队态（Worker 内存队列） */
+export interface CodeAgentQueueStateDto {
+  position: number | null;
+  queueLength: number;
+  /** true 表示队列已满，当前发送被拒绝 */
+  full?: boolean;
+}
+
 /** 已授权本地项目目录展示结构 */
 export interface AuthorizedProjectDto {
   id: string;
@@ -154,6 +177,7 @@ export const CodeSessionStatusSchema = z.enum([
   'idle',
   'running',
   'waiting_approval',
+  'waiting_subagent',
   'interrupted_offline',
   'aborted',
   'failed',
@@ -319,6 +343,8 @@ export const CodeSessionCreateReqSchema = z.object({
   workflowMode: CodeWorkflowModeSchema.optional(),
   /** O9：联网搜索三态，缺省 inherit */
   webSearchMode: CodeWebSearchModeSchema.optional(),
+  /** B2-3：新会话是否创建隔离 worktree；缺省主目录 */
+  worktree: z.boolean().optional(),
 });
 export type CodeSessionCreateReq = z.infer<typeof CodeSessionCreateReqSchema>;
 
@@ -477,6 +503,20 @@ export interface CodeCapabilitySnapshotDto {
   probedAt?: string | null;
 }
 
+/** B3-8：仓库规则文件清单（只读扫描，不上传内容） */
+export interface CodeContextFileDto {
+  path: string;
+  relativePath: string;
+  size: number;
+  mtime: string;
+}
+
+export interface CodeContextScanDto {
+  cwd: string;
+  files: CodeContextFileDto[];
+  scannedAt: string;
+}
+
 /** O9 / S10：工作区 MCP 策略 */
 export interface CodeMcpPolicyDto {
   mode: CodeMcpPolicyMode;
@@ -606,8 +646,135 @@ export interface CodeSessionDto {
   webSearchMode?: CodeWebSearchMode;
   /** O9：最近一次能力探测快照（技能 / MCP / 失败原因） */
   capabilitySnapshot?: CodeCapabilitySnapshotDto | null;
+  /** B2-1：父子会话与血缘；根会话为空 */
+  parentSessionId?: string | null;
+  rootSessionId?: string | null;
+  relationshipToParent?: 'subagent' | 'fork' | null;
+  depth?: number;
+  /** B2-1：父会话的子任务统计（仅父会话返回） */
+  subagentCount?: number;
+  awaitingSubagentCount?: number;
+  /** B2-3：worktree 摘要 */
+  worktreeStatus?: CodeWorktreeStatus;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  worktreeBaseBranch?: string | null;
+  worktreeError?: string | null;
+  /** B2-4：恢复状态 */
+  recoveryStatus?: CodeRecoveryStatus;
+  recoveryError?: string | null;
+  recoveryCheckedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** B2-3：worktree 状态 */
+export type CodeWorktreeStatus =
+  | 'none'
+  | 'creating'
+  | 'ready'
+  | 'dirty'
+  | 'unpushed'
+  | 'merged'
+  | 'conflict'
+  | 'cleanup_failed'
+  | 'removed'
+  | 'failed';
+
+export interface CodeWorktreeStatusDto {
+  sessionId: string;
+  status: CodeWorktreeStatus;
+  path: string | null;
+  branch: string | null;
+  baseRef: string | null;
+  baseBranch: string | null;
+  /** R2：实际基线工作目录（隔离父会话时为父 worktree 路径） */
+  basePath?: string | null;
+  /** R2：用户已标记保留，合并后不自动清理 */
+  keep?: boolean;
+  dirtyFiles: string[];
+  unpushedCommits: number;
+  merged: boolean;
+  referencedBy: string[];
+  conflictFiles: string[];
+  mergeCommit: string | null;
+  error: string | null;
+  checkedAt: string | null;
+}
+
+/** B2-4：原生会话恢复状态 */
+export type CodeRecoveryStatus =
+  | 'none'
+  /** R1：断线中断后待恢复门禁；用户确认/重试或放弃前禁止再次派发 */
+  | 'pending'
+  | 'recovering'
+  | 'recovered'
+  | 'recovery_blocked'
+  | 'recovery_failed'
+  | 'reset_required';
+
+export interface CodeRecoveryDto {
+  sessionId: string;
+  status: CodeRecoveryStatus;
+  error: string | null;
+  accountHash: string | null;
+  checkedAt: string | null;
+  /** R4：放弃恢复时返回最近摘要，供“放弃并新建”直接带入上下文 */
+  handoffSummary?: string | null;
+}
+
+/** B2-1：子任务运行状态 */
+export const CodeSubagentStatusSchema = z.enum([
+  'queued',
+  'running',
+  'waiting_approval',
+  'waiting_question',
+  'done',
+  'failed',
+  'canceled',
+  'timeout',
+  'interrupted_offline',
+]);
+export type CodeSubagentStatus = z.infer<typeof CodeSubagentStatusSchema>;
+
+/** B2-6：子任务角色与 reviewer 结论 */
+export const CodeSubagentRoleSchema = z.enum(['worker', 'reviewer']);
+export type CodeSubagentRole = z.infer<typeof CodeSubagentRoleSchema>;
+export const CodeSubagentVerdictSchema = z.enum(['go', 'no_go']);
+export type CodeSubagentVerdict = z.infer<typeof CodeSubagentVerdictSchema>;
+
+/** B2-1：子任务卡片/血缘 DTO */
+export interface CodeSubagentRunDto {
+  id: string;
+  parentSessionId: string;
+  childSessionId: string;
+  parentRunId: string | null;
+  childRunId: string | null;
+  title: string;
+  prompt: string;
+  status: CodeSubagentStatus;
+  permissionMode: CodePermissionMode;
+  writable: boolean;
+  awaited: boolean;
+  /** B2-6：worker 或 reviewer；旧数据按 worker */
+  role: CodeSubagentRole;
+  verdict: CodeSubagentVerdict | null;
+  reviewOfSessionId: string | null;
+  /** R2：可写子任务隔离失败已回退父目录 */
+  worktreeFallback?: boolean;
+  resultSummary?: string | null;
+  errorReason?: string | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** B2-1：血缘树（父 → 子 → 孙） */
+export interface CodeSubagentLineageDto {
+  parent: CodeSessionDto;
+  children: CodeSubagentRunDto[];
+  grandchildren: CodeSubagentRunDto[];
 }
 
 /** 工具调用元数据（工具时间线与结果卡共用；脱敏后写入事件 payload） */

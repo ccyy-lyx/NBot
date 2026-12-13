@@ -102,6 +102,139 @@ describe('M1 S20 Chat 用量卡片', () => {
     expect(await screen.findByText(/上游未返回用量/)).toBeInTheDocument();
   });
 
+  it('主人展示按币种费用与单价设置入口', async () => {
+    const summary = {
+      totalCalls: 1,
+      successCalls: 1,
+      errorCalls: 0,
+      abortedCalls: 0,
+      unknownCalls: 0,
+      inputTokens: 1000,
+      outputTokens: 200,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      costs: [{ currency: 'CNY', amount: 0.0036, pricedCalls: 1 }],
+      unpricedCalls: 0,
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/usage/chat/prices')) {
+        return jsonResponse({
+          items: [
+            {
+              id: '33333333-3333-4333-8333-333333333333',
+              model: 'gpt-6.2-sol',
+              currency: 'CNY',
+              inputPerMillion: 2,
+              outputPerMillion: 8,
+              cachedInputPerMillion: null,
+              cacheWritePerMillion: null,
+              effectiveFrom: '2026-01-01T00:00:00.000Z',
+              createdAt: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+        });
+      }
+      if (url.includes('/usage/chat/summary')) {
+        return jsonResponse({
+          summary,
+          byModel: [
+            {
+              key: 'gpt-6.2-sol',
+              ...summary,
+            },
+          ],
+          byPurpose: [],
+        });
+      }
+      return jsonResponse({ items: [], summary, nextCursor: null });
+    });
+
+    render(
+      <AuthProvider
+        disableAutoWs
+        initialSession={{
+          accessToken: 'owner-token',
+          refreshToken: 'r',
+          user: ownerUser,
+        }}
+      >
+        <ChatUsageCard />
+      </AuthProvider>
+    );
+
+    expect(await screen.findByText(/估算 ¥0\.0036/)).toBeInTheDocument();
+    expect(await screen.findByText('单价设置（可选，按 1M Token 计）')).toBeInTheDocument();
+    expect(await screen.findByText(/gpt-6\.2-sol · CNY/)).toBeInTheDocument();
+  });
+
+  it('主人看到费用估算与未定价提示，模型行带估算列', async () => {
+    const baseSummary = {
+      totalCalls: 2,
+      successCalls: 2,
+      errorCalls: 0,
+      abortedCalls: 0,
+      unknownCalls: 1,
+      inputTokens: 1000,
+      outputTokens: 200,
+      cachedInputTokens: 0,
+      cacheWriteTokens: 0,
+      costs: [{ currency: 'CNY', amount: 0.0036, pricedCalls: 1 }],
+      unpricedCalls: 1,
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/usage/chat/prices')) {
+        return jsonResponse({
+          items: [
+            {
+              id: '33333333-3333-4333-8333-333333333333',
+              model: 'gpt-6.2-sol',
+              currency: 'CNY',
+              inputPerMillion: 2,
+              outputPerMillion: 8,
+              cachedInputPerMillion: null,
+              cacheWritePerMillion: null,
+              effectiveFrom: '2026-01-01T00:00:00Z',
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+          ],
+        });
+      }
+      if (url.includes('/usage/chat/summary')) {
+        return jsonResponse({
+          summary: baseSummary,
+          byModel: [{ key: 'gpt-6.2-sol', ...baseSummary }],
+          byPurpose: [],
+        });
+      }
+      return jsonResponse({
+        items: [],
+        summary: baseSummary,
+        nextCursor: null,
+      });
+    });
+
+    render(
+      <AuthProvider
+        disableAutoWs
+        initialSession={{
+          accessToken: 'owner-token',
+          refreshToken: 'r',
+          user: ownerUser,
+        }}
+      >
+        <ChatUsageCard />
+      </AuthProvider>
+    );
+
+    expect(await screen.findByText(/估算 ¥0\.0036/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/1 次调用无单价或用量未知/)
+    ).toBeInTheDocument();
+    expect(await screen.findByText('单价设置（可选，按 1M Token 计）')).toBeInTheDocument();
+  });
+
   it('家人卡片提示只看本人，空态不补假 0', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);

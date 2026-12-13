@@ -4,13 +4,16 @@
  */
 import {
   boolean,
+  date,
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
   primaryKey,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
@@ -166,5 +169,194 @@ export const chatUsageLedger = pgTable(
     ),
     index('idx_chat_usage_model_time').on(table.model, table.createdAt),
     index('idx_chat_usage_purpose_time').on(table.purpose, table.createdAt),
+  ]
+);
+
+/** Chat 费用估算：按模型维护多版本参考单价（只新增，不覆盖历史） */
+/** B1-4：Chat 技能包（可审阅文本包，按需注入系统提示） */
+export const chatSkillPacks = pgTable(
+  'chat_skill_packs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: varchar('name', { length: 80 }).notNull().unique(),
+    description: varchar('description', { length: 240 }).notNull().default(''),
+    content: text('content').notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    ownerOnly: boolean('owner_only').notNull().default(true),
+    createdBy: uuid('created_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_skill_packs_enabled').on(table.enabled, table.updatedAt),
+  ]
+);
+
+/** B1-4：Chat 工具调用审计（仅预览，完整内容不入库） */
+export const chatToolCalls = pgTable(
+  'chat_tool_calls',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    conversationId: uuid('conversation_id')
+      .notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    messageId: uuid('message_id').references(() => chatMessages.id, {
+      onDelete: 'set null',
+    }),
+    serverId: uuid('server_id').references(() => chatMcpServers.id, {
+      onDelete: 'set null',
+    }),
+    serverName: varchar('server_name', { length: 80 }).notNull(),
+    toolName: varchar('tool_name', { length: 200 }).notNull(),
+    argumentsPreview: jsonb('arguments_preview').notNull().default({}),
+    resultPreview: text('result_preview'),
+    status: varchar('status', { length: 16 }).notNull(),
+    errorCode: varchar('error_code', { length: 64 }),
+    durationMs: integer('duration_ms'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_tool_calls_conversation').on(
+      table.conversationId,
+      table.createdAt
+    ),
+    index('idx_chat_tool_calls_message').on(table.messageId),
+  ]
+);
+
+/** B1-4：Chat MCP 服务器配置（令牌加密，工具目录缓存） */
+export const chatMcpServers = pgTable(
+  'chat_mcp_servers',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    name: varchar('name', { length: 80 }).notNull().unique(),
+    url: text('url').notNull(),
+    tokenEnc: text('token_enc'),
+    tokenMask: varchar('token_mask', { length: 24 }),
+    enabled: boolean('enabled').notNull().default(true),
+    ownerOnly: boolean('owner_only').notNull().default(true),
+    allowedTools: jsonb('allowed_tools').notNull().default([]),
+    allowPrivateNetwork: boolean('allow_private_network')
+      .notNull()
+      .default(false),
+    toolsJson: jsonb('tools_json').notNull().default([]),
+    lastProbeAt: timestamp('last_probe_at', { withTimezone: true }),
+    lastProbeStatus: varchar('last_probe_status', { length: 16 })
+      .notNull()
+      .default('never'),
+    lastProbeError: text('last_probe_error'),
+    createdBy: uuid('created_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_mcp_servers_enabled').on(table.enabled, table.updatedAt),
+  ]
+);
+
+/** B4-5：生日/纪念日提醒去重；同一天同一日期只发一次 */
+export const familyDateReminders = pgTable(
+  'family_date_reminders',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    profileUserId: uuid('profile_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    label: varchar('label', { length: 40 }).notNull(),
+    dateMd: varchar('date_md', { length: 5 }).notNull(),
+    sentOn: date('sent_on').notNull(),
+    conversationId: uuid('conversation_id').references(() => conversations.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex('family_date_reminders_unique').on(
+      table.profileUserId,
+      table.label,
+      table.dateMd,
+      table.sentOn
+    ),
+    index('idx_family_date_reminders_sent_on').on(table.sentOn),
+  ]
+);
+
+/** B1-1：Chat 长对话压缩摘要；原始消息仍保留在 chat_messages */
+export const chatConversationSummaries = pgTable(
+  'chat_conversation_summaries',
+  {
+    conversationId: uuid('conversation_id')
+      .primaryKey()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    summary: text('summary').notNull(),
+    coveredUntilMessageId: uuid('covered_until_message_id'),
+    coveredUntilCreatedAt: timestamp('covered_until_created_at', {
+      withTimezone: true,
+    }).notNull(),
+    coveredMessageCount: integer('covered_message_count').notNull().default(0),
+    model: varchar('model', { length: 128 }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_conversation_summaries_updated').on(table.updatedAt),
+  ]
+);
+
+export const chatModelPrices = pgTable(
+  'chat_model_prices',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    model: varchar('model', { length: 128 }).notNull(),
+    currency: varchar('currency', { length: 3 }).notNull().default('CNY'),
+    inputPerMillion: numeric('input_per_million', {
+      precision: 18,
+      scale: 6,
+    }).notNull(),
+    outputPerMillion: numeric('output_per_million', {
+      precision: 18,
+      scale: 6,
+    }).notNull(),
+    cachedInputPerMillion: numeric('cached_input_per_million', {
+      precision: 18,
+      scale: 6,
+    }),
+    cacheWritePerMillion: numeric('cache_write_per_million', {
+      precision: 18,
+      scale: 6,
+    }),
+    effectiveFrom: timestamp('effective_from', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    createdBy: uuid('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('idx_chat_model_prices_model_effective').on(
+      table.model,
+      table.effectiveFrom
+    ),
   ]
 );

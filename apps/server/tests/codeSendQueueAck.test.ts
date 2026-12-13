@@ -151,14 +151,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       });
       expect(queueRes.statusCode).toBe(201);
 
-      const sendRes = await bundle.app.inject({
-        method: 'POST',
-        url: `/api/v1/code/sessions/${sessionId}/messages`,
-        headers: auth,
-        payload: { content: '排队发送', clientMsgId },
-      });
-      expect(sendRes.statusCode).toBe(201);
-
+      // B2-5：空闲会话入队后由 Hub 自动派发，不再依赖前端再调 /messages
       const row = await waitFor(async () => {
         const rows = await bundle.dbContext.query<{
           status: string;

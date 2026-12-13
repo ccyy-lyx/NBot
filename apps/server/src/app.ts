@@ -14,13 +14,19 @@ import {
   redactSensitiveText,
   type HealthData,
 } from '@nbot/shared';
-import { createDbContext, type DbContext } from './db/index.js';
+import {
+  createDbContext,
+  getSearchIndexStatus,
+  SEARCH_INDEX_ERROR_REASON,
+  type DbContext,
+} from './db/index.js';
 import { AppError } from './lib/errors.js';
 import { createAuthGuards, type AuthGuards } from './plugins/auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
+import { registerCodeMcpRoute } from './routes/codeMcp.js';
 import { registerUsageRoutes } from './routes/usage.js';
 import { registerCodeApprovalRoutes } from './routes/codeApprovals.js';
 import { registerCodeWorkflowRoutes } from './routes/codeWorkflows.js';
@@ -42,7 +48,14 @@ import {
 import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
+import { CodeSendDispatcher } from './services/codeSendDispatcher.js';
+import { recoverPendingSessions } from './services/codeRecovery.js';
+import { SubagentOrchestrator } from './services/subagentOrchestrator.js';
+import { FamilyDateReminderRunner } from './services/familyDateReminderService.js';
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
+import { registerChatSkillRoutes } from './routes/chatSkills.js';
+import { registerChatMcpRoutes } from './routes/chatMcp.js';
+import { registerChatMcpServerRoutes } from './routes/chatMcpServers.js';
 import { GroupOrchestrator } from './services/groupOrchestrator.js';
 import { buildMemoryContext } from './services/memoryContext.js';
 import { MemoryExtractor } from './services/memoryExtractor.js';
@@ -68,6 +81,8 @@ export interface CreateAppOptions extends AppRuntimeConfig {
   databaseUrl?: string;
   /** 可选：是否关闭请求日志（测试模式默认静默） */
   logger?: boolean;
+  /** 可选：测试注入的日志输出流，用于断言请求级日志与脱敏结果 */
+  loggerStream?: NodeJS.WritableStream;
   /** 可选：是否自动执行数据库迁移（默认 true） */
   autoMigrate?: boolean;
   /** 可选：Worker 心跳超时毫秒（默认 45000，测试可调小） */
@@ -98,6 +113,9 @@ export interface ServerBundle {
   backupNotifier: BackupNotifier;
   backupService: BackupService;
   botScheduleRunner: BotScheduleRunner;
+  familyDateReminderRunner: FamilyDateReminderRunner;
+  codeSendDispatcher: CodeSendDispatcher;
+  subagentOrchestrator: SubagentOrchestrator;
   close(): Promise<void>;
 }
 
@@ -179,6 +197,7 @@ export async function createApp(
                 };
               },
             },
+            ...(options.loggerStream ? { stream: options.loggerStream } : {}),
           },
   });
 
@@ -286,11 +305,17 @@ export async function createApp(
   });
 
   // 健康检查路由（公开）
-  app.get('/api/v1/health', async () => {
+  app.get('/api/v1/health', async (request) => {
+    const searchIndex = await getSearchIndexStatus(dbContext, request.log);
+    if (searchIndex.reason === SEARCH_INDEX_ERROR_REASON) {
+      // 只给调用方受控提示 + 可追踪编号，原始数据库错误已脱敏写入日志
+      searchIndex.reason = `${SEARCH_INDEX_ERROR_REASON}（追踪号 ${request.id}）`;
+    }
     const payload: HealthData = {
       status: 'ok',
       version: '0.1.0',
       timestamp: new Date().toISOString(),
+      searchIndex,
     };
     return createSuccess(payload);
   });
@@ -384,6 +409,9 @@ export async function createApp(
     chatHooks,
     runtimeConfig.masterKey
   );
+  registerChatSkillRoutes(app, dbContext, guards);
+  registerChatMcpRoutes(app, guards);
+  registerChatMcpServerRoutes(app, dbContext, guards, runtimeConfig.masterKey);
   registerVoiceRoutes(app, dbContext, guards, runtimeConfig.masterKey);
 
   registerMemoryRoutes(app, dbContext, guards, clientHub);
@@ -399,7 +427,115 @@ export async function createApp(
     graceMs: options.workerGraceMs,
   });
   workerHub.registerRoute(app);
-  const codeRoutesOptions: CodeRoutesOptions = {};
+  chatHooks.readLocalFile = async ({ path }) => {
+    if (!workerHub.isOnline()) {
+      return {
+        ok: false as const,
+        error: '主力电脑当前离线，暂时无法读取本机文件',
+      };
+    }
+    try {
+      const file = await workerHub.callWorkerRpc<{
+        path: string;
+        content: string;
+        truncated: boolean;
+      }>('chat.read_file', { path });
+      return {
+        ok: true as const,
+        path: file.path,
+        content: file.content,
+        truncated: file.truncated,
+      };
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      const friendly = raw.split('|').slice(1).join('|').trim();
+      return {
+        ok: false as const,
+        error: friendly || '读取本机文件失败，请检查路径或本机授权目录',
+      };
+    }
+  };
+  let subagentOrchestratorRef: SubagentOrchestrator | null = null;
+  const codeSendDispatcher = new CodeSendDispatcher({
+    db: dbContext,
+    workerHub,
+    clientHub,
+    logger: app.log,
+    mcp: {
+      secret: runtimeConfig.masterKey ?? '',
+      enabled: Boolean(runtimeConfig.masterKey),
+    },
+    onQueueChanged: (sessionId) => {
+      void subagentOrchestratorRef?.onQueueChanged(sessionId).catch(() => undefined);
+    },
+  });
+  const subagentOrchestrator = new SubagentOrchestrator({
+    db: dbContext,
+    workerHub,
+    clientHub,
+    logger: app.log,
+    mcp: {
+      secret: runtimeConfig.masterKey ?? '',
+      enabled: Boolean(runtimeConfig.masterKey),
+    },
+    requestDispatch: async (sessionId) => {
+      await codeSendDispatcher.dispatchNext(sessionId);
+    },
+  });
+  subagentOrchestratorRef = subagentOrchestrator;
+  workerHub.hooks.onTurnTerminal = async (
+    sessionId,
+    kind,
+    clientMsgId,
+    terminalRunId
+  ) => {
+    await subagentOrchestrator.onTurnTerminal(
+      sessionId,
+      kind,
+      clientMsgId,
+      terminalRunId
+    );
+    await codeSendDispatcher.dispatchNext(sessionId);
+  };
+  workerHub.hooks.onWorkerOnline = async () => {
+    // R1/S-B07：Worker 上线必须先完成恢复门禁对账，再派发队列，避免旧会话先跑后恢复
+    await recoverPendingSessions({
+      db: dbContext,
+      workerHub,
+      clientHub,
+      mcp: {
+        secret: runtimeConfig.masterKey ?? '',
+        enabled: Boolean(runtimeConfig.masterKey),
+      },
+    }).catch((err) => {
+      app.log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        '原生会话恢复对账失败'
+      );
+    });
+    await codeSendDispatcher.dispatchAllIdle();
+    await subagentOrchestrator.reconcile();
+  };
+  codeSendDispatcher.start();
+  subagentOrchestrator.start();
+  void subagentOrchestrator.reconcile().catch((err) => {
+    app.log.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      '子智能体重启对账失败'
+    );
+  });
+  app.addHook('onClose', async () => {
+    codeSendDispatcher.stop();
+    subagentOrchestrator.stop();
+  });
+  const codeRoutesOptions: CodeRoutesOptions = {
+    dispatcher: codeSendDispatcher,
+    subagentOrchestrator,
+    mcp: {
+      secret: runtimeConfig.masterKey ?? '',
+      enabled: Boolean(runtimeConfig.masterKey),
+    },
+  };
   const backupNotifier = new BackupNotifier({
     dbContext,
     logger: app.log,
@@ -415,7 +551,14 @@ export async function createApp(
     codeRoutesOptions,
     runtimeConfig.masterKey
   );
+  // B2-1：审批离线钩子之后，再结算子任务（保留原有审批兜底）
+  const approvalOnWorkerOffline = workerHub.hooks.onWorkerOffline;
+  workerHub.hooks.onWorkerOffline = async (nodeId) => {
+    await approvalOnWorkerOffline?.(nodeId);
+    await subagentOrchestrator.onWorkerOffline(nodeId);
+  };
   registerCodeRoutes(app, dbContext, guards, workerHub, codeRoutesOptions);
+  registerCodeMcpRoute(app, subagentOrchestrator, runtimeConfig.masterKey);
   registerUsageRoutes(app, dbContext, guards);
   registerCodeWorkflowRoutes(app, dbContext, guards, workerHub);
 
@@ -440,6 +583,13 @@ export async function createApp(
     enableScheduler: options.enableBackupScheduler,
   });
   registerBotScheduleRoutes(app, guards, botScheduleRunner);
+
+  const familyDateReminderRunner = new FamilyDateReminderRunner({
+    db: dbContext,
+    clientHub,
+    logger: app.log,
+    enableScheduler: options.enableBackupScheduler,
+  });
 
   // 成员移除选择 purge 时同步删除该成员专属单聊会话及全部个人私密记忆
   purgeHooks.push(async (tx, userId) => {
@@ -473,8 +623,13 @@ export async function createApp(
     backupNotifier,
     backupService,
     botScheduleRunner,
+    familyDateReminderRunner,
+    codeSendDispatcher,
+    subagentOrchestrator,
     async close() {
+      codeSendDispatcher.stop();
       botScheduleRunner.close();
+      familyDateReminderRunner.close();
       backupService.close();
       backupNotifier.close();
       workerHub.close();

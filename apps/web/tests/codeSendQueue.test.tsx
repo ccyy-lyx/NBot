@@ -163,4 +163,73 @@ describe('S3 运行中发送队列', () => {
 
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
   });
+
+  it('服务端 sent 事件按 clientMsgId 移除本地队首，不误删后续项', () => {
+    const { result, onError } = setup(vi.fn());
+
+    act(() => {
+      result.current.enqueue('s1', makeInput('第一条'));
+    });
+    act(() => {
+      result.current.enqueue('s1', makeInput('第二条'));
+    });
+
+    act(() => {
+      result.current.applyServerStatus('s1', 'client-第一条', 'sent');
+    });
+
+    expect(result.current.bySession['s1'].map((item) => item.content)).toEqual([
+      '第二条',
+    ]);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('服务端 canceled 事件移除本地项并提示原因', () => {
+    const { result, onError } = setup(vi.fn());
+
+    act(() => {
+      result.current.enqueue('s1', makeInput('第一条'));
+    });
+
+    act(() => {
+      result.current.applyServerStatus(
+        's1',
+        'client-第一条',
+        'canceled',
+        '排队任务派发超时，已取消，请重发'
+      );
+    });
+
+    expect(result.current.bySession['s1']).toEqual([]);
+    expect(onError).toHaveBeenCalledWith(
+      's1',
+      '排队任务派发超时，已取消，请重发'
+    );
+  });
+
+  it('服务端 sending / queued 事件更新状态但不重复 flush', () => {
+    const sendCodeMessage = vi.fn();
+    const { result } = setup(sendCodeMessage);
+
+    act(() => {
+      result.current.enqueue('s1', makeInput('第一条'));
+    });
+
+    act(() => {
+      result.current.applyServerStatus('s1', 'client-第一条', 'sending');
+    });
+    expect(result.current.bySession['s1'][0].status).toBe('sending');
+
+    act(() => {
+      result.current.applyServerStatus(
+        's1',
+        'client-第一条',
+        'queued',
+        'Worker 未确认，自动重试'
+      );
+    });
+    expect(result.current.bySession['s1'][0].status).toBe('queued');
+    expect(result.current.bySession['s1'][0].error).toBe('Worker 未确认，自动重试');
+    expect(sendCodeMessage).not.toHaveBeenCalled();
+  });
 });

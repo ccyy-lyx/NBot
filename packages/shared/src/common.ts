@@ -116,6 +116,12 @@ export interface HealthData {
   status: 'ok';
   version: string;
   timestamp: string;
+  /** R5/E-M03：搜索索引就绪/降级状态 */
+  searchIndex?: {
+    ready: boolean;
+    degraded: boolean;
+    reason: string | null;
+  };
 }
 
 /** 构造统一成功响应 */
@@ -149,8 +155,10 @@ export function redactSensitiveText(input: string): string {
       '$1://$2:[REDACTED]@'
     )
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-[REDACTED]')
-    .replace(/\bghp_[A-Za-z0-9]{10,}\b/g, 'ghp_[REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{3,}\b/g, 'sk-[REDACTED]')
+    .replace(/\bghp_[A-Za-z0-9]{4,}\b/g, 'ghp_[REDACTED]')
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}\b/g, 'xox-[REDACTED]')
+    .replace(/\bAKIA[0-9A-Z]{12,}\b/g, 'AKIA[REDACTED]')
     .replace(
       /(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|webhook|master[_-]?key)(["']?\s*[:=]\s*["']?)[^\s"',;}{]+/gi,
       '$1$2[REDACTED]'

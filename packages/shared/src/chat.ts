@@ -427,6 +427,136 @@ export interface ChatMessageDto {
 }
 
 /** 免费语音转文字响应结构（仅返回文字供确认，服务端绝不直接发消息） */
+/** Chat 长对话压缩摘要（B1-1）；原始消息仍保留 */
+export interface ChatConversationSummaryDto {
+  conversationId: string;
+  summary: string;
+  coveredUntilMessageId: string | null;
+  coveredUntilCreatedAt: string;
+  coveredMessageCount: number;
+  model: string | null;
+  updatedAt: string;
+}
+
+/** Chat 历史检索命中项（B1-1） */
+export interface ChatSearchHitDto {
+  messageId: string;
+  conversationId: string;
+  conversationTitle: string;
+  senderType: 'user' | 'bot' | 'system';
+  senderName: string;
+  content: string;
+  snippet: string;
+  createdAt: string;
+}
+
+/** 会话消息响应：摘要用于提示早期消息已压缩 */
+export interface ChatMessagesResp {
+  items: ChatMessageDto[];
+  summary: ChatConversationSummaryDto | null;
+}
+
+/** B1-4：Chat 技能包（可审阅文本包） */
+export interface ChatSkillPackDto {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+  enabled: boolean;
+  ownerOnly: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const ChatSkillPackUpsertSchema = z.object({
+  name: z.string().trim().min(1, '请填写名称').max(80),
+  description: z.string().trim().max(240).default(''),
+  content: z.string().trim().min(1, '请填写内容').max(20000),
+  enabled: z.boolean().default(true),
+  ownerOnly: z.boolean().default(true),
+});
+export type ChatSkillPackUpsert = z.infer<typeof ChatSkillPackUpsertSchema>;
+
+/** B1-4：MCP 工具目录项（Streamable HTTP） */
+export interface ChatMcpToolDto {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  /** MCP annotations.readOnlyHint === true 时为 true；未声明按非只读处理 */
+  readOnly: boolean;
+}
+
+export interface ChatMcpProbeResp {
+  url: string;
+  tools: ChatMcpToolDto[];
+}
+
+/** B1-4：Chat MCP 服务器配置（令牌只回显掩码） */
+export interface ChatMcpServerDto {
+  id: string;
+  name: string;
+  url: string;
+  tokenMask: string | null;
+  enabled: boolean;
+  ownerOnly: boolean;
+  allowedTools: string[];
+  allowPrivateNetwork: boolean;
+  tools: ChatMcpToolDto[];
+  lastProbeAt: string | null;
+  lastProbeStatus: 'never' | 'ok' | 'error';
+  lastProbeError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const ChatMcpToolNameSchema = z.string().trim().min(1).max(200);
+
+export const ChatMcpServerUpsertSchema = z.object({
+  name: z.string().trim().min(1, '请填写名称').max(80),
+  url: z.string().trim().url('请填写有效的 http(s) 地址').max(2048),
+  token: z.string().trim().max(4096).optional(),
+  clearToken: z.boolean().optional(),
+  enabled: z.boolean().default(true),
+  ownerOnly: z.boolean().default(true),
+  allowedTools: z.array(ChatMcpToolNameSchema).max(100).default([]),
+  allowPrivateNetwork: z.boolean().default(false),
+});
+export type ChatMcpServerUpsert = z.infer<typeof ChatMcpServerUpsertSchema>;
+
+/** PATCH 不允许默认值覆盖未提交字段 */
+export const ChatMcpServerPatchSchema = z.object({
+  name: z.string().trim().min(1, '请填写名称').max(80).optional(),
+  url: z.string().trim().url('请填写有效的 http(s) 地址').max(2048).optional(),
+  token: z.string().trim().max(4096).optional(),
+  clearToken: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  ownerOnly: z.boolean().optional(),
+  allowedTools: z.array(ChatMcpToolNameSchema).max(100).optional(),
+  allowPrivateNetwork: z.boolean().optional(),
+});
+export type ChatMcpServerPatch = z.infer<typeof ChatMcpServerPatchSchema>;
+
+/** B1-4：Chat 工具调用状态（WS 事件与消息 meta 共用） */
+export type ChatToolCallStatus =
+  | 'running'
+  | 'ok'
+  | 'error'
+  | 'timeout'
+  | 'denied'
+  | 'cancelled';
+
+/** B1-4：Chat 工具调用摘要（刷新后由 meta.toolCalls 还原） */
+export interface ChatToolCallInfo {
+  callId: string;
+  serverName: string;
+  toolName: string;
+  status: ChatToolCallStatus;
+  durationMs?: number;
+  resultPreview?: string;
+  errorCode?: string;
+  startedAt?: string;
+}
+
 export interface VoiceTranscribeResp {
   text: string;
 }

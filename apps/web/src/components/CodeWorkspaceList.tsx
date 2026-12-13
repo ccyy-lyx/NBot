@@ -19,6 +19,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   type AuthorizedProjectDto,
+  type CodeAgentActivityDto,
+  type CodeAgentQueueStateDto,
   type CodeSessionDto,
 } from '@nbot/shared';
 import { CodeSessionMenu } from './CodeSessionMenu';
@@ -61,7 +63,9 @@ function formatSessionTime(iso: string): string {
 }
 
 function statusDotColor(status: CodeSessionDto['status']): string {
-  if (status === 'waiting_approval') return 'var(--orange, #D97706)';
+  if (status === 'waiting_approval' || status === 'waiting_subagent') {
+    return 'var(--orange, #D97706)';
+  }
   if (status === 'running') return 'var(--green, #16A34A)';
   if (status === 'failed' || status === 'aborted') return 'var(--red, #DC2626)';
   return 'var(--border)';
@@ -87,6 +91,10 @@ export interface CodeWorkspaceListProps {
   onOpenArchived?: () => void;
   /** 主力电脑离线时置灰新建会话 / 添加工作区入口；历史浏览不受影响 */
   workerOnline?: boolean;
+  /** B2-2：agy 等活动锁状态；用于会话行「运行中」徽标 */
+  agentActivity?: CodeAgentActivityDto | null;
+  /** B2-2 S3：按会话的 agy 排队态 */
+  agentQueueBySession?: Record<string, CodeAgentQueueStateDto>;
 }
 
 export function CodeWorkspaceList({
@@ -103,6 +111,8 @@ export function CodeWorkspaceList({
   onDeleteSession,
   onCopySessionId,
   workerOnline = true,
+  agentActivity = null,
+  agentQueueBySession = {},
 }: CodeWorkspaceListProps) {
   const offline = !workerOnline;
   const offlineHint = '主力电脑离线，连接后才能添加工作区或新建会话';
@@ -425,6 +435,7 @@ export function CodeWorkspaceList({
                   ) : (
                     workspaceSessions.map((session) => {
                       const active = activeSessionId === session.id;
+                      const queue = agentQueueBySession[session.id];
                       return (
                         <div key={session.id} className="relative">
                           <div
@@ -454,7 +465,10 @@ export function CodeWorkspaceList({
                                 aria-hidden="true"
                                 className="w-1.5 h-1.5 rounded-full shrink-0"
                                 style={{
-                                  backgroundColor: statusDotColor(session.status),
+                                  backgroundColor:
+                                    queue && !queue.full
+                                      ? 'var(--warn-text)'
+                                      : statusDotColor(session.status),
                                 }}
                               />
                               <span
@@ -464,6 +478,71 @@ export function CodeWorkspaceList({
                               >
                                 {session.title}
                               </span>
+                              {session.status === 'waiting_subagent' && (
+                                <span
+                                  className="text-[9px] px-1 py-0.5 rounded-full shrink-0"
+                                  aria-label="等待子任务"
+                                  style={{
+                                    backgroundColor:
+                                      'var(--warn-bg)',
+                                    color: 'var(--warn-text)',
+                                  }}
+                                >
+                                  等待中
+                                </span>
+                              )}
+                              {agentActivity?.sessionId === session.id &&
+                                (agentActivity.state === 'running' ||
+                                  agentActivity.state === 'stale') && (
+                                  <span
+                                    className="text-[9px] px-1 py-0.5 rounded-full shrink-0"
+                                    aria-label={
+                                      agentActivity.state === 'stale'
+                                        ? `${agentActivity.agentId} 状态未知`
+                                        : `${agentActivity.agentId} 正在运行`
+                                    }
+                                    style={{
+                                      backgroundColor:
+                                        agentActivity.state === 'stale'
+                                          ? 'var(--red-soft, #fee2e2)'
+                                          : 'var(--green-soft, #dcfce7)',
+                                      color:
+                                        agentActivity.state === 'stale'
+                                          ? 'var(--red)'
+                                          : 'var(--green)',
+                                    }}
+                                    title={
+                                      agentActivity.state === 'stale'
+                                        ? `${CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 运行状态未知`
+                                        : `${CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 正在运行`
+                                    }
+                                  >
+                                    {CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]}
+                                    {agentActivity.state === 'stale' ? ' 未知' : ''}
+                                  </span>
+                                )}
+                              {queue && (
+                                <span
+                                  className="text-[9px] px-1 py-0.5 rounded-full shrink-0"
+                                  aria-label={
+                                    queue.full
+                                      ? 'agy 队列已满'
+                                      : `agy 排队第 ${queue.position ?? 1} 位`
+                                  }
+                                  style={{
+                                    backgroundColor: queue.full
+                                      ? 'var(--red-soft, #fee2e2)'
+                                      : 'var(--warn-bg)',
+                                    color: queue.full
+                                      ? 'var(--red)'
+                                      : 'var(--warn-text)',
+                                  }}
+                                >
+                                  {queue.full
+                                    ? '队列满'
+                                    : `排队 ${queue.position ?? 1}`}
+                                </span>
+                              )}
                               <span
                                 className="text-[9.5px] shrink-0"
                                 style={{ color: 'var(--muted)' }}

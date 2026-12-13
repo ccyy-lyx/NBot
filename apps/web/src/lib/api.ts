@@ -17,11 +17,21 @@ import {
   type BotPatchReq,
   type BotUpsertReq,
   type ChatMessageDto,
+  type ChatModelPriceDto,
+  type ChatConversationSummaryDto,
+  type ChatMessagesResp,
+  type ChatSearchHitDto,
+  type ChatSkillPackDto,
+  type ChatSkillPackUpsert,
+  type ChatMcpServerDto,
+  type ChatMcpServerPatch,
+  type ChatMcpServerUpsert,
   type CodeApprovalDecision,
   type CodeApprovalDto,
   type ChatUsageListDto,
   type ChatUsageStatsDto,
   type CodeAgentCapabilitiesDto,
+  type CodeAgentActivityDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
   type CodeMcpAuditDto,
@@ -35,13 +45,18 @@ import {
   type CodeQuestionAnswerReq,
   type CodeQuestionDto,
   type CodeQueuedSendDto,
+  type CodeRecoveryDto,
   type CodeSendMessageReq,
   type CodeSessionCreateReq,
   type CodeSessionDto,
   type CodeSessionSettingsReq,
+  type CodeContextScanDto,
   type CodeSessionStateDto,
   type CodeSessionSwitchAgentReq,
   type CodeStreamReplayDto,
+  type CodeSubagentLineageDto,
+  type CodeSubagentRunDto,
+  type CodeWorktreeStatusDto,
   type CodeWorkspaceStatusDto,
   type ConversationCreateReq,
   type ConversationDto,
@@ -610,8 +625,86 @@ export class NBotApiClient {
 
   public listMessages(
     conversationId: string
-  ): Promise<{ items: ChatMessageDto[] }> {
+  ): Promise<ChatMessagesResp> {
     return this.request(`/api/v1/conversations/${conversationId}/messages`);
+  }
+
+  public getConversationSummary(
+    conversationId: string
+  ): Promise<{ summary: ChatConversationSummaryDto | null }> {
+    return this.request(`/api/v1/conversations/${conversationId}/summary`);
+  }
+
+  public searchChatMessages(
+    query: string,
+    conversationId?: string,
+    limit = 20
+  ): Promise<{ items: ChatSearchHitDto[] }> {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    if (conversationId) params.set('conversationId', conversationId);
+    return this.request(`/api/v1/chat/search?${params.toString()}`);
+  }
+
+  public listChatSkillPacks(): Promise<{ items: ChatSkillPackDto[] }> {
+    return this.request('/api/v1/chat/skills');
+  }
+
+  public createChatSkillPack(
+    body: ChatSkillPackUpsert
+  ): Promise<ChatSkillPackDto> {
+    return this.request('/api/v1/chat/skills', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public updateChatSkillPack(
+    id: string,
+    body: ChatSkillPackUpsert
+  ): Promise<ChatSkillPackDto> {
+    return this.request(`/api/v1/chat/skills/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteChatSkillPack(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/chat/skills/${id}`, { method: 'DELETE' });
+  }
+
+  public listChatMcpServers(): Promise<{ items: ChatMcpServerDto[] }> {
+    return this.request('/api/v1/chat/mcp/servers');
+  }
+
+  public createChatMcpServer(
+    body: ChatMcpServerUpsert
+  ): Promise<ChatMcpServerDto> {
+    return this.request('/api/v1/chat/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public updateChatMcpServer(
+    id: string,
+    body: ChatMcpServerPatch
+  ): Promise<ChatMcpServerDto> {
+    return this.request(`/api/v1/chat/mcp/servers/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  }
+
+  public deleteChatMcpServer(id: string): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/chat/mcp/servers/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public probeChatMcpServer(id: string): Promise<ChatMcpServerDto> {
+    return this.request(`/api/v1/chat/mcp/servers/${id}/probe`, {
+      method: 'POST',
+    });
   }
 
   public sendMessage(
@@ -733,6 +826,12 @@ export class NBotApiClient {
     return this.request('/api/v1/code/status');
   }
 
+  public getCodeAgentActivity(): Promise<{
+    items: CodeAgentActivityDto[];
+  }> {
+    return this.request('/api/v1/code/agent-activity');
+  }
+
   public createAuthorizedProject(
     body: AuthorizedProjectCreateReq
   ): Promise<AuthorizedProjectDto> {
@@ -759,8 +858,111 @@ export class NBotApiClient {
     return this.request(`/api/v1/code/sessions${qs ? `?${qs}` : ''}`);
   }
 
-  public archiveCodeSession(sessionId: string): Promise<CodeSessionDto> {
-    return this.request(`/api/v1/code/sessions/${sessionId}/archive`, {
+  /** B2-1：父会话的子任务列表 */
+  public listCodeSubagents(
+    sessionId: string
+  ): Promise<{ items: CodeSubagentRunDto[] }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/subagents`
+    );
+  }
+
+  /** B2-1：父子血缘树 */
+  public getCodeLineage(sessionId: string): Promise<CodeSubagentLineageDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/lineage`
+    );
+  }
+
+  /** B2-6：按 id 读取会话；子会话不进入主列表时用于直达 */
+  public getCodeSession(sessionId: string): Promise<CodeSessionDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  /** B2-3：worktree 状态 */
+  public getCodeWorktree(sessionId: string): Promise<CodeWorktreeStatusDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree`
+    );
+  }
+
+  /** B2-3：合并回基线分支（必须二次确认） */
+  public mergeCodeWorktree(sessionId: string): Promise<{
+    merged: boolean;
+    conflict: boolean;
+    conflictFiles: string[];
+    mergeCommit?: string | null;
+    cleanup?: { removed: boolean; kept: boolean; reasons: string[] };
+    error?: string;
+    worktree?: CodeWorktreeStatusDto;
+  }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/merge`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ confirm: true }),
+      }
+    );
+  }
+
+  /** B2-3：标记或取消保留，控制合并成功后的自动清理 */
+  public keepCodeWorktree(
+    sessionId: string,
+    keep: boolean
+  ): Promise<{ keep: boolean; worktree: CodeWorktreeStatusDto }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/keep`,
+      { method: 'POST', body: JSON.stringify({ keep }) }
+    );
+  }
+
+  /** B2-3：仅在界面二次确认后调用，向后端传递确认标记 */
+  public cleanupCodeWorktree(sessionId: string): Promise<{
+    removed: boolean;
+    kept: boolean;
+    reasons: string[];
+    worktree?: CodeWorktreeStatusDto;
+  }> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/worktree/cleanup`,
+      { method: 'POST', body: JSON.stringify({ confirmed: true }) }
+    );
+  }
+
+  /** B2-4：原生会话恢复状态 */
+  public getCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery`
+    );
+  }
+
+  /** B2-4：账号不一致时用户确认强制继续 */
+  public confirmCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery/confirm`,
+      { method: 'POST' }
+    );
+  }
+
+  /** B2-4：重试恢复 */
+  public retryCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery/retry`,
+      { method: 'POST' }
+    );
+  }
+
+  /** B2-4：放弃恢复并写摘要 */
+  public abandonCodeRecovery(sessionId: string): Promise<CodeRecoveryDto> {
+    return this.request(
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/recovery/abandon`,
+      { method: 'POST' }
+    );
+  }
+
+  public archiveCodeSession(sessionId: string): Promise<CodeSessionDto> {    return this.request(`/api/v1/code/sessions/${sessionId}/archive`, {
       method: 'POST',
     });
   }
@@ -870,11 +1072,44 @@ export class NBotApiClient {
     );
   }
 
+  /** B1-2：模型参考单价（仅主人） */
+  public listChatModelPrices(): Promise<{ items: ChatModelPriceDto[] }> {
+    return this.request('/api/v1/usage/chat/prices');
+  }
+
+  public saveChatModelPrice(input: {
+    model: string;
+    currency: 'CNY' | 'USD';
+    inputPerMillion: number;
+    outputPerMillion: number;
+    cachedInputPerMillion?: number | null;
+    cacheWritePerMillion?: number | null;
+    effectiveFrom?: string;
+  }): Promise<ChatModelPriceDto> {
+    return this.request('/api/v1/usage/chat/prices', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  }
+
+  public deleteChatModelPrice(
+    id: string
+  ): Promise<{ deletedId: string }> {
+    return this.request(`/api/v1/usage/chat/prices/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
   /** M1 S2/S4：会话状态快照，重连/回前台对账第一跳 */
   public getCodeSessionState(
     sessionId: string
   ): Promise<CodeSessionStateDto> {
     return this.request(`/api/v1/code/sessions/${sessionId}/state`);
+  }
+
+  /** B3-8：仓库规则文件只读扫描（Worker 本地执行） */
+  public getCodeContext(sessionId: string): Promise<CodeContextScanDto> {
+    return this.request(`/api/v1/code/sessions/${sessionId}/context`);
   }
 
   public sendCodeMessage(

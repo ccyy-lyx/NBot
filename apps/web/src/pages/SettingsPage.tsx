@@ -9,6 +9,8 @@ import { useAuth } from '../context/AuthContext';
 import { BackupSettingsCard } from '../components/BackupSettingsCard';
 import { BotManageCard } from '../components/BotManageCard';
 import { ChatUsageCard } from '../components/ChatUsageCard';
+import { ChatSkillPackCard } from '../components/ChatSkillPackCard';
+import { ChatMcpServerCard } from '../components/ChatMcpServerCard';
 import { CodeModelSettingsCard } from '../components/CodeModelSettingsCard';
 import { McpSettingsCard } from '../components/McpSettingsCard';
 import { FamilyMemberCard } from '../components/FamilyMemberCard';
@@ -75,6 +77,8 @@ export function SettingsPage({
       ...memoryLinks,
       { id: 'settings-family', label: '家庭成员' },
       { id: 'settings-providers', label: '模型服务商' },
+      { id: 'settings-chat-skills', label: 'Chat 技能包' },
+      { id: 'settings-chat-mcp', label: 'Chat MCP' },
       { id: 'settings-code-models', label: '模型可见性' },
       { id: 'settings-mcp', label: 'MCP 安全' },
       { id: 'settings-search', label: '联网搜索' },
@@ -195,6 +199,12 @@ export function SettingsPage({
               </SettingsAnchor>
               <SettingsAnchor id="settings-providers">
                 <ProviderSettingsCard />
+              </SettingsAnchor>
+              <SettingsAnchor id="settings-chat-skills">
+                <ChatSkillPackCard />
+              </SettingsAnchor>
+              <SettingsAnchor id="settings-chat-mcp">
+                <ChatMcpServerCard />
               </SettingsAnchor>
               <SettingsAnchor id="settings-code-models">
                 <CodeModelSettingsCard />

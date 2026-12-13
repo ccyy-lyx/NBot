@@ -120,6 +120,9 @@ describe('S2 Codex app-server 原生运行时契约', () => {
       sessionOptions({ model: 'gpt-mock-a' })
     );
     const ref = session.externalRef;
+    // R1：Codex app-server 子进程必须向注册表提供真实 PID
+    expect(typeof session.processId).toBe('number');
+    expect(session.processId).toBeGreaterThan(0);
     try {
       let allText = '';
       for (const text of ['第一轮', '第二轮', '第三轮']) {
@@ -520,5 +523,15 @@ describe('S2 Codex app-server 原生运行时契约', () => {
     const diffTool = diff.payload?.tool as { kind?: string; status?: string };
     expect(diffTool.kind).toBe('file');
     expect(diffTool.status).toBe('completed');
+  });
+
+  it('B2-4 账号指纹只返回哈希，不暴露明文；无法确定账号返回 null', async () => {
+    const runtime = createRuntime({ MOCK_CODEX_ACCOUNT: 'alice@example.com' });
+    const fingerprint = await runtime.getAccountFingerprint();
+    expect(fingerprint?.fingerprint).toMatch(/^[a-f0-9]{16}$/);
+    expect(JSON.stringify(fingerprint)).not.toContain('alice');
+
+    const unknown = createRuntime({ MOCK_CODEX_ACCOUNT: '' });
+    expect(await unknown.getAccountFingerprint()).toBeNull();
   });
 });

@@ -25,6 +25,8 @@ import {
   CODE_AGENT_DISPLAY_NAMES,
   getWorkflowSkillMeta,
   type CodeAgentCapabilitiesDto,
+  type CodeAgentActivityDto,
+  type CodeAgentQueueStateDto,
   type CodeAgentId,
   type CodeApprovalDecision,
   type CodeApprovalDto,
@@ -34,8 +36,11 @@ import {
   type CodeModelPreferencesDto,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
+  type CodeRecoveryDto,
   type CodeSessionDto,
   type CodeStreamEventDto,
+  type CodeSubagentRunDto,
+  type CodeWorktreeStatusDto,
   type CodeToolMeta,
   type CodeWebSearchMode,
   type CodeWorkspaceStatusDto,
@@ -65,7 +70,11 @@ import { CodeThinkingRow } from './message/CodeThinkingRow';
 import { MessageMeta } from './message/MessageMeta';
 import { CodeSessionMenu } from './CodeSessionMenu';
 import { CodeQuestionCard } from './CodeQuestionCard';
+import { CodeRecoveryBanner } from './CodeRecoveryBanner';
+import { CodeChildSessionBanner } from './CodeChildSessionBanner';
 import { CodeRuntimeBadge } from './CodeRuntimeBadge';
+import { CodeSubagentPanel } from './CodeSubagentPanel';
+import { CodeWorktreePanel } from './CodeWorktreePanel';
 import { CodeUsageBadge, type CodeUsageInfo } from './CodeUsageBadge';
 import { ComposerBar } from './ComposerBar';
 import { InjectWorkflowModal } from './InjectWorkflowModal';
@@ -84,6 +93,10 @@ const WORKFLOW_MODE_SHORT: Record<CodeWorkflowMode, string> = {
 export interface CodeThreadProps {
   api: NBotApiClient;
   status: CodeWorkspaceStatusDto | null;
+  /** B2-2：agy 等活动锁状态；其他会话运行中时显示提示条 */
+  agentActivity?: CodeAgentActivityDto | null;
+  /** B2-2 S3：当前会话的 agy 排队态 */
+  agentQueueInfo?: CodeAgentQueueStateDto | null;
   sessions: CodeSessionDto[];
   activeSession: CodeSessionDto | null;
   messages: CodeMessageDto[];
@@ -173,6 +186,27 @@ export interface CodeThreadProps {
   ) => Promise<void>;
   /** S5：分叉原生会话（OpenCode 等支持的通道） */
   onForkSession?: () => Promise<void>;
+  /** B2-1：父会话下的子任务 */
+  subagentRuns?: CodeSubagentRunDto[];
+  onStopSubagent?: (childSessionId: string) => void;
+  onOpenSubagent?: (childSessionId: string) => void;
+  /** B2-3：当前会话的 worktree 状态与操作 */
+  worktree?: CodeWorktreeStatusDto | null;
+  worktreeBusy?: boolean;
+  onRefreshWorktree?: () => void;
+  onMergeWorktree?: () => void;
+  onKeepWorktree?: (keep: boolean) => void;
+  onCleanupWorktree?: () => void;
+  /** B2-4：原生会话恢复状态与操作 */
+  recovery?: CodeRecoveryDto | null;
+  recoveryBusy?: boolean;
+  onConfirmRecovery?: () => void;
+  onRetryRecovery?: () => void;
+  onAbandonRecovery?: () => void;
+  onDismissRecovery?: () => void;
+  /** B2-6：子会话身份与返回父会话 */
+  parentSessionTitle?: string | null;
+  onBackToParent?: () => void;
   /** 会话生命周期：归档 / 删除 / 复制 ID */
   onArchiveSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
@@ -186,6 +220,8 @@ export interface CodeThreadProps {
 export function CodeThread({
   api,
   status,
+  agentActivity = null,
+  agentQueueInfo = null,
   sessions,
   activeSession,
   messages,
@@ -225,6 +261,23 @@ export function CodeThread({
   onInjectWorkflow,
   onAnswerQuestion,
   onForkSession,
+  subagentRuns = [],
+  onStopSubagent,
+  onOpenSubagent,
+  worktree = null,
+  worktreeBusy = false,
+  onRefreshWorktree,
+  onMergeWorktree,
+  onKeepWorktree,
+  onCleanupWorktree,
+  recovery = null,
+  recoveryBusy = false,
+  onConfirmRecovery,
+  onRetryRecovery,
+  onAbandonRecovery,
+  onDismissRecovery,
+  parentSessionTitle = null,
+  onBackToParent,
   onArchiveSession,
   onDeleteSession,
   onCopySessionId,
@@ -283,6 +336,7 @@ export function CodeThread({
   const isRunning =
     activeSession?.status === 'running' ||
     activeSession?.status === 'waiting_approval';
+  const isWaitingSubagent = activeSession?.status === 'waiting_subagent';
 
   const sessionApprovals = activeSession
     ? approvals.filter((a) => a.codeSessionId === activeSession.id)
@@ -560,6 +614,7 @@ export function CodeThread({
           {activeSession?.runtimeKind === 'opencode-server' &&
             activeSession.externalSessionRef &&
             !isRunning &&
+            !isWaitingSubagent &&
             onForkSession && (
               <button
                 type="button"
@@ -679,6 +734,11 @@ export function CodeThread({
                     ? async () => (await api.listCodeMcpServers()).items
                     : undefined
                 }
+                onLoadContext={
+                  api
+                    ? async () => api.getCodeContext(activeSession.id)
+                    : undefined
+                }
               />
             </>
           )}
@@ -695,6 +755,80 @@ export function CodeThread({
         </div>
       </header>
       )}
+      {activeSession?.parentSessionId ? (
+        <CodeChildSessionBanner
+          parentTitle={parentSessionTitle}
+          onBackToParent={onBackToParent}
+        />
+      ) : null}
+      {agentActivity &&
+        (agentActivity.state === 'running' ||
+          agentActivity.state === 'stale') &&
+        agentActivity.sessionId &&
+        agentActivity.sessionId !== activeSession?.id && (
+          <div
+            className="px-4 py-2 text-[11px] border-b flex items-center gap-1.5"
+            style={{
+              borderColor: 'var(--border-soft)',
+              backgroundColor:
+                agentActivity.state === 'stale'
+                  ? 'var(--red-soft, #fee2e2)'
+                  : 'var(--subtle-bg)',
+              color:
+                agentActivity.state === 'stale'
+                  ? 'var(--red)'
+                  : 'var(--text-2)',
+            }}
+          >
+            <span
+              aria-hidden="true"
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{
+                backgroundColor:
+                  agentActivity.state === 'stale'
+                    ? 'var(--red)'
+                    : 'var(--green)',
+              }}
+            />
+            <span className="truncate">
+              {CODE_AGENT_DISPLAY_NAMES[agentActivity.agentId]} 会话《
+              {agentActivity.sessionTitle ?? agentActivity.sessionId}》
+              {agentActivity.state === 'stale'
+                ? '运行状态未知；可停止后重试。'
+                : '正在运行；当前会话的新任务会进入排队。'}
+            </span>
+          </div>
+        )}
+      {agentQueueInfo && (
+        <div
+          className="px-4 py-2 text-[11px] border-b flex items-center gap-1.5"
+          style={{
+            borderColor: 'var(--border-soft)',
+            backgroundColor: agentQueueInfo.full
+              ? 'var(--red-soft, #fee2e2)'
+              : 'var(--warn-bg)',
+            color: agentQueueInfo.full
+              ? 'var(--red)'
+              : 'var(--warn-text)',
+          }}
+        >
+          <span className="min-w-0 break-words">
+            {agentQueueInfo.full
+              ? `agy 队列已满（${agentQueueInfo.queueLength} 个等待），请稍后再试。`
+              : `当前 agy 任务排队第 ${agentQueueInfo.position ?? 1} 位（共 ${agentQueueInfo.queueLength} 个等待）；前面的任务结束后会自动开始。`}
+          </span>
+        </div>
+      )}
+      {recovery ? (
+        <CodeRecoveryBanner
+          recovery={recovery}
+          busy={recoveryBusy}
+          onConfirm={onConfirmRecovery}
+          onRetry={onRetryRecovery}
+          onAbandon={onAbandonRecovery}
+          onDismiss={onDismissRecovery}
+        />
+      ) : null}
 
       {/* 多会话快速切换栏 */}
       {sessions.length > 0 && (
@@ -816,6 +950,35 @@ export function CodeThread({
           onScroll={handleMessageScroll}
           className="flex-1 overflow-y-auto px-3 min-[900px]:pl-12 min-[900px]:pr-5 py-4 flex flex-col gap-3.5"
         >
+        {activeSession?.status === 'waiting_subagent' && (
+          <div
+            role="status"
+            className="self-center rounded-full border px-3 py-1 text-[11px]"
+            style={{
+              color: 'var(--warn-text)',
+              backgroundColor: 'var(--warn-bg)',
+              borderColor: 'var(--warn-border)',
+            }}
+          >
+            正在等待子任务完成；全部结束后会自动继续
+          </div>
+        )}
+        <CodeSubagentPanel
+          runs={subagentRuns}
+          waiting={activeSession?.status === 'waiting_subagent'}
+          onStop={onStopSubagent}
+          onOpen={onOpenSubagent}
+        />
+        {worktree ? (
+          <CodeWorktreePanel
+            worktree={worktree}
+            busy={worktreeBusy}
+            onRefresh={onRefreshWorktree}
+            onMerge={onMergeWorktree}
+            onKeep={onKeepWorktree}
+            onCleanup={onCleanupWorktree}
+          />
+        ) : null}
         {pendingQuestions.map((question) => (
           <CodeQuestionCard
             key={question.id}
@@ -1150,8 +1313,8 @@ export function CodeThread({
       {/* 底部输入条：集成 10 项带描述工作流下拉；主机离线时明确禁用发送与语音 */}
       {activeSession && (
         <>
-          {/* S3 止血：运行中发消息先选排队或打断，默认排队不中止当前轮次 */}
-          {isRunning && (
+          {/* S3 止血：运行中发消息先选排队或打断；等待子任务时只能排队 */}
+          {(isRunning || isWaitingSubagent) && (
             <div className="px-4 pt-2" aria-label="运行中发送方式">
               <div
                 className="w-full max-w-3xl mx-auto rounded-2xl border px-3 py-2 flex items-center gap-2 flex-wrap text-[11px]"
@@ -1161,7 +1324,9 @@ export function CodeThread({
                 }}
               >
                 <span style={{ color: 'var(--muted)' }}>
-                  当前轮次运行中，发送时：
+                  {isWaitingSubagent
+                    ? '正在等待子任务，发送会进入排队：'
+                    : '当前轮次运行中，发送时：'}
                 </span>
                 <button
                   type="button"
@@ -1185,28 +1350,30 @@ export function CodeThread({
                 >
                   排队发送（默认）
                 </button>
-                <button
-                  type="button"
-                  aria-pressed={runningSendMode === 'interrupt'}
-                  onClick={() => setRunningSendMode('interrupt')}
-                  className="px-2.5 py-1 rounded-full border font-semibold cursor-pointer"
-                  style={{
-                    backgroundColor:
-                      runningSendMode === 'interrupt'
-                        ? 'var(--orange-soft)'
-                        : 'var(--card-bg)',
-                    color:
-                      runningSendMode === 'interrupt'
-                        ? 'var(--orange)'
-                        : 'var(--text)',
-                    borderColor:
-                      runningSendMode === 'interrupt'
-                        ? 'var(--orange)'
-                        : 'var(--border)',
-                  }}
-                >
-                  打断并发送
-                </button>
+                {!isWaitingSubagent && (
+                  <button
+                    type="button"
+                    aria-pressed={runningSendMode === 'interrupt'}
+                    onClick={() => setRunningSendMode('interrupt')}
+                    className="px-2.5 py-1 rounded-full border font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor:
+                        runningSendMode === 'interrupt'
+                          ? 'var(--orange-soft)'
+                          : 'var(--card-bg)',
+                      color:
+                        runningSendMode === 'interrupt'
+                          ? 'var(--orange)'
+                          : 'var(--text)',
+                      borderColor:
+                        runningSendMode === 'interrupt'
+                          ? 'var(--orange)'
+                          : 'var(--border)',
+                    }}
+                  >
+                    打断并发送
+                  </button>
+                )}
                 {workerOnline && (
                   <button
                     type="button"
@@ -1219,11 +1386,11 @@ export function CodeThread({
                     }}
                   >
                     <Square size={10} />
-                    <span>停止当前轮次</span>
+                    <span>{isWaitingSubagent ? '停止全部' : '停止当前轮次'}</span>
                   </button>
                 )}
               </div>
-              {runningSendMode === 'interrupt' && (
+              {runningSendMode === 'interrupt' && !isWaitingSubagent && (
                 <p
                   className="w-full max-w-3xl mx-auto mt-1 text-[10.5px]"
                   style={{ color: 'var(--orange)' }}
@@ -1251,7 +1418,7 @@ export function CodeThread({
                   <span style={{ color: 'var(--muted)' }}>
                     当前轮次结束后自动发送，刷新页面会丢失
                   </span>
-                  {!isRunning && onFlushQueued && (
+                  {!isRunning && !isWaitingSubagent && onFlushQueued && (
                     <button
                       type="button"
                       onClick={onFlushQueued}
@@ -1337,6 +1504,11 @@ export function CodeThread({
                     ? async () => (await api.listCodeMcpServers()).items
                     : undefined
                 }
+                onLoadContext={
+                  api
+                    ? async () => api.getCodeContext(activeSession.id)
+                    : undefined
+                }
               />
             </div>
           )}
@@ -1382,8 +1554,12 @@ export function CodeThread({
             draft={draft}
             onDraftChange={onDraftChange}
             onSend={async (content, clientMsgId) => {
-              // 运行中默认只入队；用户显式切到「打断并发送」才走原有发送
-              if (isRunning && runningSendMode === 'queue' && onQueueSend) {
+              // 运行中/等待子任务默认只入队；只有显式「打断并发送」才走原有发送
+              if (
+                (isWaitingSubagent ||
+                  (isRunning && runningSendMode === 'queue')) &&
+                onQueueSend
+              ) {
                 onQueueSend(
                   content,
                   clientMsgId,

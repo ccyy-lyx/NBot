@@ -41,6 +41,15 @@ const IGNORED_SEGMENTS = new Set([
 /** 工作流版本目录名：只允许字母数字开头，避免 ..、盘符、分隔符与尾随点 */
 const BUNDLE_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+/**
+ * 旧版本缓存清理策略（P1-2 收尾）：
+ * - 当前版本与 active.json 指向的版本永不删除；
+ * - 其余版本按修改时间倒序保留最近 2 份；
+ * - 超出保留份数且超过 30 天的目录才删除，避免误删仍在被长会话引用的目录。
+ */
+const WORKFLOW_CACHE_RETAIN_VERSIONS = 2;
+const WORKFLOW_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
 const WINDOWS_RESERVED_NAME_PATTERN =
   /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
@@ -365,6 +374,7 @@ export class WorkflowBundleMount {
     const reused = this.tryReuse(target, version, sourceTreeHash);
     if (reused) {
       this.prepared = reused;
+      this.pruneOldVersionsBestEffort(reused.version);
       return reused;
     }
 
@@ -384,7 +394,105 @@ export class WorkflowBundleMount {
       skills: loaded.bundle.skills,
     };
     this.prepared = bundle;
+    this.pruneOldVersionsBestEffort(version);
     return bundle;
+  }
+
+  /**
+   * 清理旧工作流版本缓存（best effort，绝不阻塞 prepare / 启动）。
+   * 返回实际删除与保留的版本目录名，便于测试与日志。
+   */
+  public pruneOldVersions(currentVersion?: string): {
+    removed: string[];
+    kept: string[];
+  } {
+    const removed: string[] = [];
+    const kept: string[] = [];
+    const protectedVersions = new Set<string>();
+
+    if (currentVersion && isSafeWorkflowBundleVersion(currentVersion)) {
+      protectedVersions.add(currentVersion);
+    }
+    if (this.prepared && isSafeWorkflowBundleVersion(this.prepared.version)) {
+      protectedVersions.add(this.prepared.version);
+    }
+    const activeVersion = this.readActiveVersion();
+    if (activeVersion) protectedVersions.add(activeVersion);
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.workflowsRoot, { withFileTypes: true });
+    } catch {
+      return { removed, kept };
+    }
+
+    const candidates: Array<{ name: string; dir: string; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (!isSafeWorkflowBundleVersion(entry.name)) continue;
+      const dir = path.join(this.workflowsRoot, entry.name);
+      try {
+        const stat = fs.lstatSync(dir);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+        candidates.push({ name: entry.name, dir, mtimeMs: stat.mtimeMs });
+      } catch {
+        // 目录在枚举后消失或不可读：跳过，不影响其他版本
+      }
+    }
+
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let retained = 0;
+    for (const candidate of candidates) {
+      if (protectedVersions.has(candidate.name)) {
+        kept.push(candidate.name);
+        continue;
+      }
+
+      retained += 1;
+      const withinRetainCount = retained <= WORKFLOW_CACHE_RETAIN_VERSIONS;
+      const withinMaxAge =
+        Date.now() - candidate.mtimeMs < WORKFLOW_CACHE_MAX_AGE_MS;
+      if (withinRetainCount || withinMaxAge) {
+        kept.push(candidate.name);
+        continue;
+      }
+
+      try {
+        makeWritableRecursive(candidate.dir);
+        fs.rmSync(candidate.dir, { recursive: true, force: true });
+        removed.push(candidate.name);
+      } catch {
+        // Windows 文件占用等场景保留目录，下次再试
+        kept.push(candidate.name);
+      }
+    }
+
+    return { removed, kept };
+  }
+
+  /** 读取 active.json 中的版本号；损坏或缺失时返回 null，不影响清理 */
+  private readActiveVersion(): string | null {
+    try {
+      const raw = fs.readFileSync(
+        path.join(this.workflowsRoot, 'active.json'),
+        'utf8'
+      );
+      const parsed = JSON.parse(raw) as { bundleVersion?: unknown };
+      const version = parsed?.bundleVersion;
+      return typeof version === 'string' && isSafeWorkflowBundleVersion(version)
+        ? version
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private pruneOldVersionsBestEffort(currentVersion: string): void {
+    try {
+      this.pruneOldVersions(currentVersion);
+    } catch {
+      // 缓存清理失败不影响本次 prepare
+    }
   }
 
   /**
