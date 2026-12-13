@@ -81,6 +81,8 @@ export interface CreateAppOptions extends AppRuntimeConfig {
   databaseUrl?: string;
   /** 可选：是否关闭请求日志（测试模式默认静默） */
   logger?: boolean;
+  /** 可选：测试注入的日志输出流，用于断言请求级日志与脱敏结果 */
+  loggerStream?: NodeJS.WritableStream;
   /** 可选：是否自动执行数据库迁移（默认 true） */
   autoMigrate?: boolean;
   /** 可选：Worker 心跳超时毫秒（默认 45000，测试可调小） */
@@ -195,6 +197,7 @@ export async function createApp(
                 };
               },
             },
+            ...(options.loggerStream ? { stream: options.loggerStream } : {}),
           },
   });
 
@@ -303,7 +306,7 @@ export async function createApp(
 
   // 健康检查路由（公开）
   app.get('/api/v1/health', async (request) => {
-    const searchIndex = await getSearchIndexStatus(dbContext, app.log);
+    const searchIndex = await getSearchIndexStatus(dbContext, request.log);
     if (searchIndex.reason === SEARCH_INDEX_ERROR_REASON) {
       // 只给调用方受控提示 + 可追踪编号，原始数据库错误已脱敏写入日志
       searchIndex.reason = `${SEARCH_INDEX_ERROR_REASON}（追踪号 ${request.id}）`;

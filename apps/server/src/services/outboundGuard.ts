@@ -138,7 +138,7 @@ export async function assertPublicUrl(
     throw new OutboundError('OUTBOUND_DNS', '无法解析目标地址');
   }
   for (const address of addresses) {
-    if (isHardBlockedAddress(address)) {
+    if (isAlwaysBlockedAddress(address)) {
       throw new OutboundError('OUTBOUND_PRIVATE', '地址指向云元数据或链路本地，已拦截');
     }
     if (isPrivateAddress(address) && !allowPrivateNetwork) {
@@ -153,6 +153,25 @@ export async function assertPublicUrl(
  * 统一走 expandIpv6 规范化，覆盖 fe80::/10 全段、fd00:ec2::254 的等价写法
  * 以及 ::ffff:0:0/96 内嵌 IPv4（点分与十六进制两种形式）。
  */
+/** R7：解包 IPv4 映射 IPv6（点分与十六进制两种写法）为标准 IPv4 */
+export function unwrapMappedIpv4(address: string): string | null {
+  const normalized = address
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]!
+    .toLowerCase();
+  if (net.isIPv4(normalized)) return normalized;
+  const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized);
+  if (dotted) return dotted[1]!;
+  if (!net.isIPv6(normalized)) return null;
+  const groups = expandIpv6(normalized);
+  if (!groups) return null;
+  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+    return `${groups[6]! >> 8}.${groups[6]! & 0xff}.${groups[7]! >> 8}.${groups[7]! & 0xff}`;
+  }
+  return null;
+}
+
 export function isHardBlockedAddress(address: string): boolean {
   const normalized = address
     .trim()
@@ -181,6 +200,45 @@ export function isHardBlockedAddress(address: string): boolean {
     const ipv4 = `${groups[6]! >> 8}.${groups[6]! & 0xff}.${groups[7]! >> 8}.${groups[7]! & 0xff}`;
     return isHardBlockedAddress(ipv4);
   }
+  return false;
+}
+
+/**
+ * R7：无论是否允许内网都必须拒绝的统一硬拦截。
+ * 先把 IPv4 映射 IPv6 解包成实际 IPv4，再执行同一套地址段策略，
+ * 避免 `100.64.x` 与 `::ffff:100.64.x` 得到不同结论。
+ */
+export function isAlwaysBlockedAddress(address: string): boolean {
+  const mapped = unwrapMappedIpv4(address);
+  if (mapped && !net.isIPv4(address.trim().replace(/^\[|\]$/g, ''))) {
+    return isAlwaysBlockedAddress(mapped);
+  }
+  const normalized = address
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]!
+    .toLowerCase();
+  if (net.isIPv4(normalized)) {
+    const value = ipv4ToInt(normalized);
+    if (value === null) return true;
+    return (
+      ipv4InRange(value, '0.0.0.0', 8) ||
+      ipv4InRange(value, '100.64.0.0', 10) ||
+      ipv4InRange(value, '169.254.0.0', 16) ||
+      ipv4InRange(value, '224.0.0.0', 4) ||
+      ipv4InRange(value, '240.0.0.0', 4)
+    );
+  }
+  if (!net.isIPv6(normalized)) return true;
+  const groups = expandIpv6(normalized);
+  if (!groups) return true;
+  if (groups.every((group) => group === 0)) return true;
+  // ::1/127.0.0.1 属 loopback：遵循既有约定由 allowPrivateNetwork 控制，不纳入永久硬拦截。
+  if ((groups[0]! & 0xffc0) === 0xfe80) return true;
+  if ((groups[0]! & 0xff00) === 0xff00) return true;
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
+  const ec2 = [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+  if (groups.every((group, index) => group === ec2[index])) return true;
   return false;
 }
 

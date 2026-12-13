@@ -357,6 +357,105 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
     }
   });
 
+  it('R7 新旧批次唤醒各自保留在队列并按 FIFO 依次补发', async () => {
+    const { bundle, parentId, hub, sent } = await setup();
+    try {
+      const first = await bundle.subagentOrchestrator.createDelegatedTask({
+        parentSessionId: parentId,
+        prompt: '第一批任务',
+        permissionMode: 'readonly',
+        idempotencyKey: 'r7-wake-first',
+      });
+      await bundle.subagentOrchestrator.dispatchReadyChildren(parentId);
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [parentId]
+      );
+      // 发送端离线，第一批唤醒只能留在队列中。
+      hub.online = false;
+      await hub.handleCodeStream({
+        sessionId: first.childSessionId,
+        eventId: 'r7-wake-first-done',
+        kind: 'done',
+        content: '第一批完成',
+        runId: 'r7-wake-run-1',
+      });
+      const wakeRows = async () =>
+        bundle.dbContext.query<{
+          client_msg_id: string;
+          content: string;
+          status: string;
+        }>(
+          `SELECT client_msg_id, content, status FROM code_send_queue
+            WHERE code_session_id = $1
+              AND client_msg_id LIKE 'subagent-wake:%'
+            ORDER BY position ASC, created_at ASC`,
+          [parentId]
+        );
+      let rows = await waitFor(async () => {
+        const current = await wakeRows();
+        return current.length > 0 ? current : null;
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.status).toBe('queued');
+      expect(rows[0]!.content).toContain('第一批完成');
+
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'running' WHERE id = $1`,
+        [parentId]
+      );
+      const second = await bundle.subagentOrchestrator.createDelegatedTask({
+        parentSessionId: parentId,
+        prompt: '第二批任务',
+        permissionMode: 'readonly',
+        idempotencyKey: 'r7-wake-second',
+      });
+      await bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'agent', '第二批完成')`,
+        [second.childSessionId]
+      );
+      await bundle.dbContext.query(
+        `UPDATE code_subagent_runs
+            SET status = 'done', result_summary = '第二批完成',
+                awaited = TRUE, ended_at = NOW()
+          WHERE id = $1`,
+        [second.run.id]
+      );
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [parentId]
+      );
+      await bundle.subagentOrchestrator.onQueueChanged(parentId);
+      rows = await wakeRows();
+      expect(rows).toHaveLength(2);
+      expect(rows[0]!.status).toBe('queued');
+      expect(rows[0]!.content).toContain('第一批完成');
+      expect(rows[1]!.content).toContain('第二批完成');
+
+      hub.online = true;
+      await bundle.subagentOrchestrator.reconcile();
+      const dispatched = sent.filter(
+        (frame) =>
+          frame.type === 'code.run_turn' &&
+          String(frame.payload.clientMsgId ?? '').startsWith('subagent-wake:')
+      );
+      expect(
+        dispatched.some(
+          (frame) => frame.payload.clientMsgId === rows[0]!.client_msg_id
+        )
+      ).toBe(true);
+      const after = await wakeRows();
+      expect(
+        after.find(
+          (row) => row.client_msg_id === rows[1]!.client_msg_id
+        )?.status
+      ).toBe('queued');
+    } finally {
+      await bundle.close();
+    }
+  });
+
   it('agy 队满、过期与正常 done 终态按同一 runId 收口活动轮次', async () => {
     const { bundle, parentId, hub } = await setup();
     try {

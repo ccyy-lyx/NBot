@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkerClient } from '../src/client.js';
+import type { AgentRuntime } from '../src/runtime/types.js';
 
 const tempDirs: string[] = [];
 
@@ -124,6 +125,72 @@ describe('R2 Worker worktree RPC 路径守卫', () => {
     });
     expect(recovered.status).toBe('failed');
     expect(recovered.reason).toContain('正在清理');
+  });
+
+  it('R7 恢复在账号查询后复核清理标记且不启动会话', async () => {
+    const home = makeHome();
+    const nbotHome = path.join(home, 'home');
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const valid = path.join(nbotHome, 'worktrees', 'repo', sessionId);
+    fs.mkdirSync(valid, { recursive: true });
+    let releaseFingerprint: () => void = () => undefined;
+    let fingerprintStarted: () => void = () => undefined;
+    const fingerprintGate = new Promise<void>((resolve) => {
+      releaseFingerprint = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      fingerprintStarted = resolve;
+    });
+    const runtime = {
+      id: 'codex',
+      runtimeKind: 'acp',
+      implementation: 'test-acp',
+      detect: async () => ({ ready: true }),
+      openSession: async () => {
+        throw new Error('不应打开新会话');
+      },
+      resumeSession: async () => {
+        throw new Error('不应启动恢复会话');
+      },
+      listCapabilities: async () => ({ models: [] }),
+      getAccountFingerprint: async () => {
+        fingerprintStarted();
+        await fingerprintGate;
+        return { fingerprint: 'fp-r7' };
+      },
+    } as unknown as AgentRuntime;
+    const client = new WorkerClient({
+      hubWsUrl: 'ws://127.0.0.1:1',
+      workerToken: 'token',
+      nodeKey: 'test',
+      nbotHome,
+      authorizedDirs: [valid],
+      runtimes: [runtime],
+    });
+    const internals = client as unknown as {
+      removingWorktrees: Set<string>;
+      normalizeWorktreePath(value: string): string;
+      sessionManager: { ensure: (...args: unknown[]) => Promise<unknown> };
+      resumeSessionForRecovery(
+        params: Record<string, unknown>
+      ): Promise<{ status: string; reason?: string }>;
+    };
+    const ensureSpy = vi.spyOn(internals.sessionManager, 'ensure');
+    const recovery = internals.resumeSessionForRecovery({
+      agentId: 'codex',
+      runtimeKind: 'acp',
+      externalRef: 'ext-r7',
+      sessionId,
+      cwd: valid,
+      forceAccount: true,
+    });
+    await started;
+    internals.removingWorktrees.add(internals.normalizeWorktreePath(valid));
+    releaseFingerprint();
+    const result = await recovery;
+    expect(result.status).toBe('failed');
+    expect(result.reason).toContain('正在清理');
+    expect(ensureSpy).not.toHaveBeenCalled();
   });
 
   it('worktree 删除前识别本机活动/排队占用', () => {

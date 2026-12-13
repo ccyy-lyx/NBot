@@ -87,7 +87,7 @@ export async function getSearchIndexStatus(
     };
   } catch (err) {
     logger?.warn(
-      { err: err instanceof Error ? err.message.slice(0, 300) : String(err) },
+      { err: err instanceof Error ? err : new Error(String(err)) },
       '搜索索引状态检查异常'
     );
     return {

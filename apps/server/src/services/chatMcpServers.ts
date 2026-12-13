@@ -6,8 +6,7 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import {
-  expandIpv6,
-  isHardBlockedAddress,
+  isAlwaysBlockedAddress,
   isPrivateAddress,
 } from './outboundGuard.js';
 import {
@@ -186,39 +185,6 @@ function stripIpv6Brackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']')
     ? host.slice(1, -1)
     : host;
-}
-
-/**
- * 无论是否允许内网都必须拒绝的地址：链路本地、CGNAT、云元数据、保留/组播。
- * 云元数据与 IPv4 映射统一复用 outboundGuard 的规范化硬拦截，避免等价写法绕过。
- */
-function isAlwaysBlockedAddress(address: string): boolean {
-  if (isHardBlockedAddress(address)) return true;
-  const version = isIP(address);
-  if (version === 4) {
-    const num = ipv4ToInt(address);
-    if (num === null) return true;
-    return (
-      inIpv4Range(num, '0.0.0.0', 8) ||
-      inIpv4Range(num, '100.64.0.0', 10) ||
-      inIpv4Range(num, '224.0.0.0', 4) ||
-      inIpv4Range(num, '240.0.0.0', 4)
-    );
-  }
-  if (version !== 6) return true;
-  const normalized = address
-    .replace(/^\[|\]$/g, '')
-    .split('%')[0]!
-    .toLowerCase();
-  const groups = expandIpv6(normalized);
-  if (!groups) return true;
-  if (groups.every((group) => group === 0)) return true;
-  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) {
-    return true;
-  }
-  if ((groups[0]! & 0xff00) === 0xff00) return true;
-  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
-  return false;
 }
 
 function isPrivateIpv6(address: string): boolean {

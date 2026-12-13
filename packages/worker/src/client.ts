@@ -238,6 +238,8 @@ export class WorkerClient {
   private readonly sessionCwds = new Map<string, string>();
   /** R6：正在删除的隔离目录（规范化路径），与派活/恢复/入队互斥 */
   private readonly removingWorktrees = new Set<string>();
+  /** R7：正在恢复的目录引用计数，防止恢复启动与清理互相穿插 */
+  private readonly recoveringCwds = new Map<string, number>();
   /** B2-2：按 Agent 的活动轮次归属（目前只限制 agy 单活动轮次）；锁带 turnId 防旧轮次误清 */
   private readonly agentActiveSessions = new Map<string, AgentTurnLock>();
   /** B2-2 S3：单活动轮次 Agent 的 FIFO 等待队列（agentId -> 队列） */
@@ -621,9 +623,23 @@ export class WorkerClient {
     );
   }
 
+  /** R7：恢复占用登记/释放，按规范化路径引用计数 */
+  private enterRecoveringCwd(worktreePath: string): void {
+    const key = this.normalizeWorktreePath(worktreePath);
+    this.recoveringCwds.set(key, (this.recoveringCwds.get(key) ?? 0) + 1);
+  }
+
+  private leaveRecoveringCwd(worktreePath: string): void {
+    const key = this.normalizeWorktreePath(worktreePath);
+    const next = (this.recoveringCwds.get(key) ?? 1) - 1;
+    if (next > 0) this.recoveringCwds.set(key, next);
+    else this.recoveringCwds.delete(key);
+  }
+
   /** R5：实际删除隔离目录前复核本机活动/排队任务占用 */
   private isWorktreePathInUse(worktreePath: string): boolean {
     const target = this.normalizeWorktreePath(worktreePath);
+    if ((this.recoveringCwds.get(target) ?? 0) > 0) return true;
     const activeSessions = new Set<string>(this.activeTurns.keys());
     for (const lock of this.agentActiveSessions.values()) {
       activeSessions.add(lock.sessionId);
@@ -1668,6 +1684,11 @@ export class WorkerClient {
         reason: '恢复目录不在本机已授权项目目录白名单内',
       };
     }
+    // R7/S-B16：账号查询等待期间可能已开始清理，启动会话前再核对并登记恢复占用。
+    if (this.isWorktreeRemovalInProgress(recoveryCwd)) {
+      return { status: 'failed', reason: '隔离目录正在清理，暂不能恢复' };
+    }
+    this.enterRecoveringCwd(recoveryCwd);
     const options: SessionOptions = {
       nbotSessionId: sessionId,
       cwd: recoveryCwd,
@@ -1740,6 +1761,8 @@ export class WorkerClient {
           .catch(() => undefined);
       }
       return { status: 'failed', reason };
+    } finally {
+      this.leaveRecoveringCwd(recoveryCwd);
     }
   }
 
@@ -2558,32 +2581,51 @@ export class WorkerClient {
             throw new Error('CHAT_READ_FILE_RELATIVE|文件路径必须是绝对路径');
           }
           const canonical = resolveCanonicalPath(rawPath);
-          const realPath = await fs.promises.realpath(canonical);
-          this.pathGuard.assertAuthorized(realPath);
-          const realStat = await fs.promises.stat(realPath);
-          if (!realStat.isFile()) {
+          const realPathBefore = await fs.promises.realpath(canonical);
+          this.pathGuard.assertAuthorized(realPathBefore);
+          const statBefore = await fs.promises.lstat(realPathBefore);
+          if (!statBefore.isFile() || statBefore.isSymbolicLink()) {
             throw new Error('CHAT_READ_FILE_NOT_FILE|目标不是普通文件');
           }
           const maxBytes = 200 * 1024;
-          if (realStat.size > maxBytes) {
+          if (statBefore.size > maxBytes) {
             throw new Error('CHAT_READ_FILE_TOO_LARGE|文件超过 200KB，暂不读取');
           }
-          handle = await fs.promises.open(realPath, 'r');
-          const stat = await handle.stat();
-          if (!stat.isFile()) {
+          handle = await fs.promises.open(realPathBefore, 'r');
+          const fhStat = await handle.stat();
+          if (!fhStat.isFile()) {
             throw new Error('CHAT_READ_FILE_NOT_FILE|目标不是普通文件');
           }
-          // R6/E-B02：句柄与 realpath 必须是同一文件对象；平台不提供 ino 时直接拒绝，
-          // 绝不再用 size/mtime 相同放行不同文件（同大小同时间也可替换内容）。
+          // R6/E-B02：句柄与打开前授权路径必须是同一文件对象；平台不提供 ino 时直接拒绝。
           const identityKnown =
-            stat.dev !== 0 &&
-            stat.ino !== 0 &&
-            realStat.dev !== 0 &&
-            realStat.ino !== 0;
+            fhStat.dev !== 0 &&
+            fhStat.ino !== 0 &&
+            statBefore.dev !== 0 &&
+            statBefore.ino !== 0;
           if (
             !identityKnown ||
-            stat.dev !== realStat.dev ||
-            stat.ino !== realStat.ino
+            fhStat.dev !== statBefore.dev ||
+            fhStat.ino !== statBefore.ino
+          ) {
+            throw new Error(
+              'CHAT_READ_FILE_RACE|文件在校验过程中发生变化，已拒绝读取'
+            );
+          }
+          // R7/E-B02：打开后再次 realpath + 授权 + 非符号链接复核，
+          // 确保句柄绑定的就是最初获得授权的最终路径，封堵校验与打开之间的替换窗口。
+          const realPathAfter = await fs.promises.realpath(realPathBefore);
+          this.pathGuard.assertAuthorized(realPathAfter);
+          if (realPathAfter !== realPathBefore) {
+            throw new Error(
+              'CHAT_READ_FILE_RACE|文件在校验过程中发生变化，已拒绝读取'
+            );
+          }
+          const statAfter = await fs.promises.lstat(realPathAfter);
+          if (
+            statAfter.isSymbolicLink() ||
+            !statAfter.isFile() ||
+            statAfter.dev !== fhStat.dev ||
+            statAfter.ino !== fhStat.ino
           ) {
             throw new Error(
               'CHAT_READ_FILE_RACE|文件在校验过程中发生变化，已拒绝读取'
@@ -2626,7 +2668,7 @@ export class WorkerClient {
             reqId,
             ok: true,
             data: {
-              path: realPath,
+              path: realPathAfter,
               content: content.slice(0, 200_000),
               truncated: content.length > 200_000,
             },

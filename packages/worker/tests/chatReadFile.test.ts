@@ -96,6 +96,30 @@ describe('R3 chat.read_file 本机读取安全', () => {
     }
   });
 
+  it('R7/E-B02 授权校验后、打开前路径被替换时拒绝', async () => {
+    const dir = makeHome();
+    const file = path.join(dir, 'replace-before-open.txt');
+    fs.writeFileSync(file, '原始内容', 'utf8');
+    const originalOpen = fs.promises.open.bind(fs.promises);
+    const openSpy = vi
+      .spyOn(fs.promises, 'open')
+      .mockImplementationOnce((async (
+        ...args: Parameters<typeof fs.promises.open>
+      ) => {
+        fs.rmSync(file);
+        fs.writeFileSync(file, '替换内容', 'utf8');
+        return originalOpen(...args);
+      }) as typeof fs.promises.open);
+    try {
+      const { call } = createClient([dir]);
+      const response = await call({ path: file });
+      expect(response?.ok).toBe(false);
+      expect(response?.error).toContain('CHAT_READ_FILE_RACE');
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
   it('R6/E-B02 读取期间文件增长超过上限时拒绝，不返回半截内容', async () => {
     const dir = makeHome();
     const file = path.join(dir, 'growing.txt');

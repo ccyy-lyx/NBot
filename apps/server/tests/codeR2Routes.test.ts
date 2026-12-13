@@ -662,6 +662,128 @@ describe('R2 子任务权限与目录', () => {
     }
   });
 
+  it('R7 未取得清理权的并发合并不得覆写 creating 状态', async () => {
+    const { bundle, auth, projectId, hub } = await setup();
+    try {
+      const worktreePath = 'D:/nbot-home/worktrees/r7-concurrent-merge';
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '并发合并',
+        worktreePath,
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      let mergeCalls = 0;
+      let releaseMerge1: () => void = () => undefined;
+      let releaseMerge2: () => void = () => undefined;
+      const merge1Gate = new Promise<void>((resolve) => {
+        releaseMerge1 = resolve;
+      });
+      const merge2Gate = new Promise<void>((resolve) => {
+        releaseMerge2 = resolve;
+      });
+      let removeStartedResolve: () => void = () => undefined;
+      const removeStarted = new Promise<void>((resolve) => {
+        removeStartedResolve = resolve;
+      });
+      let releaseRemove: () => void = () => undefined;
+      const removeGate = new Promise<void>((resolve) => {
+        releaseRemove = resolve;
+      });
+      hub.callWorkerRpc = vi.fn(async (method: string) => {
+        if (method === 'worktree.merge') {
+          mergeCalls += 1;
+          if (mergeCalls === 1) await merge2Gate;
+          else if (mergeCalls === 2) await merge1Gate;
+          return {
+            ok: true,
+            merged: true,
+            conflict: false,
+            conflictFiles: [],
+            mergeCommit: 'abc123',
+          };
+        }
+        if (method === 'worktree.remove') {
+          removeStartedResolve();
+          await removeGate;
+          return { removed: true, kept: false, reasons: [] };
+        }
+        return { ok: true };
+      }) as unknown as typeof hub.callWorkerRpc;
+
+      let cleanupHeldResolve: () => void = () => undefined;
+      const cleanupHeld = new Promise<void>((resolve) => {
+        cleanupHeldResolve = resolve;
+      });
+      let releaseCleanup: () => void = () => undefined;
+      const cleanupGate = new Promise<void>((resolve) => {
+        releaseCleanup = resolve;
+      });
+      let holdFirstCleanup = true;
+      const originalTx = bundle.dbContext.withTransaction.bind(bundle.dbContext);
+      const txSpy = vi
+        .spyOn(bundle.dbContext, 'withTransaction')
+        .mockImplementation(async (fn) => {
+          if (holdFirstCleanup) {
+            holdFirstCleanup = false;
+            cleanupHeldResolve();
+            await cleanupGate;
+          }
+          return originalTx(fn);
+        });
+
+      const postMerge = () =>
+        bundle.app.inject({
+          method: 'POST',
+          url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+          headers: auth,
+          payload: { confirm: true },
+        });
+      try {
+        const first = postMerge();
+        const second = postMerge();
+        const deadline = Date.now() + 5000;
+        while (mergeCalls < 2 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(mergeCalls).toBe(2);
+        // 第二请求先完成合并并进入（被挂起的）自动清理事务。
+        releaseMerge1();
+        await cleanupHeld;
+        // 第一请求随后取得 creating 清理权并等待删除 RPC。
+        releaseMerge2();
+        await removeStarted;
+        releaseCleanup();
+        const secondRes = await second;
+        expect(secondRes.statusCode).toBe(200);
+        const mid = await bundle.dbContext.query<{ worktree_status: string }>(
+          `SELECT worktree_status FROM code_sessions WHERE id = $1`,
+          [sessionId]
+        );
+        expect(mid[0].worktree_status).toBe('creating');
+        releaseRemove();
+        const firstRes = await first;
+        expect(firstRes.statusCode).toBe(200);
+        expect(firstRes.json().data.cleanup).toMatchObject({ removed: true });
+        const after = await bundle.dbContext.query<{ worktree_status: string }>(
+          `SELECT worktree_status FROM code_sessions WHERE id = $1`,
+          [sessionId]
+        );
+        expect(after[0].worktree_status).toBe('removed');
+        expect(await resolveSessionWorkdir(bundle.dbContext, sessionId)).toBe(
+          `D:/r2/${projectId}`
+        );
+      } finally {
+        txSpy.mockRestore();
+        releaseMerge1();
+        releaseMerge2();
+        releaseCleanup();
+        releaseRemove();
+      }
+    } finally {
+      await bundle.close();
+    }
+  });
+
   it('R6 直接发送在锁内复核 creating 并返回 409', async () => {
     const { bundle, auth, projectId } = await setup();
     try {

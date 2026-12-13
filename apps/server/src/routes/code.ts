@@ -1576,6 +1576,8 @@ export function registerCodeRoutes(
           kept: true,
           reasons: ['未执行清理'],
         };
+        // R7/S-B16：只有真正把状态原子置为 creating 的请求才拥有清理写回权。
+        let ownsCleanupLock = false;
         // R2/S-M02：用户标记保留时跳过自动清理（removed 已在入口拒绝）
         if (row.worktree_keep) {
           cleanup = {
@@ -1626,6 +1628,7 @@ export function registerCodeRoutes(
               reasons: lock.reasons,
             };
           } else {
+            ownsCleanupLock = true;
             // R6/E-B02：发 RPC 前再复核一次在线安装归属，避免事务后切换安装误删目录。
             const activeNodeId = workerHub.getActiveNodeId();
             if (activeNodeId && activeNodeId !== row.worker_node_id) {
@@ -1669,25 +1672,29 @@ export function registerCodeRoutes(
           : row.worktree_keep
             ? 'merged'
             : 'cleanup_failed';
-        // R6/S-B16：自动清理占用时 own 状态就是 creating，写回必须精确命中它。
-        await dbContext.query(
-          `UPDATE code_sessions
-              SET worktree_status = $2, worktree_error = $3,
-                  worktree_last_checked_at = NOW(), updated_at = NOW()
-            WHERE id = $1
-              AND worktree_status = 'creating'
-              AND worktree_path = $4`,
-          [
-            id,
-            finalStatus,
-            cleanup.removed ? null : cleanup.reasons.join('；'),
-            oldWorktreePath,
-          ]
-        );
-        const latest = (await loadWorktreeSession(id)) ?? {
-          ...row,
-          worktree_status: finalStatus,
-        };
+        // R7/S-B16：只有取得清理权的请求才写回最终状态；
+        // 并发请求未拿到 creating 时只读最新行，绝不覆盖持锁请求的中间/最终状态。
+        if (ownsCleanupLock) {
+          await dbContext.query(
+            `UPDATE code_sessions
+                SET worktree_status = $2, worktree_error = $3,
+                    worktree_last_checked_at = NOW(), updated_at = NOW()
+              WHERE id = $1
+                AND worktree_status = 'creating'
+                AND worktree_path = $4`,
+            [
+              id,
+              finalStatus,
+              cleanup.removed ? null : cleanup.reasons.join('；'),
+              oldWorktreePath,
+            ]
+          );
+        }
+        const latest =
+          (await loadWorktreeSession(id)) ??
+          (ownsCleanupLock
+            ? { ...row, worktree_status: finalStatus }
+            : row);
         return createSuccess({
           merged: true,
           conflict: false,

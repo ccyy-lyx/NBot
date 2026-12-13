@@ -561,6 +561,16 @@ export class SubagentOrchestrator {
         [sessionId, clientMsgId ?? null]
       )
       .catch(() => undefined);
+    // R7/S-B12：迟到的旧轮终态不能驱动任何结算或父级取消；
+    // 若会话已在新追问轮次上，直接忽略该终态，避免误杀新追问派出的孙任务。
+    const activeSession = await this.db.query<{ active_run_id: string | null }>(
+      `SELECT active_run_id FROM code_sessions WHERE id = $1 LIMIT 1`,
+      [sessionId]
+    );
+    const activeRunId = activeSession[0]?.active_run_id ?? null;
+    if (activeRunId && (!terminalRunId || activeRunId !== terminalRunId)) {
+      return;
+    }
     const childRows = await this.db.query<SubagentRow>(
       `SELECT * FROM code_subagent_runs
         WHERE child_session_id = $1
@@ -915,16 +925,14 @@ export class SubagentOrchestrator {
       });
     }
 
-    // R6/S-B11：重启后只补派仍处于 queued/sending 的唤醒队列项，
-    // 已 canceled 的唤醒保持终态，绝不复活也不清零重试次数。
+    // R7/S-B11：只要该父会话仍有 queued/sending 的唤醒项就补派，不要求等于当前
+    // wake_client_msg_id；即使第二批已更新标记，第一批留在队列中的唤醒也会按序补发。
+    // 已 canceled 的条目不在扫描范围，绝不复活。
     const undelivered = await this.db.query<{ id: string }>(
       `SELECT DISTINCT s.id
          FROM code_sessions s
-         JOIN code_send_queue q
-           ON q.code_session_id = s.id
-          AND q.client_msg_id = s.wake_client_msg_id
-        WHERE s.wake_summary_written_at IS NOT NULL
-          AND s.wake_delivered_at IS NULL
+         JOIN code_send_queue q ON q.code_session_id = s.id
+        WHERE q.client_msg_id LIKE 'subagent-wake:%'
           AND q.status IN ('queued', 'sending')
           AND s.status IN ('waiting_subagent', 'idle')
         ORDER BY s.id
@@ -958,6 +966,8 @@ export class SubagentOrchestrator {
     let child: CodeTurnSessionRow | null = null;
     let createdWorktree: { path: string; branch: string } | null = null;
     let delivered = false;
+    // R7/E-B09：区分“准备失败”和“确定未下发的传输失败”，后者必须回队而不是记失败。
+    let phase: 'prepare' | 'send' = 'prepare';
     try {
       child = await this.loadSession(claimed[0].child_session_id);
       if (!child) {
@@ -1066,6 +1076,7 @@ export class SubagentOrchestrator {
         }
         return false;
       }
+      phase = 'send';
       // 事务提交后再复核瞬时取消：先收回会话状态与本轮消息，绝不把任务发出去。
       if (this.cancelledRuns.has(runId)) {
         await this.rollbackActivatedChild(child.id, runClientMsgId);
@@ -1074,12 +1085,39 @@ export class SubagentOrchestrator {
         }
         return false;
       }
+      // R7：连接在发送前已断开时按“确定未下发”处理，交由重连/重启对账回队补派。
+      if (!this.workerHub.isOnline()) {
+        throw new Error('WORKER_OFFLINE_BEFORE_SEND');
+      }
       this.workerHub.sendToWorker('code.run_turn', payload);
       delivered = true;
       this.broadcast(claimed[0], claimed[0].parent_session_id);
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message.slice(0, 1000) : '派发失败';
+      if (phase === 'send' && !delivered) {
+        // R7/E-B09：确定未下发的传输失败回退 queued，保留幂等标识等待重连/重启补派。
+        const requeued = await this.requeueUnsentChild(
+          claimed[0],
+          runClientMsgId,
+          message
+        ).catch(() => false);
+        if (createdWorktree && child) {
+          await this.removeUnusedWorktree(child.id, createdWorktree).catch(
+            () => undefined
+          );
+        }
+        this.logger.warn(
+          {
+            parentSessionId: run.parent_session_id,
+            runId: run.id,
+            err: message,
+            requeued,
+          },
+          '子任务发送失败，已退回队列等待补派'
+        );
+        return false;
+      }
       // R6：读取目录/构造载荷等前置失败也必须释放运行名额，绝不把 run 留在 running。
       const current = await this.db
         .query<{ status: string }>(
@@ -1105,25 +1143,60 @@ export class SubagentOrchestrator {
     }
   }
 
+  /** R7/E-B09：确定未下发的子任务回退 queued，并原子清理会话状态与未发出消息 */
+  private async requeueUnsentChild(
+    run: SubagentRow,
+    clientMsgId: string,
+    reason: string
+  ): Promise<boolean> {
+    const updated = await this.db.withTransaction(async (tx) => {
+      const rows = await tx.query<SubagentRow>(
+        `UPDATE code_subagent_runs
+            SET status = 'queued', error_reason = $2, started_at = NULL,
+                updated_at = NOW()
+          WHERE id = $1 AND status = 'running'
+          RETURNING *`,
+        [run.id, reason.slice(0, 1000)]
+      );
+      await tx.query(
+        `UPDATE code_sessions SET status = 'idle', updated_at = NOW()
+          WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
+        [run.child_session_id]
+      );
+      await tx.query(
+        `DELETE FROM code_messages m
+          WHERE m.code_session_id = $1
+            AND m.client_msg_id = $2
+            AND NOT EXISTS (
+              SELECT 1 FROM code_turn_runs r
+               WHERE r.code_session_id = $1 AND r.client_msg_id = $2
+            )`,
+        [run.child_session_id, clientMsgId]
+      );
+      return rows[0] ?? null;
+    });
+    if (updated) this.broadcast(updated, updated.parent_session_id);
+    return Boolean(updated);
+  }
+
   /** R6/E-B09：事务提交后命中取消时回滚本轮会话状态与用户消息，避免分裂态 */
   private async rollbackActivatedChild(
     childSessionId: string,
     clientMsgId: string
   ): Promise<void> {
-    await this.db
-      .query(
+    // R7：在同一事务内清理，失败向上抛出，绝不静默吞掉留下孤儿消息。
+    await this.db.withTransaction(async (tx) => {
+      await tx.query(
         `DELETE FROM code_messages
           WHERE code_session_id = $1 AND client_msg_id = $2`,
         [childSessionId, clientMsgId]
-      )
-      .catch(() => undefined);
-    await this.db
-      .query(
+      );
+      await tx.query(
         `UPDATE code_sessions SET status = 'aborted', updated_at = NOW()
           WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
         [childSessionId]
-      )
-      .catch(() => undefined);
+      );
+    });
   }
 
   /** R2/E-B09：取消竞态中刚创建但未使用的 worktree 尽量回收，失败保留状态 */
@@ -1314,17 +1387,7 @@ export class SubagentOrchestrator {
           .join('\n');
         const prompt = `以下是子任务结果，请向用户总结并继续原任务；不要重复执行已完成的子任务。\n\n${summary}`;
         const notice = `子任务已全部结束，正在唤醒父会话；\n${summary}`;
-        // 被新批次取代的旧唤醒绝不重发；已 canceled 的条目保持终态。
-        await tx.query(
-          `UPDATE code_send_queue
-              SET status = 'canceled', error = '已被新一批子任务唤醒替代',
-                  lease_token = NULL, updated_at = NOW()
-            WHERE code_session_id = $1
-              AND client_msg_id LIKE 'subagent-wake:%'
-              AND client_msg_id <> $2
-              AND status IN ('queued', 'sending')`,
-          [parentSessionId, clientMsgId]
-        );
+        // R7：各批次唤醒各自保留在队列中按 FIFO 依次送达，绝不取消尚未送达的旧批次。
         await tx.query(
           `INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id)
            VALUES ($1, 'system', $2, $3)
@@ -1416,6 +1479,19 @@ export class SubagentOrchestrator {
         `UPDATE code_sessions SET status = 'aborted', updated_at = NOW()
           WHERE id = $1 AND status NOT IN ('idle', 'failed')`,
         [run.child_session_id]
+      );
+      // R7/E-B09：若该子任务从未真正产生运行快照，同一事务内清掉未下发的用户消息，
+      // 不再依赖事后补偿，避免删除失败留下孤儿消息。
+      await tx.query(
+        `DELETE FROM code_messages m
+          WHERE m.code_session_id = $1
+            AND m.client_msg_id = 'subagent-run:' || $2::text
+            AND NOT EXISTS (
+              SELECT 1 FROM code_turn_runs r
+               WHERE r.code_session_id = $1
+                 AND r.client_msg_id = 'subagent-run:' || $2::text
+            )`,
+        [run.child_session_id, run.id]
       );
       return rows[0] ?? null;
     });

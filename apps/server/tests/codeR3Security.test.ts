@@ -76,6 +76,13 @@ describe('R3 出站与 Provider 安全', () => {
       'http://[fd00:0ec2:0:0::0254]',
       'http://[::ffff:a9fe:a9fe]',
       'http://[::ffff:169.254.169.254]',
+      'http://100.64.0.1',
+      'http://[::ffff:100.64.0.1]',
+      'http://[::ffff:6440:0001]',
+      'http://224.0.0.1',
+      'http://[::ffff:224.0.0.1]',
+      'http://240.0.0.1',
+      'http://[::ffff:f000:0001]',
     ]) {
       await expect(assertPublicUrl(new URL(url), true)).rejects.toThrow(
         /链路本地|元数据/

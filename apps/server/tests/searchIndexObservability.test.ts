@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import {
@@ -75,6 +76,77 @@ describe('R3 0035 搜索索引迁移可观测性', () => {
       const status = await getSearchIndexStatus(bundle.dbContext);
       expect(status.ready).toBe(false);
       expect(status.degraded).toBe(true);
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R7/E6 健康检查日志使用请求级 reqId 并脱敏错误对象', async () => {
+    const stream = new PassThrough();
+    let logs = '';
+    stream.on('data', (chunk: Buffer) => {
+      logs += chunk.toString();
+    });
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory',
+      logger: true,
+      loggerStream: stream,
+      masterKey: 'nbot-r7-health-master-key-32bytes!',
+      jwtSecret: 'nbot-r7-health-jwt-secret-32bytes!',
+      workerToken: 'nbot-r7-health-worker-token-2026!',
+    });
+    try {
+      const original = bundle.dbContext.query.bind(bundle.dbContext);
+      const spy = vi
+        .spyOn(bundle.dbContext, 'query')
+        .mockImplementation((async (sqlText: string, params: unknown[] = []) => {
+          if (String(sqlText).includes('FROM pg_indexes')) {
+            throw new Error('数据库连接失败 password=SuperSecret123');
+          }
+          return original(sqlText, params);
+        }) as typeof bundle.dbContext.query);
+      try {
+        const health = await bundle.app.inject({
+          method: 'GET',
+          url: '/api/v1/health',
+        });
+        expect(health.statusCode).toBe(200);
+        expect(health.body).not.toContain('SuperSecret123');
+        const reason = String(
+          (health.json().data.searchIndex as { reason: string }).reason
+        );
+        const reqId = /追踪号 ([^）]+)/.exec(reason)?.[1];
+        expect(reqId).toBeTruthy();
+
+        const deadline = Date.now() + 3000;
+        let warnLine: Record<string, unknown> | undefined;
+        while (Date.now() < deadline && !warnLine) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          for (const line of logs.split('\n')) {
+            if (!line.trim().startsWith('{')) continue;
+            try {
+              const parsed = JSON.parse(line) as Record<string, unknown>;
+              if (parsed.msg === '搜索索引状态检查异常') {
+                warnLine = parsed;
+                break;
+              }
+            } catch {
+              // 忽略非 JSON 日志片段
+            }
+          }
+        }
+        expect(warnLine).toBeTruthy();
+        expect(warnLine?.reqId).toBe(reqId);
+        const err = warnLine?.err as
+          | { message?: string; stack?: string }
+          | undefined;
+        expect(err?.message).toBeTruthy();
+        expect(err?.stack).toBeTruthy();
+        expect(JSON.stringify(warnLine)).not.toContain('SuperSecret123');
+        expect(err?.message).toContain('[REDACTED]');
+      } finally {
+        spy.mockRestore();
+      }
     } finally {
       await bundle.close();
     }
