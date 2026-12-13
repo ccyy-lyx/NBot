@@ -461,6 +461,8 @@ export async function createApp(
     workerHub,
     clientHub,
     logger: app.log,
+    canDispatch: () => workerHub.isQueueDispatchReady(),
+    retryWorkerReconcile: () => workerHub.retryWorkerReconcile(),
     mcp: {
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
@@ -513,8 +515,11 @@ export async function createApp(
         '原生会话恢复对账失败'
       );
     });
-    await codeSendDispatcher.dispatchAllIdle();
+    // R8：先核对父子任务与旧唤醒，再扫描其他空闲会话。
     await subagentOrchestrator.reconcile();
+  };
+  workerHub.hooks.onWorkerDispatchReady = async () => {
+    await codeSendDispatcher.dispatchAllIdle();
   };
   codeSendDispatcher.start();
   subagentOrchestrator.start();

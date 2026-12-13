@@ -23,7 +23,7 @@ import {
   type CodeStreamEventKind,
   type CodeToolMeta,
 } from '@nbot/shared';
-import type { DbContext } from '../db/index.js';
+import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import type { ClientHub } from './clientHub.js';
 
@@ -347,8 +347,10 @@ export interface WorkerHubHooks {
     clientMsgId?: string | null,
     terminalRunId?: string | null
   ) => Promise<void>;
-  /** B2-5 注册：Worker 上线后补派空闲会话的队首 */
+  /** Worker 上线后先完成原生会话和编排对账。 */
   onWorkerOnline?: () => Promise<void>;
+  /** 对账完成后再补派空闲会话的队首。 */
+  onWorkerDispatchReady?: () => Promise<void>;
 }
 
 /** 原生结构化提问入站载荷 */
@@ -427,6 +429,8 @@ export class WorkerHub {
   public readonly hooks: WorkerHubHooks = {};
 
   private socket: WebSocket | null = null;
+  private reconcilingSocket: WebSocket | null = null;
+  private activeReconcileSocket: WebSocket | null = null;
   private nodeId: string | null = null;
   private nodeKey = 'primary-pc';
   private online = false;
@@ -496,6 +500,19 @@ export class WorkerHub {
 
   public isOnline(): boolean {
     return this.online && this.socket !== null && this.socket.readyState === 1;
+  }
+
+  /** 自动派发须等本次连接的恢复与编排对账完成。 */
+  public isQueueDispatchReady(): boolean {
+    return this.isOnline() && this.reconcilingSocket !== this.socket;
+  }
+
+  /** 定期对账可重试未完成的上线对账，RPC 正在执行时共享原请求。 */
+  public retryWorkerReconcile(): void {
+    const socket = this.socket;
+    if (socket && this.isOnline() && this.reconcilingSocket === socket && this.activeReconcileSocket !== socket) {
+      void this.reconcileWorkerConnection(socket);
+    }
   }
 
   public getActiveNodeId(): string | null {
@@ -644,7 +661,14 @@ export class WorkerHub {
             return;
           }
           clearTimeout(authTimer);
-          void this.handleWorkerHello(socket, msg.payload);
+          void this.handleWorkerHello(socket, msg.payload).catch((err) => {
+            if (this.activeReconcileSocket === socket) this.activeReconcileSocket = null;
+            this.logger.warn(
+              { err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+              'Worker 上线登记失败'
+            );
+            socket.close(1011, 'Worker registration failed');
+          });
           return;
         }
 
@@ -665,7 +689,12 @@ export class WorkerHub {
         }
 
         if (msg.type === 'code.stream' && msg.payload) {
-          void this.handleCodeStream(msg.payload);
+          void this.handleCodeStream(msg.payload).catch((err) => {
+            this.logger.warn(
+              { err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+              'Worker 流事件落库失败'
+            );
+          });
           return;
         }
 
@@ -685,7 +714,12 @@ export class WorkerHub {
         }
 
         if (msg.type === 'code.queue_ack' && msg.payload) {
-          void this.handleQueueAck(msg.payload);
+          void this.handleQueueAck(msg.payload).catch((err) => {
+            this.logger.warn(
+              { err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+              'Worker 队列回执落库失败'
+            );
+          });
           return;
         }
 
@@ -825,6 +859,8 @@ export class WorkerHub {
   ): Promise<void> {
     if (this.closed) return;
     // 若存在旧连接，先和平关闭避免双连接并存
+    this.reconcilingSocket = socket;
+    this.activeReconcileSocket = socket;
     if (this.socket && this.socket !== socket && this.socket.readyState === 1) {
       const prev = this.socket;
       this.socket = socket;
@@ -1026,13 +1062,35 @@ export class WorkerHub {
       lastSeenAt: new Date().toISOString(),
     });
 
-    // B2-5：Worker 重连后补派离线期间积压的队首
-    void this.hooks.onWorkerOnline?.().catch((err) => {
+    await this.reconcileWorkerConnection(socket);
+  }
+
+  /** 恢复阶段保留 RPC 连通，只暂停自动队列派发。 */
+  private async reconcileWorkerConnection(socket: WebSocket): Promise<void> {
+    if (this.socket !== socket) return;
+    this.reconcilingSocket = socket;
+    this.activeReconcileSocket = socket;
+    try {
+      await this.hooks.onWorkerOnline?.();
+    } catch (err) {
       this.logger.warn(
         { err: err instanceof Error ? err.message : String(err) },
-        'Worker 上线补派队列失败'
+        'Worker 上线对账失败'
       );
-    });
+      return;
+    } finally {
+      if (this.activeReconcileSocket === socket) this.activeReconcileSocket = null;
+    }
+    if (this.socket !== socket) return;
+    if (this.reconcilingSocket === socket) this.reconcilingSocket = null;
+    if (this.socket === socket && this.isOnline()) {
+      await this.hooks.onWorkerDispatchReady?.().catch((err) => {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Worker 上线补派队列失败'
+        );
+      });
+    }
   }
 
   private async handleWorkerHeartbeat(
@@ -1777,7 +1835,12 @@ export class WorkerHub {
           );
         }
       }
-      return { seq, inserted, terminalApplied };
+      const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null;
+      // 终态与队列同事务提交，确保租约对账能看到送达证据。
+      const queueItem = isTerminal && clientMsgId && runIdForSnapshot
+        ? await this.markQueueItemSent(tx, sessionId, clientMsgId, runIdForSnapshot, null, true)
+        : null;
+      return { seq, inserted, terminalApplied, queueItem };
     });
 
     if (!persisted) return;
@@ -1940,6 +2003,10 @@ export class WorkerHub {
       timestamp,
     };
     this.clientHub.broadcastToRole('owner', 'code.stream', dto);
+    const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null;
+    if (persisted.queueItem && clientMsgId) {
+      this.broadcastQueueSent(sessionId, persisted.queueItem, clientMsgId, runId);
+    }
 
     // B2-5：先广播终态，再自动推进队列；派发失败由服务自己记录，不影响流事件
     if (persisted.terminalApplied) {
@@ -1947,7 +2014,7 @@ export class WorkerHub {
         .onTurnTerminal?.(
           sessionId,
           kind === 'done' ? 'done' : 'error',
-          typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null,
+          clientMsgId,
           typeof payload.runId === 'string' ? payload.runId : null
         )
         .catch((err) => {
@@ -2032,40 +2099,14 @@ export class WorkerHub {
         ? payload.leaseToken.trim().slice(0, 64)
         : null;
     if (!sessionId || !clientMsgId) return;
-    // R1：有租约时必须匹配同一批租约；旧 Worker 无租约字段时保持兼容
-    const rows = await this.dbContext.query<{
-      id: string;
-      code_session_id: string;
-    }>(
-      `UPDATE code_send_queue
-          SET status = 'sent', worker_ack_at = NOW(), run_id = $3,
-              lease_token = NULL, updated_at = NOW()
-        WHERE code_session_id = $1 AND client_msg_id = $2
-          AND status = 'sending'
-          AND ($4::text IS NULL OR lease_token IS NOT DISTINCT FROM $4::text)
-        RETURNING id, code_session_id`,
-      [sessionId, clientMsgId, runId, leaseToken]
-    );
-    const row = rows[0];
-    if (!row) return;
-    // R6/S-B11：回执只确认本批唤醒送达；awaited 已在写汇总的事务内按批次结清，
-    // 绝不在此按 parent_session_id 批量清除，避免误清新一批子任务。
-    if (clientMsgId.startsWith('subagent-wake:')) {
-      await this.dbContext
-        .query(
-          `UPDATE code_sessions
-              SET wake_delivered_at = COALESCE(wake_delivered_at, NOW()),
-                  updated_at = NOW()
-            WHERE id = $1 AND wake_client_msg_id = $2
-              AND wake_delivered_at IS NULL`,
-          [sessionId, clientMsgId]
-        )
-        .catch(() => undefined);
-    }
-    // R1：回执同时建立“消息 → 运行轮次”绑定，供断线对账按消息标识匹配
-    if (runId) {
-      await this.dbContext
-        .query(
+    // R8：回执、快照和活动轮次一起提交，避免子任务追问从结算门禁中消失。
+    const itemId = await this.dbContext.withTransaction(async (tx) => {
+      // 和队首领取、流事件统一先锁会话，再锁队列和快照。
+      await tx.query('SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE', [sessionId]);
+      const itemId = await this.markQueueItemSent(tx, sessionId, clientMsgId, runId, leaseToken);
+      if (!itemId || !runId) return itemId;
+      // 迟到的回执保留已结束的运行快照。
+      const [snapshot] = await tx.query<{ status: string }>(
           `INSERT INTO code_turn_runs
              (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, started_at)
            SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, 'running', 0, NOW()
@@ -2077,22 +2118,66 @@ export class WorkerHub {
                  status = CASE
                    WHEN code_turn_runs.status IN ('done', 'error') THEN code_turn_runs.status
                    ELSE EXCLUDED.status
-                 END`,
+                  END
+           RETURNING status`,
           [sessionId, runId, clientMsgId]
-        )
-        .catch(() => undefined);
-      await this.dbContext
-        .query(
-          `UPDATE code_sessions
-              SET active_run_id = COALESCE(active_run_id, $2), updated_at = NOW()
-            WHERE id = $1 AND status = 'running'`,
-          [sessionId, runId]
-        )
-        .catch(() => undefined);
+      );
+      if (snapshot?.status === 'running') {
+        // 若旧轮终态抢先将会话置空闲，仍由本次已接收的追问接管。
+        await tx.query(
+            `UPDATE code_sessions
+                SET active_run_id = $2, status = 'running', updated_at = NOW()
+              WHERE id = $1 AND active_run_id IS NULL
+                AND status IN ('running', 'idle', 'failed')`,
+            [sessionId, runId]
+        );
+      }
+      return itemId;
+    });
+    if (itemId) this.broadcastQueueSent(sessionId, itemId, clientMsgId, runId);
+  }
+
+  /** 会话加锁后按消息与租约确认送达，唤醒只更新本批记号。 */
+  private async markQueueItemSent(
+    tx: DbTx,
+    sessionId: string,
+    clientMsgId: string,
+    runId: string | null,
+    leaseToken: string | null,
+    fromTerminal = false
+  ): Promise<string | null> {
+    const [item] = await tx.query<{ id: string }>(
+      `UPDATE code_send_queue
+          SET status = 'sent', worker_ack_at = NOW(), run_id = $3,
+              lease_token = NULL, updated_at = NOW()
+        WHERE code_session_id = $1 AND client_msg_id = $2
+          AND (status = 'sending' OR ($5::boolean AND status = 'queued' AND attempts > 0))
+          AND ($4::text IS NULL OR lease_token IS NOT DISTINCT FROM $4::text)
+        RETURNING id`,
+      [sessionId, clientMsgId, runId, leaseToken, fromTerminal]
+    );
+    if (!item) return null;
+    // awaited 已在写汇总时按批次结清。
+    if (clientMsgId.startsWith('subagent-wake:')) {
+      await tx.query(
+        `UPDATE code_sessions
+            SET wake_delivered_at = COALESCE(wake_delivered_at, NOW()), updated_at = NOW()
+          WHERE id = $1 AND wake_client_msg_id = $2 AND wake_delivered_at IS NULL`,
+        [sessionId, clientMsgId]
+      );
     }
+    return item.id;
+  }
+
+  private broadcastQueueSent(
+    sessionId: string,
+    itemId: string,
+    clientMsgId: string,
+    runId: string | null
+  ): void {
     this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
-      sessionId: row.code_session_id,
-      itemId: row.id,
+      sessionId,
+      itemId,
       clientMsgId,
       status: 'sent',
       runId,

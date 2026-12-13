@@ -1688,7 +1688,6 @@ export class WorkerClient {
     if (this.isWorktreeRemovalInProgress(recoveryCwd)) {
       return { status: 'failed', reason: '隔离目录正在清理，暂不能恢复' };
     }
-    this.enterRecoveringCwd(recoveryCwd);
     const options: SessionOptions = {
       nbotSessionId: sessionId,
       cwd: recoveryCwd,
@@ -1729,11 +1728,13 @@ export class WorkerClient {
         });
       },
     };
+    this.enterRecoveringCwd(recoveryCwd);
     const ensurePromise = this.sessionManager.ensure(
       runtime,
       options,
       externalRef
     );
+    let releaseDeferred = false;
     try {
       const { session } = await withRecoveryTimeout(
         ensurePromise,
@@ -1755,14 +1756,16 @@ export class WorkerClient {
       const reason =
         error instanceof Error ? error.message.slice(0, 2000) : '恢复失败';
       if (reason.startsWith('恢复超时')) {
-        // 超时后若原生会话迟到成功，立即回收，避免脱离恢复状态继续存活
+        // 超时只结束 RPC 等待，后台启动及迟到会话回收期间仍占用目录。
+        releaseDeferred = true;
         void ensurePromise
           .then(() => this.sessionManager.close(sessionId))
+          .finally(() => this.leaveRecoveringCwd(recoveryCwd))
           .catch(() => undefined);
       }
       return { status: 'failed', reason };
     } finally {
-      this.leaveRecoveringCwd(recoveryCwd);
+      if (!releaseDeferred) this.leaveRecoveringCwd(recoveryCwd);
     }
   }
 
@@ -1932,7 +1935,7 @@ export class WorkerClient {
           doneEmitted = true;
           accumulated = ev.content || accumulated;
         }
-        this.emitNativeEvent(params.sessionId, ev, session.externalRef, runId);
+        this.emitNativeEvent(params.sessionId, ev, session.externalRef, runId, params.clientMsgId);
       }
       if (!doneEmitted && !params.signal.aborted) {
         this.sendRaw({
@@ -1943,6 +1946,7 @@ export class WorkerClient {
             kind: 'done',
             content: accumulated,
             runId,
+            ...(params.clientMsgId ? { clientMsgId: params.clientMsgId } : {}),
             externalSessionRef: session.externalRef,
           },
         });
@@ -1955,6 +1959,7 @@ export class WorkerClient {
             kind: 'error',
             content: '任务已被用户中止',
             runId,
+            ...(params.clientMsgId ? { clientMsgId: params.clientMsgId } : {}),
             externalSessionRef: session.externalRef,
           },
         });
@@ -1968,7 +1973,8 @@ export class WorkerClient {
     sessionId: string,
     ev: AgentEvent,
     externalSessionRef: string,
-    runId: string
+    runId: string,
+    clientMsgId?: string
   ): void {
     // 文本/思考是增量流：在 Worker 侧补累计 offset，Hub/Web 可据此校验乱序与丢包。
     // providerItemId 缺失时退化到会话级 key，保证旧 runtime 也能有 offset。
@@ -2005,6 +2011,7 @@ export class WorkerClient {
         commandText: event.commandText,
         payload: event.payload,
         runId: event.runId ?? runId,
+        ...(clientMsgId ? { clientMsgId } : {}),
         providerItemId: event.providerItemId,
         itemId: event.providerItemId ?? undefined,
         offset: event.offset,

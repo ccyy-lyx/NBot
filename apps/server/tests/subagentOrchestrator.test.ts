@@ -1029,18 +1029,24 @@ describe('B2-1 S2 子智能体编排', () => {
     }
   });
 
-  it('R7 取消与未下发消息清理在同一事务内完成', async () => {
+  it.each([false, true])('R8 调用发送后即使没有运行快照也保留取消输入（传输异常=%s）', async (sendFailed) => {
     const fixture = await createFixture();
     try {
-      fixture.setOnline(true);
       const child = await createChild(fixture, 'r7-cancel-atomic', 'readonly');
+      fixture.setOnline(true);
+      fixture.setSendFail(sendFailed);
       await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      fixture.setSendFail(false);
       const before = await fixture.bundle.dbContext.query<{ count: string }>(
         `SELECT COUNT(*)::text AS count FROM code_messages
           WHERE code_session_id = $1 AND client_msg_id = $2`,
         [child.childSessionId, `subagent-run:${child.run.id}`]
       );
       expect(before[0].count).toBe('1');
+      expect(await fixture.bundle.dbContext.query(
+        'SELECT run_id FROM code_turn_runs WHERE code_session_id = $1',
+        [child.childSessionId]
+      )).toEqual([]);
       expect(
         await fixture.orchestrator.cancelChildSession(child.childSessionId)
       ).toBe(true);
@@ -1059,7 +1065,7 @@ describe('B2-1 S2 子智能体编排', () => {
           WHERE code_session_id = $1 AND client_msg_id = $2`,
         [child.childSessionId, `subagent-run:${child.run.id}`]
       );
-      expect(messages[0].count).toBe('0');
+      expect(messages[0].count).toBe('1');
     } finally {
       await fixture.bundle.close();
     }
@@ -1128,14 +1134,26 @@ describe('B2-1 S2 子智能体编排', () => {
   it('R7 发送前传输失败回退 queued，重连对账后自动补派', async () => {
     const fixture = await createFixture();
     try {
-      fixture.setOnline(true);
       const child = await createChild(fixture, 'r7-send-retry', 'readonly');
       await fixture.bundle.dbContext.query(
         `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
         [fixture.parentId]
       );
-      fixture.setSendFail(true);
-      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      const originalTx = fixture.bundle.dbContext.withTransaction.bind(
+        fixture.bundle.dbContext
+      );
+      const txSpy = vi.spyOn(fixture.bundle.dbContext, 'withTransaction')
+        .mockImplementationOnce(async (fn) => {
+          const result = await originalTx(fn);
+          fixture.setOnline(false);
+          return result;
+        });
+      fixture.setOnline(true);
+      try {
+        await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      } finally {
+        txSpy.mockRestore();
+      }
       expect(
         fixture.sent.some(
           (item) =>
@@ -1148,6 +1166,9 @@ describe('B2-1 S2 子智能体编排', () => {
         [child.run.id]
       );
       expect(run[0].status).toBe('queued');
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+        { id: child.run.id, errorReason: 'WORKER_OFFLINE_BEFORE_SEND' },
+      ]);
       let session = await fixture.bundle.dbContext.query<{ status: string }>(
         `SELECT status FROM code_sessions WHERE id = $1`,
         [child.childSessionId]
@@ -1160,13 +1181,16 @@ describe('B2-1 S2 子智能体编排', () => {
       );
       expect(messages[0].count).toBe('0');
 
-      fixture.setSendFail(false);
+      fixture.setOnline(true);
       await fixture.orchestrator.reconcile();
       run = await fixture.bundle.dbContext.query<{ status: string }>(
         `SELECT status FROM code_subagent_runs WHERE id = $1`,
         [child.run.id]
       );
       expect(run[0].status).toBe('running');
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+        { id: child.run.id, errorReason: null },
+      ]);
       session = await fixture.bundle.dbContext.query<{ status: string }>(
         `SELECT status FROM code_sessions WHERE id = $1`,
         [child.childSessionId]
@@ -1185,6 +1209,16 @@ describe('B2-1 S2 子智能体编排', () => {
             item.payload.sessionId === child.childSessionId
         )
       ).toBe(true);
+
+      // 模拟升级前已补派成功但仍带旧传输错误的记录。
+      await fixture.bundle.dbContext.query(
+        'UPDATE code_subagent_runs SET error_reason = $2 WHERE id = $1',
+        [child.run.id, 'WORKER_OFFLINE_BEFORE_SEND']
+      );
+      await fixture.orchestrator.onTurnTerminal(child.childSessionId, 'done');
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+        { id: child.run.id, status: 'done', errorReason: null },
+      ]);
     } finally {
       await fixture.bundle.close();
     }

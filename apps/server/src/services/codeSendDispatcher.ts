@@ -59,6 +59,9 @@ export interface CodeSendDispatcherDeps {
     broadcastToRole(role: 'owner', type: string, payload: unknown): void;
   };
   logger: DispatcherLogger;
+  /** 本次 Worker 连接的上线对账完成后才允许自动领取。 */
+  canDispatch?: () => boolean;
+  retryWorkerReconcile?: () => void;
   /** sending 无回执的租约；默认 90 秒 */
   leaseMs?: number;
   /** 自动派发上限；默认 3 次 */
@@ -100,6 +103,8 @@ export class CodeSendDispatcher {
   private readonly workerHub: CodeSendDispatcherDeps['workerHub'];
   private readonly clientHub: CodeSendDispatcherDeps['clientHub'];
   private readonly logger: DispatcherLogger;
+  private readonly canDispatch?: () => boolean;
+  private readonly retryWorkerReconcile?: () => void;
   private readonly leaseMs: number;
   private readonly maxAttempts: number;
   private readonly sweepIntervalMs: number;
@@ -114,6 +119,8 @@ export class CodeSendDispatcher {
     this.workerHub = deps.workerHub;
     this.clientHub = deps.clientHub;
     this.logger = deps.logger;
+    this.canDispatch = deps.canDispatch;
+    this.retryWorkerReconcile = deps.retryWorkerReconcile;
     this.leaseMs = deps.leaseMs ?? 90_000;
     this.maxAttempts = deps.maxAttempts ?? CODE_SEND_MAX_ATTEMPTS;
     this.sweepIntervalMs = deps.sweepIntervalMs ?? 30_000;
@@ -171,6 +178,10 @@ export class CodeSendDispatcher {
             SELECT 1 FROM code_send_queue q
              WHERE q.code_session_id = s.id AND q.status = 'queued'
           )
+           AND NOT EXISTS (
+             SELECT 1 FROM code_send_queue q
+              WHERE q.code_session_id = s.id AND q.status = 'sending'
+           )
         ORDER BY s.updated_at ASC
         LIMIT $1`,
       [
@@ -195,6 +206,10 @@ export class CodeSendDispatcher {
       dispatched: 0,
     };
     if (this.reconciling) return result;
+    if (this.workerHub.isOnline() && this.canDispatch?.() === false) {
+      this.retryWorkerReconcile?.();
+      return result;
+    }
     this.reconciling = true;
     try {
       const cutoff = new Date(nowMs - this.leaseMs);
@@ -311,7 +326,8 @@ export class CodeSendDispatcher {
   }
 
   private isWorkerReady(): boolean {
-    return this.workerHub.isOnline() && Boolean(this.workerHub.getActiveNodeId());
+    return this.workerHub.isOnline() && Boolean(this.workerHub.getActiveNodeId()) &&
+      (this.canDispatch?.() ?? true);
   }
 
   private async dispatchOnce(sessionId: string): Promise<DispatchOutcome> {
@@ -335,6 +351,11 @@ export class CodeSendDispatcher {
           claimed.item.client_msg_id
         ),
       });
+      // 构造载荷期间连接可能已切换，发送前再次核对上线对账和安装归属。
+      if (!this.isWorkerReady() || claimed.session.worker_node_id !== this.workerHub.getActiveNodeId()) {
+        await this.revertToQueued(claimed.item, 'Worker 连接已变化，等待补派');
+        return 'offline';
+      }
       this.workerHub.sendToWorker('code.run_turn', payload);
       this.broadcast(claimed.item, 'sending', null);
       return 'dispatched';
@@ -402,6 +423,7 @@ export class CodeSendDispatcher {
       return { outcome: 'offline' };
     }
 
+    // R8：会话可能已标为空闲，仍须让在途项先收到回执或完成租约对账。
     const rows = await tx.query<QueuedSendRow>(
       `UPDATE code_send_queue
           SET status = 'sending',
@@ -414,6 +436,10 @@ export class CodeSendDispatcher {
         WHERE id = (
           SELECT id FROM code_send_queue
            WHERE code_session_id = $1 AND status = 'queued'
+              AND NOT EXISTS (
+                SELECT 1 FROM code_send_queue q
+                 WHERE q.code_session_id = $1 AND q.status = 'sending'
+              )
            ORDER BY position ASC, created_at ASC
            LIMIT 1
            FOR UPDATE SKIP LOCKED
@@ -462,6 +488,7 @@ export class CodeSendDispatcher {
     let applied = true;
     try {
       await this.db.withTransaction(async (tx) => {
+        await this.lockSession(tx, item.code_session_id);
         const rows = await tx.query<{ id: string }>(
           `UPDATE code_send_queue
               SET status = 'queued', last_error = $2, updated_at = NOW()
@@ -531,6 +558,7 @@ export class CodeSendDispatcher {
 
   private async requeueItem(item: StaleSendingRow): Promise<boolean> {
     return this.db.withTransaction(async (tx) => {
+      await this.lockSession(tx, item.code_session_id);
       const rows = await tx.query<{ id: string }>(
         `UPDATE code_send_queue
             SET status = 'queued', lease_token = NULL,
@@ -554,6 +582,7 @@ export class CodeSendDispatcher {
     reason = QUEUE_CANCEL_NOTICE
   ): Promise<boolean> {
     const canceled = await this.db.withTransaction(async (tx) => {
+      await this.lockSession(tx, item.code_session_id);
       const rows = await tx.query<{ id: string }>(
         `UPDATE code_send_queue
             SET status = 'canceled', error = $2, lease_token = NULL,
@@ -606,6 +635,11 @@ export class CodeSendDispatcher {
         WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
       [sessionId]
     );
+  }
+
+  /** 与回执及流事件使用同一锁顺序，避免队列回滚抢占已落库终态。 */
+  private async lockSession(tx: DbTx, sessionId: string): Promise<void> {
+    await tx.query('SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE', [sessionId]);
   }
 
   private broadcast(

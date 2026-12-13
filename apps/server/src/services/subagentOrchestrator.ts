@@ -13,6 +13,7 @@ import type {
   CodeSubagentStatus,
   CodeSubagentVerdict,
 } from '@nbot/shared';
+import { redactSensitiveText } from '@nbot/shared';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import {
@@ -197,6 +198,8 @@ export class SubagentOrchestrator {
   private readonly chains = new Map<string, Promise<void>>();
   /** R5：已取消子任务的进程内即时标记，关闭配置读取/构造载荷后的最后发送窗口 */
   private readonly cancelledRuns = new Set<string>();
+  /** R8：仅记录本进程能确认尚未调用传输的派发；重启后送达状态未知。 */
+  private readonly preparingRuns = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(deps: SubagentOrchestratorDeps) {
@@ -925,16 +928,19 @@ export class SubagentOrchestrator {
       });
     }
 
-    // R7/S-B11：只要该父会话仍有 queued/sending 的唤醒项就补派，不要求等于当前
-    // wake_client_msg_id；即使第二批已更新标记，第一批留在队列中的唤醒也会按序补发。
-    // 已 canceled 的条目不在扫描范围，绝不复活。
+    // R8：补派所有仍有待发唤醒的父会话，不要求匹配最新批次标记。
+    // 队首领取会等待同会话的在途项结清。
     const undelivered = await this.db.query<{ id: string }>(
       `SELECT DISTINCT s.id
          FROM code_sessions s
          JOIN code_send_queue q ON q.code_session_id = s.id
         WHERE q.client_msg_id LIKE 'subagent-wake:%'
-          AND q.status IN ('queued', 'sending')
+          AND q.status = 'queued'
           AND s.status IN ('waiting_subagent', 'idle')
+          AND NOT EXISTS (
+            SELECT 1 FROM code_send_queue pending
+             WHERE pending.code_session_id = s.id AND pending.status = 'sending'
+          )
         ORDER BY s.id
         LIMIT 20`
     );
@@ -955,6 +961,7 @@ export class SubagentOrchestrator {
     const claimed = await this.db.query<SubagentRow>(
       `UPDATE code_subagent_runs
           SET status = 'running', started_at = COALESCE(started_at, NOW()),
+              error_reason = NULL,
               updated_at = NOW()
         WHERE id = $1 AND status = 'queued'
         RETURNING *`,
@@ -965,9 +972,8 @@ export class SubagentOrchestrator {
     const runClientMsgId = `subagent-run:${runId}`;
     let child: CodeTurnSessionRow | null = null;
     let createdWorktree: { path: string; branch: string } | null = null;
-    let delivered = false;
-    // R7/E-B09：区分“准备失败”和“确定未下发的传输失败”，后者必须回队而不是记失败。
-    let phase: 'prepare' | 'send' = 'prepare';
+    let phase: 'prepare' | 'beforeSend' | 'sendAttempted' = 'prepare';
+    this.preparingRuns.add(runId);
     try {
       child = await this.loadSession(claimed[0].child_session_id);
       if (!child) {
@@ -1076,7 +1082,7 @@ export class SubagentOrchestrator {
         }
         return false;
       }
-      phase = 'send';
+      phase = 'beforeSend';
       // 事务提交后再复核瞬时取消：先收回会话状态与本轮消息，绝不把任务发出去。
       if (this.cancelledRuns.has(runId)) {
         await this.rollbackActivatedChild(child.id, runClientMsgId);
@@ -1089,13 +1095,24 @@ export class SubagentOrchestrator {
       if (!this.workerHub.isOnline()) {
         throw new Error('WORKER_OFFLINE_BEFORE_SEND');
       }
+      // 调用传输即进入送达未决窗口，取消须保留输入和隔离目录。
+      this.preparingRuns.delete(runId);
+      phase = 'sendAttempted';
       this.workerHub.sendToWorker('code.run_turn', payload);
-      delivered = true;
       this.broadcast(claimed[0], claimed[0].parent_session_id);
       return true;
     } catch (err) {
-      const message = err instanceof Error ? err.message.slice(0, 1000) : '派发失败';
-      if (phase === 'send' && !delivered) {
+      const message =
+        err instanceof Error ? redactSensitiveText(err.message).slice(0, 1000) : '派发失败';
+      if (phase === 'sendAttempted') {
+        // 已调用传输，保留运行名额与输入，由 Worker 终态或对账结算。
+        this.logger.warn(
+          { parentSessionId: run.parent_session_id, runId, err: message },
+          '子任务发送结果待确认'
+        );
+        return true;
+      }
+      if (phase === 'beforeSend') {
         // R7/E-B09：确定未下发的传输失败回退 queued，保留幂等标识等待重连/重启补派。
         const requeued = await this.requeueUnsentChild(
           claimed[0],
@@ -1130,7 +1147,7 @@ export class SubagentOrchestrator {
           () => undefined
         );
       }
-      if (createdWorktree && child && !delivered) {
+      if (createdWorktree && child) {
         await this.removeUnusedWorktree(child.id, createdWorktree).catch(
           () => undefined
         );
@@ -1140,6 +1157,8 @@ export class SubagentOrchestrator {
         '子任务派发失败'
       );
       return false;
+    } finally {
+      this.preparingRuns.delete(runId);
     }
   }
 
@@ -1280,7 +1299,7 @@ export class SubagentOrchestrator {
     const updated = await this.db.query<SubagentRow>(
       `UPDATE code_subagent_runs
           SET status = $2, result_summary = COALESCE($3, result_summary),
-              error_reason = COALESCE($4, error_reason),
+              error_reason = $4,
               verdict = $5, ended_at = NOW(), updated_at = NOW()
         WHERE id = $1
           AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
@@ -1480,19 +1499,18 @@ export class SubagentOrchestrator {
           WHERE id = $1 AND status NOT IN ('idle', 'failed')`,
         [run.child_session_id]
       );
-      // R7/E-B09：若该子任务从未真正产生运行快照，同一事务内清掉未下发的用户消息，
-      // 不再依赖事后补偿，避免删除失败留下孤儿消息。
-      await tx.query(
-        `DELETE FROM code_messages m
-          WHERE m.code_session_id = $1
-            AND m.client_msg_id = 'subagent-run:' || $2::text
-            AND NOT EXISTS (
-              SELECT 1 FROM code_turn_runs r
-               WHERE r.code_session_id = $1
-                 AND r.client_msg_id = 'subagent-run:' || $2::text
-            )`,
-        [run.child_session_id, run.id]
-      );
+      // 没有运行快照也可能已经发出，只清理由当前派发确认尚未发送的输入。
+      if (this.preparingRuns.has(run.id)) {
+        await tx.query(
+          `DELETE FROM code_messages m
+            WHERE m.code_session_id = $1 AND m.client_msg_id = $2
+              AND NOT EXISTS (
+                SELECT 1 FROM code_turn_runs r
+                 WHERE r.code_session_id = $1 AND r.client_msg_id = $2
+              )`,
+          [run.child_session_id, `subagent-run:${run.id}`]
+        );
+      }
       return rows[0] ?? null;
     });
     if (!updated) return false;

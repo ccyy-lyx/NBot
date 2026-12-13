@@ -3740,6 +3740,16 @@ export function registerCodeRoutes(
             });
           }
         }
+        // Web 刷新本地队列也走 /messages，已有队列项只能由 Hub 按队首顺序领取。
+        if (options.dispatcher) {
+          const [queued] = await tx.query<{ status: string }>(
+            `SELECT status FROM code_send_queue
+              WHERE code_session_id = $1 AND client_msg_id = $2
+                AND status IN ('queued', 'sending')`,
+            [id, body.clientMsgId]
+          );
+          if (queued) return { queued: true as const, status: queued.status };
+        }
         const inserted = await tx.query<CodeMessageRow & Record<string, unknown>>(
           `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments, client_msg_id)
            VALUES ($1, 'owner', $2, $6, $3, $5::jsonb, $4)
@@ -3787,6 +3797,29 @@ export function registerCodeRoutes(
         [session.project_id]
       );
       const concurrentWarningCount = Number(activeCountRows[0]?.cnt ?? 1);
+
+      if ('queued' in txResult) {
+        if (txResult.status === 'queued') await options.dispatcher?.dispatchNext(id);
+        const [message] = await dbContext.query<CodeMessageRow & Record<string, unknown>>(
+          `SELECT id, code_session_id, sender_type, workflow_skill, workflow_mode, content,
+                  events_json, attachments, client_msg_id, created_at
+             FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2`,
+          [id, body.clientMsgId]
+        );
+        if (!message) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.SESSION_BUSY,
+            message: `Session ${id} queue item is still waiting`,
+            userMessage: '此消息仍在排队，电脑空闲后会自动发送',
+          });
+        }
+        return reply.status(200).send(createSuccess({
+          message: toMessageDto(message),
+          deduplicated: true,
+          concurrentWarningCount,
+        }));
+      }
 
       if (txResult.deduplicated) {
         // B2-5：消息已存在时不再由客户端重派。
