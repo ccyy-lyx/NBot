@@ -6,8 +6,8 @@
  * 3) 同会话并发 flush 用 in-flight 锁去重，防止双端重复提交。
  */
 import { useCallback, useRef, useState } from 'react';
-import type { WorkflowSkillId } from '@nbot/shared';
-import type { CodeSendMessageResult, NBotApiClient } from '../lib/api';
+import type { CodeSendQueueLookupDto, WorkflowSkillId } from '@nbot/shared';
+import { ApiClientError, type CodeSendMessageResult, type NBotApiClient } from '../lib/api';
 import {
   createQueuedCodeSend,
   enqueueQueuedCodeSend,
@@ -22,7 +22,7 @@ type SendCodeMessageResult = CodeSendMessageResult;
 type ServerQueueStatus = 'queued' | 'sending' | 'sent' | 'canceled';
 
 interface ServerQueueStatusEntry {
-  status: ServerQueueStatus;
+  status: ServerQueueStatus | 'deleted';
   error?: string;
   errorNotified?: boolean;
 }
@@ -41,7 +41,7 @@ function rememberServerStatus(
 ): ServerQueueStatusEntry {
   const sessionStatuses = { ...cache[sessionId] };
   const previous = sessionStatuses[clientMsgId];
-  if (previous?.status === 'sent' || previous?.status === 'canceled') {
+  if (previous && isTerminalStatus(previous.status)) {
     return previous;
   }
 
@@ -63,6 +63,10 @@ function rememberServerStatus(
   return entry;
 }
 
+function isTerminalStatus(status: ServerQueueStatusEntry['status'] | undefined): status is 'sent' | 'canceled' | 'deleted' {
+  return status === 'sent' || status === 'canceled' || status === 'deleted';
+}
+
 export interface UseCodeSendQueueOptions {
   api: Pick<NBotApiClient, 'sendCodeMessage'> &
     Partial<
@@ -71,7 +75,6 @@ export interface UseCodeSendQueueOptions {
         | 'enqueueCodeSendQueue'
         | 'listCodeSendQueue'
         | 'deleteCodeSendQueueItem'
-        | 'listCodeMessages'
       >
     >;
   onSent: (
@@ -84,6 +87,9 @@ export interface UseCodeSendQueueOptions {
     result: Extract<SendCodeMessageResult, { queued: true }>
   ) => void;
   onError: (sessionId: string, message: string) => void;
+  onSyncError?: (sessionId: string, message: string) => void;
+  onSyncSuccess?: (sessionId: string) => void;
+  initiallyOnline?: boolean;
 }
 
 export interface UseCodeSendQueueResult {
@@ -97,11 +103,17 @@ export interface UseCodeSendQueueResult {
   ) => void;
   remove: (sessionId: string, queueItemId: string) => void;
   /** 当前轮次正常结束后调用：只发送队首，失败不自动重投 */
-  flush: (sessionId: string) => Promise<SendCodeMessageResult | undefined>;
+  flush: (sessionId: string, options?: { retrySync?: boolean }) => Promise<SendCodeMessageResult | undefined>;
   /** 用户显式重试失败队首（不跳过、不重排） */
   retry: (sessionId: string) => Promise<SendCodeMessageResult | undefined>;
   /** O10：从 Hub 持久队列恢复（刷新/换端后调用） */
   hydrate: (sessionId: string) => Promise<void>;
+  /** 重连或会话切换开始时先阻止发送，直到快照成功对账。 */
+  pauseSync: (sessionId: string) => void;
+  /** 断线后暂停所有已知会话，避免后台终态触发未对账的发送。 */
+  pauseAllSync: () => void;
+  /** 恢复在线时开启新世代，返回连接是否刚恢复。 */
+  resumeSync: () => boolean;
   /** B2-5：消费服务端 code.queue.updated，收口本地排队项 */
   applyServerStatus: (
     sessionId: string,
@@ -116,20 +128,183 @@ export function useCodeSendQueue({
   onSent,
   onQueued,
   onError,
+  onSyncError,
+  onSyncSuccess,
+  initiallyOnline = true,
 }: UseCodeSendQueueOptions): UseCodeSendQueueResult {
   const [bySession, setBySession] = useState<
     Record<string, QueuedCodeSend[]>
   >({});
-  // 供事件回调读取最新队列，避免闭包拿到旧列表
+  // 队列 ref 在事件中同步更新，避免 React 延后提交时丢失快照或推送。
   const bySessionRef = useRef(bySession);
-  bySessionRef.current = bySession;
+  const updateBySession = useCallback(
+    (update: (previous: Record<string, QueuedCodeSend[]>) => Record<string, QueuedCodeSend[]>) => {
+      const next = update(bySessionRef.current);
+      if (next !== bySessionRef.current) {
+        bySessionRef.current = next;
+        setBySession(next);
+      }
+    },
+    []
+  );
   const inFlightRef = useRef<Set<string>>(new Set());
   const serverStatusRef = useRef<ServerQueueStatusCache>({});
+  const revisionRef = useRef<Record<string, number>>({});
+  const snapshotRequestRef = useRef<Record<string, number>>({});
+  const enqueuePendingRef = useRef<Set<string>>(new Set());
+  const enqueueUnknownRef = useRef<Set<string>>(new Set());
+  const enqueueDeletingRef = useRef<Set<string>>(new Set());
+  const connectionRef = useRef({ online: initiallyOnline, epoch: 0 });
+  const syncedEpochRef = useRef(new Map<string, number>());
+  const attemptedEpochRef = useRef(new Map<string, number>());
+  const pendingSyncRef = useRef(new Map<string, { epoch: number; promise: Promise<void> }>());
+
+  // 本地操作与实时事件都会使之前发起的队列快照失效。
+  const markChanged = useCallback((sessionId: string) => {
+    revisionRef.current[sessionId] = (revisionRef.current[sessionId] ?? 0) + 1;
+  }, []);
+
+  const pauseSync = useCallback((sessionId: string) => {
+    snapshotRequestRef.current[sessionId] = (snapshotRequestRef.current[sessionId] ?? 0) + 1;
+    syncedEpochRef.current.delete(sessionId);
+    attemptedEpochRef.current.set(sessionId, connectionRef.current.epoch);
+    pendingSyncRef.current.delete(sessionId);
+  }, []);
+
+  const pauseAllSync = useCallback(() => {
+    const { online, epoch } = connectionRef.current;
+    if (online) connectionRef.current = { online: false, epoch: epoch + 1 };
+  }, []);
+
+  const resumeSync = useCallback(() => {
+    const { online, epoch } = connectionRef.current;
+    if (online) return false;
+    connectionRef.current = { online: true, epoch: epoch + 1 };
+    return true;
+  }, []);
+
+  const recordTerminal = useCallback((sessionId: string, clientMsgId: string, status: 'sent' | 'canceled', error?: string) => {
+    const latest = rememberServerStatus(serverStatusRef.current, sessionId, clientMsgId, { status, error });
+    if (latest.status === 'canceled' && !latest.errorNotified) {
+      latest.errorNotified = true;
+      onError(sessionId, latest.error || '排队任务已取消，请重发');
+    }
+  }, [onError]);
+
+  /** 按 Hub 活动队列对账；较新的事件、操作或请求优先于旧快照。 */
+  const readQueueSnapshot = useCallback(
+    async (sessionId: string) => {
+      if (!api.listCodeSendQueue) return;
+      const requestId = (snapshotRequestRef.current[sessionId] ?? 0) + 1;
+      snapshotRequestRef.current[sessionId] = requestId;
+      const connection = connectionRef.current;
+      syncedEpochRef.current.delete(sessionId);
+      if (connection.online) attemptedEpochRef.current.set(sessionId, connection.epoch);
+      const isCurrent = () => snapshotRequestRef.current[sessionId] === requestId && connectionRef.current === connection;
+      try {
+        // 一次重读吸收查询期间的新事件；持续变化时保留当前状态等下一次对账。
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const revision = revisionRef.current[sessionId] ?? 0;
+          const lookupIds = (bySessionRef.current[sessionId] ?? [])
+            .filter((item) => item.serverManaged || item.serverId || enqueueUnknownRef.current.has(item.id))
+            .map((item) => item.clientMsgId);
+          const result = await api.listCodeSendQueue(sessionId, lookupIds.length > 0 ? lookupIds : undefined);
+          if (!isCurrent()) return;
+          if ((revisionRef.current[sessionId] ?? 0) !== revision) continue;
+
+          const lookups = new Map<string, CodeSendQueueLookupDto>();
+          for (const id of lookupIds) {
+            const status = result.statuses && Object.hasOwn(result.statuses, id) ? result.statuses[id] : undefined;
+            if (!status || result.items.some((item) => item.clientMsgId === id)) continue;
+            lookups.set(id, status);
+            if (status.status === 'sent' || status.status === 'canceled') {
+              recordTerminal(sessionId, id, status.status, status.error ?? undefined);
+            }
+          }
+          updateBySession((prev) => {
+            const current = prev[sessionId] ?? [];
+            const active = result.items.filter(
+              (item) =>
+                Boolean(item.clientMsgId) &&
+                typeof item.content === 'string' &&
+                (item.status === 'queued' || item.status === 'sending') &&
+                !isTerminalStatus(serverStatusRef.current[sessionId]?.[item.clientMsgId]?.status)
+            );
+            const serverItems = new Map(active.map((item) => [item.clientMsgId, item]));
+            const known = new Map(current.map((item) => [item.clientMsgId, item]));
+            // Hub 已落库项按服务端 FIFO 排列；尚未同步的本地项保留原有次序。
+            const reconciled: QueuedCodeSend[] = active.map((item) => ({
+                ...known.get(item.clientMsgId),
+                id: known.get(item.clientMsgId)?.id ?? item.id,
+                serverId: item.id,
+                sessionId,
+                content: item.content,
+                clientMsgId: item.clientMsgId,
+                attachments: item.attachments,
+                workflowSkill: item.workflowSkill,
+                createdAt: item.createdAt,
+                status: item.status === 'sending' ? 'sending' : 'queued',
+                error: item.error ?? undefined,
+                serverManaged: true,
+            }));
+            const remaining = current.flatMap((item) => {
+              if (serverItems.has(item.clientMsgId) || isTerminalStatus(serverStatusRef.current[sessionId]?.[item.clientMsgId]?.status)) {
+                enqueueUnknownRef.current.delete(item.id);
+                return [];
+              }
+              const lookup = lookups.get(item.clientMsgId);
+              if (lookup?.status === 'not_found' && !enqueuePendingRef.current.has(item.id) && !enqueueDeletingRef.current.has(item.id)) {
+                enqueueUnknownRef.current.delete(item.id);
+                delete serverStatusRef.current[sessionId]?.[item.clientMsgId];
+                return [{ ...item, serverId: undefined, serverManaged: false, status: 'queued' as const, error: undefined }];
+              }
+              if (lookup?.status === 'queued' || lookup?.status === 'sending') {
+                return [{ ...item, status: lookup.status, serverManaged: true }];
+              }
+              return [item];
+            });
+            const next = [...reconciled, ...remaining];
+            return next.length === current.length && next.every((item, index) => item === current[index])
+              ? prev : { ...prev, [sessionId]: next };
+          });
+          for (const item of bySessionRef.current[sessionId] ?? []) {
+            if (item.serverId) enqueueUnknownRef.current.delete(item.id);
+          }
+          if (connection.online) syncedEpochRef.current.set(sessionId, connection.epoch);
+          onSyncSuccess?.(sessionId);
+          return;
+        }
+        if (isCurrent()) {
+          (onSyncError ?? onError)(sessionId, '队列状态正在变化，请重新打开会话同步');
+        }
+      } catch {
+        // 对账失败保留当前队列，并明确提示可重试。
+        if (isCurrent()) {
+          (onSyncError ?? onError)(sessionId, '同步排队任务失败，请检查网络后重新打开会话');
+        }
+      }
+    },
+    [api, onError, onSyncError, onSyncSuccess, recordTerminal, updateBySession]
+  );
+
+  const hydrate = useCallback((sessionId: string) => {
+    const { epoch } = connectionRef.current;
+    const promise = readQueueSnapshot(sessionId).finally(() => {
+      if (pendingSyncRef.current.get(sessionId)?.promise === promise) {
+        pendingSyncRef.current.delete(sessionId);
+      }
+    });
+    pendingSyncRef.current.set(sessionId, { epoch, promise });
+    return promise;
+  }, [readQueueSnapshot]);
 
   const enqueue = useCallback(
     (sessionId: string, input: EnqueueCodeSendInput) => {
       const item = createQueuedCodeSend(sessionId, input);
-      setBySession((prev) => ({
+      const statusAtRequest = serverStatusRef.current[sessionId]?.[item.clientMsgId];
+      if (api.enqueueCodeSendQueue) enqueuePendingRef.current.add(item.id);
+      markChanged(sessionId);
+      updateBySession((prev) => ({
         ...prev,
         [sessionId]: enqueueQueuedCodeSend(prev[sessionId] ?? [], item),
       }));
@@ -142,16 +317,49 @@ export function useCodeSendQueue({
           attachments: input.attachments,
         })
         .then((saved) => {
-          setBySession((prev) => ({
-            ...prev,
-            [sessionId]: updateQueuedCodeSend(prev[sessionId] ?? [], item.id, {
-              serverId: saved.id,
-            }),
-          }));
+          const { status } = saved;
+          enqueuePendingRef.current.delete(item.id);
+          enqueueUnknownRef.current.delete(item.id);
+          markChanged(sessionId);
+          if (status === 'sent' || status === 'canceled') {
+            recordTerminal(sessionId, item.clientMsgId, status, saved.error ?? saved.lastError ?? undefined);
+            updateBySession((prev) => ({ ...prev, [sessionId]: removeQueuedCodeSend(prev[sessionId] ?? [], item.id) }));
+            return;
+          }
+          const latest = serverStatusRef.current[sessionId]?.[item.clientMsgId];
+          if (isTerminalStatus(latest?.status)) return;
+          updateBySession((prev) => {
+            const current = prev[sessionId] ?? [];
+            const known = current.find((queued) => queued.id === item.id);
+            if (!known) return prev;
+            return {
+              ...prev,
+              [sessionId]: updateQueuedCodeSend(current, item.id, {
+                serverId: saved.id,
+                serverManaged: true,
+                status: latest !== statusAtRequest && (latest?.status === 'queued' || latest?.status === 'sending')
+                  ? latest.status
+                  : known.serverManaged ? known.status : status,
+              }),
+            };
+          });
         })
-        .catch(() => undefined);
+        .catch((error: unknown) => {
+          enqueuePendingRef.current.delete(item.id);
+          markChanged(sessionId);
+          const terminal = serverStatusRef.current[sessionId]?.[item.clientMsgId];
+          if (isTerminalStatus(terminal?.status)) return;
+          if (error instanceof ApiClientError && error.status >= 400 && error.status < 500) {
+            // 明确拒绝时仍可通过既有的本地重试路径处理。
+            updateBySession((prev) => ({ ...prev, [sessionId]: [...(prev[sessionId] ?? [])] }));
+            return;
+          }
+          enqueueUnknownRef.current.add(item.id);
+          onError(sessionId, '排队任务提交结果未确认，正在同步');
+          void hydrate(sessionId);
+        });
     },
-    [api]
+    [api, hydrate, markChanged, onError, recordTerminal, updateBySession]
   );
 
   const retainServerQueued = useCallback(
@@ -160,9 +368,10 @@ export function useCodeSendQueue({
       input: EnqueueCodeSendInput,
       status: 'queued' | 'sending'
     ) => {
+      markChanged(sessionId);
       const latest = serverStatusRef.current[sessionId]?.[input.clientMsgId];
-      if (latest?.status === 'sent') {
-        setBySession((prev) => ({
+      if (isTerminalStatus(latest?.status)) {
+        updateBySession((prev) => ({
           ...prev,
           [sessionId]: (prev[sessionId] ?? []).filter(
             (queued) => queued.clientMsgId !== input.clientMsgId
@@ -170,98 +379,23 @@ export function useCodeSendQueue({
         }));
         return;
       }
-      if (latest?.status === 'canceled') {
-        setBySession((prev) => ({
-          ...prev,
-          [sessionId]: (prev[sessionId] ?? []).filter(
-            (queued) => queued.clientMsgId !== input.clientMsgId
-          ),
-        }));
-        if (!latest.errorNotified) {
-          onError(sessionId, latest.error || '排队任务已取消，请重发');
-          rememberServerStatus(serverStatusRef.current, sessionId, input.clientMsgId, {
-            ...latest,
-            errorNotified: true,
-          });
-        }
-        return;
-      }
-      const currentStatus = latest?.status ?? status;
-      setBySession((prev) => ({
-        ...prev,
-        [sessionId]: (() => {
-          const current = prev[sessionId] ?? [];
-          const appliedStatus =
-            serverStatusRef.current[sessionId]?.[input.clientMsgId];
-          if (
-            appliedStatus?.status === 'sent' ||
-            appliedStatus?.status === 'canceled'
-          ) {
-            return current.filter(
-              (queued) => queued.clientMsgId !== input.clientMsgId
-            );
-          }
-          const finalStatus = appliedStatus?.status ?? currentStatus;
-          const existing = current.find(
-            (queued) => queued.clientMsgId === input.clientMsgId
-          );
-          return existing
-            ? updateQueuedCodeSend(current, existing.id, {
-                status: finalStatus,
-                error: undefined,
-                serverManaged: true,
-              })
-            : enqueueQueuedCodeSend(current, {
-                ...createQueuedCodeSend(sessionId, input),
-                status: currentStatus,
-                serverManaged: true,
-              });
-        })(),
-      }));
+      updateBySession((prev) => {
+        const current = prev[sessionId] ?? [];
+        const existing = current.find((queued) => queued.clientMsgId === input.clientMsgId);
+        const pushedStatus = latest?.status === 'queued' || latest?.status === 'sending' ? latest.status : status;
+        const currentStatus = existing?.serverManaged ? existing.status : pushedStatus;
+        const next = existing
+          ? updateQueuedCodeSend(current, existing.id, { status: currentStatus, serverManaged: true })
+          : enqueueQueuedCodeSend(current, {
+              ...createQueuedCodeSend(sessionId, input), status: currentStatus, serverManaged: true,
+            });
+        return { ...prev, [sessionId]: next };
+      });
 
-      // 回执可能早于 HTTP 响应到达；只补齐 Hub 行 ID，不覆盖实时状态。
-      void api.listCodeSendQueue?.(sessionId).then((snapshot) => {
-        const serverItem = snapshot.items.find(
-          (queued) => queued.clientMsgId === input.clientMsgId
-        );
-        const latestStatus =
-          serverStatusRef.current[sessionId]?.[input.clientMsgId];
-        setBySession((prev) => {
-          const current = prev[sessionId] ?? [];
-          const local = current.find(
-            (queued) => queued.clientMsgId === input.clientMsgId
-          );
-          if (!local) return prev;
-          const currentServerStatus =
-            serverStatusRef.current[sessionId]?.[input.clientMsgId];
-          if (
-            currentServerStatus?.status === 'sent' ||
-            currentServerStatus?.status === 'canceled' ||
-            latestStatus?.status === 'sent' ||
-            latestStatus?.status === 'canceled' ||
-            !serverItem
-          ) {
-            return {
-              ...prev,
-              [sessionId]: removeQueuedCodeSend(current, local.id),
-            };
-          }
-          return {
-            ...prev,
-            [sessionId]: updateQueuedCodeSend(current, local.id, {
-              serverId: serverItem.id,
-              status:
-                latestStatus?.status === 'sending' ||
-                (!latestStatus && serverItem.status === 'sending')
-                  ? 'sending'
-                  : 'queued',
-              serverManaged: true,
-            }),
-          };
-        });
-      }).catch(() => undefined);
+      // 确认 Hub 队列行与回执；对账保护避免慢查询覆盖实时状态。
+      void hydrate(sessionId);
     },
-    [api, onError]
+    [hydrate, markChanged, updateBySession]
   );
 
   const remove = useCallback(
@@ -269,119 +403,85 @@ export function useCodeSendQueue({
       const target = (bySessionRef.current[sessionId] ?? []).find(
         (item) => item.id === queueItemId
       );
-      if (target?.serverManaged) {
-        if (
-          !target.serverId ||
-          !api.deleteCodeSendQueueItem ||
-          !api.listCodeSendQueue ||
-          !api.listCodeMessages
-        ) {
-          return;
-        }
-        // sending 项不能由 Hub 删除；查询结果确认仍在队列时继续显示。
-        void api
-          .deleteCodeSendQueueItem(sessionId, target.serverId)
-          .then(() => api.listCodeSendQueue?.(sessionId))
-          .then(async (snapshot) => {
-            if (!snapshot) return;
-            const currentItem = (bySessionRef.current[sessionId] ?? []).find(
-              (item) => item.id === queueItemId
-            );
-            if (!currentItem) return;
-            const serverItem = snapshot.items.find(
-              (item) => item.clientMsgId === currentItem.clientMsgId
-            );
-            const savedMessages = serverItem
-              ? null
-              : await api.listCodeMessages?.(sessionId);
-            const messageExists = savedMessages?.items.some(
-              (message) => message.clientMsgId === currentItem.clientMsgId
-            );
-            if (!serverItem) {
-              // 活动队列已无此项时，以消息表区分已派发与成功取消。
-              rememberServerStatus(serverStatusRef.current, sessionId, currentItem.clientMsgId, {
-                status: messageExists ? 'sent' : 'canceled',
-                errorNotified: true,
-              });
-            }
-            setBySession((prev) => {
-              const current = prev[sessionId] ?? [];
-              const local = current.find((item) => item.id === queueItemId);
-              if (!local) return prev;
-              const next = serverItem
-                ? updateQueuedCodeSend(current, local.id, {
-                    serverId: serverItem.id,
-                    status:
-                      serverItem.status === 'sending' ? 'sending' : 'queued',
-                    error: undefined,
-                    serverManaged: true,
-                  })
-                : removeQueuedCodeSend(current, local.id);
-              return { ...prev, [sessionId]: next };
-            });
-          })
-          .catch(() => undefined);
+      if (!target) return;
+      if (enqueueDeletingRef.current.has(target.id)) return;
+      if (enqueueUnknownRef.current.has(target.id) && !target.serverId) {
+        onError(sessionId, '任务提交结果未确认，请先重新同步');
         return;
       }
-      setBySession((prev) => ({
+      if (enqueuePendingRef.current.has(target.id) && !target.serverId) {
+        onError(sessionId, '任务正在提交，请稍后再删除');
+        return;
+      }
+      markChanged(sessionId);
+      if (target.serverManaged || target.serverId) {
+        if (!target.serverId || !api.deleteCodeSendQueueItem) return;
+        const statusAtRequest = serverStatusRef.current[sessionId]?.[target.clientMsgId];
+        enqueueDeletingRef.current.add(target.id);
+        void api
+          .deleteCodeSendQueueItem(sessionId, target.serverId)
+          .then((result) => {
+            const latest = serverStatusRef.current[sessionId]?.[target.clientMsgId];
+            const current = bySessionRef.current[sessionId]?.find((item) => item.id === target.id);
+            if (!result.deleted && result.status !== 'sent' && result.status !== 'canceled' &&
+                (latest !== statusAtRequest || current?.status !== target.status)) return;
+            markChanged(sessionId);
+            if (result.deleted || result.status === 'not_found') {
+              rememberServerStatus(serverStatusRef.current, sessionId, target.clientMsgId, { status: 'deleted' });
+            } else if (result.status === 'sent' || result.status === 'canceled') {
+              recordTerminal(sessionId, target.clientMsgId, result.status, result.error ?? undefined);
+            } else {
+              if (isTerminalStatus(latest?.status)) return;
+              const { status } = result;
+              updateBySession((prev) => ({
+                ...prev,
+                [sessionId]: updateQueuedCodeSend(prev[sessionId] ?? [], target.id, { status }),
+              }));
+              return;
+            }
+            enqueueUnknownRef.current.delete(target.id);
+            updateBySession((prev) => ({ ...prev, [sessionId]: removeQueuedCodeSend(prev[sessionId] ?? [], target.id) }));
+          })
+          .catch(() => onError(sessionId, '删除排队任务失败，请稍后重试'))
+          .finally(() => enqueueDeletingRef.current.delete(target.id));
+        return;
+      }
+      updateBySession((prev) => ({
         ...prev,
         [sessionId]: removeQueuedCodeSend(prev[sessionId] ?? [], queueItemId),
       }));
-      if (target?.serverId) {
-        void api
-          .deleteCodeSendQueueItem?.(sessionId, target.serverId)
-          .catch(() => undefined);
-      }
     },
-    [api]
-  );
-
-  /** O10：把 Hub 持久队列合并回本地；按 clientMsgId 去重，失败项保持在本地位次 */
-  const hydrate = useCallback(
-    async (sessionId: string) => {
-      if (!api.listCodeSendQueue) return;
-      try {
-        const result = await api.listCodeSendQueue(sessionId);
-        setBySession((prev) => {
-          const current = prev[sessionId] ?? [];
-          const known = new Set(current.map((item) => item.clientMsgId));
-          const restored: QueuedCodeSend[] = result.items
-            .filter(
-              (item) =>
-                !known.has(item.clientMsgId) &&
-                Boolean(item.clientMsgId) &&
-                typeof item.content === 'string'
-            )
-            .map((item) => ({
-              id: item.id,
-              serverId: item.id,
-              sessionId,
-              content: item.content,
-              clientMsgId: item.clientMsgId,
-              attachments: item.attachments,
-              workflowSkill: item.workflowSkill,
-              createdAt: item.createdAt,
-              status: 'queued',
-            }));
-          if (restored.length === 0) return prev;
-          return { ...prev, [sessionId]: [...current, ...restored] };
-        });
-      } catch {
-        // 离线/旧服务端：保留本地队列，不打断使用
-      }
-    },
-    [api]
+    [api, markChanged, onError, recordTerminal, updateBySession]
   );
 
   const sendHead = useCallback(
-    async (sessionId: string, allowRetryFailedHead: boolean) => {
+    async (sessionId: string, allowRetryFailedHead: boolean, retrySync: boolean) => {
       if (inFlightRef.current.has(sessionId)) return undefined;
+      const connection = connectionRef.current;
+      if (!connection.online) return undefined;
+      if (api.listCodeSendQueue && syncedEpochRef.current.get(sessionId) !== connection.epoch) {
+        if (!bySessionRef.current[sessionId]?.length) return undefined;
+        const pending = pendingSyncRef.current.get(sessionId);
+        if (pending?.epoch !== connection.epoch) {
+          if (!retrySync && attemptedEpochRef.current.get(sessionId) === connection.epoch) return undefined;
+          void hydrate(sessionId);
+        }
+        while (connectionRef.current === connection) {
+          const sync = pendingSyncRef.current.get(sessionId);
+          if (sync?.epoch !== connection.epoch) break;
+          await sync.promise;
+        }
+        if (connectionRef.current !== connection || syncedEpochRef.current.get(sessionId) !== connection.epoch ||
+            inFlightRef.current.has(sessionId)) return undefined;
+      }
       const head = headQueuedCodeSend(bySessionRef.current[sessionId] ?? []);
       if (!head || head.status === 'sending' || head.serverManaged) return undefined;
+      if (enqueuePendingRef.current.has(head.id) || enqueueUnknownRef.current.has(head.id)) return undefined;
       if (head.status === 'failed' && !allowRetryFailedHead) return undefined;
 
       inFlightRef.current.add(sessionId);
-      setBySession((prev) => ({
+      markChanged(sessionId);
+      updateBySession((prev) => ({
         ...prev,
         [sessionId]: updateQueuedCodeSend(prev[sessionId] ?? [], head.id, {
           status: 'sending',
@@ -410,7 +510,8 @@ export function useCodeSendQueue({
           onQueued?.(sessionId, result);
           return result;
         }
-        setBySession((prev) => ({
+        markChanged(sessionId);
+        updateBySession((prev) => ({
           ...prev,
           [sessionId]: removeQueuedCodeSend(prev[sessionId] ?? [], head.id),
         }));
@@ -421,7 +522,8 @@ export function useCodeSendQueue({
           err instanceof Error && err.message
             ? err.message
             : '发送排队任务失败，请稍后重试';
-        setBySession((prev) => ({
+        markChanged(sessionId);
+        updateBySession((prev) => ({
           ...prev,
           [sessionId]: updateQueuedCodeSend(prev[sessionId] ?? [], head.id, {
             status: 'failed',
@@ -434,15 +536,15 @@ export function useCodeSendQueue({
         inFlightRef.current.delete(sessionId);
       }
     },
-    [api, onError, onQueued, onSent, retainServerQueued]
+    [api, hydrate, markChanged, onError, onQueued, onSent, retainServerQueued, updateBySession]
   );
 
   const flush = useCallback(
-    (sessionId: string) => sendHead(sessionId, false),
+    (sessionId: string, options?: { retrySync?: boolean }) => sendHead(sessionId, false, options?.retrySync ?? false),
     [sendHead]
   );
   const retry = useCallback(
-    (sessionId: string) => sendHead(sessionId, true),
+    (sessionId: string) => sendHead(sessionId, true, true),
     [sendHead]
   );
 
@@ -453,8 +555,20 @@ export function useCodeSendQueue({
       status: 'queued' | 'sending' | 'sent' | 'canceled',
       error?: string
     ) => {
-      const current = bySessionRef.current[sessionId] ?? [];
-      const target = current.find((item) => item.clientMsgId === clientMsgId);
+      markChanged(sessionId);
+      if (status === 'sent' || status === 'canceled') {
+        recordTerminal(sessionId, clientMsgId, status, error);
+        updateBySession((prev) => {
+          const current = prev[sessionId] ?? [];
+          const next = current.filter((item) => {
+            if (item.clientMsgId !== clientMsgId) return true;
+            enqueueUnknownRef.current.delete(item.id);
+            return false;
+          });
+          return next.length === current.length ? prev : { ...prev, [sessionId]: next };
+        });
+        return;
+      }
       const latest = rememberServerStatus(
         serverStatusRef.current,
         sessionId,
@@ -466,34 +580,21 @@ export function useCodeSendQueue({
         }
       );
       if (latest.status !== status) return;
-      if (status === 'canceled' && !latest.errorNotified) {
-        onError(sessionId, error || '排队任务已取消，请重发');
-        rememberServerStatus(serverStatusRef.current, sessionId, clientMsgId, {
-          ...latest,
-          errorNotified: true,
-        });
-      }
-      if (!target) return;
-      if (status === 'sent' || status === 'canceled') {
-        setBySession((prev) => ({
+      updateBySession((prev) => {
+        const current = prev[sessionId] ?? [];
+        const latestTarget = current.find((item) => item.clientMsgId === clientMsgId);
+        if (!latestTarget) return prev;
+        return {
           ...prev,
-          [sessionId]: removeQueuedCodeSend(
-            prev[sessionId] ?? [],
-            target.id
-          ),
-        }));
-        return;
-      }
-      setBySession((prev) => ({
-        ...prev,
-        [sessionId]: updateQueuedCodeSend(prev[sessionId] ?? [], target.id, {
-          status,
-          error: status === 'queued' ? error : undefined,
-          serverManaged: true,
-        }),
-      }));
+          [sessionId]: updateQueuedCodeSend(current, latestTarget.id, {
+            status,
+            error: status === 'queued' ? error : undefined,
+            serverManaged: true,
+          }),
+        };
+      });
     },
-    [onError]
+    [markChanged, recordTerminal, updateBySession]
   );
 
   return {
@@ -504,6 +605,9 @@ export function useCodeSendQueue({
     flush,
     retry,
     hydrate,
+    pauseSync,
+    pauseAllSync,
+    resumeSync,
     applyServerStatus,
   };
 }

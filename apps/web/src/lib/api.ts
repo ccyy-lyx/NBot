@@ -46,6 +46,8 @@ import {
   type CodeQuestionAnswerReq,
   type CodeQuestionDto,
   type CodeQueuedSendDto,
+  type CodeSendQueueDeleteDto,
+  type CodeSendQueueListDto,
   type CodeRecoveryDto,
   type CodeSendMessageReq,
   type CodeSessionCreateReq,
@@ -1258,12 +1260,23 @@ export class NBotApiClient {
   }
 
   /** O10：持久队列（刷新/换端不丢） */
-  public listCodeSendQueue(
-    sessionId: string
-  ): Promise<{ items: CodeQueuedSendDto[] }> {
-    return this.request(
-      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue`
-    );
+  public async listCodeSendQueue(
+    sessionId: string,
+    clientMsgIds: readonly string[] = []
+  ): Promise<CodeSendQueueListDto> {
+    const path = `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue`;
+    const ids = [...new Set(clientMsgIds)];
+    if (ids.length === 0) return this.request(path);
+
+    let items: CodeQueuedSendDto[] = [];
+    let statuses: CodeSendQueueListDto['statuses'];
+    for (let start = 0; start < ids.length; start += 50) {
+      const query = new URLSearchParams({ clientMsgIds: ids.slice(start, start + 50).join(',') });
+      const result = await this.request<CodeSendQueueListDto>(`${path}?${query}`);
+      items = result.items;
+      if (result.statuses) statuses = { ...statuses, ...result.statuses };
+    }
+    return statuses ? { items, statuses } : { items };
   }
 
   public enqueueCodeSendQueue(
@@ -1279,7 +1292,7 @@ export class NBotApiClient {
   public deleteCodeSendQueueItem(
     sessionId: string,
     itemId: string
-  ): Promise<{ deletedId: string }> {
+  ): Promise<CodeSendQueueDeleteDto> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue/${encodeURIComponent(itemId)}`,
       { method: 'DELETE' }

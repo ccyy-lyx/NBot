@@ -53,7 +53,6 @@ import {
   type WsMemoryExtractedPayload,
 } from '@nbot/shared';
 import { AddWorkspaceDialog } from './components/AddWorkspaceDialog';
-import type { WsConnectionState } from './lib/wsClient';
 import {
   clearLastCodeSession,
   readLastCodeSession,
@@ -345,6 +344,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
     Record<string, WorkflowSkillId>
   >({});
   const [codeErrorBySession, setCodeErrorBySession] = useState<
+    Record<string, string | null>
+  >({});
+  const [codeQueueSyncErrorBySession, setCodeQueueSyncErrorBySession] = useState<
     Record<string, string | null>
   >({});
   const [codeConcurrentBySession, setCodeConcurrentBySession] = useState<
@@ -1436,6 +1438,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
     []
   );
 
+  const handleQueueSyncError = useCallback((targetSid: string, message: string) => {
+    setCodeQueueSyncErrorBySession((prev) => ({ ...prev, [targetSid]: message }));
+  }, []);
+
+  const handleQueueSyncSuccess = useCallback((targetSid: string) => {
+    setCodeQueueSyncErrorBySession((prev) => ({ ...prev, [targetSid]: null }));
+  }, []);
+
   /** B2-1：刷新父会话子任务列表；失败保留旧缓存 */
   const refreshCodeSubagents = useCallback(
     async (sessionId: string) => {
@@ -1665,6 +1675,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
     onSent: applyCodeSendSuccess,
     onQueued: applyCodeQueuedMessage,
     onError: handleQueueSendError,
+    onSyncError: handleQueueSyncError,
+    onSyncSuccess: handleQueueSyncSuccess,
+    initiallyOnline: false,
   });
   const retainServerQueuedCodeSend = codeSendQueue.retainServerQueued;
   // 事件订阅只依赖稳定的 flush 函数与队列快照，避免每次渲染重连 WS
@@ -1672,15 +1685,19 @@ export function AppContent({ initialPath }: AppRouterProps) {
     flush: flushQueuedCodeSend,
     bySession: codeQueueBySession,
     hydrate: hydrateQueuedCodeSend,
+    pauseSync: pauseQueuedCodeSend,
+    pauseAllSync: pauseAllQueuedCodeSend,
+    resumeSync: resumeQueuedCodeSend,
     applyServerStatus: applyCodeQueueServerStatus,
   } = codeSendQueue;
 
   // O10：切换会话时从 Hub 恢复该会话的持久队列；失败不影响本地使用。
   useEffect(() => {
     if (activeCodeSessionId) {
+      pauseQueuedCodeSend(activeCodeSessionId);
       void hydrateQueuedCodeSend(activeCodeSessionId);
     }
-  }, [activeCodeSessionId, hydrateQueuedCodeSend]);
+  }, [activeCodeSessionId, hydrateQueuedCodeSend, pauseQueuedCodeSend]);
 
   // B2-1：切换会话时恢复子任务面板
   useEffect(() => {
@@ -1698,7 +1715,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   // O10：恢复后若会话已空闲，自动排空队首；运行中仍等待 done/error 再发。
   useEffect(() => {
-    if (!activeCodeSessionId) return;
+    if (!activeCodeSessionId || wsConnectionState !== 'online') return;
     const session = codeSessions.find(
       (item) => item.id === activeCodeSessionId
     );
@@ -1711,6 +1728,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     codeSessions,
     codeQueueBySession,
     flushQueuedCodeSend,
+    wsConnectionState,
   ]);
 
   /** S3：提交原生结构化提问答复；成功后从待决列表移除并保留已回答状态 */
@@ -1877,6 +1895,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeDraftBySession({});
     setCodeSkillBySession({});
     setCodeErrorBySession({});
+    setCodeQueueSyncErrorBySession({});
     setCodeConcurrentBySession({});
     setCodeDraftOpen(false);
     setCodeDraftProjectId(null);
@@ -2793,7 +2812,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               .catch(() => undefined);
             void refreshCodeWorkspace();
             // S3：当前轮次正常结束后按 FIFO 自动发送排队队首（失败不自动重投）
-            void flushQueuedCodeSend(sid);
+            void flushQueuedCodeSend(sid, { retrySync: true });
           }
         }
       } else if (isOwnerRole && event.type === 'code.session_ref') {
@@ -2996,6 +3015,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const reconcileCodeSession = useCallback(
     async (sessionId: string) => {
       setWsSyncing(true);
+      // 队列恢复不依赖会话状态接口，避免单个请求失败阻断队列对账。
+      const queueSync = hydrateQueuedCodeSend(sessionId);
       try {
         const state = await api.getCodeSessionState(sessionId);
         setCodeSessions((prev) =>
@@ -3055,31 +3076,35 @@ export function AppContent({ initialPath }: AppRouterProps) {
       } catch {
         // 对账失败不阻塞浏览；下一次 online/回前台会重试
       } finally {
+        await queueSync;
         setWsSyncing(false);
       }
     },
-    [api, setWsSyncing]
+    [api, hydrateQueuedCodeSend, setWsSyncing]
   );
 
   useEffect(() => {
-    if (!isOwnerRole) return;
-    let previous: WsConnectionState = 'offline';
+    if (!isOwnerRole) {
+      pauseAllQueuedCodeSend();
+      return;
+    }
     return subscribeWsState((state) => {
-      const before = previous;
-      previous = state;
-      if (
-        state === 'online' &&
-        (before === 'offline' || before === 'connecting') &&
-        activeCodeSessionId
-      ) {
-        void reconcileCodeSession(activeCodeSessionId);
+      if (state === 'offline' || state === 'connecting') {
+        pauseAllQueuedCodeSend();
+        return;
+      }
+      const restored = resumeQueuedCodeSend();
+      const sessionId = codeViewRef.current.sessionId;
+      if (restored && sessionId) {
+        void reconcileCodeSession(sessionId);
       }
     });
   }, [
     isOwnerRole,
     subscribeWsState,
-    activeCodeSessionId,
     reconcileCodeSession,
+    pauseAllQueuedCodeSend,
+    resumeQueuedCodeSend,
   ]);
 
   useEffect(() => {
@@ -3655,7 +3680,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
               workflowSkills={codeWorkflowSkills}
               selectedWorkflowSkill={activeSkill}
               draft={sid ? codeDraftBySession[sid] ?? '' : ''}
-              codeError={sid ? codeErrorBySession[sid] : null}
+              codeError={sid
+                ? [codeErrorBySession[sid], codeQueueSyncErrorBySession[sid]]
+                    .filter(Boolean).join('；') || null
+                : null}
               concurrentCount={sameProjectActive}
               connectionState={wsConnectionState}
               onSelectSession={handleSelectCodeSession}
