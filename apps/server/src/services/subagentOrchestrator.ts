@@ -580,6 +580,10 @@ export class SubagentOrchestrator {
     if (activeRunId && (!terminalRunId || activeRunId !== terminalRunId)) {
       return;
     }
+    // 失败轮次先收口下层，再检查本层是否可结算。否则上层会一直等仍在运行的孙任务。
+    if (kind === 'error') {
+      await this.onParentTurnTerminal(sessionId, kind, terminalRunId);
+    }
     const childRows = await this.db.query<SubagentRow>(
       `SELECT * FROM code_subagent_runs
         WHERE child_session_id = $1
@@ -590,6 +594,7 @@ export class SubagentOrchestrator {
     if (childRows[0]) {
       await this.settleChild(childRows[0], kind, { turnEnded: true, terminalRunId });
     }
+    if (kind === 'error') return;
     const parentRows = await this.db.query<{ id: string }>(
       `SELECT id FROM code_subagent_runs WHERE parent_session_id = $1 LIMIT 1`,
       [sessionId]
@@ -699,8 +704,18 @@ export class SubagentOrchestrator {
         return { action: 'ignore' as const };
       }
       if (kind === 'error') {
-        // 在同一会话锁内固定取消对象，后续追问创建的子任务不会被卷入。
-        const runs = await this.loadCancelableChildren(tx, parentSessionId, terminalRunId);
+        // 当前轮失败后取消本会话的下层编排。早先轮次派出的任务也可能尚未结束。
+        const runs = await tx.query<SubagentRow>(
+          `WITH RECURSIVE descendants AS (
+             SELECT id, 1 AS level FROM code_sessions WHERE parent_session_id = $1
+             UNION ALL
+             SELECT s.id, d.level + 1 FROM code_sessions s JOIN descendants d ON s.parent_session_id = d.id
+           )
+           SELECT r.* FROM code_subagent_runs r JOIN descendants d ON d.id = r.child_session_id
+            WHERE r.status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
+            ORDER BY d.level, r.created_at`,
+          [parentSessionId]
+        );
         return { action: 'cancel' as const, runs };
       }
       const updated = await tx.query<{ id: string }>(
@@ -721,7 +736,8 @@ export class SubagentOrchestrator {
     });
     if (outcome.action === 'ignore') return;
     if (outcome.action === 'cancel') {
-      await this.cancelRuns(outcome.runs);
+      // 整棵下层编排都在取消，期间不要推进同批待派任务或生成下层唤醒。
+      await this.cancelRuns(outcome.runs, false);
       return;
     }
     if (outcome.action === 'wait') {
@@ -739,23 +755,21 @@ export class SubagentOrchestrator {
 
   private async loadCancelableChildren(
     db: DbTx,
-    parentSessionId: string,
-    terminalRunId?: string | null
+    parentSessionId: string
   ): Promise<SubagentRow[]> {
     return db.query<SubagentRow>(
       `SELECT * FROM code_subagent_runs
         WHERE parent_session_id = $1
           AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
-          AND ($2::text IS NULL OR parent_run_id IS NULL OR parent_run_id = $2)
         ORDER BY created_at ASC`,
-      [parentSessionId, terminalRunId ?? null]
+      [parentSessionId]
     );
   }
 
-  private async cancelRuns(rows: SubagentRow[]): Promise<number> {
+  private async cancelRuns(rows: SubagentRow[], advanceParent = true): Promise<number> {
     let canceled = 0;
     for (const run of rows) {
-      if (await this.cancelRun(run, '父会话已停止')) canceled += 1;
+      if (await this.cancelRun(run, '父会话已停止', advanceParent)) canceled += 1;
     }
     return canceled;
   }
@@ -1315,12 +1329,21 @@ export class SubagentOrchestrator {
         return null;
       }
       const kind = terminalKind ?? (child.status === 'failed' ? 'error' : 'done');
-      const [message] = await tx.query<{ content: string }>(
-        `SELECT content FROM code_messages
-          WHERE code_session_id = $1 AND sender_type = $2
-          ORDER BY created_at DESC LIMIT 1`,
-        [run.child_session_id, kind === 'done' ? 'agent' : 'system']
-      );
+      // 下层取消会写入系统通知，失败原因应取本轮已应用的终态正文。
+      const [message] = kind === 'error' && options.terminalRunId
+        ? await tx.query<{ content: string }>(
+            `SELECT NULLIF(payload->>'content', '') AS content FROM code_session_events
+              WHERE code_session_id = $1 AND run_id = $2 AND kind = 'error'
+                AND payload->>'terminalApplied' = 'true'
+              ORDER BY seq DESC LIMIT 1`,
+            [run.child_session_id, options.terminalRunId]
+          )
+        : await tx.query<{ content: string }>(
+            `SELECT content FROM code_messages
+              WHERE code_session_id = $1 AND sender_type = $2
+              ORDER BY created_at DESC LIMIT 1`,
+            [run.child_session_id, kind === 'done' ? 'agent' : 'system']
+          );
       const summary = kind === 'done' ? (message?.content ?? '').slice(0, 4000) : null;
       const errorReason = kind === 'error' ? (message?.content ?? '子任务执行失败').slice(0, 2000) : null;
       const status: CodeSubagentStatus = kind === 'done' ? 'done' : 'failed';
@@ -1514,7 +1537,7 @@ export class SubagentOrchestrator {
     }
   }
 
-  private async cancelRun(run: SubagentRow, reason: string): Promise<boolean> {
+  private async cancelRun(run: SubagentRow, reason: string, advanceParent = true): Promise<boolean> {
     // 先登记进程内取消标记，再与 dispatchOne 争用同一行锁，保证二者串行裁决。
     this.cancelledRuns.add(run.id);
     const updated = await this.db.withTransaction(async (tx) => {
@@ -1543,6 +1566,15 @@ export class SubagentOrchestrator {
           WHERE id = $1 AND status NOT IN ('idle', 'failed')`,
         [run.child_session_id]
       );
+      if (!advanceParent) {
+        // 级联取消时同时结清下层追问，防止租约扫描重新派发已取消的子任务。
+        await tx.query(
+          `UPDATE code_send_queue
+              SET status = 'canceled', error = $2, lease_token = NULL, updated_at = NOW()
+            WHERE code_session_id = $1 AND status IN ('queued', 'sending')`,
+          [run.child_session_id, reason]
+        );
+      }
       // 没有运行快照也可能已经发出，只清理由当前派发确认尚未发送的输入。
       if (this.preparingRuns.has(run.id)) {
         await tx.query(
@@ -1574,9 +1606,11 @@ export class SubagentOrchestrator {
     this.broadcast(updated, updated.parent_session_id);
     // R2/S-B11：单子取消后走同一结算入口，推进下一个子任务或唤醒父会话
     // 不阻塞取消请求：目录准备持锁期间也能先完成取消状态转换
-    void this.dispatchReadyChildren(updated.parent_session_id)
-      .then(() => this.maybeWakeParent(updated.parent_session_id))
-      .catch(() => undefined);
+    if (advanceParent) {
+      void this.dispatchReadyChildren(updated.parent_session_id)
+        .then(() => this.maybeWakeParent(updated.parent_session_id))
+        .catch(() => undefined);
+    }
     return true;
   }
 

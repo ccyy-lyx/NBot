@@ -25,7 +25,7 @@ import {
 } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
-import { bindQueuedRun } from '../services/codeTurnContext.js';
+import { bindQueuedRun, isRetiredCodeRun, retireReplacedCodeRuns } from '../services/codeTurnContext.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -1468,6 +1468,7 @@ export class WorkerHub {
       typeof payload.runId === 'string'
         ? payload.runId.slice(0, 128)
         : null;
+    const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId.slice(0, 64) : null;
     const itemType =
       kind === 'thought'
         ? ('reasoning' as const)
@@ -1636,7 +1637,9 @@ export class WorkerHub {
       if (locked[0].status === 'interrupted_offline') return null;
       if (locked[0].status === 'aborted' && !isTerminal) return null;
       const activeRunId = locked[0].active_run_id ?? null;
-      const runOwnsTurn = !runId || !activeRunId || runId === activeRunId;
+      const runOwnsTurn = !runId || (activeRunId
+        ? runId === activeRunId
+        : !(await isRetiredCodeRun(tx, sessionId, runId, clientMsgId)));
       const terminalApplied = isTerminal && runOwnsTurn;
 
       const existing = await tx.query<{ seq: string | number }>(
@@ -1796,32 +1799,31 @@ export class WorkerHub {
         await tx.query(
           `INSERT INTO code_turn_runs
              (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, current_tool, started_at, ended_at)
-           SELECT $1::uuid, p.worker_node_id, $2::varchar, $6::varchar, $3::varchar, $4::bigint, $5::text, NOW(),
-                  CASE WHEN $3::varchar IN ('done', 'error') THEN NOW() ELSE NULL END
+           SELECT $1::uuid, p.worker_node_id, $2::varchar, $6::varchar, $3::varchar, $4::bigint, $5::text, clock_timestamp(),
+                   CASE WHEN $3::varchar IN ('done', 'error') THEN NOW() ELSE NULL END
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
             WHERE s.id = $1::uuid
            ON CONFLICT (code_session_id, run_id) DO UPDATE
-             SET status = EXCLUDED.status,
+              SET status = CASE
+                    WHEN code_turn_runs.status IN ('done', 'error', 'superseded') THEN code_turn_runs.status
+                    ELSE EXCLUDED.status
+                  END,
                  client_msg_id = COALESCE(EXCLUDED.client_msg_id, code_turn_runs.client_msg_id),
                  last_seq = GREATEST(code_turn_runs.last_seq, EXCLUDED.last_seq),
                  current_tool = COALESCE(EXCLUDED.current_tool, code_turn_runs.current_tool),
-                 ended_at = CASE
-                   WHEN EXCLUDED.status IN ('done', 'error') THEN NOW()
-                   ELSE code_turn_runs.ended_at
-                 END`,
+                  ended_at = COALESCE(code_turn_runs.ended_at, EXCLUDED.ended_at)`,
           [
             sessionId,
             runIdForSnapshot,
             runStatus,
             seq,
             currentTool,
-            typeof payload.clientMsgId === 'string'
-              ? payload.clientMsgId.slice(0, 64)
-              : null,
+            clientMsgId,
           ]
         );
         if (runOwnsTurn) {
+          if (!activeRunId) await retireReplacedCodeRuns(tx, sessionId, runIdForSnapshot);
           await tx.query(
             `UPDATE code_sessions
                 SET active_run_id = CASE
@@ -1834,7 +1836,6 @@ export class WorkerHub {
           );
         }
       }
-      const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null;
       // 终态与队列同事务提交，确保租约对账能看到送达证据。
       const queueItem = isTerminal && clientMsgId && runIdForSnapshot
         ? await this.markQueueItemSent(tx, sessionId, clientMsgId, runIdForSnapshot, null, true)
@@ -2002,7 +2003,6 @@ export class WorkerHub {
       timestamp,
     };
     this.clientHub.broadcastToRole('owner', 'code.stream', dto);
-    const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null;
     if (persisted.queueItem && clientMsgId) {
       this.broadcastQueueSent(sessionId, persisted.queueItem, clientMsgId, runId);
     }
@@ -2108,24 +2108,32 @@ export class WorkerHub {
       const [snapshot] = await tx.query<{ status: string }>(
           `INSERT INTO code_turn_runs
              (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, started_at)
-           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, 'running', 0, NOW()
+           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, 'running', 0, clock_timestamp()
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
             WHERE s.id = $1::uuid
            ON CONFLICT (code_session_id, run_id) DO UPDATE
              SET client_msg_id = COALESCE(EXCLUDED.client_msg_id, code_turn_runs.client_msg_id),
                  status = CASE
-                   WHEN code_turn_runs.status IN ('done', 'error') THEN code_turn_runs.status
+                   WHEN code_turn_runs.status IN ('done', 'error', 'superseded') THEN code_turn_runs.status
                    ELSE EXCLUDED.status
                   END
            RETURNING status`,
           [sessionId, runId, clientMsgId]
       );
-      if (snapshot?.status === 'running') {
-        // 若旧轮终态抢先将会话置空闲，仍由本次已接收的追问接管。
-        if (!(await bindQueuedRun(tx, sessionId, runId))) {
-          throw new Error('Worker 队列回执无法绑定活动轮次，保留在途租约');
-        }
+      const ownership = snapshot?.status === 'running'
+        ? await bindQueuedRun(tx, sessionId, runId, clientMsgId)
+        : 'retired';
+      if (ownership === 'blocked') {
+        throw new Error('Worker 队列回执无法绑定活动轮次，保留在途租约');
+      }
+      if (ownership === 'retired') {
+        // 旧轮回执只确认送达，释放本次领取留下的临时运行态。
+        await tx.query(
+          `UPDATE code_sessions SET status = 'idle', updated_at = NOW()
+            WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
+          [sessionId]
+        );
       }
       return itemId;
     });

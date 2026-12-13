@@ -47,7 +47,7 @@ interface StaleSendingRow extends QueuedSendRow {
 
 interface DeliverySnapshot extends Record<string, unknown> {
   run_id: string;
-  status: 'running' | 'done' | 'error';
+  status: 'running' | 'done' | 'error' | 'superseded';
 }
 
 interface DispatcherLogger {
@@ -300,7 +300,8 @@ export class CodeSendDispatcher {
     );
     if (claimed.outcome !== 'claimed') return claimed.outcome;
 
-    let sentToWorker = false;
+    let transportCalled = false;
+    let transportReturned = false;
     try {
       const payload = await buildCodeRunTurnPayload(this.db, claimed.session, {
         content: claimed.item.content,
@@ -329,8 +330,9 @@ export class CodeSendDispatcher {
         if (!this.isWorkerReady() || claimed.session.worker_node_id !== this.workerHub.getActiveNodeId()) {
           return 'offline';
         }
+        transportCalled = true;
         this.workerHub.sendToWorker('code.run_turn', payload);
-        sentToWorker = true;
+        transportReturned = true;
         return 'dispatched';
       });
       if (typeof outcome === 'object') {
@@ -346,10 +348,11 @@ export class CodeSendDispatcher {
       return outcome;
     } catch (err) {
       // 传输已返回成功时，以回执或快照结算，避免数据库提交异常触发重发。
-      if (sentToWorker) throw err;
+      if (transportReturned) throw err;
       const message =
         err instanceof Error ? redactSensitiveText(err.message).slice(0, 1000) : '派发失败';
-      await this.revertToQueued(claimed.item, message);
+      // 发送前查库异常和连接门禁退让一样，只撤销本次领取并返还额度。
+      await this.revertToQueued(claimed.item, message, !transportCalled);
       return 'failed';
     }
   }
@@ -565,23 +568,25 @@ export class CodeSendDispatcher {
     });
   }
 
-  /** 运行快照必须能绑定活动轮次，已结束快照可以直接结清在途队列。 */
+  /** 仍在执行的轮次须绑定活动槽位，旧轮证据只结清在途队列。 */
   private async findDelivery(tx: DbTx, item: QueuedSendRow & { run_id: string | null }) {
     const [snapshot] = await tx.query<DeliverySnapshot>(
       `SELECT run_id, status FROM code_turn_runs
         WHERE code_session_id = $1 AND (client_msg_id = $2 OR run_id = $3)
-          AND status IN ('running', 'done', 'error')
+           AND status IN ('running', 'done', 'error', 'superseded')
         ORDER BY (run_id IS NOT DISTINCT FROM $3::varchar) DESC, started_at DESC LIMIT 1`,
       [item.code_session_id, item.client_msg_id, item.run_id]
     );
     const runId = snapshot?.run_id ?? item.run_id;
     if (!runId) return null;
-    const terminal = snapshot?.status === 'done' || snapshot?.status === 'error';
-    if (!terminal && !(await bindQueuedRun(tx, item.code_session_id, runId))) {
+    const ownership = snapshot && snapshot.status !== 'running'
+      ? 'retired'
+      : await bindQueuedRun(tx, item.code_session_id, runId, item.client_msg_id);
+    if (ownership === 'blocked') {
       return { runId, sent: false };
     }
     const sent = await this.markSent(tx, item, runId);
-    if (terminal && sent) await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
+    if (ownership === 'retired' && sent) await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
     return { runId, sent };
   }
 

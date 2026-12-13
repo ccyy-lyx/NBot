@@ -336,16 +336,74 @@ export async function buildCodeRunTurnPayload(
   };
 }
 
-/** 调用方先锁会话行；回执与租约对账遵守相同的活动轮次归属。 */
-export async function bindQueuedRun(tx: DbTx, sessionId: string, runId: string): Promise<boolean> {
-  const bound = await tx.query<{ id: string }>(
-    `UPDATE code_sessions
-        SET active_run_id = $2, status = CASE WHEN active_run_id = $2 THEN status ELSE 'running' END,
-            updated_at = NOW()
-      WHERE id = $1 AND (
-        active_run_id = $2 OR (active_run_id IS NULL AND status IN ('running', 'idle', 'failed'))
-      ) RETURNING id`,
+/** 优先按持久化输入顺序比较轮次，旧协议缺输入关联时使用快照起点。 */
+export async function isRetiredCodeRun(
+  tx: DbTx,
+  sessionId: string,
+  runId: string,
+  clientMsgId: string | null
+): Promise<boolean> {
+  const [terminal] = await tx.query<{ retired: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2 AND status = 'superseded'
+    ) OR EXISTS (
+       SELECT 1 FROM code_session_events e
+       LEFT JOIN code_turn_runs finished
+         ON finished.code_session_id = e.code_session_id AND finished.run_id = e.run_id
+       LEFT JOIN code_turn_runs candidate
+         ON candidate.code_session_id = e.code_session_id AND candidate.run_id = $2
+       LEFT JOIN code_messages finished_input
+         ON finished_input.code_session_id = e.code_session_id AND finished_input.client_msg_id = finished.client_msg_id
+       LEFT JOIN code_messages candidate_input
+         ON candidate_input.code_session_id = e.code_session_id
+        AND candidate_input.client_msg_id = COALESCE($3, candidate.client_msg_id)
+      WHERE e.code_session_id = $1 AND e.kind IN ('done', 'error')
+        AND e.payload->>'terminalApplied' = 'true'
+        AND (e.run_id = $2 OR COALESCE(finished_input.created_at, finished.started_at)
+          > COALESCE(candidate_input.created_at, candidate.started_at))
+    ) AS retired`,
+    [sessionId, runId, clientMsgId]
+  );
+  return terminal?.retired === true;
+}
+
+/** 活动轮次接管时持久化替换关系，覆盖后续轮次未发终态就断线的情况。 */
+export async function retireReplacedCodeRuns(tx: DbTx, sessionId: string, runId: string): Promise<void> {
+  await tx.query(
+    `UPDATE code_turn_runs previous
+        SET status = 'superseded', ended_at = COALESCE(previous.ended_at, clock_timestamp())
+       FROM code_turn_runs latest
+       LEFT JOIN code_messages latest_input
+         ON latest_input.code_session_id = latest.code_session_id AND latest_input.client_msg_id = latest.client_msg_id
+      WHERE latest.code_session_id = $1 AND latest.run_id = $2
+        AND previous.code_session_id = latest.code_session_id AND previous.run_id <> latest.run_id
+        AND previous.status = 'running'
+        AND COALESCE((SELECT m.created_at FROM code_messages m
+                       WHERE m.code_session_id = previous.code_session_id AND m.client_msg_id = previous.client_msg_id),
+                     previous.started_at) < COALESCE(latest_input.created_at, latest.started_at)`,
     [sessionId, runId]
   );
-  return bound.length > 0;
+}
+
+/** 调用方先锁会话行。已结束或被替换的轮次只能结清送达。 */
+export async function bindQueuedRun(
+  tx: DbTx,
+  sessionId: string,
+  runId: string,
+  clientMsgId: string
+): Promise<'bound' | 'retired' | 'blocked'> {
+  if (await isRetiredCodeRun(tx, sessionId, runId, clientMsgId)) return 'retired';
+  const [bound] = await tx.query<{ replaced: boolean }>(
+    `UPDATE code_sessions s
+        SET active_run_id = $2, status = CASE WHEN s.active_run_id = $2 THEN s.status ELSE 'running' END,
+            updated_at = NOW()
+       FROM code_sessions old
+      WHERE s.id = $1 AND old.id = s.id AND (
+        s.active_run_id = $2 OR (s.active_run_id IS NULL AND s.status IN ('running', 'idle', 'failed'))
+      ) RETURNING old.active_run_id IS NULL AS replaced`,
+    [sessionId, runId]
+  );
+  if (!bound) return 'blocked';
+  if (bound.replaced) await retireReplacedCodeRuns(tx, sessionId, runId);
+  return 'bound';
 }
