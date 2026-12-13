@@ -17,15 +17,17 @@ function makeInput(content: string) {
 
 function setup(sendCodeMessage: ReturnType<typeof vi.fn>) {
   const onSent = vi.fn();
+  const onQueued = vi.fn();
   const onError = vi.fn();
   const hook = renderHook(() =>
     useCodeSendQueue({
       api: { sendCodeMessage } as unknown as NBotApiClient,
       onSent,
+      onQueued,
       onError,
     })
   );
-  return { ...hook, onSent, onError };
+  return { ...hook, onSent, onQueued, onError };
 }
 
 const okResult = {
@@ -94,6 +96,200 @@ describe('S3 运行中发送队列', () => {
     });
     expect(sendCodeMessage).toHaveBeenCalledTimes(2);
     expect(sendCodeMessage.mock.calls[1][1].content).toBe('第二条');
+  });
+
+  it.each([
+    {
+      queueStatus: 'queued' as const,
+      message: undefined,
+      description: '前一条仍在途且输入尚未落库',
+    },
+    {
+      queueStatus: 'sending' as const,
+      message: { id: 'msg-queued', clientMsgId: 'client-第一条' },
+      description: '输入已落库并等待送达回执',
+    },
+  ])('202 $description 时保留队列直到服务端 sent 回执', async ({ queueStatus, message }) => {
+    const queuedResult = {
+      queued: true,
+      clientMsgId: 'client-第一条',
+      queueStatus,
+      concurrentWarningCount: 1,
+      ...(message ? { message } : {}),
+    } as never;
+    const sendCodeMessage = vi.fn().mockResolvedValue(queuedResult);
+    const { result, onSent, onQueued, onError } = setup(sendCodeMessage);
+
+    act(() => {
+      result.current.enqueue('s1', makeInput('第一条'));
+    });
+    const queueItemId = result.current.bySession['s1'][0].id;
+
+    await act(async () => {
+      await result.current.flush('s1');
+    });
+
+    expect(result.current.bySession['s1']).toHaveLength(1);
+    expect(result.current.bySession['s1'][0]).toMatchObject({
+      id: queueItemId,
+      clientMsgId: 'client-第一条',
+      status: queueStatus,
+      error: undefined,
+      serverManaged: true,
+    });
+    expect(onSent).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onQueued).toHaveBeenCalledTimes(1);
+    expect(onQueued).toHaveBeenCalledWith('s1', queuedResult);
+
+    act(() => {
+      result.current.applyServerStatus('s1', 'client-第一条', 'sent');
+    });
+
+    expect(result.current.bySession['s1']).toEqual([]);
+    expect(onSent).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('sent 回执先于 202 到达时不复活本地队列项', async () => {
+    const sendCodeMessage = vi.fn().mockResolvedValue({
+      queued: true,
+      clientMsgId: 'client-第一条',
+      queueStatus: 'sending',
+      concurrentWarningCount: 1,
+    } as never);
+    const { result, onSent, onError } = setup(sendCodeMessage);
+
+    act(() => {
+      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.applyServerStatus('s1', 'client-第一条', 'sent');
+    });
+
+    await act(async () => {
+      await result.current.flush('s1');
+    });
+
+    expect(result.current.bySession['s1']).toEqual([]);
+    expect(onSent).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { terminal: 'sent' as const, stale: 'sending' as const },
+    { terminal: 'canceled' as const, stale: 'queued' as const },
+  ])('$terminal 后到达旧 $stale 事件时，迟到的 202 不复活队列项', async ({ terminal, stale }) => {
+    const sendCodeMessage = vi.fn().mockResolvedValue({
+      queued: true,
+      clientMsgId: 'client-第一条',
+      queueStatus: 'sending',
+      concurrentWarningCount: 1,
+    } as never);
+    const { result, onSent, onError } = setup(sendCodeMessage);
+    const input = makeInput('第一条');
+
+    act(() => {
+      result.current.enqueue('s1', input);
+    });
+    act(() => {
+      result.current.applyServerStatus('s1', 'client-第一条', terminal);
+      result.current.applyServerStatus('s1', 'client-第一条', stale);
+    });
+
+    await act(async () => {
+      await result.current.flush('s1');
+    });
+
+    expect(result.current.bySession['s1']).toEqual([]);
+    expect(onSent).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(terminal === 'canceled' ? 1 : 0);
+
+    if (terminal === 'canceled') {
+      act(() => {
+        result.current.retainServerQueued('s1', input, 'queued');
+      });
+      expect(result.current.bySession['s1']).toEqual([]);
+    }
+  });
+
+  it('Hub 拒绝删除 sending 项时保留本地任务，刷新后确认可删除项已移除', async () => {
+    let serverStatus: 'sending' | 'queued' | 'sent' = 'sending';
+    const sendCodeMessage = vi.fn();
+    const api = {
+      sendCodeMessage,
+      listCodeSendQueue: vi.fn(async () => ({
+        items: serverStatus === 'sent'
+          ? []
+          : [{
+              id: 'server-item-1',
+              clientMsgId: 'client-第一条',
+              content: '第一条',
+              workflowSkill: 'auto',
+              attachments: [],
+              status: serverStatus,
+              createdAt: '2026-12-13T00:00:00.000Z',
+            }],
+      })),
+      listCodeMessages: vi.fn(async () => ({
+        items: serverStatus === 'sent'
+          ? [{
+              id: 'message-1',
+              clientMsgId: 'client-第一条',
+              senderType: 'owner',
+              content: '第一条',
+            }]
+          : [],
+      })),
+      deleteCodeSendQueueItem: vi.fn(async () => ({ deletedId: 'server-item-1' })),
+    } as unknown as NBotApiClient;
+    const onSent = vi.fn();
+    const onError = vi.fn();
+    const { result } = renderHook(() =>
+      useCodeSendQueue({ api, onSent, onError })
+    );
+
+    act(() => {
+      result.current.enqueue('s1', makeInput('第一条'));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    act(() => {
+      result.current.retainServerQueued('s1', makeInput('第一条'), 'sending');
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const retainedItem = result.current.bySession['s1'][0];
+    expect(retainedItem.serverId).toBe('server-item-1');
+
+    act(() => {
+      result.current.remove('s1', retainedItem.id);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.bySession['s1']).toHaveLength(1);
+    expect(result.current.bySession['s1'][0].status).toBe('sending');
+
+    serverStatus = 'queued';
+    act(() => {
+      result.current.applyServerStatus('s1', 'client-第一条', 'queued');
+    });
+    expect(result.current.bySession['s1'][0].status).toBe('queued');
+
+    serverStatus = 'sent';
+    act(() => {
+      result.current.remove('s1', retainedItem.id);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.bySession['s1']).toEqual([]);
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it('队首发送失败保留原位并暂停；重试只重发队首，不跳过', async () => {

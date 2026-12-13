@@ -20,6 +20,8 @@ export interface QueuedCodeSend {
   workflowSkill: WorkflowSkillId;
   createdAt: string;
   status: QueuedCodeSendStatus;
+  /** /messages 202 已由 Hub 持久化，后续推进与回执由服务端负责。 */
+  serverManaged?: boolean;
   error?: string;
 }
 
@@ -77,7 +79,9 @@ export function headQueuedCodeSend(
 export function updateQueuedCodeSend(
   list: QueuedCodeSend[],
   id: string,
-  patch: Partial<Pick<QueuedCodeSend, 'status' | 'error' | 'serverId'>>
+  patch: Partial<
+    Pick<QueuedCodeSend, 'status' | 'error' | 'serverId' | 'serverManaged'>
+  >
 ): QueuedCodeSend[] {
   return list.map((item) =>
     item.id === id ? { ...item, ...patch, error: patch.error } : item

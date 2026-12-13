@@ -39,20 +39,20 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | S1 | M1 派活服务 | 抽出派活服务 + 原子领取 + 入队/终态自动推进 | server / worker | — | 会话空闲时入队立即开始；运行中入队，A 结束后 B 自动开始；关闭所有前端也能推进；双端并发只执行一次 | 自测通过 | 2026-12-12；`codeSendDispatcher.test.ts` 9/9、`codeSendQueueAck.test.ts` 1/1、`codeSendQueueAutoDispatch.test.ts` 1/1；typecheck/eslint 通过 |
 | S2 | M2 恢复 | Worker 回执提前 + 租约对账 + 重启补派 | server / worker | S1 | Hub 重启或回执丢失后，队列项自动恢复；连续失败 3 次取消并提示 | 自测通过 | 2026-12-12；`codeSendDispatcher.test.ts` 9/9（含租约/取消/快照）；`packages/worker/tests` 165/165；typecheck/eslint 通过 |
-| S3 | M3 前端兼容 | 消费 `code.queue.updated` + 本地队列收口 | web | S1 | 派发成功/取消后排队条自动消失；取消有原因提示；刷新不重复 | 自测通过 | 2026-12-12；`codeSendQueue.test.tsx` 7/7；`apps/web/tests` 315/315；typecheck/eslint 通过 |
+| S3 | M3 前端兼容 | 消费 `code.queue.updated` + 本地队列收口 | web | S1 | 派发成功/取消后排队条自动消失；取消有原因提示；刷新不重复 | 待人工测试 | 2026-12-13 R8 第二轮前端对接；HTTP 202 `queued/sending` 状态、乱序回执与消息字段已适配；`codeSendQueue.test.tsx` 13/13、`codeSubagentPanel.test.tsx` 6/6；typecheck/lint/build 通过 |
 | S4 | M4 收尾 | 全量回归 + 交付说明 + 人工验收清单 | 全仓 | S1–S3 | 全量通过；04 与总账同步；人工验收项列清 | 待人工测试 | 2026-12-12；`04-NBot-Hub队列自动派活-交付说明.md`、`待人工测试清单.md` J 节；全量 634/634；typecheck/lint/build 通过 |
 
 ### 2.2 断点续跑记录
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | S1–S4 已完成；全量 634/634，进入人工验收 |
-| 当前验收状态 | `待人工测试`（S4）；人工点检通过后再标 `已验收` |
+| 最近停机模块与切片 | S1–S2 已完成；S3 前端已完成 R8 第二轮 HTTP 202 联动，等待人工点检；S4 收尾仍待人工验收 |
+| 当前验收状态 | `待人工测试`（S3 前端 R8 第二轮、S4）；人工点检通过后再标 `已验收` |
 | 当前关联审查报告状态 | `未触发`（建议下一步运行 `wf-review`） |
-| 本轮改动摘要与人工前置项 | Hub 派活服务、原子领取、终态/上线补派、Worker 回执提前、租约与取消、前端 `code.queue.updated` 收口；真实双端并发/重启/掉线待人工点检 |
+| 本轮改动摘要与人工前置项 | Hub 派活服务、原子领取、终态/上线补派、Worker 回执提前、租约与取消、前端 `code.queue.updated` 收口，以及 R8 第二轮 `POST /messages` HTTP 202 适配；同轮真实双端并发/重启/掉线待人工点检 |
 | 已启用外部降级占位 / 遗留说明 | 无数据库迁移；取消复用 `canceled`；Worker 内存 agy 队列语义不变 |
 | 下一轮续跑入口 | `S4 人工验收` / `wf-review` |
-| 更新日期 | 2026-12-12 |
+| 更新日期 | 2026-12-13 |
 
 ---
 
@@ -200,4 +200,5 @@
 | 2026-12-12 | S1 | 已抽出 `CodeSendDispatcher` 与 `codeTurnContext`；会话行锁 + 原子领取；入队、轮次终态、Worker 上线自动补派；`/messages` dedupe 分支不再重派 `sending`；`codeSendDispatcher.test.ts` 9/9、`codeSendQueueAck.test.ts` 1/1、`codeSendQueueAutoDispatch.test.ts` 1/1；server 54 文件 / 152 用例通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S2 | Worker `code.queue_ack` 提前到 `sessionManager.ensure()` 之前；新增 90 秒租约、30 秒对账、3 次重试上限、超限取消与系统提示、无运行 running 会话恢复 idle；`codeSendDispatcher.test.ts` 9/9；worker 27 文件 / 165 用例通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S3 | Web 消费 `code.queue.updated`：`sent/canceled` 移除本地项、`canceled` 提示原因、`sending/queued` 更新状态；`codeSendQueue.test.tsx` 7/7；web 58 文件 / 315 用例通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
+| 2026-12-13 | S3 | 前端 `sendCodeMessage` 对齐 `CodeSendMessageQueuedDto` 联合类型；收到 HTTP 202 时保留同一 `clientMsgId` 队列项、清除旧错误并等待 `code.queue.updated`，带 `message` 时按消息 ID 去重显示；终态对抗乱序状态事件；Hub 队列删除后读回队列与消息确认结果 | 后端已验收的 `/messages` 202 契约不变；仅按契约适配前端 | `仅记录(不改契约)` |
 | — | — | — | — | — |

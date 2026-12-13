@@ -34,6 +34,7 @@ import {
   type CodeAgentActivityDto,
   type CodeAttachmentMetaDto,
   type CodeMessageDto,
+  type CodeSendMessageQueuedDto,
   type CodeMcpAuditDto,
   type CodeMcpPolicyDto,
   type CodeMcpPolicyUpdateReq,
@@ -107,6 +108,15 @@ import {
   type WorkflowBundleDto,
   type WorkflowUpgradeReport,
 } from '@nbot/shared';
+
+export type CodeSendMessageResult =
+  | {
+      message: CodeMessageDto;
+      workflowSkill?: string;
+      concurrentWarningCount: number;
+      deduplicated?: boolean;
+    }
+  | CodeSendMessageQueuedDto;
 
 const DEFAULT_TIMEOUT_MS = 30000;
 
@@ -1115,13 +1125,8 @@ export class NBotApiClient {
   public sendCodeMessage(
     sessionId: string,
     body: CodeSendMessageReq
-  ): Promise<{
-    message: CodeMessageDto;
-    workflowSkill?: string;
-    concurrentWarningCount: number;
-    deduplicated?: boolean;
-  }> {
-    return this.request(`/api/v1/code/sessions/${sessionId}/messages`, {
+  ): Promise<CodeSendMessageResult> {
+    return this.request<CodeSendMessageResult>(`/api/v1/code/sessions/${sessionId}/messages`, {
       method: 'POST',
       body: JSON.stringify(body),
     });

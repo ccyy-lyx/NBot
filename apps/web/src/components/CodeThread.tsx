@@ -1401,7 +1401,7 @@ export function CodeThread({
             </div>
           )}
 
-          {/* 排队列表：只存在前端内存，刷新会丢失；失败任务不自动重投 */}
+          {/* 排队列表：Hub 持久化项等待服务端回执，失败任务不自动重投 */}
           {queuedSends.length > 0 && (
             <div className="px-4 pt-2" aria-label="排队中的任务">
               <div
@@ -1416,21 +1416,26 @@ export function CodeThread({
                     排队 {queuedSends.length} 条
                   </span>
                   <span style={{ color: 'var(--muted)' }}>
-                    当前轮次结束后自动发送，刷新页面会丢失
+                    {queuedSends[0]?.serverManaged
+                      ? '由 Hub 保存，等待送达确认'
+                      : '当前轮次结束后自动发送'}
                   </span>
-                  {!isRunning && !isWaitingSubagent && onFlushQueued && (
-                    <button
-                      type="button"
-                      onClick={onFlushQueued}
-                      className="ml-auto px-2 py-0.5 rounded-full border text-[10.5px] font-semibold cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--subtle-bg)',
-                        borderColor: 'var(--border)',
-                        color: 'var(--text)',
-                      }}
-                    >
-                      继续发送队首
-                    </button>
+                  {!isRunning &&
+                    !isWaitingSubagent &&
+                    onFlushQueued &&
+                    !queuedSends[0]?.serverManaged && (
+                      <button
+                        type="button"
+                        onClick={onFlushQueued}
+                        className="ml-auto px-2 py-0.5 rounded-full border text-[10.5px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--subtle-bg)',
+                          borderColor: 'var(--border)',
+                          color: 'var(--text)',
+                        }}
+                      >
+                        继续发送队首
+                      </button>
                   )}
                 </div>
                 {queuedSends.map((item) => (
@@ -1445,14 +1450,23 @@ export function CodeThread({
                       {(item.content ?? '').split(/\r?\n/)[0].slice(0, 60)}
                     </span>
                     {item.status === 'sending' && (
-                      <span style={{ color: 'var(--muted)' }}>发送中…</span>
+                      <span style={{ color: 'var(--muted)' }}>
+                        {item.serverManaged ? '等待回执…' : '发送中…'}
+                      </span>
+                    )}
+                    {item.status === 'queued' && item.serverManaged && (
+                      <span style={{ color: 'var(--muted)' }}>
+                        等待派发…
+                      </span>
                     )}
                     {item.status === 'failed' && (
                       <span style={{ color: 'var(--red)' }}>
                         发送失败：{item.error ?? '请重试'}
                       </span>
                     )}
-                    {onRemoveQueued && (
+                    {onRemoveQueued &&
+                      (!item.serverManaged ||
+                        (item.serverId && item.status !== 'sending')) && (
                       <button
                         type="button"
                         aria-label={`删除排队任务 ${(item.content ?? '')

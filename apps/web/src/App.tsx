@@ -1346,13 +1346,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
       skill: WorkflowSkillId
     ) => {
       // 旧服务端/异常响应可能缺少 message；不要往消息流塞 undefined 污染渲染。
-      if (!res?.message?.id) return;
+      if (!('message' in res) || !res.message?.id) return;
+      const message = res.message;
       setCodeMessagesBySession((prev) => {
         const list = prev[targetSid] ?? [];
-        if (list.some((m) => m.id === res.message.id)) return prev;
-        return { ...prev, [targetSid]: [...list, res.message] };
+        if (list.some((m) => m.id === message.id)) return prev;
+        return { ...prev, [targetSid]: [...list, message] };
       });
-      const clientMsgId = res.message.clientMsgId;
+      const clientMsgId = message.clientMsgId;
       const startVersion = clientMsgId
         ? codeSendStartVersionsRef.current[targetSid]?.[clientMsgId]
         : undefined;
@@ -1406,6 +1407,23 @@ export function AppContent({ initialPath }: AppRouterProps) {
       );
     },
     [api, showToast]
+  );
+
+  /** 队列响应可带已落库消息，但不能改变会话运行状态；按消息 ID 去重。 */
+  const applyCodeQueuedMessage = useCallback(
+    (
+      targetSid: string,
+      res: Extract<Awaited<ReturnType<NBotApiClient['sendCodeMessage']>>, { queued: true }>
+    ) => {
+      const message = res.message;
+      if (!message?.id) return;
+      setCodeMessagesBySession((prev) => {
+        const list = prev[targetSid] ?? [];
+        if (list.some((existing) => existing.id === message.id)) return prev;
+        return { ...prev, [targetSid]: [...list, message] };
+      });
+    },
+    []
   );
 
   const handleQueueSendError = useCallback(
@@ -1645,8 +1663,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const codeSendQueue = useCodeSendQueue({
     api,
     onSent: applyCodeSendSuccess,
+    onQueued: applyCodeQueuedMessage,
     onError: handleQueueSendError,
   });
+  const retainServerQueuedCodeSend = codeSendQueue.retainServerQueued;
   // 事件订阅只依赖稳定的 flush 函数与队列快照，避免每次渲染重连 WS
   const {
     flush: flushQueuedCodeSend,
@@ -1768,7 +1788,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
           workflowSkill: params.workflowSkill,
           clientMsgId: params.clientMsgId,
         });
-        applyCodeSendSuccess(created.id, res, params.workflowSkill);
+        if ('queued' in res && res.queued === true) {
+          rollbackSend();
+          retainServerQueuedCodeSend(
+            created.id,
+            {
+              content: params.content,
+              clientMsgId: params.clientMsgId,
+              workflowSkill: params.workflowSkill,
+            },
+            res.queueStatus
+          );
+          applyCodeQueuedMessage(created.id, res);
+        } else {
+          applyCodeSendSuccess(created.id, res, params.workflowSkill);
+        }
         await refreshCodeWorkspace();
       } catch (err) {
         rollbackSend();
@@ -1781,7 +1815,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }));
       }
     },
-    [api, navigate, refreshCodeWorkspace, applyCodeSendSuccess, beginDirectCodeSend]
+    [
+      api,
+      navigate,
+      refreshCodeWorkspace,
+      applyCodeSendSuccess,
+      applyCodeQueuedMessage,
+      retainServerQueuedCodeSend,
+      beginDirectCodeSend,
+    ]
   );
 
   // 仅在 userId 真实变化（登出或切号）时清空全部用户态缓存；同账号静默续期/冷启动核验绝不误清草稿与流式回复
@@ -3647,7 +3689,22 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     clientMsgId,
                     attachments,
                   });
-                  applyCodeSendSuccess(sid, res, activeSkill);
+                  if ('queued' in res && res.queued === true) {
+                    rollbackSend();
+                    retainServerQueuedCodeSend(
+                      sid,
+                      {
+                        content,
+                        workflowSkill: activeSkill,
+                        clientMsgId,
+                        attachments,
+                      },
+                      res.queueStatus
+                    );
+                    applyCodeQueuedMessage(sid, res);
+                  } else {
+                    applyCodeSendSuccess(sid, res, activeSkill);
+                  }
                 } catch (err) {
                   rollbackSend();
                   setCodeErrorBySession((prev) => ({
@@ -3698,11 +3755,27 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     clientMsgId,
                     attachments: lastUserMessage.attachments,
                   });
-                  applyCodeSendSuccess(sid, res, retrySkill);
-                  showToast(
-                    '已重新发送任务',
-                    '会按原任务重新执行；已执行的操作不会自动撤销'
-                  );
+                  if ('queued' in res && res.queued === true) {
+                    rollbackSend();
+                    retainServerQueuedCodeSend(
+                      sid,
+                      {
+                        content: lastUserMessage.content,
+                        workflowSkill: retrySkill,
+                        clientMsgId,
+                        attachments: lastUserMessage.attachments,
+                      },
+                      res.queueStatus
+                    );
+                    applyCodeQueuedMessage(sid, res);
+                    showToast('任务已排队', '送达确认后会自动开始');
+                  } else {
+                    applyCodeSendSuccess(sid, res, retrySkill);
+                    showToast(
+                      '已重新发送任务',
+                      '会按原任务重新执行；已执行的操作不会自动撤销'
+                    );
+                  }
                 } catch (err) {
                   rollbackSend();
                   const message =
