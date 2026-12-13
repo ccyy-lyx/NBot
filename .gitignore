@@ -21,6 +21,8 @@ coverage/
 # 本地运行时数据与临时目录
 data/
 tmp/
+# .tmp/ 是 Windows 构建绕行目录（TEMP/TMP 指到这里），用完必须清空内容
+.tmp/
 .nbot-data/
 
 # 桌面端与移动端原生构建产物
