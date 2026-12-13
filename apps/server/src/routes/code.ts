@@ -31,6 +31,7 @@ import {
   type CodeContextScanDto,
   type CodeMcpAuditDto,
   type CodeMessageDto,
+  type CodeSendMessageQueuedDto,
   type CodeMessageEventItem,
   type CodeModelOptionSelection,
   type CodeModelPreferencesDto,
@@ -3538,16 +3539,6 @@ export function registerCodeRoutes(
       UuidSchema.parse(id);
       const body = CodeSendMessageReqSchema.parse(request.body);
 
-      // 离线硬拦截：电脑不在线立刻返 409 WORKER_OFFLINE，绝不悄悄入库或排队
-      if (!workerHub.isOnline()) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Primary development worker is offline; command rejected',
-          userMessage: '主力电脑离线，请先开机连接',
-        });
-      }
-
       const trimmed = body.content.trim();
       const attachments = body.attachments ?? [];
       if (trimmed.length === 0 && attachments.length === 0) {
@@ -3593,74 +3584,9 @@ export function registerCodeRoutes(
         });
       }
       assertActiveInstallOwns(session.worker_node_id, '会话');
-      if (session.stop_requested_at) {
-        const stopAt = new Date(session.stop_requested_at).getTime();
-        if (Number.isFinite(stopAt) && Date.now() - stopAt < 15_000) {
-          throw new AppError({
-            statusCode: 409,
-            code: ErrorCode.SESSION_BUSY,
-            message: `Session ${id} is stopping`,
-            userMessage: '当前任务正在停止，请稍候 15 秒后再发送',
-          });
-        }
-      }
-      // B2-4：恢复未完成时禁止直接开新一轮，必须先确认/重试/放弃
-      if (
-        session.recovery_status === 'pending' ||
-        session.recovery_status === 'recovering' ||
-        session.recovery_status === 'recovery_blocked' ||
-        session.recovery_status === 'recovery_failed' ||
-        session.recovery_status === 'reset_required'
-      ) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.SESSION_BUSY,
-          message: `Session ${id} native recovery is not resolved`,
-          userMessage:
-            '上次原生会话尚未恢复完成，请先确认继续、重试恢复或放弃后新建会话',
-        });
-      }
-      // B2-1：等待子任务时不允许直接开新一轮；新消息应进入排队，等父会话唤醒后再派发
-      if (session.status === 'waiting_subagent') {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.SESSION_BUSY,
-          message: `Session ${id} is waiting for subagents`,
-          userMessage: '当前正在等待子任务完成；新消息会进入排队，请稍后发送',
-        });
-      }
-      // R2：worktree 创建/清理互斥期间禁止开新一轮
-      if (session.worktree_status === 'creating') {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.SESSION_BUSY,
-          message: `Session ${id} worktree is busy`,
-          userMessage: '隔离目录正在创建或清理，请稍后再发送',
-        });
-      }
 
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
-
-      // M1 S8：存在待回答提问时，普通消息/插话先定位提问卡，避免把回答当普通消息消费。
-      const pendingQuestionRows = await dbContext.query<{
-        id: string;
-        title: string | null;
-      }>(
-        `SELECT id, title FROM code_questions
-          WHERE code_session_id = $1 AND status = 'pending'
-          ORDER BY created_at ASC LIMIT 1`,
-        [id]
-      );
-      const pendingQuestion = pendingQuestionRows[0];
-      if (pendingQuestion) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.PENDING_QUESTION,
-          message: `Session ${id} has pending question ${pendingQuestion.id}`,
-          userMessage: `请先回答助手提问「${pendingQuestion.title ?? '待回答'}」后再发送`,
-        });
-      }
 
       // B2-5：与 Hub 派活服务使用同一把会话行锁，避免两端同时判定“由我派发”
       const handoffSummary = await loadHandoffSummary(dbContext, id);
@@ -3690,6 +3616,23 @@ export function registerCodeRoutes(
             code: ErrorCode.NOT_FOUND,
             message: `Code session ${id} not found`,
             userMessage: '未找到该 Code 会话',
+          });
+        }
+        // 已入队的请求查询队列状态，复用 Hub 派发的恢复、忙碌与授权门禁。
+        if (options.dispatcher) {
+          const [queued] = await tx.query<{ status: string }>(
+            `SELECT status FROM code_send_queue
+              WHERE code_session_id = $1 AND client_msg_id = $2`,
+            [id, body.clientMsgId]
+          );
+          if (queued) return { queued: true as const, status: queued.status };
+        }
+        if (!workerHub.isOnline()) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.WORKER_OFFLINE,
+            message: 'Primary development worker is offline; command rejected',
+            userMessage: '主力电脑离线，请先开机连接',
           });
         }
         const recoveryGate =
@@ -3740,15 +3683,20 @@ export function registerCodeRoutes(
             });
           }
         }
-        // Web 刷新本地队列也走 /messages，已有队列项只能由 Hub 按队首顺序领取。
-        if (options.dispatcher) {
-          const [queued] = await tx.query<{ status: string }>(
-            `SELECT status FROM code_send_queue
-              WHERE code_session_id = $1 AND client_msg_id = $2
-                AND status IN ('queued', 'sending')`,
-            [id, body.clientMsgId]
-          );
-          if (queued) return { queued: true as const, status: queued.status };
+        // 有待回答提问时，普通消息先定位提问卡。
+        const [pendingQuestion] = await tx.query<{ id: string; title: string | null }>(
+          `SELECT id, title FROM code_questions
+            WHERE code_session_id = $1 AND status = 'pending'
+            ORDER BY created_at ASC LIMIT 1`,
+          [id]
+        );
+        if (pendingQuestion) {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.PENDING_QUESTION,
+            message: `Session ${id} has pending question ${pendingQuestion.id}`,
+            userMessage: `请先回答助手提问「${pendingQuestion.title ?? '待回答'}」后再发送`,
+          });
         }
         const inserted = await tx.query<CodeMessageRow & Record<string, unknown>>(
           `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments, client_msg_id)
@@ -3799,23 +3747,38 @@ export function registerCodeRoutes(
       const concurrentWarningCount = Number(activeCountRows[0]?.cnt ?? 1);
 
       if ('queued' in txResult) {
-        if (txResult.status === 'queued') await options.dispatcher?.dispatchNext(id);
-        const [message] = await dbContext.query<CodeMessageRow & Record<string, unknown>>(
-          `SELECT id, code_session_id, sender_type, workflow_skill, workflow_mode, content,
-                  events_json, attachments, client_msg_id, created_at
-             FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2`,
+        const dispatchOutcome = txResult.status === 'queued'
+          ? await options.dispatcher?.dispatchNext(id)
+          : undefined;
+        const [current] = await dbContext.query<CodeMessageRow & Record<string, unknown> & { queue_status: string }>(
+          `SELECT q.status AS queue_status, m.id, m.code_session_id, m.sender_type,
+                  m.workflow_skill, m.workflow_mode, m.content, m.events_json,
+                  m.attachments, m.client_msg_id, m.created_at
+             FROM code_send_queue q
+             LEFT JOIN code_messages m ON m.code_session_id = q.code_session_id
+                                      AND m.client_msg_id = q.client_msg_id
+            WHERE q.code_session_id = $1 AND q.client_msg_id = $2`,
           [id, body.clientMsgId]
         );
-        if (!message) {
+        if (current?.queue_status === 'queued' || current?.queue_status === 'sending') {
+          return reply.status(202).send(createSuccess<CodeSendMessageQueuedDto>({
+            queued: true,
+            clientMsgId: body.clientMsgId,
+            queueStatus: current.queue_status,
+            concurrentWarningCount,
+            ...(current.id ? { message: toMessageDto(current) } : {}),
+          }));
+        }
+        if (current?.queue_status !== 'sent' || !current.id) {
           throw new AppError({
             statusCode: 409,
             code: ErrorCode.SESSION_BUSY,
-            message: `Session ${id} queue item is still waiting`,
-            userMessage: '此消息仍在排队，电脑空闲后会自动发送',
+            message: `Session ${id} queue item is ${current?.queue_status ?? 'missing'} after dispatch ${dispatchOutcome ?? 'check'}`,
+            userMessage: '该排队消息已取消或移除，请刷新队列后重试',
           });
         }
         return reply.status(200).send(createSuccess({
-          message: toMessageDto(message),
+          message: toMessageDto(current),
           deduplicated: true,
           concurrentWarningCount,
         }));

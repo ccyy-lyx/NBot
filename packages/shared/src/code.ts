@@ -851,6 +851,15 @@ export interface CodeMessageDto {
   createdAt: string;
 }
 
+/** POST /messages 返回 202 时，输入仍在 Hub 队列等待送达确认。 */
+export interface CodeSendMessageQueuedDto {
+  queued: true;
+  clientMsgId: string;
+  queueStatus: 'queued' | 'sending';
+  concurrentWarningCount: number;
+  message?: CodeMessageDto;
+}
+
 /** Code 敏感操作审批单展示结构 */
 export interface CodeApprovalDto {
   id: string;

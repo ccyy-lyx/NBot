@@ -25,6 +25,7 @@ import {
 } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
+import { bindQueuedRun } from '../services/codeTurnContext.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -1074,7 +1075,7 @@ export class WorkerHub {
       await this.hooks.onWorkerOnline?.();
     } catch (err) {
       this.logger.warn(
-        { err: err instanceof Error ? err.message : String(err) },
+        { errorDetail: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
         'Worker 上线对账失败'
       );
       return;
@@ -1634,6 +1635,9 @@ export class WorkerHub {
       // 宽限超时后会话已标中断：丢弃迟到的非终态补发事件；用户主动中止时只保留终态说明。
       if (locked[0].status === 'interrupted_offline') return null;
       if (locked[0].status === 'aborted' && !isTerminal) return null;
+      const activeRunId = locked[0].active_run_id ?? null;
+      const runOwnsTurn = !runId || !activeRunId || runId === activeRunId;
+      const terminalApplied = isTerminal && runOwnsTurn;
 
       const existing = await tx.query<{ seq: string | number }>(
         `SELECT seq FROM code_session_events
@@ -1658,6 +1662,7 @@ export class WorkerHub {
             | undefined) ?? {}),
           content: finalText,
           contentKind,
+          ...(isTerminal ? { terminalApplied } : {}),
           ...(finalCapped.truncated
             ? {
                 truncated: true,
@@ -1743,12 +1748,6 @@ export class WorkerHub {
       }
 
       // E-B06：终态副作用必须同时满足「事件首次应用」且「归属当前活动轮次」
-      const incomingRunId = runId;
-      const activeRunId = locked[0].active_run_id ?? null;
-      const runOwnsTurn =
-        !incomingRunId || !activeRunId || incomingRunId === activeRunId;
-      const terminalApplied = isTerminal && runOwnsTurn;
-
       if (terminalApplied) {
         const nextStatus = locked[0].stop_requested_at
           ? 'aborted'
@@ -2124,13 +2123,9 @@ export class WorkerHub {
       );
       if (snapshot?.status === 'running') {
         // 若旧轮终态抢先将会话置空闲，仍由本次已接收的追问接管。
-        await tx.query(
-            `UPDATE code_sessions
-                SET active_run_id = $2, status = 'running', updated_at = NOW()
-              WHERE id = $1 AND active_run_id IS NULL
-                AND status IN ('running', 'idle', 'failed')`,
-            [sessionId, runId]
-        );
+        if (!(await bindQueuedRun(tx, sessionId, runId))) {
+          throw new Error('Worker 队列回执无法绑定活动轮次，保留在途租约');
+        }
       }
       return itemId;
     });

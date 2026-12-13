@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildDefaultCapabilities,
   createWorkerRuntime,
@@ -28,12 +28,21 @@ async function waitFor<T>(
 }
 
 describe('M1 S14 发送队列 Worker 回执', () => {
+  let tmpBase: string;
+  beforeEach(() => {
+    tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-m1s14-'));
+    vi.stubEnv('NBOT_HOME', path.join(tmpBase, 'home'));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
+  });
   const testMasterKey = 'nbot-m1s14-test-master-key-32bytes!';
   const testJwtSecret = 'nbot-m1s14-test-jwt-secret-32bytes!';
   const testWorkerToken = 'nbot-m1s14-worker-token-2026!';
 
   it('队列项派发后由 Worker ack 置为 sent，并记录 runId', async () => {
-    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-m1s14-'));
+    expect(process.env.NBOT_HOME).toBe(path.join(tmpBase, 'home'));
     const demoRepo = path.join(tmpBase, 'demo-repo');
     fs.mkdirSync(demoRepo, { recursive: true });
 

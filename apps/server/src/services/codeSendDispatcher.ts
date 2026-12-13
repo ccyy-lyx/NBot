@@ -6,9 +6,11 @@
  * 3) sending 租约与重试上限，避免回执丢失导致永久卡住或无限重发。
  */
 import type { CodeAttachmentMetaDto } from '@nbot/shared';
+import { redactSensitiveText } from '@nbot/shared';
 import type { WorkflowSkillId } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import {
+  bindQueuedRun,
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
   loadHandoffSummary,
@@ -41,6 +43,11 @@ interface StaleSendingRow extends QueuedSendRow {
   run_id: string | null;
   last_attempt_at: Date | string | null;
   lease_version: number | string;
+}
+
+interface DeliverySnapshot extends Record<string, unknown> {
+  run_id: string;
+  status: 'running' | 'done' | 'error';
 }
 
 interface DispatcherLogger {
@@ -227,62 +234,18 @@ export class CodeSendDispatcher {
       );
       const retrySessions = new Set<string>();
       for (const row of rows) {
-        if (row.run_id) {
-          const updated = await this.markSent(
-            row.id,
-            row.run_id,
-            row.lease_token ?? null,
-            row.client_msg_id,
-            row.code_session_id
-          );
-          result.sent += updated ? 1 : 0;
-          if (updated) this.broadcast({ ...row, run_id: row.run_id }, 'sent', null);
-          continue;
-        }
-        // R1：只按同一 clientMsgId 的运行快照对账，禁止再按同会话时间窗猜测
-        const runRows = await this.db.query<{ run_id: string }>(
-          `SELECT run_id FROM code_turn_runs
-            WHERE code_session_id = $1 AND client_msg_id = $2
-              AND status IN ('running', 'done', 'error')
-            ORDER BY started_at DESC
-            LIMIT 1`,
-          [row.code_session_id, row.client_msg_id]
-        );
-        if (runRows[0]) {
-          const updated = await this.markSent(
-            row.id,
-            runRows[0].run_id,
-            row.lease_token ?? null,
-            row.client_msg_id,
-            row.code_session_id
-          );
-          result.sent += updated ? 1 : 0;
-          if (updated) {
-            this.broadcast(
-              { ...row, run_id: runRows[0].run_id },
-              'sent',
-              null
-            );
-          }
-          continue;
-        }
-        const attempts = Number(row.attempts ?? 0);
         // R5/0044：升级前旧格式在途项无法证明未执行，绝不自动重派
-        if (!row.lease_token && Number(row.lease_version ?? 0) === 0) {
-          const canceled = await this.cancelItem(
-            row,
-            '升级前在途排队任务执行结果未知，已暂停自动重发，请确认后重发'
-          );
-          result.canceled += canceled ? 1 : 0;
-          continue;
-        }
-        if (attempts >= this.maxAttempts) {
-          const canceled = await this.cancelItem(row);
-          result.canceled += canceled ? 1 : 0;
-          continue;
-        }
-        const requeued = await this.requeueItem(row);
-        if (requeued) {
+        const legacy = !row.lease_token && Number(row.lease_version ?? 0) === 0;
+        const outcome = await this.reconcileSendingItem(row, legacy || Number(row.attempts) >= this.maxAttempts);
+        if (outcome?.status === 'sent') {
+          result.sent += 1;
+          this.broadcast({ ...row, run_id: outcome.runId }, 'sent', null);
+        } else if (outcome?.status === 'canceled') {
+          result.canceled += 1;
+          await this.notifyCanceled(row, legacy
+            ? '升级前在途排队任务执行结果未知，已暂停自动重发，请确认后重发'
+            : QUEUE_CANCEL_NOTICE);
+        } else if (outcome?.status === 'queued') {
           result.retried += 1;
           retrySessions.add(row.code_session_id);
           this.broadcast(row, 'queued', null);
@@ -337,6 +300,7 @@ export class CodeSendDispatcher {
     );
     if (claimed.outcome !== 'claimed') return claimed.outcome;
 
+    let sentToWorker = false;
     try {
       const payload = await buildCodeRunTurnPayload(this.db, claimed.session, {
         content: claimed.item.content,
@@ -351,17 +315,40 @@ export class CodeSendDispatcher {
           claimed.item.client_msg_id
         ),
       });
-      // 构造载荷期间连接可能已切换，发送前再次核对上线对账和安装归属。
-      if (!this.isWorkerReady() || claimed.session.worker_node_id !== this.workerHub.getActiveNodeId()) {
-        await this.revertToQueued(claimed.item, 'Worker 连接已变化，等待补派');
+      const outcome = await this.db.withTransaction(async (tx) => {
+        // 与终态和回执共用会话锁，确认旧领取仍有效后才同步调用传输。
+        await this.lockSession(tx, sessionId);
+        const [current] = await tx.query<{ run_id: string | null }>(
+          `SELECT run_id FROM code_send_queue
+            WHERE id = $1 AND status = 'sending' AND lease_token = $2 FOR UPDATE`,
+          [claimed.item.id, claimed.item.lease_token]
+        );
+        if (!current) return 'empty';
+        const evidence = await this.findDelivery(tx, { ...claimed.item, run_id: current.run_id });
+        if (evidence) return evidence;
+        if (!this.isWorkerReady() || claimed.session.worker_node_id !== this.workerHub.getActiveNodeId()) {
+          return 'offline';
+        }
+        this.workerHub.sendToWorker('code.run_turn', payload);
+        sentToWorker = true;
+        return 'dispatched';
+      });
+      if (typeof outcome === 'object') {
+        if (!outcome.sent) return 'blocked';
+        this.broadcast({ ...claimed.item, run_id: outcome.runId }, 'sent', null);
+        return this.dispatchOnce(sessionId);
+      }
+      if (outcome === 'offline') {
+        await this.revertToQueued(claimed.item, 'Worker 连接已变化，等待补派', true);
         return 'offline';
       }
-      this.workerHub.sendToWorker('code.run_turn', payload);
-      this.broadcast(claimed.item, 'sending', null);
-      return 'dispatched';
+      if (outcome === 'dispatched') this.broadcast(claimed.item, 'sending', null);
+      return outcome;
     } catch (err) {
+      // 传输已返回成功时，以回执或快照结算，避免数据库提交异常触发重发。
+      if (sentToWorker) throw err;
       const message =
-        err instanceof Error ? err.message.slice(0, 1000) : '派发失败';
+        err instanceof Error ? redactSensitiveText(err.message).slice(0, 1000) : '派发失败';
       await this.revertToQueued(claimed.item, message);
       return 'failed';
     }
@@ -478,10 +465,11 @@ export class CodeSendDispatcher {
 
   private async revertToQueued(
     item: QueuedSendRow,
-    message: string
+    message: string,
+    refundAttempt = false
   ): Promise<void> {
     // S-B05：即时派发失败和租约超时共用同一重试上限，超限直接取消并释放队首
-    if (Number(item.attempts ?? 1) >= this.maxAttempts) {
+    if (!refundAttempt && Number(item.attempts ?? 1) >= this.maxAttempts) {
       await this.cancelItem(item, `${QUEUE_CANCEL_NOTICE}：${message}`);
       return;
     }
@@ -491,11 +479,12 @@ export class CodeSendDispatcher {
         await this.lockSession(tx, item.code_session_id);
         const rows = await tx.query<{ id: string }>(
           `UPDATE code_send_queue
-              SET status = 'queued', last_error = $2, updated_at = NOW()
+              SET status = 'queued', last_error = $2, lease_token = NULL,
+                  attempts = attempts - $4, updated_at = NOW()
             WHERE id = $1 AND status = 'sending'
               AND lease_token IS NOT DISTINCT FROM $3::text
             RETURNING id`,
-          [item.id, message, item.lease_token ?? null]
+          [item.id, message, item.lease_token ?? null, refundAttempt ? 1 : 0]
         );
         if (rows.length === 0) {
           applied = false;
@@ -524,66 +513,92 @@ export class CodeSendDispatcher {
   }
 
   private async markSent(
-    itemId: string,
-    runId: string,
-    leaseToken: string | null,
-    clientMsgId: string,
-    sessionId: string
+    tx: DbTx,
+    item: Pick<QueuedSendRow, 'id' | 'code_session_id' | 'client_msg_id' | 'lease_token'>,
+    runId: string
   ): Promise<boolean> {
-    const rows = await this.db.query<{ id: string }>(
+    const rows = await tx.query<{ id: string }>(
       `UPDATE code_send_queue
           SET status = 'sent', run_id = $2, worker_ack_at = COALESCE(worker_ack_at, NOW()),
               lease_token = NULL, updated_at = NOW()
         WHERE id = $1 AND status = 'sending'
           AND lease_token IS NOT DISTINCT FROM $3::text
         RETURNING id`,
-      [itemId, runId, leaseToken]
+      [item.id, runId, item.lease_token ?? null]
     );
     if (rows.length === 0) return false;
     // R6/S-B11：租约对账确认唤醒已执行时，同步补记送达，避免重启后重复唤醒
-    if (clientMsgId.startsWith('subagent-wake:')) {
-      await this.db
-        .query(
+    if (item.client_msg_id.startsWith('subagent-wake:')) {
+      await tx.query(
           `UPDATE code_sessions
               SET wake_delivered_at = COALESCE(wake_delivered_at, NOW()),
                   updated_at = NOW()
             WHERE id = $1 AND wake_client_msg_id = $2
               AND wake_delivered_at IS NULL`,
-          [sessionId, clientMsgId]
-        )
-        .catch(() => undefined);
+          [item.code_session_id, item.client_msg_id]
+        );
     }
     return true;
   }
 
-  private async requeueItem(item: StaleSendingRow): Promise<boolean> {
+  private async reconcileSendingItem(item: StaleSendingRow, shouldCancel: boolean) {
     return this.db.withTransaction(async (tx) => {
       await this.lockSession(tx, item.code_session_id);
-      const rows = await tx.query<{ id: string }>(
-        `UPDATE code_send_queue
-            SET status = 'queued', lease_token = NULL,
-                last_error = 'Worker 未确认，自动重试', updated_at = NOW()
-          WHERE id = $1 AND status = 'sending'
-            AND lease_token IS NOT DISTINCT FROM $2::text
-          RETURNING id`,
+      const [current] = await tx.query<{ run_id: string | null }>(
+        `SELECT run_id FROM code_send_queue
+          WHERE id = $1 AND status = 'sending' AND lease_token IS NOT DISTINCT FROM $2::text
+          FOR UPDATE`,
         [item.id, item.lease_token ?? null]
       );
-      if (rows.length === 0) return false;
+      if (!current) return null;
+      // 在同一把会话锁内确认送达或退还租约，流事件不能插入两步之间。
+      const evidence = await this.findDelivery(tx, { ...item, run_id: current.run_id });
+      if (evidence) return evidence.sent ? { status: 'sent' as const, runId: evidence.runId } : null;
+      if (shouldCancel) return await this.cancelLockedItem(tx, item) ? { status: 'canceled' as const } : null;
+      await tx.query(
+        `UPDATE code_send_queue SET status = 'queued', lease_token = NULL,
+            last_error = 'Worker 未确认，自动重试', updated_at = NOW() WHERE id = $1`,
+        [item.id]
+      );
       await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
-      return true;
+      return { status: 'queued' as const };
     });
   }
 
+  /** 运行快照必须能绑定活动轮次，已结束快照可以直接结清在途队列。 */
+  private async findDelivery(tx: DbTx, item: QueuedSendRow & { run_id: string | null }) {
+    const [snapshot] = await tx.query<DeliverySnapshot>(
+      `SELECT run_id, status FROM code_turn_runs
+        WHERE code_session_id = $1 AND (client_msg_id = $2 OR run_id = $3)
+          AND status IN ('running', 'done', 'error')
+        ORDER BY (run_id IS NOT DISTINCT FROM $3::varchar) DESC, started_at DESC LIMIT 1`,
+      [item.code_session_id, item.client_msg_id, item.run_id]
+    );
+    const runId = snapshot?.run_id ?? item.run_id;
+    if (!runId) return null;
+    const terminal = snapshot?.status === 'done' || snapshot?.status === 'error';
+    if (!terminal && !(await bindQueuedRun(tx, item.code_session_id, runId))) {
+      return { runId, sent: false };
+    }
+    const sent = await this.markSent(tx, item, runId);
+    if (terminal && sent) await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
+    return { runId, sent };
+  }
+
   private async cancelItem(
-    item: Pick<
-      QueuedSendRow,
-      'id' | 'code_session_id' | 'client_msg_id' | 'lease_token'
-    >,
+    item: QueuedSendRow,
     reason = QUEUE_CANCEL_NOTICE
   ): Promise<boolean> {
     const canceled = await this.db.withTransaction(async (tx) => {
       await this.lockSession(tx, item.code_session_id);
-      const rows = await tx.query<{ id: string }>(
+      return this.cancelLockedItem(tx, item);
+    });
+    if (canceled) await this.notifyCanceled(item, reason);
+    return canceled;
+  }
+
+  private async cancelLockedItem(tx: DbTx, item: QueuedSendRow): Promise<boolean> {
+    const rows = await tx.query<{ id: string }>(
         `UPDATE code_send_queue
             SET status = 'canceled', error = $2, lease_token = NULL,
                 updated_at = NOW()
@@ -592,11 +607,12 @@ export class CodeSendDispatcher {
           RETURNING id`,
         [item.id, QUEUE_CANCEL_NOTICE, item.lease_token ?? null]
       );
-      if (rows.length === 0) return false;
-      await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
-      return true;
-    });
-    if (!canceled) return false;
+    if (rows.length === 0) return false;
+    await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
+    return true;
+  }
+
+  private async notifyCanceled(item: QueuedSendRow, reason: string): Promise<void> {
     const notice = `${reason}（${item.id.slice(0, 8)}）`;
     try {
       await this.db.query(
@@ -621,7 +637,6 @@ export class CodeSendDispatcher {
     this.broadcast(item, 'canceled', reason);
     // R2/S-B12：追问取消后触发子任务结算/父唤醒判定
     this.onQueueChanged?.(item.code_session_id);
-    return true;
   }
 
   /** 派发中断后，仅当没有真实运行轮次时把会话恢复为空闲 */

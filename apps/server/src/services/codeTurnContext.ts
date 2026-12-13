@@ -335,3 +335,17 @@ export async function buildCodeRunTurnPayload(
     ...(input.leaseToken ? { leaseToken: input.leaseToken } : {}),
   };
 }
+
+/** 调用方先锁会话行；回执与租约对账遵守相同的活动轮次归属。 */
+export async function bindQueuedRun(tx: DbTx, sessionId: string, runId: string): Promise<boolean> {
+  const bound = await tx.query<{ id: string }>(
+    `UPDATE code_sessions
+        SET active_run_id = $2, status = CASE WHEN active_run_id = $2 THEN status ELSE 'running' END,
+            updated_at = NOW()
+      WHERE id = $1 AND (
+        active_run_id = $2 OR (active_run_id IS NULL AND status IN ('running', 'idle', 'failed'))
+      ) RETURNING id`,
+    [sessionId, runId]
+  );
+  return bound.length > 0;
+}
