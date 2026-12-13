@@ -198,18 +198,22 @@ describe('B2-3 S1 worktree 数据模型与 cwd', () => {
       });
       expect(noConfirm.statusCode).toBe(400);
 
+      // R6/S-B16：已清理的隔离目录再次合并必须拒绝，绝不复活旧路径。
       const mergeRes = await bundle.app.inject({
         method: 'POST',
         url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
         headers: auth,
         payload: { confirm: true },
       });
-      expect(mergeRes.statusCode).toBe(200);
-      expect(mergeRes.json().data).toMatchObject({
-        merged: true,
-        mergeCommit: 'abc123',
-        cleanup: { removed: true },
-      });
+      expect(mergeRes.statusCode).toBe(409);
+      expect(mergeRes.json().error?.userMessage).toContain('有效隔离目录');
+      const afterMerge = await bundle.dbContext.query<{
+        worktree_status: string;
+      }>(
+        `SELECT worktree_status FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(afterMerge[0].worktree_status).toBe('removed');
     } finally {
       await bundle.close();
     }

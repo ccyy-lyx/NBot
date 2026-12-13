@@ -39,7 +39,7 @@ function ipv4InRange(value: number, start: string, bits: number): boolean {
   return (value & mask) === (base & mask);
 }
 
-function expandIpv6(address: string): number[] | null {
+export function expandIpv6(address: string): number[] | null {
   let raw = address.toLowerCase().split('%')[0]!;
   // 兼容标准 dotted-quad 映射写法：::ffff:93.184.216.34
   const dotted = raw.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
@@ -148,19 +148,39 @@ export async function assertPublicUrl(
   return addresses;
 }
 
-/** 无论是否允许内网，都必须硬拦截的链路本地/云元数据地址 */
-function isHardBlockedAddress(address: string): boolean {
-  if (net.isIPv4(address)) {
-    const value = ipv4ToInt(address);
+/**
+ * 无论是否允许内网，都必须硬拦截的链路本地/云元数据地址。
+ * 统一走 expandIpv6 规范化，覆盖 fe80::/10 全段、fd00:ec2::254 的等价写法
+ * 以及 ::ffff:0:0/96 内嵌 IPv4（点分与十六进制两种形式）。
+ */
+export function isHardBlockedAddress(address: string): boolean {
+  const normalized = address
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]!
+    .toLowerCase();
+  if (net.isIPv4(normalized)) {
+    const value = ipv4ToInt(normalized);
     return value !== null && ipv4InRange(value, '169.254.0.0', 16);
   }
-  const lower = address.toLowerCase();
-  if (lower.startsWith('fe80:')) return true;
-  if (lower === 'fd00:ec2::254' || lower.startsWith('fd00:ec2::254%')) {
-    return true;
+  const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized);
+  if (mappedDotted) return isHardBlockedAddress(mappedDotted[1]!);
+  if (!net.isIPv6(normalized)) return false;
+  const groups = expandIpv6(normalized);
+  if (!groups) return true;
+  // fe80::/10：fe80 ~ febf
+  if ((groups[0]! & 0xffc0) === 0xfe80) return true;
+  // fd00:ec2::254 精确比较 8 组，兼容 0 省略与大小写差异
+  const ec2 = [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+  if (groups.every((group, index) => group === ec2[index])) return true;
+  // ::ffff:0:0/96 映射：展开后递归按内嵌 IPv4 分类（含十六进制写法）
+  if (
+    groups.slice(0, 5).every((group) => group === 0) &&
+    groups[5] === 0xffff
+  ) {
+    const ipv4 = `${groups[6]! >> 8}.${groups[6]! & 0xff}.${groups[7]! >> 8}.${groups[7]! & 0xff}`;
+    return isHardBlockedAddress(ipv4);
   }
-  const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (mapped) return isHardBlockedAddress(mapped[1]!);
   return false;
 }
 

@@ -216,7 +216,9 @@ export class CodeSendDispatcher {
           const updated = await this.markSent(
             row.id,
             row.run_id,
-            row.lease_token ?? null
+            row.lease_token ?? null,
+            row.client_msg_id,
+            row.code_session_id
           );
           result.sent += updated ? 1 : 0;
           if (updated) this.broadcast({ ...row, run_id: row.run_id }, 'sent', null);
@@ -235,7 +237,9 @@ export class CodeSendDispatcher {
           const updated = await this.markSent(
             row.id,
             runRows[0].run_id,
-            row.lease_token ?? null
+            row.lease_token ?? null,
+            row.client_msg_id,
+            row.code_session_id
           );
           result.sent += updated ? 1 : 0;
           if (updated) {
@@ -495,7 +499,9 @@ export class CodeSendDispatcher {
   private async markSent(
     itemId: string,
     runId: string,
-    leaseToken: string | null
+    leaseToken: string | null,
+    clientMsgId: string,
+    sessionId: string
   ): Promise<boolean> {
     const rows = await this.db.query<{ id: string }>(
       `UPDATE code_send_queue
@@ -506,7 +512,21 @@ export class CodeSendDispatcher {
         RETURNING id`,
       [itemId, runId, leaseToken]
     );
-    return rows.length > 0;
+    if (rows.length === 0) return false;
+    // R6/S-B11：租约对账确认唤醒已执行时，同步补记送达，避免重启后重复唤醒
+    if (clientMsgId.startsWith('subagent-wake:')) {
+      await this.db
+        .query(
+          `UPDATE code_sessions
+              SET wake_delivered_at = COALESCE(wake_delivered_at, NOW()),
+                  updated_at = NOW()
+            WHERE id = $1 AND wake_client_msg_id = $2
+              AND wake_delivered_at IS NULL`,
+          [sessionId, clientMsgId]
+        )
+        .catch(() => undefined);
+    }
+    return true;
   }
 
   private async requeueItem(item: StaleSendingRow): Promise<boolean> {

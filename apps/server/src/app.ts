@@ -17,6 +17,7 @@ import {
 import {
   createDbContext,
   getSearchIndexStatus,
+  SEARCH_INDEX_ERROR_REASON,
   type DbContext,
 } from './db/index.js';
 import { AppError } from './lib/errors.js';
@@ -301,12 +302,17 @@ export async function createApp(
   });
 
   // 健康检查路由（公开）
-  app.get('/api/v1/health', async () => {
+  app.get('/api/v1/health', async (request) => {
+    const searchIndex = await getSearchIndexStatus(dbContext, app.log);
+    if (searchIndex.reason === SEARCH_INDEX_ERROR_REASON) {
+      // 只给调用方受控提示 + 可追踪编号，原始数据库错误已脱敏写入日志
+      searchIndex.reason = `${SEARCH_INDEX_ERROR_REASON}（追踪号 ${request.id}）`;
+    }
     const payload: HealthData = {
       status: 'ok',
       version: '0.1.0',
       timestamp: new Date().toISOString(),
-      searchIndex: await getSearchIndexStatus(dbContext),
+      searchIndex,
     };
     return createSuccess(payload);
   });
@@ -474,8 +480,18 @@ export async function createApp(
     },
   });
   subagentOrchestratorRef = subagentOrchestrator;
-  workerHub.hooks.onTurnTerminal = async (sessionId, kind, clientMsgId) => {
-    await subagentOrchestrator.onTurnTerminal(sessionId, kind, clientMsgId);
+  workerHub.hooks.onTurnTerminal = async (
+    sessionId,
+    kind,
+    clientMsgId,
+    terminalRunId
+  ) => {
+    await subagentOrchestrator.onTurnTerminal(
+      sessionId,
+      kind,
+      clientMsgId,
+      terminalRunId
+    );
     await codeSendDispatcher.dispatchNext(sessionId);
   };
   workerHub.hooks.onWorkerOnline = async () => {

@@ -9,6 +9,7 @@ import {
   withOutboundDeadline,
 } from '../src/services/outboundGuard.js';
 import { writeLocalFileFailureNotice } from '../src/routes/conversations.js';
+import { assertMcpUrlAllowed } from '../src/services/chatMcpServers.js';
 
 async function setup() {
   const bundle = await createApp({
@@ -65,6 +66,24 @@ describe('R3 出站与 Provider 安全', () => {
     expect(isPrivateAddress('::ffff:93.184.216.34')).toBe(false);
     expect(isPrivateAddress('8.8.8.8')).toBe(false);
     expect(isPrivateAddress('2001:4860:4860::8888')).toBe(false);
+  });
+
+  it('R6/E-B01 允许内网时仍硬拦截链路本地与云元数据的等价写法', async () => {
+    for (const url of [
+      'http://169.254.169.254',
+      'http://[fe80::1]',
+      'http://[febf::1]',
+      'http://[fd00:0ec2:0:0::0254]',
+      'http://[::ffff:a9fe:a9fe]',
+      'http://[::ffff:169.254.169.254]',
+    ]) {
+      await expect(assertPublicUrl(new URL(url), true)).rejects.toThrow(
+        /链路本地|元数据/
+      );
+      await expect(assertMcpUrlAllowed(url, true)).rejects.toThrow(
+        /链路本地|元数据/
+      );
+    }
   });
 
   it('允许内网开关遵循边界，云元数据始终拒绝，0 重定向直接拒绝', async () => {

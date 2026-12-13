@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkerClient } from '../src/client.js';
 
 const tempDirs: string[] = [];
@@ -66,6 +66,65 @@ describe('R3 chat.read_file 本机读取安全', () => {
     expect((await call({ path: large }))?.error).toContain(
       'CHAT_READ_FILE_TOO_LARGE'
     );
+  });
+
+  it('R6/E-B02 句柄与 realpath 文件身份不一致时拒绝', async () => {
+    const dir = makeHome();
+    const file = path.join(dir, 'identity.txt');
+    const other = path.join(dir, 'identity-other.txt');
+    fs.writeFileSync(file, '身份校验', 'utf8');
+    fs.writeFileSync(other, '身份校验', 'utf8');
+    const sourceStat = fs.statSync(file);
+    fs.utimesSync(other, sourceStat.atime, sourceStat.mtime);
+    const originalOpen = fs.promises.open.bind(fs.promises);
+    const openSpy = vi
+      .spyOn(fs.promises, 'open')
+      .mockImplementation((async (...args: Parameters<typeof fs.promises.open>) => {
+        const target = String(args[0]);
+        return originalOpen(
+          target === file ? other : args[0],
+          ...(args.slice(1) as [string?, number?])
+        );
+      }) as typeof fs.promises.open);
+    try {
+      const { call } = createClient([dir]);
+      const response = await call({ path: file });
+      expect(response?.ok).toBe(false);
+      expect(response?.error).toContain('CHAT_READ_FILE_RACE');
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('R6/E-B02 读取期间文件增长超过上限时拒绝，不返回半截内容', async () => {
+    const dir = makeHome();
+    const file = path.join(dir, 'growing.txt');
+    fs.writeFileSync(file, '0123456789', 'utf8');
+    const originalOpen = fs.promises.open.bind(fs.promises);
+    const openSpy = vi
+      .spyOn(fs.promises, 'open')
+      .mockImplementation((async (...args: Parameters<typeof fs.promises.open>) => {
+        const handle = await originalOpen(...args);
+        const originalStat = handle.stat.bind(handle);
+        let first = true;
+        handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) => {
+          const result = await originalStat(...statArgs);
+          if (first) {
+            first = false;
+            fs.appendFileSync(file, 'b'.repeat(200 * 1024));
+          }
+          return result;
+        }) as typeof handle.stat;
+        return handle;
+      }) as typeof fs.promises.open);
+    try {
+      const { call } = createClient([dir]);
+      const response = await call({ path: file });
+      expect(response?.ok).toBe(false);
+      expect(response?.error).toContain('CHAT_READ_FILE_TOO_LARGE');
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
   it('合法 UTF-8 文件返回内容与真实路径', async () => {

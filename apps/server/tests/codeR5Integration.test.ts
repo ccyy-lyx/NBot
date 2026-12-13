@@ -226,6 +226,137 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
     }
   });
 
+  it('R6 第一批唤醒丢回执时第二批汇绝不混入第一批结果', async () => {
+    const { bundle, parentId, hub, sent } = await setup();
+    try {
+      const wakeFrames = () =>
+        sent.filter(
+          (frame) =>
+            frame.type === 'code.run_turn' &&
+            String(frame.payload.clientMsgId ?? '').startsWith(
+              'subagent-wake:'
+            )
+        );
+      const first = await bundle.subagentOrchestrator.createDelegatedTask({
+        parentSessionId: parentId,
+        prompt: '第一批任务',
+        permissionMode: 'readonly',
+        idempotencyKey: 'r6-batch-first',
+      });
+      await bundle.subagentOrchestrator.dispatchReadyChildren(parentId);
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [parentId]
+      );
+      await hub.handleCodeStream({
+        sessionId: first.childSessionId,
+        eventId: 'r6-first-child-done',
+        kind: 'done',
+        content: '第一批完成',
+        runId: 'r6-first-run',
+      });
+      const wake1 = await waitFor(() => wakeFrames()[0]);
+      const wake1Id = String(wake1.payload.clientMsgId);
+      // 模拟电脑已执行完这批唤醒但回执丢失，只到达终态帧。
+      await hub.handleCodeStream({
+        sessionId: parentId,
+        eventId: 'r6-first-wake-done',
+        kind: 'done',
+        content: '第一批汇总完成',
+        runId: 'r6-first-wake-run',
+        clientMsgId: wake1Id,
+      });
+
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'running' WHERE id = $1`,
+        [parentId]
+      );
+      const second = await bundle.subagentOrchestrator.createDelegatedTask({
+        parentSessionId: parentId,
+        prompt: '第二批任务',
+        permissionMode: 'readonly',
+        idempotencyKey: 'r6-batch-second',
+      });
+      await bundle.subagentOrchestrator.dispatchReadyChildren(parentId);
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [parentId]
+      );
+      await hub.handleCodeStream({
+        sessionId: second.childSessionId,
+        eventId: 'r6-second-child-done',
+        kind: 'done',
+        content: '第二批完成',
+        runId: 'r6-second-run',
+      });
+      const wake2 = await waitFor(() => wakeFrames()[1]);
+      const prompt2 = String(wake2.payload.prompt ?? '');
+      expect(prompt2).toContain('第二批完成');
+      expect(prompt2).not.toContain('第一批完成');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R6 第一批迟到回执不清掉第二批子任务的 awaited', async () => {
+    const { bundle, parentId, hub, sent } = await setup();
+    try {
+      const first = await bundle.subagentOrchestrator.createDelegatedTask({
+        parentSessionId: parentId,
+        prompt: '迟到回执第一批',
+        permissionMode: 'readonly',
+        idempotencyKey: 'r6-late-ack-first',
+      });
+      await bundle.subagentOrchestrator.dispatchReadyChildren(parentId);
+      await bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [parentId]
+      );
+      await hub.handleCodeStream({
+        sessionId: first.childSessionId,
+        eventId: 'r6-late-first-done',
+        kind: 'done',
+        content: '第一批结束',
+        runId: 'r6-late-run-1',
+      });
+      const wake1 = await waitFor(() =>
+        sent.find(
+          (frame) =>
+            frame.type === 'code.run_turn' &&
+            String(frame.payload.clientMsgId ?? '').startsWith(
+              'subagent-wake:'
+            )
+        )
+      );
+      const wake1Id = String(wake1.payload.clientMsgId);
+
+      const second = await bundle.subagentOrchestrator.createDelegatedTask({
+        parentSessionId: parentId,
+        prompt: '第二批任务',
+        permissionMode: 'readonly',
+        idempotencyKey: 'r6-late-ack-second',
+      });
+      const before = await bundle.dbContext.query<{ awaited: boolean }>(
+        `SELECT awaited FROM code_subagent_runs WHERE id = $1`,
+        [second.run.id]
+      );
+      expect(before[0].awaited).toBe(true);
+
+      await hub.handleQueueAck({
+        sessionId: parentId,
+        clientMsgId: wake1Id,
+        runId: 'r6-late-wake-run',
+      });
+      const after = await bundle.dbContext.query<{ awaited: boolean }>(
+        `SELECT awaited FROM code_subagent_runs WHERE id = $1`,
+        [second.run.id]
+      );
+      expect(after[0].awaited).toBe(true);
+    } finally {
+      await bundle.close();
+    }
+  });
+
   it('agy 队满、过期与正常 done 终态按同一 runId 收口活动轮次', async () => {
     const { bundle, parentId, hub } = await setup();
     try {

@@ -236,6 +236,8 @@ export class WorkerClient {
   private readonly activeTurns = new Map<string, AbortController>();
   /** R5：会话当前工作目录，供 worktree.remove 复核本机占用 */
   private readonly sessionCwds = new Map<string, string>();
+  /** R6：正在删除的隔离目录（规范化路径），与派活/恢复/入队互斥 */
+  private readonly removingWorktrees = new Set<string>();
   /** B2-2：按 Agent 的活动轮次归属（目前只限制 agy 单活动轮次）；锁带 turnId 防旧轮次误清 */
   private readonly agentActiveSessions = new Map<string, AgentTurnLock>();
   /** B2-2 S3：单活动轮次 Agent 的 FIFO 等待队列（agentId -> 队列） */
@@ -604,19 +606,33 @@ export class WorkerClient {
     return this.installId;
   }
 
+  /** R6：隔离目录路径统一规范化（Windows 大小写不敏感） */
+  private normalizeWorktreePath(value: string): string {
+    return process.platform === 'win32'
+      ? path.resolve(value).toLowerCase()
+      : path.resolve(value);
+  }
+
+  /** R6：删除进行中的目录禁止再派活/恢复/入队 */
+  private isWorktreeRemovalInProgress(worktreePath: string): boolean {
+    if (!worktreePath.trim()) return false;
+    return this.removingWorktrees.has(
+      this.normalizeWorktreePath(worktreePath)
+    );
+  }
+
   /** R5：实际删除隔离目录前复核本机活动/排队任务占用 */
   private isWorktreePathInUse(worktreePath: string): boolean {
-    const normalize = (value: string) =>
-      process.platform === 'win32'
-        ? path.resolve(value).toLowerCase()
-        : path.resolve(value);
-    const target = normalize(worktreePath);
+    const target = this.normalizeWorktreePath(worktreePath);
     const activeSessions = new Set<string>(this.activeTurns.keys());
     for (const lock of this.agentActiveSessions.values()) {
       activeSessions.add(lock.sessionId);
     }
     for (const [sessionId, cwd] of this.sessionCwds.entries()) {
-      if (normalize(cwd) === target && activeSessions.has(sessionId)) {
+      if (
+        this.normalizeWorktreePath(cwd) === target &&
+        activeSessions.has(sessionId)
+      ) {
         return true;
       }
     }
@@ -624,7 +640,7 @@ export class WorkerClient {
       for (const item of queue) {
         const cwd =
           typeof item.payload.cwd === 'string' ? item.payload.cwd : '';
-        if (cwd && normalize(cwd) === target) return true;
+        if (cwd && this.normalizeWorktreePath(cwd) === target) return true;
       }
     }
     return false;
@@ -1038,6 +1054,17 @@ export class WorkerClient {
       clientMsgId,
       enqueuedAt: Date.now(),
     };
+    const targetCwd =
+      typeof params.payload.cwd === 'string' ? params.payload.cwd : '';
+    // R6/S-B16：排队前再查一次删除占用，避免检查后目录进入删除。
+    if (targetCwd && this.isWorktreeRemovalInProgress(targetCwd)) {
+      this.sendAgentQueueTerminal(
+        item,
+        'WORKTREE_REMOVING',
+        '隔离目录正在清理，本次未执行，请稍后重试。'
+      );
+      return;
+    }
     const result = enqueueAgentTurn(queue, item);
     this.agentTurnQueues.set(params.agentId, result.queue);
     this.reportExpiredQueueItems(result.expired);
@@ -1282,6 +1309,20 @@ export class WorkerClient {
       typeof payload.leaseToken === 'string' && payload.leaseToken.trim()
         ? payload.leaseToken.trim()
         : null;
+    // R6/S-B16：目标目录正在删除时立即拒绝，先回执再发终态，避免 Hub 无限重派。
+    if (workloadCwd && this.isWorktreeRemovalInProgress(workloadCwd)) {
+      if (clientMsgId) {
+        this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken);
+        this.sendTurnTerminal(
+          sessionId,
+          turnId,
+          '未执行：隔离目录正在清理，请稍后重新发送。',
+          clientMsgId,
+          'WORKTREE_REMOVING'
+        );
+      }
+      return;
+    }
     // R1：旧进程未确认退出时阻断该会话，绝不带着不确定状态继续执行/恢复
     if (this.blockedSessions.has(sessionId)) {
       if (clientMsgId) {
@@ -1559,6 +1600,14 @@ export class WorkerClient {
     reason?: string;
     accountHash?: string | null;
   }> {
+    const recoveryTargetCwd = String(params.cwd ?? '');
+    // R6/S-B16：目录正在删除时先拒绝恢复，无需再探测运行时就绪状态。
+    if (
+      recoveryTargetCwd &&
+      this.isWorktreeRemovalInProgress(recoveryTargetCwd)
+    ) {
+      return { status: 'failed', reason: '隔离目录正在清理，暂不能恢复' };
+    }
     const agentId = String(params.agentId ?? '') as CodeAgentId;
     const runtimeKind =
       typeof params.runtimeKind === 'string'
@@ -2372,16 +2421,28 @@ export class WorkerClient {
         this.assertAuthorizedWorktreeRepo(repoPath);
         this.assertAuthorizedWorktreePath(worktreePath, sessionId);
         this.assertNbotBranch(branch, sessionId);
-        if (this.isWorktreePathInUse(worktreePath)) {
+        const normalizedRemoving = this.normalizeWorktreePath(worktreePath);
+        if (
+          this.isWorktreePathInUse(worktreePath) ||
+          this.removingWorktrees.has(normalizedRemoving)
+        ) {
           throw new Error('隔离目录仍有本机任务运行或排队，已拒绝删除');
         }
-        const result = await removeWorktree({
-          repoPath,
-          worktreePath,
-          branch,
-          baseRef: String(params.baseRef ?? ''),
-          baseBranch: String(params.baseBranch ?? ''),
-        });
+        // R6/S-B16：检查后立即占用删除标记，直到 Git 删除结束；
+        // 期间到达的派活/入队/恢复请求一律拒绝，封堵检查与删除之间的空档。
+        this.removingWorktrees.add(normalizedRemoving);
+        let result: Awaited<ReturnType<typeof removeWorktree>>;
+        try {
+          result = await removeWorktree({
+            repoPath,
+            worktreePath,
+            branch,
+            baseRef: String(params.baseRef ?? ''),
+            baseBranch: String(params.baseBranch ?? ''),
+          });
+        } finally {
+          this.removingWorktrees.delete(normalizedRemoving);
+        }
         if (result.removed && worktreePath) {
           this.pathGuard.setAuthorizedDirs(
             this.pathGuard
@@ -2497,44 +2558,59 @@ export class WorkerClient {
             throw new Error('CHAT_READ_FILE_RELATIVE|文件路径必须是绝对路径');
           }
           const canonical = resolveCanonicalPath(rawPath);
-          handle = await fs.promises.open(canonical, 'r');
-          const stat = await handle.stat();
           const realPath = await fs.promises.realpath(canonical);
-          const pathStat = await fs.promises.stat(realPath);
-          const sameObject =
-            (stat.dev === pathStat.dev &&
-              stat.ino === pathStat.ino &&
-              stat.ino !== 0) ||
-            (stat.size === pathStat.size &&
-              stat.mtimeMs === pathStat.mtimeMs);
-          if (!sameObject) {
+          this.pathGuard.assertAuthorized(realPath);
+          const realStat = await fs.promises.stat(realPath);
+          if (!realStat.isFile()) {
+            throw new Error('CHAT_READ_FILE_NOT_FILE|目标不是普通文件');
+          }
+          const maxBytes = 200 * 1024;
+          if (realStat.size > maxBytes) {
+            throw new Error('CHAT_READ_FILE_TOO_LARGE|文件超过 200KB，暂不读取');
+          }
+          handle = await fs.promises.open(realPath, 'r');
+          const stat = await handle.stat();
+          if (!stat.isFile()) {
+            throw new Error('CHAT_READ_FILE_NOT_FILE|目标不是普通文件');
+          }
+          // R6/E-B02：句柄与 realpath 必须是同一文件对象；平台不提供 ino 时直接拒绝，
+          // 绝不再用 size/mtime 相同放行不同文件（同大小同时间也可替换内容）。
+          const identityKnown =
+            stat.dev !== 0 &&
+            stat.ino !== 0 &&
+            realStat.dev !== 0 &&
+            realStat.ino !== 0;
+          if (
+            !identityKnown ||
+            stat.dev !== realStat.dev ||
+            stat.ino !== realStat.ino
+          ) {
             throw new Error(
               'CHAT_READ_FILE_RACE|文件在校验过程中发生变化，已拒绝读取'
             );
           }
-          this.pathGuard.assertAuthorized(realPath);
-          if (!stat.isFile()) {
-            throw new Error('CHAT_READ_FILE_NOT_FILE|目标不是普通文件');
-          }
-          const maxBytes = 200 * 1024;
-          if (stat.size > maxBytes) {
-            throw new Error('CHAT_READ_FILE_TOO_LARGE|文件超过 200KB，暂不读取');
-          }
-          const buffer = Buffer.alloc(Math.min(stat.size, maxBytes) + 1);
+          // R6/E-B02：循环读至 EOF 或 MAX_BYTES+1，文件在读取期间增长也绝不截半返回。
+          const chunks: Buffer[] = [];
           let total = 0;
-          while (total < buffer.length) {
+          const chunkSize = 64 * 1024;
+          for (;;) {
+            const chunk = Buffer.alloc(chunkSize);
             const { bytesRead } = await handle.read(
-              buffer,
-              total,
-              buffer.length - total,
-              total
+              chunk,
+              0,
+              chunk.length,
+              null
             );
             if (bytesRead <= 0) break;
             total += bytesRead;
+            if (total > maxBytes) {
+              throw new Error(
+                'CHAT_READ_FILE_TOO_LARGE|文件超过 200KB，暂不读取'
+              );
+            }
+            chunks.push(chunk.subarray(0, bytesRead));
           }
-          if (total > maxBytes) {
-            throw new Error('CHAT_READ_FILE_TOO_LARGE|文件超过 200KB，暂不读取');
-          }
+          const buffer = Buffer.concat(chunks, total);
           let content: string;
           try {
             content = new TextDecoder('utf-8', { fatal: true }).decode(

@@ -5,7 +5,11 @@
  */
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { isPrivateAddress } from './outboundGuard.js';
+import {
+  expandIpv6,
+  isHardBlockedAddress,
+  isPrivateAddress,
+} from './outboundGuard.js';
 import {
   ErrorCode,
   redactSensitiveText,
@@ -163,18 +167,6 @@ function inIpv4Range(ip: number, base: string, bits: number): boolean {
   return (ip & mask) === (baseInt & mask);
 }
 
-/** 无论是否允许内网都必须拒绝的地址：链路本地、CGNAT、云元数据、保留/组播 */
-function isAlwaysBlockedIpv4(ip: number): boolean {
-  return (
-    inIpv4Range(ip, '0.0.0.0', 8) ||
-    inIpv4Range(ip, '169.254.0.0', 16) ||
-    inIpv4Range(ip, '100.64.0.0', 10) ||
-    inIpv4Range(ip, '169.254.169.254', 32) ||
-    inIpv4Range(ip, '224.0.0.0', 4) ||
-    inIpv4Range(ip, '240.0.0.0', 4)
-  );
-}
-
 /** 默认拒绝、主人显式允许后可作为 MCP 服务的内网地址 */
 function isPrivateIpv4(ip: number): boolean {
   return (
@@ -196,44 +188,36 @@ function stripIpv6Brackets(host: string): string {
     : host;
 }
 
-function ipv4FromMappedIpv6(address: string): string | null {
-  const lower = address.toLowerCase();
-  if (!lower.startsWith('::ffff:')) return null;
-  const tail = lower.slice('::ffff:'.length);
-  if (isIP(tail) === 4) return tail;
-  // 兼容 ::ffff:7f00:1 这类十六进制映射写法，避免私网绕过
-  const parts = tail.split(':');
-  if (parts.length === 2) {
-    const hi = Number.parseInt(parts[0]!, 16);
-    const lo = Number.parseInt(parts[1]!, 16);
-    if (
-      Number.isInteger(hi) &&
-      Number.isInteger(lo) &&
-      hi >= 0 &&
-      hi <= 0xffff &&
-      lo >= 0 &&
-      lo <= 0xffff
-    ) {
-      return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
-    }
+/**
+ * 无论是否允许内网都必须拒绝的地址：链路本地、CGNAT、云元数据、保留/组播。
+ * 云元数据与 IPv4 映射统一复用 outboundGuard 的规范化硬拦截，避免等价写法绕过。
+ */
+function isAlwaysBlockedAddress(address: string): boolean {
+  if (isHardBlockedAddress(address)) return true;
+  const version = isIP(address);
+  if (version === 4) {
+    const num = ipv4ToInt(address);
+    if (num === null) return true;
+    return (
+      inIpv4Range(num, '0.0.0.0', 8) ||
+      inIpv4Range(num, '100.64.0.0', 10) ||
+      inIpv4Range(num, '224.0.0.0', 4) ||
+      inIpv4Range(num, '240.0.0.0', 4)
+    );
   }
-  return null;
-}
-
-function isAlwaysBlockedIpv6(address: string): boolean {
-  const lower = address.toLowerCase();
-  if (lower === '::' || lower === '::1') return true;
-  if (lower.startsWith('fe80:')) return true;
-  if (lower.startsWith('ff')) return true;
-  if (lower === 'fd00:ec2::254' || lower.startsWith('fd00:ec2::254%')) {
+  if (version !== 6) return true;
+  const normalized = address
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]!
+    .toLowerCase();
+  const groups = expandIpv6(normalized);
+  if (!groups) return true;
+  if (groups.every((group) => group === 0)) return true;
+  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) {
     return true;
   }
-  if (lower.startsWith('2001:db8:')) return true;
-  const mapped = ipv4FromMappedIpv6(lower);
-  if (mapped) {
-    const num = ipv4ToInt(mapped);
-    return num !== null && isAlwaysBlockedIpv4(num);
-  }
+  if ((groups[0]! & 0xff00) === 0xff00) return true;
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
   return false;
 }
 
@@ -288,7 +272,7 @@ export async function assertMcpUrlAllowed(
     if (version === 4) {
       const num = ipv4ToInt(address);
       if (num === null) throw validationError('MCP 地址包含无效 IP');
-      if (isAlwaysBlockedIpv4(num)) {
+      if (isAlwaysBlockedAddress(address)) {
         throw validationError('MCP 地址不允许指向链路本地、CGNAT 或云元数据地址');
       }
       if (!allowPrivateNetwork && isPrivateIpv4(num)) {
@@ -297,7 +281,7 @@ export async function assertMcpUrlAllowed(
         );
       }
     } else if (version === 6) {
-      if (isAlwaysBlockedIpv6(address)) {
+      if (isAlwaysBlockedAddress(address)) {
         throw validationError('MCP 地址不允许指向链路本地或云元数据地址');
       }
       if (!allowPrivateNetwork && isPrivateIpv6(address)) {

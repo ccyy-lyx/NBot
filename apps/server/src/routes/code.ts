@@ -1466,6 +1466,20 @@ export function registerCodeRoutes(
           userMessage: '未找到该 Code 会话',
         });
       }
+      // R6/S-B16：已清理/清理中/失败/不存在的隔离目录禁止再合并，防止复活旧路径。
+      if (
+        row.worktree_status === 'none' ||
+        row.worktree_status === 'removed' ||
+        row.worktree_status === 'creating' ||
+        row.worktree_status === 'failed'
+      ) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: `Worktree status ${row.worktree_status} cannot be merged`,
+          userMessage: '该会话没有可合并的有效隔离目录（正在清理或已清理）',
+        });
+      }
       if (!row.worktree_path || !row.worktree_branch || !row.worktree_base_branch) {
         throw new AppError({
           statusCode: 409,
@@ -1476,6 +1490,7 @@ export function registerCodeRoutes(
       }
       assertActiveInstallOwns(row.worker_node_id, '会话');
       const basePath = row.worktree_base_path ?? row.project_abs_path;
+      const oldWorktreePath = row.worktree_path;
       try {
         const result = await workerHub.callWorkerRpc<{
           ok: boolean;
@@ -1498,43 +1513,71 @@ export function registerCodeRoutes(
         if (!result.merged) {
           const status: CodeWorktreeStatus = result.conflict
             ? 'conflict'
-            : row.worktree_status === 'creating'
-              ? 'cleanup_failed'
-              : 'ready';
-          await dbContext.query(
+            : 'ready';
+          const updated = await dbContext.query<{ id: string }>(
             `UPDATE code_sessions
                 SET worktree_status = $2, worktree_error = $3,
                     worktree_last_checked_at = NOW(), updated_at = NOW()
-              WHERE id = $1`,
-            [id, status, result.error ?? '合并失败']
+              WHERE id = $1
+                AND worktree_status NOT IN ('removed', 'creating', 'none')
+                AND worktree_path = $4
+              RETURNING id`,
+            [id, status, result.error ?? '合并失败', oldWorktreePath]
           );
+          const latest = updated[0]
+            ? {
+                ...row,
+                worktree_status: status,
+                worktree_error: result.error ?? '合并失败',
+              }
+            : ((await loadWorktreeSession(id)) ?? row);
           return createSuccess({
             merged: false,
             conflict: result.conflict,
             conflictFiles: result.conflictFiles ?? [],
             error: result.error ?? '合并失败',
-            worktree: await worktreeDto(row, {
-              status,
+            worktree: await worktreeDto(latest, {
+              status: latest.worktree_status,
               error: result.error ?? '合并失败',
             }),
           });
         }
-        await dbContext.query(
+        const mergedUpdate = await dbContext.query<{ id: string }>(
           `UPDATE code_sessions
               SET worktree_status = 'merged', worktree_error = NULL,
                   worktree_last_checked_at = NOW(), updated_at = NOW()
-            WHERE id = $1`,
-          [id]
+            WHERE id = $1
+              AND worktree_status NOT IN ('removed', 'creating', 'none')
+              AND worktree_path = $2
+            RETURNING id`,
+          [id, oldWorktreePath]
         );
+        if (!mergedUpdate[0]) {
+          const latest = (await loadWorktreeSession(id)) ?? row;
+          return createSuccess({
+            merged: true,
+            conflict: false,
+            conflictFiles: [],
+            mergeCommit: result.mergeCommit ?? null,
+            cleanup: {
+              removed: latest.worktree_status === 'removed',
+              kept: latest.worktree_status !== 'removed',
+              reasons: ['隔离目录状态已变化，未写回合并结果'],
+            },
+            worktree: await worktreeDto(latest, {
+              status: latest.worktree_status,
+              merged: true,
+              error: '隔离目录状态已变化，未写回合并结果',
+            }),
+          });
+        }
         let cleanup: { removed: boolean; kept: boolean; reasons: string[] } = {
           removed: false,
           kept: true,
           reasons: ['未执行清理'],
         };
-        // R2/S-M02：用户标记保留时跳过自动清理
-        if (row.worktree_status === 'removed') {
-          cleanup = { removed: true, kept: false, reasons: [] };
-        } else if (row.worktree_keep) {
+        // R2/S-M02：用户标记保留时跳过自动清理（removed 已在入口拒绝）
+        if (row.worktree_keep) {
           cleanup = {
             removed: false,
             kept: true,
@@ -1547,6 +1590,14 @@ export function registerCodeRoutes(
               [id]
             );
             const fresh = (await loadWorktreeSession(id, tx)) ?? row;
+            // R6/E-B02：合并等待期间可能已切换在线安装，归属不一致时跳过自动清理。
+            const activeNodeId = workerHub.getActiveNodeId();
+            if (activeNodeId && activeNodeId !== fresh.worker_node_id) {
+              return {
+                locked: false as const,
+                reasons: ['当前在线安装已切换，跳过自动清理'],
+              };
+            }
             if (fresh.worktree_keep) {
               return {
                 locked: false as const,
@@ -1575,31 +1626,41 @@ export function registerCodeRoutes(
               reasons: lock.reasons,
             };
           } else {
-            try {
-              cleanup = await workerHub.callWorkerRpc<{
-                removed: boolean;
-                kept: boolean;
-                reasons: string[];
-              }>(
-                'worktree.remove',
-                {
-                  repoPath: basePath,
-                  worktreePath: row.worktree_path,
-                  branch: row.worktree_branch,
-                  baseRef: row.worktree_base_ref,
-                  baseBranch: row.worktree_base_branch,
-                  sessionId: row.id,
-                },
-                30_000
-              );
-            } catch (err) {
+            // R6/E-B02：发 RPC 前再复核一次在线安装归属，避免事务后切换安装误删目录。
+            const activeNodeId = workerHub.getActiveNodeId();
+            if (activeNodeId && activeNodeId !== row.worker_node_id) {
               cleanup = {
                 removed: false,
                 kept: true,
-                reasons: [
-                  err instanceof Error ? err.message : '合并后自动清理失败',
-                ],
+                reasons: ['当前在线安装已切换，跳过自动清理'],
               };
+            } else {
+              try {
+                cleanup = await workerHub.callWorkerRpc<{
+                  removed: boolean;
+                  kept: boolean;
+                  reasons: string[];
+                }>(
+                  'worktree.remove',
+                  {
+                    repoPath: basePath,
+                    worktreePath: row.worktree_path,
+                    branch: row.worktree_branch,
+                    baseRef: row.worktree_base_ref,
+                    baseBranch: row.worktree_base_branch,
+                    sessionId: row.id,
+                  },
+                  30_000
+                );
+              } catch (err) {
+                cleanup = {
+                  removed: false,
+                  kept: true,
+                  reasons: [
+                    err instanceof Error ? err.message : '合并后自动清理失败',
+                  ],
+                };
+              }
             }
           }
         }
@@ -1608,13 +1669,20 @@ export function registerCodeRoutes(
           : row.worktree_keep
             ? 'merged'
             : 'cleanup_failed';
+        // R6/S-B16：自动清理占用时 own 状态就是 creating，写回必须精确命中它。
         await dbContext.query(
           `UPDATE code_sessions
               SET worktree_status = $2, worktree_error = $3,
                   worktree_last_checked_at = NOW(), updated_at = NOW()
             WHERE id = $1
-              AND worktree_status NOT IN ('removed', 'creating')`,
-          [id, finalStatus, cleanup.removed ? null : cleanup.reasons.join('；')]
+              AND worktree_status = 'creating'
+              AND worktree_path = $4`,
+          [
+            id,
+            finalStatus,
+            cleanup.removed ? null : cleanup.reasons.join('；'),
+            oldWorktreePath,
+          ]
         );
         const latest = (await loadWorktreeSession(id)) ?? {
           ...row,
@@ -1635,12 +1703,16 @@ export function registerCodeRoutes(
       } catch (err) {
         const message =
           err instanceof Error ? err.message : '合并回主分支失败';
+        // R6/增量-S2：RPC 超时等异常不是“目录失效”，必须保留 ready 与原隔离目录，
+        // 只记录错误原因；写回仍需防止复活已清理/清理中的会话。
         await dbContext.query(
           `UPDATE code_sessions
-              SET worktree_status = 'failed', worktree_error = $2,
+              SET worktree_status = 'ready', worktree_error = $2,
                   worktree_last_checked_at = NOW(), updated_at = NOW()
-            WHERE id = $1`,
-          [id, message.slice(0, 2000)]
+            WHERE id = $1
+              AND worktree_status NOT IN ('removed', 'creating', 'none')
+              AND worktree_path = $3`,
+          [id, message.slice(0, 2000), oldWorktreePath]
         );
         throw new AppError({
           statusCode: 502,
@@ -3593,9 +3665,15 @@ export function registerCodeRoutes(
           status: string;
           recovery_status: CodeRecoveryStatus | null;
           stop_requested_at: Date | string | null;
+          worktree_status: CodeWorktreeStatus;
+          worktree_path: string | null;
+          project_abs_path: string;
         }>(
-          `SELECT status, recovery_status, stop_requested_at
-             FROM code_sessions WHERE id = $1 FOR UPDATE`,
+          `SELECT s.status, s.recovery_status, s.stop_requested_at,
+                  s.worktree_status, s.worktree_path, p.abs_path AS project_abs_path
+             FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+            WHERE s.id = $1 FOR UPDATE OF s`,
           [id]
         );
         const locked = lockedRows[0];
@@ -3630,6 +3708,20 @@ export function registerCodeRoutes(
             userMessage: '当前正在等待子任务完成；新消息会进入排队，请稍后发送',
           });
         }
+        // R6/S-B16：预检后可能刚进入清理，锁内使用最新行再拦一次并使用最新目录。
+        if (locked.worktree_status === 'creating') {
+          throw new AppError({
+            statusCode: 409,
+            code: ErrorCode.SESSION_BUSY,
+            message: `Session ${id} worktree is busy`,
+            userMessage: '隔离目录正在准备或清理中，请稍后再试',
+          });
+        }
+        const lockedWorktreeCwd =
+          locked.worktree_path &&
+          !['removed', 'failed', 'none'].includes(locked.worktree_status)
+            ? locked.worktree_path
+            : locked.project_abs_path;
         if (locked.stop_requested_at) {
           const stopAt = new Date(locked.stop_requested_at).getTime();
           if (Number.isFinite(stopAt) && Date.now() - stopAt < 15_000) {
@@ -3662,7 +3754,11 @@ export function registerCodeRoutes(
              WHERE code_session_id = $1 AND client_msg_id = $2`,
             [id, body.clientMsgId]
           );
-          return { deduplicated: true as const, row: existing[0] };
+          return {
+            deduplicated: true as const,
+            row: existing[0],
+            worktreeCwd: lockedWorktreeCwd,
+          };
         }
         await tx.query(
           `UPDATE code_sessions
@@ -3670,7 +3766,11 @@ export function registerCodeRoutes(
            WHERE id = $2`,
           [effectiveSkill, id]
         );
-        return { deduplicated: false as const, row: inserted[0] };
+        return {
+          deduplicated: false as const,
+          row: inserted[0],
+          worktreeCwd: lockedWorktreeCwd,
+        };
       });
 
       const activeCountRows = await dbContext.query<{ cnt: string | number }>(
@@ -3727,19 +3827,23 @@ export function registerCodeRoutes(
       try {
         workerHub.sendToWorker(
           'code.run_turn',
-          await buildCodeRunTurnPayload(dbContext, session, {
-            content: trimmed,
-            workflowSkill: effectiveSkill,
-            attachments,
-            handoffSummary,
-            clientMsgId: body.clientMsgId,
-            leaseToken,
-            mcpServers: buildCodeMcpServers(
-              options.mcp,
-              id,
-              body.clientMsgId
-            ),
-          })
+          await buildCodeRunTurnPayload(
+            dbContext,
+            { ...session, project_abs_path: txResult.worktreeCwd },
+            {
+              content: trimmed,
+              workflowSkill: effectiveSkill,
+              attachments,
+              handoffSummary,
+              clientMsgId: body.clientMsgId,
+              leaseToken,
+              mcpServers: buildCodeMcpServers(
+                options.mcp,
+                id,
+                body.clientMsgId
+              ),
+            }
+          )
         );
       } catch (err) {
         // S-B05：即时派发失败达到重试上限后取消并提示，不再无限回队

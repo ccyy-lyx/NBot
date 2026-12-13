@@ -402,6 +402,83 @@ describe('B2-5 Hub 队列自动派活', () => {
     }
   });
 
+  it('R6 唤醒回执丢失时按运行快照对账并补记送达', async () => {
+    const fixture = await createFixture();
+    try {
+      const clientMsgId = 'subagent-wake:r6-lost-ack';
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions
+            SET wake_summary_written_at = NOW(), wake_client_msg_id = $2,
+                wake_delivered_at = NULL
+          WHERE id = $1`,
+        [fixture.sessionId, clientMsgId]
+      );
+      await enqueue(fixture, clientMsgId, 1);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_send_queue
+            SET status = 'sending', attempts = 1,
+                lease_token = 'wake-lease', lease_version = 1,
+                last_attempt_at = NOW() - INTERVAL '120 seconds'
+          WHERE code_session_id = $1 AND client_msg_id = $2`,
+        [fixture.sessionId, clientMsgId]
+      );
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_turn_runs
+           (code_session_id, worker_node_id, run_id, client_msg_id, status, started_at)
+         VALUES ($1, $2, 'wake-run', $3, 'done', NOW())`,
+        [fixture.sessionId, fixture.nodeId, clientMsgId]
+      );
+      const result = await fixture.dispatcher.reconcileSweep();
+      expect(result.sent).toBe(1);
+      expect((await queueRow(fixture, clientMsgId)).status).toBe('sent');
+      const sessions = await fixture.bundle.dbContext.query<{
+        wake_delivered_at: Date | string | null;
+      }>(
+        `SELECT wake_delivered_at FROM code_sessions WHERE id = $1`,
+        [fixture.sessionId]
+      );
+      expect(sessions[0].wake_delivered_at).toBeTruthy();
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R6 达到上限取消后的唤醒保持 canceled 且不清零重试次数', async () => {
+    const fixture = await createFixture();
+    try {
+      const clientMsgId = 'subagent-wake:r6-canceled';
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions
+            SET wake_summary_written_at = NOW(), wake_client_msg_id = $2,
+                wake_delivered_at = NULL
+          WHERE id = $1`,
+        [fixture.sessionId, clientMsgId]
+      );
+      await enqueue(fixture, clientMsgId, 1);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_send_queue
+            SET status = 'sending', attempts = 3,
+                lease_token = 'wake-lease', lease_version = 1,
+                last_attempt_at = NOW() - INTERVAL '120 seconds'
+          WHERE code_session_id = $1 AND client_msg_id = $2`,
+        [fixture.sessionId, clientMsgId]
+      );
+      expect((await fixture.dispatcher.reconcileSweep()).canceled).toBe(1);
+      expect((await queueRow(fixture, clientMsgId)).status).toBe('canceled');
+      const replay = await fixture.dispatcher.reconcileSweep();
+      expect(replay.sent).toBe(0);
+      expect(replay.retried).toBe(0);
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe(
+        'empty'
+      );
+      const row = await queueRow(fixture, clientMsgId);
+      expect(row.status).toBe('canceled');
+      expect(Number(row.attempts)).toBe(3);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
   it('失败回滚遇到已被接管的新租约时不改会话状态', async () => {
     const fixture = await createFixture();
     try {

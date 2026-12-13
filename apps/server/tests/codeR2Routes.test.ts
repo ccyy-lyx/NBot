@@ -523,4 +523,179 @@ describe('R2 子任务权限与目录', () => {
       await bundle.close();
     }
   });
+
+  it('R6 自动清理成功后写回 removed，不卡在 creating', async () => {
+    const { bundle, auth, projectId } = await setup();
+    try {
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '自动清理',
+        worktreePath: 'D:/nbot-home/worktrees/r6-auto-remove',
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      const res = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+        headers: auth,
+        payload: { confirm: true },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().data.cleanup).toMatchObject({ removed: true });
+      const rows = await bundle.dbContext.query<{ worktree_status: string }>(
+        `SELECT worktree_status FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(rows[0].worktree_status).toBe('removed');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R6 自动清理前在线安装切换时跳过删除 RPC', async () => {
+    const { bundle, auth, projectId, nodeId, hub } = await setup();
+    try {
+      (hub as unknown as { nodeId: string }).nodeId = nodeId;
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '安装切换',
+        worktreePath: 'D:/nbot-home/worktrees/r6-install-switch',
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      const otherNodeId = randomUUID();
+      hub.callWorkerRpc = vi.fn(async (method: string) => {
+        if (method === 'worktree.merge') {
+          (hub as unknown as { nodeId: string }).nodeId = otherNodeId;
+          return {
+            ok: true,
+            merged: true,
+            conflict: false,
+            conflictFiles: [],
+            mergeCommit: 'abc123',
+          };
+        }
+        return { removed: true, kept: false, reasons: [] };
+      }) as unknown as typeof hub.callWorkerRpc;
+      const res = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+        headers: auth,
+        payload: { confirm: true },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(
+        hub.callWorkerRpc.mock.calls.some(
+          ([method]) => method === 'worktree.remove'
+        )
+      ).toBe(false);
+      expect(res.json().data.cleanup.reasons.join('；')).toContain('切换');
+      const rows = await bundle.dbContext.query<{ worktree_status: string }>(
+        `SELECT worktree_status FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(rows[0].worktree_status).not.toBe('removed');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R6 合并 RPC 超时保留 ready 并继续使用原隔离目录', async () => {
+    const { bundle, auth, projectId, hub } = await setup();
+    try {
+      const worktreePath = 'D:/nbot-home/worktrees/r6-merge-timeout';
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '合并超时',
+        worktreePath,
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      hub.callWorkerRpc = vi.fn(async () => {
+        throw new Error('模拟合并 RPC 超时');
+      }) as unknown as typeof hub.callWorkerRpc;
+      const res = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+        headers: auth,
+        payload: { confirm: true },
+      });
+      expect(res.statusCode).toBe(502);
+      const rows = await bundle.dbContext.query<{
+        worktree_status: string;
+        worktree_error: string | null;
+      }>(
+        `SELECT worktree_status, worktree_error FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(rows[0].worktree_status).toBe('ready');
+      expect(rows[0].worktree_error).toContain('模拟合并 RPC 超时');
+      expect(await resolveSessionWorkdir(bundle.dbContext, sessionId)).toBe(
+        worktreePath
+      );
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R6 已清理的隔离目录再次合并返回 409 且不复活', async () => {
+    const { bundle, auth, projectId } = await setup();
+    try {
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '已清理',
+        worktreePath: 'D:/nbot-home/worktrees/r6-removed',
+        worktreeStatus: 'removed',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      const res = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/v1/code/sessions/${sessionId}/worktree/merge`,
+        headers: auth,
+        payload: { confirm: true },
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().error?.userMessage).toContain('有效隔离目录');
+      const rows = await bundle.dbContext.query<{ worktree_status: string }>(
+        `SELECT worktree_status FROM code_sessions WHERE id = $1`,
+        [sessionId]
+      );
+      expect(rows[0].worktree_status).toBe('removed');
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R6 直接发送在锁内复核 creating 并返回 409', async () => {
+    const { bundle, auth, projectId } = await setup();
+    try {
+      const sessionId = await insertSession(bundle, projectId, {
+        title: '清理中发送',
+        worktreePath: 'D:/nbot-home/worktrees/r6-send-creating',
+        worktreeStatus: 'ready',
+        worktreeBasePath: `D:/r2/${projectId}`,
+      });
+      // 在预检读取之后、路由开启事务之前注入 creating，验证锁内复核。
+      const originalTx = bundle.dbContext.withTransaction.bind(bundle.dbContext);
+      const txSpy = vi
+        .spyOn(bundle.dbContext, 'withTransaction')
+        .mockImplementationOnce(async (fn) => {
+          await bundle.dbContext.query(
+            `UPDATE code_sessions SET worktree_status = 'creating' WHERE id = $1`,
+            [sessionId]
+          );
+          return originalTx(fn);
+        });
+      try {
+        const res = await bundle.app.inject({
+          method: 'POST',
+          url: `/api/v1/code/sessions/${sessionId}/messages`,
+          headers: auth,
+          payload: { content: '清理期间发送', clientMsgId: `r6-send-${randomUUID()}` },
+        });
+        expect(res.statusCode).toBe(409);
+        expect(res.json().error?.userMessage).toContain('隔离目录');
+      } finally {
+        txSpy.mockRestore();
+      }
+    } finally {
+      await bundle.close();
+    }
+  });
 });

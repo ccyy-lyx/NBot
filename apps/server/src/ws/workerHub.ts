@@ -344,7 +344,8 @@ export interface WorkerHubHooks {
   onTurnTerminal?: (
     sessionId: string,
     kind: 'done' | 'error',
-    clientMsgId?: string | null
+    clientMsgId?: string | null,
+    terminalRunId?: string | null
   ) => Promise<void>;
   /** B2-5 注册：Worker 上线后补派空闲会话的队首 */
   onWorkerOnline?: () => Promise<void>;
@@ -1946,7 +1947,8 @@ export class WorkerHub {
         .onTurnTerminal?.(
           sessionId,
           kind === 'done' ? 'done' : 'error',
-          typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null
+          typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null,
+          typeof payload.runId === 'string' ? payload.runId : null
         )
         .catch((err) => {
           this.logger.warn(
@@ -2046,22 +2048,17 @@ export class WorkerHub {
     );
     const row = rows[0];
     if (!row) return;
-    // R5/S-B11：父唤醒以 Worker 回执确认送达
+    // R6/S-B11：回执只确认本批唤醒送达；awaited 已在写汇总的事务内按批次结清，
+    // 绝不在此按 parent_session_id 批量清除，避免误清新一批子任务。
     if (clientMsgId.startsWith('subagent-wake:')) {
       await this.dbContext
         .query(
           `UPDATE code_sessions
-              SET wake_delivered_at = NOW(), updated_at = NOW()
+              SET wake_delivered_at = COALESCE(wake_delivered_at, NOW()),
+                  updated_at = NOW()
             WHERE id = $1 AND wake_client_msg_id = $2
               AND wake_delivered_at IS NULL`,
           [sessionId, clientMsgId]
-        )
-        .catch(() => undefined);
-      await this.dbContext
-        .query(
-          `UPDATE code_subagent_runs SET awaited = FALSE, updated_at = NOW()
-            WHERE parent_session_id = $1 AND awaited = TRUE`,
-          [sessionId]
         )
         .catch(() => undefined);
     }

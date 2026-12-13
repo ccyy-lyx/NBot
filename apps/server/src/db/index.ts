@@ -61,14 +61,23 @@ export interface SearchIndexStatus {
   reason: string | null;
 }
 
+/** 公开健康检查只暴露受控提示，原始数据库错误仅写服务端日志 */
+export const SEARCH_INDEX_ERROR_REASON = '搜索索引检查异常，请查看服务端日志';
+
 /** 可核验的搜索索引状态；不改表结构，仅查询 pg_indexes */
 export async function getSearchIndexStatus(
-  db: DbContext
+  db: DbContext,
+  logger?: {
+    warn(obj: Record<string, unknown>, message?: string): void;
+  }
 ): Promise<SearchIndexStatus> {
   try {
+    // R6/E-M03：按 schema + 表名 + 索引名精确匹配，避免其他表同名索引误判就绪
     const rows = await db.query<{ count: string | number }>(
       `SELECT COUNT(*) AS count FROM pg_indexes
-        WHERE indexname = 'idx_chat_messages_content_trgm'`
+        WHERE schemaname = current_schema()
+          AND tablename = 'chat_messages'
+          AND indexname = 'idx_chat_messages_content_trgm'`
     );
     const ready = Number(rows[0]?.count ?? 0) > 0;
     return {
@@ -77,10 +86,14 @@ export async function getSearchIndexStatus(
       reason: ready ? null : 'pg_trgm 搜索索引不可用，中文检索已降级为 ILIKE',
     };
   } catch (err) {
+    logger?.warn(
+      { err: err instanceof Error ? err.message.slice(0, 300) : String(err) },
+      '搜索索引状态检查异常'
+    );
     return {
       ready: false,
       degraded: true,
-      reason: err instanceof Error ? err.message.slice(0, 300) : '索引状态未知',
+      reason: SEARCH_INDEX_ERROR_REASON,
     };
   }
 }

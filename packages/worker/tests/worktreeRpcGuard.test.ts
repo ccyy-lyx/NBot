@@ -72,6 +72,60 @@ describe('R2 Worker worktree RPC 路径守卫', () => {
     ).toThrow(/不匹配/);
   });
 
+  it('R6 删除进行中的隔离目录拒绝派活与恢复', async () => {
+    const home = makeHome();
+    const nbotHome = path.join(home, 'home');
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const valid = path.join(nbotHome, 'worktrees', 'repo', sessionId);
+    fs.mkdirSync(valid, { recursive: true });
+    const client = new WorkerClient({
+      hubWsUrl: 'ws://127.0.0.1:1',
+      workerToken: 'token',
+      nodeKey: 'test',
+      nbotHome,
+      authorizedDirs: [valid],
+    });
+    const sent: Array<Record<string, unknown>> = [];
+    client.sendRaw = (msg) => {
+      sent.push(msg as Record<string, unknown>);
+      return true;
+    };
+    const internals = client as unknown as {
+      removingWorktrees: Set<string>;
+      normalizeWorktreePath(value: string): string;
+      handleRunTurn(payload: Record<string, unknown>): Promise<void>;
+      resumeSessionForRecovery(
+        params: Record<string, unknown>
+      ): Promise<{ status: string; reason?: string }>;
+    };
+    internals.removingWorktrees.add(internals.normalizeWorktreePath(valid));
+    await internals.handleRunTurn({
+      sessionId,
+      agentId: 'codex',
+      cwd: valid,
+      prompt: '不应执行',
+      clientMsgId: 'r6-removing',
+    });
+    expect(
+      sent.some((item) => item.type === 'code.queue_ack')
+    ).toBe(true);
+    expect(
+      sent.some(
+        (item) =>
+          item.type === 'code.stream' &&
+          JSON.stringify(item.payload).includes('WORKTREE_REMOVING')
+      )
+    ).toBe(true);
+    const recovered = await internals.resumeSessionForRecovery({
+      agentId: 'codex',
+      externalRef: 'ext-1',
+      sessionId,
+      cwd: valid,
+    });
+    expect(recovered.status).toBe('failed');
+    expect(recovered.reason).toContain('正在清理');
+  });
+
   it('worktree 删除前识别本机活动/排队占用', () => {
     const home = makeHome();
     const nbotHome = path.join(home, 'home');

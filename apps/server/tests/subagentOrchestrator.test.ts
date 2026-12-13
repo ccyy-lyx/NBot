@@ -596,6 +596,122 @@ describe('B2-1 S2 子智能体编排', () => {
     }
   });
 
+  it('R6/S-B12 旧轮终态不得结算已启动的新追问轮次', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const created = await createChild(fixture, 'r6-active-follow', 'readonly');
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions
+            SET status = 'running', active_run_id = 'new-follow-run'
+          WHERE id = $1`,
+        [created.childSessionId]
+      );
+      await fixture.orchestrator.onTurnTerminal(
+        created.childSessionId,
+        'done',
+        'old-msg',
+        'old-run'
+      );
+      let run = (
+        await fixture.orchestrator.listSubagents(fixture.parentId)
+      ).find((item) => item.id === created.run.id);
+      expect(run?.status).toBe('running');
+      let wakes = await fixture.bundle.dbContext.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM code_messages
+          WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
+        [fixture.parentId]
+      );
+      expect(wakes[0].count).toBe('0');
+
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions
+            SET status = 'idle', active_run_id = NULL
+          WHERE id = $1`,
+        [created.childSessionId]
+      );
+      await fixture.orchestrator.onTurnTerminal(
+        created.childSessionId,
+        'done',
+        'old-msg',
+        'old-run'
+      );
+      run = (await fixture.orchestrator.listSubagents(fixture.parentId)).find(
+        (item) => item.id === created.run.id
+      );
+      expect(run?.status).toBe('done');
+      wakes = await fixture.bundle.dbContext.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM code_messages
+          WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
+        [fixture.parentId]
+      );
+      expect(wakes[0].count).toBe('1');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R6/S-B11 达到上限取消的唤醒保持 canceled 且不复活', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const created = await createChild(fixture, 'r6-canceled-wake', 'readonly');
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
+        [fixture.parentId]
+      );
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_subagent_runs
+            SET status = 'done', result_summary = '已完成', awaited = TRUE,
+                ended_at = NOW()
+          WHERE id = $1`,
+        [created.run.id]
+      );
+      await fixture.orchestrator.onQueueChanged(fixture.parentId);
+      const wakeRows = await fixture.bundle.dbContext.query<{
+        id: string;
+        client_msg_id: string;
+        status: string;
+        attempts: number | string;
+      }>(
+        `SELECT id, client_msg_id, status, attempts FROM code_send_queue
+          WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
+        [fixture.parentId]
+      );
+      expect(wakeRows).toHaveLength(1);
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_send_queue
+            SET status = 'canceled', error = '排队任务派发超时，已取消',
+                attempts = 3, lease_token = NULL
+          WHERE id = $1`,
+        [wakeRows[0]!.id]
+      );
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_subagent_runs SET awaited = TRUE WHERE id = $1`,
+        [created.run.id]
+      );
+      fixture.setOnline(false);
+      await fixture.orchestrator.onQueueChanged(fixture.parentId);
+      const after = await fixture.bundle.dbContext.query<{
+        status: string;
+        attempts: number | string;
+      }>(
+        `SELECT status, attempts FROM code_send_queue WHERE id = $1`,
+        [wakeRows[0]!.id]
+      );
+      expect(after[0].status).toBe('canceled');
+      expect(Number(after[0].attempts)).toBe(3);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
   it('可写子任务 worktree 创建失败时回退主目录并继续派发', async () => {
     const fixture = await createFixture();
     try {
@@ -644,6 +760,11 @@ describe('B2-1 S2 子智能体编排', () => {
       const first = await createChild(fixture, 'batch-1', 'readonly');
       await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
       await fixture.bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'agent', '第一批结果')`,
+        [first.childSessionId]
+      );
+      await fixture.bundle.dbContext.query(
         `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
         [fixture.parentId]
       );
@@ -661,6 +782,11 @@ describe('B2-1 S2 子智能体编排', () => {
       );
       const second = await createChild(fixture, 'batch-2', 'readonly');
       await fixture.bundle.dbContext.query(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'agent', '第二批结果')`,
+        [second.childSessionId]
+      );
+      await fixture.bundle.dbContext.query(
         `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
         [fixture.parentId]
       );
@@ -674,6 +800,19 @@ describe('B2-1 S2 子智能体编排', () => {
         [fixture.parentId]
       );
       expect(secondWakes[0].count).toBe('2');
+      // R6：第二批唤醒正文只能包含第二批结果，绝不复用第一批。
+      const wakePrompts = fixture.sent
+        .filter(
+          (item) =>
+            item.type === 'code.run_turn' &&
+            String(item.payload.clientMsgId ?? '').startsWith(
+              'subagent-wake:'
+            )
+        )
+        .map((item) => String(item.payload.prompt ?? ''));
+      const lastWake = wakePrompts.at(-1) ?? '';
+      expect(lastWake).toContain('第二批结果');
+      expect(lastWake).not.toContain('第一批结果');
     } finally {
       await fixture.bundle.close();
     }
