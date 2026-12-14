@@ -204,8 +204,8 @@ describe('agy 队列事件与 App 联动', () => {
           return new Promise<Response>((resolve) => { finishQueueRead = resolve; });
         }
         const items = sendQueueItems.filter((item) => item.sessionId === sessionId);
-        const ids = new URL(url, 'http://localhost').searchParams.get('clientMsgIds')?.split(',');
-        data = { items, ...(ids ? { statuses: Object.fromEntries(ids.map((id) => [
+        const ids = new URL(url, 'http://localhost').searchParams.getAll('clientMsgId');
+        data = { items, ...(ids.length ? { statuses: Object.fromEntries(ids.map((id) => [
           id, sendQueueStatuses[id] ?? { status: items.find((item) => item.clientMsgId === id)?.status ?? 'not_found' },
         ])) } : {}) };
       } else if (url.endsWith('/sessions/session-a/subagents') && includeChild) {
@@ -262,7 +262,7 @@ describe('agy 队列事件与 App 联动', () => {
   it('会话状态接口失败时，WebSocket 重连仍对账发送队列', async () => {
     vi.stubGlobal('WebSocket', FakeWebSocket);
     sendQueueItems = [{
-      id: 'queue-1', sessionId: 'session-a', clientMsgId: 'client-1',
+      id: 'queue-1', sessionId: 'session-a', clientMsgId: 'review,fixture',
       content: '等待回执任务', workflowSkill: 'auto', attachments: [],
       status: 'sending', position: 1, createdAt: now,
     }];
@@ -274,7 +274,7 @@ describe('agy 队列事件与 App 联动', () => {
     ).length;
 
     sendQueueItems = [];
-    sendQueueStatuses = { 'client-1': { status: 'canceled', error: '等待回执超时' } };
+    sendQueueStatuses = { 'review,fixture': { status: 'canceled', error: '等待回执超时' } };
     failSessionState = true;
     act(() => {
       const currentSocket = sockets[sockets.length - 1];
@@ -288,9 +288,35 @@ describe('agy 队列事件与 App 联动', () => {
         isQueueRead(url, 'session-a')
       ).length;
       expect(requestsAfter).toBeGreaterThan(requestsBefore);
+      expect(vi.mocked(fetch).mock.calls.some(([url]) =>
+        String(url).endsWith('/sessions/session-a/send-queue?clientMsgId=review%2Cfixture')
+      )).toBe(true);
       expect(screen.queryByText('等待回执任务')).not.toBeInTheDocument();
       expect(screen.getByRole('alert')).toHaveTextContent(/^排队任务发送失败：等待回执超时$/);
     });
+  });
+
+  it('已打开会话实时移除级联取消的队列项并展示原因', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    sendQueueItems = [
+      { id: 'queue-1', sessionId: 'session-a', clientMsgId: 'canceled-follow-up', content: '将被级联取消的追问',
+        workflowSkill: 'auto', attachments: [], status: 'queued', position: 1, createdAt: now },
+      { id: 'queue-2', sessionId: 'session-a', clientMsgId: 'other-follow-up', content: '其他排队项',
+        workflowSkill: 'auto', attachments: [], status: 'queued', position: 2, createdAt: now },
+    ];
+    await mountWorkspace(true);
+    expect(await screen.findByText('将被级联取消的追问')).toBeInTheDocument();
+    const queueReads = vi.mocked(fetch).mock.calls.filter(([url]) => isQueueRead(url, 'session-a')).length;
+
+    act(() => emitWs?.({ type: 'code.queue.updated', timestamp: now, payload: {
+      sessionId: 'session-a', itemId: 'queue-1', clientMsgId: 'canceled-follow-up',
+      status: 'canceled', runId: null, error: '父会话已停止',
+    } }));
+
+    expect(screen.queryByText('将被级联取消的追问')).not.toBeInTheDocument();
+    expect(screen.getByText('其他排队项')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/^排队任务发送失败：父会话已停止$/);
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => isQueueRead(url, 'session-a'))).toHaveLength(queueReads);
   });
 
   it('后台会话收到终态时先合并在线队列对账，再发送一次', async () => {

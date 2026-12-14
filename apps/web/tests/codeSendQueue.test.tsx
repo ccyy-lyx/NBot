@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { CodeSendQueueDeleteDto, CodeSendQueueListDto } from '@nbot/shared';
-import type { NBotApiClient } from '../src/lib/api';
+import { NBotApiClient } from '../src/lib/api';
 import { useCodeSendQueue } from '../src/hooks/useCodeSendQueue';
 
 /**
@@ -498,6 +498,69 @@ describe('S3 运行中发送队列', () => {
     }
     expect(result.current.bySession.s1).toEqual([]);
     expect(deleteCodeSendQueueItem).not.toHaveBeenCalled();
+  });
+
+  it.each(['POST 成功', 'HTTP 202', '队列快照', '实时推送'] as const)(
+    '%s 确认的托管项被另一端删除后，重连不会重新发送', async (source) => {
+      const item = serverQueueItem('跨端删除任务');
+      const input = makeInput(item.content);
+      const sendCodeMessage = vi.fn().mockResolvedValue(okResult);
+      const listCodeSendQueue = vi.fn().mockResolvedValue({ items: [item] });
+      const { result } = renderHook(() => useCodeSendQueue({
+        api: {
+          sendCodeMessage, listCodeSendQueue,
+          ...(source === 'POST 成功' ? { enqueueCodeSendQueue: vi.fn().mockResolvedValue(item) } : {}),
+        },
+        onSent: vi.fn(), onError: vi.fn(),
+      }));
+
+      if (source === '队列快照') {
+        await act(async () => { await result.current.hydrate('s1'); });
+      } else if (source === 'HTTP 202') {
+        // 202 本身即确认托管，即使补读尚未查到活动行。
+        listCodeSendQueue.mockResolvedValueOnce({ items: [] });
+        await act(async () => { result.current.retainServerQueued('s1', input, 'queued'); });
+      } else {
+        await act(async () => {
+          result.current.enqueue('s1', input);
+          if (source === '实时推送') result.current.applyServerStatus('s1', item.clientMsgId, 'sending');
+        });
+      }
+      expect(result.current.bySession.s1).toMatchObject([{ clientMsgId: item.clientMsgId, serverManaged: true }]);
+      act(() => { result.current.pauseAllSync(); });
+      listCodeSendQueue.mockResolvedValue({ items: [], statuses: { [item.clientMsgId]: { status: 'not_found' } } });
+      act(() => { result.current.resumeSync(); });
+      await act(async () => { await result.current.hydrate('s1'); });
+      expect(listCodeSendQueue).toHaveBeenLastCalledWith('s1', [item.clientMsgId]);
+      await act(async () => { await result.current.flush('s1'); });
+      expect(sendCodeMessage).not.toHaveBeenCalled();
+      expect(result.current.bySession.s1).toEqual([]);
+
+      act(() => { result.current.applyServerStatus('s1', item.clientMsgId, 'sending'); });
+      await act(async () => { await result.current.flush('s1'); });
+      expect(result.current.bySession.s1).toEqual([]);
+      expect(sendCodeMessage).not.toHaveBeenCalled();
+    }
+  );
+
+  it('按每批至多 50 个不重复的完整 ID 查询并合并状态', async () => {
+    const ids = ['review,fixture', ...Array.from({ length: 50 }, (_, index) => `id-${index}`)];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const batch = new URL(String(input), 'http://localhost').searchParams.getAll('clientMsgId');
+      return new Response(JSON.stringify({ ok: true, data: {
+        items: [], statuses: Object.fromEntries(batch.map((id) => [id, { status: 'not_found' }])),
+      } }));
+    });
+    try {
+      const api = new NBotApiClient({ getAccessToken: () => null });
+      const result = await api.listCodeSendQueue('s1', [...ids, ids[0]]);
+      const urls = fetchMock.mock.calls.map(([input]) => new URL(String(input), 'http://localhost'));
+      expect(urls.map((url) => url.searchParams.getAll('clientMsgId'))).toEqual([ids.slice(0, 50), ids.slice(50)]);
+      expect(urls[0].search).toContain('?clientMsgId=review%2Cfixture&');
+      expect(Object.keys(result.statuses ?? {})).toEqual(ids);
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 
   it.each(['sent', 'canceled'] as const)('入队响应丢失后，GET %s 权威收口', async (status) => {

@@ -253,8 +253,12 @@ export function useCodeSendQueue({
                 return [];
               }
               const lookup = lookups.get(item.clientMsgId);
-              if (lookup?.status === 'not_found' && !enqueuePendingRef.current.has(item.id) && !enqueueDeletingRef.current.has(item.id)) {
+              if (lookup?.status === 'not_found' && (item.serverManaged || item.serverId)) {
                 enqueueUnknownRef.current.delete(item.id);
+                rememberServerStatus(serverStatusRef.current, sessionId, item.clientMsgId, { status: 'deleted' });
+                return [];
+              }
+              if (lookup?.status === 'not_found' && enqueueUnknownRef.current.delete(item.id)) {
                 delete serverStatusRef.current[sessionId]?.[item.clientMsgId];
                 return [{ ...item, serverId: undefined, serverManaged: false, status: 'queued' as const, error: undefined }];
               }

@@ -1271,7 +1271,8 @@ export class NBotApiClient {
     let items: CodeQueuedSendDto[] = [];
     let statuses: CodeSendQueueListDto['statuses'];
     for (let start = 0; start < ids.length; start += 50) {
-      const query = new URLSearchParams({ clientMsgIds: ids.slice(start, start + 50).join(',') });
+      const query = new URLSearchParams();
+      for (const id of ids.slice(start, start + 50)) query.append('clientMsgId', id);
       const result = await this.request<CodeSendQueueListDto>(`${path}?${query}`);
       items = result.items;
       if (result.statuses) statuses = { ...statuses, ...result.statuses };
