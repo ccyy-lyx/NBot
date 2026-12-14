@@ -336,7 +336,35 @@ export async function buildCodeRunTurnPayload(
   };
 }
 
-/** 优先按持久化输入顺序比较轮次，旧协议缺输入关联时使用快照起点。 */
+/** 在会话锁内、调用传输前登记派发。领取与写入输入可以早于实际发送。 */
+export async function recordCodeDispatch(tx: DbTx, sessionId: string, clientMsgId: string): Promise<void> {
+  await tx.query(
+    `WITH dispatched AS (
+       UPDATE code_sessions
+          SET dispatch_seq = dispatch_seq + 1, active_dispatch_seq = dispatch_seq + 1,
+              active_run_id = NULL, status = 'running', updated_at = NOW()
+        WHERE id = $1
+        RETURNING dispatch_seq
+     )
+     UPDATE code_messages m SET dispatch_seq = dispatched.dispatch_seq
+       FROM dispatched WHERE m.code_session_id = $1 AND m.client_msg_id = $2`,
+    [sessionId, clientMsgId]
+  );
+}
+
+/** 只有本次领取或派发留下的临时运行态可以回退。 */
+export async function resetIdleAfterQueueDispatch(tx: DbTx, sessionId: string, clientMsgId: string): Promise<void> {
+  await tx.query(
+    `UPDATE code_sessions SET status = 'idle', active_dispatch_seq = NULL, updated_at = NOW()
+      WHERE id = $1 AND status = 'running' AND active_run_id IS NULL
+        AND (active_dispatch_seq IS NULL OR active_dispatch_seq = (
+          SELECT dispatch_seq FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2
+        ))`,
+    [sessionId, clientMsgId]
+  );
+}
+
+/** 有派发世代的轮次按持久归属裁决，历史快照沿用原有对账依据。 */
 export async function isRetiredCodeRun(
   tx: DbTx,
   sessionId: string,
@@ -344,24 +372,30 @@ export async function isRetiredCodeRun(
   clientMsgId: string | null
 ): Promise<boolean> {
   const [terminal] = await tx.query<{ retired: boolean }>(
-    `SELECT EXISTS (
-       SELECT 1 FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2 AND status = 'superseded'
-    ) OR EXISTS (
+    `WITH candidate AS (
+       SELECT r.status, r.started_at, m.created_at,
+              COALESCE(r.dispatch_seq, m.dispatch_seq) AS dispatch_seq,
+              s.dispatch_seq AS latest_dispatch_seq, s.active_dispatch_seq, s.active_run_id
+         FROM code_sessions s
+         LEFT JOIN code_turn_runs r ON r.code_session_id = s.id AND r.run_id = $2
+         LEFT JOIN code_messages m ON m.code_session_id = s.id AND m.client_msg_id = COALESCE($3, r.client_msg_id)
+        WHERE s.id = $1
+    )
+    SELECT COALESCE(candidate.status = 'superseded', FALSE)
+      OR (candidate.dispatch_seq IS NOT NULL AND (
+        candidate.dispatch_seq < candidate.latest_dispatch_seq OR
+        (candidate.active_dispatch_seq IS NULL AND candidate.active_run_id IS DISTINCT FROM $2)
+      )) OR EXISTS (
        SELECT 1 FROM code_session_events e
        LEFT JOIN code_turn_runs finished
          ON finished.code_session_id = e.code_session_id AND finished.run_id = e.run_id
-       LEFT JOIN code_turn_runs candidate
-         ON candidate.code_session_id = e.code_session_id AND candidate.run_id = $2
        LEFT JOIN code_messages finished_input
          ON finished_input.code_session_id = e.code_session_id AND finished_input.client_msg_id = finished.client_msg_id
-       LEFT JOIN code_messages candidate_input
-         ON candidate_input.code_session_id = e.code_session_id
-        AND candidate_input.client_msg_id = COALESCE($3, candidate.client_msg_id)
       WHERE e.code_session_id = $1 AND e.kind IN ('done', 'error')
         AND e.payload->>'terminalApplied' = 'true'
-        AND (e.run_id = $2 OR COALESCE(finished_input.created_at, finished.started_at)
-          > COALESCE(candidate_input.created_at, candidate.started_at))
-    ) AS retired`,
+        AND (e.run_id = $2 OR (candidate.dispatch_seq IS NULL AND
+          COALESCE(finished_input.created_at, finished.started_at) > COALESCE(candidate.created_at, candidate.started_at)))
+    ) AS retired FROM candidate`,
     [sessionId, runId, clientMsgId]
   );
   return terminal?.retired === true;
@@ -378,9 +412,12 @@ export async function retireReplacedCodeRuns(tx: DbTx, sessionId: string, runId:
       WHERE latest.code_session_id = $1 AND latest.run_id = $2
         AND previous.code_session_id = latest.code_session_id AND previous.run_id <> latest.run_id
         AND previous.status = 'running'
-        AND COALESCE((SELECT m.created_at FROM code_messages m
-                       WHERE m.code_session_id = previous.code_session_id AND m.client_msg_id = previous.client_msg_id),
-                     previous.started_at) < COALESCE(latest_input.created_at, latest.started_at)`,
+        AND CASE WHEN previous.dispatch_seq IS NOT NULL AND latest.dispatch_seq IS NOT NULL
+          THEN previous.dispatch_seq < latest.dispatch_seq
+          ELSE COALESCE((SELECT m.created_at FROM code_messages m
+                          WHERE m.code_session_id = previous.code_session_id AND m.client_msg_id = previous.client_msg_id),
+                        previous.started_at) < COALESCE(latest_input.created_at, latest.started_at)
+        END`,
     [sessionId, runId]
   );
 }

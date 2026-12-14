@@ -95,6 +95,38 @@ async function waitFor<T>(
 }
 
 describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
+  it('R8 逐值查询按一个 ID 返回含逗号的取消项', async () => {
+    const { bundle, auth, parentId } = await setup();
+    const url = `/api/v1/code/sessions/${parentId}/send-queue`;
+    try {
+      const queued = await bundle.app.inject({
+        method: 'POST', url, headers: auth,
+        payload: { content: '含逗号的任务', clientMsgId: 'review,fixture' },
+      });
+      expect(queued.statusCode).toBe(201);
+      await bundle.dbContext.query(
+        `UPDATE code_send_queue SET status = 'canceled', error = '任务已取消'
+          WHERE code_session_id = $1 AND client_msg_id = 'review,fixture'`, [parentId]
+      );
+      const query = await bundle.app.inject({
+        method: 'GET', url: `${url}?clientMsgId=review%2Cfixture&clientMsgId=%20review%2Cfixture%20&clientMsgIds=a,b`,
+        headers: auth,
+      });
+      expect(query.statusCode).toBe(200);
+      expect(query.json().data).toEqual({
+        items: [], statuses: { 'review,fixture': { status: 'canceled', error: '任务已取消' },
+          a: { status: 'not_found' }, b: { status: 'not_found' } },
+      });
+      const fifty = Array.from({ length: 50 }, (_, index) => `id-${index}`).join(',');
+      for (const invalid of ['%20', '%00', 'a'.repeat(65), `extra&clientMsgIds=${fifty}`]) {
+        const response = await bundle.app.inject({ method: 'GET', url: `${url}?clientMsgId=${invalid}`, headers: auth });
+        expect(response.statusCode).toBe(400);
+      }
+    } finally {
+      await bundle.close();
+    }
+  });
+
   it('R8 GET 队列只读区分五种持久状态，并保留原活动列表', async () => {
     const { bundle, auth, parentId, projectId, sent } = await setup();
     const dispatch = vi.spyOn(bundle.codeSendDispatcher, 'dispatchNext');
@@ -206,6 +238,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
 
   it('R8 三轮追问失败级联取消首轮孙任务并唤醒根会话', async () => {
     const { bundle, auth, parentId, hub, sent } = await setup();
+    const broadcast = vi.spyOn(bundle.clientHub, 'broadcastToRole');
     try {
       const child = await bundle.subagentOrchestrator.createDelegatedTask({
         parentSessionId: parentId, prompt: '子任务', permissionMode: 'readonly', idempotencyKey: 'r8-r3-child',
@@ -265,9 +298,14 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       expect(await bundle.subagentOrchestrator.listSubagents(child.childSessionId))
         .toMatchObject([{ id: grandchild.run.id, status: 'canceled' }]);
       expect(sent).toContainEqual({ type: 'code.abort_session', payload: { sessionId: grandchild.childSessionId } });
-      expect(await bundle.dbContext.query(
-        'SELECT status FROM code_send_queue WHERE code_session_id = $1', [grandchild.childSessionId]
-      )).toEqual([{ status: 'canceled' }]);
+      const [canceled] = await bundle.dbContext.query<{ id: string; status: string; error: string }>(
+        'SELECT id, status, error FROM code_send_queue WHERE code_session_id = $1', [grandchild.childSessionId]
+      );
+      expect(canceled).toMatchObject({ status: 'canceled', error: '父会话已停止' });
+      expect(broadcast).toHaveBeenCalledWith('owner', 'code.queue.updated', expect.objectContaining({
+        sessionId: grandchild.childSessionId, itemId: canceled.id, clientMsgId: 'r8-r3-grandchild-follow',
+        status: 'canceled', error: canceled.error,
+      }));
       await bundle.codeSendDispatcher.reconcileSweep();
       expect(sent.some(({ payload }) => payload.clientMsgId === 'r8-r3-grandchild-follow')).toBe(false);
       expect(await bundle.subagentOrchestrator.listSubagents(parentId))
@@ -275,6 +313,141 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       const wakeFrames = sent.filter(({ type, payload }) => type === 'code.run_turn' && payload.sessionId === parentId);
       expect(wakeFrames).toHaveLength(1);
       expect(wakeFrames[0].payload.prompt).toEqual(expect.stringContaining('追问失败'));
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R8 旧轮无快照，新轮恢复后迟到首帧只结清送达', async () => {
+    const { bundle, auth, parentId, hub, sent } = await setup();
+    const url = `/api/v1/code/sessions/${parentId}`;
+    try {
+      const db = bundle.dbContext;
+      await db.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
+      expect((await bundle.app.inject({
+        method: 'POST', url: `${url}/send-queue`, headers: auth,
+        payload: { content: '旧轮', clientMsgId: 'queued-old' },
+      })).statusCode).toBe(201);
+      expect(await db.query('SELECT run_id FROM code_turn_runs WHERE code_session_id = $1', [parentId])).toEqual([]);
+      // 模拟第一次恢复已释放活动槽位，此时旧队列仍持有未确认租约。
+      await db.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
+      expect((await bundle.app.inject({
+        method: 'POST', url: `${url}/messages`, headers: auth,
+        payload: { content: '新轮', clientMsgId: 'direct-new' },
+      })).statusCode).toBe(201);
+      await hub.handleCodeStream({ sessionId: parentId, clientMsgId: 'direct-new', runId: 'new-run',
+        eventId: 'new-progress', kind: 'text', content: '新轮开始' });
+      await db.query(`UPDATE code_sessions SET status = 'interrupted_offline', recovery_status = 'pending',
+        external_session_ref = 'recovery-fixture' WHERE id = $1`, [parentId]);
+      const resume = vi.spyOn(bundle.workerHub, 'callWorkerRpc').mockResolvedValue({ status: 'recovered' });
+      const recovery = await bundle.app.inject({ method: 'POST', url: `${url}/recovery/retry`, headers: auth });
+      expect(recovery.statusCode).toBe(200);
+      expect(recovery.json().data.status).toBe('recovered');
+      expect(resume).toHaveBeenCalledWith('code.recovery.resume', expect.any(Object), 90_000);
+      expect(await db.query(`SELECT event_id FROM code_session_events WHERE code_session_id = $1
+        AND kind IN ('done', 'error')`, [parentId])).toEqual([]);
+
+      await hub.handleCodeStream({ sessionId: parentId, clientMsgId: 'queued-old', runId: 'old-run',
+        eventId: 'old-first-late', kind: 'text', content: '旧轮首帧迟到' });
+      expect((await bundle.codeSendDispatcher.reconcileSweep(Date.now() + 120_000)).sent).toBe(1);
+      expect(await db.query(`SELECT s.status, s.active_run_id, q.status AS queue_status, q.lease_token, q.run_id
+        FROM code_sessions s JOIN code_send_queue q ON q.code_session_id = s.id WHERE s.id = $1`, [parentId]))
+        .toEqual([{ status: 'idle', active_run_id: null, queue_status: 'sent', lease_token: null, run_id: 'old-run' }]);
+      expect((await bundle.app.inject({
+        method: 'POST', url: `${url}/send-queue`, headers: auth,
+        payload: { content: '下个队首', clientMsgId: 'queued-next' },
+      })).statusCode).toBe(201);
+      expect(sent.filter(({ type }) => type === 'code.run_turn').map(({ payload }) => payload.clientMsgId))
+        .toEqual(['queued-old', 'direct-new', 'queued-next']);
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R8 发送前 SQL 失败后补派按真实发送顺序绑定并应用终态', async () => {
+    const { bundle, auth, parentId, hub, sent } = await setup();
+    const url = `/api/v1/code/sessions/${parentId}`;
+    try {
+      const db = bundle.dbContext;
+      await db.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
+      const transact = db.withTransaction.bind(db);
+      let sqlError: unknown;
+      const fault = vi.spyOn(db, 'withTransaction').mockImplementation((fn) => transact((tx) => {
+        const query: DbTx['query'] = async (sql, params) => {
+          if (!sqlError && sql.includes('SELECT run_id, status FROM code_turn_runs')) {
+            try {
+              await tx.query('SELECT 1 / 0');
+            } catch (error) {
+              sqlError = error;
+              throw error;
+            }
+          }
+          return tx.query(sql, params);
+        };
+        return fn({ ...tx, query });
+      }));
+      try {
+        expect((await bundle.app.inject({
+          method: 'POST', url: `${url}/send-queue`, headers: auth,
+          payload: { content: '先入库的队列输入', clientMsgId: 'queue-a' },
+        })).statusCode).toBe(201);
+      } finally {
+        fault.mockRestore();
+      }
+      expect(sqlError).toMatchObject({ code: '22012' });
+      expect(sent.filter(({ type }) => type === 'code.run_turn')).toHaveLength(0);
+      expect((await bundle.app.inject({
+        method: 'POST', url: `${url}/messages`, headers: auth,
+        payload: { content: '先发出的直发输入', clientMsgId: 'direct-b' },
+      })).statusCode).toBe(201);
+      expect(await db.query(`SELECT client_msg_id FROM code_messages WHERE code_session_id = $1
+        ORDER BY created_at`, [parentId])).toEqual([{ client_msg_id: 'queue-a' }, { client_msg_id: 'direct-b' }]);
+      bundle.workerHub.hooks.onTurnTerminal = undefined;
+      await hub.handleCodeStream({ sessionId: parentId, clientMsgId: 'direct-b', runId: 'direct-run',
+        eventId: 'direct-done', kind: 'done' });
+      expect(await bundle.codeSendDispatcher.dispatchNext(parentId)).toBe('dispatched');
+      const frames = sent.filter(({ type }) => type === 'code.run_turn');
+      expect(frames.map(({ payload }) => payload.clientMsgId)).toEqual(['direct-b', 'queue-a']);
+      const turn = { sessionId: parentId, clientMsgId: 'queue-a', runId: 'queue-run' };
+      await hub.handleQueueAck({ ...turn, leaseToken: frames[1].payload.leaseToken });
+      expect(await db.query('SELECT status, active_run_id FROM code_sessions WHERE id = $1', [parentId]))
+        .toEqual([{ status: 'running', active_run_id: 'queue-run' }]);
+      await hub.handleCodeStream({ ...turn, eventId: 'queue-done', kind: 'done', content: '队列任务完成' });
+      expect(await db.query(`SELECT payload->>'terminalApplied' AS applied FROM code_session_events
+        WHERE code_session_id = $1 AND event_id = 'queue-done'`, [parentId])).toEqual([{ applied: 'true' }]);
+      expect(await db.query('SELECT status, active_run_id FROM code_sessions WHERE id = $1', [parentId]))
+        .toEqual([{ status: 'idle', active_run_id: null }]);
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('R8 派发世代迁移可重复执行，历史租约与运行快照仍可结算', async () => {
+    const { bundle, parentId, hub } = await setup();
+    try {
+      const db = bundle.dbContext;
+      await db.query(`INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id)
+        VALUES ($1, 'owner', '历史输入', 'legacy-input')`, [parentId]);
+      await db.query(`INSERT INTO code_send_queue
+        (code_session_id, client_msg_id, content, workflow_skill, position, status, lease_token)
+        VALUES ($1, 'legacy-input', '历史输入', 'auto', 1, 'sending', 'legacy-lease')`, [parentId]);
+      await hub.handleCodeStream({ sessionId: parentId, clientMsgId: 'legacy-input', runId: 'legacy-run',
+        eventId: 'legacy-progress', kind: 'text', content: '历史进度' });
+
+      const migration = await readFile(new URL('../drizzle/0048_code_dispatch_generation.sql', import.meta.url), 'utf8');
+      await db.exec(migration);
+      await db.exec(migration);
+      expect(await db.query(`SELECT s.dispatch_seq::text, s.active_dispatch_seq, m.dispatch_seq AS input_seq,
+          r.dispatch_seq AS run_seq, r.status
+        FROM code_sessions s JOIN code_messages m ON m.code_session_id = s.id
+        JOIN code_turn_runs r ON r.code_session_id = s.id AND r.client_msg_id = m.client_msg_id
+        WHERE s.id = $1`, [parentId])).toEqual([{
+        dispatch_seq: '0', active_dispatch_seq: null, input_seq: null, run_seq: null, status: 'running',
+      }]);
+      await hub.handleQueueAck({ sessionId: parentId, clientMsgId: 'legacy-input', runId: 'legacy-run', leaseToken: 'legacy-lease' });
+      expect(await db.query(`SELECT q.status AS queue_status, s.active_run_id FROM code_send_queue q
+        JOIN code_sessions s ON s.id = q.code_session_id WHERE s.id = $1`, [parentId]))
+        .toEqual([{ queue_status: 'sent', active_run_id: 'legacy-run' }]);
     } finally {
       await bundle.close();
     }

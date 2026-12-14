@@ -355,7 +355,7 @@ export async function recoverSession(
     if (status === 'recovered') {
       await deps.db.query(
         `UPDATE code_sessions
-            SET status = 'idle', active_run_id = NULL, updated_at = NOW()
+            SET status = 'idle', active_run_id = NULL, active_dispatch_seq = NULL, updated_at = NOW()
           WHERE id = $1 AND status IN ('interrupted_offline', 'failed')`,
         [sessionId]
       );

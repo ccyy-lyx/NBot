@@ -19,6 +19,7 @@ import { AppError } from '../lib/errors.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
+  recordCodeDispatch,
   resolveSessionWorkdir,
   type CodeMcpRuntimeConfig,
   type CodeTurnSessionRow,
@@ -867,7 +868,7 @@ export class SubagentOrchestrator {
       expired += 1;
       await this.db.query(
         `UPDATE code_sessions
-            SET status = 'aborted', active_run_id = NULL, updated_at = NOW()
+            SET status = 'aborted', active_run_id = NULL, active_dispatch_seq = NULL, updated_at = NOW()
           WHERE id = $1 AND status NOT IN ('idle', 'failed')`,
         [updated[0].child_session_id]
       );
@@ -1012,7 +1013,8 @@ export class SubagentOrchestrator {
     const runClientMsgId = `subagent-run:${runId}`;
     let child: CodeTurnSessionRow | null = null;
     let createdWorktree: { path: string; branch: string } | null = null;
-    let phase: 'prepare' | 'beforeSend' | 'sendAttempted' = 'prepare';
+    let phase: 'prepare' | 'beforeSend' = 'prepare';
+    let transportCalled = false;
     this.preparingRuns.add(runId);
     try {
       child = await this.loadSession(claimed[0].child_session_id);
@@ -1135,16 +1137,39 @@ export class SubagentOrchestrator {
       if (!this.workerHub.isOnline()) {
         throw new Error('WORKER_OFFLINE_BEFORE_SEND');
       }
-      // 调用传输即进入送达未决窗口，取消须保留输入和隔离目录。
-      this.preparingRuns.delete(runId);
-      phase = 'sendAttempted';
-      this.workerHub.sendToWorker('code.run_turn', payload);
+      const childSessionId = child.id;
+      let transportError: unknown;
+      let transportFailed = false;
+      const dispatched = await this.db.withTransaction(async (tx) => {
+        const [locked] = await tx.query<{ status: string }>(
+          'SELECT status FROM code_subagent_runs WHERE id = $1 FOR UPDATE', [runId]
+        );
+        if (locked?.status !== 'running' || this.cancelledRuns.has(runId)) return false;
+        await recordCodeDispatch(tx, childSessionId, runClientMsgId);
+        if (this.cancelledRuns.has(runId)) throw new Error('子任务在发送前已取消');
+        if (!this.workerHub.isOnline()) throw new Error('WORKER_OFFLINE_BEFORE_SEND');
+        // 调用传输即进入送达未决窗口，取消须保留输入和隔离目录。
+        this.preparingRuns.delete(runId);
+        transportCalled = true;
+        try {
+          this.workerHub.sendToWorker('code.run_turn', payload);
+        } catch (error) {
+          transportFailed = true;
+          transportError = error;
+        }
+        return true;
+      });
+      if (!dispatched) {
+        if (createdWorktree) await this.removeUnusedWorktree(child.id, createdWorktree);
+        return false;
+      }
+      if (transportFailed) throw transportError;
       this.broadcast(claimed[0], claimed[0].parent_session_id);
       return true;
     } catch (err) {
       const message =
         err instanceof Error ? redactSensitiveText(err.message).slice(0, 1000) : '派发失败';
-      if (phase === 'sendAttempted') {
+      if (transportCalled) {
         // 已调用传输，保留运行名额与输入，由 Worker 终态或对账结算。
         this.logger.warn(
           { parentSessionId: run.parent_session_id, runId, errorDetail: message },
@@ -1566,15 +1591,16 @@ export class SubagentOrchestrator {
           WHERE id = $1 AND status NOT IN ('idle', 'failed')`,
         [run.child_session_id]
       );
-      if (!advanceParent) {
-        // 级联取消时同时结清下层追问，防止租约扫描重新派发已取消的子任务。
-        await tx.query(
+      // 级联取消时同时结清下层追问，防止租约扫描重新派发已取消的子任务。
+      const canceledQueue = !advanceParent
+        ? await tx.query<{ id: string; code_session_id: string; client_msg_id: string; run_id: string | null; error: string }>(
           `UPDATE code_send_queue
               SET status = 'canceled', error = $2, lease_token = NULL, updated_at = NOW()
-            WHERE code_session_id = $1 AND status IN ('queued', 'sending')`,
+            WHERE code_session_id = $1 AND status IN ('queued', 'sending')
+            RETURNING id, code_session_id, client_msg_id, run_id, error`,
           [run.child_session_id, reason]
-        );
-      }
+        )
+        : [];
       // 没有运行快照也可能已经发出，只清理由当前派发确认尚未发送的输入。
       if (this.preparingRuns.has(run.id)) {
         await tx.query(
@@ -1587,9 +1613,19 @@ export class SubagentOrchestrator {
           [run.child_session_id, `subagent-run:${run.id}`]
         );
       }
-      return rows[0] ?? null;
+      return { run: rows[0], canceledQueue };
     });
     if (!updated) return false;
+    for (const item of updated.canceledQueue) {
+      this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
+        sessionId: item.code_session_id,
+        itemId: item.id,
+        clientMsgId: item.client_msg_id,
+        status: 'canceled',
+        runId: item.run_id,
+        error: item.error,
+      });
+    }
     if (this.workerHub.isOnline()) {
       try {
         this.workerHub.sendToWorker('code.abort_session', {
@@ -1600,15 +1636,15 @@ export class SubagentOrchestrator {
       }
     }
     await this.appendParentNotice(
-      updated,
-      `子任务《${updated.title}》已取消：${reason}`
+      updated.run,
+      `子任务《${updated.run.title}》已取消：${reason}`
     );
-    this.broadcast(updated, updated.parent_session_id);
+    this.broadcast(updated.run, updated.run.parent_session_id);
     // R2/S-B11：单子取消后走同一结算入口，推进下一个子任务或唤醒父会话
     // 不阻塞取消请求：目录准备持锁期间也能先完成取消状态转换
     if (advanceParent) {
-      void this.dispatchReadyChildren(updated.parent_session_id)
-        .then(() => this.maybeWakeParent(updated.parent_session_id))
+      void this.dispatchReadyChildren(updated.run.parent_session_id)
+        .then(() => this.maybeWakeParent(updated.run.parent_session_id))
         .catch(() => undefined);
     }
     return true;

@@ -73,6 +73,7 @@ import { createSessionWorktree } from '../services/codeWorktree.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
+  recordCodeDispatch,
   getMcpPolicy,
   loadHandoffSummary,
   recordToModelOptions,
@@ -3842,47 +3843,62 @@ export function registerCodeRoutes(
 
       // M1 S14：消息已入库，把队列项置为 sending 并等待 Worker 回执；不再发送成功即删除。
       // R1：每次派发生成租约标识，ack/对账只确认同一批
-      const queueRows = await dbContext.query<{
-        lease_token: string | null;
-        attempts: number | string;
-      }>(
-        `UPDATE code_send_queue
-            SET status = 'sending', attempts = attempts + 1,
-                last_attempt_at = NOW(), last_error = NULL,
-                lease_token = gen_random_uuid()::text,
-                lease_version = lease_version + 1,
-                updated_at = NOW()
-          WHERE code_session_id = $1 AND client_msg_id = $2
-            AND status IN ('queued', 'sending')
-          RETURNING lease_token, attempts`,
-        [id, body.clientMsgId]
-      );
-      const leaseToken = queueRows[0]?.lease_token ?? null;
-      const attempts = Number(queueRows[0]?.attempts ?? 1);
-
       // 实时派发给主力电脑本地 Worker；若提交后瞬间掉线则立刻补偿状态为 interrupted_offline 避免脏 running
+      let attempts = 1;
+      let sendError: unknown;
+      let transportFailed = false;
+      let transportCalled = false;
       try {
-        workerHub.sendToWorker(
-          'code.run_turn',
-          await buildCodeRunTurnPayload(
-            dbContext,
-            { ...session, project_abs_path: txResult.worktreeCwd },
-            {
-              content: trimmed,
-              workflowSkill: effectiveSkill,
-              attachments,
-              handoffSummary,
-              clientMsgId: body.clientMsgId,
-              leaseToken,
-              mcpServers: buildCodeMcpServers(
-                options.mcp,
-                id,
-                body.clientMsgId
-              ),
-            }
-          )
+        const payload = await buildCodeRunTurnPayload(
+          dbContext,
+          { ...session, project_abs_path: txResult.worktreeCwd },
+          {
+            content: trimmed,
+            workflowSkill: effectiveSkill,
+            attachments,
+            handoffSummary,
+            clientMsgId: body.clientMsgId,
+            mcpServers: buildCodeMcpServers(options.mcp, id, body.clientMsgId),
+          }
         );
+        await dbContext.withTransaction(async (tx) => {
+          await tx.query('SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE', [id]);
+          const [queueItem] = await tx.query<{ lease_token: string | null; attempts: number | string }>(
+            `UPDATE code_send_queue
+                SET status = 'sending', attempts = attempts + 1,
+                    last_attempt_at = NOW(), last_error = NULL,
+                    lease_token = gen_random_uuid()::text, lease_version = lease_version + 1, updated_at = NOW()
+              WHERE code_session_id = $1 AND client_msg_id = $2 AND status IN ('queued', 'sending')
+              RETURNING lease_token, attempts`, [id, body.clientMsgId]
+          );
+          attempts = Number(queueItem?.attempts ?? 1);
+          await recordCodeDispatch(tx, id, body.clientMsgId);
+          if (!workerHub.isOnline()) {
+            throw new AppError({
+              statusCode: 409,
+              code: ErrorCode.WORKER_OFFLINE,
+              message: 'Primary development worker is offline',
+              userMessage: '主力电脑离线，请先开机连接',
+            });
+          }
+          if (queueItem?.lease_token) payload.leaseToken = queueItem.lease_token;
+          transportCalled = true;
+          try {
+            workerHub.sendToWorker('code.run_turn', payload);
+          } catch (error) {
+            // 调用传输后即保留派发记录，Worker 仍可能收到帧。
+            transportFailed = true;
+            sendError = error;
+            await tx.query(
+              `UPDATE code_sessions SET status = 'interrupted_offline', active_dispatch_seq = NULL,
+                  updated_at = NOW() WHERE id = $1`, [id]
+            );
+          }
+        });
+        if (transportFailed) throw sendError;
       } catch (err) {
+        // 传输成功返回但提交异常时保留在途状态，等待回执与对账。
+        if (transportCalled && !transportFailed) throw err;
         // S-B05：即时派发失败达到重试上限后取消并提示，不再无限回队
         if (attempts >= CODE_SEND_MAX_ATTEMPTS) {
           await dbContext
@@ -3916,9 +3932,10 @@ export function registerCodeRoutes(
             )
             .catch(() => undefined);
         }
-        await dbContext
+        if (!transportFailed) await dbContext
           .query(
-            `UPDATE code_sessions SET status = 'interrupted_offline', updated_at = NOW() WHERE id = $1`,
+            `UPDATE code_sessions SET status = 'interrupted_offline', active_dispatch_seq = NULL,
+                updated_at = NOW() WHERE id = $1`,
             [id]
           )
           .catch(() => undefined);

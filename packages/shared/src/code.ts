@@ -412,15 +412,23 @@ export const CodeSendMessageReqSchema = z.object({
 });
 export type CodeSendMessageReq = z.infer<typeof CodeSendMessageReqSchema>;
 
-/** GET /send-queue 支持逗号分隔与重复参数，按去重后的标识数量限流。 */
+const RepeatedQueryValueSchema = z.union([z.string(), z.array(z.string())])
+  .transform((value) => [value].flat());
+
+/** GET /send-queue：clientMsgId 逐值匹配，clientMsgIds 保留旧版逗号分隔。 */
 export const CodeSendQueueLookupQuerySchema = z.object({
-  clientMsgIds: z.union([z.string(), z.array(z.string())])
-    .transform((value) => [value].flat().flatMap((part) => part.split(',')))
-    .pipe(z.array(CodeClientMsgIdSchema.refine((id) => !id.includes('\0'), '消息标识不能包含空字符')))
+  clientMsgIds: RepeatedQueryValueSchema.optional(),
+  clientMsgId: RepeatedQueryValueSchema.optional(),
+}).transform(({ clientMsgIds, clientMsgId }) => ({
+  clientMsgIds: clientMsgIds || clientMsgId
+    ? [...(clientMsgIds ?? []).flatMap((value) => value.split(',')), ...(clientMsgId ?? [])]
+    : undefined,
+})).pipe(z.object({
+  clientMsgIds: z.array(CodeClientMsgIdSchema.refine((id) => !id.includes('\0'), '消息标识不能包含空字符'))
     .transform((ids) => [...new Set(ids)])
     .pipe(z.array(z.string()).min(1).max(50, '最多查询 50 个不同的消息标识'))
     .optional(),
-});
+}));
 
 /** S11：附件元数据（Hub 只临时中转，不长期保存文件内容） */
 export interface CodeAttachmentMetaDto {

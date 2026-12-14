@@ -14,6 +14,8 @@ import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
   loadHandoffSummary,
+  recordCodeDispatch,
+  resetIdleAfterQueueDispatch,
   type CodeMcpRuntimeConfig,
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
@@ -330,12 +332,21 @@ export class CodeSendDispatcher {
         if (!this.isWorkerReady() || claimed.session.worker_node_id !== this.workerHub.getActiveNodeId()) {
           return 'offline';
         }
+        await recordCodeDispatch(tx, sessionId, claimed.item.client_msg_id);
+        if (!this.isWorkerReady() || claimed.session.worker_node_id !== this.workerHub.getActiveNodeId()) {
+          throw new Error('Worker 连接已变化，等待补派');
+        }
         transportCalled = true;
-        this.workerHub.sendToWorker('code.run_turn', payload);
+        try {
+          this.workerHub.sendToWorker('code.run_turn', payload);
+        } catch (error) {
+          return { transportError: error };
+        }
         transportReturned = true;
         return 'dispatched';
       });
       if (typeof outcome === 'object') {
+        if ('transportError' in outcome) throw outcome.transportError;
         if (!outcome.sent) return 'blocked';
         this.broadcast({ ...claimed.item, run_id: outcome.runId }, 'sent', null);
         return this.dispatchOnce(sessionId);
@@ -493,12 +504,7 @@ export class CodeSendDispatcher {
           applied = false;
           return;
         }
-        await tx.query(
-          `UPDATE code_sessions
-              SET status = 'idle', updated_at = NOW()
-            WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
-          [item.code_session_id]
-        );
+        await resetIdleAfterQueueDispatch(tx, item.code_session_id, item.client_msg_id);
       });
     } catch (err) {
       applied = false;
@@ -563,7 +569,7 @@ export class CodeSendDispatcher {
             last_error = 'Worker 未确认，自动重试', updated_at = NOW() WHERE id = $1`,
         [item.id]
       );
-      await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
+      await resetIdleAfterQueueDispatch(tx, item.code_session_id, item.client_msg_id);
       return { status: 'queued' as const };
     });
   }
@@ -586,7 +592,9 @@ export class CodeSendDispatcher {
       return { runId, sent: false };
     }
     const sent = await this.markSent(tx, item, runId);
-    if (ownership === 'retired' && sent) await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
+    if (ownership === 'retired' && sent) {
+      await resetIdleAfterQueueDispatch(tx, item.code_session_id, item.client_msg_id);
+    }
     return { runId, sent };
   }
 
@@ -613,7 +621,7 @@ export class CodeSendDispatcher {
         [item.id, QUEUE_CANCEL_NOTICE, item.lease_token ?? null]
       );
     if (rows.length === 0) return false;
-    await this.resetIdleSessionIfNoRun(tx, item.code_session_id);
+    await resetIdleAfterQueueDispatch(tx, item.code_session_id, item.client_msg_id);
     return true;
   }
 
@@ -642,19 +650,6 @@ export class CodeSendDispatcher {
     this.broadcast(item, 'canceled', reason);
     // R2/S-B12：追问取消后触发子任务结算/父唤醒判定
     this.onQueueChanged?.(item.code_session_id);
-  }
-
-  /** 派发中断后，仅当没有真实运行轮次时把会话恢复为空闲 */
-  private async resetIdleSessionIfNoRun(
-    tx: DbTx,
-    sessionId: string
-  ): Promise<void> {
-    await tx.query(
-      `UPDATE code_sessions
-          SET status = 'idle', updated_at = NOW()
-        WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
-      [sessionId]
-    );
   }
 
   /** 与回执及流事件使用同一锁顺序，避免队列回滚抢占已落库终态。 */

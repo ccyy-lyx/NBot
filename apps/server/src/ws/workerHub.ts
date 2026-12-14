@@ -25,7 +25,7 @@ import {
 } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
-import { bindQueuedRun, isRetiredCodeRun, retireReplacedCodeRuns } from '../services/codeTurnContext.js';
+import { bindQueuedRun, isRetiredCodeRun, resetIdleAfterQueueDispatch, retireReplacedCodeRuns } from '../services/codeTurnContext.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -1308,6 +1308,7 @@ export class WorkerHub {
         `UPDATE code_sessions s
             SET status = 'interrupted_offline',
                 active_run_id = NULL,
+                active_dispatch_seq = NULL,
                 recovery_status = CASE
                   WHEN s.external_session_ref IS NOT NULL THEN 'pending'
                   ELSE s.recovery_status
@@ -1637,9 +1638,8 @@ export class WorkerHub {
       if (locked[0].status === 'interrupted_offline') return null;
       if (locked[0].status === 'aborted' && !isTerminal) return null;
       const activeRunId = locked[0].active_run_id ?? null;
-      const runOwnsTurn = !runId || (activeRunId
-        ? runId === activeRunId
-        : !(await isRetiredCodeRun(tx, sessionId, runId, clientMsgId)));
+      const runOwnsTurn = !runId || ((!activeRunId || runId === activeRunId) &&
+        !(await isRetiredCodeRun(tx, sessionId, runId, clientMsgId)));
       const terminalApplied = isTerminal && runOwnsTurn;
 
       const existing = await tx.query<{ seq: string | number }>(
@@ -1798,11 +1798,12 @@ export class WorkerHub {
             : null;
         await tx.query(
           `INSERT INTO code_turn_runs
-             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, current_tool, started_at, ended_at)
+             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, current_tool, started_at, ended_at, dispatch_seq)
            SELECT $1::uuid, p.worker_node_id, $2::varchar, $6::varchar, $3::varchar, $4::bigint, $5::text, clock_timestamp(),
-                   CASE WHEN $3::varchar IN ('done', 'error') THEN NOW() ELSE NULL END
+                   CASE WHEN $3::varchar IN ('done', 'error') THEN NOW() ELSE NULL END, input.dispatch_seq
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
+             LEFT JOIN code_messages input ON input.code_session_id = s.id AND input.client_msg_id = $6::varchar
             WHERE s.id = $1::uuid
            ON CONFLICT (code_session_id, run_id) DO UPDATE
               SET status = CASE
@@ -1810,6 +1811,7 @@ export class WorkerHub {
                     ELSE EXCLUDED.status
                   END,
                  client_msg_id = COALESCE(EXCLUDED.client_msg_id, code_turn_runs.client_msg_id),
+                 dispatch_seq = COALESCE(code_turn_runs.dispatch_seq, EXCLUDED.dispatch_seq),
                  last_seq = GREATEST(code_turn_runs.last_seq, EXCLUDED.last_seq),
                  current_tool = COALESCE(EXCLUDED.current_tool, code_turn_runs.current_tool),
                   ended_at = COALESCE(code_turn_runs.ended_at, EXCLUDED.ended_at)`,
@@ -1830,6 +1832,7 @@ export class WorkerHub {
                       WHEN $2::varchar IN ('done', 'error') THEN NULL
                       ELSE $1::varchar
                     END,
+                    active_dispatch_seq = CASE WHEN $2::varchar IN ('done', 'error') THEN NULL ELSE active_dispatch_seq END,
                     updated_at = NOW()
               WHERE id = $3::uuid`,
             [runIdForSnapshot, runStatus, sessionId]
@@ -2107,13 +2110,15 @@ export class WorkerHub {
       // 迟到的回执保留已结束的运行快照。
       const [snapshot] = await tx.query<{ status: string }>(
           `INSERT INTO code_turn_runs
-             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, started_at)
-           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, 'running', 0, clock_timestamp()
+             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, started_at, dispatch_seq)
+           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, 'running', 0, clock_timestamp(), input.dispatch_seq
              FROM code_sessions s
              JOIN authorized_projects p ON p.id = s.project_id
+             LEFT JOIN code_messages input ON input.code_session_id = s.id AND input.client_msg_id = $3::varchar
             WHERE s.id = $1::uuid
            ON CONFLICT (code_session_id, run_id) DO UPDATE
              SET client_msg_id = COALESCE(EXCLUDED.client_msg_id, code_turn_runs.client_msg_id),
+                 dispatch_seq = COALESCE(code_turn_runs.dispatch_seq, EXCLUDED.dispatch_seq),
                  status = CASE
                    WHEN code_turn_runs.status IN ('done', 'error', 'superseded') THEN code_turn_runs.status
                    ELSE EXCLUDED.status
@@ -2129,11 +2134,7 @@ export class WorkerHub {
       }
       if (ownership === 'retired') {
         // 旧轮回执只确认送达，释放本次领取留下的临时运行态。
-        await tx.query(
-          `UPDATE code_sessions SET status = 'idle', updated_at = NOW()
-            WHERE id = $1 AND status = 'running' AND active_run_id IS NULL`,
-          [sessionId]
-        );
+        await resetIdleAfterQueueDispatch(tx, sessionId, clientMsgId);
       }
       return itemId;
     });
