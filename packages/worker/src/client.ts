@@ -255,6 +255,8 @@ export class WorkerClient {
   private readonly recoveringSessions = new Map<string, Promise<void>>();
   /** 只在本机记录各权限上次失效的版本，覆盖等待落盘、排队及异步准备窗口。 */
   private readonly permissionEpochs = new Map<string, Record<CodePermissionMode, number>>();
+  private expectsAuthorizationSnapshot = false;
+  private reconnectAuthorization?: { ready: Promise<void>; release(): void };
   private readonly dispatchReceipts: DispatchReceiptStore;
   /** 同进程活跃轮及近期终态由流重放收口。 */
   private readonly completedDispatchRuns = new Set<string>();
@@ -607,6 +609,7 @@ export class WorkerClient {
   public async stop(): Promise<void> {
     this.stopped = true;
     this.connected = false;
+    this.releaseReconnectAuthorization();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -861,6 +864,7 @@ export class WorkerClient {
             nodeKey: this.options.nodeKey,
             installId: this.installId,
             dispatchProtocol: 1,
+            authorizationSync: 1,
             receiptStoreId: this.dispatchReceipts.id,
             hostname: os.hostname(),
             platform: process.platform,
@@ -899,6 +903,7 @@ export class WorkerClient {
       });
 
       ws.once('close', () => {
+        if (this.ws !== ws) return;
         this.connected = false;
         if (this.heartbeatTimer) {
           clearInterval(this.heartbeatTimer);
@@ -915,6 +920,11 @@ export class WorkerClient {
         // 非停机断线：保留在途任务与挂起审批，持久帧进入 replay 缓冲，
         // 等 Hub 宽限期内重连后补发；超过宽限由 Hub 下发 code.abort_session。
         if (!this.stopped) {
+          if (this.expectsAuthorizationSnapshot && !this.reconnectAuthorization) {
+            let release!: () => void;
+            const ready = new Promise<void>((resolve) => { release = resolve; });
+            this.reconnectAuthorization = { ready, release };
+          }
           this.scheduleReconnect();
         }
       });
@@ -1095,6 +1105,44 @@ export class WorkerClient {
   private permissionEpoch(sessionId: string, mode: unknown): number {
     const permission = mode === 'readonly' || mode === 'full' ? mode : 'approval';
     return this.permissionEpochs.get(sessionId)?.[permission] ?? 0;
+  }
+
+  private applySessionPermission(sessionId: string, mode: unknown): void {
+    if (mode !== 'full' && mode !== 'approval' && mode !== 'readonly') return;
+    const previous = this.sessionPermissionModes.get(sessionId);
+    this.sessionPermissionModes.set(sessionId, mode);
+    const epochs = this.permissionEpochs.get(sessionId) ?? { full: 0, approval: 0, readonly: 0 };
+    if (mode !== 'full') {
+      epochs.full++;
+      if (mode === 'readonly') epochs.approval++;
+    }
+    this.permissionEpochs.set(sessionId, epochs);
+    const rank = { readonly: 0, approval: 1, full: 2 } as const;
+    if (previous && rank[mode] < rank[previous]) {
+      this.abortSessionRun(sessionId);
+      void this.sessionManager.cancel(sessionId).catch(() => undefined);
+    }
+    this.refreshSessionPolicy(sessionId);
+  }
+
+  private releaseReconnectAuthorization(): void {
+    this.reconnectAuthorization?.release();
+    this.reconnectAuthorization = undefined;
+  }
+
+  /** 同安装重连时，旧准备需等待权威授权快照。停止信号能提前结束等待并回收准备结果。 */
+  private async waitForReconnectAuthorization(signal: AbortSignal): Promise<void> {
+    while (this.reconnectAuthorization && !signal.aborted) {
+      const { ready } = this.reconnectAuthorization;
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          signal.removeEventListener('abort', finish);
+          resolve();
+        };
+        signal.addEventListener('abort', finish, { once: true });
+        void ready.then(finish);
+      });
+    }
   }
 
   private canStartTurn(sessionId: string, payload: Record<string, unknown>, signal?: AbortSignal): boolean {
@@ -1344,7 +1392,7 @@ export class WorkerClient {
     this.pendingStopWrites.set(sessionId, stopEpoch);
     const activeRun = [...(this.runningBySession.get(sessionId) ?? [])].at(-1)?.runId;
     const outcome = await this.dispatchReceipts.beginStop(sessionId, stopEpoch, requestedRun ?? activeRun);
-    this.pendingStopWrites.delete(sessionId);
+    if (this.pendingStopWrites.get(sessionId) === stopEpoch) this.pendingStopWrites.delete(sessionId);
     if (outcome.status === 'stale') return;
     if (outcome.status === 'confirmed') {
       this.sendStopAck(sessionId, stopEpoch, outcome.runId);
@@ -1435,8 +1483,17 @@ export class WorkerClient {
     if (payload && (msg.type === 'code.run_turn' || msg.type === 'code.queue_receipt_probe' || msg.type === 'code.abort_session')) {
       const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
       if (!sessionId) return;
-      // 入站时取版本，排到串行入口时设置帧可能已经使这项授权失效。
+      // 按 WS 到达顺序取版本。等待磁盘或会话入口期间降权会使这一帧失去启动资格。
       const permissionEpoch = this.permissionEpoch(sessionId, payload.permissionMode);
+      const stopEpoch = msg.type === 'code.abort_session' ? readDispatchVersion(payload.stopEpoch) : null;
+      if (stopEpoch) {
+        const { stopEpoch: current, stopAckEpoch } = this.dispatchReceipts.getStop(sessionId);
+        const queued = this.pendingStopWrites.get(sessionId) ?? current;
+        // 停止落盘在会话队列中串行，收到更新的停止版本时先封住仍在等待的启动。
+        if (BigInt(stopEpoch) > BigInt(stopAckEpoch) && BigInt(stopEpoch) > BigInt(queued)) {
+          this.pendingStopWrites.set(sessionId, stopEpoch);
+        }
+      }
       await this.runDispatchCommand(sessionId, socket, async () => {
         if (msg.type === 'code.run_turn') {
           await this.acceptRunTurn(sessionId, { ...payload, permissionEpoch }, socket);
@@ -1446,7 +1503,6 @@ export class WorkerClient {
           this.cancelSessionWaiters(sessionId);
           void this.sessionManager.cancel(sessionId).catch(() => undefined);
         } else {
-          const stopEpoch = readDispatchVersion(payload.stopEpoch);
           if (stopEpoch) await this.stopVersionedSession(payload, stopEpoch);
         }
       });
@@ -1458,25 +1514,7 @@ export class WorkerClient {
       if (!sessionId) return;
       const projectId = String(msg.payload.projectId ?? '');
       if (projectId) this.sessionProjects.set(sessionId, projectId);
-      const mode = msg.payload.permissionMode;
-      if (mode === 'full' || mode === 'approval' || mode === 'readonly') {
-        const previous = this.sessionPermissionModes.get(sessionId);
-        this.sessionPermissionModes.set(sessionId, mode);
-        // 同步撤掉比新设置更宽的启动资格，随后即使再次放宽也不能复活旧准备。
-        if (mode !== 'full') {
-          const epochs = this.permissionEpochs.get(sessionId) ?? { full: 0, approval: 0, readonly: 0 };
-          epochs.full++;
-          if (mode === 'readonly') epochs.approval++;
-          this.permissionEpochs.set(sessionId, epochs);
-        }
-        const rank = { readonly: 0, approval: 1, full: 2 } as const;
-        if (previous && rank[mode] < rank[previous]) {
-          // R2/E-B05：降权立即中止当前轮次，绝不让旧高权限进程继续执行
-          this.abortSessionRun(sessionId);
-          void this.sessionManager.cancel(sessionId).catch(() => undefined);
-        }
-      }
-      this.refreshSessionPolicy(sessionId);
+      this.applySessionPermission(sessionId, msg.payload.permissionMode);
       // 模型/档位变化不在这里直接关闭会话：下一条消息由 ensure 比较选项，
       // 优先原地切，必要时才续接或重建，避免设置一改就丢上下文。
       return;
@@ -1663,6 +1701,7 @@ export class WorkerClient {
         await this.sessionManager.cancel(sessionId);
         await Promise.all(olderTurns.map((turn) => turn.finished));
       }
+      if (this.reconnectAuthorization) await this.waitForReconnectAuthorization(controller.signal);
       if (!canStart()) return;
       if (dispatchSeq) {
         for (const [queuedAgent, queue] of this.agentTurnQueues) {
@@ -1708,6 +1747,7 @@ export class WorkerClient {
           ready: false,
           reason: err instanceof Error ? err.message : String(err),
         }));
+        if (this.reconnectAuthorization) await this.waitForReconnectAuthorization(controller.signal);
         if (!canStart()) return;
         if (!nativeStatus.ready) {
           // 原生通道不可用时显式标记回退，绝不静默；随后走旧 ACP/CLI 路径
@@ -2011,6 +2051,7 @@ export class WorkerClient {
       attachmentsDir: this.attachmentStore.rootDir,
     };
     this.enterRecoveringCwd(recoveryCwd);
+    this.sessionCwds.set(sessionId, recoveryCwd);
     let releaseRecovery!: () => void;
     const recoveryCompletion = new Promise<void>((resolve) => { releaseRecovery = resolve; });
     this.recoveringSessions.set(sessionId, recoveryCompletion);
@@ -2120,6 +2161,7 @@ export class WorkerClient {
       options,
       params.resumeRef
     );
+    if (this.reconnectAuthorization) await this.waitForReconnectAuthorization(params.signal);
     if (!params.canStart() || !this.pathGuard.isPathAuthorized(params.cwd)) {
       await this.closeInterruptedPreparation(params.sessionId, session, params.cwd);
       if (params.canStart()) throw new Error('准备期间项目目录已撤销授权');
@@ -2224,6 +2266,12 @@ export class WorkerClient {
       if (!params.canStart()) throw new Error('任务已被用户中止');
       return this.awaitNativeQuestion(params.sessionId, req, identity);
     };
+
+    if (this.reconnectAuthorization) await this.waitForReconnectAuthorization(params.signal);
+    if (!params.canStart() || !this.pathGuard.isPathAuthorized(params.cwd)) {
+      await this.closeInterruptedPreparation(params.sessionId, session, params.cwd);
+      return;
+    }
 
     try {
       for await (const ev of this.sessionManager.runTurn(params.sessionId, {
@@ -2828,15 +2876,34 @@ export class WorkerClient {
       }
 
       if (method === 'projects.sync_dirs') {
+        const raw = params.sessionPermissions;
+        if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) {
+          throw new Error('Worker 权限快照无效');
+        }
+        const snapshot = raw as Record<string, unknown> | undefined;
         const dirs = Array.isArray(params.authorizedDirs)
           ? params.authorizedDirs.filter((d): d is string => typeof d === 'string')
           : [];
         this.pathGuard.setAuthorizedDirs(dirs);
+        // 整份快照在同一 WS 消息处理内生效，随后才允许旧准备继续。
+        for (const [sessionId, mode] of Object.entries(snapshot ?? {})) this.applySessionPermission(sessionId, mode);
+        for (const [sessionId, cwd] of this.sessionCwds) {
+          if (this.pathGuard.isPathAuthorized(cwd) && (!snapshot || Object.hasOwn(snapshot, sessionId))) continue;
+          const epochs = this.permissionEpochs.get(sessionId) ?? { full: 0, approval: 0, readonly: 0 };
+          this.permissionEpochs.set(sessionId, { full: epochs.full + 1, approval: epochs.approval + 1, readonly: epochs.readonly + 1 });
+          this.cancelSessionWaiters(sessionId);
+          for (const turn of this.runningBySession.get(sessionId) ?? []) turn.controller.abort();
+          void this.sessionManager.cancel(sessionId).catch(() => undefined);
+        }
+        if (params.registrationComplete === true && snapshot) {
+          this.expectsAuthorizationSnapshot = true;
+          this.releaseReconnectAuthorization();
+        }
         this.sendRaw({
           type: 'rpc.response',
           reqId,
           ok: true,
-          data: { authorizedDirs: this.pathGuard.getAuthorizedDirs() },
+          data: { authorizedDirs: this.pathGuard.getAuthorizedDirs(), authorizationApplied: true },
         });
         return;
       }

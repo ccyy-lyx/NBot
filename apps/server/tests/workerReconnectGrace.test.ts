@@ -12,7 +12,7 @@ import { WorkerHub } from '../src/ws/workerHub.js';
 function createFakeHub(graceMs: number) {
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
   const dbQuery = async (sql: string) => {
-    if (sql.includes('INSERT INTO worker_nodes')) return [{ id: 'node-1' }];
+    if (sql.includes('INSERT INTO worker_nodes')) return [{ id: 'node-1', install_id: null }];
     return [];
   };
   const dbContext = {
@@ -82,6 +82,7 @@ describe('WorkerHub 断线宽限', () => {
       hub as unknown as { handleWorkerDisconnect: (reason: string) => void }
     ).handleWorkerDisconnect('socket_closed');
 
+    const sync = vi.spyOn(hub, 'callWorkerRpc').mockResolvedValue({ authorizedDirs: [] });
     const socket = { readyState: 1, close: vi.fn() };
     await (
       hub as unknown as {
@@ -97,6 +98,10 @@ describe('WorkerHub 断线宽限', () => {
       agents: {},
       authorizedDirs: [],
     });
+    expect(sync).toHaveBeenCalledWith('projects.sync_dirs', {
+      authorizedDirs: [], sessionPermissions: {}, registrationComplete: true,
+    });
+    sync.mockRestore();
 
     expect(hub.getConnectionState()).toBe('online');
     expect(hub.isOnline()).toBe(true);

@@ -31,9 +31,12 @@ import {
   lockCodeDispatchSlot,
   readCodeDispatchInput,
   settleCodeStop,
+  retryCodeDispatchStops,
   withCodeSessionDispatch,
+  withCodeNodeAuthorization,
   type CodeDispatchSlot,
 } from '../services/codeDispatchState.js';
+import { resolveEffectivePermissions } from '../services/codeTurnContext.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -505,6 +508,7 @@ export class WorkerHub {
   private nodeId: string | null = null;
   private receiptStoreId: string | null = null;
   private readonly registeringSockets = new WeakMap<WebSocket, Array<() => Promise<void>>>();
+  private readonly authorizationSyncSockets = new WeakSet<WebSocket>();
   private readonly completingTerminals = new Set<string>();
   private nodeKey = 'primary-pc';
   private online = false;
@@ -528,13 +532,15 @@ export class WorkerHub {
   private readonly sessionBuffers = new Map<
     string,
     {
-      text: string;
+      /** null 表示正文已转为由已提交的本轮事件恢复，活动偏移和过程摘要仍在。 */
+      text: string | null;
       firstSeq: string;
       events: CodeMessageEventItem[];
       /** 上一条事件类型：text 不写入 events，但会打断 thought 合并 */
       lastKind?: CodeStreamEventKind;
     }
   >();
+  private readonly residentTurnBodies = new Set<string>();
   /** Hub 侧文本累计长度：Worker offset 基于原始 content，Hub 脱敏/截断后长度会变 */
   private readonly hubStreamOffsets = new Map<string, number>();
   /** S1：最近一次 Worker 上报的 7 助手能力快照（离线时仍可展示上次已知能力） */
@@ -763,7 +769,7 @@ export class WorkerHub {
         }
 
         if (this.socket !== socket) return;
-        if (msg.type === 'rpc.response' && msg.reqId && !this.registeringSockets.has(socket)) {
+        if (msg.type === 'rpc.response' && msg.reqId) {
           const pending = this.pendingRpcs.get(msg.reqId);
           if (pending) {
             clearTimeout(pending.timer);
@@ -829,6 +835,12 @@ export class WorkerHub {
   /** 比较 WebSocket 对象便可识别登记后换线，最后复验与发送之间没有异步等待。 */
   public captureCodeDispatchConnection(): { identity: object; nodeId: string; receiptStoreId: string | null } | null {
     if (!this.isOnline() || !this.socket || !this.nodeId || this.registeringSockets.has(this.socket)) return null;
+    return { identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId };
+  }
+
+  public captureCodeControlConnection(): { identity: object; nodeId: string; receiptStoreId: string | null } | null {
+    // online 只在节点归属提交后打开，重放期间可以下发同安装控制帧。
+    if (!this.isOnline() || !this.socket || !this.nodeId) return null;
     return { identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId };
   }
 
@@ -965,7 +977,8 @@ export class WorkerHub {
             LIMIT 1`
         : `SELECT id, agents_status FROM worker_nodes
             WHERE node_key = $1
-            ORDER BY (install_id IS NULL) DESC, last_seen_at DESC NULLS LAST
+              AND install_id IS NULL
+            ORDER BY last_seen_at DESC NULLS LAST
             LIMIT 1`,
       installId ? [installId, nodeKey] : [nodeKey]
     );
@@ -985,68 +998,47 @@ export class WorkerHub {
     );
 
     // M1 S11：按 installId 识别安装；旧 Worker 无 installId 时兼容认领/复用同一 node_key 行。
-    const nodeId = await this.dbContext.withTransaction(async (tx) => {
-      let targetId: string | null = null;
-      if (installId) {
-        const byInstall = await tx.query<{ id: string }>(
-          `SELECT id FROM worker_nodes WHERE install_id = $1 LIMIT 1`,
-          [installId]
+    const registered = await this.dbContext.withTransaction(async (tx) => {
+      type Registration = { id: string; install_id: string | null };
+      const agentStatus = JSON.stringify(agents);
+      const [target] = await tx.query<Registration>(
+        `SELECT id,install_id FROM worker_nodes WHERE install_id=$2 OR (node_key=$1 AND install_id IS NULL)
+          ORDER BY (install_id IS NOT NULL) DESC, last_seen_at DESC NULLS LAST LIMIT 1`, [nodeKey, installId]
+      );
+      if (target) {
+        const [claimed] = await tx.query<Registration>(
+          `UPDATE worker_nodes SET install_id=$2,hostname=$3,platform=$4,online=TRUE,
+              agents_status=$5::jsonb,last_seen_at=NOW(),updated_at=NOW()
+            WHERE id=$1 AND (install_id=$2 OR install_id IS NULL) RETURNING id,install_id`,
+          [target.id, installId, hostname, platform, agentStatus]
         );
-        targetId = byInstall[0]?.id ?? null;
-        if (!targetId) {
-          const legacy = await tx.query<{ id: string }>(
-            `SELECT id FROM worker_nodes
-              WHERE node_key = $1 AND install_id IS NULL
-              ORDER BY last_seen_at DESC NULLS LAST
-              LIMIT 1`,
-            [nodeKey]
-          );
-          targetId = legacy[0]?.id ?? null;
-        }
-      } else {
-        const sameKey = await tx.query<{ id: string }>(
-          `SELECT id FROM worker_nodes
-            WHERE node_key = $1
-            ORDER BY (install_id IS NULL) DESC, last_seen_at DESC NULLS LAST
-            LIMIT 1`,
-          [nodeKey]
-        );
-        targetId = sameKey[0]?.id ?? null;
+        if (claimed) return claimed;
       }
 
-      if (targetId) {
-        await tx.query(
-          `UPDATE worker_nodes
-              SET install_id = COALESCE(install_id, $2),
-                  hostname = $3,
-                  platform = $4,
-                  online = TRUE,
-                  agents_status = $5::jsonb,
-                  last_seen_at = NOW(),
-                  updated_at = NOW()
-            WHERE id = $1`,
-          [targetId, installId, hostname, platform, JSON.stringify(agents)]
-        );
-        return targetId;
-      }
-
-      const inserted = await tx.query<{ id: string }>(
+      // 旧行被另一安装认领时，按认证安装键独立建立或重用自己的节点。
+      const inserted = await tx.query<Registration>(
         `INSERT INTO worker_nodes
            (node_key, install_id, hostname, platform, online, agents_status, last_seen_at, updated_at)
          VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, NOW(), NOW())
-         RETURNING id`,
-        [nodeKey, installId, hostname, platform, JSON.stringify(agents)]
+         ON CONFLICT (install_id) WHERE install_id IS NOT NULL DO UPDATE
+           SET hostname=EXCLUDED.hostname, platform=EXCLUDED.platform, online=TRUE,
+               agents_status=EXCLUDED.agents_status, last_seen_at=NOW(), updated_at=NOW()
+         RETURNING id, install_id`,
+        [nodeKey, installId, hostname, platform, agentStatus]
       );
-      return inserted[0].id;
+      return inserted[0];
     });
     // 写库后复核 socket 仍为当前活跃连接，防止握手瞬间断连误报在线
     if (this.closed || this.socket !== socket || socket.readyState !== 1) {
       return;
     }
+    if (registered.install_id !== installId) throw new Error('Worker 安装登记归属已变更');
+    const nodeId = registered.id;
     this.agentActivities.clear();
     this.nodeId = nodeId;
     this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
       UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
+    if (payload.authorizationSync === 1) this.authorizationSyncSockets.add(socket);
     this.nodeKey = nodeKey;
     this.lastHeartbeatAt = Date.now();
     this.lastAgentsStatus = agents;
@@ -1056,71 +1048,11 @@ export class WorkerHub {
     // hello 登记完成前的帧按到达顺序处理。后续恢复前先吸收原轮证据。
     const replay = this.registeringSockets.get(socket);
     if (replay) {
-      for (const apply of replay) await apply();
-      this.registeringSockets.delete(socket);
+      // 持续释放已处理的条目，缓冲上限只计算尚未落账的帧。
+      while (replay.length) await replay.shift()!();
       if (this.socket !== socket || socket.readyState !== 1) return;
     }
     await this.reconcileLegacyDispatches(socket, nodeId);
-
-    // 同步云端已落库的离线授权目录至本机 PathGuard（与本机初始白名单取并集，避免离线新增目录派活被拒）
-    const dbProjRows = await this.dbContext.query<{ abs_path: string }>(
-      `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1
-       UNION
-       SELECT s.worktree_path AS abs_path
-         FROM code_sessions s
-         JOIN authorized_projects p ON p.id = s.project_id
-        WHERE p.worker_node_id = $1
-          AND s.worktree_path IS NOT NULL
-          AND s.worktree_status NOT IN ('removed', 'failed')`,
-      [this.nodeId]
-    );
-    if (dbProjRows.length > 0 && this.socket === socket && socket.readyState === 1) {
-      const workerInitDirs = Array.isArray(payload.authorizedDirs)
-        ? payload.authorizedDirs.filter((d): d is string => typeof d === 'string')
-        : [];
-      const mergedDirs = Array.from(
-        new Set([...workerInitDirs, ...dbProjRows.map((r) => r.abs_path)])
-      );
-      void this.callWorkerRpc('projects.sync_dirs', {
-        authorizedDirs: mergedDirs,
-      }).catch(() => undefined);
-    }
-
-    // M1 S3：宽限已超时的会话在 Worker 重连后取消，避免“Hub 已标中断、Worker 还在跑”。
-    if (this.nodeId && this.socket === socket && socket.readyState === 1) {
-      const staleRows = await this.dbContext.query<{ id: string }>(
-        `SELECT s.id
-           FROM code_sessions s
-           JOIN authorized_projects p ON p.id = s.project_id
-          WHERE p.worker_node_id = $1
-            AND ((s.status = 'interrupted_offline' AND COALESCE(s.dispatch_stop_epoch, 0) = 0
-                  AND COALESCE(s.dispatch_stop_ack_epoch, 0) = 0)
-              OR s.dispatch_stop_epoch > COALESCE(s.dispatch_stop_ack_epoch, 0))
-          ORDER BY s.updated_at DESC
-          LIMIT 50`,
-        [this.nodeId]
-      );
-      for (const { id } of staleRows) {
-        if (this.socket !== socket) return;
-        await withCodeSessionDispatch(this.dbContext, id, async () => {
-          const stop = await this.dbContext.withTransaction(async (tx) => {
-            const slot = await this.lockDispatchSession(tx, id, socket);
-            if (!slot) return null;
-            if (stopping(slot)) return { sessionId: id, stopEpoch: codeStopEpoch(slot), runId: slot.dispatch_stop_run_id };
-            if (slot.status !== 'interrupted_offline' || codeStopEpoch(slot) !== '0') return null;
-            await tx.query(`UPDATE code_sessions SET dispatch_stop_epoch = 1, dispatch_stop_run_id = NULL,
-                updated_at = NOW() WHERE id = $1`, [id]);
-            return { sessionId: id, stopEpoch: '1', runId: null };
-          });
-          if (!stop || this.socket !== socket) return;
-          try {
-            this.sendToWorker('code.abort_session', stop);
-          } catch {
-            // 下次连接继续对账尚未确认的停止版本。
-          }
-        });
-      }
-    }
 
     // R1：Worker 报告旧进程停止失败的会话 → 阻断恢复，直到进程确认退出
     const blockedSessions = Array.isArray(payload.blockedSessions)
@@ -1148,6 +1080,12 @@ export class WorkerHub {
     }
     if (this.socket !== socket || socket.readyState !== 1) return;
 
+    // 目录与权限确认前不开放派发，期间到达的原轮证据也按顺序消费。
+    await withCodeNodeAuthorization(this.dbContext, nodeId, () => this.syncCodeAuthorization(nodeId, socket, true));
+    if (replay) while (replay.length) await replay.shift()!();
+    this.registeringSockets.delete(socket);
+    if (this.socket !== socket || socket.readyState !== 1) return;
+
     // 仅向主人三端推送主机上线状态，绝不推送给普通家人
     this.clientHub.broadcastToRole('owner', 'worker.status', {
       online: true,
@@ -1161,6 +1099,42 @@ export class WorkerHub {
     });
 
     await this.reconcileWorkerConnection(socket);
+  }
+
+  /** 调用方持有安装授权串行入口，防止旧快照覆盖期间提交的授权变更。 */
+  public async syncCodeAuthorization(nodeId: string, socket = this.socket, registrationComplete = false): Promise<void> {
+    if (!socket) return;
+    const current = () => this.captureCodeControlConnection()?.identity === socket && this.nodeId === nodeId;
+    if (!current()) return;
+    try {
+      if (registrationComplete) await retryCodeDispatchStops(this.dbContext, this);
+      const dirs = await this.dbContext.query<{ abs_path: string }>(
+        `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1
+         UNION
+         SELECT s.worktree_path FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id
+          WHERE p.worker_node_id=$1 AND s.worktree_path IS NOT NULL AND s.worktree_status NOT IN ('removed', 'failed')`, [nodeId]
+      );
+      const permissions = await resolveEffectivePermissions(this.dbContext, { nodeId });
+      if (!current()) return;
+      // 旧 Worker 按原有设置帧顺序收紧。同步 RPC 回报确认目录替换，现行 Worker 还确认整个权限快照。
+      const modern = this.authorizationSyncSockets.has(socket);
+      if (!modern) {
+        for (const [sessionId, permissionMode] of permissions) {
+          this.sendToWorker('code.session_settings', { sessionId, permissionMode });
+        }
+      }
+      const synced = await this.callWorkerRpc<{ authorizedDirs?: string[]; authorizationApplied?: boolean }>('projects.sync_dirs', {
+        authorizedDirs: dirs.map(({ abs_path }) => abs_path),
+        sessionPermissions: Object.fromEntries(permissions),
+        registrationComplete,
+      });
+      if (modern && synced?.authorizationApplied !== true) {
+        throw new Error('Worker 未确认权限同步');
+      }
+    } catch (error) {
+      if (current()) socket.close(1011, 'Worker authorization sync failed');
+      throw error;
+    }
   }
 
   /** 升级后只承接可核对的历史活跃快照，无主会话以中断收口。 */
@@ -1182,9 +1156,12 @@ export class WorkerHub {
         await tx.query(
           `UPDATE code_sessions SET status = 'interrupted_offline',
               legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+              dispatch_stop_epoch = CASE WHEN COALESCE(dispatch_stop_epoch, 0) = COALESCE(dispatch_stop_ack_epoch, 0)
+                THEN COALESCE(dispatch_stop_epoch, 0) + 1 ELSE dispatch_stop_epoch END,
+              dispatch_stop_run_id = COALESCE(dispatch_stop_run_id, $2),
               recovery_batch = recovery_batch + 1,
               recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
-              updated_at = NOW() WHERE id = $1`, [id]
+              updated_at = NOW() WHERE id = $1`, [id, slot.active_run_id]
         );
         await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, 'system', $2)`,
           [id, OFFLINE_INTERRUPT_NOTICE]);
@@ -1613,7 +1590,8 @@ export class WorkerHub {
   private async restoreTurnText(tx: DbTx, sessionId: string, runId: string, before: string): Promise<string> {
     let after = '0';
     let prefix = '';
-    for (let page = 0; page < 8 && prefix.length < MAX_STREAM_BUFFER_BYTES; page++) {
+    let bytes = 0;
+    while (bytes < MAX_STREAM_BUFFER_BYTES) {
       const rows = await tx.query<{ seq: string; content: string }>(
         `SELECT e.seq::text, e.payload->>'content' AS content FROM code_session_events e
           WHERE e.code_session_id = $1 AND e.run_id = $2 AND e.seq > $3 AND e.seq < $4 AND e.kind = 'text'
@@ -1621,7 +1599,17 @@ export class WorkerHub {
           ORDER BY e.seq LIMIT 128`,
         [sessionId, runId, after, before]
       );
-      for (const row of rows) prefix += (row.content ?? '').slice(0, MAX_STREAM_BUFFER_BYTES - prefix.length);
+      for (const row of rows) {
+        const content = row.content ?? '';
+        const remaining = MAX_STREAM_BUFFER_BYTES - bytes;
+        let accepted = content;
+        while (Buffer.byteLength(accepted, 'utf8') > remaining && accepted.length > 0) accepted = accepted.slice(0, Math.floor(accepted.length * 0.9));
+        prefix += accepted;
+        bytes += Buffer.byteLength(accepted, 'utf8');
+        if (accepted.length < content.length || bytes >= MAX_STREAM_BUFFER_BYTES) {
+          return `${prefix}\n…[同轮正文超过 512 KB，已保留连续前缀]`;
+        }
+      }
       if (rows.length < 128) break;
       after = rows[rows.length - 1].seq;
     }
@@ -1747,9 +1735,12 @@ export class WorkerHub {
       const buf = priorBuffer ? structuredClone(priorBuffer) : {
         firstSeq: seq, text: '', events: [] as CodeMessageEventItem[], lastKind: undefined,
       };
-      if (isTerminal && runId && buf.firstSeq !== '1') {
-        const prefix = await this.restoreTurnText(tx, sessionId, runId, buf.firstSeq);
-        buf.text = (prefix + buf.text).slice(0, MAX_STREAM_BUFFER_BYTES);
+      if (isTerminal && runId) {
+        const before = buf.text === null ? seq : buf.firstSeq;
+        if (before !== '1') {
+          const prefix = await this.restoreTurnText(tx, sessionId, runId, before);
+          buf.text = prefix + (buf.text ?? '');
+        }
       }
       const previousKind = buf.lastKind;
       const capped = capStreamContent(redactSensitiveText(content), kind, toolKind);
@@ -1849,7 +1840,7 @@ export class WorkerHub {
           );
         }
       } else if (kind === 'text') {
-        if (contentKind === 'text' && buf.text.length < MAX_STREAM_BUFFER_BYTES) {
+        if (buf.text !== null && contentKind === 'text' && buf.text.length < MAX_STREAM_BUFFER_BYTES) {
           buf.text += capped.text.slice(
             0,
             MAX_STREAM_BUFFER_BYTES - buf.text.length
@@ -1859,7 +1850,7 @@ export class WorkerHub {
       buf.lastKind = kind;
       const finalCapped = isTerminal
         ? capStreamContent(
-            resolveFinalTurnText(kind, buf.text, capped.text),
+            resolveFinalTurnText(kind, buf.text ?? '', capped.text),
             'text'
           )
         : capped;
@@ -2043,10 +2034,19 @@ export class WorkerHub {
     if (!priorBuffer) this.clearCodeSessionBuffers(sessionId);
     if (persisted.terminalApplied) this.clearTurnBuffer(bufferKey);
     else {
-      // 关闭事件未能抵达时，限制跨会话存量。淘汰后仍可从持久游标恢复正文。
-      if (!priorBuffer && this.sessionBuffers.size >= MAX_TURN_BUFFERS) {
-        const oldest = this.sessionBuffers.keys().next().value;
-        if (oldest) this.clearTurnBuffer(oldest);
+      // 活跃轮保留偏移和摘要。容量紧张时只回收旧轮正文，由终态按同轮游标恢复。
+      // 其他会话可在 SQL 等待期间腾退本轮正文，已计算的副本不得把它重新带回内存。
+      if (priorBuffer && !this.residentTurnBodies.has(bufferKey)) persisted.buf.text = null;
+      if (!priorBuffer) {
+        if (this.residentTurnBodies.size >= MAX_TURN_BUFFERS) {
+          const oldest = this.residentTurnBodies.values().next().value;
+          if (oldest !== undefined) {
+            const evicted = this.sessionBuffers.get(oldest);
+            if (evicted) evicted.text = null;
+            this.residentTurnBodies.delete(oldest);
+          }
+        }
+        this.residentTurnBodies.add(bufferKey);
       }
       this.sessionBuffers.set(bufferKey, persisted.buf);
       if (kind === 'text' || kind === 'thought') this.hubStreamOffsets.set(hubStreamKey, (effectiveOffset ?? 0) + capped.text.length);
@@ -2217,6 +2217,7 @@ export class WorkerHub {
 
   private clearTurnBuffer(bufferKey: string): void {
     this.sessionBuffers.delete(bufferKey);
+    this.residentTurnBodies.delete(bufferKey);
     for (const key of this.hubStreamOffsets.keys()) {
       if (key.startsWith(`${bufferKey}:`)) this.hubStreamOffsets.delete(key);
     }

@@ -28,6 +28,10 @@ export function withCodeSessionDispatches<T>(db: DbContext, sessionIds: string[]
   )();
 }
 
+export function withCodeNodeAuthorization<T>(db: DbContext, nodeId: string, work: () => Promise<T>): Promise<T> {
+  return withCodeSessionDispatch(db, `worker-authorization:${nodeId}`, work);
+}
+
 export interface CodeDispatchConnection {
   identity: object;
   nodeId: string;
@@ -38,7 +42,12 @@ interface CodeDispatchTransport {
   isOnline(): boolean;
   getActiveNodeId?(): string | null;
   captureCodeDispatchConnection?(): CodeDispatchConnection | null;
+  captureCodeControlConnection?(): CodeDispatchConnection | null;
   sendToWorker(type: string, payload: Record<string, unknown>): void;
+}
+
+function captureCodeControlConnection(worker: CodeDispatchTransport): CodeDispatchConnection | null {
+  return worker.captureCodeControlConnection ? worker.captureCodeControlConnection() : captureCodeDispatchConnection(worker);
 }
 
 export function codeRunFrame(
@@ -70,6 +79,7 @@ export interface CodeDispatchSlot extends Record<string, unknown> {
   active_run_id: string | null;
   legacy_dispatch_fenced_at: Date | string | null;
   recovery_status: string | null;
+  provider_meta?: Record<string, unknown> | null;
   worktree_status: string;
 }
 
@@ -97,12 +107,29 @@ export function codeDispatchBlocked(slot: CodeDispatchSlot): boolean {
 }
 
 export const PENDING_SUBAGENT_STOP = '父会话已停止，正在结束子任务';
+export const PENDING_DIRECT_SUBAGENT_STOP = '子会话已停止，正在结束本次任务';
+export const PENDING_SUBAGENT_STOPS = [PENDING_SUBAGENT_STOP, PENDING_DIRECT_SUBAGENT_STOP];
+
+// 恢复的运输状态不属于对外的 provider 元数据。旧版本没有这个标记，仍按可能送达处理。
+export const RECOVERY_DISPATCH_KEY = 'nbotRecoveryDispatch';
+type RecoveryTransport = 'preparing' | 'call_pending' | 'settled';
+
+export function recoveryTransport(slot: Pick<CodeDispatchSlot, 'provider_meta' | 'recovery_status'>): RecoveryTransport {
+  const state = slot.provider_meta?.[RECOVERY_DISPATCH_KEY] as { state?: RecoveryTransport } | undefined;
+  if (state?.state) return state.state;
+  return slot.recovery_status === 'recovering' ? 'call_pending' : 'settled';
+}
 
 /** 级联标记写入后，子会话等待自己的停止事务，期间不能取得新的执行资格。 */
 export async function hasPendingSubagentStop(tx: DbTx, sessionId: string): Promise<boolean> {
+  return hasPendingSubagentStops(tx, [sessionId]);
+}
+
+export async function hasPendingSubagentStops(tx: DbTx, sessionIds: string[]): Promise<boolean> {
+  if (sessionIds.length === 0) return false;
   const [pending] = await tx.query(
-    `SELECT id FROM code_subagent_runs WHERE child_session_id=$1 AND error_reason=$2
-       AND status IN ('queued','running','waiting_approval','waiting_question') LIMIT 1`, [sessionId, PENDING_SUBAGENT_STOP]
+    `SELECT id FROM code_subagent_runs WHERE child_session_id=ANY($1::uuid[]) AND error_reason=ANY($2::text[])
+       AND status IN ('queued','running','waiting_approval','waiting_question') LIMIT 1`, [sessionIds, PENDING_SUBAGENT_STOPS]
   );
   return Boolean(pending);
 }
@@ -248,6 +275,7 @@ export async function markCodeDispatchNotCalled(
 export async function settleCodeStop(tx: DbTx, sessionId: string, stopEpoch: string, runId?: string | null): Promise<boolean> {
   const [row] = await tx.query<{ id: string }>(
     `UPDATE code_sessions SET dispatch_stop_ack_epoch = $2, dispatch_stop_run_id = NULL,
+            provider_meta = COALESCE(provider_meta, '{}'::jsonb) || jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'settled')),
             status = CASE WHEN status='interrupted_offline' AND recovery_status='none'
               AND external_session_ref IS NULL THEN 'idle' ELSE status END, updated_at = NOW()
       WHERE id = $1 AND dispatch_stop_epoch = $2 AND dispatch_stop_epoch > COALESCE(dispatch_stop_ack_epoch, 0)
@@ -282,8 +310,10 @@ export async function writeCodeStopWithCascade(tx: DbTx, sessionId: string, forc
        SELECT r.id FROM code_subagent_runs r JOIN tree t ON t.id=r.child_session_id
          WHERE r.status IN ('queued','running','waiting_approval','waiting_question') ORDER BY r.id FOR UPDATE OF r
      )
-     UPDATE code_subagent_runs r SET error_reason=$2, updated_at=NOW() FROM targets t
-       WHERE r.id=t.id RETURNING r.id`, [sessionId, PENDING_SUBAGENT_STOP]
+     UPDATE code_subagent_runs r SET error_reason=CASE
+          WHEN r.child_session_id=$1 AND r.error_reason IS DISTINCT FROM $2 THEN $3 ELSE $2 END,
+          updated_at=NOW() FROM targets t
+       WHERE r.id=t.id RETURNING r.id`, [sessionId, PENDING_SUBAGENT_STOP, PENDING_DIRECT_SUBAGENT_STOP]
   );
   return { ...stop, canceledRunIds: targets.map((target) => target.id) };
 }
@@ -293,7 +323,7 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
   if (!slot) return null;
   const alreadyPending = codeStopPending(slot);
   const epoch = alreadyPending ? codeStopEpoch(slot) : String(BigInt(codeStopEpoch(slot)) + 1n);
-  const runId = alreadyPending ? slot.dispatch_stop_run_id : slot.active_run_id;
+  const runId = alreadyPending ? slot.dispatch_stop_run_id : slot.active_run_id ?? slot.dispatch_stop_run_id;
   const [lease] = await tx.query<{ id: string; client_msg_id: string; lease_transport_state: string | null }>(
     `SELECT id, client_msg_id, lease_transport_state FROM code_send_queue WHERE code_session_id = $1 AND status = 'sending'
       ORDER BY position, created_at, id LIMIT 1 FOR UPDATE`, [sessionId]
@@ -301,7 +331,8 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
   const active = slot.active_dispatch_client_msg_id
     ? await readCodeDispatchInput(tx, sessionId, slot.active_dispatch_client_msg_id) : undefined;
   // 恢复 RPC 可能已经交给本机，此时没有活动槽也必须同步新停止版本。
-  const needsAck = alreadyPending || slot.recovery_status === 'recovering' || Boolean(runId || (active &&
+  const recoveryState = recoveryTransport(slot);
+  const needsAck = alreadyPending || recoveryState === 'call_pending' || Boolean(runId || (active &&
     ['call_pending', 'invoked', 'acknowledged'].includes(active.dispatch_transport_state ?? '')) ||
     (lease && lease.lease_transport_state === null));
 
@@ -318,16 +349,19 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
       WHERE code_session_id = $1 AND dispatch_close_reason IS NULL AND dispatch_seq IS NULL
         AND (dispatch_transport_state = 'reserved' OR client_msg_id = $2)`, [sessionId, lease?.client_msg_id ?? null]
   );
-  if (!needsAck) await closeActiveCodeDispatch(tx, sessionId, 'aborted');
+  const locallyConfirmed = !needsAck;
+  if (locallyConfirmed) await closeActiveCodeDispatch(tx, sessionId, 'aborted');
   const [updated] = await tx.query<{ stop_requested_at: Date | string | null }>(
     `UPDATE code_sessions SET status = 'aborted', dispatch_stop_epoch = $2,
             dispatch_stop_ack_epoch = CASE WHEN $3 THEN dispatch_stop_ack_epoch ELSE $2::bigint END,
             dispatch_stop_run_id = $4, stop_requested_at = CASE WHEN $5 THEN NULL ELSE COALESCE(stop_requested_at, NOW()) END,
+            provider_meta = CASE WHEN $7::boolean THEN provider_meta ||
+              jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'settled')) ELSE provider_meta END,
             legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
             recovery_batch = recovery_batch + CASE WHEN $6 THEN 1 ELSE 0 END,
             recovery_status = CASE WHEN recovery_status = 'recovering' THEN 'pending' ELSE recovery_status END,
             updated_at = NOW() WHERE id = $1 RETURNING stop_requested_at`,
-    [sessionId, epoch, needsAck, runId, force, !alreadyPending]
+    [sessionId, epoch, needsAck, runId, force, !alreadyPending, locallyConfirmed || recoveryState === 'preparing']
   );
   const approvals = await tx.query<{ id: string }>(
     `UPDATE code_approvals SET status = 'aborted', decided_at = NOW()
@@ -344,7 +378,7 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
 export function sendCodeDispatchStop(
   worker: CodeDispatchTransport, result: Pick<CodeStopResult, 'sessionId' | 'epoch' | 'runId' | 'workerNodeId'>
 ): void {
-  const connection = captureCodeDispatchConnection(worker);
+  const connection = captureCodeControlConnection(worker);
   if (!connection || connection.nodeId !== result.workerNodeId) return;
   try {
     worker.sendToWorker('code.abort_session', {
@@ -365,7 +399,7 @@ export function abortCodeDispatch(db: DbContext, worker: CodeDispatchTransport, 
 
 /** 同一安装重连或定时对账时，重送尚待本机确认的停止版本。 */
 export async function retryCodeDispatchStops(db: DbContext, worker: CodeDispatchTransport): Promise<void> {
-  const connection = captureCodeDispatchConnection(worker);
+  const connection = captureCodeControlConnection(worker);
   if (!connection) return;
   const pending = await db.query<{ id: string }>(
     `SELECT s.id FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id

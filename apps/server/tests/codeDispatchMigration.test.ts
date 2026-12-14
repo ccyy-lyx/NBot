@@ -3,9 +3,9 @@ import { copyFile, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createDbContext, type DbContext } from '../src/db/index.js';
-import { dispatchDatabaseUrl } from './dispatchDatabase.js';
+import { dispatchDatabaseUrl, isolatedDispatchDatabase } from './dispatchDatabase.js';
 
 const migrationRoot = fileURLToPath(new URL('../drizzle/', import.meta.url));
 const stateMigration = '0049_code_dispatch_state_machine.sql';
@@ -36,6 +36,24 @@ async function seedInFlight(db: DbContext, generation?: string) {
 }
 
 describe('0049 Code 派发状态机向前兼容迁移', () => {
+  it('连接串只接受字面回环主机，拒绝驱动查询参数覆盖', () => {
+    expect(isolatedDispatchDatabase('postgresql://fixture@127.0.0.1:55432/postgres').port).toBe('55432');
+    for (const suffix of ['?host=example.com', '?port=5432', '?options=-c', '']) {
+      const address = suffix ? `postgresql://fixture@127.0.0.1:55432/postgres${suffix}` : 'postgresql://fixture@127.0.0.1/postgres';
+      expect(() => isolatedDispatchDatabase(address)).toThrow('本机隔离测试集群');
+    }
+  });
+  it('拒绝被覆盖的最终主机前不构造数据库连接', async () => {
+    const original = process.env.NBOT_DISPATCH_TEST_POSTGRES_URL;
+    process.env.NBOT_DISPATCH_TEST_POSTGRES_URL = 'postgresql://fixture@127.0.0.1:55432/postgres?host=example.com';
+    try {
+      await expect(dispatchDatabaseUrl()).rejects.toThrow('本机隔离测试集群');
+    } finally {
+      if (original === undefined) delete process.env.NBOT_DISPATCH_TEST_POSTGRES_URL;
+      else process.env.NBOT_DISPATCH_TEST_POSTGRES_URL = original;
+    }
+    expect(vi.isMockFunction((await import('pg')).default.Client)).toBe(false);
+  });
   it.each([null, '0047', '0048'] as const)('空库或 %s 快照：重复运行保留已有行与租约', async (snapshot) => {
     const fixtureDir = snapshot ? await mkdtemp(path.join(os.tmpdir(), 'dispatch-migrations-')) : null;
     const db = await createDbContext({ databaseUrl: await dispatchDatabaseUrl() });

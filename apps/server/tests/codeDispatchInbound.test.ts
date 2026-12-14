@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import pg from 'pg';
+import { createWorktree } from '../../../packages/worker/src/runtime/worktreeManager.js';
 import { createApp } from '../src/app.js';
 import type { DbContext, DbTx } from '../src/db/index.js';
 import { CodeSendDispatcher, type ReconcileResult } from '../src/services/codeSendDispatcher.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 type WireFrame = { type: string; payload?: Record<string, unknown>; reqId?: string; method?: string; params?: Record<string, unknown> };
+const postgresOnly = it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL));
 
 function barrier() {
   let resolve!: () => void;
@@ -20,7 +23,7 @@ function barrier() {
 
 let testHome: string;
 beforeEach(async () => {
-  testHome = await mkdtemp(path.join(tmpdir(), 'nbot-dispatch-inbound-'));
+  testHome = await realpath(await mkdtemp(path.join(tmpdir(), 'nbot-dispatch-inbound-')));
   vi.stubEnv('NBOT_HOME', testHome);
 });
 afterEach(async () => {
@@ -51,28 +54,41 @@ async function fixture(modern = true, controlledLease = false) {
   });
   const address = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
   const frames: WireFrame[] = [];
+  const rpcHandlers = new Map<string, (params: Record<string, unknown>) => unknown>();
   let pendingRecovery: (() => void) | undefined;
   let pauseRecovery = false;
   let socket: WebSocket | undefined;
-  const connect = async (installation = installId) => {
+  const connect = async (installation: string = installId, registration?: { nodeKey: string; ready?: boolean }) => {
     const previous = workerHub.captureCodeDispatchConnection()?.identity;
     const ws = new WebSocket(`${address.replace('http:', 'ws:')}/ws/worker`, { headers: { 'x-worker-token': workerToken } });
     socket = ws;
     ws.on('message', (raw) => {
       const frame = JSON.parse(raw.toString()) as WireFrame;
       frames.push(frame);
-      const reply = () => ws.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true,
-        data: { status: 'recovered' } }));
+      const respond = (data: unknown) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
+      };
+      const reply = () => respond({ status: 'recovered' });
+      const handler = frame.method && rpcHandlers.get(frame.method);
       if (frame.method === 'code.recovery.resume' && pauseRecovery) pendingRecovery = reply;
+      else if (handler) {
+        void Promise.resolve().then(() => handler(frame.params ?? {})).then(respond).catch((error: unknown) => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: false,
+            error: error instanceof Error ? error.message : String(error) }));
+        });
+      }
       else if (frame.reqId) reply();
     });
     await new Promise<void>((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
-    ws.send(JSON.stringify({ type: 'worker.hello', payload: { installId: installation, nodeKey: `probe-${installation.slice(0, 8)}`,
+    ws.send(JSON.stringify({ type: 'worker.hello', payload: { installId: installation,
+      nodeKey: registration?.nodeKey ?? `probe-${installation.slice(0, 8)}`,
       agents: { codex: { ready: true } }, ...(modern ? { dispatchProtocol: 1, receiptStoreId } : {}) } }));
+    if (registration?.ready === false) return ws;
     await vi.waitFor(() => {
       expect(workerHub.captureCodeDispatchConnection()?.identity).not.toBe(previous);
       expect(workerHub.isQueueDispatchReady()).toBe(true);
     }, { timeout: 5000 });
+    return ws;
   };
   await connect();
   const nodeId = workerHub.captureCodeDispatchConnection()!.nodeId;
@@ -107,7 +123,7 @@ async function fixture(modern = true, controlledLease = false) {
     await disconnect();
     await bundle.close();
   };
-  return { bundle, db, databaseUrl, nodeId, receiptStoreId, connect, disconnect, session, post, send, stream, frames, workerHub, close,
+  return { bundle, db, databaseUrl, address, nodeId, receiptStoreId, connect, disconnect, session, post, send, stream, frames, workerHub, close, rpcHandlers,
     holdRecovery() { pauseRecovery = true; }, resumeRecovery() { pauseRecovery = false; pendingRecovery?.(); } };
 }
 
@@ -219,6 +235,106 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
     }
   });
 
+  it('可写子任务发布回报与读回均丢失时保留真实 worktree，在线对账后复用', async () => {
+    const h = await fixture();
+    const transact = h.db.withTransaction.bind(h.db);
+    const orchestrator = h.bundle.subagentOrchestrator;
+    const worktreeEntered = barrier();
+    const allowWorktree = barrier();
+    try {
+      execFileSync('git', ['init', '-q', '-b', 'fixture', testHome], { windowsHide: true });
+      await writeFile(path.join(testHome, 'base.txt'), 'base');
+      execFileSync('git', ['-C', testHome, 'add', '--', 'base.txt'], { windowsHide: true });
+      execFileSync('git', ['-C', testHome, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture'], { windowsHide: true });
+      h.rpcHandlers.set('worktree.create', async ({ repoPath, sessionId }) => {
+        worktreeEntered.resolve();
+        await allowWorktree.promise;
+        return createWorktree({ repoPath: String(repoPath), sessionId: String(sessionId), nbotHome: testHome });
+      });
+      const parentSessionId = await h.session('running');
+      const child = await orchestrator.createDelegatedTask({ parentSessionId, prompt: 'write',
+        permissionMode: 'approval', idempotencyKey: 'write-fault' });
+      expect(child.run.writable).toBe(true);
+      await h.db.query(`UPDATE code_sessions SET status='waiting_subagent' WHERE id=$1`, [parentSessionId]);
+      const dispatch = orchestrator.dispatchReadyChildren(parentSessionId);
+      await Promise.race([worktreeEntered.promise, dispatch.then(() => { throw new Error('未发起 worktree RPC'); })]);
+      let lostPublication = false;
+      let lostReadback = false;
+      const injected = vi.spyOn(h.db, 'withTransaction').mockImplementation(<T>(work: (tx: DbTx) => Promise<T>) => transact((tx) => {
+        const query: DbTx['query'] = async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+          const rows = await tx.query<R>(sql, params);
+          const input = `subagent-run:${child.run.id}`;
+          if (!lostPublication && sql.includes("dispatch_transport_state = 'call_pending'") && params?.[1] === input) {
+            lostPublication = true;
+            throw new Error('发布事务未提交，调用方未收到确认');
+          }
+          if (lostPublication && !lostReadback && sql.includes('FROM code_messages') && params?.[1] === input) {
+            lostReadback = true;
+            throw new Error('读回连接中断');
+          }
+          return rows;
+        };
+        return work({ ...tx, query });
+      }));
+      allowWorktree.resolve();
+      await dispatch;
+      injected.mockRestore();
+      expect({ lostPublication, lostReadback }).toEqual({ lostPublication: true, lostReadback: true });
+      const [retained] = await h.db.query<{ worktree_path: string; worktree_status: string; worktree_error: string | null; status: string }>(
+        `SELECT s.worktree_path,s.worktree_status,s.worktree_error,r.status FROM code_sessions s JOIN code_subagent_runs r
+          ON r.child_session_id=s.id WHERE r.id=$1`, [child.run.id]);
+      expect(retained).toMatchObject({ worktree_status: 'ready', worktree_error: null, status: 'running' });
+      expect(await readFile(path.join(retained.worktree_path, 'base.txt'), 'utf8')).toBe('base');
+      expect(h.frames.filter((f) => f.type === 'code.run_turn')).toHaveLength(0);
+      await h.db.query(`UPDATE code_subagent_runs SET updated_at=NOW()-INTERVAL '3 minutes' WHERE id=$1`, [child.run.id]);
+      await orchestrator.reconcileDispatches();
+      await vi.waitFor(() => expect(h.frames.filter((f) => f.type === 'code.run_turn').map((f) => f.payload?.cwd))
+        .toEqual([retained.worktree_path]), { timeout: 5000 });
+      expect(h.frames.filter((f) => f.method === 'worktree.create')).toHaveLength(1);
+      expect(h.frames.filter((f) => f.method === 'worktree.remove')).toHaveLength(0);
+    } finally {
+      allowWorktree.resolve();
+      vi.restoreAllMocks();
+      await h.close();
+    }
+  });
+
+  it('上线补派碰到慢 worktree 时共享子任务扫描，普通队首先发出', async () => {
+    const h = await fixture();
+    const orchestrator = h.bundle.subagentOrchestrator;
+    const allowRpc = barrier();
+    const entered = barrier();
+    try {
+      h.rpcHandlers.set('worktree.create', async () => {
+        entered.resolve();
+        await allowRpc.promise;
+        return { path: testHome, branch: 'fixture-worktree' };
+      });
+      const parentSessionId = await h.session('running');
+      const child = await orchestrator.createDelegatedTask({ parentSessionId, prompt: 'slow',
+        permissionMode: 'approval', idempotencyKey: 'slow-child' });
+      await h.db.query(`UPDATE code_sessions SET status='waiting_subagent' WHERE id=$1`, [parentSessionId]);
+      const ordinary = await h.session();
+      await h.disconnect();
+      expect((await h.post(`sessions/${ordinary}/send-queue`, { content: 'ordinary', clientMsgId: 'ordinary' })).statusCode).toBe(201);
+      await h.connect();
+      const scan = orchestrator.dispatchQueuedChildren();
+      await Promise.race([entered.promise, scan.then(() => { throw new Error('子任务扫描未进入慢 RPC'); })]);
+      expect(orchestrator.dispatchQueuedChildren()).toBe(scan);
+      await vi.waitFor(() => expect(h.frames.filter((f) => f.type === 'code.run_turn').map((f) => f.payload?.sessionId))
+        .toEqual([ordinary]), { timeout: 5000 });
+      expect(h.frames.filter((f) => f.method === 'worktree.create')).toHaveLength(1);
+      allowRpc.resolve();
+      await scan;
+      await vi.waitFor(() => expect(h.frames.filter((f) => f.type === 'code.run_turn').map((f) => f.payload?.sessionId))
+        .toEqual([ordinary, child.childSessionId]), { timeout: 5000 });
+    } finally {
+      allowRpc.resolve();
+      await h.close();
+    }
+  });
+
   it('P-05 父停止提交后才创建的另一批子任务可继续运行', async () => {
     const h = await fixture();
     try {
@@ -256,6 +372,163 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
     }
   });
 
+  postgresOnly('历史空 install_id 并发认领不把先提交行复用给另一安装', async () => {
+    const h = await fixture();
+    const observer = new pg.Client({ connectionString: h.databaseUrl });
+    const selected = [barrier(), barrier()];
+    const allowClaim = [barrier(), barrier()];
+    const registrations: string[] = [randomUUID(), randomUUID()];
+    const backends: number[] = [];
+    const transact = h.db.withTransaction.bind(h.db);
+    const registration = vi.spyOn(h.db, 'withTransaction');
+    try {
+      await observer.connect();
+      await h.db.query(`INSERT INTO worker_nodes(node_key,hostname,platform,install_id,online)
+        VALUES ('shared-legacy','legacy','linux',NULL,FALSE)`);
+      const legacy = (await h.db.query<{ id: string }>(`SELECT id FROM worker_nodes WHERE node_key='shared-legacy'`))[0].id;
+      registration.mockImplementation(<T>(work: (tx: DbTx) => Promise<T>) => transact((tx) => {
+        const query: DbTx['query'] = async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+          const rows = await tx.query<R>(sql, params);
+          const index = registrations.indexOf(String(params?.[1]));
+          if (index >= 0 && sql.startsWith('SELECT id,install_id FROM worker_nodes')) {
+            expect(rows).toEqual([{ id: legacy, install_id: null }]);
+            backends[index] = (await tx.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'))[0].pid;
+            selected[index].resolve();
+            await allowClaim[index].promise;
+          }
+          return rows;
+        };
+        return work({ ...tx, query });
+      }));
+      await h.connect(registrations[0], { nodeKey: 'shared-legacy', ready: false });
+      await selected[0].promise;
+      await h.connect(registrations[1], { nodeKey: 'shared-legacy', ready: false });
+      await selected[1].promise;
+      expect(new Set(backends).size).toBe(2);
+      allowClaim[0].resolve();
+      await vi.waitFor(async () => expect((await observer.query('SELECT install_id FROM worker_nodes WHERE id=$1', [legacy])).rows)
+        .toEqual([{ install_id: registrations[0] }]), { timeout: 5000 });
+      allowClaim[1].resolve();
+      await vi.waitFor(() => expect(h.workerHub.isQueueDispatchReady()).toBe(true), { timeout: 5000 });
+      const rows = await h.db.query<{ id: string; install_id: string }>(`SELECT id,install_id FROM worker_nodes WHERE node_key='shared-legacy'`);
+      expect(rows).toHaveLength(2);
+      expect(rows).toContainEqual({ id: legacy, install_id: registrations[0] });
+      expect(rows).toContainEqual({ id: h.workerHub.captureCodeDispatchConnection()?.nodeId, install_id: registrations[1] });
+    } finally {
+      for (const release of allowClaim) release.resolve();
+      registration.mockRestore();
+      await observer.end();
+      await h.close();
+    }
+  }, 30_000);
+
+  postgresOnly('父停止与真实双连接孙任务创建交错时祖先锁拦截旧批次', async () => {
+    const h = await fixture();
+    const observer = new pg.Client({ connectionString: h.databaseUrl });
+    const stopHasRootLock = barrier();
+    const allowStopToCommit = barrier();
+    const creationReadAncestors = barrier();
+    let stopping: ReturnType<typeof h.post> | undefined;
+    let delegated: ReturnType<typeof h.bundle.subagentOrchestrator.createDelegatedTask> | undefined;
+    const transaction = h.db.withTransaction.bind(h.db);
+    const original = vi.spyOn(h.db, 'withTransaction');
+    const query = h.db.query.bind(h.db);
+    const queries = vi.spyOn(h.db, 'query');
+    try {
+      await observer.connect();
+      const root = await h.session('running');
+      const child = await h.session('running');
+      await h.db.query('UPDATE code_sessions SET parent_session_id=$1,root_session_id=$1,depth=1 WHERE id=$2', [root, child]);
+      await h.db.query(`INSERT INTO code_subagent_runs(parent_session_id,child_session_id,title,prompt,status,idempotency_key)
+        VALUES ($1,$2,'child','child','running','before-grandchild')`, [root, child]);
+      queries.mockImplementation(async (sql, params) => {
+        const result = await query(sql, params);
+        if (sql.includes('WITH RECURSIVE lineage') && params?.[0] === child) creationReadAncestors.resolve();
+        return result;
+      });
+      let rootStopPid = 0;
+      original.mockImplementation(<T>(fn: (tx: DbTx) => Promise<T>) => transaction(async (tx) => {
+        const result = await fn(tx);
+        if (result && typeof result === 'object' && 'sessionId' in result && result.sessionId === root && 'canceledRunIds' in result) {
+          const [backend] = await tx.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+          rootStopPid = backend.pid;
+          stopHasRootLock.resolve();
+          await allowStopToCommit.promise;
+        }
+        return result;
+      }));
+      // 另一条物理连接持根行锁。阻止创建请求的锁必须是根会话的派发锁，不能等到外键插入才卡住。
+      await observer.query('BEGIN');
+      await observer.query('SELECT id FROM code_sessions WHERE id=$1 FOR UPDATE', [root]);
+      const observerPid = (await observer.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      stopping = h.post(`sessions/${root}/abort`, { force: true });
+      await vi.waitFor(async () => {
+        await observer.query('SELECT pg_stat_clear_snapshot()');
+        const blocked = await observer.query(`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+          AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%FOR UPDATE OF s%'`, [observerPid]);
+        expect(blocked.rowCount).toBe(1);
+      }, { timeout: 5000 });
+      await observer.query('COMMIT');
+      await Promise.race([stopHasRootLock.promise, stopping.then(() => { throw new Error('未进入未提交的根停止事务'); })]);
+      delegated = h.bundle.subagentOrchestrator.createDelegatedTask({ parentSessionId: child, prompt: 'grandchild',
+        idempotencyKey: 'grandchild-race', permissionMode: 'readonly' });
+      const rejected = expect(delegated).rejects.toMatchObject({ statusCode: 409, code: 'SESSION_BUSY' });
+      void rejected.catch(() => undefined);
+      await Promise.race([creationReadAncestors.promise, delegated.then(() => { throw new Error('孙任务越过未提交的根停止'); })]);
+      // 读取真实事务的未提交状态与根锁持有者，再放行提交以保持确定的前后顺序。
+      expect((await observer.query('SELECT status FROM code_sessions WHERE id=$1', [root])).rows).toEqual([{ status: 'running' }]);
+      expect((await observer.query('SELECT pid FROM pg_stat_activity WHERE pid=$1 AND state=\'idle in transaction\'', [rootStopPid])).rowCount).toBe(1);
+      allowStopToCommit.resolve();
+      expect((await stopping).statusCode).toBe(200);
+      await rejected;
+      expect(await h.db.query(`SELECT id FROM code_subagent_runs WHERE idempotency_key='grandchild-race'`)).toEqual([]);
+      expect(await h.db.query(`SELECT id FROM code_sessions WHERE parent_session_id=$1 AND depth=2`, [child])).toEqual([]);
+      expect((await h.bundle.subagentOrchestrator.listSubagents(root)).find((row) => row.childSessionId === child)?.status).toBe('canceled');
+    } finally {
+      allowStopToCommit.resolve();
+      await observer.query('ROLLBACK').catch(() => undefined);
+      await Promise.allSettled([stopping, delegated]);
+      original.mockRestore();
+      queries.mockRestore();
+      await observer.end();
+      await h.close();
+    }
+  });
+
+  it('恢复后单停子任务保留普通排队追问并后台取消级联后代', async () => {
+    const h = await fixture();
+    const ready = vi.spyOn(h.workerHub, 'isQueueDispatchReady').mockReturnValue(false);
+    try {
+      const root = await h.session('running');
+      const child = await h.session('running');
+      const grandchild = await h.session('running');
+      await h.db.query('UPDATE code_sessions SET parent_session_id=$1,root_session_id=$2,depth=1 WHERE id=$3', [root, root, child]);
+      await h.db.query('UPDATE code_sessions SET parent_session_id=$1,root_session_id=$2,depth=2 WHERE id=$3', [child, root, grandchild]);
+      await h.db.query(`INSERT INTO code_subagent_runs(parent_session_id,child_session_id,title,prompt,status,idempotency_key)
+        VALUES ($1,$2,'child','child','running','direct-stop-child')`, [root, child]);
+      await h.db.query(`INSERT INTO code_subagent_runs(parent_session_id,child_session_id,title,prompt,status,idempotency_key)
+        VALUES ($1,$2,'grandchild','grandchild','running','direct-stop-grandchild')`, [child, grandchild]);
+      await h.db.query(`INSERT INTO code_send_queue(code_session_id,client_msg_id,content,position)
+        VALUES ($1,'ordinary-question-1','follow-up',1),($1,'ordinary-question-2','follow-up',2),($2,'cascade-question','follow-up',1)`, [child, grandchild]);
+      // 停止提交后模拟进程未执行路由钩子，后台只从库中恢复停止范围。
+      const finish = vi.spyOn(h.bundle.subagentOrchestrator, 'finishStoppedRuns').mockResolvedValueOnce(undefined);
+      const stopped = await h.post(`sessions/${child}/abort`, { force: true });
+      expect(stopped.statusCode).toBe(200);
+      expect(finish).toHaveBeenCalledTimes(1);
+      finish.mockRestore();
+      expect((await h.bundle.subagentOrchestrator.listSubagents(root))[0].status).toBe('running');
+      await h.bundle.subagentOrchestrator.reconcile();
+      expect(await h.db.query(`SELECT status,client_msg_id FROM code_send_queue WHERE code_session_id=$1 ORDER BY position`, [child]))
+        .toEqual([{ status: 'queued', client_msg_id: 'ordinary-question-1' }, { status: 'queued', client_msg_id: 'ordinary-question-2' }]);
+      expect(await h.db.query(`SELECT status FROM code_send_queue WHERE code_session_id=$1`, [grandchild])).toEqual([{ status: 'canceled' }]);
+      expect((await h.bundle.subagentOrchestrator.listSubagents(root)).find((row) => row.title === 'child')?.status).toBe('canceled');
+      expect((await h.bundle.subagentOrchestrator.listSubagents(child)).find((row) => row.title === 'grandchild')?.status).toBe('canceled');
+    } finally {
+      ready.mockRestore();
+      await h.close();
+    }
+  });
+
   it('同轮持久前缀与恢复后缓冲只拼一次，接替后释放旧轮缓冲', async () => {
     const h = await fixture();
     try {
@@ -284,6 +557,54 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
       await h.close();
     }
   });
+
+  it('长于 1024 条的同轮短增量连续补齐，正文腾退后仍保留实际偏移与摘要', async () => {
+    const h = await fixture();
+    try {
+      const sessionId = await h.session();
+      expect((await h.post(`sessions/${sessionId}/messages`, { content: 'long', clientMsgId: 'long-run' })).statusCode).toBe(201);
+      const pieces = Array.from({ length: 1100 }, (_, index) => `p${String(index).padStart(4, '0')}`);
+      const send = (payload: Record<string, unknown>) => h.send('code.stream', { sessionId, clientMsgId: 'long-run', dispatchSeq: '1', runId: 'long-run', ...payload });
+      const waitForPersisted = async (expected: number) => vi.waitFor(async () => {
+        const [row] = await h.db.query<{ count: number }>('SELECT count(*)::int AS count FROM code_session_events WHERE code_session_id=$1', [sessionId]);
+        expect(row.count).toBe(expected);
+      }, { timeout: 10000 });
+      for (let index = 0; index < pieces.length; index += 1) {
+        send({ kind: 'text', content: pieces[index], eventId: `long-${index}` });
+        if (index % 64 === 63) await waitForPersisted(index + 1);
+      }
+      await waitForPersisted(pieces.length);
+      await h.stream({ sessionId, clientMsgId: 'long-run', dispatchSeq: '1', runId: 'long-run',
+        kind: 'thought', providerItemId: 'reasoning', content: '第一段思考' });
+      // 一次建 128 个活动会话。它们通过同一条真实 Worker WS 写入并占满正文缓冲。
+      const peers = await h.db.query<{ id: string }>(`INSERT INTO code_sessions
+        (project_id,agent_id,title,status,dispatch_seq,active_dispatch_seq,active_dispatch_client_msg_id,active_run_id)
+        SELECT project_id,agent_id,'peer','running',1,1,'peer','peer-run'
+          FROM code_sessions CROSS JOIN generate_series(1,128) WHERE id=$1 RETURNING id`, [sessionId]);
+      for (const { id } of peers) h.send('code.stream', { sessionId: id, clientMsgId: 'peer', dispatchSeq: '1',
+        runId: 'peer-run', eventId: 'peer-delta', content: 'competing text', kind: 'text' });
+      await vi.waitFor(async () => {
+        const [row] = await h.db.query<{ count: number }>(`SELECT count(*)::int AS count FROM code_session_events WHERE event_id='peer-delta'`);
+        expect(row.count).toBe(128);
+      }, { timeout: 10_000 });
+      const memory = h.workerHub as unknown as { sessionBuffers: Map<string, { text: string | null }> };
+      expect(memory.sessionBuffers.get(`${sessionId}:long-run`)?.text).toBeNull();
+      send({ kind: 'text', content: 'tail', eventId: 'long-tail' });
+      send({ kind: 'thought', content: '第二段思考', providerItemId: 'reasoning', eventId: 'thought-tail' });
+      await waitForPersisted(pieces.length + 3);
+      expect(await h.db.query(`SELECT payload->>'offset' AS offset FROM code_session_events WHERE code_session_id=$1 AND event_id='long-tail'`, [sessionId]))
+        .toEqual([{ offset: String(pieces.join('').length) }]);
+      send({ kind: 'done', content: '', eventId: 'long-done' });
+      await waitForPersisted(pieces.length + 4);
+      const [message] = await h.db.query<{ content: string; events_json: Array<{ kind: string; detail: string }> }>(
+        `SELECT content,events_json FROM code_messages WHERE code_session_id=$1 AND sender_type='agent' ORDER BY id DESC LIMIT 1`, [sessionId]);
+      expect(message.content).toBe(pieces.join('') + 'tail');
+      expect(message.events_json.filter((event) => event.kind === 'thought').map((event) => event.detail))
+        .toEqual(['第一段思考', '第二段思考']);
+    } finally {
+      await h.close();
+    }
+  }, 90_000);
 
   it('P-05 停止后先回接单，保留同一轮首个终态并继续等待精确停止确认', async () => {
     const h = await fixture();
@@ -360,6 +681,77 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
       await vi.waitFor(async () => expect(await h.db.query('SELECT recovery_status,status FROM code_sessions WHERE id=$1', [sessionId]))
         .toEqual([{ recovery_status: 'recovered', status: 'aborted' }]), { timeout: 5000 });
       expect(resumes().map((f) => f.params?.stopEpoch)).toEqual(['0', '1']);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it.each([false, true])('恢复请求在实际 RPC 前遇停止，可以本地确认（现代协议=%s）', async (modern) => {
+    const h = await fixture(modern);
+    const preparing = barrier();
+    const release = barrier();
+    const query = h.db.query.bind(h.db);
+    const spy = vi.spyOn(h.db, 'query');
+    let recovery: ReturnType<typeof h.post> | undefined;
+    try {
+      const sessionId = await h.session('interrupted_offline');
+      await h.db.query(`UPDATE code_sessions SET recovery_status='pending',external_session_ref='resume-ref' WHERE id=$1`, [sessionId]);
+      spy.mockImplementation(async (sql, params) => {
+        if (params?.[0] === sessionId && sql.includes('s.active_workflow_skill') && sql.includes('s.project_id')) {
+          preparing.resolve();
+          await release.promise;
+        }
+        return query(sql, params);
+      });
+      recovery = h.post(`sessions/${sessionId}/recovery/retry`);
+      await Promise.race([preparing.promise, recovery.then(() => { throw new Error('恢复未进入载荷准备窗口'); })]);
+      expect((await h.post(`sessions/${sessionId}/abort`, { force: true })).statusCode).toBe(200);
+      expect(await h.db.query(`SELECT dispatch_stop_epoch::text AS stop,dispatch_stop_ack_epoch::text AS ack
+        FROM code_sessions WHERE id=$1`, [sessionId])).toEqual([{ stop: '1', ack: '1' }]);
+      release.resolve();
+      expect((await recovery).statusCode).toBe(200);
+      expect(h.frames.filter((f) => f.method === 'code.recovery.resume')).toHaveLength(0);
+      spy.mockRestore();
+      expect((await h.post(`sessions/${sessionId}/recovery/retry`)).json().data.status).toBe('recovered');
+      expect(h.frames.filter((f) => f.method === 'code.recovery.resume').map((f) => f.params?.stopEpoch)).toEqual(['1']);
+    } finally {
+      release.resolve();
+      await recovery;
+      spy.mockRestore();
+      await h.close();
+    }
+  });
+
+  it.each([false, true])('恢复 RPC 先断线写失败再离线停止，重连后仍等待确认（现代协议=%s）', async (modern) => {
+    const h = await fixture(modern);
+    try {
+      const sessionId = await h.session('interrupted_offline');
+      await h.db.query(`UPDATE code_sessions SET recovery_status='pending',external_session_ref='resume-ref',
+        dispatch_stop_run_id=$2 WHERE id=$1`, [sessionId, modern ? null : 'known-native-run']);
+      h.holdRecovery();
+      const recovery = h.post(`sessions/${sessionId}/recovery/retry`);
+      const rpcCount = () => h.frames.filter((f) => f.method === 'code.recovery.resume').length;
+      await vi.waitFor(() => expect(rpcCount()).toBe(1));
+      await h.disconnect();
+      expect((await recovery).json().data.status).toBe('recovery_failed');
+      expect((await h.post(`sessions/${sessionId}/abort`, { force: true })).statusCode).toBe(200);
+      expect(await h.db.query(`SELECT dispatch_stop_epoch::text AS stop,COALESCE(dispatch_stop_ack_epoch,0)::text AS ack
+        FROM code_sessions WHERE id=$1`, [sessionId])).toEqual([{ stop: '1', ack: '0' }]);
+      await h.connect();
+      const stop = h.frames.find((frame) => frame.type === 'code.abort_session')?.payload;
+      expect(stop).toMatchObject({ sessionId, stopEpoch: '1' });
+      expect(rpcCount()).toBe(1);
+      h.resumeRecovery();
+      if (modern) {
+        h.send('code.abort_ack', { ...stop, receiptStoreId: h.receiptStoreId });
+      } else {
+        expect(stop?.runId).toBe('known-native-run');
+        await h.stream({ sessionId, runId: stop!.runId, eventId: 'aborted-known-native-run', kind: 'error' });
+      }
+      await vi.waitFor(async () => expect(await h.db.query(`SELECT dispatch_stop_ack_epoch::text AS ack FROM code_sessions WHERE id=$1`, [sessionId]))
+        .toEqual([{ ack: '1' }]), { timeout: 5000 });
+      expect((await h.post(`sessions/${sessionId}/recovery/retry`)).json().data.status).toBe('recovered');
+      expect(rpcCount()).toBe(2);
     } finally {
       await h.close();
     }

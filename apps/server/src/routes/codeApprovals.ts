@@ -736,7 +736,7 @@ export function registerCodeApprovalRoutes(
           status: 'canceled', runId: item.run_id, error: item.error,
         });
         clientHub.broadcastToRole('owner', 'code.session.status', { sessionId: stop.sessionId, status: 'aborted' });
-        await codeRoutesOptions.subagentOrchestrator?.finishStoppedRuns(stop.canceledRunIds, stop.sessionId);
+        await codeRoutesOptions.subagentOrchestrator?.finishStoppedRuns(stop.canceledRunIds);
       }
 
       return createSuccess({

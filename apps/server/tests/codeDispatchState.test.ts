@@ -3,13 +3,21 @@ import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import type { DbTx } from '../src/db/index.js';
 import { retryCodeDispatchStops } from '../src/services/codeDispatchState.js';
+import { CodeSendDispatcher, type ReconcileResult } from '../src/services/codeSendDispatcher.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 type Payload = Record<string, unknown>;
 
 async function fixture() {
-  const app = await createApp({ databaseUrl: await dispatchDatabaseUrl(), logger: false,
-    masterKey: randomUUID(), jwtSecret: randomUUID(), workerToken: randomUUID() });
+  let startupSweep: Promise<ReconcileResult> | undefined;
+  const databaseUrl = await dispatchDatabaseUrl();
+  // 故障注入用例显式推进租约时间，避免后台扫描占用同一轮对账。
+  const startup = vi.spyOn(CodeSendDispatcher.prototype, 'start').mockImplementation(function (this: CodeSendDispatcher) {
+    startupSweep = this.reconcileSweep();
+  });
+  const app = await createApp({ databaseUrl, logger: false,
+    masterKey: randomUUID(), jwtSecret: randomUUID(), workerToken: randomUUID() }).finally(() => startup.mockRestore());
+  await startupSweep;
   const owner = await app.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
     payload: { username: 'owner_dispatch', displayName: 'Owner', password: `Abc-${randomUUID()}` } });
   expect(owner.statusCode).toBe(201);

@@ -252,41 +252,47 @@ export async function resolveEffectivePermission(
   db: DbTx,
   sessionId: string
 ): Promise<CodePermissionMode> {
+  return (await resolveEffectivePermissions(db, { sessionId })).get(sessionId) ?? 'readonly';
+}
+
+/** 握手与单会话派发使用同一条父链权限规则。 */
+export async function resolveEffectivePermissions(
+  db: DbTx,
+  owner: { sessionId: string } | { nodeId: string }
+): Promise<Map<string, CodePermissionMode>> {
   const rows = await db.query<{
-    id: string;
+    session_id: string;
     permission_mode: CodePermissionMode;
-    depth: number | string;
     role: string | null;
   }>(
     `WITH RECURSIVE chain AS (
-       SELECT id, parent_session_id, permission_mode, 0 AS depth
-         FROM code_sessions WHERE id = $1
+       SELECT s.id AS session_id, s.id, s.parent_session_id, s.permission_mode, 0 AS depth
+         FROM code_sessions s
+        WHERE ${'sessionId' in owner ? 's.id = $1' : `s.project_id IN
+          (SELECT id FROM authorized_projects WHERE worker_node_id = $1)`}
        UNION ALL
-       SELECT s.id, s.parent_session_id, s.permission_mode, chain.depth + 1
+       SELECT chain.session_id, s.id, s.parent_session_id, s.permission_mode, chain.depth + 1
          FROM code_sessions s
          JOIN chain ON s.id = chain.parent_session_id
         WHERE chain.depth < 6
      )
-     SELECT chain.id, chain.permission_mode, chain.depth, r.role
+     SELECT chain.session_id, chain.permission_mode, r.role
        FROM chain
        LEFT JOIN LATERAL (
          SELECT role FROM code_subagent_runs
           WHERE child_session_id = chain.id
           ORDER BY created_at DESC LIMIT 1
        ) r ON TRUE
-      ORDER BY chain.depth ASC`,
-    [sessionId]
+      ORDER BY chain.session_id, chain.depth`,
+    ['sessionId' in owner ? owner.sessionId : owner.nodeId]
   );
-  if (rows.length === 0) return 'readonly';
-  let effective: CodePermissionMode = 'full';
+  const permissions = new Map<string, CodePermissionMode>();
   for (const row of rows) {
-    if (row.role === 'reviewer') return 'readonly';
-    const mode = row.permission_mode ?? 'readonly';
-    if (PERMISSION_RANK[mode] < PERMISSION_RANK[effective]) {
-      effective = mode;
-    }
+    const effective = permissions.get(row.session_id) ?? 'full';
+    const mode = row.role === 'reviewer' ? 'readonly' : row.permission_mode ?? 'readonly';
+    permissions.set(row.session_id, PERMISSION_RANK[mode] < PERMISSION_RANK[effective] ? mode : effective);
   }
-  return effective;
+  return permissions;
 }
 
 /** M9 S4a：切换 Agent 后，仅在下一条用户消息携带一次交接摘要；之后不重复灌入 */

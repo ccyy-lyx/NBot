@@ -67,6 +67,7 @@ import {
   abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
   hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
   readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, withCodeSessionDispatches,
+  withCodeNodeAuthorization, RECOVERY_DISPATCH_KEY,
   writeCodeDispatchStop, type CodeDispatchSlot, type CodeStopResult,
 } from '../services/codeDispatchState.js';
 import type { SubagentOrchestrator } from '../services/subagentOrchestrator.js';
@@ -610,7 +611,7 @@ function sanitizeProviderMeta(
   const blocked = /token|secret|password|credential|apikey|api_key|auth|env/i;
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (blocked.test(key)) continue;
+    if (key === RECOVERY_DISPATCH_KEY || blocked.test(key)) continue;
     if (typeof value === 'string' && value.length > 512) {
       result[key] = value.slice(0, 512);
     } else if (
@@ -971,44 +972,38 @@ export function registerCodeRoutes(
     async (request, reply) => {
       const body = AuthorizedProjectCreateReqSchema.parse(request.body);
 
-      let nodeId = workerHub.getActiveNodeId();
-      if (!nodeId) {
-        const existingNode = await dbContext.query<{ id: string }>(
-          `SELECT id FROM worker_nodes ORDER BY updated_at DESC LIMIT 1`
+      const nodeId = await withCodeSessionDispatch(dbContext, 'worker-project-registration', async () => {
+        const activeNodeId = workerHub.getActiveNodeId();
+        if (activeNodeId) return activeNodeId;
+        const [existingNode] = await dbContext.query<{ id: string }>(
+          `SELECT id FROM worker_nodes WHERE install_id IS NULL ORDER BY updated_at DESC LIMIT 1`
         );
-        if (existingNode[0]) {
-          nodeId = existingNode[0].id;
-        } else {
-          const createdNode = await dbContext.query<{ id: string }>(
-            `INSERT INTO worker_nodes (node_key, hostname, platform, online)
-             VALUES ('primary-pc', 'dev-pc', 'unknown', FALSE)
-             RETURNING id`
-          );
-          nodeId = createdNode[0].id;
+        if (existingNode) return existingNode.id;
+        const [createdNode] = await dbContext.query<{ id: string }>(
+          `INSERT INTO worker_nodes (node_key, hostname, platform, online)
+           VALUES ('primary-pc', 'dev-pc', 'unknown', FALSE) RETURNING id`
+        );
+        return createdNode.id;
+      });
+
+      const registeredNodeId = nodeId;
+      const { row, created } = await withCodeNodeAuthorization(dbContext, registeredNodeId, async () => {
+        const [existing] = await dbContext.query<ProjectRow & Record<string, unknown>>(
+          `SELECT id, worker_node_id, name, abs_path, created_at FROM authorized_projects WHERE abs_path = $1`, [body.absPath]
+        );
+        if (existing) {
+          if (existing.worker_node_id === registeredNodeId && !workerHub.isRunDispatchReady?.()) {
+            await workerHub.syncCodeAuthorization(registeredNodeId).catch(() => undefined);
+          }
+          return { row: existing, created: false };
         }
-      }
-
-      const existing = await dbContext.query<ProjectRow & Record<string, unknown>>(
-        `SELECT id, worker_node_id, name, abs_path, created_at
-         FROM authorized_projects WHERE abs_path = $1`,
-        [body.absPath]
-      );
-      let row = existing[0];
-      if (!row) {
-        const inserted = await dbContext.query<ProjectRow & Record<string, unknown>>(
-          `INSERT INTO authorized_projects (worker_node_id, name, abs_path)
-           VALUES ($1, $2, $3)
-           RETURNING id, worker_node_id, name, abs_path, created_at`,
-          [nodeId, body.name, body.absPath]
+        const [inserted] = await dbContext.query<ProjectRow & Record<string, unknown>>(
+          `INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1, $2, $3)
+           RETURNING id, worker_node_id, name, abs_path, created_at`, [registeredNodeId, body.name, body.absPath]
         );
-        row = inserted[0];
-      }
-
-      if (captureCodeDispatchConnection(workerHub)?.nodeId === row.worker_node_id) {
-        await workerHub
-          .callWorkerRpc('projects.add_dir', { absPath: row.abs_path })
-          .catch(() => undefined);
-      }
+        await workerHub.syncCodeAuthorization(registeredNodeId).catch(() => undefined);
+        return { row: inserted, created: true };
+      });
 
       const dto: AuthorizedProjectDto = {
         id: row.id,
@@ -1018,7 +1013,7 @@ export function registerCodeRoutes(
         activeSessionCount: 0,
         createdAt: toIso(row.created_at),
       };
-      return reply.status(existing[0] ? 200 : 201).send(createSuccess(dto));
+      return reply.status(created ? 201 : 200).send(createSuccess(dto));
     }
   );
 
@@ -1029,8 +1024,10 @@ export function registerCodeRoutes(
     async (request) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-
-      const { deleted, stopped } = await withCodeSessionDispatch(dbContext, `project:${id}`, async () => {
+      const [project] = await dbContext.query<{ worker_node_id: string }>('SELECT worker_node_id FROM authorized_projects WHERE id=$1', [id]);
+      if (!project) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND, message: `Authorized project ${id} not found`, userMessage: '未找到该授权项目目录' });
+      const { deleted, stopped } = await withCodeNodeAuthorization(dbContext, project.worker_node_id, () =>
+        withCodeSessionDispatch(dbContext, `project:${id}`, async () => {
         const readSessions = () => dbContext.query<{ id: string }>(
           'SELECT id FROM code_sessions WHERE project_id = $1 ORDER BY id', [id]
         );
@@ -1056,9 +1053,12 @@ export function registerCodeRoutes(
             for (const stop of committed.stopped) sendCodeDispatchStop(workerHub, stop);
             return committed;
           });
-          if (result) return result;
+          if (result) {
+            if (result.deleted.length) await workerHub.syncCodeAuthorization(project.worker_node_id).catch(() => undefined);
+            return result;
+          }
         }
-      });
+      }));
       if (deleted.length === 0) {
         throw new AppError({
           statusCode: 404,
@@ -1070,21 +1070,6 @@ export function registerCodeRoutes(
       for (const stop of stopped) {
         await options.onSessionAborted?.(stop.sessionId, stop.abortedApprovalIds, stop.closedQuestionIds);
         options.onQueueCanceled?.(stop);
-      }
-
-      // 授权目录只发给所属安装。读取白名单期间换线时，由新连接的登记流程同步其目录。
-      const connection = captureCodeDispatchConnection(workerHub);
-      if (connection?.nodeId === deleted[0].worker_node_id) {
-        const remain = await dbContext.query<{ abs_path: string }>(
-          `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1`, [connection.nodeId]
-        );
-        if (captureCodeDispatchConnection(workerHub)?.identity === connection.identity) {
-          await workerHub
-            .callWorkerRpc('projects.sync_dirs', {
-              authorizedDirs: remain.map((r) => r.abs_path),
-            })
-            .catch(() => undefined);
-        }
       }
 
       return createSuccess({ deletedId: id });
@@ -2712,7 +2697,7 @@ export function registerCodeRoutes(
         });
       }
 
-      return withCodeSessionDispatch(dbContext, id, async () => {
+      return withCodeNodeAuthorization(dbContext, activeNodeId, () => withCodeSessionDispatch(dbContext, id, async () => {
         const connection = captureCodeDispatchConnection(workerHub);
         await dbContext.withTransaction(async (tx) => {
           const locked = await lockCodeDispatchSlot(tx, id);
@@ -2780,6 +2765,10 @@ export function registerCodeRoutes(
           }
         }
 
+        if (body.permissionMode) {
+          await workerHub.syncCodeAuthorization(activeNodeId).catch(() => undefined);
+        }
+
         const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
           `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
                   s.agent_id, s.title, s.active_workflow_skill, s.workflow_mode, s.web_search_mode, s.capability_snapshot, s.status, s.external_session_ref,
@@ -2798,7 +2787,7 @@ export function registerCodeRoutes(
           [id]
         );
         return createSuccess(toSessionDto(loaded[0]));
-      });
+      }));
     }
   );
 
@@ -3891,7 +3880,7 @@ export function registerCodeRoutes(
       await options.onSessionAborted?.(id, stopped.abortedApprovalIds, stopped.closedQuestionIds);
       options.onQueueCanceled?.(stopped);
       // B2-1：停父级联停子；停子会话时取消对应子任务
-      await options.subagentOrchestrator?.finishStoppedRuns(stopped.canceledRunIds, id);
+      await options.subagentOrchestrator?.finishStoppedRuns(stopped.canceledRunIds);
 
       const stopRequestedAt = stopped.stopRequestedAt;
       return createSuccess({

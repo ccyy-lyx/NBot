@@ -10,7 +10,7 @@
  */
 import type { CodeRecoveryDto, CodeRecoveryStatus } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
-import { closeActiveCodeDispatch, hasPendingSubagentStop, withCodeSessionDispatch } from './codeDispatchState.js';
+import { closeActiveCodeDispatch, hasPendingSubagentStop, RECOVERY_DISPATCH_KEY, recoveryTransport, withCodeSessionDispatch } from './codeDispatchState.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
@@ -61,6 +61,7 @@ interface RecoverySessionRow {
   dispatch_seq: number | string;
   stop_epoch: string;
   stop_ack_epoch: string;
+  provider_meta: Record<string, unknown>;
 }
 
 function toIso(value: Date | string | null | undefined): string | null {
@@ -91,7 +92,7 @@ const RECOVERY_SELECT = `SELECT s.id, s.title, s.status, s.external_session_ref,
         s.recovery_status, s.recovery_error, s.recovery_account_hash,
         s.recovery_checked_at, s.recovery_batch, p.worker_node_id, s.archived_at, s.dispatch_seq,
         COALESCE(s.dispatch_stop_epoch, 0)::text AS stop_epoch,
-        COALESCE(s.dispatch_stop_ack_epoch, 0)::text AS stop_ack_epoch
+        COALESCE(s.dispatch_stop_ack_epoch, 0)::text AS stop_ack_epoch, s.provider_meta
    FROM code_sessions s
    LEFT JOIN authorized_projects p ON p.id = s.project_id`;
 
@@ -185,8 +186,10 @@ function claimRecovery(deps: RecoveryDeps, sessionId: string): Promise<RecoveryC
     }
     const [updated] = await tx.query<Pick<RecoverySessionRow, 'recovery_batch' | 'recovery_checked_at'>>(
       `UPDATE code_sessions SET recovery_status = 'recovering', recovery_error = NULL,
+          provider_meta = provider_meta || jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', $2::text)),
           recovery_batch = recovery_batch + 1, recovery_checked_at = NOW(), updated_at = NOW()
-        WHERE id = $1 RETURNING recovery_batch, recovery_checked_at`, [sessionId]
+        WHERE id = $1 RETURNING recovery_batch, recovery_checked_at`,
+      [sessionId, recoveryTransport(row) === 'call_pending' ? 'call_pending' : 'preparing']
     );
     return {
       action: 'resume', connection: connection?.identity ?? deps.workerHub,
@@ -219,6 +222,7 @@ function finalizeRecovery(
         (deps.workerHub.captureCodeDispatchConnection?.()?.identity ?? deps.workerHub) !== claim.connection) {
       const [pending] = await tx.query<Pick<RecoverySessionRow, 'recovery_checked_at'>>(
         `UPDATE code_sessions SET recovery_status = 'pending', recovery_batch = recovery_batch + 1,
+            provider_meta = provider_meta || jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'settled')),
             recovery_checked_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING recovery_checked_at`, [sessionId]
       );
       return { dto: toRecoveryDto({ ...row, ...pending, recovery_status: 'pending' }), applied: true };
@@ -234,6 +238,8 @@ function finalizeRecovery(
     const [result] = await tx.query<Pick<RecoverySessionRow, 'id' | 'recovery_status' | 'recovery_error' | 'recovery_account_hash' | 'recovery_checked_at'>>(
       `UPDATE code_sessions SET recovery_status = $2::varchar, recovery_error = $3,
           recovery_account_hash = COALESCE($4, recovery_account_hash), recovery_checked_at = NOW(),
+          provider_meta = CASE WHEN $2::varchar = 'recovered' THEN provider_meta ||
+            jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'settled')) ELSE provider_meta END,
           status = CASE WHEN $2::varchar = 'recovered' AND status <> 'aborted' THEN 'idle' ELSE status END,
           legacy_dispatch_fenced_at = CASE WHEN $2::varchar = 'recovered' THEN COALESCE(legacy_dispatch_fenced_at, NOW()) ELSE legacy_dispatch_fenced_at END,
           updated_at = NOW() WHERE id = $1
@@ -268,22 +274,37 @@ export async function recoverSession(
       mcpServers: buildCodeMcpServers(deps.mcp, sessionId, clientMsgId),
     });
     const started = await withCodeSessionDispatch(deps.db, sessionId, async () => {
+      const connected = () => deps.workerHub.isOnline() &&
+        (deps.workerHub.captureCodeDispatchConnection?.()?.identity ?? deps.workerHub) === claimed.connection;
       const current = await deps.db.withTransaction(async (tx) => {
         const row = await loadRecoveryRow(tx, sessionId, true);
         if (!isCurrentRecovery(row, claimed.row)) return row;
         if (await hasPendingSubagentStop(tx, sessionId)) return null;
+        if (!connected()) return null;
         const updated = await loadCodeTurnSession(tx, sessionId);
         if (!updated || !sameCodeTurnSettings(session, updated) ||
             payload.permissionMode !== await resolveEffectivePermission(tx, sessionId) ||
             payload.cwd !== await resolveSessionWorkdir(tx, sessionId)) {
           throw new Error('恢复期间会话设置已变化，请重新恢复');
         }
+        // 写入发送边界后调用即视为可能送达。若这次确认未调用，只能恢复到写入前的证据状态。
+        const [sending] = await tx.query<{ provider_meta: Record<string, unknown> }>(
+          `UPDATE code_sessions SET provider_meta = provider_meta ||
+              jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'call_pending'))
+            WHERE id=$1 AND recovery_batch=$2 AND recovery_status='recovering' RETURNING provider_meta`,
+          [sessionId, claimed.row.recovery_batch]
+        );
+        if (!sending) return null;
         return row;
       });
       if (!current) throw new Error('会话不存在');
       if (!isCurrentRecovery(current, claimed.row)) return { dto: toRecoveryDto(current) };
-      if (!deps.workerHub.isOnline() ||
-          (deps.workerHub.captureCodeDispatchConnection?.()?.identity ?? deps.workerHub) !== claimed.connection) {
+      if (!connected()) {
+        if (recoveryTransport(current) === 'preparing') {
+          await deps.db.query(`UPDATE code_sessions SET provider_meta = provider_meta ||
+            jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'preparing'))
+            WHERE id=$1 AND recovery_batch=$2 AND recovery_status='recovering'`, [sessionId, current.recovery_batch]);
+        }
         throw new Error('Worker 连接已变更，需重新恢复');
       }
       const reply = deps.workerHub.callWorkerRpc<ResumeResult>('code.recovery.resume', {

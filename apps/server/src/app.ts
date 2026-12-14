@@ -556,11 +556,10 @@ export async function createApp(
       );
     });
     // R8：先核对父子任务与旧唤醒，再扫描其他空闲会话。
-    await subagentOrchestrator.reconcile();
+    await subagentOrchestrator.reconcile(false);
   };
   workerHub.hooks.onWorkerDispatchReady = async () => {
-    await subagentOrchestrator.dispatchQueuedChildren();
-    await codeSendDispatcher.dispatchAllIdle();
+    await Promise.all([codeSendDispatcher.dispatchAllIdle(), subagentOrchestrator.dispatchQueuedChildren()]);
   };
   codeSendDispatcher.start();
   subagentOrchestrator.start();

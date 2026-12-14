@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CODE_AGENT_IDS } from '@nbot/shared';
 import {
   buildDefaultCapabilities,
   createWorkerRuntime,
@@ -9,11 +11,19 @@ import {
   type AgentEvent,
   type AgentRuntime,
   type AgentSession,
+  type CodingAgentAdapter,
   type SessionOptions,
   type TurnInput,
 } from '@nbot/worker';
+import type WebSocket from 'ws';
 import { createApp } from '../src/app.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
+
+function barrier() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
 
 async function waitFor<T>(
   fn: () => Promise<T | null | undefined>,
@@ -38,14 +48,12 @@ describe('M1 S14 发送队列 Worker 回执', () => {
     vi.unstubAllEnvs();
     fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   });
-  const testMasterKey = 'nbot-m1s14-test-master-key-32bytes!';
-  const testJwtSecret = 'nbot-m1s14-test-jwt-secret-32bytes!';
-  const testWorkerToken = 'nbot-m1s14-worker-token-2026!';
-
-  it.each(['queue', 'revoke'] as const)('真实 Worker 确认队首送达，准备期撤权后不启动（%s）', async (scenario) => {
+  it.each(['queue', 'stop', 'revoke', 'replay-revoke', 'replay-downgrade'] as const)('真实 Worker 确认队首送达并核对准备期停止或授权变化（%s）', async (scenario) => {
     expect(process.env.NBOT_HOME).toBe(path.join(tmpBase, 'home'));
     const demoRepo = path.join(tmpBase, 'demo-repo');
+    const executionMarker = path.join(demoRepo, 'executed');
     fs.mkdirSync(demoRepo, { recursive: true });
+    const workerToken = randomUUID();
 
     const capabilities = buildDefaultCapabilities({
       agentId: 'codex',
@@ -56,8 +64,9 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       supportsResume: true,
     });
 
-    let releasePreparation!: () => void;
-    const preparation = new Promise<void>((resolve) => { releasePreparation = resolve; });
+    const preparation = barrier();
+    const registering = barrier();
+    const replay = barrier();
     let openCalls = 0;
     let executions = 0;
     let closed = 0;
@@ -67,6 +76,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       implementation: 'mock-m1s14',
       async *send(_input: TurnInput): AsyncIterable<AgentEvent> {
         executions++;
+        fs.writeFileSync(executionMarker, 'started');
         yield normalizeAgentEvent({ kind: 'text', content: '开始' });
         yield normalizeAgentEvent({ kind: 'done', content: '完成' });
       },
@@ -88,7 +98,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       },
       async openSession(_options: SessionOptions) {
         openCalls++;
-        if (scenario === 'revoke') await preparation;
+        if (scenario !== 'queue') await preparation.promise;
         return mockSession('thread-m1s14');
       },
       async resumeSession(ref: string) {
@@ -102,11 +112,16 @@ describe('M1 S14 发送队列 Worker 回执', () => {
     const bundle = await createApp({
       databaseUrl: await dispatchDatabaseUrl(),
       logger: false,
-      masterKey: testMasterKey,
-      jwtSecret: testJwtSecret,
-      workerToken: testWorkerToken,
+      masterKey: randomUUID(),
+      jwtSecret: randomUUID(),
+      workerToken,
     });
     let workerRuntime: ReturnType<typeof createWorkerRuntime> | null = null;
+    const adapters = Object.fromEntries(CODE_AGENT_IDS.map((id) => [id, {
+      id, displayName: id, preferredTransport: 'acp',
+      async detect() { return { id, name: id, ready: false, transport: 'acp' }; },
+      runTurn() { throw new Error('该场景应使用原生运行时'); },
+    } satisfies CodingAgentAdapter]));
 
     try {
       const ownerRes = await bundle.app.inject({
@@ -115,7 +130,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
         payload: {
           username: 'owner_m1s14',
           displayName: '主人',
-          password: 'Password#2026',
+          password: `Abc-${randomUUID()}`,
         },
       });
       const auth = {
@@ -125,10 +140,12 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       const wsBase = addr.replace(/^http/, 'ws');
       workerRuntime = createWorkerRuntime({
         hubWsUrl: `${wsBase}/ws/worker`,
-        workerToken: testWorkerToken,
+        workerToken,
         nodeKey: 'primary-pc',
         authorizedDirs: [demoRepo],
         runtimes: [mockRuntime],
+        adapterOverrides: adapters,
+        reconnectBaseDelayMs: 25,
       });
       await workerRuntime.start();
       const registered = await waitFor(async () => bundle.workerHub.isRunDispatchReady()
@@ -143,7 +160,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
         method: 'POST',
         url: '/api/v1/code/sessions',
         headers: auth,
-        payload: { projectId, agentId: 'codex', permissionMode: 'approval' },
+        payload: { projectId, agentId: 'codex', permissionMode: scenario === 'replay-downgrade' ? 'full' : 'approval' },
       });
       expect(sessionRes.statusCode).toBe(201);
       const sessionId = sessionRes.json().data.id as string;
@@ -179,19 +196,64 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       expect(row.run_id).toBeTruthy();
       expect(row.worker_ack_at).toBeTruthy();
       expect(Number(row.attempts)).toBeGreaterThanOrEqual(1);
-      if (scenario === 'revoke') {
-        await waitFor(async () => openCalls === 1 ? true : null);
-        const revoked = await bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${projectId}`, headers: auth });
-        expect(revoked.statusCode).toBe(200);
-        releasePreparation();
-        await waitFor(async () => closed === 1 ? true : null);
-        expect(executions).toBe(0);
-        expect(await bundle.dbContext.query('SELECT id FROM code_sessions WHERE id=$1', [sessionId])).toEqual([]);
-      } else {
+      if (scenario === 'queue') {
         await waitFor(async () => executions === 1 ? true : null);
+        return;
       }
+
+      await waitFor(async () => openCalls === 1 ? true : null);
+      const workerRpc = vi.spyOn(bundle.workerHub, 'callWorkerRpc');
+      const isReplay = scenario === 'replay-revoke' || scenario === 'replay-downgrade';
+      if (isReplay) {
+        const query = bundle.dbContext.query.bind(bundle.dbContext);
+        vi.spyOn(bundle.dbContext, 'query').mockImplementation(async (sql, params) => {
+          if (sql.includes('s.active_dispatch_client_msg_id IS NULL') && sql.includes('s.archived_at IS NULL')) {
+            registering.release();
+            await replay.promise;
+          }
+          return query(sql, params);
+        });
+        (registered.identity as WebSocket).terminate();
+        await registering.promise;
+        expect(bundle.workerHub.captureCodeDispatchConnection()).toBeNull();
+        expect(bundle.workerHub.getActiveNodeId()).toBe(registered.nodeId);
+      }
+
+      if (scenario === 'stop') {
+        const stopped = await bundle.app.inject({ method: 'POST', url: `/api/v1/code/sessions/${sessionId}/abort`, headers: auth });
+        expect(stopped.statusCode).toBe(200);
+        const readStop = () => bundle.dbContext.query(`SELECT dispatch_stop_epoch::text AS stop,
+          COALESCE(dispatch_stop_ack_epoch, 0)::text AS ack, dispatch_stop_run_id AS target FROM code_sessions WHERE id=$1`, [sessionId]);
+        expect(await readStop()).toEqual([{ stop: '1', ack: '0', target: row.run_id }]);
+        preparation.release();
+        await vi.waitFor(async () => expect(await readStop()).toEqual([{ stop: '1', ack: '1', target: null }]), { timeout: 5000 });
+        expect(await bundle.dbContext.query(`SELECT status FROM code_turn_runs WHERE code_session_id=$1 AND run_id=$2`, [sessionId, row.run_id]))
+          .toEqual([{ status: 'aborted' }]);
+      } else {
+        const downgrade = scenario === 'replay-downgrade';
+        const changed = downgrade
+          ? await bundle.app.inject({ method: 'PATCH', url: `/api/v1/code/sessions/${sessionId}/settings`, headers: auth, payload: { permissionMode: 'readonly' } })
+          : await bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${projectId}`, headers: auth });
+        expect(changed.statusCode).toBe(200);
+        if (downgrade) expect(changed.json().data.permissionMode).toBe('readonly');
+        else expect(await bundle.dbContext.query('SELECT id FROM code_sessions WHERE id=$1', [sessionId])).toEqual([]);
+
+        const sync = workerRpc.mock.calls.findIndex(([method]) => method === 'projects.sync_dirs');
+        expect(sync).toBeGreaterThanOrEqual(0);
+        const confirmation = await workerRpc.mock.results[sync].value;
+        expect(confirmation).toMatchObject({ authorizationApplied: true, authorizedDirs: downgrade ? [demoRepo] : [] });
+        preparation.release();
+        await waitFor(async () => closed === 1 ? true : null);
+        replay.release();
+        await waitFor(async () => bundle.workerHub.isRunDispatchReady() ? true : null);
+      }
+      expect(closed).toBe(1);
+      expect(executions).toBe(0);
+      expect(fs.existsSync(executionMarker)).toBe(false);
     } finally {
-      releasePreparation();
+      preparation.release();
+      replay.release();
+      vi.restoreAllMocks();
       await workerRuntime?.stop();
       await bundle.close();
     }

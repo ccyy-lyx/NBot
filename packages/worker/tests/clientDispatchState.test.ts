@@ -4,10 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { CODE_AGENT_IDS } from '@nbot/shared';
 import { WorkerClient } from '../src/client.js';
 import { withStateFileLock } from '../src/runtime/stateFileLock.js';
 import { DispatchReceiptStore } from '../src/runtime/dispatchReceiptStore.js';
-import { buildDefaultCapabilities, normalizeAgentEvent, type AgentRuntime } from '../src/index.js';
+import { buildDefaultCapabilities, normalizeAgentEvent, type AgentRuntime, type CodingAgentAdapter } from '../src/index.js';
 
 interface Frame {
   type: string;
@@ -36,6 +37,7 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
   const received: Frame[] = [];
   const sockets: WebSocket[] = [];
   let openCalls = 0;
+  let closeCalls = 0;
   const references: Array<(ref: string) => void> = [];
   const sendCalls: string[] = [];
   const runtime: AgentRuntime = {
@@ -55,6 +57,7 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
         },
         async cancel() {},
         async close() {
+          closeCalls += 1;
           if (closeFailure) throw new Error('测试运行时无法确认关闭');
         },
         async respondApproval() {},
@@ -68,17 +71,35 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
   };
   server.on('connection', (socket) => {
     sockets.push(socket);
-    socket.on('message', (raw) => received.push(JSON.parse(String(raw)) as Frame));
+    socket.on('message', (raw) => {
+      const frame = JSON.parse(String(raw)) as Frame & { reqId?: string; method?: string; params?: Record<string, unknown> };
+      received.push(frame);
+      if (frame.type === 'rpc.response' && frame.reqId?.startsWith('fixture-auth-')) return;
+      if (frame.type === 'rpc.request' && frame.reqId) {
+        socket.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true,
+          data: { authorizedDirs: [workspace], authorizationApplied: true } }));
+      }
+    });
   });
   let worker: WorkerClient;
+  // WS 与接收账本走真实实现，外部 CLI 探测由夹具提供，重连时间无需等待本机 CLI。
+  const adapters = Object.fromEntries(CODE_AGENT_IDS.map((id) => [id, {
+    id, displayName: id, preferredTransport: 'acp',
+    async detect() { return { id, name: id, ready: false, transport: 'acp' }; },
+    runTurn() { throw new Error('该场景应使用原生运行时'); },
+  } satisfies CodingAgentAdapter]));
   async function start() {
     const prior = received.length;
     worker = new WorkerClient({
       hubWsUrl: `ws://127.0.0.1:${port}`, workerToken: 'dispatch-fixture', nodeKey: 'dispatch-fixture',
-      nbotHome: home, authorizedDirs: [workspace], runtimes: [runtime],
+      nbotHome: home, authorizedDirs: [workspace], runtimes: [runtime], adapterOverrides: adapters,
     });
     await worker.start();
     const hello = await waitForFrame('worker.hello', () => true, prior);
+    sockets.at(-1)!.send(JSON.stringify({ type: 'rpc.request', reqId: `fixture-auth-${prior}`, method: 'projects.sync_dirs',
+      params: { authorizedDirs: [workspace], sessionPermissions: {} } }));
+    await vi.waitFor(() => expect(received.some((frame) => frame.type === 'rpc.response' &&
+      (frame as Frame & { reqId?: string }).reqId === `fixture-auth-${prior}`)).toBe(true), { timeout: 10_000 });
     return hello.payload;
   }
   async function waitForFrame(type: string, match: (payload: Frame['payload']) => boolean, startAt = 0) {
@@ -104,7 +125,7 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
     await fs.rm(workspace, { recursive: true, force: true, maxRetries: 5 });
   }
   return { close, start, send, run, received, waitForFrame, sendCalls, home, references,
-    openCalls: () => openCalls, stop: async () => worker.stop() };
+    openCalls: () => openCalls, closeCalls: () => closeCalls, stop: async () => worker.stop() };
 }
 
 afterEach(() => vi.unstubAllEnvs());
@@ -161,6 +182,84 @@ describe('Worker 派发接收账本与停止门', () => {
     }
   });
 
+  it('相同 PID 的旧启动身份可回收，活跃硬链接在另一回收者等待时仍受保护', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'nbot-lock-reclaim-'));
+    const file = path.join(home, 'state.json');
+    const lock = `${file}.lock`;
+    const options = { timeoutMs: 1000, timeoutMessage: '锁正被占用', isAlive: (pid: number) => pid === process.pid,
+      getStartTime: async () => 'owner-start' };
+    const held = barrier();
+    let first: Promise<string> | undefined;
+    try {
+      await fs.writeFile(lock, JSON.stringify({ pid: process.pid, at: 0, startTime: 'old-start', token: 'old' }));
+      first = withStateFileLock(file, options, async () => { await held.promise; return 'first'; });
+      await vi.waitFor(async () => expect(await fs.readFile(lock, 'utf8')).toContain('owner-start'));
+      const owner = await fs.readFile(lock, 'utf8');
+      const second = withStateFileLock(file, options, async () => 'second');
+      await expect(second).rejects.toThrow(options.timeoutMessage);
+      expect(await fs.readFile(lock, 'utf8')).toBe(owner);
+      held.release();
+      await expect(first).resolves.toBe('first');
+      expect(await fs.access(lock).then(() => true, () => false)).toBe(false);
+      expect(await fs.access(`${lock}.recovery`).then(() => true, () => false)).toBe(true);
+    } finally {
+      held.release();
+      await first?.catch(() => undefined);
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('同进程回收者持有 SQLite 护栏时，其他连接不能进入独占区', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'nbot-lock-guard-'));
+    const file = path.join(home, 'state.json');
+    const lock = `${file}.lock`;
+    const guardHeld = barrier();
+    const release = barrier();
+    const contenderReached = barrier();
+    const lockOwner = process.pid + 1;
+    const options = { timeoutMs: 2500, timeoutMessage: '锁正被占用', isAlive: () => true };
+    let identityRead = 0;
+    let first: Promise<string> | undefined;
+    let second: Promise<string> | undefined;
+    let observer: ReturnType<typeof spawn> | undefined;
+    try {
+      await fs.writeFile(lock, JSON.stringify({ pid: lockOwner, at: 0, startTime: 'previous-start', token: 'old' }));
+      first = withStateFileLock(file, { ...options, async getStartTime(pid) {
+        if (pid !== lockOwner) return 'current';
+        if (++identityRead === 2) {
+          guardHeld.release();
+          await release.promise;
+        }
+        return 'reused';
+      } }, async () => 'first');
+      await guardHeld.promise;
+      second = withStateFileLock(file, { ...options, async getStartTime(pid) {
+        if (pid === lockOwner) contenderReached.release();
+        return pid === lockOwner ? 'reused' : 'current';
+      } }, async () => 'second');
+      await contenderReached.promise;
+      observer = spawn(process.execPath, ['-e', `
+        const { DatabaseSync } = require('node:sqlite');
+        const db = new DatabaseSync(process.argv[1]);
+        try { db.exec('BEGIN EXCLUSIVE'); process.exitCode = 42; }
+        catch (error) { process.exitCode = error.errcode === 5 ? 0 : 1; }
+        finally { db.close(); }
+      `, `${lock}.recovery`], { windowsHide: true, stdio: 'ignore' });
+      const exit = await new Promise<number | null>((resolve, reject) => {
+        observer!.once('exit', resolve);
+        observer!.once('error', reject);
+      });
+      expect(exit).toBe(0);
+      release.release();
+      await expect(Promise.all([first, second])).resolves.toEqual(['first', 'second']);
+    } finally {
+      release.release();
+      observer?.kill();
+      await Promise.allSettled([first, second]);
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
   it('P-05 接收落盘期间降为只读，之前的准备不能按旧权限启动', async () => {
     const h = await fixture();
     const blocked = barrier();
@@ -190,7 +289,7 @@ describe('Worker 派发接收账本与停止门', () => {
       const end = await h.waitForFrame('code.stream', (p) => p.runId === ack.payload.runId && ['done', 'error'].includes(String(p.kind)));
       expect(end.payload.kind).toBe('error');
       expect(h.openCalls()).toBe(0);
-      expect(h.sendCalls).toEqual([]);
+        expect(h.sendCalls).toEqual([]);
     } finally {
       release.release();
       await h.close();
@@ -308,6 +407,7 @@ describe('Worker 派发接收账本与停止门', () => {
         spy.mockRestore();
       }
       await h.waitForFrame('code.abort_ack', (p) => p.stopEpoch === '1');
+      expect(h.closeCalls()).toBe(1);
       expect(JSON.parse(await fs.readFile(path.join(h.home, 'dispatch-receipts.json'), 'utf8'))
         .sessions.find((session: { sessionId: string }) => session.sessionId === 'session-1').stopRunId)
         .toBe(old.payload.runId);
