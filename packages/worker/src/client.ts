@@ -1099,7 +1099,7 @@ export class WorkerClient {
 
   private canStartTurn(sessionId: string, payload: Record<string, unknown>, signal?: AbortSignal): boolean {
     if (this.stopped || signal?.aborted || this.stoppingEpochs.has(sessionId) || this.pendingStopWrites.has(sessionId)) return false;
-    if (payload.permissionEpoch !== this.permissionEpoch(sessionId, payload.permissionMode)) return false;
+    if ((payload.permissionEpoch ?? 0) !== this.permissionEpoch(sessionId, payload.permissionMode)) return false;
     const { stopEpoch, stopAckEpoch } = this.dispatchReceipts.getStop(sessionId);
     const requestedEpoch = readDispatchVersion(payload.stopEpoch);
     return stopEpoch === stopAckEpoch && (requestedEpoch ?? '0') === stopEpoch;
