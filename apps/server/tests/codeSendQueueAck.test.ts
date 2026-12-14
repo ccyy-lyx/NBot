@@ -13,6 +13,7 @@ import {
   type TurnInput,
 } from '@nbot/worker';
 import { createApp } from '../src/app.js';
+import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 async function waitFor<T>(
   fn: () => Promise<T | null | undefined>,
@@ -41,7 +42,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
   const testJwtSecret = 'nbot-m1s14-test-jwt-secret-32bytes!';
   const testWorkerToken = 'nbot-m1s14-worker-token-2026!';
 
-  it('队列项派发后由 Worker ack 置为 sent，并记录 runId', async () => {
+  it.each(['queue', 'revoke'] as const)('真实 Worker 确认队首送达，准备期撤权后不启动（%s）', async (scenario) => {
     expect(process.env.NBOT_HOME).toBe(path.join(tmpBase, 'home'));
     const demoRepo = path.join(tmpBase, 'demo-repo');
     fs.mkdirSync(demoRepo, { recursive: true });
@@ -55,18 +56,24 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       supportsResume: true,
     });
 
+    let releasePreparation!: () => void;
+    const preparation = new Promise<void>((resolve) => { releasePreparation = resolve; });
+    let openCalls = 0;
+    let executions = 0;
+    let closed = 0;
     const mockSession = (ref: string): AgentSession => ({
       externalRef: ref,
       runtimeKind: 'codex-app-server',
       implementation: 'mock-m1s14',
       async *send(_input: TurnInput): AsyncIterable<AgentEvent> {
+        executions++;
         yield normalizeAgentEvent({ kind: 'text', content: '开始' });
         yield normalizeAgentEvent({ kind: 'done', content: '完成' });
       },
       async respondApproval() {},
       async respondQuestion() {},
       async cancel() {},
-      async close() {},
+      async close() { closed++; },
       async listCapabilities() {
         return capabilities;
       },
@@ -80,6 +87,8 @@ describe('M1 S14 发送队列 Worker 回执', () => {
         return { ready: true, version: 'mock-1' };
       },
       async openSession(_options: SessionOptions) {
+        openCalls++;
+        if (scenario === 'revoke') await preparation;
         return mockSession('thread-m1s14');
       },
       async resumeSession(ref: string) {
@@ -91,7 +100,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
     };
 
     const bundle = await createApp({
-      databaseUrl: 'pglite://memory',
+      databaseUrl: await dispatchDatabaseUrl(),
       logger: false,
       masterKey: testMasterKey,
       jwtSecret: testJwtSecret,
@@ -112,14 +121,6 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       const auth = {
         authorization: `Bearer ${ownerRes.json().data.accessToken as string}`,
       };
-      const projectRes = await bundle.app.inject({
-        method: 'POST',
-        url: '/api/v1/code/projects',
-        headers: auth,
-        payload: { name: 'demo', absPath: demoRepo },
-      });
-      const projectId = projectRes.json().data.id as string;
-
       const addr = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
       const wsBase = addr.replace(/^http/, 'ws');
       workerRuntime = createWorkerRuntime({
@@ -130,14 +131,13 @@ describe('M1 S14 发送队列 Worker 回执', () => {
         runtimes: [mockRuntime],
       });
       await workerRuntime.start();
-      await waitFor(async () => {
-        const res = await bundle.app.inject({
-          method: 'GET',
-          url: '/api/v1/code/status',
-          headers: auth,
-        });
-        return res.json().data.online ? true : null;
-      });
+      const registered = await waitFor(async () => bundle.workerHub.isRunDispatchReady()
+        ? bundle.workerHub.captureCodeDispatchConnection() : null);
+      const projectRes = await bundle.app.inject({ method: 'POST', url: '/api/v1/code/projects',
+        headers: auth, payload: { name: 'demo', absPath: demoRepo } });
+      expect(projectRes.statusCode).toBe(201);
+      expect(projectRes.json().data.workerNodeId).toBe(registered.nodeId);
+      const projectId = projectRes.json().data.id as string;
 
       const sessionRes = await bundle.app.inject({
         method: 'POST',
@@ -145,6 +145,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
         headers: auth,
         payload: { projectId, agentId: 'codex', permissionMode: 'approval' },
       });
+      expect(sessionRes.statusCode).toBe(201);
       const sessionId = sessionRes.json().data.id as string;
       const clientMsgId = 'm1s14-queue-1';
 
@@ -178,9 +179,21 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       expect(row.run_id).toBeTruthy();
       expect(row.worker_ack_at).toBeTruthy();
       expect(Number(row.attempts)).toBeGreaterThanOrEqual(1);
+      if (scenario === 'revoke') {
+        await waitFor(async () => openCalls === 1 ? true : null);
+        const revoked = await bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${projectId}`, headers: auth });
+        expect(revoked.statusCode).toBe(200);
+        releasePreparation();
+        await waitFor(async () => closed === 1 ? true : null);
+        expect(executions).toBe(0);
+        expect(await bundle.dbContext.query('SELECT id FROM code_sessions WHERE id=$1', [sessionId])).toEqual([]);
+      } else {
+        await waitFor(async () => executions === 1 ? true : null);
+      }
     } finally {
+      releasePreparation();
       await workerRuntime?.stop();
-      await bundle.app.close();
+      await bundle.close();
     }
   });
 });

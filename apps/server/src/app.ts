@@ -559,6 +559,7 @@ export async function createApp(
     await subagentOrchestrator.reconcile();
   };
   workerHub.hooks.onWorkerDispatchReady = async () => {
+    await subagentOrchestrator.dispatchQueuedChildren();
     await codeSendDispatcher.dispatchAllIdle();
   };
   codeSendDispatcher.start();

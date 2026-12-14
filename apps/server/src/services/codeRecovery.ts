@@ -10,11 +10,14 @@
  */
 import type { CodeRecoveryDto, CodeRecoveryStatus } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
-import { closeActiveCodeDispatch, withCodeSessionDispatch } from './codeDispatchState.js';
+import { closeActiveCodeDispatch, hasPendingSubagentStop, withCodeSessionDispatch } from './codeDispatchState.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
   loadCodeTurnSession,
+  resolveEffectivePermission,
+  resolveSessionWorkdir,
+  sameCodeTurnSettings,
   type CodeMcpRuntimeConfig,
 } from './codeTurnContext.js';
 
@@ -158,7 +161,7 @@ function claimRecovery(deps: RecoveryDeps, sessionId: string): Promise<RecoveryC
     const row = await loadRecoveryRow(tx, sessionId, true);
     if (!row) throw new Error('会话不存在');
     if (!hasRecoverySource(row) || row.stop_epoch !== row.stop_ack_epoch ||
-        ['recovering', 'recovered', 'reset_required'].includes(row.recovery_status)) {
+        ['recovering', 'recovered', 'reset_required'].includes(row.recovery_status) || await hasPendingSubagentStop(tx, sessionId)) {
       return { action: 'read', dto: toRecoveryDto(row) };
     }
     if (!deps.workerHub.isOnline()) {
@@ -265,7 +268,18 @@ export async function recoverSession(
       mcpServers: buildCodeMcpServers(deps.mcp, sessionId, clientMsgId),
     });
     const started = await withCodeSessionDispatch(deps.db, sessionId, async () => {
-      const current = await deps.db.withTransaction((tx) => loadRecoveryRow(tx, sessionId, true));
+      const current = await deps.db.withTransaction(async (tx) => {
+        const row = await loadRecoveryRow(tx, sessionId, true);
+        if (!isCurrentRecovery(row, claimed.row)) return row;
+        if (await hasPendingSubagentStop(tx, sessionId)) return null;
+        const updated = await loadCodeTurnSession(tx, sessionId);
+        if (!updated || !sameCodeTurnSettings(session, updated) ||
+            payload.permissionMode !== await resolveEffectivePermission(tx, sessionId) ||
+            payload.cwd !== await resolveSessionWorkdir(tx, sessionId)) {
+          throw new Error('恢复期间会话设置已变化，请重新恢复');
+        }
+        return row;
+      });
       if (!current) throw new Error('会话不存在');
       if (!isCurrentRecovery(current, claimed.row)) return { dto: toRecoveryDto(current) };
       if (!deps.workerHub.isOnline() ||

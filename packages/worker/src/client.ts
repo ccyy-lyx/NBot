@@ -253,7 +253,8 @@ export class WorkerClient {
   private readonly stoppingEpochs = new Map<string, string>();
   private readonly pendingStopWrites = new Map<string, string>();
   private readonly recoveringSessions = new Map<string, Promise<void>>();
-  private readonly sessionIdentities = new Map<string, { identity: TurnIdentity; canStart: () => boolean }>();
+  /** 只在本机记录各权限上次失效的版本，覆盖等待落盘、排队及异步准备窗口。 */
+  private readonly permissionEpochs = new Map<string, Record<CodePermissionMode, number>>();
   private readonly dispatchReceipts: DispatchReceiptStore;
   /** 同进程活跃轮及近期终态由流重放收口。 */
   private readonly completedDispatchRuns = new Set<string>();
@@ -344,7 +345,6 @@ export class WorkerClient {
         this.sessionProjects.delete(sessionId);
         this.sessionPermissionModes.delete(sessionId);
         this.sessionCwds.delete(sessionId);
-        this.sessionIdentities.delete(sessionId);
         this.registeredPids.delete(sessionId);
         void this.processRegistry.remove(sessionId);
         this.approvalGate.clearSessionPolicy(sessionId);
@@ -1092,8 +1092,14 @@ export class WorkerClient {
     } });
   }
 
+  private permissionEpoch(sessionId: string, mode: unknown): number {
+    const permission = mode === 'readonly' || mode === 'full' ? mode : 'approval';
+    return this.permissionEpochs.get(sessionId)?.[permission] ?? 0;
+  }
+
   private canStartTurn(sessionId: string, payload: Record<string, unknown>, signal?: AbortSignal): boolean {
     if (this.stopped || signal?.aborted || this.stoppingEpochs.has(sessionId) || this.pendingStopWrites.has(sessionId)) return false;
+    if (payload.permissionEpoch !== this.permissionEpoch(sessionId, payload.permissionMode)) return false;
     const { stopEpoch, stopAckEpoch } = this.dispatchReceipts.getStop(sessionId);
     const requestedEpoch = readDispatchVersion(payload.stopEpoch);
     return stopEpoch === stopAckEpoch && (requestedEpoch ?? '0') === stopEpoch;
@@ -1313,7 +1319,6 @@ export class WorkerClient {
     this.approvalGate.clearSessionPolicy(sessionId);
     this.sessionProjects.delete(sessionId);
     this.sessionPermissionModes.delete(sessionId);
-    this.sessionIdentities.delete(sessionId);
     this.rejectPendingQuestions(sessionId);
     this.abortSessionRun(sessionId);
   }
@@ -1430,9 +1435,11 @@ export class WorkerClient {
     if (payload && (msg.type === 'code.run_turn' || msg.type === 'code.queue_receipt_probe' || msg.type === 'code.abort_session')) {
       const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
       if (!sessionId) return;
+      // 入站时取版本，排到串行入口时设置帧可能已经使这项授权失效。
+      const permissionEpoch = this.permissionEpoch(sessionId, payload.permissionMode);
       await this.runDispatchCommand(sessionId, socket, async () => {
         if (msg.type === 'code.run_turn') {
-          await this.acceptRunTurn(sessionId, payload, socket);
+          await this.acceptRunTurn(sessionId, { ...payload, permissionEpoch }, socket);
         } else if (msg.type === 'code.queue_receipt_probe') {
           await this.handleReceiptProbe(payload);
         } else if (payload.stopEpoch === undefined) {
@@ -1455,6 +1462,13 @@ export class WorkerClient {
       if (mode === 'full' || mode === 'approval' || mode === 'readonly') {
         const previous = this.sessionPermissionModes.get(sessionId);
         this.sessionPermissionModes.set(sessionId, mode);
+        // 同步撤掉比新设置更宽的启动资格，随后即使再次放宽也不能复活旧准备。
+        if (mode !== 'full') {
+          const epochs = this.permissionEpochs.get(sessionId) ?? { full: 0, approval: 0, readonly: 0 };
+          epochs.full++;
+          if (mode === 'readonly') epochs.approval++;
+          this.permissionEpochs.set(sessionId, epochs);
+        }
         const rank = { readonly: 0, approval: 1, full: 2 } as const;
         if (previous && rank[mode] < rank[previous]) {
           // R2/E-B05：降权立即中止当前轮次，绝不让旧高权限进程继续执行
@@ -1640,8 +1654,7 @@ export class WorkerClient {
     const execution = { runId: turnId, controller, finished: completion };
     running.add(execution);
     this.runningBySession.set(sessionId, running);
-    const canStart = () => this.canStartTurn(sessionId, payload, controller.signal);
-    if (dispatchSeq) this.sessionIdentities.set(sessionId, { identity, canStart });
+    const canStart = () => this.activeTurns.get(sessionId) === controller && this.canStartTurn(sessionId, payload, controller.signal);
 
     let terminalSent = false;
     let nativeTurn = false;
@@ -1860,7 +1873,6 @@ export class WorkerClient {
         if (key.startsWith(streamPrefix)) this.streamOffsets.delete(key);
       }
       running.delete(execution);
-      if (this.sessionIdentities.get(sessionId)?.identity.runId === turnId) this.sessionIdentities.delete(sessionId);
       if (running.size === 0) this.runningBySession.delete(sessionId);
       finished();
       if (this.activeTurns.get(sessionId) === controller) {
@@ -1914,7 +1926,8 @@ export class WorkerClient {
       return { status: 'failed', reason: '缺少 sessionId/cwd' };
     }
     const stopEpoch = readDispatchVersion(params.stopEpoch);
-    const canResume = () => (params.stopEpoch === undefined || stopEpoch !== null) && this.canStartTurn(sessionId, params);
+    const guard = { ...params, permissionEpoch: this.permissionEpoch(sessionId, params.permissionMode) };
+    const canResume = () => (params.stopEpoch === undefined || stopEpoch !== null) && this.canStartTurn(sessionId, guard);
     if (!canResume()) return { status: 'blocked', reason: '本机停止尚未同步，暂不能恢复' };
     if (this.recoveringSessions.has(sessionId) || this.runningBySession.has(sessionId)) {
       return { status: 'blocked', reason: '本机会话仍在处理，暂不能恢复' };
@@ -2017,7 +2030,7 @@ export class WorkerClient {
         ensurePromise,
         this.options.recoveryTimeoutMs ?? 90_000
       );
-      if (!canResume()) {
+      if (!canResume() || !this.pathGuard.isPathAuthorized(recoveryCwd)) {
         await this.closeInterruptedPreparation(sessionId, session, recoveryCwd);
         return { status: 'blocked', reason: '恢复期间会话已停止' };
       }
@@ -2030,7 +2043,7 @@ export class WorkerClient {
         accountFingerprint: accountHash,
       });
       this.registeredPids.set(sessionId, session.processId ?? null);
-      if (!canResume()) {
+      if (!canResume() || !this.pathGuard.isPathAuthorized(recoveryCwd)) {
         await this.closeInterruptedPreparation(sessionId, session, recoveryCwd);
         return { status: 'blocked', reason: '恢复期间会话已停止' };
       }
@@ -2080,6 +2093,13 @@ export class WorkerClient {
   ): Promise<void> {
     const { runId, clientMsgId, dispatchSeq } = params;
     const identity = { runId, ...(clientMsgId ? { clientMsgId } : {}), ...(dispatchSeq ? { dispatchSeq } : {}) };
+    let reportedRef: string | undefined;
+    const reportRef = (ref: string) => {
+      // 创建会话的异步回调只能代表这一轮，旧准备退出时不得借用后来者身份。
+      if (!ref || ref === reportedRef || !params.canStart()) return;
+      reportedRef = ref;
+      this.sendRaw({ type: 'code.session_ref', payload: { sessionId: params.sessionId, ...identity, externalSessionRef: ref } });
+    };
     const options: SessionOptions = {
       nbotSessionId: params.sessionId,
       cwd: params.cwd,
@@ -2092,15 +2112,7 @@ export class WorkerClient {
       mcpPolicy: params.mcpPolicy,
       mcpServers: params.mcpServers,
       attachmentsDir: this.attachmentStore.rootDir,
-      onExternalRef: (ref) => {
-        const current = dispatchSeq ? this.sessionIdentities.get(params.sessionId) : { identity, canStart: params.canStart };
-        if (!current?.canStart()) return;
-        // 原生会话 ID 拿到即尽早保存，Worker 重启后可续接
-        this.sendRaw({
-          type: 'code.session_ref',
-          payload: { sessionId: params.sessionId, ...current.identity, externalSessionRef: ref },
-        });
-      },
+      onExternalRef: reportRef,
     };
     // B2-5：回执已在 handleRunTurn 入口统一发送，这里不再重复；该回执只表示已接收。
     const { session, rebuilt } = await this.sessionManager.ensure(
@@ -2108,10 +2120,14 @@ export class WorkerClient {
       options,
       params.resumeRef
     );
-    if (!params.canStart()) {
+    if (!params.canStart() || !this.pathGuard.isPathAuthorized(params.cwd)) {
       await this.closeInterruptedPreparation(params.sessionId, session, params.cwd);
+      if (params.canStart()) throw new Error('准备期间项目目录已撤销授权');
       return;
     }
+
+    // 复用现有会话时不会再触发 openSession 的回调。
+    if (dispatchSeq) reportRef(session.externalRef);
 
     // B2-4：记录本安装的原生子进程所有权；PID 变化时更新
     const processId = session.processId ?? null;
@@ -2126,8 +2142,9 @@ export class WorkerClient {
           (await runtime.getAccountFingerprint().catch(() => null))
             ?.fingerprint ?? null;
       }
-      if (!params.canStart()) {
+      if (!params.canStart() || !this.pathGuard.isPathAuthorized(params.cwd)) {
         await this.closeInterruptedPreparation(params.sessionId, session, params.cwd);
+        if (params.canStart()) throw new Error('准备期间项目目录已撤销授权');
         return;
       }
       await this.processRegistry.register({
@@ -2139,8 +2156,9 @@ export class WorkerClient {
         accountFingerprint,
       });
       this.registeredPids.set(params.sessionId, processId);
-      if (!params.canStart()) {
+      if (!params.canStart() || !this.pathGuard.isPathAuthorized(params.cwd)) {
         await this.closeInterruptedPreparation(params.sessionId, session, params.cwd);
+        if (params.canStart()) throw new Error('准备期间项目目录已撤销授权');
         return;
       }
       if (accountFingerprint) {

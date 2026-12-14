@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import type { DbTx } from '../src/db/index.js';
+import { retryCodeDispatchStops } from '../src/services/codeDispatchState.js';
+import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 type Payload = Record<string, unknown>;
 
 async function fixture() {
-  const app = await createApp({ databaseUrl: 'pglite://memory', logger: false,
+  const app = await createApp({ databaseUrl: await dispatchDatabaseUrl(), logger: false,
     masterKey: randomUUID(), jwtSecret: randomUUID(), workerToken: randomUUID() });
   const owner = await app.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
     payload: { username: 'owner_dispatch', displayName: 'Owner', password: `Abc-${randomUUID()}` } });
@@ -181,7 +183,14 @@ describe('R8 统一派发探针', () => {
             .toMatchObject({ clientMsgId: 'b', dispatchSeq: '2' });
         } else {
           expect(await f.input('b')).toEqual([{ dispatch_seq: '2', dispatch_transport_state: 'not_called', dispatch_close_reason: 'canceled' }]);
-          expect((await f.currentSlot())[0]).toMatchObject({ status: 'idle', active_dispatch_seq: null, active_run_id: null });
+          expect((await f.currentSlot())[0]).toMatchObject({ status: 'interrupted_offline', active_dispatch_seq: null, active_run_id: null });
+          expect(await f.db.query(`SELECT dispatch_stop_run_id, dispatch_stop_epoch::text, dispatch_stop_ack_epoch
+            FROM code_sessions WHERE id=$1`, [f.sessionId])).toEqual([
+            { dispatch_stop_run_id: 'run-a', dispatch_stop_epoch: '1', dispatch_stop_ack_epoch: null },
+          ]);
+          expect((await f.post('messages', { content: 'c', clientMsgId: 'c' })).statusCode).toBe(409);
+          await retryCodeDispatchStops(f.db, f.app.workerHub);
+          expect(f.frames.find(({ type }) => type === 'code.abort_session')?.payload).toMatchObject({ stopEpoch: '1', runId: 'run-a' });
         }
         expect(f.runFrames()).toHaveLength(1);
       }

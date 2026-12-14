@@ -96,6 +96,17 @@ export function codeDispatchBlocked(slot: CodeDispatchSlot): boolean {
     Boolean(slot.stop_requested_at && Date.now() - new Date(slot.stop_requested_at).getTime() < 15_000);
 }
 
+export const PENDING_SUBAGENT_STOP = '父会话已停止，正在结束子任务';
+
+/** 级联标记写入后，子会话等待自己的停止事务，期间不能取得新的执行资格。 */
+export async function hasPendingSubagentStop(tx: DbTx, sessionId: string): Promise<boolean> {
+  const [pending] = await tx.query(
+    `SELECT id FROM code_subagent_runs WHERE child_session_id=$1 AND error_reason=$2
+       AND status IN ('queued','running','waiting_approval','waiting_question') LIMIT 1`, [sessionId, PENDING_SUBAGENT_STOP]
+  );
+  return Boolean(pending);
+}
+
 export async function hasPendingCodeTerminal(tx: DbTx, sessionId: string): Promise<boolean> {
   const [pending] = await tx.query(
     `SELECT terminal_seq FROM code_turn_runs WHERE code_session_id = $1
@@ -165,7 +176,8 @@ export async function publishCodeDispatch(
   const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
   if (!input || input.dispatch_close_reason !== null) throw new Error('派发输入不存在或已关闭');
   // 已分配的世代只在证明从未调用且仍拥有水位时可重用。
-  if (input.dispatch_seq !== null && input.dispatch_transport_state !== 'not_called') {
+  if (input.dispatch_seq !== null && (input.dispatch_transport_state !== 'not_called' ||
+      input.dispatch_run_id || String(input.dispatch_stop_epoch) !== stopEpoch)) {
     throw new Error('不能重新发布已有派发世代的输入');
   }
   await closeActiveCodeDispatch(tx, sessionId, 'superseded');
@@ -173,8 +185,8 @@ export async function publishCodeDispatch(
     `UPDATE code_sessions SET dispatch_seq = COALESCE($3::bigint, dispatch_seq + 1),
             active_dispatch_seq = COALESCE($3::bigint, dispatch_seq + 1), active_dispatch_client_msg_id = $2,
             status = 'running', updated_at = NOW()
-      WHERE id = $1 AND ($3::bigint IS NULL OR dispatch_seq = $3)
-      RETURNING dispatch_seq::text`, [sessionId, clientMsgId, input.dispatch_seq]
+      WHERE id = $1 AND ($3::bigint IS NULL OR (dispatch_seq = $3 AND COALESCE(dispatch_stop_epoch, 0) = $4))
+      RETURNING dispatch_seq::text`, [sessionId, clientMsgId, input.dispatch_seq, stopEpoch]
   );
   if (!published) throw new Error('派发世代已被替换');
   await tx.query(
@@ -200,7 +212,8 @@ export async function recordCodeDispatchInvoked(
 
 /** 首次发布后脱离连接，撤销当前槽位并保留该输入的世代与被替换的旧轮。 */
 export async function markCodeDispatchNotCalled(
-  tx: DbTx, sessionId: string, clientMsgId: string, seq: string, stopEpoch: string, canRetry: boolean
+  tx: DbTx, sessionId: string, clientMsgId: string, seq: string, stopEpoch: string, canRetry: boolean,
+  replaced?: Pick<CodeDispatchSlot, 'active_dispatch_seq' | 'active_dispatch_client_msg_id' | 'active_run_id'>
 ): Promise<void> {
   const [changed] = await tx.query<{ id: string }>(
     `UPDATE code_messages SET dispatch_transport_state = 'not_called', dispatch_changed_at = NOW(),
@@ -210,6 +223,20 @@ export async function markCodeDispatchNotCalled(
     [sessionId, clientMsgId, seq, stopEpoch, canRetry]
   );
   if (!changed) return;
+  // B 尚未调用传输，Worker 也就没有机会用 B 接替 A。保留 A 的封口并单独要求本机确认退出。
+  if (replaced && (replaced.active_run_id || replaced.active_dispatch_seq != null || replaced.active_dispatch_client_msg_id)) {
+    await tx.query(
+      `UPDATE code_sessions SET active_dispatch_seq = NULL, active_dispatch_client_msg_id = NULL, active_run_id = NULL,
+              status = 'interrupted_offline', dispatch_stop_epoch = $4::bigint + 1, dispatch_stop_run_id = $5,
+              legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()), recovery_batch = recovery_batch + 1,
+              recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
+              updated_at = NOW()
+        WHERE id = $1 AND active_dispatch_client_msg_id = $2 AND active_dispatch_seq = $3
+          AND COALESCE(dispatch_stop_epoch, 0) = $4 AND active_run_id IS NULL`,
+      [sessionId, clientMsgId, seq, stopEpoch, replaced.active_run_id]
+    );
+    return;
+  }
   await tx.query(
     `UPDATE code_sessions SET active_dispatch_seq = NULL, active_dispatch_client_msg_id = NULL, active_run_id = NULL,
             status = 'idle', updated_at = NOW()
@@ -220,7 +247,9 @@ export async function markCodeDispatchNotCalled(
 
 export async function settleCodeStop(tx: DbTx, sessionId: string, stopEpoch: string, runId?: string | null): Promise<boolean> {
   const [row] = await tx.query<{ id: string }>(
-    `UPDATE code_sessions SET dispatch_stop_ack_epoch = $2, dispatch_stop_run_id = NULL, updated_at = NOW()
+    `UPDATE code_sessions SET dispatch_stop_ack_epoch = $2, dispatch_stop_run_id = NULL,
+            status = CASE WHEN status='interrupted_offline' AND recovery_status='none'
+              AND external_session_ref IS NULL THEN 'idle' ELSE status END, updated_at = NOW()
       WHERE id = $1 AND dispatch_stop_epoch = $2 AND dispatch_stop_epoch > COALESCE(dispatch_stop_ack_epoch, 0)
         AND (dispatch_stop_run_id IS NULL OR dispatch_stop_run_id = $3)
       RETURNING id`, [sessionId, stopEpoch, runId ?? null]
@@ -241,6 +270,24 @@ export interface CodeStopResult {
   canceledQueue: Array<{ id: string; client_msg_id: string; run_id: string | null; error: string }>;
 }
 
+/** 父停止与被取消批次一起提交。每个子会话随后单独取锁，重启也能按原记录继续收口。 */
+export async function writeCodeStopWithCascade(tx: DbTx, sessionId: string, force: boolean) {
+  const stop = await writeCodeDispatchStop(tx, sessionId, force);
+  if (!stop) return null;
+  const targets = await tx.query<{ id: string }>(
+    `WITH RECURSIVE tree AS (
+       SELECT id FROM code_sessions WHERE id = $1
+       UNION ALL SELECT s.id FROM code_sessions s JOIN tree t ON s.parent_session_id = t.id
+     ), targets AS (
+       SELECT r.id FROM code_subagent_runs r JOIN tree t ON t.id=r.child_session_id
+         WHERE r.status IN ('queued','running','waiting_approval','waiting_question') ORDER BY r.id FOR UPDATE OF r
+     )
+     UPDATE code_subagent_runs r SET error_reason=$2, updated_at=NOW() FROM targets t
+       WHERE r.id=t.id RETURNING r.id`, [sessionId, PENDING_SUBAGENT_STOP]
+  );
+  return { ...stop, canceledRunIds: targets.map((target) => target.id) };
+}
+
 export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: boolean): Promise<CodeStopResult | null> {
   const slot = await lockCodeDispatchSlot(tx, sessionId);
   if (!slot) return null;
@@ -253,7 +300,8 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
   );
   const active = slot.active_dispatch_client_msg_id
     ? await readCodeDispatchInput(tx, sessionId, slot.active_dispatch_client_msg_id) : undefined;
-  const needsAck = alreadyPending || Boolean(runId || (active &&
+  // 恢复 RPC 可能已经交给本机，此时没有活动槽也必须同步新停止版本。
+  const needsAck = alreadyPending || slot.recovery_status === 'recovering' || Boolean(runId || (active &&
     ['call_pending', 'invoked', 'acknowledged'].includes(active.dispatch_transport_state ?? '')) ||
     (lease && lease.lease_transport_state === null));
 
@@ -309,7 +357,7 @@ export function sendCodeDispatchStop(
 
 export function abortCodeDispatch(db: DbContext, worker: CodeDispatchTransport, sessionId: string, force: boolean) {
   return withCodeSessionDispatch(db, sessionId, async () => {
-    const result = await db.withTransaction((tx) => writeCodeDispatchStop(tx, sessionId, force));
+    const result = await db.withTransaction((tx) => writeCodeStopWithCascade(tx, sessionId, force));
     if (result) sendCodeDispatchStop(worker, result);
     return result;
   });

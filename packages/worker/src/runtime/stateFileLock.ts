@@ -1,113 +1,96 @@
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 
-/** 独占本地状态文件，进程退出后按持有者和令牌回收旧锁。 */
-export async function withStateFileLock<T>(
-  filePath: string,
-  options: { timeoutMs: number; timeoutMessage: string; isAlive: (pid: number) => boolean },
-  fn: () => Promise<T>
-): Promise<T> {
-  const lockPath = `${filePath}.lock`;
-  await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
+interface LockOptions {
+  timeoutMs: number;
+  timeoutMessage: string;
+  isAlive(pid: number): boolean;
+}
+
+/** 先写完整的持有者信息，再通过同目录硬链接独占发布，保留旧 Worker 识别的锁格式。 */
+export async function withStateFileLock<T>(filePath: string, options: LockOptions, fn: () => Promise<T>): Promise<T> {
+  const lock = `${filePath}.lock`;
+  const token = randomUUID();
+  const candidate = `${lock}.${process.pid}.${token}`;
+  const owner = JSON.stringify({ pid: process.pid, at: Date.now(), token });
+  await fs.mkdir(path.dirname(lock), { recursive: true, mode: 0o700 });
   const deadline = Date.now() + options.timeoutMs;
-  for (;;) {
-    const token = randomUUID();
-    let handle;
-    try {
-      handle = await fs.promises.open(lockPath, 'wx');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      // 锁持有者已退出或锁过期时清理，继续重试
-      const state = await readLockState(lockPath);
-      if (state && isStaleLockState(state, options.isAlive)) {
-        // 删除前按 token 复核，避免两个进程同时清锁时误删他人刚重建的新锁
-        await removeStaleLock(lockPath, state.token);
-        continue;
+  let acquired = false;
+  try {
+    await fs.writeFile(candidate, owner, { flag: 'wx', mode: 0o600 });
+    for (;;) {
+      try {
+        await fs.link(candidate, lock);
+        acquired = true;
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       }
-      if (Date.now() >= deadline) {
-        throw new Error(options.timeoutMessage);
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      continue;
+      if (Date.now() >= deadline) throw new Error(options.timeoutMessage);
+      if (await canReclaim(lock, options.isAlive)) await reclaimAbandonedLock(lock, options.isAlive);
+      else await new Promise((resolve) => setTimeout(resolve, 25));
     }
+    await fs.rm(candidate, { force: true });
+    return await fn();
+  } finally {
     try {
-      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), token }), 'utf8');
-      return await fn();
+      if (acquired && await fs.readFile(lock, 'utf8').catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }) === owner) await fs.rm(lock, { force: true });
     } finally {
-      await handle.close().catch(() => undefined);
-      await releaseLock(lockPath, token);
+      await fs.rm(candidate, { force: true, maxRetries: 3 });
     }
   }
 }
 
-/** 只释放自己持有的锁（token 匹配），避免误删后来者重建的锁 */
-async function releaseLock(lockPath: string, token: string): Promise<void> {
-  const current = await readLockState(lockPath);
-  if (current?.token !== token) return;
-  await fs.promises.rm(lockPath, { force: true }).catch(() => undefined);
-}
-
-async function readLockState(lockPath: string): Promise<{
-  pid: number;
-  at: number;
-  token: string;
-} | null> {
+/** 有效锁只按进程存活判定。旧版可能先创建空文件，给原写入者留足初始化时间。 */
+async function canReclaim(lock: string, isAlive: LockOptions['isAlive']): Promise<boolean> {
   try {
-    const raw = await fs.promises.readFile(lockPath, 'utf8');
-    const parsed = JSON.parse(raw) as {
-      pid?: number;
-      at?: number;
-      token?: string;
-    };
-    if (
-      typeof parsed?.pid !== 'number' ||
-      typeof parsed?.at !== 'number' ||
-      typeof parsed?.token !== 'string'
-    ) {
-      return null;
+    const handle = await fs.open(lock, 'r');
+    try {
+      const raw = await handle.readFile('utf8');
+      let pid: unknown;
+      try {
+        pid = JSON.parse(raw)?.pid;
+      } catch {
+        // 旧版半写的 JSON 仍可能包含可识别的持有者。
+        pid = Number(/^\s*\{\s*"pid"\s*:\s*(\d+)\s*,/.exec(raw)?.[1]);
+      }
+      if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) {
+        return pid !== process.pid && !isAlive(pid);
+      }
+      return Date.now() - (await handle.stat()).mtimeMs > 5000;
+    } finally {
+      await handle.close();
     }
-    return { pid: parsed.pid, at: parsed.at, token: parsed.token };
-  } catch {
-    // 锁文件正在写入或已损坏：短暂等待，超时由上层处理
-    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
 }
 
-function isStaleLockState(state: {
-  pid: number;
-  at: number;
-}, isAlive: (pid: number) => boolean): boolean {
-  // 同进程持有的锁由 opChain 严格串行，绝不可判过期（测试里 isAlive 可能被 mock）
-  if (state.pid === process.pid) return false;
-  const age = Date.now() - state.at;
-  if (age > 60_000) return true;
-  return (
-    Number.isInteger(state.pid) &&
-    state.pid > 0 &&
-    !isAlive(state.pid)
-  );
-}
-
-/** 原子移走过期锁并复核 token；若移走的是别人新锁则尽量还原 */
-async function removeStaleLock(
-  lockPath: string,
-  expectedToken: string
-): Promise<boolean> {
-  const current = await readLockState(lockPath);
-  if (!current || current.token !== expectedToken) return false;
-  const stalePath = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
+/** 只在回收时借用 Node 内置 SQLite 的系统文件锁。进程退出自动释放，空文件不存业务数据。
+ * 复核与删除期间其他回收者不能移走新持有者刚发布的锁。 */
+async function reclaimAbandonedLock(lock: string, isAlive: LockOptions['isAlive']): Promise<void> {
+  const { DatabaseSync } = await import('node:sqlite');
+  const guardFile = `${lock}.recovery`;
+  const file = await fs.open(guardFile, 'a', 0o600);
+  await file.close();
+  const guard = new DatabaseSync(guardFile);
   try {
-    await fs.promises.rename(lockPath, stalePath);
-  } catch {
-    return false;
+    try {
+      guard.exec('BEGIN EXCLUSIVE');
+    } catch (error) {
+      if ((error as { errcode?: number }).errcode === 5) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return;
+      }
+      throw error;
+    }
+    if (await canReclaim(lock, isAlive)) await fs.rm(lock, { force: true });
+  } finally {
+    guard.close();
   }
-  const moved = await readLockState(stalePath);
-  if (moved?.token !== expectedToken) {
-    // 竞态中移走了他人刚重建的新锁：立刻还原，绝不删除
-    await fs.promises.rename(stalePath, lockPath).catch(() => undefined);
-    return false;
-  }
-  await fs.promises.rm(stalePath, { force: true }).catch(() => undefined);
-  return true;
 }

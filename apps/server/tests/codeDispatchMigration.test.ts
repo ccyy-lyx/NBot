@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createDbContext, type DbContext } from '../src/db/index.js';
+import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 const migrationRoot = fileURLToPath(new URL('../drizzle/', import.meta.url));
 const stateMigration = '0049_code_dispatch_state_machine.sql';
@@ -37,7 +38,7 @@ async function seedInFlight(db: DbContext, generation?: string) {
 describe('0049 Code 派发状态机向前兼容迁移', () => {
   it.each([null, '0047', '0048'] as const)('空库或 %s 快照：重复运行保留已有行与租约', async (snapshot) => {
     const fixtureDir = snapshot ? await mkdtemp(path.join(os.tmpdir(), 'dispatch-migrations-')) : null;
-    const db = await createDbContext({ databaseUrl: 'pglite://memory' });
+    const db = await createDbContext({ databaseUrl: await dispatchDatabaseUrl() });
     try {
       let sessionId: string | undefined;
       if (snapshot && fixtureDir) {

@@ -11,7 +11,7 @@ import type { WorkflowSkillId } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending, hasPendingCodeTerminal,
-  lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch, readCodeDispatchInput,
+  hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch, readCodeDispatchInput,
   recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, writeCodeDispatchStop,
   type CodeDispatchConnection, type CodeDispatchInput, type CodeDispatchSlot,
 } from './codeDispatchState.js';
@@ -401,7 +401,7 @@ export class CodeSendDispatcher {
   }
 
   private async blocked(tx: DbTx, slot: CodeDispatchSlot): Promise<boolean> {
-    if (codeDispatchBlocked(slot) || await hasPendingCodeTerminal(tx, slot.id)) return true;
+    if (codeDispatchBlocked(slot) || await hasPendingCodeTerminal(tx, slot.id) || await hasPendingSubagentStop(tx, slot.id)) return true;
     const [question] = await tx.query("SELECT id FROM code_questions WHERE code_session_id = $1 AND status = 'pending' LIMIT 1", [slot.id]);
     return Boolean(question);
   }
@@ -413,11 +413,16 @@ export class CodeSendDispatcher {
   ): 'run' | 'receipt' | null {
     const active = slot.active_dispatch_client_msg_id === item.client_msg_id &&
       slot.active_dispatch_seq !== null && String(slot.active_dispatch_seq) === String(input?.dispatch_seq);
-    const waiting = slot.status === 'running' || slot.active_run_id !== null || slot.active_dispatch_seq !== null;
+    const waiting = slot.status === 'running' || slot.active_run_id !== null || slot.active_dispatch_seq !== null ||
+      slot.active_dispatch_client_msg_id !== null;
     if (input?.dispatch_close_reason) return 'receipt';
     if (input?.dispatch_seq != null) {
-      if (input.dispatch_transport_state === 'not_called' && !waiting && String(slot.dispatch_seq) === String(input.dispatch_seq) &&
-          codeStopEpoch(slot) === String(input.dispatch_stop_epoch ?? 0) && !slot.legacy_dispatch_fenced_at) return 'run';
+      // 历史封口仅隔离无归属的旧帧。明确未调用的现代输入仍须持有原水位和停止版本。
+      if (input.dispatch_transport_state === 'not_called') {
+        return !waiting && !input.dispatch_run_id && !item.run_id && input.dispatch_stop_epoch != null &&
+          String(slot.dispatch_seq) === String(input.dispatch_seq) && codeStopEpoch(slot) === String(input.dispatch_stop_epoch) &&
+          Number(item.attempts) < this.maxAttempts + Number(alreadyClaimed) ? 'run' : 'receipt';
+      }
       if (active && connection.receiptStoreId && input.dispatch_receipt_store_id === connection.receiptStoreId &&
           Number(item.attempts) < this.maxAttempts + Number(alreadyClaimed)) return 'run';
       return 'receipt';
@@ -496,14 +501,21 @@ export class CodeSendDispatcher {
 
   /** 送达凭据依据精确输入或已绑定的历史快照，绝不据此发放活动归属。 */
   private async findDelivery(tx: DbTx, item: QueuedSendRow, input: CodeDispatchInput | undefined, slot: CodeDispatchSlot) {
-    const knownRunId = input?.dispatch_run_id ?? item.run_id ??
-      (slot.active_dispatch_client_msg_id === item.client_msg_id ? slot.active_run_id : null);
-    if (!knownRunId) return null;
-    const [snapshot] = await tx.query<{ run_id: string; client_msg_id: string | null }>(
-      `SELECT run_id, client_msg_id FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2`,
-      [item.code_session_id, knownRunId]
+    const activeRun = slot.active_dispatch_client_msg_id === item.client_msg_id ? slot.active_run_id : null;
+    const recorded = input?.dispatch_run_id ?? item.run_id ?? activeRun;
+    if ((item.run_id && item.run_id !== recorded) || (activeRun && activeRun !== recorded)) return null;
+    if (!recorded && input?.dispatch_transport_state != null) return null;
+    // 0044 已保存消息键，但队列可能尚未收到 run_id。只认同安装唯一关联，绝不按时间挑一轮。
+    const snapshots = await tx.query<{ run_id: string; client_msg_id: string | null; worker_node_id: string; dispatch_seq: string | null }>(
+      `SELECT run_id, client_msg_id, worker_node_id, dispatch_seq::text FROM code_turn_runs
+        WHERE code_session_id = $1 AND ${recorded ? 'run_id' : 'client_msg_id'} = $2 LIMIT 2`,
+      [item.code_session_id, recorded ?? item.client_msg_id]
     );
-    if (!snapshot || (snapshot.client_msg_id !== item.client_msg_id && input?.dispatch_run_id !== knownRunId)) return null;
+    const [snapshot] = snapshots;
+    if (snapshots.length !== 1 || snapshot.worker_node_id !== slot.worker_node_id ||
+        (snapshot.client_msg_id !== item.client_msg_id && !(snapshot.client_msg_id == null && input?.dispatch_run_id === recorded)) ||
+        (snapshot.dispatch_seq != null && input?.dispatch_seq != null && snapshot.dispatch_seq !== String(input.dispatch_seq))) return null;
+    const knownRunId = snapshot.run_id;
     const [sent] = await tx.query<{ id: string }>(
       `UPDATE code_send_queue SET status = 'sent', worker_ack_at = COALESCE(worker_ack_at, NOW()), run_id = $2,
           lease_token = NULL, lease_transport_state = NULL, lease_mode = NULL, updated_at = NOW()

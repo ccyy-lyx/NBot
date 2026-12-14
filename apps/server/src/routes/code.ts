@@ -65,7 +65,7 @@ import type { AuthGuards } from '../plugins/auth.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
   abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
-  hasPendingCodeTerminal, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
+  hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
   readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, withCodeSessionDispatches,
   writeCodeDispatchStop, type CodeDispatchSlot, type CodeStopResult,
 } from '../services/codeDispatchState.js';
@@ -707,7 +707,7 @@ async function checkDirectDispatch(tx: DbTx, session: CodeDispatchSlot, isRunDis
       userMessage: '上次原生会话尚未恢复完成，请先确认继续、重试恢复或放弃后新建会话' });
   }
   if (!isRunDispatchReady) throw directDispatchBusy(session.id);
-  if (codeDispatchBlocked(session) || await hasPendingCodeTerminal(tx, session.id)) {
+  if (codeDispatchBlocked(session) || await hasPendingCodeTerminal(tx, session.id) || await hasPendingSubagentStop(tx, session.id)) {
     throw directDispatchBusy(session.id);
   }
   const [question] = await tx.query<{ title: string | null }>(
@@ -1004,7 +1004,7 @@ export function registerCodeRoutes(
         row = inserted[0];
       }
 
-      if (workerHub.isOnline()) {
+      if (captureCodeDispatchConnection(workerHub)?.nodeId === row.worker_node_id) {
         await workerHub
           .callWorkerRpc('projects.add_dir', { absPath: row.abs_path })
           .catch(() => undefined);
@@ -1048,7 +1048,9 @@ export function registerCodeRoutes(
                 const stop = await writeCodeDispatchStop(tx, sessionId, true);
                 if (stop) stopped.push(stop);
               }
-              const deleted = await tx.query<{ id: string }>('DELETE FROM authorized_projects WHERE id = $1 RETURNING id', [id]);
+              const deleted = await tx.query<{ id: string; worker_node_id: string }>(
+                'DELETE FROM authorized_projects WHERE id = $1 RETURNING id, worker_node_id', [id]
+              );
               return { deleted, stopped };
             });
             for (const stop of committed.stopped) sendCodeDispatchStop(workerHub, stop);
@@ -1070,14 +1072,13 @@ export function registerCodeRoutes(
         options.onQueueCanceled?.(stop);
       }
 
-      // 实时下发剩余授权目录白名单覆盖本机 PathGuard，确保撤销授权立即生效
-      if (workerHub.isOnline()) {
-        const activeNodeId = workerHub.getActiveNodeId();
-        if (activeNodeId) {
-          const remain = await dbContext.query<{ abs_path: string }>(
-            `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1`,
-            [activeNodeId]
-          );
+      // 授权目录只发给所属安装。读取白名单期间换线时，由新连接的登记流程同步其目录。
+      const connection = captureCodeDispatchConnection(workerHub);
+      if (connection?.nodeId === deleted[0].worker_node_id) {
+        const remain = await dbContext.query<{ abs_path: string }>(
+          `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1`, [connection.nodeId]
+        );
+        if (captureCodeDispatchConnection(workerHub)?.identity === connection.identity) {
           await workerHub
             .callWorkerRpc('projects.sync_dirs', {
               authorizedDirs: remain.map((r) => r.abs_path),
@@ -3831,12 +3832,13 @@ export function registerCodeRoutes(
                 payload.permissionMode !== await resolveEffectivePermission(tx, id)) throw directDispatchBusy(id);
             const seq = await publishCodeDispatch(tx, id, body.clientMsgId, stopEpoch, connection.receiptStoreId);
             await tx.query('UPDATE code_sessions SET active_workflow_skill = $2 WHERE id = $1', [id, workflowSkill]);
-            return { seq, frame: codeRunFrame(payload, connection, seq, stopEpoch) };
+            return { seq, frame: codeRunFrame(payload, connection, seq, stopEpoch), replaced: locked };
           });
+          workerHub.clearCodeSessionBuffers(id);
           if (captureCodeDispatchConnection(workerHub)?.identity !== connection.identity) {
             await dbContext.withTransaction(async (tx) => {
               await lockCodeDispatchSlot(tx, id);
-              await markCodeDispatchNotCalled(tx, id, body.clientMsgId, published.seq, stopEpoch, false);
+              await markCodeDispatchNotCalled(tx, id, body.clientMsgId, published.seq, stopEpoch, false, published.replaced);
             });
             throw directDispatchBusy(id);
           }
@@ -3889,8 +3891,7 @@ export function registerCodeRoutes(
       await options.onSessionAborted?.(id, stopped.abortedApprovalIds, stopped.closedQuestionIds);
       options.onQueueCanceled?.(stopped);
       // B2-1：停父级联停子；停子会话时取消对应子任务
-      await options.subagentOrchestrator?.cancelChildSession(id, true).catch(() => false);
-      await options.subagentOrchestrator?.cancelChildren(id).catch(() => 0);
+      await options.subagentOrchestrator?.finishStoppedRuns(stopped.canceledRunIds, id);
 
       const stopRequestedAt = stopped.stopRequestedAt;
       return createSuccess({

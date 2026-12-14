@@ -1,9 +1,12 @@
 import fs from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { WorkerClient } from '../src/client.js';
+import { withStateFileLock } from '../src/runtime/stateFileLock.js';
+import { DispatchReceiptStore } from '../src/runtime/dispatchReceiptStore.js';
 import { buildDefaultCapabilities, normalizeAgentEvent, type AgentRuntime } from '../src/index.js';
 
 interface Frame {
@@ -33,16 +36,19 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
   const received: Frame[] = [];
   const sockets: WebSocket[] = [];
   let openCalls = 0;
+  const references: Array<(ref: string) => void> = [];
   const sendCalls: string[] = [];
   const runtime: AgentRuntime = {
     id: 'agy', runtimeKind: 'acp', implementation: 'test-dispatch-state',
     async detect() { return { ready: true }; },
     async openSession(options) {
       openCalls += 1;
+      const externalRef = `test-ref-${openCalls}`;
+      references.push((ref) => options.onExternalRef?.(ref));
       await openGate;
       return {
         runtimeKind: 'acp', implementation: 'test-dispatch-state',
-        externalRef: `test-ref-${options.nbotSessionId}`,
+        externalRef,
         async *send(input) {
           sendCalls.push(input.text);
           yield normalizeAgentEvent({ kind: 'done', content: input.text, runId: 'provider-internal-id' });
@@ -88,7 +94,7 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
   function run(clientMsgId: string, dispatchSeq: string, receiptStoreId: unknown, stopEpoch = '0', leaseToken = `lease-${clientMsgId}`) {
     send('code.run_turn', {
       sessionId: 'session-1', clientMsgId, dispatchSeq, stopEpoch, receiptStoreId, leaseToken,
-      agentId: 'agy', cwd: workspace, runtimeKind: 'acp', workflowSkill: 'none', prompt: clientMsgId,
+      agentId: 'agy', cwd: workspace, runtimeKind: 'acp', workflowSkill: 'none', prompt: clientMsgId, permissionMode: 'full',
     });
   }
   async function close() {
@@ -97,13 +103,124 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.rm(workspace, { recursive: true, force: true, maxRetries: 5 });
   }
-  return { close, start, send, run, received, waitForFrame, sendCalls, home,
+  return { close, start, send, run, received, waitForFrame, sendCalls, home, references,
     openCalls: () => openCalls, stop: async () => worker.stop() };
 }
 
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Worker 派发接收账本与停止门', () => {
+  it('旧版空锁和半写锁可恢复，长时活锁不会因超龄被删除', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'nbot-lock-'));
+    const file = path.join(home, 'dispatch-receipts.json');
+    const lock = `${file}.lock`;
+    const options = { timeoutMs: 150, timeoutMessage: '锁正被占用', isAlive: () => true };
+    try {
+      for (const raw of ['', '{"pid":']) {
+        await fs.writeFile(lock, raw);
+        await fs.utimes(lock, new Date(0), new Date(0));
+        await expect(withStateFileLock(file, options, async () => 'recovered')).resolves.toBe('recovered');
+      }
+      const holder = JSON.stringify({ pid: process.pid + 1, at: 0, token: 'active' });
+      await fs.writeFile(lock, holder);
+      await expect(withStateFileLock(file, options, async () => 'unreachable')).rejects.toThrow(options.timeoutMessage);
+      expect(await fs.readFile(lock, 'utf8')).toBe(holder);
+    } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('锁持有进程异常退出后两个接收账本并发重开，仍只保存一个接收身份和原子文件', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'nbot-receipt-'));
+    const file = path.join(home, 'dispatch-receipts.json');
+    try {
+      const child = spawn(process.execPath, ['-e', `
+        const fs = require('node:fs');
+        fs.writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid, at: Date.now(), token: 'probe' }), { flag: 'wx' });
+        process.exit(42);
+      `, `${file}.lock`], { windowsHide: true, stdio: 'ignore' });
+      const exit = await new Promise<number | null>((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); });
+      expect(exit).toBe(42);
+      const first = new DispatchReceiptStore(home, 'test-install');
+      const second = new DispatchReceiptStore(home, 'test-install');
+      await Promise.all([first.load(), second.load()]);
+      expect(first.id).toBe(second.id);
+      const input = { sessionId: 'session', dispatchSeq: '1', stopEpoch: '0', clientMsgId: 'one' };
+      const results = await Promise.all([first.accept({ ...input, runId: 'first' }, first.id!),
+        second.accept({ ...input, runId: 'second' }, second.id!)]);
+      expect(results.filter((r) => r?.first)).toHaveLength(1);
+      expect(results[0]?.receipt).toEqual(results[1]?.receipt);
+      expect(JSON.parse(await fs.readFile(file, 'utf8')).receipts).toEqual([results[0]?.receipt]);
+      expect((await fs.readdir(home)).sort()).toEqual(['dispatch-receipts.json', 'dispatch-receipts.json.lock.recovery']);
+      if (process.platform !== 'win32') {
+        expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+        expect((await fs.stat(home)).mode & 0o777).toBe(0o700);
+      }
+    } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('P-05 接收落盘期间降为只读，之前的准备不能按旧权限启动', async () => {
+    const h = await fixture();
+    const blocked = barrier();
+    const release = barrier();
+    try {
+      const { receiptStoreId } = await h.start();
+      const rename = fs.rename.bind(fs);
+      const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === path.join(h.home, 'dispatch-receipts.json')) {
+          blocked.release();
+          await release.promise;
+        }
+        await rename(from, to);
+      });
+      try {
+        h.run('before-change', '1', receiptStoreId);
+        await blocked.promise;
+        h.send('code.session_settings', { sessionId: 'session-1', permissionMode: 'readonly' });
+        // 后续独立帧回执证明设置已经到达本机。
+        h.send('code.approval_decision', { sessionId: 'session-1', workerReqId: 'barrier', decision: 'deny' });
+        await h.waitForFrame('code.approval_ack', (p) => p.workerReqId === 'barrier');
+      } finally {
+        release.release();
+        spy.mockRestore();
+      }
+      const ack = await h.waitForFrame('code.queue_ack', (p) => p.clientMsgId === 'before-change');
+      const end = await h.waitForFrame('code.stream', (p) => p.runId === ack.payload.runId && ['done', 'error'].includes(String(p.kind)));
+      expect(end.payload.kind).toBe('error');
+      expect(h.openCalls()).toBe(0);
+      expect(h.sendCalls).toEqual([]);
+    } finally {
+      release.release();
+      await h.close();
+    }
+  });
+
+  it('接替时丢弃旧准备回调，复用会话时由本轮上报已核实的引用', async () => {
+    const gate = barrier();
+    const h = await fixture(gate.promise);
+    try {
+      const { receiptStoreId } = await h.start();
+      h.run('old', '1', receiptStoreId);
+      await vi.waitFor(() => expect(h.openCalls()).toBe(1));
+      h.run('new', '2', receiptStoreId);
+      const next = await h.waitForFrame('code.queue_ack', (p) => p.clientMsgId === 'new');
+      h.references[0]('retired-ref');
+      gate.release();
+      await h.waitForFrame('code.stream', (p) => p.runId === next.payload.runId && p.kind === 'done');
+      h.run('reuse', '3', receiptStoreId);
+      await h.waitForFrame('code.stream', (p) => p.clientMsgId === 'reuse' && p.kind === 'done');
+      expect(h.received.filter((frame) => frame.type === 'code.session_ref').map((frame) => frame.payload))
+        .toEqual([expect.objectContaining({ clientMsgId: 'new', externalSessionRef: 'test-ref-2', runId: next.payload.runId }),
+          expect.objectContaining({ clientMsgId: 'reuse', externalSessionRef: 'test-ref-2' })]);
+      expect(h.sendCalls).toEqual(['new', 'reuse']);
+    } finally {
+      gate.release();
+      await h.close();
+    }
+  });
+
   it('旧审批 abort 重放只确认回执，不取消新轮异步启动', async () => {
     const gate = barrier();
     const h = await fixture(gate.promise);

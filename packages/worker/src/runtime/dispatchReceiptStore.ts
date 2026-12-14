@@ -64,9 +64,14 @@ export class DispatchReceiptStore {
   get id(): string | undefined { return this.state?.id; }
 
   async load(): Promise<void> {
+    const dir = path.dirname(this.file);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    // Windows 的访问控制由用户目录 ACL 继承，chmod 不能证明其仅当前账号可读。
+    if (process.platform !== 'win32') await fs.chmod(dir, 0o700);
     await this.withLock(async () => {
       const state = await this.read();
       if (state) {
+        if (process.platform !== 'win32') await fs.chmod(this.file, 0o600);
         this.state = state;
         return;
       }
@@ -217,7 +222,7 @@ export class DispatchReceiptStore {
   private async write(state: StoreFile): Promise<void> {
     const tmp = `${this.file}.${process.pid}.${randomUUID()}.tmp`;
     try {
-      await fs.writeFile(tmp, JSON.stringify(state), { encoding: 'utf8', flag: 'wx', flush: true });
+      await fs.writeFile(tmp, JSON.stringify(state), { encoding: 'utf8', flag: 'wx', mode: 0o600, flush: true });
       // Windows readers and scanners can briefly hold the destination during replacement.
       for (let attempt = 0; ; attempt += 1) {
         try {
@@ -228,6 +233,15 @@ export class DispatchReceiptStore {
           if (process.platform !== 'win32' || attempt === 5 ||
               (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')) throw error;
           await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+        }
+      }
+      // POSIX 还需刷新父目录，才能把原子替换后的目录项交给文件系统持久化。
+      if (process.platform !== 'win32') {
+        const directory = await fs.open(path.dirname(this.file), 'r');
+        try {
+          await directory.sync();
+        } finally {
+          await directory.close();
         }
       }
       this.state = state;

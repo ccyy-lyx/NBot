@@ -31,7 +31,7 @@ import type { AuthGuards } from '../plugins/auth.js';
 import type { BackupNotifier } from '../services/backupNotifier.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeStopEpoch, codeStopPending, lockCodeDispatchSlot,
-  sendCodeDispatchStop, withCodeSessionDispatch, writeCodeDispatchStop,
+  sendCodeDispatchStop, withCodeSessionDispatch, writeCodeStopWithCascade,
 } from '../services/codeDispatchState.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import type { WorkerHub } from '../ws/workerHub.js';
@@ -517,7 +517,7 @@ export function registerCodeApprovalRoutes(
             [id, detail.code_session_id]
           );
           const stop = pending && body.decision === 'abort'
-            ? await writeCodeDispatchStop(tx, detail.code_session_id, true) : null;
+            ? await writeCodeStopWithCascade(tx, detail.code_session_id, true) : null;
           const updated = await tx.query<{
             id: string;
             code_session_id: string;
@@ -736,8 +736,7 @@ export function registerCodeApprovalRoutes(
           status: 'canceled', runId: item.run_id, error: item.error,
         });
         clientHub.broadcastToRole('owner', 'code.session.status', { sessionId: stop.sessionId, status: 'aborted' });
-        await codeRoutesOptions.subagentOrchestrator?.cancelChildSession(stop.sessionId, true);
-        await codeRoutesOptions.subagentOrchestrator?.cancelChildren(stop.sessionId);
+        await codeRoutesOptions.subagentOrchestrator?.finishStoppedRuns(stop.canceledRunIds, stop.sessionId);
       }
 
       return createSuccess({

@@ -127,18 +127,12 @@ describe('S2/S5 Hub 终态落库与归档级联集成', () => {
         hubWsUrl: `${wsBase}/ws/worker`,
         workerToken: 'nbot-hub-final-worker-token-2026!',
         nodeKey: 'hub-final-pc',
+        nbotHome: path.join(tmpBase, 'home'),
         authorizedDirs: [demoRepo],
         runtimes: [mockRuntime],
       });
       await worker.start();
-      await waitFor(async () => {
-        const status = await bundle.app.inject({
-          method: 'GET',
-          url: '/api/v1/code/status',
-          headers: auth,
-        });
-        return status.json().data?.agents?.codex?.ready ? true : null;
-      });
+      await waitFor(async () => bundle.workerHub.isRunDispatchReady() ? true : null);
 
       const project = await bundle.app.inject({
         method: 'POST',

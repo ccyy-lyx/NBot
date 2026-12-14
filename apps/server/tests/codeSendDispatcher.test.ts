@@ -160,6 +160,57 @@ async function sessionSlot(fixture: Fixture) {
 }
 
 describe('B2-5 Hub 队列自动派活', () => {
+  it.each(['unique', 'ambiguous', 'wrong-install', 'wrong-generation'])(
+    '旧队首缺 run_id 时只用同安装同键唯一快照结清送达（%s）', async (mode) => {
+      const fixture = await createFixture();
+      try {
+        const { sessionId, nodeId, dispatcher, bundle: { dbContext: db } } = fixture;
+        await enqueue(fixture, 'history', 1);
+        await db.query(`UPDATE code_send_queue SET status='sending', attempts=1,
+          last_attempt_at=NOW()-INTERVAL '120 seconds' WHERE code_session_id=$1`, [sessionId]);
+        await db.query(`INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id, dispatch_seq)
+          VALUES ($1,'owner','history','history',7)`, [sessionId]);
+        await db.query(`INSERT INTO code_turn_runs (code_session_id,worker_node_id,run_id,client_msg_id,status,dispatch_seq)
+          VALUES ($1,$2,'legacy-run','history','done',$3)`, [sessionId, mode === 'wrong-install' ? randomUUID() : nodeId,
+          mode === 'wrong-generation' ? 8 : 7]);
+        if (mode === 'ambiguous') await db.query(`INSERT INTO code_turn_runs
+          (code_session_id,worker_node_id,run_id,client_msg_id,status,dispatch_seq)
+          VALUES ($1,$2,'legacy-other','history','done',7)`, [sessionId, nodeId]);
+        const before = await sessionSlot(fixture);
+        await dispatcher.reconcileSweep();
+        expect(await queueRow(fixture, 'history')).toMatchObject(mode === 'unique'
+          ? { status: 'sent', run_id: 'legacy-run' } : { status: 'canceled', run_id: null });
+        expect(await sessionSlot(fixture)).toEqual(before);
+        expect(fixture.sent).toHaveLength(0);
+      } finally {
+        await fixture.bundle.close();
+      }
+    }
+  );
+
+  it.each(['same', 'closed', 'stopped', 'newer'])(
+    '历史封口后新队首明确未调用，仅原世代和停止版本均有效时可重领（%s）', async (mode) => {
+      const fixture = await createFixture();
+      try {
+        const { sessionId, bundle: { dbContext: db } } = fixture;
+        await enqueue(fixture, 'modern', 1);
+        await db.query(`UPDATE code_sessions SET legacy_dispatch_fenced_at=NOW(), dispatch_seq=$2,
+          dispatch_stop_epoch=$3, dispatch_stop_ack_epoch=$3 WHERE id=$1`, [sessionId, mode === 'newer' ? 9 : 8, mode === 'stopped' ? 2 : 1]);
+        await db.query(`INSERT INTO code_messages (code_session_id,sender_type,content,client_msg_id,dispatch_seq,
+            dispatch_stop_epoch,dispatch_transport_state,dispatch_close_reason)
+          VALUES ($1,'owner','modern','modern',8,1,'not_called',$2)`, [sessionId, mode === 'closed' ? 'superseded' : null]);
+        await fixture.dispatcher.dispatchNext(sessionId);
+        expect(fixture.runCalls).toEqual(mode === 'same' ? ['modern'] : []);
+        if (mode === 'same') {
+          expect(fixture.sent[0].payload).toMatchObject({ dispatchSeq: '8', stopEpoch: '1' });
+          expect(await sessionSlot(fixture)).toMatchObject({ active_dispatch_seq: '8', active_dispatch_client_msg_id: 'modern' });
+        }
+      } finally {
+        await fixture.bundle.close();
+      }
+    }
+  );
+
   it('空闲会话的队首自动派发并写用户消息', async () => {
     const fixture = await createFixture();
     try {

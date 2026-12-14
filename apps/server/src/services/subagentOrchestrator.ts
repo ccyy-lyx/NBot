@@ -18,8 +18,9 @@ import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame,
-  codeStopEpoch, codeStopPending, hasPendingCodeTerminal, lockCodeDispatchSlot, markCodeDispatchNotCalled,
-  publishCodeDispatch, recordCodeDispatchInvoked, sendCodeDispatchStop,
+  codeStopEpoch, codeStopPending, hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled,
+  PENDING_SUBAGENT_STOP,
+  publishCodeDispatch, readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop,
   withCodeSessionDispatch, withCodeSessionDispatches, writeCodeDispatchStop,
   type CodeDispatchConnection, type CodeDispatchSlot, type CodeStopResult,
 } from './codeDispatchState.js';
@@ -234,7 +235,7 @@ export class SubagentOrchestrator {
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.expireTimedOutRuns().catch((err) => {
+      void this.finishStoppedRuns().then(() => this.expireTimedOutRuns()).then(() => this.dispatchQueuedChildren()).catch((err) => {
         this.logger.warn(
           { err: err instanceof Error ? err.message : String(err) },
           '子任务超时扫描失败'
@@ -311,7 +312,8 @@ export class SubagentOrchestrator {
           userMessage: '父会话已归档，不能派生子任务',
         });
       }
-      if (parent.status === 'aborted' || String(parent.dispatch_stop_epoch ?? 0) !== String(parent.dispatch_stop_ack_epoch ?? 0)) {
+      if (parent.status === 'aborted' || String(parent.dispatch_stop_epoch ?? 0) !== String(parent.dispatch_stop_ack_epoch ?? 0) ||
+          await hasPendingSubagentStop(tx, parent.id)) {
         throw new AppError({ statusCode: 409, code: 'SESSION_BUSY', message: 'Parent session is stopping', userMessage: '父会话正在停止' });
       }
       if (parent.status !== 'running') {
@@ -511,9 +513,9 @@ export class SubagentOrchestrator {
       if (!parentStatus || parentStatus === 'aborted' || parentStatus === 'interrupted_offline') return 0;
       const runs = await this.db.query<SubagentRow>(
         `SELECT * FROM code_subagent_runs
-          WHERE parent_session_id = $1 AND status = 'queued'
+          WHERE parent_session_id = $1 AND status = 'queued' AND error_reason IS DISTINCT FROM $2
           ORDER BY created_at ASC`,
-        [parentSessionId]
+        [parentSessionId, PENDING_SUBAGENT_STOP]
       );
       if (runs.length === 0) return 0;
 
@@ -761,6 +763,20 @@ export class SubagentOrchestrator {
     return this.cancelRuns(runs);
   }
 
+  /** 只消费停止事务中标记的编排记录，重启后从尚未结清的标记恢复。 */
+  async finishStoppedRuns(runIds?: string[], stoppedSessionId?: string): Promise<void> {
+    if (runIds?.length === 0) return;
+    const rows = await this.db.query<SubagentRow & { stopped: boolean }>(
+      `SELECT r.*, s.status='aborted' AS stopped FROM code_subagent_runs r JOIN code_sessions s ON s.id=r.child_session_id
+        WHERE r.error_reason=$2 AND r.status IN ('queued','running','waiting_approval','waiting_question')
+          AND ($1::uuid[] IS NULL OR r.id=ANY($1)) ORDER BY s.depth, r.created_at, r.id`, [runIds ?? null, PENDING_SUBAGENT_STOP]
+    );
+    for (const run of rows) {
+      const self = run.child_session_id === stoppedSessionId;
+      await this.cancelRun(run, '父会话已停止', self, undefined, self || run.stopped);
+    }
+  }
+
   private async cancelRuns(rows: SubagentRow[], advanceParent = false): Promise<number> {
     let canceled = 0;
     for (const run of rows) {
@@ -861,27 +877,14 @@ export class SubagentOrchestrator {
 
   /** B2-1 S5：Hub 重启/Worker 上线后对账；不重复执行已完成子任务 */
   async reconcile(): Promise<void> {
+    await this.finishStoppedRuns();
     await this.expireTimedOutRuns().catch((err) => {
       this.logger.warn(
         { err: err instanceof Error ? err.message : String(err) },
         '重启对账扫描子任务超时失败'
       );
     });
-    const queuedParents = await this.db.query<{ parent_session_id: string }>(
-      `SELECT DISTINCT parent_session_id FROM code_subagent_runs
-        WHERE status = 'queued'`
-    );
-    for (const row of queuedParents) {
-      await this.dispatchReadyChildren(row.parent_session_id).catch((err) => {
-        this.logger.warn(
-          {
-            parentSessionId: row.parent_session_id,
-            err: err instanceof Error ? err.message : String(err),
-          },
-          '重启对账派发子任务失败'
-        );
-      });
-    }
+    await this.dispatchQueuedChildren();
 
     const stale = await this.db.query<SubagentRow>(
       `SELECT r.* FROM code_subagent_runs r
@@ -933,6 +936,19 @@ export class SubagentOrchestrator {
     }
   }
 
+  /** 连接级对账期间只核对状态，等运行门打开后再按父会话补派。 */
+  async dispatchQueuedChildren(): Promise<void> {
+    if (!this.workerHub.isOnline() || this.workerHub.isRunDispatchReady?.() === false) return;
+    const queuedParents = await this.db.query<{ parent_session_id: string }>(
+      `SELECT DISTINCT parent_session_id FROM code_subagent_runs WHERE status = 'queued'`
+    );
+    for (const { parent_session_id } of queuedParents) {
+      await this.dispatchReadyChildren(parent_session_id).catch((err) => {
+        this.logger.warn({ parentSessionId: parent_session_id, err }, '重启对账派发子任务失败');
+      });
+    }
+  }
+
   /** 唤醒事务失败时保留 awaited，重连或下次定期对账会重新构建批次。 */
   private async reconcileAwaitedParents(): Promise<void> {
     const parents = await this.db.query<{ parent_session_id: string }>(
@@ -963,7 +979,8 @@ export class SubagentOrchestrator {
           slot.active_dispatch_seq !== null || slot.active_run_id || await hasPendingCodeTerminal(tx, childSessionId)) return null;
       const [claimed] = await tx.query<SubagentRow>(
         `UPDATE code_subagent_runs SET status = 'running', started_at = COALESCE(started_at, NOW()),
-            error_reason = NULL, updated_at = NOW() WHERE id = $1 AND status = 'queued' RETURNING *`, [run.id]
+            error_reason = NULL, updated_at = NOW() WHERE id = $1 AND status = 'queued'
+            AND error_reason IS DISTINCT FROM $2 RETURNING *`, [run.id, PENDING_SUBAGENT_STOP]
       );
       return claimed ? { claimed, stopEpoch: codeStopEpoch(slot), parentStopEpoch: codeStopEpoch(parent) } : null;
     }));
@@ -1054,7 +1071,7 @@ export class SubagentOrchestrator {
               slot.worker_node_id !== connection.nodeId || codeDispatchBlocked(slot) ||
               await hasPendingCodeTerminal(tx, childSessionId)) throw new Error('子会话暂不可派发');
           const [locked] = await tx.query<{ status: string }>(
-            'SELECT status FROM code_subagent_runs WHERE id = $1 FOR UPDATE', [runId]
+            `SELECT status FROM code_subagent_runs WHERE id = $1 AND error_reason IS DISTINCT FROM $2 FOR UPDATE`, [runId, PENDING_SUBAGENT_STOP]
           );
           if (locked?.status !== 'running') return null;
           const parentSlot = sessions.get(claimed.parent_session_id);
@@ -1116,19 +1133,12 @@ export class SubagentOrchestrator {
         return true;
       }
       if (phase === 'beforeSend') {
-        // R7/E-B09：确定未下发的传输失败回退 queued，保留幂等标识等待重连/重启补派。
-        await withCodeSessionDispatch(this.db, childSessionId, async () => this.db.withTransaction(async (tx) => {
-          const slot = await lockCodeDispatchSlot(tx, childSessionId);
-          if (slot && String(slot.dispatch_seq) === '0' && slot.active_dispatch_seq === null &&
-              slot.status === 'running' && !codeStopPending(slot)) {
-            await tx.query("UPDATE code_sessions SET status = 'idle', updated_at = NOW() WHERE id = $1", [childSessionId]);
-          }
-        }));
-        const requeued = await this.requeueUnsentChild(
-          claimed,
-          runClientMsgId,
-          message
-        ).catch(() => false);
+        // 提交响应丢失不能证明事务已回滚。读回失败同样保留名额和目录，等待后续对账。
+        const requeued = await this.requeueUnsentChild(claimed, runClientMsgId, message, stopEpoch).catch(() => false);
+        if (!requeued) {
+          this.logger.warn({ parentSessionId: run.parent_session_id, runId, errorDetail: message }, '子任务发布结果待对账');
+          return true;
+        }
         if (createdWorktree && child) {
           await this.removeUnusedWorktree(child.id, createdWorktree).catch(
             () => undefined
@@ -1174,11 +1184,25 @@ export class SubagentOrchestrator {
   private async requeueUnsentChild(
     run: SubagentRow,
     clientMsgId: string,
-    reason: string
+    reason: string,
+    stopEpoch: string
   ): Promise<boolean> {
     const updated = await withCodeSessionDispatch(this.db, run.child_session_id, () => this.db.withTransaction(async (tx) => {
       const slot = await lockCodeDispatchSlot(tx, run.child_session_id);
-      if (!slot || slot.status === 'aborted') return null;
+      if (!slot || codeStopEpoch(slot) !== stopEpoch || codeStopPending(slot) || slot.status === 'aborted') return null;
+      const [current] = await tx.query(
+        `SELECT id FROM code_subagent_runs WHERE id=$1 AND child_session_id=$2 AND status='running'
+          AND error_reason IS DISTINCT FROM $3 FOR UPDATE`,
+        [run.id, run.child_session_id, PENDING_SUBAGENT_STOP]
+      );
+      if (!current) return null;
+      const input = await readCodeDispatchInput(tx, run.child_session_id, clientMsgId);
+      if (input && (input.dispatch_close_reason || input.dispatch_run_id ||
+          !['unstarted', 'not_called'].includes(input.dispatch_transport_state ?? ''))) return null;
+      if (slot.active_dispatch_client_msg_id === clientMsgId) return null;
+      if (String(slot.dispatch_seq) === '0' && slot.active_dispatch_seq === null && slot.status === 'running') {
+        await tx.query("UPDATE code_sessions SET status = 'idle', updated_at = NOW() WHERE id = $1", [run.child_session_id]);
+      }
       const rows = await tx.query<SubagentRow>(
         `UPDATE code_subagent_runs
             SET status = 'queued', error_reason = $2, started_at = NULL,
@@ -1260,7 +1284,9 @@ export class SubagentOrchestrator {
     const result = await withCodeSessionDispatch(this.db, run.child_session_id, () => this.db.withTransaction(async (tx) => {
       const child = await lockCodeDispatchSlot(tx, run.child_session_id);
       if (!child || codeStopPending(child) || await this.hasPendingSettlementWork(tx, run.child_session_id, options)) return null;
-      await tx.query('SELECT id FROM code_subagent_runs WHERE id = $1 FOR UPDATE', [run.id]);
+      const [current] = await tx.query('SELECT id FROM code_subagent_runs WHERE id = $1 AND error_reason IS DISTINCT FROM $2 FOR UPDATE',
+        [run.id, PENDING_SUBAGENT_STOP]);
+      if (!current) return null;
       if (options.terminalRunId && !(await this.isLatestTerminalRun(tx, run.child_session_id, options.terminalRunId, options.terminalSeq))) {
         return null;
       }
@@ -1560,7 +1586,8 @@ export class SubagentOrchestrator {
             SET status = 'failed', error_reason = $2, ended_at = NOW(), updated_at = NOW()
           WHERE id = $1
             AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
-          RETURNING *`, [run.id, reason]
+            AND error_reason IS DISTINCT FROM $3
+          RETURNING *`, [run.id, reason, PENDING_SUBAGENT_STOP]
       );
       if (changed && slot.active_dispatch_seq === null && !slot.active_run_id && slot.status !== 'idle') {
         await tx.query(`UPDATE code_sessions SET status = 'failed', updated_at = NOW() WHERE id = $1`, [run.child_session_id]);
@@ -1589,7 +1616,8 @@ export class SubagentOrchestrator {
             ended_at = NOW(), updated_at = NOW()
           WHERE id = $1 AND status IN ('running', 'waiting_approval', 'waiting_question')
             AND (NOT $3::boolean OR updated_at < NOW() - INTERVAL '2 minutes')
-          RETURNING *`, [run.id, reason, requireMissingRun]
+            AND error_reason IS DISTINCT FROM $4
+          RETURNING *`, [run.id, reason, requireMissingRun, PENDING_SUBAGENT_STOP]
       );
       if (!updated) return null;
       if (slot.status !== 'interrupted_offline') {
