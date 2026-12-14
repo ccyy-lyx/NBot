@@ -26,6 +26,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
+import { retryCodeDispatchStops, type CodeStopResult } from './services/codeDispatchState.js';
 import { registerCodeMcpRoute } from './routes/codeMcp.js';
 import { registerUsageRoutes } from './routes/usage.js';
 import { registerCodeApprovalRoutes } from './routes/codeApprovals.js';
@@ -49,7 +50,7 @@ import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
 import { CodeSendDispatcher } from './services/codeSendDispatcher.js';
-import { recoverPendingSessions } from './services/codeRecovery.js';
+import { recoverPendingSessions, recoverSession } from './services/codeRecovery.js';
 import { SubagentOrchestrator } from './services/subagentOrchestrator.js';
 import { FamilyDateReminderRunner } from './services/familyDateReminderService.js';
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
@@ -455,6 +456,7 @@ export async function createApp(
       };
     }
   };
+  const codeRoutesOptions: CodeRoutesOptions = {};
   let subagentOrchestratorRef: SubagentOrchestrator | null = null;
   const codeSendDispatcher = new CodeSendDispatcher({
     db: dbContext,
@@ -463,6 +465,10 @@ export async function createApp(
     logger: app.log,
     canDispatch: () => workerHub.isQueueDispatchReady(),
     retryWorkerReconcile: () => workerHub.retryWorkerReconcile(),
+    beforeSweep: async () => {
+      await retryCodeDispatchStops(dbContext, workerHub);
+      await workerHub.replayPendingCodeTerminals();
+    },
     mcp: {
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
@@ -483,23 +489,53 @@ export async function createApp(
     requestDispatch: async (sessionId) => {
       await codeSendDispatcher.dispatchNext(sessionId);
     },
+    onSessionAborted: async (sessionId, approvalIds, questionIds) => {
+      await codeRoutesOptions.onSessionAborted?.(sessionId, approvalIds, questionIds);
+    },
   });
   subagentOrchestratorRef = subagentOrchestrator;
   workerHub.hooks.onTurnTerminal = async (
     sessionId,
     kind,
     clientMsgId,
-    terminalRunId
+    terminalRunId,
+    terminalSeq
   ) => {
     await subagentOrchestrator.onTurnTerminal(
       sessionId,
       kind,
       clientMsgId,
-      terminalRunId
+      terminalRunId,
+      terminalSeq
     );
+  };
+  workerHub.hooks.onCodeTerminalProcessed = async (sessionId) => {
     await codeSendDispatcher.dispatchNext(sessionId);
   };
+  const recoverAfterStop = async (sessionId: string) => {
+    const dto = await recoverSession({
+      db: dbContext,
+      workerHub,
+      clientHub,
+      mcp: {
+        secret: runtimeConfig.masterKey ?? '',
+        enabled: Boolean(runtimeConfig.masterKey),
+      },
+      onRecovered: async (recoveredSessionId) => {
+        await subagentOrchestrator.onQueueChanged(recoveredSessionId);
+        await codeSendDispatcher.dispatchNext(recoveredSessionId);
+      },
+    }, sessionId);
+    if (dto.status === 'recovered') return;
+    await codeSendDispatcher.dispatchNext(sessionId);
+  };
+  workerHub.hooks.onCodeStopConfirmed = recoverAfterStop;
+  workerHub.hooks.onCodeDispatchInterrupted = async (sessionId) => {
+    await subagentOrchestrator.onSessionDispatchInterrupted(sessionId);
+  };
   workerHub.hooks.onWorkerOnline = async () => {
+    await retryCodeDispatchStops(dbContext, workerHub);
+    await workerHub.replayPendingCodeTerminals();
     // R1/S-B07：Worker 上线必须先完成恢复门禁对账，再派发队列，避免旧会话先跑后恢复
     await recoverPendingSessions({
       db: dbContext,
@@ -508,6 +544,10 @@ export async function createApp(
       mcp: {
         secret: runtimeConfig.masterKey ?? '',
         enabled: Boolean(runtimeConfig.masterKey),
+      },
+      onRecovered: async (sessionId) => {
+        await subagentOrchestrator.onQueueChanged(sessionId);
+        await codeSendDispatcher.dispatchNext(sessionId);
       },
     }).catch((err) => {
       app.log.warn(
@@ -533,14 +573,21 @@ export async function createApp(
     codeSendDispatcher.stop();
     subagentOrchestrator.stop();
   });
-  const codeRoutesOptions: CodeRoutesOptions = {
+  Object.assign(codeRoutesOptions, {
     dispatcher: codeSendDispatcher,
+    isRunDispatchReady: () => workerHub.isRunDispatchReady(),
     subagentOrchestrator,
     mcp: {
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
     },
-  };
+    onQueueCanceled: (stop: CodeStopResult) => {
+      for (const item of stop.canceledQueue) clientHub.broadcastToRole('owner', 'code.queue.updated', {
+        sessionId: stop.sessionId, itemId: item.id, clientMsgId: item.client_msg_id,
+        status: 'canceled', runId: item.run_id, error: item.error,
+      });
+    },
+  } satisfies CodeRoutesOptions);
   const backupNotifier = new BackupNotifier({
     dbContext,
     logger: app.log,
@@ -556,10 +603,7 @@ export async function createApp(
     codeRoutesOptions,
     runtimeConfig.masterKey
   );
-  // B2-1：审批离线钩子之后，再结算子任务（保留原有审批兜底）
-  const approvalOnWorkerOffline = workerHub.hooks.onWorkerOffline;
   workerHub.hooks.onWorkerOffline = async (nodeId) => {
-    await approvalOnWorkerOffline?.(nodeId);
     await subagentOrchestrator.onWorkerOffline(nodeId);
   };
   registerCodeRoutes(app, dbContext, guards, workerHub, codeRoutesOptions);

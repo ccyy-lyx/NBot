@@ -161,11 +161,11 @@ describe('S9 Code 远程工作台：主力电脑反向长连、离线拦截、�
         heartbeatIntervalMs: 30_000,
         adapterOverrides: {
           codex: makeMockAgentAdapter('codex', 'Codex', {
-            delayMs: 180,
+            delayMs: 120,
             captured,
           }),
           claude: makeMockAgentAdapter('claude', 'Claude Code', {
-            delayMs: 180,
+            delayMs: 120,
             captured,
           }),
         },
@@ -221,7 +221,21 @@ describe('S9 Code 远程工作台：主力电脑反向长连、离线拦截、�
       expect(send2.json().data.concurrentWarningCount).toBe(2);
 
       // 等待两并发会话完成
-      await new Promise((r) => setTimeout(r, 320));
+      const waitForAgentMessage = async (sessionId: string) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const response = await bundle.app.inject({
+            method: 'GET',
+            url: `/api/v1/code/sessions/${sessionId}/messages`,
+            headers: { authorization: `Bearer ${ownerToken}` },
+          });
+          const items = response.json().data.items as Array<{ senderType: string }>;
+          if (items.some((item) => item.senderType === 'agent')) return items;
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        throw new Error(`等待会话 ${sessionId} 的助手消息超时`);
+      };
+      await Promise.all([waitForAgentMessage(s1Id), waitForAgentMessage(s2Id)]);
       const s1Msgs = (
         await bundle.app.inject({
           method: 'GET',

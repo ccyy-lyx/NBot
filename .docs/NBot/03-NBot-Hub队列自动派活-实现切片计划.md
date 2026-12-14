@@ -25,7 +25,7 @@
 - **安全与 Git 红线**：按 `slice-auto` 本地提交；严禁 `git push`、合并主干、强推、在 `main` 直接编码；严禁明文密钥、Token、私钥、真实生产 IP 入库。
 - **保护禁区**：不改消息终态 `resolveFinalTurnText`、Code 审批门禁、权限分级、工作区守卫；不改 B2-2 的 Worker 内存 agy 队列语义；不改 `code_send_queue` 既有字段类型与状态枚举。
 - **项目特有红线摘要**：Code 终态正文不得被状态文案覆盖；Provider 事件统一脱敏；软归档会话禁止发消息；关键落库路径必须有集成测试。
-- **本批特别约束**：不新增数据库迁移；前端旧版本必须仍能直接发送空闲会话。
+- **本批特别约束**：不新增数据库迁移，R8 的增量迁移例外以第 5 节 `已拍板(覆盖契约)` 条目为准。前端旧版本必须仍能直接发送空闲会话。
 
 ---
 
@@ -201,4 +201,6 @@
 | 2026-12-12 | S2 | Worker `code.queue_ack` 提前到 `sessionManager.ensure()` 之前；新增 90 秒租约、30 秒对账、3 次重试上限、超限取消与系统提示、无运行 running 会话恢复 idle；`codeSendDispatcher.test.ts` 9/9；worker 27 文件 / 165 用例通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-12 | S3 | Web 消费 `code.queue.updated`：`sent/canceled` 移除本地项、`canceled` 提示原因、`sending/queued` 更新状态；`codeSendQueue.test.tsx` 7/7；web 58 文件 / 315 用例通过 | 不覆盖；按 `01`/`02` 实现 | `仅记录(不改契约)` |
 | 2026-12-13 | S3 | 前端 `sendCodeMessage` 对齐 `CodeSendMessageQueuedDto` 联合类型；收到 HTTP 202 时保留同一 `clientMsgId` 队列项、清除旧错误并等待 `code.queue.updated`，带 `message` 时按消息 ID 去重显示；终态对抗乱序状态事件；Hub 队列删除后读回队列与消息确认结果 | 后端已验收的 `/messages` 202 契约不变；仅按契约适配前端 | `仅记录(不改契约)` |
+| 2026-12-13 | S1/S2/S4 | `0048_code_dispatch_generation.sql` 已提交，最后一次变更见 `5348b2c`。 | 历史事实。迁移例外见下一条。 | `仅记录(不改契约)` |
+| 2026-12-13 | S1/S2/S4 | `0049_code_dispatch_state_machine.sql` 追加可空字段和索引，沿用原队列状态和 Web DTO。 | 覆盖 §1.2 的迁移限制。按 [派发状态机统一设计](02-NBot-Code派发状态机统一设计.md) §6.1、§7、§8 实施，需求 01 §4 继续适用。 | `已拍板(覆盖契约)` |
 | — | — | — | — | — |

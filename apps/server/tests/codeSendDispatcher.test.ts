@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import {
   CodeSendDispatcher,
@@ -12,10 +12,12 @@ interface Fixture {
   nodeId: string;
   projectId: string;
   sessionId: string;
+  receiptStoreId: string;
   sent: Array<{ type: string; payload: Record<string, unknown> }>;
   broadcasts: Array<{ type: string; payload: Record<string, unknown> }>;
   setFail(value: boolean): void;
   setOnline(value: boolean): void;
+  runCalls: string[];
 }
 
 async function createFixture(): Promise<Fixture> {
@@ -29,6 +31,7 @@ async function createFixture(): Promise<Fixture> {
   const nodeId = randomUUID();
   const projectId = randomUUID();
   const sessionId = randomUUID();
+  const receiptStoreId = randomUUID();
   await bundle.dbContext.query(
     `INSERT INTO worker_nodes (id, node_key, hostname, platform, online)
      VALUES ($1, 'primary-pc', 'test-pc', 'win32', TRUE)`,
@@ -47,13 +50,19 @@ async function createFixture(): Promise<Fixture> {
 
   const sent: Fixture['sent'] = [];
   const broadcasts: Fixture['broadcasts'] = [];
+  const runCalls: string[] = [];
+  const connection = { identity: {}, nodeId, receiptStoreId };
   let fail = false;
   let online = true;
   const workerHub: CodeSendDispatcherDeps['workerHub'] = {
     isOnline: () => online,
     getActiveNodeId: () => (online ? nodeId : null),
+    captureCodeDispatchConnection: () => (online ? connection : null),
     sendToWorker: (type, payload) => {
-      if (fail) throw new Error('worker offline');
+      if (type === 'code.run_turn') {
+        runCalls.push(String(payload.clientMsgId));
+        if (fail) throw new Error('Worker 传输调用结果未知');
+      }
       sent.push({ type, payload });
     },
   };
@@ -77,7 +86,9 @@ async function createFixture(): Promise<Fixture> {
     nodeId,
     projectId,
     sessionId,
+    receiptStoreId,
     sent,
+    runCalls,
     broadcasts,
     setFail: (value) => {
       fail = value;
@@ -110,6 +121,9 @@ async function queueRow(
   last_error: string | null;
   run_id: string | null;
   error: string | null;
+  lease_token: string | null;
+  lease_version: number;
+  lease_transport_state: string | null;
 }> {
   const rows = await fixture.bundle.dbContext.query<{
     status: string;
@@ -117,13 +131,32 @@ async function queueRow(
     last_error: string | null;
     run_id: string | null;
     error: string | null;
+    lease_token: string | null;
+    lease_version: number;
+    lease_transport_state: string | null;
   }>(
-    `SELECT status, attempts, last_error, run_id, error
+    `SELECT status, attempts, last_error, run_id, error,
+            lease_token, lease_version, lease_transport_state
        FROM code_send_queue
       WHERE code_session_id = $1 AND client_msg_id = $2`,
     [fixture.sessionId, clientMsgId]
   );
   return rows[0];
+}
+
+function expireLease(fixture: Fixture) {
+  return fixture.dispatcher.reconcileSweep(Date.now() + 120_000);
+}
+
+async function sessionSlot(fixture: Fixture) {
+  const [row] = await fixture.bundle.dbContext.query(
+    `SELECT status, active_dispatch_seq::text, active_dispatch_client_msg_id, active_run_id,
+            COALESCE(dispatch_stop_epoch, 0)::text AS stop_epoch,
+            COALESCE(dispatch_stop_ack_epoch, 0)::text AS stop_ack_epoch
+       FROM code_sessions WHERE id = $1`,
+    [fixture.sessionId]
+  );
+  return row;
 }
 
 describe('B2-5 Hub 队列自动派活', () => {
@@ -220,21 +253,24 @@ describe('B2-5 Hub 队列自动派活', () => {
     }
   });
 
-  it('派发失败时队列回 queued 且不脏 running', async () => {
+  it('传输调用抛错时保留已发布归属和在途租约', async () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm1', 1);
+      await enqueue(fixture, 'm2', 2);
       fixture.setFail(true);
       expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe(
         'failed'
       );
-      const queued = await queueRow(fixture, 'm1');
-      expect(queued.status).toBe('queued');
-      expect(queued.last_error).toContain('worker offline');
-      const sessions = await fixture.bundle.dbContext.query<{
-        status: string;
-      }>(`SELECT status FROM code_sessions WHERE id = $1`, [fixture.sessionId]);
-      expect(sessions[0].status).toBe('idle');
+      expect(await queueRow(fixture, 'm1')).toMatchObject({
+        status: 'sending', lease_token: expect.any(String), lease_transport_state: 'call_pending',
+      });
+      expect(await sessionSlot(fixture)).toMatchObject({
+        status: 'running', active_dispatch_seq: '1', active_dispatch_client_msg_id: 'm1', active_run_id: null,
+      });
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('empty');
+      expect((await queueRow(fixture, 'm2')).status).toBe('queued');
+      expect(fixture.runCalls).toEqual(['m1']);
     } finally {
       await fixture.bundle.close();
     }
@@ -255,52 +291,45 @@ describe('B2-5 Hub 队列自动派活', () => {
     }
   });
 
-  it('超租约回队列时同步把无运行的 running 会话恢复为 idle', async () => {
+  it('未调用传输的超期预占归还额度并保留空闲会话', async () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm1', 1);
       await fixture.bundle.dbContext.query(
         `UPDATE code_send_queue
-            SET status = 'sending', attempts = 1,
+            SET status = 'sending', attempts = 3,
                 lease_token = 'test-lease', lease_version = 1,
-                last_attempt_at = NOW() - INTERVAL '120 seconds'
+                lease_transport_state = 'reserved', lease_mode = 'run', last_attempt_at = NOW()
           WHERE code_session_id = $1 AND client_msg_id = 'm1'`,
         [fixture.sessionId]
       );
-      await fixture.bundle.dbContext.query(
-        `UPDATE code_sessions SET status = 'running' WHERE id = $1`,
-        [fixture.sessionId]
-      );
       fixture.setOnline(false);
-      const result = await fixture.dispatcher.reconcileSweep();
-      expect(result.retried).toBe(1);
-      const queued = await queueRow(fixture, 'm1');
-      expect(queued.status).toBe('queued');
-      expect(queued.last_error).toContain('自动重试');
-      const sessions = await fixture.bundle.dbContext.query<{
-        status: string;
-      }>(`SELECT status FROM code_sessions WHERE id = $1`, [fixture.sessionId]);
-      expect(sessions[0].status).toBe('idle');
+      expect(await expireLease(fixture)).toEqual({ retried: 1, sent: 0, canceled: 0, dispatched: 0 });
+      const row = await queueRow(fixture, 'm1');
+      expect(row).toMatchObject({ status: 'queued', lease_token: null, lease_transport_state: null });
+      expect(Number(row.attempts)).toBe(2);
+      expect(await sessionSlot(fixture)).toMatchObject({ status: 'idle', active_dispatch_seq: null });
+      expect(fixture.runCalls).toEqual([]);
     } finally {
       await fixture.bundle.close();
     }
   });
 
-  it('sending 超租约且无运行快照时自动重试', async () => {
+  it('同一账本下超期重领仅换租约并保留原轮次', async () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm1', 1);
-      await fixture.bundle.dbContext.query(
-        `UPDATE code_send_queue
-            SET status = 'sending', attempts = 1,
-                lease_token = 'test-lease', lease_version = 1,
-                last_attempt_at = NOW() - INTERVAL '120 seconds'
-          WHERE code_session_id = $1 AND client_msg_id = 'm1'`,
-        [fixture.sessionId]
-      );
-      const result = await fixture.dispatcher.reconcileSweep();
-      expect(result.retried).toBe(1);
-      expect(fixture.sent).toHaveLength(1);
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('dispatched');
+      const originalSlot = await sessionSlot(fixture);
+      expect(originalSlot).toMatchObject({ status: 'running', active_dispatch_seq: '1', active_dispatch_client_msg_id: 'm1' });
+      const original = fixture.sent[0].payload;
+      expect(await expireLease(fixture)).toEqual({ retried: 1, sent: 0, canceled: 0, dispatched: 1 });
+      expect(fixture.sent).toHaveLength(2);
+      expect(fixture.sent[1]).toMatchObject({ type: 'code.run_turn', payload: {
+        clientMsgId: 'm1', dispatchSeq: '1', receiptStoreId: fixture.receiptStoreId,
+      } });
+      expect(fixture.sent[1].payload.leaseToken).not.toBe(original.leaseToken);
+      expect(await sessionSlot(fixture)).toEqual(originalSlot);
       const queued = await queueRow(fixture, 'm1');
       expect(queued.status).toBe('sending');
       expect(Number(queued.attempts)).toBe(2);
@@ -313,28 +342,19 @@ describe('B2-5 Hub 队列自动派活', () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm1', 1);
-      await fixture.bundle.dbContext.query(
-        `UPDATE code_send_queue
-            SET status = 'sending', attempts = 3,
-                lease_token = 'test-lease', lease_version = 1,
-                last_attempt_at = NOW() - INTERVAL '120 seconds'
-          WHERE code_session_id = $1 AND client_msg_id = 'm1'`,
-        [fixture.sessionId]
-      );
-      await fixture.bundle.dbContext.query(
-        `UPDATE code_sessions SET status = 'running' WHERE id = $1`,
-        [fixture.sessionId]
-      );
-      const result = await fixture.dispatcher.reconcileSweep();
-      expect(result.canceled).toBe(1);
-      expect(fixture.sent).toHaveLength(0);
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('dispatched');
+      expect(await expireLease(fixture)).toMatchObject({ retried: 1, dispatched: 1 });
+      expect(await expireLease(fixture)).toMatchObject({ retried: 1, dispatched: 1 });
+      await enqueue(fixture, 'next', 2);
+      expect(await expireLease(fixture)).toEqual({ retried: 0, sent: 0, canceled: 1, dispatched: 0 });
+      expect(fixture.runCalls).toEqual(['m1', 'm1', 'm1']);
+      expect(fixture.sent.at(-1)).toMatchObject({ type: 'code.abort_session', payload: { stopEpoch: '1' } });
       const queued = await queueRow(fixture, 'm1');
       expect(queued.status).toBe('canceled');
       expect(queued.error).toContain('排队任务派发超时');
-      const sessions = await fixture.bundle.dbContext.query<{
-        status: string;
-      }>(`SELECT status FROM code_sessions WHERE id = $1`, [fixture.sessionId]);
-      expect(sessions[0].status).toBe('idle');
+      expect(await sessionSlot(fixture)).toMatchObject({ status: 'aborted', stop_epoch: '1', stop_ack_epoch: '0' });
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('blocked');
+      expect((await queueRow(fixture, 'next')).status).toBe('queued');
       const messages = await fixture.bundle.dbContext.query<{
         content: string;
       }>(
@@ -352,11 +372,11 @@ describe('B2-5 Hub 队列自动派活', () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm-error', 1);
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('dispatched');
+      fixture.sent.length = 0;
       await fixture.bundle.dbContext.query(
         `UPDATE code_send_queue
-            SET status = 'sending', attempts = 1,
-                lease_token = 'test-lease', lease_version = 1,
-                last_attempt_at = NOW() - INTERVAL '120 seconds'
+            SET run_id = 'run-error', last_attempt_at = NOW() - INTERVAL '120 seconds'
           WHERE code_session_id = $1 AND client_msg_id = 'm-error'`,
         [fixture.sessionId]
       );
@@ -396,7 +416,7 @@ describe('B2-5 Hub 队列自动派活', () => {
           WHERE code_session_id = $1 AND sender_type = 'system'`,
         [fixture.sessionId]
       );
-      expect(messages[0]?.content).toContain('升级前在途');
+      expect(messages[0]?.content).toContain('执行结果未知');
     } finally {
       await fixture.bundle.close();
     }
@@ -414,11 +434,11 @@ describe('B2-5 Hub 队列自动派活', () => {
         [fixture.sessionId, clientMsgId]
       );
       await enqueue(fixture, clientMsgId, 1);
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('dispatched');
+      fixture.sent.length = 0;
       await fixture.bundle.dbContext.query(
         `UPDATE code_send_queue
-            SET status = 'sending', attempts = 1,
-                lease_token = 'wake-lease', lease_version = 1,
-                last_attempt_at = NOW() - INTERVAL '120 seconds'
+            SET run_id = 'wake-run', last_attempt_at = NOW() - INTERVAL '120 seconds'
           WHERE code_session_id = $1 AND client_msg_id = $2`,
         [fixture.sessionId, clientMsgId]
       );
@@ -479,75 +499,50 @@ describe('B2-5 Hub 队列自动派活', () => {
     }
   });
 
-  it('失败回滚遇到已被接管的新租约时不改会话状态', async () => {
+  it('发前失败补偿遇到已被接管的新租约时不改队列或会话', async () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm-lease', 1);
-      await fixture.bundle.dbContext.query(
-        `UPDATE code_send_queue
-            SET status = 'sending', lease_token = 'new-lease', lease_version = 2
-          WHERE code_session_id = $1 AND client_msg_id = 'm-lease'`,
-        [fixture.sessionId]
-      );
-      await fixture.bundle.dbContext.query(
-        `UPDATE code_sessions SET status = 'running' WHERE id = $1`,
-        [fixture.sessionId]
-      );
-      const rows = await fixture.bundle.dbContext.query<{
-        id: string;
-        code_session_id: string;
-        client_msg_id: string;
-      }>(
-        `SELECT id, code_session_id, client_msg_id FROM code_send_queue
-          WHERE code_session_id = $1 AND client_msg_id = 'm-lease'`,
-        [fixture.sessionId]
-      );
-      await (
-        fixture.dispatcher as unknown as {
-          revertToQueued(
-            item: {
-              id: string;
-              code_session_id: string;
-              client_msg_id: string;
-              attempts: number;
-              lease_token: string;
-            },
-            message: string
-          ): Promise<void>;
+      const db = fixture.bundle.dbContext;
+      const query = db.query.bind(db);
+      let replaced = false;
+      const spy = vi.spyOn(db, 'query').mockImplementation(async (sql, args) => {
+        if (!replaced && sql.includes('WITH RECURSIVE chain AS')) {
+          replaced = true;
+          await query(`UPDATE code_send_queue SET lease_token = 'new-lease', lease_version = lease_version + 1,
+            attempts = 2, lease_transport_state = 'invoked' WHERE code_session_id = $1`, [fixture.sessionId]);
+          await query(`UPDATE code_sessions SET status = 'running', dispatch_seq = 7, active_dispatch_seq = 7,
+            active_dispatch_client_msg_id = 'new-owner', active_run_id = 'new-run' WHERE id = $1`, [fixture.sessionId]);
+          return query('SELECT 1 / 0');
         }
-      ).revertToQueued(
-        {
-          id: rows[0]!.id,
-          code_session_id: rows[0]!.code_session_id,
-          client_msg_id: rows[0]!.client_msg_id,
-          attempts: 1,
-          lease_token: 'stale-lease',
-        },
-        'late failure'
-      );
-      const queue = await fixture.bundle.dbContext.query<{ status: string }>(
-        `SELECT status FROM code_send_queue WHERE id = $1`,
-        [rows[0]!.id]
-      );
-      expect(queue[0].status).toBe('sending');
-      const session = await fixture.bundle.dbContext.query<{ status: string }>(
-        `SELECT status FROM code_sessions WHERE id = $1`,
-        [fixture.sessionId]
-      );
-      expect(session[0].status).toBe('running');
+        return query(sql, args);
+      });
+      try {
+        expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('failed');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(replaced).toBe(true);
+      expect(await queueRow(fixture, 'm-lease')).toMatchObject({
+        status: 'sending', lease_token: 'new-lease', lease_version: 2, attempts: 2, lease_transport_state: 'invoked',
+      });
+      expect(await sessionSlot(fixture)).toMatchObject({ status: 'running', active_dispatch_seq: '7',
+        active_dispatch_client_msg_id: 'new-owner', active_run_id: 'new-run' });
+      expect(fixture.runCalls).toEqual([]);
     } finally {
       await fixture.bundle.close();
     }
   });
 
-  it('有运行快照时直接判 sent，不重复派发', async () => {    const fixture = await createFixture();
+  it('有确切关联运行快照时直接判 sent，不重复派发', async () => {
+    const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm1', 1);
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('dispatched');
+      fixture.sent.length = 0;
       await fixture.bundle.dbContext.query(
         `UPDATE code_send_queue
-            SET status = 'sending', attempts = 1,
-                lease_token = 'test-lease', lease_version = 1,
-                last_attempt_at = NOW() - INTERVAL '120 seconds'
+            SET run_id = 'run-recovered', last_attempt_at = NOW() - INTERVAL '120 seconds'
           WHERE code_session_id = $1 AND client_msg_id = 'm1'`,
         [fixture.sessionId]
       );
@@ -598,26 +593,23 @@ describe('B2-5 Hub 队列自动派活', () => {
     }
   });
 
-  it('即时派发连续失败 3 次后取消，不再无限回队', async () => {
+  it('未知传输结果按租约有界补发 3 次后停止并保留原世代', async () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm-fail', 1);
       fixture.setFail(true);
-      for (let i = 0; i < 3; i += 1) {
-        expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe(
-          'failed'
-        );
-      }
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('failed');
+      expect(await expireLease(fixture)).toMatchObject({ retried: 1, canceled: 0 });
+      expect(await expireLease(fixture)).toMatchObject({ retried: 1, canceled: 0 });
+      expect(await expireLease(fixture)).toMatchObject({ retried: 0, canceled: 1 });
       const queued = await queueRow(fixture, 'm-fail');
       expect(queued.status).toBe('canceled');
       expect(Number(queued.attempts)).toBe(3);
       expect(queued.error).toContain('排队任务派发超时');
-      const sessions = await fixture.bundle.dbContext.query<{
-        status: string;
-      }>(`SELECT status FROM code_sessions WHERE id = $1`, [
-        fixture.sessionId,
-      ]);
-      expect(sessions[0].status).toBe('idle');
+      expect(await sessionSlot(fixture)).toMatchObject({ status: 'aborted', active_dispatch_seq: '1',
+        active_dispatch_client_msg_id: 'm-fail', stop_epoch: '1', stop_ack_epoch: '0' });
+      expect(fixture.runCalls).toEqual(['m-fail', 'm-fail', 'm-fail']);
+      expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('blocked');
     } finally {
       await fixture.bundle.close();
     }

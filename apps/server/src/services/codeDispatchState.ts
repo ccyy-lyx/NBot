@@ -1,0 +1,335 @@
+import type { DbContext, DbTx } from '../db/index.js';
+
+const sessionGates = new WeakMap<DbContext, Map<string, Promise<void>>>();
+
+/** 同一写入 Hub 内，所有会话派发状态变更共用这一串行入口。 */
+export async function withCodeSessionDispatch<T>(db: DbContext, sessionId: string, work: () => Promise<T>): Promise<T> {
+  let gates = sessionGates.get(db);
+  if (!gates) {
+    gates = new Map();
+    sessionGates.set(db, gates);
+  }
+  const previous = gates.get(sessionId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  gates.set(sessionId, current);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (gates.get(sessionId) === current) gates.delete(sessionId);
+  }
+}
+
+export function withCodeSessionDispatches<T>(db: DbContext, sessionIds: string[], work: () => Promise<T>): Promise<T> {
+  return [...new Set(sessionIds)].sort().reduceRight<() => Promise<T>>(
+    (next, id) => () => withCodeSessionDispatch(db, id, next), work
+  )();
+}
+
+export interface CodeDispatchConnection {
+  identity: object;
+  nodeId: string;
+  receiptStoreId: string | null;
+}
+
+interface CodeDispatchTransport {
+  isOnline(): boolean;
+  getActiveNodeId?(): string | null;
+  captureCodeDispatchConnection?(): CodeDispatchConnection | null;
+  sendToWorker(type: string, payload: Record<string, unknown>): void;
+}
+
+export function codeRunFrame(
+  payload: Record<string, unknown>, connection: CodeDispatchConnection, dispatchSeq: string, stopEpoch: string
+): Record<string, unknown> {
+  return connection.receiptStoreId
+    ? { ...payload, dispatchSeq, stopEpoch, receiptStoreId: connection.receiptStoreId }
+    : payload;
+}
+
+export function captureCodeDispatchConnection(worker: CodeDispatchTransport): CodeDispatchConnection | null {
+  if (worker.captureCodeDispatchConnection) return worker.captureCodeDispatchConnection();
+  const nodeId = worker.getActiveNodeId?.();
+  return worker.isOnline() && nodeId ? { identity: worker, nodeId, receiptStoreId: null } : null;
+}
+
+export interface CodeDispatchSlot extends Record<string, unknown> {
+  id: string;
+  worker_node_id: string;
+  status: string;
+  archived_at: Date | string | null;
+  stop_requested_at: Date | string | null;
+  dispatch_seq: string | number;
+  dispatch_stop_epoch: string | number | null;
+  dispatch_stop_ack_epoch: string | number | null;
+  dispatch_stop_run_id: string | null;
+  active_dispatch_seq: string | number | null;
+  active_dispatch_client_msg_id: string | null;
+  active_run_id: string | null;
+  legacy_dispatch_fenced_at: Date | string | null;
+  recovery_status: string | null;
+  worktree_status: string;
+}
+
+export async function lockCodeDispatchSlot(tx: DbTx, sessionId: string): Promise<CodeDispatchSlot | undefined> {
+  const [slot] = await tx.query<CodeDispatchSlot>(
+    `SELECT s.*, p.worker_node_id FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
+      WHERE s.id = $1 FOR UPDATE OF s`, [sessionId]
+  );
+  return slot;
+}
+
+export function codeStopEpoch(slot: Pick<CodeDispatchSlot, 'dispatch_stop_epoch'>): string {
+  return String(slot.dispatch_stop_epoch ?? 0);
+}
+
+export function codeStopPending(slot: CodeDispatchSlot): boolean {
+  return codeStopEpoch(slot) !== String(slot.dispatch_stop_ack_epoch ?? 0);
+}
+
+export function codeDispatchBlocked(slot: CodeDispatchSlot): boolean {
+  return Boolean(slot.archived_at) || codeStopPending(slot) || slot.worktree_status === 'creating' ||
+    ['waiting_approval', 'waiting_subagent', 'interrupted_offline'].includes(slot.status) ||
+    ['pending', 'recovering', 'recovery_blocked', 'recovery_failed', 'reset_required'].includes(slot.recovery_status ?? '') ||
+    Boolean(slot.stop_requested_at && Date.now() - new Date(slot.stop_requested_at).getTime() < 15_000);
+}
+
+export async function hasPendingCodeTerminal(tx: DbTx, sessionId: string): Promise<boolean> {
+  const [pending] = await tx.query(
+    `SELECT terminal_seq FROM code_turn_runs WHERE code_session_id = $1
+       AND terminal_seq IS NOT NULL AND terminal_processed_at IS NULL LIMIT 1`, [sessionId]
+  );
+  return Boolean(pending);
+}
+
+export interface CodeDispatchInput extends Record<string, unknown> {
+  dispatch_seq: string | number | null;
+  dispatch_stop_epoch: string | number | null;
+  dispatch_reservation_id: string | null;
+  dispatch_run_id: string | null;
+  dispatch_transport_state: string | null;
+  dispatch_receipt_store_id: string | null;
+  dispatch_close_reason: string | null;
+  dispatch_changed_at: Date | string | null;
+}
+
+export async function readCodeDispatchInput(tx: DbTx, sessionId: string, clientMsgId: string): Promise<CodeDispatchInput | undefined> {
+  const [input] = await tx.query<CodeDispatchInput>(
+    `SELECT dispatch_seq, dispatch_stop_epoch, dispatch_reservation_id, dispatch_run_id, dispatch_transport_state,
+            dispatch_receipt_store_id, dispatch_close_reason, dispatch_changed_at
+       FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE`, [sessionId, clientMsgId]
+  );
+  return input;
+}
+
+type CloseReason = 'done' | 'error' | 'aborted' | 'superseded' | 'interrupted' | 'canceled';
+
+export async function closeActiveCodeDispatch(tx: DbTx, sessionId: string, reason: CloseReason): Promise<void> {
+  const [slot] = await tx.query<Pick<CodeDispatchSlot, 'active_dispatch_seq' | 'active_run_id' | 'active_dispatch_client_msg_id'>>(
+    'SELECT active_dispatch_seq, active_run_id, active_dispatch_client_msg_id FROM code_sessions WHERE id = $1', [sessionId]
+  );
+  if (!slot) return;
+  if (slot.active_dispatch_client_msg_id) {
+    await tx.query(
+      `UPDATE code_messages SET dispatch_close_reason = $4, dispatch_changed_at = NOW(), dispatch_reservation_id = NULL
+         WHERE code_session_id = $1 AND client_msg_id = $2 AND dispatch_seq = $3 AND dispatch_close_reason IS NULL`,
+      [sessionId, slot.active_dispatch_client_msg_id, slot.active_dispatch_seq, reason]
+    );
+  } else if (slot.active_run_id) {
+    await tx.query(
+      `UPDATE code_messages m SET dispatch_close_reason = $3, dispatch_changed_at = NOW()
+        WHERE m.code_session_id = $1 AND m.dispatch_close_reason IS NULL AND m.client_msg_id = (
+          SELECT r.client_msg_id FROM code_turn_runs r WHERE r.code_session_id = $1 AND r.run_id = $2
+        )`, [sessionId, slot.active_run_id, reason]
+    );
+  }
+  if (slot.active_run_id) {
+    await tx.query(
+      `UPDATE code_turn_runs SET status = $3, ended_at = COALESCE(ended_at, NOW())
+         WHERE code_session_id = $1 AND run_id = $2 AND status IN ('running', 'waiting_approval', 'waiting_question')`,
+      [sessionId, slot.active_run_id, reason === 'canceled' ? 'aborted' : reason]
+    );
+  }
+  await tx.query(
+    `UPDATE code_sessions SET active_dispatch_seq = NULL, active_dispatch_client_msg_id = NULL, active_run_id = NULL
+      WHERE id = $1`, [sessionId]
+  );
+}
+
+/** 调用方已在 G 内锁 S，随后提交本轮身份才允许发送。 */
+export async function publishCodeDispatch(
+  tx: DbTx, sessionId: string, clientMsgId: string, stopEpoch: string, receiptStoreId: string | null
+): Promise<string> {
+  const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
+  if (!input || input.dispatch_close_reason !== null) throw new Error('派发输入不存在或已关闭');
+  // 已分配的世代只在证明从未调用且仍拥有水位时可重用。
+  if (input.dispatch_seq !== null && input.dispatch_transport_state !== 'not_called') {
+    throw new Error('不能重新发布已有派发世代的输入');
+  }
+  await closeActiveCodeDispatch(tx, sessionId, 'superseded');
+  const [published] = await tx.query<{ dispatch_seq: string }>(
+    `UPDATE code_sessions SET dispatch_seq = COALESCE($3::bigint, dispatch_seq + 1),
+            active_dispatch_seq = COALESCE($3::bigint, dispatch_seq + 1), active_dispatch_client_msg_id = $2,
+            status = 'running', updated_at = NOW()
+      WHERE id = $1 AND ($3::bigint IS NULL OR dispatch_seq = $3)
+      RETURNING dispatch_seq::text`, [sessionId, clientMsgId, input.dispatch_seq]
+  );
+  if (!published) throw new Error('派发世代已被替换');
+  await tx.query(
+    `UPDATE code_messages SET dispatch_seq = $3, dispatch_stop_epoch = $4,
+            dispatch_receipt_store_id = $5, dispatch_transport_state = 'call_pending',
+            dispatch_reservation_id = NULL, dispatch_changed_at = NOW()
+      WHERE code_session_id = $1 AND client_msg_id = $2`,
+    [sessionId, clientMsgId, published.dispatch_seq, stopEpoch, receiptStoreId]
+  );
+  return published.dispatch_seq;
+}
+
+export async function recordCodeDispatchInvoked(
+  db: DbTx, sessionId: string, clientMsgId: string, seq: string, stopEpoch: string
+): Promise<void> {
+  await db.query(
+    `UPDATE code_messages SET dispatch_transport_state = 'invoked', dispatch_changed_at = NOW()
+      WHERE code_session_id = $1 AND client_msg_id = $2 AND dispatch_seq = $3 AND dispatch_stop_epoch = $4
+        AND dispatch_transport_state = 'call_pending' AND dispatch_close_reason IS NULL`,
+    [sessionId, clientMsgId, seq, stopEpoch]
+  );
+}
+
+/** 首次发布后脱离连接，撤销当前槽位并保留该输入的世代与被替换的旧轮。 */
+export async function markCodeDispatchNotCalled(
+  tx: DbTx, sessionId: string, clientMsgId: string, seq: string, stopEpoch: string, canRetry: boolean
+): Promise<void> {
+  const [changed] = await tx.query<{ id: string }>(
+    `UPDATE code_messages SET dispatch_transport_state = 'not_called', dispatch_changed_at = NOW(),
+            dispatch_close_reason = CASE WHEN $5 THEN NULL ELSE 'canceled' END
+      WHERE code_session_id = $1 AND client_msg_id = $2 AND dispatch_seq = $3 AND dispatch_stop_epoch = $4
+        AND dispatch_transport_state = 'call_pending' AND dispatch_close_reason IS NULL RETURNING id`,
+    [sessionId, clientMsgId, seq, stopEpoch, canRetry]
+  );
+  if (!changed) return;
+  await tx.query(
+    `UPDATE code_sessions SET active_dispatch_seq = NULL, active_dispatch_client_msg_id = NULL, active_run_id = NULL,
+            status = 'idle', updated_at = NOW()
+      WHERE id = $1 AND active_dispatch_client_msg_id = $2 AND active_dispatch_seq = $3
+        AND COALESCE(dispatch_stop_epoch, 0) = $4 AND active_run_id IS NULL`, [sessionId, clientMsgId, seq, stopEpoch]
+  );
+}
+
+export async function settleCodeStop(tx: DbTx, sessionId: string, stopEpoch: string, runId?: string | null): Promise<boolean> {
+  const [row] = await tx.query<{ id: string }>(
+    `UPDATE code_sessions SET dispatch_stop_ack_epoch = $2, dispatch_stop_run_id = NULL, updated_at = NOW()
+      WHERE id = $1 AND dispatch_stop_epoch = $2 AND dispatch_stop_epoch > COALESCE(dispatch_stop_ack_epoch, 0)
+        AND (dispatch_stop_run_id IS NULL OR dispatch_stop_run_id = $3)
+      RETURNING id`, [sessionId, stopEpoch, runId ?? null]
+  );
+  if (row) await closeActiveCodeDispatch(tx, sessionId, 'aborted');
+  return Boolean(row);
+}
+
+export interface CodeStopResult {
+  sessionId: string;
+  epoch: string;
+  runId: string | null;
+  stopRequestedAt: Date | string | null;
+  needsAck: boolean;
+  workerNodeId: string;
+  abortedApprovalIds: string[];
+  closedQuestionIds: string[];
+  canceledQueue: Array<{ id: string; client_msg_id: string; run_id: string | null; error: string }>;
+}
+
+export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: boolean): Promise<CodeStopResult | null> {
+  const slot = await lockCodeDispatchSlot(tx, sessionId);
+  if (!slot) return null;
+  const alreadyPending = codeStopPending(slot);
+  const epoch = alreadyPending ? codeStopEpoch(slot) : String(BigInt(codeStopEpoch(slot)) + 1n);
+  const runId = alreadyPending ? slot.dispatch_stop_run_id : slot.active_run_id;
+  const [lease] = await tx.query<{ id: string; client_msg_id: string; lease_transport_state: string | null }>(
+    `SELECT id, client_msg_id, lease_transport_state FROM code_send_queue WHERE code_session_id = $1 AND status = 'sending'
+      ORDER BY position, created_at, id LIMIT 1 FOR UPDATE`, [sessionId]
+  );
+  const active = slot.active_dispatch_client_msg_id
+    ? await readCodeDispatchInput(tx, sessionId, slot.active_dispatch_client_msg_id) : undefined;
+  const needsAck = alreadyPending || Boolean(runId || (active &&
+    ['call_pending', 'invoked', 'acknowledged'].includes(active.dispatch_transport_state ?? '')) ||
+    (lease && lease.lease_transport_state === null));
+
+  const canceledQueue = await tx.query<CodeStopResult['canceledQueue'][number]>(
+    `UPDATE code_send_queue SET status = 'canceled', error = '会话已停止', lease_token = NULL,
+            attempts = GREATEST(0, attempts - CASE WHEN lease_transport_state = 'reserved' AND lease_mode = 'run' THEN 1 ELSE 0 END),
+            lease_transport_state = NULL, lease_mode = NULL, updated_at = NOW()
+      WHERE code_session_id = $1 AND (id = $2 OR client_msg_id = $3) AND status IN ('queued', 'sending')
+      RETURNING id, client_msg_id, run_id, error`, [sessionId, lease?.id ?? null, slot.active_dispatch_client_msg_id]
+  );
+  await tx.query(
+    `UPDATE code_messages SET dispatch_transport_state = 'unstarted', dispatch_close_reason = 'aborted',
+            dispatch_changed_at = NOW(), dispatch_reservation_id = NULL
+      WHERE code_session_id = $1 AND dispatch_close_reason IS NULL AND dispatch_seq IS NULL
+        AND (dispatch_transport_state = 'reserved' OR client_msg_id = $2)`, [sessionId, lease?.client_msg_id ?? null]
+  );
+  if (!needsAck) await closeActiveCodeDispatch(tx, sessionId, 'aborted');
+  const [updated] = await tx.query<{ stop_requested_at: Date | string | null }>(
+    `UPDATE code_sessions SET status = 'aborted', dispatch_stop_epoch = $2,
+            dispatch_stop_ack_epoch = CASE WHEN $3 THEN dispatch_stop_ack_epoch ELSE $2::bigint END,
+            dispatch_stop_run_id = $4, stop_requested_at = CASE WHEN $5 THEN NULL ELSE COALESCE(stop_requested_at, NOW()) END,
+            legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+            recovery_batch = recovery_batch + CASE WHEN $6 THEN 1 ELSE 0 END,
+            recovery_status = CASE WHEN recovery_status = 'recovering' THEN 'pending' ELSE recovery_status END,
+            updated_at = NOW() WHERE id = $1 RETURNING stop_requested_at`,
+    [sessionId, epoch, needsAck, runId, force, !alreadyPending]
+  );
+  const approvals = await tx.query<{ id: string }>(
+    `UPDATE code_approvals SET status = 'aborted', decided_at = NOW()
+      WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [sessionId]
+  );
+  const questions = await tx.query<{ id: string }>(`UPDATE code_questions SET status = 'closed',
+      closed_reason = '会话已中止，提问失效', answered_at = NOW()
+    WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [sessionId]);
+  return { sessionId, epoch, runId, stopRequestedAt: updated.stop_requested_at, needsAck,
+    workerNodeId: slot.worker_node_id, canceledQueue, abortedApprovalIds: approvals.map(({ id }) => id),
+    closedQuestionIds: questions.map(({ id }) => id) };
+}
+
+export function sendCodeDispatchStop(
+  worker: CodeDispatchTransport, result: Pick<CodeStopResult, 'sessionId' | 'epoch' | 'runId' | 'workerNodeId'>
+): void {
+  const connection = captureCodeDispatchConnection(worker);
+  if (!connection || connection.nodeId !== result.workerNodeId) return;
+  try {
+    worker.sendToWorker('code.abort_session', {
+      sessionId: result.sessionId, stopEpoch: result.epoch, ...(result.runId ? { runId: result.runId } : {}),
+    });
+  } catch {
+    // 未确认版本仍在，由上线和定期对账继续同步。
+  }
+}
+
+export function abortCodeDispatch(db: DbContext, worker: CodeDispatchTransport, sessionId: string, force: boolean) {
+  return withCodeSessionDispatch(db, sessionId, async () => {
+    const result = await db.withTransaction((tx) => writeCodeDispatchStop(tx, sessionId, force));
+    if (result) sendCodeDispatchStop(worker, result);
+    return result;
+  });
+}
+
+/** 同一安装重连或定时对账时，重送尚待本机确认的停止版本。 */
+export async function retryCodeDispatchStops(db: DbContext, worker: CodeDispatchTransport): Promise<void> {
+  const connection = captureCodeDispatchConnection(worker);
+  if (!connection) return;
+  const pending = await db.query<{ id: string }>(
+    `SELECT s.id FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
+      WHERE p.worker_node_id = $1 AND s.dispatch_stop_epoch > COALESCE(s.dispatch_stop_ack_epoch, 0)
+      ORDER BY s.updated_at, s.id LIMIT 50`, [connection.nodeId]
+  );
+  for (const { id } of pending) await withCodeSessionDispatch(db, id, async () => {
+    const stopped = await db.withTransaction(async (tx) => {
+      const slot = await lockCodeDispatchSlot(tx, id);
+      if (!slot || !codeStopPending(slot)) return null;
+      return { sessionId: id, epoch: codeStopEpoch(slot), runId: slot.dispatch_stop_run_id, workerNodeId: slot.worker_node_id };
+    });
+    if (stopped) sendCodeDispatchStop(worker, stopped);
+  });
+}

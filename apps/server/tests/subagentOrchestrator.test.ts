@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
+import { withCodeSessionDispatch, writeCodeDispatchStop } from '../src/services/codeDispatchState.js';
 import {
   SubagentOrchestrator,
   parseReviewerVerdict,
@@ -167,6 +168,28 @@ async function createChild(
     permissionMode,
     idempotencyKey: key,
   });
+}
+
+async function completeChild(fixture: Fixture, sessionId: string, content: string) {
+  const db = fixture.bundle.dbContext;
+  const runId = randomUUID();
+  const [result] = await db.query<{ id: string }>(
+    `INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, 'agent', $2) RETURNING id`,
+    [sessionId, content]
+  );
+  const [slot] = await db.query<{ client_msg_id: string; dispatch_seq: string }>(
+    `SELECT active_dispatch_client_msg_id AS client_msg_id, active_dispatch_seq::text AS dispatch_seq
+       FROM code_sessions WHERE id = $1`, [sessionId]
+  );
+  expect(slot.client_msg_id).toMatch(/^subagent-run:/);
+  await db.query(`INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, dispatch_seq,
+    status, terminal_seq, terminal_message_id, ended_at) VALUES ($1, $2, $3, $4, $5, 'done', 1, $6, NOW())`,
+    [sessionId, fixture.nodeId, runId, slot.client_msg_id, slot.dispatch_seq, result.id]);
+  await db.query(`UPDATE code_messages SET dispatch_run_id = $3, dispatch_close_reason = 'done'
+    WHERE code_session_id = $1 AND client_msg_id = $2`, [sessionId, slot.client_msg_id, runId]);
+  await db.query(`UPDATE code_sessions SET active_dispatch_seq = NULL, active_dispatch_client_msg_id = NULL,
+    active_run_id = NULL, status = 'idle' WHERE id = $1`, [sessionId]);
+  await fixture.orchestrator.onTurnTerminal(sessionId, 'done', slot.client_msg_id, runId, '1');
 }
 
 describe('B2-1 S2 子智能体编排', () => {
@@ -348,12 +371,7 @@ describe('B2-1 S2 子智能体编排', () => {
         [fixture.parentId]
       );
 
-      await fixture.bundle.dbContext.query(
-        `INSERT INTO code_messages (code_session_id, sender_type, content)
-         VALUES ($1, 'agent', '第一个子任务结果')`,
-        [first.childSessionId]
-      );
-      await fixture.orchestrator.onTurnTerminal(first.childSessionId, 'done');
+      await completeChild(fixture, first.childSessionId, '第一个子任务结果');
       let runs = await fixture.orchestrator.listSubagents(fixture.parentId);
       expect(runs.find((run) => run.id === first.run.id)?.status).toBe('done');
       expect(
@@ -364,12 +382,7 @@ describe('B2-1 S2 子智能体编排', () => {
         )
       ).toHaveLength(0);
 
-      await fixture.bundle.dbContext.query(
-        `INSERT INTO code_messages (code_session_id, sender_type, content)
-         VALUES ($1, 'agent', '第二个子任务结果')`,
-        [second.childSessionId]
-      );
-      await fixture.orchestrator.onTurnTerminal(second.childSessionId, 'done');
+      await completeChild(fixture, second.childSessionId, '第二个子任务结果');
       runs = await fixture.orchestrator.listSubagents(fixture.parentId);
       expect(runs.every((run) => run.status === 'done')).toBe(true);
       const wake = fixture.sent.find(
@@ -469,8 +482,8 @@ describe('B2-1 S2 子智能体编排', () => {
       await fixture.bundle.dbContext.query(
         `UPDATE code_subagent_runs
             SET status = 'running', updated_at = NOW() - INTERVAL '3 minutes'
-          WHERE id = $1`,
-        [running.run.id]
+          WHERE id IN ($1, $2)`,
+        [running.run.id, queued.run.id]
       );
       await fixture.bundle.dbContext.query(
         `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
@@ -479,6 +492,8 @@ describe('B2-1 S2 子智能体编排', () => {
       fixture.setOnline(true);
       await fixture.orchestrator.reconcile();
       runs = await fixture.orchestrator.listSubagents(fixture.parentId);
+      // 前一次派发已取得持久世代，Worker 尚未建立 runId 快照，仍走运输对账。
+      expect(runs.find((run) => run.id === queued.run.id)?.status).toBe('running');
       expect(runs.find((run) => run.id === running.run.id)?.status).toBe(
         'interrupted_offline'
       );
@@ -530,15 +545,7 @@ describe('B2-1 S2 子智能体编排', () => {
         idempotencyKey: 'review-verdict',
       });
       await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
-      await fixture.bundle.dbContext.query(
-        `INSERT INTO code_messages (code_session_id, sender_type, content)
-         VALUES ($1, 'agent', 'VERDICT: NO-GO\n需要补测试')`,
-        [reviewer.childSessionId]
-      );
-      await fixture.orchestrator.onTurnTerminal(
-        reviewer.childSessionId,
-        'done'
-      );
+      await completeChild(fixture, reviewer.childSessionId, 'VERDICT: NO-GO\n需要补测试');
       const run = (
         await fixture.orchestrator.listSubagents(fixture.parentId)
       ).find((item) => item.id === reviewer.run.id);
@@ -602,6 +609,31 @@ describe('B2-1 S2 子智能体编排', () => {
     }
   });
 
+  it('当前轮结束时已有排队追问与运行中的下层任务，会话保持空闲供追问派发', async () => {
+    const fixture = await createFixture();
+    try {
+      const child = await createChild(fixture, 'running-child-followup', 'readonly');
+      fixture.setOnline(true);
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position)
+           VALUES ($1, 'parent-followup', '先处理新的追问', 'auto', 1)`, [fixture.parentId]
+      );
+      await fixture.bundle.dbContext.query(`UPDATE code_sessions SET status = 'idle' WHERE id = $1`, [fixture.parentId]);
+      await fixture.orchestrator.onParentTurnTerminal(fixture.parentId, 'done');
+      const [session] = await fixture.bundle.dbContext.query<{ status: string }>(
+        `SELECT status FROM code_sessions WHERE id = $1`, [fixture.parentId]
+      );
+      expect(session.status).toBe('idle');
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([{ id: child.run.id, status: 'running' }]);
+      const wakes = await fixture.bundle.dbContext.query(`SELECT id FROM code_send_queue
+        WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`, [fixture.parentId]);
+      expect(wakes).toHaveLength(0);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
   it('R6/S-B12 旧轮终态不得结算已启动的新追问轮次', async () => {
     const fixture = await createFixture();
     try {
@@ -657,6 +689,40 @@ describe('B2-1 S2 子智能体编排', () => {
         [fixture.parentId]
       );
       expect(wakes[0].count).toBe('1');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('收件账本查无任务时级联结算子任务并唤醒等待中的父会话', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const created = await createChild(fixture, 'receipt-missing-child', 'readonly');
+      const db = fixture.bundle.dbContext;
+      const childMessageId = `subagent-run:${created.run.id}`;
+      await db.query(`UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`, [fixture.parentId]);
+      await db.query(`UPDATE code_sessions SET status = 'interrupted_offline', dispatch_seq = 1,
+        active_dispatch_seq = NULL, active_dispatch_client_msg_id = NULL, active_run_id = NULL,
+        dispatch_stop_epoch = 1, dispatch_stop_ack_epoch = 1, recovery_status = 'none' WHERE id = $1`,
+        [created.childSessionId]);
+      await db.query(`INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id,
+          dispatch_seq, dispatch_transport_state, dispatch_close_reason)
+        VALUES ($1, 'owner', 'child prompt', $2, 1, 'invoked', 'interrupted')`, [created.childSessionId, childMessageId]);
+      await db.query(`UPDATE code_subagent_runs SET status = 'running', started_at = NOW() WHERE id = $1`,
+        [created.run.id]);
+
+      await fixture.orchestrator.onSessionDispatchInterrupted(created.childSessionId);
+
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+        { id: created.run.id, status: 'interrupted_offline', errorReason: '本机没有该派发任务的接收记录' },
+      ]);
+      const parent = await db.query<{ status: string; wake_client_msg_id: string | null }>(
+        `SELECT status, wake_client_msg_id FROM code_sessions WHERE id = $1`, [fixture.parentId]);
+      expect(parent[0]).toMatchObject({ status: 'running', wake_client_msg_id: expect.stringMatching(/^subagent-wake:/) });
+      expect(fixture.sent).toHaveLength(1);
+      expect(fixture.sent[0]?.type).toBe('code.run_turn');
+      expect(fixture.sent[0]?.payload.clientMsgId).toBe(parent[0]?.wake_client_msg_id);
     } finally {
       await fixture.bundle.close();
     }
@@ -766,15 +832,10 @@ describe('B2-1 S2 子智能体编排', () => {
       const first = await createChild(fixture, 'batch-1', 'readonly');
       await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
       await fixture.bundle.dbContext.query(
-        `INSERT INTO code_messages (code_session_id, sender_type, content)
-         VALUES ($1, 'agent', '第一批结果')`,
-        [first.childSessionId]
-      );
-      await fixture.bundle.dbContext.query(
         `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
         [fixture.parentId]
       );
-      await fixture.orchestrator.onTurnTerminal(first.childSessionId, 'done');
+      await completeChild(fixture, first.childSessionId, '第一批结果');
       const firstWakes = await fixture.bundle.dbContext.query<{ count: string }>(
         `SELECT COUNT(*)::text AS count FROM code_messages
           WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
@@ -788,16 +849,11 @@ describe('B2-1 S2 子智能体编排', () => {
       );
       const second = await createChild(fixture, 'batch-2', 'readonly');
       await fixture.bundle.dbContext.query(
-        `INSERT INTO code_messages (code_session_id, sender_type, content)
-         VALUES ($1, 'agent', '第二批结果')`,
-        [second.childSessionId]
-      );
-      await fixture.bundle.dbContext.query(
         `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
         [fixture.parentId]
       );
       await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
-      await fixture.orchestrator.onTurnTerminal(second.childSessionId, 'done');
+      await completeChild(fixture, second.childSessionId, '第二批结果');
       const secondWakes = await fixture.bundle.dbContext.query<{
         count: string;
       }>(
@@ -1071,7 +1127,7 @@ describe('B2-1 S2 子智能体编排', () => {
     }
   });
 
-  it('R7 激活事务提交后瞬间取消，会话与消息一并回滚', async () => {
+  it('P-05 子任务预占提交后取消，旧轮不会发布或发帧', async () => {
     const fixture = await createFixture();
     try {
       fixture.setOnline(true);
@@ -1080,28 +1136,22 @@ describe('B2-1 S2 子智能体编排', () => {
         `UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`,
         [fixture.parentId]
       );
-      const originalTx = fixture.bundle.dbContext.withTransaction.bind(
-        fixture.bundle.dbContext
-      );
+      const query = fixture.bundle.dbContext.query.bind(fixture.bundle.dbContext);
       let armed = true;
-      let calls = 0;
-      const txSpy = vi
-        .spyOn(fixture.bundle.dbContext, 'withTransaction')
-        .mockImplementation(async (fn) => {
-          const result = await originalTx(fn);
-          calls += 1;
-          if (armed && calls === 1) {
+      const preparation = vi.spyOn(fixture.bundle.dbContext, 'query')
+        .mockImplementation(async (sql, args) => {
+          if (armed && sql.includes('COALESCE(NULLIF(s.worktree_path') && args?.[0] === child.childSessionId) {
             armed = false;
             await fixture.orchestrator.cancelChildSession(
               child.childSessionId
             );
           }
-          return result;
+          return query(sql, args);
         });
       try {
         await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
       } finally {
-        txSpy.mockRestore();
+        preparation.mockRestore();
       }
       expect(
         fixture.sent.some(
@@ -1126,6 +1176,37 @@ describe('B2-1 S2 子智能体编排', () => {
         [child.childSessionId, `subagent-run:${child.run.id}`]
       );
       expect(messages[0].count).toBe('0');
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('P-05 父会话停止版本变化后，旧预占即使看见父会话空闲也不能发帧', async () => {
+    const fixture = await createFixture();
+    const db = fixture.bundle.dbContext;
+    try {
+      const child = await createChild(fixture, 'parent-stop-during-child-preparation', 'readonly');
+      const query = db.query.bind(db);
+      let paused = false;
+      const preparation = vi.spyOn(db, 'query').mockImplementation(async (sql, args) => {
+        if (!paused && sql.includes('COALESCE(NULLIF(s.worktree_path') && args?.[0] === child.childSessionId) {
+          paused = true;
+          await withCodeSessionDispatch(db, fixture.parentId, () => db.withTransaction(async (tx) => {
+            await writeCodeDispatchStop(tx, fixture.parentId, true);
+            await tx.query(`UPDATE code_sessions SET status = 'idle' WHERE id = $1`, [fixture.parentId]);
+          }));
+        }
+        return query(sql, args);
+      });
+      try {
+        fixture.setOnline(true);
+        await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      } finally {
+        preparation.mockRestore();
+      }
+      expect(paused).toBe(true);
+      expect(fixture.sent.filter(({ type }) => type === 'code.run_turn')).toHaveLength(0);
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([{ id: child.run.id, status: 'queued' }]);
     } finally {
       await fixture.bundle.close();
     }

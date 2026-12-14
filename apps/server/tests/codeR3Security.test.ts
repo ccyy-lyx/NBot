@@ -34,13 +34,27 @@ async function setup() {
   );
   await bundle.dbContext.query(
     `INSERT INTO code_sessions
-       (id, project_id, agent_id, title, status, permission_mode)
-     VALUES ($1, $2, 'codex', 'R3', 'running', 'approval')`,
+       (id, project_id, agent_id, title, status, permission_mode, active_run_id)
+     VALUES ($1, $2, 'codex', 'R3', 'running', 'approval', 'r3-security-run')`,
     [sessionId, projectId]
   );
+  await bundle.dbContext.query(
+    `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id)
+       VALUES ($1, $2, 'r3-security-run')`, [sessionId, nodeId]
+  );
   const hub = bundle.workerHub as unknown as {
+    online: boolean;
+    connectionState: string;
+    nodeId: string;
+    nodeKey: string;
+    socket: { readyState: number; send(raw: string): void; close(...args: unknown[]): void };
     handleCodeStream(payload: Record<string, unknown>): Promise<void>;
   };
+  hub.online = true;
+  hub.connectionState = 'online';
+  hub.nodeId = nodeId;
+  hub.nodeKey = 'primary-pc';
+  hub.socket = { readyState: 1, send: () => undefined, close: () => undefined };
   return { bundle, sessionId, hub };
 }
 
@@ -176,6 +190,7 @@ describe('R3 出站与 Provider 安全', () => {
       };
       await hub.handleCodeStream({
         sessionId,
+        runId: 'r3-security-run',
         eventId: 'r3-tool-1',
         kind: 'tool_call',
         content: '调用工具',
@@ -196,6 +211,7 @@ describe('R3 出站与 Provider 安全', () => {
       });
       await hub.handleCodeStream({
         sessionId,
+        runId: 'r3-security-run',
         eventId: 'r3-done-1',
         kind: 'done',
         content: '完成',
@@ -239,6 +255,7 @@ describe('R3 出站与 Provider 安全', () => {
     try {
       await hub.handleCodeStream({
         sessionId,
+        runId: 'r3-security-run',
         eventId: 'r3-big-1',
         kind: 'tool_call',
         content: '长内容',
@@ -256,6 +273,7 @@ describe('R3 出站与 Provider 安全', () => {
       });
       await hub.handleCodeStream({
         sessionId,
+        runId: 'r3-security-run',
         eventId: 'r3-big-done',
         kind: 'done',
         content: '完成',

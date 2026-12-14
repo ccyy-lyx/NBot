@@ -10,6 +10,7 @@ import type { DbContext, DbTx } from '../src/db/index.js';
 
 interface HubInternals {
   nodeId: string | null;
+  receiptStoreId: string | null;
   online: boolean;
   socket: {
     readyState: number;
@@ -65,6 +66,7 @@ async function setup(loggerStream?: PassThrough) {
   const hub = bundle.workerHub as unknown as HubInternals;
   hub.nodeId = nodeId;
   hub.online = true;
+  hub.receiptStoreId = randomUUID();
   hub.socket = {
     readyState: 1,
     close: () => undefined,
@@ -78,7 +80,45 @@ async function setup(loggerStream?: PassThrough) {
       }
     },
   };
+  // 测试 Worker 从实际收到的运行帧回显身份，既有 runId 始终沿用首次对应的输入。
+  const runs = new Map<string, Record<string, unknown>>();
+  const echoIdentity = (payload: Record<string, unknown>) => {
+    const key = `${String(payload.sessionId)}:${String(payload.runId)}`;
+    const known = runs.get(key);
+    const delivered = [...sent].reverse().find(({ type, payload: frame }) => type === 'code.run_turn' &&
+      frame.sessionId === payload.sessionId && (!payload.clientMsgId || frame.clientMsgId === payload.clientMsgId));
+    const identity = known ?? delivered?.payload;
+    if (!identity) return payload;
+    if (!known) runs.set(key, identity);
+    return { clientMsgId: identity.clientMsgId, dispatchSeq: identity.dispatchSeq,
+      receiptStoreId: identity.receiptStoreId, leaseToken: identity.leaseToken, ...payload };
+  };
+  const stream = hub.handleCodeStream.bind(hub);
+  hub.handleCodeStream = async (payload) => {
+    await stream(echoIdentity(payload));
+    if (bundle.workerHub.hooks.onTurnTerminal && ['done', 'error'].includes(String(payload.kind))) {
+      await waitFor(async () => {
+        const pending = await bundle.dbContext.query(`SELECT id FROM code_turn_runs
+          WHERE code_session_id = $1 AND run_id = $2 AND terminal_seq IS NOT NULL AND terminal_processed_at IS NULL`,
+        [payload.sessionId, payload.runId]);
+        return pending.length === 0;
+      });
+    }
+  };
+  const ack = hub.handleQueueAck.bind(hub);
+  hub.handleQueueAck = (payload) => ack(echoIdentity(payload));
   return { bundle, auth, nodeId, projectId, parentId, hub, sent };
+}
+
+async function publishFixture(db: DbContext, sessionId: string, clientMsgId: string, seq: number, runId: string | null = null) {
+  await db.query(`INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id, dispatch_seq,
+      dispatch_transport_state, dispatch_run_id, dispatch_stop_epoch)
+    VALUES ($1, 'owner', 'fixture input', $2, $3, 'invoked', $4, 0)
+    ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO UPDATE
+      SET dispatch_seq = $3, dispatch_transport_state = 'invoked', dispatch_run_id = $4, dispatch_stop_epoch = 0`,
+  [sessionId, clientMsgId, seq, runId]);
+  await db.query(`UPDATE code_sessions SET status = 'running', dispatch_seq = $3, active_dispatch_seq = $3,
+    active_dispatch_client_msg_id = $2, active_run_id = $4 WHERE id = $1`, [sessionId, clientMsgId, seq, runId]);
 }
 
 async function waitFor<T>(
@@ -266,28 +306,20 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       });
       expect(queued.statusCode).toBe(201);
       await bundle.dbContext.query("UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1", [parentId]);
-      // 终态已落库，先让追问领取，再放行首轮的异步编排回调。
-      const terminalHook = bundle.workerHub.hooks.onTurnTerminal!;
-      bundle.workerHub.hooks.onTurnTerminal = undefined;
-      try {
-        await hub.handleCodeStream({
-          sessionId: child.childSessionId, eventId: 'r8-r3-first-done', runId: 'r8-r3-first', kind: 'done',
-        });
-      } finally {
-        bundle.workerHub.hooks.onTurnTerminal = terminalHook;
-      }
-      expect(await bundle.codeSendDispatcher.dispatchNext(child.childSessionId)).toBe('dispatched');
-      const follow = sent.find(({ type, payload }) => type === 'code.run_turn' && payload.clientMsgId === 'r8-r3-follow');
-      expect(follow?.payload.leaseToken).toEqual(expect.any(String));
+      await hub.handleCodeStream({
+        sessionId: child.childSessionId, eventId: 'r8-r3-first-done', runId: 'r8-r3-first', kind: 'done',
+      });
+      const follow = await waitFor(() => sent.find(({ type, payload }) =>
+        type === 'code.run_turn' && payload.clientMsgId === 'r8-r3-follow'));
+      expect(follow.payload.leaseToken).toEqual(expect.any(String));
       await hub.handleQueueAck({
         sessionId: child.childSessionId, clientMsgId: 'r8-r3-follow',
-        runId: 'r8-r3-second', leaseToken: follow?.payload.leaseToken,
+        runId: 'r8-r3-second', leaseToken: follow.payload.leaseToken,
       });
-      await terminalHook(child.childSessionId, 'done', null, 'r8-r3-first');
       expect(await bundle.subagentOrchestrator.listSubagents(child.childSessionId))
         .toMatchObject([{ id: grandchild.run.id, status: 'running' }]);
       // 等真实终态回调跑完，避免靠后台轮询猜测编排是否已收口。
-      const settled = vi.fn(terminalHook);
+      const settled = vi.fn(bundle.workerHub.hooks.onTurnTerminal!);
       bundle.workerHub.hooks.onTurnTerminal = settled;
       await hub.handleCodeStream({
         sessionId: child.childSessionId, clientMsgId: 'r8-r3-follow', eventId: 'r8-r3-follow-failed',
@@ -297,7 +329,9 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       await settled.mock.results[0]?.value;
       expect(await bundle.subagentOrchestrator.listSubagents(child.childSessionId))
         .toMatchObject([{ id: grandchild.run.id, status: 'canceled' }]);
-      expect(sent).toContainEqual({ type: 'code.abort_session', payload: { sessionId: grandchild.childSessionId } });
+      expect(sent).toContainEqual({ type: 'code.abort_session', payload: {
+        sessionId: grandchild.childSessionId, stopEpoch: '1',
+      } });
       const [canceled] = await bundle.dbContext.query<{ id: string; status: string; error: string }>(
         'SELECT id, status, error FROM code_send_queue WHERE code_session_id = $1', [grandchild.childSessionId]
       );
@@ -329,8 +363,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
         payload: { content: '旧轮', clientMsgId: 'queued-old' },
       })).statusCode).toBe(201);
       expect(await db.query('SELECT run_id FROM code_turn_runs WHERE code_session_id = $1', [parentId])).toEqual([]);
-      // 模拟第一次恢复已释放活动槽位，此时旧队列仍持有未确认租约。
-      await db.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
+      // 直发可以替换旧轮，独立保留旧队列尚未确认的送达记录。
       expect((await bundle.app.inject({
         method: 'POST', url: `${url}/messages`, headers: auth,
         payload: { content: '新轮', clientMsgId: 'direct-new' },
@@ -349,7 +382,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
 
       await hub.handleCodeStream({ sessionId: parentId, clientMsgId: 'queued-old', runId: 'old-run',
         eventId: 'old-first-late', kind: 'text', content: '旧轮首帧迟到' });
-      expect((await bundle.codeSendDispatcher.reconcileSweep(Date.now() + 120_000)).sent).toBe(1);
+      await bundle.codeSendDispatcher.reconcileSweep(Date.now() + 120_000);
       expect(await db.query(`SELECT s.status, s.active_run_id, q.status AS queue_status, q.lease_token, q.run_id
         FROM code_sessions s JOIN code_send_queue q ON q.code_session_id = s.id WHERE s.id = $1`, [parentId]))
         .toEqual([{ status: 'idle', active_run_id: null, queue_status: 'sent', lease_token: null, run_id: 'old-run' }]);
@@ -374,7 +407,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       let sqlError: unknown;
       const fault = vi.spyOn(db, 'withTransaction').mockImplementation((fn) => transact((tx) => {
         const query: DbTx['query'] = async (sql, params) => {
-          if (!sqlError && sql.includes('SELECT run_id, status FROM code_turn_runs')) {
+          if (!sqlError && sql.includes("status = 'sending'") && sql.includes('lease_version = $3 FOR UPDATE')) {
             try {
               await tx.query('SELECT 1 / 0');
             } catch (error) {
@@ -402,10 +435,9 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       })).statusCode).toBe(201);
       expect(await db.query(`SELECT client_msg_id FROM code_messages WHERE code_session_id = $1
         ORDER BY created_at`, [parentId])).toEqual([{ client_msg_id: 'queue-a' }, { client_msg_id: 'direct-b' }]);
-      bundle.workerHub.hooks.onTurnTerminal = undefined;
       await hub.handleCodeStream({ sessionId: parentId, clientMsgId: 'direct-b', runId: 'direct-run',
         eventId: 'direct-done', kind: 'done' });
-      expect(await bundle.codeSendDispatcher.dispatchNext(parentId)).toBe('dispatched');
+      await waitFor(() => sent.some(({ type, payload }) => type === 'code.run_turn' && payload.clientMsgId === 'queue-a'));
       const frames = sent.filter(({ type }) => type === 'code.run_turn');
       expect(frames.map(({ payload }) => payload.clientMsgId)).toEqual(['direct-b', 'queue-a']);
       const turn = { sessionId: parentId, clientMsgId: 'queue-a', runId: 'queue-run' };
@@ -423,14 +455,18 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
   });
 
   it('R8 派发世代迁移可重复执行，历史租约与运行快照仍可结算', async () => {
-    const { bundle, parentId, hub } = await setup();
+    const { bundle, parentId, hub, nodeId } = await setup();
     try {
       const db = bundle.dbContext;
+      hub.receiptStoreId = null;
       await db.query(`INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id)
         VALUES ($1, 'owner', '历史输入', 'legacy-input')`, [parentId]);
       await db.query(`INSERT INTO code_send_queue
         (code_session_id, client_msg_id, content, workflow_skill, position, status, lease_token)
         VALUES ($1, 'legacy-input', '历史输入', 'auto', 1, 'sending', 'legacy-lease')`, [parentId]);
+      await db.query(`INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, status)
+        VALUES ($1, $2, 'legacy-run', 'legacy-input', 'running')`, [parentId, nodeId]);
+      await db.query("UPDATE code_sessions SET active_run_id = 'legacy-run' WHERE id = $1", [parentId]);
       await hub.handleCodeStream({ sessionId: parentId, clientMsgId: 'legacy-input', runId: 'legacy-run',
         eventId: 'legacy-progress', kind: 'text', content: '历史进度' });
 
@@ -462,11 +498,13 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
          VALUES ($1, 'r8-r3-head', '首项', 'auto', 1, 2), ($1, 'r8-r3-next', '次项', 'auto', 2, 0)`, [parentId]
       );
       const db = bundle.dbContext;
+      await db.query(`INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id, dispatch_transport_state)
+        VALUES ($1, 'owner', '首项', 'r8-r3-head', 'unstarted')`, [parentId]);
       const withTransaction = db.withTransaction.bind(db);
       let sqlError: unknown;
       const injectError: DbContext['withTransaction'] = (fn) => withTransaction((tx) => {
         const query: DbTx['query'] = async (sql, params) => {
-          if (!sqlError && sql.includes('SELECT run_id, status FROM code_turn_runs') && params?.[0] === parentId) {
+          if (!sqlError && sql.includes("status = 'sending'") && sql.includes('lease_version = $3 FOR UPDATE')) {
             try {
               await tx.query('SELECT 1 / 0');
             } catch (error) {
@@ -512,21 +550,30 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       expect(queued.statusCode).toBe(201);
       const oldRun = { sessionId: parentId, clientMsgId: 'r8-r3-old-input', runId: 'r8-r3-old-run' };
       await hub.handleCodeStream({ ...oldRun, eventId: 'r8-r3-old-progress', kind: 'text', content: '旧轮进度' });
-      // 模拟恢复后释放旧活动槽位，但旧发送租约尚未收到回执。
-      await bundle.dbContext.query("UPDATE code_sessions SET active_run_id = NULL, status = 'running' WHERE id = $1", [parentId]);
-      const newRun = { sessionId: parentId, runId: 'r8-r3-new-run' };
+      const replacement = await bundle.app.inject({
+        method: 'POST', url: `/api/v1/code/sessions/${parentId}/messages`, headers: auth,
+        payload: { content: '接管旧轮', clientMsgId: 'r8-r3-replacement' },
+      });
+      expect(replacement.statusCode).toBe(201);
+      const newRun = { sessionId: parentId, clientMsgId: 'r8-r3-replacement', runId: 'r8-r3-new-run' };
       await hub.handleCodeStream({ ...newRun, eventId: 'r8-r3-new-progress', kind: 'text', content: '新轮接管' });
       if (scenario === 'terminal') {
         await hub.handleCodeStream({ ...newRun, eventId: 'r8-r3-new-done', kind: 'done' });
       } else {
-        // 恢复路径可释放活动槽位而没有应用 done/error 事件。
-        await bundle.dbContext.query("UPDATE code_sessions SET active_run_id = NULL, status = 'idle' WHERE id = $1", [parentId]);
+        await bundle.dbContext.query(`UPDATE code_sessions SET status = 'interrupted_offline', recovery_status = 'pending',
+          external_session_ref = 'recovery-fixture' WHERE id = $1`, [parentId]);
+        vi.spyOn(bundle.workerHub, 'callWorkerRpc').mockResolvedValue({ status: 'recovered' });
+        const recovery = await bundle.app.inject({ method: 'POST',
+          url: `/api/v1/code/sessions/${parentId}/recovery/retry`, headers: auth });
+        expect(recovery.json().data.status).toBe('recovered');
       }
       await hub.handleCodeStream({ ...oldRun, eventId: 'r8-r3-old-late-progress', kind: 'text', content: '旧轮迟到进度' });
       expect(await bundle.dbContext.query(
         `SELECT last_seq FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2`, [parentId, oldRun.runId]
-      )).toEqual([{ last_seq: scenario === 'terminal' ? 4 : 3 }]);
-      expect((await bundle.codeSendDispatcher.reconcileSweep(Date.now() + 120_000)).sent).toBe(1);
+      )).toEqual([{ last_seq: 1 }]);
+      expect(await bundle.dbContext.query(`SELECT id FROM code_session_events WHERE code_session_id = $1
+        AND event_id = 'r8-r3-old-late-progress'`, [parentId])).toEqual([]);
+      await bundle.codeSendDispatcher.reconcileSweep(Date.now() + 120_000);
       expect(await bundle.dbContext.query(
         `SELECT q.status, q.lease_token, q.run_id, s.status AS session_status, s.active_run_id
            FROM code_send_queue q JOIN code_sessions s ON s.id = q.code_session_id WHERE s.id = $1`, [parentId]
@@ -539,7 +586,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       });
       expect(next.statusCode).toBe(201);
       expect(sent.filter(({ type }) => type === 'code.run_turn').map(({ payload }) => payload.clientMsgId))
-        .toEqual(['r8-r3-old-input', 'r8-r3-next-after-old']);
+        .toEqual(['r8-r3-old-input', 'r8-r3-replacement', 'r8-r3-next-after-old']);
     } finally {
       await bundle.close();
     }
@@ -555,7 +602,12 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       });
       expect(earlier.statusCode).toBe(201);
       // 恢复释放活动槽位，先前 Worker 的第一帧还没到，新追问已取得发送租约。
-      await bundle.dbContext.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
+      await bundle.dbContext.query(`UPDATE code_sessions SET status = 'interrupted_offline', recovery_status = 'pending',
+        external_session_ref = 'recovery-fixture' WHERE id = $1`, [parentId]);
+      vi.spyOn(bundle.workerHub, 'callWorkerRpc').mockResolvedValue({ status: 'recovered' });
+      const recovery = await bundle.app.inject({ method: 'POST',
+        url: `/api/v1/code/sessions/${parentId}/recovery/retry`, headers: auth });
+      expect(recovery.json().data.status).toBe('recovered');
       const follow = await bundle.app.inject({
         method: 'POST', url: `/api/v1/code/sessions/${parentId}/send-queue`, headers: auth,
         payload: { content: '新追问', clientMsgId: 'r8-r3-new-input' },
@@ -588,6 +640,15 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
          VALUES ($1, 'subagent-wake:r8-r2-head', '首批', 'auto', 1, 2),
                 ($1, 'subagent-wake:r8-r2-next', '次批', 'auto', 2, 0)`, [parentId]
       );
+      const headId = 'subagent-wake:r8-r2-head';
+      if (scenario === 'terminal') {
+        await publishFixture(bundle.dbContext, parentId, headId, 1);
+        await bundle.dbContext.query(`UPDATE code_messages SET dispatch_receipt_store_id = $3
+          WHERE code_session_id = $1 AND client_msg_id = $2`, [parentId, headId, hub.receiptStoreId]);
+      } else {
+        await bundle.dbContext.query(`INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id,
+          dispatch_transport_state) VALUES ($1, 'owner', '首批', $2, 'unstarted')`, [parentId, headId]);
+      }
       const original = bundle.dbContext.query.bind(bundle.dbContext);
       let injected = false;
       let ready: ReturnType<typeof vi.spyOn> | undefined;
@@ -596,7 +657,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
           injected = true;
           if (scenario === 'terminal') {
             await hub.handleCodeStream({
-              sessionId: parentId, clientMsgId: 'subagent-wake:r8-r2-head',
+              sessionId: parentId, clientMsgId: headId, dispatchSeq: '1',
               eventId: 'r8-r2-late-terminal', runId: 'r8-r2-first', kind: 'done', content: '首批完成',
             });
           } else {
@@ -673,26 +734,30 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
   it.each(['occupied', 'waiting_subagent'] as const)('R8 二轮无法绑定回执时保留租约与 sending（%s）', async (scenario) => {
     const { bundle, parentId, hub } = await setup();
     try {
+      await publishFixture(bundle.dbContext, parentId, 'r8-r2-follow', 1);
       await bundle.dbContext.query(
         'UPDATE code_sessions SET status = $2, active_run_id = $3 WHERE id = $1',
         [parentId, scenario === 'occupied' ? 'running' : 'waiting_subagent', scenario === 'occupied' ? 'existing-run' : null]
       );
       await bundle.dbContext.query(
-        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, status, lease_token)
-         VALUES ($1, 'r8-r2-follow', '追问', 'auto', 1, 'sending', 'lease-follow')`, [parentId]
+        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, status,
+            lease_token, lease_mode, lease_transport_state)
+         VALUES ($1, 'r8-r2-follow', '追问', 'auto', 1, 'sending', 'lease-follow', 'run', 'invoked')`, [parentId]
       );
-      await expect(hub.handleQueueAck({
+      const failedAck = {
         sessionId: parentId, clientMsgId: 'r8-r2-follow', runId: 'another-run', leaseToken: 'lease-follow',
-      })).rejects.toThrow('无法绑定活动轮次');
+        dispatchSeq: '1', receiptStoreId: hub.receiptStoreId,
+      };
+      await hub.handleQueueAck(failedAck);
       expect(await bundle.dbContext.query(
         `SELECT status, lease_token, run_id FROM code_send_queue WHERE code_session_id = $1`, [parentId]
       )).toEqual([{ status: 'sending', lease_token: 'lease-follow', run_id: null }]);
       expect(await bundle.dbContext.query('SELECT run_id FROM code_turn_runs WHERE code_session_id = $1', [parentId])).toEqual([]);
       if (scenario === 'waiting_subagent') {
-        await bundle.dbContext.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
+        await bundle.dbContext.query("UPDATE code_sessions SET status = 'running' WHERE id = $1", [parentId]);
       }
       await hub.handleQueueAck({
-        sessionId: parentId, clientMsgId: 'r8-r2-follow', runId: 'existing-run', leaseToken: 'lease-follow',
+        ...failedAck, runId: 'existing-run',
       });
       expect(await bundle.dbContext.query('SELECT status FROM code_send_queue WHERE code_session_id = $1', [parentId]))
         .toEqual([{ status: 'sent' }]);
@@ -712,21 +777,26 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
         parentSessionId: child.childSessionId, prompt: '孙任务', permissionMode: 'readonly', idempotencyKey: 'r8-r2-grandchild',
       });
       await bundle.subagentOrchestrator.dispatchReadyChildren(child.childSessionId);
+      await publishFixture(bundle.dbContext, child.childSessionId, 'r8-r2-nested-follow', 2);
       await bundle.dbContext.query(
-        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, status)
-         VALUES ($1, 'r8-r2-nested-follow', '追问', 'auto', 1, 'sending')`, [child.childSessionId]
+        `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, status,
+            lease_token, lease_mode, lease_transport_state)
+         VALUES ($1, 'r8-r2-nested-follow', '追问', 'auto', 1, 'sending', 'nested-lease', 'run', 'invoked')`, [child.childSessionId]
       );
-      await hub.handleQueueAck({ sessionId: child.childSessionId, clientMsgId: 'r8-r2-nested-follow', runId: 'new-follow' });
+      const follow = { sessionId: child.childSessionId, clientMsgId: 'r8-r2-nested-follow', runId: 'new-follow',
+        dispatchSeq: '2', leaseToken: 'nested-lease', receiptStoreId: hub.receiptStoreId };
+      await hub.handleQueueAck(follow);
       await bundle.subagentOrchestrator.onParentTurnTerminal(child.childSessionId, 'error', 'old-terminal');
       expect(await bundle.subagentOrchestrator.listSubagents(child.childSessionId))
         .toMatchObject([{ id: grandchild.run.id, status: 'running' }]);
       await bundle.subagentOrchestrator.onParentTurnTerminal(child.childSessionId, 'done', 'old-terminal');
-      await bundle.subagentOrchestrator.onTurnTerminal(grandchild.childSessionId, 'done');
+      await hub.handleCodeStream({ sessionId: grandchild.childSessionId, runId: 'grandchild-run',
+        eventId: 'r8-r2-nested-done', kind: 'done', content: '孙任务完成' });
       expect(await bundle.dbContext.query(
         'SELECT status, active_run_id, wake_client_msg_id FROM code_sessions WHERE id = $1', [child.childSessionId]
       )).toEqual([{ status: 'running', active_run_id: 'new-follow', wake_client_msg_id: null }]);
       await hub.handleCodeStream({
-        sessionId: child.childSessionId, eventId: 'r8-r2-follow-done', runId: 'new-follow', kind: 'done', content: '追问完成',
+        ...follow, eventId: 'r8-r2-follow-done', kind: 'done', content: '追问完成',
       });
       await waitFor(async () => (await bundle.dbContext.query<{ wake_client_msg_id: string | null }>(
         'SELECT wake_client_msg_id FROM code_sessions WHERE id = $1', [child.childSessionId]
@@ -763,10 +833,10 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
   it('R8 二轮已结束快照的回队项结清后继续发送次批', async () => {
     const { bundle, parentId, hub, sent } = await setup();
     try {
-      await bundle.dbContext.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
+      await publishFixture(bundle.dbContext, parentId, 'r8-r2-snapshot', 1);
       await hub.handleCodeStream({
         sessionId: parentId, clientMsgId: 'r8-r2-snapshot', eventId: 'r8-r2-snapshot-done',
-        runId: 'r8-r2-stored', kind: 'done', content: '首批已完成',
+        runId: 'r8-r2-stored', dispatchSeq: '1', kind: 'done', content: '首批已完成',
       });
       await bundle.dbContext.query(
         `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position, attempts)
@@ -774,6 +844,9 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       );
       await bundle.codeSendDispatcher.dispatchNext(parentId);
       await waitFor(() => sent.find(({ type }) => type === 'code.run_turn'));
+      expect(await bundle.dbContext.query(`SELECT status, run_id FROM code_send_queue
+        WHERE code_session_id = $1 AND client_msg_id = 'r8-r2-snapshot'`, [parentId]))
+        .toEqual([{ status: 'sent', run_id: 'r8-r2-stored' }]);
       expect(sent.filter(({ type }) => type === 'code.run_turn').map(({ payload }) => payload.clientMsgId))
         .toEqual(['r8-r2-next-snapshot']);
     } finally {
@@ -781,29 +854,23 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
     }
   });
 
-  it('R8 二轮租约对账不能把无法绑定的运行快照标成 sent', async () => {
-    const { bundle, parentId, hub } = await setup();
+  it('R8 二轮租约对账能结清确切历史快照且不替换活动轮', async () => {
+    const { bundle, parentId, nodeId } = await setup();
     try {
       await bundle.dbContext.query("UPDATE code_sessions SET active_run_id = 'active-other-run' WHERE id = $1", [parentId]);
       await bundle.dbContext.query(
         `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill,
-            position, status, lease_token, last_attempt_at)
-         VALUES ($1, 'r8-r2-unbound', '追问', 'auto', 1, 'sending', 'old-lease', NOW() - INTERVAL '3 minutes')`,
+            position, status, lease_token, last_attempt_at, run_id)
+         VALUES ($1, 'r8-r2-unbound', '追问', 'auto', 1, 'sending', 'old-lease', NOW() - INTERVAL '3 minutes', 'r8-r2-unbound-run')`,
         [parentId]
       );
-      await hub.handleCodeStream({
-        sessionId: parentId, clientMsgId: 'r8-r2-unbound', eventId: 'r8-r2-out-of-order-event',
-        runId: 'r8-r2-unbound-run', kind: 'text', content: '在途诊断',
-      });
-      await bundle.codeSendDispatcher.reconcileSweep();
-      expect(await bundle.dbContext.query('SELECT status, lease_token FROM code_send_queue WHERE code_session_id = $1', [parentId]))
-        .toEqual([{ status: 'sending', lease_token: 'old-lease' }]);
-      await bundle.dbContext.query("UPDATE code_sessions SET status = 'idle', active_run_id = NULL WHERE id = $1", [parentId]);
+      await bundle.dbContext.query(`INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, status)
+        VALUES ($1, $2, 'r8-r2-unbound-run', 'r8-r2-unbound', 'running')`, [parentId, nodeId]);
       await bundle.codeSendDispatcher.reconcileSweep();
       expect(await bundle.dbContext.query(
         `SELECT q.status, s.active_run_id FROM code_send_queue q JOIN code_sessions s ON s.id = q.code_session_id WHERE s.id = $1`,
         [parentId]
-      )).toEqual([{ status: 'sent', active_run_id: 'r8-r2-unbound-run' }]);
+      )).toEqual([{ status: 'sent', active_run_id: 'active-other-run' }]);
     } finally {
       await bundle.close();
     }
@@ -822,8 +889,11 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
         await hub.handleCodeStream({
           sessionId: child.childSessionId, eventId: 'r8-r2-old-error', runId: 'r8-r2-old', kind: 'error', content: '旧错误',
         });
+        // 预置跨版本遗留的更新轮，检查延迟旧钩子不能结算它。
+        await publishFixture(bundle.dbContext, child.childSessionId, 'r8-r2-new-input', 2);
         await hub.handleCodeStream({
-          sessionId: child.childSessionId, eventId: 'r8-r2-new-done', runId: 'r8-r2-new', kind: 'done', content: '新追问完成',
+          sessionId: child.childSessionId, clientMsgId: 'r8-r2-new-input', dispatchSeq: '2',
+          eventId: 'r8-r2-new-done', runId: 'r8-r2-new', kind: 'done', content: '新追问完成',
         });
         await hook?.(child.childSessionId, 'error', null, 'r8-r2-old');
         expect(await bundle.subagentOrchestrator.listSubagents(parentId))
@@ -839,7 +909,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
     }
   });
 
-  it('R8 二轮发送异常回队时返回 202，并附带已落库的输入', async () => {
+  it('R8 二轮传输结果不确定时返回 202，并附带已落库的输入', async () => {
     const { bundle, auth, parentId, hub } = await setup();
     try {
       await bundle.dbContext.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
@@ -847,17 +917,21 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
         `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position)
          VALUES ($1, 'r8-r2-send-fail', '待发送输入', 'auto', 1)`, [parentId]
       );
-      hub.socket!.send = () => { throw new Error('模拟传输失败'); };
+      const send = hub.socket!.send;
+      hub.socket!.send = (raw) => {
+        send(raw);
+        throw new Error('模拟已调用传输但未收到确认');
+      };
       const response = await bundle.app.inject({
         method: 'POST', url: `/api/v1/code/sessions/${parentId}/messages`, headers: auth,
         payload: { clientMsgId: 'r8-r2-send-fail', content: '待发送输入' },
       });
       expect(response.statusCode).toBe(202);
       expect(response.json().data).toMatchObject({
-        queued: true, clientMsgId: 'r8-r2-send-fail', queueStatus: 'queued', message: { content: '待发送输入' },
+        queued: true, clientMsgId: 'r8-r2-send-fail', queueStatus: 'sending', message: { content: '待发送输入' },
       });
       expect(response.json().data).not.toHaveProperty('deduplicated');
-      hub.socket!.send = () => undefined;
+      hub.socket!.send = send;
       const sending = await bundle.app.inject({
         method: 'POST', url: `/api/v1/code/sessions/${parentId}/messages`, headers: auth,
         payload: { clientMsgId: 'r8-r2-send-fail', content: '待发送输入' },
@@ -925,10 +999,12 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
         idempotencyKey: 'r8-follow-ack',
       });
       await bundle.subagentOrchestrator.dispatchReadyChildren(parentId);
+      await publishFixture(bundle.dbContext, child.childSessionId, 'r8-follow', 2);
       await bundle.dbContext.query(
         `INSERT INTO code_send_queue
-           (code_session_id, client_msg_id, content, workflow_skill, status, position)
-         VALUES ($1, 'r8-follow', '追问', 'auto', 'sending', 1)`,
+           (code_session_id, client_msg_id, content, workflow_skill, status, position,
+            lease_token, lease_mode, lease_transport_state)
+         VALUES ($1, 'r8-follow', '追问', 'auto', 'sending', 1, 'follow-lease', 'run', 'invoked')`,
         [child.childSessionId]
       );
       await bundle.dbContext.exec(`
@@ -948,6 +1024,9 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
         sessionId: child.childSessionId,
         clientMsgId: 'r8-follow',
         runId: 'r8-follow-run',
+        dispatchSeq: '2',
+        leaseToken: 'follow-lease',
+        receiptStoreId: hub.receiptStoreId,
       };
       await expect(hub.handleQueueAck(ack)).rejects.toThrow('模拟活动轮次写入失败');
       const queueState = () => bundle.dbContext.query<{
@@ -1361,10 +1440,8 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
 
       // 第一批尚未回执，重连时即使会话已回到 idle，也不能越过它发送第二批。
       hub.online = false;
-      await bundle.dbContext.query(
-        `UPDATE code_sessions SET status = 'idle' WHERE id = $1`,
-        [parentId]
-      );
+      expect(await bundle.dbContext.query(`SELECT active_dispatch_client_msg_id FROM code_sessions WHERE id = $1`, [parentId]))
+        .toEqual([{ active_dispatch_client_msg_id: rows[0]!.client_msg_id }]);
       hub.online = true;
       await hub.reconcileWorkerConnection(hub.socket!);
       const wakeFrames = () => sent.filter(
@@ -1418,7 +1495,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
   it('R8 租约回队后收到首批终态，只补派下一批', async () => {
     const { bundle, parentId, hub, sent } = await setup();
     try {
-      await bundle.dbContext.query("UPDATE code_sessions SET status = 'idle' WHERE id = $1", [parentId]);
+      await publishFixture(bundle.dbContext, parentId, 'subagent-wake:r8-retry', 1);
       await bundle.dbContext.query(
         `INSERT INTO code_send_queue
            (code_session_id, client_msg_id, content, workflow_skill, position, attempts)
@@ -1431,6 +1508,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
         clientMsgId: 'subagent-wake:r8-retry',
         eventId: 'r8-wake-after-requeue',
         runId: 'r8-requeued-run',
+        dispatchSeq: '1',
         kind: 'done',
         content: '首批已完成',
       });
@@ -1457,16 +1535,12 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       ].entries()) {
         const clientMsgId = `r5-agy-${index}`;
         const runId = `r5-agy-run-${index}`;
-        await bundle.dbContext.query(
-          `UPDATE code_sessions SET status = 'running', active_run_id = NULL
-            WHERE id = $1`,
-          [parentId]
-        );
+        await publishFixture(bundle.dbContext, parentId, clientMsgId, index + 1);
         await bundle.dbContext.query(
           `INSERT INTO code_send_queue
              (code_session_id, client_msg_id, content, workflow_skill, status,
-              position, attempts, lease_token)
-           VALUES ($1, $2, 'agy 内容', 'auto', 'sending', $3, 1, $4)`,
+              position, attempts, lease_token, lease_mode, lease_transport_state)
+           VALUES ($1, $2, 'agy 内容', 'auto', 'sending', $3, 1, $4, 'run', 'invoked')`,
           [parentId, clientMsgId, index + 1, `lease-${index}`]
         );
         await hub.handleQueueAck({
@@ -1474,6 +1548,8 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
           clientMsgId,
           runId,
           leaseToken: `lease-${index}`,
+          dispatchSeq: String(index + 1),
+          receiptStoreId: hub.receiptStoreId,
         });
         await hub.handleCodeStream({
           sessionId: parentId,
@@ -1482,6 +1558,7 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
           content: terminal.kind === 'done' ? '完成' : '排队失败',
           runId,
           clientMsgId,
+          dispatchSeq: String(index + 1),
           payload: { code: terminal.code, agentId: 'agy' },
         });
         const rows = await bundle.dbContext.query<{

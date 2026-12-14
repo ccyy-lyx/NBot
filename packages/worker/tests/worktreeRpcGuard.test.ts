@@ -94,13 +94,13 @@ describe('R2 Worker worktree RPC 路径守卫', () => {
     const internals = client as unknown as {
       removingWorktrees: Set<string>;
       normalizeWorktreePath(value: string): string;
-      handleRunTurn(payload: Record<string, unknown>): Promise<void>;
+      acceptRunTurn(sessionId: string, payload: Record<string, unknown>): Promise<void>;
       resumeSessionForRecovery(
         params: Record<string, unknown>
       ): Promise<{ status: string; reason?: string }>;
     };
     internals.removingWorktrees.add(internals.normalizeWorktreePath(valid));
-    await internals.handleRunTurn({
+    await internals.acceptRunTurn(sessionId, {
       sessionId,
       agentId: 'codex',
       cwd: valid,

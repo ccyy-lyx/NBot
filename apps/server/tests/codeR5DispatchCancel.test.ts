@@ -116,7 +116,7 @@ describe('R5/E-B09 构造载荷窗口取消', () => {
         `SELECT status FROM code_sessions WHERE id = $1`,
         [child.childSessionId]
       );
-      expect(rows[0].status).toBe('idle');
+      expect(rows[0].status).toBe('aborted');
       const runs = await bundle.dbContext.query<{ status: string }>(
         `SELECT status FROM code_subagent_runs WHERE child_session_id = $1`,
         [child.childSessionId]

@@ -42,6 +42,7 @@ import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { scanContextFiles } from './runtime/contextFiles.js';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
 import { ProcessRegistry } from './runtime/processRegistry.js';
+import { DispatchReceiptStore, readDispatchVersion, type DispatchReceipt } from './runtime/dispatchReceiptStore.js';
 import {
   createWorktree,
   getWorktreeStatus,
@@ -80,6 +81,7 @@ import {
 import type {
   AgentEvent,
   AgentRuntime,
+  AgentSession,
   ApprovalDecisionInput,
   NativeApprovalRequest,
   NativeQuestionRequest,
@@ -198,6 +200,18 @@ interface HubIncomingMessage {
   payload?: Record<string, unknown>;
 }
 
+interface TurnExecution {
+  runId: string;
+  controller: AbortController;
+  finished: Promise<void>;
+}
+
+interface TurnIdentity {
+  runId: string;
+  clientMsgId?: string;
+  dispatchSeq?: string;
+}
+
 /** 按 NBot 决议选择 provider 原生选项；保留 optionId，不伪造 */
 function pickNativeOptionId(
   options: Array<{ kind: string; label: string; optionId: string }>,
@@ -234,6 +248,15 @@ export class WorkerClient {
   /** M1 S10：本安装持久身份，随 hello 上报给 Hub */
   private readonly installId: string;
   private readonly activeTurns = new Map<string, AbortController>();
+  private readonly runningBySession = new Map<string, Set<TurnExecution>>();
+  private readonly dispatchCommands = new Map<string, Promise<void>>();
+  private readonly stoppingEpochs = new Map<string, string>();
+  private readonly pendingStopWrites = new Map<string, string>();
+  private readonly recoveringSessions = new Map<string, Promise<void>>();
+  private readonly sessionIdentities = new Map<string, { identity: TurnIdentity; canStart: () => boolean }>();
+  private readonly dispatchReceipts: DispatchReceiptStore;
+  /** 同进程活跃轮及近期终态由流重放收口。 */
+  private readonly completedDispatchRuns = new Set<string>();
   /** R5：会话当前工作目录，供 worktree.remove 复核本机占用 */
   private readonly sessionCwds = new Map<string, string>();
   /** R6：正在删除的隔离目录（规范化路径），与派活/恢复/入队互斥 */
@@ -290,6 +313,7 @@ export class WorkerClient {
       isolatedTestHome ??
       path.join(os.homedir(), '.nbot');
     this.installId = options.installId?.trim() || loadOrCreateInstallId(nbotHome);
+    this.dispatchReceipts = new DispatchReceiptStore(nbotHome, this.installId);
     this.processRegistry = new ProcessRegistry({
       nbotHome,
       installId: this.installId,
@@ -320,6 +344,7 @@ export class WorkerClient {
         this.sessionProjects.delete(sessionId);
         this.sessionPermissionModes.delete(sessionId);
         this.sessionCwds.delete(sessionId);
+        this.sessionIdentities.delete(sessionId);
         this.registeredPids.delete(sessionId);
         void this.processRegistry.remove(sessionId);
         this.approvalGate.clearSessionPolicy(sessionId);
@@ -503,11 +528,26 @@ export class WorkerClient {
     // B2-4：先对账本安装遗留的原生进程，再接受新派活
     await this.processRegistry.load();
     const recovered = await this.processRegistry.reconcile();
+    await this.dispatchReceipts.load();
+    const processEntries = await this.processRegistry.list();
+    for (const blocked of this.dispatchReceipts.getBlockedCleanups()) {
+      this.blockedSessions.add(blocked.sessionId);
+      if (!blocked.registered || blocked.pid === null) continue;
+      const row = processEntries.find((entry) => entry.sessionId === blocked.sessionId);
+      if (!recovered.failed.includes(blocked.sessionId) &&
+          (recovered.stopped.includes(blocked.sessionId) || !row)) {
+        await this.dispatchReceipts.confirmCleanup(blocked.sessionId);
+        this.blockedSessions.delete(blocked.sessionId);
+      }
+    }
     if (recovered.failed.length > 0) {
       // R1：旧进程停止失败必须阻断该会话恢复，不能只写日志后继续上线
       for (const sessionId of recovered.failed) {
         this.blockedSessions.add(sessionId);
       }
+    }
+    for (const entry of await this.processRegistry.list()) {
+      if (entry.installId === this.installId) this.blockedSessions.add(entry.sessionId);
     }
     if (recovered.stopped.length > 0 || recovered.failed.length > 0) {
       console.warn(
@@ -581,7 +621,7 @@ export class WorkerClient {
     await this.sessionManager.closeAll('worker stopped');
     // 只移除本 Worker 注册的会话，避免误删同机其他实例的记录
     for (const sessionId of this.registeredPids.keys()) {
-      await this.processRegistry.remove(sessionId).catch(() => undefined);
+      if (!this.blockedSessions.has(sessionId)) await this.processRegistry.remove(sessionId).catch(() => undefined);
     }
     this.registeredPids.clear();
     this.options.onDisconnectCleanup?.();
@@ -708,12 +748,17 @@ export class WorkerClient {
 
   public sendRaw(msg: Record<string, unknown>, allowBuffer = true): boolean {
     const key = allowBuffer ? this.persistentKey(msg) : null;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (key && (msg.type === 'code.stream' || !this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+      this.bufferPersistent(msg, key);
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
       if (key) this.bufferPersistent(msg, key);
       return false;
     }
-    this.ws.send(JSON.stringify(msg));
-    return true;
   }
 
   /** 只有会改变会话事实的帧才需要断线补发；心跳/RPC 不缓存 */
@@ -733,7 +778,7 @@ export class WorkerClient {
       return `${type}:${String(payload.sessionId ?? '')}:${String(payload.reqId ?? '')}`;
     }
     if (type === 'code.session_ref') {
-      return `${type}:${String(payload.sessionId ?? '')}`;
+      return `${type}:${String(payload.sessionId ?? '')}:${String(payload.runId ?? '')}`;
     }
     return null;
   }
@@ -753,14 +798,27 @@ export class WorkerClient {
     const frames = this.replayBuffer.splice(0);
     this.replayKeys.clear();
     for (let i = 0; i < frames.length; i += 1) {
-      if (!this.sendRaw(frames[i], false)) {
+      const frame = frames[i];
+      if (!this.sendRaw(frame, false)) {
         for (let j = i; j < frames.length; j += 1) {
           const key = this.persistentKey(frames[j]);
           if (key) this.bufferPersistent(frames[j], key);
         }
         break;
       }
+      if (frame.type === 'code.stream') {
+        const key = this.persistentKey(frame);
+        if (key) this.bufferPersistent(frame, key);
+      }
     }
+  }
+
+  private ackStream(payload: Record<string, unknown>): void {
+    if (typeof payload.sessionId !== 'string' || typeof payload.eventId !== 'string') return;
+    const key = this.persistentKey({ type: 'code.stream', payload });
+    if (!key || !this.replayKeys.delete(key)) return;
+    const index = this.replayBuffer.findIndex((frame) => this.persistentKey(frame) === key);
+    if (index >= 0) this.replayBuffer.splice(index, 1);
   }
 
   private abortAllActiveTurns(): void {
@@ -802,6 +860,8 @@ export class WorkerClient {
             token: this.options.workerToken,
             nodeKey: this.options.nodeKey,
             installId: this.installId,
+            dispatchProtocol: 1,
+            receiptStoreId: this.dispatchReceipts.id,
             hostname: os.hostname(),
             platform: process.platform,
             agents: this.lastAgentsStatus ?? {},
@@ -820,9 +880,12 @@ export class WorkerClient {
       });
 
       ws.on('message', (data) => {
+        if (this.ws !== ws || this.stopped) return;
         try {
           const parsed = JSON.parse(String(data)) as HubIncomingMessage;
-          void this.handleHubMessage(parsed);
+          void this.handleHubMessage(parsed, ws).catch((error: unknown) => {
+            console.warn('[worker] 接收或停止状态保存失败，等待 Hub 对账', error instanceof Error ? error.name : 'Error');
+          });
         } catch {
           // 忽略非 JSON 帧
         }
@@ -921,7 +984,8 @@ export class WorkerClient {
     content: string,
     extra?: Record<string, unknown>,
     turnId?: string,
-    clientMsgId?: string
+    clientMsgId?: string,
+    dispatchSeq?: string
   ): void {
     this.sendRaw({
       type: 'code.stream',
@@ -934,6 +998,7 @@ export class WorkerClient {
         content,
         ...(turnId ? { runId: turnId } : {}),
         ...(clientMsgId ? { clientMsgId } : {}),
+        ...(dispatchSeq ? { dispatchSeq } : {}),
         payload: {
           code,
           agentId: 'agy',
@@ -949,7 +1014,9 @@ export class WorkerClient {
     sessionId: string,
     clientMsgId: string,
     runId: string,
-    leaseToken: string | null
+    leaseToken: string | null,
+    dispatchSeq?: string,
+    interrupted = false
   ): void {
     this.sendRaw({
       type: 'code.queue_ack',
@@ -958,6 +1025,8 @@ export class WorkerClient {
         clientMsgId,
         runId,
         ...(leaseToken ? { leaseToken } : {}),
+        ...(dispatchSeq ? { dispatchSeq, receiptStoreId: this.dispatchReceipts.id } : {}),
+        ...(interrupted ? { interrupted: true } : {}),
       },
     });
   }
@@ -968,7 +1037,8 @@ export class WorkerClient {
     runId: string,
     content: string,
     clientMsgId?: string,
-    code?: string
+    code?: string,
+    dispatchSeq?: string
   ): void {
     this.sendRaw({
       type: 'code.stream',
@@ -979,11 +1049,54 @@ export class WorkerClient {
         content,
         runId,
         ...(clientMsgId ? { clientMsgId } : {}),
+        ...(dispatchSeq ? { dispatchSeq } : {}),
         ...(code
           ? { payload: { code, ...(clientMsgId ? { clientMsgId } : {}) } }
           : {}),
       },
     });
+  }
+
+  private rememberCompletedDispatch(runId: string): void {
+    this.completedDispatchRuns.add(runId);
+    if (this.completedDispatchRuns.size > 500) {
+      const first = this.completedDispatchRuns.values().next().value;
+      if (first) this.completedDispatchRuns.delete(first);
+    }
+  }
+
+  private sendDispatchReceipt(receipt: DispatchReceipt, leaseToken: string | null): void {
+    const { sessionId, clientMsgId, runId, dispatchSeq } = receipt;
+    const live = [...(this.runningBySession.get(sessionId) ?? [])].some((turn) => turn.runId === runId) ||
+      [...this.agentTurnQueues.values()].some((queue) => queue.some((item) => item.sessionId === sessionId && item.turnId === runId));
+    const interrupted = !live && !this.blockedSessions.has(sessionId) && !this.completedDispatchRuns.has(runId);
+    this.sendQueueAck(sessionId, clientMsgId, runId, leaseToken, dispatchSeq, interrupted);
+  }
+
+  private async handleReceiptProbe(payload: Record<string, unknown>): Promise<void> {
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+    const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId : '';
+    const leaseToken = typeof payload.leaseToken === 'string' ? payload.leaseToken : '';
+    const dispatchSeq = readDispatchVersion(payload.dispatchSeq);
+    if (!sessionId || !clientMsgId || (payload.dispatchSeq != null && dispatchSeq === null) ||
+        (payload.receiptStoreId !== undefined && payload.receiptStoreId !== this.dispatchReceipts.id)) return;
+    const receipt = await this.dispatchReceipts.probe(sessionId, clientMsgId, dispatchSeq);
+    if (receipt) {
+      this.sendDispatchReceipt(receipt, leaseToken || null);
+      return;
+    }
+    this.sendRaw({ type: 'code.queue_receipt_result', payload: {
+      sessionId, clientMsgId, receiptStoreId: this.dispatchReceipts.id, found: false,
+      ...(leaseToken ? { leaseToken } : {}),
+      ...(dispatchSeq ? { dispatchSeq } : {}),
+    } });
+  }
+
+  private canStartTurn(sessionId: string, payload: Record<string, unknown>, signal?: AbortSignal): boolean {
+    if (this.stopped || signal?.aborted || this.stoppingEpochs.has(sessionId) || this.pendingStopWrites.has(sessionId)) return false;
+    const { stopEpoch, stopAckEpoch } = this.dispatchReceipts.getStop(sessionId);
+    const requestedEpoch = readDispatchVersion(payload.stopEpoch);
+    return stopEpoch === stopAckEpoch && (requestedEpoch ?? '0') === stopEpoch;
   }
 
   /** R1：去重表只保留最近 500 条，避免长期运行无限增长 */
@@ -1006,6 +1119,8 @@ export class WorkerClient {
     code: string,
     content: string
   ): void {
+    const dispatchSeq = readDispatchVersion(item.payload.dispatchSeq);
+    if (dispatchSeq) this.rememberCompletedDispatch(item.turnId);
     this.sendRaw({
       type: 'code.stream',
       payload: {
@@ -1015,6 +1130,7 @@ export class WorkerClient {
         content,
         runId: item.turnId,
         ...(item.clientMsgId ? { clientMsgId: item.clientMsgId } : {}),
+        ...(dispatchSeq ? { dispatchSeq } : {}),
         payload: {
           code,
           agentId: 'agy',
@@ -1034,7 +1150,8 @@ export class WorkerClient {
         `排队第 ${index + 1} 位`,
         { position: index + 1, queueLength: queue.length },
         item.turnId,
-        item.clientMsgId ?? undefined
+        item.clientMsgId ?? undefined,
+        readDispatchVersion(item.payload.dispatchSeq) ?? undefined
       );
     });
   }
@@ -1112,6 +1229,12 @@ export class WorkerClient {
       if (taken.expired.length > 0) this.reportQueuePositions(agentId);
       return;
     }
+    if (!this.canStartTurn(item.sessionId, item.payload)) {
+      this.sendAgentQueueTerminal(item, 'TURN_ABORTED', '任务已被用户中止');
+      this.reportQueuePositions(agentId);
+      this.pumpAgentQueue(agentId);
+      return;
+    }
     if (
       !acquireAgentTurn(
         this.agentActiveSessions,
@@ -1133,7 +1256,8 @@ export class WorkerClient {
       '前面的 agy 任务已结束，开始执行。',
       undefined,
       item.turnId,
-      item.clientMsgId ?? undefined
+      item.clientMsgId ?? undefined,
+      readDispatchVersion(item.payload.dispatchSeq) ?? undefined
     );
     void this.handleRunTurn(item.payload, {
       fromQueue: true,
@@ -1173,10 +1297,94 @@ export class WorkerClient {
           '排队已取消。',
           undefined,
           item.turnId,
-          item.clientMsgId ?? undefined
+          item.clientMsgId ?? undefined,
+          readDispatchVersion(item.payload.dispatchSeq) ?? undefined
         );
+        if (readDispatchVersion(item.payload.dispatchSeq)) {
+          this.sendAgentQueueTerminal(item, 'TURN_ABORTED', '任务已被用户中止');
+        }
       }
       this.reportQueuePositions(agentId);
+    }
+  }
+
+  private cancelSessionWaiters(sessionId: string): void {
+    this.approvalGate.rejectBySession(sessionId);
+    this.approvalGate.clearSessionPolicy(sessionId);
+    this.sessionProjects.delete(sessionId);
+    this.sessionPermissionModes.delete(sessionId);
+    this.sessionIdentities.delete(sessionId);
+    this.rejectPendingQuestions(sessionId);
+    this.abortSessionRun(sessionId);
+  }
+
+  private sendStopAck(sessionId: string, epoch: string, runId?: string): void {
+    this.sendRaw({ type: 'code.abort_ack', payload: {
+      sessionId, stopEpoch: epoch, receiptStoreId: this.dispatchReceipts.id, ...(runId ? { runId } : {}),
+    } });
+  }
+
+  private async stopVersionedSession(payload: Record<string, unknown>, stopEpoch: string): Promise<void> {
+    const sessionId = String(payload.sessionId ?? '');
+    const requestedRun = typeof payload.runId === 'string' ? payload.runId : undefined;
+    const local = this.dispatchReceipts.getStop(sessionId);
+    const pending = this.pendingStopWrites.get(sessionId);
+    if (BigInt(stopEpoch) < BigInt(pending ?? local.stopEpoch)) return;
+    if (stopEpoch === local.stopAckEpoch) {
+      this.sendStopAck(sessionId, stopEpoch, local.stopRunId ?? requestedRun);
+      return;
+    }
+    if (this.stoppingEpochs.get(sessionId) === stopEpoch) return;
+    // 先拦截启动。磁盘写入失败时保留此门，下次收到同版本仍可重试。
+    this.pendingStopWrites.set(sessionId, stopEpoch);
+    const activeRun = [...(this.runningBySession.get(sessionId) ?? [])].at(-1)?.runId;
+    const outcome = await this.dispatchReceipts.beginStop(sessionId, stopEpoch, requestedRun ?? activeRun);
+    this.pendingStopWrites.delete(sessionId);
+    if (outcome.status === 'stale') return;
+    if (outcome.status === 'confirmed') {
+      this.sendStopAck(sessionId, stopEpoch, outcome.runId);
+      return;
+    }
+    this.stoppingEpochs.set(sessionId, stopEpoch);
+    const turns = [...(this.runningBySession.get(sessionId) ?? [])];
+    const target = outcome.runId ?? turns.at(-1)?.runId;
+    for (const turn of turns) turn.controller.abort();
+    this.cancelSessionWaiters(sessionId);
+    const cancel = this.sessionManager.cancel(sessionId);
+    void this.finishVersionedStop(sessionId, stopEpoch, requestedRun ?? target, turns, cancel).catch(() => {
+      this.blockedSessions.add(sessionId);
+    }).finally(() => {
+      if (this.stoppingEpochs.get(sessionId) === stopEpoch) this.stoppingEpochs.delete(sessionId);
+    });
+  }
+
+  private async finishVersionedStop(
+    sessionId: string, epoch: string, runId: string | undefined, turns: TurnExecution[], cancel: Promise<void>
+  ): Promise<void> {
+    const preparation = this.recoveringSessions.get(sessionId);
+    const results = await Promise.allSettled([cancel, ...turns.map((turn) => turn.finished), preparation]);
+    if (results.some((result) => result.status === 'rejected') || this.blockedSessions.has(sessionId)) {
+      this.blockedSessions.add(sessionId);
+      return;
+    }
+    if (!await this.dispatchReceipts.confirmStop(sessionId, epoch)) return;
+    if (this.stoppingEpochs.get(sessionId) === epoch) this.stoppingEpochs.delete(sessionId);
+    this.sendStopAck(sessionId, epoch, runId);
+  }
+
+  /** 同会话按接收顺序登记起跑、查询及停止，不持锁等待助手或清理。 */
+  private async runDispatchCommand(sessionId: string, socket: WebSocket | undefined, fn: () => Promise<void>): Promise<void> {
+    const previous = this.dispatchCommands.get(sessionId) ?? Promise.resolve();
+    const command = previous.then(() => {
+      if (this.stopped || (socket && this.ws !== socket)) return;
+      return fn();
+    });
+    const tail = command.catch(() => undefined);
+    this.dispatchCommands.set(sessionId, tail);
+    try {
+      await command;
+    } finally {
+      if (this.dispatchCommands.get(sessionId) === tail) this.dispatchCommands.delete(sessionId);
     }
   }
 
@@ -1213,9 +1421,28 @@ export class WorkerClient {
     }, delay);
   }
 
-  private async handleHubMessage(msg: HubIncomingMessage): Promise<void> {
-    if (msg.type === 'code.run_turn' && msg.payload) {
-      await this.handleRunTurn(msg.payload);
+  private async handleHubMessage(msg: HubIncomingMessage, socket?: WebSocket): Promise<void> {
+    const payload = msg.payload;
+    if (payload && msg.type === 'code.stream_ack') {
+      this.ackStream(payload);
+      return;
+    }
+    if (payload && (msg.type === 'code.run_turn' || msg.type === 'code.queue_receipt_probe' || msg.type === 'code.abort_session')) {
+      const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+      if (!sessionId) return;
+      await this.runDispatchCommand(sessionId, socket, async () => {
+        if (msg.type === 'code.run_turn') {
+          await this.acceptRunTurn(sessionId, payload, socket);
+        } else if (msg.type === 'code.queue_receipt_probe') {
+          await this.handleReceiptProbe(payload);
+        } else if (payload.stopEpoch === undefined) {
+          this.cancelSessionWaiters(sessionId);
+          void this.sessionManager.cancel(sessionId).catch(() => undefined);
+        } else {
+          const stopEpoch = readDispatchVersion(payload.stopEpoch);
+          if (stopEpoch) await this.stopVersionedSession(payload, stopEpoch);
+        }
+      });
       return;
     }
 
@@ -1254,24 +1481,11 @@ export class WorkerClient {
       return;
     }
 
-    if (msg.type === 'code.abort_session' && msg.payload) {
-      const sessionId = String(msg.payload.sessionId ?? '');
-      // 同步清理该会话的挂起审批与在途子进程，确保已中止任务绝无可能再被批准改盘
-      this.approvalGate.rejectBySession(sessionId);
-      this.approvalGate.clearSessionPolicy(sessionId);
-      this.sessionProjects.delete(sessionId);
-      this.sessionPermissionModes.delete(sessionId);
-      this.rejectPendingQuestions(sessionId);
-      this.abortSessionRun(sessionId);
-      void this.sessionManager.cancel(sessionId);
-      return;
-    }
-
     if (msg.type === 'code.approval_decision' && msg.payload) {
       const sessionId = String(msg.payload.sessionId ?? '');
       const workerReqId = String(msg.payload.workerReqId ?? '');
       const decision = msg.payload.decision as ApprovalDecision;
-      this.approvalGate.resolveDecision(workerReqId, decision);
+      const resolved = this.approvalGate.resolveDecision(workerReqId, decision);
       this.sendRaw({
         type: 'code.approval_ack',
         payload: {
@@ -1281,7 +1495,7 @@ export class WorkerClient {
         },
       });
       this.options.onApprovalDecision?.({ sessionId, workerReqId, decision });
-      if (decision === 'abort') {
+      if (resolved && decision === 'abort') {
         this.approvalGate.rejectBySession(sessionId);
         this.approvalGate.clearSessionPolicy(sessionId);
         this.sessionProjects.delete(sessionId);
@@ -1298,10 +1512,47 @@ export class WorkerClient {
     }
   }
 
+  /** 在启动或进入本机队列前保存接收身份。重发只回原身份。 */
+  private async acceptRunTurn(sessionId: string, payload: Record<string, unknown>, socket?: WebSocket): Promise<void> {
+    const clientMsgId =
+      typeof payload.clientMsgId === 'string' && payload.clientMsgId.trim()
+        ? payload.clientMsgId.trim()
+        : '';
+    if (clientMsgId.includes('\0') || clientMsgId.length > 64) return;
+    const leaseToken = typeof payload.leaseToken === 'string' ? payload.leaseToken.trim() || null : null;
+    const turnId = randomUUID();
+    if (payload.dispatchSeq !== undefined) {
+      const dispatchSeq = readDispatchVersion(payload.dispatchSeq);
+      const stopEpoch = readDispatchVersion(payload.stopEpoch);
+      if (!dispatchSeq || dispatchSeq === '0' || !stopEpoch || !clientMsgId || typeof payload.receiptStoreId !== 'string') return;
+      const receipt = await this.dispatchReceipts.accept({ sessionId, clientMsgId, dispatchSeq, stopEpoch, runId: turnId }, payload.receiptStoreId);
+      if (!receipt || this.stopped || (socket && this.ws !== socket)) return;
+      if (!receipt.first) {
+        this.sendDispatchReceipt(receipt.receipt, leaseToken);
+        return;
+      }
+      this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken, dispatchSeq);
+    } else {
+      if (!this.canStartTurn(sessionId, payload)) return;
+      if (clientMsgId) {
+        const key = `${sessionId}:${clientMsgId}`;
+        const acceptedRunId = this.acceptedQueueMessages.get(key);
+        if (acceptedRunId) {
+          this.sendQueueAck(sessionId, clientMsgId, acceptedRunId, leaseToken);
+          return;
+        }
+        this.acceptedQueueMessages.set(key, turnId);
+        this.trimAcceptedQueueMessages();
+        this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken);
+      }
+    }
+    void this.handleRunTurn({ ...payload, clientMsgId }, { turnId }).catch(() => undefined);
+  }
+
   /** 执行单次 Code 会话派活（按 sessionId 独立运行，允许同目录多会话并行互不阻塞） */
   private async handleRunTurn(
     payload: Record<string, unknown>,
-    options?: { fromQueue?: boolean; turnId?: string }
+    options: { fromQueue?: boolean; turnId: string }
   ): Promise<void> {
     const sessionId = String(payload.sessionId ?? '');
     const agentId = payload.agentId as CodeAgentId;
@@ -1313,62 +1564,39 @@ export class WorkerClient {
     const mcpPolicy = readMcpPolicy(payload.mcpPolicy);
     const modelOptions = readModelOptions(payload.modelOptions);
     const projectId = String(payload.projectId ?? '');
-    if (projectId) this.sessionProjects.set(sessionId, projectId);
     const workloadCwd = String(payload.cwd ?? '');
-    if (workloadCwd) this.sessionCwds.set(sessionId, workloadCwd);
-    const turnId = options?.turnId ?? randomUUID();
-    const clientMsgId =
-      typeof payload.clientMsgId === 'string' && payload.clientMsgId.trim()
-        ? payload.clientMsgId.trim()
-        : '';
-    const leaseToken =
-      typeof payload.leaseToken === 'string' && payload.leaseToken.trim()
-        ? payload.leaseToken.trim()
-        : null;
+    const { turnId } = options;
+    const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId : '';
+    const dispatchSeq = readDispatchVersion(payload.dispatchSeq) ?? undefined;
+    const identity = { runId: turnId, ...(clientMsgId ? { clientMsgId } : {}), ...(dispatchSeq ? { dispatchSeq } : {}) };
+    const rejectTurn = (content: string, code: string) => {
+      if (dispatchSeq) this.rememberCompletedDispatch(turnId);
+      if (clientMsgId) this.sendTurnTerminal(sessionId, turnId, content, clientMsgId, code, dispatchSeq);
+      if (options.fromQueue && releaseAgentTurn(this.agentActiveSessions, String(agentId), turnId)) {
+        this.reportAgentIdle([{ agentId: String(agentId), sessionId }]);
+        this.pumpAgentQueue(String(agentId));
+      }
+    };
+    if (!this.canStartTurn(sessionId, payload)) {
+      rejectTurn('任务已被用户中止', 'TURN_ABORTED');
+      return;
+    }
     // R6/S-B16：目标目录正在删除时立即拒绝，先回执再发终态，避免 Hub 无限重派。
     if (workloadCwd && this.isWorktreeRemovalInProgress(workloadCwd)) {
-      if (clientMsgId) {
-        this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken);
-        this.sendTurnTerminal(
-          sessionId,
-          turnId,
-          '未执行：隔离目录正在清理，请稍后重新发送。',
-          clientMsgId,
-          'WORKTREE_REMOVING'
-        );
-      }
+      rejectTurn('未执行：隔离目录正在清理，请稍后重新发送。', 'WORKTREE_REMOVING');
       return;
     }
     // R1：旧进程未确认退出时阻断该会话，绝不带着不确定状态继续执行/恢复
     if (this.blockedSessions.has(sessionId)) {
-      if (clientMsgId) {
-        // 先回执收口 Hub 队列项，再发终态说明，避免反复重派同一阻塞任务
-        this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken);
-        this.sendTurnTerminal(
-          sessionId,
-          turnId,
-          '未执行：上次遗留的外部助手进程尚未确认退出，请先处理恢复阻断后重试。',
-          clientMsgId,
-          'RECOVERY_BLOCKED'
-        );
-      }
+      rejectTurn('未执行：上次遗留的外部助手进程尚未确认退出，请先处理恢复阻断后重试。', 'RECOVERY_BLOCKED');
       return;
     }
-    // R1：同一 clientMsgId 重发只补回执，绝不重复执行（本地队列推进除外）
-    if (clientMsgId && !options?.fromQueue) {
-      const dedupeKey = `${sessionId}:${clientMsgId}`;
-      const acceptedRunId = this.acceptedQueueMessages.get(dedupeKey);
-      if (acceptedRunId) {
-        this.sendQueueAck(sessionId, clientMsgId, acceptedRunId, leaseToken);
-        return;
-      }
-      this.acceptedQueueMessages.set(dedupeKey, turnId);
-      this.trimAcceptedQueueMessages();
+    if (this.recoveringSessions.has(sessionId)) {
+      rejectTurn('未执行：原生会话仍在恢复，请稍后重试。', 'RECOVERY_BLOCKED');
+      return;
     }
-    // B2-5：收到派活立即回执（含各执行通道），表示 Worker 已接收并开始排队/执行
-    if (clientMsgId) {
-      this.sendQueueAck(sessionId, clientMsgId, turnId, leaseToken);
-    }
+    if (projectId) this.sessionProjects.set(sessionId, projectId);
+    if (workloadCwd) this.sessionCwds.set(sessionId, workloadCwd);
     if (!options?.fromQueue) {
       if (
         !acquireAgentTurn(
@@ -1400,14 +1628,38 @@ export class WorkerClient {
 
     // 若同 session 已有旧轮次或旧挂起审批，先彻底中止旧轮次；绝不锁同目录的其他 session
     this.approvalGate.rejectBySession(sessionId);
+    this.rejectPendingQuestions(sessionId);
+    const running = this.runningBySession.get(sessionId) ?? new Set<TurnExecution>();
+    const olderTurns = [...running];
     const prev = this.activeTurns.get(sessionId);
-    if (prev) {
-      prev.abort();
-    }
+    prev?.abort();
     const controller = new AbortController();
     this.activeTurns.set(sessionId, controller);
+    let finished!: () => void;
+    const completion = new Promise<void>((resolve) => { finished = resolve; });
+    const execution = { runId: turnId, controller, finished: completion };
+    running.add(execution);
+    this.runningBySession.set(sessionId, running);
+    const canStart = () => this.canStartTurn(sessionId, payload, controller.signal);
+    if (dispatchSeq) this.sessionIdentities.set(sessionId, { identity, canStart });
 
+    let terminalSent = false;
+    let nativeTurn = false;
     try {
+      if (olderTurns.length) {
+        await this.sessionManager.cancel(sessionId);
+        await Promise.all(olderTurns.map((turn) => turn.finished));
+      }
+      if (!canStart()) return;
+      if (dispatchSeq) {
+        for (const [queuedAgent, queue] of this.agentTurnQueues) {
+          const old = cancelQueuedAgentTurns(queue, sessionId);
+          if (!old.removed.length) continue;
+          this.agentTurnQueues.set(queuedAgent, old.queue);
+          for (const item of old.removed) this.sendAgentQueueTerminal(item, 'TURN_ABORTED', '任务已被新轮次接替');
+          this.reportQueuePositions(queuedAgent);
+        }
+      }
       const safeCwd = this.pathGuard.assertAuthorized(cwd);
       const adapter = this.adapters[agentId];
       if (!adapter) {
@@ -1443,12 +1695,14 @@ export class WorkerClient {
           ready: false,
           reason: err instanceof Error ? err.message : String(err),
         }));
+        if (!canStart()) return;
         if (!nativeStatus.ready) {
           // 原生通道不可用时显式标记回退，绝不静默；随后走旧 ACP/CLI 路径
           this.sendRaw({
             type: 'code.stream',
             payload: {
               sessionId,
+              ...identity,
               eventId: `fallback-${sessionId}-${Date.now()}`,
               kind: 'status',
               content: `原生通道不可用，已回退到 ACP/CLI：${
@@ -1466,6 +1720,7 @@ export class WorkerClient {
         }
       }
       if (nativeRuntime) {
+        nativeTurn = true;
         await this.runNativeTurn(nativeRuntime, {
           sessionId,
           cwd: safeCwd,
@@ -1481,12 +1736,8 @@ export class WorkerClient {
           ),
           permissionMode:
             this.sessionPermissionModes.get(sessionId) ?? 'approval',
-          clientMsgId:
-            typeof payload.clientMsgId === 'string'
-              ? payload.clientMsgId
-              : undefined,
           // R1：回执、事件与运行快照共用同一轮次标识
-          runId: turnId,
+          ...identity,
           model:
             typeof payload.model === 'string' ? payload.model : undefined,
           reasoningEffort:
@@ -1502,6 +1753,7 @@ export class WorkerClient {
             ? (payload.attachments as TurnInput['attachments'])
             : [],
           signal: controller.signal,
+          canStart,
         });
         return;
       }
@@ -1511,10 +1763,12 @@ export class WorkerClient {
       let legacyEventSeq = 0;
 
       const effectiveApprovalHandler: SensitiveOpHandler =
-        this.options.requestApproval ??
-        (async (op) => {
+        async (op) => {
+          if (!canStart()) return 'abort';
+          if (this.options.requestApproval) return this.options.requestApproval(op);
           const result = await this.approvalGate.requestAndApply({
             sessionId: op.sessionId,
+            ...identity,
             cwd: safeCwd,
             actionType: op.actionType,
             targetPath: op.targetPath,
@@ -1523,7 +1777,7 @@ export class WorkerClient {
             applyFileChangeOnApprove: op.applyFileChangeOnApprove,
           });
           return result.decision;
-        });
+        };
 
       for await (const ev of adapter.runTurn({
         sessionId,
@@ -1540,6 +1794,7 @@ export class WorkerClient {
         }
         if (ev.kind === 'done') {
           emittedDone = true;
+          terminalSent = true;
           this.sendRaw({
             type: 'code.stream',
             payload: {
@@ -1547,8 +1802,7 @@ export class WorkerClient {
               eventId: `done-${turnId}`,
               kind: 'done',
               content: ev.content || accumulatedText,
-              runId: turnId,
-              ...(clientMsgId ? { clientMsgId } : {}),
+              ...identity,
               externalSessionRef: ev.externalSessionRef,
             },
           });
@@ -1563,14 +1817,14 @@ export class WorkerClient {
               content: ev.content,
               targetPath: ev.targetPath,
               diffText: ev.diffText,
-              runId: turnId,
-              ...(clientMsgId ? { clientMsgId } : {}),
+              ...identity,
             },
           });
         }
       }
 
       if (!emittedDone && !controller.signal.aborted) {
+        terminalSent = true;
         this.sendRaw({
           type: 'code.stream',
           payload: {
@@ -1578,13 +1832,13 @@ export class WorkerClient {
             eventId: `done-${turnId}`,
             kind: 'done',
             content: accumulatedText,
-            runId: turnId,
-            ...(clientMsgId ? { clientMsgId } : {}),
+            ...identity,
           },
         });
       }
     } catch (err) {
-      if (!controller.signal.aborted) {
+      if (canStart()) {
+        terminalSent = true;
         this.sendRaw({
           type: 'code.stream',
           payload: {
@@ -1592,12 +1846,23 @@ export class WorkerClient {
             eventId: `error-${turnId}`,
             kind: 'error',
             content: err instanceof Error ? err.message : String(err),
-            runId: turnId,
-            ...(clientMsgId ? { clientMsgId } : {}),
+            ...identity,
           },
         });
       }
     } finally {
+      if (!canStart() && !terminalSent && (nativeTurn || dispatchSeq || this.stoppingEpochs.has(sessionId))) {
+        this.sendTurnTerminal(sessionId, turnId, '任务已被用户中止', clientMsgId, 'TURN_ABORTED', dispatchSeq);
+      }
+      if (dispatchSeq) this.rememberCompletedDispatch(turnId);
+      const streamPrefix = `${sessionId}:${turnId}:`;
+      for (const key of this.streamOffsets.keys()) {
+        if (key.startsWith(streamPrefix)) this.streamOffsets.delete(key);
+      }
+      running.delete(execution);
+      if (this.sessionIdentities.get(sessionId)?.identity.runId === turnId) this.sessionIdentities.delete(sessionId);
+      if (running.size === 0) this.runningBySession.delete(sessionId);
+      finished();
       if (this.activeTurns.get(sessionId) === controller) {
         this.activeTurns.delete(sessionId);
       }
@@ -1648,6 +1913,12 @@ export class WorkerClient {
     if (!sessionId || !cwd) {
       return { status: 'failed', reason: '缺少 sessionId/cwd' };
     }
+    const stopEpoch = readDispatchVersion(params.stopEpoch);
+    const canResume = () => (params.stopEpoch === undefined || stopEpoch !== null) && this.canStartTurn(sessionId, params);
+    if (!canResume()) return { status: 'blocked', reason: '本机停止尚未同步，暂不能恢复' };
+    if (this.recoveringSessions.has(sessionId) || this.runningBySession.has(sessionId)) {
+      return { status: 'blocked', reason: '本机会话仍在处理，暂不能恢复' };
+    }
     // R1：旧进程停止失败时阻断恢复，直到进程确认退出
     if (this.blockedSessions.has(sessionId)) {
       return {
@@ -1685,6 +1956,10 @@ export class WorkerClient {
       };
     }
     // R7/S-B16：账号查询等待期间可能已开始清理，启动会话前再核对并登记恢复占用。
+    if (!canResume()) return { status: 'blocked', reason: '本机停止尚未同步，暂不能恢复' };
+    if (this.recoveringSessions.has(sessionId) || this.runningBySession.has(sessionId)) {
+      return { status: 'blocked', reason: '本机会话仍在处理，暂不能恢复' };
+    }
     if (this.isWorktreeRemovalInProgress(recoveryCwd)) {
       return { status: 'failed', reason: '隔离目录正在清理，暂不能恢复' };
     }
@@ -1721,14 +1996,16 @@ export class WorkerClient {
         this.options.hubWsUrl
       ),
       attachmentsDir: this.attachmentStore.rootDir,
-      onExternalRef: (ref) => {
-        this.sendRaw({
-          type: 'code.session_ref',
-          payload: { sessionId, externalSessionRef: ref },
-        });
-      },
     };
     this.enterRecoveringCwd(recoveryCwd);
+    let releaseRecovery!: () => void;
+    const recoveryCompletion = new Promise<void>((resolve) => { releaseRecovery = resolve; });
+    this.recoveringSessions.set(sessionId, recoveryCompletion);
+    const release = () => {
+      if (this.recoveringSessions.get(sessionId) === recoveryCompletion) this.recoveringSessions.delete(sessionId);
+      this.leaveRecoveringCwd(recoveryCwd);
+      releaseRecovery();
+    };
     const ensurePromise = this.sessionManager.ensure(
       runtime,
       options,
@@ -1740,6 +2017,10 @@ export class WorkerClient {
         ensurePromise,
         this.options.recoveryTimeoutMs ?? 90_000
       );
+      if (!canResume()) {
+        await this.closeInterruptedPreparation(sessionId, session, recoveryCwd);
+        return { status: 'blocked', reason: '恢复期间会话已停止' };
+      }
       await this.processRegistry.register({
         sessionId,
         runtimeKind: runtime.runtimeKind,
@@ -1749,6 +2030,10 @@ export class WorkerClient {
         accountFingerprint: accountHash,
       });
       this.registeredPids.set(sessionId, session.processId ?? null);
+      if (!canResume()) {
+        await this.closeInterruptedPreparation(sessionId, session, recoveryCwd);
+        return { status: 'blocked', reason: '恢复期间会话已停止' };
+      }
       // R1：恢复成功后解除阻断
       this.blockedSessions.delete(sessionId);
       return { status: 'recovered', accountHash };
@@ -1759,20 +2044,20 @@ export class WorkerClient {
         // 超时只结束 RPC 等待，后台启动及迟到会话回收期间仍占用目录。
         releaseDeferred = true;
         void ensurePromise
-          .then(() => this.sessionManager.close(sessionId))
-          .finally(() => this.leaveRecoveringCwd(recoveryCwd))
+          .then(({ session }) => this.closeInterruptedPreparation(sessionId, session, recoveryCwd))
+          .finally(release)
           .catch(() => undefined);
       }
       return { status: 'failed', reason };
     } finally {
-      if (!releaseDeferred) this.leaveRecoveringCwd(recoveryCwd);
+      if (!releaseDeferred) release();
     }
   }
 
   /** S1：原生运行时执行一轮；事件逐条上报 Hub 分配游标，审批/提问保持原生归属 */
   private async runNativeTurn(
     runtime: AgentRuntime,
-    params: {
+    params: TurnIdentity & {
       sessionId: string;
       cwd: string;
       prompt: string;
@@ -1784,18 +2069,17 @@ export class WorkerClient {
       /** B2-1：nbot-code MCP 配置；相对 URL 已在 Worker 侧补全 */
       mcpServers?: unknown[];
       permissionMode: CodePermissionMode;
-      /** M1 S14：排队消息幂等键，用于 Worker 回执 */
-      clientMsgId?: string;
-      /** R1：本次轮次标识；回执、事件、运行快照共用 */
-      runId: string;
       model?: string;
       reasoningEffort?: string;
       modelOptions?: CodeModelOptionSelection[];
       resumeRef?: string;
       attachments?: TurnInput['attachments'];
       signal: AbortSignal;
+      canStart(): boolean;
     }
   ): Promise<void> {
+    const { runId, clientMsgId, dispatchSeq } = params;
+    const identity = { runId, ...(clientMsgId ? { clientMsgId } : {}), ...(dispatchSeq ? { dispatchSeq } : {}) };
     const options: SessionOptions = {
       nbotSessionId: params.sessionId,
       cwd: params.cwd,
@@ -1809,20 +2093,25 @@ export class WorkerClient {
       mcpServers: params.mcpServers,
       attachmentsDir: this.attachmentStore.rootDir,
       onExternalRef: (ref) => {
+        const current = dispatchSeq ? this.sessionIdentities.get(params.sessionId) : { identity, canStart: params.canStart };
+        if (!current?.canStart()) return;
         // 原生会话 ID 拿到即尽早保存，Worker 重启后可续接
         this.sendRaw({
           type: 'code.session_ref',
-          payload: { sessionId: params.sessionId, externalSessionRef: ref },
+          payload: { sessionId: params.sessionId, ...current.identity, externalSessionRef: ref },
         });
       },
     };
-    const runId = params.runId;
     // B2-5：回执已在 handleRunTurn 入口统一发送，这里不再重复；该回执只表示已接收。
     const { session, rebuilt } = await this.sessionManager.ensure(
       runtime,
       options,
       params.resumeRef
     );
+    if (!params.canStart()) {
+      await this.closeInterruptedPreparation(params.sessionId, session, params.cwd);
+      return;
+    }
 
     // B2-4：记录本安装的原生子进程所有权；PID 变化时更新
     const processId = session.processId ?? null;
@@ -1837,6 +2126,10 @@ export class WorkerClient {
           (await runtime.getAccountFingerprint().catch(() => null))
             ?.fingerprint ?? null;
       }
+      if (!params.canStart()) {
+        await this.closeInterruptedPreparation(params.sessionId, session, params.cwd);
+        return;
+      }
       await this.processRegistry.register({
         sessionId: params.sessionId,
         runtimeKind: runtime.runtimeKind,
@@ -1846,11 +2139,16 @@ export class WorkerClient {
         accountFingerprint,
       });
       this.registeredPids.set(params.sessionId, processId);
+      if (!params.canStart()) {
+        await this.closeInterruptedPreparation(params.sessionId, session, params.cwd);
+        return;
+      }
       if (accountFingerprint) {
         this.sendRaw({
           type: 'code.session_account',
           payload: {
             sessionId: params.sessionId,
+            ...identity,
             accountHash: accountFingerprint,
           },
         });
@@ -1863,6 +2161,7 @@ export class WorkerClient {
         type: 'code.stream',
         payload: {
           sessionId: params.sessionId,
+          ...identity,
           eventId: `rebuilt-${params.sessionId}-${Date.now()}`,
           kind: 'status',
           content: '助手会话已重建，可能丢失部分上下文；NBot 聊天记录已保留',
@@ -1876,8 +2175,10 @@ export class WorkerClient {
     const requestApproval = async (
       req: NativeApprovalRequest
     ): Promise<ApprovalDecisionInput> => {
+      if (!params.canStart()) return { decision: 'abort', optionId: pickNativeOptionId(req.options, 'abort'), feedback: null };
       const result = await this.approvalGate.requestAndApply({
         sessionId: params.sessionId,
+        ...identity,
         cwd: params.cwd,
         actionType: req.actionType,
         targetPath: req.targetPath ?? undefined,
@@ -1901,8 +2202,10 @@ export class WorkerClient {
       };
     };
 
-    const requestQuestion = async (req: NativeQuestionRequest) =>
-      this.awaitNativeQuestion(params.sessionId, req);
+    const requestQuestion = async (req: NativeQuestionRequest) => {
+      if (!params.canStart()) throw new Error('任务已被用户中止');
+      return this.awaitNativeQuestion(params.sessionId, req, identity);
+    };
 
     try {
       for await (const ev of this.sessionManager.runTurn(params.sessionId, {
@@ -1922,6 +2225,7 @@ export class WorkerClient {
             type: 'code.approval.withdrawn',
             payload: {
               sessionId: params.sessionId,
+              ...identity,
               workerReqId,
               reason,
             },
@@ -1935,7 +2239,7 @@ export class WorkerClient {
           doneEmitted = true;
           accumulated = ev.content || accumulated;
         }
-        this.emitNativeEvent(params.sessionId, ev, session.externalRef, runId, params.clientMsgId);
+        this.emitNativeEvent(params.sessionId, ev, session.externalRef, identity);
       }
       if (!doneEmitted && !params.signal.aborted) {
         this.sendRaw({
@@ -1945,21 +2249,7 @@ export class WorkerClient {
             eventId: `done-${runId}`,
             kind: 'done',
             content: accumulated,
-            runId,
-            ...(params.clientMsgId ? { clientMsgId: params.clientMsgId } : {}),
-            externalSessionRef: session.externalRef,
-          },
-        });
-      } else if (params.signal.aborted) {
-        this.sendRaw({
-          type: 'code.stream',
-          payload: {
-            sessionId: params.sessionId,
-            eventId: `aborted-${runId}`,
-            kind: 'error',
-            content: '任务已被用户中止',
-            runId,
-            ...(params.clientMsgId ? { clientMsgId: params.clientMsgId } : {}),
+            ...identity,
             externalSessionRef: session.externalRef,
           },
         });
@@ -1969,17 +2259,46 @@ export class WorkerClient {
     }
   }
 
+  private async closeInterruptedPreparation(sessionId: string, session: AgentSession, cwd: string): Promise<void> {
+    try {
+      if (this.sessionManager.get(sessionId) === session) await this.sessionManager.close(sessionId, true);
+      else await session.close();
+    } catch {
+      this.blockedSessions.add(sessionId);
+      // 迟到的 ensure 可能尚未完成进程登记。保留可查证的进程供下次启动清理。
+      const pid = session.processId ?? null;
+      if (pid !== null) {
+        try {
+          if (this.registeredPids.get(sessionId) !== pid) {
+            await this.processRegistry.register({ sessionId, runtimeKind: session.runtimeKind,
+              externalRef: session.externalRef, cwd, pid });
+            this.registeredPids.set(sessionId, pid);
+          }
+          return;
+        } catch {
+          // 无法登记时仍需跨重启保留阻断。
+        }
+      }
+      await this.dispatchReceipts.blockCleanup(sessionId, pid, pid !== null && this.registeredPids.get(sessionId) === pid);
+      return;
+    }
+    if (this.registeredPids.has(sessionId)) {
+      await this.processRegistry.remove(sessionId);
+      this.registeredPids.delete(sessionId);
+    }
+  }
+
   private emitNativeEvent(
     sessionId: string,
     ev: AgentEvent,
     externalSessionRef: string,
-    runId: string,
-    clientMsgId?: string
+    identity: TurnIdentity
   ): void {
     // 文本/思考是增量流：在 Worker 侧补累计 offset，Hub/Web 可据此校验乱序与丢包。
     // providerItemId 缺失时退化到会话级 key，保证旧 runtime 也能有 offset。
     let event = ev;
-    const streamKey = `${sessionId}:${ev.kind}:${ev.providerItemId ?? 'default'}`;
+    const streamPrefix = `${sessionId}:${identity.runId}:`;
+    const streamKey = `${streamPrefix}${ev.kind}:${ev.providerItemId ?? 'default'}`;
     if ((ev.kind === 'text' || ev.kind === 'thought') && ev.content) {
       const offset = this.streamOffsets.get(streamKey) ?? 0;
       this.streamOffsets.set(streamKey, offset + ev.content.length);
@@ -1987,7 +2306,7 @@ export class WorkerClient {
     }
     if (ev.kind === 'done' || ev.kind === 'error') {
       for (const key of this.streamOffsets.keys()) {
-        if (key.startsWith(`${sessionId}:`)) this.streamOffsets.delete(key);
+        if (key.startsWith(streamPrefix)) this.streamOffsets.delete(key);
       }
     }
     // M1 S21：超过预览上限的命令/Diff 完整内容落本地 artifact，只把引用发给 Hub。
@@ -2010,8 +2329,7 @@ export class WorkerClient {
         diffText: event.diffText,
         commandText: event.commandText,
         payload: event.payload,
-        runId: event.runId ?? runId,
-        ...(clientMsgId ? { clientMsgId } : {}),
+        ...identity,
         providerItemId: event.providerItemId,
         itemId: event.providerItemId ?? undefined,
         offset: event.offset,
@@ -2028,7 +2346,8 @@ export class WorkerClient {
   /** 原生提问挂起：Hub 回答后经 code.answer_question RPC 解除；断线/中止时拒绝 */
   private async awaitNativeQuestion(
     sessionId: string,
-    req: NativeQuestionRequest
+    req: NativeQuestionRequest,
+    identity: TurnIdentity
   ): Promise<QuestionAnswerInput> {
     const key = `${sessionId}:${req.reqId}`;
     this.sessionManager.markQuestionPending(sessionId, req.reqId);
@@ -2036,6 +2355,7 @@ export class WorkerClient {
       type: 'code.question.requested',
       payload: {
         sessionId,
+        ...identity,
         reqId: req.reqId,
         title: req.title,
         questions: req.questions,

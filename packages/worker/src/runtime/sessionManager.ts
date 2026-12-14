@@ -285,12 +285,13 @@ export class SessionManager {
     }
   }
 
-  public async close(nbotSessionId: string): Promise<void> {
+  public async close(nbotSessionId: string, confirmClosed = false): Promise<void> {
     const entry = this.entries.get(nbotSessionId);
     if (!entry) return;
     this.entries.delete(nbotSessionId);
     this.clearIdleTimer(entry);
-    await closeQuietly(entry.session);
+    if (confirmClosed) await entry.session.close();
+    else await closeQuietly(entry.session);
   }
 
   /** 断线/停机：关闭全部运行时并清理挂起请求 */

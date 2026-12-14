@@ -2,14 +2,17 @@
  * M5 S9 Code 核心表 Drizzle 定义（apps/server）
  * 职责：映射 worker_nodes、authorized_projects、code_sessions、code_messages、workflow_bundle_state 五张表。
  */
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
+  index,
   integer,
   jsonb,
   pgTable,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
@@ -55,6 +58,13 @@ export const codeSessions = pgTable('code_sessions', {
   status: varchar('status', { length: 24 }).notNull().default('idle'),
   /** M1 S2：当前运行轮次；终态时清空，供重连对账 */
   activeRunId: varchar('active_run_id', { length: 128 }),
+  dispatchSeq: bigint('dispatch_seq', { mode: 'bigint' }).notNull().default(0n),
+  activeDispatchSeq: bigint('active_dispatch_seq', { mode: 'bigint' }),
+  activeDispatchClientMsgId: varchar('active_dispatch_client_msg_id', { length: 64 }),
+  dispatchStopEpoch: bigint('dispatch_stop_epoch', { mode: 'bigint' }),
+  dispatchStopAckEpoch: bigint('dispatch_stop_ack_epoch', { mode: 'bigint' }),
+  dispatchStopRunId: varchar('dispatch_stop_run_id', { length: 128 }),
+  legacyDispatchFencedAt: timestamp('legacy_dispatch_fenced_at', { withTimezone: true }),
   externalSessionRef: varchar('external_session_ref', { length: 128 }),
   permissionMode: varchar('permission_mode', { length: 16 })
     .notNull()
@@ -119,7 +129,10 @@ export const codeSessions = pgTable('code_sessions', {
     .default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('idx_code_sessions_stop_unconfirmed').on(table.updatedAt, table.id)
+    .where(sql`${table.dispatchStopEpoch} > COALESCE(${table.dispatchStopAckEpoch}, 0)`),
+]);
 
 export const codeMessages = pgTable('code_messages', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -134,8 +147,23 @@ export const codeMessages = pgTable('code_messages', {
   eventsJson: jsonb('events_json').notNull().default([]),
   attachments: jsonb('attachments').notNull().default([]),
   clientMsgId: varchar('client_msg_id', { length: 64 }),
+  dispatchSeq: bigint('dispatch_seq', { mode: 'bigint' }),
+  dispatchTransportState: varchar('dispatch_transport_state', { length: 16 }),
+  dispatchReservationId: uuid('dispatch_reservation_id'),
+  dispatchStopEpoch: bigint('dispatch_stop_epoch', { mode: 'bigint' }),
+  dispatchRunId: varchar('dispatch_run_id', { length: 128 }),
+  dispatchReceiptStoreId: uuid('dispatch_receipt_store_id'),
+  dispatchChangedAt: timestamp('dispatch_changed_at', { withTimezone: true }),
+  dispatchCloseReason: varchar('dispatch_close_reason', { length: 16 }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  uniqueIndex('uq_code_message_dispatch_generation').on(table.codeSessionId, table.dispatchSeq)
+    .where(sql`${table.dispatchSeq} IS NOT NULL AND ${table.dispatchTransportState} IS NOT NULL`),
+  uniqueIndex('uq_code_message_dispatch_reservation').on(table.codeSessionId)
+    .where(sql`${table.dispatchTransportState} = 'reserved' AND ${table.dispatchCloseReason} IS NULL`),
+  index('idx_code_message_dispatch_reconcile').on(table.dispatchChangedAt, table.id)
+    .where(sql`${table.dispatchCloseReason} IS NULL AND ${table.dispatchTransportState} IN ('reserved', 'call_pending', 'invoked', 'not_called')`),
+]);
 
 /** S1：持久化会话事件（Hub 分配 seq；eventId 幂等去重，供断线补拉） */
 export const codeSessionEvents = pgTable('code_session_events', {
@@ -151,7 +179,12 @@ export const codeSessionEvents = pgTable('code_session_events', {
   providerItemId: varchar('provider_item_id', { length: 128 }),
   parentId: varchar('parent_id', { length: 128 }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('idx_code_events_run_replay').on(table.codeSessionId, table.runId, table.seq)
+    .where(sql`${table.runId} IS NOT NULL`),
+  index('idx_code_events_run_applied_terminal').on(table.codeSessionId, table.runId, table.seq.desc())
+    .where(sql`${table.runId} IS NOT NULL AND ${table.kind} IN ('done', 'error') AND ${table.payload}->>'terminalApplied' = 'true'`),
+]);
 
 /** S1：结构化提问（阻塞式请求或后续消息） */
 export const codeQuestions = pgTable('code_questions', {
@@ -311,9 +344,15 @@ export const codeSendQueue = pgTable('code_send_queue', {
   /** R1：本次领取租约标识；回执/对账只处理同批租约，避免旧扫描覆盖新一轮 */
   leaseToken: varchar('lease_token', { length: 64 }),
   leaseVersion: bigint('lease_version', { mode: 'number' }).notNull().default(0),
+  leaseTransportState: varchar('lease_transport_state', { length: 16 }),
+  leaseMode: varchar('lease_mode', { length: 16 }),
+  lastReceiptProbeAt: timestamp('last_receipt_probe_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  index('idx_code_queue_lease_expiry').on(table.lastAttemptAt, table.id)
+    .where(sql`${table.status} = 'sending' AND ${table.lastAttemptAt} IS NOT NULL`),
+]);
 
 /** B2-1：子任务运行记录（父子会话、结果、幂等与重启对账的事实来源） */
 export const codeSubagentRuns = pgTable('code_subagent_runs', {
@@ -362,13 +401,20 @@ export const codeTurnRuns = pgTable('code_turn_runs', {  id: uuid('id').defaultR
   runId: varchar('run_id', { length: 128 }).notNull(),
   /** R1：回调队列消息标识；对账按消息关联而非同会话时间窗猜测 */
   clientMsgId: varchar('client_msg_id', { length: 64 }),
+  dispatchSeq: bigint('dispatch_seq', { mode: 'bigint' }),
+  terminalSeq: bigint('terminal_seq', { mode: 'bigint' }),
+  terminalMessageId: uuid('terminal_message_id'),
+  terminalProcessedAt: timestamp('terminal_processed_at', { withTimezone: true }),
   status: varchar('status', { length: 24 }).notNull().default('running'),
   lastSeq: bigint('last_seq', { mode: 'number' }).notNull().default(0),
   currentTool: text('current_tool'),
   errorReason: text('error_reason'),
   startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
   endedAt: timestamp('ended_at', { withTimezone: true }),
-});
+}, (table) => [
+  index('idx_code_runs_pending_terminal').on(table.codeSessionId, table.terminalSeq)
+    .where(sql`${table.terminalSeq} IS NOT NULL AND ${table.terminalProcessedAt} IS NULL`),
+]);
 
 /** M1 S22：长输出完整内容引用（文件在 Worker 本地） */
 export const codeEventArtifacts = pgTable('code_event_artifacts', {

@@ -23,6 +23,9 @@ import {
 
 export interface OutboundApprovalPayload {
   sessionId: string;
+  runId?: string;
+  clientMsgId?: string;
+  dispatchSeq?: string;
   workerReqId: string;
   actionType: CodeApprovalActionType;
   targetPath: string | null;
@@ -88,6 +91,9 @@ export class ApprovalGate {
    */
   public async requestAndApply(params: {
     sessionId: string;
+    runId?: string;
+    clientMsgId?: string;
+    dispatchSeq?: string;
     cwd: string;
     actionType: CodeApprovalActionType;
     targetPath?: string;
@@ -160,6 +166,9 @@ export class ApprovalGate {
 
     const sent = this.onEmitRequest({
       sessionId: params.sessionId,
+      ...(params.runId ? { runId: params.runId } : {}),
+      ...(params.clientMsgId ? { clientMsgId: params.clientMsgId } : {}),
+      ...(params.dispatchSeq ? { dispatchSeq: params.dispatchSeq } : {}),
       workerReqId,
       actionType: params.actionType,
       targetPath: operation.displayPath,

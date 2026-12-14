@@ -98,8 +98,13 @@ async function setupBundle() {
 
 describe('R1 断线恢复与事件幂等（真实落库）', () => {
   it('重放上一轮终态不重复写消息，也不结束新一轮', async () => {
-    const { bundle, sessionId, hub, acks } = await setupBundle();
+    const { bundle, sessionId, nodeId, hub, acks } = await setupBundle();
     try {
+      // 历史 Worker 的活动指针须可核对到同一安装、同一 runId 的运行快照。
+      await bundle.dbContext.query(
+        `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, status)
+           VALUES ($1, $2, 'run-1', 'running')`, [sessionId, nodeId]
+      );
       await bundle.dbContext.query(
         `UPDATE code_sessions SET active_run_id = 'run-1' WHERE id = $1`,
         [sessionId]
@@ -126,6 +131,10 @@ describe('R1 断线恢复与事件幂等（真实落库）', () => {
       expect(messagesAfterFirst).toHaveLength(1);
 
       // 同会话已开始新一轮：先写一轮正文，再重放上一轮终态
+      await bundle.dbContext.query(
+        `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, status)
+           VALUES ($1, $2, 'run-2', 'running')`, [sessionId, nodeId]
+      );
       await bundle.dbContext.query(
         `UPDATE code_sessions
             SET status = 'running', active_run_id = 'run-2' WHERE id = $1`,
