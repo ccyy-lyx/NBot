@@ -131,7 +131,7 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Worker 派发接收账本与停止门', () => {
-  it('旧版空锁和半写锁可恢复，长时活锁不会因超龄被删除', async () => {
+  it('旧版空锁和半写锁即使超龄也保留，只有识别出持有者才可能自动回收', async () => {
     const home = await fs.mkdtemp(path.join(os.tmpdir(), 'nbot-lock-'));
     const file = path.join(home, 'dispatch-receipts.json');
     const lock = `${file}.lock`;
@@ -140,7 +140,9 @@ describe('Worker 派发接收账本与停止门', () => {
       for (const raw of ['', '{"pid":']) {
         await fs.writeFile(lock, raw);
         await fs.utimes(lock, new Date(0), new Date(0));
-        await expect(withStateFileLock(file, options, async () => 'recovered')).resolves.toBe('recovered');
+        await expect(withStateFileLock(file, options, async () => 'unexpected'))
+          .rejects.toThrow(/确认旧 Worker 已停机.*state|确认旧 Worker 已停机.*dispatch-receipts\.json\.lock/);
+        expect(await fs.readFile(lock, 'utf8')).toBe(raw);
       }
       const holder = JSON.stringify({ pid: process.pid + 1, at: 0, token: 'active' });
       await fs.writeFile(lock, holder);

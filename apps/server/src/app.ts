@@ -466,8 +466,12 @@ export async function createApp(
     canDispatch: () => workerHub.isQueueDispatchReady(),
     retryWorkerReconcile: () => workerHub.retryWorkerReconcile(),
     beforeSweep: async () => {
+      await workerHub.retryProjectRevocations();
       await retryCodeDispatchStops(dbContext, workerHub);
       await workerHub.replayPendingCodeTerminals();
+    },
+    onDispatchInterrupted: async (sessionId, clientMsgId) => {
+      await subagentOrchestratorRef?.onSessionDispatchInterrupted(sessionId, clientMsgId);
     },
     mcp: {
       secret: runtimeConfig.masterKey ?? '',

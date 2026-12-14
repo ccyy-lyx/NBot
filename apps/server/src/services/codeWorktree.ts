@@ -3,8 +3,10 @@
  * 复用 B2-3 的 worker RPC 与状态字段；失败只回退主目录，不阻塞会话。
  */
 import type { DbContext } from '../db/index.js';
+import { withCodeNodeAuthorization } from './codeDispatchState.js';
 
 export interface WorktreeRpcHub {
+  captureCodeControlConnection?(): { nodeId: string } | null;
   callWorkerRpc<T>(
     method: string,
     params: Record<string, unknown>,
@@ -32,6 +34,17 @@ export async function createSessionWorktree(deps: {
   /** R2：子任务运行记录；创建失败时写入未隔离标记 */
   runId?: string;
 }): Promise<CreateSessionWorktreeResult> {
+  const [project] = await deps.db.query<{ worker_node_id: string }>(
+    `SELECT p.worker_node_id FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id WHERE s.id=$1`,
+    [deps.sessionId]);
+  if (!project) return { status: 'none' };
+  return withCodeNodeAuthorization(deps.db, project.worker_node_id, () => createAuthorizedWorktree(deps, project.worker_node_id));
+}
+
+/** 目录加入 Worker 和写入 Hub 属于同一次变更，重连快照须等两边完成。 */
+async function createAuthorizedWorktree(
+  deps: Parameters<typeof createSessionWorktree>[0], workerNodeId: string,
+): Promise<CreateSessionWorktreeResult> {
   const existing = await deps.db.query<{
     worktree_status: string;
     worktree_path: string | null;
@@ -45,6 +58,7 @@ export async function createSessionWorktree(deps: {
     [deps.sessionId]
   );
   const row = existing[0];
+  if (!row) return { status: 'none' };
   if (row?.worktree_status === 'ready' && row.worktree_path) {
     return {
       status: 'ready',
@@ -61,6 +75,9 @@ export async function createSessionWorktree(deps: {
     [deps.sessionId]
   );
   try {
+    if (deps.workerHub.captureCodeControlConnection && deps.workerHub.captureCodeControlConnection()?.nodeId !== workerNodeId) {
+      throw new Error('工作区所属主力电脑未连接');
+    }
     const created = await deps.workerHub.callWorkerRpc<{
       ok?: boolean;
       path?: string;

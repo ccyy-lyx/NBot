@@ -146,9 +146,10 @@ async function lockSubagentAncestors(tx: DbTx, sessionIds: string[]): Promise<Ma
   return sessions;
 }
 
-async function subagentAncestorsAllowDispatch(tx: DbTx, ancestors: CodeDispatchSlot[]): Promise<boolean> {
-  return ancestors.every((slot) => !slot.archived_at && slot.status !== 'aborted' &&
-    slot.status !== 'interrupted_offline' && !codeStopPending(slot)) &&
+async function subagentAncestorsAllowDispatch(tx: DbTx, ancestors: CodeDispatchSlot[], parentId: string): Promise<boolean> {
+  // 已结清的上层停止只影响被标记的旧批次，已完成的子会话仍可独立开始新一轮。
+  return ancestors.every((slot) => !slot.archived_at && !codeStopPending(slot) &&
+    (slot.id !== parentId || (slot.status !== 'aborted' && slot.status !== 'interrupted_offline'))) &&
     !await hasPendingSubagentStops(tx, ancestors.map(({ id }) => id));
 }
 
@@ -351,7 +352,7 @@ export class SubagentOrchestrator {
           userMessage: '父会话已归档，不能派生子任务',
         });
       }
-      if (!ancestors || !await subagentAncestorsAllowDispatch(tx, [...ancestors.values()])) {
+      if (!ancestors || !await subagentAncestorsAllowDispatch(tx, [...ancestors.values()], parent.id)) {
         throw new AppError({ statusCode: 409, code: 'SESSION_BUSY', message: 'Parent session is stopping', userMessage: '父会话正在停止' });
       }
       if (parent.status !== 'running') {
@@ -857,8 +858,8 @@ export class SubagentOrchestrator {
     }
   }
 
-  /** 对账确认某个子会话从未被本机接收时，结算对应编排并恢复根会话判断。 */
-  async onSessionDispatchInterrupted(childSessionId: string): Promise<void> {
+  /** 未收到任务或接收对账到期时，按当前输入结算子任务及父会话等待。 */
+  async onSessionDispatchInterrupted(childSessionId: string, expiredClientMsgId?: string): Promise<void> {
     const rows = await this.db.query<SubagentRow>(
       `SELECT * FROM code_subagent_runs WHERE child_session_id = $1
         AND status IN ('running', 'waiting_approval', 'waiting_question') ORDER BY created_at DESC LIMIT 1`,
@@ -866,13 +867,16 @@ export class SubagentOrchestrator {
     );
     const run = rows[0];
     if (!run) return;
+    if (expiredClientMsgId && expiredClientMsgId !== `subagent-run:${run.id}`) return;
     const prepared = run.delegated_from?.dispatchPreparation;
-    if (prepared && await this.requeueUnsentChild(run, `subagent-run:${run.id}`, '子任务准备未发布，等待补派', prepared.stopEpoch)) return;
-    const updated = await this.interruptChildRun(run, '本机没有该派发任务的接收记录', false);
+    if (!expiredClientMsgId && prepared && await this.requeueUnsentChild(run, `subagent-run:${run.id}`, '子任务准备未发布，等待补派', prepared.stopEpoch)) return;
+    const reason = expiredClientMsgId ? '接收对账已到期，子任务执行结果未知' : '本机没有该派发任务的接收记录';
+    const updated = await this.interruptChildRun(run, reason, false);
     if (!updated) return;
-    await this.appendParentNotice(updated, `子任务《${run.title}》未被本机接收，已中断且结果未知`);
+    await this.appendParentNotice(updated, `子任务《${run.title}》已中断：${reason}`);
     // 该会话刚完成启动对账，子任务补派需等待 Hub 连接级对账完全放行。
-    await this.maybeWakeParent(run.parent_session_id);
+    if (expiredClientMsgId && run.awaited) await this.failWaitingParent(run.parent_session_id);
+    else await this.maybeWakeParent(run.parent_session_id);
     this.broadcast(updated, run.parent_session_id);
   }
 
@@ -972,16 +976,17 @@ export class SubagentOrchestrator {
       const prepared = run.delegated_from?.dispatchPreparation;
       if (prepared) {
         // 保留已建目录供同一任务复用。只有精确输入证明未发布时才返还名额。
-        await this.requeueUnsentChild(run, `subagent-run:${run.id}`, '子任务准备未发布，等待补派', prepared.stopEpoch, true);
-        continue;
+        if (await this.requeueUnsentChild(run, `subagent-run:${run.id}`, '子任务准备未发布，等待补派', prepared.stopEpoch, true)) continue;
       }
-      const updated = await this.interruptChildRun(run, '子任务对账未找到运行快照', true);
+      const reason = prepared ? '子任务执行结果未知' : '子任务对账未找到运行快照';
+      const updated = await this.interruptChildRun(run, reason, true);
       if (!updated) continue;
       await this.appendParentNotice(
         updated,
-        `子任务《${updated.title}》对账未找到运行快照，请重发`
+        `子任务《${updated.title}》已中断：${reason}`
       );
-      await this.failWaitingParent(run.parent_session_id);
+      if (!prepared || run.awaited) await this.failWaitingParent(run.parent_session_id);
+      else await this.maybeWakeParent(run.parent_session_id);
       this.broadcast(updated, updated.parent_session_id);
     }
 
@@ -1035,7 +1040,7 @@ export class SubagentOrchestrator {
       const sessions = await lockSubagentAncestors(tx, sessionIds);
       const slot = sessions?.get(childSessionId);
       const ancestors = [...(sessions?.values() ?? [])].filter((entry) => entry.id !== childSessionId);
-      if (!sessions?.has(run.parent_session_id) || !await subagentAncestorsAllowDispatch(tx, ancestors)) return null;
+      if (!sessions?.has(run.parent_session_id) || !await subagentAncestorsAllowDispatch(tx, ancestors, run.parent_session_id)) return null;
       if (!slot || slot.status !== 'idle' || slot.worker_node_id !== connection.nodeId || codeDispatchBlocked(slot) ||
           slot.active_dispatch_seq !== null || slot.active_run_id || await hasPendingCodeTerminal(tx, childSessionId)) return null;
       const [claimed] = await tx.query<SubagentRow>(
@@ -1138,7 +1143,7 @@ export class SubagentOrchestrator {
           if (locked?.status !== 'running') return null;
           const ancestors = [...(sessions?.values() ?? [])].filter((entry) => entry.id !== childSessionId);
           if (ancestors.some((entry) => codeStopEpoch(entry) !== ancestorEpochs.get(entry.id)) ||
-              !await subagentAncestorsAllowDispatch(tx, ancestors)) {
+              !await subagentAncestorsAllowDispatch(tx, ancestors, run.parent_session_id)) {
             // 已占名额但尚未发布。级联标记由停止对账消费，其余预占由读回返还。
             throw new Error('祖先会话的停止资格已变化');
           }
@@ -1689,6 +1694,10 @@ export class SubagentOrchestrator {
           (!requireMissingRun && this.workerHub.getConnectionState?.() === 'online' && slot.status !== 'interrupted_offline') ||
           (requireMissingRun && (this.preparingChildren.has(run.id) || slot.active_run_id || slot.active_dispatch_seq !== null ||
             await hasPendingCodeTerminal(tx, run.child_session_id)))) return null;
+      if (requireMissingRun && run.delegated_from?.dispatchPreparation) {
+        const input = await readCodeDispatchInput(tx, run.child_session_id, `subagent-run:${run.id}`);
+        if (input?.dispatch_close_reason !== 'interrupted') return null;
+      }
       const [updated] = await tx.query<SubagentRow>(
         `UPDATE code_subagent_runs SET status = 'interrupted_offline', error_reason = $2,
             ended_at = NOW(), updated_at = NOW()
@@ -1712,11 +1721,15 @@ export class SubagentOrchestrator {
   }
 
   private async failWaitingParent(parentSessionId: string): Promise<void> {
-    await withCodeSessionDispatch(this.db, parentSessionId, () => this.db.withTransaction(async (tx) => {
-      const slot = await lockCodeDispatchSlot(tx, parentSessionId);
-      if (!slot || slot.status !== 'waiting_subagent' || slot.active_run_id || slot.active_dispatch_seq !== null || codeStopPending(slot)) return;
-      await tx.query(`UPDATE code_sessions SET status = 'failed', updated_at = NOW() WHERE id = $1`, [parentSessionId]);
-    }));
+    await withCodeSessionDispatch(this.db, parentSessionId, async () => {
+      const updated = await this.db.withTransaction(async (tx) => {
+        const slot = await lockCodeDispatchSlot(tx, parentSessionId);
+        if (!slot || slot.status !== 'waiting_subagent' || slot.active_run_id || slot.active_dispatch_seq !== null || codeStopPending(slot)) return false;
+        await tx.query(`UPDATE code_sessions SET status = 'failed', updated_at = NOW() WHERE id = $1`, [parentSessionId]);
+        return true;
+      });
+      if (updated) this.broadcastStatus(parentSessionId, 'failed');
+    });
   }
 
   private async appendParentNotice(

@@ -853,7 +853,7 @@ export class NBotApiClient {
     });
   }
 
-  public deleteAuthorizedProject(id: string): Promise<{ deletedId: string }> {
+  public deleteAuthorizedProject(id: string): Promise<{ deletedId: string; workerCleanupPending?: boolean }> {
     return this.request(`/api/v1/code/projects/${id}`, {
       method: 'DELETE',
     });

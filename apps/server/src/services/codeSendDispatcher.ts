@@ -91,6 +91,7 @@ export interface CodeSendDispatcherDeps {
   /** R2：队列取消/耗尽后通知子任务编排器重新结算 */
   onQueueChanged?: (sessionId: string) => void;
   beforeSweep?: () => Promise<void>;
+  onDispatchInterrupted?: (sessionId: string, clientMsgId: string) => Promise<void>;
 }
 
 export interface ReconcileResult {
@@ -131,6 +132,7 @@ export class CodeSendDispatcher {
   private readonly mcp?: CodeMcpRuntimeConfig;
   private readonly onQueueChanged?: (sessionId: string) => void;
   private readonly beforeSweep?: () => Promise<void>;
+  private readonly onDispatchInterrupted?: CodeSendDispatcherDeps['onDispatchInterrupted'];
   private readonly chains = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private reconciling = false;
@@ -148,6 +150,7 @@ export class CodeSendDispatcher {
     this.mcp = deps.mcp;
     this.onQueueChanged = deps.onQueueChanged;
     this.beforeSweep = deps.beforeSweep;
+    this.onDispatchInterrupted = deps.onDispatchInterrupted;
   }
 
   /** 尝试派发某会话队首；同一会话串行，重复调用安全 */
@@ -617,8 +620,10 @@ export class CodeSendDispatcher {
           }
         }
         return query && 'interrupted' in query;
-      }).then((interrupted) => {
-        if (interrupted) this.clientHub.broadcastToRole('owner', 'code.session.status', { sessionId, status: 'interrupted_offline' });
+      }).then(async (interrupted) => {
+        if (!interrupted) return;
+        this.clientHub.broadcastToRole('owner', 'code.session.status', { sessionId, status: 'interrupted_offline' });
+        await this.onDispatchInterrupted?.(sessionId, item.client_msg_id);
       });
     }
   }

@@ -403,14 +403,24 @@ export async function retryCodeDispatchStops(db: DbContext, worker: CodeDispatch
   if (!connection) return;
   const pending = await db.query<{ id: string }>(
     `SELECT s.id FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
-      WHERE p.worker_node_id = $1 AND s.dispatch_stop_epoch > COALESCE(s.dispatch_stop_ack_epoch, 0)
+      WHERE p.worker_node_id = $1 AND s.archived_at IS NULL AND (
+        s.dispatch_stop_epoch > COALESCE(s.dispatch_stop_ack_epoch, 0) OR
+        (s.status='interrupted_offline' AND s.recovery_status='none' AND s.external_session_ref IS NULL
+          AND COALESCE(s.dispatch_stop_epoch,0)=0 AND COALESCE(s.dispatch_stop_ack_epoch,0)=0))
       ORDER BY s.updated_at, s.id LIMIT 50`, [connection.nodeId]
   );
   for (const { id } of pending) await withCodeSessionDispatch(db, id, async () => {
     const stopped = await db.withTransaction(async (tx) => {
       const slot = await lockCodeDispatchSlot(tx, id);
-      if (!slot || !codeStopPending(slot)) return null;
-      return { sessionId: id, epoch: codeStopEpoch(slot), runId: slot.dispatch_stop_run_id, workerNodeId: slot.worker_node_id };
+      if (!slot || slot.archived_at || slot.worker_node_id !== connection.nodeId) return null;
+      let epoch = codeStopEpoch(slot);
+      if (!codeStopPending(slot)) {
+        // 升级前的中断记录没有停止版本，向原安装确认后才可把队首恢复为空闲可派。
+        if (epoch !== '0' || slot.status !== 'interrupted_offline' || slot.recovery_status !== 'none' || slot.external_session_ref) return null;
+        await tx.query('UPDATE code_sessions SET dispatch_stop_epoch=1, updated_at=NOW() WHERE id=$1', [id]);
+        epoch = '1';
+      }
+      return { sessionId: id, epoch, runId: slot.dispatch_stop_run_id, workerNodeId: slot.worker_node_id };
     });
     if (stopped) sendCodeDispatchStop(worker, stopped);
   });

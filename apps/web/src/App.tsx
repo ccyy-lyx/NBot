@@ -1064,7 +1064,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         (project) => project.id === projectId
       );
       try {
-        await api.deleteAuthorizedProject(projectId);
+        const result = await api.deleteAuthorizedProject(projectId);
         if (
           activeCodeSessionId &&
           codeSessions.some(
@@ -1077,7 +1077,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           setCodeDraftOpen(true);
         }
         await refreshCodeWorkspace();
-        showToast('已取消授权工作区', target?.name);
+        showToast(result.workerCleanupPending ? '已撤销授权，等待主力电脑确认停止和清理' : '已取消授权工作区', target?.name);
       } catch (err) {
         showToast(
           '取消授权失败',

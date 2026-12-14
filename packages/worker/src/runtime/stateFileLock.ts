@@ -41,7 +41,9 @@ function lockStartTime(pid: number, options: LockOptions): Promise<string | null
   return currentProcessStartTime ??= processStartTime(pid);
 }
 
-async function readLock(lock: string): Promise<{ pid: number; at: number; token: string; startTime?: string } | null> {
+type LockOwner = { pid: number; at: number; token: string; startTime?: string };
+
+async function readLock(lock: string): Promise<LockOwner | 'unknown' | null> {
   const handle = await fs.open(lock, 'r').catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -52,27 +54,17 @@ async function readLock(lock: string): Promise<{ pid: number; at: number; token:
     try {
       state = JSON.parse(await handle.readFile('utf8'));
     } catch {
-      return null;
+      return 'unknown';
     }
-    if (!Number.isSafeInteger(state.pid) || !state.pid || !Number.isFinite(state.at) || typeof state.token !== 'string') return null;
+    if (!state || !Number.isSafeInteger(state.pid) || !state.pid || state.pid < 1 ||
+        !Number.isFinite(state.at) || typeof state.token !== 'string' || !state.token) return 'unknown';
     return { pid: state.pid!, at: state.at!, token: state.token, startTime: state.startTime };
   } finally {
     await handle.close();
   }
 }
 
-async function canReclaim(lock: string, options: LockOptions): Promise<boolean> {
-  const state = await readLock(lock);
-  if (!state) {
-    const handle = await fs.open(lock, 'r').catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
-    if (!handle) return false;
-    try {
-      const stats = await handle.stat();
-      return Date.now() - stats.mtimeMs > RECOVERY_AGE_MS;
-    } finally {
-      await handle.close();
-    }
-  }
+async function canReclaim(state: LockOwner, options: LockOptions): Promise<boolean> {
   if (state.pid !== process.pid && !options.isAlive(state.pid)) return true;
   if (state.startTime) {
     const actual = await lockStartTime(state.pid, options);
@@ -106,8 +98,15 @@ export async function withStateFileLock<T>(filePath: string, options: LockOption
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       }
-      if (Date.now() >= deadline) throw new Error(options.timeoutMessage);
-      if (await canReclaim(lock, options) && await reclaimAbandonedLock(lock, options)) continue;
+      const current = await readLock(lock);
+      if (Date.now() >= deadline) {
+        if (current === 'unknown') {
+          throw new Error(`${options.timeoutMessage}。无法确认锁的持有者，请先按升级流程确认旧 Worker 已停机，再清理遗留锁文件 ${lock}`);
+        }
+        throw new Error(options.timeoutMessage);
+      }
+      // 旧 Worker 可能在独占打开后暂停，空文件或半写文件的年龄无法证明它已退出。
+      if (current && current !== 'unknown' && await canReclaim(current, options) && await reclaimAbandonedLock(lock, options)) continue;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     await fs.rm(candidate, { force: true });
@@ -134,12 +133,9 @@ async function reclaimAbandonedLock(lock: string, options: LockOptions): Promise
       if ((error as { errcode?: number }).errcode === 5) return false;
       throw error;
     }
-    if (!await canReclaim(lock, options)) return false;
     const state = await readLock(lock);
-    const emptyLockIsOld = !state && await fs.stat(lock).then((stat) => Date.now() - stat.mtimeMs > RECOVERY_AGE_MS).catch(() => false);
-    if (!state && !emptyLockIsOld) return false;
-    const suffix = state?.token ?? `${Date.now()}-${randomUUID()}`;
-    const stale = `${lock}.stale-${process.pid}-${suffix}`;
+    if (!state || state === 'unknown' || !await canReclaim(state, options)) return false;
+    const stale = `${lock}.stale-${process.pid}-${randomUUID()}`;
     try {
       await fs.rename(lock, stale);
     } catch (error) {
@@ -147,8 +143,7 @@ async function reclaimAbandonedLock(lock: string, options: LockOptions): Promise
       throw error;
     }
     const moved = await readLock(stale);
-    if (state ? moved?.token !== state.token : Boolean(moved) ||
-      !await fs.stat(stale).then((stat) => Date.now() - stat.mtimeMs > RECOVERY_AGE_MS).catch(() => false)) {
+    if (!moved || moved === 'unknown' || moved.token !== state.token) {
       await fs.rename(stale, lock).catch(() => undefined);
       return false;
     }

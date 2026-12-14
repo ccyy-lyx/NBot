@@ -258,18 +258,21 @@ export async function resolveEffectivePermission(
 /** 握手与单会话派发使用同一条父链权限规则。 */
 export async function resolveEffectivePermissions(
   db: DbTx,
-  owner: { sessionId: string } | { nodeId: string }
+  owner: { sessionId: string } | { nodeId: string } | { subtreeId: string }
 ): Promise<Map<string, CodePermissionMode>> {
   const rows = await db.query<{
     session_id: string;
     permission_mode: CodePermissionMode;
     role: string | null;
   }>(
-    `WITH RECURSIVE chain AS (
+    `WITH RECURSIVE ${'subtreeId' in owner ? `affected AS (
+       SELECT id FROM code_sessions WHERE id=$1
+       UNION SELECT s.id FROM code_sessions s JOIN affected a ON s.parent_session_id=a.id
+     ), ` : ''}chain AS (
        SELECT s.id AS session_id, s.id, s.parent_session_id, s.permission_mode, 0 AS depth
          FROM code_sessions s
-        WHERE ${'sessionId' in owner ? 's.id = $1' : `s.project_id IN
-          (SELECT id FROM authorized_projects WHERE worker_node_id = $1)`}
+        WHERE ${'sessionId' in owner ? 's.id = $1' : 'subtreeId' in owner ? 's.id IN (SELECT id FROM affected)' :
+          's.project_id IN (SELECT id FROM authorized_projects WHERE worker_node_id = $1)'}
        UNION ALL
        SELECT chain.session_id, s.id, s.parent_session_id, s.permission_mode, chain.depth + 1
          FROM code_sessions s
@@ -284,7 +287,7 @@ export async function resolveEffectivePermissions(
           ORDER BY created_at DESC LIMIT 1
        ) r ON TRUE
       ORDER BY chain.session_id, chain.depth`,
-    ['sessionId' in owner ? owner.sessionId : owner.nodeId]
+    ['sessionId' in owner ? owner.sessionId : 'subtreeId' in owner ? owner.subtreeId : owner.nodeId]
   );
   const permissions = new Map<string, CodePermissionMode>();
   for (const row of rows) {

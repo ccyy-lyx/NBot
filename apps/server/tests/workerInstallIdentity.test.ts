@@ -114,6 +114,7 @@ describe('M1 S11/S12 Worker 安装身份与授权隔离', () => {
         workerToken: testWorkerToken,
         nodeKey: 'primary-pc',
         installId: '00000000-0000-4000-8000-00000000a001',
+        nbotHome: path.join(tmpBase, 'home-a'),
         authorizedDirs: [repoA],
         reconnectBaseDelayMs: 60_000,
         runtimes: [mockRuntime],
@@ -151,6 +152,7 @@ describe('M1 S11/S12 Worker 安装身份与授权隔离', () => {
         workerToken: testWorkerToken,
         nodeKey: 'primary-pc',
         installId: '00000000-0000-4000-8000-00000000b002',
+        nbotHome: path.join(tmpBase, 'home-b'),
         authorizedDirs: [repoB],
         reconnectBaseDelayMs: 60_000,
         runtimes: [mockRuntime],
@@ -222,6 +224,7 @@ describe('M1 S11/S12 Worker 安装身份与授权隔离', () => {
       await workerB?.stop();
       await workerA?.stop();
       await bundle.app.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 });

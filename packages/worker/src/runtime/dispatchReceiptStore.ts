@@ -137,6 +137,19 @@ export class DispatchReceiptStore {
       (dispatchSeq === null || entry.dispatchSeq === dispatchSeq)));
   }
 
+  /** 只在会话串行入口采纳 Hub 已经确认的停止版本，保留本机仍待确认的事实。 */
+  async adoptConfirmedStop(sessionId: string, epoch: string, receiptStoreId: string, isIdle: () => boolean): Promise<void> {
+    await this.withCurrent(async (state) => {
+      if (state.id !== receiptStoreId || !isIdle()) return;
+      const session = this.getOrCreateSession(state, sessionId);
+      if (session.cleanupBlocked || session.stopEpoch !== session.stopAckEpoch || BigInt(epoch) <= BigInt(session.stopEpoch)) return;
+      session.stopEpoch = epoch;
+      session.stopAckEpoch = epoch;
+      delete session.stopRunId;
+      await this.write(state);
+    });
+  }
+
   async beginStop(sessionId: string, epoch: string, runId?: string): Promise<{
     status: 'pending' | 'confirmed' | 'stale'; runId?: string;
   }> {

@@ -10,6 +10,7 @@ import { createWorktree } from '../../../packages/worker/src/runtime/worktreeMan
 import { createApp } from '../src/app.js';
 import type { DbContext, DbTx } from '../src/db/index.js';
 import { CodeSendDispatcher, type ReconcileResult } from '../src/services/codeSendDispatcher.js';
+import { listProjectRevocations } from '../src/services/codeProjectRevocations.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 type WireFrame = { type: string; payload?: Record<string, unknown>; reqId?: string; method?: string; params?: Record<string, unknown> };
@@ -123,7 +124,7 @@ async function fixture(modern = true, controlledLease = false) {
     await disconnect();
     await bundle.close();
   };
-  return { bundle, db, databaseUrl, address, nodeId, receiptStoreId, connect, disconnect, session, post, send, stream, frames, workerHub, close, rpcHandlers,
+  return { bundle, db, databaseUrl, address, nodeId, projectId, headers, receiptStoreId, connect, disconnect, session, post, send, stream, frames, workerHub, close, rpcHandlers,
     holdRecovery() { pauseRecovery = true; }, resumeRecovery() { pauseRecovery = false; pendingRecovery?.(); } };
 }
 
@@ -368,6 +369,58 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
       expect(rows.find((r) => r.title === 'new')?.status).toBe('running');
     } finally {
       vi.restoreAllMocks();
+      await h.close();
+    }
+  });
+
+  it('已结算的子会话通过消息发起独立新轮，根会话的旧停止不拦派生', async () => {
+    const h = await fixture();
+    try {
+      const root = await h.session('running');
+      const child = await h.session();
+      await h.db.query('UPDATE code_sessions SET parent_session_id=$1,root_session_id=$1,depth=1 WHERE id=$2', [root, child]);
+      await h.db.query(`INSERT INTO code_subagent_runs(parent_session_id,child_session_id,title,prompt,status,idempotency_key,awaited)
+        VALUES ($1,$2,'completed child','original','done','closed-child',FALSE)`, [root, child]);
+      expect((await h.post(`sessions/${root}/abort`, { force: true })).statusCode).toBe(200);
+      expect(await h.db.query(`SELECT status,dispatch_stop_epoch=dispatch_stop_ack_epoch AS settled FROM code_sessions WHERE id=$1`, [root]))
+        .toEqual([{ status: 'aborted', settled: true }]);
+      expect((await h.post(`sessions/${child}/messages`, { content: 'follow-up', clientMsgId: 'fresh-child' })).statusCode).toBe(201);
+      const orchestrator = h.bundle.subagentOrchestrator;
+      const delegated = await orchestrator.createDelegatedTask({ parentSessionId: child, parentClientMsgId: 'fresh-child',
+        prompt: 'new analysis', permissionMode: 'readonly', idempotencyKey: 'fresh-grandchild' });
+      await orchestrator.dispatchReadyChildren(child);
+      await vi.waitFor(() => expect(h.frames.filter((frame) => frame.type === 'code.run_turn' && frame.payload?.sessionId === delegated.childSessionId)).toHaveLength(1));
+      expect((await orchestrator.listSubagents(child))[0].status).toBe('running');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('子任务接收查询一直无回包，期限届满立即结束编排和父等待', async () => {
+    const h = await fixture(true, true);
+    try {
+      const parent = await h.session('running');
+      const orchestrator = h.bundle.subagentOrchestrator;
+      const child = await orchestrator.createDelegatedTask({ parentSessionId: parent, prompt: 'unknown receipt',
+        permissionMode: 'readonly', idempotencyKey: 'no-receipt' });
+      await orchestrator.dispatchReadyChildren(parent);
+      await h.db.query(`UPDATE code_sessions SET status='waiting_subagent' WHERE id=$1`, [parent]);
+      const dispatched = () => h.frames.filter((f) => f.type === 'code.run_turn' && f.payload?.sessionId === child.childSessionId);
+      await vi.waitFor(() => expect(dispatched()).toHaveLength(1));
+      const now = Date.now();
+      await h.bundle.codeSendDispatcher.reconcileSweep(now + 100_000);
+      await vi.waitFor(() => expect(h.frames.filter((f) => f.type === 'code.queue_receipt_probe' && f.payload?.sessionId === child.childSessionId)).toHaveLength(1));
+      expect((await orchestrator.listSubagents(parent))[0].status).toBe('running');
+      await h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000);
+      expect((await orchestrator.listSubagents(parent))[0]).toMatchObject({ id: child.run.id, status: 'interrupted_offline' });
+      expect(await h.db.query('SELECT status FROM code_sessions WHERE id=$1', [parent])).toEqual([{ status: 'failed' }]);
+      expect(await h.db.query('SELECT content FROM code_messages WHERE code_session_id=$1 AND sender_type=$2', [parent, 'system']))
+        .toContainEqual({ content: expect.stringContaining('接收对账已到期，子任务执行结果未知') });
+      expect(await h.db.query(`SELECT dispatch_close_reason FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`,
+        [child.childSessionId, `subagent-run:${child.run.id}`])).toEqual([{ dispatch_close_reason: 'interrupted' }]);
+      await h.bundle.codeSendDispatcher.reconcileSweep(now + 200_000);
+      expect(dispatched()).toHaveLength(1);
+    } finally {
       await h.close();
     }
   });
@@ -631,6 +684,48 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
     }
   });
 
+  it('旧协议重连先同步目录，精确中止终态才能解除项目撤权门禁', async () => {
+    const h = await fixture(false);
+    const directoryAck = barrier();
+    try {
+      const sessionId = await h.session();
+      const clientMsgId = 'legacy-revoke-input';
+      const runId = 'legacy-revoke-run';
+      expect((await h.post(`sessions/${sessionId}/messages`, { content: 'old', clientMsgId })).statusCode).toBe(201);
+      await h.stream({ sessionId, clientMsgId, runId, kind: 'text', content: '旧轮' });
+      const response = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data).toEqual({ deletedId: h.projectId, workerCleanupPending: true });
+      await vi.waitFor(() => expect(h.workerHub.isOnline()).toBe(false));
+
+      const reconnectFrames = h.frames.length;
+      h.rpcHandlers.set('projects.sync_dirs', async (params) => {
+        await directoryAck.promise;
+        return { authorizedDirs: params.authorizedDirs };
+      });
+      await h.connect(undefined, { nodeKey: 'legacy-revoke', ready: false });
+      await vi.waitFor(() => expect(h.frames.slice(reconnectFrames)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ method: 'projects.sync_dirs', params: expect.objectContaining({ authorizedDirs: [] }) }),
+        expect.objectContaining({ type: 'code.abort_session', payload: { sessionId, runId, stopEpoch: '1' } }),
+      ])));
+      expect(h.workerHub.isRunDispatchReady()).toBe(false);
+      h.send('code.stream', { sessionId, clientMsgId, runId: 'unrelated-run', kind: 'aborted', eventId: 'unrelated-abort' });
+      directoryAck.resolve();
+      await vi.waitFor(() => expect(h.frames.slice(reconnectFrames).filter((frame) => frame.type === 'code.abort_session')).toHaveLength(2));
+      expect(await listProjectRevocations(h.db, h.nodeId)).toMatchObject([{ stops: [{ runId, needsAck: true }] }]);
+      expect(h.workerHub.isRunDispatchReady()).toBe(false);
+      h.send('code.stream', { sessionId, clientMsgId, runId, kind: 'aborted', eventId: 'legacy-revocation-aborted' });
+      await vi.waitFor(async () => {
+        h.workerHub.retryWorkerReconcile();
+        expect(await listProjectRevocations(h.db, h.nodeId)).toEqual([]);
+        expect(h.workerHub.isRunDispatchReady()).toBe(true);
+      });
+    } finally {
+      directoryAck.resolve();
+      await h.close();
+    }
+  });
+
   it('P-03 旧 Worker 宽限后仅以对应轮明确中止确认，封口正文隔离并可恢复继续', async () => {
     const h = await fixture(false);
     try {
@@ -752,6 +847,25 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
         .toEqual([{ ack: '1' }]), { timeout: 5000 });
       expect((await h.post(`sessions/${sessionId}/recovery/retry`)).json().data.status).toBe('recovered');
       expect(rpcCount()).toBe(2);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('旧 Worker 在启动前按账号拒绝时，停止可本地确认并继续恢复', async () => {
+    const h = await fixture(false);
+    try {
+      const sessionId = await h.session('interrupted_offline');
+      await h.db.query(`UPDATE code_sessions SET recovery_status='pending',external_session_ref='resume-ref' WHERE id=$1`, [sessionId]);
+      h.rpcHandlers.set('code.recovery.resume', (params) => params.forceAccount
+        ? { status: 'recovered' } : { status: 'blocked', reason: 'provider 账号与上次不一致' });
+      expect((await h.post(`sessions/${sessionId}/recovery/retry`)).json().data.status).toBe('recovery_blocked');
+      expect((await h.post(`sessions/${sessionId}/abort`, { force: true })).statusCode).toBe(200);
+      expect(await h.db.query(`SELECT dispatch_stop_epoch::text AS stop,dispatch_stop_ack_epoch::text AS ack
+        FROM code_sessions WHERE id=$1`, [sessionId])).toEqual([{ stop: '1', ack: '1' }]);
+      expect((await h.post(`sessions/${sessionId}/recovery/confirm`)).json().data.status).toBe('recovered');
+      expect(h.frames.filter((frame) => frame.method === 'code.recovery.resume').map(({ params }) => params?.forceAccount))
+        .toEqual([false, true]);
     } finally {
       await h.close();
     }

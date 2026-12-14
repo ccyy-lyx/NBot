@@ -21,6 +21,13 @@ import {
   type CodeMcpRuntimeConfig,
 } from './codeTurnContext.js';
 
+// 旧 Worker 在账号检查阶段使用固定回报，其他失败依旧需要等待执行结束的证据。
+const LEGACY_RECOVERY_ACCOUNT_REJECTIONS = new Set([
+  '无法校验 provider 账号',
+  '缺少上次记录的 provider 账号指纹，需用户确认后继续',
+  'provider 账号与上次不一致',
+]);
+
 export interface RecoveryWorkerHub {
   isOnline(): boolean;
   callWorkerRpc<T>(
@@ -30,7 +37,7 @@ export interface RecoveryWorkerHub {
   ): Promise<T>;
   /** R1：会话所属安装必须与当前在线节点一致 */
   getActiveNodeId?(): string | null;
-  captureCodeDispatchConnection?(): { identity: object; nodeId: string } | null;
+  captureCodeDispatchConnection?(): { identity: object; nodeId: string; receiptStoreId?: string | null } | null;
 }
 
 export interface RecoveryClientHub {
@@ -154,7 +161,8 @@ function hasRecoverySource(row: RecoverySessionRow): boolean {
 
 type RecoveryClaim =
   | { action: 'read' | 'notify'; dto: CodeRecoveryDto }
-  | { action: 'resume'; row: RecoverySessionRow; previousStatus: CodeRecoveryStatus; connection: object };
+  | { action: 'resume'; row: RecoverySessionRow; previousStatus: CodeRecoveryStatus; connection: object;
+      previousMayHaveStarted: boolean; receiptStoreId?: string | null };
 
 /** 恢复与停止共用 G/S，领取时固定安装、批次和停止世代。 */
 function claimRecovery(deps: RecoveryDeps, sessionId: string): Promise<RecoveryClaim> {
@@ -184,15 +192,17 @@ function claimRecovery(deps: RecoveryDeps, sessionId: string): Promise<RecoveryC
       if (!wrongInstall) await writeFailureNotice(tx, sessionId, row.recovery_status, error);
       return { action: 'notify', dto: toRecoveryDto({ ...row, ...checked, recovery_status: status, recovery_error: error }) };
     }
+    const previousMayHaveStarted = recoveryTransport(row) === 'call_pending';
     const [updated] = await tx.query<Pick<RecoverySessionRow, 'recovery_batch' | 'recovery_checked_at'>>(
       `UPDATE code_sessions SET recovery_status = 'recovering', recovery_error = NULL,
           provider_meta = provider_meta || jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', $2::text)),
           recovery_batch = recovery_batch + 1, recovery_checked_at = NOW(), updated_at = NOW()
         WHERE id = $1 RETURNING recovery_batch, recovery_checked_at`,
-      [sessionId, recoveryTransport(row) === 'call_pending' ? 'call_pending' : 'preparing']
+      [sessionId, previousMayHaveStarted ? 'call_pending' : 'preparing']
     );
     return {
-      action: 'resume', connection: connection?.identity ?? deps.workerHub,
+      action: 'resume', connection: connection?.identity ?? deps.workerHub, previousMayHaveStarted,
+      receiptStoreId: connection?.receiptStoreId,
       previousStatus: row.recovery_status, row: { ...row, ...updated, recovery_status: 'recovering', recovery_error: null },
     };
   }));
@@ -211,7 +221,8 @@ function finalizeRecovery(
   claim: Extract<RecoveryClaim, { action: 'resume' }>,
   status: CodeRecoveryStatus,
   error: string | null,
-  accountHash: string | null
+  accountHash: string | null,
+  confirmedNotStarted: boolean
 ): Promise<{ dto: CodeRecoveryDto; applied: boolean }> {
   const sessionId = claim.row.id;
   return withCodeSessionDispatch(deps.db, sessionId, () => deps.db.withTransaction(async (tx) => {
@@ -238,13 +249,13 @@ function finalizeRecovery(
     const [result] = await tx.query<Pick<RecoverySessionRow, 'id' | 'recovery_status' | 'recovery_error' | 'recovery_account_hash' | 'recovery_checked_at'>>(
       `UPDATE code_sessions SET recovery_status = $2::varchar, recovery_error = $3,
           recovery_account_hash = COALESCE($4, recovery_account_hash), recovery_checked_at = NOW(),
-          provider_meta = CASE WHEN $2::varchar = 'recovered' THEN provider_meta ||
+          provider_meta = CASE WHEN $2::varchar = 'recovered' OR $5::boolean THEN provider_meta ||
             jsonb_build_object('${RECOVERY_DISPATCH_KEY}', jsonb_build_object('state', 'settled')) ELSE provider_meta END,
           status = CASE WHEN $2::varchar = 'recovered' AND status <> 'aborted' THEN 'idle' ELSE status END,
           legacy_dispatch_fenced_at = CASE WHEN $2::varchar = 'recovered' THEN COALESCE(legacy_dispatch_fenced_at, NOW()) ELSE legacy_dispatch_fenced_at END,
           updated_at = NOW() WHERE id = $1
         RETURNING id, recovery_status, recovery_error, recovery_account_hash, recovery_checked_at`,
-      [sessionId, status, error, accountHash]
+      [sessionId, status, error, accountHash, confirmedNotStarted && !claim.previousMayHaveStarted]
     );
     return { dto: toRecoveryDto(result), applied: true };
   }));
@@ -263,8 +274,9 @@ export async function recoverSession(
     return claimed.dto;
   }
   deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', toRecoveryDto(claimed.row));
-  type ResumeResult = { status: 'recovered' | 'blocked' | 'failed'; reason?: string; accountHash?: string | null };
+  type ResumeResult = { status: 'recovered' | 'blocked' | 'failed'; reason?: string; accountHash?: string | null; notStarted?: boolean };
   let outcome: ResumeResult;
+  let confirmedNotStarted = false;
   try {
     const session = await loadCodeTurnSession(deps.db, sessionId);
     if (!session) throw new Error('会话不存在');
@@ -313,16 +325,19 @@ export async function recoverSession(
         forceAccount: options.forceAccount === true,
         expectedAccountHash: current.recovery_account_hash,
         stopEpoch: current.stop_epoch,
+        ...(claimed.receiptStoreId ? { receiptStoreId: claimed.receiptStoreId, stopAckEpoch: current.stop_ack_epoch } : {}),
       }, 90_000);
       return { reply };
     });
     if (started.dto) return started.dto;
     outcome = await started.reply;
+    confirmedNotStarted = outcome.notStarted === true || (outcome.status === 'blocked' &&
+      LEGACY_RECOVERY_ACCOUNT_REJECTIONS.has(outcome.reason ?? ''));
   } catch (error) {
     outcome = { status: 'failed', reason: error instanceof Error ? error.message.slice(0, 2000) : '恢复失败' };
   }
   const status = outcome.status === 'recovered' ? 'recovered' : outcome.status === 'blocked' ? 'recovery_blocked' : 'recovery_failed';
-  const result = await finalizeRecovery(deps, claimed, status, outcome.reason ?? null, outcome.accountHash ?? null);
+  const result = await finalizeRecovery(deps, claimed, status, outcome.reason ?? null, outcome.accountHash ?? null, confirmedNotStarted);
   if (result.applied) deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', result.dto);
   if (result.applied && result.dto.status === 'recovered') await deps.onRecovered?.(sessionId);
   return result.dto;

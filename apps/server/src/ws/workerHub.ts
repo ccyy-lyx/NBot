@@ -37,6 +37,10 @@ import {
   type CodeDispatchSlot,
 } from '../services/codeDispatchState.js';
 import { resolveEffectivePermissions } from '../services/codeTurnContext.js';
+import {
+  confirmProjectRevocation, confirmRevokedSessionStop, listProjectRevocations,
+  PROJECT_REVOCATIONS_KEY, type CodeProjectRevocation,
+} from '../services/codeProjectRevocations.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -509,6 +513,8 @@ export class WorkerHub {
   private receiptStoreId: string | null = null;
   private readonly registeringSockets = new WeakMap<WebSocket, Array<() => Promise<void>>>();
   private readonly authorizationSyncSockets = new WeakSet<WebSocket>();
+  private readonly preciseAuthorizationSockets = new WeakSet<WebSocket>();
+  private readonly legacyRevocationSockets = new WeakSet<WebSocket>();
   private readonly completingTerminals = new Set<string>();
   private nodeKey = 'primary-pc';
   private online = false;
@@ -834,7 +840,8 @@ export class WorkerHub {
 
   /** 比较 WebSocket 对象便可识别登记后换线，最后复验与发送之间没有异步等待。 */
   public captureCodeDispatchConnection(): { identity: object; nodeId: string; receiptStoreId: string | null } | null {
-    if (!this.isOnline() || !this.socket || !this.nodeId || this.registeringSockets.has(this.socket)) return null;
+    if (!this.isOnline() || !this.socket || !this.nodeId || this.registeringSockets.has(this.socket) ||
+        this.legacyRevocationSockets.has(this.socket)) return null;
     return { identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId };
   }
 
@@ -873,6 +880,7 @@ export class WorkerHub {
         })
       );
     }
+    const socket = this.socket;
     const reqId = `rpc-${++this.rpcSeq}`;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -892,7 +900,13 @@ export class WorkerHub {
         reject,
         timer,
       });
-      this.socket!.send(JSON.stringify({ type: 'rpc.request', reqId, method, params }));
+      try {
+        socket.send(JSON.stringify({ type: 'rpc.request', reqId, method, params }));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(reqId);
+        reject(error);
+      }
     });
   }
 
@@ -1008,7 +1022,8 @@ export class WorkerHub {
       if (target) {
         const [claimed] = await tx.query<Registration>(
           `UPDATE worker_nodes SET install_id=$2,hostname=$3,platform=$4,online=TRUE,
-              agents_status=$5::jsonb,last_seen_at=NOW(),updated_at=NOW()
+              agents_status=$5::jsonb || jsonb_build_object('${PROJECT_REVOCATIONS_KEY}',
+                COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb)),last_seen_at=NOW(),updated_at=NOW()
             WHERE id=$1 AND (install_id=$2 OR install_id IS NULL) RETURNING id,install_id`,
           [target.id, installId, hostname, platform, agentStatus]
         );
@@ -1022,7 +1037,8 @@ export class WorkerHub {
          VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, NOW(), NOW())
          ON CONFLICT (install_id) WHERE install_id IS NOT NULL DO UPDATE
            SET hostname=EXCLUDED.hostname, platform=EXCLUDED.platform, online=TRUE,
-               agents_status=EXCLUDED.agents_status, last_seen_at=NOW(), updated_at=NOW()
+               agents_status=EXCLUDED.agents_status || jsonb_build_object('${PROJECT_REVOCATIONS_KEY}',
+                 COALESCE(worker_nodes.agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb)), last_seen_at=NOW(), updated_at=NOW()
          RETURNING id, install_id`,
         [nodeKey, installId, hostname, platform, agentStatus]
       );
@@ -1038,7 +1054,8 @@ export class WorkerHub {
     this.nodeId = nodeId;
     this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
       UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
-    if (payload.authorizationSync === 1) this.authorizationSyncSockets.add(socket);
+    if (payload.authorizationSync === 1 || payload.authorizationSync === 2) this.authorizationSyncSockets.add(socket);
+    if (payload.authorizationSync === 2) this.preciseAuthorizationSockets.add(socket);
     this.nodeKey = nodeKey;
     this.lastHeartbeatAt = Date.now();
     this.lastAgentsStatus = agents;
@@ -1081,7 +1098,7 @@ export class WorkerHub {
     if (this.socket !== socket || socket.readyState !== 1) return;
 
     // 目录与权限确认前不开放派发，期间到达的原轮证据也按顺序消费。
-    await withCodeNodeAuthorization(this.dbContext, nodeId, () => this.syncCodeAuthorization(nodeId, socket, true));
+    await withCodeNodeAuthorization(this.dbContext, nodeId, () => this.syncCodeAuthorization(nodeId, socket));
     if (replay) while (replay.length) await replay.shift()!();
     this.registeringSockets.delete(socket);
     if (this.socket !== socket || socket.readyState !== 1) return;
@@ -1101,19 +1118,95 @@ export class WorkerHub {
     await this.reconcileWorkerConnection(socket);
   }
 
-  /** 调用方持有安装授权串行入口，防止旧快照覆盖期间提交的授权变更。 */
-  public async syncCodeAuthorization(nodeId: string, socket = this.socket, registrationComplete = false): Promise<void> {
-    if (!socket) return;
+  /** 新增项目只授予目标目录，安装正在重连时也可使用已登记的控制连接。 */
+  public async grantProjectDirectory(nodeId: string, absPath: string): Promise<void> {
+    if (this.captureCodeControlConnection()?.nodeId !== nodeId) return;
+    await this.callWorkerRpc('projects.add_dir', { absPath });
+  }
+
+  private sendRevokedSessionStops(socket: WebSocket, revocations: CodeProjectRevocation[]): void {
+    for (const { stops } of revocations) {
+      for (const stop of stops) {
+        if (this.socket !== socket || !this.isOnline()) return;
+        if (stop.needsAck) this.sendToWorker('code.abort_session', {
+          sessionId: stop.sessionId, stopEpoch: stop.stopEpoch, ...(stop.runId ? { runId: stop.runId } : {}),
+        });
+      }
+    }
+  }
+
+  /** 调用方持有安装授权入口。确认丢失时保留安装待办，由该安装上线补发。 */
+  public async reconcileProjectRevocation(nodeId: string, projectId: string): Promise<boolean> {
+    const connection = this.captureCodeControlConnection();
+    const revocation = (await listProjectRevocations(this.dbContext, nodeId)).find((item) => item.projectId === projectId);
+    if (!revocation) return true;
+    if (!connection || connection.nodeId !== nodeId || this.captureCodeControlConnection()?.identity !== connection.identity) return false;
+    const socket = connection.identity as WebSocket;
+    if (!this.preciseAuthorizationSockets.has(socket)) {
+      // 旧 Worker 只认识整份白名单，换线后在派发门内同步，并继续等准确的停止证据。
+      this.sendRevokedSessionStops(socket, [revocation]);
+      socket.close(1012, 'Worker project authorization changed');
+      return false;
+    }
+    try {
+      if (await this.applyProjectRevocation(nodeId, socket, revocation)) return true;
+    } catch {
+      // 本机尚未确认，保留待办，下一次登记必须再次同步。
+    }
+    if (this.socket === socket && this.isOnline()) socket.close(1012, 'Worker project revocation pending');
+    return false;
+  }
+
+  /** 在线周期补偿持久化确认失败，仍按当前安装串行处理。 */
+  public async retryProjectRevocations(): Promise<void> {
+    const connection = this.captureCodeDispatchConnection();
+    if (!connection) return;
+    const pending = await listProjectRevocations(this.dbContext, connection.nodeId);
+    if (pending.length === 0) return;
+    await withCodeNodeAuthorization(this.dbContext, connection.nodeId, async () => {
+      if (this.captureCodeDispatchConnection()?.identity !== connection.identity) return;
+      for (const { projectId } of pending) await this.reconcileProjectRevocation(connection.nodeId, projectId);
+    });
+  }
+
+  private async applyProjectRevocation(nodeId: string, socket: WebSocket, revocation: CodeProjectRevocation): Promise<boolean> {
+    const { projectId, directories, stops } = revocation;
+    const retainedDirectories = await this.codeAuthorizedDirectories(nodeId);
+    if (this.captureCodeControlConnection()?.identity !== socket) return false;
+    const synced = await this.callWorkerRpc<{ projectId?: string; authorizationApplied?: boolean }>('projects.revoke', {
+      projectId, directories, retainedDirectories, stops,
+    });
+    if (synced?.projectId !== projectId || synced.authorizationApplied !== true) return false;
+    await confirmProjectRevocation(this.dbContext, nodeId, projectId);
+    return true;
+  }
+
+  private async codeAuthorizedDirectories(nodeId: string): Promise<string[]> {
+    const dirs = await this.dbContext.query<{ abs_path: string }>(
+      `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1
+       UNION
+       SELECT s.worktree_path FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id
+        WHERE p.worker_node_id=$1 AND s.worktree_path IS NOT NULL AND s.worktree_status NOT IN ('removed', 'failed')`, [nodeId]
+    );
+    return dirs.map(({ abs_path }) => abs_path);
+  }
+
+  /** 重连时在安装授权入口内替换受 Hub 管理的目录和权限。在线变更走精确目标。 */
+  private async syncCodeAuthorization(nodeId: string, socket: WebSocket): Promise<void> {
     const current = () => this.captureCodeControlConnection()?.identity === socket && this.nodeId === nodeId;
     if (!current()) return;
     try {
-      if (registrationComplete) await retryCodeDispatchStops(this.dbContext, this);
-      const dirs = await this.dbContext.query<{ abs_path: string }>(
-        `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1
-         UNION
-         SELECT s.worktree_path FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id
-          WHERE p.worker_node_id=$1 AND s.worktree_path IS NOT NULL AND s.worktree_status NOT IN ('removed', 'failed')`, [nodeId]
-      );
+      await retryCodeDispatchStops(this.dbContext, this);
+      const revocations = await listProjectRevocations(this.dbContext, nodeId);
+      if (this.preciseAuthorizationSockets.has(socket)) {
+        for (const revocation of revocations) {
+          if (!await this.applyProjectRevocation(nodeId, socket, revocation)) throw new Error('Worker 未确认项目撤权');
+        }
+      } else if (revocations.length) {
+        this.legacyRevocationSockets.add(socket);
+        this.sendRevokedSessionStops(socket, revocations);
+      }
+      const dirs = await this.codeAuthorizedDirectories(nodeId);
       const permissions = await resolveEffectivePermissions(this.dbContext, { nodeId });
       if (!current()) return;
       // 旧 Worker 按原有设置帧顺序收紧。同步 RPC 回报确认目录替换，现行 Worker 还确认整个权限快照。
@@ -1124,12 +1217,15 @@ export class WorkerHub {
         }
       }
       const synced = await this.callWorkerRpc<{ authorizedDirs?: string[]; authorizationApplied?: boolean }>('projects.sync_dirs', {
-        authorizedDirs: dirs.map(({ abs_path }) => abs_path),
+        authorizedDirs: dirs,
         sessionPermissions: Object.fromEntries(permissions),
-        registrationComplete,
+        registrationComplete: true,
       });
       if (modern && synced?.authorizationApplied !== true) {
         throw new Error('Worker 未确认权限同步');
+      }
+      if (this.legacyRevocationSockets.has(socket) && !Array.isArray(synced?.authorizedDirs)) {
+        throw new Error('旧 Worker 未确认授权目录');
       }
     } catch (error) {
       if (current()) socket.close(1011, 'Worker authorization sync failed');
@@ -1175,6 +1271,22 @@ export class WorkerHub {
     this.reconcilingSocket = socket;
     this.activeReconcileSocket = socket;
     try {
+      if (this.legacyRevocationSockets.has(socket) && this.nodeId) {
+        const nodeId = this.nodeId;
+        const ready = await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
+          const pending = await listProjectRevocations(this.dbContext, nodeId);
+          // 撤权可能在白名单同步后关闭这条旧连接。关闭中的连接不能确认更新的目录撤销。
+          if (this.captureCodeControlConnection()?.identity !== socket) return false;
+          if (pending.some(({ stops }) => stops.some(({ needsAck }) => needsAck))) {
+            this.sendRevokedSessionStops(socket, pending);
+            return false;
+          }
+          for (const { projectId } of pending) await confirmProjectRevocation(this.dbContext, nodeId, projectId);
+          return true;
+        });
+        if (!ready) return;
+        this.legacyRevocationSockets.delete(socket);
+      }
       await this.hooks.onWorkerOnline?.();
     } catch (err) {
       this.logger.warn(
@@ -1216,7 +1328,8 @@ export class WorkerHub {
     if (this.nodeId) {
       await this.dbContext.query(
         `UPDATE worker_nodes
-         SET online = TRUE, agents_status = $1::jsonb, last_seen_at = NOW(), updated_at = NOW()
+         SET online = TRUE, agents_status = $1::jsonb || jsonb_build_object('${PROJECT_REVOCATIONS_KEY}',
+           COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb)), last_seen_at = NOW(), updated_at = NOW()
          WHERE id = $2`,
         [JSON.stringify(agents), this.nodeId]
       );
@@ -1697,7 +1810,13 @@ export class WorkerHub {
       (rawKind === 'aborted' || asObject(payload.payload)?.code === 'ABORTED' || eventId === `aborted-${runId}`);
     const persisted = await this.dbContext.withTransaction(async (tx) => {
       const session = await this.lockDispatchSession(tx, sessionId, socket);
-      if (!session) return;
+      if (!session) {
+        const stopEpoch = payload.stopEpoch === undefined ? null : readDispatchVersion(payload.stopEpoch);
+        if (legacyAbort && this.nodeId && socket === this.socket && (payload.stopEpoch === undefined || stopEpoch)) {
+          await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, runId);
+        }
+        return;
+      }
       const stopEvidence = legacyAbort && stopping(session) &&
         (payload.stopEpoch === undefined || readDispatchVersion(payload.stopEpoch) === codeStopEpoch(session));
       // 宽限期过后活动槽已经封口。旧协议只能为精确目标确认退出，不能再写正文或归属。
@@ -2489,7 +2608,11 @@ export class WorkerHub {
     await withCodeSessionDispatch(this.dbContext, sessionId, async () => {
       const settled = await this.dbContext.withTransaction(async (tx) => {
         const slot = await this.lockDispatchSession(tx, sessionId, socket);
-        if (!slot || payload.receiptStoreId !== this.receiptStoreId) return false;
+        if (payload.receiptStoreId !== this.receiptStoreId || socket !== this.socket) return false;
+        if (!slot) {
+          if (this.nodeId) await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, frame.runId);
+          return false;
+        }
         return settleCodeStop(tx, sessionId, stopEpoch, frame.runId);
       });
       if (settled) this.notifyStopConfirmed(sessionId);
