@@ -3,7 +3,8 @@
  * 职责：根据是否处于新会话草稿态，切换 CodeDraftSession 与 CodeThread；
  * 草稿态提供面包屑与主机状态，活跃态沿用 CodeThread 的会话头与输入条。
  */
-import type { CodeAgentId, RuntimeKind } from '@nbot/shared';
+import { useEffect, useRef } from 'react';
+import type { CodeAgentId, CodeAttentionEventDto, RuntimeKind } from '@nbot/shared';
 import { CodeDraftSession, type CodeDraftCreateParams } from './CodeDraftSession';
 import { CodeThread, type CodeThreadProps } from './CodeThread';
 
@@ -15,6 +16,13 @@ export interface CodeWorkbenchProps extends CodeThreadProps {
   draftInitialContent?: string;
   onAddWorkspace: () => void;
   onCreateDraftSession: (params: CodeDraftCreateParams) => Promise<void>;
+  attentionTarget?: CodeAttentionEventDto;
+  onViewAttentionSession?: (sessionId: string, selected: CodeAttentionEventDto | undefined, signal: AbortSignal) => Promise<void>;
+}
+
+function prioritizeSource<T extends { id: string }>(items: T[], id: string | null) {
+  const target = items.find((item) => item.id === id);
+  return target ? [target, ...items.filter((item) => item !== target)] : items;
 }
 
 export function CodeWorkbench({
@@ -25,8 +33,41 @@ export function CodeWorkbench({
   draftInitialContent,
   onAddWorkspace,
   onCreateDraftSession,
+  attentionTarget,
+  onViewAttentionSession,
   ...threadProps
 }: CodeWorkbenchProps) {
+  const sessionId = draftOpen ? undefined : threadProps.activeSession?.id;
+  const selected = attentionTarget?.sessionId === sessionId ? attentionTarget : undefined;
+  const sourceRef = useRef<HTMLDivElement>(null);
+  const approval = selected?.kind === 'approval' ? threadProps.approvals.find((item) => item.id === selected.sourceId) : undefined;
+  const question = selected?.kind === 'question'
+    ? threadProps.questions?.find((item) => item.id === selected.sourceId && item.status === 'pending') : undefined;
+  const sourceReady = Boolean(approval || question);
+  const approvalIndex = approval && approval.scope !== 'outside'
+    ? threadProps.approvals.filter((item) => item.codeSessionId === sessionId && item.scope === 'outside').length : 0;
+
+  useEffect(() => {
+    if (!sessionId || !onViewAttentionSession) return;
+    // 只有工作台已进入原会话才标读，草稿和只打开收件箱的情况都不触发。
+    const visit = new AbortController();
+    void onViewAttentionSession(sessionId, selected, visit.signal);
+    return () => visit.abort();
+  }, [sessionId, selected, onViewAttentionSession]);
+
+  useEffect(() => {
+    if (!sourceReady || !sessionId) return;
+    // 消息历史到位后，将原有审批/提问区带入视口，避免滚动惯例直接落到长会话末尾。
+    const frame = requestAnimationFrame(() => {
+      const cards = sourceRef.current?.querySelector('.nbot-layer-content');
+      // CodeThread 先显示工作区外审批，再显示工作区内审批，两组各自保留原有表单。
+      const target = selected?.kind === 'question' ? cards?.querySelector<HTMLElement>('section[aria-label="助手提问"]')
+        : cards?.querySelectorAll<HTMLElement>('article')[approvalIndex];
+      target?.scrollIntoView?.({ block: 'nearest' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [sessionId, selected, sourceReady, approvalIndex, threadProps.messages]);
+
   if (draftOpen || !threadProps.activeSession) {
     return (
       <CodeDraftSession
@@ -46,5 +87,11 @@ export function CodeWorkbench({
     );
   }
 
-  return <CodeThread {...threadProps} />;
+  // 保留原处理表单，将收件箱命中的那张卡排在同类事项的首位。
+  return <div ref={sourceRef} className="flex min-h-0 flex-1 flex-col">
+    <CodeThread {...threadProps}
+      approvals={approval ? prioritizeSource(threadProps.approvals, approval.id) : threadProps.approvals}
+      questions={question && threadProps.questions ? prioritizeSource(threadProps.questions, question.id) : threadProps.questions}
+    />
+  </div>;
 }

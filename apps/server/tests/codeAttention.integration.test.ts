@@ -108,7 +108,15 @@ async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles:
     await new Promise<void>((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
     return { ws, frames };
   }
-  const client = (token = ownerToken) => connect(`/ws/client?token=${encodeURIComponent(token)}`);
+  const client = async (token = ownerToken) => {
+    const connection = await connect('/ws/client');
+    connection.ws.send(JSON.stringify({ type: 'auth', token }));
+    // 等到服务端确认鉴权，收到失效帧后走独立 HTTP 请求对账。
+    await vi.waitFor(() => expect(connection.frames).toContainEqual(expect.objectContaining({
+      type: 'ws.connected',
+    })), { timeout: 5000 });
+    return { ...connection, snapshot: (query = '') => snapshot(query, token) };
+  };
   const installId = randomUUID();
   const receiptStoreId = randomUUID();
   let worker: Awaited<ReturnType<typeof connect>>;
@@ -155,8 +163,8 @@ async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles:
     await vi.waitFor(() => expect(worker.frames.some((frame) => frame.type === 'code.stream_ack' && frame.payload?.eventId === eventId))
       .toBe(true), { timeout: 5000 });
   };
-  const snapshot = async (query = ''): Promise<CodeAttentionListDto> => {
-    const result = await request('GET', `${attentionUrl}${query}`);
+  const snapshot = async (query = '', token = ownerToken): Promise<CodeAttentionListDto> => {
+    const result = await request('GET', `${attentionUrl}${query}`, undefined, token);
     expect(result.statusCode).toBe(200);
     return result.json().data;
   };
@@ -174,6 +182,27 @@ async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles:
   };
   return { get db() { return bundle.dbContext; }, request, client, familyToken, ownerId, session, activate, send, stream, snapshot, restart,
     rpc, projectId, disconnectWorker, connectWorker };
+}
+
+type AttentionClient = Awaited<ReturnType<Awaited<ReturnType<typeof makeAttentionFixture>>['client']>>;
+
+// 从服务端写入确认到所有在线端取回同版状态，统一以五秒为上限。
+async function refetchOnChange(
+  clients: AttentionClient[],
+  revision: string,
+  affectedIds?: string[],
+) {
+  const confirmedAt = performance.now();
+  return Promise.all(clients.map(async (client) => {
+    await vi.waitFor(() => {
+      const change = client.frames.find(({ type, payload }) => type === 'code.attention.changed' && payload?.revision === revision);
+      expect(change).toBeDefined();
+      if (affectedIds) expect(change?.payload).toEqual({ revision, affectedIds, refetchAll: false });
+    }, { timeout: 5000 });
+    const snapshot = await client.snapshot();
+    expect(performance.now() - confirmedAt).toBeLessThan(5000);
+    return snapshot;
+  }));
 }
 
 it('M2-A/C synchronizes exact source state over three owner sockets and excludes family', async () => withAttentionFixture(async (f) => {
@@ -196,6 +225,9 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
   const q = first.pending.find(({ kind }) => kind === 'question')!;
   expect(a.title).toBe('待审批');
   expect(q.title).toBe('待回答');
+  const original = await f.request('GET', `/api/v1/code/sessions/${a.sessionId}/lineage`);
+  expect(original.statusCode).toBe(200);
+  expect(original.json().data.parent.id).toBe(a.sessionId);
   expect(await f.db.query('SELECT kind FROM code_attention_events ORDER BY kind')).toEqual([{ kind: 'approval' }, { kind: 'question' }]);
   const one = await f.snapshot('?view=pending&limit=1');
   expect(one.nextCursor).toBeTruthy();
@@ -215,19 +247,28 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
   expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
   expect((await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [a.id, q.id] })).json().error)
     .toEqual({ code: 'VALIDATION_ERROR', message: 'Invalid attention request', userMessage: '收件箱请求格式有误，请检查后重试' });
-  for (const client of [desktop, mobile, web]) await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
-    type: 'code.attention.changed', payload: { revision: '3', affectedIds: [a.id], refetchAll: false },
-  })), { timeout: 5000 });
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], '3', [a.id])) {
+    expect(snapshot).toMatchObject({ revision: '3', counts: { pendingCount: 2, unreadCount: 1 } });
+    expect(snapshot.pending).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: a.id, readAt: expect.any(String) }), expect.objectContaining({ id: q.id, readAt: null }),
+    ]));
+  }
   expect((await f.snapshot(`?sessionId=${target.sessionId}`)).pending.find(({ id }) => id === a.id)?.readAt).toBeTruthy();
   f.send('code.approval.requested', approval);
   const decisions = await Promise.all([1, 2].map(() => f.request('POST', `/api/v1/code/approvals/${a.sourceId}/decision`, { decision: 'approve' })));
   expect(decisions.map(({ statusCode }) => statusCode).sort()).toEqual([200, 409]);
-  expect((await f.snapshot()).pending.map(({ id }) => id)).toEqual([q.id]);
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], '4', [a.id])) {
+    expect(snapshot.revision).toBe('4');
+    expect(snapshot.pending.map(({ id }) => id)).toEqual([q.id]);
+  }
   const resolved = await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [a.id] });
   expect(resolved.statusCode).toBe(409);
   expect(resolved.json().error.code).toBe('ALREADY_RESOLVED');
   const answer = await f.request('POST', `/api/v1/code/questions/${q.sourceId}/answer`, { answers: [{ questionId: 'q1', text: 'done' }] });
   expect(answer.statusCode).toBe(200);
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], '5', [q.id])) {
+    expect(snapshot).toMatchObject({ revision: '5', counts: { pendingCount: 0, unreadCount: 0 }, pending: [] });
+  }
   f.send('code.question.requested', question);
   const settled = await f.snapshot();
   expect(settled.revision).toBe('5');
@@ -235,11 +276,11 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
   expect(family.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
   const reconnected = await f.client();
   expect(reconnected.ws.readyState).toBe(WebSocket.OPEN);
-  expect(await f.snapshot()).toEqual(settled);
+  expect(await reconnected.snapshot()).toEqual(settled);
   await f.restart();
   f.send('code.approval.requested', approval);
   f.send('code.question.requested', question);
-  expect(await f.snapshot()).toEqual(settled);
+  expect(await (await f.client()).snapshot()).toEqual(settled);
   expect(await f.db.query('SELECT kind, read_at IS NOT NULL AS read, settled_at IS NOT NULL AS settled FROM code_attention_events ORDER BY kind'))
     .toEqual([{ kind: 'approval', read: true, settled: true }, { kind: 'question', read: false, settled: true }]);
 }), 45_000);
@@ -247,6 +288,7 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
 it('M2-B/C groups actual failed runs, preserves exact counts and settles only the recovered session', async () => withAttentionFixture(async (f) => {
   const desktop = await f.client();
   const mobile = await f.client();
+  const web = await f.client();
   const family = await f.client(f.familyToken);
   const first = await f.session();
   const second = await f.session();
@@ -280,17 +322,19 @@ it('M2-B/C groups actual failed runs, preserves exact counts and settles only th
   expect((await f.request('GET', `${groupUrl}?revision=${full.revision}`, undefined, f.familyToken)).statusCode).toBe(403);
   const ignore = await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [six.event] });
   expect(ignore.statusCode).toBe(200);
-  await vi.waitFor(() => expect(mobile.frames).toContainEqual(expect.objectContaining({ type: 'code.attention.changed',
-    payload: { revision: ignore.json().data.revision, affectedIds: [six.event], refetchAll: false } })), { timeout: 5000 });
-  const resumed = await f.snapshot();
-  expect(resumed.ignored.map(({ id }) => id)).toEqual([six.event]);
-  expect(resumed.recent.map(({ id, sourceCount }) => [id, sourceCount])).toEqual([[eleven.event, 1], [seven.event, 1], [nine.event, 1]]);
-  expect(resumed.counts.unreadCount).toBe(3);
+  for (const resumed of await refetchOnChange([desktop, mobile, web], ignore.json().data.revision, [six.event])) {
+    expect(resumed.ignored.map(({ id }) => id)).toEqual([six.event]);
+    expect(resumed.recent.map(({ id, sourceCount }) => [id, sourceCount])).toEqual([[eleven.event, 1], [seven.event, 1], [nine.event, 1]]);
+    expect(resumed.counts.unreadCount).toBe(3);
+  }
   expect((await f.request('GET', `${groupUrl}?revision=${full.revision}&cursor=${details.json().data.cursor}`)).json().error.code)
     .toBe('ATTENTION_CURSOR_STALE');
   const restore = await f.request('PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [six.event] });
   expect(restore.statusCode).toBe(200);
-  expect((await f.snapshot()).ignored).toEqual([]);
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], restore.json().data.revision, [six.event])) {
+    expect(snapshot.ignored).toEqual([]);
+    expect(snapshot.recent.find(({ id }) => id === nine.event)?.sourceCount).toBe(2);
+  }
 
   const pendingTarget = await f.activate(await f.session());
   f.send('code.question.requested', { ...pendingTarget, reqId: randomUUID(), title: 'Owner question', questions: [] });
@@ -321,8 +365,9 @@ it('M2-B/C groups actual failed runs, preserves exact counts and settles only th
   finishRecovery!();
   expect((await recovery).json().data.status).toBe('recovered');
   const after = await f.snapshot();
-  expect(after.recent.map(({ id }) => id)).toEqual([seven.event]);
-  await vi.waitFor(() => expect(desktop.frames.some(({ type, payload }) => type === 'code.attention.changed' && payload?.revision === after.revision)).toBe(true));
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], after.revision)) {
+    expect(snapshot.recent.map(({ id }) => id)).toEqual([seven.event]);
+  }
   expect(await f.db.query('SELECT DISTINCT settled_reason FROM code_attention_events WHERE code_session_id=$1', [first]))
     .toEqual([{ settled_reason: 'recovered' }]);
   await f.stream({ ...six, kind: 'error', content: 'late' });

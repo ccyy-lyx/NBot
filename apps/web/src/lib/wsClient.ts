@@ -3,7 +3,7 @@
  * 职责：连接 /ws/client 后经首帧发送 { type: 'auth', token } 完成鉴权（绝不在 URL 查询串暴露明文令牌），
  * 定期发送带 nonce 的心跳并检测 pong；回前台/切网时立即探活；断线自动退避重连。
  */
-import type { WsEvent, WsRevokedPayload } from '@nbot/shared';
+import type { CodeAttentionChanged, WsEvent, WsRevokedPayload } from '@nbot/shared';
 import { getApiBaseUrl } from './api';
 
 const HEARTBEAT_INTERVAL_MS = 25000;
@@ -12,6 +12,15 @@ const PROBE_TIMEOUT_MS = 3000;
 export type WsListener = (event: WsEvent) => void;
 export type WsConnectionState = 'connecting' | 'online' | 'syncing' | 'offline';
 export type WsStateListener = (state: WsConnectionState) => void;
+
+/** 收件箱实时帧只携带失效范围，清单和计数由 HTTP 重新核验。 */
+export function readCodeAttentionChange(event: WsEvent): CodeAttentionChanged | null {
+  if (event.type !== 'code.attention.changed' || !event.payload || typeof event.payload !== 'object') return null;
+  const { revision, affectedIds, refetchAll } = event.payload as Partial<CodeAttentionChanged>;
+  if (typeof revision !== 'string' || !/^\d{1,19}$/.test(revision) || typeof refetchAll !== 'boolean' ||
+      !Array.isArray(affectedIds) || !affectedIds.every((id) => typeof id === 'string')) return null;
+  return { revision, affectedIds, refetchAll };
+}
 
 export interface WsClientOptions {
   token: string;

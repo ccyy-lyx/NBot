@@ -4,6 +4,7 @@
  */
 import {
   ErrorCode,
+  type AttentionAction,
   type ApiErrorBody,
   type ApiResponse,
   type AuthResp,
@@ -29,6 +30,9 @@ import {
   type ChatMcpServerUpsert,
   type CodeApprovalDecision,
   type CodeApprovalDto,
+  type CodeAttentionCountsDto,
+  type CodeAttentionGroupDto,
+  type CodeAttentionListDto,
   type ChatUsageListDto,
   type ChatUsageStatsDto,
   type CodeAgentCapabilitiesDto,
@@ -120,6 +124,19 @@ export type CodeSendMessageResult =
       deduplicated?: boolean;
     }
   | CodeSendMessageQueuedDto;
+
+export type CodeAttentionView = 'all' | 'pending' | 'recent' | 'ignored';
+export type CodeAttentionSummary = Pick<CodeAttentionListDto, 'revision' | 'quiet' | 'counts'>;
+type AttentionPageQuery = { limit?: number; cursor?: string };
+const attentionPath = '/api/v1/code/attention';
+
+function attentionQuery(query: Record<string, string | number | undefined>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined) params.set(key, String(value));
+  }
+  return params.size ? `?${params}` : '';
+}
 
 const DEFAULT_TIMEOUT_MS = 30000;
 
@@ -1138,6 +1155,40 @@ export class NBotApiClient {
     sessionId: string
   ): Promise<{ items: CodeMessageDto[] }> {
     return this.request(`/api/v1/code/sessions/${sessionId}/messages`);
+  }
+
+  // 收件箱自己处理 403，避免通用通知遮住清理后的权限反馈。
+  public listCodeAttention(
+    query: AttentionPageQuery & { view?: CodeAttentionView; sessionId?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<CodeAttentionListDto> {
+    return this.request(`${attentionPath}${attentionQuery(query)}`, { signal, notifyForbidden: false });
+  }
+
+  public getCodeAttentionCounts(signal?: AbortSignal): Promise<CodeAttentionSummary> {
+    return this.request(`${attentionPath}/counts`, { signal, notifyForbidden: false });
+  }
+
+  public getCodeAttentionGroup(
+    id: string, query: AttentionPageQuery & { revision: string }, signal?: AbortSignal,
+  ): Promise<CodeAttentionGroupDto> {
+    return this.request(`${attentionPath}/groups/${encodeURIComponent(id)}${attentionQuery(query)}`, {
+      signal, notifyForbidden: false,
+    });
+  }
+
+  public patchCodeAttentionEvents(
+    action: AttentionAction, ids: string[], signal?: AbortSignal,
+  ): Promise<{ revision: string; changedIds: string[]; counts: CodeAttentionCountsDto }> {
+    return this.request(`${attentionPath}/events`, {
+      method: 'PATCH', body: JSON.stringify({ action, ids }), signal, notifyForbidden: false,
+    });
+  }
+
+  public patchCodeAttentionPreferences(quiet: boolean, signal?: AbortSignal): Promise<CodeAttentionSummary> {
+    return this.request(`${attentionPath}/preferences`, {
+      method: 'PATCH', body: JSON.stringify({ quiet }), signal, notifyForbidden: false,
+    });
   }
 
   /** M1 S18/S19：Chat Token 用量 */

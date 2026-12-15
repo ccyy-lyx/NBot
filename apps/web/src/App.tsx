@@ -3,7 +3,7 @@
  * 职责：挂载 AuthProvider、管理轻量 History 路由、深浅色主题与实时三端同步会话流，
  * 串联认证页、双视角主框架、手机/桌面侧栏直开多助手单聊、流式对话（带 streamId 防交错与主人重试）及设置页。
  */
-import { Sparkles } from 'lucide-react';
+import { Bell, Sparkles } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -31,6 +31,7 @@ import {
   type CodeAgentStatusDto,
   type CodeApprovalDto,
   type CodeApprovalStatus,
+  type CodeAttentionEventDto,
   type CodeMessageDto,
   type CodePermissionRuleDto,
   type CodeQuestionDto,
@@ -89,6 +90,7 @@ import {
 } from './context/AuthContext';
 import { useTheme } from './hooks/useTheme';
 import { pdfSendError } from './hooks/useChatPdfDraft';
+import { useCodeAttention } from './hooks/useCodeAttention';
 import { useCodeSendQueue } from './hooks/useCodeSendQueue';
 import { ApiClientError, type NBotApiClient } from './lib/api';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
@@ -219,7 +221,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
     title: string;
     content: string;
   } | null>(null);
-  const [codeInboxOpen, setCodeInboxOpen] = useState(false);
+  const [codeInboxOwner, setCodeInboxOwner] = useState<string | null>(null);
+  const attentionNavigation = useRef(0);
+  const [attentionTarget, setAttentionTarget] = useState<CodeAttentionEventDto>();
+  const directAttention = /^\/code\/attention\/?$/i.test(pathname);
+  const codeInboxOpen = isOwnerRole && (directAttention || (userId !== null && codeInboxOwner === userId));
+  const codeAttention = useCodeAttention({ api, ownerId: isOwnerRole ? userId : null, open: codeInboxOpen, subscribeWs, subscribeWsState });
   const [chatFocusByConv, setChatFocusByConv] = useState<
     Record<string, string | null>
   >({});
@@ -317,9 +324,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [activeCodeSessionId, setActiveCodeSessionId] = useState<string | null>(
     null
   );
-  const [globalPendingCodeQuestions, setGlobalPendingCodeQuestions] = useState<
-    CodeQuestionDto[]
-  >([]);
   const [codeMessagesBySession, setCodeMessagesBySession] = useState<
     Record<string, CodeMessageDto[]>
   >({});
@@ -879,6 +883,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   const handleSelectCodeSession = useCallback(
     (sessionId: string) => {
+      setAttentionTarget(undefined);
       setCodeDraftOpen(false);
       setActiveCodeSessionId(sessionId);
       navigate('/code');
@@ -889,13 +894,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const refreshArchivedCodeSessions = useCallback(async () => {
     const res = await api.listCodeSessions(undefined, true);
     setArchivedCodeSessions(Array.isArray(res.items) ? res.items : []);
-  }, [api]);
-
-  const refreshGlobalCodeQuestions = useCallback(async () => {
-    const res = await api.listPendingCodeQuestions();
-    setGlobalPendingCodeQuestions(
-      Array.isArray(res.items) ? res.items : []
-    );
   }, [api]);
 
   const handleOpenArchivedCode = useCallback(() => {
@@ -1881,7 +1879,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setArchivedCodeSessions([]);
     setArchivedCodeOpen(false);
     setDeleteCodeTarget(null);
-    setGlobalPendingCodeQuestions([]);
+    setCodeInboxOwner(null);
+    setAttentionTarget(undefined);
     setActiveCodeSessionId(null);
     setCodeMessagesBySession({});
     setCodeRecoveryBySession({});
@@ -2023,6 +2022,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }));
       })
       .catch(() => undefined);
+    if (attentionTarget?.sessionId === sessionId && attentionTarget.kind === 'approval') {
+      // 全局审批只取前 100 条。直达时重新读取原会话，保证目标卡片进入处理区。
+      void api.listCodeApprovals({ sessionId }).then(({ items }) => {
+        if (!active || !Array.isArray(items)) return;
+        setCodeApprovals((previous) => [...previous.filter((item) => item.codeSessionId !== sessionId), ...items]);
+      }).catch(() => undefined);
+    }
     api
       .getCodeRecovery(sessionId)
       .then((dto) => {
@@ -2033,7 +2039,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     return () => {
       active = false;
     };
-  }, [api, userId, isOwnerRole, activeCodeSessionId, applyCodeRecovery]);
+  }, [api, userId, isOwnerRole, activeCodeSessionId, applyCodeRecovery, attentionTarget]);
 
   // B2-6：子会话不进入主列表；选中未知 id 时按 id 拉取并缓存，避免回落到草稿页
   useEffect(() => {
@@ -2862,7 +2868,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
             title: 'NBot · Code 助手提问待回答',
             body: question.title || '助手需要你确认后才会继续执行',
           });
-          void refreshGlobalCodeQuestions().catch(() => undefined);
         }
       } else if (isOwnerRole && event.type === 'code.question.answered') {
         const question = p as unknown as CodeQuestionDto;
@@ -2876,7 +2881,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
               ),
             };
           });
-          void refreshGlobalCodeQuestions().catch(() => undefined);
         }
       } else if (isOwnerRole && event.type === 'code.question.closed') {
         // S4：停止会话 / 主力电脑断线时，提问卡与审批卡同时失效
@@ -2900,7 +2904,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
               ),
             };
           });
-          void refreshGlobalCodeQuestions().catch(() => undefined);
         }
       } else if (isOwnerRole && event.type === 'code.approval.requested') {
         const approval = p.approval as CodeApprovalDto | undefined;
@@ -3016,7 +3019,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
     refreshCodeWorkspace,
     refreshCodeRules,
     refreshArchivedCodeSessions,
-    refreshGlobalCodeQuestions,
     activeCodeSessionId,
     navigate,
     flushQueuedCodeSend,
@@ -3124,11 +3126,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
     resumeQueuedCodeSend,
   ]);
 
-  useEffect(() => {
-    if (!userId || !isOwnerRole) return;
-    void refreshGlobalCodeQuestions().catch(() => undefined);
-  }, [userId, isOwnerRole, refreshGlobalCodeQuestions]);
-
   const sidebarItems = useMemo<SidebarItem[]>(() => {
     const items: SidebarItem[] = [];
     if (isOwnerRole) {
@@ -3203,29 +3200,35 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [conversations, activeConvId]
   );
 
-  // Code 待办：Chat 模式不混列表，但用全局铃铛提醒；点击直达最近待办会话
-  const codeAttention = useMemo(() => {
-    const approvals = codeApprovals.filter((item) => item.status === 'pending');
-    const localQuestions = Object.values(codeQuestionsBySession)
-      .flat()
-      .filter((item) => item.status === 'pending');
-    const questionCount = Math.max(
-      globalPendingCodeQuestions.length,
-      localQuestions.length
-    );
-    return {
-      count: approvals.length + questionCount,
-      firstSessionId:
-        approvals[0]?.codeSessionId ??
-        globalPendingCodeQuestions[0]?.codeSessionId ??
-        localQuestions[0]?.codeSessionId ??
-        null,
-    };
-  }, [codeApprovals, codeQuestionsBySession, globalPendingCodeQuestions]);
+  const closeCodeAttention = useCallback(() => {
+    attentionNavigation.current += 1;
+    setCodeInboxOwner(null);
+    if (directAttention) navigate('/code');
+  }, [directAttention, navigate]);
 
-  const handleOpenCodeAttention = useCallback(() => {
-    setCodeInboxOpen(true);
-  }, []);
+  const openAttentionSession = async (item: CodeAttentionEventDto) => {
+    const navigation = ++attentionNavigation.current;
+    const accountVersion = codeAccountRef.current.version;
+    const viewVersion = codeViewRef.current.version;
+    const current = () => attentionNavigation.current === navigation &&
+      codeAccountRef.current.version === accountVersion && codeViewRef.current.version === viewVersion;
+    try {
+      const { parent: session } = await api.getCodeLineage(item.sessionId);
+      if (!current()) return;
+      if (session?.id !== item.sessionId || session.archivedAt) {
+        void codeAttention.refresh();
+        return;
+      }
+      setCodeExtraSessions((previous) => ({ ...previous, [session.id]: session }));
+      closeCodeAttention();
+      handleSelectCodeSession(session.id);
+      setAttentionTarget(item);
+    } catch {
+      if (!current()) return;
+      void codeAttention.refresh();
+      showToast('无法打开原会话', '请检查会话是否仍可访问后重试');
+    }
+  };
 
   /** S7：手机端 Code 顶部紧凑面包屑（项目 / 会话标题 / 锁定 / 主机状态） */
   const codeMobileSession = activeCodeSessionId
@@ -3491,6 +3494,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }
 
   const isOwner = user.role === 'owner';
+  const unreadAttention = codeAttention.summary?.counts.unreadCount;
   const workflowUpgradeTarget = workflowUpgradeProjectId
     ? codeStatus?.projects.find(
         (project) => project.id === workflowUpgradeProjectId
@@ -3499,6 +3503,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   return (
     <>
+      <div className="flex h-dvh min-h-0 flex-col" style={{ color: 'var(--text)' }}>
+        {isOwner && !codeAttention.denied && (
+          <header className="flex shrink-0 justify-end border-b px-3" style={{ backgroundColor: 'var(--card-bg)', borderColor: 'var(--border)' }}>
+            <button type="button" aria-haspopup="dialog" aria-expanded={codeInboxOpen}
+              aria-label={unreadAttention === undefined ? '打开「需要你」' : `打开「需要你」，${unreadAttention} 条未读`}
+              className="flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-xs font-semibold cursor-pointer"
+              onClick={() => setCodeInboxOwner(user.id)}>
+              <Bell size={16} aria-hidden />需要你
+              {!!unreadAttention && <span aria-hidden className="rounded-full px-1.5 text-white" style={{ backgroundColor: 'var(--red)' }}>
+                {unreadAttention > 99 ? '99+' : unreadAttention}
+              </span>}
+            </button>
+          </header>
+        )}
+        <div className="min-h-0 flex-1 [&>div]:h-full">
       <AppShell
         theme={theme}
         onToggleTheme={toggleTheme}
@@ -3576,8 +3595,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }}
         onNewGroup={() => setCreateGroupOpen(true)}
         workerOnline={isOwner ? Boolean(codeStatus?.online) : false}
-        codeAttentionCount={isOwnerRole ? codeAttention.count : 0}
-        onOpenCodeAttention={handleOpenCodeAttention}
         onCopyConversationId={(id) => void handleCopyConversationId(id)}
         onRequestRename={handleRequestRename}
         onPinConversation={handlePinConversation}
@@ -3591,6 +3608,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         onRequestDelete={handleRequestDelete}
         onOpenArchived={handleOpenArchived}
         renderMain={(nav) => {
+        if (directAttention) return null;
         const ownerBackupBanner =
           isOwner && backupFailedAlert ? (
             <div
@@ -3676,6 +3694,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
           return wrapOwnerBanner(
             <CodeWorkbench
+              attentionTarget={attentionTarget}
+              onViewAttentionSession={codeAttention.markSessionRead}
               draftOpen={codeDraftOpen || !activeCodeSession}
               draftProjectId={codeDraftProjectId}
               draftAgentId={codeDraftAgentId}
@@ -3790,7 +3810,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     err instanceof ApiClientError &&
                     err.code === 'PENDING_QUESTION'
                   ) {
-                    void refreshGlobalCodeQuestions().catch(() => undefined);
+                    void codeAttention.refresh();
                     showToast('请先回答助手提问', err.userMessage);
                   }
                   throw err;
@@ -4556,6 +4576,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         );
       }}
       />
+        </div>
+      </div>
       <NewConversationModal
         open={newConversationOpen}
         bots={bots}
@@ -4704,17 +4726,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
           }}
         />
       )}
-      <CodeAttentionInbox
-        open={codeInboxOpen}
-        approvals={codeApprovals}
-        questions={globalPendingCodeQuestions}
-        sessions={codeSessions}
-        onClose={() => setCodeInboxOpen(false)}
-        onOpenSession={(sessionId) => {
-          setCodeInboxOpen(false);
-          handleSelectCodeSession(sessionId);
-        }}
-      />
+      {codeInboxOpen && <CodeAttentionInbox
+        key={userId}
+        state={codeAttention}
+        sessions={[...codeSessions, ...Object.values(codeExtraSessions)]}
+        onClose={closeCodeAttention}
+        onOpenSession={(item) => void openAttentionSession(item)}
+      />}
     </>
   );
 }

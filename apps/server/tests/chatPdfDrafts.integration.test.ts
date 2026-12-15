@@ -33,9 +33,9 @@ describe('0050 PDF 草稿迁移', () => {
           VALUES ($1, 'user', '旧记录')`, [conv.id]);
       }
       const applied = await db.runMigrations();
+      // 完整迁移目录也会应用 0050 之后的增量。此处核验 PDF 草稿迁移及其数据和结构。
       expect(applied).toContain(migrationName);
       if (previous) {
-        expect(applied).toEqual([migrationName]);
         expect(await db.query(`SELECT content, pdf_send_draft_id FROM chat_messages`))
           .toEqual([{ content: '旧记录', pdf_send_draft_id: null }]);
       }

@@ -67,8 +67,8 @@ describe('0049 Code 派发状态机向前兼容迁移', () => {
       }
 
       const applied = await db.runMigrations();
+      // 后续迁移可以同批应用。下面继续核验派发索引、历史世代和在途租约。
       expect(applied).toContain(stateMigration);
-      if (snapshot === '0048') expect(applied).toEqual([stateMigration]);
       expect(await db.runMigrations()).toEqual([]);
       await db.exec(await readFile(path.join(migrationRoot, stateMigration), 'utf8'));
 
