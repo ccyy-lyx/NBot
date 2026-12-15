@@ -4,7 +4,7 @@
  * 安全边界：拒绝内网/元数据地址、手动跟随重定向并逐跳校验、限大小/超时/条数；
  * 网页内容标记为不可信资料，不执行其中指令。
  */
-import { PDFParse } from 'pdf-parse';
+import { readChatPdf } from './chatPdfReader.js';
 import { isPrivateAddress, requestOutbound, type OutboundResponse } from './outboundGuard.js';
 
 export { isPrivateAddress };
@@ -125,18 +125,13 @@ export async function readLinkContent(
     requestImpl
   );
   if (contentType.includes('application/pdf') || /\.pdf($|\?)/i.test(finalUrl)) {
-    const parser = new PDFParse({ data: new Uint8Array(buffer) });
-    try {
-      const result = await parser.getText();
-      return {
-        url: finalUrl,
-        title: finalUrl.split('/').pop() ?? finalUrl,
-        text: (result.text ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT),
-        kind: 'pdf',
-      };
-    } finally {
-      await parser.destroy().catch(() => undefined);
-    }
+    const result = await readChatPdf(new Uint8Array(buffer));
+    return {
+      url: finalUrl,
+      title: finalUrl.split('/').pop() ?? finalUrl,
+      text: result.text.replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT),
+      kind: 'pdf',
+    };
   }
   if (
     contentType &&

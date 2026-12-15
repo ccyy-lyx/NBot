@@ -48,6 +48,7 @@ import {
 } from './services/authService.js';
 import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
+import { ChatPdfDraftService } from './services/chatPdfDrafts.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
 import { CodeSendDispatcher } from './services/codeSendDispatcher.js';
 import { recoverPendingSessions, recoverSession } from './services/codeRecovery.js';
@@ -329,9 +330,12 @@ export async function createApp(
   const guards = createAuthGuards(dbContext, signingSecret);
   const clientHub = new ClientHub();
   const purgeHooks: UserPurgeHook[] = [];
+  const pdfDrafts = new ChatPdfDraftService(dbContext, runtimeConfig.masterKey);
+  await pdfDrafts.start(() => app.log.warn('聊天 PDF 草稿定期清理失败'));
+  app.addHook('preClose', () => pdfDrafts.close());
 
   registerAuthRoutes(app, dbContext, guards, signingSecret);
-  registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks);
+  registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks, pdfDrafts);
   registerClientWsRoute(app, dbContext, clientHub, signingSecret);
 
   // M2~M4：挂载加密模型源/路由、多助手可见性隔离、单聊流式、群聊串行编排与免费语音转文字
@@ -408,6 +412,7 @@ export async function createApp(
     clientHub,
     activeDmStreams,
     chatHooks,
+    pdfDrafts,
     runtimeConfig.masterKey
   );
   registerChatSkillRoutes(app, dbContext, guards);
@@ -625,6 +630,7 @@ export async function createApp(
     databaseUrl: options.databaseUrl ?? process.env.DATABASE_URL,
     storageTimeoutMs: options.backupStorageTimeoutMs,
     enableScheduler: options.enableBackupScheduler,
+    withPdfRestoreCleanup: (restore) => pdfDrafts.withRestoreCleanup(restore),
   });
   registerBackupRoutes(app, guards, backupService);
 

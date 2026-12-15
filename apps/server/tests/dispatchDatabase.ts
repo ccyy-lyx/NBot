@@ -16,22 +16,24 @@ export function isolatedDispatchDatabase(address: string): URL {
 }
 
 const databases: Array<{ admin: string; name: string }> = [];
+async function dropDatabase({ admin, name }: { admin: string; name: string }) {
+  const client = new pg.Client({ connectionString: admin, connectionTimeoutMillis: 5000, statement_timeout: 15_000 });
+  try {
+    await client.connect();
+    await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+  } finally {
+    await client.end();
+  }
+}
+
 // 每个用例结束就清理它创建的库，避免多个 DROP 的检查点累计到整份测试文件末尾。
 afterEach(async () => {
   const leftovers = databases.splice(0);
-  for (const { admin, name } of leftovers) {
-    const client = new pg.Client({ connectionString: admin, connectionTimeoutMillis: 5000, statement_timeout: 15_000 });
-    try {
-      await client.connect();
-      await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-    } finally {
-      await client.end();
-    }
-  }
+  for (const database of leftovers) await dropDatabase(database);
 });
 
 /** 可选的本机一次性 PostgreSQL 集群，每个探针独立建库，测试文件结束后清理。 */
-export async function dispatchDatabaseUrl(): Promise<string> {
+export async function dispatchDatabaseUrl(registerCleanup?: (cleanup: () => Promise<void>) => void): Promise<string> {
   const address = process.env.NBOT_DISPATCH_TEST_POSTGRES_URL;
   if (!address) return 'pglite://memory';
   const url = isolatedDispatchDatabase(address);
@@ -40,8 +42,9 @@ export async function dispatchDatabaseUrl(): Promise<string> {
   await client.connect();
   try {
     const name = `dispatch_${randomUUID().replaceAll('-', '')}`;
-    databases.push({ admin, name });
     await client.query(`CREATE DATABASE ${name}`);
+    if (registerCleanup) registerCleanup(() => dropDatabase({ admin, name }));
+    else databases.push({ admin, name });
     url.pathname = `/${name}`;
     return url.toString();
   } finally {

@@ -53,6 +53,7 @@ import {
   runChatToolLoop,
 } from '../services/chatToolLoop.js';
 import { buildChatSearchSupplement } from '../services/webSearch.js';
+import { registerChatPdfDraftRoutes, type ChatPdfDraftService } from '../services/chatPdfDrafts.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import { toBotDto, type BotDbRow } from './bots.js';
 
@@ -608,8 +609,10 @@ export function registerConversationRoutes(
   clientHub: ClientHub,
   activeDmStreams: ActiveDmStreams,
   hooks: ChatRuntimeHooks,
+  pdfDrafts: ChatPdfDraftService,
   masterKey?: string
 ): void {
+  registerChatPdfDraftRoutes(app, guards, pdfDrafts);
   // 列出当前用户参与的全部会话（批量加载成员消除 N+1；家人自动排除私密助手单聊并剔除群内私密助手信息）
   app.get(
     '/api/v1/conversations',
@@ -983,10 +986,11 @@ export function registerConversationRoutes(
         throw forbiddenError('只有主人可以删除群聊');
       }
 
-      await dbContext.query(
-        `UPDATE conversations SET archived_at = NOW(), updated_at = NOW() WHERE id = $1`,
-        [id]
-      );
+      await dbContext.withTransaction(async (tx) => {
+        await tx.query(`UPDATE conversations SET archived_at = NOW(), updated_at = NOW() WHERE id = $1`, [id]);
+        await tx.query('DELETE FROM chat_pdf_drafts WHERE conversation_id = $1', [id]);
+      });
+      pdfDrafts.abortConversation(id);
       activeDmStreams.abort(id);
       await hooks.stopGroupCollab?.(id);
 
@@ -1020,6 +1024,7 @@ export function registerConversationRoutes(
       activeDmStreams.abort(id);
       await hooks.stopGroupCollab?.(id);
       await dbContext.query(`DELETE FROM conversations WHERE id = $1`, [id]);
+      pdfDrafts.abortConversation(id);
 
       clientHub.sendToUsers(
         members.filter((m) => m.memberType === 'user').map((m) => m.id),

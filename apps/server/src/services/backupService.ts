@@ -118,6 +118,7 @@ export interface BackupServiceOptions {
   storageTimeoutMs?: number;
   /** 可选：是否启用后台 Cron 定时器（默认 true，单测可按需关闭或触发） */
   enableScheduler?: boolean;
+  withPdfRestoreCleanup?: (restore: () => Promise<void>) => Promise<void>;
 }
 
 function toIso(v: Date | string): string {
@@ -324,6 +325,7 @@ export class BackupService {
   private readonly backupKey?: string;
   private readonly databaseUrl?: string;
   private readonly storageTimeoutMs: number;
+  private readonly withPdfRestoreCleanup?: BackupServiceOptions['withPdfRestoreCleanup'];
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private lastCronMinuteKey = '';
   private readonly prunedKeys = new Set<string>();
@@ -331,6 +333,7 @@ export class BackupService {
   private closed = false;
 
   constructor(options: BackupServiceOptions) {
+    this.withPdfRestoreCleanup = options.withPdfRestoreCleanup;
     this.dbContext = options.dbContext;
     this.clientHub = options.clientHub;
     this.logger = options.logger;
@@ -797,21 +800,19 @@ export class BackupService {
       }
 
       // 3. 完整性全部通过后，再执行原子恢复
-      if (envelope.format === 'pg_custom') {
-        if (!envelope.pgDumpBase64) {
-          throw new AppError({
-            statusCode: 422,
-            code: ErrorCode.VALIDATION_ERROR,
-            message: 'Missing pg_custom binary payload',
-            userMessage: '备份内缺少 PostgreSQL 归档载荷，已中止恢复',
-          });
-        }
-        await this.restorePgCustomDump(
-          Buffer.from(envelope.pgDumpBase64, 'base64')
-        );
-      } else {
-        await this.restoreLogicalTables(envelope.tables ?? {});
+      if (envelope.format === 'pg_custom' && !envelope.pgDumpBase64) {
+        throw new AppError({
+          statusCode: 422,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Missing pg_custom binary payload',
+          userMessage: '备份内缺少 PostgreSQL 归档载荷，已中止恢复',
+        });
       }
+      const restore = () => envelope.format === 'pg_custom'
+        ? this.restorePgCustomDump(Buffer.from(envelope.pgDumpBase64!, 'base64'))
+        : this.restoreLogicalTables(envelope.tables ?? {});
+      if (this.withPdfRestoreCleanup) await this.withPdfRestoreCleanup(restore);
+      else await restore();
 
       const updated = await this.dbContext.query<BackupRunRow>(
         `UPDATE backup_runs
@@ -952,6 +953,7 @@ export class BackupService {
         '--no-acl',
         '--exclude-table=backup_configs',
         '--exclude-table=backup_runs',
+        '--exclude-table-data=public.chat_pdf_drafts',
         sanitizedUrl,
       ],
       {

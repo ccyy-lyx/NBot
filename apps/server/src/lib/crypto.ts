@@ -73,10 +73,11 @@ export function decryptSecret(payload: string, masterKey?: string): string {
 /**
  * 二进制流加密（用于 PostgreSQL 异地备份文件）：输出头 12 字节 IV + 16 字节 GCM Tag + 密文。
  */
-export function encryptBuffer(data: Buffer, keyMaterial: string): Buffer {
+export function encryptBuffer(data: Buffer, keyMaterial?: string, aad?: Buffer): Buffer {
   const key = deriveAesKey(keyMaterial);
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv(AES_ALGO, key, iv);
+  if (aad) cipher.setAAD(aad);
   const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
   const tag = cipher.getAuthTag();
   return Buffer.concat([iv, tag, encrypted]);
@@ -85,7 +86,7 @@ export function encryptBuffer(data: Buffer, keyMaterial: string): Buffer {
 /**
  * 二进制流解密并校验 GCM 认证标签；任一字节篡改立即抛错拒绝恢复。
  */
-export function decryptBuffer(encryptedBlob: Buffer, keyMaterial: string): Buffer {
+export function decryptBuffer(encryptedBlob: Buffer, keyMaterial?: string, aad?: Buffer): Buffer {
   if (encryptedBlob.length < IV_BYTES + TAG_BYTES) {
     throw new Error('加密数据长度不足，无法校验完整性');
   }
@@ -95,6 +96,7 @@ export function decryptBuffer(encryptedBlob: Buffer, keyMaterial: string): Buffe
   const ciphertext = encryptedBlob.subarray(IV_BYTES + TAG_BYTES);
 
   const decipher = createDecipheriv(AES_ALGO, key, iv);
+  if (aad) decipher.setAAD(aad);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }

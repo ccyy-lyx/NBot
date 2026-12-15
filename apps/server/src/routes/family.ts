@@ -3,6 +3,7 @@
  * 职责：生成/查看/作废家庭邀请码、查看成员列表、停用或移除成员（二选一 archive 归档 / purge 清空）并秒级踢断在线端。
  */
 import type { FastifyInstance } from 'fastify';
+import type { ChatPdfDraftService } from '../services/chatPdfDrafts.js';
 import {
   CreateInviteReqSchema,
   createSuccess,
@@ -60,7 +61,8 @@ export function registerFamilyRoutes(
   dbContext: DbContext,
   guards: AuthGuards,
   clientHub: ClientHub,
-  purgeHooks: UserPurgeHook[]
+  purgeHooks: UserPurgeHook[],
+  pdfDrafts: ChatPdfDraftService
 ): void {
   // 列出家庭邀请码（仅主人）：默认只返回当前可用；includeHistory=1 才返回历史记录
   app.get(
@@ -212,9 +214,11 @@ export function registerFamilyRoutes(
           `UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
           [userId]
         );
+        await tx.query('DELETE FROM chat_pdf_drafts WHERE uploader_user_id = $1', [userId]);
         return user;
       });
 
+      pdfDrafts.abortUser(target.id);
       clientHub.revokeUserSockets(target.id, '账号已被主人停用，已下线');
       return createSuccess({ userId: target.id, status: 'disabled' });
     }
@@ -261,6 +265,7 @@ export function registerFamilyRoutes(
           `UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`,
           [userId]
         );
+        await tx.query('DELETE FROM chat_pdf_drafts WHERE uploader_user_id = $1', [userId]);
 
         if (body.dataPolicy === 'purge') {
           // 永久清空成员档案与已注册的聊天/私密记忆数据
@@ -274,6 +279,7 @@ export function registerFamilyRoutes(
       });
 
       // 事务提交后立刻向目标成员所有活跃 WebSocket 推 session.revoked 并断连
+      pdfDrafts.abortUser(userId);
       clientHub.revokeUserSockets(userId, '账号已被主人移除，已下线');
 
       return createSuccess({

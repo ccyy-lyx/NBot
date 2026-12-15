@@ -4,6 +4,8 @@
  */
 import {
   boolean,
+  check,
+  customType,
   date,
   index,
   integer,
@@ -11,12 +13,14 @@ import {
   numeric,
   pgTable,
   primaryKey,
+  smallint,
   text,
   timestamp,
   uniqueIndex,
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 import { users } from './auth.js';
 
 export const providerConfigs = pgTable('provider_configs', {
@@ -129,9 +133,41 @@ export const chatMessages = pgTable('chat_messages', {
   content: text('content').notNull(),
   mentionsJson: jsonb('mentions_json').notNull().default([]),
   clientMsgId: varchar('client_msg_id', { length: 64 }),
+  pdfSendDraftId: uuid('pdf_send_draft_id'),
   metaJson: jsonb('meta_json').notNull().default({}),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => [
+  uniqueIndex('uq_chat_pdf_bound').on(table.pdfSendDraftId).where(sql`${table.pdfSendDraftId} IS NOT NULL`),
+]);
+
+const bytea = customType<{ data: Uint8Array }>({ dataType: () => 'bytea' });
+
+/** PDF 草稿仅供当前账号和会话短期使用，已绑定的历史消息独立保存。 */
+export const chatPdfDrafts = pgTable('chat_pdf_drafts', {
+  id: uuid('id').primaryKey(),
+  conversationId: uuid('conversation_id').notNull().references(() => conversations.id, { onDelete: 'cascade' }),
+  uploaderUserId: uuid('uploader_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  displayName: varchar('display_name', { length: 120 }).notNull(),
+  state: varchar('state', { length: 16 }).notNull(),
+  sizeBytes: integer('size_bytes').notNull().default(0),
+  pageCount: smallint('page_count'),
+  truncated: boolean('truncated').notNull().default(false),
+  failureCode: varchar('failure_code', { length: 32 }),
+  textCiphertext: bytea('text_ciphertext'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  boundMessageId: uuid('bound_message_id').unique().references(() => chatMessages.id, { onDelete: 'cascade' }),
+}, (table) => [
+  index('idx_chat_pdf_expiry').on(table.expiresAt, table.id),
+  index('idx_chat_pdf_scope').on(table.conversationId, table.uploaderUserId),
+  check('chat_pdf_drafts_state_check', sql`${table.state} IN ('uploading','reading','readable','no_text','unread','cancelled','bound')`),
+  check('chat_pdf_drafts_size_bytes_check', sql`${table.sizeBytes} BETWEEN 0 AND 5000000`),
+  check('chat_pdf_drafts_page_count_check', sql`${table.pageCount} BETWEEN 1 AND 50`),
+  check('chat_pdf_drafts_check', sql`(${table.state} = 'readable') = (${table.textCiphertext} IS NOT NULL)`),
+  check('chat_pdf_drafts_check1', sql`(${table.state} = 'bound') = (${table.boundMessageId} IS NOT NULL)`),
+  check('chat_pdf_drafts_check2', sql`${table.expiresAt} <= ${table.createdAt} + INTERVAL '30 minutes'`),
+  check('chat_pdf_drafts_display_name_check', sql`octet_length(${table.displayName}) <= 120`),
+]);
 
 /** M1 S18：Chat Token 用量账本（一次上游调用一条；不存内容与凭据） */
 export const chatUsageLedger = pgTable(

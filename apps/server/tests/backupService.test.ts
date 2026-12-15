@@ -1,10 +1,15 @@
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { redactSensitiveText } from '@nbot/shared';
 import { createApp } from '../src/app.js';
-import { sha256Hex } from '../src/lib/crypto.js';
+import { decryptBuffer, sha256Hex } from '../src/lib/crypto.js';
 import { matchesFiveFieldCron } from '../src/services/backupService.js';
+import { dispatchDatabaseUrl } from './dispatchDatabase.js';
+import { makeChatPdf, pdfUpload } from './chatPdfFixture.js';
 
 /** 连接 /ws/client 并收集下行事件（用于验证 backup.failed 严格仅推主人、对家人 0 泄露） */
 async function connectWsCollector(
@@ -49,6 +54,22 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
   const testMasterKey = 'nbot-s12-master-key-32bytes-safe!';
   const testJwtSecret = 'nbot-s12-jwt-secret-32bytes-safe!';
   const testBackupKey = 'nbot-s12-backup-enc-key-32bytes!!';
+
+  // 实际 PostgreSQL 工具生成的 TOC 保留临时表结构，排除了它的数据。
+  it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))('原生 pg_dump 保留 PDF 表定义而排除数据', async () => {
+    const bundle = await createApp({ databaseUrl: await dispatchDatabaseUrl(), logger: false,
+      masterKey: testMasterKey, jwtSecret: testJwtSecret, enableBackupScheduler: false });
+    try {
+      const envelope = await bundle.backupService['exportDatabaseEnvelope']();
+      expect(envelope.format).toBe('pg_custom');
+      const toc = spawnSync('pg_restore', ['--list'], { input: Buffer.from(envelope.pgDumpBase64!, 'base64'), encoding: 'utf8' });
+      expect(toc.status, toc.stderr).toBe(0);
+      expect(toc.stdout).toMatch(/TABLE public chat_pdf_drafts\b/);
+      expect(toc.stdout).not.toMatch(/TABLE DATA public chat_pdf_drafts\b/);
+    } finally {
+      await bundle.close();
+    }
+  });
 
   it('Cron 匹配准确、S3/WebDAV 端到端加密零明文、1 字节篡改拒恢复零改动、失败仅推主人 WS 对家人 0 泄露', async () => {
     // 1. 校验 5 段 Cron 表达式匹配精度及数据库连接串凭据脱敏
@@ -349,6 +370,18 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(editCfgRes.json().data.retentionDays).toBe(30);
       expect(editCfgRes.json().data.endpointMask).toContain('127.0.0.1');
 
+      const [owner] = await bundle.dbContext.query<{ id: string }>(`SELECT id FROM users WHERE role = 'owner'`);
+      const [conversation] = await bundle.dbContext.query<{ id: string }>(`INSERT INTO conversations (kind, title, created_by)
+        VALUES ('dm', '备份附件验证', $1) RETURNING id`, [owner.id]);
+      await bundle.dbContext.query(`INSERT INTO conversation_members (conversation_id, member_type, user_id)
+        VALUES ($1, 'user', $2)`, [conversation.id, owner.id]);
+      const draftId = randomUUID();
+      const fixturePdf = pdfUpload(makeChatPdf(['临时附件正文']));
+      const pdfResponse = await bundle.app.inject({ method: 'POST',
+        url: `/api/v1/conversations/${conversation.id}/pdf-drafts/${draftId}`,
+        payload: fixturePdf.payload, headers: { ...fixturePdf.headers, authorization: `Bearer ${ownerToken}` } });
+      expect(pdfResponse.statusCode).toBe(201);
+
       // 5. 触发手动立即加密备份 -> 断言零明文、SigV4 签名与 SHA-256 严格吻合
       const runRes = await bundle.app.inject({
         method: 'POST',
@@ -374,6 +407,9 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(uploadedBuf!.byteLength).toBe(run.sizeBytes);
       expect(sha256Hex(uploadedBuf!)).toBe(run.sha256Hex);
       expect(uploadedBuf!.subarray(0, 8).toString('ascii')).toBe('NBOTBK01');
+      const snapshot = JSON.parse(gunzipSync(decryptBuffer(uploadedBuf!.subarray(8), testBackupKey)).toString('utf8'));
+      expect(snapshot.tables).not.toHaveProperty('chat_pdf_drafts');
+      expect(JSON.stringify(snapshot)).not.toContain(draftId);
 
       // 严禁在远端上传密文中检索到任何明文记忆、用户名或 API Key
       const rawTextUtf8 = uploadedBuf!.toString('utf8');
@@ -410,6 +446,7 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
         payload: { objectKey: run.objectKey, confirmed: true },
       });
       expect(badRestoreRes.statusCode).toBe(422);
+      expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([{ id: draftId }]);
 
       // 确认被篡改备份拒绝恢复后，当前库仍维持现状（未破坏或写入半截数据）
       const memAfterBadRestore = await bundle.app.inject({
@@ -429,6 +466,7 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       });
       expect(okRestoreRes.statusCode).toBe(200);
       expect(okRestoreRes.json().data.run.status).toBe('success');
+      expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([]);
 
       const memRestored = await bundle.app.inject({
         method: 'GET',

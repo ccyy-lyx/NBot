@@ -412,6 +412,22 @@ export interface ConversationOptionsResp {
 }
 
 /** 聊天消息展示结构 */
+/** 本地 PDF 的上传与只读提取状态，仅向草稿归属账号返回。 */
+export type PdfReadStatus = 'uploading' | 'reading' | 'readable' | 'no_text' | 'unread';
+export type PdfFailure = 'PDF_TOO_LARGE' | 'PDF_TOO_MANY_PAGES' | 'PDF_ENCRYPTED'
+  | 'PDF_INVALID' | 'PDF_TIMEOUT' | 'PDF_INTERRUPTED' | 'PDF_BUSY';
+
+export interface ChatPdfDraftDto {
+  draftId: string;
+  displayName: string;
+  sizeBytes: number;
+  pageCount: number | null;
+  status: PdfReadStatus;
+  truncated: boolean;
+  expiresAt: string;
+  failure: PdfFailure | null;
+}
+
 export interface ChatMessageDto {
   id: string;
   conversationId: string;
