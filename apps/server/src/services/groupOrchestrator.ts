@@ -9,6 +9,7 @@ import {
   ErrorCode,
   IMAGE_ONLY_PLACEHOLDER,
   isGptImageModel,
+  PDF_ONLY_PLACEHOLDER,
   readMessageImages,
   redactSensitiveText,
   SILENT_SKIP_MARKER,
@@ -44,6 +45,7 @@ import {
 } from './chatToolLoop.js';
 import { buildChatSearchSupplement } from './webSearch.js';
 import type { MemoryExtractor } from './memoryExtractor.js';
+import { PDF_DEFAULT_QUESTION, PDF_SYSTEM_INSTRUCTION, type ChatPdfTurn } from './chatPdfDrafts.js';
 
 const COLLAB_DONE_MARKER = '[[COLLAB_DONE]]';
 const MAX_ROUNDS_REACHED_NOTICE = '已达本轮协作上限，如需继续请回复确认';
@@ -197,180 +199,199 @@ export class GroupOrchestrator {
     senderUserId: string;
     mentionBotIds: string[];
     triggerCollab: boolean;
+    pdfTurn?: ChatPdfTurn;
   }): Promise<{ collabRunId?: string }> {
-    const { conversation, userMessage, senderUserId, mentionBotIds, triggerCollab } =
+    const { conversation, userMessage, senderUserId, mentionBotIds, triggerCollab, pdfTurn } =
       params;
 
     // 铁律：任何群内人类发新消息，先立刻中止在途旧协作并清空旧排队队列
-    await this.stopConversation(conversation.id);
+    let handedOff = false;
+    try {
+      if (pdfTurn) await pdfTurn.assertDelivery(this.dbContext, { botId: null, messageId: userMessage.id });
+      await this.stopConversation(conversation.id);
+      if (pdfTurn) await pdfTurn.assertDelivery(this.dbContext, { botId: null, messageId: userMessage.id });
 
-    const humanUsers = await this.dbContext.query<
-      ActiveUserMember & Record<string, unknown>
-    >(
-      `SELECT u.id, u.role, u.display_name
-       FROM conversation_members cm
-       JOIN users u ON u.id = cm.user_id
-       WHERE cm.conversation_id = $1 AND cm.member_type = 'user' AND u.status = 'active'
-       ORDER BY cm.joined_at ASC`,
-      [conversation.id]
-    );
-    const hasFamilyMember = humanUsers.some((u) => u.role === 'family');
-    const memberUserIds = humanUsers.map((u) => u.id);
+      const humanUsers = await this.dbContext.query<
+        ActiveUserMember & Record<string, unknown>
+      >(
+        `SELECT u.id, u.role, u.display_name
+         FROM conversation_members cm
+         JOIN users u ON u.id = cm.user_id
+         WHERE cm.conversation_id = $1 AND cm.member_type = 'user' AND u.status = 'active'
+         ORDER BY cm.joined_at ASC`,
+        [conversation.id]
+      );
+      const hasFamilyMember = humanUsers.some((u) => u.role === 'family');
+      const memberUserIds = humanUsers.map((u) => u.id);
 
-    // 严格按可见性过滤群内可用助手：含普通家人时物理排除 owner_only 助手
-    const groupBots = await this.dbContext.query<BotDbRow & Record<string, unknown>>(
-      `SELECT b.id, b.name, b.role_desc, b.avatar_color, b.avatar_id, b.system_prompt, b.visibility,
-              b.provider_id, b.model_name, b.capabilities, b.archived_at, b.created_at, b.updated_at
-       FROM conversation_members cm
-       JOIN bots b ON b.id = cm.bot_id
-       WHERE cm.conversation_id = $1
-         AND cm.member_type = 'bot'
-         AND b.archived_at IS NULL
-         AND ($2::boolean = FALSE OR b.visibility = 'family_shared')
-       ORDER BY cm.joined_at ASC`,
-      [conversation.id, hasFamilyMember]
-    );
-    if (groupBots.length === 0) {
-      return {};
-    }
-
-    const botById = new Map(groupBots.map((b) => [b.id, b]));
-    const validMentionedBots: BotDbRow[] = [];
-    const seenMention = new Set<string>();
-    for (const bid of mentionBotIds) {
-      const found = botById.get(bid);
-      if (found && !seenMention.has(bid)) {
-        seenMention.add(bid);
-        validMentionedBots.push(found);
-      }
-    }
-
-    // 1. 模式 A（默认静默，仅 @ 触发）：仅被明确 @ 的助手串行各回复 1 次即停，绝不互 @
-    if (conversation.group_mode === 'A') {
-      if (validMentionedBots.length === 0) {
+      // 严格按可见性过滤群内可用助手：含普通家人时物理排除 owner_only 助手
+      const groupBots = await this.dbContext.query<BotDbRow & Record<string, unknown>>(
+        `SELECT b.id, b.name, b.role_desc, b.avatar_color, b.avatar_id, b.system_prompt, b.visibility,
+                b.provider_id, b.model_name, b.capabilities, b.archived_at, b.created_at, b.updated_at
+         FROM conversation_members cm
+         JOIN bots b ON b.id = cm.bot_id
+         WHERE cm.conversation_id = $1
+           AND cm.member_type = 'bot'
+           AND b.archived_at IS NULL
+           AND ($2::boolean = FALSE OR b.visibility = 'family_shared')
+         ORDER BY cm.joined_at ASC`,
+        [conversation.id, hasFamilyMember]
+      );
+      if (groupBots.length === 0) {
         return {};
       }
+
+      const botById = new Map(groupBots.map((b) => [b.id, b]));
+      const validMentionedBots: BotDbRow[] = [];
+      const seenMention = new Set<string>();
+      for (const bid of mentionBotIds) {
+        const found = botById.get(bid);
+        if (found && !seenMention.has(bid)) {
+          seenMention.add(bid);
+          validMentionedBots.push(found);
+        }
+      }
+
+      // 1. 模式 A（默认静默，仅 @ 触发）：仅被明确 @ 的助手串行各回复 1 次即停，绝不互 @
+      if (conversation.group_mode === 'A') {
+        if (validMentionedBots.length === 0) {
+          return {};
+        }
+        this.startRun({
+          conversation,
+          runId: null,
+          mode: 'A',
+          hasFamilyMember,
+          humanUsers,
+          memberUserIds,
+          groupBots,
+          pdfTurn,
+          maxRounds: validMentionedBots.length,
+          runner: async (ctx) => {
+            for (const bot of validMentionedBots) {
+              if (ctx.signal.aborted || !ctx.isCurrent()) break;
+              await this.invokeBotTurn({
+                conversation,
+                senderUserId,
+                userMessage,
+                bot,
+                humanUsers,
+                memberUserIds,
+                roleInstruction:
+                  '你正在群聊模式 A 中，用户直接 @ 了你。请简洁、直接地回答用户的问题，不要 @ 其他助手。',
+                signal: ctx.signal,
+                isCurrent: ctx.isCurrent,
+                allowSilentSkip: false,
+                hasFamilyMember,
+                extractMemory: true,
+                pdfTurn,
+              });
+            }
+          },
+        });
+        handedOff = true;
+        return {};
+      }
+
+      // 模式 B/C 的多人群和 PDF 轮需点名主控或由用户发起协作，单人群普通消息沿用直触。
+      const isMultiHumanGroup = humanUsers.length >= 2;
+      const coordinator =
+        (conversation.coordinator_bot_id
+          ? botById.get(conversation.coordinator_bot_id)
+          : undefined) ?? groupBots[0];
+
+      if (isMultiHumanGroup || pdfTurn) {
+        const mentionedCoordinator = validMentionedBots.some(
+          (b) => b.id === coordinator.id
+        );
+        if (!triggerCollab && !mentionedCoordinator) {
+          // 多人家庭日常闲聊保持全部助手静默（0 次 LLM 调用，防误烧钱）
+          return {};
+        }
+      }
+
+      const mode: 'B' | 'C' = conversation.group_mode;
+      const maxRounds = Math.min(Math.max(conversation.max_rounds, 2), 15);
+      const initialQueue =
+        mode === 'B' ? [coordinator.id] : groupBots.map((b) => b.id);
+
+      const inserted = await this.dbContext.withTransaction(async (tx) => {
+        if (pdfTurn) {
+          await tx.query('SELECT id FROM conversations WHERE id = $1 FOR UPDATE', [conversation.id]);
+          await pdfTurn.assertDelivery(tx, { botId: null, messageId: userMessage.id });
+        }
+        // 事务内兜底收尾可能并发存在的运行记录，保证单群单活跃唯一索引永不冲突
+        await tx.query(
+          `UPDATE group_collab_runs
+           SET status = 'stopped', finished_at = NOW()
+           WHERE conversation_id = $1 AND status = 'running'`,
+          [conversation.id]
+        );
+        return tx.query<{ id: string }>(
+          `INSERT INTO group_collab_runs
+             (conversation_id, trigger_msg_id, mode, current_round, max_rounds, queue_bot_ids, status)
+           VALUES ($1, $2, $3, 0, $4, $5::jsonb, 'running')
+           RETURNING id`,
+          [
+            conversation.id,
+            userMessage.id,
+            mode,
+            maxRounds,
+            JSON.stringify(initialQueue),
+          ]
+        );
+      });
+      const runId = inserted[0].id;
+
       this.startRun({
         conversation,
-        runId: null,
-        mode: 'A',
+        runId,
+        mode,
         hasFamilyMember,
         humanUsers,
         memberUserIds,
         groupBots,
-        maxRounds: validMentionedBots.length,
+        pdfTurn,
+        maxRounds,
         runner: async (ctx) => {
-          for (const bot of validMentionedBots) {
-            if (ctx.signal.aborted || !ctx.isCurrent()) break;
-            await this.invokeBotTurn({
+          if (mode === 'B') {
+            await this.runModeB({
+              ctx,
+              runId,
               conversation,
-              senderUserId,
               userMessage,
-              bot,
+              senderUserId,
+              hasFamilyMember,
               humanUsers,
               memberUserIds,
-              roleInstruction:
-                '你正在群聊模式 A 中，用户直接 @ 了你。请简洁、直接地回答用户的问题，不要 @ 其他助手。',
-              signal: ctx.signal,
-              isCurrent: ctx.isCurrent,
-              allowSilentSkip: false,
+              coordinator,
+              specialists: groupBots.filter((b) => b.id !== coordinator.id),
+              maxRounds,
+              pdfTurn,
+            });
+          } else {
+            await this.runModeC({
+              ctx,
+              runId,
+              conversation,
+              userMessage,
+              senderUserId,
               hasFamilyMember,
-              extractMemory: true,
+              humanUsers,
+              memberUserIds,
+              groupBots,
+              maxRounds,
+              pdfTurn,
             });
           }
         },
       });
-      return {};
+
+      handedOff = true;
+      return { collabRunId: runId };
+    } finally {
+      if (!handedOff) pdfTurn?.release();
     }
-
-    // 2. 模式 B / C 差异化触发边界：单人专属群直触；多人混合群仅 @主控助手 或显式点击「发起讨论/协作」触发
-    const isMultiHumanGroup = humanUsers.length >= 2;
-    const coordinator =
-      (conversation.coordinator_bot_id
-        ? botById.get(conversation.coordinator_bot_id)
-        : undefined) ?? groupBots[0];
-
-    if (isMultiHumanGroup) {
-      const mentionedCoordinator = validMentionedBots.some(
-        (b) => b.id === coordinator.id
-      );
-      if (!triggerCollab && !mentionedCoordinator) {
-        // 多人家庭日常闲聊保持全部助手静默（0 次 LLM 调用，防误烧钱）
-        return {};
-      }
-    }
-
-    const mode: 'B' | 'C' = conversation.group_mode;
-    const maxRounds = Math.min(Math.max(conversation.max_rounds, 2), 15);
-    const initialQueue =
-      mode === 'B' ? [coordinator.id] : groupBots.map((b) => b.id);
-
-    const inserted = await this.dbContext.withTransaction(async (tx) => {
-      // 事务内兜底收尾可能并发存在的运行记录，保证单群单活跃唯一索引永不冲突
-      await tx.query(
-        `UPDATE group_collab_runs
-         SET status = 'stopped', finished_at = NOW()
-         WHERE conversation_id = $1 AND status = 'running'`,
-        [conversation.id]
-      );
-      return tx.query<{ id: string }>(
-        `INSERT INTO group_collab_runs
-           (conversation_id, trigger_msg_id, mode, current_round, max_rounds, queue_bot_ids, status)
-         VALUES ($1, $2, $3, 0, $4, $5::jsonb, 'running')
-         RETURNING id`,
-        [
-          conversation.id,
-          userMessage.id,
-          mode,
-          maxRounds,
-          JSON.stringify(initialQueue),
-        ]
-      );
-    });
-    const runId = inserted[0].id;
-
-    this.startRun({
-      conversation,
-      runId,
-      mode,
-      hasFamilyMember,
-      humanUsers,
-      memberUserIds,
-      groupBots,
-      maxRounds,
-      runner: async (ctx) => {
-        if (mode === 'B') {
-          await this.runModeB({
-            ctx,
-            runId,
-            conversation,
-            userMessage,
-            senderUserId,
-            hasFamilyMember,
-            humanUsers,
-            memberUserIds,
-            coordinator,
-            specialists: groupBots.filter((b) => b.id !== coordinator.id),
-            maxRounds,
-          });
-        } else {
-          await this.runModeC({
-            ctx,
-            runId,
-            conversation,
-            userMessage,
-            senderUserId,
-            hasFamilyMember,
-            humanUsers,
-            memberUserIds,
-            groupBots,
-            maxRounds,
-          });
-        }
-      },
-    });
-
-    return { collabRunId: runId };
   }
 
   private startRun(params: {
@@ -381,6 +402,7 @@ export class GroupOrchestrator {
     humanUsers: ActiveUserMember[];
     memberUserIds: string[];
     groupBots: BotDbRow[];
+    pdfTurn?: ChatPdfTurn;
     maxRounds: number;
     runner: (ctx: {
       signal: AbortSignal;
@@ -400,6 +422,12 @@ export class GroupOrchestrator {
 
     const seq = ++this.seq;
     const controller = new AbortController();
+    const pdfTurn = params.pdfTurn;
+    const abortPdfRun = () => controller.abort();
+    const releasePdf = () => pdfTurn?.release();
+    pdfTurn?.signal.addEventListener('abort', abortPdfRun, { once: true });
+    controller.signal.addEventListener('abort', releasePdf, { once: true });
+    if (pdfTurn?.signal.aborted) controller.abort();
     const isCurrent = () =>
       !this.closed && this.active.get(params.conversation.id)?.seq === seq;
 
@@ -459,18 +487,18 @@ export class GroupOrchestrator {
               memberUserIds: params.memberUserIds,
             }).catch(() => undefined);
           }
-          const rawMsg = redactSensitiveText(
+          const rawMsg = pdfTurn ? '群聊助手暂时无法回答，请重新选择 PDF 后重试' : redactSensitiveText(
             err instanceof Error ? err.message : String(err)
           );
           this.logger?.error({ err: rawMsg }, '群聊编排执行异常');
           const appErr =
-            err instanceof AppError
+            err instanceof AppError && (!pdfTurn || err.code === 'PDF_ATTACHMENT_FORBIDDEN')
               ? err
               : new AppError({
                   statusCode: 503,
                   code: ErrorCode.LLM_UNAVAILABLE,
                   message: rawMsg,
-                  userMessage: '群聊助手暂时开小差了，请稍后再试',
+                  userMessage: pdfTurn ? rawMsg : '群聊助手暂时开小差了，请稍后再试',
                 });
           // 模式 A / B / C 均按角色隔离下发错误提示，绝不静默吞错
           for (const member of params.humanUsers) {
@@ -484,6 +512,8 @@ export class GroupOrchestrator {
           }
         }
       } finally {
+        pdfTurn?.signal.removeEventListener('abort', abortPdfRun);
+        releasePdf();
         if (!this.closed && controller.signal.aborted) {
           if (params.runId) {
             await this.finishCollabRun({
@@ -531,6 +561,7 @@ export class GroupOrchestrator {
     memberUserIds: string[];
     coordinator: BotDbRow;
     specialists: BotDbRow[];
+    pdfTurn?: ChatPdfTurn;
     maxRounds: number;
   }): Promise<void> {
     const {
@@ -545,6 +576,7 @@ export class GroupOrchestrator {
       coordinator,
       specialists,
       maxRounds,
+      pdfTurn,
     } = params;
 
     const specialistNames = specialists.map((s) => `@${s.name}`).join('、');
@@ -625,13 +657,17 @@ export class GroupOrchestrator {
         bot,
         humanUsers,
         memberUserIds,
-        roleInstruction,
+        roleInstruction: pdfTurn && isCoord && !isFinalWrapUp
+          ? '你是本群主控助手。请根据用户问题和授权群成员的发言作答，协作人员由系统安排。'
+          : roleInstruction,
         signal: ctx.signal,
         isCurrent: ctx.isCurrent,
         allowSilentSkip: !isCoord && !isFinalWrapUp,
         hasFamilyMember,
         extractMemory: false,
         collabMeta: { runId, mode: 'B', round: nextDisplayRound },
+        pdfTurn,
+        runId,
       });
 
       if (outcome.aborted || ctx.signal.aborted || !ctx.isCurrent()) {
@@ -678,7 +714,7 @@ export class GroupOrchestrator {
       }
 
       if (isCoord) {
-        if (isEarlyWrapUp || outcome.explicitDone || specialists.length === 0) {
+        if (isEarlyWrapUp || (!pdfTurn && outcome.explicitDone) || specialists.length === 0) {
           await this.finishCollabRun({
             conversationId: conversation.id,
             runId,
@@ -697,7 +733,8 @@ export class GroupOrchestrator {
           );
           return;
         }
-        const mentioned = parseMentionedSpecialists(outcome.rawText, specialists);
+        // PDF 可能要求助手点名其他人，模型输出中的点名不参与附件轮的路由。
+        const mentioned = pdfTurn ? [] : parseMentionedSpecialists(outcome.rawText, specialists);
         const nextWave = mentioned.length > 0 ? mentioned : specialists;
         queue.push(...nextWave);
         cycleSpokeCount = 0;
@@ -743,6 +780,7 @@ export class GroupOrchestrator {
     humanUsers: ActiveUserMember[];
     memberUserIds: string[];
     groupBots: BotDbRow[];
+    pdfTurn?: ChatPdfTurn;
     maxRounds: number;
   }): Promise<void> {
     const {
@@ -756,6 +794,7 @@ export class GroupOrchestrator {
       memberUserIds,
       groupBots,
       maxRounds,
+      pdfTurn,
     } = params;
 
     let spokenTurns = 0;
@@ -816,6 +855,8 @@ export class GroupOrchestrator {
         hasFamilyMember,
         extractMemory: false,
         collabMeta: { runId, mode: 'C', round: nextDisplayRound },
+        pdfTurn,
+        runId,
       });
 
       if (outcome.aborted || ctx.signal.aborted || !ctx.isCurrent()) {
@@ -905,7 +946,7 @@ export class GroupOrchestrator {
     lastSpoken: { bot: BotDbRow; text: string } | null,
     hasFamilyMember: boolean
   ): void {
-    if (!lastSpoken || this.closed) return;
+    if (!lastSpoken || this.closed || userMessage.meta.pdf) return;
     this.memoryExtractor?.enqueue({
       conversation,
       senderUserId,
@@ -937,6 +978,8 @@ export class GroupOrchestrator {
     hasFamilyMember: boolean;
     extractMemory: boolean;
     collabMeta?: Record<string, unknown>;
+    pdfTurn?: ChatPdfTurn;
+    runId?: string;
   }): Promise<{
     aborted: boolean;
     silentSkipped: boolean;
@@ -956,6 +999,8 @@ export class GroupOrchestrator {
       hasFamilyMember,
       extractMemory,
       collabMeta,
+      pdfTurn,
+      runId,
     } = params;
 
     const target = await resolveModelTarget(this.dbContext, {
@@ -966,14 +1011,14 @@ export class GroupOrchestrator {
     });
 
     // 红线 2：群聊强制调用唯一上下文入口，SQL 物理排除全部个人私密记忆
-    const memCtx = await buildMemoryContext(this.dbContext, {
+    const memCtx = pdfTurn ? null : await buildMemoryContext(this.dbContext, {
       conversation: { id: conversation.id, kind: 'group' },
       senderUserId,
       targetBot: { id: bot.id, visibility: bot.visibility },
     });
 
     const systemParts = [bot.system_prompt, roleInstruction];
-    if (memCtx.promptText) {
+    if (memCtx?.promptText) {
       systemParts.push(memCtx.promptText);
     }
     const skillBlock = await buildChatSkillPrompt(
@@ -981,7 +1026,7 @@ export class GroupOrchestrator {
       hasFamilyMember ? 'family' : 'owner'
     );
     if (skillBlock) systemParts.push(skillBlock);
-    if (!isGptImageModel(target.modelName)) {
+    if (!pdfTurn && !isGptImageModel(target.modelName)) {
       const searchBlock = await buildChatSearchSupplement(
         this.dbContext,
         this.masterKey,
@@ -1003,9 +1048,10 @@ export class GroupOrchestrator {
       );
     }
 
+    if (pdfTurn) systemParts.push(PDF_SYSTEM_INSTRUCTION);
     const messages: LlmMessage[] = [
       { role: 'system', content: systemParts.join('\n\n') },
-      ...historyRows.map((h) => ({
+      ...historyRows.filter((h) => !pdfTurn || h.id !== userMessage.id).map((h) => ({
         role: (h.sender_bot_id === bot.id ? 'assistant' : 'user') as
           | 'user'
           | 'assistant',
@@ -1016,7 +1062,15 @@ export class GroupOrchestrator {
       })),
     ];
     const turnImages = readMessageImages(userMessage.meta);
-    if (turnImages.length > 0) {
+    if (pdfTurn) {
+      if (isGptImageModel(target.modelName)) {
+        throw new AppError({ statusCode: 400, code: ErrorCode.VALIDATION_ERROR,
+          message: '这个生图模型无法读取 PDF', userMessage: '这个生图模型无法读取 PDF' });
+      }
+      await pdfTurn.assertDelivery(this.dbContext, { botId: bot.id, messageId: userMessage.id, runId });
+      if (signal.aborted || !isCurrent()) return { aborted: true, silentSkipped: false, explicitDone: false, rawText: '' };
+      messages.push({ role: 'user', content: userMessage.content === PDF_ONLY_PLACEHOLDER ? PDF_DEFAULT_QUESTION : userMessage.content, images: turnImages });
+    } else if (turnImages.length > 0) {
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         const item = messages[i];
         if (item?.role === 'user') {
@@ -1113,7 +1167,7 @@ export class GroupOrchestrator {
       };
     }
 
-    const res = await runChatToolLoop({
+    const runTurn = () => runChatToolLoop({
       db: this.dbContext,
       masterKey: this.masterKey,
       role: hasFamilyMember ? 'family' : 'owner',
@@ -1122,6 +1176,7 @@ export class GroupOrchestrator {
       target,
       messages,
       signal,
+      toolsDisabled: Boolean(pdfTurn),
       usageContext: {
         userId: senderUserId,
         conversationId: conversation.id,
@@ -1161,6 +1216,7 @@ export class GroupOrchestrator {
         });
       },
     });
+    const res = pdfTurn ? await pdfTurn.withMaterial(messages, runTurn) : await runTurn();
 
     if (res.aborted || signal.aborted || !isCurrent()) {
       return { aborted: true, silentSkipped: false, explicitDone: false, rawText: '' };
@@ -1244,12 +1300,14 @@ export class GroupOrchestrator {
     }
 
     // B1-1：群聊也压缩较早消息；失败不影响本轮
-    void maybeSummarizeConversation(this.dbContext, {
-      conversationId: conversation.id,
-      recentLimit: GROUP_RECENT_LIMIT,
-      target,
-      signal,
-    });
+    if (!pdfTurn) {
+      void maybeSummarizeConversation(this.dbContext, {
+        conversationId: conversation.id,
+        recentLimit: GROUP_RECENT_LIMIT,
+        target,
+        signal,
+      });
+    }
 
     return {
       aborted: false,
