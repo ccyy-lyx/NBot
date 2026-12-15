@@ -15,6 +15,8 @@ import {
   CodeQuestionAnswerReqSchema,
   CodeSendMessageReqSchema,
   CodeSendQueueLookupQuerySchema,
+  ContextExclusionReqSchema,
+  ContextExclusionSnapshotSchema,
   CodeSessionCreateReqSchema,
   CodeSessionSettingsReqSchema,
   CodeSessionSwitchAgentReqSchema,
@@ -33,6 +35,7 @@ import {
   type CodeMcpAuditDto,
   type CodeMessageDto,
   type CodeSendMessageQueuedDto,
+  type CodeSendMessageReq,
   type CodeMessageEventItem,
   type CodeModelOptionSelection,
   type CodeModelPreferencesDto,
@@ -59,15 +62,15 @@ import {
   type WorkflowSkillId,
 } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
-import { AppError } from '../lib/errors.js';
+import { AppError, contextExclusionError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
 import { archiveAttention, invalidateAttentionVisibility, recordPendingAttention, settlePendingAttention } from '../services/codeAttention.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
   abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
-  hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
-  readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, withCodeSessionDispatches,
+  hasPendingChildFollowup, hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
+  readCodeDispatchInput, recordCodeDispatchInvoked, requireContextDispatchReady, sendCodeDispatchStop, withCodeSessionDispatch, withCodeSessionDispatches,
   withCodeNodeAuthorization, RECOVERY_DISPATCH_KEY,
   writeCodeDispatchStop, type CodeDispatchSlot, type CodeStopResult,
 } from '../services/codeDispatchState.js';
@@ -78,7 +81,7 @@ import {
   toRecoveryDto,
 } from '../services/codeRecovery.js';
 import { createSessionWorktree } from '../services/codeWorktree.js';
-import { CodeSessionContextService } from '../services/codeSessionContext.js';
+import { blockedContextDelivery, CodeSessionContextService, freezeContextExclusions, readContextDelivery } from '../services/codeSessionContext.js';
 import { findProjectRevocationNode, PROJECT_REVOCATIONS_KEY, recordProjectRevocation } from '../services/codeProjectRevocations.js';
 import {
   buildCodeMcpServers,
@@ -193,6 +196,7 @@ interface QueuedSendRow {
   attempts?: number | string | null;
   last_attempt_at?: Date | string | null;
   last_error?: string | null;
+  context_delivery?: unknown;
   created_at: Date | string;
 }
 
@@ -329,6 +333,7 @@ interface CodeMessageRow {
   events_json: CodeMessageEventItem[];
   attachments?: CodeAttachmentMetaDto[];
   client_msg_id: string | null;
+  context_delivery?: unknown;
   created_at: Date | string;
 }
 
@@ -453,6 +458,7 @@ function assertModelOptions(
 
 /** O10：持久队列行转 DTO；附件只保留元数据 */
 function toQueuedSendDto(row: QueuedSendRow): CodeQueuedSendDto {
+  const contextDelivery = readContextDelivery(row.context_delivery);
   return {
     id: row.id,
     sessionId: row.code_session_id,
@@ -468,6 +474,7 @@ function toQueuedSendDto(row: QueuedSendRow): CodeQueuedSendDto {
     attempts: Number(row.attempts ?? 0),
     lastAttemptAt: row.last_attempt_at ? toIso(row.last_attempt_at) : null,
     lastError: row.last_error ?? null,
+    ...(contextDelivery ? { contextDelivery } : {}),
     createdAt: toIso(row.created_at),
   };
 }
@@ -652,6 +659,7 @@ function toPermissionRuleDto(row: PermissionRuleJoinedRow): CodePermissionRuleDt
 }
 
 function toMessageDto(row: CodeMessageRow): CodeMessageDto {
+  const contextDelivery = readContextDelivery(row.context_delivery);
   return {
     id: row.id,
     codeSessionId: row.code_session_id,
@@ -662,6 +670,7 @@ function toMessageDto(row: CodeMessageRow): CodeMessageDto {
     events: Array.isArray(row.events_json) ? row.events_json : [],
     attachments: Array.isArray(row.attachments) ? row.attachments : [],
     clientMsgId: row.client_msg_id,
+    ...(contextDelivery ? { contextDelivery } : {}),
     createdAt: toIso(row.created_at),
   };
 }
@@ -702,6 +711,13 @@ function directDispatchBusy(sessionId: string): AppError {
     message: `Session ${sessionId} cannot authorize this dispatch`, userMessage: '会话状态已变化，请稍后再发送' });
 }
 
+function parseCodeTaskInput(value: unknown): CodeSendMessageReq {
+  // 排除项为独立业务校验，和普通消息格式错误使用不同的固定码。
+  if (value && typeof value === 'object' && 'contextExclusion' in value && value.contextExclusion !== undefined &&
+      !ContextExclusionReqSchema.safeParse(value.contextExclusion).success) throw contextExclusionError('CONTEXT_EXCLUSION_INVALID');
+  return CodeSendMessageReqSchema.parse(value);
+}
+
 async function checkDirectDispatch(tx: DbTx, session: CodeDispatchSlot, isRunDispatchReady = true): Promise<void> {
   if (session.worktree_status === 'creating') {
     throw new AppError({ statusCode: 409, code: ErrorCode.SESSION_BUSY,
@@ -713,7 +729,8 @@ async function checkDirectDispatch(tx: DbTx, session: CodeDispatchSlot, isRunDis
       userMessage: '上次原生会话尚未恢复完成，请先确认继续、重试恢复或放弃后新建会话' });
   }
   if (!isRunDispatchReady) throw directDispatchBusy(session.id);
-  if (codeDispatchBlocked(session) || await hasPendingCodeTerminal(tx, session.id) || await hasPendingSubagentStop(tx, session.id)) {
+  if (codeDispatchBlocked(session) || await hasPendingCodeTerminal(tx, session.id) || await hasPendingSubagentStop(tx, session.id) ||
+      await hasPendingChildFollowup(tx, session.id)) {
     throw directDispatchBusy(session.id);
   }
   const [question] = await tx.query<{ title: string | null }>(
@@ -3389,7 +3406,7 @@ export function registerCodeRoutes(
       }
 
       const rows = await dbContext.query<CodeMessageRow & Record<string, unknown>>(
-        `SELECT id, code_session_id, sender_type, workflow_skill, workflow_mode, content, events_json, client_msg_id, created_at
+        `SELECT id, code_session_id, sender_type, workflow_skill, workflow_mode, content, events_json, client_msg_id, created_at, context_delivery
          FROM code_messages
          WHERE code_session_id = $1
          ORDER BY created_at ASC`,
@@ -3508,6 +3525,15 @@ export function registerCodeRoutes(
       return createSuccess(await context.scan(id.toLowerCase(), request.authUser!));
     }
   );
+  app.put(
+    '/api/v1/code/sessions/:id/context/exclusions',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      return createSuccess(await context.setExclusions(id.toLowerCase(), request.authUser!, request.body));
+    }
+  );
 
   // 6.9 O10：运行中发送的 Hub 持久队列（刷新/换端不丢；幂等键与消息发送共用）
   app.get(
@@ -3520,7 +3546,7 @@ export function registerCodeRoutes(
       // 活动列表和指定标识共用一次队列读取，保证同一响应内的状态一致。
       const rows = await dbContext.query<QueuedSendRow>(
         `SELECT id, code_session_id, client_msg_id, content, workflow_skill, attachments,
-                status, position, error, worker_ack_at, run_id, attempts, last_attempt_at, last_error, created_at
+                status, position, error, worker_ack_at, run_id, attempts, last_attempt_at, last_error, created_at, context_delivery
          FROM code_send_queue
          WHERE code_session_id = $1 AND (status IN ('queued', 'sending') OR client_msg_id = ANY($2::varchar[]))
          ORDER BY position ASC, created_at ASC`,
@@ -3546,7 +3572,7 @@ export function registerCodeRoutes(
     async (request, reply) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-      const body = CodeSendMessageReqSchema.parse(request.body);
+      const body = parseCodeTaskInput(request.body);
       const result = await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
         const session = await lockCodeDispatchSlot(tx, id);
         if (!session || session.archived_at) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
@@ -3560,19 +3586,30 @@ export function registerCodeRoutes(
           'SELECT * FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE', [id, body.clientMsgId]
         );
         if (existing) return { row: existing, created: false };
+        if (body.contextExclusion && workerHub.isOnline() && workerHub.getActiveNodeId() !== session.worker_node_id) {
+          throw contextExclusionError('WORKER_INSTALL_MISMATCH');
+        }
         const input = await readCodeDispatchInput(tx, id, body.clientMsgId);
         if (input && (input.dispatch_transport_state !== 'unstarted' || input.dispatch_seq !== null || input.dispatch_close_reason)) {
           throw directDispatchBusy(id);
         }
+        const skill = body.workflowSkill ?? 'auto';
+        // 直发撤回预占后可转队列重试，原消息的快照（包括 NULL）仍是唯一依据。
+        const frozen = input ? null : await freezeContextExclusions(tx, session, workerHub.getExpectedToken(), skill, body.contextExclusion);
+        const snapshot = input ? input.context_exclusion_snapshot : frozen;
+        const delivery = blockedContextDelivery(body.clientMsgId, frozen);
         const [row] = await tx.query<QueuedSendRow>(
-          `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, attachments, position)
+          `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, attachments, position,
+                    context_exclusion_snapshot, context_delivery)
            SELECT $1::uuid, $2::varchar,
                    COALESCE((SELECT content FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $3::text),
                    COALESCE((SELECT workflow_skill FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $4::varchar),
                    COALESCE((SELECT attachments FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2), $5::jsonb),
-                   COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1
+                   COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1,
+                   $6::jsonb, COALESCE((SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2), $7::jsonb)
            RETURNING *`,
-          [id, body.clientMsgId, body.content, body.workflowSkill ?? 'auto', JSON.stringify(body.attachments ?? [])]
+          [id, body.clientMsgId, body.content, skill, JSON.stringify(body.attachments ?? []),
+            snapshot == null ? null : JSON.stringify(snapshot), delivery ? JSON.stringify(delivery) : null]
         );
         return { row, created: true };
       }));
@@ -3593,9 +3630,20 @@ export function registerCodeRoutes(
         const response = await dbContext.withTransaction<CodeSendQueueDeleteDto>(async (tx) => {
         // 与派发领取、回执及租约对账共用会话行锁。
         const slot = await lockCodeDispatchSlot(tx, id);
+        // 新协议的取消保留幂等墓碑，旧 ID 重试只能读取取消状态。
+        const [contextCanceled] = await tx.query<{ id: string }>(`UPDATE code_send_queue SET status='canceled', updated_at=NOW(),
+          context_delivery=CASE WHEN context_delivery IS NULL THEN NULL ELSE context_delivery ||
+            '{"state":"cancelled","reason":null}'::jsonb END
+          WHERE id=$1 AND code_session_id=$2 AND status='queued' AND context_exclusion_snapshot IS NOT NULL
+            AND worker_ack_at IS NULL AND run_id IS NULL AND attempts=0
+            AND NOT EXISTS (SELECT 1 FROM code_messages m WHERE m.code_session_id=$2
+              AND m.client_msg_id=code_send_queue.client_msg_id
+              AND (m.dispatch_seq IS NOT NULL OR m.dispatch_transport_state NOT IN ('unstarted','not_called')))
+          RETURNING id`, [itemId, id]);
+        if (contextCanceled) return { deletedId: itemId, deleted: true, status: 'deleted' };
         const [deleted] = await tx.query<{ id: string; client_msg_id: string }>(
           `DELETE FROM code_send_queue
-            WHERE id = $1 AND code_session_id = $2 AND status = 'queued'
+            WHERE id = $1 AND code_session_id = $2 AND status = 'queued' AND context_exclusion_snapshot IS NULL
             RETURNING id, client_msg_id`,
           [itemId, id]
         );
@@ -3641,7 +3689,7 @@ export function registerCodeRoutes(
     async (request, reply) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-      const body = CodeSendMessageReqSchema.parse(request.body);
+      const body = parseCodeTaskInput(request.body);
 
       const trimmed = body.content.trim();
       const attachments = body.attachments ?? [];
@@ -3687,8 +3735,6 @@ export function registerCodeRoutes(
           userMessage: '未找到该 Code 会话',
         });
       }
-      assertActiveInstallOwns(session.worker_node_id, '会话');
-
       const effectiveSkill: WorkflowSkillId =
         body.workflowSkill ?? session.active_workflow_skill;
 
@@ -3701,6 +3747,7 @@ export function registerCodeRoutes(
         );
         if (queued) return { queued: true as const, status: queued.status };
         const existing = await readCodeDispatchInput(tx, id, body.clientMsgId);
+        requireContextDispatchReady(existing?.context_exclusion_snapshot);
         if (existing?.dispatch_close_reason && (existing.dispatch_seq === null || existing.dispatch_transport_state === 'not_called')) {
           throw directDispatchBusy(id);
         }
@@ -3710,10 +3757,17 @@ export function registerCodeRoutes(
           );
           return { deduplicated: true as const, row };
         }
-        assertActiveInstallOwns(locked.worker_node_id, '会话');
+        if (body.contextExclusion && workerHub.isOnline() && workerHub.getActiveNodeId() !== locked.worker_node_id) {
+          throw contextExclusionError('WORKER_INSTALL_MISMATCH');
+        }
+        if (workerHub.isOnline()) assertActiveInstallOwns(locked.worker_node_id, '会话');
         if (!workerHub.isOnline()) throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
           message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });
         await checkDirectDispatch(tx, locked, options.isRunDispatchReady?.() ?? true);
+        const selectedSkill = body.workflowSkill ?? locked.active_workflow_skill as WorkflowSkillId;
+        const snapshot = existing ? existing.context_exclusion_snapshot :
+          await freezeContextExclusions(tx, locked, workerHub.getExpectedToken(), selectedSkill, body.contextExclusion);
+        requireContextDispatchReady(snapshot);
         const [preparing] = await tx.query<{ id: string }>(
           `SELECT id FROM code_messages WHERE code_session_id = $1 AND dispatch_transport_state = 'reserved'
             AND dispatch_close_reason IS NULL LIMIT 1`, [id]
@@ -3722,15 +3776,17 @@ export function registerCodeRoutes(
         const stopEpoch = codeStopEpoch(locked);
         const [row] = await tx.query<CodeMessageRow & Record<string, unknown> & { dispatch_reservation_id: string }>(
           `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments,
-                    client_msg_id, dispatch_reservation_id, dispatch_stop_epoch, dispatch_transport_state, dispatch_changed_at)
-           VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, gen_random_uuid(), $7, 'reserved', NOW())
+                    client_msg_id, dispatch_reservation_id, dispatch_stop_epoch, dispatch_transport_state, dispatch_changed_at,
+                    context_exclusion_snapshot)
+           VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, gen_random_uuid(), $7, 'reserved', NOW(), $8::jsonb)
            ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO UPDATE
               SET dispatch_reservation_id = EXCLUDED.dispatch_reservation_id, dispatch_stop_epoch = EXCLUDED.dispatch_stop_epoch,
                   dispatch_transport_state = 'reserved', dispatch_changed_at = NOW()
             WHERE code_messages.dispatch_transport_state = 'unstarted' AND code_messages.dispatch_seq IS NULL
               AND code_messages.dispatch_close_reason IS NULL
            RETURNING *`,
-          [id, effectiveSkill, session.workflow_mode ?? 'nbot', trimmed, JSON.stringify(attachments), body.clientMsgId, stopEpoch]
+          [id, selectedSkill, locked.workflow_mode ?? 'nbot', trimmed, JSON.stringify(attachments), body.clientMsgId, stopEpoch,
+            snapshot == null ? null : JSON.stringify(snapshot)]
         );
         if (!row) throw directDispatchBusy(id);
         return { deduplicated: false as const, row, stopEpoch };
@@ -3748,10 +3804,10 @@ export function registerCodeRoutes(
         const dispatchOutcome = txResult.status === 'queued'
           ? await options.dispatcher?.dispatchNext(id)
           : undefined;
-        const [current] = await dbContext.query<CodeMessageRow & Record<string, unknown> & { queue_status: string }>(
+        const [current] = await dbContext.query<CodeMessageRow & Record<string, unknown> & { queue_status: string; queue_delivery: unknown }>(
           `SELECT q.status AS queue_status, m.id, m.code_session_id, m.sender_type,
                   m.workflow_skill, m.workflow_mode, m.content, m.events_json,
-                  m.attachments, m.client_msg_id, m.created_at
+                  m.attachments, m.client_msg_id, m.created_at, m.context_delivery, q.context_delivery AS queue_delivery
              FROM code_send_queue q
              LEFT JOIN code_messages m ON m.code_session_id = q.code_session_id
                                       AND m.client_msg_id = q.client_msg_id
@@ -3759,12 +3815,14 @@ export function registerCodeRoutes(
           [id, body.clientMsgId]
         );
         if (current?.queue_status === 'queued' || current?.queue_status === 'sending') {
+          const contextDelivery = readContextDelivery(current.queue_delivery);
           return reply.status(202).send(createSuccess<CodeSendMessageQueuedDto>({
             queued: true,
             clientMsgId: body.clientMsgId,
             queueStatus: current.queue_status,
             concurrentWarningCount,
             ...(current.id ? { message: toMessageDto(current) } : {}),
+            ...(contextDelivery ? { contextDelivery } : {}),
           }));
         }
         if (current?.queue_status !== 'sent' || !current.id) {
@@ -3794,9 +3852,11 @@ export function registerCodeRoutes(
         if (!prepared) throw directDispatchBusy(id);
         const handoffSummary = await loadHandoffSummary(dbContext, id);
         const workflowSkill = row.workflow_skill ?? effectiveSkill;
+        const contextExclusion = ContextExclusionSnapshotSchema.safeParse(row.context_exclusion_snapshot);
         const payload = await buildCodeRunTurnPayload(dbContext, prepared, {
           content: row.content, workflowSkill, attachments: row.attachments ?? [], handoffSummary,
           clientMsgId: body.clientMsgId, mcpServers: buildCodeMcpServers(options.mcp, id, body.clientMsgId),
+          contextExclusion: contextExclusion.success ? contextExclusion.data : null,
         });
         JSON.stringify(payload);
         await withCodeSessionDispatch(dbContext, id, async () => {

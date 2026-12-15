@@ -1,14 +1,16 @@
 /** 会话规则透视，统一负责范围计算、脱敏快照读写与刷新代际。 */
 import { createHash, createHmac } from 'node:crypto';
 import {
-  CodeAgentIdSchema, CodeWorkflowModeSchema, CONTEXT_SCAN_LIMITS, ContextFailureSchema, ContextReadEvidenceSchema,
+  CodeAgentIdSchema, CodeWorkflowModeSchema, CONTEXT_PROJECT_HINTS, CONTEXT_SCAN_LIMITS, ContextDeliverySchema,
+  ContextExclusionIdsSchema, ContextExclusionSnapshotSchema, ContextExclusionUpdateSchema, ContextFailureSchema, ContextReadEvidenceSchema,
   ContextScanResponseSchema, ContextScanSummarySchema, WorkflowSkillIdSchema,
-  type CodeSessionContext, type ContextFailure, type ContextReadEvidence, type ContextScanRequest, type ContextScanSummary,
+  type CodeSessionContext, type ContextDeliveryDto, type ContextExclusionReq, type ContextExclusionSnapshot, type ContextFailure,
+  type ContextPrefs, type ContextReadEvidence, type ContextScanRequest, type ContextScanSummary, type WorkflowItemId, type WorkflowSkillId,
 } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
-import { AppError, authRevokedError } from '../lib/errors.js';
+import { AppError, authRevokedError, contextExclusionError } from '../lib/errors.js';
 import type { AuthenticatedUser } from './authService.js';
-import { lockCodeDispatchSlot, withCodeSessionDispatch } from './codeDispatchState.js';
+import { applicableExclusionIds, lockCodeDispatchSlot, withCodeSessionDispatch, type CodeDispatchSlot } from './codeDispatchState.js';
 import { resolveSessionWorkdir } from './codeTurnContext.js';
 import type { WorkerHub } from '../ws/workerHub.js';
 
@@ -76,6 +78,63 @@ function matchesScope(row: CachedContext | undefined, scope: ContextScope): row 
   return Boolean(row && row.scope_key === scope.scopeKey && row.settings_key === scope.settingsKey && row.worker_node_id === scope.nodeId);
 }
 
+function prefsOf(row: { context_prefs_revision?: string | number | null; context_session_exclusions?: unknown }): ContextPrefs {
+  const selected = ContextExclusionIdsSchema.safeParse(row.context_session_exclusions ?? []);
+  if (!selected.success) throw contextExclusionError('CONTEXT_EXCLUSION_INVALID');
+  return { revision: String(row.context_prefs_revision ?? 0), sessionExcludedIds: selected.data };
+}
+
+export function readContextDelivery(value: unknown): ContextDeliveryDto | undefined {
+  const result = ContextDeliverySchema.safeParse(value);
+  return result.success ? result.data : undefined;
+}
+
+export function blockedContextDelivery(clientMsgId: string, snapshot: ContextExclusionSnapshot | null,
+  reason: NonNullable<ContextDeliveryDto['reason']> = 'CONTEXT_EXCLUSION_UNSUPPORTED'): ContextDeliveryDto | null {
+  const ids = [...new Set([...(snapshot?.onceExcludedIds ?? []), ...(snapshot?.sessionExcludedIds ?? [])])];
+  return ids.length ? { clientMsgId, state: 'blocked', effectiveExcludedIds: ids, includedIds: [], deliveredAt: null, reason } : null;
+}
+
+async function assertAvailableItems(tx: DbTx, scope: ContextScope, ids: WorkflowItemId[], skill: WorkflowSkillId): Promise<void> {
+  const paths = ids.filter((id) => id in CONTEXT_PROJECT_HINTS);
+  if (ids.some((id) => !paths.includes(id) && !applicableExclusionIds([id], scope.workflowMode, skill).length)) {
+    throw contextExclusionError('CONTEXT_EXCLUSION_INVALID');
+  }
+  if (!paths.length) return;
+  const row = await readCache(tx, scope.sessionId);
+  const summary = ContextScanSummarySchema.safeParse(matchesScope(row, scope) && row.last_failure_code !== 'CONTEXT_DIR_FORBIDDEN' ? row.snapshot : null);
+  if (scope.workflowMode !== 'nbot' || skill === 'none' || !summary.success ||
+      paths.some((id) => !summary.data.addons.some((addon) => addon.id === id && addon.available))) {
+    throw contextExclusionError('CONTEXT_EXCLUSION_INVALID');
+  }
+}
+
+/** 只在新任务接收时冻结。数据库已有消息或队列由调用点按原始快照重放。 */
+export async function freezeContextExclusions(tx: DbTx, slot: CodeDispatchSlot, secret: string,
+  skill: WorkflowSkillId, request?: ContextExclusionReq): Promise<ContextExclusionSnapshot | null> {
+  const prefs = prefsOf(slot);
+  const sessionExcludedIds = applicableExclusionIds(prefs.sessionExcludedIds, slot.workflow_mode, skill);
+  if (!request) {
+    if (sessionExcludedIds.length) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+    return null;
+  }
+  const scope = await loadContextScope(tx, slot.id, secret);
+  if (request.scopeKey !== scope.scopeKey) throw contextError('CONTEXT_SCOPE_CHANGED');
+  if (request.prefsRevision !== prefs.revision) throw contextExclusionError('CONTEXT_PREFS_STALE');
+  await assertAvailableItems(tx, scope, [...sessionExcludedIds, ...request.onceExcludedIds], skill);
+  return ContextExclusionSnapshotSchema.parse({ v: 1, scopeKey: scope.scopeKey,
+    onceExcludedIds: [...new Set(request.onceExcludedIds)], sessionExcludedIds });
+}
+
+/** 系统自动生成的队列任务也冻结各自会话的选择，同一会话锁内调用。 */
+export async function freezeGeneratedContextExclusions(tx: DbTx, slot: CodeDispatchSlot, secret: () => string,
+  skill: WorkflowSkillId): Promise<ContextExclusionSnapshot | null> {
+  const ids = applicableExclusionIds(prefsOf(slot).sessionExcludedIds, slot.workflow_mode, skill);
+  if (ids.length === 0) return null;
+  const scope = await loadContextScope(tx, slot.id, secret());
+  return { v: 1, scopeKey: scope.scopeKey, onceExcludedIds: [], sessionExcludedIds: ids };
+}
+
 /** 证据仅按当前规则 ID 合并，丢弃旧范围以及不属于快照的自由字段。 */
 function mergeReadEvidence(summary: ContextScanSummary, previous: CachedContext['read_evidence']) {
   const evidence: Record<string, ContextReadEvidence> = {};
@@ -117,10 +176,47 @@ export class CodeSessionContextService {
     const lastFailure = ContextFailureSchema.safeParse(cached?.last_failure_code);
     const summary = ContextScanSummarySchema.safeParse(cached?.snapshot);
     const snapshot = summary.success && cached?.last_failure_code !== 'CONTEXT_DIR_FORBIDDEN' ? summary.data : null;
+    const [preferences] = await tx.query<{ context_prefs_revision: string | null; context_session_exclusions: unknown }>(
+      'SELECT context_prefs_revision::text, context_session_exclusions FROM code_sessions WHERE id=$1', [scope.sessionId]);
+    const [delivery] = await tx.query<{ context_delivery: unknown }>(`SELECT context_delivery FROM (
+      SELECT context_delivery, created_at FROM code_messages WHERE code_session_id=$1 AND context_delivery IS NOT NULL
+        AND context_exclusion_snapshot->>'scopeKey'=$2
+      UNION ALL SELECT context_delivery, created_at FROM code_send_queue WHERE code_session_id=$1 AND context_delivery IS NOT NULL
+        AND context_exclusion_snapshot->>'scopeKey'=$2
+    ) deliveries ORDER BY created_at DESC LIMIT 1`, [scope.sessionId, scope.scopeKey]);
     return { sessionId: scope.sessionId, scopeKey: scope.scopeKey, source: snapshot ? source : 'none',
       workerState: this.connection(scope).workerState, workdirKind: scope.workdirKind, snapshot, addons: snapshot?.addons ?? [],
-      prefs: { revision: '0', sessionExcludedIds: [] }, failure: failure ?? (lastFailure.success ? lastFailure.data : null),
-      latestDelivery: null };
+      prefs: prefsOf(preferences ?? {}), failure: failure ?? (lastFailure.success ? lastFailure.data : null),
+      latestDelivery: readContextDelivery(delivery?.context_delivery) ?? null };
+  }
+
+  /** 以同一个会话锁串行化偏好修改、排队确认与直接发送。 */
+  public async setExclusions(sessionId: string, owner: AuthenticatedUser, input: unknown): Promise<ContextPrefs> {
+    const parsed = ContextExclusionUpdateSchema.safeParse(input);
+    if (!parsed.success) throw contextExclusionError('CONTEXT_EXCLUSION_INVALID');
+    const { scopeKey, expectedRevision, sessionExcludedIds } = parsed.data;
+    const prefs = await withCodeSessionDispatch(this.db, sessionId, () => this.db.withTransaction(async (tx) => {
+      const slot = await lockCodeDispatchSlot(tx, sessionId);
+      if (!slot) throw contextError('NOT_FOUND');
+      if (slot.archived_at) throw contextError('CONFLICT');
+      await assertContextOwner(tx, owner);
+      const activeNode = this.worker.isOnline() ? this.worker.getActiveNodeId() : null;
+      if (activeNode && activeNode !== slot.worker_node_id) throw contextExclusionError('WORKER_INSTALL_MISMATCH');
+      const scope = await loadContextScope(tx, sessionId, this.worker.getExpectedToken());
+      if (scope.scopeKey !== scopeKey) throw contextError('CONTEXT_SCOPE_CHANGED');
+      const current = prefsOf(slot);
+      if (current.revision !== expectedRevision) throw contextExclusionError('CONTEXT_PREFS_STALE');
+      await assertAvailableItems(tx, scope, sessionExcludedIds, scope.workflowSkill);
+      const ids = [...new Set(sessionExcludedIds)];
+      const [updated] = await tx.query<{ revision: string }>(`UPDATE code_sessions SET context_session_exclusions=$2::jsonb,
+        context_prefs_revision=COALESCE(context_prefs_revision,0)+1 WHERE id=$1 RETURNING context_prefs_revision::text AS revision`,
+      [sessionId, JSON.stringify(ids)]);
+      return { revision: updated.revision, sessionExcludedIds: ids };
+    }));
+    await assertContextOwner(this.db, owner);
+    const current = await loadContextScope(this.db, sessionId, this.worker.getExpectedToken());
+    if (current.scopeKey === scopeKey) this.worker.publishCodeContext(owner.id, { sessionId, scopeKey, change: 'prefs' });
+    return prefs;
   }
 
   /** GET 读取匹配范围的缓存，打开页面不会触发 Worker 或写入时间。 */

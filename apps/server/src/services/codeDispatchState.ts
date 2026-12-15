@@ -1,4 +1,6 @@
 import type { DbContext, DbTx } from '../db/index.js';
+import { ContextExclusionSnapshotSchema, type WorkflowItemId, type WorkflowSkillId } from '@nbot/shared';
+import { contextExclusionError } from '../lib/errors.js';
 import {
   invalidatePendingAttentionSources, mergeAttentionChanges, recordRunAttention, settlePendingAttention, type AttentionChange,
 } from './codeAttention.js';
@@ -85,6 +87,8 @@ export interface CodeDispatchSlot extends Record<string, unknown> {
   recovery_status: string | null;
   provider_meta?: Record<string, unknown> | null;
   worktree_status: string;
+  context_session_exclusions?: unknown;
+  context_prefs_revision?: string | number | null;
 }
 
 export async function lockCodeDispatchSlot(tx: DbTx, sessionId: string): Promise<CodeDispatchSlot | undefined> {
@@ -110,6 +114,24 @@ export function codeDispatchBlocked(slot: CodeDispatchSlot): boolean {
     Boolean(slot.stop_requested_at && Date.now() - new Date(slot.stop_requested_at).getTime() < 15_000);
 }
 
+/** 冻结时只应用当前模式与技能实际可能附加的项目。已选路径保持保守保护，直到主人确认新范围。 */
+export function applicableExclusionIds(ids: WorkflowItemId[], mode: unknown, skill: WorkflowSkillId): WorkflowItemId[] {
+  if (mode === 'native' || mode === 'off' || skill === 'none') return [];
+  return [...new Set(ids)].filter((id) => id.startsWith('project.hint:') ||
+    (skill === 'auto' ? id === 'builtin.entry' : id === 'builtin.general' || id === `builtin.skill:${skill}`));
+}
+
+/** 当前阶段没有可核验送达的通道，带选择的快照与非法存量数据都不得派发。 */
+export function hasFrozenContextExclusions(snapshot: unknown): boolean {
+  if (snapshot == null) return false;
+  const parsed = ContextExclusionSnapshotSchema.safeParse(snapshot);
+  return !parsed.success || parsed.data.onceExcludedIds.length + parsed.data.sessionExcludedIds.length > 0;
+}
+
+export function requireContextDispatchReady(snapshot: unknown): void {
+  if (hasFrozenContextExclusions(snapshot)) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+}
+
 export const PENDING_SUBAGENT_STOP = '父会话已停止，正在结束子任务';
 export const PENDING_DIRECT_SUBAGENT_STOP = '子会话已停止，正在结束本次任务';
 export const PENDING_SUBAGENT_STOPS = [PENDING_SUBAGENT_STOP, PENDING_DIRECT_SUBAGENT_STOP];
@@ -128,6 +150,15 @@ export function recoveryTransport(slot: Pick<CodeDispatchSlot, 'provider_meta' |
 /** 级联标记写入后，子会话等待自己的停止事务，期间不能取得新的执行资格。 */
 export async function hasPendingSubagentStop(tx: DbTx, sessionId: string): Promise<boolean> {
   return hasPendingSubagentStops(tx, [sessionId]);
+}
+
+/** 子会话的追问结清前，父会话不能绕过等待状态开启下一轮。 */
+export async function hasPendingChildFollowup(tx: DbTx, sessionId: string): Promise<boolean> {
+  const [pending] = await tx.query(`SELECT q.id FROM code_subagent_runs r
+    JOIN code_send_queue q ON q.code_session_id=r.child_session_id
+    WHERE r.parent_session_id=$1 AND r.awaited AND r.status IN ('queued','running','waiting_approval','waiting_question')
+      AND q.status IN ('queued','sending') AND q.client_msg_id NOT LIKE 'subagent-wake:%' LIMIT 1`, [sessionId]);
+  return Boolean(pending);
 }
 
 export async function hasPendingSubagentStops(tx: DbTx, sessionIds: string[]): Promise<boolean> {
@@ -156,12 +187,13 @@ export interface CodeDispatchInput extends Record<string, unknown> {
   dispatch_receipt_store_id: string | null;
   dispatch_close_reason: string | null;
   dispatch_changed_at: Date | string | null;
+  context_exclusion_snapshot?: unknown;
 }
 
 export async function readCodeDispatchInput(tx: DbTx, sessionId: string, clientMsgId: string): Promise<CodeDispatchInput | undefined> {
   const [input] = await tx.query<CodeDispatchInput>(
     `SELECT dispatch_seq, dispatch_stop_epoch, dispatch_reservation_id, dispatch_run_id, dispatch_transport_state,
-            dispatch_receipt_store_id, dispatch_close_reason, dispatch_changed_at
+            dispatch_receipt_store_id, dispatch_close_reason, dispatch_changed_at, context_exclusion_snapshot
        FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE`, [sessionId, clientMsgId]
   );
   return input;
@@ -207,6 +239,7 @@ export async function publishCodeDispatch(
 ): Promise<string> {
   const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
   if (!input || input.dispatch_close_reason !== null) throw new Error('派发输入不存在或已关闭');
+  requireContextDispatchReady(input.context_exclusion_snapshot);
   // 已分配的世代只在证明从未调用且仍拥有水位时可重用。
   if (input.dispatch_seq !== null && (input.dispatch_transport_state !== 'not_called' ||
       input.dispatch_run_id || String(input.dispatch_stop_epoch) !== stopEpoch)) {

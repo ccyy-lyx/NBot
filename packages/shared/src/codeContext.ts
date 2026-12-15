@@ -115,15 +115,24 @@ export interface ContextScanRequest {
   scanGeneration: string;
 }
 
-export interface ContextPrefs { revision: string; sessionExcludedIds: WorkflowItemId[] }
-export interface ContextDeliveryDto {
-  clientMsgId: string;
-  state: 'pending' | 'blocked' | 'delivered' | 'cancelled' | 'unknown';
-  effectiveExcludedIds: WorkflowItemId[];
-  includedIds: WorkflowItemId[];
-  deliveredAt: string | null;
-  reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' | 'CONTEXT_SCOPE_CHANGED' | null;
-}
+export const ContextExclusionIdsSchema = z.array(WorkflowItemIdSchema).max(16);
+export const ContextPrefsSchema = z.object({ revision: ContextRevisionSchema, sessionExcludedIds: ContextExclusionIdsSchema });
+export type ContextPrefs = z.infer<typeof ContextPrefsSchema>;
+export const ContextExclusionReqSchema = z.object({ scopeKey: ContextScopeKeySchema, prefsRevision: ContextRevisionSchema,
+  onceExcludedIds: ContextExclusionIdsSchema }).strict();
+export type ContextExclusionReq = z.infer<typeof ContextExclusionReqSchema>;
+export const ContextExclusionUpdateSchema = z.object({ scopeKey: ContextScopeKeySchema, expectedRevision: ContextRevisionSchema,
+  sessionExcludedIds: ContextExclusionIdsSchema }).strict();
+export type ContextExclusionUpdate = z.infer<typeof ContextExclusionUpdateSchema>;
+export const ContextExclusionSnapshotSchema = z.object({ v: z.literal(1), scopeKey: ContextScopeKeySchema,
+  onceExcludedIds: ContextExclusionIdsSchema, sessionExcludedIds: ContextExclusionIdsSchema });
+export type ContextExclusionSnapshot = z.infer<typeof ContextExclusionSnapshotSchema>;
+export const ContextDeliverySchema = z.object({
+  clientMsgId: z.string().min(1).max(64), state: z.enum(['pending', 'blocked', 'delivered', 'cancelled', 'unknown']),
+  effectiveExcludedIds: z.array(WorkflowItemIdSchema).max(32), includedIds: z.array(WorkflowItemIdSchema).max(16),
+  deliveredAt: timestamp.nullable(), reason: z.enum(['CONTEXT_EXCLUSION_UNSUPPORTED', 'CONTEXT_SCOPE_CHANGED']).nullable(),
+});
+export type ContextDeliveryDto = z.infer<typeof ContextDeliverySchema>;
 export interface CodeSessionContext {
   sessionId: string;
   scopeKey: string;

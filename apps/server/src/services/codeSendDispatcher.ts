@@ -6,14 +6,15 @@
  * 3) sending 租约与重试上限，避免回执丢失导致永久卡住或无限重发。
  */
 import type { CodeAttachmentMetaDto } from '@nbot/shared';
-import { redactSensitiveText } from '@nbot/shared';
+import { ContextExclusionSnapshotSchema, redactSensitiveText } from '@nbot/shared';
 import type { WorkflowSkillId } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import { invalidatePendingAttentionSources, mergeAttentionChanges, publishAttentionChange, recordRunAttention } from './codeAttention.js';
 import {
-  captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending, hasPendingCodeTerminal,
-  hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch, readCodeDispatchInput,
+  captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
+  hasPendingChildFollowup, hasPendingCodeTerminal,
+  hasFrozenContextExclusions, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch, readCodeDispatchInput,
   recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, writeCodeDispatchStop, EXPIRED_DISPATCH_RECEIPT,
   type CodeDispatchConnection, type CodeDispatchInput, type CodeDispatchSlot,
 } from './codeDispatchState.js';
@@ -28,6 +29,7 @@ import {
   type CodeMcpRuntimeConfig,
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
+import { blockedContextDelivery, loadContextScope } from './codeSessionContext.js';
 
 export type DispatchOutcome =
   | 'dispatched'
@@ -53,6 +55,7 @@ interface QueuedSendRow extends Record<string, unknown> {
   lease_mode: 'run' | 'receipt' | null;
   run_id: string | null;
   last_receipt_probe_at: Date | string | null;
+  context_exclusion_snapshot?: unknown;
 }
 
 interface StaleSendingRow extends QueuedSendRow {
@@ -72,6 +75,7 @@ export interface CodeSendDispatcherDeps {
     isOnline(): boolean;
     isQueueDispatchReady?(): boolean;
     getActiveNodeId(): string | null;
+    getExpectedToken?(): string;
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
   };
@@ -318,11 +322,13 @@ export class CodeSendDispatcher {
     if (claimed.outcome !== 'claimed') return claimed.outcome;
 
     const { item, session, stopEpoch, mode } = claimed;
+    const contextExclusion = ContextExclusionSnapshotSchema.safeParse(item.context_exclusion_snapshot);
     let published = false;
     try {
       const payload = mode === 'run' ? await buildCodeRunTurnPayload(this.db, session, {
         content: item.content, workflowSkill: item.workflow_skill, attachments: item.attachments ?? [],
         clientMsgId: item.client_msg_id, leaseToken: item.lease_token,
+        contextExclusion: contextExclusion.success ? contextExclusion.data : null,
         handoffSummary: await loadHandoffSummary(this.db, sessionId),
         mcpServers: buildCodeMcpServers(this.mcp, sessionId, item.client_msg_id),
       }) : {};
@@ -341,6 +347,8 @@ export class CodeSendDispatcher {
           if (delivered) return { delivered };
           if (codeStopEpoch(slot) !== stopEpoch || connection.nodeId !== slot.worker_node_id ||
               await this.blocked(tx, slot) || this.leaseMode(item, input, slot, connection, true) !== mode) return 'blocked';
+          if (mode === 'run' && (hasFrozenContextExclusions(current.context_exclusion_snapshot) ||
+              hasFrozenContextExclusions(input.context_exclusion_snapshot))) return 'blocked';
 
           let seq = input.dispatch_seq === null ? null : String(input.dispatch_seq);
           const firstCall = mode === 'run' && (seq === null || input.dispatch_transport_state === 'not_called');
@@ -406,7 +414,8 @@ export class CodeSendDispatcher {
   }
 
   private async blocked(tx: DbTx, slot: CodeDispatchSlot): Promise<boolean> {
-    if (codeDispatchBlocked(slot) || await hasPendingCodeTerminal(tx, slot.id) || await hasPendingSubagentStop(tx, slot.id)) return true;
+    if (codeDispatchBlocked(slot) || await hasPendingCodeTerminal(tx, slot.id) || await hasPendingSubagentStop(tx, slot.id) ||
+        await hasPendingChildFollowup(tx, slot.id)) return true;
     const [question] = await tx.query("SELECT id FROM code_questions WHERE code_session_id = $1 AND status = 'pending' LIMIT 1", [slot.id]);
     return Boolean(question);
   }
@@ -450,6 +459,20 @@ export class CodeSendDispatcher {
     );
     if (!head) return { outcome: 'empty' };
     const input = await readCodeDispatchInput(tx, sessionId, head.client_msg_id);
+    const snapshot = input?.context_exclusion_snapshot ?? head.context_exclusion_snapshot;
+    if (hasFrozenContextExclusions(snapshot) || hasFrozenContextExclusions(input?.context_exclusion_snapshot)) {
+      // 能力不足的任务保留在队首，等待能力恢复或主人明确取消，无领取租约、无重试扣减。
+      const frozen = ContextExclusionSnapshotSchema.safeParse(snapshot);
+      if (frozen.success) {
+        const secret = this.workerHub.getExpectedToken?.();
+        const scopeChanged = secret && (await loadContextScope(tx, sessionId, secret)).scopeKey !== frozen.data.scopeKey;
+        const delivery = blockedContextDelivery(head.client_msg_id, frozen.data,
+          scopeChanged ? 'CONTEXT_SCOPE_CHANGED' : 'CONTEXT_EXCLUSION_UNSUPPORTED');
+        if (delivery) await tx.query(`UPDATE code_send_queue SET context_delivery=$2::jsonb WHERE id=$1
+          AND context_delivery IS DISTINCT FROM $2::jsonb`, [head.id, JSON.stringify(delivery)]);
+      }
+      return { outcome: 'blocked' };
+    }
     const mode = this.leaseMode(head, input, slot, connection);
     if (!mode) return { outcome: 'busy' };
     const session = await loadCodeTurnSession(tx, sessionId);
@@ -457,11 +480,12 @@ export class CodeSendDispatcher {
     const stopEpoch = codeStopEpoch(slot);
     await tx.query(
       `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments,
-                                 client_msg_id, dispatch_transport_state, dispatch_changed_at)
-       VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, $7, NOW())
+                                 client_msg_id, dispatch_transport_state, dispatch_changed_at, context_exclusion_snapshot)
+       VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, $7, NOW(), $8::jsonb)
        ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
       [sessionId, head.workflow_skill, session.workflow_mode ?? 'nbot', head.content,
-        JSON.stringify(head.attachments ?? []), head.client_msg_id, mode === 'run' ? 'unstarted' : null]
+        JSON.stringify(head.attachments ?? []), head.client_msg_id, mode === 'run' ? 'unstarted' : null,
+        snapshot == null ? null : JSON.stringify(snapshot)]
     );
     const [item] = await tx.query<QueuedSendRow>(
       `UPDATE code_send_queue SET status = 'sending', attempts = attempts + CASE WHEN $2 = 'run' THEN 1 ELSE 0 END,

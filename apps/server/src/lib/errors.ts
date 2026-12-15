@@ -62,3 +62,15 @@ export function pdfError(code: keyof typeof pdfErrors): AppError {
   const [statusCode, message] = pdfErrors[code];
   return new AppError({ statusCode, code, message, userMessage: message });
 }
+
+const contextExclusionErrors = {
+  CONTEXT_PREFS_STALE: [409, '会话排除选择已有更新，请刷新后重新提交'],
+  CONTEXT_EXCLUSION_UNSUPPORTED: [409, '当前运行方式还无法应用排除，请保留任务或明确移除排除后重新提交'],
+  CONTEXT_EXCLUSION_INVALID: [422, '排除项目无效、超过上限或不适用于当前工作目录'],
+  WORKER_INSTALL_MISMATCH: [409, '该会话属于另一台安装，请切回所属电脑后重试'],
+} as const;
+
+export function contextExclusionError(code: keyof typeof contextExclusionErrors): AppError {
+  const [statusCode, userMessage] = contextExclusionErrors[code];
+  return new AppError({ statusCode, code, message: code, userMessage });
+}

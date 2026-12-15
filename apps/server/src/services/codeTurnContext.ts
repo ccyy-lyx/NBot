@@ -2,6 +2,11 @@
  * Code 轮次派发上下文（apps/server）
  * 职责：集中构造 code.run_turn 载荷，避免路由与 Hub 自动派活两处字段漂移。
  */
+import {
+  ContextExclusionIdsSchema,
+  type ContextExclusionSnapshot,
+  type WorkflowItemId,
+} from '@nbot/shared';
 import type {
   CodeAgentId,
   CodeAttachmentMetaDto,
@@ -16,7 +21,8 @@ import type {
   WorkflowSkillId,
 } from '@nbot/shared';
 import type { DbTx } from '../db/index.js';
-import { AppError } from '../lib/errors.js';
+import { AppError, contextExclusionError } from '../lib/errors.js';
+import { applicableExclusionIds, requireContextDispatchReady } from './codeDispatchState.js';
 import { signSubagentToken } from './subagentToken.js';
 
 /** B2-1：Code 会话 MCP 注入配置；未配置时不注入 nbot-code */
@@ -71,6 +77,7 @@ export interface CodeTurnSessionRow {
   active_run_id?: string | null;
   /** B2-4：恢复未完成时禁止派发新轮次 */
   recovery_status?: CodeRecoveryStatus | null;
+  context_prefs_revision?: string | null;
 }
 
 export interface CodeTurnPayloadInput {
@@ -83,6 +90,30 @@ export interface CodeTurnPayloadInput {
   handoffSummary?: string;
   /** B2-1：nbot-code MCP 配置；缺省不注入 */
   mcpServers?: unknown[];
+  contextExclusion?: ContextExclusionSnapshot | null;
+}
+
+/** 自动生成的运行使用自身会话偏好。旧任务的 NULL 快照仍以任务原始选择为准。 */
+export function generatedContextExclusionIds(value: unknown, mode: unknown, skill: WorkflowSkillId): WorkflowItemId[] {
+  const parsed = ContextExclusionIdsSchema.safeParse(value ?? []);
+  if (!parsed.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+  return applicableExclusionIds(parsed.data, mode, skill);
+}
+
+export async function assertRecoveryContextDispatch(tx: DbTx, sessionId: string, mode: unknown, skill: WorkflowSkillId): Promise<void> {
+  const [row] = await tx.query<{ context_session_exclusions: unknown; context_exclusion_snapshot: unknown }>(
+    `SELECT s.context_session_exclusions, COALESCE(m.context_exclusion_snapshot,q.context_exclusion_snapshot) AS context_exclusion_snapshot
+       FROM code_sessions s LEFT JOIN LATERAL (
+         SELECT client_msg_id FROM code_messages WHERE code_session_id=s.id AND sender_type='owner'
+         ORDER BY created_at DESC,id DESC LIMIT 1
+       ) previous ON TRUE
+       LEFT JOIN code_messages m ON m.code_session_id=s.id AND m.client_msg_id=COALESCE(s.active_dispatch_client_msg_id,previous.client_msg_id)
+       LEFT JOIN code_send_queue q ON q.code_session_id=s.id AND q.client_msg_id=COALESCE(s.active_dispatch_client_msg_id,previous.client_msg_id)
+      WHERE s.id=$1`, [sessionId]);
+  requireContextDispatchReady(row?.context_exclusion_snapshot);
+  if (generatedContextExclusionIds(row?.context_session_exclusions, mode, skill).length) {
+    throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+  }
 }
 
 /** 发送前二次确认准备载荷所依赖的会话配置。 */
@@ -93,7 +124,8 @@ export function sameCodeTurnSettings(before: CodeTurnSessionRow, after: CodeTurn
     before.model_id === after.model_id && before.reasoning_effort === after.reasoning_effort &&
     JSON.stringify(before.model_options) === JSON.stringify(after.model_options) &&
     before.runtime_kind === after.runtime_kind && before.workflow_mode === after.workflow_mode &&
-    before.web_search_mode === after.web_search_mode && before.active_workflow_skill === after.active_workflow_skill;
+    before.web_search_mode === after.web_search_mode && before.active_workflow_skill === after.active_workflow_skill &&
+    (before.recovery_status !== 'recovering' || before.context_prefs_revision === after.context_prefs_revision);
 }
 
 /** JSONB 对象 -> DTO 数组；旧会话空对象返回空数组 */
@@ -147,7 +179,7 @@ export async function loadCodeTurnSession(
             s.agent_id, s.active_workflow_skill, s.status, s.external_session_ref,
             s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
             s.runtime_kind, s.workflow_mode, s.web_search_mode,
-            s.archived_at, s.stop_requested_at, s.active_run_id
+            s.archived_at, s.stop_requested_at, s.active_run_id, s.recovery_status, s.context_prefs_revision::text
        FROM code_sessions s
        JOIN authorized_projects p ON p.id = s.project_id
       WHERE s.id = $1`,
@@ -330,6 +362,10 @@ export async function buildCodeRunTurnPayload(
   session: CodeTurnSessionRow,
   input: CodeTurnPayloadInput
 ): Promise<Record<string, unknown>> {
+  requireContextDispatchReady(input.contextExclusion);
+  if (session.recovery_status === 'recovering' && input.clientMsgId === `recovery:${session.id}` && input.content === '') {
+    await assertRecoveryContextDispatch(db, session.id, session.workflow_mode, input.workflowSkill);
+  }
   const cwd = await resolveSessionWorkdir(db, session.id);
   const permissionMode = await resolveEffectivePermission(db, session.id);
   return {
@@ -352,6 +388,7 @@ export async function buildCodeRunTurnPayload(
     attachments: input.attachments,
     handoffSummary: input.handoffSummary,
     clientMsgId: input.clientMsgId,
+    ...(input.contextExclusion ? { contextExclusion: input.contextExclusion } : {}),
     ...(input.leaseToken ? { leaseToken: input.leaseToken } : {}),
   };
 }

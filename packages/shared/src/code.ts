@@ -3,6 +3,7 @@
  * 职责：统一云端 Hub、本地 Worker 与三端前端的 Code 接口、WS 协议及审批状态类型（全部仅主人可见）。
  */
 import { z } from 'zod';
+import { ContextExclusionReqSchema, type ContextDeliveryDto } from './codeContext.js';
 import { UuidSchema } from './common.js';
 
 export type AttentionKind = 'approval' | 'question' | 'failed' | 'disconnected' | 'aborted' | 'root_completed';
@@ -460,6 +461,7 @@ export const CodeSendMessageReqSchema = z.object({
   content: z.string(),
   workflowSkill: WorkflowSkillIdSchema.optional(),
   clientMsgId: CodeClientMsgIdSchema,
+  contextExclusion: ContextExclusionReqSchema.optional(),
   /** S11：已上传到本机 NBot 数据目录的附件元数据（不存大文件内容） */
   attachments: z
     .array(
@@ -650,6 +652,7 @@ export interface CodeQueuedSendDto {
   attempts?: number;
   lastAttemptAt?: string | null;
   lastError?: string | null;
+  contextDelivery?: ContextDeliveryDto;
   createdAt: string;
 }
 
@@ -951,6 +954,7 @@ export interface CodeMessageDto {
   /** S11：附件元数据（不存大文件内容） */
   attachments?: CodeAttachmentMetaDto[];
   clientMsgId: string | null;
+  contextDelivery?: ContextDeliveryDto;
   createdAt: string;
 }
 
@@ -961,6 +965,7 @@ export interface CodeSendMessageQueuedDto {
   queueStatus: 'queued' | 'sending';
   concurrentWarningCount: number;
   message?: CodeMessageDto;
+  contextDelivery?: ContextDeliveryDto;
 }
 
 /** Code 敏感操作审批单展示结构 */

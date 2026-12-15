@@ -12,13 +12,14 @@ import type {
   CodeSubagentRunDto,
   CodeSubagentStatus,
   CodeSubagentVerdict,
+  WorkflowSkillId,
 } from '@nbot/shared';
 import { redactSensitiveText } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
-import { AppError } from '../lib/errors.js';
+import { AppError, contextExclusionError } from '../lib/errors.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame,
-  codeStopEpoch, codeStopPending, hasPendingCodeTerminal, hasPendingSubagentStops, lockCodeDispatchSlot, markCodeDispatchNotCalled,
+  codeStopEpoch, codeStopPending, hasFrozenContextExclusions, hasPendingCodeTerminal, hasPendingSubagentStops, lockCodeDispatchSlot, markCodeDispatchNotCalled,
   EXPIRED_DISPATCH_RECEIPT, PENDING_DIRECT_SUBAGENT_STOP, PENDING_SUBAGENT_STOPS, RECOVERY_DISPATCH_KEY,
   publishCodeDispatch, readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop,
   withCodeSessionDispatch, withCodeSessionDispatches, writeCodeDispatchStop,
@@ -27,12 +28,14 @@ import {
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
+  generatedContextExclusionIds,
   resolveEffectivePermission,
   resolveSessionWorkdir,
   sameCodeTurnSettings,
   type CodeMcpRuntimeConfig,
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
+import { blockedContextDelivery, freezeGeneratedContextExclusions } from './codeSessionContext.js';
 import { createSessionWorktree } from './codeWorktree.js';
 
 export interface SubagentLimits {
@@ -50,6 +53,7 @@ export interface SubagentOrchestratorDeps {
     isRunDispatchReady?(): boolean;
     getConnectionState?(): 'online' | 'reconnecting' | 'offline';
     getActiveNodeId(): string | null;
+    getExpectedToken?(): string;
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
     callWorkerRpc<T>(
@@ -1031,6 +1035,7 @@ export class SubagentOrchestrator {
 
   private async dispatchOne(run: SubagentRow): Promise<boolean> {
     const childSessionId = run.child_session_id;
+    const runClientMsgId = `subagent-run:${run.id}`;
     const connection = captureCodeDispatchConnection(this.workerHub);
     if (!connection) return false;
     const sessionIds = await ancestorSessionIds(this.db, childSessionId);
@@ -1041,6 +1046,23 @@ export class SubagentOrchestrator {
       if (!sessions?.has(run.parent_session_id) || !await subagentAncestorsAllowDispatch(tx, ancestors, run.parent_session_id)) return null;
       if (!slot || slot.status !== 'idle' || slot.worker_node_id !== connection.nodeId || codeDispatchBlocked(slot) ||
           slot.active_dispatch_seq !== null || slot.active_run_id || await hasPendingCodeTerminal(tx, childSessionId)) return null;
+      const existing = await readCodeDispatchInput(tx, childSessionId, runClientMsgId);
+      const skill = slot.active_workflow_skill as WorkflowSkillId;
+      const snapshot = existing ? null : await freezeGeneratedContextExclusions(tx, slot, () => this.contextScopeSecret(), skill);
+      if (snapshot || hasFrozenContextExclusions(existing?.context_exclusion_snapshot)) {
+        // 子任务还没领取运行名额，先固定它看到的选择，重连补派不能换成当前偏好。
+        if (snapshot) {
+          await tx.query(`INSERT INTO code_messages (code_session_id,sender_type,workflow_skill,workflow_mode,content,
+            client_msg_id,dispatch_transport_state,context_exclusion_snapshot,context_delivery)
+            VALUES ($1,'owner',$2,$3,$4,$5,'unstarted',$6::jsonb,$7::jsonb)
+            ON CONFLICT (code_session_id,client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
+          [childSessionId, skill, slot.workflow_mode ?? 'nbot', run.prompt, runClientMsgId, JSON.stringify(snapshot),
+            JSON.stringify(blockedContextDelivery(runClientMsgId, snapshot))]);
+        }
+        await tx.query(`UPDATE code_subagent_runs SET error_reason='CONTEXT_EXCLUSION_UNSUPPORTED' WHERE id=$1 AND status='queued'
+          AND NOT COALESCE(error_reason=ANY($2::text[]),FALSE)`, [run.id, PENDING_SUBAGENT_STOPS]);
+        return null;
+      }
       const [claimed] = await tx.query<SubagentRow>(
         `UPDATE code_subagent_runs SET status = 'running', started_at = COALESCE(started_at, NOW()),
             delegated_from = CASE WHEN delegated_from->'dispatchPreparation' IS NULL
@@ -1056,7 +1078,6 @@ export class SubagentOrchestrator {
     const { claimed, stopEpoch, ancestorEpochs } = reservation;
     const runId = claimed.id;
     this.preparingChildren.add(runId);
-    const runClientMsgId = `subagent-run:${runId}`;
     let child: CodeTurnSessionRow | null = null;
     let createdWorktree: { path: string; branch: string } | null = null;
     let phase: 'prepare' | 'beforeSend' = 'prepare';
@@ -1135,6 +1156,9 @@ export class SubagentOrchestrator {
           if (slot.status !== 'idle' || slot.active_dispatch_seq !== null || slot.active_run_id ||
               slot.worker_node_id !== connection.nodeId || codeDispatchBlocked(slot) ||
               await hasPendingCodeTerminal(tx, childSessionId)) throw new Error('子会话暂不可派发');
+          if (generatedContextExclusionIds(slot.context_session_exclusions, slot.workflow_mode, prepared.active_workflow_skill).length) {
+            throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+          }
           const [locked] = await tx.query<{ status: string }>(
             `SELECT status FROM code_subagent_runs WHERE id = $1 AND NOT COALESCE(error_reason = ANY($2::text[]), FALSE) FOR UPDATE`, [runId, PENDING_SUBAGENT_STOPS]
           );
@@ -1464,25 +1488,10 @@ export class SubagentOrchestrator {
     try {
       const outcome = await withCodeSessionDispatch(this.db, parentSessionId, () => this.db.withTransaction(async (tx) => {
         // R6/S-B11：锁定父会话后在同一事务内完成批次结算、汇总入队与标记清零
-        const parentRows = await tx.query<{
-          id: string;
-          status: string;
-          active_run_id: string | null;
-          active_dispatch_seq: number | string | null;
-          dispatch_stop_epoch: number | string | null;
-          dispatch_stop_ack_epoch: number | string | null;
-          recovery_status: string;
-          active_workflow_skill: string;
-        }>(
-          `SELECT id, status, active_run_id, active_dispatch_seq,
-                  dispatch_stop_epoch, dispatch_stop_ack_epoch, recovery_status, active_workflow_skill
-             FROM code_sessions WHERE id = $1 FOR UPDATE`,
-          [parentSessionId]
-        );
-        const parent = parentRows[0];
+        const parent = await lockCodeDispatchSlot(tx, parentSessionId);
         if (!parent || parent.active_run_id || parent.active_dispatch_seq !== null ||
             String(parent.dispatch_stop_epoch ?? 0) !== String(parent.dispatch_stop_ack_epoch ?? 0) ||
-            ['pending', 'recovering', 'recovery_blocked', 'recovery_failed', 'reset_required'].includes(parent.recovery_status)) {
+            ['pending', 'recovering', 'recovery_blocked', 'recovery_failed', 'reset_required'].includes(parent.recovery_status ?? '')) {
           return { action: 'skip' as const };
         }
         if (parent.status !== 'waiting_subagent' && parent.status !== 'idle') {
@@ -1549,13 +1558,16 @@ export class SubagentOrchestrator {
           [parentSessionId, notice, clientMsgId]
         );
         // R5/S-B11：唤醒走可靠队列；此处只入队，送达由 Worker 回执/真实运行记录确认。
+        const snapshot = await freezeGeneratedContextExclusions(tx, parent, () => this.contextScopeSecret(), parent.active_workflow_skill as WorkflowSkillId);
+        const delivery = blockedContextDelivery(clientMsgId, snapshot);
         await tx.query(
           `INSERT INTO code_send_queue
-             (code_session_id, client_msg_id, content, workflow_skill, attachments, position)
+             (code_session_id, client_msg_id, content, workflow_skill, attachments, position, context_exclusion_snapshot, context_delivery)
            VALUES ($1, $2, $3, $4, '[]'::jsonb,
-                   COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1)
+                   COALESCE((SELECT MAX(position) FROM code_send_queue WHERE code_session_id = $1), 0) + 1, $5::jsonb, $6::jsonb)
            ON CONFLICT (code_session_id, client_msg_id) DO NOTHING`,
-          [parentSessionId, clientMsgId, prompt, parent.active_workflow_skill]
+          [parentSessionId, clientMsgId, prompt, parent.active_workflow_skill, snapshot ? JSON.stringify(snapshot) : null,
+            delivery ? JSON.stringify(delivery) : null]
         );
         // 只结清本批精确子任务，绝不清掉新一批的 awaited。
         await tx.query(
@@ -1802,6 +1814,12 @@ export class SubagentOrchestrator {
       hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
     }
     return hash.toString(16).padStart(8, '0');
+  }
+
+  private contextScopeSecret(): string {
+    const secret = this.workerHub.getExpectedToken?.();
+    if (!secret) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+    return secret;
   }
 
   private broadcast(run: SubagentRow, parentSessionId: string): void {
