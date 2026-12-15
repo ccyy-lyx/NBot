@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+  <title>NBot 一期半成品补齐 · 交互原型</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #edf2f3; --panel: #fff; --soft: #f3f7f7; --line: #d7e3e4;
+      --ink: #133234; --muted: #4e656a; --accent: #006a63; --on-accent: #fff;
+      --accent-soft: #dff1eb; --warn: #784a08; --warn-bg: #fff1d7;
+      --error: #9c3136; --error-bg: #fcecee; --shadow: 0 20px 54px #16323918;
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0e1a1e; --panel: #152429; --soft: #1c3035; --line: #345057;
+      --ink: #e5f3f1; --muted: #a8bebe; --accent: #86dcc7; --on-accent: #102d28;
+      --accent-soft: #234640; --warn: #f5d197; --warn-bg: #3d3022;
+      --error: #ffadb4; --error-bg: #432b33; --shadow: 0 20px 60px #0006;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 system-ui, 'Microsoft YaHei', sans-serif; }
+    button, input, select { font: inherit; }
+    button, select { border: 1px solid var(--line); color: var(--ink); background: var(--panel); border-radius: 9px; min-height: 40px; padding: 6px 12px; cursor: pointer; }
+    button:hover:not(:disabled), select:hover { border-color: var(--accent); }
+    button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    button:disabled { opacity: .55; cursor: default; }
+    button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+    button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 650; }
+    button.quiet { background: transparent; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(22px, 3vw, 29px); margin-top: 4px; line-height: 1.2; letter-spacing: -.025em; }
+    h2 { font-size: 17px; }
+    h3 { font-size: 15px; }
+    .toolbar { position: sticky; top: 0; z-index: 2; background: var(--panel); border-bottom: 1px solid var(--line); }
+    .toolbar-inner { max-width: 1170px; margin: auto; padding: 12px clamp(12px, 3vw, 30px); }
+    .control-head, .control-row, .controls, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .control-head, .control-row { justify-content: space-between; }
+    .control-head { margin-bottom: 9px; }
+    .control-head strong { color: var(--accent); font-size: 14px; }
+    .assumption { color: var(--warn); background: var(--warn-bg); border-radius: 6px; padding: 3px 8px; font-size: 12px; }
+    .controls button { min-height: 35px; font-size: 13px; }
+    .stage { width: min(1040px, calc(100% - 32px)); margin: 28px auto 44px; background: var(--panel); border: 1px solid var(--line); border-radius: 22px; box-shadow: var(--shadow); overflow: hidden; }
+    .stage.phone { width: min(390px, calc(100% - 18px)); border-radius: 24px; }
+    .screen { min-width: 0; }
+    .hero { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px; padding: 23px 26px; border-bottom: 1px solid var(--line); background: var(--soft); }
+    .eyebrow { color: var(--accent); font-size: 13px; font-weight: 650; }
+    .body { padding: 22px 26px 27px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); align-items: start; gap: 18px; }
+    .stack { display: grid; gap: 12px; min-width: 0; }
+    .card, .chat-box, .empty { border: 1px solid var(--line); border-radius: 12px; padding: 14px; min-width: 0; }
+    .chat-box { min-height: 190px; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; }
+    .empty { padding: 26px 16px; background: var(--soft); }
+    .muted, small, time { color: var(--muted); }
+    small { font-size: 13px; }
+    .tag { display: inline-block; color: var(--accent); background: var(--accent-soft); font-weight: 650; padding: 2px 7px; font-size: 12px; border-radius: 6px; }
+    .notice { padding: 9px 12px; border-radius: 9px; background: var(--accent-soft); color: var(--accent); overflow-wrap: anywhere; }
+    .notice.warn { background: var(--warn-bg); color: var(--warn); }
+    .notice.error { background: var(--error-bg); color: var(--error); }
+    .field { display: grid; gap: 5px; }
+    .field input { width: 100%; min-width: 0; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--ink); }
+    .row { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    .file { border-left: 4px solid var(--accent); }
+    .bubble { padding: 8px 11px; background: var(--soft); border-radius: 9px; align-self: flex-start; overflow-wrap: anywhere; }
+    .bubble.sent { align-self: flex-end; background: var(--accent-soft); }
+    .stats { display: flex; flex-wrap: wrap; gap: 10px; }
+    .stats strong { color: var(--accent); font-size: 21px; margin-right: 4px; }
+    details { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; }
+    summary { cursor: pointer; font-weight: 650; }
+    .details-body { margin-top: 10px; }
+    .check { display: flex; align-items: center; gap: 7px; min-height: 40px; }
+    .check input { width: 17px; height: 17px; accent-color: var(--accent); flex: none; }
+    code { overflow-wrap: anywhere; }
+    .phone .grid { grid-template-columns: 1fr; }
+    .phone .hero, .phone .body { padding: 16px; }
+    @media (max-width: 700px) {
+      .grid { grid-template-columns: 1fr; }
+      .hero, .body { padding: 16px; }
+      .toolbar { position: static; }
+      .stage { margin-top: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="toolbar-inner">
+      <div class="control-head">
+        <strong>原型演示控制条 · 非正式界面</strong>
+        <span class="assumption">假设 · 布局试摆，使用虚构样例模拟三端和运行反馈</span>
+      </div>
+      <div class="control-row">
+        <nav class="controls" aria-label="模块">
+          <button data-module="pdf" aria-pressed="true">M1 聊天 PDF</button>
+          <button data-module="inbox" aria-pressed="false">M2 需要你</button>
+          <button data-module="rules" aria-pressed="false">M3 本次加载</button>
+        </nav>
+        <div class="controls" role="group" aria-label="状态">
+          <button data-state="normal" aria-pressed="true">正常态</button>
+          <button data-state="empty" aria-pressed="false">无数据空态</button>
+          <button data-state="error" aria-pressed="false">报错或离线态</button>
+        </div>
+        <div class="controls" role="group" aria-label="外观与预览">
+          <button id="theme" aria-pressed="false" aria-label="深色主题">浅色主题</button>
+          <button id="device" aria-pressed="false" aria-label="390 像素手机预览">桌面预览</button>
+        </div>
+      </div>
+    </div>
+  </header>
+  <main id="stage" class="stage"><div id="screen" class="screen"></div></main>
+  <script>
+    'use strict';
+    const screen = document.querySelector('#screen');
+    const view = { module: 'pdf', state: 'normal', epoch: 0 };
+    const makePdf = () => ({ chat: 'dm', step: 'none', text: '', sentText: '', sent: false, sentPdf: false, error: '' });
+    const makeInbox = () => ({
+      quiet: false, ignoredView: false, opened: '', device: '网页', message: '', expanded: [],
+      items: [
+        { id: 'approval', title: '等待审批', session: '提交检查', type: 'pending' },
+        { id: 'question', title: '等待回答', session: '安排后续步骤', type: 'pending' },
+        { id: 'run-1', title: '运行失败', session: '整理提交检查', time: '09:00', type: 'dynamic' },
+        { id: 'run-2', title: '运行失败', session: '整理提交检查', time: '09:06', type: 'dynamic' },
+        { id: 'run-3', title: '运行失败', session: '更新项目说明', time: '09:07', type: 'dynamic' }
+      ]
+    });
+    const makeRules = () => ({
+      scanned: view.state === 'empty' ? '' : '2026-12-14 09:20', read: '2026-12-14 09:20',
+      offline: view.state === 'error', scanning: false, failure: '', denied: false, refreshes: 0,
+      once: false, session: false, history: [], message: '', supported: true
+    });
+    let pdf = makePdf();
+    let inbox = makeInbox();
+    let rules = makeRules();
+
+    const escape = (text) => String(text).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[ch]);
+    const button = (id, text, options = {}) => `<button type="button" data-action="${id}"${options.primary ? ' class="primary"' : ''}${options.disabled ? ' disabled' : ''}>${text}</button>`;
+    const notice = (text, kind = '') => `<p class="notice ${kind}" role="status">${text}</p>`;
+    const header = (section, title, control = '') => `<div class="hero"><div><p class="eyebrow">${section}</p><h1>${title}</h1></div>${control}</div>`;
+    const empty = (title, text) => `<div class="empty"><h2>${title}</h2><p class="muted">${text}</p></div>`;
+    function later(action, delay) {
+      const epoch = view.epoch;
+      window.setTimeout(() => {
+        if (epoch !== view.epoch) return;
+        action();
+        render();
+      }, delay);
+    }
+
+    function renderPdf() {
+      const group = pdf.chat === 'group';
+      const title = group ? '家庭群' : '单聊 · 出行助手';
+      const file = group ? '周六安排.pdf' : '春游通知.pdf';
+      const description = group ? 'PDF · 2 页' : 'PDF · 3 页 · 240 KB';
+      const question = group ? '@家庭助手 晚饭几点？' : '在哪集合，几点';
+      const chatSwitch = `<div class="controls" role="group" aria-label="聊天会话"><button data-action="pdf-dm" aria-pressed="${!group}">单聊</button><button data-action="pdf-group" aria-pressed="${group}">家庭群</button></div>`;
+      if (view.state === 'error') {
+        return `${header('聊天', title, chatSwitch)}<div class="body grid"><section class="stack">
+          ${notice(escape(pdf.error || '你无权在此会话中使用这个附件'), 'error')}
+          <label class="field">草稿问题<input id="pdf-text" value="${escape(pdf.text)}" placeholder="在哪集合，几点"></label>
+          <div class="actions">${button('pdf-deny-peer', '演示同群他人引用')}${button('pdf-deny-chat', '演示跨群引用')}${button('pdf-return', '回到原会话', { primary: true })}</div>
+          </section><aside class="stack"><article class="card stack"><h2>扫描件</h2><p>未提取到文字。可能是扫描件，可以把需要的页面转成图片再发送。</p>
+          ${button('pdf-image', '使用图片消息')}${pdf.step === 'image' ? notice('请先将需要的页面转为图片，再从聊天输入区选择。') : ''}</article></aside></div>`;
+      }
+      const readSteps = { uploading: '上传中…', reading: '读取中…', readable: '可读' };
+      const card = pdf.step !== 'none' ? `<article class="card file row"><div><strong>《${file}》</strong><br><small>${description} · 本地上传</small></div><span class="tag" role="status">${readSteps[pdf.step]}</span></article>` : '';
+      const messages = pdf.sent ? `<div class="chat-box">${pdf.sentPdf ? card : ''}
+        <p class="bubble sent">${escape(pdf.sentText || '请概括这份 PDF 中可用的文字。')}</p>
+        ${pdf.sentPdf ? `<p class="bubble">${group ? '晚饭 18:30。' : '集合地点是东门，时间是 08:40。'}<br><small>来源 · 《${file}》</small></p>` : ''}
+      </div>` : empty(view.state === 'empty' ? '还没有附件' : '选一份 PDF 开始', view.state === 'empty' ? '可以继续发文字，也可以选择一份 PDF。' : '可以带着问题发送，也可以只发文件让助手概括。');
+      return `${header('聊天', title, chatSwitch)}<div class="body grid"><section class="stack">${messages}
+        ${pdf.sent ? '' : card}
+        <label class="field">消息<input id="pdf-text" value="${escape(pdf.text)}" placeholder="${question}"></label>
+        <div class="actions">${pdf.step === 'none' || pdf.sent ? button('pdf-pick', `选择《${file}》`) : button('pdf-remove', '移除附件')}
+          ${button('pdf-send', '发送', { primary: true, disabled: !canSendPdf() })}</div>
+        </section><aside class="stack"><article class="card stack"><h2>发送范围</h2>
+        <p>文件会上传到 NBot，提取的文字可能会发给当前使用的模型服务。</p>
+        <p class="muted">${group ? '群成员可见文件名和读取状态。本例只点名家庭助手，其他助手不接收附件。' : '附件文字只用于这条消息的回答。'}</p>
+        ${group && pdf.sent && pdf.sentPdf ? notice('成员侧可见 · 《周六安排.pdf》 · 可读') : ''}</article></aside></div>`;
+    }
+
+    function canSendPdf() {
+      return (!pdf.sent && pdf.step === 'readable') || ((pdf.sent || pdf.step === 'none') && Boolean(pdf.text.trim()));
+    }
+
+    function inboxRow(item, ignored = false) {
+      const label = item.type === 'pending' ? (item.read ? '已读 · 仍待处理' : '未读') : (item.read ? '已读' : '未读');
+      return `<article class="card stack"><div class="row"><div><h3>${item.title}</h3><small>${item.session}${item.time ? ` · ${item.time}` : ''}</small></div><span class="tag">${label}</span></div>
+        <div class="actions">${ignored ? button(`unignore-${item.id}`, '撤销忽略') : button(`open-${item.id}`, '打开会话') + button(`ignore-${item.id}`, '忽略')}</div></article>`;
+    }
+
+    function renderInbox() {
+      if (view.state === 'error') {
+        return `${header('编程工作台', '需要你')}<div class="body stack">
+          ${notice(escape(inbox.message || '当前身份为家人，你无权查看或更改主人的收件箱。'), 'error')}
+          <div class="actions">${button('family-read', '演示读取清单')}${button('family-write', '演示更改状态')}</div></div>`;
+      }
+      const active = view.state === 'empty' ? [] : inbox.items.filter((item) => !item.settled);
+      const pending = active.filter((item) => item.type === 'pending');
+      const visible = active.filter((item) => !item.ignored);
+      const recent = visible.filter((item) => item.type === 'dynamic');
+      const unread = visible.filter((item) => !item.read && (item.type === 'pending' || !inbox.quiet)).length;
+      const ignored = active.filter((item) => item.ignored);
+      const groups = Map.groupBy(recent, (item) => item.session);
+      const groupCards = [...groups.entries()].reverse().map(([session, items]) => `<details data-group="${session}"${inbox.expanded.includes(session) ? ' open' : ''}>
+        <summary>${session} · ${items.length} 条运行失败 <small>${items[0].time}${items.length > 1 ? `–${items.at(-1).time}` : ''}</small></summary>
+        <div class="details-body stack">${items.map((item) => inboxRow(item)).join('')}
+        ${session === '整理提交检查' ? button('inbox-recover', '模拟确认恢复成功', { primary: true }) : ''}</div></details>`).join('');
+      const devices = `<label>当前端 <select id="inbox-device"><option>网页</option><option>桌面</option><option>手机</option></select></label>`;
+      const focus = inbox.items.find((item) => item.id === inbox.opened && !item.settled);
+      return `${header('编程工作台', '需要你', devices)}<div class="body stack">
+        <div class="row"><div class="stats"><span><strong>${unread}</strong>未读</span><span><strong>${pending.length}</strong>待处理</span></div>
+        <div class="actions"><button data-action="inbox-quiet" aria-pressed="${inbox.quiet}">免打扰</button><button data-action="inbox-ignored" aria-pressed="${inbox.ignoredView}">已忽略</button>${button('inbox-refresh', '刷新')}</div></div>
+        ${inbox.message ? notice(escape(inbox.message)) : ''}
+        ${focus ? `<article class="card row"><div><h2>原会话 · ${focus.session}</h2><small>${focus.title} · 打开会话已标为已读</small></div>
+          ${focus.id === 'approval' ? button('inbox-approve', '批准', { primary: true }) : focus.id === 'question' ? button('inbox-answer', '提交回答', { primary: true }) : ''}</article>` : ''}
+        ${inbox.ignoredView ? `<section class="stack"><h2>已忽略</h2>${ignored.map((item) => inboxRow(item, true)).join('') || empty('没有已忽略事项', '忽略的待办和近期动态会列在这里。')}</section>` : `<div class="grid"><section class="stack"><h2>待办</h2>
+          ${visible.filter((item) => item.type === 'pending').map((item) => inboxRow(item)).join('') || empty('没有待办', '需要审批或回答时，会在这里显示。')}
+          ${pending.some((item) => item.ignored) ? `<small>${pending.filter((item) => item.ignored).length} 条待办已忽略，可在「已忽略」查看。</small>` : ''}</section>
+          <section class="stack"><h2>最近动态</h2>${inbox.quiet ? notice('免打扰已开启，最近动态已收起。') : groupCards || empty('没有最近动态', '近 7 天的运行结果会在这里显示。')}</section></div>`}
+        </div>`;
+    }
+
+    function renderRules() {
+      const controls = `<div class="actions">${button('rules-refresh', rules.scanning ? '扫描中…' : '刷新扫描', { primary: true, disabled: rules.scanning })}
+        ${button('rules-online', rules.offline ? '模拟电脑恢复' : '模拟本机离线')}${view.state === 'error' ? button('rules-denied', '演示家人直接访问') : ''}</div>`;
+      if (rules.denied) return `${header('编程工作台', '本次加载', button('rules-denied', '返回主人示例'))}<div class="body">${notice('你无权查看这条会话的规则，也不能提交排除。', 'error')}</div>`;
+      const last = rules.scanned ? `<p><strong>上次扫描成功</strong> <time>${rules.scanned}</time></p><p><strong>NBot 上次读取</strong> <time>${rules.read}</time></p><small>文件修改时间 · 2026-12-14 08:55</small>` : '';
+      const summary = rules.scanned ? `<article class="card stack"><div class="row"><h2>仓库规则</h2><span class="tag">${rules.scanning || rules.offline || rules.failure ? '上次结果' : '当前工作目录'}</span></div>
+        ${last}<p class="muted">已检查 · 项目根规则与常见规则目录</p>
+        <div class="stack"><div><strong>内容重复 · 提交前检查</strong><br><small><code>AGENTS.md</code> 和 <code>CLAUDE.md</code> 在当前目录同样要求提交前检查。</small></div>
+        <div><strong>明确覆盖 · 项目约定优先</strong><br><small>同一提交检查事项，项目约定优先于 NBot 通用建议。</small></div>
+        <div><strong>可能冲突 · 日志保留</strong><br><small><code>AGENTS.md</code> 和 <code>CLAUDE.md</code> 对日志是否可保留要求相反。优先顺序由外部助手决定，NBot 未证实。</small></div></div>
+        </article>` : empty('尚无扫描记录', '电脑在线时点「刷新扫描」，可以查看当前工作目录的规则。');
+      return `${header('编程工作台', '本次加载', controls)}<div class="body stack">
+        ${rules.failure ? notice(rules.failure, 'error') : rules.offline ? notice('本机离线。恢复连接后可刷新。', 'warn') : ''}
+        <div class="grid"><section class="stack">${summary}
+          ${rules.scanned ? `<article class="card stack"><h2><code>CLAUDE.md</code> · 外部原生读取</h2><p>仅提示，外部助手自带读取不受 NBot 拦截</p><small>外部助手读取时间未知</small></article>` : ''}</section>
+        <section class="stack"><article class="card stack"><h2>NBot 附加项</h2>
+          <div><h3>内置技能说明</h3><label class="check"><input type="checkbox" id="once" ${rules.once ? 'checked' : ''}> 本次不注入</label></div>
+          ${rules.scanned ? `<div><h3><code>CLAUDE.md</code> · NBot 路径提示</h3><label class="check"><input type="checkbox" id="session" ${rules.session ? 'checked' : ''}> 本会话不注入</label></div>` : ''}
+          <div class="actions">${button('rules-queue', '排队发送')}${button('rules-send', '发送下一条', { primary: true })}${button('rules-channel', rules.supported ? '模拟不支持排除的通道' : '恢复可执行通道')}</div>
+          ${rules.message ? notice(escape(rules.message)) : ''}</article>
+          ${rules.history.length ? `<article class="card stack"><h2>任务送达记录</h2>${rules.history.map((turn, index) => `<div><strong>第 ${index + 1} 条 · ${turn.state === 'delivered' ? '已送达' : turn.state === 'blocked' ? '已拦截' : '排队中'}</strong>
+          ${turn.state === 'delivered' ? `<p><small>${turn.once ? '未附加技能说明' : '已附加技能说明'} · ${turn.session ? '未附加路径提示' : '已附加路径提示'}</small></p>` : ''}</div>`).join('')}
+          ${rules.history.some((turn) => turn.state !== 'delivered') ? button('rules-dispatch', '派发／重试') : ''}</article>` : ''}</section></div></div>`;
+    }
+
+    function render() {
+      const focusedText = document.activeElement?.id === 'pdf-text' ? document.activeElement : null;
+      screen.innerHTML = ({ pdf: renderPdf, inbox: renderInbox, rules: renderRules })[view.module]();
+      if (focusedText) {
+        const field = screen.querySelector('#pdf-text');
+        field?.focus({ preventScroll: true });
+        field?.setSelectionRange(focusedText.selectionStart, focusedText.selectionEnd);
+      }
+      const device = document.querySelector('#inbox-device');
+      if (device) device.value = inbox.device;
+      for (const group of screen.querySelectorAll('[data-group]')) {
+        group.addEventListener('toggle', () => {
+          if (!group.isConnected) return;
+          inbox.expanded = inbox.expanded.filter((session) => session !== group.dataset.group);
+          if (group.open) inbox.expanded.push(group.dataset.group);
+        });
+      }
+    }
+
+    function chooseModule(module) {
+      if (module === view.module) return;
+      if (pdf.step === 'uploading' || pdf.step === 'reading') pdf.step = 'none';
+      rules.scanning = false;
+      view.epoch++;
+      view.module = module;
+      pressOne('module', module);
+      render();
+    }
+
+    function changeState(state) {
+      view.epoch++;
+      view.state = state;
+      pdf = makePdf();
+      inbox = makeInbox();
+      rules = makeRules();
+      pressOne('state', state);
+      render();
+    }
+
+    function pressOne(key, value) {
+      for (const control of document.querySelectorAll(`[data-${key}]`)) {
+        control.setAttribute('aria-pressed', String(control.dataset[key] === value));
+      }
+    }
+
+    function pdfAction(action) {
+      if (action === 'pdf-dm' || action === 'pdf-group') {
+        view.epoch++;
+        const error = pdf.error;
+        pdf = makePdf();
+        pdf.chat = action === 'pdf-group' ? 'group' : 'dm';
+        pdf.error = error;
+      } else if (action === 'pdf-pick') {
+        view.epoch++;
+        pdf.sent = false;
+        pdf.step = 'uploading';
+        later(() => { pdf.step = 'reading'; }, 400);
+        later(() => { pdf.step = 'readable'; }, 1100);
+      } else if (action === 'pdf-remove') {
+        view.epoch++;
+        pdf.step = 'none';
+      } else if (action === 'pdf-send' && canSendPdf()) {
+        pdf.sentPdf = !pdf.sent && pdf.step === 'readable';
+        pdf.sent = true;
+        pdf.sentText = pdf.text;
+        pdf.text = '';
+      } else if (action === 'pdf-return') {
+        const text = pdf.text;
+        changeState('normal');
+        pdf.chat = 'group';
+        pdf.text = text;
+        pdf.step = 'readable';
+      } else if (action === 'pdf-image') {
+        pdf.step = 'image';
+      } else if (action.startsWith('pdf-deny-')) {
+        pdf.error = '你无权在此会话中使用这个附件。未发送消息。';
+      }
+    }
+
+    function inboxAction(action) {
+      const item = inbox.items.find(({ id }) => action.endsWith(`-${id}`));
+      if (action.startsWith('open-') && item) {
+        inbox.opened = item.id;
+        for (const event of inbox.items) {
+          if (event.session === item.session && !event.settled && !event.ignored && (!inbox.quiet || event.type === 'pending')) event.read = true;
+        }
+        inbox.message = '该会话当前可见事项已标为已读，待办仍可处理。';
+      } else if (action.startsWith('ignore-') && item) {
+        item.ignored = true;
+        inbox.message = '已忽略。可以在「已忽略」撤销。';
+      } else if (action.startsWith('unignore-') && item) {
+        item.ignored = false;
+        inbox.message = '已撤销忽略。';
+      } else if (action === 'inbox-approve' || action === 'inbox-answer') {
+        const id = action === 'inbox-approve' ? 'approval' : 'question';
+        inbox.items.find((event) => event.id === id).settled = true;
+        inbox.opened = '';
+        inbox.message = action === 'inbox-approve' ? '审批已批准，各端待办已更新。' : '提问已回答，各端待办已更新。';
+      } else if (action === 'inbox-recover') {
+        for (const event of inbox.items) {
+          if (event.session === '整理提交检查') event.settled = true;
+        }
+        inbox.message = '「整理提交检查」已恢复，该会话的旧异常已结清。';
+      } else if (action === 'inbox-quiet') {
+        inbox.quiet = !inbox.quiet;
+      } else if (action === 'inbox-ignored') {
+        inbox.ignoredView = !inbox.ignoredView;
+      } else if (action === 'inbox-refresh') {
+        inbox.message = '已同步服务端最新清单。';
+      } else if (action === 'family-read' || action === 'family-write') {
+        inbox.message = action === 'family-read' ? '读取被拒绝。' : '更改被拒绝。';
+      }
+    }
+
+    function deliver(turn) {
+      if (rules.offline || (!rules.supported && (turn.once || turn.session))) {
+        turn.state = 'blocked';
+        rules.message = rules.offline ? '电脑离线，任务尚未送达。' : '这个通道无法保证排除，已拦截任务。';
+      } else {
+        turn.state = 'delivered';
+        rules.message = '已确认送达。下面显示这条任务实际附加的内容。';
+      }
+    }
+
+    function rulesAction(action) {
+      if (action === 'rules-refresh') {
+        rules.scanning = true;
+        rules.failure = '';
+        later(() => {
+          rules.scanning = false;
+          if (rules.offline) rules.failure = rules.scanned ? '本机离线，刷新失败。保留上次成功记录。' : '本机离线，刷新失败。尚无扫描记录。';
+          else {
+            const minutes = 35 + rules.refreshes++;
+            rules.scanned = `2026-12-14 ${String(9 + Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+            rules.read = rules.scanned;
+          }
+        }, 650);
+      } else if (action === 'rules-online') {
+        rules.offline = !rules.offline;
+        rules.denied = false;
+      } else if (action === 'rules-denied') {
+        rules.denied = !rules.denied;
+      } else if (action === 'rules-queue' || action === 'rules-send') {
+        const turn = { once: rules.once, session: rules.session, state: 'queued' };
+        rules.history.push(turn);
+        rules.once = false;
+        if (action === 'rules-send') {
+          const head = rules.history.find((entry) => entry.state !== 'delivered');
+          if (head) deliver(head);
+          if (head !== turn && head?.state === 'delivered') deliver(turn);
+        } else rules.message = '已排队，排除选择随这条任务保存。';
+      } else if (action === 'rules-dispatch') {
+        const turn = rules.history.find((entry) => entry.state !== 'delivered');
+        if (turn) deliver(turn);
+      } else if (action === 'rules-channel') {
+        rules.supported = !rules.supported;
+        rules.message = rules.supported ? '执行通道已恢复，可以重试。' : '当前通道无法保证执行排除。';
+      }
+    }
+
+    document.querySelector('.toolbar').addEventListener('click', (event) => {
+      const control = event.target.closest('button');
+      if (!control) return;
+      if (control.dataset.module) chooseModule(control.dataset.module);
+      if (control.dataset.state) changeState(control.dataset.state);
+      if (control.id === 'theme') {
+        const dark = document.documentElement.dataset.theme !== 'dark';
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+        control.setAttribute('aria-pressed', String(dark));
+        control.textContent = dark ? '深色主题' : '浅色主题';
+      }
+      if (control.id === 'device') {
+        const phone = document.querySelector('#stage').classList.toggle('phone');
+        control.setAttribute('aria-pressed', String(phone));
+        control.textContent = phone ? '390px 手机预览' : '桌面预览';
+      }
+    });
+
+    screen.addEventListener('click', (event) => {
+      const action = event.target.closest('[data-action]')?.dataset.action;
+      if (!action) return;
+      ({ pdf: pdfAction, inbox: inboxAction, rules: rulesAction })[view.module](action);
+      render();
+      screen.querySelector(`[data-action="${action}"]:not(:disabled)`)?.focus({ preventScroll: true });
+    });
+    screen.addEventListener('input', (event) => {
+      if (event.target.id !== 'pdf-text') return;
+      pdf.text = event.target.value;
+      const send = screen.querySelector('[data-action="pdf-send"]');
+      if (send) send.disabled = !canSendPdf();
+    });
+    screen.addEventListener('change', (event) => {
+      if (event.target.id === 'once') rules.once = event.target.checked;
+      if (event.target.id === 'session') rules.session = event.target.checked;
+      if (event.target.id === 'inbox-device') {
+        inbox.device = event.target.value;
+        inbox.message = `${inbox.device}已同步服务端状态。`;
+        render();
+        screen.querySelector('#inbox-device')?.focus({ preventScroll: true });
+      }
+    });
+    render();
+  </script>
+</body>
+</html>
