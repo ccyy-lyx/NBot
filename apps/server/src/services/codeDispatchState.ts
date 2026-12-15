@@ -156,12 +156,16 @@ export async function hasPendingSubagentStop(tx: DbTx, sessionId: string): Promi
   return hasPendingSubagentStops(tx, [sessionId]);
 }
 
-/** 子会话的追问结清前，父会话不能绕过等待状态开启下一轮。 */
+/**
+ * 子会话追问涉及上下文排除（携带冻结排除快照）或因排除不支持被阻断时，
+ * 父会话不能绕过等待状态开启下一轮；常规无排除的 R8 追问仍按既有级联契约放行。
+ */
 export async function hasPendingChildFollowup(tx: DbTx, sessionId: string): Promise<boolean> {
   const [pending] = await tx.query(`SELECT q.id FROM code_subagent_runs r
     JOIN code_send_queue q ON q.code_session_id=r.child_session_id
     WHERE r.parent_session_id=$1 AND r.awaited AND r.status IN ('queued','running','waiting_approval','waiting_question')
-      AND q.status IN ('queued','sending') AND q.client_msg_id NOT LIKE 'subagent-wake:%' LIMIT 1`, [sessionId]);
+      AND q.status IN ('queued','sending') AND q.client_msg_id NOT LIKE 'subagent-wake:%'
+      AND (q.context_exclusion_snapshot IS NOT NULL OR r.error_reason = 'CONTEXT_EXCLUSION_UNSUPPORTED') LIMIT 1`, [sessionId]);
   return Boolean(pending);
 }
 
