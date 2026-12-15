@@ -21,7 +21,13 @@ import {
   type BackupTargetType,
   type BackupTriggerType,
 } from '@nbot/shared';
-import type { DbContext } from '../db/index.js';
+import {
+  applyPendingMigrationsInTx,
+  DEFAULT_MIGRATIONS_DIR,
+  listMigrationFiles,
+  type DbContext,
+  type DbTx,
+} from '../db/index.js';
 import {
   decryptBuffer,
   decryptSecret,
@@ -62,8 +68,21 @@ const LOGICAL_TABLES_ORDERED = [
   'code_sessions',
   'code_messages',
   'code_approvals',
+  'code_attention_owner_state',
+  'code_attention_events',
+  'code_session_context_cache',
+  'code_attention_meta',
   'workflow_bundle_state',
   'notification_channels',
+] as const;
+
+/** 0049 及更早的原生归档不包含这些新版新增表；恢复前按依赖逆序逐表精确处理。 */
+const RESTORE_COMPAT_DROP_TABLES = [
+  'chat_pdf_drafts',
+  'code_attention_events',
+  'code_session_context_cache',
+  'code_attention_owner_state',
+  'code_attention_meta',
 ] as const;
 
 /** 加密存储在 backup_configs.config_enc 中的完整连接载荷 */
@@ -119,6 +138,8 @@ export interface BackupServiceOptions {
   /** 可选：是否启用后台 Cron 定时器（默认 true，单测可按需关闭或触发） */
   enableScheduler?: boolean;
   withPdfRestoreCleanup?: (restore: () => Promise<void>) => Promise<void>;
+  /** 可选：自定义迁移目录（单测注入恢复中途迁移故障） */
+  migrationsDir?: string;
 }
 
 function toIso(v: Date | string): string {
@@ -317,6 +338,165 @@ function buildSigV4Headers(params: {
 const VALID_TABLE_SET = new Set<string>(LOGICAL_TABLES_ORDERED);
 const VALID_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
 
+type RestoreScriptBlock =
+  | { kind: 'sql'; text: string }
+  | { kind: 'copy'; command: string; data: string };
+
+/** 调用 pg_restore 处理 stdin 归档并限制 stdout 大小、超时与错误输出。 */
+function runPgRestoreCommand(
+  args: string[],
+  input: Buffer,
+  timeoutMs: number,
+  maxOutputBytes: number,
+  label: string
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const child = spawn('pg_restore', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let settled = false;
+    const output: Buffer[] = [];
+    let outputBytes = 0;
+    let stderr = '';
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      reject(error);
+    };
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      outputBytes += chunk.byteLength;
+      if (outputBytes > maxOutputBytes) {
+        fail(new Error(`${label} output exceeded ${maxOutputBytes} bytes`));
+        return;
+      }
+      output.push(chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 2048) stderr += chunk.toString('utf8').slice(0, 2048 - stderr.length);
+    });
+    child.on('error', (error) => fail(error));
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) resolve(Buffer.concat(output));
+      else reject(new Error(`${label} exited with code ${code}: ${stderr.trim()}`));
+    });
+    child.stdin.on('error', () => {
+      // 子进程提前退出关闭管道时忽略 EPIPE，以退出码为准
+    });
+    child.stdin.end(input);
+  });
+}
+
+function parseArchiveTableNames(toc: string): Set<string> {
+  const tables = new Set<string>();
+  for (const line of toc.split(/\r?\n/)) {
+    const match = /\bTABLE\s+public\s+([A-Za-z0-9_]+)\b/.exec(line);
+    if (match) tables.add(match[1]!);
+  }
+  return tables;
+}
+
+/** 将 pg_restore 生成的 SQL 文本拆成普通 SQL 块与 COPY FROM STDIN 数据块。 */
+function parseRestoreScriptBlocks(script: string): RestoreScriptBlock[] {
+  const blocks: RestoreScriptBlock[] = [];
+  const copyHeader = /^COPY\s+[^\r\n]+\s+FROM\s+stdin;\r?$/gm;
+  let cursor = 0;
+  while (true) {
+    copyHeader.lastIndex = cursor;
+    const match = copyHeader.exec(script);
+    if (!match) {
+      if (cursor < script.length) blocks.push({ kind: 'sql', text: script.slice(cursor) });
+      break;
+    }
+    if (match.index > cursor) {
+      blocks.push({ kind: 'sql', text: script.slice(cursor, match.index) });
+    }
+    const command = match[0].replace(/\r$/, '');
+    let dataStart = match.index + match[0].length;
+    if (script[dataStart] === '\r') dataStart++;
+    if (script[dataStart] === '\n') dataStart++;
+    let lineStart = dataStart;
+    let dataEnd = -1;
+    let afterEnd = -1;
+    while (lineStart <= script.length) {
+      const newline = script.indexOf('\n', lineStart);
+      const lineEnd = newline === -1 ? script.length : newline;
+      const line = script.slice(lineStart, lineEnd).replace(/\r$/, '');
+      if (line === '\\.') {
+        dataEnd = lineStart;
+        afterEnd = newline === -1 ? script.length : newline + 1;
+        break;
+      }
+      if (newline === -1) break;
+      lineStart = newline + 1;
+    }
+    if (dataEnd < 0) throw new Error('Unterminated COPY block in restore script');
+    blocks.push({ kind: 'copy', command, data: script.slice(dataStart, dataEnd) });
+    cursor = afterEnd;
+  }
+  return blocks;
+}
+
+function decodeCopyText(value: string): string {
+  return value.replace(/\\([0-7]{1,3}|.)/g, (_all, escaped: string) => {
+    if (/^[0-7]{1,3}$/.test(escaped)) return String.fromCharCode(Number.parseInt(escaped, 8));
+    switch (escaped) {
+      case 'b': return '\b';
+      case 'f': return '\f';
+      case 'n': return '\n';
+      case 'r': return '\r';
+      case 't': return '\t';
+      case 'v': return '\v';
+      case '\\': return '\\';
+      default: return escaped;
+    }
+  });
+}
+
+function extractArchivedMigrationFiles(blocks: RestoreScriptBlock[]): string[] {
+  const files: string[] = [];
+  for (const block of blocks) {
+    if (block.kind !== 'copy') continue;
+    const match = /^COPY\s+(?:"?public"?\.)?"?_nbot_migrations"?\s*\(([^)]+)\)\s+FROM\s+stdin;$/i.exec(block.command);
+    if (!match) continue;
+    const columns = match[1]!.split(',').map((column) => column.trim().replace(/^"|"$/g, '').toLowerCase());
+    const index = columns.indexOf('filename');
+    if (index < 0) throw new Error('Invalid _nbot_migrations archive layout');
+    for (const line of block.data.split('\n')) {
+      if (!line) continue;
+      const fields = line.split('\t');
+      const raw = fields[index];
+      if (raw === undefined) throw new Error('Invalid _nbot_migrations archive row');
+      files.push(decodeCopyText(raw));
+    }
+  }
+  return files;
+}
+
+async function executeRestoreScriptBlocks(tx: DbTx, blocks: RestoreScriptBlock[]): Promise<void> {
+  for (const block of blocks) {
+    if (block.kind === 'sql') {
+      // pg_restore 新版会在脚本首尾输出 psql 元命令，不是服务端 SQL；只剔除这两个固定控制行。
+      const sqlText = block.text
+        .replace(/^\\restrict [^\r\n]*\r?$/gm, '')
+        .replace(/^\\unrestrict [^\r\n]*\r?$/gm, '');
+      if (sqlText.trim()) await tx.exec(sqlText);
+      continue;
+    }
+    if (!tx.copyFromStdin) throw new Error('Current database driver does not support COPY FROM STDIN');
+    await tx.copyFromStdin(block.command, block.data);
+  }
+}
+
 export class BackupService {
   private readonly dbContext: DbContext;
   private readonly clientHub: ClientHub;
@@ -326,6 +506,7 @@ export class BackupService {
   private readonly databaseUrl?: string;
   private readonly storageTimeoutMs: number;
   private readonly withPdfRestoreCleanup?: BackupServiceOptions['withPdfRestoreCleanup'];
+  private readonly migrationsDir: string;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private lastCronMinuteKey = '';
   private readonly prunedKeys = new Set<string>();
@@ -334,6 +515,7 @@ export class BackupService {
 
   constructor(options: BackupServiceOptions) {
     this.withPdfRestoreCleanup = options.withPdfRestoreCleanup;
+    this.migrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
     this.dbContext = options.dbContext;
     this.clientHub = options.clientHub;
     this.logger = options.logger;
@@ -930,6 +1112,11 @@ export class BackupService {
           );
         }
       }
+      // 旧逻辑快照可能缺少收件箱元数据表；同一事务内幂等补默认行，已有快照值优先保留。
+      await tx.query(
+        `INSERT INTO code_attention_meta (singleton) VALUES (TRUE)
+         ON CONFLICT (singleton) DO NOTHING`
+      );
     });
   }
 
@@ -969,7 +1156,55 @@ export class BackupService {
     return stdout as unknown as Buffer;
   }
 
-  /** 调用原生 pg_restore 从校验过的自定义归档恢复（密码仅走 PGPASSWORD、带 120s 超时与 EPIPE 容错） */
+  /** 解析归档 TOC 与迁移登记，先校验版本与结构一致性，再进入数据库事务。 */
+  private async inspectNativeArchive(dumpBuf: Buffer): Promise<{
+    blocks: RestoreScriptBlock[];
+    archivedFiles: string[];
+    pendingFiles: string[];
+  }> {
+    const [tocBuffer, scriptBuffer] = await Promise.all([
+      runPgRestoreCommand(['--list'], dumpBuf, 30_000, 4 * 1024 * 1024, 'pg_restore --list'),
+      runPgRestoreCommand(['--clean', '--if-exists', '--no-owner', '--no-acl', '--file=-'], dumpBuf,
+        120_000, 256 * 1024 * 1024, 'pg_restore'),
+    ]);
+    const tables = parseArchiveTableNames(tocBuffer.toString('utf8'));
+    const blocks = parseRestoreScriptBlocks(scriptBuffer.toString('utf8'));
+    const archived = extractArchivedMigrationFiles(blocks);
+    const known = await listMigrationFiles(this.migrationsDir);
+    const incompatible = (message: string) => new AppError({
+      statusCode: 422,
+      code: ErrorCode.VALIDATION_ERROR,
+      message,
+      userMessage: '备份归档损坏或与当前版本不兼容，已拒绝恢复，当前数据完好未动',
+    });
+    if (archived.length === 0) throw incompatible('Backup archive has no migration records');
+    const unique = [...new Set(archived)];
+    if (unique.length !== archived.length) throw incompatible('Duplicate migration records in backup archive');
+    unique.sort();
+    if (unique.length > known.length || unique.some((file, index) => file !== known[index])) {
+      throw incompatible('Unknown or non-contiguous migration records in backup archive');
+    }
+    for (const table of ['_nbot_migrations', 'users', 'conversations', 'chat_messages',
+      'worker_nodes', 'authorized_projects', 'code_sessions']) {
+      if (!tables.has(table)) throw incompatible(`Backup archive is missing required table ${table}`);
+    }
+    const archivedSet = new Set(unique);
+    const expectedTables: Array<[string, string]> = [
+      ['0050_chat_pdf_drafts.sql', 'chat_pdf_drafts'],
+      ['0051_code_attention.sql', 'code_attention_meta'],
+      ['0051_code_attention.sql', 'code_attention_events'],
+      ['0051_code_attention.sql', 'code_attention_owner_state'],
+      ['0052_code_context_cache.sql', 'code_session_context_cache'],
+    ];
+    for (const [migration, table] of expectedTables) {
+      if (archivedSet.has(migration) !== tables.has(table)) {
+        throw incompatible(`Backup archive migration ${migration} does not match table ${table}`);
+      }
+    }
+    return { blocks, archivedFiles: unique, pendingFiles: known.slice(unique.length) };
+  }
+
+  /** 在单一 PostgreSQL 连接与事务内执行原生归档 SQL、白名单依赖清理与缺失迁移补跑。 */
   private async restorePgCustomDump(dumpBuf: Buffer): Promise<void> {
     if (
       this.dbContext.driver !== 'postgres' ||
@@ -984,59 +1219,48 @@ export class BackupService {
       });
     }
 
-    const { sanitizedUrl, password } = splitPgUrlCredentials(this.databaseUrl);
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(
-        'pg_restore',
-        [
-          '--clean',
-          '--if-exists',
-          '--no-owner',
-          '--no-acl',
-          '--single-transaction',
-          '-d',
-          sanitizedUrl,
-        ],
-        {
-          stdio: ['pipe', 'ignore', 'pipe'],
-          env: {
-            ...process.env,
-            ...(password ? { PGPASSWORD: password } : {}),
-          },
-        }
+    let archive: Awaited<ReturnType<BackupService['inspectNativeArchive']>>;
+    try {
+      archive = await this.inspectNativeArchive(dumpBuf);
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError({
+        statusCode: 422,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: `Invalid pg_custom archive: ${error instanceof Error ? error.message : String(error)}`,
+        userMessage: '备份归档损坏或无法读取，已拒绝恢复，当前数据完好未动',
+      });
+    }
+    const knownFiles = await listMigrationFiles(this.migrationsDir);
+    await this.dbContext.withTransaction(async (tx) => {
+      // 白名单表名与依赖逆序全部写死，不拼接归档对象名，也不用泛化 CASCADE。
+      for (const table of RESTORE_COMPAT_DROP_TABLES) {
+        await tx.exec(`DROP TABLE IF EXISTS public.${table}`);
+      }
+      await executeRestoreScriptBlocks(tx, archive.blocks);
+      // 归档脚本会把会话 search_path 清空；补迁移前恢复 public 模式，避免无模式限定 DDL 失败。
+      await tx.exec("SELECT pg_catalog.set_config('search_path', 'public', false)");
+      const restoredRows = await tx.query<{ filename: string }>(
+        'SELECT filename FROM _nbot_migrations ORDER BY filename'
       );
-      let settled = false;
-      let stderr = '';
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        child.kill('SIGKILL');
-        reject(new Error('pg_restore timed out after 120s'));
-      }, 120_000);
-
-      child.stdin.on('error', () => {
-        // 子进程提前退出关闭管道时忽略 EPIPE，以 close 退出码为准
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        if (stderr.length < 2048) stderr += chunk.toString('utf8');
-      });
-      child.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
-      });
-      child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (code === 0) {
-          resolve();
-        } else {
-          reject(new Error(`pg_restore exited with code ${code}: ${stderr.trim()}`));
-        }
-      });
-      child.stdin.end(dumpBuf);
+      const restored = restoredRows.map((row) => row.filename);
+      if (restored.length !== archive.archivedFiles.length
+        || restored.some((file, index) => file !== archive.archivedFiles[index])) {
+        throw new Error('Restored migration records do not match archive metadata');
+      }
+      const applied = await applyPendingMigrationsInTx(tx, this.migrationsDir);
+      if (applied.length !== archive.pendingFiles.length
+        || applied.some((file, index) => file !== archive.pendingFiles[index])) {
+        throw new Error('Pending migration execution did not match expected archive version');
+      }
+      const finalRows = await tx.query<{ filename: string }>(
+        'SELECT filename FROM _nbot_migrations ORDER BY filename'
+      );
+      const finalFiles = finalRows.map((row) => row.filename);
+      if (finalFiles.length !== knownFiles.length
+        || finalFiles.some((file, index) => file !== knownFiles[index])) {
+        throw new Error('Database migrations are incomplete after restore');
+      }
     });
   }
 

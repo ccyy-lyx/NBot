@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import { createDbContext } from '../src/db/index.js';
@@ -14,6 +15,34 @@ import { makeChatPdf, pdfUpload } from './chatPdfFixture.js';
 
 const migrationName = '0050_chat_pdf_drafts.sql';
 const migrationDir = fileURLToPath(new URL('../drizzle/', import.meta.url));
+
+/** 构造带 FlateDecode 流的最小合法 PDF，用于小压缩高展开资源上界回归。 */
+function makeFlatePdf(streams: Buffer[]): Buffer {
+  const objects: Buffer[] = [
+    Buffer.from('<< /Type /Catalog /Pages 2 0 R >>'),
+    Buffer.from('<< /Type /Pages /Kids [3 0 R] /Count 1 >>'),
+    Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R >>'),
+  ];
+  for (const stream of streams) {
+    const compressed = deflateSync(stream);
+    objects.push(Buffer.concat([
+      Buffer.from(`<< /Length ${compressed.length} /Filter /FlateDecode >>\nstream\n`),
+      compressed,
+      Buffer.from('\nendstream'),
+    ]));
+  }
+  let pdf = Buffer.from('%PDF-1.7\n', 'ascii');
+  const offsets: number[] = [];
+  for (const [index, object] of objects.entries()) {
+    offsets.push(pdf.length);
+    pdf = Buffer.concat([pdf, Buffer.from(`${index + 1} 0 obj\n`, 'ascii'), object, Buffer.from('\nendobj\n', 'ascii')]);
+  }
+  const startxref = pdf.length;
+  const xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+    + offsets.map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
+    + `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${startxref}\n%%EOF\n`;
+  return Buffer.concat([pdf, Buffer.from(xref, 'ascii')]);
+}
 
 describe('0050 PDF 草稿迁移', () => {
   // 空库和 0049 增量路径都落到同一结构，旧消息保持可读。
@@ -266,5 +295,223 @@ describe('聊天 PDF 草稿 HTTP 契约', () => {
     expect(disabled.statusCode).toBe(200);
     expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts WHERE id = $1', [id])).toEqual([]);
     expect((await draft('GET', id, { actor: other })).statusCode).toBe(401);
+  });
+
+  it('高压缩展开超限安全终止且并发解析正常', async () => {
+    const bomb = makeFlatePdf([Buffer.from(' '.repeat(9 * 1024 * 1024))]);
+    expect(bomb.length).toBeLessThan(100_000);
+    const before = process.memoryUsage().arrayBuffers;
+    const bombRead = readChatPdf(new Uint8Array(bomb));
+    const normalRead = readChatPdf(new Uint8Array(makeChatPdf(['并发正常'])));
+    await expect(bombRead).rejects.toMatchObject({ code: 'PDF_INVALID' });
+    await expect(normalRead).resolves.toMatchObject({ text: expect.stringContaining('并发正常') });
+    expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(64 * 1024 * 1024);
+
+    // 单流均低于单次上限，但累计展开超过总预算时仍拒绝。
+    const cumulative = makeFlatePdf(Array.from({ length: 4 }, () => Buffer.from(' '.repeat(7 * 1024 * 1024))));
+    expect(cumulative.length).toBeLessThan(500_000);
+    await expect(readChatPdf(new Uint8Array(cumulative))).rejects.toMatchObject({ code: 'PDF_INVALID' });
+
+    const response = await draft('POST', randomUUID(), { upload: pdfUpload(bomb) });
+    expect(response.statusCode).toBe(422);
+    expect(response.json().error.code).toBe('PDF_INVALID');
+  });
+
+  it('超量 multipart 尾部流立即拒绝并终止解析', async () => {
+    const address = bundle.app.server.listening ? bundle.app.listeningOrigin : await bundle.app.listen({ host: '127.0.0.1', port: 0 });
+    const id = randomUUID();
+    const connection = http.request(`${address}/api/v1/conversations/${cid}/pdf-drafts/${id}`, {
+      method: 'POST', headers: {
+        authorization: `Bearer ${owner.token}`, 'content-type': 'multipart/form-data; boundary=fixture',
+      },
+    });
+    let clientSocket: import('node:net').Socket | undefined;
+    connection.on('socket', (socket) => { clientSocket = socket; });
+    connection.on('error', () => undefined);
+    const responsePromise = new Promise<{ status: number; body: string }>((resolve) => {
+      connection.on('response', (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk) => { body += chunk; });
+        response.on('end', () => resolve({ status: response.statusCode ?? 0, body }));
+      });
+    });
+    const started = performance.now();
+    const chunk = Buffer.alloc(64 * 1024, 0x78);
+    const pumpTail = async () => {
+      for (let sent = 0; sent < 6_200_000 && !connection.destroyed; sent += chunk.byteLength) {
+        if (!connection.write(chunk)) {
+          await new Promise<void>((resolve) => {
+            const done = () => { connection.off('drain', done); connection.off('close', done); resolve(); };
+            connection.once('drain', done);
+            connection.once('close', done);
+          });
+        }
+      }
+    };
+    try {
+      connection.write(`--fixture\r\nContent-Disposition: form-data; name="file"; filename="sample.pdf"\r\n`
+        + 'Content-Type: application/pdf\r\n\r\n');
+      connection.write(makeChatPdf(['尾部流测试']));
+      connection.write('\r\n--fixture--\r\n');
+      void pumpTail();
+      const response = await Promise.race([
+        responsePromise,
+        new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('tail timeout')), 8000)),
+      ]);
+      expect(performance.now() - started).toBeLessThan(5000);
+      expect(response.status).toBe(400);
+      expect(JSON.parse(response.body).error.code).toBe('VALIDATION_ERROR');
+    } finally {
+      connection.destroy();
+      clientSocket?.destroy();
+    }
+    await vi.waitFor(async () => {
+      const [row] = await bundle.dbContext.query(`SELECT state, failure_code FROM chat_pdf_drafts WHERE id = $1`, [id]);
+      expect(row).toEqual({ state: 'unread', failure_code: 'PDF_INVALID' });
+    }, { timeout: 5000 });
+  }, 30_000);
+
+  it('收齐后慢 DB 状态写按单一 10 秒期限返回 504，名额占用到真实退出且解除后不复活', async () => {
+    const originalQuery = bundle.dbContext.query;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let hits = 0;
+    let bothHit: () => void = () => undefined;
+    const hitPromise = new Promise<void>((resolve) => { bothHit = resolve; });
+    (bundle.dbContext as { query: typeof bundle.dbContext.query }).query = async function (sql, params) {
+      if (typeof sql === 'string' && sql.includes("SET state = 'reading'")) {
+        hits += 1;
+        if (hits === 2) bothHit();
+        await gate;
+      }
+      return originalQuery.call(bundle.dbContext, sql, params);
+    } as typeof bundle.dbContext.query;
+    const ids = [randomUUID(), randomUUID()];
+    const thirdId = randomUUID();
+    const started = performance.now();
+    try {
+      const pending = Promise.all(ids.map((id, index) =>
+        draft('POST', id, { upload: pdfUpload(makeChatPdf([`慢状态${index}`])) })));
+      await hitPromise;
+      const responses = await pending;
+      const elapsed = performance.now() - started;
+      expect(elapsed).toBeGreaterThanOrEqual(9_700);
+      expect(elapsed).toBeLessThan(15_000);
+      for (const response of responses) {
+        expect(response.statusCode).toBe(504);
+        expect(response.json().error.code).toBe('PDF_TIMEOUT');
+      }
+      const busy = await draft('POST', thirdId, { upload: pdfUpload(makeChatPdf(['继续占用名额'])) });
+      expect(busy.statusCode).toBe(429);
+      expect(busy.json().error.code).toBe('PDF_BUSY');
+      release();
+      await vi.waitFor(async () => {
+        for (const id of ids) {
+          const [row] = await bundle.dbContext.query(`SELECT state, failure_code FROM chat_pdf_drafts WHERE id = $1`, [id]);
+          expect(row).toEqual({ state: 'unread', failure_code: 'PDF_TIMEOUT' });
+        }
+      }, { timeout: 5000 });
+      await vi.waitFor(async () => {
+        const retry = await draft('POST', thirdId, { upload: pdfUpload(makeChatPdf(['继续占用名额'])) });
+        expect(retry.statusCode).toBe(201);
+      }, { timeout: 5000 });
+    } finally {
+      release();
+      (bundle.dbContext as { query: typeof bundle.dbContext.query }).query = originalQuery;
+    }
+  }, 40_000);
+
+  it('收齐后慢最终落库按单一 10 秒期限返回 504，解除阻塞后不复活', async () => {
+    const originalWithTransaction = bundle.dbContext.withTransaction;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let hit: () => void = () => undefined;
+    const hitPromise = new Promise<void>((resolve) => { hit = resolve; });
+    let intercepted = false;
+    (bundle.dbContext as { withTransaction: typeof bundle.dbContext.withTransaction }).withTransaction = function (fn) {
+      return originalWithTransaction.call(bundle.dbContext, async (tx) => {
+        const originalQuery = tx.query;
+        tx.query = async function (sql, params) {
+          if (!intercepted && typeof sql === 'string' && sql.includes('page_count = $3')) {
+            intercepted = true;
+            hit();
+            await gate;
+          }
+          return originalQuery.call(tx, sql, params);
+        } as typeof tx.query;
+        return fn(tx);
+      });
+    } as typeof bundle.dbContext.withTransaction;
+    const id = randomUUID();
+    const started = performance.now();
+    try {
+      const pending = draft('POST', id, { upload: pdfUpload(makeChatPdf(['慢最终落库'])) });
+      await hitPromise;
+      const response = await pending;
+      const elapsed = performance.now() - started;
+      expect(response.statusCode).toBe(504);
+      expect(response.json().error.code).toBe('PDF_TIMEOUT');
+      expect(elapsed).toBeGreaterThanOrEqual(9_700);
+      expect(elapsed).toBeLessThan(15_000);
+      release();
+      await vi.waitFor(async () => {
+        const [row] = await bundle.dbContext.query(
+          `SELECT state, failure_code, text_ciphertext FROM chat_pdf_drafts WHERE id = $1`, [id]);
+        expect(row).toEqual({ state: 'unread', failure_code: 'PDF_TIMEOUT', text_ciphertext: null });
+      }, { timeout: 5000 });
+    } finally {
+      release();
+      (bundle.dbContext as { withTransaction: typeof bundle.dbContext.withTransaction }).withTransaction = originalWithTransaction;
+    }
+  }, 30_000);
+
+  it('解析中取消与撤权保持终态，不会被迟到写入复活', async () => {
+    const manyPages = Array.from({ length: 50 }, (_, index) => `解析中竞态第${index + 1}页`);
+    {
+      const id = randomUUID();
+      const request = draft('POST', id, { upload: pdfUpload(makeChatPdf(manyPages)) });
+      await vi.waitFor(async () => {
+        const response = await draft('GET', id);
+        expect(response.json().data?.status).toBe('reading');
+      }, { timeout: 5000 });
+      expect((await draft('DELETE', id)).json().data).toEqual({ cancelled: true });
+      const response = await request;
+      expect(response.statusCode).toBe(408);
+      await vi.waitFor(async () => {
+        const [row] = await bundle.dbContext.query(
+          `SELECT state, failure_code, text_ciphertext FROM chat_pdf_drafts WHERE id = $1`, [id]);
+        expect(row).toEqual({ state: 'cancelled', failure_code: null, text_ciphertext: null });
+      }, { timeout: 5000 });
+    }
+    {
+      const password = randomUUID();
+      const invite = await bundle.app.inject({ method: 'POST', url: '/api/v1/family/invites',
+        headers: { authorization: `Bearer ${owner.token}` }, payload: { maxUses: 1, expiresHours: 1 } });
+      expect(invite.statusCode).toBe(201);
+      const join = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/join-invite',
+        payload: { inviteCode: invite.json().data.code, username: `race_${randomUUID().slice(0, 8)}`,
+          displayName: '竞态家人', password } });
+      expect(join.statusCode).toBe(201);
+      const family = { id: join.json().data.user.id as string, token: join.json().data.accessToken as string };
+      const [conv] = await bundle.dbContext.query<{ id: string }>(`INSERT INTO conversations (kind, title, created_by)
+        VALUES ('group', '撤权竞态群', $1) RETURNING id`, [owner.id]);
+      await bundle.dbContext.query(`INSERT INTO conversation_members (conversation_id, member_type, user_id)
+        VALUES ($1, 'user', $2), ($1, 'user', $3)`, [conv.id, owner.id, family.id]);
+      const id = randomUUID();
+      const request = draft('POST', id, { actor: family, conversation: conv.id, upload: pdfUpload(makeChatPdf(manyPages)) });
+      await vi.waitFor(async () => {
+        const response = await draft('GET', id, { actor: family, conversation: conv.id });
+        expect(response.json().data?.status).toBe('reading');
+      }, { timeout: 5000 });
+      const disabled = await bundle.app.inject({ method: 'POST', url: `/api/v1/family/members/${family.id}/disable`,
+        headers: { authorization: `Bearer ${owner.token}` } });
+      expect(disabled.statusCode).toBe(200);
+      const response = await request;
+      expect(response.statusCode).toBe(408);
+      await vi.waitFor(async () => {
+        expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts WHERE id = $1', [id])).toEqual([]);
+      }, { timeout: 5000 });
+    }
   });
 });

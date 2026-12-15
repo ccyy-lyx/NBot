@@ -1,15 +1,125 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { gunzipSync } from 'node:zlib';
+import { copyFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { redactSensitiveText } from '@nbot/shared';
 import { createApp } from '../src/app.js';
-import { decryptBuffer, sha256Hex } from '../src/lib/crypto.js';
+import { createDbContext, type DbContext } from '../src/db/index.js';
+import { decryptBuffer, encryptBuffer, sha256Hex } from '../src/lib/crypto.js';
+import { BackupService } from '../src/services/backupService.js';
 import { matchesFiveFieldCron } from '../src/services/backupService.js';
+import { ChatPdfDraftService } from '../src/services/chatPdfDrafts.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 import { makeChatPdf, pdfUpload } from './chatPdfFixture.js';
+
+const testMasterKey = 'nbot-s12-master-key-32bytes-safe!';
+const testBackupKey = 'nbot-s12-backup-enc-key-32bytes!!';
+const migrationsDir = fileURLToPath(new URL('../drizzle/', import.meta.url));
+
+function createBackupService(
+  dbContext: DbContext,
+  databaseUrl: string,
+  extra: Partial<ConstructorParameters<typeof BackupService>[0]> = {}
+): BackupService {
+  return new BackupService({
+    dbContext,
+    clientHub: { broadcastToRole: () => undefined } as never,
+    logger: { warn: () => undefined, info: () => undefined, error: () => undefined } as never,
+    masterKey: testMasterKey,
+    backupKey: testBackupKey,
+    databaseUrl,
+    enableScheduler: false,
+    ...extra,
+  });
+}
+
+async function restoreArchiveViaService(service: BackupService, archive: Buffer) {
+  await service.saveConfig({
+    targetType: 'webdav',
+    endpoint: 'http://127.0.0.1:9/dav',
+    bucket: '',
+    region: 'auto',
+    prefix: 'b3',
+    accessKey: '',
+    secretKey: '',
+    username: 'fixture',
+    password: 'fixture-password',
+    cronExpr: '0 3 * * *',
+    retentionDays: 7,
+    enabled: false,
+  });
+  const envelope = {
+    format: 'pg_custom',
+    exportedAt: new Date().toISOString(),
+    pgDumpBase64: archive.toString('base64'),
+  };
+  const blob = Buffer.concat([
+    Buffer.from('NBOTBK01', 'ascii'),
+    encryptBuffer(gzipSync(Buffer.from(JSON.stringify(envelope), 'utf8')), testBackupKey),
+  ]);
+  (service as unknown as { downloadObject: () => Promise<Buffer> }).downloadObject = async () => blob;
+  return service.restoreBackup(`b3/${randomUUID()}.nbotbk.enc`);
+}
+
+async function snapshotBusinessDb(db: DbContext, options: { includeDrafts?: boolean } = {}) {
+  const tables = ['users', 'conversations', 'chat_messages',
+    ...(options.includeDrafts === false ? [] : ['chat_pdf_drafts']),
+    'code_attention_meta', 'code_attention_owner_state', 'code_attention_events',
+    'code_session_context_cache', '_nbot_migrations'];
+  const rows: Record<string, unknown> = {};
+  for (const table of tables) rows[table] = await db.query(`SELECT * FROM ${table} ORDER BY 1`);
+  const columns = await db.query(`SELECT table_name, column_name, data_type FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = ANY($1::text[]) ORDER BY table_name, ordinal_position`,
+  [tables.filter((table) => table !== '_nbot_migrations')]);
+  const constraints = await db.query(`SELECT conname, contype, conrelid::regclass::text AS table_name
+    FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY conname`);
+  return { rows, columns, constraints };
+}
+
+async function startMemoryWebDav() {
+  const objects = new Map<string, Buffer>();
+  const server = http.createServer(async (req, res) => {
+    const key = (req.url ?? '/').split('?')[0]!;
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    if (req.method === 'PUT') {
+      objects.set(key, Buffer.concat(chunks));
+      res.writeHead(201);
+      res.end('Created');
+      return;
+    }
+    if (req.method === 'GET') {
+      const found = objects.get(key);
+      if (!found) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(found);
+      return;
+    }
+    res.writeHead(204);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  return {
+    endpoint: `http://127.0.0.1:${port}/dav`,
+    objects,
+    close: () => new Promise<void>((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    }),
+  };
+}
 
 /** 连接 /ws/client 并收集下行事件（用于验证 backup.failed 严格仅推主人、对家人 0 泄露） */
 async function connectWsCollector(
@@ -562,4 +672,433 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       });
     }
   });
+
+  it('E-I01 逻辑备份往返恢复收件箱已读/忽略/免打扰与扫描证据', async () => {
+    const storage = await startMemoryWebDav();
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory',
+      logger: false,
+      masterKey: testMasterKey,
+      jwtSecret: testJwtSecret,
+      backupKey: testBackupKey,
+      enableBackupScheduler: false,
+    });
+    try {
+      const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
+        payload: { username: 'b4_owner', displayName: 'B4', password: `Test-${randomUUID()}` } });
+      expect(setup.statusCode).toBe(201);
+      const token = setup.json().data.accessToken as string;
+      const ownerId = setup.json().data.user.id as string;
+      const auth = { authorization: `Bearer ${token}` };
+      const [node] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('b4-node','local','win32') RETURNING id");
+      const [project] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1,'b4','C:/b4') RETURNING id", [node.id]);
+      const [session] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','B4') RETURNING id", [project.id]);
+      const [conversation] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO conversations (kind, title, created_by) VALUES ('dm','B4', $1) RETURNING id", [ownerId]);
+      await bundle.dbContext.query(`INSERT INTO conversation_members (conversation_id, member_type, user_id)
+        VALUES ($1, 'user', $2)`, [conversation.id, ownerId]);
+      await bundle.dbContext.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
+        VALUES ($1, 'user', 'B4 历史消息')`, [conversation.id]);
+      const [readEvent] = await bundle.dbContext.query<{ id: string }>(`INSERT INTO code_attention_events
+        (owner_user_id, code_session_id, kind, source_key, occurred_at)
+        VALUES ($1, $2, 'failed', 'run:seq:1', NOW()) RETURNING id`, [ownerId, session.id]);
+      const [ignoredEvent] = await bundle.dbContext.query<{ id: string }>(`INSERT INTO code_attention_events
+        (owner_user_id, code_session_id, kind, source_key, occurred_at)
+        VALUES ($1, $2, 'disconnected', 'run:seq:2', NOW()) RETURNING id`, [ownerId, session.id]);
+      expect((await bundle.app.inject({ method: 'PATCH', url: '/api/v1/code/attention/preferences', headers: auth,
+        payload: { quiet: true } })).statusCode).toBe(200);
+      expect((await bundle.app.inject({ method: 'PATCH', url: '/api/v1/code/attention/events', headers: auth,
+        payload: { action: 'read', ids: [readEvent.id] } })).statusCode).toBe(200);
+      expect((await bundle.app.inject({ method: 'PATCH', url: '/api/v1/code/attention/events', headers: auth,
+        payload: { action: 'ignore', ids: [ignoredEvent.id] } })).statusCode).toBe(200);
+      const scannedAt = '2026-03-04T05:06:07.000Z';
+      const customForwardFrom = '2026-02-03T04:05:06.000Z';
+      await bundle.dbContext.query(`UPDATE code_attention_meta SET forward_from = $1::timestamptz`, [customForwardFrom]);
+      await bundle.dbContext.query(`INSERT INTO code_session_context_cache
+        (code_session_id, scope_key, settings_key, worker_node_id, scan_generation, last_scanned_at, snapshot, read_evidence)
+        VALUES ($1, $2, $3, $4, 2, $5::timestamptz, $6::jsonb, $7::jsonb)`, [session.id,
+        'a'.repeat(64), 'b'.repeat(64), node.id, scannedAt,
+        JSON.stringify({ lastScannedAt: scannedAt, coverage: 'complete', files: [], checked: [], skipped: [],
+          relations: [], addons: [] }),
+        JSON.stringify({ 'rule:AGENTS.md': { lastReadAt: scannedAt, purpose: 'injection' } })]);
+      const draftId = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO chat_pdf_drafts
+        (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+        VALUES ($1, $2, $3, '临时.pdf', 'unread', NOW() + INTERVAL '10 minutes')`, [draftId, conversation.id, ownerId]);
+
+      const attentionBefore = (await bundle.app.inject({ url: '/api/v1/code/attention', headers: auth })).json().data;
+      const rowsBefore = await snapshotBusinessDb(bundle.dbContext, { includeDrafts: false });
+      await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: storage.endpoint, bucket: '',
+        region: 'auto', prefix: 'b4', accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false });
+      const run = await bundle.backupService.runBackup('manual');
+      expect(run.status).toBe('success');
+      const uploaded = [...storage.objects.values()][0]!;
+      const snapshot = JSON.parse(gunzipSync(decryptBuffer(uploaded.subarray(8), testBackupKey)).toString('utf8'));
+      expect(snapshot.tables).toHaveProperty('code_attention_meta');
+      expect(snapshot.tables).toHaveProperty('code_attention_owner_state');
+      expect(snapshot.tables).toHaveProperty('code_attention_events');
+      expect(snapshot.tables).toHaveProperty('code_session_context_cache');
+      expect(snapshot.tables).not.toHaveProperty('chat_pdf_drafts');
+      expect(JSON.stringify(snapshot)).not.toContain(draftId);
+
+      // 修改现库后恢复，接口与数据库逐项回到备份时刻。
+      await bundle.dbContext.query('DELETE FROM code_attention_events');
+      await bundle.dbContext.query('DELETE FROM code_attention_owner_state');
+      await bundle.dbContext.query('DELETE FROM code_session_context_cache');
+      await bundle.dbContext.query("UPDATE code_attention_meta SET forward_from = '2000-01-01T00:00:00Z'");
+      await bundle.dbContext.query("UPDATE chat_messages SET content = '已修改'");
+      const changedSnapshot = (await bundle.app.inject({ url: '/api/v1/code/attention', headers: auth })).json().data;
+      expect(changedSnapshot).not.toEqual(attentionBefore);
+      const restored = await bundle.backupService.restoreBackup(run.objectKey!);
+      expect(restored.status).toBe('success');
+      expect((await bundle.app.inject({ url: '/api/v1/code/attention', headers: auth })).json().data).toEqual(attentionBefore);
+      expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([]);
+      expect(await snapshotBusinessDb(bundle.dbContext, { includeDrafts: false })).toEqual(rowsBefore);
+    } finally {
+      await bundle.close();
+      await storage.close();
+    }
+  }, 60_000);
+
+  it('E-I01 旧逻辑快照缺新键补默认行、重复恢复幂等与失败回滚', async () => {
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory',
+      logger: false,
+      masterKey: testMasterKey,
+      jwtSecret: testJwtSecret,
+      backupKey: testBackupKey,
+      enableBackupScheduler: false,
+    });
+    try {
+      const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
+        payload: { username: 'legacy_owner', displayName: 'Legacy', password: `Test-${randomUUID()}` } });
+      expect(setup.statusCode).toBe(201);
+      const ownerId = setup.json().data.user.id as string;
+      const token = setup.json().data.accessToken as string;
+      const [node] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('legacy-node','local','win32') RETURNING id");
+      const [project] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1,'legacy','C:/legacy') RETURNING id", [node.id]);
+      const [session] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','Legacy') RETURNING id", [project.id]);
+      await bundle.dbContext.query(`INSERT INTO code_attention_events
+        (owner_user_id, code_session_id, kind, source_key, occurred_at)
+        VALUES ($1, $2, 'failed', 'run:seq:1', NOW())`, [ownerId, session.id]);
+      const envelope = await bundle.backupService['exportDatabaseEnvelope']();
+      expect(envelope.format).toBe('nbot_logical_v1');
+      expect(envelope.tables).toHaveProperty('code_attention_events');
+      expect(envelope.tables).not.toHaveProperty('chat_pdf_drafts');
+
+      const restore = (tables: Record<string, Array<Record<string, unknown>>>) =>
+        bundle.backupService['restoreLogicalTables'](tables);
+
+      // 缺全部新增键：新表视为空，同一事务补 code_attention_meta 默认 singleton。
+      const oldAll = structuredClone(envelope);
+      for (const key of ['code_attention_meta', 'code_attention_owner_state',
+        'code_attention_events', 'code_session_context_cache']) delete oldAll.tables![key];
+      await restore(oldAll.tables!);
+      expect(await bundle.dbContext.query('SELECT singleton FROM code_attention_meta')).toEqual([{ singleton: true }]);
+      for (const table of ['code_attention_owner_state', 'code_attention_events', 'code_session_context_cache']) {
+        expect(await bundle.dbContext.query(`SELECT 1 FROM ${table}`)).toEqual([]);
+      }
+
+      // 部分缺键且新快照自带 meta 原值：不覆盖 forward_from，重复恢复仍幂等。
+      const partial = structuredClone(envelope);
+      partial.tables!.code_attention_meta = [{ singleton: true, forward_from: '2024-05-06T07:08:09.000Z' }];
+      delete partial.tables!.code_attention_owner_state;
+      delete partial.tables!.code_attention_events;
+      delete partial.tables!.code_session_context_cache;
+      await restore(partial.tables!);
+      await restore(partial.tables!);
+      const metaRows = await bundle.dbContext.query<{ singleton: boolean; forward_from: Date | string }>(
+        'SELECT singleton, forward_from FROM code_attention_meta');
+      expect(metaRows).toHaveLength(1);
+      expect(new Date(metaRows[0]!.forward_from).toISOString()).toBe('2024-05-06T07:08:09.000Z');
+
+      // 失败回滚：引用不存在会话的事件写入失败后，现库各表与迁移登记保持原样。
+      const before = await snapshotBusinessDb(bundle.dbContext);
+      const bad = structuredClone(envelope);
+      bad.tables!.code_attention_events = [{
+        id: randomUUID(), owner_user_id: ownerId, code_session_id: randomUUID(),
+        kind: 'failed', source_key: 'bad:1', source_id: null, occurred_at: new Date().toISOString(),
+        created_at: new Date().toISOString(), read_at: null, ignored_at: null, settled_at: null, settled_reason: null,
+      }];
+      await expect(restore(bad.tables!)).rejects.toThrow();
+      expect(await snapshotBusinessDb(bundle.dbContext)).toEqual(before);
+
+      // 通过 HTTP 再确认接口可见的收件箱与元数据一致。
+      expect((await bundle.app.inject({ url: '/api/v1/code/attention',
+        headers: { authorization: `Bearer ${token}` } })).statusCode).toBe(200);
+    } finally {
+      await bundle.close();
+    }
+  }, 60_000);
+});
+
+describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13）', () => {
+  const seedPostgresBase = async (db: DbContext, label: string) => {
+    const [user] = await db.query<{ id: string }>(`INSERT INTO users (username, display_name, role, status)
+      VALUES ($1, $1, 'owner', 'active') RETURNING id`, [`b3_${label}`]);
+    const [conversation] = await db.query<{ id: string }>(`INSERT INTO conversations (kind, title, created_by)
+      VALUES ('dm', $1, $2) RETURNING id`, [`conv-${label}`, user.id]);
+    await db.query(`INSERT INTO conversation_members (conversation_id, member_type, user_id)
+      VALUES ($1, 'user', $2)`, [conversation.id, user.id]);
+    await db.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
+      VALUES ($1, 'user', $2)`, [conversation.id, `msg-${label}`]);
+    const [node] = await db.query<{ id: string }>(`INSERT INTO worker_nodes (node_key, hostname, platform)
+      VALUES ($1, 'local', 'win32') RETURNING id`, [`node-${label}`]);
+    const [project] = await db.query<{ id: string }>(`INSERT INTO authorized_projects (worker_node_id, name, abs_path)
+      VALUES ($1, $2, $3) RETURNING id`, [node.id, label, `C:/b3/${label}`]);
+    const [session] = await db.query<{ id: string }>(`INSERT INTO code_sessions (project_id, agent_id, title)
+      VALUES ($1, 'codex', $2) RETURNING id`, [project.id, label]);
+    return { userId: user.id, conversationId: conversation.id, nodeId: node.id, projectId: project.id, sessionId: session.id };
+  };
+
+  const exportArchive = async (db: DbContext, dbUrl: string): Promise<Buffer> => {
+    const service = createBackupService(db, dbUrl);
+    const envelope = await service['exportDatabaseEnvelope']();
+    expect(envelope.format).toBe('pg_custom');
+    return Buffer.from(envelope.pgDumpBase64!, 'base64');
+  };
+
+  const createArchiveAt0049 = async (): Promise<Buffer> => {
+    const url = await dispatchDatabaseUrl();
+    const db = await createDbContext({ databaseUrl: url });
+    const previous = await mkdtemp(path.join(os.tmpdir(), 'nbot-b3-0049-'));
+    try {
+      for (const file of (await readdir(migrationsDir)).filter((name) =>
+        name.endsWith('.sql') && name <= '0049_code_dispatch_state_machine.sql')) {
+        await copyFile(path.join(migrationsDir, file), path.join(previous, file));
+      }
+      await db.runMigrations(previous);
+      await seedPostgresBase(db, '0049');
+      return await exportArchive(db, url);
+    } finally {
+      await db.close();
+      await rm(previous, { recursive: true, force: true });
+    }
+  };
+
+  it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
+    'E-B04/I05 真实 0049 pg_dump 归档经应用恢复路径回到 0052，历史聊天还原、草稿为空且新表/约束/迁移登记齐备',
+    async () => {
+      const url = await dispatchDatabaseUrl();
+      const db = await createDbContext({ databaseUrl: url });
+      const previous = await mkdtemp(path.join(os.tmpdir(), 'nbot-b3-0049-'));
+      try {
+        for (const file of (await readdir(migrationsDir)).filter((name) =>
+          name.endsWith('.sql') && name <= '0049_code_dispatch_state_machine.sql')) {
+          await copyFile(path.join(migrationsDir, file), path.join(previous, file));
+        }
+        expect((await db.runMigrations(previous)).at(-1)).toBe('0049_code_dispatch_state_machine.sql');
+        const ids = await seedPostgresBase(db, '0049-history');
+        const archive = await exportArchive(db, url);
+
+        // 同一数据库升级到 0052 并写入“现库新数据”和一份临时草稿。
+        expect((await db.runMigrations()).slice(-3)).toEqual([
+          '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
+        ]);
+        await db.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
+          VALUES ($1, 'user', 'current-only-0052')`, [ids.conversationId]);
+        await db.query(`INSERT INTO chat_pdf_drafts (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+          VALUES ($1, $2, $3, 'old.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+        [randomUUID(), ids.conversationId, ids.userId]);
+        await db.query(`UPDATE code_attention_meta SET forward_from = '2026-01-02T03:04:05Z'`);
+
+        const pdfDrafts = new ChatPdfDraftService(db, testMasterKey);
+        const service = createBackupService(db, url, {
+          withPdfRestoreCleanup: (restore) => pdfDrafts.withRestoreCleanup(restore),
+        });
+        const run = await restoreArchiveViaService(service, archive);
+        expect(run.status).toBe('success');
+
+        expect(await db.query(`SELECT content FROM chat_messages ORDER BY content`)).toEqual([
+          { content: 'msg-0049-history' },
+        ]);
+        expect(await db.query('SELECT count(*)::int AS count FROM chat_pdf_drafts')).toEqual([{ count: 0 }]);
+        const newTables = ['chat_pdf_drafts', 'code_attention_meta', 'code_attention_events',
+          'code_attention_owner_state', 'code_session_context_cache'];
+        expect(await db.query(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'
+          AND tablename = ANY($1::text[]) ORDER BY tablename`, [newTables])).toHaveLength(5);
+        expect(await db.query(`SELECT indexname FROM pg_indexes WHERE schemaname = 'public'
+          AND indexname = ANY($1::text[]) ORDER BY indexname`,
+        [['idx_chat_pdf_expiry', 'idx_chat_pdf_scope', 'uq_chat_pdf_bound', 'idx_attention_active',
+          'idx_attention_active_session', 'idx_attention_session', 'idx_context_worker']])).toHaveLength(7);
+        expect(await db.query(`SELECT count(*)::int AS count FROM pg_constraint
+          WHERE conrelid = 'public.chat_pdf_drafts'::regclass AND contype = 'f'
+            AND pg_get_constraintdef(oid) LIKE '%REFERENCES chat_messages%'`)).toEqual([{ count: 1 }]);
+        expect(await db.query(`SELECT count(*)::int AS count FROM code_attention_meta`)).toEqual([{ count: 1 }]);
+        const migrations = await db.query<{ filename: string }>(
+          'SELECT filename FROM _nbot_migrations ORDER BY filename');
+        expect(migrations.slice(-3).map((row) => row.filename)).toEqual([
+          '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
+        ]);
+        expect(await db.runMigrations()).toEqual([]);
+      } finally {
+        await db.close();
+        await rm(previous, { recursive: true, force: true });
+      }
+    }, 90_000);
+
+  it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
+    '同版 0052 原生归档恢复保留收件箱/扫描/元数据并排除临时草稿数据',
+    async () => {
+      const url = await dispatchDatabaseUrl();
+      const db = await createDbContext({ databaseUrl: url });
+      try {
+        await db.runMigrations();
+        const ids = await seedPostgresBase(db, '0052');
+        const scannedAt = '2026-03-04T05:06:07.000Z';
+        const customForwardFrom = '2026-02-03T04:05:06.000Z';
+        await db.query(`UPDATE code_attention_meta SET forward_from = $1::timestamptz`, [customForwardFrom]);
+        const [event] = await db.query<{ id: string }>(`INSERT INTO code_attention_events
+          (owner_user_id, code_session_id, kind, source_key, occurred_at, read_at)
+          VALUES ($1, $2, 'failed', 'run:seq:1', NOW(), NOW()) RETURNING id`, [ids.userId, ids.sessionId]);
+        await db.query(`INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+          VALUES ($1, TRUE, 4)`, [ids.userId]);
+        await db.query(`INSERT INTO code_session_context_cache
+          (code_session_id, scope_key, settings_key, worker_node_id, scan_generation, last_scanned_at, snapshot, read_evidence)
+          VALUES ($1,$2,$3,$4,3,$5::timestamptz,$6::jsonb,$7::jsonb)`,
+        [ids.sessionId, 'c'.repeat(64), 'd'.repeat(64), ids.nodeId, scannedAt,
+          JSON.stringify({ lastScannedAt: scannedAt, coverage: 'complete', files: [], checked: [], skipped: [],
+            relations: [], addons: [] }),
+          JSON.stringify({ 'rule:AGENTS.md': { lastReadAt: scannedAt, purpose: 'injection' } })]);
+        const draftId = randomUUID();
+        await db.query(`INSERT INTO chat_pdf_drafts (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+          VALUES ($1, $2, $3, 'archive.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+        [draftId, ids.conversationId, ids.userId]);
+        const archive = await exportArchive(db, url);
+
+        // 修改现库：删除收件箱与缓存、改元数据与聊天内容，并写入另一份草稿。
+        await db.query('DELETE FROM code_attention_events');
+        await db.query('DELETE FROM code_attention_owner_state');
+        await db.query('DELETE FROM code_session_context_cache');
+        await db.query("UPDATE code_attention_meta SET forward_from = '2000-01-01T00:00:00Z'");
+        await db.query("UPDATE chat_messages SET content = 'changed'");
+        await db.query(`INSERT INTO chat_pdf_drafts (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+          VALUES ($1, $2, $3, 'current.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+        [randomUUID(), ids.conversationId, ids.userId]);
+
+        const pdfDrafts = new ChatPdfDraftService(db, testMasterKey);
+        const service = createBackupService(db, url, {
+          withPdfRestoreCleanup: (restore) => pdfDrafts.withRestoreCleanup(restore),
+        });
+        expect((await restoreArchiveViaService(service, archive)).status).toBe('success');
+
+        expect(await db.query(`SELECT content FROM chat_messages ORDER BY content`)).toEqual([{ content: 'msg-0052' }]);
+        expect(await db.query(`SELECT count(*)::int AS count FROM chat_pdf_drafts`)).toEqual([{ count: 0 }]);
+        expect(await db.query('SELECT id, read_at IS NOT NULL AS read FROM code_attention_events'))
+          .toEqual([{ id: event.id, read: true }]);
+        expect(await db.query('SELECT owner_user_id, quiet, revision::text FROM code_attention_owner_state'))
+          .toEqual([{ owner_user_id: ids.userId, quiet: true, revision: '4' }]);
+        expect(await db.query(`SELECT scope_key, settings_key, scan_generation::text AS scan_generation
+          FROM code_session_context_cache`))
+          .toEqual([{ scope_key: 'c'.repeat(64), settings_key: 'd'.repeat(64), scan_generation: '3' }]);
+        const [meta] = await db.query<{ forward_from: Date | string }>('SELECT forward_from FROM code_attention_meta');
+        expect(new Date(meta!.forward_from).toISOString()).toBe(customForwardFrom);
+        expect(await db.runMigrations()).toEqual([]);
+      } finally {
+        await db.close();
+      }
+    }, 90_000);
+
+  it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
+    '截断/损坏/未知不一致归档、恢复中途与迁移中途故障均拒绝且现库数据、DDL 与迁移登记不变',
+    async () => {
+      const url = await dispatchDatabaseUrl();
+      const db = await createDbContext({ databaseUrl: url });
+      const brokenDir = await mkdtemp(path.join(os.tmpdir(), 'nbot-b3-migrations-'));
+      try {
+        await db.runMigrations();
+        const ids = await seedPostgresBase(db, 'rollback');
+        await db.query(`UPDATE code_attention_meta SET forward_from = '2026-07-08T09:10:11Z'`);
+        await db.query(`INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+          VALUES ($1, $2, 'failed', 'run:seq:1', NOW())`, [ids.userId, ids.sessionId]);
+        const valid52 = await exportArchive(db, url);
+        const archive49 = await createArchiveAt0049();
+
+        // 现库切到可识别的“当前状态”并写入草稿；所有失败尝试都必须保持它不变。
+        await db.query("UPDATE chat_messages SET content = 'current-state'");
+        await db.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
+          VALUES ($1, 'user', 'current-extra')`, [ids.conversationId]);
+        await db.query(`INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+          VALUES ($1, TRUE, 7)`, [ids.userId]);
+        await db.query(`INSERT INTO code_session_context_cache
+          (code_session_id, scope_key, settings_key, worker_node_id, scan_generation, last_scanned_at, snapshot, read_evidence)
+          VALUES ($1,$2,$3,$4,5,$5::timestamptz,$6::jsonb,'{}'::jsonb)`,
+        [ids.sessionId, 'e'.repeat(64), 'f'.repeat(64), ids.nodeId, '2026-01-01T00:00:00.000Z',
+          JSON.stringify({ lastScannedAt: '2026-01-01T00:00:00.000Z', coverage: 'complete', files: [],
+            checked: [], skipped: [], relations: [], addons: [] })]);
+        await db.query(`INSERT INTO chat_pdf_drafts (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+          VALUES ($1, $2, $3, 'keep.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+        [randomUUID(), ids.conversationId, ids.userId]);
+        const stateBefore = await snapshotBusinessDb(db);
+        const service = createBackupService(db, url);
+
+        const assertUnchangedAfterReject = async (attempt: () => Promise<unknown>) => {
+          await expect(attempt()).rejects.toThrow();
+          expect(await snapshotBusinessDb(db)).toEqual(stateBefore);
+        };
+
+        // 截断与损坏归档。
+        await assertUnchangedAfterReject(() => restoreArchiveViaService(service, valid52.subarray(0, Math.floor(valid52.length / 2))));
+        const corrupt = Buffer.from(valid52);
+        corrupt.fill(0xff, 20, 40);
+        await assertUnchangedAfterReject(() => restoreArchiveViaService(service, corrupt));
+
+        // 未知迁移记录归档。
+        const unknownUrl = await dispatchDatabaseUrl();
+        const unknownDb = await createDbContext({ databaseUrl: unknownUrl });
+        try {
+          await unknownDb.runMigrations();
+          await unknownDb.query(`INSERT INTO _nbot_migrations (filename) VALUES ('0099_future.sql')`);
+          const unknownArchive = await exportArchive(unknownDb, unknownUrl);
+          await assertUnchangedAfterReject(() => restoreArchiveViaService(service, unknownArchive));
+        } finally {
+          await unknownDb.close();
+        }
+
+        // 归档目录与迁移登记不一致（0052 登记存在但归档缺少对应表）。
+        const mismatchUrl = await dispatchDatabaseUrl();
+        const mismatchDb = await createDbContext({ databaseUrl: mismatchUrl });
+        try {
+          await mismatchDb.runMigrations();
+          await mismatchDb.query('DROP TABLE code_session_context_cache');
+          const mismatchArchive = await exportArchive(mismatchDb, mismatchUrl);
+          await assertUnchangedAfterReject(() => restoreArchiveViaService(service, mismatchArchive));
+        } finally {
+          await mismatchDb.close();
+        }
+
+        // 恢复 SQL 中途故障：真实事件触发器阻断 CREATE TABLE，整笔事务回滚。
+        await db.exec(`CREATE OR REPLACE FUNCTION public.nbot_b3_fail_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF tg_tag = 'CREATE TABLE' THEN RAISE EXCEPTION 'injected mid-restore failure'; END IF;
+          END; $$`);
+        await db.exec(`CREATE EVENT TRIGGER nbot_b3_fail_mid_restore ON ddl_command_start
+          WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION public.nbot_b3_fail_ddl()`);
+        try {
+          await assertUnchangedAfterReject(() => restoreArchiveViaService(service, valid52));
+        } finally {
+          await db.exec('DROP EVENT TRIGGER IF EXISTS nbot_b3_fail_mid_restore');
+          await db.exec('DROP FUNCTION IF EXISTS public.nbot_b3_fail_ddl()');
+        }
+
+        // 迁移中途故障：0051 损坏，归档恢复与 0050 之后在单事务内整体回滚。
+        for (const file of await readdir(migrationsDir)) {
+          if (file.endsWith('.sql')) await copyFile(path.join(migrationsDir, file), path.join(brokenDir, file));
+        }
+        await writeFile(path.join(brokenDir, '0051_code_attention.sql'),
+          'ALTER TABLE code_attention_meta ADD COLUMN broken ;', 'utf8');
+        const brokenService = createBackupService(db, url, { migrationsDir: brokenDir });
+        await assertUnchangedAfterReject(() => restoreArchiveViaService(brokenService, archive49));
+      } finally {
+        await db.close();
+        await rm(brokenDir, { recursive: true, force: true });
+      }
+    }, 120_000);
 });

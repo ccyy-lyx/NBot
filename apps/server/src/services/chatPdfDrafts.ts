@@ -1,4 +1,5 @@
 /** 聊天附件草稿的归属、限时提取、加密写入及清理。 */
+import { Writable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createSuccess, ErrorCode, redactSensitiveText, UuidSchema,
   type ChatPdfCardDto, type ChatPdfDraftDto, type PdfFailure, type PdfReadStatus } from '@nbot/shared';
@@ -11,6 +12,8 @@ import { CHAT_PDF_MAX_BYTES, readChatPdf } from './chatPdfReader.js';
 
 const ACTIVE_UPLOADS = 2;
 const RECEIVE_TIMEOUT_MS = 15_000;
+/** 收齐完整文件后的单一绝对期限，覆盖写 reading、解析、权限锁与结果落库。 */
+const READ_DEADLINE_MS = 10_000;
 const MAX_BODY_BYTES = CHAT_PDF_MAX_BYTES + 16 * 1024;
 const FALLBACK_NAME = '附件.pdf';
 
@@ -19,6 +22,9 @@ interface DraftScope {
   conversationId: string;
   userId: string;
 }
+
+/** 超量包装请求在响应发出后关闭连接，不再继续读取尾部。 */
+const discardEnvelopes = new WeakSet<object>();
 
 type DraftRow = {
   id: string;
@@ -152,20 +158,64 @@ async function receivePdf(request: FastifyRequest, signal: AbortSignal) {
   let envelopeBytes = 0;
   let size = 0;
   let filename: string | undefined;
+  let fileFinished = false;
   let file: (NodeJS.ReadableStream & { destroy(): void }) | undefined;
   const chunks: Buffer[] = [];
 
   let abortReceive: () => void = () => undefined;
-  let countBytes: (chunk: Buffer) => void = () => undefined;
+  let limitError: (error: AppError) => void = () => undefined;
   const interrupted = new Promise<never>((_resolve, reject) => {
     abortReceive = () => reject(pdfError('PDF_INTERRUPTED'));
-    countBytes = (chunk) => {
-      envelopeBytes += chunk.byteLength;
-      if (envelopeBytes > MAX_BODY_BYTES && !file) reject(uploadError());
-    };
+    limitError = (error) => reject(error);
   });
   if (signal.aborted) throw pdfError('PDF_INTERRUPTED');
   signal.addEventListener('abort', abortReceive, { once: true });
+
+  let resolveSourceEnd: () => void = () => undefined;
+  const sourceEnded = new Promise<void>((resolve) => { resolveSourceEnd = resolve; });
+  const markSourceEnded = () => resolveSourceEnd();
+  request.raw.once('end', markSourceEnded);
+
+  // 通过计数管道在解析器背压时仍持续统计整个请求原始字节（含文件结束后的尾部流），
+  // 到上限立即拒绝并终止流；解析器缓冲只在包装上限内流动，不会无界堆积。
+  let destinationStream: (NodeJS.WritableStream & { write(chunk: Buffer): boolean; end(): void }) | undefined;
+  const counter = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      envelopeBytes += chunk.byteLength;
+      if (envelopeBytes > MAX_BODY_BYTES) {
+        const error = file && !fileFinished ? pdfError('PDF_TOO_LARGE') : uploadError();
+        discardEnvelopes.add(request.raw);
+        limitError(error);
+        file?.destroy();
+        callback(error);
+        return;
+      }
+      try {
+        destinationStream?.write(chunk);
+      } catch {
+        // 解析器已提前关闭时由主流程的竞态错误收口。
+      }
+      callback();
+    },
+    final(callback) {
+      try {
+        destinationStream?.end();
+      } catch {
+        // 解析器已提前关闭时无需再结束。
+      }
+      callback();
+    },
+  });
+  counter.on('error', () => undefined);
+  const originalPipe = request.raw.pipe;
+  let piped = false;
+  request.raw.pipe = function (this: typeof request.raw, destination: NodeJS.WritableStream, options?: { end?: boolean }) {
+    if (piped) return originalPipe.call(this, destination, options);
+    piped = true;
+    request.raw.pipe = originalPipe;
+    destinationStream = destination as typeof destinationStream;
+    return originalPipe.call(request.raw, counter);
+  } as typeof request.raw.pipe;
 
   const readParts = async () => {
     for await (const part of request.parts({
@@ -181,8 +231,11 @@ async function receivePdf(request: FastifyRequest, signal: AbortSignal) {
         if (envelopeBytes > MAX_BODY_BYTES) throw uploadError();
         chunks.push(chunk);
       }
+      fileFinished = true;
       if (part.file.truncated) throw pdfError('PDF_TOO_LARGE');
     }
+    // 等请求原始流真正结束再视为收齐，尾部流仍由计数管道持续接受上限检查。
+    if (!request.raw.readableEnded) await sourceEnded;
     if (filename === undefined || envelopeBytes > MAX_BODY_BYTES) throw uploadError();
     const bytes = new Uint8Array(size);
     let offset = 0;
@@ -195,7 +248,7 @@ async function receivePdf(request: FastifyRequest, signal: AbortSignal) {
 
   try {
     const reading = readParts();
-    request.raw.on('data', countBytes);
+    void reading.catch(() => undefined);
     return await Promise.race([reading, interrupted]);
   } catch (error) {
     if (size > CHAT_PDF_MAX_BYTES || (error as { code?: string })?.code === 'FST_REQ_FILE_TOO_LARGE') {
@@ -206,17 +259,31 @@ async function receivePdf(request: FastifyRequest, signal: AbortSignal) {
     throw uploadError();
   } finally {
     signal.removeEventListener('abort', abortReceive);
-    request.raw.off('data', countBytes);
+    request.raw.off('end', markSourceEnded);
+    request.raw.pipe = originalPipe;
     chunks.length = 0;
     if (!request.raw.readableEnded) {
       file?.destroy();
+      counter.destroy();
       request.raw.unpipe();
-      request.raw.resume();
+      // 已超限时停止读取尾部；正常结束路径继续排空残余流。
+      if (envelopeBytes > MAX_BODY_BYTES) {
+        discardEnvelopes.add(request.raw);
+        request.raw.pause();
+      } else {
+        request.raw.resume();
+      }
     }
   }
 }
 
-type UploadTask = DraftScope & { controller: AbortController; finished: Promise<void> };
+type UploadTask = DraftScope & {
+  controller: AbortController;
+  attemptCreatedAt: string;
+  timedOut: boolean;
+  finished: Promise<void>;
+  finish: () => void;
+};
 
 export class ChatPdfDraftService {
   private readonly uploads = new Map<string, UploadTask>();
@@ -382,7 +449,6 @@ export class ChatPdfDraftService {
 
   async upload(scope: DraftScope, request: FastifyRequest, reply: FastifyReply) {
     let task: UploadTask | undefined;
-    let finishTask: (() => void) | undefined;
     try {
       const replay = await this.db.withTransaction(async (tx) => {
         await lockPdfMember(tx, scope.conversationId, scope.userId);
@@ -395,15 +461,25 @@ export class ChatPdfDraftService {
         if (this.paused || this.uploads.size + this.pendingStarts >= ACTIVE_UPLOADS) throw pdfError('PDF_BUSY');
         this.pendingStarts++;
         try {
-          const [created] = await tx.query(`INSERT INTO chat_pdf_drafts
+          const [created] = await tx.query<{ id: string; attempt_created_at: string }>(`INSERT INTO chat_pdf_drafts
             (id, conversation_id, uploader_user_id, display_name, state, expires_at)
             VALUES ($1, $2, $3, $4, 'uploading', NOW() + INTERVAL '30 minutes')
-            ON CONFLICT (id) DO NOTHING RETURNING id`, [...scopeValues(scope), FALLBACK_NAME]);
+            ON CONFLICT (id) DO NOTHING RETURNING id, created_at::text AS attempt_created_at`,
+          [...scopeValues(scope), FALLBACK_NAME]);
           if (!created) throw pdfError('PDF_ATTACHMENT_FORBIDDEN');
           if (this.paused) throw pdfError('PDF_BUSY');
-          // 先登记任务再提交，让归档、撤权和恢复都能中断它。
-          task = { ...scope, controller: new AbortController(),
-            finished: new Promise<void>((resolve) => { finishTask = resolve; }) };
+          // 先登记任务再提交，让归档、撤权和恢复都能中断它；行创建时间作为本次上传尝试身份。
+          let resolveFinished: () => void = () => undefined;
+          let finished = false;
+          const finishedPromise = new Promise<void>((resolve) => { resolveFinished = resolve; });
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            this.uploads.delete(scope.id);
+            resolveFinished();
+          };
+          task = { ...scope, controller: new AbortController(), attemptCreatedAt: created.attempt_created_at,
+            timedOut: false, finished: finishedPromise, finish };
           this.uploads.set(scope.id, task);
         } finally {
           this.pendingStarts--;
@@ -414,28 +490,117 @@ export class ChatPdfDraftService {
       const dto = await this.readUpload(scope, task, request, reply);
       return reply.code(201).send(createSuccess(dto));
     } finally {
-      if (task) this.uploads.delete(scope.id);
-      finishTask?.();
-      if (!request.raw.readableEnded) request.raw.resume();
+      if (!request.raw.readableEnded && !request.raw.destroyed && !discardEnvelopes.has(request.raw)) {
+        request.raw.resume();
+      }
     }
   }
 
+  /** 失败写回严格限定在同一草稿行、同一尝试身份和可处理状态内，避免取消/归档/新尝试被旧分支覆盖。 */
+  private async markUploadFailed(scope: DraftScope, attemptCreatedAt: string, code: string) {
+    await this.db.query(`UPDATE chat_pdf_drafts SET state = 'unread', failure_code = $3
+      WHERE id = $1 AND created_at = $2::timestamptz AND state IN ('uploading','reading')
+        AND expires_at > clock_timestamp()`, [scope.id, attemptCreatedAt, code]);
+  }
+
   private async readUpload(scope: DraftScope, task: UploadTask, request: FastifyRequest, reply: FastifyReply) {
+    const connectionSocket = request.raw.socket;
     const abort = () => task.controller.abort();
     request.raw.once('aborted', abort);
     reply.raw.once('close', abort);
     if (request.raw.aborted || reply.raw.destroyed) abort();
     const timer = setTimeout(abort, RECEIVE_TIMEOUT_MS);
     try {
-      const { bytes, filename } = await receivePdf(request, task.controller.signal);
-      const receivedAt = performance.now();
+      let received: Awaited<ReturnType<typeof receivePdf>>;
+      try {
+        received = await receivePdf(request, task.controller.signal);
+      } catch (error) {
+        clearTimeout(timer);
+        const observed = task.controller.signal.aborted ? pdfError('PDF_INTERRUPTED') : error;
+        const code = observed instanceof AppError && observed.code.startsWith('PDF_')
+          && !observed.code.startsWith('PDF_DRAFT_') && observed.code !== 'PDF_ATTACHMENT_FORBIDDEN'
+          ? observed.code : 'PDF_INVALID';
+        await this.markUploadFailed(scope, task.attemptCreatedAt, code).catch(() => undefined);
+        task.finish();
+        if (discardEnvelopes.has(request.raw) && !reply.raw.destroyed) {
+          // 响应发出后关闭已停止读取的请求连接，避免留下半开连接。
+          reply.raw.once('finish', () => {
+            setTimeout(() => {
+              if (connectionSocket && !connectionSocket.destroyed) connectionSocket.destroy();
+            }, 20);
+          });
+        }
+        if (observed instanceof AppError) throw observed;
+        throw pdfError('PDF_INVALID');
+      }
       clearTimeout(timer);
-      const [reading] = await this.db.query(`UPDATE chat_pdf_drafts
+
+      // 收齐完整文件后立即建立单一绝对截止时间，覆盖状态写、解析、权限锁与结果落库。
+      const deadlinePerf = performance.now() + READ_DEADLINE_MS;
+      const deadlineAt = new Date(Date.now() + READ_DEADLINE_MS);
+      let deadlineTimer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<{ kind: 'timeout' }>((resolve) => {
+        deadlineTimer = setTimeout(() => {
+          task.timedOut = true;
+          task.controller.abort();
+          resolve({ kind: 'timeout' });
+        }, READ_DEADLINE_MS);
+      });
+      const work = this.finishUpload(scope, task, received, deadlinePerf, deadlineAt).then(
+        (dto) => ({ kind: 'dto' as const, dto }),
+        (error: unknown) => ({ kind: 'error' as const, error })
+      );
+      try {
+        const outcome = await Promise.race([work, timeout]);
+        if (outcome.kind === 'timeout') {
+          task.timedOut = true;
+          // 超时清理不阻塞 504；真正退出前任务继续占用并发名额并阻止旧分支复活。
+          void this.markUploadFailed(scope, task.attemptCreatedAt, 'PDF_TIMEOUT').catch(() => undefined);
+          throw pdfError('PDF_TIMEOUT');
+        }
+        if (outcome.kind === 'error') throw outcome.error;
+        return outcome.dto;
+      } finally {
+        clearTimeout(deadlineTimer);
+      }
+    } finally {
+      clearTimeout(timer);
+      request.raw.off('aborted', abort);
+      reply.raw.off('close', abort);
+    }
+  }
+
+  private async finishUpload(
+    scope: DraftScope,
+    task: UploadTask,
+    received: Awaited<ReturnType<typeof receivePdf>>,
+    deadlinePerf: number,
+    deadlineAt: Date
+  ) {
+    const { bytes, filename } = received;
+    // 缓冲区移交给工作线程后 byteLength 会归零，先固定本次文件字节数。
+    const sizeBytes = bytes.byteLength;
+    const expired = () => task.timedOut || performance.now() >= deadlinePerf;
+    const ensureActive = () => {
+      if (expired()) throw pdfError('PDF_TIMEOUT');
+      if (task.controller.signal.aborted) throw pdfError('PDF_INTERRUPTED');
+    };
+    try {
+      const [reading] = await this.db.query(`UPDATE chat_pdf_drafts d
         SET state = 'reading', display_name = $2, size_bytes = $3
-        WHERE id = $1 AND state = 'uploading' AND expires_at > clock_timestamp() RETURNING id`,
-      [scope.id, filename, bytes.byteLength]);
-      if (!reading) throw pdfError('PDF_INTERRUPTED');
-      const result = await readChatPdf(bytes, task.controller.signal, Math.max(0, 10_000 - (performance.now() - receivedAt)));
+        WHERE d.id = $1 AND d.state = 'uploading' AND d.expires_at > clock_timestamp()
+          AND d.created_at = $4::timestamptz AND $5::timestamptz >= clock_timestamp()
+          AND EXISTS (SELECT 1 FROM conversations c
+            JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.member_type = 'user'
+            JOIN users u ON u.id = cm.user_id AND u.status = 'active'
+            WHERE c.id = d.conversation_id AND cm.user_id = d.uploader_user_id
+              AND d.uploader_user_id = $6 AND c.archived_at IS NULL)
+        RETURNING d.id`,
+      [scope.id, filename, sizeBytes, task.attemptCreatedAt, deadlineAt, scope.userId]);
+      if (!reading) throw pdfError(expired() ? 'PDF_TIMEOUT' : 'PDF_INTERRUPTED');
+      ensureActive();
+      const result = await readChatPdf(bytes, task.controller.signal, Math.max(0, deadlinePerf - performance.now()));
+      ensureActive();
       const plaintext = Buffer.from(result.text);
       let cipher: Buffer | null = null;
       try {
@@ -443,29 +608,50 @@ export class ChatPdfDraftService {
       } finally {
         plaintext.fill(0);
       }
-      const [saved] = await this.db.withTransaction(async (tx) => {
+      ensureActive();
+      const saved = await this.db.withTransaction(async (tx) => {
         await lockPdfMember(tx, scope.conversationId, scope.userId);
+        if (expired()) throw pdfError('PDF_TIMEOUT');
         if (task.controller.signal.aborted) throw pdfError('PDF_INTERRUPTED');
-        return tx.query<DraftRow>(`UPDATE chat_pdf_drafts
+        return tx.query<DraftRow>(`UPDATE chat_pdf_drafts d
           SET state = $2, page_count = $3, truncated = $4, text_ciphertext = $5
-          WHERE id = $1 AND state = 'reading' AND expires_at > clock_timestamp() RETURNING ${draftColumns}`,
-        [scope.id, cipher ? 'readable' : 'no_text', result.pageCount, result.truncated, cipher]);
+          WHERE d.id = $1 AND d.state = 'reading' AND d.expires_at > clock_timestamp()
+            AND d.created_at = $6::timestamptz AND d.size_bytes = $7
+            AND $8::timestamptz >= clock_timestamp()
+            AND EXISTS (SELECT 1 FROM conversations c
+              JOIN conversation_members cm ON cm.conversation_id = c.id AND cm.member_type = 'user'
+              JOIN users u ON u.id = cm.user_id AND u.status = 'active'
+              WHERE c.id = d.conversation_id AND cm.user_id = d.uploader_user_id
+                AND d.uploader_user_id = $9 AND c.archived_at IS NULL)
+          RETURNING ${draftColumns}`,
+        [scope.id, cipher ? 'readable' : 'no_text', result.pageCount, result.truncated, cipher,
+          task.attemptCreatedAt, sizeBytes, deadlineAt, scope.userId]);
       });
-      if (!saved) throw pdfError('PDF_INTERRUPTED');
-      return toDraftDto(saved);
+      if (!saved.length) throw pdfError(expired() ? 'PDF_TIMEOUT' : 'PDF_INTERRUPTED');
+      if (!saved.length) throw pdfError(expired() ? 'PDF_TIMEOUT' : 'PDF_INTERRUPTED');
+      // 提交后才越过期限时，用条件补偿撤销本次结果，防止迟到写入复活。
+      if (expired()) {
+        await this.db.query(`UPDATE chat_pdf_drafts
+          SET state = 'unread', failure_code = 'PDF_TIMEOUT', text_ciphertext = NULL,
+              page_count = NULL, truncated = FALSE
+          WHERE id = $1 AND created_at = $2::timestamptz AND state IN ('readable','no_text')`,
+        [scope.id, task.attemptCreatedAt]).catch(() => undefined);
+        throw pdfError('PDF_TIMEOUT');
+      }
+      return toDraftDto(saved[0]!);
     } catch (error) {
-      const observed = task.controller.signal.aborted ? pdfError('PDF_INTERRUPTED') : error;
+      const timedOut = expired();
+      const aborted = task.controller.signal.aborted && !timedOut;
+      const observed = timedOut ? pdfError('PDF_TIMEOUT') : aborted ? pdfError('PDF_INTERRUPTED') : error;
       const code = observed instanceof AppError && observed.code.startsWith('PDF_')
-        && observed.code !== 'PDF_ATTACHMENT_FORBIDDEN' ? observed.code : 'PDF_INVALID';
-      await this.db.query(`UPDATE chat_pdf_drafts SET state = 'unread', failure_code = $2
-        WHERE id = $1 AND state IN ('uploading','reading') AND expires_at > clock_timestamp()`, [scope.id, code]);
+        && !observed.code.startsWith('PDF_DRAFT_') && observed.code !== 'PDF_ATTACHMENT_FORBIDDEN'
+        ? observed.code : 'PDF_INVALID';
+      await this.markUploadFailed(scope, task.attemptCreatedAt, code).catch(() => undefined);
       if (observed instanceof AppError) throw observed;
       throw pdfError('PDF_INVALID');
     } finally {
-      if (!request.raw.complete && !reply.raw.destroyed) reply.header('connection', 'close');
-      clearTimeout(timer);
-      request.raw.off('aborted', abort);
-      reply.raw.off('close', abort);
+      // 只有后台任务真正退出才释放并发名额。
+      task.finish();
     }
   }
 }

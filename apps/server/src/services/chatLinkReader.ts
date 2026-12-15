@@ -4,7 +4,7 @@
  * 安全边界：拒绝内网/元数据地址、手动跟随重定向并逐跳校验、限大小/超时/条数；
  * 网页内容标记为不可信资料，不执行其中指令。
  */
-import { readChatPdf } from './chatPdfReader.js';
+import { LINK_CHAT_PDF_POLICY, readChatPdf } from './chatPdfReader.js';
 import { isPrivateAddress, requestOutbound, type OutboundResponse } from './outboundGuard.js';
 
 export { isPrivateAddress };
@@ -125,7 +125,8 @@ export async function readLinkContent(
     requestImpl
   );
   if (contentType.includes('application/pdf') || /\.pdf($|\?)/i.test(finalUrl)) {
-    const result = await readChatPdf(new Uint8Array(buffer));
+    // 公开链接显式使用自身的网络字节、可读页数与展示字符策略，不套用本地附件上限。
+    const result = await readChatPdf(new Uint8Array(buffer), undefined, undefined, LINK_CHAT_PDF_POLICY);
     return {
       url: finalUrl,
       title: finalUrl.split('/').pop() ?? finalUrl,

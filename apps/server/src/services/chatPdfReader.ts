@@ -7,9 +7,36 @@ import { pdfError } from '../lib/errors.js';
 export const CHAT_PDF_MAX_BYTES = 5_000_000;
 export const CHAT_PDF_MAX_PAGES = 50;
 export const CHAT_PDF_MAX_TEXT_BYTES = 16_000;
+export const LINK_PDF_MAX_BYTES = 1_000_000;
+/** 公开链接不再套用本地附件 50 页上限，仍受网络字节、时间与展开资源上界约束。 */
+export const LINK_PDF_MAX_PAGES = 10_000;
+export const LINK_PDF_MAX_TEXT_CHARS = 8_000;
 const READ_TIMEOUT_MS = 10_000;
 const MAX_READERS = 2;
 let activeReaders = 0;
+
+export type ChatPdfTextLimit =
+  | { unit: 'utf8-bytes'; value: number }
+  | { unit: 'normalized-chars'; value: number };
+
+/** 调用方必须显式选择策略，避免本地附件与公开链接互相套用限额。 */
+export interface ChatPdfPolicy {
+  maxBytes: number;
+  maxPages: number;
+  textLimit: ChatPdfTextLimit;
+}
+
+export const LOCAL_CHAT_PDF_POLICY: ChatPdfPolicy = Object.freeze({
+  maxBytes: CHAT_PDF_MAX_BYTES,
+  maxPages: CHAT_PDF_MAX_PAGES,
+  textLimit: Object.freeze({ unit: 'utf8-bytes' as const, value: CHAT_PDF_MAX_TEXT_BYTES }),
+});
+
+export const LINK_CHAT_PDF_POLICY: ChatPdfPolicy = Object.freeze({
+  maxBytes: LINK_PDF_MAX_BYTES,
+  maxPages: LINK_PDF_MAX_PAGES,
+  textLimit: Object.freeze({ unit: 'normalized-chars' as const, value: LINK_PDF_MAX_TEXT_CHARS }),
+});
 
 export type ChatPdfExtraction =
   | { text: string; pageCount: number; truncated: boolean }
@@ -24,10 +51,11 @@ const thread = existsSync(compiledThread)
 export async function readChatPdf(
   bytes: Uint8Array<ArrayBuffer>,
   signal?: AbortSignal,
-  timeoutMs = READ_TIMEOUT_MS
+  timeoutMs = READ_TIMEOUT_MS,
+  policy: ChatPdfPolicy = LOCAL_CHAT_PDF_POLICY
 ): Promise<Extract<ChatPdfExtraction, { text: string }>> {
   if (signal?.aborted) throw pdfError('PDF_INTERRUPTED');
-  if (bytes.byteLength > CHAT_PDF_MAX_BYTES) throw pdfError('PDF_TOO_LARGE');
+  if (bytes.byteLength > policy.maxBytes) throw pdfError('PDF_TOO_LARGE');
   if (activeReaders >= MAX_READERS) throw pdfError('PDF_BUSY');
 
   activeReaders++;
@@ -43,7 +71,7 @@ export async function readChatPdf(
       worker = new Worker(thread, {
         // Node 24 在开发模式直接运行源码，部署使用编译后的同名文件。
         execArgv: [],
-        workerData: { bytes, maxPages: CHAT_PDF_MAX_PAGES, maxTextBytes: CHAT_PDF_MAX_TEXT_BYTES },
+        workerData: { bytes, policy },
         transferList: [bytes.buffer],
         resourceLimits: { maxOldGenerationSizeMb: 128 },
         stdout: true,
