@@ -109,6 +109,7 @@ export function codeDispatchBlocked(slot: CodeDispatchSlot): boolean {
 export const PENDING_SUBAGENT_STOP = '父会话已停止，正在结束子任务';
 export const PENDING_DIRECT_SUBAGENT_STOP = '子会话已停止，正在结束本次任务';
 export const PENDING_SUBAGENT_STOPS = [PENDING_SUBAGENT_STOP, PENDING_DIRECT_SUBAGENT_STOP];
+export const EXPIRED_DISPATCH_RECEIPT = 'receipt_expired';
 
 // 恢复的运输状态不属于对外的 provider 元数据。旧版本没有这个标记，仍按可能送达处理。
 export const RECOVERY_DISPATCH_KEY = 'nbotRecoveryDispatch';
@@ -318,7 +319,7 @@ export async function writeCodeStopWithCascade(tx: DbTx, sessionId: string, forc
   return { ...stop, canceledRunIds: targets.map((target) => target.id) };
 }
 
-export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: boolean): Promise<CodeStopResult | null> {
+export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: boolean, requireWorkerAck = false): Promise<CodeStopResult | null> {
   const slot = await lockCodeDispatchSlot(tx, sessionId);
   if (!slot) return null;
   const alreadyPending = codeStopPending(slot);
@@ -332,7 +333,7 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
     ? await readCodeDispatchInput(tx, sessionId, slot.active_dispatch_client_msg_id) : undefined;
   // 恢复 RPC 可能已经交给本机，此时没有活动槽也必须同步新停止版本。
   const recoveryState = recoveryTransport(slot);
-  const needsAck = alreadyPending || recoveryState === 'call_pending' || Boolean(runId || (active &&
+  const needsAck = requireWorkerAck || alreadyPending || recoveryState === 'call_pending' || Boolean(runId || (active &&
     ['call_pending', 'invoked', 'acknowledged'].includes(active.dispatch_transport_state ?? '')) ||
     (lease && lease.lease_transport_state === null));
 

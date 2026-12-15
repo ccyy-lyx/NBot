@@ -40,11 +40,12 @@ function json(data: unknown): Response {
   return new Response(JSON.stringify({ ok: true, data }), { status: 200 });
 }
 
-function installServer(options: { failKeep?: boolean; initialKeep?: boolean } = {}) {
+function installServer(options: { failKeep?: boolean; initialKeep?: boolean; revokeAfterTimeout?: boolean } = {}) {
   let current = { ...worktree, keep: options.initialKeep ?? false };
   let resolveKeep: (() => void) | undefined;
   let holdNextRead = false;
   let resolveRead: (() => void) | undefined;
+  let revoked = false;
   const status: CodeWorkspaceStatusDto = {
     online: true, nodeId: 'node-1', nodeKey: 'primary-pc', hostname: 'HOST',
     platform: 'win32', lastSeenAt: null, pendingApprovalsCount: 0,
@@ -62,6 +63,11 @@ function installServer(options: { failKeep?: boolean; initialKeep?: boolean } = 
   const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
+    if (url.endsWith(`/projects/${project.id}`) && method === 'DELETE' && options.revokeAfterTimeout !== undefined) {
+      revoked = options.revokeAfterTimeout;
+      throw new DOMException('response lost', 'AbortError');
+    }
+    if (url.endsWith(`/projects/${project.id}/revocation`)) return json({ deleted: revoked, workerCleanupPending: revoked });
     if (url.endsWith('/worktree/keep') && method === 'POST') {
       const body = JSON.parse(String(init?.body)) as { keep: boolean };
       if (options.failKeep) {
@@ -95,11 +101,11 @@ function installServer(options: { failKeep?: boolean; initialKeep?: boolean } = 
       }
       return json(current);
     }
-    if (url.endsWith('/code/status')) return json(status);
+    if (url.endsWith('/code/status')) return json({ ...status, projects: revoked ? [] : status.projects });
     if (url.includes('/code/workflows')) {
       return json({ sourcePath: 'coding_flow', bundleVersion: 'test', skills: BUILTIN_WORKFLOW_SKILLS, refreshedAt: null });
     }
-    if (url.includes('/code/sessions') && !url.includes('/session-1/')) return json({ items: [session] });
+    if (url.includes('/code/sessions') && !url.includes('/session-1/')) return json({ items: revoked ? [] : [session] });
     if (url.endsWith('/recovery')) return json({ sessionId: session.id, status: 'none' });
     return json({ items: [] });
   });
@@ -114,6 +120,23 @@ function installServer(options: { failKeep?: boolean; initialKeep?: boolean } = 
 afterEach(() => vi.restoreAllMocks());
 
 describe('隔离目录与真实 App 接线', () => {
+  it.each([true, false])('撤权响应超时后按 Hub 查询结果更新页面（已删除=%s）', async (deleted) => {
+    const user = userEvent.setup();
+    const server = installServer({ revokeAfterTimeout: deleted });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    render(
+      <AuthProvider disableAutoWs initialSession={{ accessToken: 'test-token', refreshToken: 'r', user: owner }}>
+        <AppContent initialPath="/code" />
+      </AuthProvider>
+    );
+    await user.click(await screen.findByRole('button', { name: '测试项目 工作区菜单' }));
+    await user.click(screen.getByText('取消授权工作区'));
+    expect(await screen.findByText(deleted ? '已撤销授权，等待主力电脑确认停止和清理' : '等待确认撤权结果')).toBeInTheDocument();
+    expect(server.fetchMock.mock.calls.filter(([url]) => String(url).endsWith(`/projects/${project.id}/revocation`))).toHaveLength(1);
+    expect(screen.queryByText('取消授权失败')).toBeNull();
+    if (deleted) expect(screen.queryByText('隔离会话')).toBeNull();
+  });
+
   it('保留落库前禁止合并与清理，取消保留后清理必须经过确认', async () => {
     const user = userEvent.setup();
     const server = installServer();

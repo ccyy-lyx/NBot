@@ -38,7 +38,7 @@ import {
 } from '../services/codeDispatchState.js';
 import { resolveEffectivePermissions } from '../services/codeTurnContext.js';
 import {
-  confirmProjectRevocation, confirmRevokedSessionStop, listProjectRevocations,
+  advanceProjectRevocation, confirmRevokedSessionStop, findProjectRevocationNode, readProjectRevocationBatch,
   PROJECT_REVOCATIONS_KEY, type CodeProjectRevocation,
 } from '../services/codeProjectRevocations.js';
 import type { ClientHub } from './clientHub.js';
@@ -48,6 +48,8 @@ const DEFAULT_WORKER_GRACE_MS = 90_000;
 const MIN_WORKER_GRACE_MS = 60_000;
 const MAX_WORKER_GRACE_MS = 120_000;
 const RPC_TIMEOUT_MS = 20_000;
+const PROJECT_CONTROL_TIMEOUT_MS = 2_000;
+const PROJECT_REPLAY_TIMEOUT_MS = 1_000;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
 const MAX_TURN_BUFFERS = 128;
 const MAX_EVENT_TEXT_BYTES = 64 * 1024;
@@ -514,7 +516,7 @@ export class WorkerHub {
   private readonly registeringSockets = new WeakMap<WebSocket, Array<() => Promise<void>>>();
   private readonly authorizationSyncSockets = new WeakSet<WebSocket>();
   private readonly preciseAuthorizationSockets = new WeakSet<WebSocket>();
-  private readonly legacyRevocationSockets = new WeakSet<WebSocket>();
+  private readonly authorizationPendingSockets = new WeakSet<WebSocket>();
   private readonly completingTerminals = new Set<string>();
   private nodeKey = 'primary-pc';
   private online = false;
@@ -841,7 +843,7 @@ export class WorkerHub {
   /** 比较 WebSocket 对象便可识别登记后换线，最后复验与发送之间没有异步等待。 */
   public captureCodeDispatchConnection(): { identity: object; nodeId: string; receiptStoreId: string | null } | null {
     if (!this.isOnline() || !this.socket || !this.nodeId || this.registeringSockets.has(this.socket) ||
-        this.legacyRevocationSockets.has(this.socket)) return null;
+        this.authorizationPendingSockets.has(this.socket)) return null;
     return { identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId };
   }
 
@@ -1054,8 +1056,9 @@ export class WorkerHub {
     this.nodeId = nodeId;
     this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
       UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
-    if (payload.authorizationSync === 1 || payload.authorizationSync === 2) this.authorizationSyncSockets.add(socket);
-    if (payload.authorizationSync === 2) this.preciseAuthorizationSockets.add(socket);
+    if (payload.authorizationSync === 1 || payload.authorizationSync === 2 || payload.authorizationSync === 3) this.authorizationSyncSockets.add(socket);
+    if (payload.authorizationSync === 3) this.preciseAuthorizationSockets.add(socket);
+    this.authorizationPendingSockets.add(socket);
     this.nodeKey = nodeKey;
     this.lastHeartbeatAt = Date.now();
     this.lastAgentsStatus = agents;
@@ -1097,8 +1100,7 @@ export class WorkerHub {
     }
     if (this.socket !== socket || socket.readyState !== 1) return;
 
-    // 目录与权限确认前不开放派发，期间到达的原轮证据也按顺序消费。
-    await withCodeNodeAuthorization(this.dbContext, nodeId, () => this.syncCodeAuthorization(nodeId, socket));
+    // 结束入站重放，授权检查仍阻挡派发。旧中止证据可在对账期间继续入库。
     if (replay) while (replay.length) await replay.shift()!();
     this.registeringSockets.delete(socket);
     if (this.socket !== socket || socket.readyState !== 1) return;
@@ -1114,14 +1116,27 @@ export class WorkerHub {
       agents,
       lastSeenAt: new Date().toISOString(),
     });
-
     await this.reconcileWorkerConnection(socket);
+  }
+
+  /** 新协议将 Git 准备和目录授权分为两步。 */
+  public supportsWorktreePreparation(identity: object): boolean {
+    return this.preciseAuthorizationSockets.has(identity as WebSocket);
   }
 
   /** 新增项目只授予目标目录，安装正在重连时也可使用已登记的控制连接。 */
   public async grantProjectDirectory(nodeId: string, absPath: string): Promise<void> {
-    if (this.captureCodeControlConnection()?.nodeId !== nodeId) return;
-    await this.callWorkerRpc('projects.add_dir', { absPath });
+    const connection = this.captureCodeControlConnection();
+    if (!connection || connection.nodeId !== nodeId) return;
+    try {
+      await this.callWorkerRpc('projects.add_dir', { absPath }, PROJECT_CONTROL_TIMEOUT_MS);
+    } catch (error) {
+      // 授权已落库，换线后让对应安装同步权威目录。
+      this.logger.warn({ nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '工作区目录同步待补偿');
+      if (this.captureCodeControlConnection()?.identity === connection.identity) {
+        (connection.identity as WebSocket).close(1012, 'Worker project authorization will be retried');
+      }
+    }
   }
 
   private sendRevokedSessionStops(socket: WebSocket, revocations: CodeProjectRevocation[]): void {
@@ -1138,47 +1153,75 @@ export class WorkerHub {
   /** 调用方持有安装授权入口。确认丢失时保留安装待办，由该安装上线补发。 */
   public async reconcileProjectRevocation(nodeId: string, projectId: string): Promise<boolean> {
     const connection = this.captureCodeControlConnection();
-    const revocation = (await listProjectRevocations(this.dbContext, nodeId)).find((item) => item.projectId === projectId);
+    const [revocation] = await readProjectRevocationBatch(this.dbContext, nodeId, projectId);
     if (!revocation) return true;
     if (!connection || connection.nodeId !== nodeId || this.captureCodeControlConnection()?.identity !== connection.identity) return false;
     const socket = connection.identity as WebSocket;
     if (!this.preciseAuthorizationSockets.has(socket)) {
+      if (revocation.directoriesApplied) {
+        await this.reconcileLegacyProjectRevocations(nodeId, socket, [revocation]);
+        return !await findProjectRevocationNode(this.dbContext, projectId);
+      }
       // 旧 Worker 只认识整份白名单，换线后在派发门内同步，并继续等准确的停止证据。
       this.sendRevokedSessionStops(socket, [revocation]);
       socket.close(1012, 'Worker project authorization changed');
       return false;
     }
     try {
-      if (await this.applyProjectRevocation(nodeId, socket, revocation)) return true;
-    } catch {
-      // 本机尚未确认，保留待办，下一次登记必须再次同步。
+      const directories = await this.codeAuthorizedDirectories(nodeId);
+      const applied = await this.applyProjectRevocation(nodeId, socket, revocation, directories);
+      if (applied && !await findProjectRevocationNode(this.dbContext, projectId)) return true;
+    } catch (error) {
+      this.logger.warn({ nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '本机撤权等待确认');
     }
-    if (this.socket === socket && this.isOnline()) socket.close(1012, 'Worker project revocation pending');
+    if (this.captureCodeControlConnection()?.identity === socket) this.scheduleAuthorizationReconcile(socket);
     return false;
+  }
+
+  private scheduleAuthorizationReconcile(socket: WebSocket): void {
+    this.authorizationPendingSockets.add(socket);
+    this.reconcilingSocket = socket;
+    setImmediate(() => this.retryWorkerReconcile());
   }
 
   /** 在线周期补偿持久化确认失败，仍按当前安装串行处理。 */
   public async retryProjectRevocations(): Promise<void> {
     const connection = this.captureCodeDispatchConnection();
     if (!connection) return;
-    const pending = await listProjectRevocations(this.dbContext, connection.nodeId);
-    if (pending.length === 0) return;
+    if (!(await readProjectRevocationBatch(this.dbContext, connection.nodeId)).length) return;
     await withCodeNodeAuthorization(this.dbContext, connection.nodeId, async () => {
       if (this.captureCodeDispatchConnection()?.identity !== connection.identity) return;
-      for (const { projectId } of pending) await this.reconcileProjectRevocation(connection.nodeId, projectId);
+      const socket = connection.identity as WebSocket;
+      const pending = await readProjectRevocationBatch(this.dbContext, connection.nodeId);
+      if (!pending.length || this.captureCodeDispatchConnection()?.identity !== socket) return;
+      // 删除提交后收到的停止终态不能替代目录确认。仅目录已同步的旧待办可以直接补停。
+      if (this.preciseAuthorizationSockets.has(socket) || pending.some(({ directoriesApplied }) => !directoriesApplied)) {
+        this.scheduleAuthorizationReconcile(socket);
+      } else await this.reconcileLegacyProjectRevocations(connection.nodeId, socket, pending);
     });
   }
 
-  private async applyProjectRevocation(nodeId: string, socket: WebSocket, revocation: CodeProjectRevocation): Promise<boolean> {
-    const { projectId, directories, stops } = revocation;
-    const retainedDirectories = await this.codeAuthorizedDirectories(nodeId);
+  private async applyProjectRevocation(
+    nodeId: string, socket: WebSocket, revocation: CodeProjectRevocation, authorizedDirs: string[], timeout = PROJECT_CONTROL_TIMEOUT_MS,
+  ): Promise<boolean> {
+    const { projectId, stops } = revocation;
     if (this.captureCodeControlConnection()?.identity !== socket) return false;
-    const synced = await this.callWorkerRpc<{ projectId?: string; authorizationApplied?: boolean }>('projects.revoke', {
-      projectId, directories, retainedDirectories, stops,
-    });
-    if (synced?.projectId !== projectId || synced.authorizationApplied !== true) return false;
-    await confirmProjectRevocation(this.dbContext, nodeId, projectId);
-    return true;
+    const synced = await this.callWorkerRpc<{ projectId?: string; authorizationApplied?: boolean; stoppedSessionIds?: string[] }>('projects.revoke', {
+      projectId, authorizedDirs, stops,
+    }, timeout);
+    const confirmed = synced?.stoppedSessionIds;
+    if (synced?.projectId !== projectId || synced.authorizationApplied !== true || !Array.isArray(confirmed) ||
+        new Set(confirmed).size !== confirmed.length || !confirmed.every((id) => stops.some(({ sessionId }) => sessionId === id))) return false;
+    await advanceProjectRevocation(this.dbContext, nodeId, projectId, confirmed, true, stops.at(-1)?.sessionId);
+    return confirmed.length === stops.length;
+  }
+
+  private async reconcileLegacyProjectRevocations(nodeId: string, socket: WebSocket, pending: CodeProjectRevocation[]): Promise<void> {
+    for (const revocation of pending) {
+      if (this.captureCodeControlConnection()?.identity !== socket) return;
+      this.sendRevokedSessionStops(socket, [revocation]);
+      await advanceProjectRevocation(this.dbContext, nodeId, revocation.projectId, [], true, revocation.stops.at(-1)?.sessionId);
+    }
   }
 
   private async codeAuthorizedDirectories(nodeId: string): Promise<string[]> {
@@ -1192,45 +1235,53 @@ export class WorkerHub {
   }
 
   /** 重连时在安装授权入口内替换受 Hub 管理的目录和权限。在线变更走精确目标。 */
-  private async syncCodeAuthorization(nodeId: string, socket: WebSocket): Promise<void> {
+  private async syncCodeAuthorization(nodeId: string, socket: WebSocket): Promise<boolean> {
     const current = () => this.captureCodeControlConnection()?.identity === socket && this.nodeId === nodeId;
-    if (!current()) return;
-    try {
-      await retryCodeDispatchStops(this.dbContext, this);
-      const revocations = await listProjectRevocations(this.dbContext, nodeId);
-      if (this.preciseAuthorizationSockets.has(socket)) {
-        for (const revocation of revocations) {
-          if (!await this.applyProjectRevocation(nodeId, socket, revocation)) throw new Error('Worker 未确认项目撤权');
-        }
-      } else if (revocations.length) {
-        this.legacyRevocationSockets.add(socket);
-        this.sendRevokedSessionStops(socket, revocations);
-      }
-      const dirs = await this.codeAuthorizedDirectories(nodeId);
-      const permissions = await resolveEffectivePermissions(this.dbContext, { nodeId });
-      if (!current()) return;
-      // 旧 Worker 按原有设置帧顺序收紧。同步 RPC 回报确认目录替换，现行 Worker 还确认整个权限快照。
-      const modern = this.authorizationSyncSockets.has(socket);
-      if (!modern) {
-        for (const [sessionId, permissionMode] of permissions) {
-          this.sendToWorker('code.session_settings', { sessionId, permissionMode });
+    if (!current()) return false;
+    await retryCodeDispatchStops(this.dbContext, this);
+    const revocations = await readProjectRevocationBatch(this.dbContext, nodeId);
+    const dirs = await this.codeAuthorizedDirectories(nodeId);
+    const precise = this.preciseAuthorizationSockets.has(socket);
+    if (precise) {
+      let acknowledged = true;
+      for (const revocation of revocations) {
+        if (!current()) return false;
+        try {
+          if (!await this.applyProjectRevocation(nodeId, socket, revocation, dirs, PROJECT_REPLAY_TIMEOUT_MS)) acknowledged = false;
+        } catch (error) {
+          this.logger.warn({ nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '本机撤权待下次对账');
+          acknowledged = false;
         }
       }
-      const synced = await this.callWorkerRpc<{ authorizedDirs?: string[]; authorizationApplied?: boolean }>('projects.sync_dirs', {
-        authorizedDirs: dirs,
-        sessionPermissions: Object.fromEntries(permissions),
-        registrationComplete: true,
-      });
-      if (modern && synced?.authorizationApplied !== true) {
-        throw new Error('Worker 未确认权限同步');
+      if (!acknowledged) return false;
+      if (revocations.length && (await readProjectRevocationBatch(this.dbContext, nodeId)).length) {
+        // 有进展时马上安排下一批。每次重新进入授权串行队列。
+        setImmediate(() => this.retryWorkerReconcile());
+        return false;
       }
-      if (this.legacyRevocationSockets.has(socket) && !Array.isArray(synced?.authorizedDirs)) {
-        throw new Error('旧 Worker 未确认授权目录');
-      }
-    } catch (error) {
-      if (current()) socket.close(1011, 'Worker authorization sync failed');
-      throw error;
     }
+    const permissions = await resolveEffectivePermissions(this.dbContext, { nodeId });
+    if (!current()) return false;
+    // 旧 Worker 按原有设置帧顺序收紧。现行 Worker 还确认整个权限快照。
+    const modern = this.authorizationSyncSockets.has(socket);
+    if (!modern) {
+      for (const [sessionId, permissionMode] of permissions) {
+        this.sendToWorker('code.session_settings', { sessionId, permissionMode });
+      }
+    }
+    const snapshot = {
+      authorizedDirs: dirs,
+      sessionPermissions: Object.fromEntries(permissions),
+      registrationComplete: true,
+    };
+    type AuthorizationResponse = { authorizedDirs?: string[]; authorizationApplied?: boolean };
+    const synced = revocations.length
+      ? await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshot, PROJECT_CONTROL_TIMEOUT_MS)
+      : await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshot);
+    if (modern && synced?.authorizationApplied !== true) throw new Error('Worker 未确认权限同步');
+    if (!precise && revocations.length && !Array.isArray(synced?.authorizedDirs)) throw new Error('旧 Worker 未确认授权目录');
+    if (!precise) await this.reconcileLegacyProjectRevocations(nodeId, socket, revocations);
+    return current();
   }
 
   /** 升级后只承接可核对的历史活跃快照，无主会话以中断收口。 */
@@ -1267,26 +1318,20 @@ export class WorkerHub {
 
   /** 恢复阶段保留 RPC 连通，只暂停自动队列派发。 */
   private async reconcileWorkerConnection(socket: WebSocket): Promise<void> {
-    if (this.socket !== socket) return;
+    if (this.socket !== socket || socket.readyState !== 1) return;
     this.reconcilingSocket = socket;
     this.activeReconcileSocket = socket;
     try {
-      if (this.legacyRevocationSockets.has(socket) && this.nodeId) {
+      if (this.authorizationPendingSockets.has(socket) && this.nodeId) {
         const nodeId = this.nodeId;
         const ready = await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
-          const pending = await listProjectRevocations(this.dbContext, nodeId);
-          // 撤权可能在白名单同步后关闭这条旧连接。关闭中的连接不能确认更新的目录撤销。
-          if (this.captureCodeControlConnection()?.identity !== socket) return false;
-          if (pending.some(({ stops }) => stops.some(({ needsAck }) => needsAck))) {
-            this.sendRevokedSessionStops(socket, pending);
-            return false;
-          }
-          for (const { projectId } of pending) await confirmProjectRevocation(this.dbContext, nodeId, projectId);
-          return true;
+          const synced = await this.syncCodeAuthorization(nodeId, socket);
+          if (synced) this.authorizationPendingSockets.delete(socket);
+          return synced;
         });
         if (!ready) return;
-        this.legacyRevocationSockets.delete(socket);
       }
+      if (this.socket !== socket || !this.isOnline()) return;
       await this.hooks.onWorkerOnline?.();
     } catch (err) {
       this.logger.warn(
@@ -1298,6 +1343,10 @@ export class WorkerHub {
       if (this.activeReconcileSocket === socket) this.activeReconcileSocket = null;
     }
     if (this.socket !== socket) return;
+    if (this.authorizationPendingSockets.has(socket)) {
+      setImmediate(() => this.retryWorkerReconcile());
+      return;
+    }
     if (this.reconcilingSocket === socket) this.reconcilingSocket = null;
     if (this.socket === socket && this.isOnline()) {
       await this.hooks.onWorkerDispatchReady?.().catch((err) => {
@@ -1812,7 +1861,7 @@ export class WorkerHub {
       const session = await this.lockDispatchSession(tx, sessionId, socket);
       if (!session) {
         const stopEpoch = payload.stopEpoch === undefined ? null : readDispatchVersion(payload.stopEpoch);
-        if (legacyAbort && this.nodeId && socket === this.socket && (payload.stopEpoch === undefined || stopEpoch)) {
+        if (legacyAbort && this.nodeId && socket && socket === this.socket && (payload.stopEpoch === undefined || stopEpoch)) {
           await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, runId);
         }
         return;

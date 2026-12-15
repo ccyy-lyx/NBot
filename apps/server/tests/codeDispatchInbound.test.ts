@@ -396,29 +396,80 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
     }
   });
 
-  it('子任务接收查询一直无回包，期限届满立即结束编排和父等待', async () => {
+  it.each(['online', 'restart', 'notice-error'] as const)('子任务接收过期按批次汇总（%s）', async (scenario) => {
     const h = await fixture(true, true);
     try {
       const parent = await h.session('running');
       const orchestrator = h.bundle.subagentOrchestrator;
       const child = await orchestrator.createDelegatedTask({ parentSessionId: parent, prompt: 'unknown receipt',
         permissionMode: 'readonly', idempotencyKey: 'no-receipt' });
+      const sibling = await orchestrator.createDelegatedTask({ parentSessionId: parent, prompt: 'sibling result',
+        permissionMode: 'readonly', idempotencyKey: 'sibling' });
       await orchestrator.dispatchReadyChildren(parent);
       await h.db.query(`UPDATE code_sessions SET status='waiting_subagent' WHERE id=$1`, [parent]);
       const dispatched = () => h.frames.filter((f) => f.type === 'code.run_turn' && f.payload?.sessionId === child.childSessionId);
       await vi.waitFor(() => expect(dispatched()).toHaveLength(1));
+      const siblingTurn = h.frames.find((f) => f.type === 'code.run_turn' && f.payload?.sessionId === sibling.childSessionId)!;
+      expect(siblingTurn).toBeDefined();
+      const siblingRunId = randomUUID();
+      await h.stream({ sessionId: sibling.childSessionId, clientMsgId: siblingTurn.payload!.clientMsgId,
+        dispatchSeq: siblingTurn.payload!.dispatchSeq, runId: siblingRunId, kind: 'text', content: '同批兄弟结果' });
       const now = Date.now();
       await h.bundle.codeSendDispatcher.reconcileSweep(now + 100_000);
       await vi.waitFor(() => expect(h.frames.filter((f) => f.type === 'code.queue_receipt_probe' && f.payload?.sessionId === child.childSessionId)).toHaveLength(1));
       expect((await orchestrator.listSubagents(parent))[0].status).toBe('running');
-      await h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000);
-      expect((await orchestrator.listSubagents(parent))[0]).toMatchObject({ id: child.run.id, status: 'interrupted_offline' });
-      expect(await h.db.query('SELECT status FROM code_sessions WHERE id=$1', [parent])).toEqual([{ status: 'failed' }]);
+      if (scenario === 'restart') {
+        const disconnect = vi.spyOn(orchestrator, 'onSessionDispatchInterrupted').mockRejectedValueOnce(new Error('fixture: Hub exited after sealing input'));
+        await expect(h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000)).rejects.toThrow(/Hub exited/);
+        disconnect.mockRestore();
+        expect((await orchestrator.listSubagents(parent)).find(({ id }) => id === child.run.id)?.status).toBe('running');
+        // 迟到的离线钩子和通用超时扫描都必须把已封口的输入交给精确对账。
+        await h.db.query(`UPDATE code_subagent_runs SET started_at=NOW()-INTERVAL '31 minutes' WHERE id=$1`, [child.run.id]);
+        await Promise.all([orchestrator.onWorkerOffline(h.nodeId), orchestrator.expireTimedOutRuns()]);
+        expect((await orchestrator.listSubagents(parent)).find(({ id }) => id === child.run.id)?.status).toBe('running');
+        expect(await h.db.query('SELECT status FROM code_sessions WHERE id=$1', [parent])).toEqual([{ status: 'waiting_subagent' }]);
+        await Promise.all([orchestrator.reconcile(false), orchestrator.reconcileDispatches()]);
+      } else if (scenario === 'notice-error') {
+        const transaction = h.db.withTransaction.bind(h.db);
+        let failed = false;
+        const spy = vi.spyOn(h.db, 'withTransaction').mockImplementation((work) => transaction((tx) => work({
+          ...tx, query: async (sql, args) => {
+            if (!failed && args?.some((arg) => typeof arg === 'string' && arg.startsWith(`subagent-notice:${child.run.id}:`))) {
+              failed = true;
+              throw new Error('fixture: parent notice insert failed');
+            }
+            return tx.query(sql, args);
+          },
+        })));
+        await expect(h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000)).rejects.toThrow(/parent notice insert failed/);
+        spy.mockRestore();
+        expect((await orchestrator.listSubagents(parent)).find(({ id }) => id === child.run.id)?.status).toBe('running');
+        await Promise.all([orchestrator.reconcileDispatches(), orchestrator.reconcileDispatches()]);
+      } else {
+        await h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000);
+      }
+      expect((await orchestrator.listSubagents(parent)).find(({ id }) => id === child.run.id))
+        .toMatchObject({ status: 'interrupted_offline', awaited: true });
+      expect(await h.db.query('SELECT status FROM code_sessions WHERE id=$1', [parent])).toEqual([{ status: 'waiting_subagent' }]);
       expect(await h.db.query('SELECT content FROM code_messages WHERE code_session_id=$1 AND sender_type=$2', [parent, 'system']))
         .toContainEqual({ content: expect.stringContaining('接收对账已到期，子任务执行结果未知') });
       expect(await h.db.query(`SELECT dispatch_close_reason FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`,
         [child.childSessionId, `subagent-run:${child.run.id}`])).toEqual([{ dispatch_close_reason: 'interrupted' }]);
       await h.bundle.codeSendDispatcher.reconcileSweep(now + 200_000);
+      expect(dispatched()).toHaveLength(1);
+      await Promise.all([
+        h.stream({ sessionId: sibling.childSessionId, clientMsgId: siblingTurn.payload!.clientMsgId,
+          dispatchSeq: siblingTurn.payload!.dispatchSeq, runId: siblingRunId, kind: 'done', content: '同批兄弟结果' }),
+        orchestrator.reconcileDispatches(),
+      ]);
+      await vi.waitFor(() => expect(h.frames.filter((f) => f.type === 'code.run_turn' &&
+        f.payload?.sessionId === parent && String(f.payload.clientMsgId).startsWith('subagent-wake:'))).toHaveLength(1));
+      const summary = await h.db.query<{ content: string }>(`SELECT content FROM code_messages WHERE code_session_id=$1
+        AND sender_type='system' AND client_msg_id LIKE 'subagent-wake:%'`, [parent]);
+      expect(summary).toHaveLength(1);
+      expect(summary[0].content).toContain('接收对账已到期，子任务执行结果未知');
+      expect(summary[0].content).toContain('同批兄弟结果');
+      expect((await orchestrator.listSubagents(parent)).map(({ awaited }) => awaited)).toEqual([false, false]);
       expect(dispatched()).toHaveLength(1);
     } finally {
       await h.close();
@@ -684,7 +735,7 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
     }
   });
 
-  it('旧协议重连先同步目录，精确中止终态才能解除项目撤权门禁', async () => {
+  it('旧协议重连先同步目录，待停确认只约束撤权项目', async () => {
     const h = await fixture(false);
     const directoryAck = barrier();
     try {
@@ -693,6 +744,10 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
       const runId = 'legacy-revoke-run';
       expect((await h.post(`sessions/${sessionId}/messages`, { content: 'old', clientMsgId })).statusCode).toBe(201);
       await h.stream({ sessionId, clientMsgId, runId, kind: 'text', content: '旧轮' });
+      const keep = await h.post('projects', { name: 'retained', absPath: path.join(testHome, 'other-project') });
+      const survivor = async () => (await h.post('sessions', { projectId: keep.json().data.id, agentId: 'codex' })).json().data.id as string;
+      const direct = await survivor();
+      const queued = await survivor();
       const response = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
       expect(response.statusCode).toBe(200);
       expect(response.json().data).toEqual({ deletedId: h.projectId, workerCleanupPending: true });
@@ -705,23 +760,69 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
       });
       await h.connect(undefined, { nodeKey: 'legacy-revoke', ready: false });
       await vi.waitFor(() => expect(h.frames.slice(reconnectFrames)).toEqual(expect.arrayContaining([
-        expect.objectContaining({ method: 'projects.sync_dirs', params: expect.objectContaining({ authorizedDirs: [] }) }),
-        expect.objectContaining({ type: 'code.abort_session', payload: { sessionId, runId, stopEpoch: '1' } }),
+        expect.objectContaining({ method: 'projects.sync_dirs', params: expect.objectContaining({ authorizedDirs: [path.join(testHome, 'other-project')] }) }),
       ])));
       expect(h.workerHub.isRunDispatchReady()).toBe(false);
+      expect((await h.post(`sessions/${queued}/send-queue`, { content: 'queue', clientMsgId: 'retained-queue' })).statusCode).toBe(201);
+      expect(h.frames.filter((f) => f.type === 'code.run_turn' && f.payload?.sessionId === queued)).toEqual([]);
       h.send('code.stream', { sessionId, clientMsgId, runId: 'unrelated-run', kind: 'aborted', eventId: 'unrelated-abort' });
       directoryAck.resolve();
-      await vi.waitFor(() => expect(h.frames.slice(reconnectFrames).filter((frame) => frame.type === 'code.abort_session')).toHaveLength(2));
+      await vi.waitFor(() => expect(h.workerHub.isRunDispatchReady()).toBe(true));
       expect(await listProjectRevocations(h.db, h.nodeId)).toMatchObject([{ stops: [{ runId, needsAck: true }] }]);
-      expect(h.workerHub.isRunDispatchReady()).toBe(false);
+      expect((await h.post(`sessions/${direct}/messages`, { content: 'direct', clientMsgId: 'retained-direct' })).statusCode).toBe(201);
+      for (const id of [direct, queued]) {
+        await vi.waitFor(() => expect(h.frames.filter((f) => f.type === 'code.run_turn' && f.payload?.sessionId === id)).toHaveLength(1));
+        const frame = h.frames.find((f) => f.type === 'code.run_turn' && f.payload?.sessionId === id)!;
+        const work = { sessionId: id, clientMsgId: frame.payload!.clientMsgId, leaseToken: frame.payload!.leaseToken, runId: randomUUID() };
+        h.send('code.queue_ack', work);
+        await h.stream({ ...work, kind: 'done', content: '已完成' });
+      }
+      expect(await h.db.query('SELECT status FROM code_send_queue WHERE code_session_id=$1', [queued])).toEqual([{ status: 'sent' }]);
+      expect(await listProjectRevocations(h.db, h.nodeId)).toHaveLength(1);
       h.send('code.stream', { sessionId, clientMsgId, runId, kind: 'aborted', eventId: 'legacy-revocation-aborted' });
       await vi.waitFor(async () => {
-        h.workerHub.retryWorkerReconcile();
+        await h.workerHub.retryProjectRevocations();
         expect(await listProjectRevocations(h.db, h.nodeId)).toEqual([]);
         expect(h.workerHub.isRunDispatchReady()).toBe(true);
       });
     } finally {
       directoryAck.resolve();
+      await h.close();
+    }
+  });
+
+  it.each(['reconnect', 'periodic'] as const)('旧连接先回中止时仍需确认撤权目录（%s）', async (scenario) => {
+    const h = await fixture(false);
+    const sync = barrier();
+    try {
+      const id = await h.session();
+      const runId = 'legacy-early-stop';
+      const clientMsgId = 'early-revoke';
+      expect((await h.post(`sessions/${id}/messages`, { content: 'old work', clientMsgId })).statusCode).toBe(201);
+      await h.stream({ sessionId: id, clientMsgId, runId, kind: 'text', content: '已启动' });
+      const socket = h.workerHub.captureCodeDispatchConnection()!.identity as WebSocket;
+      const close = vi.spyOn(socket, 'close').mockImplementationOnce(() => socket);
+      const response = await h.bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers });
+      expect(response.json().data).toEqual({ deletedId: h.projectId, workerCleanupPending: true });
+      h.send('code.stream', { sessionId: id, clientMsgId, runId, kind: 'aborted', eventId: 'early-stop-ack' });
+      await vi.waitFor(async () => expect(await listProjectRevocations(h.db, h.nodeId)).toEqual([{ projectId: h.projectId, stops: [] }]));
+      close.mockRestore();
+      h.rpcHandlers.set('projects.sync_dirs', async (params) => {
+        await sync.promise;
+        return { authorizedDirs: params.authorizedDirs };
+      });
+      if (scenario === 'reconnect') await h.disconnect();
+      const confirmed = scenario === 'reconnect' ? h.connect() : h.workerHub.retryProjectRevocations();
+      await vi.waitFor(() => expect(h.frames.filter((f) => f.method === 'projects.sync_dirs')).toHaveLength(2));
+      expect(await listProjectRevocations(h.db, h.nodeId)).toHaveLength(1);
+      sync.resolve();
+      await confirmed;
+      await vi.waitFor(async () => {
+        expect(await listProjectRevocations(h.db, h.nodeId)).toEqual([]);
+        expect(h.workerHub.isRunDispatchReady()).toBe(true);
+      });
+    } finally {
+      sync.resolve();
       await h.close();
     }
   });

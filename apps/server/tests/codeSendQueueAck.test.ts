@@ -18,7 +18,10 @@ import {
 } from '@nbot/worker';
 import type WebSocket from 'ws';
 import { createApp } from '../src/app.js';
-import { listProjectRevocations } from '../src/services/codeProjectRevocations.js';
+import { listProjectRevocations, recordProjectRevocation } from '../src/services/codeProjectRevocations.js';
+import { createSessionWorktree } from '../src/services/codeWorktree.js';
+import * as dispatchState from '../src/services/codeDispatchState.js';
+import * as worktreeManager from '../../../packages/worker/src/runtime/worktreeManager.js';
 import * as llmClient from '../src/services/llmClient.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
@@ -52,15 +55,20 @@ describe('M1 S14 发送队列 Worker 回执', () => {
     fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
   });
   it.each(['queue', 'stop', 'revoke', 'replay-revoke', 'replay-revoke-disconnected', 'replay-downgrade',
-    'online-isolation', 'offline-recovery-stop', 'legacy-queue'] as const)('真实 Worker 核对队首、停止与授权交错（%s）', async (scenario) => {
+    'online-isolation', 'offline-recovery-stop', 'legacy-queue', 'revoke-alias', 'retain-alias', 'retain-local-read',
+    'permission-race', 'slow-worktree-revocation', 'grant-retry', 'lost-worktree-reply', 'worktree-disconnect',
+    'revocation-batches'] as const)('真实 Worker 核对队首、停止与授权交错（%s）', async (scenario) => {
     expect(process.env.NBOT_HOME).toBe(path.join(tmpBase, 'home'));
     const demoRepo = path.join(tmpBase, 'demo-repo');
     const readOnlyDir = path.join(tmpBase, 'read-only');
     const readOnlyFile = path.join(readOnlyDir, 'notes.txt');
     const executionMarker = path.join(demoRepo, 'executed');
     const projectFile = path.join(demoRepo, 'project.txt');
+    const aliasScenarios = ['revoke-alias', 'retain-alias', 'retain-local-read'];
+    const projectPath = aliasScenarios.includes(scenario) ? path.join(tmpBase, 'project-link') : demoRepo;
     fs.mkdirSync(demoRepo, { recursive: true });
     fs.mkdirSync(readOnlyDir, { recursive: true });
+    if (projectPath !== demoRepo) fs.symlinkSync(demoRepo, projectPath, process.platform === 'win32' ? 'junction' : 'dir');
     fs.writeFileSync(readOnlyFile, 'fixture read-only notes');
     fs.writeFileSync(projectFile, 'fixture project notes');
     const workerToken = randomUUID();
@@ -77,6 +85,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
     const preparation = barrier();
     const registering = barrier();
     const replay = barrier();
+    const control = barrier();
     let openCalls = 0;
     const openedDirectories: string[] = [];
     let executions = 0;
@@ -158,7 +167,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
         workerToken,
         nodeKey: 'primary-pc',
         authorizedDirs: [],
-        readOnlyDirs: [readOnlyDir],
+        readOnlyDirs: scenario === 'retain-local-read' ? [readOnlyDir, demoRepo] : [readOnlyDir],
         runtimes: [mockRuntime],
         adapterOverrides: adapters,
         reconnectBaseDelayMs: 25,
@@ -194,13 +203,53 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       await readLocalNotes();
       await readInChat?.();
       expect(workerRuntime.client.pathGuard.isPathAuthorized(readOnlyFile)).toBe(false);
-      const projectRes = await bundle.app.inject({ method: 'POST', url: '/api/v1/code/projects',
-        headers: auth, payload: { name: 'demo', absPath: demoRepo } });
+      const addProject = (absPath: string) => bundle.app.inject({ method: 'POST', url: '/api/v1/code/projects',
+        headers: auth, payload: { name: 'demo', absPath } });
+      if (scenario === 'grant-retry') {
+        const call = bundle.workerHub.callWorkerRpc.bind(bundle.workerHub);
+        const failed = vi.spyOn(bundle.workerHub, 'callWorkerRpc').mockImplementationOnce(async (method) => {
+          expect(method).toBe('projects.add_dir');
+          throw new Error('fixture: directory not applied');
+        });
+        expect((await addProject(demoRepo)).statusCode).toBe(201);
+        expect(failed).toHaveBeenCalledTimes(1);
+        failed.mockImplementation(call);
+        await waitFor(async () => bundle.workerHub.isRunDispatchReady() &&
+          bundle.workerHub.captureCodeDispatchConnection()?.identity !== registered.identity ? true : null);
+        expect(bundle.workerHub.captureCodeDispatchConnection()?.nodeId).toBe(registered.nodeId);
+        expect(workerRuntime.client.pathGuard.isPathAuthorized(projectFile)).toBe(true);
+        expect(await bundle.workerHub.callWorkerRpc('chat.read_file', { path: projectFile })).toMatchObject({ content: 'fixture project notes' });
+        return;
+      }
+      const projectRes = await addProject(projectPath);
       expect(projectRes.statusCode).toBe(201);
       expect(projectRes.json().data.workerNodeId).toBe(registered.nodeId);
       expect(await bundle.workerHub.callWorkerRpc('chat.read_file', { path: projectFile })).toMatchObject({ content: 'fixture project notes' });
       const projectId = projectRes.json().data.id as string;
       await readInChat?.();
+      const revokeProject = (id = projectId) => bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${id}`, headers: auth });
+      const readRevocation = () => bundle.app.inject({ method: 'GET', url: `/api/v1/code/projects/${projectId}/revocation`, headers: auth });
+
+      if (aliasScenarios.includes(scenario)) {
+        if (scenario === 'retain-alias') {
+          const otherAlias = path.join(tmpBase, 'retained-link');
+          fs.symlinkSync(demoRepo, otherAlias, process.platform === 'win32' ? 'junction' : 'dir');
+          expect((await addProject(otherAlias)).statusCode).toBe(201);
+        } else if (scenario === 'revoke-alias') {
+          // 链接先消失时，按撤权时解析旧路径同样找不到已经授权的真实根。
+          fs.unlinkSync(projectPath);
+        }
+        expect((await revokeProject()).json().data).toEqual({ deletedId: projectId });
+        expect(workerRuntime.client.pathGuard.isPathAuthorized(projectFile)).toBe(scenario === 'retain-alias');
+        if (scenario === 'revoke-alias') {
+          await expect(bundle.workerHub.callWorkerRpc('chat.read_file', { path: projectFile })).rejects.toThrow(/路径安全拦截/);
+        } else {
+          expect(await bundle.workerHub.callWorkerRpc('chat.read_file', { path: projectFile })).toMatchObject({ content: 'fixture project notes' });
+        }
+        expect((await readRevocation()).json().data).toEqual({ deleted: true, workerCleanupPending: false });
+        expect(executions).toBe(0);
+        return;
+      }
 
       const sessionRes = await bundle.app.inject({
         method: 'POST',
@@ -217,6 +266,140 @@ describe('M1 S14 发送队列 Worker 回执', () => {
         const current = bundle.workerHub.captureCodeDispatchConnection();
         return current && current.identity !== previous && bundle.workerHub.isRunDispatchReady() ? current : null;
       });
+
+      if (scenario === 'permission-race') {
+        const childRes = await bundle.app.inject({ method: 'POST', url: '/api/v1/code/sessions', headers: auth,
+          payload: { projectId, agentId: 'codex', permissionMode: 'approval' } });
+        const child = childRes.json().data.id as string;
+        await bundle.dbContext.query('UPDATE code_sessions SET parent_session_id=$1 WHERE id=$2', [sessionId, child]);
+        const reached = barrier();
+        const enter = dispatchState.withCodeNodeAuthorization;
+        vi.spyOn(dispatchState, 'withCodeNodeAuthorization').mockImplementationOnce(async (db, node, work) => {
+          reached.release();
+          await control.promise;
+          return enter(db, node, work);
+        });
+        const frames = vi.spyOn(bundle.workerHub, 'sendToWorker');
+        const patch = (id: string, permissionMode: string) => bundle.app.inject({ method: 'PATCH',
+          url: `/api/v1/code/sessions/${id}/settings`, headers: auth, payload: { permissionMode } });
+        const childPatch = patch(child, 'approval');
+        await reached.promise;
+        expect((await patch(sessionId, 'readonly')).statusCode).toBe(200);
+        control.release();
+        expect((await childPatch).statusCode).toBe(409);
+        expect(await bundle.dbContext.query('SELECT effective_permission_mode AS mode FROM code_sessions WHERE id=$1', [child]))
+          .toEqual([{ mode: 'readonly' }]);
+        const modes = (workerRuntime.client as unknown as { sessionPermissionModes: Map<string, string> }).sessionPermissionModes;
+        await vi.waitFor(() => expect(modes.get(child)).toBe('readonly'));
+        expect(frames.mock.calls.filter(([type, payload]) => type === 'code.session_settings' && payload.sessionId === child)
+          .map(([, payload]) => payload.permissionMode)).toEqual(['readonly']);
+        expect((await patch(child, 'readonly')).json().data.permissionMode).toBe('readonly');
+        return;
+      }
+
+      if (scenario === 'revocation-batches') {
+        const call = bundle.workerHub.callWorkerRpc.bind(bundle.workerHub);
+        const paused = barrier();
+        const ids = Array.from({ length: 5 }, () => randomUUID()).sort();
+        const stops = Array.from({ length: 18 }, () => ({ sessionId: randomUUID(), stopEpoch: '1', runId: null, needsAck: true }));
+        for (const [index, id] of ids.entries()) await recordProjectRevocation(bundle.dbContext, registered.nodeId, {
+          projectId: id, stops: index === 0 ? stops : [],
+        });
+        const sent: Array<{ projectId: string; stops: unknown[] }> = [];
+        const writes = vi.spyOn(fs.promises, 'rename');
+        vi.spyOn(bundle.workerHub, 'callWorkerRpc').mockImplementation(async (method, params, timeout) => {
+          if (method === 'projects.revoke') {
+            sent.push({ projectId: params.projectId as string, stops: params.stops as unknown[] });
+            if (sent.length === 2) {
+              paused.release();
+              await control.promise;
+            }
+          }
+          return call(method, params, timeout);
+        });
+        (registered.identity as WebSocket).terminate();
+        await paused.promise;
+        const pending = await listProjectRevocations(bundle.dbContext, registered.nodeId);
+        expect(pending.find((item) => item.projectId === ids[0])?.stops).toHaveLength(2);
+        expect(bundle.workerHub.isRunDispatchReady()).toBe(false);
+        control.release();
+        await reconnect(registered.identity);
+        expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toEqual([]);
+        expect(sent.filter((item) => item.projectId === ids[0]).map((item) => item.stops.length)).toEqual([16, 2]);
+        expect(new Set(sent.map((item) => item.projectId))).toEqual(new Set(ids));
+        expect(writes.mock.calls.filter(([, destination]) => String(destination).endsWith('dispatch-receipts.json'))).toHaveLength(4);
+        return;
+      }
+
+      if (['slow-worktree-revocation', 'lost-worktree-reply', 'worktree-disconnect'].includes(scenario)) {
+        execFileSync('git', ['init', '-q', '-b', 'fixture', demoRepo], { windowsHide: true });
+        execFileSync('git', ['-C', demoRepo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+          '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'fixture'], { windowsHide: true });
+        const prepared = barrier();
+        const other = path.join(tmpBase, 'unrelated');
+        fs.mkdirSync(other);
+        const otherProject = (await addProject(other)).json().data.id as string;
+        const call = bundle.workerHub.callWorkerRpc.bind(bundle.workerHub);
+        const create = worktreeManager.createWorktree;
+        let directory = '';
+        let branch = '';
+        const open = vi.spyOn(worktreeManager, 'createWorktree').mockImplementationOnce(async (input) => {
+          const result = await create(input);
+          expect(result.ok).toBe(true);
+          directory = result.path!;
+          branch = result.branch!;
+          if (scenario === 'worktree-disconnect') {
+            prepared.release();
+            await control.promise;
+          }
+          return result;
+        });
+        const intercept = vi.spyOn(bundle.workerHub, 'callWorkerRpc').mockImplementation(async (method, params, timeout) => {
+          if (method === 'worktree.create' && scenario === 'slow-worktree-revocation') {
+            prepared.release();
+            await control.promise;
+          }
+          const response = await call(method, params, timeout);
+          if (method === 'worktree.create' && scenario === 'lost-worktree-reply') throw new Error('fixture: lost creation reply');
+          return response;
+        });
+        const request = () => createSessionWorktree({ db: bundle.dbContext, workerHub: bundle.workerHub, sessionId, repoPath: demoRepo });
+        if (scenario === 'slow-worktree-revocation') {
+          const creating = bundle.app.inject({ method: 'POST', url: '/api/v1/code/sessions', headers: auth,
+            payload: { projectId, agentId: 'codex', worktree: true } });
+          await prepared.promise;
+          const before = Date.now();
+          try {
+            expect((await revokeProject(otherProject)).json().data).toEqual({ deletedId: otherProject });
+            expect(Date.now() - before).toBeLessThan(5000);
+            expect(open).not.toHaveBeenCalled();
+          } finally { control.release(); }
+          const created = await creating;
+          expect(created.statusCode).toBe(201);
+          expect(created.json().data.worktreeStatus).toBe('ready');
+        } else {
+          const creating = request();
+          if (scenario === 'worktree-disconnect') {
+            await prepared.promise;
+            (registered.identity as WebSocket).terminate();
+            await reconnect(registered.identity);
+            control.release();
+            await vi.waitFor(() => {
+              expect(fs.existsSync(directory)).toBe(false);
+              expect(execFileSync('git', ['-C', demoRepo, 'branch', '--list', branch], { encoding: 'utf8' }).trim()).toBe('');
+            }, { timeout: 5000 });
+          }
+          expect(await creating).toMatchObject({ status: 'failed' });
+          expect(await bundle.dbContext.query('SELECT worktree_base_path AS repo FROM code_sessions WHERE id=$1', [sessionId]))
+            .toEqual([{ repo: demoRepo }]);
+          intercept.mockRestore();
+          const retried = await request();
+          expect(retried).toMatchObject({ status: 'ready', path: directory, created: scenario === 'worktree-disconnect' });
+          expect(workerRuntime.client.pathGuard.isPathAuthorized(directory)).toBe(true);
+          expect(open).toHaveBeenCalledTimes(2);
+        }
+        return;
+      }
 
       if (scenario === 'legacy-queue') {
         await bundle.dbContext.query(`UPDATE code_sessions SET status='interrupted_offline' WHERE id=$1`, [sessionId]);
@@ -393,7 +576,9 @@ describe('M1 S14 发送队列 Worker 回执', () => {
           expect(workerRpc.mock.calls).toEqual([]);
           preparation.release();
         } else {
-          const revoke = bundle.app.inject({ method: 'DELETE', url: `/api/v1/code/projects/${projectId}`, headers: auth });
+          await bundle.dbContext.query(`INSERT INTO code_sessions (project_id,agent_id,title,status)
+            SELECT $1,'codex','history ' || n,'idle' FROM generate_series(1, 24) n`, [projectId]);
+          const revoke = revokeProject();
           await vi.waitFor(() => expect(workerRuntime!.client.pathGuard.isPathAuthorized(demoRepo)).toBe(false));
           expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toMatchObject([{ projectId,
             stops: [{ sessionId, stopEpoch: '1', runId: row.run_id, needsAck: true }] }]);
@@ -404,6 +589,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
             const changed = await revoke;
             expect(changed.statusCode).toBe(200);
             expect(changed.json().data).toEqual({ deletedId: projectId, workerCleanupPending: true });
+            expect((await readRevocation()).json().data).toEqual({ deleted: true, workerCleanupPending: true });
             expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toHaveLength(1);
             replay.release();
             await vi.waitFor(() => expect(workerRpc.mock.calls.filter(([method]) => method === 'projects.revoke')).toHaveLength(2));
@@ -433,6 +619,7 @@ describe('M1 S14 发送队列 Worker 回执', () => {
       expect(executions).toBe(0);
       expect(fs.existsSync(executionMarker)).toBe(false);
     } finally {
+      control.release();
       preparation.release();
       replay.release();
       vi.restoreAllMocks();

@@ -77,7 +77,7 @@ import {
   toRecoveryDto,
 } from '../services/codeRecovery.js';
 import { createSessionWorktree } from '../services/codeWorktree.js';
-import { findProjectRevocationNode, recordProjectRevocation } from '../services/codeProjectRevocations.js';
+import { findProjectRevocationNode, PROJECT_REVOCATIONS_KEY, recordProjectRevocation } from '../services/codeProjectRevocations.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
@@ -995,7 +995,7 @@ export function registerCodeRoutes(
         );
         if (existing) {
           if (existing.worker_node_id === registeredNodeId) {
-            await workerHub.grantProjectDirectory(registeredNodeId, existing.abs_path).catch(() => undefined);
+            await workerHub.grantProjectDirectory(registeredNodeId, existing.abs_path);
           }
           return { row: existing, created: false };
         }
@@ -1003,7 +1003,7 @@ export function registerCodeRoutes(
           `INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1, $2, $3)
            RETURNING id, worker_node_id, name, abs_path, created_at`, [registeredNodeId, body.name, body.absPath]
         );
-        await workerHub.grantProjectDirectory(registeredNodeId, inserted.abs_path).catch(() => undefined);
+        await workerHub.grantProjectDirectory(registeredNodeId, inserted.abs_path);
         return { row: inserted, created: true };
       });
 
@@ -1019,6 +1019,15 @@ export function registerCodeRoutes(
     }
   );
 
+  /** DELETE 响应丢失时，按项目 ID 查询全安装的授权和待确认状态。 */
+  app.get('/api/v1/code/projects/:id/revocation', { preHandler: [guards.requireOwner] }, async (request) => {
+    const id = UuidSchema.parse((request.params as { id: string }).id);
+    const [status] = await dbContext.query<{ authorized: boolean; worker_cleanup_pending: boolean }>(
+      `SELECT EXISTS(SELECT 1 FROM authorized_projects WHERE id=$1::uuid) AS authorized,
+        EXISTS(SELECT 1 FROM worker_nodes WHERE (agents_status->'${PROJECT_REVOCATIONS_KEY}') ? ($1::uuid)::text) AS worker_cleanup_pending`, [id]);
+    return createSuccess({ deleted: !status.authorized, workerCleanupPending: status.worker_cleanup_pending });
+  });
+
   // 3. 取消授权本地项目目录（仅主人）：先中止该项目全部在途会话与待审批，再同步收紧本机 PathGuard 白名单
   app.delete(
     '/api/v1/code/projects/:id',
@@ -1026,49 +1035,54 @@ export function registerCodeRoutes(
     async (request) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-      const [project] = await dbContext.query<{ worker_node_id: string; abs_path: string }>(
-        'SELECT worker_node_id, abs_path FROM authorized_projects WHERE id=$1', [id]);
+      const [project] = await dbContext.query<{ worker_node_id: string }>(
+        'SELECT worker_node_id FROM authorized_projects WHERE id=$1', [id]);
       const nodeId = project?.worker_node_id ?? await findProjectRevocationNode(dbContext, id);
       if (!nodeId) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND, message: `Authorized project ${id} not found`, userMessage: '未找到该授权项目目录' });
-      const { stopped, confirmed } = await withCodeNodeAuthorization(dbContext, nodeId, async () => {
-        const stopped = await withCodeSessionDispatch(dbContext, `project:${id}`, async () => {
-          if (!project) return [];
-          const readSessions = () => dbContext.query<{ id: string; worktree_path: string | null }>(
-            'SELECT id, worktree_path FROM code_sessions WHERE project_id=$1 ORDER BY id', [id]);
-          for (;;) {
-            const ordered = (await readSessions()).map(({ id: sessionId }) => sessionId);
-            const result = await withCodeSessionDispatches(dbContext, ordered, async () => {
-              // 与父会话派生共享锁序。先拿到整个项目的会话门，再写撤权与级联删除。
-              const sessions = await readSessions();
-              if (sessions.some((session) => !ordered.includes(session.id))) return null;
-              return dbContext.withTransaction(async (tx) => {
-                const stopped: CodeStopResult[] = [];
-                const directories = new Set([project.abs_path]);
-                for (const sessionId of ordered) await lockCodeDispatchSlot(tx, sessionId);
-                for (const { id: sessionId, worktree_path } of sessions) {
-                  if (worktree_path) directories.add(worktree_path);
-                  const stop = await writeCodeDispatchStop(tx, sessionId, true);
-                  if (stop) stopped.push(stop);
-                }
-                const [deleted] = await tx.query('DELETE FROM authorized_projects WHERE id=$1 RETURNING id', [id]);
-                if (deleted) await recordProjectRevocation(tx, nodeId, {
-                  projectId: id, directories: [...directories],
-                  stops: stopped.map(({ sessionId, epoch, runId, needsAck }) => ({ sessionId, stopEpoch: epoch, runId, needsAck })),
-                });
-                return stopped;
+      const revoke = async (): Promise<CodeStopResult[]> => {
+        if (!project) return [];
+        const readSessions = () => dbContext.query<{ id: string }>('SELECT id FROM code_sessions WHERE project_id=$1 ORDER BY id', [id]);
+        for (;;) {
+          const ordered = new Set((await readSessions()).map(({ id: sessionId }) => sessionId));
+          const result = await withCodeSessionDispatches(dbContext, [...ordered], async () => {
+            // 与父会话派生共享锁序。先拿到整个项目的会话门，再写撤权与级联删除。
+            if ((await readSessions()).some((session) => !ordered.has(session.id))) return null;
+            return dbContext.withTransaction(async (tx) => {
+              const stopped: CodeStopResult[] = [];
+              await tx.query('SELECT id FROM code_sessions WHERE project_id=$1 ORDER BY id FOR UPDATE', [id]);
+              const active = await tx.query<{ id: string; recovered: boolean }>(`SELECT s.id, s.recovery_status='recovered' AS recovered
+                FROM code_sessions s WHERE s.project_id=$1 AND (
+                s.status IN ('running','waiting_approval','waiting_question','waiting_subagent') OR s.recovery_status IN ('recovering','recovered') OR
+                s.provider_meta->'${RECOVERY_DISPATCH_KEY}'->>'state'='call_pending' OR s.active_run_id IS NOT NULL OR
+                s.active_dispatch_client_msg_id IS NOT NULL OR s.dispatch_stop_epoch > COALESCE(s.dispatch_stop_ack_epoch,0) OR
+                EXISTS (SELECT 1 FROM code_send_queue q WHERE q.code_session_id=s.id AND q.status='sending') OR
+                EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id=s.id AND a.status='pending') OR
+                EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id=s.id AND q.status='pending')) ORDER BY s.id`, [id]);
+              for (const { id: sessionId, recovered } of active) {
+                const stop = await writeCodeDispatchStop(tx, sessionId, true, recovered);
+                if (stop) stopped.push(stop);
+              }
+              const [deleted] = await tx.query('DELETE FROM authorized_projects WHERE id=$1 RETURNING id', [id]);
+              if (deleted) await recordProjectRevocation(tx, nodeId, {
+                projectId: id,
+                stops: stopped.filter(({ needsAck }) => needsAck).map(({ sessionId, epoch, runId, needsAck }) => ({ sessionId, stopEpoch: epoch, runId, needsAck })),
               });
+              return stopped;
             });
-            if (result) return result;
-          }
-        });
-        const confirmed = await workerHub.reconcileProjectRevocation(nodeId, id).catch(() => false);
-        return { stopped, confirmed };
-      });
+          });
+          if (result) return result;
+        }
+      };
+      const { stopped, confirmed } = await withCodeSessionDispatch(dbContext, `project:${id}`, () =>
+        withCodeNodeAuthorization(dbContext, nodeId, async () => {
+          const stopped = await revoke();
+          const confirmed = await workerHub.reconcileProjectRevocation(nodeId, id).catch(() => false);
+          return { stopped, confirmed };
+        }));
       for (const stop of stopped) {
         await options.onSessionAborted?.(stop.sessionId, stop.abortedApprovalIds, stop.closedQuestionIds);
         options.onQueueCanceled?.(stop);
       }
-
       return createSuccess({ deletedId: id, ...(!confirmed ? { workerCleanupPending: true } : {}) });
     }
   );
@@ -2600,50 +2614,11 @@ export function registerCodeRoutes(
             ? null
             : session.reasoning_effort);
       const nextPermissionRaw = body.permissionMode ?? session.permission_mode;
-      // R2/E-B05：从持久化血缘推导权限上限；reviewer 永远只读，子任务不得越过父会话
-      const lineage = await dbContext.query<{
-        parent_session_id: string | null;
-        role: string | null;
-      }>(
-        `SELECT s.parent_session_id, r.role
-           FROM code_sessions s
-           LEFT JOIN LATERAL (
-             SELECT role FROM code_subagent_runs
-              WHERE child_session_id = s.id
-              ORDER BY created_at DESC LIMIT 1
-           ) r ON TRUE
-          WHERE s.id = $1`,
-        [id]
-      );
       const permissionRank: Record<CodePermissionMode, number> = {
         readonly: 0,
         approval: 1,
         full: 2,
       };
-      const enforcedCap = await resolveEffectivePermission(dbContext, id);
-      const isConstrained =
-        Boolean(lineage[0]?.parent_session_id) ||
-        lineage[0]?.role === 'reviewer';
-      if (
-        body.permissionMode &&
-        isConstrained &&
-        permissionRank[body.permissionMode] > permissionRank[enforcedCap]
-      ) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.VALIDATION_ERROR,
-          message: `Permission ${body.permissionMode} exceeds effective cap ${enforcedCap}`,
-          userMessage:
-            lineage[0]?.role === 'reviewer'
-              ? '审查子任务只能是只读权限，不能提升为可写'
-              : '子任务权限不能超过父会话的有效权限',
-        });
-      }
-      const nextPermission = isConstrained
-        ? permissionRank[nextPermissionRaw] <= permissionRank[enforcedCap]
-          ? nextPermissionRaw
-          : enforcedCap
-        : nextPermissionRaw;
       const nextWorkflow = body.workflowSkill ?? session.active_workflow_skill;
       const nextWorkflowMode = body.workflowMode ?? session.workflow_mode ?? 'nbot';
       const nextWebSearchMode =
@@ -2695,12 +2670,27 @@ export function registerCodeRoutes(
       }
 
       return withCodeNodeAuthorization(dbContext, activeNodeId, () => withCodeSessionDispatch(dbContext, id, async () => {
+        assertActiveInstallOwns(activeNodeId, '会话');
         const connection = workerHub.captureCodeControlConnection();
-        const permissionUpdates = await dbContext.withTransaction(async (tx) => {
+        const { permissionMode, permissionUpdates } = await dbContext.withTransaction(async (tx) => {
           const locked = await lockCodeDispatchSlot(tx, id);
-          const [current] = await tx.query<{ revision: string }>('SELECT xmin::text AS revision FROM code_sessions WHERE id = $1', [id]);
+          const [current] = await tx.query<{ revision: string; parent_session_id: string | null; role: string | null }>(
+            `SELECT xmin::text AS revision, parent_session_id, (SELECT role FROM code_subagent_runs
+              WHERE child_session_id=s.id ORDER BY created_at DESC LIMIT 1) AS role FROM code_sessions s WHERE id=$1`, [id]);
           if (!locked || current?.revision !== session.settings_revision) throw directDispatchBusy(id);
-          const previousPermissions = body.permissionMode && connection?.nodeId === activeNodeId
+          // 父子权限在同一安装入口中串行。目标行版本无法反映祖先已提交的降权。
+          const enforcedCap = current.role === 'reviewer' ? 'readonly'
+            : current.parent_session_id ? await resolveEffectivePermission(tx, current.parent_session_id) : 'full';
+          if (body.permissionMode && permissionRank[body.permissionMode] > permissionRank[enforcedCap]) {
+            throw new AppError({
+              statusCode: 409,
+              code: ErrorCode.VALIDATION_ERROR,
+              message: `Permission ${body.permissionMode} exceeds effective cap ${enforcedCap}`,
+              userMessage: current.role === 'reviewer' ? '审查子任务只能是只读权限，不能提升为可写' : '子任务权限不能超过父会话的有效权限',
+            });
+          }
+          const nextPermission = permissionRank[nextPermissionRaw] <= permissionRank[enforcedCap] ? nextPermissionRaw : enforcedCap;
+          const previousPermissions = body.permissionMode
             ? await resolveEffectivePermissions(tx, { subtreeId: id }) : null;
           await tx.query(
             `UPDATE code_sessions
@@ -2744,9 +2734,16 @@ export function registerCodeRoutes(
               ]
             );
           }
-          if (!previousPermissions) return [];
+          if (!previousPermissions) return { permissionMode: nextPermission, permissionUpdates: [] };
           const permissions = await resolveEffectivePermissions(tx, { subtreeId: id });
-          return [...permissions].filter(([sessionId, mode]) => sessionId !== id && previousPermissions.get(sessionId) !== mode);
+          const permissionUpdates = [...permissions].filter(([sessionId, mode]) => sessionId !== id && previousPermissions.get(sessionId) !== mode);
+          // 派发动态复核祖先，DTO 的有效权限列也随本次提交收紧。
+          if (permissionUpdates.length) {
+            await tx.query(`UPDATE code_sessions s SET effective_permission_mode=updated.mode
+              FROM unnest($1::uuid[], $2::text[]) updated(id, mode) WHERE s.id=updated.id`,
+            [permissionUpdates.map(([sessionId]) => sessionId), permissionUpdates.map(([, mode]) => mode)]);
+          }
+          return { permissionMode: permissions.get(id) ?? nextPermission, permissionUpdates };
         });
 
         if (connection?.nodeId === activeNodeId && workerHub.captureCodeControlConnection()?.identity === connection.identity) {
@@ -2757,7 +2754,7 @@ export function registerCodeRoutes(
               modelId: nextModel,
               reasoningEffort: nextEffort,
               modelOptions: nextSelections,
-              permissionMode: nextPermission,
+              permissionMode,
               workflowSkill: nextWorkflow,
               workflowMode: nextWorkflowMode,
               webSearchMode: nextWebSearchMode,

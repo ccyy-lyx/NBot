@@ -39,6 +39,7 @@ function runGit(
 
 export interface WorktreeCreateResult {
   ok: boolean;
+  created?: boolean;
   path?: string;
   branch?: string;
   baseRef?: string;
@@ -262,6 +263,7 @@ export async function removeWorktree(input: {
   branch: string;
   baseRef: string;
   baseBranch: string;
+  preparedOnly?: boolean;
 }): Promise<WorktreeRemoveResult> {
   const status = await getWorktreeStatus(input);
   const reasons: string[] = [];
@@ -286,6 +288,11 @@ export async function removeWorktree(input: {
     return { ok: false, removed: false, kept: true, reasons };
   }
   try {
+    if (input.preparedOnly) {
+      const porcelain = await runGit(input.worktreePath, ['status', '--porcelain', '--ignored=matching']);
+      const head = await runGit(input.worktreePath, ['rev-parse', 'HEAD']);
+      if (porcelain || head !== input.baseRef) return { ok: false, removed: false, kept: true, reasons: ['隔离目录存在本机改动'] };
+    }
     await runGit(input.repoPath, ['worktree', 'remove', input.worktreePath]);
     await runGit(input.repoPath, ['branch', '-d', input.branch]);
     return { ok: true, removed: true, kept: false, reasons: [] };
@@ -308,6 +315,7 @@ export async function createWorktree(input: {
   repoPath: string;
   sessionId: string;
   nbotHome: string;
+  reuseExisting?: boolean;
 }): Promise<WorktreeCreateResult> {
   const repoPath = path.resolve(input.repoPath);
   const branch = `nbot/${input.sessionId.slice(0, 8)}`;
@@ -334,6 +342,27 @@ export async function createWorktree(input: {
     ]);
     const baseRef = await runGit(repoPath, ['rev-parse', 'HEAD']);
     if (fs.existsSync(worktreePath)) {
+      if (input.reuseExisting) {
+        const [localRoot, owner, common, repoCommon, gitDir] = await Promise.all([
+          runGit(worktreePath, ['rev-parse', '--show-toplevel']),
+          runGit(worktreePath, ['symbolic-ref', '--short', 'HEAD']),
+          runGit(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+          runGit(repoPath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+          runGit(worktreePath, ['rev-parse', '--absolute-git-dir']),
+        ]);
+        if (fs.realpathSync(localRoot) === fs.realpathSync(worktreePath) && owner === branch &&
+            fs.realpathSync(common) === fs.realpathSync(repoCommon)) {
+          const identity = JSON.parse(await fs.promises.readFile(path.join(gitDir, 'nbot-preparation.json'), 'utf8'));
+          if (identity.sessionId === input.sessionId && /^[0-9a-f]{40,64}$/.test(identity.baseRef) &&
+              typeof identity.baseBranch === 'string' && identity.baseBranch && !identity.baseBranch.startsWith('-')) {
+            const baseline = { path: worktreePath, branch, baseRef: identity.baseRef as string, baseBranch: identity.baseBranch as string };
+            const porcelain = await runGit(worktreePath, ['status', '--porcelain', '--ignored=matching']);
+            const head = await runGit(worktreePath, ['rev-parse', 'HEAD']);
+            if (!porcelain && head === baseline.baseRef) return { ok: true, created: false, ...baseline };
+            return { ok: false, error: '已保留原隔离目录，请先检查其中的本机改动' };
+          }
+        }
+      }
       return { ok: false, error: 'worktree 目录已存在' };
     }
     try {
@@ -351,22 +380,23 @@ export async function createWorktree(input: {
     await runGit(repoPath, ['worktree', 'add', '-b', branch, worktreePath, baseRef]);
     createdPath = true;
     createdBranch = true;
+    if (input.reuseExisting) {
+      const gitDir = await runGit(worktreePath, ['rev-parse', '--absolute-git-dir']);
+      await fs.promises.writeFile(path.join(gitDir, 'nbot-preparation.json'), JSON.stringify({ sessionId: input.sessionId, baseRef, baseBranch }),
+        { flag: 'wx', mode: 0o600, flush: true });
+    }
     return {
       ok: true,
+      created: true,
       path: worktreePath,
       branch,
       baseRef,
       baseBranch: baseBranch === 'HEAD' ? 'HEAD' : baseBranch,
     };
   } catch (error) {
-    if (createdPath) {
-      await runGit(repoPath, ['worktree', 'remove', '--force', worktreePath]).catch(
-        () => undefined
-      );
-    }
-    if (createdBranch) {
-      await runGit(repoPath, ['branch', '-D', branch]).catch(() => undefined);
-    }
+    // 用户可能已开始编辑刚创建的目录，普通 Git 清理会保留这些改动。
+    if (createdPath) await runGit(repoPath, ['worktree', 'remove', worktreePath]).catch(() => undefined);
+    if (createdBranch) await runGit(repoPath, ['branch', '-d', branch]).catch(() => undefined);
     return {
       ok: false,
       error:

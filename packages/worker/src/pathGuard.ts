@@ -45,13 +45,13 @@ export class PathGuard {
   }
 
   public setAuthorizedDirs(dirs: string[]): void {
-    const normalized: string[] = [];
+    const normalized = new Map<string, string>();
     for (const d of dirs) {
       if (!d || !d.trim()) continue;
       const canonical = resolveCanonicalPath(d.trim());
-      normalized.push(canonical);
+      normalized.set(normalizeForCompare(canonical), canonical);
     }
-    this.authorizedRoots = Array.from(new Set(normalized));
+    this.authorizedRoots = [...normalized.values()];
   }
 
   public getAuthorizedDirs(): string[] {

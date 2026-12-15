@@ -853,10 +853,21 @@ export class NBotApiClient {
     });
   }
 
-  public deleteAuthorizedProject(id: string): Promise<{ deletedId: string; workerCleanupPending?: boolean }> {
-    return this.request(`/api/v1/code/projects/${id}`, {
-      method: 'DELETE',
-    });
+  public async deleteAuthorizedProject(id: string): Promise<{ deletedId: string; workerCleanupPending?: boolean }> {
+    try {
+      return await this.request(`/api/v1/code/projects/${id}`, { method: 'DELETE' });
+    } catch (error) {
+      if (!(error instanceof ApiClientError) || error.status !== 0) throw error;
+      const status = await this.request<{ deleted: boolean; workerCleanupPending: boolean }>(
+        `/api/v1/code/projects/${id}/revocation`, { timeoutMs: 5000 },
+      ).catch(() => null);
+      if (status?.deleted) return { deletedId: id, workerCleanupPending: status.workerCleanupPending };
+      throw new ApiClientError(0, {
+        code: ErrorCode.INTERNAL_ERROR,
+        message: 'Project revocation outcome is pending verification',
+        userMessage: '尚未确认撤权结果，刷新工作区后可再次查询',
+      });
+    }
   }
 
   public listCodeSessions(

@@ -48,6 +48,7 @@ import {
   getWorktreeStatus,
   mergeWorktree,
   removeWorktree,
+  type WorktreeCreateResult,
 } from './runtime/worktreeManager.js';
 import {
   acquireAgentTurn,
@@ -236,7 +237,9 @@ export class WorkerClient {
   public readonly pathGuard: PathGuard;
   private readonly readGuard: PathGuard;
   private readonly revokedCodeSessions = new Set<string>();
-  private readonly projectRevocations = new Map<string, Promise<void>>();
+  private readonly revokedCodeProjects = new Set<string>();
+  private readonly projectRevocations = new Map<string, Promise<string[]>>();
+  private readonly creatingWorktrees = new Map<string, Promise<WorktreeCreateResult>>();
   public readonly approvalGate: ApprovalGate;
   private readonly options: WorkerClientOptions;
   private readonly adapters: Record<CodeAgentId, CodingAgentAdapter>;
@@ -871,7 +874,7 @@ export class WorkerClient {
             nodeKey: this.options.nodeKey,
             installId: this.installId,
             dispatchProtocol: 1,
-            authorizationSync: 2,
+            authorizationSync: 3,
             receiptStoreId: this.dispatchReceipts.id,
             hostname: os.hostname(),
             platform: process.platform,
@@ -1154,6 +1157,7 @@ export class WorkerClient {
 
   private canStartTurn(sessionId: string, payload: Record<string, unknown>, signal?: AbortSignal): boolean {
     if (this.stopped || signal?.aborted || this.revokedCodeSessions.has(sessionId) ||
+        this.revokedCodeProjects.has(String(payload.projectId ?? '')) ||
         this.stoppingEpochs.has(sessionId) || this.pendingStopWrites.has(sessionId)) return false;
     if ((payload.permissionEpoch ?? 0) !== this.permissionEpoch(sessionId, payload.permissionMode)) return false;
     const { stopEpoch, stopAckEpoch } = this.dispatchReceipts.getStop(sessionId);
@@ -1434,18 +1438,12 @@ export class WorkerClient {
   }
 
   /** 撤权立即移出目录并撤掉起跑资格，确认须等任务、准备过程和本机清理都结束。 */
-  private revokeProject(params: Record<string, unknown>): Promise<void> {
+  private revokeProject(params: Record<string, unknown>): Promise<string[]> {
     const projectId = String(params.projectId ?? '');
-    if (!projectId || !Array.isArray(params.directories) || !Array.isArray(params.stops)) {
+    const authorizedDirs = params.authorizedDirs;
+    if (!projectId || !Array.isArray(authorizedDirs) || !authorizedDirs.every((dir): dir is string => typeof dir === 'string') ||
+        !Array.isArray(params.stops)) {
       throw new Error('Worker 项目撤权参数无效');
-    }
-    const existing = this.projectRevocations.get(projectId);
-    if (existing) return existing;
-    const directories = new Set(params.directories.filter((dir): dir is string => typeof dir === 'string')
-      .map((dir) => this.normalizeWorktreePath(dir)));
-    // 其他项目可能用不同的路径拼写授权了同一个真实目录，只取消本次撤权涉及的根。
-    if (Array.isArray(params.retainedDirectories)) {
-      for (const dir of params.retainedDirectories) if (typeof dir === 'string') directories.delete(this.normalizeWorktreePath(dir));
     }
     const stops = params.stops.map((entry: Record<string, unknown>) => {
       const sessionId = typeof entry?.sessionId === 'string' ? entry.sessionId : '';
@@ -1453,41 +1451,54 @@ export class WorkerClient {
       if (!sessionId || !epoch) throw new Error('Worker 项目撤权停止目标无效');
       return { sessionId, epoch, runId: typeof entry.runId === 'string' ? entry.runId : undefined };
     });
-    this.updateAuthorizedDirs(this.pathGuard.getAuthorizedDirs()
-      .filter((dir) => !directories.has(this.normalizeWorktreePath(dir))));
+    if (!this.revokedCodeProjects.has(projectId)) {
+      this.revokedCodeProjects.add(projectId);
+      // 后续批次也先封住起跑。该项目的本机运行在准确的会话停止版本到来前开始取消。
+      for (const [sessionId, owner] of this.sessionProjects) {
+        if (owner === projectId) {
+          for (const turn of this.runningBySession.get(sessionId) ?? []) turn.controller.abort();
+          this.cancelSessionWaiters(sessionId);
+        }
+      }
+    }
+    // 直接按提交后的剩余授权重建，目录别名及已移除的链接都不会留下旧的真实根。
+    const codeDirs = new PathGuard(authorizedDirs).getAuthorizedDirs();
+    const readDirs = new PathGuard([...codeDirs, ...(this.options.readOnlyDirs ?? [])]).getAuthorizedDirs();
+    this.updateAuthorizedDirs(codeDirs);
+    if (!this.sameAuthorizedDirectories(this.pathGuard.getAuthorizedDirs(), codeDirs) ||
+        !this.sameAuthorizedDirectories(this.readGuard.getAuthorizedDirs(), readDirs)) {
+      throw new Error('本机授权目录未完成同步');
+    }
     for (const { sessionId } of stops) this.revokedCodeSessions.add(sessionId);
-    // worktree 创建可能刚完成于删除事务之外，它的本机路径也归此会话。
-    this.updateAuthorizedDirs(this.pathGuard.getAuthorizedDirs().filter((dir) =>
-      !this.revokedCodeSessions.has(path.basename(dir)) || !this.isManagedWorktree(dir)));
-    const cleanups = stops.map(async ({ sessionId, epoch, runId }) => {
-      let completion: Promise<PromiseSettledResult<unknown>[]> | undefined;
-      // 目录撤销已由接入时的有效控制帧生效，换线不撤回正在排队的本机清理。
-      await this.runDispatchCommand(sessionId, undefined, async () => {
-        const outcome = await this.dispatchReceipts.beginStop(sessionId, epoch, runId);
+    // 等在途的接收登记结束。后续接收已由 revokedCodeSessions 挡住。
+    const batchKey = `${projectId}:${stops.map(({ sessionId, epoch }) => `${sessionId}:${epoch}`).join(',')}`;
+    const existing = this.projectRevocations.get(batchKey);
+    if (existing) return existing;
+    const cleanup = (async () => {
+      await Promise.all(stops.map(({ sessionId }) => this.dispatchCommands.get(sessionId)));
+      if (this.stopped) throw new Error('Worker 已停止，项目清理待确认');
+      const versions = await this.dispatchReceipts.beginStops(stops);
+      const cleanups = await Promise.allSettled(stops.map(async ({ sessionId, epoch }, index) => {
+        if (versions[index].status === 'stale') return null;
         const turns = [...(this.runningBySession.get(sessionId) ?? [])];
         const recovery = this.recoveringSessions.get(sessionId);
         for (const turn of turns) turn.controller.abort();
         this.cancelSessionWaiters(sessionId);
-        completion = Promise.allSettled([this.sessionManager.cancel(sessionId), ...turns.map((turn) => turn.finished), recovery]);
-        // 已删除的会话不会继续派发，但仍将准确停止目标保存在账本中供重连复核。
-        if (outcome.status === 'stale') throw new Error('Worker 项目撤权停止版本已变化');
-      });
-      if (!completion) throw new Error('Worker 已停止，项目清理待确认');
-      const results = await completion;
-      if (results.some((result) => result.status === 'rejected') || this.blockedSessions.has(sessionId)) {
-        throw new Error('本机助手仍待确认退出');
-      }
-      const session = this.sessionManager.get(sessionId);
-      if (session) await this.closeInterruptedPreparation(sessionId, session, this.sessionCwds.get(sessionId) ?? '');
-      if (this.blockedSessions.has(sessionId) || !await this.dispatchReceipts.confirmStop(sessionId, epoch)) {
-        throw new Error('本机助手仍待确认退出');
-      }
-    });
-    const cleanup = Promise.allSettled(cleanups).then((results) => {
-      if (results.some((result) => result.status === 'rejected')) throw new Error('本机助手仍待确认退出');
-    }).finally(() => this.projectRevocations.delete(projectId));
-    this.projectRevocations.set(projectId, cleanup);
+        const results = await Promise.allSettled([this.sessionManager.cancel(sessionId), ...turns.map((turn) => turn.finished), recovery]);
+        if (results.some((result) => result.status === 'rejected') || this.blockedSessions.has(sessionId)) return null;
+        const session = this.sessionManager.get(sessionId);
+        if (session) await this.closeInterruptedPreparation(sessionId, session, this.sessionCwds.get(sessionId) ?? '');
+        return this.blockedSessions.has(sessionId) ? null : { sessionId, epoch };
+      }));
+      return this.dispatchReceipts.confirmStops(cleanups.flatMap((result) => result.status === 'fulfilled' && result.value ? [result.value] : []));
+    })().finally(() => this.projectRevocations.delete(batchKey));
+    this.projectRevocations.set(batchKey, cleanup);
     return cleanup;
+  }
+
+  private sameAuthorizedDirectories(actual: string[], expected: string[]): boolean {
+    const roots = new Set(actual.map((dir) => this.normalizeWorktreePath(dir)));
+    return roots.size === expected.length && expected.every((dir) => roots.has(this.normalizeWorktreePath(dir)));
   }
 
   /** 同会话按接收顺序登记起跑、查询及停止，不持锁等待助手或清理。 */
@@ -1631,7 +1642,7 @@ export class WorkerClient {
 
   /** 在启动或进入本机队列前保存接收身份。重发只回原身份。 */
   private async acceptRunTurn(sessionId: string, payload: Record<string, unknown>, socket?: WebSocket): Promise<void> {
-    if (this.revokedCodeSessions.has(sessionId)) return;
+    if (this.revokedCodeSessions.has(sessionId) || this.revokedCodeProjects.has(String(payload.projectId ?? ''))) return;
     const clientMsgId =
       typeof payload.clientMsgId === 'string' && payload.clientMsgId.trim()
         ? payload.clientMsgId.trim()
@@ -2127,6 +2138,7 @@ export class WorkerClient {
       attachmentsDir: this.attachmentStore.rootDir,
     };
     this.enterRecoveringCwd(recoveryCwd);
+    if (typeof params.projectId === 'string') this.sessionProjects.set(sessionId, params.projectId);
     this.sessionCwds.set(sessionId, recoveryCwd);
     let releaseRecovery!: () => void;
     const recoveryCompletion = new Promise<void>((resolve) => { releaseRecovery = resolve; });
@@ -2840,26 +2852,39 @@ export class WorkerClient {
           });
           return;
         }
-        const nbotHome =
-          this.options.nbotHome ??
-          process.env.NBOT_HOME ??
-          path.join(os.homedir(), '.nbot');
-        if (this.revokedCodeSessions.has(sessionId)) throw new Error('工作区授权已撤回');
-        this.assertAuthorizedWorktreeRepo(repoPath);
         if (!/^[0-9a-f-]{8,64}$/i.test(sessionId)) {
           throw new Error('worktree.create 的 sessionId 非法');
         }
-        const result = await createWorktree({ repoPath, sessionId, nbotHome });
-        if (result.ok && result.path) {
-          if ((socket && this.ws !== socket) || this.revokedCodeSessions.has(sessionId) || !this.pathGuard.isPathAuthorized(repoPath)) {
+        const projectId = typeof params.projectId === 'string' ? params.projectId : '';
+        const current = () => !this.stopped && (!socket || (this.ws === socket && socket.readyState === WebSocket.OPEN)) &&
+          !this.revokedCodeSessions.has(sessionId) && !this.revokedCodeProjects.has(projectId);
+        if (!current()) throw new Error('工作区授权已撤回或连接已变化');
+        const previous = this.creatingWorktrees.get(sessionId);
+        const preparation = (async () => {
+          await previous?.catch(() => undefined);
+          if (!current()) throw new Error('隔离目录准备期间工作区授权已变化');
+          this.assertAuthorizedWorktreeRepo(repoPath);
+          const canonicalRepo = resolveCanonicalPath(repoPath);
+          const nbotHome = this.options.nbotHome ?? process.env.NBOT_HOME ?? path.join(os.homedir(), '.nbot');
+          const result = await createWorktree({ repoPath: canonicalRepo, sessionId, nbotHome, reuseExisting: params.prepareOnly === true });
+          if (!result.ok || !result.path) return result;
+          if (!current() || resolveCanonicalPath(repoPath) !== canonicalRepo || !this.pathGuard.isPathAuthorized(canonicalRepo)) {
+            if (result.created && result.branch && result.baseRef && result.baseBranch) {
+              const cleanup = await removeWorktree({ repoPath: canonicalRepo, worktreePath: result.path,
+                branch: result.branch, baseRef: result.baseRef, baseBranch: result.baseBranch, preparedOnly: true });
+              if (!cleanup.removed) return { ...result, ok: false, error: `已保留隔离目录：${cleanup.reasons.join('，')}` };
+            }
             throw new Error('隔离目录准备期间工作区授权已变化');
           }
-          this.updateAuthorizedDirs([
-            ...this.pathGuard.getAuthorizedDirs(),
-            result.path,
-          ]);
-        }
-        this.sendRaw({
+          // 新 Hub 在隔离目录归属落库后才授权，旧 Hub 继续使用原来的创建回包契约。
+          if (params.prepareOnly !== true) this.updateAuthorizedDirs([...this.pathGuard.getAuthorizedDirs(), result.path]);
+          return result;
+        })();
+        this.creatingWorktrees.set(sessionId, preparation);
+        const result = await preparation.finally(() => {
+          if (this.creatingWorktrees.get(sessionId) === preparation) this.creatingWorktrees.delete(sessionId);
+        });
+        respond({
           type: 'rpc.response',
           reqId,
           ok: result.ok,
@@ -2960,9 +2985,9 @@ export class WorkerClient {
       }
 
       if (method === 'projects.revoke') {
-        await this.revokeProject(params);
+        const stoppedSessionIds = await this.revokeProject(params);
         respond({ type: 'rpc.response', reqId, ok: true,
-          data: { projectId: params.projectId, authorizationApplied: true } });
+          data: { projectId: params.projectId, authorizationApplied: true, stoppedSessionIds } });
         return;
       }
 

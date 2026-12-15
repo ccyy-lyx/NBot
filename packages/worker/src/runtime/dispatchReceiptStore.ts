@@ -153,31 +153,57 @@ export class DispatchReceiptStore {
   async beginStop(sessionId: string, epoch: string, runId?: string): Promise<{
     status: 'pending' | 'confirmed' | 'stale'; runId?: string;
   }> {
+    const [result] = await this.beginStops([{ sessionId, epoch, runId }]);
+    return result;
+  }
+
+  /** 撤权批次共享一次账本写入，旧版本或已确认的目标保持原判定。 */
+  async beginStops(stops: Array<{ sessionId: string; epoch: string; runId?: string }>): Promise<Array<{
+    status: 'pending' | 'confirmed' | 'stale'; runId?: string;
+  }>> {
+    if (!stops.length) return [];
     return this.withCurrent(async (state) => {
-      const session = this.getOrCreateSession(state, sessionId);
-      if (BigInt(epoch) < BigInt(session.stopEpoch)) return { status: 'stale' };
-      if (epoch !== session.stopEpoch) {
-        session.stopEpoch = epoch;
-        session.stopRunId = runId ?? state.receipts.findLast((receipt) => receipt.sessionId === sessionId)?.runId;
-        await this.write(state);
-      } else if (runId && !session.stopRunId) {
-        session.stopRunId = runId;
-        await this.write(state);
+      let changed = false;
+      const results = stops.map(({ sessionId, epoch, runId }) => {
+        const session = this.getOrCreateSession(state, sessionId);
+        if (BigInt(epoch) < BigInt(session.stopEpoch)) return { status: 'stale' as const };
+        if (epoch !== session.stopEpoch) {
+          session.stopEpoch = epoch;
+          session.stopRunId = runId ?? state.receipts.findLast((receipt) => receipt.sessionId === sessionId)?.runId;
+          changed = true;
+        } else if (runId && !session.stopRunId) {
+          session.stopRunId = runId;
+          changed = true;
+        }
+        return { status: epoch === session.stopAckEpoch ? 'confirmed' as const : 'pending' as const, runId: session.stopRunId };
+      });
+      if (changed) await this.write(state);
+      return results;
+    });
+  }
+
+  /** 只确认本批已经清理完成的目标。 */
+  async confirmStops(stops: Array<{ sessionId: string; epoch: string }>): Promise<string[]> {
+    if (!stops.length) return [];
+    return this.withCurrent(async (state) => {
+      const confirmed: string[] = [];
+      let changed = false;
+      for (const { sessionId, epoch } of stops) {
+        const session = this.getOrCreateSession(state, sessionId);
+        if (session.stopEpoch !== epoch || session.cleanupBlocked) continue;
+        confirmed.push(sessionId);
+        if (session.stopAckEpoch !== epoch) {
+          session.stopAckEpoch = epoch;
+          changed = true;
+        }
       }
-      return { status: epoch === session.stopAckEpoch ? 'confirmed' : 'pending', runId: session.stopRunId };
+      if (changed) await this.write(state);
+      return confirmed;
     });
   }
 
   async confirmStop(sessionId: string, epoch: string): Promise<boolean> {
-    return this.withCurrent(async (state) => {
-      const session = this.getOrCreateSession(state, sessionId);
-      if (session.stopEpoch !== epoch || session.cleanupBlocked) return false;
-      if (session.stopAckEpoch !== epoch) {
-        session.stopAckEpoch = epoch;
-        await this.write(state);
-      }
-      return true;
-    });
+    return (await this.confirmStops([{ sessionId, epoch }])).length === 1;
   }
 
   private getOrCreateSession(state: StoreFile, sessionId: string): SessionWatermark {

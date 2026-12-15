@@ -12,7 +12,7 @@ import type { DbContext, DbTx } from '../db/index.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending, hasPendingCodeTerminal,
   hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch, readCodeDispatchInput,
-  recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, writeCodeDispatchStop,
+  recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, writeCodeDispatchStop, EXPIRED_DISPATCH_RECEIPT,
   type CodeDispatchConnection, type CodeDispatchInput, type CodeDispatchSlot,
 } from './codeDispatchState.js';
 import {
@@ -602,6 +602,10 @@ export class CodeSendDispatcher {
             await tx.query(`UPDATE code_sessions SET status = 'interrupted_offline',
                 legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()), recovery_batch = recovery_batch + 1,
                 recovery_status = 'pending', updated_at = NOW() WHERE id = $1`, [sessionId]);
+            // 封口和过期证据一起提交。Hub 重启后仍可按精确输入结算子任务。
+            await tx.query(`UPDATE code_messages SET dispatch_transport_state=$3
+              WHERE code_session_id=$1 AND client_msg_id=$2 AND dispatch_close_reason='interrupted'`,
+            [sessionId, item.client_msg_id, EXPIRED_DISPATCH_RECEIPT]);
             await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content)
               VALUES ($1, 'system', '主力电脑未确认收到直发任务，执行结果未知。请检查本地改动后恢复会话。')`, [sessionId]);
             return { interrupted: true } as const;

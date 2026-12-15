@@ -1080,7 +1080,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         showToast(result.workerCleanupPending ? '已撤销授权，等待主力电脑确认停止和清理' : '已取消授权工作区', target?.name);
       } catch (err) {
         showToast(
-          '取消授权失败',
+          err instanceof ApiClientError && err.status === 0 ? '等待确认撤权结果' : '取消授权失败',
           err instanceof ApiClientError ? err.userMessage : '请稍后重试'
         );
       }
