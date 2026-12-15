@@ -558,27 +558,8 @@ export class CodeSendDispatcher {
       const proofClosed = existingDelivery?.state === 'blocked' && rawHeadDelivery != null &&
         typeof rawHeadDelivery === 'object' && !Array.isArray(rawHeadDelivery) &&
         'notSubmittedToAssistant' in (rawHeadDelivery as Record<string, unknown>);
-      // 已闭锁的阻断项保留在队首稳定阻断；带未交外部助手证明的原派发绝不再自动重派。
-      if (existingDelivery?.state === 'blocked' || existingDelivery?.state === 'cancelled') {
-        if (!proofClosed && existingDelivery.state === 'blocked' && scopeChanged) {
-          const updatedDelivery = blockedContextDelivery(head.client_msg_id, frozenSnapshot, 'CONTEXT_SCOPE_CHANGED');
-          if (updatedDelivery) {
-            const serialized = JSON.stringify(updatedDelivery);
-            let changed = false;
-            const [updated] = await tx.query<{ id: string }>(`UPDATE code_send_queue SET context_delivery=$2::jsonb
-              WHERE id=$1 AND context_delivery IS DISTINCT FROM $2::jsonb RETURNING id`, [head.id, serialized]);
-            const [messageUpdated] = await tx.query<{ id: string }>(`UPDATE code_messages SET context_delivery=$3::jsonb
-              WHERE code_session_id=$1 AND client_msg_id=$2 AND context_delivery IS DISTINCT FROM $3::jsonb
-                AND (context_delivery IS NULL OR context_delivery->>'state' IN ('pending','blocked','unknown'))
-              RETURNING id`, [sessionId, head.client_msg_id, serialized]);
-            changed = Boolean(updated) || Boolean(messageUpdated);
-            if (changed) return { outcome: 'blocked', deliveryChange: {
-              clientMsgId: head.client_msg_id, scopeKey: frozenSnapshot!.scopeKey,
-            } };
-          }
-        }
-        return { outcome: 'blocked' };
-      }
+      // 带“未交外部助手”证明的阻断项保持闭锁绝不自动重派；仅离线/能力不足产生的初始阻断在能力恢复后可重新评估。
+      if (existingDelivery?.state === 'cancelled' || proofClosed) return { outcome: 'blocked' };
       const delivery = scopeChanged
         ? blockedContextDelivery(head.client_msg_id, frozenSnapshot, 'CONTEXT_SCOPE_CHANGED')
         : supported

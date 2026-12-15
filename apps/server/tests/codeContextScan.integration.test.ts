@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import type { CodeSessionContext, ContextScanRequest } from '@nbot/shared';
-import { createWorkerRuntime } from '@nbot/worker';
+import { createContextScanIo, createWorkerRuntime, type ContextScanIo } from '@nbot/worker';
 import { createApp } from '../src/app.js';
 import { createDbContext } from '../src/db/index.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
@@ -42,7 +43,7 @@ it('从 0051 升级时保留原会话，新增可空偏好、快照和回执列'
 type Frame = { type: string; method?: string; reqId?: string; payload?: unknown; params?: ContextScanRequest };
 
 async function withContextFixture(run: (fixture: Awaited<ReturnType<typeof makeContextFixture>>) => Promise<void>) {
-  const home = await mkdtemp(path.join(tmpdir(), 'nbot-context-integration-'));
+  const home = await mkdtemp(path.join(realpathSync.native(tmpdir()), 'nbot-context-integration-'));
   const cleanups: Array<() => Promise<unknown> | void> = [];
   vi.stubEnv('NBOT_HOME', home);
   try {
@@ -119,9 +120,10 @@ async function makeContextFixture(home: string, cleanups: Array<() => Promise<un
     return connection.frames;
   };
   const waitRegistration = () => vi.waitFor(() => expect(hub.workerHub.captureCodeContextConnection()).not.toBeNull(), { timeout: 5000 });
-  const startWorker = async () => {
+  const startWorker = async (contextScanIo?: ContextScanIo) => {
     worker = createWorkerRuntime({ hubWsUrl: `${wsUrl}/ws/worker`, workerToken, nodeKey: 'context-worker', installId,
-      nbotHome: path.join(home, 'worker'), authorizedDirs: [repo], reconnectBaseDelayMs: 60_000, runtimes: [] });
+      nbotHome: path.join(home, 'worker'), authorizedDirs: [repo], reconnectBaseDelayMs: 60_000, runtimes: [],
+      ...(contextScanIo ? { contextScanIo } : {}) });
     await worker.start();
     await waitRegistration();
   };
@@ -293,5 +295,40 @@ it('迟到、跨连接、超限或撤权后的 RPC 无法覆盖快照', async ()
     fourthCall.respond(response(fourthCall.params, original.snapshot));
     expect((await revoked).statusCode).toBe(401);
     expect(await f.db.query('SELECT snapshot FROM code_session_context_cache WHERE code_session_id=$1', [original.sessionId])).toEqual([{ snapshot: null }]);
+  });
+}, 60_000);
+
+it('A9 慢目录超过 5 秒返回 CONTEXT_SCAN_TIMEOUT，保留旧扫描时间与旧缓存', async () => {
+  await withContextFixture(async (f) => {
+    await mkdir(path.join(f.repo, '.agents', 'rules'), { recursive: true });
+    await writeFile(path.join(f.repo, '.agents', 'rules', 'rule.md'), '- 提交前必须运行检查\n');
+    const url = await f.session();
+    const first = await f.read(url, true);
+    expect(first.source).toBe('fresh');
+    const oldTime = first.snapshot!.lastScannedAt;
+    await f.stopWorker();
+    const base = createContextScanIo();
+    let delayed = false;
+    const slowIo: ContextScanIo = {
+      ...base,
+      opendir: async (target) => {
+        if (!delayed && target.includes(`${path.sep}.agents${path.sep}rules`)) {
+          delayed = true;
+          await new Promise((resolve) => setTimeout(resolve, 5_150));
+        }
+        return base.opendir(target);
+      },
+    };
+    await f.startWorker(slowIo);
+    const timeout = await f.read(url, true);
+    expect(timeout).toMatchObject({ source: 'cache', failure: 'CONTEXT_SCAN_TIMEOUT', snapshot: { lastScannedAt: oldTime } });
+    expect(timeout.snapshot!.lastScannedAt).toBe(oldTime);
+    const [row] = await f.db.query<{ last_scanned_at: string | Date | null; last_failure_code: string | null }>(
+      'SELECT last_scanned_at,last_failure_code FROM code_session_context_cache WHERE code_session_id=$1', [first.sessionId]);
+    expect(row?.last_failure_code).toBe('CONTEXT_SCAN_TIMEOUT');
+    expect(new Date(row!.last_scanned_at!).toISOString()).toBe(oldTime);
+    const recovered = await f.read(url, true);
+    expect(recovered).toMatchObject({ source: 'fresh', failure: null });
+    expect(recovered.snapshot!.lastScannedAt > oldTime).toBe(true);
   });
 }, 60_000);

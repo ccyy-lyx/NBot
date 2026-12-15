@@ -34,7 +34,7 @@ async function makeFixture(home: string, cleanup: Array<() => Promise<unknown> |
   const installId = randomUUID();
   const receiptStoreId = randomUUID();
   const hub = await createApp({ databaseUrl: await dispatchDatabaseUrl(), jwtSecret: randomUUID(), workerToken,
-    masterKey: randomUUID(), logger: false, enableBackupScheduler: false, workerGraceMs: 60 });
+    masterKey: randomUUID(), logger: false, enableBackupScheduler: false, workerGraceMs: 5_000 });
   cleanup.push(() => hub.close());
   const address = (await hub.app.listen({ host: '127.0.0.1', port: 0 })).replace(/^http/, 'ws');
   const owner = await hub.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner', payload: {
@@ -58,7 +58,7 @@ async function makeFixture(home: string, cleanup: Array<() => Promise<unknown> |
     await new Promise<void>((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
     return ws;
   };
-  const connect = async (contextProtocol?: 1, identity = installId) => {
+  const connect = async (contextProtocol?: 1, identity = installId, extra: Record<string, unknown> = {}) => {
     const ws = await open('/ws/worker', { 'x-worker-token': workerToken });
     worker = ws;
     ws.on('message', (raw) => {
@@ -75,7 +75,7 @@ async function makeFixture(home: string, cleanup: Array<() => Promise<unknown> |
       ws.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
     });
     ws.send(JSON.stringify({ type: 'worker.hello', payload: { installId: identity, contextProtocol,
-      dispatchProtocol: 1, receiptStoreId, nodeKey: 'delivery-worker', agents: { codex: { ready: true } } } }));
+      dispatchProtocol: 1, receiptStoreId, nodeKey: 'delivery-worker', agents: { codex: { ready: true } }, ...extra } }));
     await vi.waitFor(() => expect(hub.workerHub.isQueueDispatchReady()).toBe(true), { timeout: 5000 });
   };
   const sendFrame = (type: string, payload: Record<string, unknown>) => {
@@ -261,10 +261,94 @@ it('M3-C 原生行、域外路径、超过上限和家人请求均不写偏好�
     expect(f.runs()).toEqual([]);
     await f.disconnect();
     await f.connect(1, randomUUID());
-    const mismatched = await f.request('PUT', `${base}/context/exclusions`, { scopeKey, expectedRevision: '0', sessionExcludedIds: [] });
-    expect(mismatched.json().error.code).toBe('WORKER_INSTALL_MISMATCH');
+    // 另一安装仅空闲时不再阻止离线偏好保存；只有确实占用同一项目才拒绝。
+    const otherIdle = await f.request('PUT', `${base}/context/exclusions`, { scopeKey, expectedRevision: '0', sessionExcludedIds: [] });
+    expect(otherIdle.statusCode, otherIdle.body).toBe(200);
+    expect(otherIdle.json().data).toEqual({ revision: '1', sessionExcludedIds: [] });
   });
 }, 30_000);
+
+it('A7 离线偏好与版本化排队按同一项目实际占用判断，所属安装恢复后按冻结快照派发', async () => {
+  await withFixture(async (f) => {
+    const { id, base } = await f.session();
+    const initial = await f.scope(base);
+    const scopeKey = initial.scopeKey;
+    await f.disconnect();
+
+    // ① 另一安装空闲：项目所属安装离线，偏好保存与版本化离线排队均成功。
+    await f.connect(1, randomUUID(), { authorizedDirs: [] });
+    const pref1 = await f.request('PUT', `${base}/context/exclusions`, {
+      scopeKey, expectedRevision: '0', sessionExcludedIds: ['project.hint:agents'],
+    });
+    expect(pref1.statusCode, pref1.body).toBe(200);
+    expect(pref1.json().data).toEqual({ revision: '1', sessionExcludedIds: ['project.hint:agents'] });
+    const firstMessage = {
+      clientMsgId: randomUUID(), content: '离线排队一', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey, prefsRevision: '1', onceExcludedIds: ['builtin.skill:wf-execute'] },
+    };
+    const firstQueue = await f.request('POST', `${base}/send-queue`, firstMessage);
+    expect(firstQueue.statusCode, firstQueue.body).toBe(201);
+    expect(await f.hub.dbContext.query(
+      'SELECT context_exclusion_snapshot FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2',
+      [id, firstMessage.clientMsgId]
+    )).toEqual([{ context_exclusion_snapshot: { v: 1, scopeKey,
+      onceExcludedIds: ['builtin.skill:wf-execute'], sessionExcludedIds: ['project.hint:agents'] } }]);
+
+    // ② 另一安装运行其他项目：仍不占用当前项目，偏好与离线排队继续成功。
+    const otherRepo = path.join(f.repo, '..', `other-project-${randomUUID().slice(0, 8)}`);
+    await mkdir(otherRepo);
+    const otherProject = await f.request('POST', '/api/v1/code/projects', { name: 'Other project', absPath: otherRepo });
+    expect(otherProject.statusCode, otherProject.body).toBe(201);
+    const otherSession = await f.request('POST', '/api/v1/code/sessions', {
+      projectId: otherProject.json().data.id, agentId: 'codex', workflowSkill: 'wf-execute',
+    });
+    expect(otherSession.statusCode, otherSession.body).toBe(201);
+    await f.hub.dbContext.query("UPDATE code_sessions SET status='running', active_run_id='other-run' WHERE id=$1",
+      [otherSession.json().data.id]);
+    const pref2 = await f.request('PUT', `${base}/context/exclusions`, {
+      scopeKey, expectedRevision: '1', sessionExcludedIds: ['builtin.general'],
+    });
+    expect(pref2.statusCode, pref2.body).toBe(200);
+    const secondMessage = {
+      clientMsgId: randomUUID(), content: '离线排队二', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey, prefsRevision: '2', onceExcludedIds: ['project.hint:agents'] },
+    };
+    const secondQueue = await f.request('POST', `${base}/send-queue`, secondMessage);
+    expect(secondQueue.statusCode, secondQueue.body).toBe(201);
+    expect(await f.hub.dbContext.query(
+      'SELECT context_exclusion_snapshot FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2',
+      [id, secondMessage.clientMsgId]
+    )).toEqual([{ context_exclusion_snapshot: { v: 1, scopeKey,
+      onceExcludedIds: ['project.hint:agents'], sessionExcludedIds: ['builtin.general'] } }]);
+
+    // ③ 另一安装登记了指向同一物理目录的项目（路径别名）并确认持有该工作区：拒绝偏好与排队。
+    const occupied = await f.request('POST', '/api/v1/code/projects', {
+      name: 'Occupied alias', absPath: `${f.repo}${path.sep}`,
+    });
+    expect(occupied.statusCode, occupied.body).toBe(201);
+    const blockedPref = await f.request('PUT', `${base}/context/exclusions`, {
+      scopeKey, expectedRevision: '2', sessionExcludedIds: ['project.hint:agents'],
+    });
+    expect(blockedPref.statusCode).toBe(409);
+    expect(blockedPref.json().error.code).toBe('WORKER_INSTALL_MISMATCH');
+    const blockedQueue = await f.request('POST', `${base}/send-queue`, {
+      ...firstMessage, clientMsgId: randomUUID(),
+      contextExclusion: { scopeKey, prefsRevision: '2', onceExcludedIds: [] },
+    });
+    expect(blockedQueue.statusCode).toBe(409);
+    expect(blockedQueue.json().error.code).toBe('WORKER_INSTALL_MISMATCH');
+
+    // 所属安装重新上线后，队首版本化离线任务按原冻结快照正常派发。
+    await f.disconnect();
+    await f.connect(1);
+    await vi.waitFor(() => expect(f.runs().length).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
+    const run = f.runs()[0]!;
+    expect(run.payload?.clientMsgId).toBe(firstMessage.clientMsgId);
+    expect(run.payload?.contextExclusion).toEqual({
+      v: 1, scopeKey, onceExcludedIds: ['builtin.skill:wf-execute'], sessionExcludedIds: ['project.hint:agents'],
+    });
+  });
+}, 60_000);
 
 it('M3-B 回执状态可补证且不倒退，假回执与旧代际被拒，重复收据幂等', async () => {
   await withFixture(async (f) => {

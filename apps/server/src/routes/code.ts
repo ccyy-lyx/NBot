@@ -83,8 +83,8 @@ import {
 } from '../services/codeRecovery.js';
 import { createSessionWorktree } from '../services/codeWorktree.js';
 import {
-  assertFrozenContextDispatch, CodeSessionContextService, contextError, contextExclusionIds, freezeContextExclusions, initialContextDelivery,
-  loadContextScope, readContextDelivery,
+  assertFrozenContextDispatch, assertNoForeignProjectOccupancy, CodeSessionContextService, contextError, contextExclusionIds,
+  freezeContextExclusions, initialContextDelivery, loadContextScope, readContextDelivery,
 } from '../services/codeSessionContext.js';
 import { findProjectRevocationNode, PROJECT_REVOCATIONS_KEY, recordProjectRevocation } from '../services/codeProjectRevocations.js';
 import {
@@ -3603,9 +3603,7 @@ export function registerCodeRoutes(
           'SELECT * FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE', [id, body.clientMsgId]
         );
         if (existing) return { row: existing, created: false };
-        if (body.contextExclusion && workerHub.isOnline() && workerHub.getActiveNodeId() !== session.worker_node_id) {
-          throw contextExclusionError('WORKER_INSTALL_MISMATCH');
-        }
+        if (body.contextExclusion) await assertNoForeignProjectOccupancy(tx, workerHub, id);
         const input = await readCodeDispatchInput(tx, id, body.clientMsgId);
         if (input && (input.dispatch_transport_state !== 'unstarted' || input.dispatch_seq !== null || input.dispatch_close_reason)) {
           throw directDispatchBusy(id);
@@ -3818,9 +3816,7 @@ export function registerCodeRoutes(
           );
           return { deduplicated: true as const, row };
         }
-        if (body.contextExclusion && workerHub.isOnline() && workerHub.getActiveNodeId() !== locked.worker_node_id) {
-          throw contextExclusionError('WORKER_INSTALL_MISMATCH');
-        }
+        if (body.contextExclusion) await assertNoForeignProjectOccupancy(tx, workerHub, id);
         if (workerHub.isOnline()) assertActiveInstallOwns(locked.worker_node_id, '会话');
         if (!workerHub.isOnline()) throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
           message: 'Primary development worker is offline', userMessage: '主力电脑离线，请先开机连接' });

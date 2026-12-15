@@ -13,6 +13,7 @@ export * from './permissionPolicy.js';
 export * from './workflowEngine.js';
 export * from './adapters/index.js';
 export * from './runtime/types.js';
+export * from './runtime/contextFiles.js';
 export * from './runtime/eventNormalizer.js';
 export * from './runtime/sessionManager.js';
 export * from './runtime/index.js';

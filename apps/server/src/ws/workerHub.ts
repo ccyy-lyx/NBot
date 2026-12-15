@@ -573,6 +573,8 @@ export class WorkerHub {
   private nodeId: string | null = null;
   private workerInstallId: string | null = null;
   private receiptStoreId: string | null = null;
+  /** 当前在线安装最近一次确认的授权工作区身份（规范目录清单），用于判断是否占用同一项目。 */
+  private activeAuthorizedDirs: string[] = [];
   private readonly registeringSockets = new WeakMap<WebSocket, Array<() => Promise<void>>>();
   private readonly authorizationSyncSockets = new WeakSet<WebSocket>();
   private readonly preciseAuthorizationSockets = new WeakSet<WebSocket>();
@@ -652,6 +654,11 @@ export class WorkerHub {
     return this.online && this.socket !== null && this.socket.readyState === 1;
   }
 
+  /** 宽限/离线异步兜底期间可能已有新连接握手完成，用独立检查避免旧闭包类型收窄误判。 */
+  private hasOpenSocket(): boolean {
+    return Boolean(this.socket && this.socket.readyState === 1);
+  }
+
   /** 自动派发须等本次连接的恢复与编排对账完成。 */
   public isQueueDispatchReady(): boolean {
     return this.isOnline() && this.reconcilingSocket !== this.socket;
@@ -673,6 +680,12 @@ export class WorkerHub {
   public getActiveNodeId(): string | null {
     if (this.socket && !this.online) return null;
     return this.nodeId;
+  }
+
+  /** 当前在线安装确认过的授权工作区身份；离线或换线后不沿用旧连接。 */
+  public getActiveAuthorizedDirs(): string[] {
+    if (!this.isOnline()) return [];
+    return [...this.activeAuthorizedDirs];
   }
 
   /** 当前连接态：online / reconnecting / offline */
@@ -1151,6 +1164,10 @@ export class WorkerHub {
     this.agentActivities.clear();
     this.nodeId = nodeId;
     this.workerInstallId = installId;
+    // hello 中的授权目录代表该安装当前持有的工作区身份；随后 sync_dirs 响应会继续更新。
+    this.activeAuthorizedDirs = Array.isArray(payload.authorizedDirs)
+      ? payload.authorizedDirs.filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000)
+      : [];
     if (payload.contextProtocol === 1 && installId) this.contextInstalls.set(socket, installId);
     this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
       UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
@@ -1227,7 +1244,11 @@ export class WorkerHub {
     const connection = this.captureCodeControlConnection();
     if (!connection || connection.nodeId !== nodeId) return;
     try {
-      await this.callWorkerRpc('projects.add_dir', { absPath }, PROJECT_CONTROL_TIMEOUT_MS);
+      const added = await this.callWorkerRpc<{ authorizedDirs?: string[] }>('projects.add_dir', { absPath }, PROJECT_CONTROL_TIMEOUT_MS);
+      if (Array.isArray(added?.authorizedDirs) && this.captureCodeControlConnection()?.identity === connection.identity) {
+        this.activeAuthorizedDirs = added.authorizedDirs
+          .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
+      }
     } catch (error) {
       // 授权已落库，换线后让对应安装同步权威目录。
       this.logger.warn({ nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '工作区目录同步待补偿');
@@ -1304,9 +1325,14 @@ export class WorkerHub {
   ): Promise<boolean> {
     const { projectId, stops } = revocation;
     if (this.captureCodeControlConnection()?.identity !== socket) return false;
-    const synced = await this.callWorkerRpc<{ projectId?: string; authorizationApplied?: boolean; stoppedSessionIds?: string[] }>('projects.revoke', {
+    const synced = await this.callWorkerRpc<{ projectId?: string; authorizationApplied?: boolean; stoppedSessionIds?: string[];
+      authorizedDirs?: string[] }>('projects.revoke', {
       projectId, authorizedDirs, stops,
     }, timeout);
+    if (Array.isArray(synced?.authorizedDirs) && this.socket === socket && this.nodeId === nodeId) {
+      this.activeAuthorizedDirs = synced.authorizedDirs
+        .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
+    }
     const confirmed = synced?.stoppedSessionIds;
     if (synced?.projectId !== projectId || synced.authorizationApplied !== true || !Array.isArray(confirmed) ||
         new Set(confirmed).size !== confirmed.length || !confirmed.every((id) => stops.some(({ sessionId }) => sessionId === id))) return false;
@@ -1376,6 +1402,10 @@ export class WorkerHub {
     const synced = revocations.length
       ? await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshot, PROJECT_CONTROL_TIMEOUT_MS)
       : await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshot);
+    if (Array.isArray(synced?.authorizedDirs) && this.socket === socket && this.nodeId === nodeId) {
+      this.activeAuthorizedDirs = synced.authorizedDirs
+        .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
+    }
     if (modern && synced?.authorizationApplied !== true) throw new Error('Worker 未确认权限同步');
     if (!precise && revocations.length && !Array.isArray(synced?.authorizedDirs)) throw new Error('旧 Worker 未确认授权目录');
     if (!precise) await this.reconcileLegacyProjectRevocations(nodeId, socket, revocations);
@@ -1594,6 +1624,7 @@ export class WorkerHub {
     const wasOnline = this.online || this.connectionState === 'online';
     this.online = false;
     this.socket = null;
+    this.activeAuthorizedDirs = [];
     this.connectionState = 'reconnecting';
     this.reconnectDeadlineAt = Date.now() + this.graceMs;
     this.rejectPendingRpcs(reason);
@@ -1643,6 +1674,8 @@ export class WorkerHub {
     reason: string,
     options?: { wasOnline?: boolean }
   ): Promise<void> {
+    // 宽限计时器可能恰好晚于新安装/新连接握手到达，已有在线连接时不得再按离线兜底。
+    if (this.hasOpenSocket()) return;
     const wasOnline = options?.wasOnline ?? this.online;
     this.clearReconnectTimer();
     this.reconnectDeadlineAt = null;
@@ -1666,12 +1699,14 @@ export class WorkerHub {
     if (this.closed) return;
 
     try {
+      if (this.hasOpenSocket()) return;
       if (this.nodeId) {
         await this.dbContext.query(
           `UPDATE worker_nodes SET online = FALSE, updated_at = NOW() WHERE id = $1`,
           [this.nodeId]
         );
       }
+      if (this.hasOpenSocket()) return;
 
       const offlineNodeId = this.nodeId;
       const interrupted = await this.dbContext.query<{ id: string }>(

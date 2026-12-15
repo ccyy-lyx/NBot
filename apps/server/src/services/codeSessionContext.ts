@@ -1,5 +1,6 @@
 /** 会话规则透视，统一负责范围计算、脱敏快照读写与刷新代际。 */
 import { createHash, createHmac } from 'node:crypto';
+import path from 'node:path';
 import {
   CodeAgentIdSchema, CodeWorkflowModeSchema, CONTEXT_PROJECT_HINTS, CONTEXT_SCAN_LIMITS, ContextDeliverySchema,
   ContextExclusionIdsSchema, ContextExclusionSnapshotSchema, ContextExclusionUpdateSchema, ContextFailureSchema, ContextReadEvidenceSchema,
@@ -66,6 +67,50 @@ export async function loadContextScope(tx: DbTx, sessionId: string, secret: stri
   return { sessionId, cwd, projectId: row.project_id, nodeId: row.worker_node_id, installId: row.install_id,
     workdirKind: cwd === row.abs_path ? 'project' : 'worktree', agentId, workflowMode, workflowSkill, scopeKey, settingsKey,
     archived: Boolean(row.archived_at) };
+}
+
+function normalizeStorageDirectory(value: string): string {
+  const raw = value.trim();
+  if (!raw) return '';
+  // 只做格式等价归一（分隔符/尾斜杠/Windows 大小写），不读取 Hub 本机目录内容。
+  if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\')) {
+    return path.win32.resolve(raw).replace(/\\+$/, '').toLowerCase();
+  }
+  const posix = path.posix.resolve(raw.replaceAll('\\', '/'));
+  return posix.length > 1 ? posix.replace(/\/+$/, '') : posix;
+}
+
+function sameStorageDirectory(left: string, right: string): boolean {
+  const a = normalizeStorageDirectory(left);
+  const b = normalizeStorageDirectory(right);
+  return Boolean(a && b && a === b);
+}
+
+/**
+ * 仅当权威记录证明另一在线安装当前确实持有/使用同一项目（已登记项目归属或该连接确认的授权工作区身份）时拒绝。
+ * 所属安装离线且无其他安装占用同一项目时允许保存偏好与版本化离线排队，实际派发仍由终检限制所属连接。
+ */
+export async function assertNoForeignProjectOccupancy(tx: DbTx, worker: WorkerHub, sessionId: string): Promise<void> {
+  if (!worker.isOnline()) return;
+  const activeNodeId = worker.getActiveNodeId();
+  if (!activeNodeId) return;
+  const [row] = await tx.query<{ worker_node_id: string; abs_path: string; worktree_path: string | null; worktree_status: string | null }>(
+    `SELECT p.worker_node_id, p.abs_path, s.worktree_path, s.worktree_status
+       FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id WHERE s.id=$1`, [sessionId]);
+  if (!row || activeNodeId === row.worker_node_id) return;
+  const targets = [row.abs_path];
+  if (row.worktree_path && row.worktree_status && !['none', 'removed', 'failed'].includes(row.worktree_status)) {
+    targets.push(row.worktree_path);
+  }
+  const reported = typeof worker.getActiveAuthorizedDirs === 'function' ? worker.getActiveAuthorizedDirs() : [];
+  if (reported.some((dir) => targets.some((target) => sameStorageDirectory(dir, target)))) {
+    throw contextExclusionError('WORKER_INSTALL_MISMATCH');
+  }
+  const registered = await tx.query<{ abs_path: string }>(
+    'SELECT abs_path FROM authorized_projects WHERE worker_node_id=$1', [activeNodeId]);
+  if (registered.some((project) => targets.some((target) => sameStorageDirectory(project.abs_path, target)))) {
+    throw contextExclusionError('WORKER_INSTALL_MISMATCH');
+  }
 }
 
 async function readCache(tx: DbTx, sessionId: string): Promise<CachedContext | undefined> {
@@ -352,8 +397,7 @@ export class CodeSessionContextService {
       if (!slot) throw contextError('NOT_FOUND');
       if (slot.archived_at) throw contextError('CONFLICT');
       await assertContextOwner(tx, owner);
-      const activeNode = this.worker.isOnline() ? this.worker.getActiveNodeId() : null;
-      if (activeNode && activeNode !== slot.worker_node_id) throw contextExclusionError('WORKER_INSTALL_MISMATCH');
+      await assertNoForeignProjectOccupancy(tx, this.worker, sessionId);
       const scope = await loadContextScope(tx, sessionId, this.worker.getExpectedToken());
       if (scope.scopeKey !== scopeKey) throw contextError('CONTEXT_SCOPE_CHANGED');
       const current = prefsOf(slot);

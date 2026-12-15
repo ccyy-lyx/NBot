@@ -43,8 +43,8 @@ import { SessionManager } from './runtime/sessionManager.js';
 import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
-import { ContextScanError, probeProjectPathHints, scanSessionContext } from './runtime/contextFiles.js';
-import { CodeAgentIdSchema, CodeWorkflowModeSchema, ContextExclusionSnapshotSchema, ContextRevisionSchema,
+import { ContextScanError, probeProjectPathHints, scanSessionContext, type ContextScanIo } from './runtime/contextFiles.js';
+import { CodeAgentIdSchema, CodeWorkflowModeSchema, CONTEXT_SCAN_LIMITS, ContextExclusionSnapshotSchema, ContextRevisionSchema,
   ContextScopeKeySchema, UuidSchema, WorkflowSkillIdSchema, type WorkerRegisterPayload } from '@nbot/shared';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
 import { ProcessRegistry } from './runtime/processRegistry.js';
@@ -145,6 +145,10 @@ export interface WorkerClientOptions {
   idleTimeoutMs?: number;
   /** B2-4：原生会话恢复超时；默认 90 秒 */
   recoveryTimeoutMs?: number;
+  /** 测试注入：上下文扫描受限只读 IO，用于精确模拟慢盘、竞态与授权切换。 */
+  contextScanIo?: ContextScanIo;
+  /** 上下文扫描全局并发上限；默认 2，旧扫描未真实退出前持续占槽。 */
+  contextScanConcurrency?: number;
 }
 
 /** B2-4：恢复超时包装；超时后继续等待原 Promise 以便清理可能迟到的会话 */
@@ -280,6 +284,9 @@ export class WorkerClient {
   private readonly stoppingEpochs = new Map<string, string>();
   private readonly pendingStopWrites = new Map<string, string>();
   private readonly recoveringSessions = new Map<string, Promise<void>>();
+  /** 上下文扫描按 session+scope 独占活跃槽；未真实退出前拒绝同范围叠加并限制全局并发。 */
+  private readonly contextScans = new Map<string, { promise: Promise<void>; controller: AbortController }>();
+  private readonly contextScanConcurrency: number;
   /** 只在本机记录各权限上次失效的版本，覆盖等待落盘、排队及异步准备窗口。 */
   private readonly permissionEpochs = new Map<string, Record<CodePermissionMode, number>>();
   private expectsAuthorizationSnapshot = false;
@@ -329,6 +336,7 @@ export class WorkerClient {
 
   constructor(options: WorkerClientOptions) {
     this.options = options;
+    this.contextScanConcurrency = Math.max(1, Math.floor(options.contextScanConcurrency ?? 2));
     // 自动化测试默认使用独立临时 NBOT_HOME，避免并行用例共享进程注册表/安装身份。
     const isolatedTestHome =
       process.env.VITEST && !options.nbotHome && !process.env.NBOT_HOME
@@ -549,8 +557,17 @@ export class WorkerClient {
   }
 
   public updateAuthorizedDirs(dirs: string[]): void {
+    const previousGeneration = this.pathGuard.getAuthorizationGeneration();
     this.pathGuard.setAuthorizedDirs(dirs);
     this.readGuard.setAuthorizedDirs([...this.pathGuard.getAuthorizedDirs(), ...(this.options.readOnlyDirs ?? [])]);
+    if (this.pathGuard.getAuthorizationGeneration() !== previousGeneration) this.abortContextScans('authorization');
+  }
+
+  /** 传播取消信号；扫描只在下一次安全边界响应，槽位仍在 Promise 真实结束后释放。 */
+  private abortContextScans(reason = 'shutdown'): void {
+    for (const scan of this.contextScans.values()) {
+      if (!scan.controller.signal.aborted) scan.controller.abort(reason);
+    }
   }
 
   /** 启动反向长连并在首次连接鉴权成功后 resolve */
@@ -638,6 +655,7 @@ export class WorkerClient {
   public async stop(): Promise<void> {
     this.stopped = true;
     this.connected = false;
+    this.abortContextScans('shutdown');
     this.releaseReconnectAuthorization();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -942,6 +960,7 @@ export class WorkerClient {
       ws.once('close', () => {
         if (this.ws !== ws) return;
         this.connected = false;
+        this.abortContextScans('disconnect');
         if (this.heartbeatTimer) {
           clearInterval(this.heartbeatTimer);
           this.heartbeatTimer = null;
@@ -3166,7 +3185,8 @@ export class WorkerClient {
       if (method === 'projects.revoke') {
         const stoppedSessionIds = await this.revokeProject(params);
         respond({ type: 'rpc.response', reqId, ok: true,
-          data: { projectId: params.projectId, authorizationApplied: true, stoppedSessionIds } });
+          data: { projectId: params.projectId, authorizationApplied: true, stoppedSessionIds,
+            authorizedDirs: this.pathGuard.getAuthorizedDirs() } });
         return;
       }
 
@@ -3410,17 +3430,37 @@ export class WorkerClient {
           respond({ type: 'rpc.response', reqId, ok: false, error: 'CONTEXT_UNSUPPORTED' });
           return;
         }
+        const cwdParam = params.cwd;
         const envelope = { v: 1 as const, scopeKey: scope.data, scanGeneration: generation.data };
+        const scanKey = `${session.data}:${scope.data}`;
+        // 同范围旧扫描尚未真实退出或全局名额已满时立即返回受控超时，绝不叠加新扫描。
+        if (this.contextScans.has(scanKey) || this.contextScans.size >= this.contextScanConcurrency) {
+          respond({ type: 'rpc.response', reqId, ok: true, data: { ...envelope, failure: 'CONTEXT_SCAN_TIMEOUT' } });
+          return;
+        }
+        const controller = new AbortController();
+        const deadline = performance.now() + CONTEXT_SCAN_LIMITS.durationMs;
         const current = () => !this.stopped && (!socket || (this.ws === socket && socket.readyState === WebSocket.OPEN)) &&
           !this.revokedCodeSessions.has(session.data) && !this.revokedCodeProjects.has(project.data);
-        try {
-          const summary = await scanSessionContext({ ...envelope, cwd: params.cwd, sessionId: session.data, projectId: project.data,
-            agentId: agent.data, workflowMode: mode.data, workflowSkill: skill.data }, this.pathGuard, this.bundle, current);
-          respond({ type: 'rpc.response', reqId, ok: true, data: { ...envelope, summary } });
-        } catch (error) {
-          const failure = error instanceof ContextScanError ? error.failure : 'CONTEXT_DIR_UNAVAILABLE';
-          respond({ type: 'rpc.response', reqId, ok: true, data: { ...envelope, failure } });
-        }
+        const entry: { promise: Promise<void>; controller: AbortController } = { promise: Promise.resolve(), controller };
+        const run = (async () => {
+          try {
+            const summary = await scanSessionContext({ ...envelope, cwd: cwdParam, sessionId: session.data,
+              projectId: project.data, agentId: agent.data, workflowMode: mode.data, workflowSkill: skill.data },
+            this.pathGuard, this.bundle, current, {
+              signal: controller.signal, deadline, ...(this.options.contextScanIo ? { io: this.options.contextScanIo } : {}),
+            });
+            respond({ type: 'rpc.response', reqId, ok: true, data: { ...envelope, summary } });
+          } catch (error) {
+            const failure = error instanceof ContextScanError ? error.failure : 'CONTEXT_DIR_UNAVAILABLE';
+            respond({ type: 'rpc.response', reqId, ok: true, data: { ...envelope, failure } });
+          } finally {
+            // 槽位只在真实扫描 Promise 结束后释放，不依赖 Hub RPC 超时回收。
+            if (this.contextScans.get(scanKey) === entry) this.contextScans.delete(scanKey);
+          }
+        })();
+        entry.promise = run;
+        this.contextScans.set(scanKey, entry);
         return;
       }
 
