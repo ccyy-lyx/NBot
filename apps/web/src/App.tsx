@@ -30,6 +30,7 @@ import {
   type CodeAgentQueueStateDto,
   type CodeAgentStatusDto,
   type CodeApprovalDto,
+  type CodeAttachmentMetaDto,
   type CodeApprovalStatus,
   type CodeAttentionEventDto,
   type CodeMessageDto,
@@ -91,7 +92,8 @@ import {
 import { useTheme } from './hooks/useTheme';
 import { pdfSendError } from './hooks/useChatPdfDraft';
 import { useCodeAttention } from './hooks/useCodeAttention';
-import { useCodeSendQueue } from './hooks/useCodeSendQueue';
+import { useCodeSessionContext } from './hooks/useCodeSessionContext';
+import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
 import { ApiClientError, type NBotApiClient } from './lib/api';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
 import {
@@ -377,6 +379,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeDraftRuntimeKind, setCodeDraftRuntimeKind] =
     useState<RuntimeKind | null>(null);
   const [codeDraftInitialContent, setCodeDraftInitialContent] = useState('');
+  const activeCodeSession = activeCodeSessionId
+    ? codeSessions.find((session) => session.id === activeCodeSessionId) ??
+      archivedCodeSessions.find((session) => session.id === activeCodeSessionId) ??
+      codeExtraSessions[activeCodeSessionId] ?? null
+    : null;
+  const activeWorktree = activeCodeSessionId ? codeWorktreeBySession[activeCodeSessionId] : null;
+  const [contextResubmissions, setContextResubmissions] = useState<Record<string, ContextQueuedSend[]>>({});
   // 账号变化后，旧请求不能使用新账号凭据继续读取旧会话。
   const codeAccountRef = useRef({ userId, version: 0 });
   if (codeAccountRef.current.userId !== userId) {
@@ -1688,6 +1697,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     initiallyOnline: false,
   });
   const retainServerQueuedCodeSend = codeSendQueue.retainServerQueued;
+
   // 事件订阅只依赖稳定的 flush 函数与队列快照，避免每次渲染重连 WS
   const {
     flush: flushQueuedCodeSend,
@@ -1698,6 +1708,32 @@ export function AppContent({ initialPath }: AppRouterProps) {
     resumeSync: resumeQueuedCodeSend,
     applyServerStatus: applyCodeQueueServerStatus,
   } = codeSendQueue;
+
+  const activeSessionContext = useCodeSessionContext({
+    api, ownerId: isOwnerRole ? userId : null,
+    sessionId: !codeDraftOpen && pathname.startsWith('/code') ? activeCodeSession?.id ?? null : null,
+    // 已知工作目录或服务端工作流设置改变时，先收起旧数据，随后以 Hub 的 scopeKey 对账。
+    workdirAndSettings: JSON.stringify([
+      activeCodeSession?.projectId, activeCodeSession?.projectAbsPath, activeCodeSession?.agentId,
+      activeWorktree ? [activeWorktree.path, activeWorktree.status] : [activeCodeSession?.worktreePath ?? null, activeCodeSession?.worktreeStatus ?? 'none'],
+      activeCodeSession?.workflowMode, activeCodeSession?.activeWorkflowSkill,
+    ]),
+    onQueueDeliveryChange: hydrateQueuedCodeSend, subscribeWs, subscribeWsState,
+  });
+
+  /** 持久队列确认后消费一次排除，失败或不确定时由队列保留输入与原幂等标识。 */
+  const enqueueContextTask = (sessionId: string, input: {
+    content: string; clientMsgId: string; attachments?: CodeAttachmentMetaDto[]; workflowSkill: WorkflowSkillId;
+  }, onAccepted?: () => void) => {
+    const submission = activeSessionContext.prepareSubmission(sessionId, {
+      workflowSkill: input.workflowSkill, workflowMode: activeCodeSession?.workflowMode,
+    });
+    recordCodeSendStart(sessionId, input.clientMsgId);
+    codeSendQueue.enqueue(sessionId, { ...input, contextExclusion: submission.contextExclusion }, {
+      accepted: (delivery) => { submission.accepted(delivery, true); onAccepted?.(); },
+      rejected: submission.rejected,
+    });
+  };
 
   // O10：切换会话时从 Hub 恢复该会话的持久队列；失败不影响本地使用。
   useEffect(() => {
@@ -1905,6 +1941,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeSkillBySession({});
     setCodeErrorBySession({});
     setCodeQueueSyncErrorBySession({});
+    setContextResubmissions({});
     setCodeConcurrentBySession({});
     setCodeDraftOpen(false);
     setCodeDraftProjectId(null);
@@ -3664,12 +3701,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }
 
         if (nav === 'code' && isOwner) {
-          const activeCodeSession = activeCodeSessionId
-            ? codeSessions.find((s) => s.id === activeCodeSessionId) ??
-              archivedCodeSessions.find((s) => s.id === activeCodeSessionId) ??
-              codeExtraSessions[activeCodeSessionId] ??
-              null
-            : null;
           const sid = activeCodeSession?.id ?? '';
           const activeSkill: WorkflowSkillId =
             (sid ? codeSkillBySession[sid] : undefined) ??
@@ -3691,9 +3722,35 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 )?.activeSessionCount ?? 0
               )
             : 0;
+          const queuedSends = sid ? codeQueueBySession[sid] ?? [] : [];
+          const resubmissions = contextResubmissions[sid] ?? [];
+          const contextErrorMessage = (error: unknown, fallback: string) => error instanceof ApiClientError
+            ? error.userMessage : error instanceof Error && error.message ? error.message : fallback;
+          const setTaskError = (message: string | null) => setCodeErrorBySession((previous) => ({ ...previous, [sid]: message }));
+          const clearResubmission = (id: string) => setContextResubmissions((previous) => {
+            if (!previous[sid]) return previous;
+            return { ...previous, [sid]: previous[sid].filter((item) => item.id !== id) };
+          });
 
           return wrapOwnerBanner(
             <CodeWorkbench
+              contextView={activeSessionContext}
+              contextResubmissions={resubmissions.map((resubmission) => ({
+                id: resubmission.id,
+                content: resubmission.content,
+                onDismiss: () => clearResubmission(resubmission.id),
+                onSubmit: () => {
+                  try {
+                    // 取消只保留输入。重新排队由主人发起并生成新 ID，绑定点击时的当前选择。
+                    enqueueContextTask(sid, { ...resubmission, workflowSkill: activeSkill, clientMsgId: makeRetryMsgId() },
+                      () => clearResubmission(resubmission.id));
+                  } catch (error) {
+                    const message = contextErrorMessage(error, '暂时无法重新排队，请稍后重试。');
+                    setTaskError(message);
+                    showToast('无法重新排队', message);
+                  }
+                },
+              }))}
               attentionTarget={attentionTarget}
               onViewAttentionSession={codeAttention.markSessionRead}
               draftOpen={codeDraftOpen || !activeCodeSession}
@@ -3774,14 +3831,24 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 }
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
                 const rollbackSend = beginDirectCodeSend(sid, clientMsgId);
+                let submission: ReturnType<typeof activeSessionContext.prepareSubmission> | undefined;
                 try {
+                  submission = activeSessionContext.prepareSubmission(sid, {
+                    workflowSkill: activeSkill, workflowMode: activeCodeSession?.workflowMode,
+                  });
                   const res = await api.sendCodeMessage(sid, {
                     content,
                     workflowSkill: activeSkill,
                     clientMsgId,
                     attachments,
+                    contextExclusion: submission.contextExclusion,
                   });
-                  if ('queued' in res && res.queued === true) {
+                  const contextDelivery = res.contextDelivery ?? res.message?.contextDelivery;
+                  const queued = 'queued' in res && res.queued === true;
+                  if (!submission.accepted(contextDelivery, queued)) {
+                    throw new Error('当前任务已在送达前阻断或取消，输入已保留。');
+                  }
+                  if (queued) {
                     rollbackSend();
                     retainServerQueuedCodeSend(
                       sid,
@@ -3790,6 +3857,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
                         workflowSkill: activeSkill,
                         clientMsgId,
                         attachments,
+                        contextDelivery,
+                        contextExclusion: submission.contextExclusion,
                       },
                       res.queueStatus
                     );
@@ -3799,13 +3868,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   }
                 } catch (err) {
                   rollbackSend();
-                  setCodeErrorBySession((prev) => ({
-                    ...prev,
-                    [sid]:
-                      err instanceof ApiClientError
-                        ? err.userMessage
-                        : '发送 Code 任务失败，请稍后重试',
-                  }));
+                  submission?.rejected(err);
+                  setTaskError(contextErrorMessage(err, '发送 Code 任务失败，请稍后重试'));
                   if (
                     err instanceof ApiClientError &&
                     err.code === 'PENDING_QUESTION'
@@ -3835,19 +3899,42 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   showToast('没有可重试的任务', '请直接输入新的任务');
                   return;
                 }
+                let previousDelivery = lastUserMessage.clientMsgId
+                  ? activeSessionContext.receipts[lastUserMessage.clientMsgId] ?? lastUserMessage.contextDelivery : lastUserMessage.contextDelivery;
+                if (lastUserMessage.clientMsgId && previousDelivery) {
+                  const view = codeViewRef.current;
+                  if (activeSessionContext.data) {
+                    previousDelivery = await activeSessionContext.refreshDelivery(lastUserMessage.clientMsgId, activeSessionContext.data.scopeKey) ?? previousDelivery;
+                  }
+                  if (codeViewRef.current !== view) return;
+                  if (previousDelivery.state !== 'delivered' && previousDelivery.state !== 'cancelled') {
+                    showToast('请先核对上次送达', '在「本次加载」确认原任务的送达或取消结果后再提交。');
+                    return;
+                  }
+                }
                 const retrySkill =
                   lastUserMessage.workflowSkill ?? activeSkill;
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
                 const clientMsgId = makeRetryMsgId();
                 const rollbackSend = beginDirectCodeSend(sid, clientMsgId);
+                let submission: ReturnType<typeof activeSessionContext.prepareSubmission> | undefined;
                 try {
+                  submission = activeSessionContext.prepareSubmission(sid, {
+                    workflowSkill: retrySkill, workflowMode: activeCodeSession?.workflowMode,
+                  });
                   const res = await api.sendCodeMessage(sid, {
                     content: lastUserMessage.content,
                     workflowSkill: retrySkill,
                     clientMsgId,
                     attachments: lastUserMessage.attachments,
+                    contextExclusion: submission.contextExclusion,
                   });
-                  if ('queued' in res && res.queued === true) {
+                  const contextDelivery = res.contextDelivery ?? res.message?.contextDelivery;
+                  const queued = 'queued' in res && res.queued === true;
+                  if (!submission.accepted(contextDelivery, queued)) {
+                    throw new Error('当前任务已在送达前阻断或取消。');
+                  }
+                  if (queued) {
                     rollbackSend();
                     retainServerQueuedCodeSend(
                       sid,
@@ -3856,6 +3943,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
                         workflowSkill: retrySkill,
                         clientMsgId,
                         attachments: lastUserMessage.attachments,
+                        contextDelivery,
+                        contextExclusion: submission.contextExclusion,
                       },
                       res.queueStatus
                     );
@@ -3870,10 +3959,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   }
                 } catch (err) {
                   rollbackSend();
-                  const message =
-                    err instanceof ApiClientError
-                      ? err.userMessage
-                      : '重试失败，请稍后重试';
+                  submission?.rejected(err);
+                  const message = contextErrorMessage(err, '重试失败，请稍后重试');
                   setCodeErrorBySession((prev) => ({
                     ...prev,
                     [sid]: message,
@@ -3881,24 +3968,33 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   showToast('重试失败', message);
                 }
               }}
-              queuedSends={
-                sid ? codeQueueBySession[sid] ?? [] : []
-              }
+              queuedSends={queuedSends}
               onQueueSend={(content, clientMsgId, attachments) => {
                 if (!sid) return;
-                recordCodeSendStart(sid, clientMsgId);
-                codeSendQueue.enqueue(sid, {
-                  content,
-                  clientMsgId,
-                  attachments,
-                  workflowSkill: activeSkill,
-                });
+                try {
+                  enqueueContextTask(sid, { content, clientMsgId, attachments, workflowSkill: activeSkill });
+                  setTaskError(null);
+                } catch (error) {
+                  setTaskError(contextErrorMessage(error, '排队任务未受理，请稍后重试。'));
+                  throw error;
+                }
               }}
               onRemoveQueued={(queueItemId) => {
                 if (!sid) return;
-                codeSendQueue.remove(sid, queueItemId);
+                const target = queuedSends.find((item) => item.id === queueItemId);
+                const delivery = target && activeSessionContext.receipts[target.clientMsgId];
+                const account = codeAccountRef.current;
+                void codeSendQueue.remove(sid, queueItemId, delivery).then((cancelled) => {
+                  if (!cancelled || codeAccountRef.current !== account) return;
+                  setContextResubmissions((previous) => ({ ...previous, [sid]: [...(previous[sid] ?? []), cancelled] }));
+                  if (codeViewRef.current.sessionId === sid) {
+                    void activeSessionContext.refresh();
+                    if (activeSessionContext.data) void activeSessionContext.refreshDelivery(cancelled.clientMsgId, activeSessionContext.data.scopeKey);
+                    showToast('已取消排队任务', '在「本次加载」核对选择后可以重新排队。');
+                  }
+                });
               }}
-              onFlushQueued={() => {
+              onFlushQueued={queuedSends[0]?.contextExclusion ? undefined : () => {
                 if (!sid) return;
                 void codeSendQueue.retry(sid);
               }}

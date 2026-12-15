@@ -43,7 +43,7 @@ it('upgrades a database already at 0050 and preserves existing sessions and sour
     const [project] = await db.query<{ id: string }>("INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1, 'old', 'C:/old') RETURNING id", [node.id]);
     const [session] = await db.query<{ id: string }>("INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1, 'codex', 'old') RETURNING id", [project.id]);
     await db.query("INSERT INTO code_questions (code_session_id, req_id, title, questions_json) VALUES ($1, 'old', 'old', '[]')", [session.id]);
-    expect(await db.runMigrations()).toEqual(['0051_code_attention.sql']);
+    expect(await db.runMigrations()).toContain('0051_code_attention.sql');
     expect(await db.runMigrations()).toEqual([]);
     expect(await db.query('SELECT attention_resolved_through_at FROM code_sessions WHERE id = $1', [session.id]))
       .toEqual([{ attention_resolved_through_at: null }]);

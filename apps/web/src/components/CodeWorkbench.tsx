@@ -5,8 +5,11 @@
  */
 import { useEffect, useRef } from 'react';
 import type { CodeAgentId, CodeAttentionEventDto, RuntimeKind } from '@nbot/shared';
+import type { CodeSessionContextView } from '../hooks/useCodeSessionContext';
+import type { ContextQueuedSend } from '../hooks/useCodeSendQueue';
 import { CodeDraftSession, type CodeDraftCreateParams } from './CodeDraftSession';
 import { CodeThread, type CodeThreadProps } from './CodeThread';
+import { CodeRulesView, type ContextResubmission } from './SessionCapabilitiesPopover';
 
 export interface CodeWorkbenchProps extends CodeThreadProps {
   draftOpen: boolean;
@@ -18,6 +21,9 @@ export interface CodeWorkbenchProps extends CodeThreadProps {
   onCreateDraftSession: (params: CodeDraftCreateParams) => Promise<void>;
   attentionTarget?: CodeAttentionEventDto;
   onViewAttentionSession?: (sessionId: string, selected: CodeAttentionEventDto | undefined, signal: AbortSignal) => Promise<void>;
+  contextView?: CodeSessionContextView;
+  contextResubmissions?: ContextResubmission[];
+  queuedSends?: ContextQueuedSend[];
 }
 
 function prioritizeSource<T extends { id: string }>(items: T[], id: string | null) {
@@ -35,6 +41,9 @@ export function CodeWorkbench({
   onCreateDraftSession,
   attentionTarget,
   onViewAttentionSession,
+  contextView,
+  contextResubmissions,
+  queuedSends = [],
   ...threadProps
 }: CodeWorkbenchProps) {
   const sessionId = draftOpen ? undefined : threadProps.activeSession?.id;
@@ -89,9 +98,12 @@ export function CodeWorkbench({
 
   // 保留原处理表单，将收件箱命中的那张卡排在同类事项的首位。
   return <div ref={sourceRef} className="flex min-h-0 flex-1 flex-col">
-    <CodeThread {...threadProps}
-      approvals={approval ? prioritizeSource(threadProps.approvals, approval.id) : threadProps.approvals}
-      questions={question && threadProps.questions ? prioritizeSource(threadProps.questions, question.id) : threadProps.questions}
-    />
+    <CodeRulesView.Provider value={contextView ? { ...contextView, queuedDeliveries: queuedSends, resubmissions: contextResubmissions,
+      selectedWorkflowSkill: threadProps.selectedWorkflowSkill } : null}>
+      <CodeThread key={sessionId} {...threadProps} queuedSends={queuedSends}
+        approvals={approval ? prioritizeSource(threadProps.approvals, approval.id) : threadProps.approvals}
+        questions={question && threadProps.questions ? prioritizeSource(threadProps.questions, question.id) : threadProps.questions}
+      />
+    </CodeRulesView.Provider>
   </div>;
 }

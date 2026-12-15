@@ -3,7 +3,7 @@
  * 职责：连接 /ws/client 后经首帧发送 { type: 'auth', token } 完成鉴权（绝不在 URL 查询串暴露明文令牌），
  * 定期发送带 nonce 的心跳并检测 pong；回前台/切网时立即探活；断线自动退避重连。
  */
-import type { CodeAttentionChanged, WsEvent, WsRevokedPayload } from '@nbot/shared';
+import { ContextScopeKeySchema, type CodeAttentionChanged, type CodeContextChanged, type WsEvent, type WsRevokedPayload } from '@nbot/shared';
 import { getApiBaseUrl } from './api';
 
 const HEARTBEAT_INTERVAL_MS = 25000;
@@ -20,6 +20,16 @@ export function readCodeAttentionChange(event: WsEvent): CodeAttentionChanged | 
   if (typeof revision !== 'string' || !/^\d{1,19}$/.test(revision) || typeof refetchAll !== 'boolean' ||
       !Array.isArray(affectedIds) || !affectedIds.every((id) => typeof id === 'string')) return null;
   return { revision, affectedIds, refetchAll };
+}
+
+/** 规则变更帧只通知失效范围，扫描记录与送达证据仍从 HTTP 读取。 */
+export function readCodeContextChange(event: WsEvent): CodeContextChanged | null {
+  if (event.type !== 'code.context.changed' || !event.payload || typeof event.payload !== 'object') return null;
+  const { sessionId, scopeKey, change, clientMsgId } = event.payload as Partial<CodeContextChanged>;
+  if (typeof sessionId !== 'string' || typeof scopeKey !== 'string' || !ContextScopeKeySchema.safeParse(scopeKey).success ||
+      (change !== 'scanned' && change !== 'prefs' && change !== 'delivery') ||
+      (clientMsgId !== undefined && (typeof clientMsgId !== 'string' || clientMsgId.length === 0 || clientMsgId.length > 64))) return null;
+  return { sessionId, scopeKey, change, clientMsgId };
 }
 
 export interface WsClientOptions {

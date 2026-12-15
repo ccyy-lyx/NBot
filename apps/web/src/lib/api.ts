@@ -58,7 +58,7 @@ import {
   type CodeSessionCreateReq,
   type CodeSessionDto,
   type CodeSessionSettingsReq,
-  type CodeContextScanDto,
+  type CodeSessionContext,
   type CodeSessionStateDto,
   type CodeSessionSwitchAgentReq,
   type CodeStreamReplayDto,
@@ -74,6 +74,9 @@ import {
   type ConversationPurgeReq,
   type ConversationPurgeResp,
   type ConversationRenameReq,
+  type ContextDeliveryDto,
+  type ContextExclusionUpdate,
+  type ContextPrefs,
   type CreateInviteReq,
   type GroupCollabStateDto,
   type GroupModePatchReq,
@@ -122,6 +125,7 @@ export type CodeSendMessageResult =
       workflowSkill?: string;
       concurrentWarningCount: number;
       deduplicated?: boolean;
+      contextDelivery?: ContextDeliveryDto;
     }
   | CodeSendMessageQueuedDto;
 
@@ -142,6 +146,10 @@ const DEFAULT_TIMEOUT_MS = 30000;
 
 function pdfDraftPath(conversationId: string, draftId: string): string {
   return `/api/v1/conversations/${conversationId}/pdf-drafts/${draftId}`;
+}
+
+function codeContextPath(sessionId: string): string {
+  return `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/context`;
 }
 
 export class ApiClientError extends Error {
@@ -1259,9 +1267,23 @@ export class NBotApiClient {
     return this.request(`/api/v1/code/sessions/${sessionId}/state`);
   }
 
-  /** B3-8：仓库规则文件只读扫描（Worker 本地执行） */
-  public getCodeContext(sessionId: string): Promise<CodeContextScanDto> {
-    return this.request(`/api/v1/code/sessions/${sessionId}/context`);
+  /** 本次加载单独处理失权，清除当前范围的旧快照。 */
+  public getCodeContext(sessionId: string, signal?: AbortSignal): Promise<CodeSessionContext> {
+    return this.request(codeContextPath(sessionId), { signal, notifyForbidden: false });
+  }
+
+  public scanCodeContext(sessionId: string, signal?: AbortSignal): Promise<CodeSessionContext> {
+    return this.request(`${codeContextPath(sessionId)}/scan`, { method: 'POST', signal, notifyForbidden: false });
+  }
+
+  public saveCodeContextExclusions(sessionId: string, body: ContextExclusionUpdate, signal?: AbortSignal): Promise<ContextPrefs> {
+    return this.request(`${codeContextPath(sessionId)}/exclusions`, {
+      method: 'PUT', body: JSON.stringify(body), signal, notifyForbidden: false,
+    });
+  }
+
+  public getCodeContextDelivery(sessionId: string, clientMsgId: string, signal?: AbortSignal): Promise<ContextDeliveryDto> {
+    return this.request(`${codeContextPath(sessionId)}/deliveries/${encodeURIComponent(clientMsgId)}`, { signal, notifyForbidden: false });
   }
 
   public sendCodeMessage(
