@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
+  ContextBlockedProofSchema,
   ContextDeliverySchema,
   WorkflowItemIdSchema,
+  type ContextBlockedProof,
   type ContextDeliveryDto,
   type WorkflowItemId,
 } from '@nbot/shared';
@@ -28,6 +30,8 @@ export interface StoredContextDelivery {
   scopeKey: string;
   delivery: ContextDeliveryDto;
   readEvidence: StoredInjectionReadEvidence[];
+  /** 仅执行前阻断且尚未接触外部助手时保存；旧收据缺省表示无证明，按未知处理。 */
+  notSubmittedToAssistant?: ContextBlockedProof;
 }
 
 export interface DispatchReceipt {
@@ -73,6 +77,11 @@ function validStoredContextDelivery(value: unknown): value is StoredContextDeliv
   const delivery = ContextDeliverySchema.safeParse(record.delivery);
   if (!delivery.success) return false;
   if (!['pending', 'blocked', 'delivered', 'unknown'].includes(delivery.data.state)) return false;
+  if (record.notSubmittedToAssistant !== undefined) {
+    const proof = ContextBlockedProofSchema.safeParse(record.notSubmittedToAssistant);
+    if (!proof.success || delivery.data.state !== 'blocked' ||
+        proof.data.reason !== delivery.data.reason) return false;
+  }
   if (!Array.isArray(record.readEvidence) || record.readEvidence.length > 16) return false;
   const seen = new Set<string>();
   for (const item of record.readEvidence) {
@@ -116,7 +125,10 @@ function mergeStoredContextDelivery(
     return 'invalid';
   }
   if (old.state === 'blocked') {
+    // 已有“未交外部助手”证明的阻断不可再被同代际的迟到送达覆盖；无证明旧收据保持兼容。
+    if (existing.notSubmittedToAssistant) return 'unchanged';
     if (next.state === 'delivered') return incoming;
+    if (next.state === 'blocked' && incoming.notSubmittedToAssistant) return incoming;
     return 'unchanged';
   }
   if (old.state === 'unknown' || old.state === 'pending') {

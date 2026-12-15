@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { ContextExclusionSnapshot } from '@nbot/shared';
@@ -11,6 +12,10 @@ import {
   type AgentRuntime,
   type CodingAgentAdapter,
 } from '../src/index.js';
+import { CodexAppServerRuntime } from '../src/runtime/codexAppServerRuntime.js';
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const mockCodexAppServer = path.join(testDir, 'fixtures', 'mockCodexAppServer.mjs');
 
 interface Frame {
   type: string;
@@ -23,7 +28,7 @@ interface Frame {
 const skillMarker = '【指定工作流技能规范：wf-execute';
 
 /** 每个用例独立临时仓库、NBOT_HOME 与真实 WebSocket；外部助手均由替身接收最终字节。 */
-async function fixture() {
+async function fixture(options: { nativeRuntime?: AgentRuntime } = {}) {
   const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'nbot-client-context-'));
   const home = path.join(workspace, 'home');
   const repo = path.join(workspace, 'repo');
@@ -58,7 +63,7 @@ async function fixture() {
   let turn = 0;
   const nativeSends: string[] = [];
   const nativeResumes: string[] = [];
-  const native: AgentRuntime = {
+  const defaultNative: AgentRuntime = {
     id: 'codex', runtimeKind: 'codex-app-server', implementation: 'native-context-fixture',
     async detect() { return nativeReady ? { ready: true } : { ready: false, reason: 'fixture native off' }; },
     async openSession() { return makeNativeSession(`native-ref-${++turn}`); },
@@ -68,16 +73,17 @@ async function fixture() {
         implementation: 'native-context-fixture', providerLabel: 'Fixture', supportsResume: true });
     },
   };
+  const native: AgentRuntime = options.nativeRuntime ?? defaultNative;
   function makeNativeSession(externalRef: string) {
     return {
       runtimeKind: 'codex-app-server' as const,
       implementation: 'native-context-fixture',
       externalRef,
       async *send(input: {
-        text: string; onAccepted?: () => void;
+        text: string; onAccepted?: () => void | Promise<void>;
       }) {
         nativeSends.push(input.text);
-        input.onAccepted?.();
+        await input.onAccepted?.();
         yield normalizeAgentEvent({ kind: 'done', content: 'native ok' });
       },
       async setOptions() {},
@@ -88,11 +94,19 @@ async function fixture() {
   }
 
   const legacySends: Record<string, string[]> = { codex: [], agy: [] };
+  const legacyModes: Record<string, 'normal' | 'empty' | 'error_done'> = { codex: 'normal', agy: 'normal' };
   const legacyAdapter = (id: 'codex' | 'agy'): CodingAgentAdapter => ({
     id, displayName: id, preferredTransport: 'acp',
     async detect() { return { id, name: id, ready: true, transport: 'acp' }; },
     async *runTurn(ctx) {
       legacySends[id].push(ctx.prompt);
+      if (legacyModes[id] === 'empty') return;
+      if (legacyModes[id] === 'error_done') {
+        yield { kind: 'error' as const, content: `${id} legacy rejected` };
+        yield { kind: 'done' as const, content: `${id} legacy synthesized` };
+        return;
+      }
+      await ctx.onAccepted?.();
       yield { kind: 'done' as const, content: `${id} legacy ok`, externalSessionRef: `${id}-legacy-ref` };
     },
   });
@@ -161,8 +175,18 @@ async function fixture() {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.rm(workspace, { recursive: true, force: true, maxRetries: 5 });
   };
+  const getBundle = () => {
+    if (!worker) throw new Error('Worker 尚未启动');
+    return worker.getBundle();
+  };
+  const setBundle = (bundle: ReturnType<WorkerClient['getBundle']>) => {
+    if (!worker) throw new Error('Worker 尚未启动');
+    (worker as unknown as { bundle: unknown }).bundle = bundle;
+  };
   return { workspace, home, repo, startWorker, stop, close, waitFor, send, run, received,
-    deliveryFor, terminalFor, nativeSends, nativeResumes, legacySends, setNativeReady: (value: boolean) => { nativeReady = value; } };
+    deliveryFor, terminalFor, nativeSends, nativeResumes, legacySends, getBundle, setBundle,
+    setNativeReady: (value: boolean) => { nativeReady = value; },
+    setLegacyMode: (id: 'codex' | 'agy', mode: 'normal' | 'empty' | 'error_done') => { legacyModes[id] = mode; } };
 }
 
 afterEach(() => vi.unstubAllEnvs());
@@ -307,4 +331,156 @@ describe('Worker 排除送达与不安全通道阻断', () => {
       await h.close();
     }
   }, 30_000);
+
+  it('真实内置 wf-execute 只排项目基线后最终输入零基线指令且保留技能、通用底线与用户原话', async () => {
+    const h = await fixture();
+    try {
+      const hello = await h.startWorker();
+      const receiptStoreId = String(hello.payload.receiptStoreId);
+      const exclusion = snapshot({ session: ['project.hint:baseline'] });
+      h.run({ sessionId: 'baseline-only', clientMsgId: 'baseline-only', dispatchSeq: '1', receiptStoreId,
+        workflowSkill: 'wf-execute', prompt: '保留我的原始用户指令', contextExclusion: exclusion });
+      await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1), { timeout: 30_000 });
+      const finalInput = h.nativeSends[0]!;
+      expect(finalInput).toContain('【指定工作流技能规范：wf-execute');
+      expect(finalInput).toContain('【通用工程与表达底线】');
+      expect(finalInput).toContain('凡涉及新功能开发');
+      expect(finalInput).toContain('保留我的原始用户指令');
+      expect(finalInput).toContain('零污染铁律');
+      expect(finalInput).toContain('Git 安全红线');
+      expect(finalInput).not.toContain('项目基线');
+      expect(finalInput).not.toContain('../../rules/项目基线.md');
+      expect(finalInput).not.toContain('.agents/rules/项目基线.md');
+      expect(finalInput).not.toContain('存在时必读');
+      const delivery = await h.waitFor('code.context.delivery', (payload) => payload.clientMsgId === 'baseline-only');
+      expect(delivery.payload.delivery).toMatchObject({
+        state: 'delivered', effectiveExcludedIds: ['project.hint:baseline'], reason: null,
+      });
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  it('内置摘录混合块无法安全拆分时接触适配器前阻断，适配器调用为零', async () => {
+    const h = await fixture();
+    try {
+      const hello = await h.startWorker();
+      const bundle = h.getBundle();
+      h.setBundle({
+        ...bundle,
+        skillDocs: {
+          ...bundle.skillDocs,
+          'wf-execute': [
+            '# 混合不可拆分样例',
+            '```text',
+            '读取 .agents/rules/项目基线.md 后再执行固定安全门禁',
+            '```',
+          ].join('\n'),
+        },
+      });
+      h.run({ sessionId: 'mixed-block', clientMsgId: 'mixed-block', dispatchSeq: '1',
+        receiptStoreId: String(hello.payload.receiptStoreId),
+        workflowSkill: 'wf-execute', contextExclusion: snapshot({ once: ['project.hint:baseline'] }) });
+      const delivery = await h.waitFor('code.context.delivery', (payload) => payload.clientMsgId === 'mixed-block');
+      expect(delivery.payload.delivery).toMatchObject({
+        state: 'blocked', reason: 'CONTEXT_EXCLUSION_UNSUPPORTED', includedIds: [],
+      });
+      expect(delivery.payload.notSubmittedToAssistant).toEqual({
+        v: 1, notSubmittedToAssistant: true, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED',
+      });
+      expect(h.nativeSends).toEqual([]);
+      expect(h.legacySends.codex).toEqual([]);
+      expect(h.legacySends.agy).toEqual([]);
+
+      // 断线重启后按同一派发身份补报本地持久化的阻断证明，不重新接触外部助手。
+      await h.stop();
+      await h.startWorker();
+      const beforeReplay = h.received.length;
+      h.send('code.queue_receipt_probe', { sessionId: 'mixed-block', clientMsgId: 'mixed-block',
+        dispatchSeq: '1', receiptStoreId: String(hello.payload.receiptStoreId), leaseToken: 'probe' });
+      const replayed = await h.waitFor('code.context.delivery',
+        (payload) => payload.clientMsgId === 'mixed-block', beforeReplay);
+      expect(replayed.payload.notSubmittedToAssistant).toEqual({
+        v: 1, notSubmittedToAssistant: true, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED',
+      });
+      expect(h.nativeSends).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  it('旧适配器空迭代与只有错误加合成 done 都不推断送达，只有显式确认才写回执', async () => {
+    const h = await fixture();
+    try {
+      const hello = await h.startWorker();
+      const receiptStoreId = String(hello.payload.receiptStoreId);
+      const exclusion = snapshot({ once: ['builtin.skill:wf-execute'] });
+      h.setLegacyMode('codex', 'empty');
+      h.run({ sessionId: 'empty-iteration', clientMsgId: 'empty', dispatchSeq: '1', receiptStoreId,
+        agentId: 'codex', runtimeKind: 'acp', contextExclusion: exclusion });
+      await vi.waitFor(() => expect(h.terminalFor('empty')).toBeDefined(), { timeout: 10_000 });
+      expect(h.deliveryFor('empty')).toBeUndefined();
+
+      h.setLegacyMode('codex', 'error_done');
+      h.run({ sessionId: 'error-done', clientMsgId: 'error-done', dispatchSeq: '1', receiptStoreId,
+        agentId: 'codex', runtimeKind: 'acp', contextExclusion: exclusion });
+      await vi.waitFor(() => expect(h.terminalFor('error-done')).toBeDefined(), { timeout: 10_000 });
+      expect(h.deliveryFor('error-done')).toBeUndefined();
+      expect(h.legacySends.codex).toHaveLength(2);
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  it('真实 Codex 能力返回后启动报错不送达，真实成功仅确认一次且断线后补证不重跑', async () => {
+    const failing = new CodexAppServerRuntime({
+      spawnForTest: { command: process.execPath, args: [mockCodexAppServer] },
+      env: { MOCK_CODEX_TURN_MODE: 'error' },
+    });
+    const failed = await fixture({ nativeRuntime: failing });
+    try {
+      const hello = await failed.startWorker();
+      const receiptStoreId = String(hello.payload.receiptStoreId);
+      failed.run({ sessionId: 'codex-start-fail', clientMsgId: 'start-fail', dispatchSeq: '1', receiptStoreId,
+        workflowSkill: 'wf-execute', contextExclusion: snapshot({ once: ['builtin.skill:wf-execute'] }) });
+      await vi.waitFor(() => expect(failed.terminalFor('start-fail')).toBeDefined(), { timeout: 30_000 });
+      expect(failed.deliveryFor('start-fail')).toBeUndefined();
+    } finally {
+      await failed.close();
+    }
+
+    const real = new CodexAppServerRuntime({
+      spawnForTest: { command: process.execPath, args: [mockCodexAppServer] },
+    });
+    const h = await fixture({ nativeRuntime: real });
+    try {
+      const hello = await h.startWorker();
+      const receiptStoreId = String(hello.payload.receiptStoreId);
+      h.run({ sessionId: 'codex-real-ok', clientMsgId: 'real-ok', dispatchSeq: '1', receiptStoreId,
+        workflowSkill: 'wf-execute', contextExclusion: snapshot({ once: ['builtin.skill:wf-execute'] }) });
+      const delivered = await h.waitFor('code.context.delivery', (payload) => payload.clientMsgId === 'real-ok');
+      expect(delivered.payload).toMatchObject({
+        v: 1, sessionId: 'codex-real-ok', clientMsgId: 'real-ok', dispatchSeq: '1', receiptStoreId,
+        delivery: { state: 'delivered', effectiveExcludedIds: ['builtin.skill:wf-execute'],
+          includedIds: ['project.hint:agents', 'builtin.general'] },
+      });
+      await vi.waitFor(() => expect(h.terminalFor('real-ok')).toBeDefined(), { timeout: 30_000 });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(h.received.filter((frame) => frame.type === 'code.context.delivery' &&
+        frame.payload.clientMsgId === 'real-ok' && (frame.payload.delivery as { state?: string })?.state === 'delivered'))
+        .toHaveLength(1);
+
+      await h.stop();
+      await h.startWorker();
+      const beforeProbe = h.received.length;
+      h.send('code.queue_receipt_probe', { sessionId: 'codex-real-ok', clientMsgId: 'real-ok',
+        dispatchSeq: '1', receiptStoreId, leaseToken: 'probe-lease' });
+      const replayed = await h.waitFor('code.context.delivery',
+        (payload) => payload.clientMsgId === 'real-ok', beforeProbe);
+      expect(replayed.payload.delivery).toMatchObject({ state: 'delivered',
+        includedIds: ['project.hint:agents', 'builtin.general'] });
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
 });

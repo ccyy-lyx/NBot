@@ -18,6 +18,7 @@ import type {
   CodePermissionMode,
   CodeWebSearchMode,
   CodeWorkflowMode,
+  ContextBlockedProof,
   ContextDeliveryDto,
   ContextExclusionSnapshot,
   RuntimeKind,
@@ -1133,6 +1134,8 @@ export class WorkerClient {
         scopeKey: stored.scopeKey,
         delivery: stored.delivery,
         readEvidence: stored.readEvidence,
+        ...(stored.notSubmittedToAssistant
+          ? { notSubmittedToAssistant: stored.notSubmittedToAssistant } : {}),
       },
     });
   }
@@ -1164,9 +1167,14 @@ export class WorkerClient {
     snapshot: ContextExclusionSnapshot;
     delivery: ContextDeliveryDto;
     readEvidence: StoredInjectionReadEvidence[];
+    notSubmittedToAssistant?: ContextBlockedProof;
   }): Promise<void> {
-    const { sessionId, clientMsgId, runId, dispatchSeq, receiptStoreId, snapshot, delivery, readEvidence } = input;
-    const stored: StoredContextDelivery = { scopeKey: snapshot.scopeKey, delivery, readEvidence };
+    const { sessionId, clientMsgId, runId, dispatchSeq, receiptStoreId, snapshot, delivery, readEvidence,
+      notSubmittedToAssistant } = input;
+    const stored: StoredContextDelivery = {
+      scopeKey: snapshot.scopeKey, delivery, readEvidence,
+      ...(notSubmittedToAssistant ? { notSubmittedToAssistant } : {}),
+    };
     if (dispatchSeq && receiptStoreId && clientMsgId) {
       await this.dispatchReceipts.recordContextDelivery({
         sessionId, clientMsgId, dispatchSeq, receiptStoreId, stored,
@@ -1184,6 +1192,7 @@ export class WorkerClient {
         scopeKey: snapshot.scopeKey,
         delivery,
         readEvidence,
+        ...(notSubmittedToAssistant ? { notSubmittedToAssistant } : {}),
       },
     });
   }
@@ -1813,6 +1822,9 @@ export class WorkerClient {
       reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' | 'CONTEXT_SCOPE_CHANGED' = 'CONTEXT_EXCLUSION_UNSUPPORTED'
     ) => {
       if (contextSnapshot && contextActive && clientMsgId) {
+        // 只在尚未接触任何外部助手前调用；带同派发身份的版本化证明随本地收据持久化以便重连重放。
+        const proof: ContextBlockedProof | undefined = dispatchSeq && receiptStoreId
+          ? { v: 1, notSubmittedToAssistant: true, reason } : undefined;
         await this.deliverContextEvidence({
           sessionId, clientMsgId, runId: turnId, dispatchSeq, receiptStoreId, snapshot: contextSnapshot,
           delivery: {
@@ -1820,6 +1832,7 @@ export class WorkerClient {
             deliveredAt: null, reason,
           },
           readEvidence: [],
+          ...(proof ? { notSubmittedToAssistant: proof } : {}),
         });
       }
       rejectTurn('任务已在执行前阻断：当前运行通道无法保障排除所选 NBot 附加项', reason);
@@ -1939,6 +1952,10 @@ export class WorkerClient {
         verifiedProjectRules,
       });
       if (contextActive) {
+        if (wrapped.exclusionError) {
+          await blockedContextTurn('CONTEXT_EXCLUSION_UNSUPPORTED');
+          return;
+        }
         const verificationError = verifyWorkflowWrappedExclusions(wrapped, excludedIds, { workflowSkill, workflowMode });
         if (verificationError) {
           await blockedContextTurn('CONTEXT_EXCLUSION_UNSUPPORTED');
@@ -1946,6 +1963,7 @@ export class WorkerClient {
         }
       }
       let deliveryPromise: Promise<void> | null = null;
+      /** 适配器真实接收确认才触发送达；回调失败保持 unknown，绝不伪造送达或引发重跑。 */
       const confirmDelivered = (): Promise<void> => {
         if (!contextActive || !contextSnapshot || !clientMsgId) return Promise.resolve();
         if (!deliveryPromise) {
@@ -1958,7 +1976,7 @@ export class WorkerClient {
             readEvidence: wrapped.readEvidence.slice(0, 16).map(({ itemId, at }) => ({
               itemId, at, purpose: 'injection' as const,
             })),
-          });
+          }).catch(() => undefined);
         }
         return deliveryPromise;
       };
@@ -2079,7 +2097,6 @@ export class WorkerClient {
           return result.decision;
         };
 
-      let legacySawError = false;
       for await (const ev of adapter.runTurn({
         sessionId,
         cwd: safeCwd,
@@ -2087,14 +2104,10 @@ export class WorkerClient {
         rawUserPrompt: userPrompt,
         workflowSkill,
         signal: controller.signal,
+        onAccepted: confirmDelivered,
         requestApproval: effectiveApprovalHandler,
       })) {
         if (controller.signal.aborted) break;
-        if (ev.kind !== 'error') {
-          await confirmDelivered();
-        } else {
-          legacySawError = true;
-        }
         if (ev.kind === 'text') {
           accumulatedText += ev.content;
         }
@@ -2129,7 +2142,6 @@ export class WorkerClient {
         }
       }
 
-      if (!controller.signal.aborted && !legacySawError) await confirmDelivered();
       if (!emittedDone && !controller.signal.aborted) {
         terminalSent = true;
         this.sendRaw({
@@ -2538,7 +2550,7 @@ export class WorkerClient {
         workflowSkill: params.workflowSkill,
         runId,
         signal: params.signal,
-        onAccepted: () => { void params.onAccepted?.(); },
+        onAccepted: () => params.onAccepted?.(),
         requestApproval,
         withdrawApproval: (workerReqId, reason) => {
           this.approvalGate.withdraw(workerReqId);
@@ -2555,7 +2567,6 @@ export class WorkerClient {
         requestQuestion,
       })) {
         if (params.signal.aborted) break;
-        if (ev.kind !== 'error') await params.onAccepted?.();
         if (ev.kind === 'text') accumulated += ev.content ?? '';
         if (ev.kind === 'done') {
           doneEmitted = true;

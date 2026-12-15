@@ -235,12 +235,118 @@ export interface WorkflowWrappedPromptResult {
   fragments: WorkflowPromptFragment[];
   /** 确实从内置包读入并发出的附加项证据，路径提示本身不算读取仓库文件 */
   readEvidence: WorkflowInjectionReadEvidence[];
+  /** 内置摘录存在无法安全拆分的混合块时返回阻断码，绝不静默丢安全门禁。 */
+  exclusionError?: 'CONTEXT_EXCLUSION_UNSUPPORTED';
 }
 
 const PROJECT_HINT_RULES = [
   { id: 'project.hint:agents' as const, relativePath: 'AGENTS.md' },
   { id: 'project.hint:baseline' as const, relativePath: '.agents/rules/项目基线.md' },
 ] as const;
+
+/** 内置文档中指向项目规则文件的路径模式；只对 NBot 控制的摘录使用，绝不改用户原话。 */
+type FilterableHintId = 'project.hint:agents' | 'project.hint:baseline' | 'project.hint:claude';
+const HINT_DOC_PATTERNS: Array<{ id: FilterableHintId; pattern: RegExp; placeholder: string }> = [
+  { id: 'project.hint:baseline', pattern: /项目基线\.md/g, placeholder: '项目规则' },
+  { id: 'project.hint:agents', pattern: /AGENTS\.md/g, placeholder: '项目规则文件' },
+  { id: 'project.hint:claude', pattern: /CLAUDE\.md/g, placeholder: '项目规则文件' },
+];
+const STRICT_SAFETY_GATE = /严禁|不得|禁止|不允许|零污染|铁律|红线|始终生效/;
+const PURE_HINT_WORDING = /读取|阅读|参见|见|收口在|存在时必读|如有|参考|依据|路径提示|刷新|过期|不存在|已存在/;
+const MIXED_ACTION = /执行(?!模式|流程|切片|开发|结果|步骤)|运行|启动|安装|删除|创建|生成|发送|派发|写入|修改/;
+
+function hasExcludedDocRef(text: string, excluded: Set<FilterableHintId>): boolean {
+  return HINT_DOC_PATTERNS.some((hint) => excluded.has(hint.id) && new RegExp(hint.pattern.source).test(text));
+}
+
+function sanitizeForExcludedHints(text: string, excluded: Set<FilterableHintId>): boolean {
+  let output = false;
+  for (const hint of HINT_DOC_PATTERNS) {
+    if (!excluded.has(hint.id) || !new RegExp(hint.pattern.source).test(text)) continue;
+    output = true;
+    text = text.replace(hint.pattern, hint.placeholder);
+  }
+  if (output || excluded.has('project.hint:baseline')) {
+    text = text.replace(/项目基线/g, '项目规则');
+  }
+  return output;
+}
+
+/** 清理句内括号后保留仍安全的内容；括号中混合安全约束时仅移除含排除路径的子句。 */
+function stripHintParentheticals(line: string, excluded: Set<FilterableHintId>): string {
+  return line.replace(/[（(]([^（）()]*)[）)]/g, (whole, inner: string) => {
+    if (!hasExcludedDocRef(inner, excluded)) return whole;
+    const kept = inner.split(/[，,；;]/u).map((part) => part.trim())
+      .filter((part) => part && !hasExcludedDocRef(part, excluded));
+    return kept.length ? `（${kept.join('，')}）` : '';
+  });
+}
+
+function stripHintLinks(line: string, excluded: Set<FilterableHintId>): string {
+  return line.replace(/\[([^\]]*)\]\(([^)]*)\)/g, (whole, label: string, target: string) => {
+    if (!hasExcludedDocRef(target, excluded)) return whole;
+    return hasExcludedDocRef(label, excluded) ? '' : label;
+  });
+}
+
+/**
+ * 按行/代码块解析 NBot 内置摘录，先索引再删除或中性化被排除项目路径。
+ * 纯路径提示可整行移除；固定安全门禁只中性化路径保留约束；混合操作/代码块/表格无法安全拆分则阻断。
+ */
+function filterWorkflowExcerpt(text: string, excluded: Set<FilterableHintId>):
+  { ok: true; text: string } | { ok: false } {
+  if (!text) return { ok: true, text };
+  if (![...excluded].some((id) => HINT_DOC_PATTERNS.some((hint) => hint.id === id))) {
+    return { ok: true, text };
+  }
+  const lines = text.split(/\r?\n/);
+  const kept: string[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (/^\s*```/.test(line)) {
+      const fence: string[] = [line];
+      index += 1;
+      while (index < lines.length && !/^\s*```/.test(lines[index]!)) {
+        fence.push(lines[index]!);
+        index += 1;
+      }
+      if (index < lines.length) fence.push(lines[index]!);
+      if (hasExcludedDocRef(fence.join('\n'), excluded)) return { ok: false };
+      kept.push(...fence);
+      continue;
+    }
+    if (!hasExcludedDocRef(line, excluded)) {
+      kept.push(sanitizeForExcludedHints(line, excluded) ? line : line.replace(
+        excluded.has('project.hint:baseline') ? /项目基线/g : /$^/g, '项目规则'
+      ));
+      continue;
+    }
+    if (/^\s*\|/.test(line)) return { ok: false };
+    const current = stripHintParentheticals(stripHintLinks(line, excluded), excluded);
+    if (!hasExcludedDocRef(current, excluded)) {
+      kept.push(sanitizeForExcludedHints(current, excluded) ? current : current.replace(/项目基线/g, '项目规则'));
+      continue;
+    }
+    if (STRICT_SAFETY_GATE.test(current)) {
+      // 安全门禁同时夹带读取项目规则的混合操作时无法安全拆分，执行前阻断。
+      if (/(?:读取|阅读|打开|加载)[^。；\n]{0,30}(?:项目基线\.md|AGENTS\.md|CLAUDE\.md)|(?:项目基线\.md|AGENTS\.md|CLAUDE\.md)[^。；\n]{0,20}(?:读取|阅读|打开|加载)/.test(current)) {
+        return { ok: false };
+      }
+      // 固定安全/零污染门禁只去掉路径，保留门禁本身；绝不按全局删除安全约束。
+      const sanitized = current.replace(/项目基线\.md/g, '项目规则')
+        .replace(/AGENTS\.md/g, excluded.has('project.hint:agents') ? '项目规则文件' : 'AGENTS.md')
+        .replace(/CLAUDE\.md/g, excluded.has('project.hint:claude') ? '项目规则文件' : 'CLAUDE.md')
+        .replace(/项目基线/g, '项目规则');
+      kept.push(sanitized.replace(/[ \t]{2,}/g, ' '));
+      continue;
+    }
+    const withoutRefs = current.replace(/项目基线\.md/g, '').replace(/AGENTS\.md/g, '').replace(/CLAUDE\.md/g, '');
+    if (PURE_HINT_WORDING.test(current) && !MIXED_ACTION.test(withoutRefs)) continue;
+    // 无法确认删除路径后仍保留原操作语义的混合块，在接触外部助手前阻断。
+    return { ok: false };
+  }
+  return { ok: true, text: kept.join('\n') };
+}
 
 /** 构造内存中与外部工具无关的统一工作流指令前导（红线 4：严禁向目标目录写入任何工作流文件） */
 export function buildWorkflowWrappedPrompt(params: {
@@ -293,6 +399,23 @@ export function buildWorkflowWrappedPrompt(params: {
   const skillItemId: WorkflowItemId = `builtin.skill:${workflowSkill}`;
   const activeSkillItem: WorkflowItemId = workflowSkill === 'auto' ? autoEntryId : skillItemId;
   const hintMentioned = excluded.has('project.hint:agents') || excluded.has('project.hint:baseline');
+  const filterableHints = new Set<FilterableHintId>(
+    [...excluded].filter((id): id is FilterableHintId =>
+      id === 'project.hint:agents' || id === 'project.hint:baseline' || id === 'project.hint:claude')
+  );
+  const filterExcerpt = (document: string): string | null => {
+    const result = filterWorkflowExcerpt(document, filterableHints);
+    return result.ok ? result.text : null;
+  };
+  const unsupportedResult = (): WorkflowWrappedPromptResult => ({
+    finalPrompt: ['', '【主人原始任务指令】', userPrompt].join('\n'),
+    detectedProjectRules,
+    appliedSkill: workflowSkill,
+    includedIds: [],
+    fragments: [{ ids: [], role: 'user', text: ['', '【主人原始任务指令】', userPrompt].join('\n') }],
+    readEvidence: [],
+    exclusionError: 'CONTEXT_EXCLUSION_UNSUPPORTED',
+  });
 
   const fixedLines: string[] = [
     '【NBot 内置编程工作流运行时指令（免斜杠命令 · 跨助手统一生效）】',
@@ -316,10 +439,12 @@ export function buildWorkflowWrappedPrompt(params: {
 
   if (workflowSkill === 'auto') {
     if (!excluded.has(autoEntryId) && bundle.agentsMd) {
+      const filtered = filterExcerpt(bundle.agentsMd);
+      if (filtered === null) return unsupportedResult();
       fragments.push({
         ids: [autoEntryId],
         role: 'builtin',
-        text: ['', '【入口门禁与双通道分流规范（摘自内置 AGENTS.md）】', bundle.agentsMd.slice(0, 2600)].join('\n'),
+        text: ['', '【入口门禁与双通道分流规范（摘自内置 AGENTS.md）】', filtered.slice(0, 2600)].join('\n'),
       });
       includedIds.push(autoEntryId);
       readEvidence.push({ itemId: autoEntryId, at: now, purpose: 'injection' });
@@ -327,22 +452,26 @@ export function buildWorkflowWrappedPrompt(params: {
   } else {
     const skillText = bundle.skillDocs[workflowSkill] ?? '';
     if (!excluded.has(skillItemId) && skillText) {
+      const filtered = filterExcerpt(skillText);
+      if (filtered === null) return unsupportedResult();
       fragments.push({
         ids: [skillItemId],
         role: 'builtin',
         text: [
           '', `【指定工作流技能规范：${workflowSkill}（严格按以下阶段与门禁执行）】`,
-          skillText.slice(0, 3600),
+          filtered.slice(0, 3600),
         ].join('\n'),
       });
       includedIds.push(skillItemId);
       readEvidence.push({ itemId: skillItemId, at: now, purpose: 'injection' });
     }
     if (!excluded.has('builtin.general') && bundle.generalRulesMd) {
+      const filtered = filterExcerpt(bundle.generalRulesMd);
+      if (filtered === null) return unsupportedResult();
       fragments.push({
         ids: ['builtin.general'],
         role: 'builtin',
-        text: ['', '【通用工程与表达底线】', bundle.generalRulesMd.slice(0, 4800)].join('\n'),
+        text: ['', '【通用工程与表达底线】', filtered.slice(0, 4800)].join('\n'),
       });
       includedIds.push('builtin.general');
       readEvidence.push({ itemId: 'builtin.general', at: now, purpose: 'injection' });
@@ -400,6 +529,13 @@ export function verifyWorkflowWrappedExclusions(
       return 'EXCLUDED_HINT_LINE_REMAINS';
     }
   }
+  // 所有 NBot 控制的最终片段（用户原文片段除外）复核内置摘录里的等价路径与读文件提示。
+  const controlled = wrapped.fragments.filter((fragment) => fragment.role !== 'user')
+    .map((fragment) => fragment.text).join('\n');
+  if (excluded.has('project.hint:baseline') && /项目基线/.test(controlled)) return 'EXCLUDED_HINT_REMAINS';
+  if (excluded.has('project.hint:agents') && /AGENTS\.md/.test(controlled)) return 'EXCLUDED_HINT_REMAINS';
+  if (excluded.has('project.hint:claude') && /CLAUDE\.md/.test(controlled)) return 'EXCLUDED_HINT_REMAINS';
+  if (wrapped.exclusionError) return wrapped.exclusionError;
   return null;
 }
 

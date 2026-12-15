@@ -525,6 +525,45 @@ describe('S2 Codex app-server 原生运行时契约', () => {
     expect(diffTool.status).toBe('completed');
   });
 
+  it('能力事件后 turn/start 报错或缺失 turnId 都不确认接收，真实成功只确认一次且回调失败不重跑', async () => {
+    for (const mode of ['error', 'missing_turn_id']) {
+      const runtime = createRuntime({ MOCK_CODEX_TURN_MODE: mode });
+      const session = await runtime.openSession(sessionOptions());
+      try {
+        let accepted = 0;
+        const events = await collect(session.send({
+          text: 'startup-rejected', workflowSkill: 'auto', onAccepted: () => { accepted += 1; },
+        }));
+        expect(events.some((event) => event.kind === 'error')).toBe(true);
+        expect(events.some((event) => event.kind === 'done')).toBe(true);
+        expect(accepted).toBe(0);
+      } finally {
+        await session.close();
+      }
+    }
+
+    const runtime = createRuntime();
+    const session = await runtime.openSession(sessionOptions());
+    try {
+      let accepted = 0;
+      const events = await collect(session.send({
+        text: 'accepted-once',
+        workflowSkill: 'auto',
+        onAccepted: async () => {
+          accepted += 1;
+          throw new Error('回执写入失败');
+        },
+      }));
+      expect(accepted).toBe(1);
+      expect(events.some((event) => event.kind === 'error')).toBe(false);
+      expect(events.some((event) => event.kind === 'done')).toBe(true);
+      expect(textOf(events)).toContain('history=1');
+      expect(textOf(events)).toContain('accepted-once');
+    } finally {
+      await session.close();
+    }
+  }, 15000);
+
   it('B2-4 账号指纹只返回哈希，不暴露明文；无法确定账号返回 null', async () => {
     const runtime = createRuntime({ MOCK_CODEX_ACCOUNT: 'alice@example.com' });
     const fingerprint = await runtime.getAccountFingerprint();

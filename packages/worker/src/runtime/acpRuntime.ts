@@ -1047,6 +1047,14 @@ class AcpSession implements AgentSession {
           { sessionId: this.sessionId, prompt },
           0
         );
+        // session/prompt 成功且请求体绑定本轮输入；回执回调失败只保留 unknown，不影响本轮收尾。
+        if (!turn.finished) {
+          try {
+            await input.onAccepted?.();
+          } catch {
+            // 保持未确认送达，按原派发身份对账补证。
+          }
+        }
         if (!turn.finished) {
           this.pushEvent(
             normalizeAgentEvent(

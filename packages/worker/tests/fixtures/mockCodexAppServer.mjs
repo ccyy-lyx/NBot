@@ -405,6 +405,15 @@ function handleRequest(id, method, params) {
   }
 
   if (method === 'turn/start') {
+    const turnMode = process.env.MOCK_CODEX_TURN_MODE ?? '';
+    if (turnMode === 'error') {
+      replyError(id, -32001, 'turn start rejected by mock');
+      return;
+    }
+    if (turnMode === 'missing_turn_id') {
+      reply(id, { turn: {} });
+      return;
+    }
     const threadId = String(params.threadId ?? '');
     const thread = threads.get(threadId);
     if (!thread) {

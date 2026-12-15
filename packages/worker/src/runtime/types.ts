@@ -148,8 +148,8 @@ export interface TurnInput {
   requestQuestion?: (
     req: NativeQuestionRequest
   ) => Promise<QuestionAnswerInput>;
-  /** 适配器确认接收本条任务时调用，用于在真实送达时生成排除回执 */
-  onAccepted?: () => void;
+  /** 适配器确认接收本条任务时调用，用于在真实送达时生成排除回执；可等待且只调用一次 */
+  onAccepted?: () => void | Promise<void>;
 }
 
 /** 会话打开参数 */

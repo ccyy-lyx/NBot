@@ -133,6 +133,13 @@ export const ContextDeliverySchema = z.object({
   deliveredAt: timestamp.nullable(), reason: z.enum(['CONTEXT_EXCLUSION_UNSUPPORTED', 'CONTEXT_SCOPE_CHANGED']).nullable(),
 });
 export type ContextDeliveryDto = z.infer<typeof ContextDeliverySchema>;
+/** Worker 在执行前阻断且可证明尚未交付外部助手时携带的版本化证明，绑定原派发身份与收据存储。 */
+export const ContextBlockedProofSchema = z.object({
+  v: z.literal(1),
+  notSubmittedToAssistant: z.literal(true),
+  reason: z.enum(['CONTEXT_EXCLUSION_UNSUPPORTED', 'CONTEXT_SCOPE_CHANGED']),
+}).strict();
+export type ContextBlockedProof = z.infer<typeof ContextBlockedProofSchema>;
 export interface CodeSessionContext {
   sessionId: string;
   scopeKey: string;
