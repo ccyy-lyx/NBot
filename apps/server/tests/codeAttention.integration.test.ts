@@ -7,6 +7,9 @@ import WebSocket from 'ws';
 import type { CodeAttentionListDto } from '@nbot/shared';
 import { createApp } from '../src/app.js';
 import { createDbContext } from '../src/db/index.js';
+import { CodeAttentionService } from '../src/services/codeAttention.js';
+import { withCodeSessionDispatch } from '../src/services/codeDispatchState.js';
+import type { ClientHub } from '../src/ws/clientHub.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 it('exposes an empty owner snapshot and persists preference revisions', async () => {
@@ -157,11 +160,12 @@ async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles:
       dispatch_transport_state,dispatch_run_id) VALUES ($1,'owner','test',$2,$3,'invoked',$4)`, [sessionId, clientMsgId, dispatchSeq, runId]);
     return { sessionId, clientMsgId, runId, dispatchSeq };
   };
-  const stream = async (payload: Record<string, unknown>) => {
-    const eventId = randomUUID();
+  const stream = async (payload: Record<string, unknown>, eventIdOverride?: string) => {
+    const eventId = eventIdOverride ?? randomUUID();
     send('code.stream', { ...payload, eventId });
     await vi.waitFor(() => expect(worker.frames.some((frame) => frame.type === 'code.stream_ack' && frame.payload?.eventId === eventId))
       .toBe(true), { timeout: 5000 });
+    return eventId;
   };
   const snapshot = async (query = '', token = ownerToken): Promise<CodeAttentionListDto> => {
     const result = await request('GET', `${attentionUrl}${query}`, undefined, token);
@@ -180,8 +184,8 @@ async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles:
     worker.ws.close();
     await closed;
   };
-  return { get db() { return bundle.dbContext; }, request, client, familyToken, ownerId, session, activate, send, stream, snapshot, restart,
-    rpc, projectId, disconnectWorker, connectWorker };
+  return { get db() { return bundle.dbContext; }, get bundle() { return bundle; }, request, client, familyToken, ownerId, session,
+    activate, send, stream, snapshot, restart, rpc, projectId, disconnectWorker, connectWorker };
 }
 
 type AttentionClient = Awaited<ReturnType<Awaited<ReturnType<typeof makeAttentionFixture>>['client']>>;
@@ -439,6 +443,481 @@ it('applies the seven-day boundary and start-up backfill using stable sources an
   expect(family.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
   expect(await f.db.query('SELECT id FROM code_attention_events')).toEqual([]);
 }), 45_000);
+
+it('C1 projects root_completed only after orchestration settles and keeps replays idempotent', async () => withAttentionFixture(async (f) => {
+  const root = await f.session();
+  const old = await f.activate(root, '1');
+  await f.stream({ ...old, kind: 'error', content: 'old failure' });
+  const waitProcessed = (sessionId: string, runId: string) => vi.waitFor(async () => {
+    const [row] = await f.db.query<{ terminal_processed_at: Date | string | null }>(
+      `SELECT terminal_processed_at FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2`, [sessionId, runId]);
+    expect(row?.terminal_processed_at).toBeTruthy();
+  }, { timeout: 5000 });
+  await waitProcessed(root, old.runId);
+  expect((await f.snapshot()).recent.map(({ kind, sessionId }) => [kind, sessionId])).toEqual([['failed', root]]);
+
+  const child = await f.session();
+  await f.db.query('UPDATE code_sessions SET parent_session_id = $1, root_session_id = $1, depth = 1 WHERE id = $2', [root, child]);
+  const [subagent] = await f.db.query<{ id: string }>(`INSERT INTO code_subagent_runs
+    (parent_session_id, child_session_id, parent_run_id, title, prompt, status, permission_mode, writable, awaited, idempotency_key)
+    VALUES ($1, $2, $3, 'delegated', 'run child', 'running', 'readonly', FALSE, TRUE, $4) RETURNING id`,
+  [root, child, old.runId, randomUUID()]);
+  expect(subagent.id).toBeTruthy();
+
+  // 根轮次 done 但 awaited 子任务仍运行：编排进入 waiting_subagent，收件箱不得提前报完成。
+  const rootDone = await f.activate(root, '2');
+  await f.stream({ ...rootDone, kind: 'done', content: 'delegated' });
+  await waitProcessed(root, rootDone.runId);
+  await vi.waitFor(async () => expect((await f.db.query<{ status: string }>(
+    'SELECT status FROM code_sessions WHERE id = $1', [root]))[0]?.status).toBe('waiting_subagent'));
+  expect((await f.snapshot()).recent).toEqual([]);
+  expect(await f.db.query("SELECT COUNT(*)::int AS count FROM code_attention_events WHERE code_session_id = $1 AND kind = 'root_completed'", [root]))
+    .toEqual([{ count: 0 }]);
+  // 新一轮成功仍结清对应旧异常。
+  expect(await f.db.query("SELECT settled_reason FROM code_attention_events WHERE code_session_id = $1 AND kind = 'failed'", [root]))
+    .toEqual([{ settled_reason: 'newer_success' }]);
+
+  // 子任务完成会入队 subagent-wake 汇总，但汇总尚未成功执行前仍不得报完成。
+  const childDone = await f.activate(child, '1');
+  await f.stream({ ...childDone, kind: 'done', content: 'child result' });
+  let wakeId = '';
+  let summarySeq = '';
+  await vi.waitFor(async () => {
+    const [run] = await f.db.query<{ status: string }>('SELECT status FROM code_subagent_runs WHERE parent_session_id = $1', [root]);
+    expect(run?.status).toBe('done');
+    const [session] = await f.db.query<{ wake_client_msg_id: string | null; active_dispatch_seq: string | null; status: string }>(
+      `SELECT wake_client_msg_id, active_dispatch_seq::text AS active_dispatch_seq, status FROM code_sessions WHERE id = $1`, [root]);
+    expect(session?.wake_client_msg_id).toMatch(/^subagent-wake:/);
+    expect(session?.active_dispatch_seq).not.toBeNull();
+    expect(session?.status).toBe('running');
+    wakeId = session.wake_client_msg_id!;
+    summarySeq = session.active_dispatch_seq!;
+  }, { timeout: 5000 });
+  expect((await f.snapshot()).recent).toEqual([]);
+  expect(await f.db.query("SELECT COUNT(*)::int AS count FROM code_attention_events WHERE code_session_id = $1 AND kind = 'root_completed'", [root]))
+    .toEqual([{ count: 0 }]);
+
+  // 汇总轮成功后才生成恰好一条 root_completed。
+  const summaryRunId = randomUUID();
+  const summaryPayload = {
+    sessionId: root, clientMsgId: wakeId, dispatchSeq: summarySeq, runId: summaryRunId,
+    kind: 'done', content: 'summary done',
+  };
+  const summaryEventId = await f.stream(summaryPayload);
+  await waitProcessed(root, summaryRunId);
+  await vi.waitFor(async () => expect((await f.snapshot()).recent.map(({ kind, sessionId }) => [kind, sessionId]))
+    .toEqual([['root_completed', root]]));
+  const afterSummary = await f.snapshot();
+  expect(afterSummary.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+  expect(await f.db.query("SELECT kind, source_key FROM code_attention_events WHERE code_session_id = $1 AND kind = 'root_completed'", [root]))
+    .toEqual([{ kind: 'root_completed', source_key: `run:seq:${summarySeq}` }]);
+
+  // 汇总重复帧、终态重放与重启均不重复生成，旧异常仍保持结清。
+  await f.stream(summaryPayload, summaryEventId);
+  await f.db.query(`UPDATE code_turn_runs SET terminal_processed_at = NULL WHERE code_session_id = $1 AND run_id = ANY($2::text[])`,
+    [root, [rootDone.runId, summaryRunId]]);
+  await f.bundle.workerHub.replayPendingCodeTerminals();
+  expect(await f.db.query("SELECT COUNT(*)::int AS count FROM code_attention_events WHERE code_session_id = $1 AND kind = 'root_completed'", [root]))
+    .toEqual([{ count: 1 }]);
+  expect(await f.db.query("SELECT settled_reason FROM code_attention_events WHERE code_session_id = $1 AND kind = 'failed'", [root]))
+    .toEqual([{ settled_reason: 'newer_success' }]);
+  await f.restart();
+  const afterRestart = await f.snapshot();
+  expect(afterRestart.recent.map(({ kind, sessionId }) => [kind, sessionId])).toEqual([['root_completed', root]]);
+  expect(await f.db.query("SELECT COUNT(*)::int AS count FROM code_attention_events WHERE code_session_id = $1 AND kind = 'root_completed'", [root]))
+    .toEqual([{ count: 1 }]);
+}), 45_000);
+
+it('C2/E-I02 anchors recent groups without sliding, pushes filters/paging to SQL, and rejects stale cursors', async () => withAttentionFixture(async (f) => {
+  const sessionA = await f.session();
+  const sessionB = await f.session();
+  const sessionC = await f.session();
+  const pendingSession = await f.session();
+  const expirySession = await f.session();
+  const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const at = (time: string) => `${yesterday}T${time}:00Z`;
+  const seedRecent = async (sessionId: string, kind: 'failed' | 'disconnected', occurredAt: string, id?: string) => {
+    const eventId = id ?? randomUUID();
+    await f.db.query(`INSERT INTO code_attention_events (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+      VALUES ($1, $2, $3, $4, $5, $6)`, [eventId, f.ownerId, sessionId, kind, `seed:${eventId}`, occurredAt]);
+    return eventId;
+  };
+  const seedQuestion = async (sessionId: string, occurredAt: string, options: { id?: string; ignored?: boolean } = {}) => {
+    const eventId = options.id ?? randomUUID();
+    const sourceId = randomUUID();
+    await f.db.query(`INSERT INTO code_questions (id, code_session_id, req_id, title, questions_json, status, created_at)
+      VALUES ($1, $2, $3, 'seed', '[]'::jsonb, 'pending', $4)`, [sourceId, sessionId, randomUUID(), occurredAt]);
+    await f.db.query(`INSERT INTO code_attention_events (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at, ignored_at)
+      VALUES ($1, $2, $3, 'question', $4, $5, $6, $7)`,
+    [eventId, f.ownerId, sessionId, `question:${sourceId}`, sourceId, occurredAt, options.ignored ? occurredAt : null]);
+    return eventId;
+  };
+
+  const a1 = await seedRecent(sessionA, 'failed', at('09:00'), '00000000-0000-4000-8000-000000000001');
+  const a2 = await seedRecent(sessionA, 'failed', at('09:00'), '00000000-0000-4000-8000-000000000002');
+  const a3 = await seedRecent(sessionA, 'failed', at('09:06'), '00000000-0000-4000-8000-000000000003');
+  const a4 = await seedRecent(sessionA, 'failed', at('09:11'), '00000000-0000-4000-8000-000000000004');
+  const b1 = await seedRecent(sessionB, 'disconnected', at('09:07'), '00000000-0000-4000-8000-000000000005');
+  const c1 = await seedRecent(sessionC, 'failed', at('09:00'), '00000000-0000-4000-8000-000000000010');
+  const c2 = await seedRecent(sessionC, 'failed', at('09:06'), '00000000-0000-4000-8000-000000000011');
+  const c3 = await seedRecent(sessionC, 'failed', at('09:11'), '00000000-0000-4000-8000-000000000012');
+  // 超出七天保留期的来源不可见。
+  await seedRecent(sessionC, 'failed', new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+    '00000000-0000-4000-8000-000000000013');
+
+  expect((await f.snapshot(`?sessionId=${sessionC}`)).recent.map(({ id, sourceCount, items }) => [id, sourceCount, items.map(({ id: itemId }) => itemId)]))
+    .toEqual([[c3, 1, [c3]], [c1, 2, [c1, c2]]]);
+  expect((await f.snapshot(`?sessionId=${sessionA}`)).recent.map(({ id, sourceCount, items }) => [id, sourceCount, items.map(({ id: itemId }) => itemId)]))
+    .toEqual([[a4, 1, [a4]], [a1, 3, [a1, a2, a3]]]);
+
+  // 忽略组首锚后组边界按新首条重算（09:06 锚定接纳 09:11）；撤销后恢复原分组。
+  const beforeIgnore = await f.snapshot(`?sessionId=${sessionC}`);
+  const groupUrl = `${attentionUrl}/groups/${c1}`;
+  const firstGroup = await f.request('GET', `${groupUrl}?revision=${beforeIgnore.revision}&limit=1`);
+  expect(firstGroup.statusCode).toBe(200);
+  expect(firstGroup.json().data).toMatchObject({ sourceCount: 2, unreadCount: 2, items: [{ id: c1 }] });
+  const secondGroup = await f.request('GET', `${groupUrl}?revision=${beforeIgnore.revision}&cursor=${firstGroup.json().data.cursor}`);
+  expect(secondGroup.json().data.items.map(({ id }: { id: string }) => id)).toEqual([c2]);
+  expect(secondGroup.json().data.cursor).toBeNull();
+
+  const ignored = await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [c1] });
+  expect(ignored.statusCode).toBe(200);
+  expect((await f.snapshot(`?sessionId=${sessionC}`)).recent.map(({ id, sourceCount, items }) => [id, sourceCount, items.map(({ id: itemId }) => itemId)]))
+    .toEqual([[c2, 2, [c2, c3]]]);
+  expect((await f.request('GET', `${groupUrl}?revision=${beforeIgnore.revision}&cursor=${firstGroup.json().data.cursor}`)).json().error.code)
+    .toBe('ATTENTION_CURSOR_STALE');
+  const restored = await f.request('PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [c1] });
+  expect(restored.statusCode).toBe(200);
+  expect((await f.snapshot(`?sessionId=${sessionC}`)).recent.map(({ id, sourceCount }) => [id, sourceCount]))
+    .toEqual([[c3, 1], [c1, 2]]);
+
+  // 待办与已忽略按 (occurred_at,id) keyset 翻页；同时间戳 UUID 顺序确定且跨页无漏重。
+  const baseMs = Date.now() - 60 * 60 * 1000;
+  const pendingSeed = [
+    { id: '00000000-0000-4000-8000-000000000103', at: new Date(baseMs - 2_000).toISOString() },
+    { id: '00000000-0000-4000-8000-000000000101', at: new Date(baseMs - 1_000).toISOString() },
+    { id: '00000000-0000-4000-8000-000000000102', at: new Date(baseMs - 2_000).toISOString() },
+    { id: '00000000-0000-4000-8000-000000000104', at: new Date(baseMs - 3_000).toISOString() },
+    { id: '00000000-0000-4000-8000-000000000105', at: new Date(baseMs - 4_000).toISOString() },
+    { id: '00000000-0000-4000-8000-000000000106', at: new Date(baseMs - 5_000).toISOString() },
+    { id: '00000000-0000-4000-8000-000000000107', at: new Date(baseMs - 6_000).toISOString() },
+  ];
+  for (const item of pendingSeed) await seedQuestion(pendingSession, item.at, { id: item.id });
+  const expectedPending = pendingSeed.slice().sort((x, y) => y.at.localeCompare(x.at) || y.id.localeCompare(x.id)).map(({ id }) => id);
+  const collect = async (view: 'pending' | 'ignored', sessionId: string, limit: number) => {
+    const ids: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const query = `?view=${view}&limit=${limit}&sessionId=${sessionId}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      const response = await f.request('GET', `${attentionUrl}${query}`);
+      expect(response.statusCode).toBe(200);
+      const data = response.json().data as CodeAttentionListDto;
+      expect(data.pending.length + data.recent.length + data.ignored.length).toBeLessThanOrEqual(limit);
+      const items = view === 'pending' ? data.pending : data.ignored;
+      expect(items.length).toBeLessThanOrEqual(limit);
+      ids.push(...items.map(({ id }) => id));
+      cursor = data.nextCursor ?? undefined;
+    } while (cursor);
+    return ids;
+  };
+  expect(await collect('pending', pendingSession, 2)).toEqual(expectedPending);
+  expect(new Set(expectedPending).size).toBe(7);
+
+  const ignoredSeed: string[] = [];
+  for (let index = 0; index < 5; index += 1) {
+    ignoredSeed.push(await seedQuestion(pendingSession, new Date(baseMs - 20_000 - index * 1_000).toISOString(),
+      { ignored: true }));
+  }
+  const expectedIgnored = ignoredSeed.slice();
+  expect(await collect('ignored', pendingSession, 2)).toEqual(expectedIgnored);
+
+  // 最近动态按组尾时间倒序、同尾时间按首锚 ID 倒序；跨页无漏重。
+  const full = await f.snapshot();
+  expect(full.recent.map(({ id }) => id)).toEqual([c3, a4, b1, c1, a1]);
+  const pagedRecentIds: string[] = [];
+  let recentCursor: string | undefined;
+  do {
+    const data = await f.snapshot(`?view=recent&limit=1${recentCursor ? `&cursor=${encodeURIComponent(recentCursor)}` : ''}`);
+    expect(data.pending).toEqual([]);
+    expect(data.ignored).toEqual([]);
+    expect(data.recent.length).toBeLessThanOrEqual(1);
+    pagedRecentIds.push(...data.recent.map(({ id }) => id));
+    recentCursor = data.nextCursor ?? undefined;
+  } while (recentCursor);
+  expect(pagedRecentIds).toEqual(full.recent.map(({ id }) => id));
+  expect(new Set(pagedRecentIds).size).toBe(pagedRecentIds.length);
+
+  // 单会话查询只返回该会话事项，但全局计数不受会话过滤影响。
+  const scopedA = await f.snapshot(`?sessionId=${sessionA}`);
+  expect(scopedA.pending).toEqual([]);
+  expect(scopedA.ignored).toEqual([]);
+  expect(scopedA.recent.every(({ sessionId }) => sessionId === sessionA)).toBe(true);
+  expect(scopedA.counts).toEqual(full.counts);
+
+  // 失效游标：篡改、跨视图、跨会话、版本变更、all 视图与过期均返回 409。
+  const firstPending = await f.request('GET', `${attentionUrl}?view=pending&limit=2&sessionId=${pendingSession}`);
+  const pendingCursor: string = firstPending.json().data.nextCursor;
+  expect(pendingCursor).toBeTruthy();
+  const tampered = `${pendingCursor.slice(0, -1)}${pendingCursor.endsWith('A') ? 'B' : 'A'}`;
+  for (const query of [
+    `?view=pending&limit=2&sessionId=${pendingSession}&cursor=${encodeURIComponent(tampered)}`,
+    `?view=pending&limit=2&sessionId=${sessionA}&cursor=${encodeURIComponent(pendingCursor)}`,
+    `?view=ignored&limit=2&sessionId=${pendingSession}&cursor=${encodeURIComponent(pendingCursor)}`,
+  ]) {
+    const stale = await f.request('GET', `${attentionUrl}${query}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+  }
+  const readTarget = expectedPending[0];
+  expect((await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [readTarget] })).statusCode).toBe(200);
+  const staleAfterRevision = await f.request('GET',
+    `${attentionUrl}?view=pending&limit=2&sessionId=${pendingSession}&cursor=${encodeURIComponent(pendingCursor)}`);
+  expect(staleAfterRevision.statusCode).toBe(409);
+  expect(staleAfterRevision.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+  const allWithCursor = await f.request('GET', `${attentionUrl}?view=all&cursor=${encodeURIComponent(pendingCursor)}`);
+  expect(allWithCursor.statusCode).toBe(409);
+  expect(allWithCursor.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+
+  // 7 天到期会同时使游标过期：临近到期来源产生的游标在界限后返回 409。
+  const newerExpiring = await seedRecent(expirySession, 'failed', new Date(Date.now() - 60 * 60 * 1000).toISOString());
+  await seedRecent(expirySession, 'failed', new Date(Date.now() - 7 * 24 * 60 * 60 * 1000 + 1_800).toISOString());
+  const expiringPage = await f.snapshot(`?view=recent&limit=1&sessionId=${expirySession}`);
+  expect(expiringPage.recent.map(({ id }) => id)).toEqual([newerExpiring]);
+  expect(expiringPage.nextCursor).toBeTruthy();
+  await new Promise((resolve) => setTimeout(resolve, 2_200));
+  const expired = await f.request('GET',
+    `${attentionUrl}?view=recent&limit=1&sessionId=${expirySession}&cursor=${encodeURIComponent(expiringPage.nextCursor!)}`);
+  expect(expired.statusCode).toBe(409);
+  expect(expired.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+  // expiring 行超过七天边界后自然不再进入任何视图。
+  expect((await f.snapshot(`?sessionId=${expirySession}`)).recent.map(({ id }) => id)).toEqual([newerExpiring]);
+
+  // 免打扰收起最近动态并按规则只计待办未读；恢复后重新呈现。
+  const quietResult = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true });
+  expect(quietResult.statusCode).toBe(200);
+  expect(quietResult.json().data).toMatchObject({ quiet: true, counts: { pendingCount: 12, ignoredPendingCount: 5, unreadCount: 6 } });
+  expect((await f.snapshot()).recent).toEqual([]);
+  await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: false });
+  expect((await f.snapshot()).counts).toMatchObject({ pendingCount: 12, ignoredPendingCount: 5, unreadCount: 15 });
+
+  // 读、忽略、撤销并发：互不覆盖，版本与读态/忽略态保持一致。
+  const concurrencyTargets = expectedPending.slice(1, 4);
+  const ignoredTarget = expectedIgnored[0];
+  const concurrent = await Promise.all([
+    f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [concurrencyTargets[0]] }),
+    f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [concurrencyTargets[1]] }),
+    f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [concurrencyTargets[2]] }),
+    f.request('PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [ignoredTarget] }),
+  ]);
+  expect(concurrent.map(({ statusCode }) => statusCode)).toEqual([200, 200, 200, 200]);
+  const afterConcurrent = await f.snapshot(`?sessionId=${pendingSession}&limit=100`);
+  const byId = new Map(afterConcurrent.pending.map((item) => [item.id, item]));
+  expect(byId.get(concurrencyTargets[0])?.readAt).toBeTruthy();
+  expect(byId.get(concurrencyTargets[1])?.readAt).toBeTruthy();
+  expect(byId.has(concurrencyTargets[2])).toBe(false);
+  expect(afterConcurrent.ignored.some(({ id }) => id === concurrencyTargets[2])).toBe(true);
+  expect(afterConcurrent.pending.some(({ id }) => id === ignoredTarget)).toBe(true);
+  expect(afterConcurrent.ignored.some(({ id }) => id === ignoredTarget)).toBe(false);
+  expect(afterConcurrent.recent).toEqual([]);
+}), 60_000);
+
+it('C2/E-I02 keeps inbox and group queries pushed down, bounded and free of N+1 loading', async () => withAttentionFixture(async (f) => {
+  const sessionA = await f.session();
+  const sessionB = await f.session();
+  await f.db.query(`INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+    SELECT $1, $2, 'failed', 'bulk-a:' || g::text, NOW() - (g::text || ' minutes')::interval
+    FROM generate_series(1, 200) g`, [f.ownerId, sessionA]);
+  await f.db.query(`INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+    SELECT $1, $2, 'failed', 'bulk-b:' || g::text, NOW() - (g::text || ' minutes')::interval
+    FROM generate_series(1, 80) g`, [f.ownerId, sessionB]);
+  await f.db.query(`INSERT INTO code_questions (code_session_id, req_id, title, questions_json, status, created_at)
+    SELECT $1, 'bulk-q-' || g::text, 'bulk', '[]'::jsonb, 'pending', NOW() - (g::text || ' seconds')::interval
+    FROM generate_series(1, 60) g`, [sessionA]);
+  await f.db.query(`INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, source_id, occurred_at)
+    SELECT $1, q.code_session_id, 'question', 'question:' || q.id::text, q.id, q.created_at
+    FROM code_questions q WHERE q.code_session_id = $2 AND q.req_id LIKE 'bulk-q-%'`, [f.ownerId, sessionA]);
+  await f.db.query(`UPDATE code_attention_events SET ignored_at = NOW() WHERE id IN (
+    SELECT id FROM code_attention_events WHERE code_session_id = $1 AND kind = 'question'
+    ORDER BY occurred_at DESC LIMIT 40)`, [sessionA]);
+
+  async function measure<T>(work: () => Promise<T>) {
+    const records: Array<{ sql: string; rowCount: number; rowSessions: string[] }> = [];
+    const original = f.db.withTransaction.bind(f.db);
+    const spy = vi.spyOn(f.db, 'withTransaction').mockImplementation(function patched(workTx) {
+      return original((tx) => workTx({
+        ...tx,
+        query: async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+          const rows = await tx.query<R>(sql, params);
+          records.push({
+            sql, rowCount: rows.length,
+            rowSessions: rows.flatMap((row) => typeof row?.code_session_id === 'string' ? [row.code_session_id] : []),
+          });
+          return rows;
+        },
+      }));
+    });
+    try {
+      const value = await work();
+      return { value, records };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  const full = await f.snapshot('?limit=5');
+  const fullCounts = full.counts;
+  expect(fullCounts).toEqual({ unreadCount: 300, pendingCount: 60, ignoredPendingCount: 40 });
+  expect([full.pending.length, full.ignored.length, full.recent.length]).toEqual([5, 5, 5]);
+  expect(full.nextCursor).toBeNull();
+
+  const listed = await measure(() => f.request('GET', `${attentionUrl}?view=all&limit=5`));
+  expect(listed.value.statusCode).toBe(200);
+  // 260 条以上活跃来源只发出常数条 SQL，每条返回行严格受 limit 约束。
+  expect(listed.records.length).toBeLessThanOrEqual(8);
+  expect(listed.records.reduce((sum, record) => sum + record.rowCount, 0)).toBeLessThan(70);
+  expect(Math.max(...listed.records.map((record) => record.rowCount))).toBeLessThanOrEqual(25);
+  expect(listed.records.filter(({ sql }) => sql.includes('WITH RECURSIVE ordered')).length).toBe(1);
+  expect(listed.records.filter(({ sql }) => sql.includes('WITH g AS (')).length).toBe(1);
+
+  const scoped = await measure(() => f.request('GET', `${attentionUrl}?view=all&limit=5&sessionId=${sessionA}`));
+  expect(scoped.value.statusCode).toBe(200);
+  const scopedData = scoped.value.json().data as CodeAttentionListDto;
+  expect(scopedData.counts).toEqual(fullCounts);
+  expect(scoped.records.length).toBeLessThanOrEqual(9);
+  expect(scoped.records.reduce((sum, record) => sum + record.rowCount, 0)).toBeLessThan(70);
+  expect(scoped.records.flatMap(({ rowSessions }) => rowSessions).every((id) => id === sessionA)).toBe(true);
+  expect(scopedData.recent.every(({ sessionId }) => sessionId === sessionA)).toBe(true);
+  expect(scopedData.pending.every(({ sessionId }) => sessionId === sessionA)).toBe(true);
+  expect(scopedData.ignored.every(({ sessionId }) => sessionId === sessionA)).toBe(true);
+  const eventQueries = scoped.records.filter(({ rowSessions }) => rowSessions.length > 0);
+  expect(eventQueries.length).toBeGreaterThan(0);
+  expect(eventQueries.every(({ sql }) => sql.includes('code_session_id'))).toBe(true);
+
+  // 展开组先定位归属与边界，再按组内 keyset 限页，查询数不随来源条数增长。
+  const firstGroup = full.recent.reduce((best, group) => group.sourceCount > best.sourceCount ? group : best, full.recent[0]);
+  expect(firstGroup.sourceCount).toBeGreaterThan(3);
+  const groupUrl = `${attentionUrl}/groups/${firstGroup.id}?revision=${full.revision}&limit=3`;
+  const firstPage = await measure(() => f.request('GET', groupUrl));
+  expect(firstPage.value.statusCode).toBe(200);
+  expect(firstPage.records.length).toBeLessThanOrEqual(6);
+  expect(Math.max(...firstPage.records.map(({ rowCount }) => rowCount))).toBeLessThanOrEqual(4);
+  const groupItems: Array<{ id: string; occurredAt: string }> = firstPage.value.json().data.items;
+  let groupCursor: string | null = firstPage.value.json().data.cursor;
+  expect(groupCursor).toBeTruthy();
+  while (groupCursor) {
+    const pageResult = await measure(() => f.request('GET', `${groupUrl}&cursor=${encodeURIComponent(groupCursor!)}`));
+    expect(pageResult.value.statusCode).toBe(200);
+    expect(pageResult.records.length).toBeLessThanOrEqual(7);
+    expect(Math.max(...pageResult.records.map(({ rowCount }) => rowCount))).toBeLessThanOrEqual(4);
+    const pageData = pageResult.value.json().data;
+    groupItems.push(...pageData.items);
+    groupCursor = pageData.cursor;
+  }
+  expect(groupItems).toHaveLength(firstGroup.sourceCount);
+  expect(new Set(groupItems.map(({ id }) => id)).size).toBe(firstGroup.sourceCount);
+  const sortedGroupItems = groupItems.slice().sort((left, right) => {
+    if (left.occurredAt !== right.occurredAt) return left.occurredAt.localeCompare(right.occurredAt);
+    return left.id.localeCompare(right.id);
+  });
+  expect(groupItems.map(({ id }) => id)).toEqual(sortedGroupItems.map(({ id }) => id));
+}), 45_000);
+
+it('C2/E-I02 reconciles legacy pending and expiry in bounded resumable batches without per-source N+1', async () => withAttentionFixture(async (f) => {
+  const legacySessions: string[] = [];
+  for (let index = 0; index < 45; index += 1) {
+    const [session] = await f.db.query<{ id: string }>(`INSERT INTO code_sessions (project_id, agent_id, title, status)
+      VALUES ($1, 'codex', $2, 'idle') RETURNING id`, [f.projectId, `legacy-pending-${index}`]);
+    legacySessions.push(session.id);
+    await f.db.query(`INSERT INTO code_questions (code_session_id, req_id, title, questions_json, status)
+      VALUES ($1, $2, 'legacy', '[]'::jsonb, 'pending')`, [session.id, `legacy-${index}`]);
+  }
+  const notifications: Array<{ ownerId: string; revision: string; refetchAll: boolean }> = [];
+  const service = new CodeAttentionService(f.db, {
+    sendCodeAttentionChanged: (ownerId: string, payload: { revision: string; refetchAll: boolean }) => {
+      notifications.push({ ownerId, revision: payload.revision, refetchAll: payload.refetchAll });
+    },
+  } as unknown as ClientHub, (sessionId, work) => withCodeSessionDispatch(f.db, sessionId, work));
+  const sqlLog: string[] = [];
+  let failOnSettle: number | null = null;
+  let settleCalls = 0;
+  const originalTransaction = f.db.withTransaction.bind(f.db);
+  const originalQuery = f.db.query.bind(f.db);
+  const transactionSpy = vi.spyOn(f.db, 'withTransaction').mockImplementation(function wrapped(workTx) {
+    return originalTransaction((tx) => workTx({
+      ...tx,
+      query: async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+        sqlLog.push(sql);
+        if (sql.includes('UPDATE code_attention_events e SET') && sql.includes('settled_reason')) {
+          settleCalls += 1;
+          if (failOnSettle !== null && settleCalls === failOnSettle) throw new Error('fixture: reconcile batch failed');
+        }
+        return tx.query<R>(sql, params);
+      },
+    }));
+  });
+  const querySpy = vi.spyOn(f.db, 'query').mockImplementation(function wrappedQuery(sql, params) {
+    sqlLog.push(sql);
+    return originalQuery(sql, params);
+  });
+  try {
+    await service.start(() => undefined);
+    await service.close();
+    const pendingInserts = sqlLog.filter((sql) => sql.includes('INSERT INTO code_attention_events')
+      && sql.includes('CROSS JOIN LATERAL') && sql.includes('ON CONFLICT (owner_user_id, code_session_id, source_key) DO NOTHING'));
+    expect(pendingInserts.length).toBeLessThanOrEqual(3);
+    expect(sqlLog.length).toBeLessThan(legacySessions.length);
+    expect(notifications.length).toBeLessThanOrEqual(3);
+    expect(notifications.every(({ refetchAll }) => refetchAll)).toBe(true);
+    expect(await f.db.query(`SELECT COUNT(*)::int AS count FROM code_attention_events WHERE kind = 'question'`))
+      .toEqual([{ count: 45 }]);
+    // 已经承接的旧会话不再参与后续周期批量，避免占用预算。
+    await f.db.query(`UPDATE code_questions SET status = 'closed' WHERE req_id LIKE 'legacy-%'`);
+    await f.db.query(`UPDATE code_attention_events SET settled_at = NOW(), settled_reason = 'source_resolved' WHERE kind = 'question'`);
+
+    await f.db.query(`INSERT INTO code_sessions (project_id, agent_id, title, status)
+      SELECT $1, 'codex', 'old-expired-' || g::text, 'idle' FROM generate_series(1, 130) g`, [f.projectId]);
+    await f.db.query(`INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+      SELECT $1, s.id, 'failed', 'old-expired:' || s.id::text, NOW() - INTERVAL '8 days'
+      FROM code_sessions s WHERE s.project_id = $2 AND s.title LIKE 'old-expired-%'`, [f.ownerId, f.projectId]);
+    const reconcile = (options?: { maxSessions?: number }) =>
+      (service as unknown as { reconcile(options?: { maxSessions?: number }): Promise<void> }).reconcile(options);
+
+    sqlLog.length = 0;
+    await reconcile({ maxSessions: 100 });
+    expect(await f.db.query(`SELECT COUNT(*)::int AS count FROM code_attention_events
+      WHERE source_key LIKE 'old-expired:%' AND settled_at IS NOT NULL`)).toEqual([{ count: 100 }]);
+    expect(await f.db.query(`SELECT COUNT(*)::int AS count FROM code_attention_events
+      WHERE source_key LIKE 'old-expired:%' AND settled_at IS NULL`)).toEqual([{ count: 30 }]);
+    expect(sqlLog.length).toBeLessThan(60);
+    expect(sqlLog.length).toBeLessThan(100);
+    expect(sqlLog.filter((sql) => sql.includes('UPDATE code_attention_events e SET')).length).toBeLessThanOrEqual(5);
+
+    sqlLog.length = 0;
+    await reconcile({ maxSessions: 100 });
+    expect(await f.db.query(`SELECT COUNT(*)::int AS count FROM code_attention_events
+      WHERE source_key LIKE 'old-expired:%' AND settled_reason = 'expired'`)).toEqual([{ count: 130 }]);
+    expect(sqlLog.length).toBeLessThan(40);
+
+    // 批内失败整批回滚且游标不前进；下一轮从原批续跑直至全部结清。
+    await f.db.query(`INSERT INTO code_sessions (project_id, agent_id, title, status)
+      SELECT $1, 'codex', 'resume-fail-' || g::text, 'idle' FROM generate_series(1, 25) g`, [f.projectId]);
+    await f.db.query(`INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+      SELECT $1, s.id, 'failed', 'resume-fail:' || s.id::text, NOW() - INTERVAL '8 days'
+      FROM code_sessions s WHERE s.project_id = $2 AND s.title LIKE 'resume-fail-%'`, [f.ownerId, f.projectId]);
+    settleCalls = 0;
+    failOnSettle = 2;
+    await expect(reconcile({ maxSessions: 100 })).rejects.toThrow('fixture: reconcile batch failed');
+    expect(await f.db.query(`SELECT COUNT(*)::int AS count FROM code_attention_events
+      WHERE source_key LIKE 'resume-fail:%' AND settled_at IS NOT NULL`)).toEqual([{ count: 20 }]);
+    failOnSettle = null;
+    await reconcile({ maxSessions: 100 });
+    expect(await f.db.query(`SELECT COUNT(*)::int AS count FROM code_attention_events
+      WHERE source_key LIKE 'resume-fail:%' AND settled_at IS NOT NULL`)).toEqual([{ count: 25 }]);
+  } finally {
+    transactionSpy.mockRestore();
+    querySpy.mockRestore();
+  }
+}), 60_000);
 
 it('projects an owned disconnect and abort once, and rejects a later result for those turns', async () => withAttentionFixture(async (f) => {
   const first = await f.activate(await f.session());

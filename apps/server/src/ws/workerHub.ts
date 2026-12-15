@@ -8,8 +8,8 @@
  */
 import crypto from 'node:crypto';
 import {
-  invalidatePendingAttentionSources, mergeAttentionChanges, publishAttentionChange, recordRunAttention, resolveRunAttention,
-  settlePendingAttention,
+  invalidatePendingAttentionSources, mergeAttentionChanges, projectRootCompletion, publishAttentionChange,
+  recordRunAttention, resolveRunAttention, settlePendingAttention, type AttentionChange,
 } from '../services/codeAttention.js';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
@@ -2316,9 +2316,9 @@ export class WorkerHub {
         const pending = await invalidatePendingAttentionSources(tx, sessionId, 'terminal', [...(this.answeringQuestions.get(sessionId) ?? [])]);
         const recovered = runStatus === 'done'
           ? await resolveRunAttention(tx, sessionId, appliedDispatchSeq, 'newer_success', runId) : undefined;
-        const run = await recordRunAttention(tx, sessionId,
-          runStatus === 'done' ? 'root_completed' : runStatus === 'aborted' ? 'aborted' : 'failed',
-          { dispatchSeq: appliedDispatchSeq, runId });
+        // root_completed 不能在本轮结束即投影：等编排完成等待/汇总判定后由 processCodeTerminal 统一结清。
+        const run = runStatus === 'done' ? undefined : await recordRunAttention(tx, sessionId,
+          runStatus === 'aborted' ? 'aborted' : 'failed', { dispatchSeq: appliedDispatchSeq, runId });
         attention = mergeAttentionChanges(pending, recovered, run);
       }
 
@@ -2586,13 +2586,26 @@ export class WorkerHub {
       );
       if (!pending) return;
       await this.hooks.onTurnTerminal(sessionId, kind, clientMsgId, runId, seq);
-      await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
-        await lockCodeDispatchSlot(tx, sessionId);
-        await tx.query(
-          `UPDATE code_turn_runs SET terminal_processed_at = NOW() WHERE code_session_id = $1
-             AND run_id = $2 AND terminal_seq = $3 AND terminal_processed_at IS NULL`, [sessionId, runId, seq]
-        );
-      }));
+      const projected: AttentionChange | undefined = await withCodeSessionDispatch(this.dbContext, sessionId,
+        () => this.dbContext.withTransaction(async (tx) => {
+          await lockCodeDispatchSlot(tx, sessionId);
+          const [pendingRun] = await tx.query<{ id: string }>(
+            `SELECT id FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2
+               AND terminal_seq = $3 AND terminal_processed_at IS NULL FOR UPDATE`,
+            [sessionId, runId, seq]
+          );
+          if (!pendingRun) return undefined;
+          // 编排已提交等待/汇总/取消结果后，在会话锁内重新核验最终结清事实再投影唯一完成事件。
+          const attention = kind === 'done'
+            ? await projectRootCompletion(tx, sessionId, { runId, clientMsgId, seq })
+            : undefined;
+          await tx.query(
+            `UPDATE code_turn_runs SET terminal_processed_at = NOW() WHERE code_session_id = $1
+               AND run_id = $2 AND terminal_seq = $3 AND terminal_processed_at IS NULL`, [sessionId, runId, seq]
+          );
+          return attention;
+        }));
+      publishAttentionChange(this.clientHub, projected);
       await this.hooks.onCodeTerminalProcessed?.(sessionId);
     } catch (error) {
       this.logger.warn({ sessionId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
