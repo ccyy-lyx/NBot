@@ -121,15 +121,19 @@ export function applicableExclusionIds(ids: WorkflowItemId[], mode: unknown, ski
     (skill === 'auto' ? id === 'builtin.entry' : id === 'builtin.general' || id === `builtin.skill:${skill}`));
 }
 
-/** 当前阶段没有可核验送达的通道，带选择的快照与非法存量数据都不得派发。 */
+/** 快照是否带有效排除（非法存量也返回 true）；S9 由派发入口据此检查能力与范围。 */
 export function hasFrozenContextExclusions(snapshot: unknown): boolean {
   if (snapshot == null) return false;
   const parsed = ContextExclusionSnapshotSchema.safeParse(snapshot);
   return !parsed.success || parsed.data.onceExcludedIds.length + parsed.data.sessionExcludedIds.length > 0;
 }
 
+/** 只校验快照结构；能力与范围在真正派发入队前由当前 Worker 连接决定。 */
 export function requireContextDispatchReady(snapshot: unknown): void {
-  if (hasFrozenContextExclusions(snapshot)) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+  if (snapshot == null) return;
+  if (!ContextExclusionSnapshotSchema.safeParse(snapshot).success) {
+    throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+  }
 }
 
 export const PENDING_SUBAGENT_STOP = '父会话已停止，正在结束子任务';
@@ -239,7 +243,9 @@ export async function publishCodeDispatch(
 ): Promise<string> {
   const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
   if (!input || input.dispatch_close_reason !== null) throw new Error('派发输入不存在或已关闭');
-  requireContextDispatchReady(input.context_exclusion_snapshot);
+  if (input.context_exclusion_snapshot != null && !ContextExclusionSnapshotSchema.safeParse(input.context_exclusion_snapshot).success) {
+    throw new Error('派发输入的排除快照无效');
+  }
   // 已分配的世代只在证明从未调用且仍拥有水位时可重用。
   if (input.dispatch_seq !== null && (input.dispatch_transport_state !== 'not_called' ||
       input.dispatch_run_id || String(input.dispatch_stop_epoch) !== stopEpoch)) {

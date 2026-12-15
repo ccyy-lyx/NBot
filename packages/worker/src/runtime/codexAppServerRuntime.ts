@@ -1444,9 +1444,14 @@ class CodexAppServerSession implements AgentSession {
       this.options.permissionMode,
       this.options.providerMeta
     );
-    const extraDirectories = [...(this.options.additionalDirectories ?? [])];
-    if (this.options.workflowBundleDir) {
-      extraDirectories.push(this.options.workflowBundleDir);
+    // 有排除项时不得把包含全部技能说明的工作流目录挂载给外部助手。
+    const contextExcluded = (this.options.contextExclusion?.onceExcludedIds.length ?? 0) +
+      (this.options.contextExclusion?.sessionExcludedIds.length ?? 0) > 0;
+    const bundleDir = this.options.workflowBundleDir;
+    const extraDirectories = [...(this.options.additionalDirectories ?? [])].filter((dir) =>
+      !contextExcluded || !bundleDir || path.resolve(dir) !== path.resolve(bundleDir));
+    if (bundleDir && !contextExcluded) {
+      extraDirectories.push(bundleDir);
     }
     if (this.options.attachmentsDir) {
       extraDirectories.push(this.options.attachmentsDir);

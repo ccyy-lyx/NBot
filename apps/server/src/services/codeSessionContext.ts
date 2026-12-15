@@ -89,10 +89,39 @@ export function readContextDelivery(value: unknown): ContextDeliveryDto | undefi
   return result.success ? result.data : undefined;
 }
 
+export function contextExclusionIds(snapshot: ContextExclusionSnapshot | null | undefined): WorkflowItemId[] {
+  return [...new Set([...(snapshot?.onceExcludedIds ?? []), ...(snapshot?.sessionExcludedIds ?? [])])];
+}
+
 export function blockedContextDelivery(clientMsgId: string, snapshot: ContextExclusionSnapshot | null,
   reason: NonNullable<ContextDeliveryDto['reason']> = 'CONTEXT_EXCLUSION_UNSUPPORTED'): ContextDeliveryDto | null {
-  const ids = [...new Set([...(snapshot?.onceExcludedIds ?? []), ...(snapshot?.sessionExcludedIds ?? [])])];
+  const ids = contextExclusionIds(snapshot);
   return ids.length ? { clientMsgId, state: 'blocked', effectiveExcludedIds: ids, includedIds: [], deliveredAt: null, reason } : null;
+}
+
+/** 新任务受理时的初始回执：有排除要求且当前可执行时显示待发送，无有效排除时为 null。 */
+export function initialContextDelivery(clientMsgId: string, snapshot: ContextExclusionSnapshot | null,
+  options: { supported: boolean; scopeChanged?: boolean }): ContextDeliveryDto | null {
+  const ids = contextExclusionIds(snapshot);
+  if (!ids.length) return null;
+  if (options.scopeChanged) return blockedContextDelivery(clientMsgId, snapshot, 'CONTEXT_SCOPE_CHANGED');
+  if (!options.supported) return blockedContextDelivery(clientMsgId, snapshot, 'CONTEXT_EXCLUSION_UNSUPPORTED');
+  return {
+    clientMsgId, state: 'pending', effectiveExcludedIds: ids, includedIds: [],
+    deliveredAt: null, reason: null,
+  };
+}
+
+/** 未确认送达的执行结果标记为 unknown，后续真实回执可补证为 delivered。 */
+export function unknownContextDelivery(clientMsgId: string, snapshot: ContextExclusionSnapshot | null,
+  existing?: ContextDeliveryDto): ContextDeliveryDto | null {
+  const ids = contextExclusionIds(snapshot);
+  if (!ids.length) return null;
+  if (existing?.state === 'delivered' || existing?.state === 'blocked' || existing?.state === 'cancelled') return existing;
+  return {
+    clientMsgId, state: 'unknown', effectiveExcludedIds: ids,
+    includedIds: existing?.includedIds ?? [], deliveredAt: null, reason: null,
+  };
 }
 
 async function assertAvailableItems(tx: DbTx, scope: ContextScope, ids: WorkflowItemId[], skill: WorkflowSkillId): Promise<void> {
@@ -133,6 +162,63 @@ export async function freezeGeneratedContextExclusions(tx: DbTx, slot: CodeDispa
   if (ids.length === 0) return null;
   const scope = await loadContextScope(tx, slot.id, secret());
   return { v: 1, scopeKey: scope.scopeKey, onceExcludedIds: [], sessionExcludedIds: ids };
+}
+
+export interface ContextInjectionEvidenceInput {
+  itemId: WorkflowItemId;
+  at: string;
+  purpose: 'injection';
+}
+
+/**
+ * 将真实送达回执里的内置项读取证据并入当前范围缓存。
+ * 仅更新同范围缓存；路径提示的拼装不算读取仓库文件，不进入这里。
+ */
+export async function recordContextInjectionEvidence(
+  tx: DbTx,
+  sessionId: string,
+  scopeKey: string,
+  readEvidence: ContextInjectionEvidenceInput[]
+): Promise<void> {
+  if (!readEvidence.length) return;
+  const [row] = await tx.query<{ scope_key: string; snapshot: unknown; read_evidence: Record<string, unknown> | null }>(
+    `SELECT scope_key, snapshot, read_evidence FROM code_session_context_cache WHERE code_session_id=$1 FOR UPDATE`, [sessionId]
+  );
+  if (!row || row.scope_key !== scopeKey) return;
+  const previous = row.read_evidence && typeof row.read_evidence === 'object' && !Array.isArray(row.read_evidence)
+    ? row.read_evidence : {};
+  const evidenceMap: Record<string, ContextReadEvidence> = {};
+  for (const [id, value] of Object.entries(previous)) {
+    const parsed = ContextReadEvidenceSchema.safeParse(value);
+    if (parsed.success) evidenceMap[id] = parsed.data;
+  }
+  const summary = ContextScanSummarySchema.safeParse(row.snapshot);
+  const addons = summary.success
+    ? summary.data.addons.map((addon) => {
+        const incoming = readEvidence.filter((item) => item.itemId === addon.id)
+          .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
+        if (!incoming) return addon;
+        const older = contextReadEvidenceOlder(evidenceMap[addon.id], addon.read);
+        const latest = !older || Date.parse(incoming.at) >= Date.parse(older.lastReadAt)
+          ? { lastReadAt: incoming.at, purpose: 'injection' as const } : older;
+        return { ...addon, read: latest };
+      })
+    : [];
+  for (const item of readEvidence) {
+    const current = evidenceMap[item.itemId];
+    if (!current || Date.parse(item.at) >= Date.parse(current.lastReadAt)) {
+      evidenceMap[item.itemId] = { lastReadAt: item.at, purpose: 'injection' };
+    }
+  }
+  const nextSnapshot = summary.success ? { ...summary.data, addons } : null;
+  await tx.query(`UPDATE code_session_context_cache SET snapshot=COALESCE($2::jsonb, snapshot),
+    read_evidence=$3::jsonb WHERE code_session_id=$1 AND scope_key=$4`,
+  [sessionId, nextSnapshot ? JSON.stringify(nextSnapshot) : null, JSON.stringify(evidenceMap), scopeKey]);
+}
+
+function contextReadEvidenceOlder(a?: ContextReadEvidence, b?: ContextReadEvidence | null): ContextReadEvidence | null {
+  if (a && b) return Date.parse(a.lastReadAt) >= Date.parse(b.lastReadAt) ? a : b;
+  return a ?? b ?? null;
 }
 
 /** 证据仅按当前规则 ID 合并，丢弃旧范围以及不属于快照的自由字段。 */
@@ -217,6 +303,26 @@ export class CodeSessionContextService {
     const current = await loadContextScope(this.db, sessionId, this.worker.getExpectedToken());
     if (current.scopeKey === scopeKey) this.worker.publishCodeContext(owner.id, { sessionId, scopeKey, change: 'prefs' });
     return prefs;
+  }
+
+  /** 主人查询单条任务的真实送达回执；不存在、无回执或不可见统一 404。 */
+  public getDelivery(sessionId: string, owner: AuthenticatedUser, clientMsgId: string): Promise<ContextDeliveryDto> {
+    return this.db.withTransaction(async (tx) => {
+      await assertContextOwner(tx, owner);
+      const [session] = await tx.query<{ id: string }>('SELECT id FROM code_sessions WHERE id=$1', [sessionId]);
+      if (!session) throw new AppError({ statusCode: 404, code: 'NOT_FOUND',
+        message: 'Context delivery not found', userMessage: '未找到该任务的送达记录' });
+      const [message] = await tx.query<{ context_delivery: unknown }>(
+        `SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2
+           AND context_delivery IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1`, [sessionId, clientMsgId]);
+      const [queue] = message ? [] : await tx.query<{ context_delivery: unknown }>(
+        `SELECT context_delivery FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2
+           AND context_delivery IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT 1`, [sessionId, clientMsgId]);
+      const delivery = readContextDelivery(message?.context_delivery ?? queue?.context_delivery);
+      if (!delivery) throw new AppError({ statusCode: 404, code: 'NOT_FOUND',
+        message: 'Context delivery not found', userMessage: '未找到该任务的送达记录' });
+      return delivery;
+    });
   }
 
   /** GET 读取匹配范围的缓存，打开页面不会触发 Worker 或写入时间。 */

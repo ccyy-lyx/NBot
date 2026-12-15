@@ -3,7 +3,7 @@
  * 只返回路径、大小与修改时间，不读取/上传内容；用于 Code 会话「本次加载 → 仓库规则」透视。
  */
 import fs from 'node:fs/promises';
-import { constants, type BigIntStats } from 'node:fs';
+import { constants, lstatSync, realpathSync, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import {
   CONTEXT_PROJECT_HINTS, CONTEXT_ROOT_FILES, CONTEXT_RULE_DIRS, CONTEXT_SCAN_LIMITS,
@@ -56,6 +56,62 @@ async function addDirectory(
     }
   } catch {
     // 目录不存在/无权限时跳过
+  }
+}
+
+const PROJECT_PATH_HINTS = ['AGENTS.md', '.agents/rules/项目基线.md'] as const;
+
+function sameResolvedPath(a: string, b: string): boolean {
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+/**
+ * 项目路径提示的只读无链接探测：逐级确认不是软链/junction 且在授权范围内。
+ * 任一层身份无法确认时省略该提示，避免把授权外或链接目标路径发给助手。
+ */
+export function probeProjectPathHints(
+  cwd: string,
+  guard?: PathGuard,
+  stillAuthorized?: () => boolean
+): string[] {
+  try {
+    if (!cwd.trim() || !path.isAbsolute(cwd)) return [];
+    const requestedRoot = path.resolve(cwd);
+    if (guard && (!guard.isPathAuthorized(requestedRoot) || (stillAuthorized && !stillAuthorized()))) return [];
+    const drive = path.parse(requestedRoot).root;
+    let cursor = drive;
+    for (const segment of path.relative(drive, requestedRoot).split(path.sep).filter(Boolean)) {
+      cursor = path.join(cursor, segment);
+      const stat = lstatSync(cursor);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return [];
+    }
+    if (!sameResolvedPath(realpathSync(requestedRoot), requestedRoot)) return [];
+    const verified: string[] = [];
+    for (const relativePath of PROJECT_PATH_HINTS) {
+      try {
+        const segments = relativePath.split('/');
+        let full = requestedRoot;
+        let valid = true;
+        for (const [index, segment] of segments.entries()) {
+          full = path.join(full, segment);
+          const stat = lstatSync(full);
+          if (stat.isSymbolicLink() || (index < segments.length - 1 ? !stat.isDirectory() : !stat.isFile())) {
+            valid = false;
+            break;
+          }
+        }
+        if (!valid || !sameResolvedPath(realpathSync(full), full)) continue;
+        if (guard && (!guard.isPathAuthorized(full) || (stillAuthorized && !stillAuthorized()))) return [];
+        verified.push(relativePath);
+      } catch {
+        // 不存在的候选按缺省省略；不可访问或链接同样不提示
+      }
+    }
+    return verified;
+  } catch {
+    return [];
   }
 }
 

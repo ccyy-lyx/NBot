@@ -112,6 +112,28 @@ export class SessionManager {
   }
 
   /**
+   * 判断下一次 ensure 是否必须续接一个不透明的外部会话。
+   * 有排除要求的任务必须在接触外部助手前确认不会走该路径，否则先阻断。
+   */
+  public wouldUseOpaqueResume(
+    nbotSessionId: string,
+    runtime: AgentRuntime,
+    options: SessionOptions,
+    resumeRef?: string | null
+  ): boolean {
+    const existing = this.entries.get(nbotSessionId);
+    if (existing && existing.runtime.id !== runtime.id) return false;
+    if (existing && existing.session.runtimeKind === runtime.runtimeKind) {
+      if (!existing.activeTurn && !sameSessionOptions(existing.options, options)) {
+        const ref = existing.session.externalRef?.trim() || resumeRef?.trim();
+        return Boolean(ref);
+      }
+      return false;
+    }
+    return Boolean(resumeRef && resumeRef.trim());
+  }
+
+  /**
    * 复用同一原生会话；不存在时按 resumeRef 续接或新建。
    * 模型/档位有变化时先尝试原地切，失败再续接，最后才新建（rebuilt=true 供 UI 提示）。
    */

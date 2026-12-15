@@ -15,6 +15,7 @@ import {
   CODING_FLOW_REQUIRED_FILES,
   type InjectWorkflowResp,
   type CodeWorkflowMode,
+  type WorkflowItemId,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
   type WorkflowUpgradeCategory,
@@ -212,6 +213,35 @@ export function validateAndLoadWorkflowBundle(
   };
 }
 
+/** 一次任务实际送给外部助手的独立片段。排除项只从候选片段中删除，不生成替代摘要。 */
+export interface WorkflowPromptFragment {
+  ids: WorkflowItemId[];
+  role: 'fixed' | 'builtin' | 'hint' | 'user';
+  text: string;
+}
+
+export interface WorkflowInjectionReadEvidence {
+  itemId: WorkflowItemId;
+  at: string;
+  purpose: 'injection';
+}
+
+export interface WorkflowWrappedPromptResult {
+  finalPrompt: string;
+  detectedProjectRules: string[];
+  appliedSkill: WorkflowSkillId;
+  /** 实际渲染的 NBot 附加项（已排除项永远不在其中） */
+  includedIds: WorkflowItemId[];
+  fragments: WorkflowPromptFragment[];
+  /** 确实从内置包读入并发出的附加项证据，路径提示本身不算读取仓库文件 */
+  readEvidence: WorkflowInjectionReadEvidence[];
+}
+
+const PROJECT_HINT_RULES = [
+  { id: 'project.hint:agents' as const, relativePath: 'AGENTS.md' },
+  { id: 'project.hint:baseline' as const, relativePath: '.agents/rules/项目基线.md' },
+] as const;
+
 /** 构造内存中与外部工具无关的统一工作流指令前导（红线 4：严禁向目标目录写入任何工作流文件） */
 export function buildWorkflowWrappedPrompt(params: {
   cwd: string;
@@ -220,67 +250,157 @@ export function buildWorkflowWrappedPrompt(params: {
   /** O9：native/off 不注入内置规范；缺省 nbot 保持旧行为 */
   workflowMode?: CodeWorkflowMode;
   bundle: LoadedWorkflowBundle;
-}): {
-  finalPrompt: string;
-  detectedProjectRules: string[];
-  appliedSkill: WorkflowSkillId;
-} {
-  const { cwd, userPrompt, workflowSkill, workflowMode = 'nbot', bundle } = params;
+  /** 本次任务冻结的排除项；在渲染前从候选片段删除 */
+  excludedIds?: readonly WorkflowItemId[];
+  /** 已通过无链接同范围探测确认存在的项目提示路径；缺省沿用旧探测 */
+  verifiedProjectRules?: readonly string[];
+}): WorkflowWrappedPromptResult {
+  const {
+    cwd, userPrompt, workflowSkill, workflowMode = 'nbot', bundle,
+    excludedIds = [], verifiedProjectRules,
+  } = params;
+  const excluded = new Set<WorkflowItemId>(excludedIds);
 
   if (workflowMode === 'native' || workflowMode === 'off' || workflowSkill === 'none') {
     return {
       finalPrompt: userPrompt,
       detectedProjectRules: [],
       appliedSkill: workflowSkill,
+      includedIds: [],
+      fragments: [{ ids: [], role: 'user', text: userPrompt }],
+      readEvidence: [],
     };
   }
 
-  // 只读探测目标项目是否已有自有规则文件（绝不写入或修改）
-  const candidateRules = ['AGENTS.md', '.agents/rules/项目基线.md'];
+  // 只读探测目标项目是否已有自有规则文件（绝不写入或修改）；已排除的路径提示不再探测/提及
+  const verified = verifiedProjectRules ? new Set(verifiedProjectRules) : null;
   const detectedProjectRules: string[] = [];
-  for (const rel of candidateRules) {
-    if (fs.existsSync(path.join(cwd, rel))) {
-      detectedProjectRules.push(rel);
+  const activeHintIds: WorkflowItemId[] = [];
+  for (const rule of PROJECT_HINT_RULES) {
+    if (excluded.has(rule.id)) continue;
+    const exists = verified ? verified.has(rule.relativePath) : fs.existsSync(path.join(cwd, rule.relativePath));
+    if (exists) {
+      detectedProjectRules.push(rule.relativePath);
+      activeHintIds.push(rule.id);
     }
   }
 
-  const lines: string[] = [
-    '【NBot 内置编程工作流运行时指令（免斜杠命令 · 跨助手统一生效）】',
-    `- 当前选用技能：${workflowSkill}`,
-    '- 【零污染铁律】严禁擅自在当前目标项目目录中新建、修改或覆盖 `AGENTS.md` 或 `.agents/` 下的任何工作流文件。',
-  ];
+  const fragments: WorkflowPromptFragment[] = [];
+  const includedIds: WorkflowItemId[] = [];
+  const readEvidence: WorkflowInjectionReadEvidence[] = [];
+  const now = new Date().toISOString();
+  const autoEntryId: WorkflowItemId = 'builtin.entry';
+  const skillItemId: WorkflowItemId = `builtin.skill:${workflowSkill}`;
+  const activeSkillItem: WorkflowItemId = workflowSkill === 'auto' ? autoEntryId : skillItemId;
+  const hintMentioned = excluded.has('project.hint:agents') || excluded.has('project.hint:baseline');
 
+  const fixedLines: string[] = [
+    '【NBot 内置编程工作流运行时指令（免斜杠命令 · 跨助手统一生效）】',
+  ];
+  // 技能标题属于被排除的技能片段，移除技能时连同标题一并移除
+  if (!excluded.has(activeSkillItem)) {
+    fixedLines.push(`- 当前选用技能：${workflowSkill}`);
+  }
+  fixedLines.push(
+    hintMentioned
+      ? '- 【零污染铁律】严禁擅自在当前目标项目目录中新建、修改或覆盖项目自有规则文件或工作流规则目录下的任何工作流文件。'
+      : '- 【零污染铁律】严禁擅自在当前目标项目目录中新建、修改或覆盖 `AGENTS.md` 或 `.agents/` 下的任何工作流文件。'
+  );
   if (detectedProjectRules.length > 0) {
-    lines.push(
+    fixedLines.push(
       `- 【项目自有规则优先】检测到当前项目已存在自有规则文件（${detectedProjectRules.join('、')}）：请优先遵守目标项目已有基线与约定，严禁覆盖或忽略项目自有约束。`
     );
   }
+  fragments.push({ ids: [], role: 'fixed', text: fixedLines.join('\n') });
+  if (activeHintIds.length > 0) includedIds.push(...activeHintIds);
 
   if (workflowSkill === 'auto') {
-    lines.push(
-      '',
-      '【入口门禁与双通道分流规范（摘自内置 AGENTS.md）】',
-      bundle.agentsMd.slice(0, 2600)
-    );
+    if (!excluded.has(autoEntryId) && bundle.agentsMd) {
+      fragments.push({
+        ids: [autoEntryId],
+        role: 'builtin',
+        text: ['', '【入口门禁与双通道分流规范（摘自内置 AGENTS.md）】', bundle.agentsMd.slice(0, 2600)].join('\n'),
+      });
+      includedIds.push(autoEntryId);
+      readEvidence.push({ itemId: autoEntryId, at: now, purpose: 'injection' });
+    }
   } else {
     const skillText = bundle.skillDocs[workflowSkill] ?? '';
-    lines.push(
-      '',
-      `【指定工作流技能规范：${workflowSkill}（严格按以下阶段与门禁执行）】`,
-      skillText.slice(0, 3600),
-      '',
-      '【通用工程与表达底线】',
-      bundle.generalRulesMd.slice(0, 4800)
-    );
+    if (!excluded.has(skillItemId) && skillText) {
+      fragments.push({
+        ids: [skillItemId],
+        role: 'builtin',
+        text: [
+          '', `【指定工作流技能规范：${workflowSkill}（严格按以下阶段与门禁执行）】`,
+          skillText.slice(0, 3600),
+        ].join('\n'),
+      });
+      includedIds.push(skillItemId);
+      readEvidence.push({ itemId: skillItemId, at: now, purpose: 'injection' });
+    }
+    if (!excluded.has('builtin.general') && bundle.generalRulesMd) {
+      fragments.push({
+        ids: ['builtin.general'],
+        role: 'builtin',
+        text: ['', '【通用工程与表达底线】', bundle.generalRulesMd.slice(0, 4800)].join('\n'),
+      });
+      includedIds.push('builtin.general');
+      readEvidence.push({ itemId: 'builtin.general', at: now, purpose: 'injection' });
+    }
   }
 
-  lines.push('', '【主人原始任务指令】', userPrompt);
+  fragments.push({
+    ids: [],
+    role: 'user',
+    text: ['', '【主人原始任务指令】', userPrompt].join('\n'),
+  });
 
   return {
-    finalPrompt: lines.join('\n'),
+    finalPrompt: fragments.map((fragment) => fragment.text).join('\n'),
     detectedProjectRules,
     appliedSkill: workflowSkill,
+    includedIds: [...new Set(includedIds)],
+    fragments,
+    readEvidence,
   };
+}
+
+/** 核验唯一已过滤片段清单：排除项不得以摘要、路径提示或替代模板重新出现。 */
+export function verifyWorkflowWrappedExclusions(
+  wrapped: WorkflowWrappedPromptResult,
+  excludedIds: readonly WorkflowItemId[],
+  params: { workflowSkill: WorkflowSkillId; workflowMode?: CodeWorkflowMode }
+): string | null {
+  if (!excludedIds.length) return null;
+  const excluded = new Set<WorkflowItemId>(excludedIds);
+  if (wrapped.includedIds.some((id) => excluded.has(id))) return 'EXCLUDED_ITEM_INCLUDED';
+  if (wrapped.fragments.some((fragment) => fragment.ids.some((id) => excluded.has(id)))) return 'EXCLUDED_FRAGMENT_RENDERED';
+  if (wrapped.readEvidence.some((item) => excluded.has(item.itemId))) return 'EXCLUDED_READ_EVIDENCE';
+  if (wrapped.readEvidence.some((item) => !wrapped.includedIds.includes(item.itemId) ||
+      item.purpose !== 'injection' || item.itemId.startsWith('project.hint:') ||
+      !Number.isFinite(Date.parse(item.at)))) return 'INVALID_READ_EVIDENCE';
+  if (excluded.has('project.hint:agents') && wrapped.detectedProjectRules.includes('AGENTS.md')) return 'EXCLUDED_HINT_REMAINS';
+  if (excluded.has('project.hint:baseline') && wrapped.detectedProjectRules.includes('.agents/rules/项目基线.md')) return 'EXCLUDED_HINT_REMAINS';
+  if (params.workflowMode !== undefined && params.workflowMode !== 'native' && params.workflowMode !== 'off' &&
+      params.workflowSkill !== 'none') {
+    const skillMarker = `【指定工作流技能规范：${params.workflowSkill}`;
+    if (params.workflowSkill !== 'auto' && excluded.has(`builtin.skill:${params.workflowSkill}`) &&
+        (wrapped.finalPrompt.includes(skillMarker) || wrapped.finalPrompt.includes(`当前选用技能：${params.workflowSkill}`))) {
+      return 'EXCLUDED_SKILL_TITLE_REMAINS';
+    }
+    if (params.workflowSkill === 'auto' && excluded.has('builtin.entry') &&
+        (wrapped.finalPrompt.includes('【入口门禁与双通道分流规范') || wrapped.finalPrompt.includes('当前选用技能：auto'))) {
+      return 'EXCLUDED_ENTRY_REMAINS';
+    }
+  }
+  for (const rule of PROJECT_HINT_RULES) {
+    if (!excluded.has(rule.id)) continue;
+    const escaped = rule.relativePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`- 【项目自有规则优先】[^\\n]*${escaped}`).test(wrapped.finalPrompt)) {
+      return 'EXCLUDED_HINT_LINE_REMAINS';
+    }
+  }
+  return null;
 }
 
 /** 注入只读预览：复用真实拼接逻辑，额外给出人话来源与版本；绝不写目标项目 */
@@ -290,6 +410,8 @@ export function buildWorkflowInjectionPreview(params: {
   workflowMode?: CodeWorkflowMode;
   bundle: LoadedWorkflowBundle;
   userPrompt?: string;
+  excludedIds?: readonly WorkflowItemId[];
+  verifiedProjectRules?: readonly string[];
 }): {
   finalPrompt: string;
   sources: string[];
@@ -303,6 +425,8 @@ export function buildWorkflowInjectionPreview(params: {
     workflowSkill: params.workflowSkill,
     workflowMode: params.workflowMode,
     bundle: params.bundle,
+    excludedIds: params.excludedIds,
+    verifiedProjectRules: params.verifiedProjectRules,
   });
   const sources = [
     '固定前导：零污染铁律与项目自有规则优先',

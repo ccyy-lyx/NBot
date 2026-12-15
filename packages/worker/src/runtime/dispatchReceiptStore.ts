@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  ContextDeliverySchema,
+  WorkflowItemIdSchema,
+  type ContextDeliveryDto,
+  type WorkflowItemId,
+} from '@nbot/shared';
 import { withStateFileLock } from './stateFileLock.js';
 
 const MAX_RECEIPTS = 500;
@@ -11,12 +17,26 @@ export function readDispatchVersion(value: unknown): string | null {
     BigInt(value) <= MAX_VERSION ? value : null;
 }
 
+export interface StoredInjectionReadEvidence {
+  itemId: WorkflowItemId;
+  at: string;
+  purpose: 'injection';
+}
+
+/** 仅保存 ID、枚举、时间与过滤后的片段证明；消息正文或拼装后的 prompt 绝不进入账本。 */
+export interface StoredContextDelivery {
+  scopeKey: string;
+  delivery: ContextDeliveryDto;
+  readEvidence: StoredInjectionReadEvidence[];
+}
+
 export interface DispatchReceipt {
   sessionId: string;
   clientMsgId: string;
   dispatchSeq: string;
   stopEpoch: string;
   runId: string;
+  contextDelivery?: StoredContextDelivery;
 }
 
 interface SessionWatermark {
@@ -46,10 +66,64 @@ function validWatermark(entry: SessionWatermark): boolean {
       typeof entry.cleanupBlocked.registered === 'boolean'));
 }
 
+function validStoredContextDelivery(value: unknown): value is StoredContextDelivery {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (typeof record.scopeKey !== 'string' || !/^[0-9a-f]{64}$/.test(record.scopeKey)) return false;
+  const delivery = ContextDeliverySchema.safeParse(record.delivery);
+  if (!delivery.success) return false;
+  if (!['pending', 'blocked', 'delivered', 'unknown'].includes(delivery.data.state)) return false;
+  if (!Array.isArray(record.readEvidence) || record.readEvidence.length > 16) return false;
+  const seen = new Set<string>();
+  for (const item of record.readEvidence) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const entry = item as Record<string, unknown>;
+    if (Object.keys(entry).some((key) => !['itemId', 'at', 'purpose'].includes(key))) return false;
+    if (!WorkflowItemIdSchema.safeParse(entry.itemId).success || entry.purpose !== 'injection' ||
+        typeof entry.at !== 'string' || !Number.isFinite(Date.parse(entry.at)) || seen.has(String(entry.itemId))) return false;
+    seen.add(String(entry.itemId));
+  }
+  return true;
+}
+
 function validReceipt(entry: DispatchReceipt): boolean {
   return typeof entry?.sessionId === 'string' && typeof entry.clientMsgId === 'string' &&
     typeof entry.runId === 'string' && readDispatchVersion(entry.dispatchSeq) !== null &&
-    readDispatchVersion(entry.stopEpoch) !== null;
+    readDispatchVersion(entry.stopEpoch) !== null &&
+    (entry.contextDelivery === undefined || validStoredContextDelivery(entry.contextDelivery));
+}
+
+function sameIdSet(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((value, index) => value === b[index]);
+}
+
+/** 已确认送达不可回退为 unknown；同代际重复收据保持幂等。 */
+function mergeStoredContextDelivery(
+  existing: StoredContextDelivery | undefined,
+  incoming: StoredContextDelivery
+): StoredContextDelivery | 'unchanged' | 'invalid' {
+  if (!existing) return incoming;
+  const old = existing.delivery;
+  const next = incoming.delivery;
+  if (old.state === 'delivered') {
+    if (next.state === 'delivered' &&
+        sameIdSet(old.effectiveExcludedIds, next.effectiveExcludedIds) &&
+        sameIdSet(old.includedIds, next.includedIds)) return 'unchanged';
+    if (next.state !== 'delivered') return 'unchanged';
+    return 'invalid';
+  }
+  if (old.state === 'blocked') {
+    if (next.state === 'delivered') return incoming;
+    return 'unchanged';
+  }
+  if (old.state === 'unknown' || old.state === 'pending') {
+    if (next.state === 'delivered' || next.state === 'blocked') return incoming;
+    return 'unchanged';
+  }
+  return incoming;
 }
 
 /** 只保存派发身份和停止水位。接收事实和账本 ID 由同一次原子替换写入。 */
@@ -135,6 +209,35 @@ export class DispatchReceiptStore {
     return this.withCurrent(async (state) => state.receipts.find((entry) =>
       entry.sessionId === sessionId && entry.clientMsgId === clientMsgId &&
       (dispatchSeq === null || entry.dispatchSeq === dispatchSeq)));
+  }
+
+  /** 适配器确认接收后才记录送达证据；只与同一派发代际的接收收据绑定。 */
+  async recordContextDelivery(input: {
+    sessionId: string;
+    clientMsgId: string;
+    dispatchSeq: string;
+    receiptStoreId: string;
+    stored: StoredContextDelivery;
+  }): Promise<{ receipt: DispatchReceipt; changed: boolean } | null> {
+    if (!validStoredContextDelivery(input.stored)) return null;
+    return this.withCurrent(async (state) => {
+      if (state.id !== input.receiptStoreId) return null;
+      const receipt = state.receipts.find((entry) =>
+        entry.sessionId === input.sessionId && entry.clientMsgId === input.clientMsgId);
+      if (!receipt || receipt.dispatchSeq !== input.dispatchSeq) return null;
+      const merged = mergeStoredContextDelivery(receipt.contextDelivery, input.stored);
+      if (merged === 'invalid') return null;
+      if (merged === 'unchanged') return { receipt: { ...receipt }, changed: false };
+      receipt.contextDelivery = merged;
+      await this.write(state);
+      return { receipt: { ...receipt }, changed: true };
+    });
+  }
+
+  /** 重连/补证时取回本地收据上的送达证据，消息正文不在其中。 */
+  async listContextDeliveries(): Promise<Array<{ receipt: DispatchReceipt; contextDelivery: StoredContextDelivery }>> {
+    return this.withCurrent(async (state) => state.receipts.flatMap((entry) =>
+      entry.contextDelivery ? [{ receipt: { ...entry }, contextDelivery: entry.contextDelivery }] : []));
   }
 
   /** 只在会话串行入口采纳 Hub 已经确认的停止版本，保留本机仍待确认的事实。 */

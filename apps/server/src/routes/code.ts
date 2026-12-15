@@ -58,6 +58,7 @@ import {
   type CodeWorkflowMode,
   type CodeWorktreeStatus,
   type CodeWorktreeStatusDto,
+  type ContextDeliveryDto,
   type RuntimeKind,
   type WorkflowSkillId,
 } from '@nbot/shared';
@@ -70,7 +71,7 @@ import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
   abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
   hasPendingChildFollowup, hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
-  readCodeDispatchInput, recordCodeDispatchInvoked, requireContextDispatchReady, sendCodeDispatchStop, withCodeSessionDispatch, withCodeSessionDispatches,
+  readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, withCodeSessionDispatches,
   withCodeNodeAuthorization, RECOVERY_DISPATCH_KEY,
   writeCodeDispatchStop, type CodeDispatchSlot, type CodeStopResult,
 } from '../services/codeDispatchState.js';
@@ -81,7 +82,10 @@ import {
   toRecoveryDto,
 } from '../services/codeRecovery.js';
 import { createSessionWorktree } from '../services/codeWorktree.js';
-import { blockedContextDelivery, CodeSessionContextService, freezeContextExclusions, readContextDelivery } from '../services/codeSessionContext.js';
+import {
+  CodeSessionContextService, contextError, contextExclusionIds, freezeContextExclusions, initialContextDelivery,
+  loadContextScope, readContextDelivery,
+} from '../services/codeSessionContext.js';
 import { findProjectRevocationNode, PROJECT_REVOCATIONS_KEY, recordProjectRevocation } from '../services/codeProjectRevocations.js';
 import {
   buildCodeMcpServers,
@@ -3534,6 +3538,19 @@ export function registerCodeRoutes(
       return createSuccess(await context.setExclusions(id.toLowerCase(), request.authUser!, request.body));
     }
   );
+  app.get(
+    '/api/v1/code/sessions/:id/context/deliveries/:clientMsgId',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id, clientMsgId } = request.params as { id: string; clientMsgId: string };
+      UuidSchema.parse(id);
+      if (!clientMsgId || clientMsgId.length > 64 || clientMsgId.includes('\0')) {
+        throw new AppError({ statusCode: 400, code: ErrorCode.VALIDATION_ERROR,
+          message: 'Invalid clientMsgId', userMessage: '任务标识格式不正确' });
+      }
+      return createSuccess(await context.getDelivery(id.toLowerCase(), request.authUser!, clientMsgId));
+    }
+  );
 
   // 6.9 O10：运行中发送的 Hub 持久队列（刷新/换端不丢；幂等键与消息发送共用）
   app.get(
@@ -3597,7 +3614,18 @@ export function registerCodeRoutes(
         // 直发撤回预占后可转队列重试，原消息的快照（包括 NULL）仍是唯一依据。
         const frozen = input ? null : await freezeContextExclusions(tx, session, workerHub.getExpectedToken(), skill, body.contextExclusion);
         const snapshot = input ? input.context_exclusion_snapshot : frozen;
-        const delivery = blockedContextDelivery(body.clientMsgId, frozen);
+        let scopeChanged = false;
+        let supported = true;
+        const parsedSnapshot = snapshot == null ? null : ContextExclusionSnapshotSchema.safeParse(snapshot);
+        if (parsedSnapshot?.success && contextExclusionIds(parsedSnapshot.data).length) {
+          const current = await loadContextScope(tx, id, workerHub.getExpectedToken());
+          scopeChanged = current.scopeKey !== parsedSnapshot.data.scopeKey;
+          // 离线或旧 Worker 都没有可确认的送达能力，先稳定显示阻断；能力恢复后由派发器改回待发。
+          supported = workerHub.isOnline() && workerHub.getActiveNodeId() === session.worker_node_id &&
+            workerHub.supportsContextProtocol();
+        }
+        const delivery = initialContextDelivery(body.clientMsgId, parsedSnapshot?.success ? parsedSnapshot.data : null,
+          { supported, scopeChanged });
         const [row] = await tx.query<QueuedSendRow>(
           `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, attachments, position,
                     context_exclusion_snapshot, context_delivery)
@@ -3640,7 +3668,16 @@ export function registerCodeRoutes(
               AND m.client_msg_id=code_send_queue.client_msg_id
               AND (m.dispatch_seq IS NOT NULL OR m.dispatch_transport_state NOT IN ('unstarted','not_called')))
           RETURNING id`, [itemId, id]);
-        if (contextCanceled) return { deletedId: itemId, deleted: true, status: 'deleted' };
+        if (contextCanceled) {
+          // 队列墓碑和原消息回执保持一致，查询接口不显示互相矛盾的状态。
+          await tx.query(`UPDATE code_messages SET context_delivery = context_delivery ||
+              '{"state":"cancelled","reason":null}'::jsonb
+            WHERE code_session_id=$1 AND client_msg_id=(
+              SELECT client_msg_id FROM code_send_queue WHERE id=$2 AND code_session_id=$1
+            ) AND context_delivery IS NOT NULL
+              AND context_delivery->>'state' NOT IN ('delivered','cancelled')`, [id, itemId]);
+          return { deletedId: itemId, deleted: true, status: 'deleted' };
+        }
         const [deleted] = await tx.query<{ id: string; client_msg_id: string }>(
           `DELETE FROM code_send_queue
             WHERE id = $1 AND code_session_id = $2 AND status = 'queued' AND context_exclusion_snapshot IS NULL
@@ -3747,7 +3784,6 @@ export function registerCodeRoutes(
         );
         if (queued) return { queued: true as const, status: queued.status };
         const existing = await readCodeDispatchInput(tx, id, body.clientMsgId);
-        requireContextDispatchReady(existing?.context_exclusion_snapshot);
         if (existing?.dispatch_close_reason && (existing.dispatch_seq === null || existing.dispatch_transport_state === 'not_called')) {
           throw directDispatchBusy(id);
         }
@@ -3767,7 +3803,16 @@ export function registerCodeRoutes(
         const selectedSkill = body.workflowSkill ?? locked.active_workflow_skill as WorkflowSkillId;
         const snapshot = existing ? existing.context_exclusion_snapshot :
           await freezeContextExclusions(tx, locked, workerHub.getExpectedToken(), selectedSkill, body.contextExclusion);
-        requireContextDispatchReady(snapshot);
+        const parsedSnapshot = snapshot == null ? null : ContextExclusionSnapshotSchema.safeParse(snapshot);
+        if (parsedSnapshot && !parsedSnapshot.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+        let initialDelivery: ContextDeliveryDto | null = null;
+        if (parsedSnapshot?.success && contextExclusionIds(parsedSnapshot.data).length) {
+          const current = await loadContextScope(tx, id, workerHub.getExpectedToken());
+          if (current.scopeKey !== parsedSnapshot.data.scopeKey) throw contextError('CONTEXT_SCOPE_CHANGED');
+          if (!workerHub.supportsContextProtocol()) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+          initialDelivery = initialContextDelivery(body.clientMsgId, parsedSnapshot.data,
+            { supported: true, scopeChanged: false });
+        }
         const [preparing] = await tx.query<{ id: string }>(
           `SELECT id FROM code_messages WHERE code_session_id = $1 AND dispatch_transport_state = 'reserved'
             AND dispatch_close_reason IS NULL LIMIT 1`, [id]
@@ -3777,16 +3822,18 @@ export function registerCodeRoutes(
         const [row] = await tx.query<CodeMessageRow & Record<string, unknown> & { dispatch_reservation_id: string }>(
           `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content, attachments,
                     client_msg_id, dispatch_reservation_id, dispatch_stop_epoch, dispatch_transport_state, dispatch_changed_at,
-                    context_exclusion_snapshot)
-           VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, gen_random_uuid(), $7, 'reserved', NOW(), $8::jsonb)
+                    context_exclusion_snapshot, context_delivery)
+           VALUES ($1, 'owner', $2, $3, $4, $5::jsonb, $6, gen_random_uuid(), $7, 'reserved', NOW(), $8::jsonb, $9::jsonb)
            ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO UPDATE
               SET dispatch_reservation_id = EXCLUDED.dispatch_reservation_id, dispatch_stop_epoch = EXCLUDED.dispatch_stop_epoch,
-                  dispatch_transport_state = 'reserved', dispatch_changed_at = NOW()
+                  dispatch_transport_state = 'reserved', dispatch_changed_at = NOW(),
+                  context_delivery = COALESCE(code_messages.context_delivery, EXCLUDED.context_delivery)
             WHERE code_messages.dispatch_transport_state = 'unstarted' AND code_messages.dispatch_seq IS NULL
               AND code_messages.dispatch_close_reason IS NULL
            RETURNING *`,
           [id, selectedSkill, locked.workflow_mode ?? 'nbot', trimmed, JSON.stringify(attachments), body.clientMsgId, stopEpoch,
-            snapshot == null ? null : JSON.stringify(snapshot)]
+            snapshot == null ? null : JSON.stringify(snapshot),
+            initialDelivery ? JSON.stringify(initialDelivery) : null]
         );
         if (!row) throw directDispatchBusy(id);
         return { deduplicated: false as const, row, stopEpoch };
@@ -3841,8 +3888,10 @@ export function registerCodeRoutes(
       }
 
       if (txResult.deduplicated) {
+        const dedupDelivery = readContextDelivery(txResult.row.context_delivery);
         return reply.status(200).send(createSuccess({
           message: toMessageDto(txResult.row), concurrentWarningCount: await countRunning(), deduplicated: true,
+          ...(dedupDelivery ? { contextDelivery: dedupDelivery } : {}),
         }));
       }
 
@@ -3908,9 +3957,11 @@ export function registerCodeRoutes(
         throw error;
       }
 
+      const sentDelivery = readContextDelivery(row.context_delivery);
       return reply.status(201).send(createSuccess({
         message: toMessageDto(row), workflowSkill: row.workflow_skill ?? effectiveSkill,
         concurrentWarningCount: await countRunning(),
+        ...(sentDelivery ? { contextDelivery: sentDelivery } : {}),
       }));
     }
   );

@@ -12,14 +12,15 @@ import type {
   CodeSubagentRunDto,
   CodeSubagentStatus,
   CodeSubagentVerdict,
+  ContextExclusionSnapshot,
   WorkflowSkillId,
 } from '@nbot/shared';
-import { redactSensitiveText } from '@nbot/shared';
+import { ContextExclusionSnapshotSchema, redactSensitiveText } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError, contextExclusionError } from '../lib/errors.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame,
-  codeStopEpoch, codeStopPending, hasFrozenContextExclusions, hasPendingCodeTerminal, hasPendingSubagentStops, lockCodeDispatchSlot, markCodeDispatchNotCalled,
+  codeStopEpoch, codeStopPending, hasPendingCodeTerminal, hasPendingSubagentStops, lockCodeDispatchSlot, markCodeDispatchNotCalled,
   EXPIRED_DISPATCH_RECEIPT, PENDING_DIRECT_SUBAGENT_STOP, PENDING_SUBAGENT_STOPS, RECOVERY_DISPATCH_KEY,
   publishCodeDispatch, readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop,
   withCodeSessionDispatch, withCodeSessionDispatches, writeCodeDispatchStop,
@@ -28,14 +29,15 @@ import {
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
-  generatedContextExclusionIds,
   resolveEffectivePermission,
   resolveSessionWorkdir,
   sameCodeTurnSettings,
   type CodeMcpRuntimeConfig,
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
-import { blockedContextDelivery, freezeGeneratedContextExclusions } from './codeSessionContext.js';
+import {
+  blockedContextDelivery, contextExclusionIds, freezeGeneratedContextExclusions, initialContextDelivery, loadContextScope,
+} from './codeSessionContext.js';
 import { createSessionWorktree } from './codeWorktree.js';
 
 export interface SubagentLimits {
@@ -55,6 +57,7 @@ export interface SubagentOrchestratorDeps {
     getActiveNodeId(): string | null;
     getExpectedToken?(): string;
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
+    supportsContextProtocol?(): boolean;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
     callWorkerRpc<T>(
       method: string,
@@ -1048,20 +1051,40 @@ export class SubagentOrchestrator {
           slot.active_dispatch_seq !== null || slot.active_run_id || await hasPendingCodeTerminal(tx, childSessionId)) return null;
       const existing = await readCodeDispatchInput(tx, childSessionId, runClientMsgId);
       const skill = slot.active_workflow_skill as WorkflowSkillId;
-      const snapshot = existing ? null : await freezeGeneratedContextExclusions(tx, slot, () => this.contextScopeSecret(), skill);
-      if (snapshot || hasFrozenContextExclusions(existing?.context_exclusion_snapshot)) {
-        // 子任务还没领取运行名额，先固定它看到的选择，重连补派不能换成当前偏好。
-        if (snapshot) {
-          await tx.query(`INSERT INTO code_messages (code_session_id,sender_type,workflow_skill,workflow_mode,content,
-            client_msg_id,dispatch_transport_state,context_exclusion_snapshot,context_delivery)
-            VALUES ($1,'owner',$2,$3,$4,$5,'unstarted',$6::jsonb,$7::jsonb)
-            ON CONFLICT (code_session_id,client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
-          [childSessionId, skill, slot.workflow_mode ?? 'nbot', run.prompt, runClientMsgId, JSON.stringify(snapshot),
-            JSON.stringify(blockedContextDelivery(runClientMsgId, snapshot))]);
-        }
+      const frozen = existing ? null : await freezeGeneratedContextExclusions(tx, slot, () => this.contextScopeSecret(), skill);
+      const rawSnapshot = existing ? existing.context_exclusion_snapshot : frozen;
+      const parsedSnapshot = rawSnapshot == null ? null : ContextExclusionSnapshotSchema.safeParse(rawSnapshot);
+      if (parsedSnapshot && !parsedSnapshot.success) {
         await tx.query(`UPDATE code_subagent_runs SET error_reason='CONTEXT_EXCLUSION_UNSUPPORTED' WHERE id=$1 AND status='queued'
           AND NOT COALESCE(error_reason=ANY($2::text[]),FALSE)`, [run.id, PENDING_SUBAGENT_STOPS]);
         return null;
+      }
+      const contextExclusion: ContextExclusionSnapshot | null = parsedSnapshot?.success ? parsedSnapshot.data : null;
+      if (contextExclusionIds(contextExclusion).length > 0) {
+        let scopeChanged = false;
+        try {
+          scopeChanged = (await loadContextScope(tx, childSessionId, this.contextScopeSecret())).scopeKey !== contextExclusion!.scopeKey;
+        } catch {
+          scopeChanged = true;
+        }
+        const supported = this.workerHub.supportsContextProtocol?.() === true;
+        if (scopeChanged || !supported) {
+          // 子任务还没领取运行名额，先固定它看到的选择；无能力时保留队列项并稳定阻断，重连补派不重冻。
+          const reason = scopeChanged ? 'CONTEXT_SCOPE_CHANGED' : 'CONTEXT_EXCLUSION_UNSUPPORTED';
+          const delivery = blockedContextDelivery(runClientMsgId, contextExclusion, reason);
+          await tx.query(`INSERT INTO code_messages (code_session_id,sender_type,workflow_skill,workflow_mode,content,
+            client_msg_id,dispatch_transport_state,context_exclusion_snapshot,context_delivery)
+            VALUES ($1,'owner',$2,$3,$4,$5,'unstarted',$6::jsonb,$7::jsonb)
+            ON CONFLICT (code_session_id,client_msg_id) WHERE client_msg_id IS NOT NULL DO UPDATE
+              SET context_exclusion_snapshot=COALESCE(code_messages.context_exclusion_snapshot,EXCLUDED.context_exclusion_snapshot),
+                  context_delivery=CASE WHEN code_messages.context_delivery IS NULL OR code_messages.context_delivery->>'state' IN ('pending','blocked','unknown')
+                    THEN EXCLUDED.context_delivery ELSE code_messages.context_delivery END`,
+          [childSessionId, skill, slot.workflow_mode ?? 'nbot', run.prompt, runClientMsgId,
+            JSON.stringify(contextExclusion), delivery ? JSON.stringify(delivery) : null]);
+          await tx.query(`UPDATE code_subagent_runs SET error_reason=$2 WHERE id=$1 AND status='queued'
+            AND NOT COALESCE(error_reason=ANY($3::text[]),FALSE)`, [run.id, reason, PENDING_SUBAGENT_STOPS]);
+          return null;
+        }
       }
       const [claimed] = await tx.query<SubagentRow>(
         `UPDATE code_subagent_runs SET status = 'running', started_at = COALESCE(started_at, NOW()),
@@ -1072,10 +1095,10 @@ export class SubagentOrchestrator {
             error_reason = NULL, updated_at = NOW() WHERE id = $1 AND status = 'queued'
             AND NOT COALESCE(error_reason = ANY($2::text[]), FALSE) RETURNING *`, [run.id, PENDING_SUBAGENT_STOPS, codeStopEpoch(slot)]
       );
-      return claimed ? { claimed, stopEpoch: codeStopEpoch(slot), ancestorEpochs: new Map(ancestors.map((entry) => [entry.id, codeStopEpoch(entry)])) } : null;
+      return claimed ? { claimed, stopEpoch: codeStopEpoch(slot), ancestorEpochs: new Map(ancestors.map((entry) => [entry.id, codeStopEpoch(entry)])), contextExclusion } : null;
     }));
     if (!reservation) return false;
-    const { claimed, stopEpoch, ancestorEpochs } = reservation;
+    const { claimed, stopEpoch, ancestorEpochs, contextExclusion } = reservation;
     const runId = claimed.id;
     this.preparingChildren.add(runId);
     let child: CodeTurnSessionRow | null = null;
@@ -1145,6 +1168,7 @@ export class SubagentOrchestrator {
         attachments: [],
         clientMsgId: runClientMsgId,
         mcpServers: buildCodeMcpServers(this.mcp, child.id, runClientMsgId),
+        contextExclusion,
       });
       const prepared = child;
       phase = 'beforeSend';
@@ -1156,8 +1180,14 @@ export class SubagentOrchestrator {
           if (slot.status !== 'idle' || slot.active_dispatch_seq !== null || slot.active_run_id ||
               slot.worker_node_id !== connection.nodeId || codeDispatchBlocked(slot) ||
               await hasPendingCodeTerminal(tx, childSessionId)) throw new Error('子会话暂不可派发');
-          if (generatedContextExclusionIds(slot.context_session_exclusions, slot.workflow_mode, prepared.active_workflow_skill).length) {
-            throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+          if (contextExclusion && contextExclusionIds(contextExclusion).length) {
+            if (this.workerHub.supportsContextProtocol?.() !== true) {
+              throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+            }
+            const scope = await loadContextScope(tx, childSessionId, this.contextScopeSecret()).catch(() => null);
+            if (!scope || scope.scopeKey !== contextExclusion.scopeKey) {
+              throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+            }
           }
           const [locked] = await tx.query<{ status: string }>(
             `SELECT status FROM code_subagent_runs WHERE id = $1 AND NOT COALESCE(error_reason = ANY($2::text[]), FALSE) FOR UPDATE`, [runId, PENDING_SUBAGENT_STOPS]
@@ -1181,12 +1211,19 @@ export class SubagentOrchestrator {
               payload.permissionMode !== await resolveEffectivePermission(tx, childSessionId)) {
             throw new Error('子会话派发设置已变化');
           }
+          const messageDelivery = initialContextDelivery(runClientMsgId, contextExclusion,
+            { supported: true, scopeChanged: false });
           await tx.query(
             `INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode, content,
-                    client_msg_id, dispatch_stop_epoch, dispatch_transport_state, dispatch_changed_at)
-             VALUES ($1, 'owner', $2, $3, $4, $5, $6, 'unstarted', NOW())
-             ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
-            [childSessionId, prepared.active_workflow_skill, prepared.workflow_mode ?? 'nbot', runPrompt, runClientMsgId, stopEpoch]
+                    client_msg_id, dispatch_stop_epoch, dispatch_transport_state, dispatch_changed_at,
+                    context_exclusion_snapshot, context_delivery)
+             VALUES ($1, 'owner', $2, $3, $4, $5, $6, 'unstarted', NOW(), $7::jsonb, $8::jsonb)
+             ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO UPDATE
+               SET context_exclusion_snapshot=COALESCE(code_messages.context_exclusion_snapshot,EXCLUDED.context_exclusion_snapshot),
+                   context_delivery=COALESCE(code_messages.context_delivery,EXCLUDED.context_delivery)`,
+            [childSessionId, prepared.active_workflow_skill, prepared.workflow_mode ?? 'nbot', runPrompt, runClientMsgId, stopEpoch,
+              contextExclusion ? JSON.stringify(contextExclusion) : null,
+              messageDelivery ? JSON.stringify(messageDelivery) : null]
           );
           const seq = await publishCodeDispatch(tx, childSessionId, runClientMsgId, stopEpoch, connection.receiptStoreId);
           return { seq, frame: codeRunFrame(payload, connection, seq, stopEpoch) };
@@ -1559,7 +1596,18 @@ export class SubagentOrchestrator {
         );
         // R5/S-B11：唤醒走可靠队列；此处只入队，送达由 Worker 回执/真实运行记录确认。
         const snapshot = await freezeGeneratedContextExclusions(tx, parent, () => this.contextScopeSecret(), parent.active_workflow_skill as WorkflowSkillId);
-        const delivery = blockedContextDelivery(clientMsgId, snapshot);
+        let delivery = null;
+        if (snapshot && contextExclusionIds(snapshot).length) {
+          let scopeChanged = false;
+          try {
+            scopeChanged = (await loadContextScope(tx, parent.id, this.contextScopeSecret())).scopeKey !== snapshot.scopeKey;
+          } catch {
+            scopeChanged = true;
+          }
+          delivery = initialContextDelivery(clientMsgId, snapshot, {
+            supported: this.workerHub.supportsContextProtocol?.() === true, scopeChanged,
+          });
+        }
         await tx.query(
           `INSERT INTO code_send_queue
              (code_session_id, client_msg_id, content, workflow_skill, attachments, position, context_exclusion_snapshot, context_delivery)

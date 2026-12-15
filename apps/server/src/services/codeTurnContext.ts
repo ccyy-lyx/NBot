@@ -4,6 +4,7 @@
  */
 import {
   ContextExclusionIdsSchema,
+  ContextExclusionSnapshotSchema,
   type ContextExclusionSnapshot,
   type WorkflowItemId,
 } from '@nbot/shared';
@@ -22,7 +23,7 @@ import type {
 } from '@nbot/shared';
 import type { DbTx } from '../db/index.js';
 import { AppError, contextExclusionError } from '../lib/errors.js';
-import { applicableExclusionIds, requireContextDispatchReady } from './codeDispatchState.js';
+import { applicableExclusionIds } from './codeDispatchState.js';
 import { signSubagentToken } from './subagentToken.js';
 
 /** B2-1：Code 会话 MCP 注入配置；未配置时不注入 nbot-code */
@@ -98,22 +99,6 @@ export function generatedContextExclusionIds(value: unknown, mode: unknown, skil
   const parsed = ContextExclusionIdsSchema.safeParse(value ?? []);
   if (!parsed.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
   return applicableExclusionIds(parsed.data, mode, skill);
-}
-
-export async function assertRecoveryContextDispatch(tx: DbTx, sessionId: string, mode: unknown, skill: WorkflowSkillId): Promise<void> {
-  const [row] = await tx.query<{ context_session_exclusions: unknown; context_exclusion_snapshot: unknown }>(
-    `SELECT s.context_session_exclusions, COALESCE(m.context_exclusion_snapshot,q.context_exclusion_snapshot) AS context_exclusion_snapshot
-       FROM code_sessions s LEFT JOIN LATERAL (
-         SELECT client_msg_id FROM code_messages WHERE code_session_id=s.id AND sender_type='owner'
-         ORDER BY created_at DESC,id DESC LIMIT 1
-       ) previous ON TRUE
-       LEFT JOIN code_messages m ON m.code_session_id=s.id AND m.client_msg_id=COALESCE(s.active_dispatch_client_msg_id,previous.client_msg_id)
-       LEFT JOIN code_send_queue q ON q.code_session_id=s.id AND q.client_msg_id=COALESCE(s.active_dispatch_client_msg_id,previous.client_msg_id)
-      WHERE s.id=$1`, [sessionId]);
-  requireContextDispatchReady(row?.context_exclusion_snapshot);
-  if (generatedContextExclusionIds(row?.context_session_exclusions, mode, skill).length) {
-    throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
-  }
 }
 
 /** 发送前二次确认准备载荷所依赖的会话配置。 */
@@ -362,9 +347,11 @@ export async function buildCodeRunTurnPayload(
   session: CodeTurnSessionRow,
   input: CodeTurnPayloadInput
 ): Promise<Record<string, unknown>> {
-  requireContextDispatchReady(input.contextExclusion);
-  if (session.recovery_status === 'recovering' && input.clientMsgId === `recovery:${session.id}` && input.content === '') {
-    await assertRecoveryContextDispatch(db, session.id, session.workflow_mode, input.workflowSkill);
+  let contextExclusion: ContextExclusionSnapshot | undefined;
+  if (input.contextExclusion != null) {
+    const parsed = ContextExclusionSnapshotSchema.safeParse(input.contextExclusion);
+    if (!parsed.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+    contextExclusion = parsed.data;
   }
   const cwd = await resolveSessionWorkdir(db, session.id);
   const permissionMode = await resolveEffectivePermission(db, session.id);
@@ -388,7 +375,7 @@ export async function buildCodeRunTurnPayload(
     attachments: input.attachments,
     handoffSummary: input.handoffSummary,
     clientMsgId: input.clientMsgId,
-    ...(input.contextExclusion ? { contextExclusion: input.contextExclusion } : {}),
+    ...(contextExclusion ? { contextExclusion } : {}),
     ...(input.leaseToken ? { leaseToken: input.leaseToken } : {}),
   };
 }

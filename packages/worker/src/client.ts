@@ -18,7 +18,10 @@ import type {
   CodePermissionMode,
   CodeWebSearchMode,
   CodeWorkflowMode,
+  ContextDeliveryDto,
+  ContextExclusionSnapshot,
   RuntimeKind,
+  WorkflowItemId,
   WorkflowSkillId,
 } from '@nbot/shared';
 import {
@@ -39,12 +42,15 @@ import { SessionManager } from './runtime/sessionManager.js';
 import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
-import { ContextScanError, scanSessionContext } from './runtime/contextFiles.js';
-import { CodeAgentIdSchema, CodeWorkflowModeSchema, ContextRevisionSchema, ContextScopeKeySchema, UuidSchema,
-  WorkflowSkillIdSchema, type WorkerRegisterPayload } from '@nbot/shared';
+import { ContextScanError, probeProjectPathHints, scanSessionContext } from './runtime/contextFiles.js';
+import { CodeAgentIdSchema, CodeWorkflowModeSchema, ContextExclusionSnapshotSchema, ContextRevisionSchema,
+  ContextScopeKeySchema, UuidSchema, WorkflowSkillIdSchema, type WorkerRegisterPayload } from '@nbot/shared';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
 import { ProcessRegistry } from './runtime/processRegistry.js';
-import { DispatchReceiptStore, readDispatchVersion, type DispatchReceipt } from './runtime/dispatchReceiptStore.js';
+import {
+  DispatchReceiptStore, readDispatchVersion, type DispatchReceipt, type StoredContextDelivery,
+  type StoredInjectionReadEvidence,
+} from './runtime/dispatchReceiptStore.js';
 import {
   createWorktree,
   getWorktreeStatus,
@@ -100,8 +106,10 @@ import {
   previewWorkflowUpgrade,
   resolveBuiltinCodingFlowDir,
   validateAndLoadWorkflowBundle,
+  verifyWorkflowWrappedExclusions,
   WorkflowUpgradeError,
   type LoadedWorkflowBundle,
+  type WorkflowWrappedPromptResult,
 } from './workflowEngine.js';
 
 export interface WorkerClientOptions {
@@ -215,6 +223,14 @@ interface TurnIdentity {
   runId: string;
   clientMsgId?: string;
   dispatchSeq?: string;
+}
+
+/** 冻结排除项是否属于当前模式与技能下 NBot 实际可控的附加内容。 */
+function applicableContextExclusionId(id: WorkflowItemId, mode: CodeWorkflowMode, skill: WorkflowSkillId): boolean {
+  if (mode !== 'nbot' || skill === 'none') return false;
+  if (id.startsWith('project.hint:')) return id === 'project.hint:agents' || id === 'project.hint:baseline';
+  if (skill === 'auto') return id === 'builtin.entry';
+  return id === 'builtin.general' || id === `builtin.skill:${skill}`;
 }
 
 /** 按 NBot 决议选择 provider 原生选项；保留 optionId，不伪造 */
@@ -795,6 +811,9 @@ export class WorkerClient {
     if (type === 'code.session_ref') {
       return `${type}:${String(payload.sessionId ?? '')}:${String(payload.runId ?? '')}`;
     }
+    if (type === 'code.context.delivery') {
+      return `${type}:${String(payload.sessionId ?? '')}:${String(payload.clientMsgId ?? '')}:${String(payload.dispatchSeq ?? '')}`;
+    }
     return null;
   }
 
@@ -889,7 +908,11 @@ export class WorkerClient {
 
         this.startHeartbeat();
         this.reportAgentSnapshot();
+        const bufferedDeliveryKeys = new Set(
+          this.replayBuffer.map((frame) => this.persistentKey(frame)).filter((key): key is string => Boolean(key))
+        );
         this.flushReplayBuffer();
+        void this.resendStoredContextDeliveries(bufferedDeliveryKeys).catch(() => undefined);
         if (awaitFirstOpen && !settled) {
           settled = true;
           resolve();
@@ -1094,6 +1117,75 @@ export class WorkerClient {
       [...this.agentTurnQueues.values()].some((queue) => queue.some((item) => item.sessionId === sessionId && item.turnId === runId));
     const interrupted = !live && !this.blockedSessions.has(sessionId) && !this.completedDispatchRuns.has(runId);
     this.sendQueueAck(sessionId, clientMsgId, runId, leaseToken, dispatchSeq, interrupted);
+    if (receipt.contextDelivery) this.sendStoredContextDelivery(receipt, receipt.contextDelivery);
+  }
+
+  private sendStoredContextDelivery(receipt: DispatchReceipt, stored: StoredContextDelivery): void {
+    this.sendRaw({
+      type: 'code.context.delivery',
+      payload: {
+        v: 1,
+        sessionId: receipt.sessionId,
+        clientMsgId: receipt.clientMsgId,
+        runId: receipt.runId,
+        dispatchSeq: receipt.dispatchSeq,
+        receiptStoreId: this.dispatchReceipts.id,
+        scopeKey: stored.scopeKey,
+        delivery: stored.delivery,
+        readEvidence: stored.readEvidence,
+      },
+    });
+  }
+
+  /** 重连时补报已持久化但未随断线缓冲发出的送达证据；旧代际由 Hub 按当前派发身份拒收。 */
+  private async resendStoredContextDeliveries(skipKeys: Set<string> = new Set()): Promise<void> {
+    const stored = await this.dispatchReceipts.listContextDeliveries();
+    for (const { receipt, contextDelivery } of stored) {
+      const key = this.persistentKey({
+        type: 'code.context.delivery',
+        payload: {
+          sessionId: receipt.sessionId,
+          clientMsgId: receipt.clientMsgId,
+          dispatchSeq: receipt.dispatchSeq,
+        },
+      });
+      if (key && skipKeys.has(key)) continue;
+      this.sendStoredContextDelivery(receipt, contextDelivery);
+    }
+  }
+
+  /** 适配器确认接收后才持久化并上报真实送达证据；正文与拼装内容不进入收据。 */
+  private async deliverContextEvidence(input: {
+    sessionId: string;
+    clientMsgId: string;
+    runId: string;
+    dispatchSeq?: string;
+    receiptStoreId?: string;
+    snapshot: ContextExclusionSnapshot;
+    delivery: ContextDeliveryDto;
+    readEvidence: StoredInjectionReadEvidence[];
+  }): Promise<void> {
+    const { sessionId, clientMsgId, runId, dispatchSeq, receiptStoreId, snapshot, delivery, readEvidence } = input;
+    const stored: StoredContextDelivery = { scopeKey: snapshot.scopeKey, delivery, readEvidence };
+    if (dispatchSeq && receiptStoreId && clientMsgId) {
+      await this.dispatchReceipts.recordContextDelivery({
+        sessionId, clientMsgId, dispatchSeq, receiptStoreId, stored,
+      }).catch(() => null);
+    }
+    this.sendRaw({
+      type: 'code.context.delivery',
+      payload: {
+        v: 1,
+        sessionId,
+        ...(clientMsgId ? { clientMsgId } : {}),
+        ...(runId ? { runId } : {}),
+        ...(dispatchSeq ? { dispatchSeq } : {}),
+        ...(receiptStoreId ? { receiptStoreId } : {}),
+        scopeKey: snapshot.scopeKey,
+        delivery,
+        readEvidence,
+      },
+    });
   }
 
   private async handleReceiptProbe(payload: Record<string, unknown>): Promise<void> {
@@ -1709,6 +1801,29 @@ export class WorkerClient {
         this.pumpAgentQueue(String(agentId));
       }
     };
+    const rawContextExclusion = payload.contextExclusion;
+    const parsedExclusion = rawContextExclusion === undefined || rawContextExclusion === null
+      ? null : ContextExclusionSnapshotSchema.safeParse(rawContextExclusion);
+    const contextSnapshot = parsedExclusion?.success ? parsedExclusion.data : null;
+    const excludedIds: WorkflowItemId[] = contextSnapshot
+      ? [...new Set([...contextSnapshot.onceExcludedIds, ...contextSnapshot.sessionExcludedIds])] : [];
+    const contextActive = excludedIds.length > 0;
+    const receiptStoreId = typeof payload.receiptStoreId === 'string' ? payload.receiptStoreId : undefined;
+    const blockedContextTurn = async (
+      reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' | 'CONTEXT_SCOPE_CHANGED' = 'CONTEXT_EXCLUSION_UNSUPPORTED'
+    ) => {
+      if (contextSnapshot && contextActive && clientMsgId) {
+        await this.deliverContextEvidence({
+          sessionId, clientMsgId, runId: turnId, dispatchSeq, receiptStoreId, snapshot: contextSnapshot,
+          delivery: {
+            clientMsgId, state: 'blocked', effectiveExcludedIds: excludedIds, includedIds: [],
+            deliveredAt: null, reason,
+          },
+          readEvidence: [],
+        });
+      }
+      rejectTurn('任务已在执行前阻断：当前运行通道无法保障排除所选 NBot 附加项', reason);
+    };
     if (!this.canStartTurn(sessionId, payload)) {
       rejectTurn('任务已被用户中止', 'TURN_ABORTED');
       return;
@@ -1725,6 +1840,15 @@ export class WorkerClient {
     }
     if (this.recoveringSessions.has(sessionId)) {
       rejectTurn('未执行：原生会话仍在恢复，请稍后重试。', 'RECOVERY_BLOCKED');
+      return;
+    }
+    const handoffSummary = typeof payload.handoffSummary === 'string' ? payload.handoffSummary : '';
+    if ((rawContextExclusion !== undefined && rawContextExclusion !== null && !contextSnapshot) ||
+        (contextActive && (workflowMode !== 'nbot' || workflowSkill === 'none' ||
+          excludedIds.some((id) => !applicableContextExclusionId(id, workflowMode, workflowSkill)))) ||
+        (contextActive && handoffSummary.trim())) {
+      // 非法快照、没有可排除通道或带不透明交接摘要的路径都在接触外部助手前阻断。
+      await blockedContextTurn();
       return;
     }
     if (projectId) this.sessionProjects.set(sessionId, projectId);
@@ -1799,21 +1923,45 @@ export class WorkerClient {
       }
 
       // 内存中包装 coding_flow 规范（红线 4：严禁向目标目录写入任何工作流文件）
-      // M9 S4a：Agent 切换后的第一条消息先注入交接摘要，让新助手接上原任务上下文
-      const handoffSummary =
-        typeof payload.handoffSummary === 'string'
-          ? payload.handoffSummary
-          : '';
+      // M9 S4a：Agent 切换后的第一条消息先注入交接摘要；带排除要求时不走不透明摘要
       const promptForAgent = handoffSummary
         ? `${handoffSummary}\n\n用户新消息：\n${userPrompt}`
         : userPrompt;
-      const wrapped = buildWorkflowWrappedPrompt({
+      const verifiedProjectRules = probeProjectPathHints(safeCwd, this.pathGuard,
+        () => canStart() && this.pathGuard.isPathAuthorized(safeCwd));
+      const wrapped: WorkflowWrappedPromptResult = buildWorkflowWrappedPrompt({
         cwd: safeCwd,
         userPrompt: promptForAgent,
         workflowSkill,
         workflowMode,
         bundle: this.bundle,
+        excludedIds,
+        verifiedProjectRules,
       });
+      if (contextActive) {
+        const verificationError = verifyWorkflowWrappedExclusions(wrapped, excludedIds, { workflowSkill, workflowMode });
+        if (verificationError) {
+          await blockedContextTurn('CONTEXT_EXCLUSION_UNSUPPORTED');
+          return;
+        }
+      }
+      let deliveryPromise: Promise<void> | null = null;
+      const confirmDelivered = (): Promise<void> => {
+        if (!contextActive || !contextSnapshot || !clientMsgId) return Promise.resolve();
+        if (!deliveryPromise) {
+          deliveryPromise = this.deliverContextEvidence({
+            sessionId, clientMsgId, runId: turnId, dispatchSeq, receiptStoreId, snapshot: contextSnapshot,
+            delivery: {
+              clientMsgId, state: 'delivered', effectiveExcludedIds: excludedIds,
+              includedIds: [...wrapped.includedIds], deliveredAt: new Date().toISOString(), reason: null,
+            },
+            readEvidence: wrapped.readEvidence.slice(0, 16).map(({ itemId, at }) => ({
+              itemId, at, purpose: 'injection' as const,
+            })),
+          });
+        }
+        return deliveryPromise;
+      };
 
       const requestedRuntimeKind =
         typeof payload.runtimeKind === 'string'
@@ -1853,6 +2001,26 @@ export class WorkerClient {
         }
       }
       if (nativeRuntime) {
+        const resumeRef = typeof payload.sessionRef === 'string' ? payload.sessionRef : undefined;
+        const nativeSessionOptions: SessionOptions = {
+          nbotSessionId: sessionId,
+          cwd: safeCwd,
+          permissionMode: this.sessionPermissionModes.get(sessionId) ?? 'approval',
+          model: typeof payload.model === 'string' ? payload.model : null,
+          reasoningEffort: typeof payload.reasoningEffort === 'string' ? payload.reasoningEffort : null,
+          modelOptions,
+          workflowMode,
+          webSearchMode,
+          mcpPolicy,
+          mcpServers: resolveMcpServerUrls(payload.mcpServers, this.options.hubWsUrl),
+          attachmentsDir: this.attachmentStore.rootDir,
+          ...(contextSnapshot ? { contextExclusion: contextSnapshot } : {}),
+        };
+        // 有排除要求时，不透明恢复已有外部会话可能把旧 NBot 注入重新带回上下文，先阻断。
+        if (contextActive && this.sessionManager.wouldUseOpaqueResume(sessionId, nativeRuntime, nativeSessionOptions, resumeRef)) {
+          await blockedContextTurn('CONTEXT_EXCLUSION_UNSUPPORTED');
+          return;
+        }
         nativeTurn = true;
         await this.runNativeTurn(nativeRuntime, {
           sessionId,
@@ -1878,10 +2046,9 @@ export class WorkerClient {
               ? payload.reasoningEffort
               : undefined,
           modelOptions,
-          resumeRef:
-            typeof payload.sessionRef === 'string'
-              ? payload.sessionRef
-              : undefined,
+          resumeRef,
+          sessionOptions: nativeSessionOptions,
+          onAccepted: confirmDelivered,
           attachments: Array.isArray(payload.attachments)
             ? (payload.attachments as TurnInput['attachments'])
             : [],
@@ -1912,6 +2079,7 @@ export class WorkerClient {
           return result.decision;
         };
 
+      let legacySawError = false;
       for await (const ev of adapter.runTurn({
         sessionId,
         cwd: safeCwd,
@@ -1922,6 +2090,11 @@ export class WorkerClient {
         requestApproval: effectiveApprovalHandler,
       })) {
         if (controller.signal.aborted) break;
+        if (ev.kind !== 'error') {
+          await confirmDelivered();
+        } else {
+          legacySawError = true;
+        }
         if (ev.kind === 'text') {
           accumulatedText += ev.content;
         }
@@ -1956,6 +2129,7 @@ export class WorkerClient {
         }
       }
 
+      if (!controller.signal.aborted && !legacySawError) await confirmDelivered();
       if (!emittedDone && !controller.signal.aborted) {
         terminalSent = true;
         this.sendRaw({
@@ -2218,6 +2392,8 @@ export class WorkerClient {
       reasoningEffort?: string;
       modelOptions?: CodeModelOptionSelection[];
       resumeRef?: string;
+      sessionOptions: SessionOptions;
+      onAccepted?: () => Promise<void> | void;
       attachments?: TurnInput['attachments'];
       signal: AbortSignal;
       canStart(): boolean;
@@ -2232,20 +2408,7 @@ export class WorkerClient {
       reportedRef = ref;
       this.sendRaw({ type: 'code.session_ref', payload: { sessionId: params.sessionId, ...identity, externalSessionRef: ref } });
     };
-    const options: SessionOptions = {
-      nbotSessionId: params.sessionId,
-      cwd: params.cwd,
-      permissionMode: params.permissionMode,
-      model: params.model ?? null,
-      reasoningEffort: params.reasoningEffort ?? null,
-      modelOptions: params.modelOptions,
-      workflowMode: params.workflowMode,
-      webSearchMode: params.webSearchMode,
-      mcpPolicy: params.mcpPolicy,
-      mcpServers: params.mcpServers,
-      attachmentsDir: this.attachmentStore.rootDir,
-      onExternalRef: reportRef,
-    };
+    const options: SessionOptions = { ...params.sessionOptions, onExternalRef: reportRef };
     // B2-5：回执已在 handleRunTurn 入口统一发送，这里不再重复；该回执只表示已接收。
     const { session, rebuilt } = await this.sessionManager.ensure(
       runtime,
@@ -2375,6 +2538,7 @@ export class WorkerClient {
         workflowSkill: params.workflowSkill,
         runId,
         signal: params.signal,
+        onAccepted: () => { void params.onAccepted?.(); },
         requestApproval,
         withdrawApproval: (workerReqId, reason) => {
           this.approvalGate.withdraw(workerReqId);
@@ -2391,6 +2555,7 @@ export class WorkerClient {
         requestQuestion,
       })) {
         if (params.signal.aborted) break;
+        if (ev.kind !== 'error') await params.onAccepted?.();
         if (ev.kind === 'text') accumulated += ev.content ?? '';
         if (ev.kind === 'done') {
           doneEmitted = true;
