@@ -71,7 +71,7 @@ import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
   abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
   hasPendingChildFollowup, hasPendingCodeTerminal, hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch,
-  readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, withCodeSessionDispatches,
+  readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker, withCodeSessionDispatch, withCodeSessionDispatches,
   withCodeNodeAuthorization, RECOVERY_DISPATCH_KEY,
   writeCodeDispatchStop, type CodeDispatchSlot, type CodeStopResult,
 } from '../services/codeDispatchState.js';
@@ -83,7 +83,7 @@ import {
 } from '../services/codeRecovery.js';
 import { createSessionWorktree } from '../services/codeWorktree.js';
 import {
-  CodeSessionContextService, contextError, contextExclusionIds, freezeContextExclusions, initialContextDelivery,
+  assertFrozenContextDispatch, CodeSessionContextService, contextError, contextExclusionIds, freezeContextExclusions, initialContextDelivery,
   loadContextScope, readContextDelivery,
 } from '../services/codeSessionContext.js';
 import { findProjectRevocationNode, PROJECT_REVOCATIONS_KEY, recordProjectRevocation } from '../services/codeProjectRevocations.js';
@@ -3658,7 +3658,32 @@ export function registerCodeRoutes(
         const response = await dbContext.withTransaction<CodeSendQueueDeleteDto>(async (tx) => {
         // 与派发领取、回执及租约对账共用会话行锁。
         const slot = await lockCodeDispatchSlot(tx, id);
-        // 新协议的取消保留幂等墓碑，旧 ID 重试只能读取取消状态。
+        // 已闭锁且有“未交外部助手”证明的阻断项才可写取消墓碑；未知/无证明/已送达均拒绝。
+        const [blockedCanceled] = await tx.query<{ id: string; client_msg_id: string }>(`UPDATE code_send_queue q SET status='canceled',
+          error=COALESCE(q.error,'已取消'), updated_at=NOW(),
+          context_delivery=CASE WHEN q.context_delivery IS NULL THEN NULL ELSE q.context_delivery ||
+            '{"state":"cancelled","reason":null}'::jsonb END
+          WHERE q.id=$1 AND q.code_session_id=$2 AND q.status='queued'
+            AND q.context_delivery->>'state'='blocked'
+            AND q.context_delivery->'notSubmittedToAssistant'->>'v'='1'
+            AND q.context_delivery->'notSubmittedToAssistant'->>'notSubmittedToAssistant'='true'
+            AND q.context_delivery->'notSubmittedToAssistant'->>'reason'=q.context_delivery->>'reason'
+            AND EXISTS (SELECT 1 FROM code_messages m WHERE m.code_session_id=$2 AND m.client_msg_id=q.client_msg_id
+              AND m.dispatch_close_reason='blocked'
+              AND m.context_delivery->>'state'='blocked'
+              AND m.context_delivery->'notSubmittedToAssistant'->>'v'=q.context_delivery->'notSubmittedToAssistant'->>'v'
+              AND m.context_delivery->'notSubmittedToAssistant'->>'reason'=q.context_delivery->'notSubmittedToAssistant'->>'reason')
+            AND NOT EXISTS (SELECT 1 FROM code_sessions s WHERE s.id=$2
+              AND s.active_dispatch_client_msg_id=q.client_msg_id)
+          RETURNING q.id, q.client_msg_id`, [itemId, id]);
+        if (blockedCanceled) {
+          await tx.query(`UPDATE code_messages SET context_delivery = context_delivery ||
+              '{"state":"cancelled","reason":null}'::jsonb
+            WHERE code_session_id=$1 AND client_msg_id=$2 AND context_delivery IS NOT NULL
+              AND context_delivery->>'state' NOT IN ('delivered','cancelled')`, [id, blockedCanceled.client_msg_id]);
+          return { deletedId: itemId, deleted: true, status: 'deleted' };
+        }
+        // 从未派发、无运输记录的非阻断排队项保留原取消语义；带证明阻断项由上一分支处理。
         const [contextCanceled] = await tx.query<{ id: string }>(`UPDATE code_send_queue SET status='canceled', updated_at=NOW(),
           context_delivery=CASE WHEN context_delivery IS NULL THEN NULL ELSE context_delivery ||
             '{"state":"cancelled","reason":null}'::jsonb END
@@ -3806,10 +3831,14 @@ export function registerCodeRoutes(
         const parsedSnapshot = snapshot == null ? null : ContextExclusionSnapshotSchema.safeParse(snapshot);
         if (parsedSnapshot && !parsedSnapshot.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
         let initialDelivery: ContextDeliveryDto | null = null;
+        let reservationSettingsKey: string | undefined;
         if (parsedSnapshot?.success && contextExclusionIds(parsedSnapshot.data).length) {
           const current = await loadContextScope(tx, id, workerHub.getExpectedToken());
           if (current.scopeKey !== parsedSnapshot.data.scopeKey) throw contextError('CONTEXT_SCOPE_CHANGED');
-          if (!workerHub.supportsContextProtocol()) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+          const connection = captureCodeDispatchConnection(workerHub);
+          if (!connection || connection.nodeId !== locked.worker_node_id || connection.contextProtocol !== 1 ||
+              !connection.receiptStoreId) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+          reservationSettingsKey = current.settingsKey;
           initialDelivery = initialContextDelivery(body.clientMsgId, parsedSnapshot.data,
             { supported: true, scopeChanged: false });
         }
@@ -3836,7 +3865,7 @@ export function registerCodeRoutes(
             initialDelivery ? JSON.stringify(initialDelivery) : null]
         );
         if (!row) throw directDispatchBusy(id);
-        return { deduplicated: false as const, row, stopEpoch };
+        return { deduplicated: false as const, row, stopEpoch, reservationSettingsKey };
       }));
 
       const countRunning = async () => {
@@ -3895,7 +3924,7 @@ export function registerCodeRoutes(
         }));
       }
 
-      const { row, stopEpoch } = txResult;
+      const { row, stopEpoch, reservationSettingsKey } = txResult;
       try {
         const prepared = await loadCodeTurnSession(dbContext, id);
         if (!prepared) throw directDispatchBusy(id);
@@ -3921,16 +3950,24 @@ export function registerCodeRoutes(
             if (input?.dispatch_reservation_id !== row.dispatch_reservation_id || input.dispatch_transport_state !== 'reserved') {
               throw directDispatchBusy(id);
             }
+            if ((input.context_exclusion_snapshot == null) !== (row.context_exclusion_snapshot == null)) {
+              throw directDispatchBusy(id);
+            }
             const current = await loadCodeTurnSession(tx, id);
             if (!current || !sameCodeTurnSettings(prepared, current) ||
                 payload.cwd !== await resolveSessionWorkdir(tx, id) ||
                 payload.permissionMode !== await resolveEffectivePermission(tx, id)) throw directDispatchBusy(id);
+            // 最终发布事务内以权威输入与最新范围终检；失配时释放预占，绝不把排除任务发给旧连接或新目录。
+            await assertFrozenContextDispatch(tx, locked, input.context_exclusion_snapshot, connection, {
+              payload, secret: workerHub.getExpectedToken(), stopEpoch, settingsKey: reservationSettingsKey,
+            });
             const seq = await publishCodeDispatch(tx, id, body.clientMsgId, stopEpoch, connection.receiptStoreId);
             await tx.query('UPDATE code_sessions SET active_workflow_skill = $2 WHERE id = $1', [id, workflowSkill]);
             return { seq, frame: codeRunFrame(payload, connection, seq, stopEpoch), replaced: locked };
           });
           workerHub.clearCodeSessionBuffers(id);
-          if (captureCodeDispatchConnection(workerHub)?.identity !== connection.identity) {
+          const sent = sendToCapturedWorker(workerHub, connection, { type: 'code.run_turn', payload: published.frame });
+          if (!sent) {
             const attention = await dbContext.withTransaction(async (tx) => {
               await lockCodeDispatchSlot(tx, id);
               return markCodeDispatchNotCalled(tx, id, body.clientMsgId, published.seq, stopEpoch, false, published.replaced);
@@ -3938,7 +3975,6 @@ export function registerCodeRoutes(
             workerHub.publishCodeAttention(attention);
             throw directDispatchBusy(id);
           }
-          workerHub.sendToWorker('code.run_turn', published.frame);
           await recordCodeDispatchInvoked(dbContext, id, body.clientMsgId, published.seq, stopEpoch).catch((error: unknown) => {
             request.log.warn({ sessionId: id, err: error }, '直发已调用传输，等待回执确认');
           });

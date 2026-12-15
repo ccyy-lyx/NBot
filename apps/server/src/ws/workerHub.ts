@@ -16,6 +16,7 @@ import type WebSocket from 'ws';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   CODE_AGENT_IDS,
+  ContextBlockedProofSchema,
   ContextDeliverySchema,
   ContextExclusionSnapshotSchema,
   ErrorCode,
@@ -25,6 +26,7 @@ import {
   type CodeAgentActivityDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
+  type ContextBlockedProof,
   type CodeContextChanged,
   type WorkerRegisterPayload,
   type CodeMessageEventItem,
@@ -43,6 +45,8 @@ import {
   retryCodeDispatchStops,
   withCodeSessionDispatch,
   withCodeNodeAuthorization,
+  type CodeDispatchConnection,
+  type CodeDispatchFrame as CapturedWorkerFrame,
   type CodeDispatchSlot,
 } from '../services/codeDispatchState.js';
 import { resolveEffectivePermissions } from '../services/codeTurnContext.js';
@@ -129,6 +133,21 @@ function readDispatchFrame(payload: Record<string, unknown>): CodeDispatchFrame 
 
 function stopping(session: CodeDispatchSlot): boolean {
   return BigInt(session.dispatch_stop_epoch ?? 0) > BigInt(session.dispatch_stop_ack_epoch ?? 0);
+}
+
+/** 校验数据库里保存的阻断证明，旧记录缺证明一律不授予取消/闭锁语义。 */
+function storedBlockedProof(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.state !== 'blocked') return null;
+  const proof = ContextBlockedProofSchema.safeParse(record.notSubmittedToAssistant);
+  if (!proof.success || proof.data.reason !== record.reason) return null;
+  return proof.data;
+}
+
+/** 把 DTO 与内部“未交外部助手”证明一起写入 context_delivery JSONB；DTO 读取会自动裁剪内部键。 */
+function persistedDeliveryJson(delivery: unknown, proof?: unknown): string {
+  return JSON.stringify(proof ? { ...(delivery as object), notSubmittedToAssistant: proof } : delivery);
 }
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -552,6 +571,7 @@ export class WorkerHub {
   private reconcilingSocket: WebSocket | null = null;
   private activeReconcileSocket: WebSocket | null = null;
   private nodeId: string | null = null;
+  private workerInstallId: string | null = null;
   private receiptStoreId: string | null = null;
   private readonly registeringSockets = new WeakMap<WebSocket, Array<() => Promise<void>>>();
   private readonly authorizationSyncSockets = new WeakSet<WebSocket>();
@@ -883,16 +903,35 @@ export class WorkerHub {
   }
 
   /** 比较 WebSocket 对象便可识别登记后换线，最后复验与发送之间没有异步等待。 */
-  public captureCodeDispatchConnection(): { identity: object; nodeId: string; receiptStoreId: string | null } | null {
+  public captureCodeDispatchConnection(): CodeDispatchConnection | null {
     if (!this.isOnline() || !this.socket || !this.nodeId || this.registeringSockets.has(this.socket) ||
         this.authorizationPendingSockets.has(this.socket)) return null;
-    return { identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId };
+    const contextInstall = this.contextInstalls.get(this.socket) ?? null;
+    return {
+      identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId,
+      installId: contextInstall ?? this.workerInstallId,
+      contextProtocol: contextInstall ? 1 : null,
+    };
   }
 
-  public captureCodeControlConnection(): { identity: object; nodeId: string; receiptStoreId: string | null } | null {
+  public captureCodeControlConnection(): CodeDispatchConnection | null {
     // online 只在节点归属提交后打开，重放期间可以下发同安装控制帧。
     if (!this.isOnline() || !this.socket || !this.nodeId) return null;
-    return { identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId };
+    const contextInstall = this.contextInstalls.get(this.socket) ?? null;
+    return {
+      identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId,
+      installId: contextInstall ?? this.workerInstallId,
+      contextProtocol: contextInstall ? 1 : null,
+    };
+  }
+
+  /** 复用捕获时的同一 socket 发送；检查与 .send() 之间不再读取其他连接或等待。 */
+  public sendToCapturedWorker(connection: CodeDispatchConnection, frame: CapturedWorkerFrame): boolean {
+    const socket = connection.identity as WebSocket;
+    if (!this.isOnline() || !this.socket || this.socket !== socket || socket.readyState !== 1) return false;
+    // .send() 抛错无法证明帧未进入传输，交由调用方保持 unknown。
+    socket.send(JSON.stringify({ type: frame.type, payload: frame.payload }));
+    return true;
   }
 
   /** 规则只读 RPC 同样等待本次安装的授权目录同步完成。 */
@@ -1111,6 +1150,7 @@ export class WorkerHub {
     const nodeId = registered.id;
     this.agentActivities.clear();
     this.nodeId = nodeId;
+    this.workerInstallId = installId;
     if (payload.contextProtocol === 1 && installId) this.contextInstalls.set(socket, installId);
     this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
       UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
@@ -2640,6 +2680,13 @@ export class WorkerHub {
     } else if (delivery.state === 'blocked') {
       if (delivery.reason === null || delivery.deliveredAt !== null || delivery.includedIds.length > 0) return;
     } else if (delivery.reason !== null || delivery.deliveredAt !== null || delivery.includedIds.length > 0) return;
+    let proof: ContextBlockedProof | null = null;
+    if (payload.notSubmittedToAssistant !== undefined) {
+      const parsedProof = ContextBlockedProofSchema.safeParse(payload.notSubmittedToAssistant);
+      if (!parsedProof.success || delivery.state !== 'blocked' || delivery.reason === null ||
+          parsedProof.data.reason !== delivery.reason) return;
+      proof = parsedProof.data;
+    }
     if (!Array.isArray(payload.readEvidence) || payload.readEvidence.length > 16) return;
     const readEvidence: ContextInjectionEvidenceInput[] = [];
     const seenEvidence = new Set<string>();
@@ -2661,13 +2708,19 @@ export class WorkerHub {
       if (!slot) return null;
       const queue = await this.lockDispatchQueue(tx, sessionId, clientMsgId);
       const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
+      const blockedProof = proof && delivery.state === 'blocked' ? proof : null;
       if (!input || input.dispatch_seq == null || String(input.dispatch_seq) !== dispatchSeq ||
           input.dispatch_close_reason === 'canceled' || input.dispatch_close_reason === 'aborted') return null;
+      if (blockedProof && input.dispatch_close_reason !== null && input.dispatch_close_reason !== 'blocked') return null;
       if (input.dispatch_run_id && input.dispatch_run_id !== runId) return null;
       if (queue?.run_id && queue.run_id !== runId) return null;
       if (input.dispatch_receipt_store_id && input.dispatch_receipt_store_id.toLowerCase() !== receiptStoreId) return null;
       const run = await this.lockDispatchRun(tx, sessionId, runId);
-      if (!run || run.client_msg_id !== clientMsgId ||
+      if (blockedProof) {
+        // 阻断证明可能在 queue_ack 乱序前到达；已有运行记录时必须仍属于同代际。
+        if (run && (run.client_msg_id !== clientMsgId ||
+            (run.dispatch_seq != null && String(run.dispatch_seq) !== dispatchSeq))) return null;
+      } else if (!run || run.client_msg_id !== clientMsgId ||
           (run.dispatch_seq != null && String(run.dispatch_seq) !== dispatchSeq)) return null;
       if (input.dispatch_close_reason === null &&
           (slot.active_dispatch_client_msg_id !== clientMsgId || String(slot.active_dispatch_seq) !== dispatchSeq)) return null;
@@ -2689,6 +2742,7 @@ export class WorkerHub {
           sorted(delivery.effectiveExcludedIds).some((id, index) => id !== sorted(expected)[index])) return null;
       if (new Set(delivery.includedIds).size !== delivery.includedIds.length ||
           delivery.includedIds.some((id) => delivery.effectiveExcludedIds.includes(id))) return null;
+      if (blockedProof && queue?.status === 'canceled') return null;
       const [messageRow] = await tx.query<{ context_delivery: unknown }>(
         'SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2',
         [sessionId, clientMsgId]
@@ -2696,7 +2750,9 @@ export class WorkerHub {
       const [queueRow] = queue ? await tx.query<{ context_delivery: unknown }>(
         'SELECT context_delivery FROM code_send_queue WHERE id=$1', [queue.id]
       ) : [];
-      const existing = readContextDelivery(messageRow?.context_delivery) ?? readContextDelivery(queueRow?.context_delivery);
+      const existingRaw = messageRow?.context_delivery ?? queueRow?.context_delivery;
+      const existing = readContextDelivery(existingRaw);
+      const existingProof = storedBlockedProof(existingRaw);
       let action: 'set' | 'keep' | 'reject' = 'set';
       if (existing?.state === 'delivered') {
         if (delivery.state === 'delivered') {
@@ -2706,7 +2762,15 @@ export class WorkerHub {
             sameIds(existing.includedIds, delivery.includedIds) ? 'keep' : 'reject';
         } else action = 'keep';
       } else if (existing?.state === 'blocked') {
-        action = delivery.state === 'delivered' ? 'set' : 'keep';
+        if (existingProof) {
+          const sameIds = (a: string[], b: string[]) => a.length === b.length &&
+            [...a].sort().every((value, index) => value === [...b].sort()[index]);
+          if (delivery.state === 'blocked' && proof && existingProof.reason === proof.reason &&
+              sameIds(existing.effectiveExcludedIds, delivery.effectiveExcludedIds)) action = 'keep';
+          else action = 'reject';
+        } else {
+          action = delivery.state === 'delivered' || (delivery.state === 'blocked' && proof) ? 'set' : 'keep';
+        }
       } else if (existing?.state === 'unknown') {
         action = delivery.state === 'delivered' || delivery.state === 'blocked' ? 'set' : 'keep';
       } else if (existing?.state === 'pending') {
@@ -2716,24 +2780,73 @@ export class WorkerHub {
       }
       if (action === 'reject') return null;
       if (action === 'keep') return { changed: false as const };
-      await tx.query(
-        `UPDATE code_messages SET context_delivery=$3::jsonb
-          WHERE code_session_id=$1 AND client_msg_id=$2 AND context_delivery IS DISTINCT FROM $3::jsonb`,
-        [sessionId, clientMsgId, JSON.stringify(delivery)]
-      );
-      if (queue) await tx.query(
-        `UPDATE code_send_queue SET context_delivery=$2::jsonb WHERE id=$1 AND context_delivery IS DISTINCT FROM $2::jsonb`,
-        [queue.id, JSON.stringify(delivery)]
-      );
+      const storedJson = persistedDeliveryJson(delivery, blockedProof ?? undefined);
+      let queueRestored: { itemId: string; clientMsgId: string; runId: string } | null = null;
+      if (blockedProof) {
+        // 版本化“未交外部助手”证明：关闭原派发资格、清活动槽与租约，保留队列项为 blocked 待取消/重提。
+        const ownsSlot = slot.active_dispatch_client_msg_id === clientMsgId &&
+          String(slot.active_dispatch_seq) === dispatchSeq;
+        await tx.query(
+          `UPDATE code_messages SET context_delivery=$3::jsonb,
+              dispatch_run_id=COALESCE(dispatch_run_id,$4),
+              dispatch_transport_state=CASE WHEN dispatch_transport_state IS NULL THEN 'acknowledged'
+                ELSE dispatch_transport_state END,
+              dispatch_close_reason=COALESCE(dispatch_close_reason,'blocked'), dispatch_changed_at=NOW()
+            WHERE code_session_id=$1 AND client_msg_id=$2`,
+          [sessionId, clientMsgId, storedJson, runId]
+        );
+        if (ownsSlot) {
+          await tx.query(
+            `UPDATE code_sessions SET active_dispatch_seq=NULL, active_dispatch_client_msg_id=NULL, active_run_id=NULL,
+                status=CASE WHEN status IN ('running','waiting_approval','waiting_question') THEN 'idle' ELSE status END,
+                updated_at=NOW()
+              WHERE id=$1 AND active_dispatch_client_msg_id=$2 AND active_dispatch_seq=$3`,
+            [sessionId, clientMsgId, dispatchSeq]
+          );
+        }
+        if (run) await tx.query(
+          `UPDATE code_turn_runs SET status='aborted', ended_at=COALESCE(ended_at,NOW())
+            WHERE code_session_id=$1 AND run_id=$2 AND status IN ('running','waiting_approval','waiting_question')`,
+          [sessionId, runId]
+        );
+        if (queue) {
+          const [restored] = await tx.query<{ id: string }>(
+            `UPDATE code_send_queue SET status='queued',
+                lease_token=NULL, lease_mode=NULL, lease_transport_state=NULL,
+                attempts=GREATEST(0, attempts - CASE WHEN attempts > 0 THEN 1 ELSE 0 END),
+                run_id=NULL, worker_ack_at=COALESCE(worker_ack_at,NOW()),
+                context_delivery=$2::jsonb, updated_at=NOW()
+              WHERE id=$1 AND status IN ('queued','sending','sent') RETURNING id`,
+            [queue.id, storedJson]
+          );
+          if (restored) queueRestored = { itemId: restored.id, clientMsgId, runId };
+        }
+      } else {
+        await tx.query(
+          `UPDATE code_messages SET context_delivery=$3::jsonb
+            WHERE code_session_id=$1 AND client_msg_id=$2 AND context_delivery IS DISTINCT FROM $3::jsonb`,
+          [sessionId, clientMsgId, JSON.stringify(delivery)]
+        );
+        if (queue) await tx.query(
+          `UPDATE code_send_queue SET context_delivery=$2::jsonb WHERE id=$1 AND context_delivery IS DISTINCT FROM $2::jsonb`,
+          [queue.id, JSON.stringify(delivery)]
+        );
+      }
       if (delivery.state === 'delivered' && readEvidence.length > 0) {
         await recordContextInjectionEvidence(tx, sessionId, scopeKey, readEvidence);
       }
       const owners = await tx.query<{ id: string }>("SELECT id FROM users WHERE role = 'owner' AND status = 'active'");
-      return { changed: true as const, ownerIds: owners.map((row) => row.id) };
+      return { changed: true as const, ownerIds: owners.map((row) => row.id), queueRestored };
     }));
     if (!result?.changed) return;
     for (const ownerId of result.ownerIds) {
       this.publishCodeContext(ownerId, { sessionId, scopeKey, change: 'delivery', clientMsgId });
+    }
+    if (result.queueRestored) {
+      this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
+        sessionId, itemId: result.queueRestored.itemId, clientMsgId,
+        status: 'queued', runId: result.queueRestored.runId, error: null,
+      });
     }
   }
 
@@ -2752,6 +2865,17 @@ export class WorkerHub {
       if (!queue && leaseToken) return;
       const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
       if (leaseToken && !queue) return;
+      const [ackMessageDelivery] = await tx.query<{ context_delivery: unknown }>(
+        'SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2',
+        [sessionId, clientMsgId]
+      );
+      const [ackQueueDelivery] = queue ? await tx.query<{ context_delivery: unknown }>(
+        'SELECT context_delivery FROM code_send_queue WHERE id=$1', [queue.id]
+      ) : [];
+      const ackDelivery = readContextDelivery(ackMessageDelivery?.context_delivery) ??
+        readContextDelivery(ackQueueDelivery?.context_delivery);
+      // 已取消或已用阻断证明关闭原派发后，迟到/乱序的运输收件回执不得重新标 sent。
+      if (ackDelivery?.state === 'cancelled' || ackDelivery?.state === 'blocked') return;
       const run = await this.lockDispatchRun(tx, sessionId, runId);
       if ((input?.dispatch_run_id && input.dispatch_run_id !== runId) ||
           (queue?.run_id && queue.run_id !== runId) || (run?.client_msg_id && run.client_msg_id !== clientMsgId)) return;
@@ -2965,6 +3089,9 @@ export class WorkerHub {
           lease_token = NULL, lease_mode = NULL, lease_transport_state = NULL, updated_at = NOW()
         WHERE code_session_id = $1 AND client_msg_id = $2 AND (status = 'sending' OR (status = 'queued' AND attempts > 0))
           AND (run_id IS NULL OR run_id = $3)
+          AND NOT EXISTS (SELECT 1 FROM code_messages m WHERE m.code_session_id = $1 AND m.client_msg_id = $2
+            AND (m.dispatch_close_reason IN ('canceled','aborted','blocked')
+              OR m.context_delivery->>'state' IN ('blocked','cancelled')))
         RETURNING id`, [sessionId, clientMsgId, runId]
     );
     if (!item) return null;

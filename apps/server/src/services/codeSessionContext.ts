@@ -10,7 +10,7 @@ import {
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError, authRevokedError, contextExclusionError } from '../lib/errors.js';
 import type { AuthenticatedUser } from './authService.js';
-import { applicableExclusionIds, lockCodeDispatchSlot, withCodeSessionDispatch, type CodeDispatchSlot } from './codeDispatchState.js';
+import { applicableExclusionIds, codeStopEpoch, lockCodeDispatchSlot, withCodeSessionDispatch, type CodeDispatchConnection, type CodeDispatchSlot } from './codeDispatchState.js';
 import { resolveSessionWorkdir } from './codeTurnContext.js';
 import type { WorkerHub } from '../ws/workerHub.js';
 
@@ -151,8 +151,11 @@ export async function freezeContextExclusions(tx: DbTx, slot: CodeDispatchSlot, 
   if (request.scopeKey !== scope.scopeKey) throw contextError('CONTEXT_SCOPE_CHANGED');
   if (request.prefsRevision !== prefs.revision) throw contextExclusionError('CONTEXT_PREFS_STALE');
   await assertAvailableItems(tx, scope, [...sessionExcludedIds, ...request.onceExcludedIds], skill);
+  const onceExcludedIds = [...new Set(request.onceExcludedIds)];
+  // 一次与会话两种有效排除都为空时等同旧客户端未携带排除，返回 null 走原 R8 行为。
+  if (onceExcludedIds.length === 0 && sessionExcludedIds.length === 0) return null;
   return ContextExclusionSnapshotSchema.parse({ v: 1, scopeKey: scope.scopeKey,
-    onceExcludedIds: [...new Set(request.onceExcludedIds)], sessionExcludedIds });
+    onceExcludedIds, sessionExcludedIds });
 }
 
 /** 系统自动生成的队列任务也冻结各自会话的选择，同一会话锁内调用。 */
@@ -162,6 +165,69 @@ export async function freezeGeneratedContextExclusions(tx: DbTx, slot: CodeDispa
   if (ids.length === 0) return null;
   const scope = await loadContextScope(tx, slot.id, secret());
   return { v: 1, scopeKey: scope.scopeKey, onceExcludedIds: [], sessionExcludedIds: ids };
+}
+
+export interface FrozenDispatchExpectation {
+  /** 最终实际发送的 code.run_turn 载荷，用于核对工作目录、代理与模式。 */
+  payload: Record<string, unknown>;
+  secret: string;
+  stopEpoch?: string;
+  /** 预占/领取时的设置指纹；最终发布事务重算后必须一致。 */
+  settingsKey?: string;
+}
+
+/**
+ * 唯一派发终检：调用方已持有会话锁，在最终发布事务内复核冻结范围与捕获的同一 socket。
+ * 非法快照或旧协议连接一律阻断；范围/安装/目录/设置/停止代际变化抛出可重试会话错误。
+ */
+export async function assertFrozenContextDispatch(
+  tx: DbTx,
+  lockedSlot: CodeDispatchSlot,
+  rawSnapshot: unknown,
+  capturedConnection: CodeDispatchConnection,
+  expectedPayload: FrozenDispatchExpectation
+): Promise<ContextExclusionSnapshot | null> {
+  if (rawSnapshot == null) return null;
+  const parsed = ContextExclusionSnapshotSchema.safeParse(rawSnapshot);
+  if (!parsed.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+  const snapshot = parsed.data;
+  const ids = contextExclusionIds(snapshot);
+  // 合法空快照等同旧客户端未携带排除，继续原行为。
+  if (ids.length === 0) return null;
+  if (capturedConnection.contextProtocol !== 1 ||
+      !capturedConnection.receiptStoreId ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(capturedConnection.receiptStoreId)) {
+    throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+  }
+  const scope = await loadContextScope(tx, lockedSlot.id, expectedPayload.secret)
+    .catch(() => { throw contextError('CONTEXT_SCOPE_CHANGED'); });
+  const payload = expectedPayload.payload;
+  if (scope.scopeKey !== snapshot.scopeKey ||
+      scope.nodeId !== lockedSlot.worker_node_id ||
+      scope.nodeId !== capturedConnection.nodeId ||
+      !capturedConnection.installId || scope.installId !== capturedConnection.installId ||
+      (expectedPayload.stopEpoch !== undefined && codeStopEpoch(lockedSlot) !== expectedPayload.stopEpoch) ||
+      (expectedPayload.settingsKey !== undefined && scope.settingsKey !== expectedPayload.settingsKey) ||
+      (typeof payload.cwd === 'string' && payload.cwd !== scope.cwd) ||
+      (typeof payload.agentId === 'string' && payload.agentId !== scope.agentId) ||
+      (typeof payload.workflowMode === 'string' && payload.workflowMode !== scope.workflowMode)) {
+    throw contextError('CONTEXT_SCOPE_CHANGED');
+  }
+  if (payload.contextExclusion !== undefined) {
+    const payloadSnapshot = ContextExclusionSnapshotSchema.safeParse(payload.contextExclusion);
+    if (!payloadSnapshot.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+    const sameIds = (left: WorkflowItemId[], right: WorkflowItemId[]) => {
+      const a = [...new Set(left)].sort();
+      const b = [...new Set(right)].sort();
+      return a.length === b.length && a.every((value, index) => value === b[index]);
+    };
+    if (payloadSnapshot.data.scopeKey !== snapshot.scopeKey ||
+        !sameIds(payloadSnapshot.data.onceExcludedIds, snapshot.onceExcludedIds) ||
+        !sameIds(payloadSnapshot.data.sessionExcludedIds, snapshot.sessionExcludedIds)) {
+      throw contextError('CONTEXT_SCOPE_CHANGED');
+    }
+  }
+  return snapshot;
 }
 
 export interface ContextInjectionEvidenceInput {

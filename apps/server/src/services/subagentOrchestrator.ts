@@ -22,7 +22,7 @@ import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame,
   codeStopEpoch, codeStopPending, hasPendingCodeTerminal, hasPendingSubagentStops, lockCodeDispatchSlot, markCodeDispatchNotCalled,
   EXPIRED_DISPATCH_RECEIPT, PENDING_DIRECT_SUBAGENT_STOP, PENDING_SUBAGENT_STOPS, RECOVERY_DISPATCH_KEY,
-  publishCodeDispatch, readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop,
+  publishCodeDispatch, readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker,
   withCodeSessionDispatch, withCodeSessionDispatches, writeCodeDispatchStop,
   type CodeDispatchConnection, type CodeDispatchSlot, type CodeStopResult,
 } from './codeDispatchState.js';
@@ -36,7 +36,8 @@ import {
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
 import {
-  blockedContextDelivery, contextExclusionIds, freezeGeneratedContextExclusions, initialContextDelivery, loadContextScope,
+  assertFrozenContextDispatch, blockedContextDelivery, contextExclusionIds, freezeGeneratedContextExclusions,
+  initialContextDelivery, loadContextScope,
 } from './codeSessionContext.js';
 import { createSessionWorktree } from './codeWorktree.js';
 
@@ -59,6 +60,7 @@ export interface SubagentOrchestratorDeps {
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
     supportsContextProtocol?(): boolean;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
+    sendToCapturedWorker?(connection: CodeDispatchConnection, frame: { type: string; payload: Record<string, unknown> }): boolean;
     callWorkerRpc<T>(
       method: string,
       params: Record<string, unknown>,
@@ -1060,14 +1062,19 @@ export class SubagentOrchestrator {
         return null;
       }
       const contextExclusion: ContextExclusionSnapshot | null = parsedSnapshot?.success ? parsedSnapshot.data : null;
+      let reservationSettingsKey: string | undefined;
       if (contextExclusionIds(contextExclusion).length > 0) {
         let scopeChanged = false;
         try {
-          scopeChanged = (await loadContextScope(tx, childSessionId, this.contextScopeSecret())).scopeKey !== contextExclusion!.scopeKey;
+          const scope = await loadContextScope(tx, childSessionId, this.contextScopeSecret());
+          scopeChanged = scope.scopeKey !== contextExclusion!.scopeKey ||
+            scope.nodeId !== connection.nodeId ||
+            !connection.installId || scope.installId !== connection.installId;
+          reservationSettingsKey = scope.settingsKey;
         } catch {
           scopeChanged = true;
         }
-        const supported = this.workerHub.supportsContextProtocol?.() === true;
+        const supported = connection.contextProtocol === 1 && Boolean(connection.receiptStoreId);
         if (scopeChanged || !supported) {
           // 子任务还没领取运行名额，先固定它看到的选择；无能力时保留队列项并稳定阻断，重连补派不重冻。
           const reason = scopeChanged ? 'CONTEXT_SCOPE_CHANGED' : 'CONTEXT_EXCLUSION_UNSUPPORTED';
@@ -1095,10 +1102,11 @@ export class SubagentOrchestrator {
             error_reason = NULL, updated_at = NOW() WHERE id = $1 AND status = 'queued'
             AND NOT COALESCE(error_reason = ANY($2::text[]), FALSE) RETURNING *`, [run.id, PENDING_SUBAGENT_STOPS, codeStopEpoch(slot)]
       );
-      return claimed ? { claimed, stopEpoch: codeStopEpoch(slot), ancestorEpochs: new Map(ancestors.map((entry) => [entry.id, codeStopEpoch(entry)])), contextExclusion } : null;
+      return claimed ? { claimed, stopEpoch: codeStopEpoch(slot),
+        ancestorEpochs: new Map(ancestors.map((entry) => [entry.id, codeStopEpoch(entry)])), contextExclusion, reservationSettingsKey } : null;
     }));
     if (!reservation) return false;
-    const { claimed, stopEpoch, ancestorEpochs, contextExclusion } = reservation;
+    const { claimed, stopEpoch, ancestorEpochs, contextExclusion, reservationSettingsKey } = reservation;
     const runId = claimed.id;
     this.preparingChildren.add(runId);
     let child: CodeTurnSessionRow | null = null;
@@ -1180,15 +1188,6 @@ export class SubagentOrchestrator {
           if (slot.status !== 'idle' || slot.active_dispatch_seq !== null || slot.active_run_id ||
               slot.worker_node_id !== connection.nodeId || codeDispatchBlocked(slot) ||
               await hasPendingCodeTerminal(tx, childSessionId)) throw new Error('子会话暂不可派发');
-          if (contextExclusion && contextExclusionIds(contextExclusion).length) {
-            if (this.workerHub.supportsContextProtocol?.() !== true) {
-              throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
-            }
-            const scope = await loadContextScope(tx, childSessionId, this.contextScopeSecret()).catch(() => null);
-            if (!scope || scope.scopeKey !== contextExclusion.scopeKey) {
-              throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
-            }
-          }
           const [locked] = await tx.query<{ status: string }>(
             `SELECT status FROM code_subagent_runs WHERE id = $1 AND NOT COALESCE(error_reason = ANY($2::text[]), FALSE) FOR UPDATE`, [runId, PENDING_SUBAGENT_STOPS]
           );
@@ -1199,8 +1198,9 @@ export class SubagentOrchestrator {
             // 已占名额但尚未发布。级联标记由停止对账消费，其余预占由读回返还。
             throw new Error('祖先会话的停止资格已变化');
           }
-          if (captureCodeDispatchConnection(this.workerHub)?.identity !== connection.identity) {
-            throw new Error('WORKER_OFFLINE_BEFORE_SEND');
+          if (contextExclusion && contextExclusionIds(contextExclusion).length &&
+              (connection.contextProtocol !== 1 || !connection.receiptStoreId)) {
+            throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
           }
           const [pendingQuestion] = await tx.query(
             `SELECT id FROM code_questions WHERE code_session_id = $1 AND status = 'pending' LIMIT 1`, [childSessionId]
@@ -1225,12 +1225,19 @@ export class SubagentOrchestrator {
               contextExclusion ? JSON.stringify(contextExclusion) : null,
               messageDelivery ? JSON.stringify(messageDelivery) : null]
           );
+          const input = await readCodeDispatchInput(tx, childSessionId, runClientMsgId);
+          if (!input) return null;
+          // 最终发布事务内以权威输入与最新范围终检；身份或目录变化不发布，回滚后返还预占。
+          await assertFrozenContextDispatch(tx, slot, input.context_exclusion_snapshot, connection, {
+            payload, secret: this.contextScopeSecret(), stopEpoch, settingsKey: reservationSettingsKey,
+          });
           const seq = await publishCodeDispatch(tx, childSessionId, runClientMsgId, stopEpoch, connection.receiptStoreId);
           return { seq, frame: codeRunFrame(payload, connection, seq, stopEpoch) };
         });
         if (!published) return false;
         publishedSeq = published.seq;
-        if (captureCodeDispatchConnection(this.workerHub)?.identity !== connection.identity) {
+        const sent = sendToCapturedWorker(this.workerHub, connection, { type: 'code.run_turn', payload: published.frame });
+        if (!sent) {
           await this.db.withTransaction(async (tx) => {
             await lockCodeDispatchSlot(tx, childSessionId);
             await markCodeDispatchNotCalled(tx, childSessionId, runClientMsgId, published.seq, stopEpoch, true);
@@ -1240,8 +1247,6 @@ export class SubagentOrchestrator {
           });
           return false;
         }
-        // 发布提交后同一调用栈发送，后续任何写回异常均保留原始世代供对账。
-        this.workerHub.sendToWorker('code.run_turn', published.frame);
         await recordCodeDispatchInvoked(this.db, childSessionId, runClientMsgId, published.seq, stopEpoch);
         return true;
       });
@@ -1604,8 +1609,9 @@ export class SubagentOrchestrator {
           } catch {
             scopeChanged = true;
           }
+          const connection = captureCodeDispatchConnection(this.workerHub);
           delivery = initialContextDelivery(clientMsgId, snapshot, {
-            supported: this.workerHub.supportsContextProtocol?.() === true, scopeChanged,
+            supported: connection?.contextProtocol === 1 && Boolean(connection.receiptStoreId), scopeChanged,
           });
         }
         await tx.query(

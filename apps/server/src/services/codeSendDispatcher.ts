@@ -15,8 +15,8 @@ import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
   hasPendingChildFollowup, hasPendingCodeTerminal,
   hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch, readCodeDispatchInput,
-  recordCodeDispatchInvoked, sendCodeDispatchStop, withCodeSessionDispatch, writeCodeDispatchStop, EXPIRED_DISPATCH_RECEIPT,
-  type CodeDispatchConnection, type CodeDispatchInput, type CodeDispatchSlot,
+  recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker, withCodeSessionDispatch, writeCodeDispatchStop, EXPIRED_DISPATCH_RECEIPT,
+  type CodeDispatchConnection, type CodeDispatchFrame, type CodeDispatchInput, type CodeDispatchSlot,
 } from './codeDispatchState.js';
 import {
   buildCodeMcpServers,
@@ -30,8 +30,8 @@ import {
   type CodeTurnSessionRow,
 } from './codeTurnContext.js';
 import {
-  blockedContextDelivery, contextExclusionIds, initialContextDelivery, loadContextScope, readContextDelivery,
-  unknownContextDelivery,
+  assertFrozenContextDispatch, blockedContextDelivery, contextExclusionIds, initialContextDelivery, loadContextScope,
+  readContextDelivery, unknownContextDelivery,
 } from './codeSessionContext.js';
 
 export type DispatchOutcome =
@@ -83,6 +83,7 @@ export interface CodeSendDispatcherDeps {
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
     supportsContextProtocol?(): boolean;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
+    sendToCapturedWorker?(connection: CodeDispatchConnection, frame: CodeDispatchFrame): boolean;
   };
   clientHub: Partial<Pick<ClientHub, 'sendCodeAttentionChanged'>> & {
     broadcastToRole(role: 'owner', type: string, payload: unknown): void;
@@ -120,6 +121,7 @@ type ClaimResult =
       item: QueuedSendRow;
       stopEpoch: string;
       mode: 'run' | 'receipt';
+      settingsKey?: string;
     };
 
 const QUEUE_CANCEL_NOTICE = '排队任务派发超时，已取消，请重发';
@@ -335,7 +337,7 @@ export class CodeSendDispatcher {
       return claimed.outcome;
     }
 
-    const { item, session, stopEpoch, mode } = claimed;
+    const { item, session, stopEpoch, mode, settingsKey } = claimed;
     const contextExclusion = ContextExclusionSnapshotSchema.safeParse(item.context_exclusion_snapshot);
     let published = false;
     try {
@@ -361,21 +363,56 @@ export class CodeSendDispatcher {
           if (delivered) return { delivered };
           if (codeStopEpoch(slot) !== stopEpoch || connection.nodeId !== slot.worker_node_id ||
               await this.blocked(tx, slot) || this.leaseMode(item, input, slot, connection, true) !== mode) return 'blocked';
-          const frozenSnapshot = ContextExclusionSnapshotSchema.safeParse(
-            current.context_exclusion_snapshot ?? input.context_exclusion_snapshot
-          );
+          const authoritativeSnapshot = input.context_exclusion_snapshot ?? current.context_exclusion_snapshot;
+          const parsedAuthoritative = authoritativeSnapshot == null
+            ? null : ContextExclusionSnapshotSchema.safeParse(authoritativeSnapshot);
+          const markBlocked = async (reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' | 'CONTEXT_SCOPE_CHANGED') => {
+            if (!parsedAuthoritative?.success || contextExclusionIds(parsedAuthoritative.data).length === 0) return;
+            const blocked = blockedContextDelivery(item.client_msg_id, parsedAuthoritative.data, reason);
+            if (!blocked) return;
+            const serialized = JSON.stringify(blocked);
+            await tx.query(`UPDATE code_send_queue SET context_delivery=$2::jsonb, updated_at=NOW()
+              WHERE id=$1 AND (context_delivery IS NULL OR context_delivery->>'state' NOT IN ('delivered','cancelled'))`,
+            [item.id, serialized]);
+            await tx.query(`UPDATE code_messages SET context_delivery=$3::jsonb
+              WHERE code_session_id=$1 AND client_msg_id=$2
+                AND (context_delivery IS NULL OR context_delivery->>'state' NOT IN ('delivered','cancelled'))`,
+            [sessionId, item.client_msg_id, serialized]);
+          };
+          if (mode === 'run') {
+            if ((input.context_exclusion_snapshot == null) !== (current.context_exclusion_snapshot == null)) {
+              await markBlocked('CONTEXT_SCOPE_CHANGED');
+              return 'blocked';
+            }
+            const latest = await loadCodeTurnSession(tx, sessionId);
+            if (!latest || !sameCodeTurnSettings(session, latest) ||
+                payload.cwd !== await resolveSessionWorkdir(tx, sessionId) ||
+                payload.permissionMode !== await resolveEffectivePermission(tx, sessionId)) {
+              await markBlocked('CONTEXT_SCOPE_CHANGED');
+              return 'blocked';
+            }
+            // 最终发布事务内重取权威输入与最新范围，失配则保留阻断队列绝不发帧。
+            try {
+              await assertFrozenContextDispatch(tx, slot, authoritativeSnapshot, connection, {
+                payload, secret: this.workerHub.getExpectedToken?.() ?? '', stopEpoch, settingsKey,
+              });
+            } catch (error) {
+              const reason = (error as { code?: string } | null)?.code === 'CONTEXT_EXCLUSION_UNSUPPORTED'
+                ? 'CONTEXT_EXCLUSION_UNSUPPORTED' : 'CONTEXT_SCOPE_CHANGED';
+              await markBlocked(reason);
+              return 'blocked';
+            }
+          }
+          const frozenSnapshot = ContextExclusionSnapshotSchema.safeParse(authoritativeSnapshot);
           if (mode === 'run' && frozenSnapshot.success &&
-              contextExclusionIds(frozenSnapshot.data).length && !this.workerHub.supportsContextProtocol?.()) {
+              contextExclusionIds(frozenSnapshot.data).length && connection.contextProtocol !== 1) {
+            await markBlocked('CONTEXT_EXCLUSION_UNSUPPORTED');
             return 'blocked';
           }
 
           let seq = input.dispatch_seq === null ? null : String(input.dispatch_seq);
           const firstCall = mode === 'run' && (seq === null || input.dispatch_transport_state === 'not_called');
           if (mode === 'run') {
-            const latest = await loadCodeTurnSession(tx, sessionId);
-            if (!latest || !sameCodeTurnSettings(session, latest) ||
-                payload.cwd !== await resolveSessionWorkdir(tx, sessionId) ||
-                payload.permissionMode !== await resolveEffectivePermission(tx, sessionId)) return 'blocked';
             if (firstCall) {
               seq = await publishCodeDispatch(tx, sessionId, item.client_msg_id, stopEpoch, connection.receiptStoreId);
               await tx.query('UPDATE code_sessions SET active_workflow_skill = $2 WHERE id = $1', [sessionId, item.workflow_skill]);
@@ -388,17 +425,30 @@ export class CodeSendDispatcher {
         });
         if (typeof result === 'string' || 'delivered' in result) return result;
         published = true;
-        if (!this.isWorkerReady() || captureCodeDispatchConnection(this.workerHub)?.identity !== connection.identity) {
-          await this.refundLocked(item, 'Worker 连接已变化，等待补派', result.firstCall ? result.seq : null, stopEpoch);
-          return 'refunded';
-        }
+        // 发帧前通过捕获时的同一 socket 做同步终检；连接变化只返还尚未发送的租约。
         if (mode === 'run' && result.seq !== null) {
-          this.workerHub.sendToWorker('code.run_turn', codeRunFrame(payload, connection, result.seq, stopEpoch));
-        } else if (mode === 'receipt' && connection.receiptStoreId) {
-          this.workerHub.sendToWorker('code.queue_receipt_probe', {
-            sessionId, clientMsgId: item.client_msg_id, leaseToken: item.lease_token,
-            receiptStoreId: connection.receiptStoreId, ...(result.seq ? { dispatchSeq: result.seq } : {}),
+          const sent = this.isWorkerReady() && sendToCapturedWorker(this.workerHub, connection, {
+            type: 'code.run_turn', payload: codeRunFrame(payload, connection, result.seq, stopEpoch),
           });
+          if (!sent) {
+            await this.refundLocked(item, 'Worker 连接已变化，等待补派', result.firstCall ? result.seq : null, stopEpoch);
+            return 'refunded';
+          }
+        } else if (mode === 'receipt' && connection.receiptStoreId) {
+          const sent = sendToCapturedWorker(this.workerHub, connection, {
+            type: 'code.queue_receipt_probe',
+            payload: {
+              sessionId, clientMsgId: item.client_msg_id, leaseToken: item.lease_token,
+              receiptStoreId: connection.receiptStoreId, ...(result.seq ? { dispatchSeq: result.seq } : {}),
+            },
+          });
+          if (!sent) {
+            await this.refundLocked(item, 'Worker 连接已变化，等待补派', null, stopEpoch);
+            return 'refunded';
+          }
+        } else if (!this.isWorkerReady() || captureCodeDispatchConnection(this.workerHub)?.identity !== connection.identity) {
+          await this.refundLocked(item, 'Worker 连接已变化，等待补派', null, stopEpoch);
+          return 'refunded';
         }
         await this.db.withTransaction(async (tx) => {
           await lockCodeDispatchSlot(tx, sessionId);
@@ -486,18 +536,49 @@ export class CodeSendDispatcher {
     }
     const frozenSnapshot = parsedSnapshot?.success ? parsedSnapshot.data : null;
     const excludedIds = contextExclusionIds(frozenSnapshot);
+    let settingsKey: string | undefined;
     if (excludedIds.length > 0) {
       // 带排除要求的任务只在同归属且支持送达协议的新 Worker 上执行；否则保留在队首，不计重试。
       const secret = this.workerHub.getExpectedToken?.();
       let scopeChanged = false;
       if (secret) {
         try {
-          scopeChanged = (await loadContextScope(tx, sessionId, secret)).scopeKey !== frozenSnapshot!.scopeKey;
+          const scope = await loadContextScope(tx, sessionId, secret);
+          scopeChanged = scope.scopeKey !== frozenSnapshot!.scopeKey ||
+            scope.nodeId !== connection.nodeId ||
+            !connection.installId || scope.installId !== connection.installId;
+          settingsKey = scope.settingsKey;
         } catch {
           scopeChanged = true;
         }
       }
-      const supported = this.workerHub.supportsContextProtocol?.() === true;
+      const supported = connection.contextProtocol === 1 && Boolean(connection.receiptStoreId);
+      const existingDelivery = readContextDelivery(head.context_delivery);
+      const rawHeadDelivery = head.context_delivery;
+      const proofClosed = existingDelivery?.state === 'blocked' && rawHeadDelivery != null &&
+        typeof rawHeadDelivery === 'object' && !Array.isArray(rawHeadDelivery) &&
+        'notSubmittedToAssistant' in (rawHeadDelivery as Record<string, unknown>);
+      // 已闭锁的阻断项保留在队首稳定阻断；带未交外部助手证明的原派发绝不再自动重派。
+      if (existingDelivery?.state === 'blocked' || existingDelivery?.state === 'cancelled') {
+        if (!proofClosed && existingDelivery.state === 'blocked' && scopeChanged) {
+          const updatedDelivery = blockedContextDelivery(head.client_msg_id, frozenSnapshot, 'CONTEXT_SCOPE_CHANGED');
+          if (updatedDelivery) {
+            const serialized = JSON.stringify(updatedDelivery);
+            let changed = false;
+            const [updated] = await tx.query<{ id: string }>(`UPDATE code_send_queue SET context_delivery=$2::jsonb
+              WHERE id=$1 AND context_delivery IS DISTINCT FROM $2::jsonb RETURNING id`, [head.id, serialized]);
+            const [messageUpdated] = await tx.query<{ id: string }>(`UPDATE code_messages SET context_delivery=$3::jsonb
+              WHERE code_session_id=$1 AND client_msg_id=$2 AND context_delivery IS DISTINCT FROM $3::jsonb
+                AND (context_delivery IS NULL OR context_delivery->>'state' IN ('pending','blocked','unknown'))
+              RETURNING id`, [sessionId, head.client_msg_id, serialized]);
+            changed = Boolean(updated) || Boolean(messageUpdated);
+            if (changed) return { outcome: 'blocked', deliveryChange: {
+              clientMsgId: head.client_msg_id, scopeKey: frozenSnapshot!.scopeKey,
+            } };
+          }
+        }
+        return { outcome: 'blocked' };
+      }
       const delivery = scopeChanged
         ? blockedContextDelivery(head.client_msg_id, frozenSnapshot, 'CONTEXT_SCOPE_CHANGED')
         : supported
@@ -545,7 +626,7 @@ export class CodeSendDispatcher {
             last_receipt_probe_at = CASE WHEN $2 = 'receipt' THEN COALESCE(last_receipt_probe_at, NOW()) ELSE last_receipt_probe_at END,
             updated_at = NOW() WHERE id = $1 RETURNING *`, [head.id, mode]
     );
-    return { outcome: 'claimed', session, item: { ...item, context_exclusion_snapshot: snapshot }, stopEpoch, mode };
+    return { outcome: 'claimed', session, item: { ...item, context_exclusion_snapshot: snapshot }, stopEpoch, mode, settingsKey };
   }
 
   private async lockLease(tx: DbTx, item: QueuedSendRow): Promise<QueuedSendRow | undefined> {
@@ -731,10 +812,13 @@ export class CodeSendDispatcher {
               connection.receiptStoreId === input.dispatch_receipt_store_id) return { seq: String(input.dispatch_seq) };
           return null;
         });
-        if (query && 'seq' in query && connection && captureCodeDispatchConnection(this.workerHub)?.identity === connection.identity) {
+        if (query && 'seq' in query && connection) {
           try {
-            this.workerHub.sendToWorker('code.queue_receipt_probe', {
-              sessionId, clientMsgId: item.client_msg_id, receiptStoreId: connection.receiptStoreId, dispatchSeq: query.seq,
+            sendToCapturedWorker(this.workerHub, connection, {
+              type: 'code.queue_receipt_probe',
+              payload: {
+                sessionId, clientMsgId: item.client_msg_id, receiptStoreId: connection.receiptStoreId, dispatchSeq: query.seq,
+              },
             });
           } catch (error) {
             this.logger.warn({ sessionId, err: error }, '直发回执查询待续');

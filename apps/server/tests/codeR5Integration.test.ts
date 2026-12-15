@@ -1577,4 +1577,104 @@ describe('R5 真实拼接（PGlite + WorkerHub + Dispatcher）', () => {
       await bundle.close();
     }
   });
+
+  it('R8 现代 Web 空排除请求走原三级级联并保留级联取消，非空/损坏存量双入口仍拦截', async () => {
+    const { bundle, auth, parentId, projectId, hub, sent } = await setup();
+    try {
+      const scopeKey = async (sessionId: string) => {
+        const context = await bundle.app.inject({
+          method: 'GET', url: `/api/v1/code/sessions/${sessionId}/context`, headers: auth,
+        });
+        expect(context.statusCode, context.body).toBe(200);
+        return context.json().data.scopeKey as string;
+      };
+      const child = await bundle.subagentOrchestrator.createDelegatedTask({
+        parentSessionId: parentId, prompt: '现代空请求子任务', permissionMode: 'readonly', idempotencyKey: 'modern-r8-child',
+      });
+      await bundle.subagentOrchestrator.dispatchReadyChildren(parentId);
+      await hub.handleCodeStream({
+        sessionId: child.childSessionId, eventId: 'modern-r8-first-start',
+        runId: 'modern-r8-first', kind: 'text', content: '首轮开始',
+      });
+      const grandchild = await bundle.subagentOrchestrator.createDelegatedTask({
+        parentSessionId: child.childSessionId, parentRunId: 'modern-r8-first',
+        prompt: '现代空请求孙任务', permissionMode: 'readonly', idempotencyKey: 'modern-r8-grandchild',
+      });
+      await bundle.subagentOrchestrator.dispatchReadyChildren(child.childSessionId);
+      const grandchildScope = await scopeKey(grandchild.childSessionId);
+      const grandchildQueue = await bundle.app.inject({
+        method: 'POST', url: `/api/v1/code/sessions/${grandchild.childSessionId}/send-queue`, headers: auth,
+        payload: { content: '孙任务追问', clientMsgId: 'modern-r8-grandchild-follow',
+          contextExclusion: { scopeKey: grandchildScope, prefsRevision: '0', onceExcludedIds: [] } },
+      });
+      expect(grandchildQueue.statusCode, grandchildQueue.body).toBe(201);
+      const childScope = await scopeKey(child.childSessionId);
+      const queued = await bundle.app.inject({
+        method: 'POST', url: `/api/v1/code/sessions/${child.childSessionId}/send-queue`, headers: auth,
+        payload: { content: '后续追问', clientMsgId: 'modern-r8-follow',
+          contextExclusion: { scopeKey: childScope, prefsRevision: '0', onceExcludedIds: [] } },
+      });
+      expect(queued.statusCode, queued.body).toBe(201);
+      await bundle.dbContext.query("UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1", [parentId]);
+      await hub.handleCodeStream({
+        sessionId: child.childSessionId, eventId: 'modern-r8-first-done', runId: 'modern-r8-first', kind: 'done',
+      });
+      const follow = await waitFor(() => sent.find(({ type, payload }) =>
+        type === 'code.run_turn' && payload.clientMsgId === 'modern-r8-follow'));
+      expect(follow.payload.contextExclusion).toBeUndefined();
+      await hub.handleQueueAck({
+        sessionId: child.childSessionId, clientMsgId: 'modern-r8-follow',
+        runId: 'modern-r8-second', leaseToken: follow.payload.leaseToken,
+      });
+      expect(await bundle.subagentOrchestrator.listSubagents(child.childSessionId))
+        .toMatchObject([{ id: grandchild.run.id, status: 'running' }]);
+      const settled = vi.fn(bundle.workerHub.hooks.onTurnTerminal!);
+      bundle.workerHub.hooks.onTurnTerminal = settled;
+      await hub.handleCodeStream({
+        sessionId: child.childSessionId, clientMsgId: 'modern-r8-follow', eventId: 'modern-r8-follow-failed',
+        runId: 'modern-r8-second', kind: 'error', content: '追问失败',
+      });
+      expect(settled).toHaveBeenCalledOnce();
+      await settled.mock.results[0]?.value;
+      expect(await bundle.subagentOrchestrator.listSubagents(child.childSessionId))
+        .toMatchObject([{ id: grandchild.run.id, status: 'canceled' }]);
+      expect(sent).toContainEqual({ type: 'code.abort_session', payload: {
+        sessionId: grandchild.childSessionId, stopEpoch: '1',
+      } });
+
+      // 非空排除与损坏存量仍拦截直发/队列。
+      const nonEmpty = await bundle.app.inject({
+        method: 'POST', url: `/api/v1/code/sessions/${parentId}/messages`, headers: auth,
+        payload: { content: '非空排除', clientMsgId: 'modern-nonempty', workflowSkill: 'wf-execute',
+          contextExclusion: { scopeKey: await scopeKey(parentId), prefsRevision: '0',
+            onceExcludedIds: ['builtin.skill:wf-execute'] } },
+      });
+      expect(nonEmpty.statusCode).toBe(409);
+      expect(nonEmpty.json().error.code).toBe('CONTEXT_EXCLUSION_UNSUPPORTED');
+      const corruptId = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO code_messages (code_session_id, sender_type, workflow_skill,
+          workflow_mode, content, client_msg_id, dispatch_transport_state, dispatch_changed_at, context_exclusion_snapshot)
+        VALUES ($1, 'owner', 'wf-execute', 'nbot', '损坏存量', $2, 'unstarted', NOW(), '{"v":1,"scopeKey":"bad"}'::jsonb)`,
+      [parentId, corruptId]);
+      const corrupt = await bundle.app.inject({
+        method: 'POST', url: `/api/v1/code/sessions/${parentId}/messages`, headers: auth,
+        payload: { content: '损坏存量', clientMsgId: corruptId, workflowSkill: 'wf-execute' },
+      });
+      expect(corrupt.statusCode).toBe(409);
+      expect(corrupt.json().error.code).toBe('CONTEXT_EXCLUSION_UNSUPPORTED');
+      const corruptSessionId = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO code_sessions
+          (id, project_id, agent_id, title, status, permission_mode, runtime_kind)
+        VALUES ($1, $2, 'codex', '损坏队列会话', 'idle', 'approval', 'acp')`, [corruptSessionId, projectId]);
+      const corruptQueueId = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO code_send_queue (code_session_id, client_msg_id, content,
+          workflow_skill, status, position, context_exclusion_snapshot)
+        VALUES ($1, $2, '损坏队列', 'wf-execute', 'queued', 1, '{"v":1,"scopeKey":"bad"}'::jsonb)`, [corruptSessionId, corruptQueueId]);
+      const runsBefore = sent.filter(({ type }) => type === 'code.run_turn').length;
+      expect(await bundle.codeSendDispatcher.dispatchNext(corruptSessionId)).toBe('blocked');
+      expect(sent.filter(({ type }) => type === 'code.run_turn').length).toBe(runsBefore);
+    } finally {
+      await bundle.close();
+    }
+  });
 });

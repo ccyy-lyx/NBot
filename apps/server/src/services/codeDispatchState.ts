@@ -41,6 +41,14 @@ export interface CodeDispatchConnection {
   identity: object;
   nodeId: string;
   receiptStoreId: string | null;
+  /** 与当前 socket 同快照的安装标识、排除能力；旧 Worker 为 null。 */
+  installId?: string | null;
+  contextProtocol?: 1 | null;
+}
+
+export interface CodeDispatchFrame {
+  type: string;
+  payload: Record<string, unknown>;
 }
 
 interface CodeDispatchTransport {
@@ -49,7 +57,18 @@ interface CodeDispatchTransport {
   captureCodeDispatchConnection?(): CodeDispatchConnection | null;
   captureCodeControlConnection?(): CodeDispatchConnection | null;
   sendToWorker(type: string, payload: Record<string, unknown>): void;
+  sendToCapturedWorker?(connection: CodeDispatchConnection, frame: CodeDispatchFrame): boolean;
   publishCodeAttention?(change: AttentionChange | undefined): void;
+}
+
+/** 只通过捕获时的同一 socket 发送；检查与发送之间不得有 await，连接变化返回 false。 */
+export function sendToCapturedWorker(
+  worker: CodeDispatchTransport, connection: CodeDispatchConnection, frame: CodeDispatchFrame
+): boolean {
+  if (worker.sendToCapturedWorker) return worker.sendToCapturedWorker(connection, frame);
+  if (captureCodeDispatchConnection(worker)?.identity !== connection.identity) return false;
+  worker.sendToWorker(frame.type, frame.payload);
+  return true;
 }
 
 function captureCodeControlConnection(worker: CodeDispatchTransport): CodeDispatchConnection | null {
@@ -165,7 +184,15 @@ export async function hasPendingChildFollowup(tx: DbTx, sessionId: string): Prom
     JOIN code_send_queue q ON q.code_session_id=r.child_session_id
     WHERE r.parent_session_id=$1 AND r.awaited AND r.status IN ('queued','running','waiting_approval','waiting_question')
       AND q.status IN ('queued','sending') AND q.client_msg_id NOT LIKE 'subagent-wake:%'
-      AND (q.context_exclusion_snapshot IS NOT NULL OR r.error_reason = 'CONTEXT_EXCLUSION_UNSUPPORTED') LIMIT 1`, [sessionId]);
+      AND (r.error_reason = 'CONTEXT_EXCLUSION_UNSUPPORTED' OR CASE
+        WHEN q.context_exclusion_snapshot IS NULL THEN FALSE
+        WHEN jsonb_typeof(q.context_exclusion_snapshot) = 'object'
+          AND q.context_exclusion_snapshot->'v' = '1'::jsonb
+          AND jsonb_typeof(q.context_exclusion_snapshot->'scopeKey') = 'string'
+          AND q.context_exclusion_snapshot->>'scopeKey' ~ '^[0-9a-f]{64}$'
+          AND q.context_exclusion_snapshot->'onceExcludedIds' = '[]'::jsonb
+          AND q.context_exclusion_snapshot->'sessionExcludedIds' = '[]'::jsonb THEN FALSE
+        ELSE TRUE END) LIMIT 1`, [sessionId]);
   return Boolean(pending);
 }
 

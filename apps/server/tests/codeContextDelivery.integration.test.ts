@@ -10,6 +10,7 @@ import {
   type AgentRuntime, type CodingAgentAdapter,
 } from '@nbot/worker';
 import { createApp } from '../src/app.js';
+import { hasPendingChildFollowup } from '../src/services/codeDispatchState.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 type Frame = { type: string; method?: string; reqId?: string; payload?: Record<string, unknown>; params?: ContextScanRequest };
@@ -199,7 +200,8 @@ it('M3-B 冻结两种选择，跨端重试、换范围和取消重提保持原�
     expect((await f.request('POST', `${base}/send-queue`, replacement)).statusCode).toBe(201);
     await vi.waitFor(() => expect(f.runs()).toHaveLength(1));
     expect(f.runs()[0].payload?.clientMsgId).toBe(replacement.clientMsgId);
-    expect(f.runs()[0].payload?.contextExclusion).toEqual({ v: 1, scopeKey: current.scopeKey, onceExcludedIds: [], sessionExcludedIds: [] });
+    // 两类有效排除都为空时等同未携带排除，不再冻结空快照。
+    expect(f.runs()[0].payload?.contextExclusion).toBeUndefined();
   });
 }, 30_000);
 
@@ -643,5 +645,332 @@ it('子任务的选择挡住自动派发，待结清的追问同时挡住父会�
     expect((await f.request('POST', `${parent.base}/send-queue`, task)).statusCode).toBe(201);
     expect(await f.hub.codeSendDispatcher.dispatchNext(parent.id)).toBe('blocked');
     expect(f.runs()).toEqual([]);
+  });
+}, 30_000);
+
+it('M3-B 直发预占后同安装旧协议重连，最终终检阻断且释放预占、零发帧', async () => {
+  await withFixture(async (f) => {
+    const { id, base } = await f.session();
+    const { scopeKey } = await f.scope(base);
+    const input = { clientMsgId: randomUUID(), content: '旧协议重连', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey, prefsRevision: '0', onceExcludedIds: ['builtin.skill:wf-execute'] } };
+    const originalQuery = f.hub.dbContext.query.bind(f.hub.dbContext);
+    let switched = false;
+    (f.hub.dbContext as unknown as { query: unknown }).query = async (sql: string, params?: unknown[]) => {
+      if (!switched && typeof sql === 'string' && sql.includes('code_session_handoffs')) {
+        switched = true;
+        await f.disconnect();
+        await f.connect();
+      }
+      return originalQuery(sql, params);
+    };
+    try {
+      const response = await f.request('POST', `${base}/messages`, input);
+      expect(switched).toBe(true);
+      expect(response.statusCode).toBe(409);
+      expect(f.runs().filter((frame) => frame.payload?.clientMsgId === input.clientMsgId)).toEqual([]);
+      const rows = await f.hub.dbContext.query<{ dispatch_transport_state: string; dispatch_seq: string | null;
+        context_exclusion_snapshot: unknown }>(`SELECT dispatch_transport_state, dispatch_seq::text, context_exclusion_snapshot
+          FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [id, input.clientMsgId]);
+      expect(rows[0]).toMatchObject({ dispatch_transport_state: 'unstarted', dispatch_seq: null });
+      expect(rows[0]?.context_exclusion_snapshot).not.toBeNull();
+    } finally {
+      (f.hub.dbContext as unknown as { query: unknown }).query = originalQuery;
+    }
+  });
+}, 60_000);
+
+it('M3-B 队列领取后切换工作目录不发送，返还队列并保留阻断状态与重试预算', async () => {
+  await withFixture(async (f) => {
+    const { id, base } = await f.session();
+    const { scopeKey } = await f.scope(base);
+    const switchedDir = path.join(f.repo, 'switched-tree');
+    await mkdir(switchedDir);
+    const input = { clientMsgId: randomUUID(), content: '领取后换目录', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey, prefsRevision: '0', onceExcludedIds: ['builtin.skill:wf-execute'] } };
+    const originalQuery = f.hub.dbContext.query.bind(f.hub.dbContext);
+    let switched = false;
+    (f.hub.dbContext as unknown as { query: unknown }).query = async (sql: string, params?: unknown[]) => {
+      if (!switched && typeof sql === 'string' && sql.includes('code_session_handoffs')) {
+        switched = true;
+        await originalQuery("UPDATE code_sessions SET worktree_path=$2, worktree_status='ready' WHERE id=$1", [id, switchedDir]);
+      }
+      return originalQuery(sql, params);
+    };
+    try {
+      const response = await f.request('POST', `${base}/send-queue`, input);
+      expect(switched).toBe(true);
+      expect(response.statusCode).toBe(201);
+      expect(f.runs().filter((frame) => frame.payload?.clientMsgId === input.clientMsgId)).toEqual([]);
+      const [row] = await f.hub.dbContext.query<{ status: string; attempts: number; context_delivery: unknown }>(
+        'SELECT status, attempts, context_delivery FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2',
+        [id, input.clientMsgId]);
+      expect(row).toMatchObject({ status: 'queued', attempts: 0 });
+      expect(row?.context_delivery).toMatchObject({ state: 'blocked', reason: 'CONTEXT_SCOPE_CHANGED' });
+      const active = await f.request('GET', `${base}/send-queue`);
+      expect(active.json().data.items).toContainEqual(expect.objectContaining({
+        clientMsgId: input.clientMsgId, status: 'queued',
+        contextDelivery: expect.objectContaining({ state: 'blocked', reason: 'CONTEXT_SCOPE_CHANGED' }),
+      }));
+    } finally {
+      (f.hub.dbContext as unknown as { query: unknown }).query = originalQuery;
+    }
+  });
+}, 60_000);
+
+it('M3-B 运输回执后未交助手证明保留活动队列、可取消墓碑并拒绝未知/伪造/迟到帧', async () => {
+  await withFixture(async (f) => {
+    const { id, base } = await f.session();
+    const { scopeKey } = await f.scope(base);
+    expect((await f.request('PUT', `${base}/context/exclusions`, { scopeKey, expectedRevision: '0',
+      sessionExcludedIds: ['project.hint:agents'] })).statusCode).toBe(200);
+    const input = { clientMsgId: randomUUID(), content: '阻断取消重提', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey, prefsRevision: '1', onceExcludedIds: ['builtin.skill:wf-execute'] } };
+    const queued = await f.request('POST', `${base}/send-queue`, input);
+    expect(queued.statusCode).toBe(201);
+    const item = queued.json().data as { id: string };
+    await vi.waitFor(() => expect(f.runs()).toHaveLength(1));
+    const frame = f.runs()[0]!;
+    const dispatchSeq = String(frame.payload?.dispatchSeq);
+    const leaseToken = String(frame.payload?.leaseToken);
+    const runId = randomUUID();
+    f.sendFrame('code.queue_ack', { sessionId: id, clientMsgId: input.clientMsgId, runId, dispatchSeq, leaseToken,
+      receiptStoreId: f.receiptStoreId });
+    const queueRow = async () => (await f.hub.dbContext.query<{ status: string; context_delivery: unknown }>(
+      'SELECT status, context_delivery FROM code_send_queue WHERE id=$1', [item.id]))[0];
+    await vi.waitFor(async () => expect((await queueRow())?.status).toBe('sent'));
+    const basePayload = { v: 1, sessionId: id, clientMsgId: input.clientMsgId, runId, dispatchSeq,
+      receiptStoreId: f.receiptStoreId, scopeKey };
+    const blockedDelivery = { clientMsgId: input.clientMsgId, state: 'blocked',
+      effectiveExcludedIds: ['builtin.skill:wf-execute', 'project.hint:agents'], includedIds: [],
+      deliveredAt: null, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' };
+    const proof = { v: 1, notSubmittedToAssistant: true, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' };
+    const deliveryState = async () => (await f.request('GET', `${base}/context/deliveries/${input.clientMsgId}`)).json().data.state;
+
+    f.sendFrame('code.context.delivery', { ...basePayload, delivery: {
+      clientMsgId: input.clientMsgId, state: 'unknown',
+      effectiveExcludedIds: ['builtin.skill:wf-execute', 'project.hint:agents'], includedIds: [],
+      deliveredAt: null, reason: null }, readEvidence: [] });
+    await vi.waitFor(async () => expect(await deliveryState()).toBe('unknown'));
+    expect((await f.request('DELETE', `${base}/send-queue/${item.id}`)).json().data.deleted).toBe(false);
+
+    f.sendFrame('code.context.delivery', { ...basePayload, delivery: blockedDelivery, readEvidence: [] });
+    await vi.waitFor(async () => expect(await deliveryState()).toBe('blocked'));
+    expect((await queueRow())?.status).toBe('sent');
+    expect((await f.request('DELETE', `${base}/send-queue/${item.id}`)).json().data.deleted).toBe(false);
+
+    for (const forged of [
+      { dispatchSeq: '999' },
+      { runId: randomUUID() },
+      { receiptStoreId: randomUUID() },
+      { notSubmittedToAssistant: { ...proof, v: 2 } },
+      { notSubmittedToAssistant: { ...proof, reason: 'CONTEXT_SCOPE_CHANGED' } },
+    ]) {
+      f.sendFrame('code.context.delivery', { ...basePayload, delivery: blockedDelivery, readEvidence: [],
+        notSubmittedToAssistant: proof, ...forged });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((await queueRow())?.status).toBe('sent');
+
+    f.sendFrame('code.context.delivery', { ...basePayload, delivery: blockedDelivery, readEvidence: [],
+      notSubmittedToAssistant: proof });
+    await vi.waitFor(async () => {
+      const row = await queueRow();
+      expect(row?.status).toBe('queued');
+      expect(row?.context_delivery).toMatchObject({ state: 'blocked', reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' });
+    });
+    const active = await f.request('GET', `${base}/send-queue`);
+    expect(active.json().data.items).toContainEqual(expect.objectContaining({
+      id: item.id, status: 'queued',
+      contextDelivery: expect.objectContaining({ state: 'blocked', reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' }),
+    }));
+    expect(await f.hub.codeSendDispatcher.dispatchNext(id)).toBe('blocked');
+    expect(f.runs()).toHaveLength(1);
+
+    const canceled = await f.request('DELETE', `${base}/send-queue/${item.id}`);
+    expect(canceled.json().data).toMatchObject({ deletedId: item.id, deleted: true, status: 'deleted' });
+    const replay = await f.request('POST', `${base}/send-queue`, input);
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data).toMatchObject({ id: item.id, status: 'canceled', contextDelivery: { state: 'cancelled' } });
+    expect((await f.request('DELETE', `${base}/send-queue/${item.id}`)).json().data).toMatchObject({
+      deleted: false, status: 'canceled',
+    });
+
+    // 取消后原代际的运输回执、阻断证明和迟到终态/送达都不得再复活为 sent。
+    f.sendFrame('code.queue_ack', { sessionId: id, clientMsgId: input.clientMsgId, runId, dispatchSeq, leaseToken,
+      receiptStoreId: f.receiptStoreId });
+    f.sendFrame('code.context.delivery', { ...basePayload, delivery: blockedDelivery, readEvidence: [],
+      notSubmittedToAssistant: proof });
+    f.sendFrame('code.stream', { sessionId: id, runId, clientMsgId: input.clientMsgId, dispatchSeq,
+      eventId: 'late-canceled-done', kind: 'done', content: '迟到终态' });
+    f.sendFrame('code.context.delivery', { ...basePayload, delivery: {
+      clientMsgId: input.clientMsgId, state: 'delivered',
+      effectiveExcludedIds: ['builtin.skill:wf-execute', 'project.hint:agents'], includedIds: ['builtin.general'],
+      deliveredAt: new Date().toISOString(), reason: null }, readEvidence: [] });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const tombstone = await queueRow();
+    expect(tombstone?.status).toBe('canceled');
+    expect(tombstone?.context_delivery).toMatchObject({ state: 'cancelled' });
+
+    const nextInput = { ...input, clientMsgId: randomUUID(), content: '新 ID 重提' };
+    const next = await f.request('POST', `${base}/send-queue`, nextInput);
+    expect(next.statusCode).toBe(201);
+    expect(next.json().data.id).not.toBe(item.id);
+    await vi.waitFor(() => expect(f.runs()).toHaveLength(2));
+  });
+}, 60_000);
+
+it('M3-B 阻断证明先于运输回执乱序到达仍闭锁，迟到回执与重复补报幂等', async () => {
+  await withFixture(async (f) => {
+    const { id, base } = await f.session();
+    const { scopeKey } = await f.scope(base);
+    const input = { clientMsgId: randomUUID(), content: '乱序阻断', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey, prefsRevision: '0', onceExcludedIds: ['builtin.skill:wf-execute'] } };
+    const queued = await f.request('POST', `${base}/send-queue`, input);
+    expect(queued.statusCode).toBe(201);
+    const item = queued.json().data as { id: string };
+    await vi.waitFor(() => expect(f.runs()).toHaveLength(1));
+    const frame = f.runs()[0]!;
+    const dispatchSeq = String(frame.payload?.dispatchSeq);
+    const leaseToken = String(frame.payload?.leaseToken);
+    const runId = randomUUID();
+    const proof = { v: 1, notSubmittedToAssistant: true, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' };
+    const delivery = { clientMsgId: input.clientMsgId, state: 'blocked',
+      effectiveExcludedIds: ['builtin.skill:wf-execute'], includedIds: [], deliveredAt: null,
+      reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' };
+    const payload = { v: 1, sessionId: id, clientMsgId: input.clientMsgId, runId, dispatchSeq,
+      receiptStoreId: f.receiptStoreId, scopeKey, delivery, readEvidence: [], notSubmittedToAssistant: proof };
+    const row = async () => (await f.hub.dbContext.query<{ status: string; context_delivery: unknown }>(
+      'SELECT status, context_delivery FROM code_send_queue WHERE id=$1', [item.id]))[0];
+
+    // 阻断证明先到（此时尚无 queue_ack/run 记录）也要闭锁并恢复队列。
+    f.sendFrame('code.context.delivery', payload);
+    await vi.waitFor(async () => {
+      expect((await row())?.status).toBe('queued');
+      expect((await row())?.context_delivery).toMatchObject({ state: 'blocked' });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // 迟到的运输回执不得重新标 sent。
+    f.sendFrame('code.queue_ack', { sessionId: id, clientMsgId: input.clientMsgId, runId, dispatchSeq,
+      leaseToken, receiptStoreId: f.receiptStoreId });
+    // 重复补报证明保持幂等，不重复广播或改动队列内容。
+    const owner = await f.client();
+    f.sendFrame('code.context.delivery', payload);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const current = await row();
+    expect(current?.status).toBe('queued');
+    expect(current?.context_delivery).toMatchObject({ state: 'blocked', reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' });
+    expect(owner.filter((frame) => frame.type === 'code.context.changed').length).toBe(0);
+    const canceled = await f.request('DELETE', `${base}/send-queue/${item.id}`);
+    expect(canceled.json().data).toMatchObject({ deletedId: item.id, deleted: true });
+  });
+}, 60_000);
+
+it('M3-B 真实 Worker 运输回执后阻断证明可取消原条目并以新 ID 重提', async () => {
+  await withRealWorker(async (f) => {
+    const session = await f.session();
+    const scanned = await f.scope(session.base);
+    await f.hub.dbContext.query(
+      `INSERT INTO code_session_handoffs (code_session_id, from_agent_id, to_agent_id, summary_text, created_at)
+       VALUES ($1, 'codex', 'codex', '旧 NBot 交接摘要', NOW() + INTERVAL '10 seconds')`, [session.id]);
+    const input = { clientMsgId: randomUUID(), content: '真实阻断取消重提', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey: scanned.scopeKey, prefsRevision: '0', onceExcludedIds: ['builtin.skill:wf-execute'] } };
+    const queued = await f.request('POST', `${session.base}/send-queue`, input);
+    expect(queued.statusCode, queued.body).toBe(201);
+    const item = queued.json().data as { id: string };
+    await vi.waitFor(async () => {
+      const [row] = await f.hub.dbContext.query<{ status: string; context_delivery: Record<string, unknown> }>(
+        'SELECT status, context_delivery FROM code_send_queue WHERE id=$1', [item.id]);
+      expect(row?.status).toBe('queued');
+      expect(row?.context_delivery).toMatchObject({ state: 'blocked', reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' });
+    }, { timeout: 20_000 });
+    const active = await f.request('GET', `${session.base}/send-queue`);
+    expect(active.json().data.items).toContainEqual(expect.objectContaining({
+      id: item.id, status: 'queued',
+      contextDelivery: expect.objectContaining({ state: 'blocked', reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' }),
+    }));
+    expect(f.nativeSends).toEqual([]);
+    const canceled = await f.request('DELETE', `${session.base}/send-queue/${item.id}`);
+    expect(canceled.json().data).toMatchObject({ deletedId: item.id, deleted: true });
+    const replay = await f.request('POST', `${session.base}/send-queue`, input);
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data).toMatchObject({ id: item.id, status: 'canceled', contextDelivery: { state: 'cancelled' } });
+    await f.hub.dbContext.query('DELETE FROM code_session_handoffs WHERE code_session_id=$1', [session.id]);
+    const replacement = { ...input, clientMsgId: randomUUID(), content: '取消后新 ID 重提' };
+    const next = await f.request('POST', `${session.base}/send-queue`, replacement);
+    expect(next.statusCode, next.body).toBe(201);
+    expect(next.json().data.id).not.toBe(item.id);
+    await vi.waitFor(() => expect(f.nativeSends.some((prompt) => prompt.includes('取消后新 ID 重提'))).toBe(true),
+      { timeout: 30_000 });
+  });
+}, 120_000);
+
+it('M3-B/C 现代 Web 空请求返回空快照，非空与损坏存量仍双入口拦截', async () => {
+  await withFixture(async (f) => {
+    const { id, base } = await f.session();
+    const { scopeKey } = await f.scope(base);
+    const emptyInput = { content: '现代 Web 空排除', clientMsgId: randomUUID(), workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey, prefsRevision: '0', onceExcludedIds: [] } };
+    const direct = await f.request('POST', `${base}/messages`, emptyInput);
+    expect(direct.statusCode, direct.body).toBe(201);
+    expect(direct.json().data.contextDelivery).toBeUndefined();
+    await vi.waitFor(() => expect(f.runs()).toHaveLength(1));
+    expect(f.runs()[0]!.payload?.contextExclusion).toBeUndefined();
+    const [stored] = await f.hub.dbContext.query<{ context_exclusion_snapshot: unknown; context_delivery: unknown }>(
+      'SELECT context_exclusion_snapshot, context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2',
+      [id, emptyInput.clientMsgId]);
+    expect(stored).toEqual({ context_exclusion_snapshot: null, context_delivery: null });
+
+    // 非空排除走旧协议时直发被拒、队列保留阻断；损坏存量在直发和队列两面均被拦截。
+    await f.disconnect();
+    await f.connect();
+    const nonEmpty = { ...emptyInput, clientMsgId: randomUUID(), content: '非空旧协议',
+      contextExclusion: { scopeKey, prefsRevision: '0', onceExcludedIds: ['builtin.skill:wf-execute'] } };
+    const blockedDirect = await f.request('POST', `${base}/messages`, nonEmpty);
+    expect(blockedDirect.statusCode).toBe(409);
+    expect(blockedDirect.json().error.code).toBe('CONTEXT_EXCLUSION_UNSUPPORTED');
+    const blockedQueue = await f.request('POST', `${base}/send-queue`, nonEmpty);
+    expect(blockedQueue.statusCode).toBe(201);
+    expect(blockedQueue.json().data.contextDelivery).toMatchObject({ state: 'blocked', reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' });
+
+    const corruptDirectId = randomUUID();
+    await f.hub.dbContext.query(`INSERT INTO code_messages (code_session_id, sender_type, workflow_skill, workflow_mode,
+        content, client_msg_id, dispatch_transport_state, dispatch_changed_at, context_exclusion_snapshot)
+      VALUES ($1, 'owner', 'wf-execute', 'nbot', '损坏直发', $2, 'unstarted', NOW(), '{"v":1,"scopeKey":"broken"}'::jsonb)`,
+    [id, corruptDirectId]);
+    const corruptDirect = await f.request('POST', `${base}/messages`, { content: '损坏直发', clientMsgId: corruptDirectId,
+      workflowSkill: 'wf-execute' });
+    expect(corruptDirect.statusCode).toBe(409);
+    expect(corruptDirect.json().error.code).toBe('CONTEXT_EXCLUSION_UNSUPPORTED');
+
+    const corruptQueueId = randomUUID();
+    await f.hub.dbContext.query(`INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill,
+        status, position, context_exclusion_snapshot)
+      VALUES ($1, $2, '损坏队列', 'wf-execute', 'queued', 99, '{"v":1,"scopeKey":"broken"}'::jsonb)`, [id, corruptQueueId]);
+    const beforeRuns = f.runs().length;
+    expect(await f.hub.codeSendDispatcher.dispatchNext(id)).toBe('blocked');
+    expect(f.runs().length).toBe(beforeRuns);
+  });
+}, 60_000);
+
+it('M3-B 空 JSON 历史快照不拦截父子追问，非空与损坏快照仍拦截', async () => {
+  await withFixture(async (f) => {
+    const parent = await f.session();
+    const child = await f.session();
+    const { scopeKey } = await f.scope(child.base);
+    await f.hub.dbContext.query(`INSERT INTO code_subagent_runs
+      (parent_session_id, child_session_id, title, prompt, idempotency_key)
+      VALUES ($1, $2, '追问', '任务', $3)`, [parent.id, child.id, randomUUID()]);
+    await f.hub.dbContext.query(`INSERT INTO code_send_queue
+      (code_session_id, client_msg_id, content, workflow_skill, status, position, context_exclusion_snapshot)
+      VALUES ($1, 'legacy-follow', '旧追问', 'auto', 'queued', 1, $2::jsonb)`,
+    [child.id, JSON.stringify({ v: 1, scopeKey, onceExcludedIds: [], sessionExcludedIds: [] })]);
+    expect(await hasPendingChildFollowup(f.hub.dbContext, parent.id)).toBe(false);
+    await f.hub.dbContext.query(`UPDATE code_send_queue SET context_exclusion_snapshot=$1::jsonb WHERE client_msg_id='legacy-follow'`,
+      [JSON.stringify({ v: 1, scopeKey, onceExcludedIds: ['builtin.skill:wf-execute'], sessionExcludedIds: [] })]);
+    expect(await hasPendingChildFollowup(f.hub.dbContext, parent.id)).toBe(true);
+    await f.hub.dbContext.query(`UPDATE code_send_queue SET context_exclusion_snapshot='{"v":1,"scopeKey":"bad"}'::jsonb
+      WHERE client_msg_id='legacy-follow'`);
+    expect(await hasPendingChildFollowup(f.hub.dbContext, parent.id)).toBe(true);
   });
 }, 30_000);
