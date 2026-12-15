@@ -25,7 +25,7 @@ import type {
   ConversationDto,
   UserRole,
 } from '@nbot/shared';
-import { IMAGE_ONLY_PLACEHOLDER, readMessageImages } from '@nbot/shared';
+import { IMAGE_ONLY_PLACEHOLDER, PDF_ONLY_PLACEHOLDER, readMessageImages } from '@nbot/shared';
 import type { CustomVoiceCapture } from '../hooks/useVoiceRecorder';
 import { ApiClientError, type NBotApiClient } from '../lib/api';
 import { BotAvatar } from './BotAvatar';
@@ -33,7 +33,7 @@ import { BotSchedulePanel } from './BotSchedulePanel';
 import { ComposerBar } from './ComposerBar';
 import { GroupAvatar } from './GroupAvatar';
 import { renderContentWithMentions } from './MentionPicker';
-import { ChatMessageRow } from './message/ChatMessageRow';
+import { ChatMessageRow, ChatPdfCard } from './message/ChatMessageRow';
 import { readChatToolCalls } from './message/ChatToolCallCard';
 import { useStreamFollow } from '../hooks/useStreamFollow';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -61,7 +61,8 @@ export interface ChatThreadProps {
   onSend: (
     content: string,
     clientMsgId: string,
-    images?: ChatImageAttachment[]
+    images?: ChatImageAttachment[],
+    pdfDraftId?: string
   ) => Promise<void>;
   onStop: () => Promise<void>;
   chatError?: ChatDisplayError | null;
@@ -681,7 +682,9 @@ export function ChatThread({
                       }}
                     >
                       <MessageImages meta={msg.meta} />
+                      {msg.meta?.pdf && <ChatPdfCard pdf={msg.meta.pdf} />}
                       {msg.content !== IMAGE_ONLY_PLACEHOLDER &&
+                        !(msg.meta?.pdf && msg.content === PDF_ONLY_PLACEHOLDER) &&
                         (conversation.kind === 'group'
                           ? renderContentWithMentions(msg.content, groupBots)
                           : msg.content)}
@@ -804,8 +807,10 @@ export function ChatThread({
 
       {/* 底部悬浮输入条 */}
       <ComposerBar
+        key={conversation.id}
         api={api}
         layout="chat"
+        pdfConversation={conversation}
         draft={draft}
         onDraftChange={onDraftChange}
         onSend={onSend}

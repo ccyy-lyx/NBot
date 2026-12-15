@@ -16,7 +16,8 @@ import {
   type BotDto,
   type BotPatchReq,
   type BotUpsertReq,
-  type ChatMessageDto,
+  type ChatPdfDraftDto,
+  type ChatPdfSendResult,
   type ChatModelPriceDto,
   type ChatConversationSummaryDto,
   type ChatMessagesResp,
@@ -122,6 +123,10 @@ export type CodeSendMessageResult =
 
 const DEFAULT_TIMEOUT_MS = 30000;
 
+function pdfDraftPath(conversationId: string, draftId: string): string {
+  return `/api/v1/conversations/${conversationId}/pdf-drafts/${draftId}`;
+}
+
 export class ApiClientError extends Error {
   public readonly status: number;
   public readonly code: string;
@@ -179,10 +184,11 @@ export class NBotApiClient {
   /** 通用 JSON 请求方法（内置 30s 超时与 401 过期单次静默续期） */
   public async request<T>(
     path: string,
-    init: RequestInit & { timeoutMs?: number; skipRefresh?: boolean } = {}
+    init: RequestInit & { timeoutMs?: number; skipRefresh?: boolean; notifyForbidden?: boolean } = {}
   ): Promise<T> {
-    const { timeoutMs = DEFAULT_TIMEOUT_MS, skipRefresh = false, ...fetchInit } =
-      init;
+    const {
+      timeoutMs = DEFAULT_TIMEOUT_MS, skipRefresh = false, notifyForbidden = true, ...fetchInit
+    } = init;
     const token = this.hooks.getAccessToken();
     const headers = new Headers(fetchInit.headers);
     if (token && !headers.has('Authorization')) {
@@ -249,31 +255,12 @@ export class NBotApiClient {
               userMessage: '网络不太顺畅，请稍后再试',
             };
 
-      if (res.status === 401 && errBody.code === ErrorCode.AUTH_REVOKED) {
-        this.hooks.onAuthRevoked?.(
-          errBody.userMessage || '账号已被停用或移除，已下线'
-        );
-      } else if (
-        res.status === 401 &&
-        errBody.code === ErrorCode.UNAUTHORIZED &&
-        !skipRefresh &&
-        this.hooks.getRefreshToken?.()
-      ) {
-        // 访问令牌自然过期时尝试单次静默续期，续期成功重放原请求；若续期接口已因被移除触发 AUTH_REVOKED 则不再覆写提示文案
-        const refreshStatus = await this.tryRefreshOnce();
-        if (refreshStatus === 'ok') {
-          const retryHeaders = new Headers(fetchInit.headers);
-          retryHeaders.delete('Authorization');
-          return this.request<T>(path, {
-            ...init,
-            headers: retryHeaders,
-            skipRefresh: true,
-          });
-        }
-        if (refreshStatus === 'failed') {
-          this.hooks.onAuthRevoked?.('登录状态已过期，请重新登录');
-        }
-      } else if (res.status === 403) {
+      if (await this.refreshForRequest(res.status, errBody, skipRefresh)) {
+        const retryHeaders = new Headers(fetchInit.headers);
+        retryHeaders.delete('Authorization');
+        return this.request<T>(path, { ...init, headers: retryHeaders, skipRefresh: true });
+      }
+      if (res.status === 403 && notifyForbidden) {
         this.hooks.onForbidden?.(errBody.userMessage || '无访问权限');
       }
 
@@ -281,6 +268,21 @@ export class NBotApiClient {
     }
 
     return payload.data;
+  }
+
+  /** JSON 请求和 PDF 上传共用令牌续期，正常过期后各重放原请求一次。 */
+  private async refreshForRequest(status: number, error: ApiErrorBody, skipRefresh: boolean) {
+    if (status !== 401) return false;
+    if (error.code === ErrorCode.AUTH_REVOKED) {
+      this.hooks.onAuthRevoked?.(error.userMessage || '账号已被停用或移除，已下线');
+      return false;
+    }
+    if (error.code !== ErrorCode.UNAUTHORIZED || skipRefresh || !this.hooks.getRefreshToken?.()) {
+      return false;
+    }
+    const refreshStatus = await this.tryRefreshOnce();
+    if (refreshStatus === 'failed') this.hooks.onAuthRevoked?.('登录状态已过期，请重新登录');
+    return refreshStatus === 'ok';
   }
 
   /** 合并并发请求的单次刷新令牌调用，区分成功 / 成员已吊销 / 普通失败 */
@@ -722,16 +724,92 @@ export class NBotApiClient {
   public sendMessage(
     conversationId: string,
     body: SendMessageReq
-  ): Promise<{
-    userMessage: ChatMessageDto;
+  ): Promise<Omit<ChatPdfSendResult, 'streamId' | 'deduplicated'> & {
     deduplicated?: boolean;
-    collabRunId?: string;
-    streamId?: number;
+    streamId?: number | string;
   }> {
     return this.request(`/api/v1/conversations/${conversationId}/messages`, {
       method: 'POST',
       body: JSON.stringify(body),
+      notifyForbidden: !body.pdfDraftId,
     });
+  }
+
+  /** 由浏览器报告实际上传字节，文件提交后仍等待 Hub 的读取结果。 */
+  public async uploadChatPdfDraft(
+    conversationId: string,
+    draftId: string,
+    file: File,
+    options: { signal: AbortSignal; onProgress: (percent: number | null) => void; onUploaded: () => void }
+  ): Promise<ChatPdfDraftDto> {
+    const path = pdfDraftPath(conversationId, draftId);
+    const { signal, onProgress, onUploaded } = options;
+    const send = () => new Promise<{ status: number; payload: ApiResponse<ChatPdfDraftDto> | null }>(
+      (resolve, reject) => {
+        signal.throwIfAborted();
+        const xhr = new XMLHttpRequest();
+        const abort = () => xhr.abort();
+        const cleanup = () => signal.removeEventListener('abort', abort);
+        const networkError = () => {
+          cleanup();
+          const message = 'PDF 上传或读取中断，请重新选择文件';
+          reject(new ApiClientError(0, { code: 'PDF_INTERRUPTED', message, userMessage: message }));
+        };
+        // 先绑定上传事件，再打开请求，兼容桌面和移动端 WebView。
+        xhr.upload.onprogress = (event) => onProgress(event.lengthComputable && event.total > 0
+          ? Math.min(100, Math.floor(event.loaded * 100 / event.total))
+          : null);
+        xhr.upload.onload = onUploaded;
+        xhr.onload = () => {
+          cleanup();
+          resolve({ status: xhr.status, payload: xhr.response as ApiResponse<ChatPdfDraftDto> | null });
+        };
+        xhr.onerror = xhr.ontimeout = networkError;
+        xhr.onabort = () => {
+          cleanup();
+          reject(signal.reason ?? new DOMException('Upload aborted', 'AbortError'));
+        };
+        xhr.open('POST', `${getApiBaseUrl()}${path}`);
+        xhr.responseType = 'json';
+        xhr.timeout = DEFAULT_TIMEOUT_MS;
+        const token = this.hooks.getAccessToken();
+        if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        const form = new FormData();
+        form.append('file', file);
+        signal.addEventListener('abort', abort, { once: true });
+        try {
+          xhr.send(form);
+        } catch (error) {
+          cleanup();
+          reject(error);
+        }
+      }
+    );
+
+    const complete = async (skipRefresh: boolean): Promise<ChatPdfDraftDto> => {
+      const { status, payload } = await send();
+      signal.throwIfAborted();
+      if (status >= 200 && status < 300 && payload?.ok) return payload.data;
+      const error = payload && !payload.ok ? payload.error : {
+        code: ErrorCode.INTERNAL_ERROR,
+        message: 'PDF 上传失败，请重新选择文件',
+        userMessage: 'PDF 上传失败，请重新选择文件',
+      };
+      if (await this.refreshForRequest(status, error, skipRefresh)) {
+        onProgress(null);
+        return complete(true);
+      }
+      throw new ApiClientError(status, error);
+    };
+    return complete(false);
+  }
+
+  public getChatPdfDraft(conversationId: string, draftId: string, signal: AbortSignal): Promise<ChatPdfDraftDto> {
+    return this.request(pdfDraftPath(conversationId, draftId), { signal, timeoutMs: 5000, notifyForbidden: false });
+  }
+
+  public cancelChatPdfDraft(conversationId: string, draftId: string): Promise<{ cancelled: true }> {
+    return this.request(pdfDraftPath(conversationId, draftId), { method: 'DELETE', notifyForbidden: false });
   }
 
   public stopConversation(

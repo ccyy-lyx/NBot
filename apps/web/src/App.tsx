@@ -88,6 +88,7 @@ import {
   type StoredSession,
 } from './context/AuthContext';
 import { useTheme } from './hooks/useTheme';
+import { pdfSendError } from './hooks/useChatPdfDraft';
 import { useCodeSendQueue } from './hooks/useCodeSendQueue';
 import { ApiClientError, type NBotApiClient } from './lib/api';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
@@ -104,6 +105,7 @@ interface AppRouterProps {
 
 interface StreamSlot {
   streamId?: number;
+  pendingClientMsgId?: string;
   pending: boolean;
   text: string;
   botName?: string;
@@ -111,6 +113,12 @@ interface StreamSlot {
   botAvatarId?: BotAvatarId;
   /** B1-4 S5：本轮实时工具调用卡 */
   toolCalls?: ChatToolCallInfo[];
+}
+
+/** PDF 的 HTTP 回执为十进制字符串，实时事件和旧回执沿用数字。 */
+function normalizeChatStreamId(value: unknown): number | undefined {
+  const id = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : undefined;
 }
 
 /** B2-2 S3：agy 排队态；full=true 表示队列已满 */
@@ -201,6 +209,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [messagesByConv, setMessagesByConv] = useState<
     Record<string, ChatMessageDto[]>
   >({});
+  const messagesByConvRef = useRef(messagesByConv);
+  messagesByConvRef.current = messagesByConv;
   const [chatSummaryByConv, setChatSummaryByConv] = useState<
     Record<string, ChatConversationSummaryDto | null>
   >({});
@@ -2061,14 +2071,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
   useEffect(() => {
     if (!userId || !activeConvId) return;
     let active = true;
+    const cachedIds = new Set((messagesByConvRef.current[activeConvId] ?? []).map((message) => message.id));
     api
       .listMessages(activeConvId)
       .then((res) => {
         if (!active) return;
-        setMessagesByConv((prev) => ({
-          ...prev,
-          [activeConvId]: Array.isArray(res?.items) ? res.items : [],
-        }));
+        setMessagesByConv((prev) => {
+          const history = Array.isArray(res?.items) ? res.items : [];
+          const ids = new Set(history.map((message) => message.id));
+          // 打开会话时实时消息可能先到，较早的历史快照不能覆盖新附件卡和回答。
+          const live = (prev[activeConvId] ?? []).filter((message) => !ids.has(message.id) && !cachedIds.has(message.id));
+          return { ...prev, [activeConvId]: [...history, ...live] };
+        });
         setChatSummaryByConv((prev) => ({
           ...prev,
           [activeConvId]: res?.summary ?? null,
@@ -2095,8 +2109,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     return subscribeWs((event) => {
       const p = (event.payload ?? {}) as Record<string, unknown>;
       const convId = typeof p.conversationId === 'string' ? p.conversationId : '';
-      const evStreamId =
-        typeof p.streamId === 'number' ? p.streamId : undefined;
+      const evStreamId = normalizeChatStreamId(p.streamId);
 
       if (event.type === 'chat.message' && convId && p.message) {
         const msg = p.message as ChatMessageDto;
@@ -2139,6 +2152,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
             ...prev,
             [convId]: {
               streamId: evStreamId ?? cur?.streamId,
+              pendingClientMsgId: cur?.streamId === evStreamId ? cur?.pendingClientMsgId : undefined,
               pending: true,
               text: (resetText ? '' : cur?.text ?? '') + delta,
               botName: botName ?? cur?.botName,
@@ -2233,6 +2247,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
             evStreamId < cur.streamId
           ) {
             return prev;
+          }
+          if (cur?.pendingClientMsgId && evStreamId !== undefined && evStreamId === cur.streamId) {
+            return { ...prev, [convId]: { ...cur, streamId: undefined, text: '', toolCalls: undefined } };
           }
           const next = { ...prev };
           delete next[convId];
@@ -3338,26 +3355,36 @@ export function AppContent({ initialPath }: AppRouterProps) {
     conv: ConversationDto,
     content: string,
     clientMsgId: string,
-    images?: ChatImageAttachment[]
+    images?: ChatImageAttachment[],
+    pdfDraftId?: string
   ) => {
     const cid = conv.id;
     const primaryBot = conv.members.find((m) => m.memberType === 'bot');
     setErrorByConv((prev) => ({ ...prev, [cid]: null }));
-    setLastUserMsgByConv((prev) => ({ ...prev, [cid]: content }));
+    // PDF 正文仅供一次回答，通用的「重试」按钮无法重现附件内容。
+    setLastUserMsgByConv((prev) => ({ ...prev, [cid]: pdfDraftId ? '' : content }));
 
     // 单聊发消息立即进入首包等待态，确保 30s 首包等待期内用户随时可点「停止生成」
     if (conv.kind === 'dm') {
-      setStreamingByConv((prev) => ({
-        ...prev,
-        [cid]: {
-          streamId: prev[cid]?.streamId,
-          pending: true,
-          text: '',
-          botName: primaryBot?.name,
-          botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
-          botAvatarId: primaryBot?.avatarId ?? undefined,
-        },
-      }));
+      setStreamingByConv((prev) => {
+        // PDF 的权限与草稿状态可能在提交时变化，等新流接管前先保留正在显示的回答。
+        const current = prev[cid];
+        if (pdfDraftId && current?.streamId !== undefined) {
+          return { ...prev, [cid]: { ...current, pendingClientMsgId: clientMsgId } };
+        }
+        return {
+          ...prev,
+          [cid]: {
+            streamId: current?.streamId,
+            pendingClientMsgId: clientMsgId,
+            pending: true,
+            text: '',
+            botName: primaryBot?.name,
+            botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
+            botAvatarId: primaryBot?.avatarId ?? undefined,
+          },
+        };
+      });
     }
 
     try {
@@ -3382,35 +3409,42 @@ export function AppContent({ initialPath }: AppRouterProps) {
         mentionBotIds,
         triggerCollab,
         ...(images && images.length > 0 ? { images } : {}),
+        ...(pdfDraftId ? { pdfDraftId } : {}),
       });
       if (conv.kind === 'group') {
         setTriggerCollabArmedByConv((prev) => ({ ...prev, [cid]: false }));
         setMentionsByConv((prev) => ({ ...prev, [cid]: [] }));
       }
-      if (conv.kind === 'dm' && res.streamId !== undefined) {
-        const ackStreamId = res.streamId;
-        latestStreamIdRef.current[cid] = Math.max(
-          latestStreamIdRef.current[cid] ?? 0,
-          ackStreamId
-        );
+      if (conv.kind === 'dm') {
+        const ackStreamId = normalizeChatStreamId(res.streamId);
+        const latestSeen = latestStreamIdRef.current[cid] ?? 0;
+        if (ackStreamId !== undefined) latestStreamIdRef.current[cid] = Math.max(latestSeen, ackStreamId);
         setStreamingByConv((prev) => {
           const cur = prev[cid];
           // 若 WS 的 chat.done / chat.error / chat.stopped 已先到达清除了槽位，或该流已收尾，或更新流已占位，严禁复活旧流
           if (!cur) return prev;
-          if ((settledStreamIdRef.current[cid] ?? 0) >= ackStreamId) {
+          if (ackStreamId === undefined || (settledStreamIdRef.current[cid] ?? 0) >= ackStreamId) {
+            if (cur.pendingClientMsgId !== clientMsgId) return prev;
+            if (cur.streamId !== undefined && cur.streamId > (settledStreamIdRef.current[cid] ?? 0)) {
+              return { ...prev, [cid]: { ...cur, pendingClientMsgId: undefined } };
+            }
             const next = { ...prev };
             delete next[cid];
             return next;
           }
-          if (cur.streamId !== undefined && ackStreamId < cur.streamId) {
+          if (ackStreamId < latestSeen ||
+            (cur.streamId !== undefined && ackStreamId < cur.streamId) ||
+            (cur.pendingClientMsgId !== undefined && cur.pendingClientMsgId !== clientMsgId)) {
             return prev;
           }
+          if (cur.streamId === ackStreamId && !cur.pendingClientMsgId) return prev;
           return {
             ...prev,
             [cid]: {
               streamId: ackStreamId,
               pending: true,
               text: cur.streamId === ackStreamId ? cur.text : '',
+              toolCalls: cur.streamId === ackStreamId ? cur.toolCalls : undefined,
               botName: primaryBot?.name,
               botColor: (primaryBot?.avatarColor as AvatarColor) ?? 'teal',
               botAvatarId: primaryBot?.avatarId ?? undefined,
@@ -3427,17 +3461,27 @@ export function AppContent({ initialPath }: AppRouterProps) {
       });
     } catch (err) {
       setStreamingByConv((prev) => {
+        const current = prev[cid];
+        if (pdfDraftId) {
+          if (current?.pendingClientMsgId !== clientMsgId) return prev;
+          if (current.streamId !== undefined) {
+            return { ...prev, [cid]: { ...current, pendingClientMsgId: undefined } };
+          }
+        }
         const next = { ...prev };
         delete next[cid];
         return next;
       });
-      setErrorByConv((prev) => ({
-        ...prev,
-        [cid]:
-          err instanceof ApiClientError
-            ? { userMessage: err.userMessage, detailMessage: err.message }
-            : { userMessage: '消息发送失败，请稍后重试' },
-      }));
+      // 已知 PDF 错误在附件旁提示。其他发送失败仍保留原草稿和附件。
+      if (!pdfDraftId || !pdfSendError(err)) {
+        setErrorByConv((prev) => ({
+          ...prev,
+          [cid]:
+            !pdfDraftId && err instanceof ApiClientError
+              ? { userMessage: err.userMessage, detailMessage: err.message }
+              : { userMessage: '消息发送失败，请稍后重试' },
+        }));
+      }
       throw err;
     }
   };
@@ -4304,8 +4348,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               onDraftChange={(next) =>
                 setDraftByConv((prev) => ({ ...prev, [cid]: next }))
               }
-              onSend={(content, clientMsgId, images) =>
-                sendToConversation(activeConversation, content, clientMsgId, images)
+              onSend={(content, clientMsgId, images, pdfDraftId) =>
+                sendToConversation(activeConversation, content, clientMsgId, images, pdfDraftId)
               }
               onStop={handleStopActive}
               allowImages={activeAllowImages}
