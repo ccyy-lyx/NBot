@@ -22,6 +22,8 @@ import {
   type CodeAgentActivityDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
+  type CodeContextChanged,
+  type WorkerRegisterPayload,
   type CodeMessageEventItem,
   type CodeStreamEventDto,
   type CodeStreamEventKind,
@@ -387,6 +389,7 @@ function sanitizeEventPayload(value: unknown, depth = 0): unknown {
 }
 
 interface PendingRpc {
+  socket: WebSocket;
   resolve: (data: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -524,6 +527,10 @@ export class WorkerHub {
   public publishCodeAttention(change: Parameters<typeof publishAttentionChange>[1]): void {
     publishAttentionChange(this.clientHub, change);
   }
+
+  public publishCodeContext(userId: string, change: CodeContextChanged): void {
+    this.clientHub.sendCodeContextChanged(userId, change);
+  }
   private readonly dbContext: DbContext;
   private readonly clientHub: ClientHub;
   private readonly logger: FastifyBaseLogger;
@@ -540,6 +547,7 @@ export class WorkerHub {
   private readonly authorizationSyncSockets = new WeakSet<WebSocket>();
   private readonly preciseAuthorizationSockets = new WeakSet<WebSocket>();
   private readonly authorizationPendingSockets = new WeakSet<WebSocket>();
+  private readonly contextInstalls = new WeakMap<WebSocket, string>();
   private readonly completingTerminals = new Set<string>();
   private nodeKey = 'primary-pc';
   private online = false;
@@ -802,7 +810,7 @@ export class WorkerHub {
         if (this.socket !== socket) return;
         if (msg.type === 'rpc.response' && msg.reqId) {
           const pending = this.pendingRpcs.get(msg.reqId);
-          if (pending) {
+          if (pending?.socket === socket) {
             clearTimeout(pending.timer);
             this.pendingRpcs.delete(msg.reqId);
             if (msg.ok) {
@@ -876,6 +884,13 @@ export class WorkerHub {
     return { identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId };
   }
 
+  /** 规则只读 RPC 同样等待本次安装的授权目录同步完成。 */
+  public captureCodeContextConnection(): { identity: object; nodeId: string; installId: string | null } | null {
+    const connection = this.captureCodeDispatchConnection();
+    if (!connection || !this.socket) return null;
+    return { identity: connection.identity, nodeId: connection.nodeId, installId: this.contextInstalls.get(this.socket) ?? null };
+  }
+
   /** 向在线本地 Worker 发送单向控制命令 */
   public sendToWorker(type: string, payload: Record<string, unknown>): void {
     if (!this.isOnline() || !this.socket) {
@@ -893,9 +908,10 @@ export class WorkerHub {
   public callWorkerRpc<T = unknown>(
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = RPC_TIMEOUT_MS
+    timeoutMs = RPC_TIMEOUT_MS,
+    expectedConnection?: object,
   ): Promise<T> {
-    if (!this.isOnline() || !this.socket) {
+    if (!this.isOnline() || !this.socket || (expectedConnection && expectedConnection !== this.socket)) {
       return Promise.reject(
         new AppError({
           statusCode: 409,
@@ -921,6 +937,7 @@ export class WorkerHub {
       }, timeoutMs);
 
       this.pendingRpcs.set(reqId, {
+        socket,
         resolve: (v) => resolve(v as T),
         reject,
         timer,
@@ -977,7 +994,7 @@ export class WorkerHub {
 
   private async handleWorkerHello(
     socket: WebSocket,
-    payload: Record<string, unknown>
+    payload: Record<string, unknown> & Partial<Record<keyof WorkerRegisterPayload, unknown>>
   ): Promise<void> {
     if (this.closed) return;
     // 握手阶段只收重放帧。安装与账本登记提交前，不对外发布新连接。
@@ -1077,6 +1094,7 @@ export class WorkerHub {
     const nodeId = registered.id;
     this.agentActivities.clear();
     this.nodeId = nodeId;
+    if (payload.contextProtocol === 1 && installId) this.contextInstalls.set(socket, installId);
     this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
       UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
     if (payload.authorizationSync === 1 || payload.authorizationSync === 2 || payload.authorizationSync === 3) this.authorizationSyncSockets.add(socket);

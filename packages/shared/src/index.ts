@@ -10,6 +10,7 @@ export * from './modelCapability.js';
 export * from './memory.js';
 export * from './codingFlowCatalog.js';
 export * from './code.js';
+export * from './codeContext.js';
 export * from './backup.js';
 export * from './search.js';
 export * from './schedule.js';

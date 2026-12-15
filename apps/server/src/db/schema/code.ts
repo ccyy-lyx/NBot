@@ -7,6 +7,7 @@ import {
   bigint,
   boolean,
   check,
+  char,
   index,
   integer,
   jsonb,
@@ -93,6 +94,8 @@ export const codeSessions = pgTable('code_sessions', {
   workflowMode: varchar('workflow_mode', { length: 16 }).notNull().default('nbot'),
   webSearchMode: varchar('web_search_mode', { length: 16 }).notNull().default('inherit'),
   capabilitySnapshot: jsonb('capability_snapshot').notNull().default({}),
+  contextSessionExclusions: jsonb('context_session_exclusions'),
+  contextPrefsRevision: bigint('context_prefs_revision', { mode: 'bigint' }),
   /** B2-1：父子会话与血缘；根会话 parent 为空、root 指向自身或为空（历史兼容） */
   parentSessionId: uuid('parent_session_id'),
   rootSessionId: uuid('root_session_id'),
@@ -137,6 +140,23 @@ export const codeSessions = pgTable('code_sessions', {
 }, (table) => [
   index('idx_code_sessions_stop_unconfirmed').on(table.updatedAt, table.id)
     .where(sql`${table.dispatchStopEpoch} > COALESCE(${table.dispatchStopAckEpoch}, 0)`),
+]);
+
+/** 每个会话只保存当前范围最后一次成功的规则扫描。 */
+export const codeSessionContextCache = pgTable('code_session_context_cache', {
+  codeSessionId: uuid('code_session_id').primaryKey().references(() => codeSessions.id, { onDelete: 'cascade' }),
+  scopeKey: char('scope_key', { length: 64 }).notNull(),
+  settingsKey: char('settings_key', { length: 64 }).notNull(),
+  workerNodeId: uuid('worker_node_id').notNull().references(() => workerNodes.id, { onDelete: 'cascade' }),
+  scanGeneration: bigint('scan_generation', { mode: 'bigint' }).notNull().default(0n),
+  lastScannedAt: timestamp('last_scanned_at', { withTimezone: true }),
+  lastFailureCode: varchar('last_failure_code', { length: 32 }),
+  lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
+  snapshot: jsonb('snapshot'),
+  readEvidence: jsonb('read_evidence').notNull().default({}),
+}, (table) => [
+  index('idx_context_worker').on(table.workerNodeId),
+  check('code_session_context_cache_check', sql`(${table.lastScannedAt} IS NULL) = (${table.snapshot} IS NULL)`),
 ]);
 
 export const codeAttentionMeta = pgTable('code_attention_meta', {
@@ -187,6 +207,8 @@ export const codeMessages = pgTable('code_messages', {
   eventsJson: jsonb('events_json').notNull().default([]),
   attachments: jsonb('attachments').notNull().default([]),
   clientMsgId: varchar('client_msg_id', { length: 64 }),
+  contextExclusionSnapshot: jsonb('context_exclusion_snapshot'),
+  contextDelivery: jsonb('context_delivery'),
   dispatchSeq: bigint('dispatch_seq', { mode: 'bigint' }),
   dispatchTransportState: varchar('dispatch_transport_state', { length: 16 }),
   dispatchReservationId: uuid('dispatch_reservation_id'),
@@ -364,6 +386,8 @@ export const codeMcpServerPolicies = pgTable(
 
 /** O10：Code 运行中发送的持久队列（幂等键 + FIFO 顺序） */
 export const codeSendQueue = pgTable('code_send_queue', {
+  contextExclusionSnapshot: jsonb('context_exclusion_snapshot'),
+  contextDelivery: jsonb('context_delivery'),
   id: uuid('id').defaultRandom().primaryKey(),
   codeSessionId: uuid('code_session_id')
     .notNull()

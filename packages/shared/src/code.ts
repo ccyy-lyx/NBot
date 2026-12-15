@@ -358,6 +358,22 @@ export type CodeModelPreferencesUpdateReq = z.infer<
 export const CodeWorkflowModeSchema = z.enum(['nbot', 'native', 'off']);
 export type CodeWorkflowMode = z.infer<typeof CodeWorkflowModeSchema>;
 
+/** Worker 注册能力随当前连接登记，旧版本可省略。 */
+export interface WorkerRegisterPayload {
+  token?: string;
+  nodeKey?: string;
+  installId?: string;
+  hostname?: string;
+  platform?: string;
+  contextProtocol?: 1;
+  dispatchProtocol?: 1;
+  authorizationSync?: 1 | 2 | 3;
+  receiptStoreId?: string;
+  agents?: Record<string, Partial<CodeAgentStatusDto>>;
+  authorizedDirs?: string[];
+  blockedSessions?: string[];
+}
+
 /** O9 / S6：Code 会话联网搜索三态；inherit 跟随助手，on/off 显式覆盖 */
 export const CodeWebSearchModeSchema = z.enum(['inherit', 'on', 'off']);
 export type CodeWebSearchMode = z.infer<typeof CodeWebSearchModeSchema>;

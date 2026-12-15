@@ -39,7 +39,9 @@ import { SessionManager } from './runtime/sessionManager.js';
 import { createRuntimeRegistry, type RuntimeRegistry } from './runtime/index.js';
 import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
-import { scanContextFiles } from './runtime/contextFiles.js';
+import { ContextScanError, scanSessionContext } from './runtime/contextFiles.js';
+import { CodeAgentIdSchema, CodeWorkflowModeSchema, ContextRevisionSchema, ContextScopeKeySchema, UuidSchema,
+  WorkflowSkillIdSchema, type WorkerRegisterPayload } from '@nbot/shared';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
 import { ProcessRegistry } from './runtime/processRegistry.js';
 import { DispatchReceiptStore, readDispatchVersion, type DispatchReceipt } from './runtime/dispatchReceiptStore.js';
@@ -873,6 +875,7 @@ export class WorkerClient {
             token: this.options.workerToken,
             nodeKey: this.options.nodeKey,
             installId: this.installId,
+            contextProtocol: 1,
             dispatchProtocol: 1,
             authorizationSync: 3,
             receiptStoreId: this.dispatchReceipts.id,
@@ -881,7 +884,7 @@ export class WorkerClient {
             agents: this.lastAgentsStatus ?? {},
             authorizedDirs: this.pathGuard.getAuthorizedDirs(),
             blockedSessions: [...this.blockedSessions],
-          },
+          } satisfies WorkerRegisterPayload,
         });
 
         this.startHeartbeat();
@@ -3219,26 +3222,28 @@ export class WorkerClient {
       }
 
       if (method === 'code.context_scan') {
+        const scope = ContextScopeKeySchema.safeParse(params.scopeKey);
+        const generation = ContextRevisionSchema.safeParse(params.scanGeneration);
+        const session = UuidSchema.safeParse(params.sessionId);
+        const project = UuidSchema.safeParse(params.projectId);
+        const agent = CodeAgentIdSchema.safeParse(params.agentId);
+        const mode = CodeWorkflowModeSchema.safeParse(params.workflowMode);
+        const skill = WorkflowSkillIdSchema.safeParse(params.workflowSkill);
+        if (params.v !== 1 || !scope.success || !generation.success || !session.success || !project.success ||
+            !agent.success || !mode.success || !skill.success || typeof params.cwd !== 'string') {
+          respond({ type: 'rpc.response', reqId, ok: false, error: 'CONTEXT_UNSUPPORTED' });
+          return;
+        }
+        const envelope = { v: 1 as const, scopeKey: scope.data, scanGeneration: generation.data };
+        const current = () => !this.stopped && (!socket || (this.ws === socket && socket.readyState === WebSocket.OPEN)) &&
+          !this.revokedCodeSessions.has(session.data) && !this.revokedCodeProjects.has(project.data);
         try {
-          const cwd = this.pathGuard.assertAuthorized(
-            String(params.cwd ?? '')
-          );
-          const result = await scanContextFiles(cwd);
-          this.sendRaw({
-            type: 'rpc.response',
-            reqId,
-            ok: true,
-            data: result,
-          });
+          const summary = await scanSessionContext({ ...envelope, cwd: params.cwd, sessionId: session.data, projectId: project.data,
+            agentId: agent.data, workflowMode: mode.data, workflowSkill: skill.data }, this.pathGuard, this.bundle, current);
+          respond({ type: 'rpc.response', reqId, ok: true, data: { ...envelope, summary } });
         } catch (error) {
-          this.sendRaw({
-            type: 'rpc.response',
-            reqId,
-            ok: false,
-            error: `仓库规则扫描失败：${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          });
+          const failure = error instanceof ContextScanError ? error.failure : 'CONTEXT_DIR_UNAVAILABLE';
+          respond({ type: 'rpc.response', reqId, ok: true, data: { ...envelope, failure } });
         }
         return;
       }

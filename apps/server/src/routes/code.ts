@@ -30,7 +30,6 @@ import {
   type CodeAgentStatusDto,
   type CodeAttachmentMetaDto,
   type CodeCapabilitySnapshotDto,
-  type CodeContextScanDto,
   type CodeMcpAuditDto,
   type CodeMessageDto,
   type CodeSendMessageQueuedDto,
@@ -79,6 +78,7 @@ import {
   toRecoveryDto,
 } from '../services/codeRecovery.js';
 import { createSessionWorktree } from '../services/codeWorktree.js';
+import { CodeSessionContextService } from '../services/codeSessionContext.js';
 import { findProjectRevocationNode, PROJECT_REVOCATIONS_KEY, recordProjectRevocation } from '../services/codeProjectRevocations.js';
 import {
   buildCodeMcpServers,
@@ -3488,48 +3488,28 @@ export function registerCodeRoutes(
     }
   );
 
-  // 6.9 O10：运行中发送的 Hub 持久队列（刷新/换端不丢；幂等键与消息发送共用）
-  // B3-8：仓库规则文件只读扫描（仅主人；Worker 本地执行，不上传内容）
+  // B3-8：页面读取持久快照，显式刷新才会调用同安装 Worker。
+  const context = new CodeSessionContextService(dbContext, workerHub);
   app.get(
     '/api/v1/code/sessions/:id/context',
     { preHandler: [guards.requireOwner] },
     async (request) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-      if (!workerHub.isOnline()) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Cannot scan context while worker is offline',
-          userMessage: '主力电脑离线，暂时无法扫描仓库规则；连接后会恢复',
-        });
-      }
-      const rows = await dbContext.query<
-        { project_abs_path: string } & Record<string, unknown>
-      >(
-        `SELECT COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path
-         FROM code_sessions s
-         JOIN authorized_projects p ON p.id = s.project_id
-         WHERE s.id = $1`,
-        [id]
-      );
-      const row = rows[0];
-      if (!row) {
-        throw new AppError({
-          statusCode: 404,
-          code: ErrorCode.NOT_FOUND,
-          message: `Code session ${id} not found`,
-          userMessage: '未找到该 Code 会话',
-        });
-      }
-      const result = await workerHub.callWorkerRpc<CodeContextScanDto>(
-        'code.context_scan',
-        { cwd: row.project_abs_path }
-      );
-      return createSuccess(result);
+      return createSuccess(await context.get(id.toLowerCase(), request.authUser!));
+    }
+  );
+  app.post(
+    '/api/v1/code/sessions/:id/context/scan',
+    { preHandler: [guards.requireOwner] },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      UuidSchema.parse(id);
+      return createSuccess(await context.scan(id.toLowerCase(), request.authUser!));
     }
   );
 
+  // 6.9 O10：运行中发送的 Hub 持久队列（刷新/换端不丢；幂等键与消息发送共用）
   app.get(
     '/api/v1/code/sessions/:id/send-queue',
     { preHandler: [guards.requireOwner] },
