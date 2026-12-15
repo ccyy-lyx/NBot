@@ -215,7 +215,8 @@ export async function freezeGeneratedContextExclusions(tx: DbTx, slot: CodeDispa
 export interface FrozenDispatchExpectation {
   /** 最终实际发送的 code.run_turn 载荷，用于核对工作目录、代理与模式。 */
   payload: Record<string, unknown>;
-  secret: string;
+  /** 仅在有有效排除时解析密钥；无排除任务不得因缺少密钥而阻断。 */
+  secret: string | (() => string);
   stopEpoch?: string;
   /** 预占/领取时的设置指纹；最终发布事务重算后必须一致。 */
   settingsKey?: string;
@@ -244,7 +245,8 @@ export async function assertFrozenContextDispatch(
       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(capturedConnection.receiptStoreId)) {
     throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
   }
-  const scope = await loadContextScope(tx, lockedSlot.id, expectedPayload.secret)
+  const secret = typeof expectedPayload.secret === 'function' ? expectedPayload.secret() : expectedPayload.secret;
+  const scope = await loadContextScope(tx, lockedSlot.id, secret)
     .catch(() => { throw contextError('CONTEXT_SCOPE_CHANGED'); });
   const payload = expectedPayload.payload;
   if (scope.scopeKey !== snapshot.scopeKey ||

@@ -1640,7 +1640,8 @@ export class WorkerHub {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.reconnectDeadlineAt = null;
-      void this.handleWorkerOffline(reason, { wasOnline });
+      // 宽限计时器可能恰好晚于新安装/新连接握手到达，已有在线连接时不得再按离线兜底。
+      if (!this.hasOpenSocket()) void this.handleWorkerOffline(reason, { wasOnline });
     }, this.graceMs);
     this.reconnectTimer.unref?.();
   }
@@ -1674,8 +1675,6 @@ export class WorkerHub {
     reason: string,
     options?: { wasOnline?: boolean }
   ): Promise<void> {
-    // 宽限计时器可能恰好晚于新安装/新连接握手到达，已有在线连接时不得再按离线兜底。
-    if (this.hasOpenSocket()) return;
     const wasOnline = options?.wasOnline ?? this.online;
     this.clearReconnectTimer();
     this.reconnectDeadlineAt = null;

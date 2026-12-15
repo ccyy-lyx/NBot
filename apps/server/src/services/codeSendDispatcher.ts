@@ -394,7 +394,7 @@ export class CodeSendDispatcher {
             // 最终发布事务内重取权威输入与最新范围，失配则保留阻断队列绝不发帧。
             try {
               await assertFrozenContextDispatch(tx, slot, authoritativeSnapshot, connection, {
-                payload, secret: this.workerHub.getExpectedToken?.() ?? '', stopEpoch, settingsKey,
+                payload, secret: () => this.workerHub.getExpectedToken?.() ?? '', stopEpoch, settingsKey,
               });
             } catch (error) {
               const reason = (error as { code?: string } | null)?.code === 'CONTEXT_EXCLUSION_UNSUPPORTED'

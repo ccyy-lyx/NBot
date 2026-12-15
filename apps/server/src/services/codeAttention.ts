@@ -164,7 +164,8 @@ export async function recordRunAttention(tx: DbTx, sessionId: string, kind: Rece
 export async function projectRootCompletion(tx: DbTx, sessionId: string, terminal: {
   runId: string; clientMsgId?: string | null; seq?: string | number | null;
 }): Promise<AttentionChange | undefined> {
-  const [row] = await tx.query<{ dispatch_seq: string }>(`SELECT r.dispatch_seq::text AS dispatch_seq
+  const [row] = await tx.query<{ dispatch_seq: string; ended_at_text: string | null }>(`SELECT r.dispatch_seq::text AS dispatch_seq,
+      r.ended_at::text AS ended_at_text
     FROM code_sessions s
     JOIN code_turn_runs r ON r.code_session_id = s.id AND r.run_id = $2
     WHERE s.id = $1
@@ -189,8 +190,9 @@ export async function projectRootCompletion(tx: DbTx, sessionId: string, termina
           AND q.status IN ('queued','sending'))
     LIMIT 1`, [sessionId, terminal.runId, terminal.seq ?? null, terminal.clientMsgId ?? null]);
   if (!row) return;
+  // 用真实终态时间投影，历史重放中早于 forward_from 的完成不得冒充新一轮完成。
   return recordRunAttention(tx, sessionId, 'root_completed',
-    { dispatchSeq: row.dispatch_seq, runId: terminal.runId }, false);
+    { dispatchSeq: row.dispatch_seq, runId: terminal.runId, at: row.ended_at_text }, false);
 }
 
 /** 成功推进会话截止点，即使旧来源还没有投影行也不会在重启后出现。 */
@@ -728,6 +730,8 @@ export class CodeAttentionService {
     if (!token) return;
     try {
       const bytes = Buffer.from(token, 'base64url');
+      // 拒绝非规范 base64url：尾部填充位被改写时解码字节不变，但必须判为篡改。
+      if (bytes.toString('base64url') !== token) throw staleCursor();
       const decoder = createDecipheriv('aes-256-gcm', this.cursorKey, bytes.subarray(0, 12));
       decoder.setAuthTag(bytes.subarray(12, 28));
       const cursor = JSON.parse(Buffer.concat([decoder.update(bytes.subarray(28)), decoder.final()]).toString()) as Cursor;

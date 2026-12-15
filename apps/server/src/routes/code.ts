@@ -3955,7 +3955,7 @@ export function registerCodeRoutes(
                 payload.permissionMode !== await resolveEffectivePermission(tx, id)) throw directDispatchBusy(id);
             // 最终发布事务内以权威输入与最新范围终检；失配时释放预占，绝不把排除任务发给旧连接或新目录。
             await assertFrozenContextDispatch(tx, locked, input.context_exclusion_snapshot, connection, {
-              payload, secret: workerHub.getExpectedToken(), stopEpoch, settingsKey: reservationSettingsKey,
+              payload, secret: () => workerHub.getExpectedToken(), stopEpoch, settingsKey: reservationSettingsKey,
             });
             const seq = await publishCodeDispatch(tx, id, body.clientMsgId, stopEpoch, connection.receiptStoreId);
             await tx.query('UPDATE code_sessions SET active_workflow_skill = $2 WHERE id = $1', [id, workflowSkill]);

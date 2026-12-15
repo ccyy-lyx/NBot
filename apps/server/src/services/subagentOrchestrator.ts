@@ -1229,7 +1229,7 @@ export class SubagentOrchestrator {
           if (!input) return null;
           // 最终发布事务内以权威输入与最新范围终检；身份或目录变化不发布，回滚后返还预占。
           await assertFrozenContextDispatch(tx, slot, input.context_exclusion_snapshot, connection, {
-            payload, secret: this.contextScopeSecret(), stopEpoch, settingsKey: reservationSettingsKey,
+            payload, secret: () => this.contextScopeSecret(), stopEpoch, settingsKey: reservationSettingsKey,
           });
           const seq = await publishCodeDispatch(tx, childSessionId, runClientMsgId, stopEpoch, connection.receiptStoreId);
           return { seq, frame: codeRunFrame(payload, connection, seq, stopEpoch) };
@@ -1241,6 +1241,10 @@ export class SubagentOrchestrator {
           await this.db.withTransaction(async (tx) => {
             await lockCodeDispatchSlot(tx, childSessionId);
             await markCodeDispatchNotCalled(tx, childSessionId, runClientMsgId, published.seq, stopEpoch, true);
+            // 已证明未调用传输的子任务输入回退删除，补派时按原身份重新冻结发布。
+            await tx.query(`DELETE FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2
+              AND dispatch_run_id IS NULL AND dispatch_transport_state = 'not_called' AND dispatch_close_reason IS NULL`,
+            [childSessionId, runClientMsgId]);
             await tx.query(`UPDATE code_subagent_runs SET status = 'queued', started_at = NULL,
                 error_reason = 'WORKER_OFFLINE_BEFORE_SEND', updated_at = NOW() WHERE id = $1 AND status = 'running'
                 AND NOT COALESCE(error_reason = ANY($2::text[]), FALSE)`, [runId, PENDING_SUBAGENT_STOPS]);
