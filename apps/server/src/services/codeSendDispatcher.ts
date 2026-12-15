@@ -9,6 +9,8 @@ import type { CodeAttachmentMetaDto } from '@nbot/shared';
 import { redactSensitiveText } from '@nbot/shared';
 import type { WorkflowSkillId } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
+import type { ClientHub } from '../ws/clientHub.js';
+import { invalidatePendingAttentionSources, mergeAttentionChanges, publishAttentionChange, recordRunAttention } from './codeAttention.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending, hasPendingCodeTerminal,
   hasPendingSubagentStop, lockCodeDispatchSlot, markCodeDispatchNotCalled, publishCodeDispatch, readCodeDispatchInput,
@@ -73,7 +75,7 @@ export interface CodeSendDispatcherDeps {
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
   };
-  clientHub: {
+  clientHub: Partial<Pick<ClientHub, 'sendCodeAttentionChanged'>> & {
     broadcastToRole(role: 'owner', type: string, payload: unknown): void;
   };
   logger: DispatcherLogger;
@@ -608,7 +610,11 @@ export class CodeSendDispatcher {
             [sessionId, item.client_msg_id, EXPIRED_DISPATCH_RECEIPT]);
             await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content)
               VALUES ($1, 'system', '主力电脑未确认收到直发任务，执行结果未知。请检查本地改动后恢复会话。')`, [sessionId]);
-            return { interrupted: true } as const;
+            const pending = await invalidatePendingAttentionSources(tx, sessionId, 'offline');
+            const run = await recordRunAttention(tx, sessionId, 'disconnected', {
+              dispatchSeq: input.dispatch_seq, runId: slot.active_run_id,
+            });
+            return { interrupted: true, attention: mergeAttentionChanges(pending, run) } as const;
           }
           if (connection?.receiptStoreId && connection.nodeId === slot.worker_node_id &&
               connection.receiptStoreId === input.dispatch_receipt_store_id) return { seq: String(input.dispatch_seq) };
@@ -623,9 +629,10 @@ export class CodeSendDispatcher {
             this.logger.warn({ sessionId, err: error }, '直发回执查询待续');
           }
         }
-        return query && 'interrupted' in query;
+        return query && 'interrupted' in query ? query : null;
       }).then(async (interrupted) => {
         if (!interrupted) return;
+        publishAttentionChange(this.clientHub, interrupted.attention);
         this.clientHub.broadcastToRole('owner', 'code.session.status', { sessionId, status: 'interrupted_offline' });
         await this.onDispatchInterrupted?.(sessionId, item.client_msg_id);
       });

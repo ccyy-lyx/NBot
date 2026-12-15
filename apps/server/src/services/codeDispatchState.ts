@@ -1,4 +1,7 @@
 import type { DbContext, DbTx } from '../db/index.js';
+import {
+  invalidatePendingAttentionSources, mergeAttentionChanges, recordRunAttention, settlePendingAttention, type AttentionChange,
+} from './codeAttention.js';
 
 const sessionGates = new WeakMap<DbContext, Map<string, Promise<void>>>();
 
@@ -44,6 +47,7 @@ interface CodeDispatchTransport {
   captureCodeDispatchConnection?(): CodeDispatchConnection | null;
   captureCodeControlConnection?(): CodeDispatchConnection | null;
   sendToWorker(type: string, payload: Record<string, unknown>): void;
+  publishCodeAttention?(change: AttentionChange | undefined): void;
 }
 
 function captureCodeControlConnection(worker: CodeDispatchTransport): CodeDispatchConnection | null {
@@ -242,7 +246,7 @@ export async function recordCodeDispatchInvoked(
 export async function markCodeDispatchNotCalled(
   tx: DbTx, sessionId: string, clientMsgId: string, seq: string, stopEpoch: string, canRetry: boolean,
   replaced?: Pick<CodeDispatchSlot, 'active_dispatch_seq' | 'active_dispatch_client_msg_id' | 'active_run_id'>
-): Promise<void> {
+): Promise<AttentionChange | undefined> {
   const [changed] = await tx.query<{ id: string }>(
     `UPDATE code_messages SET dispatch_transport_state = 'not_called', dispatch_changed_at = NOW(),
             dispatch_close_reason = CASE WHEN $5 THEN NULL ELSE 'canceled' END
@@ -253,16 +257,23 @@ export async function markCodeDispatchNotCalled(
   if (!changed) return;
   // B 尚未调用传输，Worker 也就没有机会用 B 接替 A。保留 A 的封口并单独要求本机确认退出。
   if (replaced && (replaced.active_run_id || replaced.active_dispatch_seq != null || replaced.active_dispatch_client_msg_id)) {
-    await tx.query(
+    const [interrupted] = await tx.query(
       `UPDATE code_sessions SET active_dispatch_seq = NULL, active_dispatch_client_msg_id = NULL, active_run_id = NULL,
               status = 'interrupted_offline', dispatch_stop_epoch = $4::bigint + 1, dispatch_stop_run_id = $5,
               legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()), recovery_batch = recovery_batch + 1,
               recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
               updated_at = NOW()
         WHERE id = $1 AND active_dispatch_client_msg_id = $2 AND active_dispatch_seq = $3
-          AND COALESCE(dispatch_stop_epoch, 0) = $4 AND active_run_id IS NULL`,
+          AND COALESCE(dispatch_stop_epoch, 0) = $4 AND active_run_id IS NULL RETURNING id`,
       [sessionId, clientMsgId, seq, stopEpoch, replaced.active_run_id]
     );
+    if (interrupted) {
+      const pending = await invalidatePendingAttentionSources(tx, sessionId, 'offline');
+      const run = await recordRunAttention(tx, sessionId, 'disconnected', {
+        dispatchSeq: replaced.active_dispatch_seq, runId: replaced.active_run_id,
+      });
+      return mergeAttentionChanges(pending, run);
+    }
     return;
   }
   await tx.query(
@@ -297,12 +308,13 @@ export interface CodeStopResult {
   abortedApprovalIds: string[];
   closedQuestionIds: string[];
   canceledQueue: Array<{ id: string; client_msg_id: string; run_id: string | null; error: string }>;
+  attention?: AttentionChange;
 }
 
 /** 父停止与被取消批次一起提交。每个子会话随后单独取锁，重启也能按原记录继续收口。 */
 export async function writeCodeStopWithCascade(tx: DbTx, sessionId: string, force: boolean) {
-  const stop = await writeCodeDispatchStop(tx, sessionId, force);
-  if (!stop) return null;
+  if (!await lockCodeDispatchSlot(tx, sessionId)) return null;
+  // 子任务取消也会锁账号版本。先锁子任务行，再结清收件箱，保持同一锁序。
   const targets = await tx.query<{ id: string }>(
     `WITH RECURSIVE tree AS (
        SELECT id FROM code_sessions WHERE id = $1
@@ -316,10 +328,12 @@ export async function writeCodeStopWithCascade(tx: DbTx, sessionId: string, forc
           updated_at=NOW() FROM targets t
        WHERE r.id=t.id RETURNING r.id`, [sessionId, PENDING_SUBAGENT_STOP, PENDING_DIRECT_SUBAGENT_STOP]
   );
-  return { ...stop, canceledRunIds: targets.map((target) => target.id) };
+  const stop = await writeCodeDispatchStop(tx, sessionId, force);
+  return stop && { ...stop, canceledRunIds: targets.map((target) => target.id) };
 }
 
-export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: boolean, requireWorkerAck = false): Promise<CodeStopResult | null> {
+export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: boolean,
+  requireWorkerAck = false, projectsBeingRemoved = false): Promise<CodeStopResult | null> {
   const slot = await lockCodeDispatchSlot(tx, sessionId);
   if (!slot) return null;
   const alreadyPending = codeStopPending(slot);
@@ -371,14 +385,25 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
   const questions = await tx.query<{ id: string }>(`UPDATE code_questions SET status = 'closed',
       closed_reason = '会话已中止，提问失效', answered_at = NOW()
     WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [sessionId]);
+  const abortedApprovalIds = approvals.map(({ id }) => id);
+  const closedQuestionIds = questions.map(({ id }) => id);
+  // 撤权会在同一事务级联删除事件，账号版本在整个项目处理结束后统一推进。
+  let attention;
+  if (!projectsBeingRemoved) {
+    const pending = await settlePendingAttention(tx, sessionId, { approvalIds: abortedApprovalIds, questionIds: closedQuestionIds }, 'source_invalid');
+    const run = !alreadyPending ? await recordRunAttention(tx, sessionId, 'aborted', {
+      dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+    }) : undefined;
+    attention = mergeAttentionChanges(pending, run);
+  }
   return { sessionId, epoch, runId, stopRequestedAt: updated.stop_requested_at, needsAck,
-    workerNodeId: slot.worker_node_id, canceledQueue, abortedApprovalIds: approvals.map(({ id }) => id),
-    closedQuestionIds: questions.map(({ id }) => id) };
+    workerNodeId: slot.worker_node_id, canceledQueue, abortedApprovalIds, closedQuestionIds, attention };
 }
 
 export function sendCodeDispatchStop(
-  worker: CodeDispatchTransport, result: Pick<CodeStopResult, 'sessionId' | 'epoch' | 'runId' | 'workerNodeId'>
+  worker: CodeDispatchTransport, result: Pick<CodeStopResult, 'sessionId' | 'epoch' | 'runId' | 'workerNodeId' | 'attention'>
 ): void {
+  if (result.attention) worker.publishCodeAttention?.(result.attention);
   const connection = captureCodeControlConnection(worker);
   if (!connection || connection.nodeId !== result.workerNodeId) return;
   try {

@@ -62,7 +62,8 @@ import {
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
-import { recordPendingAttention, settlePendingAttention } from '../services/codeAttention.js';
+import { archiveAttention, invalidateAttentionVisibility, recordPendingAttention, settlePendingAttention } from '../services/codeAttention.js';
+import type { ClientHub } from '../ws/clientHub.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
   abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
@@ -1063,18 +1064,21 @@ export function registerCodeRoutes(
                 EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id=s.id AND a.status='pending') OR
                 EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id=s.id AND q.status='pending')) ORDER BY s.id`, [id]);
               for (const { id: sessionId, recovered } of active) {
-                const stop = await writeCodeDispatchStop(tx, sessionId, true, recovered);
+                const stop = await writeCodeDispatchStop(tx, sessionId, true, recovered, true);
                 if (stop) stopped.push(stop);
               }
               const [deleted] = await tx.query('DELETE FROM authorized_projects WHERE id=$1 RETURNING id', [id]);
-              if (deleted) await recordProjectRevocation(tx, nodeId, {
+              const attention = deleted ? await recordProjectRevocation(tx, nodeId, {
                 projectId: id,
                 stops: stopped.filter(({ needsAck }) => needsAck).map(({ sessionId, epoch, runId, needsAck }) => ({ sessionId, stopEpoch: epoch, runId, needsAck })),
-              });
-              return stopped;
+              }) : undefined;
+              return { stopped, attention };
             });
           });
-          if (result) return result;
+          if (result) {
+            workerHub.publishCodeAttention(result.attention);
+            return result.stopped;
+          }
         }
       };
       const { stopped, confirmed } = await withCodeSessionDispatch(dbContext, `project:${id}`, () =>
@@ -1967,6 +1971,8 @@ export function registerCodeRoutes(
     db: dbContext,
     workerHub,
     clientHub: {
+      sendCodeAttentionChanged: (...[ownerId, payload]: Parameters<ClientHub['sendCodeAttentionChanged']>) =>
+        workerHub.publishCodeAttention({ ...payload, ownerId }),
       broadcastToRole: (
         _role: 'owner',
         type: string,
@@ -2051,7 +2057,7 @@ export function registerCodeRoutes(
       UuidSchema.parse(id);
       const actor = request.authUser!.id;
 
-      await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
+      const attention = await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
         const session = await lockCodeDispatchSlot(tx, id);
         if (!session) {
           throw new AppError({
@@ -2072,7 +2078,7 @@ export function registerCodeRoutes(
         }
         if (session.archived_at) return;
         await tx.query(
-          `UPDATE code_sessions SET archived_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          `UPDATE code_sessions SET archived_at = NOW(), attention_archived_through_at = NOW(), updated_at = NOW() WHERE id = $1`,
           [id]
         );
         await tx.query(
@@ -2093,7 +2099,9 @@ export function registerCodeRoutes(
             }),
           ]
         );
+        return archiveAttention(tx, id);
       }));
+      workerHub.publishCodeAttention(attention);
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
@@ -2125,13 +2133,13 @@ export function registerCodeRoutes(
       UuidSchema.parse(id);
       const actor = request.authUser!.id;
 
-      await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
+      const attention = await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
         const rows = await tx.query<LifecycleSessionRow>(
           `SELECT s.id, s.project_id, p.worker_node_id, s.title, s.agent_id,
                   s.status, s.archived_at
            FROM code_sessions s
            JOIN authorized_projects p ON p.id = s.project_id
-          WHERE s.id = $1`,
+          WHERE s.id = $1 FOR UPDATE OF s`,
           [id]
         );
         const session = rows[0];
@@ -2145,7 +2153,8 @@ export function registerCodeRoutes(
         }
         if (!session.archived_at) return;
         await tx.query(
-          `UPDATE code_sessions SET archived_at = NULL, updated_at = NOW() WHERE id = $1`,
+          `UPDATE code_sessions SET archived_at = NULL, attention_archived_through_at = GREATEST(attention_archived_through_at, NOW()),
+            updated_at = NOW() WHERE id = $1`,
           [id]
         );
         await tx.query(
@@ -2166,7 +2175,9 @@ export function registerCodeRoutes(
             }),
           ]
         );
+        return invalidateAttentionVisibility(tx);
       }));
+      workerHub.publishCodeAttention(attention);
 
       const loaded = await dbContext.query<SessionJoinedRow & Record<string, unknown>>(
         `SELECT s.id, s.project_id, p.worker_node_id, p.name AS project_name, COALESCE(NULLIF(s.worktree_path, ''), p.abs_path) AS project_abs_path,
@@ -2217,7 +2228,7 @@ export function registerCodeRoutes(
              ) SELECT id FROM subtree ORDER BY id`, [id]
           );
           if (treeIds.length !== currentIds.length || treeIds.some((row, index) => row.id !== currentIds[index]?.id)) return false;
-          await dbContext.withTransaction(async (tx) => {
+          return dbContext.withTransaction(async (tx) => {
         const rows = await tx.query<LifecycleSessionRow>(
           `SELECT s.id, s.project_id, p.worker_node_id, s.title, s.agent_id,
                   s.status, s.archived_at
@@ -2358,10 +2369,13 @@ export function registerCodeRoutes(
         for (const row of tree) {
           await tx.query(`DELETE FROM code_sessions WHERE id = $1`, [row.id]);
         }
+            return { attention: await invalidateAttentionVisibility(tx) };
           });
-          return true;
         });
-        if (committed) break;
+        if (committed) {
+          workerHub.publishCodeAttention(committed.attention);
+          break;
+        }
       }
 
       workerHub.broadcastToOwner('code.session.deleted', { sessionId: id });
@@ -3828,10 +3842,11 @@ export function registerCodeRoutes(
           });
           workerHub.clearCodeSessionBuffers(id);
           if (captureCodeDispatchConnection(workerHub)?.identity !== connection.identity) {
-            await dbContext.withTransaction(async (tx) => {
+            const attention = await dbContext.withTransaction(async (tx) => {
               await lockCodeDispatchSlot(tx, id);
-              await markCodeDispatchNotCalled(tx, id, body.clientMsgId, published.seq, stopEpoch, false, published.replaced);
+              return markCodeDispatchNotCalled(tx, id, body.clientMsgId, published.seq, stopEpoch, false, published.replaced);
             });
+            workerHub.publishCodeAttention(attention);
             throw directDispatchBusy(id);
           }
           workerHub.sendToWorker('code.run_turn', published.frame);
@@ -4576,12 +4591,12 @@ export function registerCodeRoutes(
         message: `Question ${id} not found`, userMessage: '未找到该提问' });
       if (!target) throw missing();
       const sessionId = target.code_session_id;
-      const inQuestionSession = async <T>(work: (tx: DbTx, slot: CodeDispatchSlot) => Promise<T>, reason: 'source_resolved' | 'source_invalid') => {
+      const inQuestionSession = async <T>(work: (tx: DbTx, slot: CodeDispatchSlot) => Promise<T[]>, reason: 'source_resolved' | 'source_invalid') => {
         const { data, attention } = await withCodeSessionDispatch(dbContext, sessionId, () => dbContext.withTransaction(async (tx) => {
           const slot = await lockCodeDispatchSlot(tx, sessionId);
           if (!slot) throw missing();
           const data = await work(tx, slot);
-          const attention = await settlePendingAttention(tx, sessionId, [id], reason);
+          const attention = data.length ? await settlePendingAttention(tx, sessionId, { questionIds: [id] }, reason) : undefined;
           return { data, attention };
         }));
         workerHub.publishCodeAttention(attention);
@@ -4599,7 +4614,7 @@ export function registerCodeRoutes(
           if (slot.status === 'interrupted_offline' || slot.status === 'aborted') {
             await tx.query(`UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
               WHERE id = $1`, [id, '会话已中断或中止，提问失效']);
-            return { attention: await settlePendingAttention(tx, sessionId, [id], 'source_invalid') };
+            return { attention: await settlePendingAttention(tx, sessionId, { questionIds: [id] }, 'source_invalid') };
           }
           return { row };
         });
@@ -4607,11 +4622,15 @@ export function registerCodeRoutes(
           workerHub.publishCodeAttention(question.attention);
           return null;
         }
-        // 发送时仍持有 G，等待回复时释放 G，允许停止和入站帧继续处理。
+        // Worker 可在答复确认后立即发送终态。标记在途答复，终态不能先于成功答复关闭同一条提问。
+        const finish = workerHub.beginQuestionAnswer(sessionId, id);
+        if (!finish) throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
+          message: 'Question answer already in progress', userMessage: '正在提交该提问的回答，请刷新后再试' });
+        // 发送时持有会话门，等待回复时释放，允许停止和入站帧继续处理。
         const reply = workerHub.callWorkerRpc('code.answer_question', {
           sessionId, reqId: question.row.req_id, answers: body.answers,
         });
-        return { reply };
+        return { reply, finish };
       });
       if (!started) {
         throw new AppError({
@@ -4622,27 +4641,31 @@ export function registerCodeRoutes(
         });
       }
 
+      let updated: CodeQuestionRow | undefined;
       try {
-        await started.reply;
-      } catch (err) {
-        if (!(err instanceof WorkerRpcRejection)) throw err;
-        await inQuestionSession((tx) => tx.query(
+        try {
+          await started.reply;
+        } catch (err) {
+          await inQuestionSession((tx, slot) => {
+            const rejected = err instanceof WorkerRpcRejection;
+            if (!rejected && ['running', 'waiting_approval', 'waiting_question'].includes(slot.status)) return Promise.resolve([]);
+            return tx.query(`UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
+              WHERE id = $1 AND status = 'pending' RETURNING id`,
+            [id, rejected ? redactSensitiveText(err.message).slice(0, 1000) : '运行已结束，提问失效']);
+          }, 'source_invalid');
+          throw err;
+        }
+        [updated] = await inQuestionSession((tx) => tx.query<CodeQuestionRow>(
           `UPDATE code_questions
-           SET status = 'closed', closed_reason = $2, answered_at = NOW()
-           WHERE id = $1 AND status = 'pending'`,
-          [id, err instanceof Error ? redactSensitiveText(err.message).slice(0, 1000) : '回答失败']
-        ), 'source_invalid');
-        throw err;
+           SET status = 'answered', answers_json = $2::jsonb, answered_at = NOW()
+           WHERE id = $1 AND status = 'pending'
+           RETURNING id, code_session_id, req_id, title, questions_json, response_mode,
+                     status, answers_json, closed_reason, created_at, answered_at`,
+          [id, JSON.stringify(body.answers)]
+        ), 'source_resolved');
+      } finally {
+        started.finish();
       }
-
-      const [updated] = await inQuestionSession((tx) => tx.query<CodeQuestionRow>(
-        `UPDATE code_questions
-         SET status = 'answered', answers_json = $2::jsonb, answered_at = NOW()
-         WHERE id = $1 AND status = 'pending'
-         RETURNING id, code_session_id, req_id, title, questions_json, response_mode,
-                   status, answers_json, closed_reason, created_at, answered_at`,
-        [id, JSON.stringify(body.answers)]
-      ), 'source_resolved');
       if (!updated) throw new AppError({ statusCode: 409, code: ErrorCode.ALREADY_RESOLVED,
         message: `Question ${id} no longer pending`, userMessage: '该提问已处理或已关闭，请刷新页面' });
       const dto = toQuestionDto(updated);

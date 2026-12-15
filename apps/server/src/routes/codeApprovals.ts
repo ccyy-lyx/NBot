@@ -7,7 +7,10 @@
  * 4) 提供备用外部提醒通道（ntfy/飞书/企微/通用 Webhook）加密配置与脱敏回显。
  */
 import type { FastifyInstance } from 'fastify';
-import { publishAttentionChange, recordPendingAttention, settlePendingAttention } from '../services/codeAttention.js';
+import {
+  invalidatePendingAttentionSources, mergeAttentionChanges, publishAttentionChange, recordPendingAttention, recordRunAttention,
+  settlePendingAttention,
+} from '../services/codeAttention.js';
 import {
   buildApprovalMatchKey,
   CodeApprovalDecisionReqSchema,
@@ -230,7 +233,8 @@ export function registerCodeApprovalRoutes(
            RETURNING id, code_session_id`,
           [sessionId, '会话已中止，提问失效']
         );
-        const attention = await settlePendingAttention(tx, sessionId, [...cancelled, ...closedQuestions].map(({ id }) => id), 'source_invalid');
+        const attention = await settlePendingAttention(tx, sessionId,
+          { approvalIds: cancelled.map(({ id }) => id), questionIds: closedQuestions.map(({ id }) => id) }, 'source_invalid');
         return { cancelled, closedQuestions, attention };
       }
     ));
@@ -630,8 +634,7 @@ export function registerCodeApprovalRoutes(
               );
             }
           }
-          const attention = await settlePendingAttention(tx, row.code_session_id,
-            [id, ...(stop?.abortedApprovalIds ?? []), ...(stop?.closedQuestionIds ?? [])], 'source_resolved');
+          const attention = stop ? undefined : await settlePendingAttention(tx, row.code_session_id, { approvalIds: [id] }, 'source_resolved');
           return { row, stop, attention };
         });
         publishAttentionChange(clientHub, result.attention);
@@ -662,7 +665,12 @@ export function registerCodeApprovalRoutes(
                   legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
                   recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
                   recovery_batch = recovery_batch + 1, updated_at = NOW() WHERE id = $1`, [result.row.code_session_id, epoch, runId]);
-              return { sessionId: result.row.code_session_id, epoch, runId, workerNodeId: slot.worker_node_id };
+              const pending = await invalidatePendingAttentionSources(tx, result.row.code_session_id, 'offline');
+              const run = await recordRunAttention(tx, result.row.code_session_id, 'disconnected', {
+                dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+              });
+              return { sessionId: result.row.code_session_id, epoch, runId, workerNodeId: slot.worker_node_id,
+                attention: mergeAttentionChanges(pending, run) };
             });
             if (interruptedStop) sendCodeDispatchStop(workerHub, interruptedStop);
           }

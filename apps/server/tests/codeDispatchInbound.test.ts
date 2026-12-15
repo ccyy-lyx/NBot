@@ -946,7 +946,12 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
       }
       await vi.waitFor(async () => expect(await h.db.query(`SELECT dispatch_stop_ack_epoch::text AS ack FROM code_sessions WHERE id=$1`, [sessionId]))
         .toEqual([{ ack: '1' }]), { timeout: 5000 });
-      expect((await h.post(`sessions/${sessionId}/recovery/retry`)).json().data.status).toBe('recovered');
+      // 停止确认会触发自动恢复，手动重试也可能与该批次重叠。等待已提交终态再核对发送次数。
+      const retried = await h.post(`sessions/${sessionId}/recovery/retry`);
+      expect(retried.statusCode).toBe(200);
+      expect(['recovering', 'recovered']).toContain(retried.json().data.status);
+      await vi.waitFor(async () => expect(await h.db.query('SELECT recovery_status FROM code_sessions WHERE id=$1', [sessionId]))
+        .toEqual([{ recovery_status: 'recovered' }]), { timeout: 5000 });
       expect(rpcCount()).toBe(2);
     } finally {
       await h.close();

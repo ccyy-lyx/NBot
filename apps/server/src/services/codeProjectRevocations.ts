@@ -1,4 +1,5 @@
 import type { DbTx } from '../db/index.js';
+import { invalidateAttentionVisibility } from './codeAttention.js';
 
 /** 安装级撤权记录在项目与会话级联删除后继续存在。仅 Hub 的控制通道读取。 */
 export const PROJECT_REVOCATIONS_KEY = 'pendingCodeProjectRevocations';
@@ -11,10 +12,11 @@ export interface CodeProjectRevocation {
   directoriesApplied?: boolean;
 }
 
-export async function recordProjectRevocation(tx: DbTx, nodeId: string, revocation: CodeProjectRevocation): Promise<void> {
+export async function recordProjectRevocation(tx: DbTx, nodeId: string, revocation: CodeProjectRevocation) {
   await tx.query(`UPDATE worker_nodes SET agents_status = jsonb_set(agents_status, '{${PROJECT_REVOCATIONS_KEY}}',
     COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}', '{}'::jsonb) || jsonb_build_object($2::text,$3::jsonb)) WHERE id=$1`,
   [nodeId, revocation.projectId, JSON.stringify(revocation)]);
+  return invalidateAttentionVisibility(tx);
 }
 
 export async function listProjectRevocations(db: DbTx, nodeId: string): Promise<CodeProjectRevocation[]> {

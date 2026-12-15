@@ -7,7 +7,10 @@
  *    并仅向 role==='owner' 推送 worker.status / code.stream / code.approval.* 事件（严禁向普通家人暴露）。
  */
 import crypto from 'node:crypto';
-import { publishAttentionChange, settlePendingAttention } from '../services/codeAttention.js';
+import {
+  invalidatePendingAttentionSources, mergeAttentionChanges, publishAttentionChange, recordRunAttention, resolveRunAttention,
+  settlePendingAttention,
+} from '../services/codeAttention.js';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
 import {
@@ -505,6 +508,19 @@ export function buildDefaultAgentsStatus(
 export class WorkerRpcRejection extends Error {}
 
 export class WorkerHub {
+  private readonly answeringQuestions = new Map<string, Set<string>>();
+
+  public beginQuestionAnswer(sessionId: string, id: string): (() => void) | undefined {
+    const active = this.answeringQuestions.get(sessionId) ?? new Set<string>();
+    if (active.has(id)) return;
+    active.add(id);
+    this.answeringQuestions.set(sessionId, active);
+    return () => {
+      active.delete(id);
+      if (!active.size) this.answeringQuestions.delete(sessionId);
+    };
+  }
+
   public publishCodeAttention(change: Parameters<typeof publishAttentionChange>[1]): void {
     publishAttentionChange(this.clientHub, change);
   }
@@ -1299,7 +1315,7 @@ export class WorkerHub {
           AND s.status IN ('running', 'waiting_approval', 'waiting_question')`, [nodeId]
     );
     for (const { id } of historical) {
-      await withCodeSessionDispatch(this.dbContext, id, () => this.dbContext.withTransaction(async (tx) => {
+      const attention = await withCodeSessionDispatch(this.dbContext, id, () => this.dbContext.withTransaction(async (tx) => {
         const slot = await this.lockDispatchSession(tx, id, socket);
         if (!slot || slot.active_dispatch_client_msg_id || !ACTIVE_CODE_STATUSES.has(slot.status)) return;
         const run = slot.active_run_id ? await this.lockDispatchRun(tx, id, slot.active_run_id) : undefined;
@@ -1319,7 +1335,13 @@ export class WorkerHub {
         );
         await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, 'system', $2)`,
           [id, OFFLINE_INTERRUPT_NOTICE]);
+        const pending = await invalidatePendingAttentionSources(tx, id, 'offline');
+        const interrupted = await recordRunAttention(tx, id, 'disconnected', {
+          dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+        });
+        return mergeAttentionChanges(pending, interrupted);
       }));
+      this.publishCodeAttention(attention);
     }
   }
 
@@ -1608,7 +1630,10 @@ export class WorkerHub {
             `UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
               WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [row.id, '主力电脑离线，提问失效']
           );
-          const attention = await settlePendingAttention(tx, row.id, [...approvals, ...questions].map(({ id }) => id), 'source_invalid');
+          const pending = await settlePendingAttention(tx, row.id,
+            { approvalIds: approvals.map(({ id }) => id), questionIds: questions.map(({ id }) => id) }, 'source_invalid');
+          const run = await recordRunAttention(tx, row.id, 'disconnected', { dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id });
+          const attention = mergeAttentionChanges(pending, run);
           return { approvals, questions, attention };
         }));
         if (!result) continue;
@@ -2067,10 +2092,11 @@ export class WorkerHub {
         );
         terminalMessageId = message?.id ?? null;
       }
+      let terminalSource = false;
       if (runId) {
         const currentTool = kind === 'tool_call' && typeof safeToolMeta?.name === 'string'
           ? safeToolMeta.name.slice(0, 512) : null;
-        await tx.query(
+        const [appliedRun] = await tx.query(
           `INSERT INTO code_turn_runs
             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, current_tool,
              ended_at, dispatch_seq, terminal_seq, terminal_message_id)
@@ -2083,10 +2109,11 @@ export class WorkerHub {
              ended_at = COALESCE(code_turn_runs.ended_at, EXCLUDED.ended_at),
              terminal_seq = COALESCE(code_turn_runs.terminal_seq, EXCLUDED.terminal_seq),
              terminal_message_id = COALESCE(code_turn_runs.terminal_message_id, EXCLUDED.terminal_message_id)
-           WHERE code_turn_runs.status IN ('running', 'waiting_approval', 'waiting_question')`,
+           WHERE code_turn_runs.status IN ('running', 'waiting_approval', 'waiting_question') RETURNING id`,
           [sessionId, session.worker_node_id, runId, appliedClientMsgId, runStatus, seq,
             currentTool, isTerminal, appliedDispatchSeq, terminalMessageId]
         );
+        terminalSource = isTerminal && Boolean(appliedRun);
       }
       let confirmed = false;
       if (isTerminal) {
@@ -2153,6 +2180,16 @@ export class WorkerHub {
             : null,
         ]
       );
+      let attention;
+      if (terminalSource) {
+        const pending = await invalidatePendingAttentionSources(tx, sessionId, 'terminal', [...(this.answeringQuestions.get(sessionId) ?? [])]);
+        const recovered = runStatus === 'done'
+          ? await resolveRunAttention(tx, sessionId, appliedDispatchSeq, 'newer_success', runId) : undefined;
+        const run = await recordRunAttention(tx, sessionId,
+          runStatus === 'done' ? 'root_completed' : runStatus === 'aborted' ? 'aborted' : 'failed',
+          { dispatchSeq: appliedDispatchSeq, runId });
+        attention = mergeAttentionChanges(pending, recovered, run);
+      }
 
       // M1 S22：长输出完整内容只存引用；文件在 Worker 本地，Hub 不存大文本。
       const artifactMeta =
@@ -2195,7 +2232,7 @@ export class WorkerHub {
       }
 
       return { seq: Number(seq), terminalSeq: seq, inserted: true as const, terminalApplied, queueItem,
-        clientMsgId: appliedClientMsgId, buf, capped, finalCapped, finalText, contentKind, effectiveOffset, confirmed };
+        clientMsgId: appliedClientMsgId, buf, capped, finalCapped, finalText, contentKind, effectiveOffset, confirmed, attention };
     });
 
     if (!persisted) return;
@@ -2207,6 +2244,7 @@ export class WorkerHub {
       this.sendStreamAck(sessionId, eventId, persisted.seq, socket);
       return;
     }
+    this.publishCodeAttention(persisted.attention);
     const { capped, finalCapped, finalText, contentKind, effectiveOffset } = persisted;
     if (!priorBuffer) this.clearCodeSessionBuffers(sessionId);
     if (persisted.terminalApplied) this.clearTurnBuffer(bufferKey);
@@ -2589,8 +2627,13 @@ export class WorkerHub {
       } else if (canBind && !slot.active_run_id) {
         await tx.query('UPDATE code_sessions SET active_run_id = $2, updated_at = NOW() WHERE id = $1', [sessionId, runId]);
       }
-      return { itemId, interrupted, retired: !canBind };
+      const pending = interrupted ? await invalidatePendingAttentionSources(tx, sessionId, 'offline') : undefined;
+      const runAttention = interrupted ? await recordRunAttention(tx, sessionId, 'disconnected', {
+        dispatchSeq: modern ? input.dispatch_seq : null, runId,
+      }) : undefined;
+      return { itemId, interrupted, retired: !canBind, attention: mergeAttentionChanges(pending, runAttention) };
     }));
+    this.publishCodeAttention(result?.attention);
     if (result?.itemId) this.broadcastQueueSent(sessionId, result.itemId, clientMsgId, runId);
     if (result?.interrupted) {
       this.clearTurnBuffer(`${sessionId}:${runId}`);
@@ -2645,8 +2688,13 @@ export class WorkerHub {
       }
       await tx.query('INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, \'system\', $2)',
         [sessionId, reason]);
-      return { queueId: queue?.id, interrupted };
+      const pending = interrupted ? await invalidatePendingAttentionSources(tx, sessionId, 'offline') : undefined;
+      const run = interrupted ? await recordRunAttention(tx, sessionId, 'disconnected', {
+        dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+      }) : undefined;
+      return { queueId: queue?.id, interrupted, attention: mergeAttentionChanges(pending, run) };
     }));
+    this.publishCodeAttention(result?.attention);
     if (result?.queueId) this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
       sessionId, itemId: result.queueId, clientMsgId, status: 'canceled', error: reason,
     });
@@ -2768,7 +2816,7 @@ export class WorkerHub {
         WHERE worker_req_id = $1 AND code_session_id = $2 AND status = 'pending'
         RETURNING id, code_session_id`,
         [workerReqId, sessionId, reason]);
-      const attention = await settlePendingAttention(tx, sessionId, rows.map(({ id }) => id), 'source_invalid');
+      const attention = await settlePendingAttention(tx, sessionId, { approvalIds: rows.map(({ id }) => id) }, 'source_invalid');
       return { rows, attention };
     }));
     this.publishCodeAttention(result?.attention);

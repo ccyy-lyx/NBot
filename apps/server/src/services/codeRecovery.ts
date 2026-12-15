@@ -11,6 +11,8 @@
 import type { CodeRecoveryDto, CodeRecoveryStatus } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import { closeActiveCodeDispatch, hasPendingSubagentStop, RECOVERY_DISPATCH_KEY, recoveryTransport, withCodeSessionDispatch } from './codeDispatchState.js';
+import { publishAttentionChange, resolveRunAttention, type AttentionChange } from './codeAttention.js';
+import type { ClientHub } from '../ws/clientHub.js';
 import {
   buildCodeMcpServers,
   buildCodeRunTurnPayload,
@@ -40,7 +42,7 @@ export interface RecoveryWorkerHub {
   captureCodeDispatchConnection?(): { identity: object; nodeId: string; receiptStoreId?: string | null } | null;
 }
 
-export interface RecoveryClientHub {
+export interface RecoveryClientHub extends Partial<Pick<ClientHub, 'sendCodeAttentionChanged'>> {
   broadcastToRole(role: 'owner', type: string, payload: unknown): void;
 }
 
@@ -223,7 +225,7 @@ function finalizeRecovery(
   error: string | null,
   accountHash: string | null,
   confirmedNotStarted: boolean
-): Promise<{ dto: CodeRecoveryDto; applied: boolean }> {
+): Promise<{ dto: CodeRecoveryDto; applied: boolean; attention?: AttentionChange }> {
   const sessionId = claim.row.id;
   return withCodeSessionDispatch(deps.db, sessionId, () => deps.db.withTransaction(async (tx) => {
     const row = await loadRecoveryRow(tx, sessionId, true);
@@ -257,7 +259,8 @@ function finalizeRecovery(
         RETURNING id, recovery_status, recovery_error, recovery_account_hash, recovery_checked_at`,
       [sessionId, status, error, accountHash, confirmedNotStarted && !claim.previousMayHaveStarted]
     );
-    return { dto: toRecoveryDto(result), applied: true };
+    const attention = status === 'recovered' ? await resolveRunAttention(tx, sessionId, row.dispatch_seq, 'recovered') : undefined;
+    return { dto: toRecoveryDto(result), applied: true, attention };
   }));
 }
 
@@ -338,6 +341,7 @@ export async function recoverSession(
   }
   const status = outcome.status === 'recovered' ? 'recovered' : outcome.status === 'blocked' ? 'recovery_blocked' : 'recovery_failed';
   const result = await finalizeRecovery(deps, claimed, status, outcome.reason ?? null, outcome.accountHash ?? null, confirmedNotStarted);
+  publishAttentionChange(deps.clientHub, result.attention);
   if (result.applied) deps.clientHub.broadcastToRole('owner', 'code.recovery.updated', result.dto);
   if (result.applied && result.dto.status === 'recovered') await deps.onRecovered?.(sessionId);
   return result.dto;
