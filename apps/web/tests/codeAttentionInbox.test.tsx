@@ -41,6 +41,21 @@ it('keeps the read approval actionable from its original session', () => {
   fireEvent.click(within(dialog).getByRole('button', { name: /待审批/ }));
   expect(props.onOpenSession).toHaveBeenCalledWith(approval);
   expect(within(dialog).queryByRole('button', { name: '批准' })).toBeNull();
+  expect(within(dialog).queryByRole('button', { name: '标为已读' })).toBeNull();
+});
+
+it('offers a single read action for each visible unread pending and expanded activity', () => {
+  const unreadApproval = { ...approval, readAt: null };
+  const { props } = inbox({ pages: { pending: { ...empty, pending: [unreadApproval] },
+    recent: { ...empty, recent: [group] }, ignored: empty } });
+  const pending = screen.getByRole('button', { name: /待审批/ }).closest('li')!;
+  fireEvent.click(within(pending).getByRole('button', { name: '标为已读' }));
+  expect(props.state.update).toHaveBeenCalledWith({ id: approval.id, action: 'read' });
+  fireEvent.click(screen.getByRole('button', { name: /运行失败 · 2 条/ }));
+  const activity = screen.getByRole('button', { name: /^运行失败 Code 会话/ }).closest('li')!;
+  fireEvent.click(within(activity).getByRole('button', { name: '标为已读' }));
+  expect(props.state.update).toHaveBeenCalledWith({ id: failure.id, action: 'read' });
+  expect(props.onOpenSession).not.toHaveBeenCalled();
 });
 
 // M2-B：折叠数为来源数，展开可分页，忽略与撤销只针对一条来源。

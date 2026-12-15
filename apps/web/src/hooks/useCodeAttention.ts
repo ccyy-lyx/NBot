@@ -203,7 +203,7 @@ export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsS
     }
   };
 
-  const update = async (change: { quiet: boolean } | { id: string; action: 'ignore' | 'unignore' }) => {
+  const update = async (change: { quiet: boolean } | { id: string; action: 'read' | 'ignore' | 'unignore' }) => {
     const signal = scope.controller.signal;
     if (!ownerId || signal.aborted || scope.snapshot.busy) return;
     publish({ busy: 'quiet' in change ? 'quiet' : change.id, error: null });
@@ -217,7 +217,7 @@ export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsS
       await refresh();
     } catch (error) {
       if (signal.aborted) return;
-      if (settled(error) || missing(error)) await refresh();
+      if (stale(error) || settled(error) || missing(error)) await refresh();
       else handleFailure(error, '未能保存收件箱设置，请重试。');
     } finally {
       if (!signal.aborted) publish({ busy: null });

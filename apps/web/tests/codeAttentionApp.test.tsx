@@ -139,6 +139,30 @@ async function openInbox() {
   return screen.findByRole('dialog', { name: '需要你' });
 }
 
+it('marks only the selected approval read without leaving the list or resolving it', async () => {
+  const app = setup();
+  const dialog = await openInbox();
+  const approvalRow = (await within(dialog).findByRole('button', { name: /待审批/ })).closest('li')!;
+  fireEvent.click(within(approvalRow).getByRole('button', { name: '标为已读' }));
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+  await within(approvalRow).findByText(/已读 · 仍待处理/);
+  expect(within(approvalRow).queryByRole('button', { name: '标为已读' })).toBeNull();
+  expect(within(dialog).getByText('2 条待处理')).toBeInTheDocument();
+  expect(within(dialog).getByText('1 条未读')).toBeInTheDocument();
+  const questionRow = within(dialog).getByRole('button', { name: /待回答/ }).closest('li')!;
+  expect(within(questionRow).getByRole('button', { name: '标为已读' })).toBeInTheDocument();
+});
+
+it('refreshes a peer inbox after an attention change marks one approval read', async () => {
+  const app = setup();
+  const dialog = await openInbox();
+  await within(dialog).findByRole('button', { name: /待审批/ });
+  app.update(withPending([{ ...approval, readAt: occurredAt }, question], '9007199254740993'));
+  expect(await within(dialog).findByText(/已读 · 仍待处理/)).toBeInTheDocument();
+  expect(within(dialog).getByText('2 条待处理')).toBeInTheDocument();
+  expect(within(dialog).getByText('1 条未读')).toBeInTheDocument();
+});
+
 // M2-A：打开铃铛只读取。进入原会话标读，换端处理只移除对应事项。
 it('keeps read pending events until the corresponding source is resolved', async () => {
   const app = setup();

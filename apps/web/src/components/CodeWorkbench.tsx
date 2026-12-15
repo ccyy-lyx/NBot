@@ -97,10 +97,12 @@ export function CodeWorkbench({
   }
 
   // 保留原处理表单，将收件箱命中的那张卡排在同类事项的首位。
+  const visibleQueuedSends = queuedSends.map((item) => ({ ...item,
+    contextDelivery: contextView?.receipts[item.clientMsgId] ?? item.contextDelivery }));
   return <div ref={sourceRef} className="flex min-h-0 flex-1 flex-col">
-    <CodeRulesView.Provider value={contextView ? { ...contextView, queuedDeliveries: queuedSends, resubmissions: contextResubmissions,
+    <CodeRulesView.Provider value={contextView ? { ...contextView, queuedDeliveries: visibleQueuedSends, resubmissions: contextResubmissions,
       selectedWorkflowSkill: threadProps.selectedWorkflowSkill } : null}>
-      <CodeThread key={sessionId} {...threadProps} queuedSends={queuedSends}
+      <CodeThread key={sessionId} {...threadProps} queuedSends={visibleQueuedSends}
         approvals={approval ? prioritizeSource(threadProps.approvals, approval.id) : threadProps.approvals}
         questions={question && threadProps.questions ? prioritizeSource(threadProps.questions, question.id) : threadProps.questions}
       />

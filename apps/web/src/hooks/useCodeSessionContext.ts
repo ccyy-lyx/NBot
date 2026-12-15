@@ -174,7 +174,8 @@ export function useCodeSessionContext({ api, ownerId, sessionId, workdirAndSetti
         void refresh().then(() => {
           if (!isCurrent(controller.signal) || scope.view.denied || change.change !== 'delivery' || !change.clientMsgId) return;
           if (scope.view.data?.scopeKey === change.scopeKey) void refreshDelivery(change.clientMsgId, change.scopeKey);
-          else onQueueDeliveryChange?.(sessionId);
+          // 运输 sent 后的阻断会恢复活动队列；读取服务端快照以恢复入口。
+          onQueueDeliveryChange?.(sessionId);
         });
       } else if (event.type === 'worker.status' || event.type === 'ws.connected') void refresh();
     });

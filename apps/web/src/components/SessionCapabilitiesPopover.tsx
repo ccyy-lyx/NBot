@@ -445,8 +445,8 @@ function DeliveryStatus({ delivery }: { delivery: ContextDeliveryDto }) {
       {delivery.includedIds.length > 0 && <p>已注入 {delivery.includedIds.map(label).join('、')}</p>}
     </>}
     {state === 'pending' && <p style={muted}>已保存任务选择，正在等待送达确认。</p>}
-    {state === 'blocked' && <p>{reason === 'CONTEXT_SCOPE_CHANGED' ? '工作目录已变化，当前任务无法按原选择发出。' : '当前运行通道无法保证按选择排除。'} 若队列确认仍可取消，可取消后重新提交。</p>}
-    {state === 'unknown' && <p style={muted}>仍需核对原任务的送达结果，请稍后查看。</p>}
+    {state === 'blocked' && <p>{reason === 'CONTEXT_SCOPE_CHANGED' ? '工作目录已变化，当前任务无法按原选择发出。' : '当前运行通道无法保证按选择排除。'} 可尝试在队列中取消；确认取消后才能按当前选择重新提交。</p>}
+    {state === 'unknown' && <p style={muted}>送达结果尚未确认，请先核对原任务，暂不能取消后重新提交。</p>}
   </div>;
 }
 

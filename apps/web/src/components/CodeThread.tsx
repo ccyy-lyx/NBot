@@ -52,7 +52,7 @@ import {
 import { useIsCompactViewport } from '../hooks/useIsCompactViewport';
 import { useStreamFollow } from '../hooks/useStreamFollow';
 import type { NBotApiClient } from '../lib/api';
-import type { QueuedCodeSend } from '../lib/codeSendQueue';
+import type { ContextQueuedSend } from '../hooks/useCodeSendQueue';
 import type { CodeModelPreferencePatch } from '../lib/codeModelPreferences';
 import { normalizeLegacyEvents } from '../lib/codeEvents';
 import { deriveCodeTimelineItems } from '../lib/codeTimeline';
@@ -136,7 +136,7 @@ export interface CodeThreadProps {
   /** 中止/失败后重新发送上一条用户任务（不自动撤销已执行操作） */
   onRetryLast?: () => Promise<void> | void;
   /** S3：运行中默认排队，只有显式「打断并发送」才调用 onSend */
-  queuedSends?: QueuedCodeSend[];
+  queuedSends?: ContextQueuedSend[];
   onQueueSend?: (
     content: string,
     clientMsgId: string,
@@ -1456,7 +1456,8 @@ export function CodeThread({
                     )}
                     {item.status === 'queued' && item.serverManaged && (
                       <span style={{ color: 'var(--muted)' }}>
-                        等待派发…
+                        {item.contextDelivery?.state === 'blocked' ? '已阻断，可尝试取消' :
+                          item.contextDelivery?.state === 'unknown' ? '送达未确认，请先核对' : '等待派发…'}
                       </span>
                     )}
                     {item.status === 'failed' && (

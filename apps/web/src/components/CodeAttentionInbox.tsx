@@ -37,7 +37,7 @@ export function CodeAttentionInbox({ state, sessions, onClose, onOpenSession }: 
     const Icon = item.kind === 'approval' ? ShieldAlert : item.kind === 'question' ? HelpCircle
       : item.kind === 'root_completed' ? CheckCircle2 : AlertTriangle;
     return (
-      <li key={item.id} className="flex items-center gap-1 rounded-xl px-2" style={{ backgroundColor: 'var(--subtle-bg)' }}>
+      <li key={item.id} className="flex min-w-0 flex-wrap items-center gap-1 rounded-xl px-2" style={{ backgroundColor: 'var(--subtle-bg)' }}>
         <button type="button" onClick={() => onOpenSession(item)} className="flex flex-1 min-w-0 items-center gap-2 p-2 text-left cursor-pointer">
           <Icon size={16} className="shrink-0" aria-hidden />
           <span className="min-w-0">
@@ -48,6 +48,10 @@ export function CodeAttentionInbox({ state, sessions, onClose, onOpenSession }: 
             </span>
           </span>
         </button>
+        {!item.readAt && <button type="button" className={actionClass} disabled={disabled}
+          onClick={() => void update({ id: item.id, action: 'read' })}>
+          {busy === item.id ? '保存中…' : '标为已读'}
+        </button>}
         <button type="button" className={actionClass} disabled={disabled}
           onClick={() => void update({ id: item.id, action: item.ignoredAt ? 'unignore' : 'ignore' })}>
           {item.ignoredAt ? '撤销忽略' : '忽略'}
@@ -86,7 +90,7 @@ export function CodeAttentionInbox({ state, sessions, onClose, onOpenSession }: 
 
   return (
     <dialog ref={panel} aria-label="需要你" aria-modal="true"
-      className="fixed top-[max(1rem,env(safe-area-inset-top))] mx-auto my-0 w-[calc(100%-1.5rem)] max-w-2xl max-h-[88dvh] overflow-hidden rounded-2xl border shadow-2xl backdrop:bg-black/45"
+      className="fixed inset-x-0 top-[max(1rem,env(safe-area-inset-top))] mx-auto my-0 w-[calc(100%-1.5rem)] max-w-2xl max-h-[88dvh] overflow-hidden rounded-2xl border shadow-2xl backdrop:bg-black/45"
       style={{ backgroundColor: 'var(--card-bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
       onCancel={(event) => { event.preventDefault(); onClose(); }}
       onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>

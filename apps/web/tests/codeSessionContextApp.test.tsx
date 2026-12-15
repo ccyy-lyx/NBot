@@ -302,6 +302,109 @@ it('保留阻断队列，取消确认后才允许以新选择重提原任务和�
   expect(dialog.queryByRole('button', { name: '按当前选择重新排队' })).toBeNull();
 });
 
+it('已收运输回执的阻断队列由服务端确认取消后保留附件并使用新 ID 重提', async () => {
+  const app = setup();
+  const attachment: CodeAttachmentMetaDto = { id: 'blocked-file', name: '原附件.txt', mime: 'text/plain', size: 3 };
+  const receipt: ContextDeliveryDto = { clientMsgId: 'blocked-after-ack', state: 'blocked', effectiveExcludedIds: [skillId],
+    includedIds: [], deliveredAt: null, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' };
+  app.bySession.get(first.id)!.latestDelivery = receipt;
+  app.queue.push({ id: 'blocked-queue', sessionId: first.id, clientMsgId: receipt.clientMsgId, content: '运输后阻断任务',
+    workflowSkill: 'wf-review', attachments: [attachment], position: 1, status: 'queued', attempts: 1,
+    workerAckAt: now, runId: 'old-run', createdAt: now, contextDelivery: receipt });
+  await selectSession(first);
+  await userEvent.click(await screen.findByRole('button', { name: '删除排队任务 运输后阻断任务' }));
+  await waitFor(() => expect(app.records.some((r) => r.method === 'DELETE' && r.resource === 'send-queue/blocked-queue')).toBe(true));
+  const dialog = await openContext();
+  await userEvent.click(await dialog.findByRole('button', { name: '按当前选择重新排队' }));
+  await waitFor(() => expect(app.queue).toHaveLength(1));
+  const body = app.records.find((r) => r.method === 'POST' && r.resource === 'send-queue')?.body as CodeSendMessageReq;
+  expect(body).toMatchObject({ content: '运输后阻断任务', attachments: [attachment],
+    contextExclusion: { scopeKey: 'a'.repeat(64), prefsRevision: '0', onceExcludedIds: [] } });
+  expect(body.clientMsgId).not.toBe(receipt.clientMsgId);
+});
+
+it('在线端先收到 sent 运输状态后仍能看到后续恢复的阻断队列', async () => {
+  const app = setup();
+  const receipt: ContextDeliveryDto = { clientMsgId: 'live-ack', state: 'pending', effectiveExcludedIds: [skillId],
+    includedIds: [], deliveredAt: null, reason: null };
+  app.queue.push({ id: 'live-queue', sessionId: first.id, clientMsgId: receipt.clientMsgId, content: '在线运输后阻断',
+    workflowSkill: 'wf-review', attachments: [], position: 1, status: 'sending', attempts: 1,
+    workerAckAt: null, runId: 'live-run', createdAt: now, contextDelivery: receipt });
+  await selectSession(first);
+  await screen.findByText('在线运输后阻断');
+  app.publishQueue(first.id, receipt.clientMsgId, 'sent');
+  await waitFor(() => expect(screen.queryByText('在线运输后阻断')).toBeNull());
+  app.queue[0].status = 'queued';
+  app.queue[0].workerAckAt = now;
+  app.deliver(first.id, receipt.clientMsgId, 'blocked');
+  app.publishQueue(first.id, receipt.clientMsgId, 'queued');
+  expect(await screen.findByRole('button', { name: '删除排队任务 在线运输后阻断' })).toBeVisible();
+});
+
+it('重连对账先看到 sent 后仍以最新阻断活动队列恢复取消入口', async () => {
+  const app = setup();
+  const receipt: ContextDeliveryDto = { clientMsgId: 'resynced-ack', state: 'pending', effectiveExcludedIds: [skillId],
+    includedIds: [], deliveredAt: null, reason: null };
+  app.queue.push({ id: 'resynced-queue', sessionId: first.id, clientMsgId: receipt.clientMsgId, content: '对账后阻断',
+    workflowSkill: 'wf-review', attachments: [], position: 1, status: 'queued', attempts: 0,
+    createdAt: now, contextDelivery: receipt });
+  await selectSession(first);
+  await screen.findByRole('button', { name: '删除排队任务 对账后阻断' });
+  app.controls.override = (r) => r.method === 'GET' && r.resource === 'send-queue'
+    ? json({ items: [], statuses: { [receipt.clientMsgId]: { status: 'sent', error: null } } }) : undefined;
+  await userEvent.click(await screen.findByRole('button', { name: '本次加载' }));
+  app.publish(first.id, 'delivery', receipt.clientMsgId);
+  await waitFor(() => expect(screen.queryByRole('button', { name: '删除排队任务 对账后阻断' })).toBeNull());
+  app.controls.override = undefined;
+  app.queue[0].workerAckAt = now;
+  app.deliver(first.id, receipt.clientMsgId, 'blocked');
+  expect(await screen.findByRole('button', { name: '删除排队任务 对账后阻断' })).toBeVisible();
+});
+
+it('未知送达不调用取消接口且提示先对账', async () => {
+  const app = setup();
+  const receipt: ContextDeliveryDto = { clientMsgId: 'unknown-task', state: 'unknown', effectiveExcludedIds: [skillId],
+    includedIds: [], deliveredAt: null, reason: null };
+  app.bySession.get(first.id)!.latestDelivery = receipt;
+  app.queue.push({ id: 'unknown-queue', sessionId: first.id, clientMsgId: receipt.clientMsgId, content: '未知送达任务',
+    workflowSkill: 'wf-review', attachments: [], position: 1, status: 'queued', attempts: 1,
+    workerAckAt: now, runId: 'uncertain-run', createdAt: now, contextDelivery: receipt });
+  await selectSession(first);
+  await userEvent.click(await screen.findByRole('button', { name: '删除排队任务 未知送达任务' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('请先核对送达状态');
+  expect(app.records.filter((r) => r.method === 'DELETE')).toHaveLength(0);
+  expect(app.queue).toHaveLength(1);
+});
+
+it('服务端无法证明阻断任务未送达时拒绝取消和重提', async () => {
+  const app = setup();
+  const receipt: ContextDeliveryDto = { clientMsgId: 'unproven-blocked', state: 'blocked', effectiveExcludedIds: [skillId],
+    includedIds: [], deliveredAt: null, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' };
+  app.queue.push({ id: 'unproven-queue', sessionId: first.id, clientMsgId: receipt.clientMsgId, content: '缺少证明任务',
+    workflowSkill: 'wf-review', attachments: [], position: 1, status: 'queued', attempts: 1,
+    workerAckAt: now, runId: 'old-run', createdAt: now, contextDelivery: receipt });
+  app.controls.override = (r) => r.method === 'DELETE'
+    ? json({ deletedId: 'unproven-queue', deleted: false, status: 'queued', error: null }) : undefined;
+  await selectSession(first);
+  await userEvent.click(await screen.findByRole('button', { name: '删除排队任务 缺少证明任务' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('未确认取消');
+  expect(app.queue).toHaveLength(1);
+  const dialog = await openContext();
+  expect(dialog.queryByRole('button', { name: '按当前选择重新排队' })).toBeNull();
+});
+
+it('空排除携带范围和版本且无送达回执时普通发送仍成功', async () => {
+  const app = setup();
+  await selectSession(first);
+  app.makeIdle(first.id);
+  await submit('普通追问');
+  await waitFor(() => expect(app.records.find((r) => r.method === 'POST' && r.resource === 'messages')?.body).toMatchObject({
+    content: '普通追问', contextExclusion: { scopeKey: 'a'.repeat(64), prefsRevision: '0', onceExcludedIds: [] },
+  }));
+  const dialog = await openContext();
+  expect(await dialog.findByText('暂无送达记录')).toBeVisible();
+});
+
 // 主人可以取消多条尚未派发的任务，后一条不能覆盖先前保留的重提输入。
 it('逐条保留已经确认取消的任务供重提', async () => {
   const app = setup();
