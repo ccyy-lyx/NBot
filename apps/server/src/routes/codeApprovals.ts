@@ -7,6 +7,7 @@
  * 4) 提供备用外部提醒通道（ntfy/飞书/企微/通用 Webhook）加密配置与脱敏回显。
  */
 import type { FastifyInstance } from 'fastify';
+import { publishAttentionChange, recordPendingAttention, settlePendingAttention } from '../services/codeAttention.js';
 import {
   buildApprovalMatchKey,
   CodeApprovalDecisionReqSchema,
@@ -208,7 +209,7 @@ export function registerCodeApprovalRoutes(
       });
       return;
     }
-    const { cancelled, closedQuestions } = await withCodeSessionDispatch(dbContext, sessionId, () => dbContext.withTransaction(
+    const { cancelled, closedQuestions, attention } = await withCodeSessionDispatch(dbContext, sessionId, () => dbContext.withTransaction(
       async (tx) => {
         await lockCodeDispatchSlot(tx, sessionId);
         const cancelled = await tx.query<{ id: string }>(
@@ -229,10 +230,12 @@ export function registerCodeApprovalRoutes(
            RETURNING id, code_session_id`,
           [sessionId, '会话已中止，提问失效']
         );
-        return { cancelled, closedQuestions };
+        const attention = await settlePendingAttention(tx, sessionId, [...cancelled, ...closedQuestions].map(({ id }) => id), 'source_invalid');
+        return { cancelled, closedQuestions, attention };
       }
     ));
 
+    publishAttentionChange(clientHub, attention);
     const decidedAt = new Date().toISOString();
     for (const row of cancelled) {
       clientHub.broadcastToRole('owner', 'code.approval.resolved', {
@@ -309,7 +312,9 @@ export function registerCodeApprovalRoutes(
         `UPDATE code_sessions SET status = 'waiting_approval', updated_at = NOW() WHERE id = $1`,
         [req.sessionId]
       );
-      return rows[0];
+      const row = rows[0];
+      if (!row) return;
+      return { ...row, attention: await recordPendingAttention(tx, req.sessionId, 'approval', row.id) };
     });
 
     if (!inserted) return;
@@ -343,6 +348,7 @@ export function registerCodeApprovalRoutes(
     };
 
     return () => {
+      publishAttentionChange(clientHub, inserted.attention);
       clientHub.broadcastToRole('owner', 'code.approval.requested', { approval: dto });
       backupNotifier.notifyApprovalAsync({
         approvalId: dto.id,
@@ -624,8 +630,11 @@ export function registerCodeApprovalRoutes(
               );
             }
           }
-          return { row, stop };
+          const attention = await settlePendingAttention(tx, row.code_session_id,
+            [id, ...(stop?.abortedApprovalIds ?? []), ...(stop?.closedQuestionIds ?? [])], 'source_resolved');
+          return { row, stop, attention };
         });
+        publishAttentionChange(clientHub, result.attention);
         // 停止帧在 G 内、提交后发送。断线时保留停止版本等待重连对账。
         if (result.stop) sendCodeDispatchStop(workerHub, result.stop);
         try {

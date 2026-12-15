@@ -5,6 +5,7 @@
 import type { FastifyInstance } from 'fastify';
 import {
   ErrorCode,
+  type CodeAttentionChanged,
   type UserRole,
   type WsEvent,
   type WsRevokedPayload,
@@ -69,7 +70,17 @@ export class ClientHub {
     }
   }
 
-  /** 向一组指定用户推送事件（如会话成员同步） */
+  /** 仅向此主人账号的在线连接发送收件箱变更。 */
+  public sendCodeAttentionChanged(userId: string, payload: CodeAttentionChanged): void {
+    const frame = this.serializeEvent('code.attention.changed', payload);
+    for (const entry of this.connections) {
+      if (entry.userId === userId && entry.role === 'owner' && entry.socket.readyState === 1) {
+        entry.socket.send(frame);
+      }
+    }
+  }
+
+  /** 向一组用户推送事件（如成员同步） */
   public sendToUsers<T>(
     userIds: Iterable<string>,
     type: string,

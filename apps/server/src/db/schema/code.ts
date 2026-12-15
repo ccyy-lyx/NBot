@@ -6,12 +6,14 @@ import { sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
+  check,
   index,
   integer,
   jsonb,
   pgTable,
   text,
   timestamp,
+  unique,
   uniqueIndex,
   uuid,
   varchar,
@@ -82,6 +84,9 @@ export const codeSessions = pgTable('code_sessions', {
   effectivePermissionMode: varchar('effective_permission_mode', { length: 16 }),
   /** 软归档时间；null = 未归档，历史会话默认 null */
   archivedAt: timestamp('archived_at', { withTimezone: true }),
+  attentionArchivedThroughAt: timestamp('attention_archived_through_at', { withTimezone: true }),
+  attentionResolvedThroughSeq: bigint('attention_resolved_through_seq', { mode: 'bigint' }),
+  attentionResolvedThroughAt: timestamp('attention_resolved_through_at', { withTimezone: true }),
   /** M1 S15：用户请求停止的时间；15 秒内 UI 显示“正在停止” */
   stopRequestedAt: timestamp('stop_requested_at', { withTimezone: true }),
   /** O9：工作流三模式 / 联网三态 / 能力透视快照 */
@@ -133,6 +138,41 @@ export const codeSessions = pgTable('code_sessions', {
   index('idx_code_sessions_stop_unconfirmed').on(table.updatedAt, table.id)
     .where(sql`${table.dispatchStopEpoch} > COALESCE(${table.dispatchStopAckEpoch}, 0)`),
 ]);
+
+export const codeAttentionMeta = pgTable('code_attention_meta', {
+  singleton: boolean('singleton').primaryKey(),
+  forwardFrom: timestamp('forward_from', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [check('code_attention_meta_singleton_check', sql`${table.singleton}`)]);
+
+export const codeAttentionEvents = pgTable('code_attention_events', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  codeSessionId: uuid('code_session_id').notNull().references(() => codeSessions.id, { onDelete: 'cascade' }),
+  kind: varchar('kind', { length: 24 }).notNull(),
+  sourceKey: varchar('source_key', { length: 160 }).notNull(),
+  sourceId: uuid('source_id'),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  readAt: timestamp('read_at', { withTimezone: true }),
+  ignoredAt: timestamp('ignored_at', { withTimezone: true }),
+  settledAt: timestamp('settled_at', { withTimezone: true }),
+  settledReason: varchar('settled_reason', { length: 32 }),
+}, (table) => [
+  unique('code_attention_events_owner_user_id_code_session_id_source_key_key').on(table.ownerUserId, table.codeSessionId, table.sourceKey),
+  check('code_attention_events_kind_check', sql`${table.kind} IN ('approval','question','failed','disconnected','aborted','root_completed')`),
+  check('code_attention_events_check', sql`(${table.settledAt} IS NULL) = (${table.settledReason} IS NULL)`),
+  check('code_attention_events_check1', sql`(${table.kind} IN ('approval','question')) = (${table.sourceId} IS NOT NULL)`),
+  index('idx_attention_active').on(table.ownerUserId, table.occurredAt.desc(), table.id).where(sql`${table.settledAt} IS NULL`),
+  index('idx_attention_active_session').on(table.codeSessionId, table.kind, table.occurredAt, table.id).where(sql`${table.settledAt} IS NULL`),
+  index('idx_attention_session').on(table.codeSessionId),
+]);
+
+export const codeAttentionOwnerState = pgTable('code_attention_owner_state', {
+  ownerUserId: uuid('owner_user_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
+  quiet: boolean('quiet').notNull().default(false),
+  revision: bigint('revision', { mode: 'bigint' }).notNull().default(0n),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
 
 export const codeMessages = pgTable('code_messages', {
   id: uuid('id').defaultRandom().primaryKey(),

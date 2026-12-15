@@ -62,6 +62,7 @@ import {
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
+import { recordPendingAttention, settlePendingAttention } from '../services/codeAttention.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
   abortCodeDispatch, captureCodeDispatchConnection, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
@@ -93,6 +94,7 @@ import {
 } from '../services/codeTurnContext.js';
 import {
   buildDefaultAgentsStatus,
+  WorkerRpcRejection,
   type WorkerHub,
 } from '../ws/workerHub.js';
 
@@ -746,8 +748,9 @@ export function registerCodeRoutes(
   // S3：Worker 发来原生提问后先落库，再只向主人三端广播提问卡（断线后仍可看到未决提问）
   if (workerHub.hooks) {
     workerHub.hooks.onQuestionRequested = async (req) => {
-    const row = await dbContext.withTransaction(async (tx) => {
-    await lockCodeDispatchSlot(tx, req.sessionId);
+    const result = await dbContext.withTransaction(async (tx) => {
+    const slot = await lockCodeDispatchSlot(tx, req.sessionId);
+    if (!slot || slot.archived_at || codeStopPending(slot)) return;
     const existing = await tx.query<CodeQuestionRow>(
       `SELECT id, code_session_id, req_id, title, questions_json, response_mode,
               status, answers_json, closed_reason, created_at, answered_at
@@ -775,13 +778,14 @@ export function registerCodeRoutes(
       row = inserted[0];
       if (!row) return;
     }
-    return row;
+    const attention = row.status === 'pending' ? await recordPendingAttention(tx, req.sessionId, 'question', row.id) : undefined;
+    return { row, attention };
     });
-    if (row?.status !== 'pending') return;
-    return () => workerHub.broadcastToOwner(
-      'code.question.requested',
-      toQuestionDto(row) as unknown as Record<string, unknown>
-    );
+    if (result?.row.status !== 'pending') return;
+    return () => {
+      workerHub.publishCodeAttention(result.attention);
+      workerHub.broadcastToOwner('code.question.requested', toQuestionDto(result.row) as unknown as Record<string, unknown>);
+    };
     };
   }
 
@@ -4572,12 +4576,17 @@ export function registerCodeRoutes(
         message: `Question ${id} not found`, userMessage: '未找到该提问' });
       if (!target) throw missing();
       const sessionId = target.code_session_id;
-      const inQuestionSession = <T>(work: (tx: DbTx, slot: CodeDispatchSlot) => Promise<T>) =>
-        withCodeSessionDispatch(dbContext, sessionId, () => dbContext.withTransaction(async (tx) => {
+      const inQuestionSession = async <T>(work: (tx: DbTx, slot: CodeDispatchSlot) => Promise<T>, reason: 'source_resolved' | 'source_invalid') => {
+        const { data, attention } = await withCodeSessionDispatch(dbContext, sessionId, () => dbContext.withTransaction(async (tx) => {
           const slot = await lockCodeDispatchSlot(tx, sessionId);
           if (!slot) throw missing();
-          return work(tx, slot);
+          const data = await work(tx, slot);
+          const attention = await settlePendingAttention(tx, sessionId, [id], reason);
+          return { data, attention };
         }));
+        workerHub.publishCodeAttention(attention);
+        return data;
+      };
       const started = await withCodeSessionDispatch(dbContext, sessionId, async () => {
         const question = await dbContext.withTransaction(async (tx) => {
           const slot = await lockCodeDispatchSlot(tx, sessionId);
@@ -4590,14 +4599,17 @@ export function registerCodeRoutes(
           if (slot.status === 'interrupted_offline' || slot.status === 'aborted') {
             await tx.query(`UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
               WHERE id = $1`, [id, '会话已中断或中止，提问失效']);
-            return null;
+            return { attention: await settlePendingAttention(tx, sessionId, [id], 'source_invalid') };
           }
-          return row;
+          return { row };
         });
-        if (!question) return null;
+        if (!question.row) {
+          workerHub.publishCodeAttention(question.attention);
+          return null;
+        }
         // 发送时仍持有 G，等待回复时释放 G，允许停止和入站帧继续处理。
         const reply = workerHub.callWorkerRpc('code.answer_question', {
-          sessionId, reqId: question.req_id, answers: body.answers,
+          sessionId, reqId: question.row.req_id, answers: body.answers,
         });
         return { reply };
       });
@@ -4613,12 +4625,13 @@ export function registerCodeRoutes(
       try {
         await started.reply;
       } catch (err) {
+        if (!(err instanceof WorkerRpcRejection)) throw err;
         await inQuestionSession((tx) => tx.query(
           `UPDATE code_questions
            SET status = 'closed', closed_reason = $2, answered_at = NOW()
            WHERE id = $1 AND status = 'pending'`,
           [id, err instanceof Error ? redactSensitiveText(err.message).slice(0, 1000) : '回答失败']
-        ));
+        ), 'source_invalid');
         throw err;
       }
 
@@ -4629,7 +4642,7 @@ export function registerCodeRoutes(
          RETURNING id, code_session_id, req_id, title, questions_json, response_mode,
                    status, answers_json, closed_reason, created_at, answered_at`,
         [id, JSON.stringify(body.answers)]
-      ));
+      ), 'source_resolved');
       if (!updated) throw new AppError({ statusCode: 409, code: ErrorCode.ALREADY_RESOLVED,
         message: `Question ${id} no longer pending`, userMessage: '该提问已处理或已关闭，请刷新页面' });
       const dto = toQuestionDto(updated);

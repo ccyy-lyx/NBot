@@ -4,6 +4,55 @@
  */
 import { z } from 'zod';
 import { UuidSchema } from './common.js';
+
+export type AttentionKind = 'approval' | 'question' | 'failed' | 'disconnected' | 'aborted' | 'root_completed';
+
+export interface CodeAttentionEventDto {
+  id: string;
+  sessionId: string;
+  kind: AttentionKind;
+  title: string;
+  sourceId: string | null;
+  occurredAt: string;
+  readAt: string | null;
+  ignoredAt: string | null;
+}
+
+export interface CodeAttentionGroupDto {
+  id: string;
+  sessionId: string;
+  kind: Exclude<AttentionKind, 'approval' | 'question'>;
+  firstAt: string;
+  lastAt: string;
+  sourceCount: number;
+  unreadCount: number;
+  items: CodeAttentionEventDto[];
+  cursor: string | null;
+}
+
+export interface CodeAttentionCountsDto {
+  unreadCount: number;
+  pendingCount: number;
+  ignoredPendingCount: number;
+}
+
+export interface CodeAttentionListDto {
+  revision: string;
+  quiet: boolean;
+  counts: CodeAttentionCountsDto;
+  pending: CodeAttentionEventDto[];
+  recent: CodeAttentionGroupDto[];
+  ignored: CodeAttentionEventDto[];
+  nextCursor: string | null;
+}
+
+export type AttentionAction = 'read' | 'ignore' | 'unignore';
+
+export interface CodeAttentionChanged {
+  revision: string;
+  affectedIds: string[];
+  refetchAll: boolean;
+}
 import {
   WorkflowSkillIdSchema,
   type WorkflowSkillId,

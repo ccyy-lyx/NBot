@@ -30,6 +30,8 @@ import { retryCodeDispatchStops, type CodeStopResult } from './services/codeDisp
 import { registerCodeMcpRoute } from './routes/codeMcp.js';
 import { registerUsageRoutes } from './routes/usage.js';
 import { registerCodeApprovalRoutes } from './routes/codeApprovals.js';
+import { registerCodeAttentionRoutes } from './routes/codeAttention.js';
+import { CodeAttentionService } from './services/codeAttention.js';
 import { registerCodeWorkflowRoutes } from './routes/codeWorkflows.js';
 import {
   ActiveDmStreams,
@@ -329,6 +331,7 @@ export async function createApp(
   );
   const guards = createAuthGuards(dbContext, signingSecret);
   const clientHub = new ClientHub();
+  registerCodeAttentionRoutes(app, guards, new CodeAttentionService(dbContext, clientHub));
   const purgeHooks: UserPurgeHook[] = [];
   const pdfDrafts = new ChatPdfDraftService(dbContext, runtimeConfig.masterKey);
   await pdfDrafts.start(() => app.log.warn('聊天 PDF 草稿定期清理失败'));

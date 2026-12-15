@@ -7,6 +7,7 @@
  *    并仅向 role==='owner' 推送 worker.status / code.stream / code.approval.* 事件（严禁向普通家人暴露）。
  */
 import crypto from 'node:crypto';
+import { publishAttentionChange, settlePendingAttention } from '../services/codeAttention.js';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
 import {
@@ -500,7 +501,13 @@ export function buildDefaultAgentsStatus(
   return result;
 }
 
+/** Worker 明确拒绝 RPC，与连接中断或传输超时区分。 */
+export class WorkerRpcRejection extends Error {}
+
 export class WorkerHub {
+  public publishCodeAttention(change: Parameters<typeof publishAttentionChange>[1]): void {
+    publishAttentionChange(this.clientHub, change);
+  }
   private readonly dbContext: DbContext;
   private readonly clientHub: ClientHub;
   private readonly logger: FastifyBaseLogger;
@@ -785,7 +792,7 @@ export class WorkerHub {
             if (msg.ok) {
               pending.resolve(msg.data);
             } else {
-              pending.reject(new Error(msg.error || 'Worker RPC failed'));
+              pending.reject(new WorkerRpcRejection(msg.error || 'Worker RPC failed'));
             }
           }
           return;
@@ -1601,9 +1608,11 @@ export class WorkerHub {
             `UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
               WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [row.id, '主力电脑离线，提问失效']
           );
-          return { approvals, questions };
+          const attention = await settlePendingAttention(tx, row.id, [...approvals, ...questions].map(({ id }) => id), 'source_invalid');
+          return { approvals, questions, attention };
         }));
         if (!result) continue;
+        this.publishCodeAttention(result.attention);
         this.clearCodeSessionBuffers(row.id);
         for (const approval of result.approvals) this.clientHub.broadcastToRole('owner', 'code.approval.resolved', {
           approvalId: approval.id, codeSessionId: row.id, status: 'interrupted_offline',
@@ -2751,16 +2760,19 @@ export class WorkerHub {
         ? payload.reason.trim().slice(0, 500)
         : '工具调用已撤回';
     // 撤回与紧随其后的轮次终态按会话入队，避免查询审批时终态先关闭活动槽。
-    const rows = await this.withCurrentCodeFrame(sessionId, payload, socket, () => this.dbContext.query<{
-      id: string; code_session_id: string;
-    }>(`UPDATE code_approvals
+    const result = await this.withCurrentCodeFrame(sessionId, payload, socket, () => this.dbContext.withTransaction(async (tx) => {
+      await lockCodeDispatchSlot(tx, sessionId);
+      const rows = await tx.query<{ id: string; code_session_id: string }>(`UPDATE code_approvals
           SET status = 'withdrawn', delivery_status = 'received',
               closed_reason = $3, received_at = NOW(), decided_at = NOW()
         WHERE worker_req_id = $1 AND code_session_id = $2 AND status = 'pending'
         RETURNING id, code_session_id`,
-      [workerReqId, sessionId, reason]
-    ));
-    for (const row of rows ?? []) {
+        [workerReqId, sessionId, reason]);
+      const attention = await settlePendingAttention(tx, sessionId, rows.map(({ id }) => id), 'source_invalid');
+      return { rows, attention };
+    }));
+    this.publishCodeAttention(result?.attention);
+    for (const row of result?.rows ?? []) {
       this.clientHub.broadcastToRole('owner', 'code.approval.resolved', {
         approvalId: row.id,
         codeSessionId: row.code_session_id,
