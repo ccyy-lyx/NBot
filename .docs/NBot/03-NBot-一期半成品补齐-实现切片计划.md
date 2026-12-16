@@ -77,7 +77,7 @@
 | 本轮工具版本实查 | `[已核实] [自动]` `node --version`、`npm --version`，另用已安装的 Node 24 执行 `node node_modules/vitest/vitest.mjs --version` | 分别看到默认 Node 22.23.4、npm 11.16.0、Node 24.18.0 下的 Vitest 3.2.7。 |
 | 阶段 4 通用检查 | `[已核实，见基线 §2] [自动]` `npm run typecheck`、`npm run lint`、`npm test`、`npm run build` | 每片跑类型检查和 §4 指定测试，模块末片补 lint，批次收尾实跑四条并记录退出码 0。 |
 | 真实 PostgreSQL 16 复验 | `[待核实] [自动·需授权]` 在隔离回环 PostgreSQL 16 集群配置现有测试入口 `NBOT_DISPATCH_TEST_POSTGRES_URL` 后执行 `npm test -- --project node-suites apps/server/tests/backupRestoreRequestIdentity.integration.test.ts apps/server/tests/backupRestoreMaintenance.integration.test.ts apps/server/tests/backupService.test.ts apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/codeAttention.integration.test.ts apps/server/tests/codeContextScan.integration.test.ts apps/server/tests/codeContextDelivery.integration.test.ts`。隔离空库另可配置 `DATABASE_URL` 执行 `npm run db:migrate`。 | 复用 `apps/server/tests/dispatchDatabase.ts` 的隔离库建库与清理。确认驱动为 PostgreSQL 16，空库、`0049` 与 `0052` 升级都过，关键事务断言同样通过。 |
-| 三端操作确认 | `[待核实] [人工]` `npm run dev`，桌面联测另用 `npm run dev:desktop` | 发起 §2.3 的操作，记录浏览器、Tauri 桌面端和安卓设备的观察结果。 |
+| 三端操作确认 | `[待核实] [人工]` `npm run dev`，桌面联测另用 `npm run dev:desktop` | 发起 §2.5 的操作，记录浏览器、Tauri 桌面端和安卓设备的观察结果。 |
 
 完整基线见项目及通用规则。[项目基线 §2～5](../../.agents/rules/项目基线.md) · [通用工程与表达底线 §4](../../.agents/rules/通用工程与表达底线.md)
 
@@ -87,6 +87,17 @@
 - Chat 保留会话与个人记忆隔离。Code 保留原审批、授权目录和归档门禁。规则检查只读。数据落库、响应与广播走同一受控字段白名单，模型或外部助手替身只捕获测试输入，真实 PDF 正文、实际派发文本和原始规则正文均不得进常规日志。
 - `01` §5 的 Q-01～Q-03 继承已获批范围。阶段 4/5 对账时以 §2.1 的初始状态继续执行。遇到需求冲突、技术方案失效或同一问题连续三轮修复未果，把当前片置为 `受阻`，在 §5 记录实证。
 - 第二轮按事项 10 e331/e333 执行，限隔离副本内的本地存档。涉及恢复、迁移、故障注入和性能的验收使用隔离 PostgreSQL 16.13 或 PGlite，测试模型、备份目标与 `NBOT_HOME` 均隔离。两项已批准的实现局限和跨机目录身份证据边界见 §5。
+
+### 1.3 模块风险与检查要求
+
+| 模块编号 | 参与仓库 | 风险及方案依据 | 场景与设计审查引用 | 模块审查深度 | 专项验证与跨模块影响 |
+| --- | --- | --- | --- | --- | --- |
+| M1 | `.` | 高：PDF 上传与解析、跨成员/跨群权限隔离、超时与重启状态、迁移及备份保留、ARM64 解析资源；依据 `01` §3.1、§6.1、D-01～D-03，`02` §4、§5.2、§6.1、§6.4～6.6、§7，项目基线 §5.1、§5.5、§5.11 与 §6。 | 旧版未建独立 `审查/验收场景.md`、`审查/设计审查.md`；按主人 2026-12-16 拍板「旧版迁移豁免/不追补」，沿用 `01` §6.1 与 `02` §7 的 M1-A/B/C 证据，不编造 AC/DR 编号或审查结论。 | 完整加专项（高） | 隔离 PostgreSQL 16.13 真库、拒绝越权与零副作用、PDF 超时/重启/迁移及备份恢复保留、类型/lint/构建、ARM64 解析资源观察；与 M4 恢复数据保留、M3 归档/撤权结清存在跨模块联动。 |
+| M2 | `.` | 高：主人待办与家人拒绝、多端与并发幂等、异常分组/分页状态、迁移与备份兼容及 S13 性能；依据 `01` §3.2、§6.2、D-04～D-06，`02` §5.3、§6.2、§6.4～6.6、§7，项目基线 §5.5、§5.11、§5.19 与 §6。 | 旧版未建独立场景/设计审查文件；按主人 2026-12-16 拍板「旧版迁移豁免/不追补」，沿用 `01` §6.2 与 `02` §7 的 M2-A/B/C 证据，不编造 AC/DR 编号或审查结论。 | 完整加专项（高） | 隔离真库与多客户端实时同步、家人 403 且零实时帧、幂等并发与重启、真实 `0054` 迁移及备份恢复兼容、5,000/10,000 条 SQL 执行计划与实测延迟；依赖 M4 恢复保留原事件与已读状态，S13 结果计入 M1/S14 批次回归。 |
+| M3 | `.` | 高：Worker 授权只读扫描与离线降级、规则关系/时间口径、排除快照与实际送达一致、历史备份恢复保留；依据 `01` §3.3、§6.3、D-07～D-09，`02` §5.4、§6.3～6.6、§7，项目基线 §5.4、§5.11、§5.18 与 §6。 | 旧版未建独立场景/设计审查文件；按主人 2026-12-16 拍板「旧版迁移豁免/不追补」，沿用 `01` §6.3 与 `02` §7 的 M3-A/B/C 证据，不编造 AC/DR 编号或审查结论。 | 完整加专项（高） | 真实/隔离 Worker 授权与离线、原生及旧适配器替身最终输入、冻结快照与实际送达回执、跨端/重启与备份恢复保留、撤权零读取；与 M4 备份恢复共享保留证据，S13/S14 回归不得破坏 M3 已验边界。 |
+| M4 | `.` | 极高：大规模备份/恢复与数据演进、维护门与提交结果核验、专用连接与长事务、跨版本归档兼容、故障回退与资源峰值；依据 `01` §3.4、§5，`02` T-05、§4、§6.4～6.6、§7（含 R2-11/12），项目基线 §5.1、§5.5、§5.9、§5.11、§5.15、§5.19 与 §6。 | 旧版未建独立场景/设计审查文件；按主人 2026-12-16 拍板「旧版迁移豁免/不追补」，沿用 `01` §6 与 `02` §7 的 C-B04、C-I01 及请求身份证据，不编造 AC/DR 编号或审查结论。 | 完整加专项（极高：另做隔离故障、恢复和兼容验证） | 隔离 PostgreSQL 16.13 真库及自建 TLS、`0049`～`0054` 原生/逻辑备份恢复、真实大归档超阈值与超时/断流/回滚/重启/竞态故障注入、暂存与内存/临时明文脱敏、权限与日志零凭据、S13/S14 迁移承接；为 M1/M2/M3 数据保留提供最终兜底。 |
+
+> **迁移与审查拍板（2026-12-16 主人）**：本批次旧版已通过阶段 1–3，已完成及迁移前切片不追补阶段 2 独立验收场景/独立设计审查；旧版无独立场景/设计审查文件，上表引用如实标「旧版迁移豁免/不追补」，不编造 AC/DR 编号或审查结论。S13、S14 及后续执行和模块审查按新版《风险识别与检查策略》与项目基线 §6 执行；模块独立审查报告从 `审查/模块审查/M<编号>.md` 起，整体终审见 `审查/最新审查.md`。旧版历史模块起点、耗时与质量指标未采集，见 §2.3、§2.4 与 §5 迁移记录。
 
 ## 2. 垂直切片依赖、6 态进度账本与断点续跑
 
@@ -127,7 +138,39 @@
 | 下一轮续跑入口 | 主管复核 S12 定向采样补正本地提交、预检与真库/TLS 证据后，从 §4 S13 接入 `0054`、备份兼容与收件箱分组分页；后续依赖与全批复审顺序不变。 |
 | 更新日期 | 2026-12-16 |
 
-### 2.3 模块独立演示和末片回归
+> **2026-12-16 工作流迁移记录**：本批次已切换到 coding_flow `0104106`（工作流文件同步，计划补 §1.3、§2.3、§2.4，原 §2.3 演示表移至 §2.5）。旧进度（§2.1 全部状态与证据）、原断点记录和 10 个业务未提交文件保持原样；M2/S13 按当前分支 HEAD `c7defb6bd3e863cda30f34f2a3e2b8939d2218d3` 登记为已隔离起点。旧审查报告（`审查/最新审查.md` 等）按旧版可读、旧结论不改写，但需按新规则补核范围与版本；按主人 2026-12-16 拍板，阶段 2 独立验收场景与独立设计审查不追补，S13/S14 及后续按新版风险策略与项目基线 §6 执行。下一步从 §4 S13 继续，之后按新流程完成模块独立审查与整体终审。
+
+### 2.3 模块基线与审查索引
+
+计划定稿时只建立表头。执行者在各模块首次改动前按实际启动顺序追加，每仓一行；已登记行在续跑时沿用。工作区根仓库用 `.`，子仓用完整相对路径，提交用完整 SHA。已有工作须先隔离，写 `已隔离+记录位置` 并说明归属，复查实际起点干净；待开工模块不预填起点。
+
+| 模块 | 仓库 | 起始提交 | 起始工作区 | 开始时间 | 结束时间 | 审查索引与轮次 | 结论与指纹 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| M1 | `.` | 旧版迁移未采集 | 已隔离+旧版迁移未采集（S1～S3 已提交，无现存未提交实现；S14 待开工，不预填起点） | 未采集 | — | 审查/最新审查.md（旧版）；审查/模块审查/M1.md（未触发） | 旧版审查待补核；模块审查未触发 |
+| M2 | `.` | c7defb6bd3e863cda30f34f2a3e2b8939d2218d3 | 已隔离+S13 修改保留未提交（10 个业务文件，见 §5 迁移记录） | 未采集（2026-12-16 迁移登记） | — | 审查/最新审查.md（旧版）；审查/模块审查/M2.md（未触发） | 旧版审查待补核；模块审查未触发 |
+| M3 | `.` | 旧版迁移未采集 | 已隔离+旧版迁移未采集（S7～S10 已提交，无现存未提交实现） | 未采集 | — | 审查/最新审查.md（旧版）；审查/模块审查/M3.md（未触发） | 旧版审查待补核；模块审查未触发 |
+| M4 | `.` | 旧版迁移未采集 | 已隔离+旧版迁移未采集（S11～S12 已提交，无现存未提交实现） | 未采集 | — | 审查/最新审查.md（旧版）；审查/模块审查/M4.md（未触发） | 旧版审查待补核；模块审查未触发 |
+
+> 说明：旧版未按新规则登记模块起点与开始时间，M1/M3/M4 的 `旧版迁移未采集` 及 `已隔离+旧版迁移未采集` 仅作可解析占位，不伪造 SHA 或时间，需在对应模块实际开工/审查前按 Git 事实补核登记；M1 的 S14 尚未开工，未预填起点。M2 为当前在办模块，起点取当前分支 HEAD `c7defb6bd3e863cda30f34f2a3e2b8939d2218d3`，S13 既有 10 个业务文件保留未提交。M2/M3/M4 的审查索引沿用旧版 `审查/最新审查.md`（旧结论与范围/版本待补核）；新流程模块报告从 `审查/模块审查/M<编号>.md` 起，均尚未触发。
+
+### 2.4 质量和耗时记录
+
+由执行者按实测维护，统计与进度分开。每个模块和 `整体` 各一行。首审是否通过由审查报告首轮得出；历史指标未采集，迁移后按实际记录，不补造。无数据填 `—`，确认没有才填 `0`。
+
+| 统计对象 | 首审缺陷 | 设计提前发现 | 开发后设计遗漏 | 测试后缺陷 | 重复缺陷 | 返工轮次 |
+| --- | --- | --- | --- | --- | --- | --- |
+| M1 | — | — | — | — | — | — |
+| M2 | — | — | — | — | — | — |
+| M3 | — | — | — | — | — | — |
+| M4 | — | — | — | — | — | — |
+| 整体 | — | — | — | — | — | — |
+
+一项实际活动一行，时间用带时区的 ISO 8601；活动可写需求、设计、独立场景、设计审查、规划、实现、验证、模块审查、整体审查、返工、人工等待或交付。历史活动、模型用量与费用未采集，迁移后按实际活动记录，不补造；无实测记录时不填示例行。
+
+| 活动范围 | 活动 | 开始 | 结束 | 新增检查 | 模型 | 输入量 | 输出量 | 费用 | 币种 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+
+### 2.5 模块独立演示和末片回归
 
 | 模块与末片 | 正常 | 无数据 | 报错或无权 |
 | --- | --- | --- | --- |
@@ -261,7 +304,7 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 | `ChatPdfDraftDto` | `failure` | 固定中文提示。明确重试用新 UUID，普通状态查询复用同一 UUID |
 | 消息元数据 | `meta.pdf` | 显示文件名、来源和状态。切换消息不延用旧附件 |
 
-- **验收。** `chatPdf.test.tsx` 跑 M1-A/B/C 从选文件到显示结果的过程。上传和群可见告知早于发送。单聊回答显示东门、08:40 和来源，群聊显示晚饭 18:30 和两成员的同一张卡片。无权响应无附件元数据且输入文字保留，无附件和扫描件时的操作可用。真实回归再跑两个落库文件，含实际发送输入、两成员实时帧及后续轮次无旧资料。按 §2.3 实际演示三态和三端文件选择。
+- **验收。** `chatPdf.test.tsx` 跑 M1-A/B/C 从选文件到显示结果的过程。上传和群可见告知早于发送。单聊回答显示东门、08:40 和来源，群聊显示晚饭 18:30 和两成员的同一张卡片。无权响应无附件元数据且输入文字保留，无附件和扫描件时的操作可用。真实回归再跑两个落库文件，含实际发送输入、两成员实时帧及后续轮次无旧资料。按 §2.5 实际演示三态和三端文件选择。
 - **定向验证。** `npm test -- apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/backupService.test.ts apps/server/tests/chatLinkReader.test.ts apps/web/tests/chatPdf.test.tsx apps/web/tests/chatDmVoice.test.tsx`
 - **ARM64 观察。** `[待核实] [自动·需授权]` 在已具备 ARM64 的隔离构建机执行 `docker build --platform linux/arm64 -f deploy/Dockerfile.server -t nbot-phase1-pdf-arm64 .`，随后 `docker run --rm --platform linux/arm64 nbot-phase1-pdf-arm64 node -p process.arch`，期望 `arm64`。在同架构隔离测试环境重跑 S1 的本地/远程解析测试，采用与目标构建相同的 Node 及锁文件，另用建好的本地目标镜像验证真实上传和公开测试链接读取同一虚构文本。记录产物内解析器执行及两段可读结果。[02 方案设计 §7](02-NBot-一期半成品补齐-方案设计.md#7-测试观察点与验收矩阵)
 
@@ -326,7 +369,7 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 | `CodeAttentionListDto` | `ignored` | 可撤销忽略 |
 | `CodeAttentionChanged` | `refetchAll` | 权限或批量变更后重拉当前视图与计数 |
 
-- **验收。** 两个前端测试覆盖 M2-A 开铃铛不标读、打开会话才标读、换端审批/回答只移除对应项，M2-B 展开、忽略、撤销、前台恢复及免打扰，M2-C 无铃铛和计数且直开拒绝时清理旧快照。真库联测用三条客户端连接，断言服务端确认后 5 秒内对端重取后显示正确状态，重启和重连结果一致。按 §2.3 演示正常、清单为空及失败后重试。
+- **验收。** 两个前端测试覆盖 M2-A 开铃铛不标读、打开会话才标读、换端审批/回答只移除对应项，M2-B 展开、忽略、撤销、前台恢复及免打扰，M2-C 无铃铛和计数且直开拒绝时清理旧快照。真库联测用三条客户端连接，断言服务端确认后 5 秒内对端重取后显示正确状态，重启和重连结果一致。按 §2.5 演示正常、清单为空及失败后重试。
 - **定向验证。** `npm test -- apps/server/tests/codeAttention.integration.test.ts apps/web/tests/codeAttentionInbox.test.tsx apps/web/tests/codeAttentionApp.test.tsx apps/web/tests/codeMobileUi.test.tsx`
 
 ### S7 · 查看当前工作目录的规则关系和扫描历史
@@ -428,7 +471,7 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 - **验收。** `codeSessionContext.test.tsx` 跑 M3-A 的三类关系、三时点、扫描中、离线旧结果、首次空态及成功更新，跑 M3-C 的原生行无开关，只有 NBot 路径提示可选。`codeSessionContextApp.test.tsx` 跑 M3-B 的一次和会话选择、直接/排队一致、回执待发/阻断/送达、换会话隔离与明确重提，跑 M3-C 的家人直接访问无权且无旧内容。真库回归两个集成文件，查实际 Worker 请求、授权扫描、去敏缓存以及适配器输入/落库回执与页面一致。按 §2.3 单独演示三态，并在隔离环境验证旧客户端/Worker 与回滚护栏。[02 方案设计 §6.5、§7](02-NBot-一期半成品补齐-方案设计.md)
 - **定向验证。** `npm test -- apps/server/tests/codeContextScan.integration.test.ts apps/server/tests/codeContextDelivery.integration.test.ts packages/worker/tests/clientContextDelivery.test.ts apps/web/tests/codeSessionContext.test.tsx apps/web/tests/codeSessionContextApp.test.tsx apps/web/tests/codeQueueComposer.test.tsx apps/web/tests/codeInjectionPreview.test.tsx`
 
-阶段 4 每片通过后在 §2.1 回写日期、命令、经过的路径和结果，按 §1.2 核对脱敏及改动范围，再作本地存档。模块验收完成后可按 §2.3 操作复现。发布与回退操作依据设计 §6.5。需要回退应用时先暂停 Code 派发并对账带排除要求的任务，保留新增数据库结构并清理隔离的 PDF 临时资料。[02 方案设计 §6.5](02-NBot-一期半成品补齐-方案设计.md#65-使用和回滚)
+阶段 4 每片通过后在 §2.1 回写日期、命令、经过的路径和结果，按 §1.2 核对脱敏及改动范围，再作本地存档。模块验收完成后可按 §2.5 操作复现。发布与回退操作依据设计 §6.5。需要回退应用时先暂停 Code 派发并对账带排除要求的任务，保留新增数据库结构并清理隔离的 PDF 临时资料。[02 方案设计 §6.5](02-NBot-一期半成品补齐-方案设计.md#65-使用和回滚)
 
 ### S11 · 恢复维护门、专用连接与提交核验（后端基础，第 3 步 R2-11）
 
@@ -590,7 +633,7 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 - **名额与决议。** 创建草稿事务移交前由请求释放本次名额，后台接手后在实际退出时释放。关闭和恢复一起等待启动中的事务及已移交任务，继续沿 S11 截止和清理路径。结果先落为未封存。收到明确提交回执且在期限内赢得成功决议后，同实例只向确切尝试开放，其他实例只信持久封存。成功决议才可按尝试 ID 和当前行条件封存，成功可见性的生命周期与上传名额分别收口。超时先关读与绑定，再条件擦除未封存的本次密文。迟到回执、更新失败或提交不明都不能成为发布证据。GET、重复 POST、准备发送和绑定统一校验同一决议及行条件。启动把未封存的新行按中断处理，已封存且有效的草稿按原规则可用，已发卡片与历史应答仍可查看。恢复前暂停上传与读取并排空资料持有者，事务内清空草稿。
 - **解析与公开链接。** 保留本地 5,000,000 字节、50 页、10 秒、16,000 UTF-8 字节与扫描件图片提示。复用现有引擎的只读文本路径，合法且与文字无关的图像可跳过像素展开，识别不了或无法安全处理的流按现有中文失败处理。公开链接按原网络和体积门禁，回归 51 页、8,000 汉字与小于 1 MB 的带图样本读到标题，原地址和重定向校验照常执行。记录实际解析预算、取消与线程退出、进程 RSS、V8 外部内存和 `ArrayBuffer` 峰值，以及仍无法覆盖的引擎内部资源边界。
 - **验收。** PostgreSQL 16.13 真库分别令两次创建草稿的提交失败，第三次仍可上传，随后关闭和恢复均能完成。阻住解析结果的实际提交回执过 10 秒，分别在 504 前后并发 GET、相同 ID 重复 POST 和发送，验证无 `readable`、无成功绑定、无新增消息和模型调用。放行迟到回执及立即重启后仍无法消费，密文最终清空。另验成功回执与封存之间重启变 `PDF_INTERRUPTED`（Q-04），封存后的正常草稿在 30 分钟内和权限有效时能发送，取消、撤权、到期、并发重复上传及恢复时的两类在途任务均正确收口。M1-A 实际替身模型只读低信任段，答东门 08:40，M1-B 授权点名助手答晚饭 18:30，另两类助手零调用。M1-C 复核跨人跨群、未知草稿及准备发送与绑定的拒绝和隐私，回原会话仍有权时可继续。核对旧行双空、发过的卡片、现行文本裁切及 ARM64 实际解析。
-- **验证。** 目录 `.`。`[待核实] [自动]` `npm test -- --project node-suites --maxWorkers=1 apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/chatLinkReader.test.ts`。`[待核实] [自动·需授权]` 配置隔离 PG 16.13 后执行 `npm test -- --project node-suites --cache=false --maxWorkers=1 --testTimeout 720000 apps/server/tests/chatPdfPublication.integration.test.ts apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/chatLinkReader.test.ts apps/server/tests/backupRestoreMaintenance.integration.test.ts`，确认真实提交回执、重启和恢复用例实际执行。`[待核实] [自动]` `npm test -- --project web-suites apps/web/tests/chatPdf.test.tsx`，复核出错保留问题、重传和已发卡片。以上用例均须退出 0。`[待核实] [自动·需授权]` 在隔离 ARM64 环境执行 `docker build --platform linux/arm64 -f deploy/Dockerfile.server -t nbot-phase1-pdf-arm64 .` 和 `docker run --rm --platform linux/arm64 nbot-phase1-pdf-arm64 node -p process.arch`，期望退出 0 和 `arm64`。沿同锁文件复跑上述定向解析用例，用该镜像实际上传本地样例、读取隔离公开测试链接的含图样例，保留读出的文字和资源结果。`[待核实] [人工]` 在隔离 Web、Tauri 和安卓依 §2.3 点检选择、重试、群聊权限与历史卡片。
+- **验证。** 目录 `.`。`[待核实] [自动]` `npm test -- --project node-suites --maxWorkers=1 apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/chatLinkReader.test.ts`。`[待核实] [自动·需授权]` 配置隔离 PG 16.13 后执行 `npm test -- --project node-suites --cache=false --maxWorkers=1 --testTimeout 720000 apps/server/tests/chatPdfPublication.integration.test.ts apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/chatLinkReader.test.ts apps/server/tests/backupRestoreMaintenance.integration.test.ts`，确认真实提交回执、重启和恢复用例实际执行。`[待核实] [自动]` `npm test -- --project web-suites apps/web/tests/chatPdf.test.tsx`，复核出错保留问题、重传和已发卡片。以上用例均须退出 0。`[待核实] [自动·需授权]` 在隔离 ARM64 环境执行 `docker build --platform linux/arm64 -f deploy/Dockerfile.server -t nbot-phase1-pdf-arm64 .` 和 `docker run --rm --platform linux/arm64 nbot-phase1-pdf-arm64 node -p process.arch`，期望退出 0 和 `arm64`。沿同锁文件复跑上述定向解析用例，用该镜像实际上传本地样例、读取隔离公开测试链接的含图样例，保留读出的文字和资源结果。`[待核实] [人工]` 在隔离 Web、Tauri 和安卓依 §2.5 点检选择、重试、群聊权限与历史卡片。
 
 每个新增切片在 `.` 执行 `[待核实] [自动]` `npm run typecheck` 与 `git diff --check`，均退出 0 并对照本片文件清单回写 §2.1。批次收尾在 `.` 以 `[待核实] [自动·需授权]` 隔离 PG 16.13 跑 `npm test -- --cache=false --maxWorkers=1`，再以 `[待核实] [自动]` 执行 `npm run lint`、`npm run build`，要求退出 0 并按库、系统和用例标注实际覆盖及跳过项。文件估算包含测试和账本。超过 20 文件先调整 §5，只有能在 `0052` 独立启动、备份、恢复并通过相应断言的既有维护/连接基础工作可保留在 S11。`0053` 及请求身份在 S11A 独立验收，S11B 只接客户端，之后进入 S12。`0054`、相应 schema、兼容备份、分组读写及其关键验收同一单元通过后，再进入 S14。
 
@@ -633,3 +676,4 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 | 2026-12-16 | S12 | S12 大归档分段恢复与连接隔离完成：新增 `backupRestoreSql.ts`（增量 SQL 词法/策略/加密暂存/分块帧回放/COPY 状态机）、`backupRestoreArchive.ts`（流式认证解包、目录与迁移预检、固定参数 `pg_restore`、启动暂存清理），并接入 `backupService.ts`、`backupRestoreConnection.ts`、`lib/crypto.ts`、`app.ts` 与 `pg-copy-streams@7.0.0`（`apps/server/package.json`、`package-lock.json`）。实际改动 11 个文件（含本计划；计划内的 `db/index.ts` 无需改动）：上述实现 8 文件（`backupRestoreSql.ts`、`backupRestoreArchive.ts`、`backupService.ts`、`backupRestoreConnection.ts`、`lib/crypto.ts`、`app.ts`、`apps/server/package.json`、`package-lock.json`）、测试 2 文件（`backupService.test.ts` 仅改用流式下载接缝，新增 `backupRestoreStreaming.integration.test.ts`）、本计划。PG16.13 隔离库与自建 TLS 临时集群四文件 32 过/0 跳过，PGlite 三文件 9 过/15 跳过（PG 专属）；typecheck、lint、build、diff、preflight（含新文件）均退出 0。大归档压缩 4,414,697 字节、展开 COPY 294,414,408 字节、长语句暂存 1,200,249 字节、TLS 与六类故障回退证据见 §2.1。 | 沿用 `01`/`02` 与 §4 S12 全部契约，无新增拍板项；文件数 11 在 12 预算内且低于 20 上限。仅本地存档，未推送/合并/部署；隔离服务和自建临时集群已停止清理。本条保留为首次交付记录；其中 `0380c47` 轮次的内存/临时明文/采样证据及旧测试数字已作废，由同日联验回修条与 §2.1 最终复跑结果覆盖。 | `仅记录(不改契约)` |
 | 2026-12-16 | S12 | 主管联验回修：通用 `StagedStatementFile` 支持 `maxBytes` 与阶段参数并复用于超 1 MiB 语句、原生归档（`archive-*.enc`）与逻辑 tables（`tables-*.enc`），均以进程内临时密钥 AES-256-GCM 帧暂存；外层认证完成后再流式解密/gunzip/解析，原生归档经 `createStagingDecryptStream` 直接送入固定参数 `pg_restore` stdin（不再传归档路径、无解密副本），逻辑文本经 `readStagedText` 解密到内存后 `JSON.parse`，磁盘不落明文归档/JSON；`cleanupStaleRestoreStaging` 仅删除匹配 `r-<pid>-<6位>` 且 pid 已退出目录，保留活跃、存活进程与陌生目录；暂存打开/写入/读 IO 故障按 `RestoreStageError`（`RESTORE_STAGING_FAILED` 等）返回可重试 500 并保留原数据，认证/格式异常仍 422；诊断补充真实 `replay`/`migrate`/`logical` 阶段、预检子进程 PID 记录，测试按阶段采样 Hub 与按 PID 限定采样子进程峰值并断言采样数及 COPY 活动；补齐两格式在途加密、认证异常、暂存写入故障（两格式 500）、启动清理保留未知/活跃目录测试，并修复测试文件末尾空行。最终同一轮复跑：PG16.13 四文件 34 过/0 跳过、369.19 秒，PGlite 三文件 9 过/15 跳过、51.22 秒，typecheck/lint/build/diff/只读预检退出 0；大归档、TLS、阶段采样与缓冲证据见 §2.1。 | 沿用 `01`/`02` 与 §4 S12 契约，不改 §1/3/4 契约；合计实现 8 文件 + 测试 2 文件 + 本计划 = 11 文件，在 12 预算内。明确作废 `0380c47` 旧内存/临时明文/采样证据；仅本地存档，未推送/合并/部署，隔离 PG 与临时资源已清理。 | `仅记录(不改契约)` |
 | 2026-12-16 | S12 | 主管定向补正采样测试 Linux 兼容性和异常清理：仅修改 `apps/server/tests/backupRestoreStreaming.integration.test.ts` 与本计划，未改业务实现。RSS 监视器统一为带 READY 超时、`missingEvidence` 标识和 SIGKILL 后等待 close 回收的启动/停止封装：Windows 保留 PowerShell Get-Process 实测后端；Linux 新增独立 Node 监视进程，按 1ms 读取本次测试进程直接子进程（`/proc/<pid>/task/*/children`，缺失时回退扫描 `/proc` 数字 PID 目录并校验 `comm=pg_restore`），从 `/proc/<pid>/status` 取 `VmHWM`（缺失回退 `VmRSS`）按 PID 输出峰值，不引入额外原生依赖；其它平台明确返回缺证据，恢复核心场景照常执行且断言报缺证据、不以 0 峰值伪造通过。Hub 采样循环与子进程监视统一收入 `runWithRestoreMonitors` 的 try/finally 清理路径，请求抛错也等待循环停止并 SIGKILL/回收监视子进程；保留原有按阶段、登记 PID 取峰值与数据回放有效性断言。新增 3 项定向测试：假 `/proc` 验证 Linux task children 与回退扫描、按 PID 峰值、VmHWM 优先、忽略非 pg_restore 及停止回收；非支持平台（darwin）明确缺证据；注入恢复请求异常验证采样循环停止且监视子进程已回收。最终同一轮复跑：隔离 PG16.13 四文件 37 过/0 跳过（streaming 13、请求身份 8、备份服务 7、维护 9），389.55 秒；PGlite 三文件 9 过/15 跳过，54.63 秒；typecheck、lint、build、只读预检、diff 均退出 0；Windows 真实后端 `backend=powershell,supported=true,missingEvidence=null`，大归档/TLS 阶段采样、PID 与缓冲证据见 §2.1。 | 继续沿用 `01`/`02` 与 §4 S12 契约，不改 §1/3/4；实际改动 2 文件（均为 S12 既有测试与本计划，S12 累计 11 文件不变）。本机为 Windows 且未发现注册 WSL，Linux 实际内核未运行；Linux 采样逻辑以假 `/proc` 可复现验证并在 Linux 运行时按同一脚本实际采样。仅本地存档，未推送/合并/部署；本轮自建隔离 PG/临时资源已清理。 | `仅记录(不改契约)` |
+| 2026-12-16 | S13～S14、整体 | 工作流迁移到 coding_flow `0104106` 并补计划基线：同步根 `AGENTS.md` 与 `.agents/`（项目基线补 §6），新增 §1.3、§2.3、§2.4 并将原 §2.3 演示表移至 §2.5；旧进度（§2.1 全部状态/证据）与 10 个业务未提交文件原样保留。主人 2026-12-16 拍板：旧版已通过阶段 1–3，已完成及迁移前切片不追补阶段 2 独立验收场景/独立设计审查，S13/S14 及后续按新版风险策略与项目基线 §6 执行。旧版模块历史起始提交、开始时间、质量与耗时指标未采集，均已如实标 `未采集`/`—`，不补造；M2/S13 按当前 HEAD `c7defb6bd3e863cda30f34f2a3e2b8939d2218d3` 登记起点并保留 S13 修改未提交，M1/S14 待开工不预填起点。旧审查报告不改写，需按新规则补核范围与版本；旧版无独立场景/设计审查文件，不编造 AC/DR 编号或审查结论。 | 仅记录工作流迁移、基线与审查缺口；不改 `01`/`02` 契约，不改变 §2.1 进度与 §4 契约。 | `仅记录(不改契约)` |
