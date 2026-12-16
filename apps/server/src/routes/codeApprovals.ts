@@ -14,7 +14,6 @@ import {
 import {
   buildApprovalMatchKey,
   CodeApprovalDecisionReqSchema,
-  CODE_AGENT_DISPLAY_NAMES,
   createSuccess,
   ErrorCode,
   NotifyChannelUpsertReqSchema,
@@ -356,11 +355,7 @@ export function registerCodeApprovalRoutes(
       clientHub.broadcastToRole('owner', 'code.approval.requested', { approval: dto });
       backupNotifier.notifyApprovalAsync({
         approvalId: dto.id,
-        sessionTitle: sess.title,
-        projectName: sess.project_name,
-        agentName: CODE_AGENT_DISPLAY_NAMES[sess.agent_id] ?? sess.agent_id,
-        actionType: req.actionType,
-        targetSummary: req.targetPath || req.commandText || '敏感操作',
+        actionType: dto.actionType,
       });
     };
   };
@@ -370,7 +365,7 @@ export function registerCodeApprovalRoutes(
     '/api/v1/code/approvals',
     { preHandler: [guards.requireOwner] },
     async (request) => {
-      const query = request.query as { status?: string; sessionId?: string };
+      const query = request.query as { status?: string; sessionId?: string; sourceId?: string };
       const conditions: string[] = [];
       const params: unknown[] = [];
 
@@ -382,6 +377,23 @@ export function registerCodeApprovalRoutes(
         UuidSchema.parse(query.sessionId);
         params.push(query.sessionId);
         conditions.push(`a.code_session_id = $${params.length}`);
+      }
+      if (query.sourceId !== undefined) {
+        const sourceId = UuidSchema.parse(query.sourceId).toLowerCase();
+        if (!query.sessionId) {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'sourceId lookup requires sessionId',
+            userMessage: '按来源事项找回审批时需要同时指定会话',
+          });
+        }
+        // 收件箱直达只补取仍有效且可见的原审批：待决、未归档且未早于归档截止点；旧列表调用不受此分支影响。
+        params.push(sourceId);
+        conditions.push(`a.id = $${params.length}`);
+        conditions.push(`a.status = 'pending'`);
+        conditions.push(`s.archived_at IS NULL`);
+        conditions.push(`(s.attention_archived_through_at IS NULL OR a.created_at > s.attention_archived_through_at)`);
       }
 
       const whereClause =

@@ -4676,23 +4676,39 @@ export function registerCodeRoutes(
     async (request) => {
       const { id } = request.params as { id: string };
       UuidSchema.parse(id);
-      const query = request.query as { status?: string };
+      const query = request.query as { status?: string; sourceId?: string };
       const status =
         query.status === 'answered' ||
         query.status === 'closed' ||
         query.status === 'pending'
           ? query.status
           : null;
+      const sourceId = query.sourceId !== undefined ? UuidSchema.parse(query.sourceId).toLowerCase() : undefined;
+      const conditions = ['q.code_session_id = $1'];
+      const params: unknown[] = [id];
+      if (status) {
+        params.push(status);
+        conditions.push(`q.status = $${params.length}`);
+      }
+      if (sourceId) {
+        // 收件箱直达只补取仍有效且可见的原提问：待决、未归档且未早于归档截止点；旧列表调用不受此分支影响。
+        params.push(sourceId);
+        conditions.push(`q.id = $${params.length}`);
+        conditions.push(`q.status = 'pending'`);
+        conditions.push(`s.archived_at IS NULL`);
+        conditions.push(`(s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)`);
+      }
       const rows = await dbContext.query<CodeQuestionRow>(
         `SELECT q.id, q.code_session_id, q.req_id, q.title, q.questions_json,
                 q.response_mode, q.status, q.answers_json, q.closed_reason,
                 q.created_at, q.answered_at
          FROM code_questions q
          JOIN code_sessions s ON s.id = q.code_session_id
-         WHERE q.code_session_id = $1 ${status ? 'AND q.status = $2' : ''}
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE ${conditions.join(' AND ')}
          ORDER BY q.created_at DESC
          LIMIT 50`,
-        status ? [id, status] : [id]
+        params
       );
       return createSuccess({ items: rows.map(toQuestionDto) });
     }
@@ -4739,7 +4755,18 @@ export function registerCodeRoutes(
               WHERE id = $1`, [id, '会话已中断或中止，提问失效']);
             return { attention: await settlePendingAttention(tx, sessionId, { questionIds: [id] }, 'source_invalid') };
           }
-          return { row };
+          // 答复只能发给原问题所属安装的当前登记连接；锁内复核归属，避免把旧问题发到接管在线连接的另一安装或新目标。
+          const connection = captureCodeDispatchConnection(workerHub);
+          if (!connection) {
+            throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+              message: 'Worker offline when answering question', userMessage: '主力电脑离线，请先开机连接后重试' });
+          }
+          if (connection.nodeId !== slot.worker_node_id) {
+            throw new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,
+              message: `Question ${id} belongs to another worker install`,
+              userMessage: '该提问属于另一台安装，请在原安装重连后处理；本次答复不会发送到当前安装' });
+          }
+          return { row, connectionIdentity: connection.identity };
         });
         if (!question.row) {
           workerHub.publishCodeAttention(question.attention);
@@ -4749,10 +4776,10 @@ export function registerCodeRoutes(
         const finish = workerHub.beginQuestionAnswer(sessionId, id);
         if (!finish) throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
           message: 'Question answer already in progress', userMessage: '正在提交该提问的回答，请刷新后再试' });
-        // 发送时持有会话门，等待回复时释放，允许停止和入站帧继续处理。
+        // 发送时持有会话门并绑定锁内捕获的连接身份；等待回复时释放会话门，允许停止和入站帧继续处理。
         const reply = workerHub.callWorkerRpc('code.answer_question', {
           sessionId, reqId: question.row.req_id, answers: body.answers,
-        });
+        }, undefined, question.connectionIdentity);
         return { reply, finish };
       });
       if (!started) {
