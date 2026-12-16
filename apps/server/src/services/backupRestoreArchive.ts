@@ -21,6 +21,7 @@ import {
 } from '../db/backupRestoreConnection.js';
 import {
   RestoreSqlReplayer,
+  StagedStatementFile,
   type RestoreExecutionMetrics,
   type RestoreSqlExecutor,
 } from './backupRestoreSql.js';
@@ -104,8 +105,12 @@ export class RestoreStagingArea {
   }
 }
 
+/** 本应用暂存目录命名：r-<pid>-<6 位 mkdtemp 随机后缀>；只清理明确属于本应用且进程已退出的目录。 */
+const OWN_STAGING_DIR_RE = /^r-(\d+)-[A-Za-z0-9]{6}$/;
+
 /**
- * 启动时清理上次崩溃/强杀遗留的暂存目录；跳过本进程仍在使用的目录和仍存活的其它进程目录。
+ * 启动时清理上次崩溃/强杀遗留的暂存目录；仅认领本应用命名且 pid 已退出的目录，
+ * 活跃目录、存活进程目录和陌生/未知目录一律保留，避免误删外部或仍在使用的数据。
  */
 export async function cleanupStaleRestoreStaging(): Promise<number> {
   let entries: fs.Dirent[];
@@ -118,24 +123,18 @@ export async function cleanupStaleRestoreStaging(): Promise<number> {
   let removed = 0;
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
+    if (!OWN_STAGING_DIR_RE.test(entry.name)) continue;
     const fullPath = path.join(STAGING_ROOT, entry.name);
     if (activeStagingDirs.has(fullPath)) continue;
-    const pidMatch = /^r-(\d+)-/.exec(entry.name);
-    let stale = true;
-    if (pidMatch) {
-      const pid = Number(pidMatch[1]);
-      if (pid === process.pid) {
-        stale = false;
-      } else {
-        try {
-          process.kill(pid, 0);
-          stale = false;
-        } catch (error) {
-          stale = (error as NodeJS.ErrnoException).code === 'ESRCH';
-        }
-      }
+    const pid = Number(/^r-(\d+)-/.exec(entry.name)![1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      alive = (error as NodeJS.ErrnoException).code !== 'ESRCH';
     }
-    if (!stale) continue;
+    if (alive) continue;
     try {
       await fsp.rm(fullPath, { recursive: true, force: true });
       removed += 1;
@@ -153,22 +152,18 @@ export async function cleanupStaleRestoreStaging(): Promise<number> {
 export interface DecodedBackupEnvelope {
   format: 'pg_custom' | 'nbot_logical_v1';
   exportedAt: string | null;
-  archivePath: string | null;
+  /** 原生归档仅以进程内密钥认证加密帧暂存，不落明文临时副本。 */
+  archiveFile: StagedStatementFile | null;
   archiveBytes: number;
-  tablesJsonPath: string | null;
+  /** 逻辑 tables JSON 仅以进程内密钥认证加密帧暂存，不落明文临时副本。 */
+  tablesFile: StagedStatementFile | null;
   tablesJsonBytes: number;
 }
 
-async function writeAll(handle: fsp.FileHandle, data: Buffer): Promise<void> {
-  let offset = 0;
-  while (offset < data.length) {
-    const result = await handle.write(data, offset, data.length - offset);
-    if (result.bytesWritten <= 0) throw new Error('short write');
-    offset += result.bytesWritten;
-  }
-}
-
-/** 有界 JSON 信封流解析器：只提取受支持字段，pgDumpBase64 增量解码到私有归档文件。 */
+/**
+ * 有界 JSON 信封流解析器：只提取受支持字段；pgDumpBase64 与逻辑 tables 均写入
+ * 进程内临时密钥认证加密的帧暂存文件，磁盘上不出现可直接读取的归档/JSON 明文。
+ */
 class EnvelopeJsonParser {
   private decoderState:
     | 'start'
@@ -190,15 +185,14 @@ class EnvelopeJsonParser {
   private seenKeys = new Set<string>();
   private formatValue: string | null = null;
   private exportedAtValue: string | null = null;
-  private archiveHandle: fsp.FileHandle | null = null;
-  private archivePath: string | null = null;
+  private archiveFile: StagedStatementFile | null = null;
   private archiveBytes = 0;
   private base64Remainder = '';
   private base64PaddingPending: string | null = null;
   private base64RawChars = 0;
   private base64OutParts: Buffer[] = [];
-  private tablesHandle: fsp.FileHandle | null = null;
-  private tablesPath: string | null = null;
+  private tablesFile: StagedStatementFile | null = null;
+  private tablesFinalized = false;
   private tablesBytes = 0;
   private captureDepth = 0;
   private captureStarted = false;
@@ -206,8 +200,12 @@ class EnvelopeJsonParser {
   private captureEscape = false;
   private captureChunk = '';
   private aborted = false;
+  private completed = false;
 
-  constructor(private readonly staging: RestoreStagingArea) {}
+  constructor(
+    private readonly staging: RestoreStagingArea,
+    private readonly faults?: RestoreFaultHooks
+  ) {}
 
   async feed(text: string): Promise<void> {
     let i = 0;
@@ -314,12 +312,11 @@ class EnvelopeJsonParser {
           }
           if (this.currentKey === 'pgDumpBase64') {
             if (ch !== '"') throw this.invalid('Envelope base64 field expected');
-            this.archivePath = this.staging.path(`archive-${randomUUID()}.dump`);
-            try {
-              this.archiveHandle = await fsp.open(this.archivePath, 'wx', 0o600);
-            } catch {
-              throw this.invalid('Unable to create private archive staging file');
-            }
+            this.archiveFile = StagedStatementFile.create(
+              this.staging.path(`archive-${randomUUID()}.enc`),
+              this.staging.key,
+              { maxBytes: RESTORE_MAX_PG_ARCHIVE_BYTES, stage: 'precheck' }
+            );
             this.base64Remainder = '';
             this.base64PaddingPending = null;
             this.base64RawChars = 0;
@@ -330,12 +327,12 @@ class EnvelopeJsonParser {
           }
           if (this.currentKey === 'tables') {
             if (ch !== '{' && ch !== '[') throw this.invalid('Logical backup tables payload invalid');
-            this.tablesPath = this.staging.path(`tables-${randomUUID()}.json`);
-            try {
-              this.tablesHandle = await fsp.open(this.tablesPath, 'wx', 0o600);
-            } catch {
-              throw this.invalid('Unable to create private logical staging file');
-            }
+            this.tablesFile = StagedStatementFile.create(
+              this.staging.path(`tables-${randomUUID()}.enc`),
+              this.staging.key,
+              { maxBytes: RESTORE_MAX_OUTER_BYTES, stage: 'precheck' }
+            );
+            this.tablesFinalized = false;
             this.captureDepth = 0;
             this.captureStarted = false;
             this.captureInString = false;
@@ -528,8 +525,11 @@ class EnvelopeJsonParser {
     if (this.archiveBytes + data.length > RESTORE_MAX_PG_ARCHIVE_BYTES) {
       throw new RestoreValidationError('archive_too_large', MSG_ARCHIVE_INVALID);
     }
-    if (!this.archiveHandle) throw this.invalid('Envelope base64 state invalid');
-    await writeAll(this.archiveHandle, data);
+    if (!this.archiveFile) throw this.invalid('Envelope base64 state invalid');
+    if (this.faults?.stagingWriteFailure) {
+      throw new RestoreStageError('precheck', 'RESTORE_STAGING_FAILED');
+    }
+    this.archiveFile.append(data);
     this.archiveBytes += data.length;
   }
 
@@ -548,9 +548,8 @@ class EnvelopeJsonParser {
     }
     if (this.base64Remainder.length > 0) throw this.invalid('Envelope base64 length invalid');
     await this.flushBase64Output();
-    if (this.archiveHandle) {
-      await this.archiveHandle.close().catch(() => undefined);
-      this.archiveHandle = null;
+    if (this.archiveFile) {
+      this.archiveFile.finalize();
     }
     this.decoderState = 'comma';
   }
@@ -589,9 +588,9 @@ class EnvelopeJsonParser {
       this.captureChunk += ch;
       if (this.captureDepth === 0) {
         await this.flushCapture();
-        if (this.tablesHandle) {
-          await this.tablesHandle.close().catch(() => undefined);
-          this.tablesHandle = null;
+        if (this.tablesFile && !this.tablesFinalized) {
+          this.tablesFile.finalize();
+          this.tablesFinalized = true;
         }
         this.decoderState = 'comma';
       }
@@ -602,10 +601,13 @@ class EnvelopeJsonParser {
 
   private async flushCapture(): Promise<void> {
     if (this.captureChunk.length === 0) return;
-    if (!this.tablesHandle) throw this.invalid('Logical backup tables state invalid');
+    if (!this.tablesFile) throw this.invalid('Logical backup tables state invalid');
     const buffer = Buffer.from(this.captureChunk, 'utf8');
     this.captureChunk = '';
-    await writeAll(this.tablesHandle, buffer);
+    if (this.faults?.stagingWriteFailure) {
+      throw new RestoreStageError('precheck', 'RESTORE_STAGING_FAILED');
+    }
+    this.tablesFile.append(buffer);
     this.tablesBytes += buffer.length;
   }
 
@@ -616,35 +618,35 @@ class EnvelopeJsonParser {
       throw new RestoreValidationError('unsupported_format', MSG_PAYLOAD);
     }
     if (this.formatValue === 'pg_custom') {
-      if (!this.archivePath || this.archiveHandle !== null) throw this.invalid('Missing pg_custom binary payload');
-      if (this.tablesHandle) {
-        await this.tablesHandle.close().catch(() => undefined);
-        this.tablesHandle = null;
+      if (!this.archiveFile) throw this.invalid('Missing pg_custom binary payload');
+      if (this.tablesFile) {
+        this.tablesFile.deleteSync();
+        this.tablesFile = null;
       }
+      this.completed = true;
       return {
         format: 'pg_custom',
         exportedAt: this.exportedAtValue,
-        archivePath: this.archivePath,
+        archiveFile: this.archiveFile,
         archiveBytes: this.archiveBytes,
-        tablesJsonPath: null,
+        tablesFile: null,
         tablesJsonBytes: 0,
       };
     }
-    if (!this.tablesPath) throw new RestoreValidationError('logical_payload_invalid', MSG_LOGICAL_INVALID);
-    if (this.tablesHandle) {
-      await this.tablesHandle.close().catch(() => undefined);
-      this.tablesHandle = null;
+    if (!this.tablesFile || !this.tablesFinalized) {
+      throw new RestoreValidationError('logical_payload_invalid', MSG_LOGICAL_INVALID);
     }
-    if (this.archiveHandle) {
-      await this.archiveHandle.close().catch(() => undefined);
-      this.archiveHandle = null;
+    if (this.archiveFile) {
+      this.archiveFile.deleteSync();
+      this.archiveFile = null;
     }
+    this.completed = true;
     return {
       format: 'nbot_logical_v1',
       exportedAt: this.exportedAtValue,
-      archivePath: null,
+      archiveFile: null,
       archiveBytes: 0,
-      tablesJsonPath: this.tablesPath,
+      tablesFile: this.tablesFile,
       tablesJsonBytes: this.tablesBytes,
     };
   }
@@ -652,13 +654,15 @@ class EnvelopeJsonParser {
   async abort(): Promise<void> {
     if (this.aborted) return;
     this.aborted = true;
-    if (this.archiveHandle) {
-      await this.archiveHandle.close().catch(() => undefined);
-      this.archiveHandle = null;
-    }
-    if (this.tablesHandle) {
-      await this.tablesHandle.close().catch(() => undefined);
-      this.tablesHandle = null;
+    if (!this.completed) {
+      if (this.archiveFile) {
+        this.archiveFile.deleteSync();
+        this.archiveFile = null;
+      }
+      if (this.tablesFile) {
+        this.tablesFile.deleteSync();
+        this.tablesFile = null;
+      }
     }
   }
 
@@ -684,6 +688,10 @@ async function verifyOuterAuthentication(
   authTag: Buffer
 ): Promise<void> {
   const stream = fs.createReadStream(outerPath, { start: 36, highWaterMark: 64 * 1024 });
+  let streamFailure: unknown = null;
+  stream.on('error', (error) => {
+    streamFailure = error;
+  });
   try {
     const decipher = createAesGcmStreamDecipher(backupKey, iv, authTag);
     for await (const chunk of stream) {
@@ -692,6 +700,8 @@ async function verifyOuterAuthentication(
     decipher.final();
   } catch {
     stream.destroy();
+    // 读暂存密文时的磁盘/IO 故障是本地可重试失败，不能伪装成认证失败 422。
+    if (streamFailure) throw new RestoreStageError('precheck', 'RESTORE_STAGING_FAILED');
     throw new RestoreValidationError('decrypt_failed', MSG_DECRYPT);
   }
 }
@@ -704,12 +714,16 @@ export async function decodeBackupEnvelopeFromFile(options: {
   outerPath: string;
   backupKey: string;
   staging: RestoreStagingArea;
+  faults?: RestoreFaultHooks;
 }): Promise<DecodedBackupEnvelope> {
   let stat: fs.Stats;
   try {
     stat = await fsp.stat(options.outerPath);
-  } catch {
-    throw new RestoreValidationError('outer_missing', MSG_PAYLOAD);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new RestoreValidationError('outer_missing', MSG_PAYLOAD);
+    }
+    throw new RestoreStageError('precheck', 'RESTORE_STAGING_FAILED');
   }
   if (stat.size > RESTORE_MAX_OUTER_BYTES) {
     throw new RestoreValidationError('outer_too_large', '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动');
@@ -718,17 +732,26 @@ export async function decodeBackupEnvelopeFromFile(options: {
     throw new RestoreValidationError('bad_magic', MSG_BAD_MAGIC);
   }
   const header = Buffer.alloc(36);
-  const handle = await fsp.open(options.outerPath, 'r');
+  let handle: fsp.FileHandle;
+  try {
+    handle = await fsp.open(options.outerPath, 'r');
+  } catch {
+    throw new RestoreStageError('precheck', 'RESTORE_STAGING_FAILED');
+  }
   try {
     let read = 0;
     while (read < 36) {
       const result = await handle.read(header, read, 36 - read, read);
-      if (result.bytesRead <= 0) throw new Error('short header');
+      if (result.bytesRead <= 0) {
+        await handle.close().catch(() => undefined);
+        throw new RestoreValidationError('bad_magic', MSG_BAD_MAGIC);
+      }
       read += result.bytesRead;
     }
-  } catch {
+  } catch (error) {
     await handle.close().catch(() => undefined);
-    throw new RestoreValidationError('bad_magic', MSG_BAD_MAGIC);
+    if (error instanceof RestoreValidationError) throw error;
+    throw new RestoreStageError('precheck', 'RESTORE_STAGING_FAILED');
   }
   await handle.close().catch(() => undefined);
   if (!header.subarray(0, 8).equals(BACKUP_MAGIC)) {
@@ -738,9 +761,10 @@ export async function decodeBackupEnvelopeFromFile(options: {
   const tag = header.subarray(20, 36);
   await verifyOuterAuthentication(options.outerPath, options.backupKey, iv, tag);
 
-  const parser = new EnvelopeJsonParser(options.staging);
+  const parser = new EnvelopeJsonParser(options.staging, options.faults);
   let output: PassThrough | null = null;
   let streamDone: Promise<void> | null = null;
+  let sourceFailure: unknown = null;
   try {
     const decipher = createAesGcmStreamDecipher(options.backupKey, iv, tag);
     const decipherTransform = new Transform({
@@ -775,8 +799,12 @@ export async function decodeBackupEnvelopeFromFile(options: {
       },
     });
     output = new PassThrough({ highWaterMark: 64 * 1024 });
+    const outerStream = fs.createReadStream(options.outerPath, { start: 36, highWaterMark: 64 * 1024 });
+    outerStream.on('error', (error) => {
+      sourceFailure = error;
+    });
     streamDone = pipeline(
-      fs.createReadStream(options.outerPath, { start: 36, highWaterMark: 64 * 1024 }),
+      outerStream,
       decipherTransform,
       createGunzip({ chunkSize: 64 * 1024 }),
       limiter,
@@ -800,7 +828,8 @@ export async function decodeBackupEnvelopeFromFile(options: {
       }
     }
     await parser.abort();
-    if (error instanceof RestoreValidationError) throw error;
+    if (error instanceof RestoreValidationError || error instanceof RestoreStageError) throw error;
+    if (sourceFailure) throw new RestoreStageError('precheck', 'RESTORE_STAGING_FAILED');
     throw new RestoreValidationError('payload_invalid', MSG_PAYLOAD);
   }
   try {
@@ -809,6 +838,69 @@ export async function decodeBackupEnvelopeFromFile(options: {
     await parser.abort();
     throw error;
   }
+}
+
+/** 将进程内临时密钥加密的暂存文件按帧解密为带 64 KiB 回压的只读流，不在磁盘生成解密副本。 */
+export function createStagingDecryptStream(file: StagedStatementFile): PassThrough {
+  const out = new PassThrough({ highWaterMark: 64 * 1024 });
+  void (async () => {
+    let reader: Awaited<ReturnType<StagedStatementFile['openReader']>> | null = null;
+    try {
+      reader = await file.openReader();
+      await reader.streamPlaintext(async (chunk) => {
+        if (out.destroyed) throw new RestoreStageError('precheck', 'RESTORE_STAGING_CORRUPT');
+        if (!out.write(chunk)) {
+          await new Promise<void>((resolve, reject) => {
+            const cleanup = () => {
+              out.off('drain', onDrain);
+              out.off('error', onError);
+              out.off('close', onClose);
+            };
+            const onDrain = () => {
+              cleanup();
+              resolve();
+            };
+            const onError = (error: Error) => {
+              cleanup();
+              reject(error);
+            };
+            const onClose = () => {
+              cleanup();
+              reject(new RestoreStageError('precheck', 'RESTORE_STAGING_CORRUPT'));
+            };
+            out.once('drain', onDrain);
+            out.once('error', onError);
+            out.once('close', onClose);
+          });
+        }
+      });
+      out.end();
+    } catch (error) {
+      out.destroy(error instanceof Error ? error : new RestoreStageError('precheck', 'RESTORE_STAGING_CORRUPT'));
+    } finally {
+      await reader?.close().catch(() => undefined);
+    }
+  })();
+  return out;
+}
+
+/** 解密读取逻辑暂存文本；仅在内存还原旧逻辑格式载荷，不在磁盘写明文副本。 */
+export async function readStagedText(file: StagedStatementFile): Promise<string> {
+  const reader = await file.openReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    await reader.streamPlaintext(async (chunk) => {
+      total += chunk.length;
+      if (total > RESTORE_MAX_OUTER_BYTES) {
+        throw new RestoreStageError('precheck', 'RESTORE_STAGING_LIMIT');
+      }
+      chunks.push(Buffer.from(chunk));
+    });
+  } finally {
+    await reader.close().catch(() => undefined);
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
 }
 
 // ---------------------------------------------------------------------------
@@ -822,17 +914,25 @@ interface PgRestoreCaptureResult {
 
 function runPgRestoreCapture(
   args: string[],
-  options: { timeoutMs: number; maxOutputBytes: number; label: string }
+  options: {
+    timeoutMs: number;
+    maxOutputBytes: number;
+    label: string;
+    stdinSource?: PassThrough;
+    onChildSpawned?: (pid: number | null) => void;
+  }
 ): Promise<PgRestoreCaptureResult> {
   return new Promise((resolve, reject) => {
     let child: ChildProcess;
     try {
-      child = spawn('pg_restore', args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
+      child = spawn('pg_restore', args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
     } catch {
       reject(new Error('pg_restore spawn failed'));
       return;
     }
+    options.onChildSpawned?.(child.pid ?? null);
     let settled = false;
+    let inputError: Error | null = null;
     const output: Buffer[] = [];
     let outputBytes = 0;
     let stderrBytes = 0;
@@ -849,7 +949,7 @@ function runPgRestoreCapture(
       reject(new Error(`${options.label} timed out`));
     }, Math.max(1, options.timeoutMs));
     timer.unref?.();
-    const finishError = (message: string) => {
+    const finishError = (error: Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -858,13 +958,21 @@ function runPgRestoreCapture(
       } catch {
         // 忽略
       }
-      reject(new Error(message));
+      reject(error);
     };
+    if (options.stdinSource && child.stdin) {
+      void pipeline(options.stdinSource, child.stdin).catch((error) => {
+        // pg_restore --list 可能只读 TOC 即正常退出导致剩余 stdin 写入 EPIPE；保留错误待 exit code 判定。
+        inputError = error instanceof Error ? error : new RestoreStageError('precheck', 'RESTORE_STAGING_CORRUPT');
+      });
+    } else {
+      child.stdin?.end();
+    }
     child.stdout?.on('data', (chunk: Buffer) => {
       if (settled) return;
       outputBytes += chunk.length;
       if (outputBytes > options.maxOutputBytes) {
-        finishError(`${options.label} output exceeded limit`);
+        finishError(new Error(`${options.label} output exceeded limit`));
         return;
       }
       output.push(Buffer.from(chunk));
@@ -878,11 +986,15 @@ function runPgRestoreCapture(
         stderrTailBytes += part.length;
       }
     });
-    child.on('error', () => finishError(`${options.label} spawn error`));
+    child.on('error', () => finishError(new Error(`${options.label} spawn error`)));
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (inputError instanceof RestoreStageError) {
+        reject(inputError);
+        return;
+      }
       if (code !== 0) {
         const stderrClass = classifyToolStderr(stderrTailSample);
         reject(new Error(`${options.label} exited with code ${code} (${stderrBytes}/${stderrTailBytes}/${stderrClass})`));
@@ -1149,19 +1261,20 @@ function validateTocAgainstMigrations(
 }
 
 export interface NativeArchivePreflight {
-  archivePath: string;
+  archive: StagedStatementFile;
   archiveBytes: number;
   archivedFiles: string[];
   pendingFiles: string[];
   tocEntries: number;
 }
 
-/** 原生归档预检：固定参数 pg_restore --list 校验目录/对象/模式/版本，再仅提取迁移表数据校验前缀。 */
+/** 原生归档预检：固定参数 pg_restore --list 校验目录/对象/模式/版本，再仅提取迁移表数据校验前缀；归档始终经解密流送入 stdin。 */
 export async function preflightNativeArchive(options: {
-  archivePath: string;
+  archive: StagedStatementFile;
   archiveBytes: number;
   knownFiles: string[];
   remainingPerfMs: () => number;
+  onChildSpawned?: (pid: number | null) => void;
 }): Promise<NativeArchivePreflight> {
   if (options.archiveBytes > RESTORE_MAX_PG_ARCHIVE_BYTES) {
     throw invalidArchive('Compressed pg_custom archive exceeds precheck capacity');
@@ -1169,14 +1282,16 @@ export async function preflightNativeArchive(options: {
   let tocText: string;
   try {
     const listTimeout = Math.min(PG_RESTORE_LIST_MAX_MS, Math.max(1, options.remainingPerfMs()));
-    const listResult = await runPgRestoreCapture(['--list', options.archivePath], {
+    const listResult = await runPgRestoreCapture(['--list'], {
       timeoutMs: listTimeout,
       maxOutputBytes: PG_RESTORE_LIST_MAX_BYTES,
       label: 'pg_restore --list',
+      stdinSource: createStagingDecryptStream(options.archive),
+      onChildSpawned: options.onChildSpawned,
     });
     tocText = listResult.stdout.toString('utf8');
   } catch (error) {
-    if (error instanceof RestoreValidationError) throw error;
+    if (error instanceof RestoreValidationError || error instanceof RestoreStageError) throw error;
     throw invalidArchive('Invalid or oversized pg_custom archive');
   }
   const toc = parseToc(tocText);
@@ -1185,22 +1300,24 @@ export async function preflightNativeArchive(options: {
   try {
     const migrationTimeout = Math.min(PG_RESTORE_LIST_MAX_MS, Math.max(1, options.remainingPerfMs()));
     const migrationResult = await runPgRestoreCapture(
-      ['--data-only', '--table', '_nbot_migrations', '--no-owner', '--no-acl', '--file=-', options.archivePath],
+      ['--data-only', '--table', '_nbot_migrations', '--no-owner', '--no-acl', '--file=-'],
       {
         timeoutMs: migrationTimeout,
         maxOutputBytes: metadataBudget,
         label: 'pg_restore migrations',
+        stdinSource: createStagingDecryptStream(options.archive),
+        onChildSpawned: options.onChildSpawned,
       }
     );
     migrationText = migrationResult.stdout.toString('utf8');
   } catch (error) {
-    if (error instanceof RestoreValidationError) throw error;
+    if (error instanceof RestoreValidationError || error instanceof RestoreStageError) throw error;
     throw invalidArchive('Invalid migration metadata in pg_custom archive');
   }
   const archivedFiles = parseMigrationPreflightOutput(migrationText, options.knownFiles);
   validateTocAgainstMigrations(toc, archivedFiles);
   return {
-    archivePath: options.archivePath,
+    archive: options.archive,
     archiveBytes: options.archiveBytes,
     archivedFiles,
     pendingFiles: options.knownFiles.slice(archivedFiles.length),
@@ -1213,7 +1330,7 @@ export async function preflightNativeArchive(options: {
 // ---------------------------------------------------------------------------
 
 export interface ReplayNativeArchiveOptions {
-  archivePath: string;
+  archive: StagedStatementFile;
   executor: RestoreSqlExecutor;
   session: PostgresRestoreSession;
   stagingDir: string;
@@ -1227,17 +1344,28 @@ export interface ReplayNativeArchiveOptions {
 
 /**
  * 固定参数启动 pg_restore --clean --if-exists --no-owner --no-acl --file=-，
- * stdout 经增量 SQL 回放器流入专用连接；失败/取消时停流、回收子进程并等待退出。
+ * 归档经进程内密钥加密暂存的解密流送入 stdin，stdout 经增量 SQL 回放器流入专用连接；
+ * 失败/取消时停流、回收子进程并等待退出。
  */
 export async function replayNativeArchive(options: ReplayNativeArchiveOptions): Promise<void> {
-  const args = ['--clean', '--if-exists', '--no-owner', '--no-acl', '--file=-', options.archivePath];
+  const args = ['--clean', '--if-exists', '--no-owner', '--no-acl', '--file=-'];
   let child: ChildProcess;
   try {
-    child = spawn('pg_restore', args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    child = spawn('pg_restore', args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true });
   } catch {
     throw new RestoreStageError('replay', 'RESTORE_PG_RESTORE_FAILED');
   }
   options.onChildSpawned?.(child.pid ?? null);
+  let inputError: Error | null = null;
+  let inputPromise: Promise<void> = Promise.resolve();
+  if (child.stdin) {
+    const archiveInput = createStagingDecryptStream(options.archive);
+    inputPromise = pipeline(archiveInput, child.stdin).catch((error) => {
+      inputError = error instanceof Error ? error : new RestoreStageError('precheck', 'RESTORE_STAGING_CORRUPT');
+    });
+  } else {
+    inputError = new RestoreStageError('replay', 'RESTORE_PG_RESTORE_FAILED');
+  }
   let stderrBytes = 0;
   let stderrSampleBytes = 0;
   let stderrTailSample = '';
@@ -1300,6 +1428,14 @@ export async function replayNativeArchive(options: ReplayNativeArchiveOptions): 
     }
   }
   await replayer.abortActive().catch(() => undefined);
+  if (pipelineError) {
+    try {
+      child.stdin?.destroy();
+    } catch {
+      // 忽略
+    }
+  }
+  await inputPromise.catch(() => undefined);
 
   let finalExit = exitInfo as { code: number | null; signal: NodeJS.Signals | null; error?: Error } | null;
   if (!finalExit) {
@@ -1320,6 +1456,7 @@ export async function replayNativeArchive(options: ReplayNativeArchiveOptions): 
   }
   options.metrics.pgRestoreStderrBytes += stderrBytes;
   const stderrClass = classifyToolStderr(stderrTailSample);
+  if (inputError instanceof RestoreStageError) throw inputError;
 
   if (pipelineError) {
     if (pipelineError instanceof RestoreStageError) {
@@ -1345,6 +1482,7 @@ export async function replayNativeArchive(options: ReplayNativeArchiveOptions): 
     }
     throw new RestoreStageError('replay', 'RESTORE_SQL_FAILED');
   }
+  if (inputError instanceof RestoreStageError) throw inputError;
   if (!finalExit || finalExit.error || finalExit.code !== 0) {
     throw new RestoreStageError('replay', 'RESTORE_PG_RESTORE_FAILED');
   }

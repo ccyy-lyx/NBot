@@ -82,39 +82,56 @@ export function createEmptyRestoreMetrics(): RestoreExecutionMetrics {
   };
 }
 
-/** 私有加密暂存文件：帧格式为 4 字节明文长度 + 12 字节随机 IV + 密文 + 16 字节 GCM 标签。 */
+/**
+ * 私有加密暂存文件：帧格式为 4 字节明文长度 + 12 字节随机 IV + 密文 + 16 字节 GCM 标签。
+ * 供超 1 MiB 普通语句、已解码原生归档和逻辑 JSON 复用，磁盘上始终只有进程内密钥加密的帧。
+ */
 export class StagedStatementFile {
   readonly path: string;
   private fd: number | null = null;
   private chunkIndex = 0;
   private bytesWritten = 0;
 
-  constructor(filePath: string, private readonly key: Buffer) {
+  constructor(
+    filePath: string,
+    private readonly key: Buffer,
+    private readonly options: { maxBytes: number; stage: string } = {
+      maxBytes: RESTORE_MAX_STAGED_STATEMENT_BYTES,
+      stage: 'replay',
+    }
+  ) {
     this.path = filePath;
   }
 
-  static create(filePath: string, key: Buffer): StagedStatementFile {
-    const file = new StagedStatementFile(filePath, key);
+  static create(
+    filePath: string,
+    key: Buffer,
+    options?: { maxBytes?: number; stage?: string }
+  ): StagedStatementFile {
+    const file = new StagedStatementFile(filePath, key, {
+      maxBytes: options?.maxBytes ?? RESTORE_MAX_STAGED_STATEMENT_BYTES,
+      stage: options?.stage ?? 'replay',
+    });
     try {
       file.fd = fs.openSync(filePath, 'wx+', 0o600);
       // 头部先占位并推进写偏移，结束时再在偏移 0 回填总明文长度。
       fs.writeSync(file.fd, Buffer.alloc(STAGED_HEADER_BYTES));
     } catch {
       file.deleteSync();
-      throw new RestoreStageError('replay', 'RESTORE_STAGING_FAILED');
+      throw new RestoreStageError(file.options.stage, 'RESTORE_STAGING_FAILED');
     }
     return file;
   }
 
   append(plaintext: Buffer): void {
-    if (!this.fd || this.fd < 0) throw new RestoreStageError('replay', 'RESTORE_STAGING_FAILED');
+    if (!this.fd || this.fd < 0) throw new RestoreStageError(this.options.stage, 'RESTORE_STAGING_FAILED');
     if (plaintext.length === 0) return;
     let offset = 0;
     while (offset < plaintext.length) {
       const end = Math.min(plaintext.length, offset + STAGED_FRAME_PLAINTEXT_BYTES);
       const piece = plaintext.subarray(offset, end);
-      if (this.bytesWritten + piece.length > RESTORE_MAX_STAGED_STATEMENT_BYTES) {
-        throw new RestoreStageError('replay', 'RESTORE_STAGING_LIMIT');
+      if (this.bytesWritten + piece.length > this.options.maxBytes) {
+        throw new RestoreStageError(this.options.stage, 'RESTORE_STAGING_LIMIT');
       }
       try {
         const iv = randomBytes(12);
@@ -130,7 +147,7 @@ export class StagedStatementFile {
         fs.writeSync(this.fd, tag);
       } catch (error) {
         if (error instanceof RestoreStageError) throw error;
-        throw new RestoreStageError('replay', 'RESTORE_STAGING_FAILED');
+        throw new RestoreStageError(this.options.stage, 'RESTORE_STAGING_FAILED');
       }
       this.chunkIndex += 1;
       this.bytesWritten += piece.length;
@@ -148,7 +165,7 @@ export class StagedStatementFile {
       fs.closeSync(this.fd);
     } catch {
       this.deleteSync();
-      throw new RestoreStageError('replay', 'RESTORE_STAGING_FAILED');
+      throw new RestoreStageError(this.options.stage, 'RESTORE_STAGING_FAILED');
     } finally {
       this.fd = null;
     }
@@ -171,22 +188,31 @@ export class StagedStatementFile {
   }
 
   async openReader(metrics?: RestoreExecutionMetrics): Promise<StagedStatementReader> {
-    const handle = await fsp.open(this.path, 'r');
+    const stage = this.options.stage;
+    const maxBytes = this.options.maxBytes;
+    let handle: fsp.FileHandle;
+    try {
+      handle = await fsp.open(this.path, 'r');
+    } catch {
+      // 暂存文件打不开属于本地暂存故障，必须走可重试 500，不能当成备份损坏 422。
+      throw new RestoreStageError(stage, 'RESTORE_STAGING_FAILED');
+    }
     const header = Buffer.alloc(STAGED_HEADER_BYTES);
     try {
       await readExact(handle, header, 0, STAGED_HEADER_BYTES, 0);
-    } catch {
+    } catch (error) {
       await handle.close().catch(() => undefined);
-      throw new RestoreStageError('replay', 'RESTORE_STAGING_CORRUPT');
+      if (error instanceof RestoreStageError) throw error;
+      throw new RestoreStageError(stage, 'RESTORE_STAGING_CORRUPT');
     }
     if (!header.subarray(0, 8).equals(STAGED_MAGIC)) {
       await handle.close().catch(() => undefined);
-      throw new RestoreStageError('replay', 'RESTORE_STAGING_CORRUPT');
+      throw new RestoreStageError(stage, 'RESTORE_STAGING_CORRUPT');
     }
     const totalBig = header.readBigUInt64BE(8);
-    if (totalBig > BigInt(RESTORE_MAX_STAGED_STATEMENT_BYTES)) {
+    if (totalBig > BigInt(maxBytes)) {
       await handle.close().catch(() => undefined);
-      throw new RestoreStageError('replay', 'RESTORE_STAGING_CORRUPT');
+      throw new RestoreStageError(stage, 'RESTORE_STAGING_CORRUPT');
     }
     const totalBytes = Number(totalBig);
     const key = this.key;
@@ -203,7 +229,7 @@ export class StagedStatementFile {
             position += 4;
             const plainLen = frameHeader.readUInt32BE(0);
             if (plainLen <= 0 || plainLen > STAGED_MAX_FRAME_BYTES) {
-              throw new RestoreStageError('replay', 'RESTORE_STAGING_CORRUPT');
+              throw new RestoreStageError(stage, 'RESTORE_STAGING_CORRUPT');
             }
             const payload = Buffer.alloc(plainLen + 12 + 16);
             await readExact(handle, payload, 0, payload.length, position);
@@ -218,10 +244,10 @@ export class StagedStatementFile {
               decipher.setAuthTag(tag);
               plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
             } catch {
-              throw new RestoreStageError('replay', 'RESTORE_STAGING_CORRUPT');
+              throw new RestoreStageError(stage, 'RESTORE_STAGING_CORRUPT');
             }
             if (plain.length !== plainLen) {
-              throw new RestoreStageError('replay', 'RESTORE_STAGING_CORRUPT');
+              throw new RestoreStageError(stage, 'RESTORE_STAGING_CORRUPT');
             }
             seenPlain += plainLen;
             chunkIndex += 1;
@@ -229,11 +255,11 @@ export class StagedStatementFile {
             await onChunk(plain);
           }
           if (seenPlain !== totalBytes) {
-            throw new RestoreStageError('replay', 'RESTORE_STAGING_CORRUPT');
+            throw new RestoreStageError(stage, 'RESTORE_STAGING_CORRUPT');
           }
         } catch (error) {
           if (error instanceof RestoreStageError) throw error;
-          throw new RestoreStageError('replay', 'RESTORE_STAGING_CORRUPT');
+          throw new RestoreStageError(stage, 'RESTORE_STAGING_CORRUPT');
         }
       },
       async close(): Promise<void> {

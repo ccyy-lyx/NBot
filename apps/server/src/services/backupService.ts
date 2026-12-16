@@ -81,6 +81,7 @@ import type { ClientHub } from '../ws/clientHub.js';
 import {
   decodeBackupEnvelopeFromFile,
   preflightNativeArchive,
+  readStagedText,
   replayNativeArchive,
   RestoreStagingArea,
   RestoreValidationError,
@@ -227,6 +228,7 @@ export interface RestoreDiagnostics {
   runId: string | null;
   restoreBackendPid: number | null;
   restoreChildPid: number | null;
+  restorePreflightChildPids: number[];
   restoreConnectionTls: boolean | null;
   dedicatedConnectionOpen: boolean;
   lockHeld: boolean;
@@ -467,6 +469,7 @@ export class BackupService {
     runId: null,
     restoreBackendPid: null,
     restoreChildPid: null,
+    restorePreflightChildPids: [],
     restoreConnectionTls: null,
     dedicatedConnectionOpen: false,
     lockHeld: false,
@@ -509,6 +512,7 @@ export class BackupService {
   public getRestoreDiagnostics(): RestoreDiagnostics {
     return {
       ...this.diagnostics,
+      restorePreflightChildPids: [...this.diagnostics.restorePreflightChildPids],
       metrics: { ...this.diagnostics.metrics },
       maintenance: this.maintenance.snapshot(),
     };
@@ -1075,6 +1079,7 @@ export class BackupService {
     this.diagnostics.runId = null;
     this.diagnostics.restoreBackendPid = null;
     this.diagnostics.restoreChildPid = null;
+    this.diagnostics.restorePreflightChildPids = [];
     this.diagnostics.restoreConnectionTls = null;
     this.diagnostics.dedicatedConnectionOpen = false;
     this.diagnostics.lockHeld = false;
@@ -1214,6 +1219,7 @@ export class BackupService {
           outerPath,
           backupKey: encKey,
           staging,
+          faults: this.restoreFaults,
         });
       } catch (error) {
         if (error instanceof RestoreValidationError) {
@@ -1233,7 +1239,7 @@ export class BackupService {
       let archivePrecheck: NativeArchivePreflight | null = null;
       let logicalTables: Record<string, Array<Record<string, unknown>>> | null = null;
       if (decodedEnvelope.format === 'pg_custom') {
-        if (!decodedEnvelope.archivePath) {
+        if (!decodedEnvelope.archiveFile) {
           throw this.validationRestoreError(
             'Missing pg_custom binary payload',
             '备份内缺少 PostgreSQL 归档载荷，已中止恢复'
@@ -1263,10 +1269,13 @@ export class BackupService {
         }
         try {
           archivePrecheck = await preflightNativeArchive({
-            archivePath: decodedEnvelope.archivePath,
+            archive: decodedEnvelope.archiveFile,
             archiveBytes: decodedEnvelope.archiveBytes,
             knownFiles,
             remainingPerfMs,
+            onChildSpawned: (pid) => {
+              if (pid) this.diagnostics.restorePreflightChildPids.push(pid);
+            },
           });
         } catch (error) {
           if (error instanceof RestoreValidationError) {
@@ -1275,7 +1284,7 @@ export class BackupService {
           throw error;
         }
       } else {
-        if (!decodedEnvelope.tablesJsonPath) {
+        if (!decodedEnvelope.tablesFile) {
           throw this.validationRestoreError(
             'Logical backup tables payload is invalid',
             '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
@@ -1283,9 +1292,10 @@ export class BackupService {
         }
         let tablesRaw: unknown;
         try {
-          const rawText = await readFile(decodedEnvelope.tablesJsonPath, 'utf8');
+          const rawText = await readStagedText(decodedEnvelope.tablesFile);
           tablesRaw = JSON.parse(rawText);
-        } catch {
+        } catch (error) {
+          if (error instanceof RestoreStageError) throw error;
           throw this.validationRestoreError(
             'Logical backup tables payload is invalid',
             '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
@@ -1974,19 +1984,24 @@ export class BackupService {
       }
       await refresh();
       checkDeadline();
-      await replayNativeArchive({
-        archivePath: archive.archivePath,
-        executor: tx as unknown as RestoreSqlExecutor,
-        session: tx as unknown as PostgresRestoreSession,
-        stagingDir: options.staging.dir,
-        stagingKey: options.staging.key,
-        metrics: options.metrics,
-        remainingPerfMs: options.remainingPerfMs,
-        refreshTxTimeouts: options.refreshTxTimeouts,
-        faults: this.restoreFaults,
-        onChildSpawned: options.onChildSpawned,
-      });
-      await options.staging.remove(path.basename(archive.archivePath)).catch(() => undefined);
+      this.diagnostics.stage = 'replay';
+      try {
+        await replayNativeArchive({
+          archive: archive.archive,
+          executor: tx as unknown as RestoreSqlExecutor,
+          session: tx as unknown as PostgresRestoreSession,
+          stagingDir: options.staging.dir,
+          stagingKey: options.staging.key,
+          metrics: options.metrics,
+          remainingPerfMs: options.remainingPerfMs,
+          refreshTxTimeouts: options.refreshTxTimeouts,
+          faults: this.restoreFaults,
+          onChildSpawned: options.onChildSpawned,
+        });
+      } finally {
+        archive.archive.deleteSync();
+      }
+      this.diagnostics.stage = 'migrate';
       // 补迁移前显式切回 public 与行级安全，避免归档设置影响无模式限定 DDL。
       await tx.exec("SELECT pg_catalog.set_config('search_path', 'public', false)");
       await tx.exec('SET LOCAL row_security = off');
@@ -2017,6 +2032,7 @@ export class BackupService {
         throw new RestoreStageError('precheck', 'RESTORE_PRECHECK_MISSING');
       }
       // 3b. 逻辑分支：先清派生分组/整理状态、PDF 草稿和权威表，再按既有外键顺序替换权威行。
+      this.diagnostics.stage = 'logical';
       const derivedTables = ['code_attention_recent_groups', 'code_attention_group_cache_meta'];
       for (const table of derivedTables) {
         const present = await tx.query<{ present: string | null }>(

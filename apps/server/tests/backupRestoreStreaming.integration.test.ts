@@ -248,28 +248,40 @@ function wrapNativeEnvelope(archive: Buffer): Buffer {
   ]);
 }
 
-async function startPgRestorePeakRssMonitor(): Promise<{ stop: () => Promise<number> }> {
+/** 按 pg_restore 子进程 PID 分别记录峰值 RSS；由测试按本次恢复登记的 PID 精确取用，不混入其它进程。 */
+async function startPgRestorePeakRssMonitor(): Promise<{ stop: () => Promise<Map<number, number>> }> {
   if (process.platform !== 'win32') {
-    return { stop: async () => 0 };
+    return { stop: async () => new Map<number, number>() };
   }
   const script =
-    '$max=0; for($i=0;$i -lt 2400;$i++){ foreach($p in (Get-Process -Name pg_restore -ErrorAction SilentlyContinue)){ if($p.PeakWorkingSet64 -gt $max){$max=[int64]$p.PeakWorkingSet64} }; Write-Output $max; Start-Sleep -Milliseconds 100 }';
+    'Write-Output "READY"; $peaks=@{}; for($i=0;$i -lt 12000;$i++){ foreach($p in (Get-Process -Name pg_restore -ErrorAction SilentlyContinue)){ $id=[int]$p.Id; $peak=[int64]$p.PeakWorkingSet64; if((-not $peaks.ContainsKey($id)) -or $peak -gt $peaks[$id]){ $peaks[$id]=$peak; Write-Output ("{0}:{1}" -f $id,$peak) } }; Start-Sleep -Milliseconds 15 }';
   const child = spawn(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', script],
     { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }
   );
-  let max = 0;
+  const peaks = new Map<number, number>();
   const readyRef: { resolve: (() => void) | null } = { resolve: null };
   const ready = new Promise<void>((resolve) => {
     readyRef.resolve = resolve;
   });
+  let pending = '';
   child.stdout?.on('data', (chunk: Buffer) => {
-    for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-      if (line.trim().length === 0) continue;
-      const value = Number.parseInt(line.trim(), 10);
-      if (Number.isFinite(value) && value > max) max = value;
-      readyRef.resolve?.();
+    pending += chunk.toString('utf8');
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop() ?? '';
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line === 'READY') {
+        readyRef.resolve?.();
+        continue;
+      }
+      const match = /^(\d+):(\d+)$/.exec(line);
+      if (!match) continue;
+      const pid = Number.parseInt(match[1]!, 10);
+      const peak = Number.parseInt(match[2]!, 10);
+      if (!Number.isFinite(pid) || !Number.isFinite(peak)) continue;
+      peaks.set(pid, Math.max(peaks.get(pid) ?? 0, peak));
     }
   });
   await Promise.race([ready, new Promise<void>((resolve) => setTimeout(resolve, 5000))]);
@@ -281,9 +293,28 @@ async function startPgRestorePeakRssMonitor(): Promise<{ stop: () => Promise<num
         // 忽略
       }
       await new Promise((resolve) => setTimeout(resolve, 150));
-      return max;
+      return new Map(peaks);
     },
   };
+}
+
+function wrapLogicalEnvelope(tables: Record<string, Array<Record<string, unknown>>>): Buffer {
+  return Buffer.concat([
+    Buffer.from('NBOTBK01', 'ascii'),
+    encryptBuffer(
+      gzipSync(
+        Buffer.from(
+          JSON.stringify({
+            format: 'nbot_logical_v1',
+            exportedAt: new Date().toISOString(),
+            tables,
+          }),
+          'utf8'
+        )
+      ),
+      testBackupKey
+    ),
+  ]);
 }
 
 async function readPoolIdentityOnClient(client: pg.PoolClient) {
@@ -730,19 +761,53 @@ describe('S12 大归档分段恢复：SQL 词法、暂存与 COPY 回放', () =>
     }
   });
 
-  it('启动清理只移除已退出进程遗留的私有暂存目录，保留当前进程正在使用的目录', async () => {
+  it('启动清理只认领并移除本应用已退出进程的目录，保留活跃、存活进程与陌生未知目录', async () => {
     const active = await RestoreStagingArea.create();
     await writeFile(path.join(active.dir, 'keep.bin'), 'x');
-    const orphanDir = path.join(stagingRoot, `r-999999-${randomUUID().slice(0, 8)}`);
-    await mkdir(orphanDir, { recursive: true });
-    await writeFile(path.join(orphanDir, 'stale.stg'), 'stale');
+    const liveChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    await new Promise<void>((resolve, reject) => {
+      liveChild.once('spawn', () => resolve());
+      liveChild.once('error', reject);
+    });
+    if (!liveChild.pid) throw new Error('live child pid missing');
+    const deadOwnDir = path.join(stagingRoot, 'r-999999-abcdef');
+    const liveSamePidDir = path.join(stagingRoot, `r-${process.pid}-fedcba`);
+    const liveOtherPidDir = path.join(stagingRoot, `r-${liveChild.pid}-abc123`);
+    const foreignDir = path.join(stagingRoot, `foreign-${randomUUID().slice(0, 8)}`);
     try {
-      await cleanupStaleRestoreStaging();
+      for (const dir of [deadOwnDir, liveSamePidDir, liveOtherPidDir, foreignDir]) {
+        await mkdir(dir, { recursive: true });
+        await writeFile(path.join(dir, 'keep.stg'), 'keep');
+      }
+      const removed = await cleanupStaleRestoreStaging();
+      expect(removed).toBeGreaterThanOrEqual(1);
       expect(existsSync(active.dir)).toBe(true);
-      expect(existsSync(orphanDir)).toBe(false);
+      expect(existsSync(deadOwnDir)).toBe(false);
+      expect(existsSync(liveSamePidDir)).toBe(true);
+      expect(existsSync(liveOtherPidDir)).toBe(true);
+      expect(existsSync(foreignDir)).toBe(true);
+      await cleanupStaleRestoreStaging();
+      expect(existsSync(liveOtherPidDir)).toBe(true);
+      expect(existsSync(foreignDir)).toBe(true);
     } finally {
+      liveChild.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (liveChild.exitCode !== null || liveChild.signalCode !== null) {
+          resolve();
+          return;
+        }
+        liveChild.once('exit', () => resolve());
+        const timer = setTimeout(resolve, 1000);
+        timer.unref?.();
+      });
       await active.cleanup();
-      await rm(orphanDir, { recursive: true, force: true });
+      await rm(deadOwnDir, { recursive: true, force: true });
+      await rm(liveSamePidDir, { recursive: true, force: true });
+      await rm(liveOtherPidDir, { recursive: true, force: true });
+      await rm(foreignDir, { recursive: true, force: true });
     }
     expect(existsSync(active.dir)).toBe(false);
   });
@@ -903,20 +968,33 @@ describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
         const heldClient = await pool.connect();
         const heldBefore = await readPoolIdentityOnClient(heldClient);
         const baselineRss = process.memoryUsage().rss;
-        const samples = { maxInputRss: baselineRss, maxReplayRss: baselineRss, childPeakRss: 0 };
+        const samples = {
+          maxInputRss: 0,
+          inputSampleCount: 0,
+          maxReplayRss: 0,
+          replaySampleCount: 0,
+          replayCopySampleCount: 0,
+          maxReplayCopyBytes: 0,
+        };
         const childMonitor = await startPgRestorePeakRssMonitor();
         let samplingDone = false;
         const sampler = (async () => {
           while (!samplingDone) {
-            const diag = bundle.backupService.getRestoreDiagnostics();
+            const diagNow = bundle.backupService.getRestoreDiagnostics();
             const rss = process.memoryUsage().rss;
-            if (['accepted', 'download', 'precheck', 'maintenance'].includes(diag.stage)) {
+            if (['accepted', 'download', 'precheck', 'maintenance', 'transaction', 'lock', 'credential', 'begin'].includes(diagNow.stage)) {
               samples.maxInputRss = Math.max(samples.maxInputRss, rss);
+              samples.inputSampleCount += 1;
             }
-            if (['transaction', 'commit', 'confirm', 'close'].includes(diag.stage)) {
+            if (diagNow.stage === 'replay') {
               samples.maxReplayRss = Math.max(samples.maxReplayRss, rss);
+              samples.replaySampleCount += 1;
+              if (diagNow.metrics.copyDataBytes > 0) {
+                samples.replayCopySampleCount += 1;
+                samples.maxReplayCopyBytes = Math.max(samples.maxReplayCopyBytes, diagNow.metrics.copyDataBytes);
+              }
             }
-            await new Promise((resolve) => setTimeout(resolve, 40));
+            await new Promise((resolve) => setTimeout(resolve, 10));
           }
         })();
         const requestId = randomUUID();
@@ -933,19 +1011,23 @@ describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
         }
         samplingDone = true;
         await sampler;
-        samples.childPeakRss = await childMonitor.stop();
+        const childPeaks = await childMonitor.stop();
 
-        expect(restoreRes.status).toBe(200);
+        expect(restoreRes.status, restoreRes.text).toBe(200);
         expect(restoreRes.body.data.requestId).toBe(requestId);
         expect(restoreRes.body.data.run.status).toBe('success');
         const diag = bundle.backupService.getRestoreDiagnostics();
         const metrics = diag.metrics;
+        const replayChildPeak = diag.restoreChildPid ? childPeaks.get(diag.restoreChildPid) ?? 0 : 0;
+        const inputChildPeaks = diag.restorePreflightChildPids.map((pid) => childPeaks.get(pid) ?? 0);
+        const inputChildPeak = Math.max(0, ...inputChildPeaks);
         expect(diag.active).toBe(false);
         expect(diag.errorCode).toBeNull();
         expect(diag.dedicatedConnectionOpen).toBe(false);
         expect(diag.lockReleased).toBe(true);
         expect(diag.restoreBackendPid).not.toBeNull();
         expect(diag.restoreChildPid).not.toBeNull();
+        expect(diag.restorePreflightChildPids.length).toBeGreaterThan(0);
         expect(metrics.archiveFormat).toBe('pg_custom');
         expect(metrics.archiveBytes).toBeGreaterThan(0);
         expect(metrics.archiveBytes).toBeLessThanOrEqual(RESTORE_MAX_PG_ARCHIVE_BYTES);
@@ -954,8 +1036,15 @@ describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
         expect(metrics.maxStagedStatementBytes).toBeGreaterThan(1024 * 1024);
         expect(metrics.copyBackpressureWaits).toBeGreaterThan(0);
         expect(metrics.maxCopyBufferedBytes).toBeLessThan(8 * 1024 * 1024);
+        expect(samples.inputSampleCount).toBeGreaterThan(0);
+        expect(samples.maxInputRss).toBeGreaterThan(0);
+        expect(samples.replaySampleCount).toBeGreaterThan(0);
+        expect(samples.maxReplayRss).toBeGreaterThan(0);
+        expect(samples.replayCopySampleCount).toBeGreaterThan(0);
+        expect(samples.maxReplayCopyBytes).toBeGreaterThan(64 * 1024 * 1024);
         expect(samples.maxReplayRss - baselineRss).toBeLessThan(200 * 1024 * 1024);
-        expect(samples.childPeakRss).toBeGreaterThan(0);
+        expect(inputChildPeak).toBeGreaterThan(0);
+        expect(replayChildPeak).toBeGreaterThan(0);
 
         const [summaryAfter] = await db.query<{ count: number; total_bytes: string; digest: string }>(summarySql);
         expect(summaryAfter).toEqual(summaryBefore);
@@ -1030,9 +1119,20 @@ describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
           durationMs: diag.lastDurationMs,
           peakRssBytes: {
             baseline: baselineRss,
-            inputStaging: samples.maxInputRss,
-            replay: samples.maxReplayRss,
-            pgRestoreChild: samples.childPeakRss,
+            inputStagingHub: samples.maxInputRss,
+            replayHub: samples.maxReplayRss,
+            inputStagingChild: inputChildPeak,
+            replayChild: replayChildPeak,
+          },
+          stageSamples: {
+            input: samples.inputSampleCount,
+            replay: samples.replaySampleCount,
+            replayCopyActive: samples.replayCopySampleCount,
+            maxCopyBytesObserved: samples.maxReplayCopyBytes,
+          },
+          childPids: {
+            preflight: diag.restorePreflightChildPids,
+            replay: diag.restoreChildPid,
           },
           backpressureWaits: metrics.copyBackpressureWaits,
           maxCopyBufferedBytes: metrics.maxCopyBufferedBytes,
@@ -1408,11 +1508,32 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
         expect(poolTls.ssl).toBe(true);
 
         const childMonitor = await startPgRestorePeakRssMonitor();
+        const tlsSamples = {
+          maxInputRss: 0,
+          inputSampleCount: 0,
+          maxReplayRss: 0,
+          replaySampleCount: 0,
+          replayCopySampleCount: 0,
+          maxReplayCopyBytes: 0,
+        };
         let seenRestoreTls: boolean | null = null;
         let watching = true;
         const watcher = (async () => {
           while (watching) {
             const diagNow = bundle.backupService.getRestoreDiagnostics();
+            const rss = process.memoryUsage().rss;
+            if (['accepted', 'download', 'precheck', 'maintenance', 'transaction', 'lock', 'credential', 'begin'].includes(diagNow.stage)) {
+              tlsSamples.maxInputRss = Math.max(tlsSamples.maxInputRss, rss);
+              tlsSamples.inputSampleCount += 1;
+            }
+            if (diagNow.stage === 'replay') {
+              tlsSamples.maxReplayRss = Math.max(tlsSamples.maxReplayRss, rss);
+              tlsSamples.replaySampleCount += 1;
+              if (diagNow.metrics.copyDataBytes > 0) {
+                tlsSamples.replayCopySampleCount += 1;
+                tlsSamples.maxReplayCopyBytes = Math.max(tlsSamples.maxReplayCopyBytes, diagNow.metrics.copyDataBytes);
+              }
+            }
             if (diagNow.restoreBackendPid) {
               try {
                 const rows = await db.query<{ ssl: boolean }>(
@@ -1424,7 +1545,7 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
                 // 连接关闭后行消失，保留已观察值
               }
             }
-            await new Promise((resolve) => setTimeout(resolve, 20));
+            await new Promise((resolve) => setTimeout(resolve, 10));
           }
         })();
         const requestId = randomUUID();
@@ -1434,13 +1555,16 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
         });
         watching = false;
         await watcher;
-        const childPeakRss = await childMonitor.stop();
+        const childPeaks = await childMonitor.stop();
         expect(restoreRes.status).toBe(200);
         expect(restoreRes.body.data.run.status).toBe('success');
         const diag = bundle.backupService.getRestoreDiagnostics();
         const metrics = diag.metrics;
+        const replayChildPeak = diag.restoreChildPid ? childPeaks.get(diag.restoreChildPid) ?? 0 : 0;
+        const inputChildPeak = Math.max(0, ...diag.restorePreflightChildPids.map((pid) => childPeaks.get(pid) ?? 0));
         expect(diag.restoreConnectionTls).toBe(true);
         expect(seenRestoreTls).toBe(true);
+        expect(diag.restorePreflightChildPids.length).toBeGreaterThan(0);
         expect(metrics.archiveFormat).toBe('pg_custom');
         expect(metrics.copyDataBytes).toBeGreaterThan(2_000_000);
         expect(metrics.stagedStatementCount).toBeGreaterThanOrEqual(1);
@@ -1448,6 +1572,12 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
         expect(metrics.stagedSendChunkCount).toBeGreaterThan(1);
         expect(metrics.maxCopyBufferedBytes).toBeLessThan(8 * 1024 * 1024);
         expect(diag.restoreBackendPid).not.toBe(poolTls.pid);
+        expect(tlsSamples.inputSampleCount).toBeGreaterThan(0);
+        expect(tlsSamples.replaySampleCount).toBeGreaterThan(0);
+        expect(tlsSamples.replayCopySampleCount).toBeGreaterThan(0);
+        expect(tlsSamples.maxReplayCopyBytes).toBeGreaterThan(1024 * 1024);
+        expect(inputChildPeak).toBeGreaterThan(0);
+        expect(replayChildPeak).toBeGreaterThan(0);
 
         const [digestAfter] = await db.query<{ count: number; total_bytes: string; digest: string }>(digestSql);
         expect(digestAfter).toEqual(digestBefore);
@@ -1493,7 +1623,22 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
           stagedSendBackpressureWaits: metrics.stagedSendBackpressureWaits,
           copyBackpressureWaits: metrics.copyBackpressureWaits,
           maxCopyBufferedBytes: metrics.maxCopyBufferedBytes,
-          childPeakRss: childPeakRss,
+          peakRssBytes: {
+            inputStagingHub: tlsSamples.maxInputRss,
+            replayHub: tlsSamples.maxReplayRss,
+            inputStagingChild: inputChildPeak,
+            replayChild: replayChildPeak,
+          },
+          stageSamples: {
+            input: tlsSamples.inputSampleCount,
+            replay: tlsSamples.replaySampleCount,
+            replayCopyActive: tlsSamples.replayCopySampleCount,
+            maxCopyBytesObserved: tlsSamples.maxReplayCopyBytes,
+          },
+          childPids: {
+            preflight: diag.restorePreflightChildPids,
+            replay: diag.restoreChildPid,
+          },
           durationMs: diag.lastDurationMs,
           digest: digestAfter!.digest,
         };
@@ -1676,3 +1821,271 @@ describe('S12 故障回退、连接隔离与清理', () => {
   );
 });
 
+describe('S12 两格式在途加密暂存、认证异常与暂存故障', () => {
+  it.runIf(hasPostgres && pgToolsReady)(
+    '原生与逻辑两种格式恢复在途仅在私有目录保存认证加密帧暂存，不出现明文归档或 JSON',
+    async () => {
+      const storage = await startMemoryWebDav();
+      const dbUrl = await dispatchDatabaseUrl();
+      const bundle = await createApp({
+        databaseUrl: dbUrl,
+        logger: false,
+        masterKey: testMasterKey,
+        jwtSecret: testJwtSecret,
+        backupKey: testBackupKey,
+        enableBackupScheduler: false,
+      });
+      try {
+        const { baseUrl } = await startHttp(bundle);
+        const owner = await setupOwnerHttp(baseUrl, 'inflight');
+        await configureWebDavHttp(baseUrl, owner.token, storage.endpoint, 'inflight');
+        const db = bundle.dbContext;
+        const [conv] = await db.query<{ id: string }>(
+          `INSERT INTO conversations (kind, title, created_by) VALUES ('dm', '在途暂存验证', $1) RETURNING id`,
+          [owner.userId]
+        );
+        await db.query(
+          `INSERT INTO conversation_members (conversation_id, member_type, user_id) VALUES ($1, 'user', $2)`,
+          [conv!.id, owner.userId]
+        );
+        await db.query(
+          `INSERT INTO chat_messages (conversation_id, sender_type, content)
+           VALUES ($1, 'user', '在途暂存原消息')`,
+          [conv!.id]
+        );
+        await db.query(
+          `INSERT INTO chat_pdf_drafts (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+           VALUES ($1, $2, $3, '在途原草稿.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+          [randomUUID(), conv!.id, owner.userId]
+        );
+        const nativeMarker = `INFLIGHT_NATIVE_${randomUUID().slice(0, 8)}`;
+        const nativeArchive = await exportNativeArchiveFixture({
+          ownerId: owner.userId,
+          label: nativeMarker,
+          cutoffFile: '0053_backup_restore_request_identity.sql',
+        });
+        await storage.put('inflight/native.enc', wrapNativeEnvelope(nativeArchive));
+        const logicalMarker = `INFLIGHT_LOGICAL_MARKER_${randomUUID()}`;
+        await storage.put(
+          'inflight/logical.enc',
+          wrapLogicalEnvelope({
+            code_attention_meta: [{
+              singleton: true,
+              forward_from: '2026-01-01T00:00:00.000Z',
+              marker_note: logicalMarker,
+            }],
+          })
+        );
+        const snapshotBefore = await snapshotCoreDb(db);
+
+        const probeRestore = async (
+          objectKey: string,
+          expectedPrefix: 'archive-' | 'tables-',
+          marker: string
+        ) => {
+          const requestId = randomUUID();
+          let active = true;
+          let sawOwnEncrypted = false;
+          let sawExpectedPrefix = false;
+          const seenFiles = new Set<string>();
+          const plaintextLeaks: string[] = [];
+          const probe = (async () => {
+            while (active) {
+              const dirs = await readdir(stagingRoot, { withFileTypes: true }).catch(() => []);
+              for (const entry of dirs) {
+                if (!entry.isDirectory() || !entry.name.startsWith(`r-${process.pid}-`)) continue;
+                const dirPath = path.join(stagingRoot, entry.name);
+                const files = await readdir(dirPath).catch(() => [] as string[]);
+                for (const file of files) {
+                  if (file === 'outer.bin') continue;
+                  const raw = await readFile(path.join(dirPath, file)).catch(() => null);
+                  if (!raw) continue;
+                  // 除已加密外层下载件外，暂存目录只允许出现带 NBOTSTG1 头的加密帧文件。
+                  if (raw.length < 8 || raw.subarray(0, 8).toString('ascii') !== 'NBOTSTG1') {
+                    plaintextLeaks.push(`${file}:header`);
+                    continue;
+                  }
+                  if (!file.endsWith('.enc') && !file.endsWith('.stg')) {
+                    plaintextLeaks.push(`${file}:name`);
+                    continue;
+                  }
+                  sawOwnEncrypted = true;
+                  seenFiles.add(file);
+                  if (file.startsWith(expectedPrefix) && file.endsWith('.enc')) sawExpectedPrefix = true;
+                  if (raw.includes(Buffer.from('PGDMP')) || raw.includes(Buffer.from(marker))) {
+                    plaintextLeaks.push(file);
+                  }
+                }
+              }
+              await new Promise((resolve) => setTimeout(resolve, 15));
+            }
+          })();
+          const lockClient = new pg.Client({ connectionString: dbUrl });
+          await lockClient.connect();
+          await lockClient.query('BEGIN');
+          await lockClient.query('LOCK TABLE public.chat_messages IN ACCESS EXCLUSIVE MODE');
+          try {
+            const res = await httpJson(baseUrl, 'POST', '/api/v1/backups/restore', {
+              token: owner.token,
+              body: { objectKey, confirmed: true, requestId },
+            });
+            return { res, requestId, sawOwnEncrypted, sawExpectedPrefix, seenFiles: [...seenFiles], plaintextLeaks };
+          } finally {
+            await lockClient.query('ROLLBACK').catch(() => undefined);
+            await lockClient.end().catch(() => undefined);
+            active = false;
+            await probe;
+          }
+        };
+
+        const nativeResult = await probeRestore('inflight/native.enc', 'archive-', nativeMarker);
+        expect(nativeResult.res.status, nativeResult.res.text).toBe(500);
+        expect(nativeResult.sawOwnEncrypted).toBe(true);
+        expect(nativeResult.sawExpectedPrefix).toBe(true);
+        expect(nativeResult.plaintextLeaks).toEqual([]);
+        expect(await snapshotCoreDb(db)).toEqual(snapshotBefore);
+        const nativeBinding = await readBindingRow(db, owner.userId, nativeResult.requestId);
+        expect(nativeBinding[0]).toMatchObject({
+          status: 'failed',
+          error_detail: RESTORE_UNCOMMITTED_DETAIL,
+          request_id: nativeResult.requestId,
+        });
+
+        const logicalResult = await probeRestore('inflight/logical.enc', 'tables-', logicalMarker);
+        expect(logicalResult.res.status, logicalResult.res.text).toBe(500);
+        expect(logicalResult.sawOwnEncrypted).toBe(true);
+        expect(logicalResult.sawExpectedPrefix).toBe(true);
+        expect(logicalResult.plaintextLeaks).toEqual([]);
+        expect(await snapshotCoreDb(db)).toEqual(snapshotBefore);
+        const logicalBinding = await readBindingRow(db, owner.userId, logicalResult.requestId);
+        expect(logicalBinding[0]).toMatchObject({
+          status: 'failed',
+          error_detail: RESTORE_UNCOMMITTED_DETAIL,
+          request_id: logicalResult.requestId,
+        });
+        expect(bundle.backupService.getMaintenanceState().phase).toBe('open');
+        const stagingEntries = await readdir(stagingRoot).catch(() => [] as string[]);
+        expect(stagingEntries.filter((name) => name.startsWith(`r-${process.pid}-`))).toEqual([]);
+      } finally {
+        await bundle.close();
+        await storage.close();
+      }
+    },
+    120_000
+  );
+
+  it.runIf(hasPostgres && pgToolsReady)(
+    '认证异常在调用归档工具前 422 拒绝，两种格式暂存写入故障按可重试 500 失败且原数据不变',
+    async () => {
+      const storage = await startMemoryWebDav();
+      const dbUrl = await dispatchDatabaseUrl();
+      const bundle = await createApp({
+        databaseUrl: dbUrl,
+        logger: false,
+        masterKey: testMasterKey,
+        jwtSecret: testJwtSecret,
+        backupKey: testBackupKey,
+        enableBackupScheduler: false,
+        restoreFaults: { stagingWriteFailure: true },
+      });
+      try {
+        const { baseUrl } = await startHttp(bundle);
+        const owner = await setupOwnerHttp(baseUrl, 'stagingfail');
+        await configureWebDavHttp(baseUrl, owner.token, storage.endpoint, 'stagingfail');
+        const db = bundle.dbContext;
+        const [conv] = await db.query<{ id: string }>(
+          `INSERT INTO conversations (kind, title, created_by) VALUES ('dm', '认证与暂存故障', $1) RETURNING id`,
+          [owner.userId]
+        );
+        await db.query(
+          `INSERT INTO conversation_members (conversation_id, member_type, user_id) VALUES ($1, 'user', $2)`,
+          [conv!.id, owner.userId]
+        );
+        await db.query(
+          `INSERT INTO chat_messages (conversation_id, sender_type, content) VALUES ($1, 'user', '故障前保留消息')`,
+          [conv!.id]
+        );
+        await db.query(
+          `INSERT INTO chat_pdf_drafts (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+           VALUES ($1, $2, $3, '故障前保留草稿.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+          [randomUUID(), conv!.id, owner.userId]
+        );
+        await db.query(`CREATE SEQUENCE public.s12_restore_seq`);
+        await db.query(`SELECT setval('public.s12_restore_seq', 77, true)`);
+        const archive = await exportNativeArchiveFixture({
+          ownerId: owner.userId,
+          label: 'staging-failure',
+          cutoffFile: '0053_backup_restore_request_identity.sql',
+        });
+        const validNative = wrapNativeEnvelope(archive);
+        const tampered = Buffer.from(validNative);
+        tampered[24] = tampered[24]! ^ 0x5a; // 篡改 GCM 认证标签，认证必须先于解包/归档工具失败
+        await storage.put('guards/tampered.enc', tampered);
+        await storage.put('guards/native.enc', validNative);
+        const logicalMarker = `STAGING_FAILURE_LOGICAL_${randomUUID()}`;
+        await storage.put(
+          'guards/logical.enc',
+          wrapLogicalEnvelope({
+            code_attention_meta: [{
+              singleton: true,
+              forward_from: '2026-01-01T00:00:00.000Z',
+              marker_note: logicalMarker,
+            }],
+          })
+        );
+        const snapshotBefore = await snapshotCoreDb(db);
+
+        const tamperedRequestId = randomUUID();
+        const tamperedRes = await httpJson(baseUrl, 'POST', '/api/v1/backups/restore', {
+          token: owner.token,
+          body: { objectKey: 'guards/tampered.enc', confirmed: true, requestId: tamperedRequestId },
+        });
+        expect(tamperedRes.status, tamperedRes.text).toBe(422);
+        expect(tamperedRes.body.error.code).toBe('VALIDATION_ERROR');
+        expect(await snapshotCoreDb(db)).toEqual(snapshotBefore);
+        const tamperedBinding = await readBindingRow(db, owner.userId, tamperedRequestId);
+        expect(tamperedBinding[0]).toMatchObject({
+          status: 'failed',
+          error_detail: RESTORE_VALIDATION_DETAIL,
+          request_id: tamperedRequestId,
+        });
+        const diagAfterAuth = bundle.backupService.getRestoreDiagnostics();
+        expect(diagAfterAuth.restorePreflightChildPids).toEqual([]);
+        expect(diagAfterAuth.restoreChildPid).toBeNull();
+        expect(diagAfterAuth.errorCode).not.toBe('RESTORE_STAGING_FAILED');
+
+        for (const [label, objectKey] of [
+          ['native', 'guards/native.enc'],
+          ['logical', 'guards/logical.enc'],
+        ] as const) {
+          const requestId = randomUUID();
+          const res = await httpJson(baseUrl, 'POST', '/api/v1/backups/restore', {
+            token: owner.token,
+            body: { objectKey, confirmed: true, requestId },
+          });
+          expect(res.status, `${label}: ${res.text}`).toBe(500);
+          expect(res.body.error.code).toBe('INTERNAL_ERROR');
+          expect(res.text).not.toContain('校验未通过');
+          expect(await snapshotCoreDb(db)).toEqual(snapshotBefore);
+          const binding = await readBindingRow(db, owner.userId, requestId);
+          expect(binding[0]).toMatchObject({
+            status: 'failed',
+            error_detail: '从备份恢复失败，当前数据未改动',
+            request_id: requestId,
+          });
+          expect(binding[0]!.error_detail).not.toBe(RESTORE_VALIDATION_DETAIL);
+          const diag = bundle.backupService.getRestoreDiagnostics();
+          expect(diag.errorCode, label).toBe('RESTORE_STAGING_FAILED');
+          expect(diag.restorePreflightChildPids, label).toEqual([]);
+          expect(bundle.backupService.getMaintenanceState().phase).toBe('open');
+          const stagingEntries = await readdir(stagingRoot).catch(() => [] as string[]);
+          expect(stagingEntries.filter((name) => name.startsWith(`r-${process.pid}-`))).toEqual([]);
+        }
+      } finally {
+        await bundle.close();
+        await storage.close();
+      }
+    },
+    120_000
+  );
+});
