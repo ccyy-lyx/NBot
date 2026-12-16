@@ -170,6 +170,13 @@ describe('OpenCode 真实接收证据', () => {
 
   it('只有绑定本轮会话与消息的结果/事件才确认一次，空 JSON、伪造会话、后续拒绝与断流不确认', async () => {
     const mock = await startMock();
+    const direct = makeRuntime(mock.url);
+    expect(direct.isPromptResultAccepted({ sessionID: 'here', parts: [null] }, 'here', 'current')).toBe(false);
+    expect(direct.isPromptResultAccepted({ sessionID: 'here', parts: [{}] }, 'here', 'current')).toBe(false);
+    expect(direct.isPromptResultAccepted({
+      sessionID: 'here',
+      parts: [{ type: 'text', text: 'old', metadata: { nbotRequestId: 'other' } }],
+    }, 'here', 'current')).toBe(false);
     let accepts = 0;
     await runPrompt(mock, (body, ref) => jsonResponse({
       info: { id: 'msg-1', sessionID: ref, role: 'assistant',
@@ -180,6 +187,18 @@ describe('OpenCode 真实接收证据', () => {
 
     const negatives: Array<[(body: Record<string, unknown>, ref: string) => Response, string]> = [
       [() => jsonResponse({}), '空 JSON'],
+      [(_body, ref) => jsonResponse({ sessionID: ref, parts: [null] }), 'JSON 空 part'],
+      [(_body, ref) => jsonResponse({ sessionID: ref, parts: [{}] }), 'JSON 无类型 part'],
+      [(_body, ref) => jsonResponse({ sessionID: ref, parts: [{ type: 'text' }] }), 'JSON 无内容无标识 part'],
+      [(_body, ref) => jsonResponse({ sessionID: ref, parts: [{ type: 'text', text: '' }] }), 'JSON 空文本 part'],
+      [(_body, ref) => jsonResponse({
+        sessionID: ref,
+        parts: [{ type: 'text', text: 'old', metadata: { nbotRequestId: 'other' } }],
+      }), 'JSON part 跨轮请求标识'],
+      [(_body, ref) => jsonResponse({
+        sessionID: ref,
+        parts: [{ type: 'text', text: '冲突', sessionID: `${ref}-other` }],
+      }), 'JSON part 会话冲突'],
       [(_body, ref) => jsonResponse({
         info: { id: 'msg-x', sessionID: `${ref}-forged`, role: 'assistant' },
         parts: [{ type: 'text', text: '伪造会话' }],
@@ -198,6 +217,18 @@ describe('OpenCode 真实接收证据', () => {
       [() => sseResponse([
         'event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"other","part":{"id":"p1","sessionID":"other","type":"text","text":"越权"}}}\n\n',
       ]), '伪造事件会话'],
+      [(_body, ref) => sseResponse([
+        `event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"other","part":{"id":"p1","sessionID":"${ref}","type":"text","text":"冲突"}}}\n\n`,
+      ]), 'SSE 会话字段冲突'],
+      [(_body, ref) => sseResponse([
+        `event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"${ref}","part":{"id":"p1","sessionID":"${ref}","type":"text","text":"old","metadata":{"nbotRequestId":"other"}}}}\n\n`,
+      ]), 'SSE 跨轮请求标识'],
+      [(_body, ref) => sseResponse([
+        `event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"${ref}","part":{"sessionID":"${ref}","type":"text"}}}\n\n`,
+      ]), 'SSE 无内容无标识 part'],
+      [(_body, ref) => sseResponse([
+        `event: message.updated\ndata: {"type":"message.updated","properties":{"info":{"sessionID":"${ref}","role":"assistant"}}}\n\n`,
+      ]), 'SSE 消息无标识'],
       [(_body, ref) => sseResponse([
         `event: session.error\ndata: {"type":"session.error","properties":{"sessionID":"${ref}","error":{"message":"拒绝"}}}\n\n`,
       ]), 'SSE 拒绝'],

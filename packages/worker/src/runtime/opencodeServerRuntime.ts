@@ -106,7 +106,8 @@ function firstNumber(...values: unknown[]): number | undefined {
 function requestMarkerCompatible(values: unknown[], requestId: string): boolean {
   const seen = new Set<unknown>();
   const visit = (value: unknown, depth: number): boolean => {
-    if (depth > 3) return true;
+    if (depth > 4) return true;
+    if (Array.isArray(value)) return value.every((item) => visit(item, depth + 1));
     const record = asRecord(value);
     if (!record || seen.has(record)) return true;
     seen.add(record);
@@ -114,12 +115,45 @@ function requestMarkerCompatible(values: unknown[], requestId: string): boolean 
       const marker = record[key];
       if (typeof marker === 'string' && marker.length > 0 && marker !== requestId) return false;
     }
-    for (const key of ['metadata', 'info', 'message', 'properties', 'part', 'data']) {
+    for (const key of ['metadata', 'info', 'message', 'properties', 'part', 'parts', 'data']) {
       if (key in record && !visit(record[key], depth + 1)) return false;
     }
     return true;
   };
   return values.every((value) => visit(value, 0));
+}
+
+/** 回执中所有显式会话字段都必须指向同一会话；任何冲突都不得确认接收。 */
+function sessionFieldsCompatible(sessionRef: string, values: unknown[]): boolean {
+  for (const value of values) {
+    const record = asRecord(value);
+    if (!record) continue;
+    for (const key of ['sessionID', 'sessionId']) {
+      const raw = record[key];
+      if (typeof raw === 'string' && raw.length > 0 && raw !== sessionRef) return false;
+    }
+  }
+  return true;
+}
+
+/** 有效消息 part：需有类型，并有消息/part 标识或真实内容字段；空对象与空项不算。 */
+function validMessagePart(part: Record<string, unknown>): boolean {
+  if (!firstString(part.type)) return false;
+  return Boolean(firstString(
+    part.id,
+    part.partID,
+    part.messageID,
+    part.messageId,
+    part.text,
+    part.content,
+    part.delta,
+    part.reasoning,
+    part.tool,
+    part.name,
+    part.title,
+    part.patch,
+    part.diff
+  ));
 }
 
 /** 上下文档位的短标签：200000 -> 200K，1048576 -> 1M */
@@ -918,7 +952,8 @@ export class OpenCodeServerRuntime implements AgentRuntime {
     const info = asRecord(root.info) ?? asRecord(root.message);
     if (root.error !== undefined && root.error !== null && root.error !== false) return false;
     if (info && info.error !== undefined && info.error !== null && info.error !== false) return false;
-    if (!requestMarkerCompatible([root, info], requestId)) return false;
+    if (!sessionFieldsCompatible(sessionRef, [root, info])) return false;
+    if (!requestMarkerCompatible([root, info, root.parts, info?.parts], requestId)) return false;
     const candidate = info ?? root;
     const sessionId = firstString(
       candidate.sessionID,
@@ -939,15 +974,16 @@ export class OpenCodeServerRuntime implements AgentRuntime {
       : Array.isArray(candidate.parts)
         ? candidate.parts
         : [];
-    if (!messageId && parts.length === 0) return false;
+    let validParts = 0;
     for (const rawPart of parts) {
       const part = asRecord(rawPart);
       if (!part) continue;
       if (part.error !== undefined && part.error !== null && part.error !== false) return false;
-      const partSession = firstString(part.sessionID, part.sessionId);
-      if (partSession && partSession !== sessionRef) return false;
+      if (!sessionFieldsCompatible(sessionRef, [part])) return false;
+      if (!requestMarkerCompatible([part], requestId)) return false;
+      if (validMessagePart(part)) validParts += 1;
     }
-    return parts.length > 0 || messageId !== undefined;
+    return messageId !== undefined || validParts > 0;
   }
 
   /** 直接 SSE 响应中首个明确绑定会话与本轮的消息事件才可作为接收证据。 */
@@ -961,10 +997,13 @@ export class OpenCodeServerRuntime implements AgentRuntime {
     const props = asRecord(payload.properties) ?? payload;
     const type = firstString(payload.type, message.event) ?? '';
     if (!type || /(?:error|failed|interrupted|aborted|cancelled|canceled)/i.test(type)) return false;
+    if (!sessionFieldsCompatible(sessionRef, [payload, props])) return false;
     if (!requestMarkerCompatible([payload, props], requestId)) return false;
     const part = asRecord(props.part);
     if (part && (type.startsWith('message.part') || type === 'part.updated' || type === 'part.created')) {
       if (part.error !== undefined && part.error !== null && part.error !== false) return false;
+      if (!sessionFieldsCompatible(sessionRef, [part])) return false;
+      if (!requestMarkerCompatible([part], requestId)) return false;
       const sessionId = firstString(
         part.sessionID,
         part.sessionId,
@@ -973,22 +1012,13 @@ export class OpenCodeServerRuntime implements AgentRuntime {
         payload.sessionID
       );
       if (sessionId !== sessionRef) return false;
-      if (!firstString(part.type)) return false;
-      return Boolean(firstString(
-        part.id,
-        part.partID,
-        part.messageID,
-        part.messageId,
-        part.text,
-        part.content,
-        part.reasoning,
-        part.name,
-        part.tool
-      ));
+      return validMessagePart(part);
     }
     const info = asRecord(props.info) ?? asRecord(props.message);
     if (info && (type === 'message.updated' || type === 'message.created' || type === 'message.received')) {
       if (info.error !== undefined && info.error !== null && info.error !== false) return false;
+      if (!sessionFieldsCompatible(sessionRef, [info])) return false;
+      if (!requestMarkerCompatible([info], requestId)) return false;
       const sessionId = firstString(info.sessionID, info.sessionId, props.sessionID, props.sessionId);
       if (sessionId !== sessionRef) return false;
       return Boolean(firstString(info.id, info.messageID, info.messageId));

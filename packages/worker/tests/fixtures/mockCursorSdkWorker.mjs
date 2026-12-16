@@ -183,6 +183,17 @@ async function handlePrompt(params) {
     emitEvent(session.id, 'done', { content: '本轮完成' });
     return { ok: true, sessionId: 'other-session', turnId: round };
   }
+  if (text.includes('mock-done-only')) {
+    session.currentTurn = null;
+    emitEvent(session.id, 'done', { content: '仅合成完成' });
+    return { ok: true, sessionId: session.id, turnId: round };
+  }
+  if (text.includes('mock-error-only-ok')) {
+    session.currentTurn = null;
+    emitEvent(session.id, 'error', { content: '仅错误后结束' });
+    emitEvent(session.id, 'done', { content: '本轮失败' });
+    return { ok: true, sessionId: session.id, turnId: round };
+  }
 
   emitEvent(session.id, 'thought', { content: `模拟思考：准备处理第 ${round} 轮` });
   await delay(5);

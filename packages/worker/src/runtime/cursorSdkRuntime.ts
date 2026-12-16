@@ -892,11 +892,22 @@ class CursorSdkSession implements AgentSession {
       );
     }
     const mapped = mapCursorNotification(type, rawEvent, context.runId);
-    if (mapped.kind === 'text' && mapped.content?.trim()) context.sawText = true;
-    if (mapped.kind === 'error') context.sawError = true;
-    if (mapped.kind !== 'status' && mapped.kind !== 'usage' && mapped.kind !== 'capability_update') {
+    if (mapped.kind === 'text' && mapped.content?.trim()) {
+      context.sawText = true;
+      context.sawEvidence = true;
+    } else if (mapped.kind === 'thought' && mapped.content?.trim()) {
+      context.sawEvidence = true;
+    } else if (
+      mapped.kind === 'tool_call' ||
+      mapped.kind === 'diff' ||
+      mapped.kind === 'approval_request' ||
+      mapped.kind === 'question' ||
+      mapped.kind === 'plan' ||
+      mapped.kind === 'subagent'
+    ) {
       context.sawEvidence = true;
     }
+    if (mapped.kind === 'error') context.sawError = true;
     context.queue.push(mapped);
     if (type === 'done') context.queue.finish();
   }

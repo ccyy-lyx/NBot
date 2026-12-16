@@ -16,6 +16,12 @@ import type {
 const fixturePath = fileURLToPath(
   new URL('./fixtures/mockCursorSdkWorker.mjs', import.meta.url)
 );
+const fakeSdkPath = fileURLToPath(
+  new URL('./fixtures/mockCursorSdk.mjs', import.meta.url)
+);
+const realWorkerPath = fileURLToPath(
+  new URL('../src/runtime/cursorSdkWorker.ts', import.meta.url)
+);
 const CWD = process.cwd();
 
 let tempDir = '';
@@ -376,7 +382,7 @@ describe('S6 Cursor SDK 运行时：JSONL 子进程契约', () => {
     await sendWith('正常确认第二轮', async () => { accepted += 1; });
     expect(accepted).toBe(1);
 
-    for (const mode of ['mock-ok-false', 'mock-cancel-result', 'mock-no-events', 'mock-wrong-session']) {
+    for (const mode of ['mock-ok-false', 'mock-cancel-result', 'mock-no-events', 'mock-wrong-session', 'mock-done-only', 'mock-error-only-ok']) {
       let calls = 0;
       const events = await sendWith(mode, () => { calls += 1; });
       expect(calls, mode).toBe(0);
@@ -390,6 +396,53 @@ describe('S6 Cursor SDK 运行时：JSONL 子进程契约', () => {
     });
     expect(failedCalls).toBe(1);
   });
+
+  it('真实 cursorSdkWorker 子进程只确认有效 SDK 内容，状态/空项/错误/合成 done/wait 失败不确认且取消后可继续', async () => {
+    const runtime = new CursorSdkRuntime({
+      workerScript: realWorkerPath,
+      env: { NODE_ENV: 'test', NBOT_CURSOR_SDK_MODULE: fakeSdkPath },
+    });
+    runtimes.push(runtime);
+    const status = await runtime.detect();
+    expect(status).toMatchObject({ ready: true, version: 'fake-sdk-1.0' });
+    const session = await runtime.openSession(sessionOptions());
+    const sendWith = async (text: string, onAccepted?: () => void | Promise<void>) =>
+      collect(session.send({ text, workflowSkill: 'auto', onAccepted }));
+
+    let accepted = 0;
+    const okEvents = await sendWith('真实成功首轮', async () => { accepted += 1; });
+    expect(accepted).toBe(1);
+    expect(textOf(okEvents)).toContain('模拟 SDK 收到：真实成功首轮');
+
+    for (const mode of [
+      'fake-status-only',
+      'fake-empty-items',
+      'fake-error-only',
+      'fake-empty-stream',
+      'fake-wrong-run',
+      'fake-wait-reject',
+    ]) {
+      let calls = 0;
+      const events = await sendWith(mode, () => { calls += 1; });
+      expect(calls, mode).toBe(0);
+      expect(events.length, mode).toBeGreaterThan(0);
+    }
+
+    let cancelCalls = 0;
+    const slowTurn = collect(session.send({
+      text: 'fake-cancel-slow',
+      workflowSkill: 'auto',
+      onAccepted: () => { cancelCalls += 1; },
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await session.cancel();
+    await slowTurn;
+    expect(cancelCalls).toBe(0);
+
+    accepted = 0;
+    await sendWith('取消后再次成功', async () => { accepted += 1; });
+    expect(accepted).toBe(1);
+  }, 15000);
 
   it('SDK 不可用时回退 cursor-agent CLI，只列模型并说明无法读取档位', async () => {
     const runtime = new CursorSdkRuntime({
