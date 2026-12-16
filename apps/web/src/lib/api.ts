@@ -14,6 +14,7 @@ import {
   type BackupConfigReq,
   type BackupRestoreReq,
   type BackupRunDto,
+  type RestoreRequestStatusDto,
   type BotDto,
   type BotPatchReq,
   type BotUpsertReq,
@@ -1654,6 +1655,7 @@ export class NBotApiClient {
   public listBackupRuns(): Promise<{
     items: BackupRunDto[];
     lastFailedRun: BackupRunDto | null;
+    restoreRequestVersion?: 1;
   }> {
     return this.request('/api/v1/backups/runs');
   }
@@ -1665,11 +1667,38 @@ export class NBotApiClient {
     });
   }
 
-  public restoreBackup(body: BackupRestoreReq): Promise<{ run: BackupRunDto }> {
+  public restoreBackup(body: BackupRestoreReq, accessToken?: string | null): Promise<{ requestId?: string; run: BackupRunDto }> {
+    this.checkRestoreSession(accessToken);
     return this.request('/api/v1/backups/restore', {
       method: 'POST',
       body: JSON.stringify(body),
       timeoutMs: 60000,
+      ...(accessToken ? { headers: { Authorization: `Bearer ${accessToken}` } } : {}),
+      // 恢复写入不能由通用 401 续期逻辑自动重放。
+      skipRefresh: true,
     });
+  }
+
+  /** 仅查询原请求身份，不创建或重发恢复。 */
+  public getRestoreRequestStatus(requestId: string, accessToken?: string | null): Promise<{ request: RestoreRequestStatusDto }> {
+    this.checkRestoreSession(accessToken);
+    return this.request('/api/v1/backups/restore/status', {
+      method: 'POST',
+      body: JSON.stringify({ requestId }),
+      ...(accessToken ? { headers: { Authorization: `Bearer ${accessToken}` } } : {}),
+      skipRefresh: true,
+      notifyForbidden: false,
+    });
+  }
+
+  /** 换号或退出时不能用新会话代替旧请求的身份。 */
+  private checkRestoreSession(accessToken: string | null | undefined): void {
+    if (accessToken !== undefined && (!accessToken || this.hooks.getAccessToken() !== accessToken)) {
+      throw new ApiClientError(401, {
+        code: ErrorCode.UNAUTHORIZED,
+        message: 'Session changed',
+        userMessage: '登录状态已变化，请重新查看恢复结果',
+      });
+    }
   }
 }
