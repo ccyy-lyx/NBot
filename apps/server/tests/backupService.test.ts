@@ -14,7 +14,6 @@ import { createDbContext, type DbContext } from '../src/db/index.js';
 import { decryptBuffer, encryptBuffer, sha256Hex } from '../src/lib/crypto.js';
 import { BackupService } from '../src/services/backupService.js';
 import { matchesFiveFieldCron } from '../src/services/backupService.js';
-import { ChatPdfDraftService } from '../src/services/chatPdfDrafts.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 import { makeChatPdf, pdfUpload } from './chatPdfFixture.js';
 
@@ -603,6 +602,12 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
           )
       ).toBe(true);
 
+      // 恢复维护关闭了旧实时连接；主人在恢复后重新建立连接并重新鉴权。
+      await ownerWs.close();
+      await partnerWs.close();
+      ownerWs = await connectWsCollector(wsBase, ownerToken);
+      partnerWs = await connectWsCollector(wsBase, partnerToken);
+
       // 8. 模拟 S3 上传 503 故障 -> 记失败日志、擦除明文密钥、本地数据完好、仅主人 WS 收 backup.failed，伴侣 WS 0 条
       s3FailMode = true;
       const failRunRes = await bundle.app.inject({
@@ -755,9 +760,24 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(changedSnapshot).not.toEqual(attentionBefore);
       const restored = await bundle.backupService.restoreBackup(run.objectKey!);
       expect(restored.status).toBe('success');
-      expect((await bundle.app.inject({ url: '/api/v1/code/attention', headers: auth })).json().data).toEqual(attentionBefore);
+      const attentionAfter = (await bundle.app.inject({ url: '/api/v1/code/attention', headers: auth })).json().data;
+      expect(BigInt(attentionAfter.revision)).toBeGreaterThan(BigInt(attentionBefore.revision));
+      expect({ ...attentionAfter, revision: attentionBefore.revision }).toEqual(attentionBefore);
       expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([]);
-      expect(await snapshotBusinessDb(bundle.dbContext, { includeDrafts: false })).toEqual(rowsBefore);
+      const rowsAfter = await snapshotBusinessDb(bundle.dbContext, { includeDrafts: false });
+      expect(rowsAfter.rows.users).toEqual(rowsBefore.rows.users);
+      expect(rowsAfter.rows.conversations).toEqual(rowsBefore.rows.conversations);
+      expect(rowsAfter.rows.chat_messages).toEqual(rowsBefore.rows.chat_messages);
+      expect(rowsAfter.rows.code_attention_meta).toEqual(rowsBefore.rows.code_attention_meta);
+      expect(rowsAfter.rows.code_attention_events).toEqual(rowsBefore.rows.code_attention_events);
+      expect(rowsAfter.rows.code_session_context_cache).toEqual(rowsBefore.rows.code_session_context_cache);
+      expect(rowsAfter.rows._nbot_migrations).toEqual(rowsBefore.rows._nbot_migrations);
+      const stateBefore = (rowsBefore.rows.code_attention_owner_state as Array<{ revision: string; quiet: boolean }>)[0]!;
+      const stateAfter = (rowsAfter.rows.code_attention_owner_state as Array<{ revision: string; quiet: boolean }>)[0]!;
+      expect(stateAfter.quiet).toBe(stateBefore.quiet);
+      expect(BigInt(stateAfter.revision)).toBe(BigInt(stateBefore.revision) + 1n);
+      expect(rowsAfter.columns).toEqual(rowsBefore.columns);
+      expect(rowsAfter.constraints).toEqual(rowsBefore.constraints);
     } finally {
       await bundle.close();
       await storage.close();
@@ -793,8 +813,23 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(envelope.tables).toHaveProperty('code_attention_events');
       expect(envelope.tables).not.toHaveProperty('chat_pdf_drafts');
 
-      const restore = (tables: Record<string, Array<Record<string, unknown>>>) =>
-        bundle.backupService['restoreLogicalTables'](tables);
+      await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: 'http://127.0.0.1:9/dav', bucket: '',
+        region: 'auto', prefix: 'legacy', accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false });
+      const restore = async (tables: Record<string, Array<Record<string, unknown>>>) => {
+        const payload = {
+          format: 'nbot_logical_v1',
+          exportedAt: new Date().toISOString(),
+          tables,
+        };
+        const blob = Buffer.concat([
+          Buffer.from('NBOTBK01', 'ascii'),
+          encryptBuffer(gzipSync(Buffer.from(JSON.stringify(payload), 'utf8')), testBackupKey),
+        ]);
+        (bundle.backupService as unknown as { downloadObject: () => Promise<Buffer> }).downloadObject =
+          async () => blob;
+        return bundle.backupService.restoreBackup(`legacy/${randomUUID()}.nbotbk.enc`);
+      };
 
       // 缺全部新增键：新表视为空，同一事务补 code_attention_meta 默认 singleton。
       const oldAll = structuredClone(envelope);
@@ -802,7 +837,10 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
         'code_attention_events', 'code_session_context_cache']) delete oldAll.tables![key];
       await restore(oldAll.tables!);
       expect(await bundle.dbContext.query('SELECT singleton FROM code_attention_meta')).toEqual([{ singleton: true }]);
-      for (const table of ['code_attention_owner_state', 'code_attention_events', 'code_session_context_cache']) {
+      // 恢复后账号版本至少推进到替换前与归档较大值 + 1，旧游标作废。
+      expect(await bundle.dbContext.query('SELECT owner_user_id, quiet, revision::text AS revision FROM code_attention_owner_state'))
+        .toEqual([{ owner_user_id: ownerId, quiet: false, revision: '1' }]);
+      for (const table of ['code_attention_events', 'code_session_context_cache']) {
         expect(await bundle.dbContext.query(`SELECT 1 FROM ${table}`)).toEqual([]);
       }
 
@@ -909,10 +947,7 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         [randomUUID(), ids.conversationId, ids.userId]);
         await db.query(`UPDATE code_attention_meta SET forward_from = '2026-01-02T03:04:05Z'`);
 
-        const pdfDrafts = new ChatPdfDraftService(db, testMasterKey);
-        const service = createBackupService(db, url, {
-          withPdfRestoreCleanup: (restore) => pdfDrafts.withRestoreCleanup(restore),
-        });
+        const service = createBackupService(db, url);
         const run = await restoreArchiveViaService(service, archive);
         expect(run.status).toBe('success');
 
@@ -983,18 +1018,16 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
           VALUES ($1, $2, $3, 'current.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
         [randomUUID(), ids.conversationId, ids.userId]);
 
-        const pdfDrafts = new ChatPdfDraftService(db, testMasterKey);
-        const service = createBackupService(db, url, {
-          withPdfRestoreCleanup: (restore) => pdfDrafts.withRestoreCleanup(restore),
-        });
+        const service = createBackupService(db, url);
         expect((await restoreArchiveViaService(service, archive)).status).toBe('success');
 
         expect(await db.query(`SELECT content FROM chat_messages ORDER BY content`)).toEqual([{ content: 'msg-0052' }]);
         expect(await db.query(`SELECT count(*)::int AS count FROM chat_pdf_drafts`)).toEqual([{ count: 0 }]);
         expect(await db.query('SELECT id, read_at IS NOT NULL AS read FROM code_attention_events'))
           .toEqual([{ id: event.id, read: true }]);
+        // S11 契约：恢复后账号版本推进到替换前与归档较大值 + 1，旧游标作废。
         expect(await db.query('SELECT owner_user_id, quiet, revision::text FROM code_attention_owner_state'))
-          .toEqual([{ owner_user_id: ids.userId, quiet: true, revision: '4' }]);
+          .toEqual([{ owner_user_id: ids.userId, quiet: true, revision: '5' }]);
         expect(await db.query(`SELECT scope_key, settings_key, scan_generation::text AS scan_generation
           FROM code_session_context_cache`))
           .toEqual([{ scope_key: 'c'.repeat(64), settings_key: 'd'.repeat(64), scan_generation: '3' }]);

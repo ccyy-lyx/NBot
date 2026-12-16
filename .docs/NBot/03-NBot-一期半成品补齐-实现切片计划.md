@@ -1,12 +1,13 @@
 # NBot 一期半成品补齐实现切片计划
 
 > **工作区根** `.`（批次 2 的独立开发副本）
+> **上游事实源** `.docs/NBot/01-NBot-一期半成品补齐-需求说明.md`、`.docs/NBot/02-NBot-一期半成品补齐-方案设计.md`。
 >
-> **已确认执行模式** `已拍板（全自动模式锁定 auto 执行）`。每片自测通过并核对脱敏（确保文件和日志没有泄露敏感信息）后本地存档，Git 存档策略为 `slice-auto`。
+> **已确认执行模式** `auto`，切片顺序、粒度及相应代价记为**已拍板（全自动接受推荐及对应代价）**。每片自测通过并核对脱敏（确保文件和日志没有泄露敏感信息）后本地存档，Git 存档策略为 `slice-auto`。本轮依据主管事项 10 的 e331、e333、e364，设计版本见 §1.1。
 
 ## 人话总览
 
-三项功能分 **10 个切片（可单独验证的小步）**。每项先验服务端和本机程序能给出什么结果，再接上你实际点到的界面。每项做完，都可以单独演示有内容、没有内容和出错三种情况。
+三项功能的首轮实现落在 **S1～S10**。下方保留每项的演示入口与既有自测记录。本轮第 3、4 步的回修从 S11 开始。
 
 ### M1 · B1-3 聊天 PDF
 
@@ -39,7 +40,20 @@
 | S9 · 核对实际送达 | 用测试入口发两条任务，核对实际发给助手的内容和回执，看到一次性排除只影响第一条。 |
 | S10 · 本次加载界面联调 | 打开弹层看规则和时间，选一次或会话排除，查看待发、已送达或被拦住的结果。外部自行读取的项目只有说明。 |
 
-阶段 4 以三组功能各自的完整演示和测试结果交接。阶段 3 的计划依据是需求的范围、已拍板决策、真实验收样例，以及方案的界面、接口、数据库变更和测试约定。三组的操作入口和三态示例可直接在原型（用假数据演示的界面样板）里查看。[01 需求说明 §2、§4、§6](01-NBot-一期半成品补齐-需求说明.md) · [02 方案设计 §3、§5～7](02-NBot-一期半成品补齐-方案设计.md) · [三态原型](原型/2026-12-14-一期半成品补齐-原型.html)
+三组的操作入口和三态示例可在原型（用假数据演示的界面样板）里查看。[三态原型](原型/2026-12-14-一期半成品补齐-原型.html)
+
+### 批次 2 第二轮回修 · 第 3、4 步
+
+隔离副本现有数据库脚本到 `0052`，项目基线的分支与本机命令版本差异见 §1.1。01 与已验收的 02 无阻断冲突，Q-04～Q-06 按默认方案推进。两次 0052 验证各自在隔离环境启用和恢复。升级 `0053` 时，备份兼容和收件箱读写随这一版一起启用，PDF 拿到这版预留字段后再启用新的读写判定。
+
+| 编号 | 功能模块分组 | 切片标题 | 所属仓库/端 | 前置依赖 | 做完你能看到/点到什么（含对应黄金样例） |
+| --- | --- | --- | --- | --- | --- |
+| S11 | M4 备份与恢复 | 恢复时暂停业务，断线后查结果 | NBot Hub、共享界面 | S10、已核验的第 2 步 `74ddaab` | 主人在原设置确认恢复。还在核实时，备份记录会说「正在确认恢复结果」。核实后可重新打开恢复后的聊天，或继续使用原来的聊天。恢复后可复点 M1-A/C、M2-C。 |
+| S12 | M4 备份与恢复 | 从同一入口恢复大归档 | NBot Hub | S11 | 存入测试备份目标的大聊天备份能完整恢复。中断并确认未保存后，原聊天和原权限仍能使用。已发 PDF 卡片随历史保留，重新使用原文须再选文件。复点 M1-A/C，覆盖 C-B04、C-I01。 |
+| S13 | M2「需要你」 | 升级或恢复后按组翻页 | NBot Hub、共享界面联测 | S12，承接 S4/S5/S6 | 两次接近的失败合为一组，09:11 的失败另列。忽略、归档或到期后重新取清单。换设备仍看得到正确待办和已读状态，家人直接访问会被拒绝。覆盖 M2-A/B/C、E-B04、E-I01、E-I02。 |
+| S14 | M1 聊天 PDF | 超时后草稿不能再发送 | NBot Hub、共享界面联测 | S13，承接 S1/S2/S3 | 两次上传保存失败后仍能重传。超时的草稿无法发送，遇到重启可按提示重新选文件。含图的公开 PDF 仍可读到文字，已发消息卡可查看。覆盖 M1-A/B/C、C-B03 和 Q-04。 |
+
+覆盖矩阵保留三组功能、数据、界面和九条黄金样例，并为两种恢复格式、收件箱分页及 PDF 重启补齐可执行的验收索引。[01 需求说明 §3、§6](01-NBot-一期半成品补齐-需求说明.md) · [02 方案设计 T-05、T-06、§3～4、§6～7](02-NBot-一期半成品补齐-方案设计.md)
 
 ## 1. 环境实查与执行期禁区（非技术人员可跳过）
 
@@ -47,16 +61,18 @@
 
 | 项目 | 实查结果 |
 | --- | --- |
-| 分支与起点 | 当前和目标均为 `feat/phase1-auto-batch`，规划起点 `c12b448aa7b755bafc1ad6b21a3aa003a2925a5f`。基线记载的是此前另一条功能分支。`02` §5.1 的 `fc5086e` 到当前起点只有方案和原型两个文档变更。 |
-| 目录与配置 | 单仓。`apps/server`、`apps/web`、`packages/shared`、`packages/worker` 由根 `package.json` 管理，`vitest.config.ts` 定义 `node-suites` 和 `web-suites`。桌面和安卓共用 Web 界面。`apps/server/drizzle` 最高为 `0049_code_dispatch_state_machine.sql`。 |
-| 本机版本差异 | 默认 PATH（命令查找顺序）先找到 Node 22.23.4，另已实查 Node 24.18.0 可用。npm 当前为 11.16.0。阶段 4 按基线用 Node 24 启动，开工时用 `node --version`、`npm --version` 检查实际选中版本。版本和分支实查差异列入 §5 备查。 |
-| 外部验证环境 | 当前命令查找顺序中未见 `psql` 或 `docker`。PostgreSQL 16、ARM64（云端使用的处理器架构）和桌面、安卓实机结果列为待核实，阶段 4/5 在获准的隔离环境取证。 |
+| 分支与起点 | 本轮隔离分支 `feat/phase1-auto-batch`，HEAD `74ddaab38bedf2ed9150f8663b408976fc9b6bb4`。首轮规划起点为 `c12b448aa7b755bafc1ad6b21a3aa003a2925a5f`，当时迁移到 `0049`。基线登记的当前分支仍是 `feat/code-workspace-redesign`。 |
+| 目录与配置 | 单仓。根 `package.json` 管理 `apps/server`、`apps/web`、`packages/shared`、`packages/worker`，`vitest.config.ts` 定义 `node-suites` 和 `web-suites`。桌面和安卓共用 Web 界面。本轮 `apps/server/drizzle` 最高为 `0052_code_context_cache.sql`，`deploy/Dockerfile.server` 在运行镜像安装 PostgreSQL 16 官方客户端。 |
+| 已验收的设计 | 读取当时尚未提交的 02，SHA-256 为 `769d645f4dacaad8406a1f9d195f13a7c552d71265f3e06405ce304952461697`，与主管事项 10 e364 一致。01 第 5 节和 02 第 4 节无阻断开工项。 |
+| 本机版本差异 | 默认 PATH（命令查找顺序）为 Node 22.23.4，另实查 Node 24.18.0 与 Vitest 3.2.7 可用，npm 为 11.16.0。基线登记 Node 24.12.0 和 npm 11.21.3。执行时选 Node 24，再检查实际版本。基线差异列入 §5。 |
+| 外部验证环境 | 当前 PATH 未找到 `psql`、`pg_dump`、`pg_restore` 或 `docker`。已查实测试工具可选用回环 PostgreSQL，历史真库证据见 §2.1。新回修的 PostgreSQL 16.13、ARM64（云端使用的处理器架构）和实机验收按 Q-05 取证。 |
 
 表内命令均从工作区根 `.` 执行，除非另行标注。已有命令的历史核实与本轮业务验收分别记账。
 
 | 用途 | 命令与核实状态 | 通过标准 |
 | --- | --- | --- |
-| 本轮基线抽检 | `[已核实] [自动]` `npm test -- --project node-suites apps/server/tests/codeDispatchMigration.test.ts` | 规划时 1 个文件、5 个用例通过，退出码 0。 |
+| 首轮规划基线抽检 | `[已核实] [自动]` `npm test -- --project node-suites apps/server/tests/codeDispatchMigration.test.ts` | 首轮规划时 1 个文件、5 个用例通过，退出码 0。 |
+| 本轮工具版本实查 | `[已核实] [自动]` `node --version`、`npm --version`，另用已安装的 Node 24 执行 `node node_modules/vitest/vitest.mjs --version` | 分别看到默认 Node 22.23.4、npm 11.16.0、Node 24.18.0 下的 Vitest 3.2.7。 |
 | 阶段 4 通用检查 | `[已核实，见基线 §2] [自动]` `npm run typecheck`、`npm run lint`、`npm test`、`npm run build` | 每片跑类型检查和 §4 指定测试，模块末片补 lint，批次收尾实跑四条并记录退出码 0。 |
 | 真实 PostgreSQL 16 复验 | `[待核实] [自动·需授权]` 在隔离回环 PostgreSQL 16 集群配置现有测试入口 `NBOT_DISPATCH_TEST_POSTGRES_URL` 后执行 `npm test -- --project node-suites apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/codeAttention.integration.test.ts apps/server/tests/codeContextScan.integration.test.ts apps/server/tests/codeContextDelivery.integration.test.ts`。隔离空库另可配置 `DATABASE_URL` 执行 `npm run db:migrate`。 | 复用 `apps/server/tests/dispatchDatabase.ts` 的隔离库建库与清理。确认驱动为 PostgreSQL 16，空库和 `0049` 升级都过，关键事务断言同样通过。 |
 | 三端操作确认 | `[待核实] [人工]` `npm run dev`，桌面联测另用 `npm run dev:desktop` | 发起 §2.3 的操作，记录浏览器、Tauri 桌面端和安卓设备的观察结果。 |
@@ -68,14 +84,15 @@
 - 本工作区仅做本地切片提交，禁止推送、合并 `main`、部署或接触主工作区。规划阶段只编写本文件。阶段 4 修改范围见各片文件清单，计数含本账本和测试文件。超出边界仍须维持每片最多 20 个文件，按 §5 记录调整。
 - Chat 保留会话与个人记忆隔离。Code 保留原审批、授权目录和归档门禁。规则检查只读。数据落库、响应与广播走同一受控字段白名单，模型或外部助手替身只捕获测试输入，真实 PDF 正文、实际派发文本和原始规则正文均不得进常规日志。
 - `01` §5 的 Q-01～Q-03 继承已获批范围。阶段 4/5 对账时以 §2.1 的初始状态继续执行。遇到需求冲突、技术方案失效或同一问题连续三轮修复未果，把当前片置为 `受阻`，在 §5 记录实证。
+- 第二轮按事项 10 e331/e333 执行，限隔离副本内的本地存档。涉及恢复、迁移、故障注入和性能的验收使用隔离 PostgreSQL 16.13 或 PGlite，测试模型、备份目标与 `NBOT_HOME` 均隔离。两项已批准的实现局限和跨机目录身份证据边界见 §5。
 
 ## 2. 垂直切片依赖、6 态进度账本与断点续跑
 
 ### 2.1 进度账本
 
-六个状态为 `待开发`、`进行中`、`自测通过`、`待人工测试`、`已验收`、`受阻`。本批按派工要求将模板的初始态 `待开工` 记为 `待开发`，阶段 4 定位首个待开始切片时按同一状态处理。单片过定向检查后记 `自测通过`。整批过内部审查和全量验证后进入 `待人工测试`。人工明确验收且当前批次审查无阻断后才能写 `已验收`。
+六个状态为 `待开工`、`进行中`、`自测通过`、`待人工测试`、`已验收`、`受阻`。单片过定向检查后记 `自测通过`。整批过内部审查和全量验证后进入 `待人工测试`。人工明确验收且当前批次审查无阻断后才能写 `已验收`。受阻的证据与续跑条件登记在 §5。
 
-依赖按表从上到下，形成 DAG（每步只依赖排在它前面的步骤）。S3、S6、S10 的前置片都须经过研发主管的后端契约验收，记录真实接口、写入和权限证据后再交前端联调。按此顺序，迁移也按号进入本地分支。
+依赖按表从上到下，每步只依赖排在它前面的步骤。S3、S6、S10 的历史后端契约验收记录继续沿用。S11、S12 依次在 `0052` 验证恢复，S13 一次验收 `0053`、备份兼容、收件箱分组读写，S14 在 S13 通过后启用 PDF 决议。每片记录真实接口、持久化和权限证据后再推进。
 
 | 编号 | 功能模块 | 仓库内负责端 | 前置 | 对应可演示结果 | 文件数 | 状态 | 验收证据 |
 | --- | --- | --- | --- | --- | ---: | --- | --- |
@@ -89,17 +106,21 @@
 | S8 | M3 本次加载 | 共享、服务端 | S7 | 保存偏好、冻结任务选择，拒绝无效选项，M3-B/C | 11 | 自测通过 | Node 24.18.0、npm 11.16.0。PGlite 与回环 PostgreSQL 16.13 定向各 16 过、退出 0（冻结集成 5、自动派发 1、派发状态 10）。最终 PostgreSQL 合跑 S7/S8 共 23 过、退出 0。`npm run typecheck`、`npm run lint`、`git diff --check` 退出 0。实际请求与数据库覆盖偏好并发、换范围、重试、取消重提、老队列、家人零写入和父子会话双门禁。 |
 | S9 | M3 本次加载 | 服务端、Worker | S8 | 发出任务并核对排除回执，M3-B/C | 18 | 自测通过 | 2026-12-15，Node 24.18.0、npm 11.16.0。`npm test -- --project node-suites apps/server/tests/codeContextDelivery.integration.test.ts packages/worker/tests/clientContextDelivery.test.ts packages/worker/tests/clientDispatchState.test.ts packages/worker/tests/workflowBundleMount.test.ts packages/worker/tests/workflowPreview.test.ts` 5 文件 28 过、0 跳过、退出 0；`npm run typecheck`、`npm run lint`、`git diff --check` 退出 0。真实 Hub/Worker 与原生/旧适配器替身核对最终输入字节：首条无技能与路径提示、后条恢复技能仍排路径、其他会话不受影响；直接/队列/回退/租约回补/恢复补派/自动生成均按冻结快照送达，`readEvidence` 仅记真实注入的内置项；交接摘要、不透明续接、非 NBot 模式、非法快照与旧 Worker 均在接触助手前阻断。送达回执真实落库并推送主人，`unknown` 可补证为 `delivered` 且不可回退；错代际、错节点/收据、假回执被拒，重复收据幂等。`CLAUDE.md` 原生读取与 NBot 路径提示独立，家人零读取零实时帧。 |
 | S10 | M3 本次加载 | 界面、模块回归 | S9 | 看扫描结果、设置排除、核对真实送达，M3-A/B/C | 12 | 自测通过 | Node 24.18.0、PostgreSQL 16.13。修复后 S10 定向 7 文件 34 项及全仓 180 文件 1054 项通过、均退出 0；类型检查、lint、构建、`git diff --check` 退出 0。Edge 390px/1280px 明暗三态 12 组和失权 2 项通过。M1～M3 的 S1～S10 自测就绪，待阶段 5 双轴独立审查及人工验收。 [最新提测](审查/最新提测.md) |
+| S11 | M4 备份与恢复 | Hub、共享界面 | S10、`74ddaab` | 主人从恢复记录看到成功、确认未保存或待核验，M1-A/C、M2-C 回归 | 19，含 02 同次存档时 20 | 待前端 | 2026-12-15，Node 24.18.0、Vitest 3.2.7、npm 11.16.0。§4 S11 命令在 PGlite 退出 0：2 文件 6 过、10 跳过（均为 PostgreSQL 专属）；在新建一次性回环 PostgreSQL 16.13（同版 `pg_dump`/`pg_restore`，配置 `NBOT_DISPATCH_TEST_POSTGRES_URL`）退出 0：2 文件 16 过、0 跳过。`npm run typecheck`、`npm run lint`、`npm run build`、`git diff --check` 均退出 0。真实接口证据：成功 200 `{run.status:"success",errorDetail:null}`，校验失败 422 且未进入维护，确认未提交/回滚确认 500 且 `errorDetail="恢复未完成，原有记录保留"`，待核验 503 与记录投影 `status:"running",errorDetail="正在确认恢复结果"`，重复恢复 409，维护期业务/配置 503、健康 200、主人记录查询 200，家人备份记录与收件箱 403 且零相关实时帧；旧 WS 关闭码 1012，恢复后新连接重新鉴权。覆盖原生 0052 与旧 0049 归档、逻辑 0052、专用连接与共享池同 PID 四项设置不变、锁释放、锁等待≤5 秒、提交前/回滚回执/提交回执丢失、控制连接不可用、PGlite 持久库重启与 PG 重启续查、草稿清理、历史 PDF 卡片保留、收件箱版本推进及 `M1-A/C`、`M2-C` 回归。前端两文件及浏览器验收待前端工程师。 |
+| S12 | M4 备份与恢复 | Hub | S11 | 原入口恢复真实大归档，核对历史及隔离连接，M1-A/C、C-B04、C-I01 | 12 | 待开工 | 待跑 §4 S12 大归档、TLS 和有界内存验收。 |
+| S13 | M2 需要你 | Hub、三端回归 | S12（承接 S4/S5/S6） | 旧备份恢复后清单按组翻页，状态同步、到期及时、家人无权，M2-A/B/C | 20 | 待开工 | 待跑 §4 S13 迁移、备份兼容、并发和性能验收。 |
+| S14 | M1 聊天 PDF | Hub、界面回归 | S13（承接 S1/S2/S3） | 超时后附件无法再发，按提示重传，含图公开 PDF 可读文字，M1-A/B/C | 13 | 待开工 | 待跑 §4 S14 提交回执、重启、含图读取和 ARM64 验收。 |
 
 ### 2.2 断点续跑记录
 
 | 字段 | 当前记录 |
 | --- | --- |
-| 最近停机模块与切片 | M3 / S10 本次加载、排除选择与实际送达 |
-| 当前验收状态 | 阶段 5 首轮回修已完成自测：Node 24 单进程全仓 181 文件、1112 项通过，PostgreSQL 16.13 真库关键路径通过；待研发主管冻结并发起模式 C 复审及人工验收。 |
-| 当前关联审查报告状态 | `d2e4659` 双轴审查不通过；本轮回修落点见最新提测，模式 C 复审尚未执行。 |
-| 本轮改动摘要与人工前置项 | 主动标读、阻断队列取消及空排除对接已补回归；后端 `f9bddf1` 修复此前全仓暴露的问题。并行全仓曾有记忆通知等待断言失败，单文件和单进程全仓复跑通过，详见提测。 |
-| 已启用外部降级占位 / 遗留说明 | 收件箱的 0050 升级用例已允许合法 0052，真实迁移记录和旧数据断言均通过。R8 父子队列冲突处理见 §5。Tauri、安卓实机与 ARM64 PDF 提取核验待后续实机点检。回退先暂停派发并对账，保留迁移表与列。 [02 §6.5](02-NBot-一期半成品补齐-方案设计.md#65-使用和回滚) |
-| 下一轮续跑入口 | 研发主管冻结当前提交范围，发起模式 C 双轴复审并安排人工点检。 |
+| 最近停机模块与切片 | 第二轮第 3 步 S11 后端完成并本地存档；`apps/web` 两文件（`BackupSettingsCard.tsx`、`backupCard.test.tsx`）待前端工程师。 |
+| 当前验收状态 | S11 后端自测通过、待前端；S12～S14 `待开工`。S1～S10 保留历史状态和证据。 |
+| 当前关联审查报告状态 | `d2e4659` 双轴审查不通过。C-B03、C-B04、C-I01、E-B04、E-I01、E-I02 的回修证据按新切片收集，待全批回修冻结后发起模式 C 双轴复审。 |
+| 首轮提测记录 | 首轮回修的主动标读、阻断队列取消和空排除已补回归，`f9bddf1` 修复先前全仓暴露的问题。Node 24 单进程全仓 181 文件、1112 项通过，PostgreSQL 16.13 核心路径通过。并行曾有一项记忆通知等待断言失败，单文件及单进程全仓复验通过。0050 升级用例允许合法 0052，真实迁移和旧行校验通过。 [最新提测](审查/最新提测.md) |
+| 本轮改动摘要与待核验项 | S11 后端按 02 §6.6 落地维护门与代际隔离、专用连接单事务、提交凭证与启动/查询/重启核验、草稿与收件箱状态恢复，02 原字节随本地存档；前端两文件及浏览器验收待前端工程师。其余隔离真库性能、ARM64 PDF 和三端实机核验见 §4、Q-05～Q-06。运维回退先暂停 Code 派发并对账，数据库结构向前保留。 [02 §6.5](02-NBot-一期半成品补齐-方案设计.md#65-使用和回滚) |
+| 下一轮续跑入口 | 前端工程师补齐 S11 两文件与前端验收后，S11 整片待人工测试；随后以 `wf-execute` 从 S12 接续。S11、S12 在 0052 通过，才联验 S13 的完整发布单元。S14 和其余已批准回修完成、全仓复验通过后，冻结新提交并更新提测与复审。 |
 | 更新日期 | 2026-12-15 |
 
 ### 2.3 模块独立演示和末片回归
@@ -109,6 +130,9 @@
 | M1 · S3 | 家人单聊问 PDF，主人家庭群点名发 PDF，两位成员看到同一附件卡。 | 未选文件仍能发文字。扫描件显示未提取到文字和换图片办法。 | 用另一个成员或群引用草稿，服务端拒绝，问题文字和其他附件仍可用。 |
 | M2 · S6 | 主人用两台设备读、批、答，展开同类异常，从已忽略区撤销。 | 最后一条待办结清后显示空清单，数量按当前可见事项更新。 | 取数失败显示重试。家人尝试直接打开时无列表、计数或实时信号。 |
 | M3 · S10 | 看规则关系和时间，排队和直接发送各一条，比较实际送达结果。 | 新会话显示尚无扫描记录。无可选项的模式显示当前没有 NBot 附加项。 | 本机离线时显示失败和上次成功结果。无权时隐藏结果。使用不支持排除的通道，任务保持阻断。 |
+| M4 · S12、S13 的备份兼容复验 | 从原设置恢复加密备份，检查还原的聊天和主人的待办。 | 恢复没有聊天和待办的有效备份，清单为空。 | 损坏归档在写入前拒绝。中断先核验，备份记录显示确认后的结果，待核验期间暂停业务。 |
+| M2 · S13 | 展开 09:00 和 09:06 的同组动态，09:11 另列。换设备看到一致的已读、待办和忽略状态。 | 没有事项时显示空清单。 | 首条到期、会话归档或他端改动后重新打开清单。家人无列表、计数或实时信号。 |
+| M1 · S14 | 有效草稿可带问题发送，已发卡片可在重启后看到。 | 扫描件提示换图片。 | 超时附件不可发，仍可编辑问题，重启中断后可重传。越权访问不泄露草稿。 |
 
 每个末片同时运行本模块真实落库集成及前端测试，具体组合命令见 §4。[01 需求说明 §6](01-NBot-一期半成品补齐-需求说明.md#6-黄金验收样例与验收场景贯穿六阶段) · [02 方案设计 §3、§7](02-NBot-一期半成品补齐-方案设计.md)
 
@@ -118,12 +142,12 @@
 
 | 样例与需求位置 | 后端验收片及集成测试文件 | 末片及前端测试文件 |
 | --- | --- | --- |
-| M1-A · `01` §6.1.1 单聊问集合时间 | S2 · `apps/server/tests/chatPdf.integration.test.ts` | S3 · `apps/web/tests/chatPdf.test.tsx` |
-| M1-B · `01` §6.1.2 家庭群点名 | S2 · `apps/server/tests/chatPdf.integration.test.ts` | S3 · `apps/web/tests/chatPdf.test.tsx` |
-| M1-C · `01` §6.1.3 越权引用 | S1 验读取、S2 验提交 · `apps/server/tests/chatPdfDrafts.integration.test.ts`、`apps/server/tests/chatPdf.integration.test.ts` | S3 · `apps/web/tests/chatPdf.test.tsx` |
-| M2-A · `01` §6.2.1 换端审批和提问 | S4 · `apps/server/tests/codeAttention.integration.test.ts` | S6 · `apps/web/tests/codeAttentionInbox.test.tsx`、`apps/web/tests/codeAttentionApp.test.tsx` |
-| M2-B · `01` §6.2.2 异常聚合与结清 | S5 · `apps/server/tests/codeAttention.integration.test.ts` | S6 · `apps/web/tests/codeAttentionInbox.test.tsx`、`apps/web/tests/codeAttentionApp.test.tsx` |
-| M2-C · `01` §6.2.3 家人探查 | S4 验列表、计数、写入和实时信号，S5 补分组 · `apps/server/tests/codeAttention.integration.test.ts` | S6 · `apps/web/tests/codeAttentionApp.test.tsx` |
+| M1-A · `01` §6.1.1 单聊问集合时间 | S2 · `apps/server/tests/chatPdf.integration.test.ts`。S11/S12 验恢复保留卡片与回答，S14 验重启后有效草稿仍可单聊发送。 | S3、S14 回归 · `apps/web/tests/chatPdf.test.tsx` |
+| M1-B · `01` §6.1.2 家庭群点名 | S2、S14 回归 · `apps/server/tests/chatPdf.integration.test.ts`，核验成功门禁下群内点名、权限与消息卡。 | S3、S14 回归 · `apps/web/tests/chatPdf.test.tsx` |
+| M1-C · `01` §6.1.3 越权引用 | S1 验读取、S2 验提交。S11/S12 验恢复后会话权限，S13 验旧行兼容，S14 验尝试身份、GET、重复 POST、发送与绑定 · `apps/server/tests/chatPdfDrafts.integration.test.ts`、`apps/server/tests/chatPdf.integration.test.ts`、计划新增的 `apps/server/tests/chatPdfPublication.integration.test.ts`。 | S3、S14 回归 · `apps/web/tests/chatPdf.test.tsx` |
+| M2-A · `01` §6.2.1 换端审批和提问 | S4、S13 回归 · `apps/server/tests/codeAttention.integration.test.ts`，恢复后再验证读态、真审批并发、重放和计数。 | S6、S13 回归 · `apps/web/tests/codeAttentionInbox.test.tsx`、`apps/web/tests/codeAttentionApp.test.tsx` |
+| M2-B · `01` §6.2.2 异常聚合与结清 | S5、S13 回归 · `apps/server/tests/codeAttention.integration.test.ts`，按首条折叠、展开、忽略、恢复结清及到期。 | S6、S13 回归 · `apps/web/tests/codeAttentionInbox.test.tsx`、`apps/web/tests/codeAttentionApp.test.tsx` |
+| M2-C · `01` §6.2.3 家人探查 | S4 验列表、计数、写入和实时信号，S5 补分组，S11 验等待期间与恢复后权限，S13 复验全部入口 · `apps/server/tests/codeAttention.integration.test.ts`、计划新增的 `apps/server/tests/backupRestoreMaintenance.integration.test.ts`。 | S6、S13 回归 · `apps/web/tests/codeAttentionApp.test.tsx` |
 | M3-A · `01` §6.3.1 冲突与缓存 | S7 · `apps/server/tests/codeContextScan.integration.test.ts` | S10 · `apps/web/tests/codeSessionContext.test.tsx` |
 | M3-B · `01` §6.3.2 一次和会话级排除 | S8 验保存、S9 验送达 · `apps/server/tests/codeContextDelivery.integration.test.ts` | S10 · `apps/web/tests/codeSessionContextApp.test.tsx` |
 | M3-C · `01` §6.3.3 外部规则不可拦截 | S7 验展示、读与扫，S8/S9 验排除、发送与回执 · `apps/server/tests/codeContextScan.integration.test.ts`、`apps/server/tests/codeContextDelivery.integration.test.ts` | S10 · `apps/web/tests/codeSessionContext.test.tsx`、`apps/web/tests/codeSessionContextApp.test.tsx` |
@@ -144,13 +168,30 @@ HTTP 路径统一带完整 `/api/v1` 前缀。同一契约的完整字段、枚�
 | `01` §3.3、D-09。`02` §5.4、§6.3 | `PUT /api/v1/code/sessions/:id/context/exclusions`。`POST /api/v1/code/sessions/:id/messages`、`POST /api/v1/code/sessions/:id/send-queue`、`DELETE /api/v1/code/sessions/:id/send-queue/:itemId`。`ContextPrefs`、`ContextExclusionReq`、`ContextExclusionSnapshot`。`code_sessions` 偏好列与 `code_messages`、`code_send_queue` 选择和送达列。`code.context.changed` 的 `prefs` | S8，迁移随 S7 落地 |
 | `02` §5.4、§6.3 | `GET /api/v1/code/sessions/:id/context/deliveries/:clientMsgId`、`ContextDeliveryDto`、`code.run_turn`、`code.context.delivery`、`code.context.changed` 的 `delivery`。`workflow.preview_injection`、`/api/v1/code/workflow/injection-preview` 的既有用途与执行路径边界 | S9 |
 | `02` §3、§5.4 | 「本次加载」、扫描范围和时间、一次性和会话级选择、发送及排队、阻断及送达、外部规则提示 | S10 |
-| `01` §3.4、§5。`02` §4、§6.4～6.5、§7 | 扫描件用图片入口，网页读取继续用公开链接，手机重新打开同步。三份迁移支持旧数据与新库，阶段 4/5 验证版本兼容和回滚步骤。 | S3、S6、S10。迁移分别为 S1、S4、S7 |
+| `01` §3.4、§5。`02` §4、§6.4～6.5、§7 | 扫描件用图片入口，网页读取继续用公开链接，手机重新打开同步。四份迁移支持旧数据与新库，阶段 4/5 验证版本兼容和回滚。 | S3、S6、S10。迁移分别为 S1、S4、S7、S13，S14 使用 `0053` 的 PDF 列。 |
+| `02` T-05、§3、§6.6 | 原设置「恢复备份」及记录。`GET`、`PUT /api/v1/settings/backup`，`POST /api/v1/backups/restore`、`GET /api/v1/backups/runs`、`POST /api/v1/backups/run`、维护期 `GET /api/v1/health`。`backup_configs`、`backup_runs`、`_nbot_migrations`、维护门和恢复核验。 | S11 交付确定结果与权限入口，S12 复用同一路径进行有界预检及流式回放。 |
+| `02` §6.4、§6.6 | `NBOTBK01`、`pg_custom`、`nbot_logical_v1`，`pg_dump`、`pg_restore`、`applyPendingMigrationsInTx`，专用 PostgreSQL 会话与 PGlite 逻辑恢复。保留权威源、临时草稿和派生行排除、精确迁移清单及提交凭证。 | S11/S12 完成 `0052` 链路，S13 同一单元接入 `0053` 及全部归档兼容。 |
+| `02` T-06、§5.3、§6.4 | `code_attention_group_cache_meta`、`code_attention_recent_groups`、分组和源事件索引。列表、预览、展开、待办、忽略、计数与两条 PATCH 接口走同一版本的投影及源事实，`409 ATTENTION_CURSOR_STALE` 和 `code.attention.changed` 驱动铃铛刷新。 | S13 承接 S4/S5 写读和 S6 现有界面。 |
+| `02` §4 Q-04、§5.2 回修交接、§6.4、§7 | `chat_pdf_drafts.attempt_id`、`publication_sealed`，旧行双空兼容。上传、本人查询、重复提交、准备发送和绑定核对同一尝试，原界面提示中断并支持重传。已发消息的 `meta.pdf` 卡片保留。 | S13 随 `0053` 预留可空列，S14 承接 S1～S3 启用决议和重启清理。 |
 
 HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机程序发的请求）共用规则见 `02` §5.1。M1 草稿走上传进度和本人的 HTTP 状态查询，M1/M2 没有新增 Worker RPC。M3 的 RPC 复用 `rpc.request` / `rpc.response` 信封。[02 方案设计 §5.1～5.4](02-NBot-一期半成品补齐-方案设计.md#5-开发附录非技术人员可跳过)
 
+### 3.3 第二轮回修验收索引
+
+| 方案来源 | 必须留存的验收证据 | 切片 |
+| --- | --- | --- |
+| `02` §7 R2-11 大归档与长指令（C-B04） | 真实导出、加密、测试目标和恢复入口完整往返。实际展开 COPY 超过 256 MiB、长普通语句过暂存阈值，记录内容摘要、TLS、回压与内存。 | S12 |
+| `02` §7 R2-11 中断与连接隔离（C-I01） | 持锁、断流、非零退出、取消、迁移/重建故障和回执丢失前后，核对数据、序列、约束、草稿、迁移、清理和共享连接。 | S11 验事务与恢复门，S12 验流及子进程，S13 补重建故障。 |
+| `02` §7 R2-11 提交结果核验 | 提交前、提交成功但回执未达、回滚不明、控制连接不可用及重启，用原 UUID 确认三种结果和是否允许接纳。 | S11，S12/S13 接续复验。 |
+| `02` §7 R2-11/12 迁移与备份兼容（E-B04、E-I01） | `0049`～`0053` 原生归档、旧应用夹带派生行、未来或损坏归档，以及 PG/PGlite 的历史迁移与逻辑备份。比较两种格式的恢复后权威数据和失败前后摘要。 | S13 主验，S12 提供 `0052` 前的兼容链路。 |
+| `02` §7 R2-12 分组语义、并发与性能（E-I02） | M2-A/B/C、组首和成员、旧分页 409、同版无重漏，5,000/10,000 条的线上同款 SQL 执行计划及实测延迟。 | S13 |
+| `02` §7 第 4 步 PDF（C-B03、Q-04）及 e333 第 4 步 | 名额回收、压住确认回执的 504、重启前后门禁及擦密文、旧行与已发卡片兼容、含图公开 PDF 文字和解析资源证据。 | S13 验可空列，S14 跑 R2-9/10 及 M1-A/B/C。 |
+
 ## 4. 切片明细（非技术人员可跳过）
 
-每片从仓库根读取列出的资料。文件清单按目录列出，每个文件只计一次，均另含当前计划的进度回写。可读现有实现和测试模板。所有定向命令从 `.` 执行，均为 `[待核实] [自动]`，退出码 0 且各片列出的断言实际执行才算通过。末片把真实库、权限、实时连接或实际助手输入的结果与前端测试分别记到 §2.1。涉及 Worker 归属时先启动 Worker 并等待注册，再创建项目和会话，测试的 `NBOT_HOME` 单独隔离。重启场景使用可重新打开的隔离测试库和必要的 Worker 本地状态。现有 DB 入口用 PGlite，PostgreSQL 16 复验见 §1.1。[02 方案设计 §7](02-NBot-一期半成品补齐-方案设计.md#7-测试观察点与验收矩阵)
+每片从仓库根读取列出的资料。文件清单按目录列出，每个文件只计一次，均计入当前计划的进度回写。定向命令从 `.` 执行。S1～S10 的定向命令原定 `[待核实] [自动]`，历史实跑证据见 §2.1。S11～S14 按各片标注的核实状态与执行者执行。退出码 0 且该片列出的断言实际执行才算通过。把真实库、权限、实时连接或实际助手输入的结果与前端测试分别记到 §2.1。涉及 Worker 归属时先启动 Worker 并等待注册，再创建项目和会话，测试的 `NBOT_HOME` 单独隔离。重启场景使用可重新打开的隔离测试库和必要的 Worker 本地状态。PGlite 回归及 PostgreSQL 16 复验入口见 §1.1。[02 方案设计 §7](02-NBot-一期半成品补齐-方案设计.md#7-测试观察点与验收矩阵)
+
+下列 S1～S10 的设计说明和通过记录作为历史保留。执行本轮回修时，S11/S12 接续 S1 的备份与恢复清理，S13 接续 S4/S5 的收件箱读写并复用 S6 界面，S14 接续 S1/S2/S3 的 PDF 上传和发送。对应契约覆盖条款见 §5。
 
 ### S1 · 聊天选文件并读取
 
@@ -381,6 +422,115 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 
 阶段 4 每片通过后在 §2.1 回写日期、命令、经过的路径和结果，按 §1.2 核对脱敏及改动范围，再作本地存档。模块验收完成后可按 §2.3 操作复现。发布与回退操作依据设计 §6.5。需要回退应用时先暂停 Code 派发并对账带排除要求的任务，保留新增数据库结构并清理隔离的 PDF 临时资料。[02 方案设计 §6.5](02-NBot-一期半成品补齐-方案设计.md#65-使用和回滚)
 
+### S11 · 恢复时暂停业务，断线后查结果（第 3 步，R2-11）
+
+- **结果、范围与依赖。** 从已通过第 2 步定向复验的 `74ddaab` 接续 S10。主人从原设置恢复当前支持的 `0052` 及以前备份，可以根据原恢复记录确认成功、确认未保存或继续核验。原生和逻辑 PostgreSQL 都切到专用连接，PGlite 逻辑恢复沿单引擎事务。S11 验收使用 `0052` 和既有可恢复范围的归档。超出现有展开预检容量的归档在写入前退出，由 S12 在同一入口联验大归档及长语句。
+- **必读。** `.agents/rules/项目基线.md` §2、§4、§5.5、§5.11。需求 `.docs/NBot/01-NBot-一期半成品补齐-需求说明.md` §2.3、§3.1.4～6、§3.2.4～6、§6.1.1、§6.1.3、§6.2.3。方案 `.docs/NBot/02-NBot-一期半成品补齐-方案设计.md` T-05、§3 恢复样例、§4、§6.4～6.5、§6.6 的「入口、维护与预检」「截止、失败与提交回执丢失」、§7 的 R2-11 中断和提交结果行。复用 `apps/server/src/app.ts` 的启动/退出接线和 `apps/server/src/db/index.ts` 的 `DbTx`、迁移执行器。
+- **文件边界（19，若同次存档已验收的 02 则 20）。** `apps/server/src/` 下 `app.ts`、`db/index.ts`、拟新增 `db/backupRestoreConnection.ts`、`routes/backups.ts`、`services/backupService.ts`、拟新增 `services/backupRestoreMaintenance.ts`、`services/chatPdfDrafts.ts`、`services/codeAttention.ts`、`services/codeSendDispatcher.ts`、`services/subagentOrchestrator.ts`、`services/botScheduleService.ts`、`services/familyDateReminderService.ts`、`ws/clientHub.ts`、`ws/workerHub.ts`。另计 `apps/web/src/components/BackupSettingsCard.tsx`、`apps/web/tests/backupCard.test.tsx`、`apps/server/tests/backupService.test.ts`、拟新增 `apps/server/tests/backupRestoreMaintenance.integration.test.ts` 和本计划。02 随同存档时使用 e364 的原字节。本片沿用已有备份 DTO、路径、鉴权和状态枚举。
+
+| 契约（`02` §6.6） | 字段 | 类型与约束 |
+| --- | --- | --- |
+| `POST /api/v1/backups/restore` | `objectKey` | `string`，沿用既有对象键校验。仅主人可请求。 |
+| `POST /api/v1/backups/restore` | `confirmed` | 字面值 `true`，沿用二次确认。 |
+| `200` 成功信封 | `run` | `BackupRunDto`，仅在本次提交已明确后返回。 |
+| `GET /api/v1/backups/runs` | `items` | `BackupRunDto[]`，沿用已有记录列表。 |
+| `GET /api/v1/backups/runs` | `lastFailedRun` | `BackupRunDto \| null`，沿用已有失败记录约定，未确认结果保留处理中语义。 |
+| `backup_runs` | `id` | `UUID`，本次恢复唯一凭证，重启及再次核验沿用原值。 |
+| `backup_runs` | `status` | `running`、`success`、`failed`，继续使用已有枚举。待核验时主人看到固定「正在确认恢复结果」。 |
+| `backup_runs` | `size_bytes` | `BIGINT`，预检后记录本次已验证的字节长度。 |
+| `backup_runs` | `sha256_hex` | `VARCHAR(64)`，本次归档摘要，独立控制连接与原 UUID 一起核对。 |
+| `backup_runs` | `error_detail` | 既有 `TEXT`，承载内部待核验标记。对外投影固定中文提示。 |
+
+- **事务与维护。** 预检通过后关闭业务 HTTP、实时接纳和后台写入。`app.ts` 管理业务入口与代际。暂停定时调度及 Code 派发，排空已接纳的事务、进行中的 PDF 上传和读取、暂存资料持有者及清理任务。接线复用单聊与群聊的取消、记忆及标题后台任务的 `waitForIdle`。在 WS 和后台回调入口绑定接纳时的代际，在写路径复查，丢弃恢复前入队的帧和迟到回调。健康检查和授权的恢复记录查询可用，重复恢复由原入口返回 `409`。加密校验失败用 `422`，确认未提交的执行失败用原 `500`，结果不明用 `503`。界面在断网或本地请求超时时从原记录重查，配置请求被维护挡住时仍能单独查记录。只有核实未保存后才显示原记录保留。权限变化后按现有登录和鉴权重新访问。
+- **连接、截止和凭证。** 同一数据库配置新建 `pg.Client` 并持数据库级会话独占锁。原生与逻辑各在这条物理连接上运行一次 `BEGIN`，清理、回放、缺失迁移和审计成功写入同事务。专用事务明确控制超时、`search_path`、`row_security` 与 `synchronous_commit=on`，结束销毁连接。接纳时以单调钟固定每次默认 10 分钟预算，工作截止 9 分 45 秒，留 5 秒清理、10 秒核验。锁等待单次至多 5 秒且受余量约束。按 02 §6.6 可在启动时经实测调整有限总预算。事务前在 `running` 审计行持久化预检摘要、大小及待核验标记，事务内同 UUID 转 `success`。正常确认成功或确认回滚后清理并开放。回执不明时由独立限时控制连接等待同一锁，查 UUID、摘要及迁移清单，`success` 且证据一致时确认保存。锁已取得且同一凭证仍为 `running` 时确认未提交并记失败。证据缺失或控制连接不可用时继续关门，可由启动或原记录查询再次核验。启动先找待核验凭证，再放行迁移、对账和调度，新库无备份表走正常初始化。PGlite 用独占引擎结束事务后核验，持久库重启后续查同一凭证。PDF 草稿行在恢复事务内清理。
+- **验收。** 在隔离真库分别截住 `COMMIT` 发送前、服务端已提交但客户端未收回执、回滚确认前及控制连接不可用，观察三态、持久审计、仅主人可读、重复恢复 `409`、锁释放与重启可续查。再用持锁、依赖迁移失败、连接中断和可取消路径确认写入、草稿行、关键序列、迁移及约束随事务一起提交或保全。模拟旧 WS、在途 PDF 与后台回调迟到，核对恢复前后的库、通知和权限。M1-A/C 复核正常聊天历史的卡片与回答、旧草稿的访问门禁及失败回退，M2-C 验家人取备份记录和收件箱均拒绝，零相关实时帧。隔离库对比恢复前后同一共享池 backend PID 的 `statement_timeout`、`lock_timeout`、`row_security` 与 `search_path`，另记录恢复 PID。原界面点选虚构备份演示正常、空态、未提交及待核验。
+- **验证。** 目录 `.`。`[待核实] [自动]` `npm test -- --project node-suites --maxWorkers=1 apps/server/tests/backupService.test.ts apps/server/tests/backupRestoreMaintenance.integration.test.ts` 用 PGlite 验证含持久库重开的逻辑分支。`[待核实] [自动·需授权]` 配置隔离 `NBOT_DISPATCH_TEST_POSTGRES_URL`，以 PostgreSQL 16.13 复跑同一命令，且锁、事务及回执专属场景全部实际执行。`[待核实] [自动]` `npm test -- --project web-suites apps/web/tests/backupCard.test.tsx` 验原入口、断线查证与文案。均须退出 0，逐项记录处于维护时的接口结果和三态证据。
+
+### S12 · 大归档分段恢复与连接隔离（第 3 步，R2-11）
+
+- **结果、范围与依赖。** S11 的维护、专用连接与提交核验通过后，继续在 `0052` 的完整应用上接入有界归档处理。主人从同一设置页可完成大归档恢复，并在确认失败后继续使用原来的聊天。S12 本身可启动、生成两种备份并恢复当前支持的版本，给 S13 提供已实测的原生和逻辑恢复链路。
+- **必读。** `.agents/rules/项目基线.md` §2、§4、§5.1、§5.5、§5.11。需求 `.docs/NBot/01-NBot-一期半成品补齐-需求说明.md` §3.1.4～6、§6.1.1、§6.1.3。方案 `.docs/NBot/02-NBot-一期半成品补齐-方案设计.md` T-05、§4、§6.5、§6.6 全节、§7 的 R2-11 大归档与中断行。代码参考 `apps/server/src/services/backupService.ts` 的导出、远端对象读取，`apps/server/src/db/index.ts` 的 `applyPendingMigrationsInTx` 及 `deploy/Dockerfile.server` 的官方客户端。
+- **文件边界（12）。** `apps/server/package.json`、`package-lock.json`。`apps/server/src/` 下 `app.ts`、`db/index.ts`、`db/backupRestoreConnection.ts`、`lib/crypto.ts`、`services/backupService.ts`、拟新增 `services/backupRestoreArchive.ts`、`services/backupRestoreSql.ts`。另计 `apps/server/tests/backupService.test.ts`、拟新增 `apps/server/tests/backupRestoreStreaming.integration.test.ts`、本计划。测试复用 `apps/server/tests/dispatchDatabase.ts` 的回环隔离，TLS 测试使用同一隔离集群与测试证书。
+
+| 契约（`02` §6.6） | 字段或边界 | 类型与约束 |
+| --- | --- | --- |
+| 加密外层 | 魔数 | `NBOTBK01`，核对已有 SHA-256 和 AES-256-GCM 认证标签后才解包及调用归档工具。 |
+| 备份信封 | `format` | `'pg_custom' \| 'nbot_logical_v1'`。原外层和格式保持兼容。 |
+| 备份信封 | `exportedAt` | `string`，既有导出时间字段。 |
+| 原生备份信封 | `pgDumpBase64` | `string`，解码后的压缩归档限 256 MiB，外层按 Base64、JSON 和 gzip 的合法上界留空间。 |
+| 逻辑备份信封 | `tables` | 既有按表名映射来源行的对象，继续使用逻辑来源范围和格式。 |
+| 归档迁移登记 | `filename` | 本地按序迁移文件名。预检是连续、唯一前缀，回放后完全匹配，补迁移后核对完整清单。 |
+
+- **预检与分段回放。** 对下载、认证、解包和解码采用有界缓冲或私有加密暂存。固定调用 PostgreSQL 16 的 `pg_restore --list`，目录限 4 MiB、30 秒，只提取 `_nbot_migrations` 数据做前缀预检，按本地文件数及列宽限制元数据。校验目录、对象、模式、版本和必需表。保留 `backup_configs`、`backup_runs` 及其附属对象。预检后执行固定参数的 `pg_restore --clean --if-exists --no-owner --no-acl --file=-`，由增量词法分析识别顶层语句、引号、注释及 dollar quote，验证配对控制行，其他客户端命令、外部程序 COPY、归档自行提交及未支持语法一律拒绝。保留 UTF-8 跨块状态。真实 COPY 数据按字节查结束行，保留长行、转义和 CRLF，锁定纯 JS `pg-copy-streams`，上下游用 `pipeline` 回压，缓冲量级 64 KiB。单条普通语句超过 1 MiB 用私有加密暂存，并在同一专用 Client 以正确 UTF-8 帧长度分块回放，等待实际结果和 `ReadyForQuery` 再切换到下一语句或 COPY。测试覆盖 TLS。容量按真实协议上界与临时空间控制，1 MiB 仅触发暂存。
+- **提交与清理。** 按 S11 的工作截止和维护门清理故障。回放读取、移交、数据库响应和 `pg_restore` 正常退出都要确认。过滤归档里的各类超时设置，按剩余时间在事务内设 `statement_timeout` 和 `lock_timeout`，COPY 在途由数据库设置与外层单调截止共同约束。补迁移前显式切回 `public`，只允许归档改变本次重建的序列。失败或取消时限时停流、回收子进程、尝试取消数据库执行和回滚。超过清理期限即销毁传输并等待确认旧事务退出，之后按 S11 核验是否开放。两种格式继续排除 PDF 草稿，存在的临时草稿在事务内清除。暂存使用进程内密钥、限权目录，完成、失败与重启都清理。诊断仅记录阶段、错误枚举、耗时和计数，子进程错误流持续抽走并至多保留 2 KiB 作脱敏归类。
+- **验收。** C-B04 走 PostgreSQL 16.13 真 Hub、`pg_dump`、加密备份和本机隔离对象目标，经原恢复入口读回压缩不超 256 MiB、实际 COPY 展开超过 256 MiB 的归档。匹配行数、稳定摘要、迁移版本和序列，分别记录输入暂存及回放阶段的 Hub/子进程峰值 RSS，扩大展开数据后回放缓冲仍有界。真实执行超过 1 MiB 的合法普通语句，采集字节计数、回压和 TLS 证据。另跑假 COPY 字样、跨块 UTF-8、长行、终止行及普通语句混排，缺失终止、断流或子进程非零退出按 C-I01 回退，确认库快照、池同 PID 四项设置、独立恢复 PID 及资源清理。M1-A/C 复核原聊天卡片与授权，恢复后没有可引用的旧草稿。跑逻辑旧版及原生 `0049`～`0052`、同版、未来版本和损坏回归，供 S13 在此基础上加验 `0053`。
+- **验证。** 目录 `.`。`[待核实] [自动·需授权]` 配置回环 PostgreSQL 16.13 测试入口及 TLS 夹具，核对 `pg_dump --version`、`pg_restore --version` 后运行 `npm test -- --project node-suites --cache=false --maxWorkers=1 --testTimeout 720000 apps/server/tests/backupRestoreStreaming.integration.test.ts apps/server/tests/backupService.test.ts apps/server/tests/backupRestoreMaintenance.integration.test.ts`。须退出 0 且大归档、长 SQL、TLS 及中断场景实际运行，附原始大小、摘要、耗时、峰值和连接证据。`[待核实] [自动]` 用 PGlite 执行 `npm test -- --project node-suites --maxWorkers=1 apps/server/tests/backupService.test.ts apps/server/tests/backupRestoreMaintenance.integration.test.ts`，逻辑兼容场景均通过。
+
+### S13 · `0053`、兼容备份与「需要你」索引分页（第 3 步，R2-11/12）
+
+- **结果、范围与依赖。** S12 通过后，承接 S4/S5 现有待办与最近动态，复用 S6 界面。主人升级或恢复备份后可以打开正确的清单、展开分组继续翻页。推出同一个发布单元，包含 `0053` 迁移、Drizzle schema、两种备份的读写兼容，以及分组读取、写入、失效和重建。两张派生表和源事件索引随片生效，PDF 仅预留两个可空列。模块以历史归档恢复后的首屏和真实分页构成闭环。
+- **必读。** `.agents/rules/项目基线.md` §2、§4、§5.5、§5.9、§5.11、§5.14。需求 `.docs/NBot/01-NBot-一期半成品补齐-需求说明.md` §2.3、§3.2、§4 D-04～D-06、§6.1.3、§6.2。方案 `.docs/NBot/02-NBot-一期半成品补齐-方案设计.md` T-06、§5.3 全节、§6.2、§6.4～6.5、§6.6 的「有界执行与同一事务的写入顺序」第 1、5 条、§7 的兼容、语义并发及性能三行。实现起点为 `apps/server/src/services/codeAttention.ts` 的来源入口、`advanceRevision`、分批对账以及现有列表、展开和计数。
+- **文件边界（20）。** 拟新增 `apps/server/drizzle/0053_code_attention_groups.sql`。`apps/server/src/` 下 `db/schema/chat.ts`、`db/schema/code.ts`、`app.ts`、`routes/codeAttention.ts`、`routes/code.ts`、`routes/codeApprovals.ts`、`services/codeAttention.ts`、拟新增 `services/codeAttentionGroups.ts`、`services/backupService.ts`、`services/backupRestoreArchive.ts`、`services/codeProjectRevocations.ts`、`ws/workerHub.ts`、`services/codeDispatchState.ts`、`services/codeRecovery.ts`、`services/codeSendDispatcher.ts`。另计 `apps/server/tests/backupService.test.ts`、`apps/server/tests/codeAttention.integration.test.ts`、拟新增 `apps/server/tests/codeAttentionPerformance.integration.test.ts`、本计划。迁移历史文件及 S6 界面测试直接复用。源状态写入通过已接入的公用入口集中更新，实查新增旁路时按下方的文件边界规则处理。
+
+| 契约（`02` §5.3、§6.4） | 字段 | 类型与约束 |
+| --- | --- | --- |
+| `code_attention_group_cache_meta` | `owner_user_id` | `UUID` 主键，引用 `code_attention_owner_state` 并级联删除。 |
+| `code_attention_group_cache_meta` | `source_revision` | 非空 `BIGINT`，对应同一账号的源状态版本。 |
+| `code_attention_group_cache_meta` | `generation` | 非空 `BIGINT`，完整重建替换到新一代。 |
+| `code_attention_group_cache_meta` | `dirty` | 非空 `BOOLEAN`，脏表必须先在锁内复查、更新。 |
+| `code_attention_group_cache_meta` | `recent_unread_count` | 非空 `BIGINT`，同一投影版本的近期未读来源条数。 |
+| `code_attention_group_cache_meta` | `valid_until` | 可空 `TIMESTAMPTZ`，含已忽略或免打扰隐藏动态的最早到期时点，无有效近期动态时为空。 |
+| `code_attention_recent_groups` | `owner_user_id` | `UUID`，复合主键首列，引用整理状态并级联删除。 |
+| `code_attention_recent_groups` | `anchor_id` | `UUID`，复合主键次列，取当前组首条来源 ID。 |
+| `code_attention_recent_groups` | `code_session_id` | 非空 `UUID`，读取时校验当前会话和权限。 |
+| `code_attention_recent_groups` | `kind` | 非空 `VARCHAR(24)`，限定 `failed`、`disconnected`、`aborted`、`root_completed`。 |
+| `code_attention_recent_groups` | `first_at` | 非空 `TIMESTAMPTZ`，组首发生时点，保留库精度。 |
+| `code_attention_recent_groups` | `last_at` | 非空 `TIMESTAMPTZ`，末条发生时点，`first_at <= last_at`。 |
+| `code_attention_recent_groups` | `source_count` | 非空 `BIGINT`，大于 0。 |
+| `code_attention_recent_groups` | `unread_count` | 非空 `BIGINT`，在 0 与 `source_count` 之间，含两端。 |
+| `code_attention_recent_groups` | `generation` | 非空 `BIGINT`，与读到的整理状态同一代。 |
+| `chat_pdf_drafts` | `attempt_id` | 可空 `UUID DEFAULT NULL`，无回填。 |
+| `chat_pdf_drafts` | `publication_sealed` | 可空 `BOOLEAN DEFAULT NULL`，无回填，双空按旧版语义读取。 |
+| 列表和分组 | `limit` | 缺省 30、最大 100，索引取 `limit+1` 判断是否还有后页。 |
+| 列表和分组 | `cursor` | 可选不透明字符串，限定账号、视图、会话和当前版本。有效期至多 10 分钟，遇到更早到期时点从其截止。 |
+| `CodeAttentionListDto`、分组请求、`CodeAttentionChanged` | `revision` | 十进制 `string`，恢复后推进到至少替换前与归档版本较大值再加一。旧分页按原 `409 ATTENTION_CURSOR_STALE`。 |
+| `CodeAttentionGroupDto` | `id` | `string`，当前快照的组首事件 UUID。 |
+| `CodeAttentionGroupDto` | `cursor` | `string \| null`，分组内续页使用来源排序键。 |
+| `CodeAttentionChanged` | `affectedIds` | `string[]`，至多 100，普遍失效或到期时为空数组。 |
+| `CodeAttentionChanged` | `refetchAll` | `boolean`，可见性、到期和批量回填发 `true`。 |
+
+- **分组与分页。** 权威源为事件、账号状态、启用时点和原事项的可见性。按主人、会话、类别分区，以 `(occurred_at,id)` 升序、组首锚定十分钟，恰好十分钟含在该组，同刻 UUID 决定顺序。按 §6.4 建账号及单会话的 `(last_at,anchor_id)` 倒序列表索引、分区首锚搜索索引和源事件部分索引，组表只持对整理状态的外键。先点查 `(owner_user_id,anchor_id)` 再按来源的时点和 UUID 查展开，预览由 `LATERAL` 按组限量，待办和已忽略走源事件索引。列表、预览、展开复查当前主人、项目、会话权限和归档截止。动态未读取同版汇总，待办量核对原审批、提问状态，包含被忽略的有效待办。免打扰保留待办和原读态。保留公开 DTO 字段及现有铃铛入口。
+- **失效和锁序。** 回填、原待办与运行业务写、读态、忽略/撤销、结清、归档/取消、删除、撤权、免打扰一旦改变来源、可见性或收件箱响应状态，就在来源事务推进 `revision` 并更新派生数据或持久标为 `dirty`。遗留跨事务投影先在原事务标记失效，再由对账读取已提交来源。锁序先会话、原事项和来源，再按 ID 取账号版本锁，取账号锁后只读一致来源快照及写派生行。尾部追加走最后一组，读态更新组内计数。迟到、删除首锚、忽略等改动从最早受影响组向后计算，越过最后变动源后遇到相同旧锚且后续来源未变才复用。使用固定批次，重建失败给可重试的中文错误。读取在可取共享行锁的短 `REPEATABLE READ` 事务中用同一版本、同一 DB `clock_timestamp()` 检查列表、组和计数。`valid_until` 等号即到期，已忽略视图也按时失效。读到到期、脏或版本不符，先结束读快照，再按原锁序重建并提交新版本，随后才给旧游标 `409`。请求并发复查、快照冲突有限重试，返回前再核对最早到期。发布失效信号仅到匹配账号及角色的主人，原客户端重拉首屏和计数。
+- **发布和恢复。** 原生保留两表定义，导出排除两表数据及 PDF 草稿数据，继续排除备份配置与审计表及其附属对象。逻辑只导出权威表，保留 `code_attention_events`、`code_attention_owner_state`、`code_attention_meta`、`code_session_context_cache` 的读态、忽略、免打扰、启用时间、扫描与读证据。原生预检增加 `0053` 两表对账，事务按逆依赖精确先处理分组、整理状态再处理既有依赖，以 TOC（归档的对象目录）过滤两表与草稿的数据，保留定义。逻辑事务先清派生行和草稿，再恢复权威数据，缺旧元数据补齐。两种格式均忽略旧应用归档夹带的派生行。原生按真实缺项补 `0050`～`0053`，核对完整清单、表、列、索引与约束。两路均在提交前对账权威源、重建、推进版本作废旧游标，与恢复确认共同提交。启动空库和旧库重新升级时先对账再重建后开放，包括无来源的有效空投影。应用退回旧版时保留表、列和索引，`0053` 归档由认识该迁移的 Hub 恢复。按 §6.5 暂停 Code 派发、对账排除任务、排空 PDF 后回退。重升强制重建。
+- **验收。** E-B04、E-I01 在 PostgreSQL 16.13 用实际迁移截止生成 `0049`/`0050`/`0051`/`0052`/`0053` 原生归档，覆盖同版、由回退旧应用生成的含派生行归档、未来和损坏归档、兼容依赖和重建故障。两种数据库跑空库、`0049` 和 `0052` 升级、旧逻辑缺键、现版逻辑排除派生行，逐名校验迁移顺序与全清单，重复迁移为空。`0052` 升级样例在迁移前留一条有效可读 PDF 草稿，迁移后验证两列双空、本人仍能读取和绑定、他人仍拒绝。恢复样例保留历史聊天、读态、忽略、免打扰和扫描证据。恢复后草稿为空，旧游标失效，首屏取权威结果，缺旧来源的条目按 §5.3 的可核实范围承接。注入重建故障后核对业务摘要、序列、约束、草稿和版本登记，确认保全恢复前快照并按 S11 核验审计结果。
+- **黄金样例与性能。** E-I02 用真实 API 和运行状态机写入条目，与按顺序遍历的参考结果逐组比较首锚、成员和未读。M2-A 正常网络下真三端在服务端确认后 5 秒内重取一致结果，打开清单保持读态，审批双端一胜，提问处理后归零，旧源重放不复活。M2-B 按 09:00、09:06、09:11、另一会话 09:07 展开，忽略与撤销可见，失败的恢复保留而成功只结清相关会话。覆盖同刻 UUID、恰十分钟、迟到插入、删除首锚带动后续组、跨类型、七天等号、免打扰和已忽略。两个翻页请求中穿插写入、撤权或跨到期时点，旧页 `409`，同版本无重复遗漏，新写入不会被重建覆盖。M2-C 家人零列表、数量、详情、状态改动和实时帧。PG 16.13 经真实入口分别造 5,000 和 10,000 条，覆盖高密单分区及多会话、多类别、多组。保存实际查询路径的列表、预览、展开、待办、忽略、计数 `EXPLAIN (ANALYZE, BUFFERS)`、扫描行数与循环、首屏/续页/详情 p50/p95。热查询按索引限页且目标为毫秒级，单独记录冷重建、到期和普通追加、数据分布及硬件。PGlite 复核功能和迁移。
+- **验证。** 目录 `.`。`[待核实] [自动]` 按 PGlite 执行 `npm test -- --project node-suites --maxWorkers=1 apps/server/tests/backupService.test.ts apps/server/tests/codeAttention.integration.test.ts apps/server/tests/codeDispatchMigration.test.ts apps/server/tests/codeContextScan.integration.test.ts apps/server/tests/chatPdfDrafts.integration.test.ts`。`[待核实] [自动·需授权]` 配置隔离 PG 16.13 的 `NBOT_DISPATCH_TEST_POSTGRES_URL`，复跑同一命令，再执行 `npm test -- --project node-suites --cache=false --maxWorkers=1 --testTimeout 900000 apps/server/tests/codeAttentionPerformance.integration.test.ts apps/server/tests/backupRestoreMaintenance.integration.test.ts`。须退出 0，迁移、归档、并发和两个数据量的性能用例实际执行。有当前切片的表、索引、约束、执行计划、时延、三态和恢复证据。`[待核实] [自动]` `npm test -- --project web-suites apps/web/tests/codeAttentionInbox.test.tsx apps/web/tests/codeAttentionApp.test.tsx`，验证过期重取、前台同步和 M2-A/B/C。历史迁移断言保留精确顺序及实际表结构检查。
+
+### S14 · PDF 上传决议、重启及公开链接回归（第 4 步，R2-9/10）
+
+- **结果、范围与依赖。** 等 S13 的 `0053` 发布单元通过，再复用 S11 维护门并接续 S1/S2/S3 的 PDF 上传、发送和页面提示。有效 PDF 可以问答，超时后的草稿无法再读出可发送结果，成功后若在封存前重启，提示中断并允许重新选文件。含图公开 PDF 可继续提取已有文字。使用现有 `worker_threads`、`pdf-parse` 和 `pdfjs-dist`，解析资源限于已批准的 JS 能力边界，详见 §5。
+- **必读。** `.agents/rules/项目基线.md` §2、§5.1、§5.2、§5.5、§5.11。需求 `.docs/NBot/01-NBot-一期半成品补齐-需求说明.md` §2.3、§3.1、§4 D-01～D-03、§6.1。方案 `.docs/NBot/02-NBot-一期半成品补齐-方案设计.md` §4 Q-04、§5.2 的「上传、临时持有和交付」及第 3、4 步交接、§6.1、§6.4 的 `chat_pdf_drafts` 新列、§6.5、§6.6 的维护与清理、§7 的 M1 与回修 PDF 行。公开 PDF 兼容复用 `apps/server/src/services/chatLinkReader.ts` 与 `apps/server/tests/chatLinkReader.test.ts`。
+- **文件边界（13）。** `apps/server/src/` 下 `app.ts`、`routes/conversations.ts`、`services/chatPdfDrafts.ts`、`services/chatPdfReader.ts`、`services/chatPdfReaderThread.ts`、`services/chatLinkReader.ts`、`services/groupOrchestrator.ts`。`apps/server/tests/` 下 `chatPdfDrafts.integration.test.ts`、`chatPdf.integration.test.ts`、`chatPdfFixture.ts`、`chatLinkReader.test.ts`、拟新增 `chatPdfPublication.integration.test.ts`。另计本计划。沿用 S13 列和既有前端、远程地址访问和模型权限守卫。
+
+| 契约（`02` §5.2、§6.4） | 字段或状态 | 类型与约束 |
+| --- | --- | --- |
+| `chat_pdf_drafts` | `attempt_id` | 可空 `UUID`，新上传写唯一尝试 ID，旧版双空行按旧成功状态兼容。 |
+| `chat_pdf_drafts` | `publication_sealed` | 可空 `BOOLEAN`，新上传初始 `false`，仅同一次成功决议可写 `true`。 |
+| `chat_pdf_drafts` | `text_ciphertext` | 可空 `BYTEA`，超时、撤销或重启中断按尝试身份清理未封存密文，绑定事务消费。 |
+| `chat_pdf_drafts` | `expires_at` | `TIMESTAMPTZ`，未发草稿最多 30 分钟，到时立即阻止读取和绑定。 |
+| 本次上传内部决议 | 决议状态 | 从 `pending` 仅一次转成功或超时，基于收完整文件后 10 秒的单调时间，包含等待数据库提交回执。 |
+| `ChatPdfDraftDto` | `status` | 既有 `PdfReadStatus`，未经确认的 `readable` 不能对外发布或绑定。 |
+| `ChatPdfDraftDto` | `failure` | `PdfFailure \| null`。超时仍为 `504 PDF_TIMEOUT`，重启发现未封存的新行按 `PDF_INTERRUPTED`。 |
+| `SendMessageReqSchema` | `pdfDraftId` | 可选 UUID，绑定前与锁内核对尝试、权限、有效期、取消及已绑定状态。 |
+| `ChatMessageDto` 的消息元数据 | `pdf` | 可选 `ChatPdfCardDto`，重启保留已发卡片。 |
+
+- **名额与决议。** 创建草稿事务移交前由请求释放本次名额，后台接手后在实际退出时释放。关闭和恢复一起等待启动中的事务及已移交任务，继续沿 S11 截止和清理路径。结果先落为未封存。收到明确提交回执且在期限内赢得成功决议后，同实例只向确切尝试开放，其他实例只信持久封存。成功决议才可按尝试 ID 和当前行条件封存，成功可见性的生命周期与上传名额分别收口。超时先关读与绑定，再条件擦除未封存的本次密文。迟到回执、更新失败或提交不明都不能成为发布证据。GET、重复 POST、准备发送和绑定统一校验同一决议及行条件。启动把未封存的新行按中断处理，已封存且有效的草稿按原规则可用，已发卡片与历史应答仍可查看。恢复前暂停上传与读取并排空资料持有者，事务内清空草稿。
+- **解析与公开链接。** 保留本地 5,000,000 字节、50 页、10 秒、16,000 UTF-8 字节与扫描件图片提示。复用现有引擎的只读文本路径，合法且与文字无关的图像可跳过像素展开，识别不了或无法安全处理的流按现有中文失败处理。公开链接按原网络和体积门禁，回归 51 页、8,000 汉字与小于 1 MB 的带图样本读到标题，原地址和重定向校验照常执行。记录实际解析预算、取消与线程退出、进程 RSS、V8 外部内存和 `ArrayBuffer` 峰值，以及仍无法覆盖的引擎内部资源边界。
+- **验收。** PostgreSQL 16.13 真库分别令两次创建草稿的提交失败，第三次仍可上传，随后关闭和恢复均能完成。阻住解析结果的实际提交回执过 10 秒，分别在 504 前后并发 GET、相同 ID 重复 POST 和发送，验证无 `readable`、无成功绑定、无新增消息和模型调用。放行迟到回执及立即重启后仍无法消费，密文最终清空。另验成功回执与封存之间重启变 `PDF_INTERRUPTED`（Q-04），封存后的正常草稿在 30 分钟内和权限有效时能发送，取消、撤权、到期、并发重复上传及恢复时的两类在途任务均正确收口。M1-A 实际替身模型只读低信任段，答东门 08:40，M1-B 授权点名助手答晚饭 18:30，另两类助手零调用。M1-C 复核跨人跨群、未知草稿及准备发送与绑定的拒绝和隐私，回原会话仍有权时可继续。核对旧行双空、发过的卡片、现行文本裁切及 ARM64 实际解析。
+- **验证。** 目录 `.`。`[待核实] [自动]` `npm test -- --project node-suites --maxWorkers=1 apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/chatLinkReader.test.ts`。`[待核实] [自动·需授权]` 配置隔离 PG 16.13 后执行 `npm test -- --project node-suites --cache=false --maxWorkers=1 --testTimeout 720000 apps/server/tests/chatPdfPublication.integration.test.ts apps/server/tests/chatPdfDrafts.integration.test.ts apps/server/tests/chatPdf.integration.test.ts apps/server/tests/chatLinkReader.test.ts apps/server/tests/backupRestoreMaintenance.integration.test.ts`，确认真实提交回执、重启和恢复用例实际执行。`[待核实] [自动]` `npm test -- --project web-suites apps/web/tests/chatPdf.test.tsx`，复核出错保留问题、重传和已发卡片。以上用例均须退出 0。`[待核实] [自动·需授权]` 在隔离 ARM64 环境执行 `docker build --platform linux/arm64 -f deploy/Dockerfile.server -t nbot-phase1-pdf-arm64 .` 和 `docker run --rm --platform linux/arm64 nbot-phase1-pdf-arm64 node -p process.arch`，期望退出 0 和 `arm64`。沿同锁文件复跑上述定向解析用例，用该镜像实际上传本地样例、读取隔离公开测试链接的含图样例，保留读出的文字和资源结果。`[待核实] [人工]` 在隔离 Web、Tauri 和安卓依 §2.3 点检选择、重试、群聊权限与历史卡片。
+
+每个新增切片在 `.` 执行 `[待核实] [自动]` `npm run typecheck` 与 `git diff --check`，均退出 0 并对照本片文件清单回写 §2.1。批次收尾在 `.` 以 `[待核实] [自动·需授权]` 隔离 PG 16.13 跑 `npm test -- --cache=false --maxWorkers=1`，再以 `[待核实] [自动]` 执行 `npm run lint`、`npm run build`，要求退出 0 并按库、系统和用例标注实际覆盖及跳过项。文件估算包含测试和账本。超过 20 文件先调整 §5，只有能在 `0052` 独立启动、备份、恢复并通过相应断言的公共工作可前置。`0053`、相应 schema、兼容备份、分组读写及其关键验收同一单元通过后，再进入 S14。
+
 ## 5. 执行中变更与受阻登记
 
 状态严格使用 `已拍板(覆盖契约)`、`待拍板(受阻)`、`仅记录(不改契约)`、`已废止`。经确认的覆盖条款优先于旧切片文字。受阻条目需裁决后续跑。保留被替代的条目和替代依据。
@@ -401,3 +551,12 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 | 2026-12-15 | S10 | 全仓复验通过后，本轮测试临时目录的删除命令被执行环境策略拒绝，原始提示为 `blocked by policy`；研发主管清理后复核该目录不存在。 | 本轮 PostgreSQL 及监听已停止，仓库 `.tmp` 不存在；不改变 `01`/`02` 业务契约。 | `仅记录(不改契约)` |
 | 2026-12-15 | S1～S10，阶段 5 首轮回修 | 后端提交 `3f18bac`、`1215b33`、`036b50c`、`242ff08`、`b1f0ccc`；前端主动标读、阻断取消及提测交接由包含本记录的前端提交承载。全仓测试 19 项失败，代表性后端用例单独复现，已报研发主管处理。 | 沿用 `01`/`02` 契约；本记录不构成审查通过或用户验收。全仓失败明细与续跑命令见最新提测。 | `仅记录(不改契约)` |
 | 2026-12-15 | S1～S10，阶段 5 首轮回修续跑 | 后端提交 `f9bddf1` 回修无排除派发、断线门禁、游标和完成投影；前端主动标读及阻断取消由包含本记录的本地提交承载。 | 沿用 `01`/`02` 契约；最终验证及审查状态以最新提测与后续模式 C 复审为准。 | `仅记录(不改契约)` |
+| 2026-12-15 | S11～S14 | 回修顺序与 `auto` 已拍板（全自动接受推荐及对应代价）。按事项 10 e331/e333 修清 10 项真实缺陷并重新双轴复审。本文件同步其中第 3 步和第 4 步的验收与依赖。第 2 步已在 `74ddaab` 主管定向复验。 | 02 以 e364 验收的版本为准。01 延续原定稿。第 3 步在 0052 先验 S11、S12，再验 S13 全单元，之后 S14 启用。 | `已拍板(覆盖契约)` |
+| 2026-12-15 | S1、S11、S12 | T-05 将原设置的恢复入口接入维护、专用连接、分段回放和持久提交核验。确认结果后开放业务，待核验用原记录及同一 UUID 继续对账。 | 执行以 §4 S11/S12 与 `02` T-05、§6.6、§7 为准，覆盖 S1 旧的恢复清理安排。 | `已拍板(覆盖契约)` |
+| 2026-12-15 | S4、S5、S6、S13 | 按首条分组、索引分页、同事务失效与在线到期。`0053`、schema、原生/逻辑备份兼容及分组读写作为同一发布单元。 | 覆盖 S4/S5 既有聚合与翻页实现口径，S6 继续复用原界面及契约。见 `02` T-06、§5.3、§6.4～6.6 和 §7。 | `已拍板(覆盖契约)` |
+| 2026-12-15 | S1、S2、S13、S14 | Q-04 获批按默认推进。第 3 步预留两列，第 4 步启用尝试身份和封存。成功已回包而未封存时遇重启，草稿显示中断并允许重传。已封存且有效的草稿及已发卡片按原权限使用。 | 覆盖 S1/S2 的可读草稿发布、绑定和启动清理条款。沿用 `02` §4、§5.2、§6.4、§7。 | `已拍板(覆盖契约)` |
+| 2026-12-15 | S7、S9、S14 | e331/e333 批准两项实现局限。目录扫描使用现有 Node 文件能力，无法证实跨平台句柄身份的读取按已授权范围和部分未检查口径处理，无跨平台原生 C/Rust 插件。PDF 复用现有解析引擎和线程，可证实的解析路径按预算验证，独立系统进程配额及引擎内部所有分配点的硬上限超出这次承诺。跨机共享目录的物理身份只依据可信归属，路径相同仍须按同连接与实际授权判定。 | 审查保留这些证据边界。S14 仍需交付含图公开 PDF 读字、超时门禁和 ARM64 实际资源观察。适用依据为事项 10 e331/e333、`02` §4、§5.2、§5.4、§7。 | `已拍板(覆盖契约)` |
+| 2026-12-15 | S11～S14 | 当前分支和 Node/npm 版本与基线存在 §1.1 所列差异。新条目初始态统一写模板的 `待开工`，首轮账本中自测通过与既有核验记录留档。 | 工作区基线沿用当前版本，按此次授权在 §1.1 记录差异。 | `仅记录(不改契约)` |
+| 2026-12-15 | S11～S14 | Q-05 待核实，按默认推进。当前 PATH 未找到 PostgreSQL 客户端和 Docker。默认复用经授权的隔离回环 PostgreSQL 16.13、测试 TLS 和 ARM64 环境，PGlite 先验逻辑和迁移，三端实机另记。 | 按 §4 指定命令取新证据，记录实际版本、证据路径、跳过项与未验证项。 | `仅记录(不改契约)` |
+| 2026-12-15 | S11～S13 | Q-06 待核实，按默认推进。恢复默认总期限 10 分钟，清理和核验按 02 预留。磁盘、内存及热查询实测值待拿到代表规模的真库结果。 | 按 `02` §6.6、§7 记录规模及硬件，实测后仅在 02 允许的范围内校准有限启动预算。 | `仅记录(不改契约)` |
+| 2026-12-15 | S11 | S11 后端完成隔离验证：维护门与代际隔离、原生/逻辑专用连接单事务、数据库级会话锁、提交凭证核验与重启续查、权限与草稿/收件箱版本推进；按授权在系统临时目录独立子目录准备并核对 PostgreSQL 16.13 工具，测试后停止临时服务，工具不进入项目或分发。 | 02 原字节随 S11 本地存档；`apps/web` 两文件待前端工程师；未改动 `01`/`02` 契约及 §4 规划。 | `仅记录(不改契约)` |

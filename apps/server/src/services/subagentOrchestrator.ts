@@ -80,6 +80,7 @@ export interface SubagentOrchestratorDeps {
   /** R2：父会话有排队追问时先请求 Hub 队列派发，队列清空后再唤醒 */
   requestDispatch?: (sessionId: string) => Promise<void>;
   onSessionAborted?: (sessionId: string, approvalIds: string[], questionIds: string[]) => Promise<void>;
+  maintenance?: import('./backupRestoreMaintenance.js').BackupRestoreMaintenance;
 }
 
 export interface CreateDelegatedTaskInput {
@@ -250,8 +251,12 @@ export class SubagentOrchestrator {
   private childScan: Promise<void> | null = null;
   private childScanCursor: { nodeId: string; parentId: string } | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private paused = false;
+  private readonly maintenance?: SubagentOrchestratorDeps['maintenance'];
+  private readonly activeTasks = new Set<Promise<unknown>>();
 
   constructor(deps: SubagentOrchestratorDeps) {
+    this.maintenance = deps.maintenance;
     this.db = deps.db;
     this.workerHub = deps.workerHub;
     this.clientHub = deps.clientHub;
@@ -269,22 +274,57 @@ export class SubagentOrchestrator {
     this.onSessionAborted = deps.onSessionAborted;
   }
 
+  private isPaused(): boolean {
+    return this.paused || Boolean(this.maintenance?.isBlocked);
+  }
+
+  private trackTask<T>(promise: Promise<T>): Promise<T> {
+    const tracked = promise.then(
+      (value) => value,
+      (error) => {
+        throw error;
+      }
+    ).catch((error) => {
+      this.logger.warn(
+        { err: error instanceof Error ? error.message : String(error) },
+        '子任务后台任务失败'
+      );
+      return undefined as T;
+    });
+    const guard = tracked.then(() => undefined, () => undefined);
+    this.activeTasks.add(guard);
+    void guard.finally(() => this.activeTasks.delete(guard));
+    return tracked;
+  }
+
+  /** 恢复前暂停后台对账与补派，并等待在途串行链和后台任务退出。 */
+  async pauseAndDrain(): Promise<void> {
+    this.paused = true;
+    for (;;) {
+      const pending: Array<Promise<unknown>> = [...this.activeTasks, ...this.chains.values()];
+      if (this.childScan) pending.push(this.childScan);
+      if (!pending.length) return;
+      await Promise.allSettled(pending);
+    }
+  }
+
+  resumeAfterRestore(): void {
+    this.paused = false;
+  }
+
   /** R2/S-B10：运行期定时扫描超时子任务；重启时由 reconcile 再扫一次 */
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.reconcileDispatches().catch((err) => {
-        this.logger.warn(
-          { err: err instanceof Error ? err.message : String(err) },
-          '子任务超时扫描失败'
-        );
-      });
+      if (this.isPaused()) return;
+      this.trackTask(this.reconcileDispatches()).catch(() => undefined);
     }, 60_000);
     (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
   /** 运行中的 Hub 也会核对未发布的子任务，避免一直占着运行名额。 */
   async reconcileDispatches(): Promise<void> {
+    if (this.isPaused()) return;
     await this.finishStoppedRuns();
     await this.reconcileOrphanedRunsForDispatch();
     await this.expireTimedOutRuns();
@@ -539,14 +579,13 @@ export class SubagentOrchestrator {
       parentSessionId: created.run.parentSessionId,
       run: created.run,
     });
-    void this.dispatchReadyChildren(created.run.parentSessionId).catch(
-      () => undefined
-    );
+    this.trackTask(this.dispatchReadyChildren(created.run.parentSessionId)).catch(() => undefined);
     return created;
   }
 
   /** 派发当前满足条件的 queued 子任务 */
   async dispatchReadyChildren(parentSessionId: string): Promise<number> {
+    if (this.isPaused()) return 0;
     if (!this.workerHub.isOnline() || this.workerHub.isRunDispatchReady?.() === false) return 0;
     return this.withParentLock(parentSessionId, async () => {
       const parentRows = await this.db.query<{ status: string }>(
@@ -612,6 +651,7 @@ export class SubagentOrchestrator {
     terminalRunId?: string | null,
     terminalSeq?: string | null
   ): Promise<void> {
+    if (this.isPaused()) return;
     const valid = await withCodeSessionDispatch(this.db, sessionId, () => this.db.withTransaction(async (tx) => {
       const slot = await lockCodeDispatchSlot(tx, sessionId);
       if (!slot || codeStopPending(slot) || (slot.active_run_id && slot.active_run_id !== terminalRunId) ||
@@ -652,6 +692,7 @@ export class SubagentOrchestrator {
    * R2/S-B12：追问队列变化（删除/取消/耗尽）后重新判定子任务结算与父唤醒。
    */
   async onQueueChanged(sessionId: string): Promise<void> {
+    if (this.isPaused()) return;
     const childRows = await this.db.query<SubagentRow>(
       `SELECT * FROM code_subagent_runs
         WHERE child_session_id = $1
@@ -738,6 +779,7 @@ export class SubagentOrchestrator {
     terminalRunId?: string | null,
     terminalSeq?: string | null
   ): Promise<void> {
+    if (this.isPaused()) return;
     const outcome = await withCodeSessionDispatch(this.db, parentSessionId, () => this.db.withTransaction(async (tx) => {
       const session = await lockCodeDispatchSlot(tx, parentSessionId);
       // 等待写入与追问回执、父汇总锁住同一会话，迟到终态不能覆盖新轮次。
@@ -842,6 +884,7 @@ export class SubagentOrchestrator {
 
   /** Worker 掉线：所有活动子任务置中断，父会话置失败并写提示 */
   async onWorkerOffline(nodeId: string | null): Promise<void> {
+    if (this.isPaused()) return;
     const rows = await this.db.query<SubagentRow>(
       `SELECT r.* FROM code_subagent_runs r
         JOIN code_sessions s ON s.id = r.child_session_id
@@ -864,6 +907,7 @@ export class SubagentOrchestrator {
 
   /** 未收到任务或接收对账到期时，按当前输入结算子任务及父会话等待。 */
   async onSessionDispatchInterrupted(childSessionId: string, expiredClientMsgId?: string): Promise<void> {
+    if (this.isPaused()) return;
     const rows = await this.db.query<SubagentRow>(
       `SELECT * FROM code_subagent_runs WHERE child_session_id = $1
         AND status IN ('running', 'waiting_approval', 'waiting_question') ORDER BY created_at DESC LIMIT 1`,
@@ -918,15 +962,15 @@ export class SubagentOrchestrator {
       }
     }
     for (const parentId of parents) {
-      void this.dispatchReadyChildren(parentId)
-        .then(() => this.maybeWakeParent(parentId))
-        .catch(() => undefined);
+      this.trackTask(this.dispatchReadyChildren(parentId)
+        .then(() => this.maybeWakeParent(parentId))).catch(() => undefined);
     }
     return expired;
   }
 
   /** B2-1 S5：Hub 重启/Worker 上线后对账；不重复执行已完成子任务 */
   async reconcile(dispatchQueued = true): Promise<void> {
+    if (this.isPaused()) return;
     await this.finishStoppedRuns();
     await this.reconcileOrphanedRunsForDispatch();
     await this.expireTimedOutRuns().catch((err) => {
@@ -1001,6 +1045,7 @@ export class SubagentOrchestrator {
 
   /** 连接级对账期间只核对状态，等运行门打开后再按父会话补派。 */
   dispatchQueuedChildren(): Promise<void> {
+    if (this.isPaused()) return Promise.resolve();
     const nodeId = captureCodeDispatchConnection(this.workerHub)?.nodeId;
     if (!nodeId || this.workerHub.isRunDispatchReady?.() === false) return Promise.resolve();
     this.childScan ??= this.scanQueuedChildren(nodeId).finally(() => { this.childScan = null; });
@@ -1577,6 +1622,7 @@ export class SubagentOrchestrator {
 
   /** 有效阻断证明已在事务内终结自动子任务：提交后广播并推进兄弟派发/父会话唤醒。 */
   public async onBlockedProofRun(runId: string): Promise<void> {
+    if (this.isPaused()) return;
     const rows = await this.db.query<SubagentRow>('SELECT * FROM code_subagent_runs WHERE id=$1', [runId]);
     const run = rows[0];
     if (!run || run.status !== 'failed' ||
@@ -1601,6 +1647,7 @@ export class SubagentOrchestrator {
   private async maybeWakeParentLocked(
     parentSessionId: string
   ): Promise<void> {
+    if (this.isPaused()) return;
     let toIdle = false;
     let shouldDispatch = false;
     try {
@@ -1796,9 +1843,8 @@ export class SubagentOrchestrator {
       : `子任务《${updated.run.title}》已取消：${reason}`);
     this.broadcast(updated.run, updated.run.parent_session_id);
     if (updated.advanceParent) {
-      void this.dispatchReadyChildren(updated.run.parent_session_id)
-        .then(() => this.maybeWakeParent(updated.run.parent_session_id))
-        .catch(() => undefined);
+      this.trackTask(this.dispatchReadyChildren(updated.run.parent_session_id)
+        .then(() => this.maybeWakeParent(updated.run.parent_session_id))).catch(() => undefined);
     }
     return true;
   }
@@ -1823,9 +1869,8 @@ export class SubagentOrchestrator {
     if (!updated) return;
     await this.appendParentNotice(run, `子任务《${run.title}》失败：${reason}`);
     this.broadcast(updated, updated.parent_session_id);
-    void this.dispatchReadyChildren(updated.parent_session_id)
-      .then(() => this.maybeWakeParent(updated.parent_session_id))
-      .catch(() => undefined);
+    this.trackTask(this.dispatchReadyChildren(updated.parent_session_id)
+      .then(() => this.maybeWakeParent(updated.parent_session_id))).catch(() => undefined);
   }
 
   private async interruptChildRun(run: SubagentRow, reason: string, requireMissingRun: boolean,
@@ -1882,7 +1927,7 @@ export class SubagentOrchestrator {
     }));
     if (updated) this.broadcast(updated, updated.parent_session_id);
     await this.maybeWakeParent(run.parent_session_id);
-    void this.dispatchReadyChildren(run.parent_session_id).catch((error: unknown) => {
+    this.trackTask(this.dispatchReadyChildren(run.parent_session_id)).catch((error: unknown) => {
       this.logger.warn({ errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '子任务对账后补派失败');
     });
   }

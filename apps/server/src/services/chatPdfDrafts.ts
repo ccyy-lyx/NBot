@@ -315,15 +315,26 @@ export class ChatPdfDraftService {
     for (const { id } of rows) this.uploads.get(id)?.controller.abort();
   }
 
-  /** 恢复期间禁止开始新上传，等在途任务释放之后才清理。 */
-  async withRestoreCleanup<T>(restore: () => Promise<T>): Promise<T> {
+  /**
+   * 恢复预检通过后关闭上传/读取接纳并排空在途上传、解析线程、资料持有者与清理任务。
+   * 草稿行由恢复事务统一清理，事务回滚时原有草稿行仍保留。
+   */
+  async pauseAndDrain(): Promise<void> {
     this.paused = true;
+    await this.abortUploads();
+  }
+
+  resumeAfterRestore(): void {
+    this.paused = false;
+  }
+
+  /** 兼容旧调用：仅暂停排空与恢复开放，草稿行在恢复事务内清理。 */
+  async withRestoreCleanup<T>(restore: () => Promise<T>): Promise<T> {
+    await this.pauseAndDrain();
     try {
-      await this.abortUploads();
-      await this.db.query('DELETE FROM chat_pdf_drafts');
       return await restore();
     } finally {
-      this.paused = false;
+      this.resumeAfterRestore();
     }
   }
 
@@ -334,11 +345,15 @@ export class ChatPdfDraftService {
   }
 
   private async abortUploads() {
-    for (const turn of this.turns) turn.release();
-    const tasks = [...this.uploads.values()];
-    for (const task of tasks) task.controller.abort();
-    await Promise.all(tasks.map((task) => task.finished));
-    await this.sweeping;
+    for (let round = 0; round < 200; round += 1) {
+      for (const turn of [...this.turns]) turn.release();
+      const tasks = [...this.uploads.values()];
+      for (const task of tasks) task.controller.abort();
+      await Promise.all(tasks.map((task) => task.finished));
+      if (this.sweeping) await this.sweeping;
+      if (!this.uploads.size && this.pendingStarts === 0 && !this.sweeping) return;
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+    }
   }
 
   abortConversation(conversationId: string) {

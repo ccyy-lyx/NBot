@@ -104,6 +104,7 @@ export interface CodeSendDispatcherDeps {
   onQueueChanged?: (sessionId: string) => void;
   beforeSweep?: () => Promise<void>;
   onDispatchInterrupted?: (sessionId: string, clientMsgId: string) => Promise<void>;
+  maintenance?: import('./backupRestoreMaintenance.js').BackupRestoreMaintenance;
 }
 
 export interface ReconcileResult {
@@ -154,8 +155,12 @@ export class CodeSendDispatcher {
   private readonly chains = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private reconciling = false;
+  private reconcilePromise: Promise<ReconcileResult> | null = null;
+  private paused = false;
+  private readonly maintenance?: CodeSendDispatcherDeps['maintenance'];
 
   constructor(deps: CodeSendDispatcherDeps) {
+    this.maintenance = deps.maintenance;
     this.db = deps.db;
     this.workerHub = deps.workerHub;
     this.clientHub = deps.clientHub;
@@ -171,8 +176,32 @@ export class CodeSendDispatcher {
     this.onDispatchInterrupted = deps.onDispatchInterrupted;
   }
 
+  /** 恢复预检通过后暂停队列派发与租约对账，等待在途串行链全部收尾。 */
+  async pauseAndDrain(): Promise<void> {
+    this.paused = true;
+    await this.waitForIdle();
+  }
+
+  resumeAfterRestore(): void {
+    this.paused = false;
+  }
+
+  private isPaused(): boolean {
+    return this.paused || Boolean(this.maintenance?.isBlocked);
+  }
+
+  private async waitForIdle(): Promise<void> {
+    for (;;) {
+      const pending = [...this.chains.values()];
+      if (this.reconcilePromise) pending.push(this.reconcilePromise.then(() => undefined));
+      if (!pending.length) return;
+      await Promise.allSettled(pending);
+    }
+  }
+
   /** 尝试派发某会话队首；同一会话串行，重复调用安全 */
   async dispatchNext(sessionId: string): Promise<DispatchOutcome> {
+    if (this.isPaused()) return 'offline';
     const previous = this.chains.get(sessionId) ?? Promise.resolve();
     const current = previous.then(() => this.dispatchOnce(sessionId));
     const tracked = current.then(
@@ -201,7 +230,7 @@ export class CodeSendDispatcher {
 
   /** Hub 启动 / Worker 上线后补派所有空闲会话的队首 */
   async dispatchAllIdle(limit = 20): Promise<number> {
-    if (!this.isWorkerReady()) return 0;
+    if (this.isPaused() || !this.isWorkerReady()) return 0;
     // E-M02：候选 SQL 内先排除待答问题、恢复门禁、非当前安装的会话，
     // 避免不可派发的旧会话长期占满一页导致后面的任务饿死。
     const rows = await this.db.query<{ id: string }>(
@@ -249,12 +278,27 @@ export class CodeSendDispatcher {
       canceled: 0,
       dispatched: 0,
     };
-    if (this.reconciling) return result;
+    if (this.reconciling || this.isPaused()) return result;
     if (this.workerHub.isOnline() && this.canDispatch?.() === false) {
       this.retryWorkerReconcile?.();
       return result;
     }
     this.reconciling = true;
+    const run = this.runReconcileSweep(nowMs).finally(() => {
+      this.reconciling = false;
+      this.reconcilePromise = null;
+    });
+    this.reconcilePromise = run;
+    return run;
+  }
+
+  private async runReconcileSweep(nowMs: number): Promise<ReconcileResult> {
+    const result: ReconcileResult = {
+      sent: 0,
+      retried: 0,
+      canceled: 0,
+      dispatched: 0,
+    };
     try {
       await this.beforeSweep?.();
       const cutoff = new Date(nowMs - this.leaseMs);
@@ -294,7 +338,7 @@ export class CodeSendDispatcher {
       result.dispatched += await this.dispatchAllIdle();
       return result;
     } finally {
-      this.reconciling = false;
+      // 由外层 reconcileSweep 统一清理 reconciling 标记
     }
   }
 
@@ -325,7 +369,7 @@ export class CodeSendDispatcher {
   }
 
   private isWorkerReady(): boolean {
-    return this.workerHub.isOnline() && (this.workerHub.isQueueDispatchReady?.() ?? true) && Boolean(this.workerHub.getActiveNodeId()) &&
+    return !this.isPaused() && this.workerHub.isOnline() && (this.workerHub.isQueueDispatchReady?.() ?? true) && Boolean(this.workerHub.getActiveNodeId()) &&
       (this.canDispatch?.() ?? true);
   }
 

@@ -657,27 +657,109 @@ async function queryGroupItems(tx: DbTx, ownerId: string, group: RecentGroupRow,
   return { rows, hasMore: rows.length > options.limit };
 }
 
+/**
+ * 恢复事务内按 §5.3 顺序先对账权威来源，再交由后续分组重建消费；
+ * 使用调用方专用恢复连接事务，不自行另开事务或提交。
+ */
+export async function reconcileAttentionForRestore(tx: DbTx): Promise<void> {
+  let cursor: string | null = null;
+  const batchSize = 50;
+  for (;;) {
+    const sessionRows: Array<{ id: string }> = await tx.query<{ id: string }>(
+      `SELECT s.id FROM code_sessions s
+        WHERE ($1::uuid IS NULL OR s.id > $1) AND (
+          (s.archived_at IS NULL AND (EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id = s.id AND a.status = 'pending')
+            OR EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id = s.id AND q.status = 'pending')
+            OR (s.status IN ('failed','aborted','interrupted_offline') AND s.updated_at > NOW() - INTERVAL '7 days')))
+          OR (s.archived_at IS NOT NULL AND s.attention_archived_through_at IS NULL)
+          OR EXISTS (SELECT 1 FROM code_attention_events e WHERE e.code_session_id = s.id AND e.settled_at IS NULL)
+        ) ORDER BY s.id LIMIT $2`,
+      [cursor, batchSize]
+    );
+    if (!sessionRows.length) return;
+    const ids: string[] = sessionRows.map((row: { id: string }) => row.id);
+    await reconcileSessionsBatch(tx, ids);
+    cursor = ids[ids.length - 1]!;
+    if (sessionRows.length < batchSize) return;
+  }
+}
+
+/**
+ * 恢复后把账号收件箱版本至少推进到「替换前与归档较大值 + 1」，
+ * 保证旧分页游标与旧客户端快照作废；归档中的免打扰等状态保持原值。
+ */
+export async function advanceAttentionRevisionsAfterRestore(
+  tx: DbTx,
+  preReplaceRevisions: Map<string, string>
+): Promise<void> {
+  const currentRows = await tx.query<{ owner_user_id: string; revision: string }>(
+    `SELECT owner_user_id, revision::text AS revision FROM code_attention_owner_state`
+  );
+  const currentMap = new Map(currentRows.map((row) => [row.owner_user_id, row.revision]));
+  const owners = new Set<string>(preReplaceRevisions.keys());
+  for (const row of currentRows) owners.add(row.owner_user_id);
+  const activeOwners = await tx.query<{ id: string }>(
+    `SELECT id FROM users WHERE role = 'owner' AND status = 'active'`
+  );
+  for (const owner of activeOwners) owners.add(owner.id);
+  for (const ownerId of owners) {
+    const users = await tx.query<{ id: string }>(`SELECT id FROM users WHERE id = $1`, [ownerId]);
+    if (!users.length) continue;
+    let max = 0n;
+    const current = currentMap.get(ownerId) ?? '0';
+    const previous = preReplaceRevisions.get(ownerId) ?? '0';
+    try {
+      if (BigInt(current) > max) max = BigInt(current);
+      if (BigInt(previous) > max) max = BigInt(previous);
+    } catch {
+      max = 0n;
+    }
+    const next = (max + 1n).toString();
+    await tx.query(
+      `INSERT INTO code_attention_owner_state (owner_user_id, revision)
+       VALUES ($1, $2::bigint)
+       ON CONFLICT (owner_user_id) DO UPDATE SET
+         revision = EXCLUDED.revision, updated_at = NOW()`,
+      [ownerId, next]
+    );
+  }
+}
+
 export class CodeAttentionService {
   private readonly cursorKey = randomBytes(32);
   private timer?: ReturnType<typeof setInterval>;
   private sweep?: Promise<void>;
   private reconcileCursor: string | null = null;
+  private paused = false;
 
   constructor(private readonly db: DbContext, private readonly hub: ClientHub,
     private readonly withSession: <T>(sessionId: string, work: () => Promise<T>) => Promise<T>) {}
 
   async start(onError: () => void): Promise<void> {
+    if (this.timer) return;
     await this.reconcile();
     this.timer = setInterval(() => {
-      if (this.sweep) return;
+      if (this.paused || this.sweep) return;
       this.sweep = this.reconcile({ maxSessions: RECONCILE_SWEEP_MAX_SESSIONS })
         .catch(onError).finally(() => { this.sweep = undefined; });
     }, RECONCILE_INTERVAL);
     this.timer.unref();
   }
 
+  /** 恢复前暂停定期对账并等待在途批次结束；恢复结束后再开放定时器。 */
+  async pauseAndDrain(): Promise<void> {
+    this.paused = true;
+    await this.sweep;
+  }
+
+  resumeAfterRestore(): void {
+    this.paused = false;
+  }
+
   async close(): Promise<void> {
-    clearInterval(this.timer);
+    this.paused = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
     await this.sweep;
   }
 

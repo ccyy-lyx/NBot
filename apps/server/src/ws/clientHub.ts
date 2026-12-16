@@ -35,12 +35,30 @@ interface TrackedSocket {
 export class ClientHub {
   private readonly connections = new Set<TrackedSocket>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
+  private readonly maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
 
-  constructor() {
+  constructor(maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance) {
+    this.maintenance = maintenance;
     this.sweepTimer = setInterval(() => {
       this.sweepIdleConnections();
     }, IDLE_SWEEP_INTERVAL_MS);
     this.sweepTimer.unref();
+  }
+
+  /** 恢复前关闭全部业务实时连接，旧令牌与新权限在新连接上重新鉴权。 */
+  public pauseForMaintenance(): void {
+    for (const entry of [...this.connections]) {
+      this.connections.delete(entry);
+      try {
+        entry.socket.close(1012, 'MAINTENANCE');
+      } catch {
+        // 忽略已关闭连接
+      }
+    }
+  }
+
+  private canSend(): boolean {
+    return !this.maintenance || this.maintenance.isAccepting();
   }
 
   /** 登记已通过鉴权的客户端连接 */
@@ -63,6 +81,7 @@ export class ClientHub {
 
   /** 向指定用户的全部在线端（网页/桌面/安卓）推送事件 */
   public sendToUser<T>(userId: string, type: string, payload: T): void {
+    if (!this.canSend()) return;
     const frame = this.serializeEvent(type, payload);
     for (const entry of this.connections) {
       if (entry.userId === userId && entry.socket.readyState === 1) {
@@ -82,6 +101,7 @@ export class ClientHub {
   }
 
   private sendToOwner(userId: string, type: string, payload: unknown): void {
+    if (!this.canSend()) return;
     const frame = this.serializeEvent(type, payload);
     for (const entry of this.connections) {
       if (entry.userId === userId && entry.role === 'owner' && entry.socket.readyState === 1) {
@@ -96,6 +116,7 @@ export class ClientHub {
     type: string,
     payload: T
   ): void {
+    if (!this.canSend()) return;
     const idSet = new Set(userIds);
     const frame = this.serializeEvent(type, payload);
     for (const entry of this.connections) {
@@ -107,6 +128,7 @@ export class ClientHub {
 
   /** 按角色广播（如仅向 owner 推送 worker.status / code.* / backup.failed） */
   public broadcastToRole<T>(role: UserRole, type: string, payload: T): void {
+    if (!this.canSend()) return;
     const frame = this.serializeEvent(type, payload);
     for (const entry of this.connections) {
       if (entry.role === role && entry.socket.readyState === 1) {
@@ -117,6 +139,7 @@ export class ClientHub {
 
   /** 向全部已登录在线连接广播 */
   public broadcastAll<T>(type: string, payload: T): void {
+    if (!this.canSend()) return;
     const frame = this.serializeEvent(type, payload);
     for (const entry of this.connections) {
       if (entry.socket.readyState === 1) {
@@ -212,9 +235,19 @@ export function registerClientWsRoute(
   app: FastifyInstance,
   dbContext: DbContext,
   clientHub: ClientHub,
-  signingSecret: string
+  signingSecret: string,
+  maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance
 ): void {
   app.get('/ws/client', { websocket: true }, (socket, req) => {
+    if (maintenance && !maintenance.isAccepting()) {
+      try {
+        socket.close(1013, 'MAINTENANCE');
+      } catch {
+        // 忽略
+      }
+      return;
+    }
+    const acceptedGeneration = maintenance?.currentGeneration() ?? 0;
     const query = req.query as { token?: string } | undefined;
     const authHeader = req.headers.authorization;
     const headerOrQueryToken =
@@ -291,7 +324,15 @@ export function registerClientWsRoute(
       authenticateToken(dbContext, token, signingSecret)
         .then((user) => {
           authInFlight = false;
-          if (socket.readyState !== 1) {
+          if (
+            socket.readyState !== 1 ||
+            (maintenance && !maintenance.isGenerationCurrent(acceptedGeneration))
+          ) {
+            try {
+              socket.close(1013, 'MAINTENANCE');
+            } catch {
+              // 忽略
+            }
             return;
           }
           authenticatedEntry = clientHub.register(socket, user);
@@ -336,7 +377,15 @@ export function registerClientWsRoute(
         return;
       }
 
-      // 已鉴权连接刷新活跃时间戳并响应心跳
+      // 已鉴权连接刷新活跃时间戳并响应心跳；恢复代际切换后的旧连接直接丢弃消息
+      if (maintenance && !maintenance.isGenerationCurrent(acceptedGeneration)) {
+        try {
+          socket.close(1013, 'MAINTENANCE');
+        } catch {
+          // 忽略
+        }
+        return;
+      }
       authenticatedEntry.lastActivityAt = Date.now();
       if (msg.type === 'ping' && socket.readyState === 1) {
         const pingMsg = msg as {

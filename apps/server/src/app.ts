@@ -50,6 +50,13 @@ import {
 } from './services/authService.js';
 import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
+import {
+  BackupRestoreMaintenance,
+  checkPendingRestoreOnStartup,
+  registerMaintenanceHttpGuard,
+} from './services/backupRestoreMaintenance.js';
+import { RestoreStageError, type RestoreFaultHooks } from './db/backupRestoreConnection.js';
+import { DEFAULT_MIGRATIONS_DIR } from './db/index.js';
 import { ChatPdfDraftService } from './services/chatPdfDrafts.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
 import { CodeSendDispatcher } from './services/codeSendDispatcher.js';
@@ -99,6 +106,14 @@ export interface CreateAppOptions extends AppRuntimeConfig {
   enableBackupScheduler?: boolean;
   /** 可选：显式覆盖 CORS_ORIGIN（便于测试跨端白名单与原生壳放行） */
   corsOrigin?: string;
+  /** 可选：恢复总预算毫秒（默认 10 分钟，每次接纳固定）。 */
+  restoreBudgetMs?: number;
+  /** 可选：恢复提交凭证控制连接核验时限毫秒。 */
+  restoreVerifyTimeoutMs?: number;
+  /** 可选：自定义迁移目录（隔离测试注入恢复故障）。 */
+  migrationsDir?: string;
+  /** 仅隔离测试注入的受控恢复故障开关。 */
+  restoreFaults?: RestoreFaultHooks;
 }
 
 export interface ServerBundle {
@@ -133,10 +148,6 @@ export async function createApp(
   const dbContext =
     options.dbContext ??
     (await createDbContext({ databaseUrl: options.databaseUrl }));
-
-  if (options.autoMigrate !== false) {
-    await dbContext.runMigrations();
-  }
 
   const runtimeConfig: AppRuntimeConfig = {
     masterKey: process.env.APP_MASTER_KEY ?? options.masterKey,
@@ -308,9 +319,30 @@ export async function createApp(
       );
   });
 
-  // 健康检查路由（公开）
+  // 启动时先核验未结清的恢复凭证，再决定是否运行迁移、对账与后台调度。
+  const restoreMigrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
+  const startupPendingRestore = await checkPendingRestoreOnStartup({
+    dbContext,
+    databaseUrl: options.databaseUrl ?? process.env.DATABASE_URL,
+    migrationsDir: restoreMigrationsDir,
+    verifyTimeoutMs: options.restoreVerifyTimeoutMs,
+    faults: options.restoreFaults,
+  });
+  const maintenance = new BackupRestoreMaintenance();
+  if (startupPendingRestore.state === 'pending' && startupPendingRestore.runId) {
+    maintenance.setStartupPendingVerification(startupPendingRestore.runId);
+  }
+  const signingSecret = resolveSigningSecret(
+    runtimeConfig.jwtSecret,
+    dbContext.driver
+  );
+  registerMaintenanceHttpGuard(app, maintenance, signingSecret);
+
+  // 健康检查路由（公开）：恢复维护期间不查询业务表，保证等待期间仍可存活探测。
   app.get('/api/v1/health', async (request) => {
-    const searchIndex = await getSearchIndexStatus(dbContext, request.log);
+    const searchIndex = maintenance.isBlocked
+      ? { ready: false, degraded: true, reason: '备份恢复维护中，搜索索引状态暂不可用' }
+      : await getSearchIndexStatus(dbContext, request.log);
     if (searchIndex.reason === SEARCH_INDEX_ERROR_REASON) {
       // 只给调用方受控提示 + 可追踪编号，原始数据库错误已脱敏写入日志
       searchIndex.reason = `${SEARCH_INDEX_ERROR_REASON}（追踪号 ${request.id}）`;
@@ -325,24 +357,18 @@ export async function createApp(
   });
 
   // M1：挂载鉴权守卫、账号与家庭成员管理路由以及 /ws/client 实时同步通道
-  const signingSecret = resolveSigningSecret(
-    runtimeConfig.jwtSecret,
-    dbContext.driver
-  );
   const guards = createAuthGuards(dbContext, signingSecret);
-  const clientHub = new ClientHub();
+  const clientHub = new ClientHub(maintenance);
   const codeAttention = new CodeAttentionService(dbContext, clientHub, (sessionId, work) => withCodeSessionDispatch(dbContext, sessionId, work));
-  await codeAttention.start(() => app.log.warn('Code 收件箱定期对账失败'));
-  app.addHook('preClose', () => codeAttention.close());
+  app.addHook('preClose', async () => { await codeAttention.close(); });
   registerCodeAttentionRoutes(app, guards, codeAttention);
   const purgeHooks: UserPurgeHook[] = [];
   const pdfDrafts = new ChatPdfDraftService(dbContext, runtimeConfig.masterKey);
-  await pdfDrafts.start(() => app.log.warn('聊天 PDF 草稿定期清理失败'));
   app.addHook('preClose', () => pdfDrafts.close());
 
   registerAuthRoutes(app, dbContext, guards, signingSecret);
   registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks, pdfDrafts);
-  registerClientWsRoute(app, dbContext, clientHub, signingSecret);
+  registerClientWsRoute(app, dbContext, clientHub, signingSecret, maintenance);
 
   // M2~M4：挂载加密模型源/路由、多助手可见性隔离、单聊流式、群聊串行编排与免费语音转文字
   const activeDmStreams = new ActiveDmStreams();
@@ -383,6 +409,8 @@ export async function createApp(
     return ctx.promptText;
   };
   chatHooks.afterTurnCompleted = (job) => {
+    // 恢复维护或已切换代际的迟到回调不得再排入后台写任务。
+    if (maintenance.isBlocked || !maintenance.isAccepting) return;
     memoryExtractor.enqueue(job);
     // 只有单聊自动起短标题；群聊标题由用户自己填
     if (job.conversation.kind === 'dm') {
@@ -437,6 +465,7 @@ export async function createApp(
     workerToken: runtimeConfig.workerToken,
     heartbeatTimeoutMs: options.workerHeartbeatTimeoutMs,
     graceMs: options.workerGraceMs,
+    maintenance,
   });
   workerHub.registerRoute(app);
   chatHooks.readLocalFile = async ({ path }) => {
@@ -474,6 +503,7 @@ export async function createApp(
     workerHub,
     clientHub,
     logger: app.log,
+    maintenance,
     canDispatch: () => workerHub.isQueueDispatchReady(),
     retryWorkerReconcile: () => workerHub.retryWorkerReconcile(),
     beforeSweep: async () => {
@@ -497,6 +527,7 @@ export async function createApp(
     workerHub,
     clientHub,
     logger: app.log,
+    maintenance,
     mcp: {
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
@@ -577,16 +608,9 @@ export async function createApp(
     await subagentOrchestrator.reconcile(false);
   };
   workerHub.hooks.onWorkerDispatchReady = async () => {
+    if (maintenance.isBlocked || !maintenance.isAccepting) return;
     await Promise.all([codeSendDispatcher.dispatchAllIdle(), subagentOrchestrator.dispatchQueuedChildren()]);
   };
-  codeSendDispatcher.start();
-  subagentOrchestrator.start();
-  void subagentOrchestrator.reconcile().catch((err) => {
-    app.log.warn(
-      { err: err instanceof Error ? err.message : String(err) },
-      '子智能体重启对账失败'
-    );
-  });
   app.addHook('onClose', async () => {
     codeSendDispatcher.stop();
     subagentOrchestrator.stop();
@@ -639,9 +663,13 @@ export async function createApp(
     databaseUrl: options.databaseUrl ?? process.env.DATABASE_URL,
     storageTimeoutMs: options.backupStorageTimeoutMs,
     enableScheduler: options.enableBackupScheduler,
-    withPdfRestoreCleanup: (restore) => pdfDrafts.withRestoreCleanup(restore),
+    maintenance,
+    migrationsDir: restoreMigrationsDir,
+    restoreBudgetMs: options.restoreBudgetMs,
+    restoreVerifyTimeoutMs: options.restoreVerifyTimeoutMs,
+    restoreFaults: options.restoreFaults,
   });
-  registerBackupRoutes(app, guards, backupService);
+  registerBackupRoutes(app, guards, backupService, signingSecret);
 
   const botScheduleRunner = new BotScheduleRunner({
     db: dbContext,
@@ -649,6 +677,7 @@ export async function createApp(
     masterKey: runtimeConfig.masterKey,
     logger: app.log,
     enableScheduler: options.enableBackupScheduler,
+    maintenance,
   });
   registerBotScheduleRoutes(app, guards, botScheduleRunner);
 
@@ -657,7 +686,125 @@ export async function createApp(
     clientHub,
     logger: app.log,
     enableScheduler: options.enableBackupScheduler,
+    maintenance,
   });
+
+  const waitWithDeadline = <T>(task: Promise<T>, deadlineAt: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) {
+        reject(new RestoreStageError('drain', 'MAINTENANCE_DRAIN_TIMEOUT'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        reject(new RestoreStageError('drain', 'MAINTENANCE_DRAIN_TIMEOUT'));
+      }, remaining);
+      timer.unref?.();
+      task.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        }
+      );
+    });
+
+  let businessActivated = false;
+  const activateBusiness = async (): Promise<void> => {
+    if (businessActivated) return;
+    if (maintenance.isBlocked) return;
+    if (options.autoMigrate !== false) {
+      await dbContext.runMigrations();
+    }
+    await codeAttention.start(() => app.log.warn('Code 收件箱定期对账失败'));
+    await pdfDrafts.start(() => app.log.warn('聊天 PDF 草稿定期清理失败'));
+    codeSendDispatcher.start();
+    subagentOrchestrator.start();
+    void subagentOrchestrator.reconcile().catch((err) => {
+      app.log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        '子智能体重启对账失败'
+      );
+    });
+    businessActivated = true;
+  };
+
+  maintenance.registerHooks({
+    pause: async ({ deadlineAt }) => {
+      // 先关闭实时入口并置位各后台暂停标记，再排空已接纳请求与在途任务。
+      const backgroundPauses = Promise.all([
+        codeSendDispatcher.pauseAndDrain(),
+        subagentOrchestrator.pauseAndDrain(),
+        botScheduleRunner.pauseAndDrain(),
+        familyDateReminderRunner.pauseAndDrain(),
+        codeAttention.pauseAndDrain(),
+        pdfDrafts.pauseAndDrain(),
+        workerHub.pauseForMaintenance(),
+      ]);
+      clientHub.pauseForMaintenance();
+      await waitWithDeadline(backgroundPauses, deadlineAt);
+      await maintenance.waitForHttpIdle(deadlineAt);
+
+      // 复用现有取消/等待接线排空在途单聊流与群聊协作编排。
+      const convRows = await waitWithDeadline(
+        dbContext.query<{ id: string }>('SELECT id FROM conversations'),
+        deadlineAt
+      );
+      const groupRows = await waitWithDeadline(
+        dbContext.query<{ conversation_id: string }>(
+          `SELECT DISTINCT conversation_id FROM group_collab_runs WHERE status = 'running'`
+        ),
+        deadlineAt
+      );
+      for (const row of convRows) activeDmStreams.abort(row.id);
+      if (groupRows.length) {
+        await waitWithDeadline(
+          Promise.allSettled(groupRows.map((row) =>
+            chatHooks.stopGroupCollab?.(row.conversation_id) ?? Promise.resolve()
+          )),
+          deadlineAt
+        );
+      }
+      const streamingWaits: Promise<unknown>[] = [];
+      for (const row of convRows) {
+        streamingWaits.push(activeDmStreams.waitForIdle(row.id));
+        streamingWaits.push(groupOrchestrator.waitForIdle(row.id));
+      }
+      for (const row of groupRows) {
+        streamingWaits.push(groupOrchestrator.waitForIdle(row.conversation_id));
+      }
+      await waitWithDeadline(Promise.allSettled(streamingWaits), deadlineAt);
+
+      // 排空记忆提炼、标题生成、备用提醒与平台内尚在执行业务事务。
+      await waitWithDeadline(
+        Promise.all([
+          memoryExtractor.waitForIdle(),
+          conversationTitleService.waitForIdle(),
+          backupNotifier.waitForIdle(),
+          dbContext.waitForTransactionsIdle(),
+        ]),
+        deadlineAt
+      );
+    },
+    resume: () => {
+      codeSendDispatcher.resumeAfterRestore();
+      subagentOrchestrator.resumeAfterRestore();
+      botScheduleRunner.resumeAfterRestore();
+      familyDateReminderRunner.resumeAfterRestore();
+      codeAttention.resumeAfterRestore();
+      pdfDrafts.resumeAfterRestore();
+    },
+    onResolved: async () => {
+      await activateBusiness();
+    },
+  });
+
+  if (!maintenance.isBlocked) {
+    await activateBusiness();
+  }
 
   // 成员移除选择 purge 时同步删除该成员专属单聊会话及全部个人私密记忆
   purgeHooks.push(async (tx, userId) => {

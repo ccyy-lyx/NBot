@@ -574,6 +574,8 @@ export class WorkerHub {
   private readonly logger: FastifyBaseLogger;
   private readonly expectedToken: string;
   private readonly heartbeatTimeoutMs: number;
+  private readonly maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
+  private readonly activeWork = new Set<Promise<void>>();
   public readonly hooks: WorkerHubHooks = {};
 
   private socket: WebSocket | null = null;
@@ -637,7 +639,9 @@ export class WorkerHub {
     heartbeatTimeoutMs?: number;
     /** 断线宽限毫秒；不传时读 NBOT_WORKER_GRACE_MS，缺省 90 秒，环境值夹在 60–120 秒 */
     graceMs?: number;
+    maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
   }) {
+    this.maintenance = options.maintenance;
     this.dbContext = options.dbContext;
     this.clientHub = options.clientHub;
     this.logger = options.logger;
@@ -659,6 +663,50 @@ export class WorkerHub {
 
   public getExpectedToken(): string {
     return this.expectedToken;
+  }
+
+  private trackWork(task: Promise<unknown>): void {
+    const guard = task.then(() => undefined, () => undefined);
+    this.activeWork.add(guard);
+    void guard.finally(() => this.activeWork.delete(guard));
+  }
+
+  /**
+   * 恢复前停止 Worker 实时入口并排空已接纳帧：销毁当前连接且不触发离线写库，
+   * 丢弃恢复前代际的迟到帧与异步回调；恢复后由 Worker 重连并针对恢复后的库重新登记。
+   */
+  public async pauseForMaintenance(): Promise<void> {
+    this.clearReconnectTimer();
+    this.reconnectDeadlineAt = null;
+    const socket = this.socket;
+    this.socket = null;
+    this.reconcilingSocket = null;
+    this.activeReconcileSocket = null;
+    this.online = false;
+    this.connectionState = 'offline';
+    this.nodeId = null;
+    this.workerInstallId = null;
+    this.receiptStoreId = null;
+    this.activeAuthorizedDirs = [];
+    this.authorizationGeneration += 1;
+    this.rejectPendingRpcs('restore_maintenance');
+    this.agentActivities.clear();
+    this.sessionBuffers.clear();
+    this.hubStreamOffsets.clear();
+    this.residentTurnBodies.clear();
+    this.completingTerminals.clear();
+    if (socket && socket.readyState === 1) {
+      try {
+        socket.close(1012, 'MAINTENANCE');
+      } catch {
+        // 忽略
+      }
+    }
+    for (;;) {
+      const pending = [...this.activeWork];
+      if (!pending.length) return;
+      await Promise.allSettled(pending);
+    }
   }
 
   public isOnline(): boolean {
@@ -813,6 +861,14 @@ export class WorkerHub {
     this.startWatchdog();
 
     app.get('/ws/worker', { websocket: true }, (socket, request) => {
+      if (this.maintenance && !this.maintenance.isAccepting()) {
+        try {
+          socket.close(1013, 'MAINTENANCE');
+        } catch {
+          // 忽略
+        }
+        return;
+      }
       const headerToken = String(request.headers['x-worker-token'] ?? '').trim();
       let authed =
         Boolean(this.expectedToken) &&
@@ -831,6 +887,7 @@ export class WorkerHub {
       }, 5000);
 
       socket.on('message', (raw) => {
+        const acceptedGeneration = this.maintenance?.currentGeneration() ?? 0;
         let msg: {
           type?: string;
           reqId?: string;
@@ -846,6 +903,14 @@ export class WorkerHub {
         }
 
         if (msg.type === 'worker.hello' && msg.payload) {
+          if (this.maintenance && !this.maintenance.isAccepting()) {
+            try {
+              socket.close(1013, 'MAINTENANCE');
+            } catch {
+              // 忽略
+            }
+            return;
+          }
           const bodyToken = String(msg.payload.token ?? '').trim();
           if (!authed) {
             authed =
@@ -861,7 +926,7 @@ export class WorkerHub {
           clearTimeout(authTimer);
           if (this.registeringSockets.has(socket) || this.socket === socket) return;
           this.registeringSockets.set(socket, []);
-          void this.handleWorkerHello(socket, msg.payload).catch((err) => {
+          this.trackWork(this.handleWorkerHello(socket, msg.payload).catch((err) => {
             if (this.activeReconcileSocket === socket) this.activeReconcileSocket = null;
             this.registeringSockets.delete(socket);
             this.logger.warn(
@@ -869,7 +934,7 @@ export class WorkerHub {
               'Worker 上线登记失败'
             );
             socket.close(1011, 'Worker registration failed');
-          });
+          }));
           return;
         }
 
@@ -895,14 +960,19 @@ export class WorkerHub {
         }
         if (!msg.type || !msg.payload) return;
         const { type, payload } = msg;
-        const apply = async () => {
-          if (this.socket !== socket) return;
-          try {
-            await this.handleWorkerPayload(socket, type, payload);
-          } catch (err) {
-            this.logger.warn({ type, err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
-              'Worker 帧处理失败');
-          }
+        const apply = (): Promise<void> => {
+          const task = (async () => {
+            if (this.socket !== socket) return;
+            if (this.maintenance && !this.maintenance.isGenerationCurrent(acceptedGeneration)) return;
+            try {
+              await this.handleWorkerPayload(socket, type, payload);
+            } catch (err) {
+              this.logger.warn({ type, err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+                'Worker 帧处理失败');
+            }
+          })();
+          this.trackWork(task);
+          return task;
         };
         const pending = this.registeringSockets.get(socket);
         if (pending) {
@@ -919,6 +989,7 @@ export class WorkerHub {
       socket.once('close', () => {
         clearTimeout(authTimer);
         this.registeringSockets.delete(socket);
+        if (this.maintenance && !this.maintenance.isAccepting()) return;
         if (this.socket === socket || this.socket === null) {
           this.handleWorkerDisconnect('socket_closed');
         }
@@ -1691,7 +1762,11 @@ export class WorkerHub {
       this.reconnectTimer = null;
       this.reconnectDeadlineAt = null;
       // 宽限计时器可能恰好晚于新安装/新连接握手到达，已有在线连接时不得再按离线兜底。
-      if (!this.hasOpenSocket()) void this.handleWorkerOffline(reason, { wasOnline });
+      if (this.maintenance && !this.maintenance.isAccepting()) return;
+      if (!this.hasOpenSocket()) {
+        const task = this.handleWorkerOffline(reason, { wasOnline });
+        this.trackWork(task);
+      }
     }, this.graceMs);
     this.reconnectTimer.unref?.();
   }
@@ -1748,6 +1823,7 @@ export class WorkerHub {
     this.agentActivities.clear();
 
     if (this.closed) return;
+    if (this.maintenance && !this.maintenance.isAccepting()) return;
 
     try {
       if (this.hasOpenSocket()) return;

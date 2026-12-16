@@ -35,6 +35,8 @@ export function extractMonthDay(value: string): string | null {
 
 export class FamilyDateReminderRunner {
   private timer: ReturnType<typeof setInterval> | null = null;
+  private paused = false;
+  private activeRun: Promise<number> | null = null;
 
   constructor(
     private readonly options: {
@@ -42,14 +44,26 @@ export class FamilyDateReminderRunner {
       clientHub: ClientHub;
       logger?: FastifyBaseLogger;
       enableScheduler?: boolean;
+      maintenance?: import('./backupRestoreMaintenance.js').BackupRestoreMaintenance;
     }
   ) {
     if (options.enableScheduler !== false) {
       this.timer = setInterval(() => {
-        void this.runDue(new Date());
+        if (this.paused || this.options.maintenance?.isBlocked) return;
+        void this.runDue(new Date()).catch(() => undefined);
       }, 60_000);
       this.timer.unref?.();
     }
+  }
+
+  /** 恢复前暂停提醒任务并等待在途执行完成。 */
+  async pauseAndDrain(): Promise<void> {
+    this.paused = true;
+    await this.activeRun;
+  }
+
+  resumeAfterRestore(): void {
+    this.paused = false;
   }
 
   close(): void {
@@ -60,6 +74,17 @@ export class FamilyDateReminderRunner {
   }
 
   async runDue(now: Date): Promise<number> {
+    if (this.paused || this.options.maintenance?.isBlocked) return 0;
+    const run = this.runDueInternal(now);
+    this.activeRun = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeRun === run) this.activeRun = null;
+    }
+  }
+
+  private async runDueInternal(now: Date): Promise<number> {
     const clock = shanghaiClock(now);
     // 09:00–09:05 之间补跑；唯一约束保证不会重复提醒
     if (clock.hour !== 9 || clock.minute > 5) return 0;

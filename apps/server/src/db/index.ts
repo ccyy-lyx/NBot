@@ -118,8 +118,42 @@ export interface DbContext extends DbTx {
   withTransaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T>;
   /** 按版本号顺序执行 apps/server/drizzle/*.sql 迁移脚本 */
   runMigrations(migrationsDir?: string): Promise<string[]>;
+  /** 当前尚未结束的业务事务数量（访问恢复期间排空使用）。 */
+  getActiveTransactionCount(): number;
+  /** 等待平台内已开启的业务事务全部结束。 */
+  waitForTransactionsIdle(): Promise<void>;
   /** 释放连接池或关闭嵌入式引擎 */
   close(): Promise<void>;
+}
+
+/** 跟踪业务事务数量，确保备份切换前已接纳的数据库事务全部退出。 */
+function createTransactionTracker(): {
+  begin(): void;
+  end(): void;
+  count(): number;
+  waitIdle(): Promise<void>;
+} {
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return {
+    begin() {
+      active += 1;
+    },
+    end() {
+      active = Math.max(0, active - 1);
+      if (active === 0) {
+        const pending = waiters.splice(0);
+        for (const resolve of pending) resolve();
+      }
+    },
+    count: () => active,
+    waitIdle() {
+      if (active === 0) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        waiters.push(resolve);
+      });
+    },
+  };
 }
 
 export interface CreateDbOptions {
@@ -155,6 +189,7 @@ export async function createDbContext(
     const db = drizzlePglite(client) as unknown as NodePgDatabase<
       Record<string, unknown>
     >;
+    const transactionTracker = createTransactionTracker();
 
     const ctx: DbContext = {
       driver: 'pglite',
@@ -170,30 +205,37 @@ export async function createDbContext(
         await client.exec(sqlText);
       },
       async withTransaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T> {
-        return client.transaction(async (pgTx) => {
-          const txWrapper: DbTx = {
-            async query<R extends Record<string, unknown>>(
-              sqlText: string,
-              params: unknown[] = []
-            ): Promise<R[]> {
-              const res = await pgTx.query<R>(sqlText, params);
-              return res.rows;
-            },
-            async exec(sqlText: string): Promise<void> {
-              await pgTx.exec(sqlText);
-            },
-            async copyFromStdin(): Promise<void> {
-              throw new Error('COPY FROM STDIN requires the PostgreSQL driver transaction');
-            },
-          };
-          return fn(txWrapper);
-        });
+        transactionTracker.begin();
+        try {
+          return await client.transaction(async (pgTx) => {
+            const txWrapper: DbTx = {
+              async query<R extends Record<string, unknown>>(
+                sqlText: string,
+                params: unknown[] = []
+              ): Promise<R[]> {
+                const res = await pgTx.query<R>(sqlText, params);
+                return res.rows;
+              },
+              async exec(sqlText: string): Promise<void> {
+                await pgTx.exec(sqlText);
+              },
+              async copyFromStdin(): Promise<void> {
+                throw new Error('COPY FROM STDIN requires the PostgreSQL driver transaction');
+              },
+            };
+            return fn(txWrapper);
+          });
+        } finally {
+          transactionTracker.end();
+        }
       },
       async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
         const applied = await applySqlMigrations(ctx, migrationsDir);
         await ensureChatSearchIndex(ctx);
         return applied;
       },
+      getActiveTransactionCount: () => transactionTracker.count(),
+      waitForTransactionsIdle: () => transactionTracker.waitIdle(),
       async close(): Promise<void> {
         await client.close();
       },
@@ -204,6 +246,7 @@ export async function createDbContext(
   // 生产环境连接真实 PostgreSQL 16（原生支持 ARM64）
   const pool = new pg.Pool({ connectionString: url });
   const db = drizzlePg(pool);
+  const transactionTracker = createTransactionTracker();
 
   const ctx: DbContext = {
     driver: 'postgres',
@@ -220,32 +263,42 @@ export async function createDbContext(
     },
     async withTransaction<T>(fn: (tx: DbTx) => Promise<T>): Promise<T> {
       // 从连接池借出独占连接，保证 BEGIN/SQL/COMMIT/ROLLBACK 严格落在同一物理会话
-      const client = await pool.connect();
+      transactionTracker.begin();
+      let client: pg.PoolClient | null = null;
       try {
+        client = await pool.connect();
         await client.query('BEGIN');
+        const activeClient = client;
         const txWrapper: DbTx = {
           async query<R extends Record<string, unknown>>(
             sqlText: string,
             params: unknown[] = []
           ): Promise<R[]> {
-            const res = await client.query<R>(sqlText, params);
+            const res = await activeClient.query<R>(sqlText, params);
             return res.rows;
           },
           async exec(sqlText: string): Promise<void> {
-            await client.query(sqlText);
+            await activeClient.query(sqlText);
           },
           async copyFromStdin(sqlText: string, data: string): Promise<void> {
-            await copyFromStdinOnClient(client, sqlText, data);
+            await copyFromStdinOnClient(activeClient, sqlText, data);
           },
         };
         const result = await fn(txWrapper);
-        await client.query('COMMIT');
+        await activeClient.query('COMMIT');
         return result;
       } catch (err) {
-        await client.query('ROLLBACK');
+        if (client) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            // 连接已断开时由 release 收口
+          }
+        }
         throw err;
       } finally {
-        client.release();
+        client?.release();
+        transactionTracker.end();
       }
     },
     async runMigrations(migrationsDir = defaultMigrationsDir): Promise<string[]> {
@@ -253,6 +306,8 @@ export async function createDbContext(
       await ensureChatSearchIndex(ctx);
       return applied;
     },
+    getActiveTransactionCount: () => transactionTracker.count(),
+    waitForTransactionsIdle: () => transactionTracker.waitIdle(),
     async close(): Promise<void> {
       await pool.end();
     },
