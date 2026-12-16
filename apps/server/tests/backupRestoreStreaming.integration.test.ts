@@ -248,24 +248,164 @@ function wrapNativeEnvelope(archive: Buffer): Buffer {
   ]);
 }
 
-/** 按 pg_restore 子进程 PID 分别记录峰值 RSS；由测试按本次恢复登记的 PID 精确取用，不混入其它进程。 */
-async function startPgRestorePeakRssMonitor(): Promise<{ stop: () => Promise<Map<number, number>> }> {
-  if (process.platform !== 'win32') {
-    return { stop: async () => new Map<number, number>() };
+interface PgRestorePeakRssMonitor {
+  readonly backend: 'powershell' | 'procfs' | 'unsupported';
+  readonly childPid: number | null;
+  readonly supported: boolean;
+  readonly missingEvidence: string | null;
+  readonly stopped: boolean;
+  stop: () => Promise<Map<number, number>>;
+}
+
+interface PgRestoreRssMonitorOptions {
+  platform?: NodeJS.Platform;
+  procRoot?: string;
+  parentPid?: number;
+  pollIntervalMs?: number;
+}
+
+/** Linux 监视子进程：按 1ms 间隔只查看本次测试进程的直接子进程，用 /proc/<pid>/status 的 VmHWM（缺失时回退 VmRSS）记录 pg_restore 峰值 RSS。 */
+const LINUX_PROC_MONITOR_SCRIPT = String.raw`
+const fs = require('fs');
+const path = require('path');
+const procRoot = process.argv[1] || '/proc';
+const parentPid = process.argv[2] || String(process.ppid);
+const pollMs = Math.max(1, Number.parseInt(process.argv[3] || '1', 10) || 1);
+const peaks = new Map();
+function readText(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
   }
-  const script =
-    'Write-Output "READY"; $peaks=@{}; for($i=0;$i -lt 12000;$i++){ foreach($p in (Get-Process -Name pg_restore -ErrorAction SilentlyContinue)){ $id=[int]$p.Id; $peak=[int64]$p.PeakWorkingSet64; if((-not $peaks.ContainsKey($id)) -or $peak -gt $peaks[$id]){ $peaks[$id]=$peak; Write-Output ("{0}:{1}" -f $id,$peak) } }; Start-Sleep -Milliseconds 15 }';
-  const child = spawn(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-Command', script],
-    { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }
-  );
+}
+function listChildren() {
+  const taskDir = path.join(procRoot, String(parentPid), 'task');
+  let tids = null;
+  try {
+    tids = fs.readdirSync(taskDir);
+  } catch {
+    tids = null;
+  }
+  if (tids) {
+    const pids = new Set();
+    let readable = false;
+    for (const tid of tids) {
+      const raw = readText(path.join(taskDir, String(tid), 'children'));
+      if (raw === null) continue;
+      readable = true;
+      for (const token of raw.trim().split(/\s+/)) {
+        if (/^\d+$/.test(token)) pids.add(Number(token));
+      }
+    }
+    if (readable) return Array.from(pids);
+  }
+  let entries = [];
+  try {
+    entries = fs.readdirSync(procRoot);
+  } catch {
+    return [];
+  }
+  const pids = new Set();
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid) continue;
+    const comm = readText(path.join(procRoot, entry, 'comm'));
+    if (comm && comm.trim() === 'pg_restore') pids.add(pid);
+  }
+  return Array.from(pids);
+}
+function readPeakBytes(pid) {
+  const status = readText(path.join(procRoot, String(pid), 'status'));
+  if (!status) return 0;
+  let hwm = 0;
+  let rss = 0;
+  for (const line of status.split(/\r?\n/)) {
+    const match = /^(VmHWM|VmRSS):\s*(\d+)\s*kB/.exec(line);
+    if (!match) continue;
+    const bytes = Number(match[2]) * 1024;
+    if (match[1] === 'VmHWM') hwm = bytes;
+    else rss = bytes;
+  }
+  return hwm || rss;
+}
+function tick() {
+  for (const pid of listChildren()) {
+    const comm = readText(path.join(procRoot, String(pid), 'comm'));
+    if (!comm || comm.trim() !== 'pg_restore') continue;
+    const peak = readPeakBytes(pid);
+    if (peak <= 0) continue;
+    const previous = peaks.get(pid) || 0;
+    if (peak > previous) {
+      peaks.set(pid, peak);
+      process.stdout.write(String(pid) + ':' + String(peak) + '\n');
+    }
+  }
+}
+process.stdout.write('READY\n');
+setInterval(tick, pollMs);
+`;
+
+function unsupportedRssMonitor(reason: string): PgRestorePeakRssMonitor {
+  return {
+    backend: 'unsupported',
+    childPid: null,
+    supported: false,
+    missingEvidence: reason,
+    stopped: true,
+    stop: async () => new Map<number, number>(),
+  };
+}
+
+/** 启动独立监视进程并统一处理 READY、按 PID 峰值输出及 SIGKILL 回收；异常退出会在 missingEvidence 明确标识。 */
+async function startSpawnedPgRestoreRssMonitor(input: {
+  backend: 'powershell' | 'procfs';
+  command: string;
+  args: string[];
+  label: string;
+}): Promise<PgRestorePeakRssMonitor> {
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(input.command, input.args, {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+  } catch (error) {
+    return unsupportedRssMonitor(
+      `${input.label} spawn failed: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
   const peaks = new Map<number, number>();
-  const readyRef: { resolve: (() => void) | null } = { resolve: null };
-  const ready = new Promise<void>((resolve) => {
-    readyRef.resolve = resolve;
-  });
   let pending = '';
+  let readySeen = false;
+  let closed = false;
+  let stopping = false;
+  let missingEvidence: string | null = null;
+  let resolveReady!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    resolveReady = resolve;
+  });
+  let resolveClosed!: () => void;
+  const closedPromise = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
+  });
+  child.once('error', (error) => {
+    if (!missingEvidence) missingEvidence = `${input.label} error: ${error.message}`;
+    if (!child.pid) {
+      closed = true;
+      resolveClosed();
+    }
+    resolveReady();
+  });
+  child.once('close', (code, signal) => {
+    closed = true;
+    if (!stopping && !missingEvidence) {
+      missingEvidence = `${input.label} exited during restore (code=${String(code)}, signal=${String(signal)})`;
+    }
+    resolveReady();
+    resolveClosed();
+  });
   child.stdout?.on('data', (chunk: Buffer) => {
     pending += chunk.toString('utf8');
     const lines = pending.split(/\r?\n/);
@@ -273,29 +413,237 @@ async function startPgRestorePeakRssMonitor(): Promise<{ stop: () => Promise<Map
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (line === 'READY') {
-        readyRef.resolve?.();
+        readySeen = true;
+        resolveReady();
         continue;
       }
       const match = /^(\d+):(\d+)$/.exec(line);
       if (!match) continue;
       const pid = Number.parseInt(match[1]!, 10);
       const peak = Number.parseInt(match[2]!, 10);
-      if (!Number.isFinite(pid) || !Number.isFinite(peak)) continue;
+      if (!Number.isFinite(pid) || !Number.isFinite(peak) || peak <= 0) continue;
       peaks.set(pid, Math.max(peaks.get(pid) ?? 0, peak));
     }
   });
-  await Promise.race([ready, new Promise<void>((resolve) => setTimeout(resolve, 5000))]);
-  return {
-    stop: async () => {
-      try {
-        child.kill();
-      } catch {
-        // 忽略
+  let timer: NodeJS.Timeout | null = null;
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), 5000);
+    timer.unref?.();
+  });
+  const readyOutcome = await Promise.race([ready.then(() => 'ready' as const), timeout]);
+  if (timer) clearTimeout(timer);
+  if (!readySeen && !missingEvidence) {
+    missingEvidence = readyOutcome === 'timeout'
+      ? `${input.label} not ready within 5000ms`
+      : `${input.label} closed before becoming ready (code=${String(child.exitCode)}, signal=${String(child.signalCode)})`;
+  }
+  let stopPromise: Promise<Map<number, number>> | null = null;
+  const stop = (): Promise<Map<number, number>> => {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      stopping = true;
+      if (!closed) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // 终止失败由下方回收超时兜底报错
+        }
+        let waitTimer: NodeJS.Timeout | null = null;
+        try {
+          const exited = await Promise.race([
+            closedPromise.then(() => true),
+            new Promise<boolean>((resolve) => {
+              waitTimer = setTimeout(() => resolve(false), 3000);
+              waitTimer.unref?.();
+            }),
+          ]);
+          if (!exited) throw new Error(`${input.label} monitor did not exit after SIGKILL`);
+        } finally {
+          if (waitTimer) clearTimeout(waitTimer);
+        }
       }
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      child.stdout?.removeAllListeners();
       return new Map(peaks);
-    },
+    })();
+    return stopPromise;
   };
+  return {
+    backend: input.backend,
+    childPid: child.pid ?? null,
+    get supported() {
+      return missingEvidence === null;
+    },
+    get missingEvidence() {
+      return missingEvidence;
+    },
+    get stopped() {
+      return closed;
+    },
+    stop,
+  };
+}
+
+/**
+ * 按平台启动 pg_restore 峰值 RSS 监视：Windows 用 PowerShell Get-Process，Linux 用 /proc 直接子进程状态，
+ * 其它平台明确返回缺证据，不伪造 0 峰值通过。
+ */
+async function startPgRestorePeakRssMonitor(
+  options: PgRestoreRssMonitorOptions = {}
+): Promise<PgRestorePeakRssMonitor> {
+  const platform = options.platform ?? process.platform;
+  if (platform === 'win32') {
+    const script =
+      'Write-Output "READY"; $peaks=@{}; for($i=0;$i -lt 12000;$i++){ foreach($p in (Get-Process -Name pg_restore -ErrorAction SilentlyContinue)){ $id=[int]$p.Id; $peak=[int64]$p.PeakWorkingSet64; if((-not $peaks.ContainsKey($id)) -or $peak -gt $peaks[$id]){ $peaks[$id]=$peak; Write-Output ("{0}:{1}" -f $id,$peak) } }; Start-Sleep -Milliseconds 15 }';
+    return startSpawnedPgRestoreRssMonitor({
+      backend: 'powershell',
+      command: 'powershell.exe',
+      args: ['-NoProfile', '-NonInteractive', '-Command', script],
+      label: 'pg_restore PowerShell RSS monitor',
+    });
+  }
+  if (platform === 'linux') {
+    const procRoot = options.procRoot ?? '/proc';
+    if (!procRoot || !existsSync(procRoot)) {
+      return unsupportedRssMonitor('Linux /proc filesystem is unavailable; child RSS evidence missing');
+    }
+    const parentPid = options.parentPid ?? process.pid;
+    const pollIntervalMs = Math.max(1, Math.floor(options.pollIntervalMs ?? 1));
+    return startSpawnedPgRestoreRssMonitor({
+      backend: 'procfs',
+      command: process.execPath,
+      args: ['-e', LINUX_PROC_MONITOR_SCRIPT, procRoot, String(parentPid), String(pollIntervalMs)],
+      label: 'pg_restore /proc RSS monitor',
+    });
+  }
+  return unsupportedRssMonitor(
+    `platform ${platform} does not support pg_restore peak RSS sampling; child RSS evidence missing`
+  );
+}
+
+interface RestoreHubRssSamples {
+  maxInputRss: number;
+  inputSampleCount: number;
+  maxReplayRss: number;
+  replaySampleCount: number;
+  replayCopySampleCount: number;
+  maxReplayCopyBytes: number;
+}
+
+interface RestoreHubRssSampler {
+  samples: RestoreHubRssSamples;
+  stop: () => Promise<void>;
+}
+
+const RESTORE_INPUT_SAMPLE_STAGES = new Set([
+  'accepted',
+  'download',
+  'precheck',
+  'maintenance',
+  'transaction',
+  'lock',
+  'credential',
+  'begin',
+]);
+
+/** 按真实诊断阶段采样 Hub 峰值 RSS，并在 stop 时等待循环退出；循环异常在 stop 中显式抛出。 */
+function createHubRssSampler(
+  getDiagnostics: () => ReturnType<BackupService['getRestoreDiagnostics']>,
+  onObserved?: (diagnostics: ReturnType<BackupService['getRestoreDiagnostics']>) => Promise<void> | void
+): RestoreHubRssSampler {
+  const samples: RestoreHubRssSamples = {
+    maxInputRss: 0,
+    inputSampleCount: 0,
+    maxReplayRss: 0,
+    replaySampleCount: 0,
+    replayCopySampleCount: 0,
+    maxReplayCopyBytes: 0,
+  };
+  let stopped = false;
+  let loopFailed = false;
+  let loopError: unknown;
+  const loop = (async () => {
+    while (!stopped) {
+      try {
+        const diagNow = getDiagnostics();
+        const rss = process.memoryUsage().rss;
+        if (RESTORE_INPUT_SAMPLE_STAGES.has(diagNow.stage)) {
+          samples.maxInputRss = Math.max(samples.maxInputRss, rss);
+          samples.inputSampleCount += 1;
+        }
+        if (diagNow.stage === 'replay') {
+          samples.maxReplayRss = Math.max(samples.maxReplayRss, rss);
+          samples.replaySampleCount += 1;
+          if (diagNow.metrics.copyDataBytes > 0) {
+            samples.replayCopySampleCount += 1;
+            samples.maxReplayCopyBytes = Math.max(samples.maxReplayCopyBytes, diagNow.metrics.copyDataBytes);
+          }
+        }
+        if (onObserved) await onObserved(diagNow);
+      } catch (error) {
+        loopFailed = true;
+        loopError = error;
+        break;
+      }
+      if (stopped) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+  })();
+  let stopPromise: Promise<void> | null = null;
+  const stop = (): Promise<void> => {
+    if (stopPromise) return stopPromise;
+    stopped = true;
+    stopPromise = loop.then(() => {
+      if (loopFailed) throw loopError;
+    });
+    return stopPromise;
+  };
+  return { samples, stop };
+}
+
+/** 统一托管 Hub 采样循环与子进程监视；无论恢复请求成功或抛错，finally 都会停止循环并回收监视子进程。 */
+async function runWithRestoreMonitors<T>(options: {
+  startSampler: () => RestoreHubRssSampler;
+  startChildMonitor: () => Promise<PgRestorePeakRssMonitor>;
+  action: () => Promise<T>;
+}): Promise<{
+  result: T;
+  samples: RestoreHubRssSamples;
+  childPeaks: Map<number, number>;
+  childMonitor: PgRestorePeakRssMonitor;
+}> {
+  const childMonitor = await options.startChildMonitor();
+  let sampler: RestoreHubRssSampler | null = null;
+  let result: T | undefined;
+  let failed = false;
+  let failure: unknown;
+  let childPeaks = new Map<number, number>();
+  try {
+    sampler = options.startSampler();
+    result = await options.action();
+  } catch (error) {
+    failed = true;
+    failure = error;
+  } finally {
+    try {
+      if (sampler) await sampler.stop();
+    } catch (error) {
+      if (!failed) {
+        failed = true;
+        failure = error;
+      }
+    }
+    try {
+      childPeaks = await childMonitor.stop();
+    } catch (error) {
+      if (!failed) {
+        failed = true;
+        failure = error;
+      }
+    }
+  }
+  if (failed) throw failure;
+  if (!sampler) throw new Error('RSS sampler was not started');
+  return { result: result as T, samples: sampler.samples, childPeaks, childMonitor };
 }
 
 function wrapLogicalEnvelope(tables: Record<string, Array<Record<string, unknown>>>): Buffer {
@@ -813,6 +1161,132 @@ describe('S12 大归档分段恢复：SQL 词法、暂存与 COPY 回放', () =>
   });
 });
 
+describe('S12 恢复 RSS 子进程采样与异常清理', () => {
+  it('Linux /proc 采样按子进程 PID 读取峰值并兼容缺少 task children 的回退扫描', async () => {
+    const procRoot = await mkdtemp(path.join(os.tmpdir(), 'nbot-fake-proc-'));
+    const parentPid = 424242;
+    const restorePid = 515151;
+    const otherPid = 626262;
+    const writeProc = async (relativePath: string, content: string) => {
+      const fullPath = path.join(procRoot, relativePath);
+      await mkdir(path.dirname(fullPath), { recursive: true });
+      await writeFile(fullPath, content);
+    };
+    let primary: PgRestorePeakRssMonitor | null = null;
+    let fallback: PgRestorePeakRssMonitor | null = null;
+    try {
+      await writeProc(`${parentPid}/task/${parentPid}/children`, ` ${restorePid} ${otherPid}\n`);
+      await writeProc(`${restorePid}/comm`, 'pg_restore\n');
+      await writeProc(`${restorePid}/status`, 'Name:\tpg_restore\nVmRSS:\t  1024 kB\nVmHWM:\t  2048 kB\n');
+      await writeProc(`${otherPid}/comm`, 'node\n');
+      await writeProc(`${otherPid}/status`, 'Name:\tnode\nVmHWM:\t  9999 kB\n');
+      primary = await startPgRestorePeakRssMonitor({
+        platform: 'linux',
+        procRoot,
+        parentPid,
+        pollIntervalMs: 5,
+      });
+      expect(primary.supported, primary.missingEvidence ?? undefined).toBe(true);
+      expect(primary.backend).toBe('procfs');
+      expect(primary.childPid).not.toBeNull();
+      await new Promise<void>((resolve) => setTimeout(resolve, 80));
+      await writeProc(`${restorePid}/status`, 'Name:\tpg_restore\nVmRSS:\t  2048 kB\nVmHWM:\t  4096 kB\n');
+      await new Promise<void>((resolve) => setTimeout(resolve, 80));
+      await rm(path.join(procRoot, String(restorePid)), { recursive: true, force: true });
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      const peaks = await primary.stop();
+      expect(primary.stopped).toBe(true);
+      expect(primary.missingEvidence).toBeNull();
+      expect(peaks.get(restorePid)).toBe(4096 * 1024);
+      expect(peaks.has(otherPid)).toBe(false);
+      expect(() => process.kill(primary!.childPid!, 0)).toThrow();
+
+      // 去掉 task/*/children 后回退扫描 procRoot 数字 PID 目录；缺少 VmHWM 时回退 VmRSS，仍只收集 pg_restore。
+      await rm(path.join(procRoot, String(parentPid)), { recursive: true, force: true });
+      await writeProc(`${restorePid}/comm`, 'pg_restore\n');
+      await writeProc(`${restorePid}/status`, 'Name:\tpg_restore\nVmRSS:\t  3072 kB\n');
+      fallback = await startPgRestorePeakRssMonitor({
+        platform: 'linux',
+        procRoot,
+        parentPid,
+        pollIntervalMs: 5,
+      });
+      expect(fallback.supported, fallback.missingEvidence ?? undefined).toBe(true);
+      await new Promise<void>((resolve) => setTimeout(resolve, 80));
+      await writeProc(`${restorePid}/status`, 'Name:\tpg_restore\nVmRSS:\t  5120 kB\n');
+      await new Promise<void>((resolve) => setTimeout(resolve, 80));
+      const fallbackPeaks = await fallback.stop();
+      expect(fallback.missingEvidence).toBeNull();
+      expect(fallbackPeaks.get(restorePid)).toBe(5120 * 1024);
+      expect(fallbackPeaks.has(otherPid)).toBe(false);
+    } finally {
+      await primary?.stop().catch(() => undefined);
+      await fallback?.stop().catch(() => undefined);
+      await rm(procRoot, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it('不支持的平台明确标记缺证据而不伪造峰值', async () => {
+    const monitor = await startPgRestorePeakRssMonitor({ platform: 'darwin' });
+    expect(monitor.supported).toBe(false);
+    expect(monitor.backend).toBe('unsupported');
+    expect(monitor.childPid).toBeNull();
+    expect(monitor.missingEvidence).toContain('darwin');
+    expect(monitor.missingEvidence).toContain('evidence missing');
+    expect(await monitor.stop()).toEqual(new Map());
+    expect(monitor.stopped).toBe(true);
+  });
+
+  it('恢复请求抛错时监控循环与 RSS 监视子进程仍在清理路径停止并回收', async () => {
+    const procRoot = await mkdtemp(path.join(os.tmpdir(), 'nbot-fake-proc-cleanup-'));
+    const parentPid = 424243;
+    const fakeDiag = {
+      stage: 'precheck',
+      metrics: { copyDataBytes: 0 },
+    } as unknown as ReturnType<BackupService['getRestoreDiagnostics']>;
+    let sampler: RestoreHubRssSampler | null = null;
+    let monitor: PgRestorePeakRssMonitor | null = null;
+    try {
+      await mkdir(path.join(procRoot, String(parentPid), 'task', String(parentPid)), { recursive: true });
+      await writeFile(path.join(procRoot, String(parentPid), 'task', String(parentPid), 'children'), '\n');
+      await expect(runWithRestoreMonitors({
+        startSampler: () => {
+          sampler = createHubRssSampler(() => fakeDiag);
+          return sampler;
+        },
+        startChildMonitor: async () => {
+          monitor = await startPgRestorePeakRssMonitor({
+            platform: 'linux',
+            procRoot,
+            parentPid,
+            pollIntervalMs: 5,
+          });
+          return monitor;
+        },
+        action: async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 35));
+          throw new Error('injected restore request failure');
+        },
+      })).rejects.toThrow('injected restore request failure');
+      expect(sampler).not.toBeNull();
+      expect(monitor).not.toBeNull();
+      expect(monitor!.missingEvidence).toBeNull();
+      expect(monitor!.stopped).toBe(true);
+      expect(() => process.kill(monitor!.childPid!, 0)).toThrow();
+      const sampledAtFailure = sampler!.samples.inputSampleCount;
+      expect(sampledAtFailure).toBeGreaterThan(0);
+      await new Promise<void>((resolve) => setTimeout(resolve, 60));
+      expect(sampler!.samples.inputSampleCount).toBe(sampledAtFailure);
+    } finally {
+      const finalSampler = sampler as RestoreHubRssSampler | null;
+      const finalMonitor = monitor as PgRestorePeakRssMonitor | null;
+      await finalSampler?.stop().catch(() => undefined);
+      await finalMonitor?.stop().catch(() => undefined);
+      await rm(procRoot, { recursive: true, force: true });
+    }
+  }, 15_000);
+});
+
 describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
   it.runIf(hasPostgres && pgToolsReady)(
     'C-B04 真实 Hub 导出的原生大归档（压缩不超 256 MiB、实际 COPY 展开超过 256 MiB）经原入口恢复，保留历史、请求绑定与连接隔离',
@@ -968,50 +1442,25 @@ describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
         const heldClient = await pool.connect();
         const heldBefore = await readPoolIdentityOnClient(heldClient);
         const baselineRss = process.memoryUsage().rss;
-        const samples = {
-          maxInputRss: 0,
-          inputSampleCount: 0,
-          maxReplayRss: 0,
-          replaySampleCount: 0,
-          replayCopySampleCount: 0,
-          maxReplayCopyBytes: 0,
-        };
-        const childMonitor = await startPgRestorePeakRssMonitor();
-        let samplingDone = false;
-        const sampler = (async () => {
-          while (!samplingDone) {
-            const diagNow = bundle.backupService.getRestoreDiagnostics();
-            const rss = process.memoryUsage().rss;
-            if (['accepted', 'download', 'precheck', 'maintenance', 'transaction', 'lock', 'credential', 'begin'].includes(diagNow.stage)) {
-              samples.maxInputRss = Math.max(samples.maxInputRss, rss);
-              samples.inputSampleCount += 1;
-            }
-            if (diagNow.stage === 'replay') {
-              samples.maxReplayRss = Math.max(samples.maxReplayRss, rss);
-              samples.replaySampleCount += 1;
-              if (diagNow.metrics.copyDataBytes > 0) {
-                samples.replayCopySampleCount += 1;
-                samples.maxReplayCopyBytes = Math.max(samples.maxReplayCopyBytes, diagNow.metrics.copyDataBytes);
-              }
-            }
-            await new Promise((resolve) => setTimeout(resolve, 10));
-          }
-        })();
         const requestId = randomUUID();
-        let restoreRes: HttpResult;
-        let heldAfter: Awaited<ReturnType<typeof readPoolIdentityOnClient>>;
-        try {
-          restoreRes = await httpJson(baseUrl, 'POST', '/api/v1/backups/restore', {
-            token: owner.token,
-            body: { objectKey: backup.objectKey, confirmed: true, requestId },
-          });
-          heldAfter = await readPoolIdentityOnClient(heldClient);
-        } finally {
-          heldClient.release();
-        }
-        samplingDone = true;
-        await sampler;
-        const childPeaks = await childMonitor.stop();
+        const monitored = await runWithRestoreMonitors({
+          startSampler: () => createHubRssSampler(() => bundle.backupService.getRestoreDiagnostics()),
+          startChildMonitor: () => startPgRestorePeakRssMonitor(),
+          action: async () => {
+            try {
+              const restoreRes = await httpJson(baseUrl, 'POST', '/api/v1/backups/restore', {
+                token: owner.token,
+                body: { objectKey: backup.objectKey, confirmed: true, requestId },
+              });
+              const heldAfter = await readPoolIdentityOnClient(heldClient);
+              return { restoreRes, heldAfter };
+            } finally {
+              heldClient.release();
+            }
+          },
+        });
+        const { restoreRes, heldAfter } = monitored.result;
+        const { samples, childPeaks, childMonitor } = monitored;
 
         expect(restoreRes.status, restoreRes.text).toBe(200);
         expect(restoreRes.body.data.requestId).toBe(requestId);
@@ -1043,9 +1492,6 @@ describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
         expect(samples.replayCopySampleCount).toBeGreaterThan(0);
         expect(samples.maxReplayCopyBytes).toBeGreaterThan(64 * 1024 * 1024);
         expect(samples.maxReplayRss - baselineRss).toBeLessThan(200 * 1024 * 1024);
-        expect(inputChildPeak).toBeGreaterThan(0);
-        expect(replayChildPeak).toBeGreaterThan(0);
-
         const [summaryAfter] = await db.query<{ count: number; total_bytes: string; digest: string }>(summarySql);
         expect(summaryAfter).toEqual(summaryBefore);
         expect(await db.query(`SELECT public.s12_big_stmt() AS value`)).toEqual([{ value: longMarkers.big }]);
@@ -1134,6 +1580,11 @@ describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
             preflight: diag.restorePreflightChildPids,
             replay: diag.restoreChildPid,
           },
+          childSampling: {
+            backend: childMonitor.backend,
+            supported: childMonitor.supported,
+            missingEvidence: childMonitor.missingEvidence,
+          },
           backpressureWaits: metrics.copyBackpressureWaits,
           maxCopyBufferedBytes: metrics.maxCopyBufferedBytes,
           stagedStatements: metrics.stagedStatementCount,
@@ -1142,6 +1593,9 @@ describe('S12 大归档真实 PostgreSQL 16.13 往返与有界内存', () => {
           poolPid: heldBefore.pid,
         };
         console.log(`[S12-BIG-EVIDENCE] ${JSON.stringify(evidence)}`);
+        expect(childMonitor.missingEvidence, `child RSS sampling evidence unavailable: ${childMonitor.missingEvidence ?? 'none'}`).toBeNull();
+        expect(inputChildPeak).toBeGreaterThan(0);
+        expect(replayChildPeak).toBeGreaterThan(0);
       } finally {
         await bundle.close();
         await storage.close();
@@ -1507,34 +1961,13 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
         });
         expect(poolTls.ssl).toBe(true);
 
-        const childMonitor = await startPgRestorePeakRssMonitor();
-        const tlsSamples = {
-          maxInputRss: 0,
-          inputSampleCount: 0,
-          maxReplayRss: 0,
-          replaySampleCount: 0,
-          replayCopySampleCount: 0,
-          maxReplayCopyBytes: 0,
-        };
         let seenRestoreTls: boolean | null = null;
-        let watching = true;
-        const watcher = (async () => {
-          while (watching) {
-            const diagNow = bundle.backupService.getRestoreDiagnostics();
-            const rss = process.memoryUsage().rss;
-            if (['accepted', 'download', 'precheck', 'maintenance', 'transaction', 'lock', 'credential', 'begin'].includes(diagNow.stage)) {
-              tlsSamples.maxInputRss = Math.max(tlsSamples.maxInputRss, rss);
-              tlsSamples.inputSampleCount += 1;
-            }
-            if (diagNow.stage === 'replay') {
-              tlsSamples.maxReplayRss = Math.max(tlsSamples.maxReplayRss, rss);
-              tlsSamples.replaySampleCount += 1;
-              if (diagNow.metrics.copyDataBytes > 0) {
-                tlsSamples.replayCopySampleCount += 1;
-                tlsSamples.maxReplayCopyBytes = Math.max(tlsSamples.maxReplayCopyBytes, diagNow.metrics.copyDataBytes);
-              }
-            }
-            if (diagNow.restoreBackendPid) {
+        const requestId = randomUUID();
+        const monitored = await runWithRestoreMonitors({
+          startSampler: () => createHubRssSampler(
+            () => bundle.backupService.getRestoreDiagnostics(),
+            async (diagNow) => {
+              if (!diagNow.restoreBackendPid) return;
               try {
                 const rows = await db.query<{ ssl: boolean }>(
                   `SELECT ssl FROM pg_stat_ssl WHERE pid = $1`,
@@ -1545,18 +1978,16 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
                 // 连接关闭后行消失，保留已观察值
               }
             }
-            await new Promise((resolve) => setTimeout(resolve, 10));
-          }
-        })();
-        const requestId = randomUUID();
-        const restoreRes = await httpJson(baseUrl, 'POST', '/api/v1/backups/restore', {
-          token: owner.token,
-          body: { objectKey: backup.objectKey, confirmed: true, requestId },
+          ),
+          startChildMonitor: () => startPgRestorePeakRssMonitor(),
+          action: () => httpJson(baseUrl, 'POST', '/api/v1/backups/restore', {
+            token: owner.token,
+            body: { objectKey: backup.objectKey, confirmed: true, requestId },
+          }),
         });
-        watching = false;
-        await watcher;
-        const childPeaks = await childMonitor.stop();
-        expect(restoreRes.status).toBe(200);
+        const restoreRes = monitored.result;
+        const { samples: tlsSamples, childPeaks, childMonitor } = monitored;
+        expect(restoreRes.status, restoreRes.text).toBe(200);
         expect(restoreRes.body.data.run.status).toBe('success');
         const diag = bundle.backupService.getRestoreDiagnostics();
         const metrics = diag.metrics;
@@ -1576,9 +2007,6 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
         expect(tlsSamples.replaySampleCount).toBeGreaterThan(0);
         expect(tlsSamples.replayCopySampleCount).toBeGreaterThan(0);
         expect(tlsSamples.maxReplayCopyBytes).toBeGreaterThan(1024 * 1024);
-        expect(inputChildPeak).toBeGreaterThan(0);
-        expect(replayChildPeak).toBeGreaterThan(0);
-
         const [digestAfter] = await db.query<{ count: number; total_bytes: string; digest: string }>(digestSql);
         expect(digestAfter).toEqual(digestBefore);
         expect(await db.query(`SELECT public.s12_tls_big_stmt() AS value`)).toEqual([{ value: longMarker }]);
@@ -1639,10 +2067,18 @@ describe('S12 TLS 隔离集群与长 SQL/UTF-8 真实回放', () => {
             preflight: diag.restorePreflightChildPids,
             replay: diag.restoreChildPid,
           },
+          childSampling: {
+            backend: childMonitor.backend,
+            supported: childMonitor.supported,
+            missingEvidence: childMonitor.missingEvidence,
+          },
           durationMs: diag.lastDurationMs,
           digest: digestAfter!.digest,
         };
         console.log(`[S12-TLS-EVIDENCE] ${JSON.stringify(evidence)}`);
+        expect(childMonitor.missingEvidence, `child RSS sampling evidence unavailable: ${childMonitor.missingEvidence ?? 'none'}`).toBeNull();
+        expect(inputChildPeak).toBeGreaterThan(0);
+        expect(replayChildPeak).toBeGreaterThan(0);
       } finally {
         await bundle.close();
         await storage.close();
