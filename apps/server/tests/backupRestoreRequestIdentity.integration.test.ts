@@ -391,6 +391,63 @@ async function assertMigrationSchema(db: DbContext) {
   expect(constraint).toHaveLength(1);
 }
 
+async function assertAttentionGroupsSchema(db: DbContext) {
+  const expectedColumns: Record<string, string[]> = {
+    code_attention_group_cache_meta: ['owner_user_id', 'source_revision', 'generation', 'dirty', 'recent_unread_count', 'valid_until'],
+    code_attention_recent_groups: ['owner_user_id', 'anchor_id', 'code_session_id', 'kind', 'first_at', 'last_at',
+      'source_count', 'unread_count', 'generation'],
+  };
+  for (const [table, names] of Object.entries(expectedColumns)) {
+    const rows = await db.query<{ column_name: string; is_nullable: string }>(
+      `SELECT column_name, is_nullable FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = $1`, [table]
+    );
+    expect(rows.map((row) => row.column_name).sort()).toEqual(names.slice().sort());
+    if (table === 'code_attention_group_cache_meta') expect(rows.find((row) => row.column_name === 'valid_until')?.is_nullable).toBe('YES');
+    else expect(rows.every((row) => row.is_nullable === 'NO')).toBe(true);
+  }
+  const pdfColumns = await db.query<{ column_name: string; is_nullable: string; data_type: string; column_default: string | null }>(
+    `SELECT column_name, is_nullable, data_type, column_default FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'chat_pdf_drafts'
+        AND column_name = ANY($1::text[]) ORDER BY column_name`,
+    [['attempt_id', 'publication_sealed']]
+  );
+  expect(pdfColumns.map(({ column_name, is_nullable, data_type }) => ({ column_name, is_nullable, data_type }))).toEqual([
+    { column_name: 'attempt_id', is_nullable: 'YES', data_type: 'uuid' },
+    { column_name: 'publication_sealed', is_nullable: 'YES', data_type: 'boolean' },
+  ]);
+  for (const column of pdfColumns) expect(column.column_default ?? '').toMatch(/^(|null.*)$/i);
+  const indexes = await db.query<{ indexname: string; indexdef: string }>(
+    `SELECT indexname, indexdef FROM pg_indexes
+      WHERE schemaname = 'public' AND indexname = ANY($1::text[]) ORDER BY indexname`,
+    [['idx_attention_recent_source', 'idx_attention_pending_owner', 'idx_attention_ignored_owner',
+      'idx_attention_groups_recent', 'idx_attention_groups_session_recent', 'idx_attention_groups_search']]
+  );
+  expect(indexes.map((row) => row.indexname)).toEqual([
+    'idx_attention_groups_recent', 'idx_attention_groups_search', 'idx_attention_groups_session_recent',
+    'idx_attention_ignored_owner', 'idx_attention_pending_owner', 'idx_attention_recent_source',
+  ]);
+  const byName = new Map(indexes.map((row) => [row.indexname, row.indexdef]));
+  expect(byName.get('idx_attention_recent_source')).toMatch(/\(owner_user_id, code_session_id, kind, occurred_at, id\)/);
+  expect(byName.get('idx_attention_recent_source')).toMatch(/WHERE .*settled_at IS NULL.*ignored_at IS NULL/);
+  expect(byName.get('idx_attention_pending_owner')).toContain('owner_user_id, occurred_at DESC, id DESC');
+  expect(byName.get('idx_attention_pending_owner')).toMatch(/WHERE .*settled_at IS NULL.*kind.*approval.*question/);
+  expect(byName.get('idx_attention_ignored_owner')).toContain('owner_user_id, occurred_at DESC, id DESC');
+  expect(byName.get('idx_attention_ignored_owner')).toMatch(/WHERE .*settled_at IS NULL.*ignored_at IS NOT NULL/);
+  expect(byName.get('idx_attention_groups_recent')).toContain('owner_user_id, last_at DESC, anchor_id DESC');
+  expect(byName.get('idx_attention_groups_session_recent')).toContain('owner_user_id, code_session_id, last_at DESC, anchor_id DESC');
+  expect(byName.get('idx_attention_groups_search')).toContain('owner_user_id, code_session_id, kind, first_at, anchor_id');
+  const checks = await db.query<{ conname: string }>(
+    `SELECT conname FROM pg_constraint WHERE connamespace = 'public'::regnamespace
+      AND conname = ANY($1::text[]) ORDER BY conname`,
+    [['code_attention_group_cache_meta_source_revision_check', 'code_attention_group_cache_meta_generation_check',
+      'code_attention_group_cache_meta_recent_unread_count_check', 'code_attention_recent_groups_kind_check',
+      'code_attention_recent_groups_first_at_check', 'code_attention_recent_groups_source_count_check',
+      'code_attention_recent_groups_unread_count_check', 'code_attention_recent_groups_generation_check']]
+  );
+  expect(checks).toHaveLength(8);
+}
+
 /** 核心真实 HTTP + 真库闭环：两种驱动共用，覆盖四态中的成功/未提交、并发、竞争、20 条外与旧客户端。 */
 async function runCoreIdentityScenario(databaseUrl: string, label: string) {
   const storage = await startMemoryWebDav();
@@ -707,6 +764,16 @@ async function runCoreIdentityScenario(databaseUrl: string, label: string) {
     expect(attentionRows[0]?.quiet).toBe(true);
     expect(BigInt(attentionRows[0]!.revision)).toBeGreaterThan(5n);
     expect(attentionRows[0]?.read_at).not.toBeNull();
+    expect(await bundle.dbContext.query(`SELECT source_revision::text AS source_revision, generation::text AS generation,
+        dirty, recent_unread_count::text AS recent_unread_count
+      FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [owner.userId])).toEqual([{
+      source_revision: String(attentionRows[0]!.revision), generation: '2', dirty: false, recent_unread_count: '0',
+    }]);
+    expect(await bundle.dbContext.query(`SELECT kind, source_count::text AS source_count,
+        unread_count::text AS unread_count, generation::text AS generation
+      FROM code_attention_recent_groups WHERE owner_user_id = $1`, [owner.userId])).toEqual([{
+      kind: 'failed', source_count: '1', unread_count: '0', generation: '2',
+    }]);
     const [metaRow] = await bundle.dbContext.query<{ forward_from: Date | string }>(
       'SELECT forward_from FROM code_attention_meta'
     );
@@ -776,6 +843,9 @@ async function runCoreIdentityScenario(databaseUrl: string, label: string) {
     expect(duplicateFailed.status).toBe(409);
     expect(duplicateFailed.body.error.code).toBe('RESTORE_REQUEST_BOUND');
     expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([{ id: preservedDraftId }]);
+    expect(await bundle.dbContext.query(
+      'SELECT attempt_id, publication_sealed FROM chat_pdf_drafts WHERE id = $1', [preservedDraftId]
+    )).toEqual([{ attempt_id: null, publication_sealed: null }]);
     expect((await httpJson(
       baseUrl, 'GET', `/api/v1/conversations/${seeded.conversationId}/pdf-drafts/${preservedDraftId}`,
       { token: owner.token }
@@ -844,7 +914,7 @@ async function runCoreIdentityScenario(databaseUrl: string, label: string) {
 }
 
 describe('S11A 恢复请求身份与精确查询', () => {
-  it('0053 迁移文件存在且包含请求身份列与部分唯一索引（PGlite 空库、0052 升级、重复应用与约束）', async () => {
+  it('0053/0054 迁移文件存在且包含请求身份列、分组表索引与 PDF 预留可空列（PGlite 空库、0052 升级、单步与全量清单、约束）', async () => {
     const sql = await readFile(
       new URL('../drizzle/0053_backup_restore_request_identity.sql', import.meta.url),
       'utf8'
@@ -853,22 +923,76 @@ describe('S11A 恢复请求身份与精确查询', () => {
     expect(sql).toContain('request_owner_id');
     expect(sql).toContain('request_owner_token_version');
     expect(sql).toMatch(/UNIQUE INDEX/i);
+    const groupsSql = await readFile(
+      new URL('../drizzle/0054_code_attention_groups.sql', import.meta.url),
+      'utf8'
+    );
+    for (const token of ['code_attention_group_cache_meta', 'code_attention_recent_groups',
+      'idx_attention_recent_source', 'idx_attention_pending_owner', 'idx_attention_ignored_owner',
+      'idx_attention_groups_recent', 'idx_attention_groups_session_recent', 'idx_attention_groups_search',
+      'ADD COLUMN attempt_id UUID DEFAULT NULL', 'ADD COLUMN publication_sealed BOOLEAN DEFAULT NULL']) {
+      expect(groupsSql).toContain(token);
+    }
+    expect(groupsSql).not.toContain('DROP TABLE');
 
     const previousDir = await makePreviousMigrationsDir('0052_code_context_cache.sql');
+    const through53Dir = await makePreviousMigrationsDir('0053_backup_restore_request_identity.sql');
     const db = await createDbContext({ databaseUrl: 'pglite://memory' });
     try {
       const previous = await db.runMigrations(previousDir);
       expect(previous.at(-1)).toBe('0052_code_context_cache.sql');
+      // 单步覆盖：0052 库仅应用 0053 时精确只登记请求身份迁移。
+      const singleDb = await createDbContext({ databaseUrl: 'pglite://memory' });
+      try {
+        expect((await singleDb.runMigrations(previousDir)).at(-1)).toBe('0052_code_context_cache.sql');
+        expect(await singleDb.runMigrations(through53Dir)).toEqual(['0053_backup_restore_request_identity.sql']);
+        await assertMigrationSchema(singleDb);
+        expect(await singleDb.runMigrations()).toEqual(['0054_code_attention_groups.sql']);
+        expect(await singleDb.runMigrations()).toEqual([]);
+        await assertAttentionGroupsSchema(singleDb);
+      } finally {
+        await singleDb.close();
+      }
       const [legacyRestore] = await db.query<{ id: string }>(
         `INSERT INTO backup_runs (trigger_type, status, object_key) VALUES ('restore', 'success', 'legacy.enc') RETURNING id`
       );
       const [legacyManual] = await db.query<{ id: string }>(
         `INSERT INTO backup_runs (trigger_type, status, object_key) VALUES ('manual', 'success', 'manual.enc') RETURNING id`
       );
+      // 全量升级精确清单：0052 起依次只应用 0053 与 0054。
       const applied = await db.runMigrations();
-      expect(applied).toEqual(['0053_backup_restore_request_identity.sql']);
+      expect(applied).toEqual([
+        '0053_backup_restore_request_identity.sql',
+        '0054_code_attention_groups.sql',
+      ]);
       expect(await db.runMigrations()).toEqual([]);
       await assertMigrationSchema(db);
+      await assertAttentionGroupsSchema(db);
+      // 0054 两张派生表的约束在真实引擎拒绝非法行，删除整理状态级联清理分组行。
+      const [ownerUser] = await db.query<{ id: string }>(
+        `INSERT INTO users (username, display_name, role, status)
+         VALUES ('s13_migration_owner', 'S13', 'owner', 'active') RETURNING id`
+      );
+      await db.query('INSERT INTO code_attention_owner_state (owner_user_id) VALUES ($1)', [ownerUser!.id]);
+      await db.query('INSERT INTO code_attention_group_cache_meta (owner_user_id) VALUES ($1)', [ownerUser!.id]);
+      const insertGroup = (overrides: Partial<Record<string, unknown>> = {}) => db.query(
+        `INSERT INTO code_attention_recent_groups
+           (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
+         VALUES ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz, $7, $8, $9)`,
+        [ownerUser!.id, randomUUID(), randomUUID(), overrides.kind ?? 'failed',
+          overrides.first ?? '2026-01-01T00:00:00Z', overrides.last ?? '2026-01-01T00:01:00Z',
+          overrides.sourceCount ?? 2, overrides.unreadCount ?? 1, overrides.generation ?? 0]
+      );
+      await insertGroup();
+      await expectDbErrorCode(() => insertGroup({ kind: 'approval' }), '23514');
+      await expectDbErrorCode(() => insertGroup({ first: '2026-01-01T00:02:00Z', last: '2026-01-01T00:01:00Z' }), '23514');
+      await expectDbErrorCode(() => insertGroup({ sourceCount: 0 }), '23514');
+      await expectDbErrorCode(() => insertGroup({ sourceCount: 2, unreadCount: 3 }), '23514');
+      await expectDbErrorCode(() => insertGroup({ generation: -1 }), '23514');
+      await expectDbErrorCode(() => db.query('UPDATE code_attention_group_cache_meta SET source_revision = -1 WHERE owner_user_id = $1', [ownerUser!.id]), '23514');
+      await db.query('DELETE FROM code_attention_owner_state WHERE owner_user_id = $1', [ownerUser!.id]);
+      expect(await db.query('SELECT 1 FROM code_attention_recent_groups WHERE owner_user_id = $1', [ownerUser!.id])).toEqual([]);
+      expect(await db.query('SELECT 1 FROM code_attention_group_cache_meta WHERE owner_user_id = $1', [ownerUser!.id])).toEqual([]);
       const legacyRows = await db.query(
         `SELECT id, request_id, request_owner_id, request_owner_token_version
            FROM backup_runs WHERE id = ANY($1::uuid[]) ORDER BY id`,
@@ -1509,23 +1633,41 @@ describe('S11A 恢复请求身份与精确查询', () => {
     }
   }, 120_000);
 
-  it.runIf(hasPostgres)('PG 16 隔离库 0052→0053 升级、重复迁移与历史空绑定', async () => {
+  it.runIf(hasPostgres)('PG 16 隔离库 0052→0053→0054 单步与全量升级、重复迁移、历史空绑定及分组结构', async () => {
     const url = await dispatchDatabaseUrl();
     const db = await createDbContext({ databaseUrl: url });
     const previousDir = await makePreviousMigrationsDir('0052_code_context_cache.sql');
+    const through53Dir = await makePreviousMigrationsDir('0053_backup_restore_request_identity.sql');
     try {
       const version = await db.query<{ server_version_num: string }>('SHOW server_version_num');
       expect(Number(version[0]!.server_version_num)).toBeGreaterThanOrEqual(160000);
       expect(Number(version[0]!.server_version_num)).toBeLessThan(170000);
+      // 单步覆盖：另一隔离库 0052→0053 精确只应用请求身份迁移，再 0053→0054 精确只应用分组迁移。
+      const singleUrl = await dispatchDatabaseUrl();
+      const singleDb = await createDbContext({ databaseUrl: singleUrl });
+      try {
+        expect((await singleDb.runMigrations(previousDir)).at(-1)).toBe('0052_code_context_cache.sql');
+        expect(await singleDb.runMigrations(through53Dir)).toEqual(['0053_backup_restore_request_identity.sql']);
+        await assertMigrationSchema(singleDb);
+        expect(await singleDb.runMigrations()).toEqual(['0054_code_attention_groups.sql']);
+        expect(await singleDb.runMigrations()).toEqual([]);
+        await assertAttentionGroupsSchema(singleDb);
+      } finally {
+        await singleDb.close();
+      }
       const previous = await db.runMigrations(previousDir);
       expect(previous.at(-1)).toBe('0052_code_context_cache.sql');
       const [legacy] = await db.query<{ id: string }>(
         `INSERT INTO backup_runs (trigger_type, status, object_key) VALUES ('restore', 'failed', 'pg-legacy.enc') RETURNING id`
       );
       const applied = await db.runMigrations();
-      expect(applied).toEqual(['0053_backup_restore_request_identity.sql']);
+      expect(applied).toEqual([
+        '0053_backup_restore_request_identity.sql',
+        '0054_code_attention_groups.sql',
+      ]);
       expect(await db.runMigrations()).toEqual([]);
       await assertMigrationSchema(db);
+      await assertAttentionGroupsSchema(db);
       expect(await db.query(
         `SELECT request_id, request_owner_id, request_owner_token_version FROM backup_runs WHERE id = $1`,
         [legacy!.id]

@@ -14,6 +14,7 @@ import { createDbContext, type DbContext } from '../src/db/index.js';
 import { decryptBuffer, encryptBuffer, sha256Hex } from '../src/lib/crypto.js';
 import { BackupService } from '../src/services/backupService.js';
 import { matchesFiveFieldCron } from '../src/services/backupService.js';
+import { RESTORE_UNCOMMITTED_DETAIL } from '../src/services/backupRestoreMaintenance.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 import { makeChatPdf, pdfUpload } from './chatPdfFixture.js';
 
@@ -38,7 +39,11 @@ function createBackupService(
   });
 }
 
-async function restoreArchiveViaService(service: BackupService, archive: Buffer) {
+async function restoreArchiveViaService(
+  service: BackupService,
+  archive: Buffer,
+  options: { requestId?: string; owner?: { sub: string; tokenVersion: number } } = {}
+) {
   await service.saveConfig({
     targetType: 'webdav',
     endpoint: 'http://127.0.0.1:9/dav',
@@ -73,13 +78,14 @@ async function restoreArchiveViaService(service: BackupService, archive: Buffer)
     await writeFile(destPath, blob);
     return { sizeBytes: blob.byteLength, digest: sha256Hex(blob) };
   };
-  return service.restoreBackup(`b3/${randomUUID()}.nbotbk.enc`);
+  return service.restoreBackup(`b3/${randomUUID()}.nbotbk.enc`, options);
 }
 
 async function snapshotBusinessDb(db: DbContext, options: { includeDrafts?: boolean } = {}) {
   const tables = ['users', 'conversations', 'chat_messages',
     ...(options.includeDrafts === false ? [] : ['chat_pdf_drafts']),
     'code_attention_meta', 'code_attention_owner_state', 'code_attention_events',
+    'code_attention_group_cache_meta', 'code_attention_recent_groups',
     'code_session_context_cache', '_nbot_migrations'];
   const rows: Record<string, unknown> = {};
   for (const table of tables) rows[table] = await db.query(`SELECT * FROM ${table} ORDER BY 1`);
@@ -185,6 +191,10 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(toc.status, toc.stderr).toBe(0);
       expect(toc.stdout).toMatch(/TABLE public chat_pdf_drafts\b/);
       expect(toc.stdout).not.toMatch(/TABLE DATA public chat_pdf_drafts\b/);
+      for (const table of ['code_attention_group_cache_meta', 'code_attention_recent_groups']) {
+        expect(toc.stdout).toMatch(new RegExp(`TABLE public ${table}\\b`));
+        expect(toc.stdout).not.toMatch(new RegExp(`TABLE DATA public ${table}\\b`));
+      }
     } finally {
       await bundle.close();
     }
@@ -758,6 +768,8 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(snapshot.tables).toHaveProperty('code_attention_events');
       expect(snapshot.tables).toHaveProperty('code_session_context_cache');
       expect(snapshot.tables).not.toHaveProperty('chat_pdf_drafts');
+      expect(snapshot.tables).not.toHaveProperty('code_attention_group_cache_meta');
+      expect(snapshot.tables).not.toHaveProperty('code_attention_recent_groups');
       expect(JSON.stringify(snapshot)).not.toContain(draftId);
 
       // 修改现库后恢复，接口与数据库逐项回到备份时刻。
@@ -768,6 +780,14 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       await bundle.dbContext.query("UPDATE chat_messages SET content = '已修改'");
       const changedSnapshot = (await bundle.app.inject({ url: '/api/v1/code/attention', headers: auth })).json().data;
       expect(changedSnapshot).not.toEqual(attentionBefore);
+      // 现库派生缓存放入伪造分组与更高代号：恢复必须忽略/清空派生行，并按替换前代号生成新一代重建。
+      await bundle.dbContext.query(`UPDATE code_attention_group_cache_meta
+        SET generation = 7, dirty = FALSE, recent_unread_count = 9, source_revision = 0, valid_until = NULL
+        WHERE owner_user_id = $1`, [ownerId]);
+      const bogusAnchor = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO code_attention_recent_groups
+        (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
+        VALUES ($1, $2, $3, 'failed', NOW(), NOW(), 1, 1, 7)`, [ownerId, bogusAnchor, session.id]);
       const restored = await bundle.backupService.restoreBackup(run.objectKey!);
       expect(restored.status).toBe('success');
       const attentionAfter = (await bundle.app.inject({ url: '/api/v1/code/attention', headers: auth })).json().data;
@@ -786,6 +806,17 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       const stateAfter = (rowsAfter.rows.code_attention_owner_state as Array<{ revision: string; quiet: boolean }>)[0]!;
       expect(stateAfter.quiet).toBe(stateBefore.quiet);
       expect(BigInt(stateAfter.revision)).toBe(BigInt(stateBefore.revision) + 1n);
+      expect(await bundle.dbContext.query(`SELECT source_revision::text AS source_revision, generation::text AS generation,
+          dirty, recent_unread_count::text AS recent_unread_count
+        FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId])).toEqual([{
+        source_revision: String(stateAfter.revision), generation: '8', dirty: false, recent_unread_count: '0',
+      }]);
+      expect(await bundle.dbContext.query(`SELECT anchor_id::text AS anchor_id, kind, source_count::text AS source_count,
+          unread_count::text AS unread_count, generation::text AS generation
+        FROM code_attention_recent_groups WHERE owner_user_id = $1`, [ownerId])).toEqual([{
+        anchor_id: readEvent.id, kind: 'failed', source_count: '1', unread_count: '0', generation: '8',
+      }]);
+      expect(await bundle.dbContext.query('SELECT 1 FROM code_attention_recent_groups WHERE anchor_id = $1', [bogusAnchor])).toEqual([]);
       expect(rowsAfter.columns).toEqual(rowsBefore.columns);
       expect(rowsAfter.constraints).toEqual(rowsBefore.constraints);
     } finally {
@@ -822,6 +853,8 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(envelope.format).toBe('nbot_logical_v1');
       expect(envelope.tables).toHaveProperty('code_attention_events');
       expect(envelope.tables).not.toHaveProperty('chat_pdf_drafts');
+      expect(envelope.tables).not.toHaveProperty('code_attention_group_cache_meta');
+      expect(envelope.tables).not.toHaveProperty('code_attention_recent_groups');
 
       await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: 'http://127.0.0.1:9/dav', bucket: '',
         region: 'auto', prefix: 'legacy', accessKey: '', secretKey: '', username: 'u', password: 'p',
@@ -862,6 +895,12 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       for (const table of ['code_attention_events', 'code_session_context_cache']) {
         expect(await bundle.dbContext.query(`SELECT 1 FROM ${table}`)).toEqual([]);
       }
+      expect(await bundle.dbContext.query(`SELECT source_revision::text AS source_revision, generation::text AS generation,
+          dirty, recent_unread_count::text AS recent_unread_count, valid_until
+        FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId])).toEqual([{
+        source_revision: '1', generation: '1', dirty: false, recent_unread_count: '0', valid_until: null,
+      }]);
+      expect(await bundle.dbContext.query('SELECT 1 FROM code_attention_recent_groups')).toEqual([]);
 
       // 部分缺键且新快照自带 meta 原值：不覆盖 forward_from，重复恢复仍幂等。
       const partial = structuredClone(envelope);
@@ -876,7 +915,38 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(metaRows).toHaveLength(1);
       expect(new Date(metaRows[0]!.forward_from).toISOString()).toBe('2024-05-06T07:08:09.000Z');
 
-      // 失败回滚：引用不存在会话的事件写入失败后，现库各表与迁移登记保持原样。
+      // 旧应用归档若夹带 0054 派生行数据，读取时忽略并按权威来源重建新一代分组。
+      const withDerived = structuredClone(envelope);
+      const bogusAnchor = randomUUID();
+      withDerived.tables!.code_attention_group_cache_meta = [{
+        owner_user_id: ownerId, source_revision: 1, generation: 99, dirty: false,
+        recent_unread_count: 99, valid_until: null,
+      }];
+      withDerived.tables!.code_attention_recent_groups = [{
+        owner_user_id: ownerId, anchor_id: bogusAnchor, code_session_id: session.id, kind: 'failed',
+        first_at: new Date().toISOString(), last_at: new Date().toISOString(),
+        source_count: 9, unread_count: 9, generation: 99,
+      }];
+      await restore(withDerived.tables!);
+      const rebuiltMeta = await bundle.dbContext.query<{ source_revision: string; generation: string; dirty: boolean;
+        recent_unread_count: string }>(`SELECT source_revision::text AS source_revision, generation::text AS generation,
+          dirty, recent_unread_count::text AS recent_unread_count
+        FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId]);
+      expect(rebuiltMeta).toHaveLength(1);
+      expect(rebuiltMeta[0]!.dirty).toBe(false);
+      expect(rebuiltMeta[0]!.recent_unread_count).toBe('1');
+      expect(BigInt(rebuiltMeta[0]!.generation)).toBeGreaterThan(2n);
+      expect(BigInt(rebuiltMeta[0]!.generation)).toBeLessThan(99n);
+      const restoredState = await bundle.dbContext.query<{ revision: string }>(
+        'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [ownerId]);
+      expect(rebuiltMeta[0]!.source_revision).toBe(restoredState[0]!.revision);
+      expect(await bundle.dbContext.query(`SELECT anchor_id::text AS anchor_id, source_count::text AS source_count,
+          unread_count::text AS unread_count
+        FROM code_attention_recent_groups WHERE owner_user_id = $1`, [ownerId])).toHaveLength(1);
+      expect(await bundle.dbContext.query('SELECT 1 FROM code_attention_recent_groups WHERE anchor_id = $1', [bogusAnchor]))
+        .toEqual([]);
+
+      // 失败回滚：引用不存在会话的事件写入失败后，现库权威表、派生投影与迁移登记保持原样。
       const before = await snapshotBusinessDb(bundle.dbContext);
       const bad = structuredClone(envelope);
       bad.tables!.code_attention_events = [{
@@ -897,9 +967,9 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
 });
 
 describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13）', () => {
-  const seedPostgresBase = async (db: DbContext, label: string) => {
-    const [user] = await db.query<{ id: string }>(`INSERT INTO users (username, display_name, role, status)
-      VALUES ($1, $1, 'owner', 'active') RETURNING id`, [`b3_${label}`]);
+  const seedPostgresBase = async (db: DbContext, label: string, ownerId = randomUUID()) => {
+    const [user] = await db.query<{ id: string }>(`INSERT INTO users (id, username, display_name, role, status)
+      VALUES ($1, $2, $2, 'owner', 'active') RETURNING id`, [ownerId, `b3_${label}`]);
     const [conversation] = await db.query<{ id: string }>(`INSERT INTO conversations (kind, title, created_by)
       VALUES ('dm', $1, $2) RETURNING id`, [`conv-${label}`, user.id]);
     await db.query(`INSERT INTO conversation_members (conversation_id, member_type, user_id)
@@ -941,7 +1011,7 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
   };
 
   it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
-    'E-B04/I05 真实 0049 pg_dump 归档经应用恢复路径回到 0053，历史聊天还原、草稿为空且新表/约束/迁移登记齐备',
+    'E-B04/I05 真实 0049 pg_dump 归档经应用恢复路径回到 0054，历史聊天还原、草稿为空且新表/约束/迁移登记齐备',
     async () => {
       const url = await dispatchDatabaseUrl();
       const db = await createDbContext({ databaseUrl: url });
@@ -955,10 +1025,10 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         const ids = await seedPostgresBase(db, '0049-history');
         const archive = await exportArchive(db, url);
 
-        // 同一数据库升级到 0053 并写入“现库新数据”和一份临时草稿（允许同批应用后续合法迁移）。
-        expect((await db.runMigrations()).slice(-4)).toEqual([
+        // 同一数据库升级到 0054 并写入“现库新数据”和一份临时草稿（允许同批应用后续合法迁移）。
+        expect((await db.runMigrations()).slice(-5)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
-          '0053_backup_restore_request_identity.sql',
+          '0053_backup_restore_request_identity.sql', '0054_code_attention_groups.sql',
         ]);
         await db.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
           VALUES ($1, 'user', 'current-only-0052')`, [ids.conversationId]);
@@ -976,22 +1046,26 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         ]);
         expect(await db.query('SELECT count(*)::int AS count FROM chat_pdf_drafts')).toEqual([{ count: 0 }]);
         const newTables = ['chat_pdf_drafts', 'code_attention_meta', 'code_attention_events',
-          'code_attention_owner_state', 'code_session_context_cache'];
+          'code_attention_owner_state', 'code_attention_group_cache_meta', 'code_attention_recent_groups',
+          'code_session_context_cache'];
         expect(await db.query(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'
-          AND tablename = ANY($1::text[]) ORDER BY tablename`, [newTables])).toHaveLength(5);
+          AND tablename = ANY($1::text[]) ORDER BY tablename`, [newTables])).toHaveLength(7);
         expect(await db.query(`SELECT indexname FROM pg_indexes WHERE schemaname = 'public'
           AND indexname = ANY($1::text[]) ORDER BY indexname`,
         [['idx_chat_pdf_expiry', 'idx_chat_pdf_scope', 'uq_chat_pdf_bound', 'idx_attention_active',
-          'idx_attention_active_session', 'idx_attention_session', 'idx_context_worker']])).toHaveLength(7);
+          'idx_attention_active_session', 'idx_attention_session', 'idx_attention_recent_source',
+          'idx_attention_pending_owner', 'idx_attention_ignored_owner',
+          'idx_attention_groups_recent', 'idx_attention_groups_session_recent', 'idx_attention_groups_search',
+          'idx_context_worker']])).toHaveLength(13);
         expect(await db.query(`SELECT count(*)::int AS count FROM pg_constraint
           WHERE conrelid = 'public.chat_pdf_drafts'::regclass AND contype = 'f'
             AND pg_get_constraintdef(oid) LIKE '%REFERENCES chat_messages%'`)).toEqual([{ count: 1 }]);
         expect(await db.query(`SELECT count(*)::int AS count FROM code_attention_meta`)).toEqual([{ count: 1 }]);
         const migrations = await db.query<{ filename: string }>(
           'SELECT filename FROM _nbot_migrations ORDER BY filename');
-        expect(migrations.slice(-4).map((row) => row.filename)).toEqual([
+        expect(migrations.slice(-5).map((row) => row.filename)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
-          '0053_backup_restore_request_identity.sql',
+          '0053_backup_restore_request_identity.sql', '0054_code_attention_groups.sql',
         ]);
         expect(await db.runMigrations()).toEqual([]);
       } finally {
@@ -1155,4 +1229,228 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         await rm(brokenDir, { recursive: true, force: true });
       }
     }, 120_000);
+
+  it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
+    'S13 真实 0054 原生归档同版、旧应用夹带派生行归档恢复、请求身份保留与投影重建',
+    async () => {
+      const sourceUrl = await dispatchDatabaseUrl();
+      const targetUrl = await dispatchDatabaseUrl();
+      const sourceDb = await createDbContext({ databaseUrl: sourceUrl });
+      const targetDb = await createDbContext({ databaseUrl: targetUrl });
+      const ownerId = randomUUID();
+      try {
+        await sourceDb.runMigrations();
+        await targetDb.runMigrations();
+        const source = await seedPostgresBase(sourceDb, 's13-source', ownerId);
+        const target = await seedPostgresBase(targetDb, 's13-target', ownerId);
+        const sourceCustomForward = '2026-04-05T06:07:08.000Z';
+        await sourceDb.query('UPDATE code_attention_meta SET forward_from = $1::timestamptz', [sourceCustomForward]);
+        await sourceDb.query(`INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+          VALUES ($1, TRUE, 3)`, [ownerId]);
+        const eRead = randomUUID();
+        const eIgnored = randomUUID();
+        const eUnread = randomUUID();
+        const qSource = randomUUID();
+        const eQuestion = randomUUID();
+        await sourceDb.query(`INSERT INTO code_questions (id, code_session_id, req_id, title, questions_json, status)
+          VALUES ($1, $2, $3, 'S13 保留提问', '[]'::jsonb, 'pending')`,
+        [qSource, source.sessionId, randomUUID()]);
+        await sourceDb.query(`INSERT INTO code_attention_events
+          (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at, read_at, ignored_at) VALUES
+          ($1, $5, $6, 'failed', 'run:seq:1', NULL, NOW(), NOW(), NULL),
+          ($2, $5, $6, 'disconnected', 'run:seq:2', NULL, NOW(), NULL, NOW()),
+          ($3, $5, $6, 'failed', 'run:seq:3', NULL, NOW() - INTERVAL '1 minute', NULL, NULL),
+          ($4, $5, $6, 'question', $7, $8, NOW(), NULL, NULL)`,
+        [eRead, eIgnored, eUnread, eQuestion, ownerId, source.sessionId, `question:${qSource}`, qSource]);
+        await sourceDb.query(`INSERT INTO chat_pdf_drafts
+          (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+          VALUES ($1, $2, $3, '源端草稿.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+        [randomUUID(), source.conversationId, ownerId]);
+        // 旧应用回退后生成的归档会夹带 0054 派生行的 TABLE DATA；在源库放入伪造派生行以验证恢复忽略并重建。
+        const sourceBogusAnchor = randomUUID();
+        await sourceDb.query(`INSERT INTO code_attention_group_cache_meta
+          (owner_user_id, source_revision, generation, dirty, recent_unread_count, valid_until)
+          VALUES ($1, 3, 4, FALSE, 9, NULL)`, [ownerId]);
+        await sourceDb.query(`INSERT INTO code_attention_recent_groups
+          (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
+          VALUES ($1, $2, $3, 'failed', NOW(), NOW(), 9, 9, 4)`, [ownerId, sourceBogusAnchor, source.sessionId]);
+
+        // 现版导出保留两张派生表定义但排除其数据，同时排除草稿数据。
+        const currentArchive = await exportArchive(sourceDb, sourceUrl);
+        const currentToc = spawnSync('pg_restore', ['--list'], { input: currentArchive, encoding: 'utf8' });
+        expect(currentToc.status).toBe(0);
+        for (const table of ['code_attention_group_cache_meta', 'code_attention_recent_groups']) {
+          expect(currentToc.stdout).toMatch(new RegExp(`TABLE public ${table}\\b`));
+          expect(currentToc.stdout).not.toMatch(new RegExp(`TABLE DATA public ${table}\\b`));
+        }
+        expect(currentToc.stdout).not.toMatch(/TABLE DATA public chat_pdf_drafts\b/);
+        // 按旧版 pg_dump 参数生成归档（不排除派生表数据）验证前向兼容读取。
+        const oldDump = spawnSync('pg_dump', [
+          '--format=custom', '--no-owner', '--no-acl',
+          '--exclude-table=backup_configs', '--exclude-table=backup_runs',
+          '--exclude-table-data=public.chat_pdf_drafts', sourceUrl,
+        ], { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 });
+        expect(oldDump.status, String(oldDump.stderr)).toBe(0);
+        const oldAppArchive = oldDump.stdout as Buffer;
+        const oldToc = spawnSync('pg_restore', ['--list'], { input: oldAppArchive, encoding: 'utf8' });
+        expect(oldToc.status).toBe(0);
+        for (const table of ['code_attention_group_cache_meta', 'code_attention_recent_groups']) {
+          expect(oldToc.stdout).toMatch(new RegExp(`TABLE DATA public ${table}\\b`));
+        }
+
+        // 恢复前目标库放入可识别状态、派生行与临时草稿，并准备新请求凭证。
+        await targetDb.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
+          VALUES ($1, 'user', '目标端待替换消息')`, [target.conversationId]);
+        await targetDb.query(`INSERT INTO chat_pdf_drafts
+          (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+          VALUES ($1, $2, $3, '目标端草稿.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+        [randomUUID(), target.conversationId, ownerId]);
+        await targetDb.query(`INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+          VALUES ($1, FALSE, 7) ON CONFLICT (owner_user_id) DO UPDATE SET quiet = FALSE, revision = 7`, [ownerId]);
+        await targetDb.query(`INSERT INTO code_attention_group_cache_meta
+          (owner_user_id, source_revision, generation, dirty, recent_unread_count, valid_until)
+          VALUES ($1, 7, 5, FALSE, 0, NULL)`, [ownerId]);
+        const targetBogusAnchor = randomUUID();
+        await targetDb.query(`INSERT INTO code_attention_recent_groups
+          (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
+          VALUES ($1, $2, $3, 'failed', NOW(), NOW(), 1, 1, 5)`, [ownerId, targetBogusAnchor, target.sessionId]);
+
+        const requestId = randomUUID();
+        const service = createBackupService(targetDb, targetUrl);
+        const restored = await restoreArchiveViaService(service, oldAppArchive, {
+          requestId, owner: { sub: ownerId, tokenVersion: 1 },
+        });
+        expect(restored.status).toBe('success');
+
+        expect(await targetDb.query('SELECT content FROM chat_messages ORDER BY content'))
+          .toEqual([{ content: 'msg-s13-source' }]);
+        expect(await targetDb.query('SELECT count(*)::int AS count FROM chat_pdf_drafts')).toEqual([{ count: 0 }]);
+        expect(await targetDb.query(`SELECT id::text AS id, kind, read_at IS NOT NULL AS read,
+            ignored_at IS NOT NULL AS ignored, settled_at IS NULL AS active
+          FROM code_attention_events ORDER BY kind, occurred_at, id`)).toEqual([
+          { id: eIgnored, kind: 'disconnected', read: false, ignored: true, active: true },
+          { id: eUnread, kind: 'failed', read: false, ignored: false, active: true },
+          { id: eRead, kind: 'failed', read: true, ignored: false, active: true },
+          { id: eQuestion, kind: 'question', read: false, ignored: false, active: true },
+        ]);
+        expect(await targetDb.query('SELECT id FROM code_questions WHERE id = $1', [qSource])).toEqual([{ id: qSource }]);
+        expect(await targetDb.query(`SELECT quiet, revision::text AS revision
+          FROM code_attention_owner_state WHERE owner_user_id = $1`, [ownerId]))
+          .toEqual([{ quiet: true, revision: '8' }]);
+        expect(await targetDb.query(`SELECT source_revision::text AS source_revision, generation::text AS generation,
+            dirty, recent_unread_count::text AS recent_unread_count
+          FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId])).toEqual([{
+          source_revision: '8', generation: '6', dirty: false, recent_unread_count: '1',
+        }]);
+        const expectedAnchor = eUnread;
+        expect(await targetDb.query(`SELECT anchor_id::text AS anchor_id, code_session_id::text AS code_session_id,
+            kind, source_count::text AS source_count, unread_count::text AS unread_count, generation::text AS generation
+          FROM code_attention_recent_groups WHERE owner_user_id = $1`, [ownerId])).toEqual([{
+          anchor_id: expectedAnchor, code_session_id: source.sessionId, kind: 'failed',
+          source_count: '2', unread_count: '1', generation: '6',
+        }]);
+        expect(await targetDb.query('SELECT 1 FROM code_attention_recent_groups WHERE anchor_id = ANY($1::uuid[])',
+          [[sourceBogusAnchor, targetBogusAnchor]])).toEqual([]);
+        const [metaRow] = await targetDb.query<{ forward_from: Date | string }>(
+          'SELECT forward_from FROM code_attention_meta');
+        expect(new Date(metaRow!.forward_from).toISOString()).toBe(sourceCustomForward);
+        // 0053 请求身份绑定保留原值且审计行转为成功。
+        expect(await targetDb.query(`SELECT id::text AS id, trigger_type, status, request_id::text AS request_id,
+            request_owner_id::text AS request_owner_id, request_owner_token_version, error_detail
+          FROM backup_runs WHERE request_id = $1`, [requestId])).toEqual([{
+          id: restored.id, trigger_type: 'restore', status: 'success', request_id: requestId,
+          request_owner_id: ownerId, request_owner_token_version: 1, error_detail: null,
+        }]);
+        const expectedMigrations = (await readdir(migrationsDir)).filter((name) => name.endsWith('.sql')).sort();
+        expect((await targetDb.query<{ filename: string }>(
+          'SELECT filename FROM _nbot_migrations ORDER BY filename')).map(({ filename }) => filename))
+          .toEqual(expectedMigrations);
+        expect(await targetDb.runMigrations()).toEqual([]);
+      } finally {
+        await sourceDb.close();
+        await targetDb.close();
+      }
+    }, 180_000
+  );
+
+  it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
+    'S13 恢复事务投影重建故障整体回滚：权威数据、派生分组、草稿、迁移登记与 0053 绑定原值保全',
+    async () => {
+      const sourceUrl = await dispatchDatabaseUrl();
+      const targetUrl = await dispatchDatabaseUrl();
+      const sourceDb = await createDbContext({ databaseUrl: sourceUrl });
+      const targetDb = await createDbContext({ databaseUrl: targetUrl });
+      const ownerId = randomUUID();
+      try {
+        await sourceDb.runMigrations();
+        await targetDb.runMigrations();
+        const source = await seedPostgresBase(sourceDb, 's13-rfsource');
+        await sourceDb.query(`INSERT INTO code_attention_events
+          (owner_user_id, code_session_id, kind, source_key, occurred_at, read_at)
+          VALUES ($1, $2, 'failed', 'run:seq:1', NOW(), NOW())`, [source.userId, source.sessionId]);
+        const archive = await exportArchive(sourceDb, sourceUrl);
+
+        const target = await seedPostgresBase(targetDb, 's13-rftarget', ownerId);
+        const targetEventId = randomUUID();
+        await targetDb.query(`INSERT INTO code_attention_events
+          (id, owner_user_id, code_session_id, kind, source_key, occurred_at, ignored_at)
+          VALUES ($1, $2, $3, 'failed', 'run:seq:1', NOW(), NOW())`, [targetEventId, ownerId, target.sessionId]);
+        await targetDb.query(`INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+          VALUES ($1, TRUE, 7)`, [ownerId]);
+        await targetDb.query(`INSERT INTO code_attention_group_cache_meta
+          (owner_user_id, source_revision, generation, dirty, recent_unread_count, valid_until)
+          VALUES ($1, 7, 5, FALSE, 0, NOW() + INTERVAL '7 days')`, [ownerId]);
+        const targetAnchor = randomUUID();
+        await targetDb.query(`INSERT INTO code_attention_recent_groups
+          (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
+          VALUES ($1, $2, $3, 'disconnected', NOW(), NOW(), 1, 1, 5)`, [ownerId, targetAnchor, target.sessionId]);
+        const draftId = randomUUID();
+        await targetDb.query(`INSERT INTO chat_pdf_drafts
+          (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+          VALUES ($1, $2, $3, '失败保留.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+        [draftId, target.conversationId, ownerId]);
+        await targetDb.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
+          VALUES ($1, 'user', '失败保留消息')`, [target.conversationId]);
+
+        const before = await snapshotBusinessDb(targetDb);
+        const requestId = randomUUID();
+        const service = createBackupService(targetDb, targetUrl, {
+          restoreFaults: { failAttentionRebuild: true },
+        });
+        await expect(restoreArchiveViaService(service, archive, {
+          requestId, owner: { sub: ownerId, tokenVersion: 1 },
+        })).rejects.toThrow();
+        expect(await snapshotBusinessDb(targetDb)).toEqual(before);
+        expect(await targetDb.query('SELECT id FROM chat_pdf_drafts WHERE id = $1', [draftId])).toEqual([{ id: draftId }]);
+        expect(await targetDb.query('SELECT id, ignored_at IS NOT NULL AS ignored FROM code_attention_events'))
+          .toEqual([{ id: targetEventId, ignored: true }]);
+        expect(await targetDb.query(`SELECT quiet, revision::text AS revision
+          FROM code_attention_owner_state WHERE owner_user_id = $1`, [ownerId]))
+          .toEqual([{ quiet: true, revision: '7' }]);
+        expect(await targetDb.query(`SELECT generation::text AS generation, source_revision::text AS source_revision
+          FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId]))
+          .toEqual([{ generation: '5', source_revision: '7' }]);
+        expect(await targetDb.query('SELECT anchor_id::text AS anchor_id FROM code_attention_recent_groups WHERE owner_user_id = $1',
+          [ownerId])).toEqual([{ anchor_id: targetAnchor }]);
+        const diag = service.getRestoreDiagnostics();
+        expect(diag.active).toBe(false);
+        expect(diag.errorCode).toBe('RESTORE_ATTENTION_REBUILD_FAILED');
+        expect(service.getMaintenanceState().phase).toBe('open');
+        const binding = await targetDb.query<{
+          id: string; status: string; error_detail: string | null;
+          request_id: string; request_owner_id: string; request_owner_token_version: number;
+        }>(`SELECT id, status, error_detail, request_id::text AS request_id,
+              request_owner_id::text AS request_owner_id, request_owner_token_version
+            FROM backup_runs WHERE request_id = $1`, [requestId]);
+        expect(binding).toHaveLength(1);
+        expect(binding[0]).toMatchObject({
+          status: 'failed', error_detail: RESTORE_UNCOMMITTED_DETAIL,
+          request_id: requestId, request_owner_id: ownerId, request_owner_token_version: 1,
+        });
+      } finally {
+        await sourceDb.close();
+        await targetDb.close();
+      }
+    }, 120_000
+  );
 });

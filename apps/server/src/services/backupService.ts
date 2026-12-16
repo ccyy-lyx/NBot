@@ -44,6 +44,10 @@ import {
   reconcileAttentionForRestore,
 } from './codeAttention.js';
 import {
+  readProjectionGenerationMap,
+  rebuildAttentionProjectionsForRestoreTx,
+} from './codeAttentionGroups.js';
+import {
   BackupRestoreMaintenance,
   buildRestorePendingMarker,
   projectBackupRunDto,
@@ -1858,7 +1862,14 @@ export class BackupService {
       );
     }
     const tables = raw as Record<string, unknown>;
+    // 逻辑来源只接受权威表白名单；旧应用可能夹带派生表或草稿数据，读取时忽略而不写入。
+    const ignoredKeys = new Set([
+      'chat_pdf_drafts',
+      'code_attention_recent_groups',
+      'code_attention_group_cache_meta',
+    ]);
     for (const key of Object.keys(tables)) {
+      if (ignoredKeys.has(key)) continue;
       if (!VALID_TABLE_SET.has(key)) {
         throw this.validationRestoreError(
           `Logical backup contains unsupported table ${key}`,
@@ -1889,7 +1900,11 @@ export class BackupService {
         }
       }
     }
-    return tables as Record<string, Array<Record<string, unknown>>>;
+    const accepted: Record<string, Array<Record<string, unknown>>> = {};
+    for (const key of Object.keys(tables)) {
+      if (!ignoredKeys.has(key)) accepted[key] = tables[key] as Array<Record<string, unknown>>;
+    }
+    return accepted;
   }
 
   /**
@@ -1972,6 +1987,8 @@ export class BackupService {
         preReplaceRevisions.set(row.owner_user_id, row.revision);
       }
     }
+    // 恢复前分组代号用于恢复后生成新一代，避免沿用残留代号。
+    const preReplaceGenerations = await readProjectionGenerationMap(tx);
 
     if (options.format === 'pg_custom') {
       const archive = options.archivePrecheck;
@@ -2114,13 +2131,22 @@ export class BackupService {
       }
     }
 
-    // 6. 先对账权威收件箱来源，再推进账号版本到替换前与归档较大值 + 1（分组重建由 0053 单元接入）。
+    // 6. 先对账权威收件箱来源，再推进账号版本到替换前与归档较大值 + 1，最后同事务重建全部分组投影。
     await tx.query(
       `INSERT INTO code_attention_meta (singleton) VALUES (TRUE)
        ON CONFLICT (singleton) DO NOTHING`
     );
     await reconcileAttentionForRestore(tx);
     await advanceAttentionRevisionsAfterRestore(tx, preReplaceRevisions);
+    try {
+      if (this.restoreFaults?.failAttentionRebuild) {
+        throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
+      }
+      await rebuildAttentionProjectionsForRestoreTx(tx, preReplaceGenerations);
+    } catch (error) {
+      if (error instanceof RestoreStageError) throw error;
+      throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
+    }
     await refresh();
     checkDeadline();
 
@@ -2147,6 +2173,8 @@ export class BackupService {
     const requiredTables = [
       ...LOGICAL_TABLES_ORDERED,
       'chat_pdf_drafts',
+      'code_attention_group_cache_meta',
+      'code_attention_recent_groups',
       '_nbot_migrations',
       'backup_configs',
       'backup_runs',
@@ -2162,14 +2190,18 @@ export class BackupService {
     }
     const expectedColumns: Array<[string, string[]]> = [
       ['chat_pdf_drafts', ['id', 'conversation_id', 'uploader_user_id', 'display_name', 'state',
-        'size_bytes', 'page_count', 'truncated', 'failure_code', 'text_ciphertext', 'created_at',
-        'expires_at', 'bound_message_id']],
+        'size_bytes', 'page_count', 'truncated', 'failure_code', 'text_ciphertext', 'attempt_id',
+        'publication_sealed', 'created_at', 'expires_at', 'bound_message_id']],
       ['chat_messages', ['pdf_send_draft_id']],
       ['code_messages', ['context_exclusion_snapshot', 'context_delivery']],
       ['code_attention_meta', ['singleton', 'forward_from']],
       ['code_attention_owner_state', ['owner_user_id', 'quiet', 'revision', 'updated_at']],
       ['code_attention_events', ['id', 'owner_user_id', 'code_session_id', 'kind', 'source_key',
         'source_id', 'occurred_at', 'read_at', 'ignored_at', 'settled_at', 'settled_reason']],
+      ['code_attention_group_cache_meta', ['owner_user_id', 'source_revision', 'generation', 'dirty',
+        'recent_unread_count', 'valid_until']],
+      ['code_attention_recent_groups', ['owner_user_id', 'anchor_id', 'code_session_id', 'kind',
+        'first_at', 'last_at', 'source_count', 'unread_count', 'generation']],
       ['code_sessions', ['attention_archived_through_at', 'attention_resolved_through_seq',
         'attention_resolved_through_at', 'context_session_exclusions', 'context_prefs_revision']],
       ['code_session_context_cache', ['code_session_id', 'scope_key', 'settings_key',
@@ -2190,7 +2222,9 @@ export class BackupService {
     const requiredIndexes = [
       'idx_chat_pdf_expiry', 'idx_chat_pdf_scope', 'uq_chat_pdf_bound',
       'idx_attention_active', 'idx_attention_active_session', 'idx_attention_session',
-      'idx_context_worker', RESTORE_REQUEST_IDENTITY_INDEX,
+      'idx_attention_recent_source', 'idx_attention_pending_owner', 'idx_attention_ignored_owner',
+      'idx_attention_groups_recent', 'idx_attention_groups_session_recent',
+      'idx_attention_groups_search', 'idx_context_worker', RESTORE_REQUEST_IDENTITY_INDEX,
     ];
     const indexRows = await tx.query<{ indexname: string }>(
       `SELECT indexname FROM pg_indexes
@@ -2208,6 +2242,12 @@ export class BackupService {
       ['chat_pdf_drafts', 'f', 3],
       ['code_attention_events', 'u', 1],
       ['code_attention_owner_state', 'p', 1],
+      ['code_attention_group_cache_meta', 'p', 1],
+      ['code_attention_group_cache_meta', 'f', 1],
+      ['code_attention_group_cache_meta', 'c', 3],
+      ['code_attention_recent_groups', 'p', 1],
+      ['code_attention_recent_groups', 'f', 1],
+      ['code_attention_recent_groups', 'c', 5],
       ['code_session_context_cache', 'p', 1],
     ];
     for (const [table, contype, minimum] of constraintChecks) {
@@ -2247,6 +2287,8 @@ export class BackupService {
         '--exclude-table=backup_configs',
         '--exclude-table=backup_runs',
         '--exclude-table-data=public.chat_pdf_drafts',
+        '--exclude-table-data=public.code_attention_group_cache_meta',
+        '--exclude-table-data=public.code_attention_recent_groups',
         sanitizedUrl,
       ],
       {

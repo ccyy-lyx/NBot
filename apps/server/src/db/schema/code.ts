@@ -12,6 +12,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -185,6 +186,12 @@ export const codeAttentionEvents = pgTable('code_attention_events', {
   index('idx_attention_active').on(table.ownerUserId, table.occurredAt.desc(), table.id).where(sql`${table.settledAt} IS NULL`),
   index('idx_attention_active_session').on(table.codeSessionId, table.kind, table.occurredAt, table.id).where(sql`${table.settledAt} IS NULL`),
   index('idx_attention_session').on(table.codeSessionId),
+  index('idx_attention_recent_source').on(table.ownerUserId, table.codeSessionId, table.kind, table.occurredAt, table.id)
+    .where(sql`${table.settledAt} IS NULL AND ${table.ignoredAt} IS NULL AND ${table.kind} IN ('failed','disconnected','aborted','root_completed')`),
+  index('idx_attention_pending_owner').on(table.ownerUserId, table.occurredAt.desc(), table.id.desc())
+    .where(sql`${table.settledAt} IS NULL AND ${table.kind} IN ('approval','question')`),
+  index('idx_attention_ignored_owner').on(table.ownerUserId, table.occurredAt.desc(), table.id.desc())
+    .where(sql`${table.settledAt} IS NULL AND ${table.ignoredAt} IS NOT NULL`),
 ]);
 
 export const codeAttentionOwnerState = pgTable('code_attention_owner_state', {
@@ -193,6 +200,43 @@ export const codeAttentionOwnerState = pgTable('code_attention_owner_state', {
   revision: bigint('revision', { mode: 'bigint' }).notNull().default(0n),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+/** 0054：收件箱分组缓存整理状态，保存投影源版本、代号、脏标、未读汇总与最早到期时点。 */
+export const codeAttentionGroupCacheMeta = pgTable('code_attention_group_cache_meta', {
+  ownerUserId: uuid('owner_user_id').primaryKey().references(() => codeAttentionOwnerState.ownerUserId, { onDelete: 'cascade' }),
+  sourceRevision: bigint('source_revision', { mode: 'bigint' }).notNull().default(0n),
+  generation: bigint('generation', { mode: 'bigint' }).notNull().default(0n),
+  dirty: boolean('dirty').notNull().default(true),
+  recentUnreadCount: bigint('recent_unread_count', { mode: 'bigint' }).notNull().default(0n),
+  validUntil: timestamp('valid_until', { withTimezone: true }),
+}, (table) => [
+  check('code_attention_group_cache_meta_source_revision_check', sql`${table.sourceRevision} >= 0`),
+  check('code_attention_group_cache_meta_generation_check', sql`${table.generation} >= 0`),
+  check('code_attention_group_cache_meta_recent_unread_count_check', sql`${table.recentUnreadCount} >= 0`),
+]);
+
+/** 0054：收件箱最近动态分组派生表，按组首锚定，列表与展开均走索引。 */
+export const codeAttentionRecentGroups = pgTable('code_attention_recent_groups', {
+  ownerUserId: uuid('owner_user_id').notNull().references(() => codeAttentionGroupCacheMeta.ownerUserId, { onDelete: 'cascade' }),
+  anchorId: uuid('anchor_id').notNull(),
+  codeSessionId: uuid('code_session_id').notNull(),
+  kind: varchar('kind', { length: 24 }).notNull(),
+  firstAt: timestamp('first_at', { withTimezone: true }).notNull(),
+  lastAt: timestamp('last_at', { withTimezone: true }).notNull(),
+  sourceCount: bigint('source_count', { mode: 'bigint' }).notNull(),
+  unreadCount: bigint('unread_count', { mode: 'bigint' }).notNull(),
+  generation: bigint('generation', { mode: 'bigint' }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.ownerUserId, table.anchorId] }),
+  check('code_attention_recent_groups_kind_check', sql`${table.kind} IN ('failed','disconnected','aborted','root_completed')`),
+  check('code_attention_recent_groups_first_at_check', sql`${table.firstAt} <= ${table.lastAt}`),
+  check('code_attention_recent_groups_source_count_check', sql`${table.sourceCount} > 0`),
+  check('code_attention_recent_groups_unread_count_check', sql`${table.unreadCount} >= 0 AND ${table.unreadCount} <= ${table.sourceCount}`),
+  check('code_attention_recent_groups_generation_check', sql`${table.generation} >= 0`),
+  index('idx_attention_groups_recent').on(table.ownerUserId, table.lastAt.desc(), table.anchorId.desc()),
+  index('idx_attention_groups_session_recent').on(table.ownerUserId, table.codeSessionId, table.lastAt.desc(), table.anchorId.desc()),
+  index('idx_attention_groups_search').on(table.ownerUserId, table.codeSessionId, table.kind, table.firstAt, table.anchorId),
+]);
 
 export const codeMessages = pgTable('code_messages', {
   id: uuid('id').defaultRandom().primaryKey(),

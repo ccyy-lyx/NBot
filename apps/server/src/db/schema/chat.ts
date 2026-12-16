@@ -154,6 +154,9 @@ export const chatPdfDrafts = pgTable('chat_pdf_drafts', {
   truncated: boolean('truncated').notNull().default(false),
   failureCode: varchar('failure_code', { length: 32 }),
   textCiphertext: bytea('text_ciphertext'),
+  /** 0054 预留：第 4 步启用的尝试身份与封存标记；旧行双空按旧语义读取。 */
+  attemptId: uuid('attempt_id'),
+  publicationSealed: boolean('publication_sealed'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   boundMessageId: uuid('bound_message_id').unique().references(() => chatMessages.id, { onDelete: 'cascade' }),

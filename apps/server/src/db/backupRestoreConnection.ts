@@ -57,6 +57,8 @@ export interface RestoreFaultHooks {
   dropRestoreConnectionAfterCopyBytes?: number;
   /** 预检暂存写入故障（验证临时空间/IO 失败按可重试恢复失败处理，不伪装成 422 损坏）。 */
   stagingWriteFailure?: boolean;
+  /** 恢复事务内分组投影重建故障（验证派生投影、审计行与 0053 绑定整体回滚保全）。 */
+  failAttentionRebuild?: boolean;
 }
 
 /** 私有加密暂存语句的流式解密读取接口（由 restore SQL 暂存文件实现）。 */

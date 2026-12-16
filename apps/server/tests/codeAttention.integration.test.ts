@@ -3,11 +3,12 @@ import { mkdtemp, mkdir, readdir, copyFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
+import pg from 'pg';
 import WebSocket from 'ws';
 import type { CodeAttentionListDto } from '@nbot/shared';
 import { createApp } from '../src/app.js';
 import { createDbContext } from '../src/db/index.js';
-import { CodeAttentionService } from '../src/services/codeAttention.js';
+import { CodeAttentionService, recordRunAttention } from '../src/services/codeAttention.js';
 import { withCodeSessionDispatch } from '../src/services/codeDispatchState.js';
 import type { ClientHub } from '../src/ws/clientHub.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
@@ -184,7 +185,7 @@ async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles:
     worker.ws.close();
     await closed;
   };
-  return { get db() { return bundle.dbContext; }, get bundle() { return bundle; }, request, client, familyToken, ownerId, session,
+  return { get db() { return bundle.dbContext; }, get bundle() { return bundle; }, databaseUrl, request, client, familyToken, ownerId, session,
     activate, send, stream, snapshot, restart, rpc, projectId, disconnectWorker, connectWorker };
 }
 
@@ -421,6 +422,8 @@ it('applies the seven-day boundary and start-up backfill using stable sources an
   await f.db.query("UPDATE code_turn_runs SET ended_at=NOW()-INTERVAL '7 days'+INTERVAL '1 hour' WHERE code_session_id=$1", [live]);
   await f.db.query("UPDATE code_attention_events SET occurred_at=NOW()-INTERVAL '7 days' WHERE code_session_id=$1", [outside]);
   await f.db.query("UPDATE code_turn_runs SET ended_at=NOW()-INTERVAL '7 days' WHERE code_session_id=$1", [outside]);
+  // 夹具直接改来源模拟旧程序绕过失效入口，读取前按新约定标脏待对账重建。
+  await f.db.query('UPDATE code_attention_group_cache_meta SET dirty = TRUE');
   expect((await f.snapshot()).recent.some(({ sessionId }) => sessionId === outside)).toBe(false);
   // 具备真实旧来源的待办在启动对账时承接，保留精确原事项 ID。
   const pending = await f.session();
@@ -540,6 +543,8 @@ it('C2/E-I02 anchors recent groups without sliding, pushes filters/paging to SQL
     const eventId = id ?? randomUUID();
     await f.db.query(`INSERT INTO code_attention_events (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
       VALUES ($1, $2, $3, $4, $5, $6)`, [eventId, f.ownerId, sessionId, kind, `seed:${eventId}`, occurredAt]);
+    // 夹具直接写来源替代真实入口，按新约定标记投影失效等待重建。
+    await f.db.query('UPDATE code_attention_group_cache_meta SET dirty = TRUE');
     return eventId;
   };
   const seedQuestion = async (sessionId: string, occurredAt: string, options: { id?: string; ignored?: boolean } = {}) => {
@@ -776,8 +781,10 @@ it('C2/E-I02 keeps inbox and group queries pushed down, bounded and free of N+1 
   expect(listed.records.length).toBeLessThanOrEqual(8);
   expect(listed.records.reduce((sum, record) => sum + record.rowCount, 0)).toBeLessThan(70);
   expect(Math.max(...listed.records.map((record) => record.rowCount))).toBeLessThanOrEqual(25);
-  expect(listed.records.filter(({ sql }) => sql.includes('WITH RECURSIVE ordered')).length).toBe(1);
-  expect(listed.records.filter(({ sql }) => sql.includes('WITH g AS (')).length).toBe(1);
+  // 新约定：列表直接走分组缓存索引，不再每页递归全历史；预览由 LATERAL 按组限量。
+  expect(listed.records.filter(({ sql }) => sql.includes('WITH RECURSIVE ordered')).length).toBe(0);
+  expect(listed.records.filter(({ sql }) => sql.includes('FROM code_attention_recent_groups g')).length).toBe(1);
+  expect(listed.records.filter(({ sql }) => sql.includes('CROSS JOIN LATERAL')).length).toBe(1);
 
   const scoped = await measure(() => f.request('GET', `${attentionUrl}?view=all&limit=5&sessionId=${sessionA}`));
   expect(scoped.value.statusCode).toBe(200);
@@ -935,3 +942,289 @@ it('projects an owned disconnect and abort once, and rejects a later result for 
   expect((await f.snapshot()).recent.map(({ kind }) => kind)).toEqual(['aborted', 'disconnected']);
   expect(await f.db.query('SELECT kind FROM code_attention_events WHERE code_session_id=$1', [second.sessionId])).toEqual([{ kind: 'aborted' }]);
 }), 30_000);
+
+type AttentionFixture = Awaited<ReturnType<typeof makeAttentionFixture>>;
+
+/** 用真实运行结局写入口造可控时点的来源记录，验证投影增量/回退与分组边界。 */
+async function recordRecentEvent(
+  f: AttentionFixture, sessionId: string, seq: string,
+  kind: 'failed' | 'disconnected' | 'aborted' | 'root_completed', at: Date
+) {
+  await f.activate(sessionId, seq);
+  const change = await f.db.withTransaction((tx) =>
+    recordRunAttention(tx, sessionId, kind, { dispatchSeq: seq, at: at.toISOString() }));
+  expect(change).toBeDefined();
+  const [row] = await f.db.query<{ id: string }>(
+    `SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1 AND source_key = $2`,
+    [sessionId, `run:seq:${seq}`]
+  );
+  expect(row).toBeDefined();
+  return row!.id;
+}
+
+it('S13 groups exact ten-minute inclusive anchors, same-time UUID order, late insert rebuild and stale cursors', async () => withAttentionFixture(async (f) => {
+  const session = await f.session();
+  await f.snapshot();
+  const [meta0] = await f.db.query<{ generation: string }>(
+    'SELECT generation::text AS generation FROM code_attention_group_cache_meta WHERE owner_user_id = $1', [f.ownerId]);
+  expect(meta0).toBeDefined();
+  const base = new Date(Math.floor((Date.now() - 2 * 60 * 60 * 1000) / 1000) * 1000);
+  const at = (offsetMs: number) => new Date(base.getTime() + offsetMs);
+  const tenMin = 10 * 60 * 1000;
+
+  // 尾部普通追加走增量路径：代号不变、状态保持干净。
+  const d1 = await recordRecentEvent(f, session, '1', 'failed', at(0));
+  const afterFirst = await f.snapshot(`?sessionId=${session}`);
+  expect(afterFirst.recent.map(({ id, sourceCount, unreadCount }) => [id, sourceCount, unreadCount])).toEqual([[d1, 1, 1]]);
+  const [metaAfterFirst] = await f.db.query<{ generation: string; dirty: boolean; source_revision: string }>(
+    `SELECT generation::text AS generation, dirty, source_revision::text AS source_revision
+       FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  expect(metaAfterFirst).toEqual({ generation: meta0!.generation, dirty: false, source_revision: afterFirst.revision });
+
+  const d2 = await recordRecentEvent(f, session, '2', 'failed', at(0));
+  const d3 = await recordRecentEvent(f, session, '3', 'failed', at(tenMin));
+  const d4 = await recordRecentEvent(f, session, '4', 'failed', at(tenMin + 1));
+  const d5 = await recordRecentEvent(f, session, '5', 'failed', at(2 * tenMin));
+  const d6 = await recordRecentEvent(f, session, '6', 'disconnected', at(0));
+  const baseAnchor = d1 < d2 ? d1 : d2;
+  const baseSecond = d1 < d2 ? d2 : d1;
+  expect(d3).not.toBe(baseAnchor);
+
+  const groups = await f.snapshot(`?sessionId=${session}&limit=10`);
+  expect(groups.recent.map(({ id, kind, sourceCount, unreadCount, items }) =>
+    [id, kind, sourceCount, unreadCount, items.map(({ id: itemId }) => itemId)])).toEqual([
+    [d4, 'failed', 2, 2, [d4, d5]],
+    [baseAnchor, 'failed', 3, 3, [baseAnchor, baseSecond, d3]],
+    [d6, 'disconnected', 1, 1, [d6]],
+  ]);
+  expect(groups.counts.unreadCount).toBe(6);
+
+  // 恰 10 分钟含在组内；展开按 (occurred_at,id) 升序分页，同刻 UUID 顺序确定。
+  const detail = await f.request('GET',
+    `${attentionUrl}/groups/${baseAnchor}?revision=${groups.revision}&limit=2`);
+  expect(detail.statusCode).toBe(200);
+  expect(detail.json().data.items.map(({ id }: { id: string }) => id)).toEqual([baseAnchor, baseSecond]);
+  expect(detail.json().data.cursor).toBeTruthy();
+  const detailNext = await f.request('GET',
+    `${attentionUrl}/groups/${baseAnchor}?revision=${groups.revision}&limit=2&cursor=${encodeURIComponent(detail.json().data.cursor)}`);
+  expect(detailNext.json().data.items.map(({ id }: { id: string }) => id)).toEqual([d3]);
+  expect(detailNext.json().data.cursor).toBeNull();
+
+  // 最近动态按尾时间倒序分页；迟到插入后从旧游标返回 409，并重新划分受影响组。
+  const page = await f.snapshot(`?view=recent&sessionId=${session}&limit=1`);
+  expect(page.recent.map(({ id }) => id)).toEqual([d4]);
+  expect(page.nextCursor).toBeTruthy();
+  const late = await recordRecentEvent(f, session, '7', 'failed', at(5 * 60 * 1000));
+  const staleGroup = await f.request('GET',
+    `${attentionUrl}/groups/${baseAnchor}?revision=${groups.revision}`);
+  expect(staleGroup.statusCode).toBe(409);
+  expect(staleGroup.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+  const staleRecent = await f.request('GET',
+    `${attentionUrl}?view=recent&limit=1&sessionId=${session}&cursor=${encodeURIComponent(page.nextCursor!)}`);
+  expect(staleRecent.statusCode).toBe(409);
+  expect(staleRecent.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+  const regrouped = await f.snapshot(`?sessionId=${session}&limit=10`);
+  expect(regrouped.recent.map(({ id, sourceCount, items }) =>
+    [id, sourceCount, items.map(({ id: itemId }) => itemId)])).toEqual([
+    [d4, 2, [d4, d5]],
+    [baseAnchor, 4, [baseAnchor, baseSecond, late, d3]],
+    [d6, 1, [d6]],
+  ]);
+  const [metaAfterLate] = await f.db.query<{ dirty: boolean; source_revision: string; generation: string }>(
+    `SELECT dirty, source_revision::text AS source_revision, generation::text AS generation
+       FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  expect(metaAfterLate).toMatchObject({ dirty: false, source_revision: regrouped.revision });
+  expect(BigInt(metaAfterLate!.generation)).toBeGreaterThan(BigInt(meta0!.generation));
+}), 45_000);
+
+it('S13 expires anchors and ignored recent items at the seven-day boundary, regroups survivors and rejects old cursors', async () => withAttentionFixture(async (f) => {
+  const expirySession = await f.session();
+  const otherSession = await f.session();
+  const ignoredSessionA = await f.session();
+  const ignoredSessionB = await f.session();
+  await f.snapshot();
+  const sevenDays = 7 * 24 * 60 * 60 * 1000;
+  const near = new Date(Date.now() - sevenDays + 5_000);
+  // 首条锚点即将到期；后两条仍在 10 分钟窗内，锚点到期后应把第二、三条重新归为一组。
+  const anchor = await recordRecentEvent(f, expirySession, '1', 'failed', near);
+  const second = await recordRecentEvent(f, expirySession, '2', 'failed', new Date(near.getTime() + 60_000));
+  const third = await recordRecentEvent(f, expirySession, '3', 'failed', new Date(near.getTime() + 9 * 60_000));
+  await recordRecentEvent(f, otherSession, '1', 'failed', new Date(Date.now() - 60 * 60 * 1000));
+  const ignoredA = await recordRecentEvent(f, ignoredSessionA, '1', 'failed', near);
+  const ignoredB = await recordRecentEvent(f, ignoredSessionB, '1', 'disconnected', near);
+  expect((await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [ignoredA] })).statusCode).toBe(200);
+  expect((await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [ignoredB] })).statusCode).toBe(200);
+
+  const before = await f.snapshot('?limit=10');
+  expect(before.recent.map(({ id, sourceCount }) => [id, sourceCount])).toEqual([
+    [before.recent.find((group) => group.sessionId === otherSession)!.id, 1],
+    [anchor, 3],
+  ]);
+  const recentCursor = (await f.snapshot('?view=recent&limit=1')).nextCursor;
+  expect(recentCursor).toBeTruthy();
+  const ignoredPage = await f.snapshot('?view=ignored&limit=1');
+  expect(ignoredPage.ignored).toHaveLength(1);
+  expect(ignoredPage.nextCursor).toBeTruthy();
+  const revisionBefore = before.revision;
+
+  const waitMs = near.getTime() + sevenDays - Date.now() + 300;
+  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+
+  const staleRecent = await f.request('GET',
+    `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(recentCursor!)}`);
+  expect(staleRecent.statusCode).toBe(409);
+  expect(staleRecent.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+  const staleIgnored = await f.request('GET',
+    `${attentionUrl}?view=ignored&limit=1&cursor=${encodeURIComponent(ignoredPage.nextCursor!)}`);
+  expect(staleIgnored.statusCode).toBe(409);
+  expect(staleIgnored.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+
+  const after = await f.snapshot(`?sessionId=${expirySession}&limit=10`);
+  expect(BigInt(after.revision)).toBeGreaterThan(BigInt(revisionBefore));
+  expect(after.recent.map(({ id, sourceCount, unreadCount, items }) =>
+    [id, sourceCount, unreadCount, items.map(({ id: itemId }) => itemId)])).toEqual([
+    [second, 2, 2, [second, third]],
+  ]);
+  expect(after.counts).toEqual({ unreadCount: 3, pendingCount: 0, ignoredPendingCount: 0 });
+  expect((await f.snapshot('?view=ignored')).ignored).toEqual([]);
+  expect(await f.db.query(`SELECT id::text AS id, settled_reason FROM code_attention_events
+    WHERE id = ANY($1::uuid[]) ORDER BY id`, [[anchor, ignoredA, ignoredB]])).toEqual([
+    { id: ignoredA, settled_reason: 'expired' },
+    { id: ignoredB, settled_reason: 'expired' },
+    { id: anchor, settled_reason: 'expired' },
+  ].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  expect((await f.db.query<{ id: string }>('SELECT id FROM code_attention_events WHERE id = ANY($1::uuid[]) AND settled_at IS NULL',
+    [[second, third]])).map(({ id }) => id).sort()).toEqual([second, third].sort());
+  const [metaAfter] = await f.db.query<{ source_revision: string; dirty: boolean; valid_until: string }>(
+    `SELECT source_revision::text AS source_revision, dirty, valid_until::text AS valid_until
+       FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  expect(metaAfter).toMatchObject({ source_revision: after.revision, dirty: false });
+  expect(new Date(metaAfter!.valid_until).getTime()).toBeGreaterThan(Date.now());
+  const stable = await f.snapshot(`?sessionId=${expirySession}&limit=10`);
+  expect(stable.revision).toBe(after.revision);
+  expect(stable.recent.map(({ id }) => id)).toEqual([second]);
+}), 45_000);
+
+it('S13 denies family attention reads and writes with 403, zero frames and zero database side effects', async () => withAttentionFixture(async (f) => {
+  const target = await f.activate(await f.session());
+  const recentSession = await f.session();
+  await recordRecentEvent(f, recentSession, '1', 'failed', new Date(Date.now() - 60_000));
+  const privateCommand = 'S13_PRIVATE_COMMAND_不能泄露';
+  f.send('code.question.requested', { ...target, reqId: randomUUID(), title: 'S13_PRIVATE_TITLE', questions: [] });
+  f.send('code.approval.requested', {
+    ...target, workerReqId: randomUUID(), actionType: 'terminal_exec', commandText: privateCommand,
+  });
+  await vi.waitFor(async () => expect((await f.snapshot()).counts.pendingCount).toBe(2), { timeout: 5000 });
+  const before = await f.snapshot();
+  const groupId = before.recent[0]!.id;
+  const owner = await f.client();
+  const family = await f.client(f.familyToken);
+  const ownerFramesBefore = owner.frames.length;
+  const dbState = async () => ({
+    state: await f.db.query('SELECT owner_user_id, quiet, revision::text AS revision, updated_at FROM code_attention_owner_state ORDER BY owner_user_id'),
+    events: await f.db.query('SELECT id, kind, read_at, ignored_at, settled_at, settled_reason FROM code_attention_events ORDER BY id'),
+    meta: await f.db.query(`SELECT owner_user_id, source_revision::text AS source_revision, generation::text AS generation,
+        dirty, recent_unread_count::text AS recent_unread_count, valid_until
+      FROM code_attention_group_cache_meta ORDER BY owner_user_id`),
+    groups: await f.db.query(`SELECT owner_user_id, anchor_id, code_session_id, kind, first_at, last_at,
+        source_count::text AS source_count, unread_count::text AS unread_count, generation::text AS generation
+      FROM code_attention_recent_groups ORDER BY owner_user_id, anchor_id`),
+  });
+  const beforeDb = await dbState();
+  const pendingApproval = before.pending.find(({ kind }) => kind === 'approval')!;
+  const pendingQuestion = before.pending.find(({ kind }) => kind === 'question')!;
+  const familyCalls: Array<[string, string, object | undefined]> = [
+    ['GET', attentionUrl, undefined],
+    ['GET', `${attentionUrl}?view=all&limit=10&sessionId=${target.sessionId}`, undefined],
+    ['GET', `${attentionUrl}/counts`, undefined],
+    ['GET', `${attentionUrl}/groups/${groupId}?revision=${before.revision}`, undefined],
+    ['PATCH', `${attentionUrl}/events`, { action: 'read', ids: [pendingApproval.id] }],
+    ['PATCH', `${attentionUrl}/events`, { action: 'read', ids: [pendingQuestion.id] }],
+    ['PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [pendingQuestion.id] }],
+    ['PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [pendingQuestion.id] }],
+    ['PATCH', `${attentionUrl}/preferences`, { quiet: true }],
+  ];
+  for (const [method, url, payload] of familyCalls) {
+    const response = await f.request(method as 'GET' | 'PATCH', url, payload, f.familyToken);
+    expect(response.statusCode).toBe(403);
+    expect(response.json().error.code).toBe('FORBIDDEN');
+    expect(response.body).not.toContain(privateCommand);
+    expect(response.body).not.toContain('S13_PRIVATE_TITLE');
+    expect(response.body).not.toContain(groupId);
+    expect(response.body).not.toContain(target.sessionId);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(family.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+  expect(owner.frames.slice(ownerFramesBefore).filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+  expect(await dbState()).toEqual(beforeDb);
+  expect(await f.snapshot()).toEqual(before);
+}), 30_000);
+
+it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))('S13 PROVES truly overlapping concurrent patches serialize on the account revision lock without lost updates', async () => withAttentionFixture(async (f) => {
+  const firstSession = await f.session();
+  const secondSession = await f.session();
+  const firstRun = await f.activate(firstSession, '1');
+  const secondRun = await f.activate(secondSession, '1');
+  f.send('code.question.requested', { ...firstRun, reqId: randomUUID(), title: 'overlap-a', questions: [] });
+  f.send('code.question.requested', { ...secondRun, reqId: randomUUID(), title: 'overlap-b', questions: [] });
+  await vi.waitFor(async () => expect((await f.snapshot()).counts.pendingCount).toBe(2), { timeout: 5000 });
+  const before = await f.snapshot();
+  const idA = before.pending.find(({ sessionId }) => sessionId === firstSession)!.id;
+  const idB = before.pending.find(({ sessionId }) => sessionId === secondSession)!.id;
+  const holder = new pg.Client({ connectionString: f.databaseUrl });
+  await holder.connect();
+  try {
+    await holder.query('BEGIN');
+    const locked = await holder.query('SELECT owner_user_id FROM code_attention_owner_state WHERE owner_user_id = $1 FOR UPDATE', [f.ownerId]);
+    expect(locked.rowCount).toBe(1);
+    const requestA = f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [idA] });
+    const requestB = f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [idB] });
+    let waiting: Array<{ pid: number; state: string; wait_event_type: string | null; wait_event: string | null }> = [];
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const rows = await holder.query<{ pid: number; state: string; wait_event_type: string | null; wait_event: string | null }>(
+        `SELECT a.pid, a.state, a.wait_event_type, a.wait_event
+           FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted
+          WHERE a.datname = current_database() AND a.pid <> pg_backend_pid()`
+      );
+      waiting = rows.rows;
+      if (waiting.length >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(waiting.length).toBeGreaterThanOrEqual(2);
+    expect(waiting.every((row) => row.wait_event_type === 'Lock')).toBe(true);
+    await holder.query('COMMIT');
+    const [resultA, resultB] = await Promise.all([requestA, requestB]);
+    expect([resultA.statusCode, resultB.statusCode]).toEqual([200, 200]);
+    const responseRevisions = [resultA.json().data.revision, resultB.json().data.revision].sort();
+    expect(responseRevisions).toEqual(['3', '4']);
+    expect(resultA.json().data.changedIds).toEqual([idA]);
+    expect(resultB.json().data.changedIds).toEqual([idB]);
+    const after = await f.snapshot();
+    expect(after.revision).toBe('4');
+    expect(after.pending.map(({ id, readAt }) => [id, Boolean(readAt)]).sort())
+      .toEqual([[idA, true], [idB, true]].sort());
+    expect(after.counts).toEqual({ unreadCount: 0, pendingCount: 2, ignoredPendingCount: 0 });
+    expect(await f.db.query(`SELECT id::text AS id, read_at IS NOT NULL AS read
+      FROM code_attention_events ORDER BY id`)).toEqual([
+      { id: idA, read: true }, { id: idB, read: true },
+    ].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+    const [meta] = await f.db.query<{ source_revision: string; dirty: boolean; recent_unread_count: string }>(
+      `SELECT source_revision::text AS source_revision, dirty, recent_unread_count::text AS recent_unread_count
+         FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+    expect(meta).toEqual({ source_revision: '4', dirty: false, recent_unread_count: '0' });
+    console.log('[S13][OVERLAP]', JSON.stringify({
+      observedWaiters: waiting.length,
+      waitEvents: waiting.map(({ wait_event_type: type, wait_event: event, state }) => ({ type, event, state })),
+      responseRevisions,
+      finalRevision: after.revision,
+      sourceRevision: meta!.source_revision,
+    }));
+  } finally {
+    await holder.query('ROLLBACK').catch(() => undefined);
+    await holder.end();
+  }
+  await f.restart();
+  const afterRestart = await f.snapshot();
+  expect(afterRestart.pending.every(({ readAt }) => Boolean(readAt))).toBe(true);
+}), 45_000);

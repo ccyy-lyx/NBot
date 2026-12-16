@@ -1685,7 +1685,7 @@ async function exportNativeArchiveFixture(options: {
 
 describe('S12 原生归档兼容回归与损坏拒绝', () => {
   it.runIf(hasPostgres && pgToolsReady)(
-    '原生 0049～0053 各版本与同版归档恢复后补齐到当前完整迁移清单，未来版本与损坏归档在写入前拒绝',
+    '原生 0049～0054 各版本与同版归档恢复后补齐到当前完整迁移清单，未来版本与损坏归档在写入前拒绝',
     async () => {
       const storage = await startMemoryWebDav();
       const dbUrl = await dispatchDatabaseUrl();
@@ -1709,6 +1709,7 @@ describe('S12 原生归档兼容回归与损坏拒绝', () => {
           '0051_code_attention.sql',
           '0052_code_context_cache.sql',
           '0053_backup_restore_request_identity.sql',
+          '0054_code_attention_groups.sql',
         ];
         let conversationId: string | null = null;
         for (const cutoff of cutoffs) {
@@ -1790,7 +1791,7 @@ describe('S12 原生归档兼容回归与损坏拒绝', () => {
         const goodArchive = await exportNativeArchiveFixture({
           ownerId: owner.userId,
           label: 'corrupt',
-          cutoffFile: '0053_backup_restore_request_identity.sql',
+          cutoffFile: '0054_code_attention_groups.sql',
         });
         const corrupted = Buffer.from(goodArchive);
         for (let idx = 64; idx < Math.min(corrupted.length, 160); idx += 1) {
