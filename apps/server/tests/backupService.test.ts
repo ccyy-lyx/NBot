@@ -922,7 +922,7 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
   };
 
   it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
-    'E-B04/I05 真实 0049 pg_dump 归档经应用恢复路径回到 0052，历史聊天还原、草稿为空且新表/约束/迁移登记齐备',
+    'E-B04/I05 真实 0049 pg_dump 归档经应用恢复路径回到 0053，历史聊天还原、草稿为空且新表/约束/迁移登记齐备',
     async () => {
       const url = await dispatchDatabaseUrl();
       const db = await createDbContext({ databaseUrl: url });
@@ -936,9 +936,10 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         const ids = await seedPostgresBase(db, '0049-history');
         const archive = await exportArchive(db, url);
 
-        // 同一数据库升级到 0052 并写入“现库新数据”和一份临时草稿。
-        expect((await db.runMigrations()).slice(-3)).toEqual([
+        // 同一数据库升级到 0053 并写入“现库新数据”和一份临时草稿（允许同批应用后续合法迁移）。
+        expect((await db.runMigrations()).slice(-4)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
+          '0053_backup_restore_request_identity.sql',
         ]);
         await db.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
           VALUES ($1, 'user', 'current-only-0052')`, [ids.conversationId]);
@@ -969,8 +970,9 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         expect(await db.query(`SELECT count(*)::int AS count FROM code_attention_meta`)).toEqual([{ count: 1 }]);
         const migrations = await db.query<{ filename: string }>(
           'SELECT filename FROM _nbot_migrations ORDER BY filename');
-        expect(migrations.slice(-3).map((row) => row.filename)).toEqual([
+        expect(migrations.slice(-4).map((row) => row.filename)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
+          '0053_backup_restore_request_identity.sql',
         ]);
         expect(await db.runMigrations()).toEqual([]);
       } finally {

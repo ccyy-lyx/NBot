@@ -288,6 +288,8 @@ export function isRestoreMaintenanceAllowedRoute(method: string, rawUrl: string)
   if (normalizedMethod === 'GET' && pathname === '/api/v1/health') return true;
   if (normalizedMethod === 'GET' && pathname === '/api/v1/backups/runs') return true;
   if (normalizedMethod === 'POST' && pathname === '/api/v1/backups/restore') return true;
+  // 精确查询只访问保留的 backup_runs，维护期间放行并在路由内验签、核对主人与令牌绑定。
+  if (normalizedMethod === 'POST' && pathname === '/api/v1/backups/restore/status') return true;
   return false;
 }
 
@@ -397,7 +399,45 @@ async function verifyWithExecutor(
   if (!row) return { state: 'pending', reason: 'row_missing' };
   if (row.trigger_type !== 'restore') return { state: 'pending', reason: 'not_restore_row' };
   const marker = parseRestorePendingMarker(row.error_detail);
-  if (!marker) return { state: 'pending', reason: 'marker_missing' };
+  if (!marker) {
+    // 已绑定但仍是 running 且没有任何待核验标记：取得恢复独占锁后确认上次在写入前中断，只更新原审计行状态。
+    if (row.status === 'running') {
+      let bindingRows: Array<{
+        request_id: string | null;
+        request_owner_id: string | null;
+        request_owner_token_version: number | null;
+      }>;
+      try {
+        bindingRows = await executor.query(
+          `SELECT request_id, request_owner_id, request_owner_token_version
+             FROM backup_runs WHERE id = $1`,
+          [options.runId]
+        );
+      } catch {
+        // 旧库尚未应用 0053：保留原有 marker_missing 待核验分支。
+        return { state: 'pending', reason: 'marker_missing' };
+      }
+      const binding = bindingRows[0];
+      if (
+        binding?.request_id &&
+        binding.request_owner_id &&
+        binding.request_owner_token_version !== null
+      ) {
+        const updated = await executor.query<{ id: string }>(
+          `UPDATE backup_runs
+              SET status = 'failed', error_detail = $2, finished_at = COALESCE(finished_at, NOW())
+            WHERE id = $1 AND trigger_type = 'restore' AND status = 'running'
+              AND request_id IS NOT NULL
+              AND (error_detail IS NULL OR error_detail NOT LIKE $3)
+            RETURNING id`,
+          [options.runId, RESTORE_UNCOMMITTED_DETAIL, `${RESTORE_PENDING_MARKER_PREFIX}%`]
+        );
+        if (updated.length !== 1) return { state: 'pending', reason: 'concurrent_update' };
+        return { state: 'uncommitted' };
+      }
+    }
+    return { state: 'pending', reason: 'marker_missing' };
+  }
   const expectedDigest = options.expectedDigestHex ?? marker.digestHex;
   const expectedSize = options.expectedSizeBytes ?? marker.sizeBytes;
   if (expectedDigest !== marker.digestHex || expectedSize !== marker.sizeBytes) {
@@ -536,18 +576,60 @@ export async function checkPendingRestoreOnStartup(options: {
     [`${RESTORE_PENDING_MARKER_PREFIX}%`]
   );
   const row = rows[0];
-  if (!row) return { state: 'none' };
-  const marker = parseRestorePendingMarker(row.error_detail);
-  if (!marker) return { state: 'pending', runId: row.id };
-  const outcome = await verifyRestoreCredential({
+  let resolvedState: StartupPendingRestoreCheck['state'] = 'none';
+  let resolvedRunId: string | undefined;
+  if (row) {
+    const marker = parseRestorePendingMarker(row.error_detail);
+    if (!marker) return { state: 'pending', runId: row.id };
+    const outcome = await verifyRestoreCredential({
+      dbContext: options.dbContext,
+      databaseUrl: options.databaseUrl,
+      migrationsDir: options.migrationsDir,
+      runId: row.id,
+      expectedDigestHex: marker.digestHex,
+      expectedSizeBytes: marker.sizeBytes,
+      verifyTimeoutMs: options.verifyTimeoutMs,
+      faults: options.faults,
+    });
+    if (outcome.state === 'pending') return { state: 'pending', runId: row.id };
+    resolvedState = outcome.state;
+    resolvedRunId = row.id;
+  }
+
+  // 0053 未应用前的旧库没有请求身份列，直接返回；应用后再检查已绑定未结清的恢复行。
+  const columnRows = await options.dbContext.query<{ column_name: string }>(
+    `SELECT column_name
+       FROM information_schema.columns
+      WHERE table_schema = 'public'
+        AND table_name = 'backup_runs'
+        AND column_name = ANY($1::text[])`,
+    [['request_id', 'request_owner_id', 'request_owner_token_version']]
+  );
+  if (columnRows.length !== 3) return { state: resolvedState, runId: resolvedRunId };
+
+  const boundRows = await options.dbContext.query<CredentialRow>(
+    `SELECT id, trigger_type, status, size_bytes, sha256_hex, error_detail
+       FROM backup_runs
+      WHERE trigger_type = 'restore'
+        AND status = 'running'
+        AND request_id IS NOT NULL
+        AND (error_detail IS NULL OR error_detail NOT LIKE $1)
+      ORDER BY started_at DESC
+      LIMIT 1`,
+    [`${RESTORE_PENDING_MARKER_PREFIX}%`]
+  );
+  const boundRow = boundRows[0];
+  if (!boundRow) return { state: resolvedState, runId: resolvedRunId };
+
+  // 取得恢复独占锁后确认没有活跃恢复事务，把同一行确认为写前中断；证据不足保持待核验。
+  const boundOutcome = await verifyRestoreCredential({
     dbContext: options.dbContext,
     databaseUrl: options.databaseUrl,
     migrationsDir: options.migrationsDir,
-    runId: row.id,
-    expectedDigestHex: marker.digestHex,
-    expectedSizeBytes: marker.sizeBytes,
+    runId: boundRow.id,
     verifyTimeoutMs: options.verifyTimeoutMs,
     faults: options.faults,
   });
-  return { state: outcome.state, runId: row.id };
+  if (boundOutcome.state === 'pending') return { state: 'pending', runId: boundRow.id };
+  return { state: boundOutcome.state, runId: boundRow.id };
 }

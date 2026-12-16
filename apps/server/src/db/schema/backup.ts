@@ -5,13 +5,16 @@
 import {
   bigint,
   boolean,
+  check,
   integer,
   pgTable,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const backupConfigs = pgTable('backup_configs', {
   id: integer('id').primaryKey(),
@@ -37,4 +40,19 @@ export const backupRuns = pgTable('backup_runs', {
     .notNull()
     .defaultNow(),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
-});
+  // 0053：客户端请求凭证、接纳时的主人主体与令牌版本，三列全空或全非空。
+  requestId: uuid('request_id'),
+  requestOwnerId: uuid('request_owner_id'),
+  requestOwnerTokenVersion: integer('request_owner_token_version'),
+}, (table) => [
+  check(
+    'chk_backup_runs_request_identity',
+    sql`(${table.requestId} IS NULL AND ${table.requestOwnerId} IS NULL AND ${table.requestOwnerTokenVersion} IS NULL)
+      OR (${table.requestId} IS NOT NULL AND ${table.requestOwnerId} IS NOT NULL
+        AND ${table.requestOwnerTokenVersion} IS NOT NULL AND ${table.triggerType} = 'restore'
+        AND ${table.requestOwnerTokenVersion} > 0)`
+  ),
+  uniqueIndex('uq_backup_runs_request_owner_request')
+    .on(table.requestOwnerId, table.requestId)
+    .where(sql`${table.requestId} IS NOT NULL`),
+]);

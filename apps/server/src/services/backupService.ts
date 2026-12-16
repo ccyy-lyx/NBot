@@ -8,6 +8,8 @@
  */
 import { execFile, spawn } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { FastifyBaseLogger } from 'fastify';
@@ -17,12 +19,13 @@ import {
   type BackupConfigDto,
   type BackupConfigReq,
   type BackupRunDto,
+  type BackupRunListDto,
   type BackupRunStatus,
   type BackupTargetType,
   type BackupTriggerType,
+  type RestoreRequestStatusDto,
 } from '@nbot/shared';
 import {
-  applyPendingMigrationsInTx,
   DEFAULT_MIGRATIONS_DIR,
   listMigrationFiles,
   type DbContext,
@@ -47,6 +50,22 @@ import {
   verifyRestoreCredential,
   type MaintenanceSnapshot,
 } from './backupRestoreMaintenance.js';
+import {
+  buildRestoreRequestStatusDto,
+  classifyRestoreRequestState,
+  createBoundRestoreRun,
+  isRestoreRequestIdentitySchemaReady,
+  isUniqueConstraintViolation,
+  lookupBoundRestoreRunRow,
+  RESTORE_REQUEST_IDENTITY_INDEX,
+  RESTORE_REQUEST_IDENTITY_MIGRATION,
+  RESTORE_REQUEST_VERSION,
+  restoreRequestBoundError,
+  restoreRequestNotFoundError,
+  restoreRequestStorageError,
+  type RestoreRequestBindingRow,
+  type RestoreRequestOwner,
+} from './backupRestoreRequests.js';
 import {
   decryptBuffer,
   decryptSecret,
@@ -160,6 +179,13 @@ interface LogicalBackupEnvelope {
   exportedAt: string;
   tables?: Record<string, Array<Record<string, unknown>>>;
   pgDumpBase64?: string;
+}
+
+export interface RestoreBackupRequestOptions {
+  /** 新客户端在确认恢复后生成的请求凭证；旧客户端省略时保持原恢复流程。 */
+  requestId?: string;
+  /** 已验签主人令牌的 sub 与 tv，仅随请求凭证写入绑定列。 */
+  owner?: RestoreRequestOwner;
 }
 
 export interface BackupServiceOptions {
@@ -604,7 +630,11 @@ export class BackupService {
   private readonly restoreBudgetMs?: number;
   private readonly restoreVerifyTimeoutMs?: number;
   private readonly restoreFaults?: RestoreFaultHooks;
-  private pendingVerifyPromise: Promise<void> | null = null;
+  private readonly pendingVerifyPromises = new Map<string, Promise<void>>();
+  private activeRestoreRequestKey: string | null = null;
+  /** 当前请求身份在短事务接纳提交前，同凭证并发请求等待其接纳结果，避免未绑定却返回 BOUND。 */
+  private activeRestoreAcceptance: Promise<boolean> | null = null;
+  private resolveActiveRestoreAcceptance: ((accepted: boolean) => void) | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private lastCronMinuteKey = '';
   private readonly prunedKeys = new Set<string>();
@@ -892,10 +922,7 @@ export class BackupService {
   }
 
   /** 查询最近的备份/恢复执行历史；待核验时可再次用原 UUID 对账并据实开放业务。 */
-  public async listRuns(limit = 20): Promise<{
-    items: BackupRunDto[];
-    lastFailedRun: BackupRunDto | null;
-  }> {
+  public async listRuns(limit = 20): Promise<BackupRunListDto> {
     if (this.maintenance.isPendingVerification) {
       await this.reverifyPendingRestore();
     }
@@ -912,19 +939,57 @@ export class BackupService {
     const latestBackup = items.find((r) => r.triggerType !== 'restore') ?? null;
     const lastFailedRun =
       latestBackup && latestBackup.status === 'failed' ? latestBackup : null;
-    return { items, lastFailedRun };
+    return { items, lastFailedRun, restoreRequestVersion: RESTORE_REQUEST_VERSION };
   }
 
-  /** 对待核验凭证做单飞复验；确证保存或未提交后解除业务门。 */
-  private async reverifyPendingRestore(): Promise<void> {
-    if (!this.maintenance.isPendingVerification) return;
-    if (this.pendingVerifyPromise) {
-      await this.pendingVerifyPromise;
+  /** 当前进程是否仍持有指定恢复审计行的执行权；从接纳到提交核验完成期间不提前投影待核验。 */
+  private isRestoreExecutionActive(runId: string): boolean {
+    return this.diagnostics.active && this.diagnostics.runId === runId;
+  }
+
+  /** 按当前主人与原请求凭证精确读取绑定记录并投影四态；只在待核验时按原审计 UUID 复核。 */
+  public async getRestoreRequestStatus(
+    requestId: string,
+    owner: RestoreRequestOwner
+  ): Promise<RestoreRequestStatusDto> {
+    const loadBinding = async (): Promise<RestoreRequestBindingRow | null> => {
+      try {
+        return await lookupBoundRestoreRunRow(this.dbContext, {
+          ownerId: owner.sub,
+          requestId,
+          tokenVersion: owner.tokenVersion,
+        });
+      } catch {
+        // 审计存储不可用不能折算成无绑定 404。
+        throw restoreRequestStorageError();
+      }
+    };
+    let row = await loadBinding();
+    if (!row) throw restoreRequestNotFoundError();
+    if (this.isRestoreExecutionActive(row.id)) {
+      return buildRestoreRequestStatusDto(requestId, row, 'accepted_running');
+    }
+    let state = classifyRestoreRequestState(row, { executionActive: false });
+    if (state === 'pending_verification') {
+      await this.reverifyRestoreRun(row.id);
+      row = await loadBinding();
+      if (!row) throw restoreRequestNotFoundError();
+      if (this.isRestoreExecutionActive(row.id)) {
+        return buildRestoreRequestStatusDto(requestId, row, 'accepted_running');
+      }
+      state = classifyRestoreRequestState(row, { executionActive: false });
+    }
+    return buildRestoreRequestStatusDto(requestId, row, state);
+  }
+
+  /** 按原审计 UUID 做单飞复核；确证保存或未提交后解除对应的维护门。 */
+  private async reverifyRestoreRun(runId: string): Promise<void> {
+    const existing = this.pendingVerifyPromises.get(runId);
+    if (existing) {
+      await existing;
       return;
     }
-    const runId = this.maintenance.pendingVerificationRunId;
-    if (!runId) return;
-    this.pendingVerifyPromise = (async () => {
+    const task = (async () => {
       const outcome = await verifyRestoreCredential({
         dbContext: this.dbContext,
         databaseUrl: this.databaseUrl,
@@ -937,12 +1002,23 @@ export class BackupService {
       if (outcome.state === 'saved' || outcome.state === 'uncommitted') {
         this.diagnostics.rollbackConfirmed =
           outcome.state === 'uncommitted' ? true : this.diagnostics.rollbackConfirmed;
-        await this.maintenance.resolvePendingVerification();
+        if (this.maintenance.pendingVerificationRunId === runId) {
+          await this.maintenance.resolvePendingVerification();
+        }
       }
     })().finally(() => {
-      this.pendingVerifyPromise = null;
+      this.pendingVerifyPromises.delete(runId);
     });
-    await this.pendingVerifyPromise;
+    this.pendingVerifyPromises.set(runId, task);
+    await task;
+  }
+
+  /** 对待核验凭证做单飞复验；确证保存或未提交后解除业务门。 */
+  private async reverifyPendingRestore(): Promise<void> {
+    if (!this.maintenance.isPendingVerification) return;
+    const runId = this.maintenance.pendingVerificationRunId;
+    if (!runId) return;
+    await this.reverifyRestoreRun(runId);
   }
 
   private resolveVerifyWindowMs(budgetMs: number): number {
@@ -1093,12 +1169,60 @@ export class BackupService {
   }
 
   /** 从远端下载加密备份 -> 严格校验完整性与 GCM 认证标签 -> 预检 -> 维护门 -> 专用连接单事务恢复 -> 凭证核验 */
-  public async restoreBackup(objectKey: string): Promise<BackupRunDto> {
+  public async restoreBackup(
+    objectKey: string,
+    options: RestoreBackupRequestOptions = {}
+  ): Promise<BackupRunDto> {
+    const requestId = options.requestId;
+    const owner = options.owner;
+    if (requestId && !owner) {
+      throw new AppError({
+        statusCode: 400,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'Restore request owner identity missing',
+        userMessage: '提交的信息格式有误，请检查后重试',
+      });
+    }
+    const bindingKey = requestId && owner ? `${owner.sub}:${requestId}` : null;
+
+    // 新客户端先按当前主人与 requestId 查已有绑定：重复或并发同凭证一律转精确查询，不判断竞争也不二次恢复。
+    let allowedToProceed = false;
+    for (let attempt = 0; attempt < 3 && !allowedToProceed; attempt += 1) {
+      if (requestId && owner) {
+        let existing: RestoreRequestBindingRow | null;
+        try {
+          existing = await lookupBoundRestoreRunRow(this.dbContext, {
+            ownerId: owner.sub,
+            requestId,
+          });
+        } catch {
+          throw restoreRequestStorageError();
+        }
+        if (existing) throw restoreRequestBoundError();
+        if (bindingKey && this.activeRestoreRequestKey === bindingKey) {
+          const pendingAcceptance = this.activeRestoreAcceptance;
+          if (pendingAcceptance) {
+            const accepted = await pendingAcceptance;
+            // 前序同凭证请求在接纳点前失败且未写绑定：重新核对后允许本次正常接纳。
+            if (!accepted) continue;
+          }
+          throw restoreRequestBoundError();
+        }
+      }
+      allowedToProceed = true;
+    }
+    if (!allowedToProceed) throw this.conflictBusyError();
     if (this.busy || this.maintenance.isBlocked) {
       throw this.conflictBusyError();
     }
 
     this.busy = true;
+    if (bindingKey) {
+      this.activeRestoreRequestKey = bindingKey;
+      this.activeRestoreAcceptance = new Promise<boolean>((resolve) => {
+        this.resolveActiveRestoreAcceptance = resolve;
+      });
+    }
     const acceptedAt = performance.now();
     const budgetMs = this.resolveRestoreBudgetMs();
     const cleanupWindowMs = Math.min(5000, Math.max(200, Math.floor(budgetMs * 0.25)));
@@ -1164,16 +1288,40 @@ export class BackupService {
     };
 
     try {
+      // 先完成配置与密钥的前置读取；这些拒绝发生在接纳点之前，不写绑定记录。
       const { row: cfgRow, target } = await this.loadDecryptedConfig();
       const encKey = this.resolveBackupKey();
 
-      const inserted = await this.dbContext.query<{ id: string }>(
-        `INSERT INTO backup_runs (trigger_type, status, object_key)
-         VALUES ('restore', 'running', $1)
-         RETURNING id`,
-        [objectKey]
-      );
-      runId = inserted[0].id;
+      if (requestId && owner) {
+        // 短事务原子新建审计行并写入 requestId、主人 sub 与令牌版本；提交即唯一接纳点。
+        try {
+          const inserted = await createBoundRestoreRun(this.dbContext, {
+            objectKey,
+            requestId,
+            owner,
+          });
+          runId = inserted.id;
+          // 短事务提交后立即标记已接纳，后续同凭证请求直接转 BOUND 精确查询。
+          const resolveAcceptance = this.resolveActiveRestoreAcceptance;
+          this.resolveActiveRestoreAcceptance = null;
+          this.activeRestoreAcceptance = null;
+          resolveAcceptance?.(true);
+        } catch (error) {
+          if (isUniqueConstraintViolation(error)) {
+            throw restoreRequestBoundError();
+          }
+          throw error;
+        }
+      } else {
+        // 旧客户端保持原入口与旧响应，三列绑定字段保持为空。
+        const inserted = await this.dbContext.query<{ id: string }>(
+          `INSERT INTO backup_runs (trigger_type, status, object_key)
+           VALUES ('restore', 'running', $1)
+           RETURNING id`,
+          [objectKey]
+        );
+        runId = inserted[0].id;
+      }
       this.diagnostics.runId = runId;
 
       const knownFiles = await listMigrationFiles(this.migrationsDir);
@@ -1664,6 +1812,13 @@ export class BackupService {
         }
       }
       this.busy = false;
+      if (bindingKey && this.activeRestoreRequestKey === bindingKey) {
+        this.activeRestoreRequestKey = null;
+      }
+      const resolveAcceptance = this.resolveActiveRestoreAcceptance;
+      this.resolveActiveRestoreAcceptance = null;
+      this.activeRestoreAcceptance = null;
+      resolveAcceptance?.(false);
     }
   }
 
@@ -1755,6 +1910,41 @@ export class BackupService {
   }
 
   /**
+   * 恢复事务内补齐缺失迁移：0053 属于保留的 backup_runs 基础设施，维护期间不重复执行其表结构 DDL，
+   * 只确认当前 Hub 已具备请求身份列、约束与部分唯一索引后登记为已满足；其余业务迁移照常执行。
+   */
+  private async applyPendingRestoreMigrations(tx: DbTx): Promise<string[]> {
+    await tx.exec(`
+      CREATE TABLE IF NOT EXISTS _nbot_migrations (
+        filename VARCHAR(128) PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    const sqlFiles = await listMigrationFiles(this.migrationsDir);
+    const appliedRows = await tx.query<{ filename: string }>(
+      'SELECT filename FROM _nbot_migrations'
+    );
+    const appliedSet = new Set(appliedRows.map((row) => row.filename));
+    const newlyApplied: string[] = [];
+    for (const file of sqlFiles) {
+      if (appliedSet.has(file)) continue;
+      if (file === RESTORE_REQUEST_IDENTITY_MIGRATION) {
+        if (!(await isRestoreRequestIdentitySchemaReady(tx))) {
+          throw new RestoreStageError('migration', 'RESTORE_REQUEST_IDENTITY_SCHEMA_MISSING');
+        }
+        await tx.query('INSERT INTO _nbot_migrations (filename) VALUES ($1)', [file]);
+        newlyApplied.push(file);
+        continue;
+      }
+      const sqlText = await readFile(path.join(this.migrationsDir, file), 'utf8');
+      await tx.exec(sqlText);
+      await tx.query('INSERT INTO _nbot_migrations (filename) VALUES ($1)', [file]);
+      newlyApplied.push(file);
+    }
+    return newlyApplied;
+  }
+
+  /**
    * 恢复事务核心写入顺序（原生与逻辑共用）：
    * 锁定本次审计行 -> 读替换前账号版本 -> 清依赖/草稿/权威表 -> 回放或写回权威数据 ->
    * 核对迁移与结构 -> 对账收件箱并推进版本 -> 审计行转 success（保留待核验标记）。
@@ -1827,7 +2017,7 @@ export class BackupService {
       ) {
         throw new RestoreStageError('migration', 'RESTORE_MIGRATION_MISMATCH');
       }
-      const applied = await applyPendingMigrationsInTx(tx, this.migrationsDir);
+      const applied = await this.applyPendingRestoreMigrations(tx);
       if (
         applied.length !== archive.pendingFiles.length ||
         applied.some((file, index) => file !== archive.pendingFiles[index])
@@ -1883,7 +2073,7 @@ export class BackupService {
          ON CONFLICT (singleton) DO NOTHING`
       );
       // 补齐缺失迁移并核对完整本地清单（逻辑快照不携带迁移登记时需确保空库/旧库同样就绪）。
-      await applyPendingMigrationsInTx(tx, this.migrationsDir);
+      await this.applyPendingRestoreMigrations(tx);
       await refresh();
       checkDeadline();
     }
@@ -1983,6 +2173,7 @@ export class BackupService {
       ['code_session_context_cache', ['code_session_id', 'scope_key', 'settings_key',
         'worker_node_id', 'scan_generation', 'last_scanned_at', 'snapshot', 'read_evidence']],
       ['code_send_queue', ['context_exclusion_snapshot', 'context_delivery']],
+      ['backup_runs', ['request_id', 'request_owner_id', 'request_owner_token_version']],
     ];
     for (const [table, columns] of expectedColumns) {
       const rows = await tx.query<{ column_name: string }>(
@@ -1997,7 +2188,7 @@ export class BackupService {
     const requiredIndexes = [
       'idx_chat_pdf_expiry', 'idx_chat_pdf_scope', 'uq_chat_pdf_bound',
       'idx_attention_active', 'idx_attention_active_session', 'idx_attention_session',
-      'idx_context_worker',
+      'idx_context_worker', RESTORE_REQUEST_IDENTITY_INDEX,
     ];
     const indexRows = await tx.query<{ indexname: string }>(
       `SELECT indexname FROM pg_indexes
@@ -2026,6 +2217,10 @@ export class BackupService {
       if (Number(row?.count ?? 0) < minimum) {
         throw new RestoreStageError('validate', 'RESTORE_REQUIRED_CONSTRAINT_MISSING');
       }
+    }
+    // 0053 保留审计表结构必须在恢复后仍完整存在，且恢复事务不得重跑其 DDL。
+    if (!(await isRestoreRequestIdentitySchemaReady(tx))) {
+      throw new RestoreStageError('validate', 'RESTORE_REQUEST_IDENTITY_SCHEMA_MISSING');
     }
   }
 
