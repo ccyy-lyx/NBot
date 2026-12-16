@@ -8,8 +8,8 @@
  */
 import type { FastifyInstance } from 'fastify';
 import {
-  invalidatePendingAttentionSources, mergeAttentionChanges, publishAttentionChange, recordPendingAttention, recordRunAttention,
-  settlePendingAttention,
+  invalidatePendingAttentionSources, publishAttentionChange, recordPendingAttention, recordRunAttention,
+  settlePendingAttention, withAttentionWriteBatch,
 } from '../services/codeAttention.js';
 import {
   buildApprovalMatchKey,
@@ -528,7 +528,7 @@ export function registerCodeApprovalRoutes(
           throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
             message: 'Worker connection changed before decision', userMessage: '主力电脑连接已变更，请刷新审批后重试' });
         }
-        const result = await dbContext.withTransaction(async (tx) => {
+        const result = await dbContext.withTransaction((tx) => withAttentionWriteBatch(tx, async () => {
           const slot = await lockCodeDispatchSlot(tx, detail.code_session_id);
           if (!slot || slot.worker_node_id !== connection.nodeId) {
             throw new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,
@@ -646,9 +646,15 @@ export function registerCodeApprovalRoutes(
               );
             }
           }
-          const attention = stop ? undefined : await settlePendingAttention(tx, row.code_session_id, { approvalIds: [id] }, 'source_resolved');
-          return { row, stop, attention };
-        });
+          if (!stop) {
+            await settlePendingAttention(tx, row.code_session_id, { approvalIds: [id] }, 'source_resolved');
+          }
+          return { row, stop };
+        }).then(({ result: inner, change }) => ({
+          ...inner,
+          attention: inner.stop ? undefined : change,
+          stop: inner.stop ? { ...inner.stop, attention: change } : null,
+        })));
         publishAttentionChange(clientHub, result.attention);
         // 停止帧在 G 内、提交后发送。断线时保留停止版本等待重连对账。
         if (result.stop) sendCodeDispatchStop(workerHub, result.stop);
@@ -677,12 +683,14 @@ export function registerCodeApprovalRoutes(
                   legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
                   recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
                   recovery_batch = recovery_batch + 1, updated_at = NOW() WHERE id = $1`, [result.row.code_session_id, epoch, runId]);
-              const pending = await invalidatePendingAttentionSources(tx, result.row.code_session_id, 'offline');
-              const run = await recordRunAttention(tx, result.row.code_session_id, 'disconnected', {
-                dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+              const batched = await withAttentionWriteBatch(tx, async () => {
+                await invalidatePendingAttentionSources(tx, result.row.code_session_id, 'offline');
+                await recordRunAttention(tx, result.row.code_session_id, 'disconnected', {
+                  dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+                });
               });
               return { sessionId: result.row.code_session_id, epoch, runId, workerNodeId: slot.worker_node_id,
-                attention: mergeAttentionChanges(pending, run) };
+                attention: batched.change };
             });
             if (interruptedStop) sendCodeDispatchStop(workerHub, interruptedStop);
           }

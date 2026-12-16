@@ -12,11 +12,16 @@ export interface CodeProjectRevocation {
   directoriesApplied?: boolean;
 }
 
-export async function recordProjectRevocation(tx: DbTx, nodeId: string, revocation: CodeProjectRevocation) {
+export async function recordProjectRevocation(
+  tx: DbTx,
+  nodeId: string,
+  revocation: CodeProjectRevocation,
+  removedSessionIds?: string[]
+) {
   await tx.query(`UPDATE worker_nodes SET agents_status = jsonb_set(agents_status, '{${PROJECT_REVOCATIONS_KEY}}',
     COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}', '{}'::jsonb) || jsonb_build_object($2::text,$3::jsonb)) WHERE id=$1`,
   [nodeId, revocation.projectId, JSON.stringify(revocation)]);
-  return invalidateAttentionVisibility(tx);
+  return invalidateAttentionVisibility(tx, { sessionIds: removedSessionIds });
 }
 
 export async function listProjectRevocations(db: DbTx, nodeId: string): Promise<CodeProjectRevocation[]> {

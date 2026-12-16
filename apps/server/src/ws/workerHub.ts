@@ -8,8 +8,8 @@
  */
 import crypto from 'node:crypto';
 import {
-  invalidatePendingAttentionSources, mergeAttentionChanges, projectRootCompletion, publishAttentionChange,
-  recordRunAttention, resolveRunAttention, settlePendingAttention, type AttentionChange,
+  invalidatePendingAttentionSources, projectRootCompletion, publishAttentionChange,
+  recordRunAttention, resolveRunAttention, settlePendingAttention, withAttentionWriteBatch, type AttentionChange,
 } from '../services/codeAttention.js';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
@@ -1557,11 +1557,13 @@ export class WorkerHub {
         );
         await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, 'system', $2)`,
           [id, OFFLINE_INTERRUPT_NOTICE]);
-        const pending = await invalidatePendingAttentionSources(tx, id, 'offline');
-        const interrupted = await recordRunAttention(tx, id, 'disconnected', {
-          dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+        const batched = await withAttentionWriteBatch(tx, async () => {
+          await invalidatePendingAttentionSources(tx, id, 'offline');
+          await recordRunAttention(tx, id, 'disconnected', {
+            dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+          });
         });
-        return mergeAttentionChanges(pending, interrupted);
+        return batched.change;
       }));
       this.publishCodeAttention(attention);
     }
@@ -1867,11 +1869,12 @@ export class WorkerHub {
             `UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
               WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [row.id, '主力电脑离线，提问失效']
           );
-          const pending = await settlePendingAttention(tx, row.id,
-            { approvalIds: approvals.map(({ id }) => id), questionIds: questions.map(({ id }) => id) }, 'source_invalid');
-          const run = await recordRunAttention(tx, row.id, 'disconnected', { dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id });
-          const attention = mergeAttentionChanges(pending, run);
-          return { approvals, questions, attention };
+          const batched = await withAttentionWriteBatch(tx, async () => {
+            await settlePendingAttention(tx, row.id,
+              { approvalIds: approvals.map(({ id }) => id), questionIds: questions.map(({ id }) => id) }, 'source_invalid');
+            await recordRunAttention(tx, row.id, 'disconnected', { dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id });
+          });
+          return { approvals, questions, attention: batched.change };
         }));
         if (!result) continue;
         this.publishCodeAttention(result.attention);
@@ -2440,17 +2443,6 @@ export class WorkerHub {
             : null,
         ]
       );
-      let attention;
-      if (terminalSource) {
-        const pending = await invalidatePendingAttentionSources(tx, sessionId, 'terminal', [...(this.answeringQuestions.get(sessionId) ?? [])]);
-        const recovered = runStatus === 'done'
-          ? await resolveRunAttention(tx, sessionId, appliedDispatchSeq, 'newer_success', runId) : undefined;
-        // root_completed 不能在本轮结束即投影：等编排完成等待/汇总判定后由 processCodeTerminal 统一结清。
-        const run = runStatus === 'done' ? undefined : await recordRunAttention(tx, sessionId,
-          runStatus === 'aborted' ? 'aborted' : 'failed', { dispatchSeq: appliedDispatchSeq, runId });
-        attention = mergeAttentionChanges(pending, recovered, run);
-      }
-
       // M1 S22：长输出完整内容只存引用；文件在 Worker 本地，Hub 不存大文本。
       const artifactMeta =
         payload.artifact && typeof payload.artifact === 'object'
@@ -2489,6 +2481,22 @@ export class WorkerHub {
             artifactMeta.sha256.slice(0, 64),
           ]
         );
+      }
+
+      let attention;
+      if (terminalSource) {
+        // 同一事务的待办关闭、旧异常结清与新异常来源先全部写入源表，再由批次统一推进账号版本并更新投影。
+        const batched = await withAttentionWriteBatch(tx, async () => {
+          await invalidatePendingAttentionSources(tx, sessionId, 'terminal', [...(this.answeringQuestions.get(sessionId) ?? [])]);
+          if (runStatus === 'done') {
+            await resolveRunAttention(tx, sessionId, appliedDispatchSeq, 'newer_success', runId);
+          } else {
+            // root_completed 不能在本轮结束即投影：等编排完成等待/汇总判定后由 processCodeTerminal 统一结清。
+            await recordRunAttention(tx, sessionId,
+              runStatus === 'aborted' ? 'aborted' : 'failed', { dispatchSeq: appliedDispatchSeq, runId });
+          }
+        });
+        attention = batched.change;
       }
 
       return { seq: Number(seq), terminalSeq: seq, inserted: true as const, terminalApplied, queueItem,
@@ -2724,15 +2732,18 @@ export class WorkerHub {
             [sessionId, runId, seq]
           );
           if (!pendingRun) return undefined;
-          // 编排已提交等待/汇总/取消结果后，在会话锁内重新核验最终结清事实再投影唯一完成事件。
-          const attention = kind === 'done'
-            ? await projectRootCompletion(tx, sessionId, { runId, clientMsgId, seq })
-            : undefined;
-          await tx.query(
-            `UPDATE code_turn_runs SET terminal_processed_at = NOW() WHERE code_session_id = $1
-               AND run_id = $2 AND terminal_seq = $3 AND terminal_processed_at IS NULL`, [sessionId, runId, seq]
-          );
-          return attention;
+          // 编排已提交等待/汇总/取消结果后，在会话锁内重新核验最终结清事实再投影唯一完成事件；
+          // 完成标记与来源写入同批完成后再统一推进账号版本。
+          const batched = await withAttentionWriteBatch(tx, async () => {
+            if (kind === 'done') {
+              await projectRootCompletion(tx, sessionId, { runId, clientMsgId, seq });
+            }
+            await tx.query(
+              `UPDATE code_turn_runs SET terminal_processed_at = NOW() WHERE code_session_id = $1
+                 AND run_id = $2 AND terminal_seq = $3 AND terminal_processed_at IS NULL`, [sessionId, runId, seq]
+            );
+          });
+          return batched.change;
         }));
       publishAttentionChange(this.clientHub, projected);
       await this.hooks.onCodeTerminalProcessed?.(sessionId);
@@ -3236,11 +3247,15 @@ export class WorkerHub {
       } else if (canBind && !slot.active_run_id) {
         await tx.query('UPDATE code_sessions SET active_run_id = $2, updated_at = NOW() WHERE id = $1', [sessionId, runId]);
       }
-      const pending = interrupted ? await invalidatePendingAttentionSources(tx, sessionId, 'offline') : undefined;
-      const runAttention = interrupted ? await recordRunAttention(tx, sessionId, 'disconnected', {
-        dispatchSeq: modern ? input.dispatch_seq : null, runId,
-      }) : undefined;
-      return { itemId, interrupted, retired: !canBind, attention: mergeAttentionChanges(pending, runAttention) };
+      const batched = await withAttentionWriteBatch(tx, async () => {
+        if (interrupted) {
+          await invalidatePendingAttentionSources(tx, sessionId, 'offline');
+          await recordRunAttention(tx, sessionId, 'disconnected', {
+            dispatchSeq: modern ? input.dispatch_seq : null, runId,
+          });
+        }
+      });
+      return { itemId, interrupted, retired: !canBind, attention: batched.change };
     }));
     this.publishCodeAttention(result?.attention);
     if (result?.itemId) this.broadcastQueueSent(sessionId, result.itemId, clientMsgId, runId);
@@ -3328,11 +3343,15 @@ export class WorkerHub {
       }
       await tx.query('INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, \'system\', $2)',
         [sessionId, reason]);
-      const pending = interrupted ? await invalidatePendingAttentionSources(tx, sessionId, 'offline') : undefined;
-      const run = interrupted ? await recordRunAttention(tx, sessionId, 'disconnected', {
-        dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
-      }) : undefined;
-      return { queueId: queue?.id, interrupted, attention: mergeAttentionChanges(pending, run), deliveryUnknown };
+      const batched = await withAttentionWriteBatch(tx, async () => {
+        if (interrupted) {
+          await invalidatePendingAttentionSources(tx, sessionId, 'offline');
+          await recordRunAttention(tx, sessionId, 'disconnected', {
+            dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+          });
+        }
+      });
+      return { queueId: queue?.id, interrupted, attention: batched.change, deliveryUnknown };
     }));
     this.publishCodeAttention(result?.attention);
     if (result?.deliveryUnknown) {

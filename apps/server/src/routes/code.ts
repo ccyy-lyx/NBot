@@ -1075,7 +1075,9 @@ export function registerCodeRoutes(
             if ((await readSessions()).some((session) => !ordered.has(session.id))) return null;
             return dbContext.withTransaction(async (tx) => {
               const stopped: CodeStopResult[] = [];
-              await tx.query('SELECT id FROM code_sessions WHERE project_id=$1 ORDER BY id FOR UPDATE', [id]);
+              const lockedSessions = await tx.query<{ id: string }>(
+                'SELECT id FROM code_sessions WHERE project_id=$1 ORDER BY id FOR UPDATE', [id]);
+              const removedSessionIds = lockedSessions.map(({ id: sessionId }) => sessionId);
               const active = await tx.query<{ id: string; recovered: boolean }>(`SELECT s.id, s.recovery_status='recovered' AS recovered
                 FROM code_sessions s WHERE s.project_id=$1 AND (
                 s.status IN ('running','waiting_approval','waiting_question','waiting_subagent') OR s.recovery_status IN ('recovering','recovered') OR
@@ -1092,7 +1094,7 @@ export function registerCodeRoutes(
               const attention = deleted ? await recordProjectRevocation(tx, nodeId, {
                 projectId: id,
                 stops: stopped.filter(({ needsAck }) => needsAck).map(({ sessionId, epoch, runId, needsAck }) => ({ sessionId, stopEpoch: epoch, runId, needsAck })),
-              }) : undefined;
+              }, removedSessionIds) : undefined;
               return { stopped, attention };
             });
           });
@@ -2196,7 +2198,7 @@ export function registerCodeRoutes(
             }),
           ]
         );
-        return invalidateAttentionVisibility(tx);
+        return invalidateAttentionVisibility(tx, { sessionIds: [id] });
       }));
       workerHub.publishCodeAttention(attention);
 
@@ -2390,7 +2392,7 @@ export function registerCodeRoutes(
         for (const row of tree) {
           await tx.query(`DELETE FROM code_sessions WHERE id = $1`, [row.id]);
         }
-            return { attention: await invalidateAttentionVisibility(tx) };
+            return { attention: await invalidateAttentionVisibility(tx, { sessionIds: treeIds }) };
           });
         });
         if (committed) {

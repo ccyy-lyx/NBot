@@ -1034,7 +1034,8 @@ it('S13 groups exact ten-minute inclusive anchors, same-time UUID order, late in
     `SELECT dirty, source_revision::text AS source_revision, generation::text AS generation
        FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
   expect(metaAfterLate).toMatchObject({ dirty: false, source_revision: regrouped.revision });
-  expect(BigInt(metaAfterLate!.generation)).toBeGreaterThan(BigInt(meta0!.generation));
+  // 迟到插入按受影响分区增量重算，不再触发整账号删除重插与新一代全量重建。
+  expect(metaAfterLate!.generation).toBe(meta0!.generation);
 }), 45_000);
 
 it('S13 expires anchors and ignored recent items at the seven-day boundary, regroups survivors and rejects old cursors', async () => withAttentionFixture(async (f) => {
@@ -1349,3 +1350,422 @@ it('S13/M2-BIZ-02 start-up backfill preserves microsecond run, archive, resolved
     'SELECT created_at::text AS created_at FROM code_questions WHERE id = $1', [pendingQuestionId]);
   expect(sourceTime).toEqual([{ created_at: clock!.plus1 }]);
 }), 45_000);
+
+const usesPostgres = Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL);
+
+it('S13/M2-BIZ-01 partition recompute on ignore/unignore keeps unrelated partitions and reuses untouched suffix rows', async () => withAttentionFixture(async (f) => {
+  const sessionA = await f.session();
+  const sessionB = await f.session();
+  const base = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  const at = (minutes: number) => new Date(base.getTime() + minutes * 60_000);
+  // A 会话 failed 三组：09:00+09:05 同组，随后 20 分钟和 40 分钟各一组；另有独立类型分区。
+  const a1 = await recordRecentEvent(f, sessionA, '1', 'failed', at(0));
+  const a2 = await recordRecentEvent(f, sessionA, '2', 'failed', at(5));
+  const a3 = await recordRecentEvent(f, sessionA, '3', 'failed', at(20));
+  const a4 = await recordRecentEvent(f, sessionA, '4', 'failed', at(40));
+  const aDisc = await recordRecentEvent(f, sessionA, '5', 'disconnected', at(0));
+  const b1 = await recordRecentEvent(f, sessionB, '1', 'failed', at(0));
+  await f.snapshot('?limit=10');
+  const groupRows = async () => f.db.query<{
+    anchor_id: string; code_session_id: string; kind: string; generation: string;
+    xmin: string; source_count: string; unread_count: string;
+  }>(`SELECT anchor_id::text AS anchor_id, code_session_id::text AS code_session_id, kind,
+        generation::text AS generation, xmin::text AS xmin,
+        source_count::text AS source_count, unread_count::text AS unread_count
+      FROM code_attention_recent_groups WHERE owner_user_id = $1 ORDER BY anchor_id`, [f.ownerId]);
+  const [metaBefore] = await f.db.query<{ generation: string; dirty: boolean }>(
+    `SELECT generation::text AS generation, dirty FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  const before = await groupRows();
+  const byAnchor = new Map(before.map((row) => [row.anchor_id, row]));
+  expect(before).toHaveLength(5);
+  const [ignored] = await Promise.all([
+    f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [a2] }),
+  ]);
+  expect(ignored.statusCode).toBe(200);
+  const afterIgnore = await groupRows();
+  expect(afterIgnore.map(({ anchor_id, source_count }) => [anchor_id, source_count])).toEqual([
+    [a1, '1'], [b1, '1'], [a3, '1'], [a4, '1'], [aDisc, '1'],
+  ].sort((left, right) => left[0]! < right[0]! ? -1 : 1));
+  const afterIgnoreByAnchor = new Map(afterIgnore.map((row) => [row.anchor_id, row]));
+  // 无关会话、无关类型分区及同一分区中未受变化影响的后续组都保持原行（xmin 未重写，代号不变）。
+  for (const kept of [b1, aDisc, a3, a4]) {
+    expect(afterIgnoreByAnchor.get(kept)).toEqual(byAnchor.get(kept));
+  }
+  const [metaAfterIgnore] = await f.db.query<{ generation: string; dirty: boolean }>(
+    `SELECT generation::text AS generation, dirty FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  expect(metaAfterIgnore).toEqual({ generation: metaBefore!.generation, dirty: false });
+
+  const [restored] = await Promise.all([
+    f.request('PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [a2] }),
+  ]);
+  expect(restored.statusCode).toBe(200);
+  const afterUnignore = await groupRows();
+  const afterUnignoreByAnchor = new Map(afterUnignore.map((row) => [row.anchor_id, row]));
+  expect(afterUnignoreByAnchor.get(a1)).toMatchObject({ source_count: '2', unread_count: '2' });
+  for (const kept of [b1, aDisc, a3, a4]) {
+    expect(afterUnignoreByAnchor.get(kept)?.xmin).toBe(byAnchor.get(kept)?.xmin);
+  }
+  const [metaAfterUnignore] = await f.db.query<{ generation: string; dirty: boolean }>(
+    `SELECT generation::text AS generation, dirty FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  expect(metaAfterUnignore).toEqual({ generation: metaBefore!.generation, dirty: false });
+}), 45_000);
+
+it('S13/M2-BIZ-04 partition expiry removes only affected dynamic group and keeps unrelated rows and generation', async () => withAttentionFixture(async (f) => {
+  const expiringSession = await f.session();
+  const otherSession = await f.session();
+  const sevenDays = 7 * 24 * 60 * 60 * 1000;
+  const near = new Date(Date.now() - sevenDays + 1_500);
+  const expiring = await recordRecentEvent(f, expiringSession, '1', 'failed', near);
+  const expiringOtherKind = await recordRecentEvent(f, expiringSession, '2', 'disconnected',
+    new Date(Date.now() - 60_000));
+  const other = await recordRecentEvent(f, otherSession, '1', 'failed', new Date(Date.now() - 60_000));
+  await f.snapshot('?limit=10');
+  const snapshotRows = async () => f.db.query<{ anchor_id: string; xmin: string }>(
+    `SELECT anchor_id::text AS anchor_id, xmin::text AS xmin FROM code_attention_recent_groups
+      WHERE owner_user_id = $1 ORDER BY anchor_id`, [f.ownerId]);
+  const before = await snapshotRows();
+  const beforeByAnchor = new Map(before.map((row) => [row.anchor_id, row]));
+  const [metaBefore] = await f.db.query<{ generation: string }>(
+    `SELECT generation::text AS generation FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  const waitMs = near.getTime() + sevenDays - Date.now() + 250;
+  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+  expect((await f.snapshot('?limit=10')).recent.map(({ id }) => id).sort()).toEqual([other, expiringOtherKind].sort());
+  const after = await f.db.query<{ id: string; settled_reason: string }>(
+    `SELECT id::text AS id, settled_reason FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`,
+    [[expiring, expiringOtherKind, other]]);
+  expect(after.find((row) => row.id === expiring)).toEqual({ id: expiring, settled_reason: 'expired' });
+  const afterRows = await snapshotRows();
+  const afterByAnchor = new Map(afterRows.map((row) => [row.anchor_id, row]));
+  expect(afterByAnchor.has(expiring)).toBe(false);
+  for (const kept of [other, expiringOtherKind]) {
+    expect(afterByAnchor.get(kept)).toEqual(beforeByAnchor.get(kept));
+  }
+  const [metaAfter] = await f.db.query<{ generation: string; dirty: boolean; source_revision: string }>(
+    `SELECT generation::text AS generation, dirty, source_revision::text AS source_revision
+       FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  expect(metaAfter).toMatchObject({ generation: metaBefore!.generation, dirty: false });
+}), 45_000);
+
+it('S13/M2-BIZ-07 session-scoped continuation after archive returns 409 while fresh invisible read is 404 and family 403', async () => withAttentionFixture(async (f) => {
+  const runSession = await f.session();
+  const otherSession = await f.session();
+  await recordRecentEvent(f, runSession, '1', 'failed', new Date(Date.now() - 40 * 60_000));
+  await recordRecentEvent(f, runSession, '2', 'failed', new Date(Date.now() - 5 * 60_000));
+  await recordRecentEvent(f, otherSession, '1', 'failed', new Date(Date.now() - 60_000));
+  await f.db.query(`UPDATE code_sessions SET status='idle', active_run_id=NULL, active_dispatch_seq=NULL,
+    active_dispatch_client_msg_id=NULL, dispatch_stop_epoch=0, dispatch_stop_ack_epoch=0 WHERE id=$1`, [runSession]);
+  const page = await f.snapshot(`?view=recent&limit=1&sessionId=${runSession}`);
+  expect(page.nextCursor).toBeTruthy();
+  const [metaBefore] = await f.db.query<{ generation: string }>(
+    `SELECT generation::text AS generation FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  const [otherBefore] = await f.db.query<{ xmin: string }>(
+    `SELECT xmin::text AS xmin FROM code_attention_recent_groups WHERE owner_user_id=$1 AND code_session_id=$2`,
+    [f.ownerId, otherSession]);
+  expect((await f.request('POST', `/api/v1/code/sessions/${runSession}/archive`)).statusCode).toBe(200);
+  const stale = await f.request('GET',
+    `${attentionUrl}?view=recent&limit=1&sessionId=${runSession}&cursor=${encodeURIComponent(page.nextCursor!)}`);
+  expect(stale.statusCode).toBe(409);
+  expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+  expect(stale.body).not.toContain(runSession);
+  const fresh = await f.request('GET', `${attentionUrl}?view=all&sessionId=${runSession}`);
+  expect(fresh.statusCode).toBe(404);
+  expect(fresh.json().error.code).toBe('NOT_FOUND');
+  for (const url of [
+    `${attentionUrl}?view=recent&limit=1&sessionId=${runSession}&cursor=${encodeURIComponent(page.nextCursor!)}`,
+    `${attentionUrl}?view=all&sessionId=${runSession}`,
+  ]) {
+    const family = await f.request('GET', url, undefined, f.familyToken);
+    expect(family.statusCode).toBe(403);
+    expect(family.json().error.code).toBe('FORBIDDEN');
+    expect(family.body).not.toContain(runSession);
+  }
+  expect((await f.snapshot()).recent.every(({ sessionId }) => sessionId !== runSession)).toBe(true);
+  const [metaAfter] = await f.db.query<{ generation: string }>(
+    `SELECT generation::text AS generation FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  expect(metaAfter!.generation).toBe(metaBefore!.generation);
+  const [otherAfter] = await f.db.query<{ xmin: string }>(
+    `SELECT xmin::text AS xmin FROM code_attention_recent_groups WHERE owner_user_id=$1 AND code_session_id=$2`,
+    [f.ownerId, otherSession]);
+  expect(otherAfter!.xmin).toBe(otherBefore!.xmin);
+}), 45_000);
+
+it('S13/M2-BIZ-07 session-scoped continuation after project revocation returns 409 while fresh read is 404 and family 403', async () => withAttentionFixture(async (f) => {
+  const runSession = await f.session();
+  await recordRecentEvent(f, runSession, '1', 'failed', new Date(Date.now() - 40 * 60_000));
+  await recordRecentEvent(f, runSession, '2', 'failed', new Date(Date.now() - 5 * 60_000));
+  await f.db.query(`UPDATE code_sessions SET status='idle', active_run_id=NULL, active_dispatch_seq=NULL,
+    active_dispatch_client_msg_id=NULL, dispatch_stop_epoch=0, dispatch_stop_ack_epoch=0 WHERE id=$1`, [runSession]);
+  const page = await f.snapshot(`?view=recent&limit=1&sessionId=${runSession}`);
+  expect(page.nextCursor).toBeTruthy();
+  expect((await f.request('DELETE', `/api/v1/code/projects/${f.projectId}`)).statusCode).toBe(200);
+  const stale = await f.request('GET',
+    `${attentionUrl}?view=recent&limit=1&sessionId=${runSession}&cursor=${encodeURIComponent(page.nextCursor!)}`);
+  expect(stale.statusCode).toBe(409);
+  expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+  expect(stale.body).not.toContain(runSession);
+  const fresh = await f.request('GET', `${attentionUrl}?view=all&sessionId=${runSession}`);
+  expect(fresh.statusCode).toBe(404);
+  expect(fresh.json().error.code).toBe('NOT_FOUND');
+  for (const url of [
+    `${attentionUrl}?view=recent&limit=1&sessionId=${runSession}&cursor=${encodeURIComponent(page.nextCursor!)}`,
+    `${attentionUrl}?view=all&sessionId=${runSession}`,
+  ]) {
+    const family = await f.request('GET', url, undefined, f.familyToken);
+    expect(family.statusCode).toBe(403);
+    expect(family.json().error.code).toBe('FORBIDDEN');
+    expect(family.body).not.toContain(runSession);
+  }
+  expect((await f.snapshot()).counts).toEqual({ unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 });
+}), 45_000);
+
+it('S13/M2-BIZ-08 read/ignore/preference combined with expiry in one transaction sends one full invalidation frame and no frame on no-change', async () => {
+  for (const action of ['read', 'ignore', 'preference'] as const) {
+    await withAttentionFixture(async (f) => {
+      const desktop = await f.client();
+      const mobile = await f.client();
+      const targetSession = await f.session();
+      const expiringSession = await f.session();
+      const sevenDays = 7 * 24 * 60 * 60 * 1000;
+      const near = new Date(Date.now() - sevenDays + 1_000);
+      const expiring = await recordRecentEvent(f, expiringSession, '1', 'failed', near);
+      const live = await recordRecentEvent(f, targetSession, '1', 'failed', new Date(Date.now() - 60_000));
+      const before = await f.snapshot('?limit=10');
+      expect(before.recent.map(({ id }) => id).sort()).toEqual([expiring, live].sort());
+      const waitMs = near.getTime() + sevenDays - Date.now() + 200;
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      const desktopStart = desktop.frames.length;
+      const mobileStart = mobile.frames.length;
+      const response = action === 'preference'
+        ? await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true })
+        : await f.request('PATCH', `${attentionUrl}/events`, { action, ids: [live] });
+      expect(response.statusCode, response.body).toBe(200);
+      const expectedRevision = (BigInt(before.revision) + 1n).toString();
+      expect(response.json().data.revision).toBe(expectedRevision);
+      for (const [client, start] of [[desktop, desktopStart], [mobile, mobileStart]] as const) {
+        await vi.waitFor(() => {
+          expect(client.frames.slice(start).some((frame) => frame.type === 'code.attention.changed'
+            && frame.payload?.revision === expectedRevision)).toBe(true);
+        }, { timeout: 5000 });
+        const frames = client.frames.slice(start).filter(({ type }) => type === 'code.attention.changed');
+        expect(frames.map(({ payload }) => payload)).toEqual([
+          { revision: expectedRevision, affectedIds: [], refetchAll: true },
+        ]);
+      }
+      const refreshed = await mobile.snapshot('?limit=10');
+      expect(refreshed.revision).toBe(expectedRevision);
+      if (action === 'ignore') {
+        expect(refreshed.recent).toEqual([]);
+        expect(refreshed.ignored.map(({ id }) => id)).toEqual([live]);
+      } else if (action === 'preference') {
+        expect(refreshed.quiet).toBe(true);
+        expect(refreshed.recent).toEqual([]);
+      } else {
+        expect(refreshed.recent.map(({ id }) => id)).toEqual([live]);
+        expect(refreshed.recent[0]!.items[0]?.readAt).toBeTruthy();
+      }
+      expect(await f.db.query(`SELECT settled_reason FROM code_attention_events WHERE id = $1`, [expiring]))
+        .toEqual([{ settled_reason: 'expired' }]);
+
+      // 无变化的重复请求不推进版本、不重复发送失效帧。
+      const beforeNoChange = await f.snapshot('?limit=10');
+      const desktopNoChangeStart = desktop.frames.length;
+      const mobileNoChangeStart = mobile.frames.length;
+      const noChange = await f.request('PATCH', `${attentionUrl}/preferences`,
+        { quiet: action === 'preference' });
+      expect(noChange.statusCode).toBe(200);
+      expect(noChange.json().data.revision).toBe(beforeNoChange.revision);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(desktop.frames.slice(desktopNoChangeStart).filter(({ type }) => type === 'code.attention.changed')).toEqual([]);
+      expect(mobile.frames.slice(mobileNoChangeStart).filter(({ type }) => type === 'code.attention.changed')).toEqual([]);
+    });
+  }
+}, 60_000);
+
+it('S13/M2-BIZ-08 failed patch on expired item rolls back expiry settlement with zero frame and retry settles once', async () => withAttentionFixture(async (f) => {
+  const desktop = await f.client();
+  const session = await f.session();
+  const sevenDays = 7 * 24 * 60 * 60 * 1000;
+  const near = new Date(Date.now() - sevenDays + 700);
+  const eventId = await recordRecentEvent(f, session, '1', 'failed', near);
+  const before = await f.snapshot();
+  expect(before.recent.map(({ id }) => id)).toEqual([eventId]);
+  const waitMs = near.getTime() + sevenDays - Date.now() + 150;
+  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+  const start = desktop.frames.length;
+  const rejected = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [eventId] });
+  expect(rejected.statusCode).toBe(409);
+  expect(rejected.json().error.code).toBe('ALREADY_RESOLVED');
+  expect(await f.db.query('SELECT settled_at::text AS settled_at, read_at::text AS read_at FROM code_attention_events WHERE id=$1', [eventId]))
+    .toEqual([{ settled_at: null, read_at: null }]);
+  expect((await f.db.query('SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id=$1', [f.ownerId]))[0])
+    .toEqual({ revision: before.revision });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  expect(desktop.frames.slice(start).filter(({ type }) => type === 'code.attention.changed')).toEqual([]);
+
+  // 重试读取才提交一次到期结清与一条全量失效帧。
+  const after = await f.snapshot();
+  expect(BigInt(after.revision)).toBe(BigInt(before.revision) + 1n);
+  expect(after.recent).toEqual([]);
+  await vi.waitFor(() => {
+    const frames = desktop.frames.slice(start).filter(({ type }) => type === 'code.attention.changed');
+    expect(frames.map(({ payload }) => payload)).toEqual([
+      { revision: after.revision, affectedIds: [], refetchAll: true },
+    ]);
+  }, { timeout: 5000 });
+  expect(await f.db.query('SELECT settled_reason FROM code_attention_events WHERE id=$1', [eventId]))
+    .toEqual([{ settled_reason: 'expired' }]);
+}), 45_000);
+
+it.runIf(!usesPostgres)('S13/M2-BIZ-04 fixed 168-hour boundary across spring/fall DST in a non-UTC PGlite session', async () => withAttentionFixture(async (f) => {
+  await f.db.exec("SET TIME ZONE 'America/Los_Angeles'");
+  const sessionId = await f.session();
+  const phases = [
+    { name: 'fall-before', occurred: '2026-10-28 09:00:00-07:00',
+      expiryMs: Date.parse('2026-11-04T16:00:00Z'), nowMs: Date.parse('2026-11-04T16:00:00Z') - 1, visible: true },
+    { name: 'fall-equal', occurred: '2026-10-28 09:00:00-07:00',
+      expiryMs: Date.parse('2026-11-04T16:00:00Z'), nowMs: Date.parse('2026-11-04T16:00:00Z'), visible: false },
+    { name: 'fall-after', occurred: '2026-10-28 09:00:00-07:00',
+      expiryMs: Date.parse('2026-11-04T16:00:00Z'), nowMs: Date.parse('2026-11-04T16:30:00Z'), visible: false },
+    { name: 'spring-before', occurred: '2026-03-04 09:00:00-08:00',
+      expiryMs: Date.parse('2026-03-11T17:00:00Z'), nowMs: Date.parse('2026-03-11T17:00:00Z') - 1, visible: true },
+    { name: 'spring-equal', occurred: '2026-03-04 09:00:00-08:00',
+      expiryMs: Date.parse('2026-03-11T17:00:00Z'), nowMs: Date.parse('2026-03-11T17:00:00Z'), visible: false },
+    { name: 'spring-after', occurred: '2026-03-04 09:00:00-08:00',
+      expiryMs: Date.parse('2026-03-11T17:00:00Z'), nowMs: Date.parse('2026-03-11T17:30:00Z'), visible: false },
+  ];
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    for (const phase of phases) {
+      vi.setSystemTime(phase.nowMs);
+      await f.db.query('DELETE FROM code_attention_recent_groups WHERE owner_user_id = $1', [f.ownerId]);
+      await f.db.query('DELETE FROM code_attention_events WHERE owner_user_id = $1', [f.ownerId]);
+      await f.db.query(`UPDATE code_attention_group_cache_meta SET dirty = TRUE WHERE owner_user_id = $1`, [f.ownerId]);
+      const eventId = randomUUID();
+      await f.db.query(`INSERT INTO code_attention_events
+        (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+        VALUES ($1, $2, $3, 'failed', $4, $5::timestamptz)`,
+      [eventId, f.ownerId, sessionId, `dst:${phase.name}:${eventId}`, phase.occurred]);
+      const result = await f.request('GET', `${attentionUrl}?limit=10`);
+      expect(result.statusCode, `${phase.name}: ${result.body}`).toBe(200);
+      const data = result.json().data as CodeAttentionListDto;
+      if (phase.visible) {
+        expect(data.recent.map(({ id }) => id), phase.name).toEqual([eventId]);
+        expect(data.counts.unreadCount, phase.name).toBe(1);
+        const [meta] = await f.db.query<{ valid_until_epoch: string }>(
+          `SELECT EXTRACT(EPOCH FROM valid_until)::text AS valid_until_epoch
+             FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+        expect(Math.round(Number(meta!.valid_until_epoch) * 1000), phase.name).toBe(phase.expiryMs);
+      } else {
+        expect(data.recent, phase.name).toEqual([]);
+        expect(data.counts.unreadCount, phase.name).toBe(0);
+        const [row] = await f.db.query<{ settled_reason: string; settled_at: string | null }>(
+          'SELECT settled_reason, settled_at::text AS settled_at FROM code_attention_events WHERE id = $1', [eventId]);
+        expect(row, phase.name).toMatchObject({ settled_reason: 'expired', settled_at: expect.any(String) });
+      }
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+}), 60_000);
+
+it.runIf(usesPostgres)('S13/M2-BIZ-03/ENG-03 true PostgreSQL overlap of terminal success with other-session read and expiry completes without deadlock', async () => withAttentionFixture(async (f) => {
+  const sessionA = await f.session();
+  const sessionB = await f.session();
+  const sevenDays = 7 * 24 * 60 * 60 * 1000;
+  const near = new Date(Date.now() - sevenDays + 2_000);
+  const oldFailure = await recordRecentEvent(f, sessionA, '1', 'failed', near);
+  const liveB = await recordRecentEvent(f, sessionB, '1', 'failed', new Date(Date.now() - 60_000));
+  const runA2 = await f.activate(sessionA, '2');
+  f.send('code.question.requested', { ...runA2, reqId: randomUUID(), title: 'overlap pending', questions: [] });
+  await vi.waitFor(async () => expect((await f.snapshot()).pending.some(({ sessionId }) => sessionId === sessionA)).toBe(true),
+    { timeout: 5000 });
+  const waitMs = near.getTime() + sevenDays - Date.now() + 150;
+  if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+
+  const holder = new pg.Client({ connectionString: f.databaseUrl });
+  await holder.connect();
+  let committed = false;
+  try {
+    await holder.query('BEGIN');
+    const locked = await holder.query('SELECT owner_user_id FROM code_attention_owner_state WHERE owner_user_id = $1 FOR UPDATE', [f.ownerId]);
+    expect(locked.rowCount).toBe(1);
+    const collectWaiters = async (minimum: number) => {
+      let waiters: Array<{ pid: number; state: string; wait_event_type: string | null; wait_event: string | null }> = [];
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const rows = await holder.query<{ pid: number; state: string; wait_event_type: string | null; wait_event: string | null }>(
+          `SELECT a.pid, a.state, a.wait_event_type, a.wait_event
+             FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted
+            WHERE a.datname = current_database() AND a.pid <> pg_backend_pid()`
+        );
+        waiters = rows.rows;
+        if (waiters.length >= minimum) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return waiters;
+    };
+    const terminalPromise = f.stream({ ...runA2, kind: 'done', content: 'terminal overlap done' });
+    const firstWaiters = await collectWaiters(1);
+    expect(firstWaiters.length).toBeGreaterThanOrEqual(1);
+    const patchPromise = f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [liveB] });
+    const overlapWaiters = await collectWaiters(2);
+    expect(overlapWaiters.length).toBeGreaterThanOrEqual(2);
+    expect(overlapWaiters.every((row) => row.wait_event_type === 'Lock')).toBe(true);
+    await holder.query('COMMIT');
+    committed = true;
+    const [terminalEventId, patchResponse] = await Promise.all([terminalPromise, patchPromise]);
+    expect(terminalEventId).toBeTruthy();
+    expect(patchResponse.statusCode, patchResponse.body).toBe(200);
+    expect(patchResponse.json().data.changedIds).toEqual([liveB]);
+    expect(await f.db.query('SELECT settled_reason FROM code_attention_events WHERE id = $1', [oldFailure]))
+      .toEqual([{ settled_reason: 'newer_success' }]);
+    const [readRow] = await f.db.query<{ read_at: string | null }>(
+      'SELECT read_at::text AS read_at FROM code_attention_events WHERE id = $1', [liveB]);
+    expect(readRow?.read_at).toBeTruthy();
+    const [meta] = await f.db.query<{ source_revision: string; dirty: boolean }>(
+      `SELECT source_revision::text AS source_revision, dirty FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+    const [state] = await f.db.query<{ revision: string }>(
+      'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [f.ownerId]);
+    expect(meta).toEqual({ source_revision: state!.revision, dirty: false });
+    const after = await f.snapshot('?limit=10');
+    expect(after.recent.find((group) => group.id === liveB)?.items[0]?.readAt).toBeTruthy();
+    console.log('[S13][LOCKORDER]', JSON.stringify({
+      firstWaiters,
+      overlapWaiters,
+      finalRevision: state!.revision,
+      oldFailureSettledReason: 'newer_success',
+      readApplied: true,
+    }));
+  } finally {
+    if (!committed) await holder.query('ROLLBACK').catch(() => undefined);
+    await holder.end();
+  }
+}), 45_000);
+
+it.runIf(usesPostgres)('S13/M2-BIZ-04 PostgreSQL non-UTC session computes fixed 168-hour boundary before/equal/after across DST', async () => {
+  const client = new pg.Client({ connectionString: await dispatchDatabaseUrl() });
+  await client.connect();
+  try {
+    await client.query("SET TIME ZONE 'America/Los_Angeles'");
+    const { rows } = await client.query<Record<string, unknown>>(`SELECT
+      ('2026-10-28 16:00:00+00'::timestamptz <= '2026-11-04 16:00:00+00'::timestamptz - INTERVAL '168 hours') AS fall_equal_expired,
+      ('2026-10-28 16:00:00+00'::timestamptz <= '2026-11-04 15:59:59.999999+00'::timestamptz - INTERVAL '168 hours') AS fall_before_expired,
+      ('2026-10-28 16:00:00+00'::timestamptz <= '2026-11-04 16:00:00.000001+00'::timestamptz - INTERVAL '168 hours') AS fall_after_expired,
+      ('2026-10-28 16:00:00+00'::timestamptz + INTERVAL '168 hours')::text AS fall_fixed_expiry,
+      ('2026-10-28 16:00:00+00'::timestamptz + INTERVAL '7 days')::text AS fall_calendar_expiry,
+      ('2026-03-04 17:00:00+00'::timestamptz <= '2026-03-11 17:00:00+00'::timestamptz - INTERVAL '168 hours') AS spring_equal_expired,
+      ('2026-03-04 17:00:00+00'::timestamptz <= '2026-03-11 16:59:59.999999+00'::timestamptz - INTERVAL '168 hours') AS spring_before_expired,
+      ('2026-03-04 17:00:00+00'::timestamptz <= '2026-03-11 17:00:00.000001+00'::timestamptz - INTERVAL '168 hours') AS spring_after_expired,
+      ('2026-03-04 17:00:00+00'::timestamptz + INTERVAL '168 hours')::text AS spring_fixed_expiry,
+      ('2026-03-04 17:00:00+00'::timestamptz + INTERVAL '7 days')::text AS spring_calendar_expiry,
+      EXTRACT(EPOCH FROM (('2026-10-28 16:00:00+00'::timestamptz + INTERVAL '168 hours') - '2026-10-28 16:00:00+00'::timestamptz))::int AS fall_fixed_seconds,
+      EXTRACT(EPOCH FROM (('2026-03-04 17:00:00+00'::timestamptz + INTERVAL '168 hours') - '2026-03-04 17:00:00+00'::timestamptz))::int AS spring_fixed_seconds`);
+    expect(rows[0]).toMatchObject({
+      fall_equal_expired: true, fall_before_expired: false, fall_after_expired: true,
+      spring_equal_expired: true, spring_before_expired: false, spring_after_expired: true,
+      fall_fixed_seconds: 168 * 3600, spring_fixed_seconds: 168 * 3600,
+    });
+  } finally {
+    await client.end();
+  }
+});

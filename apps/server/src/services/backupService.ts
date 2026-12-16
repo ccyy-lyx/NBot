@@ -2154,26 +2154,34 @@ export class BackupService {
       if (this.restoreFaults?.failAttentionRebuild) {
         throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
       }
-      await rebuildAttentionProjectionsForRestoreTx(tx, preReplaceGenerations, {
-        onGroupBatchWritten: async (batch) => {
-          // 批次已在本恢复事务内写入：回查真实行数后交给测试故障钩子，证明触发点确实写过派生分组。
-          const [persisted] = await tx.query<{ count: number }>(
-            `SELECT count(*)::int AS count FROM code_attention_recent_groups WHERE owner_user_id = $1`,
-            [batch.ownerId]
-          );
-          const evidence = {
-            ownerId: batch.ownerId,
-            batchIndex: batch.batchIndex,
-            batchGroups: batch.batchGroups,
-            totalGroups: batch.totalGroups,
-            persistedRows: Number(persisted?.count ?? 0),
-          };
-          await this.restoreFaults?.onAttentionRebuildBatch?.(evidence);
-          if (this.restoreFaults?.failAttentionRebuildAfterBatch) {
-            throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
-          }
-        },
-      });
+      // 仅在显式配置故障/观察钩子时才逐批回查已写行数；正常恢复不运行额外的每批全账号计数扫描。
+      const observeAttentionBatches = Boolean(
+        this.restoreFaults?.failAttentionRebuildAfterBatch || this.restoreFaults?.onAttentionRebuildBatch
+      );
+      if (observeAttentionBatches) {
+        await rebuildAttentionProjectionsForRestoreTx(tx, preReplaceGenerations, {
+          onGroupBatchWritten: async (batch) => {
+            // 批次已在本恢复事务内写入：回查真实行数后交给测试故障钩子，证明触发点确实写过派生分组。
+            const [persisted] = await tx.query<{ count: number }>(
+              `SELECT count(*)::int AS count FROM code_attention_recent_groups WHERE owner_user_id = $1`,
+              [batch.ownerId]
+            );
+            const evidence = {
+              ownerId: batch.ownerId,
+              batchIndex: batch.batchIndex,
+              batchGroups: batch.batchGroups,
+              totalGroups: batch.totalGroups,
+              persistedRows: Number(persisted?.count ?? 0),
+            };
+            await this.restoreFaults?.onAttentionRebuildBatch?.(evidence);
+            if (this.restoreFaults?.failAttentionRebuildAfterBatch) {
+              throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
+            }
+          },
+        });
+      } else {
+        await rebuildAttentionProjectionsForRestoreTx(tx, preReplaceGenerations);
+      }
     } catch (error) {
       if (error instanceof RestoreStageError) throw error;
       throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');

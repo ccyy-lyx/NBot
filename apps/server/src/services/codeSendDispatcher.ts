@@ -10,7 +10,9 @@ import { ContextExclusionSnapshotSchema, redactSensitiveText } from '@nbot/share
 import type { WorkflowSkillId } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import type { ClientHub } from '../ws/clientHub.js';
-import { invalidatePendingAttentionSources, mergeAttentionChanges, publishAttentionChange, recordRunAttention } from './codeAttention.js';
+import {
+  invalidatePendingAttentionSources, publishAttentionChange, recordRunAttention, withAttentionWriteBatch,
+} from './codeAttention.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
   hasPendingChildFollowup, hasPendingCodeTerminal,
@@ -819,7 +821,7 @@ export class CodeSendDispatcher {
 
   private async reconcileSendingItem(item: StaleSendingRow, cutoff: Date) {
     return withCodeSessionDispatch(this.db, item.code_session_id, async () => {
-      const result = await this.db.withTransaction(async (tx) => {
+      const batched = await this.db.withTransaction((tx) => withAttentionWriteBatch(tx, async () => {
         const slot = await lockCodeDispatchSlot(tx, item.code_session_id);
         const current = await this.lockLease(tx, item);
         if (!slot || !current) return null;
@@ -866,7 +868,11 @@ export class CodeSendDispatcher {
             WHERE id = $1`, [item.id, uncalled]
         );
         return { status: 'queued' as const };
-      });
+      }));
+      const inner = batched.result;
+      const result = inner && inner.status === 'canceled' && inner.stop
+        ? { ...inner, stop: { ...inner.stop, attention: batched.change ?? inner.stop.attention } }
+        : inner;
       if (result?.status === 'canceled' && result.stop) sendCodeDispatchStop(this.workerHub, result.stop);
       if (result?.status === 'canceled' && result.deliveryChange) {
         this.clientHub.broadcastToRole('owner', 'code.context.changed', {
@@ -929,11 +935,13 @@ export class CodeSendDispatcher {
                 deliveryChange = { scopeKey: snapshot.data.scopeKey };
               }
             }
-            const pending = await invalidatePendingAttentionSources(tx, sessionId, 'offline');
-            const run = await recordRunAttention(tx, sessionId, 'disconnected', {
-              dispatchSeq: input.dispatch_seq, runId: slot.active_run_id,
+            const batched = await withAttentionWriteBatch(tx, async () => {
+              await invalidatePendingAttentionSources(tx, sessionId, 'offline');
+              await recordRunAttention(tx, sessionId, 'disconnected', {
+                dispatchSeq: input.dispatch_seq, runId: slot.active_run_id,
+              });
             });
-            return { interrupted: true, attention: mergeAttentionChanges(pending, run), deliveryChange } as const;
+            return { interrupted: true, attention: batched.change, deliveryChange } as const;
           }
           if (connection?.receiptStoreId && connection.nodeId === slot.worker_node_id &&
               connection.receiptStoreId === input.dispatch_receipt_store_id) return { seq: String(input.dispatch_seq) };

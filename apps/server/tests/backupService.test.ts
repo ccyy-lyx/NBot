@@ -1945,8 +1945,26 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       await bundle.dbContext.query('UPDATE code_sessions SET attention_archived_through_at = NULL, attention_resolved_through_at = NULL WHERE id = $1',
         [sessionCut!.id]);
       await bundle.dbContext.query("UPDATE code_attention_meta SET forward_from = '2000-01-01T00:00:00Z'");
-      const restored = await bundle.backupService.restoreBackup(run.objectKey!);
+      // 正常恢复未配置故障/观察钩子时，取证查询不得执行：不逐批对全账号派生分组做 count 扫描。
+      const originalWithTransaction = bundle.dbContext.withTransaction.bind(bundle.dbContext);
+      const restoreSql: string[] = [];
+      bundle.dbContext.withTransaction = (work) => originalWithTransaction((tx) => work({
+        ...tx,
+        query: async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+          restoreSql.push(sql);
+          return tx.query<R>(sql, params);
+        },
+      }));
+      let restored;
+      try {
+        restored = await bundle.backupService.restoreBackup(run.objectKey!);
+      } finally {
+        bundle.dbContext.withTransaction = originalWithTransaction;
+      }
       expect(restored.status).toBe('success');
+      expect(restoreSql.some((sql) => sql.includes('INSERT INTO code_attention_recent_groups'))).toBe(true);
+      expect(restoreSql.filter((sql) => sql.includes('SELECT count(*)::int AS count FROM code_attention_recent_groups WHERE owner_user_id = $1')))
+        .toEqual([]);
 
       const rawEvents = await bundle.dbContext.query<{
         id: string; occurred_at: string; read_at: string | null; ignored_at: string | null;

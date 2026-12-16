@@ -363,6 +363,128 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
               WHERE owner_user_id = $1 AND source_key = $2 AND settled_reason = 'expired'`,
             [ownerId, `run:seq:${expirySeq}`])).toEqual([{ count: 1 }]);
 
+            // 大账号单条变化观测：忽略一条动态仅读取固定批次源行与旧分组，复用后续旧锚，不重写无关分区。
+            const targetKey = profile === 'dense'
+              ? `perf-dense:${Math.floor(expectedGroups / 2) * 50 + 25}`
+              : `perf-mixed:${Math.floor(expectedGroups / 2) + 1}`;
+            const [ignoreTarget] = await db.query<{ id: string; code_session_id: string; kind: string }>(
+              `SELECT id::text AS id, code_session_id::text AS code_session_id, kind
+                 FROM code_attention_events WHERE owner_user_id = $1 AND source_key = $2 AND settled_at IS NULL`,
+              [ownerId, targetKey]);
+            expect(ignoreTarget).toBeDefined();
+            const [readTarget] = await db.query<{ id: string }>(
+              `SELECT id::text AS id FROM code_attention_events
+                WHERE owner_user_id = $1 AND kind = 'question' AND settled_at IS NULL
+                  AND ignored_at IS NULL AND read_at IS NULL LIMIT 1`, [ownerId]);
+            expect(readTarget).toBeDefined();
+            const groupRows = async () => db.query<{
+              anchor_id: string; code_session_id: string; kind: string; first_at: string; xmin: string;
+            }>(`SELECT anchor_id::text AS anchor_id, code_session_id::text AS code_session_id, kind,
+                  first_at::text AS first_at, xmin::text AS xmin
+                 FROM code_attention_recent_groups WHERE owner_user_id = $1 ORDER BY anchor_id`, [ownerId]);
+            const groupsBefore = await groupRows();
+            const [metaBeforeSingle] = await db.query<{ generation: string }>(
+              `SELECT generation::text AS generation FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId]);
+            const appliedQueries: Array<{ sql: string; rows: number }> = [];
+            const lockSpans: number[] = [];
+            const memorySamples: number[] = [process.memoryUsage().rss];
+            const originalWithTx = db.withTransaction.bind(db);
+            const txSpy = vi.spyOn(db, 'withTransaction').mockImplementation((work) => {
+              let lockStarted: number | null = null;
+              return originalWithTx(async (tx) => work({
+                ...tx,
+                query: async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+                  if (sql.includes('code_attention_owner_state') && sql.includes('revision = code_attention_owner_state.revision + 1')) {
+                    if (lockStarted === null) lockStarted = performance.now();
+                  }
+                  const result = await tx.query<R>(sql, params);
+                  appliedQueries.push({ sql, rows: result.length });
+                  memorySamples.push(process.memoryUsage().rss);
+                  return result;
+                },
+              })).finally(() => {
+                if (lockStarted !== null) lockSpans.push(performance.now() - lockStarted);
+              });
+            });
+            const ignoreResponsePromise = bundle.app.inject({
+              method: 'PATCH', url: '/api/v1/code/attention/events', headers: auth,
+              payload: { action: 'ignore', ids: [ignoreTarget!.id] },
+            });
+            await new Promise((resolve) => setImmediate(resolve));
+            const concurrentStarted = performance.now();
+            const readResponsePromise = bundle.app.inject({
+              method: 'PATCH', url: '/api/v1/code/attention/events', headers: auth,
+              payload: { action: 'read', ids: [readTarget!.id] },
+            });
+            const [ignoreResponse, readResponse] = await Promise.all([ignoreResponsePromise, readResponsePromise]);
+            const concurrentWriteLatencyMs = round(performance.now() - concurrentStarted);
+            txSpy.mockRestore();
+            expect(ignoreResponse.statusCode, ignoreResponse.body).toBe(200);
+            expect(readResponse.statusCode, readResponse.body).toBe(200);
+            const groupsAfter = await groupRows();
+            const afterByAnchor = new Map(groupsAfter.map((row) => [row.anchor_id, row]));
+            const beforeByAnchor = new Map(groupsBefore.map((row) => [row.anchor_id, row]));
+            const changedAnchors = groupsBefore
+              .filter((row) => {
+                const next = afterByAnchor.get(row.anchor_id);
+                return !next || next.xmin !== row.xmin;
+              })
+              .map((row) => row.anchor_id);
+            const addedAnchors = groupsAfter
+              .filter((row) => !beforeByAnchor.has(row.anchor_id))
+              .map((row) => row.anchor_id);
+            expect(changedAnchors).toHaveLength(1);
+            expect(addedAnchors).toHaveLength(0);
+            for (const row of groupsBefore) {
+              if (row.anchor_id === changedAnchors[0]) continue;
+              const next = afterByAnchor.get(row.anchor_id);
+              expect(next, `${profile}/${total} unrelated group row rewritten`).toMatchObject({
+                code_session_id: row.code_session_id, kind: row.kind, first_at: row.first_at, xmin: row.xmin,
+              });
+            }
+            expect(changedAnchors).toEqual(expect.arrayContaining([expect.any(String)]));
+            const [metaAfterSingle] = await db.query<{ generation: string; dirty: boolean }>(
+              `SELECT generation::text AS generation, dirty FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId]);
+            expect(metaAfterSingle).toEqual({ generation: metaBeforeSingle!.generation, dirty: false });
+            const partitionSourceQueries = appliedQueries.filter((query) =>
+              query.sql.includes('FROM code_attention_events e') &&
+              query.sql.includes('ORDER BY e.occurred_at ASC, e.id ASC LIMIT $7'));
+            const oldGroupQueries = appliedQueries.filter((query) =>
+              query.sql.includes('FROM code_attention_recent_groups') &&
+              query.sql.includes('ORDER BY first_at ASC, anchor_id ASC LIMIT $9'));
+            expect(partitionSourceQueries.length).toBeLessThanOrEqual(1);
+            expect(partitionSourceQueries.every((query) => query.rows <= 100)).toBe(true);
+            expect(oldGroupQueries.every((query) => query.rows <= 200)).toBe(true);
+            expect(appliedQueries.some((query) => query.sql.includes('ORDER BY e.code_session_id, e.kind, e.occurred_at'))).toBe(false);
+            expect(lockSpans.length).toBeGreaterThan(0);
+            const lockHoldMs = round(Math.max(...lockSpans));
+            expect(lockHoldMs).toBeLessThan(2_000);
+            expect(concurrentWriteLatencyMs).toBeLessThan(2_000);
+            const memoryPeakBytes = Math.max(...memorySamples);
+            const memoryBaselineBytes = memorySamples[0]!;
+            const memoryPeakDeltaBytes = memoryPeakBytes - memoryBaselineBytes;
+            expect(memorySamples.length).toBeGreaterThan(5);
+            expect(memoryPeakDeltaBytes).toBeLessThan(128 * 1024 * 1024);
+            const singleChange = {
+              profile, totalEvents: total,
+              ignoreSourceKey: targetKey,
+              affectedPartition: `${ignoreTarget!.code_session_id}:${ignoreTarget!.kind}`,
+              sourceQueryCount: partitionSourceQueries.length,
+              sourceRowsRead: partitionSourceQueries.reduce((sum, query) => sum + query.rows, 0),
+              oldGroupRowsRead: oldGroupQueries.reduce((sum, query) => sum + query.rows, 0),
+              rewrittenGroupRows: changedAnchors.length,
+              addedGroupRows: addedAnchors.length,
+              lockHoldMs,
+              lockSpansMs: lockSpans.map(round),
+              concurrentWriteLatencyMs,
+              memoryBaselineBytes,
+              memoryPeakBytes,
+              memoryPeakDeltaBytes,
+              memorySamples: memorySamples.length,
+              queryCount: appliedQueries.length,
+            };
+            console.log(`[S13][SINGLE-CHANGE] ${JSON.stringify(singleChange)}`);
+
             const record = {
               profile, totalEvents: total, recentEvents: recentCount, pendingEvents: pendingCount,
               expectedGroups,
@@ -375,6 +497,7 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
               expiryRefreshMs,
               timings,
               plans,
+              singleChange,
             };
             summary.push(record);
             if (process.env.NBOT_S13_PERF_OUT) {

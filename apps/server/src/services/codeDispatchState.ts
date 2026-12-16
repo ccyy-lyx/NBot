@@ -2,7 +2,7 @@ import type { DbContext, DbTx } from '../db/index.js';
 import { ContextExclusionSnapshotSchema, type WorkflowItemId, type WorkflowSkillId } from '@nbot/shared';
 import { contextExclusionError } from '../lib/errors.js';
 import {
-  invalidatePendingAttentionSources, mergeAttentionChanges, recordRunAttention, settlePendingAttention, type AttentionChange,
+  invalidatePendingAttentionSources, recordRunAttention, settlePendingAttention, withAttentionWriteBatch, type AttentionChange,
 } from './codeAttention.js';
 
 const sessionGates = new WeakMap<DbContext, Map<string, Promise<void>>>();
@@ -348,11 +348,13 @@ export async function markCodeDispatchNotCalled(
       [sessionId, clientMsgId, seq, stopEpoch, replaced.active_run_id]
     );
     if (interrupted) {
-      const pending = await invalidatePendingAttentionSources(tx, sessionId, 'offline');
-      const run = await recordRunAttention(tx, sessionId, 'disconnected', {
-        dispatchSeq: replaced.active_dispatch_seq, runId: replaced.active_run_id,
+      const batched = await withAttentionWriteBatch(tx, async () => {
+        await invalidatePendingAttentionSources(tx, sessionId, 'offline');
+        await recordRunAttention(tx, sessionId, 'disconnected', {
+          dispatchSeq: replaced.active_dispatch_seq, runId: replaced.active_run_id,
+        });
       });
-      return mergeAttentionChanges(pending, run);
+      return batched.change;
     }
     return;
   }
@@ -470,11 +472,15 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
   // 撤权会在同一事务级联删除事件，账号版本在整个项目处理结束后统一推进。
   let attention;
   if (!projectsBeingRemoved) {
-    const pending = await settlePendingAttention(tx, sessionId, { approvalIds: abortedApprovalIds, questionIds: closedQuestionIds }, 'source_invalid');
-    const run = !alreadyPending ? await recordRunAttention(tx, sessionId, 'aborted', {
-      dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
-    }) : undefined;
-    attention = mergeAttentionChanges(pending, run);
+    const batched = await withAttentionWriteBatch(tx, async () => {
+      await settlePendingAttention(tx, sessionId, { approvalIds: abortedApprovalIds, questionIds: closedQuestionIds }, 'source_invalid');
+      if (!alreadyPending) {
+        await recordRunAttention(tx, sessionId, 'aborted', {
+          dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+        });
+      }
+    });
+    attention = batched.change;
   }
   return { sessionId, epoch, runId, stopRequestedAt: updated.stop_requested_at, needsAck,
     workerNodeId: slot.worker_node_id, canceledQueue, abortedApprovalIds, closedQuestionIds, attention };
