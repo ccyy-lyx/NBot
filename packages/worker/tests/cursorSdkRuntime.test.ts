@@ -363,6 +363,34 @@ describe('S6 Cursor SDK 运行时：JSONL 子进程契约', () => {
     expect(runtime.childPid).toBeNull();
   });
 
+  it('接收回调只在本轮结构化成功且有实际事件时触发一次，拒绝/取消/空事件/错会话不误确认', async () => {
+    const runtime = makeRuntime();
+    const session = await runtime.openSession(sessionOptions());
+    const sendWith = async (text: string, onAccepted?: () => void | Promise<void>) =>
+      collect(session.send({ text, workflowSkill: 'auto', onAccepted }));
+
+    let accepted = 0;
+    await sendWith('正常确认第一轮', async () => { accepted += 1; });
+    expect(accepted).toBe(1);
+    accepted = 0;
+    await sendWith('正常确认第二轮', async () => { accepted += 1; });
+    expect(accepted).toBe(1);
+
+    for (const mode of ['mock-ok-false', 'mock-cancel-result', 'mock-no-events', 'mock-wrong-session']) {
+      let calls = 0;
+      const events = await sendWith(mode, () => { calls += 1; });
+      expect(calls, mode).toBe(0);
+      expect(events.some((event) => event.kind === 'done' || event.kind === 'error')).toBe(true);
+    }
+
+    let failedCalls = 0;
+    await sendWith('回调失败保持未确认', async () => {
+      failedCalls += 1;
+      throw new Error('模拟回执持久化失败');
+    });
+    expect(failedCalls).toBe(1);
+  });
+
   it('SDK 不可用时回退 cursor-agent CLI，只列模型并说明无法读取档位', async () => {
     const runtime = new CursorSdkRuntime({
       command: process.execPath,

@@ -13,6 +13,10 @@ import {
   type CodingAgentAdapter,
 } from '../src/index.js';
 import { CodexAppServerRuntime } from '../src/runtime/codexAppServerRuntime.js';
+import { CursorSdkRuntime } from '../src/runtime/cursorSdkRuntime.js';
+import { OpenCodeServerRuntime } from '../src/runtime/opencodeServerRuntime.js';
+// @ts-expect-error 测试夹具是无类型声明的 .mjs 文件，仅测试进程内使用
+import { startMockOpenCodeServer } from './fixtures/mockOpenCodeServer.mjs';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const mockCodexAppServer = path.join(testDir, 'fixtures', 'mockCodexAppServer.mjs');
@@ -140,7 +144,7 @@ async function fixture(options: { nativeRuntime?: AgentRuntime } = {}) {
   };
   const run = (input: {
     sessionId: string; clientMsgId: string; dispatchSeq: string; receiptStoreId: string;
-    agentId?: 'codex' | 'agy'; runtimeKind?: 'codex-app-server' | 'acp'; workflowSkill?: string;
+    agentId?: string; runtimeKind?: string; workflowSkill?: string;
     workflowMode?: string; prompt?: string; contextExclusion?: unknown; handoffSummary?: string; sessionRef?: string;
   }) => send('code.run_turn', {
     sessionId: input.sessionId,
@@ -431,6 +435,86 @@ describe('Worker 排除送达与不安全通道阻断', () => {
       await h.close();
     }
   }, 30_000);
+
+  it('默认 auto 保留内置入口并排除项目路径提示时最终字节有效、零项目指令且仓库字节不变', async () => {
+    const h = await fixture();
+    try {
+      const hello = await h.startWorker();
+      const receiptStoreId = String(hello.payload.receiptStoreId);
+      const repoBefore = await fs.readFile(path.join(h.repo, 'AGENTS.md'));
+      h.run({ sessionId: 'auto-entry', clientMsgId: 'auto-entry', dispatchSeq: '1', receiptStoreId,
+        workflowSkill: 'auto', workflowMode: 'nbot', prompt: '保留我的原始用户指令',
+        contextExclusion: snapshot({ once: ['project.hint:agents'] }) });
+      await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1), { timeout: 30_000 });
+      const finalInput = h.nativeSends[0]!;
+      expect(finalInput).toContain('【内置入口：门禁与双通道分流规范】');
+      expect(finalInput).toContain('零污染铁律');
+      expect(finalInput).toContain('【主人原始任务指令】');
+      expect(finalInput).toContain('保留我的原始用户指令');
+      expect(finalInput).not.toContain('AGENTS.md');
+      expect(finalInput).not.toContain('摘自内置');
+      const delivered = await h.waitFor('code.context.delivery', (payload) => payload.clientMsgId === 'auto-entry');
+      expect(delivered.payload).toMatchObject({
+        delivery: { state: 'delivered', effectiveExcludedIds: ['project.hint:agents'], reason: null },
+        readEvidence: [expect.objectContaining({ itemId: 'builtin.entry', purpose: 'injection' })],
+      });
+      expect((delivered.payload.delivery as { includedIds: string[] }).includedIds).toContain('builtin.entry');
+      const repoAfter = await fs.readFile(path.join(h.repo, 'AGENTS.md'));
+      expect(repoAfter.equals(repoBefore)).toBe(true);
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  it('真实 Cursor 与 OpenCode 适配器仅在明确接收本轮后写送达，拒绝/失败保持 unknown', async () => {
+    const cursorRuntime = new CursorSdkRuntime({
+      workerScript: path.join(testDir, 'fixtures', 'mockCursorSdkWorker.mjs'),
+    });
+    const cursorFixture = await fixture({ nativeRuntime: cursorRuntime });
+    try {
+      const hello = await cursorFixture.startWorker();
+      const receiptStoreId = String(hello.payload.receiptStoreId);
+      const exclusion = snapshot({ once: ['builtin.skill:wf-execute'] });
+      cursorFixture.run({ sessionId: 'cursor-ok', clientMsgId: 'cursor-ok', dispatchSeq: '1', receiptStoreId,
+        agentId: 'cursor', runtimeKind: 'cursor-sdk', workflowSkill: 'wf-execute', contextExclusion: exclusion });
+      const delivered = await cursorFixture.waitFor('code.context.delivery',
+        (payload) => payload.clientMsgId === 'cursor-ok');
+      expect(delivered.payload).toMatchObject({
+        delivery: { state: 'delivered', effectiveExcludedIds: ['builtin.skill:wf-execute'], reason: null },
+      });
+      await vi.waitFor(() => expect(cursorFixture.terminalFor('cursor-ok')).toBeDefined(), { timeout: 30_000 });
+
+      cursorFixture.run({ sessionId: 'cursor-reject', clientMsgId: 'cursor-reject', dispatchSeq: '1', receiptStoreId,
+        agentId: 'cursor', runtimeKind: 'cursor-sdk', workflowSkill: 'wf-execute', prompt: 'mock-ok-false',
+        contextExclusion: exclusion });
+      await vi.waitFor(() => expect(cursorFixture.terminalFor('cursor-reject')).toBeDefined(), { timeout: 30_000 });
+      expect(cursorFixture.deliveryFor('cursor-reject')).toBeUndefined();
+    } finally {
+      await cursorFixture.close();
+      await cursorRuntime.close();
+    }
+
+    const opencodeMock = await startMockOpenCodeServer() as { url: string; close(): Promise<void> };
+    const opencodeRuntime = new OpenCodeServerRuntime({ baseUrl: opencodeMock.url });
+    const opencodeFixture = await fixture({ nativeRuntime: opencodeRuntime });
+    try {
+      const hello = await opencodeFixture.startWorker();
+      const receiptStoreId = String(hello.payload.receiptStoreId);
+      opencodeFixture.run({ sessionId: 'opencode-ok', clientMsgId: 'opencode-ok', dispatchSeq: '1', receiptStoreId,
+        agentId: 'opencode', runtimeKind: 'opencode-server', workflowSkill: 'wf-execute',
+        contextExclusion: snapshot({ once: ['builtin.skill:wf-execute'] }) });
+      const delivered = await opencodeFixture.waitFor('code.context.delivery',
+        (payload) => payload.clientMsgId === 'opencode-ok');
+      expect(delivered.payload).toMatchObject({
+        delivery: { state: 'delivered', effectiveExcludedIds: ['builtin.skill:wf-execute'], reason: null },
+      });
+      await vi.waitFor(() => expect(opencodeFixture.terminalFor('opencode-ok')).toBeDefined(), { timeout: 30_000 });
+    } finally {
+      await opencodeFixture.close();
+      await opencodeRuntime.close();
+      await opencodeMock.close();
+    }
+  }, 60_000);
 
   it('真实 Codex 能力返回后启动报错不送达，真实成功仅确认一次且断线后补证不重跑', async () => {
     const failing = new CodexAppServerRuntime({

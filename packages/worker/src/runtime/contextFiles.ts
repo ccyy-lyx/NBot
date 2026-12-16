@@ -252,10 +252,59 @@ function parseRetentionConstraint(line: string): { constraint: ClaimConstraint |
   return { constraint: { kind: 'exact', days }, uncertain: false };
 }
 
-function logObjectOf(line: string): string {
-  if (/审计日志|audit\s*(?:logs?|trails?)/i.test(line)) return 'audit_log';
-  if (/访问日志|access\s*logs?/i.test(line)) return 'access_log';
-  return 'log';
+type LogObject = 'audit_log' | 'access_log' | 'log';
+
+/** 日志对象短语允许出现的命令/否定/量词等非修饰词；长词在前避免被短词截断。 */
+const LOG_PREFIX_NOISE_ZH = /(?:不允许|不可以|不得|不要|不能|不可|不应|不准|不许|严禁|禁止|必须|应当|应该|务必|需要|均须|均需|一律|始终|总是|仍然|同时|并且|保留|留存|保存|清理|删除|清除|销毁|记录|所有|全部|任何|一切|各类|各种|每个|每一个|这些|那些|这个|那个|对于|关于|均|都|需|要|的|将|把|对|在|中|内|里|并|且|该|此)/g;
+const LOG_PREFIX_NOISE_EN = /\b(?:do\s+not|don't|does\s+not|must\s+not|should\s+not|shall\s+not|cannot|can't|never|always|must|should|shall|required|require|requires|need|needs|keep|kept|retain|retained|retaining|preserve|preserved|preserving|save|saved|saving|purge|purged|purging|delete|deleted|deleting|remove|removed|removing|record|recorded|all|any|every|each|the|a|an|this|that|these|those|our|its|is|are|was|were|be|been|being|to|do|does|did|not|no|without|can|will|would|may|might|it|they|we|you)\b/gi;
+const LOG_AFTER_ZH = /^(?:保留|保存|留存|清理|删除|清除|销毁|必须|应当|应该|务必|需要|需|要|严禁|禁止|不得|不要|不能|不允许|不可|不应|不准|不许|至少|最少|不低于|不少于|最多|至多|不超过|不高于|恰好|正好|精确|均|都|一律|始终|总是|等|的|在|于|中|内|里|记录|由|按|被|可|可以)/;
+const LOG_AFTER_EN = new Set([
+  'must', 'should', 'shall', 'are', 'is', 'was', 'were', 'will', 'would', 'can',
+  'cannot', "can't", 'do', 'does', 'did', 'not', 'never', 'to', 'be', 'been',
+  'retained', 'kept', 'preserved', 'purged', 'deleted', 'removed', 'for', 'by',
+  'in', 'on', 'with', 'from', 'that', 'which', 'when', 'if', 'unless', 'only',
+]);
+
+/**
+ * 解析日志对象短语：仅确认无修饰泛指日志、审计日志、访问日志。
+ * 未知修饰、多对象、范围/条件不明或更长词包裹均返回 null，由上层记为部分未检查。
+ */
+function logObjectOf(line: string): { object: LogObject; certain: boolean } | null {
+  const matches = [...line.matchAll(/日志|\blogs?\b/gi)];
+  if (matches.length !== 1) return null;
+  const match = matches[0]!;
+  const token = match[0];
+  const index = match.index ?? 0;
+  const separators = ['，', ',', '。', '；', ';', '：', ':', '！', '!', '？', '?'];
+  let clauseStart = 0;
+  for (const separator of separators) {
+    const position = line.lastIndexOf(separator, Math.max(index - 1, 0));
+    if (position >= 0 && position < index && position + 1 > clauseStart) clauseStart = position + 1;
+  }
+  let clauseEnd = line.length;
+  for (const separator of separators) {
+    const position = line.indexOf(separator, index + token.length);
+    if (position >= 0 && position < clauseEnd) clauseEnd = position;
+  }
+  const before = line.slice(clauseStart, index);
+  const rest = line.slice(index + token.length, clauseEnd).trimStart();
+  if (token === '日志') {
+    if (/^[A-Za-z]/.test(rest)) return null;
+    if (/^[\u4e00-\u9fff]/.test(rest) && !LOG_AFTER_ZH.test(rest)) return null;
+  } else {
+    if (/^[\u4e00-\u9fff]/.test(rest)) return null;
+    const nextWord = /^([A-Za-z]+)/.exec(rest)?.[1]?.toLowerCase();
+    if (nextWord && !LOG_AFTER_EN.has(nextWord)) return null;
+  }
+  const remaining = before
+    .replace(LOG_PREFIX_NOISE_ZH, ' ')
+    .replace(LOG_PREFIX_NOISE_EN, ' ')
+    .replace(/[\s"'`()[\]{}<>:：,，。；;!?！？/\\|_-]+/g, '')
+    .toLowerCase();
+  if (!remaining) return { object: 'log', certain: true };
+  if (remaining === '审计' || remaining === 'audit') return { object: 'audit_log', certain: true };
+  if (remaining === '访问' || remaining === 'access') return { object: 'access_log', certain: true };
+  return null;
 }
 
 function logPolarityOf(line: string): boolean {
@@ -274,9 +323,10 @@ const sameConstraint = (left: Claim['constraint'], right: Claim['constraint']) =
 const claimKey = (claim: Claim) => JSON.stringify([claim.topic, claim.object, claim.range, claim.polarity, claim.constraint]);
 
 /** 只识别有明确断言的条目。主题对应固定对象，限定条件、上下限或未识别语法一律保守略过。 */
-function parseClaims(body: string): { claims: Claim[]; unknown: boolean } {
+function parseClaims(body: string): { claims: Claim[]; unknown: boolean; unknownScope: boolean } {
   const claims: Claim[] = [];
   let unknown = false;
+  let unknownScope = false;
   let fence = false;
   for (const raw of body.split(/\r?\n/)) {
     const line = raw.trim().replace(/^(?:[-*+]\s+|\d+\.\s+)/, '').replaceAll('**', '');
@@ -289,27 +339,46 @@ function parseClaims(body: string): { claims: Claim[]; unknown: boolean } {
       continue;
     }
     const candidates = topics.filter(([, pattern]) => pattern.test(line));
-    const [topic] = candidates[0] ?? [];
-    const conditional = /\b(?:unless|except|only|if|when)\b|仅限|除非|如果|特定|某些|部分|若干|视情况|视场景|一般情况下|目录下|\*\*\/|`[^`]*[/\\][^`]*`/i.test(line);
-    if (topic === 'log_retention' && /(?:审计日志|访问日志|audit\s*logs?|access\s*logs?)/i.test(line) && /\b(?:all|any)\b|所有|全部/i.test(line)) {
-      // 全量限定仍由下方固定范围 all 表达，不因关键字 all 误判。
+    if (!candidates.length) {
+      unknown = true;
+      continue;
     }
+    if (candidates.length > 1) {
+      // 一行命中多个主题时无法证明各断言的独立范围，整体保守略过。
+      unknown = true;
+      if (candidates.some(([candidate]) => candidate === 'log_retention')) unknownScope = true;
+      continue;
+    }
+    const [topic] = candidates[0]!;
+    const conditional = /\b(?:unless|except|only|if|when)\b|仅限|除非|如果|特定|某些|部分|若干|视情况|视场景|一般情况下|目录下|\*\*\/|`[^`]*[/\\][^`]*`/i.test(line);
     const retention = topic === 'log_retention' ? parseRetentionConstraint(line) : { constraint: null, uncertain: false };
-    if (!topic || line.length > 240 || conditional || retention.uncertain ||
+    if (line.length > 240 || conditional || retention.uncertain ||
         (!required.test(line) && !forbidden.test(line)) ||
         (topic === 'precommit_check' && !/检查|验证|测试|\b(?:checks?|tests?|lint|typecheck)\b/i.test(line))) {
       unknown = true;
       continue;
     }
-    // 日志对象区分审计、访问和泛指；删除/禁止保留属于相反断言。
+    // 日志对象区分无修饰泛指、审计与访问；未知修饰或多对象不得退化为泛指日志。
+    let object: string;
+    if (topic === 'precommit_check') {
+      object = /\b(?:lint|typecheck)\b|类型检查|格式检查|测试|\btests?\b/i.exec(line)?.[0].toLowerCase() ?? topic;
+    } else if (topic === 'log_retention') {
+      const parsedObject = logObjectOf(line);
+      if (!parsedObject) {
+        unknown = true;
+        unknownScope = true;
+        continue;
+      }
+      object = parsedObject.object;
+    } else {
+      object = topic;
+    }
+    // 删除/禁止保留属于相反断言。
     const polarity = topic === 'log_retention' ? logPolarityOf(line) : !forbidden.test(line);
-    const object = topic === 'precommit_check'
-      ? /\b(?:lint|typecheck)\b|类型检查|格式检查|测试|\btests?\b/i.exec(line)?.[0].toLowerCase() ?? topic
-      : topic === 'log_retention' ? logObjectOf(line) : topic;
     const claim: Claim = { topic, object, range: 'all', polarity, constraint: retention.constraint };
     if (!claims.some((item) => claimKey(item) === claimKey(claim))) claims.push(claim);
   }
-  return { claims, unknown };
+  return { claims, unknown, unknownScope };
 }
 
 /** 助手专有文件仅在相应助手使用。未确认 frontmatter 范围时只报告文件。 */
@@ -654,8 +723,8 @@ export async function scanSessionContext(
       rule.scope = metadata.scope;
       if (metadata.scope === 'unknown') skip('unknown_scope', relativePath);
       if (!metadata.applicable) continue;
-      const { claims, unknown } = parseClaims(metadata.body);
-      if (unknown) skip('unsupported_format', relativePath);
+      const { claims, unknown, unknownScope } = parseClaims(metadata.body);
+      if (unknown) skip(unknownScope ? 'unknown_scope' : 'unsupported_format', relativePath);
       rules.push({ rule, claims });
     } catch (error) {
       verifiedPaths.delete(relativePath);

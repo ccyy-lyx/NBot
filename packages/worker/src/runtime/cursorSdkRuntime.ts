@@ -9,6 +9,7 @@ import {
   spawn,
   type ChildProcessWithoutNullStreams,
 } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -305,6 +306,12 @@ interface TurnContext {
   sawText: boolean;
   /** 本轮是否已出现 error 事件，避免重复补错 */
   sawError: boolean;
+  /** 本轮是否收到过子进程的实际事件（纯状态/能力帧不算接收证据） */
+  sawEvidence: boolean;
+  /** 原轮次被取消后即使迟到 ok 结果也不得确认送达 */
+  cancelled: boolean;
+  /** 固定接收回调仅允许触发一次 */
+  acceptedNotified: boolean;
 }
 
 /** 把子进程原始通知映射为统一 AgentEvent */
@@ -656,18 +663,33 @@ class CursorSdkSession implements AgentSession {
       approvalReqIds: new Set<string>(),
       sawText: false,
       sawError: false,
+      sawEvidence: false,
+      cancelled: false,
+      acceptedNotified: false,
     };
     this.activeTurn = context;
     const abortHandler = (): void => {
       void this.cancel();
     };
     input.signal?.addEventListener('abort', abortHandler, { once: true });
+    const requestId = randomUUID();
+    const notifyAccepted = async (): Promise<void> => {
+      // 固定回调只对当前轮次触发一次；失败保持 unknown，由原派发身份补证。
+      if (context.acceptedNotified) return;
+      context.acceptedNotified = true;
+      try {
+        await input.onAccepted?.();
+      } catch {
+        // 保持未确认送达，不影响本轮收尾。
+      }
+    };
 
     const promptPromise = this.runtime
       .request(
         'session.prompt',
         {
           sessionId: this.externalRef,
+          requestId,
           text: input.text,
           attachments: input.attachments ?? [],
           workflowSkill: input.workflowSkill,
@@ -676,7 +698,21 @@ class CursorSdkSession implements AgentSession {
         },
         undefined
       )
-      .then((): RuntimeError | null => {
+      .then(async (result: unknown): Promise<RuntimeError | null> => {
+        // 只有结构化 ok:true、绑定本轮身份且本轮确实收到事件时才确认接收。
+        const record = isJsonObject(result) ? result : null;
+        const boundToTurn = record !== null &&
+          record.ok === true &&
+          record.cancelled !== true &&
+          record.accepted !== false &&
+          record.error === undefined &&
+          (record.requestId === undefined || record.requestId === requestId) &&
+          (record.sessionId === undefined || record.sessionId === this.externalRef) &&
+          !context.cancelled &&
+          !input.signal?.aborted &&
+          this.activeTurn === context &&
+          context.sawEvidence;
+        if (boundToTurn) await notifyAccepted();
         // 只有思考没有正文时补一条明确错误，避免把思考当最终答复
         if (!context.sawText && !context.sawError && !queue.isFinished()) {
           queue.push(
@@ -786,6 +822,7 @@ class CursorSdkSession implements AgentSession {
       // 子进程已退出时取消失败可忽略，下面仍会收尾本地流
     }
     const context = this.activeTurn;
+    if (context) context.cancelled = true;
     if (context && !context.queue.isFinished()) {
       context.queue.push(
         normalizeAgentEvent(
@@ -857,6 +894,9 @@ class CursorSdkSession implements AgentSession {
     const mapped = mapCursorNotification(type, rawEvent, context.runId);
     if (mapped.kind === 'text' && mapped.content?.trim()) context.sawText = true;
     if (mapped.kind === 'error') context.sawError = true;
+    if (mapped.kind !== 'status' && mapped.kind !== 'usage' && mapped.kind !== 'capability_update') {
+      context.sawEvidence = true;
+    }
     context.queue.push(mapped);
     if (type === 'done') context.queue.finish();
   }

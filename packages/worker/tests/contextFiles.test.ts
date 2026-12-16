@@ -399,6 +399,49 @@ describe('A8 保守规则关系识别', () => {
     expect(duplicates[0]).toMatchObject({ kind: 'duplicate', basis: 'same_requirement' });
   });
 
+  it('未知日志修饰与多对象标记 unknown_scope，纯泛指肯定与否定仍可冲突', async () => {
+    const unknownLogs = await scanFiles({
+      'AGENTS.md': '- 必须保留应用日志\n',
+      '.agents/rules/error.md': '- 严禁保留错误日志\n',
+    });
+    expect(unknownLogs.relations.filter((relation) => relation.topic === 'log_retention')).toEqual([]);
+    expect(unknownLogs.coverage).toBe('partial');
+    expect(unknownLogs.skipped).toEqual(expect.arrayContaining([
+      { relativePath: 'AGENTS.md', reason: 'unknown_scope' },
+      { relativePath: '.agents/rules/error.md', reason: 'unknown_scope' },
+    ]));
+
+    const multiObject = await scanFiles({ 'AGENTS.md': '- 审计日志与错误日志必须保留\n' });
+    expect(multiObject.coverage).toBe('partial');
+    expect(multiObject.skipped).toContainEqual({ relativePath: 'AGENTS.md', reason: 'unknown_scope' });
+    expect(multiObject.relations.filter((relation) => relation.topic === 'log_retention')).toEqual([]);
+
+    const englishUnknown = await scanFiles({ 'AGENTS.md': '- security audit logs must be retained\n' });
+    expect(englishUnknown.coverage).toBe('partial');
+    expect(englishUnknown.skipped).toContainEqual({ relativePath: 'AGENTS.md', reason: 'unknown_scope' });
+    expect(englishUnknown.relations.filter((relation) => relation.topic === 'log_retention')).toEqual([]);
+
+    const mixed = await scanFiles({ 'AGENTS.md': '- 必须保留日志并运行提交前检查\n' });
+    expect(mixed.coverage).toBe('partial');
+    expect(mixed.relations.filter((relation) => relation.topic === 'log_retention')).toEqual([]);
+
+    const pureGeneric = await scanFiles({
+      'AGENTS.md': '- 保留所有日志\n',
+      '.agents/rules/no-log.md': '- 禁止保留日志\n',
+    });
+    expect(pureGeneric.coverage).toBe('complete');
+    const conflicts = pureGeneric.relations.filter((relation) => relation.topic === 'log_retention');
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]).toMatchObject({ kind: 'possible_conflict', basis: 'external_priority_unverified' });
+
+    const specificSeparate = await scanFiles({
+      'AGENTS.md': '- 审计日志必须保留 7 天\n',
+      '.agents/rules/access.md': '- 访问日志必须保留 7 天\n',
+    });
+    expect(specificSeparate.coverage).toBe('complete');
+    expect(specificSeparate.relations.filter((relation) => relation.topic === 'log_retention')).toEqual([]);
+  });
+
   it('范围不明、仅上下限与泛指对具体对象均保守标记部分未检查', async () => {
     const unknownRange = await scanFiles({ 'AGENTS.md': '- 某些服务必须保留审计日志 7 天\n' });
     expect(unknownRange.coverage).toBe('partial');

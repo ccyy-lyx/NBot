@@ -212,6 +212,30 @@ it('M3-A/C 真实扫描分清三种关系和时点，换端、离线和 Hub 重�
   });
 }, 60_000);
 
+it('M3-A 未知日志对象只记部分未检查，经 Hub 缓存回读不产生错误冲突', async () => {
+  await withContextFixture(async (f) => {
+    const url = await f.session();
+    await writeFile(path.join(f.repo, 'AGENTS.md'), '- 必须保留应用日志\n');
+    await writeFile(path.join(f.repo, 'CLAUDE.md'), '- 严禁保留错误日志\n');
+    const fresh = await f.read(url, true);
+    expect(fresh.snapshot?.coverage).toBe('partial');
+    expect(fresh.snapshot?.relations.filter((relation) => relation.topic === 'log_retention')).toEqual([]);
+    expect(fresh.snapshot?.skipped).toEqual(expect.arrayContaining([
+      { relativePath: 'AGENTS.md', reason: 'unknown_scope' },
+      { relativePath: 'CLAUDE.md', reason: 'unknown_scope' },
+    ]));
+    await f.restart();
+    const cached = await f.read(url);
+    expect(cached).toMatchObject({ source: 'cache', workerState: 'offline' });
+    expect(cached.snapshot?.coverage).toBe('partial');
+    expect(cached.snapshot?.relations.filter((relation) => relation.topic === 'log_retention')).toEqual([]);
+    expect(cached.snapshot?.skipped).toEqual(expect.arrayContaining([
+      { relativePath: 'AGENTS.md', reason: 'unknown_scope' },
+      { relativePath: 'CLAUDE.md', reason: 'unknown_scope' },
+    ]));
+  });
+}, 60_000);
+
 it('扫描遵守 worktree、链接和预算，并在范围或授权变化后隔离旧缓存', async () => {
   await withContextFixture(async (f) => {
     const url = await f.session();

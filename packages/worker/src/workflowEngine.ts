@@ -444,7 +444,7 @@ export function buildWorkflowWrappedPrompt(params: {
       fragments.push({
         ids: [autoEntryId],
         role: 'builtin',
-        text: ['', '【入口门禁与双通道分流规范（摘自内置 AGENTS.md）】', filtered.slice(0, 2600)].join('\n'),
+        text: ['', '【内置入口：门禁与双通道分流规范】', filtered.slice(0, 2600)].join('\n'),
       });
       includedIds.push(autoEntryId);
       readEvidence.push({ itemId: autoEntryId, at: now, purpose: 'injection' });
@@ -518,7 +518,7 @@ export function verifyWorkflowWrappedExclusions(
       return 'EXCLUDED_SKILL_TITLE_REMAINS';
     }
     if (params.workflowSkill === 'auto' && excluded.has('builtin.entry') &&
-        (wrapped.finalPrompt.includes('【入口门禁与双通道分流规范') || wrapped.finalPrompt.includes('当前选用技能：auto'))) {
+        (wrapped.finalPrompt.includes('【内置入口：门禁与双通道分流规范】') || wrapped.finalPrompt.includes('当前选用技能：auto'))) {
       return 'EXCLUDED_ENTRY_REMAINS';
     }
   }

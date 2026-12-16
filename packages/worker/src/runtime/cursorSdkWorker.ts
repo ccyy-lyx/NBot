@@ -456,12 +456,13 @@ async function askApproval(
   };
 }
 
+/** 返回 SDK 是否为本次输入提供了本轮实际处理证据；对象或空流单独不算证据。 */
 async function runSdkPrompt(
   session: WorkerSession,
   turn: TurnState,
   text: string,
   params: JsonObject
-): Promise<void> {
+): Promise<boolean> {
   const agent = session.agent;
   const send = agent.send ?? agent.prompt ?? agent.chat;
   if (typeof send !== 'function') {
@@ -480,32 +481,39 @@ async function runSdkPrompt(
     systemContext: readString(params.systemContext) ?? null,
     model: modelSelection ?? session.model ?? undefined,
   });
+  let accepted = false;
   if (isAsyncIterable(output)) {
     for await (const item of output) {
       if (turn.cancelled || !sessions.has(session.id)) break;
+      accepted = true;
       await translateSdkItem(session, item);
     }
-    return;
+    return accepted;
   }
   if (isJsonObject(output) && typeof output.stream === 'function') {
     // SDK 1.5.x: agent.send() 返回 Run；用 run.stream() 消费实时事件
     const stream = output.stream as SdkFunction;
     for await (const item of stream.call(output) as AsyncIterable<unknown>) {
       if (turn.cancelled || !sessions.has(session.id)) break;
+      accepted = true;
       await translateSdkItem(session, item);
     }
     if (typeof output.wait === 'function') {
       const wait = output.wait as SdkFunction;
       await Promise.resolve(wait.call(output)).catch(() => undefined);
     }
-    return;
+    return accepted;
   }
-  // 非流式兼容：字符串或单条结构化结果；事件可能已通过 session.event 先行推送
+  // 非流式兼容：非空字符串可作本轮输出证据；结构化单对象可能只是能力/状态帧，不足以确认接收。
   if (typeof output === 'string') {
-    if (output) emitEvent(session, 'text', { content: output });
-  } else if (isJsonObject(output)) {
-    await translateSdkItem(session, output);
+    if (output) {
+      emitEvent(session, 'text', { content: output });
+      return true;
+    }
+    return false;
   }
+  if (isJsonObject(output)) await translateSdkItem(session, output);
+  return false;
 }
 
 async function handleInitialize(): Promise<JsonObject> {
@@ -643,21 +651,34 @@ async function handleSessionPrompt(params: JsonObject): Promise<JsonObject> {
     );
   }
   const text = readString(params.text) ?? '';
+  const requestId = readString(params.requestId);
   const turn: TurnState = { id: ++turnSeq, cancelled: false };
   session.currentTurn = turn;
   session.history.push(text);
+  const binding = {
+    sessionId: session.id,
+    turnId: turn.id,
+    ...(requestId ? { requestId } : {}),
+  };
   try {
-    await runSdkPrompt(session, turn, text, params);
-    if (turn.cancelled) {
-      emitEvent(session, 'done', { content: '本轮已取消', cancelled: true });
-      return { cancelled: true };
+    const accepted = await runSdkPrompt(session, turn, text, params);
+    if (turn.cancelled || session.currentTurn !== turn || sessions.get(sessionId) !== session) {
+      if (!turn.cancelled) emitEvent(session, 'error', { content: 'Cursor 会话本轮已失效' });
+      else emitEvent(session, 'done', { content: '本轮已取消', cancelled: true });
+      return { cancelled: true, ...binding };
+    }
+    if (!accepted) {
+      const message = 'Cursor SDK 未提供本轮接收证据，送达保持未确认';
+      emitEvent(session, 'error', { content: message });
+      emitEvent(session, 'done', { content: '本轮未确认接收' });
+      return { ok: false, error: message, ...binding };
     }
     emitEvent(session, 'done', { content: '本轮完成' });
-    return { ok: true };
+    return { ok: true, ...binding };
   } catch (error) {
     emitEvent(session, 'error', { content: errorMessage(error) });
     emitEvent(session, 'done', { content: '本轮失败' });
-    return { ok: false, error: errorMessage(error) };
+    return { ok: false, error: errorMessage(error), ...binding };
   } finally {
     if (session.currentTurn === turn) session.currentTurn = null;
   }
