@@ -548,6 +548,9 @@ export async function createApp(
   workerHub.hooks.onCodeDispatchInterrupted = async (sessionId) => {
     await subagentOrchestrator.onSessionDispatchInterrupted(sessionId);
   };
+  workerHub.hooks.onContextBlockedSubagent = async (runId) => {
+    await subagentOrchestrator.onBlockedProofRun(runId);
+  };
   workerHub.hooks.onWorkerOnline = async () => {
     await retryCodeDispatchStops(dbContext, workerHub);
     await workerHub.replayPendingCodeTerminals();

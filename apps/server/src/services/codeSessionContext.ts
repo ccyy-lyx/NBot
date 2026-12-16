@@ -1,19 +1,19 @@
 /** 会话规则透视，统一负责范围计算、脱敏快照读写与刷新代际。 */
 import { createHash, createHmac } from 'node:crypto';
-import path from 'node:path';
 import {
-  CodeAgentIdSchema, CodeWorkflowModeSchema, CONTEXT_PROJECT_HINTS, CONTEXT_SCAN_LIMITS, ContextDeliverySchema,
-  ContextExclusionIdsSchema, ContextExclusionSnapshotSchema, ContextExclusionUpdateSchema, ContextFailureSchema, ContextReadEvidenceSchema,
-  ContextScanResponseSchema, ContextScanSummarySchema, WorkflowSkillIdSchema,
-  type CodeSessionContext, type ContextDeliveryDto, type ContextExclusionReq, type ContextExclusionSnapshot, type ContextFailure,
-  type ContextPrefs, type ContextReadEvidence, type ContextScanRequest, type ContextScanSummary, type WorkflowItemId, type WorkflowSkillId,
+  CodeAgentIdSchema, CodeWorkflowModeSchema, CONTEXT_PROJECT_HINTS, CONTEXT_SCAN_LIMITS, ContextBlockedProofSchema,
+  ContextDeliverySchema, ContextExclusionIdsSchema, ContextExclusionSnapshotSchema, ContextExclusionUpdateSchema,
+  ContextFailureSchema, ContextReadEvidenceSchema, ContextScanResponseSchema, ContextScanSummarySchema, WorkflowSkillIdSchema,
+  type CodeSessionContext, type ContextBlockedProof, type ContextDeliveryDto, type ContextExclusionReq,
+  type ContextExclusionSnapshot, type ContextFailure, type ContextPrefs, type ContextReadEvidence, type ContextScanRequest,
+  type ContextScanSummary, type WorkflowItemId, type WorkflowSkillId,
 } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError, authRevokedError, contextExclusionError } from '../lib/errors.js';
 import type { AuthenticatedUser } from './authService.js';
 import { applicableExclusionIds, codeStopEpoch, lockCodeDispatchSlot, withCodeSessionDispatch, type CodeDispatchConnection, type CodeDispatchSlot } from './codeDispatchState.js';
 import { resolveSessionWorkdir } from './codeTurnContext.js';
-import type { WorkerHub } from '../ws/workerHub.js';
+import type { OccupancyConnection, WorkerHub } from '../ws/workerHub.js';
 
 type ContextScope = Omit<ContextScanRequest, 'v' | 'scanGeneration'> & {
   settingsKey: string;
@@ -69,48 +69,61 @@ export async function loadContextScope(tx: DbTx, sessionId: string, secret: stri
     archived: Boolean(row.archived_at) };
 }
 
-function normalizeStorageDirectory(value: string): string {
-  const raw = value.trim();
-  if (!raw) return '';
-  // 只做格式等价归一（分隔符/尾斜杠/Windows 大小写），不读取 Hub 本机目录内容。
-  if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\')) {
-    return path.win32.resolve(raw).replace(/\\+$/, '').toLowerCase();
-  }
-  const posix = path.posix.resolve(raw.replaceAll('\\', '/'));
-  return posix.length > 1 ? posix.replace(/\/+$/, '') : posix;
-}
-
-function sameStorageDirectory(left: string, right: string): boolean {
-  const a = normalizeStorageDirectory(left);
-  const b = normalizeStorageDirectory(right);
-  return Boolean(a && b && a === b);
+function sameOccupancyConnection(left: OccupancyConnection, right: OccupancyConnection): boolean {
+  return left.identity === right.identity && left.nodeId === right.nodeId && left.installId === right.installId &&
+    left.authorizationGeneration === right.authorizationGeneration && left.ready === right.ready &&
+    left.authorizedDirs.length === right.authorizedDirs.length &&
+    left.authorizedDirs.every((dir, index) => dir === right.authorizedDirs[index]);
 }
 
 /**
- * 仅当权威记录证明另一在线安装当前确实持有/使用同一项目（已登记项目归属或该连接确认的授权工作区身份）时拒绝。
- * 所属安装离线且无其他安装占用同一项目时允许保存偏好与版本化离线排队，实际派发仍由终检限制所属连接。
+ * 仅当权威记录证明另一在线安装占用同一项目 ID 时拒绝。
+ * 不再用本地路径字符串猜测跨机共享工作区；共享网络盘物理身份协议留后续独立设计。
+ * 所属安装离线或其他安装同名本地路径均允许保存偏好与版本化离线排队，实际派发仍由终检限制所属连接。
  */
-export async function assertNoForeignProjectOccupancy(tx: DbTx, worker: WorkerHub, sessionId: string): Promise<void> {
-  if (!worker.isOnline()) return;
-  const activeNodeId = worker.getActiveNodeId();
-  if (!activeNodeId) return;
-  const [row] = await tx.query<{ worker_node_id: string; abs_path: string; worktree_path: string | null; worktree_status: string | null }>(
-    `SELECT p.worker_node_id, p.abs_path, s.worktree_path, s.worktree_status
-       FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id WHERE s.id=$1`, [sessionId]);
-  if (!row || activeNodeId === row.worker_node_id) return;
-  const targets = [row.abs_path];
-  if (row.worktree_path && row.worktree_status && !['none', 'removed', 'failed'].includes(row.worktree_status)) {
-    targets.push(row.worktree_path);
+export async function assertNoForeignProjectOccupancy(
+  tx: DbTx, worker: Pick<WorkerHub, 'captureOccupancyConnection'>, sessionId: string
+): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    // 同步捕获一份不可变连接快照；DB 查询只用该快照的节点，await 后核对仍为同一代际。
+    const snapshot = worker.captureOccupancyConnection();
+    if (!snapshot) return;
+    const [row] = await tx.query<{
+      project_id: string; worker_node_id: string; abs_path: string; worktree_path: string | null; worktree_status: string | null;
+    }>(
+      `SELECT s.project_id, p.worker_node_id, p.abs_path, s.worktree_path, s.worktree_status
+         FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id WHERE s.id=$1`, [sessionId]);
+    if (!row) return;
+    let occupied = false;
+    if (row.worker_node_id !== snapshot.nodeId) {
+      // 仅接受带节点身份与项目 ID 的权威运行记录；不同 node 下同路径不作为占用证据。
+      const [evidence] = await tx.query<{ occupied: boolean }>(
+        `SELECT (
+            EXISTS (SELECT 1 FROM code_permission_rules r
+                     WHERE r.worker_node_id=$1 AND r.project_id=$2 AND r.revoked_at IS NULL)
+            OR EXISTS (SELECT 1 FROM code_session_context_cache c JOIN code_sessions s2 ON s2.id=c.code_session_id
+                        WHERE c.worker_node_id=$1 AND s2.project_id=$2)
+            OR EXISTS (SELECT 1 FROM code_turn_runs tr JOIN code_sessions s3 ON s3.id=tr.code_session_id
+                        WHERE tr.worker_node_id=$1 AND s3.project_id=$2)
+            OR EXISTS (SELECT 1 FROM code_event_artifacts a
+                        JOIN code_session_events e ON e.code_session_id=a.code_session_id AND e.event_id=a.event_id
+                        JOIN code_sessions s4 ON s4.id=e.code_session_id
+                        WHERE a.worker_node_id=$1 AND s4.project_id=$2)
+           ) AS occupied`, [snapshot.nodeId, row.project_id]);
+      occupied = Boolean(evidence?.occupied);
+    }
+    const current = worker.captureOccupancyConnection();
+    if (!current || !sameOccupancyConnection(snapshot, current)) continue;
+    // 连接尚未完成授权同步时不据此裁决占用，短暂换线后重取同一身份快照。
+    if (!snapshot.ready) continue;
+    if (occupied) throw contextExclusionError('WORKER_INSTALL_MISMATCH');
+    return;
   }
-  const reported = typeof worker.getActiveAuthorizedDirs === 'function' ? worker.getActiveAuthorizedDirs() : [];
-  if (reported.some((dir) => targets.some((target) => sameStorageDirectory(dir, target)))) {
-    throw contextExclusionError('WORKER_INSTALL_MISMATCH');
-  }
-  const registered = await tx.query<{ abs_path: string }>(
-    'SELECT abs_path FROM authorized_projects WHERE worker_node_id=$1', [activeNodeId]);
-  if (registered.some((project) => targets.some((target) => sameStorageDirectory(project.abs_path, target)))) {
-    throw contextExclusionError('WORKER_INSTALL_MISMATCH');
-  }
+  throw new AppError({
+    statusCode: 409, code: 'WORKER_OFFLINE',
+    message: 'Worker connection changed during occupancy check',
+    userMessage: '主力电脑连接正在变化，请稍后重试',
+  });
 }
 
 async function readCache(tx: DbTx, sessionId: string): Promise<CachedContext | undefined> {
@@ -132,6 +145,16 @@ function prefsOf(row: { context_prefs_revision?: string | number | null; context
 export function readContextDelivery(value: unknown): ContextDeliveryDto | undefined {
   const result = ContextDeliverySchema.safeParse(value);
   return result.success ? result.data : undefined;
+}
+
+/** 校验持久化记录里的“未交外部助手”证明；旧记录缺证明或 reason 不一致一律视为无效。 */
+export function storedBlockedContextProof(raw: unknown): ContextBlockedProof | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.state !== 'blocked' || !readContextDelivery(raw)) return null;
+  const proof = ContextBlockedProofSchema.safeParse(record.notSubmittedToAssistant);
+  if (!proof.success || proof.data.reason !== record.reason) return null;
+  return proof.data;
 }
 
 export function contextExclusionIds(snapshot: ContextExclusionSnapshot | null | undefined): WorkflowItemId[] {

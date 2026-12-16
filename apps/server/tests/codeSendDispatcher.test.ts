@@ -366,20 +366,19 @@ describe('B2-5 Hub 队列自动派活', () => {
     }
   });
 
-  it('同一账本下超期重领仅换租约并保留原轮次', async () => {
+  it('同一账本下超期重领只发原收据查询，绝不重发运行帧', async () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm1', 1);
       expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('dispatched');
       const originalSlot = await sessionSlot(fixture);
       expect(originalSlot).toMatchObject({ status: 'running', active_dispatch_seq: '1', active_dispatch_client_msg_id: 'm1' });
-      const original = fixture.sent[0].payload;
       expect(await expireLease(fixture)).toEqual({ retried: 1, sent: 0, canceled: 0, dispatched: 1 });
       expect(fixture.sent).toHaveLength(2);
-      expect(fixture.sent[1]).toMatchObject({ type: 'code.run_turn', payload: {
+      expect(fixture.sent[1]).toMatchObject({ type: 'code.queue_receipt_probe', payload: {
         clientMsgId: 'm1', dispatchSeq: '1', receiptStoreId: fixture.receiptStoreId,
       } });
-      expect(fixture.sent[1].payload.leaseToken).not.toBe(original.leaseToken);
+      expect(fixture.runCalls).toEqual(['m1']);
       expect(await sessionSlot(fixture)).toEqual(originalSlot);
       const queued = await queueRow(fixture, 'm1');
       expect(queued.status).toBe('sending');
@@ -389,20 +388,21 @@ describe('B2-5 Hub 队列自动派活', () => {
     }
   });
 
-  it('重试耗尽后取消并写入会话系统提示', async () => {
+  it('收据查询超期后取消并写入会话系统提示', async () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm1', 1);
       expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('dispatched');
       expect(await expireLease(fixture)).toMatchObject({ retried: 1, dispatched: 1 });
-      expect(await expireLease(fixture)).toMatchObject({ retried: 1, dispatched: 1 });
       await enqueue(fixture, 'next', 2);
       expect(await expireLease(fixture)).toEqual({ retried: 0, sent: 0, canceled: 1, dispatched: 0 });
-      expect(fixture.runCalls).toEqual(['m1', 'm1', 'm1']);
-      expect(fixture.sent.at(-1)).toMatchObject({ type: 'code.abort_session', payload: { stopEpoch: '1' } });
+      expect(fixture.runCalls).toEqual(['m1']);
+      expect(fixture.sent.find(({ type }) => type === 'code.abort_session')).toMatchObject({
+        type: 'code.abort_session', payload: { stopEpoch: '1' },
+      });
       const queued = await queueRow(fixture, 'm1');
       expect(queued.status).toBe('canceled');
-      expect(queued.error).toContain('排队任务派发超时');
+      expect(queued.error).toContain('执行结果未知');
       expect(await sessionSlot(fixture)).toMatchObject({ status: 'aborted', stop_epoch: '1', stop_ack_epoch: '0' });
       expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('blocked');
       expect((await queueRow(fixture, 'next')).status).toBe('queued');
@@ -413,7 +413,7 @@ describe('B2-5 Hub 队列自动派活', () => {
           WHERE code_session_id = $1 AND sender_type = 'system'`,
         [fixture.sessionId]
       );
-      expect(messages[0]?.content).toContain('排队任务派发超时');
+      expect(messages.some(({ content }) => content.includes('执行结果未知'))).toBe(true);
     } finally {
       await fixture.bundle.close();
     }
@@ -644,22 +644,22 @@ describe('B2-5 Hub 队列自动派活', () => {
     }
   });
 
-  it('未知传输结果按租约有界补发 3 次后停止并保留原世代', async () => {
+  it('未知传输结果只查原收据，查询超期后停止并保留原世代', async () => {
     const fixture = await createFixture();
     try {
       await enqueue(fixture, 'm-fail', 1);
       fixture.setFail(true);
       expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('failed');
-      expect(await expireLease(fixture)).toMatchObject({ retried: 1, canceled: 0 });
-      expect(await expireLease(fixture)).toMatchObject({ retried: 1, canceled: 0 });
+      expect(await expireLease(fixture)).toMatchObject({ retried: 1, canceled: 0, dispatched: 1 });
       expect(await expireLease(fixture)).toMatchObject({ retried: 0, canceled: 1 });
       const queued = await queueRow(fixture, 'm-fail');
       expect(queued.status).toBe('canceled');
-      expect(Number(queued.attempts)).toBe(3);
-      expect(queued.error).toContain('排队任务派发超时');
-      expect(await sessionSlot(fixture)).toMatchObject({ status: 'aborted', active_dispatch_seq: '1',
-        active_dispatch_client_msg_id: 'm-fail', stop_epoch: '1', stop_ack_epoch: '0' });
-      expect(fixture.runCalls).toEqual(['m-fail', 'm-fail', 'm-fail']);
+      expect(Number(queued.attempts)).toBe(2);
+      expect(queued.error).toContain('执行结果未知');
+      expect(await sessionSlot(fixture)).toMatchObject({ status: 'aborted',
+        active_dispatch_seq: '1', active_dispatch_client_msg_id: 'm-fail', stop_epoch: '1', stop_ack_epoch: '0' });
+      expect(fixture.runCalls).toEqual(['m-fail']);
+      expect(fixture.sent.filter(({ type }) => type === 'code.queue_receipt_probe')).toHaveLength(1);
       expect(await fixture.dispatcher.dispatchNext(fixture.sessionId)).toBe('blocked');
     } finally {
       await fixture.bundle.close();

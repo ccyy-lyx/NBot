@@ -53,6 +53,7 @@ export interface CodeDispatchFrame {
 
 interface CodeDispatchTransport {
   isOnline(): boolean;
+  isRunDispatchReady?(): boolean;
   getActiveNodeId?(): string | null;
   captureCodeDispatchConnection?(): CodeDispatchConnection | null;
   captureCodeControlConnection?(): CodeDispatchConnection | null;
@@ -66,7 +67,15 @@ export function sendToCapturedWorker(
   worker: CodeDispatchTransport, connection: CodeDispatchConnection, frame: CodeDispatchFrame
 ): boolean {
   if (worker.sendToCapturedWorker) return worker.sendToCapturedWorker(connection, frame);
-  if (captureCodeDispatchConnection(worker)?.identity !== connection.identity) return false;
+  // 先同步序列化，再复核对齐同一连接身份；运行帧额外复核运行门，控制帧/收据探针沿用控制语义。
+  JSON.stringify({ type: frame.type, payload: frame.payload });
+  const isRun = frame.type === 'code.run_turn';
+  const current = isRun ? captureCodeDispatchConnection(worker) : captureCodeControlConnection(worker);
+  if (!current || current.identity !== connection.identity || current.nodeId !== connection.nodeId ||
+      (current.installId ?? null) !== (connection.installId ?? null) ||
+      current.receiptStoreId !== connection.receiptStoreId ||
+      (current.contextProtocol ?? null) !== (connection.contextProtocol ?? null) ||
+      (isRun && worker.isRunDispatchReady && !worker.isRunDispatchReady())) return false;
   worker.sendToWorker(frame.type, frame.payload);
   return true;
 }
@@ -223,12 +232,13 @@ export interface CodeDispatchInput extends Record<string, unknown> {
   dispatch_close_reason: string | null;
   dispatch_changed_at: Date | string | null;
   context_exclusion_snapshot?: unknown;
+  context_delivery?: unknown;
 }
 
 export async function readCodeDispatchInput(tx: DbTx, sessionId: string, clientMsgId: string): Promise<CodeDispatchInput | undefined> {
   const [input] = await tx.query<CodeDispatchInput>(
     `SELECT dispatch_seq, dispatch_stop_epoch, dispatch_reservation_id, dispatch_run_id, dispatch_transport_state,
-            dispatch_receipt_store_id, dispatch_close_reason, dispatch_changed_at, context_exclusion_snapshot
+            dispatch_receipt_store_id, dispatch_close_reason, dispatch_changed_at, context_exclusion_snapshot, context_delivery
        FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE`, [sessionId, clientMsgId]
   );
   return input;

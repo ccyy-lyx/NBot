@@ -111,7 +111,88 @@ async function makeFixture(home: string, cleanup: Array<() => Promise<unknown> |
     return response.json().data;
   };
   const runs = () => frames.filter(({ type, method }) => type === 'code.run_turn' || method === 'code.recovery.resume');
-  return { hub, repo, request, scope, session, familyToken, runs, disconnect, connect, client, frames, sendFrame, receiptStoreId };
+  const getWorkerSocket = () => worker;
+  const getServerWorkerSocket = () => hub.workerHub as unknown as {
+    socket: WebSocket | null;
+  } & WebSocket;
+  const setAuthorizationPending = (pending: boolean) => {
+    const internal = hub.workerHub as unknown as {
+      socket: WebSocket | null; authorizationPendingSockets: WeakSet<WebSocket>;
+    };
+    if (!internal.socket) return;
+    if (pending) internal.authorizationPendingSockets.add(internal.socket);
+    else internal.authorizationPendingSockets.delete(internal.socket);
+  };
+  return { hub, repo, request, scope, session, familyToken, runs, disconnect, connect, client, frames, sendFrame,
+    receiptStoreId, installId, getWorkerSocket, getServerWorkerSocket, setAuthorizationPending };
+}
+
+/** 在发布事务提交返回后、调用方发帧前同步执行注入动作。 */
+async function injectAfterPublish(
+  f: Awaited<ReturnType<typeof makeFixture>>, clientMsgId: string, action: () => void | Promise<void>
+) {
+  const original = f.hub.dbContext.withTransaction.bind(f.hub.dbContext);
+  let armed = true;
+  let triggered = false;
+  const spy = vi.spyOn(f.hub.dbContext, 'withTransaction').mockImplementation(async (work) => {
+    let published = false;
+    const result = await original((tx) => work({
+      ...tx,
+      async query<R extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]) {
+        const rows = await tx.query<R>(sql, params);
+        if (armed && typeof sql === 'string' && sql.includes("dispatch_transport_state = 'call_pending'") &&
+            typeof params?.[1] === 'string' && params[1] === clientMsgId) published = true;
+        return rows;
+      },
+    }));
+    if (armed && published) {
+      armed = false;
+      triggered = true;
+      await action();
+    }
+    return result;
+  });
+  return { spy, triggered: () => triggered };
+}
+
+async function prepareSubagentRun(
+  f: Awaited<ReturnType<typeof makeFixture>>, awaited = true
+) {
+  const parent = await f.session();
+  const child = await f.session();
+  const scope = await f.scope(child.base, false);
+  const put = await f.request('PUT', `${child.base}/context/exclusions`, {
+    scopeKey: scope.scopeKey, expectedRevision: '0', sessionExcludedIds: ['builtin.general'],
+  });
+  expect(put.statusCode, put.body).toBe(200);
+  await f.hub.dbContext.query(
+    'UPDATE code_sessions SET parent_session_id=$2,root_session_id=$2 WHERE id=$1', [child.id, parent.id]
+  );
+  await f.hub.dbContext.query(
+    "UPDATE code_sessions SET status='waiting_subagent' WHERE id=$1", [parent.id]
+  );
+  const [run] = await f.hub.dbContext.query<{ id: string; title: string; prompt: string }>(
+    `INSERT INTO code_subagent_runs (parent_session_id, child_session_id, title, prompt, awaited, permission_mode,
+        writable, idempotency_key)
+     VALUES ($1, $2, '阻断子任务', '执行前阻断', $3, 'readonly', FALSE, $4) RETURNING id, title, prompt`,
+    [parent.id, child.id, awaited, randomUUID()]
+  );
+  const dispatched = await f.hub.subagentOrchestrator.dispatchReadyChildren(parent.id);
+  expect(dispatched).toBe(1);
+  const runClientMsgId = `subagent-run:${run.id}`;
+  await vi.waitFor(() => expect(f.runs().filter(
+    (frame) => frame.type === 'code.run_turn' && frame.payload?.sessionId === child.id
+  )).toHaveLength(1));
+  const frame = f.runs().find(
+    (item) => item.type === 'code.run_turn' && item.payload?.sessionId === child.id
+  )!;
+  const payload = frame.payload!;
+  const [input] = await f.hub.dbContext.query<{ context_exclusion_snapshot: { scopeKey: string } }>(
+    'SELECT context_exclusion_snapshot FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2',
+    [child.id, runClientMsgId]
+  );
+  return { parent, child, run, runClientMsgId, payload, dispatchSeq: String(payload.dispatchSeq),
+    workerRunId: randomUUID(), scopeKey: input.context_exclusion_snapshot.scopeKey };
 }
 
 it('M3-B 在会话锁内替换偏好，两个相同版本的请求只有一个成功', async () => {
@@ -321,11 +402,15 @@ it('A7 离线偏好与版本化排队按同一项目实际占用判断，所属�
     )).toEqual([{ context_exclusion_snapshot: { v: 1, scopeKey,
       onceExcludedIds: ['project.hint:agents'], sessionExcludedIds: ['builtin.general'] } }]);
 
-    // ③ 另一安装登记了指向同一物理目录的项目（路径别名）并确认持有该工作区：拒绝偏好与排队。
-    const occupied = await f.request('POST', '/api/v1/code/projects', {
-      name: 'Occupied alias', absPath: `${f.repo}${path.sep}`,
-    });
-    expect(occupied.statusCode, occupied.body).toBe(201);
+    // ③ 权威记录确实把当前在线外来安装绑定到同一项目 ID 时，仍拒绝偏好与版本化排队。
+    const foreignNodeId = f.hub.workerHub.getActiveNodeId();
+    expect(foreignNodeId).toBeTruthy();
+    const [cacheOwner] = await f.hub.dbContext.query<{ worker_node_id: string }>(
+      'SELECT worker_node_id FROM code_session_context_cache WHERE code_session_id=$1', [id]
+    );
+    expect(cacheOwner?.worker_node_id).toBeTruthy();
+    await f.hub.dbContext.query('UPDATE code_session_context_cache SET worker_node_id=$2 WHERE code_session_id=$1',
+      [id, foreignNodeId]);
     const blockedPref = await f.request('PUT', `${base}/context/exclusions`, {
       scopeKey, expectedRevision: '2', sessionExcludedIds: ['project.hint:agents'],
     });
@@ -337,6 +422,8 @@ it('A7 离线偏好与版本化排队按同一项目实际占用判断，所属�
     });
     expect(blockedQueue.statusCode).toBe(409);
     expect(blockedQueue.json().error.code).toBe('WORKER_INSTALL_MISMATCH');
+    await f.hub.dbContext.query('UPDATE code_session_context_cache SET worker_node_id=$2 WHERE code_session_id=$1',
+      [id, cacheOwner!.worker_node_id]);
 
     // 所属安装重新上线后，队首版本化离线任务按原冻结快照正常派发。
     await f.disconnect();
@@ -1058,3 +1145,751 @@ it('M3-B 空 JSON 历史快照不拦截父子追问，非空与损坏快照仍�
     expect(await hasPendingChildFollowup(f.hub.dbContext, parent.id)).toBe(true);
   });
 }, 30_000);
+
+it('R2-1 同步授权屏障覆盖直发、队列与自动子任务，零运行帧且不扣重试', async () => {
+  await withFixture(async (f) => {
+    // ① 直发：发布事务提交后同一 socket 进入授权待同步，send 门禁同步复核失败。
+    const direct = await f.session();
+    const directMsgId = randomUUID();
+    let directHit = false;
+    const directInject = await injectAfterPublish(f, directMsgId, () => {
+      directHit = true;
+      f.setAuthorizationPending(true);
+    });
+    let directResponse: Awaited<ReturnType<typeof f.request>>;
+    try {
+      directResponse = await f.request('POST', `${direct.base}/messages`, {
+        content: '直发授权屏障', clientMsgId: directMsgId,
+      });
+    } finally {
+      directInject.spy.mockRestore();
+    }
+    expect(directHit).toBe(true);
+    expect(directResponse.statusCode).toBe(409);
+    expect(f.runs().filter((frame) => frame.payload?.clientMsgId === directMsgId)).toEqual([]);
+    expect(await f.hub.dbContext.query(
+      `SELECT dispatch_transport_state, dispatch_close_reason, dispatch_seq IS NOT NULL AS has_seq
+         FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [direct.id, directMsgId]
+    )).toEqual([{ dispatch_transport_state: 'not_called', dispatch_close_reason: 'canceled', has_seq: true }]);
+    f.setAuthorizationPending(false);
+
+    // ② 队列：同 socket 待同步时返还租约与重试额度，不发送运行帧。
+    const queued = await f.session();
+    const scanned = await f.scope(queued.base);
+    const queueMsgId = randomUUID();
+    const queueInput = { clientMsgId: queueMsgId, content: '队列授权屏障', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey: scanned.scopeKey, prefsRevision: '0', onceExcludedIds: ['builtin.skill:wf-execute'] } };
+    let queueHit = false;
+    const queueInject = await injectAfterPublish(f, queueMsgId, () => {
+      queueHit = true;
+      f.setAuthorizationPending(true);
+    });
+    let queueResponse: Awaited<ReturnType<typeof f.request>>;
+    try {
+      queueResponse = await f.request('POST', `${queued.base}/send-queue`, queueInput);
+    } finally {
+      queueInject.spy.mockRestore();
+    }
+    expect(queueHit).toBe(true);
+    expect(queueResponse.statusCode, queueResponse.body).toBe(201);
+    expect(f.runs().filter((frame) => frame.payload?.clientMsgId === queueMsgId)).toEqual([]);
+    expect(await f.hub.dbContext.query(
+      `SELECT status, attempts, lease_token, lease_mode FROM code_send_queue
+        WHERE code_session_id=$1 AND client_msg_id=$2`, [queued.id, queueMsgId]
+    )).toEqual([{ status: 'queued', attempts: 0, lease_token: null, lease_mode: null }]);
+    expect(await f.hub.dbContext.query(
+      `SELECT dispatch_transport_state, dispatch_close_reason, dispatch_seq IS NOT NULL AS has_seq,
+              context_exclusion_snapshot->'onceExcludedIds' AS once_ids
+         FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [queued.id, queueMsgId]
+    )).toEqual([{ dispatch_transport_state: 'not_called', dispatch_close_reason: null, has_seq: true,
+      once_ids: ['builtin.skill:wf-execute'] }]);
+    f.setAuthorizationPending(false);
+
+    // ③ 自动子任务：同 socket 待同步时保留原输入与冻结快照，不扣发运行帧。
+    const parent = await f.session();
+    const child = await f.session();
+    const childScope = await f.scope(child.base, false);
+    expect((await f.request('PUT', `${child.base}/context/exclusions`, {
+      scopeKey: childScope.scopeKey, expectedRevision: '0', sessionExcludedIds: ['builtin.general'],
+    })).statusCode).toBe(200);
+    await f.hub.dbContext.query(
+      'UPDATE code_sessions SET parent_session_id=$2,root_session_id=$2 WHERE id=$1', [child.id, parent.id]
+    );
+    const [run] = await f.hub.dbContext.query<{ id: string }>(
+      `INSERT INTO code_subagent_runs (parent_session_id, child_session_id, title, prompt, idempotency_key)
+       VALUES ($1, $2, '授权屏障子任务', '子任务授权屏障', $3) RETURNING id`,
+      [parent.id, child.id, randomUUID()]
+    );
+    const runClientMsgId = `subagent-run:${run.id}`;
+    let subHit = false;
+    const subInject = await injectAfterPublish(f, runClientMsgId, () => {
+      subHit = true;
+      f.setAuthorizationPending(true);
+    });
+    let dispatched = -1;
+    try {
+      dispatched = await f.hub.subagentOrchestrator.dispatchReadyChildren(parent.id);
+    } finally {
+      subInject.spy.mockRestore();
+    }
+    expect(subHit).toBe(true);
+    expect(dispatched).toBe(0);
+    expect(f.runs().filter((frame) => frame.payload?.sessionId === child.id)).toEqual([]);
+    expect(await f.hub.dbContext.query(
+      `SELECT content, dispatch_transport_state, dispatch_close_reason, context_exclusion_snapshot
+         FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [child.id, runClientMsgId]
+    )).toEqual([{ content: '子任务授权屏障', dispatch_transport_state: 'not_called', dispatch_close_reason: null,
+      context_exclusion_snapshot: { v: 1, scopeKey: childScope.scopeKey, onceExcludedIds: [],
+        sessionExcludedIds: ['builtin.general'] } }]);
+    expect(await f.hub.dbContext.query(
+      'SELECT status, error_reason FROM code_subagent_runs WHERE id=$1', [run.id]
+    )).toEqual([{ status: 'queued', error_reason: 'WORKER_OFFLINE_BEFORE_SEND' }]);
+    f.setAuthorizationPending(false);
+  });
+}, 60_000);
+
+it('R2-1 已调用丢回执并换目录后保持未知与零新运行帧，迟到原身份回执和流可对账', async () => {
+  await withFixture(async (f) => {
+    const prepareQueue = async (label: string) => {
+      const session = await f.session();
+      const scanned = await f.scope(session.base);
+      const msgId = randomUUID();
+      const input = { clientMsgId: msgId, content: `${label}任务`, workflowSkill: 'wf-execute',
+        contextExclusion: { scopeKey: scanned.scopeKey, prefsRevision: '0', onceExcludedIds: ['builtin.skill:wf-execute'] } };
+      const queued = await f.request('POST', `${session.base}/send-queue`, input);
+      expect(queued.statusCode, queued.body).toBe(201);
+      await vi.waitFor(() => expect(f.runs().filter(
+        (frame) => frame.type === 'code.run_turn' && frame.payload?.clientMsgId === msgId
+      )).toHaveLength(1));
+      const frame = f.runs().find(
+        (item) => item.type === 'code.run_turn' && item.payload?.clientMsgId === msgId
+      )!;
+      const switched = path.join(f.repo, `switched-${label}`);
+      await mkdir(switched, { recursive: true });
+      await f.hub.dbContext.query(
+        "UPDATE code_sessions SET worktree_path=$2, worktree_status='ready' WHERE id=$1", [session.id, switched]
+      );
+      await f.hub.codeSendDispatcher.reconcileSweep(Date.now() + 120_000);
+      expect(f.runs().filter((frame) => frame.type === 'code.run_turn' && frame.payload?.clientMsgId === msgId))
+        .toHaveLength(1);
+      await vi.waitFor(() => expect(f.frames.some((frame) => frame.type === 'code.queue_receipt_probe' &&
+        frame.payload?.clientMsgId === msgId)).toBe(true));
+      const [queue] = await f.hub.dbContext.query<{
+        status: string; lease_mode: string | null; attempts: number; context_delivery: { state: string; reason: string | null };
+      }>(
+        `SELECT status, lease_mode, attempts, context_delivery FROM code_send_queue
+          WHERE code_session_id=$1 AND client_msg_id=$2`, [session.id, msgId]
+      );
+      expect(queue).toMatchObject({ status: 'sending', lease_mode: 'receipt', context_delivery: { state: 'unknown', reason: null } });
+      expect(queue?.context_delivery.state).not.toBe('blocked');
+      const [message] = await f.hub.dbContext.query<{ context_delivery: { state: string } }>(
+        'SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2',
+        [session.id, msgId]
+      );
+      expect(message?.context_delivery.state).toBe('unknown');
+      return { session, msgId, input, frame };
+    };
+
+    // 同身份原收据迟到可对账；错收据/错代际不得消费租约。
+    const first = await prepareQueue('ack');
+    const payload = first.frame.payload!;
+    const wrongStore = randomUUID();
+    f.sendFrame('code.queue_ack', { sessionId: first.session.id, clientMsgId: first.msgId, runId: randomUUID(),
+      dispatchSeq: String(payload.dispatchSeq), leaseToken: String(payload.leaseToken), receiptStoreId: wrongStore });
+    f.sendFrame('code.queue_ack', { sessionId: first.session.id, clientMsgId: first.msgId, runId: randomUUID(),
+      dispatchSeq: '999', leaseToken: String(payload.leaseToken), receiptStoreId: f.receiptStoreId });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await f.hub.dbContext.query(
+      'SELECT status, run_id FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2',
+      [first.session.id, first.msgId]
+    )).toEqual([{ status: 'sending', run_id: null }]);
+    const lateRunId = randomUUID();
+    f.sendFrame('code.queue_ack', { sessionId: first.session.id, clientMsgId: first.msgId, runId: lateRunId,
+      dispatchSeq: String(payload.dispatchSeq), leaseToken: String(payload.leaseToken), receiptStoreId: f.receiptStoreId });
+    await vi.waitFor(async () => {
+      expect(await f.hub.dbContext.query(
+        'SELECT status, run_id FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2',
+        [first.session.id, first.msgId]
+      )).toEqual([{ status: 'sent', run_id: lateRunId }]);
+    });
+    expect(await f.request('GET', `${first.session.base}/context/deliveries/${first.msgId}`).then((r) => r.json().data.state))
+      .toBe('unknown');
+
+    // 原代际流式终态迟到可结清，不产生新运行帧，也不把未知改写成已送达。
+    const second = await prepareQueue('stream');
+    const streamPayload = second.frame.payload!;
+    const streamRunId = randomUUID();
+    const streamResponse = await f.request('GET', `${second.session.base}/context/deliveries/${second.msgId}`);
+    expect(streamResponse.statusCode).toBe(200);
+    f.sendFrame('code.stream', { sessionId: second.session.id, clientMsgId: second.msgId,
+      dispatchSeq: String(streamPayload.dispatchSeq), runId: streamRunId, eventId: 'late-original-done',
+      kind: 'done', content: '原代际迟到正文' });
+    await vi.waitFor(async () => {
+      expect(await f.hub.dbContext.query(
+        `SELECT q.status AS queue_status, r.status AS run_status, s.status AS session_status
+           FROM code_send_queue q JOIN code_sessions s ON s.id=q.code_session_id
+           JOIN code_turn_runs r ON r.code_session_id=s.id AND r.run_id=$3
+          WHERE q.code_session_id=$1 AND q.client_msg_id=$2`, [second.session.id, second.msgId, streamRunId]
+      )).toEqual([{ queue_status: 'sent', run_status: 'done', session_status: 'idle' }]);
+    });
+    expect(f.runs().filter((frame) => frame.type === 'code.run_turn' && frame.payload?.clientMsgId === second.msgId))
+      .toHaveLength(1);
+    expect((await f.request('GET', `${second.session.base}/context/deliveries/${second.msgId}`)).json().data.state)
+      .toBe('unknown');
+
+    // 已用证明取消的条目绝不因迟到回执或原代际流复活。
+    const third = await prepareQueue('canceled');
+    const thirdPayload = third.frame.payload!;
+    const thirdRunId = randomUUID();
+    const [thirdInput] = await f.hub.dbContext.query<{ context_exclusion_snapshot: { scopeKey: string } }>(
+      'SELECT context_exclusion_snapshot FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2',
+      [third.session.id, third.msgId]
+    );
+    f.sendFrame('code.context.delivery', {
+      v: 1, sessionId: third.session.id, clientMsgId: third.msgId, runId: thirdRunId,
+      dispatchSeq: String(thirdPayload.dispatchSeq), receiptStoreId: f.receiptStoreId,
+      scopeKey: thirdInput.context_exclusion_snapshot.scopeKey,
+      delivery: { clientMsgId: third.msgId, state: 'blocked', effectiveExcludedIds: ['builtin.skill:wf-execute'],
+        includedIds: [], deliveredAt: null, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' },
+      readEvidence: [], notSubmittedToAssistant: { v: 1, notSubmittedToAssistant: true,
+        reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' },
+    });
+    await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+      "SELECT status FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2", [third.session.id, third.msgId]
+    )).toEqual([{ status: 'queued' }]));
+    const [item] = await f.hub.dbContext.query<{ id: string }>(
+      'SELECT id FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2', [third.session.id, third.msgId]
+    );
+    expect((await f.request('DELETE', `${third.session.base}/send-queue/${item.id}`)).json().data.deleted).toBe(true);
+    f.sendFrame('code.queue_ack', { sessionId: third.session.id, clientMsgId: third.msgId, runId: randomUUID(),
+      dispatchSeq: String(thirdPayload.dispatchSeq), leaseToken: String(thirdPayload.leaseToken),
+      receiptStoreId: f.receiptStoreId });
+    f.sendFrame('code.stream', { sessionId: third.session.id, clientMsgId: third.msgId,
+      dispatchSeq: String(thirdPayload.dispatchSeq), runId: randomUUID(), eventId: 'canceled-late-done',
+      kind: 'done', content: '取消后迟到正文' });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(await f.hub.dbContext.query(
+      `SELECT q.status AS queue_status, q.context_delivery->>'state' AS delivery_state
+         FROM code_send_queue q WHERE q.code_session_id=$1 AND q.client_msg_id=$2`, [third.session.id, third.msgId]
+    )).toEqual([{ queue_status: 'canceled', delivery_state: 'cancelled' }]);
+  });
+}, 120_000);
+
+it('R2-1 传输发送抛错保持 call_pending 待对账，不进入 not_called', async () => {
+  await withFixture(async (f) => {
+    const session = await f.session();
+    const serverSocket = f.getServerWorkerSocket();
+    expect(serverSocket.socket).toBeTruthy();
+    const ws = serverSocket.socket!;
+    const originalSend = ws.send.bind(ws);
+    (ws as unknown as { send: (data: unknown, ...args: unknown[]) => void }).send = (data, ...args) => {
+      if (String(data).includes('"type":"code.run_turn"')) throw new Error('fixture transport failed');
+      return (originalSend as (...inner: unknown[]) => void)(data, ...args);
+    };
+    try {
+      const directMsgId = randomUUID();
+      const direct = await f.request('POST', `${session.base}/messages`, {
+        content: '直发抛错', clientMsgId: directMsgId,
+      });
+      expect(direct.statusCode).toBe(500);
+      expect(f.runs().filter((frame) => frame.payload?.clientMsgId === directMsgId)).toEqual([]);
+      expect(await f.hub.dbContext.query(
+        `SELECT dispatch_transport_state, dispatch_close_reason, dispatch_seq::text AS seq
+           FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [session.id, directMsgId]
+      )).toEqual([{ dispatch_transport_state: 'call_pending', dispatch_close_reason: null, seq: '1' }]);
+
+      const queueSession = await f.session();
+      const queueMsgId = randomUUID();
+      const queued = await f.request('POST', `${queueSession.base}/send-queue`, {
+        content: '队列抛错', clientMsgId: queueMsgId, workflowSkill: 'auto',
+      });
+      expect(queued.statusCode, queued.body).toBe(201);
+      expect(f.runs().filter((frame) => frame.payload?.clientMsgId === queueMsgId)).toEqual([]);
+      expect(await f.hub.dbContext.query(
+        `SELECT status, attempts, lease_transport_state FROM code_send_queue
+          WHERE code_session_id=$1 AND client_msg_id=$2`, [queueSession.id, queueMsgId]
+      )).toEqual([{ status: 'sending', attempts: 1, lease_transport_state: 'call_pending' }]);
+      expect(await f.hub.dbContext.query(
+        `SELECT dispatch_transport_state, dispatch_close_reason FROM code_messages
+          WHERE code_session_id=$1 AND client_msg_id=$2`, [queueSession.id, queueMsgId]
+      )).toEqual([{ dispatch_transport_state: 'call_pending', dispatch_close_reason: null }]);
+    } finally {
+      (ws as unknown as { send: typeof originalSend }).send = originalSend;
+    }
+  });
+}, 60_000);
+
+it('R2-2 首次发帧门禁失败保留原输入与冻结快照，清空偏好后补派仍携带原快照', async () => {
+  await withFixture(async (f) => {
+    const parent = await f.session();
+    const child = await f.session();
+    const childScope = await f.scope(child.base, false);
+    expect((await f.request('PUT', `${child.base}/context/exclusions`, {
+      scopeKey: childScope.scopeKey, expectedRevision: '0', sessionExcludedIds: ['builtin.general'],
+    })).statusCode).toBe(200);
+    await f.hub.dbContext.query(
+      'UPDATE code_sessions SET parent_session_id=$2,root_session_id=$2 WHERE id=$1', [child.id, parent.id]
+    );
+    const [run] = await f.hub.dbContext.query<{ id: string; prompt: string }>(
+      `INSERT INTO code_subagent_runs (parent_session_id, child_session_id, title, prompt, status, awaited,
+          permission_mode, writable, idempotency_key)
+       VALUES ($1, $2, '冻结快照', '保留冻结选择的任务', 'queued', TRUE, 'readonly', FALSE, $3)
+       RETURNING id, prompt`, [parent.id, child.id, randomUUID()]
+    );
+    const runClientMsgId = `subagent-run:${run.id}`;
+    let hit = false;
+    const inject = await injectAfterPublish(f, runClientMsgId, () => {
+      hit = true;
+      f.setAuthorizationPending(true);
+    });
+    let dispatched = -1;
+    try {
+      dispatched = await f.hub.subagentOrchestrator.dispatchReadyChildren(parent.id);
+    } finally {
+      inject.spy.mockRestore();
+    }
+    expect(hit).toBe(true);
+    expect(dispatched).toBe(0);
+    expect(f.runs().filter((frame) => frame.payload?.sessionId === child.id)).toEqual([]);
+    const frozen = { v: 1, scopeKey: childScope.scopeKey, onceExcludedIds: [], sessionExcludedIds: ['builtin.general'] };
+    const selectMessage = () => f.hub.dbContext.query<{
+      id: string; content: string; dispatch_transport_state: string; dispatch_close_reason: string | null;
+      dispatch_seq: string | null; dispatch_stop_epoch: string | null; context_exclusion_snapshot: unknown;
+    }>(
+      `SELECT id, content, dispatch_transport_state, dispatch_close_reason, dispatch_seq::text,
+              dispatch_stop_epoch::text, context_exclusion_snapshot
+         FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [child.id, runClientMsgId]
+    );
+    const [before] = await selectMessage();
+    expect(before).toMatchObject({ content: run.prompt, dispatch_transport_state: 'not_called',
+      dispatch_close_reason: null, context_exclusion_snapshot: frozen });
+    expect(before?.dispatch_seq).not.toBeNull();
+    expect(await f.hub.dbContext.query(
+      'SELECT status, error_reason FROM code_subagent_runs WHERE id=$1', [run.id]
+    )).toEqual([{ status: 'queued', error_reason: 'WORKER_OFFLINE_BEFORE_SEND' }]);
+    f.setAuthorizationPending(false);
+
+    // 正常设置入口清空会话偏好；补派必须复用原消息行的冻结快照与停发水位。
+    const cleared = await f.request('PUT', `${child.base}/context/exclusions`, {
+      scopeKey: childScope.scopeKey, expectedRevision: '1', sessionExcludedIds: [],
+    });
+    expect(cleared.statusCode, cleared.body).toBe(200);
+    expect(await f.hub.subagentOrchestrator.dispatchReadyChildren(parent.id)).toBe(1);
+    await vi.waitFor(() => expect(f.runs().filter(
+      (frame) => frame.type === 'code.run_turn' && frame.payload?.sessionId === child.id
+    )).toHaveLength(1));
+    const sent = f.runs().find((frame) => frame.type === 'code.run_turn' && frame.payload?.sessionId === child.id)!;
+    expect(sent.payload?.clientMsgId).toBe(runClientMsgId);
+    expect(sent.payload?.contextExclusion).toEqual(frozen);
+    const after = await selectMessage();
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ id: before!.id, content: run.prompt, dispatch_seq: before!.dispatch_seq,
+      context_exclusion_snapshot: frozen });
+    expect(await f.hub.dbContext.query(
+      'SELECT status FROM code_subagent_runs WHERE id=$1', [run.id]
+    )).toEqual([{ status: 'running' }]);
+  });
+}, 60_000);
+
+it.each(['cwd', 'stop-epoch', 'watermark'] as const)(
+  'R2-2 自动子任务补派遇停止版本/水位或工作目录变化时零外部调用并明确阻断（%s）',
+  async (scenario) => {
+    await withFixture(async (f) => {
+      const parent = await f.session();
+      const child = await f.session();
+      const childScope = await f.scope(child.base, false);
+      expect((await f.request('PUT', `${child.base}/context/exclusions`, {
+        scopeKey: childScope.scopeKey, expectedRevision: '0', sessionExcludedIds: ['builtin.general'],
+      })).statusCode).toBe(200);
+      await f.hub.dbContext.query(
+        'UPDATE code_sessions SET parent_session_id=$2,root_session_id=$2 WHERE id=$1', [child.id, parent.id]
+      );
+      const [run] = await f.hub.dbContext.query<{ id: string; prompt: string }>(
+        `INSERT INTO code_subagent_runs (parent_session_id, child_session_id, title, prompt, status, awaited,
+            permission_mode, writable, idempotency_key)
+         VALUES ($1, $2, '阻断补派', '阻断测试任务', 'queued', TRUE, 'readonly', FALSE, $3)
+         RETURNING id, prompt`, [parent.id, child.id, randomUUID()]
+      );
+      const runClientMsgId = `subagent-run:${run.id}`;
+      const inject = await injectAfterPublish(f, runClientMsgId, () => { f.setAuthorizationPending(true); });
+      try {
+        expect(await f.hub.subagentOrchestrator.dispatchReadyChildren(parent.id)).toBe(0);
+      } finally {
+        inject.spy.mockRestore();
+      }
+      expect(f.runs().filter((frame) => frame.payload?.sessionId === child.id)).toEqual([]);
+      f.setAuthorizationPending(false);
+      if (scenario === 'cwd') {
+        const switched = path.join(f.repo, 'subagent-switched-dir');
+        await mkdir(switched, { recursive: true });
+        await f.hub.dbContext.query(
+          "UPDATE code_sessions SET worktree_path=$2, worktree_status='ready' WHERE id=$1", [child.id, switched]
+        );
+      } else if (scenario === 'stop-epoch') {
+        await f.hub.dbContext.query(
+          `UPDATE code_sessions SET dispatch_stop_epoch=COALESCE(dispatch_stop_epoch,0)+1,
+             dispatch_stop_ack_epoch=COALESCE(dispatch_stop_epoch,0)+1 WHERE id=$1`, [child.id]
+        );
+      } else {
+        await f.hub.dbContext.query('UPDATE code_sessions SET dispatch_seq=dispatch_seq+1 WHERE id=$1', [child.id]);
+      }
+      expect(await f.hub.subagentOrchestrator.dispatchReadyChildren(parent.id)).toBe(0);
+      expect(f.runs().filter((frame) => frame.payload?.sessionId === child.id)).toEqual([]);
+      const frozen = { v: 1, scopeKey: childScope.scopeKey, onceExcludedIds: [], sessionExcludedIds: ['builtin.general'] };
+      expect(await f.hub.dbContext.query(
+        `SELECT content, context_exclusion_snapshot, context_delivery
+           FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [child.id, runClientMsgId]
+      )).toEqual([{ content: run.prompt, context_exclusion_snapshot: frozen,
+        context_delivery: expect.objectContaining({ state: 'blocked', reason: 'CONTEXT_SCOPE_CHANGED' }) }]);
+      expect(await f.hub.dbContext.query(
+        'SELECT status, error_reason FROM code_subagent_runs WHERE id=$1', [run.id]
+      )).toEqual([{ status: 'queued', error_reason: 'CONTEXT_SCOPE_CHANGED' }]);
+    });
+  }
+);
+
+const blockedProofFrame = (
+  f: Awaited<ReturnType<typeof makeFixture>>,
+  ctx: Awaited<ReturnType<typeof prepareSubagentRun>>,
+  overrides: Record<string, unknown> = {}
+) => ({
+  v: 1, sessionId: ctx.child.id, clientMsgId: ctx.runClientMsgId, runId: ctx.workerRunId,
+  dispatchSeq: ctx.dispatchSeq, receiptStoreId: f.receiptStoreId, scopeKey: ctx.scopeKey,
+  delivery: { clientMsgId: ctx.runClientMsgId, state: 'blocked', effectiveExcludedIds: ['builtin.general'],
+    includedIds: [], deliveredAt: null, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' },
+  readEvidence: [],
+  notSubmittedToAssistant: { v: 1, notSubmittedToAssistant: true, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' },
+  ...overrides,
+});
+
+const sendSubagentAck = (
+  f: Awaited<ReturnType<typeof makeFixture>>, ctx: Awaited<ReturnType<typeof prepareSubagentRun>>
+) => f.sendFrame('code.queue_ack', {
+  sessionId: ctx.child.id, clientMsgId: ctx.runClientMsgId, runId: ctx.workerRunId,
+  dispatchSeq: ctx.dispatchSeq, ...(ctx.payload.leaseToken !== undefined ? { leaseToken: ctx.payload.leaseToken } : {}),
+  receiptStoreId: f.receiptStoreId,
+});
+
+const sendSubagentErrorStream = (
+  f: Awaited<ReturnType<typeof makeFixture>>, ctx: Awaited<ReturnType<typeof prepareSubagentRun>>
+) => f.sendFrame('code.stream', {
+  sessionId: ctx.child.id, clientMsgId: ctx.runClientMsgId, dispatchSeq: ctx.dispatchSeq,
+  runId: ctx.workerRunId, eventId: `blocked-error-${randomUUID()}`, kind: 'error', content: '执行前阻断错误',
+});
+
+const wakeRows = async (f: Awaited<ReturnType<typeof makeFixture>>, parentId: string) =>
+  f.hub.dbContext.query<{ content: string; status: string }>(
+    `SELECT content, status FROM code_send_queue
+      WHERE code_session_id=$1 AND client_msg_id LIKE 'subagent-wake:%'`, [parentId]
+  );
+
+it('R2-3 阻断证明终结 awaited 自动子任务并仅唤醒父会话一次，乱序与重放幂等', async () => {
+  await withFixture(async (f) => {
+    const ctx = await prepareSubagentRun(f);
+    sendSubagentAck(f, ctx);
+    await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+      'SELECT status FROM code_turn_runs WHERE code_session_id=$1 AND run_id=$2', [ctx.child.id, ctx.workerRunId]
+    )).toHaveLength(1));
+    const proof = blockedProofFrame(f, ctx);
+    f.sendFrame('code.context.delivery', proof);
+    await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+      'SELECT status, error_reason, ended_at IS NOT NULL AS ended FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+    )).toEqual([{ status: 'failed', error_reason: 'CONTEXT_EXCLUSION_UNSUPPORTED', ended: true }]));
+    await vi.waitFor(async () => expect(await wakeRows(f, ctx.parent.id)).toHaveLength(1));
+    // 证明之后迟到的 error 流不能改写终态，重复证明不重复唤醒。
+    sendSubagentErrorStream(f, ctx);
+    f.sendFrame('code.context.delivery', proof);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(await wakeRows(f, ctx.parent.id)).toHaveLength(1);
+    expect(await f.hub.dbContext.query(
+      'SELECT status, error_reason FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+    )).toEqual([{ status: 'failed', error_reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' }]);
+    expect(await f.hub.dbContext.query(
+      `SELECT dispatch_close_reason, context_exclusion_snapshot, context_delivery->>'state' AS delivery_state
+         FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [ctx.child.id, ctx.runClientMsgId]
+    )).toEqual([{ dispatch_close_reason: 'blocked',
+      context_exclusion_snapshot: { v: 1, scopeKey: ctx.scopeKey, onceExcludedIds: [], sessionExcludedIds: ['builtin.general'] },
+      delivery_state: 'blocked' }]);
+    expect(await f.hub.dbContext.query(
+      'SELECT status FROM code_sessions WHERE id=$1', [ctx.parent.id]
+    )).not.toEqual([{ status: 'waiting_subagent' }]);
+    expect(f.runs().filter((frame) => frame.type === 'code.run_turn' && frame.payload?.sessionId === ctx.child.id))
+      .toHaveLength(1);
+    expect(f.runs().filter((frame) => frame.type === 'code.run_turn' && frame.payload?.sessionId === ctx.parent.id))
+      .toHaveLength(1);
+  });
+}, 60_000);
+
+it('R2-3 普通 error 先到后被同代际阻断证明精确更正原因并只汇总一次', async () => {
+  await withFixture(async (f) => {
+    const ctx = await prepareSubagentRun(f);
+    sendSubagentAck(f, ctx);
+    await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+      'SELECT status FROM code_turn_runs WHERE code_session_id=$1 AND run_id=$2', [ctx.child.id, ctx.workerRunId]
+    )).toHaveLength(1));
+    sendSubagentErrorStream(f, ctx);
+    await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+      'SELECT status, error_reason FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+    )).toMatchObject([{ status: 'failed' }]));
+    f.sendFrame('code.context.delivery', blockedProofFrame(f, ctx));
+    await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+      'SELECT status, error_reason FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+    )).toEqual([{ status: 'failed', error_reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' }]));
+    await vi.waitFor(async () => expect(await wakeRows(f, ctx.parent.id)).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(await wakeRows(f, ctx.parent.id)).toHaveLength(1);
+    expect(await f.hub.dbContext.query(
+      `SELECT dispatch_close_reason, context_delivery->>'state' AS delivery_state
+         FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2`, [ctx.child.id, ctx.runClientMsgId]
+    )).toEqual([{ dispatch_close_reason: 'blocked', delivery_state: 'blocked' }]);
+    expect(await f.hub.dbContext.query(
+      'SELECT status FROM code_sessions WHERE id=$1', [ctx.parent.id]
+    )).not.toEqual([{ status: 'waiting_subagent' }]);
+  });
+}, 60_000);
+
+it('R2-3 非 awaited 子任务受阻只释放记录不提前唤醒父会话', async () => {
+  await withFixture(async (f) => {
+    const ctx = await prepareSubagentRun(f, false);
+    sendSubagentAck(f, ctx);
+    await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+      'SELECT status FROM code_turn_runs WHERE code_session_id=$1 AND run_id=$2', [ctx.child.id, ctx.workerRunId]
+    )).toHaveLength(1));
+    f.sendFrame('code.context.delivery', blockedProofFrame(f, ctx));
+    await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+      'SELECT status, error_reason, awaited FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+    )).toEqual([{ status: 'failed', error_reason: 'CONTEXT_EXCLUSION_UNSUPPORTED', awaited: false }]));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(await wakeRows(f, ctx.parent.id)).toEqual([]);
+    expect(await f.hub.dbContext.query(
+      `SELECT status, active_dispatch_seq IS NULL AS no_active, active_run_id IS NULL AS no_run
+         FROM code_sessions WHERE id=$1`, [ctx.child.id]
+    )).toEqual([{ status: 'idle', no_active: true, no_run: true }]);
+  });
+}, 60_000);
+
+it.each(['delivered-first', 'forged-proof', 'new-generation', 'parent-stop'] as const)(
+  'R2-3 阻断证明不得覆盖送达、伪造证明、新代际或已停止父会话（%s）',
+  async (scenario) => {
+    await withFixture(async (f) => {
+      const ctx = await prepareSubagentRun(f);
+      sendSubagentAck(f, ctx);
+      await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+        'SELECT status FROM code_turn_runs WHERE code_session_id=$1 AND run_id=$2', [ctx.child.id, ctx.workerRunId]
+      )).toHaveLength(1));
+      if (scenario === 'delivered-first') {
+        f.sendFrame('code.context.delivery', {
+          v: 1, sessionId: ctx.child.id, clientMsgId: ctx.runClientMsgId, runId: ctx.workerRunId,
+          dispatchSeq: ctx.dispatchSeq, receiptStoreId: f.receiptStoreId, scopeKey: ctx.scopeKey,
+          delivery: { clientMsgId: ctx.runClientMsgId, state: 'delivered', effectiveExcludedIds: ['builtin.general'],
+            includedIds: ['builtin.skill:wf-execute'], deliveredAt: new Date().toISOString(), reason: null },
+          readEvidence: [],
+        });
+        await vi.waitFor(async () => expect((await f.request(
+          'GET', `${ctx.child.base}/context/deliveries/${ctx.runClientMsgId}`
+        )).json().data.state).toBe('delivered'));
+        f.sendFrame('code.context.delivery', blockedProofFrame(f, ctx));
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect((await f.request('GET', `${ctx.child.base}/context/deliveries/${ctx.runClientMsgId}`)).json().data.state)
+          .toBe('delivered');
+        expect(await f.hub.dbContext.query(
+          'SELECT status FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+        )).toEqual([{ status: 'running' }]);
+        expect(await wakeRows(f, ctx.parent.id)).toEqual([]);
+      } else if (scenario === 'forged-proof') {
+        const valid = blockedProofFrame(f, ctx);
+        const forged: Array<Record<string, unknown>> = [
+          { receiptStoreId: randomUUID() },
+          { dispatchSeq: '999' },
+          { runId: randomUUID() },
+          { scopeKey: 'a'.repeat(64) },
+          { notSubmittedToAssistant: { v: 2, notSubmittedToAssistant: true, reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' } },
+          { notSubmittedToAssistant: { ...(valid.notSubmittedToAssistant as object), reason: 'CONTEXT_SCOPE_CHANGED' } },
+          { delivery: { ...(valid.delivery as object), effectiveExcludedIds: ['builtin.skill:wf-execute'] } },
+        ];
+        for (const override of forged) {
+          f.sendFrame('code.context.delivery', blockedProofFrame(f, ctx, override));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(await f.hub.dbContext.query(
+          'SELECT status FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+        )).toEqual([{ status: 'running' }]);
+        expect((await f.request('GET', `${ctx.child.base}/context/deliveries/${ctx.runClientMsgId}`)).json().data.state)
+          .toBe('pending');
+        expect(await wakeRows(f, ctx.parent.id)).toEqual([]);
+      } else if (scenario === 'new-generation') {
+        await f.hub.dbContext.query(
+          'UPDATE code_sessions SET dispatch_seq=dispatch_seq+1 WHERE id=$1', [ctx.child.id]
+        );
+        f.sendFrame('code.context.delivery', blockedProofFrame(f, ctx));
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect(await f.hub.dbContext.query(
+          'SELECT status FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+        )).toEqual([{ status: 'running' }]);
+        expect((await f.request('GET', `${ctx.child.base}/context/deliveries/${ctx.runClientMsgId}`)).json().data.state)
+          .toBe('pending');
+        expect(await wakeRows(f, ctx.parent.id)).toEqual([]);
+      } else {
+        const aborted = await f.request('POST', `${ctx.parent.base}/abort`, { force: true });
+        expect(aborted.statusCode, aborted.body).toBe(200);
+        await vi.waitFor(async () => expect(await f.hub.dbContext.query(
+          'SELECT status FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+        )).not.toEqual([{ status: 'running' }]));
+        f.sendFrame('code.context.delivery', blockedProofFrame(f, ctx));
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect(await f.hub.dbContext.query(
+          'SELECT status, error_reason FROM code_subagent_runs WHERE id=$1', [ctx.run.id]
+        )).not.toEqual([{ status: 'failed', error_reason: 'CONTEXT_EXCLUSION_UNSUPPORTED' }]);
+        expect(await wakeRows(f, ctx.parent.id)).toEqual([]);
+      }
+    });
+  }
+);
+
+it.each([
+  ['win32', 'C:\\work\\nbot-shared-demo'],
+  ['posix', '/srv/work/nbot-shared-demo'],
+] as const)('R2-6 独立安装同名本地路径允许离线偏好与入队且不向非归属安装发帧（%s）', async (_, localPath) => {
+  await withFixture(async (f) => {
+    const project = await f.request('POST', '/api/v1/code/projects', { name: 'shared-local', absPath: localPath });
+    expect(project.statusCode, project.body).toBe(201);
+    const projectId: string = project.json().data.id;
+    const created = await f.request('POST', '/api/v1/code/sessions', {
+      projectId, agentId: 'codex', workflowSkill: 'wf-execute',
+    });
+    expect(created.statusCode, created.body).toBe(201);
+    const id: string = created.json().data.id;
+    const base = `/api/v1/code/sessions/${id}`;
+    const scanned = await f.scope(base);
+    const scopeKey = scanned.scopeKey;
+    await f.disconnect();
+    await f.connect(1, randomUUID(), { authorizedDirs: [localPath] });
+    const alias = localPath.includes('\\') ? `${localPath}\\` : `${localPath}/`;
+    const foreignProject = await f.request('POST', '/api/v1/code/projects', {
+      name: 'shared-local-other', absPath: alias,
+    });
+    expect(foreignProject.statusCode, foreignProject.body).toBe(201);
+    const put = await f.request('PUT', `${base}/context/exclusions`, {
+      scopeKey, expectedRevision: '0', sessionExcludedIds: ['project.hint:agents'],
+    });
+    expect(put.statusCode, put.body).toBe(200);
+    const msgId = randomUUID();
+    const queued = await f.request('POST', `${base}/send-queue`, {
+      clientMsgId: msgId, content: '离线同路径排队', workflowSkill: 'wf-execute',
+      contextExclusion: { scopeKey, prefsRevision: '1', onceExcludedIds: ['builtin.skill:wf-execute'] },
+    });
+    expect(queued.statusCode, queued.body).toBe(201);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(f.runs().filter((frame) => frame.payload?.sessionId === id)).toEqual([]);
+    expect(await f.hub.dbContext.query(
+      'SELECT status, attempts FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2', [id, msgId]
+    )).toEqual([{ status: 'queued', attempts: 0 }]);
+    await f.disconnect();
+    await f.connect(1);
+    await vi.waitFor(() => expect(f.runs().filter(
+      (frame) => frame.type === 'code.run_turn' && frame.payload?.sessionId === id && frame.payload?.clientMsgId === msgId
+    )).toHaveLength(1));
+    const run = f.runs().find(
+      (frame) => frame.type === 'code.run_turn' && frame.payload?.sessionId === id && frame.payload?.clientMsgId === msgId
+    )!;
+    expect(run.payload?.contextExclusion).toEqual({ v: 1, scopeKey, onceExcludedIds: ['builtin.skill:wf-execute'],
+      sessionExcludedIds: ['project.hint:agents'] });
+  });
+}, 60_000);
+
+it('R2-6 await 期间切回原安装或外来安装断开，占用判定不拼接旧节点与新目录', async () => {
+  // 场景一：空闲外来安装在线时发出偏好保存，await 中切回原安装。
+  await withFixture(async (f) => {
+    const originalNodeId = f.hub.workerHub.getActiveNodeId();
+    expect(originalNodeId).toBeTruthy();
+    const session = await f.session();
+    const scanned = await f.scope(session.base);
+    await f.disconnect();
+    await f.connect(1, randomUUID(), { authorizedDirs: [f.repo] });
+    expect(f.hub.workerHub.getActiveNodeId()).not.toBe(originalNodeId);
+    const originalTx = f.hub.dbContext.withTransaction.bind(f.hub.dbContext);
+    let reached!: () => void;
+    const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
+    let release!: () => void;
+    const releasePromise = new Promise<void>((resolve) => { release = resolve; });
+    let paused = false;
+    const spy = vi.spyOn(f.hub.dbContext, 'withTransaction').mockImplementation((work) => originalTx((tx) => work({
+      ...tx,
+      async query<R extends Record<string, unknown> = Record<string, unknown>>(sql: string, args?: unknown[]) {
+        if (!paused && typeof sql === 'string' &&
+            sql.includes('SELECT s.project_id, p.worker_node_id, p.abs_path') && args?.[0] === session.id) {
+          paused = true;
+          reached();
+          await releasePromise;
+        }
+        return tx.query<R>(sql, args);
+      },
+    })));
+    try {
+      const pending = f.request('PUT', `${session.base}/context/exclusions`, {
+        scopeKey: scanned.scopeKey, expectedRevision: '0', sessionExcludedIds: ['project.hint:agents'],
+      });
+      await reachedPromise;
+      const internal = f.hub.workerHub as unknown as {
+        socket: WebSocket; nodeId: string; workerInstallId: string | null;
+        activeAuthorizedDirs: string[]; authorizationGeneration: number;
+        contextInstalls: WeakMap<WebSocket, string>;
+      };
+      internal.nodeId = originalNodeId!;
+      internal.workerInstallId = f.installId;
+      internal.contextInstalls.set(internal.socket, f.installId);
+      internal.activeAuthorizedDirs = [f.repo];
+      internal.authorizationGeneration += 1;
+      release();
+      const saved = await pending;
+      expect(saved.statusCode, saved.body).toBe(200);
+    } finally {
+      if (!paused) release();
+      spy.mockRestore();
+    }
+  });
+
+  // 场景二：外来安装已在线并登记同名路径别名，await 中真实断开连接。
+  await withFixture(async (f) => {
+    const session = await f.session();
+    const scanned = await f.scope(session.base);
+    await f.disconnect();
+    await f.connect(1, randomUUID(), { authorizedDirs: [f.repo] });
+    const alias = `${f.repo}${path.sep}`;
+    const foreignProject = await f.request('POST', '/api/v1/code/projects', {
+      name: 'alias-on-foreign', absPath: alias,
+    });
+    expect(foreignProject.statusCode, foreignProject.body).toBe(201);
+    const originalTx = f.hub.dbContext.withTransaction.bind(f.hub.dbContext);
+    let reached!: () => void;
+    const reachedPromise = new Promise<void>((resolve) => { reached = resolve; });
+    let release!: () => void;
+    const releasePromise = new Promise<void>((resolve) => { release = resolve; });
+    let paused = false;
+    const spy = vi.spyOn(f.hub.dbContext, 'withTransaction').mockImplementation((work) => originalTx((tx) => work({
+      ...tx,
+      async query<R extends Record<string, unknown> = Record<string, unknown>>(sql: string, args?: unknown[]) {
+        if (!paused && typeof sql === 'string' &&
+            sql.includes('SELECT s.project_id, p.worker_node_id, p.abs_path') && args?.[0] === session.id) {
+          paused = true;
+          reached();
+          await releasePromise;
+        }
+        return tx.query<R>(sql, args);
+      },
+    })));
+    try {
+      const pending = f.request('PUT', `${session.base}/context/exclusions`, {
+        scopeKey: scanned.scopeKey, expectedRevision: '0', sessionExcludedIds: ['project.hint:agents'],
+      });
+      await reachedPromise;
+      await f.disconnect();
+      release();
+      const saved = await pending;
+      expect(saved.statusCode, saved.body).toBe(200);
+    } finally {
+      if (!paused) release();
+      spy.mockRestore();
+    }
+  });
+}, 60_000);

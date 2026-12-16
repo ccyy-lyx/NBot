@@ -1260,7 +1260,13 @@ describe('B2-1 S2 子智能体编排', () => {
           WHERE code_session_id = $1 AND client_msg_id = $2`,
         [child.childSessionId, `subagent-run:${child.run.id}`]
       );
-      expect(messages[0].count).toBe('0');
+      // 首次门禁未调用传输也保留原输入行与派发身份，供后续补派复用冻结快照。
+      expect(messages[0].count).toBe('1');
+      expect(await fixture.bundle.dbContext.query(
+        `SELECT dispatch_transport_state, dispatch_close_reason, dispatch_seq::text
+           FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2`,
+        [child.childSessionId, `subagent-run:${child.run.id}`]
+      )).toEqual([{ dispatch_transport_state: 'not_called', dispatch_close_reason: null, dispatch_seq: '1' }]);
 
       fixture.setOnline(true);
       await fixture.orchestrator.reconcile();
