@@ -321,7 +321,9 @@ describe('S11B 恢复请求身份', () => {
       const url = String(input);
       if (url.endsWith('/settings/backup')) return ok(sampleConfig);
       if (url.endsWith('/backups/runs')) return ok({ items: [sampleRun], lastFailedRun: null, restoreRequestVersion: 1 });
-      if (url.endsWith('/backups/restore/status')) return ok({ request: { requestId: submitted, state, run: sampleRun } });
+      if (url.endsWith('/backups/restore/status')) return ok({ request: { requestId: submitted, state, run: {
+        ...sampleRun, errorDetail: state === 'confirmed_not_committed' ? '恢复未完成，原有记录保留' : null,
+      } } });
       if (url.endsWith('/backups/restore')) {
         submitted = JSON.parse(String(init?.body)).requestId as string;
         return fail(503, 'INTERNAL_ERROR');
@@ -586,5 +588,138 @@ describe('S11B 恢复请求身份', () => {
     expect(await screen.findByText('本次恢复已完成')).toBeInTheDocument();
     await act(async () => resolveRestore(ok({ requestId: submitted, run: sampleRun })));
     await waitFor(() => expect(screen.getByRole('button', { name: '从备份恢复' })).not.toBeDisabled());
+  });
+
+  it.each([
+    ['备份校验未通过，已拒绝恢复，当前数据未改动', '备份校验未通过，已拒绝恢复，当前数据未改动'],
+    ['恢复未完成，原有记录保留', '恢复未完成，原有记录保留'],
+    ['untrusted secret detail', '本次恢复未完成，请检查备份后重试'],
+  ])('按本次精确绑定的固定失败信息显示非成功反馈：%s', async (detail, expected) => {
+    let submitted = '';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/settings/backup')) return ok(sampleConfig);
+      if (url.endsWith('/backups/runs')) return ok({ items: [sampleRun], lastFailedRun: null, restoreRequestVersion: 1 });
+      if (url.endsWith('/backups/restore/status')) return ok({ request: {
+        requestId: submitted, state: 'confirmed_not_committed',
+        run: { ...sampleRun, triggerType: 'restore', status: 'failed', errorDetail: detail },
+      } });
+      if (url.endsWith('/backups/restore')) {
+        submitted = JSON.parse(String(init?.body)).requestId as string;
+        return fail(422, 'VALIDATION_ERROR');
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    renderCard();
+    await confirm();
+    const feedback = await screen.findByText(expected);
+    expect(feedback).toHaveAttribute('role', 'alert');
+    expect(feedback).toHaveStyle({ backgroundColor: 'var(--red-soft)', color: 'var(--red)' });
+    expect(screen.queryByText('本次恢复已完成')).not.toBeInTheDocument();
+    expect(screen.queryByText('untrusted secret detail')).not.toBeInTheDocument();
+  });
+
+  it('清理凭证失败时保留精确失败结果和独立的清理提示', async () => {
+    let submitted = '';
+    const remove = Storage.prototype.removeItem;
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, key) {
+      if (key.startsWith('nbot.backupRestore.v1.')) throw new Error('denied');
+      return remove.call(this, key);
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/settings/backup')) return ok(sampleConfig);
+      if (url.endsWith('/backups/runs')) return ok({ items: [sampleRun], lastFailedRun: null, restoreRequestVersion: 1 });
+      if (url.endsWith('/backups/restore/status')) return ok({ request: {
+        requestId: submitted, state: 'confirmed_not_committed',
+        run: { ...sampleRun, triggerType: 'restore', status: 'failed', errorDetail: '备份校验未通过，已拒绝恢复，当前数据未改动' },
+      } });
+      if (url.endsWith('/backups/restore')) {
+        submitted = JSON.parse(String(init?.body)).requestId as string;
+        return fail(422, 'VALIDATION_ERROR');
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    renderCard();
+    await confirm();
+    expect(await screen.findByText('备份校验未通过，已拒绝恢复，当前数据未改动')).toHaveAttribute('role', 'alert');
+    expect(screen.getByText(/无法清理本设备的待查凭证/)).toBeInTheDocument();
+    expect(screen.queryByText('恢复未完成，原有记录保留')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重查结果' })).toBeInTheDocument();
+    expect(listPendingRestoreRequests(restoreRequestScope(ownerUser.id))).toHaveLength(1);
+  });
+
+  it('新的确认结果替换旧提示，成功和失败颜色不同', async () => {
+    let submitted = '';
+    let attempts = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/settings/backup')) return ok(sampleConfig);
+      if (url.endsWith('/backups/runs')) return ok({ items: [sampleRun], lastFailedRun: null, restoreRequestVersion: 1 });
+      if (url.endsWith('/backups/restore/status')) return ok({ request: {
+        requestId: submitted, state: attempts === 1 ? 'confirmed_not_committed' : 'confirmed_success',
+        run: { ...sampleRun, triggerType: 'restore', errorDetail: attempts === 1 ? '备份校验未通过，已拒绝恢复，当前数据未改动' : null },
+      } });
+      if (url.endsWith('/backups/restore')) {
+        attempts += 1;
+        submitted = JSON.parse(String(init?.body)).requestId as string;
+        return attempts === 1 ? fail(422, 'VALIDATION_ERROR') : ok({ requestId: submitted, run: sampleRun });
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    renderCard();
+    await confirm();
+    expect(await screen.findByText('备份校验未通过，已拒绝恢复，当前数据未改动')).toHaveAttribute('role', 'alert');
+    await confirm();
+    const success = await screen.findByText('本次恢复已完成');
+    expect(success).toHaveAttribute('role', 'status');
+    expect(success).toHaveStyle({ backgroundColor: 'var(--green-soft)', color: 'var(--green)' });
+    expect(screen.queryByText('备份校验未通过，已拒绝恢复，当前数据未改动')).not.toBeInTheDocument();
+  });
+
+  it('迟到的 422 不能代替精确查询中的进行中状态', async () => {
+    let submitted = '';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/settings/backup')) return ok(sampleConfig);
+      if (url.endsWith('/backups/runs')) return ok({ items: [sampleRun], lastFailedRun: null, restoreRequestVersion: 1 });
+      if (url.endsWith('/backups/restore/status')) return ok({ request: { requestId: submitted, state: 'accepted_running', run: sampleRun } });
+      if (url.endsWith('/backups/restore')) {
+        submitted = JSON.parse(String(init?.body)).requestId as string;
+        return fail(422, 'VALIDATION_ERROR');
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    renderCard();
+    await confirm();
+    expect(await screen.findByText('本次恢复正在进行')).toBeInTheDocument();
+    expect(screen.queryByText(/备份校验未通过/)).not.toBeInTheDocument();
+  });
+
+  it('两个待查请求乱序返回时旧请求的终态不会覆盖新请求的主反馈', async () => {
+    const first = savePendingRestoreRequest(restoreRequestScope(ownerUser.id), sampleRun.objectKey!);
+    const second = { ...first, requestId: '33333333-3333-4333-8333-333333333333' };
+    const firstKey = Object.keys(window.localStorage).find((key) => key.includes(first.requestId))!;
+    window.localStorage.setItem(firstKey.replace(first.requestId, second.requestId), JSON.stringify(second));
+    let resolveOld!: (response: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/settings/backup')) return ok(sampleConfig);
+      if (url.endsWith('/backups/runs')) return ok({ items: [sampleRun], lastFailedRun: null, restoreRequestVersion: 1 });
+      if (url.endsWith('/backups/restore/status')) {
+        const id = JSON.parse(String(init?.body)).requestId as string;
+        if (id === first.requestId) return new Promise<Response>((resolve) => { resolveOld = resolve; });
+        return ok({ request: { requestId: id, state: 'confirmed_success', run: sampleRun } });
+      }
+      throw new Error(`unexpected request ${url}`);
+    });
+    renderCard();
+    expect(await screen.findByText('本次恢复已完成')).toBeInTheDocument();
+    await act(async () => resolveOld(ok({ request: {
+      requestId: first.requestId, state: 'confirmed_not_committed',
+      run: { ...sampleRun, errorDetail: '备份校验未通过，已拒绝恢复，当前数据未改动' },
+    } })));
+    expect(screen.getByText('本次恢复已完成')).toBeInTheDocument();
+    expect(screen.queryByText('备份校验未通过，已拒绝恢复，当前数据未改动')).not.toBeInTheDocument();
   });
 });

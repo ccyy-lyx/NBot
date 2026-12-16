@@ -54,6 +54,7 @@ export function BackupSettingsCard({
   const querySequenceRef = useRef(new Map<string, number>());
   const boundRequestsRef = useRef(new Set<string>());
   const refreshSequenceRef = useRef(0);
+  const restoreFeedbackSequenceRef = useRef(0);
   const restoringRef = useRef<object | null>(null);
   const mountedRef = useRef(false);
   const [config, setConfig] = useState<BackupConfigDto | null>(null);
@@ -84,6 +85,12 @@ export function BackupSettingsCard({
   const [pending, setPending] = useState<PendingRestoreRequest[]>([]);
   const [storageError, setStorageError] = useState(false);
   const [restoreStates, setRestoreStates] = useState<Record<string, RestoreRequestState | 'unknown'>>({});
+  const [restoreOutcome, setRestoreOutcome] = useState<{
+    requestId: string;
+    kind: 'success' | 'failure';
+    text: string;
+  } | null>(null);
+  const [cleanupWarnings, setCleanupWarnings] = useState<Record<string, boolean>>({});
 
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -97,6 +104,13 @@ export function BackupSettingsCard({
     if (!scope || !stillCurrent(epoch) || capabilityRef.current !== 'current') return;
     const seq = (querySequenceRef.current.get(entry.requestId) ?? 0) + 1;
     querySequenceRef.current.set(entry.requestId, seq);
+    const feedbackSeq = ++restoreFeedbackSequenceRef.current;
+    setRestoreOutcome((previous) => previous?.requestId === entry.requestId ? null : previous);
+    setRestoreStates((previous) => ({
+      ...previous,
+      [entry.requestId]: previous[entry.requestId] === 'confirmed_success' || previous[entry.requestId] === 'confirmed_not_committed'
+        ? 'unknown' : previous[entry.requestId] ?? 'unknown',
+    }));
     const isCurrentQuery = () => stillCurrent(epoch) && capabilityRef.current === 'current' &&
       querySequenceRef.current.get(entry.requestId) === seq;
     try {
@@ -113,17 +127,25 @@ export function BackupSettingsCard({
       boundRequestsRef.current.add(entry.requestId);
       setRestoreStates((previous) => ({ ...previous, [entry.requestId]: request.state }));
       if (request.state === 'confirmed_success' || request.state === 'confirmed_not_committed') {
-        const text = request.state === 'confirmed_success'
-          ? '本次恢复已完成'
-          : '恢复未完成，原有记录保留';
+        // 只有该凭证的精确查询可以证明终态；错误详情只接受服务端固定字典值。
+        const detail = request.run?.errorDetail;
+        const success = request.state === 'confirmed_success';
+        const text = success ? '本次恢复已完成'
+          : detail === '备份校验未通过，已拒绝恢复，当前数据未改动' ? '备份校验未通过，已拒绝恢复，当前数据未改动'
+            : detail === '恢复未完成，原有记录保留' ? '恢复未完成，原有记录保留'
+              : '本次恢复未完成，请检查备份后重试';
+        if (restoreFeedbackSequenceRef.current === feedbackSeq) {
+          setNotice(null);
+          setRestoreOutcome({ requestId: entry.requestId, kind: success ? 'success' : 'failure', text });
+        }
         try {
           removePendingRestoreRequest(scope, entry);
           setPending((previous) => previous.filter((item) => item.requestId !== entry.requestId));
+          setCleanupWarnings((previous) => ({ ...previous, [entry.requestId]: false }));
         } catch {
           setStorageError(true);
-          setErrorMsg('无法清理本设备的待查凭证，请检查设备存储后重查');
+          setCleanupWarnings((previous) => ({ ...previous, [entry.requestId]: true }));
         }
-        setNotice(text);
         // 近期记录只作展示，不参与本次归属判断。
         const listSeq = refreshSequenceRef.current;
         void api.listBackupRuns().then((runsRes) => {
@@ -171,6 +193,9 @@ export function BackupSettingsCard({
     try {
       const entries = listPendingRestoreRequests(scope);
       setPending(entries);
+      if (entries.length) {
+        setRestoreOutcome((previous) => previous && entries.some((entry) => entry.requestId !== previous.requestId) ? null : previous);
+      }
       setStorageError(false);
       const runsRes = await api.listBackupRuns();
       if (!isCurrentRefresh()) return;
@@ -206,10 +231,13 @@ export function BackupSettingsCard({
   }, [api, queryPending, scope, stillCurrent]);
 
   useEffect(() => {
+    restoreFeedbackSequenceRef.current += 1;
     capabilityRef.current = 'unknown';
     setCapability('unknown');
     setPending([]);
     setRestoreStates({});
+    setRestoreOutcome(null);
+    setCleanupWarnings({});
     setRuns([]);
     setLastFailedRun(null);
     setRunsError(false);
@@ -256,7 +284,9 @@ export function BackupSettingsCard({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!config) return;
+    restoreFeedbackSequenceRef.current += 1;
     setSaving(true);
+    setRestoreOutcome(null);
     setNotice(null);
     setErrorMsg(null);
     try {
@@ -292,7 +322,9 @@ export function BackupSettingsCard({
   };
 
   const handleRunBackupNow = async () => {
+    restoreFeedbackSequenceRef.current += 1;
     setRunningBackup(true);
+    setRestoreOutcome(null);
     setNotice(null);
     setErrorMsg(null);
     try {
@@ -318,9 +350,11 @@ export function BackupSettingsCard({
     const epoch = epochRef.current;
     if (!scope || !stillCurrent(epoch) || !restoreTargetKey || !restoreChecked ||
         restoringRef.current || capabilityRef.current === 'unknown') return;
+    restoreFeedbackSequenceRef.current += 1;
     const attempt = {};
     restoringRef.current = attempt;
     setRestoring(true);
+    setRestoreOutcome(null);
     setNotice(null);
     setErrorMsg(null);
     try {
@@ -485,6 +519,18 @@ export function BackupSettingsCard({
           {notice}
         </div>
       )}
+      {restoreOutcome && (
+        <div
+          role={restoreOutcome.kind === 'success' ? 'status' : 'alert'}
+          className="rounded-xl px-3 py-2 text-xs"
+          style={{
+            backgroundColor: restoreOutcome.kind === 'success' ? 'var(--green-soft)' : 'var(--red-soft)',
+            color: restoreOutcome.kind === 'success' ? 'var(--green)' : 'var(--red)',
+          }}
+        >
+          {restoreOutcome.text}
+        </div>
+      )}
       {errorMsg && (
         <div
           role="alert"
@@ -499,8 +545,7 @@ export function BackupSettingsCard({
         const state = capability === 'current' ? (restoreStates[entry.requestId] ?? 'unknown') : 'unknown';
         const text = state === 'accepted_running' ? '本次恢复正在进行'
           : state === 'pending_verification' ? '正在确认恢复结果'
-            : state === 'confirmed_success' ? '本次恢复已完成'
-              : state === 'confirmed_not_committed' ? '恢复未完成，原有记录保留'
+            : state === 'confirmed_success' || state === 'confirmed_not_committed' ? '恢复结果已确认，待查凭证仍保留'
                 : '恢复结果暂时未知，请稍后重查；系统不会自动重发恢复';
         return (
           <div key={entry.requestId} role="status"
@@ -508,6 +553,7 @@ export function BackupSettingsCard({
             style={{ backgroundColor: 'var(--orange-soft)', color: 'var(--text)' }}>
             <div>
               <div className="font-semibold">{text}</div>
+              {cleanupWarnings[entry.requestId] && <div role="alert" className="mt-1">无法清理本设备的待查凭证，请检查设备存储后重查</div>}
               {capability === 'legacy' && <div className="mt-1">当前服务端暂不支持精确查询，升级后可继续重查。</div>}
             </div>
             <button type="button" onClick={() => {
