@@ -135,6 +135,7 @@ const LOGICAL_TABLES_ORDERED = [
   'code_sessions',
   'code_messages',
   'code_approvals',
+  'code_questions',
   'code_attention_owner_state',
   'code_attention_events',
   'code_session_context_cache',
@@ -1832,8 +1833,19 @@ export class BackupService {
         await tx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
       }
       for (const table of LOGICAL_TABLES_ORDERED) {
+        // 时间列直接取数据库文本，避免驱动转成 JS Date 时丢失微秒精度。
+        const columnRows = await tx.query<{ column_name: string; data_type: string }>(
+          `SELECT column_name, data_type FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position`,
+          [table]
+        );
+        const projection = columnRows.map(({ column_name: columnName, data_type: dataType }) => {
+          const quoted = `"${columnName.replaceAll('"', '""')}"`;
+          const keepText = dataType.startsWith('timestamp') || dataType.startsWith('time') || dataType === 'date';
+          return keepText ? `${quoted}::text AS ${quoted}` : quoted;
+        }).join(', ');
         const rows = await tx.query<Record<string, unknown>>(
-          `SELECT * FROM ${table}`
+          projection ? `SELECT ${projection} FROM ${table}` : `SELECT * FROM ${table}`
         );
         tables[table] = rows.map((row) => {
           const clean: Record<string, unknown> = {};
@@ -2142,7 +2154,26 @@ export class BackupService {
       if (this.restoreFaults?.failAttentionRebuild) {
         throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
       }
-      await rebuildAttentionProjectionsForRestoreTx(tx, preReplaceGenerations);
+      await rebuildAttentionProjectionsForRestoreTx(tx, preReplaceGenerations, {
+        onGroupBatchWritten: async (batch) => {
+          // 批次已在本恢复事务内写入：回查真实行数后交给测试故障钩子，证明触发点确实写过派生分组。
+          const [persisted] = await tx.query<{ count: number }>(
+            `SELECT count(*)::int AS count FROM code_attention_recent_groups WHERE owner_user_id = $1`,
+            [batch.ownerId]
+          );
+          const evidence = {
+            ownerId: batch.ownerId,
+            batchIndex: batch.batchIndex,
+            batchGroups: batch.batchGroups,
+            totalGroups: batch.totalGroups,
+            persistedRows: Number(persisted?.count ?? 0),
+          };
+          await this.restoreFaults?.onAttentionRebuildBatch?.(evidence);
+          if (this.restoreFaults?.failAttentionRebuildAfterBatch) {
+            throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
+          }
+        },
+      });
     } catch (error) {
       if (error instanceof RestoreStageError) throw error;
       throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
@@ -2195,6 +2226,8 @@ export class BackupService {
       ['chat_messages', ['pdf_send_draft_id']],
       ['code_messages', ['context_exclusion_snapshot', 'context_delivery']],
       ['code_attention_meta', ['singleton', 'forward_from']],
+      ['code_questions', ['id', 'code_session_id', 'req_id', 'title', 'questions_json', 'response_mode',
+        'status', 'answers_json', 'closed_reason', 'created_at', 'answered_at']],
       ['code_attention_owner_state', ['owner_user_id', 'quiet', 'revision', 'updated_at']],
       ['code_attention_events', ['id', 'owner_user_id', 'code_session_id', 'kind', 'source_key',
         'source_id', 'occurred_at', 'read_at', 'ignored_at', 'settled_at', 'settled_reason']],

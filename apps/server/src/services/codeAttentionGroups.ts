@@ -39,6 +39,14 @@ export type ProjectionWriteHint =
   | { kind: 'read'; eventIds: string[] }
   | { kind: 'recent_append'; eventId: string };
 
+/** 单批派生分组写入完成后的批次信息；恢复测试接缝按批触发，后续按批读写可继续复用。 */
+export interface ProjectionGroupBatch {
+  ownerId: string;
+  batchIndex: number;
+  batchGroups: number;
+  totalGroups: number;
+}
+
 export interface RefreshProjectionResult {
   revision: string;
   quiet: boolean;
@@ -135,7 +143,10 @@ export async function settleExpiredRecentEventsTx(tx: DbTx, ownerId: string): Pr
 export async function refreshOwnerProjectionTx(
   tx: DbTx,
   ownerId: string,
-  options: { allowExpiryBump: boolean; force?: boolean; minGeneration?: string | null }
+  options: {
+    allowExpiryBump: boolean; force?: boolean; minGeneration?: string | null;
+    onGroupBatchWritten?: (batch: ProjectionGroupBatch) => void | Promise<void>;
+  }
 ): Promise<RefreshProjectionResult> {
   // 仅对仍存在的账号初始化状态行；已删除账号由外键级联收口。
   await tx.query(
@@ -242,6 +253,7 @@ export async function refreshOwnerProjectionTx(
     }
   }
   if (current) groups.push(current);
+  let batchIndex = 0;
   for (let start = 0; start < groups.length; start += 500) {
     const chunk = groups.slice(start, start + 500);
     await tx.query(
@@ -259,6 +271,10 @@ export async function refreshOwnerProjectionTx(
         chunk.map(() => nextGeneration),
       ]
     );
+    batchIndex += 1;
+    await options.onGroupBatchWritten?.({
+      ownerId, batchIndex, batchGroups: chunk.length, totalGroups: groups.length,
+    });
   }
 
   const [stats] = await tx.query<{
@@ -584,7 +600,8 @@ export async function initializeAttentionProjectionsTx(tx: DbTx): Promise<void> 
  */
 export async function rebuildAttentionProjectionsForRestoreTx(
   tx: DbTx,
-  preReplaceGenerations: Map<string, string>
+  preReplaceGenerations: Map<string, string>,
+  options: { onGroupBatchWritten?: (batch: ProjectionGroupBatch) => void | Promise<void> } = {}
 ): Promise<void> {
   await tx.query(
     `INSERT INTO code_attention_owner_state (owner_user_id)
@@ -600,6 +617,7 @@ export async function rebuildAttentionProjectionsForRestoreTx(
       allowExpiryBump: false,
       force: true,
       minGeneration: preReplaceGenerations.get(owner.owner_user_id) ?? null,
+      onGroupBatchWritten: options.onGroupBatchWritten,
     });
   }
 }

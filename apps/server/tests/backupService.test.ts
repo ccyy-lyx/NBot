@@ -14,6 +14,7 @@ import { createDbContext, type DbContext } from '../src/db/index.js';
 import { decryptBuffer, encryptBuffer, sha256Hex } from '../src/lib/crypto.js';
 import { BackupService } from '../src/services/backupService.js';
 import { matchesFiveFieldCron } from '../src/services/backupService.js';
+import { signAccessToken } from '../src/services/authService.js';
 import { RESTORE_UNCOMMITTED_DETAIL } from '../src/services/backupRestoreMaintenance.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 import { makeChatPdf, pdfUpload } from './chatPdfFixture.js';
@@ -84,6 +85,7 @@ async function restoreArchiveViaService(
 async function snapshotBusinessDb(db: DbContext, options: { includeDrafts?: boolean } = {}) {
   const tables = ['users', 'conversations', 'chat_messages',
     ...(options.includeDrafts === false ? [] : ['chat_pdf_drafts']),
+    'worker_nodes', 'authorized_projects', 'code_sessions', 'code_messages', 'code_approvals', 'code_questions',
     'code_attention_meta', 'code_attention_owner_state', 'code_attention_events',
     'code_attention_group_cache_meta', 'code_attention_recent_groups',
     'code_session_context_cache', '_nbot_migrations'];
@@ -94,7 +96,15 @@ async function snapshotBusinessDb(db: DbContext, options: { includeDrafts?: bool
   [tables.filter((table) => table !== '_nbot_migrations')]);
   const constraints = await db.query(`SELECT conname, contype, conrelid::regclass::text AS table_name
     FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY conname`);
-  return { rows, columns, constraints };
+  const indexes = await db.query(`SELECT indexname, indexdef FROM pg_indexes
+    WHERE schemaname = 'public' ORDER BY indexname`);
+  let sequence: unknown[] = [];
+  const seqPresent = await db.query<{ present: string | null }>(
+    `SELECT to_regclass('public.s13_restore_seq')::text AS present`);
+  if (seqPresent[0]?.present) {
+    sequence = await db.query(`SELECT last_value::text AS last_value, is_called FROM public.s13_restore_seq`);
+  }
+  return { rows, columns, constraints, indexes, sequence };
 }
 
 async function startMemoryWebDav() {
@@ -727,18 +737,24 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
         VALUES ($1, 'user', $2)`, [conversation.id, ownerId]);
       await bundle.dbContext.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
         VALUES ($1, 'user', 'B4 历史消息')`, [conversation.id]);
-      const [readEvent] = await bundle.dbContext.query<{ id: string }>(`INSERT INTO code_attention_events
-        (owner_user_id, code_session_id, kind, source_key, occurred_at)
-        VALUES ($1, $2, 'failed', 'run:seq:1', NOW()) RETURNING id`, [ownerId, session.id]);
+      const [readEvent, peerEvent] = await bundle.dbContext.query<{ id: string }>(`INSERT INTO code_attention_events
+        (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+        VALUES ($1, $3, $4, 'failed', 'run:seq:1', NOW() - INTERVAL '1 minute'),
+               ($2, $3, $4, 'failed', 'run:seq:3', NOW() - INTERVAL '1 minute')
+        RETURNING id`, [randomUUID(), randomUUID(), ownerId, session.id]);
+      const [earlierEvent] = await bundle.dbContext.query<{ id: string }>(`INSERT INTO code_attention_events
+        (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+        VALUES ($1, $2, $3, 'failed', 'run:seq:4', NOW() - INTERVAL '30 minutes') RETURNING id`,
+      [randomUUID(), ownerId, session.id]);
       const [ignoredEvent] = await bundle.dbContext.query<{ id: string }>(`INSERT INTO code_attention_events
-        (owner_user_id, code_session_id, kind, source_key, occurred_at)
-        VALUES ($1, $2, 'disconnected', 'run:seq:2', NOW()) RETURNING id`, [ownerId, session.id]);
+        (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+        VALUES ($1, $2, $3, 'disconnected', 'run:seq:2', NOW()) RETURNING id`, [randomUUID(), ownerId, session.id]);
       expect((await bundle.app.inject({ method: 'PATCH', url: '/api/v1/code/attention/preferences', headers: auth,
         payload: { quiet: true } })).statusCode).toBe(200);
       expect((await bundle.app.inject({ method: 'PATCH', url: '/api/v1/code/attention/events', headers: auth,
-        payload: { action: 'read', ids: [readEvent.id] } })).statusCode).toBe(200);
+        payload: { action: 'read', ids: [readEvent!.id, peerEvent!.id, earlierEvent!.id] } })).statusCode).toBe(200);
       expect((await bundle.app.inject({ method: 'PATCH', url: '/api/v1/code/attention/events', headers: auth,
-        payload: { action: 'ignore', ids: [ignoredEvent.id] } })).statusCode).toBe(200);
+        payload: { action: 'ignore', ids: [ignoredEvent!.id] } })).statusCode).toBe(200);
       const scannedAt = '2026-03-04T05:06:07.000Z';
       const customForwardFrom = '2026-02-03T04:05:06.000Z';
       await bundle.dbContext.query(`UPDATE code_attention_meta SET forward_from = $1::timestamptz`, [customForwardFrom]);
@@ -772,6 +788,22 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(snapshot.tables).not.toHaveProperty('code_attention_recent_groups');
       expect(JSON.stringify(snapshot)).not.toContain(draftId);
 
+      // 备份后临时关闭免打扰以取得恢复前的真实列表与组详情游标；备份中的免打扰原值仍为 true。
+      expect((await bundle.app.inject({ method: 'PATCH', url: '/api/v1/code/attention/preferences', headers: auth,
+        payload: { quiet: false } })).statusCode).toBe(200);
+      const attentionPageBefore = await bundle.app.inject({ url: '/api/v1/code/attention?view=recent&limit=1', headers: auth });
+      expect(attentionPageBefore.statusCode).toBe(200);
+      const oldListCursor = attentionPageBefore.json().data.nextCursor as string;
+      const oldRevision = attentionPageBefore.json().data.revision as string;
+      expect(oldListCursor).toBeTruthy();
+      const oldGroup = attentionPageBefore.json().data.recent[0] as { id: string; sourceCount: number };
+      expect(oldGroup.sourceCount).toBe(2);
+      const groupPageBefore = await bundle.app.inject({
+        url: `/api/v1/code/attention/groups/${oldGroup.id}?revision=${oldRevision}&limit=1`, headers: auth });
+      expect(groupPageBefore.statusCode).toBe(200);
+      const oldGroupCursor = groupPageBefore.json().data.cursor as string;
+      expect(oldGroupCursor).toBeTruthy();
+
       // 修改现库后恢复，接口与数据库逐项回到备份时刻。
       await bundle.dbContext.query('DELETE FROM code_attention_events');
       await bundle.dbContext.query('DELETE FROM code_attention_owner_state');
@@ -788,11 +820,26 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       await bundle.dbContext.query(`INSERT INTO code_attention_recent_groups
         (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
         VALUES ($1, $2, $3, 'failed', NOW(), NOW(), 1, 1, 7)`, [ownerId, bogusAnchor, session.id]);
+      await bundle.dbContext.query(`INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+        VALUES ($1, FALSE, 5) ON CONFLICT (owner_user_id) DO UPDATE SET quiet = FALSE, revision = 5`, [ownerId]);
+      const [preRestoreState] = await bundle.dbContext.query<{ revision: string }>(
+        'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [ownerId]);
       const restored = await bundle.backupService.restoreBackup(run.objectKey!);
       expect(restored.status).toBe('success');
+      const staleList = await bundle.app.inject({
+        url: `/api/v1/code/attention?view=recent&limit=1&cursor=${encodeURIComponent(oldListCursor)}`, headers: auth });
+      expect(staleList.statusCode).toBe(409);
+      expect(staleList.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+      const staleGroup = await bundle.app.inject({
+        url: `/api/v1/code/attention/groups/${oldGroup.id}?revision=${oldRevision}&limit=1&cursor=${encodeURIComponent(oldGroupCursor)}`,
+        headers: auth });
+      expect(staleGroup.statusCode).toBe(409);
+      expect(staleGroup.json().error.code).toBe('ATTENTION_CURSOR_STALE');
       const attentionAfter = (await bundle.app.inject({ url: '/api/v1/code/attention', headers: auth })).json().data;
       expect(BigInt(attentionAfter.revision)).toBeGreaterThan(BigInt(attentionBefore.revision));
       expect({ ...attentionAfter, revision: attentionBefore.revision }).toEqual(attentionBefore);
+      expect(attentionAfter.recent.map((group: any) => [group.id, group.sourceCount])).toEqual(
+        attentionBefore.recent.map((group: any) => [group.id, group.sourceCount]));
       expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([]);
       const rowsAfter = await snapshotBusinessDb(bundle.dbContext, { includeDrafts: false });
       expect(rowsAfter.rows.users).toEqual(rowsBefore.rows.users);
@@ -805,17 +852,20 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       const stateBefore = (rowsBefore.rows.code_attention_owner_state as Array<{ revision: string; quiet: boolean }>)[0]!;
       const stateAfter = (rowsAfter.rows.code_attention_owner_state as Array<{ revision: string; quiet: boolean }>)[0]!;
       expect(stateAfter.quiet).toBe(stateBefore.quiet);
-      expect(BigInt(stateAfter.revision)).toBe(BigInt(stateBefore.revision) + 1n);
+      expect(BigInt(stateAfter.revision)).toBe(BigInt(preRestoreState!.revision) + 1n);
       expect(await bundle.dbContext.query(`SELECT source_revision::text AS source_revision, generation::text AS generation,
           dirty, recent_unread_count::text AS recent_unread_count
         FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId])).toEqual([{
         source_revision: String(stateAfter.revision), generation: '8', dirty: false, recent_unread_count: '0',
       }]);
+      const pairAnchor = readEvent!.id < peerEvent!.id ? readEvent!.id : peerEvent!.id;
       expect(await bundle.dbContext.query(`SELECT anchor_id::text AS anchor_id, kind, source_count::text AS source_count,
           unread_count::text AS unread_count, generation::text AS generation
-        FROM code_attention_recent_groups WHERE owner_user_id = $1`, [ownerId])).toEqual([{
-        anchor_id: readEvent.id, kind: 'failed', source_count: '1', unread_count: '0', generation: '8',
-      }]);
+        FROM code_attention_recent_groups WHERE owner_user_id = $1
+        ORDER BY last_at DESC, anchor_id DESC`, [ownerId])).toEqual([
+        { anchor_id: pairAnchor, kind: 'failed', source_count: '2', unread_count: '0', generation: '8' },
+        { anchor_id: earlierEvent!.id, kind: 'failed', source_count: '1', unread_count: '0', generation: '8' },
+      ]);
       expect(await bundle.dbContext.query('SELECT 1 FROM code_attention_recent_groups WHERE anchor_id = $1', [bogusAnchor])).toEqual([]);
       expect(rowsAfter.columns).toEqual(rowsBefore.columns);
       expect(rowsAfter.constraints).toEqual(rowsBefore.constraints);
@@ -1238,6 +1288,7 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
       const sourceDb = await createDbContext({ databaseUrl: sourceUrl });
       const targetDb = await createDbContext({ databaseUrl: targetUrl });
       const ownerId = randomUUID();
+      let targetBundle: Awaited<ReturnType<typeof createApp>> | null = null;
       try {
         await sourceDb.runMigrations();
         await targetDb.runMigrations();
@@ -1314,13 +1365,70 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         await targetDb.query(`INSERT INTO code_attention_recent_groups
           (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
           VALUES ($1, $2, $3, 'failed', NOW(), NOW(), 1, 1, 5)`, [ownerId, targetBogusAnchor, target.sessionId]);
+        const targetOlder = randomUUID();
+        const targetNewA = randomUUID();
+        const targetNewB = randomUUID();
+        await targetDb.query(`INSERT INTO code_attention_events
+          (id, owner_user_id, code_session_id, kind, source_key, occurred_at, read_at) VALUES
+          ($1, $4, $5, 'failed', 'run:seq:1', NOW() - INTERVAL '30 minutes', NOW()),
+          ($2, $4, $5, 'failed', 'run:seq:2', NOW() - INTERVAL '1 minute', NOW()),
+          ($3, $4, $5, 'failed', 'run:seq:3', NOW() - INTERVAL '1 minute', NOW())`,
+        [targetOlder, targetNewA, targetNewB, ownerId, target.sessionId]);
+        const cursorJwtSecret = randomUUID();
+        targetBundle = await createApp({
+          dbContext: targetDb, databaseUrl: targetUrl, logger: false, masterKey: testMasterKey,
+          jwtSecret: cursorJwtSecret, backupKey: testBackupKey,
+          enableBackupScheduler: false,
+        });
+        const ownerToken = signAccessToken({ sub: ownerId, role: 'owner', tv: 1 }, cursorJwtSecret);
+        const ownerAuth = { authorization: `Bearer ${ownerToken}` };
+        const beforePage = await targetBundle.app.inject({
+          method: 'GET', url: '/api/v1/code/attention?view=recent&limit=1', headers: ownerAuth,
+        });
+        expect(beforePage.statusCode, beforePage.body).toBe(200);
+        const oldListCursor = beforePage.json().data.nextCursor as string;
+        const oldRevision = beforePage.json().data.revision as string;
+        const oldGroup = beforePage.json().data.recent[0] as { id: string; sourceCount: number };
+        expect(oldListCursor).toBeTruthy();
+        expect(oldGroup.sourceCount).toBe(2);
+        const beforeDetail = await targetBundle.app.inject({
+          method: 'GET',
+          url: `/api/v1/code/attention/groups/${oldGroup.id}?revision=${oldRevision}&limit=1`,
+          headers: ownerAuth,
+        });
+        expect(beforeDetail.statusCode, beforeDetail.body).toBe(200);
+        const oldGroupCursor = beforeDetail.json().data.cursor as string;
+        expect(oldGroupCursor).toBeTruthy();
+        const [preMeta] = await targetDb.query<{ generation: string }>(
+          `SELECT generation::text AS generation FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId]);
 
         const requestId = randomUUID();
-        const service = createBackupService(targetDb, targetUrl);
-        const restored = await restoreArchiveViaService(service, oldAppArchive, {
+        const restored = await restoreArchiveViaService(targetBundle.backupService, oldAppArchive, {
           requestId, owner: { sub: ownerId, tokenVersion: 1 },
         });
         expect(restored.status).toBe('success');
+        const staleList = await targetBundle.app.inject({
+          method: 'GET', url: `/api/v1/code/attention?view=recent&limit=1&cursor=${encodeURIComponent(oldListCursor)}`,
+          headers: ownerAuth,
+        });
+        expect(staleList.statusCode).toBe(409);
+        expect(staleList.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+        const staleDetail = await targetBundle.app.inject({
+          method: 'GET',
+          url: `/api/v1/code/attention/groups/${oldGroup.id}?revision=${oldRevision}&limit=1&cursor=${encodeURIComponent(oldGroupCursor)}`,
+          headers: ownerAuth,
+        });
+        expect(staleDetail.statusCode).toBe(409);
+        expect(staleDetail.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+        const currentFirstScreen = await targetBundle.app.inject({
+          method: 'GET', url: '/api/v1/code/attention?limit=10', headers: ownerAuth,
+        });
+        expect(currentFirstScreen.statusCode, currentFirstScreen.body).toBe(200);
+        expect(currentFirstScreen.json().data).toMatchObject({
+          revision: '8', quiet: true, counts: { unreadCount: 1, pendingCount: 1, ignoredPendingCount: 0 },
+        });
+        expect(currentFirstScreen.json().data.pending.map(({ id }: { id: string }) => id)).toEqual([eQuestion]);
+        expect(currentFirstScreen.json().data.recent).toEqual([]);
 
         expect(await targetDb.query('SELECT content FROM chat_messages ORDER BY content'))
           .toEqual([{ content: 'msg-s13-source' }]);
@@ -1337,17 +1445,18 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         expect(await targetDb.query(`SELECT quiet, revision::text AS revision
           FROM code_attention_owner_state WHERE owner_user_id = $1`, [ownerId]))
           .toEqual([{ quiet: true, revision: '8' }]);
+        const restoredGeneration = String(BigInt(preMeta!.generation) + 1n);
         expect(await targetDb.query(`SELECT source_revision::text AS source_revision, generation::text AS generation,
             dirty, recent_unread_count::text AS recent_unread_count
           FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId])).toEqual([{
-          source_revision: '8', generation: '6', dirty: false, recent_unread_count: '1',
+          source_revision: '8', generation: restoredGeneration, dirty: false, recent_unread_count: '1',
         }]);
         const expectedAnchor = eUnread;
         expect(await targetDb.query(`SELECT anchor_id::text AS anchor_id, code_session_id::text AS code_session_id,
             kind, source_count::text AS source_count, unread_count::text AS unread_count, generation::text AS generation
           FROM code_attention_recent_groups WHERE owner_user_id = $1`, [ownerId])).toEqual([{
           anchor_id: expectedAnchor, code_session_id: source.sessionId, kind: 'failed',
-          source_count: '2', unread_count: '1', generation: '6',
+          source_count: '2', unread_count: '1', generation: restoredGeneration,
         }]);
         expect(await targetDb.query('SELECT 1 FROM code_attention_recent_groups WHERE anchor_id = ANY($1::uuid[])',
           [[sourceBogusAnchor, targetBogusAnchor]])).toEqual([]);
@@ -1367,6 +1476,7 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
           .toEqual(expectedMigrations);
         expect(await targetDb.runMigrations()).toEqual([]);
       } finally {
+        if (targetBundle) await targetBundle.close().catch(() => undefined);
         await sourceDb.close();
         await targetDb.close();
       }
@@ -1450,6 +1560,688 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
       } finally {
         await sourceDb.close();
         await targetDb.close();
+      }
+    }, 120_000
+  );
+
+  it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
+    'S13 原生恢复在派生分组已写一批后注入故障整体回滚，核实已写触发点、序列、草稿、约束迁移、版本与 0053 绑定',
+    async () => {
+      const sourceUrl = await dispatchDatabaseUrl();
+      const targetUrl = await dispatchDatabaseUrl();
+      const sourceDb = await createDbContext({ databaseUrl: sourceUrl });
+      const targetDb = await createDbContext({ databaseUrl: targetUrl });
+      try {
+        await sourceDb.runMigrations();
+        await targetDb.runMigrations();
+        const source = await seedPostgresBase(sourceDb, 's13-ab-source');
+        const sourceEvents = await sourceDb.query<{ id: string; at: string }>(`SELECT gen_random_uuid()::text AS id,
+            (date_trunc('second', NOW() - INTERVAL '1 hour') + INTERVAL '0.000200 seconds'
+              + (g - 1) * INTERVAL '20 minutes')::text AS at
+          FROM generate_series(1, 2) g`);
+        for (const [index, row] of sourceEvents.entries()) {
+          await sourceDb.query(`INSERT INTO code_attention_events
+            (id, owner_user_id, code_session_id, kind, source_key, occurred_at, read_at)
+            VALUES ($1, $2, $3, 'failed', $4, $5::timestamptz, $6::timestamptz)`,
+          [row.id, source.userId, source.sessionId, `run:seq:${index + 1}`, row.at, row.at]);
+        }
+        await sourceDb.query(`INSERT INTO code_questions (id, code_session_id, req_id, title, questions_json, status)
+          VALUES ($1, $2, 'ab-q', '归档来源提问', '[]'::jsonb, 'pending')`, [randomUUID(), source.sessionId]);
+        await sourceDb.query('CREATE SEQUENCE public.s13_restore_seq');
+        await sourceDb.query("SELECT setval('public.s13_restore_seq', 42, true)");
+        const archive = await exportArchive(sourceDb, sourceUrl);
+
+        const ownerId = randomUUID();
+        const target = await seedPostgresBase(targetDb, 's13-ab-target', ownerId);
+        const targetQuestion = randomUUID();
+        await targetDb.query(`INSERT INTO code_questions (id, code_session_id, req_id, title, questions_json, status)
+          VALUES ($1, $2, 'ab-target-q', '现库提问', '[]'::jsonb, 'pending')`, [targetQuestion, target.sessionId]);
+        const targetEventId = randomUUID();
+        await targetDb.query(`INSERT INTO code_attention_events
+          (id, owner_user_id, code_session_id, kind, source_key, occurred_at, ignored_at)
+          VALUES ($1, $2, $3, 'failed', 'run:seq:1', NOW(), NOW())`, [targetEventId, ownerId, target.sessionId]);
+        await targetDb.query(`INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+          VALUES ($1, TRUE, 7)`, [ownerId]);
+        await targetDb.query(`INSERT INTO code_attention_group_cache_meta
+          (owner_user_id, source_revision, generation, dirty, recent_unread_count, valid_until)
+          VALUES ($1, 7, 5, FALSE, 0, NOW() + INTERVAL '7 days')`, [ownerId]);
+        const targetAnchor = randomUUID();
+        await targetDb.query(`INSERT INTO code_attention_recent_groups
+          (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
+          VALUES ($1, $2, $3, 'disconnected', NOW(), NOW(), 1, 1, 5)`, [ownerId, targetAnchor, target.sessionId]);
+        const draftId = randomUUID();
+        await targetDb.query(`INSERT INTO chat_pdf_drafts
+          (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+          VALUES ($1, $2, $3, '失败保留.pdf', 'unread', NOW() + INTERVAL '10 minutes')`,
+        [draftId, target.conversationId, ownerId]);
+        await targetDb.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
+          VALUES ($1, 'user', '失败保留消息')`, [target.conversationId]);
+        await targetDb.query('CREATE SEQUENCE public.s13_restore_seq');
+        await targetDb.query("SELECT setval('public.s13_restore_seq', 77, true)");
+
+        const before = await snapshotBusinessDb(targetDb);
+        const batchEvidence: Array<{
+          ownerId: string; batchIndex: number; batchGroups: number; totalGroups: number; persistedRows: number;
+        }> = [];
+        const requestId = randomUUID();
+        const service = createBackupService(targetDb, targetUrl, {
+          restoreFaults: {
+            failAttentionRebuildAfterBatch: true,
+            onAttentionRebuildBatch: (evidence) => { batchEvidence.push(evidence); },
+          },
+        });
+        await expect(restoreArchiveViaService(service, archive, {
+          requestId, owner: { sub: ownerId, tokenVersion: 1 },
+        })).rejects.toThrow();
+        expect(batchEvidence.length).toBeGreaterThan(0);
+        expect(batchEvidence[0]).toMatchObject({
+          ownerId: source.userId, batchIndex: 1, persistedRows: expect.any(Number),
+        });
+        expect(batchEvidence[0]!.batchGroups).toBeGreaterThanOrEqual(2);
+        expect(batchEvidence[0]!.totalGroups).toBeGreaterThanOrEqual(2);
+        expect(batchEvidence[0]!.persistedRows).toBeGreaterThanOrEqual(batchEvidence[0]!.batchGroups);
+        expect(await snapshotBusinessDb(targetDb)).toEqual(before);
+        expect(await targetDb.query('SELECT last_value::text AS last_value, is_called FROM public.s13_restore_seq'))
+          .toEqual([{ last_value: '77', is_called: true }]);
+        expect(await targetDb.query('SELECT id::text AS id FROM chat_pdf_drafts WHERE id = $1', [draftId]))
+          .toEqual([{ id: draftId }]);
+        expect(await targetDb.query('SELECT id::text AS id FROM code_questions WHERE id = $1', [targetQuestion]))
+          .toEqual([{ id: targetQuestion }]);
+        expect(await targetDb.query(`SELECT quiet, revision::text AS revision
+          FROM code_attention_owner_state WHERE owner_user_id = $1`, [ownerId]))
+          .toEqual([{ quiet: true, revision: '7' }]);
+        expect(await targetDb.query(`SELECT generation::text AS generation, source_revision::text AS source_revision
+          FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId]))
+          .toEqual([{ generation: '5', source_revision: '7' }]);
+        expect(await targetDb.query('SELECT anchor_id::text AS anchor_id FROM code_attention_recent_groups WHERE owner_user_id = $1',
+          [ownerId])).toEqual([{ anchor_id: targetAnchor }]);
+        const diag = service.getRestoreDiagnostics();
+        expect(diag.active).toBe(false);
+        expect(diag.errorCode).toBe('RESTORE_ATTENTION_REBUILD_FAILED');
+        expect(service.getMaintenanceState().phase).toBe('open');
+        const binding = await targetDb.query<{
+          id: string; status: string; error_detail: string | null;
+          request_id: string; request_owner_id: string; request_owner_token_version: number;
+        }>(`SELECT id::text AS id, status, error_detail, request_id::text AS request_id,
+              request_owner_id::text AS request_owner_id, request_owner_token_version
+            FROM backup_runs WHERE request_id = $1`, [requestId]);
+        expect(binding).toHaveLength(1);
+        expect(binding[0]).toMatchObject({
+          status: 'failed', error_detail: RESTORE_UNCOMMITTED_DETAIL,
+          request_id: requestId, request_owner_id: ownerId, request_owner_token_version: 1,
+        });
+        expect(await targetDb.query(`SELECT count(*)::int AS count FROM backup_runs
+          WHERE trigger_type = 'restore' AND request_id = $1`, [requestId])).toEqual([{ count: 1 }]);
+      } finally {
+        await sourceDb.close();
+        await targetDb.close();
+      }
+    }, 120_000
+  );
+});
+
+describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途回滚', () => {
+  const jwtSecret = 'nbot-m2-g2-jwt-secret-32bytes-safe!';
+  const masterKey = testMasterKey;
+  const backupKey = testBackupKey;
+
+  async function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (await check()) return;
+      if (Date.now() >= deadline) throw new Error('等待测试条件超时');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  it('M2-ENG-01 逻辑导出恢复保留原问题 UUID、待回答原卡、读态忽略态与继续回答，缺键旧备份不伪造原单', async () => {
+    const workerToken = randomUUID();
+    const storage = await startMemoryWebDav();
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory', logger: false, masterKey, jwtSecret, backupKey,
+      workerToken, enableBackupScheduler: false,
+    });
+    let workerWs: WebSocket | null = null;
+    try {
+      const address = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
+      const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
+        payload: { username: 'g2_owner', displayName: 'G2', password: `Test-${randomUUID()}` } });
+      expect(setup.statusCode).toBe(201);
+      const token = setup.json().data.accessToken as string;
+      const ownerId = setup.json().data.user.id as string;
+      const auth = { authorization: `Bearer ${token}` };
+      const [node] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('g2-node','local','win32') RETURNING id");
+      const [project] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1,'g2','C:/g2') RETURNING id", [node!.id]);
+      const [session] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','G2') RETURNING id", [project!.id]);
+      const q1 = randomUUID();
+      const q2 = randomUUID();
+      const [clock] = await bundle.dbContext.query<{
+        occurred1: string; occurred2: string; read_at: string; ignored_at: string;
+      }>(`SELECT t::text AS occurred1,
+            (t + interval '1 minute')::text AS occurred2,
+            (t + interval '5 microseconds')::text AS read_at,
+            (t + interval '1 minute 7 microseconds')::text AS ignored_at
+          FROM (SELECT date_trunc('second', NOW() - interval '30 minutes') + interval '0.000200 seconds' AS t) s`);
+      const questionsJson1 = JSON.stringify([{ questionId: 'q1', prompt: '确认旧问题？', options: [] }]);
+      await bundle.dbContext.query(`INSERT INTO code_questions
+        (id, code_session_id, req_id, title, questions_json, status, created_at) VALUES
+        ($1, $3, 'g2-q1', '原问题一', $4::jsonb, 'pending', $5::timestamptz),
+        ($2, $3, 'g2-q2', '原问题二', $4::jsonb, 'pending', $6::timestamptz)`,
+      [q1, q2, session!.id, questionsJson1, clock!.occurred1, clock!.occurred2]);
+      const e1 = randomUUID();
+      const e2 = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO code_attention_events
+        (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at, read_at, ignored_at) VALUES
+        ($1, $3, $4, 'question', $5, $6, $7::timestamptz, $8::timestamptz, NULL),
+        ($2, $3, $4, 'question', $9, $10, $11::timestamptz, NULL, $12::timestamptz)`,
+      [e1, e2, ownerId, session!.id, `question:${q1}`, q1, clock!.occurred1, clock!.read_at,
+        `question:${q2}`, q2, clock!.occurred2, clock!.ignored_at]);
+      const before = await bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+      expect(before.statusCode).toBe(200);
+      expect(before.json().data.pending.map(({ id }: { id: string }) => id)).toEqual([e1]);
+      expect(before.json().data.ignored.map(({ id }: { id: string }) => id)).toEqual([e2]);
+
+      await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: storage.endpoint, bucket: '',
+        region: 'auto', prefix: 'g2', accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false });
+      const run = await bundle.backupService.runBackup('manual');
+      expect(run.status).toBe('success');
+      const uploaded = [...storage.objects.values()][0]!;
+      const snapshot = JSON.parse(gunzipSync(decryptBuffer(uploaded.subarray(8), backupKey)).toString('utf8'));
+      expect(snapshot.tables.code_questions).toHaveLength(2);
+      expect(snapshot.tables.code_questions.map(({ id }: { id: string }) => id).sort()).toEqual([q1, q2].sort());
+
+      await bundle.dbContext.query('DELETE FROM code_questions');
+      await bundle.dbContext.query('UPDATE code_attention_events SET settled_at = NOW(), settled_reason = $1', ['source_invalid']);
+      await bundle.dbContext.query('UPDATE code_attention_events SET read_at = NULL, ignored_at = NULL');
+      const restored = await bundle.backupService.restoreBackup(run.objectKey!);
+      expect(restored.status).toBe('success');
+
+      const questionRows = await bundle.dbContext.query<{ id: string; title: string; status: string; questions_json: unknown }>(
+        'SELECT id::text AS id, title, status, questions_json FROM code_questions WHERE id = ANY($1::uuid[]) ORDER BY req_id',
+        [[q1, q2]]);
+      expect(questionRows).toEqual([
+        { id: q1, title: '原问题一', status: 'pending', questions_json: JSON.parse(questionsJson1) },
+        { id: q2, title: '原问题二', status: 'pending', questions_json: JSON.parse(questionsJson1) },
+      ]);
+      const eventRows = await bundle.dbContext.query<{
+        id: string; source_id: string; read_at_text: string | null; ignored_at_text: string | null;
+        settled_at: string | null; settled_reason: string | null;
+      }>(`SELECT id::text AS id, source_id::text AS source_id, read_at::text AS read_at_text,
+            ignored_at::text AS ignored_at_text, settled_at::text AS settled_at, settled_reason
+          FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`, [[e1, e2]]);
+      const byId = new Map(eventRows.map((row) => [row.id, row]));
+      expect(byId.get(e1)).toMatchObject({ source_id: q1, read_at_text: clock!.read_at, ignored_at_text: null,
+        settled_at: null, settled_reason: null });
+      expect(byId.get(e2)).toMatchObject({ source_id: q2, read_at_text: null, ignored_at_text: clock!.ignored_at,
+        settled_at: null, settled_reason: null });
+
+      const after = await bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+      expect(after.statusCode).toBe(200);
+      expect(after.json().data.pending).toHaveLength(1);
+      expect(after.json().data.pending[0]).toMatchObject({ id: e1, sourceId: q1, readAt: expect.any(String) });
+      expect(after.json().data.ignored).toHaveLength(1);
+      expect(after.json().data.ignored[0]).toMatchObject({ id: e2, sourceId: q2, ignoredAt: expect.any(String) });
+      const cards = await bundle.app.inject({ url: `/api/v1/code/sessions/${session!.id}/questions?status=pending`, headers: auth });
+      expect(cards.statusCode).toBe(200);
+      expect(cards.json().data.items.map(({ id, title }: { id: string; title: string }) => [id, title]).sort())
+        .toEqual([[q1, '原问题一'], [q2, '原问题二']].sort());
+
+      // 接续能力：恢复后原安装 Worker 重连，可用原问题 UUID 回答并结清对应收件箱行。
+      const installId = randomUUID();
+      workerWs = new WebSocket(`${address.replace(/^http/, 'ws')}/ws/worker`, { headers: { 'x-worker-token': workerToken } });
+      await new Promise<void>((resolve, reject) => { workerWs!.once('open', resolve); workerWs!.once('error', reject); });
+      workerWs.on('message', (raw) => {
+        const frame = JSON.parse(raw.toString()) as { type: string; reqId?: string };
+        if (frame.type === 'rpc.request' && frame.reqId) {
+          workerWs!.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data: {} }));
+        }
+      });
+      workerWs.send(JSON.stringify({ type: 'worker.hello', payload: {
+        installId, nodeKey: 'g2-online-node', agents: { codex: { ready: true } },
+        dispatchProtocol: 1, receiptStoreId: randomUUID(),
+      } }));
+      let onlineNodeId = '';
+      await waitUntil(async () => {
+        const rows = await bundle.dbContext.query<{ id: string }>('SELECT id::text AS id FROM worker_nodes WHERE install_id = $1', [installId]);
+        onlineNodeId = rows[0]?.id ?? '';
+        return Boolean(onlineNodeId) && bundle.workerHub.isQueueDispatchReady();
+      });
+      await bundle.dbContext.query('UPDATE authorized_projects SET worker_node_id = $1 WHERE id = $2', [onlineNodeId, project!.id]);
+      const answered = await bundle.app.inject({ method: 'POST', url: `/api/v1/code/questions/${q1}/answer`, headers: auth,
+        payload: { answers: [{ questionId: 'q1', text: '继续处理' }] } });
+      expect(answered.statusCode, answered.body).toBe(200);
+      expect(answered.json().data).toMatchObject({ id: q1, status: 'answered' });
+      expect(await bundle.dbContext.query(`SELECT status FROM code_questions WHERE id = $1`, [q1]))
+        .toEqual([{ status: 'answered' }]);
+      expect(await bundle.dbContext.query(`SELECT settled_reason FROM code_attention_events WHERE id = $1`, [e1]))
+        .toEqual([{ settled_reason: 'source_resolved' }]);
+
+      // 旧逻辑快照缺 code_questions 键：按可核实来源结清原提问事件，禁止凭提醒伪造原单。
+      const legacyTables = structuredClone(snapshot.tables) as Record<string, Array<Record<string, unknown>>>;
+      delete legacyTables.code_questions;
+      const legacyPayload = { format: 'nbot_logical_v1', exportedAt: new Date().toISOString(), tables: legacyTables };
+      const legacyBlob = Buffer.concat([
+        Buffer.from('NBOTBK01', 'ascii'),
+        encryptBuffer(gzipSync(Buffer.from(JSON.stringify(legacyPayload), 'utf8')), backupKey),
+      ]);
+      (bundle.backupService as unknown as {
+        downloadObjectToFile: (targetType: unknown, target: unknown, objectKey: string, destPath: string)
+          => Promise<{ sizeBytes: number; digest: string }>;
+      }).downloadObjectToFile = async (_targetType, _target, _objectKey, destPath) => {
+        await writeFile(destPath, legacyBlob);
+        return { sizeBytes: legacyBlob.byteLength, digest: sha256Hex(legacyBlob) };
+      };
+      const legacyRestored = await bundle.backupService.restoreBackup(`legacy/${randomUUID()}.nbotbk.enc`);
+      expect(legacyRestored.status).toBe('success');
+      expect(await bundle.dbContext.query('SELECT count(*)::int AS count FROM code_questions')).toEqual([{ count: 0 }]);
+      const legacyEvents = await bundle.dbContext.query<{ id: string; settled_reason: string | null }>(
+        'SELECT id::text AS id, settled_reason FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id',
+        [[e1, e2]]);
+      expect(legacyEvents).toEqual([
+        { id: e1, settled_reason: 'source_invalid' },
+        { id: e2, settled_reason: 'source_invalid' },
+      ].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+      const legacyList = await bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+      expect(legacyList.statusCode).toBe(200);
+      expect(legacyList.json().data.pending).toEqual([]);
+      expect(legacyList.json().data.ignored).toEqual([]);
+      expect(legacyList.json().data.counts.pendingCount).toBe(0);
+    } finally {
+      workerWs?.terminate();
+      await bundle.close();
+      await storage.close();
+    }
+  }, 60_000);
+
+  it('M2-ENG-02/M2-BIZ-02 逻辑导出恢复保留微秒时间、恰十分钟与越界一微秒分组及取消归档截止前后可见性', async () => {
+    const storage = await startMemoryWebDav();
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory', logger: false, masterKey, jwtSecret, backupKey, enableBackupScheduler: false,
+    });
+    try {
+      const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
+        payload: { username: 'g2_precision', displayName: 'Precision', password: `Test-${randomUUID()}` } });
+      expect(setup.statusCode).toBe(201);
+      const token = setup.json().data.accessToken as string;
+      const ownerId = setup.json().data.user.id as string;
+      const auth = { authorization: `Bearer ${token}` };
+      const [node] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('g2-prec-node','local','win32') RETURNING id");
+      const [project] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1,'g2p','C:/g2p') RETURNING id", [node!.id]);
+      const [sessionSplit] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','split') RETURNING id", [project!.id]);
+      const [sessionCut] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','cut') RETURNING id", [project!.id]);
+      const [clock] = await bundle.dbContext.query<Record<string, string>>(`SELECT
+          t::text AS base,
+          (t + interval '300 microseconds')::text AS same_ms_later,
+          (t + interval '10 minutes')::text AS ten_min,
+          (t + interval '10 minutes 1 microsecond')::text AS ten_min_plus1,
+          (t + interval '5 microseconds')::text AS read_at,
+          (t + interval '7 microseconds')::text AS ignored_at,
+          (t - interval '30 minutes')::text AS cutoff,
+          (t - interval '30 minutes' - interval '5 microseconds')::text AS before_cutoff,
+          (t - interval '30 minutes' + interval '5 microseconds')::text AS after_cutoff,
+          (t + interval '2 microseconds')::text AS resolved_cutoff,
+          (t + interval '3 microseconds')::text AS forward_from
+        FROM (SELECT date_trunc('second', clock_timestamp() - interval '1 hour') + interval '0.000200 seconds' AS t) s`);
+      expect(clock).toBeTruthy();
+      await bundle.dbContext.query('UPDATE code_attention_meta SET forward_from = $1::timestamptz', [clock!.forward_from]);
+      await bundle.dbContext.query(`UPDATE code_sessions SET
+          attention_archived_through_at = $2::timestamptz,
+          attention_resolved_through_at = $3::timestamptz
+        WHERE id = $1`, [sessionCut!.id, clock!.cutoff, clock!.resolved_cutoff]);
+      const e1 = '00000000-0000-4000-8000-0000000000a2';
+      const e2 = '00000000-0000-4000-8000-0000000000a1';
+      const e3 = randomUUID();
+      const e4 = randomUUID();
+      const eIgnored = randomUUID();
+      const cBefore = randomUUID();
+      const cAt = randomUUID();
+      const cAfter = randomUUID();
+      const seedEvent = (id: string, sessionId: string, kind: string, sourceKey: string, occurredAt: string,
+        extra: { readAt?: string; ignoredAt?: string } = {}) => bundle.dbContext.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, occurred_at, read_at, ignored_at)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz, $8::timestamptz)`,
+        [id, ownerId, sessionId, kind, sourceKey, occurredAt, extra.readAt ?? null, extra.ignoredAt ?? null]);
+      // 同一毫秒内 200/500 微秒差且 UUID 顺序与时间顺序相反；09:10:00.000200 恰在组内，+.000201 越界一微秒。
+      await seedEvent(e1, sessionSplit!.id, 'failed', 'run:seq:1', clock!.base);
+      await seedEvent(e2, sessionSplit!.id, 'failed', 'run:seq:2', clock!.same_ms_later, { readAt: clock!.read_at });
+      await seedEvent(e3, sessionSplit!.id, 'failed', 'run:seq:3', clock!.ten_min);
+      await seedEvent(e4, sessionSplit!.id, 'failed', 'run:seq:4', clock!.ten_min_plus1);
+      await seedEvent(eIgnored, sessionSplit!.id, 'disconnected', 'run:seq:5', clock!.base, { ignoredAt: clock!.ignored_at });
+      await seedEvent(cBefore, sessionCut!.id, 'failed', 'run:seq:1', clock!.before_cutoff);
+      await seedEvent(cAt, sessionCut!.id, 'failed', 'run:seq:2', clock!.cutoff);
+      await seedEvent(cAfter, sessionCut!.id, 'failed', 'run:seq:3', clock!.after_cutoff);
+      const before = await bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+      expect(before.statusCode).toBe(200);
+      const beforeData = before.json().data;
+      const recentSummary = (data: any) => data.recent.map((group: any) => ({
+        id: group.id, kind: group.kind, sourceCount: group.sourceCount, unreadCount: group.unreadCount,
+        items: group.items.map((item: any) => item.id),
+      }));
+      expect(recentSummary(beforeData)).toEqual([
+        { id: e4, kind: 'failed', sourceCount: 1, unreadCount: 1, items: [e4] },
+        { id: e1, kind: 'failed', sourceCount: 3, unreadCount: 2, items: [e1, e2, e3] },
+        { id: cAfter, kind: 'failed', sourceCount: 1, unreadCount: 1, items: [cAfter] },
+      ]);
+      expect(beforeData.ignored.map(({ id }: { id: string }) => id)).toEqual([eIgnored]);
+      expect(beforeData.counts).toEqual({ unreadCount: 4, pendingCount: 0, ignoredPendingCount: 0 });
+
+      await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: storage.endpoint, bucket: '',
+        region: 'auto', prefix: 'g2p', accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false });
+      const run = await bundle.backupService.runBackup('manual');
+      expect(run.status).toBe('success');
+      // 导出后篡改现库，再恢复回导出快照。
+      await bundle.dbContext.query(`UPDATE code_attention_events SET occurred_at = occurred_at + interval '1 millisecond',
+        read_at = NULL, ignored_at = NULL WHERE id = ANY($1::uuid[])`, [[e1, e2, eIgnored]]);
+      await bundle.dbContext.query('UPDATE code_sessions SET attention_archived_through_at = NULL, attention_resolved_through_at = NULL WHERE id = $1',
+        [sessionCut!.id]);
+      await bundle.dbContext.query("UPDATE code_attention_meta SET forward_from = '2000-01-01T00:00:00Z'");
+      const restored = await bundle.backupService.restoreBackup(run.objectKey!);
+      expect(restored.status).toBe('success');
+
+      const rawEvents = await bundle.dbContext.query<{
+        id: string; occurred_at: string; read_at: string | null; ignored_at: string | null;
+      }>(`SELECT id::text AS id, occurred_at::text AS occurred_at, read_at::text AS read_at, ignored_at::text AS ignored_at
+          FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`,
+      [[e1, e2, e3, e4, eIgnored, cBefore, cAt, cAfter]]);
+      const rawById = new Map(rawEvents.map((row) => [row.id, row]));
+      expect(rawById.get(e1)?.occurred_at).toBe(clock!.base);
+      expect(rawById.get(e2)?.occurred_at).toBe(clock!.same_ms_later);
+      expect(rawById.get(e2)?.read_at).toBe(clock!.read_at);
+      expect(rawById.get(e3)?.occurred_at).toBe(clock!.ten_min);
+      expect(rawById.get(e4)?.occurred_at).toBe(clock!.ten_min_plus1);
+      expect(rawById.get(eIgnored)?.ignored_at).toBe(clock!.ignored_at);
+      expect(rawById.get(cBefore)?.occurred_at).toBe(clock!.before_cutoff);
+      expect(rawById.get(cAt)?.occurred_at).toBe(clock!.cutoff);
+      expect(rawById.get(cAfter)?.occurred_at).toBe(clock!.after_cutoff);
+      expect(await bundle.dbContext.query(
+        `SELECT attention_archived_through_at::text AS archived, attention_resolved_through_at::text AS resolved
+           FROM code_sessions WHERE id = $1`, [sessionCut!.id])).toEqual([
+        { archived: clock!.cutoff, resolved: clock!.resolved_cutoff },
+      ]);
+      expect(await bundle.dbContext.query('SELECT forward_from::text AS forward_from FROM code_attention_meta'))
+        .toEqual([{ forward_from: clock!.forward_from }]);
+
+      const after = await bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+      expect(after.statusCode).toBe(200);
+      const afterData = after.json().data;
+      expect(recentSummary(afterData)).toEqual(recentSummary(beforeData));
+      expect(afterData.ignored.map(({ id }: { id: string }) => id)).toEqual([eIgnored]);
+      expect(afterData.counts).toEqual(beforeData.counts);
+      expect({ ...afterData, revision: beforeData.revision }).toEqual(beforeData);
+      // 组内展开顺序按微秒发生时间而非截断后的毫秒或 UUID。
+      const detailFirst = await bundle.app.inject({
+        url: `/api/v1/code/attention/groups/${e1}?revision=${afterData.revision}&limit=2`, headers: auth });
+      expect(detailFirst.statusCode).toBe(200);
+      expect(detailFirst.json().data.items.map(({ id }: { id: string }) => id)).toEqual([e1, e2]);
+      expect(detailFirst.json().data.cursor).toBeTruthy();
+      const detailNext = await bundle.app.inject({
+        url: `/api/v1/code/attention/groups/${e1}?revision=${afterData.revision}&limit=2&cursor=${encodeURIComponent(detailFirst.json().data.cursor)}`,
+        headers: auth });
+      expect(detailNext.json().data.items.map(({ id }: { id: string }) => id)).toEqual([e3]);
+      expect(detailNext.json().data.cursor).toBeNull();
+    } finally {
+      await bundle.close();
+      await storage.close();
+    }
+  }, 60_000);
+
+  it('M2-ENG-09/M2-BIZ-10 逻辑恢复在派生分组已写一批后注入故障整体回滚并保全权威、草稿、序列、迁移、绑定与维护门', async () => {
+    const storage = await startMemoryWebDav();
+    const batchEvidence: Array<{
+      ownerId: string; batchIndex: number; batchGroups: number; totalGroups: number; persistedRows: number;
+    }> = [];
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory', logger: false, masterKey, jwtSecret, backupKey, enableBackupScheduler: false,
+      restoreFaults: {
+        failAttentionRebuildAfterBatch: true,
+        onAttentionRebuildBatch: (evidence) => { batchEvidence.push(evidence); },
+      },
+    });
+    try {
+      const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
+        payload: { username: 'g2_rb_owner', displayName: 'Rollback', password: `Test-${randomUUID()}` } });
+      expect(setup.statusCode).toBe(201);
+      const token = setup.json().data.accessToken as string;
+      const ownerId = setup.json().data.user.id as string;
+      const auth = { authorization: `Bearer ${token}` };
+      const [node] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('g2-rb-node','local','win32') RETURNING id");
+      const [project] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1,'g2rb','C:/g2rb') RETURNING id", [node!.id]);
+      const [session] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','rb') RETURNING id", [project!.id]);
+      const [conv] = await bundle.dbContext.query<{ id: string }>(
+        "INSERT INTO conversations (kind, title, created_by) VALUES ('dm','RB',$1) RETURNING id", [ownerId]);
+      await bundle.dbContext.query("INSERT INTO conversation_members (conversation_id, member_type, user_id) VALUES ($1,'user',$2)",
+        [conv!.id, ownerId]);
+      await bundle.dbContext.query("INSERT INTO chat_messages (conversation_id, sender_type, content) VALUES ($1,'user','备份来源消息')",
+        [conv!.id]);
+      const sourceQuestion = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO code_questions (id, code_session_id, req_id, title, questions_json, status)
+        VALUES ($1, $2, 'rb-q', '恢复来源提问', '[]'::jsonb, 'pending')`, [sourceQuestion, session!.id]);
+      const sourceEvents = await bundle.dbContext.query<{ id: string; at: string }>(
+        `SELECT gen_random_uuid()::text AS id,
+           (date_trunc('second', clock_timestamp() - interval '1 hour') + interval '0.000200 seconds'
+             + (g - 1) * interval '20 minutes')::text AS at
+         FROM generate_series(1, 2) g`);
+      for (const [index, row] of sourceEvents.entries()) {
+        await bundle.dbContext.query(`INSERT INTO code_attention_events
+          (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+          VALUES ($1, $2, $3, 'failed', $4, $5::timestamptz)`,
+        [row.id, ownerId, session!.id, `run:seq:${index + 1}`, row.at]);
+      }
+      await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: storage.endpoint, bucket: '',
+        region: 'auto', prefix: 'g2rb', accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false });
+      const run = await bundle.backupService.runBackup('manual');
+      expect(run.status).toBe('success');
+
+      // 恢复前目标现场：不同权威消息/事件/问题、派生分组、草稿、整理版本与代表序列值。
+      await bundle.dbContext.query("UPDATE chat_messages SET content = '失败前现库消息'");
+      await bundle.dbContext.query('DELETE FROM code_attention_events');
+      await bundle.dbContext.query('DELETE FROM code_questions');
+      const targetQuestion = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO code_questions (id, code_session_id, req_id, title, questions_json, status)
+        VALUES ($1, $2, 'rb-target-q', '现库提问', '[]'::jsonb, 'pending')`, [targetQuestion, session!.id]);
+      const targetEvent = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO code_attention_events
+        (id, owner_user_id, code_session_id, kind, source_key, occurred_at, ignored_at)
+        VALUES ($1, $2, $3, 'failed', 'run:seq:9', NOW(), NOW())`, [targetEvent, ownerId, session!.id]);
+      const draftId = randomUUID();
+      await bundle.dbContext.query(`INSERT INTO chat_pdf_drafts
+        (id, conversation_id, uploader_user_id, display_name, state, expires_at)
+        VALUES ($1, $2, $3, '失败保留.pdf', 'unread', NOW() + INTERVAL '20 minutes')`,
+      [draftId, conv!.id, ownerId]);
+      await bundle.dbContext.query(`INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+        VALUES ($1, TRUE, 7) ON CONFLICT (owner_user_id) DO UPDATE SET quiet = TRUE, revision = 7`, [ownerId]);
+      await bundle.dbContext.query(`INSERT INTO code_attention_group_cache_meta
+        (owner_user_id, source_revision, generation, dirty, recent_unread_count, valid_until)
+        VALUES ($1, 7, 5, FALSE, 1, NOW() + INTERVAL '7 days')
+        ON CONFLICT (owner_user_id) DO UPDATE SET
+          source_revision = 7, generation = 5, dirty = FALSE, recent_unread_count = 1,
+          valid_until = NOW() + INTERVAL '7 days'`, [ownerId]);
+      const targetAnchor = randomUUID();
+      await bundle.dbContext.query('DELETE FROM code_attention_recent_groups WHERE owner_user_id = $1', [ownerId]);
+      await bundle.dbContext.query(`INSERT INTO code_attention_recent_groups
+        (owner_user_id, anchor_id, code_session_id, kind, first_at, last_at, source_count, unread_count, generation)
+        VALUES ($1, $2, $3, 'failed', NOW(), NOW(), 1, 1, 5)`, [ownerId, targetAnchor, session!.id]);
+      await bundle.dbContext.query('CREATE SEQUENCE public.s13_restore_seq');
+      await bundle.dbContext.query("SELECT setval('public.s13_restore_seq', 77, true)");
+
+      const snapshot = async () => {
+        const tables = ['users', 'conversations', 'conversation_members', 'chat_messages', 'chat_pdf_drafts',
+          'code_sessions', 'code_messages', 'code_approvals', 'code_questions', 'code_attention_meta',
+          'code_attention_owner_state', 'code_attention_events', 'code_attention_group_cache_meta',
+          'code_attention_recent_groups', 'code_session_context_cache', '_nbot_migrations'];
+        const rows: Record<string, unknown> = {};
+        for (const table of tables) rows[table] = await bundle.dbContext.query(`SELECT * FROM ${table} ORDER BY 1`);
+        const structure = {
+          columns: await bundle.dbContext.query(`SELECT table_name, column_name, data_type
+            FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position`),
+          constraints: await bundle.dbContext.query(`SELECT conname, contype, conrelid::regclass::text AS table_name
+            FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY conname`),
+          indexes: await bundle.dbContext.query(`SELECT indexname, indexdef FROM pg_indexes
+            WHERE schemaname = 'public' ORDER BY indexname`),
+          sequence: await bundle.dbContext.query(`SELECT last_value::text AS last_value, is_called FROM public.s13_restore_seq`),
+        };
+        return { rows, structure };
+      };
+      const before = await snapshot();
+      const requestId = randomUUID();
+      await expect(bundle.backupService.restoreBackup(run.objectKey!, {
+        requestId, owner: { sub: ownerId, tokenVersion: 1 },
+      })).rejects.toThrow();
+      expect(batchEvidence.length).toBeGreaterThan(0);
+      expect(batchEvidence[0]).toMatchObject({
+        ownerId, batchIndex: 1, batchGroups: expect.any(Number), totalGroups: expect.any(Number),
+        persistedRows: expect.any(Number),
+      });
+      expect(batchEvidence[0]!.batchGroups).toBeGreaterThan(0);
+      expect(batchEvidence[0]!.persistedRows).toBeGreaterThanOrEqual(batchEvidence[0]!.batchGroups);
+      expect(await snapshot()).toEqual(before);
+      expect(await bundle.dbContext.query('SELECT id::text AS id FROM chat_pdf_drafts WHERE id = $1', [draftId]))
+        .toEqual([{ id: draftId }]);
+      expect(await bundle.dbContext.query(`SELECT quiet, revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1`, [ownerId]))
+        .toEqual([{ quiet: true, revision: '7' }]);
+      expect(await bundle.dbContext.query(`SELECT generation::text AS generation, source_revision::text AS source_revision
+        FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [ownerId]))
+        .toEqual([{ generation: '5', source_revision: '7' }]);
+      expect(await bundle.dbContext.query('SELECT anchor_id::text AS anchor_id FROM code_attention_recent_groups WHERE owner_user_id = $1',
+        [ownerId])).toEqual([{ anchor_id: targetAnchor }]);
+      expect(await bundle.dbContext.query('SELECT last_value::text AS last_value, is_called FROM public.s13_restore_seq'))
+        .toEqual([{ last_value: '77', is_called: true }]);
+      const diag = bundle.backupService.getRestoreDiagnostics();
+      expect(diag.active).toBe(false);
+      expect(diag.errorCode).toBe('RESTORE_ATTENTION_REBUILD_FAILED');
+      expect(bundle.backupService.getMaintenanceState().phase).toBe('open');
+      const binding = await bundle.dbContext.query<{
+        id: string; status: string; error_detail: string | null;
+        request_id: string; request_owner_id: string; request_owner_token_version: number;
+      }>(`SELECT id::text AS id, status, error_detail, request_id::text AS request_id,
+            request_owner_id::text AS request_owner_id, request_owner_token_version
+          FROM backup_runs WHERE request_id = $1`, [requestId]);
+      expect(binding).toHaveLength(1);
+      expect(binding[0]).toMatchObject({
+        status: 'failed', error_detail: RESTORE_UNCOMMITTED_DETAIL,
+        request_id: requestId, request_owner_id: ownerId, request_owner_token_version: 1,
+      });
+      const list = await bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+      expect(list.statusCode).toBe(200);
+      expect(list.json().data.pending.map(({ id }: { id: string }) => id)).toEqual([]);
+    } finally {
+      await bundle.close();
+      await storage.close();
+    }
+  }, 60_000);
+
+  it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
+    'S13/M2-ENG-01/02 PG16 逻辑导出恢复保留问题原单与微秒时间，并兼容缺键旧快照',
+    async () => {
+      const storage = await startMemoryWebDav();
+      const bundle = await createApp({
+        databaseUrl: await dispatchDatabaseUrl(), logger: false, masterKey, jwtSecret, backupKey,
+        enableBackupScheduler: false,
+      });
+      try {
+        const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
+          payload: { username: 'g2_pg_logical', displayName: 'PGLogical', password: `Test-${randomUUID()}` } });
+        expect(setup.statusCode).toBe(201);
+        const token = setup.json().data.accessToken as string;
+        const ownerId = setup.json().data.user.id as string;
+        const auth = { authorization: `Bearer ${token}` };
+        const [node] = await bundle.dbContext.query<{ id: string }>(
+          "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('g2-pgl-node','local','win32') RETURNING id");
+        const [project] = await bundle.dbContext.query<{ id: string }>(
+          "INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1,'g2pgl','C:/g2pgl') RETURNING id", [node!.id]);
+        const [session] = await bundle.dbContext.query<{ id: string }>(
+          "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','PG Logical') RETURNING id", [project!.id]);
+        const [clock] = await bundle.dbContext.query<Record<string, string>>(`SELECT
+            t::text AS base,
+            (t + interval '10 minutes')::text AS ten_min,
+            (t + interval '10 minutes 1 microsecond')::text AS ten_min_plus1,
+            (t + interval '5 microseconds')::text AS read_at
+          FROM (SELECT date_trunc('second', clock_timestamp() - interval '1 hour') + interval '0.000200 seconds' AS t) s`);
+        const questionId = randomUUID();
+        const eQuestion = randomUUID();
+        const eBase = randomUUID();
+        const eTen = randomUUID();
+        const ePlus = randomUUID();
+        await bundle.dbContext.query(`INSERT INTO code_questions
+          (id, code_session_id, req_id, title, questions_json, status, created_at)
+          VALUES ($1, $2, 'pg-logical-q', 'PG 逻辑原问题', '[{"questionId":"q1"}]'::jsonb, 'pending', $3::timestamptz)`,
+        [questionId, session!.id, clock!.base]);
+        await bundle.dbContext.query(`INSERT INTO code_attention_events
+          (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at, read_at) VALUES
+          ($1, $5, $6, 'question', $7, $8, $9::timestamptz, $10::timestamptz),
+          ($2, $5, $6, 'failed', 'run:seq:1', NULL, $9::timestamptz, NULL),
+          ($3, $5, $6, 'failed', 'run:seq:2', NULL, $11::timestamptz, NULL),
+          ($4, $5, $6, 'failed', 'run:seq:3', NULL, $12::timestamptz, NULL)`,
+        [eQuestion, eBase, eTen, ePlus, ownerId, session!.id, `question:${questionId}`, questionId,
+          clock!.base, clock!.read_at, clock!.ten_min, clock!.ten_min_plus1]);
+        await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: storage.endpoint, bucket: '',
+          region: 'auto', prefix: 'g2pgl', accessKey: '', secretKey: '', username: 'u', password: 'p',
+          cronExpr: '0 3 * * *', retentionDays: 7, enabled: false });
+        (bundle.backupService as unknown as { hasBinary: (bin: string) => Promise<boolean> }).hasBinary =
+          async () => false;
+        const run = await bundle.backupService.runBackup('manual');
+        expect(run.status).toBe('success');
+        const uploaded = [...storage.objects.values()][0]!;
+        const snapshot = JSON.parse(gunzipSync(decryptBuffer(uploaded.subarray(8), backupKey)).toString('utf8'));
+        expect(snapshot.format).toBe('nbot_logical_v1');
+        expect(snapshot.tables.code_questions).toHaveLength(1);
+        expect(snapshot.tables.code_attention_events.find(({ id }: { id: string }) => id === eBase).occurred_at)
+          .toBe(clock!.base);
+
+        await bundle.dbContext.query('DELETE FROM code_questions');
+        await bundle.dbContext.query('UPDATE code_attention_events SET occurred_at = NOW(), read_at = NULL');
+        const restored = await bundle.backupService.restoreBackup(run.objectKey!);
+        expect(restored.status).toBe('success');
+        expect(await bundle.dbContext.query('SELECT id::text AS id, title, status FROM code_questions WHERE id = $1',
+          [questionId])).toEqual([{ id: questionId, title: 'PG 逻辑原问题', status: 'pending' }]);
+        const raw = await bundle.dbContext.query<{ id: string; occurred_at: string; read_at: string | null }>(
+          `SELECT id::text AS id, occurred_at::text AS occurred_at, read_at::text AS read_at
+             FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`,
+          [[eQuestion, eBase, eTen, ePlus]]);
+        const rawById = new Map(raw.map((row) => [row.id, row]));
+        expect(rawById.get(eQuestion)).toMatchObject({ occurred_at: clock!.base, read_at: clock!.read_at });
+        expect(rawById.get(eBase)?.occurred_at).toBe(clock!.base);
+        expect(rawById.get(eTen)?.occurred_at).toBe(clock!.ten_min);
+        expect(rawById.get(ePlus)?.occurred_at).toBe(clock!.ten_min_plus1);
+        const list = await bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+        expect(list.statusCode).toBe(200);
+        expect(list.json().data.pending).toContainEqual(expect.objectContaining({ id: eQuestion, sourceId: questionId }));
+
+        const legacyPayload = structuredClone(snapshot);
+        delete legacyPayload.tables.code_questions;
+        const legacyBlob = Buffer.concat([
+          Buffer.from('NBOTBK01', 'ascii'),
+          encryptBuffer(gzipSync(Buffer.from(JSON.stringify(legacyPayload), 'utf8')), backupKey),
+        ]);
+        (bundle.backupService as unknown as {
+          downloadObjectToFile: (targetType: unknown, target: unknown, objectKey: string, destPath: string)
+            => Promise<{ sizeBytes: number; digest: string }>;
+        }).downloadObjectToFile = async (_targetType, _target, _objectKey, destPath) => {
+          await writeFile(destPath, legacyBlob);
+          return { sizeBytes: legacyBlob.byteLength, digest: sha256Hex(legacyBlob) };
+        };
+        const legacyRestored = await bundle.backupService.restoreBackup(`legacy/${randomUUID()}.nbotbk.enc`);
+        expect(legacyRestored.status).toBe('success');
+        expect(await bundle.dbContext.query('SELECT count(*)::int AS count FROM code_questions')).toEqual([{ count: 0 }]);
+        expect(await bundle.dbContext.query('SELECT settled_reason FROM code_attention_events WHERE id = $1', [eQuestion]))
+          .toEqual([{ settled_reason: 'source_invalid' }]);
+      } finally {
+        await bundle.close();
+        await storage.close();
       }
     }, 120_000
   );

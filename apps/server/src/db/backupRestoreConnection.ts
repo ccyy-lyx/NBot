@@ -59,6 +59,19 @@ export interface RestoreFaultHooks {
   stagingWriteFailure?: boolean;
   /** 恢复事务内分组投影重建故障（验证派生投影、审计行与 0053 绑定整体回滚保全）。 */
   failAttentionRebuild?: boolean;
+  /** 重建已向当前恢复事务写入至少一批真实派生分组后再失败（验证部分写回滚与触发点证据）。 */
+  failAttentionRebuildAfterBatch?: boolean;
+  /** 每批分组写入后在同一恢复事务内回查实际行数，供隔离测试留存“确实写过”的触发证据。 */
+  onAttentionRebuildBatch?: (evidence: AttentionRebuildBatchEvidence) => void | Promise<void>;
+}
+
+/** 恢复重建单批派生分组写入后的同事务证据（兼容后续按批读写改造）。 */
+export interface AttentionRebuildBatchEvidence {
+  ownerId: string;
+  batchIndex: number;
+  batchGroups: number;
+  totalGroups: number;
+  persistedRows: number;
 }
 
 /** 私有加密暂存语句的流式解密读取接口（由 restore SQL 暂存文件实现）。 */

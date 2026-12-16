@@ -259,12 +259,13 @@ export async function invalidatePendingAttentionSources(tx: DbTx, sessionId: str
 // ---------- 集合对账：每批会话一次事务，会话行锁、事件结算、待办承接与版本推进均集合化 ----------
 
 type ReconcileSlot = {
-  id: string; archived_at: DateValue | null; attention_archived_through_at: DateValue | null;
+  id: string; archived_at: string | null; attention_archived_through_at: string | null;
   status: string; recovery_status: string; dispatch_seq: string; worker_node_id: string;
 };
 
 type ReconcileRecoveryCandidate = {
-  session_id: string; kind: RecentKind; occurred_at: DateValue;
+  // 历史承接的运行时点直接使用数据库文本，禁止转 JS Date 后按毫秒截断回填。
+  session_id: string; kind: RecentKind; occurred_at: string;
   identity_seq: string | null; identity_run_id: string | null;
 };
 
@@ -272,19 +273,20 @@ type ReconcileRecoveryCandidate = {
 async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promise<AttentionChange[]> {
   const sessionIds = [...new Set(rawSessionIds)].sort();
   if (!sessionIds.length) return [];
-  const slots = await tx.query<ReconcileSlot>(`SELECT s.id, s.archived_at, s.attention_archived_through_at,
+  const slots = await tx.query<ReconcileSlot>(`SELECT s.id, s.archived_at::text AS archived_at,
+      s.attention_archived_through_at::text AS attention_archived_through_at,
       s.status, s.recovery_status, s.dispatch_seq::text AS dispatch_seq, p.worker_node_id
     FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
     WHERE s.id = ANY($1::uuid[]) ORDER BY s.id FOR UPDATE OF s`, [sessionIds]);
   if (!slots.length) return [];
 
-  const cutoffRows = await tx.query<{ id: string; attention_archived_through_at: DateValue | null }>(`UPDATE code_sessions s SET
+  const cutoffRows = await tx.query<{ id: string; attention_archived_through_at: string | null }>(`UPDATE code_sessions s SET
       attention_archived_through_at = GREATEST(s.attention_archived_through_at, s.archived_at,
         (SELECT MAX(created_at) FROM code_permission_audit WHERE code_session_id = s.id
           AND event_type IN ('code_session.archive','code_session.unarchive')))
     WHERE s.id = ANY($1::uuid[]) AND (s.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM code_permission_audit
       WHERE code_session_id = s.id AND event_type IN ('code_session.archive','code_session.unarchive')))
-    RETURNING s.id, s.attention_archived_through_at`, [sessionIds]);
+    RETURNING s.id, s.attention_archived_through_at::text AS attention_archived_through_at`, [sessionIds]);
   const cutoffMap = new Map(cutoffRows.map((row) => [row.id, row.attention_archived_through_at]));
   for (const slot of slots) if (cutoffMap.has(slot.id)) slot.attention_archived_through_at = cutoffMap.get(slot.id) ?? null;
 
@@ -359,7 +361,7 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
               (c.dispatch_seq IS NULL AND c.occurred_at > s2.attention_resolved_through_at))))
         ORDER BY c.session_id, c.occurred_at DESC, c.run_id NULLS LAST
       )
-      SELECT picked.session_id, picked.kind, picked.occurred_at,
+      SELECT picked.session_id, picked.kind, picked.occurred_at::text AS occurred_at,
         ident.dispatch_seq::text AS identity_seq, ident.run_id AS identity_run_id
       FROM picked
       LEFT JOIN LATERAL (
@@ -374,7 +376,7 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
           AND (picked.dispatch_seq IS NULL OR r.dispatch_seq IS NULL OR r.dispatch_seq = picked.dispatch_seq)
         ORDER BY m.dispatch_seq DESC NULLS LAST LIMIT 1
       ) ident ON TRUE`, [recoveryIds]);
-    const rows: Array<{ sessionId: string; kind: RecentKind; key: string; occurredAt: DateValue; seq: string | null }> = [];
+    const rows: Array<{ sessionId: string; kind: RecentKind; key: string; occurredAt: string; seq: string | null }> = [];
     for (const candidate of candidates) {
       if (candidate.identity_seq !== null) {
         rows.push({ sessionId: candidate.session_id, kind: candidate.kind, key: `run:seq:${candidate.identity_seq}`,

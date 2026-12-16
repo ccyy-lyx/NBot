@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { createApp, type ServerBundle } from '../src/app.js';
 import { createDbContext, type DbContext } from '../src/db/index.js';
+import { encryptBuffer } from '../src/lib/crypto.js';
 import { signAccessToken } from '../src/services/authService.js';
 import {
   RESTORE_DB_LOCK_KEY_1,
@@ -446,6 +447,141 @@ async function assertAttentionGroupsSchema(db: DbContext) {
       'code_attention_recent_groups_unread_count_check', 'code_attention_recent_groups_generation_check']]
   );
   expect(checks).toHaveLength(8);
+}
+
+async function snapshotRestoreState(db: DbContext) {
+  const tables = ['users', 'family_invites', 'user_sessions', 'member_profiles', 'provider_configs',
+    'model_routes', 'bots', 'conversations', 'conversation_members', 'conversation_pins', 'chat_messages',
+    'group_collab_runs', 'bot_schedules', 'memories', 'worker_nodes', 'authorized_projects', 'code_sessions',
+    'code_messages', 'code_approvals', 'code_questions', 'code_attention_meta', 'code_attention_owner_state',
+    'code_attention_events', 'code_attention_group_cache_meta', 'code_attention_recent_groups',
+    'chat_pdf_drafts', 'code_session_context_cache', 'notification_channels', 'workflow_bundle_state',
+    '_nbot_migrations'];
+  const rows: Record<string, unknown> = {};
+  for (const table of tables) rows[table] = await db.query(`SELECT * FROM ${table} ORDER BY 1`);
+  const columns = await db.query(`SELECT table_name, column_name, data_type, is_nullable
+    FROM information_schema.columns WHERE table_schema = 'public' ORDER BY table_name, ordinal_position`);
+  const constraints = await db.query(`SELECT conname, contype, conrelid::regclass::text AS table_name,
+      pg_get_constraintdef(oid) AS definition
+    FROM pg_constraint WHERE connamespace = 'public'::regnamespace ORDER BY conname`);
+  const indexes = await db.query(`SELECT indexname, indexdef FROM pg_indexes
+    WHERE schemaname = 'public' ORDER BY indexname`);
+  let sequence: unknown[] = [];
+  const seqPresent = await db.query<{ present: string | null }>(
+    `SELECT to_regclass('public.s13_restore_seq')::text AS present`);
+  if (seqPresent[0]?.present) {
+    sequence = await db.query(`SELECT last_value::text AS last_value, is_called FROM public.s13_restore_seq`);
+  }
+  return { rows, columns, constraints, indexes, sequence };
+}
+
+/** 0052 旧库先写入可读 PDF 草稿，再按 0053、0054 原序升级并核对双空、本人读取绑定、他人拒绝零副作用。 */
+async function runLegacy0052PdfDraftUpgradeScenario(databaseUrl: string, label: string) {
+  const previousDir = await makePreviousMigrationsDir('0052_code_context_cache.sql');
+  const ownerId = randomUUID();
+  const familyId = randomUUID();
+  const conversationId = randomUUID();
+  const draftId = randomUUID();
+  const draftText = `旧版可读草稿-${label}`;
+  let bundle: ServerBundle | null = null;
+  const db = await createDbContext({ databaseUrl });
+  try {
+    expect((await db.runMigrations(previousDir)).at(-1)).toBe('0052_code_context_cache.sql');
+    const draftColumnsAt0052 = await db.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'chat_pdf_drafts'
+          AND column_name = ANY($1::text[])`, [['attempt_id', 'publication_sealed']]);
+    expect(draftColumnsAt0052).toEqual([]);
+    await db.query(`INSERT INTO users (id, username, display_name, role, status) VALUES
+      ($1, $2, '旧库主人', 'owner', 'active'), ($3, $4, '旧库家人', 'family', 'active')`,
+    [ownerId, `legacy_owner_${label}_${randomUUID().slice(0, 6)}`,
+      familyId, `legacy_family_${label}_${randomUUID().slice(0, 6)}`]);
+    await db.query(`INSERT INTO conversations (id, kind, title, created_by)
+      VALUES ($1, 'group', '旧库会话', $2)`, [conversationId, ownerId]);
+    await db.query(`INSERT INTO conversation_members (conversation_id, member_type, user_id) VALUES
+      ($1, 'user', $2), ($1, 'user', $3)`, [conversationId, ownerId, familyId]);
+    const ciphertext = encryptBuffer(Buffer.from(draftText, 'utf8'), testMasterKey,
+      Buffer.from(`chat-pdf-v1:${draftId}:${conversationId}:${ownerId}`));
+    await db.query(`INSERT INTO chat_pdf_drafts
+      (id, conversation_id, uploader_user_id, display_name, state, size_bytes, page_count, truncated,
+       text_ciphertext, expires_at)
+      VALUES ($1, $2, $3, '旧版可读.pdf', 'readable', 321, 2, FALSE, $4, NOW() + INTERVAL '20 minutes')`,
+    [draftId, conversationId, ownerId, ciphertext]);
+    const beforeUpgrade = await db.query<{ created_at_text: string; expires_at_text: string; state: string }>(
+      `SELECT created_at::text AS created_at_text, expires_at::text AS expires_at_text, state
+         FROM chat_pdf_drafts WHERE id = $1`, [draftId]);
+
+    expect(await db.runMigrations()).toEqual([
+      '0053_backup_restore_request_identity.sql',
+      '0054_code_attention_groups.sql',
+    ]);
+    expect(await db.runMigrations()).toEqual([]);
+    const upgraded = await db.query<{
+      attempt_id: string | null; publication_sealed: boolean | null; state: string;
+      created_at_text: string; expires_at_text: string; display_name: string;
+    }>(`SELECT attempt_id, publication_sealed, state, created_at::text AS created_at_text,
+          expires_at::text AS expires_at_text, display_name
+        FROM chat_pdf_drafts WHERE id = $1`, [draftId]);
+    expect(upgraded).toEqual([{
+      attempt_id: null, publication_sealed: null, state: 'readable',
+      created_at_text: beforeUpgrade[0]!.created_at_text,
+      expires_at_text: beforeUpgrade[0]!.expires_at_text,
+      display_name: '旧版可读.pdf',
+    }]);
+    await db.close();
+
+    bundle = await createApp({
+      databaseUrl, logger: false, masterKey: testMasterKey, jwtSecret: testJwtSecret,
+      backupKey: testBackupKey, enableBackupScheduler: false,
+    });
+    const ownerToken = signAccessToken({ sub: ownerId, role: 'owner', tv: 1 }, testJwtSecret);
+    const familyToken = signAccessToken({ sub: familyId, role: 'family', tv: 1 }, testJwtSecret);
+    const draftUrl = `/api/v1/conversations/${conversationId}/pdf-drafts/${draftId}`;
+    const owned = await bundle.app.inject({ method: 'GET', url: draftUrl,
+      headers: { authorization: `Bearer ${ownerToken}` } });
+    expect(owned.statusCode, owned.body).toBe(200);
+    expect(owned.json().data).toMatchObject({
+      draftId, displayName: '旧版可读.pdf', sizeBytes: 321, pageCount: 2, status: 'readable',
+      truncated: false, failure: null,
+    });
+    const beforeForbidden = await snapshotRestoreState(bundle.dbContext);
+    const forbiddenDraft = await Promise.all([
+      bundle.app.inject({ method: 'GET', url: draftUrl, headers: { authorization: `Bearer ${familyToken}` } }),
+      bundle.app.inject({ method: 'DELETE', url: draftUrl, headers: { authorization: `Bearer ${familyToken}` } }),
+      bundle.app.inject({ method: 'POST', url: `/api/v1/conversations/${conversationId}/messages`,
+        headers: { authorization: `Bearer ${familyToken}` },
+        payload: { content: '', clientMsgId: randomUUID(), pdfDraftId: draftId } }),
+    ]);
+    for (const response of forbiddenDraft) {
+      expect(response.statusCode).toBe(403);
+      expect(response.json().error.code).toBe('PDF_ATTACHMENT_FORBIDDEN');
+    }
+    expect(await snapshotRestoreState(bundle.dbContext)).toEqual(beforeForbidden);
+
+    const bound = await bundle.app.inject({ method: 'POST', url: `/api/v1/conversations/${conversationId}/messages`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { content: '', clientMsgId: randomUUID(), pdfDraftId: draftId } });
+    expect(bound.statusCode, bound.body).toBe(201);
+    const message = bound.json().data.userMessage as { id: string; meta: { pdf: Record<string, unknown> } };
+    expect(message.meta.pdf).toMatchObject({
+      kind: 'pdf', source: 'local_upload', displayName: '旧版可读.pdf', sizeBytes: 321,
+      pageCount: 2, status: 'readable', truncated: false,
+    });
+    expect(await bundle.dbContext.query(
+      `SELECT state, text_ciphertext, bound_message_id::text AS bound_message_id,
+              attempt_id, publication_sealed
+         FROM chat_pdf_drafts WHERE id = $1`, [draftId])).toEqual([{
+      state: 'bound', text_ciphertext: null, bound_message_id: message.id,
+      attempt_id: null, publication_sealed: null,
+    }]);
+    expect(await bundle.dbContext.query(
+      'SELECT pdf_send_draft_id::text AS draft_id FROM chat_messages WHERE id = $1', [message.id]))
+      .toEqual([{ draft_id: draftId }]);
+  } finally {
+    if (bundle) await bundle.close().catch(() => undefined);
+    await db.close().catch(() => undefined);
+    await rm(previousDir, { recursive: true, force: true });
+  }
 }
 
 /** 核心真实 HTTP + 真库闭环：两种驱动共用，覆盖四态中的成功/未提交、并发、竞争、20 条外与旧客户端。 */
@@ -1700,4 +1836,18 @@ describe('S11A 恢复请求身份与精确查询', () => {
       await rm(previousDir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('S13/B4 0052 旧库可读 PDF 草稿升级到 0054 后双空、本人读取绑定、他人拒绝零副作用（PGlite）', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'nbot-s13-pdf0052-'));
+    try {
+      await runLegacy0052PdfDraftUpgradeScenario(`pglite://${dir}`, 'pglite');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  it.runIf(hasPostgres)('S13/B4 PG16 0052 旧库可读 PDF 草稿升级到 0054 后双空、本人读取绑定、他人拒绝零副作用', async () => {
+    const url = await dispatchDatabaseUrl();
+    await runLegacy0052PdfDraftUpgradeScenario(url, 'pg');
+  }, 90_000);
 });

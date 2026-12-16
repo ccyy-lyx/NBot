@@ -1228,3 +1228,124 @@ it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))('S13 PROVES truly
   const afterRestart = await f.snapshot();
   expect(afterRestart.pending.every(({ readAt }) => Boolean(readAt))).toBe(true);
 }), 45_000);
+
+it('S13/M2-BIZ-02 start-up backfill preserves microsecond run, archive, resolved cutoff and pending source times', async () => withAttentionFixture(async (f) => {
+  const [projectRow] = await f.db.query<{ worker_node_id: string }>(
+    'SELECT worker_node_id::text AS worker_node_id FROM authorized_projects WHERE id = $1', [f.projectId]);
+  const workerNodeId = projectRow!.worker_node_id;
+  const [clock] = await f.db.query<Record<string, string>>(`SELECT
+      t::text AS base,
+      (t + interval '300 microseconds')::text AS plus300,
+      (t + interval '1 microsecond')::text AS plus1,
+      (t - interval '1 microsecond')::text AS minus1
+    FROM (SELECT date_trunc('second', clock_timestamp() - interval '1 hour') + interval '0.000200 seconds' AS t) s`);
+  const base = clock!.base;
+  const makeSession = async () => {
+    const id = await f.session();
+    return id;
+  };
+  const setArchiveCutoff = (sessionId: string, cutoff: string) => f.db.query(
+    `UPDATE code_sessions SET status = 'aborted', dispatch_seq = 1, active_dispatch_seq = NULL,
+       active_run_id = NULL, recovery_status = 'none', attention_archived_through_at = $2::timestamptz
+     WHERE id = $1`, [sessionId, cutoff]);
+  const setResolvedCutoff = (sessionId: string, cutoff: string) => f.db.query(
+    `UPDATE code_sessions SET status = 'aborted', dispatch_seq = 0, active_dispatch_seq = NULL,
+       active_run_id = NULL, recovery_status = 'none', attention_resolved_through_at = $2::timestamptz
+     WHERE id = $1`, [sessionId, cutoff]);
+  const insertAbortedRun = (sessionId: string, runId: string, endedAt: string) => f.db.query(
+    `INSERT INTO code_turn_runs
+       (code_session_id, worker_node_id, run_id, status, dispatch_seq, started_at, ended_at)
+     VALUES ($1, $2, $3, 'aborted', 1, $4::timestamptz - interval '1 minute', $4::timestamptz)`,
+    [sessionId, workerNodeId, runId, endedAt]);
+  const insertLegacyAbortedRun = (sessionId: string, runId: string, endedAt: string) => f.db.query(
+    `INSERT INTO code_turn_runs
+       (code_session_id, worker_node_id, run_id, status, dispatch_seq, started_at, ended_at)
+     VALUES ($1, $2, $3, 'aborted', NULL, $4::timestamptz - interval '1 minute', $4::timestamptz)`,
+    [sessionId, workerNodeId, runId, endedAt]);
+
+  // 归档截止后 300 微秒与后 1 微秒的合法旧失败都应承接，且发生时间保留数据库微秒原值。
+  const archiveAfter300 = await makeSession();
+  await setArchiveCutoff(archiveAfter300, base);
+  await insertAbortedRun(archiveAfter300, randomUUID(), clock!.plus300);
+  const archiveAfter1 = await makeSession();
+  await setArchiveCutoff(archiveAfter1, base);
+  await insertAbortedRun(archiveAfter1, randomUUID(), clock!.plus1);
+  // 恰等于或早于归档截止的旧失败不得补录。
+  const archiveEqual = await makeSession();
+  await setArchiveCutoff(archiveEqual, base);
+  await insertAbortedRun(archiveEqual, randomUUID(), base);
+  const archiveBefore = await makeSession();
+  await setArchiveCutoff(archiveBefore, base);
+  await insertAbortedRun(archiveBefore, randomUUID(), clock!.minus1);
+  // 结清截止后 1 微秒承接，恰等于截止不承接。
+  const resolvedAfter1 = await makeSession();
+  await setResolvedCutoff(resolvedAfter1, base);
+  await insertLegacyAbortedRun(resolvedAfter1, randomUUID(), clock!.plus1);
+  const resolvedEqual = await makeSession();
+  await setResolvedCutoff(resolvedEqual, base);
+  await insertLegacyAbortedRun(resolvedEqual, randomUUID(), base);
+  // 旧待回答来源创建时间晚于归档截止 1 微秒，启动回填仍保留微秒时间并可核实显示。
+  const pendingSession = await makeSession();
+  await f.db.query(`UPDATE code_sessions SET attention_archived_through_at = $2::timestamptz WHERE id = $1`,
+    [pendingSession, base]);
+  const pendingQuestionId = randomUUID();
+  await f.db.query(`INSERT INTO code_questions
+    (id, code_session_id, req_id, title, questions_json, status, created_at)
+    VALUES ($1, $2, 'g2-hist-q', '历史待回答', '[]'::jsonb, 'pending', $3::timestamptz)`,
+  [pendingQuestionId, pendingSession, clock!.plus1]);
+
+  await f.restart();
+  const allSessions = [archiveAfter300, archiveAfter1, archiveEqual, archiveBefore,
+    resolvedAfter1, resolvedEqual, pendingSession];
+  const events = await f.db.query<{
+    code_session_id: string; source_key: string; kind: string; occurred_at_text: string;
+  }>(`SELECT code_session_id::text AS code_session_id, source_key, kind, occurred_at::text AS occurred_at_text
+      FROM code_attention_events WHERE code_session_id = ANY($1::uuid[])
+      ORDER BY code_session_id, source_key`, [allSessions]);
+  const eventsBySession = new Map<string, Array<{ source_key: string; kind: string; occurred_at_text: string }>>();
+  for (const event of events) {
+    const list = eventsBySession.get(event.code_session_id) ?? [];
+    list.push({ source_key: event.source_key, kind: event.kind, occurred_at_text: event.occurred_at_text });
+    eventsBySession.set(event.code_session_id, list);
+  }
+  expect(eventsBySession.get(archiveAfter300)).toEqual([
+    { source_key: 'run:seq:1', kind: 'aborted', occurred_at_text: clock!.plus300 },
+  ]);
+  expect(eventsBySession.get(archiveAfter1)).toEqual([
+    { source_key: 'run:seq:1', kind: 'aborted', occurred_at_text: clock!.plus1 },
+  ]);
+  expect(eventsBySession.get(archiveEqual)).toBeUndefined();
+  expect(eventsBySession.get(archiveBefore)).toBeUndefined();
+  expect(eventsBySession.get(resolvedAfter1)).toEqual([
+    { source_key: expect.stringMatching(/^run:legacy:/), kind: 'aborted', occurred_at_text: clock!.plus1 },
+  ]);
+  expect(eventsBySession.get(resolvedEqual)).toBeUndefined();
+  expect(eventsBySession.get(pendingSession)).toEqual([
+    { source_key: `question:${pendingQuestionId}`, kind: 'question', occurred_at_text: clock!.plus1 },
+  ]);
+  const groups = await f.db.query<{ code_session_id: string; first_at_text: string; last_at_text: string }>(
+    `SELECT code_session_id::text AS code_session_id, first_at::text AS first_at_text, last_at::text AS last_at_text
+       FROM code_attention_recent_groups WHERE code_session_id = ANY($1::uuid[]) ORDER BY code_session_id`,
+  [allSessions]);
+  const groupBySession = new Map(groups.map((row) => [row.code_session_id, row]));
+  expect(groupBySession.get(archiveAfter300)).toMatchObject({
+    first_at_text: clock!.plus300, last_at_text: clock!.plus300,
+  });
+  expect(groupBySession.get(archiveAfter1)).toMatchObject({
+    first_at_text: clock!.plus1, last_at_text: clock!.plus1,
+  });
+  expect(groupBySession.get(resolvedAfter1)).toMatchObject({
+    first_at_text: clock!.plus1, last_at_text: clock!.plus1,
+  });
+  expect(groupBySession.has(archiveEqual)).toBe(false);
+  expect(groupBySession.has(archiveBefore)).toBe(false);
+  expect(groupBySession.has(resolvedEqual)).toBe(false);
+  const snapshot = await f.snapshot('?limit=10');
+  expect(snapshot.recent.map(({ sessionId }) => sessionId).sort()).toEqual(
+    [archiveAfter300, archiveAfter1, resolvedAfter1].sort());
+  expect(snapshot.pending.map(({ sessionId, sourceId }) => [sessionId, sourceId]))
+    .toEqual([[pendingSession, pendingQuestionId]]);
+  const sourceTime = await f.db.query<{ created_at: string }>(
+    'SELECT created_at::text AS created_at FROM code_questions WHERE id = $1', [pendingQuestionId]);
+  expect(sourceTime).toEqual([{ created_at: clock!.plus1 }]);
+}), 45_000);
