@@ -50,6 +50,7 @@ import {
 } from './services/authService.js';
 import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
+import { cleanupStaleRestoreStaging } from './services/backupRestoreArchive.js';
 import {
   BackupRestoreMaintenance,
   checkPendingRestoreOnStartup,
@@ -319,7 +320,12 @@ export async function createApp(
       );
   });
 
-  // 启动时先核验未结清的恢复凭证，再决定是否运行迁移、对账与后台调度。
+  // 启动时先清理上次崩溃遗留的私有恢复暂存，再核验未结清的恢复凭证并决定是否运行迁移、对账与后台调度。
+  try {
+    await cleanupStaleRestoreStaging();
+  } catch {
+    app.log.warn('恢复暂存目录启动清理失败，本次继续启动并保留既有目录待后续清理');
+  }
   const restoreMigrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
   const startupPendingRestore = await checkPendingRestoreOnStartup({
     dbContext,

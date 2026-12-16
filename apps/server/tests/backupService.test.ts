@@ -62,7 +62,17 @@ async function restoreArchiveViaService(service: BackupService, archive: Buffer)
     Buffer.from('NBOTBK01', 'ascii'),
     encryptBuffer(gzipSync(Buffer.from(JSON.stringify(envelope), 'utf8')), testBackupKey),
   ]);
-  (service as unknown as { downloadObject: () => Promise<Buffer> }).downloadObject = async () => blob;
+  (service as unknown as {
+    downloadObjectToFile: (
+      targetType: unknown,
+      target: unknown,
+      objectKey: string,
+      destPath: string
+    ) => Promise<{ sizeBytes: number; digest: string }>;
+  }).downloadObjectToFile = async (_targetType, _target, _objectKey, destPath) => {
+    await writeFile(destPath, blob);
+    return { sizeBytes: blob.byteLength, digest: sha256Hex(blob) };
+  };
   return service.restoreBackup(`b3/${randomUUID()}.nbotbk.enc`);
 }
 
@@ -826,8 +836,17 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
           Buffer.from('NBOTBK01', 'ascii'),
           encryptBuffer(gzipSync(Buffer.from(JSON.stringify(payload), 'utf8')), testBackupKey),
         ]);
-        (bundle.backupService as unknown as { downloadObject: () => Promise<Buffer> }).downloadObject =
-          async () => blob;
+        (bundle.backupService as unknown as {
+          downloadObjectToFile: (
+            targetType: unknown,
+            target: unknown,
+            objectKey: string,
+            destPath: string
+          ) => Promise<{ sizeBytes: number; digest: string }>;
+        }).downloadObjectToFile = async (_targetType, _target, _objectKey, destPath) => {
+          await writeFile(destPath, blob);
+          return { sizeBytes: blob.byteLength, digest: sha256Hex(blob) };
+        };
         return bundle.backupService.restoreBackup(`legacy/${randomUUID()}.nbotbk.enc`);
       };
 

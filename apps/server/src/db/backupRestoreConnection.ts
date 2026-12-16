@@ -2,8 +2,24 @@
  * 备份恢复的独立 PostgreSQL 连接、数据库级会话独占锁与控制连接。
  * 恢复事务、提交结果核验和锁等待全部走独立会话，绝不复用业务连接池。
  */
+import { PassThrough, type Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createRequire } from 'node:module';
 import pg from 'pg';
 import type { DbTx } from './index.js';
+
+const require = createRequire(import.meta.url);
+type PgCopyFromFactory = (
+  sqlText: string,
+  options?: { highWaterMark?: number }
+) => Writable & {
+  rowCount: number;
+  destroy(error?: Error): void;
+};
+const copyStreams = require('pg-copy-streams') as { from: PgCopyFromFactory };
+
+/** 流式 COPY 或分块语句发送的流控缓冲量级（64 KiB）。 */
+export const RESTORE_STREAM_HIGH_WATER_MARK = 64 * 1024;
 
 /** 数据库级会话独占锁的固定双键（同一数据库内的恢复与控制核验共用）。 */
 export const RESTORE_DB_LOCK_KEY_1 = 0x4e424f54;
@@ -31,6 +47,29 @@ export interface RestoreFaultHooks {
   loseRollbackReceipt?: boolean;
   /** 控制连接不可用（可传函数在运行时切换）。 */
   controlUnavailable?: boolean | (() => boolean);
+  /** 归档输出累计达到该字节数时终止 pg_restore 子进程（验证非零退出收口）。 */
+  killPgRestoreAfterArchiveBytes?: number;
+  /** COPY 已送入数据达到该字节数时销毁 COPY 流（验证断流回滚）。 */
+  destroyCopyStreamAfterDataBytes?: number;
+  /** COPY 已送入数据达到该字节数时模拟恢复取消/期限触发的统一收口。 */
+  cancelRestoreAfterCopyBytes?: number;
+  /** COPY 已送入数据达到该字节数时销毁专用连接（验证连接故障后核验未提交）。 */
+  dropRestoreConnectionAfterCopyBytes?: number;
+}
+
+/** 私有加密暂存语句的流式解密读取接口（由 restore SQL 暂存文件实现）。 */
+export interface StagedStatementReader {
+  readonly totalBytes: number;
+  streamPlaintext(onChunk: (chunk: Buffer) => Promise<void>): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** 正在进行 COPY FROM STDIN 的流式写入句柄；写入背压与数据库响应均在内部收口。 */
+export interface PostgresCopyIngestHandle {
+  write(chunk: Buffer): Promise<void>;
+  end(): Promise<void>;
+  abort(error?: Error): void;
+  bufferedBytes(): number;
 }
 
 export interface RestoreFaultOptions {
@@ -109,11 +148,18 @@ function rowsOf<T extends Record<string, unknown>>(result: pg.QueryResult): T[] 
 export class PostgresRestoreSession implements DbTx {
   private readonly client: pg.Client;
   public pid: number | null = null;
+  /** 专用恢复连接是否使用 TLS 加密（用于验证与诊断，不记录连接凭据）。 */
+  public tls: boolean | null = null;
   public connected = false;
   public lockHeld = false;
   public inTransaction = false;
   public closed = false;
   private destroyed = false;
+  private activeCopy: PostgresCopyIngest | null = null;
+
+  private get databaseUrlForCancel(): string {
+    return this.databaseUrl;
+  }
 
   constructor(
     private readonly databaseUrl: string,
@@ -128,6 +174,8 @@ export class PostgresRestoreSession implements DbTx {
       application_name: 'nbot-restore',
     };
     this.client = new pg.Client(clientOptions);
+    // 断线/销毁传输时的底层错误由查询回调与提交核验流程收口，避免无人监听的 error 事件逃逸。
+    this.client.on('error', () => undefined);
   }
 
   public get isDestroyed(): boolean {
@@ -144,6 +192,15 @@ export class PostgresRestoreSession implements DbTx {
     try {
       const result = await this.client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
       this.pid = result.rows[0]?.pid ?? null;
+      try {
+        const tlsResult = await this.client.query<{ tls: boolean | null }>(
+          `SELECT ssl AS tls FROM pg_stat_ssl WHERE pid = pg_backend_pid()`
+        );
+        this.tls = tlsResult.rows[0]?.tls ?? null;
+      } catch {
+        // 受限环境不允许读取 pg_stat_ssl 时回退到连接配置本身，不阻断恢复。
+        this.tls = Boolean((this.client as unknown as { ssl?: unknown }).ssl);
+      }
       await this.client.query("SET client_encoding = 'UTF8'");
       await this.client.query('SET synchronous_commit = on');
       await this.client.query('SET row_security = off');
@@ -210,6 +267,119 @@ export class PostgresRestoreSession implements DbTx {
 
   async copyFromStdin(sqlText: string, data: string): Promise<void> {
     await copyFromStdinOnPgClient(this.client, sqlText, data);
+  }
+
+  /** 在专用连接上执行单条普通 SQL，并等待实际结果与 ReadyForQuery 后返回。 */
+  async executeStatement(sqlText: string): Promise<void> {
+    try {
+      await this.client.query(sqlText);
+    } catch (error) {
+      const state = sqlState(error);
+      if (state === '55P03') throw new RestoreStageError('replay', 'RESTORE_LOCK_TIMEOUT');
+      if (state === '57014') throw new RestoreStageError('replay', 'RESTORE_STATEMENT_TIMEOUT');
+      throw new RestoreStageError('replay', 'RESTORE_STATEMENT_FAILED');
+    }
+  }
+
+  /** 创建一个带 pipeline 回压的 COPY FROM STDIN 写入句柄（同一专用连接串行使用）。 */
+  startCopyStream(
+    command: string,
+    observer?: { onBackpressure?: () => void; onBuffered?: (bytes: number) => void }
+  ): PostgresCopyIngestHandle {
+    if (this.destroyed || !this.connected) {
+      throw new RestoreStageError('replay', 'RESTORE_CONNECTION_LOST');
+    }
+    const ingest = new PostgresCopyIngest(this.client, command, observer);
+    this.activeCopy = ingest;
+    return ingest;
+  }
+
+  /**
+   * 在同一专用 Client 上以流式方式回放私有加密暂存的大语句：
+   * 先声明完整的 PostgreSQL simple-query 帧长度，再分块回压发送语句字节与零结束符，
+   * 等待实际执行结果和 ReadyForQuery 后才返回，期间不把整条语句拼进内存。
+   */
+  async executeStagedStatement(
+    reader: StagedStatementReader,
+    options: {
+      deadlineAt: number;
+      onBackpressure?: () => void;
+      onChunkSent?: (bytes: number) => void;
+    }
+  ): Promise<void> {
+    if (this.destroyed || !this.connected) {
+      throw new RestoreStageError('replay', 'RESTORE_CONNECTION_LOST');
+    }
+    const totalBytes = reader.totalBytes;
+    if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0 || totalBytes + 5 > 0x7fffffff) {
+      throw new RestoreStageError('replay', 'RESTORE_STATEMENT_TOO_LARGE');
+    }
+    const connection = (this.client as unknown as {
+      connection?: { stream?: NodeJS.WritableStream & { write(chunk: Buffer): boolean; destroy(error?: Error): void } };
+    }).connection;
+    const stream = connection?.stream;
+    if (!stream) throw new RestoreStageError('replay', 'RESTORE_CONNECTION_LOST');
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (error) reject(error);
+        else resolve();
+      };
+      const query = new (pg as unknown as {
+        Query: new (
+          config: { text: string },
+          callback: (err: Error | null) => void
+        ) => pg.Query & { submit?: (conn: unknown) => Error | null };
+      }).Query({ text: '' }, (err) => {
+        if (err) finish(new RestoreStageError('replay', 'RESTORE_STATEMENT_FAILED'));
+        else finish();
+      });
+      query.submit = () => {
+        void (async () => {
+          try {
+            const header = Buffer.alloc(5);
+            header[0] = 0x51; // PostgreSQL simple-query 'Q' 消息
+            header.writeInt32BE(totalBytes + 5, 1); // 4 字节长度字段 + 语句字节 + 1 字节零结束符
+            await writeStreamChunk(stream, header, options, true);
+            await reader.streamPlaintext(async (chunk) => {
+              await writeStreamChunk(stream, chunk, options, true);
+            });
+            await writeStreamChunk(stream, Buffer.from([0]), options, true);
+          } catch (error) {
+            // 发送阶段失败时销毁底层传输，让客户端查询以连接错误收口并进入核验。
+            try {
+              stream.destroy(error instanceof Error ? error : new Error('staged query send failed'));
+            } catch {
+              // 连接已断开时由查询错误回调收口
+            }
+          }
+        })();
+        return null;
+      };
+      try {
+        (this.client.query as unknown as (queryObject: unknown) => void).call(this.client, query);
+      } catch {
+        finish(new RestoreStageError('replay', 'RESTORE_STATEMENT_FAILED'));
+      }
+    }).catch(async (error) => {
+      try {
+        await reader.close();
+      } catch {
+        // 读取句柄已关闭
+      }
+      if (error instanceof RestoreStageError) throw error;
+      throw new RestoreStageError('replay', 'RESTORE_STATEMENT_FAILED');
+    });
+    await reader.close();
+  }
+
+  /** 取消当前专用连接后端上仍在执行的语句/COPY（由独立短连接发送，不影响业务连接池）。 */
+  async cancelActiveBackend(timeoutMs: number): Promise<boolean> {
+    if (!this.databaseUrlForCancel || !this.pid) return false;
+    return cancelPostgresBackend(this.databaseUrlForCancel, this.pid, timeoutMs);
   }
 
   /** 正常提交：明确收到 COMMIT 回执才算成功；回执丢失/超时抛出未知结果错误。 */
@@ -295,6 +465,12 @@ export class PostgresRestoreSession implements DbTx {
     if (this.destroyed) return;
     this.destroyed = true;
     try {
+      this.activeCopy?.abort(new Error('restore connection destroyed'));
+    } catch {
+      // 忽略流已销毁
+    }
+    this.activeCopy = null;
+    try {
       const connection = (this.client as unknown as {
         connection?: { stream?: { destroy?: () => void } };
       }).connection;
@@ -314,6 +490,178 @@ export class PostgresRestoreSession implements DbTx {
   }
 }
 
+/** 带 64 KiB 量级回压的 COPY FROM STDIN 写入实现：上游写入经 pipeline 驱动 pg-copy-streams。 */
+class PostgresCopyIngest implements PostgresCopyIngestHandle {
+  private readonly input: PassThrough;
+  private readonly copyStream: Writable & { rowCount: number; destroy(error?: Error): void };
+  private readonly done: Promise<void>;
+  private finished = false;
+  private aborted = false;
+
+  constructor(
+    client: pg.Client,
+    command: string,
+    private readonly observer?: { onBackpressure?: () => void; onBuffered?: (bytes: number) => void }
+  ) {
+    this.input = new PassThrough({ highWaterMark: RESTORE_STREAM_HIGH_WATER_MARK });
+    this.copyStream = client.query(
+      copyStreams.from(command, { highWaterMark: RESTORE_STREAM_HIGH_WATER_MARK }) as never
+    ) as unknown as Writable & { rowCount: number; destroy(error?: Error): void };
+    this.done = pipeline(this.input, this.copyStream);
+    // 预先挂接拒绝处理，错误在 end()/abort() 或回放 catch 中读取，避免未处理拒绝。
+    this.done.catch(() => undefined);
+  }
+
+  async write(chunk: Buffer): Promise<void> {
+    if (chunk.length === 0) return;
+    if (this.aborted) throw new RestoreStageError('replay', 'RESTORE_COPY_FAILED');
+    const accepted = this.input.write(chunk);
+    this.observer?.onBuffered?.(this.bufferedBytes());
+    if (!accepted) {
+      this.observer?.onBackpressure?.();
+      await new Promise<void>((resolve, reject) => {
+        const onDrain = () => {
+          cleanup();
+          resolve();
+        };
+        const onError = (error: Error) => {
+          cleanup();
+          reject(error);
+        };
+        const cleanup = () => {
+          this.input.off('drain', onDrain);
+          this.input.off('error', onError);
+          this.copyStream.off('error', onError);
+        };
+        this.input.once('drain', onDrain);
+        this.input.once('error', onError);
+        this.copyStream.once('error', onError);
+      });
+    }
+  }
+
+  async end(): Promise<void> {
+    if (this.aborted) throw new RestoreStageError('replay', 'RESTORE_COPY_FAILED');
+    this.finished = true;
+    this.input.end();
+    try {
+      await this.done;
+    } catch {
+      throw new RestoreStageError('replay', 'RESTORE_COPY_FAILED');
+    }
+  }
+
+  abort(error?: Error): void {
+    if (this.aborted) return;
+    this.aborted = true;
+    try {
+      this.input.destroy(error);
+    } catch {
+      // 忽略
+    }
+    try {
+      this.copyStream.destroy(error);
+    } catch {
+      // 忽略
+    }
+  }
+
+  bufferedBytes(): number {
+    return this.input.writableLength + this.input.readableLength + this.copyStream.writableLength;
+  }
+
+  get wasFinished(): boolean {
+    return this.finished;
+  }
+}
+
+async function writeStreamChunk(
+  stream: NodeJS.WritableStream & { write(chunk: Buffer): boolean },
+  chunk: Buffer,
+  options: {
+    deadlineAt: number;
+    onBackpressure?: () => void;
+    onChunkSent?: (bytes: number) => void;
+  },
+  countBackpressure: boolean
+): Promise<void> {
+  const remaining = options.deadlineAt - Date.now();
+  if (remaining <= 0) throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
+  if (!stream.write(chunk)) {
+    if (countBackpressure) options.onBackpressure?.();
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE'));
+      }, Math.max(1, options.deadlineAt - Date.now()));
+      timer.unref?.();
+      const onDrain = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const onError = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error ?? new RestoreStageError('replay', 'RESTORE_CONNECTION_LOST'));
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        stream.off('drain', onDrain);
+        stream.off('error', onError);
+        stream.off('close', onError);
+      };
+      stream.once('drain', onDrain);
+      stream.once('error', onError);
+      stream.once('close', onError);
+    });
+  }
+  options.onChunkSent?.(chunk.length);
+}
+
+/** 使用独立短连接对指定后端执行 pg_cancel_backend，用于失败/取消时停止仍在执行的语句或 COPY。 */
+export async function cancelPostgresBackend(
+  databaseUrl: string,
+  backendPid: number,
+  timeoutMs: number
+): Promise<boolean> {
+  const bounded = Math.max(100, Math.min(2000, Math.floor(timeoutMs)));
+  const client = new pg.Client({
+    connectionString: databaseUrl,
+    connectionTimeoutMillis: bounded,
+    statement_timeout: bounded,
+    application_name: 'nbot-restore-cancel',
+  });
+  try {
+    await withTimeout(client.connect(), bounded);
+    const result = await withTimeout(
+      client.query<{ cancelled: boolean }>('SELECT pg_cancel_backend($1) AS cancelled', [backendPid]),
+      bounded
+    );
+    return Boolean(result.rows[0]?.cancelled);
+  } catch {
+    return false;
+  } finally {
+    try {
+      await withTimeout(client.end(), Math.max(200, Math.min(1000, bounded)));
+    } catch {
+      try {
+        const connection = (client as unknown as {
+          connection?: { stream?: { destroy?: () => void } };
+        }).connection;
+        connection?.stream?.destroy?.();
+      } catch {
+        // 忽略
+      }
+    }
+  }
+}
+
 /** 控制连接：独立限时会话，等同一数据库独占锁释放后按原 UUID 核对提交凭证。 */
 export class PostgresControlSession {
   private readonly client: pg.Client;
@@ -330,6 +678,7 @@ export class PostgresControlSession {
       application_name: 'nbot-restore-verify',
       statement_timeout: Math.max(100, Math.floor(options.statementTimeoutMs)),
     });
+    this.client.on('error', () => undefined);
   }
 
   async connect(): Promise<void> {

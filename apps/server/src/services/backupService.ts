@@ -6,12 +6,15 @@
  * 3. 换机/灾难一键恢复：先下载并严格校验魔数、SHA-256 与 AES-256-GCM 认证标签（任一字节篡改立即拒绝，原库零改动），校验全过后再在事务/维护锁内恢复；
  * 4. 定时 Cron 调度（默认每日 03:00）与失败告警（仅广播给 owner，对家人严格隐藏，绝不影响主业务）。
  */
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { gzipSync } from 'node:zlib';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   ErrorCode,
@@ -67,7 +70,6 @@ import {
   type RestoreRequestOwner,
 } from './backupRestoreRequests.js';
 import {
-  decryptBuffer,
   decryptSecret,
   encryptBuffer,
   encryptSecret,
@@ -76,6 +78,22 @@ import {
 } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
 import type { ClientHub } from '../ws/clientHub.js';
+import {
+  decodeBackupEnvelopeFromFile,
+  preflightNativeArchive,
+  replayNativeArchive,
+  RestoreStagingArea,
+  RestoreValidationError,
+  RESTORE_MAX_OUTER_BYTES,
+  RESTORE_MAX_PG_ARCHIVE_BYTES,
+  type NativeArchivePreflight,
+} from './backupRestoreArchive.js';
+import {
+  createEmptyRestoreMetrics,
+  type RestoreExecutionMetrics,
+  type RestoreSqlExecutor,
+} from './backupRestoreSql.js';
+// RestoreSqlExecutor 仅用于把专用恢复会话适配给流式 SQL 回放器。
 
 const execFileAsync = promisify(execFile);
 
@@ -88,10 +106,8 @@ const DEFAULT_STORAGE_TIMEOUT_MS = 30_000;
 /** 恢复默认总期限 10 分钟；允许启动配置调长有限预算，每次接纳时固定该值。 */
 export const DEFAULT_RESTORE_BUDGET_MS = 10 * 60_000;
 const MAX_RESTORE_BUDGET_MS = 24 * 60 * 60_000;
-/** 原生归档解码后的二进制上限（压缩归档）与展开 SQL 预检容量。 */
-export const RESTORE_MAX_PG_ARCHIVE_BYTES = 256 * 1024 * 1024;
-export const RESTORE_MAX_SQL_BYTES = 256 * 1024 * 1024;
-export const RESTORE_MAX_OUTER_BYTES = 512 * 1024 * 1024;
+/** 原生归档解码后的二进制上限与容量常量复用 S12 流式模块。 */
+export { RESTORE_MAX_OUTER_BYTES, RESTORE_MAX_PG_ARCHIVE_BYTES };
 
 /** 逻辑快照导出与恢复严格按外键依赖正向排列（删除时取逆序） */
 const LOGICAL_TABLES_ORDERED = [
@@ -132,13 +148,6 @@ const RESTORE_COMPAT_DROP_TABLES = [
   'code_attention_owner_state',
   'code_attention_meta',
 ] as const;
-
-/** 归档内这些表的 TABLE DATA 一律跳过（保留表定义），不回放派生或临时草稿数据。 */
-const RESTORE_DATA_EXCLUDED_TABLES = new Set([
-  'chat_pdf_drafts',
-  'code_attention_recent_groups',
-  'code_attention_group_cache_meta',
-]);
 
 /** 加密存储在 backup_configs.config_enc 中的完整连接载荷 */
 interface StoredBackupTargetConfig {
@@ -217,12 +226,15 @@ export interface RestoreDiagnostics {
   errorCode: string | null;
   runId: string | null;
   restoreBackendPid: number | null;
+  restoreChildPid: number | null;
+  restoreConnectionTls: boolean | null;
   dedicatedConnectionOpen: boolean;
   lockHeld: boolean;
   lockReleased: boolean;
   rollbackConfirmed: boolean | null;
   lastDurationMs: number | null;
   lastFinishedAt: string | null;
+  metrics: RestoreExecutionMetrics;
   maintenance: MaintenanceSnapshot;
 }
 
@@ -409,19 +421,9 @@ function buildSigV4Headers(params: {
 const VALID_TABLE_SET = new Set<string>(LOGICAL_TABLES_ORDERED);
 const VALID_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
 
-type RestoreScriptBlock =
-  | { kind: 'sql'; text: string }
-  | { kind: 'copy'; command: string; data: string };
-
-interface NativeArchivePrecheck {
-  blocks: RestoreScriptBlock[];
-  archivedFiles: string[];
-  pendingFiles: string[];
-}
-
 interface RestoreTxWorkOptions {
   format: 'pg_custom' | 'nbot_logical_v1';
-  archivePrecheck: NativeArchivePrecheck | null;
+  archivePrecheck: NativeArchivePreflight | null;
   logicalTables: Record<string, Array<Record<string, unknown>>> | null;
   runId: string;
   marker: string;
@@ -430,191 +432,9 @@ interface RestoreTxWorkOptions {
   knownFiles: string[];
   remainingPerfMs: () => number;
   refreshTxTimeouts: (remainingMs: number) => Promise<void>;
-}
-
-/** 调用 pg_restore 处理 stdin 归档并限制 stdout 大小、超时与错误输出。 */
-function runPgRestoreCommand(
-  args: string[],
-  input: Buffer,
-  timeoutMs: number,
-  maxOutputBytes: number,
-  label: string
-): Promise<Buffer> {
-  return new Promise<Buffer>((resolve, reject) => {
-    const child = spawn('pg_restore', args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    let settled = false;
-    const output: Buffer[] = [];
-    let outputBytes = 0;
-    let stderr = '';
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.kill('SIGKILL');
-      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    const fail = (error: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      child.kill('SIGKILL');
-      reject(error);
-    };
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      outputBytes += chunk.byteLength;
-      if (outputBytes > maxOutputBytes) {
-        fail(new Error(`${label} output exceeded ${maxOutputBytes} bytes`));
-        return;
-      }
-      output.push(chunk);
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < 2048) stderr += chunk.toString('utf8').slice(0, 2048 - stderr.length);
-    });
-    child.on('error', (error) => fail(error));
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code === 0) resolve(Buffer.concat(output));
-      else reject(new Error(`${label} exited with code ${code}: ${stderr.trim()}`));
-    });
-    child.stdin.on('error', () => {
-      // 子进程提前退出关闭管道时忽略 EPIPE，以退出码为准
-    });
-    child.stdin.end(input);
-  });
-}
-
-function parseArchiveTableNames(toc: string): Set<string> {
-  const tables = new Set<string>();
-  for (const line of toc.split(/\r?\n/)) {
-    const match = /\bTABLE\s+public\s+([A-Za-z0-9_]+)\b/.exec(line);
-    if (match) tables.add(match[1]!);
-  }
-  return tables;
-}
-
-/** 从 pg_restore 输出中提取 COPY 目标表名（支持带引号与模式前缀写法）。 */
-function copyTargetTable(command: string): string | null {
-  const match = /^COPY\s+((?:"[^"]+"|[A-Za-z0-9_]+)(?:\.(?:"[^"]+"|[A-Za-z0-9_]+))?)\b/i.exec(command);
-  if (!match) return null;
-  const parts = match[1]!.split('.');
-  const last = parts[parts.length - 1]!.replace(/^"|"$/g, '').toLowerCase();
-  return last || null;
-}
-
-/** 归档中的超时设置由恢复执行器接管，避免关闭事务内声明的工作截止。 */
-export function sanitizeArchiveSqlSettings(sqlText: string): string {
-  return sqlText
-    .replace(
-      /^[ \t]*SET[ \t]+(?:(?:SESSION|LOCAL)[ \t]+)?(?:statement_timeout|lock_timeout|idle_in_transaction_session_timeout|idle_session_timeout|transaction_timeout)[ \t]*(?:=|TO)[ \t]*[^;\r\n]+;[ \t]*\r?$/gim,
-      ''
-    )
-    .replace(
-      /^[ \t]*SELECT[ \t]+pg_catalog\.set_config\([ \t]*'(?:statement_timeout|lock_timeout|idle_in_transaction_session_timeout|idle_session_timeout|transaction_timeout)'[ \t]*,[^;]*\);[ \t]*\r?$/gim,
-      ''
-    );
-}
-
-/** 将 pg_restore 生成的 SQL 文本拆成普通 SQL 块与 COPY FROM STDIN 数据块。 */
-function parseRestoreScriptBlocks(script: string): RestoreScriptBlock[] {
-  const blocks: RestoreScriptBlock[] = [];
-  const copyHeader = /^COPY\s+[^\r\n]+\s+FROM\s+stdin;\r?$/gm;
-  let cursor = 0;
-  while (true) {
-    copyHeader.lastIndex = cursor;
-    const match = copyHeader.exec(script);
-    if (!match) {
-      if (cursor < script.length) blocks.push({ kind: 'sql', text: script.slice(cursor) });
-      break;
-    }
-    if (match.index > cursor) {
-      blocks.push({ kind: 'sql', text: script.slice(cursor, match.index) });
-    }
-    const command = match[0].replace(/\r$/, '');
-    let dataStart = match.index + match[0].length;
-    if (script[dataStart] === '\r') dataStart++;
-    if (script[dataStart] === '\n') dataStart++;
-    let lineStart = dataStart;
-    let dataEnd = -1;
-    let afterEnd = -1;
-    while (lineStart <= script.length) {
-      const newline = script.indexOf('\n', lineStart);
-      const lineEnd = newline === -1 ? script.length : newline;
-      const line = script.slice(lineStart, lineEnd).replace(/\r$/, '');
-      if (line === '\\.') {
-        dataEnd = lineStart;
-        afterEnd = newline === -1 ? script.length : newline + 1;
-        break;
-      }
-      if (newline === -1) break;
-      lineStart = newline + 1;
-    }
-    if (dataEnd < 0) throw new Error('Unterminated COPY block in restore script');
-    blocks.push({ kind: 'copy', command, data: script.slice(dataStart, dataEnd) });
-    cursor = afterEnd;
-  }
-  return blocks;
-}
-
-function decodeCopyText(value: string): string {
-  return value.replace(/\\([0-7]{1,3}|.)/g, (_all, escaped: string) => {
-    if (/^[0-7]{1,3}$/.test(escaped)) return String.fromCharCode(Number.parseInt(escaped, 8));
-    switch (escaped) {
-      case 'b': return '\b';
-      case 'f': return '\f';
-      case 'n': return '\n';
-      case 'r': return '\r';
-      case 't': return '\t';
-      case 'v': return '\v';
-      case '\\': return '\\';
-      default: return escaped;
-    }
-  });
-}
-
-function extractArchivedMigrationFiles(blocks: RestoreScriptBlock[]): string[] {
-  const files: string[] = [];
-  for (const block of blocks) {
-    if (block.kind !== 'copy') continue;
-    const match = /^COPY\s+(?:"?public"?\.)?"?_nbot_migrations"?\s*\(([^)]+)\)\s+FROM\s+stdin;$/i.exec(block.command);
-    if (!match) continue;
-    const columns = match[1]!.split(',').map((column) => column.trim().replace(/^"|"$/g, '').toLowerCase());
-    const index = columns.indexOf('filename');
-    if (index < 0) throw new Error('Invalid _nbot_migrations archive layout');
-    for (const line of block.data.split('\n')) {
-      if (!line) continue;
-      const fields = line.split('\t');
-      const raw = fields[index];
-      if (raw === undefined) throw new Error('Invalid _nbot_migrations archive row');
-      files.push(decodeCopyText(raw));
-    }
-  }
-  return files;
-}
-
-async function executeRestoreScriptBlocks(tx: DbTx, blocks: RestoreScriptBlock[]): Promise<void> {
-  for (const block of blocks) {
-    if (block.kind === 'sql') {
-      // pg_restore 新版会在脚本首尾输出 psql 元命令，不是服务端 SQL；只剔除这两个固定控制行。
-      let sqlText = block.text
-        .replace(/^\\restrict [^\r\n]*\r?$/gm, '')
-        .replace(/^\\unrestrict [^\r\n]*\r?$/gm, '');
-      sqlText = sanitizeArchiveSqlSettings(sqlText);
-      // 恢复事务必须由专用连接统一提交；拒绝归档自行提交或残留客户端元命令。
-      if (/^[ \t]*\\/m.test(sqlText)) {
-        throw new RestoreStageError('replay', 'RESTORE_UNSUPPORTED_META_COMMAND');
-      }
-      if (/^[ \t]*(?:COMMIT|ROLLBACK|END)[ \t]*;[ \t]*$/im.test(sqlText)) {
-        throw new RestoreStageError('replay', 'RESTORE_ARCHIVE_SELF_COMMIT');
-      }
-      if (sqlText.trim()) await tx.exec(sqlText);
-      continue;
-    }
-    if (!tx.copyFromStdin) throw new Error('Current database driver does not support COPY FROM STDIN');
-    await tx.copyFromStdin(block.command, block.data);
-  }
+  staging: RestoreStagingArea;
+  metrics: RestoreExecutionMetrics;
+  onChildSpawned?: (pid: number | null) => void;
 }
 
 export class BackupService {
@@ -646,12 +466,15 @@ export class BackupService {
     errorCode: null,
     runId: null,
     restoreBackendPid: null,
+    restoreChildPid: null,
+    restoreConnectionTls: null,
     dedicatedConnectionOpen: false,
     lockHeld: false,
     lockReleased: true,
     rollbackConfirmed: null,
     lastDurationMs: null,
     lastFinishedAt: null,
+    metrics: createEmptyRestoreMetrics(),
   };
 
   constructor(options: BackupServiceOptions) {
@@ -686,6 +509,7 @@ export class BackupService {
   public getRestoreDiagnostics(): RestoreDiagnostics {
     return {
       ...this.diagnostics,
+      metrics: { ...this.diagnostics.metrics },
       maintenance: this.maintenance.snapshot(),
     };
   }
@@ -1168,7 +992,7 @@ export class BackupService {
     }
   }
 
-  /** 从远端下载加密备份 -> 严格校验完整性与 GCM 认证标签 -> 预检 -> 维护门 -> 专用连接单事务恢复 -> 凭证核验 */
+  /** 从远端下载加密备份 -> 流式认证解包 -> 目录/迁移预检 -> 维护门 -> 专用连接单事务分段恢复 -> 凭证核验 */
   public async restoreBackup(
     objectKey: string,
     options: RestoreBackupRequestOptions = {}
@@ -1241,6 +1065,7 @@ export class BackupService {
     let txStarted = false;
     let commitAttempted = false;
     let pgSession: PostgresRestoreSession | null = null;
+    let staging: RestoreStagingArea | null = null;
     let currentStage = 'download';
     let logFailureStage = 'precheck';
     let logFailureCode = 'RESTORE_FAILED';
@@ -1249,10 +1074,13 @@ export class BackupService {
     this.diagnostics.errorCode = null;
     this.diagnostics.runId = null;
     this.diagnostics.restoreBackendPid = null;
+    this.diagnostics.restoreChildPid = null;
+    this.diagnostics.restoreConnectionTls = null;
     this.diagnostics.dedicatedConnectionOpen = false;
     this.diagnostics.lockHeld = false;
     this.diagnostics.lockReleased = true;
     this.diagnostics.rollbackConfirmed = null;
+    this.diagnostics.metrics = createEmptyRestoreMetrics();
 
     const closePgSession = async (release: boolean) => {
       if (!pgSession) return;
@@ -1325,21 +1153,33 @@ export class BackupService {
       this.diagnostics.runId = runId;
 
       const knownFiles = await listMigrationFiles(this.migrationsDir);
+      staging = await RestoreStagingArea.create();
 
-      // 1. 先从远端下载完整密文；网络截止受本次接纳固定的工作预算约束。
+      // 1. 流式下载外层密文到私有暂存文件并同步计算 SHA-256，不在内存保留整包。
       currentStage = 'download';
       this.diagnostics.stage = currentStage;
       if (remainingPerfMs() <= 0) {
         throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
       }
-      const encryptedBlob = await this.downloadObject(
-        cfgRow.target_type,
-        target,
-        objectKey,
-        Math.max(1, Math.min(this.storageTimeoutMs, remainingPerfMs()))
-      );
-      sizeBytes = encryptedBlob.byteLength;
-      digest = sha256Hex(encryptedBlob);
+      const outerPath = staging.path('outer.bin');
+      let downloaded: { sizeBytes: number; digest: string };
+      try {
+        downloaded = await this.downloadObjectToFile(
+          cfgRow.target_type,
+          target,
+          objectKey,
+          outerPath,
+          Math.max(1, Math.min(this.storageTimeoutMs, remainingPerfMs())),
+          workDeadlinePerf
+        );
+      } catch (error) {
+        if (error instanceof RestoreValidationError) {
+          throw this.validationRestoreError(error.reason, error.userMessage);
+        }
+        throw error;
+      }
+      sizeBytes = downloaded.sizeBytes;
+      digest = downloaded.digest;
       if (sizeBytes > RESTORE_MAX_OUTER_BYTES) {
         throw this.validationRestoreError(
           'Backup outer envelope exceeds supported precheck capacity',
@@ -1347,19 +1187,12 @@ export class BackupService {
         );
       }
 
-      // 2. 严格前置完整性校验：魔数头 -> 历史 SHA-256 -> AES-256-GCM 认证标签 -> Gzip -> 结构。
+      // 2. 严格前置完整性校验：历史 SHA-256 -> 魔数 -> AES-256-GCM 认证标签 -> 流式 Gzip/JSON 解包。
       currentStage = 'precheck';
       this.diagnostics.stage = currentStage;
-      if (
-        encryptedBlob.length <= BACKUP_MAGIC.length + 28 ||
-        !encryptedBlob.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)
-      ) {
-        throw this.validationRestoreError(
-          'Backup file magic header invalid or corrupted',
-          '备份文件格式损坏或已被篡改，已中止恢复，当前数据完好未动'
-        );
+      if (remainingPerfMs() <= 0) {
+        throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
       }
-
       const prevRecords = await this.dbContext.query<{ sha256_hex: string | null }>(
         `SELECT sha256_hex FROM backup_runs
          WHERE object_key = $1 AND status = 'success' AND trigger_type != 'restore' AND sha256_hex IS NOT NULL
@@ -1375,36 +1208,32 @@ export class BackupService {
         );
       }
 
-      let envelope: LogicalBackupEnvelope;
+      let decodedEnvelope: Awaited<ReturnType<typeof decodeBackupEnvelopeFromFile>>;
       try {
-        const compressed = decryptBuffer(
-          encryptedBlob.subarray(BACKUP_MAGIC.length),
-          encKey
-        );
-        const jsonBuf = gunzipSync(compressed, { maxOutputLength: RESTORE_MAX_OUTER_BYTES });
-        envelope = JSON.parse(jsonBuf.toString('utf8')) as LogicalBackupEnvelope;
-      } catch {
-        throw this.validationRestoreError(
-          'Backup AES-256-GCM decryption or authentication tag verification failed',
-          '备份解密校验失败（文件可能已被篡改或备份密钥不匹配），已拒绝恢复，当前数据完好未动'
-        );
+        decodedEnvelope = await decodeBackupEnvelopeFromFile({
+          outerPath,
+          backupKey: encKey,
+          staging,
+        });
+      } catch (error) {
+        if (error instanceof RestoreValidationError) {
+          throw this.validationRestoreError(error.reason, error.userMessage);
+        }
+        throw error;
+      }
+      await staging.remove('outer.bin').catch(() => undefined);
+      this.diagnostics.metrics.archiveFormat = decodedEnvelope.format;
+      this.diagnostics.metrics.archiveBytes =
+        decodedEnvelope.format === 'pg_custom' ? decodedEnvelope.archiveBytes : 0;
+      if (remainingPerfMs() <= 0) {
+        throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
       }
 
-      if (
-        !envelope ||
-        (envelope.format !== 'nbot_logical_v1' && envelope.format !== 'pg_custom')
-      ) {
-        throw this.validationRestoreError(
-          'Unsupported backup payload format',
-          '无法识别的备份内容格式，已拒绝恢复'
-        );
-      }
-
-      // 3. 预检完整通过后才进入维护门与事务；原生归档展开预检容量超限在写入前退出。
-      let archivePrecheck: NativeArchivePrecheck | null = null;
+      // 3. 预检完整通过后才进入维护门与事务；原生归档只做有界目录与迁移元数据预检。
+      let archivePrecheck: NativeArchivePreflight | null = null;
       let logicalTables: Record<string, Array<Record<string, unknown>>> | null = null;
-      if (envelope.format === 'pg_custom') {
-        if (!envelope.pgDumpBase64) {
+      if (decodedEnvelope.format === 'pg_custom') {
+        if (!decodedEnvelope.archivePath) {
           throw this.validationRestoreError(
             'Missing pg_custom binary payload',
             '备份内缺少 PostgreSQL 归档载荷，已中止恢复'
@@ -1426,20 +1255,43 @@ export class BackupService {
             userMessage: '当前运行环境缺少 pg_restore 工具，无法恢复 pg_custom 格式备份',
           });
         }
-        const dumpBuf = Buffer.from(envelope.pgDumpBase64, 'base64');
-        if (dumpBuf.byteLength > RESTORE_MAX_PG_ARCHIVE_BYTES) {
+        if (decodedEnvelope.archiveBytes > RESTORE_MAX_PG_ARCHIVE_BYTES) {
           throw this.validationRestoreError(
             'pg_custom archive exceeds precheck capacity',
             '备份归档超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
           );
         }
-        archivePrecheck = await this.inspectNativeArchive(
-          dumpBuf,
-          knownFiles,
-          Math.max(1, remainingPerfMs())
-        );
+        try {
+          archivePrecheck = await preflightNativeArchive({
+            archivePath: decodedEnvelope.archivePath,
+            archiveBytes: decodedEnvelope.archiveBytes,
+            knownFiles,
+            remainingPerfMs,
+          });
+        } catch (error) {
+          if (error instanceof RestoreValidationError) {
+            throw this.validationRestoreError(error.reason, error.userMessage);
+          }
+          throw error;
+        }
       } else {
-        logicalTables = this.validateLogicalTables(envelope.tables);
+        if (!decodedEnvelope.tablesJsonPath) {
+          throw this.validationRestoreError(
+            'Logical backup tables payload is invalid',
+            '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
+          );
+        }
+        let tablesRaw: unknown;
+        try {
+          const rawText = await readFile(decodedEnvelope.tablesJsonPath, 'utf8');
+          tablesRaw = JSON.parse(rawText);
+        } catch {
+          throw this.validationRestoreError(
+            'Logical backup tables payload is invalid',
+            '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
+          );
+        }
+        logicalTables = this.validateLogicalTables(tablesRaw);
       }
       if (remainingPerfMs() <= 0) {
         throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
@@ -1469,6 +1321,7 @@ export class BackupService {
         });
         await pgSession.connect();
         this.diagnostics.restoreBackendPid = pgSession.pid;
+        this.diagnostics.restoreConnectionTls = pgSession.tls;
         this.diagnostics.dedicatedConnectionOpen = true;
         currentStage = 'lock';
         this.diagnostics.stage = currentStage;
@@ -1495,7 +1348,7 @@ export class BackupService {
         await pgSession.begin(Math.max(1, remainingPerfMs()));
         txStarted = true;
         resultRow = await this.runRestoreTransactionWork(pgSession, {
-          format: envelope.format,
+          format: decodedEnvelope.format,
           archivePrecheck,
           logicalTables,
           runId,
@@ -1505,6 +1358,11 @@ export class BackupService {
           knownFiles,
           remainingPerfMs,
           refreshTxTimeouts: (remaining) => pgSession!.setLocalTransactionSettings(remaining),
+          staging,
+          metrics: this.diagnostics.metrics,
+          onChildSpawned: (pid) => {
+            this.diagnostics.restoreChildPid = pid;
+          },
         });
 
         currentStage = 'commit';
@@ -1535,7 +1393,7 @@ export class BackupService {
       }
 
       // PGlite 逻辑恢复沿单引擎事务；事务内失败由引擎回滚，结束事务后再核验。
-      if (envelope.format !== 'nbot_logical_v1') {
+      if (decodedEnvelope.format !== 'nbot_logical_v1') {
         throw new RestoreStageError('connect', 'RESTORE_PG_CUSTOM_REQUIRES_POSTGRES');
       }
       const credentialRows = await this.dbContext.query<{ id: string }>(
@@ -1561,6 +1419,8 @@ export class BackupService {
           knownFiles,
           remainingPerfMs,
           refreshTxTimeouts: async () => undefined,
+          staging: staging!,
+          metrics: this.diagnostics.metrics,
         })
       );
       const cleared = await this.dbContext.query<{ id: string }>(
@@ -1584,11 +1444,16 @@ export class BackupService {
         : error instanceof AppError
           ? currentStage
           : currentStage;
+      const rawSqlState = String((error as { code?: unknown } | null)?.code ?? '');
       const code = error instanceof RestoreStageError
         ? error.code
         : error instanceof AppError
           ? String(error.code)
-          : 'RESTORE_UNEXPECTED_ERROR';
+          : rawSqlState === '55P03'
+            ? 'RESTORE_LOCK_TIMEOUT'
+            : rawSqlState === '57014'
+              ? 'RESTORE_STATEMENT_TIMEOUT'
+              : 'RESTORE_UNEXPECTED_ERROR';
       logFailureStage = stage;
       logFailureCode = code;
 
@@ -1681,11 +1546,22 @@ export class BackupService {
         throw this.uncommittedRestoreError(logFailureStage, logFailureCode);
       }
 
-      // 已开始恢复事务：先尝试确认回滚；回滚回执不明或已发出 COMMIT 时由独立控制连接按原 UUID 核验。
+      // 已开始恢复事务：先尝试取消后端当前执行并确认回滚；回执不明或已发出 COMMIT 时由独立控制连接按原 UUID 核验。
       const explicitUncommitted = !commitAttempted && pgSession?.inTransaction;
       if (pgSession && pgSession.inTransaction) {
+        const cleanupStartedAt = Date.now();
+        if (pgSession.connected && !pgSession.isDestroyed && pgSession.pid) {
+          try {
+            await pgSession.cancelActiveBackend(
+              Math.min(1500, Math.max(100, Math.floor(cleanupWindowMs / 3)))
+            );
+          } catch {
+            // 取消失败由回滚/销毁与提交凭证核验兜底
+          }
+        }
+        const rollbackBudgetMs = Math.max(100, cleanupWindowMs - (Date.now() - cleanupStartedAt));
         try {
-          await pgSession.rollback(cleanupWindowMs);
+          await pgSession.rollback(rollbackBudgetMs);
           this.diagnostics.rollbackConfirmed = true;
           if (pgSession.connected && !pgSession.isDestroyed) {
             try {
@@ -1811,6 +1687,13 @@ export class BackupService {
           // 忽略清理异常
         }
       }
+      if (staging) {
+        try {
+          await staging.cleanup();
+        } catch {
+          // 忽略清理异常
+        }
+      }
       this.busy = false;
       if (bindingKey && this.activeRestoreRequestKey === bindingKey) {
         this.activeRestoreRequestKey = null;
@@ -1819,6 +1702,96 @@ export class BackupService {
       this.resolveActiveRestoreAcceptance = null;
       this.activeRestoreAcceptance = null;
       resolveAcceptance?.(false);
+    }
+  }
+
+  /** 流式下载加密备份到私有暂存文件，同步计算 SHA-256 并限制外层容量与本次工作截止。 */
+  private async downloadObjectToFile(
+    targetType: BackupTargetType,
+    target: StoredBackupTargetConfig,
+    objectKey: string,
+    destPath: string,
+    timeoutMs: number,
+    deadlinePerf: number
+  ): Promise<{ sizeBytes: number; digest: string }> {
+    const url = this.buildRemoteUrl(targetType, target, objectKey);
+    const headers = this.buildStorageHeaders({
+      targetType,
+      target,
+      method: 'GET',
+      url,
+      body: Buffer.alloc(0),
+    });
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), Math.max(1, Math.floor(timeoutMs)));
+    let sizeBytes = 0;
+    const hash = createHash('sha256');
+    const counter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        if (performance.now() > deadlinePerf) {
+          callback(new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE'));
+          return;
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        sizeBytes += buf.length;
+        if (sizeBytes > RESTORE_MAX_OUTER_BYTES) {
+          callback(new RestoreValidationError(
+            'outer_too_large',
+            '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
+          ));
+          return;
+        }
+        hash.update(buf);
+        callback(null, buf);
+      },
+    });
+
+    try {
+      const res = await fetch(url.toString(), {
+        method: 'GET',
+        headers,
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`remote backup download failed (HTTP ${res.status})`);
+      }
+      const contentLength = Number(res.headers.get('content-length') ?? '');
+      if (Number.isFinite(contentLength) && contentLength > RESTORE_MAX_OUTER_BYTES) {
+        throw new RestoreValidationError(
+          'outer_too_large',
+          '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
+        );
+      }
+      if (!res.body) {
+        const fallback = Buffer.from(await res.arrayBuffer());
+        if (fallback.length > RESTORE_MAX_OUTER_BYTES) {
+          throw new RestoreValidationError(
+            'outer_too_large',
+            '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
+          );
+        }
+        await pipeline(
+          Readable.from([fallback]),
+          counter,
+          createWriteStream(destPath, { flags: 'wx', mode: 0o600, highWaterMark: 64 * 1024 })
+        );
+      } else {
+        const source = Readable.fromWeb(res.body as never);
+        await pipeline(
+          source,
+          counter,
+          createWriteStream(destPath, { flags: 'wx', mode: 0o600, highWaterMark: 64 * 1024 })
+        );
+      }
+      return { sizeBytes, digest: hash.digest('hex') };
+    } catch (error) {
+      ac.abort();
+      await rm(destPath, { force: true }).catch(() => undefined);
+      if (error instanceof RestoreValidationError || error instanceof RestoreStageError) throw error;
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1995,15 +1968,28 @@ export class BackupService {
       if (!archive) {
         throw new RestoreStageError('precheck', 'RESTORE_PRECHECK_MISSING');
       }
-      // 3a. 原生分支按依赖逆序精确处理兼容清单，不执行归档数据的派生行/草稿行。
+      // 3a. 原生分支按依赖逆序精确处理兼容清单，再流式回放归档（跳过派生行/草稿行数据）。
       for (const table of RESTORE_COMPAT_DROP_TABLES) {
         await tx.exec(`DROP TABLE IF EXISTS public.${table}`);
       }
       await refresh();
       checkDeadline();
-      await executeRestoreScriptBlocks(tx, archive.blocks);
-      // 补迁移前显式切回 public，避免归档 search_path 影响无模式限定 DDL。
+      await replayNativeArchive({
+        archivePath: archive.archivePath,
+        executor: tx as unknown as RestoreSqlExecutor,
+        session: tx as unknown as PostgresRestoreSession,
+        stagingDir: options.staging.dir,
+        stagingKey: options.staging.key,
+        metrics: options.metrics,
+        remainingPerfMs: options.remainingPerfMs,
+        refreshTxTimeouts: options.refreshTxTimeouts,
+        faults: this.restoreFaults,
+        onChildSpawned: options.onChildSpawned,
+      });
+      await options.staging.remove(path.basename(archive.archivePath)).catch(() => undefined);
+      // 补迁移前显式切回 public 与行级安全，避免归档设置影响无模式限定 DDL。
       await tx.exec("SELECT pg_catalog.set_config('search_path', 'public', false)");
+      await tx.exec('SET LOCAL row_security = off');
       await refresh();
       checkDeadline();
 
@@ -2260,78 +2246,6 @@ export class BackupService {
     return stdout as unknown as Buffer;
   }
 
-  /**
-   * 预检原生归档：在写入前完成 TOC/迁移前缀/必需表核对与展开容量限制，
-   * 过滤草稿及派生表的 TABLE DATA 块（保留表定义），不触碰当前业务数据。
-   */
-  private async inspectNativeArchive(
-    dumpBuf: Buffer,
-    knownFiles: string[],
-    timeoutBudgetMs: number
-  ): Promise<NativeArchivePrecheck> {
-    const incompatible = (message: string) => this.validationRestoreError(
-      message,
-      '备份归档损坏、超出预检容量或与当前版本不兼容，已拒绝恢复，当前数据完好未动'
-    );
-    try {
-      if (dumpBuf.byteLength > RESTORE_MAX_PG_ARCHIVE_BYTES) {
-        throw incompatible('Compressed pg_custom archive exceeds precheck capacity');
-      }
-      const listTimeout = Math.max(1, Math.min(30_000, timeoutBudgetMs));
-      const expandTimeout = Math.max(1, Math.min(120_000, timeoutBudgetMs));
-      const [tocBuffer, scriptBuffer] = await Promise.all([
-        runPgRestoreCommand(['--list'], dumpBuf, listTimeout, 4 * 1024 * 1024, 'pg_restore --list'),
-        runPgRestoreCommand(
-          ['--clean', '--if-exists', '--no-owner', '--no-acl', '--file=-'],
-          dumpBuf,
-          expandTimeout,
-          RESTORE_MAX_SQL_BYTES,
-          'pg_restore'
-        ),
-      ]);
-      const tables = parseArchiveTableNames(tocBuffer.toString('utf8'));
-      const rawBlocks = parseRestoreScriptBlocks(scriptBuffer.toString('utf8'));
-      const blocks = rawBlocks.filter((block) => {
-        if (block.kind !== 'copy') return true;
-        const table = copyTargetTable(block.command);
-        return !table || !RESTORE_DATA_EXCLUDED_TABLES.has(table);
-      });
-      const archived = extractArchivedMigrationFiles(blocks);
-      if (archived.length === 0) throw incompatible('Backup archive has no migration records');
-      const unique = [...new Set(archived)];
-      if (unique.length !== archived.length) throw incompatible('Duplicate migration records in backup archive');
-      unique.sort();
-      if (unique.length > knownFiles.length || unique.some((file, index) => file !== knownFiles[index])) {
-        throw incompatible('Unknown or non-contiguous migration records in backup archive');
-      }
-      for (const table of ['_nbot_migrations', 'users', 'conversations', 'chat_messages',
-        'worker_nodes', 'authorized_projects', 'code_sessions']) {
-        if (!tables.has(table)) throw incompatible(`Backup archive is missing required table ${table}`);
-      }
-      const archivedSet = new Set(unique);
-      const expectedTables: Array<[string, string]> = [
-        ['0050_chat_pdf_drafts.sql', 'chat_pdf_drafts'],
-        ['0051_code_attention.sql', 'code_attention_meta'],
-        ['0051_code_attention.sql', 'code_attention_events'],
-        ['0051_code_attention.sql', 'code_attention_owner_state'],
-        ['0052_code_context_cache.sql', 'code_session_context_cache'],
-      ];
-      for (const [migration, table] of expectedTables) {
-        if (archivedSet.has(migration) !== tables.has(table)) {
-          throw incompatible(`Backup archive migration ${migration} does not match table ${table}`);
-        }
-      }
-      return {
-        blocks,
-        archivedFiles: unique,
-        pendingFiles: knownFiles.slice(unique.length),
-      };
-    } catch (error) {
-      if (error instanceof AppError) throw error;
-      throw incompatible('Invalid or oversized pg_custom archive');
-    }
-  }
-
   /** 构造 S3/R2 或 WebDAV 对象完整 URL */
   private buildRemoteUrl(
     targetType: BackupTargetType,
@@ -2451,69 +2365,6 @@ export class BackupService {
       if (!res.ok) {
         throw new Error(`远端存储上传失败（HTTP ${res.status}）`);
       }
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private async downloadObject(
-    targetType: BackupTargetType,
-    target: StoredBackupTargetConfig,
-    objectKey: string,
-    timeoutMs = this.storageTimeoutMs
-  ): Promise<Buffer> {
-    const url = this.buildRemoteUrl(targetType, target, objectKey);
-    const headers = this.buildStorageHeaders({
-      targetType,
-      target,
-      method: 'GET',
-      url,
-      body: Buffer.alloc(0),
-    });
-
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), Math.max(1, Math.floor(timeoutMs)));
-    try {
-      const res = await fetch(url.toString(), {
-        method: 'GET',
-        headers,
-        signal: ac.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`remote backup download failed (HTTP ${res.status})`);
-      }
-      const contentLength = Number(res.headers.get('content-length') ?? '');
-      if (Number.isFinite(contentLength) && contentLength > RESTORE_MAX_OUTER_BYTES) {
-        throw this.validationRestoreError(
-          'Backup download exceeds supported outer envelope capacity',
-          '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
-        );
-      }
-      const chunks: Buffer[] = [];
-      let total = 0;
-      if (res.body) {
-        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-          const buf = Buffer.from(chunk);
-          total += buf.byteLength;
-          if (total > RESTORE_MAX_OUTER_BYTES) {
-            ac.abort();
-            throw this.validationRestoreError(
-              'Backup download exceeds supported outer envelope capacity',
-              '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
-            );
-          }
-          chunks.push(buf);
-        }
-        return Buffer.concat(chunks, total);
-      }
-      const fallback = Buffer.from(await res.arrayBuffer());
-      if (fallback.byteLength > RESTORE_MAX_OUTER_BYTES) {
-        throw this.validationRestoreError(
-          'Backup download exceeds supported outer envelope capacity',
-          '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
-        );
-      }
-      return fallback;
     } finally {
       clearTimeout(timer);
     }
