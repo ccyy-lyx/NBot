@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readdir, copyFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import pg from 'pg';
@@ -191,23 +192,67 @@ async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles:
 
 type AttentionClient = Awaited<ReturnType<Awaited<ReturnType<typeof makeAttentionFixture>>['client']>>;
 
-// 从服务端写入确认到所有在线端取回同版状态，统一以五秒为上限。
+const ATTENTION_SYNC_BUDGET_MS = 5_000;
+const ATTENTION_SYNC_TIMEOUT = 'ATTENTION_SYNC_TIMEOUT';
+
+function attentionSyncError(message: string): Error & { code: string } {
+  return Object.assign(new Error(`${ATTENTION_SYNC_TIMEOUT}: ${message}`), { code: ATTENTION_SYNC_TIMEOUT });
+}
+
+/** 从发起端收到写入确认的单调时点起核验五秒契约；边界等号含在时限内。 */
+function assertAttentionSyncWithinBudget(
+  confirmedAt: number,
+  at: number,
+  label: string,
+  budgetMs = ATTENTION_SYNC_BUDGET_MS,
+) {
+  const elapsed = at - confirmedAt;
+  if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > budgetMs) {
+    throw attentionSyncError(`${label} elapsed ${elapsed.toFixed(1)}ms exceeds ${budgetMs}ms from write confirmation`);
+  }
+  return elapsed;
+}
+
+const lastAttentionRevisions = new WeakMap<AttentionClient, string>();
+
+// 从发起端收到写入确认开始单调计时，覆盖等待广播、中间等待与三端重取一致，且版本不倒退。
 async function refetchOnChange(
   clients: AttentionClient[],
   revision: string,
-  affectedIds?: string[],
+  confirmedAt: number,
+  options: { affectedIds?: string[]; budgetMs?: number } = {},
 ) {
-  const confirmedAt = performance.now();
-  return Promise.all(clients.map(async (client) => {
-    await vi.waitFor(() => {
-      const change = client.frames.find(({ type, payload }) => type === 'code.attention.changed' && payload?.revision === revision);
-      expect(change).toBeDefined();
-      if (affectedIds) expect(change?.payload).toEqual({ revision, affectedIds, refetchAll: false });
-    }, { timeout: 5000 });
+  const budgetMs = options.budgetMs ?? ATTENTION_SYNC_BUDGET_MS;
+  const { affectedIds } = options;
+  assertAttentionSyncWithinBudget(confirmedAt, performance.now(), 'before-notification', budgetMs);
+  const snapshots = await Promise.all(clients.map(async (client, index) => {
+    const label = `client#${index}`;
+    let change: Frame | undefined;
+    try {
+      await vi.waitFor(() => {
+        assertAttentionSyncWithinBudget(confirmedAt, performance.now(), `${label}:wait-notification`, budgetMs);
+        change = client.frames.find(({ type, payload }) => type === 'code.attention.changed' && payload?.revision === revision);
+        expect(change, `${label} missing code.attention.changed revision ${revision}`).toBeDefined();
+        if (affectedIds) expect(change?.payload).toEqual({ revision, affectedIds, refetchAll: false });
+      }, { timeout: Math.max(1, Math.ceil(budgetMs - (performance.now() - confirmedAt))), interval: 5 });
+    } catch (error) {
+      if (error && typeof error === 'object' && (error as { code?: unknown }).code === ATTENTION_SYNC_TIMEOUT) throw error;
+      assertAttentionSyncWithinBudget(confirmedAt, performance.now(), `${label}:notification-deadline`, budgetMs);
+      throw attentionSyncError(`${label}:notification ${error instanceof Error ? error.message : String(error)}`);
+    }
+    assertAttentionSyncWithinBudget(confirmedAt, performance.now(), `${label}:after-notification`, budgetMs);
     const snapshot = await client.snapshot();
-    expect(performance.now() - confirmedAt).toBeLessThan(5000);
-    return snapshot;
+    const elapsedMs = assertAttentionSyncWithinBudget(confirmedAt, performance.now(), `${label}:after-refetch`, budgetMs);
+    expect(snapshot.revision, `${label} refetch revision regressed`).toBe(revision);
+    const previous = lastAttentionRevisions.get(client);
+    if (previous !== undefined) expect(BigInt(snapshot.revision)).toBeGreaterThanOrEqual(BigInt(previous));
+    lastAttentionRevisions.set(client, snapshot.revision);
+    return { snapshot, elapsedMs };
   }));
+  for (let index = 1; index < snapshots.length; index += 1) {
+    expect(snapshots[index]!.snapshot, `client#${index} snapshot differs from client#0`).toEqual(snapshots[0]!.snapshot);
+  }
+  return snapshots.map(({ snapshot }) => snapshot);
 }
 
 it('M2-A/C synchronizes exact source state over three owner sockets and excludes family', async () => withAttentionFixture(async (f) => {
@@ -246,13 +291,14 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
   expect(await f.snapshot()).toEqual(first);
   expect((await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [a.sourceId] })).statusCode).toBe(404);
   const read = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [a.id] });
+  const readConfirmedAt = performance.now();
   expect(read.json().data).toEqual({ revision: '3', changedIds: [a.id], counts: { unreadCount: 1, pendingCount: 2, ignoredPendingCount: 0 } });
   const stale = await f.request('GET', `${attentionUrl}?view=pending&cursor=${one.nextCursor}`);
   expect(stale.statusCode).toBe(409);
   expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
   expect((await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [a.id, q.id] })).json().error)
     .toEqual({ code: 'VALIDATION_ERROR', message: 'Invalid attention request', userMessage: '收件箱请求格式有误，请检查后重试' });
-  for (const snapshot of await refetchOnChange([desktop, mobile, web], '3', [a.id])) {
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], '3', readConfirmedAt, { affectedIds: [a.id] })) {
     expect(snapshot).toMatchObject({ revision: '3', counts: { pendingCount: 2, unreadCount: 1 } });
     expect(snapshot.pending).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: a.id, readAt: expect.any(String) }), expect.objectContaining({ id: q.id, readAt: null }),
@@ -260,9 +306,13 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
   }
   expect((await f.snapshot(`?sessionId=${target.sessionId}`)).pending.find(({ id }) => id === a.id)?.readAt).toBeTruthy();
   f.send('code.approval.requested', approval);
-  const decisions = await Promise.all([1, 2].map(() => f.request('POST', `/api/v1/code/approvals/${a.sourceId}/decision`, { decision: 'approve' })));
-  expect(decisions.map(({ statusCode }) => statusCode).sort()).toEqual([200, 409]);
-  for (const snapshot of await refetchOnChange([desktop, mobile, web], '4', [a.id])) {
+  const decisionResults = await Promise.all([1, 2].map(async () => {
+    const response = await f.request('POST', `/api/v1/code/approvals/${a.sourceId}/decision`, { decision: 'approve' });
+    return { response, confirmedAt: performance.now() };
+  }));
+  expect(decisionResults.map(({ response }) => response.statusCode).sort()).toEqual([200, 409]);
+  const winningDecision = decisionResults.find(({ response }) => response.statusCode === 200)!;
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], '4', winningDecision.confirmedAt, { affectedIds: [a.id] })) {
     expect(snapshot.revision).toBe('4');
     expect(snapshot.pending.map(({ id }) => id)).toEqual([q.id]);
   }
@@ -270,8 +320,9 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
   expect(resolved.statusCode).toBe(409);
   expect(resolved.json().error.code).toBe('ALREADY_RESOLVED');
   const answer = await f.request('POST', `/api/v1/code/questions/${q.sourceId}/answer`, { answers: [{ questionId: 'q1', text: 'done' }] });
+  const answerConfirmedAt = performance.now();
   expect(answer.statusCode).toBe(200);
-  for (const snapshot of await refetchOnChange([desktop, mobile, web], '5', [q.id])) {
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], '5', answerConfirmedAt, { affectedIds: [q.id] })) {
     expect(snapshot).toMatchObject({ revision: '5', counts: { pendingCount: 0, unreadCount: 0 }, pending: [] });
   }
   f.send('code.question.requested', question);
@@ -326,8 +377,9 @@ it('M2-B/C groups actual failed runs, preserves exact counts and settles only th
   expect(more.json().data.items.map(({ id }: { id: string }) => id)).toEqual([six.event]);
   expect((await f.request('GET', `${groupUrl}?revision=${full.revision}`, undefined, f.familyToken)).statusCode).toBe(403);
   const ignore = await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [six.event] });
+  const ignoreConfirmedAt = performance.now();
   expect(ignore.statusCode).toBe(200);
-  for (const resumed of await refetchOnChange([desktop, mobile, web], ignore.json().data.revision, [six.event])) {
+  for (const resumed of await refetchOnChange([desktop, mobile, web], ignore.json().data.revision, ignoreConfirmedAt, { affectedIds: [six.event] })) {
     expect(resumed.ignored.map(({ id }) => id)).toEqual([six.event]);
     expect(resumed.recent.map(({ id, sourceCount }) => [id, sourceCount])).toEqual([[eleven.event, 1], [seven.event, 1], [nine.event, 1]]);
     expect(resumed.counts.unreadCount).toBe(3);
@@ -335,8 +387,9 @@ it('M2-B/C groups actual failed runs, preserves exact counts and settles only th
   expect((await f.request('GET', `${groupUrl}?revision=${full.revision}&cursor=${details.json().data.cursor}`)).json().error.code)
     .toBe('ATTENTION_CURSOR_STALE');
   const restore = await f.request('PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [six.event] });
+  const restoreConfirmedAt = performance.now();
   expect(restore.statusCode).toBe(200);
-  for (const snapshot of await refetchOnChange([desktop, mobile, web], restore.json().data.revision, [six.event])) {
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], restore.json().data.revision, restoreConfirmedAt, { affectedIds: [six.event] })) {
     expect(snapshot.ignored).toEqual([]);
     expect(snapshot.recent.find(({ id }) => id === nine.event)?.sourceCount).toBe(2);
   }
@@ -368,9 +421,11 @@ it('M2-B/C groups actual failed runs, preserves exact counts and settles only th
   // 等待真实恢复 RPC 写入测试夹具，以免尚未发送便释放回复。
   await vi.waitFor(() => expect(finishRecovery).toBeDefined());
   finishRecovery!();
-  expect((await recovery).json().data.status).toBe('recovered');
+  const recoveryResponse = await recovery;
+  const recoveryConfirmedAt = performance.now();
+  expect(recoveryResponse.json().data.status).toBe('recovered');
   const after = await f.snapshot();
-  for (const snapshot of await refetchOnChange([desktop, mobile, web], after.revision)) {
+  for (const snapshot of await refetchOnChange([desktop, mobile, web], after.revision, recoveryConfirmedAt)) {
     expect(snapshot.recent.map(({ id }) => id)).toEqual([seven.event]);
   }
   expect(await f.db.query('SELECT DISTINCT settled_reason FROM code_attention_events WHERE code_session_id=$1', [first]))
@@ -1769,3 +1824,48 @@ it.runIf(usesPostgres)('S13/M2-BIZ-04 PostgreSQL non-UTC session computes fixed 
     await client.end();
   }
 });
+
+it('S13/M2-BIZ-09 refetchOnChange counts from initiator confirmation and rejects late notification or snapshot', async () => withAttentionFixture(async (f) => {
+  expect(() => assertAttentionSyncWithinBudget(1_000, 6_000, 'boundary')).not.toThrow();
+  expect(() => assertAttentionSyncWithinBudget(1_000, 6_001, 'boundary')).toThrowError(expect.objectContaining({ code: ATTENTION_SYNC_TIMEOUT }));
+  const desktop = await f.client();
+  const mobile = await f.client();
+  const web = await f.client();
+  const target = await f.activate(await f.session());
+  f.send('code.question.requested', { ...target, reqId: randomUUID(), title: 'timing probe', questions: [] });
+  await vi.waitFor(async () => expect((await f.snapshot()).counts.pendingCount).toBe(1));
+  const pending = (await f.snapshot()).pending[0]!;
+  const readResponse = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [pending.id] });
+  const readConfirmedAt = performance.now();
+  expect(readResponse.statusCode).toBe(200);
+  const readRevision = readResponse.json().data.revision as string;
+  // 负例 1：即使通知已到，确认后窗口已超过预算（旧实现从 helper 内起计会误放行）必须检出。
+  await expect(refetchOnChange([desktop, mobile, web], readRevision, performance.now() - 5_000, { affectedIds: [pending.id] }))
+    .rejects.toMatchObject({ code: ATTENTION_SYNC_TIMEOUT });
+  const converged = await refetchOnChange([desktop, mobile, web], readRevision, readConfirmedAt, { affectedIds: [pending.id] });
+  for (const snapshot of converged) expect(snapshot.pending.find(({ id }) => id === pending.id)?.readAt).toBeTruthy();
+  // 负例 2：真实连接的通知正常，但一端重取延迟超过预算，时限判断必须拒绝。
+  const originalSnapshot = mobile.snapshot;
+  mobile.snapshot = async (query = '') => {
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    return originalSnapshot(query);
+  };
+  const ignoreResponse = await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [pending.id] });
+  const ignoreConfirmedAt = performance.now();
+  expect(ignoreResponse.statusCode).toBe(200);
+  await expect(refetchOnChange([desktop, mobile, web], ignoreResponse.json().data.revision, ignoreConfirmedAt, { budgetMs: 60 }))
+    .rejects.toMatchObject({ code: ATTENTION_SYNC_TIMEOUT });
+  mobile.snapshot = originalSnapshot;
+  // 负例 3：一端没有收到广播而超过预算，等待通知必须触发时限错误。
+  const originalFrames = mobile.frames;
+  mobile.frames = [];
+  const restoreResponse = await f.request('PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [pending.id] });
+  const restoreConfirmedAt = performance.now();
+  const restoreRevision = restoreResponse.json().data.revision as string;
+  expect(restoreResponse.statusCode).toBe(200);
+  await expect(refetchOnChange([desktop, mobile, web], restoreRevision, restoreConfirmedAt, { budgetMs: 60 }))
+    .rejects.toMatchObject({ code: ATTENTION_SYNC_TIMEOUT });
+  mobile.frames = originalFrames;
+  const restored = await refetchOnChange([desktop, mobile, web], restoreRevision, restoreConfirmedAt);
+  for (const snapshot of restored) expect(snapshot.recent).toEqual([]);
+}), 45_000);
