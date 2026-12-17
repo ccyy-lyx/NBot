@@ -3499,6 +3499,9 @@ export class WorkerHub {
           AND ${sourceActivitySql('s', 'a')}
         RETURNING a.id, a.code_session_id`,
         [workerReqId, sessionId, reason]);
+      // 重复撤回、旧键、迟到或未改行时零副作用；确行变更时先整理会话等待态，再结清收件箱原单。
+      if (!rows.length) return { rows: [], attention: undefined };
+      await reconcileStaleWaitingStateTx(tx, slot);
       const attention = await settlePendingAttention(tx, sessionId, { approvalIds: rows.map(({ id }) => id) }, 'source_invalid');
       return { rows, attention };
     }));

@@ -8,8 +8,9 @@
  */
 import type { FastifyInstance } from 'fastify';
 import {
-  invalidatePendingAttentionSources, publishAttentionChange, recordPendingAttention, recordRunAttention,
-  settlePendingAttention, withAttentionWriteBatch, sourceActivitySql, sourceCardClassSql, sourceInactiveReasonSql,
+  invalidatePendingAttentionSources, publishAttentionChange, reconcileStaleWaitingStateTx, recordPendingAttention,
+  recordRunAttention, settlePendingAttention, withAttentionWriteBatch, sourceActivitySql, sourceCardClassSql,
+  sourceInactiveReasonSql,
 } from '../services/codeAttention.js';
 import {
   buildApprovalMatchKey,
@@ -699,19 +700,8 @@ export function registerCodeApprovalRoutes(
           }
 
           if (!stop) {
-            const remain = await tx.query<{ cnt: string | number }>(
-              `SELECT COUNT(*) AS cnt FROM code_approvals a
-                 JOIN code_sessions s ON s.id = a.code_session_id
-                WHERE a.code_session_id = $1 AND ${sourceActivitySql('s', 'a')}`,
-              [row.code_session_id]
-            );
-            if (Number(remain[0]?.cnt ?? 0) === 0) {
-              await tx.query(
-                `UPDATE code_sessions SET status = 'running', updated_at = NOW()
-                 WHERE id = $1 AND status = 'waiting_approval'`,
-                [row.code_session_id]
-              );
-            }
+            // 批准/拒绝等非停止成功分支与撤回共用同一整理器：仍有活动审批保留等待，否则按真实运行指针回 running 或 idle。
+            await reconcileStaleWaitingStateTx(tx, slot);
           }
           if (!stop) {
             await settlePendingAttention(tx, row.code_session_id, { approvalIds: [id] }, 'source_resolved');

@@ -131,7 +131,13 @@ export async function hasActivePendingQuestion(
   return Boolean(await findActivePendingQuestion(tx, sessionId));
 }
 
-type WaitingStateFacts = {
+/** 等待态整理可写入的合法会话目标：code_sessions 的 CHECK 与共享状态枚举均不含 waiting_question。 */
+export type WaitingSessionTarget = 'idle' | 'running' | 'waiting_approval';
+
+/** 等待态判定结果：明确无需更新，或给出收窄后的合法会话状态，防止写入 undefined 或非法值。 */
+export type WaitingStatusDecision = { update: false } | { update: true; status: WaitingSessionTarget };
+
+export type WaitingStateFacts = {
   id: string; status: string; archived: boolean; has_active_run: boolean;
   stop_pending: boolean; stop_recent: boolean; recovery_blocked: boolean;
   active_approval: boolean; active_question: boolean; active_subagent: boolean;
@@ -149,19 +155,22 @@ const WAITING_STATE_FACTS_SQL = `s.id, s.status,
   EXISTS (SELECT 1 FROM code_subagent_runs sr WHERE sr.parent_session_id = s.id
     AND sr.status IN ('queued','running','waiting_approval','waiting_question')) AS active_subagent`;
 
-function nextWaitingStatus(status: string, facts: WaitingStateFacts): string {
-  if (facts.archived) return status;
-  if (status !== 'waiting_approval' && status !== 'waiting_question') return status;
-  // 存在停止未确认、恢复未完成或在途子任务时保留原等待状态，交由现有安全门处理。
-  if (facts.stop_pending || facts.stop_recent || facts.recovery_blocked || facts.active_subagent) return status;
-  let nextStatus = status;
-  if (status === 'waiting_approval' && !facts.active_approval) {
-    nextStatus = facts.active_question ? 'waiting_question' : 'idle';
-  } else if (status === 'waiting_question' && !facts.active_question) {
-    nextStatus = facts.active_approval ? 'waiting_approval' : 'idle';
+/**
+ * 仅根据锁内真实来源、运行指针与安全门决定等待态是否更新。
+ * waiting_question 只用于轮次/子任务（兼容为输入，永不写回 code_sessions）；待答独立由活动原单、计数与服务端拦截表达。
+ * 仍有活动审批时保持/回到 waiting_approval；无活动审批且无强保护时，任一真实运行指针存在回 running，均无回 idle。
+ */
+export function nextWaitingStatus(status: string, facts: WaitingStateFacts): WaitingStatusDecision {
+  if (facts.archived) return { update: false };
+  if (status !== 'waiting_approval' && status !== 'waiting_question') return { update: false };
+  // 停止未确认、近期停止、恢复未完成或在途子任务期间保守维持等待状态，交由现有安全门与解除后的独立对账。
+  if (facts.stop_pending || facts.stop_recent || facts.recovery_blocked || facts.active_subagent) {
+    return { update: false };
   }
-  if (nextStatus === 'idle' && facts.has_active_run) nextStatus = 'running';
-  return nextStatus;
+  const target: WaitingSessionTarget = facts.active_approval
+    ? 'waiting_approval'
+    : facts.has_active_run ? 'running' : 'idle';
+  return target === status ? { update: false } : { update: true, status: target };
 }
 
 /** 周期/启动/恢复对账选择需要检查的会话：含仅由失效旧来源遗留的等待状态。 */
@@ -196,13 +205,13 @@ export async function reconcileStaleWaitingStateTx(
   if (!facts) return slot.status;
   if (slot.status !== facts.status) slot.status = facts.status;
   if (facts.status !== 'waiting_approval' && facts.status !== 'waiting_question') return facts.status;
-  const nextStatus = nextWaitingStatus(facts.status, facts);
-  if (nextStatus !== facts.status) {
+  const decision = nextWaitingStatus(facts.status, facts);
+  if (decision.update) {
     await tx.query(
       `UPDATE code_sessions SET status = $2, updated_at = NOW() WHERE id = $1 AND status = $3`,
-      [slot.id, nextStatus, facts.status]
+      [slot.id, decision.status, facts.status]
     );
-    slot.status = nextStatus;
+    slot.status = decision.status;
   }
   return slot.status;
 }
@@ -912,16 +921,16 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
       [waitingSlots.map((slot) => slot.id)]
     );
     const factsById = new Map(waitingFacts.map((facts) => [facts.id, facts]));
-    const updates: Array<{ id: string; nextStatus: string; expectedStatus: string }> = [];
+    const updates: Array<{ id: string; nextStatus: WaitingSessionTarget; expectedStatus: string }> = [];
     for (const slot of waitingSlots) {
       const facts = factsById.get(slot.id);
       if (!facts) continue;
       if (slot.status !== facts.status) slot.status = facts.status;
       if (facts.status !== 'waiting_approval' && facts.status !== 'waiting_question') continue;
-      const nextStatus = nextWaitingStatus(facts.status, facts);
-      if (nextStatus !== facts.status) {
-        updates.push({ id: slot.id, nextStatus, expectedStatus: facts.status });
-        slot.status = nextStatus;
+      const decision = nextWaitingStatus(facts.status, facts);
+      if (decision.update) {
+        updates.push({ id: slot.id, nextStatus: decision.status, expectedStatus: facts.status });
+        slot.status = decision.status;
       }
     }
     if (updates.length) {

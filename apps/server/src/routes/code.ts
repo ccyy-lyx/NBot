@@ -4782,7 +4782,12 @@ export function registerCodeRoutes(
           const slot = await lockCodeDispatchSlot(tx, sessionId);
           if (!slot) throw missing();
           const data = await work(tx, slot);
-          const attention = data.length ? await settlePendingAttention(tx, sessionId, { questionIds: [id] }, reason) : undefined;
+          let attention: Awaited<ReturnType<typeof settlePendingAttention>>;
+          if (data.length) {
+            // 仅回答成功或真实关闭确改行时，同事务先整理会话等待态再结清原单；传输中断/换连接保持待处理。
+            await reconcileStaleWaitingStateTx(tx, slot);
+            attention = await settlePendingAttention(tx, sessionId, { questionIds: [id] }, reason);
+          }
           return { data, attention };
         }));
         workerHub.publishCodeAttention(attention);
