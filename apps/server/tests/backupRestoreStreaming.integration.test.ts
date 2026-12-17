@@ -41,7 +41,10 @@ import {
 } from '../src/services/backupRestoreSql.js';
 import {
   cleanupStaleRestoreStaging,
+  decodeBackupEnvelopeFromFile,
+  readStagedText,
   RestoreStagingArea,
+  RestoreValidationError,
   RESTORE_MAX_PG_ARCHIVE_BYTES,
 } from '../src/services/backupRestoreArchive.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
@@ -2525,4 +2528,78 @@ describe('S12 两格式在途加密暂存、认证异常与暂存故障', () => 
     },
     120_000
   );
+});
+
+describe('S16 逻辑备份信封 archiveVersion 与旧版兼容', () => {
+  const FIXED_LOGICAL_MESSAGE = '备份内容格式损坏，已拒绝恢复，当前数据完好未动';
+  const FIXED_PAYLOAD_MESSAGE = '无法识别的备份内容格式，已拒绝恢复，当前数据完好未动';
+
+  async function decodeLogicalPayload(payload: Record<string, unknown>) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'nbot-s16-envelope-'));
+    const staging = await RestoreStagingArea.create();
+    try {
+      const blob = Buffer.concat([
+        Buffer.from('NBOTBK01', 'ascii'),
+        encryptBuffer(gzipSync(Buffer.from(JSON.stringify(payload), 'utf8')), testBackupKey),
+      ]);
+      const outerPath = path.join(dir, 'outer.bin');
+      await writeFile(outerPath, blob);
+      const decoded = await decodeBackupEnvelopeFromFile({
+        outerPath,
+        backupKey: testBackupKey,
+        staging,
+      });
+      let tablesText: string | null = null;
+      if (decoded.tablesFile) tablesText = await readStagedText(decoded.tablesFile);
+      return { decoded, tablesText };
+    } finally {
+      await staging.cleanup();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  async function expectDecodeReject(payload: Record<string, unknown>, expectedMessage: string) {
+    let caught: unknown = null;
+    try {
+      await decodeLogicalPayload(payload);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RestoreValidationError);
+    expect((caught as RestoreValidationError).userMessage).toBe(expectedMessage);
+  }
+
+  it('S16 逻辑信封缺省旧版 1，接受当前 2，拒绝未知/非法版本与缺表载荷', async () => {
+    const tables = { code_attention_meta: [{ singleton: true, forward_from: '2026-01-01T00:00:00.000Z' }] };
+    const legacy = await decodeLogicalPayload({
+      format: 'nbot_logical_v1', exportedAt: new Date().toISOString(), tables,
+    });
+    expect(legacy.decoded.format).toBe('nbot_logical_v1');
+    expect(legacy.decoded.archiveVersion).toBe(1);
+    expect(legacy.tablesText).toContain('singleton');
+
+    const explicitLegacy = await decodeLogicalPayload({
+      format: 'nbot_logical_v1', archiveVersion: 1, exportedAt: new Date().toISOString(), tables,
+    });
+    expect(explicitLegacy.decoded.archiveVersion).toBe(1);
+
+    const current = await decodeLogicalPayload({
+      format: 'nbot_logical_v1', archiveVersion: 2, exportedAt: new Date().toISOString(), tables,
+    });
+    expect(current.decoded.archiveVersion).toBe(2);
+    expect(current.tablesText).toContain('2026-01-01T00:00:00.000Z');
+
+    await expectDecodeReject({
+      format: 'nbot_logical_v1', archiveVersion: 99, exportedAt: new Date().toISOString(), tables,
+    }, FIXED_LOGICAL_MESSAGE);
+    await expectDecodeReject({
+      format: 'nbot_logical_v1', archiveVersion: 0, exportedAt: new Date().toISOString(), tables,
+    }, FIXED_PAYLOAD_MESSAGE);
+    await expectDecodeReject({
+      format: 'nbot_logical_v1', archiveVersion: '2', exportedAt: new Date().toISOString(), tables,
+    }, FIXED_PAYLOAD_MESSAGE);
+    await expectDecodeReject({
+      format: 'nbot_logical_v1', archiveVersion: 2, exportedAt: new Date().toISOString(),
+    }, FIXED_LOGICAL_MESSAGE);
+  });
 });

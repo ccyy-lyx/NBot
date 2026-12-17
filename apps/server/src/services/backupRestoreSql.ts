@@ -25,6 +25,126 @@ const STAGED_HEADER_BYTES = 16;
 const STAGED_MAGIC = Buffer.from('NBOTSTG1', 'ascii');
 const STAGED_MAX_FRAME_BYTES = 1024 * 1024;
 
+/** 逻辑备份当前归档版本：2 起时间列使用 UTC、带 Z、固定 6 位微秒的 ISO-8601 文本。 */
+export const LOGICAL_ARCHIVE_VERSION = 2;
+/** 旧逻辑备份没有 archiveVersion 字段，按版本 1 兼容读取。 */
+export const LEGACY_LOGICAL_ARCHIVE_VERSION = 1;
+/** 旧逻辑归档缺时间字段或时间文本有歧义时统一的固定校验提示。 */
+export const LOGICAL_BACKUP_INVALID_MESSAGE = '备份内容格式损坏，已拒绝恢复，当前数据完好未动';
+/** 固定校验失败的技术标识，不带出原始时间值，避免日志泄露业务数据。 */
+export const LOGICAL_TEMPORAL_VALIDATION_MESSAGE = 'Logical backup temporal data is missing or ambiguous';
+
+function quoteSqlIdentifier(columnName: string): string {
+  return `"${columnName.replaceAll('"', '""')}"`;
+}
+
+/**
+ * 把 timestamptz 列导出为带时区且保留微秒的无歧义 UTC 文本。
+ * 使用 AT TIME ZONE 'UTC' + to_char，完全不受源库 DateStyle 与 TimeZone 影响。
+ */
+export function timestamptzText(columnName: string): string {
+  return `to_char(${quoteSqlIdentifier(columnName)} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+}
+
+/** 按列数据类型生成逻辑导出的时间投影表达式；非时间列返回 null 走原始列。 */
+export function logicalTemporalExportExpression(columnName: string, dataType: string): string | null {
+  const quoted = quoteSqlIdentifier(columnName);
+  switch (dataType) {
+    case 'timestamp with time zone':
+      return timestamptzText(columnName);
+    case 'timestamp without time zone':
+      return `to_char(${quoted}, 'YYYY-MM-DD"T"HH24:MI:SS.US')`;
+    case 'date':
+      return `to_char(${quoted}, 'YYYY-MM-DD')`;
+    case 'time without time zone':
+      return `to_char(${quoted}, 'HH24:MI:SS.US')`;
+    case 'time with time zone':
+      return `to_char(${quoted}, 'HH24:MI:SS.USOF')`;
+    default:
+      return null;
+  }
+}
+
+const CANONICAL_TIMESTAMPTZ_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z$/;
+const LEGACY_TIMESTAMPTZ_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}(?::?\d{2})?)$/;
+const CANONICAL_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})$/;
+const LEGACY_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$/;
+const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+const TIME_NO_TZ_PATTERN = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{6}))?$/;
+const TIME_WITH_TZ_PATTERN =
+  /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{6}))?(Z|[+-]\d{2}(?::?\d{2})?)$/;
+
+function validDateParts(year: string, month: string, day: string): boolean {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  if (!Number.isInteger(y) || m < 1 || m > 12 || d < 1) return false;
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]!;
+  return d <= daysInMonth;
+}
+
+function validClockParts(hour: string, minute: string, second: string): boolean {
+  const h = Number(hour);
+  const min = Number(minute);
+  const sec = Number(second);
+  return h <= 23 && min <= 59 && sec <= 59;
+}
+
+function validOffset(offset: string | undefined): boolean {
+  if (!offset) return true;
+  if (offset === 'Z') return true;
+  const match = /^([+-])(\d{2})(?::?(\d{2}))?$/.exec(offset);
+  if (!match) return false;
+  const hours = Number(match[2]);
+  const minutes = match[3] === undefined ? 0 : Number(match[3]);
+  return hours <= 15 && minutes <= 59;
+}
+
+/**
+ * 校验逻辑归档时间文本：当前版本 2 只接受固定规范文本；
+ * 旧版版本 1 仅接受 YYYY-MM-DD 顺序且带明确时区的无歧义文本，其余固定判为无效。
+ */
+export function isUnambiguousLogicalTemporalText(
+  dataType: string,
+  value: unknown,
+  archiveVersion: number
+): boolean {
+  if (typeof value !== 'string') return false;
+  const strict = archiveVersion >= LOGICAL_ARCHIVE_VERSION;
+  if (dataType === 'timestamp with time zone') {
+    const match = (strict ? CANONICAL_TIMESTAMPTZ_PATTERN : LEGACY_TIMESTAMPTZ_PATTERN).exec(value);
+    if (!match) return false;
+    return validDateParts(match[1]!, match[2]!, match[3]!) &&
+      validClockParts(match[4]!, match[5]!, match[6]!) &&
+      (strict || validOffset(match[8]));
+  }
+  if (dataType === 'timestamp without time zone') {
+    const match = (strict ? CANONICAL_TIMESTAMP_PATTERN : LEGACY_TIMESTAMP_PATTERN).exec(value);
+    if (!match) return false;
+    return validDateParts(match[1]!, match[2]!, match[3]!) &&
+      validClockParts(match[4]!, match[5]!, match[6]!);
+  }
+  if (dataType === 'date') {
+    const match = DATE_PATTERN.exec(value);
+    return Boolean(match) && validDateParts(match![1]!, match![2]!, match![3]!);
+  }
+  if (dataType === 'time without time zone') {
+    const match = TIME_NO_TZ_PATTERN.exec(value);
+    return Boolean(match) && validClockParts(match![1]!, match![2]!, match![3]!);
+  }
+  if (dataType === 'time with time zone') {
+    const match = TIME_WITH_TZ_PATTERN.exec(value);
+    return Boolean(match) && validClockParts(match![1]!, match![2]!, match![3]!) &&
+      validOffset(match![5]);
+  }
+  return true;
+}
+
 /** 归档内这些表的 TABLE DATA 一律跳过（保留表定义），不回放派生或临时草稿数据。 */
 export const RESTORE_DATA_EXCLUDED_TABLES = new Set([
   'chat_pdf_drafts',

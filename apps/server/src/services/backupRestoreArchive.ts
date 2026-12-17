@@ -20,6 +20,9 @@ import {
   type RestoreFaultHooks,
 } from '../db/backupRestoreConnection.js';
 import {
+  LEGACY_LOGICAL_ARCHIVE_VERSION,
+  LOGICAL_ARCHIVE_VERSION,
+  LOGICAL_BACKUP_INVALID_MESSAGE,
   RestoreSqlReplayer,
   StagedStatementFile,
   type RestoreExecutionMetrics,
@@ -39,7 +42,7 @@ const MSG_BAD_MAGIC = '备份文件格式损坏或已被篡改，已中止恢复
 const MSG_DECRYPT = '备份解密校验失败（文件可能已被篡改或备份密钥不匹配），已拒绝恢复，当前数据完好未动';
 const MSG_PAYLOAD = '无法识别的备份内容格式，已拒绝恢复，当前数据完好未动';
 const MSG_ARCHIVE_INVALID = '备份归档损坏、超出预检容量或与当前版本不兼容，已拒绝恢复，当前数据完好未动';
-const MSG_LOGICAL_INVALID = '备份内容格式损坏，已拒绝恢复，当前数据完好未动';
+const MSG_LOGICAL_INVALID = LOGICAL_BACKUP_INVALID_MESSAGE;
 
 /** 恢复预检阶段可安全外显为 422 校验失败的固定类别错误。 */
 export class RestoreValidationError extends Error {
@@ -151,6 +154,8 @@ export async function cleanupStaleRestoreStaging(): Promise<number> {
 
 export interface DecodedBackupEnvelope {
   format: 'pg_custom' | 'nbot_logical_v1';
+  /** 逻辑信封版本：旧归档缺省按 1，原生归档为 null。 */
+  archiveVersion: number | null;
   exportedAt: string | null;
   /** 原生归档仅以进程内密钥认证加密帧暂存，不落明文临时副本。 */
   archiveFile: StagedStatementFile | null;
@@ -173,6 +178,7 @@ class EnvelopeJsonParser {
     | 'value'
     | 'inSmallString'
     | 'inBase64'
+    | 'inArchiveVersion'
     | 'inCapture'
     | 'comma'
     | 'done' = 'start';
@@ -185,6 +191,8 @@ class EnvelopeJsonParser {
   private seenKeys = new Set<string>();
   private formatValue: string | null = null;
   private exportedAtValue: string | null = null;
+  private archiveVersionValue: number | null = null;
+  private archiveNumberChars = '';
   private archiveFile: StagedStatementFile | null = null;
   private archiveBytes = 0;
   private base64Remainder = '';
@@ -253,7 +261,7 @@ class EnvelopeJsonParser {
           i += 1;
           if (this.decoderState === 'inKey' && ch === '"') {
             if (this.keyChars.length === 0 || this.keyChars.length > 64) throw this.invalid('Envelope JSON key invalid');
-            if (!['format', 'exportedAt', 'tables', 'pgDumpBase64'].includes(this.keyChars)) {
+            if (!['format', 'archiveVersion', 'exportedAt', 'tables', 'pgDumpBase64'].includes(this.keyChars)) {
               throw this.invalid('Envelope JSON field unsupported');
             }
             if (this.seenKeys.has(this.keyChars)) throw this.invalid('Envelope JSON duplicate field');
@@ -307,6 +315,13 @@ class EnvelopeJsonParser {
             this.smallChars = '';
             this.smallRole = this.currentKey;
             this.decoderState = 'inSmallString';
+            i += 1;
+            break;
+          }
+          if (this.currentKey === 'archiveVersion') {
+            if (ch < '0' || ch > '9') throw this.invalid('Envelope archiveVersion invalid');
+            this.archiveNumberChars = ch;
+            this.decoderState = 'inArchiveVersion';
             i += 1;
             break;
           }
@@ -371,6 +386,29 @@ class EnvelopeJsonParser {
             break;
           }
           throw this.invalid('Envelope base64 control character');
+        }
+        case 'inArchiveVersion': {
+          const ch = text[i];
+          if (ch === undefined) break;
+          if (ch >= '0' && ch <= '9') {
+            if (this.archiveNumberChars.length >= 9) {
+              throw this.invalid('Envelope archiveVersion too long');
+            }
+            this.archiveNumberChars += ch;
+            i += 1;
+            break;
+          }
+          if (this.archiveNumberChars.length > 1 && this.archiveNumberChars.startsWith('0')) {
+            throw this.invalid('Envelope archiveVersion invalid');
+          }
+          const value = Number(this.archiveNumberChars);
+          if (!Number.isInteger(value) || value < 1) {
+            throw this.invalid('Envelope archiveVersion invalid');
+          }
+          this.archiveVersionValue = value;
+          this.archiveNumberChars = '';
+          this.decoderState = 'comma';
+          break;
         }
         case 'inCapture': {
           // 逻辑备份 tables 按原始 JSON 文本暂存，随后沿用既有表范围校验与写回。
@@ -618,6 +656,9 @@ class EnvelopeJsonParser {
       throw new RestoreValidationError('unsupported_format', MSG_PAYLOAD);
     }
     if (this.formatValue === 'pg_custom') {
+      if (this.archiveVersionValue !== null) {
+        throw this.invalid('Envelope archiveVersion not allowed for pg_custom');
+      }
       if (!this.archiveFile) throw this.invalid('Missing pg_custom binary payload');
       if (this.tablesFile) {
         this.tablesFile.deleteSync();
@@ -626,12 +667,17 @@ class EnvelopeJsonParser {
       this.completed = true;
       return {
         format: 'pg_custom',
+        archiveVersion: null,
         exportedAt: this.exportedAtValue,
         archiveFile: this.archiveFile,
         archiveBytes: this.archiveBytes,
         tablesFile: null,
         tablesJsonBytes: 0,
       };
+    }
+    const archiveVersion = this.archiveVersionValue ?? LEGACY_LOGICAL_ARCHIVE_VERSION;
+    if (archiveVersion < LEGACY_LOGICAL_ARCHIVE_VERSION || archiveVersion > LOGICAL_ARCHIVE_VERSION) {
+      throw new RestoreValidationError('unsupported_archive_version', MSG_LOGICAL_INVALID);
     }
     if (!this.tablesFile || !this.tablesFinalized) {
       throw new RestoreValidationError('logical_payload_invalid', MSG_LOGICAL_INVALID);
@@ -643,6 +689,7 @@ class EnvelopeJsonParser {
     this.completed = true;
     return {
       format: 'nbot_logical_v1',
+      archiveVersion,
       exportedAt: this.exportedAtValue,
       archiveFile: null,
       archiveBytes: 0,

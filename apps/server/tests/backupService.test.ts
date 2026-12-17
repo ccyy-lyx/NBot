@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
+import pg from 'pg';
 import { redactSensitiveText } from '@nbot/shared';
 import { createApp } from '../src/app.js';
 import { createDbContext, type DbContext } from '../src/db/index.js';
@@ -16,7 +17,7 @@ import { BackupService } from '../src/services/backupService.js';
 import { matchesFiveFieldCron } from '../src/services/backupService.js';
 import { signAccessToken } from '../src/services/authService.js';
 import { RESTORE_UNCOMMITTED_DETAIL } from '../src/services/backupRestoreMaintenance.js';
-import { dispatchDatabaseUrl } from './dispatchDatabase.js';
+import { dispatchDatabaseUrl, isolatedDispatchDatabase } from './dispatchDatabase.js';
 import { makeChatPdf, pdfUpload } from './chatPdfFixture.js';
 
 const testMasterKey = 'nbot-s12-master-key-32bytes-safe!';
@@ -2185,6 +2186,7 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
           "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','PG Logical') RETURNING id", [project!.id]);
         const [clock] = await bundle.dbContext.query<Record<string, string>>(`SELECT
             t::text AS base,
+            to_char(t AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS base_canonical,
             (t + interval '10 minutes')::text AS ten_min,
             (t + interval '10 minutes 1 microsecond')::text AS ten_min_plus1,
             (t + interval '5 microseconds')::text AS read_at
@@ -2216,9 +2218,10 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
         const uploaded = [...storage.objects.values()][0]!;
         const snapshot = JSON.parse(gunzipSync(decryptBuffer(uploaded.subarray(8), backupKey)).toString('utf8'));
         expect(snapshot.format).toBe('nbot_logical_v1');
+        expect(snapshot.archiveVersion).toBe(2);
         expect(snapshot.tables.code_questions).toHaveLength(1);
         expect(snapshot.tables.code_attention_events.find(({ id }: { id: string }) => id === eBase).occurred_at)
-          .toBe(clock!.base);
+          .toBe(clock!.base_canonical);
 
         await bundle.dbContext.query('DELETE FROM code_questions');
         await bundle.dbContext.query('UPDATE code_attention_events SET occurred_at = NOW(), read_at = NULL');
@@ -2263,4 +2266,780 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       }
     }, 120_000
   );
+});
+
+describe('S16 逻辑备份跨日期设置保留原时点', () => {
+  const S16_JWT_SECRET = 'nbot-s16-jwt-secret-32bytes-safe!!';
+  const ISO_MDY = 'ISO, MDY';
+  const SQL_DMY = 'SQL, DMY';
+  const FIXED = {
+    occurred: '2026-12-11T09:00:00.000123Z',
+    sameMsLater: '2026-12-11T09:00:00.000223Z',
+    tenMin: '2026-12-11T09:10:00.000123Z',
+    tenMinPlus1: '2026-12-11T09:10:00.000124Z',
+    readAt: '2026-12-11T09:00:00.000128Z',
+    ignoredAt: '2026-12-11T09:00:00.000133Z',
+    cutoff: '2026-12-11T09:05:00.000456Z',
+    resolvedCutoff: '2026-12-11T09:05:00.000789Z',
+    beforeCutoff: '2026-12-11T09:05:00.000451Z',
+    afterCutoff: '2026-12-11T09:05:00.000461Z',
+    settledOccurred: '2026-12-11T09:02:00.000111Z',
+    settledAt: '2026-12-11T09:03:00.000222Z',
+    archivedSettledAt: '2026-12-11T09:06:00.000111Z',
+    forwardFrom: '2026-12-10T00:00:00.000321Z',
+    questionOccurred: '2026-12-11T09:00:00.000500Z',
+    questionReadAt: '2026-12-11T09:04:00.000321Z',
+    questionCreatedAt: '2026-12-11T09:00:00.000123Z',
+    messageCreatedAt: '2026-12-11T09:02:30.000654Z',
+    validUntil: '2026-12-18T09:00:00.000123Z',
+  } as const;
+  const CANONICAL_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+  const FIXED_VALIDATION_MESSAGE = '备份内容格式损坏，已拒绝恢复，当前数据完好未动';
+  const eventIds = {
+    e1: '00000000-0000-4000-8000-0000000000a2',
+    e2: '00000000-0000-4000-8000-0000000000a1',
+    e3: '00000000-0000-4000-8000-0000000000a3',
+    e4: '00000000-0000-4000-8000-0000000000a4',
+    eIgnored: '00000000-0000-4000-8000-0000000000a5',
+    eQuestion: '00000000-0000-4000-8000-0000000000a6',
+    eSettled: '00000000-0000-4000-8000-0000000000a7',
+    cBefore: '00000000-0000-4000-8000-0000000000b1',
+    cAfter: '00000000-0000-4000-8000-0000000000b2',
+  };
+
+  function canonicalTz(column: string): string {
+    return `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+  }
+
+  async function createS16PgDatabase(adminAddress: string, dateStyle: string) {
+    const adminUrl = isolatedDispatchDatabase(adminAddress);
+    const admin = new pg.Client({ connectionString: adminUrl.toString() });
+    await admin.connect();
+    const name = `s16_${randomUUID().replaceAll('-', '')}`;
+    try {
+      await admin.query(`CREATE DATABASE ${name}`);
+      await admin.query(`ALTER DATABASE ${name} SET datestyle TO '${dateStyle}'`);
+    } finally {
+      await admin.end();
+    }
+    const target = new URL(adminUrl.toString());
+    target.pathname = `/${name}`;
+    return {
+      url: target.toString(),
+      drop: async () => {
+        const client = new pg.Client({ connectionString: adminUrl.toString() });
+        await client.connect();
+        try {
+          await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+        } finally {
+          await client.end();
+        }
+      },
+    };
+  }
+
+  async function createS16App(dateStyle: string, label: string) {
+    const sourceAdmin = process.env.NBOT_S16_SOURCE_POSTGRES_URL;
+    const targetAdmin = process.env.NBOT_DISPATCH_TEST_POSTGRES_URL;
+    let created: Awaited<ReturnType<typeof createS16PgDatabase>> | null = null;
+    let databaseUrl = 'pglite://memory';
+    if (targetAdmin) {
+      const admin = label.startsWith('source') && sourceAdmin ? sourceAdmin : targetAdmin;
+      created = await createS16PgDatabase(admin, dateStyle);
+      databaseUrl = created.url;
+    }
+    let bundle: Awaited<ReturnType<typeof createApp>> | null = null;
+    try {
+      bundle = await createApp({
+        databaseUrl,
+        logger: false,
+        masterKey: testMasterKey,
+        jwtSecret: S16_JWT_SECRET,
+        backupKey: testBackupKey,
+        enableBackupScheduler: false,
+      });
+      if (bundle.dbContext.driver === 'pglite') {
+        await bundle.dbContext.query(`SET DateStyle TO '${dateStyle}'`);
+      } else {
+        // S16 专测逻辑备份：即使隔离 PostgreSQL 机器装有 pg_dump，也固定走 nbot_logical_v1 分支。
+        (bundle.backupService as unknown as { hasBinary: (bin: string) => Promise<boolean> }).hasBinary =
+          async () => false;
+      }
+      const [ident] = await bundle.dbContext.query<{
+        version: string; db: string; style: string; tz: string;
+      }>(`SELECT version() AS version, current_database() AS db,
+            current_setting('DateStyle') AS style, current_setting('TimeZone') AS tz`);
+      expect(ident!.style, `${label} DateStyle`).toBe(dateStyle);
+      console.log(
+        `[S16][DB] label=${label} driver=${bundle.dbContext.driver} DateStyle=${JSON.stringify(ident!.style)} ` +
+        `TimeZone=${JSON.stringify(ident!.tz)} version=${ident!.version.split(' ')[0]} database=${ident!.db}`
+      );
+      const appToClose = bundle;
+      return {
+        bundle,
+        dateStyleShown: ident!.style,
+        close: async () => {
+          try {
+            await appToClose.close();
+          } finally {
+            if (created) await created.drop();
+          }
+        },
+      };
+    } catch (error) {
+      if (bundle) await bundle.close().catch(() => undefined);
+      if (created) await created.drop().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async function canonicalEvents(db: DbContext, ids: string[]) {
+    return db.query<{
+      id: string; kind: string; source_key: string; source_id: string | null;
+      occurred_at: string; created_at: string; read_at: string | null;
+      ignored_at: string | null; settled_at: string | null; settled_reason: string | null;
+    }>(`SELECT id::text AS id, kind, source_key, source_id::text AS source_id,
+            ${canonicalTz('occurred_at')} AS occurred_at, ${canonicalTz('created_at')} AS created_at,
+            ${canonicalTz('read_at')} AS read_at, ${canonicalTz('ignored_at')} AS ignored_at,
+            ${canonicalTz('settled_at')} AS settled_at, settled_reason
+          FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`, [ids]);
+  }
+
+  async function canonicalSessions(db: DbContext) {
+    return db.query<{
+      id: string; attention_archived_through_at: string | null;
+      attention_resolved_through_at: string | null; created_at: string; updated_at: string;
+    }>(`SELECT id::text AS id,
+            ${canonicalTz('attention_archived_through_at')} AS attention_archived_through_at,
+            ${canonicalTz('attention_resolved_through_at')} AS attention_resolved_through_at,
+            ${canonicalTz('created_at')} AS created_at, ${canonicalTz('updated_at')} AS updated_at
+          FROM code_sessions ORDER BY id`);
+  }
+
+  async function canonicalMeta(db: DbContext) {
+    return db.query<{ forward_from: string }>(
+      `SELECT ${canonicalTz('forward_from')} AS forward_from FROM code_attention_meta`
+    );
+  }
+
+  async function canonicalQuestion(db: DbContext, questionId: string) {
+    return db.query<{
+      id: string; title: string; status: string; created_at: string; answered_at: string | null;
+    }>(`SELECT id::text AS id, title, status, ${canonicalTz('created_at')} AS created_at,
+            ${canonicalTz('answered_at')} AS answered_at
+          FROM code_questions WHERE id = $1`, [questionId]);
+  }
+
+  async function canonicalConversation(db: DbContext, conversationId: string) {
+    return db.query<{ id: string; title: string; created_at: string; updated_at: string }>(
+      `SELECT id::text AS id, title, ${canonicalTz('created_at')} AS created_at,
+            ${canonicalTz('updated_at')} AS updated_at
+          FROM conversations WHERE id = $1`, [conversationId]
+    );
+  }
+
+  async function canonicalChatMessages(db: DbContext, conversationId: string) {
+    return db.query<{ content: string; created_at: string }>(
+      `SELECT content, ${canonicalTz('created_at')} AS created_at
+          FROM chat_messages WHERE conversation_id = $1 ORDER BY id`, [conversationId]
+    );
+  }
+
+  async function canonicalDerivedAttention(db: DbContext, ownerId: string) {
+    const groups = await db.query<{
+      anchor_id: string; kind: string; first_at: string; last_at: string;
+      source_count: string; unread_count: string;
+    }>(`SELECT anchor_id::text AS anchor_id, kind,
+            ${canonicalTz('first_at')} AS first_at, ${canonicalTz('last_at')} AS last_at,
+            source_count::text AS source_count, unread_count::text AS unread_count
+          FROM code_attention_recent_groups WHERE owner_user_id = $1
+          ORDER BY last_at DESC, anchor_id DESC`, [ownerId]);
+    const [cache] = await db.query<{
+      valid_until: string | null; dirty: boolean; recent_unread_count: string;
+      source_revision: string; generation: string; revision: string;
+    }>(`SELECT ${canonicalTz('c.valid_until')} AS valid_until, c.dirty,
+            c.recent_unread_count::text AS recent_unread_count,
+            c.source_revision::text AS source_revision, c.generation::text AS generation,
+            s.revision::text AS revision
+          FROM code_attention_group_cache_meta c
+          JOIN code_attention_owner_state s ON s.owner_user_id = c.owner_user_id
+          WHERE c.owner_user_id = $1`, [ownerId]);
+    return { groups, cache: cache ?? null };
+  }
+
+  async function seedS16Source(bundle: Awaited<ReturnType<typeof createApp>>) {
+    const ownerId = randomUUID();
+    const db = bundle.dbContext;
+    const username = `s16_owner_${randomUUID().slice(0, 8)}`;
+    await db.query(
+      `INSERT INTO users
+         (id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at, updated_at)
+       VALUES ($1, $2, 'S16 主人', 'test-hash', 'owner', 'active', 1, 'slate', $3::timestamptz, $3::timestamptz)`,
+      [ownerId, username, FIXED.forwardFrom]
+    );
+    await db.query(
+      `INSERT INTO member_profiles (user_id, nickname, updated_at) VALUES ($1, 'S16 主人', $2::timestamptz)`,
+      [ownerId, FIXED.forwardFrom]
+    );
+    const token = signAccessToken({ sub: ownerId, role: 'owner', tv: 1 }, S16_JWT_SECRET);
+    const [node] = await db.query<{ id: string }>(
+      `INSERT INTO worker_nodes (node_key, hostname, platform, last_seen_at, updated_at)
+       VALUES ($1, 'local', 'win32', $2::timestamptz, $2::timestamptz) RETURNING id`,
+      [`s16-node-${randomUUID().slice(0, 8)}`, FIXED.forwardFrom]
+    );
+    const [project] = await db.query<{ id: string }>(
+      `INSERT INTO authorized_projects (worker_node_id, name, abs_path, created_at)
+       VALUES ($1, 's16', 'C:/s16', $2::timestamptz) RETURNING id`,
+      [node!.id, FIXED.forwardFrom]
+    );
+    const [sessionSplit] = await db.query<{ id: string }>(
+      `INSERT INTO code_sessions (project_id, agent_id, title, created_at, updated_at)
+       VALUES ($1, 'codex', 'S16 split', $2::timestamptz, $2::timestamptz) RETURNING id`,
+      [project!.id, FIXED.forwardFrom]
+    );
+    const [sessionCut] = await db.query<{ id: string }>(
+      `INSERT INTO code_sessions
+         (project_id, agent_id, title, attention_archived_through_at, attention_resolved_through_at,
+          created_at, updated_at)
+       VALUES ($1, 'codex', 'S16 cut', $2::timestamptz, $3::timestamptz, $4::timestamptz, $4::timestamptz) RETURNING id`,
+      [project!.id, FIXED.cutoff, FIXED.resolvedCutoff, FIXED.forwardFrom]
+    );
+    const [conversation] = await db.query<{ id: string }>(
+      `INSERT INTO conversations (kind, title, created_by, created_at, updated_at)
+       VALUES ('dm', 'S16 会话', $1, $2::timestamptz, $2::timestamptz) RETURNING id`,
+      [ownerId, FIXED.forwardFrom]
+    );
+    await db.query(
+      `INSERT INTO conversation_members (conversation_id, member_type, user_id, joined_at)
+       VALUES ($1, 'user', $2, $3::timestamptz)`,
+      [conversation!.id, ownerId, FIXED.forwardFrom]
+    );
+    await db.query(
+      `INSERT INTO chat_messages (conversation_id, sender_type, content, created_at)
+       VALUES ($1, 'user', 'S16 原始消息', $2::timestamptz)`,
+      [conversation!.id, FIXED.messageCreatedAt]
+    );
+    await db.query(`UPDATE code_attention_meta SET forward_from = $1::timestamptz`, [FIXED.forwardFrom]);
+    await db.query(
+      `INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision, updated_at)
+       VALUES ($1, FALSE, 5, $2::timestamptz)`,
+      [ownerId, FIXED.forwardFrom]
+    );
+    const questionId = randomUUID();
+    await db.query(
+      `INSERT INTO code_questions
+         (id, code_session_id, req_id, title, questions_json, status, created_at)
+       VALUES ($1, $2, $3, 'S16 原问题', '[]'::jsonb, 'pending', $4::timestamptz)`,
+      [questionId, sessionSplit!.id, `s16-q-${randomUUID().slice(0, 8)}`, FIXED.questionCreatedAt]
+    );
+    const insertEvent = async (
+      id: string, sessionId: string, kind: string, sourceKey: string, sourceId: string | null,
+      occurredAt: string,
+      extra: { readAt?: string; ignoredAt?: string; settledAt?: string; settledReason?: string } = {}
+    ) => {
+      await db.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, source_id,
+            occurred_at, created_at, read_at, ignored_at, settled_at, settled_reason)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $12::timestamptz, $8::timestamptz, $9::timestamptz,
+                 $10::timestamptz, $11)`,
+        [id, ownerId, sessionId, kind, sourceKey, sourceId, occurredAt,
+          extra.readAt ?? null, extra.ignoredAt ?? null, extra.settledAt ?? null, extra.settledReason ?? null,
+          FIXED.occurred]
+      );
+    };
+    await insertEvent(eventIds.e1, sessionSplit!.id, 'failed', 'run:seq:1', null, FIXED.occurred);
+    await insertEvent(eventIds.e2, sessionSplit!.id, 'failed', 'run:seq:2', null, FIXED.sameMsLater,
+      { readAt: FIXED.readAt });
+    await insertEvent(eventIds.e3, sessionSplit!.id, 'failed', 'run:seq:3', null, FIXED.tenMin);
+    await insertEvent(eventIds.e4, sessionSplit!.id, 'failed', 'run:seq:4', null, FIXED.tenMinPlus1);
+    await insertEvent(eventIds.eIgnored, sessionSplit!.id, 'disconnected', 'run:seq:5', null, FIXED.occurred,
+      { ignoredAt: FIXED.ignoredAt });
+    await insertEvent(eventIds.eQuestion, sessionSplit!.id, 'question', `question:${questionId}`, questionId,
+      FIXED.questionOccurred, { readAt: FIXED.questionReadAt });
+    await insertEvent(eventIds.eSettled, sessionSplit!.id, 'failed', 'run:seq:9', null, FIXED.settledOccurred,
+      { settledAt: FIXED.settledAt, settledReason: 'source_resolved' });
+    await insertEvent(eventIds.cBefore, sessionCut!.id, 'failed', 'run:seq:1', null, FIXED.beforeCutoff,
+      { settledAt: FIXED.archivedSettledAt, settledReason: 'archived' });
+    await insertEvent(eventIds.cAfter, sessionCut!.id, 'failed', 'run:seq:2', null, FIXED.afterCutoff);
+    return {
+      token, ownerId, sessionSplitId: sessionSplit!.id, sessionCutId: sessionCut!.id,
+      conversationId: conversation!.id, questionId,
+    };
+  }
+
+  async function runS16RoundTrip(
+    sourceStyle: string,
+    targetStyle: string,
+    label: string,
+    sharedStorage?: {
+      endpoint: string; objects: Map<string, Buffer>; close: () => Promise<void>;
+    }
+  ) {
+    const storage = sharedStorage ?? await startMemoryWebDav();
+    const source = await createS16App(sourceStyle, `source-${label}`);
+    const target = await createS16App(targetStyle, `target-${label}`);
+    try {
+      const seeded = await seedS16Source(source.bundle);
+      const sourceDb = source.bundle.dbContext;
+      const ids = Object.values(eventIds);
+      const eventsBefore = await canonicalEvents(sourceDb, ids);
+      const sessionsBefore = await canonicalSessions(sourceDb);
+      const metaBefore = await canonicalMeta(sourceDb);
+      const questionBefore = await canonicalQuestion(sourceDb, seeded.questionId);
+      const conversationBefore = await canonicalConversation(sourceDb, seeded.conversationId);
+      const messagesBefore = await canonicalChatMessages(sourceDb, seeded.conversationId);
+
+      await source.bundle.backupService.saveConfig({
+        targetType: 'webdav', endpoint: storage.endpoint, bucket: '', region: 'auto',
+        prefix: `s16-src-${label}`, accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false,
+      });
+      const run = await source.bundle.backupService.runBackup('manual');
+      expect(run.status).toBe('success');
+      const objectKey = run.objectKey!;
+      const uploadedEntry = [...storage.objects.entries()].find(([key]) => key.endsWith(objectKey));
+      expect(uploadedEntry, `uploaded object ${objectKey}`).toBeTruthy();
+      const uploadedBlob = uploadedEntry![1];
+      const snapshot = JSON.parse(
+        gunzipSync(decryptBuffer(uploadedBlob.subarray(8), testBackupKey)).toString('utf8')
+      ) as { format: string; archiveVersion?: number; tables: Record<string, Array<Record<string, any>>> };
+      const exportedEvents = snapshot.tables.code_attention_events ?? [];
+      const exportedE1 = exportedEvents.find((row) => row.id === eventIds.e1);
+      console.log(
+        `[S16][EXPORT] case=${label} sourceDateStyle=${JSON.stringify(source.dateStyleShown)} ` +
+        `targetDateStyle=${JSON.stringify(targetStyle)} archiveVersion=${JSON.stringify(snapshot.archiveVersion)} ` +
+        `e1.occurred_at=${JSON.stringify(exportedE1?.occurred_at)} e2.read_at=${JSON.stringify(exportedEvents.find((row) => row.id === eventIds.e2)?.read_at)} ` +
+        `cAfter.occurred_at=${JSON.stringify(exportedEvents.find((row) => row.id === eventIds.cAfter)?.occurred_at)}`
+      );
+
+      const targetDb = target.bundle.dbContext;
+      const targetOwnerId = randomUUID();
+      const targetUsername = `s16_target_${randomUUID().slice(0, 8)}`;
+      await targetDb.query(
+        `INSERT INTO users
+           (id, username, display_name, password_hash, role, status, token_version, avatar_color)
+         VALUES ($1, $2, 'S16 目标旧主人', 'test-hash', 'owner', 'active', 1, 'slate')`,
+        [targetOwnerId, targetUsername]
+      );
+      const [targetOldConversation] = await targetDb.query<{ id: string }>(
+        `INSERT INTO conversations (kind, title, created_by) VALUES ('dm', '目标旧会话', $1) RETURNING id`,
+        [targetOwnerId]
+      );
+      await targetDb.query(
+        `INSERT INTO chat_messages (conversation_id, sender_type, content) VALUES ($1, 'user', '目标旧消息')`,
+        [targetOldConversation!.id]
+      );
+      await target.bundle.backupService.saveConfig({
+        targetType: 'webdav', endpoint: storage.endpoint, bucket: '', region: 'auto',
+        prefix: `s16-target-${label}`, accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false,
+      });
+      const requestId = randomUUID();
+      let restored;
+      try {
+        restored = await target.bundle.backupService.restoreBackup(objectKey, {
+          requestId, owner: { sub: targetOwnerId, tokenVersion: 1 },
+        });
+      } catch (error) {
+        console.log('[S16][RESTORE-ERROR]', String(error), JSON.stringify(target.bundle.backupService.getRestoreDiagnostics()));
+        throw error;
+      }
+      expect(restored.status, JSON.stringify(restored)).toBe('success');
+      expect(restored.triggerType).toBe('restore');
+
+      const [styleAfter] = await targetDb.query<Record<string, string>>('SHOW DateStyle');
+      const styleAfterValue = Object.values(styleAfter!)[0];
+      expect(styleAfterValue).toBe(targetStyle);
+      const eventsAfter = await canonicalEvents(targetDb, ids);
+      const derived = await canonicalDerivedAttention(targetDb, seeded.ownerId);
+      console.log(
+        `[S16][AFTER] case=${label} targetDateStyle=${JSON.stringify(styleAfterValue)} ` +
+        `e1=${JSON.stringify(eventsAfter.find((row) => row.id === eventIds.e1))} ` +
+        `valid_until=${JSON.stringify(derived.cache?.valid_until)} groups=${JSON.stringify(derived.groups)}`
+      );
+
+      // 先断言权威时点与微秒、结清和归档截止，确保修前能直接看到日期被改写的真实失败。
+      const afterById = new Map(eventsAfter.map((row) => [row.id, row]));
+      expect(afterById.get(eventIds.e1)?.occurred_at).toBe(FIXED.occurred);
+      expect(afterById.get(eventIds.e2)?.occurred_at).toBe(FIXED.sameMsLater);
+      expect(afterById.get(eventIds.e2)?.read_at).toBe(FIXED.readAt);
+      expect(afterById.get(eventIds.e3)?.occurred_at).toBe(FIXED.tenMin);
+      expect(afterById.get(eventIds.e4)?.occurred_at).toBe(FIXED.tenMinPlus1);
+      expect(afterById.get(eventIds.eIgnored)?.ignored_at).toBe(FIXED.ignoredAt);
+      expect(afterById.get(eventIds.eQuestion)?.occurred_at).toBe(FIXED.questionOccurred);
+      expect(afterById.get(eventIds.eQuestion)?.read_at).toBe(FIXED.questionReadAt);
+      expect(afterById.get(eventIds.cAfter)?.occurred_at).toBe(FIXED.afterCutoff);
+      for (const id of [eventIds.e1, eventIds.e2, eventIds.e3, eventIds.e4, eventIds.eIgnored,
+        eventIds.eQuestion, eventIds.cAfter]) {
+        expect(afterById.get(id)?.settled_at, `settled_at ${id}`).toBeNull();
+        expect(afterById.get(id)?.settled_reason, `settled_reason ${id}`).toBeNull();
+      }
+      expect(afterById.get(eventIds.eSettled)?.settled_at).toBe(FIXED.settledAt);
+      expect(afterById.get(eventIds.eSettled)?.settled_reason).toBe('source_resolved');
+      expect(afterById.get(eventIds.cBefore)?.settled_at).toBe(FIXED.archivedSettledAt);
+      expect(afterById.get(eventIds.cBefore)?.settled_reason).toBe('archived');
+      expect(eventsAfter).toEqual(eventsBefore);
+      const sessionsAfter = await canonicalSessions(targetDb);
+      expect(sessionsAfter).toEqual(sessionsBefore);
+      expect(sessionsAfter.find((row) => row.id === seeded.sessionCutId)).toMatchObject({
+        attention_archived_through_at: FIXED.cutoff,
+        attention_resolved_through_at: FIXED.resolvedCutoff,
+      });
+      expect(await canonicalMeta(targetDb)).toEqual(metaBefore);
+      expect((await canonicalMeta(targetDb))[0]?.forward_from).toBe(FIXED.forwardFrom);
+      expect(await canonicalQuestion(targetDb, seeded.questionId)).toEqual(questionBefore);
+      expect((await canonicalQuestion(targetDb, seeded.questionId))[0]?.created_at).toBe(FIXED.questionCreatedAt);
+      expect(await canonicalConversation(targetDb, seeded.conversationId)).toEqual(conversationBefore);
+      expect(await canonicalChatMessages(targetDb, seeded.conversationId)).toEqual(messagesBefore);
+      expect(await canonicalChatMessages(targetDb, seeded.conversationId)).toEqual([
+        { content: 'S16 原始消息', created_at: FIXED.messageCreatedAt },
+      ]);
+      expect(await targetDb.query('SELECT id FROM conversations WHERE id = $1', [targetOldConversation!.id]))
+        .toEqual([]);
+
+      // 组首、成员、未读、忽略、结清与到期时点在目标库 DateStyle 下直接核对派生投影。
+      expect(derived.groups).toEqual([
+        { anchor_id: eventIds.e4, kind: 'failed', first_at: FIXED.tenMinPlus1,
+          last_at: FIXED.tenMinPlus1, source_count: '1', unread_count: '1' },
+        { anchor_id: eventIds.e1, kind: 'failed', first_at: FIXED.occurred,
+          last_at: FIXED.tenMin, source_count: '3', unread_count: '2' },
+        { anchor_id: eventIds.cAfter, kind: 'failed', first_at: FIXED.afterCutoff,
+          last_at: FIXED.afterCutoff, source_count: '1', unread_count: '1' },
+      ]);
+      expect(derived.cache).toMatchObject({
+        valid_until: FIXED.validUntil, dirty: false, recent_unread_count: '4', generation: '1',
+      });
+      expect(derived.cache?.source_revision).toBe(derived.cache?.revision);
+      expect(derived.cache?.revision).toBe('6');
+      const ignoredRows = await targetDb.query<{ id: string; ignored_at: string }>(
+        `SELECT id::text AS id, ${canonicalTz('ignored_at')} AS ignored_at
+           FROM code_attention_events
+          WHERE owner_user_id = $1 AND ignored_at IS NOT NULL AND settled_at IS NULL`,
+        [seeded.ownerId]
+      );
+      expect(ignoredRows).toEqual([{ id: eventIds.eIgnored, ignored_at: FIXED.ignoredAt }]);
+      const pendingQuestionRows = await targetDb.query<{ id: string; source_id: string; read_at: string }>(
+        `SELECT id::text AS id, source_id::text AS source_id, ${canonicalTz('read_at')} AS read_at
+           FROM code_attention_events
+          WHERE owner_user_id = $1 AND kind = 'question' AND settled_at IS NULL`,
+        [seeded.ownerId]
+      );
+      expect(pendingQuestionRows).toEqual([
+        { id: eventIds.eQuestion, source_id: seeded.questionId, read_at: FIXED.questionReadAt },
+      ]);
+      const [questionState] = await targetDb.query<{ status: string }>(
+        'SELECT status FROM code_questions WHERE id = $1', [seeded.questionId]
+      );
+      expect(questionState).toEqual({ status: 'pending' });
+
+      // 目标已是 ISO,MDY 时再走真实 HTTP 响应核对 M2 收件箱 DTO、计数与版本推进。
+      if (targetStyle === ISO_MDY) {
+        const auth = { authorization: `Bearer ${seeded.token}` };
+        const res = await target.bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+        expect(res.statusCode, res.body).toBe(200);
+        const data = res.json().data;
+        expect(data.recent.map((group: any) => ({
+          id: group.id, kind: group.kind, sourceCount: group.sourceCount, unreadCount: group.unreadCount,
+          items: group.items.map((item: any) => item.id),
+        }))).toEqual([
+          { id: eventIds.e4, kind: 'failed', sourceCount: 1, unreadCount: 1, items: [eventIds.e4] },
+          { id: eventIds.e1, kind: 'failed', sourceCount: 3, unreadCount: 2,
+            items: [eventIds.e1, eventIds.e2, eventIds.e3] },
+          { id: eventIds.cAfter, kind: 'failed', sourceCount: 1, unreadCount: 1, items: [eventIds.cAfter] },
+        ]);
+        expect(data.ignored.map((item: any) => item.id)).toEqual([eventIds.eIgnored]);
+        expect(data.pending.map((item: any) => ({ id: item.id, sourceId: item.sourceId })))
+          .toEqual([{ id: eventIds.eQuestion, sourceId: seeded.questionId }]);
+        expect(data.counts).toEqual({ unreadCount: 4, pendingCount: 1, ignoredPendingCount: 0 });
+        expect(data.revision).toBe(derived.cache?.revision);
+      }
+
+      expect(snapshot.format).toBe('nbot_logical_v1');
+      expect(snapshot.archiveVersion).toBe(2);
+      expect(exportedE1?.occurred_at).toBe(FIXED.occurred);
+      for (const table of ['code_attention_events', 'code_sessions', 'code_attention_meta',
+        'code_questions', 'chat_messages']) {
+        for (const row of snapshot.tables[table] ?? []) {
+          for (const column of ['occurred_at', 'created_at', 'updated_at', 'read_at', 'ignored_at',
+            'settled_at', 'attention_archived_through_at', 'attention_resolved_through_at',
+            'forward_from', 'answered_at']) {
+            if (!(column in row)) continue;
+            const value = row[column];
+            if (value !== null) expect(value, `${table}.${column}`).toMatch(CANONICAL_TS);
+          }
+        }
+      }
+      const [binding] = await targetDb.query<{
+        id: string; status: string; error_detail: string | null; request_id: string;
+        request_owner_id: string; request_owner_token_version: number;
+      }>(`SELECT id::text AS id, status, error_detail, request_id::text AS request_id,
+                request_owner_id::text AS request_owner_id, request_owner_token_version
+          FROM backup_runs WHERE request_id = $1`, [requestId]);
+      expect(binding).toMatchObject({
+        status: 'success', error_detail: null, request_id: requestId,
+        request_owner_id: targetOwnerId, request_owner_token_version: 1,
+      });
+      console.log(`[S16][CASE-RESULT] case=${label} source=${sourceStyle} target=${targetStyle} ok=true`);
+    } finally {
+      await target.close();
+      await source.close();
+      if (!sharedStorage) await storage.close();
+    }
+  }
+
+  function encryptLogicalEnvelope(
+    tables: Record<string, Array<Record<string, unknown>>>,
+    archiveVersion?: number
+  ): Buffer {
+    const envelope: Record<string, unknown> = {
+      format: 'nbot_logical_v1',
+      ...(archiveVersion === undefined ? {} : { archiveVersion }),
+      exportedAt: new Date().toISOString(),
+      tables,
+    };
+    return Buffer.concat([
+      Buffer.from('NBOTBK01', 'ascii'),
+      encryptBuffer(gzipSync(Buffer.from(JSON.stringify(envelope), 'utf8')), testBackupKey),
+    ]);
+  }
+
+  function installBlobDownload(bundle: Awaited<ReturnType<typeof createApp>>, setBlob: () => Buffer) {
+    (bundle.backupService as unknown as {
+      downloadObjectToFile: (
+        targetType: unknown, target: unknown, objectKey: string, destPath: string
+      ) => Promise<{ sizeBytes: number; digest: string }>;
+    }).downloadObjectToFile = async (_targetType, _target, _objectKey, destPath) => {
+      const blob = setBlob();
+      await writeFile(destPath, blob);
+      return { sizeBytes: blob.byteLength, digest: sha256Hex(blob) };
+    };
+  }
+
+  function convertCanonicalTimesToLegacyIso(value: unknown): unknown {
+    if (typeof value === 'string') {
+      return value.replace(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2}\.\d{6})Z$/, '$1 $2+00');
+    }
+    if (Array.isArray(value)) return value.map(convertCanonicalTimesToLegacyIso);
+    if (value && typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = convertCanonicalTimesToLegacyIso(v);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  it('S16 逻辑备份跨 DateStyle 保留原时点（独立源 SQL,DMY → 目标 ISO,MDY）', async () => {
+    await runS16RoundTrip(SQL_DMY, ISO_MDY, 'sqldmy-to-isomdy');
+  }, 180_000);
+
+  it('S16 反向 DateStyle 与默认 ISO 对照保留原时点', async () => {
+    const storage = await startMemoryWebDav();
+    try {
+      await runS16RoundTrip(ISO_MDY, SQL_DMY, 'isomdy-to-sqldmy', storage);
+      await runS16RoundTrip(ISO_MDY, ISO_MDY, 'isomdy-to-isomdy', storage);
+    } finally {
+      await storage.close();
+    }
+  }, 240_000);
+
+  it('S16 旧归档无歧义兼容，缺字段/歧义格式/篡改与未来版本固定 422 且不写半份数据', async () => {
+    const target = await createS16App(ISO_MDY, 'target-legacy');
+    try {
+      const setup = await target.bundle.app.inject({
+        method: 'POST', url: '/api/v1/auth/setup-owner',
+        payload: {
+          username: `s16_legacy_${randomUUID().slice(0, 8)}`,
+          displayName: 'S16 Legacy', password: `Test-${randomUUID()}`,
+        },
+      });
+      expect(setup.statusCode, setup.body).toBe(201);
+      const token = setup.json().data.accessToken as string;
+      const ownerId = setup.json().data.user.id as string;
+      const auth = { authorization: `Bearer ${token}` };
+      const db = target.bundle.dbContext;
+      const [userRow] = await db.query<{ token_version: number }>(
+        'SELECT token_version FROM users WHERE id = $1', [ownerId]
+      );
+      const [node] = await db.query<{ id: string }>(
+        `INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ($1, 'local', 'win32') RETURNING id`,
+        [`s16-fail-node-${randomUUID().slice(0, 8)}`]
+      );
+      const [project] = await db.query<{ id: string }>(
+        `INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1, 's16fail', 'C:/s16fail') RETURNING id`,
+        [node!.id]
+      );
+      const [session] = await db.query<{ id: string }>(
+        `INSERT INTO code_sessions
+           (project_id, agent_id, title, attention_archived_through_at)
+         VALUES ($1, 'codex', 'S16 fail', $2::timestamptz) RETURNING id`,
+        [project!.id, FIXED.cutoff]
+      );
+      const [conv] = await db.query<{ id: string }>(
+        `INSERT INTO conversations (kind, title, created_by, created_at)
+         VALUES ('dm', 'S16 失败保留', $1, $2::timestamptz) RETURNING id`,
+        [ownerId, FIXED.forwardFrom]
+      );
+      await db.query(
+        `INSERT INTO conversation_members (conversation_id, member_type, user_id, joined_at)
+         VALUES ($1, 'user', $2, $3::timestamptz)`,
+        [conv!.id, ownerId, FIXED.forwardFrom]
+      );
+      await db.query(
+        `INSERT INTO chat_messages (conversation_id, sender_type, content, created_at)
+         VALUES ($1, 'user', '原库保留消息', $2::timestamptz)`,
+        [conv!.id, FIXED.messageCreatedAt]
+      );
+      await db.query(
+        `INSERT INTO code_attention_meta (singleton, forward_from) VALUES (TRUE, $1::timestamptz)
+         ON CONFLICT (singleton) DO UPDATE SET forward_from = EXCLUDED.forward_from`,
+        [FIXED.forwardFrom]
+      );
+      await db.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, occurred_at, read_at, ignored_at)
+         VALUES ($1, $2, $3, 'failed', 'run:seq:1', $4::timestamptz, $5::timestamptz, NULL)`,
+        [eventIds.e1, ownerId, session!.id, FIXED.occurred, FIXED.readAt]
+      );
+      const listBefore = await target.bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+      expect(listBefore.statusCode, listBefore.body).toBe(200);
+      await target.bundle.backupService.saveConfig({
+        targetType: 'webdav', endpoint: 'http://127.0.0.1:9/dav', bucket: '', region: 'auto',
+        prefix: 's16-fail', accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false,
+      });
+      let currentBlob: Buffer = Buffer.alloc(0);
+      installBlobDownload(target.bundle, () => currentBlob);
+      const httpRestore = (requestId: string) => target.bundle.app.inject({
+        method: 'POST', url: '/api/v1/backups/restore', headers: auth,
+        payload: { objectKey: `s16-fail/${requestId}.nbotbk.enc`, confirmed: true, requestId },
+      });
+      const baseEnvelope = await target.bundle.backupService['exportDatabaseEnvelope']();
+      const baseTables = structuredClone(baseEnvelope.tables!) as Record<string, Array<Record<string, any>>>;
+
+      // 1. 旧逻辑版本（无 archiveVersion）且时间为无歧义 ISO 文本：继续接收并保持原时点。
+      const legacyTables = convertCanonicalTimesToLegacyIso(structuredClone(baseTables)) as
+        Record<string, Array<Record<string, any>>>;
+      const legacyMessage = legacyTables.chat_messages?.find((row) => row.content === '原库保留消息');
+      expect(legacyMessage).toBeTruthy();
+      legacyMessage!.content = '旧归档无歧义恢复标记';
+      currentBlob = encryptLogicalEnvelope(legacyTables, undefined);
+      const legacyRequestId = randomUUID();
+      const legacyRes = await httpRestore(legacyRequestId);
+      expect(legacyRes.statusCode, legacyRes.body).toBe(200);
+      expect(legacyRes.json().data.run.status).toBe('success');
+      expect(await canonicalEvents(db, [eventIds.e1])).toMatchObject([
+        { id: eventIds.e1, occurred_at: FIXED.occurred, read_at: FIXED.readAt },
+      ]);
+      expect(await db.query('SELECT content FROM chat_messages WHERE conversation_id = $1', [conv!.id]))
+        .toEqual([{ content: '旧归档无歧义恢复标记' }]);
+
+      const freshEnvelope = await target.bundle.backupService['exportDatabaseEnvelope']();
+      const freshTables = structuredClone(freshEnvelope.tables!) as Record<string, Array<Record<string, any>>>;
+      const snapshotBeforeFailures = await snapshotBusinessDb(db);
+      const canonicalBeforeFailures = await canonicalEvents(db, [eventIds.e1]);
+      const [beforeState] = await db.query<{ revision: string }>(
+        'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [ownerId]
+      );
+      const requests: Array<{ name: string; blob: Buffer }> = [];
+      const makeLegacyBase = () => convertCanonicalTimesToLegacyIso(structuredClone(freshTables)) as
+        Record<string, Array<Record<string, any>>>;
+      {
+        const tables = makeLegacyBase();
+        tables.code_attention_events!.find((row) => row.id === eventIds.e1)!.occurred_at =
+          '11/12/2026 09:00:00.000123 GMT';
+        requests.push({ name: 'legacy-slash-ambiguous', blob: encryptLogicalEnvelope(tables, undefined) });
+      }
+      {
+        const tables = makeLegacyBase();
+        tables.code_attention_events!.find((row) => row.id === eventIds.e1)!.occurred_at =
+          '2026-12-11 09:00:00.000123';
+        requests.push({ name: 'legacy-missing-timezone', blob: encryptLogicalEnvelope(tables, undefined) });
+      }
+      {
+        const tables = makeLegacyBase();
+        delete tables.code_attention_events!.find((row) => row.id === eventIds.e1)!.read_at;
+        requests.push({ name: 'legacy-missing-read_at', blob: encryptLogicalEnvelope(tables, undefined) });
+      }
+      {
+        const tables = makeLegacyBase();
+        delete tables.code_attention_events!.find((row) => row.id === eventIds.e1)!.occurred_at;
+        requests.push({ name: 'legacy-missing-occurred_at', blob: encryptLogicalEnvelope(tables, undefined) });
+      }
+      {
+        const tables = structuredClone(freshTables);
+        tables.code_attention_events!.find((row) => row.id === eventIds.e1)!.occurred_at =
+          '2026-12-11 09:00:00.000123+00';
+        requests.push({ name: 'v2-non-canonical-time', blob: encryptLogicalEnvelope(tables, 2) });
+      }
+      {
+        const tables = structuredClone(freshTables);
+        requests.push({ name: 'future-archive-version', blob: encryptLogicalEnvelope(tables, 99) });
+      }
+      for (const request of requests) {
+        currentBlob = request.blob;
+        const requestId = randomUUID();
+        const res = await httpRestore(requestId);
+        expect(res.statusCode, `${request.name}: ${JSON.stringify(res.body)}`).toBe(422);
+        expect(res.json().error.code, request.name).toBe('VALIDATION_ERROR');
+        expect(res.json().error.userMessage, request.name).toBe(FIXED_VALIDATION_MESSAGE);
+        expect(await snapshotBusinessDb(db), request.name).toEqual(snapshotBeforeFailures);
+        expect(await canonicalEvents(db, [eventIds.e1]), request.name).toEqual(canonicalBeforeFailures);
+        const [binding] = await db.query<{
+          status: string; error_detail: string | null; request_id: string;
+          request_owner_id: string; request_owner_token_version: number;
+        }>(`SELECT status, error_detail, request_id::text AS request_id,
+                  request_owner_id::text AS request_owner_id, request_owner_token_version
+            FROM backup_runs WHERE request_id = $1`, [requestId]);
+        expect(binding, request.name).toMatchObject({
+          status: 'failed', error_detail: '备份校验未通过，已拒绝恢复，当前数据未改动',
+          request_id: requestId, request_owner_id: ownerId,
+          request_owner_token_version: userRow!.token_version,
+        });
+        expect(target.bundle.backupService.getMaintenanceState().phase, request.name).toBe('open');
+      }
+      expect(await snapshotBusinessDb(db)).toEqual(snapshotBeforeFailures);
+      const [afterState] = await db.query<{ revision: string }>(
+        'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [ownerId]
+      );
+      expect(afterState?.revision).toBe(beforeState?.revision);
+      expect(beforeState?.revision).toBeTruthy();
+
+      // 2. 校验通过但事务内失败：原库摘要、版本、迁移、派生与请求绑定完整保留。
+      const rollbackTables = structuredClone(freshTables);
+      rollbackTables.code_attention_events!.find((row) => row.id === eventIds.e1)!.code_session_id = randomUUID();
+      currentBlob = encryptLogicalEnvelope(rollbackTables, 2);
+      const rollbackRequestId = randomUUID();
+      const rollbackRes = await httpRestore(rollbackRequestId);
+      expect(rollbackRes.statusCode, rollbackRes.body).toBe(500);
+      expect(rollbackRes.json().error.code).toBe('INTERNAL_ERROR');
+      expect(await snapshotBusinessDb(db)).toEqual(snapshotBeforeFailures);
+      expect(await canonicalEvents(db, [eventIds.e1])).toEqual(canonicalBeforeFailures);
+      const migrations = await db.query<{ filename: string }>(
+        'SELECT filename FROM _nbot_migrations ORDER BY filename'
+      );
+      expect(migrations.length).toBeGreaterThan(0);
+      const [rollbackBinding] = await db.query<{
+        status: string; error_detail: string | null; request_id: string;
+        request_owner_id: string; request_owner_token_version: number;
+      }>(`SELECT status, error_detail, request_id::text AS request_id,
+                request_owner_id::text AS request_owner_id, request_owner_token_version
+          FROM backup_runs WHERE request_id = $1`, [rollbackRequestId]);
+      expect(rollbackBinding).toMatchObject({
+        status: 'failed', error_detail: RESTORE_UNCOMMITTED_DETAIL,
+        request_id: rollbackRequestId, request_owner_id: ownerId,
+        request_owner_token_version: userRow!.token_version,
+      });
+      expect(target.bundle.backupService.getMaintenanceState().phase).toBe('open');
+      const [legacyBinding] = await db.query<{ status: string; request_id: string; error_detail: string | null }>(
+        `SELECT status, request_id::text AS request_id, error_detail
+          FROM backup_runs WHERE request_id = $1`, [legacyRequestId]
+      );
+      expect(legacyBinding).toEqual({ status: 'success', request_id: legacyRequestId, error_detail: null });
+    } finally {
+      await target.close();
+    }
+  }, 180_000);
 });

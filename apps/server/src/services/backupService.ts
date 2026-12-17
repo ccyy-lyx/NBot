@@ -95,6 +95,12 @@ import {
 } from './backupRestoreArchive.js';
 import {
   createEmptyRestoreMetrics,
+  isUnambiguousLogicalTemporalText,
+  LEGACY_LOGICAL_ARCHIVE_VERSION,
+  LOGICAL_ARCHIVE_VERSION,
+  LOGICAL_BACKUP_INVALID_MESSAGE,
+  LOGICAL_TEMPORAL_VALIDATION_MESSAGE,
+  logicalTemporalExportExpression,
   type RestoreExecutionMetrics,
   type RestoreSqlExecutor,
 } from './backupRestoreSql.js';
@@ -191,9 +197,20 @@ type BackupRunRow = {
 
 interface LogicalBackupEnvelope {
   format: 'nbot_logical_v1' | 'pg_custom';
+  /** 逻辑快照版本；旧快照无此字段按 1 兼容，新导出固定为当前版本。 */
+  archiveVersion?: number;
   exportedAt: string;
   tables?: Record<string, Array<Record<string, unknown>>>;
   pgDumpBase64?: string;
+}
+
+/** 跨 DateStyle 安全读取备份配置/审计时间：由数据库直接输出 UTC ISO 毫秒文本，避免驱动对非 ISO 文本返回无效 Date。 */
+function sqlIsoMs(column: string): string {
+  return `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+}
+
+function sqlIsoMsNullable(column: string): string {
+  return `CASE WHEN ${column} IS NULL THEN NULL ELSE ${sqlIsoMs(column)} END`;
 }
 
 export interface RestoreBackupRequestOptions {
@@ -634,7 +651,8 @@ export class BackupService {
   /** 读取当前脱敏备份配置 */
   public async getConfigDto(): Promise<BackupConfigDto> {
     const rows = await this.dbContext.query<BackupConfigRow>(
-      `SELECT id, target_type, config_enc, cron_expr, retention_days, enabled, updated_at
+      `SELECT id, target_type, config_enc, cron_expr, retention_days, enabled,
+              ${sqlIsoMs('updated_at')} AS updated_at
        FROM backup_configs WHERE id = 1`
     );
     const row = rows[0];
@@ -687,7 +705,8 @@ export class BackupService {
   /** 保存异地加密备份配置（编辑时留空密钥字段保留原加密凭据） */
   public async saveConfig(req: BackupConfigReq): Promise<BackupConfigDto> {
     const existingRows = await this.dbContext.query<BackupConfigRow>(
-      `SELECT id, target_type, config_enc, cron_expr, retention_days, enabled, updated_at
+      `SELECT id, target_type, config_enc, cron_expr, retention_days, enabled,
+              ${sqlIsoMs('updated_at')} AS updated_at
        FROM backup_configs WHERE id = 1`
     );
     let prevCfg: StoredBackupTargetConfig | null = null;
@@ -761,7 +780,8 @@ export class BackupService {
     }
     const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 100);
     const rows = await this.dbContext.query<BackupRunRow>(
-      `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail, started_at, finished_at
+      `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+              ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at
        FROM backup_runs
        ORDER BY started_at DESC
        LIMIT $1`,
@@ -939,7 +959,8 @@ export class BackupService {
              sha256_hex = $3,
              finished_at = NOW()
          WHERE id = $4
-         RETURNING id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail, started_at, finished_at`,
+         RETURNING id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+                   ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at`,
         [objectKey, uploadedBlob.byteLength, digestHex, runId]
       );
 
@@ -1306,7 +1327,10 @@ export class BackupService {
             '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
           );
         }
-        logicalTables = this.validateLogicalTables(tablesRaw);
+        logicalTables = await this.validateLogicalTables(
+          tablesRaw,
+          decodedEnvelope.archiveVersion ?? LEGACY_LOGICAL_ARCHIVE_VERSION
+        );
       }
       if (remainingPerfMs() <= 0) {
         throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
@@ -1635,7 +1659,8 @@ export class BackupService {
           maintenanceEntered = false;
         }
         const [savedRow] = await this.dbContext.query<BackupRunRow>(
-          `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail, started_at, finished_at
+          `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+                  ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at
              FROM backup_runs WHERE id = $1`,
           [runId]
         );
@@ -1841,6 +1866,8 @@ export class BackupService {
         );
         const projection = columnRows.map(({ column_name: columnName, data_type: dataType }) => {
           const quoted = `"${columnName.replaceAll('"', '""')}"`;
+          const temporal = logicalTemporalExportExpression(columnName, dataType);
+          if (temporal) return `${temporal} AS ${quoted}`;
           const keepText = dataType.startsWith('timestamp') || dataType.startsWith('time') || dataType === 'date';
           return keepText ? `${quoted}::text AS ${quoted}` : quoted;
         }).join(', ');
@@ -1858,19 +1885,21 @@ export class BackupService {
     });
     return {
       format: 'nbot_logical_v1',
+      archiveVersion: LOGICAL_ARCHIVE_VERSION,
       exportedAt: new Date().toISOString(),
       tables,
     };
   }
 
-  /** 校验逻辑快照表结构：仅接受本地支持的权威表且行对象字段名为安全标识符。 */
-  private validateLogicalTables(
-    raw: unknown
-  ): Record<string, Array<Record<string, unknown>>> {
+  /** 校验逻辑快照表结构、时间字段完整性与无歧义格式，仅接受本地支持的权威表。 */
+  private async validateLogicalTables(
+    raw: unknown,
+    archiveVersion: number
+  ): Promise<Record<string, Array<Record<string, unknown>>>> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw this.validationRestoreError(
         'Logical backup tables payload is invalid',
-        '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
+        LOGICAL_BACKUP_INVALID_MESSAGE
       );
     }
     const tables = raw as Record<string, unknown>;
@@ -1892,21 +1921,21 @@ export class BackupService {
       if (!Array.isArray(rows)) {
         throw this.validationRestoreError(
           `Logical backup table ${key} is not an array`,
-          '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
+          LOGICAL_BACKUP_INVALID_MESSAGE
         );
       }
       for (const row of rows) {
         if (!row || typeof row !== 'object' || Array.isArray(row)) {
           throw this.validationRestoreError(
             `Logical backup table ${key} row is invalid`,
-            '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
+            LOGICAL_BACKUP_INVALID_MESSAGE
           );
         }
         for (const column of Object.keys(row as Record<string, unknown>)) {
           if (!VALID_IDENT_RE.test(column)) {
             throw this.validationRestoreError(
               `Logical backup table ${key} column is invalid`,
-              '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
+              LOGICAL_BACKUP_INVALID_MESSAGE
             );
           }
         }
@@ -1915,6 +1944,47 @@ export class BackupService {
     const accepted: Record<string, Array<Record<string, unknown>>> = {};
     for (const key of Object.keys(tables)) {
       if (!ignoredKeys.has(key)) accepted[key] = tables[key] as Array<Record<string, unknown>>;
+    }
+    const tableNames = Object.keys(accepted);
+    if (tableNames.length > 0) {
+      // 恢复前按目标表结构核对所有时间列：旧归档缺字段或时间格式有歧义直接固定 422，不进入事务写入。
+      const temporalRows = await this.dbContext.query<{
+        table_name: string; column_name: string; data_type: string;
+      }>(
+        `SELECT table_name, column_name, data_type
+           FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = ANY($1::text[])
+            AND (data_type LIKE 'timestamp%' OR data_type LIKE 'time%' OR data_type = 'date')`,
+        [tableNames]
+      );
+      const temporalByTable = new Map<string, Array<{ column: string; dataType: string }>>();
+      for (const row of temporalRows) {
+        const list = temporalByTable.get(row.table_name) ?? [];
+        list.push({ column: row.column_name, dataType: row.data_type });
+        temporalByTable.set(row.table_name, list);
+      }
+      for (const [table, rows] of Object.entries(accepted)) {
+        const temporalColumns = temporalByTable.get(table) ?? [];
+        if (temporalColumns.length === 0) continue;
+        for (const row of rows) {
+          for (const { column, dataType } of temporalColumns) {
+            if (!Object.prototype.hasOwnProperty.call(row, column)) {
+              throw this.validationRestoreError(
+                LOGICAL_TEMPORAL_VALIDATION_MESSAGE,
+                LOGICAL_BACKUP_INVALID_MESSAGE
+              );
+            }
+            const value = row[column];
+            if (value === null) continue;
+            if (!isUnambiguousLogicalTemporalText(dataType, value, archiveVersion)) {
+              throw this.validationRestoreError(
+                LOGICAL_TEMPORAL_VALIDATION_MESSAGE,
+                LOGICAL_BACKUP_INVALID_MESSAGE
+              );
+            }
+          }
+        }
+      }
     }
     return accepted;
   }
@@ -1976,7 +2046,8 @@ export class BackupService {
     // 1. 在事务内锁定本次恢复审计行，确认仍是同一 running 凭证。
     checkDeadline();
     const lockedRows = await tx.query<BackupRunRow>(
-      `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail, started_at, finished_at
+      `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+              ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at
          FROM backup_runs
         WHERE id = $1 AND trigger_type = 'restore' AND status = 'running' AND error_detail = $2
         FOR UPDATE`,
@@ -2198,7 +2269,8 @@ export class BackupService {
               error_detail = $3,
               finished_at = NOW()
         WHERE id = $4 AND trigger_type = 'restore' AND status = 'running'
-        RETURNING id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail, started_at, finished_at`,
+        RETURNING id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+                  ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at`,
       [options.sizeBytes, options.digest, options.marker, options.runId]
     );
     if (updated.length !== 1) {
