@@ -16,6 +16,7 @@ import {
   MAX_INCREMENTAL_PARTITIONS,
   RECENT_KINDS,
   RECENT_KIND_SQL,
+  attentionUtcTimestampText,
   initializeAttentionProjectionsTx,
   mergePartitionSpans,
   readFreshProjectionContext,
@@ -30,6 +31,7 @@ import {
   type RecentEventRef,
   type RecentKind,
 } from './codeAttentionGroups.js';
+import { isUnambiguousLogicalTemporalText } from './backupRestoreSql.js';
 
 const TITLES: Record<AttentionKind, string> = {
   approval: '待审批', question: '待回答', failed: '运行失败',
@@ -39,10 +41,9 @@ type PendingKind = 'approval' | 'question';
 export type AttentionView = 'all' | 'pending' | 'recent' | 'ignored';
 export type AttentionChange = CodeAttentionChanged & { ownerId: string };
 type SourceIds = { approvalIds?: string[]; questionIds?: string[] };
-type DateValue = Date | string;
 type EventRow = {
   id: string; code_session_id: string; kind: AttentionKind; source_id: string | null;
-  occurred_at: DateValue; occurred_at_text: string; read_at: DateValue | null; ignored_at: DateValue | null;
+  occurred_at_text: string; read_at_text: string | null; ignored_at_text: string | null;
 };
 type State = { revision: string; quiet: boolean };
 type ListQuery = { view: AttentionView; sessionId?: string; limit: number; cursor?: string };
@@ -54,6 +55,7 @@ type CursorAnchor = { id: string; at: string };
 type RunSource = { dispatchSeq?: string | number | null; runId?: string | null; at?: string | null };
 
 const RECONCILE_INTERVAL = 60_000;
+const ATTENTION_CURSOR_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // 周期对账按会话 keyset 分批并限制单次总量；启动承接会沿游标循环直至本轮完成。
 const RECONCILE_BATCH_SESSIONS = 20;
 const RECONCILE_SWEEP_MAX_SESSIONS = 100;
@@ -73,15 +75,41 @@ const activeSql = (nowParam: string) => `e.settled_at IS NULL AND CASE e.kind
   WHEN 'approval' THEN COALESCE(a.status = 'pending', FALSE)
   WHEN 'question' THEN COALESCE(q.status = 'pending', FALSE)
   ELSE e.occurred_at > ${nowParam}::timestamptz - ${ATTENTION_WINDOW_SQL} END`;
-const EVENT_COLUMNS = `e.id, e.code_session_id, e.kind, e.source_id, e.occurred_at,
-  e.occurred_at::text AS occurred_at_text, e.read_at, e.ignored_at`;
+const EVENT_COLUMNS = `e.id, e.code_session_id, e.kind, e.source_id,
+  ${attentionUtcTimestampText('e.occurred_at')} AS occurred_at_text,
+  ${attentionUtcTimestampText('e.read_at')} AS read_at_text,
+  ${attentionUtcTimestampText('e.ignored_at')} AS ignored_at_text`;
+
+function invalidAttentionTimestamp(): AppError {
+  return new AppError({
+    statusCode: 500, code: ErrorCode.INTERNAL_ERROR,
+    message: 'Attention timestamp projection invalid',
+    userMessage: '收件箱暂时无法读取，请稍后重试',
+  });
+}
+
+/**
+ * 数据库投影固定为 UTC 六位微秒文本；对外 DTO 保持原 UTC 三位毫秒格式。
+ * 非规范文本安全失败，不把错误时间静默变成 1970、null 或另一月份。
+ */
+function attentionClientTimestamp(value: string): string {
+  if (typeof value !== 'string' || !isUnambiguousLogicalTemporalText('timestamp with time zone', value, 2)) {
+    throw invalidAttentionTimestamp();
+  }
+  return `${value.slice(0, 23)}Z`;
+}
+
+function attentionClientNullableTimestamp(value: string | null): string | null {
+  // 只有数据库真实 null 保留空值；其余必须符合规范 UTC 文本。
+  return value === null ? null : attentionClientTimestamp(value);
+}
 
 function asDto(row: EventRow): CodeAttentionEventDto {
   return {
     id: row.id, sessionId: row.code_session_id, kind: row.kind, title: TITLES[row.kind],
-    sourceId: row.source_id, occurredAt: new Date(row.occurred_at).toISOString(),
-    readAt: row.read_at ? new Date(row.read_at).toISOString() : null,
-    ignoredAt: row.ignored_at ? new Date(row.ignored_at).toISOString() : null,
+    sourceId: row.source_id, occurredAt: attentionClientTimestamp(row.occurred_at_text),
+    readAt: attentionClientNullableTimestamp(row.read_at_text),
+    ignoredAt: attentionClientNullableTimestamp(row.ignored_at_text),
   };
 }
 
@@ -198,7 +226,7 @@ async function spansForEventIds(tx: DbTx, ownerId: string, eventIds: string[]): 
   if (!eventIds.length) return [];
   const rows = await tx.query<{ id: string; session_id: string; kind: string; at: string; us: string }>(
     `SELECT e.id::text AS id, e.code_session_id::text AS session_id, e.kind,
-        e.occurred_at::text AS at,
+        ${attentionUtcTimestampText('e.occurred_at')} AS at,
         (FLOOR(EXTRACT(EPOCH FROM e.occurred_at) * 1000000))::bigint::text AS us
       FROM code_attention_events e
       JOIN code_sessions s ON s.id = e.code_session_id
@@ -374,9 +402,9 @@ export async function recordRunAttention(tx: DbTx, sessionId: string, kind: Rece
         WHEN $4::bigint IS NOT NULL THEN $4 > COALESCE(s.attention_resolved_through_seq, -1)
         ELSE time.occurred_at > COALESCE(s.attention_resolved_through_at, '-infinity') END
     ON CONFLICT (owner_user_id, code_session_id, source_key) DO NOTHING
-    RETURNING id, owner_user_id, occurred_at::text AS occurred_at_text,
+    RETURNING id, owner_user_id, ${attentionUtcTimestampText('occurred_at')} AS occurred_at_text,
       (FLOOR(EXTRACT(EPOCH FROM occurred_at) * 1000000))::bigint::text AS occurred_us,
-      (occurred_at + ${ATTENTION_WINDOW_SQL})::text AS deadline_text`,
+      ${attentionUtcTimestampText(`occurred_at + ${ATTENTION_WINDOW_SQL}`)} AS deadline_text`,
   [sessionId, kind, key, identity.dispatch_seq, source.at ?? null]);
   if (event) {
     const eventRef: RecentEventRef = {
@@ -398,7 +426,7 @@ export async function projectRootCompletion(tx: DbTx, sessionId: string, termina
   runId: string; clientMsgId?: string | null; seq?: string | number | null;
 }): Promise<AttentionChange | undefined> {
   const [row] = await tx.query<{ dispatch_seq: string; ended_at_text: string | null }>(`SELECT r.dispatch_seq::text AS dispatch_seq,
-      r.ended_at::text AS ended_at_text
+      ${attentionUtcTimestampText('r.ended_at')} AS ended_at_text
     FROM code_sessions s
     JOIN code_turn_runs r ON r.code_session_id = s.id AND r.run_id = $2
     WHERE s.id = $1
@@ -485,8 +513,8 @@ export async function resolveRunAttention(tx: DbTx, sessionId: string, dispatchS
      )
      SELECT o.owner_user_id::text AS owner_user_id, o.total_count, o.changed_ids,
        p.code_session_id::text AS session_id, p.kind,
-       p.min_id::text AS min_id, p.min_at::text AS min_at, p.min_us,
-       p.max_id::text AS max_id, p.max_at::text AS max_at, p.max_us
+       p.min_id::text AS min_id, ${attentionUtcTimestampText('p.min_at')} AS min_at, p.min_us,
+       p.max_id::text AS max_id, ${attentionUtcTimestampText('p.max_at')} AS max_at, p.max_us
      FROM owner_summary o LEFT JOIN partitions p ON p.owner_user_id = o.owner_user_id
      ORDER BY o.owner_user_id, session_id, kind`,
     [sessionId, reason]
@@ -578,8 +606,9 @@ type ReconcileRecoveryCandidate = {
 async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promise<AttentionChange[]> {
   const sessionIds = [...new Set(rawSessionIds)].sort();
   if (!sessionIds.length) return [];
-  const slots = await tx.query<ReconcileSlot>(`SELECT s.id, s.archived_at::text AS archived_at,
-      s.attention_archived_through_at::text AS attention_archived_through_at,
+  const slots = await tx.query<ReconcileSlot>(`SELECT s.id,
+      ${attentionUtcTimestampText('s.archived_at')} AS archived_at,
+      ${attentionUtcTimestampText('s.attention_archived_through_at')} AS attention_archived_through_at,
       s.status, s.recovery_status, s.dispatch_seq::text AS dispatch_seq, p.worker_node_id
     FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
     WHERE s.id = ANY($1::uuid[]) ORDER BY s.id FOR UPDATE OF s`, [sessionIds]);
@@ -591,7 +620,7 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
           AND event_type IN ('code_session.archive','code_session.unarchive')))
     WHERE s.id = ANY($1::uuid[]) AND (s.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM code_permission_audit
       WHERE code_session_id = s.id AND event_type IN ('code_session.archive','code_session.unarchive')))
-    RETURNING s.id, s.attention_archived_through_at::text AS attention_archived_through_at`, [sessionIds]);
+    RETURNING s.id, ${attentionUtcTimestampText('s.attention_archived_through_at')} AS attention_archived_through_at`, [sessionIds]);
   const cutoffMap = new Map(cutoffRows.map((row) => [row.id, row.attention_archived_through_at]));
   for (const slot of slots) if (cutoffMap.has(slot.id)) slot.attention_archived_through_at = cutoffMap.get(slot.id) ?? null;
 
@@ -666,7 +695,7 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
               (c.dispatch_seq IS NULL AND c.occurred_at > s2.attention_resolved_through_at))))
         ORDER BY c.session_id, c.occurred_at DESC, c.run_id NULLS LAST
       )
-      SELECT picked.session_id, picked.kind, picked.occurred_at::text AS occurred_at,
+      SELECT picked.session_id, picked.kind, ${attentionUtcTimestampText('picked.occurred_at')} AS occurred_at,
         ident.dispatch_seq::text AS identity_seq, ident.run_id AS identity_run_id
       FROM picked
       LEFT JOIN LATERAL (
@@ -732,7 +761,7 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
       id: string; owner_user_id: string; code_session_id: string; kind: string;
       at: string; us: string; group_visible: boolean;
     }>(`SELECT id::text AS id, owner_user_id::text AS owner_user_id, code_session_id::text AS code_session_id,
-          kind, occurred_at::text AS at,
+          kind, ${attentionUtcTimestampText('occurred_at')} AS at,
           (FLOOR(EXTRACT(EPOCH FROM occurred_at) * 1000000))::bigint::text AS us,
           (ignored_at IS NULL) AS group_visible
         FROM code_attention_events
@@ -784,12 +813,14 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
 
 type RecentGroupRow = {
   id: string; code_session_id: string; kind: RecentKind;
-  first_at: DateValue; first_at_text: string; last_at: DateValue; last_at_text: string;
+  first_at_text: string; last_at_text: string;
   source_count: number | string; unread_count: number | string;
 };
 
 async function dbNowText(tx: DbTx): Promise<string> {
-  const [row] = await tx.query<{ now_text: string }>('SELECT clock_timestamp()::text AS now_text');
+  const [row] = await tx.query<{ now_text: string }>(
+    `SELECT ${attentionUtcTimestampText('clock_timestamp()')} AS now_text`
+  );
   return row.now_text;
 }
 
@@ -875,7 +906,8 @@ async function queryCachedGroups(tx: DbTx, ownerId: string, options: {
   }
   params.push(options.limit + 1);
   const rows = await tx.query<RecentGroupRow>(`SELECT g.anchor_id::text AS id, g.code_session_id, g.kind,
-      g.first_at, g.first_at::text AS first_at_text, g.last_at, g.last_at::text AS last_at_text,
+      ${attentionUtcTimestampText('g.first_at')} AS first_at_text,
+      ${attentionUtcTimestampText('g.last_at')} AS last_at_text,
       g.source_count, g.unread_count
     FROM code_attention_recent_groups g
     JOIN code_sessions s ON s.id = g.code_session_id
@@ -898,8 +930,10 @@ async function queryCachedGroupPreviews(tx: DbTx, ownerId: string, groups: Recen
       FROM unnest($2::uuid[], $3::uuid[], $4::text[], $5::text[])
         AS t(anchor_id, session_id, kind, first_at_text)
     )
-    SELECT t.anchor_id::text AS group_id, e.id, e.code_session_id, e.kind, e.source_id, e.occurred_at,
-      e.occurred_at::text AS occurred_at_text, e.read_at, e.ignored_at
+    SELECT t.anchor_id::text AS group_id, e.id, e.code_session_id, e.kind, e.source_id,
+      ${attentionUtcTimestampText('e.occurred_at')} AS occurred_at_text,
+      ${attentionUtcTimestampText('e.read_at')} AS read_at_text,
+      ${attentionUtcTimestampText('e.ignored_at')} AS ignored_at_text
     FROM target t
     CROSS JOIN LATERAL (
       SELECT e.id, e.code_session_id, e.kind, e.source_id, e.occurred_at, e.read_at, e.ignored_at
@@ -925,7 +959,8 @@ async function queryCachedGroupPreviews(tx: DbTx, ownerId: string, groups: Recen
 async function queryCachedGroupByAnchor(tx: DbTx, ownerId: string, generation: string,
   id: string): Promise<RecentGroupRow | undefined> {
   const [row] = await tx.query<RecentGroupRow>(`SELECT g.anchor_id::text AS id, g.code_session_id, g.kind,
-      g.first_at, g.first_at::text AS first_at_text, g.last_at, g.last_at::text AS last_at_text,
+      ${attentionUtcTimestampText('g.first_at')} AS first_at_text,
+      ${attentionUtcTimestampText('g.last_at')} AS last_at_text,
       g.source_count, g.unread_count
     FROM code_attention_recent_groups g
     JOIN code_sessions s ON s.id = g.code_session_id
@@ -1185,8 +1220,11 @@ export class CodeAttentionService {
       const decoder = createDecipheriv('aes-256-gcm', this.cursorKey, bytes.subarray(0, 12));
       decoder.setAuthTag(bytes.subarray(12, 28));
       const cursor = JSON.parse(Buffer.concat([decoder.update(bytes.subarray(28)), decoder.final()]).toString()) as Cursor;
+      // 锚点保留原微秒精度：接受规范 UTC 或旧版无歧义 ISO+时区文本；畸形/歧义锚点按失效游标返回 409。
       if (cursor.ownerId === ownerId && cursor.scope === scope && cursor.revision === revision &&
-          typeof cursor.anchor === 'string' && typeof cursor.anchorAt === 'string' &&
+          typeof cursor.anchor === 'string' && ATTENTION_CURSOR_UUID.test(cursor.anchor) &&
+          typeof cursor.anchorAt === 'string' &&
+          isUnambiguousLogicalTemporalText('timestamp with time zone', cursor.anchorAt, 1) &&
           typeof cursor.expires === 'number' && Number.isFinite(cursor.expires) && nowMs < cursor.expires) {
         return { id: cursor.anchor, at: cursor.anchorAt };
       }
@@ -1207,7 +1245,8 @@ export class CodeAttentionService {
     const last = items.at(-1);
     return {
       id: group.id, sessionId: group.code_session_id, kind: group.kind,
-      firstAt: new Date(group.first_at).toISOString(), lastAt: new Date(group.last_at).toISOString(),
+      firstAt: attentionClientTimestamp(group.first_at_text),
+      lastAt: attentionClientTimestamp(group.last_at_text),
       sourceCount, unreadCount: Number(group.unread_count),
       items: items.map(asDto),
       cursor: last && sourceCount > items.length
@@ -1319,7 +1358,8 @@ export class CodeAttentionService {
           { id: last.id, at: last.occurred_at_text }) : null;
       return {
         id: group.id, sessionId: group.code_session_id, kind: group.kind,
-        firstAt: new Date(group.first_at).toISOString(), lastAt: new Date(group.last_at).toISOString(),
+        firstAt: attentionClientTimestamp(group.first_at_text),
+        lastAt: attentionClientTimestamp(group.last_at_text),
         sourceCount: Number(group.source_count), unreadCount: Number(group.unread_count),
         items: rows.map(asDto), cursor: next,
       };
@@ -1387,7 +1427,7 @@ export class CodeAttentionService {
         occurred_at_text: string; occurred_us: string;
       }>(`SELECT e.id::text AS id, (${activeSql('$2')}) AS active,
           e.code_session_id::text AS code_session_id, e.kind,
-          e.occurred_at::text AS occurred_at_text,
+          ${attentionUtcTimestampText('e.occurred_at')} AS occurred_at_text,
           (FLOOR(EXTRACT(EPOCH FROM e.occurred_at) * 1000000))::bigint::text AS occurred_us
         ${EVENT_SCOPE}
         WHERE e.owner_user_id = $1 AND e.id = ANY($3::uuid[]) AND ${VISIBLE}`, [ownerId, nowText, ids]);

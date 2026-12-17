@@ -23,6 +23,14 @@ const OLD_GROUP_PAGE_BATCH = 200;
 const GROUP_DELETE_BATCH = 500;
 export const MAX_INCREMENTAL_PARTITIONS = 200;
 
+/**
+ * 数据库投影端把静态可信时间表达式固定成 UTC、带 Z、六位微秒文本。
+ * 收件箱来源、分组、到期与刷新读写共用该投影，避免 DateStyle/TimeZone 与驱动本地解析造成月份或精度漂移。
+ */
+export function attentionUtcTimestampText(expression: string): string {
+  return `to_char((${expression}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
+}
+
 export interface SourcePosition {
   at: string;
   us: string;
@@ -237,14 +245,14 @@ function contextFromRow(row: ProjectionRow): FreshProjectionContext {
 }
 
 const PROJECTION_SELECT = `SELECT os.revision::text AS revision, os.quiet,
-    t.now::text AS now_text,
+    ${attentionUtcTimestampText('t.now')} AS now_text,
     (FLOOR(EXTRACT(EPOCH FROM t.now) * 1000))::bigint::text AS now_ms,
     m.owner_user_id IS NOT NULL AS has_meta,
     m.source_revision::text AS meta_revision,
     m.generation::text AS generation,
     m.dirty,
     m.recent_unread_count::text AS recent_unread_count,
-    m.valid_until::text AS valid_until_text,
+    ${attentionUtcTimestampText('m.valid_until')} AS valid_until_text,
     (FLOOR(EXTRACT(EPOCH FROM m.valid_until) * 1000))::bigint::text AS valid_until_ms,
     (m.valid_until IS NOT NULL AND m.valid_until <= t.now) AS expired
   FROM code_attention_owner_state os
@@ -330,10 +338,10 @@ export async function settleExpiredRecentEventsTx(
        LEFT JOIN max_pos ON max_pos.code_session_id = p.code_session_id AND max_pos.kind = p.kind
        ORDER BY p.code_session_id, p.kind
      )
-     SELECT s.settled_count, s.settled_ids, c.now_at::text AS now_text,
+     SELECT s.settled_count, s.settled_ids, ${attentionUtcTimestampText('c.now_at')} AS now_text,
        p.code_session_id::text AS session_id, p.kind,
-       p.min_id::text AS min_id, p.min_at::text AS min_at, p.min_us,
-       p.max_id::text AS max_id, p.max_at::text AS max_at, p.max_us
+       p.min_id::text AS min_id, ${attentionUtcTimestampText('p.min_at')} AS min_at, p.min_us,
+       p.max_id::text AS max_id, ${attentionUtcTimestampText('p.max_at')} AS max_at, p.max_us
      FROM summary s CROSS JOIN clock c LEFT JOIN per_partition p ON TRUE
      ORDER BY p.code_session_id, p.kind`,
     [ownerId, nowTextInput ?? null]
@@ -422,7 +430,7 @@ async function computeOwnerValidUntil(
   nowText: string
 ): Promise<{ validUntilText: string | null; validUntilMs: string | null }> {
   const [row] = await tx.query<{ valid_until_text: string | null; valid_until_ms: string | null }>(
-    `SELECT (MIN(e.occurred_at) + ${ATTENTION_WINDOW_SQL})::text AS valid_until_text,
+    `SELECT ${attentionUtcTimestampText(`MIN(e.occurred_at) + ${ATTENTION_WINDOW_SQL}`)} AS valid_until_text,
        (FLOOR(EXTRACT(EPOCH FROM (MIN(e.occurred_at) + ${ATTENTION_WINDOW_SQL})) * 1000))::bigint::text AS valid_until_ms
      FROM code_attention_events e
      JOIN code_sessions s ON s.id = e.code_session_id
@@ -451,7 +459,8 @@ async function deleteVisibilityGroupsTx(
       for (;;) {
         const rows: Array<{ anchor_id: string; first_at_text: string; unread_count: string }> =
           await tx.query<{ anchor_id: string; first_at_text: string; unread_count: string }>(
-            `SELECT anchor_id::text AS anchor_id, first_at::text AS first_at_text, unread_count::text AS unread_count
+            `SELECT anchor_id::text AS anchor_id, ${attentionUtcTimestampText('first_at')} AS first_at_text,
+               unread_count::text AS unread_count
              FROM code_attention_recent_groups
              WHERE owner_user_id = $1 AND code_session_id = $2 AND kind = $3
                AND ($4::timestamptz IS NULL OR (first_at, anchor_id) > ($4::timestamptz, $5::uuid))
@@ -503,7 +512,7 @@ async function recomputePartitionTx(
 ): Promise<bigint> {
   const { sessionId, kind } = span;
   const [containing] = await tx.query<{ anchor_id: string; first_at_text: string; first_at_us: string }>(
-    `SELECT anchor_id::text AS anchor_id, first_at::text AS first_at_text,
+    `SELECT anchor_id::text AS anchor_id, ${attentionUtcTimestampText('first_at')} AS first_at_text,
        (FLOOR(EXTRACT(EPOCH FROM first_at) * 1000000))::bigint::text AS first_at_us
      FROM code_attention_recent_groups
      WHERE owner_user_id = $1 AND code_session_id = $2 AND kind = $3 AND generation = $4::bigint
@@ -539,7 +548,7 @@ async function recomputePartitionTx(
     if (oldIndex < oldBuffer.length) return true;
     if (oldExhausted) return false;
     const rows = await tx.query<OldGroupRow>(
-      `SELECT anchor_id::text AS anchor_id, first_at::text AS first_at_text,
+      `SELECT anchor_id::text AS anchor_id, ${attentionUtcTimestampText('first_at')} AS first_at_text,
          (FLOOR(EXTRACT(EPOCH FROM first_at) * 1000000))::bigint::text AS first_at_us,
          source_count::text AS source_count, unread_count::text AS unread_count
        FROM code_attention_recent_groups
@@ -630,7 +639,7 @@ async function recomputePartitionTx(
       ? '(e.occurred_at, e.id) >= ($4::timestamptz, $5::uuid)'
       : '(e.occurred_at, e.id) > ($4::timestamptz, $5::uuid)';
     const rows = await tx.query<PartitionSourceRow>(
-      `SELECT e.id::text AS id, e.occurred_at::text AS occurred_at_text,
+      `SELECT e.id::text AS id, ${attentionUtcTimestampText('e.occurred_at')} AS occurred_at_text,
          (FLOOR(EXTRACT(EPOCH FROM e.occurred_at) * 1000000))::bigint::text AS occurred_us,
          (e.read_at IS NULL) AS unread
        FROM code_attention_events e
@@ -893,12 +902,13 @@ async function applyPartitionHintToCleanMeta(
     validUntilText = summary.validUntilText;
   } else if (hint.candidateDeadlines?.length) {
     const [deadline] = await tx.query<{ deadline_text: string | null }>(
-      'SELECT MIN(x)::text AS deadline_text FROM unnest($1::timestamptz[]) AS x',
+      `SELECT ${attentionUtcTimestampText('MIN(x)')} AS deadline_text FROM unnest($1::timestamptz[]) AS x`,
       [hint.candidateDeadlines]
     );
     const [combined] = await tx.query<{ valid_until_text: string | null }>(
-      `SELECT (CASE WHEN $1::timestamptz IS NULL THEN $2::timestamptz
-         ELSE LEAST($1::timestamptz, $2::timestamptz) END)::text AS valid_until_text`,
+      `SELECT ${attentionUtcTimestampText(
+        'CASE WHEN $1::timestamptz IS NULL THEN $2::timestamptz ELSE LEAST($1::timestamptz, $2::timestamptz) END'
+      )} AS valid_until_text`,
       [meta.validUntilText, deadline?.deadline_text ?? null]
     );
     validUntilText = combined?.valid_until_text ?? null;
@@ -1060,7 +1070,7 @@ async function fullRebuildOwnerProjectionTx(
       occurred_at_text: string; occurred_us: string; unread: boolean;
     }>(
       `SELECT e.id::text AS id, e.code_session_id::text AS code_session_id, e.kind,
-         e.occurred_at::text AS occurred_at_text,
+         ${attentionUtcTimestampText('e.occurred_at')} AS occurred_at_text,
          (FLOOR(EXTRACT(EPOCH FROM e.occurred_at) * 1000000))::bigint::text AS occurred_us,
          (e.read_at IS NULL) AS unread
        FROM code_attention_events e
@@ -1118,7 +1128,7 @@ async function fullRebuildOwnerProjectionTx(
 
   // 已忽略仍有效且未结算的近期动态也计入最早到期时点，但不进入分组和未读汇总。
   const [ignoredEarliest] = await tx.query<{ occurred_at_text: string; occurred_us: string }>(
-    `SELECT e.occurred_at::text AS occurred_at_text,
+    `SELECT ${attentionUtcTimestampText('e.occurred_at')} AS occurred_at_text,
        (FLOOR(EXTRACT(EPOCH FROM e.occurred_at) * 1000000))::bigint::text AS occurred_us
      FROM code_attention_events e
      JOIN code_sessions s ON s.id = e.code_session_id
@@ -1141,7 +1151,7 @@ async function fullRebuildOwnerProjectionTx(
   let validUntilMs: string | null = null;
   if (earliestOccurred) {
     const [expiry] = await tx.query<{ valid_until_text: string; valid_until_ms: string }>(
-      `SELECT ($1::timestamptz + ${ATTENTION_WINDOW_SQL})::text AS valid_until_text,
+      `SELECT ${attentionUtcTimestampText(`$1::timestamptz + ${ATTENTION_WINDOW_SQL}`)} AS valid_until_text,
          (FLOOR(EXTRACT(EPOCH FROM ($1::timestamptz + ${ATTENTION_WINDOW_SQL})) * 1000))::bigint::text AS valid_until_ms`,
       [earliestOccurred.at]
     );
@@ -1181,9 +1191,10 @@ async function readMetaForWrite(tx: DbTx, ownerId: string): Promise<MetaWriteSta
   }>(
     `SELECT m.source_revision::text AS source_revision, m.generation::text AS generation,
       m.dirty, m.recent_unread_count::text AS recent_unread_count,
-      m.valid_until::text AS valid_until_text,
+      ${attentionUtcTimestampText('m.valid_until')} AS valid_until_text,
       (FLOOR(EXTRACT(EPOCH FROM m.valid_until) * 1000))::bigint::text AS valid_until_ms,
-      (m.valid_until IS NOT NULL AND m.valid_until <= t.now) AS expired, t.now::text AS now_text
+      (m.valid_until IS NOT NULL AND m.valid_until <= t.now) AS expired,
+      ${attentionUtcTimestampText('t.now')} AS now_text
      FROM code_attention_group_cache_meta m
      CROSS JOIN (SELECT clock_timestamp() AS now) t
      WHERE m.owner_user_id = $1`,
@@ -1208,7 +1219,7 @@ async function readProjectionMeta(tx: DbTx, ownerId: string, revision: string): 
     valid_until_text: string | null; valid_until_ms: string | null;
   }>(
     `SELECT generation::text AS generation, dirty, recent_unread_count::text AS recent_unread_count,
-       valid_until::text AS valid_until_text,
+       ${attentionUtcTimestampText('valid_until')} AS valid_until_text,
        (FLOOR(EXTRACT(EPOCH FROM valid_until) * 1000))::bigint::text AS valid_until_ms
      FROM code_attention_group_cache_meta WHERE owner_user_id = $1`,
     [ownerId]

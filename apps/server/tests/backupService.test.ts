@@ -1,12 +1,12 @@
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { copyFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import pg from 'pg';
 import { redactSensitiveText } from '@nbot/shared';
@@ -15,6 +15,7 @@ import { createDbContext, type DbContext } from '../src/db/index.js';
 import { decryptBuffer, encryptBuffer, sha256Hex } from '../src/lib/crypto.js';
 import { BackupService } from '../src/services/backupService.js';
 import { matchesFiveFieldCron } from '../src/services/backupService.js';
+import { CodeAttentionService } from '../src/services/codeAttention.js';
 import { signAccessToken } from '../src/services/authService.js';
 import { RESTORE_UNCOMMITTED_DETAIL } from '../src/services/backupRestoreMaintenance.js';
 import { dispatchDatabaseUrl, isolatedDispatchDatabase } from './dispatchDatabase.js';
@@ -2311,7 +2312,50 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
     return `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
   }
 
-  async function createS16PgDatabase(adminAddress: string, dateStyle: string) {
+  // PGlite 仅有单引擎，可用仅控 Date 的假钟把数据库时钟固定在固定样例有效期内；真实 PG 使用真实库时点推导近期组。
+  const PGLITE_FIXED_CLOCK = '2026-12-12T00:00:00.000Z';
+  const S16_SOURCE_TZ = 'Asia/Kathmandu';
+  const S16_TARGET_TZ = 'America/Los_Angeles';
+  const ISO_MICRO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{6})Z$/;
+
+  function isoToMicros(iso: string): bigint {
+    const match = ISO_MICRO_RE.exec(iso);
+    if (!match) throw new Error(`测试时间不是规范微秒文本: ${iso}`);
+    const millis = Date.UTC(
+      Number(match[1]), Number(match[2]) - 1, Number(match[3]),
+      Number(match[4]), Number(match[5]), Number(match[6])
+    );
+    return BigInt(millis) * 1000n + BigInt(match[7]!);
+  }
+
+  function microsToIso(us: bigint): string {
+    const millis = Number(us / 1000n);
+    const micro = Number(us % 1000n);
+    return `${new Date(millis).toISOString().slice(0, 23)}${String(micro).padStart(3, '0')}Z`;
+  }
+
+  const FIXED_BASE_US = isoToMicros(FIXED.occurred);
+
+  /** 测试侧独立以微秒偏移推导近期组全部期望时点；固定基准时结果与原 FIXED 常量逐值一致。 */
+  function activeTimesForBase(baseUs: bigint) {
+    const at = (iso: string) => microsToIso(baseUs + isoToMicros(iso) - FIXED_BASE_US);
+    return {
+      occurred: microsToIso(baseUs),
+      sameMsLater: at(FIXED.sameMsLater),
+      tenMin: at(FIXED.tenMin),
+      tenMinPlus1: at(FIXED.tenMinPlus1),
+      readAt: at(FIXED.readAt),
+      ignoredAt: at(FIXED.ignoredAt),
+      afterCutoff: at(FIXED.afterCutoff),
+      validUntil: at(FIXED.validUntil),
+    };
+  }
+
+  function legacyIsoAnchor(canonicalUtc: string): string {
+    return `${canonicalUtc.slice(0, 10)} ${canonicalUtc.slice(11, 23)}${canonicalUtc.slice(23, -1)}+00`;
+  }
+
+  async function createS16PgDatabase(adminAddress: string, dateStyle: string, timeZone: string) {
     const adminUrl = isolatedDispatchDatabase(adminAddress);
     const admin = new pg.Client({ connectionString: adminUrl.toString() });
     await admin.connect();
@@ -2319,6 +2363,7 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
     try {
       await admin.query(`CREATE DATABASE ${name}`);
       await admin.query(`ALTER DATABASE ${name} SET datestyle TO '${dateStyle}'`);
+      await admin.query(`ALTER DATABASE ${name} SET timezone TO '${timeZone}'`);
     } finally {
       await admin.end();
     }
@@ -2338,14 +2383,19 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
     };
   }
 
-  async function createS16App(dateStyle: string, label: string) {
+  async function createS16App(
+    dateStyle: string,
+    label: string,
+    options: { timeZone?: string } = {}
+  ) {
+    const timeZone = options.timeZone ?? S16_TARGET_TZ;
     const sourceAdmin = process.env.NBOT_S16_SOURCE_POSTGRES_URL;
     const targetAdmin = process.env.NBOT_DISPATCH_TEST_POSTGRES_URL;
     let created: Awaited<ReturnType<typeof createS16PgDatabase>> | null = null;
     let databaseUrl = 'pglite://memory';
     if (targetAdmin) {
       const admin = label.startsWith('source') && sourceAdmin ? sourceAdmin : targetAdmin;
-      created = await createS16PgDatabase(admin, dateStyle);
+      created = await createS16PgDatabase(admin, dateStyle, timeZone);
       databaseUrl = created.url;
     }
     let bundle: Awaited<ReturnType<typeof createApp>> | null = null;
@@ -2360,24 +2410,42 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       });
       if (bundle.dbContext.driver === 'pglite') {
         await bundle.dbContext.query(`SET DateStyle TO '${dateStyle}'`);
+        await bundle.dbContext.query(`SET TimeZone TO '${timeZone}'`);
       } else {
         // S16 专测逻辑备份：即使隔离 PostgreSQL 机器装有 pg_dump，也固定走 nbot_logical_v1 分支。
         (bundle.backupService as unknown as { hasBinary: (bin: string) => Promise<boolean> }).hasBinary =
           async () => false;
       }
       const [ident] = await bundle.dbContext.query<{
-        version: string; db: string; style: string; tz: string;
+        version: string; db: string; style: string; tz: string; pid: string;
+        now_us: string; now_utc: string;
       }>(`SELECT version() AS version, current_database() AS db,
-            current_setting('DateStyle') AS style, current_setting('TimeZone') AS tz`);
+            current_setting('DateStyle') AS style, current_setting('TimeZone') AS tz,
+            pg_backend_pid()::text AS pid,
+            (FLOOR(EXTRACT(EPOCH FROM t.now) * 1000000))::bigint::text AS now_us,
+            ${canonicalTz('t.now')} AS now_utc
+          FROM (SELECT clock_timestamp() AS now) t`);
       expect(ident!.style, `${label} DateStyle`).toBe(dateStyle);
+      expect(ident!.tz, `${label} TimeZone`).toBe(timeZone);
+      const clock = { nowUs: ident!.now_us, nowUtc: ident!.now_utc, pid: ident!.pid };
+      const connectionLabel = created
+        ? (() => {
+          const parsedUrl = new URL(created.url);
+          return `${parsedUrl.hostname}:${parsedUrl.port}/${parsedUrl.pathname.slice(1)} user=${parsedUrl.username}`;
+        })()
+        : 'pglite://memory';
       console.log(
-        `[S16][DB] label=${label} driver=${bundle.dbContext.driver} DateStyle=${JSON.stringify(ident!.style)} ` +
-        `TimeZone=${JSON.stringify(ident!.tz)} version=${ident!.version.split(' ')[0]} database=${ident!.db}`
+        `[S16][DB] label=${label} driver=${bundle.dbContext.driver} connection=${connectionLabel} ` +
+        `DateStyle=${JSON.stringify(ident!.style)} ` +
+        `TimeZone=${JSON.stringify(ident!.tz)} version=${ident!.version.split(' ')[0]} database=${ident!.db} ` +
+        `backendPid=${clock.pid} clockUs=${clock.nowUs} clockUtc=${clock.nowUtc}`
       );
       const appToClose = bundle;
       return {
         bundle,
         dateStyleShown: ident!.style,
+        timeZoneShown: ident!.tz,
+        clock,
         close: async () => {
           try {
             await appToClose.close();
@@ -2467,8 +2535,14 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
     return { groups, cache: cache ?? null };
   }
 
-  async function seedS16Source(bundle: Awaited<ReturnType<typeof createApp>>) {
+  type S16ActiveTimes = ReturnType<typeof activeTimesForBase>;
+
+  async function seedS16Source(
+    bundle: Awaited<ReturnType<typeof createApp>>,
+    activeTimes: S16ActiveTimes
+  ) {
     const ownerId = randomUUID();
+    const familyId = randomUUID();
     const db = bundle.dbContext;
     const username = `s16_owner_${randomUUID().slice(0, 8)}`;
     await db.query(
@@ -2478,10 +2552,17 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       [ownerId, username, FIXED.forwardFrom]
     );
     await db.query(
+      `INSERT INTO users
+         (id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at, updated_at)
+       VALUES ($1, $2, 'S16 家人', 'test-hash', 'family', 'active', 1, 'slate', $3::timestamptz, $3::timestamptz)`,
+      [familyId, `s16_family_${randomUUID().slice(0, 8)}`, FIXED.forwardFrom]
+    );
+    await db.query(
       `INSERT INTO member_profiles (user_id, nickname, updated_at) VALUES ($1, 'S16 主人', $2::timestamptz)`,
       [ownerId, FIXED.forwardFrom]
     );
     const token = signAccessToken({ sub: ownerId, role: 'owner', tv: 1 }, S16_JWT_SECRET);
+    const familyToken = signAccessToken({ sub: familyId, role: 'family', tv: 1 }, S16_JWT_SECRET);
     const [node] = await db.query<{ id: string }>(
       `INSERT INTO worker_nodes (node_key, hostname, platform, last_seen_at, updated_at)
        VALUES ($1, 'local', 'win32', $2::timestamptz, $2::timestamptz) RETURNING id`,
@@ -2548,22 +2629,22 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
           FIXED.occurred]
       );
     };
-    await insertEvent(eventIds.e1, sessionSplit!.id, 'failed', 'run:seq:1', null, FIXED.occurred);
-    await insertEvent(eventIds.e2, sessionSplit!.id, 'failed', 'run:seq:2', null, FIXED.sameMsLater,
-      { readAt: FIXED.readAt });
-    await insertEvent(eventIds.e3, sessionSplit!.id, 'failed', 'run:seq:3', null, FIXED.tenMin);
-    await insertEvent(eventIds.e4, sessionSplit!.id, 'failed', 'run:seq:4', null, FIXED.tenMinPlus1);
-    await insertEvent(eventIds.eIgnored, sessionSplit!.id, 'disconnected', 'run:seq:5', null, FIXED.occurred,
-      { ignoredAt: FIXED.ignoredAt });
+    await insertEvent(eventIds.e1, sessionSplit!.id, 'failed', 'run:seq:1', null, activeTimes.occurred);
+    await insertEvent(eventIds.e2, sessionSplit!.id, 'failed', 'run:seq:2', null, activeTimes.sameMsLater,
+      { readAt: activeTimes.readAt });
+    await insertEvent(eventIds.e3, sessionSplit!.id, 'failed', 'run:seq:3', null, activeTimes.tenMin);
+    await insertEvent(eventIds.e4, sessionSplit!.id, 'failed', 'run:seq:4', null, activeTimes.tenMinPlus1);
+    await insertEvent(eventIds.eIgnored, sessionSplit!.id, 'disconnected', 'run:seq:5', null, activeTimes.occurred,
+      { ignoredAt: activeTimes.ignoredAt });
     await insertEvent(eventIds.eQuestion, sessionSplit!.id, 'question', `question:${questionId}`, questionId,
       FIXED.questionOccurred, { readAt: FIXED.questionReadAt });
     await insertEvent(eventIds.eSettled, sessionSplit!.id, 'failed', 'run:seq:9', null, FIXED.settledOccurred,
       { settledAt: FIXED.settledAt, settledReason: 'source_resolved' });
     await insertEvent(eventIds.cBefore, sessionCut!.id, 'failed', 'run:seq:1', null, FIXED.beforeCutoff,
       { settledAt: FIXED.archivedSettledAt, settledReason: 'archived' });
-    await insertEvent(eventIds.cAfter, sessionCut!.id, 'failed', 'run:seq:2', null, FIXED.afterCutoff);
+    await insertEvent(eventIds.cAfter, sessionCut!.id, 'failed', 'run:seq:2', null, activeTimes.afterCutoff);
     return {
-      token, ownerId, sessionSplitId: sessionSplit!.id, sessionCutId: sessionCut!.id,
+      token, ownerId, familyId, familyToken, sessionSplitId: sessionSplit!.id, sessionCutId: sessionCut!.id,
       conversationId: conversation!.id, questionId,
     };
   }
@@ -2577,10 +2658,45 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
     }
   ) {
     const storage = sharedStorage ?? await startMemoryWebDav();
-    const source = await createS16App(sourceStyle, `source-${label}`);
-    const target = await createS16App(targetStyle, `target-${label}`);
+    const source = await createS16App(sourceStyle, `source-${label}`, { timeZone: S16_SOURCE_TZ });
+    const target = await createS16App(targetStyle, `target-${label}`, { timeZone: S16_TARGET_TZ });
     try {
-      const seeded = await seedS16Source(source.bundle);
+      const isPglite = source.bundle.dbContext.driver === 'pglite';
+      expect(target.bundle.dbContext.driver).toBe(source.bundle.dbContext.driver);
+      let baseUs: bigint;
+      if (isPglite) {
+        // 独立 PGlite 仅通过测试假 Date 控制库钟，并核验源/目标库内实际时点等于受控 Date。
+        expect(BigInt(source.clock.nowUs)).toBe(BigInt(Date.parse(PGLITE_FIXED_CLOCK)) * 1000n);
+        expect(BigInt(target.clock.nowUs)).toBe(BigInt(Date.parse(PGLITE_FIXED_CLOCK)) * 1000n);
+        baseUs = FIXED_BASE_US;
+      } else {
+        // 真实 PG：从真实库当前时点（向下取整秒）减 1 小时并保留同款 .000123 微秒结构，推导等价的近期组基准；
+        // 恢复专连 search_path=public 使用真实库时钟，不依赖业务池伪时钟或恢复期注入。
+        const nowUs = BigInt(source.clock.nowUs);
+        baseUs = (nowUs / 1_000_000n) * 1_000_000n - 3_600_000_000n + 123n;
+        const derivedDelta = nowUs - baseUs;
+        expect(derivedDelta).toBeGreaterThan(3_599_000_000n);
+        expect(derivedDelta).toBeLessThan(3_601_000_000n);
+      }
+      const activeTimes = activeTimesForBase(baseUs);
+      // 同毫秒不同微秒且 UUID 逆序：e1(a2,.000123) 必须排在 e2(a1,.000223) 前。
+      expect(activeTimes.occurred.slice(0, 23)).toBe(activeTimes.sameMsLater.slice(0, 23));
+      expect(eventIds.e1 > eventIds.e2).toBe(true);
+      if (isPglite) {
+        expect(activeTimes).toEqual({
+          occurred: FIXED.occurred, sameMsLater: FIXED.sameMsLater, tenMin: FIXED.tenMin,
+          tenMinPlus1: FIXED.tenMinPlus1, readAt: FIXED.readAt, ignoredAt: FIXED.ignoredAt,
+          afterCutoff: FIXED.afterCutoff, validUntil: FIXED.validUntil,
+        });
+      }
+      console.log(
+        `[S16][TIMES] case=${label} driver=${source.bundle.dbContext.driver} ` +
+        `baseSource=${isPglite ? 'pglite-controlled-Date-fixed' : 'real-db-clock-floor-second-minus-1h'} ` +
+        `sourceClockUs=${source.clock.nowUs} targetClockUs=${target.clock.nowUs} baseUs=${baseUs.toString()} ` +
+        `offsetUs=${(baseUs - BigInt(source.clock.nowUs)).toString()} occurred=${activeTimes.occurred} ` +
+        `validUntil=${activeTimes.validUntil}`
+      );
+      const seeded = await seedS16Source(source.bundle, activeTimes);
       const sourceDb = source.bundle.dbContext;
       const ids = Object.values(eventIds);
       const eventsBefore = await canonicalEvents(sourceDb, ids);
@@ -2608,9 +2724,11 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       const exportedE1 = exportedEvents.find((row) => row.id === eventIds.e1);
       console.log(
         `[S16][EXPORT] case=${label} sourceDateStyle=${JSON.stringify(source.dateStyleShown)} ` +
-        `targetDateStyle=${JSON.stringify(targetStyle)} archiveVersion=${JSON.stringify(snapshot.archiveVersion)} ` +
+        `sourceTimeZone=${JSON.stringify(source.timeZoneShown)} targetDateStyle=${JSON.stringify(targetStyle)} ` +
+        `targetTimeZone=${JSON.stringify(target.timeZoneShown)} archiveVersion=${JSON.stringify(snapshot.archiveVersion)} ` +
         `e1.occurred_at=${JSON.stringify(exportedE1?.occurred_at)} e2.read_at=${JSON.stringify(exportedEvents.find((row) => row.id === eventIds.e2)?.read_at)} ` +
-        `cAfter.occurred_at=${JSON.stringify(exportedEvents.find((row) => row.id === eventIds.cAfter)?.occurred_at)}`
+        `cAfter.occurred_at=${JSON.stringify(exportedEvents.find((row) => row.id === eventIds.cAfter)?.occurred_at)} ` +
+        `eQuestion.occurred_at=${JSON.stringify(exportedEvents.find((row) => row.id === eventIds.eQuestion)?.occurred_at)}`
       );
 
       const targetDb = target.bundle.dbContext;
@@ -2651,32 +2769,63 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       const [styleAfter] = await targetDb.query<Record<string, string>>('SHOW DateStyle');
       const styleAfterValue = Object.values(styleAfter!)[0];
       expect(styleAfterValue).toBe(targetStyle);
+      const [tzAfter] = await targetDb.query<Record<string, string>>('SHOW TimeZone');
+      const tzAfterValue = Object.values(tzAfter!)[0];
+      expect(tzAfterValue).toBe(S16_TARGET_TZ);
+      const [targetClockAfter] = await targetDb.query<{ now_us: string; now_utc: string; pid: string }>(
+        `SELECT (FLOOR(EXTRACT(EPOCH FROM t.now) * 1000000))::bigint::text AS now_us,
+                ${canonicalTz('t.now')} AS now_utc, pg_backend_pid()::text AS pid
+           FROM (SELECT clock_timestamp() AS now) t`
+      );
+      const diagnostics = target.bundle.backupService.getRestoreDiagnostics();
+      console.log(
+        `[S16][CLOCK-AFTER] case=${label} driver=${target.bundle.dbContext.driver} targetClockUs=${targetClockAfter!.now_us} ` +
+        `targetClockUtc=${targetClockAfter!.now_utc} businessBackendPid=${targetClockAfter!.pid} ` +
+        `restoreBackendPid=${String(diagnostics.restoreBackendPid)} restoreConnectionTls=${String(diagnostics.restoreConnectionTls)}`
+      );
+      if (isPglite) {
+        expect(BigInt(targetClockAfter!.now_us)).toBe(BigInt(Date.parse(PGLITE_FIXED_CLOCK)) * 1000n);
+      } else {
+        const deltaUs = BigInt(targetClockAfter!.now_us) - baseUs;
+        expect(deltaUs).toBeGreaterThanOrEqual(3_500_000_000n);
+        expect(deltaUs).toBeLessThan(4_000_000_000n);
+        // 真实 PG 使用独立恢复连接且恢复完连接已销毁；业务连接不安装伪时钟 schema，使用真实库当前时点。
+        expect(diagnostics.restoreBackendPid).toBeTruthy();
+        expect(String(diagnostics.restoreBackendPid)).not.toBe(targetClockAfter!.pid);
+        const [searchPathRow] = await targetDb.query<{ search_path: string }>(
+          `SELECT current_setting('search_path') AS search_path`);
+        expect(searchPathRow?.search_path).not.toContain('test_clock');
+      }
       const eventsAfter = await canonicalEvents(targetDb, ids);
       const derived = await canonicalDerivedAttention(targetDb, seeded.ownerId);
       console.log(
-        `[S16][AFTER] case=${label} targetDateStyle=${JSON.stringify(styleAfterValue)} ` +
+        `[S16][AFTER] case=${label} targetDateStyle=${JSON.stringify(styleAfterValue)} targetTimeZone=${JSON.stringify(tzAfterValue)} ` +
         `e1=${JSON.stringify(eventsAfter.find((row) => row.id === eventIds.e1))} ` +
+        `eQuestion=${JSON.stringify(eventsAfter.find((row) => row.id === eventIds.eQuestion))} ` +
         `valid_until=${JSON.stringify(derived.cache?.valid_until)} groups=${JSON.stringify(derived.groups)}`
       );
 
       // 先断言权威时点与微秒、结清和归档截止，确保修前能直接看到日期被改写的真实失败。
       const afterById = new Map(eventsAfter.map((row) => [row.id, row]));
-      expect(afterById.get(eventIds.e1)?.occurred_at).toBe(FIXED.occurred);
-      expect(afterById.get(eventIds.e2)?.occurred_at).toBe(FIXED.sameMsLater);
-      expect(afterById.get(eventIds.e2)?.read_at).toBe(FIXED.readAt);
-      expect(afterById.get(eventIds.e3)?.occurred_at).toBe(FIXED.tenMin);
-      expect(afterById.get(eventIds.e4)?.occurred_at).toBe(FIXED.tenMinPlus1);
-      expect(afterById.get(eventIds.eIgnored)?.ignored_at).toBe(FIXED.ignoredAt);
+      expect(afterById.get(eventIds.e1)?.occurred_at).toBe(activeTimes.occurred);
+      expect(afterById.get(eventIds.e2)?.occurred_at).toBe(activeTimes.sameMsLater);
+      expect(afterById.get(eventIds.e2)?.read_at).toBe(activeTimes.readAt);
+      expect(afterById.get(eventIds.e3)?.occurred_at).toBe(activeTimes.tenMin);
+      expect(afterById.get(eventIds.e4)?.occurred_at).toBe(activeTimes.tenMinPlus1);
+      expect(afterById.get(eventIds.eIgnored)?.ignored_at).toBe(activeTimes.ignoredAt);
       expect(afterById.get(eventIds.eQuestion)?.occurred_at).toBe(FIXED.questionOccurred);
       expect(afterById.get(eventIds.eQuestion)?.read_at).toBe(FIXED.questionReadAt);
-      expect(afterById.get(eventIds.cAfter)?.occurred_at).toBe(FIXED.afterCutoff);
+      expect(afterById.get(eventIds.cAfter)?.occurred_at).toBe(activeTimes.afterCutoff);
       for (const id of [eventIds.e1, eventIds.e2, eventIds.e3, eventIds.e4, eventIds.eIgnored,
         eventIds.eQuestion, eventIds.cAfter]) {
         expect(afterById.get(id)?.settled_at, `settled_at ${id}`).toBeNull();
         expect(afterById.get(id)?.settled_reason, `settled_reason ${id}`).toBeNull();
       }
+      // 固定日期历史/待办来源在真实 PG 上也持续保持 12 月 11 日原值。
+      expect(afterById.get(eventIds.eSettled)?.occurred_at).toBe(FIXED.settledOccurred);
       expect(afterById.get(eventIds.eSettled)?.settled_at).toBe(FIXED.settledAt);
       expect(afterById.get(eventIds.eSettled)?.settled_reason).toBe('source_resolved');
+      expect(afterById.get(eventIds.cBefore)?.occurred_at).toBe(FIXED.beforeCutoff);
       expect(afterById.get(eventIds.cBefore)?.settled_at).toBe(FIXED.archivedSettledAt);
       expect(afterById.get(eventIds.cBefore)?.settled_reason).toBe('archived');
       expect(eventsAfter).toEqual(eventsBefore);
@@ -2700,15 +2849,15 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
 
       // 组首、成员、未读、忽略、结清与到期时点在目标库 DateStyle 下直接核对派生投影。
       expect(derived.groups).toEqual([
-        { anchor_id: eventIds.e4, kind: 'failed', first_at: FIXED.tenMinPlus1,
-          last_at: FIXED.tenMinPlus1, source_count: '1', unread_count: '1' },
-        { anchor_id: eventIds.e1, kind: 'failed', first_at: FIXED.occurred,
-          last_at: FIXED.tenMin, source_count: '3', unread_count: '2' },
-        { anchor_id: eventIds.cAfter, kind: 'failed', first_at: FIXED.afterCutoff,
-          last_at: FIXED.afterCutoff, source_count: '1', unread_count: '1' },
+        { anchor_id: eventIds.e4, kind: 'failed', first_at: activeTimes.tenMinPlus1,
+          last_at: activeTimes.tenMinPlus1, source_count: '1', unread_count: '1' },
+        { anchor_id: eventIds.e1, kind: 'failed', first_at: activeTimes.occurred,
+          last_at: activeTimes.tenMin, source_count: '3', unread_count: '2' },
+        { anchor_id: eventIds.cAfter, kind: 'failed', first_at: activeTimes.afterCutoff,
+          last_at: activeTimes.afterCutoff, source_count: '1', unread_count: '1' },
       ]);
       expect(derived.cache).toMatchObject({
-        valid_until: FIXED.validUntil, dirty: false, recent_unread_count: '4', generation: '1',
+        valid_until: activeTimes.validUntil, dirty: false, recent_unread_count: '4', generation: '1',
       });
       expect(derived.cache?.source_revision).toBe(derived.cache?.revision);
       expect(derived.cache?.revision).toBe('6');
@@ -2718,7 +2867,7 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
           WHERE owner_user_id = $1 AND ignored_at IS NOT NULL AND settled_at IS NULL`,
         [seeded.ownerId]
       );
-      expect(ignoredRows).toEqual([{ id: eventIds.eIgnored, ignored_at: FIXED.ignoredAt }]);
+      expect(ignoredRows).toEqual([{ id: eventIds.eIgnored, ignored_at: activeTimes.ignoredAt }]);
       const pendingQuestionRows = await targetDb.query<{ id: string; source_id: string; read_at: string }>(
         `SELECT id::text AS id, source_id::text AS source_id, ${canonicalTz('read_at')} AS read_at
            FROM code_attention_events
@@ -2733,31 +2882,294 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       );
       expect(questionState).toEqual({ status: 'pending' });
 
-      // 目标已是 ISO,MDY 时再走真实 HTTP 响应核对 M2 收件箱 DTO、计数与版本推进。
-      if (targetStyle === ISO_MDY) {
-        const auth = { authorization: `Bearer ${seeded.token}` };
-        const res = await target.bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
-        expect(res.statusCode, res.body).toBe(200);
-        const data = res.json().data;
-        expect(data.recent.map((group: any) => ({
-          id: group.id, kind: group.kind, sourceCount: group.sourceCount, unreadCount: group.unreadCount,
-          items: group.items.map((item: any) => item.id),
-        }))).toEqual([
-          { id: eventIds.e4, kind: 'failed', sourceCount: 1, unreadCount: 1, items: [eventIds.e4] },
-          { id: eventIds.e1, kind: 'failed', sourceCount: 3, unreadCount: 2,
-            items: [eventIds.e1, eventIds.e2, eventIds.e3] },
-          { id: eventIds.cAfter, kind: 'failed', sourceCount: 1, unreadCount: 1, items: [eventIds.cAfter] },
-        ]);
-        expect(data.ignored.map((item: any) => item.id)).toEqual([eventIds.eIgnored]);
-        expect(data.pending.map((item: any) => ({ id: item.id, sourceId: item.sourceId })))
-          .toEqual([{ id: eventIds.eQuestion, sourceId: seeded.questionId }]);
-        expect(data.counts).toEqual({ unreadCount: 4, pendingCount: 1, ignoredPendingCount: 0 });
-        expect(data.revision).toBe(derived.cache?.revision);
+      // 所有目标 DateStyle 都走真实 HTTP 响应，逐值核对收件箱 DTO、微秒原文转三位毫秒与版本推进。
+      const clientTime = (value: string) => `${value.slice(0, 23)}Z`;
+      const expectedRecentGroups = [
+        { id: eventIds.e4, kind: 'failed', firstAt: clientTime(activeTimes.tenMinPlus1),
+          lastAt: clientTime(activeTimes.tenMinPlus1), sourceCount: 1, unreadCount: 1,
+          items: [{ id: eventIds.e4, occurredAt: clientTime(activeTimes.tenMinPlus1), readAt: null, ignoredAt: null }] },
+        { id: eventIds.e1, kind: 'failed', firstAt: clientTime(activeTimes.occurred),
+          lastAt: clientTime(activeTimes.tenMin), sourceCount: 3, unreadCount: 2,
+          items: [
+            { id: eventIds.e1, occurredAt: clientTime(activeTimes.occurred), readAt: null, ignoredAt: null },
+            { id: eventIds.e2, occurredAt: clientTime(activeTimes.sameMsLater),
+              readAt: clientTime(activeTimes.readAt), ignoredAt: null },
+            { id: eventIds.e3, occurredAt: clientTime(activeTimes.tenMin), readAt: null, ignoredAt: null },
+          ] },
+        { id: eventIds.cAfter, kind: 'failed', firstAt: clientTime(activeTimes.afterCutoff),
+          lastAt: clientTime(activeTimes.afterCutoff), sourceCount: 1, unreadCount: 1,
+          items: [{ id: eventIds.cAfter, occurredAt: clientTime(activeTimes.afterCutoff), readAt: null, ignoredAt: null }] },
+      ];
+      const mapGroupHttp = (group: any) => ({
+        id: group.id, kind: group.kind, firstAt: group.firstAt, lastAt: group.lastAt,
+        sourceCount: group.sourceCount, unreadCount: group.unreadCount,
+        items: group.items.map((item: any) => ({
+          id: item.id, occurredAt: item.occurredAt, readAt: item.readAt, ignoredAt: item.ignoredAt,
+        })),
+      });
+      const expectStaleAttention = (error: unknown) => {
+        const appError = error as { statusCode?: number; code?: string };
+        expect(appError?.statusCode).toBe(409);
+        expect(appError?.code).toBe('ATTENTION_CURSOR_STALE');
+      };
+      const auth = { authorization: `Bearer ${seeded.token}` };
+      const res = await target.bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
+      expect(res.statusCode, res.body).toBe(200);
+      const data = res.json().data;
+      expect(data.recent.map(mapGroupHttp)).toEqual(expectedRecentGroups);
+      expect(data.ignored.map((item: any) => ({
+        id: item.id, occurredAt: item.occurredAt, readAt: item.readAt, ignoredAt: item.ignoredAt,
+      }))).toEqual([{
+        id: eventIds.eIgnored, occurredAt: clientTime(activeTimes.occurred), readAt: null,
+        ignoredAt: clientTime(activeTimes.ignoredAt),
+      }]);
+      expect(data.pending.map((item: any) => ({
+        id: item.id, sourceId: item.sourceId, occurredAt: item.occurredAt,
+        readAt: item.readAt, ignoredAt: item.ignoredAt,
+      }))).toEqual([{
+        id: eventIds.eQuestion, sourceId: seeded.questionId, occurredAt: clientTime(FIXED.questionOccurred),
+        readAt: clientTime(FIXED.questionReadAt), ignoredAt: null,
+      }]);
+      expect(data.counts).toEqual({ unreadCount: 4, pendingCount: 1, ignoredPendingCount: 0 });
+      expect(data.revision).toBe(derived.cache?.revision);
+      console.log(
+        `[S16][HTTP] case=${label} targetDateStyle=${JSON.stringify(styleAfterValue)} ` +
+        `targetTimeZone=${JSON.stringify(tzAfterValue)} status=${res.statusCode} ` +
+        `counts=${JSON.stringify(data.counts)} firstAt=${JSON.stringify(data.recent[0]?.firstAt)} ` +
+        `lastAt=${JSON.stringify(data.recent[0]?.lastAt)} occurredAt=${JSON.stringify(data.recent[0]?.items[0]?.occurredAt)} ` +
+        `readAt=${JSON.stringify(data.recent[1]?.items[1]?.readAt)} ignoredAt=${JSON.stringify(data.ignored[0]?.ignoredAt)} ` +
+        `pendingOccurredAt=${JSON.stringify(data.pending[0]?.occurredAt)} pendingReadAt=${JSON.stringify(data.pending[0]?.readAt)}`
+      );
+
+      // limit=1 首屏、近期分区续页与组内续页：逐页核对不漏不重、微秒顺序优先于 UUID 逆序。
+      const allOne = await target.bundle.app.inject({ url: '/api/v1/code/attention?limit=1', headers: auth });
+      expect(allOne.statusCode, allOne.body).toBe(200);
+      const allOneData = allOne.json().data;
+      expect(allOneData.pending.map((item: any) => item.id)).toEqual([eventIds.eQuestion]);
+      expect(allOneData.recent.map(mapGroupHttp)).toEqual([expectedRecentGroups[0]]);
+      expect(allOneData.ignored.map((item: any) => item.id)).toEqual([eventIds.eIgnored]);
+      expect(allOneData.nextCursor).toBeNull();
+      expect(allOneData.counts).toEqual({ unreadCount: 4, pendingCount: 1, ignoredPendingCount: 0 });
+
+      const recentPagedGroups: any[] = [];
+      let recentCursor: string | undefined;
+      for (let page = 0; page < 5; page += 1) {
+        const url = `/api/v1/code/attention?view=recent&limit=1${
+          recentCursor ? `&cursor=${encodeURIComponent(recentCursor)}` : ''
+        }`;
+        const pageRes = await target.bundle.app.inject({ url, headers: auth });
+        expect(pageRes.statusCode, pageRes.body).toBe(200);
+        const pageData = pageRes.json().data;
+        expect(pageData.recent).toHaveLength(1);
+        recentPagedGroups.push(mapGroupHttp(pageData.recent[0]));
+        expect(pageData.revision).toBe(data.revision);
+        recentCursor = pageData.nextCursor ?? undefined;
+        if (!recentCursor) break;
       }
+      // limit=1 列表中的每组预览只取前 1 条；完整三条由下方组内续页核对。
+      expect(recentPagedGroups).toEqual(expectedRecentGroups.map((group) => ({
+        ...group, items: group.items.slice(0, 1),
+      })));
+      expect(recentPagedGroups.map((group) => group.id)).toEqual([eventIds.e4, eventIds.e1, eventIds.cAfter]);
+      expect(new Set(recentPagedGroups.map((group) => group.id)).size).toBe(3);
+
+      const groupPages: any[] = [];
+      let groupCursor: string | undefined;
+      for (let page = 0; page < 5; page += 1) {
+        const url = `/api/v1/code/attention/groups/${eventIds.e1}?revision=${data.revision}&limit=1${
+          groupCursor ? `&cursor=${encodeURIComponent(groupCursor)}` : ''
+        }`;
+        const pageRes = await target.bundle.app.inject({ url, headers: auth });
+        expect(pageRes.statusCode, pageRes.body).toBe(200);
+        const groupData = pageRes.json().data;
+        expect(groupData.items).toHaveLength(1);
+        groupPages.push(groupData);
+        groupCursor = groupData.cursor ?? undefined;
+        if (!groupCursor) break;
+      }
+      expect(groupPages.flatMap((group) => group.items.map((item: any) => item.id)))
+        .toEqual([eventIds.e1, eventIds.e2, eventIds.e3]);
+      expect(new Set(groupPages.flatMap((group) => group.items.map((item: any) => item.id))).size).toBe(3);
+      for (const groupData of groupPages) {
+        expect(groupData).toMatchObject({
+          id: eventIds.e1, kind: 'failed', firstAt: clientTime(activeTimes.occurred),
+          lastAt: clientTime(activeTimes.tenMin), sourceCount: 3, unreadCount: 2,
+        });
+      }
+      expect(groupPages.flatMap((group) => group.items.map((item: any) => ({
+        id: item.id, occurredAt: item.occurredAt, readAt: item.readAt, ignoredAt: item.ignoredAt,
+      })))).toEqual(expectedRecentGroups[1]!.items);
+      expect(groupPages[0]!.cursor).toBeTruthy();
+      expect(groupPages[1]!.cursor).toBeTruthy();
+      expect(groupPages[2]!.cursor).toBeNull();
+      console.log(
+        `[S16][PAGING] case=${label} limit1All={pending:${allOneData.pending[0]?.id},recent:${allOneData.recent[0]?.id},` +
+        `ignored:${allOneData.ignored[0]?.id}} recentPages=${JSON.stringify(recentPagedGroups.map((group) => group.id))} ` +
+        `groupItems=${JSON.stringify(groupPages.flatMap((group) => group.items.map((item: any) => item.id)))} ` +
+        `groupCursors=${JSON.stringify(groupPages.map((group) => Boolean(group.cursor)))}`
+      );
+
+      // 跨格式同进程续页：游标锚点保持规范 UTC，切到另一 DateStyle/非 UTC 时区仍能准确续页。
+      const crossFirst = await target.bundle.app.inject({
+        url: '/api/v1/code/attention?view=recent&limit=1', headers: auth,
+      });
+      expect(crossFirst.statusCode, crossFirst.body).toBe(200);
+      const crossFirstData = crossFirst.json().data;
+      expect(crossFirstData.recent.map(mapGroupHttp)).toEqual([expectedRecentGroups[0]]);
+      const crossCursor = crossFirstData.nextCursor as string;
+      expect(crossCursor).toBeTruthy();
+      const altStyle = targetStyle === ISO_MDY ? SQL_DMY : ISO_MDY;
+      const altTimeZone = S16_SOURCE_TZ;
+      await targetDb.query(`SET DateStyle TO '${altStyle}'`);
+      await targetDb.query(`SET TimeZone TO '${altTimeZone}'`);
+      const [settingsAlt] = await targetDb.query<{ style: string; tz: string }>(
+        `SELECT current_setting('DateStyle') AS style, current_setting('TimeZone') AS tz`);
+      expect(settingsAlt).toEqual({ style: altStyle, tz: altTimeZone });
+      const [legacyCast] = await targetDb.query<{ same: boolean }>(
+        'SELECT ($1::timestamptz = $2::timestamptz) AS same',
+        [legacyIsoAnchor(activeTimes.tenMinPlus1), activeTimes.tenMinPlus1]
+      );
+      expect(legacyCast?.same).toBe(true);
+      const crossSecond = await target.bundle.app.inject({
+        url: `/api/v1/code/attention?view=recent&limit=1&cursor=${encodeURIComponent(crossCursor)}`, headers: auth,
+      });
+      expect(crossSecond.statusCode, crossSecond.body).toBe(200);
+      const crossSecondData = crossSecond.json().data;
+      expect(crossSecondData.recent.map(mapGroupHttp)).toEqual([{
+        ...expectedRecentGroups[1]!, items: expectedRecentGroups[1]!.items.slice(0, 1),
+      }]);
+      expect(crossSecondData.recent[0]?.cursor).toBeTruthy();
+      expect(crossSecondData.nextCursor).toBeTruthy();
+      await targetDb.query(`SET DateStyle TO '${targetStyle}'`);
+      await targetDb.query(`SET TimeZone TO '${S16_TARGET_TZ}'`);
+      const [settingsBack] = await targetDb.query<{ style: string; tz: string }>(
+        `SELECT current_setting('DateStyle') AS style, current_setting('TimeZone') AS tz`);
+      expect(settingsBack).toEqual({ style: targetStyle, tz: S16_TARGET_TZ });
+      console.log(
+        `[S16][CROSS-FORMAT] case=${label} beforeDateStyle=${JSON.stringify(targetStyle)} ` +
+        `beforeTimeZone=${JSON.stringify(S16_TARGET_TZ)} afterDateStyle=${JSON.stringify(altStyle)} ` +
+        `afterTimeZone=${JSON.stringify(altTimeZone)} page1=${eventIds.e4} page2=${crossSecondData.recent[0]?.id} ` +
+        `legacyAnchorCast=${legacyCast?.same} restoredDateStyle=${JSON.stringify(settingsBack?.style)}`
+      );
+
+      // 旧无歧义 ISO 锚点保留微秒原文精度；畸形/歧义/过期游标沿用既有 409。
+      const serviceProbe = Object.create(CodeAttentionService.prototype) as {
+        cursorKey: Buffer;
+        seal(cursor: Record<string, unknown>): string;
+        anchor(
+          token: string | undefined, ownerId: string, scope: string, revision: string, nowMs: number
+        ): { id: string; at: string };
+      };
+      serviceProbe.cursorKey = randomBytes(32);
+      const probeNow = Date.parse(PGLITE_FIXED_CLOCK);
+      const legacyAnchorAt = legacyIsoAnchor(activeTimes.tenMinPlus1);
+      const probeCursor = (overrides: Record<string, unknown> = {}) => serviceProbe.seal({
+        ownerId: seeded.ownerId, scope: 'recent:', revision: data.revision,
+        anchor: eventIds.e4, anchorAt: legacyAnchorAt, expires: probeNow + 600_000,
+        ...overrides,
+      });
+      const parsedLegacy = serviceProbe.anchor(
+        probeCursor(), seeded.ownerId, 'recent:', data.revision, probeNow
+      );
+      expect(parsedLegacy).toEqual({ id: eventIds.e4, at: legacyAnchorAt });
+      let ambiguousError: unknown;
+      try {
+        serviceProbe.anchor(probeCursor({ anchorAt: '11/12/2026 09:10:00.000124 GMT' }),
+          seeded.ownerId, 'recent:', data.revision, probeNow);
+      } catch (error) { ambiguousError = error; }
+      expectStaleAttention(ambiguousError);
+      let missingTimezoneError: unknown;
+      try {
+        serviceProbe.anchor(probeCursor({ anchorAt: legacyAnchorAt.replace('+00', '') }),
+          seeded.ownerId, 'recent:', data.revision, probeNow);
+      } catch (error) { missingTimezoneError = error; }
+      expectStaleAttention(missingTimezoneError);
+      let expiredError: unknown;
+      try {
+        serviceProbe.anchor(probeCursor({ expires: probeNow - 1 }),
+          seeded.ownerId, 'recent:', data.revision, probeNow);
+      } catch (error) { expiredError = error; }
+      expectStaleAttention(expiredError);
+      let invalidAnchorIdError: unknown;
+      try {
+        serviceProbe.anchor(probeCursor({ anchor: 'not-a-uuid' }),
+          seeded.ownerId, 'recent:', data.revision, probeNow);
+      } catch (error) { invalidAnchorIdError = error; }
+      expectStaleAttention(invalidAnchorIdError);
+      console.log(
+        `[S16][LEGACY-CURSOR] case=${label} legacyAnchorAt=${legacyAnchorAt} parsedAt=${parsedLegacy.at} ` +
+        `ambiguous=409 missingTimezone=409 expired=409`
+      );
+
+      // 无权家人访问与旧标记写入均 403 且整库零副作用。
+      const familyAuth = { authorization: `Bearer ${seeded.familyToken}` };
+      const snapshotBeforeFamily = await snapshotBusinessDb(targetDb);
+      for (const [method, url, payload] of [
+        ['GET', '/api/v1/code/attention?limit=10', undefined],
+        ['GET', '/api/v1/code/attention/counts', undefined],
+        ['GET', `/api/v1/code/attention/groups/${eventIds.e1}?revision=${data.revision}`, undefined],
+        ['PATCH', '/api/v1/code/attention/preferences', { quiet: true }],
+      ] as const) {
+        const response = await target.bundle.app.inject({
+          method, url, headers: familyAuth, ...(payload ? { payload } : {}),
+        });
+        expect(response.statusCode, `${method} ${url}`).toBe(403);
+        expect(response.body).not.toContain(eventIds.e1);
+        expect(response.body).not.toContain(eventIds.eQuestion);
+        expect(response.body).not.toContain(seeded.questionId);
+      }
+      expect(await snapshotBusinessDb(targetDb)).toEqual(snapshotBeforeFamily);
+      console.log(
+        `[S16][FAMILY] case=${label} requests=4 allStatus=403 databaseUnchanged=true`
+      );
+
+      // 有效游标经修订推进后失效 409；免打扰开关仅动偏好与版本，不改变原时点。
+      const staleListCursor = crossCursor;
+      const staleGroupCursor = groupPages[0]!.cursor as string;
+      const quietOn = await target.bundle.app.inject({
+        method: 'PATCH', url: '/api/v1/code/attention/preferences', headers: auth, payload: { quiet: true },
+      });
+      expect(quietOn.statusCode, quietOn.body).toBe(200);
+      expect(BigInt(quietOn.json().data.revision)).toBeGreaterThan(BigInt(data.revision));
+      const staleList = await target.bundle.app.inject({
+        url: `/api/v1/code/attention?view=recent&limit=1&cursor=${encodeURIComponent(staleListCursor)}`,
+        headers: auth,
+      });
+      expect(staleList.statusCode, staleList.body).toBe(409);
+      expect(staleList.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+      const staleGroup = await target.bundle.app.inject({
+        url: `/api/v1/code/attention/groups/${eventIds.e1}?revision=${data.revision}&limit=1&cursor=${
+          encodeURIComponent(staleGroupCursor)
+        }`,
+        headers: auth,
+      });
+      expect(staleGroup.statusCode, staleGroup.body).toBe(409);
+      expect(staleGroup.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+      const tampered = `${crossCursor.slice(0, 8)}${crossCursor.slice(8, 9) === 'A' ? 'B' : 'A'}${crossCursor.slice(9)}`;
+      const tamperedRes = await target.bundle.app.inject({
+        url: `/api/v1/code/attention?view=recent&limit=1&cursor=${encodeURIComponent(tampered)}`, headers: auth,
+      });
+      expect(tamperedRes.statusCode, tamperedRes.body).toBe(409);
+      expect(tamperedRes.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+      const quietOff = await target.bundle.app.inject({
+        method: 'PATCH', url: '/api/v1/code/attention/preferences', headers: auth, payload: { quiet: false },
+      });
+      expect(quietOff.statusCode, quietOff.body).toBe(200);
+      expect(quietOff.json().data.quiet).toBe(false);
+      const freshAfterQuiet = await target.bundle.app.inject({
+        url: '/api/v1/code/attention?limit=10', headers: auth,
+      });
+      expect(freshAfterQuiet.statusCode, freshAfterQuiet.body).toBe(200);
+      expect(freshAfterQuiet.json().data.recent.map(mapGroupHttp)).toEqual(expectedRecentGroups);
+      expect(freshAfterQuiet.json().data.counts).toEqual({ unreadCount: 4, pendingCount: 1, ignoredPendingCount: 0 });
+      console.log(
+        `[S16][STALE] case=${label} revision=${data.revision}->${quietOn.json().data.revision}->` +
+        `${quietOff.json().data.revision} staleList=409 staleGroup=409 tampered=409 quietRestored=true`
+      );
 
       expect(snapshot.format).toBe('nbot_logical_v1');
       expect(snapshot.archiveVersion).toBe(2);
-      expect(exportedE1?.occurred_at).toBe(FIXED.occurred);
+      expect(exportedE1?.occurred_at).toBe(activeTimes.occurred);
       for (const table of ['code_attention_events', 'code_sessions', 'code_attention_meta',
         'code_questions', 'chat_messages']) {
         for (const row of snapshot.tables[table] ?? []) {
@@ -2831,35 +3243,55 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
     return value;
   }
 
+  const s16IsPostgres = Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL);
+
+  async function withS16Clock<T>(work: () => Promise<T>): Promise<T> {
+    if (s16IsPostgres) return work();
+    // 仅控制 Date：PGlite 内嵌数据库的 clock_timestamp()/NOW() 与 JS Date 共用该受控时间。
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(PGLITE_FIXED_CLOCK));
+    try {
+      return await work();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
   it('S16 逻辑备份跨 DateStyle 保留原时点（独立源 SQL,DMY → 目标 ISO,MDY）', async () => {
-    await runS16RoundTrip(SQL_DMY, ISO_MDY, 'sqldmy-to-isomdy');
+    await withS16Clock(() => runS16RoundTrip(SQL_DMY, ISO_MDY, 'sqldmy-to-isomdy'));
   }, 180_000);
 
   it('S16 反向 DateStyle 与默认 ISO 对照保留原时点', async () => {
-    const storage = await startMemoryWebDav();
-    try {
-      await runS16RoundTrip(ISO_MDY, SQL_DMY, 'isomdy-to-sqldmy', storage);
-      await runS16RoundTrip(ISO_MDY, ISO_MDY, 'isomdy-to-isomdy', storage);
-    } finally {
-      await storage.close();
-    }
-  }, 240_000);
+    await withS16Clock(async () => {
+      const storage = await startMemoryWebDav();
+      try {
+        await runS16RoundTrip(ISO_MDY, SQL_DMY, 'isomdy-to-sqldmy', storage);
+        await runS16RoundTrip(ISO_MDY, ISO_MDY, 'isomdy-to-isomdy', storage);
+      } finally {
+        await storage.close();
+      }
+    });
+  }, 300_000);
 
   it('S16 旧归档无歧义兼容，缺字段/歧义格式/篡改与未来版本固定 422 且不写半份数据', async () => {
-    const target = await createS16App(ISO_MDY, 'target-legacy');
+    for (const targetStyle of [ISO_MDY, SQL_DMY]) {
+    const target = await createS16App(targetStyle, `target-legacy-${targetStyle.replace(/[^A-Za-z]/g, '').toLowerCase()}`);
     try {
-      const setup = await target.bundle.app.inject({
-        method: 'POST', url: '/api/v1/auth/setup-owner',
-        payload: {
-          username: `s16_legacy_${randomUUID().slice(0, 8)}`,
-          displayName: 'S16 Legacy', password: `Test-${randomUUID()}`,
-        },
-      });
-      expect(setup.statusCode, setup.body).toBe(201);
-      const token = setup.json().data.accessToken as string;
-      const ownerId = setup.json().data.user.id as string;
-      const auth = { authorization: `Bearer ${token}` };
       const db = target.bundle.dbContext;
+      const ownerId = randomUUID();
+      // 直接建主人与固定日 10 的创建时间：避免与本片无关的 setup-owner 用户时间序列化在 SQL,DMY 下先于恢复失败。
+      await db.query(
+        `INSERT INTO users
+           (id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at, updated_at)
+         VALUES ($1, $2, 'S16 Legacy', 'test-hash', 'owner', 'active', 1, 'slate', $3::timestamptz, $3::timestamptz)`,
+        [ownerId, `s16_legacy_${randomUUID().slice(0, 8)}`, FIXED.forwardFrom]
+      );
+      await db.query(
+        `INSERT INTO member_profiles (user_id, nickname, updated_at) VALUES ($1, 'S16 Legacy', $2::timestamptz)`,
+        [ownerId, FIXED.forwardFrom]
+      );
+      const token = signAccessToken({ sub: ownerId, role: 'owner', tv: 1 }, S16_JWT_SECRET);
+      const auth = { authorization: `Bearer ${token}` };
       const [userRow] = await db.query<{ token_version: number }>(
         'SELECT token_version FROM users WHERE id = $1', [ownerId]
       );
@@ -3040,6 +3472,111 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       expect(legacyBinding).toEqual({ status: 'success', request_id: legacyRequestId, error_detail: null });
     } finally {
       await target.close();
+    }
+    }
+  }, 300_000);
+
+  it('S16 日>12 与非UTC 的固定待办时间经逻辑恢复与收件箱保持', async () => {
+    const source = await createS16App(ISO_MDY, 'source-day25', { timeZone: S16_SOURCE_TZ });
+    const target = await createS16App(SQL_DMY, 'target-day25', { timeZone: S16_TARGET_TZ });
+    const storage = await startMemoryWebDav();
+    try {
+      const sourceDb = source.bundle.dbContext;
+      const ownerId = randomUUID();
+      await sourceDb.query(
+        `INSERT INTO users
+           (id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at, updated_at)
+         VALUES ($1, $2, 'S16 日25主人', 'test-hash', 'owner', 'active', 1, 'slate', $3::timestamptz, $3::timestamptz)`,
+        [ownerId, `s16_day25_${randomUUID().slice(0, 8)}`, FIXED.forwardFrom]
+      );
+      const token = signAccessToken({ sub: ownerId, role: 'owner', tv: 1 }, S16_JWT_SECRET);
+      const [node] = await sourceDb.query<{ id: string }>(
+        `INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ($1, 'local', 'win32') RETURNING id`,
+        [`s16-day25-node-${randomUUID().slice(0, 8)}`]
+      );
+      const [project] = await sourceDb.query<{ id: string }>(
+        `INSERT INTO authorized_projects (worker_node_id, name, abs_path)
+         VALUES ($1, 'day25', 'C:/day25') RETURNING id`,
+        [node!.id]
+      );
+      const [session] = await sourceDb.query<{ id: string }>(
+        `INSERT INTO code_sessions (project_id, agent_id, title)
+         VALUES ($1, 'codex', 'S16 day25') RETURNING id`,
+        [project!.id]
+      );
+      const day25 = '2025-12-25T08:30:00.001456Z';
+      const day26 = '2025-12-26T09:31:00.002789Z';
+      const questionId = '00000000-0000-4000-8000-0000000000d1';
+      const questionEventId = '00000000-0000-4000-8000-0000000000d2';
+      await sourceDb.query(
+        `INSERT INTO code_attention_owner_state (owner_user_id, quiet, revision)
+         VALUES ($1, FALSE, 1)`,
+        [ownerId]
+      );
+      await sourceDb.query(
+        `INSERT INTO code_questions
+           (id, code_session_id, req_id, title, questions_json, status, created_at)
+         VALUES ($1, $2, 's16-day25-q', 'S16 日25问题', '[]'::jsonb, 'pending', $3::timestamptz)`,
+        [questionId, session!.id, '2025-12-25T08:30:00.001111Z']
+      );
+      await sourceDb.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at, read_at)
+         VALUES ($1, $2, $3, 'question', $4, $5, $6::timestamptz, $7::timestamptz)`,
+        [questionEventId, ownerId, session!.id, `question:${questionId}`, questionId, day25, day26]
+      );
+      await source.bundle.backupService.saveConfig({
+        targetType: 'webdav', endpoint: storage.endpoint, bucket: '', region: 'auto',
+        prefix: 's16-day25-src', accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false,
+      });
+      const run = await source.bundle.backupService.runBackup('manual');
+      expect(run.status).toBe('success');
+      const targetDb = target.bundle.dbContext;
+      const targetOwnerId = randomUUID();
+      await targetDb.query(
+        `INSERT INTO users
+           (id, username, display_name, password_hash, role, status, token_version, avatar_color)
+         VALUES ($1, $2, 'S16 日25旧主人', 'test-hash', 'owner', 'active', 1, 'slate')`,
+        [targetOwnerId, `s16_day25_old_${randomUUID().slice(0, 8)}`]
+      );
+      await target.bundle.backupService.saveConfig({
+        targetType: 'webdav', endpoint: storage.endpoint, bucket: '', region: 'auto',
+        prefix: 's16-day25-target', accessKey: '', secretKey: '', username: 'u', password: 'p',
+        cronExpr: '0 3 * * *', retentionDays: 7, enabled: false,
+      });
+      const restored = await target.bundle.backupService.restoreBackup(run.objectKey!, {
+        requestId: randomUUID(), owner: { sub: targetOwnerId, tokenVersion: 1 },
+      });
+      expect(restored.status).toBe('success');
+      const [row] = await targetDb.query<{ occurred_at: string; read_at: string }>(
+        `SELECT ${canonicalTz('occurred_at')} AS occurred_at, ${canonicalTz('read_at')} AS read_at
+           FROM code_attention_events WHERE id = $1`, [questionEventId]
+      );
+      expect(row).toEqual({ occurred_at: day25, read_at: day26 });
+      const res = await target.bundle.app.inject({
+        url: '/api/v1/code/attention?limit=10',
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      const data = res.json().data;
+      expect(data.pending.map((item: any) => ({
+        id: item.id, occurredAt: item.occurredAt, readAt: item.readAt, ignoredAt: item.ignoredAt,
+      }))).toEqual([{
+        id: questionEventId, occurredAt: '2025-12-25T08:30:00.001Z',
+        readAt: '2025-12-26T09:31:00.002Z', ignoredAt: null,
+      }]);
+      expect(data.counts).toEqual({ unreadCount: 0, pendingCount: 1, ignoredPendingCount: 0 });
+      console.log(
+        `[S16][DAY25] case=day25 source=${JSON.stringify(source.dateStyleShown)}/${JSON.stringify(source.timeZoneShown)} ` +
+        `target=${JSON.stringify(target.dateStyleShown)}/${JSON.stringify(target.timeZoneShown)} ` +
+        `dbOccurredAt=${row!.occurred_at} dbReadAt=${row!.read_at} httpStatus=${res.statusCode} ` +
+        `httpOccurredAt=${data.pending[0]?.occurredAt} httpReadAt=${data.pending[0]?.readAt}`
+      );
+    } finally {
+      await target.close();
+      await source.close();
+      await storage.close();
     }
   }, 180_000);
 });
