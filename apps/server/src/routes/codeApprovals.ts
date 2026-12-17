@@ -129,9 +129,15 @@ function toIso(v: Date | string): string {
 }
 
 function toApprovalDto(row: ApprovalJoinedRow): CodeApprovalDto {
+  if (row.card_class !== 'active' && row.card_class !== 'history') {
+    throw new AppError({
+      statusCode: 500, code: ErrorCode.INTERNAL_ERROR,
+      message: 'Approval cardClass projection missing', userMessage: '审批卡暂时无法读取，请稍后重试',
+    });
+  }
   return {
     id: row.id,
-    cardClass: row.card_class === 'active' ? 'active' : 'history',
+    cardClass: row.card_class,
     ...(row.inactive_reason ? { inactiveReason: row.inactive_reason } : {}),
     codeSessionId: row.code_session_id,
     sessionTitle: row.session_title,

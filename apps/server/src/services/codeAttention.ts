@@ -131,9 +131,51 @@ export async function hasActivePendingQuestion(
   return Boolean(await findActivePendingQuestion(tx, sessionId));
 }
 
+type WaitingStateFacts = {
+  id: string; status: string; archived: boolean; has_active_run: boolean;
+  stop_pending: boolean; stop_recent: boolean; recovery_blocked: boolean;
+  active_approval: boolean; active_question: boolean; active_subagent: boolean;
+};
+
+/** 锁内读取会话真实来源、运行/子任务与停止/恢复事实，避免用过期字段推断等待状态。 */
+const WAITING_STATE_FACTS_SQL = `s.id, s.status,
+  (s.archived_at IS NOT NULL) AS archived,
+  (s.active_run_id IS NOT NULL OR s.active_dispatch_seq IS NOT NULL OR s.active_dispatch_client_msg_id IS NOT NULL) AS has_active_run,
+  (COALESCE(s.dispatch_stop_epoch, 0) <> COALESCE(s.dispatch_stop_ack_epoch, 0)) AS stop_pending,
+  (s.stop_requested_at IS NOT NULL AND s.stop_requested_at > NOW() - INTERVAL '15 seconds') AS stop_recent,
+  (s.recovery_status IN ('pending','recovering','recovery_blocked','recovery_failed','reset_required')) AS recovery_blocked,
+  EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id = s.id AND ${sourceActivitySql('s', 'a')}) AS active_approval,
+  EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id = s.id AND ${sourceActivitySql('s', 'q')}) AS active_question,
+  EXISTS (SELECT 1 FROM code_subagent_runs sr WHERE sr.parent_session_id = s.id
+    AND sr.status IN ('queued','running','waiting_approval','waiting_question')) AS active_subagent`;
+
+function nextWaitingStatus(status: string, facts: WaitingStateFacts): string {
+  if (facts.archived) return status;
+  if (status !== 'waiting_approval' && status !== 'waiting_question') return status;
+  // 存在停止未确认、恢复未完成或在途子任务时保留原等待状态，交由现有安全门处理。
+  if (facts.stop_pending || facts.stop_recent || facts.recovery_blocked || facts.active_subagent) return status;
+  let nextStatus = status;
+  if (status === 'waiting_approval' && !facts.active_approval) {
+    nextStatus = facts.active_question ? 'waiting_question' : 'idle';
+  } else if (status === 'waiting_question' && !facts.active_question) {
+    nextStatus = facts.active_approval ? 'waiting_approval' : 'idle';
+  }
+  if (nextStatus === 'idle' && facts.has_active_run) nextStatus = 'running';
+  return nextStatus;
+}
+
+/** 周期/启动/恢复对账选择需要检查的会话：含仅由失效旧来源遗留的等待状态。 */
+const STALE_WAITING_SELECTION_SQL = `(s.archived_at IS NULL AND (
+  (s.status = 'waiting_approval' AND NOT EXISTS (
+    SELECT 1 FROM code_approvals a WHERE a.code_session_id = s.id AND ${sourceActivitySql('s', 'a')}))
+  OR (s.status = 'waiting_question' AND NOT EXISTS (
+    SELECT 1 FROM code_questions q WHERE q.code_session_id = s.id AND ${sourceActivitySql('s', 'q')}))
+))`;
+
 /**
  * 清除仅由已失效原单留下的 waiting_approval/waiting_question 派生阻塞。
- * 调用方已持有会话行锁；只重算依赖原单的等待状态，保留运行、子任务、恢复与停止限制。
+ * 调用方已持有会话行锁；锁内重验真实来源、运行/子任务、停止与恢复事实，
+ * 仅在没有其他真实事实时纠正状态，保留运行、子任务、恢复与停止限制。
  */
 export async function reconcileStaleWaitingStateTx(
   tx: DbTx,
@@ -144,25 +186,25 @@ export async function reconcileStaleWaitingStateTx(
 ): Promise<string> {
   if (slot.archived_at) return slot.status;
   if (slot.status !== 'waiting_approval' && slot.status !== 'waiting_question') return slot.status;
-  const activeApproval = await hasActivePendingApproval(tx, slot.id);
-  const activeQuestion = await hasActivePendingQuestion(tx, slot.id);
-  let nextStatus = slot.status;
-  if (slot.status === 'waiting_approval' && !activeApproval) {
-    nextStatus = activeQuestion ? 'waiting_question' : 'idle';
-  } else if (slot.status === 'waiting_question' && !activeQuestion) {
-    nextStatus = activeApproval ? 'waiting_approval' : 'idle';
-  }
-  if (nextStatus !== slot.status) {
-    if (nextStatus === 'idle' && (slot.active_run_id || slot.active_dispatch_seq != null)) {
-      nextStatus = 'running';
-    }
+  const [facts] = await tx.query<WaitingStateFacts>(
+    `SELECT ${WAITING_STATE_FACTS_SQL}
+       FROM code_sessions s
+       JOIN authorized_projects p ON p.id = s.project_id
+      WHERE s.id = $1`,
+    [slot.id]
+  );
+  if (!facts) return slot.status;
+  if (slot.status !== facts.status) slot.status = facts.status;
+  if (facts.status !== 'waiting_approval' && facts.status !== 'waiting_question') return facts.status;
+  const nextStatus = nextWaitingStatus(facts.status, facts);
+  if (nextStatus !== facts.status) {
     await tx.query(
       `UPDATE code_sessions SET status = $2, updated_at = NOW() WHERE id = $1 AND status = $3`,
-      [slot.id, nextStatus, slot.status]
+      [slot.id, nextStatus, facts.status]
     );
     slot.status = nextStatus;
   }
-  return nextStatus;
+  return slot.status;
 }
 
 // 查询与更新共用可见性条件。离线项目仍可访问，撤权项目随授权行移除。
@@ -858,9 +900,42 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
     }
   }
 
-  // 升级/对账时清除仅由旧待决原单留下的等待状态，其他运行、子任务、恢复与停止限制保持不变。
-  for (const slot of slots) {
-    if (!slot.archived_at) await reconcileStaleWaitingStateTx(tx, slot);
+  // 升级/对账时集合化清除仅由旧待决原单留下的等待状态；其他运行、子任务、恢复与停止限制保持不变。
+  const waitingSlots = slots.filter((slot) => !slot.archived_at &&
+    (slot.status === 'waiting_approval' || slot.status === 'waiting_question'));
+  if (waitingSlots.length) {
+    const waitingFacts = await tx.query<WaitingStateFacts>(
+      `SELECT ${WAITING_STATE_FACTS_SQL}
+         FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.id = ANY($1::uuid[])`,
+      [waitingSlots.map((slot) => slot.id)]
+    );
+    const factsById = new Map(waitingFacts.map((facts) => [facts.id, facts]));
+    const updates: Array<{ id: string; nextStatus: string; expectedStatus: string }> = [];
+    for (const slot of waitingSlots) {
+      const facts = factsById.get(slot.id);
+      if (!facts) continue;
+      if (slot.status !== facts.status) slot.status = facts.status;
+      if (facts.status !== 'waiting_approval' && facts.status !== 'waiting_question') continue;
+      const nextStatus = nextWaitingStatus(facts.status, facts);
+      if (nextStatus !== facts.status) {
+        updates.push({ id: slot.id, nextStatus, expectedStatus: facts.status });
+        slot.status = nextStatus;
+      }
+    }
+    if (updates.length) {
+      await tx.query(
+        `UPDATE code_sessions s SET status = v.next_status, updated_at = NOW()
+           FROM unnest($1::uuid[], $2::text[], $3::text[]) AS v(id, next_status, expected_status)
+          WHERE s.id = v.id AND s.status = v.expected_status`,
+        [
+          updates.map((update) => update.id),
+          updates.map((update) => update.nextStatus),
+          updates.map((update) => update.expectedStatus),
+        ]
+      );
+    }
   }
 
   const changedRows = [...settled, ...pendingInserted, ...recoveryInserted];
@@ -1132,6 +1207,7 @@ export async function reconcileAttentionForRestore(tx: DbTx): Promise<void> {
             OR (s.status IN ('failed','aborted','interrupted_offline') AND s.updated_at > NOW() - ${ATTENTION_WINDOW_SQL})))
           OR (s.archived_at IS NOT NULL AND s.attention_archived_through_at IS NULL)
           OR EXISTS (SELECT 1 FROM code_attention_events e WHERE e.code_session_id = s.id AND e.settled_at IS NULL)
+          OR ${STALE_WAITING_SELECTION_SQL}
         ) ORDER BY s.id LIMIT $2`,
       [cursor, batchSize]
     );
@@ -1256,6 +1332,7 @@ export class CodeAttentionService {
             OR (s.status IN ('failed','aborted','interrupted_offline') AND s.updated_at > NOW() - ${ATTENTION_WINDOW_SQL})))
           OR (s.archived_at IS NOT NULL AND s.attention_archived_through_at IS NULL)
           OR EXISTS (SELECT 1 FROM code_attention_events e WHERE e.code_session_id = s.id AND e.settled_at IS NULL)
+          OR ${STALE_WAITING_SELECTION_SQL}
         ) ORDER BY s.id LIMIT $2`, [this.reconcileCursor, wanted]);
       if (!sessions.length) { this.reconcileCursor = null; return; }
       const ids = sessions.map(({ id }) => id);

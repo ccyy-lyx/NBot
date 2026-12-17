@@ -358,7 +358,7 @@ interface CodeQuestionRow {
   closed_reason: string | null;
   created_at: Date | string;
   answered_at: Date | string | null;
-  card_class?: 'active' | 'history';
+  card_class: 'active' | 'history';
   inactive_reason?: 'archived' | 'superseded' | 'unavailable' | null;
   source_active?: boolean;
 }
@@ -687,7 +687,13 @@ function toMessageDto(row: CodeMessageRow): CodeMessageDto {
 }
 
 function toQuestionDto(row: CodeQuestionRow): CodeQuestionDto {
-  const cardClass = row.card_class ?? (row.status === 'pending' ? 'active' : 'history');
+  if (row.card_class !== 'active' && row.card_class !== 'history') {
+    throw new AppError({
+      statusCode: 500, code: ErrorCode.INTERNAL_ERROR,
+      message: 'Question cardClass projection missing', userMessage: '提问卡暂时无法读取，请稍后重试',
+    });
+  }
+  const cardClass = row.card_class;
   return {
     id: row.id,
     cardClass,
@@ -788,23 +794,28 @@ export function registerCodeRoutes(
     workerHub.hooks.onQuestionRequested = async (req) => {
     const result = await dbContext.withTransaction(async (tx) => {
     const slot = await lockCodeDispatchSlot(tx, req.sessionId);
-    if (!slot || slot.archived_at || codeStopPending(slot)) return;
-    const existing = await tx.query<CodeQuestionRow>(
-      `SELECT id, code_session_id, req_id, title, questions_json, response_mode,
-              status, answers_json, closed_reason, created_at, answered_at
-       FROM code_questions
-       WHERE code_session_id = $1 AND req_id = $2`,
+    if (!slot || slot.archived_at || codeStopPending(slot) ||
+        !['running', 'waiting_approval', 'waiting_question'].includes(slot.status) ||
+        ['pending', 'recovering', 'recovery_blocked', 'recovery_failed', 'reset_required'].includes(slot.recovery_status ?? '')) return;
+    const loadExisting = () => tx.query<CodeQuestionRow>(
+      `SELECT q.id, q.code_session_id, q.req_id, q.title, q.questions_json, q.response_mode,
+              q.status, q.answers_json, q.closed_reason, q.created_at, q.answered_at,
+              ${sourceCardClassSql('s', 'q')} AS card_class,
+              ${sourceInactiveReasonSql('s', 'q')} AS inactive_reason
+         FROM code_questions q
+         JOIN code_sessions s ON s.id = q.code_session_id
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE q.code_session_id = $1 AND q.req_id = $2`,
       [req.sessionId, req.reqId]
     );
-    let row = existing[0];
+    let row = (await loadExisting())[0];
     if (!row) {
-      const inserted = await tx.query<CodeQuestionRow>(
+      const inserted = await tx.query<{ id: string }>(
         `INSERT INTO code_questions
            (code_session_id, req_id, title, questions_json, response_mode, status)
          VALUES ($1, $2, $3, $4::jsonb, $5, 'pending')
          ON CONFLICT (code_session_id, req_id) DO NOTHING
-         RETURNING id, code_session_id, req_id, title, questions_json, response_mode,
-                   status, answers_json, closed_reason, created_at, answered_at`,
+         RETURNING id`,
         [
           req.sessionId,
           req.reqId,
@@ -813,13 +824,14 @@ export function registerCodeRoutes(
           req.responseMode ?? 'blocking',
         ]
       );
-      row = inserted[0];
-      if (!row) return;
+      if (!inserted[0]) return;
+      row = (await loadExisting())[0];
     }
-    const attention = row.status === 'pending' ? await recordPendingAttention(tx, req.sessionId, 'question', row.id) : undefined;
+    if (!row || row.status !== 'pending' || row.card_class !== 'active') return;
+    const attention = await recordPendingAttention(tx, req.sessionId, 'question', row.id);
     return { row, attention };
     });
-    if (result?.row.status !== 'pending') return;
+    if (!result) return;
     return () => {
       workerHub.publishCodeAttention(result.attention);
       workerHub.broadcastToOwner('code.question.requested', toQuestionDto(result.row) as unknown as Record<string, unknown>);
@@ -4782,7 +4794,9 @@ export function registerCodeRoutes(
           if (!slot) throw missing();
           // 会话锁内用统一活动谓词复核来源；旧 pending 不可回答、不可被关闭伪装成已处理。
           const [row] = await tx.query<CodeQuestionRow>(
-            `SELECT q.*, (${sourceActivitySql('s', 'q')}) AS source_active
+            `SELECT q.*, (${sourceActivitySql('s', 'q')}) AS source_active,
+                    ${sourceCardClassSql('s', 'q')} AS card_class,
+                    ${sourceInactiveReasonSql('s', 'q')} AS inactive_reason
                FROM code_questions q
                JOIN code_sessions s ON s.id = q.code_session_id
               WHERE q.id = $1 AND q.code_session_id = $2
@@ -4823,8 +4837,11 @@ export function registerCodeRoutes(
           await inQuestionSession((tx, slot) => {
             const rejected = err instanceof WorkerRpcRejection;
             if (!rejected && ['running', 'waiting_approval', 'waiting_question'].includes(slot.status)) return Promise.resolve([]);
-            return tx.query(`UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
-              WHERE id = $1 AND status = 'pending' RETURNING id`,
+            return tx.query(`UPDATE code_questions q SET status = 'closed', closed_reason = $2, answered_at = NOW()
+              FROM code_sessions s
+              WHERE q.id = $1 AND q.status = 'pending' AND s.id = q.code_session_id
+                AND ${sourceActivitySql('s', 'q')}
+              RETURNING q.id`,
             [id, rejected ? redactSensitiveText(err.message).slice(0, 1000) : '运行已结束，提问失效']);
           }, 'source_invalid');
           throw err;
@@ -4836,7 +4853,8 @@ export function registerCodeRoutes(
            WHERE q.id = $1 AND q.status = 'pending' AND s.id = q.code_session_id
              AND ${sourceActivitySql('s', 'q')}
            RETURNING q.id, q.code_session_id, q.req_id, q.title, q.questions_json, q.response_mode,
-                     q.status, q.answers_json, q.closed_reason, q.created_at, q.answered_at`,
+                     q.status, q.answers_json, q.closed_reason, q.created_at, q.answered_at,
+                     'history' AS card_class, NULL::text AS inactive_reason`,
           [id, JSON.stringify(body.answers)]
         ), 'source_resolved');
       } finally {

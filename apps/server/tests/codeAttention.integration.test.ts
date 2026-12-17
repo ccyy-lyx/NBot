@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import type { CodeAttentionListDto } from '@nbot/shared';
 import { createApp } from '../src/app.js';
 import { createDbContext, type DbContext } from '../src/db/index.js';
-import { CodeAttentionService, recordRunAttention } from '../src/services/codeAttention.js';
+import { CodeAttentionService, reconcileAttentionForRestore, recordRunAttention } from '../src/services/codeAttention.js';
 import { settleExpiredRecentEventsTx } from '../src/services/codeAttentionGroups.js';
 import { withCodeSessionDispatch } from '../src/services/codeDispatchState.js';
 import type { ClientHub } from '../src/ws/clientHub.js';
@@ -277,7 +277,8 @@ async function makeAttentionFixture(
     await closed;
   };
   return { get db() { return bundle.dbContext; }, get bundle() { return bundle; }, databaseUrl, request, client, familyToken, ownerId, session,
-    activate, send, stream, snapshot, restart, rpc, projectId, disconnectWorker, connectWorker, home, clock };
+    activate, send, stream, snapshot, restart, rpc, projectId, disconnectWorker, connectWorker, home, clock,
+    get workerFrames() { return worker.frames; } };
 }
 
 type AttentionClient = Awaited<ReturnType<Awaited<ReturnType<typeof makeAttentionFixture>>['client']>>;
@@ -3528,3 +3529,497 @@ it('S15/M2-BIZ-11 相邻手动写 PATCH 合并到期：201 可见加 1 忽略越
     }));
   }, { clockIso: s15BaseIso() });
 }, 90_000);
+
+/** S17 第二次限定回修一：旧失效来源支撑的 waiting 状态在启动对账、重启、恢复与离线前纠正。 */
+it('S17 回修一：仅旧失效来源支撑的 waiting 状态在启动对账、重启、恢复与离线前纠正且无虚假中断', async () => withAttentionFixture(async (f) => {
+  const stateOf = async (sessionId: string) => {
+    const res = await f.request('GET', `/api/v1/code/sessions/${sessionId}/state`);
+    expect(res.statusCode, res.body).toBe(200);
+    return res.json().data as {
+      session: { status: string };
+      pendingApprovals: number;
+      pendingQuestions: number;
+      activeRunId: string | null;
+    };
+  };
+  const rowOf = async (sessionId: string) => {
+    const [row] = await f.db.query<{
+      status: string; stop: string; ack: string; recovery_status: string; active_run_id: string | null; messages: number;
+    }>(
+      `SELECT s.status, COALESCE(s.dispatch_stop_epoch, 0)::text AS stop,
+              COALESCE(s.dispatch_stop_ack_epoch, 0)::text AS ack,
+              s.recovery_status, s.active_run_id,
+              (SELECT COUNT(*)::int FROM code_messages m WHERE m.code_session_id = s.id) AS messages
+         FROM code_sessions s WHERE s.id = $1`, [sessionId]
+    );
+    expect(row).toBeDefined();
+    return row!;
+  };
+  const makeStale = async (
+    kind: 'approval' | 'question', timing: 'before' | 'equal', projection: 'none' | 'settled',
+    status = 'waiting_approval'
+  ) => {
+    const sessionId = await f.session();
+    expect((await f.request('POST', `/api/v1/code/sessions/${sessionId}/archive`)).statusCode).toBe(200);
+    expect((await f.request('POST', `/api/v1/code/sessions/${sessionId}/unarchive`)).statusCode).toBe(200);
+    const sourceId = randomUUID();
+    const key = `s17-r2-${kind}-${randomUUID()}`;
+    const at = timing === 'equal'
+      ? 's.attention_archived_through_at'
+      : `s.attention_archived_through_at - INTERVAL '1 hour'`;
+    if (kind === 'approval') {
+      await f.db.query(
+        `INSERT INTO code_approvals (id, code_session_id, worker_req_id, action_type, status, scope, created_at)
+         SELECT $1, s.id, $2, 'file_write', 'pending', 'inside', ${at}
+           FROM code_sessions s WHERE s.id = $3`,
+        [sourceId, key, sessionId]
+      );
+    } else {
+      await f.db.query(
+        `INSERT INTO code_questions (id, code_session_id, req_id, title, questions_json, status, created_at)
+         SELECT $1, s.id, $2, '旧失效提问', '[]'::jsonb, 'pending', ${at}
+           FROM code_sessions s WHERE s.id = $3`,
+        [sourceId, key, sessionId]
+      );
+    }
+    if (projection === 'settled') {
+      await f.db.query(
+        `INSERT INTO code_attention_events
+           (owner_user_id, code_session_id, kind, source_key, source_id, occurred_at, settled_at, settled_reason)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW(), 'archived')`,
+        [f.ownerId, sessionId, kind, `${kind}:${sourceId}`, sourceId]
+      );
+    }
+    await f.db.query(`UPDATE code_sessions SET status = $2 WHERE id = $1`, [sessionId, status]);
+    return { sessionId, kind, timing, projection, sourceId, key, status };
+  };
+
+  const stale = [
+    await makeStale('approval', 'before', 'none'),
+    await makeStale('question', 'equal', 'none'),
+    await makeStale('approval', 'before', 'settled'),
+    await makeStale('question', 'equal', 'settled'),
+  ];
+  const clean = await f.session();
+  const owner = await f.client();
+  const staleIds = stale.map((c) => c.sessionId);
+  const beforeMessages = await f.db.query<{ session_id: string; count: number }>(
+    `SELECT code_session_id::text AS session_id, COUNT(*)::int AS count
+       FROM code_messages WHERE code_session_id = ANY($1::uuid[]) GROUP BY code_session_id`, [staleIds]
+  );
+  const beforeEvents = await f.db.query<{ count: number }>(
+    `SELECT COUNT(*)::int AS count FROM code_attention_events WHERE code_session_id = ANY($1::uuid[])`, [staleIds]
+  );
+  const beforeRevision = (await f.snapshot()).revision;
+
+  for (const c of stale) {
+    const state = await stateOf(c.sessionId);
+    expect(state.session.status).toBe('waiting_approval');
+    expect({ pendingApprovals: state.pendingApprovals, pendingQuestions: state.pendingQuestions })
+      .toEqual({ pendingApprovals: 0, pendingQuestions: 0 });
+    if (c.kind === 'approval') {
+      const list = await f.request('GET', `/api/v1/code/approvals?sessionId=${c.sessionId}`);
+      expect(list.statusCode).toBe(200);
+      expect(list.json().data.items).toEqual([expect.objectContaining({
+        id: c.sourceId, status: 'pending', cardClass: 'history', inactiveReason: 'archived',
+      })]);
+      const exact = await f.request('GET', `/api/v1/code/approvals?sessionId=${c.sessionId}&sourceId=${c.sourceId}`);
+      expect(exact.statusCode).toBe(200);
+      expect(exact.json().data.items).toEqual([]);
+      const active = await f.request('GET', `/api/v1/code/approvals?sessionId=${c.sessionId}&status=pending`);
+      expect(active.json().data.items).toEqual([]);
+    } else {
+      const list = await f.request('GET', `/api/v1/code/sessions/${c.sessionId}/questions`);
+      expect(list.statusCode).toBe(200);
+      expect(list.json().data.items).toEqual([expect.objectContaining({
+        id: c.sourceId, status: 'pending', cardClass: 'history', inactiveReason: 'archived',
+      })]);
+      const exact = await f.request('GET', `/api/v1/code/sessions/${c.sessionId}/questions?sourceId=${c.sourceId}`);
+      expect(exact.statusCode).toBe(200);
+      expect(exact.json().data.items).toEqual([]);
+      const active = await f.request('GET',
+        `/api/v1/code/sessions/${c.sessionId}/questions?sourceId=${c.sourceId}&status=pending`);
+      expect(active.json().data.items).toEqual([]);
+    }
+    const inbox = await f.request('GET', `${attentionUrl}?sessionId=${c.sessionId}`);
+    expect(inbox.statusCode).toBe(200);
+    expect(inbox.json().data).toMatchObject({ counts: { pendingCount: 0 }, pending: [] });
+  }
+  expect((await f.request('GET', '/api/v1/code/status')).json().data.pendingApprovalsCount).toBe(0);
+
+  const framesBeforeReconcile = owner.frames.length;
+  await reconcileAttentionService(f);
+  for (const c of stale) {
+    expect(await stateOf(c.sessionId)).toMatchObject({
+      session: { status: 'idle' }, pendingApprovals: 0, pendingQuestions: 0,
+    });
+    expect(await rowOf(c.sessionId)).toMatchObject({
+      status: 'idle', stop: '0', ack: '0',
+      messages: beforeMessages.find((m) => m.session_id === c.sessionId)?.count ?? 0,
+    });
+  }
+  expect(await rowOf(clean)).toMatchObject({ status: 'idle', stop: '0', ack: '0', messages: 0 });
+  expect((await f.snapshot()).revision).toBe(beforeRevision);
+  expect((await f.db.query<{ count: number }>(
+    `SELECT COUNT(*)::int AS count FROM code_attention_events WHERE code_session_id = ANY($1::uuid[])`, [staleIds]
+  ))[0]!.count).toBe(beforeEvents[0]!.count);
+  expect(owner.frames.slice(framesBeforeReconcile).filter(({ type }) =>
+    type === 'code.attention.changed' || type === 'code.stream' ||
+    type.startsWith('code.approval.') || type.startsWith('code.question.'))).toEqual([]);
+
+  // 重启后仍保持 idle，且没有新增系统消息、未结清事件或虚假停止版本。
+  await f.restart();
+  for (const c of stale) {
+    expect(await stateOf(c.sessionId)).toMatchObject({
+      session: { status: 'idle' }, pendingApprovals: 0, pendingQuestions: 0,
+    });
+    expect(await rowOf(c.sessionId)).toMatchObject({
+      status: 'idle', stop: '0', ack: '0',
+      messages: beforeMessages.find((m) => m.session_id === c.sessionId)?.count ?? 0,
+    });
+  }
+  expect((await f.db.query<{ count: number }>(
+    `SELECT COUNT(*)::int AS count FROM code_attention_events WHERE code_session_id = ANY($1::uuid[])`, [staleIds]
+  ))[0]!.count).toBe(beforeEvents[0]!.count);
+
+  const directId = `s17-r2-direct-${randomUUID()}`;
+  const direct = await f.request('POST', `/api/v1/code/sessions/${stale[0]!.sessionId}/messages`, {
+    content: '重启后直发', clientMsgId: directId,
+  });
+  expect(direct.statusCode, direct.body).toBe(201);
+  await vi.waitFor(() => expect(f.workerFrames.filter(({ type, payload }) =>
+    type === 'code.run_turn' && payload?.clientMsgId === directId)).toHaveLength(1), { timeout: 5000 });
+
+  const queueClientId = `s17-r2-queue-${randomUUID()}`;
+  await f.db.query(
+    `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, position)
+     VALUES ($1, $2, '重启后队列派发', 'auto', 1)`,
+    [stale[1]!.sessionId, queueClientId]
+  );
+  expect(await f.bundle.codeSendDispatcher.dispatchNext(stale[1]!.sessionId)).toBe('dispatched');
+  await vi.waitFor(() => expect(f.workerFrames.filter(({ type, payload }) =>
+    type === 'code.run_turn' && payload?.clientMsgId === queueClientId)).toHaveLength(1), { timeout: 5000 });
+
+  // 恢复对账入口同样在锁内纠正旧等待，不产生版本或事件副作用。
+  const restoreCase = await makeStale('question', 'equal', 'settled');
+  await f.db.withTransaction((tx) => reconcileAttentionForRestore(tx));
+  expect(await stateOf(restoreCase.sessionId)).toMatchObject({
+    session: { status: 'idle' }, pendingApprovals: 0, pendingQuestions: 0,
+  });
+  expect(await rowOf(restoreCase.sessionId)).toMatchObject({ status: 'idle', stop: '0', ack: '0' });
+
+  // 离线接管前同样纠正；只有旧失效来源的等待不得被中断、停止或写入系统消息。
+  const offlineCase = await makeStale('question', 'equal', 'none');
+  const offlineBefore = await rowOf(offlineCase.sessionId);
+  await f.disconnectWorker();
+  await vi.waitFor(async () => expect((await rowOf(offlineCase.sessionId)).status).toBe('idle'), { timeout: 5000 });
+  expect(await stateOf(offlineCase.sessionId)).toMatchObject({
+    session: { status: 'idle' }, pendingApprovals: 0, pendingQuestions: 0,
+  });
+  expect(await rowOf(offlineCase.sessionId)).toEqual({ ...offlineBefore, status: 'idle' });
+  await f.connectWorker();
+
+  // 覆盖 waiting_question 分支：隔离测试库临时放开历史约束以构造该遗留状态，纠正后恢复约束。
+  await f.db.exec('ALTER TABLE code_sessions DROP CONSTRAINT code_sessions_status_check');
+  const questionWait = await makeStale('question', 'equal', 'none', 'waiting_question');
+  const questionRecovery = await makeStale('question', 'before', 'settled', 'waiting_question');
+  await f.db.query(`UPDATE code_sessions SET recovery_status = 'pending' WHERE id = $1`, [questionRecovery.sessionId]);
+  await reconcileAttentionService(f);
+  expect(await stateOf(questionWait.sessionId)).toMatchObject({
+    session: { status: 'idle' }, pendingApprovals: 0, pendingQuestions: 0,
+  });
+  expect(await stateOf(questionRecovery.sessionId)).toMatchObject({ session: { status: 'waiting_question' } });
+  expect((await f.request('POST', `/api/v1/code/sessions/${questionRecovery.sessionId}/messages`, {
+    content: '等待提问且恢复未完成', clientMsgId: `s17-r2-qrec-${randomUUID()}`,
+  })).statusCode).toBe(409);
+  await f.db.query(`UPDATE code_sessions SET recovery_status = 'none' WHERE id = $1`, [questionRecovery.sessionId]);
+  await reconcileAttentionService(f);
+  expect(await stateOf(questionRecovery.sessionId)).toMatchObject({ session: { status: 'idle' } });
+  await f.db.exec(`ALTER TABLE code_sessions ADD CONSTRAINT code_sessions_status_check
+    CHECK (status IN ('idle', 'running', 'waiting_approval', 'waiting_subagent',
+                      'interrupted_offline', 'aborted', 'failed'))`);
+
+  // 安全门：真正有效的新待答仍拦截直发，且零外发。
+  const activeSession = await f.session();
+  const activeTarget = await f.activate(activeSession, '1');
+  const activeQReq = `s17-r2-active-q-${randomUUID()}`;
+  f.send('code.question.requested', { ...activeTarget, reqId: activeQReq, title: '有效新提问', questions: [] });
+  await vi.waitFor(async () => {
+    const rows = await f.db.query<{ id: string }>(
+      `SELECT q.id FROM code_questions q WHERE q.code_session_id = $1 AND q.req_id = $2`, [activeSession, activeQReq]
+    );
+    expect(rows[0]?.id).toBeTruthy();
+  }, { timeout: 5000 });
+  const blockedDirectId = `s17-r2-block-${randomUUID()}`;
+  const blockedDirect = await f.request('POST', `/api/v1/code/sessions/${activeSession}/messages`, {
+    content: '应被拦截', clientMsgId: blockedDirectId,
+  });
+  expect(blockedDirect.statusCode).toBe(409);
+  expect(blockedDirect.json().error.code).toBe('PENDING_QUESTION');
+  expect(f.workerFrames.filter(({ type, payload }) =>
+    type === 'code.run_turn' && payload?.clientMsgId === blockedDirectId)).toHaveLength(0);
+
+  // 安全门：停止未确认与恢复未完成时不得清除等待状态或放开直发。
+  const stopCase = await makeStale('approval', 'before', 'none');
+  await f.db.query(
+    `UPDATE code_sessions SET dispatch_stop_epoch = 1, dispatch_stop_ack_epoch = 0 WHERE id = $1`, [stopCase.sessionId]
+  );
+  await reconcileAttentionService(f);
+  expect(await stateOf(stopCase.sessionId)).toMatchObject({ session: { status: 'waiting_approval' } });
+  expect(await rowOf(stopCase.sessionId)).toMatchObject({ status: 'waiting_approval', stop: '1', ack: '0' });
+  expect((await f.request('POST', `/api/v1/code/sessions/${stopCase.sessionId}/messages`, {
+    content: '停止未确认', clientMsgId: `s17-r2-stop-${randomUUID()}`,
+  })).statusCode).toBe(409);
+
+  const recoveryCase = await makeStale('approval', 'before', 'none');
+  await f.db.query(`UPDATE code_sessions SET recovery_status = 'pending' WHERE id = $1`, [recoveryCase.sessionId]);
+  await reconcileAttentionService(f);
+  expect(await stateOf(recoveryCase.sessionId)).toMatchObject({ session: { status: 'waiting_approval' } });
+  expect(await rowOf(recoveryCase.sessionId)).toMatchObject({ status: 'waiting_approval', recovery_status: 'pending' });
+  expect((await f.request('POST', `/api/v1/code/sessions/${recoveryCase.sessionId}/messages`, {
+    content: '恢复未完成', clientMsgId: `s17-r2-rec-${randomUUID()}`,
+  })).statusCode).toBe(409);
+
+  // 安全门：有在途运行/子任务时保留真实运行事实；无主真实运行仍由既有 Worker 上线对账承接。
+  const runCase = await makeStale('approval', 'before', 'none');
+  await f.activate(runCase.sessionId, '1');
+  await f.db.query(`UPDATE code_sessions SET status = 'waiting_approval' WHERE id = $1`, [runCase.sessionId]);
+  await reconcileAttentionService(f);
+  expect(await stateOf(runCase.sessionId)).toMatchObject({ session: { status: 'running' } });
+  const subSession = await f.session();
+  await f.db.query(`UPDATE code_sessions SET status = 'waiting_subagent' WHERE id = $1`, [subSession]);
+  await reconcileAttentionService(f);
+  expect(await stateOf(subSession)).toMatchObject({ session: { status: 'waiting_subagent' } });
+
+  const ownerless = await f.session();
+  const ownerlessRunId = randomUUID();
+  const [workerNode] = await f.db.query<{ worker_node_id: string }>(
+    `SELECT p.worker_node_id FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id WHERE s.id = $1`,
+    [ownerless]
+  );
+  await f.db.query(
+    `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, status, dispatch_seq)
+     VALUES ($1, $2, $3, 'running', NULL)`,
+    [ownerless, workerNode!.worker_node_id, ownerlessRunId]
+  );
+  await f.db.query(
+    `UPDATE code_sessions SET status = 'running', active_run_id = $2,
+            active_dispatch_client_msg_id = NULL, active_dispatch_seq = NULL WHERE id = $1`,
+    [ownerless, ownerlessRunId]
+  );
+  await f.restart();
+  expect(await rowOf(ownerless)).toMatchObject({ status: 'running', stop: '0', ack: '0' });
+
+  // 批量对账：25 个旧等待会话在固定批次内集合化纠正，不按会话增加查询。
+  const [projectRow] = await f.db.query<{ project_id: string }>(
+    `SELECT project_id FROM code_sessions WHERE id = $1`, [clean]
+  );
+  const batchIds: string[] = [];
+  for (let index = 0; index < 25; index += 1) {
+    const id = randomUUID();
+    batchIds.push(id);
+    await f.db.query(
+      `INSERT INTO code_sessions (id, project_id, agent_id, title, status, attention_archived_through_at)
+       VALUES ($1, $2, 'codex', $3, 'waiting_approval', NOW())`,
+      [id, projectRow!.project_id, `s17-r2-batch-${index}`]
+    );
+    await f.db.query(
+      `INSERT INTO code_approvals (code_session_id, worker_req_id, action_type, status, created_at)
+       VALUES ($1, $2, 'file_write', 'pending', NOW() - INTERVAL '1 hour')`,
+      [id, `s17-r2-batch-${randomUUID()}`]
+    );
+  }
+  const sqlLog: string[] = [];
+  const originalTransaction = f.db.withTransaction.bind(f.db);
+  const spy = vi.spyOn(f.db, 'withTransaction').mockImplementation(function wrapped(workTx) {
+    return originalTransaction((tx) => workTx({
+      ...tx,
+      query: async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+        sqlLog.push(sql);
+        return tx.query<R>(sql, params);
+      },
+    }));
+  });
+  try {
+    await reconcileAttentionService(f);
+  } finally {
+    spy.mockRestore();
+  }
+  const batchRows = await f.db.query<{ status: string }>(
+    `SELECT status FROM code_sessions WHERE id = ANY($1::uuid[])`, [batchIds]
+  );
+  expect(batchRows).toHaveLength(25);
+  expect(batchRows.every((row) => row.status === 'idle')).toBe(true);
+  expect(sqlLog.length).toBeLessThan(40);
+  console.log('[S17-R2][STALE-WAIT]', JSON.stringify({
+    staleCases: stale.length, batchSessions: batchIds.length, batchSqlStatements: sqlLog.length,
+    batchStatuses: [...new Set(batchRows.map((row) => row.status))],
+  }));
+}), 240_000);
+
+/** S17 第二次限定回修二：有效当轮身份持旧来源键不得复活旧原单；真实新请求与同轮合法操作照常。 */
+it('S17 回修二：有效当轮身份持旧来源键的提问/撤回不复活旧原单，真实新请求与同轮合法操作照常', async () => withAttentionFixture(async (f) => {
+  const sessionId = await f.session();
+  const oldApprovalId = randomUUID();
+  const oldQuestionId = randomUUID();
+  const oldApprovalReq = `s17-r2-old-apv-${randomUUID()}`;
+  const oldQuestionReq = `s17-r2-old-q-${randomUUID()}`;
+  const oldQuestionTitle = '归档前旧问题内容';
+  const oldApprovalCmd = 'echo old-approval';
+  await f.db.query(
+    `INSERT INTO code_approvals (id, code_session_id, worker_req_id, action_type, command_text, status, scope, created_at)
+     VALUES ($1, $2, $3, 'terminal_exec', $4, 'pending', 'inside', NOW() - INTERVAL '2 hours')`,
+    [oldApprovalId, sessionId, oldApprovalReq, oldApprovalCmd]
+  );
+  await f.db.query(
+    `INSERT INTO code_questions (id, code_session_id, req_id, title, questions_json, status, created_at)
+     VALUES ($1, $2, $3, $4, '[]'::jsonb, 'pending', NOW() - INTERVAL '2 hours')`,
+    [oldQuestionId, sessionId, oldQuestionReq, oldQuestionTitle]
+  );
+  expect((await f.request('POST', `/api/v1/code/sessions/${sessionId}/archive`)).statusCode).toBe(200);
+  expect((await f.request('POST', `/api/v1/code/sessions/${sessionId}/unarchive`)).statusCode).toBe(200);
+  const current = await f.activate(sessionId, '2');
+  const owner = await f.client();
+  const oldRound = { sessionId, clientMsgId: randomUUID(), runId: randomUUID(), dispatchSeq: '1' };
+  const oldApprovalBefore = (await f.db.query<Record<string, unknown>>(
+    `SELECT status, command_text, closed_reason, delivery_status, decided_at
+       FROM code_approvals WHERE id = $1`, [oldApprovalId]
+  ))[0];
+  const oldQuestionBefore = (await f.db.query<Record<string, unknown>>(
+    `SELECT status, title, req_id, answers_json, closed_reason, answered_at
+       FROM code_questions WHERE id = $1`, [oldQuestionId]
+  ))[0];
+  const revisionBefore = (await f.snapshot()).revision;
+  const ownerStart = owner.frames.length;
+
+  // 旧轮身份帧已被现有轮次门禁丢弃。
+  f.send('code.question.requested', {
+    ...oldRound, reqId: oldQuestionReq, title: '旧轮重放提问', questions: [],
+  });
+  f.send('code.approval.withdrawn', { ...oldRound, workerReqId: oldApprovalReq, reason: '旧轮撤回' });
+  const sentinelOneReq = `s17-r2-sentinel1-${randomUUID()}`;
+  f.send('code.question.requested', {
+    ...current, reqId: sentinelOneReq, title: '旧轮组顺序哨兵', questions: [],
+  });
+  const sentinelOne = await vi.waitFor(() => {
+    const frame = owner.frames.slice(ownerStart).find(({ type, payload }) =>
+      type === 'code.question.requested' && payload?.reqId === sentinelOneReq);
+    expect(frame).toBeDefined();
+    return frame!;
+  }, { timeout: 5000 });
+  expect(sentinelOne.payload).toMatchObject({
+    reqId: sentinelOneReq, title: '旧轮组顺序哨兵', status: 'pending', cardClass: 'active',
+  });
+  expect((await f.snapshot()).revision).toBe((BigInt(revisionBefore) + 1n).toString());
+
+  // 有效当轮身份引用截止点前的旧 reqId / workerReqId：不得改写、广播、提醒或推进版本。
+  f.send('code.question.requested', {
+    ...current, reqId: oldQuestionReq, title: '当前轮冒充旧提问', questions: [],
+  });
+  f.send('code.approval.withdrawn', { ...current, workerReqId: oldApprovalReq, reason: '当前轮撤回旧审批' });
+  const sentinelTwoReq = `s17-r2-sentinel2-${randomUUID()}`;
+  f.send('code.question.requested', {
+    ...current, reqId: sentinelTwoReq, title: '当轮组顺序哨兵', questions: [{ id: 'q1', title: '新选择', options: [] }],
+  });
+  const sentinelTwo = await vi.waitFor(() => {
+    const frame = owner.frames.slice(ownerStart).find(({ type, payload }) =>
+      type === 'code.question.requested' && payload?.reqId === sentinelTwoReq);
+    expect(frame).toBeDefined();
+    return frame!;
+  }, { timeout: 5000 });
+  expect(sentinelTwo.payload).toMatchObject({
+    reqId: sentinelTwoReq, title: '当轮组顺序哨兵', status: 'pending', cardClass: 'active',
+  });
+  expect(sentinelTwo.payload?.inactiveReason).toBeUndefined();
+  expect((await f.snapshot()).revision).toBe((BigInt(revisionBefore) + 2n).toString());
+
+  const oldOwnerFrames = owner.frames.slice(ownerStart).filter(({ type, payload }) =>
+    (type === 'code.question.requested' && (
+      payload?.reqId === oldQuestionReq ||
+      payload?.title === oldQuestionTitle ||
+      payload?.title === '当前轮冒充旧提问' ||
+      payload?.title === '旧轮重放提问'
+    )) ||
+    (type === 'code.approval.resolved' && payload?.approvalId === oldApprovalId));
+  expect(oldOwnerFrames).toEqual([]);
+  expect((await f.db.query<Record<string, unknown>>(
+    `SELECT status, command_text, closed_reason, delivery_status, decided_at
+       FROM code_approvals WHERE id = $1`, [oldApprovalId]
+  ))[0]).toEqual(oldApprovalBefore);
+  expect((await f.db.query<Record<string, unknown>>(
+    `SELECT status, title, req_id, answers_json, closed_reason, answered_at
+       FROM code_questions WHERE id = $1`, [oldQuestionId]
+  ))[0]).toEqual(oldQuestionBefore);
+
+  const oldQuestionRead = await f.request('GET', `/api/v1/code/sessions/${sessionId}/questions`);
+  expect(oldQuestionRead.statusCode).toBe(200);
+  expect(oldQuestionRead.json().data.items).toEqual(expect.arrayContaining([expect.objectContaining({
+    id: oldQuestionId, reqId: oldQuestionReq, title: oldQuestionTitle,
+    status: 'pending', cardClass: 'history', inactiveReason: 'archived',
+  })]));
+  expect((await f.request('GET',
+    `/api/v1/code/sessions/${sessionId}/questions?sourceId=${oldQuestionId}`
+  )).json().data.items).toEqual([]);
+  expect((await f.request('GET',
+    `/api/v1/code/sessions/${sessionId}/questions?sourceId=${oldQuestionId}&status=pending`
+  )).json().data.items).toEqual([]);
+  const oldApprovalRead = await f.request('GET', `/api/v1/code/approvals?sessionId=${sessionId}`);
+  expect(oldApprovalRead.statusCode).toBe(200);
+  expect(oldApprovalRead.json().data.items).toEqual(expect.arrayContaining([expect.objectContaining({
+    id: oldApprovalId, status: 'pending', cardClass: 'history', inactiveReason: 'archived',
+  })]));
+  expect((await f.request('GET',
+    `/api/v1/code/approvals?sessionId=${sessionId}&sourceId=${oldApprovalId}`
+  )).json().data.items).toEqual([]);
+  expect((await f.request('GET',
+    `/api/v1/code/approvals?sessionId=${sessionId}&sourceId=${oldApprovalId}&status=pending`
+  )).json().data.items).toEqual([]);
+  const inbox = await f.snapshot();
+  expect(inbox.pending.map(({ sourceId }) => sourceId).sort()).toEqual(
+    [sentinelOne.payload!.id, sentinelTwo.payload!.id].map(String).sort()
+  );
+  expect(inbox.counts.pendingCount).toBe(2);
+
+  // 真实新提问可回答，响应显式 history。
+  f.rpc.set('code.answer_question', () => ({}));
+  const answer = await f.request('POST', `/api/v1/code/questions/${String(sentinelTwo.payload!.id)}/answer`, {
+    answers: [{ questionId: 'q1', text: '新回答' }],
+  });
+  expect(answer.statusCode, answer.body).toBe(200);
+  expect(answer.json().data).toMatchObject({
+    id: sentinelTwo.payload!.id, status: 'answered', cardClass: 'history',
+  });
+
+  // 同轮真实新审批可正常撤回并广播；旧审批仍保持真实 pending。
+  const newApprovalReq = `s17-r2-new-apv-${randomUUID()}`;
+  f.send('code.approval.requested', {
+    ...current, workerReqId: newApprovalReq, actionType: 'terminal_exec', commandText: 'echo new-approval',
+  });
+  const newApproval = await vi.waitFor(async () => {
+    const rows = await f.db.query<{ id: string; status: string }>(
+      `SELECT id, status FROM code_approvals WHERE code_session_id = $1 AND worker_req_id = $2`,
+      [sessionId, newApprovalReq]
+    );
+    expect(rows[0]).toBeDefined();
+    return rows[0]!;
+  }, { timeout: 5000 });
+  const ownerBeforeWithdraw = owner.frames.length;
+  f.send('code.approval.withdrawn', { ...current, workerReqId: newApprovalReq, reason: '同轮合法撤回' });
+  await vi.waitFor(async () => {
+    const [row] = await f.db.query<{ status: string }>(
+      `SELECT status FROM code_approvals WHERE id = $1`, [newApproval.id]
+    );
+    expect(row?.status).toBe('withdrawn');
+  }, { timeout: 5000 });
+  await vi.waitFor(() => expect(owner.frames.slice(ownerBeforeWithdraw).filter(({ type, payload }) =>
+    type === 'code.approval.resolved' &&
+    payload?.approvalId === newApproval.id && payload?.status === 'withdrawn')).toHaveLength(1), { timeout: 5000 });
+  expect(await f.db.query<{ status: string }>(
+    `SELECT status FROM code_approvals WHERE id = $1`, [oldApprovalId]
+  )).toEqual([{ status: 'pending' }]);
+  console.log('[S17-R2][OLD-SOURCE-KEYS]', JSON.stringify({
+    oldQuestionId, oldApprovalId, sentinelOneId: sentinelOne.payload!.id, sentinelTwoId: sentinelTwo.payload!.id,
+    newApprovalId: newApproval.id, revisionBefore, revisionAfter: (await f.snapshot()).revision,
+    oldOwnerFrames: oldOwnerFrames.length,
+  }));
+}), 120_000);

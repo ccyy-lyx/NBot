@@ -9,7 +9,8 @@
 import crypto from 'node:crypto';
 import {
   invalidatePendingAttentionSources, projectRootCompletion, publishAttentionChange,
-  recordRunAttention, resolveRunAttention, settlePendingAttention, withAttentionWriteBatch, type AttentionChange,
+  reconcileStaleWaitingStateTx, recordRunAttention, resolveRunAttention, settlePendingAttention, sourceActivitySql,
+  withAttentionWriteBatch, type AttentionChange,
 } from '../services/codeAttention.js';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
@@ -1539,7 +1540,10 @@ export class WorkerHub {
     for (const { id } of historical) {
       const attention = await withCodeSessionDispatch(this.dbContext, id, () => this.dbContext.withTransaction(async (tx) => {
         const slot = await this.lockDispatchSession(tx, id, socket);
-        if (!slot || slot.active_dispatch_client_msg_id || !ACTIVE_CODE_STATUSES.has(slot.status)) return;
+        if (!slot || slot.active_dispatch_client_msg_id) return;
+        // 先按锁内真实来源/运行事实纠正仅由旧失效原单遗留的等待状态，再决定是否中断。
+        await reconcileStaleWaitingStateTx(tx, slot);
+        if (!ACTIVE_CODE_STATUSES.has(slot.status)) return;
         const run = slot.active_run_id ? await this.lockDispatchRun(tx, id, slot.active_run_id) : undefined;
         if (run && ACTIVE_CODE_STATUSES.has(run.status) && !stopping(slot) && !slot.legacy_dispatch_fenced_at &&
             !RECOVERY_BLOCKED_STATUSES.has(slot.recovery_status ?? '') &&
@@ -1846,8 +1850,10 @@ export class WorkerHub {
       for (const row of interrupted) {
         const result = await withCodeSessionDispatch(this.dbContext, row.id, () => this.dbContext.withTransaction(async (tx) => {
           const slot = await lockCodeDispatchSlot(tx, row.id);
-          if (this.socket || !slot || slot.worker_node_id !== offlineNodeId || slot.archived_at ||
-              (!ACTIVE_CODE_STATUSES.has(slot.status) && slot.status !== 'waiting_subagent')) return null;
+          if (this.socket || !slot || slot.worker_node_id !== offlineNodeId || slot.archived_at) return null;
+          // 离线接管前先在锁内重验来源与运行事实；仅由旧失效原单支撑的等待不应被虚假中断或加停止版本。
+          await reconcileStaleWaitingStateTx(tx, slot);
+          if (!ACTIVE_CODE_STATUSES.has(slot.status) && slot.status !== 'waiting_subagent') return null;
           const stopEpoch = stopping(slot) ? codeStopEpoch(slot) : String(BigInt(codeStopEpoch(slot)) + 1n);
           const stopRunId = slot.dispatch_stop_run_id ?? slot.active_run_id;
           await closeActiveCodeDispatch(tx, row.id, 'interrupted');
@@ -3481,12 +3487,17 @@ export class WorkerHub {
         : '工具调用已撤回';
     // 撤回与紧随其后的轮次终态按会话入队，避免查询审批时终态先关闭活动槽。
     const result = await this.withCurrentCodeFrame(sessionId, payload, socket, () => this.dbContext.withTransaction(async (tx) => {
-      await lockCodeDispatchSlot(tx, sessionId);
-      const rows = await tx.query<{ id: string; code_session_id: string }>(`UPDATE code_approvals
+      const slot = await lockCodeDispatchSlot(tx, sessionId);
+      if (!slot || slot.archived_at) return { rows: [], attention: undefined };
+      // 有效当轮身份也必须匹配统一原单资格；截止点前旧 pending 保持真实状态且不广播。
+      const rows = await tx.query<{ id: string; code_session_id: string }>(`UPDATE code_approvals a
           SET status = 'withdrawn', delivery_status = 'received',
               closed_reason = $3, received_at = NOW(), decided_at = NOW()
-        WHERE worker_req_id = $1 AND code_session_id = $2 AND status = 'pending'
-        RETURNING id, code_session_id`,
+        FROM code_sessions s
+        JOIN authorized_projects p ON p.id = s.project_id
+        WHERE a.worker_req_id = $1 AND a.code_session_id = $2 AND s.id = a.code_session_id
+          AND ${sourceActivitySql('s', 'a')}
+        RETURNING a.id, a.code_session_id`,
         [workerReqId, sessionId, reason]);
       const attention = await settlePendingAttention(tx, sessionId, { approvalIds: rows.map(({ id }) => id) }, 'source_invalid');
       return { rows, attention };
