@@ -80,8 +80,17 @@ export type ProjectionWriteHint =
       recomputeExpiry: boolean;
       nowText?: string;
       candidateDeadlines?: string[];
+      /** 仅结清/归档既有来源且只处理已存在分组的分区；没有旧组的分区无需重写，避免历史空分区逐项写查询。 */
+      settlementOnly?: boolean;
     }
-  | { kind: 'visibility'; sessionIds: string[] };
+  | {
+      kind: 'visibility';
+      sessionIds: string[];
+      /** 与可见性失效同事务合并的到期分区；仅在当前分类清理后统一推进一次账号版本。 */
+      expirySpans?: PartitionChangeSpan[];
+      expiryNowText?: string;
+      expirySettlementOnly?: boolean;
+    };
 
 /** 单批派生分组写入完成后的批次信息；恢复测试接缝按批触发。 */
 export interface ProjectionGroupBatch {
@@ -103,6 +112,10 @@ export interface ExpiredSettlement {
   ownerId: string;
   nowText: string;
   settledCount: number;
+  /** 本次锁前结清的来源 ID（上限 101 条），用于同版失效帧的 affectedIds。 */
+  settledIds: string[];
+  /** 内部合并的到期会话/类别分区键：不进入 DTO、错误正文或实时帧字段。 */
+  expiredPartitionKeys: string[];
   /** 受影响分区超过固定上限时转全量有界重建，调用方不再逐分区重算。 */
   overflow: boolean;
   /** 仅包含未忽略（曾属于分组）的到期事件，按分区给出最早与最晚变更位置。 */
@@ -259,13 +272,10 @@ export async function settleExpiredRecentEventsTx(
   ownerId: string,
   nowTextInput?: string
 ): Promise<ExpiredSettlement> {
-  let nowText = nowTextInput;
-  if (!nowText) {
-    const [clock] = await tx.query<{ now_text: string }>('SELECT clock_timestamp()::text AS now_text');
-    nowText = clock!.now_text;
-  }
   const rows = await tx.query<{
     settled_count: number;
+    settled_ids: string[] | null;
+    now_text: string;
     session_id: string | null;
     kind: string | null;
     min_id: string | null;
@@ -275,15 +285,29 @@ export async function settleExpiredRecentEventsTx(
     max_at: string | null;
     max_us: string | null;
   }>(
-    `WITH settled AS (
-       UPDATE code_attention_events
-       SET settled_at = $2::timestamptz, settled_reason = 'expired'
-       WHERE owner_user_id = $1 AND settled_at IS NULL
-         AND kind IN ${RECENT_KIND_SQL}
-         AND occurred_at <= $2::timestamptz - ${ATTENTION_WINDOW_SQL}
-       RETURNING id, code_session_id, kind, occurred_at, ignored_at
+    `WITH clock AS (SELECT COALESCE($2::timestamptz, clock_timestamp()) AS now_at),
+     expired AS (
+       SELECT e.id FROM code_attention_events e, clock
+       WHERE e.owner_user_id = $1 AND e.settled_at IS NULL
+         AND e.kind IN ${RECENT_KIND_SQL}
+         AND e.occurred_at <= clock.now_at - ${ATTENTION_WINDOW_SQL}
      ),
-     summary AS (SELECT COUNT(*)::int AS settled_count FROM settled),
+     settled AS (
+       UPDATE code_attention_events e
+       SET settled_at = clock.now_at, settled_reason = 'expired'
+       FROM clock, expired x
+       WHERE e.id = x.id AND e.settled_at IS NULL
+       RETURNING e.id, e.code_session_id, e.kind, e.occurred_at, e.ignored_at
+     ),
+     summary AS (
+       SELECT COUNT(*)::int AS settled_count,
+         COALESCE(ARRAY(SELECT id::text FROM settled ORDER BY occurred_at, id LIMIT 101), ARRAY[]::text[]) AS settled_ids
+       FROM settled
+     ),
+     all_partitions AS (
+       SELECT DISTINCT code_session_id, kind FROM settled
+       ORDER BY code_session_id, kind LIMIT ${MAX_INCREMENTAL_PARTITIONS + 1}
+     ),
      min_pos AS (
        SELECT DISTINCT ON (code_session_id, kind) code_session_id, kind, id, occurred_at
        FROM settled WHERE ignored_at IS NULL
@@ -295,26 +319,34 @@ export async function settleExpiredRecentEventsTx(
        ORDER BY code_session_id, kind, occurred_at DESC, id DESC
      ),
      per_partition AS (
-       SELECT min_pos.code_session_id, min_pos.kind,
+       SELECT p.code_session_id, p.kind,
          min_pos.id AS min_id, min_pos.occurred_at AS min_at,
          FLOOR(EXTRACT(EPOCH FROM min_pos.occurred_at) * 1000000)::bigint::text AS min_us,
          max_pos.id AS max_id, max_pos.occurred_at AS max_at,
          FLOOR(EXTRACT(EPOCH FROM max_pos.occurred_at) * 1000000)::bigint::text AS max_us
-       FROM min_pos
-       JOIN max_pos ON max_pos.code_session_id = min_pos.code_session_id AND max_pos.kind = min_pos.kind
-       ORDER BY min_pos.code_session_id, min_pos.kind
-       LIMIT ${MAX_INCREMENTAL_PARTITIONS + 1}
+       FROM all_partitions p
+       LEFT JOIN min_pos ON min_pos.code_session_id = p.code_session_id AND min_pos.kind = p.kind
+       LEFT JOIN max_pos ON max_pos.code_session_id = p.code_session_id AND max_pos.kind = p.kind
+       ORDER BY p.code_session_id, p.kind
      )
-     SELECT s.settled_count, p.code_session_id::text AS session_id, p.kind,
+     SELECT s.settled_count, s.settled_ids, c.now_at::text AS now_text,
+       p.code_session_id::text AS session_id, p.kind,
        p.min_id::text AS min_id, p.min_at::text AS min_at, p.min_us,
        p.max_id::text AS max_id, p.max_at::text AS max_at, p.max_us
-     FROM summary s LEFT JOIN per_partition p ON TRUE`,
-    [ownerId, nowText]
+     FROM summary s CROSS JOIN clock c LEFT JOIN per_partition p ON TRUE
+     ORDER BY p.code_session_id, p.kind`,
+    [ownerId, nowTextInput ?? null]
   );
-  const settledCount = Number(rows[0]?.settled_count ?? 0);
+  const first = rows[0];
+  const settledCount = Number(first?.settled_count ?? 0);
+  const nowText = first?.now_text ?? nowTextInput ?? '';
+  const settledIds = first?.settled_ids ?? [];
+  const expiredPartitionKeys: string[] = [];
   const spans: PartitionChangeSpan[] = [];
   for (const row of rows) {
-    if (!row.session_id || !row.kind || !row.min_id || !row.min_at || !row.min_us ||
+    if (!row.session_id || !row.kind) continue;
+    expiredPartitionKeys.push(`${row.session_id}:${row.kind}`);
+    if (!row.min_id || !row.min_at || !row.min_us ||
         !row.max_id || !row.max_at || !row.max_us) continue;
     if (!RECENT_KINDS.includes(row.kind as RecentKind)) continue;
     spans.push({
@@ -327,6 +359,8 @@ export async function settleExpiredRecentEventsTx(
     ownerId,
     nowText,
     settledCount,
+    settledIds,
+    expiredPartitionKeys,
     overflow: spans.length > MAX_INCREMENTAL_PARTITIONS,
     spans: spans.length > MAX_INCREMENTAL_PARTITIONS ? [] : spans,
   };
@@ -805,6 +839,30 @@ async function tryIncrementalRecentAppend(
   return true;
 }
 
+/** 过滤出当前代确实存在旧分组行的分区；仅结清既有来源时，无旧组分区无需逐项重写。 */
+async function existingGroupSpans(
+  tx: DbTx,
+  ownerId: string,
+  generation: string,
+  spans: PartitionChangeSpan[]
+): Promise<PartitionChangeSpan[]> {
+  const merged = mergePartitionSpans(spans);
+  if (!merged.length) return [];
+  const rows = await tx.query<{ session_id: string; kind: string }>(
+    `SELECT DISTINCT code_session_id::text AS session_id, kind
+     FROM code_attention_recent_groups
+     WHERE owner_user_id = $1 AND generation = $2::bigint
+       AND EXISTS (
+         SELECT 1 FROM unnest($3::uuid[], $4::varchar[]) AS u(session_id, kind)
+         WHERE u.session_id = code_attention_recent_groups.code_session_id
+           AND u.kind = code_attention_recent_groups.kind
+       )`,
+    [ownerId, generation, merged.map((span) => span.sessionId), merged.map((span) => span.kind)]
+  );
+  const keys = new Set(rows.map((row) => `${row.session_id}:${row.kind}`));
+  return merged.filter((span) => keys.has(`${span.sessionId}:${span.kind}`));
+}
+
 async function applyPartitionHintToCleanMeta(
   tx: DbTx,
   ownerId: string,
@@ -813,7 +871,10 @@ async function applyPartitionHintToCleanMeta(
   hint: Extract<ProjectionWriteHint, { kind: 'partitions' }>
 ): Promise<boolean> {
   const nowText = hint.nowText ?? meta.nowText;
-  const spans = mergePartitionSpans(hint.spans);
+  const mergedSpans = mergePartitionSpans(hint.spans);
+  const spans = hint.settlementOnly
+    ? await existingGroupSpans(tx, ownerId, meta.generation, mergedSpans)
+    : mergedSpans;
   let deltaUnread = 0n;
   for (const span of spans) {
     deltaUnread += await recomputePartitionTx(tx, ownerId, meta.generation, nowText, span);
@@ -853,13 +914,24 @@ async function applyVisibilityHintToCleanMeta(
   ownerId: string,
   newRevision: string,
   meta: MetaWriteState,
-  sessionIds: string[]
+  hint: Extract<ProjectionWriteHint, { kind: 'visibility' }>
 ): Promise<boolean> {
-  const ids = [...new Set(sessionIds)].filter(Boolean).sort();
+  const ids = [...new Set(hint.sessionIds)].filter(Boolean).sort();
+  const nowText = hint.expiryNowText ?? meta.nowText;
+  const expirySpans = hint.expirySpans?.length
+    ? (hint.expirySettlementOnly
+      ? await existingGroupSpans(tx, ownerId, meta.generation, hint.expirySpans)
+      : mergePartitionSpans(hint.expirySpans))
+    : [];
+  let newUnread = BigInt(meta.recentUnreadCount);
+  // 先按到期分区移除旧组并扣减其未读，再清理本次可见性受影响会话，避免 A 到期被只清 B 的扣减掩盖。
+  for (const span of expirySpans) {
+    newUnread += await recomputePartitionTx(tx, ownerId, meta.generation, nowText, span);
+  }
   const deletedUnread = await deleteVisibilityGroupsTx(tx, ownerId, ids, null);
-  let newUnread = BigInt(meta.recentUnreadCount) - deletedUnread;
+  newUnread -= deletedUnread;
   if (newUnread < 0n) newUnread = 0n;
-  const summary = await computeOwnerValidUntil(tx, ownerId, meta.nowText);
+  const summary = await computeOwnerValidUntil(tx, ownerId, nowText);
   await tx.query(
     `UPDATE code_attention_group_cache_meta
      SET source_revision = $2::bigint,
@@ -909,7 +981,7 @@ async function applyProjectionHintToCleanMeta(
   if (hint.kind === 'partitions') {
     return applyPartitionHintToCleanMeta(tx, ownerId, newRevision, meta, hint);
   }
-  return applyVisibilityHintToCleanMeta(tx, ownerId, newRevision, meta, hint.sessionIds);
+  return applyVisibilityHintToCleanMeta(tx, ownerId, newRevision, meta, hint);
 }
 
 /** 锁内全量重建：源行、旧分组清理与新分组写入均固定批次按键推进，内存只保留当前批与当前组。 */
@@ -1223,6 +1295,7 @@ export async function refreshOwnerProjectionTx(
     };
     const applied = await applyPartitionHintToCleanMeta(tx, ownerId, stateRevision, meta, {
       kind: 'partitions', spans: expiry.spans, recomputeExpiry: true, nowText: expiry.nowText,
+      settlementOnly: true,
     });
     if (applied) {
       const updatedMeta = await readProjectionMeta(tx, ownerId, stateRevision);

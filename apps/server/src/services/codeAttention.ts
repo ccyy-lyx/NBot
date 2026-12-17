@@ -23,6 +23,7 @@ import {
   settleExpiredRecentEventsTx,
   singlePositionSpan,
   touchProjectionAfterWrite,
+  type ExpiredSettlement,
   type FreshProjectionContext,
   type PartitionChangeSpan,
   type ProjectionWriteHint,
@@ -118,6 +119,7 @@ function mergeProjectionWriteHints(hints: ProjectionWriteHint[]): ProjectionWrit
   const spans: PartitionChangeSpan[] = [];
   let recomputeExpiry = false;
   let nowText: string | undefined;
+  let settlementOnly = true;
   const candidateDeadlines: string[] = [];
   for (const hint of active) {
     if (hint.kind === 'partitions') {
@@ -125,9 +127,11 @@ function mergeProjectionWriteHints(hints: ProjectionWriteHint[]): ProjectionWrit
       if (hint.recomputeExpiry) recomputeExpiry = true;
       if (!nowText && hint.nowText) nowText = hint.nowText;
       if (hint.candidateDeadlines) candidateDeadlines.push(...hint.candidateDeadlines);
+      if (hint.settlementOnly !== true) settlementOnly = false;
     } else if (hint.kind === 'recent_append') {
       spans.push(singlePositionSpan(hint.event.sessionId, hint.event.kind, hint.event));
       candidateDeadlines.push(hint.deadlineText);
+      settlementOnly = false;
     } else {
       return { kind: 'dirty' };
     }
@@ -139,6 +143,7 @@ function mergeProjectionWriteHints(hints: ProjectionWriteHint[]): ProjectionWrit
     recomputeExpiry,
     ...(nowText ? { nowText } : {}),
     ...(candidateDeadlines.length ? { candidateDeadlines } : {}),
+    ...(settlementOnly && spans.length ? { settlementOnly: true } : {}),
   };
 }
 
@@ -188,20 +193,106 @@ export async function withAttentionWriteBatch<T>(
   }
 }
 
+/** 读取本次读态变化涉及的有效分区位置，与到期清理在账号版本锁前合并成同一次分区重算。 */
+async function spansForEventIds(tx: DbTx, ownerId: string, eventIds: string[]): Promise<PartitionChangeSpan[]> {
+  if (!eventIds.length) return [];
+  const rows = await tx.query<{ id: string; session_id: string; kind: string; at: string; us: string }>(
+    `SELECT e.id::text AS id, e.code_session_id::text AS session_id, e.kind,
+        e.occurred_at::text AS at,
+        (FLOOR(EXTRACT(EPOCH FROM e.occurred_at) * 1000000))::bigint::text AS us
+      FROM code_attention_events e
+      JOIN code_sessions s ON s.id = e.code_session_id
+      JOIN authorized_projects p ON p.id = s.project_id
+      WHERE e.owner_user_id = $1 AND e.id = ANY($2::uuid[]) AND e.kind IN ${RECENT_KIND_SQL}
+        AND e.read_at IS NOT NULL AND e.settled_at IS NULL AND e.ignored_at IS NULL
+        AND s.archived_at IS NULL
+        AND (s.attention_archived_through_at IS NULL OR e.occurred_at > s.attention_archived_through_at)
+        AND e.occurred_at > NOW() - ${ATTENTION_WINDOW_SQL}`,
+    [ownerId, eventIds]
+  );
+  return rows.map((row) => ({
+    sessionId: row.session_id, kind: row.kind as RecentKind,
+    minAt: row.at, minUs: row.us, minId: row.id,
+    maxAt: row.at, maxUs: row.us, maxId: row.id,
+  }));
+}
+
+/** 将账号锁前已结清的到期分区并入本次写入提示；内部键仅用于合并，不进入任何对外 DTO。 */
+async function mergeExpiryIntoWriteHint(
+  tx: DbTx,
+  ownerId: string,
+  hint: ProjectionWriteHint,
+  expiry: ExpiredSettlement
+): Promise<ProjectionWriteHint> {
+  if (expiry.settledCount <= 0) return hint;
+  if (hint.kind === 'dirty' || expiry.overflow) return { kind: 'dirty' };
+  if (hint.kind === 'none') {
+    return {
+      kind: 'partitions', spans: expiry.spans, recomputeExpiry: true,
+      nowText: expiry.nowText, settlementOnly: true,
+    };
+  }
+  if (hint.kind === 'visibility') {
+    return {
+      ...hint, expirySpans: expiry.spans, expiryNowText: expiry.nowText, expirySettlementOnly: true,
+    };
+  }
+  if (hint.kind === 'partitions') {
+    return {
+      kind: 'partitions',
+      spans: mergePartitionSpans([...hint.spans, ...expiry.spans]),
+      recomputeExpiry: true,
+      nowText: expiry.nowText,
+      ...(hint.settlementOnly === true ? { settlementOnly: true } : {}),
+    };
+  }
+  if (hint.kind === 'recent_append') {
+    return {
+      kind: 'partitions',
+      spans: mergePartitionSpans([
+        ...expiry.spans,
+        singlePositionSpan(hint.event.sessionId, hint.event.kind, hint.event),
+      ]),
+      recomputeExpiry: true,
+      nowText: expiry.nowText,
+    };
+  }
+  const readSpans = await spansForEventIds(tx, ownerId, hint.eventIds);
+  return {
+    kind: 'partitions',
+    spans: mergePartitionSpans([...expiry.spans, ...readSpans]),
+    recomputeExpiry: true,
+    nowText: expiry.nowText,
+    ...(readSpans.length === 0 ? { settlementOnly: true } : {}),
+  };
+}
+
 async function advanceRevisionNoBatch(
   tx: DbTx,
   ownerId: string,
   affectedIds: string[],
   refetchAll = false,
-  hint: ProjectionWriteHint = { kind: 'dirty' }
+  hint: ProjectionWriteHint = { kind: 'dirty' },
+  options: { settleExpiry?: boolean } = {}
 ): Promise<AttentionChange> {
+  // 先来源后账号版本锁：所有写入口都在取得账号版本锁前合并本事务时点已跨 168 小时的分区。
+  // 周期对账按批自己处理选中会话的到期来源，避免单批锁内扩大到全账号历史。
+  let mergedHint = hint;
+  let combinedIds = affectedIds;
+  if (options.settleExpiry !== false) {
+    const expiry = await settleExpiredRecentEventsTx(tx, ownerId);
+    if (expiry.settledCount > 0) {
+      mergedHint = await mergeExpiryIntoWriteHint(tx, ownerId, hint, expiry);
+      combinedIds = [...new Set([...affectedIds, ...expiry.settledIds])];
+    }
+  }
   const [row] = await tx.query<{ revision: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision)
     VALUES ($1, 1) ON CONFLICT (owner_user_id) DO UPDATE SET
     revision = code_attention_owner_state.revision + 1, updated_at = NOW() RETURNING revision::text`, [ownerId]);
   // 账号版本锁之后只写派生缓存或标脏，保证同事务提交时投影可追踪到该版本。
-  await touchProjectionAfterWrite(tx, ownerId, row.revision, hint);
-  const all = refetchAll || affectedIds.length > 100;
-  return { ownerId, revision: row.revision, affectedIds: all ? [] : affectedIds, refetchAll: all };
+  await touchProjectionAfterWrite(tx, ownerId, row.revision, mergedHint);
+  const all = refetchAll || combinedIds.length > 100;
+  return { ownerId, revision: row.revision, affectedIds: all ? [] : combinedIds, refetchAll: all };
 }
 
 async function advanceRevision(
@@ -420,7 +511,10 @@ export async function resolveRunAttention(tx: DbTx, sessionId: string, dispatchS
     }
     const hint: ProjectionWriteHint = spans.length > MAX_INCREMENTAL_PARTITIONS
       ? { kind: 'dirty' }
-      : { kind: 'partitions', spans: mergePartitionSpans(spans), recomputeExpiry: true };
+      : {
+          kind: 'partitions', spans: mergePartitionSpans(spans), recomputeExpiry: true,
+          settlementOnly: true,
+        };
     const change = await advanceRevision(tx, ownerId, affectedIds, total > 100, hint);
     if (change) lastChange = change;
   }
@@ -501,7 +595,7 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
   const cutoffMap = new Map(cutoffRows.map((row) => [row.id, row.attention_archived_through_at]));
   for (const slot of slots) if (cutoffMap.has(slot.id)) slot.attention_archived_through_at = cutoffMap.get(slot.id) ?? null;
 
-  const settled = await tx.query<{ id: string; owner_user_id: string }>(`UPDATE code_attention_events e SET
+  const settled = await tx.query<{ id: string; owner_user_id: string; kind: string }>(`UPDATE code_attention_events e SET
       settled_at = NOW(), settled_reason = CASE
         WHEN s.archived_at IS NOT NULL OR e.occurred_at <= s.attention_archived_through_at THEN 'archived'
         WHEN e.source_id IS NOT NULL THEN 'source_invalid' ELSE 'expired' END
@@ -510,9 +604,9 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
       (e.kind = 'approval' AND NOT EXISTS (SELECT 1 FROM code_approvals a WHERE a.id = e.source_id AND a.code_session_id = s.id AND a.status = 'pending')) OR
       (e.kind = 'question' AND NOT EXISTS (SELECT 1 FROM code_questions q WHERE q.id = e.source_id AND q.code_session_id = s.id AND q.status = 'pending')) OR
       (e.source_id IS NULL AND e.occurred_at <= NOW() - ${ATTENTION_WINDOW_SQL}))
-    RETURNING e.id, e.owner_user_id`, [sessionIds]);
+    RETURNING e.id, e.owner_user_id, e.kind`, [sessionIds]);
 
-  const pendingInserted = await tx.query<{ id: string; owner_user_id: string }>(`INSERT INTO code_attention_events
+  const pendingInserted = await tx.query<{ id: string; owner_user_id: string; kind: string }>(`INSERT INTO code_attention_events
       (owner_user_id, code_session_id, kind, source_key, source_id, occurred_at)
     SELECT u.id, s.id, src.kind, src.kind || ':' || src.id::text, src.id, src.created_at
     FROM code_sessions s
@@ -529,9 +623,9 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
       AND s.archived_at IS NULL AND s.status NOT IN ('aborted','interrupted_offline','failed')
       AND (s.attention_archived_through_at IS NULL OR src.created_at > s.attention_archived_through_at)
     ON CONFLICT (owner_user_id, code_session_id, source_key) DO NOTHING
-    RETURNING id, owner_user_id`, [sessionIds]);
+    RETURNING id, owner_user_id, kind`, [sessionIds]);
 
-  let recoveryInserted: Array<{ id: string; owner_user_id: string }> = [];
+  let recoveryInserted: Array<{ id: string; owner_user_id: string; kind: string }> = [];
   const recoveryIds = slots.filter((slot) => !slot.archived_at &&
     ['aborted', 'interrupted_offline', 'failed'].includes(slot.status)).map((slot) => slot.id);
   if (recoveryIds.length) {
@@ -599,7 +693,7 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
       }
     }
     if (rows.length) {
-      recoveryInserted = await tx.query<{ id: string; owner_user_id: string }>(`INSERT INTO code_attention_events
+      recoveryInserted = await tx.query<{ id: string; owner_user_id: string; kind: string }>(`INSERT INTO code_attention_events
           (owner_user_id, code_session_id, kind, source_key, occurred_at)
         SELECT u.id, s.id, v.kind, v.source_key, v.occurred_at
         FROM unnest($1::uuid[], $2::text[], $3::text[], $4::timestamptz[], $5::text[])
@@ -613,22 +707,77 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
           AND CASE WHEN v.identity_seq IS NOT NULL THEN v.identity_seq::bigint > COALESCE(s.attention_resolved_through_seq, -1)
             ELSE v.occurred_at > COALESCE(s.attention_resolved_through_at, '-infinity') END
         ON CONFLICT (owner_user_id, code_session_id, source_key) DO NOTHING
-        RETURNING id, owner_user_id`, [
+        RETURNING id, owner_user_id, kind`, [
         rows.map((row) => row.sessionId), rows.map((row) => row.kind), rows.map((row) => row.key),
         rows.map((row) => row.occurredAt), rows.map((row) => row.seq),
       ]);
     }
   }
 
+  const changedRows = [...settled, ...pendingInserted, ...recoveryInserted];
   const byOwner = new Map<string, string[]>();
-  for (const row of [...settled, ...pendingInserted, ...recoveryInserted]) {
+  for (const row of changedRows) {
     const ids = byOwner.get(row.owner_user_id) ?? [];
     ids.push(row.id);
     byOwner.set(row.owner_user_id, ids);
   }
+  const recentChangedIds = [...settled, ...recoveryInserted]
+    .filter((row) => RECENT_KINDS.includes(row.kind as RecentKind)).map((row) => row.id);
+  const recoveryIdSet = new Set(recoveryInserted.map((row) => row.id));
+  const recentByOwner = new Map<string, {
+    spans: PartitionChangeSpan[]; settlementOnly: boolean;
+  }>();
+  if (recentChangedIds.length) {
+    const recentRows = await tx.query<{
+      id: string; owner_user_id: string; code_session_id: string; kind: string;
+      at: string; us: string; group_visible: boolean;
+    }>(`SELECT id::text AS id, owner_user_id::text AS owner_user_id, code_session_id::text AS code_session_id,
+          kind, occurred_at::text AS at,
+          (FLOOR(EXTRACT(EPOCH FROM occurred_at) * 1000000))::bigint::text AS us,
+          (ignored_at IS NULL) AS group_visible
+        FROM code_attention_events
+        WHERE id = ANY($1::uuid[]) AND kind IN ${RECENT_KIND_SQL}`,
+    [recentChangedIds]);
+    for (const row of recentRows) {
+      const entry = recentByOwner.get(row.owner_user_id) ?? { spans: [], settlementOnly: true };
+      if (row.group_visible) {
+        entry.spans.push({
+          sessionId: row.code_session_id, kind: row.kind as RecentKind,
+          minAt: row.at, minUs: row.us, minId: row.id,
+          maxAt: row.at, maxUs: row.us, maxId: row.id,
+        });
+      }
+      if (recoveryIdSet.has(row.id)) entry.settlementOnly = false;
+      recentByOwner.set(row.owner_user_id, entry);
+    }
+  }
   const changes: AttentionChange[] = [];
   for (const [ownerId, ids] of byOwner) {
-    changes.push(await advanceRevisionNoBatch(tx, ownerId, ids, true, { kind: 'dirty' }));
+    const recent = recentByOwner.get(ownerId);
+    let hint: ProjectionWriteHint;
+    if (!recent) {
+      hint = { kind: 'none' };
+    } else if (recent.spans.length > MAX_INCREMENTAL_PARTITIONS) {
+      hint = { kind: 'dirty' };
+    } else {
+      // 本批只结清选中会话；若账号仍有窗外的未结清近期来源，保留脏标交给下一次读取统一收口。
+      const [leftover] = await tx.query<{ leftover: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM code_attention_events e
+           WHERE e.owner_user_id = $1 AND e.settled_at IS NULL AND e.kind IN ${RECENT_KIND_SQL}
+             AND e.occurred_at <= NOW() - ${ATTENTION_WINDOW_SQL}
+         ) AS leftover`, [ownerId]
+      );
+      hint = leftover?.leftover
+        ? { kind: 'dirty' }
+        : {
+            kind: 'partitions',
+            spans: mergePartitionSpans(recent.spans),
+            recomputeExpiry: true,
+            ...(recent.settlementOnly ? { settlementOnly: true } : {}),
+          };
+    }
+    changes.push(await advanceRevisionNoBatch(tx, ownerId, ids, true, hint, { settleExpiry: false }));
   }
   return changes;
 }
@@ -1204,7 +1353,7 @@ export class CodeAttentionService {
         const hint: ProjectionWriteHint = expiry.settledCount > 0
           ? (expiry.overflow
             ? { kind: 'dirty' }
-            : { kind: 'partitions', spans: expiry.spans, recomputeExpiry: true, nowText })
+            : { kind: 'partitions', spans: expiry.spans, recomputeExpiry: true, nowText, settlementOnly: true })
           : { kind: 'none' };
         await touchProjectionAfterWrite(tx, ownerId, state.revision, hint);
         refreshed = await refreshOwnerProjectionTx(tx, ownerId, { allowExpiryBump: false });
@@ -1278,6 +1427,7 @@ export class CodeAttentionService {
                 spans: mergePartitionSpans([...expiry.spans, ...spans]),
                 recomputeExpiry: true,
                 nowText,
+                settlementOnly: spans.length === 0,
               };
         } else if (action === 'read') {
           hint = { kind: 'read', eventIds: changedIds };

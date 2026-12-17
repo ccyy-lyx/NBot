@@ -8,7 +8,7 @@ import pg from 'pg';
 import WebSocket from 'ws';
 import type { CodeAttentionListDto } from '@nbot/shared';
 import { createApp } from '../src/app.js';
-import { createDbContext } from '../src/db/index.js';
+import { createDbContext, type DbContext } from '../src/db/index.js';
 import { CodeAttentionService, recordRunAttention } from '../src/services/codeAttention.js';
 import { withCodeSessionDispatch } from '../src/services/codeDispatchState.js';
 import type { ClientHub } from '../src/ws/clientHub.js';
@@ -63,13 +63,76 @@ it('upgrades a database already at 0050 and preserves existing sessions and sour
 const attentionUrl = '/api/v1/code/attention';
 type Frame = { type: string; reqId?: string; method?: string; payload?: Record<string, unknown> };
 
-async function withAttentionFixture(run: (fixture: Awaited<ReturnType<typeof makeAttentionFixture>>) => Promise<void>) {
+type AttentionTestClock = { set(iso: string): Promise<void>; read(): Promise<string> };
+
+/** 隔离测试用数据库时钟：只在一次性测试库安装 test_clock schema，真实业务 SQL 的 NOW()/clock_timestamp() 共用该时点。 */
+async function ensureTestClockSchema(db: DbContext, initialIso: string, resetValue: boolean) {
+  await db.exec(`CREATE SCHEMA IF NOT EXISTS test_clock;
+    CREATE TABLE IF NOT EXISTS test_clock.clock_state (
+      singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+      clock_value TIMESTAMPTZ NOT NULL
+    );`);
+  if (resetValue) {
+    await db.query('DELETE FROM test_clock.clock_state');
+    await db.query('INSERT INTO test_clock.clock_state (clock_value) VALUES ($1::timestamptz)', [initialIso]);
+  } else {
+    await db.query('INSERT INTO test_clock.clock_state (clock_value) VALUES ($1::timestamptz) ON CONFLICT (singleton) DO NOTHING', [initialIso]);
+  }
+  await db.exec(`CREATE OR REPLACE FUNCTION test_clock.now() RETURNS TIMESTAMPTZ LANGUAGE sql VOLATILE
+      AS $$ SELECT clock_value FROM test_clock.clock_state WHERE singleton $$;
+    CREATE OR REPLACE FUNCTION test_clock.clock_timestamp() RETURNS TIMESTAMPTZ LANGUAGE sql VOLATILE
+      AS $$ SELECT clock_value FROM test_clock.clock_state WHERE singleton $$;`);
+}
+
+async function installPostgresTestClock(databaseUrl: string, initialIso: string) {
+  const admin = new pg.Client({ connectionString: databaseUrl });
+  await admin.connect();
+  try {
+    const [dbRow] = (await admin.query<{ name: string }>('SELECT current_database() AS name')).rows;
+    const databaseName = dbRow!.name;
+    if (!/^[a-z0-9_]+$/.test(databaseName)) throw new Error(`unexpected test database name: ${databaseName}`);
+    await admin.query('CREATE SCHEMA test_clock');
+    await admin.query(`CREATE TABLE test_clock.clock_state (
+      singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+      clock_value TIMESTAMPTZ NOT NULL
+    )`);
+    await admin.query('INSERT INTO test_clock.clock_state (clock_value) VALUES ($1::timestamptz)', [initialIso]);
+    await admin.query(`CREATE FUNCTION test_clock.now() RETURNS TIMESTAMPTZ LANGUAGE sql VOLATILE
+      AS $$ SELECT clock_value FROM test_clock.clock_state WHERE singleton $$`);
+    await admin.query(`CREATE FUNCTION test_clock.clock_timestamp() RETURNS TIMESTAMPTZ LANGUAGE sql VOLATILE
+      AS $$ SELECT clock_value FROM test_clock.clock_state WHERE singleton $$`);
+    await admin.query(`ALTER DATABASE "${databaseName}" SET search_path = test_clock, public, pg_catalog`);
+  } finally {
+    await admin.end();
+  }
+}
+
+function testClockFor(db: DbContext, context: { bundle?: Awaited<ReturnType<typeof createApp>> }): AttentionTestClock {
+  return {
+    async set(iso: string) {
+      const current = context.bundle?.dbContext ?? db;
+      await current.query('UPDATE test_clock.clock_state SET clock_value = $1::timestamptz WHERE singleton', [iso]);
+    },
+    async read() {
+      const current = context.bundle?.dbContext ?? db;
+      const [row] = await current.query<{ value: string }>(
+        'SELECT clock_value::text AS value FROM test_clock.clock_state WHERE singleton'
+      );
+      return row!.value;
+    },
+  };
+}
+
+async function withAttentionFixture(
+  run: (fixture: Awaited<ReturnType<typeof makeAttentionFixture>>) => Promise<void>,
+  options: { clockIso?: string } = {}
+) {
   const home = await mkdtemp(path.join(tmpdir(), 'nbot-attention-integration-'));
   vi.stubEnv('NBOT_HOME', home);
   const sockets: WebSocket[] = [];
   const bundles: Awaited<ReturnType<typeof createApp>>[] = [];
   try {
-    await run(await makeAttentionFixture(home, sockets, bundles));
+    await run(await makeAttentionFixture(home, sockets, bundles, options.clockIso));
   } finally {
     for (const ws of sockets) ws.terminate();
     for (const bundle of bundles.reverse()) await bundle.close();
@@ -78,17 +141,32 @@ async function withAttentionFixture(run: (fixture: Awaited<ReturnType<typeof mak
   }
 }
 
-async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles: Awaited<ReturnType<typeof createApp>>[]) {
+async function makeAttentionFixture(
+  home: string,
+  sockets: WebSocket[],
+  bundles: Awaited<ReturnType<typeof createApp>>[],
+  clockIso?: string
+) {
   const workerToken = randomUUID();
   const jwtSecret = randomUUID();
   const configured = await dispatchDatabaseUrl();
   const databaseUrl = configured === 'pglite://memory' ? `pglite://${path.join(home, 'db')}` : configured;
+  const isPglite = databaseUrl.startsWith('pglite://');
+  if (clockIso && !isPglite) await installPostgresTestClock(databaseUrl, clockIso);
   let bundle: Awaited<ReturnType<typeof createApp>>;
   let address: string;
+  const clockContext: { bundle?: Awaited<ReturnType<typeof createApp>> } = {};
+  let clock: AttentionTestClock | undefined;
   const start = async () => {
     bundle = await createApp({ databaseUrl, jwtSecret, workerToken, masterKey: randomUUID(), logger: false,
       enableBackupScheduler: false, workerGraceMs: 60 });
     bundles.push(bundle);
+    clockContext.bundle = bundle;
+    if (clockIso && isPglite) {
+      await ensureTestClockSchema(bundle.dbContext, clockIso, !clock);
+      await bundle.dbContext.exec('SET search_path = test_clock, public, pg_catalog');
+    }
+    if (clockIso && !clock) clock = testClockFor(bundle.dbContext, clockContext);
     address = (await bundle.app.listen({ host: '127.0.0.1', port: 0 })).replace(/^http/, 'ws');
   };
   await start();
@@ -187,7 +265,7 @@ async function makeAttentionFixture(home: string, sockets: WebSocket[], bundles:
     await closed;
   };
   return { get db() { return bundle.dbContext; }, get bundle() { return bundle; }, databaseUrl, request, client, familyToken, ownerId, session,
-    activate, send, stream, snapshot, restart, rpc, projectId, disconnectWorker, connectWorker };
+    activate, send, stream, snapshot, restart, rpc, projectId, disconnectWorker, connectWorker, home, clock };
 }
 
 type AttentionClient = Awaited<ReturnType<Awaited<ReturnType<typeof makeAttentionFixture>>['client']>>;
@@ -1869,3 +1947,1057 @@ it('S13/M2-BIZ-09 refetchOnChange counts from initiator confirmation and rejects
   const restored = await refetchOnChange([desktop, mobile, web], restoreRevision, restoreConfirmedAt);
   for (const snapshot of restored) expect(snapshot.recent).toEqual([]);
 }), 45_000);
+
+// ---------- S15：到期、归档、撤权、恢复/结清同版与固定数据库时点 ----------
+
+type S15Fixture = AttentionFixture & { clock?: AttentionTestClock };
+
+/** 隔离数据库时钟初始值：含微秒、略晚于本机墙钟，避免测试期间跨越真实时间边界。 */
+function s15BaseIso(): string {
+  const iso = new Date(Date.now() + 60_000).toISOString();
+  return `${iso.slice(0, 23)}456Z`;
+}
+
+function requireAttentionClock(f: AttentionFixture): AttentionTestClock {
+  const clock = (f as S15Fixture).clock;
+  if (!clock) throw new Error('S15 test clock missing');
+  return clock;
+}
+
+/** 用真实运行时点来源写入口造含微秒发生时刻的近期动态，供固定数据库时点边界复验。 */
+async function recordRecentEventAtText(
+  f: AttentionFixture, sessionId: string, seq: string, kind: 'failed' | 'disconnected' | 'aborted' | 'root_completed',
+  atText: string,
+) {
+  await f.activate(sessionId, seq);
+  const change = await f.db.withTransaction((tx) =>
+    recordRunAttention(tx, sessionId, kind, { dispatchSeq: seq, at: atText }));
+  expect(change).toBeDefined();
+  const [row] = await f.db.query<{ id: string }>(
+    `SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1 AND source_key = $2`,
+    [sessionId, `run:seq:${seq}`]
+  );
+  expect(row).toBeDefined();
+  return row!.id;
+}
+
+/** 将直接走运行结局写入口的测试会话收为不可归档前仍需停止态之外的非活动态，便于归档/撤权入口真实执行。 */
+async function settleSessionIdle(f: AttentionFixture, sessionId: string) {
+  await f.db.query(`UPDATE code_sessions SET status = 'failed', active_run_id = NULL, active_dispatch_seq = NULL,
+    active_dispatch_client_msg_id = NULL, dispatch_stop_epoch = 0, dispatch_stop_ack_epoch = 0,
+    recovery_status = 'none', updated_at = NOW() WHERE id = $1`, [sessionId]);
+}
+
+async function attentionGroupRows(f: AttentionFixture) {
+  return f.db.query<{
+    id: string; session_id: string; kind: string; generation: string; xmin: string;
+    source_count: string; unread_count: string; first_at_text: string; last_at_text: string;
+  }>(`SELECT anchor_id::text AS id, code_session_id::text AS session_id, kind,
+        generation::text AS generation, xmin::text AS xmin, source_count::text AS source_count,
+        unread_count::text AS unread_count, first_at::text AS first_at_text, last_at::text AS last_at_text
+      FROM code_attention_recent_groups WHERE owner_user_id = $1 ORDER BY anchor_id`, [f.ownerId]);
+}
+
+async function attentionMetaRow(f: AttentionFixture) {
+  const [row] = await f.db.query<{
+    source_revision: string; generation: string; dirty: boolean; recent_unread_count: string;
+    valid_until_text: string | null; xmin: string;
+  }>(`SELECT source_revision::text AS source_revision, generation::text AS generation, dirty,
+        recent_unread_count::text AS recent_unread_count, valid_until::text AS valid_until_text,
+        xmin::text AS xmin
+      FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]);
+  return row!;
+}
+
+async function attentionEventStates(f: AttentionFixture, ids: string[]) {
+  const rows = await f.db.query<{
+    id: string; kind: string; source_id: string | null; occurred_at_text: string;
+    read_at_text: string | null; ignored_at_text: string | null; settled_at_text: string | null;
+    settled_reason: string | null; xmin: string;
+  }>(`SELECT id::text AS id, kind, source_id::text AS source_id, occurred_at::text AS occurred_at_text,
+        read_at::text AS read_at_text, ignored_at::text AS ignored_at_text,
+        settled_at::text AS settled_at_text, settled_reason, xmin::text AS xmin
+      FROM code_attention_events WHERE owner_user_id = $1 AND id = ANY($2::uuid[]) ORDER BY id`, [f.ownerId, ids]);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id)).filter((row): row is (typeof rows)[number] => Boolean(row));
+}
+
+async function eventDeadlineText(f: AttentionFixture, eventId: string) {
+  const [row] = await f.db.query<{ deadline: string }>(
+    `SELECT (occurred_at + INTERVAL '168 hours')::text AS deadline FROM code_attention_events WHERE id = $1`, [eventId]
+  );
+  return row!.deadline;
+}
+
+async function s15ClockTimes(f: AttentionFixture, clock: AttentionTestClock) {
+  const base = await clock.read();
+  const [times] = await f.db.query<{ a_at: string; b_at: string; c_at: string }>(
+    `SELECT (($1::timestamptz - INTERVAL '168 hours') + INTERVAL '2 seconds' + INTERVAL '123456 microseconds')::text AS a_at,
+      ($1::timestamptz - INTERVAL '60 seconds')::text AS b_at,
+      ($1::timestamptz - INTERVAL '300 seconds')::text AS c_at`, [base]
+  );
+  return { base, ...times! };
+}
+
+/** 初态：A 跨 168 小时边界、B（及可选 C）为无关有效来源，旧投影尚未刷新。 */
+async function setupS15ExpiringPair(f: AttentionFixture, options: { live?: boolean } = {}) {
+  const clock = requireAttentionClock(f);
+  const times = await s15ClockTimes(f, clock);
+  const aSession = await f.session();
+  const bSession = await f.session();
+  const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+  const bEvent = await recordRecentEventAtText(f, bSession, '1', 'failed', times.b_at);
+  await settleSessionIdle(f, aSession);
+  await settleSessionIdle(f, bSession);
+  let cSession: string | undefined;
+  let cEvent: string | undefined;
+  if (options.live) {
+    cSession = await f.session();
+    cEvent = await recordRecentEventAtText(f, cSession, '1', 'failed', times.c_at);
+    await settleSessionIdle(f, cSession);
+  }
+  const initial = await f.snapshot('?limit=10');
+  const meta = await attentionMetaRow(f);
+  const bDeadlineText = await eventDeadlineText(f, bEvent);
+  const cDeadlineText = cEvent ? await eventDeadlineText(f, cEvent) : undefined;
+  expect(initial.counts).toEqual({
+    unreadCount: options.live ? 3 : 2, pendingCount: 0, ignoredPendingCount: 0,
+  });
+  expect(initial.recent.map(({ id }) => id).sort()).toEqual(
+    [aEvent, bEvent, ...(cEvent ? [cEvent] : [])].sort()
+  );
+  expect(meta.dirty).toBe(false);
+  expect(meta.valid_until_text).toBe(await eventDeadlineText(f, aEvent));
+  return {
+    times, aSession, bSession, aEvent, bEvent, cSession, cEvent, initial, meta,
+    deadlineText: meta.valid_until_text!, bDeadlineText, cDeadlineText,
+  };
+}
+
+async function reconcileAttentionService(f: AttentionFixture, maxSessions = 100) {
+  const service = new CodeAttentionService(
+    f.db, f.bundle.clientHub,
+    (sessionId, work) => withCodeSessionDispatch(f.db, sessionId, work),
+  );
+  await (service as unknown as { reconcile(options?: { maxSessions?: number }): Promise<void> }).reconcile({ maxSessions });
+}
+
+it('S15 初态一：后台定时对账先结清到期 A，HTTP 读取同版且无关 B 组行 xmin/代与来源不变', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const scenario = await setupS15ExpiringPair(f);
+    const groupsBefore = await attentionGroupRows(f);
+    const bGroupBefore = groupsBefore.find((row) => row.id === scenario.bEvent)!;
+    const [bEventBefore] = await attentionEventStates(f, [scenario.bEvent]);
+    expect(groupsBefore).toHaveLength(2);
+
+    const owner = await f.client();
+    await clock.set(scenario.deadlineText);
+    await reconcileAttentionService(f);
+    const expectedRevision = (BigInt(scenario.initial.revision) + 1n).toString();
+    await vi.waitFor(() => {
+      const frame = owner.frames.find(({ type, payload }) =>
+        type === 'code.attention.changed' && payload?.revision === expectedRevision);
+      expect(frame).toBeDefined();
+      expect(frame!.payload).toEqual({ revision: expectedRevision, affectedIds: [], refetchAll: true });
+    }, { timeout: 5000 });
+
+    const groupsAfterReconcile = await attentionGroupRows(f);
+    expect(groupsAfterReconcile.map(({ id }) => id)).toEqual([scenario.bEvent]);
+    expect(groupsAfterReconcile[0]).toEqual(bGroupBefore);
+    const [bEventAfter] = await attentionEventStates(f, [scenario.bEvent]);
+    expect(bEventAfter!.xmin).toBe(bEventBefore!.xmin);
+    const [aEventAfter] = await attentionEventStates(f, [scenario.aEvent]);
+    expect(aEventAfter).toMatchObject({ settled_reason: 'expired' });
+    expect(aEventAfter!.settled_at_text).not.toBeNull();
+    const metaAfterReconcile = await attentionMetaRow(f);
+    expect(metaAfterReconcile).toMatchObject({
+      source_revision: expectedRevision, generation: scenario.meta.generation, dirty: false,
+      recent_unread_count: '1', valid_until_text: scenario.bDeadlineText,
+    });
+
+    const afterRead = await f.snapshot('?limit=10');
+    expect(afterRead.revision).toBe(expectedRevision);
+    expect(afterRead.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(afterRead.recent.map(({ id, sourceCount, unreadCount, items }) =>
+      [id, sourceCount, unreadCount, items.map(({ id: itemId }) => itemId)])).toEqual([
+      [scenario.bEvent, 1, 1, [scenario.bEvent]],
+    ]);
+    expect(await attentionGroupRows(f)).toEqual([bGroupBefore]);
+    expect(await attentionMetaRow(f)).toEqual(metaAfterReconcile);
+    expect(JSON.stringify(afterRead)).not.toContain('expiredPartitionKeys');
+    const authoritative = await f.db.query<{ unread: string; active: string }>(
+      `SELECT COUNT(*) FILTER (WHERE kind = 'failed' AND settled_at IS NULL AND read_at IS NULL)::text AS unread,
+          COUNT(*) FILTER (WHERE kind = 'failed' AND settled_at IS NULL)::text AS active
+        FROM code_attention_events WHERE owner_user_id = $1`, [f.ownerId]
+    );
+    expect(authoritative).toEqual([{ unread: '1', active: '1' }]);
+    console.log('[S15][STATE1]', JSON.stringify({
+      initialRevision: scenario.initial.revision, finalRevision: afterRead.revision,
+      expiredEventId: scenario.aEvent, keptEventId: scenario.bEvent,
+      keptGroupXmin: bGroupBefore.xmin, keptGeneration: bGroupBefore.generation,
+      metaGeneration: metaAfterReconcile.generation, validUntil: metaAfterReconcile.valid_until_text,
+      frame: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15/M2-ENG-06 后台对账在 5,000/10,000 规模下只处理到期分区，无关组与代号保持且有界 SQL', async () => {
+  for (const total of [5_000, 10_000]) {
+    await withAttentionFixture(async (f) => {
+      const clock = requireAttentionClock(f);
+      const times = await s15ClockTimes(f, clock);
+      const aSession = await f.session();
+      const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+      await settleSessionIdle(f, aSession);
+      const seedCount = total === 5_000 ? 2 : 3;
+      const seedSessions: string[] = [];
+      for (let index = 0; index < seedCount; index += 1) seedSessions.push(await f.session());
+      const kinds = ['failed', 'disconnected', 'aborted', 'root_completed'] as const;
+      const baseMs = new Date(times.base).getTime();
+      const startMs = baseMs - 168 * 60 * 60 * 1000 + 60_000;
+      const perPartition = Math.ceil(total / (seedSessions.length * kinds.length));
+      const ids: string[] = [];
+      const sessionIds: string[] = [];
+      const kindList: string[] = [];
+      const keys: string[] = [];
+      const ats: string[] = [];
+      let remaining = total;
+      for (const sessionId of seedSessions) {
+        for (const kind of kinds) {
+          const count = Math.min(perPartition, remaining);
+          for (let index = 0; index < count; index += 1) {
+            ids.push(randomUUID());
+            sessionIds.push(sessionId);
+            kindList.push(kind);
+            keys.push(`s15-seed:${sessionId}:${kind}:${index}`);
+            ats.push(new Date(startMs + index * 601_000).toISOString());
+          }
+          remaining -= count;
+        }
+      }
+      expect(remaining).toBe(0);
+      await f.db.query(`INSERT INTO code_attention_events
+        (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+        SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::varchar[], $5::text[], $6::timestamptz[])`,
+      [ids, ids.map(() => f.ownerId), sessionIds, kindList, keys, ats]);
+      await f.snapshot('?limit=100');
+      const [initialMeta] = await f.db.query<{ revision: string; generation: string; unread: string }>(
+        `SELECT os.revision::text AS revision, m.generation::text AS generation,
+            m.recent_unread_count::text AS unread
+          FROM code_attention_owner_state os JOIN code_attention_group_cache_meta m ON m.owner_user_id = os.owner_user_id
+          WHERE os.owner_user_id = $1`, [f.ownerId]
+      );
+      expect(initialMeta!.unread).toBe(String(total + 1));
+      const groupDigest = async () => {
+        const [row] = await f.db.query<{ count: number; digest: string }>(
+          `SELECT COUNT(*)::int AS count,
+              md5(string_agg(anchor_id::text || ':' || xmin::text || ':' || generation::text, ',' ORDER BY anchor_id)) AS digest
+            FROM code_attention_recent_groups
+            WHERE owner_user_id = $1 AND anchor_id <> $2::uuid`, [f.ownerId, aEvent]
+        );
+        return row!;
+      };
+      const unrelatedBefore = await groupDigest();
+      expect(unrelatedBefore.count).toBe(total);
+      const owner = await f.client();
+      const sqlLog: string[] = [];
+      const originalTransaction = f.db.withTransaction.bind(f.db);
+      const spy = vi.spyOn(f.db, 'withTransaction').mockImplementation(function wrapped(workTx) {
+        return originalTransaction((tx) => workTx({
+          ...tx,
+          query: async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+            sqlLog.push(sql);
+            return tx.query<R>(sql, params);
+          },
+        }));
+      });
+      try {
+        await clock.set(await eventDeadlineText(f, aEvent));
+        const startedAt = performance.now();
+        await reconcileAttentionService(f);
+        const reconcileMs = performance.now() - startedAt;
+        const expectedRevision = (BigInt(initialMeta!.revision) + 1n).toString();
+        await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
+          type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+        })), { timeout: 10_000 });
+        const afterReconcile = await f.snapshot('?limit=100');
+        expect(afterReconcile.revision).toBe(expectedRevision);
+        expect(afterReconcile.counts).toEqual({ unreadCount: total, pendingCount: 0, ignoredPendingCount: 0 });
+        expect(await groupDigest()).toEqual(unrelatedBefore);
+        const metaAfter = await attentionMetaRow(f);
+        expect(metaAfter).toMatchObject({
+          source_revision: expectedRevision, generation: initialMeta!.generation, dirty: false,
+          recent_unread_count: String(total),
+        });
+        const [aEventAfter] = await attentionEventStates(f, [aEvent]);
+        expect(aEventAfter).toMatchObject({ settled_reason: 'expired' });
+        expect(JSON.stringify(afterReconcile)).not.toContain('expiredPartitionKeys');
+        console.log('[S15][SCALE]', JSON.stringify({
+          total, seedSessions: seedSessions.length, groupsKept: unrelatedBefore.count,
+          sqlStatements: sqlLog.length, reconcileMs: Math.round(reconcileMs * 100) / 100,
+          revision: afterReconcile.revision, generation: metaAfter.generation,
+          unrelatedDigest: unrelatedBefore.digest, validUntil: metaAfter.valid_until_text,
+        }));
+        expect(sqlLog.length).toBeLessThan(60);
+      } finally {
+        spy.mockRestore();
+      }
+    }, { clockIso: s15BaseIso() });
+  }
+}, 240_000);
+
+it('S15 固定数据库时点：后台对账与 HTTP 到期入口在 T-1µs、T、T+1µs 各自共用同一数据库时钟', async () => {
+  for (const entry of ['reconcile', 'http'] as const) {
+    for (const offsetUs of [-1, 0, 1] as const) {
+      await withAttentionFixture(async (f) => {
+        const clock = requireAttentionClock(f);
+        const scenario = await setupS15ExpiringPair(f);
+        const [boundary] = await f.db.query<{ at: string }>(
+          `SELECT ($1::timestamptz + ($2::int * INTERVAL '1 microsecond'))::text AS at`,
+          [scenario.deadlineText, offsetUs]
+        );
+        await clock.set(boundary!.at);
+        const expectedExpired = offsetUs >= 0;
+        const owner = await f.client();
+        let expectedRevision = scenario.initial.revision;
+        if (entry === 'reconcile') {
+          await reconcileAttentionService(f);
+          if (expectedExpired) {
+            expectedRevision = (BigInt(expectedRevision) + 1n).toString();
+            await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
+              type: 'code.attention.changed',
+              payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+            })), { timeout: 5000 });
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 120));
+            expect(owner.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([]);
+          }
+        } else {
+          const response = await f.request('GET', `${attentionUrl}?limit=10`);
+          expect(response.statusCode, response.body).toBe(200);
+          if (expectedExpired) expectedRevision = (BigInt(expectedRevision) + 1n).toString();
+          expect(response.json().data.revision).toBe(expectedRevision);
+          if (expectedExpired) {
+            await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
+              type: 'code.attention.changed',
+              payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+            })), { timeout: 5000 });
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 120));
+            expect(owner.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([]);
+          }
+        }
+        const finalRead = await f.snapshot('?limit=10');
+        expect(finalRead.revision).toBe(expectedRevision);
+        const metaAfter = await attentionMetaRow(f);
+        expect(metaAfter.source_revision).toBe(expectedRevision);
+        expect(metaAfter.dirty).toBe(false);
+        const [aEventAfter] = await attentionEventStates(f, [scenario.aEvent]);
+        if (expectedExpired) {
+          expect(finalRead.recent.map(({ id }) => id)).toEqual([scenario.bEvent]);
+          expect(finalRead.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+          expect(aEventAfter).toMatchObject({ settled_reason: 'expired' });
+          expect(aEventAfter!.settled_at_text).not.toBeNull();
+          expect(metaAfter).toMatchObject({
+            recent_unread_count: '1', valid_until_text: scenario.bDeadlineText, generation: scenario.meta.generation,
+          });
+        } else {
+          expect(finalRead.recent.map(({ id }) => id).sort()).toEqual([scenario.aEvent, scenario.bEvent].sort());
+          expect(finalRead.counts).toEqual({ unreadCount: 2, pendingCount: 0, ignoredPendingCount: 0 });
+          expect(aEventAfter).toMatchObject({ settled_reason: null });
+          expect(aEventAfter!.settled_at_text).toBeNull();
+          expect(metaAfter).toMatchObject({
+            recent_unread_count: '2', valid_until_text: scenario.deadlineText, generation: scenario.meta.generation,
+          });
+        }
+        console.log('[S15][BOUNDARY]', JSON.stringify({
+          entry, offsetUs, expectedExpired, revision: finalRead.revision,
+          settledReason: aEventAfter!.settled_reason, validUntil: metaAfter.valid_until_text,
+          recentUnread: metaAfter.recent_unread_count,
+        }));
+      }, { clockIso: s15BaseIso() });
+    }
+  }
+}, 240_000);
+
+it('S15 初态二：A 已跨 168 小时未刷新，首个动作直接归档 B 同事务归零且旧游标 409、帧与列表同版', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const scenario = await setupS15ExpiringPair(f);
+    const beforeGroups = await attentionGroupRows(f);
+    const page = await f.request('GET', `${attentionUrl}?view=recent&limit=1`);
+    expect(page.statusCode).toBe(200);
+    const oldCursor = page.json().data.nextCursor as string | null;
+    expect(oldCursor).toBeTruthy();
+    const desktop = await f.client();
+    const mobile = await f.client();
+    await clock.set(scenario.deadlineText);
+
+    const archive = await f.request('POST', `/api/v1/code/sessions/${scenario.bSession}/archive`);
+    expect(archive.statusCode, archive.body).toBe(200);
+    const expectedRevision = (BigInt(scenario.initial.revision) + 1n).toString();
+    for (const client of [desktop, mobile]) {
+      await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
+        type: 'code.attention.changed',
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      })), { timeout: 5000 });
+      expect(client.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([
+        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true } }),
+      ]);
+    }
+    const metaAfter = await attentionMetaRow(f);
+    expect(metaAfter).toMatchObject({
+      source_revision: expectedRevision, generation: scenario.meta.generation, dirty: false,
+      recent_unread_count: '0', valid_until_text: null,
+    });
+    expect(await attentionGroupRows(f)).toEqual([]);
+    const [aAfter, bAfter] = await attentionEventStates(f, [scenario.aEvent, scenario.bEvent]);
+    expect(aAfter).toMatchObject({ settled_reason: 'expired' });
+    expect(bAfter).toMatchObject({ settled_reason: 'archived' });
+    expect(aAfter!.settled_at_text).not.toBeNull();
+    expect(bAfter!.settled_at_text).not.toBeNull();
+    expect(aAfter!.xmin).toBe(bAfter!.xmin);
+    const [state] = await f.db.query<{ revision: string }>(
+      'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [f.ownerId]
+    );
+    expect(state!.revision).toBe(expectedRevision);
+
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor!)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    const after = await f.snapshot('?limit=10');
+    expect(after).toEqual({
+      revision: expectedRevision, quiet: false,
+      counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 },
+      pending: [], recent: [], ignored: [], nextCursor: null,
+    });
+    expect(JSON.stringify(after)).not.toContain('expiredPartitionKeys');
+    expect(archive.body).not.toContain('expiredPartitionKeys');
+    const metaAfterRead = await attentionMetaRow(f);
+    expect(metaAfterRead).toEqual(metaAfter);
+    const [xminAfterRead] = await f.db.query<{ xmin: string }>(
+      'SELECT xmin::text AS xmin FROM code_attention_group_cache_meta WHERE owner_user_id = $1', [f.ownerId]
+    );
+    expect(xminAfterRead!.xmin).toBe(metaAfter.xmin);
+    console.log('[S15][STATE2]', JSON.stringify({
+      initialRevision: scenario.initial.revision, finalRevision: after.revision,
+      beforeGroups: beforeGroups.map(({ id, xmin }) => [id, xmin]),
+      afterGroups: [], aReason: aAfter!.settled_reason, bReason: bAfter!.settled_reason,
+      sameTransactionXmin: aAfter!.xmin, validUntil: metaAfter.valid_until_text,
+      counts: after.counts, oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+type LockWaiter = {
+  pid: number; state: string; wait_event_type: string | null; wait_event: string | null; query: string;
+};
+
+async function lockWaiters(holder: pg.Client): Promise<LockWaiter[]> {
+  const result = await holder.query<LockWaiter>(
+    `SELECT DISTINCT a.pid, a.state, a.wait_event_type, a.wait_event, a.query
+       FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted
+      WHERE a.datname = current_database() AND a.pid <> pg_backend_pid()`
+  );
+  return result.rows;
+}
+
+async function waitForLockWaiterCount(holder: pg.Client, count: number) {
+  const deadline = Date.now() + 8000;
+  let waiters: LockWaiter[] = [];
+  while (Date.now() < deadline) {
+    waiters = await lockWaiters(holder);
+    if (waiters.length >= count) return waiters;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`expected ${count} lock waiters, observed ${JSON.stringify(waiters)}`);
+}
+
+it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
+  'S15 初态三：真实 PostgreSQL 屏障交换先到顺序均观察到锁等待、无死锁、旧游标 409 与无幽灵组',
+  async () => {
+    // 顺序一：归档 B 先拿来源锁并结清 A，停在账号版本锁前；HTTP 到期读取随后等待。
+    await withAttentionFixture(async (f) => {
+      const clock = requireAttentionClock(f);
+      const scenario = await setupS15ExpiringPair(f);
+      const page = await f.request('GET', `${attentionUrl}?view=recent&limit=1`);
+      const oldCursor = page.json().data.nextCursor as string;
+      expect(oldCursor).toBeTruthy();
+      await clock.set(scenario.deadlineText);
+      const holder = new pg.Client({ connectionString: f.databaseUrl });
+      await holder.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT owner_user_id FROM code_attention_owner_state WHERE owner_user_id = $1 FOR UPDATE', [f.ownerId]);
+        const archivePromise = f.request('POST', `/api/v1/code/sessions/${scenario.bSession}/archive`);
+        let waiters = await waitForLockWaiterCount(holder, 1);
+        const readPromise = f.request('GET', `${attentionUrl}?limit=10`);
+        waiters = await waitForLockWaiterCount(holder, 2);
+        expect(waiters.every(({ wait_event_type }) => wait_event_type === 'Lock')).toBe(true);
+        const timeline = waiters.map(({ wait_event_type, wait_event, state }) => ({ wait_event_type, wait_event, state }));
+        await holder.query('COMMIT');
+        const [archive, read] = await Promise.all([archivePromise, readPromise]);
+        expect(archive.statusCode, archive.body).toBe(200);
+        expect(read.statusCode, read.body).toBe(200);
+        const expectedRevision = (BigInt(scenario.initial.revision) + 1n).toString();
+        expect(read.json().data.revision).toBe(expectedRevision);
+        expect(read.json().data.counts).toEqual({ unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 });
+        expect(read.json().data.recent).toEqual([]);
+        expect(await attentionGroupRows(f)).toEqual([]);
+        const metaAfter = await attentionMetaRow(f);
+        expect(metaAfter).toMatchObject({
+          source_revision: expectedRevision, generation: scenario.meta.generation, dirty: false,
+          recent_unread_count: '0', valid_until_text: null,
+        });
+        const [aAfter, bAfter] = await attentionEventStates(f, [scenario.aEvent, scenario.bEvent]);
+        expect(aAfter).toMatchObject({ settled_reason: 'expired' });
+        expect(bAfter).toMatchObject({ settled_reason: 'archived' });
+        expect(aAfter!.xmin).toBe(bAfter!.xmin);
+        const stale = await f.request('GET',
+          `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+        expect(stale.statusCode).toBe(409);
+        expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+        console.log('[S15][OVERLAP]', JSON.stringify({
+          order: 'archive-first', observedWaiters: waiters.length, timeline,
+          archiveStatus: archive.statusCode, readStatus: read.statusCode,
+          readRevision: read.json().data.revision, metaRevision: metaAfter.source_revision,
+          validUntil: metaAfter.valid_until_text, oldCursorStatus: stale.statusCode,
+          sameTransactionXmin: aAfter!.xmin,
+        }));
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await holder.end();
+      }
+    }, { clockIso: s15BaseIso() });
+
+    // 顺序二：HTTP 到期入口先锁到期来源并停在投影写入前；归档 B 随后等待同一来源行锁。
+    await withAttentionFixture(async (f) => {
+      const clock = requireAttentionClock(f);
+      const scenario = await setupS15ExpiringPair(f);
+      const page = await f.request('GET', `${attentionUrl}?view=recent&limit=1`);
+      const oldCursor = page.json().data.nextCursor as string;
+      await clock.set(scenario.deadlineText);
+      const holder = new pg.Client({ connectionString: f.databaseUrl });
+      await holder.connect();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT owner_user_id FROM code_attention_group_cache_meta WHERE owner_user_id = $1 FOR UPDATE', [f.ownerId]);
+        const readPromise = f.request('GET', `${attentionUrl}?limit=10`);
+        let waiters = await waitForLockWaiterCount(holder, 1);
+        const archivePromise = f.request('POST', `/api/v1/code/sessions/${scenario.bSession}/archive`);
+        waiters = await waitForLockWaiterCount(holder, 2);
+        expect(waiters.every(({ wait_event_type }) => wait_event_type === 'Lock')).toBe(true);
+        const timeline = waiters.map(({ wait_event_type, wait_event, state }) => ({ wait_event_type, wait_event, state }));
+        await holder.query('COMMIT');
+        const [read, archive] = await Promise.all([readPromise, archivePromise]);
+        expect(read.statusCode, read.body).toBe(200);
+        expect(archive.statusCode, archive.body).toBe(200);
+        const afterExpiryRevision = (BigInt(scenario.initial.revision) + 1n).toString();
+        const finalRevision = (BigInt(scenario.initial.revision) + 2n).toString();
+        const readData = read.json().data;
+        expect([afterExpiryRevision, finalRevision]).toContain(readData.revision);
+        if (readData.revision === afterExpiryRevision) {
+          expect(readData.recent.map(({ id }: { id: string }) => id)).toEqual([scenario.bEvent]);
+          expect(readData.counts.unreadCount).toBe(1);
+        } else {
+          expect(readData.recent).toEqual([]);
+          expect(readData.counts.unreadCount).toBe(0);
+        }
+        const final = await f.snapshot('?limit=10');
+        expect(final.revision).toBe(finalRevision);
+        expect(final.counts).toEqual({ unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 });
+        expect(final.recent).toEqual([]);
+        expect(await attentionGroupRows(f)).toEqual([]);
+        const metaAfter = await attentionMetaRow(f);
+        expect(metaAfter).toMatchObject({
+          source_revision: finalRevision, generation: scenario.meta.generation, dirty: false,
+          recent_unread_count: '0', valid_until_text: null,
+        });
+        const [aAfter, bAfter] = await attentionEventStates(f, [scenario.aEvent, scenario.bEvent]);
+        expect(aAfter).toMatchObject({ settled_reason: 'expired' });
+        expect(bAfter).toMatchObject({ settled_reason: 'archived' });
+        expect(aAfter!.xmin).not.toBe(bAfter!.xmin);
+        const stale = await f.request('GET',
+          `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+        expect(stale.statusCode).toBe(409);
+        expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+        console.log('[S15][OVERLAP]', JSON.stringify({
+          order: 'http-first', observedWaiters: waiters.length, timeline,
+          readStatus: read.statusCode, archiveStatus: archive.statusCode,
+          readRevision: readData.revision, finalRevision: final.revision,
+          metaRevision: metaAfter.source_revision, validUntil: metaAfter.valid_until_text,
+          oldCursorStatus: stale.statusCode,
+        }));
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await holder.end();
+      }
+    }, { clockIso: s15BaseIso() });
+  },
+  90_000
+);
+
+it('S15 入口：取消归档 B 合并已到期 A，B 旧来源不复活且无关 C 组行保持', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15ClockTimes(f, clock);
+    const aSession = await f.session();
+    const bSession = await f.session();
+    const cSession = await f.session();
+    const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+    const bEvent = await recordRecentEventAtText(f, bSession, '1', 'failed', times.b_at);
+    const cEvent = await recordRecentEventAtText(f, cSession, '1', 'failed', times.c_at);
+    for (const id of [aSession, bSession, cSession]) await settleSessionIdle(f, id);
+    const initial = await f.snapshot('?limit=10');
+    expect(initial.counts).toEqual({ unreadCount: 3, pendingCount: 0, ignoredPendingCount: 0 });
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    expect(oldCursor).toBeTruthy();
+    const archived = await f.request('POST', `/api/v1/code/sessions/${bSession}/archive`);
+    expect(archived.statusCode, archived.body).toBe(200);
+    const afterArchive = await f.snapshot('?limit=10');
+    expect(afterArchive.counts.unreadCount).toBe(2);
+    expect(afterArchive.recent.map(({ id }) => id).sort()).toEqual([aEvent, cEvent].sort());
+    const cGroupBefore = (await attentionGroupRows(f)).find((row) => row.id === cEvent)!;
+    const archiveMeta = await attentionMetaRow(f);
+    const owner = await f.client();
+    await clock.set(await eventDeadlineText(f, aEvent));
+    const unarchived = await f.request('POST', `/api/v1/code/sessions/${bSession}/unarchive`);
+    expect(unarchived.statusCode, unarchived.body).toBe(200);
+    const expectedRevision = (BigInt(afterArchive.revision) + 1n).toString();
+    await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
+      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+    })), { timeout: 5000 });
+    const after = await f.snapshot('?limit=10');
+    expect(after.revision).toBe(expectedRevision);
+    expect(after.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(after.recent.map(({ id }) => id)).toEqual([cEvent]);
+    expect(await attentionGroupRows(f)).toEqual([cGroupBefore]);
+    const [aAfter, bAfter, cAfter] = await attentionEventStates(f, [aEvent, bEvent, cEvent]);
+    expect(aAfter).toMatchObject({ settled_reason: 'expired' });
+    expect(bAfter).toMatchObject({ settled_reason: 'archived' });
+    expect(cAfter).toMatchObject({ settled_reason: null });
+    expect(await attentionMetaRow(f)).toMatchObject({
+      source_revision: expectedRevision, generation: archiveMeta.generation, dirty: false,
+      recent_unread_count: '1', valid_until_text: await eventDeadlineText(f, cEvent),
+    });
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    console.log('[S15][ENTRY]', JSON.stringify({
+      entry: 'unarchive', initialRevision: initial.revision, finalRevision: after.revision,
+      aReason: aAfter!.settled_reason, bReason: bAfter!.settled_reason, keptGroupXmin: cGroupBefore.xmin,
+      counts: after.counts, oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15 入口：永久删除已归档 B 合并已到期 A，无关 C 保持且无幽灵组', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15ClockTimes(f, clock);
+    const aSession = await f.session();
+    const bSession = await f.session();
+    const cSession = await f.session();
+    const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+    const bEvent = await recordRecentEventAtText(f, bSession, '1', 'failed', times.b_at);
+    const cEvent = await recordRecentEventAtText(f, cSession, '1', 'failed', times.c_at);
+    for (const id of [aSession, bSession, cSession]) await settleSessionIdle(f, id);
+    await f.snapshot('?limit=10');
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    expect((await f.request('POST', `/api/v1/code/sessions/${bSession}/archive`)).statusCode).toBe(200);
+    const afterArchive = await f.snapshot('?limit=10');
+    const archiveMeta = await attentionMetaRow(f);
+    const cGroupBefore = (await attentionGroupRows(f)).find((row) => row.id === cEvent)!;
+    const owner = await f.client();
+    await clock.set(await eventDeadlineText(f, aEvent));
+    const deleted = await f.request('DELETE', `/api/v1/code/sessions/${bSession}`);
+    expect(deleted.statusCode, deleted.body).toBe(200);
+    const expectedRevision = (BigInt(afterArchive.revision) + 1n).toString();
+    await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
+      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+    })), { timeout: 5000 });
+    const after = await f.snapshot('?limit=10');
+    expect(after.revision).toBe(expectedRevision);
+    expect(after.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(after.recent.map(({ id }) => id)).toEqual([cEvent]);
+    expect(await attentionGroupRows(f)).toEqual([cGroupBefore]);
+    const events = await attentionEventStates(f, [aEvent, bEvent, cEvent]);
+    expect(events.find(({ id }) => id === aEvent)).toMatchObject({ settled_reason: 'expired' });
+    expect(events.find(({ id }) => id === bEvent)).toBeUndefined();
+    expect(events.find(({ id }) => id === cEvent)).toMatchObject({ settled_reason: null });
+    expect(await f.db.query('SELECT id FROM code_sessions WHERE id = $1', [bSession])).toEqual([]);
+    expect(await attentionMetaRow(f)).toMatchObject({
+      source_revision: expectedRevision, generation: archiveMeta.generation, dirty: false,
+      recent_unread_count: '1', valid_until_text: await eventDeadlineText(f, cEvent),
+    });
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    console.log('[S15][ENTRY]', JSON.stringify({
+      entry: 'delete', initialRevision: afterArchive.revision, finalRevision: after.revision,
+      aReason: 'expired', bRemoved: true, keptGroupXmin: cGroupBefore.xmin, counts: after.counts,
+      oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15 入口：撤销另一项目权限合并已到期 A，被撤项目来源移除而无关 C 保持', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15ClockTimes(f, clock);
+    const project2Path = path.join(f.home, 's15-project-2');
+    await mkdir(project2Path);
+    const project2Response = await f.request('POST', '/api/v1/code/projects', {
+      name: 'S15 revoke project', absPath: project2Path,
+    });
+    expect(project2Response.statusCode, project2Response.body).toBe(201);
+    const project2Id = project2Response.json().data.id as string;
+    const sessionIn = async (projectId: string) => {
+      const response = await f.request('POST', '/api/v1/code/sessions', {
+        projectId, agentId: 'codex', permissionMode: 'approval', runtimeKind: 'acp',
+      });
+      expect(response.statusCode, response.body).toBe(201);
+      return response.json().data.id as string;
+    };
+    const aSession = await f.session();
+    const cSession = await f.session();
+    const bSession = await sessionIn(project2Id);
+    const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+    const bEvent = await recordRecentEventAtText(f, bSession, '1', 'failed', times.b_at);
+    const cEvent = await recordRecentEventAtText(f, cSession, '1', 'failed', times.c_at);
+    for (const id of [aSession, bSession, cSession]) await settleSessionIdle(f, id);
+    await f.snapshot('?limit=10');
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    expect(oldCursor).toBeTruthy();
+    const cGroupBefore = (await attentionGroupRows(f)).find((row) => row.id === cEvent)!;
+    const initialMeta = await attentionMetaRow(f);
+    const owner = await f.client();
+    await clock.set(await eventDeadlineText(f, aEvent));
+    const revoked = await f.request('DELETE', `/api/v1/code/projects/${project2Id}`);
+    expect(revoked.statusCode, revoked.body).toBe(200);
+    const expectedRevision = (BigInt(initialMeta.source_revision) + 1n).toString();
+    await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
+      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+    })), { timeout: 5000 });
+    const after = await f.snapshot('?limit=10');
+    expect(after.revision).toBe(expectedRevision);
+    expect(after.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(after.recent.map(({ id }) => id)).toEqual([cEvent]);
+    expect(await attentionGroupRows(f)).toEqual([cGroupBefore]);
+    const events = await attentionEventStates(f, [aEvent, bEvent, cEvent]);
+    expect(events.find(({ id }) => id === aEvent)).toMatchObject({ settled_reason: 'expired' });
+    expect(events.find(({ id }) => id === bEvent)).toBeUndefined();
+    expect(events.find(({ id }) => id === cEvent)).toMatchObject({ settled_reason: null });
+    expect(await f.db.query('SELECT id FROM authorized_projects WHERE id = $1', [project2Id])).toEqual([]);
+    expect(await attentionMetaRow(f)).toMatchObject({
+      source_revision: expectedRevision, generation: initialMeta.generation, dirty: false,
+      recent_unread_count: '1', valid_until_text: await eventDeadlineText(f, cEvent),
+    });
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    console.log('[S15][ENTRY]', JSON.stringify({
+      entry: 'project-revoke', initialRevision: initialMeta.source_revision, finalRevision: after.revision,
+      aReason: 'expired', bRemoved: true, keptGroupXmin: cGroupBefore.xmin, counts: after.counts,
+      oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15 入口：恢复成功结清 B 旧异常时同事务合并到期 A，无关 C 保持且帧同版', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15ClockTimes(f, clock);
+    const aSession = await f.session();
+    const cSession = await f.session();
+    const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+    const cEvent = await recordRecentEventAtText(f, cSession, '1', 'failed', times.c_at);
+    await settleSessionIdle(f, aSession);
+    await settleSessionIdle(f, cSession);
+    const bSession = await f.session();
+    const bRun = await f.activate(bSession, '1');
+    await f.stream({ ...bRun, kind: 'error', content: 'S15 recovery failure' });
+    await vi.waitFor(async () => {
+      const [row] = await f.db.query<{ terminal_processed_at: Date | string | null }>(
+        'SELECT terminal_processed_at FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2',
+        [bSession, bRun.runId]
+      );
+      expect(row?.terminal_processed_at).toBeTruthy();
+      const [event] = await f.db.query<{ id: string }>(
+        "SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1 AND kind = 'failed'", [bSession]
+      );
+      expect(event).toBeDefined();
+    }, { timeout: 5000 });
+    const [bEventRow] = await f.db.query<{ id: string }>(
+      "SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1 AND kind = 'failed'", [bSession]
+    );
+    const bEvent = bEventRow!.id;
+    await settleSessionIdle(f, bSession);
+    await f.db.query(
+      "UPDATE code_sessions SET external_session_ref = 'external-fixture', recovery_status = 'pending' WHERE id = $1",
+      [bSession]
+    );
+    const initial = await f.snapshot('?limit=10');
+    expect(initial.counts).toEqual({ unreadCount: 3, pendingCount: 0, ignoredPendingCount: 0 });
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    const cGroupBefore = (await attentionGroupRows(f)).find((row) => row.id === cEvent)!;
+    const owner = await f.client();
+    await clock.set(await eventDeadlineText(f, aEvent));
+    f.rpc.set('code.recovery.resume', () => ({ status: 'recovered' }));
+    const recovery = await f.request('POST', `/api/v1/code/sessions/${bSession}/recovery/retry`);
+    expect(recovery.statusCode, recovery.body).toBe(200);
+    expect(recovery.json().data.status).toBe('recovered');
+    const expectedRevision = (BigInt(initial.revision) + 1n).toString();
+    await vi.waitFor(() => {
+      const frame = owner.frames.find(({ type, payload }) =>
+        type === 'code.attention.changed' && payload?.revision === expectedRevision);
+      expect(frame).toBeDefined();
+      expect(frame?.payload?.refetchAll).toBe(false);
+      expect([...((frame?.payload?.affectedIds as string[] | undefined) ?? [])].sort()).toEqual([aEvent, bEvent].sort());
+    }, { timeout: 5000 });
+    const after = await f.snapshot('?limit=10');
+    expect(after.revision).toBe(expectedRevision);
+    expect(after.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(after.recent.map(({ id }) => id)).toEqual([cEvent]);
+    expect(await attentionGroupRows(f)).toEqual([cGroupBefore]);
+    const [aAfter, bAfter] = await attentionEventStates(f, [aEvent, bEvent]);
+    expect(aAfter).toMatchObject({ settled_reason: 'expired' });
+    expect(bAfter).toMatchObject({ settled_reason: 'recovered' });
+    expect(aAfter!.xmin).toBe(bAfter!.xmin);
+    expect(await attentionMetaRow(f)).toMatchObject({
+      source_revision: expectedRevision, dirty: false, recent_unread_count: '1',
+      valid_until_text: await eventDeadlineText(f, cEvent),
+    });
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    console.log('[S15][ENTRY]', JSON.stringify({
+      entry: 'recovery-success', initialRevision: initial.revision, finalRevision: after.revision,
+      aReason: aAfter!.settled_reason, bReason: bAfter!.settled_reason, sameTransactionXmin: aAfter!.xmin,
+      keptGroupXmin: cGroupBefore.xmin, counts: after.counts, oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15 入口：任务成功结清 B 待办时同事务合并到期 A，无关 C 保持且帧同版', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15ClockTimes(f, clock);
+    const aSession = await f.session();
+    const cSession = await f.session();
+    const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+    const cEvent = await recordRecentEventAtText(f, cSession, '1', 'failed', times.c_at);
+    await settleSessionIdle(f, aSession);
+    await settleSessionIdle(f, cSession);
+    const parentSession = await f.session();
+    const bSession = await f.session();
+    await f.db.query('UPDATE code_sessions SET parent_session_id = $1, root_session_id = $1, depth = 1 WHERE id = $2',
+      [parentSession, bSession]);
+    const bRun = await f.activate(bSession, '1');
+    f.send('code.approval.requested', {
+      ...bRun, workerReqId: randomUUID(), actionType: 'terminal_exec', commandText: 'S15 synthetic task success approval',
+    });
+    await vi.waitFor(async () => {
+      const [event] = await f.db.query<{ id: string }>(
+        "SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1 AND kind = 'approval'", [bSession]
+      );
+      expect(event).toBeDefined();
+      expect((await f.snapshot()).counts.pendingCount).toBe(1);
+    }, { timeout: 5000 });
+    const [approvalEventRow] = await f.db.query<{ id: string }>(
+      "SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1 AND kind = 'approval'", [bSession]
+    );
+    const approvalEvent = approvalEventRow!.id;
+    const initial = await f.snapshot('?limit=10');
+    expect(initial.counts).toEqual({ unreadCount: 3, pendingCount: 1, ignoredPendingCount: 0 });
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    const cGroupBefore = (await attentionGroupRows(f)).find((row) => row.id === cEvent)!;
+    const owner = await f.client();
+    await clock.set(await eventDeadlineText(f, aEvent));
+    await f.stream({ ...bRun, kind: 'done', content: 'S15 synthetic done' });
+    await vi.waitFor(async () => {
+      const [row] = await f.db.query<{ terminal_processed_at: Date | string | null }>(
+        'SELECT terminal_processed_at FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2',
+        [bSession, bRun.runId]
+      );
+      expect(row?.terminal_processed_at).toBeTruthy();
+      const [event] = await f.db.query<{ settled_at: Date | string | null }>(
+        'SELECT settled_at FROM code_attention_events WHERE id = $1', [approvalEvent]
+      );
+      expect(event?.settled_at).not.toBeNull();
+    }, { timeout: 5000 });
+    const expectedRevision = (BigInt(initial.revision) + 1n).toString();
+    await vi.waitFor(() => {
+      const frame = owner.frames.find(({ type, payload }) =>
+        type === 'code.attention.changed' && payload?.revision === expectedRevision);
+      expect(frame).toBeDefined();
+      expect(frame?.payload?.refetchAll).toBe(false);
+      expect([...((frame?.payload?.affectedIds as string[] | undefined) ?? [])].sort()).toEqual([aEvent, approvalEvent].sort());
+    }, { timeout: 5000 });
+    expect(await attentionMetaRow(f)).toMatchObject({
+      source_revision: expectedRevision, dirty: false, recent_unread_count: '1',
+      valid_until_text: await eventDeadlineText(f, cEvent),
+    });
+    expect(await attentionGroupRows(f)).toEqual([cGroupBefore]);
+    const [aAfter, approvalAfter] = await attentionEventStates(f, [aEvent, approvalEvent]);
+    expect(aAfter).toMatchObject({ settled_reason: 'expired' });
+    expect(approvalAfter!.settled_at_text).not.toBeNull();
+    expect(aAfter!.xmin).toBe(approvalAfter!.xmin);
+    const after = await f.snapshot('?limit=10');
+    expect(after.revision).toBe(expectedRevision);
+    expect(after.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(after.recent.map(({ id }) => id)).toEqual([cEvent]);
+    expect(after.pending).toEqual([]);
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    console.log('[S15][ENTRY]', JSON.stringify({
+      entry: 'task-success', initialRevision: initial.revision, finalRevision: after.revision,
+      aReason: aAfter!.settled_reason, approvalSettled: true, sameTransactionXmin: aAfter!.xmin,
+      keptGroupXmin: cGroupBefore.xmin, counts: after.counts, oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15 入口：审批决议结清 B 时同事务合并到期 A，待办与未读按来源身份核对且帧同版', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15ClockTimes(f, clock);
+    const aSession = await f.session();
+    const cSession = await f.session();
+    const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+    const cEvent = await recordRecentEventAtText(f, cSession, '1', 'failed', times.c_at);
+    await settleSessionIdle(f, aSession);
+    await settleSessionIdle(f, cSession);
+    const bSession = await f.session();
+    const bTarget = await f.activate(bSession, '1');
+    f.send('code.approval.requested', {
+      ...bTarget, workerReqId: randomUUID(), actionType: 'terminal_exec', commandText: 'S15 synthetic approval decision',
+    });
+    await vi.waitFor(async () => {
+      const [event] = await f.db.query<{ id: string }>(
+        "SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1 AND kind = 'approval'", [bSession]
+      );
+      expect(event).toBeDefined();
+      expect((await f.snapshot()).counts.pendingCount).toBe(1);
+    }, { timeout: 5000 });
+    const [approvalRow] = await f.db.query<{ id: string; source_id: string }>(
+      "SELECT id::text AS id, source_id::text AS source_id FROM code_attention_events WHERE code_session_id = $1 AND kind = 'approval'",
+      [bSession]
+    );
+    const approvalEvent = approvalRow!.id;
+    const initial = await f.snapshot('?limit=10');
+    expect(initial.counts).toEqual({ unreadCount: 3, pendingCount: 1, ignoredPendingCount: 0 });
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    const cGroupBefore = (await attentionGroupRows(f)).find((row) => row.id === cEvent)!;
+    const owner = await f.client();
+    await clock.set(await eventDeadlineText(f, aEvent));
+    const decision = await f.request('POST', `/api/v1/code/approvals/${approvalRow!.source_id}/decision`, { decision: 'approve' });
+    expect(decision.statusCode, decision.body).toBe(200);
+    const expectedRevision = (BigInt(initial.revision) + 1n).toString();
+    await vi.waitFor(() => {
+      const frame = owner.frames.find(({ type, payload }) =>
+        type === 'code.attention.changed' && payload?.revision === expectedRevision);
+      expect(frame).toBeDefined();
+      expect(frame?.payload?.refetchAll).toBe(false);
+      expect([...((frame?.payload?.affectedIds as string[] | undefined) ?? [])].sort()).toEqual([aEvent, approvalEvent].sort());
+    }, { timeout: 5000 });
+    const after = await f.snapshot('?limit=10');
+    expect(after.revision).toBe(expectedRevision);
+    expect(after.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(after.recent.map(({ id }) => id)).toEqual([cEvent]);
+    expect(after.pending).toEqual([]);
+    expect(await attentionGroupRows(f)).toEqual([cGroupBefore]);
+    const [aAfter, approvalAfter] = await attentionEventStates(f, [aEvent, approvalEvent]);
+    expect(aAfter).toMatchObject({ settled_reason: 'expired' });
+    expect(approvalAfter).toMatchObject({ settled_reason: 'source_resolved' });
+    expect(aAfter!.xmin).toBe(approvalAfter!.xmin);
+    expect(await attentionMetaRow(f)).toMatchObject({
+      source_revision: expectedRevision, dirty: false, recent_unread_count: '1',
+      valid_until_text: await eventDeadlineText(f, cEvent),
+    });
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    console.log('[S15][ENTRY]', JSON.stringify({
+      entry: 'approval-decision', initialRevision: initial.revision, finalRevision: after.revision,
+      aReason: aAfter!.settled_reason, approvalReason: approvalAfter!.settled_reason,
+      sameTransactionXmin: aAfter!.xmin, keptGroupXmin: cGroupBefore.xmin, counts: after.counts,
+      oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15 回滚与权限边界：家人拒绝与过期项 409 均零版本/零帧/零读态改动，随后重取才结清', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15ClockTimes(f, clock);
+    const aSession = await f.session();
+    const aEvent = await recordRecentEventAtText(f, aSession, '1', 'failed', times.a_at);
+    await settleSessionIdle(f, aSession);
+    const initial = await f.snapshot('?limit=10');
+    expect(initial.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    const metaBefore = await attentionMetaRow(f);
+    const groupBefore = await attentionGroupRows(f);
+    const owner = await f.client();
+    const family = await f.client(f.familyToken);
+    await clock.set(await eventDeadlineText(f, aEvent));
+    for (const [method, url, payload] of [
+      ['GET', attentionUrl, undefined],
+      ['GET', `${attentionUrl}/counts`, undefined],
+      ['GET', `${attentionUrl}/groups/${aEvent}?revision=${initial.revision}`, undefined],
+      ['PATCH', `${attentionUrl}/events`, { action: 'read', ids: [aEvent] }],
+      ['PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [aEvent] }],
+      ['PATCH', `${attentionUrl}/preferences`, { quiet: true }],
+    ] as const) {
+      const response = await f.request(method, url, payload, f.familyToken);
+      expect(response.statusCode).toBe(403);
+      expect(response.json().error.code).toBe('FORBIDDEN');
+      expect(response.body).not.toContain(aEvent);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(family.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+    expect(owner.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([]);
+    expect(await attentionMetaRow(f)).toEqual(metaBefore);
+    expect(await attentionGroupRows(f)).toEqual(groupBefore);
+    expect((await attentionEventStates(f, [aEvent]))[0]).toMatchObject({ settled_reason: null, read_at_text: null });
+    expect((await f.db.query<{ revision: string }>(
+      'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [f.ownerId]
+    ))[0]!.revision).toBe(initial.revision);
+
+    const rejected = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [aEvent] });
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json().error.code).toBe('ALREADY_RESOLVED');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(owner.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([]);
+    expect(await attentionMetaRow(f)).toEqual(metaBefore);
+    expect(await attentionGroupRows(f)).toEqual(groupBefore);
+    expect((await attentionEventStates(f, [aEvent]))[0]).toMatchObject({ settled_reason: null, read_at_text: null });
+    expect((await f.db.query<{ revision: string }>(
+      'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [f.ownerId]
+    ))[0]!.revision).toBe(initial.revision);
+
+    const after = await f.snapshot('?limit=10');
+    const expectedRevision = (BigInt(initial.revision) + 1n).toString();
+    expect(after.revision).toBe(expectedRevision);
+    expect(after.counts).toEqual({ unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(after.recent).toEqual([]);
+    await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
+      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+    })), { timeout: 5000 });
+    expect((await attentionEventStates(f, [aEvent]))[0]).toMatchObject({ settled_reason: 'expired' });
+    expect(await attentionGroupRows(f)).toEqual([]);
+    console.log('[S15][ROLLBACK]', JSON.stringify({
+      initialRevision: initial.revision, familyStatus: 403, rejectedStatus: 409,
+      finalRevision: after.revision, finalReason: 'expired', counts: after.counts,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
