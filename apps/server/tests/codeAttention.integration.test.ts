@@ -10,6 +10,7 @@ import type { CodeAttentionListDto } from '@nbot/shared';
 import { createApp } from '../src/app.js';
 import { createDbContext, type DbContext } from '../src/db/index.js';
 import { CodeAttentionService, recordRunAttention } from '../src/services/codeAttention.js';
+import { settleExpiredRecentEventsTx } from '../src/services/codeAttentionGroups.js';
 import { withCodeSessionDispatch } from '../src/services/codeDispatchState.js';
 import type { ClientHub } from '../src/ws/clientHub.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
@@ -3001,3 +3002,507 @@ it('S15 回滚与权限边界：家人拒绝与过期项 409 均零版本/零帧
     }));
   }, { clockIso: s15BaseIso() });
 }, 60_000);
+
+// ---------- S15 第 2 次定向回修：混合到期分区截断不漏、安全回退与正常入口 ----------
+
+function s15SessionUuid(index: number): string {
+  return `00000000-0000-0000-0000-${index.toString(16).padStart(12, '0')}`;
+}
+
+type S15SeedEvent = {
+  sessionId: string;
+  eventId: string;
+  sourceKey: string;
+  occurredAt: string;
+  ignoredAt?: string | null;
+};
+
+/** 以真实权威表批量夹具建立到期矩阵；业务动作仍全部经真实 HTTP/Worker/WS 入口。 */
+async function seedS15RecentEvents(f: AttentionFixture, seeds: S15SeedEvent[]) {
+  const sessionIds = [...new Set(seeds.map((seed) => seed.sessionId))].sort();
+  await f.db.query(
+    `INSERT INTO code_sessions (id, project_id, agent_id, title, status)
+     SELECT t.id, $2::uuid, 'codex', 's15-' || t.id::text, 'failed'
+     FROM unnest($1::uuid[]) AS t(id)`,
+    [sessionIds, f.projectId]
+  );
+  await f.db.query(
+    `INSERT INTO code_attention_events
+       (id, owner_user_id, code_session_id, kind, source_key, occurred_at, ignored_at)
+     SELECT t.event_id, $2::uuid, t.session_id, 'failed', t.source_key, t.occurred_at, t.ignored_at
+     FROM unnest($1::uuid[], $3::uuid[], $4::text[], $5::timestamptz[], $6::timestamptz[])
+       AS t(event_id, session_id, source_key, occurred_at, ignored_at)`,
+    [seeds.map((seed) => seed.eventId), f.ownerId, seeds.map((seed) => seed.sessionId),
+      seeds.map((seed) => seed.sourceKey), seeds.map((seed) => seed.occurredAt),
+      seeds.map((seed) => seed.ignoredAt ?? null)]
+  );
+}
+
+/** 业务路径夹具时点：初始均未到期；推进到 advance_at 后 early/late 到期而 B/C 仍有效。 */
+async function s15BusinessTimes(f: AttentionFixture, clock: AttentionTestClock) {
+  const base = await clock.read();
+  const [row] = await f.db.query<{
+    early_at: string; late_at: string; advance_at: string; b_at: string; c_at: string;
+  }>(
+    `SELECT ($1::timestamptz - INTERVAL '168 hours' + INTERVAL '2 minutes')::text AS early_at,
+        ($1::timestamptz - INTERVAL '168 hours' + INTERVAL '20 minutes')::text AS late_at,
+        ($1::timestamptz + INTERVAL '25 minutes')::text AS advance_at,
+        ($1::timestamptz - INTERVAL '60 seconds')::text AS b_at,
+        ($1::timestamptz - INTERVAL '30 seconds')::text AS c_at`,
+    [base]
+  );
+  return { base, ...row! };
+}
+
+/** 未到期无关待办：真实 Worker 审批协议落库，只计待办与待办未读，不进入近期分组。 */
+async function seedS15PendingApproval(f: AttentionFixture) {
+  const sessionId = await f.session();
+  const target = await f.activate(sessionId, '1');
+  f.send('code.approval.requested', {
+    ...target, workerReqId: randomUUID(), actionType: 'terminal_exec', commandText: 'S15 synthetic pending approval',
+  });
+  let row: { id: string; source_id: string } | undefined;
+  await vi.waitFor(async () => {
+    [row] = await f.db.query<{ id: string; source_id: string }>(
+      `SELECT id::text AS id, source_id::text AS source_id FROM code_attention_events
+       WHERE code_session_id = $1 AND kind = 'approval'`, [sessionId]
+    );
+    expect(row).toBeDefined();
+  }, { timeout: 5000 });
+  return { sessionId, eventId: row!.id, sourceId: row!.source_id };
+}
+
+it('S15/M2-BIZ-11 到期结清矩阵：200/201/202、混合、全忽略、末条唯一可见与同分区多来源截断不漏且越界回退', async () => {
+  await withAttentionFixture(async (f) => {
+    const occurred = '2026-12-10T00:00:00.000000Z';
+    const now = '2026-12-17T00:00:00.000000Z';
+    const reset = async () => {
+      await f.db.query('DELETE FROM code_attention_events WHERE owner_user_id = $1', [f.ownerId]);
+      await f.db.query('DELETE FROM code_sessions WHERE project_id = $1', [f.projectId]);
+    };
+    const run = async (name: string, total: number, ignoredIndexes: number[]) => {
+      await reset();
+      const ignored = new Set(ignoredIndexes);
+      const seeds: S15SeedEvent[] = [];
+      for (let index = 1; index <= total; index += 1) {
+        const id = s15SessionUuid(index);
+        seeds.push({
+          sessionId: id, eventId: id, sourceKey: `s15-matrix:${index}`,
+          occurredAt: occurred, ignoredAt: ignored.has(index) ? now : null,
+        });
+      }
+      await seedS15RecentEvents(f, seeds);
+      const result = await f.db.withTransaction((tx) => settleExpiredRecentEventsTx(tx, f.ownerId, now));
+      const [dbState] = await f.db.query<{ settled: number; uncleared: number; rows: number }>(
+        `SELECT COUNT(*) FILTER (WHERE settled_reason = 'expired')::int AS settled,
+            COUNT(*) FILTER (WHERE settled_at IS NULL)::int AS uncleared,
+            COUNT(*)::int AS rows
+         FROM code_attention_events WHERE owner_user_id = $1`, [f.ownerId]
+      );
+      const spanKeys = new Set(result.spans.map((span) => `${span.sessionId}:${span.kind}`));
+      const lastId = s15SessionUuid(total);
+      console.log('[S15][MATRIX-DIRECT]', JSON.stringify({
+        name, total, ignored: ignored.size, settledCount: result.settledCount,
+        keys: result.expiredPartitionKeys.length, spans: result.spans.length, overflow: result.overflow,
+        lastInSpan: spanKeys.has(`${lastId}:failed`),
+        lastInKeys: result.expiredPartitionKeys.includes(`${lastId}:failed`),
+        dbSettled: dbState!.settled, uncleared: dbState!.uncleared,
+      }));
+      expect(dbState).toEqual({ settled: total, uncleared: 0, rows: total });
+      return { result, spanKeys, lastId };
+    };
+
+    const c200 = await run('200-all-visible', 200, []);
+    expect(c200.result).toMatchObject({ settledCount: 200, overflow: false });
+    expect(c200.result.expiredPartitionKeys).toHaveLength(200);
+    expect(c200.result.spans).toHaveLength(200);
+    expect(c200.spanKeys.has(`${c200.lastId}:failed`)).toBe(true);
+
+    const c201 = await run('201-all-visible', 201, []);
+    expect(c201.result).toMatchObject({ settledCount: 201, overflow: true, spans: [] });
+    expect(c201.result.expiredPartitionKeys).toHaveLength(201);
+
+    const c202 = await run('202-all-visible', 202, []);
+    expect(c202.result).toMatchObject({ settledCount: 202, overflow: true, spans: [] });
+    expect(c202.result.expiredPartitionKeys).toHaveLength(201);
+
+    const c202FirstIgnored = await run('202-first-ignored', 202, [1]);
+    expect(c202FirstIgnored.result).toMatchObject({ settledCount: 202, overflow: true, spans: [] });
+    expect(c202FirstIgnored.result.expiredPartitionKeys).toHaveLength(201);
+    expect(c202FirstIgnored.result.expiredPartitionKeys).toContain(`${c202FirstIgnored.lastId}:failed`);
+
+    const c202Mixed200 = await run('202-two-first-ignored-200-visible', 202, [1, 2]);
+    expect(c202Mixed200.result).toMatchObject({ settledCount: 202, overflow: false });
+    expect(c202Mixed200.result.expiredPartitionKeys).toHaveLength(200);
+    expect(c202Mixed200.result.spans).toHaveLength(200);
+    expect(c202Mixed200.spanKeys.has(`${c202Mixed200.lastId}:failed`)).toBe(true);
+    expect(c202Mixed200.spanKeys.has(`${s15SessionUuid(1)}:failed`)).toBe(false);
+    expect(c202Mixed200.spanKeys.has(`${s15SessionUuid(2)}:failed`)).toBe(false);
+
+    const c202LastUnique = await run('202-first-201-ignored-last-visible', 202,
+      Array.from({ length: 201 }, (_, index) => index + 1));
+    expect(c202LastUnique.result).toMatchObject({ settledCount: 202, overflow: false });
+    expect(c202LastUnique.result.expiredPartitionKeys).toEqual([`${c202LastUnique.lastId}:failed`]);
+    expect(c202LastUnique.result.spans).toHaveLength(1);
+    expect(c202LastUnique.result.spans[0]).toMatchObject({
+      sessionId: c202LastUnique.lastId, kind: 'failed',
+      minId: c202LastUnique.lastId, maxId: c202LastUnique.lastId,
+    });
+
+    const c202Ignored = await run('202-all-ignored', 202,
+      Array.from({ length: 202 }, (_, index) => index + 1));
+    expect(c202Ignored.result).toMatchObject({ settledCount: 202, overflow: false, spans: [] });
+    expect(c202Ignored.result.expiredPartitionKeys).toEqual([]);
+
+    // 同分区多来源：199 个单条可见分区 + 1 个含两条跨十分钟可见来源与一条忽略来源的分区。
+    await reset();
+    const multiSession = s15SessionUuid(900);
+    const earlyMultiEvent = s15SessionUuid(900);
+    const lateMultiEvent = s15SessionUuid(901);
+    const ignoredMultiEvent = s15SessionUuid(902);
+    const seeds: S15SeedEvent[] = [];
+    for (let index = 1; index <= 199; index += 1) {
+      const id = s15SessionUuid(index);
+      seeds.push({ sessionId: id, eventId: id, sourceKey: `s15-multi:${index}`, occurredAt: occurred });
+    }
+    seeds.push(
+      { sessionId: multiSession, eventId: earlyMultiEvent, sourceKey: 's15-multi:early',
+        occurredAt: '2026-12-09T23:30:00.000000Z' },
+      { sessionId: multiSession, eventId: lateMultiEvent, sourceKey: 's15-multi:late',
+        occurredAt: '2026-12-09T23:55:00.000000Z' },
+      { sessionId: multiSession, eventId: ignoredMultiEvent, sourceKey: 's15-multi:ignored',
+        occurredAt: '2026-12-09T23:40:00.000000Z', ignoredAt: now }
+    );
+    await seedS15RecentEvents(f, seeds);
+    const multiResult = await f.db.withTransaction((tx) => settleExpiredRecentEventsTx(tx, f.ownerId, now));
+    const multiSpan = multiResult.spans.find((span) => span.sessionId === multiSession);
+    expect(multiResult).toMatchObject({ settledCount: 202, overflow: false });
+    expect(multiResult.expiredPartitionKeys).toHaveLength(200);
+    expect(multiResult.spans).toHaveLength(200);
+    expect(multiSpan).toMatchObject({ sessionId: multiSession, kind: 'failed', minId: earlyMultiEvent, maxId: lateMultiEvent });
+    expect(new Date(multiSpan!.minAt).toISOString()).toBe('2026-12-09T23:30:00.000Z');
+    expect(new Date(multiSpan!.maxAt).toISOString()).toBe('2026-12-09T23:55:00.000Z');
+    expect(await attentionEventStates(f, [earlyMultiEvent, lateMultiEvent, ignoredMultiEvent])).toEqual([
+      expect.objectContaining({ settled_reason: 'expired' }),
+      expect.objectContaining({ settled_reason: 'expired' }),
+      expect.objectContaining({ settled_reason: 'expired' }),
+    ]);
+    console.log('[S15][MATRIX-SAME-PARTITION]', JSON.stringify({
+      settledCount: multiResult.settledCount, keys: multiResult.expiredPartitionKeys.length,
+      spans: multiResult.spans.length, overflow: multiResult.overflow,
+      multiSpan: { minId: multiSpan!.minId, maxId: multiSpan!.maxId, minAt: multiSpan!.minAt, maxAt: multiSpan!.maxAt },
+    }));
+  });
+}, 90_000);
+
+it('S15/M2-BIZ-11 混合归档：200 可见分区（含同分区多来源）加已忽略来源直接归档 B 后同版且无关 C 不重写', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15BusinessTimes(f, clock);
+    const seeds: S15SeedEvent[] = [];
+    for (let index = 1; index <= 2; index += 1) {
+      const id = s15SessionUuid(index);
+      seeds.push({ sessionId: id, eventId: id, sourceKey: `s15-archive-ignored:${index}`,
+        occurredAt: times.early_at, ignoredAt: times.base });
+    }
+    for (let index = 3; index <= 201; index += 1) {
+      const id = s15SessionUuid(index);
+      seeds.push({ sessionId: id, eventId: id, sourceKey: `s15-archive-visible:${index}`,
+        occurredAt: times.early_at });
+    }
+    const multiSession = s15SessionUuid(900);
+    const multiEarlyEvent = s15SessionUuid(900);
+    const multiLateEvent = s15SessionUuid(901);
+    seeds.push(
+      { sessionId: multiSession, eventId: multiEarlyEvent, sourceKey: 's15-archive-multi:early',
+        occurredAt: times.early_at },
+      { sessionId: multiSession, eventId: multiLateEvent, sourceKey: 's15-archive-multi:late',
+        occurredAt: times.late_at }
+    );
+    await seedS15RecentEvents(f, seeds);
+    const bSession = await f.session();
+    const cSession = await f.session();
+    const bEvent = await recordRecentEventAtText(f, bSession, '1', 'failed', times.b_at);
+    const cEvent = await recordRecentEventAtText(f, cSession, '1', 'failed', times.c_at);
+    await settleSessionIdle(f, bSession);
+    await settleSessionIdle(f, cSession);
+    const pending = await seedS15PendingApproval(f);
+    const cDeadline = await eventDeadlineText(f, cEvent);
+    const initial = await f.snapshot('?limit=100');
+    expect(initial.counts).toEqual({ unreadCount: 204, pendingCount: 1, ignoredPendingCount: 0 });
+    expect(initial.pending.map(({ id }) => id)).toEqual([pending.eventId]);
+    const metaInitial = await attentionMetaRow(f);
+    expect(metaInitial).toMatchObject({ dirty: false, recent_unread_count: '203' });
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    expect(oldCursor).toBeTruthy();
+    const groupsBefore = await attentionGroupRows(f);
+    expect(groupsBefore).toHaveLength(203);
+    const cGroupBefore = groupsBefore.find((row) => row.id === cEvent)!;
+    const expiredAnchors = groupsBefore.filter((row) => row.id !== cEvent && row.id !== bEvent).map((row) => row.id);
+    expect(expiredAnchors).toHaveLength(201);
+    expect(expiredAnchors).toEqual(expect.arrayContaining([multiEarlyEvent, multiLateEvent]));
+    const desktop = await f.client();
+    const mobile = await f.client();
+
+    await clock.set(times.advance_at);
+    const archive = await f.request('POST', `/api/v1/code/sessions/${bSession}/archive`);
+    expect(archive.statusCode, archive.body).toBe(200);
+    const expectedRevision = (BigInt(initial.revision) + 1n).toString();
+    for (const client of [desktop, mobile]) {
+      await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
+        type: 'code.attention.changed',
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      })), { timeout: 5000 });
+      expect(client.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([
+        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true } }),
+      ]);
+    }
+    const metaAfter = await attentionMetaRow(f);
+    expect(metaAfter).toMatchObject({
+      source_revision: expectedRevision, generation: metaInitial.generation, dirty: false,
+      recent_unread_count: '1', valid_until_text: cDeadline,
+    });
+    expect(await attentionGroupRows(f)).toEqual([cGroupBefore]);
+    const after = await f.snapshot('?limit=100');
+    expect(after).toMatchObject({
+      revision: expectedRevision, quiet: false,
+      counts: { unreadCount: 2, pendingCount: 1, ignoredPendingCount: 0 },
+      recent: [expect.objectContaining({
+        id: cEvent, sessionId: cSession, sourceCount: 1, unreadCount: 1,
+        items: [expect.objectContaining({ id: cEvent })],
+      })],
+      pending: [expect.objectContaining({ id: pending.eventId, title: '待审批', readAt: null })],
+      ignored: [], nextCursor: null,
+    });
+    expect(after.recent).toHaveLength(1);
+    expect(JSON.stringify(after)).not.toContain('expiredPartitionKeys');
+    expect(JSON.stringify(archive.body)).not.toContain('expiredPartitionKeys');
+    const countsAfter = await f.request('GET', `${attentionUrl}/counts`);
+    expect(countsAfter.statusCode).toBe(200);
+    expect(countsAfter.json().data).toMatchObject({
+      revision: expectedRevision, counts: { unreadCount: 2, pendingCount: 1, ignoredPendingCount: 0 },
+    });
+    const cDetail = await f.request('GET', `${attentionUrl}/groups/${cEvent}?revision=${expectedRevision}&limit=10`);
+    expect(cDetail.statusCode, cDetail.body).toBe(200);
+    expect(cDetail.json().data).toMatchObject({ id: cEvent, sourceCount: 1, unreadCount: 1 });
+    expect(cDetail.json().data.items.map(({ id }: { id: string }) => id)).toEqual([cEvent]);
+    for (const anchor of [multiEarlyEvent, multiLateEvent, bEvent]) {
+      const gone = await f.request('GET', `${attentionUrl}/groups/${anchor}?revision=${expectedRevision}&limit=10`);
+      expect(gone.statusCode).toBe(404);
+    }
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    expect(await attentionEventStates(f, [multiEarlyEvent, multiLateEvent])).toEqual([
+      expect.objectContaining({ settled_reason: 'expired' }),
+      expect.objectContaining({ settled_reason: 'expired' }),
+    ]);
+    const states = await attentionEventStates(f, [bEvent, cEvent, pending.eventId]);
+    expect(states[0]).toMatchObject({ settled_reason: 'archived' });
+    expect(states[1]).toMatchObject({ settled_reason: null, read_at_text: null });
+    expect(states[2]).toMatchObject({ settled_reason: null, read_at_text: null });
+    const [settledAll] = await f.db.query<{ expired: number; pending: number }>(
+      `SELECT COUNT(*) FILTER (WHERE settled_reason = 'expired')::int AS expired,
+          COUNT(*) FILTER (WHERE settled_reason IS NULL)::int AS pending
+       FROM code_attention_events WHERE owner_user_id = $1`, [f.ownerId]
+    );
+    expect(settledAll).toEqual({ expired: 203, pending: 2 });
+    const [state] = await f.db.query<{ revision: string }>(
+      'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [f.ownerId]
+    );
+    expect(state!.revision).toBe(expectedRevision);
+    console.log('[S15][MIXED-ARCHIVE]', JSON.stringify({
+      initialRevision: initial.revision, finalRevision: after.revision,
+      expiredEvents: 203, visibleExpiredPartitions: 200, keptGroup: cEvent,
+      keptGroupXmin: cGroupBefore.xmin, keptGeneration: metaAfter.generation,
+      validUntil: metaAfter.valid_until_text, counts: after.counts,
+      pendingKept: pending.eventId, oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 90_000);
+
+it('S15/M2-BIZ-11 HTTP 首读：前 201 条已忽略、末条唯一可见时到期不漏且同版返回组明细未读待办', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15BusinessTimes(f, clock);
+    const seeds: S15SeedEvent[] = [];
+    for (let index = 1; index <= 201; index += 1) {
+      const id = s15SessionUuid(index);
+      seeds.push({ sessionId: id, eventId: id, sourceKey: `s15-http-ignored:${index}`,
+        occurredAt: times.early_at, ignoredAt: times.base });
+    }
+    const lastSession = s15SessionUuid(202);
+    seeds.push({ sessionId: lastSession, eventId: lastSession, sourceKey: 's15-http-last',
+      occurredAt: times.early_at });
+    await seedS15RecentEvents(f, seeds);
+    const bSession = await f.session();
+    const bEvent = await recordRecentEventAtText(f, bSession, '1', 'failed', times.b_at);
+    await settleSessionIdle(f, bSession);
+    const pending = await seedS15PendingApproval(f);
+    const bDeadline = await eventDeadlineText(f, bEvent);
+    const initial = await f.snapshot('?limit=100');
+    expect(initial.counts).toEqual({ unreadCount: 3, pendingCount: 1, ignoredPendingCount: 0 });
+    expect(initial.recent.map(({ id }) => id).sort()).toEqual([lastSession, bEvent].sort());
+    const metaInitial = await attentionMetaRow(f);
+    expect(metaInitial).toMatchObject({ dirty: false, recent_unread_count: '2' });
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    expect(oldCursor).toBeTruthy();
+    const bGroupBefore = (await attentionGroupRows(f)).find((row) => row.id === bEvent)!;
+    const desktop = await f.client();
+    const mobile = await f.client();
+
+    await clock.set(times.advance_at);
+    const read = await f.request('GET', `${attentionUrl}?limit=100`);
+    expect(read.statusCode, read.body).toBe(200);
+    const expectedRevision = (BigInt(initial.revision) + 1n).toString();
+    const data = read.json().data as CodeAttentionListDto;
+    expect(data).toMatchObject({
+      revision: expectedRevision, quiet: false,
+      counts: { unreadCount: 2, pendingCount: 1, ignoredPendingCount: 0 },
+      recent: [expect.objectContaining({
+        id: bEvent, sessionId: bSession, sourceCount: 1, unreadCount: 1,
+        items: [expect.objectContaining({ id: bEvent })],
+      })],
+      pending: [expect.objectContaining({ id: pending.eventId, title: '待审批', readAt: null })],
+      ignored: [], nextCursor: null,
+    });
+    expect(data.recent).toHaveLength(1);
+    expect(JSON.stringify(data)).not.toContain('expiredPartitionKeys');
+    for (const client of [desktop, mobile]) {
+      await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
+        type: 'code.attention.changed',
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      })), { timeout: 5000 });
+      expect(client.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([
+        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true } }),
+      ]);
+    }
+    const metaAfter = await attentionMetaRow(f);
+    expect(metaAfter).toMatchObject({
+      source_revision: expectedRevision, generation: metaInitial.generation, dirty: false,
+      recent_unread_count: '1', valid_until_text: bDeadline,
+    });
+    expect(await attentionGroupRows(f)).toEqual([bGroupBefore]);
+    const ghost = await f.request('GET', `${attentionUrl}/groups/${lastSession}?revision=${expectedRevision}&limit=10`);
+    expect(ghost.statusCode).toBe(404);
+    const bDetail = await f.request('GET', `${attentionUrl}/groups/${bEvent}?revision=${expectedRevision}&limit=10`);
+    expect(bDetail.statusCode, bDetail.body).toBe(200);
+    expect(bDetail.json().data).toMatchObject({ id: bEvent, sourceCount: 1, unreadCount: 1 });
+    expect(bDetail.json().data.items.map(({ id }: { id: string }) => id)).toEqual([bEvent]);
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    const [settledAll] = await f.db.query<{ expired: number; pending: number }>(
+      `SELECT COUNT(*) FILTER (WHERE settled_reason = 'expired')::int AS expired,
+          COUNT(*) FILTER (WHERE settled_reason IS NULL)::int AS pending
+       FROM code_attention_events WHERE owner_user_id = $1`, [f.ownerId]
+    );
+    expect(settledAll).toEqual({ expired: 202, pending: 2 });
+    expect(await attentionEventStates(f, [lastSession])).toEqual([
+      expect.objectContaining({ settled_reason: 'expired' }),
+    ]);
+    console.log('[S15][HTTP-FIRST-READ]', JSON.stringify({
+      ignoredFirst: 201, uniqueLastVisible: lastSession, initialRevision: initial.revision,
+      finalRevision: data.revision, counts: data.counts, keptGroup: bEvent,
+      keptGroupXmin: bGroupBefore.xmin, generation: metaAfter.generation,
+      validUntil: metaAfter.valid_until_text, oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 90_000);
+
+it('S15/M2-BIZ-11 相邻手动写 PATCH 合并到期：201 可见加 1 忽略越界安全回退且无幽灵组', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const times = await s15BusinessTimes(f, clock);
+    const seeds: S15SeedEvent[] = [];
+    for (let index = 1; index <= 202; index += 1) {
+      const id = s15SessionUuid(index);
+      seeds.push({ sessionId: id, eventId: id, sourceKey: `s15-patch:${index}`,
+        occurredAt: times.early_at, ignoredAt: index === 1 ? times.base : null });
+    }
+    await seedS15RecentEvents(f, seeds);
+    const bSession = await f.session();
+    const bEvent = await recordRecentEventAtText(f, bSession, '1', 'failed', times.b_at);
+    await settleSessionIdle(f, bSession);
+    const pending = await seedS15PendingApproval(f);
+    const bDeadline = await eventDeadlineText(f, bEvent);
+    const initial = await f.snapshot('?limit=100');
+    expect(initial.counts).toEqual({ unreadCount: 203, pendingCount: 1, ignoredPendingCount: 0 });
+    expect(initial.recent.map(({ id }) => id)).toHaveLength(100);
+    const metaInitial = await attentionMetaRow(f);
+    expect(metaInitial).toMatchObject({ dirty: false, recent_unread_count: '202' });
+    const oldCursor = (await f.request('GET', `${attentionUrl}?view=recent&limit=1`)).json().data.nextCursor as string;
+    expect(oldCursor).toBeTruthy();
+    const desktop = await f.client();
+    const mobile = await f.client();
+
+    await clock.set(times.advance_at);
+    const patched = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [bEvent] });
+    expect(patched.statusCode, patched.body).toBe(200);
+    const expectedRevision = (BigInt(initial.revision) + 1n).toString();
+    expect(patched.json().data).toEqual({
+      revision: expectedRevision, changedIds: [bEvent],
+      counts: { unreadCount: 1, pendingCount: 1, ignoredPendingCount: 0 },
+    });
+    for (const client of [desktop, mobile]) {
+      await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
+        type: 'code.attention.changed',
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      })), { timeout: 5000 });
+      expect(client.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([
+        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true } }),
+      ]);
+    }
+    const metaAfter = await attentionMetaRow(f);
+    expect(metaAfter).toMatchObject({
+      source_revision: expectedRevision,
+      generation: (BigInt(metaInitial.generation) + 1n).toString(), dirty: false,
+      recent_unread_count: '0', valid_until_text: bDeadline,
+    });
+    const groupsAfter = await attentionGroupRows(f);
+    expect(groupsAfter).toHaveLength(1);
+    expect(groupsAfter[0]).toMatchObject({
+      id: bEvent, session_id: bSession, kind: 'failed', source_count: '1', unread_count: '0',
+      generation: metaAfter.generation,
+    });
+    const after = await f.snapshot('?limit=100');
+    expect(after).toMatchObject({
+      revision: expectedRevision, quiet: false,
+      counts: { unreadCount: 1, pendingCount: 1, ignoredPendingCount: 0 },
+      recent: [expect.objectContaining({
+        id: bEvent, sessionId: bSession, sourceCount: 1, unreadCount: 0,
+        items: [expect.objectContaining({ id: bEvent, readAt: expect.any(String) })],
+      })],
+      pending: [expect.objectContaining({ id: pending.eventId, title: '待审批' })],
+      ignored: [], nextCursor: null,
+    });
+    expect(JSON.stringify(after)).not.toContain('expiredPartitionKeys');
+    expect(JSON.stringify(patched.body)).not.toContain('expiredPartitionKeys');
+    const stale = await f.request('GET',
+      `${attentionUrl}?view=recent&limit=1&cursor=${encodeURIComponent(oldCursor)}`);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
+    const expiredAnchor = s15SessionUuid(202);
+    const ghost = await f.request('GET', `${attentionUrl}/groups/${expiredAnchor}?revision=${expectedRevision}&limit=10`);
+    expect(ghost.statusCode).toBe(404);
+    const bDetail = await f.request('GET', `${attentionUrl}/groups/${bEvent}?revision=${expectedRevision}&limit=10`);
+    expect(bDetail.statusCode, bDetail.body).toBe(200);
+    expect(bDetail.json().data.items[0]).toMatchObject({ id: bEvent, readAt: expect.any(String) });
+    const [settledAll] = await f.db.query<{ expired: number; pending: number }>(
+      `SELECT COUNT(*) FILTER (WHERE settled_reason = 'expired')::int AS expired,
+          COUNT(*) FILTER (WHERE settled_reason IS NULL)::int AS pending
+       FROM code_attention_events WHERE owner_user_id = $1`, [f.ownerId]
+    );
+    expect(settledAll).toEqual({ expired: 202, pending: 2 });
+    const [bState] = await attentionEventStates(f, [bEvent]);
+    expect(bState).toMatchObject({ settled_reason: null, read_at_text: expect.any(String) });
+    console.log('[S15][PATCH-OVERFLOW]', JSON.stringify({
+      visibleExpiredPartitions: 201, ignoredPartitions: 1, initialRevision: initial.revision,
+      finalRevision: after.revision, generationBefore: metaInitial.generation, generationAfter: metaAfter.generation,
+      counts: after.counts, keptGroup: bEvent, validUntil: metaAfter.valid_until_text,
+      oldCursorStatus: stale.statusCode,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 90_000);

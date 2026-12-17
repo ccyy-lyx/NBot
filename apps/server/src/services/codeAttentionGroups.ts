@@ -114,9 +114,9 @@ export interface ExpiredSettlement {
   settledCount: number;
   /** 本次锁前结清的来源 ID（上限 101 条），用于同版失效帧的 affectedIds。 */
   settledIds: string[];
-  /** 内部合并的到期会话/类别分区键：不进入 DTO、错误正文或实时帧字段。 */
+  /** 本次锁前结清且仍含未忽略来源的到期会话/类别分区键（至多 201 个）；仅内部合并不进入 DTO/帧。 */
   expiredPartitionKeys: string[];
-  /** 受影响分区超过固定上限时转全量有界重建，调用方不再逐分区重算。 */
+  /** 未忽略到期分区超过固定上限或跨度不完整时转有界全量重建，调用方不再逐分区重算。 */
   overflow: boolean;
   /** 仅包含未忽略（曾属于分组）的到期事件，按分区给出最早与最晚变更位置。 */
   spans: PartitionChangeSpan[];
@@ -306,6 +306,7 @@ export async function settleExpiredRecentEventsTx(
      ),
      all_partitions AS (
        SELECT DISTINCT code_session_id, kind FROM settled
+       WHERE ignored_at IS NULL
        ORDER BY code_session_id, kind LIMIT ${MAX_INCREMENTAL_PARTITIONS + 1}
      ),
      min_pos AS (
@@ -343,8 +344,10 @@ export async function settleExpiredRecentEventsTx(
   const settledIds = first?.settled_ids ?? [];
   const expiredPartitionKeys: string[] = [];
   const spans: PartitionChangeSpan[] = [];
+  let partitionCount = 0;
   for (const row of rows) {
     if (!row.session_id || !row.kind) continue;
+    partitionCount += 1;
     expiredPartitionKeys.push(`${row.session_id}:${row.kind}`);
     if (!row.min_id || !row.min_at || !row.min_us ||
         !row.max_id || !row.max_at || !row.max_us) continue;
@@ -355,14 +358,17 @@ export async function settleExpiredRecentEventsTx(
       maxAt: row.max_at, maxUs: row.max_us, maxId: row.max_id,
     });
   }
+  // 截断上限与溢出判定只针对未忽略分区（已忽略来源不进入分组，无需逐分区重算）。
+  // 任一应处理分区缺少完整跨度时同样回退全量，避免只重算一部分留下幽灵组。
+  const overflow = partitionCount > MAX_INCREMENTAL_PARTITIONS || spans.length !== partitionCount;
   return {
     ownerId,
     nowText,
     settledCount,
     settledIds,
     expiredPartitionKeys,
-    overflow: spans.length > MAX_INCREMENTAL_PARTITIONS,
-    spans: spans.length > MAX_INCREMENTAL_PARTITIONS ? [] : spans,
+    overflow,
+    spans: overflow ? [] : spans,
   };
 }
 
