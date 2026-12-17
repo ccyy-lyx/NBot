@@ -11,7 +11,8 @@ import type { WorkflowSkillId } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import {
-  invalidatePendingAttentionSources, publishAttentionChange, recordRunAttention, withAttentionWriteBatch,
+  findActivePendingQuestion, hasActivePendingApproval, invalidatePendingAttentionSources, publishAttentionChange,
+  reconcileStaleWaitingStateTx, recordRunAttention, sourceActivitySql, withAttentionWriteBatch,
 } from './codeAttention.js';
 import {
   captureCodeDispatchConnection, closeActiveCodeDispatch, codeDispatchBlocked, codeRunFrame, codeStopEpoch, codeStopPending,
@@ -233,8 +234,8 @@ export class CodeSendDispatcher {
   /** Hub 启动 / Worker 上线后补派所有空闲会话的队首 */
   async dispatchAllIdle(limit = 20): Promise<number> {
     if (this.isPaused() || !this.isWorkerReady()) return 0;
-    // E-M02：候选 SQL 内先排除待答问题、恢复门禁、非当前安装的会话，
-    // 避免不可派发的旧会话长期占满一页导致后面的任务饿死。
+    // E-M02：候选 SQL 内先排除真实活动待批/待答、恢复门禁、非当前安装的会话；
+    // 仅由旧 pending 遗留的 waiting_approval 不再挡住后续可派发任务。
     const rows = await this.db.query<{ id: string }>(
       `SELECT s.id
          FROM code_sessions s
@@ -242,12 +243,16 @@ export class CodeSendDispatcher {
         WHERE s.archived_at IS NULL
           AND p.worker_node_id = $2
           AND COALESCE(s.dispatch_stop_epoch, 0) = COALESCE(s.dispatch_stop_ack_epoch, 0)
-          AND s.status NOT IN ('waiting_approval', 'waiting_subagent', 'interrupted_offline')
-          AND s.recovery_status NOT IN ('pending', 'recovering', 'recovery_blocked', 'recovery_failed', 'reset_required')
+          AND s.status NOT IN ('waiting_subagent', 'interrupted_offline')
+          AND NOT EXISTS (
+            SELECT 1 FROM code_approvals a
+             WHERE a.code_session_id = s.id AND ${sourceActivitySql('s', 'a')}
+          )
           AND NOT EXISTS (
             SELECT 1 FROM code_questions q
-             WHERE q.code_session_id = s.id AND q.status = 'pending'
+             WHERE q.code_session_id = s.id AND ${sourceActivitySql('s', 'q')}
           )
+          AND s.recovery_status NOT IN ('pending', 'recovering', 'recovery_blocked', 'recovery_failed', 'reset_required')
           AND EXISTS (
             SELECT 1 FROM code_send_queue q
              WHERE q.code_session_id = s.id AND q.status = 'queued'
@@ -549,10 +554,11 @@ export class CodeSendDispatcher {
   }
 
   private async blocked(tx: DbTx, slot: CodeDispatchSlot): Promise<boolean> {
+    // 领取与最终发布共用统一活动谓词：旧 pending/已决历史不拦，真正活动待批/待答仍拦。
+    await reconcileStaleWaitingStateTx(tx, slot);
     if (codeDispatchBlocked(slot) || await hasPendingCodeTerminal(tx, slot.id) || await hasPendingSubagentStop(tx, slot.id) ||
-        await hasPendingChildFollowup(tx, slot.id)) return true;
-    const [question] = await tx.query("SELECT id FROM code_questions WHERE code_session_id = $1 AND status = 'pending' LIMIT 1", [slot.id]);
-    return Boolean(question);
+        await hasPendingChildFollowup(tx, slot.id) || await hasActivePendingApproval(tx, slot.id)) return true;
+    return Boolean(await findActivePendingQuestion(tx, slot.id));
   }
 
   /**

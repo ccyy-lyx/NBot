@@ -124,6 +124,17 @@ function testClockFor(db: DbContext, context: { bundle?: Awaited<ReturnType<type
   };
 }
 
+// 终态写入与历史夹具共用同一批次；stream_ack 不代表 onTurnTerminal 已提交，必须等到真实 terminal_processed_at。
+async function waitForTerminalProcessed(db: DbContext, sessionId: string, runId: string) {
+  return vi.waitFor(async () => {
+    const [row] = await db.query<{ terminal_processed_at: Date | string | null }>(
+      `SELECT terminal_processed_at FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2`,
+      [sessionId, runId]
+    );
+    expect(row?.terminal_processed_at).toBeTruthy();
+  }, { timeout: 5000 });
+}
+
 async function withAttentionFixture(
   run: (fixture: Awaited<ReturnType<typeof makeAttentionFixture>>) => Promise<void>,
   options: { clockIso?: string } = {}
@@ -534,9 +545,13 @@ it('applies the seven-day boundary and start-up backfill using stable sources an
   await f.db.query('UPDATE code_sessions SET parent_session_id=$1 WHERE id=$2', [root, child]);
   const old = await f.activate(root);
   await f.stream({ ...old, kind: 'error', content: 'failed' });
+  await waitForTerminalProcessed(f.db, root, old.runId);
   const rootDone = await f.activate(root, '2');
   await f.stream({ ...rootDone, kind: 'done', content: 'done' });
-  await f.stream({ ...await f.activate(child), kind: 'done', content: 'done' });
+  await waitForTerminalProcessed(f.db, root, rootDone.runId);
+  const childDone = await f.activate(child);
+  await f.stream({ ...childDone, kind: 'done', content: 'done' });
+  await waitForTerminalProcessed(f.db, child, childDone.runId);
   expect((await f.snapshot()).recent.map(({ kind, sessionId }) => [kind, sessionId])).toEqual([['root_completed', root]]);
   expect(await f.db.query("SELECT settled_reason FROM code_attention_events WHERE kind='failed' AND code_session_id=$1", [root]))
     .toEqual([{ settled_reason: 'newer_success' }]);
@@ -545,12 +560,19 @@ it('applies the seven-day boundary and start-up backfill using stable sources an
   const outside = await f.session();
   const ambiguous = await f.session();
   const historicalDone = await f.session();
-  await f.stream({ ...await f.activate(historicalDone), kind: 'done', content: 'historical success' });
+  const historicalTarget = await f.activate(historicalDone);
+  await f.stream({ ...historicalTarget, kind: 'done', content: 'historical success' });
+  // 先等终态处理真实提交，再删除事件与回填历史 ended_at；否则历史回填可能晚于 DELETE 写回。
+  await waitForTerminalProcessed(f.db, historicalDone, historicalTarget.runId);
   await f.db.query('DELETE FROM code_attention_events WHERE code_session_id=$1', [historicalDone]);
   await f.db.query(`UPDATE code_turn_runs SET ended_at=(SELECT forward_from FROM code_attention_meta)-INTERVAL '1 second'
     WHERE code_session_id=$1`, [historicalDone]);
-  await f.stream({ ...await f.activate(live), kind: 'error', content: 'live failure' });
-  await f.stream({ ...await f.activate(outside), kind: 'error', content: 'outside failure' });
+  const liveTarget = await f.activate(live);
+  await f.stream({ ...liveTarget, kind: 'error', content: 'live failure' });
+  await waitForTerminalProcessed(f.db, live, liveTarget.runId);
+  const outsideTarget = await f.activate(outside);
+  await f.stream({ ...outsideTarget, kind: 'error', content: 'outside failure' });
+  await waitForTerminalProcessed(f.db, outside, outsideTarget.runId);
   await f.db.query("UPDATE code_sessions SET status='failed' WHERE id=$1", [ambiguous]);
   await f.db.query('DELETE FROM code_attention_events WHERE code_session_id=$1', [live]);
   await f.db.query("UPDATE code_turn_runs SET ended_at=NOW()-INTERVAL '7 days'+INTERVAL '1 hour' WHERE code_session_id=$1", [live]);

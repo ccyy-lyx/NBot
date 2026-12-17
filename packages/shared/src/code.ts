@@ -968,9 +968,18 @@ export interface CodeSendMessageQueuedDto {
   contextDelivery?: ContextDeliveryDto;
 }
 
+/** S17：原事项获权读取分类；只有 active 可展示动作或参与发送门禁。 */
+export type CodeSourceCardClass = 'active' | 'history';
+/** S17：历史原事项的失效原因；不冒充批准、拒绝、回答或关闭。 */
+export type CodeSourceInactiveReason = 'archived' | 'superseded' | 'unavailable';
+
 /** Code 敏感操作审批单展示结构 */
 export interface CodeApprovalDto {
   id: string;
+  /** S17：服务端新响应必带（active 可操作 / history 只读）；可选仅为兼容既有前端测试夹具，S18 消费 */
+  cardClass?: CodeSourceCardClass;
+  /** S17：历史失效原因（可选）；旧 pending 不得伪装已决 */
+  inactiveReason?: CodeSourceInactiveReason;
   codeSessionId: string;
   sessionTitle?: string;
   projectName?: string;
@@ -1280,6 +1289,10 @@ export interface CodeQuestionItemDto {
 /** 原生提问卡（阻塞式请求或原轮次结束后的后续消息） */
 export interface CodeQuestionDto {
   id: string;
+  /** S17：服务端新响应必带（active 可回答 / history 只读）；可选仅为兼容既有前端测试夹具，S18 消费 */
+  cardClass?: CodeSourceCardClass;
+  /** S17：历史失效原因（可选）；旧 pending 不得伪装已回答或已关闭 */
+  inactiveReason?: CodeSourceInactiveReason;
   codeSessionId: string;
   reqId: string;
   title: string;

@@ -61,6 +61,109 @@ const RECONCILE_BATCH_SESSIONS = 20;
 const RECONCILE_SWEEP_MAX_SESSIONS = 100;
 // 近期动态统一固定 168 小时口径，避免跨夏令时的日历 7 days 偏移。
 const ATTENTION_WINDOW_SQL = "INTERVAL '168 hours'";
+// S17 统一原事项资格：已中止/离线/失败的轮次不再承接任何旧待决原单。
+const INACTIVE_SOURCE_SESSION_STATUSES = `('aborted','interrupted_offline','failed')`;
+
+/**
+ * S17 服务端共享的原事项活动谓词（审批/提问、读取、收件箱、决议/回答与两条发送链共用）。
+ * 授权由调用方 JOIN authorized_projects 保证；此处判定会话未归档、原单真实 pending、
+ * 来源确证晚于归档截止点（恰等截止点归旧项）且所属轮次仍具处理资格。
+ */
+export function sourceActivitySql(sessionAlias: string, sourceAlias: string): string {
+  return `(${sessionAlias}.archived_at IS NULL AND ${sourceAlias}.status = 'pending'
+    AND (${sessionAlias}.attention_archived_through_at IS NULL OR ${sourceAlias}.created_at > ${sessionAlias}.attention_archived_through_at)
+    AND ${sessionAlias}.status NOT IN ${INACTIVE_SOURCE_SESSION_STATUSES})`;
+}
+
+/** 获权读取分类：只有活动卡可展示动作或参与发送门禁，其余一律只读历史。 */
+export function sourceCardClassSql(sessionAlias: string, sourceAlias: string): string {
+  return `CASE WHEN ${sourceActivitySql(sessionAlias, sourceAlias)} THEN 'active' ELSE 'history' END`;
+}
+
+/** 历史失效原因：归档/截止点或轮次被取代，均不把旧 pending 改写成已决结果。 */
+export function sourceInactiveReasonSql(sessionAlias: string, sourceAlias: string): string {
+  return `CASE WHEN ${sourceActivitySql(sessionAlias, sourceAlias)} THEN NULL
+    WHEN ${sessionAlias}.archived_at IS NOT NULL
+      OR (${sessionAlias}.attention_archived_through_at IS NOT NULL AND ${sourceAlias}.created_at <= ${sessionAlias}.attention_archived_through_at)
+      THEN 'archived'
+    WHEN ${sourceAlias}.status = 'pending' THEN 'superseded'
+    ELSE NULL END`;
+}
+
+/** 查询会话当前仍有效的第一条待回答提问（含项目授权与会话可见性）。 */
+export async function findActivePendingQuestion(
+  tx: DbTx | DbContext,
+  sessionId: string
+): Promise<{ id: string; title: string | null } | undefined> {
+  const [row] = await tx.query<{ id: string; title: string | null }>(
+    `SELECT q.id, q.title FROM code_questions q
+       JOIN code_sessions s ON s.id = q.code_session_id
+       JOIN authorized_projects p ON p.id = s.project_id
+      WHERE q.code_session_id = $1 AND ${sourceActivitySql('s', 'q')}
+      ORDER BY q.created_at ASC LIMIT 1`,
+    [sessionId]
+  );
+  return row;
+}
+
+/** 会话是否存在仍有效的待审批原单（旧 pending/已决历史不阻断发送）。 */
+export async function hasActivePendingApproval(
+  tx: DbTx | DbContext,
+  sessionId: string
+): Promise<boolean> {
+  const [row] = await tx.query<{ active: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM code_approvals a
+         JOIN code_sessions s ON s.id = a.code_session_id
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE a.code_session_id = $1 AND ${sourceActivitySql('s', 'a')}
+     ) AS active`,
+    [sessionId]
+  );
+  return Boolean(row?.active);
+}
+
+/** 会话是否存在仍有效的待回答原单（旧 pending/已决历史不阻断发送）。 */
+export async function hasActivePendingQuestion(
+  tx: DbTx | DbContext,
+  sessionId: string
+): Promise<boolean> {
+  return Boolean(await findActivePendingQuestion(tx, sessionId));
+}
+
+/**
+ * 清除仅由已失效原单留下的 waiting_approval/waiting_question 派生阻塞。
+ * 调用方已持有会话行锁；只重算依赖原单的等待状态，保留运行、子任务、恢复与停止限制。
+ */
+export async function reconcileStaleWaitingStateTx(
+  tx: DbTx,
+  slot: {
+    id: string; status: string; archived_at?: unknown;
+    active_run_id?: string | null; active_dispatch_seq?: unknown;
+  }
+): Promise<string> {
+  if (slot.archived_at) return slot.status;
+  if (slot.status !== 'waiting_approval' && slot.status !== 'waiting_question') return slot.status;
+  const activeApproval = await hasActivePendingApproval(tx, slot.id);
+  const activeQuestion = await hasActivePendingQuestion(tx, slot.id);
+  let nextStatus = slot.status;
+  if (slot.status === 'waiting_approval' && !activeApproval) {
+    nextStatus = activeQuestion ? 'waiting_question' : 'idle';
+  } else if (slot.status === 'waiting_question' && !activeQuestion) {
+    nextStatus = activeApproval ? 'waiting_approval' : 'idle';
+  }
+  if (nextStatus !== slot.status) {
+    if (nextStatus === 'idle' && (slot.active_run_id || slot.active_dispatch_seq != null)) {
+      nextStatus = 'running';
+    }
+    await tx.query(
+      `UPDATE code_sessions SET status = $2, updated_at = NOW() WHERE id = $1 AND status = $3`,
+      [slot.id, nextStatus, slot.status]
+    );
+    slot.status = nextStatus;
+  }
+  return nextStatus;
+}
 
 // 查询与更新共用可见性条件。离线项目仍可访问，撤权项目随授权行移除。
 const EVENT_SCOPE = `FROM code_attention_events e
@@ -72,8 +175,8 @@ const VISIBLE = `s.archived_at IS NULL AND
   (s.attention_archived_through_at IS NULL OR e.occurred_at > s.attention_archived_through_at)`;
 // 与分组投影共用同一数据库时点，避免语句间时间漂移造成计数和翻页不一致。
 const activeSql = (nowParam: string) => `e.settled_at IS NULL AND CASE e.kind
-  WHEN 'approval' THEN COALESCE(a.status = 'pending', FALSE)
-  WHEN 'question' THEN COALESCE(q.status = 'pending', FALSE)
+  WHEN 'approval' THEN COALESCE(a.status = 'pending', FALSE) AND s.status NOT IN ${INACTIVE_SOURCE_SESSION_STATUSES}
+  WHEN 'question' THEN COALESCE(q.status = 'pending', FALSE) AND s.status NOT IN ${INACTIVE_SOURCE_SESSION_STATUSES}
   ELSE e.occurred_at > ${nowParam}::timestamptz - ${ATTENTION_WINDOW_SQL} END`;
 const EVENT_COLUMNS = `e.id, e.code_session_id, e.kind, e.source_id,
   ${attentionUtcTimestampText('e.occurred_at')} AS occurred_at_text,
@@ -353,6 +456,7 @@ export async function recordPendingAttention(tx: DbTx, sessionId: string, kind: 
     JOIN authorized_projects p ON p.id = s.project_id
     JOIN ${sourceTable} source ON source.code_session_id = s.id AND source.id = $4 AND source.status = 'pending'
     WHERE u.role = 'owner' AND u.status = 'active' AND s.id = $1 AND s.archived_at IS NULL
+      AND s.status NOT IN ${INACTIVE_SOURCE_SESSION_STATUSES}
       AND (source.created_at > s.attention_archived_through_at OR s.attention_archived_through_at IS NULL)
     ON CONFLICT (owner_user_id, code_session_id, source_key) DO NOTHING RETURNING id, owner_user_id`,
   [sessionId, kind, `${kind}:${sourceId}`, sourceId]);
@@ -579,11 +683,18 @@ export async function archiveAttention(tx: DbTx, sessionId: string): Promise<Att
 }
 
 export async function invalidatePendingAttentionSources(tx: DbTx, sessionId: string, reason: 'terminal' | 'offline', answering: string[] = []) {
-  const approvals = await tx.query<{ id: string }>(`UPDATE code_approvals SET status = $2, decided_at = NOW(), closed_reason = $3
-    WHERE code_session_id = $1 AND status = 'pending' RETURNING id`,
+  // 只关闭当前仍有效的待决原单；归档截止点前的旧 pending 保留真实状态，不改写成已决。
+  const approvals = await tx.query<{ id: string }>(`UPDATE code_approvals a SET status = $2, decided_at = NOW(), closed_reason = $3
+    FROM code_sessions s
+    WHERE a.code_session_id = $1 AND s.id = a.code_session_id AND a.status = 'pending'
+      AND (s.attention_archived_through_at IS NULL OR a.created_at > s.attention_archived_through_at)
+    RETURNING a.id`,
   [sessionId, reason === 'offline' ? 'interrupted_offline' : 'withdrawn', reason === 'offline' ? '连接中断，审批失效' : '运行已结束，审批失效']);
-  const questions = await tx.query<{ id: string }>(`UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
-    WHERE code_session_id = $1 AND status = 'pending' AND NOT (id = ANY($3::uuid[])) RETURNING id`,
+  const questions = await tx.query<{ id: string }>(`UPDATE code_questions q SET status = 'closed', closed_reason = $2, answered_at = NOW()
+    FROM code_sessions s
+    WHERE q.code_session_id = $1 AND s.id = q.code_session_id AND q.status = 'pending' AND NOT (q.id = ANY($3::uuid[]))
+      AND (s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)
+    RETURNING q.id`,
   [sessionId, reason === 'offline' ? '连接中断，提问失效' : '运行已结束，提问失效', answering]);
   return settlePendingAttention(tx, sessionId,
     { approvalIds: approvals.map(({ id }) => id), questionIds: questions.map(({ id }) => id) }, 'source_invalid');
@@ -594,6 +705,7 @@ export async function invalidatePendingAttentionSources(tx: DbTx, sessionId: str
 type ReconcileSlot = {
   id: string; archived_at: string | null; attention_archived_through_at: string | null;
   status: string; recovery_status: string; dispatch_seq: string; worker_node_id: string;
+  active_run_id?: string | null; active_dispatch_seq?: string | number | null;
 };
 
 type ReconcileRecoveryCandidate = {
@@ -609,7 +721,8 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
   const slots = await tx.query<ReconcileSlot>(`SELECT s.id,
       ${attentionUtcTimestampText('s.archived_at')} AS archived_at,
       ${attentionUtcTimestampText('s.attention_archived_through_at')} AS attention_archived_through_at,
-      s.status, s.recovery_status, s.dispatch_seq::text AS dispatch_seq, p.worker_node_id
+      s.status, s.recovery_status, s.dispatch_seq::text AS dispatch_seq, p.worker_node_id,
+      s.active_run_id, s.active_dispatch_seq
     FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
     WHERE s.id = ANY($1::uuid[]) ORDER BY s.id FOR UPDATE OF s`, [sessionIds]);
   if (!slots.length) return [];
@@ -627,9 +740,11 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
   const settled = await tx.query<{ id: string; owner_user_id: string; kind: string }>(`UPDATE code_attention_events e SET
       settled_at = NOW(), settled_reason = CASE
         WHEN s.archived_at IS NOT NULL OR e.occurred_at <= s.attention_archived_through_at THEN 'archived'
-        WHEN e.source_id IS NOT NULL THEN 'source_invalid' ELSE 'expired' END
+        WHEN e.source_id IS NOT NULL OR (e.kind IN ('approval','question') AND s.status IN ${INACTIVE_SOURCE_SESSION_STATUSES}) THEN 'source_invalid'
+        ELSE 'expired' END
     FROM code_sessions s WHERE s.id = ANY($1::uuid[]) AND e.code_session_id = s.id AND e.settled_at IS NULL AND (
       s.archived_at IS NOT NULL OR e.occurred_at <= s.attention_archived_through_at OR
+      (e.kind IN ('approval','question') AND s.status IN ${INACTIVE_SOURCE_SESSION_STATUSES}) OR
       (e.kind = 'approval' AND NOT EXISTS (SELECT 1 FROM code_approvals a WHERE a.id = e.source_id AND a.code_session_id = s.id AND a.status = 'pending')) OR
       (e.kind = 'question' AND NOT EXISTS (SELECT 1 FROM code_questions q WHERE q.id = e.source_id AND q.code_session_id = s.id AND q.status = 'pending')) OR
       (e.source_id IS NULL AND e.occurred_at <= NOW() - ${ATTENTION_WINDOW_SQL}))
@@ -649,7 +764,7 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
        WHERE q.code_session_id = s.id AND q.status = 'pending'
     ) src
     WHERE s.id = ANY($1::uuid[]) AND u.role = 'owner' AND u.status = 'active'
-      AND s.archived_at IS NULL AND s.status NOT IN ('aborted','interrupted_offline','failed')
+      AND s.archived_at IS NULL AND s.status NOT IN ${INACTIVE_SOURCE_SESSION_STATUSES}
       AND (s.attention_archived_through_at IS NULL OR src.created_at > s.attention_archived_through_at)
     ON CONFLICT (owner_user_id, code_session_id, source_key) DO NOTHING
     RETURNING id, owner_user_id, kind`, [sessionIds]);
@@ -741,6 +856,11 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
         rows.map((row) => row.occurredAt), rows.map((row) => row.seq),
       ]);
     }
+  }
+
+  // 升级/对账时清除仅由旧待决原单留下的等待状态，其他运行、子任务、恢复与停止限制保持不变。
+  for (const slot of slots) {
+    if (!slot.archived_at) await reconcileStaleWaitingStateTx(tx, slot);
   }
 
   const changedRows = [...settled, ...pendingInserted, ...recoveryInserted];
@@ -1007,8 +1127,8 @@ export async function reconcileAttentionForRestore(tx: DbTx): Promise<void> {
     const sessionRows: Array<{ id: string }> = await tx.query<{ id: string }>(
       `SELECT s.id FROM code_sessions s
         WHERE ($1::uuid IS NULL OR s.id > $1) AND (
-          (s.archived_at IS NULL AND (EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id = s.id AND a.status = 'pending')
-            OR EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id = s.id AND q.status = 'pending')
+          (s.archived_at IS NULL AND (EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id = s.id AND ${sourceActivitySql('s', 'a')})
+            OR EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id = s.id AND ${sourceActivitySql('s', 'q')})
             OR (s.status IN ('failed','aborted','interrupted_offline') AND s.updated_at > NOW() - ${ATTENTION_WINDOW_SQL})))
           OR (s.archived_at IS NOT NULL AND s.attention_archived_through_at IS NULL)
           OR EXISTS (SELECT 1 FROM code_attention_events e WHERE e.code_session_id = s.id AND e.settled_at IS NULL)
@@ -1131,8 +1251,8 @@ export class CodeAttentionService {
       const wanted = Math.min(RECONCILE_BATCH_SESSIONS, maxSessions - processed);
       const sessions = await this.db.query<{ id: string }>(`SELECT s.id FROM code_sessions s
         WHERE ($1::uuid IS NULL OR s.id > $1) AND (
-          (s.archived_at IS NULL AND (EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id = s.id AND a.status = 'pending')
-            OR EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id = s.id AND q.status = 'pending')
+          (s.archived_at IS NULL AND (EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id = s.id AND ${sourceActivitySql('s', 'a')})
+            OR EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id = s.id AND ${sourceActivitySql('s', 'q')})
             OR (s.status IN ('failed','aborted','interrupted_offline') AND s.updated_at > NOW() - ${ATTENTION_WINDOW_SQL})))
           OR (s.archived_at IS NOT NULL AND s.attention_archived_through_at IS NULL)
           OR EXISTS (SELECT 1 FROM code_attention_events e WHERE e.code_session_id = s.id AND e.settled_at IS NULL)

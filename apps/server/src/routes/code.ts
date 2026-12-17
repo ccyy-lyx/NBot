@@ -65,7 +65,11 @@ import {
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError, contextExclusionError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
-import { archiveAttention, invalidateAttentionVisibility, recordPendingAttention, settlePendingAttention } from '../services/codeAttention.js';
+import {
+  archiveAttention, findActivePendingQuestion, hasActivePendingApproval, invalidateAttentionVisibility,
+  reconcileStaleWaitingStateTx, recordPendingAttention, settlePendingAttention,
+  sourceActivitySql, sourceCardClassSql, sourceInactiveReasonSql,
+} from '../services/codeAttention.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import type { CodeSendDispatcher } from '../services/codeSendDispatcher.js';
 import {
@@ -354,6 +358,9 @@ interface CodeQuestionRow {
   closed_reason: string | null;
   created_at: Date | string;
   answered_at: Date | string | null;
+  card_class?: 'active' | 'history';
+  inactive_reason?: 'archived' | 'superseded' | 'unavailable' | null;
+  source_active?: boolean;
 }
 
 interface CodeSessionEventRow {
@@ -680,8 +687,11 @@ function toMessageDto(row: CodeMessageRow): CodeMessageDto {
 }
 
 function toQuestionDto(row: CodeQuestionRow): CodeQuestionDto {
+  const cardClass = row.card_class ?? (row.status === 'pending' ? 'active' : 'history');
   return {
     id: row.id,
+    cardClass,
+    ...(row.inactive_reason ? { inactiveReason: row.inactive_reason } : {}),
     codeSessionId: row.code_session_id,
     reqId: row.req_id,
     title: row.title,
@@ -715,6 +725,12 @@ function directDispatchBusy(sessionId: string): AppError {
     message: `Session ${sessionId} cannot authorize this dispatch`, userMessage: '会话状态已变化，请稍后再发送' });
 }
 
+/** S17：归档截止前遗留/失效的旧提问不是已回答或关闭结果，固定返回不可操作冲突。 */
+function inactiveQuestionError(): AppError {
+  return new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,
+    message: 'Question is no longer active', userMessage: '该旧提问已失效，不能再回答' });
+}
+
 function parseCodeTaskInput(value: unknown): CodeSendMessageReq {
   // 排除项为独立业务校验，和普通消息格式错误使用不同的固定码。
   if (value && typeof value === 'object' && 'contextExclusion' in value && value.contextExclusion !== undefined &&
@@ -733,13 +749,13 @@ async function checkDirectDispatch(tx: DbTx, session: CodeDispatchSlot, isRunDis
       userMessage: '上次原生会话尚未恢复完成，请先确认继续、重试恢复或放弃后新建会话' });
   }
   if (!isRunDispatchReady) throw directDispatchBusy(session.id);
+  // 仅由已失效原单遗留的 waiting_approval 先按统一活动谓词清掉，再判断其他真实门禁。
+  await reconcileStaleWaitingStateTx(tx, session);
   if (codeDispatchBlocked(session) || await hasPendingCodeTerminal(tx, session.id) || await hasPendingSubagentStop(tx, session.id) ||
-      await hasPendingChildFollowup(tx, session.id)) {
+      await hasPendingChildFollowup(tx, session.id) || await hasActivePendingApproval(tx, session.id)) {
     throw directDispatchBusy(session.id);
   }
-  const [question] = await tx.query<{ title: string | null }>(
-    "SELECT title FROM code_questions WHERE code_session_id = $1 AND status = 'pending' ORDER BY created_at LIMIT 1", [session.id]
-  );
+  const question = await findActivePendingQuestion(tx, session.id);
   if (question) throw new AppError({ statusCode: 409, code: ErrorCode.PENDING_QUESTION,
     message: `Session ${session.id} has pending question`, userMessage: `请先回答助手提问「${question.title ?? '待回答'}」后再发送` });
 }
@@ -1084,8 +1100,8 @@ export function registerCodeRoutes(
                 s.provider_meta->'${RECOVERY_DISPATCH_KEY}'->>'state'='call_pending' OR s.active_run_id IS NOT NULL OR
                 s.active_dispatch_client_msg_id IS NOT NULL OR s.dispatch_stop_epoch > COALESCE(s.dispatch_stop_ack_epoch,0) OR
                 EXISTS (SELECT 1 FROM code_send_queue q WHERE q.code_session_id=s.id AND q.status='sending') OR
-                EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id=s.id AND a.status='pending') OR
-                EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id=s.id AND q.status='pending')) ORDER BY s.id`, [id]);
+                EXISTS (SELECT 1 FROM code_approvals a WHERE a.code_session_id=s.id AND ${sourceActivitySql('s', 'a')}) OR
+                EXISTS (SELECT 1 FROM code_questions q WHERE q.code_session_id=s.id AND ${sourceActivitySql('s', 'q')})) ORDER BY s.id`, [id]);
               for (const { id: sessionId, recovered } of active) {
                 const stop = await writeCodeDispatchStop(tx, sessionId, true, recovered, true);
                 if (stop) stopped.push(stop);
@@ -2090,6 +2106,7 @@ export function registerCodeRoutes(
             userMessage: '未找到该 Code 会话',
           });
         }
+        await reconcileStaleWaitingStateTx(tx, session);
         if (codeStopPending(session) || session.active_dispatch_seq !== null || session.active_run_id ||
             ['running', 'waiting_approval', 'waiting_question', 'waiting_subagent'].includes(session.status)) {
           throw new AppError({
@@ -2157,9 +2174,11 @@ export function registerCodeRoutes(
       const actor = request.authUser!.id;
 
       const attention = await withCodeSessionDispatch(dbContext, id, () => dbContext.withTransaction(async (tx) => {
-        const rows = await tx.query<LifecycleSessionRow>(
+        const rows = await tx.query<LifecycleSessionRow & {
+          active_run_id: string | null; active_dispatch_seq: string | number | null;
+        }>(
           `SELECT s.id, s.project_id, p.worker_node_id, s.title, s.agent_id,
-                  s.status, s.archived_at
+                  s.status, s.archived_at, s.active_run_id, s.active_dispatch_seq
            FROM code_sessions s
            JOIN authorized_projects p ON p.id = s.project_id
           WHERE s.id = $1 FOR UPDATE OF s`,
@@ -2180,6 +2199,8 @@ export function registerCodeRoutes(
             updated_at = NOW() WHERE id = $1`,
           [id]
         );
+        // 取消归档保留截止点；旧待决不复活，并清除仅由旧待决留下的等待状态。
+        await reconcileStaleWaitingStateTx(tx, { ...session, archived_at: null });
         await tx.query(
           `INSERT INTO code_permission_audit
              (worker_node_id, project_id, code_session_id, actor_user_id, event_type, metadata)
@@ -3189,8 +3210,9 @@ export function registerCodeRoutes(
         });
       }
       const pending = await dbContext.query<{ id: string }>(
-        `SELECT id FROM code_approvals
-         WHERE code_session_id = $1 AND status = 'pending' LIMIT 1`,
+        `SELECT a.id FROM code_approvals a
+           JOIN code_sessions s ON s.id = a.code_session_id
+         WHERE a.code_session_id = $1 AND ${sourceActivitySql('s', 'a')} LIMIT 1`,
         [id]
       );
       if (pending.length > 0) {
@@ -3454,9 +3476,9 @@ export function registerCodeRoutes(
                 (SELECT COALESCE(MAX(seq), 0) FROM code_session_events e
                   WHERE e.code_session_id = s.id) AS last_event_seq,
                 (SELECT COUNT(*) FROM code_approvals a
-                  WHERE a.code_session_id = s.id AND a.status = 'pending') AS pending_approvals,
+                  WHERE a.code_session_id = s.id AND ${sourceActivitySql('s', 'a')}) AS pending_approvals,
                 (SELECT COUNT(*) FROM code_questions q
-                  WHERE q.code_session_id = s.id AND q.status = 'pending') AS pending_questions
+                  WHERE q.code_session_id = s.id AND ${sourceActivitySql('s', 'q')}) AS pending_questions
            FROM code_sessions s
            JOIN authorized_projects p ON p.id = s.project_id
            LEFT JOIN LATERAL (
@@ -3596,9 +3618,7 @@ export function registerCodeRoutes(
         const session = await lockCodeDispatchSlot(tx, id);
         if (!session || session.archived_at) throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
           message: `Code session ${id} not found`, userMessage: '未找到该 Code 会话' });
-        const [question] = await tx.query<{ title: string | null }>(
-          "SELECT title FROM code_questions WHERE code_session_id = $1 AND status = 'pending' ORDER BY created_at LIMIT 1", [id]
-        );
+        const question = await findActivePendingQuestion(tx, id);
         if (question) throw new AppError({ statusCode: 409, code: ErrorCode.PENDING_QUESTION,
           message: `Session ${id} has pending question`, userMessage: `请先回答助手提问「${question.title ?? '待回答'}」后再排队` });
         const [existing] = await tx.query<QueuedSendRow>(
@@ -4659,13 +4679,16 @@ export function registerCodeRoutes(
       const rows = await dbContext.query<CodeQuestionRow>(
         `SELECT q.id, q.code_session_id, q.req_id, q.title, q.questions_json,
                 q.response_mode, q.status, q.answers_json, q.closed_reason,
-                q.created_at, q.answered_at
+                q.created_at, q.answered_at,
+                ${sourceCardClassSql('s', 'q')} AS card_class,
+                ${sourceInactiveReasonSql('s', 'q')} AS inactive_reason
          FROM code_questions q
          JOIN code_sessions s ON s.id = q.code_session_id
-         WHERE q.status = $1 AND s.archived_at IS NULL
+         JOIN authorized_projects p ON p.id = s.project_id
+         WHERE ${status === 'pending' ? sourceActivitySql('s', 'q') : `q.status = $1 AND s.archived_at IS NULL`}
          ORDER BY q.created_at ASC
          LIMIT 200`,
-        [status]
+        status === 'pending' ? [] : [status]
       );
       return createSuccess({ items: rows.map(toQuestionDto) });
     }
@@ -4688,27 +4711,37 @@ export function registerCodeRoutes(
       const sourceId = query.sourceId !== undefined ? UuidSchema.parse(query.sourceId).toLowerCase() : undefined;
       const conditions = ['q.code_session_id = $1'];
       const params: unknown[] = [id];
-      if (status) {
-        params.push(status);
-        conditions.push(`q.status = $${params.length}`);
-      }
+      const activeCondition = sourceActivitySql('s', 'q');
       if (sourceId) {
-        // 收件箱直达只补取仍有效且可见的原提问：待决、未归档且未早于归档截止点；旧列表调用不受此分支影响。
         params.push(sourceId);
         conditions.push(`q.id = $${params.length}`);
-        conditions.push(`q.status = 'pending'`);
-        conditions.push(`s.archived_at IS NULL`);
-        conditions.push(`(s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)`);
+        if (status === 'pending') {
+          // 精确活动直达只匹配活动卡；旧 pending 不得作为可操作项返回。
+          conditions.push(activeCondition);
+        } else if (status) {
+          params.push(status);
+          conditions.push(`q.status = $${params.length}`);
+        } else {
+          conditions.push(`(q.status <> 'pending' OR ${activeCondition})`);
+        }
+      } else if (status === 'pending') {
+        conditions.push(activeCondition);
+      } else if (status) {
+        params.push(status);
+        conditions.push(`q.status = $${params.length}`);
       }
       const rows = await dbContext.query<CodeQuestionRow>(
         `SELECT q.id, q.code_session_id, q.req_id, q.title, q.questions_json,
                 q.response_mode, q.status, q.answers_json, q.closed_reason,
-                q.created_at, q.answered_at
+                q.created_at, q.answered_at,
+                ${sourceCardClassSql('s', 'q')} AS card_class,
+                ${sourceInactiveReasonSql('s', 'q')} AS inactive_reason
          FROM code_questions q
          JOIN code_sessions s ON s.id = q.code_session_id
          JOIN authorized_projects p ON p.id = s.project_id
          WHERE ${conditions.join(' AND ')}
-         ORDER BY q.created_at DESC
+         ORDER BY CASE WHEN ${activeCondition} THEN 0 WHEN q.status <> 'pending' THEN 1 ELSE 2 END,
+                  q.created_at DESC
          LIMIT 50`,
         params
       );
@@ -4747,16 +4780,17 @@ export function registerCodeRoutes(
         const question = await dbContext.withTransaction(async (tx) => {
           const slot = await lockCodeDispatchSlot(tx, sessionId);
           if (!slot) throw missing();
+          // 会话锁内用统一活动谓词复核来源；旧 pending 不可回答、不可被关闭伪装成已处理。
           const [row] = await tx.query<CodeQuestionRow>(
-            'SELECT * FROM code_questions WHERE id = $1 AND code_session_id = $2 FOR UPDATE', [id, sessionId]);
+            `SELECT q.*, (${sourceActivitySql('s', 'q')}) AS source_active
+               FROM code_questions q
+               JOIN code_sessions s ON s.id = q.code_session_id
+              WHERE q.id = $1 AND q.code_session_id = $2
+              FOR UPDATE OF q`, [id, sessionId]);
           if (!row) throw missing();
           if (row.status !== 'pending') throw new AppError({ statusCode: 409, code: ErrorCode.ALREADY_RESOLVED,
             message: `Question ${id} already ${row.status}`, userMessage: '该提问已处理或已关闭，请刷新页面' });
-          if (slot.status === 'interrupted_offline' || slot.status === 'aborted') {
-            await tx.query(`UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
-              WHERE id = $1`, [id, '会话已中断或中止，提问失效']);
-            return { attention: await settlePendingAttention(tx, sessionId, { questionIds: [id] }, 'source_invalid') };
-          }
+          if (!row.source_active) throw inactiveQuestionError();
           // 答复只能发给原问题所属安装的当前登记连接；锁内复核归属，避免把旧问题发到接管在线连接的另一安装或新目标。
           const connection = captureCodeDispatchConnection(workerHub);
           if (!connection) {
@@ -4770,10 +4804,6 @@ export function registerCodeRoutes(
           }
           return { row, connectionIdentity: connection.identity };
         });
-        if (!question.row) {
-          workerHub.publishCodeAttention(question.attention);
-          return null;
-        }
         // Worker 可在答复确认后立即发送终态。标记在途答复，终态不能先于成功答复关闭同一条提问。
         const finish = workerHub.beginQuestionAnswer(sessionId, id);
         if (!finish) throw new AppError({ statusCode: 409, code: ErrorCode.CONFLICT,
@@ -4784,14 +4814,6 @@ export function registerCodeRoutes(
         }, undefined, question.connectionIdentity);
         return { reply, finish };
       });
-      if (!started) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Question session is no longer active',
-          userMessage: '会话已中断或中止，该提问已失效',
-        });
-      }
 
       let updated: CodeQuestionRow | undefined;
       try {
@@ -4808,11 +4830,13 @@ export function registerCodeRoutes(
           throw err;
         }
         [updated] = await inQuestionSession((tx) => tx.query<CodeQuestionRow>(
-          `UPDATE code_questions
+          `UPDATE code_questions q
            SET status = 'answered', answers_json = $2::jsonb, answered_at = NOW()
-           WHERE id = $1 AND status = 'pending'
-           RETURNING id, code_session_id, req_id, title, questions_json, response_mode,
-                     status, answers_json, closed_reason, created_at, answered_at`,
+           FROM code_sessions s
+           WHERE q.id = $1 AND q.status = 'pending' AND s.id = q.code_session_id
+             AND ${sourceActivitySql('s', 'q')}
+           RETURNING q.id, q.code_session_id, q.req_id, q.title, q.questions_json, q.response_mode,
+                     q.status, q.answers_json, q.closed_reason, q.created_at, q.answered_at`,
           [id, JSON.stringify(body.answers)]
         ), 'source_resolved');
       } finally {

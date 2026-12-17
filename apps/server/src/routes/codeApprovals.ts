@@ -9,7 +9,7 @@
 import type { FastifyInstance } from 'fastify';
 import {
   invalidatePendingAttentionSources, publishAttentionChange, recordPendingAttention, recordRunAttention,
-  settlePendingAttention, withAttentionWriteBatch,
+  settlePendingAttention, withAttentionWriteBatch, sourceActivitySql, sourceCardClassSql, sourceInactiveReasonSql,
 } from '../services/codeAttention.js';
 import {
   buildApprovalMatchKey,
@@ -24,6 +24,7 @@ import {
   type CodeApprovalScope,
   type CodeApprovalStatus,
   type CodePermissionMode,
+  type CodeSourceInactiveReason,
   type NotifyChannelDto,
   type NotifyChannelType,
 } from '@nbot/shared';
@@ -70,6 +71,19 @@ interface ApprovalJoinedRow {
   worker_node_id: string;
   decided_at: Date | string | null;
   created_at: Date | string;
+  card_class?: 'active' | 'history';
+  inactive_reason?: CodeSourceInactiveReason | null;
+  source_active?: boolean;
+}
+
+/** S17：归档截止前遗留/失效的旧审批不是已决结果，固定返回不可操作冲突。 */
+function inactiveApprovalError(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: ErrorCode.VALIDATION_ERROR,
+    message: 'Approval is no longer active',
+    userMessage: '该旧审批已失效，不能再处理',
+  });
 }
 
 function computeMatchKey(
@@ -117,6 +131,8 @@ function toIso(v: Date | string): string {
 function toApprovalDto(row: ApprovalJoinedRow): CodeApprovalDto {
   return {
     id: row.id,
+    cardClass: row.card_class === 'active' ? 'active' : 'history',
+    ...(row.inactive_reason ? { inactiveReason: row.inactive_reason } : {}),
     codeSessionId: row.code_session_id,
     sessionTitle: row.session_title,
     projectName: row.project_name,
@@ -191,10 +207,13 @@ export function registerCodeApprovalRoutes(
   codeRoutesOptions: CodeRoutesOptions,
   masterKey?: string
 ): void {
-  // 挂载待处理审批数查询钩子供 GET /code/status 汇总
+  // 挂载待处理审批数查询钩子供 GET /code/status 汇总；S17 只计仍活动的原单。
   codeRoutesOptions.getPendingApprovalsCount = async () => {
     const rows = await dbContext.query<{ cnt: string | number }>(
-      `SELECT COUNT(*) AS cnt FROM code_approvals WHERE status = 'pending'`
+      `SELECT COUNT(*) AS cnt FROM code_approvals a
+         JOIN code_sessions s ON s.id = a.code_session_id
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE ${sourceActivitySql('s', 'a')}`
     );
     return Number(rows[0]?.cnt ?? 0);
   };
@@ -215,10 +234,12 @@ export function registerCodeApprovalRoutes(
       async (tx) => {
         await lockCodeDispatchSlot(tx, sessionId);
         const cancelled = await tx.query<{ id: string }>(
-          `UPDATE code_approvals
+          `UPDATE code_approvals a
            SET status = 'aborted', decided_at = NOW()
-           WHERE code_session_id = $1 AND status = 'pending'
-           RETURNING id`,
+           FROM code_sessions s
+           WHERE a.code_session_id = $1 AND s.id = a.code_session_id AND a.status = 'pending'
+             AND (s.attention_archived_through_at IS NULL OR a.created_at > s.attention_archived_through_at)
+           RETURNING a.id`,
           [sessionId]
         );
         // 提问卡与审批卡同一事务失效，杜绝「审批已关、提问还能点」的中间态
@@ -226,10 +247,12 @@ export function registerCodeApprovalRoutes(
           id: string;
           code_session_id: string;
         }>(
-          `UPDATE code_questions
+          `UPDATE code_questions q
            SET status = 'closed', closed_reason = $2, answered_at = NOW()
-           WHERE code_session_id = $1 AND status = 'pending'
-           RETURNING id, code_session_id`,
+           FROM code_sessions s
+           WHERE q.code_session_id = $1 AND s.id = q.code_session_id AND q.status = 'pending'
+             AND (s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)
+           RETURNING q.id, q.code_session_id`,
           [sessionId, '会话已中止，提问失效']
         );
         const attention = await settlePendingAttention(tx, sessionId,
@@ -323,6 +346,7 @@ export function registerCodeApprovalRoutes(
     if (!inserted) return;
     const dto: CodeApprovalDto = {
       id: inserted.id,
+      cardClass: 'active',
       codeSessionId: req.sessionId,
       sessionTitle: sess.title,
       projectName: sess.project_name,
@@ -368,11 +392,18 @@ export function registerCodeApprovalRoutes(
       const query = request.query as { status?: string; sessionId?: string; sourceId?: string };
       const conditions: string[] = [];
       const params: unknown[] = [];
+      const activeCondition = sourceActivitySql('s', 'a');
+      const pushStatusFilter = () => {
+        if (!query.status) return;
+        if (query.status === 'pending') {
+          // status=pending 只返回活动卡；旧 pending 虽源行仍 pending，但不得出现在活动列表。
+          conditions.push(activeCondition);
+        } else {
+          params.push(query.status);
+          conditions.push(`a.status = $${params.length}`);
+        }
+      };
 
-      if (query.status) {
-        params.push(query.status);
-        conditions.push(`a.status = $${params.length}`);
-      }
       if (query.sessionId) {
         UuidSchema.parse(query.sessionId);
         params.push(query.sessionId);
@@ -388,12 +419,13 @@ export function registerCodeApprovalRoutes(
             userMessage: '按来源事项找回审批时需要同时指定会话',
           });
         }
-        // 收件箱直达只补取仍有效且可见的原审批：待决、未归档且未早于归档截止点；旧列表调用不受此分支影响。
         params.push(sourceId);
         conditions.push(`a.id = $${params.length}`);
-        conditions.push(`a.status = 'pending'`);
-        conditions.push(`s.archived_at IS NULL`);
-        conditions.push(`(s.attention_archived_through_at IS NULL OR a.created_at > s.attention_archived_through_at)`);
+        pushStatusFilter();
+        // 带原 UUID 的普通读取可返回已决只读历史或活动卡；旧 pending 与精确活动直达一律排除。
+        if (!query.status) conditions.push(`(a.status <> 'pending' OR ${activeCondition})`);
+      } else {
+        pushStatusFilter();
       }
 
       const whereClause =
@@ -407,12 +439,15 @@ export function registerCodeApprovalRoutes(
                 a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
                 a.match_key, a.rule_id, s.project_id, p.worker_node_id,
                 a.delivery_status, a.received_at, a.closed_reason, a.mcp_server, a.mcp_tool,
-                a.decided_at, a.created_at
+                a.decided_at, a.created_at,
+                ${sourceCardClassSql('s', 'a')} AS card_class,
+                ${sourceInactiveReasonSql('s', 'a')} AS inactive_reason
          FROM code_approvals a
          JOIN code_sessions s ON s.id = a.code_session_id
          JOIN authorized_projects p ON p.id = s.project_id
          ${whereClause}
-         ORDER BY CASE WHEN a.status = 'pending' THEN 0 ELSE 1 END, a.created_at DESC
+         ORDER BY CASE WHEN ${activeCondition} THEN 0 WHEN a.status <> 'pending' THEN 1 ELSE 2 END,
+                  a.created_at DESC
          LIMIT 100`,
         params
       );
@@ -438,15 +473,6 @@ export function registerCodeApprovalRoutes(
         });
       }
 
-      if (!workerHub.isOnline()) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Worker offline when submitting approval decision',
-          userMessage: '主力电脑离线，请先开机连接后核对本地改动',
-        });
-      }
-
       const detailRows = await dbContext.query<
         ApprovalJoinedRow & Record<string, unknown>
       >(
@@ -456,7 +482,8 @@ export function registerCodeApprovalRoutes(
                 a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
                 a.match_key, a.rule_id, s.project_id, p.worker_node_id,
                 a.delivery_status, a.received_at, a.closed_reason, a.mcp_server, a.mcp_tool,
-                a.decided_at, a.created_at
+                a.decided_at, a.created_at,
+                ${sourceActivitySql('s', 'a')} AS source_active
          FROM code_approvals a
          JOIN code_sessions s ON s.id = a.code_session_id
          JOIN authorized_projects p ON p.id = s.project_id
@@ -470,6 +497,16 @@ export function registerCodeApprovalRoutes(
           code: ErrorCode.NOT_FOUND,
           message: `Approval ${id} not found`,
           userMessage: '未找到该条审批记录',
+        });
+      }
+      // 旧 pending 在认证后、任何决议/规则/停止/协议动作前拒绝，不能伪装成已决或已失效外发。
+      if (detail.status === 'pending' && !detail.source_active) throw inactiveApprovalError();
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Worker offline when submitting approval decision',
+          userMessage: '主力电脑离线，请先开机连接后核对本地改动',
         });
       }
       const isOutside = detail.scope === 'outside';
@@ -530,15 +567,38 @@ export function registerCodeApprovalRoutes(
         }
         const result = await dbContext.withTransaction((tx) => withAttentionWriteBatch(tx, async () => {
           const slot = await lockCodeDispatchSlot(tx, detail.code_session_id);
-          if (!slot || slot.worker_node_id !== connection.nodeId) {
+          if (!slot) {
+            throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
+              message: `Approval ${id} not found`, userMessage: '未找到该条审批记录' });
+          }
+          if (slot.worker_node_id !== connection.nodeId) {
             throw new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,
               message: 'Approval install changed before decision', userMessage: '审批所属安装已变更，请刷新后重试' });
           }
-          const [pending] = await tx.query<{ id: string }>(
-            `SELECT id FROM code_approvals WHERE id = $1 AND code_session_id = $2 AND status = 'pending'`,
+          // 会话锁内重新用统一活动谓词复核来源，防止归档/撤权/取消归档与旧单并发决议竞态。
+          const [source] = await tx.query<{ id: string; status: CodeApprovalStatus; active: boolean }>(
+            `SELECT a.id, a.status::text AS status, (${sourceActivitySql('s', 'a')}) AS active
+               FROM code_approvals a
+               JOIN code_sessions s ON s.id = a.code_session_id
+               JOIN authorized_projects p ON p.id = s.project_id
+              WHERE a.id = $1 AND a.code_session_id = $2
+              FOR UPDATE OF a`,
             [id, detail.code_session_id]
           );
-          const stop = pending && body.decision === 'abort'
+          if (!source) {
+            throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
+              message: `Approval ${id} not found`, userMessage: '未找到该条审批记录' });
+          }
+          if (source.status !== 'pending') {
+            throw new AppError({
+              statusCode: 409,
+              code: ErrorCode.ALREADY_RESOLVED,
+              message: `Approval ${id} already resolved (${source.status})`,
+              userMessage: '该审批已处理，请勿重复操作',
+            });
+          }
+          if (!source.active) throw inactiveApprovalError();
+          const stop = body.decision === 'abort'
             ? await writeCodeStopWithCascade(tx, detail.code_session_id, true) : null;
           const updated = await tx.query<{
             id: string;
@@ -634,8 +694,9 @@ export function registerCodeApprovalRoutes(
 
           if (!stop) {
             const remain = await tx.query<{ cnt: string | number }>(
-              `SELECT COUNT(*) AS cnt FROM code_approvals
-               WHERE code_session_id = $1 AND status = 'pending'`,
+              `SELECT COUNT(*) AS cnt FROM code_approvals a
+                 JOIN code_sessions s ON s.id = a.code_session_id
+                WHERE a.code_session_id = $1 AND ${sourceActivitySql('s', 'a')}`,
               [row.code_session_id]
             );
             if (Number(remain[0]?.cnt ?? 0) === 0) {

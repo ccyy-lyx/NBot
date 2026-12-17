@@ -1861,13 +1861,20 @@ export class WorkerHub {
           );
           await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, 'system', $2)`,
             [row.id, OFFLINE_INTERRUPT_NOTICE]);
+          // 只关闭仍活动的待决原单；截止点前旧 pending 保持真实状态，不被离线通知伪装成已失效结果。
           const approvals = await tx.query<{ id: string }>(
-            `UPDATE code_approvals SET status = 'interrupted_offline', decided_at = NOW()
-              WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [row.id]
+            `UPDATE code_approvals a SET status = 'interrupted_offline', decided_at = NOW()
+               FROM code_sessions s
+              WHERE a.code_session_id = $1 AND s.id = a.code_session_id AND a.status = 'pending'
+                AND (s.attention_archived_through_at IS NULL OR a.created_at > s.attention_archived_through_at)
+              RETURNING a.id`, [row.id]
           );
           const questions = await tx.query<{ id: string }>(
-            `UPDATE code_questions SET status = 'closed', closed_reason = $2, answered_at = NOW()
-              WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [row.id, '主力电脑离线，提问失效']
+            `UPDATE code_questions q SET status = 'closed', closed_reason = $2, answered_at = NOW()
+               FROM code_sessions s
+              WHERE q.code_session_id = $1 AND s.id = q.code_session_id AND q.status = 'pending'
+                AND (s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)
+              RETURNING q.id`, [row.id, '主力电脑离线，提问失效']
           );
           const batched = await withAttentionWriteBatch(tx, async () => {
             await settlePendingAttention(tx, row.id,

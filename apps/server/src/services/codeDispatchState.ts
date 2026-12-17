@@ -460,13 +460,20 @@ export async function writeCodeDispatchStop(tx: DbTx, sessionId: string, force: 
             updated_at = NOW() WHERE id = $1 RETURNING stop_requested_at`,
     [sessionId, epoch, needsAck, runId, force, !alreadyPending, locallyConfirmed || recoveryState === 'preparing']
   );
+  // 只中止仍有效的待决原单；截止点前的旧 pending 保持真实状态，不因停止被伪装成已决。
   const approvals = await tx.query<{ id: string }>(
-    `UPDATE code_approvals SET status = 'aborted', decided_at = NOW()
-      WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [sessionId]
+    `UPDATE code_approvals a SET status = 'aborted', decided_at = NOW()
+       FROM code_sessions s
+      WHERE a.code_session_id = $1 AND s.id = a.code_session_id AND a.status = 'pending'
+        AND (s.attention_archived_through_at IS NULL OR a.created_at > s.attention_archived_through_at)
+      RETURNING a.id`, [sessionId]
   );
-  const questions = await tx.query<{ id: string }>(`UPDATE code_questions SET status = 'closed',
+  const questions = await tx.query<{ id: string }>(`UPDATE code_questions q SET status = 'closed',
       closed_reason = '会话已中止，提问失效', answered_at = NOW()
-    WHERE code_session_id = $1 AND status = 'pending' RETURNING id`, [sessionId]);
+    FROM code_sessions s
+    WHERE q.code_session_id = $1 AND s.id = q.code_session_id AND q.status = 'pending'
+      AND (s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)
+    RETURNING q.id`, [sessionId]);
   const abortedApprovalIds = approvals.map(({ id }) => id);
   const closedQuestionIds = questions.map(({ id }) => id);
   // 撤权会在同一事务级联删除事件，账号版本在整个项目处理结束后统一推进。
