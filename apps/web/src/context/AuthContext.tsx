@@ -14,6 +14,7 @@ import {
 } from 'react';
 import type { AuthResp, UserSummary, WsEvent } from '@nbot/shared';
 import { NBotApiClient } from '../lib/api';
+import { clearNotificationAttentionSnapshots } from '../lib/nativeBridge';
 import {
   NBotWsClient,
   type WsConnectionState,
@@ -63,6 +64,7 @@ function loadStoredSession(): StoredSession | null {
 export interface AuthContextValue {
   user: UserSummary | null;
   accessToken: string | null;
+  authGeneration: number;
   revokedReason: string | null;
   forbiddenNotice: string | null;
   api: NBotApiClient;
@@ -101,6 +103,9 @@ export function AuthProvider({
 
   const tokenRef = useRef<string | null>(session?.accessToken ?? null);
   const refreshRef = useRef<string | null>(session?.refreshToken ?? null);
+  // 在 React 下一次渲染前同步失效旧访问，避免同令牌重新登录复用旧代际。
+  const sessionGenerationRef = useRef(0);
+  const sessionSubjectRef = useRef(session?.user ? { id: session.user.id, role: session.user.role } : null);
   tokenRef.current = session?.accessToken ?? null;
   refreshRef.current = session?.refreshToken ?? null;
 
@@ -118,6 +123,9 @@ export function AuthProvider({
 
   const clearLocalSession = useCallback((reason: string | null = null) => {
     // 同步清空令牌引用，避免未决请求在下一帧渲染前继续读到旧令牌
+    sessionGenerationRef.current += 1;
+    sessionSubjectRef.current = null;
+    clearNotificationAttentionSnapshots();
     tokenRef.current = null;
     refreshRef.current = null;
     wsRef.current?.dispose();
@@ -140,6 +148,11 @@ export function AuthProvider({
       user: auth.user,
     };
     // 同步刷新引用，保证 api.ts 在 401 静默续期后立刻重放原请求时携带全新 Bearer 令牌
+    sessionGenerationRef.current += 1;
+    if (sessionSubjectRef.current && (sessionSubjectRef.current.id !== auth.user.id || sessionSubjectRef.current.role !== auth.user.role)) {
+      clearNotificationAttentionSnapshots();
+    }
+    sessionSubjectRef.current = { id: auth.user.id, role: auth.user.role };
     tokenRef.current = next.accessToken;
     refreshRef.current = next.refreshToken;
     setSessionState(next);
@@ -177,6 +190,7 @@ export function AuthProvider({
       new NBotApiClient({
         getAccessToken: () => tokenRef.current,
         getRefreshToken: () => refreshRef.current,
+        getSessionGeneration: () => sessionGenerationRef.current,
         onTokensRefreshed: setSession,
         onAuthRevoked: handleRevoked,
         onForbidden: handleForbidden,
@@ -202,10 +216,16 @@ export function AuthProvider({
       return;
     }
     let active = true;
+    const generation = sessionGenerationRef.current;
     api
       .getMe()
       .then((res) => {
-        if (!active) return;
+        if (!active || generation !== sessionGenerationRef.current) return;
+        if (sessionSubjectRef.current && (sessionSubjectRef.current.id !== res.user.id || sessionSubjectRef.current.role !== res.user.role)) {
+          sessionGenerationRef.current += 1;
+          clearNotificationAttentionSnapshots();
+        }
+        sessionSubjectRef.current = { id: res.user.id, role: res.user.role };
         setSessionState((prev) =>
           prev ? { ...prev, user: res.user } : prev
         );
@@ -298,6 +318,7 @@ export function AuthProvider({
     () => ({
       user: session?.user ?? null,
       accessToken: session?.accessToken ?? null,
+      authGeneration: sessionGenerationRef.current,
       revokedReason,
       forbiddenNotice,
       api,

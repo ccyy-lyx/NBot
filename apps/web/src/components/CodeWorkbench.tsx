@@ -7,6 +7,7 @@ import { useEffect, useRef } from 'react';
 import type { CodeAgentId, CodeAttentionEventDto, RuntimeKind } from '@nbot/shared';
 import type { CodeSessionContextView } from '../hooks/useCodeSessionContext';
 import type { ContextQueuedSend } from '../hooks/useCodeSendQueue';
+import type { AttentionVisit } from '../hooks/useCodeAttention';
 import { CodeDraftSession, type CodeDraftCreateParams } from './CodeDraftSession';
 import { CodeThread, type CodeThreadProps } from './CodeThread';
 import { CodeRulesView, type ContextResubmission } from './SessionCapabilitiesPopover';
@@ -20,7 +21,11 @@ export interface CodeWorkbenchProps extends CodeThreadProps {
   onAddWorkspace: () => void;
   onCreateDraftSession: (params: CodeDraftCreateParams) => Promise<void>;
   attentionTarget?: CodeAttentionEventDto;
-  onViewAttentionSession?: (sessionId: string, selected: CodeAttentionEventDto | undefined, signal: AbortSignal) => Promise<void>;
+  attentionVisit?: AttentionVisit | null;
+  attentionWarning?: string | null;
+  onViewAttentionSession?: (visit: AttentionVisit) => Promise<void>;
+  onOpenAttentionInbox?: () => void;
+  onRetryAttentionVisit?: () => void;
   contextView?: CodeSessionContextView;
   contextResubmissions?: ContextResubmission[];
   queuedSends?: ContextQueuedSend[];
@@ -40,7 +45,11 @@ export function CodeWorkbench({
   onAddWorkspace,
   onCreateDraftSession,
   attentionTarget,
+  attentionVisit,
+  attentionWarning,
   onViewAttentionSession,
+  onOpenAttentionInbox,
+  onRetryAttentionVisit,
   contextView,
   contextResubmissions,
   queuedSends = [],
@@ -57,12 +66,10 @@ export function CodeWorkbench({
     ? threadProps.approvals.filter((item) => item.codeSessionId === sessionId && item.scope === 'outside').length : 0;
 
   useEffect(() => {
-    if (!sessionId || !onViewAttentionSession) return;
-    // 只有工作台已进入原会话才标读，草稿和只打开收件箱的情况都不触发。
-    const visit = new AbortController();
-    void onViewAttentionSession(sessionId, selected, visit.signal);
-    return () => visit.abort();
-  }, [sessionId, selected, onViewAttentionSession]);
+    if (!sessionId || !onViewAttentionSession || attentionVisit?.sessionId !== sessionId) return;
+    // 只确认已冻结的访问；重复挂载不会重新采集点击后的数据。
+    void onViewAttentionSession(attentionVisit);
+  }, [sessionId, attentionVisit, onViewAttentionSession]);
 
   useEffect(() => {
     if (!sourceReady || !sessionId) return;
@@ -100,6 +107,12 @@ export function CodeWorkbench({
   const visibleQueuedSends = queuedSends.map((item) => ({ ...item,
     contextDelivery: contextView?.receipts[item.clientMsgId] ?? item.contextDelivery }));
   return <div ref={sourceRef} className="flex min-h-0 flex-1 flex-col">
+    {attentionWarning && <div role="alert" className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-sm"
+      style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)', borderColor: 'var(--border)' }}>
+      <span>{attentionWarning}</span>
+      {onOpenAttentionInbox && <button type="button" className="font-semibold underline" onClick={onOpenAttentionInbox}>打开收件箱</button>}
+      {onRetryAttentionVisit && <button type="button" className="font-semibold underline" onClick={onRetryAttentionVisit}>重新进入会话</button>}
+    </div>}
     <CodeRulesView.Provider value={contextView ? { ...contextView, queuedDeliveries: visibleQueuedSends, resubmissions: contextResubmissions,
       selectedWorkflowSkill: threadProps.selectedWorkflowSkill } : null}>
       <CodeThread key={sessionId} {...threadProps} queuedSends={visibleQueuedSends}

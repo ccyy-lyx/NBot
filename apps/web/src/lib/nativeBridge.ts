@@ -178,6 +178,49 @@ export interface ApprovalNotificationParams {
   sessionId: string;
   title: string;
   body: string;
+  attentionSnapshotRef?: string;
+}
+
+/** 本地通知保存发出前的服务端版本，冷启动点击时仍可固定原访问边界。 */
+export interface NotificationAttentionSnapshot {
+  revision: string;
+  ownerId: string;
+  sessionId: string;
+  apiBase: string;
+}
+
+const notificationSnapshotKey = 'nbot.codeAttention.notificationSnapshots';
+
+/** 通知只携带随机引用，版本和账号范围留在本应用的私有存储中。 */
+export function rememberNotificationAttentionSnapshot(snapshot: NotificationAttentionSnapshot): string | null {
+  try {
+    const raw = window.localStorage.getItem(notificationSnapshotKey);
+    const stored: Array<{ ref: string; snapshot: NotificationAttentionSnapshot }> = raw ? JSON.parse(raw) : [];
+    const entries = Array.isArray(stored) ? stored.slice(-999) : [];
+    const ref = crypto.randomUUID();
+    entries.push({ ref, snapshot });
+    window.localStorage.setItem(notificationSnapshotKey, JSON.stringify(entries));
+    return ref;
+  } catch {
+    return null;
+  }
+}
+
+/** 读取本机保存的通知快照；无记录时不能把通知数据当成服务端版本。 */
+export function readNotificationAttentionSnapshot(ref: string | null): NotificationAttentionSnapshot | null {
+  if (!ref) return null;
+  try {
+    const raw = window.localStorage.getItem(notificationSnapshotKey);
+    const entries: Array<{ ref: string; snapshot: NotificationAttentionSnapshot }> = raw ? JSON.parse(raw) : [];
+    return Array.isArray(entries) ? entries.find((item) => item.ref === ref)?.snapshot ?? null : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 退出或换账号时清理通知快照，避免将旧主人的会话范围留给其他账号。 */
+export function clearNotificationAttentionSnapshots(): void {
+  try { window.localStorage.removeItem(notificationSnapshotKey); } catch { /* 受限存储按无缓存处理。 */ }
 }
 
 /** 发送本地待审批系统提醒（安卓端走 Capacitor LocalNotifications，浏览器端降级 Web Notification） */
@@ -207,6 +250,7 @@ export async function showApprovalNotification(
               route: '/code',
               sessionId: params.sessionId,
               approvalId: params.approvalId,
+              ...(params.attentionSnapshotRef ? { attentionSnapshotRef: params.attentionSnapshotRef } : {}),
             },
           },
         ],
@@ -238,7 +282,8 @@ export async function showApprovalNotification(
 
 /** 注册安卓本地通知点击回调：点击 Code 审批提醒后直达对应会话 */
 export function registerNotificationClickHandler(
-  onOpenCodeSession: (sessionId: string) => void
+  onOpenCodeSession: (sessionId: string) => void,
+  onBeforeOpen?: (sessionId: string, snapshotRef: string | null) => void,
 ): () => void {
   const nativePlugin = getCapacitor()?.Plugins?.LocalNotifications;
   if (!isAndroidNative() || !nativePlugin?.addListener) {
@@ -255,6 +300,8 @@ export function registerNotificationClickHandler(
         const extra = event?.notification?.extra;
         const sid = typeof extra?.sessionId === 'string' ? extra.sessionId : '';
         if (sid) {
+          const ref = typeof extra?.attentionSnapshotRef === 'string' ? extra.attentionSnapshotRef : null;
+          onBeforeOpen?.(sid, ref);
           onOpenCodeSession(sid);
         }
       }

@@ -1,12 +1,29 @@
 /** 主人收件箱与同账号设备对账。所有页面、标读和写入都绑定当前账号及服务器版本。 */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ErrorCode, type CodeAttentionEventDto, type CodeAttentionGroupDto, type CodeAttentionListDto } from '@nbot/shared';
-import { ApiClientError, type CodeAttentionSummary, type NBotApiClient } from '../lib/api';
+import { ApiClientError, getApiBaseUrl, type CodeAttentionSummary, type NBotApiClient } from '../lib/api';
+import type { NotificationAttentionSnapshot } from '../lib/nativeBridge';
 import { readCodeAttentionChange, type WsListener, type WsStateListener } from '../lib/wsClient';
 
 const sections = ['pending', 'recent', 'ignored'] as const;
 export type AttentionSection = typeof sections[number];
 type SectionPages = Record<AttentionSection, CodeAttentionListDto>;
+type RequestIdentity = NonNullable<ReturnType<NBotApiClient['captureRequestIdentity']>>;
+export type AttentionRenderedEntry = Readonly<{
+  selected: CodeAttentionEventDto;
+  revision: string;
+  visibleRows: readonly CodeAttentionEventDto[];
+}>;
+export type AttentionVisit = Readonly<{
+  id: number;
+  ownerId: string;
+  sessionId: string;
+  identity: RequestIdentity;
+  revision: string | null;
+  knownIds: readonly string[];
+  selected?: CodeAttentionEventDto;
+  controller: AbortController;
+}>;
 type Snapshot = {
   summary: CodeAttentionSummary | null;
   pages: SectionPages | null;
@@ -15,31 +32,42 @@ type Snapshot = {
   busy: string | null;
   error: string | null;
   denied: boolean;
+  preparation: 'pending' | 'ready' | 'failed';
+  visitWarning: { visitId: number; sessionId: string; message: string } | null;
 };
 
 const emptySnapshot: Snapshot = {
   summary: null, pages: null, groups: {}, loading: false, busy: null, error: null, denied: false,
+  preparation: 'pending', visitWarning: null,
 };
 const listError = '暂时无法读取收件箱，请重试。';
 const staleCursorCode = 'ATTENTION_CURSOR_STALE';
+// 单次会话访问的分页请求有总上限，服务端异常游标不能造成无限循环。
+const maxSessionReadPages = 1000;
 const stale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === staleCursorCode;
 const settled = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === ErrorCode.ALREADY_RESOLVED;
 const missing = (error: unknown) => error instanceof ApiClientError && error.status === 404;
 
 function createScope() {
-  return { snapshot: emptySnapshot, controller: new AbortController(), revision: 0n, request: 0, open: false };
+  return { snapshot: emptySnapshot, controller: new AbortController(), revision: 0n, request: 0, open: false,
+    readWarning: null as string | null, visitSequence: 0, visit: null as AttentionVisit | null,
+    activatedVisit: null as number | null };
 }
 
 interface Options {
   api: NBotApiClient;
   ownerId: string | null;
+  authGeneration: number;
   open: boolean;
   subscribeWs: (listener: WsListener) => () => void;
   subscribeWsState: (listener: WsStateListener) => () => void;
+  onDenied: () => void;
+  onSessionUnavailable: (sessionId: string) => void;
 }
 
-export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsState }: Options) {
-  const scope = useMemo(createScope, [api, ownerId]);
+export function useCodeAttention({ api, ownerId, authGeneration, open, subscribeWs, subscribeWsState,
+  onDenied, onSessionUnavailable }: Options) {
+  const scope = useMemo(createScope, [api, ownerId, authGeneration]);
   const [rendered, setRendered] = useState({ scope, snapshot: emptySnapshot });
   const snapshot = rendered.scope === scope ? rendered.snapshot : emptySnapshot;
 
@@ -52,27 +80,31 @@ export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsS
     if (error instanceof ApiClientError && error.status === 403) {
       // 清空快照并取消所有本账号在途请求，避免迟到响应恢复主人数据。
       scope.controller.abort();
-      publish({ ...emptySnapshot, denied: true });
+      scope.visit?.controller.abort();
+      onDenied();
+      publish({ ...emptySnapshot, denied: true, preparation: 'failed' });
     } else if (text) {
       publish({ error: text });
     }
-  }, [publish, scope]);
+  }, [publish, scope, onDenied]);
 
   const refresh = useCallback(async () => {
     const signal = scope.controller.signal;
     if (!ownerId || signal.aborted) return;
+    const identity = api.captureRequestIdentity();
+    if (!identity || identity.generation !== authGeneration) return;
     const request = ++scope.request;
     const includePages = scope.open;
-    publish({ loading: includePages, error: null });
+    publish({ loading: includePages, error: scope.readWarning });
 
     try {
       // 计数和分区可能跨事务读到不同版本。重新对账一次，保证首屏来自同一版。
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const [summary, pages] = await Promise.all([
-          api.getCodeAttentionCounts(signal),
-          includePages ? Promise.all(sections.map((view) => api.listCodeAttention({ view }, signal))) : null,
+          api.getCodeAttentionCounts(signal, identity),
+          includePages ? Promise.all(sections.map((view) => api.listCodeAttention({ view }, signal, identity))) : null,
         ]);
-        if (signal.aborted || request !== scope.request) return;
+        if (signal.aborted || request !== scope.request || !api.isRequestIdentityCurrent(identity)) return;
         const revision = BigInt(summary.revision);
         const newest = (pages ?? []).reduce((latest, page) => {
           const pageRevision = BigInt(page.revision);
@@ -83,26 +115,27 @@ export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsS
         scope.revision = revision;
         if (pages) {
           const [pending, recent, ignored] = pages;
-          publish({ summary, pages: { pending, recent, ignored }, groups: {}, loading: false });
+          publish({ summary, pages: { pending, recent, ignored }, groups: {}, loading: false, preparation: 'ready' });
         } else {
-          publish({ summary, loading: false });
+          publish({ summary, loading: false, preparation: 'ready' });
         }
         return;
       }
-      publish({ error: listError, loading: false });
+      publish({ error: listError, loading: false, preparation: scope.snapshot.summary ? 'ready' : 'failed' });
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof ApiClientError && error.status === 403) {
         handleFailure(error, null);
       } else if (request === scope.request) {
-        publish({ error: listError, loading: false });
+        publish({ error: listError, loading: false, preparation: scope.snapshot.summary ? 'ready' : 'failed' });
       }
     }
-  }, [api, ownerId, scope, publish, handleFailure]);
+  }, [api, ownerId, authGeneration, scope, publish, handleFailure]);
 
   useEffect(() => {
     if (!ownerId) return;
-    scope.controller = new AbortController();
+    const controller = new AbortController();
+    scope.controller = controller;
     scope.revision = 0n;
     publish(emptySnapshot);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -139,7 +172,11 @@ export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsS
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      scope.controller.abort();
+      controller.abort();
+      // StrictMode 会立即重建同一 effect；只在真正卸载后终止访问。
+      queueMicrotask(() => {
+        if (scope.controller === controller) scope.visit?.controller.abort();
+      });
       clearTimeout(timer);
       stopEvents();
       stopStates();
@@ -157,11 +194,12 @@ export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsS
     const { pages, busy, loading } = scope.snapshot;
     const page = pages?.[view];
     const signal = scope.controller.signal;
-    if (!pages || !page?.nextCursor || busy || loading || signal.aborted) return;
+    const identity = api.captureRequestIdentity();
+    if (!pages || !page?.nextCursor || busy || loading || signal.aborted || !identity || identity.generation !== authGeneration) return;
     publish({ busy: view, error: null });
     try {
-      const next = await api.listCodeAttention({ view, cursor: page.nextCursor }, signal);
-      if (signal.aborted) return;
+      const next = await api.listCodeAttention({ view, cursor: page.nextCursor }, signal, identity);
+      if (signal.aborted || !api.isRequestIdentityCurrent(identity)) return;
       if (scope.snapshot.pages !== pages) return;
       const revision = BigInt(next.revision);
       if (revision > scope.revision) scope.revision = revision;
@@ -171,11 +209,11 @@ export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsS
       }
       publish({ pages: { ...pages, [view]: { ...next, [view]: [...page[view], ...next[view]] } } });
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || !api.isRequestIdentityCurrent(identity)) return;
       if (stale(error)) await refresh();
       else handleFailure(error, listError);
     } finally {
-      if (!signal.aborted) publish({ busy: null });
+      if (!signal.aborted && api.isRequestIdentityCurrent(identity)) publish({ busy: null });
     }
   };
 
@@ -184,101 +222,258 @@ export function useCodeAttention({ api, ownerId, open, subscribeWs, subscribeWsS
     const group = groups[id] ?? pages?.recent.recent.find((item) => item.id === id);
     const revision = pages?.recent.revision;
     const signal = scope.controller.signal;
-    if (!group || !revision || busy || loading || signal.aborted || (more && !group.cursor)) return;
+    const identity = api.captureRequestIdentity();
+    if (!group || !revision || busy || loading || signal.aborted || !identity || identity.generation !== authGeneration || (more && !group.cursor)) return;
     publish({ busy: id, error: null });
     try {
-      const next = await api.getCodeAttentionGroup(id, { revision, cursor: more ? group.cursor ?? undefined : undefined }, signal);
-      if (signal.aborted || scope.snapshot.pages !== pages) return;
+      const next = await api.getCodeAttentionGroup(id, { revision, cursor: more ? group.cursor ?? undefined : undefined }, signal, identity);
+      if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scope.snapshot.pages !== pages) return;
       if (BigInt(revision) < scope.revision) {
         await refresh();
         return;
       }
       publish({ groups: { ...groups, [id]: { ...next, items: more ? [...group.items, ...next.items] : next.items } } });
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || !api.isRequestIdentityCurrent(identity)) return;
       if (stale(error) || missing(error)) await refresh();
       else handleFailure(error, listError);
     } finally {
-      if (!signal.aborted) publish({ busy: null });
+      if (!signal.aborted && api.isRequestIdentityCurrent(identity)) publish({ busy: null });
     }
   };
 
   const update = async (change: { quiet: boolean } | { id: string; action: 'read' | 'ignore' | 'unignore' }) => {
     const signal = scope.controller.signal;
-    if (!ownerId || signal.aborted || scope.snapshot.busy) return;
+    const identity = api.captureRequestIdentity();
+    if (!ownerId || signal.aborted || scope.snapshot.busy || !identity || identity.generation !== authGeneration) return;
     publish({ busy: 'quiet' in change ? 'quiet' : change.id, error: null });
     try {
       const summary = 'quiet' in change
-        ? await api.patchCodeAttentionPreferences(change.quiet, signal)
-        : await api.patchCodeAttentionEvents(change.action, [change.id], signal);
-      if (signal.aborted) return;
+        ? await api.patchCodeAttentionPreferences(change.quiet, signal, identity)
+        : await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity);
+      if (signal.aborted || !api.isRequestIdentityCurrent(identity)) return;
       const revision = BigInt(summary.revision);
       if (revision > scope.revision) scope.revision = revision;
       await refresh();
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || !api.isRequestIdentityCurrent(identity)) return;
       if (stale(error) || settled(error) || missing(error)) await refresh();
       else handleFailure(error, '未能保存收件箱设置，请重试。');
     } finally {
-      if (!signal.aborted) publish({ busy: null });
+      if (!signal.aborted && api.isRequestIdentityCurrent(identity)) publish({ busy: null });
     }
   };
 
-  /** 会话真实加载后只标读同一读取快照中的精确行。 */
-  const markSessionRead = useCallback(async (sessionId: string, selected?: CodeAttentionEventDto, visitSignal?: AbortSignal) => {
-    const signal = scope.controller.signal;
-    const stopped = () => signal.aborted || visitSignal?.aborted;
-    if (!ownerId || stopped()) return;
-    try {
-      const ids = new Set<string>();
-      if (selected && !selected.readAt) ids.add(selected.id);
-      // 从当前会话首屏建立边界，后续分区分页和组内分页必须仍属于这一版。
-      const first = await api.listCodeAttention({ sessionId, limit: 100 }, signal);
-      if (stopped() || BigInt(first.revision) < scope.revision) return;
-      const add = (items: CodeAttentionEventDto[]) => {
-        for (const item of items) if (!item.readAt) ids.add(item.id);
-      };
-      const collectRecent = async (groups: CodeAttentionGroupDto[]) => {
-        for (let group of groups) {
-          add(group.items);
-          while (group.cursor && !stopped()) {
-            group = await api.getCodeAttentionGroup(group.id, { revision: first.revision, cursor: group.cursor, limit: 100 }, signal);
-            add(group.items);
+  /** 点击入口时固定真实服务端版本及当前渲染中已见的行。 */
+  const beginVisit = useCallback((sessionId: string, entry?: AttentionRenderedEntry,
+    notificationSnapshot?: NotificationAttentionSnapshot | null): AttentionVisit | null => {
+    const identity = api.captureRequestIdentity();
+    if (!ownerId || !identity || identity.generation !== authGeneration) return null;
+    const summary = scope.snapshot.summary;
+    const saved = notificationSnapshot && notificationSnapshot.ownerId === ownerId &&
+      notificationSnapshot.sessionId === sessionId && notificationSnapshot.apiBase === getApiBaseUrl() &&
+      /^(0|[1-9]\d*)$/.test(notificationSnapshot.revision) ? notificationSnapshot.revision : null;
+    const revision = notificationSnapshot !== undefined ? saved :
+      (summary && BigInt(summary.revision) === scope.revision &&
+        (!entry || entry.revision === summary.revision) ? summary.revision : null);
+    const known = new Set<string>();
+    for (const item of entry?.visibleRows ?? []) {
+      if (item.sessionId === sessionId && !item.readAt && !item.ignoredAt) known.add(item.id);
+    }
+    const selected = entry?.selected.sessionId === sessionId ? entry.selected : undefined;
+    if (selected && !selected.readAt && !(summary?.quiet && !selected.ignoredAt &&
+        selected.kind !== 'approval' && selected.kind !== 'question')) known.add(selected.id);
+    scope.visit?.controller.abort();
+    const visit: AttentionVisit = Object.freeze({ id: ++scope.visitSequence, ownerId, sessionId, identity,
+      revision, knownIds: Object.freeze([...known]), selected, controller: new AbortController() });
+    scope.visit = visit;
+    scope.readWarning = null;
+    publish({ visitWarning: null, error: null });
+    return visit;
+  }, [api, ownerId, authGeneration, scope, publish]);
+
+  /** 离开时同步终止旧访问；已进入服务端的请求仍以实际回执为准。 */
+  const cancelVisit = useCallback(() => {
+    scope.visit?.controller.abort();
+    scope.visit = null;
+    scope.readWarning = null;
+    publish({ visitWarning: null });
+  }, [scope, publish]);
+
+  /** 工作台激活后先按冻结版本收集，再分批写入并核对未确认的结果。 */
+  const markSessionRead = useCallback(async (visit: AttentionVisit) => {
+    if (scope.activatedVisit === visit.id) return;
+    const signal = visit.controller.signal;
+    const stopped = () => signal.aborted || scope.visit !== visit || !api.isRequestIdentityCurrent(visit.identity);
+    if (stopped() || visit.ownerId !== ownerId) return;
+    scope.activatedVisit = visit.id;
+    const ids = new Set(visit.knownIds);
+    let remainingPages = maxSessionReadPages;
+    let incomplete = visit.revision === null;
+    const takePage = () => {
+      if (remainingPages > 0) { remainingPages -= 1; return true; }
+      incomplete = true;
+      return false;
+    };
+    const warn = (message = '部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。') => {
+      if (stopped()) return;
+      scope.readWarning = message;
+      publish({ error: message, visitWarning: { visitId: visit.id, sessionId: visit.sessionId, message } });
+    };
+    const isForbidden = (error: unknown) => error instanceof ApiClientError && error.status === 403;
+    const addUnread = (item: CodeAttentionEventDto) => {
+      if (item.sessionId === visit.sessionId && !item.readAt && !item.ignoredAt) ids.add(item.id);
+    };
+
+    // 首屏恰满 100 项也需检查分区下一页；组详情和状态复核共用访问预算。
+    const scan = async (first: CodeAttentionListDto, includeIgnored: boolean,
+      observe: (row: CodeAttentionEventDto) => void, requireComplete: boolean) => {
+      const markIncomplete = () => { if (requireComplete) incomplete = true; };
+      const groupsSeen = new Set<string>();
+      const groups = async (items: CodeAttentionGroupDto[]) => {
+        let failed = false;
+        for (const initial of items) {
+          if (stopped()) return failed;
+          if (initial.sessionId !== visit.sessionId) { markIncomplete(); continue; }
+          if (groupsSeen.has(initial.id)) continue;
+          groupsSeen.add(initial.id);
+          let group = initial;
+          const observed = new Set<string>();
+          const cursors = new Set<string>();
+          while (true) {
+            for (const item of group.items) { observe(item); observed.add(item.id); }
+            if (!group.cursor) {
+            if (observed.size < initial.sourceCount) { markIncomplete(); failed = true; }
+              break;
+            }
+            if (cursors.has(group.cursor) || !takePage()) { markIncomplete(); failed = true; break; }
+            cursors.add(group.cursor);
+            try {
+              group = await api.getCodeAttentionGroup(initial.id,
+                { revision: first.revision, cursor: group.cursor, limit: 100 }, signal, visit.identity);
+            } catch (error) {
+              if (isForbidden(error)) throw error;
+              markIncomplete();
+              failed = true;
+              break;
+            }
+            if (stopped()) return failed;
+            if (group.id !== initial.id || group.sessionId !== visit.sessionId) { markIncomplete(); failed = true; break; }
           }
         }
+        return failed;
       };
-      await Promise.all((['pending', 'recent'] as const).map(async (view) => {
-        if (first[view].length < 100) {
-          if (view === 'pending') add(first.pending);
-          else await collectRecent(first.recent);
-          return;
-        }
+      first.pending.forEach(observe);
+      if (includeIgnored) first.ignored.forEach(observe);
+      if (!first.quiet) {
+        // 首屏各组都属于同一版本，先保留全部已返回行再请求组内续页。
+        first.recent.forEach((group) => group.items.forEach(observe));
+        if (await groups(first.recent)) return;
+      }
+      const views: AttentionSection[] = includeIgnored ? ['pending', 'recent', 'ignored'] : ['pending', 'recent'];
+      for (const view of views) {
+        if (stopped()) return;
+        if ((view === 'recent' && first.quiet) || first[view].length < 100) continue;
         let cursor: string | undefined;
+        const cursors = new Set<string>();
         do {
-          const page = await api.listCodeAttention({ sessionId, view, limit: 100, cursor }, signal);
-          if (page.revision !== first.revision) throw new ApiClientError(409, {
-            code: staleCursorCode, message: 'Session snapshot changed', userMessage: listError,
-          });
-          if (view === 'pending') add(page.pending);
-          else await collectRecent(page.recent);
+          if ((cursor && cursors.has(cursor)) || !takePage()) { markIncomplete(); return; }
+          if (cursor) cursors.add(cursor);
+          const page = await api.listCodeAttention({ sessionId: visit.sessionId, view, limit: 100, cursor }, signal, visit.identity);
+          if (stopped()) return;
+          if (page.revision !== first.revision) { markIncomplete(); return; }
+          if (view === 'recent') {
+            page.recent.forEach((group) => group.items.forEach(observe));
+            if (await groups(page.recent)) return;
+          }
+          else page[view].forEach(observe);
           cursor = page.nextCursor ?? undefined;
         } while (cursor && !stopped());
-      }));
-      if (stopped() || BigInt(first.revision) < scope.revision) return;
+      }
+    };
+
+    // changedIds 只证明本次修改；缺失项必须用当前获权清单再次确认已读。
+    const verifyRead = async (unconfirmed: string[]) => {
+      const pending = new Set(unconfirmed);
+      if (!pending.size) return pending;
+      try {
+        const current = await api.listCodeAttention({ sessionId: visit.sessionId, limit: 100 }, signal, visit.identity);
+        if (stopped()) return pending;
+        current.ignored.forEach((item) => {
+          if (item.sessionId === visit.sessionId && item.readAt) pending.delete(item.id);
+        });
+        current.pending.forEach((item) => { if (item.sessionId === visit.sessionId && item.readAt) pending.delete(item.id); });
+        current.recent.forEach((group) => group.items.forEach((item) => {
+          if (item.sessionId === visit.sessionId && item.readAt) pending.delete(item.id);
+        }));
+        if (!pending.size) return pending;
+        await scan(current, true, (item) => {
+          if (item.sessionId === visit.sessionId && item.readAt) pending.delete(item.id);
+        }, false);
+      } catch (error) {
+        if (isForbidden(error)) throw error;
+      }
+      return pending;
+    };
+
+    try {
+      // 首查既确认会话当前仍可访问，也不能把新版本中的未知行补进旧访问。
+      const first = await api.listCodeAttention({ sessionId: visit.sessionId, limit: 100 }, signal, visit.identity);
+      if (stopped()) return;
+      if (visit.revision !== null && first.revision === visit.revision) {
+        first.pending.forEach(addUnread);
+        if (!first.quiet) first.recent.forEach((group) => group.items.forEach(addUnread));
+        try { await scan(first, false, addUnread, true); }
+        catch (error) {
+          if (isForbidden(error)) throw error;
+          incomplete = true;
+        }
+      } else {
+        incomplete = true;
+      }
+      if (stopped()) return;
       const unread = [...ids];
       for (let offset = 0; offset < unread.length && !stopped(); offset += 100) {
-        const result = await api.patchCodeAttentionEvents('read', unread.slice(offset, offset + 100), signal);
+        const batch = unread.slice(offset, offset + 100);
+        let changed: string[] | null = null;
+        let resolved = false;
+        for (let attempt = 0; attempt < 2 && !stopped(); attempt += 1) {
+          try {
+            const result = await api.patchCodeAttentionEvents('read', batch, signal, visit.identity);
+            if (stopped()) return;
+            changed = result.changedIds;
+            const revision = BigInt(result.revision);
+            if (revision > scope.revision) scope.revision = revision;
+            break;
+          } catch (error) {
+            if (stopped()) return;
+            if (isForbidden(error)) throw error;
+            if (batch.length === 1 && settled(error)) { resolved = true; break; }
+            if (attempt === 1 || (error instanceof ApiClientError &&
+                error.status !== 0 && error.status !== 409 && error.status < 500)) break;
+          }
+        }
+        if (resolved) continue;
+        const unconfirmed = changed ? batch.filter((id) => !changed?.includes(id)) : batch;
+        const pending = await verifyRead(unconfirmed);
         if (stopped()) return;
-        const revision = BigInt(result.revision);
-        if (revision > scope.revision) scope.revision = revision;
+        if (pending.size) { incomplete = true; break; }
       }
+      if (incomplete) warn();
       if (unread.length && !stopped()) await refresh();
+      if (incomplete) warn();
     } catch (error) {
-      if (signal.aborted) return;
-      if (error instanceof ApiClientError && error.status === 403) handleFailure(error, null);
-      else if (!stopped() && (stale(error) || settled(error) || missing(error))) await refresh();
+      if (stopped()) return;
+      if (isForbidden(error)) {
+        handleFailure(error, null);
+        publish({ visitWarning: { visitId: visit.id, sessionId: visit.sessionId,
+          message: '无权查看这些事项，请检查账号和会话权限，然后重新登录或刷新页面。' } });
+      } else {
+        if (missing(error)) onSessionUnavailable(visit.sessionId);
+        warn();
+      }
     }
-  }, [api, ownerId, scope, handleFailure, refresh]);
+  }, [api, ownerId, scope, handleFailure, onSessionUnavailable, publish, refresh]);
 
-  return { ...snapshot, refresh, loadPage, loadGroup, update, markSessionRead };
+  return { ...snapshot, refresh, loadPage, loadGroup, update, beginVisit, cancelVisit, markSessionRead };
 }

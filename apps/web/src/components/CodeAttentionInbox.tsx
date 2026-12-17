@@ -2,20 +2,22 @@
 import { AlertTriangle, CheckCircle2, ChevronDown, HelpCircle, ShieldAlert, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { CodeAttentionEventDto, CodeAttentionGroupDto, CodeSessionDto } from '@nbot/shared';
-import type { useCodeAttention } from '../hooks/useCodeAttention';
+import type { AttentionRenderedEntry, useCodeAttention } from '../hooks/useCodeAttention';
 
-type InboxState = Omit<ReturnType<typeof useCodeAttention>, 'markSessionRead'>;
+type InboxState = Pick<ReturnType<typeof useCodeAttention>,
+  'summary' | 'pages' | 'groups' | 'loading' | 'busy' | 'error' | 'denied' | 'refresh' | 'loadPage' | 'loadGroup' | 'update'>;
 export interface CodeAttentionInboxProps {
   state: InboxState;
   sessions: CodeSessionDto[];
   onClose: () => void;
+  onBeforeOpenSession?: (entry: AttentionRenderedEntry) => void;
   onOpenSession: (item: CodeAttentionEventDto) => void;
 }
 
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const actionClass = 'min-h-9 shrink-0 rounded-lg px-2 text-xs font-medium cursor-pointer hover:underline disabled:cursor-wait disabled:opacity-50';
 
-export function CodeAttentionInbox({ state, sessions, onClose, onOpenSession }: CodeAttentionInboxProps) {
+export function CodeAttentionInbox({ state, sessions, onClose, onBeforeOpenSession, onOpenSession }: CodeAttentionInboxProps) {
   const [showIgnored, setShowIgnored] = useState(false);
   const [expanded, setExpanded] = useState<string[]>([]);
   const panel = useRef<HTMLDialogElement>(null);
@@ -32,13 +34,28 @@ export function CodeAttentionInbox({ state, sessions, onClose, onOpenSession }: 
 
   const sessionTitle = (id: string) => sessions.find((session) => session.id === id)?.title ?? 'Code 会话';
 
+  /** 只把本次实际展开并显示的行交给入口，折叠组预览不能冒充已见明细。 */
+  const openSession = (selected: CodeAttentionEventDto) => {
+    if (!pages) return;
+    const revision = showIgnored ? pages.ignored.revision : pages.pending.revision;
+    const visibleRows = showIgnored ? [] : [...pages.pending.pending];
+    if (!showIgnored && !summary?.quiet && pages.recent.revision === revision) {
+      for (const preview of pages.recent.recent) {
+        if (preview.sourceCount === 1) visibleRows.push(...preview.items);
+        else if (expanded.includes(preview.id)) visibleRows.push(...(groups[preview.id] ?? preview).items);
+      }
+    }
+    onBeforeOpenSession?.({ selected, revision, visibleRows });
+    onOpenSession(selected);
+  };
+
   const row = (item: CodeAttentionEventDto) => {
     const pending = item.kind === 'approval' || item.kind === 'question';
     const Icon = item.kind === 'approval' ? ShieldAlert : item.kind === 'question' ? HelpCircle
       : item.kind === 'root_completed' ? CheckCircle2 : AlertTriangle;
     return (
       <li key={item.id} className="flex min-w-0 flex-wrap items-center gap-1 rounded-xl px-2" style={{ backgroundColor: 'var(--subtle-bg)' }}>
-        <button type="button" onClick={() => onOpenSession(item)} className="flex flex-1 min-w-0 items-center gap-2 p-2 text-left cursor-pointer">
+        <button type="button" onClick={() => openSession(item)} className="flex flex-1 min-w-0 items-center gap-2 p-2 text-left cursor-pointer">
           <Icon size={16} className="shrink-0" aria-hidden />
           <span className="min-w-0">
             <span className="block break-words text-sm font-semibold">{item.title}</span>

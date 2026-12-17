@@ -91,14 +91,19 @@ import {
 } from './context/AuthContext';
 import { useTheme } from './hooks/useTheme';
 import { pdfSendError } from './hooks/useChatPdfDraft';
-import { useCodeAttention } from './hooks/useCodeAttention';
+import { useCodeAttention, type AttentionRenderedEntry, type AttentionVisit } from './hooks/useCodeAttention';
 import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
-import { ApiClientError, type NBotApiClient } from './lib/api';
+import { ApiClientError, getApiBaseUrl, type NBotApiClient } from './lib/api';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
+import { readCodeAttentionChange } from './lib/wsClient';
 import {
   registerNotificationClickHandler,
+  readNotificationAttentionSnapshot,
+  rememberNotificationAttentionSnapshot,
   showApprovalNotification,
+  type ApprovalNotificationParams,
+  type NotificationAttentionSnapshot,
 } from './lib/nativeBridge';
 import { AuthPage } from './pages/AuthPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -169,6 +174,7 @@ function conversationIdFromPath(path: string): string | null {
 export function AppContent({ initialPath }: AppRouterProps) {
   const {
     user,
+    authGeneration,
     api,
     subscribeWs,
     subscribeWsState,
@@ -225,10 +231,39 @@ export function AppContent({ initialPath }: AppRouterProps) {
   } | null>(null);
   const [codeInboxOwner, setCodeInboxOwner] = useState<string | null>(null);
   const attentionNavigation = useRef(0);
+  const stagedAttentionVisit = useRef<AttentionVisit | null>(null);
+  const attentionVisitRef = useRef<AttentionVisit | null>(null);
+  const [attentionVisit, setAttentionVisit] = useState<AttentionVisit | null>(null);
   const [attentionTarget, setAttentionTarget] = useState<CodeAttentionEventDto>();
+  const attentionTargetRef = useRef(attentionTarget);
+  attentionTargetRef.current = attentionTarget;
+  const attentionDeniedRef = useRef<() => void>(() => undefined);
+  const onAttentionDenied = useCallback(() => attentionDeniedRef.current(), []);
+  const attentionUnavailableRef = useRef<(sessionId: string) => void>(() => undefined);
+  const onAttentionSessionUnavailable = useCallback((sessionId: string) => attentionUnavailableRef.current(sessionId), []);
+  const explicitAttentionDeniedRef = useRef(false);
   const directAttention = /^\/code\/attention\/?$/i.test(pathname);
   const codeInboxOpen = isOwnerRole && (directAttention || (userId !== null && codeInboxOwner === userId));
-  const codeAttention = useCodeAttention({ api, ownerId: isOwnerRole ? userId : null, open: codeInboxOpen, subscribeWs, subscribeWsState });
+  const codeAttention = useCodeAttention({ api, ownerId: isOwnerRole ? userId : null, authGeneration, open: codeInboxOpen,
+    subscribeWs, subscribeWsState, onDenied: onAttentionDenied, onSessionUnavailable: onAttentionSessionUnavailable });
+  const attentionPreparationRef = useRef(codeAttention.preparation);
+  attentionPreparationRef.current = codeAttention.preparation;
+  const enterAttentionVisit = useCallback((sessionId: string, entry?: AttentionRenderedEntry,
+    notificationSnapshot?: NotificationAttentionSnapshot | null) => {
+    const visit = codeAttention.beginVisit(sessionId, entry, notificationSnapshot);
+    attentionVisitRef.current = visit;
+    setAttentionVisit(visit);
+    return visit;
+  }, [codeAttention.beginVisit]);
+  const leaveAttentionVisit = useCallback(() => {
+    attentionNavigation.current += 1;
+    stagedAttentionVisit.current = null;
+    attentionVisitRef.current = null;
+    codeAttention.cancelVisit();
+    setAttentionVisit(null);
+  }, [codeAttention.cancelVisit]);
+  const attentionLifecycleRef = useRef({ enterAttentionVisit, leaveAttentionVisit });
+  attentionLifecycleRef.current = { enterAttentionVisit, leaveAttentionVisit };
   const [chatFocusByConv, setChatFocusByConv] = useState<
     Record<string, string | null>
   >({});
@@ -326,6 +361,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [activeCodeSessionId, setActiveCodeSessionId] = useState<string | null>(
     null
   );
+  const activeCodeSessionIdRef = useRef(activeCodeSessionId);
+  activeCodeSessionIdRef.current = activeCodeSessionId;
   const [codeMessagesBySession, setCodeMessagesBySession] = useState<
     Record<string, CodeMessageDto[]>
   >({});
@@ -413,6 +450,37 @@ export function AppContent({ initialPath }: AppRouterProps) {
       version: codeViewRef.current.version + 1,
     };
   }
+  // 原事项读取共享同一账号代际；实时变更或更新的读取会使在途旧快照失效。
+  const codeSourceReadRef = useRef({ account: codeAccountRef.current.version, epoch: 0, globalRequest: 0, revision: 0n,
+    settledApprovals: new Set<string>(), settledQuestions: new Set<string>() });
+  if (codeSourceReadRef.current.account !== codeAccountRef.current.version) {
+    codeSourceReadRef.current = { account: codeAccountRef.current.version, epoch: 0, globalRequest: 0, revision: 0n,
+      settledApprovals: new Set<string>(), settledQuestions: new Set<string>() };
+  }
+  attentionDeniedRef.current = () => {
+    // 权限拒绝后使原事项的在途读取失效，并移除工作台可能显示的主人待办。
+    explicitAttentionDeniedRef.current = true;
+    codeSourceReadRef.current.epoch += 1;
+    setCodeApprovals([]);
+    setCodeQuestionsBySession({});
+    setAttentionTarget(undefined);
+  };
+  attentionUnavailableRef.current = (sessionId) => {
+    codeSourceReadRef.current.epoch += 1;
+    setCodeApprovals((items) => items.filter((item) => item.codeSessionId !== sessionId));
+    setCodeQuestionsBySession((items) => ({ ...items, [sessionId]: [] }));
+    setAttentionTarget((item) => item?.sessionId === sessionId ? undefined : item);
+  };
+  useEffect(() => { explicitAttentionDeniedRef.current = false; }, [userId, authGeneration]);
+  // 默认及恢复会话在首个可信服务端版本准备后才激活；失败则允许进入并显示未完成提示。
+  useEffect(() => {
+    if (!isOwnerRole || directAttention || codeInboxOpen || !pathname.startsWith('/code') || codeDraftOpen ||
+        !activeCodeSession || codeAttention.preparation === 'pending' || stagedAttentionVisit.current) return;
+    const current = attentionVisitRef.current;
+    if (current && current.ownerId === userId && current.sessionId === activeCodeSession.id) return;
+    enterAttentionVisit(activeCodeSession.id);
+  }, [isOwnerRole, directAttention, codeInboxOpen, pathname, codeDraftOpen, activeCodeSession, codeAttention.preparation,
+    userId, authGeneration, enterAttentionVisit]);
   const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   /** 正在查看「升级已接入工作流」预览的项目 ID */
   const [workflowUpgradeProjectId, setWorkflowUpgradeProjectId] = useState<
@@ -434,6 +502,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
   useEffect(() => {
     const onPopState = () => {
       const nextPath = window.location.pathname;
+      if (!nextPath.startsWith('/code')) attentionLifecycleRef.current.leaveAttentionVisit();
+      else if (!/^\/code\/attention\/?$/i.test(nextPath) && activeCodeSessionIdRef.current &&
+        attentionPreparationRef.current !== 'pending') attentionLifecycleRef.current.enterAttentionVisit(activeCodeSessionIdRef.current);
       setPathname(nextPath);
       setActiveConvId(conversationIdFromPath(nextPath));
     };
@@ -452,6 +523,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }, [pathname]);
 
   const navigate = useCallback((nextPath: string) => {
+    if (!nextPath.startsWith('/code') && pathnameRef.current.startsWith('/code')) attentionLifecycleRef.current.leaveAttentionVisit();
     setPathname(nextPath);
     if (window.location.pathname !== nextPath) {
       window.history.pushState({}, '', nextPath);
@@ -520,6 +592,74 @@ export function AppContent({ initialPath }: AppRouterProps) {
   );
 
   const dismissToast = useCallback(() => setToast(null), []);
+
+  /** 原事项快照按当前账号、会话和实时变更统一对账；来源直达另查默认页以外的原单。 */
+  const refreshCodeSources = useCallback(async (sessionId: string) => {
+    if (!userId || !isOwnerRole || explicitAttentionDeniedRef.current || codeViewRef.current.sessionId !== sessionId) return;
+    const scope = codeSourceReadRef.current;
+    const epoch = ++scope.epoch;
+    const viewVersion = codeViewRef.current.version;
+    const selected = attentionTargetRef.current?.sessionId === sessionId ? attentionTargetRef.current : undefined;
+    const current = () => !explicitAttentionDeniedRef.current && codeSourceReadRef.current === scope && scope.epoch === epoch &&
+      codeViewRef.current.version === viewVersion && codeViewRef.current.sessionId === sessionId &&
+      (attentionTargetRef.current?.sessionId === sessionId ? attentionTargetRef.current?.id : undefined) === selected?.id;
+    if (selected?.sourceId) {
+      // 等待原入口复核时不让缓存中的旧目标继续显示为待处理。
+      if (selected.kind === 'approval') setCodeApprovals((previous) => previous.filter((item) => item.id !== selected.sourceId));
+      if (selected.kind === 'question') setCodeQuestionsBySession((previous) => ({ ...previous,
+        [sessionId]: (previous[sessionId] ?? []).filter((item) => item.id !== selected.sourceId) }));
+    }
+    try {
+      const [approvals, questions, exactApproval, exactQuestion] = await Promise.all([
+        api.listCodeApprovals({ sessionId }),
+        api.listCodeQuestions(sessionId, 'pending'),
+        selected?.kind === 'approval' && selected.sourceId
+          ? api.listCodeApprovals({ sessionId, sourceId: selected.sourceId, status: 'pending' })
+          : Promise.resolve({ items: [] as CodeApprovalDto[] }),
+        selected?.kind === 'question' && selected.sourceId
+          ? api.listCodeQuestions(sessionId, 'pending', selected.sourceId)
+          : Promise.resolve({ items: [] as CodeQuestionDto[] }),
+      ]);
+      if (!current()) return;
+      let nextApprovals = (Array.isArray(approvals.items) ? approvals.items : []).filter((item) => item.codeSessionId === sessionId &&
+        (item.status !== 'pending' || !scope.settledApprovals.has(item.id)));
+      let nextQuestions = (Array.isArray(questions.items) ? questions.items : []).filter((item) => item.codeSessionId === sessionId &&
+        (item.status !== 'pending' || !scope.settledQuestions.has(item.id)));
+      if (selected?.sourceId && selected.kind === 'approval') {
+        nextApprovals = nextApprovals.filter((item) => item.id !== selected.sourceId);
+        nextApprovals.push(...exactApproval.items.filter((item) => item.id === selected.sourceId && item.codeSessionId === sessionId &&
+          item.status === 'pending' && !scope.settledApprovals.has(item.id)));
+      }
+      if (selected?.sourceId && selected.kind === 'question') {
+        nextQuestions = nextQuestions.filter((item) => item.id !== selected.sourceId);
+        nextQuestions.push(...exactQuestion.items.filter((item) => item.id === selected.sourceId && item.codeSessionId === sessionId &&
+          item.status === 'pending' && !scope.settledQuestions.has(item.id)));
+      }
+      setCodeApprovals((previous) => current() ? [...previous.filter((item) => item.codeSessionId !== sessionId), ...nextApprovals] : previous);
+      setCodeQuestionsBySession((previous) => current() ? { ...previous, [sessionId]: nextQuestions } : previous);
+      if (selected?.sourceId && ((selected.kind === 'approval' && !nextApprovals.some((item) => item.id === selected.sourceId)) ||
+          (selected.kind === 'question' && !nextQuestions.some((item) => item.id === selected.sourceId)))) {
+        showToast('原事项已处理或无法访问', '请刷新收件箱后查看当前状态。');
+      }
+    } catch (error) {
+      if (!current()) return;
+      setCodeApprovals((previous) => current() ? previous.filter((item) => item.codeSessionId !== sessionId) : previous);
+      setCodeQuestionsBySession((previous) => current() ? { ...previous, [sessionId]: [] } : previous);
+      if (error instanceof ApiClientError && (error.status === 403 || error.status === 404)) {
+        showToast('当前会话不可访问', '请刷新收件箱后查看当前状态。');
+      } else {
+        showToast('暂时无法读取原事项', '请稍后重新进入会话或刷新收件箱重试。');
+      }
+    }
+  }, [api, userId, isOwnerRole, showToast]);
+
+  useEffect(() => {
+    if (!codeAttention.denied) return;
+    codeSourceReadRef.current.epoch += 1;
+    setCodeApprovals([]);
+    setCodeQuestionsBySession({});
+    setAttentionTarget(undefined);
+  }, [codeAttention.denied]);
 
   const handleCopyConversationId = useCallback(
     async (id: string) => {
@@ -815,7 +955,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   );
 
   const refreshCodeWorkspace = useCallback(async () => {
-    if (!userId || !isOwnerRole) return;
+    if (!userId || !isOwnerRole || explicitAttentionDeniedRef.current) return;
+    const scope = codeSourceReadRef.current;
+    const epoch = scope.epoch;
+    const request = ++scope.globalRequest;
     try {
       const [st, sRes, apvRes, wfRes, bkRes, rulesRes, actRes] =
         await Promise.all([
@@ -827,12 +970,23 @@ export function AppContent({ initialPath }: AppRouterProps) {
           api.listCodePermissionRules().catch(() => null),
           api.getCodeAgentActivity().catch(() => null),
         ]);
+      if (codeSourceReadRef.current !== scope || explicitAttentionDeniedRef.current) return;
       if (st) setCodeStatus(st);
       setCodeAgentActivity(
         actRes?.items?.find((item) => item.state !== 'idle') ?? null
       );
       const nextSessions = Array.isArray(sRes?.items) ? sRes.items : [];
       setCodeSessions(nextSessions);
+      const previousId = activeCodeSessionIdRef.current;
+      const extra = previousId ? codeExtraSessionsRef.current[previousId] : undefined;
+      const activeChild = extra?.relationshipToParent === 'subagent' && !extra.archivedAt;
+      const nextId = previousId && (nextSessions.some((session) => session.id === previousId) || activeChild)
+        ? previousId : nextSessions[0]?.id ?? null;
+      if (previousId !== nextId && pathnameRef.current.startsWith('/code') &&
+          !/^\/code\/attention\/?$/i.test(pathnameRef.current) && !codeViewRef.current.draftOpen) {
+        if (nextId && attentionPreparationRef.current !== 'pending') attentionLifecycleRef.current.enterAttentionVisit(nextId);
+        else if (previousId) attentionLifecycleRef.current.leaveAttentionVisit();
+      }
       setActiveCodeSessionId((cur) => {
         const extra = cur ? codeExtraSessionsRef.current[cur] : undefined;
         // 已解析的子会话不在主列表；刷新列表时保留其当前视图。
@@ -841,7 +995,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
           ? cur
           : nextSessions[0]?.id ?? null;
       });
-      setCodeApprovals(Array.isArray(apvRes?.items) ? apvRes.items : []);
+      if (scope.epoch === epoch && scope.globalRequest === request) {
+        const items = (Array.isArray(apvRes?.items) ? apvRes.items : []).filter((item) =>
+          item.status !== 'pending' || !scope.settledApprovals.has(item.id));
+        setCodeApprovals((previous) => {
+          if (codeSourceReadRef.current !== scope || scope.epoch !== epoch || scope.globalRequest !== request) return previous;
+          const active = codeViewRef.current.sessionId;
+          // 当前会话由其精确快照维护，全局默认页不能挤掉直达的旧来源。
+          return active ? [...previous.filter((item) => item.codeSessionId === active),
+            ...items.filter((item) => item.codeSessionId !== active)] : items;
+        });
+      }
       if (rulesRes && Array.isArray(rulesRes.items)) {
         setCodeRules(rulesRes.items);
       }
@@ -876,6 +1040,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         showToast('请先添加工作区', '授权一个本地项目目录后即可新建 Code 会话');
         return;
       }
+      leaveAttentionVisit();
       setCodeDraftProjectId(
         projectId && projects.some((project) => project.id === projectId)
           ? projectId
@@ -887,17 +1052,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
       setCodeDraftOpen(true);
       navigate('/code');
     },
-    [codeStatus, isOwnerRole, navigate, showToast]
+    [codeStatus, isOwnerRole, navigate, showToast, leaveAttentionVisit]
   );
 
   const handleSelectCodeSession = useCallback(
     (sessionId: string) => {
+      attentionNavigation.current += 1;
+      stagedAttentionVisit.current = null;
+      enterAttentionVisit(sessionId);
       setAttentionTarget(undefined);
       setCodeDraftOpen(false);
       setActiveCodeSessionId(sessionId);
       navigate('/code');
     },
-    [navigate]
+    [navigate, enterAttentionVisit]
   );
 
   const refreshArchivedCodeSessions = useCallback(async () => {
@@ -926,6 +1094,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           ...prev.filter((item) => item.id !== sessionId),
         ]);
         if (activeCodeSessionId === sessionId) {
+          leaveAttentionVisit();
           setActiveCodeSessionId(null);
           setCodeDraftOpen(true);
         }
@@ -937,17 +1106,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
         );
       }
     },
-    [activeCodeSessionId, api, showToast]
+    [activeCodeSessionId, api, showToast, leaveAttentionVisit]
   );
 
   const handleOpenArchivedCodeSession = useCallback(
     (session: CodeSessionDto) => {
+      enterAttentionVisit(session.id);
       setArchivedCodeOpen(false);
       setCodeDraftOpen(false);
       setActiveCodeSessionId(session.id);
       navigate('/code');
     },
-    [navigate]
+    [navigate, enterAttentionVisit]
   );
 
   const handleUnarchiveCodeSession = useCallback(
@@ -983,6 +1153,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeDraftAgentId('cursor');
     setCodeDraftRuntimeKind('acp');
     setCodeDraftInitialContent('');
+    leaveAttentionVisit();
     setCodeDraftOpen(true);
     setActiveCodeSessionId(null);
     navigate('/code');
@@ -996,6 +1167,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     codeSessions,
     navigate,
     showToast,
+    leaveAttentionVisit,
   ]);
 
   const handleRequestDeleteCodeSession = useCallback(
@@ -1029,6 +1201,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       );
       setCodeSessions((prev) => prev.filter((item) => item.id !== target.id));
       if (activeCodeSessionId === target.id) {
+        leaveAttentionVisit();
         setActiveCodeSessionId(null);
         setCodeDraftOpen(true);
       }
@@ -1041,7 +1214,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     } finally {
       setDeleteCodeBusy(false);
     }
-  }, [activeCodeSessionId, api, deleteCodeTarget, showToast]);
+  }, [activeCodeSessionId, api, deleteCodeTarget, showToast, leaveAttentionVisit]);
 
   const handleCopyCodeSessionId = useCallback(
     (sessionId: string) => {
@@ -1068,11 +1241,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
       setCodeDraftAgentId(null);
       setCodeDraftRuntimeKind(null);
       setCodeDraftInitialContent('');
+      leaveAttentionVisit();
       setCodeDraftOpen(true);
       navigate('/code');
       showToast('已添加工作区', `${created.name} · ${created.absPath}`);
     },
-    [api, navigate, refreshCodeWorkspace, showToast]
+    [api, navigate, refreshCodeWorkspace, showToast, leaveAttentionVisit]
   );
 
   const handleRemoveWorkspace = useCallback(
@@ -1090,6 +1264,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               session.projectId === projectId
           )
         ) {
+          leaveAttentionVisit();
           setActiveCodeSessionId(null);
           setCodeDraftOpen(true);
         }
@@ -1109,6 +1284,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       codeStatus,
       refreshCodeWorkspace,
       showToast,
+      leaveAttentionVisit,
     ]
   );
 
@@ -1778,9 +1954,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** S3：提交原生结构化提问答复；成功后从待决列表移除并保留已回答状态 */
   const handleAnswerCodeQuestion = useCallback(
     async (questionId: string, answers: CodeQuestionDto['answers']) => {
+      const scope = codeSourceReadRef.current;
       const updated = await api.answerCodeQuestion(questionId, {
         answers: answers ?? [],
       });
+      if (codeSourceReadRef.current !== scope) return;
+      scope.epoch += 1;
+      if (updated.status !== 'pending') scope.settledQuestions.add(updated.id);
       setCodeQuestionsBySession((prev) => {
         const list = prev[updated.codeSessionId] ?? [];
         return {
@@ -1801,6 +1981,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     try {
       const created = await api.forkCodeSession(activeCodeSessionId);
       setCodeSessions((prev) => [created, ...prev]);
+      enterAttentionVisit(created.id);
       setActiveCodeSessionId(created.id);
       setCodeDraftOpen(false);
       navigate('/code');
@@ -1811,7 +1992,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         err instanceof Error ? err.message : '该通道暂不支持分叉'
       );
     }
-  }, [activeCodeSessionId, api, navigate, showToast]);
+  }, [activeCodeSessionId, api, navigate, showToast, enterAttentionVisit]);
 
   /** S5：首条消息才创建会话；创建后工作区锁定并进入会话页 */
   const handleCreateDraftSession = useCallback(
@@ -1841,6 +2022,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       setCodeDraftAgentId(null);
       setCodeDraftRuntimeKind(null);
       setCodeDraftInitialContent('');
+      enterAttentionVisit(created.id);
       setActiveCodeSessionId(created.id);
       navigate('/code');
       const rollbackSend = beginDirectCodeSend(created.id, params.clientMsgId);
@@ -1885,6 +2067,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       applyCodeQueuedMessage,
       retainServerQueuedCodeSend,
       beginDirectCodeSend,
+      enterAttentionVisit,
     ]
   );
 
@@ -1963,16 +2146,46 @@ export function AppContent({ initialPath }: AppRouterProps) {
     }
   }, [userId, isOwnerRole, refreshLists, refreshCodeWorkspace]);
 
-  // S13 安卓原生端点击本地待审批通知直达对应 Code 会话（仅主人启用，并主动刷新工作台以防会话尚未缓存）
+  /** 通知送出前预取真实版本，供应用冷启动后识别点击前的访问范围。 */
+  const notifyCodeAttention = useCallback((params: ApprovalNotificationParams) => {
+    const identity = api.captureRequestIdentity();
+    if (!userId || !identity) return;
+    const apiBase = getApiBaseUrl();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    void (async () => {
+      let revision: string | null = null;
+      try { revision = (await api.getCodeAttentionCounts(controller.signal, identity)).revision; }
+      catch { /* 取不到版本仍发送通知，点击后给出未完成提示。 */ }
+      finally { clearTimeout(timer); }
+      if (!api.isRequestIdentityCurrent(identity) || apiBase !== getApiBaseUrl()) return;
+      const ref = revision !== null ? rememberNotificationAttentionSnapshot({ revision, ownerId: userId,
+        sessionId: params.sessionId, apiBase }) : null;
+      await showApprovalNotification({ ...params, ...(ref ? { attentionSnapshotRef: ref } : {}) });
+    })();
+  }, [api, userId]);
+
+  // 安卓通知点击同步冻结其保存的版本；不存在原快照时不得把启动后的新版本冒充点击前版本。
   useEffect(() => {
     if (!userId || !isOwnerRole) return;
     return registerNotificationClickHandler((sessionId) => {
+      const visit = stagedAttentionVisit.current;
+      if (!visit || visit.sessionId !== sessionId) return;
+      stagedAttentionVisit.current = null;
+      attentionVisitRef.current = visit;
+      setAttentionVisit(visit);
+      setAttentionTarget(undefined);
+      setCodeInboxOwner(null);
       setCodeDraftOpen(false);
       setActiveCodeSessionId(sessionId);
       navigate('/code');
       void refreshCodeWorkspace();
+    }, (sessionId, snapshotRef) => {
+      attentionNavigation.current += 1;
+      const snapshot = readNotificationAttentionSnapshot(snapshotRef);
+      stagedAttentionVisit.current = codeAttention.beginVisit(sessionId, undefined, snapshot);
     });
-  }, [userId, isOwnerRole, navigate, refreshCodeWorkspace]);
+  }, [userId, isOwnerRole, navigate, refreshCodeWorkspace, codeAttention.beginVisit]);
 
   // M1 S26：按设备 + 工作区记住最近 Code 会话；显式通知/链接优先，不覆盖。
   useEffect(() => {
@@ -2050,23 +2263,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
       })
       .catch(() => undefined);
     api
-      .listCodeQuestions(sessionId, 'pending')
-      .then((res) => {
-        if (!active) return;
-        setCodeQuestionsBySession((prev) => ({
-          ...prev,
-          [sessionId]: Array.isArray(res?.items) ? res.items : [],
-        }));
-      })
-      .catch(() => undefined);
-    if (attentionTarget?.sessionId === sessionId && attentionTarget.kind === 'approval') {
-      // 全局审批只取前 100 条。直达时重新读取原会话，保证目标卡片进入处理区。
-      void api.listCodeApprovals({ sessionId }).then(({ items }) => {
-        if (!active || !Array.isArray(items)) return;
-        setCodeApprovals((previous) => [...previous.filter((item) => item.codeSessionId !== sessionId), ...items]);
-      }).catch(() => undefined);
-    }
-    api
       .getCodeRecovery(sessionId)
       .then((dto) => {
         if (!active || !dto || codeRecoveryVersionRef.current[sessionId] !== recoveryVersion) return;
@@ -2076,7 +2272,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
     return () => {
       active = false;
     };
-  }, [api, userId, isOwnerRole, activeCodeSessionId, applyCodeRecovery, attentionTarget]);
+  }, [api, userId, isOwnerRole, activeCodeSessionId, applyCodeRecovery]);
+
+  useEffect(() => {
+    if (!userId || !isOwnerRole || !activeCodeSessionId || codeDraftOpen) return;
+    // 页面或草稿切换会使旧请求失效，同一会话也要重新读取当前可见状态。
+    void refreshCodeSources(activeCodeSessionId);
+  }, [userId, isOwnerRole, activeCodeSessionId, attentionTarget, pathname, codeDraftOpen, refreshCodeSources]);
 
   // B2-6：子会话不进入主列表；选中未知 id 时按 id 拉取并缓存，避免回落到草稿页
   useEffect(() => {
@@ -2149,8 +2351,39 @@ export function AppContent({ initialPath }: AppRouterProps) {
   // 订阅实时三端同步事件（通过 streamId 忽略已过期的旧流结束/报错事件，防止破坏新流）
   useEffect(() => {
     if (!userId) return;
-    return subscribeWs((event) => {
+    let sourceTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleSourceRefresh = () => {
+      if (sourceTimer !== undefined) return;
+      const scope = codeSourceReadRef.current;
+      sourceTimer = setTimeout(() => {
+        sourceTimer = undefined;
+        const view = codeViewRef.current;
+        if (codeSourceReadRef.current === scope && view.sessionId && !view.draftOpen) void refreshCodeSources(view.sessionId);
+      }, 40);
+    };
+    const stop = subscribeWs((event) => {
       const p = (event.payload ?? {}) as Record<string, unknown>;
+      if (isOwnerRole && event.type === 'ws.connected') {
+        codeSourceReadRef.current.epoch += 1;
+        setCodeApprovals((previous) => previous.filter((item) => item.status !== 'pending'));
+        setCodeQuestionsBySession({});
+        scheduleSourceRefresh();
+      }
+      if (isOwnerRole && (event.type.startsWith('code.approval.') || event.type.startsWith('code.question.'))) {
+        // 先作废所有在途原事项快照，再应用实时终态。
+        codeSourceReadRef.current.epoch += 1;
+        scheduleSourceRefresh();
+      }
+      const attentionChange = isOwnerRole ? readCodeAttentionChange(event) : null;
+      if (attentionChange && BigInt(attentionChange.revision) > codeSourceReadRef.current.revision) {
+        const scope = codeSourceReadRef.current;
+        scope.revision = BigInt(attentionChange.revision);
+        scope.epoch += 1;
+        // 无法从失效帧推断哪张原卡已结清；先撤下待处理卡，再按原会话重新核验。
+        setCodeApprovals((previous) => attentionChange.refetchAll ? [] : previous.filter((item) => item.status !== 'pending'));
+        setCodeQuestionsBySession({});
+        scheduleSourceRefresh();
+      }
       const convId = typeof p.conversationId === 'string' ? p.conversationId : '';
       const evStreamId = normalizeChatStreamId(p.streamId);
 
@@ -2495,6 +2728,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         if (sid) {
           setCodeSessions((prev) => prev.filter((item) => item.id !== sid));
           if (activeCodeSessionId === sid) {
+            leaveAttentionVisit();
             setActiveCodeSessionId(null);
             setCodeDraftOpen(true);
           }
@@ -2516,6 +2750,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
             prev.filter((item) => item.id !== sid)
           );
           if (activeCodeSessionId === sid) {
+            leaveAttentionVisit();
             setActiveCodeSessionId(null);
             setCodeDraftOpen(true);
           }
@@ -2861,15 +3096,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 }))
               )
               .catch(() => undefined);
-            void api
-              .listCodeQuestions(sid, 'pending')
-              .then((res) =>
-                setCodeQuestionsBySession((prev) => ({
-                  ...prev,
-                  [sid]: Array.isArray(res?.items) ? res.items : [],
-                }))
-              )
-              .catch(() => undefined);
+            void refreshCodeSources(sid);
             void refreshCodeWorkspace();
             // S3：当前轮次正常结束后按 FIFO 自动发送排队队首（失败不自动重投）
             void flushQueuedCodeSend(sid, { retrySync: true });
@@ -2888,9 +3115,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
             )
           );
         }
-      } else if (isOwnerRole && event.type === 'code.question.requested') {
+      } else if (isOwnerRole && !explicitAttentionDeniedRef.current && event.type === 'code.question.requested') {
         const question = p as unknown as CodeQuestionDto;
-        if (question?.id && question.codeSessionId) {
+        if (question?.id && question.codeSessionId && !codeSourceReadRef.current.settledQuestions.has(question.id)) {
           setCodeQuestionsBySession((prev) => {
             const list = prev[question.codeSessionId] ?? [];
             if (list.some((item) => item.id === question.id)) return prev;
@@ -2899,7 +3126,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               [question.codeSessionId]: [question, ...list],
             };
           });
-          void showApprovalNotification({
+          notifyCodeAttention({
             approvalId: question.id,
             sessionId: question.codeSessionId,
             title: 'NBot · Code 助手提问待回答',
@@ -2909,6 +3136,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       } else if (isOwnerRole && event.type === 'code.question.answered') {
         const question = p as unknown as CodeQuestionDto;
         if (question?.id && question.codeSessionId) {
+          codeSourceReadRef.current.settledQuestions.add(question.id);
           setCodeQuestionsBySession((prev) => {
             const list = prev[question.codeSessionId] ?? [];
             return {
@@ -2930,6 +3158,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
             ? p.closedReason
             : '会话已结束，提问失效';
         if (questionId && closedSid) {
+          codeSourceReadRef.current.settledQuestions.add(questionId);
           setCodeQuestionsBySession((prev) => {
             const list = prev[closedSid] ?? [];
             return {
@@ -2942,9 +3171,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
             };
           });
         }
-      } else if (isOwnerRole && event.type === 'code.approval.requested') {
+      } else if (isOwnerRole && !explicitAttentionDeniedRef.current && event.type === 'code.approval.requested') {
         const approval = p.approval as CodeApprovalDto | undefined;
-        if (approval?.id) {
+        if (approval?.id && !codeSourceReadRef.current.settledApprovals.has(approval.id)) {
           setCodeApprovals((prev) =>
             prev.some((a) => a.id === approval.id) ? prev : [approval, ...prev]
           );
@@ -2955,7 +3184,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 : s
             )
           );
-          void showApprovalNotification({
+          notifyCodeAttention({
             approvalId: approval.id,
             sessionId: approval.codeSessionId,
             title: 'NBot · Code 敏感操作待审批',
@@ -2998,6 +3227,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               ? p.sessionId
               : '';
         if (approvalId && nextStatus) {
+          if (nextStatus !== 'pending') codeSourceReadRef.current.settledApprovals.add(approvalId);
           setCodeApprovals((prev) =>
             prev.map((a) =>
               a.id === approvalId
@@ -3046,6 +3276,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
         setBackupFailedAlert({ message: msg, detail });
       }
     });
+    return () => {
+      clearTimeout(sourceTimer);
+      stop();
+    };
   }, [
     userId,
     isOwnerRole,
@@ -3054,6 +3288,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     refreshLists,
     refreshArchived,
     refreshCodeWorkspace,
+    refreshCodeSources,
     refreshCodeRules,
     refreshArchivedCodeSessions,
     activeCodeSessionId,
@@ -3065,12 +3300,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
     syncCodeRecovery,
     refreshCodeSubagents,
     retireCodeQueueRun,
+    notifyCodeAttention,
+    leaveAttentionVisit,
   ]);
 
   // M1 S4：重连/回前台后先拉状态快照，再按 seq 补事件与待决卡；对账期间置 syncing 暂停发送
   const reconcileCodeSession = useCallback(
     async (sessionId: string) => {
       setWsSyncing(true);
+      // 断线期间可能已经结清；重新核验前不继续暴露缓存的可操作卡。
+      codeSourceReadRef.current.epoch += 1;
+      setCodeApprovals((previous) => previous.filter((item) => item.codeSessionId !== sessionId || item.status !== 'pending'));
+      setCodeQuestionsBySession((previous) => ({ ...previous, [sessionId]: [] }));
       // 队列恢复不依赖会话状态接口，避免单个请求失败阻断队列对账。
       const queueSync = hydrateQueuedCodeSend(sessionId);
       try {
@@ -3093,11 +3334,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
           (max, item) => Math.max(max, item.seq ?? 0),
           0
         );
-        const [replay, messages, approvals, questions] = await Promise.all([
+        const [replay, messages] = await Promise.all([
           api.listCodeSessionEvents(sessionId, lastSeq, 500),
           api.listCodeMessages(sessionId),
-          api.listCodeApprovals({ sessionId }),
-          api.listCodeQuestions(sessionId, 'pending'),
+          refreshCodeSources(sessionId),
         ]);
         if (replay.items.length > 0) {
           setCodeRuntimeEventsBySession((prev) => {
@@ -3118,17 +3358,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
           ...prev,
           [sessionId]: Array.isArray(messages.items) ? messages.items : [],
         }));
-        const pendingApprovals = approvals.items.filter(
-          (item) => item.status === 'pending'
-        );
-        setCodeApprovals((prev) => [
-          ...pendingApprovals,
-          ...prev.filter((item) => item.codeSessionId !== sessionId),
-        ]);
-        setCodeQuestionsBySession((prev) => ({
-          ...prev,
-          [sessionId]: Array.isArray(questions.items) ? questions.items : [],
-        }));
       } catch {
         // 对账失败不阻塞浏览；下一次 online/回前台会重试
       } finally {
@@ -3136,7 +3365,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         setWsSyncing(false);
       }
     },
-    [api, hydrateQueuedCodeSend, setWsSyncing]
+    [api, hydrateQueuedCodeSend, setWsSyncing, refreshCodeSources]
   );
 
   useEffect(() => {
@@ -3162,6 +3391,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
     pauseAllQueuedCodeSend,
     resumeQueuedCodeSend,
   ]);
+
+  useEffect(() => {
+    if (!userId || !isOwnerRole) return;
+    const onVisible = () => {
+      const view = codeViewRef.current;
+      if (document.visibilityState !== 'visible' || !view.sessionId || view.draftOpen) return;
+      const sessionId = view.sessionId;
+      codeSourceReadRef.current.epoch += 1;
+      setCodeApprovals((previous) => previous.filter((item) => item.codeSessionId !== sessionId || item.status !== 'pending'));
+      setCodeQuestionsBySession((previous) => ({ ...previous, [sessionId]: [] }));
+      void refreshCodeSources(sessionId);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [userId, isOwnerRole, refreshCodeSources]);
 
   const sidebarItems = useMemo<SidebarItem[]>(() => {
     const items: SidebarItem[] = [];
@@ -3239,29 +3483,49 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   const closeCodeAttention = useCallback(() => {
     attentionNavigation.current += 1;
+    if (stagedAttentionVisit.current) {
+      codeAttention.cancelVisit();
+      stagedAttentionVisit.current = null;
+    }
     setCodeInboxOwner(null);
     if (directAttention) navigate('/code');
-  }, [directAttention, navigate]);
+  }, [directAttention, navigate, codeAttention.cancelVisit]);
 
   const openAttentionSession = async (item: CodeAttentionEventDto) => {
+    const visit = stagedAttentionVisit.current;
+    if (!visit || visit.sessionId !== item.sessionId) return;
     const navigation = ++attentionNavigation.current;
+    const originPath = pathnameRef.current;
     const accountVersion = codeAccountRef.current.version;
     const viewVersion = codeViewRef.current.version;
-    const current = () => attentionNavigation.current === navigation &&
+    const current = () => stagedAttentionVisit.current === visit && !visit.controller.signal.aborted &&
+      api.isRequestIdentityCurrent(visit.identity) && attentionNavigation.current === navigation &&
+      pathnameRef.current === originPath &&
       codeAccountRef.current.version === accountVersion && codeViewRef.current.version === viewVersion;
     try {
-      const { parent: session } = await api.getCodeLineage(item.sessionId);
+      if (!current()) return;
+      const { parent: session } = await api.getCodeLineage(item.sessionId, visit.identity);
       if (!current()) return;
       if (session?.id !== item.sessionId || session.archivedAt) {
+        codeAttention.cancelVisit();
+        stagedAttentionVisit.current = null;
         void codeAttention.refresh();
+        showToast('无法打开原会话', '请检查会话是否仍可访问后重试');
         return;
       }
       setCodeExtraSessions((previous) => ({ ...previous, [session.id]: session }));
+      stagedAttentionVisit.current = null;
       closeCodeAttention();
-      handleSelectCodeSession(session.id);
+      attentionVisitRef.current = visit;
+      setAttentionVisit(visit);
+      setCodeDraftOpen(false);
+      setActiveCodeSessionId(session.id);
+      navigate('/code');
       setAttentionTarget(item);
     } catch {
       if (!current()) return;
+      codeAttention.cancelVisit();
+      stagedAttentionVisit.current = null;
       void codeAttention.refresh();
       showToast('无法打开原会话', '请检查会话是否仍可访问后重试');
     }
@@ -3559,8 +3823,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
         theme={theme}
         onToggleTheme={toggleTheme}
         currentPath={pathname}
-        onNavigate={navigate}
-        sidebarItems={sidebarItems}
+        onNavigate={(nextPath) => {
+          if (nextPath === '/code' && activeCodeSessionId && !codeDraftOpen &&
+              codeAttention.preparation !== 'pending') enterAttentionVisit(activeCodeSessionId);
+          navigate(nextPath);
+        }}
+        sidebarItems={codeAttention.preparation === 'pending' ? sidebarItems.filter((item) => item.mode !== 'code') : sidebarItems}
         availableBots={bots}
         activeItemId={
           pathname.startsWith('/code')
@@ -3570,7 +3838,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
             : activeConvId
         }
         codeSidebar={
-          isOwner ? (
+          isOwner && codeAttention.preparation === 'pending' ? (
+            <p role="status" className="px-3 py-2 text-xs" style={{ color: 'var(--muted)' }}>正在准备会话…</p>
+          ) : isOwner ? (
             <CodeWorkspaceList
               workspaces={codeStatus?.projects ?? []}
               sessions={codeSessions}
@@ -3615,9 +3885,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }
         onSelectItem={(id) => {
           if (id.startsWith('code:') && isOwner) {
-            setCodeDraftOpen(false);
-            setActiveCodeSessionId(id.slice(5));
-            navigate('/code');
+            handleSelectCodeSession(id.slice(5));
             return;
           }
           setActiveConvId(id);
@@ -3702,6 +3970,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
         if (nav === 'code' && isOwner) {
           const sid = activeCodeSession?.id ?? '';
+          if (!codeDraftOpen && activeCodeSession && (codeAttention.preparation === 'pending' ||
+              !attentionVisit || attentionVisit.sessionId !== sid || attentionVisit.ownerId !== userId)) {
+            return wrapOwnerBanner(<p role="status" className="p-4 text-sm" style={{ color: 'var(--muted)' }}>正在准备会话…</p>);
+          }
           const activeSkill: WorkflowSkillId =
             (sid ? codeSkillBySession[sid] : undefined) ??
             activeCodeSession?.activeWorkflowSkill ??
@@ -3752,7 +4024,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 },
               }))}
               attentionTarget={attentionTarget}
+              attentionVisit={attentionVisit}
+              attentionWarning={codeAttention.visitWarning && attentionVisit && codeAttention.visitWarning.visitId === attentionVisit.id &&
+                codeAttention.visitWarning.sessionId === sid ? codeAttention.visitWarning.message : null}
               onViewAttentionSession={codeAttention.markSessionRead}
+              onOpenAttentionInbox={() => setCodeInboxOwner(user.id)}
+              onRetryAttentionVisit={codeAttention.denied ? undefined : () => enterAttentionVisit(sid)}
               draftOpen={codeDraftOpen || !activeCodeSession}
               draftProjectId={codeDraftProjectId}
               draftAgentId={codeDraftAgentId}
@@ -4170,6 +4447,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                     setCodeDraftAgentId(activeCodeSession?.agentId ?? null);
                     setCodeDraftRuntimeKind(activeCodeSession?.runtimeKind ?? null);
                     setCodeDraftInitialContent(summary);
+                    leaveAttentionVisit();
                     setCodeDraftOpen(true);
                     showToast(
                       '已打开新会话草稿',
@@ -4333,9 +4611,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 });
               }}
               onDecideApproval={async (approvalId, decision) => {
+                const scope = codeSourceReadRef.current;
                 const res = await api.decideCodeApproval(approvalId, decision);
+                if (codeSourceReadRef.current !== scope) return;
+                scope.epoch += 1;
+                if (res.status !== 'pending') scope.settledApprovals.add(approvalId);
                 const matched = codeApprovals.find((a) => a.id === approvalId);
                 const targetSid = matched?.codeSessionId ?? sid;
+                if (decision === 'abort') {
+                  for (const item of codeApprovals) {
+                    if (item.codeSessionId === targetSid && item.status === 'pending') scope.settledApprovals.add(item.id);
+                  }
+                }
                 setCodeApprovals((prev) =>
                   prev.map((a) => {
                     if (a.id === approvalId) {
@@ -4827,6 +5114,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
         state={codeAttention}
         sessions={[...codeSessions, ...Object.values(codeExtraSessions)]}
         onClose={closeCodeAttention}
+        onBeforeOpenSession={(entry) => {
+          stagedAttentionVisit.current = codeAttention.beginVisit(entry.selected.sessionId, entry);
+        }}
         onOpenSession={(item) => void openAttentionSession(item)}
       />}
     </>

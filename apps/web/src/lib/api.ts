@@ -170,6 +170,7 @@ export class ApiClientError extends Error {
 export interface ApiHooks {
   getAccessToken: () => string | null;
   getRefreshToken?: () => string | null;
+  getSessionGeneration?: () => number;
   onTokensRefreshed?: (auth: AuthResp) => void;
   onAuthRevoked?: (reason: string) => void;
   onForbidden?: (userMessage: string) => void;
@@ -205,6 +206,30 @@ export class NBotApiClient {
 
   constructor(hooks: ApiHooks) {
     this.hooks = hooks;
+  }
+
+  /** 冻结本次访问的登录代际；令牌只在内存使用，不写入持久化或日志。 */
+  public captureRequestIdentity(): { token: string; generation: number } | null {
+    const token = this.hooks.getAccessToken();
+    return token ? { token, generation: this.hooks.getSessionGeneration?.() ?? 0 } : null;
+  }
+
+  public isRequestIdentityCurrent(identity: { token: string; generation: number } | null): boolean {
+    return Boolean(identity && this.hooks.getAccessToken() === identity.token &&
+      (this.hooks.getSessionGeneration?.() ?? 0) === identity.generation);
+  }
+
+  /** 防止旧访问在自动续期或账号切换后借新账号重放。 */
+  private requestIdentityOptions(identity?: { token: string; generation: number }) {
+    if (!identity) return {};
+    if (!this.isRequestIdentityCurrent(identity)) {
+      throw new ApiClientError(401, {
+        code: ErrorCode.UNAUTHORIZED,
+        message: 'Session changed',
+        userMessage: '登录状态已变化，请重新进入会话',
+      });
+    }
+    return { headers: { Authorization: `Bearer ${identity.token}` }, skipRefresh: true };
   }
 
   /** 通用 JSON 请求方法（内置 30s 超时与 401 过期单次静默续期） */
@@ -995,9 +1020,9 @@ export class NBotApiClient {
   }
 
   /** B2-1：父子血缘树 */
-  public getCodeLineage(sessionId: string): Promise<CodeSubagentLineageDto> {
+  public getCodeLineage(sessionId: string, identity?: { token: string; generation: number }): Promise<CodeSubagentLineageDto> {
     return this.request(
-      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/lineage`
+      `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/lineage`, this.requestIdentityOptions(identity)
     );
   }
 
@@ -1170,33 +1195,37 @@ export class NBotApiClient {
   public listCodeAttention(
     query: AttentionPageQuery & { view?: CodeAttentionView; sessionId?: string } = {},
     signal?: AbortSignal,
+    identity?: { token: string; generation: number },
   ): Promise<CodeAttentionListDto> {
-    return this.request(`${attentionPath}${attentionQuery(query)}`, { signal, notifyForbidden: false });
+    return this.request(`${attentionPath}${attentionQuery(query)}`, { signal, notifyForbidden: false, ...this.requestIdentityOptions(identity) });
   }
 
-  public getCodeAttentionCounts(signal?: AbortSignal): Promise<CodeAttentionSummary> {
-    return this.request(`${attentionPath}/counts`, { signal, notifyForbidden: false });
+  public getCodeAttentionCounts(signal?: AbortSignal, identity?: { token: string; generation: number }): Promise<CodeAttentionSummary> {
+    return this.request(`${attentionPath}/counts`, { signal, notifyForbidden: false, ...this.requestIdentityOptions(identity) });
   }
 
   public getCodeAttentionGroup(
     id: string, query: AttentionPageQuery & { revision: string }, signal?: AbortSignal,
+    identity?: { token: string; generation: number },
   ): Promise<CodeAttentionGroupDto> {
     return this.request(`${attentionPath}/groups/${encodeURIComponent(id)}${attentionQuery(query)}`, {
-      signal, notifyForbidden: false,
+      signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
     });
   }
 
   public patchCodeAttentionEvents(
     action: AttentionAction, ids: string[], signal?: AbortSignal,
+    identity?: { token: string; generation: number },
   ): Promise<{ revision: string; changedIds: string[]; counts: CodeAttentionCountsDto }> {
     return this.request(`${attentionPath}/events`, {
-      method: 'PATCH', body: JSON.stringify({ action, ids }), signal, notifyForbidden: false,
+      method: 'PATCH', body: JSON.stringify({ action, ids }), signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
     });
   }
 
-  public patchCodeAttentionPreferences(quiet: boolean, signal?: AbortSignal): Promise<CodeAttentionSummary> {
+  public patchCodeAttentionPreferences(quiet: boolean, signal?: AbortSignal,
+    identity?: { token: string; generation: number }): Promise<CodeAttentionSummary> {
     return this.request(`${attentionPath}/preferences`, {
-      method: 'PATCH', body: JSON.stringify({ quiet }), signal, notifyForbidden: false,
+      method: 'PATCH', body: JSON.stringify({ quiet }), signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
     });
   }
 
@@ -1315,10 +1344,12 @@ export class NBotApiClient {
   public listCodeApprovals(params?: {
     status?: string;
     sessionId?: string;
+    sourceId?: string;
   }): Promise<{ items: CodeApprovalDto[] }> {
     const sp = new URLSearchParams();
     if (params?.status) sp.set('status', params.status);
     if (params?.sessionId) sp.set('sessionId', params.sessionId);
+    if (params?.sourceId) sp.set('sourceId', params.sourceId);
     const qs = sp.toString();
     return this.request(`/api/v1/code/approvals${qs ? `?${qs}` : ''}`);
   }
@@ -1554,9 +1585,13 @@ export class NBotApiClient {
   /** S3：列出会话提问（默认只看未决） */
   public listCodeQuestions(
     sessionId: string,
-    status?: 'pending' | 'answered' | 'closed'
+    status?: 'pending' | 'answered' | 'closed',
+    sourceId?: string,
   ): Promise<{ items: CodeQuestionDto[] }> {
-    const qs = status ? `?status=${status}` : '';
+    const params = new URLSearchParams();
+    if (status) params.set('status', status);
+    if (sourceId) params.set('sourceId', sourceId);
+    const qs = params.size ? `?${params.toString()}` : '';
     return this.request(
       `/api/v1/code/sessions/${sessionId}/questions${qs}`
     );
