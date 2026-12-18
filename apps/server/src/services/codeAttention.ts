@@ -32,6 +32,15 @@ import {
   type RecentKind,
 } from './codeAttentionGroups.js';
 import { isUnambiguousLogicalTemporalText } from './backupRestoreSql.js';
+import {
+  advancePermissionGeneration,
+  issueAttentionWatermarkTx,
+  readDataEpoch,
+  recordEligibilityChangeTx,
+  resolveProtocolSigningSecret,
+  type AttentionProtocolActor,
+  type AttentionWatermarkDto,
+} from './codeAttentionProtocol.js';
 
 const TITLES: Record<AttentionKind, string> = {
   approval: '待审批', question: '待回答', failed: '运行失败',
@@ -39,7 +48,12 @@ const TITLES: Record<AttentionKind, string> = {
 };
 type PendingKind = 'approval' | 'question';
 export type AttentionView = 'all' | 'pending' | 'recent' | 'ignored';
-export type AttentionChange = CodeAttentionChanged & { ownerId: string };
+export type AttentionChange = CodeAttentionChanged & { ownerId: string; dataEpoch?: string };
+type RevisionEvidence = {
+  bornEventIds?: string[];
+  visibleEventIds?: string[];
+  hiddenEventIds?: string[];
+};
 type SourceIds = { approvalIds?: string[]; questionIds?: string[] };
 type EventRow = {
   id: string; code_session_id: string; kind: AttentionKind; source_id: string | null;
@@ -337,6 +351,7 @@ type AttentionMutationRecord = {
   affectedIds: string[];
   refetchAll: boolean;
   hint: ProjectionWriteHint;
+  evidence?: RevisionEvidence;
 };
 const attentionWriteBatches = new WeakMap<DbTx, { mutations: AttentionMutationRecord[] }>();
 
@@ -369,7 +384,8 @@ export async function withAttentionWriteBatch<T>(
         const affectedIds = [...new Set(list.flatMap((mutation) => mutation.affectedIds))];
         const refetchAll = list.some((mutation) => mutation.refetchAll);
         const hint = mergeProjectionWriteHints(list.map((mutation) => mutation.hint));
-        change = await advanceRevisionNoBatch(tx, ownerId, affectedIds, refetchAll, hint);
+        const evidence = mergeRevisionEvidence(list.map((mutation) => mutation.evidence));
+        change = await advanceRevisionNoBatch(tx, ownerId, affectedIds, refetchAll, hint, { evidence });
       }
     }
     return { result, change };
@@ -400,6 +416,54 @@ async function spansForEventIds(tx: DbTx, ownerId: string, eventIds: string[]): 
     minAt: row.at, minUs: row.us, minId: row.id,
     maxAt: row.at, maxUs: row.us, maxId: row.id,
   }));
+}
+
+function mergeRevisionEvidence(records: Array<RevisionEvidence | undefined>): RevisionEvidence | undefined {
+  const born = new Set<string>();
+  const visible = new Set<string>();
+  const hidden = new Set<string>();
+  for (const record of records) {
+    if (!record) continue;
+    for (const id of record.bornEventIds ?? []) born.add(id);
+    for (const id of record.visibleEventIds ?? []) visible.add(id);
+    for (const id of record.hiddenEventIds ?? []) hidden.add(id);
+  }
+  if (!born.size && !visible.size && !hidden.size) return undefined;
+  return {
+    ...(born.size ? { bornEventIds: [...born].sort() } : {}),
+    ...(visible.size ? { visibleEventIds: [...visible].sort() } : {}),
+    ...(hidden.size ? { hiddenEventIds: [...hidden].sort() } : {}),
+  };
+}
+
+/**
+ * 顺序证据与资格切换在账号版本锁之后只更新本事务已插入或已加锁的来源行，
+ * 不在此处新取未锁来源锁，保持“来源先写、账号版本锁最后”的锁序。
+ */
+async function applyRevisionEvidence(
+  tx: DbTx,
+  ownerId: string,
+  revision: string,
+  dataEpoch: string,
+  evidence: RevisionEvidence | undefined
+): Promise<void> {
+  if (!evidence) return;
+  const born = evidence.bornEventIds ?? [];
+  const visible = evidence.visibleEventIds ?? [];
+  const hidden = evidence.hiddenEventIds ?? [];
+  const all = [...new Set([...born, ...visible, ...hidden])];
+  if (!all.length) return;
+  // 合并为一条受控更新：出生行写所属代与出生/资格起点；重新可见行刷新起点；隐藏/结清行只推进最近切换。
+  await tx.query(
+    `UPDATE code_attention_events
+        SET data_epoch = CASE WHEN id = ANY($4::uuid[]) THEN $5::uuid ELSE data_epoch END,
+            born_revision = CASE WHEN id = ANY($4::uuid[]) THEN COALESCE(born_revision, $2::bigint) ELSE born_revision END,
+            eligibility_from_revision = CASE WHEN id = ANY($3::uuid[]) OR id = ANY($4::uuid[])
+              THEN $2::bigint ELSE eligibility_from_revision END,
+            eligibility_changed_revision = $2::bigint
+      WHERE id = ANY($1::uuid[]) AND owner_user_id = $6`,
+    [all, revision, visible, born, dataEpoch, ownerId]
+  );
 }
 
 /** 将账号锁前已结清的到期分区并入本次写入提示；内部键仅用于合并，不进入任何对外 DTO。 */
@@ -458,12 +522,13 @@ async function advanceRevisionNoBatch(
   affectedIds: string[],
   refetchAll = false,
   hint: ProjectionWriteHint = { kind: 'dirty' },
-  options: { settleExpiry?: boolean } = {}
+  options: { settleExpiry?: boolean; evidence?: RevisionEvidence } = {}
 ): Promise<AttentionChange> {
   // 先来源后账号版本锁：所有写入口都在取得账号版本锁前合并本事务时点已跨 168 小时的分区。
   // 周期对账按批自己处理选中会话的到期来源，避免单批锁内扩大到全账号历史。
   let mergedHint = hint;
   let combinedIds = affectedIds;
+  const evidence = options.evidence;
   if (options.settleExpiry !== false) {
     const expiry = await settleExpiredRecentEventsTx(tx, ownerId);
     if (expiry.settledCount > 0) {
@@ -471,13 +536,16 @@ async function advanceRevisionNoBatch(
       combinedIds = [...new Set([...affectedIds, ...expiry.settledIds])];
     }
   }
-  const [row] = await tx.query<{ revision: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision)
+  const [row] = await tx.query<{ revision: string; data_epoch: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision)
     VALUES ($1, 1) ON CONFLICT (owner_user_id) DO UPDATE SET
-    revision = code_attention_owner_state.revision + 1, updated_at = NOW() RETURNING revision::text`, [ownerId]);
-  // 账号版本锁之后只写派生缓存或标脏，保证同事务提交时投影可追踪到该版本。
+    revision = code_attention_owner_state.revision + 1, updated_at = NOW()
+    RETURNING revision::text AS revision,
+      (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch`, [ownerId]);
+  // 账号版本锁之后只写派生缓存/标脏与本事务已加锁来源的顺序证据，保证同事务提交时投影可追踪到该版本。
   await touchProjectionAfterWrite(tx, ownerId, row.revision, mergedHint);
+  await applyRevisionEvidence(tx, ownerId, row.revision, row.data_epoch, evidence);
   const all = refetchAll || combinedIds.length > 100;
-  return { ownerId, revision: row.revision, affectedIds: all ? [] : combinedIds, refetchAll: all };
+  return { ownerId, revision: row.revision, affectedIds: all ? [] : combinedIds, refetchAll: all, dataEpoch: row.data_epoch };
 }
 
 async function advanceRevision(
@@ -485,18 +553,20 @@ async function advanceRevision(
   ownerId: string,
   affectedIds: string[],
   refetchAll = false,
-  hint: ProjectionWriteHint = { kind: 'dirty' }
+  hint: ProjectionWriteHint = { kind: 'dirty' },
+  evidence?: RevisionEvidence
 ): Promise<AttentionChange | undefined> {
   const batch = attentionWriteBatches.get(tx);
   if (batch) {
-    batch.mutations.push({ ownerId, affectedIds, refetchAll, hint });
+    batch.mutations.push({ ownerId, affectedIds, refetchAll, hint, evidence });
     return undefined;
   }
-  return advanceRevisionNoBatch(tx, ownerId, affectedIds, refetchAll, hint);
+  return advanceRevisionNoBatch(tx, ownerId, affectedIds, refetchAll, hint, { evidence });
 }
 
 export function publishAttentionChange(hub: Partial<Pick<ClientHub, 'sendCodeAttentionChanged'>>, change: AttentionChange | undefined): void {
   if (!change) return;
+  // ownerId 仅用于内部路由，不进入对外帧；dataEpoch 作为旧帧追加字段保留。
   const { ownerId, ...payload } = change;
   hub.sendCodeAttentionChanged?.(ownerId, payload);
 }
@@ -514,7 +584,8 @@ export async function recordPendingAttention(tx: DbTx, sessionId: string, kind: 
       AND (source.created_at > s.attention_archived_through_at OR s.attention_archived_through_at IS NULL)
     ON CONFLICT (owner_user_id, code_session_id, source_key) DO NOTHING RETURNING id, owner_user_id`,
   [sessionId, kind, `${kind}:${sourceId}`, sourceId]);
-  if (event) return advanceRevision(tx, event.owner_user_id, [event.id], false, { kind: 'none' });
+  if (event) return advanceRevision(tx, event.owner_user_id, [event.id], false, { kind: 'none' },
+    { bornEventIds: [event.id] });
 }
 
 /** 原始来源状态已在同一事务提交前更新。 */
@@ -526,7 +597,8 @@ export async function settlePendingAttention(tx: DbTx, sessionId: string, { appr
     WHERE code_session_id = $1 AND settled_at IS NULL AND (
       (kind = 'approval' AND source_id = ANY($2::uuid[])) OR (kind = 'question' AND source_id = ANY($3::uuid[])))
     RETURNING id, owner_user_id`, [sessionId, approvalIds, questionIds, reason]);
-  if (rows.length) return advanceRevision(tx, rows[0].owner_user_id, rows.map(({ id }) => id), false, { kind: 'none' });
+  if (rows.length) return advanceRevision(tx, rows[0].owner_user_id, rows.map(({ id }) => id), false, { kind: 'none' },
+    { hiddenEventIds: rows.map(({ id }) => id) });
 }
 
 /** 在权威状态机事务内取派发证据，客户端或 Worker 给出的时间不会进入投影。 */
@@ -571,7 +643,7 @@ export async function recordRunAttention(tx: DbTx, sessionId: string, kind: Rece
     };
     return advanceRevision(tx, event.owner_user_id, [event.id], refetchAll, {
       kind: 'recent_append', event: eventRef, deadlineText: event.deadline_text,
-    });
+    }, { bornEventIds: [event.id] });
   }
 }
 
@@ -701,7 +773,8 @@ export async function resolveRunAttention(tx: DbTx, sessionId: string, dispatchS
           kind: 'partitions', spans: mergePartitionSpans(spans), recomputeExpiry: true,
           settlementOnly: true,
         };
-    const change = await advanceRevision(tx, ownerId, affectedIds, total > 100, hint);
+    const change = await advanceRevision(tx, ownerId, affectedIds, total > 100, hint,
+      affectedIds.length ? { hiddenEventIds: affectedIds } : undefined);
     if (change) lastChange = change;
   }
   return lastChange;
@@ -714,12 +787,18 @@ export function mergeAttentionChanges(...changes: Array<AttentionChange | undefi
   if (!last) return;
   const affectedIds = [...new Set(committed.flatMap((change) => change.affectedIds))];
   const refetchAll = affectedIds.length > 100 || committed.some((change) => change.refetchAll);
-  return { ownerId: last.ownerId, revision: last.revision, refetchAll, affectedIds: refetchAll ? [] : affectedIds };
+  return {
+    ownerId: last.ownerId,
+    revision: last.revision,
+    refetchAll,
+    affectedIds: refetchAll ? [] : affectedIds,
+    ...(last.dataEpoch ? { dataEpoch: last.dataEpoch } : {}),
+  };
 }
 
 export async function invalidateAttentionVisibility(
   tx: DbTx,
-  options: { sessionIds?: string[] | null } = {}
+  options: { sessionIds?: string[] | null; evidence?: RevisionEvidence } = {}
 ): Promise<AttentionChange | undefined> {
   const [owner] = await tx.query<{ id: string }>("SELECT id FROM users WHERE role = 'owner' AND status = 'active' ORDER BY id LIMIT 1");
   if (!owner) return;
@@ -727,13 +806,29 @@ export async function invalidateAttentionVisibility(
   const hint: ProjectionWriteHint = sessionIds.length
     ? { kind: 'visibility', sessionIds }
     : { kind: 'dirty' };
-  return advanceRevision(tx, owner.id, [], true, hint);
+  // 可见性/权限切换：在账号版本锁前先锁受影响的活动来源行，锁后只更新本事务已持有的行。
+  const activeRows = sessionIds.length
+    ? await tx.query<{ id: string }>(`SELECT id::text AS id FROM code_attention_events
+        WHERE owner_user_id = $1 AND settled_at IS NULL AND code_session_id = ANY($2::uuid[])
+        ORDER BY id FOR UPDATE`, [owner.id, sessionIds])
+    : await tx.query<{ id: string }>(`SELECT id::text AS id FROM code_attention_events
+        WHERE owner_user_id = $1 AND settled_at IS NULL ORDER BY id FOR UPDATE`, [owner.id]);
+  const evidence = mergeRevisionEvidence([
+    options.evidence,
+    activeRows.length ? { visibleEventIds: activeRows.map(({ id }) => id) } : undefined,
+  ]);
+  // 项目撤权/恢复或会话可见性变化同时推进单调权限代。
+  await advancePermissionGeneration(tx);
+  return advanceRevision(tx, owner.id, [], true, hint, evidence);
 }
 
 export async function archiveAttention(tx: DbTx, sessionId: string): Promise<AttentionChange | undefined> {
-  await tx.query(`UPDATE code_attention_events SET settled_at = NOW(), settled_reason = 'archived'
-    WHERE code_session_id = $1 AND settled_at IS NULL`, [sessionId]);
-  return invalidateAttentionVisibility(tx, { sessionIds: [sessionId] });
+  const settled = await tx.query<{ id: string }>(`UPDATE code_attention_events SET settled_at = NOW(), settled_reason = 'archived'
+    WHERE code_session_id = $1 AND settled_at IS NULL RETURNING id::text AS id`, [sessionId]);
+  return invalidateAttentionVisibility(tx, {
+    sessionIds: [sessionId],
+    evidence: settled.length ? { hiddenEventIds: settled.map(({ id }) => id) } : undefined,
+  });
 }
 
 export async function invalidatePendingAttentionSources(tx: DbTx, sessionId: string, reason: 'terminal' | 'offline', answering: string[] = []) {
@@ -950,7 +1045,9 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
     }
   }
 
-  const changedRows = [...settled, ...pendingInserted, ...recoveryInserted];
+  const changedRows = [...settled, ...pendingInserted, ...recoveryInserted] as Array<{
+    id: string; owner_user_id: string; kind: string;
+  }>;
   const byOwner = new Map<string, string[]>();
   for (const row of changedRows) {
     const ids = byOwner.get(row.owner_user_id) ?? [];
@@ -1013,7 +1110,13 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
         ...(recent.settlementOnly ? { settlementOnly: true } : {}),
       };
     }
-    changes.push(await advanceRevisionNoBatch(tx, ownerId, ids, true, hint, { settleExpiry: false }));
+    const ownerInserted = [...pendingInserted, ...recoveryInserted]
+      .filter((row) => row.owner_user_id === ownerId).map(({ id }) => id);
+    changes.push(await advanceRevisionNoBatch(tx, ownerId, ids, true, hint, {
+      settleExpiry: false,
+      // 后台对账只为新承接来源写出生/资格起点；自然到期结清不额外写逐行资格切换。
+      evidence: ownerInserted.length ? { bornEventIds: ownerInserted } : undefined,
+    }));
   }
   return changes;
 }
@@ -1361,6 +1464,30 @@ export class CodeAttentionService {
    * 读快路径：短 REPEATABLE READ 事务内持账号版本共享锁，以同一数据库时点检查投影；
    * 发现到期、脏或版本不符先结束快照，再按锁序重建提交，随后重试读取（旧游标将得到 409）。
    */
+  private async withWatermarkResult<T extends object>(
+    exec: DbTx | DbContext,
+    actor: AttentionProtocolActor | undefined,
+    result: T,
+    revision: string
+  ): Promise<T & Partial<AttentionWatermarkDto> & { dataEpoch?: string; permissionGeneration?: string }> {
+    if (!actor || actor.role !== 'owner') return result;
+    const watermark = await issueAttentionWatermarkTx(
+      exec,
+      resolveProtocolSigningSecret(this.db),
+      actor,
+      { watermark: revision }
+    );
+    return {
+      ...result,
+      dataEpoch: watermark.dataEpoch,
+      permissionGeneration: watermark.permissionGeneration,
+      watermark: watermark.watermark,
+      watermarkSignature: watermark.watermarkSignature,
+      watermarkSnapshotAt: watermark.watermarkSnapshotAt,
+      watermarkValidUntil: watermark.watermarkValidUntil,
+    };
+  }
+
   private async withFreshSnapshot<T>(
     ownerId: string,
     read: (tx: DbTx, ctx: FreshProjectionContext) => Promise<T>
@@ -1398,11 +1525,19 @@ export class CodeAttentionService {
       const result = await this.db.withTransaction(async (tx) => {
         // 到期结清先于账号版本锁，避免读路径反向等待来源写锁；锁内只增量重算受影响分区。
         const expiry = await settleExpiredRecentEventsTx(tx, ownerId);
-        return refreshOwnerProjectionTx(tx, ownerId, { allowExpiryBump, expiry });
+        const refreshed = await refreshOwnerProjectionTx(tx, ownerId, { allowExpiryBump, expiry });
+        const dataEpoch = await readDataEpoch(tx);
+        if (refreshed.bumped && expiry.settledCount > 0) {
+          // 到期结清行已被本事务更新并持有行锁；账号锁后只更新这些已锁行的资格切换证据。
+          await applyRevisionEvidence(tx, ownerId, refreshed.revision, dataEpoch, {
+            hiddenEventIds: expiry.settledIds,
+          });
+        }
+        return { ...refreshed, dataEpoch };
       });
       if (result.bumped) {
         publishAttentionChange(this.hub, {
-          ownerId, revision: result.revision, affectedIds: [], refetchAll: true,
+          ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
         });
       }
       return result;
@@ -1474,8 +1609,8 @@ export class CodeAttentionService {
     return map;
   }
 
-  list(ownerId: string, query: ListQuery): Promise<CodeAttentionListDto> {
-    return this.withFreshSnapshot(ownerId, async (tx, ctx) => {
+  async list(ownerId: string, query: ListQuery, actor?: AttentionProtocolActor) {
+    const result = await this.withFreshSnapshot(ownerId, async (tx, ctx): Promise<CodeAttentionListDto> => {
       const { state, meta } = ctx;
       // 旧续页先按账号版本/有效期核验游标并统一作废；普通首查才按会话可见性返回 404。
       if (query.view === 'all' && query.cursor) throw staleCursor();
@@ -1547,10 +1682,12 @@ export class CodeAttentionService {
           { id: lastGroup.id, at: lastGroup.last_at_text }) : null;
       return { ...state, counts, pending: [], recent, ignored: [], nextCursor: next };
     });
+    return this.withWatermarkResult(this.db, actor, result, result.revision);
   }
 
-  group(ownerId: string, id: string, query: { revision: string; limit: number; cursor?: string }): Promise<CodeAttentionGroupDto> {
-    return this.withFreshSnapshot(ownerId, async (tx, ctx) => {
+  async group(ownerId: string, id: string, query: { revision: string; limit: number; cursor?: string },
+    actor?: AttentionProtocolActor) {
+    const result = await this.withFreshSnapshot(ownerId, async (tx, ctx): Promise<CodeAttentionGroupDto> => {
       const { state, meta } = ctx;
       if (query.revision !== state.revision) throw staleCursor();
       if (state.quiet) throw missing();
@@ -1573,13 +1710,15 @@ export class CodeAttentionService {
         items: rows.map(asDto), cursor: next,
       };
     });
+    return this.withWatermarkResult(this.db, actor, result, query.revision);
   }
 
-  counts(ownerId: string): Promise<State & { counts: CodeAttentionCountsDto }> {
-    return this.withFreshSnapshot(ownerId, async (tx, ctx) => ({
+  async counts(ownerId: string, actor?: AttentionProtocolActor) {
+    const result = await this.withFreshSnapshot(ownerId, async (tx, ctx) => ({
       ...ctx.state,
       counts: await ownerCounts(tx, ownerId, ctx.state.quiet, ctx.meta.recentUnreadCount, ctx.nowText),
     }));
+    return this.withWatermarkResult(this.db, actor, result, result.revision);
   }
 
   async preference(ownerId: string, quiet: boolean): Promise<State & { counts: CodeAttentionCountsDto }> {
@@ -1587,6 +1726,16 @@ export class CodeAttentionService {
       const nowText = await dbNowText(tx);
       // 先结清到期来源再取账号版本锁，写锁顺序为来源后账号。
       const expiry = await settleExpiredRecentEventsTx(tx, ownerId, nowText);
+      const [beforeState] = await tx.query<{ quiet: boolean }>(
+        'SELECT quiet FROM code_attention_owner_state WHERE owner_user_id = $1', [ownerId]
+      );
+      const willToggle = beforeState ? beforeState.quiet !== quiet : quiet === true;
+      // 免打扰切换影响全部活动近期动态的默认可见资格：账号锁前先锁这些来源行，锁后只更新已锁行。
+      const eligibilityIds = willToggle
+        ? (await tx.query<{ id: string }>(`SELECT id::text AS id FROM code_attention_events
+            WHERE owner_user_id = $1 AND settled_at IS NULL AND kind IN ${RECENT_KIND_SQL}
+            ORDER BY id FOR UPDATE`, [ownerId])).map(({ id }) => id)
+        : [];
       // 默认关闭免打扰，首次显式关闭也保持初始版本。
       const [changed] = await tx.query<{ revision: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision, quiet)
         VALUES ($1, CASE WHEN $2 THEN 1 ELSE 0 END, $2) ON CONFLICT (owner_user_id) DO UPDATE SET
@@ -1609,15 +1758,28 @@ export class CodeAttentionService {
       } else {
         refreshed = await refreshOwnerProjectionTx(tx, ownerId, { allowExpiryBump: true, expiry });
       }
+      if ((actuallyChanged || refreshed.bumped) && (eligibilityIds.length || expiry.settledCount > 0)) {
+        const dataEpoch = await readDataEpoch(tx);
+        if (eligibilityIds.length) {
+          // 新 quiet=true 时近期动态隐藏（仅记录切换）；quiet=false 重新可见（刷新资格起点）。
+          await recordEligibilityChangeTx(tx, eligibilityIds, refreshed.revision, { visible: !quiet });
+        }
+        if (expiry.settledCount > 0) {
+          await applyRevisionEvidence(tx, ownerId, refreshed.revision, dataEpoch, {
+            hiddenEventIds: expiry.settledIds,
+          });
+        }
+      }
+      const dataEpoch = await readDataEpoch(tx);
       const counts = await ownerCounts(tx, ownerId, refreshed.quiet, refreshed.meta.recentUnreadCount, nowText);
       return {
-        revision: refreshed.revision, quiet: refreshed.quiet, counts,
+        revision: refreshed.revision, quiet: refreshed.quiet, counts, dataEpoch,
         publish: actuallyChanged || refreshed.bumped,
       };
     });
     if (result.publish) {
       publishAttentionChange(this.hub, {
-        ownerId, revision: result.revision, affectedIds: [], refetchAll: true,
+        ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
       });
     }
     return { revision: result.revision, quiet: result.quiet, counts: result.counts };
@@ -1685,29 +1847,40 @@ export class CodeAttentionService {
         } else {
           hint = { kind: 'none' };
         }
-        change = await advanceRevision(tx, ownerId, changedIds, false, hint);
+        const evidence = mergeRevisionEvidence([
+          action === 'ignore' && changedIds.length ? { hiddenEventIds: changedIds } : undefined,
+          action === 'unignore' && changedIds.length ? { visibleEventIds: changedIds } : undefined,
+          expiry.settledCount > 0 ? { hiddenEventIds: expiry.settledIds } : undefined,
+        ]);
+        change = await advanceRevision(tx, ownerId, changedIds, false, hint, evidence);
       }
       // 写接口返回同版计数：锁内完成派生更新或重建后再读取，避免返回旧投影汇总。
       const refreshed = await refreshOwnerProjectionTx(tx, ownerId, {
         allowExpiryBump: !change,
         expiry: change ? undefined : expiry,
       });
+      const dataEpoch = change?.dataEpoch ?? await readDataEpoch(tx);
+      if (!change && refreshed.bumped && expiry.settledCount > 0) {
+        await applyRevisionEvidence(tx, ownerId, refreshed.revision, dataEpoch, {
+          hiddenEventIds: expiry.settledIds,
+        });
+      }
       const counts = await ownerCounts(tx, ownerId, refreshed.quiet, refreshed.meta.recentUnreadCount, nowText);
       return {
-        change, revision: refreshed.revision, changedIds, counts,
+        change, revision: refreshed.revision, changedIds, counts, dataEpoch,
         fullInvalidation,
         expiryBump: !change && refreshed.bumped,
       };
     });
     if (result.change && result.fullInvalidation) {
       publishAttentionChange(this.hub, {
-        ownerId, revision: result.revision, affectedIds: [], refetchAll: true,
+        ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
       });
     } else if (result.change) {
       publishAttentionChange(this.hub, { ...result.change, revision: result.revision });
     } else if (result.expiryBump) {
       publishAttentionChange(this.hub, {
-        ownerId, revision: result.revision, affectedIds: [], refetchAll: true,
+        ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
       });
     }
     return { revision: result.revision, changedIds: result.changedIds, counts: result.counts };

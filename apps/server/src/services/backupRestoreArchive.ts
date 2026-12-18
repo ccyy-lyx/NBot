@@ -1121,7 +1121,8 @@ function parseToc(text: string): ParsedToc {
       requirePublicSchema(rest[0]);
       const name = rest[1];
       if (!name || !/^[a-z_][a-z0-9_]*$/.test(name)) throw invalidArchive('Invalid archive table name');
-      if (name === 'backup_configs' || name === 'backup_runs') {
+      if (name === 'backup_configs' || name === 'backup_runs' ||
+          name === 'backup_restore_data_epoch' || name === 'code_attention_permission_state') {
         throw invalidArchive('Archive unexpectedly contains retained table');
       }
       if (kind === 'TABLE') tables.add(name);

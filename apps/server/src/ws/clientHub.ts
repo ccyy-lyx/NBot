@@ -18,6 +18,13 @@ import {
   authenticateToken,
   type AuthenticatedUser,
 } from '../services/authService.js';
+import {
+  issueAttentionWatermarkForActor,
+  loadAttentionDeliveryGate,
+  registerProtocolSigningSecret,
+  signConnectionWatermark,
+} from '../services/codeAttentionProtocol.js';
+// 注：心跳水位统一由 ClientHub.heartbeatWatermark 完成当前权威复核。
 
 /** 建连后未完成首帧鉴权的最大等待时间（毫秒） */
 const AUTH_HANDSHAKE_TIMEOUT_MS = 5000;
@@ -30,12 +37,21 @@ interface TrackedSocket {
   userId: string;
   role: UserRole;
   lastActivityAt: number;
+  /** S19：入连接时绑定的登录/权限/数据代上下文；帧入 socket 前与当前权威值复核。 */
+  sid: string | null;
+  tokenVersion: number;
+  dataEpoch: string | null;
+  tokenDataEpoch: string | null;
+  permissionGeneration: string | null;
 }
 
 export class ClientHub {
   private readonly connections = new Set<TrackedSocket>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
   private readonly maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
+  private protocolDb?: DbContext;
+  private protocolSecret?: string;
+  private attentionDeliveryChain: Promise<void> = Promise.resolve();
 
   constructor(maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance) {
     this.maintenance = maintenance;
@@ -61,6 +77,13 @@ export class ClientHub {
     return !this.maintenance || this.maintenance.isAccepting();
   }
 
+  /** 绑定当前数据库与签名密钥，供 S19 水位签发及实时帧入 socket 前权限复核。 */
+  public attachProtocol(db: DbContext, signingSecret: string): void {
+    this.protocolDb = db;
+    this.protocolSecret = signingSecret;
+    registerProtocolSigningSecret(db, signingSecret);
+  }
+
   /** 登记已通过鉴权的客户端连接 */
   public register(socket: WebSocket, user: AuthenticatedUser): TrackedSocket {
     const entry: TrackedSocket = {
@@ -68,6 +91,11 @@ export class ClientHub {
       userId: user.id,
       role: user.role,
       lastActivityAt: Date.now(),
+      sid: user.sid,
+      tokenVersion: user.tokenVersion,
+      dataEpoch: user.dataEpoch,
+      tokenDataEpoch: user.tokenDataEpoch,
+      permissionGeneration: user.permissionGeneration,
     };
     this.connections.add(entry);
 
@@ -90,9 +118,64 @@ export class ClientHub {
     }
   }
 
-  /** 仅向此主人账号的在线连接发送收件箱变更。 */
+  /** 心跳出口：为该连接按当前权威上下文签发绑定其 sid 的水位；失权/旧代/失败返回 null。 */
+  public async heartbeatWatermark(entry: TrackedSocket): Promise<{
+    watermark: string; watermarkSignature: string; watermarkSnapshotAt: string; watermarkValidUntil: string;
+  } | null> {
+    if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return null;
+    if (entry.role !== 'owner' || !entry.sid) return null;
+    const gate = await loadAttentionDeliveryGate(this.protocolDb, entry.userId, this.protocolSecret);
+    if (!gate || !this.canSend()) return null;
+    if (
+      entry.tokenVersion !== gate.ownerTokenVersion ||
+      entry.tokenDataEpoch !== gate.dataEpoch ||
+      !gate.activeSessionIds.has(entry.sid)
+    ) return null;
+    // 水位按当前权限代重新签发；已撤销的登录/账号不再收到该连接的水位。
+    return signConnectionWatermark(this.protocolSecret, gate, entry.userId, entry.sid);
+  }
+
+  /**
+   * 仅向此主人账号且当前代/权限仍有效的在线连接发送收件箱变更。
+   * 内部 outbox 的变更先进入顺序队列；真正入 socket 前重新读取当前权威数据代、权限代、
+   * 账号状态与登录 sid，并为每个连接按其 sid 单独签发同版水位。
+   */
   public sendCodeAttentionChanged(userId: string, payload: CodeAttentionChanged): void {
-    this.sendToOwner(userId, 'code.attention.changed', payload);
+    this.attentionDeliveryChain = this.attentionDeliveryChain
+      .then(() => this.deliverAttentionChanged(userId, payload))
+      .catch(() => undefined);
+  }
+
+  private async deliverAttentionChanged(userId: string, payload: CodeAttentionChanged): Promise<void> {
+    if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return;
+    const db = this.protocolDb;
+    const secret = this.protocolSecret;
+    const gate = await loadAttentionDeliveryGate(db, userId, secret);
+    if (!gate || !this.canSend()) return;
+    const payloadEpoch = (payload as CodeAttentionChanged & { dataEpoch?: string }).dataEpoch;
+    // 旧代/缺代或已被更新一代替换的失效信号不得送入当前连接。
+    if (payloadEpoch && payloadEpoch !== gate.dataEpoch) return;
+    const revision = String(payload.revision);
+    if (!/^\d{1,19}$/.test(revision) || typeof payload.refetchAll !== 'boolean' ||
+        !Array.isArray(payload.affectedIds) || !payload.affectedIds.every((id) => typeof id === 'string')) return;
+    for (const entry of [...this.connections]) {
+      if (entry.userId !== userId || entry.role !== 'owner' || entry.socket.readyState !== 1) continue;
+      // 当前权威复核：已撤销/停用/提升令牌版本/旧数据代/无 sid 的连接零相关帧（含空数组版本帧）。
+      // 项目/会话权限代变化时仍向当前有效主人连接送出失效帧，但该帧水位按最新权限代重新签发。
+      if (!entry.sid || !entry.tokenDataEpoch) continue;
+      if (entry.tokenVersion !== gate.ownerTokenVersion ||
+          entry.tokenDataEpoch !== gate.dataEpoch ||
+          !gate.activeSessionIds.has(entry.sid)) continue;
+      const watermark = signConnectionWatermark(secret, gate, userId, entry.sid);
+      const framePayload = {
+        revision,
+        affectedIds: [...payload.affectedIds],
+        refetchAll: payload.refetchAll,
+        dataEpoch: gate.dataEpoch,
+        ...watermark,
+      };
+      entry.socket.send(this.serializeEvent('code.attention.changed', framePayload));
+    }
   }
 
   /** 规则扫描与偏好只发布失效信号，客户端通过权限校验后重新取快照。 */
@@ -238,6 +321,7 @@ export function registerClientWsRoute(
   signingSecret: string,
   maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance
 ): void {
+  clientHub.attachProtocol(dbContext, signingSecret);
   app.get('/ws/client', { websocket: true }, (socket, req) => {
     if (maintenance && !maintenance.isAccepting()) {
       try {
@@ -322,7 +406,7 @@ export function registerClientWsRoute(
       authInFlight = true;
       clearAuthTimer();
       authenticateToken(dbContext, token, signingSecret)
-        .then((user) => {
+        .then(async (user) => {
           authInFlight = false;
           if (
             socket.readyState !== 1 ||
@@ -335,11 +419,29 @@ export function registerClientWsRoute(
             }
             return;
           }
+          const connectedPayload: Record<string, unknown> = { userId: user.id, role: user.role };
+          if (user.sid) connectedPayload.sid = user.sid;
+          // 鉴权握手出口：当前主人新登录携完整签名水位；旧令牌/家人不暴露主人水位。
+          if (user.role === 'owner' && user.sid && user.tokenDataEpoch) {
+            const watermark = await issueAttentionWatermarkForActor(dbContext, {
+              subjectId: user.id,
+              sid: user.sid,
+              role: user.role,
+              tokenVersion: user.tokenVersion,
+            });
+            connectedPayload.dataEpoch = watermark.dataEpoch;
+            connectedPayload.permissionGeneration = watermark.permissionGeneration;
+            connectedPayload.watermark = watermark.watermark;
+            connectedPayload.watermarkSignature = watermark.watermarkSignature;
+            connectedPayload.watermarkSnapshotAt = watermark.watermarkSnapshotAt;
+            connectedPayload.watermarkValidUntil = watermark.watermarkValidUntil;
+          }
           authenticatedEntry = clientHub.register(socket, user);
+          if (socket.readyState !== 1) return;
           socket.send(
             JSON.stringify({
               type: 'ws.connected',
-              payload: { userId: user.id, role: user.role },
+              payload: connectedPayload,
               timestamp: new Date().toISOString(),
             })
           );
@@ -386,26 +488,36 @@ export function registerClientWsRoute(
         }
         return;
       }
-      authenticatedEntry.lastActivityAt = Date.now();
+      const entry = authenticatedEntry;
+      entry.lastActivityAt = Date.now();
       if (msg.type === 'ping' && socket.readyState === 1) {
         const pingMsg = msg as {
           nonce?: unknown;
           payload?: { nonce?: unknown };
         };
-        socket.send(
-          JSON.stringify({
-            type: 'pong',
-            payload: {
-              nonce:
-                typeof pingMsg.nonce === 'string'
-                  ? pingMsg.nonce
-                  : typeof pingMsg.payload?.nonce === 'string'
-                    ? pingMsg.payload.nonce
-                    : undefined,
-            },
-            timestamp: new Date().toISOString(),
-          })
-        );
+        const nonce =
+          typeof pingMsg.nonce === 'string'
+            ? pingMsg.nonce
+            : typeof pingMsg.payload?.nonce === 'string'
+              ? pingMsg.payload.nonce
+              : undefined;
+        // 心跳出口：当前主人连接随 pong 下发同上下文签名水位；校验失败/旧连接不含水位。
+        void (async () => {
+          const payload: Record<string, unknown> = { nonce };
+          try {
+            const watermark = await clientHub.heartbeatWatermark(entry);
+            if (watermark) Object.assign(payload, watermark);
+          } catch {
+            // 心跳水位签发失败不伪造签名，仅回基础 pong。
+          }
+          if (socket.readyState === 1) {
+            socket.send(JSON.stringify({
+              type: 'pong',
+              payload,
+              timestamp: new Date().toISOString(),
+            }));
+          }
+        })();
       }
     });
 

@@ -165,6 +165,16 @@ export const codeAttentionMeta = pgTable('code_attention_meta', {
   forwardFrom: timestamp('forward_from', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [check('code_attention_meta_singleton_check', sql`${table.singleton}`)]);
 
+/** 0055：主人权限变化单调推进的协议权限代控制记录；不进入备份也不随恢复回退。 */
+export const codeAttentionPermissionState = pgTable('code_attention_permission_state', {
+  singleton: boolean('singleton').primaryKey(),
+  generation: bigint('generation', { mode: 'bigint' }).notNull().default(1n),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  check('code_attention_permission_state_singleton_check', sql`${table.singleton}`),
+  check('code_attention_permission_state_generation_check', sql`${table.generation} > 0`),
+]);
+
 export const codeAttentionEvents = pgTable('code_attention_events', {
   id: uuid('id').defaultRandom().primaryKey(),
   ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
@@ -178,6 +188,11 @@ export const codeAttentionEvents = pgTable('code_attention_events', {
   ignoredAt: timestamp('ignored_at', { withTimezone: true }),
   settledAt: timestamp('settled_at', { withTimezone: true }),
   settledReason: varchar('settled_reason', { length: 32 }),
+  /** 0055：所属数据代与逐来源顺序证据（旧行缺证保持空，不倒填）。 */
+  dataEpoch: uuid('data_epoch'),
+  bornRevision: bigint('born_revision', { mode: 'bigint' }),
+  eligibilityFromRevision: bigint('eligibility_from_revision', { mode: 'bigint' }),
+  eligibilityChangedRevision: bigint('eligibility_changed_revision', { mode: 'bigint' }),
 }, (table) => [
   unique('code_attention_events_owner_user_id_code_session_id_source_key_key').on(table.ownerUserId, table.codeSessionId, table.sourceKey),
   check('code_attention_events_kind_check', sql`${table.kind} IN ('approval','question','failed','disconnected','aborted','root_completed')`),

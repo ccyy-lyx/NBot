@@ -30,7 +30,7 @@ it('exposes an empty owner snapshot and persists preference revisions', async ()
     const counts = { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 };
     const snapshot = await bundle.app.inject({ url, headers });
     expect(snapshot.statusCode).toBe(200);
-    expect(snapshot.json().data).toEqual({ revision: '0', quiet: false, counts, pending: [], recent: [], ignored: [], nextCursor: null });
+    expect(snapshot.json().data).toEqual({ revision: '0', quiet: false, counts, pending: [], recent: [], ignored: [], nextCursor: null, dataEpoch: expect.any(String), permissionGeneration: expect.any(String), watermark: expect.stringMatching(/^(0|[1-9]\d{0,18})$/), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) });
     for (let repeat = 0; repeat < 2; repeat += 1) {
       const result = await bundle.app.inject({ method: 'PATCH', url: `${url}/preferences`, headers, payload: { quiet: true } });
       expect(result.json().data).toEqual({ revision: '1', quiet: true, counts });
@@ -66,6 +66,18 @@ it('upgrades a database already at 0050 and preserves existing sessions and sour
 
 const attentionUrl = '/api/v1/code/attention';
 type Frame = { type: string; reqId?: string; method?: string; payload?: Record<string, unknown> };
+
+/** 列表响应新增每次签发不同的签名水位/协议上下文；业务快照对比时剥离这些瞬时字段，水位字段另由协议集成测试逐项验签。 */
+function businessSnapshot<T extends object>(snapshot: T): T {
+  const rest = { ...(snapshot as Record<string, unknown>) };
+  delete rest.watermark;
+  delete rest.watermarkSignature;
+  delete rest.watermarkSnapshotAt;
+  delete rest.watermarkValidUntil;
+  delete rest.dataEpoch;
+  delete rest.permissionGeneration;
+  return rest as T;
+}
 
 type AttentionTestClock = { set(iso: string): Promise<void>; read(): Promise<string> };
 
@@ -327,7 +339,7 @@ async function refetchOnChange(
         assertAttentionSyncWithinBudget(confirmedAt, performance.now(), `${label}:wait-notification`, budgetMs);
         change = client.frames.find(({ type, payload }) => type === 'code.attention.changed' && payload?.revision === revision);
         expect(change, `${label} missing code.attention.changed revision ${revision}`).toBeDefined();
-        if (affectedIds) expect(change?.payload).toEqual({ revision, affectedIds, refetchAll: false });
+        if (affectedIds) expect(change?.payload).toEqual({ revision, affectedIds, refetchAll: false, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) });
       }, { timeout: Math.max(1, Math.ceil(budgetMs - (performance.now() - confirmedAt))), interval: 5 });
     } catch (error) {
       if (error && typeof error === 'object' && (error as { code?: unknown }).code === ATTENTION_SYNC_TIMEOUT) throw error;
@@ -344,7 +356,8 @@ async function refetchOnChange(
     return { snapshot, elapsedMs };
   }));
   for (let index = 1; index < snapshots.length; index += 1) {
-    expect(snapshots[index]!.snapshot, `client#${index} snapshot differs from client#0`).toEqual(snapshots[0]!.snapshot);
+    expect(businessSnapshot(snapshots[index]!.snapshot), `client#${index} snapshot differs from client#0`)
+      .toEqual(businessSnapshot(snapshots[0]!.snapshot));
   }
   return snapshots.map(({ snapshot }) => snapshot);
 }
@@ -382,9 +395,9 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
     ['PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [a.id] }],
     ['PATCH', `${attentionUrl}/preferences`, { quiet: true }],
   ] as const) expect((await f.request(method, url, payload, f.familyToken)).statusCode).toBe(403);
-  expect(await f.snapshot()).toEqual(first);
+  expect(businessSnapshot(await f.snapshot())).toEqual(businessSnapshot(first));
   expect((await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [a.sourceId] })).statusCode).toBe(404);
-  const read = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [a.id] });
+  const read = await f.request('PATCH', `${attentionUrl}/events/${a.id}/read`);
   const readConfirmedAt = performance.now();
   expect(read.json().data).toEqual({ revision: '3', changedIds: [a.id], counts: { unreadCount: 1, pendingCount: 2, ignoredPendingCount: 0 } });
   const stale = await f.request('GET', `${attentionUrl}?view=pending&cursor=${one.nextCursor}`);
@@ -426,11 +439,11 @@ it('M2-A/C synchronizes exact source state over three owner sockets and excludes
   expect(family.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
   const reconnected = await f.client();
   expect(reconnected.ws.readyState).toBe(WebSocket.OPEN);
-  expect(await reconnected.snapshot()).toEqual(settled);
+  expect(businessSnapshot(await reconnected.snapshot())).toEqual(businessSnapshot(settled));
   await f.restart();
   f.send('code.approval.requested', approval);
   f.send('code.question.requested', question);
-  expect(await (await f.client()).snapshot()).toEqual(settled);
+  expect(businessSnapshot(await (await f.client()).snapshot())).toEqual(businessSnapshot(settled));
   expect(await f.db.query('SELECT kind, read_at IS NOT NULL AS read, settled_at IS NOT NULL AS settled FROM code_attention_events ORDER BY kind'))
     .toEqual([{ kind: 'approval', read: true, settled: true }, { kind: 'question', read: false, settled: true }]);
 }), 45_000);
@@ -594,7 +607,7 @@ it('applies the seven-day boundary and start-up backfill using stable sources an
   expect(after.recent.map(({ sessionId }) => sessionId)).toEqual([root, live]);
   expect(await f.db.query('SELECT settled_reason FROM code_attention_events WHERE code_session_id=$1', [outside])).toEqual([{ settled_reason: 'expired' }]);
   await f.restart();
-  expect(await f.snapshot()).toEqual(after);
+  expect(businessSnapshot(await f.snapshot())).toEqual(businessSnapshot(after));
   // 项目撤权期间账户级失效通知仍只发给主人。
   const owner = await f.client();
   const family = await f.client(f.familyToken);
@@ -602,7 +615,7 @@ it('applies the seven-day boundary and start-up backfill using stable sources an
   const revoked = await f.snapshot();
   expect(revoked.counts).toEqual({ unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 });
   await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({ type: 'code.attention.changed',
-    payload: { revision: revoked.revision, affectedIds: [], refetchAll: true } })));
+    payload: expect.objectContaining({ revision: revoked.revision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) }) })));
   expect(family.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
   expect(await f.db.query('SELECT id FROM code_attention_events')).toEqual([]);
 }), 45_000);
@@ -834,7 +847,7 @@ it('C2/E-I02 anchors recent groups without sliding, pushes filters/paging to SQL
     expect(stale.json().error.code).toBe('ATTENTION_CURSOR_STALE');
   }
   const readTarget = expectedPending[0];
-  expect((await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [readTarget] })).statusCode).toBe(200);
+  expect((await f.request('PATCH', `${attentionUrl}/events/${readTarget}/read`)).statusCode).toBe(200);
   const staleAfterRevision = await f.request('GET',
     `${attentionUrl}?view=pending&limit=2&sessionId=${pendingSession}&cursor=${encodeURIComponent(pendingCursor)}`);
   expect(staleAfterRevision.statusCode).toBe(409);
@@ -869,8 +882,8 @@ it('C2/E-I02 anchors recent groups without sliding, pushes filters/paging to SQL
   const concurrencyTargets = expectedPending.slice(1, 4);
   const ignoredTarget = expectedIgnored[0];
   const concurrent = await Promise.all([
-    f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [concurrencyTargets[0]] }),
-    f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [concurrencyTargets[1]] }),
+    f.request('PATCH', `${attentionUrl}/events/${concurrencyTargets[0]}/read`),
+    f.request('PATCH', `${attentionUrl}/events/${concurrencyTargets[1]}/read`),
     f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [concurrencyTargets[2]] }),
     f.request('PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [ignoredTarget] }),
   ]);
@@ -1299,8 +1312,8 @@ it('S13 denies family attention reads and writes with 403, zero frames and zero 
     ['GET', `${attentionUrl}?view=all&limit=10&sessionId=${target.sessionId}`, undefined],
     ['GET', `${attentionUrl}/counts`, undefined],
     ['GET', `${attentionUrl}/groups/${groupId}?revision=${before.revision}`, undefined],
-    ['PATCH', `${attentionUrl}/events`, { action: 'read', ids: [pendingApproval.id] }],
-    ['PATCH', `${attentionUrl}/events`, { action: 'read', ids: [pendingQuestion.id] }],
+    ['PATCH', `${attentionUrl}/events/${pendingApproval.id}/read`, undefined],
+    ['PATCH', `${attentionUrl}/events/${pendingQuestion.id}/read`, undefined],
     ['PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [pendingQuestion.id] }],
     ['PATCH', `${attentionUrl}/events`, { action: 'unignore', ids: [pendingQuestion.id] }],
     ['PATCH', `${attentionUrl}/preferences`, { quiet: true }],
@@ -1318,7 +1331,7 @@ it('S13 denies family attention reads and writes with 403, zero frames and zero 
   expect(family.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
   expect(owner.frames.slice(ownerFramesBefore).filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
   expect(await dbState()).toEqual(beforeDb);
-  expect(await f.snapshot()).toEqual(before);
+  expect(businessSnapshot(await f.snapshot())).toEqual(businessSnapshot(before));
 }), 30_000);
 
 it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))('S13 PROVES truly overlapping concurrent patches serialize on the account revision lock without lost updates', async () => withAttentionFixture(async (f) => {
@@ -1338,8 +1351,8 @@ it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))('S13 PROVES truly
     await holder.query('BEGIN');
     const locked = await holder.query('SELECT owner_user_id FROM code_attention_owner_state WHERE owner_user_id = $1 FOR UPDATE', [f.ownerId]);
     expect(locked.rowCount).toBe(1);
-    const requestA = f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [idA] });
-    const requestB = f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [idB] });
+    const requestA = f.request('PATCH', `${attentionUrl}/events/${idA}/read`);
+    const requestB = f.request('PATCH', `${attentionUrl}/events/${idB}/read`);
     let waiting: Array<{ pid: number; state: string; wait_event_type: string | null; wait_event: string | null }> = [];
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
@@ -1697,7 +1710,9 @@ it('S13/M2-BIZ-08 read/ignore/preference combined with expiry in one transaction
       const mobileStart = mobile.frames.length;
       const response = action === 'preference'
         ? await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true })
-        : await f.request('PATCH', `${attentionUrl}/events`, { action, ids: [live] });
+        : action === 'read'
+          ? await f.request('PATCH', `${attentionUrl}/events/${live}/read`)
+          : await f.request('PATCH', `${attentionUrl}/events`, { action, ids: [live] });
       expect(response.statusCode, response.body).toBe(200);
       const expectedRevision = (BigInt(before.revision) + 1n).toString();
       expect(response.json().data.revision).toBe(expectedRevision);
@@ -1708,7 +1723,7 @@ it('S13/M2-BIZ-08 read/ignore/preference combined with expiry in one transaction
         }, { timeout: 5000 });
         const frames = client.frames.slice(start).filter(({ type }) => type === 'code.attention.changed');
         expect(frames.map(({ payload }) => payload)).toEqual([
-          { revision: expectedRevision, affectedIds: [], refetchAll: true },
+          { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
         ]);
       }
       const refreshed = await mobile.snapshot('?limit=10');
@@ -1752,7 +1767,7 @@ it('S13/M2-BIZ-08 failed patch on expired item rolls back expiry settlement with
   const waitMs = near.getTime() + sevenDays - Date.now() + 150;
   if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
   const start = desktop.frames.length;
-  const rejected = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [eventId] });
+  const rejected = await f.request('PATCH', `${attentionUrl}/events/${eventId}/read`);
   expect(rejected.statusCode).toBe(409);
   expect(rejected.json().error.code).toBe('ALREADY_RESOLVED');
   expect(await f.db.query('SELECT settled_at::text AS settled_at, read_at::text AS read_at FROM code_attention_events WHERE id=$1', [eventId]))
@@ -1769,7 +1784,9 @@ it('S13/M2-BIZ-08 failed patch on expired item rolls back expiry settlement with
   await vi.waitFor(() => {
     const frames = desktop.frames.slice(start).filter(({ type }) => type === 'code.attention.changed');
     expect(frames.map(({ payload }) => payload)).toEqual([
-      { revision: after.revision, affectedIds: [], refetchAll: true },
+      { revision: after.revision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String),
+        watermark: expect.any(String), watermarkSignature: expect.any(String),
+        watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
     ]);
   }, { timeout: 5000 });
   expect(await f.db.query('SELECT settled_reason FROM code_attention_events WHERE id=$1', [eventId]))
@@ -1867,7 +1884,7 @@ it.runIf(usesPostgres)('S13/M2-BIZ-03/ENG-03 true PostgreSQL overlap of terminal
     const terminalPromise = f.stream({ ...runA2, kind: 'done', content: 'terminal overlap done' });
     const firstWaiters = await collectWaiters(1);
     expect(firstWaiters.length).toBeGreaterThanOrEqual(1);
-    const patchPromise = f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [liveB] });
+    const patchPromise = f.request('PATCH', `${attentionUrl}/events/${liveB}/read`);
     const overlapWaiters = await collectWaiters(2);
     expect(overlapWaiters.length).toBeGreaterThanOrEqual(2);
     expect(overlapWaiters.every((row) => row.wait_event_type === 'Lock')).toBe(true);
@@ -1940,7 +1957,7 @@ it('S13/M2-BIZ-09 refetchOnChange counts from initiator confirmation and rejects
   f.send('code.question.requested', { ...target, reqId: randomUUID(), title: 'timing probe', questions: [] });
   await vi.waitFor(async () => expect((await f.snapshot()).counts.pendingCount).toBe(1));
   const pending = (await f.snapshot()).pending[0]!;
-  const readResponse = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [pending.id] });
+  const readResponse = await f.request('PATCH', `${attentionUrl}/events/${pending.id}/read`);
   const readConfirmedAt = performance.now();
   expect(readResponse.statusCode).toBe(200);
   const readRevision = readResponse.json().data.revision as string;
@@ -2126,7 +2143,7 @@ it('S15 初态一：后台定时对账先结清到期 A，HTTP 读取同版且�
       const frame = owner.frames.find(({ type, payload }) =>
         type === 'code.attention.changed' && payload?.revision === expectedRevision);
       expect(frame).toBeDefined();
-      expect(frame!.payload).toEqual({ revision: expectedRevision, affectedIds: [], refetchAll: true });
+      expect(frame!.payload).toEqual({ revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) });
     }, { timeout: 5000 });
 
     const groupsAfterReconcile = await attentionGroupRows(f);
@@ -2164,7 +2181,7 @@ it('S15 初态一：后台定时对账先结清到期 A，HTTP 读取同版且�
       expiredEventId: scenario.aEvent, keptEventId: scenario.bEvent,
       keptGroupXmin: bGroupBefore.xmin, keptGeneration: bGroupBefore.generation,
       metaGeneration: metaAfterReconcile.generation, validUntil: metaAfterReconcile.valid_until_text,
-      frame: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      frame: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
     }));
   }, { clockIso: s15BaseIso() });
 }, 60_000);
@@ -2237,7 +2254,7 @@ it('S15/M2-BIZ-01 后台对账跨 20/21 会话批界：两条同刻到期只重�
     await vi.waitFor(() => {
       expect(owner.frames).toContainEqual(expect.objectContaining({
         type: 'code.attention.changed',
-        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
       }));
     }, { timeout: 5000 });
 
@@ -2509,7 +2526,7 @@ it('S15/M2-ENG-06 后台对账在 5,000/10,000 规模下只处理到期分区，
         const reconcileMs = performance.now() - startedAt;
         const expectedRevision = (BigInt(initialMeta!.revision) + 1n).toString();
         await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
-          type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+          type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
         })), { timeout: 10_000 });
         const afterReconcile = await f.snapshot('?limit=100');
         expect(afterReconcile.revision).toBe(expectedRevision);
@@ -2557,7 +2574,7 @@ it('S15 固定数据库时点：后台对账与 HTTP 到期入口在 T-1µs、T�
             expectedRevision = (BigInt(expectedRevision) + 1n).toString();
             await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
               type: 'code.attention.changed',
-              payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+              payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
             })), { timeout: 5000 });
           } else {
             await new Promise((resolve) => setTimeout(resolve, 120));
@@ -2571,7 +2588,7 @@ it('S15 固定数据库时点：后台对账与 HTTP 到期入口在 T-1µs、T�
           if (expectedExpired) {
             await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
               type: 'code.attention.changed',
-              payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+              payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
             })), { timeout: 5000 });
           } else {
             await new Promise((resolve) => setTimeout(resolve, 120));
@@ -2630,10 +2647,10 @@ it('S15 初态二：A 已跨 168 小时未刷新，首个动作直接归档 B �
     for (const client of [desktop, mobile]) {
       await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
         type: 'code.attention.changed',
-        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
       })), { timeout: 5000 });
       expect(client.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([
-        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true } }),
+        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) } }),
       ]);
     }
     const metaAfter = await attentionMetaRow(f);
@@ -2662,6 +2679,9 @@ it('S15 初态二：A 已跨 168 小时未刷新，首个动作直接归档 B �
       revision: expectedRevision, quiet: false,
       counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 },
       pending: [], recent: [], ignored: [], nextCursor: null,
+      dataEpoch: expect.any(String), permissionGeneration: expect.any(String),
+      watermark: expect.stringMatching(/^(0|[1-9]\d{0,18})$/), watermarkSignature: expect.any(String),
+      watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String),
     });
     expect(JSON.stringify(after)).not.toContain('expiredPartitionKeys');
     expect(archive.body).not.toContain('expiredPartitionKeys');
@@ -2857,7 +2877,7 @@ it('S15 入口：取消归档 B 合并已到期 A，B 旧来源不复活且无�
     expect(unarchived.statusCode, unarchived.body).toBe(200);
     const expectedRevision = (BigInt(afterArchive.revision) + 1n).toString();
     await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
-      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
     })), { timeout: 5000 });
     const after = await f.snapshot('?limit=10');
     expect(after.revision).toBe(expectedRevision);
@@ -2907,7 +2927,7 @@ it('S15 入口：永久删除已归档 B 合并已到期 A，无关 C 保持且�
     expect(deleted.statusCode, deleted.body).toBe(200);
     const expectedRevision = (BigInt(afterArchive.revision) + 1n).toString();
     await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
-      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
     })), { timeout: 5000 });
     const after = await f.snapshot('?limit=10');
     expect(after.revision).toBe(expectedRevision);
@@ -2971,7 +2991,7 @@ it('S15 入口：撤销另一项目权限合并已到期 A，被撤项目来源�
     expect(revoked.statusCode, revoked.body).toBe(200);
     const expectedRevision = (BigInt(initialMeta.source_revision) + 1n).toString();
     await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
-      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
     })), { timeout: 5000 });
     const after = await f.snapshot('?limit=10');
     expect(after.revision).toBe(expectedRevision);
@@ -3244,7 +3264,7 @@ it('S15 回滚与权限边界：家人拒绝与过期项 409 均零版本/零帧
       ['GET', attentionUrl, undefined],
       ['GET', `${attentionUrl}/counts`, undefined],
       ['GET', `${attentionUrl}/groups/${aEvent}?revision=${initial.revision}`, undefined],
-      ['PATCH', `${attentionUrl}/events`, { action: 'read', ids: [aEvent] }],
+      ['PATCH', `${attentionUrl}/events/${aEvent}/read`, undefined],
       ['PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [aEvent] }],
       ['PATCH', `${attentionUrl}/preferences`, { quiet: true }],
     ] as const) {
@@ -3263,7 +3283,7 @@ it('S15 回滚与权限边界：家人拒绝与过期项 409 均零版本/零帧
       'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [f.ownerId]
     ))[0]!.revision).toBe(initial.revision);
 
-    const rejected = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [aEvent] });
+    const rejected = await f.request('PATCH', `${attentionUrl}/events/${aEvent}/read`);
     expect(rejected.statusCode).toBe(409);
     expect(rejected.json().error.code).toBe('ALREADY_RESOLVED');
     await new Promise((resolve) => setTimeout(resolve, 120));
@@ -3281,7 +3301,7 @@ it('S15 回滚与权限边界：家人拒绝与过期项 409 均零版本/零帧
     expect(after.counts).toEqual({ unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 });
     expect(after.recent).toEqual([]);
     await vi.waitFor(() => expect(owner.frames).toContainEqual(expect.objectContaining({
-      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      type: 'code.attention.changed', payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
     })), { timeout: 5000 });
     expect((await attentionEventStates(f, [aEvent]))[0]).toMatchObject({ settled_reason: 'expired' });
     expect(await attentionGroupRows(f)).toEqual([]);
@@ -3540,10 +3560,10 @@ it('S15/M2-BIZ-11 混合归档：200 可见分区（含同分区多来源）加�
     for (const client of [desktop, mobile]) {
       await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
         type: 'code.attention.changed',
-        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
       })), { timeout: 5000 });
       expect(client.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([
-        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true } }),
+        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) } }),
       ]);
     }
     const metaAfter = await attentionMetaRow(f);
@@ -3661,10 +3681,10 @@ it('S15/M2-BIZ-11 HTTP 首读：前 201 条已忽略、末条唯一可见时到�
     for (const client of [desktop, mobile]) {
       await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
         type: 'code.attention.changed',
-        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
       })), { timeout: 5000 });
       expect(client.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([
-        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true } }),
+        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) } }),
       ]);
     }
     const metaAfter = await attentionMetaRow(f);
@@ -3728,7 +3748,7 @@ it('S15/M2-BIZ-11 相邻手动写 PATCH 合并到期：201 可见加 1 忽略越
     const mobile = await f.client();
 
     await clock.set(times.advance_at);
-    const patched = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [bEvent] });
+    const patched = await f.request('PATCH', `${attentionUrl}/events/${bEvent}/read`);
     expect(patched.statusCode, patched.body).toBe(200);
     const expectedRevision = (BigInt(initial.revision) + 1n).toString();
     expect(patched.json().data).toEqual({
@@ -3738,10 +3758,10 @@ it('S15/M2-BIZ-11 相邻手动写 PATCH 合并到期：201 可见加 1 忽略越
     for (const client of [desktop, mobile]) {
       await vi.waitFor(() => expect(client.frames).toContainEqual(expect.objectContaining({
         type: 'code.attention.changed',
-        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) },
       })), { timeout: 5000 });
       expect(client.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([
-        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true } }),
+        expect.objectContaining({ payload: { revision: expectedRevision, affectedIds: [], refetchAll: true, dataEpoch: expect.any(String), watermark: expect.any(String), watermarkSignature: expect.any(String), watermarkSnapshotAt: expect.any(String), watermarkValidUntil: expect.any(String) } }),
       ]);
     }
     const metaAfter = await attentionMetaRow(f);

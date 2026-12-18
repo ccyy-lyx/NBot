@@ -10,6 +10,7 @@ import {
   authenticateToken,
   type AuthenticatedUser,
 } from '../services/authService.js';
+import { registerProtocolSigningSecret } from '../services/codeAttentionProtocol.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -29,6 +30,8 @@ export function createAuthGuards(
   dbContext: DbContext,
   signingSecret: string
 ): AuthGuards {
+  // 登记收件箱协议水位签名密钥，供 HTTP/WS 出口按当前数据库上下文签发与验签。
+  registerProtocolSigningSecret(dbContext, signingSecret);
   const requireAuth = async (request: FastifyRequest): Promise<void> => {
     const header = request.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) {

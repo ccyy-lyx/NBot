@@ -28,6 +28,17 @@ export const backupConfigs = pgTable('backup_configs', {
     .defaultNow(),
 });
 
+/** 0055：数据代控制记录；原生/逻辑备份均排除，恢复时保留当前值并由 S21 推进新代。 */
+export const backupRestoreDataEpoch = pgTable('backup_restore_data_epoch', {
+  singleton: boolean('singleton').primaryKey(),
+  dataEpoch: uuid('data_epoch').notNull().defaultRandom(),
+  generation: bigint('generation', { mode: 'bigint' }).notNull().default(1n),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  check('backup_restore_data_epoch_singleton_check', sql`${table.singleton}`),
+  check('backup_restore_data_epoch_generation_check', sql`${table.generation} > 0`),
+]);
+
 export const backupRuns = pgTable('backup_runs', {
   id: uuid('id').defaultRandom().primaryKey(),
   triggerType: varchar('trigger_type', { length: 16 }).notNull(),

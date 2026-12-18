@@ -8,21 +8,35 @@ import { ErrorCode } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { AppError, authRevokedError } from '../lib/errors.js';
+import { computePermissionGeneration } from './codeAttentionProtocol.js';
 
 /** 访问令牌默认有效期（7 天，成员被移除时由 token_version 毫秒级提前吊销） */
 const ACCESS_TOKEN_TTL_SECONDS = 7 * 24 * 3600;
+const SID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface JwtPayload {
   sub: string;
   role: UserRole;
   /** 对应 users.token_version，用于成员移除/停用秒级吊销 */
   tv: number;
+  /** M2 S19：签发时绑定的 user_sessions.id；旧令牌缺失时走显式升级/刷新引导。 */
+  sid?: string;
+  /** M2 S19：签发时所属数据代；恢复换代后旧代令牌不得继续使用。 */
+  ep?: string;
   iat: number;
   exp: number;
 }
 
 export interface AuthenticatedUser extends UserSummary {
   tokenVersion: number;
+  /** 当前访问令牌绑定的登录会话；旧令牌为空，不能认领未绑定登录。 */
+  sid: string | null;
+  /** 当前数据库数据代；旧令牌仅作只读兼容展示，协议路由需新登录凭据。 */
+  dataEpoch: string | null;
+  /** 访问令牌自身绑定的数据代；缺失表示未绑定数据代的旧/过渡令牌。 */
+  tokenDataEpoch: string | null;
+  /** 当前单调权限代（十进制字符串）；用于水位签名与实时门。 */
+  permissionGeneration: string | null;
 }
 
 export interface UserRow {
@@ -76,7 +90,7 @@ export function resolveSigningSecret(
 
 /** 签发标准 HS256 JWT */
 export function signAccessToken(
-  payload: { sub: string; role: UserRole; tv: number },
+  payload: { sub: string; role: UserRole; tv: number; sid?: string; ep?: string },
   secret: string,
   ttlSeconds = ACCESS_TOKEN_TTL_SECONDS
 ): string {
@@ -86,6 +100,8 @@ export function signAccessToken(
     sub: payload.sub,
     role: payload.role,
     tv: payload.tv,
+    ...(payload.sid ? { sid: payload.sid } : {}),
+    ...(payload.ep ? { ep: payload.ep } : {}),
     iat: now,
     exp: now + ttlSeconds,
   };
@@ -197,19 +213,64 @@ export async function authenticateToken(
   signingSecret: string
 ): Promise<AuthenticatedUser> {
   const payload = verifyAccessToken(token, signingSecret);
-  const rows = await dbContext.query<UserRow & Record<string, unknown>>(
-    `SELECT id, username, display_name, password_hash, role, status, token_version, avatar_color, created_at
-     FROM users WHERE id = $1`,
-    [payload.sub]
+  if (payload.sid !== undefined && (typeof payload.sid !== 'string' || !SID_UUID_RE.test(payload.sid))) {
+    throw new AppError({
+      statusCode: 401,
+      code: ErrorCode.UNAUTHORIZED,
+      message: 'Invalid JWT session claim',
+      userMessage: '登录状态已失效，请重新登录',
+    });
+  }
+  if (payload.ep !== undefined && typeof payload.ep !== 'string') {
+    throw new AppError({
+      statusCode: 401,
+      code: ErrorCode.UNAUTHORIZED,
+      message: 'Invalid JWT epoch claim',
+      userMessage: '登录状态已失效，请重新登录',
+    });
+  }
+  const rows = await dbContext.query<UserRow & {
+    session_id: string | null; session_revoked_at: Date | string | null;
+    data_epoch: string | null; permission_generation: string | null;
+  } & Record<string, unknown>>(
+    `SELECT u.id, u.username, u.display_name, u.password_hash, u.role, u.status, u.token_version,
+            u.avatar_color, u.created_at,
+            s.id::text AS session_id, s.revoked_at AS session_revoked_at,
+            (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch,
+            (SELECT generation::text FROM code_attention_permission_state WHERE singleton) AS permission_generation
+       FROM users u
+       LEFT JOIN user_sessions s ON s.id = $2::uuid AND s.user_id = u.id
+      WHERE u.id = $1`,
+    [payload.sub, payload.sid ?? null]
   );
 
   const user = rows[0];
   if (!user || user.status !== 'active' || user.token_version !== payload.tv) {
     throw authRevokedError('成员已被停用或令牌版本已失效');
   }
+  // 新令牌绑定的登录会话必须仍属该账号且未吊销；旧令牌没有 sid 时不能认领某次登录。
+  if (payload.sid !== undefined && (!user.session_id || user.session_revoked_at !== null)) {
+    throw authRevokedError('登录会话已失效或已被吊销');
+  }
+  // 带数据代的令牌在恢复换代后立即失效；无代旧令牌仅供非收件箱兼容读取，协议路由另有升级引导。
+  if (payload.ep !== undefined && (!user.data_epoch || payload.ep !== user.data_epoch)) {
+    throw new AppError({
+      statusCode: 401,
+      code: ErrorCode.UNAUTHORIZED,
+      message: 'JWT data epoch is stale after recovery',
+      userMessage: '登录状态已失效，请重新登录',
+    });
+  }
+  const permissionGeneration = user.permission_generation
+    ? computePermissionGeneration(user.permission_generation, user.token_version)
+    : null;
 
   return {
     ...toUserSummary(user),
     tokenVersion: user.token_version,
+    sid: payload.sid ?? null,
+    dataEpoch: user.data_epoch ?? null,
+    tokenDataEpoch: payload.ep ?? null,
+    permissionGeneration,
   };
 }

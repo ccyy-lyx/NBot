@@ -22,6 +22,10 @@ import {
   toUserSummary,
   type UserRow,
 } from '../services/authService.js';
+import {
+  issueAttentionWatermarkForActor,
+  readDataEpoch,
+} from '../services/codeAttentionProtocol.js';
 
 interface InviteRow {
   id: string;
@@ -82,14 +86,19 @@ export function registerAuthRoutes(
           [owner.id, owner.display_name]
         );
 
-        await tx.query(
+        const [ownerSession] = await tx.query<{ id: string }>(
           `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
-           VALUES ($1, $2, $3, $4)`,
+           VALUES ($1, $2, $3, $4) RETURNING id`,
           [owner.id, body.deviceType, body.deviceLabel, refresh.hash]
         );
-
         const accessToken = signAccessToken(
-          { sub: owner.id, role: owner.role, tv: owner.token_version },
+          {
+            sub: owner.id,
+            role: owner.role,
+            tv: owner.token_version,
+            sid: ownerSession!.id,
+            ep: await readDataEpoch(tx),
+          },
           signingSecret
         );
 
@@ -150,14 +159,20 @@ export function registerAuthRoutes(
     }
 
     const refresh = generateRefreshToken();
-    await dbContext.query(
+    const [loginSession] = await dbContext.query<{ id: string }>(
       `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
-       VALUES ($1, $2, $3, $4)`,
+       VALUES ($1, $2, $3, $4) RETURNING id`,
       [user.id, body.deviceType, body.deviceLabel, refresh.hash]
     );
 
     const accessToken = signAccessToken(
-      { sub: user.id, role: user.role, tv: user.token_version },
+      {
+        sub: user.id,
+        role: user.role,
+        tv: user.token_version,
+        sid: loginSession!.id,
+        ep: await readDataEpoch(dbContext),
+      },
       signingSecret
     );
 
@@ -238,9 +253,9 @@ export function registerAuthRoutes(
         [familyUser.id, familyUser.display_name]
       );
 
-      await tx.query(
+      const [familySession] = await tx.query<{ id: string }>(
         `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
-         VALUES ($1, $2, $3, $4)`,
+         VALUES ($1, $2, $3, $4) RETURNING id`,
         [familyUser.id, body.deviceType, body.deviceLabel, refresh.hash]
       );
 
@@ -249,6 +264,8 @@ export function registerAuthRoutes(
           sub: familyUser.id,
           role: familyUser.role,
           tv: familyUser.token_version,
+          sid: familySession!.id,
+          ep: await readDataEpoch(tx),
         },
         signingSecret
       );
@@ -299,6 +316,14 @@ export function registerAuthRoutes(
     if (!row || row.session_revoked !== null || row.status !== 'active') {
       throw authRevokedError('刷新令牌已失效或成员已被移除');
     }
+    const [epochRow] = await dbContext.query<{ data_epoch: string; generation: string }>(
+      `SELECT data_epoch::text AS data_epoch, generation::text AS generation
+         FROM backup_restore_data_epoch WHERE singleton`
+    );
+    // 恢复控制记录推进换代后，旧协议刷新永久不再签发新代访问令牌，必须经显式登录重新取得当前代凭据。
+    if (!epochRow?.data_epoch || BigInt(epochRow.generation) > 1n) {
+      throw authRevokedError('恢复换代后旧协议刷新已停用，请重新登录');
+    }
 
     await dbContext.query(
       `UPDATE user_sessions SET last_seen_at = NOW() WHERE id = $1`,
@@ -306,7 +331,13 @@ export function registerAuthRoutes(
     );
 
     const accessToken = signAccessToken(
-      { sub: row.id, role: row.role, tv: row.token_version },
+      {
+        sub: row.id,
+        role: row.role,
+        tv: row.token_version,
+        sid: row.session_id,
+        ep: epochRow.data_epoch,
+      },
       signingSecret
     );
 
@@ -334,18 +365,45 @@ export function registerAuthRoutes(
   app.get(
     '/api/v1/auth/me',
     { preHandler: [guards.requireAuth] },
-    async (request) => {
+    async (request, reply) => {
       const u = request.authUser!;
+      reply.header('Cache-Control', 'no-store');
+      // 旧包冷启动引导入口：缺 sid 或主人令牌未绑定数据代的旧访问令牌沿既有 401 与 /auth/refresh 换发同代凭据。
+      if (!u.sid || (u.role === 'owner' && !u.tokenDataEpoch)) {
+        throw new AppError({
+          statusCode: 401,
+          code: ErrorCode.UNAUTHORIZED,
+          message: 'Legacy access token requires session upgrade',
+          userMessage: '登录状态需要刷新，请重新登录',
+        });
+      }
+      const user = {
+        id: u.id,
+        username: u.username,
+        displayName: u.displayName,
+        role: u.role,
+        status: u.status,
+        avatarColor: u.avatarColor,
+        createdAt: u.createdAt,
+      };
+      if (u.role !== 'owner') {
+        return createSuccess({ user, sid: u.sid });
+      }
+      const watermark = await issueAttentionWatermarkForActor(dbContext, {
+        subjectId: u.id,
+        sid: u.sid,
+        role: u.role,
+        tokenVersion: u.tokenVersion,
+      });
       return createSuccess({
-        user: {
-          id: u.id,
-          username: u.username,
-          displayName: u.displayName,
-          role: u.role,
-          status: u.status,
-          avatarColor: u.avatarColor,
-          createdAt: u.createdAt,
-        },
+        user,
+        sid: u.sid,
+        dataEpoch: watermark.dataEpoch,
+        permissionGeneration: watermark.permissionGeneration,
+        watermark: watermark.watermark,
+        watermarkSignature: watermark.watermarkSignature,
+        watermarkSnapshotAt: watermark.watermarkSnapshotAt,
+        watermarkValidUntil: watermark.watermarkValidUntil,
       });
     }
   );

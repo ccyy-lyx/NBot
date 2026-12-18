@@ -150,6 +150,9 @@ const LOGICAL_TABLES_ORDERED = [
   'notification_channels',
 ] as const;
 
+/** S19 恢复控制记录：原生/逻辑备份均排除，恢复时保留当前值而不是从旧归档回退。 */
+const RESTORE_CONTROL_TABLES = ['backup_restore_data_epoch', 'code_attention_permission_state'] as const;
+
 /** 0049 及更早的原生归档不包含这些新版新增表；恢复前按依赖逆序逐表精确处理。 */
 const RESTORE_COMPAT_DROP_TABLES = [
   'code_attention_recent_groups',
@@ -1908,6 +1911,7 @@ export class BackupService {
       'chat_pdf_drafts',
       'code_attention_recent_groups',
       'code_attention_group_cache_meta',
+      ...RESTORE_CONTROL_TABLES,
     ]);
     for (const key of Object.keys(tables)) {
       if (ignoredKeys.has(key)) continue;
@@ -2289,6 +2293,7 @@ export class BackupService {
       '_nbot_migrations',
       'backup_configs',
       'backup_runs',
+      ...RESTORE_CONTROL_TABLES,
     ];
     const tableRows = await tx.query<{ tablename: string }>(
       `SELECT tablename FROM pg_tables
@@ -2310,7 +2315,10 @@ export class BackupService {
         'status', 'answers_json', 'closed_reason', 'created_at', 'answered_at']],
       ['code_attention_owner_state', ['owner_user_id', 'quiet', 'revision', 'updated_at']],
       ['code_attention_events', ['id', 'owner_user_id', 'code_session_id', 'kind', 'source_key',
-        'source_id', 'occurred_at', 'read_at', 'ignored_at', 'settled_at', 'settled_reason']],
+        'source_id', 'occurred_at', 'read_at', 'ignored_at', 'settled_at', 'settled_reason',
+        'data_epoch', 'born_revision', 'eligibility_from_revision', 'eligibility_changed_revision']],
+      ['backup_restore_data_epoch', ['singleton', 'data_epoch', 'generation', 'updated_at']],
+      ['code_attention_permission_state', ['singleton', 'generation', 'updated_at']],
       ['code_attention_group_cache_meta', ['owner_user_id', 'source_revision', 'generation', 'dirty',
         'recent_unread_count', 'valid_until']],
       ['code_attention_recent_groups', ['owner_user_id', 'anchor_id', 'code_session_id', 'kind',
@@ -2362,6 +2370,10 @@ export class BackupService {
       ['code_attention_recent_groups', 'f', 1],
       ['code_attention_recent_groups', 'c', 5],
       ['code_session_context_cache', 'p', 1],
+      ['backup_restore_data_epoch', 'p', 1],
+      ['backup_restore_data_epoch', 'c', 2],
+      ['code_attention_permission_state', 'p', 1],
+      ['code_attention_permission_state', 'c', 2],
     ];
     for (const [table, contype, minimum] of constraintChecks) {
       const [row] = await tx.query<{ count: number }>(
@@ -2399,6 +2411,7 @@ export class BackupService {
         '--no-acl',
         '--exclude-table=backup_configs',
         '--exclude-table=backup_runs',
+        ...RESTORE_CONTROL_TABLES.map((table) => `--exclude-table=${table}`),
         '--exclude-table-data=public.chat_pdf_drafts',
         '--exclude-table-data=public.code_attention_group_cache_meta',
         '--exclude-table-data=public.code_attention_recent_groups',
