@@ -1,14 +1,10 @@
-import { createSuccess, ErrorCode, UuidSchema } from '@nbot/shared';
+import { ATTENTION_PROTOCOL_ERRORS, createSuccess, ErrorCode, UuidSchema } from '@nbot/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
 import type { CodeAttentionService } from '../services/codeAttention.js';
-import {
-  ATTENTION_READ_CLIENT_UPGRADE,
-  ATTENTION_SESSION_UPGRADE,
-  type AttentionProtocolActor,
-} from '../services/codeAttentionProtocol.js';
+import type { AttentionProtocolActor } from '../services/codeAttentionProtocol.js';
 
 const pagination = {
   limit: z.string().regex(/^\d{1,3}$/).transform(Number).pipe(z.number().int().min(1).max(100)).optional().default('30'),
@@ -36,7 +32,7 @@ function parseInput<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, value: unkno
 function legacyReadUpgradeError(): AppError {
   return new AppError({
     statusCode: 422,
-    code: ATTENTION_READ_CLIENT_UPGRADE,
+    code: ATTENTION_PROTOCOL_ERRORS.ATTENTION_READ_CLIENT_UPGRADE,
     message: 'Legacy attention read is disabled; use PATCH /events/:id/read',
     userMessage: '请更新 NBot，或打开同一服务地址的新版网页标读',
   });
@@ -48,7 +44,7 @@ function requireAttentionSession(request: FastifyRequest): AttentionProtocolActo
   if (!user.sid || !user.tokenDataEpoch) {
     throw new AppError({
       statusCode: 422,
-      code: ATTENTION_SESSION_UPGRADE,
+      code: ATTENTION_PROTOCOL_ERRORS.ATTENTION_SESSION_UPGRADE,
       message: 'Attention protocol requires a session- and data-epoch-bound access token',
       userMessage: '登录状态需要升级，请刷新页面或重新登录后继续',
     });

@@ -3,6 +3,7 @@ import {
   ErrorCode,
   type AttentionAction,
   type AttentionKind,
+  type AttentionWatermarkDto,
   type CodeAttentionChanged,
   type CodeAttentionCountsDto,
   type CodeAttentionEventDto,
@@ -39,7 +40,6 @@ import {
   recordEligibilityChangeTx,
   resolveProtocolSigningSecret,
   type AttentionProtocolActor,
-  type AttentionWatermarkDto,
 } from './codeAttentionProtocol.js';
 
 const TITLES: Record<AttentionKind, string> = {

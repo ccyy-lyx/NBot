@@ -31,6 +31,42 @@ const AUTH_HANDSHAKE_TIMEOUT_MS = 5000;
 /** 无任何活动（含心跳 ping）自动清理僵尸连接的超时阈值（毫秒） */
 const IDLE_SWEEP_INTERVAL_MS = 30000;
 const CONNECTION_IDLE_TIMEOUT_MS = 65000;
+/** M2-ENG-15：实时收件箱权限门查询的最大尝试次数（含首次），避免无限重试或静默丢失。 */
+const ATTENTION_DELIVERY_MAX_ATTEMPTS = 3;
+/** 权限门临时失败后的有界退避（毫秒）；总等待 <=75ms，不阻塞其他业务主流程。 */
+const ATTENTION_DELIVERY_RETRY_DELAYS_MS = [25, 50];
+/** 收件箱投递补偿关闭码：1011 可重连，与 4001 永久吊销区分，客户端重连后按权威接口重取。 */
+const ATTENTION_DELIVERY_FAILED_CLOSE_CODE = 1011;
+const ATTENTION_DELIVERY_FAILED_CLOSE_REASON = 'ATTENTION_DELIVERY_FAILED';
+
+/** 实时投递脱敏日志最小接口（与 Fastify 日志兼容）；只允许写固定安全字段。 */
+export interface AttentionDeliveryLogger {
+  warn(fields: Record<string, unknown>, msg: string): void;
+  error(fields: Record<string, unknown>, msg: string): void;
+}
+
+/** 仅保留可安全落日志的错误名，禁止把原始错误消息/栈写入日志。 */
+function safeAttentionDeliveryErrorName(err: unknown): string {
+  if (err instanceof Error && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(err.name)) return err.name;
+  return 'Error';
+}
+
+/** 仅保留匹配安全字符集的错误码，原始错误正文可能含连接串/令牌，不得记录。 */
+function safeAttentionDeliveryErrorCode(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(code)) return code;
+  }
+  return 'UNKNOWN';
+}
+
+/** 有界退避等待；定时器 unref，避免停机后为残留重试拖住进程退出。 */
+function waitAttentionDeliveryRetry(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
 
 interface TrackedSocket {
   socket: WebSocket;
@@ -51,6 +87,7 @@ export class ClientHub {
   private readonly maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
   private protocolDb?: DbContext;
   private protocolSecret?: string;
+  private deliveryLogger?: AttentionDeliveryLogger;
   private attentionDeliveryChain: Promise<void> = Promise.resolve();
 
   constructor(maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance) {
@@ -77,11 +114,83 @@ export class ClientHub {
     return !this.maintenance || this.maintenance.isAccepting();
   }
 
-  /** 绑定当前数据库与签名密钥，供 S19 水位签发及实时帧入 socket 前权限复核。 */
-  public attachProtocol(db: DbContext, signingSecret: string): void {
+  /** 绑定当前数据库、签名密钥与脱敏日志，供 S19 水位签发、实时帧权限复核与失败记录。 */
+  public attachProtocol(db: DbContext, signingSecret: string, logger?: AttentionDeliveryLogger): void {
     this.protocolDb = db;
     this.protocolSecret = signingSecret;
+    if (logger) this.deliveryLogger = logger;
     registerProtocolSigningSecret(db, signingSecret);
+  }
+
+  /** 记录实时投递失败：只输出固定字段与安全错误分类，绝不记录令牌/载荷/原始错误正文。 */
+  private logAttentionDeliveryFailure(
+    stage: 'gate_query' | 'socket_send' | 'unexpected',
+    attempt: number,
+    maxAttempts: number,
+    exhausted: boolean,
+    err: unknown,
+    extra: Record<string, unknown> = {}
+  ): void {
+    const logger = this.deliveryLogger;
+    if (!logger) return;
+    const fields: Record<string, unknown> = {
+      event: 'code_attention_delivery_failed',
+      stage,
+      attempt,
+      maxAttempts,
+      exhausted,
+      errorName: safeAttentionDeliveryErrorName(err),
+      errorCode: safeAttentionDeliveryErrorCode(err),
+      ...extra,
+    };
+    try {
+      if (exhausted) {
+        logger.error(fields, '收件箱实时投递失败，已执行有界重试/连接补偿');
+      } else {
+        logger.warn(fields, '收件箱实时投递临时失败，将进行有界重试');
+      }
+    } catch {
+      // 日志输出失败不得打断实时投递主流程
+    }
+  }
+
+  /** 权限门持续失败时的补偿：关闭该主人当前连接，客户端重连后按权威接口重取最新状态。 */
+  private closeOwnerConnectionsForAttentionFailure(userId: string): number {
+    let closed = 0;
+    for (const entry of [...this.connections]) {
+      if (entry.userId !== userId || entry.role !== 'owner') continue;
+      closed += 1;
+      this.connections.delete(entry);
+      try {
+        entry.socket.close(ATTENTION_DELIVERY_FAILED_CLOSE_CODE, ATTENTION_DELIVERY_FAILED_CLOSE_REASON);
+      } catch {
+        // 忽略已关闭连接
+      }
+    }
+    return closed;
+  }
+
+  /** 向单个连接投递收件箱失效帧；发送同步抛错或回调报错时脱敏记录并关闭连接触发重连重取。 */
+  private sendAttentionChangeFrame(entry: TrackedSocket, frame: string): void {
+    let failed = false;
+    const fail = (err: unknown) => {
+      if (failed) return;
+      failed = true;
+      this.connections.delete(entry);
+      try {
+        entry.socket.close(ATTENTION_DELIVERY_FAILED_CLOSE_CODE, ATTENTION_DELIVERY_FAILED_CLOSE_REASON);
+      } catch {
+        // 忽略已关闭连接
+      }
+      this.logAttentionDeliveryFailure('socket_send', 1, 1, true, err, { compensated: true });
+    };
+    try {
+      entry.socket.send(frame, (err?: Error) => {
+        if (err) fail(err);
+      });
+    } catch (err) {
+      fail(err);
+    }
   }
 
   /** 登记已通过鉴权的客户端连接 */
@@ -143,14 +252,36 @@ export class ClientHub {
   public sendCodeAttentionChanged(userId: string, payload: CodeAttentionChanged): void {
     this.attentionDeliveryChain = this.attentionDeliveryChain
       .then(() => this.deliverAttentionChanged(userId, payload))
-      .catch(() => undefined);
+      .catch((err) => {
+        this.logAttentionDeliveryFailure('unexpected', 1, 1, true, err);
+      });
   }
 
   private async deliverAttentionChanged(userId: string, payload: CodeAttentionChanged): Promise<void> {
     if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return;
     const db = this.protocolDb;
     const secret = this.protocolSecret;
-    const gate = await loadAttentionDeliveryGate(db, userId, secret);
+    let gate: Awaited<ReturnType<typeof loadAttentionDeliveryGate>> | undefined;
+    // 权限门查询临时失败时有界重试；耗尽后关闭该主人连接触发重连权威重取，不静默丢失也不无限重试。
+    for (let attempt = 1; attempt <= ATTENTION_DELIVERY_MAX_ATTEMPTS; attempt += 1) {
+      if (!this.canSend()) return;
+      try {
+        gate = await loadAttentionDeliveryGate(db, userId, secret);
+        break;
+      } catch (err) {
+        const exhausted = attempt === ATTENTION_DELIVERY_MAX_ATTEMPTS;
+        if (exhausted) {
+          const compensatedConnections = this.closeOwnerConnectionsForAttentionFailure(userId);
+          this.logAttentionDeliveryFailure(
+            'gate_query', attempt, ATTENTION_DELIVERY_MAX_ATTEMPTS, true, err, { compensatedConnections }
+          );
+          return;
+        }
+        this.logAttentionDeliveryFailure('gate_query', attempt, ATTENTION_DELIVERY_MAX_ATTEMPTS, false, err);
+        await waitAttentionDeliveryRetry(ATTENTION_DELIVERY_RETRY_DELAYS_MS[attempt - 1] ?? 50);
+      }
+    }
+    if (gate === undefined) return;
     if (!gate || !this.canSend()) return;
     const payloadEpoch = (payload as CodeAttentionChanged & { dataEpoch?: string }).dataEpoch;
     // 旧代/缺代或已被更新一代替换的失效信号不得送入当前连接。
@@ -174,7 +305,7 @@ export class ClientHub {
         dataEpoch: gate.dataEpoch,
         ...watermark,
       };
-      entry.socket.send(this.serializeEvent('code.attention.changed', framePayload));
+      this.sendAttentionChangeFrame(entry, this.serializeEvent('code.attention.changed', framePayload));
     }
   }
 
@@ -321,7 +452,7 @@ export function registerClientWsRoute(
   signingSecret: string,
   maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance
 ): void {
-  clientHub.attachProtocol(dbContext, signingSecret);
+  clientHub.attachProtocol(dbContext, signingSecret, app.log);
   app.get('/ws/client', { websocket: true }, (socket, req) => {
     if (maintenance && !maintenance.isAccepting()) {
       try {

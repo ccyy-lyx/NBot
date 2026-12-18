@@ -4,24 +4,22 @@
  * 同时维护逐来源顺序证据与恢复控制记录读取，供 S19 手动标读与后续 S20/S21 共用。
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import type { UserRole } from '@nbot/shared';
+import {
+  ATTENTION_WATERMARK_SERVICE,
+  ATTENTION_WATERMARK_TTL_SECONDS,
+  AttentionWatermarkSchema,
+  type AttentionWatermarkDto,
+  type AttentionWatermarkPayload,
+  type CodeAttentionProtocolContext,
+  type UserRole,
+} from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 
-/** 与 packages/shared/src/codeAttentionProtocol.ts 的共享契约保持一致（服务端构建不跨包 src 导入）。 */
-export const ATTENTION_PROTOCOL_SERVICE = 'nbot-hub';
-export const ATTENTION_WATERMARK_TTL_SECONDS = 600;
-export const ATTENTION_READ_CLIENT_UPGRADE = 'ATTENTION_READ_CLIENT_UPGRADE';
-export const ATTENTION_SESSION_UPGRADE = 'ATTENTION_SESSION_UPGRADE';
+// S19 协议服务直接复用 @nbot/shared 公共导出桶的常量/类型/Schema 作为单一事实源，
+// 服务端不再同值复制共享契约；仅保留服务端特有的签名前缀与时间戳校验。
+export type { AttentionWatermarkDto, AttentionWatermarkPayload };
 const WATERMARK_PREFIX = 'attn1';
-const DECIMAL_RE = /^(0|[1-9]\d{0,18})$/;
 const TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-
-export interface AttentionWatermarkDto {
-  watermark: string;
-  watermarkSignature: string;
-  watermarkSnapshotAt: string;
-  watermarkValidUntil: string;
-}
 
 export interface AttentionProtocolActor {
   subjectId: string;
@@ -30,10 +28,7 @@ export interface AttentionProtocolActor {
   tokenVersion: number;
 }
 
-export interface AttentionProtocolContext {
-  dataEpoch: string;
-  permissionGeneration: string;
-}
+export type AttentionProtocolContext = Pick<CodeAttentionProtocolContext, 'dataEpoch' | 'permissionGeneration'>;
 
 export interface AttentionWatermarkBinding {
   service?: string;
@@ -44,18 +39,6 @@ export interface AttentionWatermarkBinding {
   watermark: string;
   snapshotAt: string;
   validUntil: string;
-}
-
-interface WatermarkTokenPayload {
-  v: 1;
-  svc: string;
-  sub: string;
-  sid: string;
-  pg: string;
-  ep: string;
-  wm: string;
-  sat: string;
-  vu: string;
 }
 
 const signingSecrets = new WeakMap<DbContext, string>();
@@ -78,9 +61,9 @@ function signature(payloadB64: string, secret: string): string {
 
 /** 构造签名水位；导出以便测试构造错误服务/主体/权限/代等负例并验证验签。 */
 export function signAttentionWatermark(secret: string, binding: AttentionWatermarkBinding): string {
-  const payload: WatermarkTokenPayload = {
+  const payload: AttentionWatermarkPayload = {
     v: 1,
-    svc: binding.service ?? ATTENTION_PROTOCOL_SERVICE,
+    svc: binding.service ?? ATTENTION_WATERMARK_SERVICE,
     sub: binding.subjectId,
     sid: binding.sid,
     pg: binding.permissionGeneration,
@@ -121,10 +104,15 @@ export function verifyAttentionWatermark(
   nowMs: number = Date.now()
 ): boolean {
   if (!proof || typeof proof !== 'object') return false;
-  const { watermark, watermarkSignature, watermarkSnapshotAt, watermarkValidUntil } = proof;
-  if (typeof watermark !== 'string' || !DECIMAL_RE.test(watermark)) return false;
-  if (typeof watermarkSignature !== 'string' || watermarkSignature.length > 4096) return false;
-  if (typeof watermarkSnapshotAt !== 'string' || typeof watermarkValidUntil !== 'string') return false;
+  // 使用共享 Schema 校验字段形状与边界，避免服务端与客户端对水位格式理解分叉。
+  const shape = AttentionWatermarkSchema.safeParse({
+    watermark: proof.watermark,
+    watermarkSignature: proof.watermarkSignature,
+    watermarkSnapshotAt: proof.watermarkSnapshotAt,
+    watermarkValidUntil: proof.watermarkValidUntil,
+  });
+  if (!shape.success) return false;
+  const { watermark, watermarkSignature, watermarkSnapshotAt, watermarkValidUntil } = shape.data;
   if (watermark !== expected.watermark || watermarkSnapshotAt !== expected.snapshotAt || watermarkValidUntil !== expected.validUntil) {
     return false;
   }
@@ -135,11 +123,11 @@ export function verifyAttentionWatermark(
   if (parts.length !== 3 || parts[0] !== WATERMARK_PREFIX) return false;
   const [, payloadB64, sigB64] = parts as [string, string, string];
   if (!payloadB64 || !sigB64) return false;
-  let parsed: WatermarkTokenPayload;
+  let parsed: AttentionWatermarkPayload;
   try {
     const rawBytes = Buffer.from(payloadB64, 'base64url');
     if (rawBytes.toString('base64url') !== payloadB64) return false;
-    parsed = JSON.parse(rawBytes.toString('utf8')) as WatermarkTokenPayload;
+    parsed = JSON.parse(rawBytes.toString('utf8')) as AttentionWatermarkPayload;
   } catch {
     return false;
   }
@@ -148,7 +136,7 @@ export function verifyAttentionWatermark(
   const actualSig = Buffer.from(sigB64, 'base64url');
   if (actualSig.toString('base64url') !== sigB64 || expectedSig.length !== actualSig.length ||
       !timingSafeEqual(expectedSig, actualSig)) return false;
-  const service = expected.service ?? ATTENTION_PROTOCOL_SERVICE;
+  const service = expected.service ?? ATTENTION_WATERMARK_SERVICE;
   return parsed.svc === service && parsed.sub === expected.subjectId && parsed.sid === expected.sid &&
     parsed.pg === expected.permissionGeneration && parsed.ep === expected.dataEpoch &&
     parsed.wm === watermark && parsed.sat === watermarkSnapshotAt && parsed.vu === watermarkValidUntil &&

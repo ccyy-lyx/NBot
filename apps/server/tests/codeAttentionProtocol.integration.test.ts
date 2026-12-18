@@ -2,33 +2,30 @@ import { randomUUID } from 'node:crypto';
 import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
+import {
+  ATTENTION_PROTOCOL_ERRORS,
+  ATTENTION_WATERMARK_SERVICE,
+  ATTENTION_WATERMARK_TTL_SECONDS,
+  AttentionWatermarkSchema,
+  type AttentionWatermarkDto,
+  type CodeAttentionChangedWithProtocol,
+  type CodeAttentionProtocolContext,
+} from '@nbot/shared';
 import { createApp } from '../src/app.js';
 import { createDbContext } from '../src/db/index.js';
 import { signAccessToken } from '../src/services/authService.js';
 import { recordPendingAttention } from '../src/services/codeAttention.js';
 import {
-  ATTENTION_PROTOCOL_SERVICE,
-  ATTENTION_READ_CLIENT_UPGRADE,
-  ATTENTION_SESSION_UPGRADE,
   computePermissionGeneration,
   signAttentionWatermark,
   verifyAttentionWatermark,
 } from '../src/services/codeAttentionProtocol.js';
-import {
-  ATTENTION_WATERMARK_SERVICE,
-  ATTENTION_WATERMARK_TTL_SECONDS,
-  AttentionWatermarkSchema,
-} from '../../../packages/shared/src/codeAttentionProtocol.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
-type WatermarkProof = {
-  watermark: string;
-  watermarkSignature: string;
-  watermarkSnapshotAt: string;
-  watermarkValidUntil: string;
-};
+type WatermarkProof = AttentionWatermarkDto;
 
 type Frame = { type: string; payload?: Record<string, unknown> };
 type InjectResponse = {
@@ -72,7 +69,7 @@ function expectedBinding(actor: {
   subjectId: string; sid: string; permissionGeneration: string; dataEpoch: string;
 }, proof: WatermarkProof) {
   return {
-    service: ATTENTION_PROTOCOL_SERVICE,
+    service: ATTENTION_WATERMARK_SERVICE,
     subjectId: actor.subjectId,
     sid: actor.sid,
     permissionGeneration: actor.permissionGeneration,
@@ -92,9 +89,34 @@ async function waitForFrame(frames: Frame[], predicate: (frame: Frame) => boolea
   return found!;
 }
 
+function collectLogStream(): { stream: PassThrough; read: () => string } {
+  const stream = new PassThrough();
+  let text = '';
+  stream.on('data', (chunk: Buffer) => {
+    text += chunk.toString();
+  });
+  return { stream, read: () => text };
+}
+
+function parseCapturedLogs(raw: string): Array<Record<string, unknown>> {
+  return raw.split('\n').flatMap((line) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) return [];
+    try {
+      return [JSON.parse(trimmed) as Record<string, unknown>];
+    } catch {
+      return [];
+    }
+  });
+}
+
+function attentionDeliveryFailureLogs(raw: string): Array<Record<string, unknown>> {
+  return parseCapturedLogs(raw).filter((entry) => entry.event === 'code_attention_delivery_failed');
+}
+
 async function withProtocolFixture(
   run: (fixture: ProtocolFixture) => Promise<void>,
-  options: { databaseUrl?: string } = {}
+  options: { databaseUrl?: string; loggerStream?: NodeJS.WritableStream } = {}
 ) {
   const home = await mkdtemp(path.join(tmpdir(), 'nbot-attention-protocol-'));
   vi.stubEnv('NBOT_HOME', home);
@@ -104,7 +126,9 @@ async function withProtocolFixture(
     const jwtSecret = randomUUID();
     const databaseUrl = options.databaseUrl ?? await dispatchDatabaseUrl();
     bundle = await createApp({
-      databaseUrl, jwtSecret, workerToken: randomUUID(), masterKey: randomUUID(), logger: false,
+      databaseUrl, jwtSecret, workerToken: randomUUID(), masterKey: randomUUID(),
+      logger: Boolean(options.loggerStream),
+      ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}),
       enableBackupScheduler: false,
     });
     const address = (await bundle.app.listen({ host: '127.0.0.1', port: 0 })).replace(/^http/, 'ws');
@@ -189,6 +213,53 @@ async function withProtocolFixture(
   }
 }
 
+it('M2-BIZ-16 @nbot/shared 公共导出桶提供 S19 协议常量、类型与 Schema，服务端复用同一事实源', () => {
+  expect(ATTENTION_WATERMARK_SERVICE).toBe('nbot-hub');
+  expect(ATTENTION_WATERMARK_TTL_SECONDS).toBe(600);
+  expect(ATTENTION_PROTOCOL_ERRORS).toEqual({
+    ATTENTION_READ_CLIENT_UPGRADE: 'ATTENTION_READ_CLIENT_UPGRADE',
+    ATTENTION_SESSION_UPGRADE: 'ATTENTION_SESSION_UPGRADE',
+  });
+  const proof: AttentionWatermarkDto = {
+    watermark: '7',
+    watermarkSignature: 'attn1.payload.signatureplaceholder123456',
+    watermarkSnapshotAt: '2026-12-18T00:00:00.000Z',
+    watermarkValidUntil: '2026-12-18T00:10:00.000Z',
+  };
+  expect(AttentionWatermarkSchema.safeParse(proof).success).toBe(true);
+  expect(AttentionWatermarkSchema.safeParse({ ...proof, watermark: '07' }).success).toBe(false);
+  expect(AttentionWatermarkSchema.safeParse({ ...proof, watermarkSignature: 'short' }).success).toBe(false);
+  expect(AttentionWatermarkSchema.safeParse({ ...proof, unexpected: true }).success).toBe(false);
+  const context: CodeAttentionProtocolContext = {
+    dataEpoch: '00000000-0000-4000-8000-000000000000',
+    permissionGeneration: '1000001',
+    sid: '00000000-0000-4000-8000-000000000001',
+  };
+  // 服务端签发默认服务标识必须来自共享常量，避免服务端与共享契约分叉。
+  const signature = signAttentionWatermark('test-signing-secret', {
+    subjectId: 'owner-1', sid: context.sid, permissionGeneration: context.permissionGeneration,
+    dataEpoch: context.dataEpoch, watermark: proof.watermark,
+    snapshotAt: proof.watermarkSnapshotAt, validUntil: proof.watermarkValidUntil,
+  });
+  const payloadB64 = signature.split('.')[1]!;
+  const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as { svc: string };
+  expect(decoded.svc).toBe(ATTENTION_WATERMARK_SERVICE);
+  const signedProof = { ...proof, watermarkSignature: signature };
+  const expected = {
+    service: ATTENTION_WATERMARK_SERVICE, subjectId: 'owner-1', sid: context.sid,
+    permissionGeneration: context.permissionGeneration, dataEpoch: context.dataEpoch,
+    watermark: proof.watermark, snapshotAt: proof.watermarkSnapshotAt, validUntil: proof.watermarkValidUntil,
+  };
+  expect(verifyAttentionWatermark('test-signing-secret', expected, signedProof,
+    Date.parse(proof.watermarkSnapshotAt))).toBe(true);
+  expect(verifyAttentionWatermark('test-signing-secret', { ...expected, service: 'other-hub' }, signedProof,
+    Date.parse(proof.watermarkSnapshotAt))).toBe(false);
+  const frame: CodeAttentionChangedWithProtocol = {
+    revision: '7', affectedIds: [], refetchAll: true, dataEpoch: context.dataEpoch,
+  };
+  expect(frame.affectedIds).toEqual([]);
+});
+
 it('0055 空库迁移、0049→0054 旧行补当前代、二次迁移无变化且不回填顺序证据', async () => {
   const emptyDb = await createDbContext({ databaseUrl: await dispatchDatabaseUrl() });
   const upgradedDb = await createDbContext({ databaseUrl: await dispatchDatabaseUrl() });
@@ -256,7 +327,7 @@ it('0055 空库迁移、0049→0054 旧行补当前代、二次迁移无变化�
 }, 60_000);
 
 it('S19 握手/目录/同步/已显示页/变更/心跳均签发签名水位并识别篡改、过期与错上下文，后到水位不覆盖旧证', async () => {
-  expect(ATTENTION_WATERMARK_SERVICE).toBe(ATTENTION_PROTOCOL_SERVICE);
+  expect(ATTENTION_WATERMARK_SERVICE).toBe('nbot-hub');
   expect(ATTENTION_WATERMARK_TTL_SECONDS).toBe(600);
   await withProtocolFixture(async (f) => {
     const me = await f.request('GET', '/api/v1/auth/me', undefined, f.ownerToken);
@@ -273,10 +344,10 @@ it('S19 握手/目录/同步/已显示页/变更/心跳均签发签名水位并�
       watermark: meData.watermark, watermarkSignature: meData.watermarkSignature,
       watermarkSnapshotAt: meData.watermarkSnapshotAt, watermarkValidUntil: meData.watermarkValidUntil,
     };
-    const initialCtx = {
-      subjectId: f.ownerId, sid: meData.sid,
-      permissionGeneration: meData.permissionGeneration, dataEpoch: meData.dataEpoch,
+    const protocolContext: CodeAttentionProtocolContext = {
+      sid: meData.sid, permissionGeneration: meData.permissionGeneration, dataEpoch: meData.dataEpoch,
     };
+    const initialCtx = { subjectId: f.ownerId, ...protocolContext };
     expect(initialCtx.permissionGeneration).toBe(computePermissionGeneration('1', 1));
     expect(meData.watermark).toBe('0');
     expect(verifyAttentionWatermark(f.jwtSecret, expectedBinding(initialCtx, initialProof), initialProof)).toBe(true);
@@ -317,10 +388,10 @@ it('S19 握手/目录/同步/已显示页/变更/心跳均签发签名水位并�
     expect(legacyMe.json().error.code).toBe('UNAUTHORIZED');
     const legacyList = await f.request('GET', attentionUrl, undefined, legacyToken);
     expect(legacyList.statusCode).toBe(422);
-    expect(legacyList.json().error.code).toBe(ATTENTION_SESSION_UPGRADE);
+    expect(legacyList.json().error.code).toBe(ATTENTION_PROTOCOL_ERRORS.ATTENTION_SESSION_UPGRADE);
     const legacyRead = await f.request('PATCH', `${attentionUrl}/events`, { action: 'read', ids: [randomUUID()] }, legacyToken);
     expect(legacyRead.statusCode).toBe(422);
-    expect(legacyRead.json().error.code).toBe(ATTENTION_READ_CLIENT_UPGRADE);
+    expect(legacyRead.json().error.code).toBe(ATTENTION_PROTOCOL_ERRORS.ATTENTION_READ_CLIENT_UPGRADE);
 
     const { sessionId } = await f.seedSession();
     const eventA = await f.seedRecentEvent(sessionId, { occurredOffset: '90 seconds', sourceKey: 'proto:a' });
@@ -390,6 +461,8 @@ it('S19 握手/目录/同步/已显示页/变更/心跳均签发签名水位并�
     expect(change.payload?.affectedIds).toEqual([]);
     expect(change.payload?.refetchAll).toBe(true);
     expect(change.payload?.dataEpoch).toBe(meData.dataEpoch);
+    const protocolChange = change.payload as unknown as CodeAttentionChangedWithProtocol;
+    expect(protocolChange.affectedIds).toEqual([]);
     expect(AttentionWatermarkSchema.safeParse({ watermark: change.payload!.watermark, watermarkSignature: change.payload!.watermarkSignature, watermarkSnapshotAt: change.payload!.watermarkSnapshotAt, watermarkValidUntil: change.payload!.watermarkValidUntil }).success).toBe(true);
     const changeProof: WatermarkProof = {
       watermark: change.payload!.watermark as string,
@@ -587,7 +660,7 @@ it('S19 新版逐条手动标读只改目标；旧手动/自动 read 统一 422 
       for (const payload of legacyBodies) {
         const rejected = await f.request('PATCH', `${attentionUrl}/events`, payload, f.ownerToken);
         expect(rejected.statusCode).toBe(422);
-        expect(rejected.json().error.code).toBe(ATTENTION_READ_CLIENT_UPGRADE);
+        expect(rejected.json().error.code).toBe(ATTENTION_PROTOCOL_ERRORS.ATTENTION_READ_CLIENT_UPGRADE);
         expect(rejected.json().error.userMessage).toBe('请更新 NBot，或打开同一服务地址的新版网页标读');
         for (const id of payload.ids) expect(rejected.body).not.toContain(id);
       }
@@ -742,12 +815,13 @@ it('S19 旧实时帧字段齐全且仅当前代/权限连接可收到，家人/�
     const ownerWs = await f.connectWs(f.ownerToken);
     const connected = await waitForFrame(ownerWs.frames, (frame) => frame.type === 'ws.connected');
     expect(connected.payload?.watermark).toBeTruthy();
-    expect(verifyAttentionWatermark(f.jwtSecret, expectedBinding(ownerCtx, {
+    const connectedProof: WatermarkProof = {
       watermark: connected.payload!.watermark as string,
       watermarkSignature: connected.payload!.watermarkSignature as string,
       watermarkSnapshotAt: connected.payload!.watermarkSnapshotAt as string,
       watermarkValidUntil: connected.payload!.watermarkValidUntil as string,
-    }), connected.payload as WatermarkProof)).toBe(true);
+    };
+    expect(verifyAttentionWatermark(f.jwtSecret, expectedBinding(ownerCtx, connectedProof), connectedProof)).toBe(true);
     const familyWs = await f.connectWs(f.familyToken);
     expect(familyWs.frames.find((frame) => frame.type === 'ws.connected')?.payload?.watermark).toBeUndefined();
     const legacyToken = signAccessToken({ sub: f.ownerId, role: 'owner', tv: 1 }, f.jwtSecret);
@@ -866,3 +940,238 @@ it('S19 旧实时帧字段齐全且仅当前代/权限连接可收到，家人/�
     expect(recentEvent).toBeTruthy();
   });
 }, 90_000);
+
+it('M2-ENG-15 权限门查询临时失败有界重试后送达正常帧，脱敏日志不泄露令牌且家人/旧令牌仍零帧', async () => {
+  const captured = collectLogStream();
+  await withProtocolFixture(async (f) => {
+    const { sessionId } = await f.seedSession();
+    await f.seedRecentEvent(sessionId, { sourceKey: 'fault:gate:transient', occurredOffset: '60 seconds' });
+    const me = (await f.request('GET', '/api/v1/auth/me', undefined, f.ownerToken)).json().data;
+    const ownerWs = await f.connectWs(f.ownerToken);
+    const familyWs = await f.connectWs(f.familyToken);
+    const legacyToken = signAccessToken({ sub: f.ownerId, role: 'owner', tv: 1 }, f.jwtSecret);
+    const legacyWs = await f.connectWs(legacyToken);
+
+    const originalQuery = f.bundle.dbContext.query.bind(f.bundle.dbContext);
+    let gateQueryCalls = 0;
+    const spy = vi.spyOn(f.bundle.dbContext, 'query').mockImplementation((async <T extends Record<string, unknown>>(
+      sqlText: string, params?: unknown[]
+    ) => {
+      if (sqlText.includes("FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'")) {
+        gateQueryCalls += 1;
+        if (gateQueryCalls <= 2) {
+          throw new Error('gate transient failure token=Bearer secret-gate-token-9f3a');
+        }
+      }
+      return originalQuery<T>(sqlText, params);
+    }) as typeof f.bundle.dbContext.query);
+    try {
+      const change = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+      expect(change.statusCode).toBe(200);
+      const revision = change.json().data.revision as string;
+      const frame = await waitForFrame(ownerWs.frames, (item) =>
+        item.type === 'code.attention.changed' && item.payload?.revision === revision);
+      const proof: WatermarkProof = {
+        watermark: frame.payload!.watermark as string,
+        watermarkSignature: frame.payload!.watermarkSignature as string,
+        watermarkSnapshotAt: frame.payload!.watermarkSnapshotAt as string,
+        watermarkValidUntil: frame.payload!.watermarkValidUntil as string,
+      };
+      expect(AttentionWatermarkSchema.safeParse(proof).success).toBe(true);
+      expect(verifyAttentionWatermark(f.jwtSecret, expectedBinding({
+        subjectId: f.ownerId, sid: me.sid, permissionGeneration: me.permissionGeneration, dataEpoch: me.dataEpoch,
+      }, proof), proof)).toBe(true);
+      expect(gateQueryCalls).toBe(3);
+      await vi.waitFor(() => {
+        expect(attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'gate_query'))
+          .toHaveLength(2);
+      }, { timeout: 3000, interval: 20 });
+      const failureLogs = attentionDeliveryFailureLogs(captured.read());
+      expect(failureLogs.map((entry) => entry.attempt)).toEqual([1, 2]);
+      expect(failureLogs.every((entry) => entry.exhausted === false)).toBe(true);
+      for (const entry of failureLogs) {
+        expect(entry).not.toHaveProperty('err');
+        expect(entry).not.toHaveProperty('message');
+        expect(entry).not.toHaveProperty('stack');
+        expect(entry).not.toHaveProperty('payload');
+        expect(entry).not.toHaveProperty('token');
+      }
+      expect(captured.read()).not.toContain('secret-gate-token-9f3a');
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(familyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+      expect(legacyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  }, { loggerStream: captured.stream });
+}, 60_000);
+
+it('M2-ENG-15 权限门持续失败在有限次数后记录脱敏日志并关闭连接，重连重取取得最新状态', async () => {
+  const captured = collectLogStream();
+  await withProtocolFixture(async (f) => {
+    const { sessionId } = await f.seedSession();
+    await f.seedRecentEvent(sessionId, { sourceKey: 'fault:gate:persistent', occurredOffset: '60 seconds' });
+    const me = (await f.request('GET', '/api/v1/auth/me', undefined, f.ownerToken)).json().data;
+    const ownerWs = await f.connectWs(f.ownerToken);
+    const familyWs = await f.connectWs(f.familyToken);
+
+    const originalQuery = f.bundle.dbContext.query.bind(f.bundle.dbContext);
+    let failGate = true;
+    let gateQueryCalls = 0;
+    const spy = vi.spyOn(f.bundle.dbContext, 'query').mockImplementation((async <T extends Record<string, unknown>>(
+      sqlText: string, params?: unknown[]
+    ) => {
+      if (sqlText.includes("FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'")) {
+        gateQueryCalls += 1;
+        if (failGate) {
+          throw new Error('gate persistent failure token=Bearer secret-gate-token-8c1d');
+        }
+      }
+      return originalQuery<T>(sqlText, params);
+    }) as typeof f.bundle.dbContext.query);
+    try {
+      let closeInfo: { code: number; reason: string } | undefined;
+      const closed = new Promise<void>((resolve) => {
+        ownerWs.ws.once('close', (code, reason) => {
+          closeInfo = { code, reason: reason.toString() };
+          resolve();
+        });
+      });
+      const change = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+      expect(change.statusCode).toBe(200);
+      const revision = change.json().data.revision as string;
+      await closed;
+      expect(closeInfo).toEqual({ code: 1011, reason: 'ATTENTION_DELIVERY_FAILED' });
+      expect(gateQueryCalls).toBe(3);
+      await vi.waitFor(() => {
+        expect(attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'gate_query'))
+          .toHaveLength(3);
+      }, { timeout: 3000, interval: 20 });
+      const failureLogs = attentionDeliveryFailureLogs(captured.read());
+      expect(failureLogs.map((entry) => entry.attempt)).toEqual([1, 2, 3]);
+      expect(failureLogs.map((entry) => entry.exhausted)).toEqual([false, false, true]);
+      expect(failureLogs[2]?.compensatedConnections).toBe(1);
+      expect(captured.read()).not.toContain('secret-gate-token-8c1d');
+      expect(familyWs.ws.readyState).toBe(1);
+      expect(familyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+      expect(ownerWs.frames.filter(({ type }) => type === 'code.attention.changed')).toEqual([]);
+
+      // 模拟客户端重连后按 ws.connected 触发权威重取，拿到已提交的最新版本。
+      failGate = false;
+      const reconnected = await f.connectWs(f.ownerToken);
+      expect(reconnected.frames.find((frame) => frame.type === 'ws.connected')).toBeDefined();
+      const refetched = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
+      expect(refetched.statusCode).toBe(200);
+      expect(refetched.json().data.revision).toBe(revision);
+
+      const nextChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: false }, f.ownerToken);
+      expect(nextChange.statusCode).toBe(200);
+      const nextRevision = nextChange.json().data.revision as string;
+      const nextFrame = await waitForFrame(reconnected.frames, (frame) =>
+        frame.type === 'code.attention.changed' && frame.payload?.revision === nextRevision);
+      expect(nextFrame.payload?.dataEpoch).toBe(me.dataEpoch);
+    } finally {
+      spy.mockRestore();
+    }
+  }, { loggerStream: captured.stream });
+}, 60_000);
+
+it('M2-ENG-15 socket 同步抛错与回调失败均记录脱敏日志并关闭连接，重连重取后恢复正常帧', async () => {
+  const captured = collectLogStream();
+  await withProtocolFixture(async (f) => {
+    const { sessionId } = await f.seedSession();
+    await f.seedRecentEvent(sessionId, { sourceKey: 'fault:send', occurredOffset: '60 seconds' });
+    const ownerWs = await f.connectWs(f.ownerToken);
+    const findOwnerServerSocket = () => {
+      const hub = f.bundle.clientHub as unknown as {
+        connections: Set<{ userId: string; role: string; socket: WebSocket }>;
+      };
+      const entry = [...hub.connections].find((item) =>
+        item.userId === f.ownerId && item.role === 'owner' && item.socket.readyState === 1);
+      expect(entry).toBeDefined();
+      return entry!.socket;
+    };
+
+    // 第一次：send 同步抛错，不能静默丢失或阻塞后续投递，应关闭连接触发客户端重连重取。
+    const syncFailure = new Error('socket send sync failure Bearer secret-send-token-7b2c');
+    const firstSocket = findOwnerServerSocket() as unknown as {
+      send: (data: string, cb?: (err?: Error) => void) => void;
+    };
+    firstSocket.send = () => {
+      throw syncFailure;
+    };
+    let firstClose: { code: number; reason: string } | undefined;
+    const firstClosed = new Promise<void>((resolve) => {
+      ownerWs.ws.once('close', (code, reason) => {
+        firstClose = { code, reason: reason.toString() };
+        resolve();
+      });
+    });
+    const firstChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+    expect(firstChange.statusCode).toBe(200);
+    const firstRevision = firstChange.json().data.revision as string;
+    await firstClosed;
+    expect(firstClose).toEqual({ code: 1011, reason: 'ATTENTION_DELIVERY_FAILED' });
+    await vi.waitFor(() => {
+      expect(attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'socket_send'))
+        .toHaveLength(1);
+    }, { timeout: 3000, interval: 20 });
+    const firstFailures = attentionDeliveryFailureLogs(captured.read());
+    expect(firstFailures[0]).toMatchObject({
+      event: 'code_attention_delivery_failed', stage: 'socket_send', attempt: 1, maxAttempts: 1,
+      exhausted: true, compensated: true, errorName: 'Error', errorCode: 'UNKNOWN',
+    });
+    expect(captured.read()).not.toContain('secret-send-token-7b2c');
+
+    const secondWs = await f.connectWs(f.ownerToken);
+    expect(secondWs.frames.find((frame) => frame.type === 'ws.connected')).toBeDefined();
+    const refetchedAfterSync = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
+    expect(refetchedAfterSync.json().data.revision).toBe(firstRevision);
+
+    // 第二次：send 回调报错，同样脱敏记录并关闭连接补偿；重连重取后正常帧恢复。
+    const callbackFailure = new Error('socket send callback failure token=secret-send-token-8d4e');
+    const secondSocket = findOwnerServerSocket() as unknown as {
+      send: (data: string, cb?: (err?: Error) => void) => void;
+    };
+    secondSocket.send = (_data, cb) => {
+      queueMicrotask(() => cb?.(callbackFailure));
+    };
+    let secondClose: { code: number; reason: string } | undefined;
+    const secondClosed = new Promise<void>((resolve) => {
+      secondWs.ws.once('close', (code, reason) => {
+        secondClose = { code, reason: reason.toString() };
+        resolve();
+      });
+    });
+    const secondChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: false }, f.ownerToken);
+    expect(secondChange.statusCode).toBe(200);
+    const secondRevision = secondChange.json().data.revision as string;
+    await secondClosed;
+    expect(secondClose).toEqual({ code: 1011, reason: 'ATTENTION_DELIVERY_FAILED' });
+    await vi.waitFor(() => {
+      expect(attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'socket_send'))
+        .toHaveLength(2);
+    }, { timeout: 3000, interval: 20 });
+    const secondFailures = attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'socket_send');
+    expect(secondFailures[1]).toMatchObject({
+      stage: 'socket_send', attempt: 1, maxAttempts: 1, exhausted: true, compensated: true,
+    });
+    expect(captured.read()).not.toContain('secret-send-token-8d4e');
+
+    const thirdWs = await f.connectWs(f.ownerToken);
+    const refetchedAfterCallback = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
+    expect(refetchedAfterCallback.json().data.revision).toBe(secondRevision);
+    const normalChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+    expect(normalChange.statusCode).toBe(200);
+    const normalRevision = normalChange.json().data.revision as string;
+    const normalFrame = await waitForFrame(thirdWs.frames, (frame) =>
+      frame.type === 'code.attention.changed' && frame.payload?.revision === normalRevision);
+    expect(normalFrame.payload?.affectedIds).toEqual([]);
+    expect(AttentionWatermarkSchema.safeParse({
+      watermark: normalFrame.payload!.watermark,
+      watermarkSignature: normalFrame.payload!.watermarkSignature,
+      watermarkSnapshotAt: normalFrame.payload!.watermarkSnapshotAt,
+      watermarkValidUntil: normalFrame.payload!.watermarkValidUntil,
+    }).success).toBe(true);
+  }, { loggerStream: captured.stream });
+}, 60_000);
