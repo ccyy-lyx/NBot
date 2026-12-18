@@ -200,6 +200,14 @@ function selection(dialog: ReturnType<typeof within>, group: string, label: stri
   return within(dialog.getByRole('group', { name: group })).getByRole('checkbox', { name: label });
 }
 
+function expectAlertText(message: string): HTMLElement {
+  const text = screen.getByText(message, { exact: true });
+  const alert = text.closest<HTMLElement>('[role="alert"]');
+  expect(alert).not.toBeNull();
+  expect(alert).toHaveTextContent(message);
+  return alert!;
+}
+
 async function submit(content: string) {
   fireEvent.change(screen.getByRole('textbox', { name: '消息输入框' }), { target: { value: content } });
   await userEvent.click(screen.getByRole('button', { name: '发送消息' }));
@@ -371,7 +379,8 @@ it('未知送达不调用取消接口且提示先对账', async () => {
     workerAckAt: now, runId: 'uncertain-run', createdAt: now, contextDelivery: receipt });
   await selectSession(first);
   await userEvent.click(await screen.findByRole('button', { name: '删除排队任务 未知送达任务' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent('请先核对送达状态');
+  expectAlertText('部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。');
+  expectAlertText('排队任务发送失败：任务尚未确认可以取消，请先核对送达状态，暂不能重新提交');
   expect(app.records.filter((r) => r.method === 'DELETE')).toHaveLength(0);
   expect(app.queue).toHaveLength(1);
 });
@@ -387,7 +396,8 @@ it('服务端无法证明阻断任务未送达时拒绝取消和重提', async (
     ? json({ deletedId: 'unproven-queue', deleted: false, status: 'queued', error: null }) : undefined;
   await selectSession(first);
   await userEvent.click(await screen.findByRole('button', { name: '删除排队任务 缺少证明任务' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent('未确认取消');
+  expectAlertText('部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。');
+  expectAlertText('排队任务发送失败：任务未确认取消，请先核对送达状态，暂不能重新提交');
   expect(app.queue).toHaveLength(1);
   const dialog = await openContext();
   expect(dialog.queryByRole('button', { name: '按当前选择重新排队' })).toBeNull();
@@ -489,11 +499,19 @@ it('直发预检阻断保留文字和本次勾选，且没有送达凭证', asyn
     ? failure(409, 'CONTEXT_EXCLUSION_UNSUPPORTED', '当前运行方式还无法应用排除') : undefined;
   await userEvent.keyboard('{Escape}');
   await submit('等可排除后再发送');
-  expect(await screen.findByText('当前运行方式还无法应用排除')).toBeVisible();
+  const message = '当前运行方式还无法应用排除';
+  const copies = screen.getAllByText(message, { exact: true });
+  expect(copies).toHaveLength(2);
+  const inlinePrompt = copies.find((item) => item.closest('[role="alert"]'));
+  const toastStatus = copies.find((item) => item.closest('[role="status"]'));
+  expect(inlinePrompt?.closest('[role="alert"]')).toHaveTextContent(message);
+  expect(toastStatus?.closest('[role="status"]')).toHaveTextContent(message);
   expect(screen.getByRole('textbox', { name: '消息输入框' })).toHaveValue('等可排除后再发送');
   dialog = await openContext();
   expect(selection(dialog, 'wf-review', '本次不注入')).toBeChecked();
   expect(dialog.queryByText('已送达')).toBeNull();
+  expect(await dialog.findByText('暂无送达记录')).toBeVisible();
+  expect(app.records.filter((record) => record.resource === 'messages' && record.method === 'POST')).toHaveLength(1);
 });
 
 // 即使会话上一次使用 NBot 工作流，自由对话这条任务也没有 NBot 附加项。

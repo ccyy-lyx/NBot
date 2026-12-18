@@ -22,6 +22,14 @@ const workspace = {
   activeSessionCount: 2,
   createdAt: now,
 };
+
+function expectAlertText(message: string): HTMLElement {
+  const text = screen.getByText(message, { exact: true });
+  const alert = text.closest<HTMLElement>('[role="alert"]');
+  expect(alert).not.toBeNull();
+  expect(alert).toHaveTextContent(message);
+  return alert!;
+}
 const agents = Object.fromEntries(
   ['codex', 'claude', 'cursor', 'workbuddy', 'agy', 'dsh', 'opencode'].map((id) => [
     id,
@@ -292,7 +300,8 @@ describe('agy 队列事件与 App 联动', () => {
         String(url).endsWith('/sessions/session-a/send-queue?clientMsgId=review%2Cfixture')
       )).toBe(true);
       expect(screen.queryByText('等待回执任务')).not.toBeInTheDocument();
-      expect(screen.getByRole('alert')).toHaveTextContent(/^排队任务发送失败：等待回执超时$/);
+      expectAlertText('部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。');
+      expectAlertText('排队任务发送失败：等待回执超时');
     });
   });
 
@@ -315,7 +324,8 @@ describe('agy 队列事件与 App 联动', () => {
 
     expect(screen.queryByText('将被级联取消的追问')).not.toBeInTheDocument();
     expect(screen.getByText('其他排队项')).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent(/^排队任务发送失败：父会话已停止$/);
+    expectAlertText('部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。');
+    expectAlertText('排队任务发送失败：父会话已停止');
     expect(vi.mocked(fetch).mock.calls.filter(([url]) => isQueueRead(url, 'session-a'))).toHaveLength(queueReads);
   });
 
