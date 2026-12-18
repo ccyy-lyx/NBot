@@ -102,6 +102,8 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   const requests: URL[] = [];
   const sourceRequests: URL[] = [];
   const codeRequests: URL[] = [];
+  const messageRequests: URL[] = [];
+  let getMessage: ((url: URL) => Response | Promise<Response> | undefined) | undefined;
   const sessions = [approval, question].map((item) => ({
     id: item.sessionId, title: `原会话 ${item.title}`, projectId: 'project', agentId: 'codex',
     status: 'idle', createdAt: occurredAt, updatedAt: occurredAt,
@@ -160,6 +162,12 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
       const override = getSource?.(url);
       if (override) return override;
     }
+    if (url.pathname.includes('/api/v1/code/sessions/') && url.pathname.endsWith('/messages') && (init?.method ?? 'GET') !== 'POST') {
+      messageRequests.push(url);
+      const override = getMessage?.(url);
+      if (override) return override;
+      return json({ items: [] });
+    }
     if (url.pathname.includes('/api/v1/code/sessions/') && url.pathname.endsWith('/messages') && init?.method === 'POST') {
       codeRequests.push(url);
       const override = getCode?.(url, init);
@@ -185,7 +193,7 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   const tree = <AuthProvider initialSession={auth()} disableAutoWs={!autoWsOnline}><Bridge /><AppContent initialPath={initialPath} /></AuthProvider>;
   render(strict ? <StrictMode>{tree}</StrictMode> : tree);
   return {
-    writes, requests, sourceRequests, codeRequests,
+    writes, requests, sourceRequests, codeRequests, messageRequests,
     update(next: CodeAttentionListDto, notifyPeers = true) {
       snapshot = next;
       if (notifyPeers) act(() => notify({ type: 'code.attention.changed', timestamp: occurredAt,
@@ -194,6 +202,7 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     useResponses(handler: typeof getAttention) { getAttention = handler; },
     useSourceResponses(handler: typeof getSource) { getSource = handler; },
     useCodeResponses(handler: typeof getCode) { getCode = handler; },
+    useMessageResponses(handler: typeof getMessage) { getMessage = handler; },
     emit(event: WsEvent) { act(() => notify(event)); },
     switchTo(next: UserSummary) { act(() => switchUser(auth(next))); },
     renewOwnerSession() { act(() => switchUser({ ...auth(), accessToken: 'test-owner-renewed' })); },
@@ -1782,4 +1791,166 @@ it('does not mark an unread history approval even after its read-only source car
   expect(await screen.findByRole('article', { name: '历史审批（只读）' })).toBeInTheDocument();
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
   expect(app.writes).toEqual([]);
+});
+
+// M2-BIZ-15：目标会话消息历史未成功读取前不得标读；成功后才按冻结访问确认，且不收集点击后新增来源。
+async function waitForInitialCodeMessages(app: ReturnType<typeof setup>) {
+  await waitFor(() => expect(app.messageRequests.length).toBeGreaterThan(0));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 15)); });
+}
+
+it('waits for target session messages before marking a frozen recent dynamic read', async () => {
+  const clicked = ordinaryAttentionEvent('failed', { id: 'msg-pending-clicked', title: '等待消息的失败动态' });
+  const other = ordinaryAttentionEvent('failed', { id: 'msg-pending-other', sessionId: question.sessionId, title: '其他会话失败动态' });
+  const app = setup(recentAttentionSnapshot([clicked, other]));
+  const held: Array<(response: Response) => void> = [];
+  app.useMessageResponses((url) => url.pathname.endsWith('/messages')
+    ? new Promise<Response>((resolve) => { held.push(resolve); }) : undefined);
+  const dialog = await openInbox();
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^等待消息的失败动态/ }));
+  await waitFor(() => expect(held.length).toBeGreaterThan(0));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  expect(app.writes).toEqual([]);
+  const later = ordinaryAttentionEvent('failed', { id: 'msg-pending-later', title: '点击后新增失败' });
+  app.update(recentAttentionSnapshot([clicked, later, other], '9007199254740993'), false);
+  await act(async () => { for (const release of held) release(json({ items: [] })); });
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [clicked.id] }]));
+});
+
+it.each([500, 403, 404] as const)('writes nothing when target session messages return %s', async (status) => {
+  const event = ordinaryAttentionEvent('failed', { id: `msg-fail-${status}`, title: `消息失败${status}动态` });
+  const app = setup(recentAttentionSnapshot([event]));
+  const dialog = await openInbox();
+  await waitForInitialCodeMessages(app);
+  const code = status === 500 ? 'INTERNAL_ERROR' : status === 403 ? 'FORBIDDEN' : 'NOT_FOUND';
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? error(code, status) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: new RegExp(`^${event.title}`) }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(app.writes).toEqual([]);
+  const expected = status === 403 ? /无访问权限/ : status === 404
+    ? /目标会话不存在或已无法访问/ : /暂时无法读取目标会话消息/;
+  expect(await screen.findByText(expected)).toBeInTheDocument();
+  const again = await openInbox();
+  const row = (await within(again).findByRole('button', { name: new RegExp(`^${event.title}`) })).closest('li')!;
+  expect(within(row).getByText(/未读/)).toBeInTheDocument();
+  expect(within(row).getByRole('button', { name: '标为已读' })).toBeInTheDocument();
+  expect(app.writes).toEqual([]);
+});
+
+it('keeps the draft and unread reminder when target session messages fail', async () => {
+  const first = ordinaryAttentionEvent('failed', { id: 'msg-draft-open', title: '先打开的失败动态' });
+  const app = setup(recentAttentionSnapshot([first]), '/chat', undefined, undefined, false, undefined, true);
+  const dialog = await openInbox();
+  await waitForInitialCodeMessages(app);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^先打开的失败动态/ }));
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [first.id] }]));
+  const input = await screen.findByPlaceholderText(/直接输入开发任务/);
+  fireEvent.change(input, { target: { value: '未发送的草稿' } });
+  const failed = ordinaryAttentionEvent('failed', { id: 'msg-fail-draft', title: '保留草稿的失败动态' });
+  app.update(recentAttentionSnapshot([{ ...first, readAt: occurredAt }, failed], '9007199254740993'), false);
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? error('INTERNAL_ERROR', 500) : undefined);
+  const inbox = await openInbox();
+  fireEvent.click(await within(inbox).findByRole('button', { name: /^保留草稿的失败动态/ }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(app.writes).toEqual([{ action: 'read', ids: [first.id] }]);
+  expect(await screen.findByText(/暂时无法读取目标会话消息/)).toBeInTheDocument();
+  expect(screen.getByPlaceholderText(/直接输入开发任务/)).toHaveValue('未发送的草稿');
+  const again = await openInbox();
+  const row = (await within(again).findByRole('button', { name: /^保留草稿的失败动态/ })).closest('li')!;
+  expect(within(row).getByText(/未读/)).toBeInTheDocument();
+  expect(app.writes).toEqual([{ action: 'read', ids: [first.id] }]);
+});
+
+it('marks read when the target session message history succeeds with no messages', async () => {
+  const event = ordinaryAttentionEvent('root_completed', { id: 'msg-empty-success', title: '空会话完成动态' });
+  const app = setup(recentAttentionSnapshot([event]));
+  const dialog = await openInbox();
+  await waitForInitialCodeMessages(app);
+  const beforeClick = app.messageRequests.length;
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? json({ items: [] }) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^空会话完成动态/ }));
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [event.id] }]));
+  expect(app.messageRequests.length).toBeGreaterThan(beforeClick);
+  expect(screen.queryByText(/无法读取目标会话消息|暂时无法读取目标会话消息/)).toBeNull();
+});
+
+it('discards pending target messages when another session visit starts', async () => {
+  const first = ordinaryAttentionEvent('failed', { id: 'msg-switch-first', title: '先打开的失败动态' });
+  const second = ordinaryAttentionEvent('disconnected', { id: 'msg-switch-second', sessionId: question.sessionId, title: '切换后的断线动态' });
+  const app = setup(recentAttentionSnapshot([first, second]));
+  const dialog = await openInbox();
+  await waitForInitialCodeMessages(app);
+  const held = new Map<string, (response: Response) => void>();
+  app.useMessageResponses((url) => {
+    const sessionId = url.pathname.split('/')[5] ?? '';
+    if (url.pathname.endsWith('/messages')) return new Promise<Response>((resolve) => { held.set(sessionId, resolve); });
+    return undefined;
+  });
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^先打开的失败动态/ }));
+  await waitFor(() => expect(held.has(approval.sessionId)).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  const again = await openInbox();
+  fireEvent.click(await within(again).findByRole('button', { name: /^切换后的断线动态/ }));
+  await waitFor(() => expect(held.has(question.sessionId)).toBe(true));
+  await act(async () => { held.get(approval.sessionId)?.(json({ items: [] })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.writes).toEqual([]);
+  await act(async () => { held.get(question.sessionId)?.(json({ items: [] })); });
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [second.id] }]));
+});
+
+it('discards pending target messages after navigating away from code', async () => {
+  const event = ordinaryAttentionEvent('failed', { id: 'msg-navigate-away', title: '离开导航的失败动态' });
+  const app = setup(recentAttentionSnapshot([event]));
+  const dialog = await openInbox();
+  await waitForInitialCodeMessages(app);
+  const held: Array<(response: Response) => void> = [];
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? new Promise<Response>((resolve) => { held.push(resolve); }) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^离开导航的失败动态/ }));
+  await waitFor(() => expect(held.length).toBeGreaterThan(0));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  await act(async () => {
+    window.history.pushState({}, '', '/chat');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await act(async () => { for (const release of held) release(json({ items: [] })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.writes).toEqual([]);
+});
+
+it('discards pending target messages after the owner session is renewed', async () => {
+  const event = ordinaryAttentionEvent('failed', { id: 'msg-renewed', title: '续期中的失败动态' });
+  const app = setup(recentAttentionSnapshot([event]));
+  const dialog = await openInbox();
+  await waitForInitialCodeMessages(app);
+  const held: Array<(response: Response) => void> = [];
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? new Promise<Response>((resolve) => { held.push(resolve); }) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^续期中的失败动态/ }));
+  await waitFor(() => expect(held.length).toBeGreaterThan(0));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.writes).toEqual([]);
+  app.renewOwnerSession();
+  await act(async () => { for (const release of held) release(json({ items: [] })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.writes).toEqual([]);
+});
+
+it('still waits for the exact approval source and session messages before marking read', async () => {
+  const app = setup(withPending([approval]));
+  const dialog = await openInbox();
+  await waitForInitialCodeMessages(app);
+  const held: Array<(response: Response) => void> = [];
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? new Promise<Response>((resolve) => { held.push(resolve); }) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  expect(await screen.findByText(/原审批卡的命令/)).toBeInTheDocument();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.writes).toEqual([]);
+  await act(async () => { for (const release of held) release(json({ items: [] })); });
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
 });

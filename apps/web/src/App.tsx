@@ -128,6 +128,26 @@ class MissingSourceCardClassError extends Error {
   }
 }
 
+type CodeMessageLoadState = Readonly<{
+  sessionId: string;
+  viewVersion: number;
+  navigationVersion: number;
+  identityGeneration: number;
+  status: 'loading' | 'ready' | 'failed';
+  message: string | null;
+}>;
+
+/** M2-BIZ-15：目标会话消息历史失败要明确告知，不把失败伪装成空会话，也不写标读。 */
+function codeMessageFailureText(error: unknown): string {
+  if (error instanceof ApiClientError && error.status === 403) {
+    return '无权读取目标会话消息，未标记为已读。请检查账号与会话权限后重试。';
+  }
+  if (error instanceof ApiClientError && error.status === 404) {
+    return '目标会话不存在或已无法访问，未标记为已读。';
+  }
+  return '暂时无法读取目标会话消息，未标记为已读。请检查网络后重新进入会话。';
+}
+
 
 interface AppRouterProps {
   initialPath?: string;
@@ -387,6 +407,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const [codeMessagesBySession, setCodeMessagesBySession] = useState<
     Record<string, CodeMessageDto[]>
   >({});
+  const [codeMessageLoad, setCodeMessageLoad] = useState<CodeMessageLoadState | null>(null);
+  const codeMessageLoadRef = useRef<CodeMessageLoadState | null>(null);
+  const codeMessageRequestRef = useRef(0);
+  const applyCodeMessageLoad = useCallback((next: CodeMessageLoadState | null) => {
+    codeMessageLoadRef.current = next;
+    setCodeMessageLoad(next);
+  }, []);
   // 异步放弃响应应使用刚加载完成的消息，而不是点击时的旧闭包。
   const codeMessagesBySessionRef = useRef(codeMessagesBySession);
   codeMessagesBySessionRef.current = codeMessagesBySession;
@@ -2293,23 +2320,63 @@ export function AppContent({ initialPath }: AppRouterProps) {
     showToast,
   ]);
 
-  // 主人切换 Code 会话时加载历史消息、持久事件与未决提问（离线同样可读）
+  // M2-BIZ-15：目标会话消息历史成功结果绑定当前账号代际、会话与导航代；同一导航内的访问复用结果，
+  // 失败后新访问才重试；切换会话/离开导航/撤权即使旧响应成功也不能确认标读。
+  useEffect(() => {
+    if (!userId || !isOwnerRole || !activeCodeSessionId || codeDraftOpen) {
+      codeMessageRequestRef.current += 1;
+      applyCodeMessageLoad(null);
+      return;
+    }
+    const sessionId = activeCodeSessionId;
+    const identity = api.captureRequestIdentity();
+    const viewVersion = codeViewRef.current.version;
+    const navigationVersion = attentionNavigation.current;
+    if (!identity || identity.generation !== authGeneration) {
+      codeMessageRequestRef.current += 1;
+      applyCodeMessageLoad(null);
+      return;
+    }
+    const current = codeMessageLoadRef.current;
+    const sameLoad = current !== null && current.sessionId === sessionId &&
+      current.viewVersion === viewVersion && current.navigationVersion === navigationVersion &&
+      current.identityGeneration === identity.generation;
+    // 正在读取或已有成功结果时，同一导航代内的自动访问复用同一次读取；新点击/切换/续期必须重新绑定。
+    if (sameLoad && current.status !== 'failed') return;
+    const request = ++codeMessageRequestRef.current;
+    applyCodeMessageLoad({
+      sessionId, viewVersion, navigationVersion, identityGeneration: identity.generation, status: 'loading', message: null,
+    });
+    const stillCurrent = () => codeMessageRequestRef.current === request && api.isRequestIdentityCurrent(identity) &&
+      codeViewRef.current.version === viewVersion && attentionNavigation.current === navigationVersion;
+    api
+      .listCodeMessages(sessionId)
+      .then((res) => {
+        if (!stillCurrent()) return;
+        // 200 但不含数组不是成功空会话，按失败处理，避免把坏响应当空历史放行标读。
+        if (!Array.isArray(res?.items)) throw new Error('目标会话消息历史响应无效');
+        const items = res.items;
+        setCodeMessagesBySession((prev) => ({ ...prev, [sessionId]: items }));
+        applyCodeMessageLoad({
+          sessionId, viewVersion, navigationVersion, identityGeneration: identity.generation, status: 'ready', message: null,
+        });
+      })
+      .catch((error) => {
+        if (!stillCurrent()) return;
+        applyCodeMessageLoad({
+          sessionId, viewVersion, navigationVersion, identityGeneration: identity.generation,
+          status: 'failed', message: codeMessageFailureText(error),
+        });
+      });
+  }, [api, userId, isOwnerRole, activeCodeSessionId, codeDraftOpen, attentionVisit, pathname, authGeneration, applyCodeMessageLoad]);
+
+  // 主人切换 Code 会话时加载持久事件与未决提问（离线同样可读）
   useEffect(() => {
     if (!userId || !isOwnerRole || !activeCodeSessionId) return;
     let active = true;
     const sessionId = activeCodeSessionId;
     const recoveryVersion = (codeRecoveryVersionRef.current[sessionId] ?? 0) + 1;
     codeRecoveryVersionRef.current[sessionId] = recoveryVersion;
-    api
-      .listCodeMessages(sessionId)
-      .then((res) => {
-        if (!active) return;
-        setCodeMessagesBySession((prev) => ({
-          ...prev,
-          [sessionId]: Array.isArray(res?.items) ? res.items : [],
-        }));
-      })
-      .catch(() => undefined);
     api
       .listCodeSessionEvents(sessionId, 0, 500)
       .then((replay) => {
@@ -4067,6 +4134,23 @@ export function AppContent({ initialPath }: AppRouterProps) {
             if (!previous[sid]) return previous;
             return { ...previous, [sid]: previous[sid].filter((item) => item.id !== id) };
           });
+          const currentVisit = attentionVisit && attentionVisit.sessionId === sid && attentionVisit.ownerId === userId &&
+            api.isRequestIdentityCurrent(attentionVisit.identity) ? attentionVisit : null;
+          const currentIdentity = api.captureRequestIdentity();
+          const historyMatchesVisit = Boolean(currentVisit && currentIdentity && codeMessageLoad &&
+            codeMessageLoad.sessionId === sid && codeMessageLoad.viewVersion === codeViewRef.current.version &&
+            codeMessageLoad.navigationVersion === attentionNavigation.current &&
+            codeMessageLoad.identityGeneration === currentIdentity.generation &&
+            currentIdentity.generation === authGeneration &&
+            currentVisit.identity.generation === currentIdentity.generation &&
+            currentVisit.identity.token === currentIdentity.token);
+          const attentionHistoryStatus: 'pending' | 'ready' | 'failed' = historyMatchesVisit && codeMessageLoad
+            ? codeMessageLoad.status === 'loading' ? 'pending' : codeMessageLoad.status : 'pending';
+          const attentionHistoryWarning = historyMatchesVisit && codeMessageLoad?.status === 'failed'
+            ? codeMessageLoad.message : null;
+          const attentionWarning = (codeAttention.visitWarning && attentionVisit &&
+            codeAttention.visitWarning.visitId === attentionVisit.id && codeAttention.visitWarning.sessionId === sid
+            ? codeAttention.visitWarning.message : null) ?? attentionHistoryWarning;
 
           return wrapOwnerBanner(
             <CodeWorkbench
@@ -4089,8 +4173,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }))}
               attentionTarget={attentionTarget}
               attentionVisit={attentionVisit}
-              attentionWarning={codeAttention.visitWarning && attentionVisit && codeAttention.visitWarning.visitId === attentionVisit.id &&
-                codeAttention.visitWarning.sessionId === sid ? codeAttention.visitWarning.message : null}
+              attentionWarning={attentionWarning}
+              attentionHistoryStatus={attentionHistoryStatus}
               onViewAttentionSession={codeAttention.markSessionRead}
               onOpenAttentionInbox={() => setCodeInboxOwner(user.id)}
               onRetryAttentionVisit={codeAttention.denied ? undefined : () => enterAttentionVisit(sid)}
