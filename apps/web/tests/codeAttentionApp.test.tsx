@@ -1512,3 +1512,274 @@ it('refreshes source cards after a server PENDING_QUESTION conflict', async () =
   expect(app.server.state()).toMatchObject({ pendingApprovals: 0, pendingQuestions: 1,
     session: { status: 'running', activeRunId: s18Ids.run } });
 });
+
+// M2-BIZ-14：普通近期动态没有原卡和 sourceId，点击后按冻结访问确认读态，不再等待审批/提问原卡。
+type OrdinaryAttentionKind = 'failed' | 'disconnected' | 'aborted' | 'root_completed';
+
+function ordinaryAttentionEvent(
+  kind: OrdinaryAttentionKind,
+  overrides: Partial<CodeAttentionEventDto> = {},
+): CodeAttentionEventDto {
+  const titles: Record<OrdinaryAttentionKind, string> = {
+    failed: '运行失败', disconnected: '连接中断', aborted: '已中止', root_completed: '任务完成',
+  };
+  return {
+    id: `dynamic-${kind}`, sessionId: approval.sessionId, kind, title: titles[kind],
+    sourceId: null, occurredAt, readAt: null, ignoredAt: null, ...overrides,
+  };
+}
+
+function recentAttentionGroup(item: CodeAttentionEventDto): CodeAttentionGroupDto {
+  return {
+    id: item.id, sessionId: item.sessionId, kind: item.kind as CodeAttentionGroupDto['kind'],
+    firstAt: item.occurredAt, lastAt: item.occurredAt, sourceCount: 1,
+    unreadCount: item.readAt || item.ignoredAt ? 0 : 1, items: [item], cursor: null,
+  };
+}
+
+function recentAttentionSnapshot(events: CodeAttentionEventDto[], revision = '9007199254740992'): CodeAttentionListDto {
+  return {
+    revision, quiet: false,
+    counts: {
+      unreadCount: events.filter((item) => !item.readAt && !item.ignoredAt).length,
+      pendingCount: 0, ignoredPendingCount: 0,
+    },
+    pending: [], recent: events.map(recentAttentionGroup), ignored: [], nextCursor: null,
+  };
+}
+
+/** 仅在测试替身内按真实契约保留 ignored_at，只让 read 增加 read_at 并推进版本。 */
+function bindLocalAttentionResponses(app: ReturnType<typeof setup>, initial: CodeAttentionListDto) {
+  let snapshot = initial;
+  app.useResponses((url) => {
+    if (url.pathname === '/api/v1/code/attention/events') {
+      const body = app.writes[app.writes.length - 1] as { action: string; ids: string[] };
+      const revision = String(BigInt(snapshot.revision) + 1n);
+      const markRead = (item: CodeAttentionEventDto) => body.action === 'read' && body.ids.includes(item.id) && !item.readAt
+        ? { ...item, readAt: occurredAt } : item;
+      snapshot = {
+        ...snapshot, revision,
+        pending: snapshot.pending.map(markRead),
+        recent: snapshot.recent.map((group) => ({ ...group, items: group.items.map(markRead) })),
+        ignored: snapshot.ignored.map(markRead),
+      };
+      return json({ revision: snapshot.revision, counts: snapshot.counts, changedIds: body.ids });
+    }
+    if (url.pathname === '/api/v1/code/attention/counts') return json(snapshot);
+    if (url.pathname === '/api/v1/code/attention') {
+      const sessionId = url.searchParams.get('sessionId');
+      return json({
+        ...snapshot,
+        pending: snapshot.pending.filter((item) => !sessionId || item.sessionId === sessionId),
+        recent: snapshot.recent.filter((group) => !sessionId || group.sessionId === sessionId),
+        ignored: snapshot.ignored.filter((item) => !sessionId || item.sessionId === sessionId),
+      });
+    }
+    return undefined;
+  });
+  return { current: () => snapshot };
+}
+
+it.each(['failed', 'disconnected', 'aborted', 'root_completed'] as const)(
+  'marks a recent %s dynamic read after its session opens without waiting for a source card',
+  async (kind) => {
+    const event = ordinaryAttentionEvent(kind, { id: `recent-${kind}`, title: `最近动态-${kind}` });
+    const other = ordinaryAttentionEvent(kind, {
+      id: `other-${kind}`, sessionId: question.sessionId, title: `其他会话-${kind}`,
+    });
+    const app = setup(recentAttentionSnapshot([event, other]));
+    const dialog = await openInbox();
+    const held: Array<(response: Response) => void> = [];
+    app.useSourceResponses((url) => {
+      if (url.pathname === '/api/v1/code/approvals') return new Promise<Response>((resolve) => { held.push(resolve); });
+      if (url.pathname.endsWith('/questions')) return new Promise<Response>((resolve) => { held.push(resolve); });
+      return undefined;
+    });
+    fireEvent.click(await within(dialog).findByRole('button', { name: new RegExp(`^最近动态-${kind}`) }));
+    await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [event.id] }]));
+    expect(held.length).toBeGreaterThan(0);
+    await act(async () => { for (const release of held) release(json({ items: [] })); });
+    expect(app.writes).toEqual([{ action: 'read', ids: [event.id] }]);
+  },
+);
+
+it('keeps a recent dynamic visit frozen when newer same-session and other-session events arrive', async () => {
+  const clicked = ordinaryAttentionEvent('failed', { id: 'frozen-clicked', title: '点击的失败动态' });
+  const other = ordinaryAttentionEvent('failed', {
+    id: 'frozen-other', sessionId: question.sessionId, title: '其他会话失败动态',
+  });
+  const initial = recentAttentionSnapshot([clicked, other]);
+  const app = setup(initial);
+  const dialog = await openInbox();
+  let release!: (response: Response) => void;
+  app.useResponses((url) => url.pathname === '/api/v1/code/attention' &&
+    url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
+    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^点击的失败动态/ }));
+  await waitFor(() => expect(release).toBeTypeOf('function'));
+  const later = ordinaryAttentionEvent('failed', { id: 'frozen-later', title: '点击后新失败' });
+  const newer = recentAttentionSnapshot([clicked, later, other], '9007199254740993');
+  app.update(newer, false);
+  app.useResponses(undefined);
+  await act(async () => release(json(newer)));
+  await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
+  expect(app.writes).toEqual([{ action: 'read', ids: [clicked.id] }]);
+});
+
+it('marks only the explicitly opened ignored dynamic read and keeps its ignored state', async () => {
+  const ignored = ordinaryAttentionEvent('disconnected', {
+    id: 'ignored-dynamic', title: '已忽略断线动态', ignoredAt: occurredAt,
+  });
+  const sibling = ordinaryAttentionEvent('failed', {
+    id: 'ignored-sibling', title: '同会话另一已忽略', ignoredAt: occurredAt,
+  });
+  const initial: CodeAttentionListDto = {
+    revision: '9007199254740992', quiet: false,
+    counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 },
+    pending: [], recent: [], ignored: [ignored, sibling], nextCursor: null,
+  };
+  const app = setup(initial);
+  const dialog = await openInbox();
+  fireEvent.click(within(dialog).getByRole('button', { name: '已忽略' }));
+  const local = bindLocalAttentionResponses(app, initial);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^已忽略断线动态/ }));
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [ignored.id] }]));
+  expect(local.current().ignored.find((item) => item.id === ignored.id)).toMatchObject({
+    readAt: occurredAt, ignoredAt: occurredAt,
+  });
+  expect(local.current().ignored.find((item) => item.id === sibling.id)?.readAt).toBeNull();
+  const again = await openInbox();
+  fireEvent.click(within(again).getByRole('button', { name: '已忽略' }));
+  const ignoredRow = (await within(again).findByRole('button', { name: /^已忽略断线动态/ })).closest('li')!;
+  expect(within(ignoredRow).getByRole('button', { name: /^已忽略断线动态/ })).toHaveTextContent('已读');
+  expect(within(ignoredRow).getByRole('button', { name: '撤销忽略' })).toBeInTheDocument();
+  expect(within(ignoredRow).queryByRole('button', { name: '标为已读' })).toBeNull();
+  const siblingRow = (await within(again).findByRole('button', { name: /^同会话另一已忽略/ })).closest('li')!;
+  expect(within(siblingRow).getByRole('button', { name: /^同会话另一已忽略/ })).toHaveTextContent('未读');
+  fireEvent.click(within(again).getByRole('button', { name: '收件箱' }));
+  expect(within(again).getByText('没有待处理事项')).toBeInTheDocument();
+  expect(within(again).getByText('没有最近动态')).toBeInTheDocument();
+  expect(within(again).getByText('0 条待处理')).toBeInTheDocument();
+  expect(app.writes).toEqual([{ action: 'read', ids: [ignored.id] }]);
+});
+
+it('keeps an ignored pending approval as pending while confirming only that opened item', async () => {
+  const ignored = { ...approval, id: 'ignored-approval-event', ignoredAt: occurredAt };
+  const initial: CodeAttentionListDto = {
+    revision: '9007199254740992', quiet: false,
+    counts: { unreadCount: 0, pendingCount: 1, ignoredPendingCount: 1 },
+    pending: [], recent: [], ignored: [ignored], nextCursor: null,
+  };
+  const app = setup(initial);
+  const dialog = await openInbox();
+  fireEvent.click(within(dialog).getByRole('button', { name: '已忽略' }));
+  bindLocalAttentionResponses(app, initial);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  expect(await screen.findByText(/原审批卡的命令/)).toBeInTheDocument();
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [ignored.id] }]));
+  const again = await openInbox();
+  fireEvent.click(within(again).getByRole('button', { name: '已忽略' }));
+  const row = (await within(again).findByRole('button', { name: /^待审批/ })).closest('li')!;
+  expect(within(row).getByRole('button', { name: /^待审批/ })).toHaveTextContent('已读 · 仍待处理');
+  expect(within(row).getByRole('button', { name: '撤销忽略' })).toBeInTheDocument();
+  expect(within(again).getByText('0 条未读')).toBeInTheDocument();
+  expect(within(again).getByText('1 条待处理（1 条已忽略）')).toBeInTheDocument();
+  fireEvent.click(within(again).getByRole('button', { name: '收件箱' }));
+  expect(within(again).getByText('没有待处理事项')).toBeInTheDocument();
+  expect(app.writes).toEqual([{ action: 'read', ids: [ignored.id] }]);
+});
+
+it('writes nothing when the target session for a recent dynamic cannot be opened', async () => {
+  const event = ordinaryAttentionEvent('failed', { id: 'cannot-open', title: '打不开的失败动态' });
+  const app = setup(recentAttentionSnapshot([event]));
+  app.useSourceResponses((url) => url.pathname.endsWith('/lineage')
+    ? error('INTERNAL_ERROR', 500) : undefined);
+  const dialog = await openInbox();
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^打不开的失败动态/ }));
+  expect(await screen.findByText('无法打开原会话')).toBeInTheDocument();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.writes).toEqual([]);
+});
+
+it('writes nothing and warns when the target session list read fails for a recent dynamic', async () => {
+  const event = ordinaryAttentionEvent('failed', { id: 'read-failed', title: '读取失败的动态' });
+  const app = setup(recentAttentionSnapshot([event]));
+  const dialog = await openInbox();
+  app.useResponses((url) => url.pathname === '/api/v1/code/attention' &&
+    url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
+    ? error('INTERNAL_ERROR', 500) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^读取失败的动态/ }));
+  expect(await screen.findByText(/部分事项.*未能/)).toBeInTheDocument();
+  expect(app.writes).toEqual([]);
+});
+
+it('writes nothing when reading the session list is forbidden for a recent dynamic', async () => {
+  const event = ordinaryAttentionEvent('disconnected', { id: 'forbidden-dynamic', title: '无权读取的动态' });
+  const app = setup(recentAttentionSnapshot([event]));
+  const dialog = await openInbox();
+  app.useResponses((url) => url.pathname === '/api/v1/code/attention' &&
+    url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
+    ? error('FORBIDDEN', 403) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^无权读取的动态/ }));
+  expect(await screen.findByText(/无权查看这些事项/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /打开「需要你」/ })).toBeNull();
+  expect(app.writes).toEqual([]);
+});
+
+it('writes nothing when the target session becomes unavailable during a recent dynamic visit', async () => {
+  const event = ordinaryAttentionEvent('root_completed', { id: 'gone-dynamic', title: '会话已撤权动态' });
+  const app = setup(recentAttentionSnapshot([event]));
+  const dialog = await openInbox();
+  app.useResponses((url) => url.pathname === '/api/v1/code/attention' &&
+    url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
+    ? error('NOT_FOUND', 404) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^会话已撤权动态/ }));
+  expect(await screen.findByText(/部分事项.*未能/)).toBeInTheDocument();
+  expect(app.writes).toEqual([]);
+});
+
+it.each(['approval', 'question'] as const)(
+  'still waits for the exact %s source classification before marking it read',
+  async (kind) => {
+    const target = kind === 'approval' ? approval : question;
+    const held: Array<{ path: string; release: (response: Response) => void }> = [];
+    const sourcePath = kind === 'approval' ? '/api/v1/code/approvals'
+      : `/api/v1/code/sessions/${question.sessionId}/questions`;
+    const app = setup(withPending([target]), '/chat', undefined, (url) => {
+      if (url.pathname !== sourcePath) return undefined;
+      return new Promise<Response>((resolve) => { held.push({ path: url.pathname, release: resolve }); });
+    });
+    const dialog = await openInbox();
+    const beforeClick = held.length;
+    fireEvent.click(await within(dialog).findByRole('button', {
+      name: kind === 'approval' ? /^待审批/ : /^待回答/,
+    }));
+    await waitFor(() => expect(held.length).toBeGreaterThan(beforeClick));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+    expect(app.writes).toEqual([]);
+    const card = kind === 'approval'
+      ? { id: target.sourceId, codeSessionId: target.sessionId, workerReqId: 'test-worker',
+          actionType: 'terminal_exec', commandText: '原审批卡的命令', status: 'pending',
+          createdAt: occurredAt, cardClass: 'active' }
+      : { id: target.sourceId, codeSessionId: target.sessionId, reqId: 'test-request', title: '原提问卡',
+          questions: [], status: 'pending', createdAt: occurredAt, cardClass: 'active' };
+    await act(async () => {
+      for (const item of held) item.release(json({ items: item.path === sourcePath ? [card] : [] }));
+    });
+    await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [target.id] }]));
+  },
+);
+
+it('does not mark an unread history approval even after its read-only source card loads', async () => {
+  const historyCard = { id: approval.sourceId, codeSessionId: approval.sessionId, workerReqId: 'test-worker',
+    actionType: 'terminal_exec', commandText: '历史审批原卡', status: 'approved', decidedAt: occurredAt,
+    createdAt: occurredAt, cardClass: 'history' };
+  const app = setup(withPending([approval]));
+  app.useSourceResponses((url) => url.pathname === '/api/v1/code/approvals'
+    ? json({ items: [historyCard] }) : undefined);
+  const dialog = await openInbox();
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  expect(await screen.findByRole('article', { name: '历史审批（只读）' })).toBeInTheDocument();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.writes).toEqual([]);
+});

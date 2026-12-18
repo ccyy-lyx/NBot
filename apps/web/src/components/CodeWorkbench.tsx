@@ -62,17 +62,19 @@ export function CodeWorkbench({
   const question = selected?.kind === 'question'
     ? threadProps.questions?.find((item) => item.id === selected.sourceId) : undefined;
   const sourceReady = Boolean(approval || question);
+  // 只有审批/提问需要等待精确原卡和服务端分类；普通近期动态没有原卡，目标会话可读后即可确认冻结访问。
+  const requiresSourceCard = attentionVisit?.selected?.kind === 'approval' || attentionVisit?.selected?.kind === 'question';
   const approvalIndex = approval && approval.scope !== 'outside'
     ? threadProps.approvals.filter((item) => item.codeSessionId === sessionId && item.scope === 'outside').length : 0;
 
   useEffect(() => {
     if (!sessionId || !onViewAttentionSession || attentionVisit?.sessionId !== sessionId) return;
-    // 先等精确原卡分类到位；历史卡只读，不能因为打开它而自动标读。
-    if (attentionVisit.selected && !sourceReady) return;
-    if (attentionVisit.selected && (approval?.cardClass === 'history' || question?.cardClass === 'history')) return;
+    // 审批/提问先等精确原卡分类到位；历史卡只读，不能因为打开它而自动标读。
+    if (requiresSourceCard && !sourceReady) return;
+    if (requiresSourceCard && (approval?.cardClass === 'history' || question?.cardClass === 'history')) return;
     // 只确认已冻结的访问；重复挂载不会重新采集点击后的数据。
     void onViewAttentionSession(attentionVisit);
-  }, [sessionId, attentionVisit, onViewAttentionSession, sourceReady, approval?.cardClass, question?.cardClass]);
+  }, [sessionId, attentionVisit, onViewAttentionSession, requiresSourceCard, sourceReady, approval?.cardClass, question?.cardClass]);
 
   useEffect(() => {
     if (!sourceReady || !sessionId) return;
