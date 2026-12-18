@@ -300,6 +300,7 @@ function mergeProjectionWriteHints(hints: ProjectionWriteHint[]): ProjectionWrit
   if (active.length === 1 && active[0]!.kind === 'recent_append') return active[0]!;
   const spans: PartitionChangeSpan[] = [];
   let recomputeExpiry = false;
+  let keepExpiredValidUntil = false;
   let nowText: string | undefined;
   let settlementOnly = true;
   const candidateDeadlines: string[] = [];
@@ -307,6 +308,7 @@ function mergeProjectionWriteHints(hints: ProjectionWriteHint[]): ProjectionWrit
     if (hint.kind === 'partitions') {
       spans.push(...hint.spans);
       if (hint.recomputeExpiry) recomputeExpiry = true;
+      if (hint.keepExpiredValidUntil) keepExpiredValidUntil = true;
       if (!nowText && hint.nowText) nowText = hint.nowText;
       if (hint.candidateDeadlines) candidateDeadlines.push(...hint.candidateDeadlines);
       if (hint.settlementOnly !== true) settlementOnly = false;
@@ -323,6 +325,7 @@ function mergeProjectionWriteHints(hints: ProjectionWriteHint[]): ProjectionWrit
     kind: 'partitions',
     spans: mergePartitionSpans(spans),
     recomputeExpiry,
+    ...(keepExpiredValidUntil ? { keepExpiredValidUntil: true } : {}),
     ...(nowText ? { nowText } : {}),
     ...(candidateDeadlines.length ? { candidateDeadlines } : {}),
     ...(settlementOnly && spans.length ? { settlementOnly: true } : {}),
@@ -993,7 +996,8 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
     } else if (recent.spans.length > MAX_INCREMENTAL_PARTITIONS) {
       hint = { kind: 'dirty' };
     } else {
-      // 本批只结清选中会话；若账号仍有窗外的未结清近期来源，保留脏标交给下一次读取统一收口。
+      // 本批只重算本批已结清来源的受影响分区，不把整账号标脏。
+      // 若账号仍有窗外未结清来源，保留已过期截止点（不提前清脏），下一次真实读取按已知剩余分区增量收口。
       const [leftover] = await tx.query<{ leftover: boolean }>(
         `SELECT EXISTS (
            SELECT 1 FROM code_attention_events e
@@ -1001,14 +1005,13 @@ async function reconcileSessionsBatch(tx: DbTx, rawSessionIds: string[]): Promis
              AND e.occurred_at <= NOW() - ${ATTENTION_WINDOW_SQL}
          ) AS leftover`, [ownerId]
       );
-      hint = leftover?.leftover
-        ? { kind: 'dirty' }
-        : {
-            kind: 'partitions',
-            spans: mergePartitionSpans(recent.spans),
-            recomputeExpiry: true,
-            ...(recent.settlementOnly ? { settlementOnly: true } : {}),
-          };
+      hint = {
+        kind: 'partitions',
+        spans: mergePartitionSpans(recent.spans),
+        recomputeExpiry: true,
+        ...(leftover?.leftover ? { keepExpiredValidUntil: true } : {}),
+        ...(recent.settlementOnly ? { settlementOnly: true } : {}),
+      };
     }
     changes.push(await advanceRevisionNoBatch(tx, ownerId, ids, true, hint, { settleExpiry: false }));
   }

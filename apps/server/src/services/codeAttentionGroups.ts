@@ -86,6 +86,8 @@ export type ProjectionWriteHint =
       kind: 'partitions';
       spans: PartitionChangeSpan[];
       recomputeExpiry: boolean;
+      /** 跨批对账仍有窗外未结清来源时保留已过期截止点，让下一次真实读取按已知剩余分区增量收口。 */
+      keepExpiredValidUntil?: boolean;
       nowText?: string;
       candidateDeadlines?: string[];
       /** 仅结清/归档既有来源且只处理已存在分组的分区；没有旧组的分区无需重写，避免历史空分区逐项写查询。 */
@@ -897,10 +899,10 @@ async function applyPartitionHintToCleanMeta(
   let newUnread = BigInt(meta.recentUnreadCount) + deltaUnread;
   if (newUnread < 0n) newUnread = 0n;
   let validUntilText = meta.validUntilText;
-  if (hint.recomputeExpiry) {
+  if (hint.recomputeExpiry && !hint.keepExpiredValidUntil) {
     const summary = await computeOwnerValidUntil(tx, ownerId, nowText);
     validUntilText = summary.validUntilText;
-  } else if (hint.candidateDeadlines?.length) {
+  } else if (!hint.keepExpiredValidUntil && hint.candidateDeadlines?.length) {
     const [deadline] = await tx.query<{ deadline_text: string | null }>(
       `SELECT ${attentionUtcTimestampText('MIN(x)')} AS deadline_text FROM unnest($1::timestamptz[]) AS x`,
       [hint.candidateDeadlines]

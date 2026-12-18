@@ -2169,6 +2169,269 @@ it('S15 初态一：后台定时对账先结清到期 A，HTTP 读取同版且�
   }, { clockIso: s15BaseIso() });
 }, 60_000);
 
+it('S15/M2-BIZ-01 后台对账跨 20/21 会话批界：两条同刻到期只重算两个分区，无关组行保持且无残留脏标', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const base = await clock.read();
+    const [times] = await f.db.query<{ expired_at: string; live_at: string; expires_at: string }>(
+      `SELECT ($1::timestamptz - INTERVAL '168 hours' + INTERVAL '2 seconds')::text AS expired_at,
+          ($1::timestamptz - INTERVAL '600 seconds')::text AS live_at,
+          ($1::timestamptz + INTERVAL '2 seconds')::text AS expires_at`,
+      [base]
+    );
+    const seeds: S15SeedEvent[] = [];
+    for (let index = 1; index <= 21; index += 1) {
+      const sessionId = s15SessionUuid(index);
+      seeds.push({
+        sessionId,
+        eventId: randomUUID(),
+        sourceKey: `s15-cross-batch:${index}`,
+        occurredAt: index === 1 || index === 21 ? times!.expired_at : times!.live_at,
+      });
+    }
+    await seedS15RecentEvents(f, seeds);
+    const aEvent = seeds[0]!.eventId;
+    const bEvent = seeds[20]!.eventId;
+    const liveEvents = seeds.slice(1, 20);
+    const initial = await f.snapshot('?limit=100');
+    expect(initial.counts).toEqual({ unreadCount: 21, pendingCount: 0, ignoredPendingCount: 0 });
+    const metaBefore = await attentionMetaRow(f);
+    expect(metaBefore).toMatchObject({ dirty: false, recent_unread_count: '21' });
+    const groupsBefore = await attentionGroupRows(f);
+    expect(groupsBefore).toHaveLength(21);
+    const unrelatedBefore = groupsBefore.filter((row) => row.id !== aEvent && row.id !== bEvent);
+    expect(unrelatedBefore).toHaveLength(19);
+    const liveDeadlineText = await eventDeadlineText(f, liveEvents[0]!.eventId);
+    const owner = await f.client();
+
+    // 真实后台对账按同一服务实例分次推进：每批最多 20 个会话，A 在第 1 批、B 落在第 21 个会话。
+    const service = new CodeAttentionService(
+      f.db, f.bundle.clientHub,
+      (sessionId, work) => withCodeSessionDispatch(f.db, sessionId, work),
+    );
+    const reconcileBatch = () => (service as unknown as {
+      reconcile(options?: { maxSessions?: number }): Promise<void>;
+    }).reconcile({ maxSessions: 20 });
+
+    await clock.set(times!.expires_at);
+    await reconcileBatch();
+    // 第 1 批只清 A 分区；只剩 B 窗外来源时保持脏标之外的真实过期截止点，下一次读取仍会按剩余分区收口。
+    const metaMid = await attentionMetaRow(f);
+    expect(metaMid).toMatchObject({
+      source_revision: (BigInt(initial.revision) + 1n).toString(),
+      generation: metaBefore.generation,
+      dirty: false,
+      recent_unread_count: '20',
+      valid_until_text: times!.expires_at,
+    });
+    expect(metaMid.valid_until_text).toBe(times!.expires_at);
+    expect(await attentionEventStates(f, [aEvent])).toEqual([
+      expect.objectContaining({ settled_reason: 'expired' }),
+    ]);
+    expect(await attentionEventStates(f, [bEvent])).toEqual([
+      expect.objectContaining({ settled_reason: null }),
+    ]);
+
+    await reconcileBatch();
+    const expectedRevision = (BigInt(initial.revision) + 2n).toString();
+    await vi.waitFor(() => {
+      expect(owner.frames).toContainEqual(expect.objectContaining({
+        type: 'code.attention.changed',
+        payload: { revision: expectedRevision, affectedIds: [], refetchAll: true },
+      }));
+    }, { timeout: 5000 });
+
+    // 清理结束即应无脏标：A/B 两个到期分区被移除，19 个无关组行（含 xmin/generation）原样保留。
+    const metaAfterReconcile = await attentionMetaRow(f);
+    expect(metaAfterReconcile).toMatchObject({
+      source_revision: expectedRevision,
+      generation: metaBefore.generation,
+      dirty: false,
+      recent_unread_count: '19',
+      valid_until_text: liveDeadlineText,
+    });
+    const groupsAfterReconcile = await attentionGroupRows(f);
+    expect(groupsAfterReconcile).toEqual(unrelatedBefore);
+    const [aState] = await attentionEventStates(f, [aEvent]);
+    const [bState] = await attentionEventStates(f, [bEvent]);
+    expect(aState).toMatchObject({ settled_reason: 'expired' });
+    expect(aState!.settled_at_text).not.toBeNull();
+    expect(bState).toMatchObject({ settled_reason: 'expired' });
+    expect(bState!.settled_at_text).not.toBeNull();
+
+    // 下一次真实读取直接复用干净投影，不触发全账号重建、不推进版本、不改写无关组。
+    const afterRead = await f.snapshot('?limit=100');
+    expect(afterRead.revision).toBe(expectedRevision);
+    expect(afterRead.counts).toEqual({ unreadCount: 19, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(afterRead.recent.map(({ id }) => id).sort()).toEqual(
+      liveEvents.map(({ eventId }) => eventId).sort()
+    );
+    expect(await attentionGroupRows(f)).toEqual(unrelatedBefore);
+    expect(await attentionMetaRow(f)).toEqual(metaAfterReconcile);
+    console.log('[S15][CROSS-BATCH]', JSON.stringify({
+      sessions: 21, batchSize: 20, initialRevision: initial.revision,
+      midRevision: metaMid.source_revision, midValidUntil: metaMid.valid_until_text,
+      finalRevision: afterRead.revision, generation: metaAfterReconcile.generation,
+      dirty: metaAfterReconcile.dirty, unreadBefore: 21, unreadAfter: afterRead.counts.unreadCount,
+      unrelatedGroups: unrelatedBefore.length,
+      unrelatedSample: unrelatedBefore[0] ? {
+        generation: unrelatedBefore[0].generation, xmin: unrelatedBefore[0].xmin,
+      } : null,
+      expiredEventIds: [aEvent, bEvent],
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15/M2-BIZ-01 跨批中间首读：剩余到期分区由真实读取按已知分区增量收口', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const base = await clock.read();
+    const [times] = await f.db.query<{ expired_at: string; live_at: string; expires_at: string }>(
+      `SELECT ($1::timestamptz - INTERVAL '168 hours' + INTERVAL '2 seconds')::text AS expired_at,
+          ($1::timestamptz - INTERVAL '600 seconds')::text AS live_at,
+          ($1::timestamptz + INTERVAL '2 seconds')::text AS expires_at`,
+      [base]
+    );
+    const seeds: S15SeedEvent[] = [];
+    for (let index = 1; index <= 21; index += 1) {
+      seeds.push({
+        sessionId: s15SessionUuid(index),
+        eventId: randomUUID(),
+        sourceKey: `s15-cross-mid-read:${index}`,
+        occurredAt: index === 1 || index === 21 ? times!.expired_at : times!.live_at,
+      });
+    }
+    await seedS15RecentEvents(f, seeds);
+    const aEvent = seeds[0]!.eventId;
+    const bEvent = seeds[20]!.eventId;
+    const liveEvents = seeds.slice(1, 20);
+    const initial = await f.snapshot('?limit=100');
+    expect(initial.counts.unreadCount).toBe(21);
+    const metaBefore = await attentionMetaRow(f);
+    const groupsBefore = await attentionGroupRows(f);
+    const unrelatedBefore = groupsBefore.filter((row) => row.id !== aEvent && row.id !== bEvent);
+    expect(unrelatedBefore).toHaveLength(19);
+    const liveDeadlineText = await eventDeadlineText(f, liveEvents[0]!.eventId);
+    const service = new CodeAttentionService(
+      f.db, f.bundle.clientHub,
+      (sessionId, work) => withCodeSessionDispatch(f.db, sessionId, work),
+    );
+    await clock.set(times!.expires_at);
+    await (service as unknown as {
+      reconcile(options?: { maxSessions?: number }): Promise<void>;
+    }).reconcile({ maxSessions: 20 });
+
+    const metaMid = await attentionMetaRow(f);
+    expect(metaMid).toMatchObject({
+      source_revision: (BigInt(initial.revision) + 1n).toString(),
+      generation: metaBefore.generation,
+      dirty: false,
+      recent_unread_count: '20',
+      valid_until_text: times!.expires_at,
+    });
+    const groupsMid = await attentionGroupRows(f);
+    expect(groupsMid).toHaveLength(20);
+    expect(groupsMid.filter((row) => row.id !== bEvent)).toEqual(unrelatedBefore);
+
+    // 真实首读看到旧过期截止点后按剩余到期分区 B 增量收口，不重建全账号、不改写无关组。
+    const firstRead = await f.snapshot('?limit=100');
+    const expectedRevision = (BigInt(initial.revision) + 2n).toString();
+    expect(firstRead.revision).toBe(expectedRevision);
+    expect(firstRead.counts).toEqual({ unreadCount: 19, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(firstRead.recent.map(({ id }) => id).sort()).toEqual(
+      liveEvents.map(({ eventId }) => eventId).sort()
+    );
+    const metaAfterRead = await attentionMetaRow(f);
+    expect(metaAfterRead).toMatchObject({
+      source_revision: expectedRevision,
+      generation: metaBefore.generation,
+      dirty: false,
+      recent_unread_count: '19',
+      valid_until_text: liveDeadlineText,
+    });
+    expect(await attentionGroupRows(f)).toEqual(unrelatedBefore);
+    expect(await attentionEventStates(f, [bEvent])).toEqual([
+      expect.objectContaining({ settled_reason: 'expired' }),
+    ]);
+    const secondRead = await f.snapshot('?limit=100');
+    expect(secondRead.revision).toBe(expectedRevision);
+    expect(await attentionMetaRow(f)).toEqual(metaAfterRead);
+    console.log('[S15][CROSS-BATCH-MID-READ]', JSON.stringify({
+      sessions: 21, initialRevision: initial.revision, midRevision: metaMid.source_revision,
+      midValidUntil: metaMid.valid_until_text, finalRevision: firstRead.revision,
+      generation: metaAfterRead.generation, dirty: metaAfterRead.dirty,
+      unreadAfter: firstRead.counts.unreadCount, unrelatedGroups: unrelatedBefore.length,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 60_000);
+
+it('S15/M2-BIZ-01 跨批到期 201 分区边界：按批增量清理不重写无关组且无幽灵组', async () => {
+  await withAttentionFixture(async (f) => {
+    const clock = requireAttentionClock(f);
+    const base = await clock.read();
+    const [times] = await f.db.query<{ expired_at: string; live_at: string; expires_at: string }>(
+      `SELECT ($1::timestamptz - INTERVAL '168 hours' + INTERVAL '2 seconds')::text AS expired_at,
+          ($1::timestamptz - INTERVAL '600 seconds')::text AS live_at,
+          ($1::timestamptz + INTERVAL '2 seconds')::text AS expires_at`,
+      [base]
+    );
+    const seeds: S15SeedEvent[] = [];
+    for (let index = 1; index <= 201; index += 1) {
+      seeds.push({
+        sessionId: s15SessionUuid(index),
+        eventId: randomUUID(),
+        sourceKey: `s15-cross-boundary:${index}`,
+        occurredAt: times!.expired_at,
+      });
+    }
+    const liveSeed: S15SeedEvent = {
+      sessionId: s15SessionUuid(202),
+      eventId: randomUUID(),
+      sourceKey: 's15-cross-boundary:live',
+      occurredAt: times!.live_at,
+    };
+    seeds.push(liveSeed);
+    await seedS15RecentEvents(f, seeds);
+    const initial = await f.snapshot('?limit=10');
+    expect(initial.counts).toEqual({ unreadCount: 202, pendingCount: 0, ignoredPendingCount: 0 });
+    const metaBefore = await attentionMetaRow(f);
+    expect(metaBefore).toMatchObject({ dirty: false, recent_unread_count: '202' });
+    const relatedBefore = await attentionGroupRows(f);
+    const liveGroupBefore = relatedBefore.find((row) => row.id === liveSeed.eventId)!;
+    expect(relatedBefore).toHaveLength(202);
+    const liveDeadlineText = await eventDeadlineText(f, liveSeed.eventId);
+
+    await clock.set(times!.expires_at);
+    await reconcileAttentionService(f, 1000);
+    const metaAfterReconcile = await attentionMetaRow(f);
+    expect(metaAfterReconcile).toMatchObject({
+      generation: metaBefore.generation,
+      dirty: false,
+      recent_unread_count: '1',
+      valid_until_text: liveDeadlineText,
+    });
+    expect(await attentionGroupRows(f)).toEqual([liveGroupBefore]);
+    const states = await f.db.query<{ settled: number; uncleared: number }>(
+      `SELECT COUNT(*) FILTER (WHERE settled_reason = 'expired')::int AS settled,
+          COUNT(*) FILTER (WHERE settled_at IS NULL)::int AS uncleared
+       FROM code_attention_events WHERE owner_user_id = $1`, [f.ownerId]
+    );
+    expect(states).toEqual([{ settled: 201, uncleared: 1 }]);
+
+    const afterRead = await f.snapshot('?limit=10');
+    expect(afterRead.revision).toBe(metaAfterReconcile.source_revision);
+    expect(afterRead.counts).toEqual({ unreadCount: 1, pendingCount: 0, ignoredPendingCount: 0 });
+    expect(afterRead.recent.map(({ id }) => id)).toEqual([liveSeed.eventId]);
+    expect(await attentionMetaRow(f)).toEqual(metaAfterReconcile);
+    console.log('[S15][CROSS-BATCH-201]', JSON.stringify({
+      sessions: 202, expired: 201, initialRevision: initial.revision,
+      finalRevision: afterRead.revision, generation: metaAfterReconcile.generation,
+      dirty: metaAfterReconcile.dirty, unreadAfter: afterRead.counts.unreadCount,
+      groupsAfter: 1, liveGroupXmin: liveGroupBefore.xmin,
+    }));
+  }, { clockIso: s15BaseIso() });
+}, 120_000);
+
 it('S15/M2-ENG-06 后台对账在 5,000/10,000 规模下只处理到期分区，无关组与代号保持且有界 SQL', async () => {
   for (const total of [5_000, 10_000]) {
     await withAttentionFixture(async (f) => {
