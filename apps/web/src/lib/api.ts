@@ -167,6 +167,14 @@ export class ApiClientError extends Error {
   }
 }
 
+/** S18：发送/决议冲突只返回固定中文反馈，页面随后按服务端资格重取。 */
+export function codeActivityConflictMessage(error: ApiClientError): string | null {
+  if (error.status !== 409) return null;
+  if (error.code === 'PENDING_QUESTION') return '请先回答当前助手提问，新的任务暂未发送。';
+  if (error.code === 'SESSION_BUSY') return '当前会话仍在处理上一项任务，请稍后重试。';
+  return error.userMessage || '当前活动状态已变化，请重新读取后重试。';
+}
+
 export interface ApiHooks {
   getAccessToken: () => string | null;
   getRefreshToken?: () => string | null;

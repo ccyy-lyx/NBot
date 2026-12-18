@@ -59,6 +59,7 @@ import { deriveCodeTimelineItems } from '../lib/codeTimeline';
 import { pickAndAuthorizeProject } from '../lib/desktopBridge';
 import { AgentModelControl, type CodeAgentSettingsParams } from './AgentModelControl';
 import { ApprovalDiffCard } from './ApprovalDiffCard';
+import { ApprovalTargetPreview } from './ApprovalTargetPreview';
 import { CodeTimelineMinimap } from './CodeTimelineMinimap';
 import { SessionCapabilitiesPopover } from './SessionCapabilitiesPopover';
 import { WebSearchMenu } from './WebSearchMenu';
@@ -89,6 +90,125 @@ const WORKFLOW_MODE_SHORT: Record<CodeWorkflowMode, string> = {
   native: '原生',
   off: '关闭',
 };
+
+/** S18：服务端原事项分类是唯一动作边界；缺失或未知分类一律按只读处理。 */
+function isActiveSourceCard(item: Pick<CodeApprovalDto | CodeQuestionDto, 'cardClass'>): boolean {
+  return item.cardClass === 'active';
+}
+
+function sourceInactiveLabel(reason?: CodeApprovalDto['inactiveReason']): string {
+  switch (reason) {
+    case 'archived':
+      return '旧事项已归档';
+    case 'superseded':
+      return '旧事项已被新事项替代';
+    case 'unavailable':
+      return '旧事项当前不可用';
+    default:
+      return '历史事项仅供查看';
+  }
+}
+
+function approvalStatusLabel(status: CodeApprovalDto['status']): string {
+  switch (status) {
+    case 'pending':
+      return '仍待审批（历史，只读）';
+    case 'approved':
+      return '已批准';
+    case 'rejected':
+      return '已拒绝';
+    case 'aborted':
+      return '已中止';
+    case 'withdrawn':
+      return '已撤回';
+    case 'interrupted_offline':
+      return '因电脑离线已中断';
+    default:
+      return status;
+  }
+}
+
+function questionStatusLabel(status: CodeQuestionDto['status']): string {
+  switch (status) {
+    case 'pending':
+      return '仍待回答（历史，只读）';
+    case 'answered':
+      return '已回答';
+    case 'closed':
+      return '已关闭';
+    default:
+      return status;
+  }
+}
+
+/** 历史审批保留真实详情与状态，但不复用带操作按钮的活动卡。 */
+function CodeApprovalHistoryCard({ approval }: { approval: CodeApprovalDto }) {
+  return (
+    <article
+      data-code-approval-id={approval.id}
+      aria-label="历史审批（只读）"
+      className="w-full rounded-3xl border p-4 flex flex-col gap-3 text-xs"
+      style={{ backgroundColor: 'var(--card-bg)', borderColor: 'var(--border)' }}
+    >
+      <div className="flex items-start justify-between gap-2 flex-wrap">
+        <div className="flex flex-col gap-0.5">
+          <div className="font-bold text-sm">审批事项（历史）</div>
+          <div style={{ color: 'var(--muted)' }}>
+            {approval.sessionTitle ? '会话：' + approval.sessionTitle + ' · ' : ''}
+            {approval.projectName ? '项目：' + approval.projectName : ''}
+            {approval.targetPath ? ' · 文件：' + approval.targetPath : ''}
+          </div>
+        </div>
+        <span
+          className="px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0"
+          style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--text-2)' }}
+        >
+          {approvalStatusLabel(approval.status)}
+        </span>
+      </div>
+      <div
+        className="rounded-xl px-3 py-1.5 text-[11px]"
+        style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--text-2)' }}
+      >
+        {sourceInactiveLabel(approval.inactiveReason)}
+      </div>
+      <ApprovalTargetPreview approval={approval} />
+    </article>
+  );
+}
+
+/** 历史提问保留题目、真实状态和失效原因，不渲染输入控件或提交按钮。 */
+function CodeQuestionHistoryCard({ question }: { question: CodeQuestionDto }) {
+  return (
+    <section
+      data-code-question-id={question.id}
+      aria-label="历史提问（只读）"
+      className="rounded-xl border p-3 text-sm"
+      style={{ borderColor: 'var(--border-soft)', backgroundColor: 'var(--card-bg)' }}
+    >
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <span className="font-medium">{question.title}</span>
+        <span
+          className="px-2 py-0.5 rounded-full text-[11px]"
+          style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--text-2)' }}
+        >
+          {questionStatusLabel(question.status)}
+        </span>
+      </div>
+      <div
+        className="rounded-lg px-2 py-1.5 text-[11px]"
+        style={{ backgroundColor: 'var(--subtle-bg)', color: 'var(--text-2)' }}
+      >
+        {sourceInactiveLabel(question.inactiveReason)}
+      </div>
+      {question.questions.length > 0 && (
+        <ul className="mt-2 flex flex-col gap-1 text-[12px]" style={{ color: 'var(--muted)' }}>
+          {question.questions.map((item) => <li key={item.id}>{item.title}</li>)}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 export interface CodeThreadProps {
   api: NBotApiClient;
@@ -341,10 +461,12 @@ export function CodeThread({
   const sessionApprovals = activeSession
     ? approvals.filter((a) => a.codeSessionId === activeSession.id)
     : approvals.filter((a) => a.status === 'pending');
-  const outsideApprovals = sessionApprovals.filter(
+  const activeApprovals = sessionApprovals.filter(isActiveSourceCard);
+  const historyApprovals = sessionApprovals.filter((approval) => !isActiveSourceCard(approval));
+  const outsideApprovals = activeApprovals.filter(
     (approval) => approval.scope === 'outside'
   );
-  const insideApprovals = sessionApprovals.filter(
+  const insideApprovals = activeApprovals.filter(
     (approval) => approval.scope !== 'outside'
   );
 
@@ -352,7 +474,8 @@ export function CodeThread({
     ? status?.projects.find((p) => p.id === activeSession.projectId) ?? null
     : status?.projects[0] ?? null;
 
-  const pendingQuestions = questions.filter((q) => q.status === 'pending');
+  const activeQuestions = questions.filter(isActiveSourceCard);
+  const historyQuestions = questions.filter((question) => !isActiveSourceCard(question));
   const latestPlanEvent = [...runtimeEvents]
     .reverse()
     .find((event) => event.kind === 'plan');
@@ -979,16 +1102,21 @@ export function CodeThread({
             onCleanup={onCleanupWorktree}
           />
         ) : null}
-        {pendingQuestions.map((question) => (
-          <CodeQuestionCard
-            key={question.id}
-            question={question}
-            disabled={!onAnswerQuestion || !workerOnline}
-            onAnswer={async (answers) => {
-              if (!onAnswerQuestion) return;
-              await onAnswerQuestion(question.id, answers);
-            }}
-          />
+        {activeQuestions.map((question) => (
+          <div key={question.id} data-code-question-id={question.id}>
+            <CodeQuestionCard
+              question={question}
+              disabled={!onAnswerQuestion || !workerOnline}
+              onAnswer={async (answers) => {
+                if (!onAnswerQuestion) return;
+                await onAnswerQuestion(question.id, answers);
+              }}
+            />
+          </div>
+        ))}
+
+        {historyQuestions.map((question) => (
+          <CodeQuestionHistoryCard key={question.id} question={question} />
         ))}
 
         {planSteps.length > 0 && <CodePlanPanel steps={planSteps} />}
@@ -1026,12 +1154,13 @@ export function CodeThread({
         {outsideApprovals.length > 0 && (
           <div className="flex flex-col gap-2.5">
             {outsideApprovals.map((apv) => (
-              <OutsideApprovalCard
-                key={apv.id}
-                approval={apv}
-                workerOnline={workerOnline}
-                onDecide={onDecideApproval}
-              />
+              <div key={apv.id} data-code-approval-id={apv.id}>
+                <OutsideApprovalCard
+                  approval={apv}
+                  workerOnline={workerOnline}
+                  onDecide={onDecideApproval}
+                />
+              </div>
             ))}
           </div>
         )}
@@ -1039,12 +1168,21 @@ export function CodeThread({
         {insideApprovals.length > 0 && (
           <div className="flex flex-col gap-2.5">
             {insideApprovals.map((apv) => (
-              <ApprovalDiffCard
-                key={apv.id}
-                approval={apv}
-                workerOnline={workerOnline}
-                onDecide={onDecideApproval}
-              />
+              <div key={apv.id} data-code-approval-id={apv.id}>
+                <ApprovalDiffCard
+                  approval={apv}
+                  workerOnline={workerOnline}
+                  onDecide={onDecideApproval}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+
+        {historyApprovals.length > 0 && (
+          <div className="flex flex-col gap-2.5">
+            {historyApprovals.map((approval) => (
+              <CodeApprovalHistoryCard key={approval.id} approval={approval} />
             ))}
           </div>
         )}

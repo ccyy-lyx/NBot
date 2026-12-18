@@ -60,16 +60,19 @@ export function CodeWorkbench({
   const sourceRef = useRef<HTMLDivElement>(null);
   const approval = selected?.kind === 'approval' ? threadProps.approvals.find((item) => item.id === selected.sourceId) : undefined;
   const question = selected?.kind === 'question'
-    ? threadProps.questions?.find((item) => item.id === selected.sourceId && item.status === 'pending') : undefined;
+    ? threadProps.questions?.find((item) => item.id === selected.sourceId) : undefined;
   const sourceReady = Boolean(approval || question);
   const approvalIndex = approval && approval.scope !== 'outside'
     ? threadProps.approvals.filter((item) => item.codeSessionId === sessionId && item.scope === 'outside').length : 0;
 
   useEffect(() => {
     if (!sessionId || !onViewAttentionSession || attentionVisit?.sessionId !== sessionId) return;
+    // 先等精确原卡分类到位；历史卡只读，不能因为打开它而自动标读。
+    if (attentionVisit.selected && !sourceReady) return;
+    if (attentionVisit.selected && (approval?.cardClass === 'history' || question?.cardClass === 'history')) return;
     // 只确认已冻结的访问；重复挂载不会重新采集点击后的数据。
     void onViewAttentionSession(attentionVisit);
-  }, [sessionId, attentionVisit, onViewAttentionSession]);
+  }, [sessionId, attentionVisit, onViewAttentionSession, sourceReady, approval?.cardClass, question?.cardClass]);
 
   useEffect(() => {
     if (!sourceReady || !sessionId) return;
@@ -77,8 +80,12 @@ export function CodeWorkbench({
     const frame = requestAnimationFrame(() => {
       const cards = sourceRef.current?.querySelector('.nbot-layer-content');
       // CodeThread 先显示工作区外审批，再显示工作区内审批，两组各自保留原有表单。
-      const target = selected?.kind === 'question' ? cards?.querySelector<HTMLElement>('section[aria-label="助手提问"]')
-        : cards?.querySelectorAll<HTMLElement>('article')[approvalIndex];
+      const target = selected?.kind === 'question'
+        ? Array.from(cards?.querySelectorAll<HTMLElement>('[data-code-question-id]') ?? [])
+            .find((element) => element.dataset.codeQuestionId === selected.sourceId)
+        : Array.from(cards?.querySelectorAll<HTMLElement>('[data-code-approval-id]') ?? [])
+            .find((element) => element.dataset.codeApprovalId === selected?.sourceId) ??
+          cards?.querySelectorAll<HTMLElement>('article')[approvalIndex];
       target?.scrollIntoView?.({ block: 'nearest' });
     });
     return () => cancelAnimationFrame(frame);

@@ -94,7 +94,7 @@ import { pdfSendError } from './hooks/useChatPdfDraft';
 import { useCodeAttention, type AttentionRenderedEntry, type AttentionVisit } from './hooks/useCodeAttention';
 import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
-import { ApiClientError, getApiBaseUrl, type NBotApiClient } from './lib/api';
+import { ApiClientError, codeActivityConflictMessage, getApiBaseUrl, type NBotApiClient } from './lib/api';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
 import { readCodeAttentionChange } from './lib/wsClient';
 import {
@@ -107,6 +107,27 @@ import {
 } from './lib/nativeBridge';
 import { AuthPage } from './pages/AuthPage';
 import { SettingsPage } from './pages/SettingsPage';
+
+/** S18：活动/历史分类由服务端提供；缺失分类不能按 active 猜测。 */
+function hasSourceCardClass(item: { cardClass?: string }): boolean {
+  return item.cardClass === 'active' || item.cardClass === 'history';
+}
+
+/** 只拦截本页刚结清后迟到的旧 active pending；服务端明确归为历史的结果仍须展示。 */
+function isLocallySettledActivePending(
+  item: { id: string; status: string; cardClass?: string },
+  settled: Set<string>,
+): boolean {
+  return item.status === 'pending' && item.cardClass !== 'history' && settled.has(item.id);
+}
+
+class MissingSourceCardClassError extends Error {
+  constructor() {
+    super('原事项状态暂不可用');
+    this.name = 'MissingSourceCardClassError';
+  }
+}
+
 
 interface AppRouterProps {
   initialPath?: string;
@@ -610,30 +631,53 @@ export function AppContent({ initialPath }: AppRouterProps) {
         [sessionId]: (previous[sessionId] ?? []).filter((item) => item.id !== selected.sourceId) }));
     }
     try {
-      const [approvals, questions, exactApproval, exactQuestion] = await Promise.all([
-        api.listCodeApprovals({ sessionId }),
-        api.listCodeQuestions(sessionId, 'pending'),
-        selected?.kind === 'approval' && selected.sourceId
-          ? api.listCodeApprovals({ sessionId, sourceId: selected.sourceId, status: 'pending' })
-          : Promise.resolve({ items: [] as CodeApprovalDto[] }),
-        selected?.kind === 'question' && selected.sourceId
-          ? api.listCodeQuestions(sessionId, 'pending', selected.sourceId)
-          : Promise.resolve({ items: [] as CodeQuestionDto[] }),
-      ]);
+      let sourceResponses: Readonly<[
+        { items: CodeApprovalDto[] },
+        { items: CodeQuestionDto[] },
+        { items: CodeApprovalDto[] },
+        { items: CodeQuestionDto[] },
+      ]> | undefined;
+      // 真实响应缺少 cardClass 时只允许一次重取，避免把缺字段响应默认为活动卡。
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const next = await Promise.all([
+          api.listCodeApprovals({ sessionId }),
+          // 未传 status 才能同时展示已决历史和仍待处理的历史 pending。
+          api.listCodeQuestions(sessionId),
+          selected?.kind === 'approval' && selected.sourceId
+            ? api.listCodeApprovals({ sessionId, sourceId: selected.sourceId })
+            : Promise.resolve({ items: [] as CodeApprovalDto[] }),
+          selected?.kind === 'question' && selected.sourceId
+            ? api.listCodeQuestions(sessionId, undefined, selected.sourceId)
+            : Promise.resolve({ items: [] as CodeQuestionDto[] }),
+        ] as const);
+        const allItems: Array<{ cardClass?: string }> = [
+          ...next[0].items,
+          ...next[1].items,
+          ...next[2].items,
+          ...next[3].items,
+        ];
+        if (allItems.every(hasSourceCardClass)) {
+          sourceResponses = next;
+          break;
+        }
+        if (attempt === 1) throw new MissingSourceCardClassError();
+      }
+      if (!sourceResponses) throw new MissingSourceCardClassError();
+      const [approvals, questions, exactApproval, exactQuestion] = sourceResponses;
       if (!current()) return;
       let nextApprovals = (Array.isArray(approvals.items) ? approvals.items : []).filter((item) => item.codeSessionId === sessionId &&
-        (item.status !== 'pending' || !scope.settledApprovals.has(item.id)));
+        !isLocallySettledActivePending(item, scope.settledApprovals));
       let nextQuestions = (Array.isArray(questions.items) ? questions.items : []).filter((item) => item.codeSessionId === sessionId &&
-        (item.status !== 'pending' || !scope.settledQuestions.has(item.id)));
+        !isLocallySettledActivePending(item, scope.settledQuestions));
       if (selected?.sourceId && selected.kind === 'approval') {
         nextApprovals = nextApprovals.filter((item) => item.id !== selected.sourceId);
         nextApprovals.push(...exactApproval.items.filter((item) => item.id === selected.sourceId && item.codeSessionId === sessionId &&
-          item.status === 'pending' && !scope.settledApprovals.has(item.id)));
+          !isLocallySettledActivePending(item, scope.settledApprovals)));
       }
       if (selected?.sourceId && selected.kind === 'question') {
         nextQuestions = nextQuestions.filter((item) => item.id !== selected.sourceId);
         nextQuestions.push(...exactQuestion.items.filter((item) => item.id === selected.sourceId && item.codeSessionId === sessionId &&
-          item.status === 'pending' && !scope.settledQuestions.has(item.id)));
+          !isLocallySettledActivePending(item, scope.settledQuestions)));
       }
       setCodeApprovals((previous) => current() ? [...previous.filter((item) => item.codeSessionId !== sessionId), ...nextApprovals] : previous);
       setCodeQuestionsBySession((previous) => current() ? { ...previous, [sessionId]: nextQuestions } : previous);
@@ -645,7 +689,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
       if (!current()) return;
       setCodeApprovals((previous) => current() ? previous.filter((item) => item.codeSessionId !== sessionId) : previous);
       setCodeQuestionsBySession((previous) => current() ? { ...previous, [sessionId]: [] } : previous);
-      if (error instanceof ApiClientError && (error.status === 403 || error.status === 404)) {
+      if (error instanceof MissingSourceCardClassError) {
+        showToast('原事项状态暂不可用', '已暂停操作并重新读取，请稍后重试。');
+      } else if (error instanceof ApiClientError && (error.status === 403 || error.status === 404)) {
         showToast('当前会话不可访问', '请刷新收件箱后查看当前状态。');
       } else {
         showToast('暂时无法读取原事项', '请稍后重新进入会话或刷新收件箱重试。');
@@ -997,7 +1043,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       });
       if (scope.epoch === epoch && scope.globalRequest === request) {
         const items = (Array.isArray(apvRes?.items) ? apvRes.items : []).filter((item) =>
-          item.status !== 'pending' || !scope.settledApprovals.has(item.id));
+          !isLocallySettledActivePending(item, scope.settledApprovals));
         setCodeApprovals((previous) => {
           if (codeSourceReadRef.current !== scope || scope.epoch !== epoch || scope.globalRequest !== request) return previous;
           const active = codeViewRef.current.sessionId;
@@ -1627,8 +1673,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
         ...prev,
         [targetSid]: `排队任务发送失败：${message}`,
       }));
+      // 队列最终派发也必须重新读取服务端活动资格，不能以前端旧卡自行放行。
+      void refreshCodeSources(targetSid);
     },
-    []
+    [refreshCodeSources]
   );
 
   const handleQueueSyncError = useCallback((targetSid: string, message: string) => {
@@ -1955,9 +2003,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const handleAnswerCodeQuestion = useCallback(
     async (questionId: string, answers: CodeQuestionDto['answers']) => {
       const scope = codeSourceReadRef.current;
-      const updated = await api.answerCodeQuestion(questionId, {
-        answers: answers ?? [],
-      });
+      let updated: CodeQuestionDto;
+      try {
+        updated = await api.answerCodeQuestion(questionId, {
+          answers: answers ?? [],
+        });
+      } catch (error) {
+        if (error instanceof ApiClientError && error.status === 409 && activeCodeSessionId) {
+          void refreshCodeSources(activeCodeSessionId);
+        }
+        throw error;
+      }
       if (codeSourceReadRef.current !== scope) return;
       scope.epoch += 1;
       if (updated.status !== 'pending') scope.settledQuestions.add(updated.id);
@@ -1971,8 +2027,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
         };
       });
       showToast('已回答助手提问', '答复已按原生选项提交给执行中的助手');
+      // 成功写会作废旧在途快照；随后以服务端历史分类恢复真实结果，避免实时帧与响应竞态把卡清空。
+      if (updated.status !== 'pending' && activeCodeSessionId) void refreshCodeSources(activeCodeSessionId);
     },
-    [api, showToast]
+    [api, showToast, activeCodeSessionId, refreshCodeSources]
   );
 
   /** S5：分叉原生会话并切到新会话 */
@@ -3117,7 +3175,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }
       } else if (isOwnerRole && !explicitAttentionDeniedRef.current && event.type === 'code.question.requested') {
         const question = p as unknown as CodeQuestionDto;
-        if (question?.id && question.codeSessionId && !codeSourceReadRef.current.settledQuestions.has(question.id)) {
+        if (question?.id && question.codeSessionId && !hasSourceCardClass(question)) {
+          // 实时帧缺分类时不把它当作活动提问，交给真实接口重新核验。
+          void refreshCodeSources(question.codeSessionId);
+        } else if (question?.id && question.codeSessionId && !codeSourceReadRef.current.settledQuestions.has(question.id)) {
           setCodeQuestionsBySession((prev) => {
             const list = prev[question.codeSessionId] ?? [];
             if (list.some((item) => item.id === question.id)) return prev;
@@ -3173,7 +3234,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
         }
       } else if (isOwnerRole && !explicitAttentionDeniedRef.current && event.type === 'code.approval.requested') {
         const approval = p.approval as CodeApprovalDto | undefined;
-        if (approval?.id && !codeSourceReadRef.current.settledApprovals.has(approval.id)) {
+        if (approval?.id && !hasSourceCardClass(approval)) {
+          // 实时帧缺分类时不把它当作活动审批，交给真实接口重新核验。
+          void refreshCodeSources(approval.codeSessionId);
+        } else if (approval?.id && !codeSourceReadRef.current.settledApprovals.has(approval.id)) {
           setCodeApprovals((prev) =>
             prev.some((a) => a.id === approval.id) ? prev : [approval, ...prev]
           );
@@ -4147,12 +4211,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   rollbackSend();
                   submission?.rejected(err);
                   setTaskError(contextErrorMessage(err, '发送 Code 任务失败，请稍后重试'));
-                  if (
-                    err instanceof ApiClientError &&
-                    err.code === 'PENDING_QUESTION'
-                  ) {
+                  if (err instanceof ApiClientError && err.status === 409) {
+                    // 直接发送被服务端拒绝时，以最新活动资格重取，禁止前端自行放行。
+                    void refreshCodeSources(sid);
                     void codeAttention.refresh();
-                    showToast('请先回答助手提问', err.userMessage);
+                    showToast('任务暂未发送', codeActivityConflictMessage(err) ?? '当前活动状态已变化，请重新读取后重试。');
                   }
                   throw err;
                 }
@@ -4612,7 +4675,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onDecideApproval={async (approvalId, decision) => {
                 const scope = codeSourceReadRef.current;
-                const res = await api.decideCodeApproval(approvalId, decision);
+                const knownApproval = codeApprovals.find((item) => item.id === approvalId);
+                let res: Awaited<ReturnType<NBotApiClient['decideCodeApproval']>>;
+                try {
+                  res = await api.decideCodeApproval(approvalId, decision);
+                } catch (error) {
+                  if (error instanceof ApiClientError && error.status === 409) {
+                    void refreshCodeSources(knownApproval?.codeSessionId ?? sid);
+                    showToast('审批状态已变化', codeActivityConflictMessage(error) ?? '当前活动状态已变化，请重新读取后重试。');
+                  }
+                  throw error;
+                }
                 if (codeSourceReadRef.current !== scope) return;
                 scope.epoch += 1;
                 if (res.status !== 'pending') scope.settledApprovals.add(approvalId);
@@ -4674,6 +4747,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 } else if (decision === 'deny') {
                   showToast('已拒绝本次操作', '本地文件保持零改动');
                 }
+                // 成功决议已使旧快照失效；显式重取由服务端判定历史，不能让并发实时刷新被丢弃后留下空列表。
+                if (res.status !== 'pending' && targetSid) void refreshCodeSources(targetSid);
               }}
               questions={
                 activeCodeSessionId

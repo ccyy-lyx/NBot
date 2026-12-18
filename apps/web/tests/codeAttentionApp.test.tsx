@@ -1,7 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode, useEffect } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { AuthResp, CodeAttentionEventDto, CodeAttentionGroupDto, CodeAttentionListDto, UserSummary, WsEvent } from '@nbot/shared';
+import type {
+  AuthResp, CodeApprovalDto, CodeAttentionEventDto, CodeAttentionGroupDto, CodeAttentionListDto,
+  CodeMessageDto, CodeQuestionDto, CodeRecoveryDto, CodeSessionContext, CodeSessionDto,
+  CodeSessionStateDto, CodeWorkspaceStatusDto, UserSummary, WsEvent,
+} from '@nbot/shared';
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
 import { rememberNotificationAttentionSnapshot } from '../src/lib/nativeBridge';
@@ -23,8 +27,22 @@ function auth(user = owner) {
   return { user, accessToken: `test-${user.id}`, refreshToken: `refresh-${user.id}`, expiresIn: 3600 };
 }
 
-function json(data: unknown, status = 200) {
-  return new Response(JSON.stringify(status === 200 ? { ok: true, data } : { ok: false, error: data }), { status });
+function addLegacyActiveCardClass(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(addLegacyActiveCardClass);
+  if (!value || typeof value !== 'object') return value;
+  const record = value as Record<string, unknown>;
+  const next: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) next[key] = addLegacyActiveCardClass(item);
+  if (next.cardClass === undefined && typeof next.codeSessionId === 'string' &&
+      typeof next.status === 'string' && (typeof next.workerReqId === 'string' || typeof next.reqId === 'string')) {
+    next.cardClass = 'active';
+  }
+  return next;
+}
+
+function json(data: unknown, status = 200, normalizeSourceCards = true) {
+  const payload = normalizeSourceCards ? addLegacyActiveCardClass(data) : data;
+  return new Response(JSON.stringify(status === 200 ? { ok: true, data: payload } : { ok: false, error: payload }), { status });
 }
 
 function error(code: string, status: number) {
@@ -41,16 +59,49 @@ function withPending(items: CodeAttentionEventDto[], revision?: string): CodeAtt
     counts: { unreadCount: items.filter((item) => !item.readAt).length, pendingCount: items.length, ignoredPendingCount: 0 } };
 }
 
+/** jsdom 没有真实 WebSocket；仅为需要已验证页面连接的冲突用例提供最小在线握手。 */
+class FakeWebSocket {
+  static readonly OPEN = 1;
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+
+  constructor(public readonly url: string) {
+    queueMicrotask(() => {
+      if (this.readyState !== 0) return;
+      this.readyState = 1;
+      this.onopen?.(new Event('open'));
+    });
+  }
+
+  send(_data: string): void {
+    // 鉴权帧与心跳在本用例不产生额外响应。
+  }
+  close(): void { this.readyState = 3; }
+}
+
+interface SetupOptions {
+  /** 仅在明确需要页面在线连接与在线发送的用例启用。 */
+  autoWsOnline?: boolean;
+}
+
 function setup(initial = withPending([approval, question]), initialPath = '/chat', initialResponse?: (url: URL) => Response | Promise<Response> | undefined,
-  initialSourceResponse?: (url: URL) => Response | Promise<Response> | undefined, strict = false) {
+  initialSourceResponse?: (url: URL) => Response | Promise<Response> | undefined, strict = false,
+  initialCodeResponse?: (url: URL, init?: RequestInit) => Response | Promise<Response> | undefined,
+  codeOnline = false, options: SetupOptions = {}) {
+  const autoWsOnline = options.autoWsOnline === true;
   let snapshot = initial;
   let notify!: (event: WsEvent) => void;
   let switchUser!: (session: AuthResp) => void;
   let getAttention: ((url: URL) => Response | Promise<Response> | undefined) | undefined = initialResponse;
   let getSource = initialSourceResponse;
+  let getCode = initialCodeResponse;
   const writes: unknown[] = [];
   const requests: URL[] = [];
   const sourceRequests: URL[] = [];
+  const codeRequests: URL[] = [];
   const sessions = [approval, question].map((item) => ({
     id: item.sessionId, title: `原会话 ${item.title}`, projectId: 'project', agentId: 'codex',
     status: 'idle', createdAt: occurredAt, updatedAt: occurredAt,
@@ -64,8 +115,10 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     }, [emitWsEventForTest, setSession]);
     return null;
   }
+  if (autoWsOnline) vi.stubGlobal('WebSocket', FakeWebSocket);
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = new URL(String(input), 'http://localhost');
+    if (autoWsOnline && url.pathname === '/api/v1/auth/me') return json({ user: owner });
     if (url.pathname.startsWith('/api/v1/code/attention')) {
       requests.push(url);
       if (init?.method === 'PATCH') {
@@ -107,12 +160,18 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
       const override = getSource?.(url);
       if (override) return override;
     }
+    if (url.pathname.includes('/api/v1/code/sessions/') && url.pathname.endsWith('/messages') && init?.method === 'POST') {
+      codeRequests.push(url);
+      const override = getCode?.(url, init);
+      if (override) return override;
+      return json({ message: null, concurrentWarningCount: 0 });
+    }
     if (url.pathname === '/api/v1/code/sessions') {
       return json({ items: [sessions[0]] });
     }
     const session = sessions.find(({ id }) => url.pathname === `/api/v1/code/sessions/${id}/lineage`);
     if (session) return json({ parent: session, children: [], grandchildren: [] });
-    if (url.pathname === '/api/v1/code/status') return json({ online: false, projects: [], agents: {} });
+    if (url.pathname === '/api/v1/code/status') return json({ online: codeOnline, projects: [], agents: {} });
     if (url.pathname === '/api/v1/code/approvals') return json({ items: [{
       id: approval.sourceId, codeSessionId: approval.sessionId, workerReqId: 'test-worker',
       actionType: 'terminal_exec', commandText: '原审批卡的命令', status: 'pending', createdAt: occurredAt,
@@ -123,10 +182,10 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     }] });
     return json({ items: [] });
   });
-  const tree = <AuthProvider initialSession={auth()} disableAutoWs><Bridge /><AppContent initialPath={initialPath} /></AuthProvider>;
+  const tree = <AuthProvider initialSession={auth()} disableAutoWs={!autoWsOnline}><Bridge /><AppContent initialPath={initialPath} /></AuthProvider>;
   render(strict ? <StrictMode>{tree}</StrictMode> : tree);
   return {
-    writes, requests, sourceRequests,
+    writes, requests, sourceRequests, codeRequests,
     update(next: CodeAttentionListDto, notifyPeers = true) {
       snapshot = next;
       if (notifyPeers) act(() => notify({ type: 'code.attention.changed', timestamp: occurredAt,
@@ -134,6 +193,7 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     },
     useResponses(handler: typeof getAttention) { getAttention = handler; },
     useSourceResponses(handler: typeof getSource) { getSource = handler; },
+    useCodeResponses(handler: typeof getCode) { getCode = handler; },
     emit(event: WsEvent) { act(() => notify(event)); },
     switchTo(next: UserSummary) { act(() => switchUser(auth(next))); },
     renewOwnerSession() { act(() => switchUser({ ...auth(), accessToken: 'test-owner-renewed' })); },
@@ -145,9 +205,9 @@ afterEach(() => {
   window.history.replaceState({}, '', '/');
   window.localStorage.clear();
   delete window.Capacitor;
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
-
 async function openInbox() {
   fireEvent.click(await screen.findByRole('button', { name: /打开「需要你」/ }));
   return screen.findByRole('dialog', { name: '需要你' });
@@ -947,4 +1007,508 @@ it('reloads source cards when navigating to the same session during an in-flight
   await act(async () => release(json({ items: [source] })));
   expect(await screen.findByText(/切换后的审批卡/)).toBeInTheDocument();
   expect(sessionReads).toBeGreaterThanOrEqual(2);
+});
+
+const s18Ids = {
+  owner: '10000000-0000-4000-8000-000000000001',
+  project: '10000000-0000-4000-8000-000000000002',
+  worker: '10000000-0000-4000-8000-000000000003',
+  session: '10000000-0000-4000-8000-000000000004',
+  run: '10000000-0000-4000-8000-000000000005',
+  approval: '10000000-0000-4000-8000-000000000006',
+  approvalWorkerReq: '10000000-0000-4000-8000-000000000007',
+  approvalEvent: '10000000-0000-4000-8000-000000000008',
+  question: '10000000-0000-4000-8000-000000000009',
+  questionReq: '10000000-0000-4000-8000-00000000000a',
+  questionEvent: '10000000-0000-4000-8000-00000000000b',
+  initialMessage: '10000000-0000-4000-8000-00000000000c',
+  archivedApproval: '10000000-0000-4000-8000-00000000000d',
+  decidedApproval: '10000000-0000-4000-8000-00000000000e',
+} as const;
+const s18Owner: UserSummary = { ...owner, id: s18Ids.owner };
+const s18ApprovalEvent: CodeAttentionEventDto = {
+  id: s18Ids.approvalEvent, sessionId: s18Ids.session, kind: 'approval', title: '待审批',
+  sourceId: s18Ids.approval, occurredAt, readAt: null, ignoredAt: null,
+};
+const s18QuestionEvent: CodeAttentionEventDto = {
+  id: s18Ids.questionEvent, sessionId: s18Ids.session, kind: 'question', title: '待回答',
+  sourceId: s18Ids.question, occurredAt, readAt: null, ignoredAt: null,
+};
+
+function makeS18Approval(overrides: Partial<CodeApprovalDto> = {}): CodeApprovalDto {
+  return {
+    id: s18Ids.approval,
+    cardClass: 'active',
+    codeSessionId: s18Ids.session,
+    sessionTitle: 'S18 真实时序',
+    projectName: 'S18 隔离项目',
+    agentId: 'codex',
+    workerReqId: s18Ids.approvalWorkerReq,
+    actionType: 'terminal_exec',
+    targetPath: 'src/s18-target.ts',
+    diffText: '--- a/src/s18-target.ts\n+++ b/src/s18-target.ts\n+export const ready = true;\n',
+    commandText: 'node scripts/s18-check.mjs',
+    status: 'pending',
+    decidedAt: null,
+    scope: 'inside',
+    permissionMode: 'approval',
+    createdAt: occurredAt,
+    ...overrides,
+  };
+}
+
+function makeS18Question(overrides: Partial<CodeQuestionDto> = {}): CodeQuestionDto {
+  return {
+    id: s18Ids.question,
+    cardClass: 'active',
+    codeSessionId: s18Ids.session,
+    reqId: s18Ids.questionReq,
+    title: '当前活动提问 Q',
+    questions: [{ id: 'confirm', title: '是否继续执行？', required: true, multiple: false, allowCustom: true,
+      options: [{ id: 'yes', label: '继续' }, { id: 'no', label: '停止' }] }],
+    responseMode: 'blocking',
+    status: 'pending',
+    answers: null,
+    closedReason: null,
+    createdAt: occurredAt,
+    ...overrides,
+  };
+}
+
+function makeS18Session(): CodeSessionDto {
+  return {
+    id: s18Ids.session, projectId: s18Ids.project, projectName: 'S18 隔离项目',
+    agentId: 'codex', title: 'S18 真实时序', activeWorkflowSkill: 'auto', status: 'running',
+    externalSessionRef: null, permissionMode: 'approval', requestedPermissionMode: 'approval',
+    effectivePermissionMode: 'approval', workflowMode: 'nbot', webSearchMode: 'inherit',
+    recoveryStatus: 'none', createdAt: occurredAt, updatedAt: occurredAt,
+  };
+}
+
+function makeS18State(): CodeSessionStateDto {
+  return {
+    session: { id: s18Ids.session, status: 'running', activeRunId: s18Ids.run, archivedAt: null, workerNodeId: s18Ids.worker },
+    activeRun: { runId: s18Ids.run, status: 'running', lastSeq: 0, currentTool: null,
+      startedAt: occurredAt, endedAt: null },
+    lastEventSeq: 0,
+    pendingApprovals: 1,
+    pendingQuestions: 0,
+    worker: { online: true, state: 'online', graceMs: 60_000, graceRemainingMs: 60_000 },
+  };
+}
+
+function makeS18Context(): CodeSessionContext {
+  return {
+    sessionId: s18Ids.session,
+    scopeKey: 'a'.repeat(64),
+    source: 'fresh',
+    workerState: 'online',
+    workdirKind: 'project',
+    snapshot: { lastScannedAt: occurredAt, coverage: 'complete', files: [], checked: [], skipped: [], relations: [], addons: [] },
+    addons: [],
+    prefs: { revision: '1', sessionExcludedIds: [] },
+    failure: null,
+    latestDelivery: null,
+  };
+}
+
+function makeS18Recovery(): CodeRecoveryDto {
+  return { sessionId: s18Ids.session, status: 'none', error: null, accountHash: null, checkedAt: occurredAt };
+}
+
+interface S18SourceRequest {
+  kind: 'approval' | 'question';
+  scope: 'ordinary' | 'exact';
+  sessionScoped: boolean;
+  status: string | null;
+  phase: 'before-conflict' | 'after-conflict';
+  url: string;
+}
+
+interface S18WorkbenchOptions {
+  approvals?: CodeApprovalDto[];
+  questions?: CodeQuestionDto[];
+  attention?: CodeAttentionListDto;
+}
+
+/** S18 页面进入所需的完整共享 DTO 与真实请求路径；不把缺分类响应自动补成 active。 */
+function setupS18Workbench(options: S18WorkbenchOptions = {}) {
+  const session = makeS18Session();
+  let approvals = [...(options.approvals ?? [makeS18Approval()])];
+  let questions = [...(options.questions ?? [])];
+  // 会话计数只包含服务端分类为 active 的真实待办，历史 pending 不增加活动数。
+  let sessionState: CodeSessionStateDto = {
+    ...makeS18State(),
+    pendingApprovals: approvals.filter((item) => item.status === 'pending' && item.cardClass === 'active').length,
+    pendingQuestions: questions.filter((item) => item.status === 'pending' && item.cardClass === 'active').length,
+  };
+  let attentionSnapshot = options.attention ?? withPending([{ ...s18ApprovalEvent, readAt: occurredAt }]);
+  let conflictDelivered = false;
+  let decisionRequests = 0;
+  let decisionGate: Promise<void> | null = null;
+  let approvalReadGate: Promise<void> | null = null;
+  let rejectDirect: { code: string; message: string; userMessage: string } | null = null;
+  let dispatchWs: ((event: WsEvent) => void) | null = null;
+  const sourceRequests: S18SourceRequest[] = [];
+  const messagesPosts: Array<{ phase: 'before-conflict' | 'after-conflict'; body: Record<string, unknown> }> = [];
+  const sendQueueWrites: Array<{ method: string; phase: 'before-conflict' | 'after-conflict'; body: unknown }> = [];
+  const attentionWrites: Array<{ phase: 'before-conflict' | 'after-conflict'; body: Record<string, unknown> }> = [];
+  const fallbackRequests: string[] = [];
+  let stateReads = 0;
+  let contextReads = 0;
+  let recoveryReads = 0;
+
+  const ok = (data: unknown, status = 200) => new Response(JSON.stringify({ ok: true, data }), {
+    status, headers: { 'content-type': 'application/json' },
+  });
+  const fail = (body: { code: string; message: string; userMessage: string }, status: number) =>
+    new Response(JSON.stringify({ ok: false, error: body }), {
+      status, headers: { 'content-type': 'application/json' },
+    });
+  const phase = (): 'before-conflict' | 'after-conflict' => conflictDelivered ? 'after-conflict' : 'before-conflict';
+
+  function Bridge() {
+    const { emitWsEventForTest } = useAuth();
+    useEffect(() => { dispatchWs = emitWsEventForTest; }, [emitWsEventForTest]);
+    return null;
+  }
+
+  vi.stubGlobal('WebSocket', FakeWebSocket);
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const parseBody = () => JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+
+    if (url.pathname === '/api/v1/auth/me') return ok({ user: s18Owner });
+    if (url.pathname === '/api/v1/code/attention/counts') {
+      return ok({ revision: attentionSnapshot.revision, quiet: attentionSnapshot.quiet, counts: attentionSnapshot.counts });
+    }
+    if (url.pathname === '/api/v1/code/attention/events' && method === 'PATCH') {
+      const body = parseBody();
+      attentionWrites.push({ phase: phase(), body });
+      const ids = Array.isArray(body.ids) ? body.ids.filter((id): id is string => typeof id === 'string') : [];
+      if (body.action === 'read') {
+        const revision = String(BigInt(attentionSnapshot.revision) + 1n);
+        const nextPending = attentionSnapshot.pending.map((item) => ids.includes(item.id) && !item.readAt
+          ? { ...item, readAt: occurredAt } : item);
+        attentionSnapshot = { ...attentionSnapshot, revision, pending: nextPending,
+          counts: { ...attentionSnapshot.counts,
+            unreadCount: attentionSnapshot.pending.filter((item) => !item.readAt && !ids.includes(item.id)).length +
+              attentionSnapshot.recent.flatMap((group) => group.items).filter((item) => !item.readAt && !ids.includes(item.id)).length } };
+      }
+      return ok({ revision: attentionSnapshot.revision, changedIds: ids, counts: attentionSnapshot.counts });
+    }
+    if (/^\/api\/v1\/code\/attention\/events\/[^/]+\/read$/.test(url.pathname) && method === 'PATCH') {
+      const id = decodeURIComponent(url.pathname.split('/').at(-2) ?? '');
+      const body = { action: 'read', ids: [id] };
+      attentionWrites.push({ phase: phase(), body });
+      const revision = String(BigInt(attentionSnapshot.revision) + 1n);
+      attentionSnapshot = { ...attentionSnapshot, revision,
+        pending: attentionSnapshot.pending.map((item) => item.id === id && !item.readAt ? { ...item, readAt: occurredAt } : item) };
+      return ok({ revision, changedIds: [id], counts: attentionSnapshot.counts });
+    }
+    if (url.pathname === '/api/v1/code/attention' && method === 'GET') {
+      const sessionId = url.searchParams.get('sessionId');
+      return ok({ ...attentionSnapshot,
+        pending: attentionSnapshot.pending.filter((item) => !sessionId || item.sessionId === sessionId),
+        recent: attentionSnapshot.recent.filter((group) => !sessionId || group.sessionId === sessionId),
+        ignored: attentionSnapshot.ignored.filter((item) => !sessionId || item.sessionId === sessionId) });
+    }
+    if (url.pathname === '/api/v1/code/approvals' && method === 'GET') {
+      const sessionId = url.searchParams.get('sessionId');
+      const sourceId = url.searchParams.get('sourceId');
+      const status = url.searchParams.get('status');
+      sourceRequests.push({ kind: 'approval', scope: sourceId ? 'exact' : 'ordinary',
+        sessionScoped: Boolean(sessionId), status, phase: phase(), url: url.pathname + url.search });
+      if (sessionId && approvalReadGate) await approvalReadGate;
+      return ok({ items: approvals.filter((item) => (!sessionId || item.codeSessionId === sessionId) &&
+        (!sourceId || item.id === sourceId) && (!status || item.status === status)) });
+    }
+    if (url.pathname.startsWith('/api/v1/code/approvals/') && url.pathname.endsWith('/decision') && method === 'POST') {
+      decisionRequests += 1;
+      if (decisionGate) await decisionGate;
+      const approvalId = decodeURIComponent(url.pathname.split('/').at(-2) ?? '');
+      return ok({ approvalId, status: 'approved', decidedAt: occurredAt });
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/questions` && method === 'GET') {
+      const sourceId = url.searchParams.get('sourceId');
+      const status = url.searchParams.get('status');
+      sourceRequests.push({ kind: 'question', scope: sourceId ? 'exact' : 'ordinary', sessionScoped: true,
+        status, phase: phase(), url: url.pathname + url.search });
+      return ok({ items: questions.filter((item) => (!sourceId || item.id === sourceId) &&
+        (!status || item.status === status)) });
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/messages` && method === 'POST') {
+      const body = parseBody();
+      messagesPosts.push({ phase: phase(), body });
+      if (rejectDirect) {
+        const rejection = rejectDirect;
+        rejectDirect = null;
+        conflictDelivered = true;
+        return fail(rejection, 409);
+      }
+      return ok({ message: null, concurrentWarningCount: 0 }, 201);
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/send-queue`) {
+      const body = method === 'GET' ? null : parseBody();
+      if (method !== 'GET') sendQueueWrites.push({ method, phase: phase(), body });
+      return ok({ items: [] }, method === 'GET' ? 200 : 201);
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/state`) {
+      stateReads += 1;
+      return ok(sessionState);
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/context`) {
+      contextReads += 1;
+      return ok(makeS18Context());
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/recovery`) {
+      recoveryReads += 1;
+      return ok(makeS18Recovery());
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/events`) {
+      return ok({ items: [], lastSeq: 0, hasMore: false });
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/messages` && method === 'GET') {
+      const initialMessage: CodeMessageDto = {
+        id: s18Ids.initialMessage, codeSessionId: s18Ids.session, senderType: 'owner', workflowSkill: 'auto',
+        workflowMode: 'nbot', content: '运行中的前置任务', events: [], attachments: [], clientMsgId: null, createdAt: occurredAt,
+      };
+      return ok({ items: [initialMessage] });
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/subagents`) return ok({ items: [] });
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/lineage`) {
+      return ok({ parent: session, children: [], grandchildren: [] });
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}/worktree`) {
+      return ok({ sessionId: s18Ids.session, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+        dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [], mergeCommit: null,
+        error: null, checkedAt: occurredAt });
+    }
+    if (url.pathname === `/api/v1/code/status`) {
+      const agentIds = ['codex', 'claude', 'cursor', 'workbuddy', 'agy', 'dsh', 'opencode'] as const;
+      const agents = Object.fromEntries(agentIds.map((id) => [id, { id, name: id, ready: id === 'codex',
+        transport: id === 'codex' ? 'acp' : 'cli' }])) as CodeWorkspaceStatusDto['agents'];
+      return ok({ online: true, nodeId: s18Ids.worker, nodeKey: 's18-worker', hostname: 's18-isolated', platform: 'win32',
+        lastSeenAt: occurredAt, agents, pendingApprovalsCount: sessionState.pendingApprovals,
+        projects: [{ id: s18Ids.project, workerNodeId: s18Ids.worker, name: 'S18 隔离项目', absPath: 'C:/s18-isolated/project',
+          activeSessionCount: 1, createdAt: occurredAt }] });
+    }
+    if (url.pathname === '/api/v1/code/sessions') {
+      return ok({ items: url.searchParams.get('archived') === '1' ? [] : [session] });
+    }
+    if (url.pathname === `/api/v1/code/sessions/${s18Ids.session}`) return ok(session);
+    if (url.pathname === '/api/v1/code/workflows') {
+      return ok({ sourcePath: 'builtin', sourceKind: 'builtin', bundleVersion: 's18-test', skills: [], refreshedAt: occurredAt });
+    }
+    if (url.pathname === '/api/v1/code/permission-rules') return ok({ items: [] });
+    if (url.pathname === '/api/v1/code/agent-activity') return ok({ items: [] });
+    if (url.pathname === '/api/v1/backups/runs') return ok({ items: [], lastFailedRun: null });
+    fallbackRequests.push(url.pathname + url.search);
+    return ok({ items: [] });
+  });
+
+  render(
+    <AuthProvider initialSession={auth(s18Owner)} disableAutoWs={false}>
+      <Bridge /><AppContent initialPath="/chat" />
+    </AuthProvider>,
+  );
+
+  return {
+    sourceRequests,
+    messagesPosts,
+    sendQueueWrites,
+    attentionWrites,
+    fallbackRequests,
+    get stateReads() { return stateReads; },
+    get contextReads() { return contextReads; },
+    get recoveryReads() { return recoveryReads; },
+    get decisionRequests() { return decisionRequests; },
+    holdNextDecision() {
+      let release!: () => void;
+      decisionGate = new Promise<void>((resolve) => { release = resolve; });
+      return () => { decisionGate = null; release(); };
+    },
+    holdNextApprovalRead() {
+      let release!: () => void;
+      approvalReadGate = new Promise<void>((resolve) => { release = resolve; });
+      return () => { approvalReadGate = null; release(); };
+    },
+    emit(event: WsEvent) { act(() => dispatchWs?.(event)); },
+    server: {
+      state: () => sessionState,
+      setSources(nextApprovals: CodeApprovalDto[], nextQuestions: CodeQuestionDto[],
+        nextState: CodeSessionStateDto = sessionState, nextAttention = attentionSnapshot) {
+        approvals = [...nextApprovals];
+        questions = [...nextQuestions];
+        sessionState = nextState;
+        attentionSnapshot = nextAttention;
+      },
+      transitionToQuestionOnly() {
+        approvals = [makeS18Approval({ status: 'withdrawn', cardClass: 'history', decidedAt: occurredAt,
+          closedReason: '原审批已撤回' })];
+        questions = [makeS18Question()];
+        sessionState = { ...sessionState, pendingApprovals: 0, pendingQuestions: 1,
+          session: { ...sessionState.session, status: 'running', activeRunId: s18Ids.run } };
+        attentionSnapshot = withPending([s18QuestionEvent]);
+        rejectDirect = { code: 'PENDING_QUESTION', message: 'Pending question blocks direct send',
+          userMessage: '请先回答当前助手提问。' };
+      },
+      resolveApproval(status: 'approved' | 'rejected' | 'withdrawn' = 'approved') {
+        approvals = [makeS18Approval({ status, cardClass: 'history', decidedAt: occurredAt }) ];
+        sessionState = { ...sessionState, pendingApprovals: 0 };
+      },
+    },
+  };
+}
+
+async function enterS18Session() {
+  const dialog = await openInbox();
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+}
+
+async function waitForS18SessionReady(app: ReturnType<typeof setupS18Workbench>) {
+  await waitFor(() => expect(screen.queryByText('正在连接云端…')).toBeNull());
+  expect(await screen.findByText('当前轮次运行中，发送时：')).toBeInTheDocument();
+  await waitFor(() => expect(app.stateReads).toBeGreaterThan(0));
+  await waitFor(() => expect(app.contextReads).toBeGreaterThan(0));
+}
+
+async function waitForS18SendReady(app: ReturnType<typeof setupS18Workbench>) {
+  await waitForS18SessionReady(app);
+  const loadButtons = screen.getAllByRole('button', { name: /本次加载/ });
+  fireEvent.click(loadButtons[0]!);
+  expect(await screen.findByText('上次扫描成功')).toBeInTheDocument();
+  fireEvent.click(loadButtons[0]!);
+}
+
+// S18：真实 DTO 混合分类时只给 active 卡操作入口，历史 pending 保留真实状态且不自动标读。
+it('renders active and history cards together without making archived pending actionable', async () => {
+  const history = makeS18Approval({ id: s18Ids.archivedApproval, workerReqId: '10000000-0000-4000-8000-000000000020',
+    status: 'pending', cardClass: 'history', inactiveReason: 'archived' });
+  const active = makeS18Approval();
+  const app = setupS18Workbench({ approvals: [history, active], questions: [],
+    attention: withPending([{ ...s18ApprovalEvent, readAt: occurredAt }]) });
+  await enterS18Session();
+  const historyCard = await screen.findByRole('article', { name: '历史审批（只读）' });
+  expect(within(historyCard).getByText('仍待审批（历史，只读）')).toBeInTheDocument();
+  expect(within(historyCard).getByText('旧事项已归档')).toBeInTheDocument();
+  expect(within(historyCard).queryByRole('button')).toBeNull();
+  expect(await screen.findByRole('button', { name: '批准执行' }, { timeout: 5000 })).toBeInTheDocument();
+  await waitFor(() => expect(app.attentionWrites).toEqual([]));
+});
+
+// S18：已决历史显示真实结果，旧通知直达也不会自动标读或产生操作入口。
+it('keeps a decided history result read-only with its server status', async () => {
+  const history = makeS18Approval({ id: s18Ids.decidedApproval, workerReqId: '10000000-0000-4000-8000-000000000021',
+    status: 'approved', cardClass: 'history', decidedAt: occurredAt });
+  const app = setupS18Workbench({ approvals: [history], questions: [], attention: withPending([s18ApprovalEvent]) });
+  await enterS18Session();
+  const card = await screen.findByRole('article', { name: '历史审批（只读）' });
+  expect(within(card).getByText('已批准')).toBeInTheDocument();
+  expect(within(card).getByText('历史事项仅供查看')).toBeInTheDocument();
+  expect(within(card).queryByRole('button')).toBeNull();
+  expect(screen.queryByText('永久等待人工审批')).toBeNull();
+  expect(app.attentionWrites).toEqual([]);
+});
+
+// S18：服务端 DTO 缺少 cardClass 时先完整重取，仍缺失则报错并保持只读，不泄漏原卡内容。
+it('rejects a source response without cardClass and retries the real read', async () => {
+  const source = makeS18Approval();
+  delete source.cardClass;
+  source.commandText = '不应展示的缺分类原卡';
+  const app = setupS18Workbench({ approvals: [source], questions: [], attention: withPending([s18ApprovalEvent]) });
+  await enterS18Session();
+  expect(await screen.findByText('原事项状态暂不可用')).toBeInTheDocument();
+  const ordinaryReads = app.sourceRequests.filter((item) => item.kind === 'approval' &&
+    item.sessionScoped && item.scope === 'ordinary');
+  expect(ordinaryReads.length).toBeGreaterThanOrEqual(2);
+  expect(screen.queryByText('不应展示的缺分类原卡')).toBeNull();
+  expect(screen.queryByRole('button', { name: '批准执行' })).toBeNull();
+  expect(app.attentionWrites).toEqual([]);
+});
+
+// S18：收到已决实时帧后，精确历史 A 必须继续显示服务端真实结果，不能被本地 settled 记忆隐藏。
+it('keeps the exact decided approval visible as read-only history after approval.resolved', async () => {
+  const app = setupS18Workbench({ approvals: [makeS18Approval()], questions: [],
+    attention: withPending([{ ...s18ApprovalEvent, readAt: occurredAt }]) });
+  await enterS18Session();
+  await waitForS18SessionReady(app);
+  expect(await screen.findByRole('button', { name: '批准执行' })).toBeInTheDocument();
+  app.server.resolveApproval('approved');
+  app.emit({ type: 'code.approval.resolved', timestamp: occurredAt,
+    payload: { approvalId: s18Ids.approval, codeSessionId: s18Ids.session, status: 'approved' } });
+  const card = await screen.findByRole('article', { name: '历史审批（只读）' });
+  expect(within(card).getByText('已批准')).toBeInTheDocument();
+  expect(within(card).queryByRole('button')).toBeNull();
+  expect(screen.queryByText('原事项已处理或无法访问')).toBeNull();
+  expect(screen.queryByRole('button', { name: '批准执行' })).toBeNull();
+});
+
+// S18：真实实时帧先触发重取、HTTP 成功稍后到达时，也只能由更新后的权威读取恢复历史卡。
+it('reloads authoritative history when a successful decision invalidates an in-flight refresh', async () => {
+  const app = setupS18Workbench({ approvals: [makeS18Approval()], questions: [],
+    attention: withPending([{ ...s18ApprovalEvent, readAt: occurredAt }]) });
+  await enterS18Session();
+  await screen.findByRole('button', { name: '批准执行' }, { timeout: 5000 });
+  await waitFor(() => expect(screen.getByRole('button', { name: '批准执行' })).toBeEnabled(), { timeout: 5000 });
+  const releaseApprovalRead = app.holdNextApprovalRead();
+  const releaseDecision = app.holdNextDecision();
+  const approvalReadsBefore = app.sourceRequests.filter((item) => item.kind === 'approval' &&
+    item.sessionScoped && item.scope === 'ordinary').length;
+  fireEvent.click(screen.getByRole('button', { name: '批准执行' }));
+  await waitFor(() => expect(app.decisionRequests).toBe(1));
+  app.server.resolveApproval('approved');
+  app.emit({ type: 'code.approval.resolved', timestamp: occurredAt,
+    payload: { approvalId: s18Ids.approval, codeSessionId: s18Ids.session, status: 'approved' } });
+  await waitFor(() => expect(app.sourceRequests.filter((item) => item.kind === 'approval' &&
+    item.sessionScoped && item.scope === 'ordinary').length).toBeGreaterThan(approvalReadsBefore));
+  releaseDecision();
+  await act(async () => { await Promise.resolve(); });
+  releaseApprovalRead();
+  const history = await screen.findByRole('article', { name: '历史审批（只读）' });
+  expect(within(history).getByText('已批准')).toBeInTheDocument();
+  expect(within(history).queryByRole('button')).toBeNull();
+});
+
+// S18：页面仍保留旧审批 A 时服务端已切到提问 Q；真实直发 409 后只重取服务端资格并保留草稿。
+it('refreshes source cards after a server PENDING_QUESTION conflict', async () => {
+  const app = setupS18Workbench({ approvals: [makeS18Approval()], questions: [],
+    attention: withPending([{ ...s18ApprovalEvent, readAt: occurredAt }]) });
+  await enterS18Session();
+  await waitForS18SendReady(app);
+  expect(await screen.findByRole('button', { name: '批准执行' })).toBeInTheDocument();
+  const sourceReadsBeforeChange = app.sourceRequests.length;
+  app.server.transitionToQuestionOnly();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  // 未发 WS 变化帧时继续保留旧页面，保证随后确实从旧活动 A 发起了一次页面点击。
+  expect(app.sourceRequests).toHaveLength(sourceReadsBeforeChange);
+  fireEvent.click(screen.getByRole('button', { name: '打断并发送' }));
+  const input = screen.getByPlaceholderText(/直接输入开发任务/);
+  fireEvent.change(input, { target: { value: '发送前已写好但尚未被页面看见提问' } });
+  fireEvent.click(screen.getByRole('button', { name: '发送消息' }));
+  await waitFor(() => expect(app.messagesPosts).toHaveLength(1));
+  const afterConflict = app.sourceRequests.filter((item) => item.phase === 'after-conflict');
+  await waitFor(() => expect(afterConflict.filter((item) => item.kind === 'approval' && item.scope === 'ordinary' &&
+    item.sessionScoped).length).toBeGreaterThan(0));
+  await waitFor(() => expect(afterConflict.filter((item) => item.kind === 'question' && item.scope === 'ordinary').length)
+    .toBeGreaterThan(0));
+  await waitFor(() => expect(afterConflict.filter((item) => item.kind === 'approval' && item.scope === 'exact').length)
+    .toBeGreaterThan(0));
+  expect(app.messagesPosts[0]?.phase).toBe('before-conflict');
+  expect(app.messagesPosts[0]?.body.content).toBe('发送前已写好但尚未被页面看见提问');
+  expect(app.messagesPosts).toHaveLength(1);
+  expect(app.sendQueueWrites).toEqual([]);
+  expect(await screen.findByText('任务暂未发送')).toBeInTheDocument();
+  expect(screen.getByText('请先回答当前助手提问，新的任务暂未发送。')).toBeInTheDocument();
+  expect(screen.getByText('请先回答当前助手提问。')).toBeInTheDocument();
+  expect(input).toHaveValue('发送前已写好但尚未被页面看见提问');
+  const historyCard = await screen.findByRole('article', { name: '历史审批（只读）' });
+  expect(within(historyCard).getByText('已撤回')).toBeInTheDocument();
+  expect(within(historyCard).queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('button', { name: '批准执行' })).toBeNull();
+  const activeQuestion = screen.getByText('当前活动提问 Q').closest(`[data-code-question-id="${s18Ids.question}"]`);
+  expect(activeQuestion).not.toBeNull();
+  expect(app.server.state()).toMatchObject({ pendingApprovals: 0, pendingQuestions: 1,
+    session: { status: 'running', activeRunId: s18Ids.run } });
 });
