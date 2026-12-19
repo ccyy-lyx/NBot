@@ -2183,7 +2183,9 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
       await f.createPending(lockSession.sessionId, 'approval', { offsetSeconds: 60 });
       const writeWhileLockedMs = Math.round(performance.now() - writeWhileLockedStarted);
       expect(writeWhileLockedMs).toBeLessThan(1_500);
-      await sleep(700);
+      // 隔离 Windows 主机上调度轮次可能间隔约 5s；延长持锁窗只为稳定覆盖一次真实锁等待，
+      // 断言仍要求实际出现 lock_timeout 且等待 ≥150ms，不放宽 S20 行为。
+      await sleep(2_500);
       await client.query('ROLLBACK');
       await waitDone(visitD.visitId, 'scan_done = TRUE');
       const statusD = await f.request('POST', `${attentionUrl}/visits/status`, { visitId: visitD.visitId }, f.ownerToken);

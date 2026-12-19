@@ -43,7 +43,6 @@ import {
   advanceAttentionRevisionsAfterRestore,
   reconcileAttentionForRestore,
 } from './codeAttention.js';
-import { advanceDataEpochForRestore } from './codeAttentionProtocol.js';
 import {
   readProjectionGenerationMap,
   rebuildAttentionProjectionsForRestoreTx,
@@ -164,8 +163,11 @@ const VISIT_DERIVED_TABLES = [
   'code_attention_visits',
 ] as const;
 
-/** S21 旧端检查点表：派生缓存，不进入备份并在恢复事务内清空重建。 */
-const LEGACY_CHECKPOINT_TABLES = ['code_attention_legacy_checkpoints'] as const;
+/** S21 旧端检查点与刷新原意图：派生缓存，不进入备份并在恢复事务内清空重建。 */
+const LEGACY_CHECKPOINT_TABLES = [
+  'code_attention_legacy_checkpoints',
+  'code_attention_refresh_intents',
+] as const;
 const DERIVED_RESTORE_TABLES = [...VISIT_DERIVED_TABLES, ...LEGACY_CHECKPOINT_TABLES] as const;
 
 /** 兼容旧版 0056 归档缺少跨实例队列租约列：恢复后在同一事务内幂等补齐，派生列不携带归档数据。 */
@@ -486,6 +488,46 @@ function buildSigV4Headers(params: {
 /** 构造安全的表名白名单映射，彻底防 SQL 注入 */
 const VALID_TABLE_SET = new Set<string>(LOGICAL_TABLES_ORDERED);
 const VALID_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
+
+/**
+ * S21：恢复进入维护并排空后、替换业务数据前，独立提交推进数据代。
+ * 同一事务同时吊销换代前仍活跃的登录会话，保证成功恢复与「开始切换后回滚」两条路径
+ * 都不能让旧登录续到新代；成功回放后仍由恢复事务再次吊销归档会话并清理派生检查点。
+ */
+export async function advanceDataEpochForRestore(
+  db: DbContext
+): Promise<{ dataEpoch: string; generation: string }> {
+  return db.withTransaction(async (tx) => {
+    const [row] = await tx.query<{ data_epoch: string; generation: string }>(
+      `UPDATE backup_restore_data_epoch
+          SET data_epoch = gen_random_uuid(),
+              generation = generation + 1,
+              updated_at = NOW()
+        WHERE singleton
+        RETURNING data_epoch::text AS data_epoch, generation::text AS generation`
+    );
+    if (!row?.data_epoch || !row.generation) {
+      throw new Error('backup_restore_data_epoch control record is missing');
+    }
+    // 换代前活动会话与新代批次同事务失效：回滚分支不会撤销这里的吊销，旧 refresh/sid 无法换发新代。
+    await tx.query(
+      `UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, NOW()) WHERE revoked_at IS NULL`
+    );
+    const [present] = await tx.query<{ present: string | null }>(
+      `SELECT to_regclass('public.code_attention_legacy_checkpoints')::text AS present`
+    );
+    if (present?.present) {
+      await tx.query('DELETE FROM code_attention_legacy_checkpoints');
+    }
+    const [intentsPresent] = await tx.query<{ present: string | null }>(
+      `SELECT to_regclass('public.code_attention_refresh_intents')::text AS present`
+    );
+    if (intentsPresent?.present) {
+      await tx.query('DELETE FROM code_attention_refresh_intents');
+    }
+    return { dataEpoch: row.data_epoch, generation: row.generation };
+  });
+}
 
 interface RestoreTxWorkOptions {
   format: 'pg_custom' | 'nbot_logical_v1';

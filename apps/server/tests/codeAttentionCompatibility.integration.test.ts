@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { copyFile, mkdtemp, readdir, rm } from 'node:fs/promises';
@@ -13,18 +14,23 @@ import { transformWithEsbuild } from 'vite';
 import WebSocket from 'ws';
 import pg from 'pg';
 import {
+  ErrorCode,
+  type AttentionVisitKItem,
+} from '@nbot/shared';import { createApp } from '../src/app.js';
+import { createDbContext, type DbContext } from '../src/db/index.js';
+import { decryptBuffer } from '../src/lib/crypto.js';
+import { signAccessToken } from '../src/services/authService.js';
+import {
   ATTENTION_CLIENT_PROTOCOL,
   ATTENTION_CLIENT_PROTOCOL_HEADER,
   ATTENTION_COMPAT_ERRORS,
   ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS,
   ATTENTION_REFRESH_PROTOCOL,
-  ErrorCode,
-  type AttentionVisitKItem,
-} from '@nbot/shared';
-import { createApp } from '../src/app.js';
-import { createDbContext, type DbContext } from '../src/db/index.js';
-import { decryptBuffer } from '../src/lib/crypto.js';
-import { signAccessToken } from '../src/services/authService.js';
+  CodeAttentionCompatibilityService,
+  type LegacyCompatibilityDeps,
+  type LegacySnapshotBuild,
+} from '../src/services/codeAttentionCompatibility.js';
+import { computePermissionGeneration } from '../src/services/codeAttentionProtocol.js';
 import { digestAttentionKItems } from '../src/services/codeAttentionVisits.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
@@ -55,6 +61,51 @@ async function loadLegacyWsParser(): Promise<
     (event: { type: string; payload?: unknown }) => { revision: string; affectedIds: string[]; refetchAll: boolean } | null;
 }
 const legacyReadCodeAttentionChange = await loadLegacyWsParser();
+
+/**
+ * 真实旧 Hook：读取 apps/web 的 useCodeAttention 源文件转译后执行，由真实 React + jsdom 驱动。
+ * 仅替换其网络/WS 依赖为真实回环 HTTP 与真实旧协议帧，验证合并、竞态、重试与呈现边界。
+ */
+async function loadLegacyAttentionHook(): Promise<(options: Record<string, unknown>) => Record<string, unknown>> {
+  const source = readFileSync(
+    fileURLToPath(new URL('../../../apps/web/src/hooks/useCodeAttention.ts', import.meta.url)), 'utf8'
+  );
+  const transformed = await transformWithEsbuild(source, 'useCodeAttention.ts', {
+    loader: 'ts', format: 'cjs', target: 'node20',
+  });
+  const moduleObject: { exports: Record<string, unknown> } = { exports: {} };
+  const React = await import('react');
+  const context = {
+    module: moduleObject,
+    exports: moduleObject.exports,
+    require: (id: string) => {
+      if (id === 'react') return React;
+      if (id === '@nbot/shared') return { ErrorCode: { ALREADY_RESOLVED: 'ALREADY_RESOLVED' } };
+      if (id === '../lib/api') {
+        return {
+          ApiClientError: class ApiClientError extends Error {
+            status: number; code: string | undefined;
+            constructor(message: string, options?: { status?: number; code?: string }) {
+              super(message); this.status = options?.status ?? 0; this.code = options?.code;
+            }
+          },
+          getApiBaseUrl: () => '',
+        };
+      }
+      if (id === '../lib/nativeBridge') return {};
+      if (id === '../lib/wsClient') return { readCodeAttentionChange: legacyReadCodeAttentionChange };
+      throw new Error(`unexpected legacy hook import: ${id}`);
+    },
+    console, setTimeout, clearTimeout, setInterval, clearInterval, URL, Buffer, AbortController,
+    BigInt, queueMicrotask, structuredClone,
+    document: (globalThis as { document?: unknown }).document,
+    window: (globalThis as { window?: unknown }).window,
+    navigator: (globalThis as { navigator?: unknown }).navigator,
+  };
+  vm.runInNewContext(transformed.code, context);
+  return moduleObject.exports.useCodeAttention as
+    (options: Record<string, unknown>) => Record<string, unknown>;
+}
 
 const migrationsDir = fileURLToPath(new URL('../drizzle/', import.meta.url));
 const testMasterKey = 'nbot-s21-master-key-32bytes-safe!!';
@@ -299,6 +350,29 @@ it('S21 0057 迁移：空库/0054/0055/0056 旧库升级与二次执行幂等，
     expect(indexes.map((row) => row.indexname).sort()).toEqual([
       'code_attention_legacy_checkpoints_pkey', 'idx_attention_legacy_checkpoints_epoch',
     ]);
+    // 0057 同时持久绑定会话数据代并建立有界刷新原意图表。
+    const sessionEpoch = await emptyDb.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'user_sessions' AND column_name = 'data_epoch'`
+    );
+    expect(sessionEpoch).toHaveLength(1);
+    const intentColumns = await emptyDb.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'code_attention_refresh_intents'
+        ORDER BY ordinal_position`
+    );
+    expect(intentColumns.map((row) => row.column_name)).toEqual([
+      'intent_id', 'user_id', 'session_id', 'data_epoch', 'uses', 'first_used_at', 'expires_at',
+    ]);
+    // Drizzle 声明与 SQL 同名的版本非负约束在真库生效。
+    const [reviewUser] = await emptyDb.query<{ id: string }>(
+      `INSERT INTO users (username, display_name, role, status, token_version, avatar_color)
+       VALUES ('revision-check', 'Revision Check', 'owner', 'active', 1, 'slate') RETURNING id`
+    );
+    await expect(emptyDb.query(
+      `INSERT INTO code_attention_legacy_checkpoints (owner_user_id, data_epoch, revision)
+       VALUES ($1, $2::uuid, -1)`, [reviewUser!.id, randomUUID()]
+    )).rejects.toThrow(/code_attention_legacy_checkpoints_revision_check/);
     // 直接重复执行 0057 SQL 不报错且不改变结构。
     const sql = await (await import('node:fs/promises')).readFile(
       path.join(migrationsDir, '0057_code_attention_compat.sql'), 'utf8'
@@ -475,6 +549,306 @@ it('S21 旧端固定检查点：窗口内同一清单/计数、能力头读当�
   });
 }, 120_000);
 
+it('S21 旧端分页边界：区第 201 项、组第 101 项、组内第 51 条、较晚会话与失效会话均按真实获权同版返回', async () => {
+  await withCompatFixture(async (f) => {
+    const main = await f.seedSession();
+    const later = await f.seedSession();
+    const groupSession = await f.seedSession();
+    const manyGroups = await f.seedSession();
+
+    // 主会话 205 条待办（超过 200 缓存）：旧端必须能翻到第 201 项而不是假终点。
+    await f.db.query(
+      `INSERT INTO code_approvals (code_session_id, worker_req_id, action_type, status, command_text)
+       SELECT $1, 'bulk-req-' || g, 'terminal_exec', 'pending', 'echo bulk'
+         FROM generate_series(1, 205) AS g`, [main.sessionId]
+    );
+    await f.db.query(
+      `INSERT INTO code_attention_events
+         (owner_user_id, code_session_id, kind, source_key, source_id, occurred_at)
+       SELECT $1, $2, 'approval', 'approval:' || a.id, a.id,
+              NOW() - (a.seq || ' seconds')::interval
+         FROM (SELECT id, row_number() OVER (ORDER BY id) AS seq
+                 FROM code_approvals WHERE code_session_id = $2) a`,
+      [f.ownerId, main.sessionId]
+    );
+    // 较晚会话独立 3 条待办：全局前 200 被主会话占满时仍必须能查到本会话清单。
+    await f.db.query(
+      `INSERT INTO code_approvals (code_session_id, worker_req_id, action_type, status, command_text)
+       SELECT $1, 'later-req-' || g, 'terminal_exec', 'pending', 'echo later'
+         FROM generate_series(1, 3) AS g`, [later.sessionId]
+    );
+    await f.db.query(
+      `INSERT INTO code_attention_events
+         (owner_user_id, code_session_id, kind, source_key, source_id, occurred_at)
+       SELECT $1, $2, 'approval', 'approval:' || a.id, a.id, NOW() - INTERVAL '10 seconds'
+         FROM code_approvals a WHERE a.code_session_id = $2`, [f.ownerId, later.sessionId]
+    );
+    // 单组 55 条近期动态（超过每组 50 条缓存）：组内第 51 条必须可续页取得。
+    await f.db.query(
+      `INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+       SELECT $1, $2, 'failed', 'run:group-bulk:' || g, NOW() - (g || ' seconds')::interval
+         FROM generate_series(1, 55) AS g`, [f.ownerId, groupSession.sessionId]
+    );
+    // 105 个较晚分组：必须能翻到第 101 组。
+    await f.db.query(
+      `INSERT INTO code_sessions (project_id, agent_id, title)
+       SELECT $1, 'codex', 'many-group-' || g FROM generate_series(1, 105) AS g`,
+      [manyGroups.projectId]
+    );
+    await f.db.query(
+      `INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+       SELECT $1, s.id, 'failed', 'run:many:' || s.id, NOW() - INTERVAL '5 seconds'
+         FROM code_sessions s
+        WHERE s.project_id = $2 AND s.title LIKE 'many-group-%'`, [f.ownerId, manyGroups.projectId]
+    );
+    // 让下一次读取按真实来源重建分组投影。
+    await f.db.query(
+      `UPDATE code_attention_group_cache_meta
+          SET valid_until = clock_timestamp() - INTERVAL '1 second'
+        WHERE owner_user_id = $1`, [f.ownerId]
+    );
+    await f.markLegacy();
+
+    const first = await f.request('GET', `${attentionUrl}?view=pending&limit=20`, undefined, f.ownerToken);
+    expect(first.statusCode, first.body).toBe(200);
+    const revision = first.json().data.revision as string;
+    expect(BigInt(revision)).toBeGreaterThanOrEqual(0);
+    const pendingIds = new Set<string>([...first.json().data.pending.map((item: { id: string }) => item.id)]);
+    let pendingCursor = first.json().data.nextCursor as string | null;
+    let pendingPages = 1;
+    while (pendingCursor && pendingPages < 30) {
+      const page = await f.request(
+        'GET', `${attentionUrl}?view=pending&limit=20&cursor=${encodeURIComponent(pendingCursor)}`,
+        undefined, f.ownerToken
+      );
+      expect(page.statusCode, page.body).toBe(200);
+      expect(page.json().data.revision).toBe(revision);
+      for (const item of page.json().data.pending as Array<{ id: string }>) pendingIds.add(item.id);
+      pendingCursor = page.json().data.nextCursor as string | null;
+      pendingPages += 1;
+    }
+    // 205 主会话 + 3 较晚会话 = 208 条，第 201 项及其后均实际返回。
+    expect(pendingIds.size).toBe(208);
+    expect(pendingPages).toBeGreaterThan(10);
+
+    // 会话筛选按真实会话先筛选再分页；较晚会话不因全局缓存占满而变成空清单。
+    const laterList = await f.request(
+      'GET', `${attentionUrl}?view=pending&sessionId=${later.sessionId}&limit=20`,
+      undefined, f.ownerToken
+    );
+    expect(laterList.statusCode, laterList.body).toBe(200);
+    expect(laterList.json().data.pending).toHaveLength(3);
+    expect(laterList.json().data.pending.every((item: { sessionId: string }) => item.sessionId === later.sessionId))
+      .toBe(true);
+    // 原入口资格检查与 404 语义保留。
+    const missingSession = await f.request(
+      'GET', `${attentionUrl}?view=pending&sessionId=${randomUUID()}&limit=20`, undefined, f.ownerToken
+    );
+    expect(missingSession.statusCode).toBe(404);
+    expect(missingSession.json().error.code).toBe(ErrorCode.NOT_FOUND);
+
+    // 组第 101 项：翻页跨过 100 个首屏缓存组仍继续返回真实分组。
+    const recentFirst = await f.request('GET', `${attentionUrl}?view=recent&limit=20`, undefined, f.ownerToken);
+    expect(recentFirst.statusCode, recentFirst.body).toBe(200);
+    const groupIds = new Set<string>(
+      recentFirst.json().data.recent.map((group: { id: string }) => group.id)
+    );
+    let groupCursor = recentFirst.json().data.nextCursor as string | null;
+    let groupPages = 1;
+    while (groupCursor && groupPages < 20) {
+      const page = await f.request(
+        'GET', `${attentionUrl}?view=recent&limit=20&cursor=${encodeURIComponent(groupCursor)}`,
+        undefined, f.ownerToken
+      );
+      expect(page.statusCode, page.body).toBe(200);
+      expect(page.json().data.revision).toBe(revision);
+      for (const group of page.json().data.recent as Array<{ id: string }>) groupIds.add(group.id);
+      groupCursor = page.json().data.nextCursor as string | null;
+      groupPages += 1;
+    }
+    expect(groupIds.size).toBeGreaterThanOrEqual(106);
+    expect(groupPages).toBeGreaterThan(5);
+
+    // 组内第 51 条：预览 50 条上限之外仍能按同版本游标续页。
+    const groupTarget = recentFirst.json().data.recent.find(
+      (group: { sessionId: string }) => group.sessionId === groupSession.sessionId
+    ) as { id: string; sourceCount: number } | undefined;
+    expect(groupTarget).toBeTruthy();
+    expect(groupTarget!.sourceCount).toBe(55);
+    const groupItems: string[] = [];
+    let groupItemCursor: string | null = null;
+    let groupItemPages = 0;
+    do {
+      const page = await f.request(
+        'GET',
+        `${attentionUrl}/groups/${groupTarget!.id}?revision=${revision}&limit=20` +
+          (groupItemCursor ? `&cursor=${encodeURIComponent(groupItemCursor)}` : ''),
+        undefined, f.ownerToken
+      );
+      expect(page.statusCode, page.body).toBe(200);
+      groupItems.push(...(page.json().data.items as Array<{ id: string }>).map((item) => item.id));
+      groupItemCursor = page.json().data.cursor as string | null;
+      groupItemPages += 1;
+    } while (groupItemCursor && groupItemPages < 10);
+    expect(groupItemPages).toBe(3);
+    expect(new Set(groupItems).size).toBe(55);
+  });
+}, 180_000);
+
+it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试、权限变化只发空 ID 全量失效', async () => {
+  await withCompatFixture(async (f) => {
+    const epoch = (await f.currentEpoch()).dataEpoch;
+    const emptyScope = {
+      pending: [], pendingAnchors: [], ignored: [], ignoredAnchors: [], recent: [], recentAnchors: [],
+      truncated: { pending: false, ignored: false, recent: false, recentItems: false },
+    };
+    const build = (revision: string, permissionGeneration = '1'): LegacySnapshotBuild => ({
+      revision,
+      quiet: false,
+      counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 },
+      dataEpoch: epoch,
+      permissionGeneration,
+      capturedAt: new Date().toISOString(),
+      scope: { ...emptyScope },
+    });
+    const framesA: Array<Record<string, unknown>> = [];
+    const framesB: Array<Record<string, unknown>> = [];
+    const hub = (frames: Array<Record<string, unknown>>) => ({
+      isDeliveryOpen: () => true,
+      sendLegacyAttentionCheckpoint: (_userId: string, payload: Record<string, unknown>) => { frames.push(payload); },
+    });
+    const depsFor = (builder: () => Promise<LegacySnapshotBuild>): LegacyCompatibilityDeps => ({
+      buildSnapshot: () => builder(),
+      validateSnapshot: async () => true,
+      readLiveList: async () => { throw new Error('not used'); },
+      sessionAvailable: async () => true,
+      readGroup: async () => { throw new Error('not used'); },
+      sealListCursor: () => 'cursor',
+    });
+    const db2 = usesPostgres ? await createDbContext({ databaseUrl: f.databaseUrl }) : f.db;
+    let aRevision = '5';
+    let bRevision = '3';
+    const serviceA = new CodeAttentionCompatibilityService(f.db, hub(framesA), depsFor(async () => build(aRevision)));
+    const serviceB = new CodeAttentionCompatibilityService(db2, hub(framesB), depsFor(async () => build(bRevision)));
+    serviceA.start(); serviceB.start();
+    const drive = (service: CodeAttentionCompatibilityService) =>
+      (service as unknown as { publishOwner: (ownerId: string) => Promise<void> }).publishOwner(f.ownerId);
+    const resetBeat = async () => {
+      await f.db.query(
+        `UPDATE code_attention_legacy_checkpoints
+            SET published_at = clock_timestamp() - INTERVAL '3 seconds',
+                valid_until = clock_timestamp() + INTERVAL '1 second'
+          WHERE owner_user_id = $1`, [f.ownerId]
+      );
+    };
+    const revisionRow = async () => (await f.db.query<{ revision: string; snapshot: Record<string, unknown> }>(
+      `SELECT revision::text AS revision, snapshot
+         FROM code_attention_legacy_checkpoints
+        WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epoch]
+    ))[0];
+
+    // 较新版本先发布，随后较晚完成的旧快照不能覆盖，也不能发出旧版本帧。
+    serviceA.queueLegacyChange(f.ownerId, { revision: '5', affectedIds: ['a'], refetchAll: false, dataEpoch: epoch });
+    await resetBeat();
+    await drive(serviceA);
+    expect((await revisionRow())?.revision).toBe('5');
+    expect(framesA).toHaveLength(1);
+    serviceB.queueLegacyChange(f.ownerId, { revision: '3', affectedIds: ['b'], refetchAll: false, dataEpoch: epoch });
+    await resetBeat();
+    await drive(serviceB);
+    expect((await revisionRow())?.revision).toBe('5');
+    expect(framesB).toHaveLength(0);
+
+    // 节拍共用：另一实例刚发布后的下一拍之前不立即发送；过期后可继续发布更高版本。
+    bRevision = '6';
+    serviceB.queueLegacyChange(f.ownerId, { revision: '6', affectedIds: ['c'], refetchAll: false, dataEpoch: epoch });
+    await f.db.query(
+      `UPDATE code_attention_legacy_checkpoints
+          SET published_at = clock_timestamp(), valid_until = clock_timestamp() + INTERVAL '1 second'
+        WHERE owner_user_id = $1`, [f.ownerId]
+    );
+    await drive(serviceB);
+    expect(framesB).toHaveLength(0);
+    expect((await revisionRow())?.revision).toBe('5');
+    await resetBeat();
+    await drive(serviceB);
+    expect((await revisionRow())?.revision).toBe('6');
+    expect(framesB).toHaveLength(1);
+
+    // 权限代变化：形成帧时的旧权限代与当前快照不一致，只发空 ID 全量失效。
+    aRevision = '7';
+    serviceA.queueLegacyChange(f.ownerId, {
+      revision: '7', affectedIds: ['secret-id'], refetchAll: false, dataEpoch: epoch, permissionGeneration: 'old',
+    });
+    await resetBeat();
+    await drive(serviceA);
+    expect(framesA.at(-1)).toMatchObject({ revision: '7', affectedIds: [], refetchAll: true });
+
+    // 后台构建持续失败：进程存活、不发送任何帧、有界重试耗尽后检查点失效，下一次真实读取重建。
+    let attempts = 0;
+    const faultDb = usesPostgres ? await createDbContext({ databaseUrl: f.databaseUrl }) : f.db;
+    const faultService = new CodeAttentionCompatibilityService(faultDb, hub([]), depsFor(async () => {
+      attempts += 1;
+      throw new Error('simulated checkpoint build failure');
+    }));
+    faultService.start();
+    faultService.queueLegacyChange(f.ownerId, { revision: '9', affectedIds: ['x'], refetchAll: false, dataEpoch: epoch });
+    await resetBeat();
+    await drive(faultService);
+    await resetBeat();
+    await drive(faultService);
+    await resetBeat();
+    await drive(faultService);
+    expect(attempts).toBeGreaterThanOrEqual(3);
+    const invalidated = await revisionRow();
+    expect(invalidated?.revision).toBe('7');
+    const [windowRow] = await f.db.query<{ stale: boolean }>(
+      `SELECT valid_until <= clock_timestamp() AS stale FROM code_attention_legacy_checkpoints
+        WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epoch]
+    );
+    expect(windowRow?.stale).toBe(true);
+    // Hub 仍存活：旧端真实 HTTP 读取按权威事实重建并返回 200。
+    const recovered = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
+    expect(recovered.statusCode, recovered.body).toBe(200);
+    await faultService.close();
+
+    // 实际交接门：旧端连接收到帧前复核当前权限代；不一致时零旧 ID 外发。
+    const legacyWs = await f.connectWs();
+    await f.markLegacy();
+    const [permRow] = await f.db.query<{ generation: string; token_version: number }>(
+      `SELECT p.generation::text AS generation, u.token_version
+         FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1`, [f.ownerId]
+    );
+    const currentPermission = computePermissionGeneration(permRow!.generation, permRow!.token_version);
+    f.bundle.clientHub.sendLegacyAttentionCheckpoint(f.ownerId, {
+      revision: '11', affectedIds: ['stale-id'], refetchAll: false, dataEpoch: epoch,
+      permissionGeneration: 'not-current',
+    });
+    await vi.waitFor(() => {
+      expect(legacyWs.frames.some((frame) =>
+        frame.type === 'code.attention.changed' && frame.payload?.revision === '11')).toBe(true);
+    }, { timeout: 3000, interval: 20 });
+    const staleFrame = legacyWs.frames.find((frame) =>
+      frame.type === 'code.attention.changed' && frame.payload?.revision === '11')!;
+    expect(staleFrame.payload?.affectedIds).toEqual([]);
+    expect(staleFrame.payload?.refetchAll).toBe(true);
+    f.bundle.clientHub.sendLegacyAttentionCheckpoint(f.ownerId, {
+      revision: '12', affectedIds: ['current-id'], refetchAll: false, dataEpoch: epoch,
+      permissionGeneration: currentPermission,
+    });
+    await vi.waitFor(() => {
+      expect(legacyWs.frames.some((frame) =>
+        frame.type === 'code.attention.changed' && frame.payload?.revision === '12')).toBe(true);
+    }, { timeout: 3000, interval: 20 });
+    const currentFrame = legacyWs.frames.find((frame) =>
+      frame.type === 'code.attention.changed' && frame.payload?.revision === '12')!;
+    expect(currentFrame.payload?.affectedIds).toEqual(['current-id']);
+    await serviceA.close(); await serviceB.close();
+    if (db2 !== f.db) await db2.close();
+    if (faultDb !== f.db) await faultDb.close();
+  });
+}, 120_000);
+
 it('S21 旧端快照到期每读复核、撤权后立即失效，固定检查点不长期保留旧态', async () => {
   await withCompatFixture(async (f) => {
     const { projectId, sessionId } = await f.seedSession();
@@ -558,8 +932,9 @@ it('S21 新协议刷新与旧登录反重放：同代同登录有界续期、旧
       dataEpoch: randomUUID(),
       intentId: randomUUID(),
     });
-    expect(badEpoch.statusCode).toBe(409);
-    expect(badEpoch.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+    // 请求自报旧/错误代不能换发当前代：旧代/跨代会话统一 401，不再返回可被当作重试信号的 409。
+    expect(badEpoch.statusCode).toBe(401);
+    expect(badEpoch.json().error.code).toBe('AUTH_REVOKED');
     const badSid = await f.request('POST', '/api/v1/auth/refresh', {
       refreshToken: f.ownerRefreshToken,
       refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
@@ -596,15 +971,15 @@ it('S21 新协议刷新与旧登录反重放：同代同登录有界续期、旧
       dataEpoch: epoch1.dataEpoch,
       intentId: randomUUID(),
     });
-    expect(staleRefreshProtocol.statusCode).toBe(409);
-    expect(staleRefreshProtocol.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+    expect(staleRefreshProtocol.statusCode).toBe(401);
+    expect(staleRefreshProtocol.json().error.code).toBe('AUTH_REVOKED');
 
-    // 未登记旧端的普通令牌保持 S19 既有 401 语义。
+    // 未登记旧端的普通令牌同样按真实路由/签名代识别旧兼容写：旧代固定 409，不返回可自动刷新的 401。
     const staleWrite = await f.request('PATCH', `${attentionUrl}/events`, {
       action: 'ignore', ids: [approval.eventId],
     }, staleToken);
-    expect(staleWrite.statusCode).toBe(401);
-    expect(staleWrite.json().error.code).toBe(ErrorCode.UNAUTHORIZED);
+    expect(staleWrite.statusCode).toBe(409);
+    expect(staleWrite.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
 
     // 显式重新登录取得当前代凭据，旧协议刷新与迟到 401 仍无法重放旧写；新代可正常处理原事项。
     const login = await f.request('POST', '/api/v1/auth/login', {
@@ -619,13 +994,21 @@ it('S21 新协议刷新与旧登录反重放：同代同登录有界续期、旧
     expect(newMe.json().data.dataEpoch).toBe(epoch2);
     expect(newMe.json().data.sid).not.toBe(f.ownerSid);
     // 迟到的旧刷新（旧会话）晚于新登录到达仍被拒，且旧写请求不会重放。
+    const beforeLate = await f.db.query<{ count: number }>('SELECT COUNT(*)::int AS count FROM user_sessions');
     const lateOldRefresh = await f.request('POST', '/api/v1/auth/refresh', { refreshToken: f.ownerRefreshToken });
     expect(lateOldRefresh.statusCode).toBe(401);
     expect(lateOldRefresh.json().error.code).toBe('AUTH_REVOKED');
     const lateOldWrite = await f.request('PATCH', `${attentionUrl}/events`, {
       action: 'ignore', ids: [approval.eventId],
     }, staleToken);
-    expect(lateOldWrite.statusCode).toBe(401);
+    // 服务端固定 409 且不进入可自动续期的 401 分支：旧客户端不会因此清掉或重放新登录。
+    expect(lateOldWrite.statusCode).toBe(409);
+    expect(lateOldWrite.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+    const afterLate = await f.db.query<{ count: number }>('SELECT COUNT(*)::int AS count FROM user_sessions');
+    expect(afterLate).toEqual(beforeLate);
+    const newMeStill = await f.request('GET', '/api/v1/auth/me', undefined, newToken);
+    expect(newMeStill.statusCode).toBe(200);
+    expect(newMeStill.json().data.sid).toBe(newMe.json().data.sid);
     const [unchanged] = await f.db.query<{ ignored_at: string | null; read_at: string | null }>(
       'SELECT ignored_at::text AS ignored_at, read_at::text AS read_at FROM code_attention_events WHERE id = $1',
       [approval.eventId]
@@ -651,6 +1034,46 @@ it('S21 新协议刷新与旧登录反重放：同代同登录有界续期、旧
     expect(newRefreshed.statusCode, newRefreshed.body).toBe(200);
     expect(newRefreshed.json().data.sid).toBe(newSid);
     expect(newRefreshed.json().data.dataEpoch).toBe(epoch2);
+
+    // 原意图服务端有界核验：错误绑定其他登录、超过约定次数、过期都失败，不能只凭请求自报标识签发。
+    const secondLogin = await f.request('POST', '/api/v1/auth/login', {
+      username: f.ownerUsername, password: f.ownerPassword,
+    });
+    expect(secondLogin.statusCode, secondLogin.body).toBe(200);
+    const secondRefresh = secondLogin.json().data.refreshToken as string;
+    const secondMe = await f.request('GET', '/api/v1/auth/me', undefined, secondLogin.json().data.accessToken);
+    const secondSid = secondMe.json().data.sid as string;
+    const sharedIntent = randomUUID();
+    const bindIntent = async (refreshToken: string, sid: string, intentId: string) => f.request(
+      'POST', '/api/v1/auth/refresh', {
+        refreshToken, refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
+        sid, dataEpoch: epoch2, intentId,
+      }
+    );
+    const firstIntentUse = await bindIntent(newRefresh, newSid, sharedIntent);
+    expect(firstIntentUse.statusCode, firstIntentUse.body).toBe(200);
+    const wrongSessionIntent = await bindIntent(secondRefresh, secondSid, sharedIntent);
+    expect(wrongSessionIntent.statusCode).toBe(409);
+    expect(wrongSessionIntent.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.REFRESH_STALE);
+    const secondIntentUse = await bindIntent(newRefresh, newSid, sharedIntent);
+    expect(secondIntentUse.statusCode, secondIntentUse.body).toBe(200);
+    const thirdIntentUse = await bindIntent(newRefresh, newSid, sharedIntent);
+    expect(thirdIntentUse.statusCode, thirdIntentUse.body).toBe(200);
+    const exhaustedIntent = await bindIntent(newRefresh, newSid, sharedIntent);
+    expect(exhaustedIntent.statusCode).toBe(409);
+    expect(exhaustedIntent.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.REFRESH_STALE);
+    // 过期原意图按约定失败：保留错误记录，不静默重绑成新意图。
+    const expiredIntent = randomUUID();
+    await f.db.query(
+      `INSERT INTO code_attention_refresh_intents
+         (intent_id, user_id, session_id, data_epoch, uses, first_used_at, expires_at)
+       VALUES ($1, $2, $3, $4::uuid, 1, clock_timestamp() - INTERVAL '20 minutes',
+               clock_timestamp() - INTERVAL '10 minutes')`,
+      [expiredIntent, f.ownerId, newSid, epoch2]
+    );
+    const expiredIntentUse = await bindIntent(newRefresh, newSid, expiredIntent);
+    expect(expiredIntentUse.statusCode).toBe(409);
+    expect(expiredIntentUse.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.REFRESH_STALE);
 
     // 旧端兼容写绑定令牌数据代：登记旧端后旧代令牌/不明代在通用续期前固定 409，不返回 401。
     await f.markLegacy(newToken);
@@ -986,7 +1409,8 @@ it('S21 恢复换代成功（逻辑恢复）：维护切换前持久推进数据
       const lateOldWrite = await f.request('PATCH', `${attentionUrl}/events`, {
         action: 'ignore', ids: [approval.eventId],
       }, preRestoreToken);
-      expect(lateOldWrite.statusCode).toBe(401);
+      expect(lateOldWrite.statusCode).toBe(409);
+      expect(lateOldWrite.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
       const afterLate = await f.db.query<{ read_at: string | null; ignored_at: string | null }>(
         'SELECT read_at::text AS read_at, ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1',
         [approval.eventId]
@@ -1178,6 +1602,19 @@ it('S21 恢复开始切换后回滚仍以新代开放：旧令牌/旧刷新不�
       const oldRefresh = await f.request('POST', '/api/v1/auth/refresh', { refreshToken: f.ownerRefreshToken });
       expect(oldRefresh.statusCode).toBe(401);
       expect(oldRefresh.json().error.code).toBe('AUTH_REVOKED');
+      // 开始切换后回滚：旧登录的两种刷新协议都不能换到新代，即使请求自报新代。
+      const oldNewProtoRollback = await f.request('POST', '/api/v1/auth/refresh', {
+        refreshToken: f.ownerRefreshToken, refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
+        sid: f.ownerSid, dataEpoch: oldEpoch.dataEpoch, intentId: randomUUID(),
+      });
+      expect(oldNewProtoRollback.statusCode).toBe(401);
+      expect(oldNewProtoRollback.json().error.code).toBe('AUTH_REVOKED');
+      const oldNewProtoNewEpoch = await f.request('POST', '/api/v1/auth/refresh', {
+        refreshToken: f.ownerRefreshToken, refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
+        sid: f.ownerSid, dataEpoch: newEpoch.dataEpoch, intentId: randomUUID(),
+      });
+      expect(oldNewProtoNewEpoch.statusCode).toBe(401);
+      expect(oldNewProtoNewEpoch.json().error.code).toBe('AUTH_REVOKED');
 
       const login = await f.request('POST', '/api/v1/auth/login', {
         username: f.ownerUsername, password: f.ownerPassword,
@@ -1420,6 +1857,174 @@ it('S21 连续更新：新协议立即发布不超 800ms，旧端固定节拍合
   });
 }, 120_000);
 
+it('S21 真实旧 Hook 跨节拍连续更新：事务到发布、最高版本合并、四路同版与呈现上限', async () => {
+  await withCompatFixture(async (f) => {
+    const { sessionId } = await f.seedSession();
+    const approval = await f.seedApproval(sessionId, '90 seconds');
+    await f.seedQuestion(sessionId, '70 seconds');
+    await f.seedRecent(sessionId, '40 seconds');
+    const legacyWs = await f.connectWs();
+    const currentWs = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+    await f.markLegacy();
+    const initial = await f.request('GET', `${attentionUrl}?limit=30`, undefined, f.ownerToken);
+    expect(initial.statusCode).toBe(200);
+    const epochNow = await f.currentEpoch();
+
+    // 真实旧 Hook：真实 React + jsdom 执行 apps/web 源文件，网络走真实回环 HTTP，帧走真实旧协议。
+    const requireFromHere = createRequire(import.meta.url);
+    const { JSDOM } = requireFromHere('jsdom') as {
+      JSDOM: new (html: string, options?: Record<string, unknown>) => { window: any };
+    };
+    const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://127.0.0.1' });
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedDescriptors: Record<string, PropertyDescriptor | undefined> = {};
+    const setGlobal = (key: string, value: unknown) => {
+      savedDescriptors[key] = Object.getOwnPropertyDescriptor(globalThis, key);
+      Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+    };
+    setGlobal('window', dom.window);
+    setGlobal('document', dom.window.document);
+    setGlobal('navigator', dom.window.navigator);
+    setGlobal('HTMLElement', dom.window.HTMLElement);
+    setGlobal('Node', dom.window.Node);
+    setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    try {
+      const rtl = await import('@testing-library/react');
+      const useLegacyHook = await loadLegacyAttentionHook();
+      const listeners = new Set<(event: unknown) => void>();
+      const apiCalls = { counts: 0, lists: 0 };
+      const httpGet = async (path: string) => {
+        const response = await fetch(`${f.baseUrl}${path}`, {
+          headers: { authorization: `Bearer ${f.ownerToken}` },
+        });
+        expect(response.status).toBe(200);
+        return (await response.json() as { data: any }).data;
+      };
+      const api = {
+        captureRequestIdentity: () => ({ generation: 1, token: f.ownerToken, baseUrl: f.baseUrl }),
+        isRequestIdentityCurrent: () => true,
+        getCodeAttentionCounts: async () => {
+          apiCalls.counts += 1;
+          return httpGet('/api/v1/code/attention/counts');
+        },
+        listCodeAttention: async (query: { view: string; sessionId?: string; limit?: number; cursor?: string }) => {
+          apiCalls.lists += 1;
+          const params = new URLSearchParams({ view: query.view });
+          if (query.sessionId) params.set('sessionId', query.sessionId);
+          if (query.limit) params.set('limit', String(query.limit));
+          if (query.cursor) params.set('cursor', query.cursor);
+          return httpGet(`/api/v1/code/attention?${params.toString()}`);
+        },
+        getCodeAttentionGroup: async () => { throw new Error('group read not expected in this sample'); },
+        patchCodeAttentionEvents: async () => { throw new Error('write not expected in this sample'); },
+        patchCodeAttentionPreferences: async () => { throw new Error('preference write not expected in this sample'); },
+      };
+      legacyWs.ws.on('message', (raw) => {
+        let parsed: { type?: string; payload?: unknown };
+        try { parsed = JSON.parse(raw.toString()) as { type?: string; payload?: unknown }; } catch { return; }
+        for (const listener of listeners) listener(parsed);
+      });
+      for (const listener of listeners) listener({ type: 'ws.connected', payload: {} });
+      const subscribeWs = (listener: (event: unknown) => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      };
+      const subscribeWsState = () => () => {};
+      const onDenied = () => {};
+      const onSessionUnavailable = () => {};
+      const harness = rtl.renderHook(() => useLegacyHook({
+        api, ownerId: f.ownerId, authGeneration: 1, open: true,
+        subscribeWs, subscribeWsState, onDenied, onSessionUnavailable,
+      }));
+      await rtl.waitFor(() => {
+        expect((harness.result.current as { pages?: { pending?: { revision?: string } } }).pages?.pending?.revision)
+          .toBeTruthy();
+      }, { timeout: 5000, interval: 20 });
+
+      // 持续写入跨过至少两个发布节拍，写入与旧 Hook 读取真正重叠。
+      const writes: Array<{ revision: string; startedAt: number }> = [];
+      for (let index = 0; index < 6; index += 1) {
+        const quietStartedAt = Date.now();
+        const quietRes = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: index % 2 === 0 }, f.ownerToken);
+        expect(quietRes.statusCode, quietRes.body).toBe(200);
+        writes.push({ revision: quietRes.json().data.revision, startedAt: quietStartedAt });
+        const ignoreStartedAt = Date.now();
+        const ignoreRes = await f.request('PATCH', `${attentionUrl}/events`, {
+          action: index % 2 === 0 ? 'ignore' : 'unignore', ids: [approval.eventId],
+        }, f.ownerToken);
+        expect(ignoreRes.statusCode, ignoreRes.body).toBe(200);
+        writes.push({ revision: ignoreRes.json().data.revision, startedAt: ignoreStartedAt });
+        await new Promise((resolve) => setTimeout(resolve, 420));
+      }
+      const finalRevision = writes[writes.length - 1]!.revision;
+      const legacyChanged = () => legacyWs.frames.filter((frame) => frame.type === 'code.attention.changed');
+
+      await vi.waitFor(() => {
+        expect(legacyChanged().length).toBeGreaterThanOrEqual(2);
+      }, { timeout: 8000, interval: 50 });
+      const legacyFrames = legacyChanged();
+      const spacings = legacyFrames.slice(1).map((frame, index) =>
+        frame.receivedAt - legacyFrames[index]!.receivedAt);
+      for (const spacing of spacings) {
+        expect(spacing).toBeGreaterThanOrEqual(ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS - 150);
+      }
+
+      // 当前协议：从请求开始（早于真实提交）计到实际 WS 收到的上界仍不超过 800ms。
+      const currentPublication = writes.map((write) => {
+        const frame = currentWs.frames.find((item) =>
+          item.type === 'code.attention.changed' && item.payload?.revision === write.revision);
+        expect(frame, `missing current frame ${write.revision}`).toBeDefined();
+        return frame!.receivedAt - write.startedAt;
+      });
+      expect(Math.max(...currentPublication)).toBeLessThanOrEqual(800);
+
+      // 真实旧 Hook 收到合并帧后自取四路；最终呈现版本与两计数来自同一版，且不早于最终写入。
+      await rtl.waitFor(() => {
+        const snapshot = harness.result.current as {
+          summary: { revision: string } | null;
+          pages: Record<string, { revision: string }> | null;
+        };
+        expect(snapshot.pages).toBeTruthy();
+        expect(BigInt(snapshot.summary!.revision)).toBeGreaterThanOrEqual(BigInt(finalRevision));
+        expect(snapshot.pages!.pending!.revision).toBe(snapshot.summary!.revision);
+        expect(snapshot.pages!.recent!.revision).toBe(snapshot.summary!.revision);
+        expect(snapshot.pages!.ignored!.revision).toBe(snapshot.summary!.revision);
+      }, { timeout: 10000, interval: 50 });
+      const rendered = harness.result.current as {
+        summary: { revision: string; counts: Record<string, number> };
+        pages: Record<string, { revision: string; counts: Record<string, number> }>;
+      };
+      expect(rendered.pages.pending!.counts).toEqual(rendered.summary.counts);
+      expect(rendered.pages.recent!.counts).toEqual(rendered.summary.counts);
+      expect(rendered.pages.ignored!.counts).toEqual(rendered.summary.counts);
+      // 真实 Hook 确实发起过多轮四路请求，而不是手写一次 GET。
+      expect(apiCalls.counts).toBeGreaterThanOrEqual(2);
+      expect(apiCalls.lists).toBeGreaterThanOrEqual(6);
+      for (const frame of legacyFrames) {
+        expect(frame.payload?.dataEpoch).toBe(epochNow.dataEpoch);
+        expect(legacyParserProof(frame)).not.toBeNull();
+      }
+      recordEvidence('continuous-hook', {
+        initialRevision: initial.json().data.revision,
+        finalRevision,
+        writes: writes.length,
+        currentMaxFromRequestStartMs: Math.max(...currentPublication),
+        legacyFrameRevisions: legacyFrames.map((frame) => frame.payload?.revision),
+        legacyFrameSpacingsMs: spacings,
+        hookRenderedRevision: rendered.summary.revision,
+        hookCounts: rendered.summary.counts,
+        hookApiCalls: apiCalls,
+      });
+      await rtl.act(async () => { harness.unmount(); });
+    } finally {
+      for (const [key, descriptor] of Object.entries(savedDescriptors)) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete globals[key];
+      }
+    }
+  });
+}, 180_000);
+
 it.runIf(usesPostgres)(
   'S21 隔离 PG16.13 真实 pg_dump/pg_restore 原生恢复成功：持久代推进、派生清空、重启保持同代、同代重连与旧登录反重放',
   async () => {
@@ -1529,7 +2134,8 @@ it.runIf(usesPostgres)(
         const lateOldWrite = await f.request('PATCH', `${attentionUrl}/events`, {
           action: 'ignore', ids: [approval.eventId],
         }, f.ownerToken);
-        expect(lateOldWrite.statusCode).toBe(401);
+        expect(lateOldWrite.statusCode).toBe(409);
+        expect(lateOldWrite.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
         const [rowAfter] = await f.db.query<{ ignored_at: string | null }>(
           'SELECT ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1', [approval.eventId]
         );
@@ -1759,7 +2365,9 @@ it.runIf(usesPostgres)(
           drainFailureStatus: (restoreFailure as { statusCode?: number }).statusCode ?? null,
           aborted, activeTransactionBeforeCommit: 1,
         });
-      }, { restoreBudgetMs: 4000 });
+      // 隔离 Windows 主机重放约 514 条迁移 SQL 可能超过 4s；放宽本用例时限只为保留排空断言，
+      // 不改变生产恢复默认 10 分钟预算或任何成功/失败判定。
+      }, { restoreBudgetMs: 30_000 });
     } finally {
       await storage.close();
     }

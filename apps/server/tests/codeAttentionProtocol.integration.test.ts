@@ -17,6 +17,7 @@ import {
 import { createApp } from '../src/app.js';
 import { createDbContext } from '../src/db/index.js';
 import { signAccessToken } from '../src/services/authService.js';
+import { ATTENTION_COMPAT_ERRORS } from '../src/services/codeAttentionCompatibility.js';
 import { recordPendingAttention } from '../src/services/codeAttention.js';
 import {
   computePermissionGeneration,
@@ -548,7 +549,9 @@ it('S19 同代续期保留 sid；恢复换代后旧协议刷新与旧代令牌�
     const oldTokenMe = await f.request('GET', '/api/v1/auth/me', undefined, token2);
     expect(oldTokenMe.statusCode).toBe(401);
     const oldTokenWrite = await f.request('PATCH', `${attentionUrl}/events`, { action: 'ignore', ids: [eventId] }, token2);
-    expect(oldTokenWrite.statusCode).toBe(401);
+    // S21：无显式代的旧兼容写在换代后固定 409，不返回可触发旧写自动重放的 401 分支。
+    expect(oldTokenWrite.statusCode).toBe(409);
+    expect(oldTokenWrite.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
     const [rowAfter] = await f.bundle.dbContext.query<{ read_at: string | null; ignored_at: string | null }>(
       'SELECT read_at::text AS read_at, ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1',
       [eventId]

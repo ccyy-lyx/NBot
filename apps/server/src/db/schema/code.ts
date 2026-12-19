@@ -174,11 +174,27 @@ export const codeAttentionLegacyCheckpoints = pgTable('code_attention_legacy_che
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   primaryKey({ columns: [table.ownerUserId, table.dataEpoch] }),
+  check('code_attention_legacy_checkpoints_revision_check', sql`${table.revision} >= 0`),
   check('code_attention_legacy_checkpoints_snapshot_check', sql`(${table.snapshot} IS NULL AND ${table.snapshotDigest} IS NULL)
     OR (${table.snapshot} IS NOT NULL AND ${table.snapshotDigest} IS NOT NULL
       AND ${table.snapshotDigest} ~ '^[0-9a-f]{64}$')`),
   check('code_attention_legacy_checkpoints_window_check', sql`${table.snapshot} IS NULL OR ${table.validUntil} > ${table.publishedAt}`),
   index('idx_attention_legacy_checkpoints_epoch').on(table.dataEpoch, table.ownerUserId),
+]);
+
+/** 0057：S21 新协议同代挂起动作的有界刷新原意图；派生数据，恢复换代时清空。 */
+export const codeAttentionRefreshIntents = pgTable('code_attention_refresh_intents', {
+  intentId: uuid('intent_id').primaryKey(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  sessionId: uuid('session_id').notNull(),
+  dataEpoch: uuid('data_epoch').notNull(),
+  uses: integer('uses').notNull().default(1),
+  firstUsedAt: timestamp('first_used_at', { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (table) => [
+  check('code_attention_refresh_intents_uses_check', sql`${table.uses} >= 1`),
+  check('code_attention_refresh_intents_window_check', sql`${table.expiresAt} > ${table.firstUsedAt}`),
+  index('idx_attention_refresh_intents_expiry').on(table.expiresAt),
 ]);
 
 export const codeAttentionMeta = pgTable('code_attention_meta', {

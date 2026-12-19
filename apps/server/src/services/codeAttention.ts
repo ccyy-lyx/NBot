@@ -51,6 +51,7 @@ import {
   LEGACY_SNAPSHOT_EVENT_LIMIT,
   LEGACY_SNAPSHOT_GROUP_ITEM_LIMIT,
   LEGACY_SNAPSHOT_GROUP_LIMIT,
+  type LegacySnapshotBuild,
   type LegacySnapshotData,
 } from './codeAttentionCompatibility.js';
 
@@ -1512,6 +1513,9 @@ export class CodeAttentionService {
                 affectedIds: committed.change.affectedIds,
                 refetchAll: committed.change.refetchAll,
                 dataEpoch: committed.change.dataEpoch ?? committed.dataEpoch,
+                ...(committed.change.committedAt ? { committedAt: committed.change.committedAt } : {}),
+                ...(committed.change.observedSourceVersion
+                  ? { observedSourceVersion: committed.change.observedSourceVersion } : {}),
               }
             : undefined,
         };
@@ -1535,8 +1539,16 @@ export class CodeAttentionService {
         },
       },
       {
-        buildSnapshot: (ownerId) => this.buildLegacySnapshot(ownerId),
-        validateSnapshot: (ownerId, snapshot) => this.validateLegacySnapshot(ownerId, snapshot),
+        buildSnapshot: (ownerId, sessionId) => this.buildLegacySnapshot(ownerId, sessionId),
+        validateSnapshot: (ownerId, snapshot, sessionId) =>
+          this.validateLegacySnapshot(ownerId, snapshot, sessionId),
+        // 深分页复用既有真实读取：同版会话筛选、原 404、组内续页与游标都走同一投影事务。
+        readLiveList: (ownerId, query) => this.list(ownerId, query),
+        sessionAvailable: (ownerId, sessionId) => this.isLegacySessionAvailable(ownerId, sessionId),
+        readGroup: (ownerId, id, query) => this.group(ownerId, id, query),
+        sealListCursor: (ownerId, scope, revision, anchor) => this.sealLegacyListCursor(
+          ownerId, scope, revision, anchor
+        ),
       }
     );
     driverHub.attachCompatibility?.(this.compat);
@@ -1613,27 +1625,40 @@ export class CodeAttentionService {
     return this.compat.group(ownerId, id, query, actor);
   }
 
-  /** 构建旧端有界受权快照：仅公开 DTO 与版本/计数/上下文，不含内部来源键与命令正文。 */
-  private async buildLegacySnapshot(ownerId: string): Promise<LegacySnapshotData> {
-    return this.withFreshSnapshot(ownerId, async (tx, ctx): Promise<LegacySnapshotData> => {
+  /** 旧端会话筛选首查的资格检查：不存在、无授权或已归档都返回原 404。 */
+  async isLegacySessionAvailable(_ownerId: string, sessionId: string): Promise<boolean> {
+    const [session] = await this.db.query<{ id: string }>(
+      `SELECT s.id FROM code_sessions s
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE s.id = $1 AND s.archived_at IS NULL`,
+      [sessionId]
+    );
+    return Boolean(session);
+  }
+
+  /** 构建旧端指定读取范围的有界首屏：先按真实会话资格筛选再截断，公开 DTO 与版本/计数/上下文。 */
+  private async buildLegacySnapshot(ownerId: string, sessionId?: string): Promise<LegacySnapshotBuild> {
+    return this.withFreshSnapshot(ownerId, async (tx, ctx): Promise<LegacySnapshotBuild> => {
       const { state, meta } = ctx;
       const counts = await ownerCounts(tx, ownerId, state.quiet, meta.recentUnreadCount, ctx.nowText);
       const pendingPage = await queryEventPage(tx, ownerId, {
-        kind: 'pending', limit: LEGACY_SNAPSHOT_EVENT_LIMIT, nowText: ctx.nowText,
+        sessionId, kind: 'pending', limit: LEGACY_SNAPSHOT_EVENT_LIMIT + 1, nowText: ctx.nowText,
       });
       const pendingRows = pendingPage.rows.slice(0, LEGACY_SNAPSHOT_EVENT_LIMIT);
       const ignoredPage = await queryEventPage(tx, ownerId, {
-        kind: 'ignored', limit: LEGACY_SNAPSHOT_EVENT_LIMIT, nowText: ctx.nowText,
+        sessionId, kind: 'ignored', limit: LEGACY_SNAPSHOT_EVENT_LIMIT + 1, nowText: ctx.nowText,
       });
       const ignoredRows = ignoredPage.rows.slice(0, LEGACY_SNAPSHOT_EVENT_LIMIT);
       let recent: CodeAttentionListDto['recent'] = [];
       let recentTruncated = false;
       let recentItemsTruncated = false;
+      let groupRows: Array<{ id: string; last_at_text: string }> = [];
       if (!state.quiet) {
         const groupPage = await queryCachedGroups(tx, ownerId, {
-          generation: meta.generation, limit: LEGACY_SNAPSHOT_GROUP_LIMIT,
+          generation: meta.generation, sessionId, limit: LEGACY_SNAPSHOT_GROUP_LIMIT + 1,
         });
         const groups = groupPage.groups.slice(0, LEGACY_SNAPSHOT_GROUP_LIMIT);
+        groupRows = groups.map((group) => ({ id: group.id, last_at_text: group.last_at_text }));
         recentTruncated = groupPage.hasMore;
         const itemRows = await queryCachedGroupPreviews(
           tx, ownerId, groups, LEGACY_SNAPSHOT_GROUP_ITEM_LIMIT, ctx.nowText
@@ -1665,28 +1690,47 @@ export class CodeAttentionService {
       );
       if (!ownerPerm) throw rebuildProjectionError();
       return {
-        v: 1,
         revision: state.revision,
         quiet: state.quiet,
         counts,
-        pending: pendingRows.map(asDto),
-        recent,
-        ignored: ignoredRows.map(asDto),
         dataEpoch,
         permissionGeneration: computePermissionGeneration(ownerPerm.permission_base, ownerPerm.token_version),
         capturedAt: ctx.nowText,
-        truncated: {
-          pending: pendingPage.hasMore,
-          ignored: ignoredPage.hasMore,
-          recent: recentTruncated,
-          recentItems: recentItemsTruncated,
+        scope: {
+          pending: pendingRows.map(asDto),
+          pendingAnchors: pendingRows.map((row) => ({ id: row.id, at: row.occurred_at_text })),
+          ignored: ignoredRows.map(asDto),
+          ignoredAnchors: ignoredRows.map((row) => ({ id: row.id, at: row.occurred_at_text })),
+          recent,
+          recentAnchors: groupRows.map((group) => ({ id: group.id, at: group.last_at_text })),
+          truncated: {
+            pending: pendingPage.hasMore,
+            ignored: ignoredPage.hasMore,
+            recent: recentTruncated,
+            recentItems: recentItemsTruncated,
+          },
         },
       };
     });
   }
 
+  /** 用首屏末项的真实微秒锚点签发与深分页一致的游标（10 分钟安全窗）。 */
+  private sealLegacyListCursor(
+    ownerId: string,
+    scope: string,
+    revision: string,
+    anchor: { id: string; at: string }
+  ): string {
+    return this.pageCursor(ownerId, scope, revision, Date.now() + 10 * 60_000, anchor);
+  }
+
+
   /** 每次旧端读取独立核验授权、归档截止、到期与来源资格；失效立即废弃检查点并重建。 */
-  private async validateLegacySnapshot(ownerId: string, snapshot: LegacySnapshotData): Promise<boolean> {
+  private async validateLegacySnapshot(
+    ownerId: string,
+    snapshot: LegacySnapshotData,
+    sessionId?: string
+  ): Promise<boolean> {
     try {
       const [control] = await this.db.query<{
         data_epoch: string; permission_base: string; token_version: number; role: string; status: string;
@@ -1712,14 +1756,14 @@ export class CodeAttentionService {
       if (control.expiry_due) return false;
 
       const eventIds = [...new Set([
-        ...snapshot.pending.map((item) => item.id),
-        ...snapshot.ignored.map((item) => item.id),
-        ...snapshot.recent.flatMap((group) => group.items.map((item) => item.id)),
+        ...(snapshot.scopes[sessionId ?? '']?.pending ?? []).map((item) => item.id),
+        ...(snapshot.scopes[sessionId ?? '']?.ignored ?? []).map((item) => item.id),
+        ...(snapshot.scopes[sessionId ?? '']?.recent ?? []).flatMap((group) => group.items.map((item) => item.id)),
       ])];
       const sessionIds = [...new Set([
-        ...snapshot.pending.map((item) => item.sessionId),
-        ...snapshot.ignored.map((item) => item.sessionId),
-        ...snapshot.recent.map((group) => group.sessionId),
+        ...(snapshot.scopes[sessionId ?? '']?.pending ?? []).map((item) => item.sessionId),
+        ...(snapshot.scopes[sessionId ?? '']?.ignored ?? []).map((item) => item.sessionId),
+        ...(snapshot.scopes[sessionId ?? '']?.recent ?? []).map((group) => group.sessionId),
       ])];
       if (sessionIds.length) {
         const [sessions] = await this.db.query<{ count: number }>(
@@ -1867,11 +1911,13 @@ export class CodeAttentionService {
             hiddenEventIds: expiry.settledIds,
           });
         }
-        return { ...refreshed, dataEpoch };
+        return { ...refreshed, dataEpoch, committedAt: refreshed.bumped ? await dbNowText(tx) : undefined };
       });
       if (result.bumped) {
         publishAttentionChange(this.hub, {
           ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
+          ...(result.committedAt ? { committedAt: result.committedAt } : {}),
+          observedSourceVersion: result.revision,
         });
       }
       return result;
@@ -2085,11 +2131,12 @@ export class CodeAttentionService {
             ORDER BY id FOR UPDATE`, [ownerId])).map(({ id }) => id)
         : [];
       // 默认关闭免打扰，首次显式关闭也保持初始版本。
-      const [changed] = await tx.query<{ revision: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision, quiet)
+      const [changed] = await tx.query<{ revision: string; committed_at: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision, quiet)
         VALUES ($1, CASE WHEN $2 THEN 1 ELSE 0 END, $2) ON CONFLICT (owner_user_id) DO UPDATE SET
         quiet = EXCLUDED.quiet, revision = code_attention_owner_state.revision + 1, updated_at = NOW()
         WHERE code_attention_owner_state.quiet IS DISTINCT FROM EXCLUDED.quiet
-        RETURNING revision::text`, [ownerId, quiet]);
+        RETURNING revision::text AS revision,
+          to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at`, [ownerId, quiet]);
       const [state] = await tx.query<State>(`SELECT revision::text AS revision, quiet FROM code_attention_owner_state
         WHERE owner_user_id = $1 FOR UPDATE`, [ownerId]);
       const actuallyChanged = Boolean(changed) && changed.revision !== '0';
@@ -2120,14 +2167,20 @@ export class CodeAttentionService {
       }
       const dataEpoch = await readDataEpoch(tx);
       const counts = await ownerCounts(tx, ownerId, refreshed.quiet, refreshed.meta.recentUnreadCount, nowText);
+      const [txClock] = await tx.query<{ committed_at: string }>(
+        `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at`
+      );
       return {
         revision: refreshed.revision, quiet: refreshed.quiet, counts, dataEpoch,
         publish: actuallyChanged || refreshed.bumped,
+        committedAt: changed?.committed_at ?? txClock?.committed_at,
       };
     });
     if (result.publish) {
       publishAttentionChange(this.hub, {
         ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
+        ...(result.committedAt ? { committedAt: result.committedAt } : {}),
+        observedSourceVersion: result.revision,
       });
     }
     return { revision: result.revision, quiet: result.quiet, counts: result.counts };
@@ -2214,21 +2267,29 @@ export class CodeAttentionService {
         });
       }
       const counts = await ownerCounts(tx, ownerId, refreshed.quiet, refreshed.meta.recentUnreadCount, nowText);
+      const [txClock] = await tx.query<{ committed_at: string }>(
+        `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at`
+      );
       return {
         change, revision: refreshed.revision, changedIds, counts, dataEpoch,
         fullInvalidation,
         expiryBump: !change && refreshed.bumped,
+        committedAt: change?.committedAt ?? txClock?.committed_at,
       };
     });
     if (result.change && result.fullInvalidation) {
       publishAttentionChange(this.hub, {
         ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
+        ...(result.committedAt ? { committedAt: result.committedAt } : {}),
+        observedSourceVersion: result.revision,
       });
     } else if (result.change) {
       publishAttentionChange(this.hub, { ...result.change, revision: result.revision });
     } else if (result.expiryBump) {
       publishAttentionChange(this.hub, {
         ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
+        ...(result.committedAt ? { committedAt: result.committedAt } : {}),
+        observedSourceVersion: result.revision,
       });
     }
     return { revision: result.revision, changedIds: result.changedIds, counts: result.counts };

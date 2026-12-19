@@ -4,7 +4,6 @@
  */
 import type { FastifyInstance } from 'fastify';
 import {
-  ATTENTION_CLIENT_PROTOCOL,
   ErrorCode,
   type CodeAttentionChanged,
   type CodeContextChanged,
@@ -26,6 +25,7 @@ import {
   signConnectionWatermark,
 } from '../services/codeAttentionProtocol.js';
 import {
+  ATTENTION_CLIENT_PROTOCOL,
   isCurrentAttentionProtocol,
   isLegacyAttentionOwner,
   type CodeAttentionCompatibilityService,
@@ -345,7 +345,10 @@ export class ClientHub {
   /** 旧端检查点帧：真正进入发送队列时再次核对当前维护/权限/登录/数据代，只投递给未声明当前协议的旧连接。 */
   public sendLegacyAttentionCheckpoint(
     userId: string,
-    payload: { revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string }
+    payload: {
+      revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string;
+      permissionGeneration?: string;
+    }
   ): void {
     this.attentionDeliveryChain = this.attentionDeliveryChain
       .then(() => this.deliverLegacyAttentionCheckpoint(userId, payload))
@@ -422,6 +425,7 @@ export class ClientHub {
           affectedIds: [...payload.affectedIds],
           refetchAll: payload.refetchAll,
           dataEpoch: gate.dataEpoch,
+          permissionGeneration: gate.permissionGeneration,
         },
         meta
       );
@@ -430,7 +434,10 @@ export class ClientHub {
 
   private async deliverLegacyAttentionCheckpoint(
     userId: string,
-    payload: { revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string }
+    payload: {
+      revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string;
+      permissionGeneration?: string;
+    }
   ): Promise<void> {
     if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return;
     const db = this.protocolDb;
@@ -460,6 +467,11 @@ export class ClientHub {
     }
     if (gate === undefined || !gate || !this.canSend()) return;
     if (payload.dataEpoch !== gate.dataEpoch) return;
+    // 形成检查点/待发帧时的权限代必须与当前实际交接一致；权限变化后旧 ID 一律不外发，只发送空 ID 全量失效帧。
+    const permissionChanged = Boolean(payload.permissionGeneration) &&
+      payload.permissionGeneration !== gate.permissionGeneration;
+    const affectedIds = permissionChanged ? [] : payload.affectedIds;
+    const refetchAll = permissionChanged ? true : payload.refetchAll;
     for (const entry of [...this.connections]) {
       if (entry.userId !== userId || entry.role !== 'owner' || entry.socket.readyState !== 1) continue;
       if (entry.attentionProtocol) continue;
@@ -473,8 +485,8 @@ export class ClientHub {
       );
       const framePayload = {
         revision,
-        affectedIds: [...payload.affectedIds],
-        refetchAll: payload.refetchAll,
+        affectedIds: [...affectedIds],
+        refetchAll,
         dataEpoch: gate.dataEpoch,
         ...watermark,
       };

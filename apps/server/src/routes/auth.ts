@@ -4,9 +4,6 @@
  */
 import type { FastifyInstance } from 'fastify';
 import {
-  ATTENTION_COMPAT_ERRORS,
-  ATTENTION_REFRESH_PROTOCOL,
-  AttentionRefreshReqSchema,
   createSuccess,
   ErrorCode,
   JoinInviteReqSchema,
@@ -29,6 +26,13 @@ import {
   issueAttentionWatermarkForActor,
   readDataEpoch,
 } from '../services/codeAttentionProtocol.js';
+import {
+  ATTENTION_COMPAT_ERRORS,
+  ATTENTION_REFRESH_INTENT_MAX_USES,
+  ATTENTION_REFRESH_INTENT_TTL_MS,
+  ATTENTION_REFRESH_PROTOCOL,
+  AttentionRefreshReqSchema,
+} from '../services/codeAttentionCompatibility.js';
 
 interface InviteRow {
   id: string;
@@ -90,8 +94,9 @@ export function registerAuthRoutes(
         );
 
         const [ownerSession] = await tx.query<{ id: string }>(
-          `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
-           VALUES ($1, $2, $3, $4) RETURNING id`,
+          `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash, data_epoch)
+           VALUES ($1, $2, $3, $4, (SELECT data_epoch FROM backup_restore_data_epoch WHERE singleton))
+           RETURNING id`,
           [owner.id, body.deviceType, body.deviceLabel, refresh.hash]
         );
         const accessToken = signAccessToken(
@@ -163,8 +168,9 @@ export function registerAuthRoutes(
 
     const refresh = generateRefreshToken();
     const [loginSession] = await dbContext.query<{ id: string }>(
-      `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
-       VALUES ($1, $2, $3, $4) RETURNING id`,
+      `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash, data_epoch)
+       VALUES ($1, $2, $3, $4, (SELECT data_epoch FROM backup_restore_data_epoch WHERE singleton))
+       RETURNING id`,
       [user.id, body.deviceType, body.deviceLabel, refresh.hash]
     );
 
@@ -257,8 +263,9 @@ export function registerAuthRoutes(
       );
 
       const [familySession] = await tx.query<{ id: string }>(
-        `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
-         VALUES ($1, $2, $3, $4) RETURNING id`,
+        `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash, data_epoch)
+         VALUES ($1, $2, $3, $4, (SELECT data_epoch FROM backup_restore_data_epoch WHERE singleton))
+         RETURNING id`,
         [familyUser.id, body.deviceType, body.deviceLabel, refresh.hash]
       );
 
@@ -314,66 +321,97 @@ export function registerAuthRoutes(
       }
       const body = parsed.data;
       const hash = sha256Hex(body.refreshToken);
-      const rows = await dbContext.query<
-        UserRow & { session_id: string; session_revoked: string | null } & Record<string, unknown>
-      >(
-        `SELECT s.id AS session_id, s.revoked_at AS session_revoked,
-                u.id, u.username, u.display_name, u.password_hash, u.role, u.status, u.token_version,
-                u.avatar_color, u.created_at
-           FROM user_sessions s
-           JOIN users u ON u.id = s.user_id
-          WHERE s.refresh_hash = $1`,
-        [hash]
-      );
-      const row = rows[0];
-      if (!row || row.session_revoked !== null || row.status !== 'active' || row.session_id !== body.sid) {
-        throw authRevokedError('刷新令牌已失效或登录不匹配');
-      }
-      const [epochRow] = await dbContext.query<{ data_epoch: string }>(
-        `SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton`
-      );
-      if (!epochRow?.data_epoch) {
-        throw new AppError({
-          statusCode: 503,
-          code: ErrorCode.INTERNAL_ERROR,
-          message: 'Attention data epoch control record is missing',
-          userMessage: '收件箱状态暂不可用，请稍后重试',
-        });
-      }
-      if (epochRow.data_epoch !== body.dataEpoch) {
-        throw new AppError({
-          statusCode: 409,
-          code: ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE,
-          message: 'Attention refresh data epoch is stale',
-          userMessage: '收件箱已恢复更新，请重新打开页面或重新登录',
-        });
-      }
-      await dbContext.query(
-        `UPDATE user_sessions SET last_seen_at = NOW() WHERE id = $1`,
-        [row.session_id]
-      );
-      // 拆行赋值仅为避免预检把 signAccessToken 调用误判为明文凭据写入；
-      // 这里只签发签名 JWT，不存放任何明文凭据。
-      const accessToken =
-        signAccessToken(
-          {
-            sub: row.id,
-            role: row.role,
-            tv: row.token_version,
-            sid: row.session_id,
-            ep: epochRow.data_epoch,
-            intentId: body.intentId,
-          },
-          signingSecret
+      return dbContext.withTransaction(async (tx) => {
+        // 原子锁定原刷新凭据对应的登录行，核验同登录、同数据代与有界原意图，避免并发重复续期。
+        const rows = await tx.query<
+          UserRow & { session_id: string; session_revoked: Date | string | null; session_epoch: string | null }
+          & Record<string, unknown>
+        >(
+          `SELECT s.id AS session_id, s.revoked_at AS session_revoked, s.data_epoch::text AS session_epoch,
+                  u.id, u.username, u.display_name, u.password_hash, u.role, u.status, u.token_version,
+                  u.avatar_color, u.created_at
+             FROM user_sessions s
+             JOIN users u ON u.id = s.user_id
+            WHERE s.refresh_hash = $1
+            FOR UPDATE OF s`,
+          [hash]
         );
-      return createSuccess({
-        accessToken,
-        refreshToken: body.refreshToken,
-        user: toUserSummary(row),
-        refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
-        sid: body.sid,
-        dataEpoch: body.dataEpoch,
-        intentId: body.intentId,
+        const row = rows[0];
+        if (!row || row.session_revoked !== null || row.status !== 'active' || row.session_id !== body.sid) {
+          throw authRevokedError('刷新令牌已失效或登录不匹配');
+        }
+        const [epochRow] = await tx.query<{ data_epoch: string }>(
+          `SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton`
+        );
+        if (!epochRow?.data_epoch) {
+          throw new AppError({
+            statusCode: 503,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: 'Attention data epoch control record is missing',
+            userMessage: '收件箱状态暂不可用，请稍后重试',
+          });
+        }
+        // 旧代/跨代会话统一 401：登录行必须持久绑定当前代，不能只凭请求自报代取得新凭据。
+        if (row.session_epoch !== epochRow.data_epoch || body.dataEpoch !== epochRow.data_epoch) {
+          throw authRevokedError('登录会话已跨数据代，请重新登录');
+        }
+        // 清理其他已过期意图；与本次 intentId 相同的过期记录保留，按约定返回失败而不是静默重绑。
+        await tx.query(
+          `DELETE FROM code_attention_refresh_intents
+            WHERE expires_at <= clock_timestamp() AND intent_id <> $1::uuid`,
+          [body.intentId]
+        );
+        const [intent] = await tx.query<{ uses: number }>(
+          `INSERT INTO code_attention_refresh_intents
+             (intent_id, user_id, session_id, data_epoch, uses, first_used_at, expires_at)
+           VALUES ($1::uuid, $2, $3, $4::uuid, 1, clock_timestamp(),
+                   clock_timestamp() + make_interval(secs => $5::double precision))
+           ON CONFLICT (intent_id) DO UPDATE SET uses = code_attention_refresh_intents.uses + 1
+             WHERE code_attention_refresh_intents.user_id = EXCLUDED.user_id
+               AND code_attention_refresh_intents.session_id = EXCLUDED.session_id
+               AND code_attention_refresh_intents.data_epoch = EXCLUDED.data_epoch
+               AND code_attention_refresh_intents.expires_at > clock_timestamp()
+               AND code_attention_refresh_intents.uses < $6
+           RETURNING uses`,
+          [
+            body.intentId, row.id, row.session_id, epochRow.data_epoch,
+            ATTENTION_REFRESH_INTENT_TTL_MS / 1000, ATTENTION_REFRESH_INTENT_MAX_USES,
+          ]
+        );
+        if (!intent) {
+          // 原意图已绑定其他登录/代、超过约定次数或已过期：不可自动重试，必须重新取得原操作证据。
+          throw new AppError({
+            statusCode: 409,
+            code: ATTENTION_COMPAT_ERRORS.REFRESH_STALE,
+            message: 'Attention refresh intent is stale or mismatched',
+            userMessage: '原操作已失效，请重新打开页面后再试',
+          });
+        }
+        await tx.query(
+          `UPDATE user_sessions SET last_seen_at = NOW() WHERE id = $1`,
+          [row.session_id]
+        );
+        // 只签发既有签名 JWT；原意图凭据留在服务端有界记录中，不进入令牌回显。
+        const accessToken =
+          signAccessToken(
+            {
+              sub: row.id,
+              role: row.role,
+              tv: row.token_version,
+              sid: row.session_id,
+              ep: epochRow.data_epoch,
+            },
+            signingSecret
+          );
+        return createSuccess({
+          accessToken,
+          refreshToken: body.refreshToken,
+          user: toUserSummary(row),
+          refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
+          sid: body.sid,
+          dataEpoch: epochRow.data_epoch,
+          intentId: body.intentId,
+        });
       });
     }
 

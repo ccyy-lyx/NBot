@@ -155,36 +155,3 @@ export interface AttentionPageProofDto {
 export interface CodeAttentionChangedWithProtocol extends CodeAttentionChanged, Partial<AttentionWatermarkDto> {
   dataEpoch: string;
 }
-
-/** S21 当前协议客户端能力标记：HTTP 请求头名与 WS 鉴权能力值。 */
-export const ATTENTION_CLIENT_PROTOCOL_HEADER = 'x-nbot-attention-protocol';
-export const ATTENTION_CLIENT_PROTOCOL = 1;
-
-/** S21 旧端固定检查点发布节拍初值（毫秒）；保护版与配套回退版共用。 */
-export const ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS = 1_500;
-
-/** S21 兼容错误码：与 S19 旧写升级字典分开，保持既有字典断言不变。 */
-export const ATTENTION_COMPAT_ERRORS = {
-  DATA_EPOCH_STALE: 'ATTENTION_DATA_EPOCH_STALE',
-  REFRESH_STALE: 'ATTENTION_REFRESH_STALE',
-} as const;
-
-/** S21 新协议刷新明确标记；旧协议刷新不带该标记，换代后固定 AUTH_REVOKED。 */
-export const ATTENTION_REFRESH_PROTOCOL = 1;
-
-/** S21 新协议有界续期：沿原刷新凭据、同登录 sid、同数据代与原意图换发访问令牌。 */
-export const AttentionRefreshReqSchema = z.object({
-  refreshToken: z.string().min(16).max(4096),
-  refreshProtocol: z.literal(ATTENTION_REFRESH_PROTOCOL),
-  sid: UuidSchema.transform((id) => id.toLowerCase()),
-  dataEpoch: UuidSchema.transform((id) => id.toLowerCase()),
-  intentId: UuidSchema.transform((id) => id.toLowerCase()),
-}).strict();
-export type AttentionRefreshReq = z.infer<typeof AttentionRefreshReqSchema>;
-
-export interface AttentionRefreshResp {
-  refreshProtocol: typeof ATTENTION_REFRESH_PROTOCOL;
-  sid: string;
-  dataEpoch: string;
-  intentId: string;
-}

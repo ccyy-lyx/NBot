@@ -23,8 +23,6 @@ export interface JwtPayload {
   sid?: string;
   /** M2 S19：签发时所属数据代；恢复换代后旧代令牌不得继续使用。 */
   ep?: string;
-  /** M2 S21：新协议刷新沿用的原意图标识；旧协议令牌无此声明。 */
-  intentId?: string;
   iat: number;
   exp: number;
 }
@@ -92,7 +90,7 @@ export function resolveSigningSecret(
 
 /** 签发标准 HS256 JWT */
 export function signAccessToken(
-  payload: { sub: string; role: UserRole; tv: number; sid?: string; ep?: string; intentId?: string },
+  payload: { sub: string; role: UserRole; tv: number; sid?: string; ep?: string },
   secret: string,
   ttlSeconds = ACCESS_TOKEN_TTL_SECONDS
 ): string {
@@ -104,7 +102,6 @@ export function signAccessToken(
     tv: payload.tv,
     ...(payload.sid ? { sid: payload.sid } : {}),
     ...(payload.ep ? { ep: payload.ep } : {}),
-    ...(payload.intentId ? { intentId: payload.intentId } : {}),
     iat: now,
     exp: now + ttlSeconds,
   };
@@ -225,20 +222,10 @@ export async function authenticateToken(
     });
   }
   if (payload.ep !== undefined && typeof payload.ep !== 'string') {
-    const error = new AppError({
-      statusCode: 401,
-      code: ErrorCode.UNAUTHORIZED,
-      message: 'Invalid JWT epoch claim',
-      userMessage: '登录状态已失效，请重新登录',
-    });
-    (error as AppError & { epochStale?: boolean }).epochStale = true;
-    throw error;
-  }
-  if (payload.intentId !== undefined && (typeof payload.intentId !== 'string' || !SID_UUID_RE.test(payload.intentId))) {
     throw new AppError({
       statusCode: 401,
       code: ErrorCode.UNAUTHORIZED,
-      message: 'Invalid JWT intent claim',
+      message: 'Invalid JWT epoch claim',
       userMessage: '登录状态已失效，请重新登录',
     });
   }
@@ -265,16 +252,14 @@ export async function authenticateToken(
   if (payload.sid !== undefined && (!user.session_id || user.session_revoked_at !== null)) {
     throw authRevokedError('登录会话已失效或已被吊销');
   }
-  // 带数据代的令牌在恢复换代后立即失效；S21 兼容守卫对旧端写返回固定非刷新拒绝，其余保持 401。
+  // 带数据代的令牌在恢复换代后立即失效；无代旧令牌仅供非收件箱兼容读取，协议路由另有升级引导。
   if (payload.ep !== undefined && (!user.data_epoch || payload.ep !== user.data_epoch)) {
-    const error = new AppError({
+    throw new AppError({
       statusCode: 401,
       code: ErrorCode.UNAUTHORIZED,
       message: 'JWT data epoch is stale after recovery',
       userMessage: '登录状态已失效，请重新登录',
     });
-    (error as AppError & { epochStale?: boolean }).epochStale = true;
-    throw error;
   }
   const permissionGeneration = user.permission_generation
     ? computePermissionGeneration(user.permission_generation, user.token_version)

@@ -1,21 +1,19 @@
 /**
  * M2 S21 收件箱兼容层（apps/server）
- * 职责：识别旧端兼容模式、维护与发布每主人每代固定检查点、按检查点提供旧端同一版清单/计数、
+ * 职责：识别旧端兼容模式、维护与发布每主人每代固定检查点、按检查点版本提供旧端同一版清单/计数、
  * 校验授权/归档截止/到期并立即废弃失权视图、合并连续更新的最高版本并保留最老未释放提交时点。
  * 本文件仅处理服务端；外部帧仍只携带旧端必需字段，内部元数据不进入线上 payload。
  */
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
-  ATTENTION_CLIENT_PROTOCOL,
-  ATTENTION_CLIENT_PROTOCOL_HEADER,
-  ATTENTION_COMPAT_ERRORS,
-  ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS,
   ErrorCode,
+  UuidSchema,
   type CodeAttentionCountsDto,
   type CodeAttentionEventDto,
   type CodeAttentionGroupDto,
   type CodeAttentionListDto,
 } from '@nbot/shared';
+import { z } from 'zod';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import {
@@ -27,34 +25,91 @@ import {
 } from './codeAttentionProtocol.js';
 import { issueAttentionPageProofTx } from './codeAttentionVisits.js';
 
-/** 旧端有界快照上限：仅覆盖旧 Hook 首屏/常用分页，不复制全历史。 */
+/** S21 当前协议客户端能力标记：HTTP 请求头与 WS 鉴权能力字段同名常量。 */
+export const ATTENTION_CLIENT_PROTOCOL_HEADER = 'x-nbot-attention-protocol';
+export const ATTENTION_CLIENT_PROTOCOL = 1;
+
+/** S21 旧端固定检查点发布节拍初值（毫秒）；保护版与配套回退版共用。 */
+export const ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS = 1_500;
+
+/** S21 兼容错误码：与 S19 旧写升级字典分开，保持既有字典断言不变。 */
+export const ATTENTION_COMPAT_ERRORS = {
+  DATA_EPOCH_STALE: 'ATTENTION_DATA_EPOCH_STALE',
+  REFRESH_STALE: 'ATTENTION_REFRESH_STALE',
+} as const;
+
+/** S21 新协议刷新明确标记；旧协议刷新不带该标记，换代后固定 AUTH_REVOKED。 */
+export const ATTENTION_REFRESH_PROTOCOL = 1;
+
+/** S21 新协议有界续期：沿原刷新凭据、同登录 sid、同数据代与有界原意图换发访问令牌。 */
+export const AttentionRefreshReqSchema = z.object({
+  refreshToken: z.string().min(16).max(4096),
+  refreshProtocol: z.literal(ATTENTION_REFRESH_PROTOCOL),
+  sid: UuidSchema.transform((id) => id.toLowerCase()),
+  dataEpoch: UuidSchema.transform((id) => id.toLowerCase()),
+  intentId: UuidSchema.transform((id) => id.toLowerCase()),
+}).strict();
+export type AttentionRefreshReq = z.infer<typeof AttentionRefreshReqSchema>;
+
+export interface AttentionRefreshResp {
+  refreshProtocol: typeof ATTENTION_REFRESH_PROTOCOL;
+  sid: string;
+  dataEpoch: string;
+  intentId: string;
+}
+
+/** 同代挂起动作的原意图有界重试：同一登录、同一数据代内最多使用次数与有效窗。 */
+export const ATTENTION_REFRESH_INTENT_MAX_USES = 3;
+export const ATTENTION_REFRESH_INTENT_TTL_MS = 10 * 60_000;
+
+/** 旧端有界首屏上限：按请求会话在 SQL 侧先筛选再截断，后续页走真实同版分页。 */
 export const LEGACY_SNAPSHOT_EVENT_LIMIT = 200;
 export const LEGACY_SNAPSHOT_GROUP_LIMIT = 100;
 export const LEGACY_SNAPSHOT_GROUP_ITEM_LIMIT = 50;
-/** 旧端游标最长 10 分钟且仍受检查点版本约束；检查点换代后旧游标固定 409。 */
-export const LEGACY_CURSOR_SAFETY_MS = 10 * 60_000;
-const LEGACY_CURSOR_PREFIX = 'attnlegacycursor1';
 
-export interface LegacySnapshotData {
-  v: 1;
-  revision: string;
-  quiet: boolean;
-  counts: CodeAttentionCountsDto;
+/** 检查点后台发布失败的有界重试：保留批次直到成功持久化，耗尽后失效检查点并释放。 */
+const LEGACY_PUBLISH_MAX_ATTEMPTS = 3;
+const LEGACY_PUBLISH_RETRY_DELAYS_MS = [50, 150];
+
+/** 单个检查点缓存的会话范围上限，防止任意会话参数无限扩张；未命中范围按当前版本重建。 */
+const LEGACY_MAX_SCOPES = 8;
+
+export interface LegacyAnchor { id: string; at: string }
+
+/** 单个旧端读取范围的有界首屏视图；锚点仅内部续页使用，不进入公开 DTO。 */
+export interface LegacyScopeData {
   pending: CodeAttentionEventDto[];
-  recent: CodeAttentionGroupDto[];
+  pendingAnchors: LegacyAnchor[];
   ignored: CodeAttentionEventDto[];
-  dataEpoch: string;
-  permissionGeneration: string;
-  capturedAt: string;
-  /** 本版最早未释放提交时点（写入事务时点），与最高观察到版本一起随快照持久保存供观测。 */
-  committedAt?: string;
-  observedSourceVersion?: string;
+  ignoredAnchors: LegacyAnchor[];
+  recent: CodeAttentionGroupDto[];
+  recentAnchors: LegacyAnchor[];
   truncated: {
     pending: boolean;
     ignored: boolean;
     recent: boolean;
     recentItems: boolean;
   };
+}
+
+/** 快照构建结果：只含本范围首屏与同版元数据。 */
+export interface LegacySnapshotBuild {
+  revision: string;
+  quiet: boolean;
+  counts: CodeAttentionCountsDto;
+  dataEpoch: string;
+  permissionGeneration: string;
+  capturedAt: string;
+  scope: LegacyScopeData;
+}
+
+/** 持久化检查点快照：同主人同代多个读取范围共享同一版本与元数据。 */
+export interface LegacySnapshotData extends Omit<LegacySnapshotBuild, 'scope'> {
+  v: 1;
+  scopes: Record<string, LegacyScopeData>;
+  /** 本版最早未释放提交时点与最高观察版本，供发布时序观测。 */
+  committedAt?: string;
+  observedSourceVersion?: string;
 }
 
 export interface LegacyCheckpointMeta {
@@ -66,14 +121,32 @@ export interface LegacyCheckpointDeliveryHub {
   isDeliveryOpen(): boolean;
   sendLegacyAttentionCheckpoint(
     userId: string,
-    payload: { revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string }
+    payload: {
+      revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string;
+      permissionGeneration?: string;
+    }
   ): void;
 }
 
+export type LegacyListQuery = {
+  view: 'all' | 'pending' | 'recent' | 'ignored'; sessionId?: string; limit: number; cursor?: string;
+};
+
 export interface LegacyCompatibilityDeps {
-  buildSnapshot(ownerId: string): Promise<LegacySnapshotData>;
-  /** 每次旧端读取都独立核验授权、归档截止、到期与会话来源资格；失效返回 false 立即废弃旧快照。 */
-  validateSnapshot(ownerId: string, snapshot: LegacySnapshotData): Promise<boolean>;
+  /** 按真实会话资格在 SQL 侧筛选后构建有界首屏（先筛选再截断，避免假终点）。 */
+  buildSnapshot(ownerId: string, sessionId?: string): Promise<LegacySnapshotBuild>;
+  /** 每次旧端读取都独立核验授权、归档截止、到期与来源资格；失效返回 false 立即废弃旧快照。 */
+  validateSnapshot(ownerId: string, snapshot: LegacySnapshotData, sessionId?: string): Promise<boolean>;
+  /** 深分页读取：真实获权、同版绑定；版本已变化时按原契约拒绝。 */
+  readLiveList(ownerId: string, query: LegacyListQuery): Promise<CodeAttentionListDto>;
+  /** 会话筛选首查保留原入口资格检查与 404 语义。 */
+  sessionAvailable(ownerId: string, sessionId: string): Promise<boolean>;
+  /** 组内续页读取；版本不一致按原契约 409，不返回跨版本拼接。 */
+  readGroup(
+    ownerId: string, id: string, query: { revision: string; limit: number; cursor?: string }
+  ): Promise<CodeAttentionGroupDto>;
+  /** 用首屏末项的真实微秒锚点签发与深分页同一格式的游标。 */
+  sealListCursor(ownerId: string, scope: string, revision: string, anchor: LegacyAnchor): string;
 }
 
 interface CheckpointRow extends Record<string, unknown> {
@@ -94,10 +167,8 @@ interface CheckpointView {
   revision: string;
   quiet: boolean;
   counts: CodeAttentionCountsDto;
-  pending: CodeAttentionEventDto[];
-  recent: CodeAttentionGroupDto[];
-  ignored: CodeAttentionEventDto[];
   dataEpoch: string;
+  scope: LegacyScopeData;
   snapshot: LegacySnapshotData;
   publishedAtMs: number;
   validUntilMs: number;
@@ -111,27 +182,23 @@ interface PendingChangeEntry {
   affectedIds: string[];
   refetchAll: boolean;
   dataEpoch: string;
+  /** 形成该失效信号时的权限代；实际交接必须与当前权威代一致，否则只发空 ID 全量失效。 */
+  permissionGeneration: string;
 }
 
 interface PendingRelease {
   entries: PendingChangeEntry[];
   timer: ReturnType<typeof setTimeout> | null;
   publishing: boolean;
+  failures: number;
 }
 
-interface CursorPayload {
-  v: 1;
-  ownerId: string;
-  scope: string;
-  revision: string;
-  offset: number;
-  exp: number;
-}
-
-function staleCursorError(): AppError {
+function syncFailureError(): AppError {
   return new AppError({
-    statusCode: 409, code: 'ATTENTION_CURSOR_STALE',
-    message: 'Attention snapshot has changed', userMessage: '收件箱已更新，请重新打开列表',
+    statusCode: 503,
+    code: ErrorCode.INTERNAL_ERROR,
+    message: 'Attention compatibility checkpoint is temporarily unavailable',
+    userMessage: '收件箱同步暂时失败，请稍后重试',
   });
 }
 
@@ -139,6 +206,13 @@ function missingError(): AppError {
   return new AppError({
     statusCode: 404, code: ErrorCode.NOT_FOUND,
     message: 'Attention resource not found', userMessage: '未找到该收件箱事项或会话',
+  });
+}
+
+function staleCursorError(): AppError {
+  return new AppError({
+    statusCode: 409, code: 'ATTENTION_CURSOR_STALE',
+    message: 'Attention snapshot has changed', userMessage: '收件箱已更新，请重新打开列表',
   });
 }
 
@@ -190,7 +264,6 @@ export class CodeAttentionCompatibilityService {
   private readonly deps: LegacyCompatibilityDeps;
   private readonly pending = new Map<string, PendingRelease>();
   private readonly ownerLocks = new Map<string, Promise<void>>();
-  private readonly lastPublishAtMs = new Map<string, number>();
   private paused = false;
   private closed = false;
   private inFlightPublish = new Set<Promise<void>>();
@@ -299,33 +372,42 @@ export class CodeAttentionCompatibilityService {
     if (!row.snapshot_digest) return null;
     if (digestSnapshot(row.snapshot) !== row.snapshot_digest) return null;
     const snapshot = row.snapshot as LegacySnapshotData;
-    if (snapshot.v !== 1 || typeof snapshot.revision !== 'string' || snapshot.dataEpoch !== row.data_epoch) {
+    if (snapshot.v !== 1 || typeof snapshot.revision !== 'string' || snapshot.dataEpoch !== row.data_epoch ||
+        typeof snapshot.scopes !== 'object' || snapshot.scopes === null) {
       return null;
     }
     return snapshot;
   }
 
-  private toView(row: CheckpointRow, snapshot: LegacySnapshotData): CheckpointView {
+  private toView(row: CheckpointRow, snapshot: LegacySnapshotData, scopeKey: string): CheckpointView | null {
+    const scope = snapshot.scopes[scopeKey];
+    if (!scope) return null;
     return {
       revision: snapshot.revision,
       quiet: snapshot.quiet,
       counts: snapshot.counts,
-      pending: snapshot.pending,
-      recent: snapshot.recent,
-      ignored: snapshot.ignored,
       dataEpoch: snapshot.dataEpoch,
+      scope,
       snapshot,
       publishedAtMs: Number(row.published_at_ms),
       validUntilMs: Number(row.valid_until_ms),
     };
   }
 
+  /**
+   * 同主人同代单调发布：数据库条件更新保证较晚完成的旧快照不能覆盖较新版本；
+   * 未推进时返回现有行并标记 advanced=false，调用方不得发送旧版本帧。
+   */
   private async upsertCheckpoint(
     ownerId: string,
     snapshot: LegacySnapshotData,
-    legacyMode = true
-  ): Promise<CheckpointView> {
+    legacyMode = true,
+    allowEqualRevision = true
+  ): Promise<{ view: LegacySnapshotData; advanced: boolean; publishedAtMs: number }> {
     const digest = digestSnapshot(snapshot);
+    const revisionCondition = allowEqualRevision
+      ? 'EXCLUDED.revision >= code_attention_legacy_checkpoints.revision'
+      : 'EXCLUDED.revision > code_attention_legacy_checkpoints.revision';
     const [row] = await this.db.query<CheckpointRow>(
       `INSERT INTO code_attention_legacy_checkpoints
          (owner_user_id, data_epoch, legacy_mode, revision, published_at, valid_until,
@@ -341,6 +423,7 @@ export class CodeAttentionCompatibilityService {
          snapshot = EXCLUDED.snapshot,
          snapshot_digest = EXCLUDED.snapshot_digest,
          updated_at = NOW()
+         WHERE ${revisionCondition}
        RETURNING owner_user_id::text AS owner_user_id, data_epoch::text AS data_epoch, legacy_mode,
          revision::text AS revision,
          to_char(published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS published_at,
@@ -353,50 +436,69 @@ export class CodeAttentionCompatibilityService {
         ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS / 1000, JSON.stringify(snapshot), digest,
       ]
     );
-    if (!row) throw new Error('Failed to persist legacy attention checkpoint');
-    this.lastPublishAtMs.set(ownerId, Number(row.published_at_ms));
-    return this.toView(row, snapshot);
+    if (row) {
+      const stored = this.parseSnapshotRow(row) ?? snapshot;
+      return { view: stored, advanced: true, publishedAtMs: Number(row.published_at_ms) };
+    }
+    // 另一实例已发布更高版本：读取现有行，保持单调，不重开旧窗口。
+    const existing = await this.loadCheckpointRow(ownerId, snapshot.dataEpoch);
+    const existingSnapshot = existing ? this.parseSnapshotRow(existing) : null;
+    if (!existing || !existingSnapshot) {
+      throw new Error('Failed to persist legacy attention checkpoint');
+    }
+    return { view: existingSnapshot, advanced: false, publishedAtMs: Number(existing.published_at_ms) };
   }
 
+  /**
+   * 构建指定读取范围的有界首屏并持久化；同版本合并范围，版本前进则开启新快照。
+   * 失败向上抛出，由调用方给出明确同步失败并保留待发布批次。
+   */
   private async buildAndPersist(
     ownerId: string,
-    options: { legacyMode: boolean; committedAt?: string; observedSourceVersion?: string; notify?: boolean }
-  ): Promise<CheckpointView> {
-    const previous = await this.currentEpochAndPrevious(ownerId);
-    const built = await this.deps.buildSnapshot(ownerId);
+    scopeKey: string,
+    options: {
+      legacyMode: boolean; committedAt?: string; observedSourceVersion?: string; allowEqualRevision?: boolean;
+    }
+  ): Promise<{ view: LegacySnapshotData; advanced: boolean }> {
+    const built = await this.deps.buildSnapshot(ownerId, scopeKey || undefined);
+    const epoch = await readDataEpoch(this.db);
+    const existingRow = await this.loadCheckpointRow(ownerId, epoch);
+    const existing = existingRow ? this.parseSnapshotRow(existingRow) : null;
+    const sameRevision = existing !== null && BigInt(existing.revision) === BigInt(built.revision);
+    const scopes: Record<string, LegacyScopeData> = sameRevision
+      ? { ...existing!.scopes, [scopeKey]: built.scope }
+      : { [scopeKey]: built.scope };
+    if (Object.keys(scopes).length > LEGACY_MAX_SCOPES) {
+      // 只保留本范围与最近使用的少量范围，避免任意会话参数无界扩张缓存。
+      const kept: Record<string, LegacyScopeData> = { [scopeKey]: built.scope };
+      for (const key of Object.keys(scopes).sort()) {
+        if (key === scopeKey || Object.keys(kept).length >= LEGACY_MAX_SCOPES) continue;
+        kept[key] = scopes[key]!;
+      }
+      for (const key of Object.keys(kept)) scopes[key] = kept[key]!;
+      for (const key of Object.keys(scopes)) if (!(key in kept)) delete scopes[key];
+    }
     const snapshot: LegacySnapshotData = {
-      ...built,
+      v: 1,
+      revision: built.revision,
+      quiet: built.quiet,
+      counts: built.counts,
+      dataEpoch: built.dataEpoch,
+      permissionGeneration: built.permissionGeneration,
+      capturedAt: built.capturedAt,
       ...(options.committedAt ? { committedAt: options.committedAt } : {}),
       ...(options.observedSourceVersion ? { observedSourceVersion: options.observedSourceVersion } : {}),
+      scopes,
     };
-    const view = await this.upsertCheckpoint(ownerId, snapshot, options.legacyMode);
-    if (
-      options.notify !== false &&
-      previous &&
-      previous.revision !== snapshot.revision &&
-      this.hub.isDeliveryOpen() &&
-      !this.paused && !this.closed
-    ) {
-      this.hub.sendLegacyAttentionCheckpoint(ownerId, {
-        revision: snapshot.revision,
-        affectedIds: [],
-        refetchAll: true,
-        dataEpoch: snapshot.dataEpoch,
-      });
-    }
-    return view;
+    const { view, advanced } = await this.upsertCheckpoint(
+      ownerId, snapshot, options.legacyMode, options.allowEqualRevision !== false
+    );
+    return { view, advanced };
   }
 
-  private async currentEpochAndPrevious(ownerId: string): Promise<LegacySnapshotData | null> {
-    const epoch = await readDataEpoch(this.db);
-    const row = await this.loadCheckpointRow(ownerId, epoch);
-    if (!row) return null;
-    return this.parseSnapshotRow(row);
-  }
-
-  /** 旧端读取：有效检查点窗口内读同一旧清单/计数；授权/归档/到期失效则立即重建。 */
-  private async ensureReadableCheckpoint(ownerId: string): Promise<CheckpointView> {
-    if (this.closed) throw new Error('Attention compatibility service is closed');
+  /** 旧端读取：有效检查点窗口内读同一版本；授权/归档/到期失效则立即重建，失败给明确同步失败。 */
+  private async ensureReadableCheckpoint(ownerId: string, scopeKey: string): Promise<CheckpointView> {
+    if (this.closed) throw syncFailureError();
     return this.withOwnerLock(ownerId, async () => {
       const epoch = await readDataEpoch(this.db);
       const row = await this.loadCheckpointRow(ownerId, epoch);
@@ -404,40 +506,24 @@ export class CodeAttentionCompatibilityService {
       if (row?.legacy_mode && row.snapshot && row.snapshot_digest) {
         const snapshot = this.parseSnapshotRow(row);
         if (snapshot && row.valid_until_ms && Number(row.valid_until_ms) > nowMs) {
-          const valid = await this.deps.validateSnapshot(ownerId, snapshot);
-          if (valid) {
-            this.lastPublishAtMs.set(ownerId, Number(row.published_at_ms));
-            return this.toView(row, snapshot);
+          const view = this.toView(row, snapshot, scopeKey);
+          if (view) {
+            const valid = await this.deps.validateSnapshot(ownerId, snapshot, scopeKey || undefined);
+            if (valid) return view;
           }
         }
       }
-      const pending = this.drainPendingEntries(ownerId);
-      const oldest = pending.length ? pending[0] : null;
-      const observed = pending.reduce(
-        (max, entry) => (BigInt(entry.revision) > BigInt(max) ? entry.revision : max),
-        pending[0]?.revision ?? '0'
-      );
-      return this.buildAndPersist(ownerId, {
-        legacyMode: true,
-        committedAt: oldest?.committedAt,
-        observedSourceVersion: observed !== '0' ? observed : undefined,
-        notify: Boolean(row?.snapshot),
-      });
+      try {
+        const { view: built } = await this.buildAndPersist(ownerId, scopeKey, { legacyMode: true });
+        const refreshed = await this.loadCheckpointRow(ownerId, epoch);
+        const view = refreshed ? this.toView(refreshed, built, scopeKey) : null;
+        if (!view) throw new Error('Legacy checkpoint scope missing after rebuild');
+        return view;
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        throw syncFailureError();
+      }
     });
-  }
-
-  private drainPendingEntries(ownerId: string): PendingChangeEntry[] {
-    const state = this.pending.get(ownerId);
-    if (!state) return [];
-    const entries = state.entries.sort((left, right) => {
-      const a = BigInt(left.revision);
-      const b = BigInt(right.revision);
-      return a < b ? -1 : a > b ? 1 : 0;
-    });
-    if (state.timer) clearTimeout(state.timer);
-    state.timer = null;
-    state.entries = [];
-    return entries;
   }
 
   /** 接收内部提交后的失效信号；仅对旧端连接在固定节拍合并发布最高版本与最老未释放时点。 */
@@ -445,6 +531,7 @@ export class CodeAttentionCompatibilityService {
     ownerId: string,
     change: {
       revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch?: string;
+      permissionGeneration?: string;
     },
     meta: LegacyCheckpointMeta = {}
   ): void {
@@ -461,23 +548,22 @@ export class CodeAttentionCompatibilityService {
       affectedIds: [...change.affectedIds],
       refetchAll: Boolean(change.refetchAll),
       dataEpoch: change.dataEpoch ?? '',
+      permissionGeneration: change.permissionGeneration ?? '',
     };
     let state = this.pending.get(ownerId);
     if (!state) {
-      state = { entries: [], timer: null, publishing: false };
+      state = { entries: [], timer: null, publishing: false, failures: 0 };
       this.pending.set(ownerId, state);
     }
     state.entries.push(entry);
     if (!state.publishing && !state.timer) this.scheduleOwner(ownerId);
   }
 
-  private scheduleOwner(ownerId: string): void {
+  private scheduleOwner(ownerId: string, delayOverride?: number): void {
     const state = this.pending.get(ownerId);
     if (!state || state.timer || state.publishing || this.paused || this.closed) return;
     if (!state.entries.length) return;
-    const last = this.lastPublishAtMs.get(ownerId);
-    const dueAt = last === undefined ? Date.now() : last + ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS;
-    const delay = Math.max(0, dueAt - Date.now());
+    const delay = Math.max(0, delayOverride ?? ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS);
     state.timer = setTimeout(() => {
       const current = this.pending.get(ownerId);
       if (current) current.timer = null;
@@ -488,20 +574,26 @@ export class CodeAttentionCompatibilityService {
     state.timer.unref?.();
   }
 
+  /** 后台发布：成功持久化后才移除批次；错误脱敏捕获并按有界重试，绝不产生未处理拒绝。 */
   private async publishOwner(ownerId: string): Promise<void> {
     const state = this.pending.get(ownerId);
     if (!state || this.paused || this.closed || state.publishing) return;
     if (!state.entries.length) { this.pending.delete(ownerId); return; }
-    if (!this.hub.isDeliveryOpen()) {
-      // 维护/暂停期间不发布旧帧；恢复后由重新连接与读取建立新检查点。
-      return;
-    }
+    if (!this.hub.isDeliveryOpen()) return;
     state.publishing = true;
+    let retryDelay: number | null = null;
     try {
       await this.withOwnerLock(ownerId, async () => {
         if (this.paused || this.closed) return;
         const currentState = this.pending.get(ownerId);
         if (!currentState || !currentState.entries.length) return;
+        const epoch = await readDataEpoch(this.db);
+        const previousRow = await this.loadCheckpointRow(ownerId, epoch);
+        // 跨实例共用发布节拍：以数据库中实际 published_at 为基准等待下一拍，不靠进程内时钟。
+        if (previousRow?.published_at_ms) {
+          const due = Number(previousRow.published_at_ms) + ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS;
+          if (Date.now() < due) { retryDelay = due - Date.now(); return; }
+        }
         const batch = [...currentState.entries].sort((left, right) => {
           const a = BigInt(left.revision);
           const b = BigInt(right.revision);
@@ -519,97 +611,79 @@ export class CodeAttentionCompatibilityService {
           batch[0]!.observedSourceVersion
         );
         const affectedSet = new Set<string>();
-        let refetchAll = false;
-        for (const entry of batch) {
-          if (entry.refetchAll) refetchAll = true;
-          for (const id of entry.affectedIds) affectedSet.add(id);
-        }
-        const affectedIds = [...affectedSet];
-        const full = refetchAll || affectedIds.length > 100;
-        const epoch = await readDataEpoch(this.db);
-        const previousRow = await this.loadCheckpointRow(ownerId, epoch);
-        const previous = previousRow ? this.parseSnapshotRow(previousRow) : null;
-        // 先冻结本批待发布内容；构建期间新到的更高版本留在队列进入下一轮。
-        currentState.entries = currentState.entries.filter((entry) =>
-          BigInt(entry.revision) > BigInt(maxRevision)
-        ).sort((left, right) => (BigInt(left.revision) < BigInt(right.revision) ? -1 : 1));
-        const built = await this.deps.buildSnapshot(ownerId);
-        if (this.paused || this.closed) return;
-        const snapshot: LegacySnapshotData = {
-          ...built,
+        for (const entry of batch) for (const id of entry.affectedIds) affectedSet.add(id);
+        const pendingAffectedIds = [...affectedSet];
+        // 快照构建失败时批次仍在队列中，按有界重试；成功持久化后才更新队列。
+        const { view, advanced } = await this.buildAndPersist(ownerId, '', {
+          legacyMode: true,
           committedAt: oldest.committedAt,
           observedSourceVersion: observed,
-        };
-        // 若构建期间已有更高版本写入，构建快照可能已包含它们；以快照实际版本为准推进。
-        const view = await this.upsertCheckpoint(ownerId, snapshot, true);
-        const remaining = currentState.entries.filter((entry) => BigInt(entry.revision) > BigInt(view.revision));
+          allowEqualRevision: false,
+        });
+        const remaining = currentState.entries
+          .filter((entry) => BigInt(entry.revision) > BigInt(view.revision))
+          .sort((left, right) => (BigInt(left.revision) < BigInt(right.revision) ? -1 : 1));
         currentState.entries = remaining;
-        const previousRevision = previous?.revision ?? null;
-        const advanced = previousRevision === null || BigInt(view.revision) > BigInt(previousRevision);
-        if (advanced && this.hub.isDeliveryOpen()) {
-          this.hub.sendLegacyAttentionCheckpoint(ownerId, {
-            revision: view.revision,
-            affectedIds: full ? [] : affectedIds,
-            refetchAll: full,
-            dataEpoch: snapshot.dataEpoch,
-          });
+        currentState.failures = 0;
+        if (advanced && BigInt(view.revision) >= BigInt(maxRevision)) {
+          // 形成帧时的权限代与当前快照不一致：废弃旧 ID，只发空数组全量失效。
+          const permissionChanged = batch.some((entry) =>
+            Boolean(entry.permissionGeneration) && entry.permissionGeneration !== view.permissionGeneration
+          );
+          const full = permissionChanged || batch.some((entry) => entry.refetchAll) ||
+            pendingAffectedIds.length > 100;
+          if (this.hub.isDeliveryOpen()) {
+            this.hub.sendLegacyAttentionCheckpoint(ownerId, {
+              revision: view.revision,
+              affectedIds: full ? [] : pendingAffectedIds,
+              refetchAll: full,
+              dataEpoch: view.dataEpoch,
+              permissionGeneration: view.permissionGeneration,
+            });
+          }
         }
-        if (!currentState.entries.length) {
-          this.pending.delete(ownerId);
-          return;
-        }
-        // 仍有更高版本：按下一节拍继续合并，不打断本轮已提交版本。
-        this.scheduleOwner(ownerId);
+        if (currentState.entries.length) retryDelay = ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS;
       });
+    } catch (error) {
+      const current = this.pending.get(ownerId);
+      const failures = (current?.failures ?? 0) + 1;
+      if (current) current.failures = failures;
+      // 只记录固定类别，不回显错误对象自由文本；批次保持在队列中等待有界重试。
+      this.logPublishFailure(ownerId, failures, error);
+      if (failures >= LEGACY_PUBLISH_MAX_ATTEMPTS) {
+        if (current) {
+          current.entries = [];
+          current.failures = 0;
+        }
+        await this.invalidateCheckpoint(ownerId).catch(() => {});
+      } else {
+        retryDelay = LEGACY_PUBLISH_RETRY_DELAYS_MS[failures - 1] ?? 150;
+      }
     } finally {
       state.publishing = false;
       const remaining = this.pending.get(ownerId);
       if (remaining && !remaining.entries.length) this.pending.delete(ownerId);
-      else if (remaining && !remaining.timer && !this.paused && !this.closed) this.scheduleOwner(ownerId);
+      else if (remaining && !remaining.timer && !this.paused && !this.closed) {
+        this.scheduleOwner(ownerId, retryDelay ?? ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS);
+      }
     }
   }
 
-  private cursorSecret(): string {
-    return `${resolveProtocolSigningSecret(this.db)}:legacy-cursor-v1`;
+  /** 发布持续失败时让检查点在下一个读取窗口失效，旧端下次 HTTP 读取按当前权威事实重建。 */
+  private async invalidateCheckpoint(ownerId: string): Promise<void> {
+    const epoch = await readDataEpoch(this.db);
+    await this.db.query(
+      `UPDATE code_attention_legacy_checkpoints
+          SET valid_until = clock_timestamp(), updated_at = clock_timestamp()
+        WHERE owner_user_id = $1 AND data_epoch = $2::uuid`,
+      [ownerId, epoch]
+    );
   }
 
-  private sealCursor(payload: CursorPayload): string {
-    const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-    const mac = createHmac('sha256', this.cursorSecret()).update(`${LEGACY_CURSOR_PREFIX}:${body}`)
-      .digest('base64url');
-    return `${LEGACY_CURSOR_PREFIX}.${body}.${mac}`;
-  }
-
-  private openCursor(
-    token: string | undefined, ownerId: string, scope: string, revision: string
-  ): number {
-    if (!token) return 0;
-    const parts = token.split('.');
-    if (parts.length !== 3 || parts[0] !== LEGACY_CURSOR_PREFIX) throw staleCursorError();
-    try {
-      const expected = Buffer.from(createHmac('sha256', this.cursorSecret())
-        .update(`${LEGACY_CURSOR_PREFIX}:${parts[1]}`).digest('base64url'), 'base64url');
-      const actual = Buffer.from(parts[2]!, 'base64url');
-      if (actual.toString('base64url') !== parts[2] || expected.length !== actual.length ||
-          !timingSafeEqual(expected, actual)) throw staleCursorError();
-      const raw = Buffer.from(parts[1]!, 'base64url');
-      if (raw.toString('base64url') !== parts[1]) throw staleCursorError();
-      const parsed = JSON.parse(raw.toString('utf8')) as CursorPayload;
-      if (parsed.v !== 1 || parsed.ownerId !== ownerId || parsed.scope !== scope ||
-          parsed.revision !== revision || !Number.isInteger(parsed.offset) || parsed.offset < 0 ||
-          typeof parsed.exp !== 'number' || Date.now() > parsed.exp) throw staleCursorError();
-      return parsed.offset;
-    } catch (error) {
-      if (error instanceof AppError) throw error;
-      throw staleCursorError();
-    }
-  }
-
-  private makeCursor(ownerId: string, scope: string, revision: string, offset: number): string {
-    return this.sealCursor({
-      v: 1, ownerId, scope, revision, offset,
-      exp: Date.now() + LEGACY_CURSOR_SAFETY_MS,
-    });
+  private logPublishFailure(ownerId: string, attempt: number, error: unknown): void {
+    const category = error instanceof AppError ? `app:${error.code}` : 'internal';
+    // 仅输出固定类别与计数；不输出快照正文、SQL 或凭据。
+    console.warn(`[attention-compat] checkpoint publish failed owner=${ownerId} attempt=${attempt} category=${category}`);
   }
 
   private async withWatermarkResult<T extends object>(
@@ -651,79 +725,64 @@ export class CodeAttentionCompatibilityService {
     });
   }
 
-  private filterEvents(items: CodeAttentionEventDto[], sessionId: string | undefined): CodeAttentionEventDto[] {
-    return sessionId ? items.filter((item) => item.sessionId === sessionId) : items;
-  }
-
-  private groupPreviewDto(
-    group: CodeAttentionGroupDto, items: CodeAttentionEventDto[], rendered: number,
-    ownerId: string, revision: string
-  ): CodeAttentionGroupDto {
-    const slice = items.slice(0, rendered);
-    return {
-      ...group,
-      items: slice,
-      cursor: items.length > slice.length
-        ? this.makeCursor(ownerId, `legacy-group:${group.id}`, revision, slice.length)
-        : null,
-    };
-  }
-
   private flattenPageItems(items: CodeAttentionEventDto[]): Array<{ kind: string; sourceId: string | null; sourceEventId: string }> {
     return items.filter((item) => item.readAt === null && item.ignoredAt === null).map((item) => ({
       kind: item.kind, sourceId: item.sourceId ?? null, sourceEventId: item.id,
     }));
   }
 
-  public async list(
+  /** 从同版本有界首屏生成本页；超过首屏上限时用真实微秒锚点签发深分页游标。 */
+  private pageFromScope(
     ownerId: string,
-    query: { view: 'all' | 'pending' | 'recent' | 'ignored'; sessionId?: string; limit: number; cursor?: string },
-    actor: AttentionProtocolActor
-  ) {
-    const checkpoint = await this.ensureReadableCheckpoint(ownerId);
-    if (query.view === 'all' && query.cursor) throw staleCursorError();
-    const scope = `legacy-list:${query.view}:${query.sessionId ?? ''}`;
-    const limit = query.limit;
-    const pending = this.filterEvents(checkpoint.pending, query.sessionId);
-    const ignored = this.filterEvents(checkpoint.ignored, query.sessionId);
-    const groups = (query.sessionId
-      ? checkpoint.recent.filter((group) => group.sessionId === query.sessionId)
-      : checkpoint.recent).map((group) => ({
-      ...group,
-      items: this.filterEvents(group.items, query.sessionId),
-    }));
-    let result: CodeAttentionListDto;
-    if (query.view === 'all') {
-      result = {
+    scopeKey: string,
+    view: LegacyListQuery['view'],
+    limit: number,
+    checkpoint: CheckpointView
+  ): CodeAttentionListDto {
+    const scope = checkpoint.scope;
+    const slicePage = <T>(rows: T[], anchors: LegacyAnchor[], cursorScope: string, truncated: boolean) => {
+      const page = rows.slice(0, limit);
+      const last = anchors[page.length - 1];
+      // 有界首屏被截断时，最后一页也要签发深分页游标，不能把「本缓存到底」误报成列表终点。
+      const more = rows.length > page.length || (truncated && page.length === rows.length && page.length > 0);
+      const next = more && last
+        ? this.deps.sealListCursor(ownerId, cursorScope, checkpoint.revision, last)
+        : null;
+      return { page, next };
+    };
+    if (view === 'all') {
+      return {
         revision: checkpoint.revision,
         quiet: checkpoint.quiet,
         counts: checkpoint.counts,
-        pending: pending.slice(0, limit),
-        recent: checkpoint.quiet ? [] : groups.slice(0, limit).map((group) =>
-          this.groupPreviewDto(group, group.items, limit, ownerId, checkpoint.revision)),
-        ignored: ignored.slice(0, limit),
+        pending: scope.pending.slice(0, limit),
+        recent: checkpoint.quiet ? [] : scope.recent.slice(0, limit).map((group) => ({
+          ...group,
+          items: group.items.slice(0, limit),
+        })),
+        ignored: scope.ignored.slice(0, limit),
         nextCursor: null,
       };
-    } else if (query.view === 'pending' || query.view === 'ignored') {
-      const rows = query.view === 'pending' ? pending : ignored;
-      const offset = this.openCursor(query.cursor, ownerId, scope, checkpoint.revision);
-      const page = rows.slice(offset, offset + limit);
-      const last = page.at(-1);
-      const next = offset + limit < rows.length && last
-        ? this.makeCursor(ownerId, scope, checkpoint.revision, offset + limit)
-        : null;
-      result = {
+    }
+    if (view === 'pending' || view === 'ignored') {
+      const rows = view === 'pending' ? scope.pending : scope.ignored;
+      const anchors = view === 'pending' ? scope.pendingAnchors : scope.ignoredAnchors;
+      const { page, next } = slicePage(
+        rows, anchors, `${view}:${scopeKey}`,
+        view === 'pending' ? scope.truncated.pending : scope.truncated.ignored
+      );
+      return {
         revision: checkpoint.revision,
         quiet: checkpoint.quiet,
         counts: checkpoint.counts,
-        pending: query.view === 'pending' ? page : [],
+        pending: view === 'pending' ? page : [],
         recent: [],
-        ignored: query.view === 'ignored' ? page : [],
+        ignored: view === 'ignored' ? page : [],
         nextCursor: next,
       };
-    } else if (checkpoint.quiet) {
-      if (query.cursor) throw staleCursorError();
-      result = {
+    }
+    if (checkpoint.quiet) {
+      return {
         revision: checkpoint.revision,
         quiet: true,
         counts: checkpoint.counts,
@@ -732,39 +791,59 @@ export class CodeAttentionCompatibilityService {
         ignored: [],
         nextCursor: null,
       };
+    }
+    const page = scope.recent.slice(0, limit).map((group) => ({
+      ...group,
+      items: group.items.slice(0, limit),
+    }));
+    const last = scope.recentAnchors[page.length - 1];
+    const more = scope.recent.length > page.length ||
+      (scope.truncated.recent && page.length === scope.recent.length && page.length > 0);
+    const next = more && last
+      ? this.deps.sealListCursor(ownerId, `recent:${scopeKey}`, checkpoint.revision, last)
+      : null;
+    return {
+      revision: checkpoint.revision,
+      quiet: checkpoint.quiet,
+      counts: checkpoint.counts,
+      pending: [],
+      recent: page,
+      ignored: [],
+      nextCursor: next,
+    };
+  }
+
+  public async list(ownerId: string, query: LegacyListQuery, actor: AttentionProtocolActor) {
+    const scopeKey = query.sessionId ?? '';
+    if (query.sessionId && !(await this.deps.sessionAvailable(ownerId, query.sessionId))) {
+      throw missingError();
+    }
+    const checkpoint = await this.ensureReadableCheckpoint(ownerId, scopeKey);
+    let data: CodeAttentionListDto;
+    if (query.cursor) {
+      // 深分页必须仍在检查点版本内；版本已前进时按原契约 409，由旧 Hook 重取首屏。
+      try {
+        data = await this.deps.readLiveList(ownerId, query);
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        throw syncFailureError();
+      }
+      if (BigInt(data.revision) !== BigInt(checkpoint.revision)) throw staleCursorError();
     } else {
-      const offset = this.openCursor(query.cursor, ownerId, scope, checkpoint.revision);
-      const page = groups.slice(offset, offset + limit);
-      const last = page.at(-1);
-      const next = offset + limit < groups.length && last
-        ? this.makeCursor(ownerId, scope, checkpoint.revision, offset + limit)
-        : null;
-      result = {
-        revision: checkpoint.revision,
-        quiet: checkpoint.quiet,
-        counts: checkpoint.counts,
-        pending: [],
-        recent: page.map((group) => this.groupPreviewDto(group, group.items, limit, ownerId, checkpoint.revision)),
-        ignored: [],
-        nextCursor: next,
-      };
+      data = this.pageFromScope(ownerId, scopeKey, query.view, query.limit, checkpoint);
     }
     const items = this.flattenPageItems([
-      ...result.pending,
-      ...result.recent.flatMap((group) => group.items),
+      ...data.pending,
+      ...data.recent.flatMap((group) => group.items),
     ]);
-    // ignored 视图的未读忽略项也可被新版精确入口消耗；旧端只读快照页。
-    const proofItems = items.length ? items : this.flattenPageItems(result.ignored);
-    return this.withWatermarkResult(actor, result, checkpoint.revision, {
-      kind: 'legacy-list', id: `legacy:${query.view}:${query.sessionId ?? ''}`, items: proofItems,
+    const proofItems = items.length ? items : this.flattenPageItems(data.ignored);
+    return this.withWatermarkResult(actor, data, data.revision, {
+      kind: 'legacy-list', id: `legacy:${query.view}:${scopeKey}`, items: proofItems,
     });
   }
 
-  public async counts(
-    ownerId: string,
-    actor: AttentionProtocolActor
-  ) {
-    const checkpoint = await this.ensureReadableCheckpoint(ownerId);
+  public async counts(ownerId: string, actor: AttentionProtocolActor) {
+    const checkpoint = await this.ensureReadableCheckpoint(ownerId, '');
     const result = {
       revision: checkpoint.revision,
       quiet: checkpoint.quiet,
@@ -781,31 +860,17 @@ export class CodeAttentionCompatibilityService {
     query: { revision: string; limit: number; cursor?: string },
     actor: AttentionProtocolActor
   ) {
-    const checkpoint = await this.ensureReadableCheckpoint(ownerId);
-    if (query.revision !== checkpoint.revision) throw staleCursorError();
-    const group = checkpoint.recent.find((item) => item.id === id);
-    if (!group) throw missingError();
-    const scope = `legacy-group:${id}`;
-    const offset = this.openCursor(query.cursor, ownerId, scope, checkpoint.revision);
-    const page = group.items.slice(offset, offset + query.limit);
-    const cursor = offset + query.limit < group.items.length
-      ? this.makeCursor(ownerId, scope, checkpoint.revision, offset + query.limit)
-      : null;
-    const result: CodeAttentionGroupDto = {
-      id: group.id,
-      sessionId: group.sessionId,
-      kind: group.kind,
-      firstAt: group.firstAt,
-      lastAt: group.lastAt,
-      sourceCount: group.sourceCount,
-      unreadCount: group.unreadCount,
-      items: page,
-      cursor,
-    };
-    return this.withWatermarkResult(actor, result, checkpoint.revision, {
-      kind: 'legacy-group', id: `legacy-group:${id}`,
-      items: this.flattenPageItems(page),
-    });
+    // 组内读取按客户端携带的同一版本真实分页；版本不符由真实读取返回 409，不返回跨版本拼接。
+    try {
+      const group = await this.deps.readGroup(ownerId, id, query);
+      return this.withWatermarkResult(actor, group, query.revision, {
+        kind: 'legacy-group', id: `legacy-group:${id}`,
+        items: this.flattenPageItems(group.items),
+      });
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw syncFailureError();
+    }
   }
 }
 

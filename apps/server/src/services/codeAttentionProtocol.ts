@@ -145,35 +145,6 @@ export function verifyAttentionWatermark(
     typeof parsed.sat === 'string' && typeof parsed.vu === 'string';
 }
 
-/**
- * 恢复进入维护并完成排空后、替换业务数据前持久推进数据代（独立提交事务）。
- * 成功或开始切换后回滚都保留新代；单独重启读取同一条记录保持同代；旧代检查点同事务清理。
- */
-export async function advanceDataEpochForRestore(
-  db: DbContext
-): Promise<{ dataEpoch: string; generation: string }> {
-  return db.withTransaction(async (tx) => {
-    const [row] = await tx.query<{ data_epoch: string; generation: string }>(
-      `UPDATE backup_restore_data_epoch
-          SET data_epoch = gen_random_uuid(),
-              generation = generation + 1,
-              updated_at = NOW()
-        WHERE singleton
-        RETURNING data_epoch::text AS data_epoch, generation::text AS generation`
-    );
-    if (!row?.data_epoch || !row.generation) {
-      throw new Error('backup_restore_data_epoch control record is missing');
-    }
-    const [present] = await tx.query<{ present: string | null }>(
-      `SELECT to_regclass('public.code_attention_legacy_checkpoints')::text AS present`
-    );
-    if (present?.present) {
-      await tx.query('DELETE FROM code_attention_legacy_checkpoints');
-    }
-    return { dataEpoch: row.data_epoch, generation: row.generation };
-  });
-}
-
 /** 当前数据库上下文的数据代（重启保持同代，恢复换代由 S21 持久推进）。 */
 export async function readDataEpoch(tx: DbTx | DbContext): Promise<string> {
   const [row] = await tx.query<{ data_epoch: string }>(
