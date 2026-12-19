@@ -186,6 +186,11 @@ export interface ApiHooks {
 
 const API_BASE_STORAGE_KEY = 'nbot.apiBaseUrl';
 
+type SessionIdentity = { token: string; generation: number };
+type RefreshOutcome =
+  | { status: 'ok'; identity: SessionIdentity | null }
+  | { status: 'revoked' | 'failed' | 'stale' };
+
 /** 读取云端 Hub 基地址（网页同源部署为空串，桌面/安卓端可配置远端地址） */
 export function getApiBaseUrl(): string {
   try {
@@ -210,7 +215,10 @@ export function setApiBaseUrl(url: string): void {
 
 export class NBotApiClient {
   private readonly hooks: ApiHooks;
-  private refreshingPromise: Promise<'ok' | 'revoked' | 'failed'> | null = null;
+  private refreshingPromise: Promise<RefreshOutcome> | null = null;
+  private refreshingOrigin: SessionIdentity | null | undefined;
+  /** 仅记录本客户端刷新产生的后代身份，用来区分同登录续期与显式重新登录。 */
+  private refreshLineage: Array<{ from: SessionIdentity | null; to: SessionIdentity | null }> = [];
 
   constructor(hooks: ApiHooks) {
     this.hooks = hooks;
@@ -225,6 +233,33 @@ export class NBotApiClient {
   public isRequestIdentityCurrent(identity: { token: string; generation: number } | null): boolean {
     return Boolean(identity && this.hooks.getAccessToken() === identity.token &&
       (this.hooks.getSessionGeneration?.() ?? 0) === identity.generation);
+  }
+
+  /** 发送时的登录会话是否仍是当前会话；未携带登录态的请求仅在仍未登录时视为当前。 */
+  private isOriginSessionCurrent(identity: SessionIdentity | null): boolean {
+    return identity ? this.isRequestIdentityCurrent(identity) : !this.hooks.getAccessToken();
+  }
+
+  private sameIdentity(a: SessionIdentity | null, b: SessionIdentity | null): boolean {
+    if (!a || !b) return a === b;
+    return a.token === b.token && a.generation === b.generation;
+  }
+
+  private rememberRefresh(from: SessionIdentity | null, to: SessionIdentity | null): void {
+    this.refreshLineage.push({ from, to });
+    if (this.refreshLineage.length > 8) this.refreshLineage.shift();
+  }
+
+  /** 当前会话若是原发送会话经本客户端刷新得到的后代，返回可用于重放的会话身份。 */
+  private refreshedReplayIdentity(origin: SessionIdentity | null): { identity: SessionIdentity | null } | null {
+    let candidate = origin;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const edge = [...this.refreshLineage].reverse().find((item) => this.sameIdentity(item.from, candidate));
+      if (!edge) return null;
+      candidate = edge.to;
+      if (this.isOriginSessionCurrent(candidate)) return { identity: candidate };
+    }
+    return null;
   }
 
   /** 防止旧访问在自动续期或账号切换后借新账号重放。 */
@@ -248,7 +283,8 @@ export class NBotApiClient {
     const {
       timeoutMs = DEFAULT_TIMEOUT_MS, skipRefresh = false, notifyForbidden = true, ...fetchInit
     } = init;
-    const token = this.hooks.getAccessToken();
+    const requestIdentity = this.captureRequestIdentity();
+    const token = requestIdentity?.token ?? null;
     const headers = new Headers(fetchInit.headers);
     if (token && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${token}`);
@@ -314,7 +350,8 @@ export class NBotApiClient {
               userMessage: '网络不太顺畅，请稍后再试',
             };
 
-      if (await this.refreshForRequest(res.status, errBody, skipRefresh)) {
+      const replay = await this.refreshForRequest(res.status, errBody, skipRefresh, requestIdentity);
+      if (replay && this.isOriginSessionCurrent(replay.identity)) {
         const retryHeaders = new Headers(fetchInit.headers);
         retryHeaders.delete('Authorization');
         return this.request<T>(path, { ...init, headers: retryHeaders, skipRefresh: true });
@@ -330,51 +367,82 @@ export class NBotApiClient {
   }
 
   /** JSON 请求和 PDF 上传共用令牌续期，正常过期后各重放原请求一次。 */
-  private async refreshForRequest(status: number, error: ApiErrorBody, skipRefresh: boolean) {
-    if (status !== 401) return false;
+  private async refreshForRequest(
+    status: number,
+    error: ApiErrorBody,
+    skipRefresh: boolean,
+    origin: SessionIdentity | null
+  ): Promise<{ identity: SessionIdentity | null } | null> {
+    if (status !== 401) return null;
     if (error.code === ErrorCode.AUTH_REVOKED) {
-      this.hooks.onAuthRevoked?.(error.userMessage || '账号已被停用或移除，已下线');
-      return false;
+      if (this.isOriginSessionCurrent(origin)) {
+        this.hooks.onAuthRevoked?.(error.userMessage || '账号已被停用或移除，已下线');
+      }
+      return null;
     }
     if (error.code !== ErrorCode.UNAUTHORIZED || skipRefresh || !this.hooks.getRefreshToken?.()) {
-      return false;
+      return null;
     }
-    const refreshStatus = await this.tryRefreshOnce();
-    if (refreshStatus === 'failed') this.hooks.onAuthRevoked?.('登录状态已过期，请重新登录');
-    return refreshStatus === 'ok';
+    if (!this.isOriginSessionCurrent(origin)) {
+      // 旧 401 晚到：只有当前会话是同登录刚刷新出的后代才允许重放一次，显式重登/换号不借用。
+      return this.refreshedReplayIdentity(origin);
+    }
+    const refreshStatus = await this.tryRefreshOnce(origin);
+    if (refreshStatus.status === 'ok') return { identity: refreshStatus.identity };
+    if (refreshStatus.status === 'failed' && this.isOriginSessionCurrent(origin)) {
+      this.hooks.onAuthRevoked?.('登录状态已过期，请重新登录');
+    }
+    return null;
   }
 
-  /** 合并并发请求的单次刷新令牌调用，区分成功 / 成员已吊销 / 普通失败 */
-  private async tryRefreshOnce(): Promise<'ok' | 'revoked' | 'failed'> {
-    if (this.refreshingPromise) {
-      return this.refreshingPromise;
-    }
-    const refreshToken = this.hooks.getRefreshToken?.();
-    if (!refreshToken) {
-      return 'failed';
-    }
-    this.refreshingPromise = (async () => {
-      try {
-        const refreshed = await this.request<AuthResp>('/api/v1/auth/refresh', {
-          method: 'POST',
-          body: JSON.stringify({ refreshToken }),
-          skipRefresh: true,
-        });
-        this.hooks.onTokensRefreshed?.(refreshed);
-        return 'ok';
-      } catch (err) {
-        if (
-          err instanceof ApiClientError &&
-          err.code === ErrorCode.AUTH_REVOKED
-        ) {
-          return 'revoked';
-        }
-        return 'failed';
-      } finally {
-        this.refreshingPromise = null;
+  /** 合并并发请求的单次刷新令牌调用，区分成功 / 成员已吊销 / 普通失败 / 迟到的旧登录。 */
+  private async tryRefreshOnce(origin: SessionIdentity | null): Promise<RefreshOutcome> {
+    for (;;) {
+      if (!this.isOriginSessionCurrent(origin)) {
+        return { status: 'stale' };
       }
-    })();
-    return this.refreshingPromise;
+      if (this.refreshingPromise) {
+        if (this.refreshingOrigin !== undefined && this.sameIdentity(this.refreshingOrigin, origin)) {
+          return this.refreshingPromise;
+        }
+        await this.refreshingPromise;
+        continue;
+      }
+      const refreshToken = this.hooks.getRefreshToken?.();
+      if (!refreshToken) {
+        return { status: 'failed' };
+      }
+      this.refreshingOrigin = origin;
+      const promise = (async (): Promise<RefreshOutcome> => {
+        try {
+          const refreshed = await this.request<AuthResp>('/api/v1/auth/refresh', {
+            method: 'POST',
+            body: JSON.stringify({ refreshToken }),
+            skipRefresh: true,
+          });
+          if (!this.isOriginSessionCurrent(origin)) {
+            return { status: 'stale' };
+          }
+          this.hooks.onTokensRefreshed?.(refreshed);
+          const identity = this.captureRequestIdentity();
+          this.rememberRefresh(origin, identity);
+          return { status: 'ok', identity };
+        } catch (err) {
+          if (
+            err instanceof ApiClientError &&
+            err.code === ErrorCode.AUTH_REVOKED
+          ) {
+            return { status: 'revoked' };
+          }
+          return { status: 'failed' };
+        } finally {
+          this.refreshingPromise = null;
+          this.refreshingOrigin = undefined;
+        }
+      })();
+      this.refreshingPromise = promise;
+      return promise;
+    }
   }
 
   // ---------- M1 认证与家庭成员接口 ----------
@@ -803,9 +871,14 @@ export class NBotApiClient {
   ): Promise<ChatPdfDraftDto> {
     const path = pdfDraftPath(conversationId, draftId);
     const { signal, onProgress, onUploaded } = options;
-    const send = () => new Promise<{ status: number; payload: ApiResponse<ChatPdfDraftDto> | null }>(
+    const send = () => new Promise<{
+      status: number;
+      payload: ApiResponse<ChatPdfDraftDto> | null;
+      identity: SessionIdentity | null;
+    }>(
       (resolve, reject) => {
         signal.throwIfAborted();
+        const identity = this.captureRequestIdentity();
         const xhr = new XMLHttpRequest();
         const abort = () => xhr.abort();
         const cleanup = () => signal.removeEventListener('abort', abort);
@@ -821,7 +894,7 @@ export class NBotApiClient {
         xhr.upload.onload = onUploaded;
         xhr.onload = () => {
           cleanup();
-          resolve({ status: xhr.status, payload: xhr.response as ApiResponse<ChatPdfDraftDto> | null });
+          resolve({ status: xhr.status, payload: xhr.response as ApiResponse<ChatPdfDraftDto> | null, identity });
         };
         xhr.onerror = xhr.ontimeout = networkError;
         xhr.onabort = () => {
@@ -831,7 +904,7 @@ export class NBotApiClient {
         xhr.open('POST', `${getApiBaseUrl()}${path}`);
         xhr.responseType = 'json';
         xhr.timeout = DEFAULT_TIMEOUT_MS;
-        const token = this.hooks.getAccessToken();
+        const token = identity?.token ?? null;
         if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
         const form = new FormData();
         form.append('file', file);
@@ -846,7 +919,7 @@ export class NBotApiClient {
     );
 
     const complete = async (skipRefresh: boolean): Promise<ChatPdfDraftDto> => {
-      const { status, payload } = await send();
+      const { status, payload, identity } = await send();
       signal.throwIfAborted();
       if (status >= 200 && status < 300 && payload?.ok) return payload.data;
       const error = payload && !payload.ok ? payload.error : {
@@ -854,7 +927,8 @@ export class NBotApiClient {
         message: 'PDF 上传失败，请重新选择文件',
         userMessage: 'PDF 上传失败，请重新选择文件',
       };
-      if (await this.refreshForRequest(status, error, skipRefresh)) {
+      const replay = await this.refreshForRequest(status, error, skipRefresh, identity);
+      if (replay && this.isOriginSessionCurrent(replay.identity)) {
         onProgress(null);
         return complete(true);
       }
