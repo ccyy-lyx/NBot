@@ -4,7 +4,7 @@
  * 验证已显示 K 分块后原子封存固定集合，再按一次性批次许可逐项判定 eligible/outside/ambiguous；
  * 所有等待不占数据库连接，关闭/到期/换代后回收临时引用而保留已确认批回执。
  */
-import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
   ATTENTION_INTAKE_TTL_SECONDS,
   ATTENTION_PAGE_PROOF_TTL_SECONDS,
@@ -12,6 +12,7 @@ import {
   ATTENTION_VISIT_DIAGNOSTIC_AFTER_MS,
   ATTENTION_VISIT_ERRORS,
   ATTENTION_VISIT_EXECUTION_TTL_SECONDS,
+  ATTENTION_VISIT_LEASE_TTL_MS,
   ATTENTION_VISIT_LOCK_TIMEOUT_MS,
   ATTENTION_VISIT_PAGE_BUDGET,
   ATTENTION_VISIT_PAGE_SIZE,
@@ -203,6 +204,9 @@ export function verifyAttentionPageProof(
 }
 
 const VISIT_PERMIT_TTL_SECONDS = 60;
+/** 跨实例领取事务使用固定 advisory 锁串行化选择；锁内只做短 SQL 与租约登记。 */
+const VISIT_QUEUE_CLAIM_LOCK_KEY = '202612180020';
+const VISIT_QUEUE_CLAIM_LOCK_TIMEOUT_MS = ATTENTION_VISIT_LOCK_TIMEOUT_MS;
 const OWNER_STATE_REVISION_SQL = (alias = 'os') =>
   `COALESCE((SELECT ${alias}.revision::text FROM code_attention_owner_state ${alias} WHERE ${alias}.owner_user_id = $1), '0')`;
 
@@ -323,6 +327,13 @@ interface VisitRow {
   recent_scanned: string;
   remaining_unconfirmed: string;
   budget_exhausted: boolean;
+  queue_lease_instance_id: string | null;
+  queue_lease_token: string | null;
+  queue_lease_channel: number | null;
+  queue_lease_expires_at: string | null;
+  queue_claim_seq: string;
+  queue_last_instance_id: string | null;
+  queue_last_claimed_at: string | null;
   created_at: string;
 }
 
@@ -336,6 +347,7 @@ interface SliceOutcome {
 
 interface SliceTimelineEntry {
   seq: number;
+  instanceId: string;
   ownerId: string;
   visitId: string;
   deviceKey: string;
@@ -349,6 +361,14 @@ interface SliceTimelineEntry {
   progressed: boolean;
   lockWaitMs: number;
   outcome: SliceOutcome['kind'];
+}
+
+interface ClaimedSlice {
+  visitId: string;
+  ownerId: string;
+  deviceKey: string;
+  channel: number;
+  leaseToken: string;
 }
 
 const VISIT_COLUMNS_SQL = `visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
@@ -369,6 +389,10 @@ const VISIT_COLUMNS_SQL = `visit_id::text AS visit_id, owner_user_id::text AS ow
   pending_allowed::text AS pending_allowed, recent_allowed::text AS recent_allowed,
   pending_scanned::text AS pending_scanned, recent_scanned::text AS recent_scanned,
   remaining_unconfirmed::text AS remaining_unconfirmed, budget_exhausted,
+  queue_lease_instance_id, queue_lease_token::text AS queue_lease_token, queue_lease_channel,
+  ${isoTextSql('queue_lease_expires_at')} AS queue_lease_expires_at,
+  queue_claim_seq::text AS queue_claim_seq, queue_last_instance_id,
+  ${isoTextSql('queue_last_claimed_at')} AS queue_last_claimed_at,
   ${isoTextSql('created_at')} AS created_at`;
 
 interface EventFactRow {
@@ -553,6 +577,12 @@ function visitDto(row: VisitRow) {
     recentScanned: row.recent_scanned,
     remainingUnconfirmed: row.remaining_unconfirmed,
     budgetExhausted: row.budget_exhausted,
+    leaseInstanceId: row.queue_lease_instance_id,
+    leaseChannel: row.queue_lease_channel,
+    leaseExpiresAt: row.queue_lease_expires_at,
+    claimSeq: row.queue_claim_seq,
+    lastInstanceId: row.queue_last_instance_id,
+    lastClaimedAt: row.queue_last_claimed_at,
   };
 }
 
@@ -560,13 +590,10 @@ export class CodeAttentionVisitsService {
   private readonly timeline: SliceTimelineEntry[] = [];
   private timelineSeq = 0;
   private roundSeq = 0;
-  private serviceSeq = 0;
-  private readonly ownerServed = new Map<string, number>();
-  private readonly deviceServed = new Map<string, number>();
+  /** 跨实例公平领取与租约的实例身份；所有领取/轮转顺序保存在数据库访问行。 */
+  private readonly instanceId = randomUUID();
   private readonly activeVisitIds = new Set<string>();
   private readonly activeByVisit = new Map<string, Set<Promise<unknown>>>();
-  private readonly freeChannels: number[] = Array.from(
-    { length: ATTENTION_VISIT_QUEUE_CHANNELS }, (_, index) => index + 1);
   private pumpChain: Promise<void> = Promise.resolve();
   private workerTimer?: ReturnType<typeof setTimeout>;
   private readonly lockMetrics = new Map<string, { ms: number; count: number }>();
@@ -588,10 +615,16 @@ export class CodeAttentionVisitsService {
   private ensureWorker(): void {
     if (this.closed || this.paused || this.workerTimer) return;
     this.idleTicks = 0;
+    this.scheduleWorker(0);
+  }
+
+  /** 安排下一次调度 tick；不重置空闲计数，避免后台空转。 */
+  private scheduleWorker(delayMs: number): void {
+    if (this.closed || this.paused || this.workerTimer) return;
     this.workerTimer = setTimeout(() => {
       this.workerTimer = undefined;
       void this.backgroundTick();
-    }, 0);
+    }, delayMs);
     this.workerTimer.unref?.();
   }
 
@@ -602,28 +635,27 @@ export class CodeAttentionVisitsService {
 
   private async backgroundTick(): Promise<void> {
     if (this.closed || this.paused) return;
-    let processed = false;
+    let used = 0;
+    let pending = false;
     try {
-      processed = await this.enqueuePump(async () => {
-        if (this.closed || this.paused) return false;
-        const used = await this.runRound(Math.max(0, Math.min(
-          ATTENTION_VISIT_QUEUE_CHANNELS - this.activeSlices,
-          this.freeChannels.length
-        )), 'scheduler');
-        return used > 0;
+      const outcome = await this.enqueuePump(async () => {
+        if (this.closed || this.paused) return { used: 0, pending: false };
+        return this.runRound(ATTENTION_VISIT_QUEUE_CHANNELS, 'scheduler');
       });
+      used = outcome.used;
+      pending = outcome.pending;
     } catch {
-      processed = false;
+      used = 0;
+      pending = false;
     }
     if (this.closed || this.paused) return;
-    if (processed) {
+    if (used > 0) {
       this.idleTicks = 0;
-      this.ensureWorker();
-    } else {
-      this.idleTicks += 1;
-      if (this.idleTicks < 20) {
-        this.ensureWorker();
-      }
+      this.scheduleWorker(0);
+    } else if (pending || this.idleTicks < 20) {
+      // 跨实例下另一实例占满两通道时短暂退让，稍后继续公平竞争；无待办时有限次收尾后休眠。
+      if (!pending) this.idleTicks += 1;
+      this.scheduleWorker(pending ? 5 : 5);
     }
   }
 
@@ -632,12 +664,6 @@ export class CodeAttentionVisitsService {
     const run = this.pumpChain.then(work, work);
     this.pumpChain = run.then(() => undefined, () => undefined);
     return run;
-  }
-
-  private noteServed(ownerId: string, deviceKey: string): void {
-    this.serviceSeq += 1;
-    this.ownerServed.set(ownerId, this.serviceSeq);
-    this.deviceServed.set(`${ownerId}:${deviceKey}`, this.serviceSeq);
   }
 
   private nextRound(): number {
@@ -692,25 +718,20 @@ export class CodeAttentionVisitsService {
     await this.cleanupResourcesTx(tx, visit.visit_id);
   }
 
-  private releaseChannel(channel: number): void {
-    if (!this.freeChannels.includes(channel)) {
-      this.freeChannels.push(channel);
-      this.freeChannels.sort((left, right) => left - right);
-    }
-  }
-
   private async runTrackedSlice(
     visitId: string, ownerId: string, deviceKey: string, channel: number,
-    trigger: SliceTimelineEntry['trigger'], round: number
+    trigger: SliceTimelineEntry['trigger'], round: number, leaseToken: string
   ): Promise<SliceOutcome> {
     this.activeVisitIds.add(visitId);
     this.activeSlices += 1;
     const started = Date.now();
-    const promise = this.executeSlice(visitId, ownerId, channel)
+    const promise = this.executeSlice(visitId, ownerId, channel, leaseToken)
       .catch((): SliceOutcome => ({
         kind: 'error', progressed: false, rowsStored: 0, lockWaitMs: 0, channel,
       }))
-      .finally(() => {
+      .finally(async () => {
+        // 短工作片事务退出后释放数据库租约；即使释放失败也只等租约到期回收，不重复写。
+        await this.releaseLease(visitId, leaseToken);
         this.activeVisitIds.delete(visitId);
         this.activeSlices -= 1;
         const set = this.activeByVisit.get(visitId);
@@ -727,7 +748,8 @@ export class CodeAttentionVisitsService {
     const finished = Date.now();
     this.timelineSeq += 1;
     this.timeline.push({
-      seq: this.timelineSeq, ownerId, visitId, deviceKey, channel, round, trigger,
+      seq: this.timelineSeq, instanceId: this.instanceId, ownerId, visitId, deviceKey,
+      channel, round, trigger,
       startedAt: new Date(started).toISOString(),
       finishedAt: new Date(finished).toISOString(),
       durationMs: Math.max(0, finished - started),
@@ -738,84 +760,243 @@ export class CodeAttentionVisitsService {
     return outcome;
   }
 
-  /** 按主人→设备两级轮转选择下一批公平工作片；两通道并发执行所选访问。 */
-  private async runRound(maxSlices: number, trigger: 'status' | 'scheduler'):
-  Promise<number> {
-    if (maxSlices <= 0 || this.closed || this.paused) return 0;
-    const rows = await this.db.query<{
-      visit_id: string; owner_user_id: string; sid: string; created_at: string;
-    }>(`SELECT visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
-        ${isoTextSql('created_at')} AS created_at
-      FROM code_attention_visits
-      WHERE scan_done = FALSE AND closed_at IS NULL
-        AND queue_state IN ('queued','scanning')
-      ORDER BY created_at, visit_id`);
-    const available = rows.filter((row) => !this.activeVisitIds.has(row.visit_id));
-    if (!available.length || this.freeChannels.length === 0) return 0;
-    const ownerLast = new Map(this.ownerServed);
-    const deviceLast = new Map(this.deviceServed);
-    let sequence = this.serviceSeq;
-    const byOwner = new Map<string, typeof available>();
-    for (const row of available) {
-      const list = byOwner.get(row.owner_user_id) ?? [];
-      list.push(row);
-      byOwner.set(row.owner_user_id, list);
-    }
-    const selected: typeof available = [];
-    const limit = Math.min(maxSlices, this.freeChannels.length, available.length);
-    for (let index = 0; index < limit; index += 1) {
-      const remaining = available.filter((row) => !selected.includes(row));
-      if (!remaining.length) break;
-      const owners = [...new Set(remaining.map((row) => row.owner_user_id))];
-      owners.sort((left, right) => {
-        const delta = (ownerLast.get(left) ?? 0) - (ownerLast.get(right) ?? 0);
-        if (delta !== 0) return delta;
-        const leftFirst = remaining.find((row) => row.owner_user_id === left)!.created_at;
-        const rightFirst = remaining.find((row) => row.owner_user_id === right)!.created_at;
-        return leftFirst.localeCompare(rightFirst) || left.localeCompare(right);
+  /** 释放本实例持有的数据库租约；令牌不匹配（已被回收）时保持新租约不动。 */
+  private async releaseLease(visitId: string, leaseToken: string): Promise<void> {
+    try {
+      await this.db.withTransaction(async (tx) => {
+        await tx.query(`SET LOCAL lock_timeout = '${ATTENTION_VISIT_LOCK_TIMEOUT_MS}ms'`);
+        await tx.query(
+          `UPDATE code_attention_visits
+              SET queue_lease_instance_id = NULL, queue_lease_token = NULL,
+                  queue_lease_channel = NULL, queue_lease_expires_at = NULL
+            WHERE visit_id = $1 AND queue_lease_token = $2::uuid`,
+          [visitId, leaseToken]
+        );
       });
-      const owner = owners[0]!;
-      const ownerRows = remaining.filter((row) => row.owner_user_id === owner);
-      const devices = [...new Set(ownerRows.map((row) => row.sid))];
-      devices.sort((left, right) => {
-        const delta = (deviceLast.get(`${owner}:${left}`) ?? 0) -
-          (deviceLast.get(`${owner}:${right}`) ?? 0);
-        if (delta !== 0) return delta;
-        const leftFirst = ownerRows.find((row) => row.sid === left)!.created_at;
-        const rightFirst = ownerRows.find((row) => row.sid === right)!.created_at;
-        return leftFirst.localeCompare(rightFirst) || left.localeCompare(right);
-      });
-      const device = devices[0]!;
-      const pick = ownerRows
-        .filter((row) => row.sid === device)
-        .sort((left, right) => left.created_at.localeCompare(right.created_at) ||
-          left.visit_id.localeCompare(right.visit_id))[0]!;
-      selected.push(pick);
-      sequence += 1;
-      ownerLast.set(owner, sequence);
-      deviceLast.set(`${owner}:${device}`, sequence);
+    } catch {
+      // 行锁超时或数据库暂不可用时保留租约直到到期，由其他实例安全回收。
     }
-    if (!selected.length) return 0;
-    for (const row of selected) this.noteServed(row.owner_user_id, row.sid);
+  }
+
+  /**
+   * 数据库事务领取跨实例公平工作片：advisory 锁内先清理过期租约，再按持久化的
+   * queue_claim_seq 按主人→设备轮转选择，并在全局最多两条空闲通道内登记带到期点的租约。
+   */
+  private async claimSlices(
+    maxSlices: number,
+    trigger: SliceTimelineEntry['trigger'],
+    options: { preferredVisitId?: string } = {}
+  ): Promise<{ claims: ClaimedSlice[]; pending: boolean }> {
+    if (maxSlices <= 0 || this.closed || this.paused) return { claims: [], pending: false };
+    let attempt: {
+      visitId: string; ownerId: string; deviceKey: string; channel: number; startedAt: number;
+    } | null = null;
+    try {
+      return await this.db.withTransaction(async (tx) => {
+        const claims: ClaimedSlice[] = [];
+        await tx.query(`SET LOCAL lock_timeout = '${VISIT_QUEUE_CLAIM_LOCK_TIMEOUT_MS}ms'`);
+        await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [VISIT_QUEUE_CLAIM_LOCK_KEY]);
+        // 过期租约立即回收，清掉旧实例的领取标记；仍活跃的片段保持其通道占用。
+        await tx.query(
+          `UPDATE code_attention_visits
+              SET queue_lease_instance_id = NULL, queue_lease_token = NULL,
+                  queue_lease_channel = NULL, queue_lease_expires_at = NULL
+            WHERE queue_lease_token IS NOT NULL AND queue_lease_expires_at <= clock_timestamp()`
+        );
+        const [pendingRow] = await tx.query<{ pending: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM code_attention_visits
+              WHERE scan_done = FALSE AND closed_at IS NULL
+                AND queue_state IN ('queued','scanning')
+           ) AS pending`
+        );
+        const pending = Boolean(pendingRow?.pending);
+        const active = await tx.query<{ visit_id: string; channel: number }>(
+          `SELECT visit_id::text AS visit_id, queue_lease_channel AS channel
+             FROM code_attention_visits
+            WHERE queue_lease_token IS NOT NULL AND queue_lease_expires_at > clock_timestamp()`
+        );
+        const activeVisitIds = new Set(active.map((row) => row.visit_id));
+        const usedChannels = new Set(active.map((row) => Number(row.channel)));
+        const freeChannels: number[] = [];
+        for (let channel = 1; channel <= ATTENTION_VISIT_QUEUE_CHANNELS; channel += 1) {
+          if (!usedChannels.has(channel)) freeChannels.push(channel);
+        }
+        const limit = Math.min(maxSlices, freeChannels.length);
+        if (limit <= 0) return { claims, pending };
+        const [seqRow] = await tx.query<{ max_seq: string }>(
+          `SELECT COALESCE(MAX(queue_claim_seq), 0)::text AS max_seq FROM code_attention_visits`
+        );
+        let sequence = Number(seqRow?.max_seq ?? 0);
+        const registerClaim = async (
+          row: { visit_id: string; owner_user_id: string; sid: string },
+          channel: number
+        ): Promise<ClaimedSlice | null> => {
+          sequence += 1;
+          const leaseToken = randomUUID();
+          attempt = {
+            visitId: row.visit_id, ownerId: row.owner_user_id, deviceKey: row.sid,
+            channel, startedAt: performance.now(),
+          };
+          const updated = await tx.query<{ visit_id: string }>(
+            `UPDATE code_attention_visits
+                SET queue_state = CASE WHEN queue_state = 'queued' THEN 'scanning' ELSE queue_state END,
+                    queue_lease_instance_id = $2, queue_lease_token = $3::uuid,
+                    queue_lease_channel = $4,
+                    queue_lease_expires_at = clock_timestamp() + ${ATTENTION_VISIT_LEASE_TTL_MS} * INTERVAL '1 millisecond',
+                    queue_claim_seq = $5::bigint, queue_last_instance_id = $2,
+                    queue_last_claimed_at = clock_timestamp(), last_channel = $4, updated_at = NOW()
+              WHERE visit_id = $1 AND scan_done = FALSE AND closed_at IS NULL
+                AND queue_state IN ('queued','scanning')
+                AND (queue_lease_token IS NULL OR queue_lease_expires_at <= clock_timestamp())
+              RETURNING visit_id`,
+            [row.visit_id, this.instanceId, leaseToken, channel, sequence]
+          );
+          attempt = null;
+          if (!updated.length) return null;
+          const claim: ClaimedSlice = {
+            visitId: row.visit_id, ownerId: row.owner_user_id, deviceKey: row.sid,
+            channel, leaseToken,
+          };
+          claims.push(claim);
+          return claim;
+        };
+        if (options.preferredVisitId) {
+          const [row] = await tx.query<{
+            visit_id: string; owner_user_id: string; sid: string; created_at: string;
+          }>(
+            `SELECT visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
+                    ${isoTextSql('created_at')} AS created_at
+               FROM code_attention_visits
+              WHERE visit_id = $1 AND scan_done = FALSE AND closed_at IS NULL
+                AND queue_state IN ('queued','scanning')
+                AND (queue_lease_token IS NULL OR queue_lease_expires_at <= clock_timestamp())`,
+            [options.preferredVisitId]
+          );
+          if (!row || activeVisitIds.has(row.visit_id)) return { claims, pending };
+          await registerClaim(row, freeChannels.shift()!);
+          return { claims, pending };
+        }
+        const rows = await tx.query<{
+          visit_id: string; owner_user_id: string; sid: string; created_at: string;
+        }>(`SELECT visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
+              ${isoTextSql('created_at')} AS created_at
+            FROM code_attention_visits
+           WHERE scan_done = FALSE AND closed_at IS NULL
+             AND queue_state IN ('queued','scanning')
+           ORDER BY created_at, visit_id`);
+        const available = rows.filter((row) => !activeVisitIds.has(row.visit_id));
+        if (!available.length) return { claims, pending };
+        // 持久公平轮转：每个主人与每个主人+设备上一次被服务的全局序号来自数据库访问行。
+        const rotationRows = await tx.query<{
+          owner_user_id: string; sid: string; max_seq: string;
+        }>(`SELECT owner_user_id::text AS owner_user_id, sid, MAX(queue_claim_seq)::text AS max_seq
+             FROM code_attention_visits
+            WHERE queue_claim_seq > 0
+            GROUP BY owner_user_id, sid`);
+        const ownerLast = new Map<string, number>();
+        const deviceLast = new Map<string, number>();
+        for (const row of rotationRows) {
+          const seq = Number(row.max_seq);
+          ownerLast.set(row.owner_user_id, Math.max(ownerLast.get(row.owner_user_id) ?? 0, seq));
+          deviceLast.set(`${row.owner_user_id}:${row.sid}`,
+            Math.max(deviceLast.get(`${row.owner_user_id}:${row.sid}`) ?? 0, seq));
+        }
+        const selected: typeof available = [];
+        const count = Math.min(limit, available.length);
+        for (let index = 0; index < count; index += 1) {
+          const remaining = available.filter((row) => !selected.includes(row));
+          if (!remaining.length) break;
+          const owners = [...new Set(remaining.map((row) => row.owner_user_id))];
+          owners.sort((left, right) => {
+            const delta = (ownerLast.get(left) ?? 0) - (ownerLast.get(right) ?? 0);
+            if (delta !== 0) return delta;
+            const leftFirst = remaining.find((row) => row.owner_user_id === left)!.created_at;
+            const rightFirst = remaining.find((row) => row.owner_user_id === right)!.created_at;
+            return leftFirst.localeCompare(rightFirst) || left.localeCompare(right);
+          });
+          const owner = owners[0]!;
+          const ownerRows = remaining.filter((row) => row.owner_user_id === owner);
+          const devices = [...new Set(ownerRows.map((row) => row.sid))];
+          devices.sort((left, right) => {
+            const delta = (deviceLast.get(`${owner}:${left}`) ?? 0) -
+              (deviceLast.get(`${owner}:${right}`) ?? 0);
+            if (delta !== 0) return delta;
+            const leftFirst = ownerRows.find((row) => row.sid === left)!.created_at;
+            const rightFirst = ownerRows.find((row) => row.sid === right)!.created_at;
+            return leftFirst.localeCompare(rightFirst) || left.localeCompare(right);
+          });
+          const device = devices[0]!;
+          const pick = ownerRows
+            .filter((row) => row.sid === device)
+            .sort((left, right) => left.created_at.localeCompare(right.created_at) ||
+              left.visit_id.localeCompare(right.visit_id))[0]!;
+          selected.push(pick);
+          const claimed = await registerClaim(pick, freeChannels.shift()!);
+          if (claimed) {
+            ownerLast.set(owner, sequence);
+            deviceLast.set(`${owner}:${device}`, sequence);
+          }
+        }
+        return { claims, pending };
+      });
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === '55P03' || /lock timeout/i.test(String((error as Error | null)?.message ?? ''))) {
+        const locked = attempt as {
+          visitId: string; ownerId: string; deviceKey: string; channel: number; startedAt: number;
+        } | null;
+        if (locked) {
+          const waitMs = Math.max(
+            ATTENTION_VISIT_LOCK_TIMEOUT_MS,
+            Math.round(performance.now() - locked.startedAt)
+          );
+          this.observeLockWait(locked.visitId, waitMs);
+          await this.recordLockWaitTx(locked.visitId, waitMs).catch(() => undefined);
+          // 领取时访问行被外部事务持有：按锁等待超时记时间线并释放本轮通道，不阻塞源写。
+          const nowIso = new Date().toISOString();
+          this.timelineSeq += 1;
+          this.timeline.push({
+            seq: this.timelineSeq, instanceId: this.instanceId, ownerId: locked.ownerId,
+            visitId: locked.visitId, deviceKey: locked.deviceKey, channel: locked.channel,
+            round: this.nextRound(), trigger,
+            startedAt: new Date(locked.startedAt).toISOString(), finishedAt: nowIso,
+            durationMs: waitMs, rowsStored: 0, progressed: false, lockWaitMs: waitMs,
+            outcome: 'lock_timeout',
+          });
+          if (this.timeline.length > 300) this.timeline.splice(0, this.timeline.length - 300);
+          return { claims: [], pending: true };
+        }
+        return { claims: [], pending: false };
+      }
+      throw error;
+    }
+  }
+
+  /** 按主人→设备两级轮转领取下一批公平工作片；两通道并发执行所选访问。 */
+  private async runRound(
+    maxSlices: number, trigger: 'status' | 'scheduler'
+  ): Promise<{ used: number; pending: boolean }> {
+    if (maxSlices <= 0 || this.closed || this.paused) return { used: 0, pending: false };
+    const claimResult = await this.claimSlices(maxSlices, trigger);
+    if (!claimResult.claims.length) return { used: 0, pending: claimResult.pending };
     const round = this.nextRound();
-    const channels = selected.map(() => this.freeChannels.shift()!);
-    await Promise.all(selected.map((row, index) => this.runTrackedSlice(
-      row.visit_id, row.owner_user_id, row.sid, channels[index]!, trigger, round
-    ).finally(() => this.releaseChannel(channels[index]!))));
-    return selected.length;
+    await Promise.all(claimResult.claims.map((claim) => this.runTrackedSlice(
+      claim.visitId, claim.ownerId, claim.deviceKey, claim.channel, trigger, round, claim.leaseToken
+    )));
+    return { used: claimResult.claims.length, pending: claimResult.pending };
   }
 
   /** 接收后只做一个短工作片；超过 512 条的部分留在公平队列由调度器/状态接口继续推进。 */
   private async runCreateSlice(visitId: string, ownerId: string, deviceKey: string): Promise<void> {
     await this.enqueuePump(async () => {
-      if (this.closed || this.freeChannels.length === 0) return;
-      const channel = this.freeChannels.shift()!;
-      this.noteServed(ownerId, deviceKey);
-      try {
-        await this.runTrackedSlice(visitId, ownerId, deviceKey, channel, 'create', 0);
-      } finally {
-        this.releaseChannel(channel);
-      }
+      if (this.closed || this.paused) return;
+      const claimResult = await this.claimSlices(1, 'create', { preferredVisitId: visitId });
+      const claim = claimResult.claims[0];
+      if (!claim) return;
+      await this.runTrackedSlice(
+        claim.visitId, ownerId, deviceKey, claim.channel, 'create', 0, claim.leaseToken
+      );
     });
   }
 
@@ -883,6 +1064,16 @@ export class CodeAttentionVisitsService {
   }
 
   private async cleanupResourcesTx(tx: DbTx, visitId: string) {
+    // 关闭/到期/换代/丢失登录后在真实事务内回收租约与临时引用，避免残留通道占用。
+    await tx.query(
+      `UPDATE code_attention_visits
+          SET queue_lease_instance_id = NULL, queue_lease_token = NULL,
+              queue_lease_channel = NULL, queue_lease_expires_at = NULL
+        WHERE visit_id = $1
+          AND (queue_lease_token IS NOT NULL OR queue_lease_instance_id IS NOT NULL
+               OR queue_lease_channel IS NOT NULL OR queue_lease_expires_at IS NOT NULL)`,
+      [visitId]
+    );
     const items = await tx.query<{ n: number }>(
       'DELETE FROM code_attention_visit_k_items WHERE visit_id = $1 RETURNING 1 AS n', [visitId]
     );
@@ -1237,7 +1428,9 @@ export class CodeAttentionVisitsService {
    * 一个访问的短工作片：单独短事务、最多读取 512 个实际位置，按固定 L/U 预算扫描并写入冻结历史引用。
    * 锁等待有上限，超时立即回滚释放通道；扫描完成时追加显式选中项、记录预算外余项并尝试封存。
    */
-  private async executeSlice(visitId: string, ownerId: string, channel: number): Promise<SliceOutcome> {
+  private async executeSlice(
+    visitId: string, ownerId: string, channel: number, leaseToken: string
+  ): Promise<SliceOutcome> {
     let measuredLockWait = 0;
     let lockTimedOut = false;
     try {
@@ -1258,6 +1451,10 @@ export class CodeAttentionVisitsService {
         const lockWaitMs = Math.round(performance.now() - lockStarted);
         measuredLockWait = lockWaitMs;
         this.observeLockWait(visitId, lockWaitMs);
+        // 跨实例租约归属核验：租约被其他实例回收或清理后，旧实例绝不再写本访问。
+        if (visit.queue_lease_token !== leaseToken || visit.queue_lease_instance_id !== this.instanceId) {
+          return { kind: 'stale', progressed: false, rowsStored: 0, lockWaitMs, channel };
+        }
         if (visit.closed_at !== null || visit.queue_state === 'closed') {
           return { kind: 'stale', progressed: false, rowsStored: 0, lockWaitMs, channel };
         }
@@ -1979,6 +2176,14 @@ export class CodeAttentionVisitsService {
       const lastProgressMs = Date.parse(current.last_progress_at ?? current.queued_at);
       const sinceProgressMs = Math.max(0, nowMs - lastProgressMs);
       const lockTotals = this.lockWaitFor(visitId, current);
+      const [leaseSummary] = await tx.query<{
+        active_leases: number; active_channels: string | null;
+      }>(
+        `SELECT COUNT(*)::int AS active_leases,
+                string_agg(queue_lease_channel::text, ',' ORDER BY queue_lease_channel) AS active_channels
+           FROM code_attention_visits
+          WHERE queue_lease_token IS NOT NULL AND queue_lease_expires_at > clock_timestamp()`
+      );
       const progressDue = !current.scan_done && queuedMs >= ATTENTION_VISIT_PROGRESS_AFTER_MS;
       const diagnosticDue = !current.scan_done && queuedMs >= ATTENTION_VISIT_DIAGNOSTIC_AFTER_MS;
       const progressDetail = {
@@ -2012,7 +2217,13 @@ export class CodeAttentionVisitsService {
         })),
         queue: {
           channels: ATTENTION_VISIT_QUEUE_CHANNELS,
+          instanceId: this.instanceId,
+          leaseTtlMs: ATTENTION_VISIT_LEASE_TTL_MS,
           activeSlices: this.activeSlices,
+          globalActiveLeases: Number(leaseSummary?.active_leases ?? 0),
+          globalActiveChannels: leaseSummary?.active_channels
+            ? leaseSummary.active_channels.split(',').map((value) => Number(value))
+            : [],
           channel: current.last_channel,
           queuedAt: current.queued_at,
           waitMs: queuedMs,

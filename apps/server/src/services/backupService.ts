@@ -163,6 +163,29 @@ const VISIT_DERIVED_TABLES = [
   'code_attention_visits',
 ] as const;
 
+/** 兼容旧版 0056 归档缺少跨实例队列租约列：恢复后在同一事务内幂等补齐，派生列不携带归档数据。 */
+async function ensureVisitQueueSchemaTx(tx: DbTx): Promise<void> {
+  const [present] = await tx.query<{ present: string | null }>(
+    `SELECT to_regclass('public.code_attention_visits')::text AS present`
+  );
+  if (!present?.present) return;
+  await tx.exec(`
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_instance_id VARCHAR(128);
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_token UUID;
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_channel SMALLINT
+      CHECK (queue_lease_channel IS NULL OR queue_lease_channel BETWEEN 1 AND 2);
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_expires_at TIMESTAMPTZ;
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_claim_seq BIGINT NOT NULL DEFAULT 0
+      CHECK (queue_claim_seq >= 0);
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_last_instance_id VARCHAR(128);
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_last_claimed_at TIMESTAMPTZ;
+    CREATE INDEX IF NOT EXISTS idx_attention_visits_active_lease
+      ON code_attention_visits(queue_lease_expires_at) WHERE queue_lease_token IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_attention_visits_claim_rotation
+      ON code_attention_visits(owner_user_id, sid, queue_claim_seq DESC);
+  `);
+}
+
 /** 0049 及更早的原生归档不包含这些新版新增表；恢复前按依赖逆序逐表精确处理。 */
 const RESTORE_COMPAT_DROP_TABLES = [
   ...VISIT_DERIVED_TABLES,
@@ -2218,6 +2241,7 @@ export class BackupService {
     }
 
     // 5. 校验恢复后的关键表、列与约束，以及草稿/派生行清理结果。
+    await ensureVisitQueueSchemaTx(tx);
     await this.validateRestoredSchema(tx);
     const [draftCount] = await tx.query<{ count: number }>(
       'SELECT count(*)::int AS count FROM chat_pdf_drafts'
@@ -2347,7 +2371,10 @@ export class BackupService {
         'first_at', 'last_at', 'source_count', 'unread_count', 'generation']],
       ['code_attention_visits', ['visit_id', 'owner_user_id', 'sid', 'permission_generation',
         'data_epoch', 'entry_id', 'entry_seq', 'session_id', 'lower_revision', 'upper_revision',
-        'queue_state', 'intake_expires_at', 'execution_expires_at', 'sealed_at', 'closed_at']],
+        'queue_state', 'intake_expires_at', 'execution_expires_at', 'sealed_at', 'closed_at',
+        'queue_lease_instance_id', 'queue_lease_token', 'queue_lease_channel',
+        'queue_lease_expires_at', 'queue_claim_seq', 'queue_last_instance_id',
+        'queue_last_claimed_at']],
       ['code_attention_visit_k_chunks', ['visit_id', 'chunk_no', 'page_proof', 'digest', 'row_count', 'ordinal_start']],
       ['code_attention_visit_k_items', ['visit_id', 'chunk_no', 'kind', 'source_id', 'source_event_id', 'ordinal']],
       ['code_attention_visit_history_refs', ['reference_id', 'visit_id', 'kind', 'source_id',

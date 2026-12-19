@@ -301,6 +301,14 @@ export const codeAttentionVisits = pgTable('code_attention_visits', {
   recentScanned: bigint('recent_scanned', { mode: 'bigint' }).notNull().default(0n),
   remainingUnconfirmed: bigint('remaining_unconfirmed', { mode: 'bigint' }).notNull().default(0n),
   budgetExhausted: boolean('budget_exhausted').notNull().default(false),
+  /** 跨实例领取租约：实例 ID/令牌/通道/到期点，短工作片结束后释放，故障后按到期回收。 */
+  queueLeaseInstanceId: varchar('queue_lease_instance_id', { length: 128 }),
+  queueLeaseToken: uuid('queue_lease_token'),
+  queueLeaseChannel: smallint('queue_lease_channel'),
+  queueLeaseExpiresAt: timestamp('queue_lease_expires_at', { withTimezone: true }),
+  queueClaimSeq: bigint('queue_claim_seq', { mode: 'bigint' }).notNull().default(0n),
+  queueLastInstanceId: varchar('queue_last_instance_id', { length: 128 }),
+  queueLastClaimedAt: timestamp('queue_last_claimed_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [

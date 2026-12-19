@@ -71,6 +71,8 @@ export const ATTENTION_VISIT_PROGRESS_AFTER_MS = 60_000;
 export const ATTENTION_VISIT_DIAGNOSTIC_AFTER_MS = 120_000;
 /** 单个短工作片等待访问行锁的上限；超时释放通道并记锁等待，不阻塞源写。 */
 export const ATTENTION_VISIT_LOCK_TIMEOUT_MS = 200;
+/** 数据库跨实例领取租约时长；实例故障后租约到期即由其他实例回收。 */
+export const ATTENTION_VISIT_LEASE_TTL_MS = 5_000;
 export const ATTENTION_PAGE_PROOF_TTL_SECONDS = 600;
 
 /** 访问和批次接口固定错误码；与 S19 旧写升级码分开，避免改变既有字典断言。 */

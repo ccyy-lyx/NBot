@@ -174,3 +174,19 @@ ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS pending_scanned BIGIN
 ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS recent_scanned BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS remaining_unconfirmed BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS budget_exhausted BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- 跨实例公平领取/租约列：数据库事务领取全局最多两条通道，租约过期后可被其他实例回收。
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_instance_id VARCHAR(128);
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_token UUID;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_channel SMALLINT
+  CHECK (queue_lease_channel IS NULL OR queue_lease_channel BETWEEN 1 AND 2);
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_expires_at TIMESTAMPTZ;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_claim_seq BIGINT NOT NULL DEFAULT 0
+  CHECK (queue_claim_seq >= 0);
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_last_instance_id VARCHAR(128);
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_last_claimed_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_attention_visits_active_lease
+  ON code_attention_visits(queue_lease_expires_at) WHERE queue_lease_token IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_attention_visits_claim_rotation
+  ON code_attention_visits(owner_user_id, sid, queue_claim_seq DESC);

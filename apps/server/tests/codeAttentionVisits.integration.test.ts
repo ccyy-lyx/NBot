@@ -11,6 +11,16 @@ import {
   attentionKCanonicalText,
   type AttentionVisitKItem,
 } from '@nbot/shared';
+import {
+  buildDefaultCapabilities,
+  createWorkerRuntime,
+  normalizeAgentEvent,
+  type AgentEvent,
+  type AgentRuntime,
+  type AgentSession,
+  type SessionOptions,
+  type TurnInput,
+} from '@nbot/worker';
 import { createApp } from '../src/app.js';
 import { createDbContext } from '../src/db/index.js';
 import { recordPendingAttention, withAttentionWriteBatch } from '../src/services/codeAttention.js';
@@ -30,6 +40,8 @@ type VisitFixture = {
   home: string;
   jwtSecret: string;
   databaseUrl: string;
+  workerToken: string;
+  address: string;
   bundle: Awaited<ReturnType<typeof createApp>>;
   ownerToken: string;
   familyToken: string;
@@ -65,13 +77,14 @@ async function withVisitFixture(run: (fixture: VisitFixture) => Promise<void>) {
   let bundle: Awaited<ReturnType<typeof createApp>> | undefined;
   try {
     const jwtSecret = randomUUID();
+    const workerToken = randomUUID();
     const databaseUrl = await dispatchDatabaseUrl();
     // 本文件聚焦 S20 访问/队列；S13 周期对账在 100k 极端夹具中会与队列抢资源，隔离到本文件外由 S13 套件实测。
     const previousReconcileInterval = process.env.NBOT_ATTENTION_RECONCILE_INTERVAL_MS;
     process.env.NBOT_ATTENTION_RECONCILE_INTERVAL_MS = '3600000';
     try {
       bundle = await createApp({
-        databaseUrl, jwtSecret, workerToken: randomUUID(), masterKey: randomUUID(),
+        databaseUrl, jwtSecret, workerToken, masterKey: randomUUID(),
         logger: false, enableBackupScheduler: false,
       });
     } finally {
@@ -191,7 +204,7 @@ async function withVisitFixture(run: (fixture: VisitFixture) => Promise<void>) {
       return response.json().data.accessToken as string;
     };
     await run({
-      home, jwtSecret, databaseUrl, bundle, ownerToken, familyToken, ownerId, db,
+      home, jwtSecret, databaseUrl, workerToken, address, bundle, ownerToken, familyToken, ownerId, db,
       request, seedSession, createPending, capability, list, connectWs, login,
     });
   } finally {
@@ -277,6 +290,8 @@ async function submitAllChunks(f: VisitFixture, prepared: PreparedVisit, options
       }
     }
   }
+  // 封存需要扫描完成且全部分块到齐；测试在真实异步调度下等封存完成后才执行批次，避免靠调度计时碰运气。
+  await waitForVisitStatus(f, prepared.visitId, (data) => Boolean(data.sealed), { timeoutMs: 300_000 });
 }
 
 async function acceptAndRead(f: VisitFixture, visitId: string, batchNo: number) {
@@ -656,10 +671,27 @@ it('≥101 批逐批许可：接纳零来源写、批间顺序、丢回执重放
     }, f.ownerToken);
     expect(accepted2.statusCode, accepted2.body).toBe(200);
     const permit2 = accepted2.json().data.commitPermit as string;
+    // 模拟关闭前仍有跨实例租约登记：关闭事务须同步回收租约列与临时引用。
+    await f.db.query(
+      `UPDATE code_attention_visits
+          SET queue_lease_instance_id = 'pre-close-instance', queue_lease_token = gen_random_uuid(),
+              queue_lease_channel = 1, queue_lease_expires_at = NOW() + INTERVAL '1 minute'
+        WHERE visit_id = $1`, [prepared.visitId]
+    );
     const closed = await f.request('POST', `${attentionUrl}/visits/close`, { visitId: prepared.visitId }, f.ownerToken);
     expect(closed.statusCode, closed.body).toBe(200);
     expect(closed.json().data.queueState).toBe('closed');
     expect(closed.json().data.cleaned.historyRefs).toBeGreaterThan(0);
+    const [leaseAfterClose] = await f.db.query<{
+      queue_lease_instance_id: string | null; queue_lease_token: string | null;
+      queue_lease_channel: number | null; queue_lease_expires_at: string | null;
+    }>(`SELECT queue_lease_instance_id, queue_lease_token::text AS queue_lease_token,
+               queue_lease_channel, queue_lease_expires_at::text AS queue_lease_expires_at
+          FROM code_attention_visits WHERE visit_id = $1`, [prepared.visitId]);
+    expect(leaseAfterClose).toEqual({
+      queue_lease_instance_id: null, queue_lease_token: null,
+      queue_lease_channel: null, queue_lease_expires_at: null,
+    });
     const beforeLate = (await f.list('?limit=1')).revision;
     const late = await f.request('PATCH', `${attentionUrl}/visits/read`, {
       visitId: prepared.visitId, batchNo: 2, commitPermit: permit2,
@@ -798,7 +830,13 @@ it('数据代变化后旧访问拒绝新批与写入并回收临时引用，来�
       visitId: visit.visitId, batchNo: 1, pageConfirmed: true,
     }, f.ownerToken);
     expect(acceptOldToken.statusCode, acceptOldToken.body).toBe(401);
-    // 新登录绑定新代：新能力返回新代，旧访问状态回收引用但零来源写。
+    // 新登录绑定新代：新能力返回新代，旧访问状态回收引用与跨实例租约但零来源写。
+    await f.db.query(
+      `UPDATE code_attention_visits
+          SET queue_lease_instance_id = 'epoch-old-instance', queue_lease_token = gen_random_uuid(),
+              queue_lease_channel = 2, queue_lease_expires_at = NOW() + INTERVAL '1 minute'
+        WHERE visit_id = $1`, [visit.visitId]
+    );
     const newToken = await f.login();
     const newCap = await f.capability(newToken);
     expect(newCap.dataEpoch).toBe(newEpoch);
@@ -809,10 +847,17 @@ it('数据代变化后旧访问拒绝新批与写入并回收临时引用，来�
       visitId: visit.visitId, batchNo: 1, pageConfirmed: true,
     }, newToken);
     expect([409, 422], acceptNewToken.body).toContain(acceptNewToken.statusCode);
-    const [row] = await f.db.query<{ queue_state: string; sealed_at: string | null }>(
-      'SELECT queue_state, sealed_at::text AS sealed_at FROM code_attention_visits WHERE visit_id = $1', [visit.visitId]
+    const [row] = await f.db.query<{
+      queue_state: string; sealed_at: string | null; queue_lease_token: string | null;
+      queue_lease_instance_id: string | null;
+    }>(
+      `SELECT queue_state, sealed_at::text AS sealed_at, queue_lease_token::text AS queue_lease_token,
+              queue_lease_instance_id
+         FROM code_attention_visits WHERE visit_id = $1`, [visit.visitId]
     );
     expect(row!.queue_state).toBe('expired');
+    expect(row!.queue_lease_token).toBeNull();
+    expect(row!.queue_lease_instance_id).toBeNull();
     const [refs] = await f.db.query<{ count: number }>(
       'SELECT COUNT(*)::int AS count FROM code_attention_visit_history_refs WHERE visit_id = $1', [visit.visitId]
     );
@@ -1240,6 +1285,13 @@ it('到期与登录失联在真实事务退出后清理临时引用，已确认�
       [visit.visitId]
     );
     expect(executionExpiry[0]!.execution_expires_at).toBeTruthy();
+    // 到期清理前模拟仍有跨实例租约：到期事务须同步回收租约并保留已确认批回执。
+    await f.db.query(
+      `UPDATE code_attention_visits
+          SET queue_lease_instance_id = 'expiry-old-instance', queue_lease_token = gen_random_uuid(),
+              queue_lease_channel = 1, queue_lease_expires_at = NOW() + INTERVAL '1 minute'
+        WHERE visit_id = $1`, [visit.visitId]
+    );
     const realNow = Date.now.bind(Date);
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 901_000);
     try {
@@ -1250,14 +1302,20 @@ it('到期与登录失联在真实事务退出后清理临时引用，已确认�
     }
     const [rows] = await f.db.query<{
       refs: number; candidates: number; chunks: number; reads: number; committed: number;
+      lease_token: string | null; lease_instance: string | null;
     }>(`SELECT
         (SELECT COUNT(*)::int FROM code_attention_visit_history_refs WHERE visit_id = $1) AS refs,
         (SELECT COUNT(*)::int FROM code_attention_visit_candidates WHERE visit_id = $1) AS candidates,
         (SELECT COUNT(*)::int FROM code_attention_visit_k_chunks WHERE visit_id = $1) AS chunks,
         (SELECT COUNT(*)::int FROM code_attention_events WHERE owner_user_id = $2 AND read_at IS NOT NULL) AS reads,
-        (SELECT COUNT(*)::int FROM code_attention_visit_batches WHERE visit_id = $1 AND state = 'committed') AS committed`,
+        (SELECT COUNT(*)::int FROM code_attention_visit_batches WHERE visit_id = $1 AND state = 'committed') AS committed,
+        (SELECT queue_lease_token::text FROM code_attention_visits WHERE visit_id = $1) AS lease_token,
+        (SELECT queue_lease_instance_id FROM code_attention_visits WHERE visit_id = $1) AS lease_instance`,
     [visit.visitId, f.ownerId]);
-    expect(rows).toEqual({ refs: 0, candidates: 0, chunks: 0, reads: 100, committed: 1 });
+    expect(rows).toEqual({
+      refs: 0, candidates: 0, chunks: 0, reads: 100, committed: 1,
+      lease_token: null, lease_instance: null,
+    });
     const status = await f.request('POST', `${attentionUrl}/visits/status`, {
       visitId: visit.visitId, batchNo: 1,
     }, f.ownerToken);
@@ -1295,12 +1353,16 @@ it('到期与登录失联在真实事务退出后清理临时引用，已确认�
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     expect(lostRow?.queue_state).toBe('expired');
-    const [lostClean] = await f.db.query<{ refs: number; candidates: number }>(
+    const [lostClean] = await f.db.query<{
+      refs: number; candidates: number; lease_token: string | null; lease_instance: string | null;
+    }>(
       `SELECT (SELECT COUNT(*)::int FROM code_attention_visit_history_refs WHERE visit_id = $1) AS refs,
-              (SELECT COUNT(*)::int FROM code_attention_visit_candidates WHERE visit_id = $1) AS candidates`,
+              (SELECT COUNT(*)::int FROM code_attention_visit_candidates WHERE visit_id = $1) AS candidates,
+              (SELECT queue_lease_token::text FROM code_attention_visits WHERE visit_id = $1) AS lease_token,
+              (SELECT queue_lease_instance_id FROM code_attention_visits WHERE visit_id = $1) AS lease_instance`,
       [lostVisitId]
     );
-    expect(lostClean).toEqual({ refs: 0, candidates: 0 });
+    expect(lostClean).toEqual({ refs: 0, candidates: 0, lease_token: null, lease_instance: null });
     const [lostReads] = await f.db.query<{ count: number }>(
       `SELECT COUNT(*)::int AS count FROM code_attention_events
         WHERE code_session_id = $1 AND read_at IS NOT NULL`, [lostSession.sessionId]
@@ -1612,24 +1674,53 @@ it('预算外 K：扫描之后才实际显示的页面项经真实 pageProof 纳
   });
 }, 120_000);
 
-/** S20 观测辅助：真实 SQL 捕获、隔离 PG16.13 阶段快照与 EXPLAIN (ANALYZE, BUFFERS)。 */
+/** S20 观测辅助：真实 SQL 捕获、事务/连接 PID 观测、隔离 PG16.13 阶段快照与 EXPLAIN (ANALYZE, BUFFERS)。 */
 function startVisitSqlCapture(bundle: VisitFixture['bundle']) {
   const statements: Array<{ sql: string; params?: unknown[]; capturedAt: string }> = [];
+  const transactions: Array<{
+    id: number; pid: number | null; startedAt: number; finishedAt: number; sqls: string[];
+  }> = [];
+  let nextTxId = 1;
   const original = bundle.dbContext.withTransaction.bind(bundle.dbContext);
   const spy = vi.spyOn(bundle.dbContext, 'withTransaction').mockImplementation(function patched(transactionWork: any) {
-    return original((tx: any) => transactionWork({
-      ...tx,
-      query: async (sql: string, params?: unknown[]) => {
-        const text = String(sql);
-        if (text.includes('code_attention_visit') || text.includes('UPDATE code_attention_events SET read_at = NOW()') ||
-            text.includes('AND NOT (e.id = ANY(') || text.includes('FROM code_attention_events e')) {
-          statements.push({ sql: text, params, capturedAt: new Date().toISOString() });
-        }
-        return (tx as any).query(sql, params);
-      },
-    }));
+    return original((tx: any) => {
+      const record = {
+        id: nextTxId++, pid: null as number | null, startedAt: Date.now(),
+        finishedAt: 0, sqls: [] as string[],
+      };
+      transactions.push(record);
+      const baseQuery = (tx as any).query.bind(tx);
+      const wrappedTx = {
+        ...tx,
+        query: async (sql: string, params?: unknown[]) => {
+          const text = String(sql);
+          if (record.sqls.length < 32) record.sqls.push(text);
+          if (text.includes('code_attention_visit') || text.includes('UPDATE code_attention_events SET read_at = NOW()') ||
+              text.includes('AND NOT (e.id = ANY(') || text.includes('FROM code_attention_events e')) {
+            statements.push({ sql: text, params, capturedAt: new Date().toISOString() });
+          }
+          if (record.pid === null) {
+            try {
+              const pidRows = await baseQuery('SELECT pg_backend_pid()::int AS pid');
+              record.pid = Number(pidRows?.[0]?.pid ?? 0) || null;
+            } catch {
+              record.pid = null;
+            }
+          }
+          return baseQuery(sql, params);
+        },
+      };
+      return Promise.resolve()
+        .then(() => transactionWork(wrappedTx))
+        .finally(() => { record.finishedAt = Date.now(); });
+    });
   });
-  return { statements, stop: () => spy.mockRestore() };
+  const isSliceTx = (record: { sqls: string[] }) => record.sqls.some((sql) =>
+    sql.includes('INSERT INTO code_attention_visit_history_refs') ||
+    sql.includes('INSERT INTO code_attention_visit_candidates') ||
+    sql.includes('AND NOT (e.id = ANY(') ||
+    sql.includes('SET sealed_at = NOW()'));
+  return { statements, transactions, isSliceTx, stop: () => spy.mockRestore() };
 }
 
 const S20_PLAN_MATCHERS: Array<[string, (sql: string) => boolean]> = [
@@ -1720,10 +1811,23 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
     await client.connect();
     const capture = startVisitSqlCapture(f.bundle);
     const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const readActiveLeaseState = async () => {
+      const result = await client.query<{ active: number; channels: string | null }>(
+        `SELECT COUNT(*)::int AS active,
+                string_agg(queue_lease_channel::text, ',' ORDER BY queue_lease_channel) AS channels
+           FROM code_attention_visits
+          WHERE queue_lease_token IS NOT NULL AND queue_lease_expires_at > clock_timestamp()`
+      );
+      return {
+        active: Number(result.rows[0]?.active ?? 0),
+        channels: (result.rows[0]?.channels ?? '') ? String(result.rows[0]?.channels).split(',') : [],
+      };
+    };
     let rssPeak = process.memoryUsage().rss;
     const rssSampler = setInterval(() => {
       rssPeak = Math.max(rssPeak, process.memoryUsage().rss);
     }, 10);
+    let fgWorkerRuntime: ReturnType<typeof createWorkerRuntime> | undefined;
     try {
       const createVisit = async (token: string, sessionId: string) => {
         const cap = await f.capability(token);
@@ -1755,6 +1859,70 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
       const fgSession = await f.seedSession();
       const fg = await f.createPending(fgSession.sessionId, 'approval', { offsetSeconds: 120 });
       const writeSession = await f.seedSession();
+
+      // 前台真实链路：连接回环 Worker 运行时，以真实路由执行审批决定、发送入队与最终派发。
+      const fgRepo = path.join(f.home, 'fg-repo');
+      await mkdir(fgRepo, { recursive: true });
+      const fgCapabilities = buildDefaultCapabilities({
+        agentId: 'codex', runtimeKind: 'codex-app-server', implementation: 'mock-s20',
+        providerLabel: 'Codex', models: [{ id: 'mock-model', name: 'Mock Model' }], supportsResume: true,
+      });
+      let fgSendCalls = 0;
+      const fgWorkerDecisions: Array<{ sessionId: string; workerReqId: string; decision: string }> = [];
+      const fgMockSession = (ref: string): AgentSession => ({
+        externalRef: ref, runtimeKind: 'codex-app-server', implementation: 'mock-s20',
+        async *send(input: TurnInput): AsyncIterable<AgentEvent> {
+          fgSendCalls += 1;
+          yield normalizeAgentEvent({ kind: 'text', content: `fg-reply-${input.text}` });
+          yield normalizeAgentEvent({ kind: 'done', content: '完成' });
+        },
+        async respondApproval() {}, async respondQuestion() {}, async cancel() {}, async close() {},
+        async listCapabilities() { return fgCapabilities; },
+      });
+      const fgMockRuntime: AgentRuntime = {
+        id: 'codex', runtimeKind: 'codex-app-server', implementation: 'mock-s20',
+        async detect() { return { ready: true, version: 'mock-1' }; },
+        async openSession(_options: SessionOptions) { return fgMockSession('fg-thread'); },
+        async resumeSession(ref: string) { return fgMockSession(ref); },
+        async listCapabilities() { return fgCapabilities; },
+      };
+      fgWorkerRuntime = createWorkerRuntime({
+        hubWsUrl: `${f.address}/ws/worker`, workerToken: f.workerToken, nodeKey: 's20-fg-worker',
+        authorizedDirs: [fgRepo], runtimes: [fgMockRuntime],
+        onApprovalDecision: (payload) => { fgWorkerDecisions.push(payload); },
+      });
+      await fgWorkerRuntime.start();
+      await vi.waitFor(() => {
+        expect(f.bundle.workerHub.isOnline()).toBe(true);
+        expect(f.bundle.workerHub.getActiveNodeId()).toBeTruthy();
+      }, { timeout: 15000 });
+      const fgProject = await f.request('POST', '/api/v1/code/projects', {
+        name: 's20-fg', absPath: fgRepo,
+      }, f.ownerToken);
+      expect(fgProject.statusCode, fgProject.body).toBe(201);
+      const fgProjectId = fgProject.json().data.id as string;
+      const createFgSession = async () => {
+        const created = await f.request('POST', '/api/v1/code/sessions', {
+          projectId: fgProjectId, agentId: 'codex', permissionMode: 'approval',
+        }, f.ownerToken);
+        expect(created.statusCode, created.body).toBe(201);
+        return created.json().data.id as string;
+      };
+      const fgApprovalSessionId = await createFgSession();
+      const fgSendSessionIds = [await createFgSession(), await createFgSession(), await createFgSession()];
+      const approvalSeeds: Array<{ sourceId: string; eventId: string; workerReqId: string }> = [];
+      for (let index = 0; index < 3; index += 1) {
+        const seeded = await f.createPending(fgApprovalSessionId, 'approval', { offsetSeconds: 120 + index });
+        const [approvalRow] = await f.db.query<{ worker_req_id: string }>(
+          'SELECT worker_req_id FROM code_approvals WHERE id = $1', [seeded.sourceId]);
+        approvalSeeds.push({ ...seeded, workerReqId: approvalRow!.worker_req_id });
+      }
+      const fgSendSpecs = Array.from({ length: 3 }, (_, index) => ({
+        sessionId: fgSendSessionIds[index]!, clientMsgId: `s20-fg-${randomUUID()}`,
+        content: `s20-fg-task-${index}`,
+      }));
+      const approvalSamples: Array<Record<string, unknown>> = [];
+      const sendSamples: Array<Record<string, unknown>> = [];
 
       const pgSamples: Array<Record<string, number | string>> = [];
       const foregroundSamples: Array<Record<string, unknown>> = [];
@@ -1804,6 +1972,85 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
           aScanningAfter: !afterRows.find((row) => row.visit_id === visitA.visitId)?.scan_done,
           bScanningAfter: !afterRows.find((row) => row.visit_id === visitB.visitId)?.scan_done,
         });
+        const leaseNow = await readActiveLeaseState();
+        const queueBusy = aScanning && bScanning && leaseNow.active >= 1;
+        if (queueBusy && approvalSamples.length < approvalSeeds.length) {
+          const seed = approvalSeeds[approvalSamples.length]!;
+          const txBefore = capture.transactions.length;
+          const started = performance.now();
+          const decision = await f.request('POST', `/api/v1/code/approvals/${seed.sourceId}/decision`,
+            { decision: 'approve' }, f.ownerToken);
+          const requestMs = Math.round(performance.now() - started);
+          expect(decision.statusCode, decision.body).toBe(200);
+          expect(decision.json().data.status).toBe('approved');
+          const [approvalRow] = (await client.query<{
+            status: string; delivery_status: string; decided_at: string | null;
+          }>(`SELECT status, delivery_status, decided_at::text AS decided_at
+                FROM code_approvals WHERE id = $1`, [seed.sourceId])).rows;
+          expect(approvalRow?.status).toBe('approved');
+          expect(['submitted', 'received']).toContain(approvalRow?.delivery_status);
+          expect(approvalRow?.decided_at).toBeTruthy();
+          const [eventRow] = await f.db.query<{ settled_at: string | null }>(
+            'SELECT settled_at::text AS settled_at FROM code_attention_events WHERE id = $1', [seed.eventId]);
+          expect(eventRow?.settled_at).toBeTruthy();
+          const approvalTx = capture.transactions.slice(txBefore).find((record) =>
+            record.sqls.some((sql) => sql.includes('UPDATE code_approvals') && sql.includes('SET status =')));
+          const overlappingSlicePids = approvalTx
+            ? capture.transactions.filter((record) => capture.isSliceTx(record) &&
+              record.pid !== approvalTx.pid && record.startedAt < approvalTx.finishedAt &&
+              record.finishedAt > approvalTx.startedAt).map((record) => record.pid)
+            : [];
+          approvalSamples.push({
+            at: new Date().toISOString(), sourceId: seed.sourceId, eventId: seed.eventId,
+            workerReqId: seed.workerReqId, requestMs, statusCode: decision.statusCode,
+            response: decision.json().data, dbStatus: approvalRow?.status,
+            deliveryStatus: approvalRow?.delivery_status, eventSettledAt: eventRow?.settled_at,
+            activeLeasesBefore: leaseNow.active, activeChannelsBefore: leaseNow.channels,
+            aScanningBefore: aScanning, bScanningBefore: bScanning, cQueuedBefore: cQueued,
+            connection: {
+              txId: approvalTx?.id ?? null, pid: approvalTx?.pid ?? null,
+              overlappingSlicePids, distinctFromOverlappingSlices:
+                Boolean(approvalTx?.pid) && overlappingSlicePids.every((pid) => pid !== approvalTx?.pid),
+            },
+          });
+        }
+        if (queueBusy && sendSamples.length < fgSendSpecs.length) {
+          const spec = fgSendSpecs[sendSamples.length]!;
+          const txBefore = capture.transactions.length;
+          const started = performance.now();
+          const enqueue = await f.request('POST', `/api/v1/code/sessions/${spec.sessionId}/send-queue`, {
+            clientMsgId: spec.clientMsgId, content: spec.content, workflowSkill: 'auto',
+          }, f.ownerToken);
+          const enqueueMs = Math.round(performance.now() - started);
+          expect(enqueue.statusCode, enqueue.body).toBe(201);
+          const [immediate] = (await client.query<{
+            status: string; attempts: number; run_id: string | null;
+          }>(`SELECT status, attempts, run_id FROM code_send_queue
+               WHERE code_session_id = $1 AND client_msg_id = $2`,
+          [spec.sessionId, spec.clientMsgId])).rows as Array<{
+            status: string; attempts: number; run_id: string | null;
+          }>;
+          const sendTx = capture.transactions.slice(txBefore).find((record) =>
+            record.sqls.some((sql) => sql.includes('INSERT INTO code_send_queue')));
+          const overlappingSlicePids = sendTx
+            ? capture.transactions.filter((record) => capture.isSliceTx(record) &&
+              record.pid !== sendTx.pid && record.startedAt < sendTx.finishedAt &&
+              record.finishedAt > sendTx.startedAt).map((record) => record.pid)
+            : [];
+          sendSamples.push({
+            at: new Date().toISOString(), sessionId: spec.sessionId, clientMsgId: spec.clientMsgId,
+            content: spec.content, enqueueMs, statusCode: enqueue.statusCode,
+            response: enqueue.json().data,
+            immediateStatus: immediate?.status ?? null, immediateAttempts: immediate?.attempts ?? null,
+            activeLeasesBefore: leaseNow.active, activeChannelsBefore: leaseNow.channels,
+            aScanningBefore: aScanning, bScanningBefore: bScanning, cQueuedBefore: cQueued,
+            connection: {
+              txId: sendTx?.id ?? null, pid: sendTx?.pid ?? null,
+              overlappingSlicePids, distinctFromOverlappingSlices:
+                Boolean(sendTx?.pid) && overlappingSlicePids.every((pid) => pid !== sendTx?.pid),
+            },
+          });
+        }
         await sleep(10);
       }
       expect(pgSamples.length).toBeGreaterThan(0);
@@ -1822,6 +2069,69 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
       expect(Math.max(...foregroundSamples.map((sample) => Number(sample.readMs)))).toBeLessThan(2_500);
       expect(Math.max(...foregroundSamples.map((sample) => Number(sample.writeMs)))).toBeLessThan(3_000);
       expect(foregroundSamples.some((sample) => sample.aScanningBefore && sample.bScanningBefore && sample.cQueuedBefore)).toBe(true);
+
+      // 队列满时真实审批决定/发送入队与最终派发证据：有界完成、状态正确、使用独立连接。
+      expect(approvalSamples).toHaveLength(3);
+      expect(sendSamples).toHaveLength(3);
+      expect(Math.max(...approvalSamples.map((sample) => Number(sample.requestMs)))).toBeLessThan(2_500);
+      expect(Math.max(...sendSamples.map((sample) => Number(sample.enqueueMs)))).toBeLessThan(3_000);
+      let foregroundTwoLeaseSamples = 0;
+      const foregroundOverlapPairs = [...approvalSamples, ...sendSamples]
+        .map((sample) => (sample.connection as { overlappingSlicePids: Array<number | null> }).overlappingSlicePids)
+        .reduce((total, list) => total + list.length, 0);
+      for (const sample of [...approvalSamples, ...sendSamples]) {
+        expect(sample.aScanningBefore).toBe(true);
+        expect(sample.bScanningBefore).toBe(true);
+        expect(Number(sample.activeLeasesBefore)).toBeGreaterThanOrEqual(1);
+        expect(Number(sample.activeLeasesBefore)).toBeLessThanOrEqual(2);
+        if (Number(sample.activeLeasesBefore) === 2) foregroundTwoLeaseSamples += 1;
+        const connection = sample.connection as {
+          pid: number | null; overlappingSlicePids: Array<number | null>;
+          distinctFromOverlappingSlices: boolean;
+        };
+        expect(connection.pid).toBeTruthy();
+        expect(connection.distinctFromOverlappingSlices).toBe(true);
+      }
+      expect(foregroundTwoLeaseSamples).toBeGreaterThan(0);
+      expect(foregroundOverlapPairs).toBeGreaterThan(0);
+      await vi.waitFor(() => {
+        for (const seed of approvalSeeds) {
+          expect(fgWorkerDecisions.some((decision) =>
+            decision.workerReqId === seed.workerReqId && decision.decision === 'approve')).toBe(true);
+        }
+      }, { timeout: 5000 });
+      const finalDispatchResults: Array<Record<string, unknown>> = [];
+      await vi.waitFor(async () => {
+        for (const spec of fgSendSpecs) {
+          const [row] = await f.db.query<{ status: string; attempts: number; run_id: string | null }>(
+            `SELECT status, attempts, run_id FROM code_send_queue
+              WHERE code_session_id = $1 AND client_msg_id = $2`,
+            [spec.sessionId, spec.clientMsgId]
+          );
+          expect(row?.status, `send-queue ${spec.clientMsgId} final state`).toBe('sent');
+          expect(Number(row?.attempts)).toBe(1);
+          expect(row?.run_id).toBeTruthy();
+        }
+      }, { timeout: 10_000 });
+      for (const spec of fgSendSpecs) {
+        const [queueRow] = await f.db.query<{ status: string; attempts: number; run_id: string | null }>(
+          `SELECT status, attempts, run_id FROM code_send_queue
+            WHERE code_session_id = $1 AND client_msg_id = $2`,
+          [spec.sessionId, spec.clientMsgId]
+        );
+        const [messageRow] = await f.db.query<{ content: string }>(
+          `SELECT content FROM code_messages
+            WHERE code_session_id = $1 AND client_msg_id = $2 AND sender_type = 'owner'`,
+          [spec.sessionId, spec.clientMsgId]
+        );
+        expect(messageRow?.content).toBe(spec.content);
+        finalDispatchResults.push({
+          sessionId: spec.sessionId, clientMsgId: spec.clientMsgId, content: spec.content,
+          queueStatus: queueRow?.status, attempts: Number(queueRow?.attempts),
+          runId: queueRow?.run_id, workerSendCalls: fgSendCalls,
+        });
+      }
+      expect(fgSendCalls).toBe(fgSendSpecs.length);
 
       // 等待两个活动访问封存并提交真实第一批，捕获扫描/封存/批提交/清理计划。
       const waitDone = async (visitId: string, condition: string, timeoutMs = 60_000) => {
@@ -1947,6 +2257,17 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
           twoChannelRounds: twoChannelRounds.length,
           exampleTwoChannelRound: twoChannelRounds[0],
           foregroundSamples,
+          foreground: {
+            approvalSamples, sendSamples, finalDispatchResults,
+            workerDecisions: fgWorkerDecisions,
+            foregroundTxCount: capture.transactions.filter((record) =>
+              record.sqls.some((sql) => sql.includes('UPDATE code_approvals') || sql.includes('INSERT INTO code_send_queue'))).length,
+            sliceTxPids: [...new Set(capture.transactions.filter((record) => capture.isSliceTx(record))
+              .map((record) => record.pid).filter((pid): pid is number => Boolean(pid)))],
+            foregroundOverlapPairs,
+            maxForegroundApprovalMs: Math.max(...approvalSamples.map((sample) => Number(sample.requestMs))),
+            maxForegroundSendMs: Math.max(...sendSamples.map((sample) => Number(sample.enqueueMs))),
+          },
         },
         lockWait: {
           writeWhileLockedMs,
@@ -1967,6 +2288,10 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
         maxActiveTx, maxIdleTx, maxOldestTx, cQueuedObserved,
         twoChannelRounds: twoChannelRounds.length,
         foregroundSamples: foregroundSamples.length,
+        foregroundApprovals: approvalSamples.length, foregroundSends: sendSamples.length,
+        maxForegroundApprovalMs: summary.concurrency.foreground.maxForegroundApprovalMs,
+        maxForegroundSendMs: summary.concurrency.foreground.maxForegroundSendMs,
+        foregroundOverlapPairs,
         lockWaitCount: queueD.lockWaitCount, lockWaitMs: queueD.lockWaitMs,
         writeWhileLockedMs, rssPeak, plans: plans.map((plan) => ({
           label: plan.label, executionMs: plan.executionMs, planningMs: plan.planningMs,
@@ -1974,9 +2299,329 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
       }));
     } finally {
       clearInterval(rssSampler);
+      try { await fgWorkerRuntime?.stop(); } catch { /* ignore */ }
       try { await client.query('ROLLBACK'); } catch { /* no open transaction */ }
       await client.end();
       try { capture.stop(); } catch { /* restored */ }
+    }
+  });
+}, 300_000);
+
+it.runIf(hasPostgres)('S20 隔离 PG16.13 跨实例公平队列：数据库租约全局两通道、双实例轮转不重复、故障租约回收与清理', async () => {
+  await withVisitFixture(async (f) => {
+    const previousReconcileInterval = process.env.NBOT_ATTENTION_RECONCILE_INTERVAL_MS;
+    process.env.NBOT_ATTENTION_RECONCILE_INTERVAL_MS = '3600000';
+    let second: Awaited<ReturnType<typeof createApp>>;
+    try {
+      second = await createApp({
+        databaseUrl: f.databaseUrl, jwtSecret: f.jwtSecret, workerToken: randomUUID(),
+        masterKey: randomUUID(), logger: false, enableBackupScheduler: false,
+      });
+    } finally {
+      if (previousReconcileInterval === undefined) delete process.env.NBOT_ATTENTION_RECONCILE_INTERVAL_MS;
+      else process.env.NBOT_ATTENTION_RECONCILE_INTERVAL_MS = previousReconcileInterval;
+    }
+    const sampler = new pg.Client({ connectionString: f.databaseUrl });
+    await sampler.connect();
+    const requestOn = async (
+      bundle: typeof f.bundle, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
+      url: string, payload?: object, token = f.ownerToken
+    ) => bundle.app.inject({
+      method, url, payload, headers: { authorization: `Bearer ${token}` },
+    });
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    try {
+      const tokens = [f.ownerToken, await f.login(), await f.login()];
+      const sessions: string[] = [];
+      for (let index = 0; index < 3; index += 1) {
+        const seeded = await f.seedSession();
+        sessions.push(seeded.sessionId);
+        await seedPendingBulk(f, seeded.sessionId, 4_000, 'approval');
+      }
+      const instances = [f.bundle, second];
+      const visits: Array<{ visitId: string; token: string; sessionId: string }> = [];
+      for (let index = 0; index < 3; index += 1) {
+        const bundle = instances[index % 2]!;
+        const capability = await requestOn(bundle, 'GET', `${attentionUrl}/visits/capability`, undefined, tokens[index]!);
+        expect(capability.statusCode, capability.body).toBe(200);
+        const cap = capability.json().data;
+        const created = await requestOn(bundle, 'POST', `${attentionUrl}/visits`, {
+          dataEpoch: cap.dataEpoch, entryId: randomUUID(), entrySeq: '1',
+          sessionId: sessions[index]!, intake: cap.intake, selectedIds: [],
+          lowerWatermark: cap.watermark, watermarkSignature: cap.watermarkSignature,
+          watermarkSnapshotAt: cap.watermarkSnapshotAt, watermarkValidUntil: cap.watermarkValidUntil,
+          candidateDigest: digestAttentionKItems([]), candidateCount: 0, candidateChunkCount: 0,
+        }, tokens[index]!);
+        expect(created.statusCode, created.body).toBe(200);
+        visits.push({ visitId: created.json().data.visitId, token: tokens[index]!, sessionId: sessions[index]! });
+      }
+      const visitIds = visits.map((visit) => visit.visitId);
+      const leaseSamples: Array<Record<string, unknown>> = [];
+      let maxActiveLeases = 0;
+      let maxDistinctChannels = 0;
+      let duplicateLeaseSamples = 0;
+      let sampleCount = 0;
+      const activeInstanceIds = new Set<string>();
+      const deadline = Date.now() + 120_000;
+      let allDone = false;
+      while (Date.now() < deadline) {
+        const leaseRows = (await sampler.query<{
+          visit_id: string; queue_lease_instance_id: string | null; queue_lease_channel: number | null;
+        }>(`SELECT visit_id::text AS visit_id, queue_lease_instance_id, queue_lease_channel
+              FROM code_attention_visits
+             WHERE queue_lease_token IS NOT NULL AND queue_lease_expires_at > clock_timestamp()`)).rows;
+        const active = leaseRows.filter((row) => row.queue_lease_instance_id !== null);
+        sampleCount += 1;
+        const channels = new Set(active.map((row) => row.queue_lease_channel));
+        const uniqueVisits = new Set(active.map((row) => row.visit_id));
+        if (channels.size !== active.length || uniqueVisits.size !== active.length) duplicateLeaseSamples += 1;
+        maxActiveLeases = Math.max(maxActiveLeases, active.length);
+        maxDistinctChannels = Math.max(maxDistinctChannels, channels.size);
+        for (const row of active) if (row.queue_lease_instance_id) activeInstanceIds.add(row.queue_lease_instance_id);
+        if (active.length > 0 && leaseSamples.length < 300) {
+          leaseSamples.push({
+            at: new Date().toISOString(), activeLeases: active.length,
+            channels: [...channels].sort(), instances: [...new Set(active.map((row) => row.queue_lease_instance_id))],
+            visits: [...uniqueVisits],
+          });
+        }
+        const states = (await sampler.query<{ visit_id: string; scan_done: boolean; scanned_count: string }>(
+          `SELECT visit_id::text AS visit_id, scan_done, scanned_count::text AS scanned_count
+             FROM code_attention_visits WHERE visit_id = ANY($1::uuid[])`, [visitIds]
+        )).rows;
+        allDone = states.length === 3 && states.every((row) => row.scan_done && row.scanned_count === '4000');
+        if (allDone && active.length === 0) break;
+        await sleep(3);
+      }
+      expect(allDone, 'three visits should finish scanning across two instances').toBe(true);
+      expect(maxActiveLeases).toBeLessThanOrEqual(2);
+      expect(maxDistinctChannels).toBeLessThanOrEqual(2);
+      expect(maxActiveLeases).toBeGreaterThan(0);
+      expect(duplicateLeaseSamples).toBe(0);
+      // 等待两个实例的在途片段释放租约后收集双方本地时间线与数据库领取记录。
+      await vi.waitFor(async () => {
+        const [row] = (await sampler.query<{ active: number }>(
+          `SELECT COUNT(*)::int AS active FROM code_attention_visits
+            WHERE queue_lease_token IS NOT NULL AND queue_lease_expires_at > clock_timestamp()`
+        )).rows;
+        expect(row?.active).toBe(0);
+      }, { timeout: 10_000, interval: 20 });
+      const statusA = await requestOn(f.bundle, 'POST', `${attentionUrl}/visits/status`, { visitId: visits[0]!.visitId }, visits[0]!.token);
+      const statusB = await requestOn(second, 'POST', `${attentionUrl}/visits/status`, { visitId: visits[0]!.visitId }, visits[0]!.token);
+      expect(statusA.statusCode, statusA.body).toBe(200);
+      expect(statusB.statusCode, statusB.body).toBe(200);
+      const instanceIdA = statusA.json().data.queue.instanceId as string;
+      const instanceIdB = statusB.json().data.queue.instanceId as string;
+      expect(instanceIdA).toBeTruthy();
+      expect(instanceIdB).toBeTruthy();
+      expect(instanceIdA).not.toBe(instanceIdB);
+      const timelineA = statusA.json().data.queue.timeline as Array<any>;
+      const timelineB = statusB.json().data.queue.timeline as Array<any>;
+      const combined = [...timelineA, ...timelineB]
+        .sort((left, right) => left.startedAt.localeCompare(right.startedAt) ||
+          Number(left.channel) - Number(right.channel) || String(left.visitId).localeCompare(String(right.visitId)));
+      expect(timelineA.length).toBeGreaterThan(0);
+      expect(timelineB.length).toBeGreaterThan(0);
+      expect(new Set(combined.map((entry) => entry.instanceId))).toEqual(new Set([instanceIdA, instanceIdB]));
+      for (const entry of combined) {
+        expect([instanceIdA, instanceIdB]).toContain(entry.instanceId);
+      }
+      const slicesByVisit = new Map<string, Array<any>>();
+      for (const entry of combined) {
+        const list = slicesByVisit.get(entry.visitId) ?? [];
+        list.push(entry);
+        slicesByVisit.set(entry.visitId, list);
+      }
+      expect([...slicesByVisit.keys()].sort()).toEqual([...visitIds].sort());
+      for (const visitId of visitIds) {
+        const entries = slicesByVisit.get(visitId)!.sort((left, right) =>
+          left.startedAt.localeCompare(right.startedAt) || Number(left.channel) - Number(right.channel));
+        const rowsStored = entries.reduce((total, entry) => total + Number(entry.rowsStored), 0);
+        expect(rowsStored, `visit ${visitId} rowsStored across instances`).toBe(4_000);
+        // 同一访问跨实例的短工作片绝不并发重叠（不重复领取/不重复写）。
+        for (let index = 1; index < entries.length; index += 1) {
+          expect(Date.parse(entries[index]!.startedAt)).toBeGreaterThanOrEqual(Date.parse(entries[index - 1]!.finishedAt));
+        }
+      }
+      const [claimStats] = (await sampler.query<{
+        max_claim_seq: string; min_claim_seq: string; candidates: number; refs: number;
+        scanned: number; last_instances: number;
+      }>(`SELECT
+          (SELECT COALESCE(MAX(queue_claim_seq), 0)::text FROM code_attention_visits WHERE visit_id = ANY($1::uuid[])) AS max_claim_seq,
+          (SELECT COALESCE(MIN(queue_claim_seq), 0)::text FROM code_attention_visits WHERE visit_id = ANY($1::uuid[])) AS min_claim_seq,
+          (SELECT COUNT(*)::int FROM code_attention_visit_candidates WHERE visit_id = ANY($1::uuid[])) AS candidates,
+          (SELECT COUNT(*)::int FROM code_attention_visit_history_refs WHERE visit_id = ANY($1::uuid[])) AS refs,
+          (SELECT SUM(scanned_count)::int FROM code_attention_visits WHERE visit_id = ANY($1::uuid[])) AS scanned,
+          (SELECT COUNT(DISTINCT queue_last_instance_id)::int FROM code_attention_visits WHERE visit_id = ANY($1::uuid[])) AS last_instances
+       `, [visitIds])).rows;
+      expect(claimStats).toMatchObject({
+        candidates: 12_000, refs: 12_000, scanned: 12_000,
+      });
+      expect(Number(claimStats!.last_instances)).toBeGreaterThanOrEqual(1);
+      expect(Number(claimStats!.max_claim_seq)).toBe(combined.length);
+      expect(Number(claimStats!.min_claim_seq)).toBeGreaterThan(0);
+      // 按主人/设备轮转：三个设备都由两个实例服务且各得到完全相同的 8 片；调度顺序窗口尽量覆盖三设备。
+      const schedulerEntries = combined.filter((entry) => entry.trigger !== 'create');
+      const deviceOrder = schedulerEntries.map((entry) => entry.visitId);
+      const windowTotal = Math.max(0, deviceOrder.length - 2);
+      let distinctWindows = 0;
+      for (let index = 0; index < windowTotal; index += 1) {
+        if (new Set(deviceOrder.slice(index, index + 3)).size === 3) distinctWindows += 1;
+      }
+      const distinctWindowRatio = windowTotal > 0 ? distinctWindows / windowTotal : 1;
+      const perVisitSlices = visitIds.map((visitId) => (slicesByVisit.get(visitId) ?? []).length);
+      expect(Math.max(...perVisitSlices) - Math.min(...perVisitSlices)).toBeLessThanOrEqual(2);
+      const perVisitInstanceIds = new Map<string, Set<string>>();
+      for (const entry of combined) {
+        const set = perVisitInstanceIds.get(entry.visitId) ?? new Set<string>();
+        set.add(entry.instanceId);
+        perVisitInstanceIds.set(entry.visitId, set);
+      }
+      const visitsServedByBothInstances = [...perVisitInstanceIds.values()].filter((set) => set.size === 2).length;
+      expect(visitsServedByBothInstances).toBeGreaterThan(0);
+
+      // 租约过期/实例故障回收：模拟死实例持有未到期租约，另一实例不得抢占；到期后由另一实例回收并完成扫描。
+      const recoverySession = await f.seedSession();
+      await seedPendingBulk(f, recoverySession.sessionId, 4_000, 'approval');
+      const recoveryCapRes = await requestOn(f.bundle, 'GET', `${attentionUrl}/visits/capability`, undefined, f.ownerToken);
+      const recoveryCap = recoveryCapRes.json().data;
+      const recoveryCreated = await requestOn(f.bundle, 'POST', `${attentionUrl}/visits`, {
+        dataEpoch: recoveryCap.dataEpoch, entryId: randomUUID(), entrySeq: '1',
+        sessionId: recoverySession.sessionId, intake: recoveryCap.intake, selectedIds: [],
+        lowerWatermark: recoveryCap.watermark, watermarkSignature: recoveryCap.watermarkSignature,
+        watermarkSnapshotAt: recoveryCap.watermarkSnapshotAt, watermarkValidUntil: recoveryCap.watermarkValidUntil,
+        candidateDigest: digestAttentionKItems([]), candidateCount: 0, candidateChunkCount: 0,
+      }, f.ownerToken);
+      expect(recoveryCreated.statusCode, recoveryCreated.body).toBe(200);
+      const recoveryVisitId = recoveryCreated.json().data.visitId as string;
+      const deadToken = randomUUID();
+      await sampler.query(
+        `UPDATE code_attention_visits
+            SET queue_lease_instance_id = 'dead-instance', queue_lease_token = $2::uuid,
+                queue_lease_channel = 1,
+                queue_lease_expires_at = clock_timestamp() + INTERVAL '600 milliseconds',
+                queue_last_instance_id = 'dead-instance'
+          WHERE visit_id = $1`, [recoveryVisitId, deadToken]
+      );
+      await sleep(100);
+      const [beforeDead] = (await sampler.query<{
+        scanned_count: string; claim_seq: string; lease_instance: string | null;
+        lease_token: string | null; lease_active: boolean;
+      }>(`SELECT scanned_count::text AS scanned_count, queue_claim_seq::text AS claim_seq,
+                 queue_lease_instance_id AS lease_instance, queue_lease_token::text AS lease_token,
+                 (queue_lease_expires_at > clock_timestamp()) AS lease_active
+            FROM code_attention_visits WHERE visit_id = $1`, [recoveryVisitId])).rows;
+      expect(beforeDead).toMatchObject({
+        lease_instance: 'dead-instance', lease_token: deadToken, lease_active: true,
+      });
+      const blockedStatus = await requestOn(second, 'POST', `${attentionUrl}/visits/status`, { visitId: recoveryVisitId }, f.ownerToken);
+      expect(blockedStatus.statusCode, blockedStatus.body).toBe(200);
+      const blockedData = blockedStatus.json().data;
+      expect(Number(blockedData.scannedCount)).toBe(Number(beforeDead!.scanned_count));
+      expect(blockedData.leaseInstanceId).toBe('dead-instance');
+      const [stillDead] = (await sampler.query<{
+        scan_done: boolean; scanned_count: string; lease_instance: string | null; lease_token: string | null;
+      }>(`SELECT scan_done, scanned_count::text AS scanned_count, queue_lease_instance_id AS lease_instance,
+                 queue_lease_token::text AS lease_token
+            FROM code_attention_visits WHERE visit_id = $1`, [recoveryVisitId])).rows;
+      expect(stillDead).toMatchObject({
+        scan_done: false, scanned_count: beforeDead!.scanned_count,
+        lease_instance: 'dead-instance', lease_token: deadToken,
+      });
+      await sleep(650);
+      const recoveredStatus = await requestOn(second, 'POST', `${attentionUrl}/visits/status`, { visitId: recoveryVisitId }, f.ownerToken);
+      expect(recoveredStatus.statusCode, recoveredStatus.body).toBe(200);
+      const recoveredData = recoveredStatus.json().data;
+      expect(Number(recoveredData.scannedCount)).toBeGreaterThan(Number(beforeDead!.scanned_count));
+      expect([instanceIdA, instanceIdB]).toContain(recoveredData.lastInstanceId);
+      expect(recoveredData.queue.instanceId).toBe(instanceIdB);
+      const [afterReclaim] = (await sampler.query<{
+        lease_token: string | null; claim_seq: string; last_instance: string | null;
+      }>(`SELECT queue_lease_token::text AS lease_token, queue_claim_seq::text AS claim_seq,
+                 queue_last_instance_id AS last_instance
+            FROM code_attention_visits WHERE visit_id = $1`, [recoveryVisitId])).rows;
+      expect(afterReclaim?.lease_token).not.toBe(deadToken);
+      expect(Number(afterReclaim!.claim_seq)).toBeGreaterThan(Number(beforeDead!.claim_seq));
+      expect([instanceIdA, instanceIdB]).toContain(afterReclaim?.last_instance);
+      // 回收后不丢访问、不重复写：剩余短工作片由同一实例继续完成，最终候选/引用/扫描数完全一致。
+      const recoveryDeadline = Date.now() + 60_000;
+      let recoveryDone = false;
+      while (Date.now() < recoveryDeadline) {
+        const [row] = (await sampler.query<{ scan_done: boolean; scanned_count: string }>(
+          `SELECT scan_done, scanned_count::text AS scanned_count
+             FROM code_attention_visits WHERE visit_id = $1`, [recoveryVisitId])).rows;
+        if (row?.scan_done && row.scanned_count === '4000') { recoveryDone = true; break; }
+        await sleep(10);
+      }
+      expect(recoveryDone).toBe(true);
+      const [recoveryStats] = (await sampler.query<{
+        candidates: number; refs: number; scanned: number; lease_token: string | null;
+        lease_instance: string | null; last_instance: string | null;
+      }>(`SELECT
+          (SELECT COUNT(*)::int FROM code_attention_visit_candidates WHERE visit_id = $1) AS candidates,
+          (SELECT COUNT(*)::int FROM code_attention_visit_history_refs WHERE visit_id = $1) AS refs,
+          v.scanned_count::int AS scanned, v.queue_lease_token::text AS lease_token,
+          v.queue_lease_instance_id AS lease_instance, v.queue_last_instance_id AS last_instance
+         FROM code_attention_visits v WHERE v.visit_id = $1`, [recoveryVisitId])).rows;
+      expect(recoveryStats).toMatchObject({
+        candidates: 4_000, refs: 4_000, scanned: 4_000,
+        lease_token: null, lease_instance: null,
+      });
+      expect([instanceIdA, instanceIdB]).toContain(recoveryStats?.last_instance);
+      const recoveryRead = await acceptAndRead(f, recoveryVisitId, 1);
+      expect(recoveryRead.read.changedIds).toHaveLength(100);
+      const recoveredClosed = await requestOn(second, 'POST', `${attentionUrl}/visits/close`, { visitId: recoveryVisitId }, f.ownerToken);
+      expect(recoveredClosed.statusCode, recoveredClosed.body).toBe(200);
+      expect(recoveredClosed.json().data.cleaned).toMatchObject({ candidates: 4_000, historyRefs: 4_000 });
+      const [closedLease] = (await sampler.query<{
+        lease_token: string | null; lease_instance: string | null; queue_state: string;
+      }>(`SELECT queue_lease_token::text AS lease_token, queue_lease_instance_id AS lease_instance, queue_state
+            FROM code_attention_visits WHERE visit_id = $1`, [recoveryVisitId])).rows;
+      expect(closedLease).toEqual({ lease_token: null, lease_instance: null, queue_state: 'closed' });
+      for (const visit of visits) {
+        const closed = await requestOn(f.bundle, 'POST', `${attentionUrl}/visits/close`, { visitId: visit.visitId }, visit.token);
+        expect(closed.statusCode, closed.body).toBe(200);
+      }
+      const evidence = {
+        instances: [instanceIdA, instanceIdB],
+        visits: visitIds,
+        sampling: {
+          sampleCount, maxActiveLeases, maxDistinctChannels, duplicateLeaseSamples,
+          activeInstanceIds: [...activeInstanceIds], sampleRows: leaseSamples.length,
+          exampleLeaseSamples: leaseSamples.slice(0, 8),
+        },
+        timeline: {
+          timelineALength: timelineA.length, timelineBLength: timelineB.length,
+          combinedEntries: combined.length,
+          instanceEntryCounts: {
+            [instanceIdA]: combined.filter((entry) => entry.instanceId === instanceIdA).length,
+            [instanceIdB]: combined.filter((entry) => entry.instanceId === instanceIdB).length,
+          },
+          perVisitSlices,
+          visitsServedByBothInstances,
+          deviceOrder, distinctWindowRatio, distinctWindows, windowTotal,
+          maxClaimSeq: Number(claimStats!.max_claim_seq),
+        },
+        claims: claimStats,
+        leaseRecovery: {
+          recoveryVisitId, deadTokenLease: beforeDead, blockedScanCount: blockedData.scannedCount,
+          stillDead, recoveredScanCount: recoveredData.scannedCount, lastInstanceId: recoveredData.lastInstanceId,
+          afterReclaim, recoveryStats, recoveryReadChanged: recoveryRead.read.changedIds.length,
+          closedCleaned: recoveredClosed.json().data.cleaned, closedLease,
+        },
+      };
+      await writeS20Observation('s20-cross-instance-queue.json', evidence);
+      console.log('[S20-CROSS-INSTANCE]', JSON.stringify({
+        instances: [instanceIdA, instanceIdB],
+        sampleCount, maxActiveLeases, maxDistinctChannels, duplicateLeaseSamples,
+        timelineALength: timelineA.length, timelineBLength: timelineB.length,
+        combinedEntries: combined.length, perVisitSlices, visitsServedByBothInstances,
+        distinctWindowRatio, maxClaimSeq: Number(claimStats!.max_claim_seq),
+        allDone,
+      }));
+    } finally {
+      try { await sampler.end(); } catch { /* ignore */ }
+      try { await second.close(); } catch { /* ignore */ }
     }
   });
 }, 300_000);

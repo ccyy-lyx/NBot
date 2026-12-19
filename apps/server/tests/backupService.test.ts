@@ -3769,9 +3769,13 @@ it('S20 逻辑备份排除临时访问/批次/K分块数据，恢复清空派生
       `INSERT INTO code_attention_visits
         (visit_id, owner_user_id, sid, permission_generation, data_epoch, entry_id, entry_seq, session_id,
          lower_revision, upper_revision, queue_state, intake_expires_at, execution_expires_at,
-         candidate_digest, candidate_count, candidate_chunk_count)
+         candidate_digest, candidate_count, candidate_chunk_count,
+         queue_lease_instance_id, queue_lease_token, queue_lease_channel, queue_lease_expires_at,
+         queue_claim_seq, queue_last_instance_id, queue_last_claimed_at)
        SELECT $1, $2, 'sid', 1, b.data_epoch, $3, 1, $4, 0, 0, 'sealed', NOW() + INTERVAL '1 minute',
-         NOW() + INTERVAL '10 minutes', $5, 1, 1 FROM backup_restore_data_epoch b WHERE singleton`,
+         NOW() + INTERVAL '10 minutes', $5, 1, 1,
+         's20-lease-instance', gen_random_uuid(), 1, NOW() + INTERVAL '1 minute',
+         7, 's20-last-instance', NOW() FROM backup_restore_data_epoch b WHERE singleton`,
       [visitId, ownerId, entryId, session.id, 'a'.repeat(64)]
     );
     await bundle.dbContext.query(
