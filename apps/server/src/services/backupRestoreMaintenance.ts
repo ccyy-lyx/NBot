@@ -345,7 +345,13 @@ export function registerMaintenanceHttpGuard(
     }
     const release = maintenance.beginHttpRequest();
     releases.set(request, release);
-    reply.raw.once('close', release);
+    // HTTP 断开本身不算排空：只在业务处理器完成（onSend/onResponse）时释放，
+    // 真实数据库事务与派发排空仍由 pause 钩子按提交/回滚/连接退出等待。
+  });
+  app.addHook('onSend', async (request, _reply, payload) => {
+    releases.get(request)?.();
+    releases.delete(request);
+    return payload;
   });
   app.addHook('onResponse', async (request) => {
     releases.get(request)?.();

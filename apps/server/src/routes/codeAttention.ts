@@ -119,14 +119,19 @@ export function registerCodeAttentionRoutes(app: FastifyInstance, guards: AuthGu
   const base = '/api/v1/code/attention';
   app.get(base, owner, async (request, reply) => {
     const actor = requireAttentionSession(request);
-    const data = await service.list(request.authUser!.id, parseInput(listQuery, request.query), actor);
+    const query = parseInput(listQuery, request.query);
+    const data = await service.isLegacyClientRequest(request.authUser!.id, request.headers)
+      ? await service.legacyList(request.authUser!.id, query, actor)
+      : await service.list(request.authUser!.id, query, actor);
     reply.header('Cache-Control', 'no-store');
     setPageProofHeaders(reply, data);
     return createSuccess(data);
   });
   app.get(`${base}/counts`, owner, async (request, reply) => {
     const actor = requireAttentionSession(request);
-    const data = await service.counts(request.authUser!.id, actor);
+    const data = await service.isLegacyClientRequest(request.authUser!.id, request.headers)
+      ? await service.legacyCounts(request.authUser!.id, actor)
+      : await service.counts(request.authUser!.id, actor);
     reply.header('Cache-Control', 'no-store');
     setPageProofHeaders(reply, data);
     return createSuccess(data);
@@ -134,7 +139,10 @@ export function registerCodeAttentionRoutes(app: FastifyInstance, guards: AuthGu
   app.get(`${base}/groups/:id`, owner, async (request, reply) => {
     const actor = requireAttentionSession(request);
     const id = parseInput(UuidSchema, (request.params as { id: string }).id).toLowerCase();
-    const data = await service.group(request.authUser!.id, id, parseInput(groupQuery, request.query), actor);
+    const query = parseInput(groupQuery, request.query);
+    const data = await service.isLegacyClientRequest(request.authUser!.id, request.headers)
+      ? await service.legacyGroup(request.authUser!.id, id, query, actor)
+      : await service.group(request.authUser!.id, id, query, actor);
     reply.header('Cache-Control', 'no-store');
     setPageProofHeaders(reply, data);
     return createSuccess(data);
@@ -143,6 +151,10 @@ export function registerCodeAttentionRoutes(app: FastifyInstance, guards: AuthGu
     // Owner 检查已由 preHandler 完成；任何旧 read 请求（单条、多条、手动/自动）都在解析与查询前固定 422。
     const rawBody = request.body;
     if (rawBody && typeof rawBody === 'object' && (rawBody as { action?: unknown }).action === 'read') {
+      // 观察到旧协议 read：保护版登记该主人当前数据代为旧端模式，随后旧端 GET/WS 使用固定检查点。
+      if (request.authUser?.role === 'owner' && request.authUser.sid) {
+        await service.markLegacyClient(request.authUser.id);
+      }
       throw legacyReadUpgradeError();
     }
     requireAttentionSession(request);

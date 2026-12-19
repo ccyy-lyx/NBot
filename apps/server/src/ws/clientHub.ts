@@ -4,6 +4,7 @@
  */
 import type { FastifyInstance } from 'fastify';
 import {
+  ATTENTION_CLIENT_PROTOCOL,
   ErrorCode,
   type CodeAttentionChanged,
   type CodeContextChanged,
@@ -24,6 +25,11 @@ import {
   registerProtocolSigningSecret,
   signConnectionWatermark,
 } from '../services/codeAttentionProtocol.js';
+import {
+  isCurrentAttentionProtocol,
+  isLegacyAttentionOwner,
+  type CodeAttentionCompatibilityService,
+} from '../services/codeAttentionCompatibility.js';
 // 注：心跳水位统一由 ClientHub.heartbeatWatermark 完成当前权威复核。
 
 /** 建连后未完成首帧鉴权的最大等待时间（毫秒） */
@@ -140,6 +146,8 @@ interface TrackedSocket {
   dataEpoch: string | null;
   tokenDataEpoch: string | null;
   permissionGeneration: string | null;
+  /** S21 当前协议能力：WS 鉴权帧/请求头显式声明；未声明按旧端检查点投递。 */
+  attentionProtocol: boolean;
 }
 
 export class ClientHub {
@@ -149,6 +157,7 @@ export class ClientHub {
   private protocolDb?: DbContext;
   private protocolSecret?: string;
   private deliveryLogger?: AttentionDeliveryLogger;
+  private compatibility?: CodeAttentionCompatibilityService;
   private attentionDeliveryChain: Promise<void> = Promise.resolve();
 
   constructor(maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance) {
@@ -173,6 +182,16 @@ export class ClientHub {
 
   private canSend(): boolean {
     return !this.maintenance || this.maintenance.isAccepting();
+  }
+
+  /** 绑定兼容检查点服务，供旧端帧合并与检查点发布使用。 */
+  public attachCompatibility(compat: CodeAttentionCompatibilityService): void {
+    this.compatibility = compat;
+  }
+
+  /** 投递门是否开放（维护期间关闭）；兼容层不得把内部待发当成已送达。 */
+  public isDeliveryOpen(): boolean {
+    return this.canSend();
   }
 
   /** 绑定当前数据库、签名密钥与脱敏日志，供 S19 水位签发、实时帧权限复核与失败记录。 */
@@ -255,7 +274,7 @@ export class ClientHub {
   }
 
   /** 登记已通过鉴权的客户端连接 */
-  public register(socket: WebSocket, user: AuthenticatedUser): TrackedSocket {
+  public register(socket: WebSocket, user: AuthenticatedUser, attentionProtocol = false): TrackedSocket {
     const entry: TrackedSocket = {
       socket,
       userId: user.id,
@@ -266,6 +285,7 @@ export class ClientHub {
       dataEpoch: user.dataEpoch,
       tokenDataEpoch: user.tokenDataEpoch,
       permissionGeneration: user.permissionGeneration,
+      attentionProtocol,
     };
     this.connections.add(entry);
 
@@ -310,15 +330,35 @@ export class ClientHub {
    * 内部 outbox 的变更先进入顺序队列；真正入 socket 前重新读取当前权威数据代、权限代、
    * 账号状态与登录 sid，并为每个连接按其 sid 单独签发同版水位。
    */
-  public sendCodeAttentionChanged(userId: string, payload: CodeAttentionChanged): void {
+  public sendCodeAttentionChanged(
+    userId: string,
+    payload: CodeAttentionChanged,
+    meta: { committedAt?: string; observedSourceVersion?: string } = {}
+  ): void {
     this.attentionDeliveryChain = this.attentionDeliveryChain
-      .then(() => this.deliverAttentionChanged(userId, payload))
+      .then(() => this.deliverAttentionChanged(userId, payload, meta))
       .catch((err) => {
         this.logAttentionDeliveryFailure('unexpected', 1, 1, true, err);
       });
   }
 
-  private async deliverAttentionChanged(userId: string, payload: CodeAttentionChanged): Promise<void> {
+  /** 旧端检查点帧：真正进入发送队列时再次核对当前维护/权限/登录/数据代，只投递给未声明当前协议的旧连接。 */
+  public sendLegacyAttentionCheckpoint(
+    userId: string,
+    payload: { revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string }
+  ): void {
+    this.attentionDeliveryChain = this.attentionDeliveryChain
+      .then(() => this.deliverLegacyAttentionCheckpoint(userId, payload))
+      .catch((err) => {
+        this.logAttentionDeliveryFailure('unexpected', 1, 1, true, err);
+      });
+  }
+
+  private async deliverAttentionChanged(
+    userId: string,
+    payload: CodeAttentionChanged,
+    meta: { committedAt?: string; observedSourceVersion?: string } = {}
+  ): Promise<void> {
     if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return;
     const db = this.protocolDb;
     const secret = this.protocolSecret;
@@ -350,6 +390,8 @@ export class ClientHub {
     const revision = String(payload.revision);
     if (!/^\d{1,19}$/.test(revision) || typeof payload.refetchAll !== 'boolean' ||
         !Array.isArray(payload.affectedIds) || !payload.affectedIds.every((id) => typeof id === 'string')) return;
+    // 已登记旧端的主人：当前协议连接立即收帧，旧端连接由固定检查点节拍合并发布；旧帧不得直接透传内部信号。
+    const legacyOwner = await isLegacyAttentionOwner(db, userId);
     for (const entry of [...this.connections]) {
       if (entry.userId !== userId || entry.role !== 'owner' || entry.socket.readyState !== 1) continue;
       // 当前权威复核：已撤销/停用/提升令牌版本/旧数据代/无 sid 的连接零相关帧（含空数组版本帧）。
@@ -358,7 +400,77 @@ export class ClientHub {
       if (entry.tokenVersion !== gate.ownerTokenVersion ||
           entry.tokenDataEpoch !== gate.dataEpoch ||
           !gate.activeSessionIds.has(entry.sid)) continue;
+      if (legacyOwner && !entry.attentionProtocol) {
+        continue;
+      }
       const watermark = signConnectionWatermark(secret, gate, userId, entry.sid);
+      const framePayload = {
+        revision,
+        affectedIds: [...payload.affectedIds],
+        refetchAll: payload.refetchAll,
+        dataEpoch: gate.dataEpoch,
+        ...watermark,
+      };
+      this.sendAttentionChangeFrame(entry, this.serializeEvent('code.attention.changed', framePayload));
+    }
+    if (legacyOwner) {
+      // 即使当前没有旧端连接也登记待发布检查点，旧端重连后按节拍取得稳定版本与旧帧。
+      this.compatibility?.queueLegacyChange(
+        userId,
+        {
+          revision,
+          affectedIds: [...payload.affectedIds],
+          refetchAll: payload.refetchAll,
+          dataEpoch: gate.dataEpoch,
+        },
+        meta
+      );
+    }
+  }
+
+  private async deliverLegacyAttentionCheckpoint(
+    userId: string,
+    payload: { revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string }
+  ): Promise<void> {
+    if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return;
+    const db = this.protocolDb;
+    const secret = this.protocolSecret;
+    const revision = String(payload.revision);
+    if (!/^\d{1,19}$/.test(revision) || typeof payload.refetchAll !== 'boolean' ||
+        !Array.isArray(payload.affectedIds) || !payload.affectedIds.every((id) => typeof id === 'string')) return;
+    if (!(await isLegacyAttentionOwner(db, userId))) return;
+    let gate: Awaited<ReturnType<typeof loadAttentionDeliveryGate>> | undefined;
+    for (let attempt = 1; attempt <= ATTENTION_DELIVERY_MAX_ATTEMPTS; attempt += 1) {
+      if (!this.canSend()) return;
+      try {
+        gate = await loadAttentionDeliveryGate(db, userId, secret);
+        break;
+      } catch (err) {
+        const exhausted = attempt === ATTENTION_DELIVERY_MAX_ATTEMPTS;
+        if (exhausted) {
+          const compensatedConnections = this.closeOwnerConnectionsForAttentionFailure(userId);
+          this.logAttentionDeliveryFailure(
+            'gate_query', attempt, ATTENTION_DELIVERY_MAX_ATTEMPTS, true, err, { compensatedConnections }
+          );
+          return;
+        }
+        this.logAttentionDeliveryFailure('gate_query', attempt, ATTENTION_DELIVERY_MAX_ATTEMPTS, false, err);
+        await waitAttentionDeliveryRetry(ATTENTION_DELIVERY_RETRY_DELAYS_MS[attempt - 1] ?? 50);
+      }
+    }
+    if (gate === undefined || !gate || !this.canSend()) return;
+    if (payload.dataEpoch !== gate.dataEpoch) return;
+    for (const entry of [...this.connections]) {
+      if (entry.userId !== userId || entry.role !== 'owner' || entry.socket.readyState !== 1) continue;
+      if (entry.attentionProtocol) continue;
+      if (!entry.sid || !entry.tokenDataEpoch) continue;
+      if (entry.tokenVersion !== gate.ownerTokenVersion ||
+          entry.tokenDataEpoch !== gate.dataEpoch ||
+          !gate.activeSessionIds.has(entry.sid)) continue;
+      // 旧帧水位绑定检查点版本号，但上下文时点/权限代按本次真正发送时重查的当前权威值重新签发。
+      const watermark = signConnectionWatermark(
+        secret, { ...gate, watermark: revision }, userId, entry.sid
+      );
       const framePayload = {
         revision,
         affectedIds: [...payload.affectedIds],
@@ -524,6 +636,7 @@ export function registerClientWsRoute(
       return;
     }
     const acceptedGeneration = maintenance?.currentGeneration() ?? 0;
+    const headerProtocol = isCurrentAttentionProtocol(req.headers as Record<string, unknown>);
     const query = req.query as { token?: string } | undefined;
     const authHeader = req.headers.authorization;
     const headerOrQueryToken =
@@ -598,7 +711,7 @@ export function registerClientWsRoute(
 
     let authInFlight = false;
 
-    const verifyAndActivate = (token: string) => {
+    const verifyAndActivate = (token: string, attentionProtocol = false) => {
       // 防重复发送首帧 auth 导致的异步重入重复注册
       if (authInFlight || authenticatedEntry) {
         return;
@@ -636,7 +749,7 @@ export function registerClientWsRoute(
             connectedPayload.watermarkSnapshotAt = watermark.watermarkSnapshotAt;
             connectedPayload.watermarkValidUntil = watermark.watermarkValidUntil;
           }
-          authenticatedEntry = clientHub.register(socket, user);
+          authenticatedEntry = clientHub.register(socket, user, attentionProtocol || headerProtocol);
           if (socket.readyState !== 1) return;
           socket.send(
             JSON.stringify({
@@ -655,17 +768,17 @@ export function registerClientWsRoute(
     socket.on('close', clearAuthTimer);
 
     socket.on('message', (raw) => {
-      let msg: { type?: string; token?: string };
+      let msg: { type?: string; token?: string; attentionProtocol?: unknown };
       try {
-        msg = JSON.parse(String(raw)) as { type?: string; token?: string };
+        msg = JSON.parse(String(raw)) as { type?: string; token?: string; attentionProtocol?: unknown };
       } catch {
         return;
       }
 
-      // 尚未鉴权时接收首帧 { type: 'auth', token }
+      // 尚未鉴权时接收首帧 { type: 'auth', token, attentionProtocol? }
       if (!authenticatedEntry) {
         if (msg.type === 'auth' && typeof msg.token === 'string' && msg.token) {
-          verifyAndActivate(msg.token);
+          verifyAndActivate(msg.token, msg.attentionProtocol === ATTENTION_CLIENT_PROTOCOL);
         } else {
           failAuthAndClose(
             new AppError({

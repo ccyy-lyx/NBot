@@ -36,6 +36,7 @@ import {
 import { isUnambiguousLogicalTemporalText } from './backupRestoreSql.js';
 import {
   advancePermissionGeneration,
+  computePermissionGeneration,
   issueAttentionWatermarkTx,
   readDataEpoch,
   recordEligibilityChangeTx,
@@ -43,6 +44,15 @@ import {
   type AttentionProtocolActor,
 } from './codeAttentionProtocol.js';
 import { CodeAttentionVisitsService, issueAttentionPageProofTx } from './codeAttentionVisits.js';
+import {
+  CodeAttentionCompatibilityService,
+  isCurrentAttentionProtocol,
+  isLegacyAttentionOwner,
+  LEGACY_SNAPSHOT_EVENT_LIMIT,
+  LEGACY_SNAPSHOT_GROUP_ITEM_LIMIT,
+  LEGACY_SNAPSHOT_GROUP_LIMIT,
+  type LegacySnapshotData,
+} from './codeAttentionCompatibility.js';
 
 const TITLES: Record<AttentionKind, string> = {
   approval: '待审批', question: '待回答', failed: '运行失败',
@@ -50,7 +60,13 @@ const TITLES: Record<AttentionKind, string> = {
 };
 type PendingKind = 'approval' | 'question';
 export type AttentionView = 'all' | 'pending' | 'recent' | 'ignored';
-export type AttentionChange = CodeAttentionChanged & { ownerId: string; dataEpoch?: string };
+export type AttentionChange = CodeAttentionChanged & {
+  ownerId: string;
+  dataEpoch?: string;
+  /** S21 连续更新内部元数据：只用于发布合并/观测，不进入线上帧。 */
+  committedAt?: string;
+  observedSourceVersion?: string;
+};
 type RevisionEvidence = {
   bornEventIds?: string[];
   visibleEventIds?: string[];
@@ -538,16 +554,20 @@ async function advanceRevisionNoBatch(
       combinedIds = [...new Set([...affectedIds, ...expiry.settledIds])];
     }
   }
-  const [row] = await tx.query<{ revision: string; data_epoch: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision)
+  const [row] = await tx.query<{ revision: string; data_epoch: string; committed_at: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision)
     VALUES ($1, 1) ON CONFLICT (owner_user_id) DO UPDATE SET
     revision = code_attention_owner_state.revision + 1, updated_at = NOW()
     RETURNING revision::text AS revision,
-      (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch`, [ownerId]);
+      (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch,
+      to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at`, [ownerId]);
   // 账号版本锁之后只写派生缓存/标脏与本事务已加锁来源的顺序证据，保证同事务提交时投影可追踪到该版本。
   await touchProjectionAfterWrite(tx, ownerId, row.revision, mergedHint);
   await applyRevisionEvidence(tx, ownerId, row.revision, row.data_epoch, evidence);
   const all = refetchAll || combinedIds.length > 100;
-  return { ownerId, revision: row.revision, affectedIds: all ? [] : combinedIds, refetchAll: all, dataEpoch: row.data_epoch };
+  return {
+    ownerId, revision: row.revision, affectedIds: all ? [] : combinedIds, refetchAll: all,
+    dataEpoch: row.data_epoch, committedAt: row.committed_at, observedSourceVersion: row.revision,
+  };
 }
 
 async function advanceRevision(
@@ -568,9 +588,12 @@ async function advanceRevision(
 
 export function publishAttentionChange(hub: Partial<Pick<ClientHub, 'sendCodeAttentionChanged'>>, change: AttentionChange | undefined): void {
   if (!change) return;
-  // ownerId 仅用于内部路由，不进入对外帧；dataEpoch 作为旧帧追加字段保留。
-  const { ownerId, ...payload } = change;
-  hub.sendCodeAttentionChanged?.(ownerId, payload);
+  // ownerId 仅用于内部路由；committedAt/observedSourceVersion 只用于服务端合并观测，不进入对外帧。
+  const { ownerId, committedAt, observedSourceVersion, ...payload } = change;
+  hub.sendCodeAttentionChanged?.(ownerId, payload, {
+    ...(committedAt ? { committedAt } : {}),
+    ...(observedSourceVersion ? { observedSourceVersion } : {}),
+  });
 }
 
 /** 来源入口持有会话锁。重复上报只能命中同一个来源键。 */
@@ -789,12 +812,21 @@ export function mergeAttentionChanges(...changes: Array<AttentionChange | undefi
   if (!last) return;
   const affectedIds = [...new Set(committed.flatMap((change) => change.affectedIds))];
   const refetchAll = affectedIds.length > 100 || committed.some((change) => change.refetchAll);
+  const committedTimes = committed.map((change) => change.committedAt).filter((value): value is string => Boolean(value));
+  const observedVersions = committed.map((change) => change.observedSourceVersion)
+    .filter((value): value is string => Boolean(value));
+  const observed = observedVersions.reduce(
+    (max, value) => (BigInt(value) > BigInt(max) ? value : max),
+    observedVersions[0] ?? last.revision
+  );
   return {
     ownerId: last.ownerId,
     revision: last.revision,
     refetchAll,
     affectedIds: refetchAll ? [] : affectedIds,
     ...(last.dataEpoch ? { dataEpoch: last.dataEpoch } : {}),
+    ...(committedTimes.length ? { committedAt: committedTimes[0] } : {}),
+    observedSourceVersion: observed,
   };
 }
 
@@ -1464,6 +1496,7 @@ export class CodeAttentionService {
   private reconcileCursor: string | null = null;
   private paused = false;
   readonly visits: CodeAttentionVisitsService;
+  readonly compat: CodeAttentionCompatibilityService;
 
   constructor(private readonly db: DbContext, private readonly hub: ClientHub,
     private readonly withSession: <T>(sessionId: string, work: () => Promise<T>) => Promise<T>) {
@@ -1485,10 +1518,33 @@ export class CodeAttentionService {
       },
       publishChange: (change) => publishAttentionChange(this.hub, change as AttentionChange | undefined),
     });
+    const driverHub = this.hub as unknown as {
+      isDeliveryOpen?: () => boolean;
+      sendLegacyAttentionCheckpoint?: (
+        ownerId: string,
+        payload: { revision: string; affectedIds: string[]; refetchAll: boolean; dataEpoch: string }
+      ) => void;
+      attachCompatibility?: (compat: CodeAttentionCompatibilityService) => void;
+    };
+    this.compat = new CodeAttentionCompatibilityService(
+      this.db,
+      {
+        isDeliveryOpen: () => driverHub.isDeliveryOpen?.() ?? true,
+        sendLegacyAttentionCheckpoint: (ownerId, payload) => {
+          driverHub.sendLegacyAttentionCheckpoint?.(ownerId, payload);
+        },
+      },
+      {
+        buildSnapshot: (ownerId) => this.buildLegacySnapshot(ownerId),
+        validateSnapshot: (ownerId, snapshot) => this.validateLegacySnapshot(ownerId, snapshot),
+      }
+    );
+    driverHub.attachCompatibility?.(this.compat);
   }
 
   async start(onError: () => void): Promise<void> {
     if (this.timer) return;
+    this.compat.start();
     await this.reconcile();
     // 先对账再强制重建全部主人投影（含无来源有效空投影），完成后才开放定时与读取。
     await this.db.withTransaction((tx) => initializeAttentionProjectionsTx(tx));
@@ -1505,12 +1561,14 @@ export class CodeAttentionService {
   /** 恢复前暂停定期对账并等待在途批次结束；恢复结束后再开放定时器。 */
   async pauseAndDrain(): Promise<void> {
     this.paused = true;
+    await this.compat.pauseAndDrain();
     await this.visits.pauseAndDrain();
     await this.sweep;
   }
 
   resumeAfterRestore(): void {
     this.paused = false;
+    this.compat.resumeAfterRestore();
     this.visits.resumeAfterRestore();
   }
 
@@ -1518,8 +1576,178 @@ export class CodeAttentionService {
     this.paused = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    await this.compat.close();
     await this.visits.closeService();
     await this.sweep;
+  }
+
+  /** 旧协议操作被保护版观察到后登记旧端模式（由路由在旧 read 固定 422 前调用）。 */
+  async markLegacyClient(ownerId: string): Promise<void> {
+    await this.compat.markLegacyClient(ownerId);
+  }
+
+  /** 仅当请求未声明当前协议能力且主人已登记旧端模式时走固定检查点；其余保持当前协议读。 */
+  async isLegacyClientRequest(ownerId: string, headers: Record<string, unknown> | undefined): Promise<boolean> {
+    if (isCurrentAttentionProtocol(headers)) return false;
+    return isLegacyAttentionOwner(this.db, ownerId);
+  }
+
+  async legacyList(
+    ownerId: string,
+    query: { view: 'all' | 'pending' | 'recent' | 'ignored'; sessionId?: string; limit: number; cursor?: string },
+    actor: AttentionProtocolActor
+  ) {
+    return this.compat.list(ownerId, query, actor);
+  }
+
+  async legacyCounts(ownerId: string, actor: AttentionProtocolActor) {
+    return this.compat.counts(ownerId, actor);
+  }
+
+  async legacyGroup(
+    ownerId: string,
+    id: string,
+    query: { revision: string; limit: number; cursor?: string },
+    actor: AttentionProtocolActor
+  ) {
+    return this.compat.group(ownerId, id, query, actor);
+  }
+
+  /** 构建旧端有界受权快照：仅公开 DTO 与版本/计数/上下文，不含内部来源键与命令正文。 */
+  private async buildLegacySnapshot(ownerId: string): Promise<LegacySnapshotData> {
+    return this.withFreshSnapshot(ownerId, async (tx, ctx): Promise<LegacySnapshotData> => {
+      const { state, meta } = ctx;
+      const counts = await ownerCounts(tx, ownerId, state.quiet, meta.recentUnreadCount, ctx.nowText);
+      const pendingPage = await queryEventPage(tx, ownerId, {
+        kind: 'pending', limit: LEGACY_SNAPSHOT_EVENT_LIMIT, nowText: ctx.nowText,
+      });
+      const pendingRows = pendingPage.rows.slice(0, LEGACY_SNAPSHOT_EVENT_LIMIT);
+      const ignoredPage = await queryEventPage(tx, ownerId, {
+        kind: 'ignored', limit: LEGACY_SNAPSHOT_EVENT_LIMIT, nowText: ctx.nowText,
+      });
+      const ignoredRows = ignoredPage.rows.slice(0, LEGACY_SNAPSHOT_EVENT_LIMIT);
+      let recent: CodeAttentionListDto['recent'] = [];
+      let recentTruncated = false;
+      let recentItemsTruncated = false;
+      if (!state.quiet) {
+        const groupPage = await queryCachedGroups(tx, ownerId, {
+          generation: meta.generation, limit: LEGACY_SNAPSHOT_GROUP_LIMIT,
+        });
+        const groups = groupPage.groups.slice(0, LEGACY_SNAPSHOT_GROUP_LIMIT);
+        recentTruncated = groupPage.hasMore;
+        const itemRows = await queryCachedGroupPreviews(
+          tx, ownerId, groups, LEGACY_SNAPSHOT_GROUP_ITEM_LIMIT, ctx.nowText
+        );
+        const itemsByGroup = this.groupPreviewMap(itemRows);
+        recent = groups.map((group) => {
+          const rows = (itemsByGroup.get(group.id) ?? []).slice(0, LEGACY_SNAPSHOT_GROUP_ITEM_LIMIT);
+          const items = rows.map(asDto);
+          if (Number(group.source_count) > rows.length) recentItemsTruncated = true;
+          return {
+            id: group.id,
+            sessionId: group.code_session_id,
+            kind: group.kind,
+            firstAt: attentionClientTimestamp(group.first_at_text),
+            lastAt: attentionClientTimestamp(group.last_at_text),
+            sourceCount: Number(group.source_count),
+            unreadCount: Number(group.unread_count),
+            items,
+            cursor: null,
+          };
+        });
+      }
+      const dataEpoch = await readDataEpoch(tx);
+      const [ownerPerm] = await tx.query<{ token_version: number; permission_base: string }>(
+        `SELECT u.token_version, p.generation::text AS permission_base
+           FROM users u CROSS JOIN code_attention_permission_state p
+          WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'`,
+        [ownerId]
+      );
+      if (!ownerPerm) throw rebuildProjectionError();
+      return {
+        v: 1,
+        revision: state.revision,
+        quiet: state.quiet,
+        counts,
+        pending: pendingRows.map(asDto),
+        recent,
+        ignored: ignoredRows.map(asDto),
+        dataEpoch,
+        permissionGeneration: computePermissionGeneration(ownerPerm.permission_base, ownerPerm.token_version),
+        capturedAt: ctx.nowText,
+        truncated: {
+          pending: pendingPage.hasMore,
+          ignored: ignoredPage.hasMore,
+          recent: recentTruncated,
+          recentItems: recentItemsTruncated,
+        },
+      };
+    });
+  }
+
+  /** 每次旧端读取独立核验授权、归档截止、到期与来源资格；失效立即废弃检查点并重建。 */
+  private async validateLegacySnapshot(ownerId: string, snapshot: LegacySnapshotData): Promise<boolean> {
+    try {
+      const [control] = await this.db.query<{
+        data_epoch: string; permission_base: string; token_version: number; role: string; status: string;
+        quiet: boolean | null; expiry_due: boolean | null; now_text: string;
+      }>(
+        `WITH now AS (SELECT clock_timestamp() AS ts)
+         SELECT (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch,
+           (SELECT generation::text FROM code_attention_permission_state WHERE singleton) AS permission_base,
+           u.token_version, u.role, u.status,
+           (SELECT quiet FROM code_attention_owner_state WHERE owner_user_id = u.id) AS quiet,
+           (SELECT valid_until IS NOT NULL AND valid_until <= (SELECT ts FROM now)
+              FROM code_attention_group_cache_meta WHERE owner_user_id = u.id) AS expiry_due,
+           to_char((SELECT ts FROM now) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS now_text
+         FROM users u WHERE u.id = $1`,
+        [ownerId]
+      );
+      if (!control || control.role !== 'owner' || control.status !== 'active') return false;
+      if (control.data_epoch !== snapshot.dataEpoch) return false;
+      if (computePermissionGeneration(control.permission_base, control.token_version) !== snapshot.permissionGeneration) {
+        return false;
+      }
+      if (Boolean(control.quiet) !== snapshot.quiet) return false;
+      if (control.expiry_due) return false;
+
+      const eventIds = [...new Set([
+        ...snapshot.pending.map((item) => item.id),
+        ...snapshot.ignored.map((item) => item.id),
+        ...snapshot.recent.flatMap((group) => group.items.map((item) => item.id)),
+      ])];
+      const sessionIds = [...new Set([
+        ...snapshot.pending.map((item) => item.sessionId),
+        ...snapshot.ignored.map((item) => item.sessionId),
+        ...snapshot.recent.map((group) => group.sessionId),
+      ])];
+      if (sessionIds.length) {
+        const [sessions] = await this.db.query<{ count: number }>(
+          `SELECT COUNT(*)::int AS count FROM code_sessions s
+             JOIN authorized_projects p ON p.id = s.project_id
+            WHERE s.id = ANY($1::uuid[]) AND s.archived_at IS NULL`,
+          [sessionIds]
+        );
+        if (Number(sessions?.count ?? 0) !== sessionIds.length) return false;
+      }
+      if (eventIds.length) {
+        const [events] = await this.db.query<{ count: number }>(
+          `SELECT COUNT(DISTINCT e.id)::int AS count
+             FROM code_attention_events e
+             JOIN code_sessions s ON s.id = e.code_session_id
+             JOIN authorized_projects p ON p.id = s.project_id
+             LEFT JOIN code_approvals a ON e.kind = 'approval' AND a.id = e.source_id AND a.code_session_id = s.id
+             LEFT JOIN code_questions q ON e.kind = 'question' AND q.id = e.source_id AND q.code_session_id = s.id
+            WHERE e.owner_user_id = $1 AND e.id = ANY($2::uuid[])
+              AND ${VISIBLE} AND ${activeSql('$3')} AND e.settled_at IS NULL`,
+          [ownerId, eventIds, control.now_text]
+        );
+        if (Number(events?.count ?? 0) !== eventIds.length) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private withSessions<T>(sessionIds: string[], work: () => Promise<T>): Promise<T> {

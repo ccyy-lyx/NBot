@@ -110,17 +110,35 @@ async function startMemoryWebDav() {
   };
 }
 
-async function setupOwner(bundle: Awaited<ReturnType<typeof createApp>>, label = 's11'): Promise<{ token: string; userId: string }> {
+async function setupOwner(
+  bundle: Awaited<ReturnType<typeof createApp>>, label = 's11'
+): Promise<{ token: string; userId: string; username: string }> {
   const res = await bundle.app.inject({
     method: 'POST',
     url: '/api/v1/auth/setup-owner',
     payload: { username: `owner_${label}_${randomUUID().slice(0, 6)}`, displayName: '主人', password: 'Password#2026' },
   });
   expect(res.statusCode).toBe(201);
-  return { token: res.json().data.accessToken as string, userId: res.json().data.user.id as string };
+  return {
+    token: res.json().data.accessToken as string,
+    userId: res.json().data.user.id as string,
+    username: res.json().data.user.username as string,
+  };
 }
 
-async function addFamily(bundle: Awaited<ReturnType<typeof createApp>>, ownerToken: string, label = 'family'): Promise<{ token: string; userId: string }> {
+async function loginToken(
+  bundle: Awaited<ReturnType<typeof createApp>>, username: string, password: string
+): Promise<string> {
+  const res = await bundle.app.inject({
+    method: 'POST', url: '/api/v1/auth/login', payload: { username, password },
+  });
+  expect(res.statusCode, res.body).toBe(200);
+  return res.json().data.accessToken as string;
+}
+
+async function addFamily(
+  bundle: Awaited<ReturnType<typeof createApp>>, ownerToken: string, label = 'family'
+): Promise<{ token: string; userId: string; username: string }> {
   const invite = await bundle.app.inject({
     method: 'POST',
     url: '/api/v1/family/invites',
@@ -128,19 +146,24 @@ async function addFamily(bundle: Awaited<ReturnType<typeof createApp>>, ownerTok
     payload: { expiresHours: 24, maxUses: 1 },
   });
   expect(invite.statusCode).toBe(201);
+  const username = `${label}_${randomUUID().slice(0, 6)}`;
   const joined = await bundle.app.inject({
     method: 'POST',
     url: '/api/v1/auth/join-invite',
     payload: {
       inviteCode: invite.json().data.code,
-      username: `${label}_${randomUUID().slice(0, 6)}`,
+      username,
       displayName: '家人',
       password: 'Family#2026',
       deviceType: 'web',
     },
   });
   expect(joined.statusCode).toBe(201);
-  return { token: joined.json().data.accessToken as string, userId: joined.json().data.user.id as string };
+  return {
+    token: joined.json().data.accessToken as string,
+    userId: joined.json().data.user.id as string,
+    username,
+  };
 }
 
 async function configureWebDav(bundle: Awaited<ReturnType<typeof createApp>>, endpoint: string, prefix: string): Promise<void> {
@@ -369,6 +392,9 @@ describe('S11 恢复维护门、专用连接与提交凭证', () => {
       expect(restoreRes.json().data.run.errorDetail).toBeNull();
       expect(restoreRes.json().data.run.sha256Hex).toBe(backup.sha256Hex);
       expect(restoreRes.json().data.run.sizeBytes).toBe(backup.sizeBytes);
+      // S21：恢复推进数据代且吊销旧会话；主人与家人通过原显式登录入口取得当前代凭据。
+      owner.token = await loginToken(bundle, owner.username, 'Password#2026');
+      family.token = await loginToken(bundle, family.username, 'Family#2026');
 
       // 旧实时连接被维护门关闭且不再收到旧回调帧。
       await waitFor(() => ownerWs.ws.readyState === WebSocket.CLOSED);
@@ -511,6 +537,7 @@ describe('S11 恢复维护门、专用连接与提交凭证', () => {
       app1 = null;
 
       app2 = await createApp(baseAppOptions(databaseUrl));
+      owner.token = await loginToken(app2, owner.username, 'Password#2026');
       const runs2 = await app2.app.inject({
         method: 'GET', url: '/api/v1/backups/runs', headers: { authorization: `Bearer ${owner.token}` },
       });
@@ -725,6 +752,8 @@ describe('S11 恢复维护门、专用连接与提交凭证', () => {
         expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([{ id: draftId }]);
         expect(await bundle.dbContext.query('SELECT content FROM chat_messages WHERE conversation_id = $1 AND sender_type = $2', [convId, 'user']))
           .toEqual([{ content: 'keep-current' }]);
+        // S21：进入维护即推进数据代，旧令牌失效；重新显式登录取得当前代凭据后核对失败记录。
+        owner.token = await loginToken(bundle, owner.username, 'Password#2026');
         const runs = await bundle.app.inject({
           method: 'GET', url: '/api/v1/backups/runs', headers: { authorization: `Bearer ${owner.token}` },
         });
@@ -934,9 +963,9 @@ describe('S11 恢复维护门、专用连接与提交凭证', () => {
       expect(rawRow[0]?.sha256_hex).toBe(backup.sha256Hex);
       await app1.close();
 
-      // 重启时控制连接可用：启动核验确认保存、清除标记，再开放业务。
+      // 重启时控制连接可用：启动核验确认保存、清除标记，再开放业务；恢复已推进数据代需重新登录。
       app2 = await createApp(baseAppOptions(dbUrl));
-      const token = owner.token;
+      const token = await loginToken(app2, owner.username, 'Password#2026');
       const runsAfter = await app2.app.inject({
         method: 'GET', url: '/api/v1/backups/runs', headers: { authorization: `Bearer ${token}` },
       });
@@ -1003,6 +1032,7 @@ describe('S11 恢复维护门、专用连接与提交凭证', () => {
       expect(await app1.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([{ id: draftId }]);
       expect(await app1.dbContext.query('SELECT content FROM chat_messages WHERE conversation_id = $1 AND sender_type = $2', [convId, 'user']))
         .toEqual([{ content: 'rollback-current' }]);
+      owner.token = await loginToken(app1, owner.username, 'Password#2026');
       expect((await app1.app.inject({
         method: 'GET', url: '/api/v1/memories?tier=shared', headers: { authorization: `Bearer ${owner.token}` },
       })).statusCode).toBe(200);
@@ -1018,7 +1048,7 @@ describe('S11 恢复维护门、专用连接与提交凭证', () => {
       await app1.close();
 
       app2 = await createApp(baseAppOptions(dbUrl));
-      const token = owner.token;
+      const token = await loginToken(app2, owner.username, 'Password#2026');
       const runsAfterRestart = await app2.app.inject({
         method: 'GET', url: '/api/v1/backups/runs', headers: { authorization: `Bearer ${token}` },
       });

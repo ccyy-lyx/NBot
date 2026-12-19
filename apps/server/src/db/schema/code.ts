@@ -161,6 +161,26 @@ export const codeSessionContextCache = pgTable('code_session_context_cache', {
   check('code_session_context_cache_check', sql`(${table.lastScannedAt} IS NULL) = (${table.snapshot} IS NULL)`),
 ]);
 
+/** 0057：S21 旧端兼容模式标记与固定检查点；派生缓存，不进入备份并在恢复时清空。 */
+export const codeAttentionLegacyCheckpoints = pgTable('code_attention_legacy_checkpoints', {
+  ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  dataEpoch: uuid('data_epoch').notNull(),
+  legacyMode: boolean('legacy_mode').notNull().default(false),
+  revision: bigint('revision', { mode: 'bigint' }).notNull().default(0n),
+  publishedAt: timestamp('published_at', { withTimezone: true }).notNull().defaultNow(),
+  validUntil: timestamp('valid_until', { withTimezone: true }).notNull().defaultNow(),
+  snapshot: jsonb('snapshot'),
+  snapshotDigest: varchar('snapshot_digest', { length: 64 }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  primaryKey({ columns: [table.ownerUserId, table.dataEpoch] }),
+  check('code_attention_legacy_checkpoints_snapshot_check', sql`(${table.snapshot} IS NULL AND ${table.snapshotDigest} IS NULL)
+    OR (${table.snapshot} IS NOT NULL AND ${table.snapshotDigest} IS NOT NULL
+      AND ${table.snapshotDigest} ~ '^[0-9a-f]{64}$')`),
+  check('code_attention_legacy_checkpoints_window_check', sql`${table.snapshot} IS NULL OR ${table.validUntil} > ${table.publishedAt}`),
+  index('idx_attention_legacy_checkpoints_epoch').on(table.dataEpoch, table.ownerUserId),
+]);
+
 export const codeAttentionMeta = pgTable('code_attention_meta', {
   singleton: boolean('singleton').primaryKey(),
   forwardFrom: timestamp('forward_from', { withTimezone: true }).notNull().defaultNow(),

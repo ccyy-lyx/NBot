@@ -43,6 +43,7 @@ import {
   advanceAttentionRevisionsAfterRestore,
   reconcileAttentionForRestore,
 } from './codeAttention.js';
+import { advanceDataEpochForRestore } from './codeAttentionProtocol.js';
 import {
   readProjectionGenerationMap,
   rebuildAttentionProjectionsForRestoreTx,
@@ -163,6 +164,10 @@ const VISIT_DERIVED_TABLES = [
   'code_attention_visits',
 ] as const;
 
+/** S21 旧端检查点表：派生缓存，不进入备份并在恢复事务内清空重建。 */
+const LEGACY_CHECKPOINT_TABLES = ['code_attention_legacy_checkpoints'] as const;
+const DERIVED_RESTORE_TABLES = [...VISIT_DERIVED_TABLES, ...LEGACY_CHECKPOINT_TABLES] as const;
+
 /** 兼容旧版 0056 归档缺少跨实例队列租约列：恢复后在同一事务内幂等补齐，派生列不携带归档数据。 */
 async function ensureVisitQueueSchemaTx(tx: DbTx): Promise<void> {
   const [present] = await tx.query<{ present: string | null }>(
@@ -188,7 +193,7 @@ async function ensureVisitQueueSchemaTx(tx: DbTx): Promise<void> {
 
 /** 0049 及更早的原生归档不包含这些新版新增表；恢复前按依赖逆序逐表精确处理。 */
 const RESTORE_COMPAT_DROP_TABLES = [
-  ...VISIT_DERIVED_TABLES,
+  ...DERIVED_RESTORE_TABLES,
   'code_attention_recent_groups',
   'code_attention_group_cache_meta',
   'chat_pdf_drafts',
@@ -1381,6 +1386,9 @@ export class BackupService {
       if (remainingPerfMs() <= 0) {
         throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
       }
+      // S21：确认进入维护且已排空后，下一数据代先独立提交建立，再开始替换业务数据；
+      // 之后无论恢复成功或回滚，业务均以新代开放，旧代令牌/刷新/检查点/访问都不能在新代重放。
+      await advanceDataEpochForRestore(this.dbContext);
       marker = buildRestorePendingMarker(digest, sizeBytes);
 
       // 5. 专用连接事务 / PGlite 单引擎事务。
@@ -1945,7 +1953,7 @@ export class BackupService {
       'chat_pdf_drafts',
       'code_attention_recent_groups',
       'code_attention_group_cache_meta',
-      ...VISIT_DERIVED_TABLES,
+      ...DERIVED_RESTORE_TABLES,
       ...RESTORE_CONTROL_TABLES,
     ]);
     for (const key of Object.keys(tables)) {
@@ -2141,8 +2149,8 @@ export class BackupService {
         archive.archive.deleteSync();
       }
       this.diagnostics.stage = 'migrate';
-      // S20 旧应用回退后生成的归档可能夹带临时访问派生行；回放后在同一恢复事务内清空，绝不保留。
-      for (const table of VISIT_DERIVED_TABLES) {
+      // S20/S21 旧应用回退后生成的归档可能夹带临时访问/检查点派生行；回放后在同一恢复事务内清空，绝不保留。
+      for (const table of DERIVED_RESTORE_TABLES) {
         const present = await tx.query<{ present: string | null }>(
           `SELECT to_regclass('public.${table}')::text AS present`
         );
@@ -2180,7 +2188,7 @@ export class BackupService {
       // 3b. 逻辑分支：先清派生分组/整理状态、PDF 草稿和权威表，再按既有外键顺序替换权威行。
       this.diagnostics.stage = 'logical';
       const derivedTables = [
-        'code_attention_recent_groups', 'code_attention_group_cache_meta', ...VISIT_DERIVED_TABLES,
+        'code_attention_recent_groups', 'code_attention_group_cache_meta', ...DERIVED_RESTORE_TABLES,
       ];
       for (const table of derivedTables) {
         const present = await tx.query<{ present: string | null }>(
@@ -2249,7 +2257,7 @@ export class BackupService {
     if (Number(draftCount?.count ?? 0) !== 0) {
       throw new RestoreStageError('validate', 'RESTORE_DRAFT_CLEANUP_FAILED');
     }
-    for (const derived of ['code_attention_recent_groups', 'code_attention_group_cache_meta', ...VISIT_DERIVED_TABLES]) {
+    for (const derived of ['code_attention_recent_groups', 'code_attention_group_cache_meta', ...DERIVED_RESTORE_TABLES]) {
       const present = await tx.query<{ present: string | null }>(
         `SELECT to_regclass('public.${derived}')::text AS present`
       );
@@ -2263,7 +2271,11 @@ export class BackupService {
       }
     }
 
-    // 6. 先对账权威收件箱来源，再推进账号版本到替换前与归档较大值 + 1，最后同事务重建全部分组投影。
+    // 6. 旧代登录凭据回收：备份回放保留的 refresh_hash/SID 不得恢复新代权限，所有仍活跃会话标记吊销，
+    //    必须通过原显式登录入口建立当前代新登录；随后先对账权威收件箱来源，再推进账号版本并重建全部投影。
+    await tx.query(
+      `UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, NOW()) WHERE revoked_at IS NULL`
+    );
     await tx.query(
       `INSERT INTO code_attention_meta (singleton) VALUES (TRUE)
        ON CONFLICT (singleton) DO NOTHING`
@@ -2335,7 +2347,7 @@ export class BackupService {
       'chat_pdf_drafts',
       'code_attention_group_cache_meta',
       'code_attention_recent_groups',
-      ...VISIT_DERIVED_TABLES,
+      ...DERIVED_RESTORE_TABLES,
       '_nbot_migrations',
       'backup_configs',
       'backup_runs',
@@ -2385,6 +2397,8 @@ export class BackupService {
         'eligibility_changed_revision', 'eligibility_outcome']],
       ['code_attention_visit_batches', ['visit_id', 'batch_no', 'state', 'commit_token_hash',
         'permit_expires_at', 'result_revision', 'result_summary']],
+      ['code_attention_legacy_checkpoints', ['owner_user_id', 'data_epoch', 'legacy_mode', 'revision',
+        'published_at', 'valid_until', 'snapshot', 'snapshot_digest', 'updated_at']],
       ['code_sessions', ['attention_archived_through_at', 'attention_resolved_through_seq',
         'attention_resolved_through_at', 'context_session_exclusions', 'context_prefs_revision']],
       ['code_session_context_cache', ['code_session_id', 'scope_key', 'settings_key',
@@ -2407,7 +2421,8 @@ export class BackupService {
       'idx_attention_active', 'idx_attention_active_session', 'idx_attention_session',
       'idx_attention_recent_source', 'idx_attention_pending_owner', 'idx_attention_ignored_owner',
       'idx_attention_groups_recent', 'idx_attention_groups_session_recent',
-      'idx_attention_groups_search', 'idx_context_worker', RESTORE_REQUEST_IDENTITY_INDEX,
+      'idx_attention_groups_search', 'idx_attention_legacy_checkpoints_epoch',
+      'idx_context_worker', RESTORE_REQUEST_IDENTITY_INDEX,
     ];
     const indexRows = await tx.query<{ indexname: string }>(
       `SELECT indexname FROM pg_indexes
@@ -2436,6 +2451,9 @@ export class BackupService {
       ['backup_restore_data_epoch', 'c', 2],
       ['code_attention_permission_state', 'p', 1],
       ['code_attention_permission_state', 'c', 2],
+      ['code_attention_legacy_checkpoints', 'p', 1],
+      ['code_attention_legacy_checkpoints', 'f', 1],
+      ['code_attention_legacy_checkpoints', 'c', 3],
     ];
     for (const [table, contype, minimum] of constraintChecks) {
       const [row] = await tx.query<{ count: number }>(
@@ -2477,7 +2495,7 @@ export class BackupService {
         '--exclude-table-data=public.chat_pdf_drafts',
         '--exclude-table-data=public.code_attention_group_cache_meta',
         '--exclude-table-data=public.code_attention_recent_groups',
-        ...VISIT_DERIVED_TABLES.map((table) => `--exclude-table-data=public.${table}`),
+        ...DERIVED_RESTORE_TABLES.map((table) => `--exclude-table-data=public.${table}`),
         sanitizedUrl,
       ],
       {

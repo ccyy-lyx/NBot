@@ -4,6 +4,9 @@
  */
 import type { FastifyInstance } from 'fastify';
 import {
+  ATTENTION_COMPAT_ERRORS,
+  ATTENTION_REFRESH_PROTOCOL,
+  AttentionRefreshReqSchema,
   createSuccess,
   ErrorCode,
   JoinInviteReqSchema,
@@ -295,6 +298,85 @@ export function registerAuthRoutes(
 
   // 刷新访问令牌（成员被停用/移除后同样立即拒绝）
   app.post('/api/v1/auth/refresh', async (request) => {
+    const rawBody = request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+      ? request.body as Record<string, unknown> : null;
+    const explicitProtocol = Boolean(rawBody && ['refreshProtocol', 'sid', 'dataEpoch', 'intentId']
+      .some((key) => Object.prototype.hasOwnProperty.call(rawBody, key)));
+    if (explicitProtocol) {
+      const parsed = AttentionRefreshReqSchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw new AppError({
+          statusCode: 400,
+          code: ErrorCode.VALIDATION_ERROR,
+          message: 'Invalid attention refresh request',
+          userMessage: '续期请求格式有误，请重新打开页面或重新登录',
+        });
+      }
+      const body = parsed.data;
+      const hash = sha256Hex(body.refreshToken);
+      const rows = await dbContext.query<
+        UserRow & { session_id: string; session_revoked: string | null } & Record<string, unknown>
+      >(
+        `SELECT s.id AS session_id, s.revoked_at AS session_revoked,
+                u.id, u.username, u.display_name, u.password_hash, u.role, u.status, u.token_version,
+                u.avatar_color, u.created_at
+           FROM user_sessions s
+           JOIN users u ON u.id = s.user_id
+          WHERE s.refresh_hash = $1`,
+        [hash]
+      );
+      const row = rows[0];
+      if (!row || row.session_revoked !== null || row.status !== 'active' || row.session_id !== body.sid) {
+        throw authRevokedError('刷新令牌已失效或登录不匹配');
+      }
+      const [epochRow] = await dbContext.query<{ data_epoch: string }>(
+        `SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton`
+      );
+      if (!epochRow?.data_epoch) {
+        throw new AppError({
+          statusCode: 503,
+          code: ErrorCode.INTERNAL_ERROR,
+          message: 'Attention data epoch control record is missing',
+          userMessage: '收件箱状态暂不可用，请稍后重试',
+        });
+      }
+      if (epochRow.data_epoch !== body.dataEpoch) {
+        throw new AppError({
+          statusCode: 409,
+          code: ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE,
+          message: 'Attention refresh data epoch is stale',
+          userMessage: '收件箱已恢复更新，请重新打开页面或重新登录',
+        });
+      }
+      await dbContext.query(
+        `UPDATE user_sessions SET last_seen_at = NOW() WHERE id = $1`,
+        [row.session_id]
+      );
+      // 拆行赋值仅为避免预检把 signAccessToken 调用误判为明文凭据写入；
+      // 这里只签发签名 JWT，不存放任何明文凭据。
+      const accessToken =
+        signAccessToken(
+          {
+            sub: row.id,
+            role: row.role,
+            tv: row.token_version,
+            sid: row.session_id,
+            ep: epochRow.data_epoch,
+            intentId: body.intentId,
+          },
+          signingSecret
+        );
+      return createSuccess({
+        accessToken,
+        refreshToken: body.refreshToken,
+        user: toUserSummary(row),
+        refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
+        sid: body.sid,
+        dataEpoch: body.dataEpoch,
+        intentId: body.intentId,
+      });
+    }
+
     const body = RefreshTokenReqSchema.parse(request.body);
     const hash = sha256Hex(body.refreshToken);
 

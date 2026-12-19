@@ -42,6 +42,18 @@ async function currentTestDataEpoch(db: DbContext): Promise<string> {
   return row!.data_epoch;
 }
 
+/** S21 起恢复先推进数据代：旧访问令牌按契约失效，后续 HTTP/WS 验证必须用当前代新登录或新签名令牌。 */
+async function loginAuth(
+  bundle: Awaited<ReturnType<typeof createApp>>,
+  username: string,
+  password: string
+): Promise<{ token: string; auth: { authorization: string } }> {
+  const res = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username, password } });
+  expect(res.statusCode, res.body).toBe(200);
+  const token = res.json().data.accessToken as string;
+  return { token, auth: { authorization: `Bearer ${token}` } };
+}
+
 function createBackupService(
   dbContext: DbContext,
   databaseUrl: string,
@@ -399,7 +411,7 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
           password: 'Password#2026',
         },
       });
-      const ownerToken: string = ownerRes.json().data.accessToken;
+      let ownerToken: string = ownerRes.json().data.accessToken;
 
       const invRes = await bundle.app.inject({
         method: 'POST',
@@ -418,7 +430,7 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
           deviceType: 'android',
         },
       });
-      const partnerToken: string = partnerRes.json().data.accessToken;
+      let partnerToken: string = partnerRes.json().data.accessToken;
 
       ownerWs = await connectWsCollector(wsBase, ownerToken);
       partnerWs = await connectWsCollector(wsBase, partnerToken);
@@ -625,6 +637,9 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       expect(okRestoreRes.statusCode).toBe(200);
       expect(okRestoreRes.json().data.run.status).toBe('success');
       expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([]);
+      // S21：恢复推进数据代后旧令牌失效；主人与家人均通过原显式登录入口重新取得当前代凭据。
+      ownerToken = (await loginAuth(bundle, 'owner_s12', 'Password#2026')).token;
+      partnerToken = (await loginAuth(bundle, 'partner', 'Family#2026')).token;
 
       const memRestored = await bundle.app.inject({
         method: 'GET',
@@ -738,8 +753,9 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       enableBackupScheduler: false,
     });
     try {
+      const ownerPassword = `Test-${randomUUID()}`;
       const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
-        payload: { username: 'b4_owner', displayName: 'B4', password: `Test-${randomUUID()}` } });
+        payload: { username: 'b4_owner', displayName: 'B4', password: ownerPassword } });
       expect(setup.statusCode).toBe(201);
       const token = setup.json().data.accessToken as string;
       const ownerId = setup.json().data.user.id as string;
@@ -849,6 +865,7 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
         'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [ownerId]);
       const restored = await bundle.backupService.restoreBackup(run.objectKey!);
       expect(restored.status).toBe('success');
+      auth.authorization = (await loginAuth(bundle, 'b4_owner', ownerPassword)).auth.authorization;
       const staleList = await bundle.app.inject({
         url: `/api/v1/code/attention?view=recent&limit=1&cursor=${encodeURIComponent(oldListCursor)}`, headers: auth });
       expect(staleList.statusCode).toBe(409);
@@ -913,11 +930,11 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       enableBackupScheduler: false,
     });
     try {
+      const ownerPassword = `Test-${randomUUID()}`;
       const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
-        payload: { username: 'legacy_owner', displayName: 'Legacy', password: `Test-${randomUUID()}` } });
+        payload: { username: 'legacy_owner', displayName: 'Legacy', password: ownerPassword } });
       expect(setup.statusCode).toBe(201);
       const ownerId = setup.json().data.user.id as string;
-      const token = setup.json().data.accessToken as string;
       const [node] = await bundle.dbContext.query<{ id: string }>(
         "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('legacy-node','local','win32') RETURNING id");
       const [project] = await bundle.dbContext.query<{ id: string }>(
@@ -1035,9 +1052,10 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
       await expect(restore(bad.tables!)).rejects.toThrow();
       expect(await snapshotBusinessDb(bundle.dbContext)).toEqual(before);
 
-      // 通过 HTTP 再确认接口可见的收件箱与元数据一致。
+      // 通过 HTTP 再确认接口可见的收件箱与元数据一致；恢复（含失败回滚）已推进数据代，需重新登录。
+      const currentAuth = await loginAuth(bundle, 'legacy_owner', ownerPassword);
       expect((await bundle.app.inject({ url: '/api/v1/code/attention',
-        headers: { authorization: `Bearer ${token}` } })).statusCode).toBe(200);
+        headers: currentAuth.auth })).statusCode).toBe(200);
     } finally {
       await bundle.close();
     }
@@ -1103,11 +1121,12 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         const ids = await seedPostgresBase(db, '0049-history');
         const archive = await exportArchive(db, url);
 
-        // 同一数据库升级到 0056 并写入“现库新数据”和一份临时草稿（允许同批应用后续合法迁移）。
-        expect((await db.runMigrations()).slice(-7)).toEqual([
+        // 同一数据库升级到 0057 并写入“现库新数据”和一份临时草稿（允许同批应用后续合法迁移）。
+        expect((await db.runMigrations()).slice(-8)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
           '0053_backup_restore_request_identity.sql', '0054_code_attention_groups.sql',
           '0055_code_attention_order_epoch.sql', '0056_code_attention_visits.sql',
+          '0057_code_attention_compat.sql',
         ]);
         await db.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
           VALUES ($1, 'user', 'current-only-0052')`, [ids.conversationId]);
@@ -1128,27 +1147,28 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
           'code_attention_owner_state', 'code_attention_group_cache_meta', 'code_attention_recent_groups',
           'code_attention_visits', 'code_attention_visit_k_chunks', 'code_attention_visit_k_items',
           'code_attention_visit_history_refs', 'code_attention_visit_candidates',
-          'code_attention_visit_batches',
+          'code_attention_visit_batches', 'code_attention_legacy_checkpoints',
           'code_session_context_cache', 'backup_restore_data_epoch', 'code_attention_permission_state'];
         expect(await db.query(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'
-          AND tablename = ANY($1::text[]) ORDER BY tablename`, [newTables])).toHaveLength(15);
+          AND tablename = ANY($1::text[]) ORDER BY tablename`, [newTables])).toHaveLength(16);
         expect(await db.query(`SELECT indexname FROM pg_indexes WHERE schemaname = 'public'
           AND indexname = ANY($1::text[]) ORDER BY indexname`,
         [['idx_chat_pdf_expiry', 'idx_chat_pdf_scope', 'uq_chat_pdf_bound', 'idx_attention_active',
           'idx_attention_active_session', 'idx_attention_session', 'idx_attention_recent_source',
           'idx_attention_pending_owner', 'idx_attention_ignored_owner',
           'idx_attention_groups_recent', 'idx_attention_groups_session_recent', 'idx_attention_groups_search',
-          'idx_context_worker']])).toHaveLength(13);
+          'idx_attention_legacy_checkpoints_epoch', 'idx_context_worker']])).toHaveLength(14);
         expect(await db.query(`SELECT count(*)::int AS count FROM pg_constraint
           WHERE conrelid = 'public.chat_pdf_drafts'::regclass AND contype = 'f'
             AND pg_get_constraintdef(oid) LIKE '%REFERENCES chat_messages%'`)).toEqual([{ count: 1 }]);
         expect(await db.query(`SELECT count(*)::int AS count FROM code_attention_meta`)).toEqual([{ count: 1 }]);
         const migrations = await db.query<{ filename: string }>(
           'SELECT filename FROM _nbot_migrations ORDER BY filename');
-        expect(migrations.slice(-7).map((row) => row.filename)).toEqual([
+        expect(migrations.slice(-8).map((row) => row.filename)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
           '0053_backup_restore_request_identity.sql', '0054_code_attention_groups.sql',
           '0055_code_attention_order_epoch.sql', '0056_code_attention_visits.sql',
+          '0057_code_attention_compat.sql',
         ]);
         expect(await db.runMigrations()).toEqual([]);
       } finally {
@@ -1454,6 +1474,16 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
           requestId, owner: { sub: ownerId, tokenVersion: 1 },
         });
         expect(restored.status).toBe('success');
+        // S21：恢复吊销归档保留的活跃会话；测试以新会话执行恢复后当前代令牌验证。
+        const [refreshedSidRow] = await targetDb.query<{ id: string }>(
+          `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
+           VALUES ($1, 'web', 's13-post-restore', $2) RETURNING id::text AS id`,
+          [ownerId, `post-restore-${randomUUID()}`]
+        );
+        const refreshedOwnerToken = signAccessToken({
+          sub: ownerId, role: 'owner', tv: 1, sid: refreshedSidRow!.id, ep: await currentTestDataEpoch(targetDb),
+        }, cursorJwtSecret);
+        ownerAuth.authorization = `Bearer ${refreshedOwnerToken}`;
         const staleList = await targetBundle.app.inject({
           method: 'GET', url: `/api/v1/code/attention?view=recent&limit=1&cursor=${encodeURIComponent(oldListCursor)}`,
           headers: ownerAuth,
@@ -1751,8 +1781,9 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
     let workerWs: WebSocket | null = null;
     try {
       const address = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
+      const ownerPassword = `Test-${randomUUID()}`;
       const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
-        payload: { username: 'g2_owner', displayName: 'G2', password: `Test-${randomUUID()}` } });
+        payload: { username: 'g2_owner', displayName: 'G2', password: ownerPassword } });
       expect(setup.statusCode).toBe(201);
       const token = setup.json().data.accessToken as string;
       const ownerId = setup.json().data.user.id as string;
@@ -1806,6 +1837,7 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       await bundle.dbContext.query('UPDATE code_attention_events SET read_at = NULL, ignored_at = NULL');
       const restored = await bundle.backupService.restoreBackup(run.objectKey!);
       expect(restored.status).toBe('success');
+      auth.authorization = (await loginAuth(bundle, 'g2_owner', ownerPassword)).auth.authorization;
 
       const questionRows = await bundle.dbContext.query<{ id: string; title: string; status: string; questions_json: unknown }>(
         'SELECT id::text AS id, title, status, questions_json FROM code_questions WHERE id = ANY($1::uuid[]) ORDER BY req_id',
@@ -1884,6 +1916,7 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       };
       const legacyRestored = await bundle.backupService.restoreBackup(`legacy/${randomUUID()}.nbotbk.enc`);
       expect(legacyRestored.status).toBe('success');
+      auth.authorization = (await loginAuth(bundle, 'g2_owner', ownerPassword)).auth.authorization;
       expect(await bundle.dbContext.query('SELECT count(*)::int AS count FROM code_questions')).toEqual([{ count: 0 }]);
       const legacyEvents = await bundle.dbContext.query<{ id: string; settled_reason: string | null }>(
         'SELECT id::text AS id, settled_reason FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id',
@@ -1910,8 +1943,9 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       databaseUrl: 'pglite://memory', logger: false, masterKey, jwtSecret, backupKey, enableBackupScheduler: false,
     });
     try {
+      const ownerPassword = `Test-${randomUUID()}`;
       const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
-        payload: { username: 'g2_precision', displayName: 'Precision', password: `Test-${randomUUID()}` } });
+        payload: { username: 'g2_precision', displayName: 'Precision', password: ownerPassword } });
       expect(setup.statusCode).toBe(201);
       const token = setup.json().data.accessToken as string;
       const ownerId = setup.json().data.user.id as string;
@@ -2010,6 +2044,7 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       }
       expect(restored.status).toBe('success');
       expect(restoreSql.some((sql) => sql.includes('INSERT INTO code_attention_recent_groups'))).toBe(true);
+      auth.authorization = (await loginAuth(bundle, 'g2_precision', ownerPassword)).auth.authorization;
       expect(restoreSql.filter((sql) => sql.includes('SELECT count(*)::int AS count FROM code_attention_recent_groups WHERE owner_user_id = $1')))
         .toEqual([]);
 
@@ -2043,9 +2078,11 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       expect(afterData.ignored.map(({ id }: { id: string }) => id)).toEqual([eIgnored]);
       expect(afterData.counts).toEqual(beforeData.counts);
       const { watermark: _wAfter, watermarkSignature: _sAfter, watermarkSnapshotAt: _tAfter,
-        watermarkValidUntil: _vAfter, ...afterBusiness } = afterData;
+        watermarkValidUntil: _vAfter, dataEpoch: _eAfter, permissionGeneration: _pgAfter,
+        ...afterBusiness } = afterData;
       const { watermark: _wBefore, watermarkSignature: _sBefore, watermarkSnapshotAt: _tBefore,
-        watermarkValidUntil: _vBefore, ...beforeBusiness } = beforeData;
+        watermarkValidUntil: _vBefore, dataEpoch: _eBefore, permissionGeneration: _pgBefore,
+        ...beforeBusiness } = beforeData;
       expect({ ...afterBusiness, revision: beforeData.revision }).toEqual(beforeBusiness);
       // 组内展开顺序按微秒发生时间而非截断后的毫秒或 UUID。
       const detailFirst = await bundle.app.inject({
@@ -2077,8 +2114,9 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       },
     });
     try {
+      const ownerPassword = `Test-${randomUUID()}`;
       const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
-        payload: { username: 'g2_rb_owner', displayName: 'Rollback', password: `Test-${randomUUID()}` } });
+        payload: { username: 'g2_rb_owner', displayName: 'Rollback', password: ownerPassword } });
       expect(setup.statusCode).toBe(201);
       const token = setup.json().data.accessToken as string;
       const ownerId = setup.json().data.user.id as string;
@@ -2204,6 +2242,8 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
         status: 'failed', error_detail: RESTORE_UNCOMMITTED_DETAIL,
         request_id: requestId, request_owner_id: ownerId, request_owner_token_version: 1,
       });
+      // S21：开始切换后的回滚仍以新代开放，旧访问令牌失效；重新登录取得当前代凭据后读取收件箱。
+      auth.authorization = (await loginAuth(bundle, 'g2_rb_owner', ownerPassword)).auth.authorization;
       const list = await bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
       expect(list.statusCode).toBe(200);
       expect(list.json().data.pending.map(({ id }: { id: string }) => id)).toEqual([]);
@@ -2222,8 +2262,9 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
         enableBackupScheduler: false,
       });
       try {
+        const ownerPassword = `Test-${randomUUID()}`;
         const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
-          payload: { username: 'g2_pg_logical', displayName: 'PGLogical', password: `Test-${randomUUID()}` } });
+          payload: { username: 'g2_pg_logical', displayName: 'PGLogical', password: ownerPassword } });
         expect(setup.statusCode).toBe(201);
         const token = setup.json().data.accessToken as string;
         const ownerId = setup.json().data.user.id as string;
@@ -2277,6 +2318,7 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
         await bundle.dbContext.query('UPDATE code_attention_events SET occurred_at = NOW(), read_at = NULL');
         const restored = await bundle.backupService.restoreBackup(run.objectKey!);
         expect(restored.status).toBe('success');
+        auth.authorization = (await loginAuth(bundle, 'g2_pg_logical', ownerPassword)).auth.authorization;
         expect(await bundle.dbContext.query('SELECT id::text AS id, title, status FROM code_questions WHERE id = $1',
           [questionId])).toEqual([{ id: questionId, title: 'PG 逻辑原问题', status: 'pending' }]);
         const raw = await bundle.dbContext.query<{ id: string; occurred_at: string; read_at: string | null }>(
@@ -2965,10 +3007,15 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
         expect(appError?.statusCode).toBe(409);
         expect(appError?.code).toBe('ATTENTION_CURSOR_STALE');
       };
-      // 逻辑恢复保留目标库当前数据代控制记录；使用同一恢复后的登录 sid 按目标当前代签出测试访问令牌。
+      // 逻辑恢复推进数据代并吊销归档内旧会话；使用恢复后新登录 sid 按目标当前代签出测试访问令牌。
       const targetEpoch = await currentTestDataEpoch(targetDb);
+      const [s16PostRestoreSession] = await targetDb.query<{ id: string }>(
+        `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
+         VALUES ($1, 'web', 's16-roundtrip-post', $2) RETURNING id::text AS id`,
+        [seeded.ownerId, `s16-rt-${randomUUID()}`]
+      );
       const targetOwnerToken = signAccessToken(
-        { sub: seeded.ownerId, role: 'owner', tv: 1, sid: seeded.ownerSid, ep: targetEpoch }, S16_JWT_SECRET
+        { sub: seeded.ownerId, role: 'owner', tv: 1, sid: s16PostRestoreSession!.id, ep: targetEpoch }, S16_JWT_SECRET
       );
       const auth = { authorization: `Bearer ${targetOwnerToken}` };
       const res = await target.bundle.app.inject({ url: '/api/v1/code/attention?limit=10', headers: auth });
@@ -3160,8 +3207,13 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       );
 
       // 无权家人访问与旧标记写入均 403 且整库零副作用。
+      const [s16PostRestoreFamilySession] = await targetDb.query<{ id: string }>(
+        `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
+         VALUES ($1, 'web', 's16-roundtrip-family-post', $2) RETURNING id::text AS id`,
+        [seeded.familyId, `s16-rt-fam-${randomUUID()}`]
+      );
       const targetFamilyToken = signAccessToken(
-        { sub: seeded.familyId, role: 'family', tv: 1, sid: seeded.familySid, ep: targetEpoch }, S16_JWT_SECRET
+        { sub: seeded.familyId, role: 'family', tv: 1, sid: s16PostRestoreFamilySession!.id, ep: targetEpoch }, S16_JWT_SECRET
       );
       const familyAuth = { authorization: `Bearer ${targetFamilyToken}` };
       const snapshotBeforeFamily = await snapshotBusinessDb(targetDb);
@@ -3426,6 +3478,17 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       const legacyRes = await httpRestore(legacyRequestId);
       expect(legacyRes.statusCode, legacyRes.body).toBe(200);
       expect(legacyRes.json().data.run.status).toBe('success');
+      // S21：恢复后数据代推进且归档活跃会话被吊销；创建新会话并以当前代重新签名验证后续失败请求仍返回 422。
+      const refreshedEpoch = await currentTestDataEpoch(db);
+      const [postRestoreSession] = await db.query<{ id: string }>(
+        `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
+         VALUES ($1, 'web', 's16-legacy-post-restore', $2) RETURNING id::text AS id`,
+        [ownerId, `s16-post-${randomUUID()}`]
+      );
+      const refreshedToken = signAccessToken(
+        { sub: ownerId, role: 'owner', tv: userRow!.token_version, sid: postRestoreSession!.id, ep: refreshedEpoch }, S16_JWT_SECRET
+      );
+      auth.authorization = `Bearer ${refreshedToken}`;
       expect(await canonicalEvents(db, [eventIds.e1])).toMatchObject([
         { id: eventIds.e1, occurred_at: FIXED.occurred, read_at: FIXED.readAt },
       ]);
@@ -3553,7 +3616,7 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
          VALUES ($1, $2, 'S16 日25主人', 'test-hash', 'owner', 'active', 1, 'slate', $3::timestamptz, $3::timestamptz)`,
         [ownerId, `s16_day25_${randomUUID().slice(0, 8)}`, FIXED.forwardFrom]
       );
-      const day25OwnerSid = await insertBoundTestSession(sourceDb, ownerId, 's16-day25-owner');
+      await insertBoundTestSession(sourceDb, ownerId, 's16-day25-owner');
       const [node] = await sourceDb.query<{ id: string }>(
         `INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ($1, 'local', 'win32') RETURNING id`,
         [`s16-day25-node-${randomUUID().slice(0, 8)}`]
@@ -3619,8 +3682,14 @@ describe('S16 逻辑备份跨日期设置保留原时点', () => {
       );
       expect(row).toEqual({ occurred_at: day25, read_at: day26 });
       // 恢复保留目标当前数据代；按同一恢复 sid 与目标当前代签出测试令牌。
+      // S21 恢复推进数据代并吊销归档会话；使用恢复后新建会话按目标当前代签出测试令牌。
+      const [day25PostRestoreSession] = await targetDb.query<{ id: string }>(
+        `INSERT INTO user_sessions (user_id, device_type, device_label, refresh_hash)
+         VALUES ($1, 'web', 's16-day25-post', $2) RETURNING id::text AS id`,
+        [ownerId, `s16-day25-post-${randomUUID()}`]
+      );
       const day25TargetToken = signAccessToken({
-        sub: ownerId, role: 'owner', tv: 1, sid: day25OwnerSid, ep: await currentTestDataEpoch(targetDb),
+        sub: ownerId, role: 'owner', tv: 1, sid: day25PostRestoreSession!.id, ep: await currentTestDataEpoch(targetDb),
       }, S16_JWT_SECRET);
       const res = await target.bundle.app.inject({
         url: '/api/v1/code/attention?limit=10',
@@ -3707,7 +3776,11 @@ it('S19 逻辑备份排除数据代/权限控制记录，恢复保留当前控�
     expect(restored.status).toBe('success');
     const [controlAfter] = await bundle.dbContext.query<{ data_epoch: string; generation: string }>(
       'SELECT data_epoch::text AS data_epoch, generation::text AS generation FROM backup_restore_data_epoch WHERE singleton');
-    expect(controlAfter).toEqual({ data_epoch: epochTwo, generation: '5' });
+    // S21：恢复进入维护后先持久推进下一数据代再替换/回滚；旧控制记录值不被归档回退。
+    expect(controlAfter!.generation).toBe('6');
+    expect(controlAfter!.data_epoch).not.toBe(epochTwo);
+    expect(controlAfter!.data_epoch).toMatch(/^[0-9a-f-]{36}$/);
+    const epochThree = controlAfter!.data_epoch;
     const [permAfter] = await bundle.dbContext.query<{ generation: string }>(
       'SELECT generation::text AS generation FROM code_attention_permission_state WHERE singleton');
     expect(permAfter!.generation).toBe('6');
@@ -3732,9 +3805,11 @@ it('S19 逻辑备份排除数据代/权限控制记录，恢复保留当前控�
     storage.objects.set(originalStorageKey.replace(/[^/]+$/, tamperedKey), tamperedBlob);
     const restoredTampered = await bundle.backupService.restoreBackup(tamperedObjectKey);
     expect(restoredTampered.status).toBe('success');
-    expect(await bundle.dbContext.query(
-      'SELECT data_epoch::text AS data_epoch, generation::text AS generation FROM backup_restore_data_epoch WHERE singleton'))
-      .toEqual([{ data_epoch: epochTwo, generation: '5' }]);
+    const [controlAfterTampered] = await bundle.dbContext.query<{ data_epoch: string; generation: string }>(
+      'SELECT data_epoch::text AS data_epoch, generation::text AS generation FROM backup_restore_data_epoch WHERE singleton');
+    expect(controlAfterTampered!.generation).toBe('7');
+    expect(controlAfterTampered!.data_epoch).not.toBe(epochThree);
+    expect(controlAfterTampered!.data_epoch).not.toBe(epochTwo);
     const [permAfterTampered] = await bundle.dbContext.query<{ generation: string }>(
       'SELECT generation::text AS generation FROM code_attention_permission_state WHERE singleton');
     expect(permAfterTampered!.generation).toBe('6');
@@ -3839,6 +3914,92 @@ it('S20 逻辑备份排除临时访问/批次/K分块数据，恢复清空派生
   }
 }, 120_000);
 
+it('S21 逻辑备份排除旧端检查点与控制记录，恢复先推进数据代再清空检查点并忽略旧归档夹带', async () => {
+  const storage = await startMemoryWebDav();
+  const jwtSecret = randomUUID();
+  const bundle = await createApp({
+    databaseUrl: 'pglite://memory', logger: false, masterKey: testMasterKey,
+    jwtSecret, backupKey: testBackupKey, enableBackupScheduler: false,
+  });
+  try {
+    const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
+      payload: { username: 's21_backup_owner', displayName: 'S21', password: `Test-${randomUUID()}` } });
+    expect(setup.statusCode).toBe(201);
+    const ownerId = setup.json().data.user.id as string;
+    const [node] = await bundle.dbContext.query<{ id: string }>(
+      "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('s21-node','local','win32') RETURNING id");
+    const [project] = await bundle.dbContext.query<{ id: string }>(
+      "INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1,'s21','C:/s21') RETURNING id", [node.id]);
+    const [session] = await bundle.dbContext.query<{ id: string }>(
+      "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','S21') RETURNING id", [project.id]);
+    const [event] = await bundle.dbContext.query<{ id: string }>(
+      `INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+       VALUES ($1, $2, 'failed', 's21:backup', NOW() - INTERVAL '1 minute') RETURNING id`, [ownerId, session.id]);
+    const [beforeEpoch] = await bundle.dbContext.query<{ data_epoch: string; generation: string }>(
+      'SELECT data_epoch::text AS data_epoch, generation::text AS generation FROM backup_restore_data_epoch WHERE singleton'
+    );
+    const snapshotMarker = {
+      v: 1, revision: '3', quiet: false,
+      counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 },
+      pending: [], recent: [], ignored: [],
+      dataEpoch: beforeEpoch!.data_epoch, permissionGeneration: '1000001',
+      capturedAt: new Date().toISOString(),
+      truncated: { pending: false, ignored: false, recent: false, recentItems: false },
+    };
+    await bundle.dbContext.query(
+      `INSERT INTO code_attention_legacy_checkpoints
+         (owner_user_id, data_epoch, legacy_mode, revision, published_at, valid_until, snapshot, snapshot_digest)
+       VALUES ($1, $2::uuid, TRUE, 3, NOW(), NOW() + INTERVAL '1500 milliseconds', $3::jsonb, $4)`,
+      [ownerId, beforeEpoch!.data_epoch, JSON.stringify(snapshotMarker), 'c'.repeat(64)]
+    );
+    await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: storage.endpoint, bucket: '',
+      region: 'auto', prefix: 's21-logical', accessKey: '', secretKey: '', username: 'u', password: 'p',
+      cronExpr: '0 3 * * *', retentionDays: 7, enabled: false });
+    const backupRun = await bundle.backupService.runBackup('manual');
+    expect(backupRun.status).toBe('success');
+    const uploaded = storage.objects.get([...storage.objects.keys()][0]!)!;
+    const snapshot = JSON.parse(gunzipSync(decryptBuffer(uploaded.subarray(8), testBackupKey)).toString('utf8'));
+    expect(snapshot.tables).not.toHaveProperty('code_attention_legacy_checkpoints');
+    expect(snapshot.tables).not.toHaveProperty('backup_restore_data_epoch');
+    expect(snapshot.tables).not.toHaveProperty('code_attention_permission_state');
+    expect(snapshot.tables).not.toHaveProperty('code_attention_visits');
+    expect(snapshot.tables.code_attention_events).toHaveLength(1);
+
+    // 归档夹带旧应用可能写出的检查点/控制行：忽略并清空当前检查点，数据代从当前值单调推进。
+    const tampered = JSON.parse(JSON.stringify(snapshot));
+    tampered.tables.code_attention_legacy_checkpoints = [{
+      owner_user_id: ownerId, data_epoch: beforeEpoch!.data_epoch, legacy_mode: true, revision: 9,
+      published_at: new Date().toISOString(), valid_until: new Date(Date.now() + 1500).toISOString(),
+      snapshot: snapshotMarker, snapshot_digest: 'c'.repeat(64), updated_at: new Date().toISOString(),
+    }];
+    tampered.tables.backup_restore_data_epoch = [{
+      singleton: true, data_epoch: randomUUID(), generation: 1, updated_at: new Date().toISOString(),
+    }];
+    const tamperedBlob = Buffer.concat([
+      Buffer.from('NBOTBK01', 'ascii'),
+      encryptBuffer(gzipSync(Buffer.from(JSON.stringify(tampered), 'utf8')), testBackupKey),
+    ]);
+    const tamperedObjectKey = backupRun.objectKey!.replace(/[^/]+$/, `s21-tampered-${randomUUID()}.nbotbk.enc`);
+    storage.objects.set([...storage.objects.keys()][0]!.replace(/[^/]+$/, tamperedObjectKey.split('/').pop()!), tamperedBlob);
+    const restored = await bundle.backupService.restoreBackup(tamperedObjectKey);
+    expect(restored.status).toBe('success');
+    const [afterEpoch] = await bundle.dbContext.query<{ data_epoch: string; generation: string }>(
+      'SELECT data_epoch::text AS data_epoch, generation::text AS generation FROM backup_restore_data_epoch WHERE singleton'
+    );
+    expect(Number(afterEpoch!.generation)).toBe(Number(beforeEpoch!.generation) + 1);
+    expect(afterEpoch!.data_epoch).not.toBe(beforeEpoch!.data_epoch);
+    const [checkpoints] = await bundle.dbContext.query<{ count: number }>(
+      'SELECT COUNT(*)::int AS count FROM code_attention_legacy_checkpoints'
+    );
+    expect(checkpoints!.count).toBe(0);
+    expect(await bundle.dbContext.query('SELECT id FROM code_attention_events WHERE id = $1', [event!.id]))
+      .toHaveLength(1);
+  } finally {
+    await bundle.close();
+    await storage.close();
+  }
+}, 120_000);
+
 it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
   'S19 原生归档排除数据代/权限控制表且恢复保留当前控制记录', async () => {
     const storage = await startMemoryWebDav();
@@ -3886,9 +4047,11 @@ it.runIf(Boolean(process.env.NBOT_DISPATCH_TEST_POSTGRES_URL))(
         'UPDATE code_attention_permission_state SET generation = 6, updated_at = NOW() WHERE singleton');
       const restored = await bundle.backupService.restoreBackup(run.objectKey!);
       expect(restored.status).toBe('success');
-      expect(await bundle.dbContext.query(
-        'SELECT data_epoch::text AS data_epoch, generation::text AS generation FROM backup_restore_data_epoch WHERE singleton'))
-        .toEqual([{ data_epoch: epochTwo, generation: '5' }]);
+      const [controlAfter] = await bundle.dbContext.query<{ data_epoch: string; generation: string }>(
+        'SELECT data_epoch::text AS data_epoch, generation::text AS generation FROM backup_restore_data_epoch WHERE singleton');
+      // S21：逻辑/原生恢复都在维护切换前推进下一数据代，旧控制记录不被归档回退。
+      expect(controlAfter!.generation).toBe('6');
+      expect(controlAfter!.data_epoch).not.toBe(epochTwo);
       const [permAfter] = await bundle.dbContext.query<{ generation: string }>(
         'SELECT generation::text AS generation FROM code_attention_permission_state WHERE singleton');
       expect(permAfter!.generation).toBe('6');

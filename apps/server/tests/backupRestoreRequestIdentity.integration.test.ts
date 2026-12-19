@@ -146,9 +146,10 @@ async function startMemoryWebDav() {
 }
 
 async function createOwnerAndFamily(baseUrl: string, label: string) {
+  const ownerUsername = `owner_${label}_${randomUUID().slice(0, 6)}`;
   const setup = await httpJson(baseUrl, 'POST', '/api/v1/auth/setup-owner', {
     body: {
-      username: `owner_${label}_${randomUUID().slice(0, 6)}`,
+      username: ownerUsername,
       displayName: '主人',
       password: 'Password#2026',
     },
@@ -157,16 +158,18 @@ async function createOwnerAndFamily(baseUrl: string, label: string) {
   const owner = {
     token: setup.body.data.accessToken as string,
     userId: setup.body.data.user.id as string,
+    username: ownerUsername,
   };
   const invite = await httpJson(baseUrl, 'POST', '/api/v1/family/invites', {
     token: owner.token,
     body: { expiresHours: 24, maxUses: 1 },
   });
   expect(invite.status).toBe(201);
+  const familyUsername = `family_${label}_${randomUUID().slice(0, 6)}`;
   const joined = await httpJson(baseUrl, 'POST', '/api/v1/auth/join-invite', {
     body: {
       inviteCode: invite.body.data.code,
-      username: `family_${label}_${randomUUID().slice(0, 6)}`,
+      username: familyUsername,
       displayName: '家人',
       password: 'Family#2026',
       deviceType: 'web',
@@ -176,8 +179,17 @@ async function createOwnerAndFamily(baseUrl: string, label: string) {
   const family = {
     token: joined.body.data.accessToken as string,
     userId: joined.body.data.user.id as string,
+    username: familyUsername,
   };
   return { owner, family };
+}
+
+async function loginHttp(baseUrl: string, username: string, password: string): Promise<string> {
+  const res = await httpJson(baseUrl, 'POST', '/api/v1/auth/login', {
+    body: { username, password },
+  });
+  expect(res.status, res.text).toBe(200);
+  return res.body.data.accessToken as string;
 }
 
 async function configureWebDavHttp(baseUrl: string, ownerToken: string, endpoint: string, prefix: string) {
@@ -514,6 +526,9 @@ async function runLegacy0052PdfDraftUpgradeScenario(databaseUrl: string, label: 
     expect(await db.runMigrations()).toEqual([
       '0053_backup_restore_request_identity.sql',
       '0054_code_attention_groups.sql',
+      '0055_code_attention_order_epoch.sql',
+      '0056_code_attention_visits.sql',
+      '0057_code_attention_compat.sql',
     ]);
     expect(await db.runMigrations()).toEqual([]);
     const upgraded = await db.query<{
@@ -777,6 +792,8 @@ async function runCoreIdentityScenario(databaseUrl: string, label: string) {
     const restoredA = await restoreA;
     expect(restoredA.status).toBe(200);
     expect(restoredA.body.data.requestId).toBe(requestIdA);
+    owner.token = await loginHttp(baseUrl, owner.username, 'Password#2026');
+    family.token = await loginHttp(baseUrl, family.username, 'Family#2026');
     expect(restoredA.body.data.run).toMatchObject({
       id: bindingA.id,
       status: 'success',
@@ -841,6 +858,8 @@ async function runCoreIdentityScenario(databaseUrl: string, label: string) {
     expect(concurrentSorted[0]!.body.data.requestId).toBe(requestIdC);
     expect(concurrentSorted[0]!.body.data.run.status).toBe('success');
     expect(concurrentSorted[1]!.body.error.code).toBe('RESTORE_REQUEST_BOUND');
+    owner.token = await loginHttp(baseUrl, owner.username, 'Password#2026');
+    family.token = await loginHttp(baseUrl, family.username, 'Family#2026');
     expect((await readBindingRow(bundle.dbContext, owner.userId, requestIdC))).toHaveLength(1);
     expect(storage.getCount() - getsBeforeC).toBe(1);
     const statusC = await httpJson(baseUrl, 'POST', '/api/v1/backups/restore/status', {
@@ -1007,6 +1026,7 @@ async function runCoreIdentityScenario(databaseUrl: string, label: string) {
     expect(oldClientRes.body.data).toHaveProperty('run');
     expect(oldClientRes.body.data).not.toHaveProperty('requestId');
     expect(oldClientRes.body.data.run.status).toBe('success');
+    owner.token = await loginHttp(baseUrl, owner.username, 'Password#2026');
     const oldRow = await bundle.dbContext.query<{
       id: string; request_id: string | null; request_owner_id: string | null; request_owner_token_version: number | null;
     }>(
@@ -1083,7 +1103,10 @@ describe('S11A 恢复请求身份与精确查询', () => {
         expect((await singleDb.runMigrations(previousDir)).at(-1)).toBe('0052_code_context_cache.sql');
         expect(await singleDb.runMigrations(through53Dir)).toEqual(['0053_backup_restore_request_identity.sql']);
         await assertMigrationSchema(singleDb);
-        expect(await singleDb.runMigrations()).toEqual(['0054_code_attention_groups.sql']);
+        expect(await singleDb.runMigrations()).toEqual([
+          '0054_code_attention_groups.sql', '0055_code_attention_order_epoch.sql',
+          '0056_code_attention_visits.sql', '0057_code_attention_compat.sql',
+        ]);
         expect(await singleDb.runMigrations()).toEqual([]);
         await assertAttentionGroupsSchema(singleDb);
       } finally {
@@ -1100,6 +1123,9 @@ describe('S11A 恢复请求身份与精确查询', () => {
       expect(applied).toEqual([
         '0053_backup_restore_request_identity.sql',
         '0054_code_attention_groups.sql',
+        '0055_code_attention_order_epoch.sql',
+        '0056_code_attention_visits.sql',
+        '0057_code_attention_compat.sql',
       ]);
       expect(await db.runMigrations()).toEqual([]);
       await assertMigrationSchema(db);
@@ -1307,6 +1333,9 @@ describe('S11A 恢复请求身份与精确查询', () => {
         run: { id: run.id, status: 'success', errorDetail: null },
       });
       expect(app2.backupService.getMaintenanceState().phase).toBe('open');
+      // S21：恢复推进数据代并吊销旧会话；维护开放后通过原显式登录入口取得当前代凭据。
+      owner.token = await loginHttp(http2.baseUrl, owner.username, 'Password#2026');
+      family.token = await loginHttp(http2.baseUrl, family.username, 'Family#2026');
       expect((await httpJson(http2.baseUrl, 'GET', '/api/v1/memories?tier=shared', {
         token: owner.token,
       })).status).toBe(200);
@@ -1480,6 +1509,7 @@ describe('S11A 恢复请求身份与精确查询', () => {
         run: { id: binding.id, status: 'success', errorDetail: null },
       });
       expect(bundle.backupService.getMaintenanceState().phase).toBe('open');
+      owner.token = await loginHttp(baseUrl, owner.username, 'Password#2026');
       expect((await httpJson(baseUrl, 'GET', '/api/v1/memories?tier=shared', {
         token: owner.token,
       })).status).toBe(200);
@@ -1523,6 +1553,7 @@ describe('S11A 恢复请求身份与精确查询', () => {
         run: { status: 'failed', errorDetail: RESTORE_UNCOMMITTED_DETAIL },
       });
       expect(bundle.backupService.getMaintenanceState().phase).toBe('open');
+      owner.token = await loginHttp(baseUrl, owner.username, 'Password#2026');
       expect(await bundle.dbContext.query('SELECT id FROM chat_pdf_drafts')).toEqual([{ id: preservedDraftId }]);
       expect(await bundle.dbContext.query(
         `SELECT content FROM chat_messages WHERE conversation_id = $1 AND sender_type = 'user'`,
@@ -1649,6 +1680,7 @@ describe('S11A 恢复请求身份与精确查询', () => {
       expect(restored.body.data.requestId).toBe(requestId);
       expect(restored.body.data.run.id).toBe(binding.id);
       expect(restored.body.data.run.status).toBe('success');
+      owner.token = await loginHttp(baseUrl, owner.username, 'Password#2026');
       const finalBinding = (await readBindingRow(bundle.dbContext, owner.userId, requestId))[0]!;
       expect(finalBinding.id).toBe(binding.id);
       expect(finalBinding.request_owner_id).toBe(owner.userId);
@@ -1785,7 +1817,10 @@ describe('S11A 恢复请求身份与精确查询', () => {
         expect((await singleDb.runMigrations(previousDir)).at(-1)).toBe('0052_code_context_cache.sql');
         expect(await singleDb.runMigrations(through53Dir)).toEqual(['0053_backup_restore_request_identity.sql']);
         await assertMigrationSchema(singleDb);
-        expect(await singleDb.runMigrations()).toEqual(['0054_code_attention_groups.sql']);
+        expect(await singleDb.runMigrations()).toEqual([
+          '0054_code_attention_groups.sql', '0055_code_attention_order_epoch.sql',
+          '0056_code_attention_visits.sql', '0057_code_attention_compat.sql',
+        ]);
         expect(await singleDb.runMigrations()).toEqual([]);
         await assertAttentionGroupsSchema(singleDb);
       } finally {
@@ -1800,6 +1835,9 @@ describe('S11A 恢复请求身份与精确查询', () => {
       expect(applied).toEqual([
         '0053_backup_restore_request_identity.sql',
         '0054_code_attention_groups.sql',
+        '0055_code_attention_order_epoch.sql',
+        '0056_code_attention_visits.sql',
+        '0057_code_attention_compat.sql',
       ]);
       expect(await db.runMigrations()).toEqual([]);
       await assertMigrationSchema(db);

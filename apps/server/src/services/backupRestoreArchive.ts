@@ -1302,6 +1302,7 @@ function validateTocAgainstMigrations(
     ['0056_code_attention_visits.sql', 'code_attention_visit_history_refs'],
     ['0056_code_attention_visits.sql', 'code_attention_visit_candidates'],
     ['0056_code_attention_visits.sql', 'code_attention_visit_batches'],
+    ['0057_code_attention_compat.sql', 'code_attention_legacy_checkpoints'],
   ];
   for (const [migration, table] of expectedTables) {
     if (archivedSet.has(migration) !== toc.tables.has(table)) {
@@ -1321,6 +1322,7 @@ function validateTocAgainstMigrations(
     'chat_pdf_drafts',
     'code_attention_group_cache_meta',
     'code_attention_recent_groups',
+    'code_attention_legacy_checkpoints',
     ...visitDerivedTables,
   ]);
   for (const table of toc.tables) {
