@@ -45,17 +45,78 @@ export interface AttentionDeliveryLogger {
   error(fields: Record<string, unknown>, msg: string): void;
 }
 
-/** 仅保留可安全落日志的错误名，禁止把原始错误消息/栈写入日志。 */
-function safeAttentionDeliveryErrorName(err: unknown): string {
-  if (err instanceof Error && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(err.name)) return err.name;
+/**
+ * 实时日志固定安全错误类别：日志只允许输出这些代码内字面量（不读取错误对象 name/code 自由文本），
+ * 未知错误统一记为 Error / UNKNOWN，避免底层依赖把身份信息或秘密塞进这些字段后落日志。
+ */
+type SafeRealtimeErrorName =
+  | 'Error'
+  | 'TypeError'
+  | 'RangeError'
+  | 'SyntaxError'
+  | 'ReferenceError'
+  | 'EvalError'
+  | 'URIError'
+  | 'AggregateError'
+  | 'AbortError'
+  | 'TimeoutError'
+  | 'AppError';
+
+type SafeRealtimeErrorCode =
+  | 'UNKNOWN'
+  | 'APP_ERROR'
+  | 'DB_DISCONNECTED'
+  | 'DB_ERROR'
+  | 'NETWORK_RESET'
+  | 'NETWORK_TIMEOUT'
+  | 'NETWORK_REFUSED'
+  | 'SOCKET_ERROR';
+
+/** 仅按固定枚举映射错误名；自定义 name 等未知类别统一归为 Error，绝不回显原值。 */
+function safeRealtimeErrorName(err: unknown): SafeRealtimeErrorName {
+  if (err instanceof AppError) return 'AppError';
+  if (err instanceof TypeError) return 'TypeError';
+  if (err instanceof RangeError) return 'RangeError';
+  if (err instanceof SyntaxError) return 'SyntaxError';
+  if (err instanceof ReferenceError) return 'ReferenceError';
+  if (err instanceof EvalError) return 'EvalError';
+  if (err instanceof URIError) return 'URIError';
+  if (err instanceof AggregateError) return 'AggregateError';
+  if (err instanceof Error) {
+    // 仅与固定常量比较后返回常量本身，不使用 err.name 原文。
+    if (err.name === 'AbortError') return 'AbortError';
+    if (err.name === 'TimeoutError') return 'TimeoutError';
+  }
   return 'Error';
 }
 
-/** 仅保留匹配安全字符集的错误码，原始错误正文可能含连接串/令牌，不得记录。 */
-function safeAttentionDeliveryErrorCode(err: unknown): string {
+/** 仅将已知错误码映射为固定类别；SQLSTATE/网络码只用于内部分类，原值不写入日志。 */
+function safeRealtimeErrorCode(err: unknown): SafeRealtimeErrorCode {
+  if (err instanceof AppError) return 'APP_ERROR';
   if (err && typeof err === 'object') {
     const code = (err as { code?: unknown }).code;
-    if (typeof code === 'string' && /^[A-Z0-9_]{1,32}$/i.test(code)) return code;
+    if (typeof code === 'string') {
+      switch (code) {
+        case 'ECONNRESET':
+        case 'EPIPE':
+          return 'NETWORK_RESET';
+        case 'ETIMEDOUT':
+          return 'NETWORK_TIMEOUT';
+        case 'ECONNREFUSED':
+          return 'NETWORK_REFUSED';
+        case 'ECONNABORTED':
+          return 'SOCKET_ERROR';
+        case '08000':
+        case '08001':
+        case '08003':
+        case '08006':
+        case '57P01':
+        case '57P03':
+          return 'DB_DISCONNECTED';
+      }
+      // PostgreSQL SQLSTATE 为固定 5 位大写字母数字，只归类为 DB_ERROR，不输出原码。
+      if (/^[0-9A-Z]{5}$/.test(code)) return 'DB_ERROR';
+    }
   }
   return 'UNKNOWN';
 }
@@ -139,8 +200,8 @@ export class ClientHub {
       attempt,
       maxAttempts,
       exhausted,
-      errorName: safeAttentionDeliveryErrorName(err),
-      errorCode: safeAttentionDeliveryErrorCode(err),
+      errorName: safeRealtimeErrorName(err),
+      errorCode: safeRealtimeErrorCode(err),
       ...extra,
     };
     try {
@@ -519,7 +580,15 @@ export function registerClientWsRoute(
         return;
       }
 
-      app.log.error({ err }, 'WebSocket 鉴权期间发生暂态服务异常');
+      // 鉴权暂态异常同样只输出固定安全类别，避免原始错误正文/栈或自定义 name/code 泄露。
+      app.log.error(
+        {
+          event: 'ws_client_auth_transient_error',
+          errorName: safeRealtimeErrorName(err),
+          errorCode: safeRealtimeErrorCode(err),
+        },
+        'WebSocket 鉴权期间发生暂态服务异常'
+      );
       try {
         socket.close(1011, 'INTERNAL_ERROR');
       } catch {

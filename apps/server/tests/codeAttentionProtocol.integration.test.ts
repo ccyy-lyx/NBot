@@ -1175,3 +1175,185 @@ it('M2-ENG-15 socket 同步抛错与回调失败均记录脱敏日志并关闭�
     }).success).toBe(true);
   }, { loggerStream: captured.stream });
 }, 60_000);
+
+it('M2-ENG-16 自定义 error.name/error.code 秘密值只映射为固定安全类别且不进入日志，重试/关闭/重连重取与零帧行为不变', async () => {
+  const captured = collectLogStream();
+  await withProtocolFixture(async (f) => {
+    const { sessionId } = await f.seedSession();
+    await f.seedRecentEvent(sessionId, { sourceKey: 'fault:eng16:gate', occurredOffset: '60 seconds' });
+    const me = (await f.request('GET', '/api/v1/auth/me', undefined, f.ownerToken)).json().data;
+    const ownerWs = await f.connectWs(f.ownerToken);
+    const familyWs = await f.connectWs(f.familyToken);
+    const legacyToken = signAccessToken({ sub: f.ownerId, role: 'owner', tv: 1 }, f.jwtSecret);
+    const legacyWs = await f.connectWs(legacyToken);
+
+    const gateSecretName = 'GenTokenName9f3a';
+    const gateSecretCode = 'GENCODE9F3A';
+    const gateSecretMessage = 'gen16-gate-secret-marker';
+    const sendSecretName = 'SendSecretName7b2c';
+    const sendSecretCode = 'SENDCODE7B2C';
+    const sendSecretMessage = 'gen16-send-secret-marker';
+    const buildSensitiveError = (name: string, code: string, message: string) => {
+      const error = new Error(message) as Error & { code?: string };
+      error.name = name;
+      error.code = code;
+      return error;
+    };
+
+    const originalQuery = f.bundle.dbContext.query.bind(f.bundle.dbContext);
+    let gateFailureMode: 'once' | 'persistent' | 'pass' = 'once';
+    let gateQueryCalls = 0;
+    const spy = vi.spyOn(f.bundle.dbContext, 'query').mockImplementation((async <T extends Record<string, unknown>>(
+      sqlText: string, params?: unknown[]
+    ) => {
+      if (sqlText.includes("FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'")) {
+        gateQueryCalls += 1;
+        if (gateFailureMode === 'once') {
+          gateFailureMode = 'pass';
+          throw buildSensitiveError(gateSecretName, gateSecretCode, `gate transient ${gateSecretMessage}`);
+        }
+        if (gateFailureMode === 'persistent') {
+          throw buildSensitiveError(gateSecretName, gateSecretCode, `gate persistent ${gateSecretMessage}`);
+        }
+      }
+      return originalQuery<T>(sqlText, params);
+    }) as typeof f.bundle.dbContext.query);
+    try {
+      // 权限门临时失败：自定义 name/code 即使符合旧字符集也不得入日志，重试后正常帧与水位保持。
+      const firstChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+      expect(firstChange.statusCode).toBe(200);
+      const firstRevision = firstChange.json().data.revision as string;
+      const firstFrame = await waitForFrame(ownerWs.frames, (frame) =>
+        frame.type === 'code.attention.changed' && frame.payload?.revision === firstRevision);
+      const firstProof: WatermarkProof = {
+        watermark: firstFrame.payload!.watermark as string,
+        watermarkSignature: firstFrame.payload!.watermarkSignature as string,
+        watermarkSnapshotAt: firstFrame.payload!.watermarkSnapshotAt as string,
+        watermarkValidUntil: firstFrame.payload!.watermarkValidUntil as string,
+      };
+      expect(verifyAttentionWatermark(f.jwtSecret, expectedBinding({
+        subjectId: f.ownerId, sid: me.sid, permissionGeneration: me.permissionGeneration, dataEpoch: me.dataEpoch,
+      }, firstProof), firstProof)).toBe(true);
+      expect(gateQueryCalls).toBe(2);
+      await vi.waitFor(() => {
+        expect(attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'gate_query'))
+          .toHaveLength(1);
+      }, { timeout: 3000, interval: 20 });
+      const transientLogs = attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'gate_query');
+      expect(transientLogs[0]).toMatchObject({
+        event: 'code_attention_delivery_failed', stage: 'gate_query', attempt: 1, maxAttempts: 3,
+        exhausted: false, errorName: 'Error', errorCode: 'UNKNOWN',
+      });
+      for (const entry of transientLogs) {
+        expect(entry).not.toHaveProperty('err');
+        expect(entry).not.toHaveProperty('message');
+        expect(entry).not.toHaveProperty('stack');
+        expect(entry).not.toHaveProperty('payload');
+        expect(entry).not.toHaveProperty('token');
+      }
+      expect(captured.read()).not.toContain(gateSecretName);
+      expect(captured.read()).not.toContain(gateSecretCode);
+      expect(captured.read()).not.toContain(gateSecretMessage);
+
+      // 权限门持续失败：3 次有界尝试后关闭 1011 补偿，家人连接不受影响且全程零相关帧。
+      gateFailureMode = 'persistent';
+      let persistentClose: { code: number; reason: string } | undefined;
+      const persistentClosed = new Promise<void>((resolve) => {
+        ownerWs.ws.once('close', (code, reason) => {
+          persistentClose = { code, reason: reason.toString() };
+          resolve();
+        });
+      });
+      const secondChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: false }, f.ownerToken);
+      expect(secondChange.statusCode).toBe(200);
+      const secondRevision = secondChange.json().data.revision as string;
+      await persistentClosed;
+      expect(persistentClose).toEqual({ code: 1011, reason: 'ATTENTION_DELIVERY_FAILED' });
+      await vi.waitFor(() => {
+        expect(attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'gate_query'))
+          .toHaveLength(4);
+      }, { timeout: 3000, interval: 20 });
+      const gateLogs = attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'gate_query');
+      expect(gateLogs.slice(1).map((entry) => entry.attempt)).toEqual([1, 2, 3]);
+      expect(gateLogs.slice(1).map((entry) => entry.exhausted)).toEqual([false, false, true]);
+      expect(gateLogs.every((entry) => entry.errorName === 'Error' && entry.errorCode === 'UNKNOWN')).toBe(true);
+      expect(captured.read()).not.toContain(gateSecretName);
+      expect(captured.read()).not.toContain(gateSecretCode);
+      expect(familyWs.ws.readyState).toBe(1);
+      expect(familyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+      expect(legacyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+      expect(ownerWs.frames.filter((frame) =>
+        frame.type === 'code.attention.changed' && frame.payload?.revision === secondRevision)).toEqual([]);
+
+      // 重连重取取得最新 revision；随后 socket 发送抛出自定义 name/code 错误也只记录固定安全类别。
+      gateFailureMode = 'pass';
+      const reconnected = await f.connectWs(f.ownerToken);
+      expect(reconnected.frames.find((frame) => frame.type === 'ws.connected')).toBeDefined();
+      const refetchedAfterGate = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
+      expect(refetchedAfterGate.statusCode).toBe(200);
+      expect(refetchedAfterGate.json().data.revision).toBe(secondRevision);
+
+      const findOwnerServerSocket = () => {
+        const hub = f.bundle.clientHub as unknown as {
+          connections: Set<{ userId: string; role: string; socket: WebSocket }>;
+        };
+        const entry = [...hub.connections].find((item) =>
+          item.userId === f.ownerId && item.role === 'owner' && item.socket.readyState === 1);
+        expect(entry).toBeDefined();
+        return entry!.socket;
+      };
+      const sendSocket = findOwnerServerSocket() as unknown as {
+        send: (data: string, cb?: (err?: Error) => void) => void;
+      };
+      sendSocket.send = () => {
+        throw buildSensitiveError(sendSecretName, sendSecretCode, `socket send ${sendSecretMessage}`);
+      };
+      let sendClose: { code: number; reason: string } | undefined;
+      const sendClosed = new Promise<void>((resolve) => {
+        reconnected.ws.once('close', (code, reason) => {
+          sendClose = { code, reason: reason.toString() };
+          resolve();
+        });
+      });
+      const thirdChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+      expect(thirdChange.statusCode).toBe(200);
+      const thirdRevision = thirdChange.json().data.revision as string;
+      await sendClosed;
+      expect(sendClose).toEqual({ code: 1011, reason: 'ATTENTION_DELIVERY_FAILED' });
+      await vi.waitFor(() => {
+        expect(attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'socket_send'))
+          .toHaveLength(1);
+      }, { timeout: 3000, interval: 20 });
+      const sendLogs = attentionDeliveryFailureLogs(captured.read()).filter((entry) => entry.stage === 'socket_send');
+      expect(sendLogs[0]).toMatchObject({
+        event: 'code_attention_delivery_failed', stage: 'socket_send', attempt: 1, maxAttempts: 1,
+        exhausted: true, compensated: true, errorName: 'Error', errorCode: 'UNKNOWN',
+      });
+      expect(captured.read()).not.toContain(sendSecretName);
+      expect(captured.read()).not.toContain(sendSecretCode);
+      expect(captured.read()).not.toContain(sendSecretMessage);
+
+      const finalWs = await f.connectWs(f.ownerToken);
+      const refetchedAfterSend = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
+      expect(refetchedAfterSend.statusCode).toBe(200);
+      expect(refetchedAfterSend.json().data.revision).toBe(thirdRevision);
+      const finalChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: false }, f.ownerToken);
+      expect(finalChange.statusCode).toBe(200);
+      const finalRevision = finalChange.json().data.revision as string;
+      const finalFrame = await waitForFrame(finalWs.frames, (frame) =>
+        frame.type === 'code.attention.changed' && frame.payload?.revision === finalRevision);
+      expect(finalFrame.payload?.dataEpoch).toBe(me.dataEpoch);
+      expect(AttentionWatermarkSchema.safeParse({
+        watermark: finalFrame.payload!.watermark,
+        watermarkSignature: finalFrame.payload!.watermarkSignature,
+        watermarkSnapshotAt: finalFrame.payload!.watermarkSnapshotAt,
+        watermarkValidUntil: finalFrame.payload!.watermarkValidUntil,
+      }).success).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(familyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+      expect(legacyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  }, { loggerStream: captured.stream });
+}, 60_000);
