@@ -115,6 +115,8 @@ export interface LegacySnapshotData extends Omit<LegacySnapshotBuild, 'scope'> {
 export interface LegacyCheckpointMeta {
   committedAt?: string;
   observedSourceVersion?: string;
+  /** 形成事件时的权限代；与发送时/检查点当前权限代不一致时只能发空 ID 全量失效。 */
+  permissionGeneration?: string;
 }
 
 export interface LegacyCheckpointDeliveryHub {
@@ -176,8 +178,9 @@ interface CheckpointView {
 
 interface PendingChangeEntry {
   revision: string;
-  committedAt: string;
-  committedAtMs: number;
+  /** 真实事务提交时点；缺失/非法时不得以当前应用时钟补造，发布时按不可证明新鲜处理。 */
+  committedAt: string | null;
+  committedAtMs: number | null;
   observedSourceVersion: string;
   affectedIds: string[];
   refetchAll: boolean;
@@ -537,8 +540,10 @@ export class CodeAttentionCompatibilityService {
   ): void {
     if (this.paused || this.closed) return;
     if (!/^\d{1,19}$/.test(String(change.revision))) return;
-    const committedAt = typeof meta.committedAt === 'string' && meta.committedAt ? meta.committedAt : new Date().toISOString();
-    const committedAtMs = Number.isFinite(Date.parse(committedAt)) ? Date.parse(committedAt) : Date.now();
+    // 只接受真实事务提交时点；缺时点或非法时点保持空值，禁止 future/catch-up 用 new Date() 掩盖队列延迟。
+    const committedAt = typeof meta.committedAt === 'string' && meta.committedAt
+      && Number.isFinite(Date.parse(meta.committedAt)) ? meta.committedAt : null;
+    const committedAtMs = committedAt === null ? null : Date.parse(committedAt);
     const entry: PendingChangeEntry = {
       revision: String(change.revision),
       committedAt,
@@ -603,8 +608,13 @@ export class CodeAttentionCompatibilityService {
           (max, entry) => (BigInt(entry.revision) > BigInt(max) ? entry.revision : max),
           batch[0]!.revision
         );
-        const oldest = batch.reduce(
-          (min, entry) => (entry.committedAtMs < min.committedAtMs ? entry : min), batch[0]!
+        // 合并保留最老未释放事务提交时点；无任何可信时点时保持缺失，不能补当前时间冒充及时。
+        const timed = batch.filter((entry): entry is PendingChangeEntry & { committedAt: string; committedAtMs: number } =>
+          entry.committedAt !== null && entry.committedAtMs !== null
+        );
+        const missingCommittedAt = timed.length !== batch.length;
+        const oldest = timed.reduce(
+          (min, entry) => (entry.committedAtMs < min.committedAtMs ? entry : min), timed[0]!
         );
         const observed = batch.reduce(
           (max, entry) => (BigInt(entry.observedSourceVersion) > BigInt(max) ? entry.observedSourceVersion : max),
@@ -616,7 +626,7 @@ export class CodeAttentionCompatibilityService {
         // 快照构建失败时批次仍在队列中，按有界重试；成功持久化后才更新队列。
         const { view, advanced } = await this.buildAndPersist(ownerId, '', {
           legacyMode: true,
-          committedAt: oldest.committedAt,
+          ...(oldest ? { committedAt: oldest.committedAt } : {}),
           observedSourceVersion: observed,
           allowEqualRevision: false,
         });
@@ -626,12 +636,13 @@ export class CodeAttentionCompatibilityService {
         currentState.entries = remaining;
         currentState.failures = 0;
         if (advanced && BigInt(view.revision) >= BigInt(maxRevision)) {
-          // 形成帧时的权限代与当前快照不一致：废弃旧 ID，只发空数组全量失效。
+          // 形成帧时的权限代/数据代与当前快照不一致或缺少形成时点：废弃旧 ID，只发空数组全量失效。
           const permissionChanged = batch.some((entry) =>
-            Boolean(entry.permissionGeneration) && entry.permissionGeneration !== view.permissionGeneration
+            !entry.permissionGeneration || entry.permissionGeneration !== view.permissionGeneration
           );
-          const full = permissionChanged || batch.some((entry) => entry.refetchAll) ||
-            pendingAffectedIds.length > 100;
+          const epochChanged = batch.some((entry) => !entry.dataEpoch || entry.dataEpoch !== view.dataEpoch);
+          const full = permissionChanged || epochChanged || missingCommittedAt ||
+            batch.some((entry) => entry.refetchAll) || pendingAffectedIds.length > 100;
           if (this.hub.isDeliveryOpen()) {
             this.hub.sendLegacyAttentionCheckpoint(ownerId, {
               revision: view.revision,

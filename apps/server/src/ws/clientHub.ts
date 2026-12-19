@@ -29,6 +29,7 @@ import {
   isCurrentAttentionProtocol,
   isLegacyAttentionOwner,
   type CodeAttentionCompatibilityService,
+  type LegacyCheckpointMeta,
 } from '../services/codeAttentionCompatibility.js';
 // 注：心跳水位统一由 ClientHub.heartbeatWatermark 完成当前权威复核。
 
@@ -332,8 +333,8 @@ export class ClientHub {
    */
   public sendCodeAttentionChanged(
     userId: string,
-    payload: CodeAttentionChanged,
-    meta: { committedAt?: string; observedSourceVersion?: string } = {}
+    payload: CodeAttentionChanged & { dataEpoch?: string } & LegacyCheckpointMeta,
+    meta: LegacyCheckpointMeta = {}
   ): void {
     this.attentionDeliveryChain = this.attentionDeliveryChain
       .then(() => this.deliverAttentionChanged(userId, payload, meta))
@@ -359,8 +360,8 @@ export class ClientHub {
 
   private async deliverAttentionChanged(
     userId: string,
-    payload: CodeAttentionChanged,
-    meta: { committedAt?: string; observedSourceVersion?: string } = {}
+    payload: CodeAttentionChanged & { dataEpoch?: string } & LegacyCheckpointMeta,
+    meta: LegacyCheckpointMeta = {}
   ): Promise<void> {
     if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return;
     const db = this.protocolDb;
@@ -387,12 +388,23 @@ export class ClientHub {
     }
     if (gate === undefined) return;
     if (!gate || !this.canSend()) return;
-    const payloadEpoch = (payload as CodeAttentionChanged & { dataEpoch?: string }).dataEpoch;
-    // 旧代/缺代或已被更新一代替换的失效信号不得送入当前连接。
-    if (payloadEpoch && payloadEpoch !== gate.dataEpoch) return;
-    const revision = String(payload.revision);
-    if (!/^\d{1,19}$/.test(revision) || typeof payload.refetchAll !== 'boolean' ||
+    const payloadEpoch = payload.dataEpoch;
+    const rawRevision = String(payload.revision);
+    if (!/^\d{1,19}$/.test(rawRevision) || typeof payload.refetchAll !== 'boolean' ||
         !Array.isArray(payload.affectedIds) || !payload.affectedIds.every((id) => typeof id === 'string')) return;
+    // 形成该信号的权限代/数据代由真实事件路径携带；缺证据或与当前权威 gate 不一致时废弃旧 ID，
+    // 只发送空 affectedIds 全量失效帧，绝不把旧事项标识重新标成当前代继续外发。
+    const formationPermission = meta.permissionGeneration
+      ?? (typeof payload.permissionGeneration === 'string' ? payload.permissionGeneration : '');
+    const formationEpoch = payloadEpoch ?? '';
+    const epochMismatch = Boolean(payloadEpoch) && payloadEpoch !== gate.dataEpoch;
+    const missingBoundary = !formationPermission || !formationEpoch;
+    const permissionMismatch = Boolean(formationPermission) && formationPermission !== gate.permissionGeneration;
+    const stalePermission = epochMismatch || missingBoundary || permissionMismatch;
+    // 数据代已切换时使用当前权威版本与当前代发失效，避免旧代版本号回灌当前连接。
+    const revision = epochMismatch ? String(gate.watermark) : rawRevision;
+    const affectedIds = stalePermission ? [] : [...payload.affectedIds];
+    const refetchAll = stalePermission ? true : payload.refetchAll;
     // 已登记旧端的主人：当前协议连接立即收帧，旧端连接由固定检查点节拍合并发布；旧帧不得直接透传内部信号。
     const legacyOwner = await isLegacyAttentionOwner(db, userId);
     for (const entry of [...this.connections]) {
@@ -409,8 +421,8 @@ export class ClientHub {
       const watermark = signConnectionWatermark(secret, gate, userId, entry.sid);
       const framePayload = {
         revision,
-        affectedIds: [...payload.affectedIds],
-        refetchAll: payload.refetchAll,
+        affectedIds: [...affectedIds],
+        refetchAll,
         dataEpoch: gate.dataEpoch,
         ...watermark,
       };
@@ -422,12 +434,16 @@ export class ClientHub {
         userId,
         {
           revision,
-          affectedIds: [...payload.affectedIds],
-          refetchAll: payload.refetchAll,
-          dataEpoch: gate.dataEpoch,
-          permissionGeneration: gate.permissionGeneration,
+          affectedIds: [...affectedIds],
+          refetchAll,
+          // 携带形成时数据代/权限代；当前代失效帧仍保留旧形成代，让兼容发布按权限变化只发空 ID。
+          dataEpoch: epochMismatch ? gate.dataEpoch : formationEpoch,
+          permissionGeneration: formationPermission,
         },
-        meta
+        {
+          ...(meta.committedAt ? { committedAt: meta.committedAt } : {}),
+          ...(meta.observedSourceVersion ? { observedSourceVersion: meta.observedSourceVersion } : {}),
+        }
       );
     }
   }
@@ -467,8 +483,8 @@ export class ClientHub {
     }
     if (gate === undefined || !gate || !this.canSend()) return;
     if (payload.dataEpoch !== gate.dataEpoch) return;
-    // 形成检查点/待发帧时的权限代必须与当前实际交接一致；权限变化后旧 ID 一律不外发，只发送空 ID 全量失效帧。
-    const permissionChanged = Boolean(payload.permissionGeneration) &&
+    // 形成检查点/待发帧时的权限代必须与当前实际交接一致；缺失或变化后旧 ID 一律不外发，只发送空 ID 全量失效帧。
+    const permissionChanged = !payload.permissionGeneration ||
       payload.permissionGeneration !== gate.permissionGeneration;
     const affectedIds = permissionChanged ? [] : payload.affectedIds;
     const refetchAll = permissionChanged ? true : payload.refetchAll;

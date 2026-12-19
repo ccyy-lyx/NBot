@@ -323,6 +323,20 @@ function legacyParserProof(frame: Frame) {
   return legacyReadCodeAttentionChange({ type: frame.type, payload: frame.payload } as never);
 }
 
+/**
+ * 测试屏障：暂停真实 ClientHub 的顺序发送队列，让事件形成/入队与真正交接分离；
+ * 队列、权限门与兼容发布仍全部走真实产品实现，仅由测试控制释放时点。
+ */
+function holdAttentionDeliveryChain(f: CompatFixture) {
+  const hub = f.bundle.clientHub as unknown as { attentionDeliveryChain: Promise<void> };
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  hub.attentionDeliveryChain = gate;
+  return {
+    release: () => { release(); },
+  };
+}
+
 it('S21 0057 迁移：空库/0054/0055/0056 旧库升级与二次执行幂等，检查点表结构与约束齐备', async () => {
   const emptyDb = await createDbContext({ databaseUrl: await dispatchDatabaseUrl() });
   try {
@@ -702,7 +716,12 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
       pending: [], pendingAnchors: [], ignored: [], ignoredAnchors: [], recent: [], recentAnchors: [],
       truncated: { pending: false, ignored: false, recent: false, recentItems: false },
     };
-    const build = (revision: string, permissionGeneration = '1'): LegacySnapshotBuild => ({
+    const [permissionRow] = await f.db.query<{ generation: string; token_version: number }>(
+      `SELECT p.generation::text AS generation, u.token_version
+         FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1`, [f.ownerId]
+    );
+    const currentPermission = computePermissionGeneration(permissionRow!.generation, permissionRow!.token_version);
+    const build = (revision: string, permissionGeneration = currentPermission): LegacySnapshotBuild => ({
       revision,
       quiet: false,
       counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 },
@@ -710,6 +729,9 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
       permissionGeneration,
       capturedAt: new Date().toISOString(),
       scope: { ...emptyScope },
+    });
+    const stamp = (revision: string) => ({
+      committedAt: new Date().toISOString(), observedSourceVersion: revision,
     });
     const framesA: Array<Record<string, unknown>> = [];
     const framesB: Array<Record<string, unknown>> = [];
@@ -748,12 +770,18 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
     ))[0];
 
     // 较新版本先发布，随后较晚完成的旧快照不能覆盖，也不能发出旧版本帧。
-    serviceA.queueLegacyChange(f.ownerId, { revision: '5', affectedIds: ['a'], refetchAll: false, dataEpoch: epoch });
+    serviceA.queueLegacyChange(f.ownerId, {
+      revision: '5', affectedIds: ['a'], refetchAll: false, dataEpoch: epoch,
+      permissionGeneration: currentPermission,
+    }, stamp('5'));
     await resetBeat();
     await drive(serviceA);
     expect((await revisionRow())?.revision).toBe('5');
     expect(framesA).toHaveLength(1);
-    serviceB.queueLegacyChange(f.ownerId, { revision: '3', affectedIds: ['b'], refetchAll: false, dataEpoch: epoch });
+    serviceB.queueLegacyChange(f.ownerId, {
+      revision: '3', affectedIds: ['b'], refetchAll: false, dataEpoch: epoch,
+      permissionGeneration: currentPermission,
+    }, stamp('3'));
     await resetBeat();
     await drive(serviceB);
     expect((await revisionRow())?.revision).toBe('5');
@@ -761,7 +789,10 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
 
     // 节拍共用：另一实例刚发布后的下一拍之前不立即发送；过期后可继续发布更高版本。
     bRevision = '6';
-    serviceB.queueLegacyChange(f.ownerId, { revision: '6', affectedIds: ['c'], refetchAll: false, dataEpoch: epoch });
+    serviceB.queueLegacyChange(f.ownerId, {
+      revision: '6', affectedIds: ['c'], refetchAll: false, dataEpoch: epoch,
+      permissionGeneration: currentPermission,
+    }, stamp('6'));
     await f.db.query(
       `UPDATE code_attention_legacy_checkpoints
           SET published_at = clock_timestamp(), valid_until = clock_timestamp() + INTERVAL '1 second'
@@ -779,7 +810,7 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
     aRevision = '7';
     serviceA.queueLegacyChange(f.ownerId, {
       revision: '7', affectedIds: ['secret-id'], refetchAll: false, dataEpoch: epoch, permissionGeneration: 'old',
-    });
+    }, stamp('7'));
     await resetBeat();
     await drive(serviceA);
     expect(framesA.at(-1)).toMatchObject({ revision: '7', affectedIds: [], refetchAll: true });
@@ -792,7 +823,10 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
       throw new Error('simulated checkpoint build failure');
     }));
     faultService.start();
-    faultService.queueLegacyChange(f.ownerId, { revision: '9', affectedIds: ['x'], refetchAll: false, dataEpoch: epoch });
+    faultService.queueLegacyChange(f.ownerId, {
+      revision: '9', affectedIds: ['x'], refetchAll: false, dataEpoch: epoch,
+      permissionGeneration: currentPermission,
+    }, stamp('9'));
     await resetBeat();
     await drive(faultService);
     await resetBeat();
@@ -819,7 +853,7 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
       `SELECT p.generation::text AS generation, u.token_version
          FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1`, [f.ownerId]
     );
-    const currentPermission = computePermissionGeneration(permRow!.generation, permRow!.token_version);
+    const currentGatePermission = computePermissionGeneration(permRow!.generation, permRow!.token_version);
     f.bundle.clientHub.sendLegacyAttentionCheckpoint(f.ownerId, {
       revision: '11', affectedIds: ['stale-id'], refetchAll: false, dataEpoch: epoch,
       permissionGeneration: 'not-current',
@@ -834,7 +868,7 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
     expect(staleFrame.payload?.refetchAll).toBe(true);
     f.bundle.clientHub.sendLegacyAttentionCheckpoint(f.ownerId, {
       revision: '12', affectedIds: ['current-id'], refetchAll: false, dataEpoch: epoch,
-      permissionGeneration: currentPermission,
+      permissionGeneration: currentGatePermission,
     });
     await vi.waitFor(() => {
       expect(legacyWs.frames.some((frame) =>
@@ -2374,6 +2408,434 @@ it.runIf(usesPostgres)(
   },
   300_000
 );
+
+it.runIf(usesPostgres)(
+  'S21 真实 ClientHub 两序权限代屏障：撤权先提交只发空 ID 全量失效，合法交接先于撤权提交可正常送帧',
+  async () => {
+    // 序 (a)：真实事件形成并入 ClientHub 发送队列后，撤权先提交，再交接。
+    await withCompatFixture(async (f) => {
+      const { projectId, sessionId } = await f.seedSession();
+      const approval = await f.seedApproval(sessionId, '90 seconds');
+      const legacyWs = await f.connectWs();
+      const currentWs = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      // 家人、失权连接与无 sid 旧令牌连接：真实发送链必须保持零相关帧。
+      const invite = await f.request('POST', '/api/v1/family/invites', { maxUses: 5 }, f.ownerToken);
+      expect(invite.statusCode, invite.body).toBe(201);
+      const joined = await f.request('POST', '/api/v1/auth/join-invite', {
+        username: `compat_f_${randomUUID().slice(0, 8)}`, displayName: 'Family',
+        password: `Test-Fam-${randomUUID()}`, inviteCode: invite.json().data.code,
+      });
+      expect(joined.statusCode, joined.body).toBe(201);
+      const familyWs = await f.connectWs(joined.json().data.accessToken as string);
+      const loginB = await f.request('POST', '/api/v1/auth/login', {
+        username: f.ownerUsername, password: f.ownerPassword,
+      });
+      expect(loginB.statusCode, loginB.body).toBe(200);
+      const tokenB = loginB.json().data.accessToken as string;
+      const meB = await f.request('GET', '/api/v1/auth/me', undefined, tokenB);
+      expect(meB.statusCode, meB.body).toBe(200);
+      const revokedWs = await f.connectWs(tokenB);
+      await f.db.query('UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1', [meB.json().data.sid]);
+      const [tvRow] = await f.db.query<{ token_version: number }>(
+        'SELECT token_version FROM users WHERE id = $1', [f.ownerId]
+      );
+      const noSidToken = signAccessToken({ sub: f.ownerId, role: 'owner', tv: tvRow!.token_version }, f.jwtSecret);
+      const noSidWs = await f.connectWs(noSidToken);
+
+      await f.markLegacy();
+      const initial = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken);
+      expect(initial.statusCode, initial.body).toBe(200);
+      const epoch = await f.currentEpoch();
+      const [permBefore] = await f.db.query<{ generation: string; token_version: number }>(
+        `SELECT p.generation::text AS generation, u.token_version
+           FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1`, [f.ownerId]
+      );
+      const permissionBefore = computePermissionGeneration(permBefore!.generation, permBefore!.token_version);
+      await f.db.query(
+        `UPDATE code_attention_legacy_checkpoints
+            SET published_at = clock_timestamp() - INTERVAL '3 seconds',
+                valid_until = clock_timestamp() + INTERVAL '10 seconds'
+          WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epoch.dataEpoch]
+      );
+      const starts = {
+        current: currentWs.frames.length, legacy: legacyWs.frames.length, family: familyWs.frames.length,
+        revoked: revokedWs.frames.length, noSid: noSidWs.frames.length,
+      };
+      const hold = holdAttentionDeliveryChain(f);
+      let released = false;
+      try {
+        // 事件形成时权限代仍为旧代，真实写事务提交并进入发送队列。
+        const ignore = await f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [approval.eventId],
+        }, f.ownerToken);
+        expect(ignore.statusCode, ignore.body).toBe(200);
+        const eventRevision = ignore.json().data.revision as string;
+        const [ignoredRow] = await f.db.query<{ ignored_at: string | null }>(
+          'SELECT ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1', [approval.eventId]
+        );
+        expect(ignoredRow?.ignored_at).toBeTruthy();
+        // 撤权先提交：真实项目撤权路由推进权限代并提交。
+        const revoke = await f.request('DELETE', `/api/v1/code/projects/${projectId}`, undefined, f.ownerToken);
+        expect(revoke.statusCode, revoke.body).toBe(200);
+        const [permAfter] = await f.db.query<{ generation: string; token_version: number }>(
+          `SELECT p.generation::text AS generation, u.token_version
+             FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1`, [f.ownerId]
+        );
+        const permissionAfter = computePermissionGeneration(permAfter!.generation, permAfter!.token_version);
+        expect(permissionAfter).not.toBe(permissionBefore);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const releaseAt = Date.now();
+        released = true;
+        hold.release();
+        const currentFrame = await waitForFrame(currentWs.frames, (frame) =>
+          frame.type === 'code.attention.changed' && frame.payload?.revision === eventRevision, 5000);
+        expect(currentFrame.payload?.affectedIds).toEqual([]);
+        expect(currentFrame.payload?.refetchAll).toBe(true);
+        expect(currentFrame.payload?.dataEpoch).toBe(epoch.dataEpoch);
+        const legacyFrame = await waitForFrame(legacyWs.frames, (frame) =>
+          frame.type === 'code.attention.changed' && frame.receivedAt >= releaseAt, 8000);
+        expect(legacyFrame.payload?.affectedIds).toEqual([]);
+        expect(legacyFrame.payload?.refetchAll).toBe(true);
+        expect(legacyFrame.payload?.dataEpoch).toBe(epoch.dataEpoch);
+        expect(legacyParserProof(legacyFrame)).not.toBeNull();
+        const allFrames = [
+          ...currentWs.frames.slice(starts.current), ...legacyWs.frames.slice(starts.legacy),
+          ...familyWs.frames.slice(starts.family), ...revokedWs.frames.slice(starts.revoked),
+          ...noSidWs.frames.slice(starts.noSid),
+        ];
+        // 旧 affectedIds 在真实发送链与兼容队列均零外发；家人/失权/无 sid 连接零相关帧。
+        expect(JSON.stringify(allFrames)).not.toContain(approval.eventId);
+        for (const wsFrames of [
+          familyWs.frames.slice(starts.family), revokedWs.frames.slice(starts.revoked),
+          noSidWs.frames.slice(starts.noSid),
+        ]) {
+          expect(wsFrames.filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+        }
+        recordEvidence('clienthub-permission-barrier-a', {
+          eventRevision, permissionBefore, permissionAfter,
+          currentPayload: currentFrame.payload, legacyPayload: legacyFrame.payload,
+          legacyFrameRevisions: legacyWs.frames.slice(starts.legacy)
+            .filter((frame) => frame.type === 'code.attention.changed')
+            .map((frame) => frame.payload?.revision),
+        });
+      } finally {
+        if (!released) hold.release();
+      }
+    });
+    // 序 (b)：合法交接先于撤权提交，当前代连接可正常收到旧 ID 帧。
+    await withCompatFixture(async (f) => {
+      const { sessionId } = await f.seedSession();
+      const approval = await f.seedApproval(sessionId, '90 seconds');
+      const legacyWs = await f.connectWs();
+      const currentWs = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      await f.markLegacy();
+      const initial = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken);
+      expect(initial.statusCode, initial.body).toBe(200);
+      const epoch = await f.currentEpoch();
+      await f.db.query(
+        `UPDATE code_attention_legacy_checkpoints
+            SET published_at = clock_timestamp() - INTERVAL '3 seconds',
+                valid_until = clock_timestamp() + INTERVAL '10 seconds'
+          WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epoch.dataEpoch]
+      );
+      const blocker = new pg.Client({ connectionString: f.databaseUrl });
+      await blocker.connect();
+      let committed = false;
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          'UPDATE code_attention_permission_state SET generation = generation + 1, updated_at = NOW() WHERE singleton'
+        );
+        // 撤权事务尚未提交：真实写事务与发送交接读取到的仍为当前代。
+        const ignore = await f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [approval.eventId],
+        }, f.ownerToken);
+        expect(ignore.statusCode, ignore.body).toBe(200);
+        const revision = ignore.json().data.revision as string;
+        const currentFrame = await waitForFrame(currentWs.frames, (frame) =>
+          frame.type === 'code.attention.changed' && frame.payload?.revision === revision, 5000);
+        expect(currentFrame.payload?.affectedIds).toEqual([approval.eventId]);
+        expect(currentFrame.payload?.refetchAll).toBe(false);
+        const legacyFrame = await waitForFrame(legacyWs.frames, (frame) =>
+          frame.type === 'code.attention.changed' && String(frame.payload?.revision) === revision, 8000);
+        expect(legacyFrame.payload?.affectedIds).toEqual([approval.eventId]);
+        expect(legacyFrame.payload?.refetchAll).toBe(false);
+        expect(legacyParserProof(legacyFrame)).not.toBeNull();
+        const frameBeforeCommit = legacyFrame.receivedAt;
+        await blocker.query('COMMIT');
+        committed = true;
+        expect(frameBeforeCommit).toBeLessThanOrEqual(Date.now());
+        recordEvidence('clienthub-permission-barrier-b', {
+          revision, frameBeforeCommit, committedAtMs: Date.now(),
+          currentPayload: currentFrame.payload, legacyPayload: legacyFrame.payload,
+        });
+      } finally {
+        if (!committed) await blocker.query('ROLLBACK').catch(() => {});
+        await blocker.end().catch(() => {});
+      }
+    });
+  },
+  180_000
+);
+
+it('S21 访问批全量失效保留事务提交时点：积压跨节拍超 800ms 必须判超窗，不以重连或末尾四路同版掩盖', async () => {
+  await withCompatFixture(async (f) => {
+    const { sessionId } = await f.seedSession();
+    const approval = await f.seedApproval(sessionId, '30 seconds');
+    const recentId = await f.seedRecent(sessionId, '20 seconds');
+    await ensureVisitEligible(f);
+    const legacyWs = await f.connectWs();
+    const currentWs = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+    await f.markLegacy();
+    const epoch = await f.currentEpoch();
+    const initial = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken);
+    expect(initial.statusCode, initial.body).toBe(200);
+    const visit = await prepareVisitEvidence(f, sessionId, { accept: true });
+    expect(visit.accepted?.commitPermit).toBeTruthy();
+    // 让一个近期动态恰在访问批提交前跨过 168 小时边界，触发 commitVisitReadsTx 全量失效分支。
+    await f.db.query(
+      `UPDATE code_attention_events
+          SET occurred_at = clock_timestamp() - INTERVAL '168 hours' + INTERVAL '250 milliseconds'
+        WHERE id = $1`, [recentId]
+    );
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const hold = holdAttentionDeliveryChain(f);
+    let released = false;
+    try {
+      const commitStartedAt = Date.now();
+      const readRes = await f.request('PATCH', `${attentionUrl}/visits/read`, {
+        visitId: visit.visitId, batchNo: 1, commitPermit: visit.accepted!.commitPermit,
+      }, f.ownerToken);
+      expect(readRes.statusCode, readRes.body).toBe(200);
+      const revision = readRes.json().data.revision as string;
+      expect(readRes.json().data.changedIds).toContain(approval.eventId);
+      const [expiredRow] = await f.db.query<{ settled_reason: string | null; read_at: string | null }>(
+        `SELECT (SELECT settled_reason FROM code_attention_events WHERE id = $1) AS settled_reason,
+                (SELECT read_at::text FROM code_attention_events WHERE id = $2) AS read_at`,
+        [recentId, approval.eventId]
+      );
+      expect(expiredRow?.settled_reason).toBe('expired');
+      expect(expiredRow?.read_at).toBeTruthy();
+      // 发送队列积压超过 800ms 发布预算后才交接。
+      await new Promise((resolve) => setTimeout(resolve, 950));
+      const releaseAt = Date.now();
+      released = true;
+      hold.release();
+      const currentFrame = await waitForFrame(currentWs.frames, (frame) =>
+        frame.type === 'code.attention.changed' && frame.payload?.revision === revision, 5000);
+      expect(currentFrame.payload?.affectedIds).toEqual([]);
+      expect(currentFrame.payload?.refetchAll).toBe(true);
+      const legacyFrame = await waitForFrame(legacyWs.frames, (frame) =>
+        frame.type === 'code.attention.changed' && frame.receivedAt >= releaseAt, 8000);
+      const [checkpoint] = await f.db.query<{
+        revision: string; committed_at: string | null; observed: string | null;
+      }>(
+        `SELECT revision::text AS revision, snapshot->>'committedAt' AS committed_at,
+                snapshot->>'observedSourceVersion' AS observed
+           FROM code_attention_legacy_checkpoints
+          WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epoch.dataEpoch]
+      );
+      expect(checkpoint?.committed_at).toBeTruthy();
+      const committedMs = Date.parse(checkpoint!.committed_at!);
+      expect(Number.isFinite(committedMs)).toBe(true);
+      expect(committedMs).toBeGreaterThanOrEqual(commitStartedAt - 1000);
+      expect(committedMs).toBeLessThanOrEqual(releaseAt - 800);
+      expect(BigInt(checkpoint!.observed!)).toBeGreaterThanOrEqual(BigInt(revision));
+      const legacyDelayMs = legacyFrame.receivedAt - committedMs;
+      const currentDelayMs = currentFrame.receivedAt - committedMs;
+      expect(legacyDelayMs).toBeGreaterThan(800);
+      expect(currentDelayMs).toBeGreaterThan(800);
+      const overWindow = legacyDelayMs > 800;
+      // 末尾四路同版读取成功仍不得把已超窗样本改判为及时。
+      const [counts, pending, recent, ignored] = await Promise.all([
+        f.request('GET', `${attentionUrl}/counts`, undefined, f.ownerToken),
+        f.request('GET', `${attentionUrl}?view=pending`, undefined, f.ownerToken),
+        f.request('GET', `${attentionUrl}?view=recent`, undefined, f.ownerToken),
+        f.request('GET', `${attentionUrl}?view=ignored`, undefined, f.ownerToken),
+      ]);
+      for (const res of [counts, pending, recent, ignored]) {
+        expect(res.statusCode, res.body).toBe(200);
+        expect(res.json().data.revision).toBe(checkpoint!.revision);
+      }
+      expect(pending.json().data.counts).toEqual(counts.json().data.counts);
+      expect(recent.json().data.counts).toEqual(counts.json().data.counts);
+      expect(ignored.json().data.counts).toEqual(counts.json().data.counts);
+      // 重连成功也不清除已识别的超窗标记。
+      const reconnected = await f.connectWs();
+      expect(reconnected.frames.some((frame) => frame.type === 'ws.connected')).toBe(true);
+      const timely = !overWindow && legacyDelayMs <= 800;
+      expect(timely).toBe(false);
+      recordEvidence('visit-full-invalidation-delayed', {
+        commitStartedAt, releaseAt, committedAt: checkpoint!.committed_at, revision,
+        backlogMs: releaseAt - committedMs, legacyDelayMs, currentDelayMs, overWindow, timely,
+        fourWayRevision: counts.json().data.revision, counts: counts.json().data.counts,
+        reconnected: true, changedIds: readRes.json().data.changedIds,
+      });
+    } finally {
+      if (!released) hold.release();
+    }
+    // 正例保留：正常无积压的当前协议发布在 800ms 内实收；旧端固定节拍合并旧帧。
+    const positiveAt = Date.now();
+    const prefOn = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+    expect(prefOn.statusCode, prefOn.body).toBe(200);
+    const prefRevision = prefOn.json().data.revision as string;
+    const prefFrame = await waitForFrame(currentWs.frames, (frame) =>
+      frame.type === 'code.attention.changed' && frame.payload?.revision === prefRevision, 3000);
+    expect(prefFrame.receivedAt - positiveAt).toBeLessThanOrEqual(800);
+    await waitForFrame(legacyWs.frames, (frame) =>
+      frame.type === 'code.attention.changed' && String(frame.payload?.revision) === prefRevision, 8000);
+
+    // 偏好与相邻忽略写入同批积压：队列按真实时间与最高版本合并，保留最老未释放提交时点。
+    const extraApproval = await f.seedApproval(sessionId, '15 seconds');
+    const hold2 = holdAttentionDeliveryChain(f);
+    let released2 = false;
+    try {
+      const firstStarted = Date.now();
+      const prefOff = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: false }, f.ownerToken);
+      expect(prefOff.statusCode, prefOff.body).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const secondStarted = Date.now();
+      const ignored = await f.request('PATCH', `${attentionUrl}/events`, {
+        action: 'ignore', ids: [extraApproval.eventId],
+      }, f.ownerToken);
+      expect(ignored.statusCode, ignored.body).toBe(200);
+      const mergedRevision = ignored.json().data.revision as string;
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      const releaseAt2 = Date.now();
+      released2 = true;
+      hold2.release();
+      await waitForFrame(legacyWs.frames, (frame) =>
+        frame.type === 'code.attention.changed' && String(frame.payload?.revision) === mergedRevision, 8000);
+      const [mergedCheckpoint] = await f.db.query<{
+        revision: string; committed_at: string | null; observed: string | null;
+      }>(
+        `SELECT revision::text AS revision, snapshot->>'committedAt' AS committed_at,
+                snapshot->>'observedSourceVersion' AS observed
+           FROM code_attention_legacy_checkpoints
+          WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epoch.dataEpoch]
+      );
+      expect(mergedCheckpoint?.committed_at).toBeTruthy();
+      const mergedCommittedMs = Date.parse(mergedCheckpoint!.committed_at!);
+      expect(mergedCommittedMs).toBeGreaterThanOrEqual(firstStarted - 1000);
+      expect(mergedCommittedMs).toBeLessThanOrEqual(secondStarted - 100);
+      expect(mergedCommittedMs).toBeLessThanOrEqual(releaseAt2 - 800);
+      expect(BigInt(mergedCheckpoint!.observed!)).toBeGreaterThanOrEqual(BigInt(mergedRevision));
+      recordEvidence('queue-merge-oldest-committed-at', {
+        firstStarted, secondStarted, releaseAt2, committedAt: mergedCheckpoint!.committed_at,
+        revision: mergedCheckpoint!.revision, observed: mergedCheckpoint!.observed,
+        mergedRevision, oldestPreserved: mergedCommittedMs <= secondStarted - 100,
+      });
+    } finally {
+      if (!released2) hold2.release();
+    }
+  });
+}, 180_000);
+
+it('S21 新版协议手动标读真实头与旧写/家人/旧代零写', async () => {
+  await withCompatFixture(async (f) => {
+    const { sessionId } = await f.seedSession();
+    const approval = await f.seedApproval(sessionId, '60 seconds');
+    const invite = await f.request('POST', '/api/v1/family/invites', { maxUses: 5 }, f.ownerToken);
+    expect(invite.statusCode, invite.body).toBe(201);
+    const joined = await f.request('POST', '/api/v1/auth/join-invite', {
+      username: `compat_m_${randomUUID().slice(0, 8)}`, displayName: 'Family',
+      password: `Test-Fam-${randomUUID()}`, inviteCode: invite.json().data.code,
+    });
+    expect(joined.statusCode, joined.body).toBe(201);
+    const familyToken = joined.json().data.accessToken as string;
+
+    // 带真实当前协议头的新版手动标读走现版路由，返回 200 并落读态，不登记旧端模式。
+    const beforeRead = await f.db.query<{ revision: string }>(
+      'SELECT COALESCE(revision, 0)::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1',
+      [f.ownerId]
+    );
+    const manual = await f.request(
+      'PATCH', `${attentionUrl}/events/${approval.eventId}/read`, undefined, f.ownerToken, currentHeader
+    );
+    expect(manual.statusCode, manual.body).toBe(200);
+    expect(manual.json().data.changedIds).toEqual([approval.eventId]);
+    const manualRevision = manual.json().data.revision as string;
+    expect(BigInt(manualRevision)).toBeGreaterThan(BigInt(beforeRead[0]?.revision ?? '0'));
+    const [readRow] = await f.db.query<{ read_at: string | null; ignored_at: string | null }>(
+      `SELECT read_at::text AS read_at, ignored_at::text AS ignored_at
+         FROM code_attention_events WHERE id = $1`, [approval.eventId]
+    );
+    expect(readRow?.read_at).toBeTruthy();
+    expect(readRow?.ignored_at).toBeNull();
+    const legacyRowsAfterManual = await f.db.query<{ count: number }>(
+      'SELECT COUNT(*)::int AS count FROM code_attention_legacy_checkpoints WHERE owner_user_id = $1', [f.ownerId]
+    );
+    expect(legacyRowsAfterManual[0]?.count).toBe(0);
+
+    // 旧 read、家人、旧令牌/旧代写与旧兼容写都不得改目标状态或版本。
+    const protectedApproval = await f.seedApproval(sessionId, '50 seconds');
+    const snapshotBeforeDenied = async () => ({
+      revision: (await f.db.query<{ revision: string }>(
+        'SELECT revision::text AS revision FROM code_attention_owner_state WHERE owner_user_id = $1', [f.ownerId]
+      ))[0]?.revision ?? '0',
+      event: (await f.db.query<{ read_at: string | null; ignored_at: string | null }>(
+        `SELECT read_at::text AS read_at, ignored_at::text AS ignored_at
+           FROM code_attention_events WHERE id = $1`, [protectedApproval.eventId]
+      ))[0],
+    });
+    const beforeDenied = await snapshotBeforeDenied();
+
+    const oldRead = await f.request(
+      'PATCH', `${attentionUrl}/events`, { action: 'read', ids: [protectedApproval.eventId] },
+      f.ownerToken, currentHeader
+    );
+    expect(oldRead.statusCode).toBe(422);
+    expect(oldRead.json().error.code).toBe('ATTENTION_READ_CLIENT_UPGRADE');
+    expect(await snapshotBeforeDenied()).toEqual(beforeDenied);
+
+    const familyRead = await f.request(
+      'PATCH', `${attentionUrl}/events/${protectedApproval.eventId}/read`, undefined, familyToken, currentHeader
+    );
+    expect(familyRead.statusCode).toBe(403);
+    expect(await snapshotBeforeDenied()).toEqual(beforeDenied);
+
+    // 恢复换代后的旧令牌：新版手动标读 401、旧兼容写固定 409、旧协议刷新 401 AUTH_REVOKED，全部零写。
+    const newEpoch = randomUUID();
+    await f.db.query(
+      `UPDATE backup_restore_data_epoch SET data_epoch = $1::uuid, generation = generation + 1, updated_at = NOW()
+        WHERE singleton`, [newEpoch]
+    );
+    const staleToken = f.ownerToken;
+    const staleManual = await f.request(
+      'PATCH', `${attentionUrl}/events/${protectedApproval.eventId}/read`, undefined, staleToken, currentHeader
+    );
+    expect(staleManual.statusCode).toBe(401);
+    const staleCompat = await f.request('PATCH', `${attentionUrl}/events`, {
+      action: 'ignore', ids: [protectedApproval.eventId],
+    }, staleToken);
+    expect(staleCompat.statusCode).toBe(409);
+    expect(staleCompat.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+    const staleRefresh = await f.request('POST', '/api/v1/auth/refresh', { refreshToken: f.ownerRefreshToken });
+    expect(staleRefresh.statusCode).toBe(401);
+    expect(staleRefresh.json().error.code).toBe('AUTH_REVOKED');
+    expect(await snapshotBeforeDenied()).toEqual(beforeDenied);
+
+    // 显式重新登录后的当前代令牌带真实协议头可正常标读，旧代令牌仍被拒。
+    const login = await f.request('POST', '/api/v1/auth/login', {
+      username: f.ownerUsername, password: f.ownerPassword,
+    });
+    expect(login.statusCode, login.body).toBe(200);
+    const newToken = login.json().data.accessToken as string;
+    const newManual = await f.request(
+      'PATCH', `${attentionUrl}/events/${protectedApproval.eventId}/read`, undefined, newToken, currentHeader
+    );
+    expect(newManual.statusCode, newManual.body).toBe(200);
+    expect(newManual.json().data.changedIds).toEqual([protectedApproval.eventId]);
+    recordEvidence('manual-read-protocol-header', {
+      manualStatus: manual.statusCode, manualRevision, manualChangedIds: manual.json().data.changedIds,
+      oldReadStatus: oldRead.statusCode, oldReadCode: oldRead.json().error.code,
+      familyStatus: familyRead.statusCode, staleManualStatus: staleManual.statusCode,
+      staleCompatStatus: staleCompat.statusCode, staleCompatCode: staleCompat.json().error.code,
+      staleRefreshCode: staleRefresh.json().error.code, newManualStatus: newManual.statusCode,
+      zeroWriteVerified: true, legacyRowsAfterManual: legacyRowsAfterManual[0]?.count,
+    });
+  });
+}, 120_000);
 
 function objectKeyName(objectKey: string): string {
   return objectKey.split('/').pop() ?? objectKey;

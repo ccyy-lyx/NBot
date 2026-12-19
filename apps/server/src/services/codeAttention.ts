@@ -64,9 +64,11 @@ export type AttentionView = 'all' | 'pending' | 'recent' | 'ignored';
 export type AttentionChange = CodeAttentionChanged & {
   ownerId: string;
   dataEpoch?: string;
-  /** S21 连续更新内部元数据：只用于发布合并/观测，不进入线上帧。 */
+  /** S21 连续更新内部元数据：只用于发布合并/观测与兼容队列边界，不进入线上帧。 */
   committedAt?: string;
   observedSourceVersion?: string;
+  /** 形成此次失效信号时的权限代；发送交接必须与当前权威代一致，否则只发空 ID 全量失效。 */
+  permissionGeneration?: string;
 };
 type RevisionEvidence = {
   bornEventIds?: string[];
@@ -555,20 +557,37 @@ async function advanceRevisionNoBatch(
       combinedIds = [...new Set([...affectedIds, ...expiry.settledIds])];
     }
   }
-  const [row] = await tx.query<{ revision: string; data_epoch: string; committed_at: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision)
+  const [row] = await tx.query<{
+    revision: string; data_epoch: string; committed_at: string; permission_generation: string;
+  }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision)
     VALUES ($1, 1) ON CONFLICT (owner_user_id) DO UPDATE SET
     revision = code_attention_owner_state.revision + 1, updated_at = NOW()
     RETURNING revision::text AS revision,
       (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch,
-      to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at`, [ownerId]);
+      to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at,
+      (SELECT (p.generation * 1000000 + u.token_version)::text
+         FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1) AS permission_generation`, [ownerId]);
   // 账号版本锁之后只写派生缓存/标脏与本事务已加锁来源的顺序证据，保证同事务提交时投影可追踪到该版本。
   await touchProjectionAfterWrite(tx, ownerId, row.revision, mergedHint);
   await applyRevisionEvidence(tx, ownerId, row.revision, row.data_epoch, evidence);
   const all = refetchAll || combinedIds.length > 100;
+  if (!row.permission_generation) throw new Error('code_attention_permission_state control record is missing');
   return {
     ownerId, revision: row.revision, affectedIds: all ? [] : combinedIds, refetchAll: all,
     dataEpoch: row.data_epoch, committedAt: row.committed_at, observedSourceVersion: row.revision,
+    permissionGeneration: row.permission_generation,
   };
+}
+
+/** 读取当前事务一致的权限代（持久基数与用户令牌版本组合），用于带外失效信号的权限边界。 */
+async function readOwnerPermissionGeneration(tx: DbTx, ownerId: string): Promise<string> {
+  const [row] = await tx.query<{ permission_generation: string }>(
+    `SELECT (p.generation * 1000000 + u.token_version)::text AS permission_generation
+       FROM code_attention_permission_state p CROSS JOIN users u
+      WHERE u.id = $1`, [ownerId]
+  );
+  if (!row?.permission_generation) throw new Error('code_attention_permission_state control record is missing');
+  return row.permission_generation;
 }
 
 async function advanceRevision(
@@ -589,12 +608,15 @@ async function advanceRevision(
 
 export function publishAttentionChange(hub: Partial<Pick<ClientHub, 'sendCodeAttentionChanged'>>, change: AttentionChange | undefined): void {
   if (!change) return;
-  // ownerId 仅用于内部路由；committedAt/observedSourceVersion 只用于服务端合并观测，不进入对外帧。
-  const { ownerId, committedAt, observedSourceVersion, ...payload } = change;
-  hub.sendCodeAttentionChanged?.(ownerId, payload, {
+  // ownerId 仅用于内部路由；时序/权限边界既作第三参传给真实 ClientHub，也随载荷保留供既有恢复回调中继透传，
+  // ClientHub 组帧时只输出公开白名单字段，不让这些内部元数据进入线上帧。
+  const { ownerId, committedAt, observedSourceVersion, permissionGeneration, ...publicFields } = change;
+  const meta = {
     ...(committedAt ? { committedAt } : {}),
     ...(observedSourceVersion ? { observedSourceVersion } : {}),
-  });
+    ...(permissionGeneration ? { permissionGeneration } : {}),
+  };
+  hub.sendCodeAttentionChanged?.(ownerId, { ...publicFields, ...meta }, meta);
 }
 
 /** 来源入口持有会话锁。重复上报只能命中同一个来源键。 */
@@ -813,21 +835,27 @@ export function mergeAttentionChanges(...changes: Array<AttentionChange | undefi
   if (!last) return;
   const affectedIds = [...new Set(committed.flatMap((change) => change.affectedIds))];
   const refetchAll = affectedIds.length > 100 || committed.some((change) => change.refetchAll);
-  const committedTimes = committed.map((change) => change.committedAt).filter((value): value is string => Boolean(value));
+  const committedTimes = committed.map((change) => change.committedAt)
+    .filter((value): value is string => typeof value === 'string' && value.length > 0 && Number.isFinite(Date.parse(value)))
+    .sort((left, right) => Date.parse(left) - Date.parse(right));
   const observedVersions = committed.map((change) => change.observedSourceVersion)
     .filter((value): value is string => Boolean(value));
   const observed = observedVersions.reduce(
     (max, value) => (BigInt(value) > BigInt(max) ? value : max),
     observedVersions[0] ?? last.revision
   );
+  const permissionGeneration = [...committed].reverse()
+    .find((change) => Boolean(change.permissionGeneration))?.permissionGeneration;
+  const dataEpoch = [...committed].reverse().find((change) => Boolean(change.dataEpoch))?.dataEpoch;
   return {
     ownerId: last.ownerId,
     revision: last.revision,
     refetchAll,
     affectedIds: refetchAll ? [] : affectedIds,
-    ...(last.dataEpoch ? { dataEpoch: last.dataEpoch } : {}),
+    ...(dataEpoch ? { dataEpoch } : {}),
     ...(committedTimes.length ? { committedAt: committedTimes[0] } : {}),
     observedSourceVersion: observed,
+    ...(permissionGeneration ? { permissionGeneration } : {}),
   };
 }
 
@@ -1485,7 +1513,7 @@ export async function commitVisitReadsTx(
   const dataEpoch = change.dataEpoch ?? await readDataEpoch(tx);
   const counts = await ownerCounts(tx, ownerId, refreshed.quiet, refreshed.meta.recentUnreadCount, nowText);
   const publishChange: AttentionChange = fullInvalidation
-    ? { ownerId, revision: refreshed.revision, affectedIds: [], refetchAll: true, dataEpoch }
+    ? { ...change, ownerId, revision: refreshed.revision, affectedIds: [], refetchAll: true, dataEpoch }
     : { ...change, ownerId, revision: refreshed.revision, dataEpoch };
   return { revision: refreshed.revision, changedIds, counts, dataEpoch, change: publishChange };
 }
@@ -1516,6 +1544,8 @@ export class CodeAttentionService {
                 ...(committed.change.committedAt ? { committedAt: committed.change.committedAt } : {}),
                 ...(committed.change.observedSourceVersion
                   ? { observedSourceVersion: committed.change.observedSourceVersion } : {}),
+                ...(committed.change.permissionGeneration
+                  ? { permissionGeneration: committed.change.permissionGeneration } : {}),
               }
             : undefined,
         };
@@ -1911,13 +1941,17 @@ export class CodeAttentionService {
             hiddenEventIds: expiry.settledIds,
           });
         }
-        return { ...refreshed, dataEpoch, committedAt: refreshed.bumped ? await dbNowText(tx) : undefined };
+        return {
+          ...refreshed, dataEpoch, permissionGeneration: await readOwnerPermissionGeneration(tx, ownerId),
+          committedAt: refreshed.bumped ? await dbNowText(tx) : undefined,
+        };
       });
       if (result.bumped) {
         publishAttentionChange(this.hub, {
           ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
           ...(result.committedAt ? { committedAt: result.committedAt } : {}),
           observedSourceVersion: result.revision,
+          permissionGeneration: result.permissionGeneration,
         });
       }
       return result;
@@ -2167,13 +2201,18 @@ export class CodeAttentionService {
       }
       const dataEpoch = await readDataEpoch(tx);
       const counts = await ownerCounts(tx, ownerId, refreshed.quiet, refreshed.meta.recentUnreadCount, nowText);
-      const [txClock] = await tx.query<{ committed_at: string }>(
-        `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at`
+      const [txClock] = await tx.query<{ committed_at: string; permission_generation: string }>(
+        `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at,
+                (SELECT (p.generation * 1000000 + u.token_version)::text
+                   FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1) AS permission_generation`,
+        [ownerId]
       );
+      if (!txClock?.permission_generation) throw new Error('code_attention_permission_state control record is missing');
       return {
         revision: refreshed.revision, quiet: refreshed.quiet, counts, dataEpoch,
         publish: actuallyChanged || refreshed.bumped,
         committedAt: changed?.committed_at ?? txClock?.committed_at,
+        permissionGeneration: txClock.permission_generation,
       };
     });
     if (result.publish) {
@@ -2181,6 +2220,7 @@ export class CodeAttentionService {
         ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
         ...(result.committedAt ? { committedAt: result.committedAt } : {}),
         observedSourceVersion: result.revision,
+        permissionGeneration: result.permissionGeneration,
       });
     }
     return { revision: result.revision, quiet: result.quiet, counts: result.counts };
@@ -2267,14 +2307,20 @@ export class CodeAttentionService {
         });
       }
       const counts = await ownerCounts(tx, ownerId, refreshed.quiet, refreshed.meta.recentUnreadCount, nowText);
-      const [txClock] = await tx.query<{ committed_at: string }>(
-        `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at`
+      const [txClock] = await tx.query<{ committed_at: string; permission_generation: string }>(
+        `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS committed_at,
+                (SELECT (p.generation * 1000000 + u.token_version)::text
+                   FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1) AS permission_generation`,
+        [ownerId]
       );
+      const permissionGeneration = txClock?.permission_generation ?? change?.permissionGeneration;
+      if (!permissionGeneration) throw new Error('code_attention_permission_state control record is missing');
       return {
         change, revision: refreshed.revision, changedIds, counts, dataEpoch,
         fullInvalidation,
         expiryBump: !change && refreshed.bumped,
         committedAt: change?.committedAt ?? txClock?.committed_at,
+        permissionGeneration,
       };
     });
     if (result.change && result.fullInvalidation) {
@@ -2282,14 +2328,19 @@ export class CodeAttentionService {
         ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
         ...(result.committedAt ? { committedAt: result.committedAt } : {}),
         observedSourceVersion: result.revision,
+        permissionGeneration: result.permissionGeneration,
       });
     } else if (result.change) {
-      publishAttentionChange(this.hub, { ...result.change, revision: result.revision });
+      publishAttentionChange(this.hub, {
+        ...result.change, revision: result.revision,
+        ...(result.change.permissionGeneration ? {} : { permissionGeneration: result.permissionGeneration }),
+      });
     } else if (result.expiryBump) {
       publishAttentionChange(this.hub, {
         ownerId, revision: result.revision, affectedIds: [], refetchAll: true, dataEpoch: result.dataEpoch,
         ...(result.committedAt ? { committedAt: result.committedAt } : {}),
         observedSourceVersion: result.revision,
+        permissionGeneration: result.permissionGeneration,
       });
     }
     return { revision: result.revision, changedIds: result.changedIds, counts: result.counts };
