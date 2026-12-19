@@ -144,6 +144,45 @@ function attentionQuery(query: Record<string, string | number | undefined>): str
 }
 
 const DEFAULT_TIMEOUT_MS = 30000;
+const ATTENTION_REFRESH_PROTOCOL = 1 as const;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type AccessTokenRefreshClaims = { sid: string; dataEpoch: string };
+
+/** 仅解析当前访问令牌的声明供新协议续期随请求提交，不校验签名，由服务端权威核验。 */
+function decodeAccessTokenRefreshClaims(token: string | null | undefined): AccessTokenRefreshClaims | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+    const payload = JSON.parse(atob(padded)) as { sid?: unknown; ep?: unknown };
+    if (typeof payload.sid !== 'string' || typeof payload.ep !== 'string') return null;
+    if (!UUID_PATTERN.test(payload.sid) || !UUID_PATTERN.test(payload.ep)) return null;
+    return { sid: payload.sid.toLowerCase(), dataEpoch: payload.ep.toLowerCase() };
+  } catch {
+    return null;
+  }
+}
+
+function createRefreshIntentId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let index = 0; index < bytes.length; index += 1) {
+      bytes[index] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 function pdfDraftPath(conversationId: string, draftId: string): string {
   return `/api/v1/conversations/${conversationId}/pdf-drafts/${draftId}`;
@@ -219,9 +258,48 @@ export class NBotApiClient {
   private refreshingOrigin: SessionIdentity | null | undefined;
   /** 仅记录本客户端刷新产生的后代身份，用来区分同登录续期与显式重新登录。 */
   private refreshLineage: Array<{ from: SessionIdentity | null; to: SessionIdentity | null }> = [];
+  /** 同一原操作续期复用的稳定意图；换登录、退出、新代或令牌更新后重新生成。 */
+  private refreshIntent: {
+    token: string;
+    generation: number;
+    sid: string;
+    dataEpoch: string;
+    intentId: string;
+  } | null = null;
 
   constructor(hooks: ApiHooks) {
     this.hooks = hooks;
+  }
+
+  /** 正常新协议续期从当前访问令牌声明读取同登录同代信息；旧令牌无声明时保留旧协议引导请求。 */
+  private buildRefreshRequestBody(refreshToken: string, origin: SessionIdentity | null): Record<string, unknown> {
+    const claims = decodeAccessTokenRefreshClaims(origin?.token);
+    if (!origin || !claims) {
+      this.refreshIntent = null;
+      return { refreshToken };
+    }
+    if (
+      !this.refreshIntent ||
+      this.refreshIntent.token !== origin.token ||
+      this.refreshIntent.generation !== origin.generation ||
+      this.refreshIntent.sid !== claims.sid ||
+      this.refreshIntent.dataEpoch !== claims.dataEpoch
+    ) {
+      this.refreshIntent = {
+        token: origin.token,
+        generation: origin.generation,
+        sid: claims.sid,
+        dataEpoch: claims.dataEpoch,
+        intentId: createRefreshIntentId(),
+      };
+    }
+    return {
+      refreshToken,
+      refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
+      sid: claims.sid,
+      dataEpoch: claims.dataEpoch,
+      intentId: this.refreshIntent.intentId,
+    };
   }
 
   /** 冻结本次访问的登录代际；令牌只在内存使用，不写入持久化或日志。 */
@@ -417,13 +495,14 @@ export class NBotApiClient {
         try {
           const refreshed = await this.request<AuthResp>('/api/v1/auth/refresh', {
             method: 'POST',
-            body: JSON.stringify({ refreshToken }),
+            body: JSON.stringify(this.buildRefreshRequestBody(refreshToken, origin)),
             skipRefresh: true,
           });
           if (!this.isOriginSessionCurrent(origin)) {
             return { status: 'stale' };
           }
           this.hooks.onTokensRefreshed?.(refreshed);
+          this.refreshIntent = null;
           const identity = this.captureRequestIdentity();
           this.rememberRefresh(origin, identity);
           return { status: 'ok', identity };
@@ -476,9 +555,10 @@ export class NBotApiClient {
   }
 
   public refreshSession(refreshToken: string): Promise<AuthResp> {
+    const origin = this.captureRequestIdentity();
     return this.request('/api/v1/auth/refresh', {
       method: 'POST',
-      body: JSON.stringify({ refreshToken }),
+      body: JSON.stringify(this.buildRefreshRequestBody(refreshToken, origin)),
       skipRefresh: true,
     });
   }
