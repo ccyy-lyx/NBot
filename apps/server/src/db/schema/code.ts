@@ -253,6 +253,128 @@ export const codeAttentionRecentGroups = pgTable('code_attention_recent_groups',
   index('idx_attention_groups_search').on(table.ownerUserId, table.codeSessionId, table.kind, table.firstAt, table.anchorId),
 ]);
 
+/** 0056：点击访问与固定批次；临时历史/候选/分块在恢复时从备份排除。 */
+export const codeAttentionVisits = pgTable('code_attention_visits', {
+  visitId: uuid('visit_id').defaultRandom().primaryKey(),
+  ownerUserId: uuid('owner_user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  sid: varchar('sid', { length: 64 }).notNull(),
+  permissionGeneration: bigint('permission_generation', { mode: 'bigint' }).notNull(),
+  dataEpoch: uuid('data_epoch').notNull(),
+  entryId: uuid('entry_id').notNull(),
+  entrySeq: bigint('entry_seq', { mode: 'bigint' }).notNull(),
+  sessionId: uuid('session_id').notNull(),
+  lowerRevision: bigint('lower_revision', { mode: 'bigint' }).notNull().default(0n),
+  upperRevision: bigint('upper_revision', { mode: 'bigint' }).notNull(),
+  hasLowerWatermark: boolean('has_lower_watermark').notNull().default(false),
+  queueState: varchar('queue_state', { length: 24 }).notNull().default('queued'),
+  intakeExpiresAt: timestamp('intake_expires_at', { withTimezone: true }).notNull(),
+  executionExpiresAt: timestamp('execution_expires_at', { withTimezone: true }).notNull(),
+  sealedAt: timestamp('sealed_at', { withTimezone: true }),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+  candidateDigest: varchar('candidate_digest', { length: 64 }).notNull(),
+  candidateCount: integer('candidate_count').notNull(),
+  candidateChunkCount: integer('candidate_chunk_count').notNull(),
+  kReceivedChunks: integer('k_received_chunks').notNull().default(0),
+  scanDone: boolean('scan_done').notNull().default(false),
+  scanCursorBucket: integer('scan_cursor_bucket').notNull().default(0),
+  scanCursorOccurredAt: timestamp('scan_cursor_occurred_at', { withTimezone: true }),
+  scanCursorId: uuid('scan_cursor_id'),
+  scannedCount: bigint('scanned_count', { mode: 'bigint' }).notNull().default(0n),
+  selectedIds: jsonb('selected_ids').notNull().default([]),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('code_attention_visits_entry_unique').on(table.ownerUserId, table.entryId, table.entrySeq),
+  index('idx_attention_visits_owner_queue').on(table.ownerUserId, table.queueState, table.createdAt, table.visitId),
+  index('idx_attention_visits_owner_entry').on(table.ownerUserId, table.entryId, table.entrySeq),
+  index('idx_attention_visits_session').on(table.ownerUserId, table.sessionId, table.createdAt),
+]);
+
+export const codeAttentionVisitKChunks = pgTable('code_attention_visit_k_chunks', {
+  visitId: uuid('visit_id').notNull().references(() => codeAttentionVisits.visitId, { onDelete: 'cascade' }),
+  chunkNo: integer('chunk_no').notNull(),
+  pageProof: text('page_proof').notNull(),
+  digest: varchar('digest', { length: 64 }).notNull(),
+  rowCount: integer('row_count').notNull(),
+  ordinalStart: integer('ordinal_start').notNull(),
+  receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  primaryKey({ columns: [table.visitId, table.chunkNo] }),
+  unique('code_attention_visit_k_chunks_unique_digest').on(table.visitId, table.chunkNo, table.digest),
+]);
+
+export const codeAttentionVisitKItems = pgTable('code_attention_visit_k_items', {
+  visitId: uuid('visit_id').notNull().references(() => codeAttentionVisits.visitId, { onDelete: 'cascade' }),
+  chunkNo: integer('chunk_no').notNull(),
+  kind: varchar('kind', { length: 24 }).notNull(),
+  sourceId: uuid('source_id'),
+  sourceEventId: uuid('source_event_id').notNull(),
+  ordinal: integer('ordinal').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.visitId, table.sourceEventId] }),
+  index('idx_attention_visit_k_items_ordinal').on(table.visitId, table.ordinal),
+]);
+
+export const codeAttentionVisitHistoryRefs = pgTable('code_attention_visit_history_refs', {
+  referenceId: uuid('reference_id').defaultRandom().primaryKey(),
+  visitId: uuid('visit_id').notNull().references(() => codeAttentionVisits.visitId, { onDelete: 'cascade' }),
+  kind: varchar('kind', { length: 24 }).notNull(),
+  sourceId: uuid('source_id'),
+  sourceEventId: uuid('source_event_id').notNull(),
+  sortAt: timestamp('sort_at', { withTimezone: true }).notNull(),
+  sortTieId: uuid('sort_tie_id').notNull(),
+  groupOptions: jsonb('group_options').notNull().default({}),
+  sessionId: uuid('session_id').notNull(),
+  permissionGeneration: bigint('permission_generation', { mode: 'bigint' }).notNull(),
+  readAt: timestamp('read_at', { withTimezone: true }),
+  ignoredAt: timestamp('ignored_at', { withTimezone: true }),
+  capturedAt: timestamp('captured_at', { withTimezone: true }).notNull().defaultNow(),
+  referenceRevision: bigint('reference_revision', { mode: 'bigint' }).notNull(),
+  bornRevision: bigint('born_revision', { mode: 'bigint' }),
+  eligibilityFromRevision: bigint('eligibility_from_revision', { mode: 'bigint' }),
+  eligibilityChangedRevision: bigint('eligibility_changed_revision', { mode: 'bigint' }),
+  allowedIgnored: boolean('allowed_ignored').notNull().default(false),
+}, (table) => [
+  unique('code_attention_visit_history_refs_unique').on(table.visitId, table.sourceEventId),
+  index('idx_attention_visit_history_refs_order').on(table.visitId, table.kind, table.sortAt, table.sortTieId),
+  index('idx_attention_visit_history_refs_session').on(table.visitId, table.sessionId, table.sortAt, table.sortTieId),
+]);
+
+export const codeAttentionVisitCandidates = pgTable('code_attention_visit_candidates', {
+  visitId: uuid('visit_id').notNull().references(() => codeAttentionVisits.visitId, { onDelete: 'cascade' }),
+  ordinal: integer('ordinal').notNull(),
+  kind: varchar('kind', { length: 24 }).notNull(),
+  sourceId: uuid('source_id'),
+  sourceEventId: uuid('source_event_id').notNull(),
+  batchNo: integer('batch_no'),
+  bornRevision: bigint('born_revision', { mode: 'bigint' }),
+  eligibilityFromRevision: bigint('eligibility_from_revision', { mode: 'bigint' }),
+  eligibilityChangedRevision: bigint('eligibility_changed_revision', { mode: 'bigint' }),
+  eligibilityOutcome: varchar('eligibility_outcome', { length: 16 }).notNull(),
+  fromK: boolean('from_k').notNull().default(false),
+  allowedIgnored: boolean('allowed_ignored').notNull().default(false),
+}, (table) => [
+  primaryKey({ columns: [table.visitId, table.ordinal] }),
+  unique('code_attention_visit_candidates_unique_event').on(table.visitId, table.sourceEventId),
+  index('idx_attention_visit_candidates_batch').on(table.visitId, table.batchNo, table.ordinal),
+]);
+
+export const codeAttentionVisitBatches = pgTable('code_attention_visit_batches', {
+  visitId: uuid('visit_id').notNull().references(() => codeAttentionVisits.visitId, { onDelete: 'cascade' }),
+  batchNo: integer('batch_no').notNull(),
+  state: varchar('state', { length: 24 }).notNull().default('pending'),
+  commitTokenHash: varchar('commit_token_hash', { length: 64 }),
+  permitExpiresAt: timestamp('permit_expires_at', { withTimezone: true }),
+  resultRevision: bigint('result_revision', { mode: 'bigint' }),
+  resultSummary: jsonb('result_summary'),
+  acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+  committedAt: timestamp('committed_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  primaryKey({ columns: [table.visitId, table.batchNo] }),
+  index('idx_attention_visit_batches_state').on(table.state, table.permitExpiresAt),
+]);
+
 export const codeMessages = pgTable('code_messages', {
   id: uuid('id').defaultRandom().primaryKey(),
   codeSessionId: uuid('code_session_id')

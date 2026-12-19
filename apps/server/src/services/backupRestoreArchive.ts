@@ -1296,6 +1296,12 @@ function validateTocAgainstMigrations(
     ['0052_code_context_cache.sql', 'code_session_context_cache'],
     ['0054_code_attention_groups.sql', 'code_attention_group_cache_meta'],
     ['0054_code_attention_groups.sql', 'code_attention_recent_groups'],
+    ['0056_code_attention_visits.sql', 'code_attention_visits'],
+    ['0056_code_attention_visits.sql', 'code_attention_visit_k_chunks'],
+    ['0056_code_attention_visits.sql', 'code_attention_visit_k_items'],
+    ['0056_code_attention_visits.sql', 'code_attention_visit_history_refs'],
+    ['0056_code_attention_visits.sql', 'code_attention_visit_candidates'],
+    ['0056_code_attention_visits.sql', 'code_attention_visit_batches'],
   ];
   for (const [migration, table] of expectedTables) {
     if (archivedSet.has(migration) !== toc.tables.has(table)) {
@@ -1303,10 +1309,19 @@ function validateTocAgainstMigrations(
     }
   }
   // 草稿与分组派生表只保留定义；旧应用回退后生成的归档可能夹带其数据项，统一允许并在回放时跳过。
+  const visitDerivedTables = [
+    'code_attention_visit_k_items',
+    'code_attention_visit_k_chunks',
+    'code_attention_visit_history_refs',
+    'code_attention_visit_candidates',
+    'code_attention_visit_batches',
+    'code_attention_visits',
+  ];
   const dataExcludedTables = new Set([
     'chat_pdf_drafts',
     'code_attention_group_cache_meta',
     'code_attention_recent_groups',
+    ...visitDerivedTables,
   ]);
   for (const table of toc.tables) {
     if (dataExcludedTables.has(table)) continue;

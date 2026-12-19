@@ -153,8 +153,19 @@ const LOGICAL_TABLES_ORDERED = [
 /** S19 恢复控制记录：原生/逻辑备份均排除，恢复时保留当前值而不是从旧归档回退。 */
 const RESTORE_CONTROL_TABLES = ['backup_restore_data_epoch', 'code_attention_permission_state'] as const;
 
+/** S20 临时访问数据/派生表：原生和逻辑备份均不写入其数据，恢复时清空后按权威来源重建。 */
+const VISIT_DERIVED_TABLES = [
+  'code_attention_visit_k_items',
+  'code_attention_visit_k_chunks',
+  'code_attention_visit_history_refs',
+  'code_attention_visit_candidates',
+  'code_attention_visit_batches',
+  'code_attention_visits',
+] as const;
+
 /** 0049 及更早的原生归档不包含这些新版新增表；恢复前按依赖逆序逐表精确处理。 */
 const RESTORE_COMPAT_DROP_TABLES = [
+  ...VISIT_DERIVED_TABLES,
   'code_attention_recent_groups',
   'code_attention_group_cache_meta',
   'chat_pdf_drafts',
@@ -1911,6 +1922,7 @@ export class BackupService {
       'chat_pdf_drafts',
       'code_attention_recent_groups',
       'code_attention_group_cache_meta',
+      ...VISIT_DERIVED_TABLES,
       ...RESTORE_CONTROL_TABLES,
     ]);
     for (const key of Object.keys(tables)) {
@@ -2106,6 +2118,13 @@ export class BackupService {
         archive.archive.deleteSync();
       }
       this.diagnostics.stage = 'migrate';
+      // S20 旧应用回退后生成的归档可能夹带临时访问派生行；回放后在同一恢复事务内清空，绝不保留。
+      for (const table of VISIT_DERIVED_TABLES) {
+        const present = await tx.query<{ present: string | null }>(
+          `SELECT to_regclass('public.${table}')::text AS present`
+        );
+        if (present[0]?.present) await tx.query(`DELETE FROM ${table}`);
+      }
       // 补迁移前显式切回 public 与行级安全，避免归档设置影响无模式限定 DDL。
       await tx.exec("SELECT pg_catalog.set_config('search_path', 'public', false)");
       await tx.exec('SET LOCAL row_security = off');
@@ -2137,7 +2156,9 @@ export class BackupService {
       }
       // 3b. 逻辑分支：先清派生分组/整理状态、PDF 草稿和权威表，再按既有外键顺序替换权威行。
       this.diagnostics.stage = 'logical';
-      const derivedTables = ['code_attention_recent_groups', 'code_attention_group_cache_meta'];
+      const derivedTables = [
+        'code_attention_recent_groups', 'code_attention_group_cache_meta', ...VISIT_DERIVED_TABLES,
+      ];
       for (const table of derivedTables) {
         const present = await tx.query<{ present: string | null }>(
           `SELECT to_regclass('public.${table}')::text AS present`
@@ -2204,7 +2225,7 @@ export class BackupService {
     if (Number(draftCount?.count ?? 0) !== 0) {
       throw new RestoreStageError('validate', 'RESTORE_DRAFT_CLEANUP_FAILED');
     }
-    for (const derived of ['code_attention_recent_groups', 'code_attention_group_cache_meta']) {
+    for (const derived of ['code_attention_recent_groups', 'code_attention_group_cache_meta', ...VISIT_DERIVED_TABLES]) {
       const present = await tx.query<{ present: string | null }>(
         `SELECT to_regclass('public.${derived}')::text AS present`
       );
@@ -2290,6 +2311,7 @@ export class BackupService {
       'chat_pdf_drafts',
       'code_attention_group_cache_meta',
       'code_attention_recent_groups',
+      ...VISIT_DERIVED_TABLES,
       '_nbot_migrations',
       'backup_configs',
       'backup_runs',
@@ -2323,6 +2345,19 @@ export class BackupService {
         'recent_unread_count', 'valid_until']],
       ['code_attention_recent_groups', ['owner_user_id', 'anchor_id', 'code_session_id', 'kind',
         'first_at', 'last_at', 'source_count', 'unread_count', 'generation']],
+      ['code_attention_visits', ['visit_id', 'owner_user_id', 'sid', 'permission_generation',
+        'data_epoch', 'entry_id', 'entry_seq', 'session_id', 'lower_revision', 'upper_revision',
+        'queue_state', 'intake_expires_at', 'execution_expires_at', 'sealed_at', 'closed_at']],
+      ['code_attention_visit_k_chunks', ['visit_id', 'chunk_no', 'page_proof', 'digest', 'row_count', 'ordinal_start']],
+      ['code_attention_visit_k_items', ['visit_id', 'chunk_no', 'kind', 'source_id', 'source_event_id', 'ordinal']],
+      ['code_attention_visit_history_refs', ['reference_id', 'visit_id', 'kind', 'source_id',
+        'source_event_id', 'sort_at', 'sort_tie_id', 'group_options', 'session_id',
+        'permission_generation', 'read_at', 'ignored_at', 'captured_at', 'reference_revision']],
+      ['code_attention_visit_candidates', ['visit_id', 'ordinal', 'kind', 'source_id',
+        'source_event_id', 'batch_no', 'born_revision', 'eligibility_from_revision',
+        'eligibility_changed_revision', 'eligibility_outcome']],
+      ['code_attention_visit_batches', ['visit_id', 'batch_no', 'state', 'commit_token_hash',
+        'permit_expires_at', 'result_revision', 'result_summary']],
       ['code_sessions', ['attention_archived_through_at', 'attention_resolved_through_seq',
         'attention_resolved_through_at', 'context_session_exclusions', 'context_prefs_revision']],
       ['code_session_context_cache', ['code_session_id', 'scope_key', 'settings_key',
@@ -2415,6 +2450,7 @@ export class BackupService {
         '--exclude-table-data=public.chat_pdf_drafts',
         '--exclude-table-data=public.code_attention_group_cache_meta',
         '--exclude-table-data=public.code_attention_recent_groups',
+        ...VISIT_DERIVED_TABLES.map((table) => `--exclude-table-data=public.${table}`),
         sanitizedUrl,
       ],
       {

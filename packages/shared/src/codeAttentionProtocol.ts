@@ -5,6 +5,7 @@
  */
 import { z } from 'zod';
 import type { CodeAttentionChanged } from './code.js';
+import { UuidSchema } from './common.js';
 
 /** 水位签名绑定的服务标识；验签时按同一固定服务名复核。 */
 export const ATTENTION_WATERMARK_SERVICE = 'nbot-hub';
@@ -54,6 +55,90 @@ export interface AttentionWatermarkPayload {
   wm: string;
   sat: string;
   vu: string;
+}
+
+/** S20 访问、页面凭证与固定批次的共享常量（仅数据形状与纯计算，不引入 Node 依赖）。 */
+export const ATTENTION_INTAKE_TTL_SECONDS = 120;
+export const ATTENTION_VISIT_EXECUTION_TTL_SECONDS = 900;
+export const ATTENTION_VISIT_BATCH_SIZE = 100;
+export const ATTENTION_VISIT_SCAN_STEP = 512;
+export const ATTENTION_VISIT_QUEUE_CHANNELS = 2;
+export const ATTENTION_PAGE_PROOF_TTL_SECONDS = 600;
+
+/** 访问和批次接口固定错误码；与 S19 旧写升级码分开，避免改变既有字典断言。 */
+export const ATTENTION_VISIT_ERRORS = {
+  INTAKE_INVALID: 'ATTENTION_VISIT_INTAKE_INVALID',
+  WATERMARK_INVALID: 'ATTENTION_VISIT_WATERMARK_INVALID',
+  CONTEXT_STALE: 'ATTENTION_VISIT_CONTEXT_STALE',
+  VISIT_SUPERSEDED: 'ATTENTION_VISIT_SUPERSEDED',
+  VISIT_CLOSED: 'ATTENTION_VISIT_CLOSED',
+  PAGE_PROOF_INVALID: 'ATTENTION_VISIT_PAGE_PROOF_INVALID',
+  K_MISMATCH: 'ATTENTION_VISIT_K_MISMATCH',
+  VISIT_NOT_SEALED: 'ATTENTION_VISIT_NOT_SEALED',
+  BATCH_CONFLICT: 'ATTENTION_VISIT_BATCH_CONFLICT',
+  PERMIT_INVALID: 'ATTENTION_VISIT_PERMIT_INVALID',
+  SELECTION_INVALID: 'ATTENTION_VISIT_SELECTION_INVALID',
+} as const;
+
+export type AttentionVisitOutcome = 'eligible' | 'outside' | 'ambiguous';
+
+export interface AttentionIntakeClaims {
+  v: 1;
+  typ: 'intake';
+  svc: string;
+  sub: string;
+  sid: string;
+  pg: string;
+  ep: string;
+  exp: string;
+}
+
+export interface AttentionPageProofIdentity {
+  kind: string;
+  sourceId: string | null;
+  sourceEventId: string;
+}
+
+export interface AttentionPageProofPayload {
+  v: 1;
+  typ: 'page';
+  svc: string;
+  sub: string;
+  sid: string;
+  pg: string;
+  ep: string;
+  pk: string;
+  pi: string;
+  rev: string;
+  items: Array<[string, string | null, string]>;
+  exp: string;
+}
+
+/** 已显示 K 的最小身份与首见位置；客户端不能附带资格结论。 */
+export const AttentionVisitKItemSchema = z.object({
+  kind: z.enum(['approval', 'question', 'failed', 'disconnected', 'aborted', 'root_completed']),
+  sourceId: UuidSchema.nullable().optional().transform((value) => value?.toLowerCase() ?? null),
+  sourceEventId: UuidSchema.transform((id) => id.toLowerCase()),
+  ordinal: z.number().int().min(0).max(10_000_000),
+}).strict();
+export type AttentionVisitKItem = z.infer<typeof AttentionVisitKItemSchema>;
+
+/** 规范化 K 身份与有序摘要文本；摘要哈希由服务端/测试用同一文本计算 sha256。 */
+export function canonicalAttentionKIdentity(item: Pick<AttentionVisitKItem, 'kind' | 'sourceId' | 'sourceEventId'>): string {
+  return `${item.kind}:${item.sourceEventId}:${item.sourceId ?? ''}`;
+}
+
+export function attentionKCanonicalText(items: Array<Pick<AttentionVisitKItem, 'kind' | 'sourceId' | 'sourceEventId' | 'ordinal'>>): string {
+  return [...items]
+    .sort((left, right) => left.ordinal - right.ordinal)
+    .map((item) => `${canonicalAttentionKIdentity(item)}@${item.ordinal}`)
+    .join('\n');
+}
+
+/** 页面响应随水位成对签发的显示凭证字段（列表/分组响应携带，供 S20 分块提交）。 */
+export interface AttentionPageProofDto {
+  pageProof: string;
+  pageProofExpiresAt: string;
 }
 
 /** 旧实时帧保留原字段与类型，只追加 `dataEpoch`（以及后续水位出口的签名字段）。 */

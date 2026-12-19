@@ -634,8 +634,7 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
             await new Promise((resolve) => setImmediate(resolve));
             const concurrentStarted = performance.now();
             const readResponsePromise = bundle.app.inject({
-              method: 'PATCH', url: '/api/v1/code/attention/events', headers: auth,
-              payload: { action: 'read', ids: [readTarget!.id] },
+              method: 'PATCH', url: `/api/v1/code/attention/events/${readTarget!.id}/read`, headers: auth,
             });
             const [ignoreResponse, readResponse] = await Promise.all([ignoreResponsePromise, readResponsePromise]);
             const concurrentWriteLatencyMs = round(performance.now() - concurrentStarted);
@@ -825,10 +824,24 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
               expect(response.statusCode, response.body).toBe(200);
               return response.json().data as unknown;
             };
-            const patchEvents = async (body: { action: 'read' | 'ignore' | 'unignore'; ids: string[] }) => {
+            const patchEvents = async (body: { action: 'ignore' | 'unignore'; ids: string[] }) => {
               const response = await request('PATCH', '/api/v1/code/attention/events', body);
               expect(response.statusCode, response.body).toBe(200);
               return response.json().data as { revision: string; changedIds: string[]; counts: Record<string, number> };
+            };
+            const readEvents = async (ids: string[]) => {
+              let revision = '0';
+              let counts: Record<string, number> = {};
+              const changedIds: string[] = [];
+              for (const id of ids) {
+                const response = await request('PATCH', `/api/v1/code/attention/events/${id}/read`);
+                expect(response.statusCode, response.body).toBe(200);
+                const data = response.json().data as { revision: string; changedIds: string[]; counts: Record<string, number> };
+                revision = data.revision;
+                counts = data.counts;
+                changedIds.push(...data.changedIds);
+              }
+              return { revision, changedIds: changedIds.sort(), counts };
             };
 
             const projectPath = path.join(home, 'project');
@@ -1121,7 +1134,7 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
             let readChanged = 0;
             for (let index = 0; index < readIds.length; index += 100) {
               const chunk = readIds.slice(index, index + 100);
-              const result = await patchEvents({ action: 'read', ids: chunk });
+              const result = await readEvents(chunk);
               expect(result.changedIds).toEqual([...chunk].sort());
               readBatchRequests += 1;
               readChanged += result.changedIds.length;
@@ -1347,7 +1360,7 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
             }
             const readReplayIds = readIds.slice(0, Math.min(50, readIds.length));
             const readReplay = readReplayIds.length
-              ? await patchEvents({ action: 'read', ids: readReplayIds }) : undefined;
+              ? await readEvents(readReplayIds) : undefined;
             if (readReplay) {
               expect(readReplay.changedIds).toEqual([]);
               expect(readReplay.revision).toBe(countsBeforeReplay.revision);
@@ -1563,9 +1576,7 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
             });
             await new Promise<void>((resolve) => setImmediate(resolve));
             const concurrentStarted = performance.now();
-            const readPromise = request('PATCH', '/api/v1/code/attention/events', {
-              action: 'read', ids: [readTargetRow!.id],
-            });
+            const readPromise = request('PATCH', `/api/v1/code/attention/events/${readTargetRow!.id}/read`);
             const [ignoreResponse, readResponse] = await Promise.all([ignorePromise, readPromise]);
             const concurrentWriteLatencyMs = round(performance.now() - concurrentStarted);
             txSpy.mockRestore();

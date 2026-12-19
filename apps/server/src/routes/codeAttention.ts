@@ -1,4 +1,10 @@
-import { ATTENTION_PROTOCOL_ERRORS, createSuccess, ErrorCode, UuidSchema } from '@nbot/shared';
+import {
+  ATTENTION_PROTOCOL_ERRORS,
+  AttentionVisitKItemSchema,
+  createSuccess,
+  ErrorCode,
+  UuidSchema,
+} from '@nbot/shared';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { AppError } from '../lib/errors.js';
@@ -20,6 +26,50 @@ const patch = z.discriminatedUnion('action', [
 ]);
 const preference = z.object({ quiet: z.boolean() }).strict();
 const groupQuery = z.object({ ...pagination, revision: z.string().regex(/^(0|[1-9]\d{0,18})$/) }).strict();
+const entrySeqSchema = z.string().regex(/^[1-9]\d{0,17}$/);
+const visitIdSchema = UuidSchema.transform((id) => id.toLowerCase());
+const createVisit = z.object({
+  dataEpoch: z.string().min(1).max(64),
+  entryId: UuidSchema.transform((id) => id.toLowerCase()),
+  entrySeq: entrySeqSchema,
+  sessionId: UuidSchema.transform((id) => id.toLowerCase()),
+  intake: z.string().min(32).max(4096),
+  selectedIds: z.array(UuidSchema.transform((id) => id.toLowerCase())).max(1000).default([]),
+  lowerWatermark: z.string().regex(/^(0|[1-9]\d{0,18})$/).optional(),
+  watermarkSignature: z.string().min(16).max(4096).optional(),
+  watermarkSnapshotAt: z.string().min(20).max(64).optional(),
+  watermarkValidUntil: z.string().min(20).max(64).optional(),
+  candidateDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  candidateCount: z.number().int().min(0).max(10_000_000),
+  candidateChunkCount: z.number().int().min(0).max(100_000),
+}).strict();
+const submitKChunk = z.object({
+  visitId: visitIdSchema,
+  chunkNo: z.number().int().min(1).max(100_000),
+  pageProof: z.string().min(32).max(262_144),
+  digest: z.string().regex(/^[0-9a-f]{64}$/),
+  rowCount: z.number().int().min(1).max(10_000),
+  ordinalStart: z.number().int().min(0).max(10_000_000),
+  items: z.array(AttentionVisitKItemSchema).min(1).max(2000),
+}).strict();
+const acceptBatch = z.object({
+  visitId: visitIdSchema,
+  batchNo: z.number().int().min(1).max(1_000_000),
+  pageConfirmed: z.boolean(),
+  entryId: UuidSchema.transform((id) => id.toLowerCase()).optional(),
+  entrySeq: entrySeqSchema.optional(),
+}).strict();
+const readVisit = z.object({
+  visitId: visitIdSchema,
+  batchNo: z.number().int().min(1).max(1_000_000),
+  commitPermit: z.string().min(16).max(512),
+  entrySeq: entrySeqSchema.optional(),
+}).strict();
+const visitStatus = z.object({
+  visitId: visitIdSchema,
+  batchNo: z.number().int().min(1).max(1_000_000).optional(),
+  entrySeq: entrySeqSchema.optional(),
+}).strict();
 
 function parseInput<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, value: unknown): T {
   const parsed = schema.safeParse(value);
@@ -57,24 +107,37 @@ function requireAttentionSession(request: FastifyRequest): AttentionProtocolActo
   };
 }
 
+function setPageProofHeaders(reply: { header(name: string, value: string): unknown }, data: unknown): void {
+  const proof = (data as { pageProof?: unknown }).pageProof;
+  const expires = (data as { pageProofExpiresAt?: unknown }).pageProofExpiresAt;
+  if (typeof proof === 'string') reply.header('x-nbot-page-proof', proof);
+  if (typeof expires === 'string') reply.header('x-nbot-page-proof-expires-at', expires);
+}
+
 export function registerCodeAttentionRoutes(app: FastifyInstance, guards: AuthGuards, service: CodeAttentionService): void {
   const owner = { preHandler: [guards.requireOwner] };
   const base = '/api/v1/code/attention';
   app.get(base, owner, async (request, reply) => {
     const actor = requireAttentionSession(request);
+    const data = await service.list(request.authUser!.id, parseInput(listQuery, request.query), actor);
     reply.header('Cache-Control', 'no-store');
-    return createSuccess(await service.list(request.authUser!.id, parseInput(listQuery, request.query), actor));
+    setPageProofHeaders(reply, data);
+    return createSuccess(data);
   });
   app.get(`${base}/counts`, owner, async (request, reply) => {
     const actor = requireAttentionSession(request);
+    const data = await service.counts(request.authUser!.id, actor);
     reply.header('Cache-Control', 'no-store');
-    return createSuccess(await service.counts(request.authUser!.id, actor));
+    setPageProofHeaders(reply, data);
+    return createSuccess(data);
   });
   app.get(`${base}/groups/:id`, owner, async (request, reply) => {
     const actor = requireAttentionSession(request);
     const id = parseInput(UuidSchema, (request.params as { id: string }).id).toLowerCase();
+    const data = await service.group(request.authUser!.id, id, parseInput(groupQuery, request.query), actor);
     reply.header('Cache-Control', 'no-store');
-    return createSuccess(await service.group(request.authUser!.id, id, parseInput(groupQuery, request.query), actor));
+    setPageProofHeaders(reply, data);
+    return createSuccess(data);
   });
   app.patch(`${base}/events`, owner, async (request) => {
     // Owner 检查已由 preHandler 完成；任何旧 read 请求（单条、多条、手动/自动）都在解析与查询前固定 422。
@@ -95,5 +158,35 @@ export function registerCodeAttentionRoutes(app: FastifyInstance, guards: AuthGu
     requireAttentionSession(request);
     const { quiet } = parseInput(preference, request.body);
     return createSuccess(await service.preference(request.authUser!.id, quiet));
+  });
+  app.get(`${base}/visits/capability`, owner, async (request, reply) => {
+    const actor = requireAttentionSession(request);
+    reply.header('Cache-Control', 'no-store');
+    return createSuccess(await service.visits.capability(actor));
+  });
+  app.post(`${base}/visits`, owner, async (request, reply) => {
+    const actor = requireAttentionSession(request);
+    reply.header('Cache-Control', 'no-store');
+    return createSuccess(await service.visits.create(actor, parseInput(createVisit, request.body)));
+  });
+  app.post(`${base}/visits/k-chunks`, owner, async (request) => {
+    const actor = requireAttentionSession(request);
+    return createSuccess(await service.visits.submitKChunks(actor, parseInput(submitKChunk, request.body)));
+  });
+  app.post(`${base}/visits/batches/accept`, owner, async (request) => {
+    const actor = requireAttentionSession(request);
+    return createSuccess(await service.visits.acceptBatch(actor, parseInput(acceptBatch, request.body)));
+  });
+  app.patch(`${base}/visits/read`, owner, async (request) => {
+    const actor = requireAttentionSession(request);
+    return createSuccess(await service.visits.commitRead(actor, parseInput(readVisit, request.body)));
+  });
+  app.post(`${base}/visits/status`, owner, async (request) => {
+    const actor = requireAttentionSession(request);
+    return createSuccess(await service.visits.status(actor, parseInput(visitStatus, request.body)));
+  });
+  app.post(`${base}/visits/close`, owner, async (request) => {
+    const actor = requireAttentionSession(request);
+    return createSuccess(await service.visits.close(actor, parseInput(visitStatus, request.body)));
   });
 }

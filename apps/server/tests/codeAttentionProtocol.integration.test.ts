@@ -303,7 +303,9 @@ it('0055 空库迁移、0049→0054 旧行补当前代、二次迁移无变化�
        VALUES ($1, $2, 'failed', 'old:1', NOW()) RETURNING id`, [user!.id, session!.id]
     );
     const applied = await upgradedDb.runMigrations();
-    expect(applied).toEqual(['0055_code_attention_order_epoch.sql']);
+    // S20 0056 紧接 0055 增量应用；允许同批应用后续合法迁移，旧行顺序证据仍保持空。
+    expect(applied.slice(0, 1)).toEqual(['0055_code_attention_order_epoch.sql']);
+    if (applied.length > 1) expect(applied.slice(1)).toEqual(['0056_code_attention_visits.sql']);
     expect(await upgradedDb.runMigrations()).toEqual([]);
     const epoch = await upgradedDb.query<{ data_epoch: string }>(
       'SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton'

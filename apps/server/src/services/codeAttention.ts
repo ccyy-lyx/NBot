@@ -3,6 +3,7 @@ import {
   ErrorCode,
   type AttentionAction,
   type AttentionKind,
+  type AttentionPageProofIdentity,
   type AttentionWatermarkDto,
   type CodeAttentionChanged,
   type CodeAttentionCountsDto,
@@ -41,6 +42,7 @@ import {
   resolveProtocolSigningSecret,
   type AttentionProtocolActor,
 } from './codeAttentionProtocol.js';
+import { CodeAttentionVisitsService, issueAttentionPageProofTx } from './codeAttentionVisits.js';
 
 const TITLES: Record<AttentionKind, string> = {
   approval: '待审批', question: '待回答', failed: '运行失败',
@@ -1389,15 +1391,101 @@ function isRetryableSnapshotError(error: unknown): boolean {
   return code === '40001' || code === '40P01' || code === '55P03';
 }
 
+/**
+ * S20 固定批次的原子读提交：只推进已经由命中的 eligible 事件（调用前已更新 read_at），
+ * 同事务合并到期、推进账号版本、更新投影并返回同版计数与待发布变更。
+ */
+export async function commitVisitReadsTx(
+  tx: DbTx,
+  ownerId: string,
+  eventIds: string[]
+): Promise<{
+  revision: string;
+  changedIds: string[];
+  counts: CodeAttentionCountsDto;
+  dataEpoch: string;
+  change?: AttentionChange;
+}> {
+  const nowText = await dbNowText(tx);
+  if (!eventIds.length) {
+    const [state] = await tx.query<{ revision: string; quiet: boolean; recent_unread_count: string }>(
+      `SELECT COALESCE(os.revision, 0)::text AS revision, COALESCE(os.quiet, FALSE) AS quiet,
+          COALESCE(meta.recent_unread_count, 0)::text AS recent_unread_count
+         FROM (SELECT 1) AS anchor
+         LEFT JOIN code_attention_owner_state os ON os.owner_user_id = $1
+         LEFT JOIN code_attention_group_cache_meta meta ON meta.owner_user_id = $1`,
+      [ownerId]
+    );
+    const counts = await ownerCounts(tx, ownerId, Boolean(state?.quiet),
+      state?.recent_unread_count ?? '0', nowText);
+    return {
+      revision: state?.revision ?? '0', changedIds: [], counts,
+      dataEpoch: await readDataEpoch(tx),
+    };
+  }
+  const expiry = await settleExpiredRecentEventsTx(tx, ownerId, nowText);
+  const changedIds = [...eventIds].sort();
+  const spans = await spansForEventIds(tx, ownerId, changedIds);
+  let hint: ProjectionWriteHint;
+  let fullInvalidation = false;
+  if (expiry.settledCount > 0) {
+    fullInvalidation = true;
+    hint = expiry.overflow
+      ? { kind: 'dirty' }
+      : {
+          kind: 'partitions',
+          spans: mergePartitionSpans([...expiry.spans, ...spans]),
+          recomputeExpiry: true,
+          nowText,
+          settlementOnly: spans.length === 0,
+        };
+  } else if (spans.length === 0) {
+    hint = { kind: 'read', eventIds: changedIds };
+  } else {
+    hint = { kind: 'partitions', spans: mergePartitionSpans(spans), recomputeExpiry: false };
+  }
+  const evidence = expiry.settledCount > 0 ? { hiddenEventIds: expiry.settledIds } : undefined;
+  const change = await advanceRevisionNoBatch(tx, ownerId, changedIds, false, hint, {
+    settleExpiry: false, evidence,
+  });
+  const refreshed = await refreshOwnerProjectionTx(tx, ownerId, { allowExpiryBump: false });
+  const dataEpoch = change.dataEpoch ?? await readDataEpoch(tx);
+  const counts = await ownerCounts(tx, ownerId, refreshed.quiet, refreshed.meta.recentUnreadCount, nowText);
+  const publishChange: AttentionChange = fullInvalidation
+    ? { ownerId, revision: refreshed.revision, affectedIds: [], refetchAll: true, dataEpoch }
+    : { ...change, ownerId, revision: refreshed.revision, dataEpoch };
+  return { revision: refreshed.revision, changedIds, counts, dataEpoch, change: publishChange };
+}
+
 export class CodeAttentionService {
   private readonly cursorKey = randomBytes(32);
   private timer?: ReturnType<typeof setInterval>;
   private sweep?: Promise<void>;
   private reconcileCursor: string | null = null;
   private paused = false;
+  readonly visits: CodeAttentionVisitsService;
 
   constructor(private readonly db: DbContext, private readonly hub: ClientHub,
-    private readonly withSession: <T>(sessionId: string, work: () => Promise<T>) => Promise<T>) {}
+    private readonly withSession: <T>(sessionId: string, work: () => Promise<T>) => Promise<T>) {
+    this.visits = new CodeAttentionVisitsService(this.db, {
+      commitReads: async (tx, ownerId, eventIds) => {
+        const committed = await commitVisitReadsTx(tx, ownerId, eventIds);
+        return {
+          ...committed,
+          change: committed.change
+            ? {
+                ownerId: committed.change.ownerId,
+                revision: committed.change.revision,
+                affectedIds: committed.change.affectedIds,
+                refetchAll: committed.change.refetchAll,
+                dataEpoch: committed.change.dataEpoch ?? committed.dataEpoch,
+              }
+            : undefined,
+        };
+      },
+      publishChange: (change) => publishAttentionChange(this.hub, change as AttentionChange | undefined),
+    });
+  }
 
   async start(onError: () => void): Promise<void> {
     if (this.timer) return;
@@ -1468,8 +1556,9 @@ export class CodeAttentionService {
     exec: DbTx | DbContext,
     actor: AttentionProtocolActor | undefined,
     result: T,
-    revision: string
-  ): Promise<T & Partial<AttentionWatermarkDto> & { dataEpoch?: string; permissionGeneration?: string }> {
+    revision: string,
+    page?: { kind: string; id: string; items: AttentionPageProofIdentity[] }
+  ): Promise<T & Partial<AttentionWatermarkDto> & { dataEpoch?: string; permissionGeneration?: string; pageProof?: string; pageProofExpiresAt?: string }> {
     if (!actor || actor.role !== 'owner') return result;
     const watermark = await issueAttentionWatermarkTx(
       exec,
@@ -1477,7 +1566,15 @@ export class CodeAttentionService {
       actor,
       { watermark: revision }
     );
-    return {
+    const proof = await issueAttentionPageProofTx(exec, resolveProtocolSigningSecret(this.db), actor, {
+      dataEpoch: watermark.dataEpoch, permissionGeneration: watermark.permissionGeneration,
+    }, {
+      kind: page?.kind ?? 'response',
+      id: page?.id ?? 'attention',
+      revision,
+      items: page?.items ?? [],
+    });
+    const combined = {
       ...result,
       dataEpoch: watermark.dataEpoch,
       permissionGeneration: watermark.permissionGeneration,
@@ -1486,6 +1583,10 @@ export class CodeAttentionService {
       watermarkSnapshotAt: watermark.watermarkSnapshotAt,
       watermarkValidUntil: watermark.watermarkValidUntil,
     };
+    // pageProof 作为响应头传递，不改变既有列表/计数正文形状；非枚举属性只供 HTTP 路由取头。
+    Object.defineProperty(combined, 'pageProof', { value: proof.pageProof, enumerable: false, configurable: true });
+    Object.defineProperty(combined, 'pageProofExpiresAt', { value: proof.pageProofExpiresAt, enumerable: false, configurable: true });
+    return combined;
   }
 
   private async withFreshSnapshot<T>(
@@ -1682,7 +1783,14 @@ export class CodeAttentionService {
           { id: lastGroup.id, at: lastGroup.last_at_text }) : null;
       return { ...state, counts, pending: [], recent, ignored: [], nextCursor: next };
     });
-    return this.withWatermarkResult(this.db, actor, result, result.revision);
+    const pageItems: AttentionPageProofIdentity[] = [
+      ...result.pending,
+      ...result.recent.flatMap((group) => group.items),
+    ].filter((item) => item.readAt === null && item.ignoredAt === null)
+      .map((item) => ({ kind: item.kind, sourceId: item.sourceId ?? null, sourceEventId: item.id }));
+    return this.withWatermarkResult(this.db, actor, result, result.revision, {
+      kind: 'list', id: `list:${query.view}:${query.sessionId ?? ''}`, items: pageItems,
+    });
   }
 
   async group(ownerId: string, id: string, query: { revision: string; limit: number; cursor?: string },
@@ -1710,7 +1818,12 @@ export class CodeAttentionService {
         items: rows.map(asDto), cursor: next,
       };
     });
-    return this.withWatermarkResult(this.db, actor, result, query.revision);
+    const pageItems: AttentionPageProofIdentity[] = result.items
+      .filter((item) => item.readAt === null && item.ignoredAt === null)
+      .map((item) => ({ kind: item.kind, sourceId: item.sourceId ?? null, sourceEventId: item.id }));
+    return this.withWatermarkResult(this.db, actor, result, query.revision, {
+      kind: 'group', id: `group:${id}`, items: pageItems,
+    });
   }
 
   async counts(ownerId: string, actor?: AttentionProtocolActor) {
@@ -1718,7 +1831,9 @@ export class CodeAttentionService {
       ...ctx.state,
       counts: await ownerCounts(tx, ownerId, ctx.state.quiet, ctx.meta.recentUnreadCount, ctx.nowText),
     }));
-    return this.withWatermarkResult(this.db, actor, result, result.revision);
+    return this.withWatermarkResult(this.db, actor, result, result.revision, {
+      kind: 'counts', id: `counts:${result.revision}`, items: [],
+    });
   }
 
   async preference(ownerId: string, quiet: boolean): Promise<State & { counts: CodeAttentionCountsDto }> {

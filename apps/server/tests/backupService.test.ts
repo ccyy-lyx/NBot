@@ -1103,11 +1103,11 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         const ids = await seedPostgresBase(db, '0049-history');
         const archive = await exportArchive(db, url);
 
-        // 同一数据库升级到 0055 并写入“现库新数据”和一份临时草稿（允许同批应用后续合法迁移）。
-        expect((await db.runMigrations()).slice(-6)).toEqual([
+        // 同一数据库升级到 0056 并写入“现库新数据”和一份临时草稿（允许同批应用后续合法迁移）。
+        expect((await db.runMigrations()).slice(-7)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
           '0053_backup_restore_request_identity.sql', '0054_code_attention_groups.sql',
-          '0055_code_attention_order_epoch.sql',
+          '0055_code_attention_order_epoch.sql', '0056_code_attention_visits.sql',
         ]);
         await db.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
           VALUES ($1, 'user', 'current-only-0052')`, [ids.conversationId]);
@@ -1126,9 +1126,12 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         expect(await db.query('SELECT count(*)::int AS count FROM chat_pdf_drafts')).toEqual([{ count: 0 }]);
         const newTables = ['chat_pdf_drafts', 'code_attention_meta', 'code_attention_events',
           'code_attention_owner_state', 'code_attention_group_cache_meta', 'code_attention_recent_groups',
+          'code_attention_visits', 'code_attention_visit_k_chunks', 'code_attention_visit_k_items',
+          'code_attention_visit_history_refs', 'code_attention_visit_candidates',
+          'code_attention_visit_batches',
           'code_session_context_cache', 'backup_restore_data_epoch', 'code_attention_permission_state'];
         expect(await db.query(`SELECT tablename FROM pg_tables WHERE schemaname = 'public'
-          AND tablename = ANY($1::text[]) ORDER BY tablename`, [newTables])).toHaveLength(9);
+          AND tablename = ANY($1::text[]) ORDER BY tablename`, [newTables])).toHaveLength(15);
         expect(await db.query(`SELECT indexname FROM pg_indexes WHERE schemaname = 'public'
           AND indexname = ANY($1::text[]) ORDER BY indexname`,
         [['idx_chat_pdf_expiry', 'idx_chat_pdf_scope', 'uq_chat_pdf_bound', 'idx_attention_active',
@@ -1142,10 +1145,10 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         expect(await db.query(`SELECT count(*)::int AS count FROM code_attention_meta`)).toEqual([{ count: 1 }]);
         const migrations = await db.query<{ filename: string }>(
           'SELECT filename FROM _nbot_migrations ORDER BY filename');
-        expect(migrations.slice(-6).map((row) => row.filename)).toEqual([
+        expect(migrations.slice(-7).map((row) => row.filename)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
           '0053_backup_restore_request_identity.sql', '0054_code_attention_groups.sql',
-          '0055_code_attention_order_epoch.sql',
+          '0055_code_attention_order_epoch.sql', '0056_code_attention_visits.sql',
         ]);
         expect(await db.runMigrations()).toEqual([]);
       } finally {
@@ -3735,6 +3738,97 @@ it('S19 逻辑备份排除数据代/权限控制记录，恢复保留当前控�
     const [permAfterTampered] = await bundle.dbContext.query<{ generation: string }>(
       'SELECT generation::text AS generation FROM code_attention_permission_state WHERE singleton');
     expect(permAfterTampered!.generation).toBe('6');
+  } finally {
+    await bundle.close();
+    await storage.close();
+  }
+}, 120_000);
+
+it('S20 逻辑备份排除临时访问/批次/K分块数据，恢复清空派生表并忽略旧归档夹带', async () => {
+  const storage = await startMemoryWebDav();
+  const jwtSecret = randomUUID();
+  const bundle = await createApp({
+    databaseUrl: 'pglite://memory', logger: false, masterKey: testMasterKey,
+    jwtSecret, backupKey: testBackupKey, enableBackupScheduler: false,
+  });
+  try {
+    const setup = await bundle.app.inject({ method: 'POST', url: '/api/v1/auth/setup-owner',
+      payload: { username: 's20_backup_owner', displayName: 'S20', password: `Test-${randomUUID()}` } });
+    expect(setup.statusCode).toBe(201);
+    const ownerId = setup.json().data.user.id as string;
+    const [node] = await bundle.dbContext.query<{ id: string }>(
+      "INSERT INTO worker_nodes (node_key, hostname, platform) VALUES ('s20-node','local','win32') RETURNING id");
+    const [project] = await bundle.dbContext.query<{ id: string }>(
+      "INSERT INTO authorized_projects (worker_node_id, name, abs_path) VALUES ($1,'s20','C:/s20') RETURNING id", [node.id]);
+    const [session] = await bundle.dbContext.query<{ id: string }>(
+      "INSERT INTO code_sessions (project_id, agent_id, title) VALUES ($1,'codex','S20') RETURNING id", [project.id]);
+    const visitId = randomUUID();
+    const entryId = randomUUID();
+    const eventId = randomUUID();
+    await bundle.dbContext.query(
+      `INSERT INTO code_attention_visits
+        (visit_id, owner_user_id, sid, permission_generation, data_epoch, entry_id, entry_seq, session_id,
+         lower_revision, upper_revision, queue_state, intake_expires_at, execution_expires_at,
+         candidate_digest, candidate_count, candidate_chunk_count)
+       SELECT $1, $2, 'sid', 1, b.data_epoch, $3, 1, $4, 0, 0, 'sealed', NOW() + INTERVAL '1 minute',
+         NOW() + INTERVAL '10 minutes', $5, 1, 1 FROM backup_restore_data_epoch b WHERE singleton`,
+      [visitId, ownerId, entryId, session.id, 'a'.repeat(64)]
+    );
+    await bundle.dbContext.query(
+      `INSERT INTO code_attention_visit_k_chunks (visit_id, chunk_no, page_proof, digest, row_count, ordinal_start)
+       VALUES ($1, 1, 's20-page-proof-marker', $2, 1, 1)`, [visitId, 'b'.repeat(64)]
+    );
+    await bundle.dbContext.query(
+      `INSERT INTO code_attention_visit_k_items (visit_id, chunk_no, kind, source_id, source_event_id, ordinal)
+       VALUES ($1, 1, 'approval', $2, $3, 1)`, [visitId, randomUUID(), eventId]
+    );
+    await bundle.dbContext.query(
+      `INSERT INTO code_attention_visit_history_refs
+        (visit_id, kind, source_event_id, sort_at, sort_tie_id, session_id, permission_generation, reference_revision)
+       VALUES ($1, 'approval', $2, NOW(), $2, $3, 1, 0)`, [visitId, eventId, session.id]
+    );
+    await bundle.dbContext.query(
+      `INSERT INTO code_attention_visit_candidates
+        (visit_id, ordinal, kind, source_event_id, batch_no, eligibility_outcome)
+       VALUES ($1, 1, 'approval', $2, 1, 'eligible')`, [visitId, eventId]
+    );
+    await bundle.dbContext.query(
+      `INSERT INTO code_attention_visit_batches (visit_id, batch_no, state)
+       VALUES ($1, 1, 'committed')`, [visitId]
+    );
+    await bundle.backupService.saveConfig({ targetType: 'webdav', endpoint: storage.endpoint, bucket: '',
+      region: 'auto', prefix: 's20-logical', accessKey: '', secretKey: '', username: 'u', password: 'p',
+      cronExpr: '0 3 * * *', retentionDays: 7, enabled: false });
+    const backupRun = await bundle.backupService.runBackup('manual');
+    expect(backupRun.status).toBe('success');
+    const uploaded = storage.objects.get([...storage.objects.keys()][0]!)!;
+    const snapshot = JSON.parse(gunzipSync(decryptBuffer(uploaded.subarray(8), testBackupKey)).toString('utf8'));
+    const visitTables = Object.keys(snapshot.tables).filter((table) => table.startsWith('code_attention_visit'));
+    expect(visitTables).toEqual([]);
+    // 归档夹带旧应用可能写入的访问派生行：恢复忽略并清空当前临时表，不进入权威数据。
+    const tampered = JSON.parse(JSON.stringify(snapshot));
+    tampered.tables.code_attention_visits = [{
+      visit_id: visitId, owner_user_id: ownerId, sid: 'sid', permission_generation: 1,
+      data_epoch: randomUUID(), entry_id: entryId, entry_seq: 1, session_id: session.id,
+      lower_revision: 0, upper_revision: 0, queue_state: 'sealed',
+      intake_expires_at: new Date().toISOString(), execution_expires_at: new Date().toISOString(),
+      candidate_digest: 'a'.repeat(64), candidate_count: 1, candidate_chunk_count: 1,
+    }];
+    const tamperedBlob = Buffer.concat([
+      Buffer.from('NBOTBK01', 'ascii'),
+      encryptBuffer(gzipSync(Buffer.from(JSON.stringify(tampered), 'utf8')), testBackupKey),
+    ]);
+    const tamperedObjectKey = backupRun.objectKey!.replace(/[^/]+$/, `s20-tampered-${randomUUID()}.nbotbk.enc`);
+    storage.objects.set([...storage.objects.keys()][0]!.replace(/[^/]+$/, tamperedObjectKey.split('/').pop()!), tamperedBlob);
+    const restored = await bundle.backupService.restoreBackup(tamperedObjectKey);
+    expect(restored.status).toBe('success');
+    for (const table of ['code_attention_visits', 'code_attention_visit_k_chunks',
+      'code_attention_visit_k_items', 'code_attention_visit_history_refs',
+      'code_attention_visit_candidates', 'code_attention_visit_batches']) {
+      const [row] = await bundle.dbContext.query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM ${table}`);
+      expect(row!.count, table).toBe(0);
+    }
   } finally {
     await bundle.close();
     await storage.close();
