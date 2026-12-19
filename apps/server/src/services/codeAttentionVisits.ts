@@ -9,8 +9,14 @@ import {
   ATTENTION_INTAKE_TTL_SECONDS,
   ATTENTION_PAGE_PROOF_TTL_SECONDS,
   ATTENTION_VISIT_BATCH_SIZE,
+  ATTENTION_VISIT_DIAGNOSTIC_AFTER_MS,
   ATTENTION_VISIT_ERRORS,
   ATTENTION_VISIT_EXECUTION_TTL_SECONDS,
+  ATTENTION_VISIT_LOCK_TIMEOUT_MS,
+  ATTENTION_VISIT_PAGE_BUDGET,
+  ATTENTION_VISIT_PAGE_SIZE,
+  ATTENTION_VISIT_PROGRESS_AFTER_MS,
+  ATTENTION_VISIT_QUEUE_CHANNELS,
   ATTENTION_VISIT_SCAN_STEP,
   ATTENTION_WATERMARK_SERVICE,
   attentionKCanonicalText,
@@ -196,7 +202,6 @@ export function verifyAttentionPageProof(
   }
 }
 
-const PENDING_KINDS = ['approval', 'question'] as const;
 const VISIT_PERMIT_TTL_SECONDS = 60;
 const OWNER_STATE_REVISION_SQL = (alias = 'os') =>
   `COALESCE((SELECT ${alias}.revision::text FROM code_attention_owner_state ${alias} WHERE ${alias}.owner_user_id = $1), '0')`;
@@ -299,8 +304,72 @@ interface VisitRow {
   scan_cursor_id: string | null;
   scanned_count: string;
   selected_ids: unknown;
+  budget_planned: boolean;
+  queued_at: string;
+  last_progress_at: string | null;
+  progress_steps: number;
+  last_channel: number | null;
+  lock_wait_ms: string;
+  lock_wait_count: number;
+  last_lock_wait_ms: number;
+  no_progress_count: number;
+  pages_used: number;
+  page_budget_total: number;
+  pending_total: string;
+  recent_total: string;
+  pending_allowed: string;
+  recent_allowed: string;
+  pending_scanned: string;
+  recent_scanned: string;
+  remaining_unconfirmed: string;
+  budget_exhausted: boolean;
   created_at: string;
 }
+
+interface SliceOutcome {
+  kind: 'progress' | 'done' | 'switch' | 'stale' | 'expired' | 'lock_timeout' | 'error';
+  progressed: boolean;
+  rowsStored: number;
+  lockWaitMs: number;
+  channel: number;
+}
+
+interface SliceTimelineEntry {
+  seq: number;
+  ownerId: string;
+  visitId: string;
+  deviceKey: string;
+  channel: number;
+  round: number;
+  trigger: 'create' | 'status' | 'scheduler';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  rowsStored: number;
+  progressed: boolean;
+  lockWaitMs: number;
+  outcome: SliceOutcome['kind'];
+}
+
+const VISIT_COLUMNS_SQL = `visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
+  permission_generation::text AS permission_generation, data_epoch::text AS data_epoch,
+  entry_id::text AS entry_id, entry_seq::text AS entry_seq, session_id::text AS session_id,
+  lower_revision::text AS lower_revision, upper_revision::text AS upper_revision,
+  has_lower_watermark, queue_state,
+  ${isoTextSql('intake_expires_at')} AS intake_expires_at,
+  ${isoTextSql('execution_expires_at')} AS execution_expires_at,
+  ${isoTextSql('sealed_at')} AS sealed_at, ${isoTextSql('closed_at')} AS closed_at,
+  candidate_digest, candidate_count, candidate_chunk_count, k_received_chunks,
+  scan_done, scan_cursor_bucket, ${isoTextSqlUs('scan_cursor_occurred_at')} AS scan_cursor_occurred_at,
+  scan_cursor_id::text AS scan_cursor_id, scanned_count::text AS scanned_count,
+  selected_ids, budget_planned, ${isoTextSql('queued_at')} AS queued_at,
+  ${isoTextSql('last_progress_at')} AS last_progress_at, progress_steps, last_channel,
+  lock_wait_ms::text AS lock_wait_ms, lock_wait_count, last_lock_wait_ms, no_progress_count,
+  pages_used, page_budget_total, pending_total::text AS pending_total, recent_total::text AS recent_total,
+  pending_allowed::text AS pending_allowed, recent_allowed::text AS recent_allowed,
+  pending_scanned::text AS pending_scanned, recent_scanned::text AS recent_scanned,
+  remaining_unconfirmed::text AS remaining_unconfirmed, budget_exhausted,
+  ${isoTextSql('created_at')} AS created_at`;
 
 interface EventFactRow {
   [key: string]: unknown;
@@ -456,6 +525,7 @@ function visitDto(row: VisitRow) {
     upperRevision: row.upper_revision,
     queueState: row.queue_state,
     sealed: row.sealed_at !== null,
+    scanDone: row.scan_done,
     sealedAt: row.sealed_at,
     closedAt: row.closed_at,
     intakeExpiresAt: row.intake_expires_at,
@@ -464,10 +534,47 @@ function visitDto(row: VisitRow) {
     candidateCount: row.candidate_count,
     candidateChunkCount: row.candidate_chunk_count,
     receivedChunkCount: row.k_received_chunks,
+    scannedCount: row.scanned_count,
+    queuedAt: row.queued_at,
+    lastProgressAt: row.last_progress_at,
+    progressSteps: row.progress_steps,
+    lastChannel: row.last_channel,
+    lockWaitMs: row.lock_wait_ms,
+    lockWaitCount: row.lock_wait_count,
+    lastLockWaitMs: row.last_lock_wait_ms,
+    noProgressCount: row.no_progress_count,
+    pagesUsed: row.pages_used,
+    pageBudgetTotal: row.page_budget_total,
+    pendingTotal: row.pending_total,
+    recentTotal: row.recent_total,
+    pendingAllowed: row.pending_allowed,
+    recentAllowed: row.recent_allowed,
+    pendingScanned: row.pending_scanned,
+    recentScanned: row.recent_scanned,
+    remainingUnconfirmed: row.remaining_unconfirmed,
+    budgetExhausted: row.budget_exhausted,
   };
 }
 
 export class CodeAttentionVisitsService {
+  private readonly timeline: SliceTimelineEntry[] = [];
+  private timelineSeq = 0;
+  private roundSeq = 0;
+  private serviceSeq = 0;
+  private readonly ownerServed = new Map<string, number>();
+  private readonly deviceServed = new Map<string, number>();
+  private readonly activeVisitIds = new Set<string>();
+  private readonly activeByVisit = new Map<string, Set<Promise<unknown>>>();
+  private readonly freeChannels: number[] = Array.from(
+    { length: ATTENTION_VISIT_QUEUE_CHANNELS }, (_, index) => index + 1);
+  private pumpChain: Promise<void> = Promise.resolve();
+  private workerTimer?: ReturnType<typeof setTimeout>;
+  private readonly lockMetrics = new Map<string, { ms: number; count: number }>();
+  private paused = false;
+  private closed = false;
+  private idleTicks = 0;
+  private activeSlices = 0;
+
   constructor(
     private readonly db: DbContext,
     private readonly deps: AttentionVisitsDeps
@@ -477,22 +584,271 @@ export class CodeAttentionVisitsService {
     return resolveProtocolSigningSecret(this.db);
   }
 
+  /** 后台队列只在这些短工作片之间释放事件循环与连接；无待扫描访问时自动休眠。 */
+  private ensureWorker(): void {
+    if (this.closed || this.paused || this.workerTimer) return;
+    this.idleTicks = 0;
+    this.workerTimer = setTimeout(() => {
+      this.workerTimer = undefined;
+      void this.backgroundTick();
+    }, 0);
+    this.workerTimer.unref?.();
+  }
+
+  private stopWorker(): void {
+    if (this.workerTimer) clearTimeout(this.workerTimer);
+    this.workerTimer = undefined;
+  }
+
+  private async backgroundTick(): Promise<void> {
+    if (this.closed || this.paused) return;
+    let processed = false;
+    try {
+      processed = await this.enqueuePump(async () => {
+        if (this.closed || this.paused) return false;
+        const used = await this.runRound(Math.max(0, Math.min(
+          ATTENTION_VISIT_QUEUE_CHANNELS - this.activeSlices,
+          this.freeChannels.length
+        )), 'scheduler');
+        return used > 0;
+      });
+    } catch {
+      processed = false;
+    }
+    if (this.closed || this.paused) return;
+    if (processed) {
+      this.idleTicks = 0;
+      this.ensureWorker();
+    } else {
+      this.idleTicks += 1;
+      if (this.idleTicks < 20) {
+        this.ensureWorker();
+      }
+    }
+  }
+
+  /** 串行化调度选择，保证同一访问不被两条通道重复领取；短工作片本身并发执行。 */
+  private enqueuePump<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.pumpChain.then(work, work);
+    this.pumpChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private noteServed(ownerId: string, deviceKey: string): void {
+    this.serviceSeq += 1;
+    this.ownerServed.set(ownerId, this.serviceSeq);
+    this.deviceServed.set(`${ownerId}:${deviceKey}`, this.serviceSeq);
+  }
+
+  private nextRound(): number {
+    this.roundSeq += 1;
+    return this.roundSeq;
+  }
+
+  private timelineForOwner(ownerId: string): Array<Omit<SliceTimelineEntry, 'ownerId'>> {
+    return this.timeline
+      .filter((entry) => entry.ownerId === ownerId)
+      .slice(-80)
+      .map(({ ownerId: _ownerId, ...entry }) => entry);
+  }
+
+  private observeLockWait(visitId: string, lockWaitMs: number): void {
+    const current = this.lockMetrics.get(visitId) ?? { ms: 0, count: 0 };
+    current.ms += Math.max(0, Math.round(lockWaitMs));
+    if (lockWaitMs >= 5) current.count += 1;
+    this.lockMetrics.set(visitId, current);
+  }
+
+  private lockWaitFor(visitId: string, row: VisitRow): { ms: number; count: number } {
+    const memory = this.lockMetrics.get(visitId);
+    return {
+      ms: memory?.ms ?? Number(row.lock_wait_ms),
+      count: memory?.count ?? row.lock_wait_count,
+    };
+  }
+
+  /** 行锁/资料代/登录失联检查：只在真实事务内确认，过期由调用方提交清理。 */
+  private async isSidActiveTx(tx: DbTx, ownerId: string, sid: string): Promise<boolean> {
+    const [session] = await tx.query<{ user_id: string; revoked_at: string | null }>(
+      `SELECT user_id::text AS user_id, revoked_at::text AS revoked_at
+         FROM user_sessions WHERE id::text = $1`, [sid]
+    );
+    if (!session) return true;
+    return session.user_id === ownerId && session.revoked_at === null;
+  }
+
+  private async markVisitExpiredTx(tx: DbTx, visit: VisitRow): Promise<void> {
+    await tx.query(
+      `UPDATE code_attention_visit_batches
+          SET state = 'expired', commit_token_hash = NULL, updated_at = NOW()
+        WHERE visit_id = $1 AND state IN ('pending','accepted','executing')`,
+      [visit.visit_id]
+    );
+    await tx.query(
+      `UPDATE code_attention_visits
+          SET queue_state = 'expired', closed_at = COALESCE(closed_at, NOW()), updated_at = NOW()
+        WHERE visit_id = $1`, [visit.visit_id]
+    );
+    await this.cleanupResourcesTx(tx, visit.visit_id);
+  }
+
+  private releaseChannel(channel: number): void {
+    if (!this.freeChannels.includes(channel)) {
+      this.freeChannels.push(channel);
+      this.freeChannels.sort((left, right) => left - right);
+    }
+  }
+
+  private async runTrackedSlice(
+    visitId: string, ownerId: string, deviceKey: string, channel: number,
+    trigger: SliceTimelineEntry['trigger'], round: number
+  ): Promise<SliceOutcome> {
+    this.activeVisitIds.add(visitId);
+    this.activeSlices += 1;
+    const started = Date.now();
+    const promise = this.executeSlice(visitId, ownerId, channel)
+      .catch((): SliceOutcome => ({
+        kind: 'error', progressed: false, rowsStored: 0, lockWaitMs: 0, channel,
+      }))
+      .finally(() => {
+        this.activeVisitIds.delete(visitId);
+        this.activeSlices -= 1;
+        const set = this.activeByVisit.get(visitId);
+        set?.delete(promise);
+        if (set && set.size === 0) this.activeByVisit.delete(visitId);
+      });
+    let active = this.activeByVisit.get(visitId);
+    if (!active) {
+      active = new Set();
+      this.activeByVisit.set(visitId, active);
+    }
+    active.add(promise);
+    const outcome = await promise;
+    const finished = Date.now();
+    this.timelineSeq += 1;
+    this.timeline.push({
+      seq: this.timelineSeq, ownerId, visitId, deviceKey, channel, round, trigger,
+      startedAt: new Date(started).toISOString(),
+      finishedAt: new Date(finished).toISOString(),
+      durationMs: Math.max(0, finished - started),
+      rowsStored: outcome.rowsStored, progressed: outcome.progressed,
+      lockWaitMs: outcome.lockWaitMs, outcome: outcome.kind,
+    });
+    if (this.timeline.length > 300) this.timeline.splice(0, this.timeline.length - 300);
+    return outcome;
+  }
+
+  /** 按主人→设备两级轮转选择下一批公平工作片；两通道并发执行所选访问。 */
+  private async runRound(maxSlices: number, trigger: 'status' | 'scheduler'):
+  Promise<number> {
+    if (maxSlices <= 0 || this.closed || this.paused) return 0;
+    const rows = await this.db.query<{
+      visit_id: string; owner_user_id: string; sid: string; created_at: string;
+    }>(`SELECT visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
+        ${isoTextSql('created_at')} AS created_at
+      FROM code_attention_visits
+      WHERE scan_done = FALSE AND closed_at IS NULL
+        AND queue_state IN ('queued','scanning')
+      ORDER BY created_at, visit_id`);
+    const available = rows.filter((row) => !this.activeVisitIds.has(row.visit_id));
+    if (!available.length || this.freeChannels.length === 0) return 0;
+    const ownerLast = new Map(this.ownerServed);
+    const deviceLast = new Map(this.deviceServed);
+    let sequence = this.serviceSeq;
+    const byOwner = new Map<string, typeof available>();
+    for (const row of available) {
+      const list = byOwner.get(row.owner_user_id) ?? [];
+      list.push(row);
+      byOwner.set(row.owner_user_id, list);
+    }
+    const selected: typeof available = [];
+    const limit = Math.min(maxSlices, this.freeChannels.length, available.length);
+    for (let index = 0; index < limit; index += 1) {
+      const remaining = available.filter((row) => !selected.includes(row));
+      if (!remaining.length) break;
+      const owners = [...new Set(remaining.map((row) => row.owner_user_id))];
+      owners.sort((left, right) => {
+        const delta = (ownerLast.get(left) ?? 0) - (ownerLast.get(right) ?? 0);
+        if (delta !== 0) return delta;
+        const leftFirst = remaining.find((row) => row.owner_user_id === left)!.created_at;
+        const rightFirst = remaining.find((row) => row.owner_user_id === right)!.created_at;
+        return leftFirst.localeCompare(rightFirst) || left.localeCompare(right);
+      });
+      const owner = owners[0]!;
+      const ownerRows = remaining.filter((row) => row.owner_user_id === owner);
+      const devices = [...new Set(ownerRows.map((row) => row.sid))];
+      devices.sort((left, right) => {
+        const delta = (deviceLast.get(`${owner}:${left}`) ?? 0) -
+          (deviceLast.get(`${owner}:${right}`) ?? 0);
+        if (delta !== 0) return delta;
+        const leftFirst = ownerRows.find((row) => row.sid === left)!.created_at;
+        const rightFirst = ownerRows.find((row) => row.sid === right)!.created_at;
+        return leftFirst.localeCompare(rightFirst) || left.localeCompare(right);
+      });
+      const device = devices[0]!;
+      const pick = ownerRows
+        .filter((row) => row.sid === device)
+        .sort((left, right) => left.created_at.localeCompare(right.created_at) ||
+          left.visit_id.localeCompare(right.visit_id))[0]!;
+      selected.push(pick);
+      sequence += 1;
+      ownerLast.set(owner, sequence);
+      deviceLast.set(`${owner}:${device}`, sequence);
+    }
+    if (!selected.length) return 0;
+    for (const row of selected) this.noteServed(row.owner_user_id, row.sid);
+    const round = this.nextRound();
+    const channels = selected.map(() => this.freeChannels.shift()!);
+    await Promise.all(selected.map((row, index) => this.runTrackedSlice(
+      row.visit_id, row.owner_user_id, row.sid, channels[index]!, trigger, round
+    ).finally(() => this.releaseChannel(channels[index]!))));
+    return selected.length;
+  }
+
+  /** 接收后只做一个短工作片；超过 512 条的部分留在公平队列由调度器/状态接口继续推进。 */
+  private async runCreateSlice(visitId: string, ownerId: string, deviceKey: string): Promise<void> {
+    await this.enqueuePump(async () => {
+      if (this.closed || this.freeChannels.length === 0) return;
+      const channel = this.freeChannels.shift()!;
+      this.noteServed(ownerId, deviceKey);
+      try {
+        await this.runTrackedSlice(visitId, ownerId, deviceKey, channel, 'create', 0);
+      } finally {
+        this.releaseChannel(channel);
+      }
+    });
+  }
+
+  /** 恢复维护前暂停调度并等待在途事务自然退出；恢复后再开放。 */
+  async pauseAndDrain(): Promise<void> {
+    this.paused = true;
+    this.stopWorker();
+    await this.pumpChain;
+    while (this.activeByVisit.size) {
+      await Promise.allSettled([...this.activeByVisit.values()].flatMap((set) => [...set]));
+    }
+  }
+
+  resumeAfterRestore(): void {
+    this.paused = false;
+    this.ensureWorker();
+  }
+
+  async closeService(): Promise<void> {
+    this.closed = true;
+    this.paused = true;
+    this.stopWorker();
+    await this.pumpChain;
+    while (this.activeByVisit.size) {
+      await Promise.allSettled([...this.activeByVisit.values()].flatMap((set) => [...set]));
+    }
+  }
+
   private async loadVisit(
     tx: DbTx, ownerId: string, visitId: string, options: { lock?: boolean } = {}
   ): Promise<VisitRow> {
     const [row] = await tx.query<VisitRow>(
-      `SELECT visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
-          permission_generation::text AS permission_generation, data_epoch::text AS data_epoch,
-          entry_id::text AS entry_id, entry_seq::text AS entry_seq, session_id::text AS session_id,
-          lower_revision::text AS lower_revision, upper_revision::text AS upper_revision,
-          has_lower_watermark, queue_state,
-          ${isoTextSql('intake_expires_at')} AS intake_expires_at,
-          ${isoTextSql('execution_expires_at')} AS execution_expires_at,
-          ${isoTextSql('sealed_at')} AS sealed_at, ${isoTextSql('closed_at')} AS closed_at,
-          candidate_digest, candidate_count, candidate_chunk_count, k_received_chunks,
-          scan_done, scan_cursor_bucket, ${isoTextSqlUs('scan_cursor_occurred_at')} AS scan_cursor_occurred_at,
-          scan_cursor_id::text AS scan_cursor_id, scanned_count::text AS scanned_count,
-          selected_ids, ${isoTextSql('created_at')} AS created_at
+      `SELECT ${VISIT_COLUMNS_SQL}
        FROM code_attention_visits WHERE visit_id = $1 AND owner_user_id = $2
        ${options.lock ? 'FOR UPDATE' : ''}`,
       [visitId, ownerId]
@@ -648,18 +1004,7 @@ export class CodeAttentionVisitsService {
       const lower = this.verifyLowerWatermark(actor, verified, input);
 
       const [existing] = await tx.query<VisitRow>(
-        `SELECT visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
-            permission_generation::text AS permission_generation, data_epoch::text AS data_epoch,
-            entry_id::text AS entry_id, entry_seq::text AS entry_seq, session_id::text AS session_id,
-            lower_revision::text AS lower_revision, upper_revision::text AS upper_revision,
-            has_lower_watermark, queue_state,
-            ${isoTextSql('intake_expires_at')} AS intake_expires_at,
-            ${isoTextSql('execution_expires_at')} AS execution_expires_at,
-            ${isoTextSql('sealed_at')} AS sealed_at, ${isoTextSql('closed_at')} AS closed_at,
-            candidate_digest, candidate_count, candidate_chunk_count, k_received_chunks,
-            scan_done, scan_cursor_bucket, ${isoTextSqlUs('scan_cursor_occurred_at')} AS scan_cursor_occurred_at,
-            scan_cursor_id::text AS scan_cursor_id, scanned_count::text AS scanned_count,
-            selected_ids, ${isoTextSql('created_at')} AS created_at
+        `SELECT ${VISIT_COLUMNS_SQL}
          FROM code_attention_visits
         WHERE owner_user_id = $1 AND entry_id = $2 AND entry_seq = $3::bigint FOR UPDATE`,
         [actor.subjectId, input.entryId, input.entrySeq]
@@ -711,25 +1056,15 @@ export class CodeAttentionVisitsService {
           (owner_user_id, sid, permission_generation, data_epoch, entry_id, entry_seq, session_id,
            lower_revision, upper_revision, has_lower_watermark, queue_state, intake_expires_at,
            execution_expires_at, candidate_digest, candidate_count, candidate_chunk_count,
-           selected_ids, scan_done)
+           selected_ids, scan_done, queued_at, page_budget_total)
          VALUES ($1, $2, $3::bigint, $4::uuid, $5, $6::bigint, $7, $8::bigint, $9::bigint, $10,
-           'scanning', $11::timestamptz, $12::timestamptz, $13, $14, $15, $16::jsonb, FALSE)
-         RETURNING visit_id::text AS visit_id, owner_user_id::text AS owner_user_id, sid,
-           permission_generation::text AS permission_generation, data_epoch::text AS data_epoch,
-           entry_id::text AS entry_id, entry_seq::text AS entry_seq, session_id::text AS session_id,
-           lower_revision::text AS lower_revision, upper_revision::text AS upper_revision,
-           has_lower_watermark, queue_state,
-           ${isoTextSql('intake_expires_at')} AS intake_expires_at,
-           ${isoTextSql('execution_expires_at')} AS execution_expires_at,
-           ${isoTextSql('sealed_at')} AS sealed_at, ${isoTextSql('closed_at')} AS closed_at,
-           candidate_digest, candidate_count, candidate_chunk_count, k_received_chunks,
-           scan_done, scan_cursor_bucket, ${isoTextSqlUs('scan_cursor_occurred_at')} AS scan_cursor_occurred_at,
-           scan_cursor_id::text AS scan_cursor_id, scanned_count::text AS scanned_count,
-           selected_ids, ${isoTextSql('created_at')} AS created_at`,
+           'scanning', $11::timestamptz, $12::timestamptz, $13, $14, $15, $16::jsonb, FALSE, NOW(), $17)
+         RETURNING ${VISIT_COLUMNS_SQL}`,
         [actor.subjectId, actor.sid, verified.permissionGeneration, verified.dataEpoch,
           input.entryId, input.entrySeq, input.sessionId, lower.lower, upper, lower.hasLower,
           verified.intakeExpiresAt, expiry!.execution_expires_at, input.candidateDigest,
-          input.candidateCount, input.candidateChunkCount, JSON.stringify(input.selectedIds)]
+          input.candidateCount, input.candidateChunkCount, JSON.stringify(input.selectedIds),
+          ATTENTION_VISIT_PAGE_BUDGET]
       );
       // 新序号开始后，旧流的未登记批次关闭并释放临时引用；已受理待收敛的原批保留。
       const older = await tx.query<{ visit_id: string }>(
@@ -751,10 +1086,12 @@ export class CodeAttentionVisitsService {
     });
 
     if (prepared.kind === 'replay') return visitDto(prepared.row);
-    await this.ensureScanComplete(prepared.row.visit_id);
+    this.ensureWorker();
+    // 接纳后只处理一个短工作片，绝不在创建请求里循环扫完整份长清单。
+    await this.runCreateSlice(prepared.row.visit_id, actor.subjectId, actor.sid);
     const after = await this.db.withTransaction(async (tx) => {
       const visit = await this.loadVisit(tx, actor.subjectId, prepared.row.visit_id);
-      if (visit.candidate_count === 0 && visit.candidate_chunk_count === 0) {
+      if (visit.candidate_count === 0 && visit.candidate_chunk_count === 0 && visit.scan_done) {
         await this.maybeSealVisitTx(tx, visit);
       }
       return this.loadVisit(tx, actor.subjectId, prepared.row.visit_id);
@@ -762,183 +1099,439 @@ export class CodeAttentionVisitsService {
     return visitDto(after);
   }
 
-  /** 分步扫描目标会话的未结清来源；每一步单独短事务并最多读取 512 个实际位置。 */
-  private async scanStep(visitId: string, ownerId: string): Promise<{ done: boolean }> {
-    return this.db.withTransaction(async (tx) => {
-      const visit = await this.loadVisit(tx, ownerId, visitId, { lock: true });
-      if (visit.scan_done || visit.closed_at !== null || visit.queue_state === 'closed' ||
-          visit.queue_state === 'expired') {
-        return { done: true };
-      }
-      const selectedIds = Array.isArray(visit.selected_ids)
-        ? (visit.selected_ids as string[]).map((id) => String(id).toLowerCase())
-        : [];
-      const [nowRow] = await tx.query<{ now_text: string }>(
-        `SELECT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS now_text`
-      );
-      const rows = await tx.query<EventFactRow>(
-        `SELECT e.id::text AS id, e.kind, e.source_id::text AS source_id,
-            e.code_session_id::text AS code_session_id,
-            to_char(e.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS occurred_at,
-            CASE WHEN e.read_at IS NULL THEN NULL ELSE to_char(e.read_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS read_at,
-            CASE WHEN e.ignored_at IS NULL THEN NULL ELSE to_char(e.ignored_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS ignored_at,
-            CASE WHEN e.settled_at IS NULL THEN NULL ELSE to_char(e.settled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS settled_at,
-            e.born_revision::text AS born_revision, e.eligibility_from_revision::text AS eligibility_from_revision,
-            e.eligibility_changed_revision::text AS eligibility_changed_revision,
-            CASE WHEN s.archived_at IS NULL THEN NULL ELSE to_char(s.archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS archived_at,
-            CASE WHEN s.attention_archived_through_at IS NULL THEN NULL ELSE to_char(s.attention_archived_through_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS archived_through_at,
-            (p.id IS NOT NULL) AS project_present
-         FROM code_attention_events e
-         JOIN code_sessions s ON s.id = e.code_session_id
-         LEFT JOIN authorized_projects p ON p.id = s.project_id
-        WHERE e.owner_user_id = $1 AND e.code_session_id = $2 AND e.settled_at IS NULL
-          AND (e.kind IN ('approval','question') OR e.occurred_at > $6::timestamptz - INTERVAL '168 hours')
-          AND (s.attention_archived_through_at IS NULL OR e.occurred_at > s.attention_archived_through_at)
-          AND ((e.read_at IS NULL AND e.ignored_at IS NULL) OR e.id = ANY($7::uuid[]))
-          AND ($8::boolean IS FALSE OR (
-            CASE WHEN e.kind IN ('approval','question') THEN 0 ELSE 1 END > $3::int OR
-            (CASE WHEN e.kind IN ('approval','question') THEN 0 ELSE 1 END = $3::int AND (
-              e.occurred_at < $4::timestamptz OR (e.occurred_at = $4::timestamptz AND e.id < $5::uuid)
-            ))
-          ))
-        ORDER BY CASE WHEN e.kind IN ('approval','question') THEN 0 ELSE 1 END ASC,
-          e.occurred_at DESC, e.id DESC
-        LIMIT ${ATTENTION_VISIT_SCAN_STEP}`,
-        [ownerId, visit.session_id, visit.scan_cursor_bucket, visit.scan_cursor_occurred_at,
-          visit.scan_cursor_id, nowRow!.now_text, selectedIds, visit.scan_cursor_id !== null]
-      );
-      if (rows.length === 0) {
-        await tx.query(
-          `UPDATE code_attention_visits SET scan_done = TRUE, queue_state = CASE
-              WHEN queue_state = 'scanning' THEN 'queued' ELSE queue_state END, updated_at = NOW()
-            WHERE visit_id = $1`, [visitId]
+  /** 计算固定 L/U 下旧遍历页预算：首屏预览不扣预算，首屏恰满 100 的分区重查与组续页共享 1,000 页。 */
+  private async planPageBudgetTx(tx: DbTx, visit: VisitRow, selectedIds: string[]): Promise<VisitRow> {
+    const [counts] = await tx.query<{ pending_total: string; recent_total: string }>(
+      `SELECT
+         (SELECT COUNT(*)::text FROM code_attention_events e
+            JOIN code_sessions s ON s.id = e.code_session_id
+            LEFT JOIN authorized_projects p ON p.id = s.project_id
+           WHERE e.owner_user_id = $1 AND e.code_session_id = $2 AND e.settled_at IS NULL
+             AND e.kind IN ('approval','question')
+             AND (s.attention_archived_through_at IS NULL OR e.occurred_at > s.attention_archived_through_at)
+             AND e.read_at IS NULL AND e.ignored_at IS NULL
+             AND NOT (e.id = ANY($3::uuid[]))) AS pending_total,
+         (SELECT COUNT(*)::text FROM code_attention_events e
+            JOIN code_sessions s ON s.id = e.code_session_id
+            LEFT JOIN authorized_projects p ON p.id = s.project_id
+           WHERE e.owner_user_id = $1 AND e.code_session_id = $2 AND e.settled_at IS NULL
+             AND e.kind NOT IN ('approval','question')
+             AND e.occurred_at > NOW() - INTERVAL '168 hours'
+             AND (s.attention_archived_through_at IS NULL OR e.occurred_at > s.attention_archived_through_at)
+             AND e.read_at IS NULL AND e.ignored_at IS NULL
+             AND NOT (e.id = ANY($3::uuid[]))) AS recent_total`,
+      [visit.owner_user_id, visit.session_id, selectedIds]
+    );
+    const pendingTotal = Number(counts?.pending_total ?? 0);
+    const recentTotal = Number(counts?.recent_total ?? 0);
+    const budget = ATTENTION_VISIT_PAGE_BUDGET;
+    // 旧 UI 先展开首屏近期组续页，首屏预览不扣预算；随后按 pending/recent 分区扫描，首屏恰满 100 重查扣 1 页。
+    const recentNeed = recentTotal > ATTENTION_VISIT_PAGE_SIZE
+      ? Math.ceil((recentTotal - ATTENTION_VISIT_PAGE_SIZE) / ATTENTION_VISIT_PAGE_SIZE) : 0;
+    const recentPages = Math.min(recentNeed, budget);
+    const remainingBudget = budget - recentPages;
+    const pendingNeed = pendingTotal >= ATTENTION_VISIT_PAGE_SIZE
+      ? Math.ceil(pendingTotal / ATTENTION_VISIT_PAGE_SIZE) : 0;
+    const pendingPages = Math.min(pendingNeed, remainingBudget);
+    const pendingAllowed = pendingTotal < ATTENTION_VISIT_PAGE_SIZE
+      ? pendingTotal
+      : (pendingPages === 0 ? ATTENTION_VISIT_PAGE_SIZE
+        : Math.min(pendingTotal, pendingPages * ATTENTION_VISIT_PAGE_SIZE));
+    const recentAllowed = recentTotal <= ATTENTION_VISIT_PAGE_SIZE
+      ? recentTotal
+      : Math.min(recentTotal, ATTENTION_VISIT_PAGE_SIZE + recentPages * ATTENTION_VISIT_PAGE_SIZE);
+    const pagesUsed = recentPages + pendingPages;
+    const remaining = Math.max(0, pendingTotal - pendingAllowed + recentTotal - recentAllowed);
+    await tx.query(
+      `UPDATE code_attention_visits
+          SET budget_planned = TRUE, pending_total = $2::bigint, recent_total = $3::bigint,
+              pending_allowed = $4::bigint, recent_allowed = $5::bigint,
+              pages_used = $6::int, page_budget_total = $7::int,
+              remaining_unconfirmed = $8::bigint, budget_exhausted = ($8::bigint > 0),
+              updated_at = NOW()
+        WHERE visit_id = $1`,
+      [visit.visit_id, pendingTotal, recentTotal, pendingAllowed, recentAllowed,
+        pagesUsed, budget, remaining]
+    );
+    return {
+      ...visit, budget_planned: true, pending_total: String(pendingTotal),
+      recent_total: String(recentTotal), pending_allowed: String(pendingAllowed),
+      recent_allowed: String(recentAllowed), pages_used: pagesUsed,
+      page_budget_total: budget, remaining_unconfirmed: String(remaining),
+      budget_exhausted: remaining > 0,
+    };
+  }
+
+  /** 追加显式选中项（含可直达忽略项和扫描预算外项）；只在事务内写本访问派生表。 */
+  private async appendSelectedTx(
+    tx: DbTx, visit: VisitRow, selectedIds: string[], baseOrdinal: number
+  ): Promise<{ ordinal: number; appended: number }> {
+    let ordinal = baseOrdinal;
+    let appended = 0;
+    const selected = [...new Set(selectedIds.map((id) => id.toLowerCase()))];
+    if (!selected.length) return { ordinal, appended };
+    const existing = await tx.query<{ source_event_id: string }>(
+      `SELECT source_event_id::text AS source_event_id FROM code_attention_visit_candidates
+        WHERE visit_id = $1 AND source_event_id = ANY($2::uuid[])`, [visit.visit_id, selected]
+    );
+    const existingSet = new Set(existing.map((row) => row.source_event_id));
+    for (const eventId of selected) {
+      if (existingSet.has(eventId)) continue;
+      const fact = await this.loadEventFact(tx, visit.owner_user_id, visit.session_id, eventId);
+      if (!fact || fact.settled_at !== null) continue;
+      const outcome = classifyVisitEligibility({
+        born_revision: fact.born_revision,
+        eligibility_from_revision: fact.eligibility_from_revision,
+        eligibility_changed_revision: fact.eligibility_changed_revision,
+        read_at: fact.read_at, ignored_at: fact.ignored_at, allowedIgnored: true,
+      }, visit.lower_revision, visit.upper_revision);
+      ordinal += 1;
+      appended += 1;
+      await this.insertHistoryRefsTx(tx, visit.visit_id, [{
+        kind: fact.kind, source_id: fact.source_id, source_event_id: fact.id,
+        sort_at: fact.occurred_at, sort_tie_id: fact.id,
+        group_options: { sessionId: visit.session_id, allowedIgnored: true },
+        session_id: visit.session_id, permission_generation: visit.permission_generation,
+        read_at: fact.read_at, ignored_at: fact.ignored_at,
+        reference_revision: visit.upper_revision, born_revision: fact.born_revision,
+        eligibility_from_revision: fact.eligibility_from_revision,
+        eligibility_changed_revision: fact.eligibility_changed_revision,
+        allowed_ignored: true, ordinal,
+      }]);
+      await this.insertCandidatesTx(tx, visit.visit_id, [{
+        ordinal, kind: fact.kind, source_id: fact.source_id, source_event_id: fact.id,
+        born_revision: fact.born_revision, eligibility_from_revision: fact.eligibility_from_revision,
+        eligibility_changed_revision: fact.eligibility_changed_revision,
+        eligibility_outcome: outcome, from_k: false, allowed_ignored: true,
+      }]);
+    }
+    return { ordinal, appended };
+  }
+
+  /** 封存前最后一步：追加显式选中项、记录预算外余项并尝试原子封存。 */
+  private async finalizeScanTx(
+    tx: DbTx, visitId: string, ownerId: string, selectedIds: string[], channel: number
+  ): Promise<VisitRow> {
+    const visit = await this.loadVisit(tx, ownerId, visitId, { lock: true });
+    const result = await this.appendSelectedTx(
+      tx, visit, selectedIds, Number(visit.scanned_count)
+    );
+    const stored = Number(visit.pending_scanned) + Number(visit.recent_scanned) + result.appended;
+    const total = Number(visit.pending_total) + Number(visit.recent_total);
+    const remaining = Math.max(0, total - stored);
+    await tx.query(
+      `UPDATE code_attention_visits
+          SET scan_done = TRUE, scanned_count = $2::bigint,
+              remaining_unconfirmed = $3::bigint, budget_exhausted = ($3::bigint > 0),
+              queue_state = CASE WHEN queue_state = 'scanning' THEN 'queued' ELSE queue_state END,
+              last_progress_at = NOW(), progress_steps = progress_steps + 1,
+              last_channel = $4, updated_at = NOW()
+        WHERE visit_id = $1`, [visitId, result.ordinal, remaining, channel]
+    );
+    const refreshed = await this.loadVisit(tx, ownerId, visitId);
+    await this.maybeSealVisitTx(tx, refreshed);
+    return this.loadVisit(tx, ownerId, visitId);
+  }
+
+  /**
+   * 一个访问的短工作片：单独短事务、最多读取 512 个实际位置，按固定 L/U 预算扫描并写入冻结历史引用。
+   * 锁等待有上限，超时立即回滚释放通道；扫描完成时追加显式选中项、记录预算外余项并尝试封存。
+   */
+  private async executeSlice(visitId: string, ownerId: string, channel: number): Promise<SliceOutcome> {
+    let measuredLockWait = 0;
+    let lockTimedOut = false;
+    try {
+      return await this.db.withTransaction(async (tx): Promise<SliceOutcome> => {
+        await tx.query(`SET LOCAL lock_timeout = '${ATTENTION_VISIT_LOCK_TIMEOUT_MS}ms'`);
+        const lockStarted = performance.now();
+        let visit: VisitRow;
+        try {
+          visit = await this.loadVisit(tx, ownerId, visitId, { lock: true });
+        } catch (error) {
+          measuredLockWait = Math.round(performance.now() - lockStarted);
+          const code = (error as { code?: string } | null)?.code;
+          if (code === '55P03' || /lock timeout/i.test(String((error as Error | null)?.message ?? ''))) {
+            lockTimedOut = true;
+          }
+          throw error;
+        }
+        const lockWaitMs = Math.round(performance.now() - lockStarted);
+        measuredLockWait = lockWaitMs;
+        this.observeLockWait(visitId, lockWaitMs);
+        if (visit.closed_at !== null || visit.queue_state === 'closed') {
+          return { kind: 'stale', progressed: false, rowsStored: 0, lockWaitMs, channel };
+        }
+        if (visit.queue_state === 'expired') {
+          await this.cleanupResourcesTx(tx, visit.visit_id);
+          return { kind: 'expired', progressed: false, rowsStored: 0, lockWaitMs, channel };
+        }
+        const currentEpoch = await readDataEpoch(tx);
+        if (visit.data_epoch !== currentEpoch || Date.parse(visit.execution_expires_at) <= Date.now()) {
+          await this.cleanupVisitIfStaleTx(tx, visit, currentEpoch);
+          return { kind: 'expired', progressed: false, rowsStored: 0, lockWaitMs, channel };
+        }
+        if (!await this.isSidActiveTx(tx, ownerId, visit.sid)) {
+          await this.markVisitExpiredTx(tx, visit);
+          return { kind: 'expired', progressed: false, rowsStored: 0, lockWaitMs, channel };
+        }
+        const selectedIds = Array.isArray(visit.selected_ids)
+          ? (visit.selected_ids as string[]).map((id) => String(id).toLowerCase())
+          : [];
+        if (visit.scan_done) {
+          await this.maybeSealVisitTx(tx, visit);
+          return { kind: 'done', progressed: false, rowsStored: 0, lockWaitMs, channel };
+        }
+        if (!visit.budget_planned) {
+          visit = await this.planPageBudgetTx(tx, visit, selectedIds);
+        }
+        const pendingAllowed = Number(visit.pending_allowed);
+        const recentAllowed = Number(visit.recent_allowed);
+        let bucket = visit.scan_cursor_bucket;
+        if (bucket === 0 && Number(visit.pending_scanned) >= pendingAllowed) {
+          if (recentAllowed <= 0 || Number(visit.recent_scanned) >= recentAllowed) {
+            await this.finalizeScanTx(tx, visitId, ownerId, selectedIds, channel);
+            return { kind: 'done', progressed: true, rowsStored: 0, lockWaitMs, channel };
+          }
+          await tx.query(
+            `UPDATE code_attention_visits
+                SET scan_cursor_bucket = 1, scan_cursor_occurred_at = NULL, scan_cursor_id = NULL
+              WHERE visit_id = $1`, [visitId]
+          );
+          bucket = 1;
+          visit = { ...visit, scan_cursor_bucket: 1, scan_cursor_occurred_at: null, scan_cursor_id: null };
+        }
+        const already = bucket === 0 ? Number(visit.pending_scanned) : Number(visit.recent_scanned);
+        const allowed = bucket === 0 ? pendingAllowed : recentAllowed;
+        const remainingAllowed = allowed - already;
+        if (remainingAllowed <= 0) {
+          if (bucket === 0) {
+            await tx.query(
+              `UPDATE code_attention_visits
+                  SET scan_cursor_bucket = 1, scan_cursor_occurred_at = NULL, scan_cursor_id = NULL,
+                      last_progress_at = NOW(), progress_steps = progress_steps + 1,
+                      last_channel = $2, updated_at = NOW()
+                WHERE visit_id = $1`, [visitId, channel]
+            );
+            return { kind: 'switch', progressed: true, rowsStored: 0, lockWaitMs, channel };
+          }
+          await this.finalizeScanTx(tx, visitId, ownerId, selectedIds, channel);
+          return { kind: 'done', progressed: true, rowsStored: 0, lockWaitMs, channel };
+        }
+        const limit = Math.min(ATTENTION_VISIT_SCAN_STEP, remainingAllowed);
+        const [nowRow] = await tx.query<{ now_text: string }>(
+          `SELECT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS now_text`
         );
-        return { done: true };
+        const rows = await tx.query<EventFactRow>(
+          `SELECT e.id::text AS id, e.kind, e.source_id::text AS source_id,
+              e.code_session_id::text AS code_session_id,
+              to_char(e.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS occurred_at,
+              CASE WHEN e.read_at IS NULL THEN NULL ELSE to_char(e.read_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS read_at,
+              CASE WHEN e.ignored_at IS NULL THEN NULL ELSE to_char(e.ignored_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS ignored_at,
+              CASE WHEN e.settled_at IS NULL THEN NULL ELSE to_char(e.settled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS settled_at,
+              e.born_revision::text AS born_revision, e.eligibility_from_revision::text AS eligibility_from_revision,
+              e.eligibility_changed_revision::text AS eligibility_changed_revision,
+              CASE WHEN s.archived_at IS NULL THEN NULL ELSE to_char(s.archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS archived_at,
+              CASE WHEN s.attention_archived_through_at IS NULL THEN NULL ELSE to_char(s.attention_archived_through_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS archived_through_at,
+              (p.id IS NOT NULL) AS project_present
+           FROM code_attention_events e
+           JOIN code_sessions s ON s.id = e.code_session_id
+           LEFT JOIN authorized_projects p ON p.id = s.project_id
+          WHERE e.owner_user_id = $1 AND e.code_session_id = $2 AND e.settled_at IS NULL
+            AND (s.attention_archived_through_at IS NULL OR e.occurred_at > s.attention_archived_through_at)
+            AND e.read_at IS NULL AND e.ignored_at IS NULL
+            AND NOT (e.id = ANY($3::uuid[]))
+            AND ${bucket === 0
+              ? "e.kind IN ('approval','question')"
+              : "e.kind NOT IN ('approval','question') AND e.occurred_at > $6::timestamptz - INTERVAL '168 hours'"}
+            AND $6::timestamptz IS NOT NULL
+            AND ($7::boolean IS FALSE OR ${bucket === 0
+              ? '(e.occurred_at < $4::timestamptz OR (e.occurred_at = $4::timestamptz AND e.id < $5::uuid))'
+              : '(e.occurred_at > $4::timestamptz OR (e.occurred_at = $4::timestamptz AND e.id > $5::uuid))'})
+          ORDER BY e.occurred_at ${bucket === 0 ? 'DESC' : 'ASC'}, e.id ${bucket === 0 ? 'DESC' : 'ASC'}
+          LIMIT $8::int`,
+          [ownerId, visit.session_id, selectedIds, visit.scan_cursor_occurred_at,
+            visit.scan_cursor_id, nowRow!.now_text, visit.scan_cursor_id !== null, limit]
+        );
+        if (rows.length === 0) {
+          if (bucket === 0) {
+            await tx.query(
+              `UPDATE code_attention_visits
+                  SET scan_cursor_bucket = 1, scan_cursor_occurred_at = NULL, scan_cursor_id = NULL,
+                      last_progress_at = NOW(), progress_steps = progress_steps + 1,
+                      last_channel = $2, updated_at = NOW()
+                WHERE visit_id = $1`, [visitId, channel]
+            );
+            return { kind: 'switch', progressed: true, rowsStored: 0, lockWaitMs, channel };
+          }
+          await this.finalizeScanTx(tx, visitId, ownerId, selectedIds, channel);
+          return { kind: 'done', progressed: true, rowsStored: 0, lockWaitMs, channel };
+        }
+        const existing = await tx.query<{ source_event_id: string }>(
+          'SELECT source_event_id::text AS source_event_id FROM code_attention_visit_candidates WHERE visit_id = $1 AND source_event_id = ANY($2::uuid[])',
+          [visitId, rows.map((row) => row.id)]
+        );
+        const existingSet = new Set(existing.map((row) => row.source_event_id));
+        // K 块可能先于扫描到达并按首见位置占用了 ordinal；后续扫描从当前最大 ordinal 续号，避免主键冲突。
+        const [ordinalRow] = await tx.query<{ max_ordinal: string }>(
+          'SELECT COALESCE(MAX(ordinal), 0)::text AS max_ordinal FROM code_attention_visit_candidates WHERE visit_id = $1',
+          [visitId]
+        );
+        const baseOrdinal = Math.max(Number(visit.scanned_count), Number(ordinalRow?.max_ordinal ?? 0));
+        const refs: Array<Record<string, unknown>> = [];
+        const candidates: Array<Record<string, unknown>> = [];
+        let ordinal = baseOrdinal;
+        for (const row of rows) {
+          if (existingSet.has(row.id)) continue;
+          ordinal += 1;
+          const allowedIgnored = false;
+          const outcome = classifyVisitEligibility({
+            born_revision: row.born_revision,
+            eligibility_from_revision: row.eligibility_from_revision,
+            eligibility_changed_revision: row.eligibility_changed_revision,
+            read_at: row.read_at, ignored_at: row.ignored_at, allowedIgnored,
+          }, visit.lower_revision, visit.upper_revision);
+          refs.push({
+            kind: row.kind, source_id: row.source_id, source_event_id: row.id,
+            sort_at: row.occurred_at, sort_tie_id: row.id,
+            group_options: { sessionId: visit.session_id, allowedIgnored },
+            session_id: visit.session_id, permission_generation: visit.permission_generation,
+            read_at: row.read_at, ignored_at: row.ignored_at,
+            reference_revision: visit.upper_revision, born_revision: row.born_revision,
+            eligibility_from_revision: row.eligibility_from_revision,
+            eligibility_changed_revision: row.eligibility_changed_revision,
+            allowed_ignored: allowedIgnored, ordinal,
+          });
+          candidates.push({
+            ordinal, kind: row.kind, source_id: row.source_id, source_event_id: row.id,
+            born_revision: row.born_revision, eligibility_from_revision: row.eligibility_from_revision,
+            eligibility_changed_revision: row.eligibility_changed_revision,
+            eligibility_outcome: outcome, from_k: false, allowed_ignored: allowedIgnored,
+          });
+        }
+        if (refs.length) {
+          await this.insertHistoryRefsTx(tx, visitId, refs);
+          await this.insertCandidatesTx(tx, visitId, candidates);
+        }
+        const last = rows.at(-1)!;
+        const nextPending = Number(visit.pending_scanned) + (bucket === 0 ? rows.length : 0);
+        const nextRecent = Number(visit.recent_scanned) + (bucket === 1 ? rows.length : 0);
+        const bucketDone = rows.length < limit ||
+          (bucket === 0 ? nextPending >= pendingAllowed : nextRecent >= recentAllowed);
+        const lockTotals = this.lockWaitFor(visitId, visit);
+        const stepInc = bucket === 1 && bucketDone ? 0 : 1;
+        await tx.query(
+          `UPDATE code_attention_visits
+              SET scan_cursor_bucket = $2, scan_cursor_occurred_at = $3::timestamptz,
+                  scan_cursor_id = $4::uuid, scanned_count = $5::bigint,
+                  pending_scanned = $6::bigint, recent_scanned = $7::bigint,
+                  last_progress_at = NOW(), progress_steps = progress_steps + $8::int,
+                  last_channel = $9, lock_wait_ms = $10::bigint, lock_wait_count = $11::int,
+                  last_lock_wait_ms = $12::int, no_progress_count = 0, updated_at = NOW()
+            WHERE visit_id = $1`,
+          [visitId, bucketDone ? 1 : bucket,
+            bucketDone ? null : last.occurred_at, bucketDone ? null : last.id, ordinal,
+            nextPending, nextRecent, stepInc, channel, lockTotals.ms, lockTotals.count,
+            lockWaitMs]
+        );
+        if (bucket === 1 && bucketDone) {
+          await this.finalizeScanTx(tx, visitId, ownerId, selectedIds, channel);
+          return { kind: 'done', progressed: true, rowsStored: refs.length, lockWaitMs, channel };
+        }
+        return { kind: 'progress', progressed: true, rowsStored: refs.length, lockWaitMs, channel };
+      });
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code;
+      if (lockTimedOut || code === '55P03' ||
+          /lock timeout/i.test(String((error as Error | null)?.message ?? ''))) {
+        const wait = measuredLockWait || ATTENTION_VISIT_LOCK_TIMEOUT_MS;
+        this.observeLockWait(visitId, wait);
+        await this.recordLockWaitTx(visitId, wait).catch(() => undefined);
+        return { kind: 'lock_timeout', progressed: false, rowsStored: 0, lockWaitMs: wait, channel };
       }
-      const existing = await tx.query<{ source_event_id: string }>(
-        'SELECT source_event_id::text AS source_event_id FROM code_attention_visit_candidates WHERE visit_id = $1 AND source_event_id = ANY($2::uuid[])',
-        [visitId, rows.map((row) => row.id)]
-      );
-      const existingSet = new Set(existing.map((row) => row.source_event_id));
-      const baseOrdinal = Number(visit.scanned_count);
-      const selectedSet = new Set(selectedIds);
-      const refs: Array<Record<string, unknown>> = [];
-      const candidates: Array<Record<string, unknown>> = [];
-      let ordinal = baseOrdinal;
-      for (const row of rows) {
-        if (existingSet.has(row.id)) continue;
-        ordinal += 1;
-        const allowedIgnored = selectedSet.has(row.id);
-        const outcome = classifyVisitEligibility({
-          born_revision: row.born_revision,
-          eligibility_from_revision: row.eligibility_from_revision,
-          eligibility_changed_revision: row.eligibility_changed_revision,
-          read_at: row.read_at, ignored_at: row.ignored_at, allowedIgnored,
-        }, visit.lower_revision, visit.upper_revision);
-        refs.push({
-          kind: row.kind, source_id: row.source_id, source_event_id: row.id,
-          sort_at: row.occurred_at, sort_tie_id: row.id,
-          group_options: { sessionId: visit.session_id, allowedIgnored },
-          session_id: visit.session_id, permission_generation: visit.permission_generation,
-          read_at: row.read_at, ignored_at: row.ignored_at,
-          reference_revision: visit.upper_revision, born_revision: row.born_revision,
-          eligibility_from_revision: row.eligibility_from_revision,
-          eligibility_changed_revision: row.eligibility_changed_revision,
-          allowed_ignored: allowedIgnored, ordinal,
-        });
-        candidates.push({
-          ordinal, kind: row.kind, source_id: row.source_id, source_event_id: row.id,
-          born_revision: row.born_revision, eligibility_from_revision: row.eligibility_from_revision,
-          eligibility_changed_revision: row.eligibility_changed_revision,
-          eligibility_outcome: outcome, allowed_ignored: allowedIgnored,
-        });
-      }
-      if (refs.length) {
-        await this.insertHistoryRefsTx(tx, visitId, refs);
-        await this.insertCandidatesTx(tx, visitId, candidates);
-      }
-      const last = rows.at(-1)!;
-      const lastBucket = PENDING_KINDS.includes(last.kind as typeof PENDING_KINDS[number]) ? 0 : 1;
-      const done = rows.length < ATTENTION_VISIT_SCAN_STEP;
+      return { kind: 'error', progressed: false, rowsStored: 0, lockWaitMs: measuredLockWait, channel };
+    }
+  }
+
+  /** 锁等待超时后尝试用独立短事务记指标；若行仍被占用则只保留内存指标并在下次成功后落库。 */
+  private async recordLockWaitTx(visitId: string, waitMs: number): Promise<void> {
+    const metrics = this.lockMetrics.get(visitId) ?? { ms: waitMs, count: 1 };
+    await this.db.withTransaction(async (tx) => {
+      await tx.query(`SET LOCAL lock_timeout = '50ms'`);
       await tx.query(
         `UPDATE code_attention_visits
-            SET scan_cursor_bucket = $2, scan_cursor_occurred_at = $3::timestamptz,
-                scan_cursor_id = $4::uuid, scanned_count = $5::bigint, scan_done = $6, updated_at = NOW()
+            SET lock_wait_ms = $2::bigint, lock_wait_count = $3::int, last_lock_wait_ms = $4::int,
+                no_progress_count = no_progress_count + 1, updated_at = NOW()
           WHERE visit_id = $1`,
-        [visitId, lastBucket, last.occurred_at, last.id, ordinal, done]
+        [visitId, metrics.ms, metrics.count, Math.round(waitMs)]
       );
-      return { done };
     });
   }
 
   private async insertHistoryRefsTx(tx: DbTx, visitId: string, rows: Array<Record<string, unknown>>) {
-    for (let offset = 0; offset < rows.length; offset += 128) {
-      const chunk = rows.slice(offset, offset + 128);
-      const values: unknown[] = [visitId];
-      const tuples: string[] = [];
-      for (const row of chunk) {
-        const base = values.length;
-        values.push(
-          row.kind, row.source_id, row.source_event_id, row.sort_at, row.sort_tie_id,
-          JSON.stringify(row.group_options), row.session_id, row.permission_generation,
-          row.read_at, row.ignored_at, row.reference_revision, row.born_revision,
-          row.eligibility_from_revision, row.eligibility_changed_revision, row.allowed_ignored
-        );
-        tuples.push(`($1::uuid, $${base + 1}, $${base + 2}, $${base + 3}::uuid, $${base + 4}::timestamptz,
-          $${base + 5}::uuid, $${base + 6}::jsonb, $${base + 7}::uuid, $${base + 8}::bigint,
-          $${base + 9}::timestamptz, $${base + 10}::timestamptz, $${base + 11}::bigint,
-          $${base + 12}::bigint, $${base + 13}::bigint, $${base + 14}::bigint, $${base + 15}::boolean)`);
-      }
-      await tx.query(
-        `INSERT INTO code_attention_visit_history_refs
-          (visit_id, kind, source_id, source_event_id, sort_at, sort_tie_id, group_options,
-           session_id, permission_generation, read_at, ignored_at, reference_revision,
-           born_revision, eligibility_from_revision, eligibility_changed_revision, allowed_ignored)
-         VALUES ${tuples.join(', ')}
-         ON CONFLICT (visit_id, source_event_id) DO NOTHING`,
-        values
-      );
-    }
+    const text = (value: unknown) => (value === null || value === undefined ? null : String(value));
+    const cols = [
+      'kind', 'source_id', 'source_event_id', 'sort_at', 'sort_tie_id', 'group_options',
+      'session_id', 'permission_generation', 'read_at', 'ignored_at', 'reference_revision',
+      'born_revision', 'eligibility_from_revision', 'eligibility_changed_revision', 'allowed_ignored',
+    ] as const;
+    const arrays = cols.map((col) => rows.map((row) => col === 'group_options'
+      ? JSON.stringify(row[col] ?? {}) : col === 'allowed_ignored' ? String(Boolean(row[col]))
+        : text(row[col])));
+    await tx.query(
+      `INSERT INTO code_attention_visit_history_refs
+        (visit_id, kind, source_id, source_event_id, sort_at, sort_tie_id, group_options,
+         session_id, permission_generation, read_at, ignored_at, reference_revision,
+         born_revision, eligibility_from_revision, eligibility_changed_revision, allowed_ignored)
+       SELECT $1::uuid, t.kind, NULLIF(t.source_id, '')::uuid, t.source_event_id::uuid,
+         t.sort_at::timestamptz, t.sort_tie_id::uuid, t.group_options::jsonb,
+         t.session_id::uuid, t.permission_generation::bigint,
+         NULLIF(t.read_at, '')::timestamptz, NULLIF(t.ignored_at, '')::timestamptz,
+         t.reference_revision::bigint, NULLIF(t.born_revision, '')::bigint,
+         NULLIF(t.eligibility_from_revision, '')::bigint,
+         NULLIF(t.eligibility_changed_revision, '')::bigint, t.allowed_ignored::boolean
+       FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+         $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[],
+         $14::text[], $15::text[], $16::text[]) AS t(kind, source_id, source_event_id, sort_at,
+         sort_tie_id, group_options, session_id, permission_generation, read_at, ignored_at,
+         reference_revision, born_revision, eligibility_from_revision, eligibility_changed_revision,
+         allowed_ignored)
+       ON CONFLICT (visit_id, source_event_id) DO NOTHING`,
+      [visitId, ...arrays]
+    );
   }
 
   private async insertCandidatesTx(tx: DbTx, visitId: string, rows: Array<Record<string, unknown>>) {
-    for (let offset = 0; offset < rows.length; offset += 128) {
-      const chunk = rows.slice(offset, offset + 128);
-      const values: unknown[] = [visitId];
-      const tuples: string[] = [];
-      for (const row of chunk) {
-        const base = values.length;
-        values.push(
-          row.ordinal, row.kind, row.source_id, row.source_event_id,
-          row.born_revision, row.eligibility_from_revision, row.eligibility_changed_revision,
-          row.eligibility_outcome, Boolean(row.from_k), Boolean(row.allowed_ignored)
-        );
-        tuples.push(`($1::uuid, $${base + 1}::int, $${base + 2}, $${base + 3}::uuid,
-          $${base + 4}::uuid, $${base + 5}::bigint, $${base + 6}::bigint, $${base + 7}::bigint,
-          $${base + 8}, $${base + 9}::boolean, $${base + 10}::boolean)`);
-      }
-      await tx.query(
-        `INSERT INTO code_attention_visit_candidates
-          (visit_id, ordinal, kind, source_id, source_event_id, born_revision,
-           eligibility_from_revision, eligibility_changed_revision, eligibility_outcome,
-           from_k, allowed_ignored)
-         VALUES ${tuples.join(', ')}
-         ON CONFLICT (visit_id, source_event_id) DO NOTHING`,
-        values
-      );
-    }
-  }
-
-  private async ensureScanComplete(visitId: string): Promise<void> {
-    const [owner] = await this.db.query<{ owner_user_id: string }>(
-      'SELECT owner_user_id::text AS owner_user_id FROM code_attention_visits WHERE visit_id = $1',
-      [visitId]
+    const text = (value: unknown) => (value === null || value === undefined ? null : String(value));
+    const arrays = [
+      rows.map((row) => text(row.ordinal)),
+      rows.map((row) => text(row.kind)),
+      rows.map((row) => text(row.source_id)),
+      rows.map((row) => text(row.source_event_id)),
+      rows.map((row) => String(Math.floor((Number(row.ordinal) - 1) / ATTENTION_VISIT_BATCH_SIZE) + 1)),
+      rows.map((row) => text(row.born_revision)),
+      rows.map((row) => text(row.eligibility_from_revision)),
+      rows.map((row) => text(row.eligibility_changed_revision)),
+      rows.map((row) => text(row.eligibility_outcome)),
+      rows.map((row) => String(Boolean(row.from_k))),
+      rows.map((row) => String(Boolean(row.allowed_ignored))),
+    ];
+    await tx.query(
+      `INSERT INTO code_attention_visit_candidates
+        (visit_id, ordinal, kind, source_id, source_event_id, batch_no, born_revision,
+         eligibility_from_revision, eligibility_changed_revision, eligibility_outcome,
+         from_k, allowed_ignored)
+       SELECT $1::uuid, t.ordinal::int, t.kind, NULLIF(t.source_id, '')::uuid,
+         t.source_event_id::uuid, t.batch_no::int, NULLIF(t.born_revision, '')::bigint,
+         NULLIF(t.eligibility_from_revision, '')::bigint,
+         NULLIF(t.eligibility_changed_revision, '')::bigint, t.eligibility_outcome,
+         t.from_k::boolean, t.allowed_ignored::boolean
+       FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+         $8::text[], $9::text[], $10::text[], $11::text[], $12::text[]) AS t(ordinal, kind,
+         source_id, source_event_id, batch_no, born_revision, eligibility_from_revision,
+         eligibility_changed_revision, eligibility_outcome, from_k, allowed_ignored)
+       ON CONFLICT (visit_id, source_event_id) DO NOTHING`,
+      [visitId, ...arrays]
     );
-    if (!owner) return;
-    for (let step = 0; step < 2_000; step += 1) {
-      const result = await this.scanStep(visitId, owner.owner_user_id);
-      if (result.done) return;
-    }
   }
 
   /** 校验并登记已显示 K 分块；同块重放幂等，乱序仍按首见位置去重，齐备后原子封存。 */
@@ -1029,6 +1622,7 @@ export class CodeAttentionVisitsService {
         [visit.visit_id]
       );
       let maxOrdinal = Number(maxRow?.max_ordinal ?? 0);
+      let addedFromK = 0;
       for (const item of sortedItems) {
         const [hasCandidate] = await tx.query<{ present: boolean }>(
           `SELECT EXISTS (SELECT 1 FROM code_attention_visit_candidates
@@ -1048,15 +1642,28 @@ export class CodeAttentionVisitsService {
           read_at: fact.read_at, ignored_at: fact.ignored_at, allowedIgnored,
         }, visit.lower_revision, visit.upper_revision);
         maxOrdinal += 1;
+        addedFromK += 1;
+        await this.insertHistoryRefsTx(tx, visit.visit_id, [{
+          kind: fact.kind, source_id: fact.source_id, source_event_id: fact.id,
+          sort_at: fact.occurred_at, sort_tie_id: fact.id,
+          group_options: { sessionId: visit.session_id, allowedIgnored },
+          session_id: visit.session_id, permission_generation: visit.permission_generation,
+          read_at: fact.read_at, ignored_at: fact.ignored_at,
+          reference_revision: visit.upper_revision, born_revision: fact.born_revision,
+          eligibility_from_revision: fact.eligibility_from_revision,
+          eligibility_changed_revision: fact.eligibility_changed_revision,
+          allowed_ignored: allowedIgnored, ordinal: maxOrdinal,
+        }]);
         await tx.query(
           `INSERT INTO code_attention_visit_candidates
-            (visit_id, ordinal, kind, source_id, source_event_id, born_revision,
+            (visit_id, ordinal, kind, source_id, source_event_id, batch_no, born_revision,
              eligibility_from_revision, eligibility_changed_revision, eligibility_outcome,
              from_k, allowed_ignored)
-           VALUES ($1, $2, $3, $4, $5, $6::bigint, $7::bigint, $8::bigint, $9, TRUE, $10)`,
+           VALUES ($1, $2, $3, $4, $5, $11, $6::bigint, $7::bigint, $8::bigint, $9, TRUE, $10)`,
           [visit.visit_id, maxOrdinal, fact.kind, fact.source_id, fact.id,
             fact.born_revision, fact.eligibility_from_revision, fact.eligibility_changed_revision,
-            outcome, allowedIgnored]
+            outcome, allowedIgnored,
+            Math.floor((maxOrdinal - 1) / ATTENTION_VISIT_BATCH_SIZE) + 1]
         );
       }
       const [counts] = await tx.query<{ count: number }>(
@@ -1064,8 +1671,12 @@ export class CodeAttentionVisitsService {
         [visit.visit_id]
       );
       await tx.query(
-        `UPDATE code_attention_visits SET k_received_chunks = $2, updated_at = NOW()
-          WHERE visit_id = $1`, [visit.visit_id, counts!.count]
+        `UPDATE code_attention_visits
+            SET k_received_chunks = $2,
+                remaining_unconfirmed = GREATEST(0, remaining_unconfirmed - $3::bigint),
+                budget_exhausted = (GREATEST(0, remaining_unconfirmed - $3::bigint) > 0),
+                updated_at = NOW()
+          WHERE visit_id = $1`, [visit.visit_id, counts!.count, addedFromK]
       );
       const refreshed = await this.loadVisit(tx, actor.subjectId, visit.visit_id);
       await this.maybeSealVisitTx(tx, refreshed);
@@ -1116,16 +1727,15 @@ export class CodeAttentionVisitsService {
     );
     if (items.length !== visit.candidate_count) throw kMismatch();
     if (digestAttentionKItems(items) !== visit.candidate_digest) throw kMismatch();
-    // 封存固定集合：所有候选按原顺序（待办先、近期后、K 补集末尾）每 100 条一批。
-    await tx.query(
-      `WITH ranked AS (
-         SELECT ordinal, ((ROW_NUMBER() OVER (ORDER BY ordinal) - 1) / ${ATTENTION_VISIT_BATCH_SIZE})::int + 1 AS batch_no
-           FROM code_attention_visit_candidates WHERE visit_id = $1
-       )
-       UPDATE code_attention_visit_candidates c SET batch_no = ranked.batch_no
-         FROM ranked WHERE c.visit_id = $1 AND c.ordinal = ranked.ordinal`,
-      [visit.visit_id]
+    // 封存固定集合：候选写入时已按 ordinal 固定每 100 条一批的 batch_no，封存只固定根/时点与重排已见顺序；
+    // 这里只校验批次覆盖与 ordinal 连续性，避免对十万行派生表在封存事务内整表二次改写。
+    const [batchInfo] = await tx.query<{ max_batch: number; bad: number }>(
+      `SELECT
+         COALESCE(MAX(batch_no), 0)::int AS max_batch,
+         COUNT(*) FILTER (WHERE batch_no IS NULL OR batch_no <> ((ordinal - 1) / ${ATTENTION_VISIT_BATCH_SIZE})::int + 1)::int AS bad
+       FROM code_attention_visit_candidates WHERE visit_id = $1`, [visit.visit_id]
     );
+    if (Number(batchInfo?.bad ?? 0) !== 0) throw kMismatch();
     await tx.query(
       `UPDATE code_attention_visits
           SET sealed_at = NOW(), queue_state = 'sealed', k_received_chunks = $2,
@@ -1325,18 +1935,28 @@ export class CodeAttentionVisitsService {
 
   async status(actor: AttentionProtocolActor, input: VisitStatusInput) {
     const visitId = input.visitId;
-    // 若扫描未完成（异常中断后查询），先按有界步推进，不占长连接。
     const [scan] = await this.db.query<{ scan_done: boolean; owner_user_id: string }>(
       `SELECT scan_done, owner_user_id::text AS owner_user_id FROM code_attention_visits
         WHERE visit_id = $1 AND owner_user_id = $2`, [visitId, actor.subjectId]
     );
     if (!scan) throw visitNotFound();
-    if (!scan.scan_done) await this.ensureScanComplete(visitId);
+    // 状态接口也按公平队列推进一个有界短工作片；不再在请求内循环扫完整份长清单。
+    this.ensureWorker();
+    if (!scan.scan_done) {
+      await this.enqueuePump(() => this.runRound(1, 'status'));
+    }
+    return this.statusTransaction(actor, input);
+  }
+
+  private async statusTransaction(actor: AttentionProtocolActor, input: VisitStatusInput) {
+    const visitId = input.visitId;
     return this.db.withTransaction(async (tx) => {
       const visit = await this.loadVisit(tx, actor.subjectId, visitId, { lock: true });
       if (input.entrySeq && input.entrySeq !== visit.entry_seq) throw visitSuperseded();
       const ctx = await readCurrentProtocolContext(tx, actor);
-      if (visit.data_epoch !== ctx.dataEpoch) {
+      if (!await this.isSidActiveTx(tx, actor.subjectId, visit.sid)) {
+        await this.markVisitExpiredTx(tx, visit);
+      } else if (visit.data_epoch !== ctx.dataEpoch) {
         await this.cleanupVisitIfStaleTx(tx, visit, ctx.dataEpoch);
       } else {
         await this.cleanupVisitIfStaleTx(tx, visit, visit.data_epoch);
@@ -1354,6 +1974,32 @@ export class CodeAttentionVisitsService {
         'SELECT COALESCE(MAX(batch_no), 0)::int AS max_batch FROM code_attention_visit_candidates WHERE visit_id = $1',
         [visitId]
       );
+      const nowMs = Date.now();
+      const queuedMs = Math.max(0, nowMs - Date.parse(current.queued_at));
+      const lastProgressMs = Date.parse(current.last_progress_at ?? current.queued_at);
+      const sinceProgressMs = Math.max(0, nowMs - lastProgressMs);
+      const lockTotals = this.lockWaitFor(visitId, current);
+      const progressDue = !current.scan_done && queuedMs >= ATTENTION_VISIT_PROGRESS_AFTER_MS;
+      const diagnosticDue = !current.scan_done && queuedMs >= ATTENTION_VISIT_DIAGNOSTIC_AFTER_MS;
+      const progressDetail = {
+        scannedCount: current.scanned_count,
+        progressSteps: current.progress_steps,
+        lastProgressAt: current.last_progress_at,
+        pagesUsed: current.pages_used,
+        pageBudgetTotal: current.page_budget_total,
+        remainingUnconfirmed: current.remaining_unconfirmed,
+        queueState: current.queue_state,
+        lockWaitMs: String(lockTotals.ms),
+        lockWaitCount: lockTotals.count,
+        noProgressCount: current.no_progress_count,
+      };
+      const stalled = current.no_progress_count >= 3;
+      const remaining = Number(current.remaining_unconfirmed);
+      const remainingNotice = stalled
+        ? '连续多个工作片没有进展，余下范围内事项尚未确认，请稍后重试或重新进入'
+        : (remaining > 0
+          ? `仍有 ${remaining} 条超出旧版 1,000 页范围的旧事项未确认，可重新进入后继续处理`
+          : null);
       return {
         ...visitDto(current),
         totalBatches: Number(range?.max_batch ?? 0),
@@ -1364,11 +2010,36 @@ export class CodeAttentionVisitsService {
             ? { resultSummary: asJsonObject(batch.result_summary) } : {}),
           permitExpiresAt: batch.permit_expires_at,
         })),
+        queue: {
+          channels: ATTENTION_VISIT_QUEUE_CHANNELS,
+          activeSlices: this.activeSlices,
+          channel: current.last_channel,
+          queuedAt: current.queued_at,
+          waitMs: queuedMs,
+          sinceProgressMs,
+          progressSteps: current.progress_steps,
+          progressDue,
+          progressDetail,
+          diagnosticDue,
+          diagnosticSample: diagnosticDue
+            ? { sampledAt: new Date(nowMs).toISOString(), retained: true, ...progressDetail }
+            : null,
+          stalled,
+          blockedReason: stalled ? 'NO_PROGRESS' : null,
+          remainingNotice,
+          lockWaitMs: String(lockTotals.ms),
+          lockWaitCount: lockTotals.count,
+          lastLockWaitMs: current.last_lock_wait_ms,
+          timeline: this.timelineForOwner(actor.subjectId),
+        },
       };
     });
   }
 
   async close(actor: AttentionProtocolActor, input: VisitStatusInput) {
+    // 关闭清理必须等该访问在途短事务真正退出后再回收，绝不在事务仍活跃时删引用。
+    const inflight = this.activeByVisit.get(input.visitId);
+    if (inflight?.size) await Promise.allSettled([...inflight]);
     return this.db.withTransaction(async (tx) => {
       const visit = await this.loadVisit(tx, actor.subjectId, input.visitId, { lock: true });
       if (input.entrySeq && input.entrySeq !== visit.entry_seq) throw visitSuperseded();

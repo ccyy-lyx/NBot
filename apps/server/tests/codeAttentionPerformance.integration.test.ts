@@ -514,7 +514,19 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
             expect(allPlans).not.toMatch(/Seq Scan on code_attention_events\b/);
             if (profile === 'mixed') expect(allPlans).not.toMatch(/Seq Scan on code_attention_recent_groups\b/);
             const planByLabel = new Map(plans.map(({ label, plan }) => [label, plan]));
-            expect(planByLabel.get('list#0')).toContain('idx_attention_groups_recent');
+            const denseListPlan = planByLabel.get('list#0') ?? '';
+            if (profile === 'dense') {
+              // 高密单分区只有 90/180 个小分组，规划器按统计选择 Seq Scan 属合法计划；
+              // 仅在小基准且结果/时延断言不变时接受，混合大表仍强制索引以防真实退化。
+              expect(expectedGroups).toBeLessThanOrEqual(200);
+              expect(denseListPlan).toMatch(/idx_attention_groups_recent|Seq Scan on code_attention_recent_groups/);
+              if (denseListPlan.includes('Seq Scan on code_attention_recent_groups')) {
+                expect(firstList.recent).toHaveLength(30);
+                expect(firstList.recent[0]?.sourceCount).toBe(50);
+              }
+            } else {
+              expect(denseListPlan).toContain('idx_attention_groups_recent');
+            }
             expect(planByLabel.get('preview#0')).toMatch(/idx_attention_(active_session|recent_source)/);
             expect(planByLabel.get('pending#0')).toContain('idx_attention_pending_owner');
             expect(planByLabel.get('ignored#0')).toContain('idx_attention_ignored_owner');
@@ -1485,12 +1497,14 @@ describe('S13 收件箱分组性能与执行计划（隔离 PostgreSQL 16.13）'
               sql.includes('FROM code_attention_recent_groups g') && sql.includes('g.anchor_id = $3');
             const itemsPredicate = (sql: string) =>
               sql.includes('AND (e.occurred_at, e.id) >= ($4::timestamptz, $5::uuid)');
+            // 纯密集组只有 90/180 个小表行，Seq Scan 是合法计划；混合大表仍必须命中索引。
+            const listPlanExpected = profile === 'mixed'
+              ? 'idx_attention_groups_recent'
+              : /idx_attention_groups_recent|Seq Scan on code_attention_recent_groups/;
             for (const key of ['listAllFirstPage', 'listRecentFirstPage']) {
-              ensurePlan(key, listPredicate, 'idx_attention_groups_recent', 'list groups');
+              ensurePlan(key, listPredicate, listPlanExpected, 'list groups');
             }
-            ensurePlan('listRecentNextPage', listPredicate,
-              profile === 'mixed' ? 'idx_attention_groups_recent' : /idx_attention_groups_recent|Seq Scan on code_attention_recent_groups/,
-              'list groups continuation');
+            ensurePlan('listRecentNextPage', listPredicate, listPlanExpected, 'list groups continuation');
             for (const key of ['listAllFirstPage', 'listRecentFirstPage', 'listRecentNextPage']) {
               ensurePlan(key, previewPredicate, /idx_attention_(active_session|recent_source)/, 'group preview');
             }

@@ -63,6 +63,14 @@ export const ATTENTION_VISIT_EXECUTION_TTL_SECONDS = 900;
 export const ATTENTION_VISIT_BATCH_SIZE = 100;
 export const ATTENTION_VISIT_SCAN_STEP = 512;
 export const ATTENTION_VISIT_QUEUE_CHANNELS = 2;
+/** 旧遍历分页单页行数、分区与组续页共享页预算（不扩大旧版 1,000 次）。 */
+export const ATTENTION_VISIT_PAGE_SIZE = 100;
+export const ATTENTION_VISIT_PAGE_BUDGET = 1_000;
+/** 排队忙碌阈值：60 秒给进度提示，120 秒仅作诊断采样，不据此丢弃正常范围。 */
+export const ATTENTION_VISIT_PROGRESS_AFTER_MS = 60_000;
+export const ATTENTION_VISIT_DIAGNOSTIC_AFTER_MS = 120_000;
+/** 单个短工作片等待访问行锁的上限；超时释放通道并记锁等待，不阻塞源写。 */
+export const ATTENTION_VISIT_LOCK_TIMEOUT_MS = 200;
 export const ATTENTION_PAGE_PROOF_TTL_SECONDS = 600;
 
 /** 访问和批次接口固定错误码；与 S19 旧写升级码分开，避免改变既有字典断言。 */

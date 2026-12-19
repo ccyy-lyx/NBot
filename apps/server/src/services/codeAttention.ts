@@ -1492,28 +1492,33 @@ export class CodeAttentionService {
     await this.reconcile();
     // 先对账再强制重建全部主人投影（含无来源有效空投影），完成后才开放定时与读取。
     await this.db.withTransaction((tx) => initializeAttentionProjectionsTx(tx));
+    const configured = Number(process.env.NBOT_ATTENTION_RECONCILE_INTERVAL_MS);
+    const reconcileIntervalMs = Number.isFinite(configured) && configured >= 1_000 ? configured : RECONCILE_INTERVAL;
     this.timer = setInterval(() => {
       if (this.paused || this.sweep) return;
       this.sweep = this.reconcile({ maxSessions: RECONCILE_SWEEP_MAX_SESSIONS })
         .catch(onError).finally(() => { this.sweep = undefined; });
-    }, RECONCILE_INTERVAL);
+    }, reconcileIntervalMs);
     this.timer.unref();
   }
 
   /** 恢复前暂停定期对账并等待在途批次结束；恢复结束后再开放定时器。 */
   async pauseAndDrain(): Promise<void> {
     this.paused = true;
+    await this.visits.pauseAndDrain();
     await this.sweep;
   }
 
   resumeAfterRestore(): void {
     this.paused = false;
+    this.visits.resumeAfterRestore();
   }
 
   async close(): Promise<void> {
     this.paused = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    await this.visits.closeService();
     await this.sweep;
   }
 

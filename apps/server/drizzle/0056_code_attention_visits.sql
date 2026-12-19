@@ -30,6 +30,25 @@ CREATE TABLE IF NOT EXISTS code_attention_visits (
   scan_cursor_id UUID,
   scanned_count BIGINT NOT NULL DEFAULT 0 CHECK (scanned_count >= 0),
   selected_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  budget_planned BOOLEAN NOT NULL DEFAULT FALSE,
+  queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_progress_at TIMESTAMPTZ,
+  progress_steps INTEGER NOT NULL DEFAULT 0 CHECK (progress_steps >= 0),
+  last_channel SMALLINT,
+  lock_wait_ms BIGINT NOT NULL DEFAULT 0 CHECK (lock_wait_ms >= 0),
+  lock_wait_count INTEGER NOT NULL DEFAULT 0 CHECK (lock_wait_count >= 0),
+  last_lock_wait_ms INTEGER NOT NULL DEFAULT 0 CHECK (last_lock_wait_ms >= 0),
+  no_progress_count INTEGER NOT NULL DEFAULT 0 CHECK (no_progress_count >= 0),
+  pages_used INTEGER NOT NULL DEFAULT 0 CHECK (pages_used >= 0),
+  page_budget_total INTEGER NOT NULL DEFAULT 1000 CHECK (page_budget_total > 0),
+  pending_total BIGINT NOT NULL DEFAULT 0 CHECK (pending_total >= 0),
+  recent_total BIGINT NOT NULL DEFAULT 0 CHECK (recent_total >= 0),
+  pending_allowed BIGINT NOT NULL DEFAULT 0 CHECK (pending_allowed >= 0),
+  recent_allowed BIGINT NOT NULL DEFAULT 0 CHECK (recent_allowed >= 0),
+  pending_scanned BIGINT NOT NULL DEFAULT 0 CHECK (pending_scanned >= 0),
+  recent_scanned BIGINT NOT NULL DEFAULT 0 CHECK (recent_scanned >= 0),
+  remaining_unconfirmed BIGINT NOT NULL DEFAULT 0 CHECK (remaining_unconfirmed >= 0),
+  budget_exhausted BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT code_attention_visits_entry_unique UNIQUE (owner_user_id, entry_id, entry_seq),
@@ -134,3 +153,24 @@ CREATE TABLE IF NOT EXISTS code_attention_visit_batches (
 );
 CREATE INDEX IF NOT EXISTS idx_attention_visit_batches_state
   ON code_attention_visit_batches(state, permit_expires_at);
+
+-- 队列观测列：兼容已执行初版 0056 的本地派生库，重复执行安全。
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS budget_planned BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS last_progress_at TIMESTAMPTZ;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS progress_steps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS last_channel SMALLINT;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS lock_wait_ms BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS lock_wait_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS last_lock_wait_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS no_progress_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS pages_used INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS page_budget_total INTEGER NOT NULL DEFAULT 1000;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS pending_total BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS recent_total BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS pending_allowed BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS recent_allowed BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS pending_scanned BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS recent_scanned BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS remaining_unconfirmed BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS budget_exhausted BOOLEAN NOT NULL DEFAULT FALSE;
