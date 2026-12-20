@@ -1371,13 +1371,28 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 ### S25 · 同一登录自然到期后的有界续期（S22 前置）
 
 1. **交付结果。** 收件箱一直打开时访问凭据自然到期，同一登录可合并续期一次并继续计数、分页、新版手动标读、忽略/撤销和 WS 重连；换号、退出、恢复换代或真正失权时不继承旧请求。
-2. **范围与依赖。** 延续 M2-ENG-13，定向回修 M2 第 23 轮新增的 M2-BIZ-34～37、M2-ENG-38～41。依赖 S19 的 `sid/dataEpoch` 和 S21 新版刷新。按「后端 → 主管验真实 API → 前端 → 第 24 轮独立双轴定向复审」串行执行。前端复用同一登录通用续期和新版手动入口，禁用固定令牌的旧 `skipRefresh` 策略。自动批跨续期的 L/U、原访问与批次继续由 S22 实现和联验。沿用 `phase1-auto` 旧协议双轴必审，`e822` 仅限 S21、`e868` 仅限 S23。`M2-BIZ-05` 原累计 4 次，第 5 次整体未完成。范围限于现有接口与事务，无迁移。
-3. **必读。** `.docs/NBot/01-NBot-一期半成品补齐-需求说明.md` §6.2 M2-C · `.docs/NBot/02-NBot-一期半成品补齐-方案设计.md` §5.3「身份引导及执行门」「旧版调用、启用与回退」、§6.6「恢复后仍是同一个事项编号」、§7 DR-04/05 · `.docs/NBot/审查/验收场景.md` AC-024、S-01/02 · `.docs/NBot/审查/设计审查.md` 第 3 轮及定稿附记 · `.docs/NBot/审查/模块审查/M2.md` 第 23 轮两轴 · 本计划 §4 S19/S21/S22、§5 第 24 轮登记。
-4. **文件边界（13，原 11 加 2）。**
+2. **范围与依赖。** 延续 M2-ENG-13，依赖 S19 的 `sid/dataEpoch` 和 S21 新版刷新。第 25 轮双轴均未通过，`M2-ENG-44` 已核销。`M2-BIZ-35/36` 已按 2026-12-19 门禁完成第 3 轮回修前的后端／前端只读攻坚，累计 2 轮未关，落实计第 3 轮，仍未通过即熔断。`M2-ENG-42/43` 累计第 1 次未关，落实计第 2 轮。沿用原编号和 `phase1-auto` 旧协议双轴必审，攻坚只提供实施和取证依据。
 
-   - 后端 4 路径包括 `apps/server/src/routes/codeAttention.ts`、`apps/server/src/services/codeAttention.ts`、`apps/server/src/services/codeAttentionGroups.ts`（新增边界，仅用于复用到期条件、预锁并按同一冻结集合结清）、`apps/server/tests/codeAttentionCompatibility.integration.test.ts`。
-   - 前端 7 路径包括 `apps/web/src/App.tsx`（新增边界，断开生产工作台传入的旧自动标读回调）、`apps/web/src/lib/api.ts`、`apps/web/src/context/AuthContext.tsx`、`apps/web/src/hooks/useCodeAttention.ts`、`apps/web/src/lib/wsClient.ts`、`apps/web/tests/codeAttentionRenewal.test.tsx`、`apps/web/tests/codeAttentionRenewal.browser.integration.ts`。
-   - 既有交接文档 2 路径包括 `.docs/NBot/03-NBot-一期半成品补齐-实现切片计划.md`、`.docs/NBot/审查/最新提测.md`。本次规划仅改本计划；提测快照由执行阶段更新。
+   本轮串行执行：后端（`codeAttentionCompatibility.ts`、`codeAttention.ts`、`codeAttentionGroups.ts`、`codeAttentionCompatibility.integration.test.ts`）→ 主管核验真实 API 与隔离 PG16.13 证据 → 前端（`App.tsx`、`useCodeAttention.ts` 与两份续期测试）→ 刷新 `审查/最新提测.md` → 第 26 轮独立双轴定向复审，覆盖新增路径及受影响的相邻入口。前端沿用同一登录通用续期和新版手动入口。S24 继续等 S25 双轴及放行门禁。S22 联验自动批跨续期的 L/U、原访问与批次。`e822` 仅限 S21、`e868` 仅限 S23。`M2-BIZ-05` 原累计 4 次，第 5 次整体未完成。本轮沿用现有接口和检查点持久结构，无迁移。
+3. **必读。** `.docs/NBot/01-NBot-一期半成品补齐-需求说明.md` §6.2 M2-C · `.docs/NBot/02-NBot-一期半成品补齐-方案设计.md` §5.3「按首条分组与索引分页」「并发更新、过期与重建」「DTO、HTTP 与实时消息」「身份引导及执行门」「旧版调用、启用与回退」T-08、§6.6「恢复后仍是同一个事项编号」、§7 DR-04/05/07/09 · `.docs/NBot/审查/验收场景.md` AC-024～026、S-01/02 · `.docs/NBot/审查/设计审查.md` 第 3 轮及定稿附记 · `.docs/NBot/审查/模块审查/M2.md` 第 23～25 轮两轴 · 本计划 §4 S19/S21/S22、§5 S25 登记。
+4. **文件边界（14，原 13 加 1）。**
+
+   | 范围 | 工作区相对路径 | 第 26 轮复审前的用途 |
+   | --- | --- | --- |
+   | 后端 | `apps/server/src/services/codeAttentionCompatibility.ts` | 本轮唯一增列。兑现旧端同版分组读取，核对相邻列表分页边界。 |
+   | 后端 | `apps/server/src/services/codeAttention.ts` | 检查点构建和可见性复核，免打扰单段来源锁。 |
+   | 后端 | `apps/server/src/services/codeAttentionGroups.ts` | 复用到期条件、批量预锁及按冻结集合结清。 |
+   | 后端 | `apps/server/tests/codeAttentionCompatibility.integration.test.ts` | 同版 HTTP、来源锁序、真实 PG 回归。 |
+   | 后端 | `apps/server/src/routes/codeAttention.ts` | 既有边界，回归原路由分流与授权。 |
+   | 前端 | `apps/web/src/App.tsx` | 传递同登录稳定归属，回归工作台零旧自动标读。 |
+   | 前端 | `apps/web/src/hooks/useCodeAttention.ts` | 登记并保留未确认写，合并显式核对及保护异步回写。 |
+   | 前端 | `apps/web/tests/codeAttentionRenewal.test.tsx` | 续期、权限代和乱序的受控红绿对照。 |
+   | 前端 | `apps/web/tests/codeAttentionRenewal.browser.integration.ts` | 真实 App、HTTP/WS、隔离 PG 与 Chrome 的对照。 |
+   | 前端 | `apps/web/src/lib/api.ts` | 既有边界，回归续期补送和协议头。 |
+   | 前端 | `apps/web/src/context/AuthContext.tsx` | 既有边界，回归登录归属与权限代单调性。 |
+   | 前端 | `apps/web/src/lib/wsClient.ts` | 既有边界，回归重连和权限代切换。 |
+   | 文档 | `.docs/NBot/03-NBot-一期半成品补齐-实现切片计划.md` | 本轮规划修订与执行登记。 |
+   | 文档 | `.docs/NBot/审查/最新提测.md` | 前后端实测后更新提测快照。 |
 
    **M2-BIZ-34｜权限代在写事务内核对。** 两条路由在原 `requireOwner` 和 `requireAttentionSession` 之后解析请求。携带 `permissionGeneration` 时，`service.patch` 先共享锁定 `backup_restore_data_epoch` 单例并精确比较数据代。忽略/撤销优先用请求中的 `dataEpoch`，未提供时用已鉴权的 `tokenDataEpoch`；单条手动标读沿用已鉴权的 `tokenDataEpoch`，不新增数据代正文字段。数据代缺失或不符保持 `409 ATTENTION_DATA_EPOCH_STALE`。
 
@@ -1386,6 +1401,18 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
    刷新响应只确认同一登录的凭据后继。新版三种显式写在点击时同步冻结已呈现事项的原权限代及原 `sid/dataEpoch`，初发和至多一次补送都沿用原值，缺材料先阻止写并重新取数。页面已观察到代或身份变化时在补送前丢弃；变化晚到时由服务端写门裁决。权限代 409 结束原意图并按当前授权重取，只读刷新不重新提交。权限代取自现有 `/auth/me`、当前清单/计数/分组水位或已核验 WS 上下文；刷新不得覆盖旧意图冻结值。无需修改 `apps/server/src/routes/auth.ts`、`apps/server/src/plugins/auth.ts` 或 `packages/shared`。错误码由收件箱端点本地处理。
 
    **M2-BIZ-35｜新版读写分流。** `App.tsx` 停止向工作台传 `onViewAttentionSession={codeAttention.markSessionRead}`。`CodeWorkbench.tsx` 的回调已可省略，退出守卫会跳过自动路径，保留正常会话和原卡打开。新版点单条标读只有 `PATCH /api/v1/code/attention/events/:id/read`，缺当前 `sid/dataEpoch/permissionGeneration` 时阻止写并提示重新取数。生产新版在开启会话、手动标读和续期补送中均零旧 `PATCH /events` `action=read`，同时零新自动访问或批次写。三种获权 GET（列表 `/api/v1/code/attention`、计数 `/counts`、分组 `/groups/:id`）初发与补送均发送 `x-nbot-attention-protocol: 1`（HTTP 字符串 `"1"`），与 `isCurrentAttentionProtocol` / `isLegacyClientRequest` 一致，即使同主人、同数据代已有旧端标记也读当前权威视图。独立旧客户端仍保留无头 GET 检查点与固定 `422 ATTENTION_READ_CLIENT_UPGRADE`；该 422 允许写旧端兼容控制标记，事项状态、业务版本、投影和实时帧保持不变。
+
+   **M2-BIZ-35｜旧端分组检查点。** `02` §5.3 的 T-08 要求旧端在发布间隔内读同一检查点。该节的分页契约按当前有效版本续页，失效后重取首屏。现有检查点构建每组最多存 50 项，`truncated.recentItems` 是范围级标志，原样落盘的 `group.cursor = null` 不能证明任意请求页已经到尾。公开 `limit` 仍为 1～100，缺省 30。
+
+   - 无头 `GET /groups/:id` 落入旧端分流时，先按当前已鉴权的主人和登录、`dataEpoch`、检查点有效期与完整性、当前权限代、归档、事项到期及可见性复核。使用实际包含该组且通过复核的检查点范围，包括对应会话范围；请求 `revision` 须与该有效检查点一致。保留原鉴权与不可见资源的 401/403/404 门禁。检查点因换代、过期、撤权或归档而使仍获权请求引用的版本失效时，返回 `409 ATTENTION_CURSOR_STALE`，不给旧数据。
+   - 无 `cursor` 且存储内容足以精确兑现整个请求页时，直接返回 200，使用 R0 组元数据、同序事项及同版水位和证明。用该组的 `sourceCount`、已存行数和截断信息证明请求页及后页边界。范围内 `!truncated.recentItems` 且该组事项齐全可证明存储完整；范围标记为截断时仍须逐组判定。仅在已证末页时返回分组的 `cursor: null`。有后页时须取该页最后一项的真实微秒锚点，用现有分组游标绑定主人、组、版本与有效期。现有快照没有组内原精度锚点，实施时如需支持可精确兑现的有后页首屏，可在现有检查点 JSON 内保存必要的锚点并兼容旧快照。不得用展示时间或列表的 `nextCursor` 代替分组续页字段。
+   - 有 `cursor`、组不在该检查点范围、请求页需要第 51 项起的未存事项，或无法证明该页的后页边界时，只能按现有授权及游标门从实时查询取同一有效版本。实时已到 R1 且无法还原同版的请求、篡改／过期／错范围游标、无头请求带与检查点不符的 `revision`，均返回 `409 ATTENTION_CURSOR_STALE`，按原契约重取首屏。带头客户端仍可按 R1 读到 R1 新项。相邻无头 `list()` 续页同样仅支持实时仍能兑现检查点版本的请求，版本前进且无法同版读取时返回 409。公开清单及分组限额和同版翻页维持原契约，检查点只保存有界数据。
+
+   **M2-ENG-42｜免打扰锁序。** `preference` 在同一数据库时点冻结到期条件，按事件 ID 一次有序预锁本主人待结清及可受开关影响的近期来源，随后从同一锁集结清到期项并处理资格变化。获取账号版本锁后仅更新已预锁来源，资格变化以事务内实际切换为准。复查 `patch`、归档、`refreshOwner`、`commitVisitReadsTx` 与 `withAttentionWriteBatch` 的调用锁序和并发新来源可见性。
+
+   **M2-BIZ-36 / M2-ENG-43｜未确认写与显式核对。** 将不可变操作标识 `operationId` 和原意图在请求发送前同步登记。仅当 `apiBase`、`serviceGeneration`、`loginInstanceId`、本地登录代、用户、角色、`sid`、`dataEpoch` 均已核验且一致，且只有 `permissionGeneration` 规范递增时，向新视图交接仍在途或未确认的操作及最小阻挡状态。在途回执或自动核对未完成时按未确认保留 `busy` 与提示；清单、水位、旧请求及旧权限随原视图作废。真正换主体、切服、退出、同号新登录、换数据代或明确整体失权（含实际 403）时立即清退原作用域及未确认状态。单个事项因归档或不可见缺席时继续提示无法确认。
+
+   显式核对按当前授权只读核原事项及预期终态。同一 `operationId` 的重叠调用共用一次核对，等待权威读取及 `refreshView()` 后的所有回写都须核对当前操作、请求归属、作用域及权限代；让已确认终态保持，过时代结果不得复活旧 `unknownWrite` 或 `busy`。`quiet` 用当前获权的权威 `counts.quiet` 比较原预期，经同一代际和操作门禁，禁止用计数值或普通后台刷新的成功替代确认。后台只读刷新不能解除未确认阻挡或再次发送原写。
 
    | 请求/上下文 | 字段 | 约束 |
    | --- | --- | --- |
@@ -1409,6 +1436,15 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
    - **M2-BIZ-36。** 网络状态 `0` 后保留原事项、动作与身份，进入只读确认，先按当前授权查询原事项的权威读态或忽略态。能确认时更新当前页，不能确认时标「未确认」，保留原操作阻挡与只读刷新入口。禁止直接用「请重试」解除 `busy`、自动再写或拿计数当原事项回执。分别验证写已提交而回执丢失、写前断开与状态查询失败。
    - **M2-BIZ-37。** 隔离库真实主人↔家人双向切换，保留同号重登对照。用屏障记录原连接旧帧经过切换期时的入站、采用与 DOM 结果，家人零主人事项、计数和相关帧，任一新身份均不采纳旧连接帧。确认新主人获权连接正常收帧并更新页面。
 
+   **第 26 轮复审的红绿与负例。** 用相同触发条件记录 `21cca039619a16bd56083997afa9666d474491a6` 基线失效和回修结果，保留脱敏请求、响应、数据库及页面观测。未通过的原编号继续待核销。
+
+   | 问题 | 修前红档与修后通过标准 | 关键负例和回归 |
+   | --- | --- | --- |
+   | `M2-BIZ-35` | 隔离 PG16.13 经真实 HTTP 获取无头 R0=49 的既有组（原证据锚 `44547fcb…`），在 R0 窗口仍有效时提交组内新项形成 R1。修前无头组首屏 R0 返回 409，修后同一请求 200，组元数据和逐条 ID 顺序同 R0，排除新项。带头 R1 返回 200 并包含新项，独立记录头字段和实际版本。 | 覆盖恰好 50、51 项以上及 `limit=100`、有后页和真末页。同版实时尚可读时实际翻页，验证无重复漏项及真实游标。实时已推进且请求缺少 50 之后的内容或无法证明游标边界时返回 409。篡改、过期、错范围游标、发布边界、检查点淘汰、组不在范围、会话筛选、撤权、归档及换代分别验证无旧数据泄露、无混版、无假末页。实际测无头 `list()` 同版续页成功及实时推进后 409，再重取首屏。 |
+   | `M2-ENG-42` | 在隔离 PG16.13 用独立连接和显式屏障固定 `A.id < C.id`。A 为仍有效近期事项，C 为独立会话的到期来源。分别交错免打扰切换与 `patch`／归档，修前记录实际等待关系与 `40P01`，修后证明事务确实重叠、可按序提交，`deadlockDelta=0`，结清、资格、计数、版本和通知与提交顺序相符。 | 交换先后顺序，验证相反或同值的并发免打扰、新来源并发、失败回滚与重试。回归忽略／撤销／新版标读、访问、批次、刷新和原归档锁序。 |
+   | `M2-BIZ-36` | JSDOM 与真实 Chrome/HTTP/WS 分别验证原写在途、自动核对挂起、`unknownBeforeSend` 三个时点。同登录归档另一会话，`sid/dataEpoch` 不变，仅权限代经 GET／WS 推进且原事项仍可见。修前重取后失去阻挡，修后仍有 `busy` 和未确认提示，只有按新权限代显式核对原事项且确认生效才解除，原写无第二次发送。 | 区分原事项归档或不可见时的未确认与整体 403 的清退。换号、退出、切服、同号新登录、角色／`sid`／数据代变动后，旧状态及迟到结果零回流、零续写。同登录续期可正常继续。保留 200 正文截断、recent 分组分页与四类只读刷新对照。 |
+   | `M2-ENG-43` | 用屏障令两个显式核对入口重叠。修前捕捉晚到的未确认结果恢复阻挡，修后按同一 `operationId` 只发生一组权威 GET。另控制过时代或旧操作的结果、延迟的 `refreshView()` 在已确认后返回，验证不复活 `unknownWrite`／`busy`、不重复发写。 | `quiet` 分别核权威值匹配、不匹配、读取失败及旧权限代迟到。只有当前操作的当前获权值与预期一致时可确认。回归 `M2-ENG-44` 已核销的权限水位单调及 `M2-BIZ-34/37` 的权限代写门与主体隔离。 |
+
    后端先对 `ignore` 与 `unignore` 分别执行四条真实 HTTP 契约。每个动作预置可改变的目标状态。
 
    | 请求数据代 | 访问令牌 | 预期响应与副作用 |
@@ -1420,7 +1456,7 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 
    同时核验无代旧请求持有效同代令牌仍能执行两种动作，旧 `read` 仍返回 `422`。用有效令牌验证空串和纯空白返回 `400 VALIDATION_ERROR` 且零写。保留 `apps/server/src/plugins/auth.ts` 对显式数据代字符串进入真实鉴权的排序。隔离 PG16.13 用可观察的等待顺序验证写分别与数据换代、权限换代串行，换代先完成时旧意图在任何业务写前拒绝。
 
-6. **后端验证与放行（M2-ENG-41）。** 执行目录 `.`。`[待核实] [自动]` 在 PGlite 跑 `npm test -- --project node-suites apps/server/tests/codeAttentionCompatibility.integration.test.ts apps/server/tests/codeAttention.integration.test.ts`。`[待核实] [自动·需授权]` 在隔离回环 PG16.13 以仅指向该实例的 `NBOT_DISPATCH_TEST_POSTGRES_URL` 实跑同一命令的两文件（事件集成套件只读回归）。两轮退出码为 0，保留本轮版本、命令、两文件各自的实际执行结果、原始脱敏日志与退出码、PG 引擎身份、真实 401/409 和零写/零帧、兼容对照及真实锁等待与事务顺序。仅有 PGlite、模拟鉴权、历史结果、或真 PG 只跑兼容套件均不足以放行。主管核验上述 API 证据后再派前端。
+6. **后端验证与放行（M2-BIZ-35、M2-ENG-41/42）。** 执行目录 `.`。`[待核实] [自动]` 在 PGlite 跑 `npm test -- --project node-suites apps/server/tests/codeAttentionCompatibility.integration.test.ts apps/server/tests/codeAttention.integration.test.ts`。`[待核实] [自动·需授权]` 在隔离回环 PG16.13 以仅指向该实例的 `NBOT_DISPATCH_TEST_POSTGRES_URL` 实跑同一命令的两文件（事件集成套件只读回归）。回修版两轮各自退出 0。保留本轮版本、命令、两文件实际结果、脱敏日志与退出码、PG 引擎身份、真实 401/409 和零写／零帧，以及第 5 项的 R0/R1 HTTP 与来源锁序红绿证据。仅有 PGlite、模拟鉴权、历史结果、或真 PG 只跑兼容套件均不足以放行。主管核验 API 与 PG16.13 证据后派前端。
 7. **前端验证、观测与证据。** 执行目录 `.`。`[待核实] [自动]` `npm test -- --project web-suites apps/web/tests/codeAttentionRenewal.test.tsx`，所有用例通过且退出 0。`[待核实] [自动·需授权]` 用真实 App、HTTP/WS 与隔离回环 PG16.13 运行 `node --import tsx apps/web/tests/codeAttentionRenewal.browser.integration.ts`，目标断言全过、资源清理成功且退出 0。`[待核实] [自动]` `npm run typecheck`、`npm run lint`、`npm run build` 均退出 0。记录各类请求、合并刷新及补送次数、身份与代际、原事项和相关库行、实际帧与 DOM、零自动写。仅用虚拟壳跳过工作台、mock 刷新或把旧帧计数代替 DOM 采样均不足以验收。证据落 `NBOT_EVIDENCE_ROOT/M2-R2/S25/<run-id>/`。
 
    - **M2-ENG-38。** 失败诊断在写盘边界按字段白名单生成，凭据只留不可用标签，禁止写完整 JWT、Authorization 或刷新令牌，异常文本禁止回显调用参数。扫描覆盖带双引号的 JSON 字段与三段 JWT 格式，遍历全部尝试目录及 JSON/日志，包括 `browser-final`、`logs-final`。故意让持运行时隔离测试令牌的尝试失败，证明扫描能识别受控负例且正式归档无完整凭据。
@@ -1505,6 +1541,7 @@ HTTP、客户端 WebSocket（实时连接）及 Worker RPC（服务端向本机�
 
 | 日期 | 受影响切片 | 变更或受阻描述 | 覆盖条款与是否需回写 `01`/`02` | 处理状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-20 | S25 第 26 轮复审前（M2-BIZ-35/36、M2-ENG-42/43） | 事项 10，依据 M2 第 25 轮双轴结果及后端／前端只读攻坚（派单 `msg_947d61f8a141`／`msg_a4a1ecda4930`，回报 `msg_b922e04a4cdc`／`msg_3a3d682a6906`）。基线 `21cca039619a16bd56083997afa9666d474491a6`。`M2-BIZ-35/36` 已完成 2026-12-19 门禁要求的第 3 轮前攻坚，原累计 2 轮未关，落实计第 3 轮，仍未通过即熔断。`M2-ENG-42/43` 原累计第 1 次未关，落实计第 2 轮。`M2-ENG-44` 按第 25 轮结论已核销。 | 覆盖 §4 S25 第 2～7 项的本轮边界、顺序与证据。按 `02` §5.3 分页及 T-08，旧端分组在有效检查点内能精确兑现的首屏同版 200，无法同版兑现的深页或失效游标按原契约 409。无头 `list()` 深页同口径。13→14 路径，仅增列 `apps/server/src/services/codeAttentionCompatibility.ts`。无迁移，`01`/`02` 无需回写。后端 → 主管验 API 与 PG16.13 → 前端 → 更新提测 → 第 26 轮独立双轴定向复审。 | `已拍板(覆盖契约)` |
 | 2026-12-20 | S25 第 24 轮回修前（M2-BIZ-34/35） | 事项 10，依据主管派单及 M2 第 23 轮两轴不通过。S25 文件边界 11→13，增列 `codeAttentionGroups.ts` 以固定待结清来源的锁集合，增列 `App.tsx` 以断开旧自动标读。两条 PATCH 接收可选 `permissionGeneration`，显式旧权限代固定 `409 ATTENTION_PERMISSION_GENERATION_STALE`，省略保持兼容。三种获权 GET 发送 `x-nbot-attention-protocol: 1`。 | 覆盖 §4 S25 第 2～7 项。对齐 `02` §5.3、§6.6；`01`/`02` 无需回写。先后端、验 API、再前端。S6 旧标读成功夹具迁移沿用 S22 已有边界。规划基于 `7dcd5d86a0807aee446264fa9564092676c7ee20`，仅修 `03`。 | `已拍板(覆盖契约)` |
 | 2026-12-20 | S25 第 24 轮回归与验收（M2-BIZ-36/37、M2-ENG-38～41） | 按 §4 S25 第 5～7 项取证。回执丢失先只读核对原事项；真实主人↔家人切换验证旧 WS 帧零入页；失败归档白名单脱敏并扫描全部尝试；4002 后存储失败有界恢复或明确下线；服务限时收尾且失败单独归档；隔离回环 PG16.13 实跑兼容与事件两文件并留原始日志、退出码。 | 本轮尚待实测与第 24 轮独立双轴复审，无核销或人工验收。`e822` 仅限 S21，`e868` 仅限 S23，`M2-BIZ-05` 原累计 4 次，第 5 次整体未完成。S24/S22 后续门禁按原顺序，`01`/`02` 无需回写。 | `仅记录(不改契约)` |
 | 2026-12-20 | S25 第 24 轮前端回修（M2-BIZ-34～37、M2-ENG-38～40） | 按主管派单与 M2 第 23 轮两轴不通过，在 9 路径边界（7 前端 + 本计划/最新提测）完成：冻结权限代随写发出与补送前校验、真实归档 409 不续期零副作用、同代 200 对照；新版取消旧自动标读回调、禁用旧 read、三类 GET 带协议头、真实 App 挂载手动标读 1 条；丢回执只读核对确认/未确认两阶段；真实主人↔家人双向竞态旧帧零入页；失败诊断白名单脱敏、4002 后续期存储失败有界恢复或安全下线；Vite/Hub/worker 独立限时收尾、Chrome 优雅等待、runner 唯一尝试目录。 | 仅记录实现、验证与剩余门禁；不改 `01`/`02` 或 §4 契约，`M2-ENG-41` 后端仍由主管核验；`M2-BIZ-05` 原累计 4 次不变、第 5 次整体未完成；待第 24 轮独立双轴定向复审与人工测试，不自行核销。证据根 `C:/Users/Administrator/nbot-evidence/M2-R2/S25/20261220-105124/`。 | `仅记录(不改契约)` |
