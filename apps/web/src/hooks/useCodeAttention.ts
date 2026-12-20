@@ -46,6 +46,7 @@ const staleCursorCode = 'ATTENTION_CURSOR_STALE';
 // 单次会话访问的分页请求有总上限，服务端异常游标不能造成无限循环。
 const maxSessionReadPages = 1000;
 const stale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === staleCursorCode;
+const epochStale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === 'ATTENTION_DATA_EPOCH_STALE';
 const settled = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === ErrorCode.ALREADY_RESOLVED;
 const missing = (error: unknown) => error instanceof ApiClientError && error.status === 404;
 
@@ -98,9 +99,9 @@ function compareAttentionContext(
   return 'none';
 }
 
-function createScope(contextKey: string) {
+function createScope(contextKey: string, dataEpoch: string | null = null) {
   return { contextKey, snapshot: emptySnapshot, controller: new AbortController(), revision: 0n, request: 0, open: false,
-    readWarning: null as string | null, visitSequence: 0, visit: null as AttentionVisit | null,
+    dataEpoch, readWarning: null as string | null, visitSequence: 0, visit: null as AttentionVisit | null,
     activatedVisit: null as number | null };
 }
 
@@ -122,7 +123,10 @@ interface Options {
 export function useCodeAttention({ api, ownerId, authGeneration, open, contextKey, attentionContext,
   onObserveAttentionContext, subscribeWs, subscribeWsState, onDenied, onSessionUnavailable }: Options) {
   const scopeKey = contextKey ?? `${ownerId ?? ''}:${authGeneration}`;
-  const scope = useMemo(() => ({ ...createScope(scopeKey), api }), [api, scopeKey]);
+  const scope = useMemo(
+    () => ({ ...createScope(scopeKey, attentionContext?.dataEpoch ?? null), api }),
+    [api, scopeKey, attentionContext?.dataEpoch]
+  );
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const contextRef = useRef(attentionContext);
@@ -149,8 +153,10 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       if (onObserveAttentionContext) onObserveAttentionContext(meta, 'response');
       return Boolean(onObserveAttentionContext);
     }
+    // 当前呈现快照已证的原数据代：忽略/撤销从这里冻结并随请求及续期补送保持原值。
+    if (meta.dataEpoch) scope.dataEpoch = meta.dataEpoch;
     return false;
-  }, [onObserveAttentionContext]);
+  }, [onObserveAttentionContext, scope]);
 
   const publish = useCallback((patch: Partial<Snapshot>) => {
     scope.snapshot = { ...scope.snapshot, ...patch };
@@ -347,10 +353,16 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     const identity = api.captureRequestIdentity();
     if (!ownerId || signal.aborted || scopeRef.current !== scope || scope.snapshot.busy || !identity || identity.generation !== authGeneration) return;
     publish({ busy: 'quiet' in change ? 'quiet' : change.id, error: null });
+    const dataEpoch = scope.dataEpoch ?? contextRef.current?.dataEpoch ?? null;
     try {
       const summary = 'quiet' in change
         ? await api.patchCodeAttentionPreferences(change.quiet, signal, identity)
-        : await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity);
+        : change.action === 'read'
+          // 已证数据代时走新版单条手动标读；无数据代的旧兼容上下文沿用旧入口。
+          ? dataEpoch
+            ? await api.markCodeAttentionEventRead(change.id, signal, identity)
+            : await api.patchCodeAttentionEvents('read', [change.id], signal, identity, dataEpoch)
+          : await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity, dataEpoch);
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
       if (responseChangedContext([summary])) return;
       const revision = BigInt(summary.revision);
@@ -358,7 +370,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       await refresh();
     } catch (error) {
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
-      if (stale(error) || settled(error) || missing(error)) await refresh();
+      if (stale(error) || epochStale(error) || settled(error) || missing(error)) await refresh();
       else handleFailure(error, '未能保存收件箱设置，请重试。');
     } finally {
       if (!signal.aborted && api.isRequestIdentityCurrent(identity) && scopeRef.current === scope) publish({ busy: null });

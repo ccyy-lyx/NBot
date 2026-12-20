@@ -1,0 +1,1273 @@
+﻿/**
+ * S25：同一登录自然到期后的有界续期（M2-ENG-13）。
+ * 使用真实 NBotApiClient / NBotWsClient / AuthProvider / useCodeAttention 与受控 HTTP/WS 契约，
+ * 覆盖计数、翻页、新版单条手动标读、忽略/撤销（带 dataEpoch）、WS 过期重连、合并续期一次、
+ * 原意图补送一次、6 类双向竞态、409 不续期、未知结果不再生写意图与零自动访问请求。
+ */
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ErrorCode, type CodeAttentionEventDto, type CodeAttentionListDto, type UserSummary } from '@nbot/shared';
+import { AuthProvider, useAuth } from '../src/context/AuthContext';
+import { useCodeAttention } from '../src/hooks/useCodeAttention';
+import {
+  NBotApiClient,
+  getApiBaseGeneration,
+  getApiBaseUrl,
+  type CredentialOwnership,
+} from '../src/lib/api';
+import {
+  attentionGenerationKey,
+  readAccessTokenContext,
+  readAttentionContextMetadata,
+  type AttentionContextMetadata,
+} from '../src/lib/wsClient';
+
+const SID_A = '11111111-1111-4111-8111-111111111111';
+const EP_A = '22222222-2222-4222-8222-222222222222';
+const SID_B = '33333333-3333-4333-8333-333333333333';
+const EP_B = '44444444-4444-4444-8444-444444444444';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const occurredAt = '2026-12-20T00:00:00Z';
+
+const owner: UserSummary = {
+  id: 'owner-a', username: 'owner-a', displayName: '主人A', role: 'owner', status: 'active', avatarColor: 'slate',
+};
+const otherOwner: UserSummary = {
+  id: 'owner-b', username: 'owner-b', displayName: '主人B', role: 'owner', status: 'active', avatarColor: 'blue',
+};
+
+/* ------------------------------ 假 IndexedDB（AuthProvider 持久会话） ------------------------------ */
+
+const __idbStores: Record<string, Map<unknown, unknown>> = {
+  meta: new Map(), sessions: new Map(), tombstones: new Map(),
+};
+function resetFakeIdb() {
+  for (const store of Object.values(__idbStores)) store.clear();
+}
+function installFakeIdb() {
+  const db = {
+    objectStoreNames: { contains: (name: string) => name in __idbStores },
+    createObjectStore: (name: string) => {
+      if (!(name in __idbStores)) __idbStores[name] = new Map();
+      return {};
+    },
+    close: () => undefined,
+    transaction: (storeNames: string[], mode: string) => {
+      const tx: {
+        oncomplete: (() => void) | null; onabort: (() => void) | null; onerror: (() => void) | null;
+      } = { oncomplete: null, onabort: null, onerror: null };
+      const draft: Record<string, Map<unknown, unknown>> = {};
+      for (const name of storeNames) draft[name] = new Map(__idbStores[name] ?? []);
+      let pending = 0;
+      let settled = false;
+      const maybeDone = () => {
+        if (pending === 0 && !settled) {
+          queueMicrotask(() => {
+            if (pending === 0 && !settled) {
+              settled = true;
+              if (mode === 'readwrite') {
+                for (const name of storeNames) __idbStores[name] = new Map(draft[name]!);
+              }
+              tx.oncomplete?.();
+            }
+          });
+        }
+      };
+      const makeReq = (run: () => unknown) => {
+        const req: {
+          result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        } = { result: undefined, error: null, onsuccess: null, onerror: null };
+        pending += 1;
+        queueMicrotask(() => {
+          try {
+            req.result = run();
+            req.onsuccess?.();
+          } catch (error) {
+            req.error = error;
+            req.onerror?.();
+            settled = true;
+            tx.onabort?.();
+            return;
+          }
+          pending -= 1;
+          maybeDone();
+        });
+        return req;
+      };
+      return Object.assign(tx, {
+        abort: () => {
+          if (!settled) {
+            settled = true;
+            tx.onabort?.();
+          }
+        },
+        objectStore: (name: string) => ({
+          get: (key: unknown) => makeReq(() => draft[name]?.get(key)),
+          put: (value: Record<string, unknown>) => makeReq(() => {
+            const key = 'key' in value ? value.key : value.id;
+            draft[name]!.set(key, value);
+            return key;
+          }),
+          delete: (key: unknown) => makeReq(() => {
+            draft[name]?.delete(key);
+            return undefined;
+          }),
+        }),
+      });
+    },
+  };
+  vi.stubGlobal('indexedDB', {
+    open: () => {
+      const req: {
+        result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        onupgradeneeded: (() => void) | null; onblocked: (() => void) | null;
+      } = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = db;
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+}
+
+function base64Url(value: string): string {
+  return btoa(value).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+let tokenSeq = 0;
+function makeToken(sid: string, ep: string, user: UserSummary, nonce = `n${++tokenSeq}`): string {
+  const header = base64Url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = base64Url(JSON.stringify({
+    sub: user.id, role: user.role, tv: 1, sid, ep, iat: 1, exp: 9_999_999_999, jti: nonce,
+  }));
+  return `${header}.${payload}.${base64Url(`sig-${nonce}`)}`;
+}
+
+function seedIdbSession(apiBase: string, session: {
+  user: UserSummary; accessToken: string; refreshToken: string; sid: string; dataEpoch: string;
+  loginInstanceId: string; credentialRevision?: number;
+}, serviceGeneration = getApiBaseGeneration()) {
+  const now = new Date().toISOString();
+  const id = JSON.stringify([apiBase, session.loginInstanceId]);
+  __idbStores.meta.set('selection', { key: 'selection', apiBase, serviceGeneration, updatedAt: now });
+  __idbStores.meta.set(`current:${apiBase}`, {
+    key: `current:${apiBase}`, apiBase, loginInstanceId: session.loginInstanceId, updatedAt: now,
+  });
+  __idbStores.sessions.set(id, {
+    id, apiBase, loginInstanceId: session.loginInstanceId,
+    credentialRevision: session.credentialRevision ?? 1,
+    accessToken: session.accessToken, refreshToken: session.refreshToken, user: session.user,
+    sid: session.sid, dataEpoch: session.dataEpoch, createdAt: now, updatedAt: now,
+  });
+}
+
+/* ------------------------------ 受控真实 HTTP 契约 ------------------------------ */
+
+type RecordedRequest = {
+  method: string; path: string; search: string; authorization: string | null;
+  body: Record<string, unknown> | null; at: number;
+};
+type RefreshMode = 'ok' | 'revoked' | 'new-epoch' | 'http-500';
+
+function eventFor(id: string, overrides: Partial<CodeAttentionEventDto> = {}): CodeAttentionEventDto {
+  return {
+    id, sessionId: '99999999-9999-4999-8999-999999999999', kind: 'approval', title: `事项-${id}`,
+    sourceId: `88888888-8888-4888-8888-${id.padStart(12, '0').slice(-12)}`,
+    occurredAt, readAt: null, ignoredAt: null, ...overrides,
+  };
+}
+
+class FakeBackend {
+  public requests: RecordedRequest[] = [];
+  public refreshBodies: Array<Record<string, unknown>> = [];
+  public refreshCalls = 0;
+  public validTokens = new Set<string>();
+  public expiredTokens = new Set<string>();
+  public lastIssuedToken: string | null = null;
+  public sidUsers = new Map<string, UserSummary>([[SID_A, owner], [SID_B, owner]]);
+  public usersById = new Map<string, UserSummary>([[owner.id, owner], [otherOwner.id, otherOwner]]);
+  public pending: CodeAttentionEventDto[] = [
+    eventFor('00000000-0000-4000-8000-000000000001'),
+    eventFor('00000000-0000-4000-8000-000000000002'),
+    eventFor('00000000-0000-4000-8000-000000000003'),
+  ];
+  public ignored: CodeAttentionEventDto[] = [];
+  public revision = 10n;
+  public quiet = false;
+  public permissionGeneration: string | null = null;
+  public dataEpoch = EP_A;
+  public refreshMode: RefreshMode = 'ok';
+  public refreshGate: Promise<void> | null = null;
+  public releaseRefreshGate: (() => void) | null = null;
+  public visitsRequests = 0;
+  public oldReadWrites = 0;
+  public failedWriteReplay = false;
+  public refreshNetworkFailure = false;
+  public holdRefresh() {
+    this.refreshGate = new Promise<void>((resolve) => { this.releaseRefreshGate = resolve; });
+  }
+  public releaseRefresh() {
+    const release = this.releaseRefreshGate;
+    this.releaseRefreshGate = null;
+    this.refreshGate = null;
+    release?.();
+  }
+  public addValidToken(token: string) {
+    this.validTokens.add(token);
+    this.lastIssuedToken = token;
+  }
+  public expireCurrent() {
+    if (this.lastIssuedToken) this.expiredTokens.add(this.lastIssuedToken);
+  }
+  public isTokenValid(token: string | null): boolean {
+    return Boolean(token && this.validTokens.has(token) && !this.expiredTokens.has(token));
+  }
+  public counts() {
+    return {
+      unreadCount: this.pending.filter((item) => !item.readAt && !item.ignoredAt).length
+        + this.ignored.filter((item) => !item.readAt).length,
+      pendingCount: this.pending.length,
+      ignoredPendingCount: this.ignored.length,
+    };
+  }
+  public list(sessionId: string | null, cursor: string | null, limit: number | null): CodeAttentionListDto {
+    const visiblePending = this.pending.filter((item) => !sessionId || item.sessionId === sessionId);
+    const pageSize = limit ?? 2;
+    const start = cursor === 'page-2' ? pageSize : 0;
+    const slice = visiblePending.slice(start, start + pageSize);
+    const hasMore = start + pageSize < visiblePending.length;
+    return {
+      revision: String(this.revision), quiet: this.quiet, counts: this.counts(),
+      pending: slice, recent: [], ignored: this.ignored, nextCursor: hasMore ? 'page-2' : null,
+      ...(this.permissionGeneration ? { permissionGeneration: this.permissionGeneration } : {}),
+      dataEpoch: this.dataEpoch,
+    } as CodeAttentionListDto;
+  }
+  private json(data: unknown, status = 200) {
+    return new Response(JSON.stringify(status === 200 ? { ok: true, data } : { ok: false, error: data }), {
+      status, headers: { 'content-type': 'application/json' },
+    });
+  }
+  private fail(code: string, status: number, message = code) {
+    return new Response(JSON.stringify({ ok: false, error: { code, message, userMessage: '请求失败' } }), {
+      status, headers: { 'content-type': 'application/json' },
+    });
+  }
+  public fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const raw = String(input);
+    const url = new URL(raw, 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const headers = new Headers(init?.headers);
+    const authorization = headers.get('Authorization');
+    const token = authorization?.startsWith('Bearer ') ? authorization.slice('Bearer '.length) : null;
+    let body: Record<string, unknown> | null = null;
+    if (typeof init?.body === 'string') {
+      try { body = JSON.parse(init.body) as Record<string, unknown>; } catch { body = null; }
+    }
+    const entry: RecordedRequest = {
+      method, path: url.pathname, search: url.search, authorization, body, at: Date.now(),
+    };
+    if (init?.signal?.aborted) {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }
+    this.requests.push(entry);
+
+    if (url.pathname === '/api/v1/auth/refresh' && method === 'POST') {
+      if (this.refreshNetworkFailure) {
+        this.refreshNetworkFailure = false;
+        throw new DOMException('Network failed', 'AbortError');
+      }
+      this.refreshCalls += 1;
+      this.refreshBodies.push(body ?? {});
+      if (this.refreshGate) await this.refreshGate;
+      if (this.refreshMode === 'revoked') {
+        return this.fail(ErrorCode.AUTH_REVOKED, 401, '登录会话已跨数据代，请重新登录');
+      }
+      if (this.refreshMode === 'http-500') {
+        return this.fail(ErrorCode.INTERNAL_ERROR, 500, 'refresh failed');
+      }
+      const sid = typeof body?.sid === 'string' ? body.sid : SID_A;
+      const ep = this.refreshMode === 'new-epoch'
+        ? EP_B
+        : typeof body?.dataEpoch === 'string' ? body.dataEpoch : EP_A;
+      const user = this.sidUsers.get(sid) ?? owner;
+      const nextToken = makeToken(sid, ep, user, `refresh-${this.refreshCalls}`);
+      this.addValidToken(nextToken);
+      return this.json({
+        accessToken: nextToken, refreshToken: body?.refreshToken ?? 'refresh-token-123456',
+        user, refreshProtocol: 1, sid, dataEpoch: ep, intentId: body?.intentId,
+      });
+    }
+
+    if (url.pathname === '/api/v1/auth/status') return this.json({ hasOwner: true });
+    if (!this.isTokenValid(token)) {
+      return this.fail(ErrorCode.UNAUTHORIZED, 401, 'expired');
+    }
+
+    if (url.pathname === '/api/v1/auth/me') {
+      let sub = owner.id;
+      let claimSid = SID_A;
+      let claimEp = EP_A;
+      try {
+        const segment = token!.split('.')[1]!.replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(atob(segment.padEnd(Math.ceil(segment.length / 4) * 4, '='))) as {
+          sub?: string; sid?: string; ep?: string;
+        };
+        sub = payload.sub ?? owner.id;
+        claimSid = payload.sid ?? SID_A;
+        claimEp = payload.ep ?? EP_A;
+      } catch { /* keep defaults */ }
+      return this.json({
+        user: this.usersById.get(sub) ?? owner, sid: claimSid, dataEpoch: claimEp,
+        ...(this.permissionGeneration ? { permissionGeneration: this.permissionGeneration } : {}),
+      });
+    }
+    if (url.pathname === '/api/v1/code/attention/counts') {
+      return this.json({
+        revision: String(this.revision), quiet: this.quiet, counts: this.counts(), dataEpoch: this.dataEpoch,
+        ...(this.permissionGeneration ? { permissionGeneration: this.permissionGeneration } : {}),
+      });
+    }
+    if (url.pathname === '/api/v1/code/attention' && method === 'GET') {
+      const sessionId = url.searchParams.get('sessionId');
+      const cursor = url.searchParams.get('cursor');
+      const limitRaw = url.searchParams.get('limit');
+      const limit = limitRaw ? Number(limitRaw) : null;
+      return this.json(this.list(sessionId, cursor, limit));
+    }
+    if (url.pathname === '/api/v1/code/attention/events' && method === 'PATCH') {
+      const action = body?.action;
+      const ids = Array.isArray(body?.ids) ? body.ids.filter((id): id is string => typeof id === 'string') : [];
+      if (action === 'read') {
+        this.oldReadWrites += 1;
+        return this.fail('ATTENTION_READ_CLIENT_UPGRADE', 422, 'legacy read');
+      }
+      if (action === 'ignore' || action === 'unignore') {
+        if (typeof body?.dataEpoch === 'string' && body.dataEpoch !== this.dataEpoch) {
+          return this.fail('ATTENTION_DATA_EPOCH_STALE', 409, 'data epoch stale');
+        }
+        for (const id of ids) {
+          const index = this.pending.findIndex((item) => item.id === id);
+          if (action === 'ignore' && index >= 0) {
+            const [item] = this.pending.splice(index, 1);
+            this.ignored.push({ ...item!, ignoredAt: occurredAt });
+          } else if (action === 'unignore') {
+            const ignoredIndex = this.ignored.findIndex((item) => item.id === id);
+            if (ignoredIndex >= 0) {
+              const [item] = this.ignored.splice(ignoredIndex, 1);
+              this.pending.push({ ...item!, ignoredAt: null });
+              this.pending.sort((left, right) => left.id.localeCompare(right.id));
+            }
+          }
+        }
+        this.revision += 1n;
+        return this.json({
+          revision: String(this.revision), changedIds: ids, counts: this.counts(), dataEpoch: this.dataEpoch,
+          ...(this.permissionGeneration ? { permissionGeneration: this.permissionGeneration } : {}),
+        });
+      }
+      return this.fail(ErrorCode.VALIDATION_ERROR, 400);
+    }
+    if (/^\/api\/v1\/code\/attention\/events\/[^/]+\/read$/.test(url.pathname) && method === 'PATCH') {
+      const id = decodeURIComponent(url.pathname.split('/').at(-2) ?? '');
+      this.pending = this.pending.map((item) => item.id === id && !item.readAt ? { ...item, readAt: occurredAt } : item);
+      this.ignored = this.ignored.map((item) => item.id === id && !item.readAt ? { ...item, readAt: occurredAt } : item);
+      this.revision += 1n;
+      return this.json({
+        revision: String(this.revision), changedIds: [id], counts: this.counts(), dataEpoch: this.dataEpoch,
+        ...(this.permissionGeneration ? { permissionGeneration: this.permissionGeneration } : {}),
+      });
+    }
+    if (url.pathname === '/api/v1/code/attention/preferences' && method === 'PATCH') {
+      this.quiet = Boolean(body?.quiet);
+      this.revision += 1n;
+      return this.json({
+        revision: String(this.revision), quiet: this.quiet, counts: this.counts(), dataEpoch: this.dataEpoch,
+        ...(this.permissionGeneration ? { permissionGeneration: this.permissionGeneration } : {}),
+      });
+    }
+    if (url.pathname.startsWith('/api/v1/code/attention/visits')) {
+      this.visitsRequests += 1;
+      return this.fail('ATTENTION_VISIT_INVALID', 422, 'S25 不应发起访问写');
+    }
+    if (url.pathname === '/api/v1/auth/logout') return this.json({ loggedOut: true });
+    return this.json({});
+  };
+}
+
+/* ------------------------------ 直接 API 客户端夹具 ------------------------------ */
+
+function createApiHarness(backend: FakeBackend, initial: {
+  sid?: string; dataEpoch?: string; loginInstanceId?: string; user?: UserSummary;
+} = {}) {
+  const user = initial.user ?? owner;
+  const sid = initial.sid ?? SID_A;
+  const dataEpoch = initial.dataEpoch ?? EP_A;
+  const initialToken = makeToken(sid, dataEpoch, user, 'expired-initial');
+  backend.expiredTokens.add(initialToken);
+  let token: string | null = initialToken;
+  let refreshToken: string | null = 'refresh-token-123456';
+  const generation = 1;
+  let ownership: CredentialOwnership | null = {
+    apiBase: '', serviceGeneration: getApiBaseGeneration(), sessionGeneration: generation,
+    token: initialToken, refreshToken, loginInstanceId: initial.loginInstanceId ?? 'login-api-1',
+    userId: user.id, role: user.role, sid, dataEpoch, credentialRevision: 1,
+  };
+  let refreshInstalls = 0;
+  const revoked: string[] = [];
+  const client = new NBotApiClient({
+    getAccessToken: () => token,
+    getRefreshToken: () => refreshToken,
+    getSessionGeneration: () => generation,
+    getCredentialOwnership: () => ownership,
+    onCredentialOwnershipInvalid: () => { token = null; ownership = null; },
+    onTokensRefreshed: (envelope) => {
+      if (!ownership || !envelope.origin || envelope.origin.loginInstanceId !== ownership.loginInstanceId) return 'stale';
+      refreshInstalls += 1;
+      token = envelope.auth.accessToken;
+      refreshToken = envelope.auth.refreshToken;
+      ownership = {
+        ...ownership, token, refreshToken, credentialRevision: (ownership.credentialRevision ?? 1) + 1,
+      };
+      return 'installed';
+    },
+    onAuthRevoked: (reason) => { revoked.push(reason); },
+  });
+  return {
+    client, backend, initialToken,
+    get token() { return token; },
+    get refreshInstalls() { return refreshInstalls; },
+    revoked,
+    expire() { backend.expireCurrent(); },
+  };
+}
+
+function requestsFor(backend: FakeBackend, path: string, method = 'GET') {
+  return backend.requests.filter((item) => item.path === path && item.method === method);
+}
+
+function expectProtocolRefresh(body: Record<string, unknown>, sid = SID_A, dataEpoch = EP_A) {
+  expect(body.refreshProtocol).toBe(1);
+  expect(body.sid).toBe(sid);
+  expect(body.dataEpoch).toBe(dataEpoch);
+  expect(typeof body.intentId).toBe('string');
+  expect(UUID_RE.test(String(body.intentId))).toBe(true);
+  expect(body.refreshToken).toBe('refresh-token-123456');
+}
+
+function expectNoAutoAttentionWrites(backend: FakeBackend) {
+  expect(backend.visitsRequests).toBe(0);
+  expect(backend.oldReadWrites).toBe(0);
+}
+
+beforeEach(() => {
+  resetFakeIdb();
+  installFakeIdb();
+  window.localStorage.clear();
+  vi.unstubAllGlobals();
+  installFakeIdb();
+  vi.stubGlobal('BroadcastChannel', undefined);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  window.localStorage.clear();
+});
+
+/* ============================== 1. 直接 API 客户端：各入口自然到期续期与补送 ============================== */
+
+it('renews once on expired counts and replays the original request once with new protocol fields', async () => {
+  const backend = new FakeBackend();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const identity = h.client.captureRequestIdentity()!;
+  const result = await h.client.getCodeAttentionCounts(undefined, identity);
+  expect(result.counts.pendingCount).toBe(3);
+  expect(backend.refreshCalls).toBe(1);
+  expect(backend.refreshBodies).toHaveLength(1);
+  expectProtocolRefresh(backend.refreshBodies[0]!);
+  const counts = requestsFor(backend, '/api/v1/code/attention/counts');
+  expect(counts).toHaveLength(2);
+  expect(counts[0]!.authorization).toBe(`Bearer ${h.initialToken}`);
+  expect(counts[1]!.authorization).toBe(`Bearer ${h.token}`);
+  expect(counts[1]!.authorization).not.toBe(counts[0]!.authorization);
+  expect(h.refreshInstalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('renews once on expired pagination and preserves the original cursor query and replay once', async () => {
+  const backend = new FakeBackend();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const identity = h.client.captureRequestIdentity()!;
+  const first = await h.client.listCodeAttention({ view: 'pending', cursor: 'page-2' }, undefined, identity);
+  expect(first.pending.length).toBeGreaterThan(0);
+  expect(backend.refreshCalls).toBe(1);
+  expectProtocolRefresh(backend.refreshBodies[0]!);
+  const pages = backend.requests.filter((item) => item.path === '/api/v1/code/attention' && item.method === 'GET');
+  expect(pages).toHaveLength(2);
+  expect(pages[0]!.search).toBe('?view=pending&cursor=page-2');
+  expect(pages[1]!.search).toBe('?view=pending&cursor=page-2');
+  expect(pages[0]!.authorization).toBe(`Bearer ${h.initialToken}`);
+  expect(pages[1]!.authorization).toBe(`Bearer ${h.token}`);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('renews once on new single-item manual read endpoint and never uses legacy PATCH action=read', async () => {
+  const backend = new FakeBackend();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const identity = h.client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  const result = await h.client.markCodeAttentionEventRead(id, undefined, identity);
+  expect(result.changedIds).toEqual([id]);
+  expect(backend.refreshCalls).toBe(1);
+  expectProtocolRefresh(backend.refreshBodies[0]!);
+  const reads = backend.requests.filter((item) => item.path === `/api/v1/code/attention/events/${id}/read`);
+  expect(reads).toHaveLength(2);
+  expect(reads.every((item) => item.method === 'PATCH')).toBe(true);
+  expect(reads[0]!.authorization).toBe(`Bearer ${h.initialToken}`);
+  expect(reads[1]!.authorization).toBe(`Bearer ${h.token}`);
+  expect(backend.pending.find((item) => item.id === id)?.readAt).toBe(occurredAt);
+  expect(requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')).toHaveLength(0);
+  expect(backend.oldReadWrites).toBe(0);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('renews once on ignore and unignore with original dataEpoch preserved in replay body', async () => {
+  const backend = new FakeBackend();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const identity = h.client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  await h.client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_A);
+  expect(backend.refreshCalls).toBe(1);
+  expectProtocolRefresh(backend.refreshBodies[0]!);
+  let writes = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH');
+  expect(writes).toHaveLength(2);
+  expect(writes[0]!.body).toEqual({ action: 'ignore', ids: [id], dataEpoch: EP_A });
+  expect(writes[1]!.body).toEqual({ action: 'ignore', ids: [id], dataEpoch: EP_A });
+  expect(writes[0]!.authorization).toBe(`Bearer ${h.initialToken}`);
+  expect(writes[1]!.authorization).toBe(`Bearer ${h.token}`);
+  expect(backend.ignored.find((item) => item.id === id)?.ignoredAt).toBe(occurredAt);
+
+  // 再次自然到期：撤销忽略同样只合并续期一次并携带原代补送一次。
+  h.expire();
+  const identity2 = h.client.captureRequestIdentity()!;
+  await h.client.patchCodeAttentionEvents('unignore', [id], undefined, identity2, EP_A);
+  expect(backend.refreshCalls).toBe(2);
+  expectProtocolRefresh(backend.refreshBodies[1]!);
+  writes = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH');
+  expect(writes).toHaveLength(4);
+  expect(writes[2]!.body).toEqual({ action: 'unignore', ids: [id], dataEpoch: EP_A });
+  expect(writes[3]!.body).toEqual({ action: 'unignore', ids: [id], dataEpoch: EP_A });
+  expect(backend.pending.find((item) => item.id === id)?.ignoredAt).toBeNull();
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('merges concurrent expired counts, pagination, manual read, ignore and unignore into one refresh and one replay each', async () => {
+  const backend = new FakeBackend();
+  backend.holdRefresh();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const identity = h.client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  const other = backend.pending[1]!.id;
+  const pending = Promise.all([
+    h.client.getCodeAttentionCounts(undefined, identity),
+    h.client.listCodeAttention({ view: 'pending' }, undefined, identity),
+    h.client.markCodeAttentionEventRead(other, undefined, identity),
+    h.client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_A),
+    h.client.patchCodeAttentionEvents('unignore', [id], undefined, identity, EP_A),
+  ]);
+  await waitFor(() => expect(backend.refreshCalls).toBe(1));
+  expect(backend.refreshBodies).toHaveLength(1);
+  expectProtocolRefresh(backend.refreshBodies[0]!);
+  backend.releaseRefresh();
+  const [counts, list] = await pending;
+  expect(counts.counts.pendingCount).toBeGreaterThanOrEqual(0);
+  expect(Array.isArray(list.pending)).toBe(true);
+  expect(backend.refreshCalls).toBe(1);
+  expect(h.refreshInstalls).toBe(1);
+  expect(requestsFor(backend, '/api/v1/code/attention/counts')).toHaveLength(2);
+  expect(requestsFor(backend, '/api/v1/code/attention', 'GET')).toHaveLength(2);
+  expect(backend.requests.filter((item) => item.path === `/api/v1/code/attention/events/${other}/read`)).toHaveLength(2);
+  const writes = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH');
+  expect(writes).toHaveLength(4);
+  expect(writes.filter((item) => item.body?.action === 'ignore')).toHaveLength(2);
+  expect(writes.filter((item) => item.body?.action === 'unignore')).toHaveLength(2);
+  expect(backend.pending.find((item) => item.id === other)?.readAt).toBe(occurredAt);
+  expect(backend.pending.find((item) => item.id === id)?.ignoredAt).toBeNull();
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('never auto-refreshes or replays 409 ATTENTION_DATA_EPOCH_STALE', async () => {
+  const backend = new FakeBackend();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const validToken = makeToken(SID_A, EP_A, owner, 'valid-no-expiry');
+  backend.addValidToken(validToken);
+  // 使用有效令牌 + 错代正文直接触发 409。
+  const client = new NBotApiClient({
+    getAccessToken: () => validToken,
+    getRefreshToken: () => 'refresh-token-123456',
+    getSessionGeneration: () => 1,
+    getCredentialOwnership: () => ({
+      apiBase: '', serviceGeneration: getApiBaseGeneration(), sessionGeneration: 1,
+      token: validToken, refreshToken: 'refresh-token-123456', loginInstanceId: 'login-stale',
+      userId: owner.id, role: owner.role, sid: SID_A, dataEpoch: EP_A, credentialRevision: 1,
+    }),
+    onTokensRefreshed: () => { throw new Error('must not refresh'); },
+    onAuthRevoked: () => { throw new Error('must not revoke'); },
+  });
+  const identity = client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  await expect(client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_B))
+    .rejects.toMatchObject({ status: 409, code: 'ATTENTION_DATA_EPOCH_STALE' });
+  await expect(client.patchCodeAttentionEvents('unignore', [id], undefined, identity, EP_B))
+    .rejects.toMatchObject({ status: 409, code: 'ATTENTION_DATA_EPOCH_STALE' });
+  expect(backend.refreshCalls).toBe(0);
+  expect(backend.refreshBodies).toHaveLength(0);
+  const writes = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH');
+  expect(writes).toHaveLength(2);
+  expect(backend.pending.find((item) => item.id === id)?.ignoredAt).toBeNull();
+  expect(h.refreshInstalls).toBe(0);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('keeps unknown write results conservative without a second write or new intent', async () => {
+  const backend = new FakeBackend();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const identity = h.client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  // 第一次补送（带新令牌）结果未知：模拟响应读取失败/中止。
+  const realFetch = backend.fetch;
+  let writeCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const isWrite = url.pathname === '/api/v1/code/attention/events' && (init?.method ?? '').toUpperCase() === 'PATCH';
+    if (isWrite) writeCalls += 1;
+    const response = await realFetch(input, init);
+    if (isWrite && writeCalls === 2) throw new DOMException('response lost', 'AbortError');
+    return response;
+  });
+  await expect(h.client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_A))
+    .rejects.toMatchObject({ status: 0 });
+  expect(backend.refreshCalls).toBe(1);
+  expect(writeCalls).toBe(2);
+  expect(requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')).toHaveLength(2);
+  expect(backend.ignored).toHaveLength(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('does not replay a write when refresh itself fails and never regenerates a new write intent', async () => {
+  const backend = new FakeBackend();
+  backend.refreshNetworkFailure = true;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const identity = h.client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  await expect(h.client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_A))
+    .rejects.toMatchObject({ status: 401, code: ErrorCode.UNAUTHORIZED });
+  expect(requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')).toHaveLength(1);
+  expect(requestsFor(backend, '/api/v1/auth/refresh', 'POST')).toHaveLength(1);
+  expect(backend.ignored).toHaveLength(0);
+  expect(h.revoked).toHaveLength(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('treats real AUTH_REVOKED as non-renewable both on the original 401 and on refresh rejection', async () => {
+  const backend = new FakeBackend();
+  backend.refreshMode = 'revoked';
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const identity = h.client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  await expect(h.client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_A))
+    .rejects.toMatchObject({ status: 401, code: ErrorCode.UNAUTHORIZED });
+  expect(backend.refreshCalls).toBe(1);
+  expect(requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')).toHaveLength(1);
+  expect(h.revoked).toHaveLength(1);
+  expect(backend.ignored).toHaveLength(0);
+
+  // 原始 401 直接返回 AUTH_REVOKED：不触发续期、不重放。
+  const backend2 = new FakeBackend();
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (url.pathname === '/api/v1/code/attention/counts') {
+      backend2.requests.push({
+        method: 'GET', path: url.pathname, search: url.search,
+        authorization: new Headers(init?.headers).get('Authorization'), body: null, at: Date.now(),
+      });
+      return new Response(JSON.stringify({ ok: false, error: {
+        code: ErrorCode.AUTH_REVOKED, message: 'revoked', userMessage: '账号已被停用或移除，已下线',
+      } }), { status: 401, headers: { 'content-type': 'application/json' } });
+    }
+    return backend2.fetch(input, init);
+  });
+  const h2 = createApiHarness(backend2);
+  const identity2 = h2.client.captureRequestIdentity()!;
+  await expect(h2.client.getCodeAttentionCounts(undefined, identity2))
+    .rejects.toMatchObject({ status: 401, code: ErrorCode.AUTH_REVOKED });
+  expect(backend2.refreshCalls).toBe(0);
+  expect(h2.revoked).toHaveLength(1);
+  expectNoAutoAttentionWrites(backend2);
+});
+
+/* ============================== 2. AuthProvider + useCodeAttention + WS ============================== */
+
+class FakeWebSocket {
+  static readonly OPEN = 1;
+  static instances: FakeWebSocket[] = [];
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  sent: string[] = [];
+  authFrames: Array<Record<string, unknown>> = [];
+  constructor(public readonly url: string, private readonly backend: FakeBackend, private readonly meta: {
+    sid: string; ep: string; permissionGeneration: string | null;
+  }) {
+    FakeWebSocket.instances.push(this);
+    queueMicrotask(() => {
+      if (this.readyState !== 0) return;
+      this.readyState = 1;
+      this.onopen?.(new Event('open'));
+    });
+  }
+  send(data: string): void {
+    this.sent.push(data);
+    let parsed: Record<string, unknown> | null = null;
+    try { parsed = JSON.parse(data) as Record<string, unknown>; } catch { return; }
+    if (parsed.type !== 'auth') return;
+    this.authFrames.push(parsed);
+    const token = typeof parsed.token === 'string' ? parsed.token : null;
+    if (!this.backend.isTokenValid(token)) {
+      queueMicrotask(() => {
+        if (this.readyState !== 1) return;
+        this.readyState = 3;
+        this.onclose?.({ code: 4002, reason: 'UNAUTHORIZED' } as CloseEvent);
+      });
+      return;
+    }
+    queueMicrotask(() => {
+      if (this.readyState !== 1) return;
+      this.onmessage?.({
+        data: JSON.stringify({
+          type: 'ws.connected',
+          timestamp: new Date().toISOString(),
+          payload: {
+            userId: owner.id, role: owner.role, sid: this.meta.sid, dataEpoch: this.meta.ep,
+            ...(this.meta.permissionGeneration ? { permissionGeneration: this.meta.permissionGeneration } : {}),
+          },
+        }),
+      } as MessageEvent);
+    });
+  }
+  close(): void { this.readyState = 3; }
+  serverClose(code: number): void {
+    this.readyState = 3;
+    this.onclose?.({ code, reason: '' } as CloseEvent);
+  }
+  serverFrame(frame: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
+  }
+}
+
+type Exposed = {
+  auth: ReturnType<typeof useAuth>;
+  attention: ReturnType<typeof useCodeAttention>;
+};
+const noop = () => undefined;
+
+function AttentionHarness({ onExpose }: { onExpose: (value: Exposed) => void }) {
+  const auth = useAuth();
+  const tokenCtx = readAccessTokenContext(auth.accessToken);
+  const tokenKey = JSON.stringify([
+    auth.apiBase, auth.user?.id ?? '', auth.authGeneration, tokenCtx.sid ?? '', tokenCtx.dataEpoch ?? '',
+  ]);
+  const [observed, setObserved] = useState<{ key: string; meta: AttentionContextMetadata }>({ key: tokenKey, meta: {} });
+  const activeMeta = observed.key === tokenKey ? observed.meta : {};
+  const sid = activeMeta.sid ?? tokenCtx.sid ?? undefined;
+  const dataEpoch = activeMeta.dataEpoch ?? tokenCtx.dataEpoch ?? undefined;
+  const permissionGeneration = activeMeta.permissionGeneration ?? undefined;
+  const attentionContext = useMemo<AttentionContextMetadata>(
+    () => ({ sid, dataEpoch, permissionGeneration }), [sid, dataEpoch, permissionGeneration]
+  );
+  const contextKey = attentionGenerationKey({
+    apiBase: auth.apiBase, userId: auth.user?.id ?? null, authGeneration: auth.authGeneration,
+    serviceGeneration: auth.serviceGeneration, sid: sid ?? null, dataEpoch: dataEpoch ?? null,
+    permissionGeneration: permissionGeneration ?? null,
+  });
+  const onObserve = useCallback((meta: AttentionContextMetadata) => {
+    setObserved((prev) => {
+      const base = prev.key === tokenKey ? prev.meta : {};
+      return { key: tokenKey, meta: { ...base, ...meta } };
+    });
+  }, [tokenKey]);
+  useEffect(() => auth.subscribeWs((event) => {
+    if (event.type !== 'ws.connected') return;
+    const meta = readAttentionContextMetadata((event.payload ?? {}) as Record<string, unknown>);
+    if (Object.keys(meta).length) onObserve(meta);
+  }), [auth, onObserve]);
+  const attention = useCodeAttention({
+    api: auth.api,
+    ownerId: auth.user?.role === 'owner' ? auth.user.id : null,
+    authGeneration: auth.authGeneration,
+    open: true,
+    contextKey,
+    attentionContext,
+    onObserveAttentionContext: onObserve,
+    subscribeWs: auth.subscribeWs,
+    subscribeWsState: auth.subscribeWsState,
+    onDenied: noop,
+    onSessionUnavailable: noop,
+  });
+  useEffect(() => { onExpose({ auth, attention }); });
+  const renderRow = (item: CodeAttentionEventDto) => (
+    <li key={item.id} data-testid={`row-${item.id}`}>
+      <span>{item.title}|{item.readAt ? 'read' : 'unread'}|{item.ignoredAt ? 'ignored' : 'visible'}</span>
+      <button type="button" onClick={() => void attention.update({ id: item.id, action: 'read' })}>read-{item.id}</button>
+      <button type="button" onClick={() => void attention.update({ id: item.id, action: item.ignoredAt ? 'unignore' : 'ignore' })}>
+        {item.ignoredAt ? 'unignore' : 'ignore'}-{item.id}
+      </button>
+    </li>
+  );
+  return (
+    <div>
+      <span data-testid="user">{auth.user?.id ?? 'none'}</span>
+      <span data-testid="token">{auth.accessToken ?? ''}</span>
+      <span data-testid="revoked">{auth.revokedReason ?? ''}</span>
+      <span data-testid="counts">{attention.summary ? String(attention.summary.counts.pendingCount) : 'none'}</span>
+      <span data-testid="loading">{attention.loading ? '1' : '0'}</span>
+      <span data-testid="busy">{attention.busy ?? ''}</span>
+      <span data-testid="error">{attention.error ?? ''}</span>
+      <button type="button" onClick={() => void attention.refresh()}>refresh</button>
+      <button type="button" onClick={() => void attention.loadPage('pending')}>load-page</button>
+      <ul data-testid="pending-list">{attention.pages?.pending.pending.map(renderRow)}</ul>
+      <ul data-testid="ignored-list">{attention.pages?.ignored.ignored.map(renderRow)}</ul>
+    </div>
+  );
+}
+
+async function settleHarness() {
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+  await waitFor(() => expect(screen.getByTestId('loading')).toHaveTextContent('0'));
+  await waitFor(() => expect(screen.getByTestId('busy')).toHaveTextContent(''));
+}
+
+async function renderAuthHarness(backend: FakeBackend, initial: {
+  sid?: string; dataEpoch?: string; loginInstanceId?: string; token?: string; valid?: boolean;
+} = {}) {
+  const sid = initial.sid ?? SID_A;
+  const ep = initial.dataEpoch ?? EP_A;
+  const loginInstanceId = initial.loginInstanceId ?? 'login-harness-1';
+  const initialToken = initial.token ?? makeToken(sid, ep, owner, 'harness-initial');
+  if (initial.valid === false) backend.expiredTokens.add(initialToken);
+  else backend.addValidToken(initialToken);
+  seedIdbSession(getApiBaseUrl(), {
+    user: owner, accessToken: initialToken, refreshToken: 'refresh-token-123456',
+    sid, dataEpoch: ep, loginInstanceId, credentialRevision: 1,
+  });
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  FakeWebSocket.instances = [];
+  vi.stubGlobal('WebSocket', class extends FakeWebSocket {
+    constructor(url: string) {
+      super(url, backend, { sid, ep, permissionGeneration: backend.permissionGeneration });
+    }
+  });
+  let exposed: Exposed | null = null;
+  const view = render(
+    <AuthProvider>
+      <AttentionHarness onExpose={(value) => { exposed = value; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent(owner.id));
+  await waitFor(() => expect(exposed).not.toBeNull());
+  return {
+    view,
+    get exposed() { return exposed!; },
+    initialToken,
+  };
+}
+
+it('hook renews once for counts/pages, pagination, manual read, ignore and unignore with dataEpoch and WS 4002 reconnect', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+  expect(FakeWebSocket.instances.at(-1)!.authFrames[0]).toMatchObject({ type: 'auth', attentionProtocol: 1 });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  expect(backend.refreshCalls).toBe(0);
+
+  // 计数与首屏：当前令牌自然到期后刷新，只合并续期一次并原样补送计数与列表请求一次。
+  backend.expireCurrent();
+  const sinceCounts = Date.now();
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(backend.refreshCalls).toBe(1));
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(screen.getByTestId('loading')).toHaveTextContent('0'));
+  await settleHarness();
+  expectProtocolRefresh(backend.refreshBodies[0]!);
+  expect(backend.refreshBodies[0]!.refreshToken).toBe('refresh-token-123456');
+  const countRequests = backend.requests.filter((item) => item.path === '/api/v1/code/attention/counts'
+    && item.at >= sinceCounts);
+  const oldToken = `Bearer ${h.initialToken}`;
+  const newToken = `Bearer ${h.exposed.auth.accessToken}`;
+  expect(countRequests.filter((item) => item.authorization === oldToken)).toHaveLength(1);
+  expect(countRequests.filter((item) => item.authorization === newToken).length).toBeGreaterThanOrEqual(1);
+  const listRequests = backend.requests.filter((item) => item.path === '/api/v1/code/attention'
+    && item.method === 'GET' && item.at >= sinceCounts);
+  expect(listRequests.filter((item) => item.authorization === oldToken)).toHaveLength(3);
+  expect(listRequests.filter((item) => item.authorization === newToken).length).toBeGreaterThanOrEqual(3);
+  expect(countRequests[0]!.authorization).not.toBe(countRequests.find((item) => item.authorization === newToken)!.authorization);
+
+  // 分页：当前令牌自然到期后点击加载更多，只合并续期一次并补送原 cursor 请求一次。
+  const firstId = backend.pending[0]!.id;
+  const secondId = backend.pending[1]!.id;
+  const thirdId = backend.pending[2]!.id;
+  backend.expireCurrent();
+  const refreshBeforePage = backend.refreshCalls;
+  const socketBeforeRefresh = FakeWebSocket.instances.length;
+  const sincePage = Date.now();
+  fireEvent.click(screen.getByRole('button', { name: 'load-page' }));
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBeforePage + 1));
+  await waitFor(() => expect(screen.getByTestId(`row-${thirdId}`)).toBeInTheDocument());
+  const pageRequests = backend.requests.filter((item) => item.path === '/api/v1/code/attention'
+    && item.method === 'GET' && item.search.includes('cursor=page-2') && item.at >= sincePage);
+  expect(pageRequests).toHaveLength(2);
+  expect(pageRequests[0]!.search).toBe(pageRequests[1]!.search);
+  expect(backend.refreshBodies[refreshBeforePage]!.dataEpoch).toBe(EP_A);
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(socketBeforeRefresh));
+  await settleHarness();
+
+  // 新版单条手动标读：只走 /events/:id/read，遇 401 续期并补送一次。
+  backend.expireCurrent();
+  const refreshBeforeRead = backend.refreshCalls;
+  fireEvent.click(screen.getByRole('button', { name: `read-${firstId}` }));
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBeforeRead + 1));
+  await waitFor(() => expect(screen.getByTestId(`row-${firstId}`)).toHaveTextContent('read'));
+  await settleHarness();
+  expect(backend.requests.filter((item) => item.path === `/api/v1/code/attention/events/${firstId}/read`)).toHaveLength(2);
+  expect(requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')).toHaveLength(0);
+  expect(backend.oldReadWrites).toBe(0);
+
+  // 忽略：携带已证 dataEpoch，遇 401 续期后原正文补送一次。
+  backend.expireCurrent();
+  const refreshBeforeIgnore = backend.refreshCalls;
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${secondId}` }));
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBeforeIgnore + 1));
+  await waitFor(() => expect(screen.getByTestId(`row-${secondId}`)).toHaveTextContent('ignored'));
+  await settleHarness();
+  const ignoreWrites = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH');
+  expect(ignoreWrites).toHaveLength(2);
+  expect(ignoreWrites[0]!.body).toEqual({ action: 'ignore', ids: [secondId], dataEpoch: EP_A });
+  expect(ignoreWrites[1]!.body).toEqual({ action: 'ignore', ids: [secondId], dataEpoch: EP_A });
+  expect(backend.ignored.find((item) => item.id === secondId)?.ignoredAt).toBe(occurredAt);
+
+  // 撤销忽略：同样携带原 dataEpoch 并遇 401 续期补送一次。
+  backend.expireCurrent();
+  const refreshBeforeUnignore = backend.refreshCalls;
+  fireEvent.click(screen.getByRole('button', { name: `unignore-${secondId}` }));
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBeforeUnignore + 1));
+  await waitFor(() => expect(screen.getByTestId(`row-${secondId}`)).toHaveTextContent('visible'));
+  await settleHarness();
+  const unignoreWrites = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')
+    .filter((item) => item.body?.action === 'unignore');
+  expect(unignoreWrites).toHaveLength(2);
+  expect(unignoreWrites[0]!.body).toEqual({ action: 'unignore', ids: [secondId], dataEpoch: EP_A });
+  expect(unignoreWrites[1]!.body).toEqual({ action: 'unignore', ids: [secondId], dataEpoch: EP_A });
+  expect(backend.pending.find((item) => item.id === secondId)?.ignoredAt).toBeNull();
+
+  // WS 4002 过期：旧连接停止旧令牌重连，同登录合并续期后按新令牌重建并重新确认。
+  backend.expireCurrent();
+  const refreshBeforeWs = backend.refreshCalls;
+  const socketCountBeforeWs = FakeWebSocket.instances.length;
+  const oldSocket = FakeWebSocket.instances.at(-1)!;
+  act(() => { oldSocket.serverClose(4002); });
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBeforeWs + 1));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBe(socketCountBeforeWs + 1));
+  const newSocket = FakeWebSocket.instances.at(-1)!;
+  await waitFor(() => expect(newSocket.authFrames).toHaveLength(1));
+  expect(newSocket.authFrames[0]).toMatchObject({ type: 'auth', attentionProtocol: 1 });
+  expect(newSocket.authFrames[0]!.token).toBe(h.exposed.auth.accessToken);
+  expect(newSocket.authFrames[0]!.token).not.toBe(oldSocket.authFrames[0]!.token);
+  expect(oldSocket.sent).toHaveLength(1);
+  expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/visits'
+    || item.path.startsWith('/api/v1/code/attention/visits'))).toHaveLength(0);
+  expect(backend.oldReadWrites).toBe(0);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('merges a concurrent HTTP 401 refresh and a WS 4002 expiry into exactly one refresh', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  const baseRefresh = backend.refreshCalls;
+  backend.expireCurrent();
+  backend.holdRefresh();
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(backend.refreshCalls).toBe(baseRefresh + 1));
+  const oldSocket = FakeWebSocket.instances.at(-1)!;
+  const socketsBefore = FakeWebSocket.instances.length;
+  act(() => { oldSocket.serverClose(4002); });
+  backend.releaseRefresh();
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBe(socketsBefore + 1));
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  expect(backend.refreshCalls).toBe(baseRefresh + 1);
+  expect(FakeWebSocket.instances.at(-1)!.authFrames.at(-1)!.token).toBe(h.exposed.auth.accessToken);
+  expectNoAutoAttentionWrites(backend);
+});
+
+/* ============================== 3. 6 类双向竞态 ============================== */
+
+async function startHeldExpiredIgnore(backend: FakeBackend) {
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  backend.expireCurrent();
+  backend.holdRefresh();
+  const id = backend.pending[0]!.id;
+  const baseRefresh = backend.refreshCalls;
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(backend.refreshCalls).toBe(baseRefresh + 1));
+  return { h, id, baseRefresh };
+}
+
+it('race 1: account switch during refresh leaves zero old write/replay and shows only the new account', async () => {
+  const backend = new FakeBackend();
+  backend.sidUsers.set(SID_B, otherOwner);
+  const { h, id } = await startHeldExpiredIgnore(backend);
+  const tokenB = makeToken(SID_B, EP_B, otherOwner, 'account-b');
+  backend.addValidToken(tokenB);
+  await act(async () => {
+    const ok = await h.exposed.auth.setSession({
+      kind: 'login',
+      auth: { user: otherOwner, accessToken: tokenB, refreshToken: 'refresh-b-123456' },
+      origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+    });
+    expect(ok).toBe(true);
+  });
+  await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent(otherOwner.id));
+  backend.releaseRefresh();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(1);
+  expect(backend.ignored.find((item) => item.id === id)).toBeUndefined();
+  expect(screen.getByTestId('user')).toHaveTextContent(otherOwner.id);
+  expect(screen.getByTestId('token')).not.toHaveTextContent(h.initialToken);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('race 2: same-account explicit re-login during refresh blocks old replay and old identity display', async () => {
+  const backend = new FakeBackend();
+  const { h, id } = await startHeldExpiredIgnore(backend);
+  const tokenB = makeToken(SID_B, EP_B, owner, 'relogin-b');
+  backend.addValidToken(tokenB);
+  await act(async () => {
+    const ok = await h.exposed.auth.setSession({
+      kind: 'login',
+      auth: { user: owner, accessToken: tokenB, refreshToken: 'refresh-relogin-123456' },
+      origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+    });
+    expect(ok).toBe(true);
+  });
+  await waitFor(() => expect(screen.getByTestId('token')).toHaveTextContent(tokenB));
+  const oldLogin = h.exposed.auth.loginInstanceId;
+  expect(oldLogin).not.toBe('login-harness-1');
+  backend.releaseRefresh();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(1);
+  expect(backend.ignored.find((item) => item.id === id)).toBeUndefined();
+  expect(screen.getByTestId('token')).toHaveTextContent(tokenB);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('race 3: logout during refresh leaves zero replay/write and no old identity', async () => {
+  const backend = new FakeBackend();
+  const { h, id } = await startHeldExpiredIgnore(backend);
+  act(() => { h.exposed.auth.logout(); });
+  await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent('none'));
+  backend.releaseRefresh();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(1);
+  expect(backend.ignored.find((item) => item.id === id)).toBeUndefined();
+  expect(screen.getByTestId('user')).toHaveTextContent('none');
+  expect(screen.getByTestId('token')).toHaveTextContent('');
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('race 4: restore epoch change rejects refresh and drops old write with zero modification', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  backend.expireCurrent();
+  backend.refreshMode = 'new-epoch';
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(backend.refreshCalls).toBe(1));
+  await waitFor(() => expect(screen.getByTestId('error')).not.toHaveTextContent(''));
+  expect(h.exposed.auth.accessToken).toBe(h.initialToken);
+  expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(0);
+  expect(backend.ignored).toHaveLength(0);
+  expectNoAutoAttentionWrites(backend);
+  h.view.unmount();
+
+  // 服务端恢复换代后刷新返回 AUTH_REVOKED：真实失权/换代立即下线，不重放原写。
+  const backend2 = new FakeBackend();
+  const h2 = await renderAuthHarness(backend2);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  backend2.expireCurrent();
+  backend2.refreshMode = 'revoked';
+  const id2 = backend2.pending[0]!.id;
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id2}` }));
+  await waitFor(() => expect(backend2.refreshCalls).toBe(1));
+  await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent('none'));
+  expect(h2.exposed.auth.revokedReason).toBeTruthy();
+  expect(backend2.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(1);
+  expect(backend2.ignored).toHaveLength(0);
+  expectNoAutoAttentionWrites(backend2);
+});
+
+it('race 5: permissionGeneration change during refresh aborts the old request and prevents replay/write', async () => {
+  const backend = new FakeBackend();
+  const { h, id, baseRefresh } = await startHeldExpiredIgnore(backend);
+  const oldToken = h.exposed.auth.accessToken;
+  const writesBefore = backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH').length;
+  expect(writesBefore).toBe(1);
+  // 更高权限代到达：当前呈现上下文换代，旧范围请求控制器被中止。
+  act(() => {
+    FakeWebSocket.instances.at(-1)!.serverFrame({
+      type: 'code.attention.changed',
+      timestamp: occurredAt,
+      payload: { revision: '100', affectedIds: [], refetchAll: true, dataEpoch: EP_A, permissionGeneration: '1002' },
+    });
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  backend.releaseRefresh();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+  await settleHarness();
+  expect(backend.refreshCalls).toBeGreaterThanOrEqual(baseRefresh);
+  expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(1);
+  expect(backend.ignored.find((item) => item.id === id)).toBeUndefined();
+  expect(h.exposed.auth.accessToken).not.toBe(oldToken);
+  // 低权限代旧帧必须被丢弃，不进入新上下文。
+  const requestsBeforeStale = backend.requests.length;
+  act(() => {
+    FakeWebSocket.instances.at(-1)!.serverFrame({
+      type: 'code.attention.changed',
+      timestamp: occurredAt,
+      payload: { revision: '101', affectedIds: [], refetchAll: true, dataEpoch: EP_A, permissionGeneration: '1001' },
+    });
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  expect(backend.requests.length).toBe(requestsBeforeStale);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('race 6: dataEpoch change frame during refresh drops old write and never displays old epoch data', async () => {
+  const backend = new FakeBackend();
+  const { h, id } = await startHeldExpiredIgnore(backend);
+  const writesBefore = backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH').length;
+  expect(writesBefore).toBe(1);
+  // 握手重鉴权携带新数据代：当前上下文换代，旧范围请求控制器被中止。
+  backend.dataEpoch = EP_B;
+  act(() => {
+    FakeWebSocket.instances.at(-1)!.serverFrame({
+      type: 'ws.connected',
+      timestamp: occurredAt,
+      payload: { userId: owner.id, role: owner.role, sid: SID_A, dataEpoch: EP_B, permissionGeneration: '1002' },
+    });
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  backend.releaseRefresh();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+  await settleHarness();
+  expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(1);
+  expect(backend.ignored.find((item) => item.id === id)).toBeUndefined();
+  expect(h.exposed.auth.accessToken).not.toBe(h.initialToken);
+  // 旧数据代帧到达新上下文必须被丢弃，不进入页面也不触发新请求。
+  const requestsBeforeStale = backend.requests.length;
+  act(() => {
+    FakeWebSocket.instances.at(-1)!.serverFrame({
+      type: 'code.attention.changed',
+      timestamp: occurredAt,
+      payload: { revision: '101', affectedIds: [], refetchAll: true, dataEpoch: EP_A },
+    });
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  expect(backend.requests.length).toBe(requestsBeforeStale);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('hook treats 409 ATTENTION_DATA_EPOCH_STALE as no token refresh and zero business modification', async () => {
+  const backend = new FakeBackend();
+  await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  const baseRefresh = backend.refreshCalls;
+  const originalFetch = backend.fetch;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if (url.pathname === '/api/v1/code/attention/events' && (init?.method ?? '').toUpperCase() === 'PATCH') {
+      const auth = new Headers(init?.headers).get('Authorization');
+      backend.requests.push({
+        method: 'PATCH', path: url.pathname, search: url.search, authorization: auth,
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>, at: Date.now(),
+      });
+      return new Response(JSON.stringify({ ok: false, error: {
+        code: 'ATTENTION_DATA_EPOCH_STALE', message: 'stale', userMessage: '登录状态已过期，请重新打开页面或重新登录',
+      } }), { status: 409, headers: { 'content-type': 'application/json' } });
+    }
+    return originalFetch(input, init);
+  });
+  const id = backend.pending[0]!.id;
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(backend.refreshCalls).toBe(baseRefresh);
+  expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
+    && item.method === 'PATCH')).toHaveLength(1);
+  expect(backend.pending.find((item) => item.id === id)?.ignoredAt).toBeNull();
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('hook keeps WS auth expiry bounded when refresh fails and never retries old token forever', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  backend.expireCurrent();
+  backend.refreshMode = 'http-500';
+  const socketsBefore = FakeWebSocket.instances.length;
+  const refreshBefore = backend.refreshCalls;
+  const oldSocket = FakeWebSocket.instances.at(-1)!;
+  act(() => { oldSocket.serverClose(4002); });
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBefore + 1));
+  await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent('none'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1100)); });
+  expect(FakeWebSocket.instances.length).toBe(socketsBefore);
+  expect(h.exposed.auth.revokedReason).toBeTruthy();
+  expect(oldSocket.sent).toHaveLength(1);
+  expectNoAutoAttentionWrites(backend);
+});

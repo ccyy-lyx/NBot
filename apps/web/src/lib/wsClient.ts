@@ -113,6 +113,8 @@ export interface WsClientOptions {
   isIdentityConfirmed?: () => boolean;
   /** 可选注入自定义 WebSocket 构造器（供单元测试模拟） */
   WebSocketImpl?: typeof WebSocket;
+  /** 访问令牌自然过期（服务端 4002）时触发同登录有界续期；未提供时停发不再用旧令牌重连。 */
+  onAuthExpired?: () => void;
 }
 
 function buildWsUrl(apiBase = getApiBaseUrl()): string {
@@ -150,6 +152,8 @@ export class NBotWsClient {
   private confirmed = false;
   private connectedEvent: WsEvent | null = null;
   private connectedDelivered = false;
+  /** 4002 过期后旧实例不得再以旧令牌探活或自动重连，等待认证上下文续期后重建新实例。 */
+  private authExpired = false;
 
   constructor(options: WsClientOptions) {
     this.options = options;
@@ -273,7 +277,7 @@ export class NBotWsClient {
 
   /** 回前台/切网/连接恢复时先探活；3 秒无 pong 强制重连 */
   private probe(): void {
-    if (!this.isActive()) return;
+    if (!this.isActive() || this.authExpired) return;
     if (!this.socket || this.socket.readyState !== 1) {
       this.reconnectNow();
       return;
@@ -314,14 +318,14 @@ export class NBotWsClient {
   }
 
   private reconnectNow(): void {
-    if (!this.isActive()) return;
+    if (!this.isActive() || this.authExpired) return;
     this.clearReconnectTimer();
     this.retryCount = 0;
     this.connect();
   }
 
   private scheduleReconnect(): void {
-    if (!this.isActive() || this.reconnectTimer !== null) return;
+    if (!this.isActive() || this.authExpired || this.reconnectTimer !== null) return;
     const delayMs = Math.min(1000 * 2 ** this.retryCount, 15000);
     this.retryCount += 1;
     this.reconnectTimer = setTimeout(() => {
@@ -332,7 +336,7 @@ export class NBotWsClient {
 
   /** 启动连接 */
   public connect(): void {
-    if (!this.isActive()) {
+    if (!this.isActive() || this.authExpired) {
       return;
     }
     if (
@@ -434,6 +438,16 @@ export class NBotWsClient {
       if (closeEvent.code === 4001) {
         this.dispose();
         this.options.onRevoked('账号已被停用或移除，已下线');
+        return;
+      }
+      // 4002 表示访问令牌自然过期：旧连接未证实当前身份，停止旧令牌重连并触发同登录有界续期。
+      if (closeEvent.code === 4002) {
+        this.authExpired = true;
+        this.clearReconnectTimer();
+        this.clearHeartbeat();
+        this.clearProbeTimer();
+        this.setState('offline');
+        this.options.onAuthExpired?.();
         return;
       }
       this.scheduleReconnect();

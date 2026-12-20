@@ -1026,8 +1026,10 @@ export function AuthProvider({
       sid: record.sid,
       dataEpoch: record.dataEpoch,
     };
-    // 同步刷新引用，保证 api.ts 在 401 静默续期后立刻重放原请求时携带全新 Bearer 令牌
-    sessionGenerationRef.current += 1;
+    // 同一登录续期保持本地登录代不变；显式重登、换号、退出或切服仍递增以失效旧请求。
+    if (!isRefreshContinuation) {
+      sessionGenerationRef.current += 1;
+    }
     const nextGeneration = sessionGenerationRef.current;
     if (!isRefreshContinuation) {
       clearNotificationAttentionSnapshots();
@@ -1549,6 +1551,18 @@ export function AuthProvider({
       onRevoked: (reason) => {
         if (isCurrentClient()) handleRevoked(reason);
       },
+      onAuthExpired: () => {
+        if (!isCurrentClient()) return;
+        void api.refreshAccessToken().then((status) => {
+          if (!isCurrentClient()) return;
+          if (status === 'ok') return;
+          if (status === 'revoked' || status === 'failed') {
+            handleRevoked('登录状态已过期，请重新登录');
+          }
+        }).catch(() => {
+          if (isCurrentClient()) handleRevoked('登录状态已过期，请重新登录');
+        });
+      },
       onEvent: (event) => {
         if (!isCurrentClient()) return;
         for (const fn of listenersRef.current) {
@@ -1576,7 +1590,7 @@ export function AuthProvider({
         wsRef.current = null;
       }
     };
-  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey]);
+  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey, api]);
 
   const subscribeWs = useCallback((listener: WsListener) => {
     listenersRef.current.add(listener);

@@ -741,7 +741,7 @@ export class NBotApiClient {
     };
   }
 
-  public isRequestIdentityCurrent(identity: SessionIdentity | null): boolean {
+  private matchesCurrentRequestIdentity(identity: SessionIdentity | null): boolean {
     if (!identity) return false;
     if (this.hooks.getAccessToken() !== identity.token) return false;
     if ((this.hooks.getSessionGeneration?.() ?? 0) !== identity.generation) return false;
@@ -761,9 +761,26 @@ export class NBotApiClient {
     return true;
   }
 
-  /** 发送时的登录会话是否仍是当前会话；未携带登录态的请求仅在仍未登录且同归属时视为当前。 */
+  /** 同一登录经本客户端有界续期得到的后代仍属于原请求归属；显式重登、换号、退出或切服不产生血缘边。 */
+  private refreshedDescendantIdentity(identity: SessionIdentity | null): SessionIdentity | null {
+    let candidate = identity;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const edge = [...this.refreshLineage].reverse().find((item) => this.sameIdentity(item.from, candidate));
+      if (!edge) return null;
+      candidate = edge.to;
+      if (candidate && this.matchesCurrentRequestIdentity(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  public isRequestIdentityCurrent(identity: SessionIdentity | null): boolean {
+    if (this.matchesCurrentRequestIdentity(identity)) return true;
+    return this.refreshedDescendantIdentity(identity) !== null;
+  }
+
+  /** 发送时的登录会话是否仍是当前会话；续期来源核对只认严格同令牌同代，防止旧 401 再触发第二次续期。 */
   private isOriginSessionCurrent(identity: SessionIdentity | null, base?: string, serviceGeneration?: number): boolean {
-    if (identity) return this.isRequestIdentityCurrent(identity);
+    if (identity) return this.matchesCurrentRequestIdentity(identity);
     if (this.hooks.getAccessToken()) return false;
     return base === undefined || serviceGeneration === undefined ||
       this.isServiceScopeCurrent(base, serviceGeneration);
@@ -782,27 +799,30 @@ export class NBotApiClient {
 
   /** 当前会话若是原发送会话经本客户端刷新得到的后代，返回可用于重放的会话身份。 */
   private refreshedReplayIdentity(origin: SessionIdentity | null): { identity: SessionIdentity | null } | null {
-    let candidate = origin;
-    for (let depth = 0; depth < 8; depth += 1) {
-      const edge = [...this.refreshLineage].reverse().find((item) => this.sameIdentity(item.from, candidate));
-      if (!edge) return null;
-      candidate = edge.to;
-      if (this.isOriginSessionCurrent(candidate)) return { identity: candidate };
-    }
-    return null;
+    const identity = this.refreshedDescendantIdentity(origin);
+    return identity ? { identity } : null;
   }
 
-  /** 防止旧访问在自动续期或账号切换后借新账号重放。 */
+  /** 防止旧访问在自动续期或账号切换后借新账号重放；发送前仍要求严格同令牌同代，旧身份不得带旧授权头发新请求。 */
   private requestIdentityOptions(identity?: SessionIdentity) {
     if (!identity) return {};
-    if (!this.isRequestIdentityCurrent(identity)) {
+    if (!this.matchesCurrentRequestIdentity(identity)) {
       throw new ApiClientError(401, {
         code: ErrorCode.UNAUTHORIZED,
         message: 'Session changed',
         userMessage: '登录状态已变化，请重新进入会话',
       });
     }
-    return { headers: { Authorization: `Bearer ${identity.token}` }, skipRefresh: true };
+    // 不设置 skipRefresh：计数、分页、手动标读、忽略/撤销走同一登录一次合并续期与原意图补送通道。
+    return { headers: { Authorization: `Bearer ${identity.token}` } };
+  }
+
+  /** WS 鉴权自然过期（4002）时按当前会话身份触发一次合并续期，不携带业务请求。 */
+  public async refreshAccessToken(): Promise<'ok' | 'revoked' | 'failed' | 'stale'> {
+    const origin = this.captureRequestIdentity();
+    if (!origin) return 'stale';
+    const outcome = await this.tryRefreshOnce(origin, origin.apiBase, origin.serviceGeneration);
+    return outcome.status;
   }
 
   /** 内部统一请求实现：在实际确定请求目标时冻结 { apiBase, serviceGeneration } 并贯穿正文读取。 */
@@ -1057,6 +1077,7 @@ export class NBotApiClient {
     }
     const refreshStatus = await this.tryRefreshOnce(origin, base, serviceGeneration);
     if (refreshStatus.status === 'ok') return { identity: refreshStatus.identity };
+    // 刷新接口自身的 401 AUTH_REVOKED 已由内层请求触发下线；这里仅处理普通续期失败。
     if (refreshStatus.status === 'failed' && this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
       this.hooks.onAuthRevoked?.('登录状态已过期，请重新登录');
     }
@@ -1127,7 +1148,11 @@ export class NBotApiClient {
             !identity ||
             identity.apiBase !== refreshOrigin.apiBase ||
             identity.serviceGeneration !== refreshOrigin.serviceGeneration ||
-            (installedOwnership && installedOwnership.loginInstanceId !== refreshOrigin.loginInstanceId)
+            (installedOwnership && (
+              installedOwnership.loginInstanceId !== refreshOrigin.loginInstanceId ||
+              (refreshOrigin.sid !== null && installedOwnership.sid !== refreshOrigin.sid) ||
+              (refreshOrigin.dataEpoch !== null && installedOwnership.dataEpoch !== refreshOrigin.dataEpoch)
+            ))
           ) {
             return { status: 'stale' };
           }
@@ -2075,10 +2100,22 @@ export class NBotApiClient {
 
   public patchCodeAttentionEvents(
     action: AttentionAction, ids: string[], signal?: AbortSignal,
-    identity?: RequestIdentity,
+    identity?: RequestIdentity, dataEpoch?: string | null,
   ): Promise<{ revision: string; changedIds: string[]; counts: CodeAttentionCountsDto }> {
+    const body = dataEpoch && dataEpoch.trim()
+      ? { action, ids, dataEpoch }
+      : { action, ids };
     return this.request(`${attentionPath}/events`, {
-      method: 'PATCH', body: JSON.stringify({ action, ids }), signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
+      method: 'PATCH', body: JSON.stringify(body), signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
+    });
+  }
+
+  /** 新版单条手动标读：只走 /events/:id/read，不复用旧批量 read 入口。 */
+  public markCodeAttentionEventRead(
+    id: string, signal?: AbortSignal, identity?: RequestIdentity,
+  ): Promise<{ revision: string; changedIds: string[]; counts: CodeAttentionCountsDto }> {
+    return this.request(`${attentionPath}/events/${encodeURIComponent(id)}/read`, {
+      method: 'PATCH', signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
     });
   }
 
