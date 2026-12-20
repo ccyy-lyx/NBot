@@ -337,6 +337,82 @@ function holdAttentionDeliveryChain(f: CompatFixture) {
   };
 }
 
+/** 连续更新证据统一时钟校准与预算口径（与 02 §5.3 / 03 §4 S21 §6 同值，不改契约）。 */
+function evidenceCalibration(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    capturedAt: new Date().toISOString(),
+    wallClockMs: Date.now(),
+    monotonicMs: Math.round(performance.now()),
+    hrtimeNs: process.hrtime.bigint().toString(),
+    node: process.version,
+    platform: process.platform,
+    driver: usesPostgres ? 'postgres' : 'pglite',
+    budgetsMs: {
+      frontendMerge: 250,
+      publishIncludingOutboxAndWs: 800,
+      fetchRoundIncludingInflightAndNext: 1_400,
+      finalPresentation: 500,
+      clockUncertaintyReserve: 650,
+      legacyCheckpointInterval: ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS,
+    },
+    ...extra,
+  };
+}
+
+/**
+ * DB clock_timestamp 与 Node 时钟往返偏差校准：每样本取 Node 请求前后中点与 DB 时间差，
+ * 误差界 = 往返一半 + 两侧毫秒截断余量；误差界不得超过契约预留 650ms，否则不得判通过。
+ */
+async function measureDbNodeClockCalibration(db: DbContext, sampleCount = 5): Promise<{
+  method: string;
+  sampleCount: number;
+  samples: Array<{
+    dbEpochMs: number; nodeBeforeMs: number; nodeAfterMs: number;
+    roundTripMs: number; offsetMs: number; errorBoundMs: number;
+  }>;
+  maxRoundTripMs: number;
+  offsetMedianMs: number;
+  errorBoundMs: number;
+  reserveMs: number;
+}> {
+  const samples: Array<{
+    dbEpochMs: number; nodeBeforeMs: number; nodeAfterMs: number;
+    roundTripMs: number; offsetMs: number; errorBoundMs: number;
+  }> = [];
+  for (let index = 0; index < sampleCount; index += 1) {
+    const nodeBeforeMs = Date.now();
+    const [row] = await db.query<{ db_epoch_ms: number | string }>(
+      `SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::float8 AS db_epoch_ms`
+    );
+    const nodeAfterMs = Date.now();
+    const dbEpochMs = Number(row?.db_epoch_ms ?? NaN);
+    expect(Number.isFinite(dbEpochMs), 'DB clock_timestamp 校准样本无效').toBe(true);
+    const roundTripMs = nodeAfterMs - nodeBeforeMs;
+    const nodeMidMs = (nodeBeforeMs + nodeAfterMs) / 2;
+    const offsetMs = dbEpochMs - nodeMidMs;
+    // 往返一半 + 两侧各 1ms 取整/浮点余量。
+    const errorBoundMs = roundTripMs / 2 + 2;
+    samples.push({ dbEpochMs, nodeBeforeMs, nodeAfterMs, roundTripMs, offsetMs, errorBoundMs });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const sortedOffsets = samples.map((sample) => sample.offsetMs).sort((left, right) => left - right);
+  const middle = Math.floor(sortedOffsets.length / 2);
+  const offsetMedianMs = sortedOffsets.length % 2 === 1
+    ? sortedOffsets[middle]!
+    : (sortedOffsets[middle - 1]! + sortedOffsets[middle]!) / 2;
+  const result = {
+    method: 'db clock_timestamp round-trip vs Node Date.now midpoint (5 samples)',
+    sampleCount: samples.length,
+    samples,
+    maxRoundTripMs: Math.max(...samples.map((sample) => sample.roundTripMs)),
+    offsetMedianMs,
+    errorBoundMs: Math.max(...samples.map((sample) => sample.errorBoundMs)),
+    reserveMs: 650,
+  };
+  expect(result.errorBoundMs, 'DB/Node 时钟误差界无法落入 650ms 契约预留').toBeLessThanOrEqual(650);
+  return result;
+}
+
 it('S21 0057 迁移：空库/0054/0055/0056 旧库升级与二次执行幂等，检查点表结构与约束齐备', async () => {
   const emptyDb = await createDbContext({ databaseUrl: await dispatchDatabaseUrl() });
   try {
@@ -1184,7 +1260,8 @@ function recordEvidence(name: string, data: EvidenceBag): void {
   const dir = process.env.NBOT_S21_EVIDENCE_DIR;
   if (!dir) return;
   mkdirSync(dir, { recursive: true });
-  writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(data, null, 2), 'utf8');
+  const payload = { ...data, calibration: evidenceCalibration({ evidenceName: name }) };
+  writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(payload, null, 2), 'utf8');
 }
 
 /** 为访问链路准备真实顺序证据：事件出生/资格起点覆盖点击前水位 L，使已证旧项可被固定批标读。 */
@@ -1924,9 +2001,214 @@ it('S21 真实旧 Hook 跨节拍连续更新：事务到发布、最高版本合
     setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     try {
       const rtl = await import('@testing-library/react');
+      const React = await import('react');
       const useLegacyHook = await loadLegacyAttentionHook();
+      const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+      type RowState = { id: string; kind?: string; readAt?: string | null; ignoredAt?: string | null };
+      type RowSnapshot = {
+        pending: RowState[];
+        recent: Array<{ id: string; items: RowState[] }>;
+        ignored: RowState[];
+      };
+      type ApiCallSample = {
+        kind: 'counts' | 'list';
+        view?: string;
+        startedAt: number;
+        fetchStartedAt: number | null;
+        endedAt: number | null;
+        durationMs: number | null;
+        barrierWaitMs: number;
+        revision: string | null;
+        counts: Record<string, number> | null;
+        rows: RowSnapshot | null;
+      };
+      type RefreshCycle = {
+        id: number;
+        startedAt: number;
+        endedAt: number | null;
+        durationMs: number | null;
+        barrierWaitMs: number;
+        effectiveFetchDurationMs: number | null;
+        calls: ApiCallSample[];
+        triggerFrameRevision: string | null;
+        triggerFrameReceivedAt: number | null;
+        mergeDelayMs: number | null;
+        sameRevision: boolean | null;
+        revision: string | null;
+        counts: Record<string, number> | null;
+        rows: RowSnapshot | null;
+        pauseStartedAt: number | null;
+        pauseReleasedAt: number | null;
+        adoptedAt: number | null;
+        presentationMs: number | null;
+        countsConsistent: boolean | null;
+        rowsConsistent: boolean | null;
+        discardedReason: string | null;
+      };
+      type RenderSample = {
+        at: number;
+        summaryRevision: string | null;
+        summaryCounts: Record<string, number> | null;
+        pageRevisions: Record<string, string | null> | null;
+        pageCounts: Record<string, Record<string, number> | null> | null;
+        rows: RowSnapshot | null;
+      };
+      const normalizeItem = (item: any): RowState => ({
+        id: String(item.id), kind: item.kind, readAt: item.readAt ?? null, ignoredAt: item.ignoredAt ?? null,
+      });
+      const rowsFromView = (view: string, data: any): RowSnapshot => ({
+        pending: view === 'pending' ? (data.pending ?? []).map(normalizeItem) : [],
+        recent: view === 'recent'
+          ? (data.recent ?? []).map((group: any) => ({
+            id: String(group.id), items: (group.items ?? []).map(normalizeItem),
+          }))
+          : [],
+        ignored: view === 'ignored' ? (data.ignored ?? []).map(normalizeItem) : [],
+      });
+      const rowsFromSnapshot = (snapshot: any): RowSnapshot | null => {
+        if (!snapshot?.pages) return null;
+        const pending = snapshot.pages.pending ?? {};
+        const recent = snapshot.pages.recent ?? {};
+        const ignored = snapshot.pages.ignored ?? {};
+        return {
+          pending: (pending.pending ?? []).map(normalizeItem),
+          recent: (recent.recent ?? []).map((group: any) => ({
+            id: String(group.id), items: (group.items ?? []).map(normalizeItem),
+          })),
+          ignored: (ignored.ignored ?? []).map(normalizeItem),
+        };
+      };
+
       const listeners = new Set<(event: unknown) => void>();
       const apiCalls = { counts: 0, lists: 0 };
+      const cycles: RefreshCycle[] = [];
+      const renders: RenderSample[] = [];
+      const legacyReceived: Array<{
+        revision: string; receivedAt: number; publishToReceiveMs?: number | null;
+        publishedAt?: string | null; checkpointCommittedAt?: string | null;
+        checkpointObservedSourceVersion?: string | null;
+      }> = [];
+      const publishLookups: Array<Promise<void>> = [];
+      let lastLegacyFrame: { revision: string; receivedAt: number } | null = null;
+      let activeCycle: RefreshCycle | null = null;
+      let cycleSeq = 0;
+      let pauseGate = {
+        entered: Promise.resolve(),
+        enteredResolve: () => {},
+        gate: Promise.resolve(),
+        release: () => {},
+      };
+      const makePauseGate = () => {
+        let enteredResolve!: () => void;
+        const entered = new Promise<void>((resolve) => { enteredResolve = resolve; });
+        let releaseResolve!: () => void;
+        const gate = new Promise<void>((resolve) => { releaseResolve = resolve; });
+        return { entered, enteredResolve, gate, release: () => { releaseResolve(); } };
+      };
+      let armPauseOnNextFrame = false;
+      let pauseNextCycle = false;
+      let pauseUsed = false;
+      let pausedCycleId: number | null = null;
+      let injectedDelayMs = 0;
+      let wrongVersionCalls = 0;
+
+      const finalizeCycle = (cycle: RefreshCycle) => {
+        if (cycle.calls.length < 4 || cycle.calls.some((call) => call.endedAt === null)) return;
+        cycle.endedAt = Math.max(...cycle.calls.map((call) => call.endedAt!));
+        cycle.durationMs = cycle.endedAt - cycle.startedAt;
+        cycle.barrierWaitMs = cycle.pauseStartedAt !== null && cycle.pauseReleasedAt !== null
+          ? Math.max(0, cycle.pauseReleasedAt - cycle.pauseStartedAt) : 0;
+        cycle.effectiveFetchDurationMs = Math.max(0, cycle.durationMs - cycle.barrierWaitMs);
+        const countsCall = cycle.calls.find((call) => call.kind === 'counts');
+        const listCalls = cycle.calls.filter((call) => call.kind === 'list');
+        const revisions = [countsCall?.revision, ...listCalls.map((call) => call.revision)]
+          .filter((value): value is string => Boolean(value));
+        cycle.revision = countsCall?.revision ?? null;
+        cycle.sameRevision = revisions.length === 4 && revisions.every((value) => value === revisions[0]);
+        cycle.counts = countsCall?.counts ?? null;
+        cycle.rows = {
+          pending: listCalls.find((call) => call.view === 'pending')?.rows?.pending ?? [],
+          recent: listCalls.find((call) => call.view === 'recent')?.rows?.recent ?? [],
+          ignored: listCalls.find((call) => call.view === 'ignored')?.rows?.ignored ?? [],
+        };
+      };
+      const beginCycle = (): RefreshCycle => {
+        const startedAt = Date.now();
+        const cycle: RefreshCycle = {
+          id: ++cycleSeq,
+          startedAt,
+          endedAt: null,
+          durationMs: null,
+          barrierWaitMs: 0,
+          effectiveFetchDurationMs: null,
+          calls: [],
+          triggerFrameRevision: lastLegacyFrame?.revision ?? null,
+          triggerFrameReceivedAt: lastLegacyFrame?.receivedAt ?? null,
+          mergeDelayMs: lastLegacyFrame ? startedAt - lastLegacyFrame.receivedAt : null,
+          sameRevision: null,
+          revision: null,
+          counts: null,
+          rows: null,
+          pauseStartedAt: null,
+          pauseReleasedAt: null,
+          adoptedAt: null,
+          presentationMs: null,
+          countsConsistent: null,
+          rowsConsistent: null,
+          discardedReason: null,
+        };
+        cycles.push(cycle);
+        activeCycle = cycle;
+        if (pauseNextCycle && !pauseUsed) {
+          pauseUsed = true;
+          pauseNextCycle = false;
+          pausedCycleId = cycle.id;
+          pauseGate.enteredResolve();
+        }
+        return cycle;
+      };
+      const callApi = async (
+        cycle: RefreshCycle,
+        kind: 'counts' | 'list',
+        view: string | undefined,
+        fetchData: () => Promise<any>
+      ): Promise<any> => {
+        const call: ApiCallSample = {
+          kind,
+          ...(view ? { view } : {}),
+          startedAt: Date.now(),
+          fetchStartedAt: null,
+          endedAt: null,
+          durationMs: null,
+          barrierWaitMs: 0,
+          revision: null,
+          counts: null,
+          rows: null,
+        };
+        cycle.calls.push(call);
+        if (cycle.id === pausedCycleId) {
+          if (cycle.pauseStartedAt === null) cycle.pauseStartedAt = Date.now();
+          const waitStartedAt = Date.now();
+          await pauseGate.gate;
+          if (cycle.pauseReleasedAt === null) cycle.pauseReleasedAt = Date.now();
+          call.barrierWaitMs = Date.now() - waitStartedAt;
+        }
+        call.fetchStartedAt = Date.now();
+        if (injectedDelayMs > 0) await sleep(injectedDelayMs);
+        const data = await fetchData();
+        if (kind === 'list' && wrongVersionCalls > 0) {
+          wrongVersionCalls -= 1;
+          data.revision = String(BigInt(data.revision) + 1n);
+        }
+        call.endedAt = Date.now();
+        call.durationMs = call.endedAt - call.startedAt;
+        call.revision = data.revision ? String(data.revision) : null;
+        call.counts = data.counts ?? null;
+        call.rows = kind === 'list' ? rowsFromView(view ?? '', data) : null;
+        finalizeCycle(cycle);
+        return data;
+      };
       const httpGet = async (path: string) => {
         const response = await fetch(`${f.baseUrl}${path}`, {
           headers: { authorization: `Bearer ${f.ownerToken}` },
@@ -1939,23 +2221,62 @@ it('S21 真实旧 Hook 跨节拍连续更新：事务到发布、最高版本合
         isRequestIdentityCurrent: () => true,
         getCodeAttentionCounts: async () => {
           apiCalls.counts += 1;
-          return httpGet('/api/v1/code/attention/counts');
+          const cycle = beginCycle();
+          return callApi(cycle, 'counts', undefined, () => httpGet('/api/v1/code/attention/counts'));
         },
         listCodeAttention: async (query: { view: string; sessionId?: string; limit?: number; cursor?: string }) => {
           apiCalls.lists += 1;
+          const cycle = activeCycle ?? beginCycle();
           const params = new URLSearchParams({ view: query.view });
           if (query.sessionId) params.set('sessionId', query.sessionId);
           if (query.limit) params.set('limit', String(query.limit));
           if (query.cursor) params.set('cursor', query.cursor);
-          return httpGet(`/api/v1/code/attention?${params.toString()}`);
+          return callApi(cycle, 'list', query.view, () => httpGet(`/api/v1/code/attention?${params.toString()}`));
         },
         getCodeAttentionGroup: async () => { throw new Error('group read not expected in this sample'); },
         patchCodeAttentionEvents: async () => { throw new Error('write not expected in this sample'); },
         patchCodeAttentionPreferences: async () => { throw new Error('preference write not expected in this sample'); },
       };
       legacyWs.ws.on('message', (raw) => {
-        let parsed: { type?: string; payload?: unknown };
-        try { parsed = JSON.parse(raw.toString()) as { type?: string; payload?: unknown }; } catch { return; }
+        let parsed: { type?: string; payload?: any };
+        try { parsed = JSON.parse(raw.toString()) as { type?: string; payload?: any }; } catch { return; }
+        if (parsed.type === 'code.attention.changed') {
+          const revision = String(parsed.payload?.revision ?? '');
+          const receivedAt = Date.now();
+          const record = {
+            revision, receivedAt,
+          } as {
+            revision: string; receivedAt: number; publishToReceiveMs?: number | null;
+            publishedAt?: string | null; checkpointCommittedAt?: string | null;
+            checkpointObservedSourceVersion?: string | null;
+          };
+          legacyReceived.push(record);
+          lastLegacyFrame = { revision, receivedAt };
+          if (armPauseOnNextFrame) {
+            armPauseOnNextFrame = false;
+            pauseNextCycle = true;
+          }
+          publishLookups.push(f.db.query<{
+            published_at: string; committed_at: string | null; observed_source_version: string | null;
+          }>(
+            `SELECT to_char(published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS published_at,
+                    snapshot->>'committedAt' AS committed_at,
+                    snapshot->>'observedSourceVersion' AS observed_source_version
+               FROM code_attention_legacy_checkpoints
+              WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epochNow.dataEpoch]
+          ).then((rows) => {
+            const row = rows[0];
+            record.publishedAt = row?.published_at ?? null;
+            record.publishToReceiveMs = row?.published_at ? receivedAt - Date.parse(row.published_at) : null;
+            record.checkpointCommittedAt = row?.committed_at ?? null;
+            record.checkpointObservedSourceVersion = row?.observed_source_version ?? null;
+          }).catch(() => {
+            record.publishToReceiveMs = null;
+            record.publishedAt = null;
+            record.checkpointCommittedAt = null;
+            record.checkpointObservedSourceVersion = null;
+          }));
+        }
         for (const listener of listeners) listener(parsed);
       });
       for (const listener of listeners) listener({ type: 'ws.connected', payload: {} });
@@ -1966,29 +2287,128 @@ it('S21 真实旧 Hook 跨节拍连续更新：事务到发布、最高版本合
       const subscribeWsState = () => () => {};
       const onDenied = () => {};
       const onSessionUnavailable = () => {};
-      const harness = rtl.renderHook(() => useLegacyHook({
-        api, ownerId: f.ownerId, authGeneration: 1, open: true,
-        subscribeWs, subscribeWsState, onDenied, onSessionUnavailable,
-      }));
+      let hookValue: any = null;
+      function LegacyHookHost() {
+        const value = useLegacyHook({
+          api, ownerId: f.ownerId, authGeneration: 1, open: true,
+          subscribeWs, subscribeWsState, onDenied, onSessionUnavailable,
+        }) as any;
+        hookValue = value;
+        const pages = value.pages;
+        renders.push({
+          at: Date.now(),
+          summaryRevision: value.summary?.revision ? String(value.summary.revision) : null,
+          summaryCounts: value.summary?.counts ?? null,
+          pageRevisions: pages ? {
+            pending: pages.pending?.revision ? String(pages.pending.revision) : null,
+            recent: pages.recent?.revision ? String(pages.recent.revision) : null,
+            ignored: pages.ignored?.revision ? String(pages.ignored.revision) : null,
+          } : null,
+          pageCounts: pages ? {
+            pending: pages.pending?.counts ?? null,
+            recent: pages.recent?.counts ?? null,
+            ignored: pages.ignored?.counts ?? null,
+          } : null,
+          rows: rowsFromSnapshot(value),
+        });
+        return null;
+      }
+      const root = rtl.render(React.createElement(LegacyHookHost));
       await rtl.waitFor(() => {
-        expect((harness.result.current as { pages?: { pending?: { revision?: string } } }).pages?.pending?.revision)
-          .toBeTruthy();
+        expect(hookValue?.pages?.pending?.revision).toBeTruthy();
       }, { timeout: 5000, interval: 20 });
 
-      // 持续写入跨过至少两个发布节拍，写入与旧 Hook 读取真正重叠。
-      const writes: Array<{ revision: string; startedAt: number }> = [];
+      const writes: Array<{
+        label: string; revision: string; startedAt: number; respondedAt: number;
+      }> = [];
+      const performWrite = async (label: string, url: string, body: object) => {
+        const startedAt = Date.now();
+        const res = await f.request('PATCH', url, body, f.ownerToken);
+        expect(res.statusCode, res.body).toBe(200);
+        const respondedAt = Date.now();
+        const entry = { label, revision: res.json().data.revision as string, startedAt, respondedAt };
+        writes.push(entry);
+        return entry;
+      };
+      const waitForLegacyRevision = async (revision: string, timeoutMs: number) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (legacyReceived.some((frame) => BigInt(frame.revision) >= BigInt(revision))) return;
+          await sleep(10);
+        }
+        throw new Error(`legacy frame not received for revision ${revision}`);
+      };
+      let overlap: Record<string, unknown> | null = null;
       for (let index = 0; index < 6; index += 1) {
-        const quietStartedAt = Date.now();
-        const quietRes = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: index % 2 === 0 }, f.ownerToken);
-        expect(quietRes.statusCode, quietRes.body).toBe(200);
-        writes.push({ revision: quietRes.json().data.revision, startedAt: quietStartedAt });
-        const ignoreStartedAt = Date.now();
-        const ignoreRes = await f.request('PATCH', `${attentionUrl}/events`, {
+        if (index === 2) {
+          // 在途重叠屏障：先等下一旧帧触发的读取进入并暂停，再在其在途期间真实提交下一写。
+          pauseGate = makePauseGate();
+          pauseNextCycle = false;
+          pauseUsed = false;
+          pausedCycleId = null;
+          armPauseOnNextFrame = true;
+          await Promise.race([
+            pauseGate.entered,
+            new Promise<never>((_, reject) => setTimeout(
+              () => reject(new Error('旧 Hook 在途读取屏障未进入')), 8000
+            )),
+          ]);
+          const pausedId = pausedCycleId!;
+          const during = await performWrite('during-read', `${attentionUrl}/preferences`, {
+            quiet: index % 2 === 0,
+          });
+          const writeCommittedAt = during.respondedAt;
+          await waitForLegacyRevision(during.revision, 8000);
+          await vi.waitFor(() => {
+            expect(cycles.some((cycle) => cycle.id > pausedId && cycle.endedAt !== null)).toBe(true);
+          }, { timeout: 5000, interval: 20 });
+          const nextCycle = cycles.find((cycle) => cycle.id > pausedId && cycle.endedAt !== null)!;
+          const pausedCycle = cycles.find((cycle) => cycle.id === pausedId)!;
+          expect(pausedCycle.endedAt).toBeNull();
+          expect(nextCycle.startedAt).toBeLessThan(pausedCycle.startedAt + 100000);
+          const framesDuringPause = legacyReceived.filter((frame) => frame.receivedAt >= pausedCycle.startedAt);
+          expect(framesDuringPause.length).toBeGreaterThanOrEqual(1);
+          expect(legacyReceived.length).toBeGreaterThanOrEqual(2);
+          expect(pausedCycle.triggerFrameRevision).toBeTruthy();
+          expect(framesDuringPause.some((frame) => frame.revision === during.revision
+            || BigInt(frame.revision) >= BigInt(during.revision))).toBe(true);
+          pauseGate.release();
+          await vi.waitFor(() => {
+            expect(cycles.find((cycle) => cycle.id === pausedId)?.endedAt).toBeTruthy();
+          }, { timeout: 5000, interval: 20 });
+          overlap = {
+            pausedCycleId: pausedId,
+            pausedCycleStartedAt: pausedCycle.startedAt,
+            pausedCycleTriggerFrameRevision: pausedCycle.triggerFrameRevision,
+            pausedCycleTriggerFrameReceivedAt: pausedCycle.triggerFrameReceivedAt,
+            nextCycleId: nextCycle.id,
+            nextCycleStartedAt: nextCycle.startedAt,
+            nextCycleEndedAt: nextCycle.endedAt,
+            writeDuringReadRevision: during.revision,
+            writeDuringReadCommittedAt: writeCommittedAt,
+            pausedCycleEndedAt: pausedCycle.endedAt,
+            legacyFramesSeenDuringPause: framesDuringPause.map((frame) => ({
+              revision: frame.revision, receivedAt: frame.receivedAt,
+            })),
+            legacyCheckpointFramesSpanned: legacyReceived.length,
+            overlapProven: pausedCycle.startedAt < writeCommittedAt
+              && writeCommittedAt < pausedCycle.endedAt!
+              && nextCycle.startedAt < pausedCycle.endedAt!,
+          };
+          expect(pausedCycle.startedAt).toBeLessThan(writeCommittedAt);
+          expect(writeCommittedAt).toBeLessThan(pausedCycle.endedAt!);
+          expect(nextCycle.startedAt).toBeLessThan(pausedCycle.endedAt!);
+          await performWrite('events', `${attentionUrl}/events`, {
+            action: index % 2 === 0 ? 'ignore' : 'unignore', ids: [approval.eventId],
+          });
+          await sleep(420);
+          continue;
+        }
+        await performWrite('preferences', `${attentionUrl}/preferences`, { quiet: index % 2 === 0 });
+        await performWrite('events', `${attentionUrl}/events`, {
           action: index % 2 === 0 ? 'ignore' : 'unignore', ids: [approval.eventId],
-        }, f.ownerToken);
-        expect(ignoreRes.statusCode, ignoreRes.body).toBe(200);
-        writes.push({ revision: ignoreRes.json().data.revision, startedAt: ignoreStartedAt });
-        await new Promise((resolve) => setTimeout(resolve, 420));
+        });
+        await sleep(420);
       }
       const finalRevision = writes[writes.length - 1]!.revision;
       const legacyChanged = () => legacyWs.frames.filter((frame) => frame.type === 'code.attention.changed');
@@ -1996,12 +2416,22 @@ it('S21 真实旧 Hook 跨节拍连续更新：事务到发布、最高版本合
       await vi.waitFor(() => {
         expect(legacyChanged().length).toBeGreaterThanOrEqual(2);
       }, { timeout: 8000, interval: 50 });
+      // 旧端检查点可由固定节拍发布（WS 帧）或窗口到期后的真实旧端 GET 重建；最终版本以 DB 检查点与旧 Hook 实际呈现核对。
+      await vi.waitFor(async () => {
+        const [row] = await f.db.query<{ revision: string }>(
+          `SELECT revision::text AS revision FROM code_attention_legacy_checkpoints
+            WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epochNow.dataEpoch]
+        );
+        expect(row?.revision).toBeTruthy();
+        expect(BigInt(row!.revision)).toBeGreaterThanOrEqual(BigInt(finalRevision));
+      }, { timeout: 12000, interval: 50 });
       const legacyFrames = legacyChanged();
       const spacings = legacyFrames.slice(1).map((frame, index) =>
         frame.receivedAt - legacyFrames[index]!.receivedAt);
       for (const spacing of spacings) {
         expect(spacing).toBeGreaterThanOrEqual(ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS - 150);
       }
+      await Promise.allSettled(publishLookups);
 
       // 当前协议：从请求开始（早于真实提交）计到实际 WS 收到的上界仍不超过 800ms。
       const currentPublication = writes.map((write) => {
@@ -2014,17 +2444,13 @@ it('S21 真实旧 Hook 跨节拍连续更新：事务到发布、最高版本合
 
       // 真实旧 Hook 收到合并帧后自取四路；最终呈现版本与两计数来自同一版，且不早于最终写入。
       await rtl.waitFor(() => {
-        const snapshot = harness.result.current as {
-          summary: { revision: string } | null;
-          pages: Record<string, { revision: string }> | null;
-        };
-        expect(snapshot.pages).toBeTruthy();
-        expect(BigInt(snapshot.summary!.revision)).toBeGreaterThanOrEqual(BigInt(finalRevision));
-        expect(snapshot.pages!.pending!.revision).toBe(snapshot.summary!.revision);
-        expect(snapshot.pages!.recent!.revision).toBe(snapshot.summary!.revision);
-        expect(snapshot.pages!.ignored!.revision).toBe(snapshot.summary!.revision);
+        expect(hookValue?.pages).toBeTruthy();
+        expect(BigInt(hookValue.summary!.revision)).toBeGreaterThanOrEqual(BigInt(finalRevision));
+        expect(hookValue.pages!.pending!.revision).toBe(hookValue.summary!.revision);
+        expect(hookValue.pages!.recent!.revision).toBe(hookValue.summary!.revision);
+        expect(hookValue.pages!.ignored!.revision).toBe(hookValue.summary!.revision);
       }, { timeout: 10000, interval: 50 });
-      const rendered = harness.result.current as {
+      const rendered = hookValue as {
         summary: { revision: string; counts: Record<string, number> };
         pages: Record<string, { revision: string; counts: Record<string, number> }>;
       };
@@ -2038,18 +2464,234 @@ it('S21 真实旧 Hook 跨节拍连续更新：事务到发布、最高版本合
         expect(frame.payload?.dataEpoch).toBe(epochNow.dataEpoch);
         expect(legacyParserProof(frame)).not.toBeNull();
       }
+
+      const attributeAdoptions = () => {
+        const sortedRenders = [...renders].sort((left, right) => left.at - right.at);
+        const endedCycles = cycles.filter((cycle) => cycle.endedAt !== null);
+        for (const render of sortedRenders) {
+          if (!render.summaryRevision || !render.pageRevisions) continue;
+          const allPagesSame = Object.values(render.pageRevisions).every((value) => value === render.summaryRevision);
+          if (!allPagesSame) continue;
+          const candidates = endedCycles
+            .filter((cycle) => cycle.adoptedAt === null && cycle.endedAt! <= render.at
+              && cycle.revision === render.summaryRevision && cycle.sameRevision)
+            .sort((left, right) => right.endedAt! - left.endedAt!);
+          const target = candidates[0];
+          if (!target) continue;
+          target.adoptedAt = render.at;
+          target.presentationMs = render.at - target.endedAt!;
+          target.countsConsistent = Boolean(target.counts
+            && JSON.stringify(render.summaryCounts) === JSON.stringify(target.counts)
+            && render.pageCounts
+            && Object.values(render.pageCounts).every((counts) => JSON.stringify(counts) === JSON.stringify(target.counts)));
+          target.rowsConsistent = Boolean(target.rows
+            && JSON.stringify(render.rows) === JSON.stringify(target.rows));
+        }
+        const adopted = endedCycles.filter((cycle) => cycle.adoptedAt !== null);
+        for (const cycle of endedCycles) {
+          if (cycle.adoptedAt !== null) continue;
+          const superseded = adopted.some((later) => later.id > cycle.id
+            && later.revision && cycle.revision && BigInt(later.revision) >= BigInt(cycle.revision));
+          cycle.discardedReason = superseded ? 'superseded-by-newer-round' : 'not-adopted';
+        }
+      };
+      attributeAdoptions();
+
+      const collectContinuousViolations = (input: {
+        writes: Array<{ revision: string; startedAt: number }>;
+        currentFrames: Frame[];
+        legacyFrames: Array<{ revision: string; receivedAt: number; publishToReceiveMs?: number | null }>;
+        cycles: RefreshCycle[];
+        requireOverlap: boolean;
+      }): string[] => {
+        const violations: string[] = [];
+        for (const write of input.writes) {
+          const frame = input.currentFrames.find((item) =>
+            item.type === 'code.attention.changed' && item.payload?.revision === write.revision);
+          if (!frame) { violations.push(`current-frame-missing:${write.revision}`); continue; }
+          const latency = frame.receivedAt - write.startedAt;
+          if (latency > 800) violations.push(`current-publish-budget:${write.revision}:${latency}`);
+        }
+        for (const frame of input.legacyFrames) {
+          if (frame.publishToReceiveMs != null && frame.publishToReceiveMs > 250) {
+            violations.push(`legacy-publish-to-receive:${frame.revision}:${frame.publishToReceiveMs}`);
+          }
+        }
+        for (const cycle of input.cycles) {
+          if (cycle.triggerFrameReceivedAt !== null && cycle.mergeDelayMs !== null && cycle.mergeDelayMs > 250) {
+            violations.push(`frontend-merge-budget:${cycle.id}:${cycle.mergeDelayMs}`);
+          }
+          if (cycle.effectiveFetchDurationMs !== null && cycle.effectiveFetchDurationMs > 1_400) {
+            violations.push(`fetch-round-budget:${cycle.id}:${cycle.effectiveFetchDurationMs}`);
+          }
+          if (cycle.effectiveFetchDurationMs !== null && cycle.effectiveFetchDurationMs > 800) {
+            violations.push(`legacy-four-get-budget:${cycle.id}:${cycle.effectiveFetchDurationMs}`);
+          }
+          if (cycle.sameRevision === false) violations.push(`mixed-version-response:${cycle.id}`);
+          if (cycle.adoptedAt !== null && cycle.presentationMs !== null && cycle.presentationMs > 500) {
+            violations.push(`final-presentation-budget:${cycle.id}:${cycle.presentationMs}`);
+          }
+          if (cycle.adoptedAt !== null) {
+            if (cycle.countsConsistent === false) violations.push(`counts-mismatch:${cycle.id}`);
+            if (cycle.rowsConsistent === false) violations.push(`rows-mismatch:${cycle.id}`);
+          }
+          if (cycle.endedAt !== null && cycle.adoptedAt === null && cycle.discardedReason === 'not-adopted') {
+            violations.push(`unaccounted-cycle:${cycle.id}`);
+          }
+        }
+        if (input.requireOverlap) {
+          const overlapping = input.cycles.some((left) => input.cycles.some((right) =>
+            right.id > left.id && left.endedAt !== null && right.startedAt < left.endedAt
+            && left.startedAt < right.startedAt));
+          if (!overlapping) violations.push('missing-inflight-overlap');
+        }
+        if (!input.cycles.some((cycle) => cycle.adoptedAt !== null)) {
+          violations.push('missing-adopted-presentation');
+        }
+        return violations;
+      };
+      const positiveViolations = collectContinuousViolations({
+        writes,
+        currentFrames: currentWs.frames,
+        legacyFrames: legacyReceived,
+        cycles,
+        requireOverlap: true,
+      });
+      expect(positiveViolations, JSON.stringify(positiveViolations)).toEqual([]);
+      expect(cycles.some((cycle) => cycle.adoptedAt !== null && cycle.presentationMs !== null
+        && cycle.presentationMs <= 500)).toBe(true);
+      expect(cycles.every((cycle) => cycle.effectiveFetchDurationMs === null
+        || cycle.effectiveFetchDurationMs <= 800)).toBe(true);
+      expect(cycles.every((cycle) => cycle.mergeDelayMs === null || cycle.mergeDelayMs <= 250)).toBe(true);
+      expect(legacyReceived.every((frame) => frame.publishToReceiveMs == null || frame.publishToReceiveMs <= 250)).toBe(true);
+
+      const serializeCycle = (cycle: RefreshCycle) => ({
+        id: cycle.id,
+        startedAt: cycle.startedAt,
+        endedAt: cycle.endedAt,
+        durationMs: cycle.durationMs,
+        barrierWaitMs: cycle.barrierWaitMs,
+        effectiveFetchDurationMs: cycle.effectiveFetchDurationMs,
+        triggerFrameRevision: cycle.triggerFrameRevision,
+        triggerFrameReceivedAt: cycle.triggerFrameReceivedAt,
+        mergeDelayMs: cycle.mergeDelayMs,
+        sameRevision: cycle.sameRevision,
+        revision: cycle.revision,
+        counts: cycle.counts,
+        rows: cycle.rows,
+        adoptedAt: cycle.adoptedAt,
+        presentationMs: cycle.presentationMs,
+        countsConsistent: cycle.countsConsistent,
+        rowsConsistent: cycle.rowsConsistent,
+        discardedReason: cycle.discardedReason,
+        calls: cycle.calls.map((call) => ({
+          kind: call.kind, view: call.view, startedAt: call.startedAt,
+          fetchStartedAt: call.fetchStartedAt, endedAt: call.endedAt,
+          durationMs: call.durationMs, barrierWaitMs: call.barrierWaitMs,
+          revision: call.revision, counts: call.counts,
+          rows: call.rows,
+        })),
+      });
+      const clockCalibration = await measureDbNodeClockCalibration(f.db);
       recordEvidence('continuous-hook', {
         initialRevision: initial.json().data.revision,
         finalRevision,
-        writes: writes.length,
+        clockCalibration,
+        writes: writes.map((write) => {
+          const currentFrame = currentWs.frames.find((frame) =>
+            frame.type === 'code.attention.changed' && frame.payload?.revision === write.revision);
+          const coveringLegacy = legacyReceived.find((frame) => BigInt(frame.revision) >= BigInt(write.revision)) ?? null;
+          return {
+            ...write,
+            currentFrameReceivedAt: currentFrame?.receivedAt ?? null,
+            currentPublicationMs: currentFrame ? currentFrame.receivedAt - write.startedAt : null,
+            legacyCheckpointCovering: coveringLegacy ? {
+              revision: coveringLegacy.revision,
+              receivedAt: coveringLegacy.receivedAt,
+              publishedAt: coveringLegacy.publishedAt ?? null,
+              publishToReceiveMs: coveringLegacy.publishToReceiveMs ?? null,
+              committedAt: coveringLegacy.checkpointCommittedAt ?? null,
+              observedSourceVersion: coveringLegacy.checkpointObservedSourceVersion ?? null,
+            } : null,
+          };
+        }),
         currentMaxFromRequestStartMs: Math.max(...currentPublication),
-        legacyFrameRevisions: legacyFrames.map((frame) => frame.payload?.revision),
+        legacyFrames: legacyReceived,
         legacyFrameSpacingsMs: spacings,
+        overlap,
+        cycles: cycles.map(serializeCycle),
         hookRenderedRevision: rendered.summary.revision,
         hookCounts: rendered.summary.counts,
         hookApiCalls: apiCalls,
+        budgetViolations: positiveViolations,
+        budgetThresholdsMs: {
+          frontendMerge: 250, publishIncludingOutboxAndWs: 800, legacyPublishToReceive: 250,
+          legacyFourGet: 800, fetchRound: 1_400, finalPresentation: 500,
+          clockUncertaintyReserve: 650, legacyCheckpointInterval: ATTENTION_LEGACY_CHECKPOINT_INTERVAL_MS,
+        },
+        clock: 'Date.now() shared process clock; DB clock_timestamp offset calibrated in clockCalibration; 650ms is contract error reserve not stacked per sub-budget',
+        renderCount: renders.length,
       });
-      await rtl.act(async () => { harness.unmount(); });
+
+      // 负例一：故意迟到（注入 900ms 服务延迟）必须被同一取数/呈现预算断言识别。
+      const lateCycleStartIndex = cycles.length;
+      injectedDelayMs = 900;
+      await performWrite('negative-late', `${attentionUrl}/preferences`, { quiet: true });
+      await vi.waitFor(() => {
+        expect(cycles.slice(lateCycleStartIndex).some((cycle) => cycle.endedAt !== null
+          && (cycle.effectiveFetchDurationMs ?? 0) > 800)).toBe(true);
+      }, { timeout: 12000, interval: 50 });
+      injectedDelayMs = 0;
+      attributeAdoptions();
+      const lateCycles = cycles.slice(lateCycleStartIndex);
+      const lateViolations = collectContinuousViolations({
+        writes: writes.filter((write) => write.label === 'negative-late'),
+        currentFrames: currentWs.frames,
+        legacyFrames: legacyReceived,
+        cycles: lateCycles,
+        requireOverlap: false,
+      });
+      expect(lateViolations.some((violation) => violation.startsWith('legacy-four-get-budget:')
+        || violation.startsWith('fetch-round-budget:'))).toBe(true);
+      recordEvidence('continuous-hook-negative-late', {
+        injectedDelayMs: 900,
+        lateCycles: lateCycles.map(serializeCycle),
+        violations: lateViolations,
+        detected: true,
+      });
+
+      // 负例二：故意错版（两轮重试各返回一次错版本）必须被同版断言识别，且界面从不采用混版快照。
+      const wrongCycleStartIndex = cycles.length;
+      wrongVersionCalls = 2;
+      await performWrite('negative-wrong-version', `${attentionUrl}/preferences`, { quiet: false });
+      await vi.waitFor(() => {
+        expect(cycles.slice(wrongCycleStartIndex).some((cycle) => cycle.endedAt !== null
+          && cycle.sameRevision === false)).toBe(true);
+      }, { timeout: 12000, interval: 50 });
+      wrongVersionCalls = 0;
+      attributeAdoptions();
+      const wrongCycles = cycles.slice(wrongCycleStartIndex);
+      const wrongViolations = collectContinuousViolations({
+        writes: writes.filter((write) => write.label === 'negative-wrong-version'),
+        currentFrames: currentWs.frames,
+        legacyFrames: legacyReceived,
+        cycles: wrongCycles,
+        requireOverlap: false,
+      });
+      expect(wrongViolations.some((violation) => violation.startsWith('mixed-version-response:'))).toBe(true);
+      for (const render of renders) {
+        if (!render.summaryRevision || !render.pageRevisions) continue;
+        expect(Object.values(render.pageRevisions).every((value) => value === render.summaryRevision)).toBe(true);
+      }
+      recordEvidence('continuous-hook-negative-wrong-version', {
+        injectedWrongVersionCalls: 2,
+        wrongCycles: wrongCycles.map(serializeCycle),
+        violations: wrongViolations,
+        detected: true,
+        mixedVersionEverRendered: false,
+      });
+
+      await rtl.act(async () => { root.unmount(); });
     } finally {
       for (const [key, descriptor] of Object.entries(savedDescriptors)) {
         if (descriptor) Object.defineProperty(globalThis, key, descriptor);
@@ -2057,7 +2699,7 @@ it('S21 真实旧 Hook 跨节拍连续更新：事务到发布、最高版本合
       }
     }
   });
-}, 180_000);
+}, 240_000);
 
 it.runIf(usesPostgres)(
   'S21 隔离 PG16.13 真实 pg_dump/pg_restore 原生恢复成功：持久代推进、派生清空、重启保持同代、同代重连与旧登录反重放',
@@ -2410,7 +3052,7 @@ it.runIf(usesPostgres)(
 );
 
 it.runIf(usesPostgres)(
-  'S21 真实 ClientHub 两序权限代屏障：撤权先提交只发空 ID 全量失效，合法交接先于撤权提交可正常送帧',
+  'S21 真实 ClientHub 权限代两序屏障：撤权先提交只发空 ID 全量失效，未决撤权阻塞交接并失败补偿',
   async () => {
     // 序 (a)：真实事件形成并入 ClientHub 发送队列后，撤权先提交，再交接。
     await withCompatFixture(async (f) => {
@@ -2522,7 +3164,8 @@ it.runIf(usesPostgres)(
         if (!released) hold.release();
       }
     });
-    // 序 (b)：合法交接先于撤权提交，当前代连接可正常收到旧 ID 帧。
+    // 序 (b)：撤权事务已持有权限代行锁但未提交时，发送事务等待行锁并 fail closed 补偿（不抢先发旧 ID）；
+    // 撤权先于实际交接成立，回滚后可重连取得权威状态并恢复投递。
     await withCompatFixture(async (f) => {
       const { sessionId } = await f.seedSession();
       const approval = await f.seedApproval(sessionId, '90 seconds');
@@ -2538,15 +3181,525 @@ it.runIf(usesPostgres)(
                 valid_until = clock_timestamp() + INTERVAL '10 seconds'
           WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epoch.dataEpoch]
       );
+      const starts = { current: currentWs.frames.length, legacy: legacyWs.frames.length };
       const blocker = new pg.Client({ connectionString: f.databaseUrl });
       await blocker.connect();
-      let committed = false;
+      let rolledBack = false;
       try {
         await blocker.query('BEGIN');
         await blocker.query(
           'UPDATE code_attention_permission_state SET generation = generation + 1, updated_at = NOW() WHERE singleton'
         );
-        // 撤权事务尚未提交：真实写事务与发送交接读取到的仍为当前代。
+        // 撤权事务尚未提交但已持行锁：发送事务不能越过未决撤权交付旧 ID，等待超时后按既有策略补偿关闭连接。
+        let currentClose: { code: number; reason: string } | undefined;
+        const currentClosed = new Promise<void>((resolve) => {
+          currentWs.ws.once('close', (code, reason) => {
+            currentClose = { code, reason: reason.toString() };
+            resolve();
+          });
+        });
+        const ignore = await f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [approval.eventId],
+        }, f.ownerToken);
+        expect(ignore.statusCode, ignore.body).toBe(200);
+        const revision = ignore.json().data.revision as string;
+        await currentClosed;
+        expect(currentClose).toEqual({ code: 1011, reason: 'ATTENTION_DELIVERY_FAILED' });
+        const framesDuringBlock = [
+          ...currentWs.frames.slice(starts.current), ...legacyWs.frames.slice(starts.legacy),
+        ].filter((frame) => frame.type.startsWith('code.attention.'));
+        expect(framesDuringBlock).toEqual([]);
+        expect(JSON.stringify(framesDuringBlock)).not.toContain(approval.eventId);
+        await blocker.query('ROLLBACK');
+        rolledBack = true;
+        // 旧端检查点固定窗口到期后按权威事实重建；投递失败时不伪造已发布检查点。
+        await f.db.query(
+          `UPDATE code_attention_legacy_checkpoints SET valid_until = clock_timestamp()
+            WHERE owner_user_id = $1`, [f.ownerId]
+        );
+        const reconnected = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+        const refetched = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
+        expect(refetched.statusCode, refetched.body).toBe(200);
+        expect(refetched.json().data.revision).toBe(revision);
+        const nextChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+        expect(nextChange.statusCode, nextChange.body).toBe(200);
+        const nextRevision = nextChange.json().data.revision as string;
+        const nextFrame = await waitForFrame(reconnected.frames, (frame) =>
+          frame.type === 'code.attention.changed' && frame.payload?.revision === nextRevision, 5000);
+        expect(nextFrame.payload?.affectedIds).toEqual([]);
+        recordEvidence('clienthub-permission-barrier-b', {
+          revision, blockedClose: currentClose, framesDuringBlock: 0,
+          rolledBack: true, refetchedRevision: refetched.json().data.revision,
+          nextRevision, nextFrameRevision: nextFrame.payload?.revision,
+        });
+      } finally {
+        if (!rolledBack) await blocker.query('ROLLBACK').catch(() => {});
+        await blocker.end().catch(() => {});
+      }
+    });
+  },
+  180_000
+);
+
+it.runIf(usesPostgres)(
+  'S21 真实 PG16.13 ClientHub 事务行锁最终授权屏障：撤权/吊销先提交零旧 ID、锁内交接先于撤权提交、旧端检查点与失败补偿',
+  async () => {
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const makeGate = () => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => { release = resolve; });
+      return { promise, release };
+    };
+    const setupAudience = async (f: CompatFixture) => {
+      const { projectId, sessionId } = await f.seedSession();
+      const approval = await f.seedApproval(sessionId, '90 seconds');
+      const legacyWs = await f.connectWs();
+      const currentWs = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      const invite = await f.request('POST', '/api/v1/family/invites', { maxUses: 5 }, f.ownerToken);
+      expect(invite.statusCode, invite.body).toBe(201);
+      const joined = await f.request('POST', '/api/v1/auth/join-invite', {
+        username: `compat_b_${randomUUID().slice(0, 8)}`, displayName: 'Family',
+        password: `Test-Fam-${randomUUID()}`, inviteCode: invite.json().data.code,
+      });
+      expect(joined.statusCode, joined.body).toBe(201);
+      const familyWs = await f.connectWs(joined.json().data.accessToken as string);
+      const loginB = await f.request('POST', '/api/v1/auth/login', {
+        username: f.ownerUsername, password: f.ownerPassword,
+      });
+      expect(loginB.statusCode, loginB.body).toBe(200);
+      const tokenB = loginB.json().data.accessToken as string;
+      const meB = await f.request('GET', '/api/v1/auth/me', undefined, tokenB);
+      expect(meB.statusCode, meB.body).toBe(200);
+      const revokedSid = meB.json().data.sid as string;
+      const revokedWs = await f.connectWs(tokenB);
+      await f.db.query('UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1', [revokedSid]);
+      const [tvRow] = await f.db.query<{ token_version: number }>(
+        'SELECT token_version FROM users WHERE id = $1', [f.ownerId]
+      );
+      const noSidToken = signAccessToken({ sub: f.ownerId, role: 'owner', tv: tvRow!.token_version }, f.jwtSecret);
+      const noSidWs = await f.connectWs(noSidToken);
+      return { projectId, sessionId, approval, legacyWs, currentWs, familyWs, revokedWs, noSidWs, revokedSid };
+    };
+    type Audience = Awaited<ReturnType<typeof setupAudience>>;
+    const startsOf = (s: Audience) => ({
+      current: s.currentWs.frames.length, legacy: s.legacyWs.frames.length,
+      family: s.familyWs.frames.length, revoked: s.revokedWs.frames.length, noSid: s.noSidWs.frames.length,
+    });
+    const slicesOf = (s: Audience, starts: ReturnType<typeof startsOf>) => ({
+      current: s.currentWs.frames.slice(starts.current), legacy: s.legacyWs.frames.slice(starts.legacy),
+      family: s.familyWs.frames.slice(starts.family), revoked: s.revokedWs.frames.slice(starts.revoked),
+      noSid: s.noSidWs.frames.slice(starts.noSid),
+    });
+    const allAttention = (slices: ReturnType<typeof slicesOf>) =>
+      [...slices.current, ...slices.legacy, ...slices.family, ...slices.revoked, ...slices.noSid]
+        .filter((frame) => frame.type.startsWith('code.attention.'));
+    const resetBeat = async (f: CompatFixture, dataEpoch: string) => {
+      await f.db.query(
+        `UPDATE code_attention_legacy_checkpoints
+            SET published_at = clock_timestamp() - INTERVAL '3 seconds',
+                valid_until = clock_timestamp() + INTERVAL '10 seconds'
+          WHERE owner_user_id = $1 AND data_epoch = $2::uuid`,
+        [f.ownerId, dataEpoch]
+      );
+    };
+    const instrumentDeliveryTx = (f: CompatFixture) => {
+      const db = f.db as any;
+      const originalWithTransaction = db.withTransaction.bind(db);
+      const state = {
+        pauseBeforeLock: false,
+        pauseAfterGate: false,
+        senderPid: null as number | null,
+        txSettledAt: null as number | null,
+        gateReadAt: null as number | null,
+        beforeLockEntered: null as null | (() => void),
+        beforeLockRelease: null as null | Promise<void>,
+        afterGateEntered: null as null | (() => void),
+        afterGateRelease: null as null | Promise<void>,
+      };
+      const spy = vi.spyOn(db, 'withTransaction').mockImplementation((async (fn: any) => {
+        let matched = false;
+        try {
+          return await originalWithTransaction(async (tx: any) => {
+            const originalTxQuery = tx.query.bind(tx);
+            const wrappedTx = {
+              ...tx,
+              query: async (sqlText: string, params?: unknown[]) => {
+                const isLock = sqlText.includes('backup_restore_data_epoch WHERE singleton FOR SHARE');
+                const isGate = sqlText.includes("FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'")
+                  && sqlText.includes('active_session_ids');
+                if (!isLock && !isGate) return originalTxQuery(sqlText, params);
+                matched = true;
+                if (state.senderPid === null) {
+                  const pidRows = await originalTxQuery('SELECT pg_backend_pid()::int AS pid');
+                  state.senderPid = Number((pidRows as any[])[0]?.pid);
+                }
+                if (isLock && state.pauseBeforeLock) {
+                  state.pauseBeforeLock = false;
+                  state.beforeLockEntered?.();
+                  if (state.beforeLockRelease) await state.beforeLockRelease;
+                }
+                const result = await originalTxQuery(sqlText, params);
+                if (isGate) {
+                  state.gateReadAt = Date.now();
+                  if (state.pauseAfterGate) {
+                    state.pauseAfterGate = false;
+                    state.afterGateEntered?.();
+                    if (state.afterGateRelease) await state.afterGateRelease;
+                  }
+                }
+                return result;
+              },
+            };
+            return fn(wrappedTx);
+          });
+        } finally {
+          if (matched) state.txSettledAt = Date.now();
+        }
+      }) as any);
+      return { state, restore: () => { spy.mockRestore(); } };
+    };
+    const wrapOwnerSocketSends = (f: CompatFixture) => {
+      const hub = f.bundle.clientHub as unknown as { connections: Set<any> };
+      const events: Array<{
+        at: number; revision: string; affectedIds: string[]; refetchAll: boolean; attentionProtocol: boolean;
+      }> = [];
+      const originals = new Map<any, any>();
+      for (const entry of hub.connections) {
+        if (entry.userId !== f.ownerId || entry.role !== 'owner') continue;
+        if (!entry.sid) continue;
+        const socket = entry.socket;
+        if (originals.has(socket)) continue;
+        const original = socket.send.bind(socket);
+        originals.set(socket, original);
+        socket.send = (data: any, ...args: any[]) => {
+          try {
+            const parsed = JSON.parse(typeof data === 'string' ? data : String(data));
+            if (parsed?.type === 'code.attention.changed') {
+              events.push({
+                at: Date.now(), revision: String(parsed.payload?.revision ?? ''),
+                affectedIds: Array.isArray(parsed.payload?.affectedIds) ? parsed.payload.affectedIds : [],
+                refetchAll: Boolean(parsed.payload?.refetchAll),
+                attentionProtocol: Boolean(entry.attentionProtocol),
+              });
+            }
+          } catch { /* 非 JSON 帧忽略 */ }
+          return original(data, ...args);
+        };
+      }
+      return { events, restore: () => { for (const [socket, original] of originals) socket.send = original; } };
+    };
+
+    // A. 撤权 / SID 吊销在最终锁前提交：锁内复核必须看到新代或失效登录。
+    for (const scenario of ['permission-before-lock', 'sid-before-lock'] as const) {
+      await withCompatFixture(async (f) => {
+        const s = await setupAudience(f);
+        await f.markLegacy();
+        const initial = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken);
+        expect(initial.statusCode, initial.body).toBe(200);
+        const epoch = await f.currentEpoch();
+        await resetBeat(f, epoch.dataEpoch);
+        const starts = startsOf(s);
+        const direct = new pg.Client({ connectionString: f.databaseUrl });
+        await direct.connect();
+        const instrument = instrumentDeliveryTx(f);
+        const entered = makeGate();
+        instrument.state.beforeLockEntered = entered.release;
+        instrument.state.pauseBeforeLock = true;
+        const releaseGate = makeGate();
+        instrument.state.beforeLockRelease = releaseGate.promise;
+        let released = false;
+        try {
+          const ignore = await f.request('PATCH', `${attentionUrl}/events`, {
+            action: 'ignore', ids: [s.approval.eventId],
+          }, f.ownerToken);
+          expect(ignore.statusCode, ignore.body).toBe(200);
+          const eventRevision = ignore.json().data.revision as string;
+          await Promise.race([
+            entered.promise,
+            new Promise<never>((_, reject) => setTimeout(
+              () => reject(new Error(`最终锁前屏障未命中: ${scenario}`)), 5000
+            )),
+          ]);
+          if (scenario === 'permission-before-lock') {
+            await direct.query(
+              `UPDATE code_attention_permission_state
+                  SET generation = generation + 1, updated_at = NOW() WHERE singleton`
+            );
+          } else {
+            await direct.query('UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1', [f.ownerSid]);
+          }
+          const revokedAt = Date.now();
+          released = true;
+          releaseGate.release();
+          if (scenario === 'permission-before-lock') {
+            const currentFrame = await waitForFrame(s.currentWs.frames, (frame) =>
+              frame.type === 'code.attention.changed' && frame.payload?.revision === eventRevision, 5000);
+            expect(currentFrame.payload?.affectedIds).toEqual([]);
+            expect(currentFrame.payload?.refetchAll).toBe(true);
+            expect(currentFrame.payload?.dataEpoch).toBe(epoch.dataEpoch);
+            const legacyFrame = await waitForFrame(s.legacyWs.frames, (frame) =>
+              frame.type === 'code.attention.changed' && String(frame.payload?.revision) === eventRevision, 8000);
+            expect(legacyFrame.payload?.affectedIds).toEqual([]);
+            expect(legacyFrame.payload?.refetchAll).toBe(true);
+            expect(legacyParserProof(legacyFrame)).not.toBeNull();
+            const slices = slicesOf(s, starts);
+            expect(JSON.stringify(slices)).not.toContain(s.approval.eventId);
+            expect([...slices.family, ...slices.revoked, ...slices.noSid]
+              .filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+            recordEvidence(`clienthub-lock-${scenario}`, evidenceCalibration({
+              scenario, eventRevision, revokedAt, permissionAfterCommit: true,
+              currentPayload: currentFrame.payload, legacyPayload: legacyFrame.payload,
+              oldIdOutbound: 0, transport: 'real-loopback-WebSocket', database: 'postgres',
+              senderPid: instrument.state.senderPid,
+            }));
+          } else {
+            await vi.waitFor(async () => {
+              const [row] = (await direct.query<{ revision: string }>(
+                `SELECT revision::text AS revision FROM code_attention_legacy_checkpoints
+                  WHERE owner_user_id = $1 AND data_epoch = $2::uuid`, [f.ownerId, epoch.dataEpoch]
+              )).rows;
+              expect(row?.revision).toBeTruthy();
+              expect(BigInt(row!.revision)).toBeGreaterThanOrEqual(BigInt(eventRevision));
+            }, { timeout: 8000, interval: 100 });
+            await sleep(150);
+            const slices = slicesOf(s, starts);
+            expect(allAttention(slices)).toEqual([]);
+            expect(JSON.stringify(slices)).not.toContain(s.approval.eventId);
+            recordEvidence(`clienthub-lock-${scenario}`, evidenceCalibration({
+              scenario, eventRevision, revokedAt, sidRevoked: f.ownerSid,
+              attentionFramesAfterRevoke: 0, oldIdOutbound: 0,
+              transport: 'real-loopback-WebSocket', database: 'postgres',
+              senderPid: instrument.state.senderPid,
+            }));
+          }
+        } finally {
+          if (!released) releaseGate.release();
+          instrument.restore();
+          await direct.end().catch(() => {});
+        }
+      });
+    }
+
+    // B. 数据代切换在最终锁前提交：所有旧代连接零相关帧。
+    await withCompatFixture(async (f) => {
+      const s = await setupAudience(f);
+      await f.markLegacy();
+      const initial = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken);
+      expect(initial.statusCode, initial.body).toBe(200);
+      const epoch = await f.currentEpoch();
+      const starts = startsOf(s);
+      const direct = new pg.Client({ connectionString: f.databaseUrl });
+      await direct.connect();
+      const instrument = instrumentDeliveryTx(f);
+      const entered = makeGate();
+      instrument.state.beforeLockEntered = entered.release;
+      instrument.state.pauseBeforeLock = true;
+      const releaseGate = makeGate();
+      instrument.state.beforeLockRelease = releaseGate.promise;
+      let released = false;
+      try {
+        const ignore = await f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [s.approval.eventId],
+        }, f.ownerToken);
+        expect(ignore.statusCode, ignore.body).toBe(200);
+        const eventRevision = ignore.json().data.revision as string;
+        await Promise.race([
+          entered.promise,
+          new Promise<never>((_, reject) => setTimeout(
+            () => reject(new Error('旧代切换屏障未命中')), 5000
+          )),
+        ]);
+        const nextEpoch = randomUUID();
+        await direct.query(
+          `UPDATE backup_restore_data_epoch
+              SET data_epoch = $1::uuid, generation = generation + 1, updated_at = NOW() WHERE singleton`,
+          [nextEpoch]
+        );
+        released = true;
+        releaseGate.release();
+        await sleep(350);
+        const slices = slicesOf(s, starts);
+        expect(allAttention(slices)).toEqual([]);
+        expect(JSON.stringify(slices)).not.toContain(s.approval.eventId);
+        recordEvidence('clienthub-lock-epoch-before-lock', evidenceCalibration({
+          scenario: 'epoch-before-lock', eventRevision, previousEpoch: epoch.dataEpoch, nextEpoch,
+          attentionFramesAfterEpochChange: 0, transport: 'real-loopback-WebSocket', database: 'postgres',
+          senderPid: instrument.state.senderPid,
+        }));
+      } finally {
+        if (!released) releaseGate.release();
+        instrument.restore();
+        await direct.end().catch(() => {});
+      }
+    });
+
+    // C. 锁齐最终复核后 send 前暂停：独立连接发起撤权/吊销被 FOR SHARE 阻塞（pg_blocking_pids），
+    // 放行后证明 socket.send 先于撤权提交，持锁时间与撤权延迟均有原始值。
+    for (const scenario of ['permission', 'sid'] as const) {
+      await withCompatFixture(async (f) => {
+        const s = await setupAudience(f);
+        await f.markLegacy();
+        const initial = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken);
+        expect(initial.statusCode, initial.body).toBe(200);
+        const epoch = await f.currentEpoch();
+        await resetBeat(f, epoch.dataEpoch);
+        const starts = startsOf(s);
+        const socketEvents = wrapOwnerSocketSends(f);
+        const direct = new pg.Client({ connectionString: f.databaseUrl });
+        const observer = new pg.Client({ connectionString: f.databaseUrl });
+        await direct.connect();
+        await observer.connect();
+        const instrument = instrumentDeliveryTx(f);
+        const entered = makeGate();
+        instrument.state.afterGateEntered = entered.release;
+        instrument.state.pauseAfterGate = true;
+        const releaseGate = makeGate();
+        instrument.state.afterGateRelease = releaseGate.promise;
+        let released = false;
+        let directInTx = false;
+        try {
+          const ignore = await f.request('PATCH', `${attentionUrl}/events`, {
+            action: 'ignore', ids: [s.approval.eventId],
+          }, f.ownerToken);
+          expect(ignore.statusCode, ignore.body).toBe(200);
+          const eventRevision = ignore.json().data.revision as string;
+          await Promise.race([
+            entered.promise,
+            new Promise<never>((_, reject) => setTimeout(
+              () => reject(new Error(`锁内最终复核后屏障未命中: ${scenario}`)), 5000
+            )),
+          ]);
+          const senderPid = instrument.state.senderPid!;
+          expect(senderPid).toBeTruthy();
+          const gateReadAt = instrument.state.gateReadAt!;
+          const pauseStartedAt = Date.now();
+          expect(socketEvents.events.filter((event) => event.revision === eventRevision)).toEqual([]);
+          await direct.query('BEGIN');
+          directInTx = true;
+          const [revokePidRow] = (await direct.query<{ pid: number }>('SELECT pg_backend_pid()::int AS pid')).rows;
+          const revokePid = Number(revokePidRow!.pid);
+          const revokeStartedAt = Date.now();
+          const revokeUpdate = scenario === 'permission'
+            ? direct.query(
+              `UPDATE code_attention_permission_state
+                  SET generation = generation + 1, updated_at = NOW() WHERE singleton`
+            )
+            : direct.query('UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1', [f.ownerSid]);
+          let updateSettled = false;
+          void revokeUpdate.then(() => { updateSettled = true; }, () => { updateSettled = true; });
+          const blockingSamples: Array<{ at: number; pids: number[] }> = [];
+          let blockedBySender = false;
+          const blockDeadline = Date.now() + 3000;
+          while (Date.now() < blockDeadline) {
+            const [row] = (await observer.query<{ pids: number[] }>(
+              'SELECT pg_blocking_pids($1::int) AS pids', [revokePid]
+            )).rows;
+            const pids = (row?.pids ?? []).map(Number);
+            blockingSamples.push({ at: Date.now(), pids });
+            if (pids.includes(senderPid)) { blockedBySender = true; break; }
+            await sleep(10);
+          }
+          expect(blockedBySender, `pg_blocking_pids 未包含持锁发送事务 ${senderPid}`).toBe(true);
+          expect(updateSettled).toBe(false);
+          const blockedObservedAt = Date.now();
+          releaseGate.release();
+          released = true;
+          const sendDeadline = Date.now() + 5000;
+          while (Date.now() < sendDeadline
+            && !socketEvents.events.some((event) => event.revision === eventRevision)) {
+            await sleep(5);
+          }
+          const sendEvent = socketEvents.events.find((event) => event.revision === eventRevision);
+          expect(sendEvent, '未观察到实际 socket.send 交接').toBeDefined();
+          expect(sendEvent!.affectedIds).toEqual([s.approval.eventId]);
+          expect(sendEvent!.refetchAll).toBe(false);
+          await revokeUpdate;
+          await direct.query('COMMIT');
+          directInTx = false;
+          const revokeCommittedAt = Date.now();
+          await vi.waitFor(() => {
+            expect(instrument.state.txSettledAt).toBeTruthy();
+          }, { timeout: 3000, interval: 10 });
+          const txSettledAt = instrument.state.txSettledAt!;
+          expect(sendEvent!.at).toBeLessThanOrEqual(txSettledAt + 5);
+          expect(txSettledAt).toBeLessThanOrEqual(revokeCommittedAt + 5);
+          const [afterRow] = (await observer.query<{ pids: number[] }>(
+            'SELECT pg_blocking_pids($1::int) AS pids', [revokePid]
+          )).rows;
+          expect(afterRow?.pids ?? []).toEqual([]);
+          if (scenario === 'permission') {
+            const currentFrame = await waitForFrame(s.currentWs.frames, (frame) =>
+              frame.type === 'code.attention.changed' && frame.payload?.revision === eventRevision, 5000);
+            expect(currentFrame.payload?.affectedIds).toEqual([s.approval.eventId]);
+            expect(currentFrame.payload?.refetchAll).toBe(false);
+            // 撤权提交后兼容检查点发布按当前权限代只发空 ID 全量失效。
+            const legacyFrame = await waitForFrame(s.legacyWs.frames, (frame) =>
+              frame.type === 'code.attention.changed' && String(frame.payload?.revision) === eventRevision, 8000);
+            expect(legacyFrame.payload?.affectedIds).toEqual([]);
+            expect(legacyFrame.payload?.refetchAll).toBe(true);
+            expect(legacyParserProof(legacyFrame)).not.toBeNull();
+            const slices = slicesOf(s, starts);
+            expect(JSON.stringify(slices)).toContain(s.approval.eventId);
+            expect([...slices.family, ...slices.revoked, ...slices.noSid]
+              .filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+            expect(JSON.stringify([...slices.family, ...slices.revoked, ...slices.noSid]))
+              .not.toContain(s.approval.eventId);
+          } else {
+            const legacyAttention = s.legacyWs.frames.slice(starts.legacy)
+              .filter((frame) => frame.type.startsWith('code.attention.'));
+            expect(legacyAttention).toEqual([]);
+            const slices = slicesOf(s, starts);
+            expect([...slices.family, ...slices.revoked, ...slices.noSid]
+              .filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+          }
+          const pendingLegacyFrame = scenario === 'sid' ? null : undefined;
+          recordEvidence(`clienthub-lock-order-${scenario}`, evidenceCalibration({
+            scenario, eventRevision, senderPid, revokePid,
+            gateReadAt, pauseStartedAt, blockedObservedAt, revokeStartedAt,
+            sendCalledAt: sendEvent!.at, txSettledAt, revokeCommittedAt,
+            lockHoldMs: txSettledAt - gateReadAt,
+            revokeBlockedMs: blockedObservedAt - revokeStartedAt,
+            sendBeforeRevokeCommitMs: revokeCommittedAt - sendEvent!.at,
+            blockingSamples, afterBlockingPids: afterRow?.pids ?? [],
+            sentPayload: {
+              revision: sendEvent!.revision, affectedIds: sendEvent!.affectedIds,
+              refetchAll: sendEvent!.refetchAll,
+            },
+            transport: 'real-loopback-WebSocket', database: 'postgres',
+            pendingLegacyFrame,
+          }));
+        } finally {
+          if (!released) releaseGate.release();
+          if (directInTx) await direct.query('ROLLBACK').catch(() => {});
+          instrument.restore();
+          socketEvents.restore();
+          await observer.end().catch(() => {});
+          await direct.end().catch(() => {});
+        }
+      });
+    }
+
+    // D. 旧端检查点发布出口同样在锁内最终复核并同步 send：锁齐后撤权提交被阻塞，放行后旧帧先交接。
+    await withCompatFixture(async (f) => {
+      const { sessionId } = await f.seedSession();
+      const approval = await f.seedApproval(sessionId, '90 seconds');
+      const legacyWs = await f.connectWs();
+      const currentWs = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      await f.markLegacy();
+      const initial = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken);
+      expect(initial.statusCode, initial.body).toBe(200);
+      const epoch = await f.currentEpoch();
+      await resetBeat(f, epoch.dataEpoch);
+      const socketEvents = wrapOwnerSocketSends(f);
+      const direct = new pg.Client({ connectionString: f.databaseUrl });
+      const observer = new pg.Client({ connectionString: f.databaseUrl });
+      await direct.connect();
+      await observer.connect();
+      const instrument = instrumentDeliveryTx(f);
+      let released = false;
+      let directInTx = false;
+      const releaseGate = makeGate();
+      try {
         const ignore = await f.request('PATCH', `${attentionUrl}/events`, {
           action: 'ignore', ids: [approval.eventId],
         }, f.ownerToken);
@@ -2555,27 +3708,154 @@ it.runIf(usesPostgres)(
         const currentFrame = await waitForFrame(currentWs.frames, (frame) =>
           frame.type === 'code.attention.changed' && frame.payload?.revision === revision, 5000);
         expect(currentFrame.payload?.affectedIds).toEqual([approval.eventId]);
-        expect(currentFrame.payload?.refetchAll).toBe(false);
+        // 当前协议交接已完成；旧端检查点发布在 1.5 秒节拍后进入自身锁定事务。
+        instrument.state.senderPid = null;
+        instrument.state.txSettledAt = null;
+        const entered = makeGate();
+        instrument.state.afterGateEntered = entered.release;
+        instrument.state.pauseAfterGate = true;
+        instrument.state.afterGateRelease = releaseGate.promise;
+        await Promise.race([
+          entered.promise,
+          new Promise<never>((_, reject) => setTimeout(
+            () => reject(new Error('旧端检查点锁内最终复核屏障未命中')), 8000
+          )),
+        ]);
+        const senderPid = instrument.state.senderPid!;
+        expect(senderPid).toBeTruthy();
+        const gateReadAt = instrument.state.gateReadAt!;
+        await direct.query('BEGIN');
+        directInTx = true;
+        const [revokePidRow] = (await direct.query<{ pid: number }>('SELECT pg_backend_pid()::int AS pid')).rows;
+        const revokePid = Number(revokePidRow!.pid);
+        const revokeStartedAt = Date.now();
+        const revokeUpdate = direct.query(
+          `UPDATE code_attention_permission_state
+              SET generation = generation + 1, updated_at = NOW() WHERE singleton`
+        );
+        let updateSettled = false;
+        void revokeUpdate.then(() => { updateSettled = true; }, () => { updateSettled = true; });
+        const blockingSamples: Array<{ at: number; pids: number[] }> = [];
+        let blockedBySender = false;
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          const [row] = (await observer.query<{ pids: number[] }>(
+            'SELECT pg_blocking_pids($1::int) AS pids', [revokePid]
+          )).rows;
+          const pids = (row?.pids ?? []).map(Number);
+          blockingSamples.push({ at: Date.now(), pids });
+          if (pids.includes(senderPid)) { blockedBySender = true; break; }
+          await sleep(10);
+        }
+        expect(blockedBySender, `旧端检查点发送事务未被识别为阻塞者 ${senderPid}`).toBe(true);
+        expect(updateSettled).toBe(false);
+        expect(legacyWs.frames.filter((frame) => frame.type === 'code.attention.changed'
+          && frame.payload?.revision === revision)).toEqual([]);
+        const blockedObservedAt = Date.now();
+        releaseGate.release();
+        released = true;
         const legacyFrame = await waitForFrame(legacyWs.frames, (frame) =>
-          frame.type === 'code.attention.changed' && String(frame.payload?.revision) === revision, 8000);
+          frame.type === 'code.attention.changed' && String(frame.payload?.revision) === revision, 5000);
         expect(legacyFrame.payload?.affectedIds).toEqual([approval.eventId]);
         expect(legacyFrame.payload?.refetchAll).toBe(false);
         expect(legacyParserProof(legacyFrame)).not.toBeNull();
-        const frameBeforeCommit = legacyFrame.receivedAt;
-        await blocker.query('COMMIT');
-        committed = true;
-        expect(frameBeforeCommit).toBeLessThanOrEqual(Date.now());
-        recordEvidence('clienthub-permission-barrier-b', {
-          revision, frameBeforeCommit, committedAtMs: Date.now(),
-          currentPayload: currentFrame.payload, legacyPayload: legacyFrame.payload,
-        });
+        await revokeUpdate;
+        await direct.query('COMMIT');
+        directInTx = false;
+        const revokeCommittedAt = Date.now();
+        await vi.waitFor(() => {
+          expect(instrument.state.txSettledAt).toBeTruthy();
+        }, { timeout: 3000, interval: 10 });
+        const sendEvent = socketEvents.events.find((event) =>
+          event.revision === revision && !event.attentionProtocol);
+        expect(sendEvent).toBeDefined();
+        expect(sendEvent!.affectedIds).toEqual([approval.eventId]);
+        const txSettledAt = instrument.state.txSettledAt!;
+        expect(sendEvent!.at).toBeLessThanOrEqual(txSettledAt + 5);
+        expect(txSettledAt).toBeLessThanOrEqual(revokeCommittedAt + 5);
+        recordEvidence('clienthub-lock-order-legacy-checkpoint', evidenceCalibration({
+          scenario: 'legacy-checkpoint-permission', revision, senderPid, revokePid,
+          gateReadAt, revokeStartedAt, blockedObservedAt, sendCalledAt: sendEvent!.at,
+          txSettledAt, revokeCommittedAt,
+          lockHoldMs: txSettledAt - gateReadAt,
+          revokeBlockedMs: blockedObservedAt - revokeStartedAt,
+          sendBeforeRevokeCommitMs: revokeCommittedAt - sendEvent!.at,
+          blockingSamples, legacyPayload: legacyFrame.payload,
+          legacyParserValid: legacyParserProof(legacyFrame) !== null,
+          transport: 'real-loopback-WebSocket', database: 'postgres',
+        }));
       } finally {
-        if (!committed) await blocker.query('ROLLBACK').catch(() => {});
-        await blocker.end().catch(() => {});
+        if (!released) releaseGate.release();
+        if (directInTx) await direct.query('ROLLBACK').catch(() => {});
+        instrument.restore();
+        socketEvents.restore();
+        await observer.end().catch(() => {});
+        await direct.end().catch(() => {});
+      }
+    });
+
+    // E. 锁竞争超时/库错误 fail closed：外部事务持权限代行锁时投递有界等待后放弃并关闭主人连接 1011 补偿，
+    // 不发送旧 ID；释放后重连重取并恢复合法投递。
+    await withCompatFixture(async (f) => {
+      const { sessionId } = await f.seedSession();
+      const approval = await f.seedApproval(sessionId, '90 seconds');
+      const ownerWs = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      const direct = new pg.Client({ connectionString: f.databaseUrl });
+      await direct.connect();
+      let closedInfo: { code: number; reason: string } | undefined;
+      const closed = new Promise<void>((resolve) => {
+        ownerWs.ws.once('close', (code, reason) => {
+          closedInfo = { code, reason: reason.toString() };
+          resolve();
+        });
+      });
+      let inTx = false;
+      try {
+        await direct.query('BEGIN');
+        inTx = true;
+        await direct.query(
+          `UPDATE code_attention_permission_state
+              SET generation = generation + 1, updated_at = NOW() WHERE singleton`
+        );
+        const ignore = await f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [approval.eventId],
+        }, f.ownerToken);
+        expect(ignore.statusCode, ignore.body).toBe(200);
+        const eventRevision = ignore.json().data.revision as string;
+        await Promise.race([
+          closed,
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('锁超时未触发 1011 补偿关闭')), 8000)),
+        ]);
+        expect(closedInfo).toEqual({ code: 1011, reason: 'ATTENTION_DELIVERY_FAILED' });
+        expect(ownerWs.frames.filter((frame) => frame.type === 'code.attention.changed'
+          && (frame.payload?.revision === eventRevision || JSON.stringify(frame.payload).includes(approval.eventId))))
+          .toEqual([]);
+        await direct.query('ROLLBACK');
+        inTx = false;
+        const reconnected = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+        expect(reconnected.frames.some((frame) => frame.type === 'ws.connected')).toBe(true);
+        const refetched = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
+        expect(refetched.statusCode, refetched.body).toBe(200);
+        expect(refetched.json().data.revision).toBe(eventRevision);
+        const nextWrite = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+        expect(nextWrite.statusCode, nextWrite.body).toBe(200);
+        const nextRevision = nextWrite.json().data.revision as string;
+        const nextFrame = await waitForFrame(reconnected.frames, (frame) =>
+          frame.type === 'code.attention.changed' && frame.payload?.revision === nextRevision, 5000);
+        expect(nextFrame.payload?.affectedIds).toEqual([]);
+        recordEvidence('clienthub-lock-timeout-compensation', evidenceCalibration({
+          eventRevision, closeInfo: closedInfo, reconnected: true,
+          refetchedRevision: refetched.json().data.revision, nextRevision,
+          recoveredFrameRevision: nextFrame.payload?.revision,
+          oldIdOutbound: 0, transport: 'real-loopback-WebSocket', database: 'postgres',
+        }));
+      } finally {
+        if (inTx) await direct.query('ROLLBACK').catch(() => {});
+        await direct.end().catch(() => {});
       }
     });
   },
-  180_000
+  300_000
 );
 
 it('S21 访问批全量失效保留事务提交时点：积压跨节拍超 800ms 必须判超窗，不以重连或末尾四路同版掩盖', async () => {
@@ -2665,9 +3945,11 @@ it('S21 访问批全量失效保留事务提交时点：积压跨节拍超 800ms
       expect(reconnected.frames.some((frame) => frame.type === 'ws.connected')).toBe(true);
       const timely = !overWindow && legacyDelayMs <= 800;
       expect(timely).toBe(false);
+      const clockCalibration = await measureDbNodeClockCalibration(f.db);
       recordEvidence('visit-full-invalidation-delayed', {
         commitStartedAt, releaseAt, committedAt: checkpoint!.committed_at, revision,
         backlogMs: releaseAt - committedMs, legacyDelayMs, currentDelayMs, overWindow, timely,
+        clockCalibration,
         fourWayRevision: counts.json().data.revision, counts: counts.json().data.counts,
         reconnected: true, changedIds: readRes.json().data.changedIds,
       });

@@ -1804,6 +1804,165 @@ async function writeS20Observation(name: string, data: unknown): Promise<string 
   return target;
 }
 
+type SchedulerLockWaitObservation = {
+  pid: number;
+  waitEventType: string;
+  waitEvent: string;
+  state: string;
+  query: string;
+  queryStart: string;
+  queryAgeMs: number;
+  observedAt: string;
+  blockers: number[];
+};
+
+/** 等待真实调度器在 pg_stat_activity 中进入 code_attention_visits 行锁等待，并关联确切 blocker PID。 */
+async function waitForSchedulerLockWait(
+  client: pg.Client,
+  options: { timeoutMs?: number; expectedPid?: number | null } = {}
+): Promise<SchedulerLockWaitObservation | null> {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await client.query<{
+      pid: number; wait_event_type: string; wait_event: string; state: string;
+      query: string; query_start: string; query_age_ms: number; blockers: number[];
+    }>(
+      `SELECT pid, wait_event_type, wait_event, state, query, query_start::text AS query_start,
+              (EXTRACT(EPOCH FROM (clock_timestamp() - query_start)) * 1000)::float8 AS query_age_ms,
+              pg_blocking_pids(pid) AS blockers
+         FROM pg_stat_activity
+        WHERE datname = current_database() AND pid <> pg_backend_pid()
+          AND wait_event_type = 'Lock' AND state = 'active'
+          AND query ILIKE '%code_attention_visits%'
+          AND ($1::int IS NULL OR pid = $1::int)
+        ORDER BY query_start
+        LIMIT 1`,
+      [options.expectedPid ?? null]
+    );
+    const row = result.rows[0];
+    if (row) {
+      return {
+        pid: Number(row.pid), waitEventType: row.wait_event_type, waitEvent: row.wait_event,
+        state: row.state, query: row.query, queryStart: row.query_start,
+        queryAgeMs: Number(row.query_age_ms), observedAt: new Date().toISOString(),
+        blockers: (row.blockers ?? []).map(Number),
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return null;
+}
+
+/** 持锁期间等待该等待事务因 lock_timeout 退出（查询起止/等待事件变化），证明超时真实发生而非猜测。 */
+async function waitForLockWaitTimeout(
+  client: pg.Client, observation: SchedulerLockWaitObservation, timeoutMs = 3_000
+): Promise<{ timeoutObservedAt: string; estimatedWaitMs: number } | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await client.query<{
+      pid: number; wait_event_type: string | null; state: string; query_start: string;
+    }>(
+      `SELECT pid, wait_event_type, state, query_start::text AS query_start
+         FROM pg_stat_activity WHERE pid = $1`,
+      [observation.pid]
+    );
+    const row = result.rows[0];
+    const stillWaiting = Boolean(row && row.wait_event_type === 'Lock' && row.state === 'active'
+      && row.query_start === observation.queryStart);
+    if (!stillWaiting) {
+      return {
+        timeoutObservedAt: new Date().toISOString(),
+        estimatedWaitMs: Math.round(observation.queryAgeMs + (Date.now() - Date.parse(observation.observedAt))),
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return null;
+}
+
+/** 锁等待证据统一校验：必须同时有真实调度锁等待观测、blocker PID 关联与 lock_timeout 切片，负例必须识别。 */
+function validateLockWaitEvidence(
+  observation: SchedulerLockWaitObservation | null,
+  timeline: Array<any>,
+  visitId: string,
+  options: { expectedBlockerPid?: number | null; expectedSchedulerPid?: number | null } = {}
+): Array<any> {
+  const slices = timeline.filter((entry) => entry.visitId === visitId && entry.outcome === 'lock_timeout');
+  if (!observation) throw new Error('lock-wait-evidence: scheduler did not enter lock wait');
+  if (options.expectedSchedulerPid && observation.pid !== options.expectedSchedulerPid) {
+    throw new Error('lock-wait-evidence: scheduler pid mismatch');
+  }
+  if (options.expectedBlockerPid && !observation.blockers.includes(options.expectedBlockerPid)) {
+    throw new Error('lock-wait-evidence: blocker pid not correlated');
+  }
+  if (!slices.length) throw new Error('lock-wait-evidence: no lock_timeout slice recorded');
+  if (!slices.every((entry) => entry.rowsStored === 0 && entry.progressed === false)) {
+    throw new Error('lock-wait-evidence: timed-out slice wrote progress');
+  }
+  return slices;
+}
+
+/**
+ * 测试屏障：在真实调度领取事务的 registerClaim UPDATE 调用前暂停（不伪造 SQL/超时/结果），
+ * 便于测试先持目标行锁再释放调度，观察真实调度尝试与 lock_timeout；deadline 仅作失败退出。
+ */
+function createVisitClaimBarrier(f: VisitFixture) {
+  const db = f.db as any;
+  const originalWithTransaction = db.withTransaction.bind(db);
+  let match: ((sqlText: string, params?: unknown[]) => boolean) | null = null;
+  let enteredResolve: (() => void) | null = null;
+  let enteredPromise: Promise<void> | null = null;
+  let releasePromise: Promise<void> | null = null;
+  let releaseResolve: (() => void) | null = null;
+  let pausedInfo: { schedulerPid: number; visitId: string | null; sqlText: string; params: unknown[] } | null = null;
+  const spy = vi.spyOn(db, 'withTransaction').mockImplementation((async (fn: any) => originalWithTransaction(
+    async (tx: any) => {
+      const originalTxQuery = tx.query.bind(tx);
+      return fn({
+        ...tx,
+        query: async (sqlText: string, params?: unknown[]) => {
+          if (match && match(sqlText, params)) {
+            const currentMatch = match;
+            match = null;
+            const pidRows = await originalTxQuery('SELECT pg_backend_pid()::int AS pid');
+            pausedInfo = {
+              schedulerPid: Number((pidRows as any[])[0]?.pid),
+              visitId: typeof params?.[0] === 'string' ? params[0] : null,
+              sqlText, params: params ?? [],
+            };
+            enteredResolve?.();
+            if (releasePromise) await releasePromise;
+            void currentMatch;
+          }
+          return originalTxQuery(sqlText, params);
+        },
+      });
+    }
+  )) as any);
+  return {
+    spy,
+    arm(targetVisitId: string) {
+      enteredPromise = new Promise<void>((resolve) => { enteredResolve = resolve; });
+      releasePromise = new Promise<void>((resolve) => { releaseResolve = resolve; });
+      pausedInfo = null;
+      match = (sqlText, params) =>
+        sqlText.includes("SET queue_state = CASE WHEN queue_state = 'queued' THEN 'scanning'")
+        && params?.[0] === targetVisitId;
+    },
+    async waitEntered(timeoutMs = 10_000): Promise<boolean> {
+      if (!enteredPromise) return false;
+      return Promise.race([
+        enteredPromise.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
+      ]);
+    },
+    release() { releaseResolve?.(); },
+    info() { return pausedInfo; },
+    restore() { spy.mockRestore(); },
+  };
+}
+
 
 it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排队/前台独立份额/锁等待/等待不占连接/WAL/RSS/临时文件与计划采样', async () => {
   await withVisitFixture(async (f) => {
@@ -2172,32 +2331,192 @@ it.runIf(hasPostgres)('S20 隔离 PG16.13 并发与观测：两通道/活动+排
         [[visitA.visitId, visitB.visitId, visitC.visitId], visitA.visitId])).rows;
       expect(leftovers).toEqual({ refs: 0, candidates: 0, chunks: 0, committed: 1 });
 
-      // 锁等待：外部连接真实持有访问行锁，短工作片在 200ms 内超时释放通道并记录锁等待；源写不被阻塞。
-      const sessionD = await f.seedSession();
-      await seedPendingBulk(f, sessionD.sessionId, 4_000, 'approval');
-      const visitD = await createVisit(f.ownerToken, sessionD.sessionId);
+      // 锁等待确定性屏障：真实调度 claim 前用测试查询包装暂停，确认目标未完成；外部事务 FOR UPDATE 持目标行后再释放调度，
+      // 通过 pg_stat_activity / pg_blocking_pids 关联确切 blocker PID、目标访问与真实调度尝试，等真实 lock_timeout 并关联 timeline，
+      // 然后释放行锁验证进度恢复；不使用固定睡眠猜测竞争，锁持有期间不调用会受阻的 status API。
+      const claimBarrier = createVisitClaimBarrier(f);
       const lockSession = await f.seedSession();
-      await client.query('BEGIN');
-      await client.query('SELECT 1 FROM code_attention_visits WHERE visit_id = $1 FOR UPDATE', [visitD.visitId]);
-      const writeWhileLockedStarted = performance.now();
-      await f.createPending(lockSession.sessionId, 'approval', { offsetSeconds: 60 });
-      const writeWhileLockedMs = Math.round(performance.now() - writeWhileLockedStarted);
-      expect(writeWhileLockedMs).toBeLessThan(1_500);
-      // 隔离 Windows 主机上调度轮次可能间隔约 5s；延长持锁窗只为稳定覆盖一次真实锁等待，
-      // 断言仍要求实际出现 lock_timeout 且等待 ≥150ms，不放宽 S20 行为。
-      await sleep(2_500);
-      await client.query('ROLLBACK');
-      await waitDone(visitD.visitId, 'scan_done = TRUE');
-      const statusD = await f.request('POST', `${attentionUrl}/visits/status`, { visitId: visitD.visitId }, f.ownerToken);
-      expect(statusD.statusCode, statusD.body).toBe(200);
-      const queueD = statusD.json().data.queue;
-      const lockTimeoutSlices = (queueD.timeline as Array<any>).filter((entry) => entry.outcome === 'lock_timeout');
-      expect(lockTimeoutSlices.length).toBeGreaterThan(0);
-      expect(Math.max(...lockTimeoutSlices.map((entry) => Number(entry.lockWaitMs)))).toBeGreaterThanOrEqual(150);
-      expect(Number(queueD.lockWaitCount)).toBeGreaterThanOrEqual(1);
-      expect(Number(queueD.lockWaitMs)).toBeGreaterThanOrEqual(150);
-      const closedD = await f.request('POST', `${attentionUrl}/visits/close`, { visitId: visitD.visitId }, f.ownerToken);
-      expect(closedD.statusCode, closedD.body).toBe(200);
+      let clientInTx = false;
+      let writeWhileLockedMs = 0;
+      let lockTimeoutSlices: Array<any> = [];
+      let queueD: any = null;
+      try {
+        const sessionD = await f.seedSession();
+        await seedPendingBulk(f, sessionD.sessionId, 8_000, 'approval');
+        const visitD = await createVisit(f.ownerToken, sessionD.sessionId);
+        claimBarrier.arm(visitD.visitId);
+        expect(await claimBarrier.waitEntered(10_000), '真实调度 claim 未进入测试屏障').toBe(true);
+        const pausedInfo = claimBarrier.info()!;
+        expect(pausedInfo.visitId).toBe(visitD.visitId);
+        expect(pausedInfo.sqlText).toContain('SET queue_state = CASE WHEN queue_state');
+        const [beforeLockRow] = (await client.query<{
+          scan_done: boolean; scanned_count: string; refs: number; candidates: number;
+        }>(
+          `SELECT scan_done, scanned_count::text AS scanned_count,
+                  (SELECT COUNT(*)::int FROM code_attention_visit_history_refs WHERE visit_id = $1) AS refs,
+                  (SELECT COUNT(*)::int FROM code_attention_visit_candidates WHERE visit_id = $1) AS candidates
+             FROM code_attention_visits WHERE visit_id = $1`, [visitD.visitId]
+        )).rows;
+        expect(beforeLockRow?.scan_done, '调度被屏障暂停时访问应仍未完成').toBe(false);
+        const lockedScanCount = beforeLockRow!.scanned_count;
+        const lockedRefs = beforeLockRow!.refs;
+        const lockedCandidates = beforeLockRow!.candidates;
+        await client.query('BEGIN');
+        clientInTx = true;
+        const [blockerRow] = (await client.query<{ pid: number }>(
+          'SELECT pg_backend_pid()::int AS pid'
+        )).rows;
+        const blockerPid = Number(blockerRow!.pid);
+        await client.query(
+          'SELECT 1 FROM code_attention_visits WHERE visit_id = $1 FOR UPDATE', [visitD.visitId]
+        );
+        const writeWhileLockedStarted = performance.now();
+        await f.createPending(lockSession.sessionId, 'approval', { offsetSeconds: 60 });
+        writeWhileLockedMs = Math.round(performance.now() - writeWhileLockedStarted);
+        expect(writeWhileLockedMs).toBeLessThan(1_500);
+        // 释放调度：真实 claim 尝试立即执行并阻塞在外部 FOR UPDATE 行锁上。
+        claimBarrier.release();
+        const lockWaitObservation = await waitForSchedulerLockWait(client, {
+          timeoutMs: 5_000, expectedPid: pausedInfo.schedulerPid,
+        });
+        expect(lockWaitObservation, '真实调度未进入 pg_stat_activity 行锁等待').not.toBeNull();
+        expect(lockWaitObservation!.pid).toBe(pausedInfo.schedulerPid);
+        expect(lockWaitObservation!.blockers, 'pg_blocking_pids 未关联外部持锁 PID').toContain(blockerPid);
+        expect(lockWaitObservation!.query).toContain('code_attention_visits');
+        const timeoutObservation = await waitForLockWaitTimeout(client, lockWaitObservation!, 3_000);
+        expect(timeoutObservation, '持锁等待未在真实 lock_timeout 后退出').not.toBeNull();
+        expect(timeoutObservation!.estimatedWaitMs).toBeGreaterThanOrEqual(150);
+        // 锁仍持有期间：确认调度没有写入任何进度（零占额零进度）且访问仍未完成。
+        const [stillLockedRow] = (await client.query<{
+          scan_done: boolean; scanned_count: string; refs: number; candidates: number;
+        }>(
+          `SELECT scan_done, scanned_count::text AS scanned_count,
+                  (SELECT COUNT(*)::int FROM code_attention_visit_history_refs WHERE visit_id = $1) AS refs,
+                  (SELECT COUNT(*)::int FROM code_attention_visit_candidates WHERE visit_id = $1) AS candidates
+             FROM code_attention_visits WHERE visit_id = $1`, [visitD.visitId]
+        )).rows;
+        expect(stillLockedRow?.scan_done).toBe(false);
+        expect(stillLockedRow?.scanned_count).toBe(lockedScanCount);
+        expect(stillLockedRow?.refs).toBe(lockedRefs);
+        expect(stillLockedRow?.candidates).toBe(lockedCandidates);
+        await client.query('ROLLBACK');
+        clientInTx = false;
+        await waitDone(visitD.visitId, 'scan_done = TRUE');
+        const statusD = await f.request('POST', `${attentionUrl}/visits/status`, { visitId: visitD.visitId }, f.ownerToken);
+        expect(statusD.statusCode, statusD.body).toBe(200);
+        queueD = statusD.json().data.queue;
+        lockTimeoutSlices = validateLockWaitEvidence(lockWaitObservation, queueD.timeline, visitD.visitId, {
+          expectedBlockerPid: blockerPid, expectedSchedulerPid: pausedInfo.schedulerPid,
+        });
+        expect(lockTimeoutSlices.length).toBeGreaterThan(0);
+        expect(Math.max(...lockTimeoutSlices.map((entry) => Number(entry.lockWaitMs)))).toBeGreaterThanOrEqual(150);
+        expect(Number(queueD.lockWaitCount)).toBeGreaterThanOrEqual(1);
+        expect(Number(queueD.lockWaitMs)).toBeGreaterThanOrEqual(150);
+        // 超时后进度恢复并最终完成：8000 条待办全部扫描。
+        const [doneRow] = (await client.query<{ scan_done: boolean; scanned_count: string; pending_scanned: string }>(
+          `SELECT scan_done, scanned_count::text AS scanned_count, pending_scanned::text AS pending_scanned
+             FROM code_attention_visits WHERE visit_id = $1`, [visitD.visitId]
+        )).rows;
+        expect(doneRow?.scan_done).toBe(true);
+        expect(Number(doneRow?.pending_scanned)).toBe(8_000);
+        expect(Number(doneRow?.scanned_count)).toBeGreaterThan(Number(lockedScanCount));
+        const closedD = await f.request('POST', `${attentionUrl}/visits/close`, { visitId: visitD.visitId }, f.ownerToken);
+        expect(closedD.statusCode, closedD.body).toBe(200);
+
+        // 负例一（无锁）：屏障释放但外部不持行锁，真实 claim 正常完成，锁等待观测为空且验证器必须失败。
+        const sessionE = await f.seedSession();
+        await seedPendingBulk(f, sessionE.sessionId, 4_000, 'approval');
+        const visitE = await createVisit(f.ownerToken, sessionE.sessionId);
+        claimBarrier.arm(visitE.visitId);
+        expect(await claimBarrier.waitEntered(10_000), '无锁负例未进入调度屏障').toBe(true);
+        const noLockInfo = claimBarrier.info()!;
+        claimBarrier.release();
+        const noLockObservation = await waitForSchedulerLockWait(client, {
+          timeoutMs: 500, expectedPid: noLockInfo.schedulerPid,
+        });
+        expect(noLockObservation).toBeNull();
+        await waitDone(visitE.visitId, 'scan_done = TRUE');
+        const statusE = await f.request('POST', `${attentionUrl}/visits/status`, { visitId: visitE.visitId }, f.ownerToken);
+        expect(statusE.statusCode, statusE.body).toBe(200);
+        const noLockSlices = (statusE.json().data.queue.timeline as Array<any>)
+          .filter((entry) => entry.visitId === visitE.visitId && entry.outcome === 'lock_timeout');
+        expect(noLockSlices).toEqual([]);
+        expect(() => validateLockWaitEvidence(noLockObservation, statusE.json().data.queue.timeline, visitE.visitId))
+          .toThrow(/scheduler did not enter lock wait/);
+        const closedE = await f.request('POST', `${attentionUrl}/visits/close`, { visitId: visitE.visitId }, f.ownerToken);
+        expect(closedE.statusCode, closedE.body).toBe(200);
+
+        // 负例二（不释放屏障）：屏障一直暂停，有界观测在 deadline 内为空，验证器必须失败而不是误判通过。
+        const sessionF = await f.seedSession();
+        await seedPendingBulk(f, sessionF.sessionId, 4_000, 'approval');
+        const visitF = await createVisit(f.ownerToken, sessionF.sessionId);
+        claimBarrier.arm(visitF.visitId);
+        expect(await claimBarrier.waitEntered(10_000), '未释放屏障负例未进入调度屏障').toBe(true);
+        const heldInfo = claimBarrier.info()!;
+        const heldObserveStarted = performance.now();
+        const heldObservation = await waitForSchedulerLockWait(client, {
+          timeoutMs: 350, expectedPid: heldInfo.schedulerPid,
+        });
+        const heldObserveMs = Math.round(performance.now() - heldObserveStarted);
+        expect(heldObservation).toBeNull();
+        expect(heldObserveMs).toBeGreaterThanOrEqual(300);
+        expect(() => validateLockWaitEvidence(heldObservation, [], visitF.visitId))
+          .toThrow(/scheduler did not enter lock wait/);
+        claimBarrier.release();
+        await waitDone(visitF.visitId, 'scan_done = TRUE');
+        const statusF = await f.request('POST', `${attentionUrl}/visits/status`, { visitId: visitF.visitId }, f.ownerToken);
+        expect(statusF.statusCode, statusF.body).toBe(200);
+        const heldAfterSlices = (statusF.json().data.queue.timeline as Array<any>)
+          .filter((entry) => entry.visitId === visitF.visitId && entry.outcome === 'lock_timeout');
+        expect(heldAfterSlices).toEqual([]);
+        expect(() => validateLockWaitEvidence(heldObservation, statusF.json().data.queue.timeline, visitF.visitId))
+          .toThrow(/scheduler did not enter lock wait/);
+        const closedF = await f.request('POST', `${attentionUrl}/visits/close`, { visitId: visitF.visitId }, f.ownerToken);
+        expect(closedF.statusCode, closedF.body).toBe(200);
+
+        const lockWaitEvidence = {
+          visitId: visitD.visitId,
+          schedulerClaimAttempt: {
+            schedulerPid: pausedInfo.schedulerPid,
+            visitId: pausedInfo.visitId,
+            sql: pausedInfo.sqlText,
+            params: pausedInfo.params,
+          },
+          blockerPid,
+          lockedScanCount,
+          lockedRefs,
+          lockedCandidates,
+          writeWhileLockedMs,
+          schedulerLockWait: lockWaitObservation,
+          timeoutExit: timeoutObservation,
+          lockTimeoutSlices: lockTimeoutSlices.map((entry) => ({
+            visitId: entry.visitId, outcome: entry.outcome, lockWaitMs: entry.lockWaitMs,
+            rowsStored: entry.rowsStored, progressed: entry.progressed,
+          })),
+          lockWaitCount: queueD.lockWaitCount,
+          lockWaitMs: queueD.lockWaitMs,
+          afterRelease: {
+            scanDone: doneRow?.scan_done, pendingScanned: doneRow?.pending_scanned, scannedCount: doneRow?.scanned_count,
+          },
+          negativeControl: {
+            noLock: {
+              visitId: visitE.visitId, schedulerPid: noLockInfo.schedulerPid,
+              observation: noLockObservation, lockTimeoutSlices: noLockSlices,
+              validatorRecognized: true,
+            },
+            barrierNotReleased: {
+              visitId: visitF.visitId, schedulerPid: heldInfo.schedulerPid,
+              observeDeadlineMs: heldObserveMs, observation: heldObservation,
+              lockTimeoutSlices: heldAfterSlices, validatorRecognized: true,
+            },
+          },
+        };
+        await writeS20Observation('lock-wait-deterministic-barrier.json', lockWaitEvidence);
+      } finally {
+        claimBarrier.release();
+        if (clientInTx) await client.query('ROLLBACK').catch(() => {});
+        claimBarrier.restore();
+      }
 
       // 真实时间线：同轮两通道并发、状态接口时间线可核对；两通道均为不同访问。
       const statusA = await f.request('POST', `${attentionUrl}/visits/status`, { visitId: visitA.visitId }, f.ownerToken);

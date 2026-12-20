@@ -5,6 +5,7 @@
 import type { FastifyInstance } from 'fastify';
 import {
   ErrorCode,
+  ATTENTION_WATERMARK_TTL_SECONDS,
   type CodeAttentionChanged,
   type CodeContextChanged,
   type UserRole,
@@ -12,22 +13,24 @@ import {
   type WsRevokedPayload,
 } from '@nbot/shared';
 import type { WebSocket } from 'ws';
-import type { DbContext } from '../db/index.js';
+import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import {
   authenticateToken,
   type AuthenticatedUser,
 } from '../services/authService.js';
 import {
+  computePermissionGeneration,
   issueAttentionWatermarkForActor,
   loadAttentionDeliveryGate,
   registerProtocolSigningSecret,
+  signAttentionWatermark,
   signConnectionWatermark,
+  type AttentionDeliveryGate,
 } from '../services/codeAttentionProtocol.js';
 import {
   ATTENTION_CLIENT_PROTOCOL,
   isCurrentAttentionProtocol,
-  isLegacyAttentionOwner,
   type CodeAttentionCompatibilityService,
   type LegacyCheckpointMeta,
 } from '../services/codeAttentionCompatibility.js';
@@ -45,6 +48,8 @@ const ATTENTION_DELIVERY_RETRY_DELAYS_MS = [25, 50];
 /** 收件箱投递补偿关闭码：1011 可重连，与 4001 永久吊销区分，客户端重连后按权威接口重取。 */
 const ATTENTION_DELIVERY_FAILED_CLOSE_CODE = 1011;
 const ATTENTION_DELIVERY_FAILED_CLOSE_REASON = 'ATTENTION_DELIVERY_FAILED';
+/** 最终发送授权事务等待撤权/吊销写锁的上界；超时按既有有界重试与断连补偿处理，不无限占队列。 */
+const ATTENTION_DELIVERY_LOCK_TIMEOUT_MS = 500;
 
 /** 实时投递脱敏日志最小接口（与 Fastify 日志兼容）；只允许写固定安全字段。 */
 export interface AttentionDeliveryLogger {
@@ -358,6 +363,122 @@ export class ClientHub {
       });
   }
 
+  /**
+   * 在同一 READ COMMITTED 事务内取得与撤权/吊销写冲突的行锁：数据代 → 权限代 →
+   * 目标登录行（按 sid 排序，与恢复删除顺序一致，避免死锁）→ 主人用户行。
+   * 锁齐后由调用方在同一事务内重新读取权威 gate、同步完成 socket.send/兼容入队，
+   * 事务提交或回滚后才释放锁；期间任何撤权、SID 吊销、账号/令牌版本或数据代写入都必须等待。
+   */
+  private async lockAttentionDeliveryAuthorizationRows(
+    tx: DbTx,
+    userId: string,
+    sids: string[]
+  ): Promise<void> {
+    await tx.query(`SET LOCAL lock_timeout = '${ATTENTION_DELIVERY_LOCK_TIMEOUT_MS}ms'`);
+    const epochRows = await tx.query<{ singleton: boolean }>(
+      'SELECT singleton FROM backup_restore_data_epoch WHERE singleton FOR SHARE'
+    );
+    if (!epochRows.length) throw new Error('Attention delivery data epoch row is missing');
+    const permissionRows = await tx.query<{ singleton: boolean }>(
+      'SELECT singleton FROM code_attention_permission_state WHERE singleton FOR SHARE'
+    );
+    if (!permissionRows.length) throw new Error('Attention delivery permission state row is missing');
+    const sortedSids = [...new Set(sids.filter(Boolean))].sort();
+    for (const sid of sortedSids) {
+      await tx.query(
+        `SELECT id FROM user_sessions WHERE id = $1::uuid AND user_id = $2::uuid FOR SHARE`,
+        [sid, userId]
+      );
+    }
+    const userRows = await tx.query<{ id: string }>(
+      `SELECT id FROM users
+        WHERE id = $1 AND role = 'owner' AND status = 'active'
+        FOR SHARE`,
+      [userId]
+    );
+    if (!userRows.length) throw new Error('Attention delivery owner account is missing or inactive');
+  }
+
+  /**
+   * 事务内最终复核：单条 SQL 读取当前权威 gate 与旧端兼容模式（同一语句快照），
+   * 配合已持有的 FOR SHARE 行锁，确定“撤权先提交则此处可见、交接先完成则撤权阻塞至提交”的顺序。
+   */
+  private async readDeliveryGateTx(
+    tx: DbTx,
+    userId: string,
+    secret: string,
+    legacyTablePresent: boolean
+  ): Promise<{ gate: AttentionDeliveryGate | null; legacyOwner: boolean }> {
+    const legacyExpr = legacyTablePresent
+      ? `EXISTS (SELECT 1 FROM code_attention_legacy_checkpoints c
+                   JOIN backup_restore_data_epoch b ON b.singleton
+                  WHERE c.owner_user_id = u.id AND c.data_epoch = b.data_epoch AND c.legacy_mode = TRUE)`
+      : 'FALSE';
+    const [row] = await tx.query<{
+      role: string;
+      status: string;
+      token_version: number;
+      revision: string;
+      data_epoch: string | null;
+      permission_generation: string | null;
+      snapshot_at: string;
+      valid_until: string;
+      active_session_ids: string[] | null;
+      legacy_mode: boolean;
+    }>(
+      `WITH t AS (SELECT clock_timestamp() AS ts)
+       SELECT u.role, u.status, u.token_version,
+         COALESCE((SELECT revision::text FROM code_attention_owner_state WHERE owner_user_id = u.id), '0') AS revision,
+         (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch,
+         (SELECT generation::text FROM code_attention_permission_state WHERE singleton) AS permission_generation,
+         to_char((SELECT ts FROM t) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS snapshot_at,
+         to_char(((SELECT ts FROM t) + INTERVAL '${ATTENTION_WATERMARK_TTL_SECONDS} seconds') AT TIME ZONE 'UTC',
+           'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS valid_until,
+         COALESCE((SELECT array_agg(s.id::text ORDER BY s.id) FROM user_sessions s
+                    WHERE s.user_id = u.id AND s.revoked_at IS NULL), ARRAY[]::text[]) AS active_session_ids,
+         ${legacyExpr} AS legacy_mode
+       FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'`,
+      [userId]
+    );
+    if (!row?.data_epoch || !row.permission_generation) return { gate: null, legacyOwner: false };
+    const activeSessionIds = new Set(row.active_session_ids ?? []);
+    const permissionGeneration = computePermissionGeneration(row.permission_generation, row.token_version);
+    const watermarkSignature = signAttentionWatermark(secret, {
+      subjectId: userId,
+      sid: [...activeSessionIds][0] ?? '',
+      permissionGeneration,
+      dataEpoch: row.data_epoch,
+      watermark: row.revision,
+      snapshotAt: row.snapshot_at,
+      validUntil: row.valid_until,
+    });
+    return {
+      gate: {
+        dataEpoch: row.data_epoch,
+        permissionGeneration,
+        ownerTokenVersion: row.token_version,
+        watermark: row.revision,
+        watermarkSignature,
+        watermarkSnapshotAt: row.snapshot_at,
+        watermarkValidUntil: row.valid_until,
+        activeSessionIds,
+      },
+      legacyOwner: Boolean(row.legacy_mode),
+    };
+  }
+
+  /** 检查点派生表是否已迁移（0057 之前旧库按无旧端模式处理，不让缺表导致整条投递失败）。 */
+  private async hasLegacyCheckpointTable(db: DbContext): Promise<boolean> {
+    try {
+      const [row] = await db.query<{ present: string | null }>(
+        `SELECT to_regclass('public.code_attention_legacy_checkpoints')::text AS present`
+      );
+      return Boolean(row?.present);
+    } catch {
+      return false;
+    }
+  }
+
   private async deliverAttentionChanged(
     userId: string,
     payload: CodeAttentionChanged & { dataEpoch?: string } & LegacyCheckpointMeta,
@@ -366,14 +487,93 @@ export class ClientHub {
     if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return;
     const db = this.protocolDb;
     const secret = this.protocolSecret;
-    let gate: Awaited<ReturnType<typeof loadAttentionDeliveryGate>> | undefined;
-    // 权限门查询临时失败时有界重试；耗尽后关闭该主人连接触发重连权威重取，不静默丢失也不无限重试。
+    // 异步准备在加锁事务之前完成：仅检查检查点表是否存在（迁移能力），不做资格判断。
+    const legacyTablePresent = await this.hasLegacyCheckpointTable(db);
+    if (!this.canSend()) return;
+    let loaded = false;
     for (let attempt = 1; attempt <= ATTENTION_DELIVERY_MAX_ATTEMPTS; attempt += 1) {
       if (!this.canSend()) return;
+      let handedOff = false;
       try {
-        gate = await loadAttentionDeliveryGate(db, userId, secret);
+        await db.withTransaction(async (tx) => {
+          // 仅向事务开始前已登记且携带 sid/数据代的主人连接交接；新连接在锁外由重连重取权威状态。
+          const targets = [...this.connections].filter((entry) =>
+            entry.userId === userId && entry.role === 'owner' && entry.socket.readyState === 1
+            && Boolean(entry.sid) && Boolean(entry.tokenDataEpoch));
+          await this.lockAttentionDeliveryAuthorizationRows(
+            tx, userId, targets.map((entry) => entry.sid!).filter(Boolean)
+          );
+          const { gate, legacyOwner } = await this.readDeliveryGateTx(tx, userId, secret, legacyTablePresent);
+          if (!gate) return;
+          // === 锁内最终复核之后的同步交接区：禁止在此后插入任何 await；事务结束才释放行锁 ===
+          handedOff = true;
+          if (!this.canSend()) return;
+          const payloadEpoch = payload.dataEpoch;
+          const rawRevision = String(payload.revision);
+          if (!/^\d{1,19}$/.test(rawRevision) || typeof payload.refetchAll !== 'boolean' ||
+              !Array.isArray(payload.affectedIds) || !payload.affectedIds.every((id) => typeof id === 'string')) return;
+          // 形成该信号的权限代/数据代由真实事件路径携带；缺证据或与当前权威 gate 不一致时废弃旧 ID，
+          // 只发送空 affectedIds 全量失效帧，绝不把旧事项标识重新标成当前代继续外发。
+          const formationPermission = meta.permissionGeneration
+            ?? (typeof payload.permissionGeneration === 'string' ? payload.permissionGeneration : '');
+          const formationEpoch = payloadEpoch ?? '';
+          const epochMismatch = Boolean(payloadEpoch) && payloadEpoch !== gate.dataEpoch;
+          const missingBoundary = !formationPermission || !formationEpoch;
+          const permissionMismatch = Boolean(formationPermission) && formationPermission !== gate.permissionGeneration;
+          const stalePermission = epochMismatch || missingBoundary || permissionMismatch;
+          // 数据代已切换时使用当前权威版本与当前代发失效，避免旧代版本号回灌当前连接。
+          const revision = epochMismatch ? String(gate.watermark) : rawRevision;
+          const affectedIds = stalePermission ? [] : [...payload.affectedIds];
+          const refetchAll = stalePermission ? true : payload.refetchAll;
+          // 已登记旧端的主人：当前协议连接立即收帧，旧端连接由固定检查点节拍合并发布；旧帧不得直接透传内部信号。
+          for (const entry of targets) {
+            if (!this.connections.has(entry)) continue;
+            if (entry.userId !== userId || entry.role !== 'owner' || entry.socket.readyState !== 1) continue;
+            // 当前权威复核：已撤销/停用/提升令牌版本/旧数据代/无 sid 的连接零相关帧（含空数组版本帧）。
+            // 项目/会话权限代变化时仍向当前有效主人连接送出失效帧，但该帧水位按最新权限代重新签发。
+            if (!entry.sid || !entry.tokenDataEpoch) continue;
+            if (entry.tokenVersion !== gate.ownerTokenVersion ||
+                entry.tokenDataEpoch !== gate.dataEpoch ||
+                !gate.activeSessionIds.has(entry.sid)) continue;
+            if (legacyOwner && !entry.attentionProtocol) continue;
+            const watermark = signConnectionWatermark(secret, gate, userId, entry.sid);
+            const framePayload = {
+              revision,
+              affectedIds: [...affectedIds],
+              refetchAll,
+              dataEpoch: gate.dataEpoch,
+              ...watermark,
+            };
+            this.sendAttentionChangeFrame(entry, this.serializeEvent('code.attention.changed', framePayload));
+          }
+          if (legacyOwner) {
+            // 即使当前没有旧端连接也登记待发布检查点，旧端重连后按节拍取得稳定版本与旧帧。
+            this.compatibility?.queueLegacyChange(
+              userId,
+              {
+                revision,
+                affectedIds: [...affectedIds],
+                refetchAll,
+                // 携带形成时数据代/权限代；当前代失效帧仍保留旧形成代，让兼容发布按权限变化只发空 ID。
+                dataEpoch: epochMismatch ? gate.dataEpoch : formationEpoch,
+                permissionGeneration: formationPermission,
+              },
+              {
+                ...(meta.committedAt ? { committedAt: meta.committedAt } : {}),
+                ...(meta.observedSourceVersion ? { observedSourceVersion: meta.observedSourceVersion } : {}),
+              }
+            );
+          }
+        });
+        loaded = true;
         break;
       } catch (err) {
+        // 已交接给本地 socket 的帧不能撤回也不能重发；按既有补偿关闭主人连接触发重连重取。
+        if (handedOff) {
+          const compensatedConnections = this.closeOwnerConnectionsForAttentionFailure(userId);
+          this.logAttentionDeliveryFailure('unexpected', 1, 1, true, err, { compensatedConnections });
+          return;
+        }
         const exhausted = attempt === ATTENTION_DELIVERY_MAX_ATTEMPTS;
         if (exhausted) {
           const compensatedConnections = this.closeOwnerConnectionsForAttentionFailure(userId);
@@ -386,66 +586,7 @@ export class ClientHub {
         await waitAttentionDeliveryRetry(ATTENTION_DELIVERY_RETRY_DELAYS_MS[attempt - 1] ?? 50);
       }
     }
-    if (gate === undefined) return;
-    if (!gate || !this.canSend()) return;
-    const payloadEpoch = payload.dataEpoch;
-    const rawRevision = String(payload.revision);
-    if (!/^\d{1,19}$/.test(rawRevision) || typeof payload.refetchAll !== 'boolean' ||
-        !Array.isArray(payload.affectedIds) || !payload.affectedIds.every((id) => typeof id === 'string')) return;
-    // 形成该信号的权限代/数据代由真实事件路径携带；缺证据或与当前权威 gate 不一致时废弃旧 ID，
-    // 只发送空 affectedIds 全量失效帧，绝不把旧事项标识重新标成当前代继续外发。
-    const formationPermission = meta.permissionGeneration
-      ?? (typeof payload.permissionGeneration === 'string' ? payload.permissionGeneration : '');
-    const formationEpoch = payloadEpoch ?? '';
-    const epochMismatch = Boolean(payloadEpoch) && payloadEpoch !== gate.dataEpoch;
-    const missingBoundary = !formationPermission || !formationEpoch;
-    const permissionMismatch = Boolean(formationPermission) && formationPermission !== gate.permissionGeneration;
-    const stalePermission = epochMismatch || missingBoundary || permissionMismatch;
-    // 数据代已切换时使用当前权威版本与当前代发失效，避免旧代版本号回灌当前连接。
-    const revision = epochMismatch ? String(gate.watermark) : rawRevision;
-    const affectedIds = stalePermission ? [] : [...payload.affectedIds];
-    const refetchAll = stalePermission ? true : payload.refetchAll;
-    // 已登记旧端的主人：当前协议连接立即收帧，旧端连接由固定检查点节拍合并发布；旧帧不得直接透传内部信号。
-    const legacyOwner = await isLegacyAttentionOwner(db, userId);
-    for (const entry of [...this.connections]) {
-      if (entry.userId !== userId || entry.role !== 'owner' || entry.socket.readyState !== 1) continue;
-      // 当前权威复核：已撤销/停用/提升令牌版本/旧数据代/无 sid 的连接零相关帧（含空数组版本帧）。
-      // 项目/会话权限代变化时仍向当前有效主人连接送出失效帧，但该帧水位按最新权限代重新签发。
-      if (!entry.sid || !entry.tokenDataEpoch) continue;
-      if (entry.tokenVersion !== gate.ownerTokenVersion ||
-          entry.tokenDataEpoch !== gate.dataEpoch ||
-          !gate.activeSessionIds.has(entry.sid)) continue;
-      if (legacyOwner && !entry.attentionProtocol) {
-        continue;
-      }
-      const watermark = signConnectionWatermark(secret, gate, userId, entry.sid);
-      const framePayload = {
-        revision,
-        affectedIds: [...affectedIds],
-        refetchAll,
-        dataEpoch: gate.dataEpoch,
-        ...watermark,
-      };
-      this.sendAttentionChangeFrame(entry, this.serializeEvent('code.attention.changed', framePayload));
-    }
-    if (legacyOwner) {
-      // 即使当前没有旧端连接也登记待发布检查点，旧端重连后按节拍取得稳定版本与旧帧。
-      this.compatibility?.queueLegacyChange(
-        userId,
-        {
-          revision,
-          affectedIds: [...affectedIds],
-          refetchAll,
-          // 携带形成时数据代/权限代；当前代失效帧仍保留旧形成代，让兼容发布按权限变化只发空 ID。
-          dataEpoch: epochMismatch ? gate.dataEpoch : formationEpoch,
-          permissionGeneration: formationPermission,
-        },
-        {
-          ...(meta.committedAt ? { committedAt: meta.committedAt } : {}),
-          ...(meta.observedSourceVersion ? { observedSourceVersion: meta.observedSourceVersion } : {}),
-        }
-      );
-    }
+    if (!loaded) return;
   }
 
   private async deliverLegacyAttentionCheckpoint(
@@ -461,14 +602,61 @@ export class ClientHub {
     const revision = String(payload.revision);
     if (!/^\d{1,19}$/.test(revision) || typeof payload.refetchAll !== 'boolean' ||
         !Array.isArray(payload.affectedIds) || !payload.affectedIds.every((id) => typeof id === 'string')) return;
-    if (!(await isLegacyAttentionOwner(db, userId))) return;
-    let gate: Awaited<ReturnType<typeof loadAttentionDeliveryGate>> | undefined;
+    const legacyTablePresent = await this.hasLegacyCheckpointTable(db);
+    if (!this.canSend()) return;
+    const initialTargets = [...this.connections].filter((entry) =>
+      entry.userId === userId && entry.role === 'owner' && entry.socket.readyState === 1
+      && !entry.attentionProtocol && Boolean(entry.sid) && Boolean(entry.tokenDataEpoch));
+    if (!initialTargets.length) return;
     for (let attempt = 1; attempt <= ATTENTION_DELIVERY_MAX_ATTEMPTS; attempt += 1) {
       if (!this.canSend()) return;
+      let handedOff = false;
       try {
-        gate = await loadAttentionDeliveryGate(db, userId, secret);
+        await db.withTransaction(async (tx) => {
+          // 与 deliverAttentionChanged 相同锁序：epoch → permission → 目标会话（排序）→ 用户行。
+          await this.lockAttentionDeliveryAuthorizationRows(
+            tx, userId, initialTargets.map((entry) => entry.sid!).filter(Boolean)
+          );
+          const { gate, legacyOwner } = await this.readDeliveryGateTx(tx, userId, secret, legacyTablePresent);
+          if (!gate || !legacyOwner) return;
+          // === 锁内最终复核之后的同步交接区：禁止在此后插入任何 await；事务结束才释放行锁 ===
+          handedOff = true;
+          if (!this.canSend()) return;
+          if (payload.dataEpoch !== gate.dataEpoch) return;
+          // 形成检查点/待发帧时的权限代必须与当前实际交接一致；缺失或变化后旧 ID 一律不外发，只发送空 ID 全量失效帧。
+          const permissionChanged = !payload.permissionGeneration ||
+            payload.permissionGeneration !== gate.permissionGeneration;
+          const affectedIds = permissionChanged ? [] : payload.affectedIds;
+          const refetchAll = permissionChanged ? true : payload.refetchAll;
+          for (const entry of initialTargets) {
+            if (!this.connections.has(entry)) continue;
+            if (entry.userId !== userId || entry.role !== 'owner' || entry.socket.readyState !== 1) continue;
+            if (entry.attentionProtocol) continue;
+            if (!entry.sid || !entry.tokenDataEpoch) continue;
+            if (entry.tokenVersion !== gate.ownerTokenVersion ||
+                entry.tokenDataEpoch !== gate.dataEpoch ||
+                !gate.activeSessionIds.has(entry.sid)) continue;
+            // 旧帧水位绑定检查点版本号，但上下文时点/权限代按本次真正发送时重查的当前权威值重新签发。
+            const watermark = signConnectionWatermark(
+              secret, { ...gate, watermark: revision }, userId, entry.sid
+            );
+            const framePayload = {
+              revision,
+              affectedIds: [...affectedIds],
+              refetchAll,
+              dataEpoch: gate.dataEpoch,
+              ...watermark,
+            };
+            this.sendAttentionChangeFrame(entry, this.serializeEvent('code.attention.changed', framePayload));
+          }
+        });
         break;
       } catch (err) {
+        if (handedOff) {
+          const compensatedConnections = this.closeOwnerConnectionsForAttentionFailure(userId);
+          this.logAttentionDeliveryFailure('unexpected', 1, 1, true, err, { compensatedConnections });
+          return;
+        }
         const exhausted = attempt === ATTENTION_DELIVERY_MAX_ATTEMPTS;
         if (exhausted) {
           const compensatedConnections = this.closeOwnerConnectionsForAttentionFailure(userId);
@@ -480,33 +668,6 @@ export class ClientHub {
         this.logAttentionDeliveryFailure('gate_query', attempt, ATTENTION_DELIVERY_MAX_ATTEMPTS, false, err);
         await waitAttentionDeliveryRetry(ATTENTION_DELIVERY_RETRY_DELAYS_MS[attempt - 1] ?? 50);
       }
-    }
-    if (gate === undefined || !gate || !this.canSend()) return;
-    if (payload.dataEpoch !== gate.dataEpoch) return;
-    // 形成检查点/待发帧时的权限代必须与当前实际交接一致；缺失或变化后旧 ID 一律不外发，只发送空 ID 全量失效帧。
-    const permissionChanged = !payload.permissionGeneration ||
-      payload.permissionGeneration !== gate.permissionGeneration;
-    const affectedIds = permissionChanged ? [] : payload.affectedIds;
-    const refetchAll = permissionChanged ? true : payload.refetchAll;
-    for (const entry of [...this.connections]) {
-      if (entry.userId !== userId || entry.role !== 'owner' || entry.socket.readyState !== 1) continue;
-      if (entry.attentionProtocol) continue;
-      if (!entry.sid || !entry.tokenDataEpoch) continue;
-      if (entry.tokenVersion !== gate.ownerTokenVersion ||
-          entry.tokenDataEpoch !== gate.dataEpoch ||
-          !gate.activeSessionIds.has(entry.sid)) continue;
-      // 旧帧水位绑定检查点版本号，但上下文时点/权限代按本次真正发送时重查的当前权威值重新签发。
-      const watermark = signConnectionWatermark(
-        secret, { ...gate, watermark: revision }, userId, entry.sid
-      );
-      const framePayload = {
-        revision,
-        affectedIds: [...affectedIds],
-        refetchAll,
-        dataEpoch: gate.dataEpoch,
-        ...watermark,
-      };
-      this.sendAttentionChangeFrame(entry, this.serializeEvent('code.attention.changed', framePayload));
     }
   }
 

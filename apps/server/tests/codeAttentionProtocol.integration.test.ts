@@ -959,11 +959,13 @@ it('M2-ENG-15 权限门查询临时失败有界重试后送达正常帧，脱敏
     const legacyWs = await f.connectWs(legacyToken);
 
     const originalQuery = f.bundle.dbContext.query.bind(f.bundle.dbContext);
+    const originalWithTransaction = f.bundle.dbContext.withTransaction.bind(f.bundle.dbContext);
+    const gateSqlMarker = "FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'";
     let gateQueryCalls = 0;
     const spy = vi.spyOn(f.bundle.dbContext, 'query').mockImplementation((async <T extends Record<string, unknown>>(
       sqlText: string, params?: unknown[]
     ) => {
-      if (sqlText.includes("FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'")) {
+      if (sqlText.includes(gateSqlMarker)) {
         gateQueryCalls += 1;
         if (gateQueryCalls <= 2) {
           throw new Error('gate transient failure token=Bearer secret-gate-token-9f3a');
@@ -971,6 +973,23 @@ it('M2-ENG-15 权限门查询临时失败有界重试后送达正常帧，脱敏
       }
       return originalQuery<T>(sqlText, params);
     }) as typeof f.bundle.dbContext.query);
+    const txSpy = vi.spyOn(f.bundle.dbContext, 'withTransaction').mockImplementation((async <T>(
+      fn: (tx: any) => Promise<T>
+    ): Promise<T> => originalWithTransaction(async (tx) => {
+      const originalTxQuery = tx.query.bind(tx);
+      return fn({
+        ...tx,
+        query: async (sqlText: string, params?: unknown[]) => {
+          if (sqlText.includes(gateSqlMarker)) {
+            gateQueryCalls += 1;
+            if (gateQueryCalls <= 2) {
+              throw new Error('gate transient failure token=Bearer secret-gate-token-9f3a');
+            }
+          }
+          return originalTxQuery(sqlText, params);
+        },
+      });
+    })) as typeof f.bundle.dbContext.withTransaction);
     try {
       const change = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
       expect(change.statusCode).toBe(200);
@@ -1008,6 +1027,7 @@ it('M2-ENG-15 权限门查询临时失败有界重试后送达正常帧，脱敏
       expect(legacyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
     } finally {
       spy.mockRestore();
+      txSpy.mockRestore();
     }
   }, { loggerStream: captured.stream });
 }, 60_000);
@@ -1022,12 +1042,14 @@ it('M2-ENG-15 权限门持续失败在有限次数后记录脱敏日志并关闭
     const familyWs = await f.connectWs(f.familyToken);
 
     const originalQuery = f.bundle.dbContext.query.bind(f.bundle.dbContext);
+    const originalWithTransaction = f.bundle.dbContext.withTransaction.bind(f.bundle.dbContext);
+    const gateSqlMarker = "FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'";
     let failGate = true;
     let gateQueryCalls = 0;
     const spy = vi.spyOn(f.bundle.dbContext, 'query').mockImplementation((async <T extends Record<string, unknown>>(
       sqlText: string, params?: unknown[]
     ) => {
-      if (sqlText.includes("FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'")) {
+      if (sqlText.includes(gateSqlMarker)) {
         gateQueryCalls += 1;
         if (failGate) {
           throw new Error('gate persistent failure token=Bearer secret-gate-token-8c1d');
@@ -1035,6 +1057,23 @@ it('M2-ENG-15 权限门持续失败在有限次数后记录脱敏日志并关闭
       }
       return originalQuery<T>(sqlText, params);
     }) as typeof f.bundle.dbContext.query);
+    const txSpy = vi.spyOn(f.bundle.dbContext, 'withTransaction').mockImplementation((async <T>(
+      fn: (tx: any) => Promise<T>
+    ): Promise<T> => originalWithTransaction(async (tx) => {
+      const originalTxQuery = tx.query.bind(tx);
+      return fn({
+        ...tx,
+        query: async (sqlText: string, params?: unknown[]) => {
+          if (sqlText.includes(gateSqlMarker)) {
+            gateQueryCalls += 1;
+            if (failGate) {
+              throw new Error('gate persistent failure token=Bearer secret-gate-token-8c1d');
+            }
+          }
+          return originalTxQuery(sqlText, params);
+        },
+      });
+    })) as typeof f.bundle.dbContext.withTransaction);
     try {
       let closeInfo: { code: number; reason: string } | undefined;
       const closed = new Promise<void>((resolve) => {
@@ -1078,6 +1117,7 @@ it('M2-ENG-15 权限门持续失败在有限次数后记录脱敏日志并关闭
       expect(nextFrame.payload?.dataEpoch).toBe(me.dataEpoch);
     } finally {
       spy.mockRestore();
+      txSpy.mockRestore();
     }
   }, { loggerStream: captured.stream });
 }, 60_000);
@@ -1207,23 +1247,38 @@ it('M2-ENG-16 自定义 error.name/error.code 秘密值只映射为固定安全�
     };
 
     const originalQuery = f.bundle.dbContext.query.bind(f.bundle.dbContext);
+    const originalWithTransaction = f.bundle.dbContext.withTransaction.bind(f.bundle.dbContext);
+    const gateSqlMarker = "FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'";
     let gateFailureMode: 'once' | 'persistent' | 'pass' = 'once';
     let gateQueryCalls = 0;
+    const maybeFailGate = () => {
+      gateQueryCalls += 1;
+      if (gateFailureMode === 'once') {
+        gateFailureMode = 'pass';
+        throw buildSensitiveError(gateSecretName, gateSecretCode, `gate transient ${gateSecretMessage}`);
+      }
+      if (gateFailureMode === 'persistent') {
+        throw buildSensitiveError(gateSecretName, gateSecretCode, `gate persistent ${gateSecretMessage}`);
+      }
+    };
     const spy = vi.spyOn(f.bundle.dbContext, 'query').mockImplementation((async <T extends Record<string, unknown>>(
       sqlText: string, params?: unknown[]
     ) => {
-      if (sqlText.includes("FROM users u WHERE u.id = $1 AND u.role = 'owner' AND u.status = 'active'")) {
-        gateQueryCalls += 1;
-        if (gateFailureMode === 'once') {
-          gateFailureMode = 'pass';
-          throw buildSensitiveError(gateSecretName, gateSecretCode, `gate transient ${gateSecretMessage}`);
-        }
-        if (gateFailureMode === 'persistent') {
-          throw buildSensitiveError(gateSecretName, gateSecretCode, `gate persistent ${gateSecretMessage}`);
-        }
-      }
+      if (sqlText.includes(gateSqlMarker)) maybeFailGate();
       return originalQuery<T>(sqlText, params);
     }) as typeof f.bundle.dbContext.query);
+    const txSpy = vi.spyOn(f.bundle.dbContext, 'withTransaction').mockImplementation((async <T>(
+      fn: (tx: any) => Promise<T>
+    ): Promise<T> => originalWithTransaction(async (tx) => {
+      const originalTxQuery = tx.query.bind(tx);
+      return fn({
+        ...tx,
+        query: async (sqlText: string, params?: unknown[]) => {
+          if (sqlText.includes(gateSqlMarker)) maybeFailGate();
+          return originalTxQuery(sqlText, params);
+        },
+      });
+    })) as typeof f.bundle.dbContext.withTransaction);
     try {
       // 权限门临时失败：自定义 name/code 即使符合旧字符集也不得入日志，重试后正常帧与水位保持。
       const firstChange = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
@@ -1360,6 +1415,7 @@ it('M2-ENG-16 自定义 error.name/error.code 秘密值只映射为固定安全�
       expect(legacyWs.frames.filter(({ type }) => type.startsWith('code.attention.'))).toEqual([]);
     } finally {
       spy.mockRestore();
+      txSpy.mockRestore();
     }
   }, { loggerStream: captured.stream });
 }, 60_000);
