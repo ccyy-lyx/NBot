@@ -201,6 +201,33 @@ function currentPointerKey(apiBase: string): string {
   return `current:${apiBase}`;
 }
 
+/** 撤回失败后的临时拒绝标记前缀：仅以纯 loginInstanceId 为键后缀并写入固定值 "1"，绝不存放凭据、账号或地址。 */
+const REJECTED_INSTALL_MARKER_PREFIX = 'nbot.auth.rejected.';
+const REJECTED_INSTALL_REASON = '登录安装已被拒绝，请重新登录';
+
+function rejectedInstallMarkerKey(loginInstanceId: string): string {
+  return `${REJECTED_INSTALL_MARKER_PREFIX}${loginInstanceId}`;
+}
+
+function hasRejectedInstallMarker(loginInstanceId: string): boolean {
+  if (!isNonEmptyString(loginInstanceId)) return false;
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    return localStorage.getItem(rejectedInstallMarkerKey(loginInstanceId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function clearRejectedInstallMarker(loginInstanceId: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(rejectedInstallMarkerKey(loginInstanceId));
+  } catch {
+    // 忽略受限环境
+  }
+}
+
 function createLoginInstanceId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -418,7 +445,10 @@ type InstallSessionTxResult =
   | { status: 'installed'; session: PersistedSessionRecord; selection: ServiceSelectionRecord }
   | { status: 'stale' };
 
-async function txInstallSession(envelope: AuthResponseEnvelope): Promise<InstallSessionTxResult> {
+async function txInstallSession(
+  envelope: AuthResponseEnvelope,
+  isOriginStillCurrent: () => boolean
+): Promise<InstallSessionTxResult> {
   const { origin, auth } = envelope;
   const now = new Date().toISOString();
   const loginInstanceId = createLoginInstanceId();
@@ -442,6 +472,11 @@ async function txInstallSession(envelope: AuthResponseEnvelope): Promise<Install
     const selReq = meta.get(SELECTION_KEY);
     selReq.onerror = () => fail(selReq.error);
     selReq.onsuccess = () => {
+      // 事务内同步复核：切服可能已在选择读取前同步改写本地地址，过期安装必须零写入 sessions 与当前指针。
+      if (!isOriginStillCurrent()) {
+        done({ status: 'stale' });
+        return;
+      }
       let selection = selReq.result as ServiceSelectionRecord | undefined;
       if (!selection) {
         selection = {
@@ -482,6 +517,9 @@ type CommitRefreshTxResult =
   | { status: 'stale' };
 
 async function txCommitRefresh(expected: AuthRefreshOrigin, nextAuth: AuthResp): Promise<CommitRefreshTxResult> {
+  if (hasRejectedInstallMarker(expected.loginInstanceId)) {
+    return { status: 'revoked', reason: REJECTED_INSTALL_REASON };
+  }
   const now = new Date().toISOString();
   const nextClaims = readAccessTokenContext(nextAuth.accessToken);
   if (expected.userId !== nextAuth.user.id || expected.role !== nextAuth.user.role) {
@@ -511,6 +549,10 @@ async function txCommitRefresh(expected: AuthRefreshOrigin, nextAuth: AuthResp):
       const pointer = ptrReq.result as CurrentInstanceRecord | undefined;
       const tombstone = tombReq.result as TombstoneRecord | undefined;
       const existing = sesReq.result as PersistedSessionRecord | undefined;
+      if (hasRejectedInstallMarker(expected.loginInstanceId)) {
+        done({ status: 'revoked', reason: REJECTED_INSTALL_REASON });
+        return;
+      }
       if (tombstone) {
         done({ status: 'revoked', reason: tombstone.reason });
         return;
@@ -614,7 +656,11 @@ async function txRevokeSession(apiBase: string, loginInstanceId: string, reason:
 
 type LoadSelectedTxResult =
   | { status: 'ok'; selection: ServiceSelectionRecord; session: PersistedSessionRecord }
-  | { status: 'empty' | 'mismatch' | 'revoked' | 'invalid'; selection: ServiceSelectionRecord | null };
+  | {
+      status: 'empty' | 'mismatch' | 'revoked' | 'invalid';
+      selection: ServiceSelectionRecord | null;
+      rejectedInstall?: { apiBase: string; loginInstanceId: string };
+    };
 
 async function txLoadSelectedSession(expectedBase: string): Promise<LoadSelectedTxResult> {
   const normalized = normalizeApiBase(expectedBase);
@@ -650,6 +696,14 @@ async function txLoadSelectedSession(expectedBase: string): Promise<LoadSelected
       const onInner = () => {
         innerRemaining -= 1;
         if (innerRemaining > 0) return;
+        if (hasRejectedInstallMarker(pointer.loginInstanceId)) {
+          done({
+            status: 'revoked',
+            selection,
+            rejectedInstall: { apiBase: normalized, loginInstanceId: pointer.loginInstanceId },
+          });
+          return;
+        }
         if (tombReq.result) {
           done({ status: 'revoked', selection });
           return;
@@ -718,6 +772,7 @@ function normalizeInitialSession(session: StoredSession | null | undefined): Nor
   if (!isValidUserSummary(session.user)) return null;
   const loginInstanceId = session.loginInstanceId;
   if (!isNonEmptyString(loginInstanceId)) return null;
+  if (hasRejectedInstallMarker(loginInstanceId)) return null;
   const credentialRevision = session.credentialRevision;
   if (
     typeof credentialRevision !== 'number' ||
@@ -1037,9 +1092,13 @@ export function AuthProvider({
       return false;
     }
     const installSeq = ++mutationSeqRef.current;
+    const isOriginStillCurrent = () =>
+      installSeq === mutationSeqRef.current &&
+      getApiBaseUrl() === targetBase &&
+      getApiBaseGeneration() === targetGen;
     let result: InstallSessionTxResult;
     try {
-      result = await txInstallSession(envelope);
+      result = await txInstallSession(envelope, isOriginStillCurrent);
       setAuthStorageError(null);
     } catch (err) {
       setAuthStorageError(err instanceof Error ? err.message : '持久会话存储不可用，已安全关闭持久登录');
@@ -1048,19 +1107,27 @@ export function AuthProvider({
     if (result.status !== 'installed') {
       return false;
     }
-    if (
-      installSeq !== mutationSeqRef.current ||
-      getApiBaseUrl() !== targetBase ||
-      getApiBaseGeneration() !== targetGen
-    ) {
+    if (!isOriginStillCurrent()) {
+      const rejectedId = result.session.loginInstanceId;
+      // 先同步落单键临时拒绝标记，保证撤回事务失败/超时后仍能跨重载拦截已拒绝的登录。
+      try {
+        if (typeof localStorage === 'undefined') {
+          throw new Error('当前环境不支持本地拒绝标记');
+        }
+        localStorage.setItem(rejectedInstallMarkerKey(rejectedId), '1');
+      } catch {
+        setAuthStorageError('持久会话回滚标记写入失败，已安全关闭持久登录');
+      }
       try {
         await txRevokeSession(
           result.session.apiBase,
-          result.session.loginInstanceId,
+          rejectedId,
           'install_rejected_service_changed'
         );
+        clearRejectedInstallMarker(rejectedId);
       } catch (err) {
         setAuthStorageError(err instanceof Error ? err.message : '持久会话回滚失败，已安全关闭持久登录');
+        return false;
       }
       return false;
     }
@@ -1083,6 +1150,12 @@ export function AuthProvider({
     const expected: AuthRefreshOrigin = envelope.origin;
     if (getApiBaseUrl() !== expected.apiBase || getApiBaseGeneration() !== expected.serviceGeneration) {
       return 'stale';
+    }
+    if (hasRejectedInstallMarker(expected.loginInstanceId)) {
+      if (sessionIdentityRef.current?.loginInstanceId === expected.loginInstanceId) {
+        clearLocalSession(REJECTED_INSTALL_REASON, { revokePersisted: false });
+      }
+      return 'revoked';
     }
     const current = sessionIdentityRef.current;
     if (
@@ -1119,6 +1192,12 @@ export function AuthProvider({
       sessionIdentityRef.current?.loginInstanceId !== expected.loginInstanceId
     ) {
       return 'stale';
+    }
+    if (hasRejectedInstallMarker(expected.loginInstanceId)) {
+      if (sessionIdentityRef.current?.loginInstanceId === expected.loginInstanceId) {
+        clearLocalSession(REJECTED_INSTALL_REASON, { revokePersisted: false });
+      }
+      return 'revoked';
     }
     installInMemorySession(txResult.session, expected.serviceGeneration, true);
     if (txResult.status === 'committed') {
@@ -1236,6 +1315,14 @@ export function AuthProvider({
         }
         if (res.status === 'ok') {
           installInMemorySession(res.session, getApiBaseGeneration(), false);
+        } else if (res.status === 'revoked' && res.rejectedInstall) {
+          // 冷启命中临时拒绝标记：始终保持 revoked 语义，后台补写永久墓碑并清理残留记录/指针后才移除临时标记。
+          const rejected = res.rejectedInstall;
+          void txRevokeSession(rejected.apiBase, rejected.loginInstanceId, 'install_rejected_service_changed')
+            .then(() => {
+              clearRejectedInstallMarker(rejected.loginInstanceId);
+            })
+            .catch(() => undefined);
         }
       })
       .catch((err) => {

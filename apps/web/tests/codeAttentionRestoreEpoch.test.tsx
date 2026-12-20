@@ -295,6 +295,15 @@ function readIdbSession(apiBase: string) {
   };
 }
 
+function rejectedMarkerKeys(): string[] {
+  const keys: string[] = [];
+  for (let index = 0; index < window.localStorage.length; index += 1) {
+    const key = window.localStorage.key(index);
+    if (key && key.startsWith('nbot.auth.rejected.')) keys.push(key);
+  }
+  return keys;
+}
+
 let __randomSeq = 0;
 function randomId() {
   __randomSeq += 1;
@@ -2193,6 +2202,77 @@ it('returns revoked for an in-flight refresh that meets a tombstone committed by
   rendered.unmount();
 });
 
+// S23 第 22 轮（M2-BIZ-27 第 5 轮）：撤回失败留下的临时拒绝标记同样拦截续期与初态会话，绝不安装内存态、不发会话广播。
+it('returns revoked for a refresh and rejects initial session when a rejected install marker exists', async () => {
+  const session = sessionFor('sid-marker-refresh', 'epoch-marker-refresh', owner, '');
+  const seeded = seedIdbSession('', session, 'sid-marker-refresh', 'epoch-marker-refresh', 0, 'login-marker-refresh-1');
+  const markerKey = `nbot.auth.rejected.${seeded.loginInstanceId}`;
+  const initialMarkerKey = `nbot.auth.rejected.${session.loginInstanceId}`;
+  window.localStorage.setItem(initialMarkerKey, '1');
+  const initialRejected = render(
+    <AuthProvider disableAutoWs initialSession={session as never}>
+      <SessionProbe />
+    </AuthProvider>,
+  );
+  expect(await screen.findByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  initialRejected.unmount();
+  window.localStorage.removeItem(initialMarkerKey);
+
+  const signals: Array<{ type?: string }> = [];
+  class SignalChannel {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    constructor(public readonly name: string) { /* noop */ }
+    postMessage(message: { type?: string }): void { signals.push(message); }
+    close(): void { /* noop */ }
+  }
+  vi.stubGlobal('BroadcastChannel', SignalChannel);
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const refreshResponses: string[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const auth = new Headers(init?.headers).get('Authorization');
+    if (url.pathname === '/api/v1/auth/me') {
+      if (auth === `Bearer ${session.accessToken}`) {
+        return new Response(JSON.stringify({ ok: false, error: {
+          code: ErrorCode.UNAUTHORIZED, message: 'expired', userMessage: '已过期',
+        } }), { status: 401, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, data: { user: owner } }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.pathname === '/api/v1/auth/refresh') {
+      refreshResponses.push(String(init?.body ?? ''));
+      return new Response(JSON.stringify({ ok: true, data: {
+        accessToken: accessTokenFor('sid-marker-refresh', 'epoch-marker-refresh', owner),
+        refreshToken: 'refresh-new-marker-refresh', user: owner,
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, data: {} }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  });
+  window.localStorage.removeItem(markerKey);
+  const rendered = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-login')).toHaveTextContent(seeded.loginInstanceId));
+  window.localStorage.setItem(markerKey, '1');
+  await expect(authRef!.api.getMe()).rejects.toMatchObject({ status: 401 });
+  expect(refreshResponses).toHaveLength(1);
+  await waitFor(() => expect(screen.getByTestId('probe-user')).toHaveTextContent('none'));
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(signals.some((item) => item.type === 'session')).toBe(false);
+  expect(window.localStorage.getItem(markerKey)).toBe('1');
+  expect(readIdbSession('').session?.credentialRevision).toBe(1);
+  rendered.unmount();
+});
+
 // S23 第 20 轮：同一登录并发续期若另一标签先推进版本，迟到方核验复用已提交后代而不写回旧令牌。
 it('reuses the committed descendant when a concurrent refresh advances credentialRevision first', async () => {
   vi.stubGlobal('BroadcastChannel', undefined);
@@ -2425,6 +2505,100 @@ it('accepts a complete same-origin initial session with explicit bindings and co
   expect(screen.getByTestId('probe-ws')).toHaveTextContent('online');
 });
 
+// S23 第 22 轮（M2-BIZ-27 第 5 轮）：切服已同步改写本地地址但选择事务尚未提交时，安装事务内同步复核零写入退出，切回 A 重载不恢复。
+it('rejects an old-service install with zero writes when local switch published B before transaction commit', async () => {
+  const baseA = 'http://svc-tx-sync-recheck-a.s23.test';
+  const baseB = 'http://svc-tx-sync-recheck-b.s23.test';
+  window.localStorage.setItem('nbot.apiBaseUrl', baseA);
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const rendered = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  const installGate = deferred();
+  const switchGate = deferred();
+  let installGated = false;
+  let switchGated = false;
+  __idb.txStartGate = ({ storeNames, mode }) => {
+    const names = [...storeNames];
+    if (
+      mode === 'readwrite' &&
+      names.includes('meta') &&
+      names.includes('sessions') &&
+      !names.includes('tombstones') &&
+      !installGated
+    ) {
+      installGated = true;
+      return installGate.promise;
+    }
+    if (mode === 'readwrite' && names.length === 1 && names[0] === 'meta' && !switchGated) {
+      switchGated = true;
+      return switchGate.promise;
+    }
+    return null;
+  };
+  const sessionA = sessionFor('sid-tx-sync-recheck', 'epoch-tx-sync-recheck', owner, baseA);
+  const installPromise = authRef!.setSession({
+    kind: 'login',
+    auth: sessionA,
+    origin: { apiBase: baseA, serviceGeneration: getApiBaseGeneration() },
+  });
+  await waitFor(() => expect(installGated).toBe(true));
+  const switchPromise = authRef!.switchServiceBase(baseB);
+  expect(getApiBaseUrl()).toBe(baseB);
+  await waitFor(() => expect(switchGated).toBe(true));
+  // 切服事务仍被阻塞、IndexedDB 选择尚未改写，但本地地址已同步为 B；安装事务内同步复核必须零写入退出。
+  installGate.resolve();
+  expect(await installPromise).toBe(false);
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-error')).toHaveTextContent('');
+  expect(__idb.stores.meta.get('selection')).toBeUndefined();
+  expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
+  expect(__idb.stores.sessions.size).toBe(0);
+  expect(__idb.stores.tombstones.size).toBe(0);
+  expect(rejectedMarkerKeys()).toEqual([]);
+  switchGate.resolve();
+  const committed = await switchPromise;
+  expect(committed?.apiBase).toBe(baseB);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseB);
+  const back = await authRef!.switchServiceBase(baseA);
+  expect(back?.apiBase).toBe(baseA);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseA);
+  rendered.unmount();
+
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+    JSON.stringify({ ok: true, data: {} }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  let socketCount = 0;
+  class NoSocket {
+    readyState = 0;
+    onopen: ((event: Event) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onclose: ((event: CloseEvent) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    constructor(public readonly url: string) { socketCount += 1; }
+    send(): void { /* noop */ }
+    close(): void { this.readyState = 3; }
+  }
+  vi.stubGlobal('WebSocket', NoSocket);
+  setApiBaseUrl(baseA);
+  const restored = render(<AuthProvider><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(socketCount).toBe(0);
+  expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
+  expect(__idb.stores.sessions.size).toBe(0);
+  restored.unmount();
+});
+
 // S23 第 21 轮（M2-BIZ-27）：切服先赢时旧服务登录安装事务读到新选择后零写入返回 false，切回旧服务重载不恢复。
 it('rejects an old-service install with zero writes when service switch committed first', async () => {
   const baseA = 'http://svc-switch-first-a.s23.test';
@@ -2508,11 +2682,10 @@ it('revokes a committed install when local switch published B before post-check 
     </AuthProvider>,
   );
   await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
-  const installGate = deferred();
-  const switchGate = deferred();
+  const installCommitGate = deferred();
+  const installReady = deferred();
   let installGated = false;
-  let switchGated = false;
-  __idb.txStartGate = ({ storeNames, mode }) => {
+  __idb.beforeCommitHook = async (storeNames, mode) => {
     const names = [...storeNames];
     if (
       mode === 'readwrite' &&
@@ -2522,13 +2695,11 @@ it('revokes a committed install when local switch published B before post-check 
       !installGated
     ) {
       installGated = true;
-      return installGate.promise;
+      installReady.resolve();
+      await installCommitGate.promise;
+      // 在事务请求全部完成、提交回调触发前发布 B 地址，模拟切服恰好卡在 selReq.onsuccess 与 tx.oncomplete 之间。
+      window.localStorage.setItem('nbot.apiBaseUrl', baseB);
     }
-    if (mode === 'readwrite' && names.length === 1 && names[0] === 'meta' && !switchGated) {
-      switchGated = true;
-      return switchGate.promise;
-    }
-    return null;
   };
   const sessionA = sessionFor('sid-install-wins', 'epoch-install-wins', owner, baseA);
   const installPromise = authRef!.setSession({
@@ -2536,12 +2707,10 @@ it('revokes a committed install when local switch published B before post-check 
     auth: sessionA,
     origin: { apiBase: baseA, serviceGeneration: getApiBaseGeneration() },
   });
-  await waitFor(() => expect(installGated).toBe(true));
-  const switchPromise = authRef!.switchServiceBase(baseB);
-  expect(getApiBaseUrl()).toBe(baseB);
-  await waitFor(() => expect(switchGated).toBe(true));
-  installGate.resolve();
+  await installReady.promise;
+  installCommitGate.resolve();
   expect(await installPromise).toBe(false);
+  expect(getApiBaseUrl()).toBe(baseB);
   expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
   expect(screen.getByTestId('probe-login')).toHaveTextContent('');
   expect(screen.getByTestId('probe-token')).toHaveTextContent('');
@@ -2557,8 +2726,9 @@ it('revokes a committed install when local switch published B before post-check 
   expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
   expect(signals.some((item) => item.type === 'session')).toBe(false);
   expect(window.localStorage.getItem('nbot.auth.signal')).toBeNull();
-  switchGate.resolve();
-  const committed = await switchPromise;
+  expect(window.localStorage.getItem(`nbot.auth.rejected.${tombstones[0]!.loginInstanceId}`)).toBeNull();
+  expect(rejectedMarkerKeys()).toEqual([]);
+  const committed = await authRef!.switchServiceBase(baseB);
   expect(committed?.apiBase).toBe(baseB);
   expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseB);
   const back = await authRef!.switchServiceBase(baseA);
@@ -2578,8 +2748,8 @@ it('revokes a committed install when local switch published B before post-check 
   restored.unmount();
 });
 
-// S23 第 21 轮（M2-BIZ-27）：回滚墓碑事务失败/超时仍写中文错误并返回 false，绝不安装内存态或广播会话。
-it('keeps login failed with Chinese storage error when rollback tombstone fails after switch rejection', async () => {
+// S23 第 22 轮（M2-BIZ-27 第 5 轮）：撤回墓碑事务中止失败后保留临时拒绝标记；恢复存储并切回 A 完整重挂载仍为登录页，冷启惰性写永久墓碑并清标记。
+it('keeps rejected install blocked after rollback failure and lazily cleans up on cold start after switching back', async () => {
   const baseA = 'http://svc-rollback-fail-a.s23.test';
   const baseB = 'http://svc-rollback-fail-b.s23.test';
   window.localStorage.setItem('nbot.apiBaseUrl', baseA);
@@ -2598,16 +2768,132 @@ it('keeps login failed with Chinese storage error when rollback tombstone fails 
     </AuthProvider>,
   );
   await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
-  __idb.beforeCommitHook = (storeNames, mode) => {
-    if (mode === 'readwrite' && storeNames.includes('tombstones')) {
+  const installReady = deferred();
+  const installCommitGate = deferred();
+  let installGated = false;
+  __idb.beforeCommitHook = async (storeNames, mode) => {
+    const names = [...storeNames];
+    if (mode === 'readwrite' && names.includes('tombstones')) {
       throw new Error('injected tombstone failure');
     }
+    if (
+      mode === 'readwrite' &&
+      names.includes('meta') &&
+      names.includes('sessions') &&
+      !names.includes('tombstones') &&
+      !installGated
+    ) {
+      installGated = true;
+      installReady.resolve();
+      await installCommitGate.promise;
+      window.localStorage.setItem('nbot.apiBaseUrl', baseB);
+    }
   };
-  const installGate = deferred();
-  const switchGate = deferred();
+  const sessionA = sessionFor('sid-rollback-fail', 'epoch-rollback-fail', owner, baseA);
+  const installPromise = authRef!.setSession({
+    kind: 'login',
+    auth: sessionA,
+    origin: { apiBase: baseA, serviceGeneration: getApiBaseGeneration() },
+  });
+  await installReady.promise;
+  installCommitGate.resolve();
+  expect(await installPromise).toBe(false);
+  await waitFor(() => expect(screen.getByTestId('probe-error').textContent).toMatch(/持久会话事务/));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-ws')).toHaveTextContent('offline');
+  expect(signals.some((item) => item.type === 'session')).toBe(false);
+
+  const failedRecord = [...__idb.stores.sessions.values()].find(
+    (item) => (item as { apiBase?: string }).apiBase === baseA,
+  ) as { loginInstanceId: string } | undefined;
+  expect(failedRecord).toBeTruthy();
+  const failedLoginId = failedRecord!.loginInstanceId;
+  const failedKey = JSON.stringify([baseA, failedLoginId]);
+  const markerKey = `nbot.auth.rejected.${failedLoginId}`;
+  const markerAfterFailure = window.localStorage.getItem(markerKey);
+  expect(markerAfterFailure).toBe('1');
+  expect((__idb.stores.meta.get(`current:${baseA}`) as { loginInstanceId?: string } | undefined)?.loginInstanceId)
+    .toBe(failedLoginId);
+  expect(__idb.stores.tombstones.has(failedKey)).toBe(false);
+
+  // 故障恢复后切回 A 并完整重挂载：不得恢复失败登录，冷启命中临时标记后惰性写永久墓碑并清理标记。
+  __idb.beforeCommitHook = null;
+  const committedB = await authRef!.switchServiceBase(baseB);
+  expect(committedB?.apiBase).toBe(baseB);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseB);
+  const back = await authRef!.switchServiceBase(baseA);
+  expect(back?.apiBase).toBe(baseA);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseA);
+  rendered.unmount();
+
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+    JSON.stringify({ ok: true, data: { user: owner, sid: 'sid-rollback-fail', dataEpoch: 'epoch-rollback-fail', permissionGeneration: '1' } }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  let socketCount = 0;
+  class NoSocket {
+    readyState = 0;
+    onopen: ((event: Event) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onclose: ((event: CloseEvent) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    constructor(public readonly url: string) { socketCount += 1; }
+    send(): void { /* noop */ }
+    close(): void { this.readyState = 3; }
+  }
+  vi.stubGlobal('WebSocket', NoSocket);
+  setApiBaseUrl(baseA);
+  const restored = render(<AuthProvider><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  await waitFor(() => expect(__idb.stores.tombstones.has(failedKey)).toBe(true), { timeout: 1000 })
+    .catch(() => undefined);
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-ws')).toHaveTextContent('offline');
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(socketCount).toBe(0);
+  expect(markerAfterFailure).toBe('1');
+  expect(window.localStorage.getItem(markerKey)).toBeNull();
+  expect(rejectedMarkerKeys()).toEqual([]);
+  expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
+  expect(__idb.stores.sessions.has(failedKey)).toBe(false);
+  expect(__idb.stores.tombstones.get(failedKey)).toMatchObject({
+    apiBase: baseA,
+    loginInstanceId: failedLoginId,
+    reason: 'install_rejected_service_changed',
+  });
+  restored.unmount();
+});
+
+// S23 第 22 轮（M2-BIZ-27 第 5 轮）：撤回事务 3 秒超时与中止同效，保留临时拒绝标记，切回 A 重载不恢复并在冷启惰性收口。
+it('keeps rejected install blocked after rollback timeout and lazily cleans up on cold start after switching back', async () => {
+  const baseA = 'http://svc-rollback-timeout-a.s23.test';
+  const baseB = 'http://svc-rollback-timeout-b.s23.test';
+  window.localStorage.setItem('nbot.apiBaseUrl', baseA);
+  const signals: Array<{ type?: string }> = [];
+  class SignalChannel {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    constructor(public readonly name: string) { /* noop */ }
+    postMessage(message: { type?: string }): void { signals.push(message); }
+    close(): void { /* noop */ }
+  }
+  vi.stubGlobal('BroadcastChannel', SignalChannel);
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const rendered = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  const installReady = deferred();
+  const installCommitGate = deferred();
+  const hangGate = deferred();
   let installGated = false;
-  let switchGated = false;
-  __idb.txStartGate = ({ storeNames, mode }) => {
+  let revokeHung = false;
+  __idb.beforeCommitHook = async (storeNames, mode) => {
     const names = [...storeNames];
     if (
       mode === 'readwrite' &&
@@ -2617,33 +2903,93 @@ it('keeps login failed with Chinese storage error when rollback tombstone fails 
       !installGated
     ) {
       installGated = true;
-      return installGate.promise;
+      installReady.resolve();
+      await installCommitGate.promise;
+      window.localStorage.setItem('nbot.apiBaseUrl', baseB);
     }
-    if (mode === 'readwrite' && names.length === 1 && names[0] === 'meta' && !switchGated) {
-      switchGated = true;
-      return switchGate.promise;
+  };
+  __idb.txStartGate = ({ storeNames, mode }) => {
+    const names = [...storeNames];
+    if (mode === 'readwrite' && names.includes('tombstones') && !revokeHung) {
+      revokeHung = true;
+      return hangGate.promise;
     }
     return null;
   };
-  const sessionA = sessionFor('sid-rollback-fail', 'epoch-rollback-fail', owner, baseA);
+  const sessionA = sessionFor('sid-rollback-timeout', 'epoch-rollback-timeout', owner, baseA);
   const installPromise = authRef!.setSession({
     kind: 'login',
     auth: sessionA,
     origin: { apiBase: baseA, serviceGeneration: getApiBaseGeneration() },
   });
-  await waitFor(() => expect(installGated).toBe(true));
-  const switchPromise = authRef!.switchServiceBase(baseB);
-  await waitFor(() => expect(switchGated).toBe(true));
-  installGate.resolve();
+  await installReady.promise;
+  installCommitGate.resolve();
   expect(await installPromise).toBe(false);
-  await waitFor(() => expect(screen.getByTestId('probe-error').textContent).toMatch(/持久会话事务/));
+  await waitFor(() => expect(screen.getByTestId('probe-error').textContent).toMatch(/持久会话事务超时/), { timeout: 4500 });
   expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
   expect(screen.getByTestId('probe-login')).toHaveTextContent('');
   expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-ws')).toHaveTextContent('offline');
   expect(signals.some((item) => item.type === 'session')).toBe(false);
-  switchGate.resolve();
-  await switchPromise;
+
+  const failedRecord = [...__idb.stores.sessions.values()].find(
+    (item) => (item as { apiBase?: string }).apiBase === baseA,
+  ) as { loginInstanceId: string } | undefined;
+  expect(failedRecord).toBeTruthy();
+  const failedLoginId = failedRecord!.loginInstanceId;
+  const failedKey = JSON.stringify([baseA, failedLoginId]);
+  const markerKey = `nbot.auth.rejected.${failedLoginId}`;
+  const markerAfterFailure = window.localStorage.getItem(markerKey);
+  expect(markerAfterFailure).toBe('1');
+  expect(__idb.stores.tombstones.has(failedKey)).toBe(false);
+
+  __idb.beforeCommitHook = null;
+  const committedB = await authRef!.switchServiceBase(baseB);
+  expect(committedB?.apiBase).toBe(baseB);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseB);
+  const back = await authRef!.switchServiceBase(baseA);
+  expect(back?.apiBase).toBe(baseA);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseA);
   rendered.unmount();
+
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+    JSON.stringify({ ok: true, data: { user: owner, sid: 'sid-rollback-timeout', dataEpoch: 'epoch-rollback-timeout', permissionGeneration: '1' } }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  let socketCount = 0;
+  class NoSocket {
+    readyState = 0;
+    onopen: ((event: Event) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onclose: ((event: CloseEvent) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    constructor(public readonly url: string) { socketCount += 1; }
+    send(): void { /* noop */ }
+    close(): void { this.readyState = 3; }
+  }
+  vi.stubGlobal('WebSocket', NoSocket);
+  setApiBaseUrl(baseA);
+  const restored = render(<AuthProvider><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  await waitFor(() => expect(__idb.stores.tombstones.has(failedKey)).toBe(true), { timeout: 1000 })
+    .catch(() => undefined);
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-ws')).toHaveTextContent('offline');
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(socketCount).toBe(0);
+  expect(markerAfterFailure).toBe('1');
+  expect(window.localStorage.getItem(markerKey)).toBeNull();
+  expect(rejectedMarkerKeys()).toEqual([]);
+  expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
+  expect(__idb.stores.sessions.has(failedKey)).toBe(false);
+  expect(__idb.stores.tombstones.get(failedKey)).toMatchObject({
+    apiBase: baseA,
+    loginInstanceId: failedLoginId,
+    reason: 'install_rejected_service_changed',
+  });
+  restored.unmount();
 });
 
 // S23 第 21 轮：同服务正常登录返回 true、冷启重载恢复、WS 确认与正常续期推进凭据版本不受影响。
