@@ -45,6 +45,7 @@ import {
 } from './codeAttentionProtocol.js';
 import { CodeAttentionVisitsService, issueAttentionPageProofTx } from './codeAttentionVisits.js';
 import {
+  ATTENTION_COMPAT_ERRORS,
   CodeAttentionCompatibilityService,
   isCurrentAttentionProtocol,
   isLegacyAttentionOwner,
@@ -1518,6 +1519,16 @@ export async function commitVisitReadsTx(
   return { revision: refreshed.revision, changedIds, counts, dataEpoch, change: publishChange };
 }
 
+/** S25：显式数据代缺失或不匹配当前控制记录时固定 409，须在任何业务写前抛出。 */
+function staleDataEpoch(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE,
+    message: 'Attention write data epoch is stale',
+    userMessage: '登录状态已过期，请重新打开页面或重新登录',
+  });
+}
+
 export class CodeAttentionService {
   private readonly cursorKey = randomBytes(32);
   private timer?: ReturnType<typeof setInterval>;
@@ -2226,8 +2237,18 @@ export class CodeAttentionService {
     return { revision: result.revision, quiet: result.quiet, counts: result.counts };
   }
 
-  async patch(ownerId: string, action: AttentionAction, ids: string[]) {
+  async patch(ownerId: string, action: AttentionAction, ids: string[], expectedDataEpoch?: string) {
     const result = await this.db.withTransaction(async (tx) => {
+      // S25：仅显式传代时先以共享锁核对当前数据代并持有到事务结束，与恢复换代更新串行；
+      // 必须在首次写入/结清到期项之前完成，缺失或不匹配固定 409 且零业务副作用。
+      if (expectedDataEpoch !== undefined) {
+        const [epochRow] = await tx.query<{ data_epoch: string }>(
+          `SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton FOR SHARE`
+        );
+        if (!epochRow?.data_epoch || epochRow.data_epoch !== expectedDataEpoch) {
+          throw staleDataEpoch();
+        }
+      }
       const nowText = await dbNowText(tx);
       // 会话行按固定顺序先于事件和账号版本锁。锁后重新查询来源与可见性。
       await tx.query(`SELECT s.id FROM code_sessions s WHERE EXISTS (SELECT 1 FROM code_attention_events e

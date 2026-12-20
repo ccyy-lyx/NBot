@@ -20,9 +20,11 @@ const listQuery = z.object({
   ...pagination, view: z.enum(['all', 'pending', 'recent', 'ignored']).default('all'),
   sessionId: UuidSchema.transform((id) => id.toLowerCase()).optional(),
 }).strict();
+const patchDataEpoch = z.string().min(1).max(64)
+  .refine((v) => v.trim().length > 0, 'dataEpoch must not be blank').optional();
 const patch = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('ignore'), ids: z.tuple([UuidSchema]) }).strict(),
-  z.object({ action: z.literal('unignore'), ids: z.tuple([UuidSchema]) }).strict(),
+  z.object({ action: z.literal('ignore'), ids: z.tuple([UuidSchema]), dataEpoch: patchDataEpoch }).strict(),
+  z.object({ action: z.literal('unignore'), ids: z.tuple([UuidSchema]), dataEpoch: patchDataEpoch }).strict(),
 ]);
 const preference = z.object({ quiet: z.boolean() }).strict();
 const groupQuery = z.object({ ...pagination, revision: z.string().regex(/^(0|[1-9]\d{0,18})$/) }).strict();
@@ -158,8 +160,8 @@ export function registerCodeAttentionRoutes(app: FastifyInstance, guards: AuthGu
       throw legacyReadUpgradeError();
     }
     requireAttentionSession(request);
-    const { action, ids } = parseInput(patch, request.body);
-    return createSuccess(await service.patch(request.authUser!.id, action, ids));
+    const { action, ids, dataEpoch } = parseInput(patch, request.body);
+    return createSuccess(await service.patch(request.authUser!.id, action, ids, dataEpoch));
   });
   app.patch(`${base}/events/:id/read`, owner, async (request) => {
     requireAttentionSession(request);

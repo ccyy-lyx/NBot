@@ -311,6 +311,37 @@ async function withCompatFixture(
   }
 }
 
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** S25：抓取忽略/撤销前后的事件、账号版本、分组投影与控制元数据，用于验证拒绝路径零业务写。 */
+async function snapshotAttentionBusiness(f: CompatFixture) {
+  const events = await f.db.query<Record<string, unknown>>(
+    `SELECT id::text AS id, read_at::text AS read_at, ignored_at::text AS ignored_at,
+            settled_at::text AS settled_at, settled_reason,
+            born_revision::text AS born_revision,
+            eligibility_from_revision::text AS eligibility_from_revision,
+            eligibility_changed_revision::text AS eligibility_changed_revision
+       FROM code_attention_events WHERE owner_user_id = $1 ORDER BY id`, [f.ownerId]
+  );
+  const ownerState = await f.db.query<Record<string, unknown>>(
+    `SELECT revision::text AS revision, quiet, updated_at::text AS updated_at
+       FROM code_attention_owner_state WHERE owner_user_id = $1`, [f.ownerId]
+  );
+  const meta = await f.db.query<Record<string, unknown>>(
+    `SELECT source_revision::text AS source_revision, generation::text AS generation, dirty,
+            recent_unread_count::text AS recent_unread_count, valid_until::text AS valid_until
+       FROM code_attention_group_cache_meta WHERE owner_user_id = $1`, [f.ownerId]
+  );
+  const groups = await f.db.query<Record<string, unknown>>(
+    `SELECT anchor_id::text AS anchor_id, code_session_id::text AS code_session_id, kind,
+            first_at::text AS first_at, last_at::text AS last_at,
+            source_count::text AS source_count, unread_count::text AS unread_count,
+            generation::text AS generation
+       FROM code_attention_recent_groups WHERE owner_user_id = $1 ORDER BY anchor_id`, [f.ownerId]
+  );
+  return { events, ownerState, meta, groups };
+}
+
 async function waitForFrame(
   frames: Frame[], predicate: (frame: Frame) => boolean, timeout = 5000
 ): Promise<Frame> {
@@ -742,8 +773,10 @@ it('S21 旧端固定检查点：窗口内同一清单/计数、能力头读当�
     const legacyFrame = await waitForFrame(legacyWs.frames, (frame) =>
       frame.type === 'code.attention.changed' && frame.payload?.revision === finalRevision, 4500);
     const parsed = legacyParserProof(legacyFrame);
+    // S23 起旧解析器会原样保留追加的 dataEpoch；此处仍严格核对完整返回形状，不接受缺失或额外字段。
     expect(parsed).toEqual({
       revision: finalRevision, affectedIds: [recentEvent], refetchAll: false,
+      dataEpoch: legacyFrame.payload?.dataEpoch,
     });
     // 旧连接没有收到中间版本逐一帧；只按检查点合并版本收到。
     expect(legacyWs.frames.some((frame) =>
@@ -5802,3 +5835,453 @@ it('S21 旧端能力探测边界回归：gate SQL 失败重试、交接后事务
 function objectKeyName(objectKey: string): string {
   return objectKey.split('/').pop() ?? objectKey;
 }
+
+for (const action of ['ignore', 'unignore'] as const) {
+  it(`S25 ${action} 可选 dataEpoch 契约：过期令牌 401/旧兼容 409、错代零写、匹配 200 与空白校验/旧 read 422`, async () => {
+    await withCompatFixture(async (f) => {
+      const { sessionId } = await f.seedSession();
+      // 先真实推进一次数据代，取得一个曾有效的旧代值；再用同账号登录取得当前代有效令牌。
+      const oldEpoch = await f.currentEpoch();
+      const rotatedEpoch = randomUUID();
+      await f.db.query(
+        `UPDATE backup_restore_data_epoch SET data_epoch = $1::uuid, generation = generation + 1, updated_at = NOW()
+          WHERE singleton`, [rotatedEpoch]
+      );
+      const login = await f.request('POST', '/api/v1/auth/login', {
+        username: f.ownerUsername, password: f.ownerPassword,
+      });
+      expect(login.statusCode, login.body).toBe(200);
+      const token = login.json().data.accessToken as string;
+      const refreshToken = login.json().data.refreshToken as string;
+      const me = await f.request('GET', '/api/v1/auth/me', undefined, token);
+      expect(me.statusCode, me.body).toBe(200);
+      const sid = me.json().data.sid as string;
+      const epoch = await f.currentEpoch();
+      expect(epoch.dataEpoch).toBe(rotatedEpoch);
+      expect(epoch.generation).toBe(String(Number(oldEpoch.generation) + 1));
+      const [userRow] = await f.db.query<{ token_version: number }>(
+        'SELECT token_version::int AS token_version FROM users WHERE id = $1', [f.ownerId]
+      );
+      // 自然过期令牌：同账号、同登录、同数据代、签名有效，仅 exp 已过。
+      const expiredToken = signAccessToken(
+        { sub: f.ownerId, role: 'owner', tv: userRow!.token_version, sid, ep: epoch.dataEpoch },
+        f.jwtSecret, -60
+      );
+      const expiredMe = await f.request('GET', '/api/v1/auth/me', undefined, expiredToken);
+      expect(expiredMe.statusCode).toBe(401);
+
+      const events = {
+        expiredNoEpoch: await f.seedApproval(sessionId, '90 seconds'),
+        expiredWithEpoch: await f.seedApproval(sessionId, '80 seconds'),
+        wrongEpoch: await f.seedApproval(sessionId, '70 seconds'),
+        matchEpoch: await f.seedApproval(sessionId, '60 seconds'),
+        legacyNoEpoch: await f.seedApproval(sessionId, '50 seconds'),
+      };
+      if (action === 'unignore') {
+        await f.db.query(
+          `UPDATE code_attention_events SET ignored_at = NOW() WHERE owner_user_id = $1 AND id = ANY($2::uuid[])`,
+          [f.ownerId, Object.values(events).map(({ eventId }) => eventId)]
+        );
+      }
+      const ws = await f.connectWs(token, { attentionProtocol: true });
+      const baseline = await f.request('GET', `${attentionUrl}?limit=100`, undefined, token, currentHeader);
+      expect(baseline.statusCode, baseline.body).toBe(200);
+      expect(baseline.json().data.counts).toEqual(action === 'ignore'
+        ? { unreadCount: 5, pendingCount: 5, ignoredPendingCount: 0 }
+        : { unreadCount: 0, pendingCount: 5, ignoredPendingCount: 5 });
+      const snapshot = () => snapshotAttentionBusiness(f);
+      const assertZeroAttentionFrames = async (start: number) => {
+        await sleep(120);
+        expect(ws.frames.slice(start).filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+      };
+      const assertActionState = async (eventId: string, ignored: boolean) => {
+        const [row] = await f.db.query<{ ignored_at: string | null }>(
+          'SELECT ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1', [eventId]
+        );
+        if (ignored) expect(row?.ignored_at).toBeTruthy();
+        else expect(row?.ignored_at).toBeNull();
+      };
+      const observations: Record<string, unknown> = {
+        action, oldEpoch: oldEpoch.dataEpoch, currentEpoch: epoch.dataEpoch,
+        expiredTokenExpired: true, zeroWriteVerified: true,
+      };
+
+      // ① 无 dataEpoch + 过期令牌：旧兼容门固定 409，零业务写、零 WS。
+      {
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const res = await f.request('PATCH', `${attentionUrl}/events`, {
+          action, ids: [events.expiredNoEpoch.eventId],
+        }, expiredToken);
+        expect(res.statusCode, res.body).toBe(409);
+        expect(res.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+        expect(await snapshot()).toEqual(before);
+        await assertZeroAttentionFrames(wsStart);
+        observations.noEpochExpiredStatus = res.statusCode;
+        observations.noEpochExpiredCode = res.json().error.code;
+      }
+
+      // ② 带当前 dataEpoch + 过期令牌：进入真实鉴权返回 401，零业务写；真实刷新后凭原代补送一次成功。
+      let refreshedToken = token;
+      {
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const res = await f.request('PATCH', `${attentionUrl}/events`, {
+          action, ids: [events.expiredWithEpoch.eventId], dataEpoch: epoch.dataEpoch,
+        }, expiredToken);
+        expect(res.statusCode, res.body).toBe(401);
+        expect(res.json().error.code).toBe(ErrorCode.UNAUTHORIZED);
+        expect(await snapshot()).toEqual(before);
+        await assertZeroAttentionFrames(wsStart);
+        observations.currentEpochExpiredStatus = res.statusCode;
+        observations.currentEpochExpiredCode = res.json().error.code;
+
+        const intentId = randomUUID();
+        const refreshed = await f.request('POST', '/api/v1/auth/refresh', {
+          refreshToken, refreshProtocol: ATTENTION_REFRESH_PROTOCOL,
+          sid, dataEpoch: epoch.dataEpoch, intentId,
+        });
+        expect(refreshed.statusCode, refreshed.body).toBe(200);
+        expect(refreshed.json().data).toMatchObject({
+          refreshProtocol: ATTENTION_REFRESH_PROTOCOL, sid, dataEpoch: epoch.dataEpoch,
+          intentId, refreshToken,
+        });
+        refreshedToken = refreshed.json().data.accessToken as string;
+        const replay = await f.request('PATCH', `${attentionUrl}/events`, {
+          action, ids: [events.expiredWithEpoch.eventId], dataEpoch: epoch.dataEpoch,
+        }, refreshedToken);
+        expect(replay.statusCode, replay.body).toBe(200);
+        const replayData = replay.json().data;
+        expect(replayData.changedIds).toEqual([events.expiredWithEpoch.eventId]);
+        await assertActionState(events.expiredWithEpoch.eventId, action === 'ignore');
+        expect(replayData.counts).toEqual(action === 'ignore'
+          ? { unreadCount: 4, pendingCount: 5, ignoredPendingCount: 1 }
+          : { unreadCount: 1, pendingCount: 5, ignoredPendingCount: 4 });
+        const afterGet = await f.request('GET', `${attentionUrl}?limit=100`, undefined, refreshedToken, currentHeader);
+        expect(afterGet.statusCode).toBe(200);
+        expect(afterGet.json().data.revision).toBe(replayData.revision);
+        expect(afterGet.json().data.counts).toEqual(replayData.counts);
+        await waitForFrame(ws.frames, (frame) =>
+          frame.type === 'code.attention.changed' && frame.payload?.revision === replayData.revision, 5000);
+        observations.refreshStatus = refreshed.statusCode;
+        observations.refreshSid = refreshed.json().data.sid;
+        observations.refreshDataEpoch = refreshed.json().data.dataEpoch;
+        observations.refreshIntentId = refreshed.json().data.intentId;
+        observations.refreshedReplayStatus = replay.statusCode;
+        observations.refreshedReplayRevision = replayData.revision;
+        observations.refreshedReplayCounts = replayData.counts;
+      }
+
+      // ③ 旧代/随机错代/首尾空白错代 + 有效当前代令牌：固定 409，事件、投影、版本与 WS 零变更。
+      {
+        const before = await snapshot();
+        const wrongEpochs = [
+          oldEpoch.dataEpoch,
+          randomUUID(),
+          `${epoch.dataEpoch} `,
+          ` ${epoch.dataEpoch}`,
+        ];
+        const wrongStatuses: number[] = [];
+        for (const wrongEpoch of wrongEpochs) {
+          const wsStart = ws.frames.length;
+          const res = await f.request('PATCH', `${attentionUrl}/events`, {
+            action, ids: [events.wrongEpoch.eventId], dataEpoch: wrongEpoch,
+          }, refreshedToken);
+          expect(res.statusCode, res.body).toBe(409);
+          expect(res.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+          expect(await snapshot()).toEqual(before);
+          await assertZeroAttentionFrames(wsStart);
+          wrongStatuses.push(res.statusCode);
+        }
+        await assertActionState(events.wrongEpoch.eventId, action === 'unignore');
+        observations.wrongEpochVariants = wrongEpochs.map((value) => (
+          value === oldEpoch.dataEpoch ? 'old-epoch' : value.includes(epoch.dataEpoch) ? 'padded-current' : 'random'
+        ));
+        observations.wrongEpochStatuses = wrongStatuses;
+      }
+
+      // ⑥ 有效令牌下空串/纯空白 dataEpoch：路由校验固定 400，零业务写。
+      {
+        const before = await snapshot();
+        const invalidEpochs = ['', '   ', '\t\n '];
+        const invalidStatuses: number[] = [];
+        for (const invalidEpoch of invalidEpochs) {
+          const wsStart = ws.frames.length;
+          const res = await f.request('PATCH', `${attentionUrl}/events`, {
+            action, ids: [events.matchEpoch.eventId], dataEpoch: invalidEpoch,
+          }, refreshedToken);
+          expect(res.statusCode, res.body).toBe(400);
+          expect(res.json().error.code).toBe(ErrorCode.VALIDATION_ERROR);
+          expect(await snapshot()).toEqual(before);
+          await assertZeroAttentionFrames(wsStart);
+          invalidStatuses.push(res.statusCode);
+        }
+        await assertActionState(events.matchEpoch.eventId, action === 'unignore');
+        observations.invalidEpochStatuses = invalidStatuses;
+      }
+
+      // ④ 带匹配当前 dataEpoch + 有效令牌：200，正确更新 ignored_at、推进版本并返回同版计数。
+      {
+        const before = await snapshot();
+        const res = await f.request('PATCH', `${attentionUrl}/events`, {
+          action, ids: [events.matchEpoch.eventId], dataEpoch: epoch.dataEpoch,
+        }, refreshedToken);
+        expect(res.statusCode, res.body).toBe(200);
+        const data = res.json().data;
+        expect(data.changedIds).toEqual([events.matchEpoch.eventId]);
+        expect(BigInt(data.revision)).toBeGreaterThan(BigInt(String(before.ownerState[0]?.revision ?? '0')));
+        await assertActionState(events.matchEpoch.eventId, action === 'ignore');
+        expect(data.counts).toEqual(action === 'ignore'
+          ? { unreadCount: 3, pendingCount: 5, ignoredPendingCount: 2 }
+          : { unreadCount: 2, pendingCount: 5, ignoredPendingCount: 3 });
+        const afterGet = await f.request('GET', `${attentionUrl}?limit=100`, undefined, refreshedToken, currentHeader);
+        expect(afterGet.statusCode).toBe(200);
+        expect(afterGet.json().data.revision).toBe(data.revision);
+        expect(afterGet.json().data.counts).toEqual(data.counts);
+        const frame = await waitForFrame(ws.frames, (item) =>
+          item.type === 'code.attention.changed' && item.payload?.revision === data.revision, 5000);
+        expect(frame.payload?.affectedIds).toEqual([events.matchEpoch.eventId]);
+        expect(frame.payload?.refetchAll).toBe(false);
+        expect(frame.payload?.dataEpoch).toBe(epoch.dataEpoch);
+        const after = await snapshot();
+        expect(after.ownerState[0]?.revision).toBe(data.revision);
+        expect(after.meta[0]?.source_revision).toBe(data.revision);
+        observations.matchedEpochStatus = res.statusCode;
+        observations.matchedEpochRevision = data.revision;
+        observations.matchedEpochCounts = data.counts;
+        observations.matchedEpochWsPayload = {
+          revision: frame.payload?.revision, affectedIds: frame.payload?.affectedIds,
+          refetchAll: frame.payload?.refetchAll, dataEpoch: frame.payload?.dataEpoch,
+        };
+      }
+
+      // ⑤ 有效同代旧写（无 dataEpoch）：照常 200，状态与版本对应推进。
+      {
+        const before = await snapshot();
+        const res = await f.request('PATCH', `${attentionUrl}/events`, {
+          action, ids: [events.legacyNoEpoch.eventId],
+        }, refreshedToken);
+        expect(res.statusCode, res.body).toBe(200);
+        const data = res.json().data;
+        expect(data.changedIds).toEqual([events.legacyNoEpoch.eventId]);
+        expect(BigInt(data.revision)).toBeGreaterThan(BigInt(String(before.ownerState[0]?.revision ?? '0')));
+        await assertActionState(events.legacyNoEpoch.eventId, action === 'ignore');
+        expect(data.counts).toEqual(action === 'ignore'
+          ? { unreadCount: 2, pendingCount: 5, ignoredPendingCount: 3 }
+          : { unreadCount: 3, pendingCount: 5, ignoredPendingCount: 2 });
+        const afterGet = await f.request('GET', `${attentionUrl}?limit=100`, undefined, refreshedToken, currentHeader);
+        expect(afterGet.statusCode).toBe(200);
+        expect(afterGet.json().data.revision).toBe(data.revision);
+        expect(afterGet.json().data.counts).toEqual(data.counts);
+        await waitForFrame(ws.frames, (item) =>
+          item.type === 'code.attention.changed' && item.payload?.revision === data.revision, 5000);
+        observations.legacyNoEpochStatus = res.statusCode;
+        observations.legacyNoEpochRevision = data.revision;
+        observations.legacyNoEpochCounts = data.counts;
+      }
+
+      // ⑦ 旧 action=read 仍固定 422，业务状态、版本、投影与 WS 零变更。
+      {
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const res = await f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'read', ids: [events.wrongEpoch.eventId], dataEpoch: epoch.dataEpoch,
+        }, refreshedToken, currentHeader);
+        expect(res.statusCode, res.body).toBe(422);
+        expect(res.json().error.code).toBe('ATTENTION_READ_CLIENT_UPGRADE');
+        expect(await snapshot()).toEqual(before);
+        await assertZeroAttentionFrames(wsStart);
+        observations.oldReadStatus = res.statusCode;
+        observations.oldReadCode = res.json().error.code;
+      }
+
+      recordEvidence(`s25-epoch-contracts-${action}`, observations);
+    });
+  }, 120_000);
+}
+
+it.runIf(usesPostgres)(
+  'S25 隔离 PG16.13 显式数据代写与换代更新串行：FOR SHARE 持有至提交，换代先完成时旧意图写前 409',
+  async () => {
+    await withCompatFixture(async (f) => {
+      const { sessionId } = await f.seedSession();
+      const epoch = await f.currentEpoch();
+      const target = await f.seedApproval(sessionId, '60 seconds');
+      const blocker = new pg.Client({ connectionString: f.databaseUrl });
+      const updater = new pg.Client({ connectionString: f.databaseUrl });
+      const observer = new pg.Client({ connectionString: f.databaseUrl });
+      await Promise.all([blocker.connect(), updater.connect(), observer.connect()]);
+      let blockerInTx = false;
+      let updaterInTx = false;
+      try {
+        const [blockerPidRow] = (await blocker.query<{ pid: number }>(
+          'SELECT pg_backend_pid()::int AS pid'
+        )).rows;
+        const blockerPid = Number(blockerPidRow!.pid);
+        const [updaterPidRow] = (await updater.query<{ pid: number }>(
+          'SELECT pg_backend_pid()::int AS pid'
+        )).rows;
+        const updaterPid = Number(updaterPidRow!.pid);
+
+        // A. 写事务先取得数据代 FOR SHARE 并持有到提交：外部会话行锁让其暂停在后续锁上，
+        // 此时真实换代 UPDATE 必须被该写事务阻塞；释放后写先 200，换代随后完成。
+        await blocker.query('BEGIN');
+        blockerInTx = true;
+        await blocker.query('SELECT id FROM code_sessions WHERE id = $1 FOR UPDATE', [sessionId]);
+        const patchStartedAt = Date.now();
+        const patchPromise = f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [target.eventId], dataEpoch: epoch.dataEpoch,
+        }, f.ownerToken);
+        let patchPid: number | null = null;
+        const findDeadline = Date.now() + 5000;
+        while (Date.now() < findDeadline) {
+          const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+            `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+               FROM pg_stat_activity a
+              WHERE a.datname = current_database()
+                AND a.wait_event_type = 'Lock'
+                AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+                AND a.query ILIKE '%code_sessions%'`,
+            [blockerPid]
+          );
+          const found = rows.find((row) => row.query.includes('FOR UPDATE'));
+          if (found) { patchPid = Number(found.pid); break; }
+          await sleep(10);
+        }
+        expect(patchPid, '未观察到显式数据代写等待会话行锁').toBeTruthy();
+        const [beforeWriteRow] = (await observer.query<{ ignored_at: string | null }>(
+          'SELECT ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1', [target.eventId]
+        )).rows;
+        expect(beforeWriteRow?.ignored_at).toBeNull();
+        const nextEpoch = randomUUID();
+        const epochUpdateStartedAt = Date.now();
+        let epochUpdateSettled = false;
+        const epochUpdate = updater.query<{ data_epoch: string; generation: string }>(
+          `UPDATE backup_restore_data_epoch
+              SET data_epoch = $1::uuid, generation = generation + 1, updated_at = NOW()
+            WHERE singleton
+            RETURNING data_epoch::text AS data_epoch, generation::text AS generation`,
+          [nextEpoch]
+        );
+        void epochUpdate.then(() => { epochUpdateSettled = true; }, () => { epochUpdateSettled = true; });
+        const blockingSamples: Array<{ at: number; pids: number[] }> = [];
+        let blockedByPatch = false;
+        const blockDeadline = Date.now() + 3000;
+        while (Date.now() < blockDeadline) {
+          const [row] = (await observer.query<{ pids: number[] }>(
+            'SELECT pg_blocking_pids($1::int) AS pids', [updaterPid]
+          )).rows;
+          const pids = (row?.pids ?? []).map(Number);
+          blockingSamples.push({ at: Date.now(), pids });
+          if (pids.includes(patchPid!)) { blockedByPatch = true; break; }
+          await sleep(10);
+        }
+        expect(blockedByPatch, '换代更新未被显式数据代写的 FOR SHARE 阻塞').toBe(true);
+        expect(epochUpdateSettled).toBe(false);
+        const blockedObservedAt = Date.now();
+        await blocker.query('ROLLBACK');
+        blockerInTx = false;
+        const patchRes = await patchPromise;
+        expect(patchRes.statusCode, patchRes.body).toBe(200);
+        expect(patchRes.json().data.changedIds).toEqual([target.eventId]);
+        const [afterWriteRow] = (await observer.query<{ ignored_at: string | null }>(
+          'SELECT ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1', [target.eventId]
+        )).rows;
+        expect(afterWriteRow?.ignored_at).toBeTruthy();
+        const [updated] = (await epochUpdate).rows;
+        expect(updated?.data_epoch).toBe(nextEpoch);
+        expect(updated?.generation).toBe(String(Number(epoch.generation) + 1));
+        const epochUpdateSettledAt = Date.now();
+        recordEvidence('s25-pg-epoch-write-first-serializes', evidenceCalibration({
+          scenario: 'write-first', blockerPid, updaterPid, patchPid,
+          blockingSamples, blockedByPatch, epochUpdateSettledBeforeRelease: false,
+          patchStartedAt, blockedObservedAt, epochUpdateStartedAt, epochUpdateSettledAt,
+          patchStatus: patchRes.statusCode, patchRevision: patchRes.json().data.revision,
+          epochBefore: epoch.dataEpoch, epochAfter: updated?.data_epoch,
+          ignoredAtAfterWrite: afterWriteRow?.ignored_at,
+          transport: 'real-loopback-WebSocket', database: 'postgres',
+        }));
+
+        // B. 换代先提交：旧意图在数据代行锁释放后读到新代并固定 409，业务行、版本、投影与 WS 零变更。
+        const login = await f.request('POST', '/api/v1/auth/login', {
+          username: f.ownerUsername, password: f.ownerPassword,
+        });
+        expect(login.statusCode, login.body).toBe(200);
+        const currentToken = login.json().data.accessToken as string;
+        const currentMe = await f.request('GET', '/api/v1/auth/me', undefined, currentToken);
+        expect(currentMe.statusCode).toBe(200);
+        expect(currentMe.json().data.dataEpoch).toBe(nextEpoch);
+        const target2 = await f.seedApproval(sessionId, '50 seconds');
+        const currentWs = await f.connectWs(currentToken, { attentionProtocol: true });
+        const baseline = await f.request('GET', `${attentionUrl}?limit=100`, undefined, currentToken, currentHeader);
+        expect(baseline.statusCode, baseline.body).toBe(200);
+        const before = await snapshotAttentionBusiness(f);
+        const wsStart = currentWs.frames.length;
+        await updater.query('BEGIN');
+        updaterInTx = true;
+        const epoch3 = randomUUID();
+        await updater.query(
+          `UPDATE backup_restore_data_epoch
+              SET data_epoch = $1::uuid, generation = generation + 1, updated_at = NOW()
+            WHERE singleton`, [epoch3]
+        );
+        const oldIntentStartedAt = Date.now();
+        const oldIntentPromise = f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [target2.eventId], dataEpoch: nextEpoch,
+        }, currentToken);
+        let oldIntentPid: number | null = null;
+        const waitDeadline = Date.now() + 5000;
+        while (Date.now() < waitDeadline) {
+          const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+            `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+               FROM pg_stat_activity a
+              WHERE a.datname = current_database()
+                AND a.wait_event_type = 'Lock'
+                AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+                AND a.query ILIKE '%backup_restore_data_epoch%'`,
+            [updaterPid]
+          );
+          const found = rows.find((row) => row.query.includes('FOR SHARE'));
+          if (found) { oldIntentPid = Number(found.pid); break; }
+          await sleep(10);
+        }
+        expect(oldIntentPid, '未观察到旧意图写等待数据代 FOR SHARE').toBeTruthy();
+        expect(await snapshotAttentionBusiness(f)).toEqual(before);
+        await sleep(120);
+        expect(currentWs.frames.slice(wsStart)
+          .filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+        const blockedObservedAt2 = Date.now();
+        await updater.query('COMMIT');
+        updaterInTx = false;
+        const oldIntentRes = await oldIntentPromise;
+        expect(oldIntentRes.statusCode, oldIntentRes.body).toBe(409);
+        expect(oldIntentRes.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+        const after = await snapshotAttentionBusiness(f);
+        expect(after).toEqual(before);
+        await sleep(120);
+        expect(currentWs.frames.slice(wsStart)
+          .filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+        const [eventAfter] = await f.db.query<{ ignored_at: string | null }>(
+          'SELECT ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1', [target2.eventId]
+        );
+        expect(eventAfter?.ignored_at).toBeNull();
+        recordEvidence('s25-pg-epoch-change-first-rejects', evidenceCalibration({
+          scenario: 'epoch-change-first', updaterPid, oldIntentPid,
+          oldIntentStartedAt, blockedObservedAt: blockedObservedAt2,
+          oldIntentStatus: oldIntentRes.statusCode, oldIntentCode: oldIntentRes.json().error.code,
+          revisionBefore: before.ownerState[0]?.revision, revisionAfter: after.ownerState[0]?.revision,
+          eventIgnoredAtAfter: eventAfter?.ignored_at,
+          attentionFrames: 0, epochBefore: nextEpoch, epochAfter: epoch3,
+          transport: 'real-loopback-WebSocket', database: 'postgres',
+        }));
+      } finally {
+        if (blockerInTx) await blocker.query('ROLLBACK').catch(() => {});
+        if (updaterInTx) await updater.query('ROLLBACK').catch(() => {});
+        await Promise.all([
+          blocker.end().catch(() => {}), updater.end().catch(() => {}), observer.end().catch(() => {}),
+        ]);
+      }
+    });
+  },
+  120_000
+);
