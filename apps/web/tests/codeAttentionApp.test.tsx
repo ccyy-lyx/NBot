@@ -1,14 +1,109 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode, useEffect } from 'react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type {
-  AuthResp, CodeApprovalDto, CodeAttentionEventDto, CodeAttentionGroupDto, CodeAttentionListDto,
+  CodeApprovalDto, CodeAttentionEventDto, CodeAttentionGroupDto, CodeAttentionListDto,
   CodeMessageDto, CodeQuestionDto, CodeRecoveryDto, CodeSessionContext, CodeSessionDto,
   CodeSessionStateDto, CodeWorkspaceStatusDto, UserSummary, WsEvent,
 } from '@nbot/shared';
 import { AppContent } from '../src/App';
-import { AuthProvider, useAuth } from '../src/context/AuthContext';
+import { AuthProvider, useAuth, type AuthResponseEnvelope } from '../src/context/AuthContext';
+import { getApiBaseGeneration, getApiBaseUrl } from '../src/lib/api';
 import { rememberNotificationAttentionSnapshot } from '../src/lib/nativeBridge';
+
+const __fakeIdbStores: Record<string, Map<unknown, unknown>> = {
+  meta: new Map(), sessions: new Map(), tombstones: new Map(),
+};
+function __resetFakeIdb() {
+  for (const store of Object.values(__fakeIdbStores)) store.clear();
+}
+function __installFakeIdb() {
+  const db = {
+    objectStoreNames: { contains: (name: string) => name in __fakeIdbStores },
+    createObjectStore: (name: string) => {
+      if (!(name in __fakeIdbStores)) __fakeIdbStores[name] = new Map();
+      return {};
+    },
+    close: () => undefined,
+    transaction: (storeNames: string[], mode: string) => {
+      const tx: {
+        oncomplete: (() => void) | null; onabort: (() => void) | null; onerror: (() => void) | null;
+      } = { oncomplete: null, onabort: null, onerror: null };
+      const draft: Record<string, Map<unknown, unknown>> = {};
+      for (const name of storeNames) draft[name] = new Map(__fakeIdbStores[name] ?? []);
+      let pending = 0;
+      let settled = false;
+      const maybeDone = () => {
+        if (pending === 0 && !settled) {
+          queueMicrotask(() => {
+            if (pending === 0 && !settled) {
+              settled = true;
+              if (mode === 'readwrite') {
+                for (const name of storeNames) __fakeIdbStores[name] = new Map(draft[name]!);
+              }
+              tx.oncomplete?.();
+            }
+          });
+        }
+      };
+      const makeReq = (run: () => unknown) => {
+        const req: {
+          result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        } = { result: undefined, error: null, onsuccess: null, onerror: null };
+        pending += 1;
+        queueMicrotask(() => {
+          try {
+            req.result = run();
+            req.onsuccess?.();
+          } catch (error) {
+            req.error = error;
+            req.onerror?.();
+            settled = true;
+            tx.onabort?.();
+            return;
+          }
+          pending -= 1;
+          maybeDone();
+        });
+        return req;
+      };
+      return Object.assign(tx, {
+        abort: () => {
+          if (!settled) {
+            settled = true;
+            tx.onabort?.();
+          }
+        },
+        objectStore: (name: string) => ({
+          get: (key: unknown) => makeReq(() => draft[name]?.get(key)),
+          put: (value: Record<string, unknown>) => makeReq(() => {
+            const key = 'key' in value ? value.key : value.id;
+            draft[name]!.set(key, value);
+            return key;
+          }),
+          delete: (key: unknown) => makeReq(() => {
+            draft[name]?.delete(key);
+            return undefined;
+          }),
+        }),
+      });
+    },
+  };
+  vi.stubGlobal('indexedDB', {
+    open: () => {
+      const req: {
+        result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        onupgradeneeded: (() => void) | null; onblocked: (() => void) | null;
+      } = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = db;
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+}
+
 
 const owner: UserSummary = {
   id: 'owner', username: 'owner', displayName: '主人', role: 'owner', status: 'active', avatarColor: 'slate',
@@ -25,6 +120,16 @@ const question: CodeAttentionEventDto = {
 
 function auth(user = owner) {
   return { user, accessToken: `test-${user.id}`, refreshToken: `refresh-${user.id}`, expiresIn: 3600 };
+}
+function storedAuth(user = owner) {
+  return { ...auth(user), apiBase: '' };
+}
+function authEnvelope(user = owner): AuthResponseEnvelope {
+  return {
+    kind: 'login',
+    auth: auth(user),
+    origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+  };
 }
 
 function addLegacyActiveCardClass(value: unknown): unknown {
@@ -94,7 +199,7 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   const autoWsOnline = options.autoWsOnline === true;
   let snapshot = initial;
   let notify!: (event: WsEvent) => void;
-  let switchUser!: (session: AuthResp) => void;
+  let switchUser!: (envelope: AuthResponseEnvelope) => Promise<boolean>;
   let getAttention: ((url: URL) => Response | Promise<Response> | undefined) | undefined = initialResponse;
   let getSource = initialSourceResponse;
   let getCode = initialCodeResponse;
@@ -190,7 +295,7 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     }] });
     return json({ items: [] });
   });
-  const tree = <AuthProvider initialSession={auth()} disableAutoWs={!autoWsOnline}><Bridge /><AppContent initialPath={initialPath} /></AuthProvider>;
+  const tree = <AuthProvider initialSession={storedAuth()} disableAutoWs={!autoWsOnline}><Bridge /><AppContent initialPath={initialPath} /></AuthProvider>;
   render(strict ? <StrictMode>{tree}</StrictMode> : tree);
   return {
     writes, requests, sourceRequests, codeRequests, messageRequests,
@@ -204,12 +309,26 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     useCodeResponses(handler: typeof getCode) { getCode = handler; },
     useMessageResponses(handler: typeof getMessage) { getMessage = handler; },
     emit(event: WsEvent) { act(() => notify(event)); },
-    switchTo(next: UserSummary) { act(() => switchUser(auth(next))); },
-    renewOwnerSession() { act(() => switchUser({ ...auth(), accessToken: 'test-owner-renewed' })); },
+    async switchTo(next: UserSummary) {
+      await act(async () => { await switchUser(authEnvelope(next)); });
+    },
+    async renewOwnerSession() {
+      await act(async () => {
+        await switchUser({
+          kind: 'login',
+          auth: { ...auth(), accessToken: 'test-owner-renewed' },
+          origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+        });
+      });
+    },
     reconnect() { act(() => notify({ type: 'ws.connected', timestamp: occurredAt, payload: { userId: owner.id, role: owner.role } })); },
   };
 }
 
+beforeEach(() => {
+  __resetFakeIdb();
+  __installFakeIdb();
+});
 afterEach(() => {
   window.history.replaceState({}, '', '/');
   window.localStorage.clear();
@@ -405,7 +524,7 @@ it('clears the old owner snapshot when a family member opens the direct path', a
   const app = setup(withPending([approval]), '/code/attention');
   await screen.findByRole('button', { name: /待审批/ });
   const before = app.requests.length;
-  app.switchTo(member);
+  await app.switchTo(member);
   await screen.findByText('无访问权限');
   expect(screen.queryByRole('button', { name: /打开「需要你」|待审批/ })).toBeNull();
   expect(screen.queryByRole('dialog', { name: '需要你' })).toBeNull();
@@ -866,7 +985,7 @@ it('does not continue an old visit after the same owner session changes', async 
     ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
   await waitFor(() => expect(release).toBeTypeOf('function'));
-  app.renewOwnerSession();
+  await app.renewOwnerSession();
   app.useResponses(undefined);
   await act(async () => release(json(withPending([approval]))));
   expect(app.writes).toEqual([]);
@@ -958,7 +1077,7 @@ it('discards an old owner source response after switching to a family account', 
   const dialog = await openInbox();
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
   await waitFor(() => expect(app.sourceRequests.some((url) => url.searchParams.get('sourceId') === approval.sourceId)).toBe(true));
-  app.switchTo(member);
+  await app.switchTo(member);
   await screen.findByText('无访问权限');
   await act(async () => { for (const release of releases) release(json({ items: [source] })); });
   expect(screen.queryByText(/仅主人测试原卡/)).toBeNull();
@@ -1318,7 +1437,7 @@ function setupS18Workbench(options: S18WorkbenchOptions = {}) {
   });
 
   render(
-    <AuthProvider initialSession={auth(s18Owner)} disableAutoWs={false}>
+    <AuthProvider initialSession={storedAuth(s18Owner)} disableAutoWs={false}>
       <Bridge /><AppContent initialPath="/chat" />
     </AuthProvider>,
   );
@@ -1934,7 +2053,7 @@ it('discards pending target messages after the owner session is renewed', async 
   await waitFor(() => expect(held.length).toBeGreaterThan(0));
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
   expect(app.writes).toEqual([]);
-  app.renewOwnerSession();
+  await app.renewOwnerSession();
   await act(async () => { for (const release of held) release(json({ items: [] })); });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
   expect(app.writes).toEqual([]);

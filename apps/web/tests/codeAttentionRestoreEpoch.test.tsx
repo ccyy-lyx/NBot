@@ -4,18 +4,187 @@
  */
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useEffect } from 'react';
-import { afterEach, expect, it, vi } from 'vitest';
-import { ErrorCode, type AuthResp, type CodeApprovalDto, type CodeAttentionEventDto, type CodeAttentionListDto, type CodeMessageDto,
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ErrorCode, type CodeApprovalDto, type CodeAttentionEventDto, type CodeAttentionListDto, type CodeMessageDto,
   type CodeQuestionDto, type CodeRecoveryDto, type CodeSessionContext, type CodeSessionDto, type CodeSessionStateDto,
   type CodeWorkspaceStatusDto, type UserSummary, type WsEvent } from '@nbot/shared';
 import { AppContent } from '../src/App';
-import { AuthProvider, useAuth } from '../src/context/AuthContext';
+import { AuthProvider, useAuth, type AuthResponseEnvelope } from '../src/context/AuthContext';
 import {
   getApiBaseGeneration,
+  getApiBaseUrl,
   NBotApiClient,
   setApiBaseUrl,
   type CredentialOwnership,
 } from '../src/lib/api';
+
+type FakeIdbMode = 'ok' | 'open_error' | 'blocked' | 'tx_abort' | 'tx_hang';
+interface FakeIdbTx {
+  storeNames: string[];
+  mode: IDBTransactionMode;
+  draft: Record<string, Map<unknown, unknown>>;
+  aborted: boolean;
+  committed: boolean;
+  oncomplete: (() => void) | null;
+  onabort: (() => void) | null;
+  onerror: (() => void) | null;
+  abort: () => void;
+  objectStore: (name: string) => {
+    get: (key: unknown) => Record<string, unknown>;
+    put: (value: Record<string, unknown>) => Record<string, unknown>;
+    delete: (key: unknown) => Record<string, unknown>;
+  };
+}
+const __idb = {
+  stores: { meta: new Map<unknown, unknown>(), sessions: new Map<unknown, unknown>(), tombstones: new Map<unknown, unknown>() } as Record<string, Map<unknown, unknown>>,
+  mode: 'ok' as FakeIdbMode,
+  beforeCommitHook: null as null | ((storeNames: string[], mode: IDBTransactionMode, tx: FakeIdbTx) => void | Promise<void>),
+  commitCount: 0,
+  abortCount: 0,
+  closeCount: 0,
+  openCount: 0,
+  pendingBlocked: null as null | (() => void),
+  reset() {
+    for (const store of Object.values(this.stores)) store.clear();
+    this.mode = 'ok';
+    this.beforeCommitHook = null;
+    this.commitCount = 0;
+    this.abortCount = 0;
+    this.closeCount = 0;
+    this.openCount = 0;
+    this.pendingBlocked = null;
+  },
+  install() {
+    const fake = {
+      open: () => {
+        this.openCount += 1;
+        const req: {
+          result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+          onupgradeneeded: (() => void) | null; onblocked: (() => void) | null;
+        } = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+        const db = this.createDb();
+        if (this.mode === 'open_error') {
+          queueMicrotask(() => { req.error = new Error('open failed'); req.onerror?.(); });
+          return req;
+        }
+        if (this.mode === 'blocked') {
+          queueMicrotask(() => { req.onblocked?.(); });
+          this.pendingBlocked = () => { req.result = db; req.onsuccess?.(); };
+          return req;
+        }
+        queueMicrotask(() => { req.result = db; req.onsuccess?.(); });
+        return req;
+      },
+    };
+    vi.stubGlobal('indexedDB', fake);
+  },
+  createDb() {
+    const self = __idb;
+    return {
+      objectStoreNames: { contains: (name: string) => name in self.stores },
+      createObjectStore: (name: string) => {
+        if (!(name in self.stores)) self.stores[name] = new Map();
+        return {};
+      },
+      close: () => { self.closeCount += 1; },
+      onversionchange: null as null | (() => void),
+      transaction: (storeNames: string[], mode: IDBTransactionMode) => {
+        const draft: Record<string, Map<unknown, unknown>> = {};
+        for (const name of storeNames) draft[name] = new Map(self.stores[name] ?? []);
+        let pending = 0;
+        let settled = false;
+        const tx: FakeIdbTx = {
+          storeNames, mode, draft, aborted: false, committed: false,
+          oncomplete: null, onabort: null, onerror: null,
+          abort: () => {
+            if (settled) return;
+            settled = true;
+            tx.aborted = true;
+            self.abortCount += 1;
+            queueMicrotask(() => tx.onabort?.());
+          },
+          objectStore: (name: string) => ({
+            get: (key: unknown) => self.makeReq(() => draft[name]?.get(key), () => { pending -= 1; maybeDone(); }),
+            put: (value: Record<string, unknown>) => self.makeReq(() => {
+              const key = 'key' in value ? value.key : value.id;
+              draft[name]!.set(key, value);
+              return key;
+            }, () => { pending -= 1; maybeDone(); }),
+            delete: (key: unknown) => self.makeReq(() => {
+              draft[name]?.delete(key);
+              return undefined;
+            }, () => { pending -= 1; maybeDone(); }),
+          }),
+        };
+        const maybeDone = () => {
+          if (pending > 0 || settled) return;
+          queueMicrotask(() => {
+            if (pending > 0 || settled) return;
+            void (async () => {
+              try {
+                if (self.mode === 'tx_abort') {
+                  tx.abort();
+                  return;
+                }
+                if (self.beforeCommitHook) await self.beforeCommitHook(storeNames, mode, tx);
+                if (settled || tx.aborted) return;
+                settled = true;
+                if (mode === 'readwrite') {
+                  for (const name of storeNames) self.stores[name] = new Map(draft[name]!);
+                  self.commitCount += 1;
+                }
+                tx.committed = true;
+                tx.oncomplete?.();
+              } catch {
+                if (!settled) {
+                  settled = true;
+                  tx.onerror?.();
+                  tx.onabort?.();
+                }
+              }
+            })();
+          });
+        };
+        // override makeReq wrapper to track pending correctly
+        const originalStore = tx.objectStore;
+        tx.objectStore = (name: string) => {
+          const store = originalStore(name);
+          const wrap = <T extends (...args: never[]) => Record<string, unknown>>(fn: T) => (...args: Parameters<T>) => {
+            pending += 1;
+            const req = fn(...args);
+            if (self.mode === 'tx_hang') {
+              return req;
+            }
+            return req;
+          };
+          return { get: wrap(store.get), put: wrap(store.put), delete: wrap(store.delete) };
+        };
+        if (self.mode === 'tx_hang') {
+          // ensure pending never reaches zero
+          pending = 1;
+        }
+        return tx;
+      },
+    };
+  },
+  makeReq(run: () => unknown, after?: () => void) {
+    const req: { result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+      result: undefined, error: null, onsuccess: null, onerror: null,
+    };
+    queueMicrotask(() => {
+      try {
+        req.result = run();
+        req.onsuccess?.();
+      } catch (error) {
+        req.error = error;
+        req.onerror?.();
+      }
+      after?.();
+    });
+    return req;
+  },
+};
+
 
 const owner: UserSummary = {
   id: '10000000-0000-4000-8000-000000000001',
@@ -55,12 +224,55 @@ function accessTokenFor(sid: string, dataEpoch: string, user = owner): string {
   return `${header}.${payload}.signature`;
 }
 
-function sessionFor(sid: string, dataEpoch: string, user = owner): AuthResp {
+function sessionFor(sid: string, dataEpoch: string, user = owner, apiBase = '') {
   return {
     user,
     accessToken: accessTokenFor(sid, dataEpoch, user),
     refreshToken: `refresh-${sid}-${user.id}`,
+    apiBase,
   };
+}
+
+function seedIdbSession(
+  apiBase: string,
+  auth: { user: UserSummary; accessToken: string; refreshToken: string },
+  sid: string,
+  dataEpoch: string,
+  serviceGeneration = 0,
+  loginInstanceId = `login-${randomId()}`,
+) {
+  const now = new Date().toISOString();
+  const id = JSON.stringify([apiBase, loginInstanceId]);
+  const record = {
+    id, apiBase, loginInstanceId, credentialRevision: 1,
+    accessToken: auth.accessToken, refreshToken: auth.refreshToken, user: auth.user,
+    sid, dataEpoch, createdAt: now, updatedAt: now,
+  };
+  __idb.stores.meta.set('selection', { key: 'selection', apiBase, serviceGeneration, updatedAt: now });
+  __idb.stores.meta.set(`current:${apiBase}`, {
+    key: `current:${apiBase}`, apiBase, loginInstanceId, updatedAt: now,
+  });
+  __idb.stores.sessions.set(id, record);
+  return record;
+}
+
+function readIdbSession(apiBase: string) {
+  const selection = __idb.stores.meta.get('selection') as { apiBase: string; serviceGeneration: number } | undefined;
+  const pointer = __idb.stores.meta.get(`current:${apiBase}`) as { loginInstanceId: string } | undefined;
+  if (!selection || !pointer) return { selection, pointer, session: null, tombstone: null };
+  const id = JSON.stringify([apiBase, pointer.loginInstanceId]);
+  return {
+    selection,
+    pointer,
+    session: (__idb.stores.sessions.get(id) as Record<string, unknown> | undefined) ?? null,
+    tombstone: (__idb.stores.tombstones.get(id) as Record<string, unknown> | undefined) ?? null,
+  };
+}
+
+let __randomSeq = 0;
+function randomId() {
+  __randomSeq += 1;
+  return `id-${__randomSeq}`;
 }
 
 function makeSession(): CodeSessionDto {
@@ -141,7 +353,7 @@ function createHarness(initial: { sid?: string; dataEpoch?: string; permissionGe
   let visitsRequests = 0;
   let batchRequests = 0;
   let dispatchWs: ((event: WsEvent) => void) | null = null;
-  let applySession: ((auth: AuthResp) => void) | null = null;
+  let applySession: ((envelope: AuthResponseEnvelope) => Promise<boolean>) | null = null;
   let signOut: (() => void) | null = null;
   let apiRef: ReturnType<typeof useAuth>['api'] | null = null;
   let tokenRef: string | null = null;
@@ -417,13 +629,19 @@ function createHarness(initial: { sid?: string; dataEpoch?: string; permissionGe
       act(() => dispatchWs?.({ type: 'ws.connected', timestamp: occurredAt,
         payload: { userId: owner.id, role: owner.role, ...meta } }));
     },
-    reLogin(next: { sid: string; dataEpoch: string; permissionGeneration: string; user?: UserSummary }) {
+    async reLogin(next: { sid: string; dataEpoch: string; permissionGeneration: string; user?: UserSummary }) {
       sid = next.sid;
       dataEpoch = next.dataEpoch;
       permissionGeneration = next.permissionGeneration;
       activeUserId = (next.user ?? owner).id;
-      const auth = sessionFor(next.sid, next.dataEpoch, next.user ?? owner);
-      act(() => applySession?.(auth));
+      const auth = sessionFor(next.sid, next.dataEpoch, next.user ?? owner, getApiBaseUrl());
+      await act(async () => {
+        await applySession?.({
+          kind: 'login',
+          auth,
+          origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+        });
+      });
     },
     logout() {
       activeUserId = null;
@@ -463,6 +681,10 @@ function createHarness(initial: { sid?: string; dataEpoch?: string; permissionGe
   };
 }
 
+beforeEach(() => {
+  __idb.reset();
+  __idb.install();
+});
 afterEach(() => {
   window.history.replaceState({}, '', '/');
   window.localStorage.clear();
@@ -533,7 +755,7 @@ it('clears old settled memory on restore generation change and opens restored sa
   // 恢复成功：同 UUID 回到待办，服务端换代并重新登录（页面不重载）。
   app.restorePending();
   const writesBeforeReconnect = app.attentionWrites.length;
-  app.reLogin({ sid: 'sid-epoch-2', dataEpoch: 'epoch-2', permissionGeneration: '1000001' });
+  await app.reLogin({ sid: 'sid-epoch-2', dataEpoch: 'epoch-2', permissionGeneration: '1000001' });
   app.reconnect({ sid: 'sid-epoch-2', dataEpoch: 'epoch-2', permissionGeneration: '1000001' });
   await waitFor(() => expect(screen.getByRole('button', { name: '批准执行' })).toBeInTheDocument());
   expect(screen.getByText(/node scripts\/s23-restored\.mjs/)).toBeInTheDocument();
@@ -562,7 +784,7 @@ it('clears old settled memory on restore generation change and opens restored sa
 
   // 开始切换后回滚：数据代再次推进并换新登录，已结清的同 UUID 再次恢复为待办时不得被旧代记忆过滤。
   app.restorePending();
-  app.reLogin({ sid: 'sid-epoch-3', dataEpoch: 'epoch-3', permissionGeneration: '1000001' });
+  await app.reLogin({ sid: 'sid-epoch-3', dataEpoch: 'epoch-3', permissionGeneration: '1000001' });
   app.reconnect({ sid: 'sid-epoch-3', dataEpoch: 'epoch-3', permissionGeneration: '1000001' });
   await waitFor(() => expect(screen.getByRole('button', { name: '批准执行' })).toBeInTheDocument());
   fireEvent.click(screen.getByRole('button', { name: '批准执行' }));
@@ -665,7 +887,7 @@ it('drops held old-identity original-card response and realtime frames after swi
 
   app.logout();
   expect(await screen.findByRole('button', { name: /登录 NBot/ })).toBeInTheDocument();
-  app.reLogin({ sid: 'sid-unauth', dataEpoch: 'epoch-unauth', permissionGeneration: '1000001', user: otherOwner });
+  await app.reLogin({ sid: 'sid-unauth', dataEpoch: 'epoch-unauth', permissionGeneration: '1000001', user: otherOwner });
   app.reconnect({ sid: 'sid-unauth', dataEpoch: 'epoch-unauth', permissionGeneration: '1000001' });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
 
@@ -959,9 +1181,8 @@ function createDualServiceHarness() {
     return ok({ items: [] });
   });
 
-  const session = sessionFor('sid-svc-a', 'epoch-svc-a', owner);
+  const session = sessionFor('sid-svc-a', 'epoch-svc-a', owner, baseA);
   setApiBaseUrl(baseA);
-  window.localStorage.setItem('nbot.auth.session', JSON.stringify({ ...session, apiBase: baseA }));
   let apiRef: ReturnType<typeof useAuth>['api'] | null = null;
   let signOut: (() => void) | null = null;
   let tokenRef: string | null = null;
@@ -1215,7 +1436,7 @@ it('rotates on permissionGeneration, dataEpoch and service address changes and d
   app.emit({ type: 'code.attention.changed', timestamp: occurredAt,
     payload: { revision: '50', affectedIds: [], refetchAll: false, dataEpoch: 'epoch-2' } });
   await waitFor(() => expect(app.approvalReadCalls).toBeGreaterThan(0));
-  app.reLogin({ sid: 'sid-epoch-4', dataEpoch: 'epoch-4', permissionGeneration: '1000003' });
+  await app.reLogin({ sid: 'sid-epoch-4', dataEpoch: 'epoch-4', permissionGeneration: '1000003' });
   app.reconnect({ sid: 'sid-epoch-4', dataEpoch: 'epoch-4', permissionGeneration: '1000003' });
   await waitFor(() => expect(screen.getByRole('button', { name: '批准执行' })).toBeInTheDocument());
   await act(async () => {
@@ -1241,7 +1462,7 @@ it('rotates on permissionGeneration, dataEpoch and service address changes and d
   // 换号后旧主人原卡与结清记忆不进入新账号页面。
   app.logout();
   expect(await screen.findByRole('button', { name: /登录 NBot/ })).toBeInTheDocument();
-  app.reLogin({ sid: 'sid-other', dataEpoch: 'epoch-other', permissionGeneration: '1000001', user: otherOwner });
+  await app.reLogin({ sid: 'sid-other', dataEpoch: 'epoch-other', permissionGeneration: '1000001', user: otherOwner });
   app.reconnect({ sid: 'sid-other', dataEpoch: 'epoch-other', permissionGeneration: '1000001' });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
   expect(screen.queryByText(/node scripts\/s23-restored\.mjs/)).toBeNull();
@@ -1291,23 +1512,27 @@ it('keeps business frames gated when getMe transiently fails and receives after 
   expect(app.meCalls).toBe(meAfterConfirm);
 });
 
-// S23 第 19 轮（M2-ENG-34）：B 登录先落盘、旧标签随后处理切服通知时不得删掉 B 的有效持久登录。
+// S23 第 20 轮（M2-ENG-34）：B 登录先落盘、旧标签随后处理切服通知时不得删掉 B 的有效持久登录。
 it('preserves a newer service login when an old tab processes a delayed service-change notification', async () => {
   const app = createDualServiceHarness();
   const socketA = await app.waitSocket(app.serviceA.base);
   await waitFor(() => expect(app.serviceA.requests.some((item) => item.pathname === '/api/v1/auth/me')).toBe(true));
-  const sessionB = sessionFor(app.serviceB.sid, app.serviceB.dataEpoch, owner);
+  const sessionB = sessionFor(app.serviceB.sid, app.serviceB.dataEpoch, owner, app.serviceB.base);
+  const seededB = seedIdbSession(
+    app.serviceB.base, sessionB, app.serviceB.sid, app.serviceB.dataEpoch, 0, 'login-svc-b-1',
+  );
   window.localStorage.setItem('nbot.apiBaseUrl', app.serviceB.base);
-  window.localStorage.setItem('nbot.auth.session', JSON.stringify({ ...sessionB, apiBase: app.serviceB.base }));
   act(() => { window.dispatchEvent(new StorageEvent('storage', { key: 'nbot.apiBaseUrl' })); });
   expect(await screen.findByRole('button', { name: /登录 NBot/ })).toBeInTheDocument();
   expect(socketA.closedWith).toBe(1000);
-  const storedAfter = JSON.parse(window.localStorage.getItem('nbot.auth.session') ?? 'null') as Record<string, unknown> | null;
-  expect(storedAfter?.accessToken).toBe(sessionB.accessToken);
-  expect(storedAfter?.apiBase).toBe(app.serviceB.base);
+  const afterSwitch = readIdbSession(app.serviceB.base);
+  expect(afterSwitch.selection?.apiBase).toBe(app.serviceB.base);
+  expect(afterSwitch.pointer?.loginInstanceId).toBe(seededB.loginInstanceId);
+  expect(afterSwitch.session?.accessToken).toBe(sessionB.accessToken);
+  expect(afterSwitch.tombstone).toBeNull();
   expect(app.serviceB.requests.every((item) => item.authorization !== `Bearer ${app.tokenA}`)).toBe(true);
 
-  // 模拟刷新/新开标签：共享存储中的 B 登录仍然有效。
+  // 模拟刷新/新开标签：IndexedDB 中的 B 登录仍然有效。
   app.unmount();
   function PersistedSessionProbe() {
     const { user, accessToken, logout } = useAuth();
@@ -1321,7 +1546,12 @@ it('preserves a newer service login when an old tab processes a delayed service-
   render(<AuthProvider disableAutoWs><PersistedSessionProbe /></AuthProvider>);
   expect(await screen.findByTestId('persisted-session')).toHaveTextContent(`${owner.id}:${sessionB.accessToken}`);
   fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
-  await waitFor(() => expect(window.localStorage.getItem('nbot.auth.session')).toBeNull());
+  await waitFor(() => {
+    const afterLogout = readIdbSession(app.serviceB.base);
+    expect(afterLogout.session).toBeNull();
+    expect(__idb.stores.tombstones.get(JSON.stringify([app.serviceB.base, seededB.loginInstanceId]))).toBeTruthy();
+  });
+  expect(screen.getByTestId('persisted-session')).toHaveTextContent('none');
 });
 
 // S23 第 19 轮（M2-BIZ-27/M2-ENG-31）：跨标签地址已落盘但 storage 通知未处理时，收件箱定时刷新必须 fail closed。
@@ -1611,7 +1841,8 @@ it('keeps new-service refresh merged when old-service refresh body finishes late
     generation: 1,
     ownership: {
       apiBase: baseA, serviceGeneration: serviceGenA, sessionGeneration: 1,
-      token: 'token-a', refreshToken: 'refresh-a',
+      token: 'token-a', refreshToken: 'refresh-a', loginInstanceId: 'login-a',
+      userId: owner.id, role: owner.role, sid: null, dataEpoch: null, credentialRevision: 1,
     },
   };
   let aRefreshSignal: AbortSignal | undefined;
@@ -1664,15 +1895,16 @@ it('keeps new-service refresh merged when old-service refresh body finishes late
     getSessionGeneration: () => state.generation,
     getCredentialOwnership: () => state.ownership,
     onCredentialOwnershipInvalid: () => { state.token = null; state.ownership = null; },
-    onTokensRefreshed: (auth) => {
-      state.token = auth.accessToken;
-      state.refresh = auth.refreshToken;
+    onTokensRefreshed: (envelope) => {
+      const next = envelope.auth;
+      state.token = next.accessToken;
+      state.refresh = next.refreshToken;
       state.generation += 1;
       if (state.ownership) {
         state.ownership = {
           ...state.ownership,
-          token: auth.accessToken,
-          refreshToken: auth.refreshToken,
+          token: next.accessToken,
+          refreshToken: next.refreshToken,
           sessionGeneration: state.generation,
         };
       }
@@ -1690,7 +1922,8 @@ it('keeps new-service refresh merged when old-service refresh body finishes late
   state.generation = 2;
   state.ownership = {
     apiBase: baseB, serviceGeneration: serviceGenB, sessionGeneration: 2,
-    token: 'token-b', refreshToken: 'refresh-b',
+    token: 'token-b', refreshToken: 'refresh-b', loginInstanceId: 'login-b',
+    userId: owner.id, role: owner.role, sid: null, dataEpoch: null, credentialRevision: 1,
   };
   client.resetForServiceChange();
   expect(aRefreshSignal?.aborted).toBe(true);
@@ -1716,4 +1949,315 @@ it('keeps new-service refresh merged when old-service refresh body finishes late
   expect(calls.some((item) => item.base === baseB && item.path === '/api/v1/code/attention/counts' &&
     item.auth === 'Bearer test-token-b2')).toBe(true);
   expect(calls.some((item) => item.base === baseB && item.auth === 'Bearer token-a')).toBe(false);
+});
+
+
+function SessionProbe({
+  onAuth,
+}: {
+  onAuth?: (auth: ReturnType<typeof useAuth>) => void;
+}) {
+  const auth = useAuth();
+  useEffect(() => { onAuth?.(auth); }, [auth, onAuth]);
+  return (
+    <div>
+      <span data-testid="probe-user">{auth.user?.id ?? 'none'}</span>
+      <span data-testid="probe-login">{auth.loginInstanceId ?? ''}</span>
+      <span data-testid="probe-token">{auth.accessToken ?? ''}</span>
+      <span data-testid="probe-revision">{auth.credentialRevision}</span>
+      <span data-testid="probe-hydrating">{String(auth.authHydrating)}</span>
+      <span data-testid="probe-error">{auth.authStorageError ?? ''}</span>
+      <button type="button" onClick={() => auth.logout()}>退出登录</button>
+    </div>
+  );
+}
+
+// S23 第 20 轮：缺显式 apiBase、缺令牌、无效账号/角色与旧共享键（无 apiBase 或同址）均 fail closed 回登录。
+it('fails closed for legacy shared keys and malformed initial sessions without credential binding', async () => {
+  const invalidSessions = [
+    { accessToken: 'token', refreshToken: 'refresh', user: owner },
+    { accessToken: '', refreshToken: 'refresh', user: owner, apiBase: '' },
+    { accessToken: 'token', refreshToken: '', user: owner, apiBase: '' },
+    { accessToken: 'token', refreshToken: 'refresh', user: { ...owner, id: '' }, apiBase: '' },
+    { accessToken: 'token', refreshToken: 'refresh', user: owner, apiBase: 'https://other-svc.s23.test' },
+  ];
+  for (const candidate of invalidSessions) {
+    const rendered = render(
+      <AuthProvider disableAutoWs initialSession={candidate as never}>
+        <SessionProbe />
+      </AuthProvider>,
+    );
+    expect(await screen.findByTestId('probe-user')).toHaveTextContent('none');
+    expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+    expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+    rendered.unmount();
+  }
+
+  window.localStorage.setItem('nbot.apiBaseUrl', '');
+  const legacyWithoutBase = JSON.stringify({
+    user: owner, accessToken: 'legacy-token', refreshToken: 'legacy-refresh',
+  });
+  window.localStorage.setItem('nbot.auth.session', legacyWithoutBase);
+  const first = render(<AuthProvider disableAutoWs><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(window.localStorage.getItem('nbot.auth.session')).toBe(legacyWithoutBase);
+  first.unmount();
+
+  const legacySameAddress = JSON.stringify({
+    user: owner, accessToken: 'legacy-token', refreshToken: 'legacy-refresh', apiBase: '',
+  });
+  window.localStorage.setItem('nbot.auth.session', legacySameAddress);
+  const second = render(<AuthProvider disableAutoWs><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(window.localStorage.getItem('nbot.auth.session')).toBe(legacySameAddress);
+  second.unmount();
+
+  window.localStorage.setItem('nbot.auth.session', '{broken-json');
+  const third = render(<AuthProvider disableAutoWs><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  third.unmount();
+});
+
+// S23 第 20 轮：IndexedDB 打开失败、阻塞超时、事务中止/超时与不可用均有界结束并保守关闭持久登录。
+it('bounds IndexedDB open failures, blocked wait, transaction abort and transaction timeout', async () => {
+  const renderFresh = async (mode: FakeIdbMode | 'unavailable') => {
+    vi.resetModules();
+    __idb.reset();
+    if (mode === 'unavailable') {
+      vi.stubGlobal('indexedDB', undefined);
+    } else {
+      __idb.mode = mode;
+      __idb.install();
+    }
+    const fresh = await import('../src/context/AuthContext');
+    const Provider = fresh.AuthProvider;
+    function FreshProbe() {
+      const auth = fresh.useAuth();
+      return (
+        <div>
+          <span data-testid="fresh-user">{auth.user?.id ?? 'none'}</span>
+          <span data-testid="fresh-hydrating">{String(auth.authHydrating)}</span>
+          <span data-testid="fresh-error">{auth.authStorageError ?? ''}</span>
+        </div>
+      );
+    }
+    return render(<Provider disableAutoWs><FreshProbe /></Provider>);
+  };
+
+  const openFailed = await renderFresh('open_error');
+  await waitFor(() => expect(screen.getByTestId('fresh-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('fresh-error')).toHaveTextContent('持久会话存储打开失败');
+  expect(screen.getByTestId('fresh-user')).toHaveTextContent('none');
+  openFailed.unmount();
+
+  const aborted = await renderFresh('tx_abort');
+  await waitFor(() => expect(screen.getByTestId('fresh-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('fresh-error').textContent).toMatch(/持久会话事务/);
+  expect(screen.getByTestId('fresh-user')).toHaveTextContent('none');
+  aborted.unmount();
+
+  const blocked = await renderFresh('blocked');
+  await waitFor(() => expect(screen.getByTestId('fresh-hydrating')).toHaveTextContent('false'), { timeout: 4500 });
+  expect(screen.getByTestId('fresh-error')).toHaveTextContent('持久会话存储打开超时或被其他标签页占用');
+  expect(screen.getByTestId('fresh-user')).toHaveTextContent('none');
+  const closesBefore = __idb.closeCount;
+  __idb.pendingBlocked?.();
+  await waitFor(() => expect(__idb.closeCount).toBeGreaterThan(closesBefore));
+  blocked.unmount();
+
+  const abortsBefore = __idb.abortCount;
+  const hung = await renderFresh('tx_hang');
+  await waitFor(() => expect(screen.getByTestId('fresh-hydrating')).toHaveTextContent('false'), { timeout: 4500 });
+  expect(screen.getByTestId('fresh-error')).toHaveTextContent('持久会话事务超时');
+  expect(screen.getByTestId('fresh-user')).toHaveTextContent('none');
+  expect(__idb.abortCount).toBeGreaterThan(abortsBefore);
+  hung.unmount();
+
+  const unavailable = await renderFresh('unavailable');
+  await waitFor(() => expect(screen.getByTestId('fresh-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('fresh-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('fresh-error')).toHaveTextContent('当前环境不支持持久会话存储');
+  unavailable.unmount();
+});
+
+// S23 第 20 轮：同址旧实例清理不删另一标签先提交的新实例；新实例独立恢复与退出。
+it('keeps a newer same-address login when the old instance cleans up and restores the new instance', async () => {
+  const oldSession = sessionFor('sid-same-addr-old', 'epoch-same-addr', owner, '');
+  seedIdbSession('', oldSession, 'sid-same-addr-old', 'epoch-same-addr', 0, 'login-old-1');
+  const first = render(<AuthProvider disableAutoWs><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-login')).toHaveTextContent('login-old-1'));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent(owner.id);
+
+  const newSession = sessionFor('sid-same-addr-new', 'epoch-same-addr', owner, '');
+  seedIdbSession('', newSession, 'sid-same-addr-new', 'epoch-same-addr', 0, 'login-new-2');
+  fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+  await waitFor(() => {
+    expect(__idb.stores.tombstones.get(JSON.stringify(['', 'login-old-1']))).toBeTruthy();
+  });
+  const preserved = readIdbSession('');
+  expect(preserved.pointer?.loginInstanceId).toBe('login-new-2');
+  expect(preserved.session?.accessToken).toBe(newSession.accessToken);
+  expect(preserved.tombstone).toBeNull();
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  first.unmount();
+
+  const second = render(<AuthProvider disableAutoWs><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-login')).toHaveTextContent('login-new-2'));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent(owner.id);
+  expect(screen.getByTestId('probe-token')).toHaveTextContent(newSession.accessToken);
+  fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+  await waitFor(() => {
+    expect(__idb.stores.tombstones.get(JSON.stringify(['', 'login-new-2']))).toBeTruthy();
+  });
+  expect(readIdbSession('').session).toBeNull();
+  second.unmount();
+});
+
+// S23 第 20 轮：旧续期遇到已提交墓碑返回 revoked，不复活、不写回旧实例。
+it('returns revoked for an in-flight refresh that meets a tombstone committed by another tab', async () => {
+  const session = sessionFor('sid-tombstone', 'epoch-tombstone', owner, '');
+  const seeded = seedIdbSession('', session, 'sid-tombstone', 'epoch-tombstone', 0, 'login-tombstone-1');
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const refreshResponses: string[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const auth = new Headers(init?.headers).get('Authorization');
+    if (url.pathname === '/api/v1/auth/me') {
+      if (auth === `Bearer ${session.accessToken}`) {
+        return new Response(JSON.stringify({ ok: false, error: {
+          code: ErrorCode.UNAUTHORIZED, message: 'expired', userMessage: '已过期',
+        } }), { status: 401, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, data: { user: owner } }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.pathname === '/api/v1/auth/refresh') {
+      refreshResponses.push(String(init?.body ?? ''));
+      return new Response(JSON.stringify({ ok: true, data: {
+        accessToken: accessTokenFor('sid-tombstone', 'epoch-tombstone', owner),
+        refreshToken: 'refresh-new-tombstone', user: owner,
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, data: {} }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  });
+  const rendered = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-login')).toHaveTextContent(seeded.loginInstanceId));
+  __idb.stores.tombstones.set(JSON.stringify(['', seeded.loginInstanceId]), {
+    id: JSON.stringify(['', seeded.loginInstanceId]), apiBase: '', loginInstanceId: seeded.loginInstanceId,
+    revokedAt: new Date().toISOString(), reason: 'another-tab-logout',
+  });
+  __idb.stores.sessions.delete(JSON.stringify(['', seeded.loginInstanceId]));
+  await expect(authRef!.api.getMe()).rejects.toMatchObject({ status: 401 });
+  expect(refreshResponses).toHaveLength(1);
+  await waitFor(() => expect(screen.getByTestId('probe-user')).toHaveTextContent('none'));
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(__idb.stores.tombstones.get(JSON.stringify(['', seeded.loginInstanceId]))).toBeTruthy();
+  expect(__idb.stores.sessions.get(JSON.stringify(['', seeded.loginInstanceId]))).toBeUndefined();
+  rendered.unmount();
+});
+
+// S23 第 20 轮：同一登录并发续期若另一标签先推进版本，迟到方核验复用已提交后代而不写回旧令牌。
+it('reuses the committed descendant when a concurrent refresh advances credentialRevision first', async () => {
+  vi.stubGlobal('BroadcastChannel', undefined);
+  const session1 = sessionFor('sid-reuse', 'epoch-reuse', owner, '');
+  const seeded = seedIdbSession('', session1, 'sid-reuse', 'epoch-reuse', getApiBaseGeneration(), 'login-reuse-1');
+  const tokenBase = accessTokenFor('sid-reuse', 'epoch-reuse', owner);
+  const token2 = tokenBase.replace(/\.signature$/, '.sig2');
+  const token3 = tokenBase.replace(/\.signature$/, '.sig3');
+  let refreshCalls = 0;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const auth = new Headers(init?.headers).get('Authorization');
+    if (url.pathname === '/api/v1/auth/me') {
+      if (auth === `Bearer ${session1.accessToken}`) {
+        return new Response(JSON.stringify({ ok: false, error: {
+          code: ErrorCode.UNAUTHORIZED, message: 'expired', userMessage: '已过期',
+        } }), { status: 401, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, data: { user: owner } }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.pathname === '/api/v1/auth/refresh') {
+      refreshCalls += 1;
+      return new Response(JSON.stringify({ ok: true, data: {
+        accessToken: refreshCalls === 1 ? token2 : token3,
+        refreshToken: `refresh-reuse-${refreshCalls}`,
+        user: owner,
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, data: {} }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  });
+  let auth1: ReturnType<typeof useAuth> | null = null;
+  let auth2: ReturnType<typeof useAuth> | null = null;
+  const first = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { auth1 = auth; }} />
+    </AuthProvider>,
+  );
+  const second = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { auth2 = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => {
+    expect(auth1?.loginInstanceId).toBe(seeded.loginInstanceId);
+    expect(auth2?.loginInstanceId).toBe(seeded.loginInstanceId);
+  });
+  expect((auth2 as ReturnType<typeof useAuth> | null)?.accessToken).toBe(session1.accessToken);
+
+  await act(async () => { await auth1!.api.getMe(); });
+  await waitFor(() => expect(auth1?.accessToken).toBe(token2));
+  expect(readIdbSession('').session?.credentialRevision).toBe(2);
+
+  await act(async () => { await auth2!.api.getMe(); });
+  await waitFor(() => expect(auth2?.accessToken).toBe(token2));
+  expect(refreshCalls).toBe(2);
+  const finalSession = readIdbSession('').session;
+  expect(finalSession?.credentialRevision).toBe(2);
+  expect(finalSession?.accessToken).toBe(token2);
+  first.unmount();
+  second.unmount();
+});
+
+// S23 第 20 轮：认证响应封套交接期间另一服务已写入选择时，旧封套安装返回 false 且不覆盖 B。
+it('rejects a stale auth envelope when another service selection committed before installation', async () => {
+  const sessionB = sessionFor('sid-envelope-b', 'epoch-envelope-b', owner, 'http://svc-b.s23.test');
+  const seededB = seedIdbSession(
+    'http://svc-b.s23.test', sessionB, 'sid-envelope-b', 'epoch-envelope-b', 1, 'login-envelope-b',
+  );
+  window.localStorage.setItem('nbot.apiBaseUrl', 'http://svc-a.s23.test');
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const rendered = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  const sessionA = sessionFor('sid-envelope-a', 'epoch-envelope-a', owner, 'http://svc-a.s23.test');
+  const installed = await authRef!.setSession({
+    kind: 'login',
+    auth: sessionA,
+    origin: { apiBase: 'http://svc-a.s23.test', serviceGeneration: getApiBaseGeneration() },
+  });
+  expect(installed).toBe(false);
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  const preserved = readIdbSession('http://svc-b.s23.test');
+  expect(preserved.pointer?.loginInstanceId).toBe(seededB.loginInstanceId);
+  expect(preserved.session?.accessToken).toBe(sessionB.accessToken);
+  expect(__idb.stores.sessions.get(JSON.stringify(['http://svc-a.s23.test', 'anything']))).toBeUndefined();
+  expect(__idb.stores.sessions.size).toBe(1);
+  rendered.unmount();
 });

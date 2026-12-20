@@ -1,8 +1,29 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import type { CodeSendQueueDeleteDto, CodeSendQueueListDto } from '@nbot/shared';
-import { NBotApiClient } from '../src/lib/api';
+import type { CodeQueuedSendDto, CodeSendQueueDeleteDto, CodeSendQueueListDto } from '@nbot/shared';
+import {
+  getApiBaseGeneration,
+  NBotApiClient,
+  setApiBaseUrl,
+  type QueueRequestIdentity,
+} from '../src/lib/api';
 import { useCodeSendQueue } from '../src/hooks/useCodeSendQueue';
+
+const identityA: QueueRequestIdentity = {
+  apiBase: 'http://hub-a.test',
+  serviceGeneration: 1,
+  loginInstanceId: 'login-a-1',
+  userId: '00000000-0000-4000-8000-000000000001',
+  role: 'owner',
+  sid: '00000000-0000-4000-8000-0000000000a1',
+  dataEpoch: '00000000-0000-4000-8000-0000000000e1',
+};
+const identityB: QueueRequestIdentity = {
+  ...identityA,
+  loginInstanceId: 'login-b-1',
+  apiBase: 'http://hub-b.test',
+};
+
 
 /**
  * S3：运行中排队止血的可测试核心。
@@ -22,6 +43,7 @@ function setup(sendCodeMessage: ReturnType<typeof vi.fn>) {
   const onError = vi.fn();
   const hook = renderHook(() =>
     useCodeSendQueue({
+      identity: identityA,
       api: { sendCodeMessage } as unknown as NBotApiClient,
       onSent,
       onQueued,
@@ -55,8 +77,9 @@ function serverQueueItem(
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((settle) => { resolve = settle; });
-  return { promise, resolve };
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((settle, fail) => { resolve = settle; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 describe('S3 运行中发送队列', () => {
@@ -68,10 +91,11 @@ describe('S3 运行中发送队列', () => {
       }),
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
 
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
 
     expect(result.current.bySession.s1).toMatchObject([{
       clientMsgId: 'client-第一条',
@@ -90,23 +114,24 @@ describe('S3 运行中发送队列', () => {
       }),
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
 
-    act(() => { result.current.enqueue('s1', makeInput('本地任务')); });
-    await act(async () => { await result.current.hydrate('s1'); });
+    act(() => { result.current.enqueue('s1', makeInput('本地任务'), identityA); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
 
     expect(result.current.bySession.s1.map((item) => item.clientMsgId))
       .toEqual(['client-服务端队首', 'client-本地任务']);
-    await act(async () => { await result.current.flush('s1'); });
+    await act(async () => { await result.current.flush('s1', identityA); });
     expect(sendCodeMessage).not.toHaveBeenCalled();
   });
 
   it('本地保留排队项与实时 sending 同批发生时采用较新状态', () => {
     const { result } = setup(vi.fn());
     act(() => {
-      result.current.retainServerQueued('s1', makeInput('第一条'), 'queued');
-      result.current.applyServerStatus('s1', 'client-第一条', 'sending');
+      result.current.retainServerQueued('s1', makeInput('第一条'), 'queued', identityA);
+      result.current.applyServerStatus('s1', 'client-第一条', 'sending', identityA);
     });
     expect(result.current.bySession.s1[0].status).toBe('sending');
   });
@@ -118,16 +143,17 @@ describe('S3 运行中发送队列', () => {
       .mockResolvedValueOnce({ items: [], statuses: { 'client-第一条': { status: 'sent' } } });
     const api = { sendCodeMessage, listCodeSendQueue } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
 
-    act(() => { result.current.retainServerQueued('s1', makeInput('第一条'), 'sending'); });
+    act(() => { result.current.retainServerQueued('s1', makeInput('第一条'), 'sending', identityA); });
     await waitFor(() => expect(result.current.bySession.s1?.[0]?.serverId).toBe('server-第一条'));
-    act(() => { result.current.enqueue('s1', makeInput('第二条')); });
-    await act(async () => { await result.current.hydrate('s1'); });
+    act(() => { result.current.enqueue('s1', makeInput('第二条'), identityA); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
 
     expect(result.current.bySession.s1.map((item) => item.clientMsgId)).toEqual(['client-第二条']);
-    await act(async () => { await result.current.flush('s1'); });
+    await act(async () => { await result.current.flush('s1', identityA); });
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
     expect(sendCodeMessage.mock.calls[0][1].clientMsgId).toBe('client-第二条');
   });
@@ -143,13 +169,14 @@ describe('S3 运行中发送队列', () => {
       }),
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
 
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     let recovery!: Promise<void>;
-    act(() => { recovery = result.current.hydrate('s1'); });
-    act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'sending'); });
+    act(() => { recovery = result.current.hydrate('s1', identityA); });
+    act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'sending', identityA); });
     await act(async () => {
       pending.resolve({ items: [serverQueueItem('第一条', 'queued')] });
       await recovery;
@@ -166,16 +193,17 @@ describe('S3 运行中发送队列', () => {
     } as unknown as NBotApiClient;
     const onSyncSuccess = vi.fn();
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(), onSyncSuccess,
     }));
 
     let recovery!: Promise<void>;
     await act(async () => {
-      result.current.enqueue('s2', makeInput('其他会话'));
-      recovery = result.current.hydrate('s1');
+      result.current.enqueue('s2', makeInput('其他会话'), identityA);
+      recovery = result.current.hydrate('s1', identityA);
       pending.resolve({ items: [serverQueueItem('第一条', 'queued')] });
       await recovery;
-      result.current.applyServerStatus('s1', 'client-第一条', 'sending');
+      result.current.applyServerStatus('s1', 'client-第一条', 'sending', identityA);
     });
 
     expect(result.current.bySession.s1).toMatchObject([{
@@ -196,13 +224,14 @@ describe('S3 运行中发送队列', () => {
       deleteCodeSendQueueItem: vi.fn().mockResolvedValue({ deletedId: 'server-第一条', deleted: true, status: 'deleted' }),
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
 
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     let recovery!: Promise<void>;
-    act(() => { recovery = result.current.hydrate('s1'); });
-    act(() => { result.current.remove('s1', result.current.bySession.s1[0].id); });
+    act(() => { recovery = result.current.hydrate('s1', identityA); });
+    act(() => { result.current.remove('s1', result.current.bySession.s1[0].id, identityA); });
     await act(async () => {
       pending.resolve({ items: [serverQueueItem('第一条')] });
       await recovery;
@@ -221,11 +250,11 @@ describe('S3 运行中发送队列', () => {
       listCodeSendQueue: vi.fn().mockResolvedValue({ items: [serverQueueItem('第一条')] }),
       deleteCodeSendQueueItem: vi.fn(),
     } as unknown as NBotApiClient;
-    const { result } = renderHook(() => useCodeSendQueue({ api, onSent: vi.fn(), onError }));
+    const { result } = renderHook(() => useCodeSendQueue({ identity: identityA, api, onSent: vi.fn(), onError }));
 
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
     const itemId = result.current.bySession.s1[0].id;
-    act(() => { result.current.remove('s1', itemId); });
+    act(() => { result.current.remove('s1', itemId, identityA); });
 
     expect(result.current.bySession.s1).toHaveLength(1);
     expect(onError).toHaveBeenCalledWith('s1', '任务正在提交，请稍后再删除');
@@ -244,13 +273,13 @@ describe('S3 运行中发送队列', () => {
         .mockResolvedValueOnce({ items: [] }),
       deleteCodeSendQueueItem: vi.fn().mockReturnValue(deletion.promise),
     } as unknown as NBotApiClient;
-    const { result } = renderHook(() => useCodeSendQueue({ api, onSent: vi.fn(), onError: vi.fn() }));
+    const { result } = renderHook(() => useCodeSendQueue({ identity: identityA, api, onSent: vi.fn(), onError: vi.fn() }));
 
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
     await waitFor(() => expect(result.current.bySession.s1[0].serverManaged).toBe(true));
     const itemId = result.current.bySession.s1[0].id;
-    act(() => { result.current.remove('s1', itemId); });
-    await act(async () => { await result.current.hydrate('s1'); });
+    act(() => { result.current.remove('s1', itemId, identityA); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     expect(result.current.bySession.s1).toHaveLength(1);
     await act(async () => {
       deletion.resolve({ deletedId: 'server-第一条', deleted: true, status: 'deleted' });
@@ -267,12 +296,13 @@ describe('S3 运行中发送队列', () => {
         .mockResolvedValueOnce({ items: [serverQueueItem('第一条', 'sending')] }),
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
 
     let oldRequest!: Promise<void>;
-    act(() => { oldRequest = result.current.hydrate('s1'); });
-    await act(async () => { await result.current.hydrate('s1'); });
+    act(() => { oldRequest = result.current.hydrate('s1', identityA); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     await act(async () => {
       pending.resolve({ items: [] });
       await oldRequest;
@@ -294,15 +324,16 @@ describe('S3 运行中发送队列', () => {
     const onSyncError = vi.fn();
     const onSyncSuccess = vi.fn();
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError, onSyncError, onSyncSuccess,
     }));
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
-    await act(async () => { await result.current.hydrate('s1'); });
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
 
     expect(result.current.bySession.s1[0].content).toBe('第一条');
     expect(onSyncError).toHaveBeenCalledWith('s1', '同步排队任务失败，请检查网络后重新打开会话');
     expect(onError).not.toHaveBeenCalled();
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     expect(onSyncSuccess).toHaveBeenCalledWith('s1');
   });
 
@@ -316,22 +347,23 @@ describe('S3 运行中发送队列', () => {
         .mockResolvedValueOnce({ items: [] }),
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(), onSyncError: vi.fn(),
     }));
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
     let sync!: Promise<void>;
-    act(() => { sync = result.current.hydrate('s1'); });
+    act(() => { sync = result.current.hydrate('s1', identityA); });
     let flush!: Promise<unknown>;
-    act(() => { flush = result.current.flush('s1'); });
+    act(() => { flush = result.current.flush('s1', identityA); });
     expect(sendCodeMessage).not.toHaveBeenCalled();
     await act(async () => { firstSnapshot.resolve({ items: [] }); await Promise.all([sync, flush]); });
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
-    act(() => { result.current.enqueue('s1', makeInput('第二条')); });
-    await act(async () => { await result.current.hydrate('s1'); });
-    await act(async () => { await result.current.flush('s1'); });
+    act(() => { result.current.enqueue('s1', makeInput('第二条'), identityA); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
+    await act(async () => { await result.current.flush('s1', identityA); });
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
-    await act(async () => { await result.current.hydrate('s1'); });
-    await act(async () => { await result.current.flush('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
+    await act(async () => { await result.current.flush('s1', identityA); });
     expect(sendCodeMessage).toHaveBeenCalledTimes(2);
   });
 
@@ -342,18 +374,19 @@ describe('S3 运行中发送队列', () => {
       listCodeSendQueue: vi.fn().mockResolvedValue({ items: [] }),
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
-      result.current.pauseSync('s1');
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
+      result.current.pauseSync('s1', identityA);
     });
-    await act(async () => { await result.current.flush('s1'); });
+    await act(async () => { await result.current.flush('s1', identityA); });
     expect(sendCodeMessage).not.toHaveBeenCalled();
     act(() => { result.current.resumeSync(); });
-    await act(async () => { await result.current.hydrate('s1'); });
-    await act(async () => { await result.current.flush('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
+    await act(async () => { await result.current.flush('s1', identityA); });
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
   });
 
@@ -364,18 +397,19 @@ describe('S3 运行中发送队列', () => {
       listCodeSendQueue: vi.fn().mockResolvedValue({ items: [] }),
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     act(() => {
-      result.current.enqueue('s1', makeInput('后台任务'));
+      result.current.enqueue('s1', makeInput('后台任务'), identityA);
       result.current.pauseAllSync();
     });
-    await act(async () => { await result.current.flush('s1'); });
+    await act(async () => { await result.current.flush('s1', identityA); });
     expect(sendCodeMessage).not.toHaveBeenCalled();
     act(() => { result.current.resumeSync(); });
-    await act(async () => { await result.current.hydrate('s1'); });
-    await act(async () => { await result.current.flush('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
+    await act(async () => { await result.current.flush('s1', identityA); });
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
   });
 
@@ -388,18 +422,19 @@ describe('S3 运行中发送队列', () => {
       listCodeSendQueue,
     } as unknown as NBotApiClient;
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError: vi.fn(),
     }));
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     act(() => { result.current.pauseAllSync(); });
-    await act(async () => { await result.current.hydrate('s1'); });
-    act(() => { result.current.enqueue('s1', makeInput('后台任务')); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
+    act(() => { result.current.enqueue('s1', makeInput('后台任务'), identityA); });
     act(() => { result.current.resumeSync(); });
-    await act(async () => { await result.current.hydrate('s2'); });
+    await act(async () => { await result.current.hydrate('s2', identityA); });
     listCodeSendQueue.mockReturnValueOnce(onlineSnapshot.promise);
     let flushes!: Promise<unknown[]>;
     act(() => {
-      flushes = Promise.all([result.current.flush('s1'), result.current.flush('s1')]);
+      flushes = Promise.all([result.current.flush('s1', identityA), result.current.flush('s1', identityA)]);
     });
     expect(sendCodeMessage).not.toHaveBeenCalled();
     expect(listCodeSendQueue.mock.calls.map(([sessionId]) => sessionId)).toEqual(['s1', 's1', 's2', 's1']);
@@ -411,13 +446,14 @@ describe('S3 运行中发送队列', () => {
     const sendCodeMessage = vi.fn().mockResolvedValue(okResult);
     const listCodeSendQueue = vi.fn().mockRejectedValueOnce(new Error('断线')).mockResolvedValueOnce({ items: [] });
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api: { sendCodeMessage, listCodeSendQueue }, onSent: vi.fn(), onError: vi.fn(),
     }));
 
-    act(() => { result.current.enqueue('s1', makeInput('后台任务')); });
-    await act(async () => { await result.current.flush('s1', { retrySync: true }); });
+    act(() => { result.current.enqueue('s1', makeInput('后台任务'), identityA); });
+    await act(async () => { await result.current.flush('s1', identityA, { retrySync: true }); });
     expect(sendCodeMessage).not.toHaveBeenCalled();
-    await act(async () => { await result.current.flush('s1', { retrySync: true }); });
+    await act(async () => { await result.current.flush('s1', identityA, { retrySync: true }); });
     expect(listCodeSendQueue).toHaveBeenCalledTimes(2);
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
   });
@@ -433,19 +469,20 @@ describe('S3 运行中发送队列', () => {
     } as unknown as NBotApiClient;
     const onError = vi.fn();
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api, onSent: vi.fn(), onError, onSyncError: vi.fn(),
     }));
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
     await waitFor(() => expect(onError).toHaveBeenCalled());
     const itemId = result.current.bySession.s1[0].id;
-    act(() => { result.current.remove('s1', itemId); });
+    act(() => { result.current.remove('s1', itemId, identityA); });
     expect(result.current.bySession.s1).toHaveLength(1);
     expect(api.deleteCodeSendQueueItem).not.toHaveBeenCalled();
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     expect(result.current.bySession.s1[0]).toMatchObject({ serverId: 'server-第一条', serverManaged: true });
-    act(() => { result.current.remove('s1', itemId); });
+    act(() => { result.current.remove('s1', itemId, identityA); });
     await waitFor(() => expect(result.current.bySession.s1).toEqual([]));
-    expect(api.deleteCodeSendQueueItem).toHaveBeenCalledWith('s1', 'server-第一条');
+    expect(api.deleteCodeSendQueueItem).toHaveBeenCalledWith('s1', 'server-第一条', expect.objectContaining({ loginInstanceId: identityA.loginInstanceId }));
   });
 
   it('入队响应未知且活动队列为空时仍阻止误删与误发', async () => {
@@ -457,13 +494,13 @@ describe('S3 运行中发送队列', () => {
       deleteCodeSendQueueItem: vi.fn(),
     } as unknown as NBotApiClient;
     const onError = vi.fn();
-    const { result } = renderHook(() => useCodeSendQueue({ api, onSent: vi.fn(), onError }));
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
+    const { result } = renderHook(() => useCodeSendQueue({ identity: identityA, api, onSent: vi.fn(), onError }));
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
     await waitFor(() => expect(onError).toHaveBeenCalled());
-    await act(async () => { await result.current.hydrate('s1'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
     const itemId = result.current.bySession.s1[0].id;
-    act(() => { result.current.remove('s1', itemId); });
-    await act(async () => { await result.current.flush('s1'); });
+    act(() => { result.current.remove('s1', itemId, identityA); });
+    await act(async () => { await result.current.flush('s1', identityA); });
 
     expect(result.current.bySession.s1).toHaveLength(1);
     expect(sendCodeMessage).not.toHaveBeenCalled();
@@ -479,21 +516,22 @@ describe('S3 运行中发送队列', () => {
     });
     const onSyncSuccess = vi.fn();
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api: { sendCodeMessage, listCodeSendQueue, deleteCodeSendQueueItem,
         enqueueCodeSendQueue: vi.fn().mockRejectedValue(new Error('响应丢失')) },
       onSent: vi.fn(), onError: vi.fn(), onSyncSuccess,
     }));
 
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
     await waitFor(() => expect(onSyncSuccess).toHaveBeenCalledWith('s1'));
-    expect(listCodeSendQueue).toHaveBeenCalledExactlyOnceWith('s1', ['client-第一条']);
+    expect(listCodeSendQueue).toHaveBeenCalledExactlyOnceWith('s1', ['client-第一条'], expect.objectContaining({ loginInstanceId: identityA.loginInstanceId }));
     const item = result.current.bySession.s1[0];
     expect(item).toMatchObject({ status: 'queued', serverManaged: false });
     if (action === '删除') {
-      act(() => { result.current.remove('s1', item.id); });
+      act(() => { result.current.remove('s1', item.id, identityA); });
       expect(sendCodeMessage).not.toHaveBeenCalled();
     } else {
-      await act(async () => { await result.current.retry('s1'); });
+      await act(async () => { await result.current.retry('s1', identityA); });
       expect(sendCodeMessage).toHaveBeenCalledExactlyOnceWith('s1', expect.objectContaining({ clientMsgId: 'client-第一条' }));
     }
     expect(result.current.bySession.s1).toEqual([]);
@@ -507,6 +545,7 @@ describe('S3 运行中发送队列', () => {
       const sendCodeMessage = vi.fn().mockResolvedValue(okResult);
       const listCodeSendQueue = vi.fn().mockResolvedValue({ items: [item] });
       const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
         api: {
           sendCodeMessage, listCodeSendQueue,
           ...(source === 'POST 成功' ? { enqueueCodeSendQueue: vi.fn().mockResolvedValue(item) } : {}),
@@ -515,29 +554,29 @@ describe('S3 运行中发送队列', () => {
       }));
 
       if (source === '队列快照') {
-        await act(async () => { await result.current.hydrate('s1'); });
+        await act(async () => { await result.current.hydrate('s1', identityA); });
       } else if (source === 'HTTP 202') {
         // 202 本身即确认托管，即使补读尚未查到活动行。
         listCodeSendQueue.mockResolvedValueOnce({ items: [] });
-        await act(async () => { result.current.retainServerQueued('s1', input, 'queued'); });
+        await act(async () => { result.current.retainServerQueued('s1', input, 'queued', identityA); });
       } else {
         await act(async () => {
-          result.current.enqueue('s1', input);
-          if (source === '实时推送') result.current.applyServerStatus('s1', item.clientMsgId, 'sending');
+          result.current.enqueue('s1', input, identityA);
+          if (source === '实时推送') result.current.applyServerStatus('s1', item.clientMsgId, 'sending', identityA);
         });
       }
       expect(result.current.bySession.s1).toMatchObject([{ clientMsgId: item.clientMsgId, serverManaged: true }]);
       act(() => { result.current.pauseAllSync(); });
       listCodeSendQueue.mockResolvedValue({ items: [], statuses: { [item.clientMsgId]: { status: 'not_found' } } });
       act(() => { result.current.resumeSync(); });
-      await act(async () => { await result.current.hydrate('s1'); });
-      expect(listCodeSendQueue).toHaveBeenLastCalledWith('s1', [item.clientMsgId]);
-      await act(async () => { await result.current.flush('s1'); });
+      await act(async () => { await result.current.hydrate('s1', identityA); });
+      expect(listCodeSendQueue).toHaveBeenLastCalledWith('s1', [item.clientMsgId], expect.objectContaining({ loginInstanceId: identityA.loginInstanceId }));
+      await act(async () => { await result.current.flush('s1', identityA); });
       expect(sendCodeMessage).not.toHaveBeenCalled();
       expect(result.current.bySession.s1).toEqual([]);
 
-      act(() => { result.current.applyServerStatus('s1', item.clientMsgId, 'sending'); });
-      await act(async () => { await result.current.flush('s1'); });
+      act(() => { result.current.applyServerStatus('s1', item.clientMsgId, 'sending', identityA); });
+      await act(async () => { await result.current.flush('s1', identityA); });
       expect(result.current.bySession.s1).toEqual([]);
       expect(sendCodeMessage).not.toHaveBeenCalled();
     }
@@ -552,8 +591,28 @@ describe('S3 运行中发送队列', () => {
       } }));
     });
     try {
-      const api = new NBotApiClient({ getAccessToken: () => null });
-      const result = await api.listCodeSendQueue('s1', [...ids, ids[0]]);
+      setApiBaseUrl(identityA.apiBase);
+      const ownership = {
+        apiBase: identityA.apiBase,
+        serviceGeneration: getApiBaseGeneration(),
+        sessionGeneration: 1,
+        token: 'token-a',
+        refreshToken: 'refresh-a',
+        loginInstanceId: identityA.loginInstanceId,
+        userId: identityA.userId,
+        role: 'owner' as const,
+        sid: identityA.sid,
+        dataEpoch: '00000000-0000-4000-8000-0000000000e1',
+        credentialRevision: 1,
+      };
+      const api = new NBotApiClient({
+        getAccessToken: () => 'token-a',
+        getRefreshToken: () => 'refresh-a',
+        getSessionGeneration: () => 1,
+        getCredentialOwnership: () => ownership,
+      });
+      const batchIdentity = { ...identityA, serviceGeneration: ownership.serviceGeneration };
+      const result = await api.listCodeSendQueue('s1', [...ids, ids[0]], batchIdentity);
       const urls = fetchMock.mock.calls.map(([input]) => new URL(String(input), 'http://localhost'));
       expect(urls.map((url) => url.searchParams.getAll('clientMsgId'))).toEqual([ids.slice(0, 50), ids.slice(50)]);
       expect(urls[0].search).toContain('?clientMsgId=review%2Cfixture&');
@@ -571,17 +630,18 @@ describe('S3 运行中发送队列', () => {
       items: [], statuses: { 'client-第一条': { status, error: status === 'canceled' ? error : null } },
     });
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api: { sendCodeMessage, listCodeSendQueue,
         enqueueCodeSendQueue: vi.fn().mockRejectedValue(new Error('响应丢失')) },
       onSent: vi.fn(), onError,
     }));
 
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
     await waitFor(() => expect(result.current.bySession.s1).toEqual([]));
-    expect(listCodeSendQueue).toHaveBeenCalledExactlyOnceWith('s1', ['client-第一条']);
+    expect(listCodeSendQueue).toHaveBeenCalledExactlyOnceWith('s1', ['client-第一条'], expect.objectContaining({ loginInstanceId: identityA.loginInstanceId }));
     expect(sendCodeMessage).not.toHaveBeenCalled();
     if (status === 'canceled') {
-      act(() => { result.current.applyServerStatus('s1', 'client-第一条', status, error); });
+      act(() => { result.current.applyServerStatus('s1', 'client-第一条', status, identityA, error); });
       expect(onError.mock.calls.filter(([, message]) => message === error)).toEqual([['s1', error]]);
     } else {
       expect(onError).toHaveBeenCalledTimes(1);
@@ -597,9 +657,9 @@ describe('S3 运行中发送队列', () => {
       listCodeSendQueue: vi.fn().mockResolvedValue({ items: [] }),
     } as unknown as NBotApiClient;
     const onError = vi.fn();
-    const { result } = renderHook(() => useCodeSendQueue({ api, onSent: vi.fn(), onError }));
-    act(() => { result.current.enqueue('s1', makeInput('第一条')); });
-    act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'canceled', '任务取消'); });
+    const { result } = renderHook(() => useCodeSendQueue({ identity: identityA, api, onSent: vi.fn(), onError }));
+    act(() => { result.current.enqueue('s1', makeInput('第一条'), identityA); });
+    act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'canceled', identityA, '任务取消'); });
     await act(async () => { reject(new Error('连接中断')); await pending.catch(() => undefined); });
 
     expect(result.current.bySession.s1).toEqual([]);
@@ -616,10 +676,10 @@ describe('S3 运行中发送队列', () => {
     } as unknown as NBotApiClient;
     const onError = vi.fn();
     const onSyncError = vi.fn();
-    const { result } = renderHook(() => useCodeSendQueue({ api, onSent: vi.fn(), onError, onSyncError }));
+    const { result } = renderHook(() => useCodeSendQueue({ identity: identityA, api, onSent: vi.fn(), onError, onSyncError }));
     let recovery!: Promise<void>;
-    act(() => { recovery = result.current.hydrate('s1'); });
-    act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'canceled', '任务取消'); });
+    act(() => { recovery = result.current.hydrate('s1', identityA); });
+    act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'canceled', identityA, '任务取消'); });
     await act(async () => { reject(new Error('连接中断')); await recovery; });
 
     expect(onError).toHaveBeenCalledTimes(1);
@@ -631,14 +691,15 @@ describe('S3 运行中发送队列', () => {
     const pending = deferred<CodeSendQueueDeleteDto>();
     const listCodeSendQueue = vi.fn().mockResolvedValue({ items: [serverQueueItem('第一条')] });
     const { result } = renderHook(() => useCodeSendQueue({
+      identity: identityA,
       api: { sendCodeMessage: vi.fn(), listCodeSendQueue,
         deleteCodeSendQueueItem: vi.fn().mockReturnValue(pending.promise) },
       onSent: vi.fn(), onError: vi.fn(),
     }));
 
-    await act(async () => { await result.current.hydrate('s1'); });
-    act(() => { result.current.remove('s1', result.current.bySession.s1[0].id); });
-    act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'sending'); });
+    await act(async () => { await result.current.hydrate('s1', identityA); });
+    act(() => { result.current.remove('s1', result.current.bySession.s1[0].id, identityA); });
+    act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'sending', identityA); });
     await act(async () => {
       pending.resolve({ deletedId: 'server-第一条', deleted: false, status: 'queued', error: null });
       await pending.promise;
@@ -658,24 +719,24 @@ describe('S3 运行中发送队列', () => {
         error: status === 'canceled' ? '任务取消' : null,
       } satisfies CodeSendQueueDeleteDto);
       const api = { sendCodeMessage: vi.fn(), listCodeSendQueue, deleteCodeSendQueueItem, listCodeMessages };
-      const { result } = renderHook(() => useCodeSendQueue({ api, onSent: vi.fn(), onError }));
+      const { result } = renderHook(() => useCodeSendQueue({ identity: identityA, api, onSent: vi.fn(), onError }));
 
-      await act(async () => { await result.current.hydrate('s1'); });
-      await act(async () => { result.current.remove('s1', result.current.bySession.s1[0].id); });
+      await act(async () => { await result.current.hydrate('s1', identityA); });
+      await act(async () => { result.current.remove('s1', result.current.bySession.s1[0].id, identityA); });
       if (status === 'queued' || status === 'sending') {
         expect(result.current.bySession.s1).toMatchObject([{ status, serverManaged: true }]);
       } else {
         expect(result.current.bySession.s1).toEqual([]);
-        act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'queued'); });
+        act(() => { result.current.applyServerStatus('s1', 'client-第一条', 'queued', identityA); });
         expect(result.current.bySession.s1).toEqual([]);
       }
       if (status === 'canceled') {
-        act(() => { result.current.applyServerStatus('s1', 'client-第一条', status, '任务取消'); });
+        act(() => { result.current.applyServerStatus('s1', 'client-第一条', status, identityA, '任务取消'); });
         expect(onError).toHaveBeenCalledExactlyOnceWith('s1', '任务取消');
       } else {
         expect(onError).not.toHaveBeenCalled();
       }
-      expect(deleteCodeSendQueueItem).toHaveBeenCalledExactlyOnceWith('s1', 'server-第一条');
+      expect(deleteCodeSendQueueItem).toHaveBeenCalledExactlyOnceWith('s1', 'server-第一条', expect.objectContaining({ loginInstanceId: identityA.loginInstanceId }));
       expect(listCodeSendQueue).toHaveBeenCalledTimes(1);
       expect(listCodeMessages).not.toHaveBeenCalled();
     }
@@ -685,13 +746,13 @@ describe('S3 运行中发送队列', () => {
     const { result } = setup(vi.fn());
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
     act(() => {
-      result.current.enqueue('s1', makeInput('第二条'));
+      result.current.enqueue('s1', makeInput('第二条'), identityA);
     });
     act(() => {
-      result.current.enqueue('s1', makeInput('第三条'));
+      result.current.enqueue('s1', makeInput('第三条'), identityA);
     });
 
     const initial = result.current.bySession['s1'];
@@ -702,7 +763,7 @@ describe('S3 运行中发送队列', () => {
     ]);
 
     act(() => {
-      result.current.remove('s1', initial[1].id);
+      result.current.remove('s1', initial[1].id, identityA);
     });
 
     const afterRemove = result.current.bySession['s1'];
@@ -718,14 +779,14 @@ describe('S3 运行中发送队列', () => {
     const { result, onSent } = setup(sendCodeMessage);
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
     act(() => {
-      result.current.enqueue('s1', makeInput('第二条'));
+      result.current.enqueue('s1', makeInput('第二条'), identityA);
     });
 
     await act(async () => {
-      await result.current.flush('s1');
+      await result.current.flush('s1', identityA);
     });
 
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
@@ -737,7 +798,7 @@ describe('S3 运行中发送队列', () => {
     expect(onSent).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      await result.current.flush('s1');
+      await result.current.flush('s1', identityA);
     });
     expect(sendCodeMessage).toHaveBeenCalledTimes(2);
     expect(sendCodeMessage.mock.calls[1][1].content).toBe('第二条');
@@ -766,12 +827,12 @@ describe('S3 运行中发送队列', () => {
     const { result, onSent, onQueued, onError } = setup(sendCodeMessage);
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
     const queueItemId = result.current.bySession['s1'][0].id;
 
     await act(async () => {
-      await result.current.flush('s1');
+      await result.current.flush('s1', identityA);
     });
 
     expect(result.current.bySession['s1']).toHaveLength(1);
@@ -788,7 +849,7 @@ describe('S3 运行中发送队列', () => {
     expect(onQueued).toHaveBeenCalledWith('s1', queuedResult);
 
     act(() => {
-      result.current.applyServerStatus('s1', 'client-第一条', 'sent');
+      result.current.applyServerStatus('s1', 'client-第一条', 'sent', identityA);
     });
 
     expect(result.current.bySession['s1']).toEqual([]);
@@ -806,12 +867,12 @@ describe('S3 运行中发送队列', () => {
     const { result, onSent, onError } = setup(sendCodeMessage);
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
-      result.current.applyServerStatus('s1', 'client-第一条', 'sent');
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
+      result.current.applyServerStatus('s1', 'client-第一条', 'sent', identityA);
     });
 
     await act(async () => {
-      await result.current.flush('s1');
+      await result.current.flush('s1', identityA);
     });
 
     expect(result.current.bySession['s1']).toEqual([]);
@@ -833,15 +894,15 @@ describe('S3 运行中发送队列', () => {
     const input = makeInput('第一条');
 
     act(() => {
-      result.current.enqueue('s1', input);
+      result.current.enqueue('s1', input, identityA);
     });
     act(() => {
-      result.current.applyServerStatus('s1', 'client-第一条', terminal);
-      result.current.applyServerStatus('s1', 'client-第一条', stale);
+      result.current.applyServerStatus('s1', 'client-第一条', terminal, identityA);
+      result.current.applyServerStatus('s1', 'client-第一条', stale, identityA);
     });
 
     await act(async () => {
-      await result.current.flush('s1');
+      await result.current.flush('s1', identityA);
     });
 
     expect(result.current.bySession['s1']).toEqual([]);
@@ -850,7 +911,7 @@ describe('S3 运行中发送队列', () => {
 
     if (terminal === 'canceled') {
       act(() => {
-        result.current.retainServerQueued('s1', input, 'queued');
+        result.current.retainServerQueued('s1', input, 'queued', identityA);
       });
       expect(result.current.bySession['s1']).toEqual([]);
     }
@@ -881,17 +942,17 @@ describe('S3 运行中发送队列', () => {
     const onSent = vi.fn();
     const onError = vi.fn();
     const { result } = renderHook(() =>
-      useCodeSendQueue({ api, onSent, onError })
+      useCodeSendQueue({ identity: identityA, api, onSent, onError })
     );
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
     await act(async () => {
       await Promise.resolve();
     });
     act(() => {
-      result.current.retainServerQueued('s1', makeInput('第一条'), 'sending');
+      result.current.retainServerQueued('s1', makeInput('第一条'), 'sending', identityA);
     });
     await act(async () => {
       await Promise.resolve();
@@ -900,7 +961,7 @@ describe('S3 运行中发送队列', () => {
     expect(retainedItem.serverId).toBe('server-item-1');
 
     act(() => {
-      result.current.remove('s1', retainedItem.id);
+      result.current.remove('s1', retainedItem.id, identityA);
     });
     await act(async () => {
       await Promise.resolve();
@@ -912,13 +973,13 @@ describe('S3 运行中发送队列', () => {
 
     serverStatus = 'queued';
     act(() => {
-      result.current.applyServerStatus('s1', 'client-第一条', 'queued');
+      result.current.applyServerStatus('s1', 'client-第一条', 'queued', identityA);
     });
     expect(result.current.bySession['s1'][0].status).toBe('queued');
 
     serverStatus = 'sent';
     act(() => {
-      result.current.remove('s1', retainedItem.id);
+      result.current.remove('s1', retainedItem.id, identityA);
     });
     await act(async () => {
       await Promise.resolve();
@@ -937,14 +998,14 @@ describe('S3 运行中发送队列', () => {
     const { result, onError } = setup(sendCodeMessage);
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
     act(() => {
-      result.current.enqueue('s1', makeInput('第二条'));
+      result.current.enqueue('s1', makeInput('第二条'), identityA);
     });
 
     await act(async () => {
-      await result.current.flush('s1');
+      await result.current.flush('s1', identityA);
     });
 
     const failed = result.current.bySession['s1'];
@@ -955,12 +1016,12 @@ describe('S3 运行中发送队列', () => {
 
     // 未重试前再次 flush 不得跳过失败队首
     await act(async () => {
-      await result.current.flush('s1');
+      await result.current.flush('s1', identityA);
     });
     expect(sendCodeMessage).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      await result.current.retry('s1');
+      await result.current.retry('s1', identityA);
     });
     expect(sendCodeMessage).toHaveBeenCalledTimes(2);
     expect(sendCodeMessage.mock.calls[1][1].content).toBe('第一条');
@@ -980,14 +1041,14 @@ describe('S3 运行中发送队列', () => {
     const { result } = setup(sendCodeMessage);
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
 
     let first: Promise<unknown> | undefined;
     let second: Promise<unknown> | undefined;
     await act(async () => {
-      first = result.current.flush('s1');
-      second = result.current.flush('s1');
+      first = result.current.flush('s1', identityA);
+      second = result.current.flush('s1', identityA);
       expect(sendCodeMessage).toHaveBeenCalledTimes(1);
       resolveSend?.(okResult);
       await first;
@@ -1001,14 +1062,14 @@ describe('S3 运行中发送队列', () => {
     const { result, onError } = setup(vi.fn());
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
     act(() => {
-      result.current.enqueue('s1', makeInput('第二条'));
+      result.current.enqueue('s1', makeInput('第二条'), identityA);
     });
 
     act(() => {
-      result.current.applyServerStatus('s1', 'client-第一条', 'sent');
+      result.current.applyServerStatus('s1', 'client-第一条', 'sent', identityA);
     });
 
     expect(result.current.bySession['s1'].map((item) => item.content)).toEqual([
@@ -1021,16 +1082,11 @@ describe('S3 运行中发送队列', () => {
     const { result, onError } = setup(vi.fn());
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
 
     act(() => {
-      result.current.applyServerStatus(
-        's1',
-        'client-第一条',
-        'canceled',
-        '排队任务派发超时，已取消，请重发'
-      );
+      result.current.applyServerStatus('s1', 'client-第一条', 'canceled', identityA, '排队任务派发超时，已取消，请重发');
     });
 
     expect(result.current.bySession['s1']).toEqual([]);
@@ -1045,24 +1101,383 @@ describe('S3 运行中发送队列', () => {
     const { result } = setup(sendCodeMessage);
 
     act(() => {
-      result.current.enqueue('s1', makeInput('第一条'));
+      result.current.enqueue('s1', makeInput('第一条'), identityA);
     });
 
     act(() => {
-      result.current.applyServerStatus('s1', 'client-第一条', 'sending');
+      result.current.applyServerStatus('s1', 'client-第一条', 'sending', identityA);
     });
     expect(result.current.bySession['s1'][0].status).toBe('sending');
 
     act(() => {
-      result.current.applyServerStatus(
-        's1',
-        'client-第一条',
-        'queued',
-        'Worker 未确认，自动重试'
-      );
+      result.current.applyServerStatus('s1', 'client-第一条', 'queued', identityA, 'Worker 未确认，自动重试');
     });
     expect(result.current.bySession['s1'][0].status).toBe('queued');
     expect(result.current.bySession['s1'][0].error).toBe('Worker 未确认，自动重试');
     expect(sendCodeMessage).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('S23 第 20 轮 私有队列来源身份与跨实例隔离', () => {
+  function realClient(options: {
+    token?: string | null;
+    generation?: number;
+    ownership?: Record<string, unknown> | null;
+    onAuthRevoked?: (reason: string) => void;
+    onTokensRefreshed?: (envelope: { auth: { accessToken: string; refreshToken: string; user: unknown } }) => void;
+  } = {}) {
+    const state = {
+      token: options.token === undefined ? 'token-a' : options.token,
+      generation: options.generation ?? 1,
+      ownership: options.ownership as Record<string, unknown> | null | undefined,
+    };
+    const client = new NBotApiClient({
+      getAccessToken: () => state.token,
+      getRefreshToken: () => 'refresh-a',
+      getSessionGeneration: () => state.generation,
+      getCredentialOwnership: () => state.ownership as never,
+      onCredentialOwnershipInvalid: () => { state.token = null; state.ownership = null; },
+      onTokensRefreshed: (envelope) => options.onTokensRefreshed?.(envelope as never),
+      onAuthRevoked: options.onAuthRevoked,
+    });
+    return { client, state };
+  }
+
+  function ownershipFor(identity: QueueRequestIdentity, token = 'token-a', generation = 1) {
+    return {
+      apiBase: identity.apiBase,
+      serviceGeneration: identity.serviceGeneration,
+      sessionGeneration: generation,
+      token,
+      refreshToken: 'refresh-a',
+      loginInstanceId: identity.loginInstanceId,
+      userId: identity.userId,
+      role: 'owner' as const,
+      sid: typeof identity.sid === 'string' ? identity.sid : null,
+      dataEpoch: typeof identity.dataEpoch === 'string' ? identity.dataEpoch : null,
+      credentialRevision: 1,
+    };
+  }
+
+  it('fails closed with zero fetch for missing or mismatched queue identities', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+      JSON.stringify({ ok: true, data: { items: [], statuses: {} } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ));
+    try {
+      setApiBaseUrl(identityA.apiBase);
+      const generation = getApiBaseGeneration();
+      const identity: QueueRequestIdentity = {
+        ...identityA,
+        serviceGeneration: generation,
+        sid: '00000000-0000-4000-8000-0000000000a1',
+        dataEpoch: '00000000-0000-4000-8000-0000000000e1',
+      };
+      const { client, state } = realClient({ ownership: ownershipFor(identity) });
+      const invalid: Array<unknown> = [
+        undefined,
+        null,
+        { ...identity, apiBase: 'http://hub-other.test' },
+        { ...identity, serviceGeneration: generation + 1 },
+        { ...identity, loginInstanceId: 'login-other' },
+        { ...identity, userId: 'other-user' },
+        { ...identity, role: 'family' },
+        { ...identity, sid: '00000000-0000-4000-8000-0000000000a2' },
+        { ...identity, dataEpoch: '00000000-0000-4000-8000-0000000000e2' },
+      ];
+      for (const candidate of invalid) {
+        await expect(client.listCodeSendQueue('s1', undefined, candidate as QueueRequestIdentity))
+          .rejects.toMatchObject({ status: expect.any(Number) });
+        await expect(client.listCodeSendQueue('s1', ['id-1'], candidate as QueueRequestIdentity))
+          .rejects.toMatchObject({ status: expect.any(Number) });
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      state.token = null;
+      state.ownership = null;
+      await expect(client.listCodeSendQueue('s1', undefined, identity)).rejects.toMatchObject({ status: 401 });
+      await expect(client.listCodeSendQueue('s1', ['id-1'], identity)).rejects.toMatchObject({ status: 401 });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // A→B→A：即使地址回到原值，旧服务代身份也不能沿用。
+      const generationBefore = getApiBaseGeneration();
+      setApiBaseUrl('http://hub-b.test');
+      setApiBaseUrl(identityA.apiBase);
+      const afterRoundTrip = realClient({
+        ownership: { ...ownershipFor(identity), serviceGeneration: generationBefore },
+      });
+      await expect(afterRoundTrip.client.listCodeSendQueue('s1', ['id-1'], identity))
+        .rejects.toMatchObject({ status: 0, code: 'SERVICE_CHANGED' });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('merges first-batch 401 refresh, replays the same fixed URL once and finishes >50 batches', async () => {
+    const base = 'http://hub-queue-refresh.test';
+    setApiBaseUrl(base);
+    const generation = getApiBaseGeneration();
+    const identity: QueueRequestIdentity = {
+      ...identityA,
+      apiBase: base,
+      serviceGeneration: generation,
+      sid: '00000000-0000-4000-8000-0000000000a1',
+      dataEpoch: '00000000-0000-4000-8000-0000000000e1',
+    };
+    const ids = Array.from({ length: 55 }, (_, index) => `queue-${index}`);
+    const calls: Array<{ url: string; auth: string | null }> = [];
+    let refreshCalls = 0;
+    let revoked = 0;
+    const tokenA2 = 'token-a2';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const auth = new Headers(init?.headers).get('Authorization');
+      calls.push({ url: String(input), auth });
+      if (url.pathname === '/api/v1/auth/refresh') {
+        refreshCalls += 1;
+        return new Response(JSON.stringify({ ok: true, data: {
+          accessToken: tokenA2, refreshToken: 'refresh-a2', user: { id: identity.userId, role: 'owner' },
+        } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.pathname === '/api/v1/ping') {
+        if (auth === 'Bearer token-a') {
+          return new Response(JSON.stringify({ ok: false, error: {
+            code: 'UNAUTHORIZED', message: 'expired', userMessage: '已过期',
+          } }), { status: 401, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ ok: true, data: { pong: true } }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.pathname.endsWith('/send-queue')) {
+        if (auth === 'Bearer token-a') {
+          return new Response(JSON.stringify({ ok: false, error: {
+            code: 'UNAUTHORIZED', message: 'expired', userMessage: '已过期',
+          } }), { status: 401, headers: { 'content-type': 'application/json' } });
+        }
+        const batch = url.searchParams.getAll('clientMsgId');
+        return new Response(JSON.stringify({ ok: true, data: {
+          items: [],
+          statuses: Object.fromEntries(batch.map((id) => [id, { status: 'not_found' }])),
+        } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, data: {} }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    });
+    try {
+      const { client, state } = realClient({
+        ownership: ownershipFor(identity),
+        onAuthRevoked: () => { revoked += 1; },
+        onTokensRefreshed: (envelope) => {
+          state.token = envelope.auth.accessToken;
+          state.generation += 1;
+          state.ownership = {
+            ...(state.ownership as Record<string, unknown>),
+            token: envelope.auth.accessToken,
+            refreshToken: envelope.auth.refreshToken,
+            sessionGeneration: state.generation,
+          };
+        },
+      });
+      const [result, pong] = await Promise.all([
+        client.listCodeSendQueue('s1', ids, identity),
+        client.request<{ pong: boolean }>('/api/v1/ping'),
+      ]);
+      expect(pong).toEqual({ pong: true });
+      expect(refreshCalls).toBe(1);
+      expect(revoked).toBe(0);
+      expect(Object.keys(result.statuses ?? {})).toEqual(ids);
+      const batchCalls = calls.filter((call) => call.url.includes('/send-queue'));
+      expect(batchCalls).toHaveLength(3);
+      expect(batchCalls[0].auth).toBe('Bearer token-a');
+      expect(batchCalls[1].url).toBe(batchCalls[0].url);
+      expect(batchCalls[1].auth).toBe('Bearer token-a2');
+      expect(new URL(batchCalls[0].url).searchParams.getAll('clientMsgId')).toHaveLength(50);
+      expect(batchCalls[2].auth).toBe('Bearer token-a2');
+      expect(new URL(batchCalls[2].url).searchParams.getAll('clientMsgId')).toHaveLength(5);
+      expect(calls.filter((call) => call.url.includes('/send-queue')).every((call) =>
+        call.url.startsWith(`${base}/api/v1/code/sessions/s1/send-queue`))).toBe(true);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('stops remaining batches and discards partial results when service changes or auth is revoked', async () => {
+    const baseA = 'http://hub-queue-stop-a.test';
+    const baseB = 'http://hub-queue-stop-b.test';
+    setApiBaseUrl(baseA);
+    const generation = getApiBaseGeneration();
+    const identity: QueueRequestIdentity = {
+      ...identityA,
+      apiBase: baseA,
+      serviceGeneration: generation,
+      sid: '00000000-0000-4000-8000-0000000000a1',
+      dataEpoch: '00000000-0000-4000-8000-0000000000e1',
+    };
+    const ids = Array.from({ length: 55 }, (_, index) => `stop-${index}`);
+
+    const switchCalls: string[] = [];
+    const switchFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      switchCalls.push(String(input));
+      setApiBaseUrl(baseB);
+      return new Response(JSON.stringify({ ok: true, data: {
+        items: [], statuses: { [ids[0]!]: { status: 'queued' } },
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    try {
+      const { client } = realClient({ ownership: ownershipFor(identity) });
+      await expect(client.listCodeSendQueue('s1', ids, identity))
+        .rejects.toMatchObject({ status: 0, code: 'SERVICE_CHANGED' });
+      expect(switchCalls).toHaveLength(1);
+    } finally {
+      switchFetch.mockRestore();
+    }
+
+    setApiBaseUrl(baseA);
+    const generationA2 = getApiBaseGeneration();
+    const identityA2: QueueRequestIdentity = { ...identity, serviceGeneration: generationA2 };
+    let revokedReason: string | null = null;
+    const revokedCalls: string[] = [];
+    const revokedFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      revokedCalls.push(String(input));
+      return new Response(JSON.stringify({ ok: false, error: {
+        code: 'AUTH_REVOKED', message: 'revoked', userMessage: '账号已被停用或移除，已下线',
+      } }), { status: 401, headers: { 'content-type': 'application/json' } });
+    });
+    try {
+      const { client } = realClient({
+        ownership: ownershipFor(identityA2),
+        onAuthRevoked: (reason) => { revokedReason = reason; },
+      });
+      await expect(client.listCodeSendQueue('s1', ids, identityA2))
+        .rejects.toMatchObject({ status: 401, code: 'AUTH_REVOKED' });
+      expect(revokedCalls).toHaveLength(1);
+      expect(revokedReason).toContain('账号已被停用或移除');
+    } finally {
+      revokedFetch.mockRestore();
+    }
+  });
+
+  it('isolates same sessionId and clientMsgId across hook instances and drops old delayed callbacks', async () => {
+    const listA = deferred<CodeSendQueueListDto>();
+    const listB = deferred<CodeSendQueueListDto>();
+    const enqueueA = deferred<CodeQueuedSendDto>();
+    const listCodeSendQueue = vi.fn()
+      .mockReturnValueOnce(listA.promise)
+      .mockReturnValueOnce(listB.promise);
+    const enqueueCodeSendQueue = vi.fn().mockReturnValueOnce(enqueueA.promise);
+    const onErrorB = vi.fn();
+    const onSyncSuccessB = vi.fn();
+    const api = {
+      sendCodeMessage: vi.fn(),
+      listCodeSendQueue,
+      enqueueCodeSendQueue,
+    } as unknown as NBotApiClient;
+    const hook = renderHook(
+      ({ identity }: { identity: QueueRequestIdentity }) => useCodeSendQueue({
+        api,
+        identity,
+        onSent: vi.fn(),
+        onError: onErrorB,
+        onSyncSuccess: onSyncSuccessB,
+      }),
+      { initialProps: { identity: identityA } },
+    );
+    let pendingA!: Promise<void>;
+    act(() => { pendingA = hook.result.current.hydrate('s1', identityA); });
+    act(() => {
+      hook.result.current.enqueue('s1', { content: 'shared', clientMsgId: 'client-shared', workflowSkill: 'auto' }, identityA);
+    });
+    hook.rerender({ identity: identityB });
+    let pendingB!: Promise<void>;
+    act(() => { pendingB = hook.result.current.hydrate('s1', identityB); });
+
+    await act(async () => {
+      listA.resolve({ items: [{
+        id: 'server-a', sessionId: 's1', clientMsgId: 'client-shared', content: 'A 旧项',
+        workflowSkill: 'auto', attachments: [], status: 'queued', position: 1, createdAt: new Date().toISOString(),
+      } as never] });
+      enqueueA.reject(new Error('A enqueue failed late'));
+      await pendingA;
+    });
+    expect(hook.result.current.bySession.s1 ?? []).toEqual([]);
+    expect(onErrorB).not.toHaveBeenCalled();
+    expect(onSyncSuccessB).not.toHaveBeenCalled();
+
+    // 旧身份回调迟到时不得认领 B 的同名会话。
+    await act(async () => { await hook.result.current.hydrate('s1', identityA); });
+    expect(listCodeSendQueue).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      listB.resolve({ items: [{
+        id: 'server-b', sessionId: 's1', clientMsgId: 'client-shared', content: 'B 新项',
+        workflowSkill: 'auto', attachments: [], status: 'sending', position: 1, createdAt: new Date().toISOString(),
+      } as never] });
+      await pendingB;
+    });
+    expect(hook.result.current.bySession.s1).toMatchObject([{
+      clientMsgId: 'client-shared', serverId: 'server-b', content: 'B 新项', status: 'sending',
+    }]);
+    expect(onSyncSuccessB).toHaveBeenCalledWith('s1');
+  });
+
+  it('keeps the same queue scope when accessToken changes for the same login identity', async () => {
+    const base = 'http://hub-queue-scope.test';
+    setApiBaseUrl(base);
+    const generation = getApiBaseGeneration();
+    const identity: QueueRequestIdentity = {
+      ...identityA,
+      apiBase: base,
+      serviceGeneration: generation,
+      sid: '00000000-0000-4000-8000-0000000000a1',
+      dataEpoch: '00000000-0000-4000-8000-0000000000e1',
+    };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      ok: true, data: { items: [{
+        id: 'server-1', sessionId: 's1', clientMsgId: 'client-1', content: '保留项',
+        workflowSkill: 'auto', attachments: [], status: 'queued', position: 1, createdAt: new Date().toISOString(),
+      }] },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    try {
+      const state = {
+        token: 'token-a',
+        generation: 1,
+        ownership: ownershipFor(identity),
+      };
+      const api = new NBotApiClient({
+        getAccessToken: () => state.token,
+        getRefreshToken: () => 'refresh-a',
+        getSessionGeneration: () => state.generation,
+        getCredentialOwnership: () => state.ownership,
+      });
+      const onSyncSuccess = vi.fn();
+      const hook = renderHook(
+        ({ currentIdentity }: { currentIdentity: QueueRequestIdentity }) => useCodeSendQueue({
+          api, identity: currentIdentity, onSent: vi.fn(), onError: vi.fn(), onSyncSuccess,
+        }),
+        { initialProps: { currentIdentity: identity } },
+      );
+      await act(async () => { await hook.result.current.hydrate('s1', identity); });
+      expect(hook.result.current.bySession.s1).toHaveLength(1);
+      expect(onSyncSuccess).toHaveBeenCalledTimes(1);
+      expect(hook.result.current.resumeSync()).toBe(false);
+
+      // 同登录自然续期：令牌与会话代变化，但队列来源身份不变。
+      state.token = 'token-a-renewed';
+      state.generation = 2;
+      state.ownership = {
+        ...state.ownership,
+        token: state.token,
+        sessionGeneration: state.generation,
+      };
+      hook.rerender({ currentIdentity: { ...identity } });
+      expect(hook.result.current.bySession.s1).toMatchObject([{ clientMsgId: 'client-1', content: '保留项' }]);
+      expect(hook.result.current.resumeSync()).toBe(false);
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 });

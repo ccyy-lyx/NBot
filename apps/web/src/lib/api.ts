@@ -166,6 +166,84 @@ function decodeAccessTokenRefreshClaims(token: string | null | undefined): Acces
   }
 }
 
+function normalizeQueueClaim(value: string | number | null | undefined): string | null {
+  if (value === undefined || value === null) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  return UUID_PATTERN.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
+/** 仅读取访问令牌中的 sid/dataEpoch 供队列来源比对，不校验签名，不限制 ep 为 UUID。 */
+function readOptionalTokenContextClaims(
+  token: string | null | undefined
+): { sid: string | null; dataEpoch: string | null } {
+  if (!token) return { sid: null, dataEpoch: null };
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return { sid: null, dataEpoch: null };
+  try {
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+    const payload = JSON.parse(atob(padded)) as { sid?: unknown; ep?: unknown };
+    return {
+      sid: typeof payload.sid === 'string' ? normalizeQueueClaim(payload.sid) : null,
+      dataEpoch:
+        typeof payload.ep === 'string' || (typeof payload.ep === 'number' && Number.isFinite(payload.ep))
+          ? normalizeQueueClaim(payload.ep)
+          : null,
+    };
+  } catch {
+    return { sid: null, dataEpoch: null };
+  }
+}
+
+export function isValidQueueRequestIdentity(
+  identity: QueueRequestIdentity | null | undefined
+): identity is QueueRequestIdentity {
+  if (!identity || typeof identity !== 'object') return false;
+  if (typeof identity.apiBase !== 'string') return false;
+  if (!Number.isInteger(identity.serviceGeneration) || identity.serviceGeneration < 0) return false;
+  if (typeof identity.loginInstanceId !== 'string' || !identity.loginInstanceId.trim()) return false;
+  if (typeof identity.userId !== 'string' || !identity.userId.trim()) return false;
+  if (typeof identity.role !== 'string' || !identity.role.trim()) return false;
+  if (identity.sid !== undefined && (typeof identity.sid !== 'string' || !identity.sid.trim())) return false;
+  if (
+    identity.dataEpoch !== undefined &&
+    !(
+      (typeof identity.dataEpoch === 'string' && Boolean(identity.dataEpoch.trim())) ||
+      (typeof identity.dataEpoch === 'number' && Number.isFinite(identity.dataEpoch))
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function getQueueRequestIdentityKey(identity: QueueRequestIdentity): string {
+  return JSON.stringify([
+    identity.apiBase,
+    identity.serviceGeneration,
+    identity.loginInstanceId.trim(),
+    identity.userId.trim(),
+    identity.role.trim(),
+    normalizeQueueClaim(identity.sid) ?? '',
+    normalizeQueueClaim(identity.dataEpoch) ?? '',
+  ]);
+}
+
+export function freezeQueueRequestIdentity(identity: QueueRequestIdentity): QueueRequestIdentity {
+  const sid = normalizeQueueClaim(identity.sid);
+  const dataEpoch = normalizeQueueClaim(identity.dataEpoch);
+  return Object.freeze({
+    apiBase: identity.apiBase,
+    serviceGeneration: identity.serviceGeneration,
+    loginInstanceId: identity.loginInstanceId.trim(),
+    userId: identity.userId.trim(),
+    role: identity.role.trim(),
+    ...(sid !== null ? { sid } : {}),
+    ...(dataEpoch !== null ? { dataEpoch } : {}),
+  });
+}
+
 function createRefreshIntentId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -222,7 +300,7 @@ export interface ApiHooks {
   getCredentialOwnership?: () => CredentialOwnership | null;
   /** 凭据归属未知或失配时通知认证上下文清除旧归属，避免旧令牌被继续使用。 */
   onCredentialOwnershipInvalid?: () => void;
-  onTokensRefreshed?: (auth: AuthResp) => void;
+  onTokensRefreshed?: (envelope: AuthRefreshEnvelope) => RefreshInstallResult | Promise<RefreshInstallResult>;
   onAuthRevoked?: (reason: string) => void;
   onForbidden?: (userMessage: string) => void;
 }
@@ -250,7 +328,69 @@ export interface CredentialOwnership {
   sessionGeneration: number;
   token: string;
   refreshToken: string | null;
+  loginInstanceId?: string;
+  userId?: string;
+  role?: UserSummary['role'];
+  sid?: string | null;
+  dataEpoch?: string | null;
+  credentialRevision?: number;
 }
+
+/** 私有队列读写的可证明来源身份；切服/失权/重登/换代后不可沿用旧值。 */
+export interface QueueRequestIdentity {
+  apiBase: string;
+  serviceGeneration: number;
+  loginInstanceId: string;
+  userId: string;
+  role: string;
+  sid?: string;
+  dataEpoch?: number | string;
+}
+
+/** 认证响应目标归属封套：实际确定请求目标时冻结，直达安装边界。 */
+export interface AuthResponseOrigin {
+  apiBase: string;
+  serviceGeneration: number;
+}
+
+/** 续期响应来源封套：另携原登录实例、账号/角色、已知 sid/dataEpoch 与原凭据版本。 */
+export interface AuthRefreshOrigin extends AuthResponseOrigin {
+  loginInstanceId: string;
+  userId: string;
+  role: UserSummary['role'];
+  sid: string | null;
+  dataEpoch: string | null;
+  credentialRevision: number;
+  sessionGeneration: number;
+}
+
+export interface AuthResponseEnvelope {
+  kind: 'setup' | 'login' | 'join';
+  auth: AuthResp;
+  origin: AuthResponseOrigin;
+}
+
+export interface AuthRefreshEnvelope {
+  kind: 'refresh';
+  auth: AuthResp;
+  origin: AuthRefreshOrigin;
+}
+
+export type AnyAuthEnvelope = AuthResponseEnvelope | AuthRefreshEnvelope;
+
+/** 供分册 B（M2-BIZ-32）零耦合对接的来源身份快照。 */
+export interface AuthRequestIdentity {
+  apiBase: string;
+  serviceGeneration: number;
+  loginInstanceId: string;
+  userId: string;
+  role: UserSummary['role'];
+  sid: string | null;
+  dataEpoch: string | null;
+  credentialRevision: number;
+}
+
+export type RefreshInstallResult = 'installed' | 'reused' | 'stale' | 'revoked' | boolean | void;
 
 type SessionIdentity = { token: string; generation: number; apiBase: string; serviceGeneration: number };
 export type RequestIdentity = SessionIdentity;
@@ -258,9 +398,21 @@ type RefreshOutcome =
   | { status: 'ok'; identity: SessionIdentity | null }
   | { status: 'revoked' | 'failed' | 'stale' };
 
+export function normalizeApiBase(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isValidUserRole(value: unknown): value is UserSummary['role'] {
+  return value === 'owner' || value === 'family';
+}
+
 function readStoredApiBase(): string {
   try {
-    return window.localStorage.getItem(API_BASE_STORAGE_KEY) ?? '';
+    return normalizeApiBase(window.localStorage.getItem(API_BASE_STORAGE_KEY) ?? '');
   } catch {
     return '';
   }
@@ -273,6 +425,14 @@ export function getApiBaseUrl(): string {
 
 /** 当前服务归属代际；地址每变化一次递增，旧地址在途响应/刷新/重放按此失效。 */
 export function getApiBaseGeneration(): number {
+  return apiBaseGeneration;
+}
+
+/** 与 IndexedDB 事务已提交的 serviceGeneration 对齐，只允许单调向前推进。 */
+export function syncApiBaseGeneration(persistedGeneration: number): number {
+  if (Number.isInteger(persistedGeneration) && persistedGeneration > apiBaseGeneration) {
+    apiBaseGeneration = persistedGeneration;
+  }
   return apiBaseGeneration;
 }
 
@@ -320,7 +480,7 @@ export function subscribeApiBaseChange(listener: ApiBaseListener): () => void {
 export function setApiBaseUrl(url: string): void {
   const previous = readStoredApiBase();
   try {
-    const clean = url.trim().replace(/\/+$/, '');
+    const clean = normalizeApiBase(url);
     if (!clean) {
       window.localStorage.removeItem(API_BASE_STORAGE_KEY);
     } else {
@@ -378,6 +538,97 @@ export class NBotApiClient {
     return getApiBaseUrl() === base && apiBaseGeneration === serviceGeneration;
   }
 
+  private matchesQueueIdentityOwnership(
+    expected: QueueRequestIdentity,
+    ownership: CredentialOwnership | null,
+    currentToken: string | null
+  ): boolean {
+    if (!isValidQueueRequestIdentity(expected) || !currentToken || !ownership) return false;
+    if (ownership.token !== currentToken) return false;
+    if (ownership.sessionGeneration !== (this.hooks.getSessionGeneration?.() ?? 0)) return false;
+    if (ownership.apiBase !== expected.apiBase) return false;
+    if (ownership.serviceGeneration !== expected.serviceGeneration) return false;
+    if (!this.isServiceScopeCurrent(expected.apiBase, expected.serviceGeneration)) return false;
+    if (typeof ownership.loginInstanceId !== 'string' || ownership.loginInstanceId.trim() !== expected.loginInstanceId.trim()) {
+      return false;
+    }
+    if (typeof ownership.userId !== 'string' || ownership.userId.trim() !== expected.userId.trim()) return false;
+    if (typeof ownership.role !== 'string' || ownership.role.trim() !== expected.role.trim()) return false;
+
+    const tokenClaims = readOptionalTokenContextClaims(currentToken);
+    const expectedSid = normalizeQueueClaim(expected.sid);
+    const currentSid = normalizeQueueClaim(ownership.sid ?? tokenClaims.sid);
+    // 已知 sid 必须一致；无 sid 仅允许在已证明同一 loginInstanceId 上沿 DR-04 引导绑定首个 sid。
+    if (expectedSid !== null && currentSid !== expectedSid) return false;
+
+    const expectedEpoch = normalizeQueueClaim(expected.dataEpoch);
+    const currentEpoch = normalizeQueueClaim(ownership.dataEpoch ?? tokenClaims.dataEpoch);
+    if (expectedEpoch !== null && currentEpoch !== expectedEpoch) return false;
+    if (expectedEpoch === null && currentEpoch !== null) return false;
+    return true;
+  }
+
+  /** 仅在会话目录/原卡被接受、用户操作发起或 WS 订阅建立时冻结当前已证队列身份。 */
+  public captureQueueRequestIdentity(): QueueRequestIdentity | null {
+    const token = this.hooks.getAccessToken();
+    const ownership = this.hooks.getCredentialOwnership?.() ?? null;
+    if (!token || !ownership) return null;
+    if (
+      ownership.token !== token ||
+      ownership.sessionGeneration !== (this.hooks.getSessionGeneration?.() ?? 0) ||
+      !this.isServiceScopeCurrent(ownership.apiBase, ownership.serviceGeneration)
+    ) {
+      return null;
+    }
+    if (
+      typeof ownership.loginInstanceId !== 'string' || !ownership.loginInstanceId.trim() ||
+      typeof ownership.userId !== 'string' || !ownership.userId.trim() ||
+      typeof ownership.role !== 'string' || !ownership.role.trim()
+    ) {
+      return null;
+    }
+    const tokenClaims = readOptionalTokenContextClaims(token);
+    const sid = normalizeQueueClaim(ownership.sid ?? tokenClaims.sid);
+    const dataEpoch = normalizeQueueClaim(ownership.dataEpoch ?? tokenClaims.dataEpoch);
+    return freezeQueueRequestIdentity({
+      apiBase: ownership.apiBase,
+      serviceGeneration: ownership.serviceGeneration,
+      loginInstanceId: ownership.loginInstanceId.trim(),
+      userId: ownership.userId.trim(),
+      role: ownership.role.trim(),
+      ...(sid !== null ? { sid } : {}),
+      ...(dataEpoch !== null ? { dataEpoch } : {}),
+    });
+  }
+
+  /** 校验既定队列来源是否仍归属当前服务、登录实例、账号、角色、sid 与数据代。 */
+  public isQueueRequestIdentityCurrent(identity: QueueRequestIdentity | null | undefined): boolean {
+    if (!isValidQueueRequestIdentity(identity)) return false;
+    return this.matchesQueueIdentityOwnership(
+      identity,
+      this.hooks.getCredentialOwnership?.() ?? null,
+      this.hooks.getAccessToken()
+    );
+  }
+
+  private assertQueueRequestIdentityCurrent(
+    identity: QueueRequestIdentity | null | undefined
+  ): asserts identity is QueueRequestIdentity {
+    if (!isValidQueueRequestIdentity(identity)) throw this.authChangedError();
+    if (!this.isServiceScopeCurrent(identity.apiBase, identity.serviceGeneration)) {
+      throw this.serviceChangedError();
+    }
+    if (
+      !this.matchesQueueIdentityOwnership(
+        identity,
+        this.hooks.getCredentialOwnership?.() ?? null,
+        this.hooks.getAccessToken()
+      )
+    ) {
+      throw this.authChangedError();
+    }
+  }
+
   private serviceChangedError(): ApiClientError {
     return new ApiClientError(0, {
       code: SERVICE_CHANGED_CODE,
@@ -422,6 +673,39 @@ export class NBotApiClient {
       sid: claims.sid,
       dataEpoch: claims.dataEpoch,
       intentId: this.refreshIntent.intentId,
+    };
+  }
+
+  /** 从当前会话归属构建不可篡改的续期来源封套；缺失任一必备字段时 fail closed 返回 null。 */
+  private buildRefreshOrigin(origin: SessionIdentity | null): AuthRefreshOrigin | null {
+    if (!origin || !this.hooks.getCredentialOwnership) return null;
+    const ownership = this.hooks.getCredentialOwnership();
+    if (
+      !ownership ||
+      ownership.apiBase !== origin.apiBase ||
+      ownership.serviceGeneration !== origin.serviceGeneration ||
+      ownership.token !== origin.token ||
+      ownership.sessionGeneration !== origin.generation ||
+      !isNonEmptyString(ownership.loginInstanceId) ||
+      !isNonEmptyString(ownership.userId) ||
+      !isValidUserRole(ownership.role) ||
+      typeof ownership.credentialRevision !== 'number' ||
+      !Number.isInteger(ownership.credentialRevision) ||
+      ownership.credentialRevision < 1
+    ) {
+      return null;
+    }
+    const claims = decodeAccessTokenRefreshClaims(origin.token);
+    return {
+      apiBase: ownership.apiBase,
+      serviceGeneration: ownership.serviceGeneration,
+      loginInstanceId: ownership.loginInstanceId,
+      userId: ownership.userId,
+      role: ownership.role,
+      sid: ownership.sid !== undefined ? ownership.sid : (claims?.sid ?? null),
+      dataEpoch: ownership.dataEpoch !== undefined ? ownership.dataEpoch : (claims?.dataEpoch ?? null),
+      credentialRevision: ownership.credentialRevision,
+      sessionGeneration: ownership.sessionGeneration,
     };
   }
 
@@ -521,21 +805,25 @@ export class NBotApiClient {
     return { headers: { Authorization: `Bearer ${identity.token}` }, skipRefresh: true };
   }
 
-  /** 通用 JSON 请求方法（内置 30s 超时与 401 过期单次静默续期） */
-  public async request<T>(
+  /** 内部统一请求实现：在实际确定请求目标时冻结 { apiBase, serviceGeneration } 并贯穿正文读取。 */
+  private async requestWithOrigin<T>(
     path: string,
     init: RequestInit & {
       timeoutMs?: number;
       skipRefresh?: boolean;
       notifyForbidden?: boolean;
       expectedOwnership?: CredentialOwnership | null;
+      expectedOrigin?: AuthResponseOrigin | null;
+      expectedQueueIdentity?: QueueRequestIdentity | null;
     } = {}
-  ): Promise<T> {
+  ): Promise<{ data: T; origin: AuthResponseOrigin }> {
     const {
       timeoutMs = DEFAULT_TIMEOUT_MS,
       skipRefresh = false,
       notifyForbidden = true,
       expectedOwnership = null,
+      expectedOrigin = null,
+      expectedQueueIdentity = null,
       ...fetchInit
     } = init;
     const headers = new Headers(fetchInit.headers);
@@ -545,7 +833,27 @@ export class NBotApiClient {
     let serviceGeneration: number;
     let requestIdentity: SessionIdentity | null = null;
 
-    if (expectedOwnership) {
+    if (expectedQueueIdentity) {
+      // 私有队列请求禁止匿名回落：必须在发出前证明原来源仍为当前登录，并冻结 URL 目标。
+      this.assertQueueRequestIdentityCurrent(expectedQueueIdentity);
+      requestIdentity = this.captureRequestIdentity();
+      if (
+        !requestIdentity ||
+        requestIdentity.apiBase !== expectedQueueIdentity.apiBase ||
+        requestIdentity.serviceGeneration !== expectedQueueIdentity.serviceGeneration
+      ) {
+        throw this.authChangedError();
+      }
+      base = expectedQueueIdentity.apiBase;
+      serviceGeneration = expectedQueueIdentity.serviceGeneration;
+      if (explicitAuthorization) {
+        if (explicitAuthorization !== `Bearer ${requestIdentity.token}`) {
+          throw this.authChangedError();
+        }
+      } else {
+        headers.set('Authorization', `Bearer ${requestIdentity.token}`);
+      }
+    } else if (expectedOwnership) {
       // 主动登出等已清理本地态的请求只允许发往原归属地址，服务已切换则直接拒绝。
       base = expectedOwnership.apiBase;
       serviceGeneration = expectedOwnership.serviceGeneration;
@@ -580,6 +888,9 @@ export class NBotApiClient {
       }
       base = getApiBaseUrl();
       serviceGeneration = apiBaseGeneration;
+    }
+    if (expectedOrigin && (base !== expectedOrigin.apiBase || serviceGeneration !== expectedOrigin.serviceGeneration)) {
+      throw this.serviceChangedError();
     }
     if (
       fetchInit.body &&
@@ -682,9 +993,14 @@ export class NBotApiClient {
         throw this.serviceChangedError();
       }
       if (replay && this.isOriginSessionCurrent(replay.identity)) {
+        if (expectedQueueIdentity && !this.isQueueRequestIdentityCurrent(expectedQueueIdentity)) {
+          throw this.isServiceScopeCurrent(base, serviceGeneration)
+            ? this.authChangedError()
+            : this.serviceChangedError();
+        }
         const retryHeaders = new Headers(fetchInit.headers);
         retryHeaders.delete('Authorization');
-        return this.request<T>(path, { ...init, headers: retryHeaders, skipRefresh: true });
+        return this.requestWithOrigin<T>(path, { ...init, headers: retryHeaders, skipRefresh: true });
       }
       if (res.status === 403 && notifyForbidden &&
           this.isOriginSessionCurrent(requestIdentity, base, serviceGeneration)) {
@@ -694,7 +1010,26 @@ export class NBotApiClient {
       throw new ApiClientError(res.status, errBody);
     }
 
-    return payload.data;
+    if (expectedQueueIdentity) {
+      this.assertQueueRequestIdentityCurrent(expectedQueueIdentity);
+    }
+    return { data: payload.data, origin: { apiBase: base, serviceGeneration } };
+  }
+
+  /** 通用 JSON 请求方法（内置 30s 超时与 401 过期单次静默续期） */
+  public async request<T>(
+    path: string,
+    init: RequestInit & {
+      timeoutMs?: number;
+      skipRefresh?: boolean;
+      notifyForbidden?: boolean;
+      expectedOwnership?: CredentialOwnership | null;
+      expectedOrigin?: AuthResponseOrigin | null;
+      expectedQueueIdentity?: QueueRequestIdentity | null;
+    } = {}
+  ): Promise<T> {
+    const { data } = await this.requestWithOrigin<T>(path, init);
+    return data;
   }
 
   /** JSON 请求和 PDF 上传共用令牌续期，正常过期后各重放原请求一次。 */
@@ -749,24 +1084,60 @@ export class NBotApiClient {
       if (!refreshToken) {
         return { status: 'failed' };
       }
+      const refreshOrigin = this.buildRefreshOrigin(origin);
+      if (!refreshOrigin) {
+        return { status: 'stale' };
+      }
       this.refreshingOrigin = origin;
       let promise: Promise<RefreshOutcome> | null = null;
       promise = (async (): Promise<RefreshOutcome> => {
         try {
-          const refreshed = await this.request<AuthResp>('/api/v1/auth/refresh', {
+          const refreshed = await this.requestWithOrigin<AuthResp>('/api/v1/auth/refresh', {
             method: 'POST',
             body: JSON.stringify(this.buildRefreshRequestBody(refreshToken, origin)),
             skipRefresh: true,
+            expectedOrigin: { apiBase: refreshOrigin.apiBase, serviceGeneration: refreshOrigin.serviceGeneration },
           });
+          if (
+            refreshed.origin.apiBase !== refreshOrigin.apiBase ||
+            refreshed.origin.serviceGeneration !== refreshOrigin.serviceGeneration
+          ) {
+            return { status: 'stale' };
+          }
           if (!this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
             return { status: 'stale' };
           }
-          this.hooks.onTokensRefreshed?.(refreshed);
-          this.refreshIntent = null;
+          const installResult = await this.hooks.onTokensRefreshed?.({
+            kind: 'refresh',
+            auth: refreshed.data,
+            origin: refreshOrigin,
+          });
+          if (installResult === 'revoked') {
+            return { status: 'revoked' };
+          }
+          if (installResult === 'stale' || installResult === false) {
+            return { status: 'stale' };
+          }
+          if (!this.isServiceScopeCurrent(refreshOrigin.apiBase, refreshOrigin.serviceGeneration)) {
+            return { status: 'stale' };
+          }
           const identity = this.captureRequestIdentity();
+          const installedOwnership = this.hooks.getCredentialOwnership?.();
+          if (
+            !identity ||
+            identity.apiBase !== refreshOrigin.apiBase ||
+            identity.serviceGeneration !== refreshOrigin.serviceGeneration ||
+            (installedOwnership && installedOwnership.loginInstanceId !== refreshOrigin.loginInstanceId)
+          ) {
+            return { status: 'stale' };
+          }
+          this.refreshIntent = null;
           this.rememberRefresh(origin, identity);
           return { status: 'ok', identity };
         } catch (err) {
+          if (err instanceof ApiClientError && err.code === SERVICE_CHANGED_CODE) {
+            return { status: 'stale' };
+          }
           if (
             err instanceof ApiClientError &&
             err.code === ErrorCode.AUTH_REVOKED
@@ -793,41 +1164,56 @@ export class NBotApiClient {
     return this.request('/api/v1/auth/status', { skipRefresh: true });
   }
 
-  public setupOwner(body: SetupOwnerReq): Promise<AuthResp> {
-    return this.request('/api/v1/auth/setup-owner', {
+  public async setupOwner(body: SetupOwnerReq): Promise<AuthResponseEnvelope> {
+    const { data, origin } = await this.requestWithOrigin<AuthResp>('/api/v1/auth/setup-owner', {
       method: 'POST',
       body: JSON.stringify(body),
       skipRefresh: true,
     });
+    return { kind: 'setup', auth: data, origin };
   }
 
-  public login(body: LoginReq): Promise<AuthResp> {
-    return this.request('/api/v1/auth/login', {
+  public async login(body: LoginReq): Promise<AuthResponseEnvelope> {
+    const { data, origin } = await this.requestWithOrigin<AuthResp>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify(body),
       skipRefresh: true,
     });
+    return { kind: 'login', auth: data, origin };
   }
 
-  public joinInvite(body: JoinInviteReq): Promise<AuthResp> {
-    return this.request('/api/v1/auth/join-invite', {
+  public async joinInvite(body: JoinInviteReq): Promise<AuthResponseEnvelope> {
+    const { data, origin } = await this.requestWithOrigin<AuthResp>('/api/v1/auth/join-invite', {
       method: 'POST',
       body: JSON.stringify(body),
       skipRefresh: true,
     });
+    return { kind: 'join', auth: data, origin };
   }
 
-  public refreshSession(refreshToken: string): Promise<AuthResp> {
+  public async refreshSession(refreshToken: string): Promise<AuthRefreshEnvelope> {
     const token = this.hooks.getAccessToken();
     const origin = this.captureRequestIdentity();
     if (token && !origin) {
-      return Promise.reject(this.authChangedError());
+      throw this.authChangedError();
     }
-    return this.request('/api/v1/auth/refresh', {
+    const refreshOrigin = this.buildRefreshOrigin(origin);
+    if (!refreshOrigin) {
+      throw this.authChangedError();
+    }
+    const { data, origin: settledOrigin } = await this.requestWithOrigin<AuthResp>('/api/v1/auth/refresh', {
       method: 'POST',
       body: JSON.stringify(this.buildRefreshRequestBody(refreshToken, origin)),
       skipRefresh: true,
+      expectedOrigin: { apiBase: refreshOrigin.apiBase, serviceGeneration: refreshOrigin.serviceGeneration },
     });
+    if (
+      settledOrigin.apiBase !== refreshOrigin.apiBase ||
+      settledOrigin.serviceGeneration !== refreshOrigin.serviceGeneration
+    ) {
+      throw this.serviceChangedError();
+    }
+    return { kind: 'refresh', auth: data, origin: refreshOrigin };
   }
 
   public logoutSession(
@@ -1930,41 +2316,68 @@ export class NBotApiClient {
   /** O10：持久队列（刷新/换端不丢） */
   public async listCodeSendQueue(
     sessionId: string,
-    clientMsgIds: readonly string[] = []
+    clientMsgIds: readonly string[] | undefined,
+    identity: QueueRequestIdentity
   ): Promise<CodeSendQueueListDto> {
+    this.assertQueueRequestIdentityCurrent(identity);
+    const frozenIdentity = freezeQueueRequestIdentity(identity);
     const path = `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue`;
-    const ids = [...new Set(clientMsgIds)];
-    if (ids.length === 0) return this.request(path);
+    const ids = [...new Set(clientMsgIds ?? [])];
+    if (ids.length === 0) {
+      const result = await this.request<CodeSendQueueListDto>(path, {
+        expectedQueueIdentity: frozenIdentity,
+      });
+      this.assertQueueRequestIdentityCurrent(frozenIdentity);
+      return result;
+    }
 
     let items: CodeQueuedSendDto[] = [];
     let statuses: CodeSendQueueListDto['statuses'];
     for (let start = 0; start < ids.length; start += 50) {
+      this.assertQueueRequestIdentityCurrent(frozenIdentity);
       const query = new URLSearchParams();
       for (const id of ids.slice(start, start + 50)) query.append('clientMsgId', id);
-      const result = await this.request<CodeSendQueueListDto>(`${path}?${query}`);
+      const result = await this.request<CodeSendQueueListDto>(`${path}?${query}`, {
+        expectedQueueIdentity: frozenIdentity,
+      });
+      this.assertQueueRequestIdentityCurrent(frozenIdentity);
       items = result.items;
       if (result.statuses) statuses = { ...statuses, ...result.statuses };
     }
+    this.assertQueueRequestIdentityCurrent(frozenIdentity);
     return statuses ? { items, statuses } : { items };
   }
 
   public enqueueCodeSendQueue(
     sessionId: string,
-    body: CodeSendMessageReq
+    body: CodeSendMessageReq,
+    identity?: QueueRequestIdentity
   ): Promise<CodeQueuedSendDto> {
+    if (identity !== undefined) this.assertQueueRequestIdentityCurrent(identity);
+    const frozenIdentity = identity ? freezeQueueRequestIdentity(identity) : null;
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue`,
-      { method: 'POST', body: JSON.stringify(body) }
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+        ...(frozenIdentity ? { expectedQueueIdentity: frozenIdentity } : {}),
+      }
     );
   }
 
   public deleteCodeSendQueueItem(
     sessionId: string,
-    itemId: string
+    itemId: string,
+    identity?: QueueRequestIdentity
   ): Promise<CodeSendQueueDeleteDto> {
+    if (identity !== undefined) this.assertQueueRequestIdentityCurrent(identity);
+    const frozenIdentity = identity ? freezeQueueRequestIdentity(identity) : null;
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/send-queue/${encodeURIComponent(itemId)}`,
-      { method: 'DELETE' }
+      {
+        method: 'DELETE',
+        ...(frozenIdentity ? { expectedQueueIdentity: frozenIdentity } : {}),
+      }
     );
   }
 

@@ -11,7 +11,7 @@ import {
   ApiClientError,
   getApiBaseGeneration,
   getApiBaseUrl,
-  setApiBaseUrl,
+  normalizeApiBase,
   subscribeApiBaseChange,
 } from '../lib/api';
 import { isTauriDesktop } from '../lib/desktopBridge';
@@ -54,7 +54,14 @@ function isBundledLocalOrigin(): boolean {
 }
 
 export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
-  const { api, setSession, revokedReason, clearRevokedReason } = useAuth();
+  const {
+    api,
+    setSession,
+    switchServiceBase,
+    authStorageError,
+    revokedReason,
+    clearRevokedReason,
+  } = useAuth();
   const initialInvite = readInviteFromUrl();
   const nativeAndroid = isAndroidNative();
   const nativeDesktop = isTauriDesktop();
@@ -128,14 +135,18 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
     return unsubscribe;
   }, [probeAuthStatus]);
 
-  const applyServerUrl = (rawUrl: string): boolean => {
-    const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  const applyServerUrl = async (rawUrl: string): Promise<boolean> => {
+    const trimmed = normalizeApiBase(rawUrl);
     if (trimmed && !/^https?:\/\//i.test(trimmed)) {
       setErrorText('云端中枢地址必须以 http:// 或 https:// 开头');
       return false;
     }
     const previous = getApiBaseUrl();
-    setApiBaseUrl(trimmed);
+    const committed = await switchServiceBase(trimmed);
+    if (committed === null) {
+      setErrorText('切换服务失败：持久会话存储不可用或已超时');
+      return false;
+    }
     setServerUrlInput(trimmed);
     setErrorText(null);
     if (previous === trimmed) {
@@ -154,9 +165,9 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
     clearRevokedReason();
 
     // 安卓 APK 与 Tauri 桌面端从本地静态包加载，登录前必须有有效云端中枢地址
-    const trimmedServer = serverUrlInput.trim().replace(/\/+$/, '');
+    const trimmedServer = normalizeApiBase(serverUrlInput);
     if (trimmedServer !== getApiBaseUrl()) {
-      if (!applyServerUrl(trimmedServer)) {
+      if (!(await applyServerUrl(trimmedServer))) {
         return;
       }
     }
@@ -190,7 +201,7 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
 
     try {
       if (tab === 'setup') {
-        const resp = await api.setupOwner({
+        const envelope = await api.setupOwner({
           username: username.trim(),
           displayName: ownerDisplayName.trim() || '主人',
           password,
@@ -198,18 +209,24 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
           deviceLabel: ownerDeviceLabel,
         });
         if (!requestStillCurrent()) return;
-        setSession(resp);
+        const installed = await setSession(envelope);
+        if (!installed && requestStillCurrent()) {
+          setErrorText('登录响应已失效或持久会话存储不可用，请重试');
+        }
       } else if (tab === 'login') {
-        const resp = await api.login({
+        const envelope = await api.login({
           username: username.trim(),
           password,
           deviceType: ownerDeviceType,
           deviceLabel: ownerDeviceLabel,
         });
         if (!requestStillCurrent()) return;
-        setSession(resp);
+        const installed = await setSession(envelope);
+        if (!installed && requestStillCurrent()) {
+          setErrorText('登录响应已失效或持久会话存储不可用，请重试');
+        }
       } else {
-        const resp = await api.joinInvite({
+        const envelope = await api.joinInvite({
           inviteCode: inviteCode.trim().toUpperCase(),
           username: familyUsername.trim(),
           password: familyPassword,
@@ -218,7 +235,10 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
           deviceLabel: inviteDeviceLabel,
         });
         if (!requestStillCurrent()) return;
-        setSession(resp);
+        const installed = await setSession(envelope);
+        if (!installed && requestStillCurrent()) {
+          setErrorText('登录响应已失效或持久会话存储不可用，请重试');
+        }
       }
     } catch (err) {
       if (!requestStillCurrent()) return;
@@ -301,6 +321,19 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
             }}
           >
             {revokedReason}
+          </div>
+        )}
+        {authStorageError && (
+          <div
+            role="alert"
+            className="rounded-2xl px-4 py-3 text-xs font-medium border"
+            style={{
+              backgroundColor: 'var(--red-soft)',
+              color: 'var(--red)',
+              borderColor: 'var(--red-border)',
+            }}
+          >
+            {authStorageError}
           </div>
         )}
 
@@ -573,7 +606,7 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
                   />
                   <button
                     type="button"
-                    onClick={() => applyServerUrl(serverUrlInput)}
+                    onClick={() => { void applyServerUrl(serverUrlInput); }}
                     className="px-3 py-1.5 rounded-xl border font-semibold cursor-pointer shrink-0"
                     style={{
                       backgroundColor: 'var(--subtle-bg)',

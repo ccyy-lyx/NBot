@@ -97,10 +97,13 @@ import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQue
 import {
   ApiClientError,
   codeActivityConflictMessage,
+  freezeQueueRequestIdentity,
   getApiBaseGeneration,
   getApiBaseUrl,
+  getQueueRequestIdentityKey,
   subscribeApiBaseChange,
   type NBotApiClient,
+  type QueueRequestIdentity,
 } from './lib/api';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
 import {
@@ -247,6 +250,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     user,
     accessToken,
     authGeneration,
+    loginInstanceId,
     apiBase: authApiBase,
     serviceGeneration: authServiceGeneration,
     api,
@@ -539,6 +543,67 @@ export function AppContent({ initialPath }: AppRouterProps) {
   if (codeSourceReadRef.current.generationKey !== attentionGeneration) {
     codeSourceReadRef.current = createSourceReadScope(attentionGeneration);
   }
+  const activeQueueIdentity = useMemo<QueueRequestIdentity | null>(() => {
+    if (!isOwnerRole || !userId || !user?.role || !loginInstanceId || !attentionContext) return null;
+    if (attentionContext.apiBase !== apiBaseUrl || (attentionContext.serviceGeneration ?? 0) !== authServiceGeneration) {
+      return null;
+    }
+    return freezeQueueRequestIdentity({
+      apiBase: apiBaseUrl,
+      serviceGeneration: authServiceGeneration,
+      loginInstanceId,
+      userId,
+      role: user.role,
+      ...(attentionContext.sid ? { sid: attentionContext.sid } : {}),
+      ...(attentionContext.dataEpoch ? { dataEpoch: attentionContext.dataEpoch } : {}),
+    });
+  }, [
+    isOwnerRole,
+    userId,
+    user?.role,
+    loginInstanceId,
+    apiBaseUrl,
+    authServiceGeneration,
+    attentionContext,
+  ]);
+  const activeQueueIdentityKey = activeQueueIdentity ? getQueueRequestIdentityKey(activeQueueIdentity) : null;
+  const acceptedQueueSessionsRef = useRef<{ scopeKey: string | null; origins: Map<string, QueueRequestIdentity> }>({
+    scopeKey: activeQueueIdentityKey,
+    origins: new Map(),
+  });
+  if (acceptedQueueSessionsRef.current.scopeKey !== activeQueueIdentityKey) {
+    acceptedQueueSessionsRef.current = { scopeKey: activeQueueIdentityKey, origins: new Map() };
+  }
+  const [acceptedSessionVersion, setAcceptedSessionVersion] = useState(0);
+  const captureCurrentQueueIdentity = useCallback((): QueueRequestIdentity | null => {
+    if (!activeQueueIdentity) return null;
+    const proven = api.captureQueueRequestIdentity();
+    if (!proven) return null;
+    if (getQueueRequestIdentityKey(proven) !== getQueueRequestIdentityKey(activeQueueIdentity)) return null;
+    return proven;
+  }, [activeQueueIdentity, api]);
+  const recordAcceptedQueueSessions = useCallback(
+    (sessionIds: readonly string[], originIdentity: QueueRequestIdentity | null) => {
+      if (!originIdentity || !api.isQueueRequestIdentityCurrent(originIdentity)) return;
+      if (acceptedQueueSessionsRef.current.scopeKey !== getQueueRequestIdentityKey(originIdentity)) return;
+      let added = false;
+      for (const id of sessionIds) {
+        if (!id || acceptedQueueSessionsRef.current.origins.has(id)) continue;
+        acceptedQueueSessionsRef.current.origins.set(id, originIdentity);
+        added = true;
+      }
+      if (added) setAcceptedSessionVersion((version) => version + 1);
+    },
+    [api]
+  );
+  const getAcceptedQueueIdentity = useCallback(
+    (sessionId: string): QueueRequestIdentity | null => {
+      const origin = acceptedQueueSessionsRef.current.origins.get(sessionId);
+      if (!origin || !api.isQueueRequestIdentityCurrent(origin)) return null;
+      return origin;
+    },
+    [api]
+  );
   const clearAttentionGenerationState = useCallback(() => {
     setCodeApprovals([]);
     setCodeQuestionsBySession({});
@@ -1150,6 +1215,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const refreshCodeWorkspace = useCallback(async () => {
     if (!userId || !isOwnerRole || explicitAttentionDeniedRef.current) return;
     const scope = codeSourceReadRef.current;
+    const originIdentity = captureCurrentQueueIdentity();
     const epoch = scope.epoch;
     const request = ++scope.globalRequest;
     try {
@@ -1170,6 +1236,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       );
       const nextSessions = Array.isArray(sRes?.items) ? sRes.items : [];
       setCodeSessions(nextSessions);
+      recordAcceptedQueueSessions(nextSessions.map((session) => session.id), originIdentity);
       const previousId = activeCodeSessionIdRef.current;
       const extra = previousId ? codeExtraSessionsRef.current[previousId] : undefined;
       const activeChild = extra?.relationshipToParent === 'subagent' && !extra.archivedAt;
@@ -1216,7 +1283,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     } catch {
       // 忽略网络瞬断
     }
-  }, [api, userId, isOwnerRole]);
+  }, [api, userId, isOwnerRole, captureCurrentQueueIdentity, recordAcceptedQueueSessions]);
 
   /** S5：进入新会话草稿页；没有工作区时先引导添加 */
   const handleNewCodeSession = useCallback(
@@ -1262,9 +1329,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
   );
 
   const refreshArchivedCodeSessions = useCallback(async () => {
+    const originIdentity = captureCurrentQueueIdentity();
     const res = await api.listCodeSessions(undefined, true);
-    setArchivedCodeSessions(Array.isArray(res.items) ? res.items : []);
-  }, [api]);
+    const items = Array.isArray(res.items) ? res.items : [];
+    setArchivedCodeSessions(items);
+    recordAcceptedQueueSessions(items.map((session) => session.id), originIdentity);
+  }, [api, captureCurrentQueueIdentity, recordAcceptedQueueSessions]);
 
   const handleOpenArchivedCode = useCallback(() => {
     setArchivedCodeOpen(true);
@@ -2060,6 +2130,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
   // S3：运行中默认排队；当前轮次正常结束后按 FIFO 自动发送队首
   const codeSendQueue = useCodeSendQueue({
     api,
+    identity: activeQueueIdentity,
     onSent: applyCodeSendSuccess,
     onQueued: applyCodeQueuedMessage,
     onError: handleQueueSendError,
@@ -2080,27 +2151,48 @@ export function AppContent({ initialPath }: AppRouterProps) {
     applyServerStatus: applyCodeQueueServerStatus,
   } = codeSendQueue;
 
+  const activeContextSessionId = !codeDraftOpen && pathname.startsWith('/code') ? activeCodeSession?.id ?? null : null;
+  // 绑定订阅创建时的会话与不可变来源身份；useCodeSessionContext 保持只读，迟到 refresh().then 在此拦截。
+  const handleQueueDeliveryChange = useMemo(() => {
+    if (!activeContextSessionId || !activeQueueIdentity) return undefined;
+    const boundSessionId = activeContextSessionId;
+    const boundIdentity = freezeQueueRequestIdentity(activeQueueIdentity);
+    return (callbackSessionId: string) => {
+      if (callbackSessionId !== boundSessionId) return;
+      if (!api.isQueueRequestIdentityCurrent(boundIdentity)) return;
+      void hydrateQueuedCodeSend(boundSessionId, boundIdentity);
+    };
+  }, [activeContextSessionId, activeQueueIdentity, api, hydrateQueuedCodeSend]);
+
   const activeSessionContext = useCodeSessionContext({
     api, ownerId: isOwnerRole ? userId : null,
-    sessionId: !codeDraftOpen && pathname.startsWith('/code') ? activeCodeSession?.id ?? null : null,
+    sessionId: activeContextSessionId,
     // 已知工作目录或服务端工作流设置改变时，先收起旧数据，随后以 Hub 的 scopeKey 对账。
     workdirAndSettings: JSON.stringify([
       activeCodeSession?.projectId, activeCodeSession?.projectAbsPath, activeCodeSession?.agentId,
       activeWorktree ? [activeWorktree.path, activeWorktree.status] : [activeCodeSession?.worktreePath ?? null, activeCodeSession?.worktreeStatus ?? 'none'],
       activeCodeSession?.workflowMode, activeCodeSession?.activeWorkflowSkill,
     ]),
-    onQueueDeliveryChange: hydrateQueuedCodeSend, subscribeWs, subscribeWsState,
+    onQueueDeliveryChange: handleQueueDeliveryChange, subscribeWs, subscribeWsState,
   });
 
   /** 持久队列确认后消费一次排除，失败或不确定时由队列保留输入与原幂等标识。 */
   const enqueueContextTask = (sessionId: string, input: {
     content: string; clientMsgId: string; attachments?: CodeAttachmentMetaDto[]; workflowSkill: WorkflowSkillId;
   }, onAccepted?: () => void) => {
+    const originIdentity = captureCurrentQueueIdentity();
+    if (!originIdentity) {
+      throw new ApiClientError(401, {
+        code: 'UNAUTHORIZED',
+        message: 'Queue identity unavailable',
+        userMessage: '登录状态已变化，请重新进入会话后再提交',
+      });
+    }
     const submission = activeSessionContext.prepareSubmission(sessionId, {
       workflowSkill: input.workflowSkill, workflowMode: activeCodeSession?.workflowMode,
     });
     recordCodeSendStart(sessionId, input.clientMsgId);
-    codeSendQueue.enqueue(sessionId, { ...input, contextExclusion: submission.contextExclusion }, {
+    codeSendQueue.enqueue(sessionId, { ...input, contextExclusion: submission.contextExclusion }, originIdentity, {
       accepted: (delivery) => { submission.accepted(delivery, true); onAccepted?.(); },
       rejected: submission.rejected,
     });
@@ -2108,11 +2200,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   // O10：切换会话时从 Hub 恢复该会话的持久队列；失败不影响本地使用。
   useEffect(() => {
-    if (activeCodeSessionId) {
-      pauseQueuedCodeSend(activeCodeSessionId);
-      void hydrateQueuedCodeSend(activeCodeSessionId);
+    if (activeCodeSessionId && activeQueueIdentityKey) {
+      const sessionIdentity = getAcceptedQueueIdentity(activeCodeSessionId);
+      if (!sessionIdentity) return;
+      pauseQueuedCodeSend(activeCodeSessionId, sessionIdentity);
+      void hydrateQueuedCodeSend(activeCodeSessionId, sessionIdentity);
     }
-  }, [activeCodeSessionId, hydrateQueuedCodeSend, pauseQueuedCodeSend]);
+  }, [activeCodeSessionId, activeQueueIdentityKey, acceptedSessionVersion, getAcceptedQueueIdentity, hydrateQueuedCodeSend, pauseQueuedCodeSend]);
 
   // B2-1：切换会话时恢复子任务面板
   useEffect(() => {
@@ -2130,19 +2224,23 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   // O10：恢复后若会话已空闲，自动排空队首；运行中仍等待 done/error 再发。
   useEffect(() => {
-    if (!activeCodeSessionId || wsConnectionState !== 'online') return;
+    if (!activeCodeSessionId || wsConnectionState !== 'online' || !activeQueueIdentityKey) return;
     const session = codeSessions.find(
       (item) => item.id === activeCodeSessionId
     );
     const queued = codeQueueBySession[activeCodeSessionId] ?? [];
     if (session?.status === 'idle' && queued.length > 0) {
-      void flushQueuedCodeSend(activeCodeSessionId);
+      const sessionIdentity = getAcceptedQueueIdentity(activeCodeSessionId);
+      if (!sessionIdentity) return;
+      void flushQueuedCodeSend(activeCodeSessionId, sessionIdentity);
     }
   }, [
     activeCodeSessionId,
+    activeQueueIdentityKey,
     codeSessions,
     codeQueueBySession,
     flushQueuedCodeSend,
+    getAcceptedQueueIdentity,
     wsConnectionState,
   ]);
 
@@ -2183,8 +2281,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** S5：分叉原生会话并切到新会话 */
   const handleForkCodeSession = useCallback(async () => {
     if (!activeCodeSessionId) return;
+    const originIdentity = captureCurrentQueueIdentity();
     try {
       const created = await api.forkCodeSession(activeCodeSessionId);
+      recordAcceptedQueueSessions([created.id], originIdentity);
       setCodeSessions((prev) => [created, ...prev]);
       enterAttentionVisit(created.id);
       setActiveCodeSessionId(created.id);
@@ -2197,11 +2297,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
         err instanceof Error ? err.message : '该通道暂不支持分叉'
       );
     }
-  }, [activeCodeSessionId, api, navigate, showToast, enterAttentionVisit]);
+  }, [activeCodeSessionId, api, navigate, showToast, enterAttentionVisit, captureCurrentQueueIdentity, recordAcceptedQueueSessions]);
 
   /** S5：首条消息才创建会话；创建后工作区锁定并进入会话页 */
   const handleCreateDraftSession = useCallback(
     async (params: CodeDraftCreateParams) => {
+      const originIdentity = captureCurrentQueueIdentity();
       const created = await api.createCodeSession({
         projectId: params.projectId,
         agentId: params.agentId,
@@ -2214,6 +2315,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         modelOptions: params.modelOptions,
         runtimeKind: params.runtimeKind,
       });
+      if (originIdentity && !api.isQueueRequestIdentityCurrent(originIdentity)) return;
+      recordAcceptedQueueSessions([created.id], originIdentity);
       setCodeSessions((prev) => [
         created,
         ...prev.filter((session) => session.id !== created.id),
@@ -2239,15 +2342,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
         });
         if ('queued' in res && res.queued === true) {
           rollbackSend();
-          retainServerQueuedCodeSend(
-            created.id,
-            {
-              content: params.content,
-              clientMsgId: params.clientMsgId,
-              workflowSkill: params.workflowSkill,
-            },
-            res.queueStatus
-          );
+          if (originIdentity && api.isQueueRequestIdentityCurrent(originIdentity)) {
+            retainServerQueuedCodeSend(
+              created.id,
+              {
+                content: params.content,
+                clientMsgId: params.clientMsgId,
+                workflowSkill: params.workflowSkill,
+              },
+              res.queueStatus,
+              originIdentity
+            );
+          }
           applyCodeQueuedMessage(created.id, res);
         } else {
           applyCodeSendSuccess(created.id, res, params.workflowSkill);
@@ -2273,6 +2379,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
       retainServerQueuedCodeSend,
       beginDirectCodeSend,
       enterAttentionVisit,
+      captureCurrentQueueIdentity,
+      recordAcceptedQueueSessions,
     ]
   );
 
@@ -2548,14 +2656,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
       stagedAttentionVisit.current = null;
       attentionVisitRef.current = null;
       explicitAttentionDeniedRef.current = false;
+      acceptedQueueSessionsRef.current = { scopeKey: null, origins: new Map() };
+      pauseAllQueuedCodeSend();
       setCodeApprovals([]);
       setCodeQuestionsBySession({});
+      setCodeQueueSyncErrorBySession({});
+      setContextResubmissions({});
       setAttentionTarget(undefined);
       setAttentionVisit(null);
       setAttentionContextVersion((version) => version + 1);
     });
     return unsubscribe;
-  }, [userId, authGeneration, tokenContext.sid, tokenContext.dataEpoch]);
+  }, [userId, authGeneration, tokenContext.sid, tokenContext.dataEpoch, pauseAllQueuedCodeSend]);
   useEffect(() => {
     if (lastAttentionGenerationRef.current === attentionGeneration) return;
     lastAttentionGenerationRef.current = attentionGeneration;
@@ -2581,10 +2693,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
       return;
     }
     let active = true;
+    const originIdentity = captureCurrentQueueIdentity();
     api
       .getCodeSession(sessionId)
       .then((session) => {
         if (!active) return;
+        recordAcceptedQueueSessions([sessionId], originIdentity);
         setCodeExtraSessions((prev) => ({ ...prev, [sessionId]: session }));
       })
       .catch(() => undefined);
@@ -2599,6 +2713,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     codeSessions,
     archivedCodeSessions,
     codeExtraSessions,
+    captureCurrentQueueIdentity,
+    recordAcceptedQueueSessions,
   ]);
 
   // 加载选中会话历史消息（失败时明确写入错误提示，绝不静默吞错呈现假空态）
@@ -2640,6 +2756,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
   // 订阅实时三端同步事件（通过 streamId 忽略已过期的旧流结束/报错事件，防止破坏新流）
   useEffect(() => {
     if (!userId) return;
+    const wsSubscriptionIdentity = captureCurrentQueueIdentity();
     let sourceTimer: ReturnType<typeof setTimeout> | undefined;
     const scheduleSourceRefresh = () => {
       if (sourceTimer !== undefined) return;
@@ -3080,7 +3197,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
             status === 'sent' ||
             status === 'canceled')
         ) {
-          applyCodeQueueServerStatus(sid, clientMsgId, status, error);
+          if (wsSubscriptionIdentity && api.isQueueRequestIdentityCurrent(wsSubscriptionIdentity)) {
+            applyCodeQueueServerStatus(sid, clientMsgId, status, wsSubscriptionIdentity, error);
+          }
         }
       } else if (isOwnerRole && event.type === 'code.session.status') {
         const sid = typeof p.sessionId === 'string' ? p.sessionId : '';
@@ -3399,7 +3518,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
             void refreshCodeSources(sid);
             void refreshCodeWorkspace();
             // S3：当前轮次正常结束后按 FIFO 自动发送排队队首（失败不自动重投）
-            void flushQueuedCodeSend(sid, { retrySync: true });
+            if (wsSubscriptionIdentity && api.isQueueRequestIdentityCurrent(wsSubscriptionIdentity)) {
+              void flushQueuedCodeSend(sid, wsSubscriptionIdentity, { retrySync: true });
+            }
           }
         }
       } else if (isOwnerRole && event.type === 'code.session_ref') {
@@ -3609,18 +3730,25 @@ export function AppContent({ initialPath }: AppRouterProps) {
     notifyCodeAttention,
     leaveAttentionVisit,
     observeAttentionContext,
+    activeQueueIdentityKey,
+    captureCurrentQueueIdentity,
   ]);
 
   // M1 S4：重连/回前台后先拉状态快照，再按 seq 补事件与待决卡；对账期间置 syncing 暂停发送
   const reconcileCodeSession = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, originIdentity: QueueRequestIdentity | null = null) => {
+      const queueIdentity =
+        originIdentity && api.isQueueRequestIdentityCurrent(originIdentity)
+          ? originIdentity
+          : getAcceptedQueueIdentity(sessionId);
+      if (!queueIdentity) return;
       setWsSyncing(true);
       // 断线期间可能已经结清；重新核验前不继续暴露缓存的可操作卡。
       codeSourceReadRef.current.epoch += 1;
       setCodeApprovals((previous) => previous.filter((item) => item.codeSessionId !== sessionId || item.status !== 'pending'));
       setCodeQuestionsBySession((previous) => ({ ...previous, [sessionId]: [] }));
       // 队列恢复不依赖会话状态接口，避免单个请求失败阻断队列对账。
-      const queueSync = hydrateQueuedCodeSend(sessionId);
+      const queueSync = hydrateQueuedCodeSend(sessionId, queueIdentity);
       try {
         const state = await api.getCodeSessionState(sessionId);
         setCodeSessions((prev) =>
@@ -3672,7 +3800,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         setWsSyncing(false);
       }
     },
-    [api, hydrateQueuedCodeSend, setWsSyncing, refreshCodeSources]
+    [api, getAcceptedQueueIdentity, hydrateQueuedCodeSend, setWsSyncing, refreshCodeSources]
   );
 
   useEffect(() => {
@@ -3680,6 +3808,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       pauseAllQueuedCodeSend();
       return;
     }
+    const wsStateIdentity = captureCurrentQueueIdentity();
     return subscribeWsState((state) => {
       if (state === 'offline' || state === 'connecting') {
         pauseAllQueuedCodeSend();
@@ -3687,12 +3816,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
       }
       const restored = resumeQueuedCodeSend();
       const sessionId = codeViewRef.current.sessionId;
-      if (restored && sessionId) {
-        void reconcileCodeSession(sessionId);
+      if (restored && sessionId && wsStateIdentity && api.isQueueRequestIdentityCurrent(wsStateIdentity)) {
+        void reconcileCodeSession(sessionId, wsStateIdentity);
       }
     });
   }, [
+    api,
     isOwnerRole,
+    activeQueueIdentityKey,
+    captureCurrentQueueIdentity,
     subscribeWsState,
     reconcileCodeSession,
     pauseAllQueuedCodeSend,
@@ -3820,6 +3952,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         showToast('无法打开原会话', '请检查会话是否仍可访问后重试');
         return;
       }
+      recordAcceptedQueueSessions([session.id], captureCurrentQueueIdentity());
       setCodeExtraSessions((previous) => ({ ...previous, [session.id]: session }));
       stagedAttentionVisit.current = null;
       closeCodeAttention();
@@ -4433,6 +4566,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 setCodeErrorBySession((prev) => ({ ...prev, [sid]: null }));
                 const rollbackSend = beginDirectCodeSend(sid, clientMsgId);
                 let submission: ReturnType<typeof activeSessionContext.prepareSubmission> | undefined;
+                const actionIdentity = captureCurrentQueueIdentity();
                 try {
                   submission = activeSessionContext.prepareSubmission(sid, {
                     workflowSkill: activeSkill, workflowMode: activeCodeSession?.workflowMode,
@@ -4451,18 +4585,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   }
                   if (queued) {
                     rollbackSend();
-                    retainServerQueuedCodeSend(
-                      sid,
-                      {
-                        content,
-                        workflowSkill: activeSkill,
-                        clientMsgId,
-                        attachments,
-                        contextDelivery,
-                        contextExclusion: submission.contextExclusion,
-                      },
-                      res.queueStatus
-                    );
+                    if (actionIdentity && api.isQueueRequestIdentityCurrent(actionIdentity)) {
+                      retainServerQueuedCodeSend(
+                        sid,
+                        {
+                          content,
+                          workflowSkill: activeSkill,
+                          clientMsgId,
+                          attachments,
+                          contextDelivery,
+                          contextExclusion: submission.contextExclusion,
+                        },
+                        res.queueStatus,
+                        actionIdentity
+                      );
+                    }
                     applyCodeQueuedMessage(sid, res);
                   } else {
                     applyCodeSendSuccess(sid, res, activeSkill);
@@ -4518,6 +4655,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 const clientMsgId = makeRetryMsgId();
                 const rollbackSend = beginDirectCodeSend(sid, clientMsgId);
                 let submission: ReturnType<typeof activeSessionContext.prepareSubmission> | undefined;
+                const actionIdentity = captureCurrentQueueIdentity();
                 try {
                   submission = activeSessionContext.prepareSubmission(sid, {
                     workflowSkill: retrySkill, workflowMode: activeCodeSession?.workflowMode,
@@ -4536,18 +4674,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   }
                   if (queued) {
                     rollbackSend();
-                    retainServerQueuedCodeSend(
-                      sid,
-                      {
-                        content: lastUserMessage.content,
-                        workflowSkill: retrySkill,
-                        clientMsgId,
-                        attachments: lastUserMessage.attachments,
-                        contextDelivery,
-                        contextExclusion: submission.contextExclusion,
-                      },
-                      res.queueStatus
-                    );
+                    if (actionIdentity && api.isQueueRequestIdentityCurrent(actionIdentity)) {
+                      retainServerQueuedCodeSend(
+                        sid,
+                        {
+                          content: lastUserMessage.content,
+                          workflowSkill: retrySkill,
+                          clientMsgId,
+                          attachments: lastUserMessage.attachments,
+                          contextDelivery,
+                          contextExclusion: submission.contextExclusion,
+                        },
+                        res.queueStatus,
+                        actionIdentity
+                      );
+                    }
                     applyCodeQueuedMessage(sid, res);
                     showToast('任务已排队', '送达确认后会自动开始');
                   } else {
@@ -4584,8 +4725,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 const target = queuedSends.find((item) => item.id === queueItemId);
                 const delivery = target && activeSessionContext.receipts[target.clientMsgId];
                 const account = codeAccountRef.current;
-                void codeSendQueue.remove(sid, queueItemId, delivery).then((cancelled) => {
-                  if (!cancelled || codeAccountRef.current !== account) return;
+                const actionIdentity = captureCurrentQueueIdentity();
+                if (!actionIdentity) return;
+                void codeSendQueue.remove(sid, queueItemId, actionIdentity, delivery).then((cancelled) => {
+                  if (!cancelled || codeAccountRef.current !== account || !api.isQueueRequestIdentityCurrent(actionIdentity)) return;
                   setContextResubmissions((previous) => ({ ...previous, [sid]: [...(previous[sid] ?? []), cancelled] }));
                   if (codeViewRef.current.sessionId === sid) {
                     void activeSessionContext.refresh();
@@ -4596,7 +4739,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }}
               onFlushQueued={queuedSends[0]?.contextExclusion ? undefined : () => {
                 if (!sid) return;
-                void codeSendQueue.retry(sid);
+                const actionIdentity = captureCurrentQueueIdentity();
+                if (!actionIdentity) return;
+                void codeSendQueue.retry(sid, actionIdentity);
               }}
               onUpdateSettings={handleApplyCodeSettings}
               onUpdateModelSettings={handleApplyCodeModelSettings}

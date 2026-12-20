@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -16,6 +17,14 @@ import { pathToFileURL } from 'node:url';
 import pg from 'pg';
 import WebSocket from 'ws';
 import { createServer as createViteServer, type ProxyOptions, type ViteDevServer } from 'vite';
+
+const DEBUG_HTTP_TIMEOUT_MS = 3_000;
+const CDP_CONNECT_TIMEOUT_MS = 10_000;
+const CDP_ABORT_CLOSE_WAIT_MS = 2_000;
+const PG_CONNECT_TIMEOUT_MS = 3_000;
+const PG_STATEMENT_TIMEOUT_MS = 5_000;
+const PG_QUERY_TIMEOUT_MS = 6_000;
+const PG_CLOSE_TIMEOUT_MS = 3_000;
 
 type Frame = { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message: string } };
 type AuthData = { user: { id: string; username?: string; displayName?: string; role: string }; accessToken: string; refreshToken: string };
@@ -27,7 +36,8 @@ type AppBundle = {
   close: () => Promise<void>;
 };
 type BrowserRequest = {
-  method: string; path: string; search: string; status: number | null; at: number; error?: boolean;
+  method: string; path: string; search: string; url?: string; queryEntries?: Array<[string, string]>;
+  bodyText?: string | null; status: number | null; at: number; error?: boolean;
   authTag?: string | null; service?: string; held?: boolean; holdId?: number; errorCode?: string | null;
 };
 type BrowserWsFrame = {
@@ -114,23 +124,116 @@ class BrowserProtocol {
       this.rejectAllPending(`CDP connection error: ${error.message}`);
     });
   }
-  public static async connect(endpoint: string, timeoutMs = 10_000) {
+  public static async connect(
+    endpoint: string,
+    timeoutMs = CDP_CONNECT_TIMEOUT_MS,
+    options: { abortCloseWaitMs?: number; onAbortDiagnostic?: (message: string) => void } = {},
+  ) {
+    const abortCloseWaitMs = options.abortCloseWaitMs ?? CDP_ABORT_CLOSE_WAIT_MS;
     const socket = new WebSocket(endpoint);
+    let settled = false;
+    let closeObserved = false;
+
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        cleanup();
-        try { socket.terminate(); } catch { /* ignore */ }
-        reject(new Error(`CDP connect timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      const onOpen = () => { cleanup(); resolve(); };
-      const onError = (error: Error) => { cleanup(); reject(error); };
-      const cleanup = () => {
-        clearTimeout(timer);
-        socket.off('open', onOpen);
-        socket.off('error', onError);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      let finishAbort: (() => void) | undefined;
+
+      const clearHandshakeTimers = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (closeTimer) {
+          clearTimeout(closeTimer);
+          closeTimer = undefined;
+        }
       };
+
+      // 持续有效的 error 消费者：握手期间与中止等待/超时后均保持挂载，
+      // 仅在真正收到 close 事件时才在 onAbortClose 内卸除，杜绝 Unhandled 'error' event。
+      const onError = (error: Error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!settled) {
+          settled = true;
+          clearHandshakeTimers();
+          socket.off('open', onOpen);
+          reject(error);
+          return;
+        }
+        options.onAbortDiagnostic?.(`error after settle: ${message}`);
+      };
+
+      const onAbortClose = (code: number, reason: Buffer) => {
+        closeObserved = true;
+        if (closeTimer) {
+          clearTimeout(closeTimer);
+          closeTimer = undefined;
+        }
+        socket.off('error', onError);
+        if (!settled) {
+          settled = true;
+          clearHandshakeTimers();
+          socket.off('open', onOpen);
+          reject(new Error(`CDP socket closed before open (code=${code}, reason=${reason.toString('utf8')})`));
+          return;
+        }
+        finishAbort?.();
+      };
+
+      const onOpen = () => {
+        if (settled) return;
+        settled = true;
+        clearHandshakeTimers();
+        socket.off('error', onError);
+        socket.off('close', onAbortClose);
+        resolve();
+      };
+
+      socket.on('error', onError);
       socket.once('open', onOpen);
-      socket.once('error', onError);
+      socket.once('close', onAbortClose);
+
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        timer = undefined;
+        socket.off('open', onOpen);
+        const timeoutError = new Error(`CDP connect timed out after ${timeoutMs}ms`);
+        let finished = false;
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          if (closeTimer) {
+            clearTimeout(closeTimer);
+            closeTimer = undefined;
+          }
+          // 若 closeTimer 先到期而 close 未到，绝不提前移除 onError / onAbortClose。
+          reject(timeoutError);
+        };
+        finishAbort = done;
+        if (socket.readyState === WebSocket.CLOSED) {
+          closeObserved = true;
+          socket.off('close', onAbortClose);
+          socket.off('error', onError);
+          done();
+          return;
+        }
+        closeTimer = setTimeout(() => {
+          closeTimer = undefined;
+          if (!closeObserved) {
+            options.onAbortDiagnostic?.(`close wait timed out after ${abortCloseWaitMs}ms; keeping error listener`);
+            done();
+          }
+        }, abortCloseWaitMs);
+        try {
+          socket.terminate();
+        } catch (terminateError) {
+          const message = terminateError instanceof Error ? terminateError.message : String(terminateError);
+          options.onAbortDiagnostic?.(`terminate threw: ${message}`);
+          done();
+        }
+      }, timeoutMs);
     });
     return new BrowserProtocol(socket);
   }
@@ -207,8 +310,165 @@ async function startMemoryWebDav() {
   };
 }
 
-function makeAdminClient(adminUrl: string) {
-  return new pg.Client({ connectionString: adminUrl, connectionTimeoutMillis: 5000 });
+async function fetchJsonWithTimeout<T = unknown>(
+  url: string,
+  timeoutMs = DEBUG_HTTP_TIMEOUT_MS,
+): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = new Error(`HTTP request timed out after ${timeoutMs}ms: ${url}`);
+      controller.abort(err);
+      reject(err);
+    }, timeoutMs);
+  });
+  const fetchPromise = (async () => {
+    const response = await fetch(url, { signal: controller.signal });
+    const raw = await response.text();
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} from ${url}: ${raw.slice(0, 200)}`);
+    }
+    return JSON.parse(raw) as T;
+  })();
+  try {
+    return await Promise.race([fetchPromise, timeoutPromise]);
+  } catch (error) {
+    if (timedOut) {
+      fetchPromise.catch(() => undefined);
+      throw new Error(`HTTP request timed out after ${timeoutMs}ms: ${url}`);
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+type BoundedPgClient = {
+  client: pg.Client;
+  tainted: boolean;
+  asyncErrors: string[];
+  destroy: () => void;
+};
+
+function makeAdminClient(
+  adminUrl: string,
+  options: {
+    connectionTimeoutMillis?: number;
+    statementTimeoutMillis?: number;
+    queryTimeoutMillis?: number;
+  } = {},
+): pg.Client {
+  return new pg.Client({
+    connectionString: adminUrl,
+    connectionTimeoutMillis: options.connectionTimeoutMillis ?? PG_CONNECT_TIMEOUT_MS,
+    statement_timeout: options.statementTimeoutMillis ?? PG_STATEMENT_TIMEOUT_MS,
+    query_timeout: options.queryTimeoutMillis ?? PG_QUERY_TIMEOUT_MS,
+  });
+}
+
+function attachPgErrorGuard(client: pg.Client): BoundedPgClient {
+  const handle: BoundedPgClient = {
+    client,
+    tainted: false,
+    asyncErrors: [],
+    destroy: () => {
+      handle.tainted = true;
+      try {
+        const stream = client.connection?.stream;
+        if (stream && !stream.destroyed) stream.destroy();
+      } catch (error) {
+        handle.asyncErrors.push(`socket destroy failed: ${String(error)}`);
+      }
+    },
+  };
+  client.on('error', (error: Error) => {
+    handle.tainted = true;
+    handle.asyncErrors.push(error instanceof Error ? error.message : String(error));
+  });
+  return handle;
+}
+
+function isPgTimeoutError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  const code = (error as { code?: unknown } | null)?.code;
+  return (
+    code === '57014'
+    || /Query read timeout/i.test(message)
+    || /statement timeout/i.test(message)
+    || /timed out/i.test(message)
+  );
+}
+
+async function queryPgBounded<R extends pg.QueryResultRow = pg.QueryResultRow>(
+  handle: BoundedPgClient,
+  sql: string,
+  values?: unknown[],
+  timeoutMs = PG_QUERY_TIMEOUT_MS,
+): Promise<pg.QueryResult<R>> {
+  if (handle.tainted) {
+    throw new Error('PG client is tainted/discarded after previous timeout or error');
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let clientTimedOut = false;
+  const queryPromise = values === undefined
+    ? handle.client.query<R>(sql)
+    : handle.client.query<R>(sql, values);
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      clientTimedOut = true;
+      reject(new Error(`PG query timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([queryPromise, timeoutPromise]);
+  } catch (error) {
+    if (clientTimedOut || isPgTimeoutError(error)) {
+      handle.destroy();
+    }
+    if (clientTimedOut) {
+      queryPromise.catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function closePgClientBounded(
+  handle: BoundedPgClient,
+  timeoutMs = PG_CLOSE_TIMEOUT_MS,
+  failures?: string[],
+  label = 'pg client',
+): Promise<{ closed: boolean; timedOut: boolean; error: string | null }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  if (handle.tainted) {
+    handle.destroy();
+  }
+  const endPromise = Promise.resolve().then(() => handle.client.end());
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(`${label} end() timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  try {
+    await Promise.race([endPromise, timeoutPromise]);
+    return { closed: true, timedOut: false, error: null };
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    if (timedOut) {
+      handle.destroy();
+      endPromise.catch(() => undefined);
+    }
+    failures?.push(`${label} close failed: ${errorMessage}`);
+    return { closed: false, timedOut, error: errorMessage };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function createScenarioDatabase(adminUrl: string, label: string) {
@@ -217,22 +477,462 @@ async function createScenarioDatabase(adminUrl: string, label: string) {
     '仅允许隔离回环 PostgreSQL 集群');
   const safeLabel = label.replace(/[^a-z0-9]/gi, '_');
   const name = `s23_${safeLabel}_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-  const client = makeAdminClient(adminUrl);
-  await client.connect();
-  try { await client.query(`CREATE DATABASE ${name}`); } finally { await client.end(); }
+  const handle = attachPgErrorGuard(makeAdminClient(adminUrl));
+  let connected = false;
+  let closeWarning: string | null = null;
+  try {
+    await handle.client.connect();
+    connected = true;
+    await queryPgBounded(handle, `CREATE DATABASE ${name}`);
+  } finally {
+    if (connected || handle.tainted) {
+      const closeResult = await closePgClientBounded(handle, PG_CLOSE_TIMEOUT_MS, undefined, `createScenarioDatabase (${name})`);
+      if (!closeResult.closed) closeWarning = closeResult.error ?? 'close failed';
+    } else {
+      handle.destroy();
+    }
+  }
+  if (closeWarning) {
+    console.warn(`WARN: createScenarioDatabase close failed for ${name}: ${closeWarning}`);
+  }
   const url = new URL(adminUrl);
   url.pathname = `/${name}`;
   return { url: url.toString(), name };
 }
 
-async function dropScenarioDatabase(adminUrl: string, name: string) {
-  const client = makeAdminClient(adminUrl);
+async function dropScenarioDatabase(adminUrl: string, name: string, failures?: string[]) {
+  const handle = attachPgErrorGuard(makeAdminClient(adminUrl));
+  let connected = false;
   try {
-    await client.connect();
-    await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    await handle.client.connect();
+    connected = true;
+    await queryPgBounded(handle, `DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+  } catch (error) {
+    failures?.push(`dropScenarioDatabase failed for ${name}: ${String(error)}`);
+    throw error;
   } finally {
-    await client.end().catch(() => undefined);
+    if (connected || handle.tainted) {
+      await closePgClientBounded(handle, PG_CLOSE_TIMEOUT_MS, failures, `dropScenarioDatabase (${name})`);
+    } else {
+      handle.destroy();
+    }
   }
+}
+
+type TempRootCleanupResult = {
+  name: string | null;
+  removed: boolean;
+  accessErrors: string[];
+  lastError: string | null;
+};
+
+async function removeAndVerifyTempRoot(
+  tempRoot: string,
+  options: {
+    rmFn?: (targetPath: string, rmOptions: { recursive: boolean; force: boolean }) => Promise<void>;
+    accessFn?: (targetPath: string) => Promise<void>;
+    maxAttempts?: number;
+    retryDelayMs?: number;
+  } = {},
+): Promise<TempRootCleanupResult> {
+  if (!tempRoot) {
+    return { name: null, removed: true, accessErrors: [], lastError: null };
+  }
+  const rmFn = options.rmFn ?? ((targetPath, rmOptions) => rm(targetPath, rmOptions));
+  const accessFn = options.accessFn ?? ((targetPath) => access(targetPath));
+  const maxAttempts = options.maxAttempts ?? 12;
+  const retryDelayMs = options.retryDelayMs ?? 250;
+  let removed = false;
+  const accessErrors: string[] = [];
+  let lastError: string | null = null;
+  for (let attempt = 0; attempt < maxAttempts && !removed; attempt += 1) {
+    try {
+      await rmFn(tempRoot, { recursive: true, force: true });
+    } catch (error) {
+      lastError = `rm: ${String(error)}`;
+    }
+    try {
+      await accessFn(tempRoot);
+      if (accessErrors.length === 0) {
+        lastError = 'path still exists after rm';
+      }
+      await delay(retryDelayMs);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        if (accessErrors.length === 0) {
+          removed = true;
+          lastError = null;
+        } else {
+          // 一旦发生非 ENOENT access 异常，即使后续重试返回 ENOENT 也不得抹掉 accessErrors/lastError 或标为已移除。
+          removed = false;
+          break;
+        }
+      } else {
+        const message = `access ${code ?? 'unknown'}: ${String(error)}`;
+        accessErrors.push(message);
+        lastError = message;
+        await delay(retryDelayMs);
+      }
+    }
+  }
+  return {
+    name: path.basename(tempRoot),
+    removed,
+    accessErrors,
+    lastError,
+  };
+}
+
+const SELF_CHECK_MODES = [
+  'cdp-handshake-timeout',
+  'debug-http-slow-body',
+  'pg-cleanup-timeout',
+  'temp-root-access-error',
+  'cleanup-only-failure',
+] as const;
+type SelfCheckMode = (typeof SELF_CHECK_MODES)[number];
+
+function parseSelfCheckMode(): SelfCheckMode | null {
+  const cliArg = process.argv.find((arg) => arg.startsWith('--self-check='));
+  const raw = (cliArg ? cliArg.slice('--self-check='.length) : process.env.NBOT_S23_SELF_CHECK)?.trim();
+  if (!raw) return null;
+  if ((SELF_CHECK_MODES as readonly string[]).includes(raw)) {
+    return raw as SelfCheckMode;
+  }
+  throw new Error(`无效的 S23 自检开关: ${raw}；可选值: ${SELF_CHECK_MODES.join(', ')}`);
+}
+
+async function startHangingPgWireServer(): Promise<{ url: string; close: () => Promise<void> }> {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    let handshakeDone = false;
+    socket.on('close', () => { sockets.delete(socket); });
+    socket.on('error', () => undefined);
+    socket.on('data', (chunk) => {
+      if (handshakeDone) return;
+      // 若 pg 先发 SSLRequest (len=8, code=80877103)，回 'N' 后等待真实 StartupMessage。
+      if (chunk.length === 8 && chunk.readInt32BE(4) === 80877103) {
+        socket.write(Buffer.from('N'));
+        return;
+      }
+      handshakeDone = true;
+      const authOk = Buffer.from([0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00]);
+      const readyForQuery = Buffer.from([0x5a, 0x00, 0x00, 0x00, 0x05, 0x49]);
+      socket.write(Buffer.concat([authOk, readyForQuery]));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  return {
+    url: `postgres://s23:s23@127.0.0.1:${port}/s23_hang`,
+    close: async () => {
+      for (const socket of sockets) {
+        if (!socket.destroyed) socket.destroy();
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function finalizeBrowserCleanup(options: {
+  adminUrl?: string;
+  evidenceDir: string;
+  protocol?: BrowserProtocol;
+  chrome?: ChildProcess;
+  tempRoot: string;
+  tempRootAccessFn?: (targetPath: string) => Promise<void>;
+  scenarioDatabases: string[];
+  cleanupFailures: string[];
+  selfCheck?: Record<string, unknown>;
+}): Promise<Record<string, unknown>> {
+  const {
+    adminUrl, evidenceDir, protocol, chrome, tempRoot,
+    tempRootAccessFn, scenarioDatabases, cleanupFailures, selfCheck,
+  } = options;
+  try {
+    if (protocol) {
+      await protocol.send('Browser.close', {}, undefined, 5000).catch(() => undefined);
+      protocol.close();
+    }
+  } catch (error) {
+    cleanupFailures.push(`protocol close failed: ${String(error)}`);
+  }
+  let chromeStop: Record<string, unknown> | null = null;
+  if (chrome) {
+    try {
+      chromeStop = await stopOwnedChrome(chrome);
+      if (!chromeStop.exited) cleanupFailures.push(`chrome still alive pid=${chrome.pid}`);
+    } catch (error) {
+      cleanupFailures.push(`chrome stop failed: ${String(error)}`);
+    }
+  }
+  const tempRootCleanup = await removeAndVerifyTempRoot(tempRoot, { accessFn: tempRootAccessFn });
+  if (!tempRootCleanup.removed || tempRootCleanup.accessErrors.length > 0) {
+    cleanupFailures.push(
+      `tempRoot not confirmed removed: ${tempRootCleanup.name ?? 'uninitialized'}${tempRootCleanup.lastError ? ` (${tempRootCleanup.lastError})` : ''}`,
+    );
+  }
+  const databasesRemaining: string[] = [];
+  for (const name of scenarioDatabases) {
+    if (!adminUrl) {
+      cleanupFailures.push(`database cleanup skipped (missing adminUrl) for ${name}`);
+      databasesRemaining.push(name);
+      continue;
+    }
+    const handle = attachPgErrorGuard(makeAdminClient(adminUrl));
+    let connected = false;
+    try {
+      await handle.client.connect();
+      connected = true;
+      const existing = await queryPgBounded(handle, 'SELECT 1 FROM pg_database WHERE datname = $1', [name]);
+      if ((existing.rowCount ?? 0) > 0) {
+        await queryPgBounded(handle, `DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+        const again = await queryPgBounded(handle, 'SELECT 1 FROM pg_database WHERE datname = $1', [name]);
+        if ((again.rowCount ?? 0) > 0) databasesRemaining.push(name);
+      }
+    } catch (error) {
+      cleanupFailures.push(`database cleanup check failed for ${name}: ${String(error)}`);
+      databasesRemaining.push(name);
+    } finally {
+      if (connected || handle.tainted) {
+        await closePgClientBounded(handle, PG_CLOSE_TIMEOUT_MS, cleanupFailures, `database cleanup client (${name})`);
+      } else {
+        handle.destroy();
+      }
+      if (handle.asyncErrors.length > 0) {
+        cleanupFailures.push(`database cleanup client async error (${name}): ${handle.asyncErrors.join('; ')}`);
+      }
+    }
+  }
+  if (databasesRemaining.length) cleanupFailures.push(`databases remaining: ${databasesRemaining.join(',')}`);
+  let cleanupResult: Record<string, unknown> = {
+    ok: cleanupFailures.length === 0,
+    chrome: chromeStop,
+    tempRoot: tempRootCleanup,
+    databases: scenarioDatabases.map((name) => ({ name, removed: !databasesRemaining.includes(name) })),
+    failures: cleanupFailures,
+    recordedAt: new Date().toISOString(),
+    ...(selfCheck ? { selfCheck } : {}),
+  };
+  try {
+    await writeFile(path.join(evidenceDir, 'cleanup.json'), JSON.stringify(cleanupResult, null, 2), 'utf8');
+  } catch (error) {
+    cleanupFailures.push(`cleanup.json write failed: ${String(error)}`);
+    cleanupResult = { ...cleanupResult, ok: false, failures: cleanupFailures };
+  }
+  return cleanupResult;
+}
+
+function applyExitOutcome(
+  runError: unknown,
+  cleanupResult: Record<string, unknown> | null,
+  summary: Record<string, unknown> | null,
+) {
+  if (runError) {
+    if (cleanupResult && cleanupResult.ok !== true) console.error('CLEANUP_FAILED', JSON.stringify(cleanupResult));
+    process.exitCode = 1;
+    return;
+  }
+  if (!cleanupResult || cleanupResult.ok !== true) {
+    console.error('CLEANUP_FAILED', JSON.stringify(cleanupResult));
+    process.exitCode = 2;
+    return;
+  }
+  if (summary) console.log(JSON.stringify(summary));
+}
+
+async function runSelfCheckMain(mode: SelfCheckMode) {
+  const adminUrl = process.env.NBOT_S23_ADMIN_DATABASE_URL ?? process.env.NBOT_DISPATCH_TEST_POSTGRES_URL;
+  const evidenceRoot = process.env.NBOT_S23_EVIDENCE_DIR ?? path.join(
+    process.env.NBOT_EVIDENCE_ROOT ?? path.resolve('tmp'), 'M2-R2', 'S23', `self-check-${mode}-${Date.now()}`,
+  );
+  const evidenceDir = await realpath(await mkdir(evidenceRoot, { recursive: true }).then(() => evidenceRoot));
+  const cleanupFailures: string[] = [];
+  const closers: Array<() => Promise<void>> = [];
+  const detail: Record<string, unknown> = { mode };
+  let tempRoot = '';
+  let tempRootAccessFn: ((targetPath: string) => Promise<void>) | undefined;
+  let runError: unknown = null;
+  let summary: Record<string, unknown> | null = null;
+  let cleanupResult: Record<string, unknown> | null = null;
+
+  try {
+    tempRoot = await mkdtemp(path.join(os.tmpdir(), 'nbot-s23-browser-'));
+    if (mode === 'cdp-handshake-timeout') {
+      const abortDiagnostics: string[] = [];
+      const cdpServer = http.createServer((_req, _res) => { /* never reply */ });
+      const cdpSockets = new Set<import('node:stream').Duplex>();
+      cdpServer.on('upgrade', (_req, socket) => {
+        cdpSockets.add(socket);
+        socket.on('close', () => cdpSockets.delete(socket));
+        socket.on('error', () => undefined);
+        socket.resume(); /* accept TCP, never send 101 */
+      });
+      await new Promise<void>((resolve) => cdpServer.listen(0, '127.0.0.1', resolve));
+      closers.push(() => new Promise<void>((resolve) => {
+        for (const socket of cdpSockets) {
+          if (!socket.destroyed) socket.destroy();
+        }
+        cdpServer.closeAllConnections();
+        cdpServer.close(() => resolve());
+      }));
+      const address = cdpServer.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const startedAt = Date.now();
+      detail.abortDiagnostics = abortDiagnostics;
+      try {
+        await BrowserProtocol.connect(`ws://127.0.0.1:${port}/devtools/browser/hang`, 1_500, {
+          abortCloseWaitMs: CDP_ABORT_CLOSE_WAIT_MS,
+          onAbortDiagnostic: (message) => abortDiagnostics.push(message),
+        });
+        throw new Error('预期 CDP 握手超时但意外连接成功');
+      } catch (error) {
+        detail.elapsedMs = Date.now() - startedAt;
+        detail.errorMessage = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
+    }
+    if (mode === 'debug-http-slow-body') {
+      const server = http.createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"webSocketDebuggerUrl":"');
+        res.flushHeaders();
+        // 故意挂起响应体，验证 3s 可中止超时覆盖正文读取。
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      closers.push(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const startedAt = Date.now();
+      try {
+        await fetchJsonWithTimeout(`http://127.0.0.1:${port}/json/version`, DEBUG_HTTP_TIMEOUT_MS);
+        throw new Error('预期调试 HTTP 慢正文超时但意外成功');
+      } catch (error) {
+        detail.elapsedMs = Date.now() - startedAt;
+        detail.errorMessage = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
+    }
+    if (mode === 'pg-cleanup-timeout') {
+      const independentDir = await mkdtemp(path.join(os.tmpdir(), 'nbot-s23-independent-'));
+      if (adminUrl) {
+        const realHandle = attachPgErrorGuard(makeAdminClient(adminUrl));
+        const realStart = Date.now();
+        let connected = false;
+        try {
+          await realHandle.client.connect();
+          connected = true;
+          await queryPgBounded(realHandle, 'SELECT pg_sleep(10)');
+          cleanupFailures.push('expected real pg_sleep(10) statement_timeout but query succeeded');
+        } catch (error) {
+          const code = (error as { code?: unknown } | null)?.code ?? null;
+          detail.serverStatementTimeout = { elapsedMs: Date.now() - realStart, code, error: String(error) };
+          cleanupFailures.push(`real pg statement_timeout probe: ${String(error)}`);
+        } finally {
+          if (connected || realHandle.tainted) {
+            await closePgClientBounded(realHandle, PG_CLOSE_TIMEOUT_MS, cleanupFailures, 'self-check-real-pg');
+          } else {
+            realHandle.destroy();
+          }
+        }
+      }
+      const hangServer = await startHangingPgWireServer();
+      closers.push(hangServer.close);
+      const mockQueryHandle = attachPgErrorGuard(makeAdminClient(hangServer.url));
+      const queryStart = Date.now();
+      let queryConnected = false;
+      try {
+        await mockQueryHandle.client.connect();
+        queryConnected = true;
+        await queryPgBounded(mockQueryHandle, 'SELECT 1');
+        cleanupFailures.push('expected client query_timeout but query succeeded');
+      } catch (error) {
+        const destroyed = Boolean(mockQueryHandle.client.connection?.stream?.destroyed);
+        let reuseRejected = false;
+        try {
+          await queryPgBounded(mockQueryHandle, 'SELECT 2');
+        } catch {
+          reuseRejected = true;
+        }
+        detail.clientQueryTimeout = {
+          elapsedMs: Date.now() - queryStart,
+          tainted: mockQueryHandle.tainted,
+          streamDestroyed: destroyed,
+          reuseRejected,
+          error: String(error),
+        };
+        cleanupFailures.push(`pg client query_timeout probe: ${String(error)}`);
+      } finally {
+        if (queryConnected || mockQueryHandle.tainted) {
+          await closePgClientBounded(mockQueryHandle, PG_CLOSE_TIMEOUT_MS, cleanupFailures, 'self-check-mock-query');
+        } else {
+          mockQueryHandle.destroy();
+        }
+      }
+      let mockCloseDestroyed = false;
+      const mockCloseClient = {
+        connection: {
+          stream: {
+            destroyed: false,
+            destroy() {
+              mockCloseDestroyed = true;
+              this.destroyed = true;
+            },
+          },
+        },
+        end: () => new Promise<void>(() => undefined),
+        on() { return this; },
+      } as unknown as pg.Client;
+      const mockCloseHandle = attachPgErrorGuard(mockCloseClient);
+      const closeStart = Date.now();
+      const closeResult = await closePgClientBounded(mockCloseHandle, PG_CLOSE_TIMEOUT_MS, cleanupFailures, 'self-check-hang-close');
+      detail.closeTimeout = {
+        elapsedMs: Date.now() - closeStart,
+        closed: closeResult.closed,
+        timedOut: closeResult.timedOut,
+        streamDestroyed: mockCloseDestroyed,
+        error: closeResult.error,
+      };
+      const independentCleanup = await removeAndVerifyTempRoot(independentDir);
+      detail.independentResourceRemoved = independentCleanup.removed;
+      if (!independentCleanup.removed) cleanupFailures.push('independent resource cleanup failed');
+      summary = { ok: true, selfCheck: mode };
+    } else if (mode === 'temp-root-access-error') {
+      let calls = 0;
+      tempRootAccessFn = async (targetPath: string) => {
+        calls += 1;
+        if (calls === 1) {
+          throw Object.assign(new Error('Injected EACCES on tempRoot access'), { code: 'EACCES' });
+        }
+        await access(targetPath);
+      };
+      detail.injectedCode = 'EACCES';
+      summary = { ok: true, selfCheck: mode };
+    } else if (mode === 'cleanup-only-failure') {
+      cleanupFailures.push('injected pure cleanup failure (self-check)');
+      summary = { ok: true, selfCheck: mode };
+    }
+  } catch (error) {
+    runError = error;
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+  } finally {
+    for (const close of closers) {
+      await close().catch((error) => cleanupFailures.push(`self-check server close failed: ${String(error)}`));
+    }
+    cleanupResult = await finalizeBrowserCleanup({
+      adminUrl,
+      evidenceDir,
+      tempRoot,
+      tempRootAccessFn,
+      scenarioDatabases: [],
+      cleanupFailures,
+      selfCheck: detail,
+    });
+  }
+  applyExitOutcome(runError, cleanupResult, summary);
 }
 
 async function stopOwnedChrome(proc: ChildProcess): Promise<{
@@ -272,13 +972,106 @@ async function stopOwnedChrome(proc: ChildProcess): Promise<{
   return { exited: !alive(), exitCode: proc.exitCode, signal: proc.signalCode, forced, alive: alive() };
 }
 
+const AUTH_IDB_HELPERS = `
+    const __s23AuthDbName = 'nbot.auth.store';
+    const __s23OpenAuthDb = () => new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined' || !indexedDB) { reject(new Error('indexedDB unavailable')); return; }
+      let req;
+      try { req = indexedDB.open(__s23AuthDbName, 1); } catch (e) { reject(e); return; }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' });
+        if (!db.objectStoreNames.contains('sessions')) db.createObjectStore('sessions', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('tombstones')) db.createObjectStore('tombstones', { keyPath: 'id' });
+      };
+      req.onerror = () => reject(req.error || new Error('open failed'));
+      req.onsuccess = () => resolve(req.result);
+    });
+    const __s23DecodeToken = (token) => {
+      try {
+        if (!token) return null;
+        const part = token.split('.')[1];
+        const normalized = part.replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=')));
+        return { sid: payload.sid ?? null, ep: payload.ep ?? null };
+      } catch { return null; }
+    };
+    window.__s23SeedSession = async (apiBase, auth, serviceGeneration = 0) => {
+      const db = await __s23OpenAuthDb();
+      const now = new Date().toISOString();
+      const loginInstanceId = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : 'seed-' + Math.random().toString(16).slice(2);
+      const claims = __s23DecodeToken(auth.accessToken) || { sid: null, ep: null };
+      const record = {
+        id: JSON.stringify([apiBase, loginInstanceId]), apiBase, loginInstanceId, credentialRevision: 1,
+        accessToken: auth.accessToken, refreshToken: auth.refreshToken, user: auth.user,
+        sid: claims.sid, dataEpoch: claims.ep, createdAt: now, updatedAt: now,
+      };
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(['meta', 'sessions'], 'readwrite');
+        const meta = tx.objectStore('meta');
+        meta.put({ key: 'selection', apiBase, serviceGeneration, updatedAt: now });
+        tx.objectStore('sessions').put(record);
+        meta.put({ key: 'current:' + apiBase, apiBase, loginInstanceId, updatedAt: now });
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error || new Error('seed abort'));
+        tx.onerror = () => reject(tx.error || new Error('seed error'));
+      });
+      db.close();
+      return { apiBase, loginInstanceId, credentialRevision: 1 };
+    };
+    window.__s23ReadCurrentSession = async (expectedBase) => {
+      try {
+        const base = typeof expectedBase === 'string' ? expectedBase : (localStorage.getItem('nbot.apiBaseUrl') || '').trim().replace(/\\/+$/, '');
+        const db = await __s23OpenAuthDb();
+        const result = await new Promise((resolve, reject) => {
+          const tx = db.transaction(['meta', 'sessions', 'tombstones'], 'readonly');
+          const meta = tx.objectStore('meta');
+          const sessions = tx.objectStore('sessions');
+          const tombstones = tx.objectStore('tombstones');
+          const selReq = meta.get('selection');
+          const ptrReq = meta.get('current:' + base);
+          let out = { selection: null, pointer: null, tombstone: null, session: null };
+          const finish = () => {
+            const selection = selReq.result || null;
+            const pointer = ptrReq.result || null;
+            out.selection = selection; out.pointer = pointer;
+            if (!selection || !pointer || !pointer.loginInstanceId) { resolve(out); return; }
+            const id = JSON.stringify([base, pointer.loginInstanceId]);
+            const tombReq = tombstones.get(id);
+            const sesReq = sessions.get(id);
+            let n = 2;
+            const done = () => {
+              n -= 1; if (n > 0) return;
+              out.tombstone = tombReq.result || null;
+              out.session = sesReq.result || null;
+              resolve(out);
+            };
+            tombReq.onsuccess = done; sesReq.onsuccess = done;
+            tombReq.onerror = () => reject(tombReq.error); sesReq.onerror = () => reject(sesReq.error);
+          };
+          let n = 2;
+          const ready = () => { n -= 1; if (n > 0) return; finish(); };
+          selReq.onsuccess = ready; ptrReq.onsuccess = ready;
+          selReq.onerror = () => reject(selReq.error); ptrReq.onerror = () => reject(ptrReq.error);
+        });
+        db.close();
+        return result;
+      } catch { return null; }
+    };
+    window.__s23TokenClaims = async () => {
+      const state = await window.__s23ReadCurrentSession();
+      const token = state && state.session ? state.session.accessToken : null;
+      if (!token) return null;
+      return __s23DecodeToken(token);
+    };
+`;
+
 function buildInjection(options: {
-  stored?: string | null;
   marker: string;
   apiBase?: string | null;
   holdStorage?: boolean;
 }): string {
-  const { stored = null, marker, apiBase = null, holdStorage = false } = options;
+  const { marker, apiBase = null, holdStorage = false } = options;
   return `(() => {
     ${holdStorage ? `
     const __s23HeldStorage = [];
@@ -301,11 +1094,11 @@ function buildInjection(options: {
       }
     };` : ''}
     ${apiBase ? `localStorage.setItem('nbot.apiBaseUrl', ${JSON.stringify(apiBase)});` : ''}
-    ${stored ? `localStorage.setItem('nbot.auth.session', ${JSON.stringify(stored)});` : ''}
+    ${AUTH_IDB_HELPERS}
     window.__s23 = {
       marker: ${JSON.stringify(marker)}, loadedAt: performance.timeOrigin,
       requests: [], wsFrames: [], wsCloses: [], wsConnections: [], heldRequests: [],
-      injectedFrames: [], restoreResponses: [], phaseMarks: {}, sockets: [], holds: [], holdSeq: 0,
+      injectedFrames: [], restoreResponses: [], phaseMarks: {}, sockets: [], holds: [], holdSeq: 0, queue401Mode: null,
     };
     const now = () => performance.timeOrigin + performance.now();
     const tokenTag = (value) => {
@@ -385,9 +1178,35 @@ function buildInjection(options: {
       const method = String(args[1]?.method || 'GET').toUpperCase();
       const parsed = new URL(raw, location.href);
       const authTag = tokenTag(headerAuth(args[1]?.headers));
-      const entry = { method, path: parsed.pathname, search: parsed.search, authTag,
+      let bodyText = null;
+      if (typeof args[1]?.body === 'string') {
+        try {
+          const parsedBody = JSON.parse(args[1].body);
+          if (parsedBody && typeof parsedBody === 'object') {
+            for (const key of ['password', 'accessToken', 'refreshToken']) {
+              if (key in parsedBody) parsedBody[key] = '[REDACTED]';
+            }
+            bodyText = JSON.stringify(parsedBody);
+          } else { bodyText = String(args[1].body); }
+        } catch {
+          bodyText = String(args[1].body).replace(/("(?:password|accessToken|refreshToken)"\\s*:\\s*")[^"]*(")/g, '$1[REDACTED]$2');
+        }
+      }
+      const entry = { method, path: parsed.pathname, search: parsed.search, url: parsed.href,
+        queryEntries: Array.from(parsed.searchParams.entries()), bodyText, authTag,
         status: null, at: now(), service: serviceOf(raw) };
       window.__s23.requests.push(entry);
+      if (window.__s23.queue401Mode && method === 'GET' && parsed.pathname.includes('/send-queue') &&
+          parsed.searchParams.getAll('clientMsgId').length === 50) {
+        const mode = window.__s23.queue401Mode;
+        window.__s23.queue401Mode = null;
+        const code = mode === 'revoked-once' ? 'AUTH_REVOKED' : 'UNAUTHORIZED';
+        entry.status = 401;
+        entry.errorCode = code;
+        return new Response(JSON.stringify({ ok: false, error: {
+          code, message: code, userMessage: code === 'AUTH_REVOKED' ? '账号已被停用或移除，已下线' : '登录状态已过期，请重新登录',
+        } }), { status: 401, headers: { 'content-type': 'application/json' } });
+      }
       const hold = takeArmedHold(method, parsed);
       if (hold && hold.mode === 'before') {
         const rec = { id: hold.id, mode: 'before', method, path: parsed.pathname, search: parsed.search,
@@ -539,21 +1358,15 @@ function buildInjection(options: {
       window.__s23.phaseMarks = window.__s23.phaseMarks || {};
       window.__s23.phaseMarks[name] = window.__s23.requests.length;
     };
-    window.__s23TokenClaims = () => {
-      try {
-        const raw = localStorage.getItem('nbot.auth.session');
-        if (!raw) return null;
-        const token = JSON.parse(raw).accessToken;
-        const part = token.split('.')[1];
-        const normalized = part.replace(/-/g, '+').replace(/_/g, '/');
-        const payload = JSON.parse(atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=')));
-        return { sid: payload.sid ?? null, ep: payload.ep ?? null };
-      } catch { return null; }
-    };
-  })();`;
+  })()`;
 }
 
 async function main() {
+  const selfCheckMode = parseSelfCheckMode();
+  if (selfCheckMode) {
+    await runSelfCheckMain(selfCheckMode);
+    return;
+  }
   const adminUrl = process.env.NBOT_S23_ADMIN_DATABASE_URL ?? process.env.NBOT_DISPATCH_TEST_POSTGRES_URL;
   check(adminUrl, '必须提供隔离 PostgreSQL 16.13 管理连接（NBOT_DISPATCH_TEST_POSTGRES_URL 或 NBOT_S23_ADMIN_DATABASE_URL）');
   const evidenceRoot = process.env.NBOT_S23_EVIDENCE_DIR ?? path.join(
@@ -587,8 +1400,15 @@ async function main() {
       try { return await readFile(path.join(chromeDir, 'DevToolsActivePort'), 'utf8'); } catch { return ''; }
     }, (value) => value.includes('\n'), '隔离浏览器启动');
     const port = Number(active.split('\n')[0]);
-    const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json() as { webSocketDebuggerUrl: string };
-    protocol = await BrowserProtocol.connect(version.webSocketDebuggerUrl);
+    const version = await fetchJsonWithTimeout<{ webSocketDebuggerUrl: string }>(
+      `http://127.0.0.1:${port}/json/version`,
+      DEBUG_HTTP_TIMEOUT_MS,
+    );
+    check(
+      typeof version?.webSocketDebuggerUrl === 'string' && version.webSocketDebuggerUrl.length > 0,
+      '调试端点 /json/version 未返回有效的 webSocketDebuggerUrl',
+    );
+    protocol = await BrowserProtocol.connect(version.webSocketDebuggerUrl, CDP_CONNECT_TIMEOUT_MS);
 
     const runScenario = async (label: 'restore-success' | 'restore-rollback', rollback: boolean) => {
       const database = await createScenarioDatabase(adminUrl, label);
@@ -815,17 +1635,14 @@ async function main() {
         const objectKey = backupRes.json.data.run.objectKey!;
         const backupSnapshot = await snapshotDb();
 
-        // 真实浏览器页面：初始会话直接注入 localStorage，后续恢复后必须通过真实登录表单在同一页面重新登录。
-        const stored = JSON.stringify({
-          user: ownerAuth.user, accessToken: ownerAuth.accessToken, refreshToken: ownerAuth.refreshToken,
-        });
+        // 真实浏览器页面：通过 IndexedDB 预置初始会话，后续恢复后必须通过真实登录表单在同一页面重新登录。
         const marker = randomUUID();
         const injection = `(() => {
-          localStorage.setItem('nbot.auth.session', ${JSON.stringify(stored)});
+          ${AUTH_IDB_HELPERS}
           window.__s23 = {
             marker: ${JSON.stringify(marker)}, loadedAt: performance.timeOrigin,
             requests: [], wsFrames: [], wsCloses: [], wsConnections: [], heldRequests: [],
-            injectedFrames: [], restoreResponses: [], phaseMarks: {}, sockets: [], holds: [], holdSeq: 0,
+            injectedFrames: [], restoreResponses: [], phaseMarks: {}, sockets: [], holds: [], holdSeq: 0, queue401Mode: null,
           };
           const now = () => performance.timeOrigin + performance.now();
           const tokenTag = (value) => {
@@ -905,9 +1722,35 @@ async function main() {
             const method = String(args[1]?.method || 'GET').toUpperCase();
             const parsed = new URL(raw, location.href);
             const authTag = tokenTag(headerAuth(args[1]?.headers));
-            const entry = { method, path: parsed.pathname, search: parsed.search, authTag,
+            let bodyText = null;
+            if (typeof args[1]?.body === 'string') {
+              try {
+                const parsedBody = JSON.parse(args[1].body);
+                if (parsedBody && typeof parsedBody === 'object') {
+                  for (const key of ['password', 'accessToken', 'refreshToken']) {
+                    if (key in parsedBody) parsedBody[key] = '[REDACTED]';
+                  }
+                  bodyText = JSON.stringify(parsedBody);
+                } else { bodyText = String(args[1].body); }
+              } catch {
+                bodyText = String(args[1].body).replace(/("(?:password|accessToken|refreshToken)"\\s*:\\s*")[^"]*(")/g, '$1[REDACTED]$2');
+              }
+            }
+            const entry = { method, path: parsed.pathname, search: parsed.search, url: parsed.href,
+              queryEntries: Array.from(parsed.searchParams.entries()), bodyText, authTag,
               status: null, at: now(), service: serviceOf(raw) };
             window.__s23.requests.push(entry);
+            if (window.__s23.queue401Mode && method === 'GET' && parsed.pathname.includes('/send-queue') &&
+                parsed.searchParams.getAll('clientMsgId').length === 50) {
+              const mode = window.__s23.queue401Mode;
+              window.__s23.queue401Mode = null;
+              const code = mode === 'revoked-once' ? 'AUTH_REVOKED' : 'UNAUTHORIZED';
+              entry.status = 401;
+              entry.errorCode = code;
+              return new Response(JSON.stringify({ ok: false, error: {
+                code, message: code, userMessage: code === 'AUTH_REVOKED' ? '账号已被停用或移除，已下线' : '登录状态已过期，请重新登录',
+              } }), { status: 401, headers: { 'content-type': 'application/json' } });
+            }
             const hold = takeArmedHold(method, parsed);
             if (hold && hold.mode === 'before') {
               const rec = { id: hold.id, mode: 'before', method, path: parsed.pathname, search: parsed.search,
@@ -1059,17 +1902,6 @@ async function main() {
             window.__s23.phaseMarks = window.__s23.phaseMarks || {};
             window.__s23.phaseMarks[name] = window.__s23.requests.length;
           };
-          window.__s23TokenClaims = () => {
-            try {
-              const raw = localStorage.getItem('nbot.auth.session');
-              if (!raw) return null;
-              const token = JSON.parse(raw).accessToken;
-              const part = token.split('.')[1];
-              const normalized = part.replace(/-/g, '+').replace(/_/g, '/');
-              const payload = JSON.parse(atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=')));
-              return { sid: payload.sid ?? null, ep: payload.ep ?? null };
-            } catch { return null; }
-          };
         })();`;
         const context = await protocol!.send<{ browserContextId: string }>('Target.createBrowserContext');
         browserContextId = context.browserContextId;
@@ -1099,6 +1931,21 @@ async function main() {
         const address = vite.httpServer?.address();
         check(address && typeof address !== 'string', '隔离 Web 未监听');
         const webUrl = `http://127.0.0.1:${address.port}`;
+        await protocol!.send('Page.navigate', { url: `${webUrl}/` }, browser);
+        await until(async () => {
+          const probe = await protocol!.send<{ result: { value?: boolean } }>('Runtime.evaluate', {
+            expression: `typeof window.__s23SeedSession === 'function'`,
+            returnByValue: true, awaitPromise: true,
+          }, browser);
+          return Boolean(probe.result?.value);
+        }, Boolean, '同源预置页加载 IndexedDB 助手');
+        const seedResult = await protocol!.send<{ result: { value?: unknown }; exceptionDetails?: unknown }>(
+          'Runtime.evaluate', {
+            expression: `window.__s23SeedSession('', ${JSON.stringify(ownerAuth)}, 0)`,
+            returnByValue: true, awaitPromise: true,
+          }, browser,
+        );
+        check(!seedResult.exceptionDetails, `预置 IndexedDB 会话失败: ${JSON.stringify(seedResult.exceptionDetails)}`);
         await protocol!.send('Page.navigate', { url: `${webUrl}/chat` }, browser);
 
         const evaluate = async <T>(expression: string): Promise<T> => {
@@ -1680,6 +2527,7 @@ async function main() {
       browserContextId: string,
       injection: string | null,
       url: string,
+      seed?: { apiBase: string; auth: AuthData; serviceGeneration?: number },
     ) => {
       const target = await protocol!.send<{ targetId: string }>('Target.createTarget', {
         url: 'about:blank', browserContextId,
@@ -1694,13 +2542,23 @@ async function main() {
       await protocol!.send('Runtime.enable', {}, browser);
       await protocol!.send('Page.enable', {}, browser);
       if (injection) await protocol!.send('Page.addScriptToEvaluateOnNewDocument', { source: injection }, browser);
-      await protocol!.send('Page.navigate', { url }, browser);
       const evaluate = async <T>(expression: string): Promise<T> => {
         const result = await protocol!.send<{ result: { value?: T }; exceptionDetails?: unknown }>('Runtime.evaluate',
           { expression, returnByValue: true, awaitPromise: true }, browser);
         check(!result.exceptionDetails, `浏览器脚本执行失败: ${expression.slice(0, 120)}`);
         return result.result.value as T;
       };
+      if (seed) {
+        const origin = new URL(url).origin;
+        await protocol!.send('Page.navigate', { url: `${origin}/` }, browser);
+        await until(
+          () => evaluate<boolean>(`typeof window.__s23SeedSession === 'function'`),
+          Boolean,
+          '同源预置页加载 IndexedDB 助手',
+        );
+        await evaluate(`window.__s23SeedSession(${JSON.stringify(seed.apiBase)}, ${JSON.stringify(seed.auth)}, ${seed.serviceGeneration ?? 0})`);
+      }
+      await protocol!.send('Page.navigate', { url }, browser);
       const screenshot = async (name: string) => {
         const image = await protocol!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, browser);
         await writeFile(path.join(evidenceDir, name), Buffer.from(image.data, 'base64'));
@@ -1821,14 +2679,12 @@ async function main() {
         });
         vite = proxy.vite;
         const webUrl = proxy.webUrl;
-        const testOwnerAccessToken = kit.ownerToken;
-        const stored = JSON.stringify({
-          user: kit.ownerAuth.user, accessToken: testOwnerAccessToken, refreshToken: kit.ownerAuth.refreshToken,
-        });
         const marker = randomUUID();
         const context = await protocol!.send<{ browserContextId: string }>('Target.createBrowserContext');
         browserContextId = context.browserContextId;
-        page = await openPage(browserContextId, buildInjection({ stored, marker }), `${webUrl}/chat`);
+        page = await openPage(browserContextId, buildInjection({ marker }), `${webUrl}/chat`, {
+          apiBase: '', auth: kit.ownerAuth, serviceGeneration: 0,
+        });
         const ui = makeUi(page);
         const approvalStatus = async (id: string) => (await kit!.bundle.dbContext.query<{ status: string }>(
           'SELECT status::text AS status FROM code_approvals WHERE id = $1::uuid', [id]))[0]?.status;
@@ -2051,14 +2907,12 @@ async function main() {
         });
         vite = proxy.vite;
         const webUrl = proxy.webUrl;
-        const testOwnerAccessToken = kit.ownerToken;
-        const stored = JSON.stringify({
-          user: kit.ownerAuth.user, accessToken: testOwnerAccessToken, refreshToken: kit.ownerAuth.refreshToken,
-        });
         const marker = randomUUID();
         const context = await protocol!.send<{ browserContextId: string }>('Target.createBrowserContext');
         browserContextId = context.browserContextId;
-        page = await openPage(browserContextId, buildInjection({ stored, marker }), `${webUrl}/chat`);
+        page = await openPage(browserContextId, buildInjection({ marker }), `${webUrl}/chat`, {
+          apiBase: '', auth: kit.ownerAuth, serviceGeneration: 0,
+        });
         const ui = makeUi(page);
         await ui.waitMain();
         await until(async () => (await page!.browserState()).wsFrames.some((frame) => frame.type === 'ws.connected' &&
@@ -2135,8 +2989,8 @@ async function main() {
 
         // 家人真实令牌请求主人原卡读取接口 → 真实 403。
         const family403 = await page.evaluate<{ status: number; code: string | null; hasBody: boolean }>(
-          `(async () => { const raw = localStorage.getItem('nbot.auth.session');` +
-          ` const token = raw ? JSON.parse(raw).accessToken : null;` +
+          `(async () => { const state = await window.__s23ReadCurrentSession();` +
+          ` const token = state && state.session ? state.session.accessToken : null;` +
           ` const res = await fetch('/api/v1/code/approvals?sessionId=${kit.sessionId}', {` +
           ` headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), 'x-nbot-attention-protocol': '1' } });` +
           ` let json = null; try { json = await res.json(); } catch {}` +
@@ -2156,7 +3010,7 @@ async function main() {
           '({ marker: window.__s23.marker, loadedAt: window.__s23.loadedAt })');
         check(noReload.marker === marker, '无权流程页面发生刷新');
         const familyLoginToken = await page.evaluate<string | null>(
-          `(() => { const raw = localStorage.getItem('nbot.auth.session'); return raw ? JSON.parse(raw).accessToken : null; })()`);
+          `window.__s23ReadCurrentSession().then((s) => s && s.session ? s.session.accessToken : null)`);
         check(Boolean(familyLoginToken), '家人登录后未取得当前会话令牌');
         const familyTag = tokenTag(familyLoginToken!);
         const familyApprovalsRequests = finalState.requests.filter((request) =>
@@ -2277,12 +3131,10 @@ async function main() {
           Boolean, 'tab2 展开中枢地址配置');
 
         // 第一标签页登录服务 A（同源路径代理，双服务真实隔离端点）。
-        const testOwnerAccessTokenA = kitA.ownerToken;
-        const storedA = JSON.stringify({
-          user: kitA.ownerAuth.user, accessToken: testOwnerAccessTokenA, refreshToken: kitA.ownerAuth.refreshToken,
-        });
         const marker = randomUUID();
-        tab1 = await openPage(browserContextId, buildInjection({ stored: storedA, marker, apiBase: baseA }), `${webUrl}/chat`);
+        tab1 = await openPage(browserContextId, buildInjection({ marker, apiBase: baseA }), `${webUrl}/chat`, {
+          apiBase: baseA, auth: kitA.ownerAuth, serviceGeneration: 0,
+        });
         const ui1 = makeUi(tab1);
         await ui1.waitMain();
         await until(async () => (await tab1!.browserState()).wsFrames.some((frame) =>
@@ -2317,7 +3169,7 @@ async function main() {
         await tab2.evaluate(`window.__s23SetByLabel('云端中枢地址', ${JSON.stringify(baseB)})`);
         await until(() => tab2!.evaluate<boolean>(`window.__s23ClickText('button', '应用地址')`), Boolean, 'tab2 应用B地址');
         await ui1.waitLoginForm();
-        await until(() => tab1!.evaluate<boolean>(`window.__s23TokenClaims() === null`), Boolean, 'tab1 旧会话已清除');
+        await until(() => tab1!.evaluate<boolean>(`(async () => (await window.__s23TokenClaims()) === null)()`), Boolean, 'tab1 旧会话已清除');
         const oldARelease = await tab1.evaluate<{ id: number; mode: string; releasedAt: number } | null>(
           `window.__s23ReleaseHold(${oldAHoldId})`);
         check(oldARelease?.mode === 'after', 'A服务旧回执未按预期放行');
@@ -2391,6 +3243,12 @@ async function main() {
         await until(() => tab2!.evaluate<boolean>(`window.__s23ClickText('button', '应用地址')`), Boolean, 'tab2 再次应用B地址');
         await until(async () => (await tab1!.evaluate<string>(
           `document.querySelector('[aria-label="云端中枢地址"]')?.value || ''`)) === baseB, Boolean, 'tab1 收到B地址storage事件');
+        await until(async () => {
+          const state = await tab1!.evaluate<{ selection: { apiBase: string } | null } | null>(
+            `window.__s23ReadCurrentSession(${JSON.stringify(baseB)})`);
+          return state?.selection?.apiBase === baseB;
+        }, Boolean, 'tab1 持久服务选择已提交到B');
+        await delay(250);
         await tab1.evaluate(`window.__s23SetInput('例如：owner', ${JSON.stringify(kitB.ownerUsername)})`);
         await tab1.evaluate(`window.__s23SetInput('输入密码', ${JSON.stringify(kitB.ownerPassword)})`);
         await until(() => tab1!.evaluate<boolean>(`window.__s23ClickText('button', '登录 NBot')`), Boolean, 'B服务点击登录');
@@ -2402,7 +3260,7 @@ async function main() {
         check(bClaims?.sid && bClaims.ep === kitB.initialClaims.ep && bClaims.sid !== kitA.initialClaims.sid,
           'B服务新会话声明不符');
         const bLoginToken = await tab1.evaluate<string | null>(
-          `(() => { const raw = localStorage.getItem('nbot.auth.session'); return raw ? JSON.parse(raw).accessToken : null; })()`);
+          `window.__s23ReadCurrentSession(${JSON.stringify(baseB)}).then((s) => s && s.session ? s.session.accessToken : null)`);
         check(Boolean(bLoginToken), 'B服务登录后未取得当前会话令牌');
         const tokenTagA = tokenTag(kitA.ownerToken);
         const tokenTagB = tokenTag(bLoginToken!);
@@ -2600,12 +3458,24 @@ async function main() {
         tab2 = await openPage(browserContextId, buildInjection({ marker: randomUUID() }), `${webUrl}/`);
         const ui2 = makeUi(tab2);
         await ui2.waitLoginForm();
-        const testOwnerAccessTokenA = kitA.ownerToken;
-        const storedA = JSON.stringify({
-          user: kitA.ownerAuth.user, accessToken: testOwnerAccessTokenA, refreshToken: kitA.ownerAuth.refreshToken,
+        // 旧共享键（无 apiBase，甚至同址旧记录）必须被完全忽略：仍停在登录页且旧键不被删除或改写。
+        const legacyKeyValue = JSON.stringify({
+          user: kitA.ownerAuth.user, accessToken: kitA.ownerToken, refreshToken: kitA.ownerAuth.refreshToken,
         });
+        await tab2.evaluate(`localStorage.setItem('nbot.auth.session', ${JSON.stringify(legacyKeyValue)})`);
+        await protocol!.send('Page.navigate', { url: `${webUrl}/chat` }, tab2.browser);
+        await ui2.waitLoginForm();
+        const legacyKeyIgnored = await tab2.evaluate<boolean>(
+          `Boolean(document.querySelector('input[placeholder="例如：owner"]')) && ` +
+          `!document.querySelector('button[aria-label^="打开「需要你」"]') && ` +
+          `localStorage.getItem('nbot.auth.session') === ${JSON.stringify(legacyKeyValue)}`);
+        check(legacyKeyIgnored, '旧共享键无 apiBase 未被忽略或旧键被改写');
+        await protocol!.send('Page.navigate', { url: `${webUrl}/` }, tab2.browser);
+        await ui2.waitLoginForm();
         tab1 = await openPage(browserContextId,
-          buildInjection({ stored: storedA, marker: randomUUID(), apiBase: baseA, holdStorage: true }), `${webUrl}/chat`);
+          buildInjection({ marker: randomUUID(), apiBase: baseA, holdStorage: true }), `${webUrl}/chat`, {
+            apiBase: baseA, auth: kitA.ownerAuth, serviceGeneration: 0,
+          });
         const ui1 = makeUi(tab1);
         await ui1.waitMain();
         await until(async () => (await tab1!.browserState()).wsFrames.some((frame) =>
@@ -2613,6 +3483,23 @@ async function main() {
         Boolean, '时序场景A服务确认握手', 30_000);
         const heldListenerCount = await tab1.evaluate<number>('window.__s23HeldStorage ? window.__s23HeldStorage.length : 0');
         check(heldListenerCount >= 1, '时序场景未挂住storage监听');
+        const aQueueIds = [`a-queue-${randomUUID().slice(0, 8)}`, `a-queue-${randomUUID().slice(0, 8)}`];
+        for (let index = 0; index < aQueueIds.length; index += 1) {
+          await kitA.bundle.dbContext.query(
+            `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, status, position)
+             VALUES ($1, $2, $3, 'auto', 'queued', $4)`,
+            [kitA.sessionId, aQueueIds[index], `S23 A旧队列 ${index}`, index + 1],
+          );
+        }
+        const aClientMsgIds = [kitA.baseFrame.clientMsgId, ...aQueueIds];
+        const oldASocketIndex = await tab1.evaluate<number>('window.__s23.sockets.length - 1');
+        const oldACaptured = await tab1.evaluate<boolean>(`window.__s23CaptureOldHandler(${oldASocketIndex})`);
+        check(oldACaptured, '未捕获A服务旧回调');
+        // 先于 B 登录释放一次 A 旧回调（A 仍在线时作为基线）。
+        await tab1.evaluate(`window.__s23InvokeOldHandler(${oldASocketIndex}, ${JSON.stringify({
+          type: 'code.queue.updated', timestamp: '2026-12-20T00:00:00.000Z',
+          payload: { sessionId: kitA.sessionId, clientMsgId: aQueueIds[0], status: 'sending' },
+        })})`);
         await delay(120);
         const aRequestsBefore = (await tab1.browserState()).requests.filter((item) => item.service === 'A').length;
         const tokenTagA = tokenTag(kitA.ownerToken);
@@ -2634,14 +3521,40 @@ async function main() {
           const claims = await tab2!.evaluate<{ sid: string | null; ep: string | null } | null>('window.__s23TokenClaims()');
           return Boolean(claims?.sid && claims.ep === kitB!.initialClaims.ep && claims.sid !== kitA!.initialClaims.sid);
         }, Boolean, '时序B登录落盘', 30_000);
-        const bSessionRaw = await tab2.evaluate<string | null>(`localStorage.getItem('nbot.auth.session')`);
-        check(Boolean(bSessionRaw), '时序B登录未落盘会话');
-        const bSession = JSON.parse(bSessionRaw!) as Record<string, unknown>;
+        const bState = await tab2.evaluate<{
+          selection: { apiBase: string } | null;
+          pointer: { loginInstanceId: string } | null;
+          tombstone: unknown;
+          session: { apiBase: string; loginInstanceId: string; credentialRevision: number; accessToken: string } | null;
+        } | null>(`window.__s23ReadCurrentSession(${JSON.stringify(baseB)})`);
+        check(Boolean(bState?.session), '时序B登录未落盘会话');
+        const bSession = bState!.session!;
         check(bSession.apiBase === baseB, '时序B会话缺少B地址归属');
-        const bSessionAccessToken = String(bSession['accessToken'] ?? '');
+        check(Boolean(bSession.loginInstanceId), '时序B会话缺少登录实例标识');
+        check(bSession.credentialRevision >= 1, '时序B会话凭据版本无效');
+        const bSessionAccessToken = bSession.accessToken;
         check(Boolean(bSessionAccessToken), '时序B会话缺少访问凭据');
         const tokenTagB = tokenTag(bSessionAccessToken);
         check(tokenTagA !== tokenTagB, '时序A/B令牌指纹不应相同');
+
+        // B 完成登录后再释放一次 A 旧回调；旧身份回调不得把 A 会话/队列标识或凭据带往 B。
+        await tab1.evaluate(`window.__s23InvokeOldHandler(${oldASocketIndex}, ${JSON.stringify({
+          type: 'code.queue.updated', timestamp: '2026-12-20T00:00:01.000Z',
+          payload: { sessionId: kitA.sessionId, clientMsgId: aQueueIds[1], status: 'sending' },
+        })})`);
+        await tab1.evaluate(`window.__s23InvokeOldHandler(${oldASocketIndex}, ${JSON.stringify({
+          type: 'code.attention.changed', timestamp: '2026-12-20T00:00:01.000Z',
+          payload: { revision: '99', affectedIds: [kitA.sessionId], refetchAll: false },
+        })})`);
+        await delay(120);
+        const scanLeaksToB = (requests: BrowserRequest[]) => requests.filter((req) => {
+          if (req.service !== 'B') return false;
+          const haystack = [
+            req.url ?? '', req.path, req.search, decodeURIComponent(req.search || ''), req.bodyText ?? '',
+          ].join('\n');
+          return req.authTag === tokenTagA || haystack.includes(kitA!.sessionId) ||
+            aClientMsgIds.some((id) => haystack.includes(id));
+        });
 
         // 第一标签页尚未处理 storage 通知：点击收件箱触发请求时必须 fail closed，不得把 A 凭据发往 B。
         await until(() => tab1!.evaluate<boolean>(
@@ -2658,15 +3571,41 @@ async function main() {
         const aRequestsAfterFail = tab1AfterFail.requests.filter((item) => item.service === 'A').length;
         check(aRequestsAfterFail === aRequestsBefore,
           `时序tab1 fail closed 后仍向A服务发起请求: ${aRequestsBefore} -> ${aRequestsAfterFail}`);
-        const storedAfterFail = await tab1.evaluate<string | null>(`localStorage.getItem('nbot.auth.session')`);
-        check(storedAfterFail === bSessionRaw, '时序tab1 fail closed 删除了B已落盘会话');
+        const afterFailState = await tab1.evaluate<{
+          selection: { apiBase: string } | null;
+          pointer: { loginInstanceId: string } | null;
+          tombstone: unknown;
+          session: { accessToken: string; credentialRevision: number } | null;
+        } | null>(`window.__s23ReadCurrentSession(${JSON.stringify(baseB)})`);
+        const storedAfterFailPreserved = Boolean(
+          afterFailState?.selection?.apiBase === baseB &&
+          afterFailState?.pointer?.loginInstanceId === bSession.loginInstanceId &&
+          !afterFailState?.tombstone &&
+          afterFailState?.session?.accessToken === bSession.accessToken &&
+          afterFailState?.session?.credentialRevision === bSession.credentialRevision
+        );
+        check(storedAfterFailPreserved, '时序tab1 fail closed 删除了B已落盘会话');
+        const leaksAfterFail = scanLeaksToB(tab1AfterFail.requests);
+        check(leaksAfterFail.length === 0, `B服务收到A标识或凭据（含401/匿名）: ${JSON.stringify(leaksAfterFail)}`);
         await tab1.screenshot('timing-delayed-storage-fail-closed.png');
 
         // 放行迟到 storage 通知：旧标签切服清理只处理旧归属，必须保留 B 的持久登录。
         await tab1.evaluate(`window.__s23ReleaseHeldStorage({ key: 'nbot.apiBaseUrl', storageArea: window.localStorage })`);
         await delay(220);
-        const storedAfterRelease = await tab1.evaluate<string | null>(`localStorage.getItem('nbot.auth.session')`);
-        check(storedAfterRelease === bSessionRaw, '时序旧标签处理切服通知后删除了B会话');
+        const afterReleaseState = await tab1.evaluate<{
+          selection: { apiBase: string } | null;
+          pointer: { loginInstanceId: string } | null;
+          tombstone: unknown;
+          session: { accessToken: string; credentialRevision: number } | null;
+        } | null>(`window.__s23ReadCurrentSession(${JSON.stringify(baseB)})`);
+        const storedAfterReleasePreserved = Boolean(
+          afterReleaseState?.selection?.apiBase === baseB &&
+          afterReleaseState?.pointer?.loginInstanceId === bSession.loginInstanceId &&
+          !afterReleaseState?.tombstone &&
+          afterReleaseState?.session?.accessToken === bSession.accessToken &&
+          afterReleaseState?.session?.credentialRevision === bSession.credentialRevision
+        );
+        check(storedAfterReleasePreserved, '时序旧标签处理切服通知后删除了B会话');
         check(await tab1.evaluate<boolean>(`Boolean(document.querySelector('input[placeholder="例如：owner"]'))`),
           '时序旧标签切服后未停在登录页');
 
@@ -2683,7 +3622,179 @@ async function main() {
         const tab3State = await tab3.browserState();
         check(tab3State.requests.filter((item) => item.service === 'B').every((item) => item.authTag !== tokenTagA),
           '时序新标签B请求携带A凭据');
+        const leaksToB = [
+          ...scanLeaksToB(tab1AfterFail.requests),
+          ...scanLeaksToB(tab3State.requests),
+        ];
+        check(leaksToB.length === 0, `B服务收到A标识或凭据（含401/匿名）: ${JSON.stringify(leaksToB)}`);
         await tab3.screenshot('timing-B-persisted-new-tab.png');
+
+        // M2-BIZ-32：B 自有会话写入 >50 个唯一 clientMsgId，真实分批读 + 首批 401 同身份合并续期补送一次。
+        const bQueueIds = Array.from({ length: 55 }, (_, index) => `b-q-${index}-${randomUUID().slice(0, 8)}`);
+        for (let index = 0; index < bQueueIds.length; index += 1) {
+          await kitB.bundle.dbContext.query(
+            `INSERT INTO code_send_queue (code_session_id, client_msg_id, content, workflow_skill, status, position)
+             VALUES ($1, $2, $3, 'auto', 'queued', $4)`,
+            [kitB.sessionId, bQueueIds[index], `S23 B队列 ${index}`, index + 1],
+          );
+        }
+        await tab3.evaluate(`window.__s23.queue401Mode = 'unauthorized-once'`);
+        const queueProbe = await tab3.evaluate<{
+          refreshCount: number; revokedReason: string | null; itemsCount: number;
+          statusesCount: number; error: string | null; newToken: string | null; identity: unknown;
+        }>(`(async () => {
+          const base = ${JSON.stringify(baseB)};
+          const sessionId = ${JSON.stringify(kitB.sessionId)};
+          const ids = ${JSON.stringify(bQueueIds)};
+          const state = await window.__s23ReadCurrentSession(base);
+          const session = state && state.session;
+          if (!session) return { refreshCount: 0, revokedReason: null, itemsCount: 0, statusesCount: 0, error: 'missing-session', newToken: null, identity: null };
+          const mod = await import('/src/lib/api.ts');
+          const serviceGeneration = mod.getApiBaseGeneration();
+          let token = session.accessToken;
+          let refresh = session.refreshToken;
+          let generation = 1;
+          let ownership = {
+            apiBase: session.apiBase,
+            serviceGeneration,
+            sessionGeneration: generation,
+            token, refreshToken: refresh,
+            loginInstanceId: session.loginInstanceId,
+            userId: session.user.id,
+            role: session.user.role,
+            sid: session.sid,
+            dataEpoch: session.dataEpoch,
+            credentialRevision: session.credentialRevision,
+          };
+          let refreshCount = 0;
+          let revokedReason = null;
+          const client = new mod.NBotApiClient({
+            getAccessToken: () => token,
+            getRefreshToken: () => refresh,
+            getSessionGeneration: () => generation,
+            getCredentialOwnership: () => ownership,
+            onCredentialOwnershipInvalid: () => { token = null; ownership = null; },
+            onTokensRefreshed: (env) => {
+              refreshCount += 1;
+              token = env.auth.accessToken;
+              refresh = env.auth.refreshToken;
+              generation += 1;
+              ownership = { ...ownership, token, refreshToken: refresh, sessionGeneration: generation };
+              return 'installed';
+            },
+            onAuthRevoked: (reason) => { revokedReason = reason; },
+          });
+          try {
+            const identity = client.captureQueueRequestIdentity();
+            const result = await client.listCodeSendQueue(sessionId, ids, identity);
+            return { refreshCount, revokedReason, itemsCount: result.items.length,
+              statusesCount: Object.keys(result.statuses || {}).length, error: null,
+              newToken: token, identity };
+          } catch (error) {
+            return { refreshCount, revokedReason, itemsCount: 0, statusesCount: 0,
+              error: error && error.code ? String(error.code) : String(error), newToken: null, identity: null };
+          }
+        })()`);
+        check(queueProbe.error === null && queueProbe.refreshCount === 1 && queueProbe.statusesCount === 55 &&
+          queueProbe.itemsCount === 55, `B 分批读或续期补送失败: ${JSON.stringify(queueProbe)}`);
+        check(Boolean(queueProbe.newToken) && queueProbe.newToken !== bSessionAccessToken, 'B 续期未取得新访问令牌');
+        const tokenTagB2 = tokenTag(queueProbe.newToken!);
+
+        // 真实撤权对照：用真实登录取得新会话并真实登出吊销，再用旧令牌触发私有队列读取，余批不得发出。
+        const revokeLogin = await kitB.hubCall<AuthData>('POST', '/api/v1/auth/login', {
+          username: kitB.ownerUsername, password: kitB.ownerPassword,
+          deviceType: 'web', deviceLabel: 'S23 revoke probe',
+        });
+        check(revokeLogin.status === 200 && revokeLogin.json.data, `撤权探针登录失败: ${revokeLogin.status}`);
+        const revokeAuth = revokeLogin.json.data!;
+        const revokeClaims = decodeTokenClaims(revokeAuth.accessToken);
+        const revokeLogout = await kitB.hubCall('POST', '/api/v1/auth/logout', {
+          refreshToken: revokeAuth.refreshToken,
+        }, revokeAuth.accessToken);
+        check(revokeLogout.status === 200, `撤权探针登出失败: ${revokeLogout.status}`);
+        const tokenTagRevoke = tokenTag(revokeAuth.accessToken);
+        const revokeProbe = await tab3.evaluate<{
+          refreshCount: number; revokedReason: string | null; error: string | null; status: number | null;
+        }>(`(async () => {
+          const base = ${JSON.stringify(baseB)};
+          const sessionId = ${JSON.stringify(kitB.sessionId)};
+          const ids = ${JSON.stringify(bQueueIds)};
+          const mod = await import('/src/lib/api.ts');
+          const serviceGeneration = mod.getApiBaseGeneration();
+          const token = ${JSON.stringify(revokeAuth.accessToken)};
+          const refresh = ${JSON.stringify(revokeAuth.refreshToken)};
+          const generation = 1;
+          const ownership = {
+            apiBase: base, serviceGeneration, sessionGeneration: generation,
+            token, refreshToken: refresh, loginInstanceId: 'revoke-probe',
+            userId: ${JSON.stringify(kitB.ownerId)}, role: 'owner',
+            sid: ${JSON.stringify(revokeClaims.sid)}, dataEpoch: ${JSON.stringify(revokeClaims.ep)},
+            credentialRevision: 1,
+          };
+          let refreshCount = 0;
+          let revokedReason = null;
+          const client = new mod.NBotApiClient({
+            getAccessToken: () => token,
+            getRefreshToken: () => refresh,
+            getSessionGeneration: () => generation,
+            getCredentialOwnership: () => ownership,
+            onCredentialOwnershipInvalid: () => undefined,
+            onTokensRefreshed: () => { refreshCount += 1; return 'installed'; },
+            onAuthRevoked: (reason) => { revokedReason = reason; },
+          });
+          try {
+            const identity = client.captureQueueRequestIdentity();
+            await client.listCodeSendQueue(sessionId, ids, identity);
+            return { refreshCount, revokedReason, error: null, status: null };
+          } catch (error) {
+            return { refreshCount, revokedReason,
+              error: error && error.code ? String(error.code) : String(error),
+              status: error && typeof error.status === 'number' ? error.status : null };
+          }
+        })()`);
+        check(revokeProbe.error === 'AUTH_REVOKED' && revokeProbe.status === 401 && revokeProbe.refreshCount === 0 &&
+          Boolean(revokeProbe.revokedReason), `真实撤权探针未按预期停止: ${JSON.stringify(revokeProbe)}`);
+
+        // 公开探测独立返回 200 且不携带任何授权头，不受私有队列来源门影响。
+        const publicStatus = await tab3.evaluate<number>(
+          `fetch(${JSON.stringify(`${baseB}/api/v1/auth/status`)}).then((r) => r.status)`);
+        check(publicStatus === 200, `公开探测 /auth/status 失败: ${publicStatus}`);
+        const afterProbeState = await tab3.browserState();
+        const bQueueRequests = afterProbeState.requests.filter((item) =>
+          item.service === 'B' && item.path.includes('/send-queue'));
+        const positiveBatchRequests = bQueueRequests.filter((item) =>
+          (item.authTag === tokenTagB || item.authTag === tokenTagB2) &&
+          (item.queryEntries ?? []).some(([key, value]) => key === 'clientMsgId' && bQueueIds.includes(value)));
+        check(positiveBatchRequests.length === 3, `B 分批读取请求数不符: ${JSON.stringify(positiveBatchRequests)}`);
+        const batchCounts = positiveBatchRequests.map((item) =>
+          (item.queryEntries ?? []).filter(([key]) => key === 'clientMsgId').length);
+        check(JSON.stringify(batchCounts) === JSON.stringify([50, 50, 5]),
+          `B 分批读取数量不符: ${JSON.stringify(batchCounts)}`);
+        check(positiveBatchRequests[0]!.status === 401 && positiveBatchRequests[0]!.authTag === tokenTagB,
+          'B 首批未按预期返回 401');
+        check(positiveBatchRequests[1]!.status === 200 && positiveBatchRequests[1]!.authTag === tokenTagB2 &&
+          positiveBatchRequests[1]!.url === positiveBatchRequests[0]!.url,
+          'B 首批续期后未以新令牌对同一固定 URL 补送一次');
+        check(positiveBatchRequests[2]!.status === 200 && positiveBatchRequests[2]!.authTag === tokenTagB2,
+          'B 第二批未直接携新令牌成功');
+        check(positiveBatchRequests.every((item) =>
+          item.path.endsWith(`/api/v1/code/sessions/${kitB!.sessionId}/send-queue`) &&
+          (item.queryEntries ?? []).every(([key, value]) => key === 'clientMsgId' && bQueueIds.includes(value))),
+          'B 分批读取出现非 B 会话或非 B 队列标识');
+        const revokeBatchRequests = bQueueRequests.filter((item) => item.authTag === tokenTagRevoke);
+        check(revokeBatchRequests.length === 1 && revokeBatchRequests[0]!.status === 401,
+          `真实撤权后余批仍被发出: ${JSON.stringify(revokeBatchRequests)}`);
+        const publicStatusRequest = afterProbeState.requests.find((item) =>
+          item.service === 'B' && item.path.endsWith('/api/v1/auth/status') && item.status === 200 &&
+          item.authTag === null);
+        check(Boolean(publicStatusRequest), '公开探测未记录为无授权头 200');
+        const leaksToBAll = [
+          ...scanLeaksToB(tab3State.requests),
+          ...scanLeaksToB(afterProbeState.requests),
+        ];
+        check(leaksToBAll.length === 0,
+          `B 分批或撤权探针期间收到 A 标识或凭据: ${JSON.stringify(leaksToBAll)}`);
+
         return {
           label: 'timing',
           databases: { a: kitA.database.name, b: kitB.database.name },
@@ -2691,21 +3802,40 @@ async function main() {
             heldListenerCount,
             aRequestsBefore,
             aRequestsAfterFail,
+            sessionIdA: kitA.sessionId,
+            aClientMsgIdsCount: aClientMsgIds.length,
             bSessionTokenTag: tokenTagB,
             aTokenTag: tokenTagA,
-            storedAfterFailPreserved: storedAfterFail === bSessionRaw,
-            storedAfterReleasePreserved: storedAfterRelease === bSessionRaw,
+            storedAfterFailPreserved,
+            storedAfterReleasePreserved,
+            leaksToB,
+            legacyKeyIgnored,
             tab1Requests: tab1AfterFail.requests,
             tab1FinalText: tab1Text,
             newTabLoadedPersistedB: true,
             newTabRequests: tab3State.requests,
             newTabWsFrames: tab3State.wsFrames,
           },
+          queueBatches: {
+            bQueueIdsCount: bQueueIds.length,
+            probe: { ...queueProbe, newToken: queueProbe.newToken ? '[REDACTED]' : null },
+            batchCounts,
+            positiveBatchRequests,
+            revocationProbe: revokeProbe,
+            revocationBatchRequests: revokeBatchRequests,
+            publicStatus,
+            publicStatusRequest,
+            leaksToBAll,
+          },
           assertions: {
             delayedNotificationFailClosed: true,
             oldCredentialNotSentToNewService: true,
             newServicePersistedLoginPreserved: true,
             newTabRestoresNewServiceLogin: true,
+            bBatchesOver50AndRenewalReplay: true,
+            realRevocationStopsRemainingBatches: true,
+            publicProbeWithoutAuth: true,
+            legacySharedKeyIgnored: true,
           },
         };
       } finally {
@@ -2756,108 +3886,17 @@ async function main() {
     runError = error;
     console.error(error instanceof Error ? error.stack ?? error.message : String(error));
   } finally {
-    try {
-      if (protocol) {
-        await protocol.send('Browser.close', {}, undefined, 5000).catch(() => undefined);
-        protocol.close();
-      }
-    } catch (error) {
-      cleanupFailures.push(`protocol close failed: ${String(error)}`);
-    }
-    let chromeStop: Record<string, unknown> | null = null;
-    if (chrome) {
-      try {
-        chromeStop = await stopOwnedChrome(chrome);
-        if (!chromeStop.exited) cleanupFailures.push(`chrome still alive pid=${chrome.pid}`);
-      } catch (error) {
-        cleanupFailures.push(`chrome stop failed: ${String(error)}`);
-      }
-    }
-    let tempRootRemoved = !tempRoot;
-    const tempRootAccessErrors: string[] = [];
-    let tempRootLastError: string | null = null;
-    if (tempRoot) {
-      for (let attempt = 0; attempt < 12 && !tempRootRemoved; attempt += 1) {
-        try {
-          await rm(tempRoot, { recursive: true, force: true });
-        } catch (error) {
-          tempRootLastError = `rm: ${String(error)}`;
-        }
-        try {
-          await access(tempRoot);
-          tempRootLastError = 'path still exists after rm';
-          await delay(250);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException)?.code;
-          if (code === 'ENOENT') {
-            tempRootRemoved = true;
-            tempRootLastError = null;
-          } else {
-            const message = `access ${code ?? 'unknown'}: ${String(error)}`;
-            tempRootAccessErrors.push(message);
-            tempRootLastError = message;
-            await delay(250);
-          }
-        }
-      }
-    }
-    if (!tempRootRemoved) {
-      cleanupFailures.push(
-        `tempRoot not removed: ${tempRoot ? path.basename(tempRoot) : 'uninitialized'}${tempRootLastError ? ` (${tempRootLastError})` : ''}`,
-      );
-    }
-    const databasesRemaining: string[] = [];
-    for (const name of scenarioDatabases) {
-      try {
-        const client = makeAdminClient(adminUrl);
-        await client.connect();
-        try {
-          const existing = await client.query('SELECT 1 FROM pg_database WHERE datname = $1', [name]);
-          if ((existing.rowCount ?? 0) > 0) {
-            await client.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-            const again = await client.query('SELECT 1 FROM pg_database WHERE datname = $1', [name]);
-            if ((again.rowCount ?? 0) > 0) databasesRemaining.push(name);
-          }
-        } finally {
-          await client.end().catch(() => undefined);
-        }
-      } catch (error) {
-        cleanupFailures.push(`database cleanup check failed for ${name}: ${String(error)}`);
-        databasesRemaining.push(name);
-      }
-    }
-    if (databasesRemaining.length) cleanupFailures.push(`databases remaining: ${databasesRemaining.join(',')}`);
-    cleanupResult = {
-      ok: cleanupFailures.length === 0,
-      chrome: chromeStop,
-      tempRoot: {
-        name: tempRoot ? path.basename(tempRoot) : null,
-        removed: tempRootRemoved,
-        accessErrors: tempRootAccessErrors,
-        lastError: tempRootLastError,
-      },
-      databases: scenarioDatabases.map((name) => ({ name, removed: !databasesRemaining.includes(name) })),
-      failures: cleanupFailures,
-      recordedAt: new Date().toISOString(),
-    };
-    try {
-      await writeFile(path.join(evidenceDir, 'cleanup.json'), JSON.stringify(cleanupResult, null, 2), 'utf8');
-    } catch (error) {
-      cleanupFailures.push(`cleanup.json write failed: ${String(error)}`);
-      cleanupResult = { ...cleanupResult, ok: false, failures: cleanupFailures };
-    }
+    cleanupResult = await finalizeBrowserCleanup({
+      adminUrl,
+      evidenceDir,
+      protocol,
+      chrome,
+      tempRoot,
+      scenarioDatabases,
+      cleanupFailures,
+    });
   }
-  if (runError) {
-    if (cleanupResult && cleanupResult.ok !== true) console.error('CLEANUP_FAILED', JSON.stringify(cleanupResult));
-    process.exitCode = 1;
-    return;
-  }
-  if (!cleanupResult || cleanupResult.ok !== true) {
-    console.error('CLEANUP_FAILED', JSON.stringify(cleanupResult));
-    process.exitCode = 2;
-    return;
-  }
-  if (summary) console.log(JSON.stringify(summary));
+  applyExitOutcome(runError, cleanupResult, summary);
 }
 
 main().catch((error) => {
