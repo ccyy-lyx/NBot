@@ -25,6 +25,7 @@ export interface AttentionGenerationContext extends AttentionContextMetadata {
   apiBase: string;
   userId: string | null;
   authGeneration: number;
+  serviceGeneration?: number;
 }
 
 const attentionContextValue = (value: unknown): string | null =>
@@ -65,6 +66,7 @@ export function attentionGenerationKey(context: AttentionGenerationContext): str
     context.apiBase,
     context.userId ?? '',
     context.authGeneration,
+    context.serviceGeneration ?? 0,
     context.sid ?? '',
     context.permissionGeneration ?? '',
     context.dataEpoch ?? '',
@@ -103,12 +105,15 @@ export interface WsClientOptions {
   onRevoked: (reason: string) => void;
   onEvent?: WsListener;
   onStateChange?: WsStateListener;
+  /** 发出时绑定的服务地址；地址切换后旧连接/回调/心跳/重连均失效。 */
+  apiBase?: string;
+  /** 连接实例归属校验：服务地址、登录身份与当前客户端实例任一变化即返回 false。 */
+  isCurrent?: () => boolean;
   /** 可选注入自定义 WebSocket 构造器（供单元测试模拟） */
   WebSocketImpl?: typeof WebSocket;
 }
 
-function buildWsUrl(): string {
-  const apiBase = getApiBaseUrl();
+function buildWsUrl(apiBase = getApiBaseUrl()): string {
   if (apiBase) {
     const wsBase = apiBase.replace(/^http/i, 'ws');
     return `${wsBase}/ws/client`;
@@ -138,12 +143,21 @@ export class NBotWsClient {
   private lastPongAt = 0;
   private retryCount = 0;
   private globalListenersBound = false;
+  private readonly apiBase: string;
+  /** 仅当前连接完成服务端鉴权确认（ws.connected）后才接收业务事件。 */
+  private confirmed = false;
 
   constructor(options: WsClientOptions) {
     this.options = options;
+    this.apiBase = options.apiBase ?? getApiBaseUrl();
     if (options.onEvent) {
       this.listeners.add(options.onEvent);
     }
+  }
+
+  /** 连接实例是否仍属于当前服务地址与登录身份；旧连接的回调/定时器/入站均据此停用。 */
+  private isActive(): boolean {
+    return !this.disposed && (this.options.isCurrent ? this.options.isCurrent() : true);
   }
 
   public subscribe(listener: WsListener): () => void {
@@ -167,6 +181,7 @@ export class NBotWsClient {
 
   /** 客户端对账期间置为 syncing；结束后回到 online（不影响 offline/connecting） */
   public setSyncing(syncing: boolean): void {
+    if (!this.isActive()) return;
     if (syncing && this.state === 'online') {
       this.setState('syncing');
     } else if (!syncing && this.state === 'syncing') {
@@ -234,7 +249,7 @@ export class NBotWsClient {
 
   private sendPing(): string {
     const nonce = makeNonce();
-    if (this.socket && this.socket.readyState === 1) {
+    if (this.isActive() && this.socket && this.socket.readyState === 1) {
       this.socket.send(JSON.stringify({ type: 'ping', nonce }));
     }
     return nonce;
@@ -242,7 +257,7 @@ export class NBotWsClient {
 
   /** 回前台/切网/连接恢复时先探活；3 秒无 pong 强制重连 */
   private probe(): void {
-    if (this.disposed) return;
+    if (!this.isActive()) return;
     if (!this.socket || this.socket.readyState !== 1) {
       this.reconnectNow();
       return;
@@ -252,7 +267,7 @@ export class NBotWsClient {
     this.clearProbeTimer();
     this.probeTimer = setTimeout(() => {
       this.probeTimer = null;
-      if (this.probeNonce === nonce) {
+      if (this.probeNonce === nonce && this.isActive()) {
         this.probeNonce = null;
         this.forceReconnect('probe_timeout');
       }
@@ -260,38 +275,46 @@ export class NBotWsClient {
   }
 
   private forceReconnect(reason: string): void {
+    if (!this.isActive()) return;
     const socket = this.socket;
-    if (socket && (socket.readyState === 0 || socket.readyState === 1)) {
-      try {
-        socket.close(4000, reason);
-      } catch {
-        // 忽略关闭异常
+    this.socket = null;
+    this.confirmed = false;
+    if (socket) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onclose = null;
+      if (socket.readyState === 0 || socket.readyState === 1) {
+        try {
+          socket.close(4000, reason);
+        } catch {
+          // 忽略关闭异常
+        }
       }
     }
-    this.socket = null;
     this.setState('offline');
     this.scheduleReconnect();
   }
 
   private reconnectNow(): void {
+    if (!this.isActive()) return;
     this.clearReconnectTimer();
     this.retryCount = 0;
     this.connect();
   }
 
   private scheduleReconnect(): void {
-    if (this.disposed || this.reconnectTimer !== null) return;
+    if (!this.isActive() || this.reconnectTimer !== null) return;
     const delayMs = Math.min(1000 * 2 ** this.retryCount, 15000);
     this.retryCount += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect();
+      if (this.isActive()) this.connect();
     }, delayMs);
   }
 
   /** 启动连接 */
   public connect(): void {
-    if (this.disposed) {
+    if (!this.isActive()) {
       return;
     }
     if (
@@ -307,10 +330,15 @@ export class NBotWsClient {
 
     this.bindGlobalListeners();
     this.setState('connecting');
-    const ws = new Impl(buildWsUrl());
+    const ws = new Impl(buildWsUrl(this.apiBase));
     this.socket = ws;
+    this.confirmed = false;
 
     ws.onopen = () => {
+      if (this.socket !== ws || !this.isActive()) {
+        try { ws.close(1000, 'CLIENT_STALE'); } catch { /* 忽略 */ }
+        return;
+      }
       this.retryCount = 0;
       this.lastPongAt = Date.now();
       // 建连后通过首帧消息发送认证令牌，防止 URL 写入反代与服务端访问日志；
@@ -325,7 +353,11 @@ export class NBotWsClient {
 
       this.clearHeartbeat();
       this.heartbeatTimer = setInterval(() => {
-        if (this.socket && this.socket.readyState === 1) {
+        if (this.socket !== ws || !this.isActive()) {
+          this.clearHeartbeat();
+          return;
+        }
+        if (this.socket.readyState === 1) {
           if (
             this.lastPongAt > 0 &&
             Date.now() - this.lastPongAt > HEARTBEAT_INTERVAL_MS * 2
@@ -339,12 +371,20 @@ export class NBotWsClient {
     };
 
     ws.onmessage = (msgEvent) => {
+      if (this.socket !== ws || !this.isActive()) return;
       try {
         const parsed = JSON.parse(String(msgEvent.data)) as WsEvent & {
           payload?: { nonce?: unknown };
         };
-        if ((parsed as { type?: string }).type === 'pong') {
+        const frameType = (parsed as { type?: string }).type;
+        if (frameType === 'pong') {
           this.handlePong(parsed.payload?.nonce);
+          return;
+        }
+        // 新服务必须先以 ws.connected 确认当前会话，确认前的业务帧（含缺代际原卡帧）一律丢弃。
+        if (frameType === 'ws.connected') {
+          this.confirmed = true;
+        } else if (!this.confirmed) {
           return;
         }
         this.dispatch(parsed);
@@ -354,16 +394,18 @@ export class NBotWsClient {
     };
 
     ws.onclose = (closeEvent) => {
+      if (this.socket !== ws) return;
       this.socket = null;
+      this.confirmed = false;
       this.clearHeartbeat();
       this.clearProbeTimer();
       this.setState('offline');
-      if (this.disposed) {
+      if (!this.isActive()) {
         return;
       }
       // 4001 表示成员已被移除或令牌吊销，严禁自动重连
       if (closeEvent.code === 4001) {
-        this.disposed = true;
+        this.dispose();
         this.options.onRevoked('账号已被停用或移除，已下线');
         return;
       }
@@ -385,6 +427,7 @@ export class NBotWsClient {
 
   /** 允许测试或外部桥接直接派发事件 */
   public dispatch(event: WsEvent): void {
+    if (!this.isActive()) return;
     if (event.type === 'session.revoked') {
       const payload = event.payload as WsRevokedPayload | undefined;
       this.dispose();
@@ -393,26 +436,33 @@ export class NBotWsClient {
       );
       return;
     }
-    for (const listener of this.listeners) {
+    for (const listener of [...this.listeners]) {
       listener(event);
     }
   }
 
-  /** 主动关闭连接并取消重连与心跳定时器 */
+  /** 主动关闭连接并取消重连、心跳与旧回调；旧实例之后不再派发任何事件。 */
   public dispose(): void {
     this.disposed = true;
+    this.confirmed = false;
     this.clearHeartbeat();
     this.clearProbeTimer();
     this.clearReconnectTimer();
     this.unbindGlobalListeners();
     this.setState('offline');
     if (this.socket) {
+      const socket = this.socket;
+      this.socket = null;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onclose = null;
       try {
-        this.socket.close(1000, 'CLIENT_DISPOSE');
+        socket.close(1000, 'CLIENT_DISPOSE');
       } catch {
         // 忽略已关闭状态
       }
-      this.socket = null;
     }
+    this.listeners.clear();
+    this.stateListeners.clear();
   }
 }

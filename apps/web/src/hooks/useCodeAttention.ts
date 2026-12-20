@@ -208,7 +208,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       }
       publish({ error: listError, loading: false, preparation: scope.snapshot.summary ? 'ready' : 'failed' });
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || !api.isRequestIdentityCurrent(identity)) return;
       if (error instanceof ApiClientError && error.status === 403) {
         handleFailure(error, null);
       } else if (request === scope.request && scopeRef.current === scope) {

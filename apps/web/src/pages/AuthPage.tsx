@@ -3,11 +3,17 @@
  * 职责：极简纯白卡片支持三入口切换，自动承接扫码链接中的 ?invite= 邀请码，并醒目展示被移除/停用下线提示。
  */
 import { Globe, Moon, Sun } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import logoUrl from '../assets/nbot-logo.png';
 import { BotAvatar } from '../components/BotAvatar';
 import { useAuth } from '../context/AuthContext';
-import { ApiClientError, getApiBaseUrl, setApiBaseUrl } from '../lib/api';
+import {
+  ApiClientError,
+  getApiBaseGeneration,
+  getApiBaseUrl,
+  setApiBaseUrl,
+  subscribeApiBaseChange,
+} from '../lib/api';
 import { isTauriDesktop } from '../lib/desktopBridge';
 import { isAndroidNative } from '../lib/nativeBridge';
 import type { ThemeMode } from '../hooks/useTheme';
@@ -80,12 +86,19 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
+  const probeSeqRef = useRef(0);
   const probeAuthStatus = useCallback(() => {
-    let active = true;
+    const seq = ++probeSeqRef.current;
+    const base = getApiBaseUrl();
+    const serviceGeneration = getApiBaseGeneration();
+    const stillCurrent = () =>
+      seq === probeSeqRef.current &&
+      getApiBaseUrl() === base &&
+      getApiBaseGeneration() === serviceGeneration;
     api
       .getAuthStatus()
       .then((res) => {
-        if (!active) return;
+        if (!stillCurrent()) return;
         setHasOwner(res.hasOwner);
         if (!res.hasOwner && !initialInvite) {
           setTab('setup');
@@ -93,14 +106,27 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
       })
       .catch(() => {
         // 离线或无服务端时保持默认登录页，不阻断渲染
-        if (active) setHasOwner(true);
+        if (stillCurrent()) setHasOwner(true);
       });
-    return () => {
-      active = false;
-    };
   }, [api, initialInvite]);
 
-  useEffect(() => probeAuthStatus(), [probeAuthStatus]);
+  useEffect(() => {
+    probeAuthStatus();
+  }, [probeAuthStatus]);
+
+  // 同页/跨标签地址变化走统一通知：旧探测结果按归属丢弃，输入与探测同步切到新服务。
+  useEffect(() => {
+    const unsubscribe = subscribeApiBaseChange((change) => {
+      setServerUrlInput(change.next);
+      setErrorText(null);
+      setHasOwner(null);
+      setServerNotice(
+        change.next ? `已切换云端中枢：${change.next}` : '已恢复同源默认地址'
+      );
+      probeAuthStatus();
+    });
+    return unsubscribe;
+  }, [probeAuthStatus]);
 
   const applyServerUrl = (rawUrl: string): boolean => {
     const trimmed = rawUrl.trim().replace(/\/+$/, '');
@@ -108,13 +134,16 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
       setErrorText('云端中枢地址必须以 http:// 或 https:// 开头');
       return false;
     }
+    const previous = getApiBaseUrl();
     setApiBaseUrl(trimmed);
     setServerUrlInput(trimmed);
     setErrorText(null);
-    setServerNotice(
-      trimmed ? `已切换云端中枢：${trimmed}` : '已恢复同源默认地址'
-    );
-    probeAuthStatus();
+    if (previous === trimmed) {
+      setServerNotice(
+        trimmed ? `已切换云端中枢：${trimmed}` : '已恢复同源默认地址'
+      );
+      probeAuthStatus();
+    }
     return true;
   };
 
@@ -153,6 +182,11 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
     const inviteDeviceLabel = nativeAndroid ? 'Android 客户端' : 'Web 浏览器';
 
     setSubmitting(true);
+    const requestBase = getApiBaseUrl();
+    const requestServiceGeneration = getApiBaseGeneration();
+    const requestStillCurrent = () =>
+      getApiBaseUrl() === requestBase &&
+      getApiBaseGeneration() === requestServiceGeneration;
 
     try {
       if (tab === 'setup') {
@@ -163,6 +197,7 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
           deviceType: ownerDeviceType,
           deviceLabel: ownerDeviceLabel,
         });
+        if (!requestStillCurrent()) return;
         setSession(resp);
       } else if (tab === 'login') {
         const resp = await api.login({
@@ -171,6 +206,7 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
           deviceType: ownerDeviceType,
           deviceLabel: ownerDeviceLabel,
         });
+        if (!requestStillCurrent()) return;
         setSession(resp);
       } else {
         const resp = await api.joinInvite({
@@ -181,9 +217,11 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
           deviceType: inviteDeviceType,
           deviceLabel: inviteDeviceLabel,
         });
+        if (!requestStillCurrent()) return;
         setSession(resp);
       }
     } catch (err) {
+      if (!requestStillCurrent()) return;
       if (err instanceof ApiClientError) {
         setErrorText(err.userMessage);
       } else {

@@ -224,14 +224,28 @@ export interface ApiHooks {
 }
 
 const API_BASE_STORAGE_KEY = 'nbot.apiBaseUrl';
+const SERVICE_CHANGED_CODE = 'SERVICE_CHANGED';
 
-type SessionIdentity = { token: string; generation: number };
+/** 服务地址切换事件：同页写入与同源跨标签 storage 事件都经此同步通知。 */
+export interface ApiBaseChange {
+  previous: string;
+  next: string;
+  generation: number;
+}
+type ApiBaseListener = (change: ApiBaseChange) => void;
+
+let apiBaseGeneration = 0;
+let trackedApiBase: string | null = null;
+let apiBaseStorageBound = false;
+const apiBaseListeners = new Set<ApiBaseListener>();
+
+type SessionIdentity = { token: string; generation: number; apiBase: string; serviceGeneration: number };
+export type RequestIdentity = SessionIdentity;
 type RefreshOutcome =
   | { status: 'ok'; identity: SessionIdentity | null }
   | { status: 'revoked' | 'failed' | 'stale' };
 
-/** 读取云端 Hub 基地址（网页同源部署为空串，桌面/安卓端可配置远端地址） */
-export function getApiBaseUrl(): string {
+function readStoredApiBase(): string {
   try {
     return window.localStorage.getItem(API_BASE_STORAGE_KEY) ?? '';
   } catch {
@@ -239,7 +253,57 @@ export function getApiBaseUrl(): string {
   }
 }
 
+/** 读取云端 Hub 基地址（网页同源部署为空串，桌面/安卓端可配置远端地址） */
+export function getApiBaseUrl(): string {
+  return readStoredApiBase();
+}
+
+/** 当前服务归属代际；地址每变化一次递增，旧地址在途响应/刷新/重放按此失效。 */
+export function getApiBaseGeneration(): number {
+  return apiBaseGeneration;
+}
+
+function notifyApiBaseChange(previous: string, next: string): void {
+  if (previous === next) return;
+  apiBaseGeneration += 1;
+  const change: ApiBaseChange = { previous, next, generation: apiBaseGeneration };
+  for (const listener of [...apiBaseListeners]) {
+    try {
+      listener(change);
+    } catch {
+      // 单个订阅方异常不能阻断其他归属失效处理
+    }
+  }
+}
+
+function handleApiBaseStorage(event: StorageEvent): void {
+  if (event.key !== API_BASE_STORAGE_KEY && event.key !== null) return;
+  const current = readStoredApiBase();
+  const previous = trackedApiBase ?? current;
+  if (previous === current) return;
+  trackedApiBase = current;
+  notifyApiBaseChange(previous, current);
+}
+
+/** 订阅服务地址切换（同页 setApiBaseUrl 同步触发；跨标签 storage 事件同步触发）。 */
+export function subscribeApiBaseChange(listener: ApiBaseListener): () => void {
+  if (trackedApiBase === null) trackedApiBase = readStoredApiBase();
+  apiBaseListeners.add(listener);
+  if (!apiBaseStorageBound && typeof window !== 'undefined') {
+    window.addEventListener('storage', handleApiBaseStorage);
+    apiBaseStorageBound = true;
+  }
+  return () => {
+    apiBaseListeners.delete(listener);
+    if (apiBaseListeners.size === 0 && apiBaseStorageBound && typeof window !== 'undefined') {
+      window.removeEventListener('storage', handleApiBaseStorage);
+      apiBaseStorageBound = false;
+    }
+  };
+}
+
 export function setApiBaseUrl(url: string): void {
+  const previous = readStoredApiBase();
   try {
     const clean = url.trim().replace(/\/+$/, '');
     if (!clean) {
@@ -250,12 +314,20 @@ export function setApiBaseUrl(url: string): void {
   } catch {
     // 忽略受限存储环境
   }
+  const next = readStoredApiBase();
+  if (trackedApiBase === null) trackedApiBase = previous;
+  if (previous !== next) {
+    trackedApiBase = next;
+    notifyApiBaseChange(previous, next);
+  }
 }
 
 export class NBotApiClient {
   private readonly hooks: ApiHooks;
   private refreshingPromise: Promise<RefreshOutcome> | null = null;
   private refreshingOrigin: SessionIdentity | null | undefined;
+  /** 当前服务归属下的在途请求控制器；地址切换时同步中止并作废旧归属。 */
+  private readonly inflight = new Set<AbortController>();
   /** 仅记录本客户端刷新产生的后代身份，用来区分同登录续期与显式重新登录。 */
   private refreshLineage: Array<{ from: SessionIdentity | null; to: SessionIdentity | null }> = [];
   /** 同一原操作续期复用的稳定意图；换登录、退出、新代或令牌更新后重新生成。 */
@@ -269,6 +341,34 @@ export class NBotApiClient {
 
   constructor(hooks: ApiHooks) {
     this.hooks = hooks;
+  }
+
+  /** 服务地址切换时同步中止旧地址在途请求并清空续期/重放血统，旧结果不得影响新身份。 */
+  public resetForServiceChange(): void {
+    for (const controller of this.inflight) {
+      try {
+        controller.abort();
+      } catch {
+        // 忽略已中止
+      }
+    }
+    this.inflight.clear();
+    this.refreshingPromise = null;
+    this.refreshingOrigin = undefined;
+    this.refreshLineage = [];
+    this.refreshIntent = null;
+  }
+
+  private isServiceScopeCurrent(base: string, serviceGeneration: number): boolean {
+    return getApiBaseUrl() === base && apiBaseGeneration === serviceGeneration;
+  }
+
+  private serviceChangedError(): ApiClientError {
+    return new ApiClientError(0, {
+      code: SERVICE_CHANGED_CODE,
+      message: 'Service address changed',
+      userMessage: '服务地址已切换，请重新登录',
+    });
   }
 
   /** 正常新协议续期从当前访问令牌声明读取同登录同代信息；旧令牌无声明时保留旧协议引导请求。 */
@@ -302,25 +402,41 @@ export class NBotApiClient {
     };
   }
 
-  /** 冻结本次访问的登录代际；令牌只在内存使用，不写入持久化或日志。 */
-  public captureRequestIdentity(): { token: string; generation: number } | null {
+  /** 冻结本次访问的服务地址、登录代际与连接归属；令牌只在内存使用，不写入持久化或日志。 */
+  public captureRequestIdentity(): SessionIdentity | null {
     const token = this.hooks.getAccessToken();
-    return token ? { token, generation: this.hooks.getSessionGeneration?.() ?? 0 } : null;
+    return token
+      ? {
+          token,
+          generation: this.hooks.getSessionGeneration?.() ?? 0,
+          apiBase: getApiBaseUrl(),
+          serviceGeneration: apiBaseGeneration,
+        }
+      : null;
   }
 
-  public isRequestIdentityCurrent(identity: { token: string; generation: number } | null): boolean {
-    return Boolean(identity && this.hooks.getAccessToken() === identity.token &&
-      (this.hooks.getSessionGeneration?.() ?? 0) === identity.generation);
+  public isRequestIdentityCurrent(identity: SessionIdentity | null): boolean {
+    return Boolean(
+      identity &&
+      this.hooks.getAccessToken() === identity.token &&
+      (this.hooks.getSessionGeneration?.() ?? 0) === identity.generation &&
+      getApiBaseUrl() === identity.apiBase &&
+      apiBaseGeneration === identity.serviceGeneration,
+    );
   }
 
-  /** 发送时的登录会话是否仍是当前会话；未携带登录态的请求仅在仍未登录时视为当前。 */
-  private isOriginSessionCurrent(identity: SessionIdentity | null): boolean {
-    return identity ? this.isRequestIdentityCurrent(identity) : !this.hooks.getAccessToken();
+  /** 发送时的登录会话是否仍是当前会话；未携带登录态的请求仅在仍未登录且同归属时视为当前。 */
+  private isOriginSessionCurrent(identity: SessionIdentity | null, base?: string, serviceGeneration?: number): boolean {
+    if (identity) return this.isRequestIdentityCurrent(identity);
+    if (this.hooks.getAccessToken()) return false;
+    return base === undefined || serviceGeneration === undefined ||
+      this.isServiceScopeCurrent(base, serviceGeneration);
   }
 
   private sameIdentity(a: SessionIdentity | null, b: SessionIdentity | null): boolean {
     if (!a || !b) return a === b;
-    return a.token === b.token && a.generation === b.generation;
+    return a.token === b.token && a.generation === b.generation && a.apiBase === b.apiBase &&
+      a.serviceGeneration === b.serviceGeneration;
   }
 
   private rememberRefresh(from: SessionIdentity | null, to: SessionIdentity | null): void {
@@ -341,7 +457,7 @@ export class NBotApiClient {
   }
 
   /** 防止旧访问在自动续期或账号切换后借新账号重放。 */
-  private requestIdentityOptions(identity?: { token: string; generation: number }) {
+  private requestIdentityOptions(identity?: SessionIdentity) {
     if (!identity) return {};
     if (!this.isRequestIdentityCurrent(identity)) {
       throw new ApiClientError(401, {
@@ -361,6 +477,8 @@ export class NBotApiClient {
     const {
       timeoutMs = DEFAULT_TIMEOUT_MS, skipRefresh = false, notifyForbidden = true, ...fetchInit
     } = init;
+    const base = getApiBaseUrl();
+    const serviceGeneration = apiBaseGeneration;
     const requestIdentity = this.captureRequestIdentity();
     const token = requestIdentity?.token ?? null;
     const headers = new Headers(fetchInit.headers);
@@ -375,8 +493,8 @@ export class NBotApiClient {
       headers.set('Content-Type', 'application/json');
     }
 
-    const base = getApiBaseUrl();
     const controller = new AbortController();
+    this.inflight.add(controller);
     const externalSignal = fetchInit.signal;
     const onExternalAbort = () => controller.abort();
     if (externalSignal) {
@@ -398,6 +516,9 @@ export class NBotApiClient {
         signal: controller.signal,
       });
     } catch (err) {
+      if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+        throw this.serviceChangedError();
+      }
       const aborted = (err as { name?: string })?.name === 'AbortError';
       throw new ApiClientError(0, {
         code: ErrorCode.INTERNAL_ERROR,
@@ -409,6 +530,12 @@ export class NBotApiClient {
     } finally {
       clearTimeout(timer);
       externalSignal?.removeEventListener('abort', onExternalAbort);
+      this.inflight.delete(controller);
+    }
+
+    // 旧服务地址的响应（含 401/403/续期结果）在进入任何状态前按发出时归属丢弃。
+    if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+      throw this.serviceChangedError();
     }
 
     let payload: ApiResponse<T> | null = null;
@@ -416,6 +543,9 @@ export class NBotApiClient {
       payload = (await res.json()) as ApiResponse<T>;
     } catch {
       // 非 JSON 异常兜底为通俗中文提示
+    }
+    if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+      throw this.serviceChangedError();
     }
 
     if (!res.ok || !payload || !payload.ok) {
@@ -428,13 +558,17 @@ export class NBotApiClient {
               userMessage: '网络不太顺畅，请稍后再试',
             };
 
-      const replay = await this.refreshForRequest(res.status, errBody, skipRefresh, requestIdentity);
+      const replay = await this.refreshForRequest(res.status, errBody, skipRefresh, requestIdentity, base, serviceGeneration);
+      if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+        throw this.serviceChangedError();
+      }
       if (replay && this.isOriginSessionCurrent(replay.identity)) {
         const retryHeaders = new Headers(fetchInit.headers);
         retryHeaders.delete('Authorization');
         return this.request<T>(path, { ...init, headers: retryHeaders, skipRefresh: true });
       }
-      if (res.status === 403 && notifyForbidden) {
+      if (res.status === 403 && notifyForbidden &&
+          this.isOriginSessionCurrent(requestIdentity, base, serviceGeneration)) {
         this.hooks.onForbidden?.(errBody.userMessage || '无访问权限');
       }
 
@@ -449,11 +583,13 @@ export class NBotApiClient {
     status: number,
     error: ApiErrorBody,
     skipRefresh: boolean,
-    origin: SessionIdentity | null
+    origin: SessionIdentity | null,
+    base: string,
+    serviceGeneration: number
   ): Promise<{ identity: SessionIdentity | null } | null> {
     if (status !== 401) return null;
     if (error.code === ErrorCode.AUTH_REVOKED) {
-      if (this.isOriginSessionCurrent(origin)) {
+      if (this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
         this.hooks.onAuthRevoked?.(error.userMessage || '账号已被停用或移除，已下线');
       }
       return null;
@@ -461,22 +597,26 @@ export class NBotApiClient {
     if (error.code !== ErrorCode.UNAUTHORIZED || skipRefresh || !this.hooks.getRefreshToken?.()) {
       return null;
     }
-    if (!this.isOriginSessionCurrent(origin)) {
+    if (!this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
       // 旧 401 晚到：只有当前会话是同登录刚刷新出的后代才允许重放一次，显式重登/换号不借用。
       return this.refreshedReplayIdentity(origin);
     }
-    const refreshStatus = await this.tryRefreshOnce(origin);
+    const refreshStatus = await this.tryRefreshOnce(origin, base, serviceGeneration);
     if (refreshStatus.status === 'ok') return { identity: refreshStatus.identity };
-    if (refreshStatus.status === 'failed' && this.isOriginSessionCurrent(origin)) {
+    if (refreshStatus.status === 'failed' && this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
       this.hooks.onAuthRevoked?.('登录状态已过期，请重新登录');
     }
     return null;
   }
 
   /** 合并并发请求的单次刷新令牌调用，区分成功 / 成员已吊销 / 普通失败 / 迟到的旧登录。 */
-  private async tryRefreshOnce(origin: SessionIdentity | null): Promise<RefreshOutcome> {
+  private async tryRefreshOnce(
+    origin: SessionIdentity | null,
+    base: string,
+    serviceGeneration: number
+  ): Promise<RefreshOutcome> {
     for (;;) {
-      if (!this.isOriginSessionCurrent(origin)) {
+      if (!this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
         return { status: 'stale' };
       }
       if (this.refreshingPromise) {
@@ -498,7 +638,7 @@ export class NBotApiClient {
             body: JSON.stringify(this.buildRefreshRequestBody(refreshToken, origin)),
             skipRefresh: true,
           });
-          if (!this.isOriginSessionCurrent(origin)) {
+          if (!this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
             return { status: 'stale' };
           }
           this.hooks.onTokensRefreshed?.(refreshed);
@@ -951,6 +1091,8 @@ export class NBotApiClient {
   ): Promise<ChatPdfDraftDto> {
     const path = pdfDraftPath(conversationId, draftId);
     const { signal, onProgress, onUploaded } = options;
+    const base = getApiBaseUrl();
+    const serviceGeneration = apiBaseGeneration;
     const send = () => new Promise<{
       status: number;
       payload: ApiResponse<ChatPdfDraftDto> | null;
@@ -961,9 +1103,19 @@ export class NBotApiClient {
         const identity = this.captureRequestIdentity();
         const xhr = new XMLHttpRequest();
         const abort = () => xhr.abort();
-        const cleanup = () => signal.removeEventListener('abort', abort);
+        const unsubscribeService = subscribeApiBaseChange(() => {
+          try { xhr.abort(); } catch { /* 忽略 */ }
+        });
+        const cleanup = () => {
+          signal.removeEventListener('abort', abort);
+          unsubscribeService();
+        };
         const networkError = () => {
           cleanup();
+          if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+            reject(this.serviceChangedError());
+            return;
+          }
           const message = 'PDF 上传或读取中断，请重新选择文件';
           reject(new ApiClientError(0, { code: 'PDF_INTERRUPTED', message, userMessage: message }));
         };
@@ -979,9 +1131,13 @@ export class NBotApiClient {
         xhr.onerror = xhr.ontimeout = networkError;
         xhr.onabort = () => {
           cleanup();
+          if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+            reject(this.serviceChangedError());
+            return;
+          }
           reject(signal.reason ?? new DOMException('Upload aborted', 'AbortError'));
         };
-        xhr.open('POST', `${getApiBaseUrl()}${path}`);
+        xhr.open('POST', `${base}${path}`);
         xhr.responseType = 'json';
         xhr.timeout = DEFAULT_TIMEOUT_MS;
         const token = identity?.token ?? null;
@@ -1001,13 +1157,15 @@ export class NBotApiClient {
     const complete = async (skipRefresh: boolean): Promise<ChatPdfDraftDto> => {
       const { status, payload, identity } = await send();
       signal.throwIfAborted();
+      if (!this.isServiceScopeCurrent(base, serviceGeneration)) throw this.serviceChangedError();
       if (status >= 200 && status < 300 && payload?.ok) return payload.data;
       const error = payload && !payload.ok ? payload.error : {
         code: ErrorCode.INTERNAL_ERROR,
         message: 'PDF 上传失败，请重新选择文件',
         userMessage: 'PDF 上传失败，请重新选择文件',
       };
-      const replay = await this.refreshForRequest(status, error, skipRefresh, identity);
+      const replay = await this.refreshForRequest(status, error, skipRefresh, identity, base, serviceGeneration);
+      if (!this.isServiceScopeCurrent(base, serviceGeneration)) throw this.serviceChangedError();
       if (replay && this.isOriginSessionCurrent(replay.identity)) {
         onProgress(null);
         return complete(true);
@@ -1182,7 +1340,7 @@ export class NBotApiClient {
   }
 
   /** B2-1：父子血缘树 */
-  public getCodeLineage(sessionId: string, identity?: { token: string; generation: number }): Promise<CodeSubagentLineageDto> {
+  public getCodeLineage(sessionId: string, identity?: RequestIdentity): Promise<CodeSubagentLineageDto> {
     return this.request(
       `/api/v1/code/sessions/${encodeURIComponent(sessionId)}/lineage`, this.requestIdentityOptions(identity)
     );
@@ -1357,18 +1515,18 @@ export class NBotApiClient {
   public listCodeAttention(
     query: AttentionPageQuery & { view?: CodeAttentionView; sessionId?: string } = {},
     signal?: AbortSignal,
-    identity?: { token: string; generation: number },
+    identity?: RequestIdentity,
   ): Promise<CodeAttentionListDto> {
     return this.request(`${attentionPath}${attentionQuery(query)}`, { signal, notifyForbidden: false, ...this.requestIdentityOptions(identity) });
   }
 
-  public getCodeAttentionCounts(signal?: AbortSignal, identity?: { token: string; generation: number }): Promise<CodeAttentionSummary> {
+  public getCodeAttentionCounts(signal?: AbortSignal, identity?: RequestIdentity): Promise<CodeAttentionSummary> {
     return this.request(`${attentionPath}/counts`, { signal, notifyForbidden: false, ...this.requestIdentityOptions(identity) });
   }
 
   public getCodeAttentionGroup(
     id: string, query: AttentionPageQuery & { revision: string }, signal?: AbortSignal,
-    identity?: { token: string; generation: number },
+    identity?: RequestIdentity,
   ): Promise<CodeAttentionGroupDto> {
     return this.request(`${attentionPath}/groups/${encodeURIComponent(id)}${attentionQuery(query)}`, {
       signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
@@ -1377,7 +1535,7 @@ export class NBotApiClient {
 
   public patchCodeAttentionEvents(
     action: AttentionAction, ids: string[], signal?: AbortSignal,
-    identity?: { token: string; generation: number },
+    identity?: RequestIdentity,
   ): Promise<{ revision: string; changedIds: string[]; counts: CodeAttentionCountsDto }> {
     return this.request(`${attentionPath}/events`, {
       method: 'PATCH', body: JSON.stringify({ action, ids }), signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
@@ -1385,7 +1543,7 @@ export class NBotApiClient {
   }
 
   public patchCodeAttentionPreferences(quiet: boolean, signal?: AbortSignal,
-    identity?: { token: string; generation: number }): Promise<CodeAttentionSummary> {
+    identity?: RequestIdentity): Promise<CodeAttentionSummary> {
     return this.request(`${attentionPath}/preferences`, {
       method: 'PATCH', body: JSON.stringify({ quiet }), signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
     });

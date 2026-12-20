@@ -94,7 +94,14 @@ import { pdfSendError } from './hooks/useChatPdfDraft';
 import { useCodeAttention, type AttentionRenderedEntry, type AttentionVisit } from './hooks/useCodeAttention';
 import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
-import { ApiClientError, codeActivityConflictMessage, getApiBaseUrl, type NBotApiClient } from './lib/api';
+import {
+  ApiClientError,
+  codeActivityConflictMessage,
+  getApiBaseGeneration,
+  getApiBaseUrl,
+  subscribeApiBaseChange,
+  type NBotApiClient,
+} from './lib/api';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
 import {
   attentionGenerationKey as buildAttentionGenerationKey,
@@ -240,6 +247,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     user,
     accessToken,
     authGeneration,
+    apiBase: authApiBase,
+    serviceGeneration: authServiceGeneration,
     api,
     subscribeWs,
     subscribeWsState,
@@ -504,10 +513,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
   }
   // 原事项终态缓存与请求快照按服务地址、账号、登录代、权限代和数据代共同换代；
   // 任一变化同步丢弃在途请求与结清记忆，避免恢复后同 UUID 待办被旧代结果挡住。
-  const apiBaseUrl = getApiBaseUrl();
+  const apiBaseUrl = authApiBase || getApiBaseUrl();
   const tokenContext = readAccessTokenContext(accessToken);
   const tokenBindingKey = JSON.stringify([
-    apiBaseUrl, userId ?? '', authGeneration, tokenContext.sid ?? '', tokenContext.dataEpoch ?? '',
+    apiBaseUrl, authServiceGeneration, userId ?? '', authGeneration, tokenContext.sid ?? '', tokenContext.dataEpoch ?? '',
   ]);
   const attentionContextRef = useRef<(AttentionGenerationContext & { bindingKey: string }) | null>(null);
   let attentionContext = attentionContextRef.current;
@@ -515,6 +524,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     attentionContext = {
       bindingKey: tokenBindingKey,
       apiBase: apiBaseUrl,
+      serviceGeneration: authServiceGeneration,
       userId,
       authGeneration,
       sid: tokenContext.sid,
@@ -544,6 +554,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
     if (!isOwnerRole || !userId) return 'stale';
     const current = attentionContextRef.current;
     if (!current || current.userId !== userId) return 'stale';
+    if (current.apiBase !== getApiBaseUrl() || (current.serviceGeneration ?? 0) !== getApiBaseGeneration()) {
+      return 'stale';
+    }
     let next: AttentionGenerationContext = current;
     let changed = false;
     if (meta.sid && meta.sid !== current.sid) {
@@ -2514,13 +2527,35 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   // 服务地址/账号/登录代/权限代/数据代变化时同步清空原事项列表与选择；在途响应已由换代快照丢弃。
   const lastAttentionGenerationRef = useRef(attentionGeneration);
+  // 切服同步失效：同页 setApiBaseUrl 与跨标签 storage 事件均先替换原卡/结清作用域并中止旧归属回调，
+  // 随后由 AuthProvider 清理旧会话与旧连接，避免旧服务迟到帧/回执进入新页面。
   useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === 'nbot.apiBaseUrl') setAttentionContextVersion((version) => version + 1);
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, []);
+    const unsubscribe = subscribeApiBaseChange((change) => {
+      const current = attentionContextRef.current;
+      const nextKey = buildAttentionGenerationKey({
+        apiBase: change.next,
+        serviceGeneration: change.generation,
+        userId,
+        authGeneration,
+        sid: tokenContext.sid,
+        dataEpoch: tokenContext.dataEpoch,
+        permissionGeneration: current?.permissionGeneration ?? null,
+      });
+      const nextScope = createSourceReadScope(nextKey);
+      nextScope.epoch = codeSourceReadRef.current.epoch + 1;
+      codeSourceReadRef.current = nextScope;
+      attentionContextRef.current = null;
+      stagedAttentionVisit.current = null;
+      attentionVisitRef.current = null;
+      explicitAttentionDeniedRef.current = false;
+      setCodeApprovals([]);
+      setCodeQuestionsBySession({});
+      setAttentionTarget(undefined);
+      setAttentionVisit(null);
+      setAttentionContextVersion((version) => version + 1);
+    });
+    return unsubscribe;
+  }, [userId, authGeneration, tokenContext.sid, tokenContext.dataEpoch]);
   useEffect(() => {
     if (lastAttentionGenerationRef.current === attentionGeneration) return;
     lastAttentionGenerationRef.current = attentionGeneration;
