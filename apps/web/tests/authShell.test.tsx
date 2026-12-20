@@ -157,6 +157,10 @@ function Harness({
         refreshToken: 'mock-refresh-token',
         user,
         apiBase: '',
+        loginInstanceId: 'login-auth-shell-harness',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <HarnessInner startPath={startPath} />
@@ -305,6 +309,10 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
             refreshToken: 'owner-refresh',
             user: ownerUser,
             apiBase: '',
+            loginInstanceId: 'login-auth-shell-owner',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
           initialPath="/"
         />
@@ -627,6 +635,8 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
             apiBase: '',
             loginInstanceId,
             credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <Probe />

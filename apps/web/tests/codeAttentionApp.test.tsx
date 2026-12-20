@@ -122,7 +122,14 @@ function auth(user = owner) {
   return { user, accessToken: `test-${user.id}`, refreshToken: `refresh-${user.id}`, expiresIn: 3600 };
 }
 function storedAuth(user = owner) {
-  return { ...auth(user), apiBase: '' };
+  return {
+    ...auth(user),
+    apiBase: '',
+    loginInstanceId: `login-${user.id}`,
+    credentialRevision: 1,
+    sid: null,
+    dataEpoch: null,
+  };
 }
 function authEnvelope(user = owner): AuthResponseEnvelope {
   return {

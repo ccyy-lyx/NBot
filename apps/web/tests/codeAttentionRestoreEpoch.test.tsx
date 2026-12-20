@@ -39,6 +39,8 @@ const __idb = {
   stores: { meta: new Map<unknown, unknown>(), sessions: new Map<unknown, unknown>(), tombstones: new Map<unknown, unknown>() } as Record<string, Map<unknown, unknown>>,
   mode: 'ok' as FakeIdbMode,
   beforeCommitHook: null as null | ((storeNames: string[], mode: IDBTransactionMode, tx: FakeIdbTx) => void | Promise<void>),
+  txStartGate: null as null | ((info: { storeNames: string[]; mode: IDBTransactionMode; index: number }) => Promise<void> | null),
+  txCount: 0,
   commitCount: 0,
   abortCount: 0,
   closeCount: 0,
@@ -48,6 +50,8 @@ const __idb = {
     for (const store of Object.values(this.stores)) store.clear();
     this.mode = 'ok';
     this.beforeCommitHook = null;
+    this.txStartGate = null;
+    this.txCount = 0;
     this.commitCount = 0;
     this.abortCount = 0;
     this.closeCount = 0;
@@ -89,8 +93,26 @@ const __idb = {
       close: () => { self.closeCount += 1; },
       onversionchange: null as null | (() => void),
       transaction: (storeNames: string[], mode: IDBTransactionMode) => {
-        const draft: Record<string, Map<unknown, unknown>> = {};
-        for (const name of storeNames) draft[name] = new Map(self.stores[name] ?? []);
+        const txIndex = ++self.txCount;
+        const startGate = self.txStartGate ? self.txStartGate({ storeNames, mode, index: txIndex }) : null;
+        const snapshotDraft = () => {
+          const next: Record<string, Map<unknown, unknown>> = {};
+          for (const name of storeNames) next[name] = new Map(self.stores[name] ?? []);
+          return next;
+        };
+        let draft: Record<string, Map<unknown, unknown>> = startGate ? {} : snapshotDraft();
+        const started = startGate
+          ? startGate.then(() => {
+              if (!settled) {
+                draft = snapshotDraft();
+                tx.draft = draft;
+              }
+            })
+          : null;
+        const schedule = (fn: () => void) => {
+          if (started) void started.then(() => queueMicrotask(fn));
+          else queueMicrotask(fn);
+        };
         let pending = 0;
         let settled = false;
         const tx: FakeIdbTx = {
@@ -104,16 +126,16 @@ const __idb = {
             queueMicrotask(() => tx.onabort?.());
           },
           objectStore: (name: string) => ({
-            get: (key: unknown) => self.makeReq(() => draft[name]?.get(key), () => { pending -= 1; maybeDone(); }),
+            get: (key: unknown) => self.makeReq(() => draft[name]?.get(key), () => { pending -= 1; maybeDone(); }, schedule),
             put: (value: Record<string, unknown>) => self.makeReq(() => {
               const key = 'key' in value ? value.key : value.id;
               draft[name]!.set(key, value);
               return key;
-            }, () => { pending -= 1; maybeDone(); }),
+            }, () => { pending -= 1; maybeDone(); }, schedule),
             delete: (key: unknown) => self.makeReq(() => {
               draft[name]?.delete(key);
               return undefined;
-            }, () => { pending -= 1; maybeDone(); }),
+            }, () => { pending -= 1; maybeDone(); }, schedule),
           }),
         };
         const maybeDone = () => {
@@ -167,11 +189,11 @@ const __idb = {
       },
     };
   },
-  makeReq(run: () => unknown, after?: () => void) {
+  makeReq(run: () => unknown, after?: () => void, schedule: (fn: () => void) => void = queueMicrotask) {
     const req: { result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
       result: undefined, error: null, onsuccess: null, onerror: null,
     };
-    queueMicrotask(() => {
+    schedule(() => {
       try {
         req.result = run();
         req.onsuccess?.();
@@ -230,6 +252,10 @@ function sessionFor(sid: string, dataEpoch: string, user = owner, apiBase = '') 
     accessToken: accessTokenFor(sid, dataEpoch, user),
     refreshToken: `refresh-${sid}-${user.id}`,
     apiBase,
+    loginInstanceId: `login-${sid}-${user.id}`,
+    credentialRevision: 1,
+    sid,
+    dataEpoch,
   };
 }
 
@@ -1967,6 +1993,7 @@ function SessionProbe({
       <span data-testid="probe-revision">{auth.credentialRevision}</span>
       <span data-testid="probe-hydrating">{String(auth.authHydrating)}</span>
       <span data-testid="probe-error">{auth.authStorageError ?? ''}</span>
+      <span data-testid="probe-ws">{auth.wsConnectionState}</span>
       <button type="button" onClick={() => auth.logout()}>退出登录</button>
     </div>
   );
@@ -2260,4 +2287,478 @@ it('rejects a stale auth envelope when another service selection committed befor
   expect(__idb.stores.sessions.get(JSON.stringify(['http://svc-a.s23.test', 'anything']))).toBeUndefined();
   expect(__idb.stores.sessions.size).toBe(1);
   rendered.unmount();
+});
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
+// S23 第 21 轮（特批定向收口）：初态会话缺绑定字段、非法版本/数据代或令牌损坏时必须 fail closed，零请求零 WS。
+it('fails closed for incomplete initial session bindings and damaged tokens with zero requests and zero sockets', async () => {
+  const base = sessionFor('sid-neg-init', 'epoch-neg-init', owner, '');
+  const missingLogin = { ...base } as Record<string, unknown>;
+  delete missingLogin.loginInstanceId;
+  const missingRevision = { ...base } as Record<string, unknown>;
+  delete missingRevision.credentialRevision;
+  const missingSid = { ...base } as Record<string, unknown>;
+  delete missingSid.sid;
+  const missingEpoch = { ...base } as Record<string, unknown>;
+  delete missingEpoch.dataEpoch;
+  const invalidSessions: unknown[] = [
+    missingLogin,
+    { ...base, loginInstanceId: '' },
+    missingRevision,
+    { ...base, credentialRevision: 0 },
+    { ...base, credentialRevision: -1 },
+    { ...base, credentialRevision: 1.5 },
+    missingSid,
+    { ...base, sid: '' },
+    missingEpoch,
+    { ...base, dataEpoch: '' },
+    { ...base, accessToken: `${base.accessToken} ` },
+    { ...base, accessToken: 'bad\u0000token' },
+    { ...base, accessToken: 'bad token' },
+    { ...base, accessToken: 'a.b' },
+    { ...base, accessToken: 'a.b.c.d' },
+    { ...base, accessToken: 'eyJhbGciOiJIUzI1NiJ9.bm90LWpzb24.sig' },
+    { ...base, accessToken: 'W10.e30.sig' },
+    { ...base, accessToken: '' },
+    { ...base, refreshToken: 'refresh token' },
+    { ...base, refreshToken: 'a.b' },
+    { ...base, refreshToken: 'eyJhbGciOiJIUzI1NiJ9.bm90LWpzb24.sig' },
+    { ...base, refreshToken: '' },
+  ];
+  let socketCount = 0;
+  class TrackingSocket {
+    readyState = 0;
+    onopen: ((event: Event) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onclose: ((event: CloseEvent) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    constructor(public readonly url: string) { socketCount += 1; }
+    send(): void { /* noop */ }
+    close(): void { this.readyState = 3; }
+  }
+  vi.stubGlobal('WebSocket', TrackingSocket);
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(
+    JSON.stringify({ ok: true, data: {} }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  for (const candidate of invalidSessions) {
+    const rendered = render(
+      <AuthProvider initialSession={candidate as never}>
+        <SessionProbe />
+      </AuthProvider>,
+    );
+    expect(await screen.findByTestId('probe-hydrating')).toHaveTextContent('false');
+    expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+    expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+    expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+    expect(screen.getByTestId('probe-error')).toHaveTextContent('');
+    rendered.unmount();
+  }
+  expect(fetchSpy).not.toHaveBeenCalled();
+  expect(socketCount).toBe(0);
+});
+
+// S23 第 21 轮：字段完整合法的同址初态会话正常安装，并经 getMe 确认后建立 WS 鉴权握手。
+it('accepts a complete same-origin initial session with explicit bindings and confirms via getMe and WS', async () => {
+  const valid = sessionFor('sid-pos-init', 'epoch-pos-init', owner, '');
+  const requests: Array<{ path: string; authorization: string | null }> = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const authorization = new Headers(init?.headers).get('Authorization');
+    requests.push({ path: url.pathname, authorization });
+    if (url.pathname === '/api/v1/auth/me') {
+      return new Response(JSON.stringify({ ok: true, data: {
+        user: owner, sid: 'sid-pos-init', dataEpoch: 'epoch-pos-init', permissionGeneration: '1',
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, data: {} }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  });
+  class PosSocket {
+    static instances: PosSocket[] = [];
+    readyState = 0;
+    onopen: ((event: Event) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onclose: ((event: CloseEvent) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    sent: string[] = [];
+    authFrame: Record<string, unknown> | null = null;
+    constructor(public readonly url: string) {
+      PosSocket.instances.push(this);
+      queueMicrotask(() => {
+        if (this.readyState !== 0) return;
+        this.readyState = 1;
+        this.onopen?.(new Event('open'));
+      });
+    }
+    send(data: string): void {
+      this.sent.push(data);
+      try {
+        const parsed = JSON.parse(data) as Record<string, unknown>;
+        if (parsed.type === 'auth') this.authFrame = parsed;
+      } catch { /* ignore */ }
+    }
+    close(): void { this.readyState = 3; }
+  }
+  vi.stubGlobal('WebSocket', PosSocket);
+  render(
+    <AuthProvider initialSession={valid as never}>
+      <SessionProbe />
+    </AuthProvider>,
+  );
+  expect(await screen.findByTestId('probe-user')).toHaveTextContent(owner.id);
+  expect(screen.getByTestId('probe-login')).toHaveTextContent(valid.loginInstanceId!);
+  expect(screen.getByTestId('probe-token')).toHaveTextContent(valid.accessToken);
+  expect(screen.getByTestId('probe-error')).toHaveTextContent('');
+  await waitFor(() => expect(requests.some((item) =>
+    item.path === '/api/v1/auth/me' && item.authorization === `Bearer ${valid.accessToken}`)).toBe(true));
+  await waitFor(() => expect(PosSocket.instances.length).toBe(1));
+  await waitFor(() => expect(PosSocket.instances[0]!.authFrame).toEqual({
+    type: 'auth', token: valid.accessToken, attentionProtocol: 1,
+  }));
+  expect(screen.getByTestId('probe-ws')).toHaveTextContent('online');
+});
+
+// S23 第 21 轮（M2-BIZ-27）：切服先赢时旧服务登录安装事务读到新选择后零写入返回 false，切回旧服务重载不恢复。
+it('rejects an old-service install with zero writes when service switch committed first', async () => {
+  const baseA = 'http://svc-switch-first-a.s23.test';
+  const baseB = 'http://svc-switch-first-b.s23.test';
+  window.localStorage.setItem('nbot.apiBaseUrl', baseA);
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const rendered = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  const installGate = deferred();
+  let installGated = false;
+  __idb.txStartGate = ({ storeNames, mode }) => {
+    const names = [...storeNames];
+    if (
+      !installGated &&
+      mode === 'readwrite' &&
+      names.includes('meta') &&
+      names.includes('sessions') &&
+      !names.includes('tombstones')
+    ) {
+      installGated = true;
+      return installGate.promise;
+    }
+    return null;
+  };
+  const sessionA = sessionFor('sid-switch-first', 'epoch-switch-first', owner, baseA);
+  const installPromise = authRef!.setSession({
+    kind: 'login',
+    auth: sessionA,
+    origin: { apiBase: baseA, serviceGeneration: getApiBaseGeneration() },
+  });
+  await waitFor(() => expect(installGated).toBe(true));
+  const committed = await authRef!.switchServiceBase(baseB);
+  expect(committed?.apiBase).toBe(baseB);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseB);
+  installGate.resolve();
+  expect(await installPromise).toBe(false);
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseB);
+  expect(__idb.stores.sessions.size).toBe(0);
+  expect(__idb.stores.tombstones.size).toBe(0);
+  expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
+  const back = await authRef!.switchServiceBase(baseA);
+  expect(back?.apiBase).toBe(baseA);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseA);
+  rendered.unmount();
+
+  setApiBaseUrl(baseA);
+  const restored = render(<AuthProvider disableAutoWs><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
+  expect(__idb.stores.sessions.size).toBe(0);
+  restored.unmount();
+});
+
+// S23 第 21 轮（M2-BIZ-27）：安装先提交但本地已同步切到 B 时，必须墓碑回滚刚写入的会话与指针并返回 false，切回 A 重载不复活。
+it('revokes a committed install when local switch published B before post-check and never restores it after switching back', async () => {
+  const baseA = 'http://svc-install-wins-a.s23.test';
+  const baseB = 'http://svc-install-wins-b.s23.test';
+  window.localStorage.setItem('nbot.apiBaseUrl', baseA);
+  const signals: Array<{ type?: string; loginInstanceId?: string }> = [];
+  class SignalChannel {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    constructor(public readonly name: string) { /* noop */ }
+    postMessage(message: { type?: string; loginInstanceId?: string }): void { signals.push(message); }
+    close(): void { /* noop */ }
+  }
+  vi.stubGlobal('BroadcastChannel', SignalChannel);
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const rendered = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  const installGate = deferred();
+  const switchGate = deferred();
+  let installGated = false;
+  let switchGated = false;
+  __idb.txStartGate = ({ storeNames, mode }) => {
+    const names = [...storeNames];
+    if (
+      mode === 'readwrite' &&
+      names.includes('meta') &&
+      names.includes('sessions') &&
+      !names.includes('tombstones') &&
+      !installGated
+    ) {
+      installGated = true;
+      return installGate.promise;
+    }
+    if (mode === 'readwrite' && names.length === 1 && names[0] === 'meta' && !switchGated) {
+      switchGated = true;
+      return switchGate.promise;
+    }
+    return null;
+  };
+  const sessionA = sessionFor('sid-install-wins', 'epoch-install-wins', owner, baseA);
+  const installPromise = authRef!.setSession({
+    kind: 'login',
+    auth: sessionA,
+    origin: { apiBase: baseA, serviceGeneration: getApiBaseGeneration() },
+  });
+  await waitFor(() => expect(installGated).toBe(true));
+  const switchPromise = authRef!.switchServiceBase(baseB);
+  expect(getApiBaseUrl()).toBe(baseB);
+  await waitFor(() => expect(switchGated).toBe(true));
+  installGate.resolve();
+  expect(await installPromise).toBe(false);
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-error')).toHaveTextContent('');
+  const tombstones = [...__idb.stores.tombstones.values()] as Array<{
+    apiBase: string; loginInstanceId: string; reason: string;
+  }>;
+  expect(tombstones).toHaveLength(1);
+  expect(tombstones[0]).toMatchObject({ apiBase: baseA, reason: 'install_rejected_service_changed' });
+  expect(tombstones[0]!.loginInstanceId.length).toBeGreaterThan(0);
+  expect(__idb.stores.sessions.has(JSON.stringify([baseA, tombstones[0]!.loginInstanceId]))).toBe(false);
+  expect(__idb.stores.sessions.size).toBe(0);
+  expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
+  expect(signals.some((item) => item.type === 'session')).toBe(false);
+  expect(window.localStorage.getItem('nbot.auth.signal')).toBeNull();
+  switchGate.resolve();
+  const committed = await switchPromise;
+  expect(committed?.apiBase).toBe(baseB);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseB);
+  const back = await authRef!.switchServiceBase(baseA);
+  expect(back?.apiBase).toBe(baseA);
+  expect((__idb.stores.meta.get('selection') as { apiBase: string }).apiBase).toBe(baseA);
+  rendered.unmount();
+
+  setApiBaseUrl(baseA);
+  const restored = render(<AuthProvider disableAutoWs><SessionProbe /></AuthProvider>);
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(__idb.stores.meta.get(`current:${baseA}`)).toBeUndefined();
+  expect(__idb.stores.sessions.has(JSON.stringify([baseA, tombstones[0]!.loginInstanceId]))).toBe(false);
+  expect(__idb.stores.tombstones.has(JSON.stringify([baseA, tombstones[0]!.loginInstanceId]))).toBe(true);
+  restored.unmount();
+});
+
+// S23 第 21 轮（M2-BIZ-27）：回滚墓碑事务失败/超时仍写中文错误并返回 false，绝不安装内存态或广播会话。
+it('keeps login failed with Chinese storage error when rollback tombstone fails after switch rejection', async () => {
+  const baseA = 'http://svc-rollback-fail-a.s23.test';
+  const baseB = 'http://svc-rollback-fail-b.s23.test';
+  window.localStorage.setItem('nbot.apiBaseUrl', baseA);
+  const signals: Array<{ type?: string }> = [];
+  class SignalChannel {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    constructor(public readonly name: string) { /* noop */ }
+    postMessage(message: { type?: string }): void { signals.push(message); }
+    close(): void { /* noop */ }
+  }
+  vi.stubGlobal('BroadcastChannel', SignalChannel);
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const rendered = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  __idb.beforeCommitHook = (storeNames, mode) => {
+    if (mode === 'readwrite' && storeNames.includes('tombstones')) {
+      throw new Error('injected tombstone failure');
+    }
+  };
+  const installGate = deferred();
+  const switchGate = deferred();
+  let installGated = false;
+  let switchGated = false;
+  __idb.txStartGate = ({ storeNames, mode }) => {
+    const names = [...storeNames];
+    if (
+      mode === 'readwrite' &&
+      names.includes('meta') &&
+      names.includes('sessions') &&
+      !names.includes('tombstones') &&
+      !installGated
+    ) {
+      installGated = true;
+      return installGate.promise;
+    }
+    if (mode === 'readwrite' && names.length === 1 && names[0] === 'meta' && !switchGated) {
+      switchGated = true;
+      return switchGate.promise;
+    }
+    return null;
+  };
+  const sessionA = sessionFor('sid-rollback-fail', 'epoch-rollback-fail', owner, baseA);
+  const installPromise = authRef!.setSession({
+    kind: 'login',
+    auth: sessionA,
+    origin: { apiBase: baseA, serviceGeneration: getApiBaseGeneration() },
+  });
+  await waitFor(() => expect(installGated).toBe(true));
+  const switchPromise = authRef!.switchServiceBase(baseB);
+  await waitFor(() => expect(switchGated).toBe(true));
+  installGate.resolve();
+  expect(await installPromise).toBe(false);
+  await waitFor(() => expect(screen.getByTestId('probe-error').textContent).toMatch(/持久会话事务/));
+  expect(screen.getByTestId('probe-user')).toHaveTextContent('none');
+  expect(screen.getByTestId('probe-login')).toHaveTextContent('');
+  expect(screen.getByTestId('probe-token')).toHaveTextContent('');
+  expect(signals.some((item) => item.type === 'session')).toBe(false);
+  switchGate.resolve();
+  await switchPromise;
+  rendered.unmount();
+});
+
+// S23 第 21 轮：同服务正常登录返回 true、冷启重载恢复、WS 确认与正常续期推进凭据版本不受影响。
+it('installs a same-service login, restores after reload, confirms WS and renews normally', async () => {
+  const baseA = 'http://svc-positive-a.s23.test';
+  window.localStorage.setItem('nbot.apiBaseUrl', baseA);
+  const initial = sessionFor('sid-positive-login', 'epoch-positive-login', owner, baseA);
+  const renewedToken = `${accessTokenFor('sid-positive-login', 'epoch-positive-login', owner).split('.').slice(0, 2).join('.')}.cmVuZXdlZA`;
+  const signals: Array<{ type?: string; loginInstanceId?: string }> = [];
+  class SignalChannel {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    constructor(public readonly name: string) { /* noop */ }
+    postMessage(message: { type?: string; loginInstanceId?: string }): void { signals.push(message); }
+    close(): void { /* noop */ }
+  }
+  vi.stubGlobal('BroadcastChannel', SignalChannel);
+  let authRef: ReturnType<typeof useAuth> | null = null;
+  const first = render(
+    <AuthProvider disableAutoWs>
+      <SessionProbe onAuth={(auth) => { authRef = auth; }} />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  const installed = await act(async () => authRef!.setSession({
+    kind: 'login',
+    auth: initial,
+    origin: { apiBase: baseA, serviceGeneration: getApiBaseGeneration() },
+  }));
+  expect(installed).toBe(true);
+  await waitFor(() => expect(screen.getByTestId('probe-user')).toHaveTextContent(owner.id));
+  expect(screen.getByTestId('probe-token')).toHaveTextContent(initial.accessToken);
+  expect(screen.getByTestId('probe-revision')).toHaveTextContent('1');
+  const installedId = screen.getByTestId('probe-login').textContent!;
+  expect(installedId.length).toBeGreaterThan(0);
+  expect((__idb.stores.meta.get(`current:${baseA}`) as { loginInstanceId: string }).loginInstanceId).toBe(installedId);
+  expect(signals.some((item) => item.type === 'session' && item.loginInstanceId === installedId)).toBe(true);
+  first.unmount();
+
+  const requests: Array<{ method: string; path: string; authorization: string | null }> = [];
+  let refreshCalls = 0;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const authorization = new Headers(init?.headers).get('Authorization');
+    requests.push({ method, path: url.pathname, authorization });
+    if (url.pathname === '/api/v1/auth/me') {
+      if (authorization === `Bearer ${initial.accessToken}`) {
+        return new Response(JSON.stringify({ ok: false, error: {
+          code: ErrorCode.UNAUTHORIZED, message: 'expired', userMessage: '登录状态已过期',
+        } }), { status: 401, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true, data: {
+        user: owner, sid: 'sid-positive-login', dataEpoch: 'epoch-positive-login', permissionGeneration: '1',
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.pathname === '/api/v1/auth/refresh' && method === 'POST') {
+      refreshCalls += 1;
+      return new Response(JSON.stringify({ ok: true, data: {
+        accessToken: renewedToken, refreshToken: 'refresh-positive-renewed', user: owner,
+      } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ ok: true, data: {} }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  });
+  class RenewSocket {
+    static instances: RenewSocket[] = [];
+    readyState = 0;
+    onopen: ((event: Event) => void) | null = null;
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onclose: ((event: CloseEvent) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    sent: string[] = [];
+    authFrame: Record<string, unknown> | null = null;
+    constructor(public readonly url: string) {
+      RenewSocket.instances.push(this);
+      queueMicrotask(() => {
+        if (this.readyState !== 0) return;
+        this.readyState = 1;
+        this.onopen?.(new Event('open'));
+      });
+    }
+    send(data: string): void {
+      this.sent.push(data);
+      try {
+        const parsed = JSON.parse(data) as Record<string, unknown>;
+        if (parsed.type === 'auth') this.authFrame = parsed;
+      } catch { /* ignore */ }
+    }
+    close(): void { this.readyState = 3; }
+  }
+  vi.stubGlobal('WebSocket', RenewSocket);
+  const restored = render(
+    <AuthProvider>
+      <SessionProbe />
+    </AuthProvider>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe-hydrating')).toHaveTextContent('false'));
+  await waitFor(() => expect(screen.getByTestId('probe-login')).toHaveTextContent(installedId));
+  await waitFor(() => expect(screen.getByTestId('probe-token')).toHaveTextContent(renewedToken));
+  expect(screen.getByTestId('probe-revision')).toHaveTextContent('2');
+  expect(screen.getByTestId('probe-error')).toHaveTextContent('');
+  expect(refreshCalls).toBe(1);
+  expect(requests.some((item) => item.path === '/api/v1/auth/refresh' && item.method === 'POST')).toBe(true);
+  expect(requests.some((item) => item.path === '/api/v1/auth/me' &&
+    item.authorization === `Bearer ${renewedToken}`)).toBe(true);
+  const stored = readIdbSession(baseA);
+  expect(stored.pointer?.loginInstanceId).toBe(installedId);
+  expect(stored.session?.credentialRevision).toBe(2);
+  expect(stored.session?.accessToken).toBe(renewedToken);
+  expect(stored.tombstone).toBeNull();
+  await waitFor(() => expect(RenewSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await waitFor(() => expect(RenewSocket.instances.at(-1)?.authFrame).toEqual({
+    type: 'auth', token: renewedToken, attentionProtocol: 1,
+  }));
+  await waitFor(() => expect(screen.getByTestId('probe-ws')).toHaveTextContent('online'));
+  restored.unmount();
 });

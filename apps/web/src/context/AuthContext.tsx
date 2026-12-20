@@ -65,6 +65,14 @@ export interface StoredSession {
   dataEpoch?: string | null;
 }
 
+/** 通过严格校验后的内存会话：来源、登录实例、凭据版本与数据代声明均已显式确认，不再做默认补值。 */
+interface NormalizedStoredSession extends StoredSession {
+  loginInstanceId: string;
+  credentialRevision: number;
+  sid: string | null;
+  dataEpoch: string | null;
+}
+
 interface ServiceSelectionRecord {
   key: typeof SELECTION_KEY;
   apiBase: string;
@@ -124,6 +132,43 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** 令牌中禁止出现任意空白或 ASCII 控制字符（C0/DEL/C1），防止损坏或注入令牌进入持久层。 */
+function hasForbiddenTokenChar(value: string): boolean {
+  if (/\s/.test(value)) return true;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+function decodeBase64UrlJsonObject(segment: string): boolean {
+  if (!/^[A-Za-z0-9_-]+$/.test(segment)) return false;
+  try {
+    const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const text = typeof TextDecoder !== 'undefined' ? new TextDecoder().decode(bytes) : binary;
+    const parsed: unknown = JSON.parse(text);
+    return Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
+/** 令牌必须非空、无空白/控制字符；含 "." 时须为三段非空 base64url 且头部与载荷为 JSON 对象。 */
+function hasValidTokenFormat(value: unknown): value is string {
+  if (typeof value !== 'string' || value.trim().length === 0) return false;
+  if (hasForbiddenTokenChar(value)) return false;
+  if (!value.includes('.')) return true;
+  const parts = value.split('.');
+  if (parts.length !== 3 || parts.some((part) => part.length === 0 || !/^[A-Za-z0-9_-]+$/.test(part))) {
+    return false;
+  }
+  return decodeBase64UrlJsonObject(parts[0]!) && decodeBase64UrlJsonObject(parts[1]!);
+}
+
 function isValidUserSummary(user: unknown): user is UserSummary {
   if (!user || typeof user !== 'object') return false;
   const candidate = user as Partial<UserSummary>;
@@ -145,7 +190,7 @@ function isValidOrigin(origin: unknown): origin is { apiBase: string; serviceGen
 function isValidAuthPayload(auth: unknown): auth is AuthResp {
   if (!auth || typeof auth !== 'object') return false;
   const rec = auth as Partial<AuthResp>;
-  return isNonEmptyString(rec.accessToken) && isNonEmptyString(rec.refreshToken) && isValidUserSummary(rec.user);
+  return hasValidTokenFormat(rec.accessToken) && hasValidTokenFormat(rec.refreshToken) && isValidUserSummary(rec.user);
 }
 
 function encodeInstanceKey(apiBase: string, loginInstanceId: string): string {
@@ -330,9 +375,11 @@ function isValidPersistedSession(
     typeof s.credentialRevision === 'number' &&
     Number.isInteger(s.credentialRevision) &&
     s.credentialRevision >= 1 &&
-    isNonEmptyString(s.accessToken) &&
-    isNonEmptyString(s.refreshToken) &&
-    isValidUserSummary(s.user)
+    hasValidTokenFormat(s.accessToken) &&
+    hasValidTokenFormat(s.refreshToken) &&
+    isValidUserSummary(s.user) &&
+    (s.sid === null || isNonEmptyString(s.sid)) &&
+    (s.dataEpoch === null || isNonEmptyString(s.dataEpoch))
   );
 }
 
@@ -661,26 +708,37 @@ export function isPathForbiddenForUser(
   );
 }
 
-function normalizeInitialSession(session: StoredSession | null | undefined): StoredSession | null {
+/** 仅接受显式完整绑定字段的初态会话：缺登录实例/凭据版本/sid/dataEpoch 或令牌损坏一律拒绝，绝不补值或从令牌推断。 */
+function normalizeInitialSession(session: StoredSession | null | undefined): NormalizedStoredSession | null {
   if (!session) return null;
   if (typeof session.apiBase !== 'string') return null;
   const normalizedBase = normalizeApiBase(session.apiBase);
-  const currentBase = getApiBaseUrl();
-  if (normalizedBase !== currentBase) return null;
-  if (!isNonEmptyString(session.accessToken) || !isNonEmptyString(session.refreshToken)) return null;
+  if (normalizedBase !== getApiBaseUrl()) return null;
+  if (!hasValidTokenFormat(session.accessToken) || !hasValidTokenFormat(session.refreshToken)) return null;
   if (!isValidUserSummary(session.user)) return null;
-  const claims = readAccessTokenContext(session.accessToken);
+  const loginInstanceId = session.loginInstanceId;
+  if (!isNonEmptyString(loginInstanceId)) return null;
+  const credentialRevision = session.credentialRevision;
+  if (
+    typeof credentialRevision !== 'number' ||
+    !Number.isInteger(credentialRevision) ||
+    credentialRevision < 1
+  ) {
+    return null;
+  }
+  const sid = session.sid;
+  if (sid !== null && !isNonEmptyString(sid)) return null;
+  const dataEpoch = session.dataEpoch;
+  if (dataEpoch !== null && !isNonEmptyString(dataEpoch)) return null;
   return {
     accessToken: session.accessToken,
     refreshToken: session.refreshToken,
     user: session.user,
     apiBase: normalizedBase,
-    loginInstanceId: isNonEmptyString(session.loginInstanceId) ? session.loginInstanceId : createLoginInstanceId(),
-    credentialRevision: typeof session.credentialRevision === 'number' && Number.isInteger(session.credentialRevision) && session.credentialRevision >= 1
-      ? session.credentialRevision
-      : 1,
-    sid: session.sid !== undefined ? session.sid : claims.sid,
-    dataEpoch: session.dataEpoch !== undefined ? session.dataEpoch : claims.dataEpoch,
+    loginInstanceId,
+    credentialRevision,
+    sid,
+    dataEpoch,
   };
 }
 
@@ -728,7 +786,7 @@ export function AuthProvider({
   initialSession,
   disableAutoWs = false,
 }: AuthProviderProps) {
-  const [session, setSessionState] = useState<StoredSession | null>(() =>
+  const [session, setSessionState] = useState<NormalizedStoredSession | null>(() =>
     initialSession !== undefined ? normalizeInitialSession(initialSession) : null
   );
   const [authHydrating, setAuthHydrating] = useState<boolean>(() => initialSession === undefined);
@@ -761,11 +819,11 @@ export function AuthProvider({
       ? {
           base: session.apiBase,
           loginInstanceId: session.loginInstanceId,
-          credentialRevision: session.credentialRevision ?? 1,
+          credentialRevision: session.credentialRevision,
           userId: session.user.id,
           role: session.user.role,
-          sid: session.sid ?? readAccessTokenContext(session.accessToken).sid,
-          dataEpoch: session.dataEpoch ?? readAccessTokenContext(session.accessToken).dataEpoch,
+          sid: session.sid,
+          dataEpoch: session.dataEpoch,
         }
       : null
   );
@@ -781,9 +839,9 @@ export function AuthProvider({
           loginInstanceId: session.loginInstanceId,
           userId: session.user.id,
           role: session.user.role,
-          sid: session.sid ?? readAccessTokenContext(session.accessToken).sid,
-          dataEpoch: session.dataEpoch ?? readAccessTokenContext(session.accessToken).dataEpoch,
-          credentialRevision: session.credentialRevision ?? 1,
+          sid: session.sid,
+          dataEpoch: session.dataEpoch,
+          credentialRevision: session.credentialRevision,
         }
       : null
   );
@@ -903,7 +961,7 @@ export function AuthProvider({
     committedServiceGeneration: number,
     isRefreshContinuation: boolean
   ) => {
-    const next: StoredSession = {
+    const next: NormalizedStoredSession = {
       accessToken: record.accessToken,
       refreshToken: record.refreshToken,
       user: record.user,
@@ -995,6 +1053,15 @@ export function AuthProvider({
       getApiBaseUrl() !== targetBase ||
       getApiBaseGeneration() !== targetGen
     ) {
+      try {
+        await txRevokeSession(
+          result.session.apiBase,
+          result.session.loginInstanceId,
+          'install_rejected_service_changed'
+        );
+      } catch (err) {
+        setAuthStorageError(err instanceof Error ? err.message : '持久会话回滚失败，已安全关闭持久登录');
+      }
       return false;
     }
     installInMemorySession(result.session, result.selection.serviceGeneration, false);

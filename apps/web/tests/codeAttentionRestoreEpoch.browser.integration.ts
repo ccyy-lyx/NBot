@@ -1099,6 +1099,7 @@ function buildInjection(options: {
       marker: ${JSON.stringify(marker)}, loadedAt: performance.timeOrigin,
       requests: [], wsFrames: [], wsCloses: [], wsConnections: [], heldRequests: [],
       injectedFrames: [], restoreResponses: [], phaseMarks: {}, sockets: [], holds: [], holdSeq: 0, queue401Mode: null,
+      idbTransactions: [], loginResponseTags: [], blocker: null, __creatingBlockerTx: false,
     };
     const now = () => performance.timeOrigin + performance.now();
     const tokenTag = (value) => {
@@ -1110,6 +1111,89 @@ function buildInjection(options: {
         hash = Math.imul(hash, 16777619);
       }
       return (hash >>> 0).toString(16);
+    };
+    if (typeof IDBDatabase !== 'undefined') {
+      const __s23OriginalTransaction = IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction = function(storeNames, mode, options) {
+        const isBlocker = Boolean(window.__s23 && window.__s23.__creatingBlockerTx);
+        const tx = __s23OriginalTransaction.call(this, storeNames, mode, options);
+        try {
+          const names = Array.from(storeNames || []);
+          if (window.__s23 && Array.isArray(window.__s23.idbTransactions) && window.__s23.idbTransactions.length < 400) {
+            window.__s23.idbTransactions.push({
+              at: performance.timeOrigin + performance.now(),
+              storeNames: names,
+              mode: String(mode || 'readonly'),
+              blocker: isBlocker,
+            });
+          }
+        } catch {}
+        return tx;
+      };
+    }
+    window.__s23ReadAuthStoreSnapshot = async () => {
+      try {
+        const db = await __s23OpenAuthDb();
+        const result = await new Promise((resolve, reject) => {
+          const tx = db.transaction(['meta', 'sessions', 'tombstones'], 'readonly');
+          const metaReq = tx.objectStore('meta').getAll();
+          const sesReq = tx.objectStore('sessions').getAll();
+          const tombReq = tx.objectStore('tombstones').getAll();
+          tx.oncomplete = () => resolve({
+            meta: (metaReq.result || []).map((item) => item && typeof item === 'object'
+              ? { key: item.key, apiBase: item.apiBase ?? null, serviceGeneration: item.serviceGeneration ?? null, loginInstanceId: item.loginInstanceId ?? null }
+              : item),
+            sessions: (sesReq.result || []).map((item) => item && typeof item === 'object'
+              ? {
+                  id: item.id, apiBase: item.apiBase, loginInstanceId: item.loginInstanceId,
+                  credentialRevision: item.credentialRevision, sid: item.sid ?? null, dataEpoch: item.dataEpoch ?? null,
+                  hasAccessToken: typeof item.accessToken === 'string' && item.accessToken.length > 0,
+                  hasRefreshToken: typeof item.refreshToken === 'string' && item.refreshToken.length > 0,
+                }
+              : item),
+            tombstones: (tombReq.result || []).map((item) => item && typeof item === 'object'
+              ? { id: item.id, apiBase: item.apiBase, loginInstanceId: item.loginInstanceId, reason: item.reason ?? null, revokedAt: item.revokedAt ?? null }
+              : item),
+          });
+          tx.onerror = () => reject(tx.error || new Error('snapshot error'));
+          tx.onabort = () => reject(tx.error || new Error('snapshot abort'));
+        });
+        db.close();
+        return result;
+      } catch { return null; }
+    };
+    window.__s23StartAuthDbBlocker = async () => {
+      try {
+        const db = await __s23OpenAuthDb();
+        window.__s23.__creatingBlockerTx = true;
+        let tx;
+        try {
+          tx = db.transaction(['meta', 'sessions'], 'readwrite');
+        } finally {
+          window.__s23.__creatingBlockerTx = false;
+        }
+        const state = { active: true, stopped: false, stopRequested: false, startedAt: now(), iterations: 0 };
+        window.__s23.blocker = state;
+        const meta = tx.objectStore('meta');
+        const abort = () => { try { tx.abort(); } catch {} };
+        const pump = () => {
+          if (state.stopRequested) { abort(); return; }
+          state.iterations += 1;
+          const req = meta.get('__s23_blocker__');
+          req.onsuccess = () => { if (state.stopRequested) abort(); else pump(); };
+          req.onerror = () => abort();
+        };
+        tx.onabort = () => { state.stopped = true; state.active = false; db.close(); };
+        tx.oncomplete = () => { state.stopped = true; state.active = false; db.close(); };
+        pump();
+        return { started: true, at: state.startedAt };
+      } catch { return null; }
+    };
+    window.__s23StopAuthDbBlocker = () => {
+      const state = window.__s23 && window.__s23.blocker;
+      if (!state) return false;
+      state.stopRequested = true;
+      return true;
     };
     const headerAuth = (headers) => {
       try {
@@ -1144,6 +1228,23 @@ function buildInjection(options: {
             code: error ? error.code : null, userMessage: error ? error.userMessage : null,
             state: json && json.data && json.data.request ? json.data.request.state : null,
             detail: json && json.data && json.data.request && json.data.request.run ? json.data.request.run.errorDetail : null,
+          });
+        }).catch(() => undefined);
+      } catch {}
+    };
+    const recordLoginResponseTag = (entry, response) => {
+      const pathname = entry.path;
+      if (!(pathname.endsWith('/api/v1/auth/login') || pathname.endsWith('/api/v1/auth/setup-owner') ||
+            pathname.endsWith('/api/v1/auth/refresh'))) return;
+      try {
+        response.clone().json().then((json) => {
+          const token = json && json.ok && json.data && typeof json.data.accessToken === 'string'
+            ? json.data.accessToken : null;
+          if (!token) return;
+          const claims = __s23DecodeToken(token);
+          window.__s23.loginResponseTags.push({
+            at: now(), path: pathname, service: entry.service, tokenTag: tokenTag(token),
+            sid: claims ? claims.sid : null, ep: claims ? claims.ep : null, status: response.status,
           });
         }).catch(() => undefined);
       } catch {}
@@ -1221,6 +1322,7 @@ function buildInjection(options: {
               const response = await originalFetch(...args);
               rec.status = response.status; entry.status = response.status; rec.releasedAt = now();
               recordRestoreResponse(parsed.pathname, response);
+              recordLoginResponseTag(entry, response);
               try {
                 response.clone().json().then((json) => {
                   if (json && json.ok === false && json.error) {
@@ -1242,6 +1344,7 @@ function buildInjection(options: {
         const response = await originalFetch(...args);
         entry.status = response.status;
         recordRestoreResponse(parsed.pathname, response);
+        recordLoginResponseTag(entry, response);
         if (hold && hold.mode === 'after') {
           const rec = { id: hold.id, mode: 'after', method, path: parsed.pathname, search: parsed.search,
             service: entry.service, authTag, heldAt: now(), receivedAt: now(), releasedAt: null,
@@ -3851,12 +3954,237 @@ async function main() {
       }
     };
 
+    // S23 第 21 轮（特批定向收口 M2-BIZ-27）：真实双标签——A 登录安装事务先提交、但 B 切服已同步改写地址并排在后面提交，
+    // 页面返回登录失败后必须墓碑回滚；切回 A 完整重载绝不恢复该次失败登录，且 B 全程不收到 A 凭据。
+    const runDualTabInstallSwitchScenario = async () => {
+      const projectPathA = path.join(tempRoot, 'install-switch-project-a');
+      const projectPathB = path.join(tempRoot, 'install-switch-project-b');
+      await mkdir(projectPathA, { recursive: true });
+      await mkdir(projectPathB, { recursive: true });
+      let kitA: Awaited<ReturnType<typeof startHubKit>> | undefined;
+      let kitB: Awaited<ReturnType<typeof startHubKit>> | undefined;
+      let vite: ViteDevServer | undefined;
+      let browserContextId: string | undefined;
+      let tab1: OpenedPage | undefined;
+      let tab2: OpenedPage | undefined;
+      try {
+        kitA = await startHubKit({
+          label: 'install-switch-a', projectPath: projectPathA,
+          sessionTitle: 'S23 A安装竞态会话', messageText: 'S23 A安装竞态消息',
+        });
+        kitB = await startHubKit({
+          label: 'install-switch-b', projectPath: projectPathB,
+          sessionTitle: 'S23 B切服会话', messageText: 'S23 B切服消息',
+        });
+        const proxy = await startWebProxy({
+          '/svc-a': {
+            target: kitA.hubUrl, changeOrigin: true,
+            rewrite: (requestPath: string) => requestPath.replace(/^\/svc-a/, ''), ws: true,
+          },
+          '/svc-b': {
+            target: kitB.hubUrl, changeOrigin: true,
+            rewrite: (requestPath: string) => requestPath.replace(/^\/svc-b/, ''), ws: true,
+          },
+        });
+        vite = proxy.vite;
+        const webUrl = proxy.webUrl;
+        const baseA = `${webUrl}/svc-a`;
+        const baseB = `${webUrl}/svc-b`;
+        const context = await protocol!.send<{ browserContextId: string }>('Target.createBrowserContext');
+        browserContextId = context.browserContextId;
+        const marker = randomUUID();
+
+        tab1 = await openPage(browserContextId, buildInjection({ marker, apiBase: baseA }), `${webUrl}/`);
+        const ui1 = makeUi(tab1);
+        await ui1.waitLoginForm();
+        await until(() => tab1!.evaluate<boolean>(
+          `Boolean(document.querySelector('[aria-label="云端中枢地址"]'))`), Boolean, '安装竞态tab1地址输入就绪');
+        tab2 = await openPage(browserContextId, buildInjection({ marker: randomUUID() }), `${webUrl}/`);
+        const ui2 = makeUi(tab2);
+        await ui2.waitLoginForm();
+        await until(() => tab2!.evaluate<boolean>(
+          `Boolean(document.querySelector('[aria-label="云端中枢地址"]'))`), Boolean, '安装竞态tab2地址输入就绪');
+        await until(() => tab2!.evaluate<string>(`document.querySelector('[aria-label="云端中枢地址"]')?.value || ''`),
+          (value) => value === baseA, '安装竞态tab2同步A地址');
+
+        // 用长事务阻塞 meta/sessions 写锁，使 A 的安装事务先排队、B 的切服事务排在它之后。
+        const blockerStart = await tab1.evaluate<{ started: boolean; at: number } | null>('window.__s23StartAuthDbBlocker()');
+        check(blockerStart?.started === true, '安装竞态未启动IDB阻塞事务');
+
+        await tab1.evaluate(`window.__s23SetInput('例如：owner', ${JSON.stringify(kitA.ownerUsername)})`);
+        await tab1.evaluate(`window.__s23SetInput('输入密码', ${JSON.stringify(kitA.ownerPassword)})`);
+        await until(() => tab1!.evaluate<boolean>(`window.__s23ClickText('button', '登录 NBot')`),
+          Boolean, '安装竞态tab1点击A登录');
+
+        type LoginTag = {
+          at: number; path: string; service: string; tokenTag: string;
+          sid: string | null; ep: string | null; status: number;
+        };
+        const loginTag = await until(async () => {
+          const tags = await tab1!.evaluate<LoginTag[]>('window.__s23.loginResponseTags || []');
+          return tags.find((tag) => tag.path.endsWith('/api/v1/auth/login') &&
+            tag.service === 'A' && Boolean(tag.tokenTag)) ?? null;
+        }, Boolean, 'A登录响应返回并记录令牌指纹', 30_000) as LoginTag;
+        type IdbTxLog = { at: number; storeNames: string[]; mode: string; blocker: boolean };
+        await until(async () => {
+          const txs = await tab1!.evaluate<IdbTxLog[]>('window.__s23.idbTransactions || []');
+          return txs.some((tx) => !tx.blocker && tx.mode === 'readwrite' &&
+            tx.storeNames.includes('meta') && tx.storeNames.includes('sessions') && !tx.storeNames.includes('tombstones'));
+        }, Boolean, 'A登录安装事务已排队等待阻塞事务', 15_000);
+
+        // 阻塞事务仍持锁且 A 安装事务已排队时，tab2 通过产品入口切到 B：localStorage 同步变 B，切服事务排在 A 安装之后。
+        await tab2.evaluate(`window.__s23SetByLabel('云端中枢地址', ${JSON.stringify(baseB)})`);
+        await until(() => tab2!.evaluate<boolean>(`window.__s23ClickText('button', '应用地址')`),
+          Boolean, '安装竞态tab2应用B地址');
+        await until(() => tab1!.evaluate<string>(`localStorage.getItem('nbot.apiBaseUrl') || ''`),
+          (value) => value === baseB, '共享存储已同步为B地址');
+        await until(async () => {
+          const txs = await tab2!.evaluate<IdbTxLog[]>('window.__s23.idbTransactions || []');
+          return txs.some((tx) => !tx.blocker && tx.mode === 'readwrite' &&
+            tx.storeNames.length === 1 && tx.storeNames[0] === 'meta');
+        }, Boolean, 'B切服事务已排队在A安装事务之后', 10_000);
+
+        const blockerStop = await tab1.evaluate<boolean>('window.__s23StopAuthDbBlocker()');
+        check(blockerStop, '停止IDB阻塞事务失败');
+
+        type AuthSnapshot = {
+          meta: Array<{ key: string; apiBase: string | null; serviceGeneration: number | null; loginInstanceId: string | null }>;
+          sessions: Array<{
+            id: string; apiBase: string; loginInstanceId: string; credentialRevision: number;
+            sid: string | null; dataEpoch: string | null; hasAccessToken: boolean; hasRefreshToken: boolean;
+          }>;
+          tombstones: Array<{
+            id: string; apiBase: string; loginInstanceId: string; reason: string | null; revokedAt: string | null;
+          }>;
+        };
+        const snapshotAfterRollback = await until(async () => {
+          const snap = await tab1!.evaluate<AuthSnapshot | null>('window.__s23ReadAuthStoreSnapshot()');
+          return snap && snap.tombstones.some((item) =>
+            item.apiBase === baseA && item.reason === 'install_rejected_service_changed') ? snap : null;
+        }, Boolean, 'A登录安装被切服拒绝并写入回滚墓碑', 15_000) as AuthSnapshot;
+        const tombstone = snapshotAfterRollback.tombstones.find((item) =>
+          item.apiBase === baseA && item.reason === 'install_rejected_service_changed');
+        check(Boolean(tombstone), '未找到 install_rejected_service_changed 墓碑');
+        const failedLoginId = tombstone!.loginInstanceId;
+        check(snapshotAfterRollback.meta.every((item) => item.key !== `current:${baseA}`),
+          `回滚后仍残留A当前指针: ${JSON.stringify(snapshotAfterRollback.meta)}`);
+        check(snapshotAfterRollback.sessions.every((item) => item.apiBase !== baseA),
+          `回滚后仍残留失败A会话记录: ${JSON.stringify(snapshotAfterRollback.sessions)}`);
+        check(snapshotAfterRollback.meta.some((item) => item.key === 'selection' && item.apiBase === baseB),
+          '回滚后B服务选择未提交');
+        const tab1AfterRollback = await tab1.browserState();
+        const tab1TextAfterRollback = await tab1.bodyText();
+        check(!tab1TextAfterRollback.includes('S23 A安装竞态会话'), '登录失败后仍进入A服务主界面');
+        const claimsAfterRollback = await tab1.evaluate<{ sid: string | null; ep: string | null } | null>(
+          'window.__s23TokenClaims()');
+        check(claimsAfterRollback === null, '登录失败后仍留下A令牌声明');
+        const failedTag = loginTag.tokenTag;
+        check(tab1AfterRollback.requests.every((item) => item.authTag !== failedTag),
+          '登录失败后仍以失败A凭据发起请求');
+        check(tab1AfterRollback.wsConnections.length === 0, '登录失败后仍建立WS连接');
+        await protocol!.send('Page.bringToFront', {}, tab1.browser).catch(() => undefined);
+        await delay(100);
+        await tab1.screenshot('install-switch-rolled-back.png');
+
+        // 切回 A 并经完整页面重载冷启：失败登录不得复活，零认证请求/WS。
+        await tab2.evaluate(`window.__s23SetByLabel('云端中枢地址', ${JSON.stringify(baseA)})`);
+        await until(() => tab2!.evaluate<boolean>(`window.__s23ClickText('button', '应用地址')`),
+          Boolean, '安装竞态tab2切回A地址');
+        await until(async () => {
+          const snap = await tab2!.evaluate<AuthSnapshot | null>('window.__s23ReadAuthStoreSnapshot()');
+          return Boolean(snap && snap.meta.some((item) => item.key === 'selection' && item.apiBase === baseA));
+        }, Boolean, '选择已提交切回A', 10_000);
+        await until(() => tab1!.evaluate<string>(`localStorage.getItem('nbot.apiBaseUrl') || ''`),
+          (value) => value === baseA, '共享存储已切回A地址');
+        await protocol!.send('Page.navigate', { url: `${webUrl}/chat` }, tab1.browser);
+        await ui1.waitLoginForm();
+        await delay(350);
+        const reloadedState = await tab1.browserState();
+        const reloadedText = await tab1.bodyText();
+        const reloadedClaims = await tab1.evaluate<{ sid: string | null; ep: string | null } | null>(
+          'window.__s23TokenClaims()');
+        check(reloadedClaims === null, '切回A重载后恢复了失败登录令牌');
+        check(!reloadedText.includes('S23 A安装竞态会话'), '切回A重载后进入A服务主界面');
+        check(reloadedState.requests.every((item) => item.authTag !== failedTag),
+          '切回A重载后仍以失败A凭据发请求');
+        check(reloadedState.requests.every((item) => !item.path.endsWith('/api/v1/auth/me')),
+          '切回A重载后发起认证确认请求');
+        check(reloadedState.wsConnections.length === 0, '切回A重载后建立WS连接');
+        const snapshotAfterReload = await tab1.evaluate<AuthSnapshot | null>('window.__s23ReadAuthStoreSnapshot()');
+        check(Boolean(snapshotAfterReload), '重载后无法读取持久会话快照');
+        check(snapshotAfterReload!.meta.every((item) => item.key !== `current:${baseA}`), '重载后出现A当前指针');
+        check(snapshotAfterReload!.sessions.every((item) => item.apiBase !== baseA), '重载后恢复A会话记录');
+        check(snapshotAfterReload!.tombstones.some((item) => item.apiBase === baseA &&
+          item.loginInstanceId === failedLoginId && item.reason === 'install_rejected_service_changed'), '重载后墓碑丢失');
+        await protocol!.send('Page.bringToFront', {}, tab1.browser).catch(() => undefined);
+        await delay(100);
+        await tab1.screenshot('install-switch-reload-login.png');
+
+        const tab2State = await tab2.browserState();
+        const allRequests = [...tab1AfterRollback.requests, ...reloadedState.requests, ...tab2State.requests];
+        const tokenTagOwnerA = tokenTag(kitA.ownerToken);
+        const tokenTagRefreshA = tokenTag(kitA.ownerAuth.refreshToken);
+        const leaksToB = allRequests.filter((item) => item.service === 'B' &&
+          (item.authTag === failedTag || item.authTag === tokenTagOwnerA || item.authTag === tokenTagRefreshA));
+        check(leaksToB.length === 0, `B服务收到A凭据: ${JSON.stringify(leaksToB)}`);
+        check(allRequests.every((item) => item.authTag !== failedTag || item.service === 'A'),
+          '失败A凭据被发往其它服务');
+        return {
+          label: 'dual-tab-install-switch',
+          databases: { a: kitA.database.name, b: kitB.database.name },
+          failedLogin: {
+            loginInstanceId: failedLoginId,
+            tombstoneReason: tombstone!.reason,
+            tokenTag: failedTag,
+            sid: loginTag.sid,
+            ep: loginTag.ep,
+          },
+          blocker: blockerStart,
+          rollback: {
+            snapshot: snapshotAfterRollback,
+            tab1Text: tab1TextAfterRollback,
+            claims: claimsAfterRollback,
+          },
+          reload: {
+            snapshot: snapshotAfterReload,
+            text: reloadedText,
+            claims: reloadedClaims,
+            requests: reloadedState.requests,
+            wsConnections: reloadedState.wsConnections,
+            noReloadMarker: marker,
+          },
+          leaksToB,
+          tab2Requests: tab2State.requests,
+          assertions: {
+            failedLoginRolledBackWithTombstone: true,
+            failedLoginNotRestoredAfterSwitchBackReload: true,
+            zeroReloadAuthRequestsOrWs: true,
+            bNeverReceivedACredentials: true,
+          },
+        };
+      } finally {
+        if (protocol) {
+          if (tab1) {
+            await tab1.evaluate<boolean>('window.__s23StopAuthDbBlocker ? window.__s23StopAuthDbBlocker() : false')
+              .catch(() => undefined);
+            await protocol.send('Target.closeTarget', { targetId: tab1.targetId }).catch(() => undefined);
+          }
+          if (tab2) await protocol.send('Target.closeTarget', { targetId: tab2.targetId }).catch(() => undefined);
+          if (browserContextId) await protocol.send('Target.disposeBrowserContext', { browserContextId }).catch(() => undefined);
+        }
+        await vite?.close().catch(() => undefined);
+        await kitA?.close().catch(() => undefined);
+        await kitB?.close().catch(() => undefined);
+      }
+    };
+
     const success = await runScenario('restore-success', false);
     const rollback = await runScenario('restore-rollback', true);
     const preflight = await runPreflightScenario();
     const unauthorized = await runUnauthorizedScenario();
     const dualService = await runDualServiceScenario();
     const timing = await runTimingScenario();
+    const dualTabInstallSwitch = await runDualTabInstallSwitchScenario();
     const evidence = {
       generatedAt: new Date().toISOString(),
       chain: '真实 Fastify Hub + 隔离 PostgreSQL 16.13 + 真实 HTTP/WS + Chrome；Worker 为协议替身；恢复经产品 HTTP 路由',
@@ -3866,6 +4194,7 @@ async function main() {
       unauthorized,
       dualService,
       timing,
+      dualTabInstallSwitch,
     };
     await writeFile(path.join(evidenceDir, 'browser-evidence.json'), JSON.stringify(evidence, null, 2), 'utf8');
     summary = {
@@ -3881,6 +4210,11 @@ async function main() {
       timing: { delayedStorageFailClosed: timing.assertions.delayedNotificationFailClosed,
         persistedLoginPreserved: timing.assertions.newServicePersistedLoginPreserved,
         newTabRestored: timing.assertions.newTabRestoresNewServiceLogin },
+      dualTabInstallSwitch: {
+        tombstoneReason: dualTabInstallSwitch.failedLogin.tombstoneReason,
+        reloadRestoredFailedLogin: false,
+        leaksToB: dualTabInstallSwitch.leaksToB.length,
+      },
     };
   } catch (error) {
     runError = error;
