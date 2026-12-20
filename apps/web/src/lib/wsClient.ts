@@ -13,13 +13,79 @@ export type WsListener = (event: WsEvent) => void;
 export type WsConnectionState = 'connecting' | 'online' | 'syncing' | 'offline';
 export type WsStateListener = (state: WsConnectionState) => void;
 
-/** 收件箱实时帧只携带失效范围，清单和计数由 HTTP 重新核验。 */
-export function readCodeAttentionChange(event: WsEvent): CodeAttentionChanged | null {
+/** 收件箱协议上下文元数据：绑定当前服务地址、账号、登录、权限代与数据代。 */
+export interface AttentionContextMetadata {
+  sid?: string | null;
+  dataEpoch?: string | null;
+  permissionGeneration?: string | null;
+}
+
+/** 原事项终态缓存与请求快照共同使用的换代标识。 */
+export interface AttentionGenerationContext extends AttentionContextMetadata {
+  apiBase: string;
+  userId: string | null;
+  authGeneration: number;
+}
+
+const attentionContextValue = (value: unknown): string | null =>
+  typeof value === 'string' && value.length > 0 && value.length <= 128 ? value : null;
+
+/** 读取访问令牌中的登录与数据代声明；仅用于本地缓存换代键，服务端仍做权威验签。 */
+export function readAccessTokenContext(token: string | null | undefined): { sid: string | null; dataEpoch: string | null } {
+  if (!token) return { sid: null, dataEpoch: null };
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return { sid: null, dataEpoch: null };
+  try {
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+    const payload = JSON.parse(atob(padded)) as { sid?: unknown; ep?: unknown };
+    return { sid: attentionContextValue(payload.sid), dataEpoch: attentionContextValue(payload.ep) };
+  } catch {
+    return { sid: null, dataEpoch: null };
+  }
+}
+
+/** 从鉴权握手、收件箱响应或实时帧中提取可选协议上下文；缺失字段不参与比较。 */
+export function readAttentionContextMetadata(value: unknown): AttentionContextMetadata {
+  if (!value || typeof value !== 'object') return {};
+  const record = value as Record<string, unknown>;
+  const meta: AttentionContextMetadata = {};
+  const sid = attentionContextValue(record.sid);
+  const dataEpoch = attentionContextValue(record.dataEpoch);
+  const permissionGeneration = attentionContextValue(record.permissionGeneration);
+  if (sid) meta.sid = sid;
+  if (dataEpoch) meta.dataEpoch = dataEpoch;
+  if (permissionGeneration) meta.permissionGeneration = permissionGeneration;
+  return meta;
+}
+
+/** 缓存换代键：任一服务地址、账号、登录代、权限代或数据代变化都必须产生新键。 */
+export function attentionGenerationKey(context: AttentionGenerationContext): string {
+  return JSON.stringify([
+    context.apiBase,
+    context.userId ?? '',
+    context.authGeneration,
+    context.sid ?? '',
+    context.permissionGeneration ?? '',
+    context.dataEpoch ?? '',
+  ]);
+}
+
+/** 收件箱实时帧只携带失效范围，清单和计数由 HTTP 重新核验；协议元数据用于拒绝错代旧帧。 */
+export function readCodeAttentionChange(event: WsEvent): (CodeAttentionChanged & Partial<AttentionContextMetadata>) | null {
   if (event.type !== 'code.attention.changed' || !event.payload || typeof event.payload !== 'object') return null;
-  const { revision, affectedIds, refetchAll } = event.payload as Partial<CodeAttentionChanged>;
+  const { revision, affectedIds, refetchAll, dataEpoch, permissionGeneration } = event.payload as Partial<CodeAttentionChanged> & {
+    dataEpoch?: unknown; permissionGeneration?: unknown;
+  };
   if (typeof revision !== 'string' || !/^\d{1,19}$/.test(revision) || typeof refetchAll !== 'boolean' ||
       !Array.isArray(affectedIds) || !affectedIds.every((id) => typeof id === 'string')) return null;
-  return { revision, affectedIds, refetchAll };
+  if (dataEpoch !== undefined && !attentionContextValue(dataEpoch)) return null;
+  if (permissionGeneration !== undefined && !attentionContextValue(permissionGeneration)) return null;
+  return {
+    revision, affectedIds, refetchAll,
+    ...(typeof dataEpoch === 'string' ? { dataEpoch } : {}),
+    ...(typeof permissionGeneration === 'string' ? { permissionGeneration } : {}),
+  };
 }
 
 /** 规则变更帧只通知失效范围，扫描记录与送达证据仍从 HTTP 读取。 */
@@ -247,8 +313,14 @@ export class NBotWsClient {
     ws.onopen = () => {
       this.retryCount = 0;
       this.lastPongAt = Date.now();
-      // 建连后通过首帧消息发送认证令牌，防止 URL 写入反代与服务端访问日志
-      ws.send(JSON.stringify({ type: 'auth', token: this.options.token }));
+      // 建连后通过首帧消息发送认证令牌，防止 URL 写入反代与服务端访问日志；
+      // 新版带 sid/数据代的令牌明示收件箱协议能力，避免被旧端检查点节拍降级。
+      const tokenContext = readAccessTokenContext(this.options.token);
+      ws.send(JSON.stringify({
+        type: 'auth',
+        token: this.options.token,
+        ...(tokenContext.sid && tokenContext.dataEpoch ? { attentionProtocol: 1 } : {}),
+      }));
       this.setState('online');
 
       this.clearHeartbeat();

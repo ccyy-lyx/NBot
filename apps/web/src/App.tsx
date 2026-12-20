@@ -96,7 +96,14 @@ import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
 import { ApiClientError, codeActivityConflictMessage, getApiBaseUrl, type NBotApiClient } from './lib/api';
 import { applyStreamTextPart, createStreamTextState, streamTextOf, type StreamTextState } from './lib/codeEvents';
-import { readCodeAttentionChange } from './lib/wsClient';
+import {
+  attentionGenerationKey as buildAttentionGenerationKey,
+  readAccessTokenContext,
+  readAttentionContextMetadata,
+  readCodeAttentionChange,
+  type AttentionContextMetadata,
+  type AttentionGenerationContext,
+} from './lib/wsClient';
 import {
   registerNotificationClickHandler,
   readNotificationAttentionSnapshot,
@@ -126,6 +133,22 @@ class MissingSourceCardClassError extends Error {
     super('原事项状态暂不可用');
     this.name = 'MissingSourceCardClassError';
   }
+}
+
+type SourceReadScope = {
+  generationKey: string;
+  epoch: number;
+  globalRequest: number;
+  revision: bigint;
+  settledApprovals: Set<string>;
+  settledQuestions: Set<string>;
+};
+
+function createSourceReadScope(generationKey: string): SourceReadScope {
+  return {
+    generationKey, epoch: 0, globalRequest: 0, revision: 0n,
+    settledApprovals: new Set<string>(), settledQuestions: new Set<string>(),
+  };
 }
 
 type CodeMessageLoadState = Readonly<{
@@ -215,6 +238,7 @@ function conversationIdFromPath(path: string): string | null {
 export function AppContent({ initialPath }: AppRouterProps) {
   const {
     user,
+    accessToken,
     authGeneration,
     api,
     subscribeWs,
@@ -285,26 +309,6 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const explicitAttentionDeniedRef = useRef(false);
   const directAttention = /^\/code\/attention\/?$/i.test(pathname);
   const codeInboxOpen = isOwnerRole && (directAttention || (userId !== null && codeInboxOwner === userId));
-  const codeAttention = useCodeAttention({ api, ownerId: isOwnerRole ? userId : null, authGeneration, open: codeInboxOpen,
-    subscribeWs, subscribeWsState, onDenied: onAttentionDenied, onSessionUnavailable: onAttentionSessionUnavailable });
-  const attentionPreparationRef = useRef(codeAttention.preparation);
-  attentionPreparationRef.current = codeAttention.preparation;
-  const enterAttentionVisit = useCallback((sessionId: string, entry?: AttentionRenderedEntry,
-    notificationSnapshot?: NotificationAttentionSnapshot | null) => {
-    const visit = codeAttention.beginVisit(sessionId, entry, notificationSnapshot);
-    attentionVisitRef.current = visit;
-    setAttentionVisit(visit);
-    return visit;
-  }, [codeAttention.beginVisit]);
-  const leaveAttentionVisit = useCallback(() => {
-    attentionNavigation.current += 1;
-    stagedAttentionVisit.current = null;
-    attentionVisitRef.current = null;
-    codeAttention.cancelVisit();
-    setAttentionVisit(null);
-  }, [codeAttention.cancelVisit]);
-  const attentionLifecycleRef = useRef({ enterAttentionVisit, leaveAttentionVisit });
-  attentionLifecycleRef.current = { enterAttentionVisit, leaveAttentionVisit };
   const [chatFocusByConv, setChatFocusByConv] = useState<
     Record<string, string | null>
   >({});
@@ -498,13 +502,115 @@ export function AppContent({ initialPath }: AppRouterProps) {
       version: codeViewRef.current.version + 1,
     };
   }
-  // 原事项读取共享同一账号代际；实时变更或更新的读取会使在途旧快照失效。
-  const codeSourceReadRef = useRef({ account: codeAccountRef.current.version, epoch: 0, globalRequest: 0, revision: 0n,
-    settledApprovals: new Set<string>(), settledQuestions: new Set<string>() });
-  if (codeSourceReadRef.current.account !== codeAccountRef.current.version) {
-    codeSourceReadRef.current = { account: codeAccountRef.current.version, epoch: 0, globalRequest: 0, revision: 0n,
-      settledApprovals: new Set<string>(), settledQuestions: new Set<string>() };
+  // 原事项终态缓存与请求快照按服务地址、账号、登录代、权限代和数据代共同换代；
+  // 任一变化同步丢弃在途请求与结清记忆，避免恢复后同 UUID 待办被旧代结果挡住。
+  const apiBaseUrl = getApiBaseUrl();
+  const tokenContext = readAccessTokenContext(accessToken);
+  const tokenBindingKey = JSON.stringify([
+    apiBaseUrl, userId ?? '', authGeneration, tokenContext.sid ?? '', tokenContext.dataEpoch ?? '',
+  ]);
+  const attentionContextRef = useRef<(AttentionGenerationContext & { bindingKey: string }) | null>(null);
+  let attentionContext = attentionContextRef.current;
+  if (!attentionContext || attentionContext.bindingKey !== tokenBindingKey) {
+    attentionContext = {
+      bindingKey: tokenBindingKey,
+      apiBase: apiBaseUrl,
+      userId,
+      authGeneration,
+      sid: tokenContext.sid,
+      dataEpoch: tokenContext.dataEpoch,
+      permissionGeneration: null,
+    };
+    attentionContextRef.current = attentionContext;
   }
+  const attentionGeneration = buildAttentionGenerationKey(attentionContext);
+  const [, setAttentionContextVersion] = useState(0);
+  const codeSourceReadRef = useRef<SourceReadScope>(createSourceReadScope(attentionGeneration));
+  if (codeSourceReadRef.current.generationKey !== attentionGeneration) {
+    codeSourceReadRef.current = createSourceReadScope(attentionGeneration);
+  }
+  const clearAttentionGenerationState = useCallback(() => {
+    setCodeApprovals([]);
+    setCodeQuestionsBySession({});
+    setAttentionTarget(undefined);
+    // 保留旧访问引用与壳状态仅用于阻止同一会话在续期/换代后自动重新发起访问；旧访问控制器已随换代中止。
+    stagedAttentionVisit.current = null;
+  }, []);
+  /** 采纳响应/握手携带的新代际；错代旧帧或旧代低权限代直接返回 stale 丢弃。 */
+  const observeAttentionContext = useCallback((
+    meta: AttentionContextMetadata,
+    source: 'connected' | 'response' | 'frame' = 'response',
+  ): 'unchanged' | 'changed' | 'stale' => {
+    if (!isOwnerRole || !userId) return 'stale';
+    const current = attentionContextRef.current;
+    if (!current || current.userId !== userId) return 'stale';
+    let next: AttentionGenerationContext = current;
+    let changed = false;
+    if (meta.sid && meta.sid !== current.sid) {
+      if (current.sid) return 'stale';
+      next = { ...next, sid: meta.sid };
+      changed = true;
+    }
+    if (meta.dataEpoch && meta.dataEpoch !== current.dataEpoch) {
+      if (current.dataEpoch && source === 'frame') return 'stale';
+      next = { ...next, dataEpoch: meta.dataEpoch };
+      changed = true;
+    }
+    if (meta.permissionGeneration && meta.permissionGeneration !== current.permissionGeneration) {
+      if (current.permissionGeneration && source !== 'connected') {
+        let currentGeneration: bigint | null = null;
+        let nextGeneration: bigint | null = null;
+        try {
+          currentGeneration = BigInt(current.permissionGeneration);
+          nextGeneration = BigInt(meta.permissionGeneration);
+        } catch {
+          currentGeneration = null;
+          nextGeneration = null;
+        }
+        if (currentGeneration === null || nextGeneration === null || nextGeneration <= currentGeneration) return 'stale';
+      }
+      next = { ...next, permissionGeneration: meta.permissionGeneration };
+      changed = true;
+    }
+    if (!changed) return 'unchanged';
+    attentionContextRef.current = { ...next, bindingKey: current.bindingKey };
+    const nextKey = buildAttentionGenerationKey(next);
+    if (codeSourceReadRef.current.generationKey !== nextKey) {
+      codeSourceReadRef.current = createSourceReadScope(nextKey);
+    }
+    clearAttentionGenerationState();
+    setAttentionContextVersion((version) => version + 1);
+    return 'changed';
+  }, [isOwnerRole, userId, clearAttentionGenerationState]);
+  const codeAttention = useCodeAttention({
+    api, ownerId: isOwnerRole ? userId : null, authGeneration, open: codeInboxOpen,
+    contextKey: attentionGeneration,
+    attentionContext: {
+      sid: attentionContext.sid ?? undefined,
+      dataEpoch: attentionContext.dataEpoch ?? undefined,
+      permissionGeneration: attentionContext.permissionGeneration ?? undefined,
+    },
+    onObserveAttentionContext: observeAttentionContext,
+    subscribeWs, subscribeWsState, onDenied: onAttentionDenied, onSessionUnavailable: onAttentionSessionUnavailable,
+  });
+  const attentionPreparationRef = useRef(codeAttention.preparation);
+  attentionPreparationRef.current = codeAttention.preparation;
+  const enterAttentionVisit = useCallback((sessionId: string, entry?: AttentionRenderedEntry,
+    notificationSnapshot?: NotificationAttentionSnapshot | null) => {
+    const visit = codeAttention.beginVisit(sessionId, entry, notificationSnapshot);
+    attentionVisitRef.current = visit;
+    setAttentionVisit(visit);
+    return visit;
+  }, [codeAttention.beginVisit]);
+  const leaveAttentionVisit = useCallback(() => {
+    attentionNavigation.current += 1;
+    stagedAttentionVisit.current = null;
+    attentionVisitRef.current = null;
+    codeAttention.cancelVisit();
+    setAttentionVisit(null);
+  }, [codeAttention.cancelVisit]);
+  const attentionLifecycleRef = useRef({ enterAttentionVisit, leaveAttentionVisit });
+  attentionLifecycleRef.current = { enterAttentionVisit, leaveAttentionVisit };
   attentionDeniedRef.current = () => {
     // 权限拒绝后使原事项的在途读取失效，并移除工作台可能显示的主人待办。
     explicitAttentionDeniedRef.current = true;
@@ -649,6 +755,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     const viewVersion = codeViewRef.current.version;
     const selected = attentionTargetRef.current?.sessionId === sessionId ? attentionTargetRef.current : undefined;
     const current = () => !explicitAttentionDeniedRef.current && codeSourceReadRef.current === scope && scope.epoch === epoch &&
+      attentionContextRef.current !== null && scope.generationKey === buildAttentionGenerationKey(attentionContextRef.current) &&
       codeViewRef.current.version === viewVersion && codeViewRef.current.sessionId === sessionId &&
       (attentionTargetRef.current?.sessionId === sessionId ? attentionTargetRef.current?.id : undefined) === selected?.id;
     if (selected?.sourceId) {
@@ -2234,21 +2341,27 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** 通知送出前预取真实版本，供应用冷启动后识别点击前的访问范围。 */
   const notifyCodeAttention = useCallback((params: ApprovalNotificationParams) => {
     const identity = api.captureRequestIdentity();
-    if (!userId || !identity) return;
+    if (!userId || !identity || !attentionContextRef.current) return;
     const apiBase = getApiBaseUrl();
+    const generationAtStart = buildAttentionGenerationKey(attentionContextRef.current);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2000);
     void (async () => {
       let revision: string | null = null;
-      try { revision = (await api.getCodeAttentionCounts(controller.signal, identity)).revision; }
-      catch { /* 取不到版本仍发送通知，点击后给出未完成提示。 */ }
+      let counts: unknown = null;
+      try {
+        counts = await api.getCodeAttentionCounts(controller.signal, identity);
+        revision = (counts as { revision: string }).revision;
+      } catch { /* 取不到版本仍发送通知，点击后给出未完成提示。 */ }
       finally { clearTimeout(timer); }
-      if (!api.isRequestIdentityCurrent(identity) || apiBase !== getApiBaseUrl()) return;
+      if (!api.isRequestIdentityCurrent(identity) || apiBase !== getApiBaseUrl() || !attentionContextRef.current ||
+          buildAttentionGenerationKey(attentionContextRef.current) !== generationAtStart) return;
+      if (counts && observeAttentionContext(readAttentionContextMetadata(counts), 'response') !== 'unchanged') return;
       const ref = revision !== null ? rememberNotificationAttentionSnapshot({ revision, ownerId: userId,
         sessionId: params.sessionId, apiBase }) : null;
       await showApprovalNotification({ ...params, ...(ref ? { attentionSnapshotRef: ref } : {}) });
     })();
-  }, [api, userId]);
+  }, [api, userId, observeAttentionContext]);
 
   // 安卓通知点击同步冻结其保存的版本；不存在原快照时不得把启动后的新版本冒充点击前版本。
   useEffect(() => {
@@ -2399,11 +2512,27 @@ export function AppContent({ initialPath }: AppRouterProps) {
     };
   }, [api, userId, isOwnerRole, activeCodeSessionId, applyCodeRecovery]);
 
+  // 服务地址/账号/登录代/权限代/数据代变化时同步清空原事项列表与选择；在途响应已由换代快照丢弃。
+  const lastAttentionGenerationRef = useRef(attentionGeneration);
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === 'nbot.apiBaseUrl') setAttentionContextVersion((version) => version + 1);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+  useEffect(() => {
+    if (lastAttentionGenerationRef.current === attentionGeneration) return;
+    lastAttentionGenerationRef.current = attentionGeneration;
+    clearAttentionGenerationState();
+    if (userId && isOwnerRole) void refreshCodeWorkspace();
+  }, [attentionGeneration, userId, isOwnerRole, clearAttentionGenerationState, refreshCodeWorkspace]);
+
   useEffect(() => {
     if (!userId || !isOwnerRole || !activeCodeSessionId || codeDraftOpen) return;
-    // 页面或草稿切换会使旧请求失效，同一会话也要重新读取当前可见状态。
+    // 页面、草稿或恢复换代会使旧请求失效，同一会话也要重新读取当前可见状态。
     void refreshCodeSources(activeCodeSessionId);
-  }, [userId, isOwnerRole, activeCodeSessionId, attentionTarget, pathname, codeDraftOpen, refreshCodeSources]);
+  }, [userId, isOwnerRole, activeCodeSessionId, attentionTarget, pathname, codeDraftOpen, refreshCodeSources, attentionGeneration]);
 
   // B2-6：子会话不进入主列表；选中未知 id 时按 id 拉取并缓存，避免回落到草稿页
   useEffect(() => {
@@ -2489,10 +2618,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
     const stop = subscribeWs((event) => {
       const p = (event.payload ?? {}) as Record<string, unknown>;
       if (isOwnerRole && event.type === 'ws.connected') {
+        const observation = observeAttentionContext(readAttentionContextMetadata(p), 'connected');
+        if (observation === 'changed') return;
+        if (observation === 'stale') return;
         codeSourceReadRef.current.epoch += 1;
         setCodeApprovals((previous) => previous.filter((item) => item.status !== 'pending'));
         setCodeQuestionsBySession({});
         scheduleSourceRefresh();
+      }
+      if (isOwnerRole && event.type !== 'ws.connected' &&
+          (event.type.startsWith('code.attention.') || event.type.startsWith('code.approval.') || event.type.startsWith('code.question.'))) {
+        const eventMeta = readAttentionContextMetadata(p);
+        if (Object.keys(eventMeta).length) {
+          const observation = observeAttentionContext(eventMeta, 'frame');
+          if (observation !== 'unchanged') return;
+        }
       }
       if (isOwnerRole && (event.type.startsWith('code.approval.') || event.type.startsWith('code.question.'))) {
         // 先作废所有在途原事项快照，再应用实时终态。
@@ -3433,6 +3573,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     retireCodeQueueRun,
     notifyCodeAttention,
     leaveAttentionVisit,
+    observeAttentionContext,
   ]);
 
   // M1 S4：重连/回前台后先拉状态快照，再按 seq 补事件与待决卡；对账期间置 syncing 暂停发送
