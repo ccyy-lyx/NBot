@@ -14,6 +14,7 @@ import {
 } from 'react';
 import type { AuthResp, UserSummary, WsEvent } from '@nbot/shared';
 import {
+  adoptPermissionGeneration,
   getApiBaseGeneration,
   getApiBaseUrl,
   isCanonicalPermissionGeneration,
@@ -23,6 +24,7 @@ import {
   setApiBaseUrl,
   subscribeApiBaseChange,
   syncApiBaseGeneration,
+  type AttentionObservationContext,
   type AuthRefreshEnvelope,
   type AuthRefreshOrigin,
   type AuthRequestIdentity,
@@ -907,8 +909,40 @@ export function AuthProvider({
   const identityConfirmedKeyRef = useRef<string | null>(null);
   // 当前页面已观察到的权限代水位（/auth/me、收件箱响应或已核验 WS 上下文）；只随当前登录存在，显式重登/切服/下线即清空。
   const attentionPermissionGenerationRef = useRef<string | null>(null);
-  const noteAttentionPermissionGeneration = useCallback((value: unknown) => {
-    if (isCanonicalPermissionGeneration(value)) attentionPermissionGenerationRef.current = value;
+  /** 权限代水位唯一采纳入口：先核对当前登录、服务归属、sid/dataEpoch，再只允许单调向前推进。 */
+  const adoptAttentionPermissionGeneration = useCallback((
+    value: unknown,
+    origin: {
+      apiBase?: string;
+      serviceGeneration?: number;
+      sid?: string | null;
+      dataEpoch?: string | null;
+      requireSid?: boolean;
+      responseSid?: unknown;
+      responseDataEpoch?: unknown;
+    }
+  ): boolean => {
+    if (!isCanonicalPermissionGeneration(value)) return false;
+    const identity = sessionIdentityRef.current;
+    const ownership = credentialOwnershipRef.current;
+    if (!identity || !ownership || !isNonEmptyString(identity.sid) || !isNonEmptyString(identity.dataEpoch)) {
+      return false;
+    }
+    if (getApiBaseUrl() !== ownership.apiBase || getApiBaseGeneration() !== ownership.serviceGeneration) return false;
+    if (origin.apiBase !== undefined && origin.apiBase !== ownership.apiBase) return false;
+    if (origin.serviceGeneration !== undefined && origin.serviceGeneration !== ownership.serviceGeneration) return false;
+    if (origin.requireSid && origin.sid !== identity.sid) return false;
+    if (origin.sid !== undefined && origin.sid !== identity.sid) return false;
+    if (origin.dataEpoch !== identity.dataEpoch) return false;
+    if (origin.responseSid !== undefined && origin.responseSid !== null && origin.responseSid !== identity.sid) {
+      return false;
+    }
+    if (origin.responseDataEpoch !== undefined && origin.responseDataEpoch !== identity.dataEpoch) return false;
+    const current = attentionPermissionGenerationRef.current;
+    const next = adoptPermissionGeneration(current, value);
+    if (next === current) return false;
+    attentionPermissionGenerationRef.current = next;
+    return true;
   }, []);
   const [sessionEpoch, setSessionEpoch] = useState(0);
 
@@ -1308,16 +1342,25 @@ export function AuthProvider({
         getSessionGeneration: () => sessionGenerationRef.current,
         getCredentialOwnership: () => credentialOwnershipRef.current,
         getPermissionGeneration: () => attentionPermissionGenerationRef.current,
-        onAttentionContextObserved: (data) => {
+        onAttentionContextObserved: (data: unknown, context: AttentionObservationContext) => {
           if (!data || typeof data !== 'object') return;
-          noteAttentionPermissionGeneration((data as { permissionGeneration?: unknown }).permissionGeneration);
+          const record = data as { permissionGeneration?: unknown; sid?: unknown; dataEpoch?: unknown };
+          adoptAttentionPermissionGeneration(record.permissionGeneration, {
+            apiBase: context.apiBase,
+            serviceGeneration: context.serviceGeneration,
+            sid: context.sid,
+            dataEpoch: context.dataEpoch,
+            requireSid: true,
+            responseSid: record.sid,
+            responseDataEpoch: record.dataEpoch,
+          });
         },
         onCredentialOwnershipInvalid: () => clearLocalSession(null, { revokePersisted: false }),
         onTokensRefreshed: handleTokensRefreshed,
         onAuthRevoked: handleRevoked,
         onForbidden: handleForbidden,
       }),
-    [handleTokensRefreshed, handleRevoked, handleForbidden, clearLocalSession, noteAttentionPermissionGeneration]
+    [handleTokensRefreshed, handleRevoked, handleForbidden, clearLocalSession, adoptAttentionPermissionGeneration]
   );
 
   const logout = useCallback(
@@ -1611,7 +1654,13 @@ export function AuthProvider({
         if (!isCurrentClient()) return;
         if (event.type === 'ws.connected' || event.type === 'code.attention.changed') {
           const meta = readAttentionContextMetadata(event.payload);
-          noteAttentionPermissionGeneration(meta.permissionGeneration);
+          adoptAttentionPermissionGeneration(meta.permissionGeneration, {
+            sid: meta.sid,
+            dataEpoch: meta.dataEpoch,
+            requireSid: event.type === 'ws.connected',
+            responseSid: meta.sid,
+            responseDataEpoch: meta.dataEpoch,
+          });
         }
         for (const fn of listenersRef.current) {
           fn(event);
@@ -1638,7 +1687,7 @@ export function AuthProvider({
         wsRef.current = null;
       }
     };
-  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey, api, noteAttentionPermissionGeneration]);
+  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey, api, adoptAttentionPermissionGeneration]);
 
   const subscribeWs = useCallback((listener: WsListener) => {
     listenersRef.current.add(listener);

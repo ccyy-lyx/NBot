@@ -95,6 +95,7 @@ import { useCodeAttention, type AttentionRenderedEntry, type AttentionVisit } fr
 import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
 import {
+  adoptPermissionGeneration,
   ApiClientError,
   codeActivityConflictMessage,
   freezeQueueRequestIdentity,
@@ -635,17 +636,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
       changed = true;
     }
     if (meta.permissionGeneration && meta.permissionGeneration !== current.permissionGeneration) {
-      if (current.permissionGeneration && source !== 'connected') {
-        let currentGeneration: bigint | null = null;
-        let nextGeneration: bigint | null = null;
-        try {
-          currentGeneration = BigInt(current.permissionGeneration);
-          nextGeneration = BigInt(meta.permissionGeneration);
-        } catch {
-          currentGeneration = null;
-          nextGeneration = null;
-        }
-        if (currentGeneration === null || nextGeneration === null || nextGeneration <= currentGeneration) return 'stale';
+      // 权限代水位只允许单调向前推进：无论 HTTP 响应、握手还是实时帧，迟到旧代一律丢弃不回退。
+      if (current.permissionGeneration &&
+          adoptPermissionGeneration(current.permissionGeneration, meta.permissionGeneration) !== meta.permissionGeneration) {
+        return 'stale';
       }
       next = { ...next, permissionGeneration: meta.permissionGeneration };
       changed = true;
@@ -668,6 +662,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
       dataEpoch: attentionContext.dataEpoch ?? undefined,
       permissionGeneration: attentionContext.permissionGeneration ?? undefined,
     },
+    // 已证新版身份（sid/dataEpoch/permissionGeneration 任一存在）显式进入新版模式；
+    // 仅三者全无的无代历史夹具保留旧兼容上下文，避免迁移未执行的 S6 断言。
+    protocolMode: attentionContext.sid || attentionContext.dataEpoch || attentionContext.permissionGeneration
+      ? 'new'
+      : 'legacy',
     onObserveAttentionContext: observeAttentionContext,
     subscribeWs, subscribeWsState, onDenied: onAttentionDenied, onSessionUnavailable: onAttentionSessionUnavailable,
   });
@@ -3948,7 +3947,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       if (session?.id !== item.sessionId || session.archivedAt) {
         codeAttention.cancelVisit();
         stagedAttentionVisit.current = null;
-        void codeAttention.refresh();
+        void codeAttention.refreshView();
         showToast('无法打开原会话', '请检查会话是否仍可访问后重试');
         return;
       }
@@ -3966,7 +3965,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       if (!current()) return;
       codeAttention.cancelVisit();
       stagedAttentionVisit.current = null;
-      void codeAttention.refresh();
+      void codeAttention.refreshView();
       showToast('无法打开原会话', '请检查会话是否仍可访问后重试');
     }
   };
@@ -4484,8 +4483,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
               attentionVisit={attentionVisit}
               attentionWarning={attentionWarning}
               attentionHistoryStatus={attentionHistoryStatus}
-              // 新版协议（已证数据代/权限代）停止向工作台传旧自动标读回调；仅无代旧兼容夹具保留旧入口。
-              onViewAttentionSession={attentionContext.dataEpoch || attentionContext.permissionGeneration
+              // 新版身份任一已证时无条件停止向工作台传旧自动标读回调；仅全无新协议身份的历史夹具保留旧入口（S6 断言不迁移）。
+              onViewAttentionSession={attentionContext.sid || attentionContext.dataEpoch || attentionContext.permissionGeneration
                 ? undefined
                 : codeAttention.markSessionRead}
               onOpenAttentionInbox={() => setCodeInboxOwner(user.id)}
@@ -4614,7 +4613,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
                   if (err instanceof ApiClientError && err.status === 409) {
                     // 直接发送被服务端拒绝时，以最新活动资格重取，禁止前端自行放行。
                     void refreshCodeSources(sid);
-                    void codeAttention.refresh();
+                    void codeAttention.refreshView();
                     showToast('任务暂未发送', codeActivityConflictMessage(err) ?? '当前活动状态已变化，请重新读取后重试。');
                   }
                   throw err;

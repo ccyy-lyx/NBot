@@ -274,13 +274,16 @@ export class ApiClientError extends Error {
   public readonly status: number;
   public readonly code: string;
   public readonly userMessage: string;
+  /** 写请求响应头已到但正文未完整读回：结果可能已提交，必须按未知回执只读核对。 */
+  public readonly outcomeUnknown: boolean;
 
-  constructor(status: number, body: ApiErrorBody) {
+  constructor(status: number, body: ApiErrorBody, options?: { outcomeUnknown?: boolean }) {
     super(body.message);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = body.code;
     this.userMessage = body.userMessage;
+    this.outcomeUnknown = options?.outcomeUnknown === true;
   }
 }
 
@@ -302,11 +305,33 @@ export interface ApiHooks {
   onCredentialOwnershipInvalid?: () => void;
   /** 显式写请求携带的权限代冻结值；仅用于客户端提示界面，权威核对在服务端事务内完成。 */
   getPermissionGeneration?: () => string | null | undefined;
-  /** 响应成功携带权限代水位时同步给认证上下文，供续期补送前核对冻结代是否仍为当前值。 */
-  onAttentionContextObserved?: (data: unknown) => void;
+  /** 响应成功携带权限代水位时同步给认证上下文；原请求服务归属与令牌 sid/dataEpoch 随回调供单调校验。 */
+  onAttentionContextObserved?: (data: unknown, context: AttentionObservationContext) => void;
   onTokensRefreshed?: (envelope: AuthRefreshEnvelope) => RefreshInstallResult | Promise<RefreshInstallResult>;
   onAuthRevoked?: (reason: string) => void;
   onForbidden?: (userMessage: string) => void;
+}
+
+export interface AttentionObservationContext {
+  apiBase: string;
+  serviceGeneration: number;
+  /** 原请求访问令牌解析出的登录 sid 与数据代；缺失时不得采纳权限代水位。 */
+  sid: string | null;
+  dataEpoch: string | null;
+}
+
+/** 权限代水位采纳入口：只接受规范十进制并严格单调向前推进，迟到旧代绝不回退已知水位。 */
+export function adoptPermissionGeneration(
+  current: string | null | undefined,
+  next: unknown
+): string | null {
+  if (!isCanonicalPermissionGeneration(next)) return current ?? null;
+  if (typeof current !== 'string' || !isCanonicalPermissionGeneration(current)) return next;
+  try {
+    return BigInt(next) > BigInt(current) ? next : current;
+  } catch {
+    return current;
+  }
 }
 
 /** 权限代只用规范十进制字符串逐字符比较，禁止前导零与兼容空白。 */
@@ -973,6 +998,7 @@ export class NBotApiClient {
       }
     }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const isWriteRequest = !['GET', 'HEAD'].includes(String(fetchInit.method ?? 'GET').toUpperCase());
 
     let res: Response | null = null;
     let payload: ApiResponse<T> | null = null;
@@ -1016,6 +1042,14 @@ export class NBotApiClient {
             message: 'Request timed out or aborted',
             userMessage: '请求超时，请检查网络后重试',
           });
+        }
+        // 写请求 HTTP 2xx 响应头已到但 JSON 正文断流/截断时，服务端可能已经提交，必须按结果未知处理。
+        if (isWriteRequest && res.ok) {
+          throw new ApiClientError(0, {
+            code: ErrorCode.INTERNAL_ERROR,
+            message: 'Response body interrupted before completion',
+            userMessage: '网络不太顺畅，请稍后再试',
+          }, { outcomeUnknown: true });
         }
         // 非 JSON 异常兜底为通俗中文提示
         payload = null;
@@ -1077,8 +1111,14 @@ export class NBotApiClient {
     if (expectedQueueIdentity) {
       this.assertQueueRequestIdentityCurrent(expectedQueueIdentity);
     }
-    // 成功的收件箱/身份响应携带当前权限代水位，同步给认证上下文用于后续补送前核对。
-    this.hooks.onAttentionContextObserved?.(payload.data);
+    // 成功的收件箱/身份响应携带当前权限代水位，连同原请求服务归属与令牌 sid/dataEpoch 交给唯一采纳入口。
+    const requestClaims = readOptionalTokenContextClaims(requestIdentity?.token ?? tokenBefore ?? null);
+    this.hooks.onAttentionContextObserved?.(payload.data, {
+      apiBase: base,
+      serviceGeneration,
+      sid: requestClaims.sid,
+      dataEpoch: requestClaims.dataEpoch,
+    });
     return { data: payload.data, origin: { apiBase: base, serviceGeneration } };
   }
 
