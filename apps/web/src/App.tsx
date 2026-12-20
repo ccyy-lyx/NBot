@@ -4484,7 +4484,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
               attentionVisit={attentionVisit}
               attentionWarning={attentionWarning}
               attentionHistoryStatus={attentionHistoryStatus}
-              onViewAttentionSession={codeAttention.markSessionRead}
+              // 新版协议（已证数据代/权限代）停止向工作台传旧自动标读回调；仅无代旧兼容夹具保留旧入口。
+              onViewAttentionSession={attentionContext.dataEpoch || attentionContext.permissionGeneration
+                ? undefined
+                : codeAttention.markSessionRead}
               onOpenAttentionInbox={() => setCodeInboxOwner(user.id)}
               onRetryAttentionVisit={codeAttention.denied ? undefined : () => enterAttentionVisit(sid)}
               draftOpen={codeDraftOpen || !activeCodeSession}

@@ -1,7 +1,7 @@
 /** 主人收件箱与同账号设备对账。所有页面、标读和写入都绑定当前账号及服务器版本。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ErrorCode, type CodeAttentionEventDto, type CodeAttentionGroupDto, type CodeAttentionListDto } from '@nbot/shared';
-import { ApiClientError, getApiBaseUrl, type CodeAttentionSummary, type NBotApiClient } from '../lib/api';
+import { ApiClientError, getApiBaseUrl, isCanonicalPermissionGeneration, type CodeAttentionSummary, type NBotApiClient } from '../lib/api';
 import type { NotificationAttentionSnapshot } from '../lib/nativeBridge';
 import { readCodeAttentionChange, type WsListener, type WsStateListener } from '../lib/wsClient';
 import type { AttentionContextMetadata } from '../lib/wsClient';
@@ -35,18 +35,25 @@ type Snapshot = {
   denied: boolean;
   preparation: 'pending' | 'ready' | 'failed';
   visitWarning: { visitId: number; sessionId: string; message: string } | null;
+  /** 写回执丢失后只读核对仍未确认：保持原 busy 与提示，直到用户显式刷新核对。 */
+  unknownWrite: { id: string; action: string; message: string } | null;
 };
 
 const emptySnapshot: Snapshot = {
   summary: null, pages: null, groups: {}, loading: false, busy: null, error: null, denied: false,
-  preparation: 'pending', visitWarning: null,
+  preparation: 'pending', visitWarning: null, unknownWrite: null,
 };
 const listError = '暂时无法读取收件箱，请重试。';
 const staleCursorCode = 'ATTENTION_CURSOR_STALE';
+const unconfirmedWriteMessage = '操作结果未确认，请先刷新核对。';
+const confirmedWriteMessage = '操作结果已确认，页面已同步';
+const missingPermissionMaterialsMessage = '当前权限信息尚未就绪，请先刷新后再操作。';
 // 单次会话访问的分页请求有总上限，服务端异常游标不能造成无限循环。
 const maxSessionReadPages = 1000;
 const stale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === staleCursorCode;
 const epochStale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === 'ATTENTION_DATA_EPOCH_STALE';
+const permissionStale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === 'ATTENTION_PERMISSION_GENERATION_STALE';
+const unknownWriteResult = (error: unknown) => error instanceof ApiClientError && error.status === 0;
 const settled = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === ErrorCode.ALREADY_RESOLVED;
 const missing = (error: unknown) => error instanceof ApiClientError && error.status === 404;
 
@@ -182,7 +189,9 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     if (!identity || identity.generation !== authGeneration) return;
     const request = ++scope.request;
     const includePages = scope.open;
-    publish({ loading: includePages, error: scope.readWarning });
+    const retainedError = scope.readWarning ?? scope.snapshot.unknownWrite?.message ??
+      (scope.snapshot.error === confirmedWriteMessage ? confirmedWriteMessage : null);
+    publish({ loading: includePages, error: retainedError });
 
     try {
       // 计数和分区可能跨事务读到不同版本。重新对账一次，保证首屏来自同一版。
@@ -206,19 +215,23 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         scope.revision = revision;
         if (pages) {
           const [pending, recent, ignored] = pages;
-          publish({ summary, pages: { pending, recent, ignored }, groups: {}, loading: false, preparation: 'ready' });
+          publish({ summary, pages: { pending, recent, ignored }, groups: {}, loading: false, preparation: 'ready',
+            ...(scope.snapshot.unknownWrite ? { busy: null, unknownWrite: null, error: null } : {}) });
         } else {
-          publish({ summary, loading: false, preparation: 'ready' });
+          publish({ summary, loading: false, preparation: 'ready',
+            ...(scope.snapshot.unknownWrite ? { busy: null, unknownWrite: null, error: null } : {}) });
         }
         return;
       }
-      publish({ error: listError, loading: false, preparation: scope.snapshot.summary ? 'ready' : 'failed' });
+      publish({ error: scope.snapshot.unknownWrite?.message ?? listError, loading: false,
+        preparation: scope.snapshot.summary ? 'ready' : 'failed' });
     } catch (error) {
       if (signal.aborted || !api.isRequestIdentityCurrent(identity)) return;
       if (error instanceof ApiClientError && error.status === 403) {
         handleFailure(error, null);
       } else if (request === scope.request && scopeRef.current === scope) {
-        publish({ error: listError, loading: false, preparation: scope.snapshot.summary ? 'ready' : 'failed' });
+        publish({ error: scope.snapshot.unknownWrite?.message ?? listError, loading: false,
+          preparation: scope.snapshot.summary ? 'ready' : 'failed' });
       }
     }
   }, [api, ownerId, authGeneration, scope, publish, handleFailure, responseChangedContext]);
@@ -348,21 +361,85 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     }
   };
 
+  /** 写结果未知时只读核对原事项的当前权威状态；不借用计数当回执，也不产生任何业务写。 */
+  const verifyUnknownEventWrite = async (
+    id: string,
+    action: 'read' | 'ignore' | 'unignore',
+    verificationIdentity: RequestIdentity,
+    signal: AbortSignal,
+  ): Promise<'effective' | 'not_effective' | 'unknown'> => {
+    let sessionId: string | undefined;
+    const pages = scope.snapshot.pages;
+    if (pages) {
+      const rows = [
+        ...pages.pending.pending, ...pages.ignored.ignored,
+        ...pages.recent.recent.flatMap((group) => group.items),
+      ];
+      sessionId = rows.find((item) => item.id === id)?.sessionId;
+    }
+    const observed = new Map<string, CodeAttentionEventDto>();
+    const collect = (page: CodeAttentionListDto) => {
+      for (const item of page.pending ?? []) observed.set(item.id, item);
+      for (const item of page.ignored ?? []) observed.set(item.id, item);
+      for (const group of page.recent ?? []) for (const item of group.items ?? []) observed.set(item.id, item);
+    };
+    try {
+      for (const view of ['pending', 'ignored'] as const) {
+        let cursor: string | undefined;
+        const seen = new Set<string>();
+        for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
+          const page = await api.listCodeAttention({
+            view, limit: 100,
+            ...(sessionId ? { sessionId } : {}),
+            ...(cursor ? { cursor } : {}),
+          }, signal, verificationIdentity);
+          if (signal.aborted || !api.isRequestIdentityCurrent(verificationIdentity)) return 'unknown';
+          collect(page);
+          if (observed.has(id) || !page.nextCursor || seen.has(page.nextCursor)) break;
+          seen.add(page.nextCursor);
+          cursor = page.nextCursor;
+        }
+        if (observed.has(id)) break;
+      }
+    } catch {
+      return 'unknown';
+    }
+    const item = observed.get(id);
+    if (!item) return 'unknown';
+    if (action === 'read') return item.readAt ? 'effective' : 'not_effective';
+    if (action === 'ignore') return item.ignoredAt ? 'effective' : 'not_effective';
+    return item.ignoredAt ? 'not_effective' : 'effective';
+  };
+
   const update = async (change: { quiet: boolean } | { id: string; action: 'read' | 'ignore' | 'unignore' }) => {
     const signal = scope.controller.signal;
     const identity = api.captureRequestIdentity();
-    if (!ownerId || signal.aborted || scopeRef.current !== scope || scope.snapshot.busy || !identity || identity.generation !== authGeneration) return;
-    publish({ busy: 'quiet' in change ? 'quiet' : change.id, error: null });
+    if (!ownerId || signal.aborted || scopeRef.current !== scope || scope.snapshot.busy || scope.snapshot.unknownWrite ||
+        !identity || identity.generation !== authGeneration) return;
+    // 新版协议：点击时同步冻结已呈现的数据代与权限代；缺失任一材料时只读刷新，绝不回退旧写入口。
     const dataEpoch = scope.dataEpoch ?? contextRef.current?.dataEpoch ?? null;
+    const permissionGeneration = contextRef.current?.permissionGeneration ?? null;
+    const newProtocol = Boolean(dataEpoch);
+    if (newProtocol && !('quiet' in change) &&
+        (!isCanonicalPermissionGeneration(permissionGeneration) || !dataEpoch)) {
+      publish({ error: missingPermissionMaterialsMessage });
+      await refresh();
+      if (scopeRef.current === scope && !signal.aborted) publish({ error: missingPermissionMaterialsMessage });
+      return;
+    }
+    const busyLabel = 'quiet' in change ? 'quiet' : change.id;
+    publish({ busy: busyLabel, error: null });
+    let keepBusy = false;
     try {
       const summary = 'quiet' in change
         ? await api.patchCodeAttentionPreferences(change.quiet, signal, identity)
         : change.action === 'read'
-          // 已证数据代时走新版单条手动标读；无数据代的旧兼容上下文沿用旧入口。
-          ? dataEpoch
-            ? await api.markCodeAttentionEventRead(change.id, signal, identity)
+          ? newProtocol && isCanonicalPermissionGeneration(permissionGeneration)
+            ? await api.markCodeAttentionEventRead(change.id, signal, identity, permissionGeneration)
             : await api.patchCodeAttentionEvents('read', [change.id], signal, identity, dataEpoch)
-          : await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity, dataEpoch);
+          : newProtocol && isCanonicalPermissionGeneration(permissionGeneration)
+            ? await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity, dataEpoch, permissionGeneration)
+            : await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity, dataEpoch);
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
       if (responseChangedContext([summary])) return;
       const revision = BigInt(summary.revision);
@@ -370,10 +447,61 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       await refresh();
     } catch (error) {
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
-      if (stale(error) || epochStale(error) || settled(error) || missing(error)) await refresh();
-      else handleFailure(error, '未能保存收件箱设置，请重试。');
+      if (stale(error) || epochStale(error) || permissionStale(error) || settled(error) || missing(error)) {
+        // 409 旧数据代/旧权限代结束原意图：绝不自动续期或重放，只安全重取当前授权状态。
+        await refresh();
+        return;
+      }
+      if (unknownWriteResult(error)) {
+        // 写回执丢失：保留原事项/动作与 busy，先只读核对；确认生效才更新，否则明确未确认且不重试。
+        const verificationIdentity = api.captureRequestIdentity();
+        if (!verificationIdentity || verificationIdentity.generation !== authGeneration) {
+          keepBusy = true;
+          publish({ error: unconfirmedWriteMessage, unknownWrite: {
+            id: 'quiet' in change ? 'quiet' : change.id,
+            action: 'quiet' in change ? 'quiet' : change.action,
+            message: unconfirmedWriteMessage,
+          } });
+          return;
+        }
+        let outcome: 'effective' | 'not_effective' | 'unknown' = 'unknown';
+        if ('quiet' in change) {
+          try {
+            const authority = await api.getCodeAttentionCounts(signal, verificationIdentity);
+            if (signal.aborted || !api.isRequestIdentityCurrent(verificationIdentity)) return;
+            outcome = authority.quiet === change.quiet ? 'effective' : 'not_effective';
+          } catch {
+            outcome = 'unknown';
+          }
+        } else {
+          outcome = await verifyUnknownEventWrite(change.id, change.action, verificationIdentity, signal);
+        }
+        if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
+        if (outcome === 'effective') {
+          if ('quiet' in change) {
+            publish({ unknownWrite: null, error: confirmedWriteMessage });
+            await refresh();
+            if (scopeRef.current === scope && !signal.aborted) publish({ error: confirmedWriteMessage });
+          } else {
+            publish({ unknownWrite: null });
+            await refresh();
+            if (scopeRef.current === scope && !signal.aborted) publish({ error: confirmedWriteMessage });
+          }
+          return;
+        }
+        keepBusy = true;
+        publish({ error: unconfirmedWriteMessage, unknownWrite: {
+          id: 'quiet' in change ? 'quiet' : change.id,
+          action: 'quiet' in change ? 'quiet' : change.action,
+          message: unconfirmedWriteMessage,
+        } });
+        return;
+      }
+      handleFailure(error, '未能保存收件箱设置，请重试。');
     } finally {
-      if (!signal.aborted && api.isRequestIdentityCurrent(identity) && scopeRef.current === scope) publish({ busy: null });
+      if (!keepBusy && !signal.aborted && api.isRequestIdentityCurrent(identity) && scopeRef.current === scope) {
+        publish({ busy: null });
+      }
     }
   };
 
@@ -415,6 +543,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
 
   /** 工作台激活后先按冻结版本收集，再分批写入并核对未确认的结果。 */
   const markSessionRead = useCallback(async (visit: AttentionVisit) => {
+    // 新版协议上下文（数据代已证）一律禁用旧自动 PATCH /events action=read；自动标读/访问归 S22 新入口。
+    if (contextRef.current?.dataEpoch || scope.dataEpoch) return;
     if (scope.activatedVisit === visit.id) return;
     const signal = visit.controller.signal;
     const stopped = () => signal.aborted || scopeRef.current !== scope || scope.visit !== visit || !api.isRequestIdentityCurrent(visit.identity);

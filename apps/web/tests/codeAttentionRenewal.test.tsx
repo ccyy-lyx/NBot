@@ -42,8 +42,10 @@ const otherOwner: UserSummary = {
 const __idbStores: Record<string, Map<unknown, unknown>> = {
   meta: new Map(), sessions: new Map(), tombstones: new Map(),
 };
+let __idbRefreshTxFailure: 'abort_once' | 'abort_always' | 'hang_once' | null = null;
 function resetFakeIdb() {
   for (const store of Object.values(__idbStores)) store.clear();
+  __idbRefreshTxFailure = null;
 }
 function installFakeIdb() {
   const db = {
@@ -54,6 +56,22 @@ function installFakeIdb() {
     },
     close: () => undefined,
     transaction: (storeNames: string[], mode: string) => {
+      const isRefreshCommitTx = mode === 'readwrite' && storeNames.length === 3 &&
+        storeNames.includes('meta') && storeNames.includes('sessions') && storeNames.includes('tombstones');
+      if (isRefreshCommitTx && __idbRefreshTxFailure === 'hang_once') {
+        __idbRefreshTxFailure = null;
+        // 模拟单次 IndexedDB 事务超时挂起：回调永不完成，由生产 runAuthTx 3s 超时中止并有界重试。
+        const hung: Record<string, unknown> = {
+          oncomplete: null, onabort: null, onerror: null,
+          abort: () => undefined,
+          objectStore: () => ({
+            get: () => ({ result: undefined, error: null, onsuccess: null, onerror: null }),
+            put: () => ({ result: undefined, error: null, onsuccess: null, onerror: null }),
+            delete: () => ({ result: undefined, error: null, onsuccess: null, onerror: null }),
+          }),
+        };
+        return hung;
+      }
       const tx: {
         oncomplete: (() => void) | null; onabort: (() => void) | null; onerror: (() => void) | null;
       } = { oncomplete: null, onabort: null, onerror: null };
@@ -95,7 +113,7 @@ function installFakeIdb() {
         });
         return req;
       };
-      return Object.assign(tx, {
+      const result = Object.assign(tx, {
         abort: () => {
           if (!settled) {
             settled = true;
@@ -115,6 +133,16 @@ function installFakeIdb() {
           }),
         }),
       });
+      if (isRefreshCommitTx && (__idbRefreshTxFailure === 'abort_once' || __idbRefreshTxFailure === 'abort_always')) {
+        if (__idbRefreshTxFailure === 'abort_once') __idbRefreshTxFailure = null;
+        queueMicrotask(() => {
+          if (!settled) {
+            settled = true;
+            tx.onabort?.();
+          }
+        });
+      }
+      return result;
     },
   };
   vi.stubGlobal('indexedDB', {
@@ -167,7 +195,7 @@ function seedIdbSession(apiBase: string, session: {
 
 type RecordedRequest = {
   method: string; path: string; search: string; authorization: string | null;
-  body: Record<string, unknown> | null; at: number;
+  attentionProtocol: string | null; body: Record<string, unknown> | null; at: number;
 };
 type RefreshMode = 'ok' | 'revoked' | 'new-epoch' | 'http-500';
 
@@ -196,7 +224,7 @@ class FakeBackend {
   public ignored: CodeAttentionEventDto[] = [];
   public revision = 10n;
   public quiet = false;
-  public permissionGeneration: string | null = null;
+  public permissionGeneration: string | null = '1000001';
   public dataEpoch = EP_A;
   public refreshMode: RefreshMode = 'ok';
   public refreshGate: Promise<void> | null = null;
@@ -255,6 +283,17 @@ class FakeBackend {
       status, headers: { 'content-type': 'application/json' },
     });
   }
+  private checkPermissionGeneration(body: Record<string, unknown> | null): Response | null {
+    if (!body || !('permissionGeneration' in body)) return null;
+    const value = body.permissionGeneration;
+    if (typeof value !== 'string' || !/^(0|[1-9]\d{0,24})$/.test(value)) {
+      return this.fail(ErrorCode.VALIDATION_ERROR, 400, 'permissionGeneration malformed');
+    }
+    if (value !== this.permissionGeneration) {
+      return this.fail('ATTENTION_PERMISSION_GENERATION_STALE', 409, 'permission generation stale');
+    }
+    return null;
+  }
   public fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const raw = String(input);
     const url = new URL(raw, 'http://localhost');
@@ -267,7 +306,8 @@ class FakeBackend {
       try { body = JSON.parse(init.body) as Record<string, unknown>; } catch { body = null; }
     }
     const entry: RecordedRequest = {
-      method, path: url.pathname, search: url.search, authorization, body, at: Date.now(),
+      method, path: url.pathname, search: url.search, authorization,
+      attentionProtocol: headers.get('x-nbot-attention-protocol'), body, at: Date.now(),
     };
     if (init?.signal?.aborted) {
       throw new DOMException('The operation was aborted', 'AbortError');
@@ -345,6 +385,8 @@ class FakeBackend {
         return this.fail('ATTENTION_READ_CLIENT_UPGRADE', 422, 'legacy read');
       }
       if (action === 'ignore' || action === 'unignore') {
+        const permissionError = this.checkPermissionGeneration(body);
+        if (permissionError) return permissionError;
         if (typeof body?.dataEpoch === 'string' && body.dataEpoch !== this.dataEpoch) {
           return this.fail('ATTENTION_DATA_EPOCH_STALE', 409, 'data epoch stale');
         }
@@ -371,6 +413,9 @@ class FakeBackend {
       return this.fail(ErrorCode.VALIDATION_ERROR, 400);
     }
     if (/^\/api\/v1\/code\/attention\/events\/[^/]+\/read$/.test(url.pathname) && method === 'PATCH') {
+      if (body && 'dataEpoch' in body) return this.fail(ErrorCode.VALIDATION_ERROR, 400, 'read must not carry dataEpoch');
+      const permissionError = this.checkPermissionGeneration(body);
+      if (permissionError) return permissionError;
       const id = decodeURIComponent(url.pathname.split('/').at(-2) ?? '');
       this.pending = this.pending.map((item) => item.id === id && !item.readAt ? { ...item, readAt: occurredAt } : item);
       this.ignored = this.ignored.map((item) => item.id === id && !item.readAt ? { ...item, readAt: occurredAt } : item);
@@ -400,7 +445,7 @@ class FakeBackend {
 /* ------------------------------ 直接 API 客户端夹具 ------------------------------ */
 
 function createApiHarness(backend: FakeBackend, initial: {
-  sid?: string; dataEpoch?: string; loginInstanceId?: string; user?: UserSummary;
+  sid?: string; dataEpoch?: string; loginInstanceId?: string; user?: UserSummary; permissionGeneration?: string | null;
 } = {}) {
   const user = initial.user ?? owner;
   const sid = initial.sid ?? SID_A;
@@ -416,12 +461,19 @@ function createApiHarness(backend: FakeBackend, initial: {
     userId: user.id, role: user.role, sid, dataEpoch, credentialRevision: 1,
   };
   let refreshInstalls = 0;
+  let observedPermissionGeneration: string | null = initial.permissionGeneration ?? null;
   const revoked: string[] = [];
   const client = new NBotApiClient({
     getAccessToken: () => token,
     getRefreshToken: () => refreshToken,
     getSessionGeneration: () => generation,
     getCredentialOwnership: () => ownership,
+    getPermissionGeneration: () => observedPermissionGeneration,
+    onAttentionContextObserved: (data) => {
+      if (data && typeof data === 'object' && typeof (data as { permissionGeneration?: unknown }).permissionGeneration === 'string') {
+        observedPermissionGeneration = (data as { permissionGeneration: string }).permissionGeneration;
+      }
+    },
     onCredentialOwnershipInvalid: () => { token = null; ownership = null; },
     onTokensRefreshed: (envelope) => {
       if (!ownership || !envelope.origin || envelope.origin.loginInstanceId !== ownership.loginInstanceId) return 'stale';
@@ -441,6 +493,8 @@ function createApiHarness(backend: FakeBackend, initial: {
     get refreshInstalls() { return refreshInstalls; },
     revoked,
     expire() { backend.expireCurrent(); },
+    setPermissionGeneration(value: string | null) { observedPermissionGeneration = value; },
+    get permissionGeneration() { return observedPermissionGeneration; },
   };
 }
 
@@ -702,6 +756,7 @@ it('treats real AUTH_REVOKED as non-renewable both on the original 401 and on re
       backend2.requests.push({
         method: 'GET', path: url.pathname, search: url.search,
         authorization: new Headers(init?.headers).get('Authorization'), body: null, at: Date.now(),
+        attentionProtocol: new Headers(init?.headers).get('x-nbot-attention-protocol'),
       });
       return new Response(JSON.stringify({ ok: false, error: {
         code: ErrorCode.AUTH_REVOKED, message: 'revoked', userMessage: '账号已被停用或移除，已下线',
@@ -967,8 +1022,8 @@ it('hook renews once for counts/pages, pagination, manual read, ignore and unign
   await settleHarness();
   const ignoreWrites = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH');
   expect(ignoreWrites).toHaveLength(2);
-  expect(ignoreWrites[0]!.body).toEqual({ action: 'ignore', ids: [secondId], dataEpoch: EP_A });
-  expect(ignoreWrites[1]!.body).toEqual({ action: 'ignore', ids: [secondId], dataEpoch: EP_A });
+  expect(ignoreWrites[0]!.body).toEqual({ action: 'ignore', ids: [secondId], dataEpoch: EP_A, permissionGeneration: '1000001' });
+  expect(ignoreWrites[1]!.body).toEqual({ action: 'ignore', ids: [secondId], dataEpoch: EP_A, permissionGeneration: '1000001' });
   expect(backend.ignored.find((item) => item.id === secondId)?.ignoredAt).toBe(occurredAt);
 
   // 撤销忽略：同样携带原 dataEpoch 并遇 401 续期补送一次。
@@ -981,8 +1036,8 @@ it('hook renews once for counts/pages, pagination, manual read, ignore and unign
   const unignoreWrites = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')
     .filter((item) => item.body?.action === 'unignore');
   expect(unignoreWrites).toHaveLength(2);
-  expect(unignoreWrites[0]!.body).toEqual({ action: 'unignore', ids: [secondId], dataEpoch: EP_A });
-  expect(unignoreWrites[1]!.body).toEqual({ action: 'unignore', ids: [secondId], dataEpoch: EP_A });
+  expect(unignoreWrites[0]!.body).toEqual({ action: 'unignore', ids: [secondId], dataEpoch: EP_A, permissionGeneration: '1000001' });
+  expect(unignoreWrites[1]!.body).toEqual({ action: 'unignore', ids: [secondId], dataEpoch: EP_A, permissionGeneration: '1000001' });
   expect(backend.pending.find((item) => item.id === secondId)?.ignoredAt).toBeNull();
 
   // WS 4002 过期：旧连接停止旧令牌重连，同登录合并续期后按新令牌重建并重新确认。
@@ -1232,6 +1287,7 @@ it('hook treats 409 ATTENTION_DATA_EPOCH_STALE as no token refresh and zero busi
       backend.requests.push({
         method: 'PATCH', path: url.pathname, search: url.search, authorization: auth,
         body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>, at: Date.now(),
+        attentionProtocol: new Headers(init?.headers).get('x-nbot-attention-protocol'),
       });
       return new Response(JSON.stringify({ ok: false, error: {
         code: 'ATTENTION_DATA_EPOCH_STALE', message: 'stale', userMessage: '登录状态已过期，请重新打开页面或重新登录',
@@ -1271,3 +1327,337 @@ it('hook keeps WS auth expiry bounded when refresh fails and never retries old t
   expect(oldSocket.sent).toHaveLength(1);
   expectNoAutoAttentionWrites(backend);
 });
+
+/* ============================== 4. S25 第 24 轮：权限代冻结 / 新版入口 / 未知回执 / 落盘失败 ============================== */
+
+it('API client sends x-nbot-attention-protocol: 1 on initial and replayed list, counts and group GETs', async () => {
+  const backend = new FakeBackend();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend);
+  const firstIdentity = h.client.captureRequestIdentity()!;
+  backend.expireCurrent();
+  await h.client.getCodeAttentionCounts(undefined, firstIdentity);
+  backend.expireCurrent();
+  const secondIdentity = h.client.captureRequestIdentity()!;
+  await h.client.listCodeAttention({ view: 'pending' }, undefined, secondIdentity);
+  backend.expireCurrent();
+  const thirdIdentity = h.client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  await h.client.getCodeAttentionGroup(id, { revision: '10' }, undefined, thirdIdentity);
+  expect(backend.refreshCalls).toBe(3);
+  const attentionGets = backend.requests.filter((item) => item.method === 'GET' &&
+    (item.path === '/api/v1/code/attention/counts' || item.path === '/api/v1/code/attention' ||
+      item.path.startsWith('/api/v1/code/attention/groups/')));
+  expect(attentionGets).toHaveLength(6);
+  expect(attentionGets.every((item) => item.attentionProtocol === '1')).toBe(true);
+  const lists = attentionGets.filter((item) => item.path === '/api/v1/code/attention');
+  expect(lists[0]!.search).toBe(lists[1]!.search);
+  const groups = attentionGets.filter((item) => item.path.startsWith('/api/v1/code/attention/groups/'));
+  expect(groups[0]!.search).toBe(groups[1]!.search);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('API freezes permissionGeneration on replay and rejects locally when observed generation changed without swapping', async () => {
+  const backend = new FakeBackend();
+  backend.permissionGeneration = '1000001';
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend, { permissionGeneration: '1000001' });
+  const identity = h.client.captureRequestIdentity()!;
+  const id = backend.pending[0]!.id;
+  await expect(h.client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_A, '0100'))
+    .rejects.toMatchObject({ status: 400, code: ErrorCode.VALIDATION_ERROR });
+  expect(backend.requests).toHaveLength(0);
+  backend.holdRefresh();
+  const write = h.client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_A, '1000001');
+  await waitFor(() => expect(backend.refreshCalls).toBe(1));
+  h.setPermissionGeneration('1000002');
+  backend.releaseRefresh();
+  await expect(write).rejects.toMatchObject({ status: 409, code: 'ATTENTION_PERMISSION_GENERATION_STALE' });
+  expect(backend.refreshCalls).toBe(1);
+  expect(requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')).toHaveLength(1);
+  expect(backend.ignored).toHaveLength(0);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('API replays ignore and manual read with frozen permissionGeneration and read body without dataEpoch', async () => {
+  const backend = new FakeBackend();
+  backend.permissionGeneration = '1000001';
+  vi.spyOn(globalThis, 'fetch').mockImplementation(backend.fetch);
+  const h = createApiHarness(backend, { permissionGeneration: '1000001' });
+  const id = backend.pending[0]!.id;
+  const identity = h.client.captureRequestIdentity()!;
+  await h.client.patchCodeAttentionEvents('ignore', [id], undefined, identity, EP_A, '1000001');
+  expect(backend.refreshCalls).toBe(1);
+  const writes = requestsFor(backend, '/api/v1/code/attention/events', 'PATCH');
+  expect(writes).toHaveLength(2);
+  expect(writes[0]!.body).toEqual({ action: 'ignore', ids: [id], dataEpoch: EP_A, permissionGeneration: '1000001' });
+  expect(writes[1]!.body).toEqual({ action: 'ignore', ids: [id], dataEpoch: EP_A, permissionGeneration: '1000001' });
+  expect(backend.ignored.find((item) => item.id === id)?.ignoredAt).toBe(occurredAt);
+  h.expire();
+  const id2 = backend.pending[1]!.id;
+  const identity2 = h.client.captureRequestIdentity()!;
+  await h.client.markCodeAttentionEventRead(id2, undefined, identity2, '1000001');
+  expect(backend.refreshCalls).toBe(2);
+  const reads = backend.requests.filter((item) => item.path === `/api/v1/code/attention/events/${id2}/read`);
+  expect(reads).toHaveLength(2);
+  expect(reads[0]!.body).toEqual({ permissionGeneration: '1000001' });
+  expect(reads[1]!.body).toEqual({ permissionGeneration: '1000001' });
+  expect(reads.every((item) => !JSON.stringify(item.body).includes('dataEpoch'))).toBe(true);
+  expect(backend.pending.find((item) => item.id === id2)?.readAt).toBe(occurredAt);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('hook blocks new-protocol manual read and ignore when permissionGeneration is missing and never falls back to legacy endpoints', async () => {
+  const backend = new FakeBackend();
+  backend.permissionGeneration = null;
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  const firstId = backend.pending[0]!.id;
+  const secondId = backend.pending[1]!.id;
+  const since = backend.requests.length;
+  fireEvent.click(screen.getByRole('button', { name: `read-${firstId}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('当前权限信息尚未就绪'));
+  expect(backend.requests.slice(since).filter((item) => item.method === 'PATCH')).toHaveLength(0);
+  expect(backend.oldReadWrites).toBe(0);
+  await settleHarness();
+  const sinceIgnore = backend.requests.length;
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${secondId}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('当前权限信息尚未就绪'));
+  expect(backend.requests.slice(sinceIgnore).filter((item) => item.method === 'PATCH')).toHaveLength(0);
+  expect(backend.oldReadWrites).toBe(0);
+  expectNoAutoAttentionWrites(backend);
+  await settleHarness();
+  // 当前授权响应补齐权限代后可正常走新版单条入口。
+  backend.permissionGeneration = '1000001';
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+  await settleHarness();
+  fireEvent.click(screen.getByRole('button', { name: `read-${firstId}` }));
+  await waitFor(() => expect(screen.getByTestId(`row-${firstId}`)).toHaveTextContent('read'));
+  await settleHarness();
+  const reads = backend.requests.filter((item) => item.path === `/api/v1/code/attention/events/${firstId}/read`);
+  expect(reads).toHaveLength(1);
+  expect(reads[0]!.method).toBe('PATCH');
+  expect(reads[0]!.body).toEqual({ permissionGeneration: '1000001' });
+  expect(requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')).toHaveLength(0);
+  expect(backend.oldReadWrites).toBe(0);
+  expect(h.exposed.auth.user?.id).toBe(owner.id);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('hook treats 409 ATTENTION_PERMISSION_GENERATION_STALE as no refresh/replay, re-reads current generation, then succeeds same-gen', async () => {
+  const backend = new FakeBackend();
+  await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  const firstId = backend.pending[0]!.id;
+  const refreshBefore = backend.refreshCalls;
+  backend.permissionGeneration = '1000002';
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${firstId}` }));
+  await waitFor(() => expect(backend.requests.filter((item) => item.method === 'PATCH' &&
+    item.path === '/api/v1/code/attention/events')).toHaveLength(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 160)); });
+  await settleHarness();
+  expect(backend.refreshCalls).toBe(refreshBefore);
+  const firstWrites = backend.requests.filter((item) => item.method === 'PATCH' &&
+    item.path === '/api/v1/code/attention/events');
+  expect(firstWrites).toHaveLength(1);
+  expect(firstWrites[0]!.body).toEqual({ action: 'ignore', ids: [firstId], dataEpoch: EP_A, permissionGeneration: '1000001' });
+  expect(backend.ignored.find((item) => item.id === firstId)).toBeUndefined();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+  await settleHarness();
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${firstId}` }));
+  await waitFor(() => expect(screen.getByTestId(`row-${firstId}`)).toHaveTextContent('ignored'));
+  await settleHarness();
+  const writes = backend.requests.filter((item) => item.method === 'PATCH' &&
+    item.path === '/api/v1/code/attention/events');
+  expect(writes).toHaveLength(2);
+  expect(writes[1]!.body).toEqual({ action: 'ignore', ids: [firstId], dataEpoch: EP_A, permissionGeneration: '1000002' });
+  expect(backend.ignored.find((item) => item.id === firstId)?.ignoredAt).toBe(occurredAt);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('new-protocol hook disables legacy automatic markSessionRead with zero PATCH or visit writes', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  let visit: ReturnType<typeof h.exposed.attention.beginVisit> = null;
+  act(() => { visit = h.exposed.attention.beginVisit('99999999-9999-4999-8999-999999999999'); });
+  expect(visit).not.toBeNull();
+  await act(async () => { await h.exposed.attention.markSessionRead(visit!); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  expect(requestsFor(backend, '/api/v1/code/attention/events', 'PATCH')).toHaveLength(0);
+  expect(backend.oldReadWrites).toBe(0);
+  expect(backend.visitsRequests).toBe(0);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('unknown write result after server commit confirms via read-only check, updates page and sends zero second write', async () => {
+  const backend = new FakeBackend();
+  await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  const since = backend.requests.length;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      await originalFetch(input, init);
+      throw new TypeError('receipt lost after commit');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步'), { timeout: 5000 });
+  await settleHarness();
+  expect(patchCalls).toBe(1);
+  expect(backend.ignored.find((item) => item.id === id)?.ignoredAt).toBe(occurredAt);
+  expect(backend.requests.slice(since).some((item) => item.method === 'GET' &&
+    item.path === '/api/v1/code/attention')).toBe(true);
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('unknown write result before server commit stays unconfirmed, keeps busy, zero auto rewrite and clears only after explicit refresh', async () => {
+  const backend = new FakeBackend();
+  await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(backend.ignored).toHaveLength(0);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 250)); });
+  expect(patchCalls).toBe(1);
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(backend.ignored).toHaveLength(0);
+  expectNoAutoAttentionWrites(backend);
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 150)); });
+  await settleHarness();
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('unknown write result stays unconfirmed when read-only verification fails and keeps busy', async () => {
+  const backend = new FakeBackend();
+  await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      throw new TypeError('network down before send');
+    }
+    if (method === 'GET' && url.pathname === '/api/v1/code/attention') {
+      throw new TypeError('verification read also offline');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(patchCalls).toBe(1);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+  expect(patchCalls).toBe(1);
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(backend.ignored).toHaveLength(0);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('WS 4002 after HTTP refresh 200 with persistent IDB abort safely logs out with Chinese storage reason', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  backend.expireCurrent();
+  __idbRefreshTxFailure = 'abort_always';
+  const socketsBefore = FakeWebSocket.instances.length;
+  const refreshBefore = backend.refreshCalls;
+  const oldSocket = FakeWebSocket.instances.at(-1)!;
+  act(() => { oldSocket.serverClose(4002); });
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBefore + 1), { timeout: 5000 });
+  await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent('none'), { timeout: 5000 });
+  expect(h.exposed.auth.revokedReason).toContain('本地会话存储失败');
+  expect(h.exposed.auth.revokedReason).toContain('重新登录');
+  expect(FakeWebSocket.instances.length).toBe(socketsBefore);
+  expect(oldSocket.sent).toHaveLength(1);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+  expect(FakeWebSocket.instances.length).toBe(socketsBefore);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('WS 4002 after HTTP refresh 200 recovers online after one aborted IDB commit via bounded retry', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  backend.expireCurrent();
+  __idbRefreshTxFailure = 'abort_once';
+  const socketsBefore = FakeWebSocket.instances.length;
+  const refreshBefore = backend.refreshCalls;
+  const oldSocket = FakeWebSocket.instances.at(-1)!;
+  act(() => { oldSocket.serverClose(4002); });
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBefore + 1));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBe(socketsBefore + 1), { timeout: 5000 });
+  const newSocket = FakeWebSocket.instances.at(-1)!;
+  await waitFor(() => expect(newSocket.authFrames).toHaveLength(1), { timeout: 5000 });
+  expect(newSocket.authFrames[0]!.token).toBe(h.exposed.auth.accessToken);
+  expect(newSocket.authFrames[0]!.token).not.toBe(oldSocket.authFrames[0]!.token);
+  expect(newSocket.authFrames[0]).toMatchObject({ type: 'auth', attentionProtocol: 1 });
+  expect(screen.getByTestId('user')).toHaveTextContent(owner.id);
+  expect(h.exposed.auth.revokedReason).toBeNull();
+  expect(backend.refreshCalls).toBe(refreshBefore + 1);
+  expect(oldSocket.sent).toHaveLength(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('WS 4002 after HTTP refresh 200 recovers online after one timed-out IDB commit via bounded retry', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 90)); });
+  backend.expireCurrent();
+  __idbRefreshTxFailure = 'hang_once';
+  const socketsBefore = FakeWebSocket.instances.length;
+  const refreshBefore = backend.refreshCalls;
+  const oldSocket = FakeWebSocket.instances.at(-1)!;
+  act(() => { oldSocket.serverClose(4002); });
+  await waitFor(() => expect(backend.refreshCalls).toBe(refreshBefore + 1));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBe(socketsBefore + 1), { timeout: 8000 });
+  const newSocket = FakeWebSocket.instances.at(-1)!;
+  await waitFor(() => expect(newSocket.authFrames).toHaveLength(1), { timeout: 8000 });
+  expect(newSocket.authFrames[0]!.token).toBe(h.exposed.auth.accessToken);
+  expect(newSocket.authFrames[0]!.token).not.toBe(oldSocket.authFrames[0]!.token);
+  expect(screen.getByTestId('user')).toHaveTextContent(owner.id);
+  expect(h.exposed.auth.revokedReason).toBeNull();
+  expect(backend.refreshCalls).toBe(refreshBefore + 1);
+  expectNoAutoAttentionWrites(backend);
+}, 15000);

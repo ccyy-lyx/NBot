@@ -8,6 +8,8 @@ import { getApiBaseUrl } from './api';
 
 const HEARTBEAT_INTERVAL_MS = 25000;
 const PROBE_TIMEOUT_MS = 3000;
+/** 4002 触发续期后若实例仍存活且没有新连接接管，有界升级为明确下线，避免假在线永久离线。 */
+const AUTH_RENEWAL_RECOVERY_TIMEOUT_MS = 12000;
 
 export type WsListener = (event: WsEvent) => void;
 export type WsConnectionState = 'connecting' | 'online' | 'syncing' | 'offline';
@@ -114,7 +116,7 @@ export interface WsClientOptions {
   /** 可选注入自定义 WebSocket 构造器（供单元测试模拟） */
   WebSocketImpl?: typeof WebSocket;
   /** 访问令牌自然过期（服务端 4002）时触发同登录有界续期；未提供时停发不再用旧令牌重连。 */
-  onAuthExpired?: () => void;
+  onAuthExpired?: () => void | Promise<void>;
 }
 
 function buildWsUrl(apiBase = getApiBaseUrl()): string {
@@ -141,6 +143,7 @@ export class NBotWsClient {
   private disposed = false;
   private state: WsConnectionState = 'offline';
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private authRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private probeTimer: ReturnType<typeof setTimeout> | null = null;
   private probeNonce: string | null = null;
@@ -237,6 +240,19 @@ export class NBotWsClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+  }
+
+  private clearAuthRecoveryTimer(): void {
+    if (this.authRecoveryTimer !== null) {
+      clearTimeout(this.authRecoveryTimer);
+      this.authRecoveryTimer = null;
+    }
+  }
+
+  private failAuthRenewal(reason: string): void {
+    if (!this.isActive() || this.disposed) return;
+    this.dispose();
+    this.options.onRevoked(reason);
   }
 
   private bindGlobalListeners(): void {
@@ -446,8 +462,25 @@ export class NBotWsClient {
         this.clearReconnectTimer();
         this.clearHeartbeat();
         this.clearProbeTimer();
+        this.clearAuthRecoveryTimer();
         this.setState('offline');
-        this.options.onAuthExpired?.();
+        // 有界恢复：续期/落盘若长期没有新连接接管，明确下线回登录，不把页面留在看似已登录但 WS 永久离线状态。
+        this.authRecoveryTimer = setTimeout(() => {
+          this.authRecoveryTimer = null;
+          if (this.isActive() && this.authExpired && !this.socket) {
+            this.failAuthRenewal('登录续期未完成，请重新登录');
+          }
+        }, AUTH_RENEWAL_RECOVERY_TIMEOUT_MS);
+        try {
+          const pending = this.options.onAuthExpired?.();
+          if (pending && typeof (pending as Promise<void>).then === 'function') {
+            void (pending as Promise<void>).catch(() => {
+              this.failAuthRenewal('登录续期处理失败，请重新登录');
+            });
+          }
+        } catch {
+          this.failAuthRenewal('登录续期处理失败，请重新登录');
+        }
         return;
       }
       this.scheduleReconnect();
@@ -491,6 +524,7 @@ export class NBotWsClient {
     this.clearHeartbeat();
     this.clearProbeTimer();
     this.clearReconnectTimer();
+    this.clearAuthRecoveryTimer();
     this.unbindGlobalListeners();
     this.setState('offline');
     if (this.socket) {

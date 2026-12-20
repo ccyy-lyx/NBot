@@ -300,10 +300,25 @@ export interface ApiHooks {
   getCredentialOwnership?: () => CredentialOwnership | null;
   /** 凭据归属未知或失配时通知认证上下文清除旧归属，避免旧令牌被继续使用。 */
   onCredentialOwnershipInvalid?: () => void;
+  /** 显式写请求携带的权限代冻结值；仅用于客户端提示界面，权威核对在服务端事务内完成。 */
+  getPermissionGeneration?: () => string | null | undefined;
+  /** 响应成功携带权限代水位时同步给认证上下文，供续期补送前核对冻结代是否仍为当前值。 */
+  onAttentionContextObserved?: (data: unknown) => void;
   onTokensRefreshed?: (envelope: AuthRefreshEnvelope) => RefreshInstallResult | Promise<RefreshInstallResult>;
   onAuthRevoked?: (reason: string) => void;
   onForbidden?: (userMessage: string) => void;
 }
+
+/** 权限代只用规范十进制字符串逐字符比较，禁止前导零与兼容空白。 */
+export function isCanonicalPermissionGeneration(value: unknown): value is string {
+  return typeof value === 'string' && /^(0|[1-9]\d{0,24})$/.test(value);
+}
+
+/** 当前登录的续期结果已成功签发但本地持久化重试后仍失败：必须明确下线，不能假在线永久离线。 */
+export const REFRESH_STORAGE_FAILURE_REASON = '本地会话存储失败，无法保存登录续期，已安全退出，请重新登录';
+const ATTENTION_PROTOCOL_HEADER = 'x-nbot-attention-protocol';
+const ATTENTION_PROTOCOL_VALUE = '1';
+const ATTENTION_PERMISSION_GENERATION_STALE = 'ATTENTION_PERMISSION_GENERATION_STALE';
 
 const API_BASE_STORAGE_KEY = 'nbot.apiBaseUrl';
 const SERVICE_CHANGED_CODE = 'SERVICE_CHANGED';
@@ -390,13 +405,13 @@ export interface AuthRequestIdentity {
   credentialRevision: number;
 }
 
-export type RefreshInstallResult = 'installed' | 'reused' | 'stale' | 'revoked' | boolean | void;
+export type RefreshInstallResult = 'installed' | 'reused' | 'stale' | 'revoked' | 'storage_failed' | boolean | void;
 
 type SessionIdentity = { token: string; generation: number; apiBase: string; serviceGeneration: number };
 export type RequestIdentity = SessionIdentity;
 type RefreshOutcome =
   | { status: 'ok'; identity: SessionIdentity | null }
-  | { status: 'revoked' | 'failed' | 'stale' };
+  | { status: 'revoked' | 'failed' | 'stale' | 'storage_failed' };
 
 export function normalizeApiBase(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -817,8 +832,30 @@ export class NBotApiClient {
     return { headers: { Authorization: `Bearer ${identity.token}` } };
   }
 
+  /** 新版收件箱三路 GET 初发与续期补送都显式声明协议头；旧端标记下仍读当前权威视图。 */
+  private attentionReadOptions(identity?: SessionIdentity): RequestInit {
+    const base = this.requestIdentityOptions(identity);
+    const baseHeaders = (base as { headers?: Record<string, string> }).headers ?? {};
+    return { ...base, headers: { ...baseHeaders, [ATTENTION_PROTOCOL_HEADER]: ATTENTION_PROTOCOL_VALUE } };
+  }
+
+  /** 补送前核对原操作冻结的权限代是否仍是页面当前已证值；页面尚未观察到新代时交给服务端写门裁决。 */
+  private permissionGenerationStillMatches(frozen: string): boolean {
+    const read = this.hooks.getPermissionGeneration;
+    if (typeof read !== 'function') return false;
+    return read() === frozen;
+  }
+
+  private stalePermissionGenerationError(): ApiClientError {
+    return new ApiClientError(409, {
+      code: ATTENTION_PERMISSION_GENERATION_STALE,
+      message: 'Attention permission generation is stale',
+      userMessage: '当前权限已变化，请重新打开页面或重新登录',
+    });
+  }
+
   /** WS 鉴权自然过期（4002）时按当前会话身份触发一次合并续期，不携带业务请求。 */
-  public async refreshAccessToken(): Promise<'ok' | 'revoked' | 'failed' | 'stale'> {
+  public async refreshAccessToken(): Promise<'ok' | 'revoked' | 'failed' | 'stale' | 'storage_failed'> {
     const origin = this.captureRequestIdentity();
     if (!origin) return 'stale';
     const outcome = await this.tryRefreshOnce(origin, origin.apiBase, origin.serviceGeneration);
@@ -835,6 +872,7 @@ export class NBotApiClient {
       expectedOwnership?: CredentialOwnership | null;
       expectedOrigin?: AuthResponseOrigin | null;
       expectedQueueIdentity?: QueueRequestIdentity | null;
+      frozenPermissionGeneration?: string;
     } = {}
   ): Promise<{ data: T; origin: AuthResponseOrigin }> {
     const {
@@ -844,6 +882,7 @@ export class NBotApiClient {
       expectedOwnership = null,
       expectedOrigin = null,
       expectedQueueIdentity = null,
+      frozenPermissionGeneration,
       ...fetchInit
     } = init;
     const headers = new Headers(fetchInit.headers);
@@ -1013,6 +1052,11 @@ export class NBotApiClient {
         throw this.serviceChangedError();
       }
       if (replay && this.isOriginSessionCurrent(replay.identity)) {
+        // 续期补送前核对原冻结权限代；页面已观察到新代时立即拒绝，不偷偷替换为新代重发。
+        if (frozenPermissionGeneration !== undefined &&
+            !this.permissionGenerationStillMatches(frozenPermissionGeneration)) {
+          throw this.stalePermissionGenerationError();
+        }
         if (expectedQueueIdentity && !this.isQueueRequestIdentityCurrent(expectedQueueIdentity)) {
           throw this.isServiceScopeCurrent(base, serviceGeneration)
             ? this.authChangedError()
@@ -1033,6 +1077,8 @@ export class NBotApiClient {
     if (expectedQueueIdentity) {
       this.assertQueueRequestIdentityCurrent(expectedQueueIdentity);
     }
+    // 成功的收件箱/身份响应携带当前权限代水位，同步给认证上下文用于后续补送前核对。
+    this.hooks.onAttentionContextObserved?.(payload.data);
     return { data: payload.data, origin: { apiBase: base, serviceGeneration } };
   }
 
@@ -1077,9 +1123,12 @@ export class NBotApiClient {
     }
     const refreshStatus = await this.tryRefreshOnce(origin, base, serviceGeneration);
     if (refreshStatus.status === 'ok') return { identity: refreshStatus.identity };
-    // 刷新接口自身的 401 AUTH_REVOKED 已由内层请求触发下线；这里仅处理普通续期失败。
-    if (refreshStatus.status === 'failed' && this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
-      this.hooks.onAuthRevoked?.('登录状态已过期，请重新登录');
+    // 刷新接口自身的 401 AUTH_REVOKED 已由内层请求触发下线；本地落盘失败必须明确安全下线，普通续期失败沿用原提示。
+    if ((refreshStatus.status === 'failed' || refreshStatus.status === 'storage_failed') &&
+        this.isOriginSessionCurrent(origin, base, serviceGeneration)) {
+      this.hooks.onAuthRevoked?.(refreshStatus.status === 'storage_failed'
+        ? REFRESH_STORAGE_FAILURE_REASON
+        : '登录状态已过期，请重新登录');
     }
     return null;
   }
@@ -1135,6 +1184,9 @@ export class NBotApiClient {
           });
           if (installResult === 'revoked') {
             return { status: 'revoked' };
+          }
+          if (installResult === 'storage_failed') {
+            return { status: 'storage_failed' };
           }
           if (installResult === 'stale' || installResult === false) {
             return { status: 'stale' };
@@ -2082,11 +2134,15 @@ export class NBotApiClient {
     signal?: AbortSignal,
     identity?: RequestIdentity,
   ): Promise<CodeAttentionListDto> {
-    return this.request(`${attentionPath}${attentionQuery(query)}`, { signal, notifyForbidden: false, ...this.requestIdentityOptions(identity) });
+    return this.request(`${attentionPath}${attentionQuery(query)}`, {
+      signal, notifyForbidden: false, ...this.attentionReadOptions(identity),
+    });
   }
 
   public getCodeAttentionCounts(signal?: AbortSignal, identity?: RequestIdentity): Promise<CodeAttentionSummary> {
-    return this.request(`${attentionPath}/counts`, { signal, notifyForbidden: false, ...this.requestIdentityOptions(identity) });
+    return this.request(`${attentionPath}/counts`, {
+      signal, notifyForbidden: false, ...this.attentionReadOptions(identity),
+    });
   }
 
   public getCodeAttentionGroup(
@@ -2094,28 +2150,55 @@ export class NBotApiClient {
     identity?: RequestIdentity,
   ): Promise<CodeAttentionGroupDto> {
     return this.request(`${attentionPath}/groups/${encodeURIComponent(id)}${attentionQuery(query)}`, {
-      signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
+      signal, notifyForbidden: false, ...this.attentionReadOptions(identity),
     });
   }
 
   public patchCodeAttentionEvents(
     action: AttentionAction, ids: string[], signal?: AbortSignal,
     identity?: RequestIdentity, dataEpoch?: string | null,
+    permissionGeneration?: string | null,
   ): Promise<{ revision: string; changedIds: string[]; counts: CodeAttentionCountsDto }> {
-    const body = dataEpoch && dataEpoch.trim()
-      ? { action, ids, dataEpoch }
-      : { action, ids };
+    if (permissionGeneration !== undefined && permissionGeneration !== null &&
+        !isCanonicalPermissionGeneration(permissionGeneration)) {
+      return Promise.reject(new ApiClientError(400, {
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'permissionGeneration must be a canonical decimal string',
+        userMessage: '当前权限信息格式不正确，请刷新后重试',
+      }));
+    }
+    const hasPermissionGeneration = permissionGeneration !== undefined && permissionGeneration !== null;
+    const body = {
+      action, ids,
+      ...(dataEpoch && dataEpoch.trim() ? { dataEpoch } : {}),
+      ...(hasPermissionGeneration ? { permissionGeneration } : {}),
+    };
     return this.request(`${attentionPath}/events`, {
-      method: 'PATCH', body: JSON.stringify(body), signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
+      method: 'PATCH', body: JSON.stringify(body), signal, notifyForbidden: false,
+      ...this.requestIdentityOptions(identity),
+      ...(hasPermissionGeneration ? { frozenPermissionGeneration: permissionGeneration } : {}),
     });
   }
 
-  /** 新版单条手动标读：只走 /events/:id/read，不复用旧批量 read 入口。 */
+  /** 新版单条手动标读：只走 /events/:id/read，仅携可选权限代，不复用旧批量 read 入口也不传 dataEpoch。 */
   public markCodeAttentionEventRead(
     id: string, signal?: AbortSignal, identity?: RequestIdentity,
+    permissionGeneration?: string | null,
   ): Promise<{ revision: string; changedIds: string[]; counts: CodeAttentionCountsDto }> {
+    if (permissionGeneration !== undefined && permissionGeneration !== null &&
+        !isCanonicalPermissionGeneration(permissionGeneration)) {
+      return Promise.reject(new ApiClientError(400, {
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'permissionGeneration must be a canonical decimal string',
+        userMessage: '当前权限信息格式不正确，请刷新后重试',
+      }));
+    }
+    const hasPermissionGeneration = permissionGeneration !== undefined && permissionGeneration !== null;
     return this.request(`${attentionPath}/events/${encodeURIComponent(id)}/read`, {
-      method: 'PATCH', signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
+      method: 'PATCH',
+      ...(hasPermissionGeneration ? { body: JSON.stringify({ permissionGeneration }) } : {}),
+      signal, notifyForbidden: false, ...this.requestIdentityOptions(identity),
+      ...(hasPermissionGeneration ? { frozenPermissionGeneration: permissionGeneration } : {}),
     });
   }
 

@@ -24,8 +24,21 @@ const PG_STATEMENT_TIMEOUT_MS = 5_000;
 const PG_QUERY_TIMEOUT_MS = 6_000;
 const PG_CLOSE_TIMEOUT_MS = 3_000;
 const DEFAULT_LIST_LIMIT = 30;
+const RESOURCE_CLOSE_TIMEOUT_MS = 5_000;
+const CHROME_GRACEFUL_EXIT_WAIT_MS = 5_000;
+const JWT_PATTERN = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+const SENSITIVE_JSON_FIELD_PATTERN = /"(?:accessToken|refreshToken|password|token|authorization|Authorization)"\s*:\s*"([^"]+)"/g;
 
-type Frame = { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message: string } };
+/** 失败诊断/日志中的字符串统一抹掉 JWT 与双引号凭据字段；白名单外字段绝不写盘。 */
+function redactDiagnosticText(value: string): string {
+  return value
+    .replace(JWT_PATTERN, '[REDACTED]')
+    .replace(SENSITIVE_JSON_FIELD_PATTERN, (_match, captured: string) =>
+      captured === '[REDACTED]' ? `"token":"[REDACTED]"` : '"token":"[REDACTED]"')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+}
+
+type Frame = { id?: number; sessionId?: string; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message: string } };
 type AuthData = { user: { id: string; username?: string; displayName?: string; role: string }; accessToken: string; refreshToken: string };
 type AppBundle = {
   app: { listen: (options: { host: string; port: number }) => Promise<string> };
@@ -35,15 +48,27 @@ type AppBundle = {
 };
 type BrowserRequest = {
   method: string; path: string; search: string; bodyText: string | null; authTag: string | null;
+  attentionProtocol: string | null; dropped: string | null;
   status: number | null; errorCode: string | null; held: boolean; at: number;
+};
+type BrowserAttentionResponse = {
+  at: number; path: string; search: string; status: number; revision: string | null;
+  pendingCount: number | null; ignoredCount: number | null; leadPendingId: string | null;
+  dataEpoch: string | null; permissionGeneration: string | null; attentionProtocol: string | null;
 };
 type BrowserWsFrame = { type: string; at: number; sid?: string; dataEpoch?: string; permissionGeneration?: string; revision?: string; refetchAll?: boolean; affectedCount?: number };
 type BrowserState = {
   phase: string; requests: BrowserRequest[];
+  attentionResponses: BrowserAttentionResponse[];
   wsConnections: Array<{ at: number; url: string; socketIndex: number }>;
   wsAuth: Array<{ at: number; socketIndex: number; tokenTag: string | null; attentionProtocol: unknown }>;
   wsCloses: Array<{ at: number; code: number; reason: string; socketIndex: number }>;
   wsEvents: BrowserWsFrame[];
+  wsHold: boolean;
+  heldWs: Array<{ socketIndex: number; at: number; type: string; data: string; from: string }>;
+  releasedWs: Array<{ socketIndex: number; at: number; type: string; delivered: boolean; from: string }>;
+  wsRawFrames: Array<{ at: number; socketIndex: number; type: string }>;
+  failNextWrite: string | null;
   holds: Array<{ id: number; state: string; mode: string; method: string; pathIncludes: string; takenAt?: number; releasedAt?: number }>;
   holdSeq: number;
 };
@@ -395,37 +420,101 @@ async function removeAndVerifyTempRoot(tempRoot: string): Promise<{ name: string
   return { name: path.basename(tempRoot), removed, accessErrors, lastError };
 }
 
-async function stopOwnedChrome(proc: ChildProcess): Promise<{ pid: number | null; exited: boolean; code: number | null; signal: string | null }> {
+type TimedCloseResult = { ok: boolean; timedOut: boolean; error: string | null; durationMs: number };
+
+/** 独立限时执行某个关闭步骤；超时或异常只记录结果，绝不阻塞后续资源清理。 */
+async function runBoundedClose(
+  label: string, work: () => unknown, timeoutMs = RESOURCE_CLOSE_TIMEOUT_MS,
+): Promise<TimedCloseResult> {
+  const started = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  try {
+    const settled = Promise.resolve().then(work).then(
+      () => ({ kind: 'ok' as const }),
+      (error) => ({ kind: 'error' as const, error }),
+    );
+    const result = await Promise.race([
+      settled,
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        timer = setTimeout(() => { timedOut = true; resolve({ kind: 'timeout' }); }, timeoutMs);
+      }),
+    ]);
+    if (result.kind === 'timeout') {
+      return { ok: false, timedOut: true, error: `${label} close timed out after ${timeoutMs}ms`, durationMs: Date.now() - started };
+    }
+    if (result.kind === 'error') {
+      return {
+        ok: false, timedOut: false,
+        error: `${label} close failed: ${result.error instanceof Error ? result.error.message : String(result.error)}`,
+        durationMs: Date.now() - started,
+      };
+    }
+    return { ok: true, timedOut: false, error: null, durationMs: Date.now() - started };
+  } finally {
+    if (timer) clearTimeout(timer);
+    void timedOut;
+  }
+}
+
+async function stopOwnedChrome(proc: ChildProcess, gracefulWaitMs = CHROME_GRACEFUL_EXIT_WAIT_MS): Promise<{
+  pid: number | null; exited: boolean; code: number | null; signal: string | null;
+  forced: boolean; gracefulExited: boolean; gracefulWaitExpired: boolean; forcedSignal: string | null;
+}> {
   const pid = proc.pid ?? null;
-  if (proc.exitCode !== null || proc.signalCode !== null) {
-    return { pid, exited: true, code: proc.exitCode, signal: proc.signalCode };
+  const exitedNow = () => proc.exitCode !== null || proc.signalCode !== null;
+  let forced = false;
+  let gracefulWaitExpired = false;
+  if (!exitedNow()) {
+    const exited = once(proc, 'exit').then(() => true);
+    let natural = await Promise.race([exited, delay(gracefulWaitMs).then(() => false)]);
+    if (!natural && !exitedNow()) {
+      // 先给足 Browser.close 后的自然/优雅退出等待窗口，逾期才强制回收并如实标记 forced。
+      gracefulWaitExpired = true;
+      forced = true;
+      try { proc.kill(); } catch { /* ignore */ }
+      natural = await Promise.race([exited, delay(2_000).then(() => false)]);
+      if (!natural && !exitedNow()) {
+        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+        await Promise.race([exited, delay(2_000).then(() => false)]);
+      }
+    }
   }
-  const exited = once(proc, 'exit').then(() => true);
-  try { proc.kill(); } catch { /* ignore */ }
-  const result = await Promise.race([exited, delay(4_000).then(() => false)]);
-  if (!result) {
-    try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-    await Promise.race([exited, delay(2_000)]);
-  }
-  return { pid, exited: proc.exitCode !== null || proc.signalCode !== null, code: proc.exitCode, signal: proc.signalCode };
+  const exited = exitedNow();
+  const code = proc.exitCode;
+  const signal = proc.signalCode;
+  const gracefulExited = exited && !forced && code === 0 && signal === null;
+  return {
+    pid, exited, code, signal, forced, gracefulExited, gracefulWaitExpired,
+    forcedSignal: forced ? 'SIGTERM' : null,
+  };
 }
 
 async function finalizeBrowserCleanup(options: {
   adminUrl?: string; evidenceDir: string; protocol?: BrowserProtocol; chrome?: ChildProcess;
   tempRoot: string; scenarioDatabases: string[]; cleanupFailures: string[];
+  cleanupWarnings?: string[]; serviceClose?: Record<string, TimedCloseResult>;
+  injectedCloseStall?: string | null;
 }): Promise<Record<string, unknown>> {
-  const { adminUrl, evidenceDir, protocol, chrome, tempRoot, scenarioDatabases, cleanupFailures } = options;
+  const {
+    adminUrl, evidenceDir, protocol, chrome, tempRoot, scenarioDatabases, cleanupFailures,
+    cleanupWarnings = [], serviceClose = null, injectedCloseStall = null,
+  } = options;
+  let browserClose: TimedCloseResult | null = null;
   try {
     if (protocol) {
-      await protocol.send('Browser.close', {}, undefined, 5000).catch(() => undefined);
-      protocol.close();
+      browserClose = await runBoundedClose('browser.Browser.close',
+        () => protocol.send('Browser.close', {}, undefined, 3_000), 3_500);
+      if (!browserClose.ok) cleanupWarnings.push(browserClose.error ?? 'browser close warning');
+      try { protocol.close(); } catch { /* ignore */ }
     }
-  } catch (error) { cleanupFailures.push(`protocol close failed: ${String(error)}`); }
+  } catch (error) { cleanupWarnings.push(`protocol close warning: ${String(error)}`); }
   let chromeStop: Record<string, unknown> | null = null;
   if (chrome) {
     try {
       chromeStop = await stopOwnedChrome(chrome);
       if (!chromeStop.exited) cleanupFailures.push(`chrome still alive pid=${chrome.pid}`);
+      else if (chromeStop.forced) cleanupWarnings.push(`chrome forced after graceful wait pid=${chrome.pid} signal=${String(chromeStop.signal)}`);
     } catch (error) { cleanupFailures.push(`chrome stop failed: ${String(error)}`); }
   }
   const tempRootCleanup = await removeAndVerifyTempRoot(tempRoot);
@@ -459,7 +548,8 @@ async function finalizeBrowserCleanup(options: {
   const cleanupResult: Record<string, unknown> = {
     ok: cleanupFailures.length === 0, chrome: chromeStop, tempRoot: tempRootCleanup,
     databases: scenarioDatabases.map((name) => ({ name, removed: !databasesRemaining.includes(name) })),
-    failures: cleanupFailures, recordedAt: new Date().toISOString(),
+    serviceClose, browserClose, injectedCloseStall, warnings: cleanupWarnings, failures: cleanupFailures,
+    recordedAt: new Date().toISOString(),
   };
   try {
     await writeFile(path.join(evidenceDir, 'cleanup.json'), JSON.stringify(cleanupResult, null, 2), 'utf8');
@@ -519,14 +609,51 @@ const INJECTION = `(() => {
     } catch {}
     return null;
   };
+  const headerNamed = (headers, wanted) => {
+    try {
+      if (!headers) return null;
+      const target = wanted.toLowerCase();
+      if (typeof Headers !== 'undefined' && headers instanceof Headers) return headers.get(wanted);
+      if (Array.isArray(headers)) {
+        const found = headers.find((item) => Array.isArray(item) && String(item[0]).toLowerCase() === target);
+        return found ? String(found[1]) : null;
+      }
+      for (const key of Object.keys(headers)) if (key.toLowerCase() === target) return String(headers[key]);
+    } catch {}
+    return null;
+  };
   const params = new URLSearchParams(location.search);
   const state = {
     phase: params.get('phase') || 'default',
-    requests: [], wsConnections: [], wsAuth: [], wsCloses: [], wsEvents: [],
+    requests: [], attentionResponses: [], wsConnections: [], wsAuth: [], wsCloses: [], wsEvents: [],
+    wsHold: false, heldWs: [], releasedWs: [], wsRawFrames: [], failNextWrite: null,
     holds: [], holdSeq: 0,
   };
   window.__s25 = state;
   window.__s25Sockets = [];
+  window.__s25SetWsHold = (value) => { state.wsHold = Boolean(value); return state.wsHold; };
+  window.__s25FailNextWrite = (mode) => { state.failNextWrite = mode === 'after-commit' || mode === 'before-send' ? mode : null; return state.failNextWrite; };
+  window.__s25ReleaseHeldWs = () => {
+    state.wsHold = false;
+    const queued = state.heldWs.splice(0);
+    for (const item of queued) {
+      const socket = window.__s25Sockets[item.socketIndex];
+      const handler = typeof item.handler === 'function' ? item.handler : socket && socket.onmessage;
+      let delivered = false;
+      if (typeof handler === 'function') {
+        try { handler.call(socket, { data: item.data }); delivered = true; } catch {}
+      }
+      state.releasedWs.push({ socketIndex: item.socketIndex, at: now(), type: item.type, delivered, from: item.from });
+    }
+    return state.releasedWs.slice(-queued.length);
+  };
+  window.__s25InjectOldFrame = (socketIndex, frame) => {
+    const socket = window.__s25Sockets[socketIndex];
+    if (!socket) return false;
+    const data = JSON.stringify(frame);
+    socket.dispatchEvent(new MessageEvent('message', { data }));
+    return true;
+  };
   if (params.get('holdRefresh') === '1') {
     state.holds.push({ id: ++state.holdSeq, method: 'POST', pathIncludes: '/api/v1/auth/refresh', mode: 'before', state: 'armed' });
   }
@@ -560,6 +687,7 @@ const INJECTION = `(() => {
     const method = String(args[1]?.method || 'GET').toUpperCase();
     const parsed = new URL(raw, location.href);
     const authTag = tokenTag(headerAuth(args[1]?.headers));
+    const attentionProtocol = headerNamed(args[1]?.headers, 'x-nbot-attention-protocol');
     let bodyText = null;
     if (typeof args[1]?.body === 'string') {
       try {
@@ -572,14 +700,32 @@ const INJECTION = `(() => {
         } else { bodyText = String(args[1].body); }
       } catch { bodyText = String(args[1].body).replace(/("(?:password|accessToken|refreshToken)"\\s*:\\s*")[^"]*(")/g, '$1[REDACTED]$2'); }
     }
-    const entry = { method, path: parsed.pathname, search: parsed.search, bodyText, authTag,
-      status: null, errorCode: null, held: false, at: now() };
+    const entry = {
+      method, path: parsed.pathname, search: parsed.search, bodyText, authTag, attentionProtocol,
+      dropped: null, status: null, errorCode: null, held: false, at: now(),
+    };
     state.requests.push(entry);
+    const isAttentionGet = method === 'GET' && (
+      parsed.pathname === '/api/v1/code/attention' || parsed.pathname === '/api/v1/code/attention/counts' ||
+      parsed.pathname.startsWith('/api/v1/code/attention/groups/'));
     const recordResponse = (response) => {
       entry.status = response.status;
       try {
         response.clone().json().then((json) => {
           if (json && json.ok === false && json.error) entry.errorCode = json.error.code || null;
+          if (isAttentionGet) {
+            const data = json && json.ok === true && json.data && typeof json.data === 'object' ? json.data : null;
+            state.attentionResponses.push({
+              at: now(), path: parsed.pathname, search: parsed.search, status: response.status,
+              revision: data && typeof data.revision === 'string' ? data.revision : null,
+              pendingCount: data && data.counts && typeof data.counts.pendingCount === 'number' ? data.counts.pendingCount : null,
+              ignoredCount: data && data.counts && typeof data.counts.ignoredPendingCount === 'number' ? data.counts.ignoredPendingCount : null,
+              leadPendingId: data && Array.isArray(data.pending) && data.pending[0] && typeof data.pending[0].id === 'string' ? data.pending[0].id : null,
+              dataEpoch: data && typeof data.dataEpoch === 'string' ? data.dataEpoch : null,
+              permissionGeneration: data && typeof data.permissionGeneration === 'string' ? data.permissionGeneration : null,
+              attentionProtocol,
+            });
+          }
         }).catch(() => undefined);
       } catch {}
     };
@@ -601,8 +747,24 @@ const INJECTION = `(() => {
         };
       });
     }
+    const isAttentionWrite = method === 'PATCH' && (parsed.pathname === '/api/v1/code/attention/events' ||
+      (parsed.pathname.startsWith('/api/v1/code/attention/events/') && parsed.pathname.endsWith('/read')));
+    let failureMode = null;
+    if (isAttentionWrite && state.failNextWrite) {
+      failureMode = state.failNextWrite;
+      state.failNextWrite = null;
+      entry.dropped = failureMode;
+    }
+    if (failureMode === 'before-send') {
+      entry.errorCode = 'NETWORK_ERROR_BEFORE_SEND';
+      throw new TypeError('network down before send');
+    }
     const response = await originalFetch(...args);
     recordResponse(response);
+    if (failureMode === 'after-commit') {
+      entry.errorCode = 'RECEIPT_LOST_AFTER_COMMIT';
+      throw new TypeError('receipt lost after commit');
+    }
     return response;
   };
   const OriginalWebSocket = window.WebSocket;
@@ -612,6 +774,24 @@ const INJECTION = `(() => {
       const socketIndex = state.wsConnections.push({ at: now(), url: String(url), socketIndex: state.wsConnections.length }) - 1;
       this.__s25Index = socketIndex;
       window.__s25Sockets.push(this);
+      let messageHandler = null;
+      Object.defineProperty(this, 'onmessage', {
+        configurable: true,
+        get() { return messageHandler; },
+        set(fn) { messageHandler = fn; },
+      });
+      this.addEventListener('message', (event) => {
+        let type = '';
+        try { const parsed = JSON.parse(String(event.data)); type = String(parsed && parsed.type || ''); } catch {}
+        state.wsRawFrames.push({ at: now(), socketIndex, type });
+        if (state.wsHold) {
+          state.heldWs.push({ socketIndex, at: now(), type, data: String(event.data), handler: messageHandler, from: 'real-ws' });
+          return;
+        }
+        if (typeof messageHandler === 'function') {
+          try { messageHandler.call(this, event); } catch {}
+        }
+      });
       this.addEventListener('close', (event) => {
         state.wsCloses.push({ at: now(), code: event.code, reason: event.reason || '', socketIndex });
       });
@@ -803,6 +983,8 @@ function Harness() {
     loading: attention.loading,
     busy: attention.busy,
     error: attention.error,
+    unknownWrite: attention.unknownWrite?.message ?? null,
+    authStorageError: auth.authStorageError,
     pending: attention.pages?.pending.pending.map((item) => ({
       id: item.id, readAt: item.readAt, ignoredAt: item.ignoredAt,
     })) ?? [],
@@ -840,6 +1022,8 @@ function Harness() {
       read: (id: string) => attention.update({ id, action: 'read' }),
       ignore: (id: string) => attention.update({ id, action: 'ignore' }),
       unignore: (id: string) => attention.update({ id, action: 'unignore' }),
+      checkMe: () => auth.api.getMe().then((res: any) => ({ ok: true, userId: res?.user?.id ?? null }))
+        .catch((error: any) => ({ ok: false, status: error?.status ?? null, code: error?.code ?? null })),
     };
     api.__s25Ready = true;
   });
@@ -878,10 +1062,74 @@ createRoot(document.getElementById('root')!).render(
 const HARNESS_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>S25 harness</title></head>
 <body><div id="root"></div><script type="module" src="/__s25_harness.tsx"></script></body></html>`;
 
+/** 失败诊断仅回传白名单字段并脱敏；绝不读取/落盘原始会话状态、令牌、表达式或自由异常正文。 */
+const SAFE_FAILURE_DEBUG_EXPRESSION = `(function () {
+  function tag(value) {
+    if (!value) return null;
+    var token = String(value).replace(/^Bearer\\s+/i, '');
+    var hash = 2166136261;
+    for (var index = 0; index < token.length; index += 1) {
+      hash ^= token.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(16);
+  }
+  function safeText(value) {
+    if (typeof value !== 'string') return null;
+    return value.replace(/eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+/g, '[REDACTED]')
+      .replace(/("(?:accessToken|refreshToken|password|token|authorization)"\\s*:\\s*")[^"]*(")/gi, '$1[REDACTED]$2')
+      .replace(/Bearer\\s+[A-Za-z0-9._~+\\/-]+/gi, 'Bearer [REDACTED]').slice(0, 400);
+  }
+  var st = window.__s25State || null;
+  var s = window.__s25 || null;
+  var state = st ? {
+    user: st.user || null, role: st.role || null, sid: typeof st.sid === 'string' ? st.sid : null,
+    dataEpoch: typeof st.dataEpoch === 'string' ? st.dataEpoch : null,
+    permissionGeneration: typeof st.permissionGeneration === 'string' ? st.permissionGeneration : null,
+    loading: Boolean(st.loading), busy: typeof st.busy === 'string' ? safeText(st.busy) : null,
+    error: typeof st.error === 'string' ? safeText(st.error) : null,
+    unknownWrite: typeof st.unknownWrite === 'string' ? safeText(st.unknownWrite) : null,
+    revokedReason: typeof st.revokedReason === 'string' ? safeText(st.revokedReason) : null,
+    authStorageError: typeof st.authStorageError === 'string' ? safeText(st.authStorageError) : null,
+    counts: st.counts || null,
+    tokenTag: tag(st.accessToken),
+    pendingIds: Array.isArray(st.pending) ? st.pending.map(function (item) { return item && item.id; }) : [],
+    ignoredIds: Array.isArray(st.ignored) ? st.ignored.map(function (item) { return item && item.id; }) : []
+  } : null;
+  var browser = s ? {
+    phase: typeof s.phase === 'string' ? s.phase : null,
+    requests: (s.requests || []).slice(-80).map(function (r) {
+      return {
+        method: r.method, path: r.path, search: r.search, status: r.status, errorCode: r.errorCode,
+        authTag: r.authTag, attentionProtocol: r.attentionProtocol, dropped: r.dropped, held: r.held,
+        at: r.at, bodyText: safeText(r.bodyText)
+      };
+    }),
+    attentionResponses: (s.attentionResponses || []).slice(-30),
+    wsCloses: (s.wsCloses || []).slice(-20),
+    wsAuth: (s.wsAuth || []).slice(-20),
+    wsEvents: (s.wsEvents || []).slice(-30),
+    heldWs: (s.heldWs || []).slice(-20).map(function (item) {
+      return { socketIndex: item.socketIndex, at: item.at, type: item.type, from: item.from };
+    }),
+    releasedWs: (s.releasedWs || []).slice(-20)
+  } : null;
+  return JSON.stringify({
+    href: location.pathname, title: document.title,
+    bellLabel: (function () {
+      var el = document.querySelector('button[aria-label^="打开「需要你」"]');
+      return el ? el.getAttribute('aria-label') : null;
+    })(),
+    dialogPresent: Boolean(document.querySelector('dialog[aria-label="需要你"]')),
+    state: state, browser: browser
+  });
+})()`;
+
 /* ------------------------------ 主流程 ------------------------------ */
 
 type SessionInfo = {
   label: string; auth: AuthData; username: string; password: string; sid: string; dataEpoch: string;
+  userId: string; role: 'owner' | 'family'; tv: number;
 };
 
 async function main() {
@@ -893,6 +1141,9 @@ async function main() {
   const evidenceDir = await realpath(await mkdir(evidenceRoot, { recursive: true }).then(() => evidenceRoot));
   const scenarioDatabases: string[] = [];
   const cleanupFailures: string[] = [];
+  const cleanupWarnings: string[] = [];
+  const injectedCloseStall = process.env.NBOT_S25_STUCK_CLEANUP === 'vite' ? 'vite.close' : null;
+  const negativeFailureMode = process.env.NBOT_S25_NEGATIVE_FAILURE === '1';
   let tempRoot = '';
   let chromeDir = '';
   let chrome: ChildProcess | undefined;
@@ -901,6 +1152,7 @@ async function main() {
   let bundle: AppBundle | undefined;
   let worker: WebSocket | undefined;
   let workerClosed = false;
+  let workerHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let runError: unknown = null;
   let summary: Record<string, unknown> | null = null;
   let cleanupResult: Record<string, unknown> | null = null;
@@ -940,14 +1192,19 @@ async function main() {
       logger: false, enableBackupScheduler: false, workerGraceMs: 60,
     };
     bundle = await createApp(hubOptions);
+    // 收尾可能因服务关闭超时后立即 DROP DATABASE (FORCE)；挂上 pg Pool 错误监听避免空闲连接被终止时触发未处理 error 事件。
+    const bundlePool = ((bundle.dbContext as unknown as {
+      db?: { $client?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } };
+    }).db)?.$client;
+    if (bundlePool?.on) bundlePool.on('error', () => undefined);
     const hubUrl = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
-    const hubCall = async <T = unknown>(method: string, url: string, body?: object, token?: string) => {
+    const hubCallWithHeaders = async <T = unknown>(method: string, url: string, body?: object, token?: string, withProtocol = true) => {
       const response = await fetch(`${hubUrl}${url}`, {
         method,
         headers: {
           ...(body ? { 'content-type': 'application/json' } : {}),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
-          'x-nbot-attention-protocol': '1',
+          ...(withProtocol ? { 'x-nbot-attention-protocol': '1' } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
@@ -956,6 +1213,11 @@ async function main() {
       try { json = JSON.parse(text) as typeof json; } catch { /* keep raw status */ }
       return { status: response.status, json, text };
     };
+    const hubCall = <T = unknown>(method: string, url: string, body?: object, token?: string) =>
+      hubCallWithHeaders<T>(method, url, body, token, true);
+    // 旧客户端探针：真实无协议头的请求，用于建立旧端模式/旧检查点对照。
+    const hubCallNoProtocol = <T = unknown>(method: string, url: string, body?: object, token?: string) =>
+      hubCallWithHeaders<T>(method, url, body, token, false);
     const ownerPassword = `Test-Owner-${randomUUID()}`;
     const ownerUsername = `s25_owner_${randomUUID().slice(0, 8)}`;
     const setup = await hubCall<AuthData>('POST', '/api/v1/auth/setup-owner', {
@@ -977,11 +1239,17 @@ async function main() {
 
     const signToken = (session: SessionInfo, ttlSeconds: number): string => {
       const token = authModule.signAccessToken(
-        { sub: ownerId, role: 'owner', tv: tokenVersion, sid: session.sid, ep: session.dataEpoch }, jwtSecret, ttlSeconds,
+        { sub: session.userId, role: session.role, tv: session.tv, sid: session.sid, ep: session.dataEpoch }, jwtSecret, ttlSeconds,
       );
       const claims = decodeTokenClaims(token);
       check(claims.sid === session.sid && claims.ep === session.dataEpoch, '签名令牌声明与登录不匹配');
       return token;
+    };
+    const userTokenVersion = async (userId: string): Promise<number> => {
+      const [row] = await bundle!.dbContext.query<{ token_version: number }>(
+        'SELECT token_version FROM users WHERE id = $1::uuid', [userId]);
+      check(row, '缺少目标账号');
+      return Number(row.token_version);
     };
     const loginSession = async (label: string): Promise<SessionInfo> => {
       const res = await hubCall<AuthData>('POST', '/api/v1/auth/login', {
@@ -990,15 +1258,40 @@ async function main() {
       check(res.status === 200 && res.json.data, `登录 ${label} 失败: ${res.status}`);
       const claims = decodeTokenClaims(res.json.data.accessToken);
       check(claims.sid && claims.ep, `登录 ${label} 缺少 sid/ep`);
-      return { label, auth: res.json.data, username: ownerUsername, password: ownerPassword, sid: claims.sid, dataEpoch: claims.ep };
+      return {
+        label, auth: res.json.data, username: ownerUsername, password: ownerPassword, sid: claims.sid, dataEpoch: claims.ep,
+        userId: ownerId, role: 'owner', tv: tokenVersion,
+      };
     };
     const sessionA: SessionInfo = {
       label: 'A', auth: setupAuth, username: ownerUsername, password: ownerPassword, sid: setupClaims.sid, dataEpoch: setupClaims.ep!,
+      userId: ownerId, role: 'owner', tv: tokenVersion,
     };
     const sessionB = await loginSession('B');
     const sessionC = await loginSession('C');
     const sessionD = await loginSession('D');
     const sessionE = await loginSession('E');
+    const sessionRaceOwner = await loginSession('raceOwner');
+    const sessionApp = await loginSession('app-real');
+    // 家人账户走真实邀请与加入入口，用于真实主人↔家人双向换主体竞态。
+    const familyUsername = `s25_family_${randomUUID().slice(0, 8)}`;
+    const familyPassword = `Test-Family-${randomUUID()}`;
+    const invite = await hubCall<{ code: string }>('POST', '/api/v1/family/invites', { maxUses: 1 }, sessionA.auth.accessToken);
+    check((invite.status === 201 || invite.status === 200) && invite.json.data?.code, `创建家庭邀请失败: ${invite.status}`);
+    const joined = await hubCall<AuthData>('POST', '/api/v1/auth/join-invite', {
+      username: familyUsername, displayName: 'S25家人', password: familyPassword, inviteCode: invite.json.data!.code,
+    });
+    check((joined.status === 201 || joined.status === 200) && joined.json.data, `家人加入失败: ${joined.status} ${joined.text.slice(0, 160)}`);
+    const familyAuth = joined.json.data!;
+    const familyClaims = decodeTokenClaims(familyAuth.accessToken);
+    check(familyClaims.sid && familyClaims.ep, '家人登录缺少 sid/ep 声明');
+    const familyUserId = familyAuth.user.id;
+    const familySession: SessionInfo = {
+      label: 'F', auth: familyAuth, username: familyUsername, password: familyPassword, sid: familyClaims.sid,
+      dataEpoch: familyClaims.ep!, userId: familyUserId, role: 'family', tv: await userTokenVersion(familyUserId),
+    };
+    const familyDirectStatus = await hubCall('GET', '/api/v1/code/attention/counts', undefined, familyAuth.accessToken);
+    check(familyDirectStatus.status === 403, `家人直接读取主人收件箱应 403，实际 ${familyDirectStatus.status}`);
 
     /* ---------- Worker 替身：创建真实审批/提问事项 ---------- */
     const workerInstallId = randomUUID();
@@ -1010,17 +1303,34 @@ async function main() {
       });
       worker = socket;
       await once(socket, 'open');
+      const sendHeartbeat = () => {
+        if (workerClosed || socket.readyState !== WebSocket.OPEN) return;
+        try {
+          socket.send(JSON.stringify({
+            type: 'worker.heartbeat',
+            payload: { agents: { codex: { ready: true } }, lastHeartbeatAt: new Date().toISOString() },
+          }));
+        } catch { /* ignore */ }
+      };
+      const heartbeatTimer = setInterval(sendHeartbeat, 5_000);
+      heartbeatTimer.unref?.();
+      workerHeartbeatTimer = heartbeatTimer;
       socket.on('message', (raw) => {
         const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string };
         if (frame.reqId && frame.method && socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data: {} }));
         }
       });
-      socket.on('close', () => { if (!workerClosed) setTimeout(() => { void connectWorker().catch(() => undefined); }, 250); });
+      socket.on('close', () => {
+        clearInterval(heartbeatTimer);
+        if (workerHeartbeatTimer === heartbeatTimer) workerHeartbeatTimer = undefined;
+        if (!workerClosed) setTimeout(() => { void connectWorker().catch(() => undefined); }, 250);
+      });
       socket.send(JSON.stringify({
         type: 'worker.hello',
         payload: { installId: workerInstallId, nodeKey: 's25-worker', agents: { codex: { ready: true } }, dispatchProtocol: 1, receiptStoreId: workerReceiptStoreId },
       }));
+      sendHeartbeat();
     };
     await connectWorker();
     await until(() => bundle!.workerHub.isQueueDispatchReady(), Boolean, 'Worker 注册');
@@ -1119,6 +1429,10 @@ async function main() {
       },
     });
     await vite.listen();
+    if (injectedCloseStall === 'vite.close') {
+      // 收尾卡住负例：替换真实 vite.close 为永不完成，验证独立限时且不阻塞后续资源清理。
+      (vite as unknown as { close: () => Promise<void> }).close = () => new Promise<void>(() => undefined);
+    }
     const viteAddress = vite.httpServer?.address();
     check(viteAddress && typeof viteAddress !== 'string', '隔离 Web 未监听');
     const webUrl = `http://127.0.0.1:${viteAddress.port}`;
@@ -1133,15 +1447,27 @@ async function main() {
     await protocol.send('Page.enable', {}, browser);
     await protocol.send('Page.addScriptToEvaluateOnNewDocument', { source: INJECTION }, browser);
 
-    const evaluate = async <T>(expression: string): Promise<T> => {
-      const result = await protocol!.send<{ result: { value?: T }; exceptionDetails?: unknown }>(
-        'Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, browser,
-      );
-      check(!result.exceptionDetails, `浏览器脚本执行失败: ${expression.slice(0, 160)} ${JSON.stringify(result.exceptionDetails)}`);
+    // 失败诊断严禁回显表达式、登录参数或异常原文（旧实现曾把含运行时 JWT 的表达式与原始状态写入日志）。
+    const evaluateIn = async <T>(sessionId: string, expression: string, label = 'browser-eval'): Promise<T> => {
+      const result = await protocol!.send<{
+        result: { value?: T };
+        exceptionDetails?: { text?: unknown; lineNumber?: unknown; columnNumber?: unknown };
+      }>('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
+      if (result.exceptionDetails) {
+        const ex = result.exceptionDetails;
+        const safe = {
+          stage: label.slice(0, 80),
+          line: typeof ex.lineNumber === 'number' ? ex.lineNumber : null,
+          column: typeof ex.columnNumber === 'number' ? ex.columnNumber : null,
+          kind: typeof ex.text === 'string' ? redactDiagnosticText(ex.text).slice(0, 80) : 'exception',
+        };
+        throw new Error(`浏览器脚本执行失败: ${JSON.stringify(safe)}`);
+      }
       return result.result.value as T;
     };
-    const browserState = () => evaluate<BrowserState>('window.__s25');
-    const harnessState = () => evaluate<Record<string, any>>('window.__s25State || null');
+    const evaluate = <T>(expression: string, label?: string): Promise<T> => evaluateIn<T>(browser, expression, label);
+    const browserState = (sessionId = browser) => evaluateIn<BrowserState>(sessionId, 'window.__s25');
+    const harnessState = (sessionId = browser) => evaluateIn<Record<string, any>>(sessionId, 'window.__s25State || null');
     const screenshot = async (name: string) => {
       const image = await protocol!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, browser);
       await writeFile(path.join(evidenceDir, `${name}.png`), Buffer.from(image.data, 'base64'));
@@ -1159,11 +1485,11 @@ async function main() {
           let mod = '';
           try {
             const res = await fetch('/__s25_harness.tsx');
-            mod = res.status + ' ' + res.headers.get('content-type') + ' ' + (await res.text()).slice(0, 400);
-          } catch (e) { mod = 'fetch failed: ' + String(e); }
-          return JSON.stringify({ href: location.href, ready: Boolean(window.__s25Ready), body: document.body?.innerHTML?.slice(0, 500), mod });
-        })()`).catch((e) => `debug failed ${String(e)}`);
-        throw new Error(`${error instanceof Error ? error.message : String(error)} debug=${debug}`);
+            mod = res.status + ' ' + res.headers.get('content-type') + ' ' + (await res.text()).slice(0, 200);
+          } catch (e) { mod = 'fetch failed'; }
+          return JSON.stringify({ href: location.pathname, ready: Boolean(window.__s25Ready), bodyLength: document.body?.innerHTML?.length ?? 0, mod });
+        })()`).catch(() => 'debug unavailable');
+        throw new Error(`${redactDiagnosticText(error instanceof Error ? error.message : String(error))} debug=${redactDiagnosticText(debug)}`);
       }
     };
     const waitLoaded = (phase: string) => until(async () => {
@@ -1223,15 +1549,670 @@ async function main() {
       const held = state.holds.find((item) => item.state === 'taken')!;
       return { state, holdId: held.id };
     };
+    const permissionGenerationNow = async (): Promise<string> => {
+      const [row] = await bundle!.dbContext.query<{ permission_generation: string }>(
+        `SELECT (p.generation * 1000000 + u.token_version)::text AS permission_generation
+           FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1::uuid`, [ownerId]);
+      check(row?.permission_generation, '缺少权限控制行');
+      return row.permission_generation;
+    };
+    const attentionSnapshot = async (eventId: string) => {
+      const [row] = await bundle!.dbContext.query<Record<string, unknown>>(
+        `SELECT e.id::text AS event_id, e.read_at::text AS read_at, e.ignored_at::text AS ignored_at,
+                e.settled_at::text AS settled_at, e.data_epoch::text AS data_epoch,
+                (SELECT o.revision::text FROM code_attention_owner_state o WHERE o.owner_user_id = e.owner_user_id) AS owner_revision,
+                (SELECT o.quiet FROM code_attention_owner_state o WHERE o.owner_user_id = e.owner_user_id) AS owner_quiet,
+                (SELECT g.source_revision::text FROM code_attention_group_cache_meta g WHERE g.owner_user_id = e.owner_user_id) AS group_source_revision,
+                (SELECT g.generation::text FROM code_attention_group_cache_meta g WHERE g.owner_user_id = e.owner_user_id) AS group_generation
+           FROM code_attention_events e WHERE e.id = $1::uuid`, [eventId]);
+      check(row, '缺少目标事项');
+      return row;
+    };
+    const createIdleCodeSession = async (label: string): Promise<string> => {
+      const created = await hubCall<{ id: string }>('POST', '/api/v1/code/sessions', {
+        projectId: project.json.data!.id, agentId: 'codex', permissionMode: 'approval', runtimeKind: 'acp',
+      }, sessionA.auth.accessToken);
+      check((created.status === 201 || created.status === 200) && created.json.data?.id,
+        `创建归档用会话失败 ${label}: ${created.status} ${created.text.slice(0, 160)}`);
+      return created.json.data!.id;
+    };
+    // 真实产品归档入口：在独立牺牲会话上提交，推进主人账号权限代，同时保持目标会话与事项仍可见。
+    const archiveSacrificialSession = async (label: string): Promise<string> => {
+      const sacrificialId = await createIdleCodeSession(label);
+      const archived = await hubCall('POST', `/api/v1/code/sessions/${sacrificialId}/archive`, undefined, sessionA.auth.accessToken);
+      check(archived.status === 200, `归档牺牲会话失败 ${label}: ${archived.status} ${archived.text.slice(0, 200)}`);
+      return sacrificialId;
+    };
+    const openSessionPhase = async (phase: string, session: SessionInfo, ttlSeconds: number,
+      holdRefresh = false): Promise<string> => {
+      const token = signToken(session, ttlSeconds);
+      await openPhase(`${phase}-seed`, false);
+      const seeded = await evaluate<{ loginInstanceId: string }>(
+        `window.__s25SeedSession('', ${JSON.stringify({ ...session.auth, accessToken: token })}, 0)`,
+      );
+      check(seeded?.loginInstanceId, `预置会话失败 ${phase}`);
+      await openPhase(phase, holdRefresh);
+      return token;
+    };
+    const waitHarness = (predicate: (st: Record<string, any>, state: BrowserState) => boolean | Promise<boolean>,
+      label: string, timeout = 25_000) => until(async () => {
+      const state = await browserState();
+      const st = await harnessState();
+      if (!st || !state) return null;
+      return (await predicate(st, state)) ? { st, state } : null;
+    }, Boolean, label, timeout) as Promise<{ st: Record<string, any>; state: BrowserState }>;
+    const assertAttentionGetProtocol = (requests: BrowserRequest[], label: string) => {
+      const gets = requests.filter((item) => item.method === 'GET' &&
+        (item.path === '/api/v1/code/attention' || item.path === '/api/v1/code/attention/counts' ||
+          item.path.startsWith('/api/v1/code/attention/groups/')));
+      check(gets.length > 0, `${label}: 未观察到收件箱 GET`);
+      const missing = gets.filter((item) => item.attentionProtocol !== '1');
+      check(missing.length === 0, `${label}: 收件箱 GET 缺少 x-nbot-attention-protocol: 1: ${JSON.stringify(missing.map(summarizeRequest))}`);
+      return gets;
+    };
+    const summarizeRequest = (r: BrowserRequest) => ({
+      method: r.method, path: r.path, search: r.search, status: r.status, errorCode: r.errorCode,
+      authTag: r.authTag, attentionProtocol: r.attentionProtocol, dropped: r.dropped, held: r.held, at: r.at,
+      ...(r.method === 'PATCH' && r.path.startsWith('/api/v1/code/attention/') && r.bodyText
+        ? { bodyText: r.bodyText } : {}),
+    });
+    const assertNoAutoVisitRequests = (requests: BrowserRequest[], label: string) => {
+      const visits = requests.filter((item) => item.path.startsWith('/api/v1/code/attention/visits') ||
+        item.path.includes('/batches/accept') || item.path.includes('/k-chunks'));
+      check(visits.length === 0, `${label}: 出现自动访问/批次请求: ${JSON.stringify(visits.map(summarizeRequest))}`);
+    };
+    const domSnapshot = async (sessionId = browser) => evaluateIn<Record<string, unknown>>(sessionId, `(() => {
+      const text = (sel) => { const el = document.querySelector(sel); return el ? (el.textContent || '').trim().slice(0, 200) : null; };
+      const bell = document.querySelector('button[aria-label^="打开「需要你」"]');
+      const dialog = document.querySelector('dialog[aria-label="需要你"]');
+      return {
+        href: location.pathname + location.search, title: document.title,
+        bodyTextLength: (document.body && document.body.textContent || '').length,
+        bellLabel: bell ? bell.getAttribute('aria-label') : null,
+        dialogPresent: Boolean(dialog), dialogText: dialog ? (dialog.textContent || '').trim().slice(0, 240) : null,
+        userTestId: text('[data-testid="user"]'), countsTestId: text('[data-testid="counts"]'),
+        busyTestId: text('[data-testid="busy"]'), errorTestId: text('[data-testid="error"]'),
+        pendingRows: document.querySelectorAll('[data-testid^="row-"]').length,
+        pendingListText: text('[data-testid="pending-list"]'),
+        ignoredListText: text('[data-testid="ignored-list"]'),
+        readButtons: [...document.querySelectorAll('button')].filter((b) => (b.textContent || '').trim() === '标为已读').length,
+        approvalCommandVisible: Boolean(document.body && (document.body.textContent || '').includes('echo s25-renewal-0')),
+      };
+    })()`, 'dom-snapshot');
 
     const evidence: Record<string, any> = {
-      startedAt: new Date().toISOString(), database: database.name, ownerId, dataEpoch,
+      startedAt: new Date().toISOString(), database: database.name, ownerId, dataEpoch, familyUserId,
       eventIds: { readId, ignoreId, raceId, page2FirstId, allCount: allIds.length },
       phases: {}, db: {}, checks: [],
     };
     const recordCheck = (name: string, detail?: unknown) => {
       evidence.checks.push({ name, ok: true, ...(detail === undefined ? {} : { detail }) });
     };
+    const captureSessionScreenshot = async (sessionId: string, name: string) => {
+      const image = await protocol!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, sessionId);
+      await writeFile(path.join(evidenceDir, `${name}.png`), Buffer.from(image.data, 'base64'));
+    };
+    const dialogReadButtonCount = (sessionId: string) => evaluateIn<number>(sessionId, `(() => {
+      const dialog = document.querySelector('dialog[aria-label="需要你"]');
+      if (!dialog) return -1;
+      return [...dialog.querySelectorAll('button')].filter((b) => (b.textContent || '').trim() === '标为已读').length;
+    })()`, 'dialog-read-buttons');
+
+    /* ---------- S25 第 24 轮：同代 200 对照 + 真实归档权限代 409 不续期/零副作用 ---------- */
+    const runSameGenControl = async (id: string) => {
+      const shortToken = signToken(sessionA, 3);
+      await evaluate(`window.__s25UpdateSessionToken('', ${JSON.stringify(shortToken)})`);
+      await openPhase('perm-control', false);
+      const loaded = await waitLoaded('perm-control');
+      check(loaded, 'perm-control 首屏未加载');
+      const state0 = await browserState();
+      const frozen = String(loaded.permissionGeneration ?? '');
+      check(/^(0|[1-9]\d{0,24})$/.test(frozen), `同代对照缺少已证权限代: ${JSON.stringify(loaded)}`);
+      check((await permissionGenerationNow()) === frozen, '同代对照页面权限代与库不一致');
+      assertAttentionGetProtocol(state0.requests, 'perm-control');
+      check((await eventRow(id))?.ignored_at === null, '同代对照前置 ignored_at 应为空');
+      await evaluate(`window.__s25HoldNext({ method: 'POST', path: '/api/v1/auth/refresh' })`);
+      await waitTokenExpired(shortToken);
+      await evaluate(`(window.__s25Actions.ignore(${JSON.stringify(id)}), true)`);
+      await until(async () => {
+        const s = await browserState();
+        return s.requests.some((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events'
+          && item.status === 401 && item.authTag === tokenTag(shortToken));
+      }, Boolean, 'perm-control 旧写 401', 20_000);
+      const heldInfo = await waitRefreshEntry('perm-control');
+      await evaluate(`window.__s25ReleaseHold(${heldInfo.holdId})`);
+      await until(async () => {
+        const row = await eventRow(id);
+        const s = await browserState();
+        return Boolean(row?.ignored_at) && s.requests.some((item) => item.method === 'PATCH'
+          && item.path === '/api/v1/code/attention/events' && item.status === 200);
+      }, Boolean, 'perm-control 补送 200', 20_000);
+      await delay(200);
+      const state = await browserState();
+      const st = await harnessState();
+      const refreshList = refreshRequests(state.requests);
+      check(refreshList.length === 1 && refreshList[0]!.status === 200,
+        `同代对照续期次数错误: ${JSON.stringify(refreshList)}`);
+      assertProtocolRefresh(refreshList[0]!, sessionA.sid, dataEpoch);
+      const writes = state.requests.filter((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events');
+      const expectedBody = JSON.stringify({ action: 'ignore', ids: [id], dataEpoch, permissionGeneration: frozen });
+      check(writes.length === 2 && writes[0]!.status === 401 && writes[1]!.status === 200,
+        `同代对照补送应为 401→200: ${JSON.stringify(writes)}`);
+      check(writes[0]!.bodyText === expectedBody && writes[1]!.bodyText === expectedBody,
+        `同代对照补送未保留冻结权限代或正文: ${JSON.stringify(writes)}`);
+      check((await eventRow(id))?.ignored_at !== null, '同代对照 ignored_at 未落库');
+      check(String(st.permissionGeneration) === frozen, '同代对照权限代不应变化');
+      await assertZeroAutoVisits('perm-control');
+      evidence.phases.permControl = {
+        frozenPermissionGeneration: frozen, refreshRequests: refreshList, writes: writes.map(summarizeRequest),
+      };
+      recordCheck('same-generation-200-control');
+    };
+    const runPermissionConflict = async (phase: string, action: 'ignore' | 'unignore' | 'read', id: string) => {
+      const shortToken = signToken(sessionA, 3);
+      await evaluate(`window.__s25UpdateSessionToken('', ${JSON.stringify(shortToken)})`);
+      await openPhase(phase, false);
+      const loaded = await waitLoaded(phase);
+      check(loaded, `${phase} 首屏未加载`);
+      const initial = await browserState();
+      const frozen = String(loaded.permissionGeneration ?? '');
+      check(/^(0|[1-9]\d{0,24})$/.test(frozen), `${phase} 缺少已证权限代: ${JSON.stringify(loaded)}`);
+      check((await permissionGenerationNow()) === frozen, `${phase} 页面权限代与库不一致`);
+      assertAttentionGetProtocol(initial.requests, phase);
+      const frozenEvent = await eventRow(id);
+      check(frozenEvent, `${phase} 缺少目标事项`);
+      // WS 暂断：归档产生的新权限代帧先被拦住，页面仍只观察旧代。
+      await evaluate(`window.__s25SetWsHold(true)`);
+      await evaluate(`window.__s25HoldNext({ method: 'POST', path: '/api/v1/auth/refresh' })`);
+      await waitTokenExpired(shortToken);
+      await evaluate(`(window.__s25Actions.${action}(${JSON.stringify(id)}), true)`);
+      const isWriteReq = (item: BrowserRequest) => item.method === 'PATCH' &&
+        (action === 'read' ? item.path === `/api/v1/code/attention/events/${id}/read` : item.path === '/api/v1/code/attention/events');
+      await until(async () => {
+        const s = await browserState();
+        return s.requests.some((item) => isWriteReq(item) && item.status === 401 && item.authTag === tokenTag(shortToken));
+      }, Boolean, `${phase} 旧写 401`, 20_000);
+      const heldInfo = await waitRefreshEntry(phase);
+      // 真实产品归档入口推进权限代；WS 帧被拦住，页面尚未观察新代。
+      await archiveSacrificialSession(`${phase}-sacrifice`);
+      const advanced = await permissionGenerationNow();
+      check(advanced !== frozen, `${phase} 归档未推进权限代: ${advanced}`);
+      const postArchive = await attentionSnapshot(id);
+      await evaluate(`window.__s25ReleaseHold(${heldInfo.holdId})`);
+      await until(async () => {
+        const s = await browserState();
+        return s.requests.some((item) => isWriteReq(item) && item.status === 409
+          && item.errorCode === 'ATTENTION_PERMISSION_GENERATION_STALE');
+      }, Boolean, `${phase} 补送 409`, 25_000);
+      // 409 后只安全重取当前授权状态（GET），页面观察到新代并清 busy；不得自动追加续期。
+      await waitHarness((st, s) => String(st.permissionGeneration ?? '') === advanced && !st.busy &&
+        Boolean(st.counts) && s.attentionResponses.some((item) => item.permissionGeneration === advanced),
+      `${phase} 409 后观察新代`, 25_000);
+      await delay(200);
+      const state = await browserState();
+      const refreshList = refreshRequests(state.requests);
+      check(refreshList.length === 1 && refreshList[0]!.status === 200,
+        `${phase} 409 不应追加续期: ${JSON.stringify(refreshList)}`);
+      const writes = state.requests.filter(isWriteReq);
+      check(writes.length === 2 && writes[0]!.status === 401 && writes[1]!.status === 409,
+        `${phase} 应 401 后补送一次并收到 409: ${JSON.stringify(writes)}`);
+      const expectedBody = JSON.stringify(action === 'read'
+        ? { permissionGeneration: frozen }
+        : { action, ids: [id], dataEpoch, permissionGeneration: frozen });
+      check(writes[0]!.bodyText === expectedBody && writes[1]!.bodyText === expectedBody,
+        `${phase} 补送未保留冻结权限代或夹带其它字段: ${JSON.stringify(writes)}`);
+      assertNoLegacyRead(state.requests, phase);
+      const after409 = await attentionSnapshot(id);
+      check(JSON.stringify(after409) === JSON.stringify(postArchive),
+        `${phase} 409 不得改动目标事项/版本/投影: ${JSON.stringify({ postArchive, after409 })}`);
+      const afterEvent = await eventRow(id);
+      check(JSON.stringify(afterEvent) === JSON.stringify(frozenEvent), `${phase} 409 不得改动事项状态`);
+      check((await permissionGenerationNow()) === advanced, `${phase} 409 后权限代不应回退`);
+      await assertZeroAutoVisits(phase);
+      // 放行被拦住的 WS 帧后页面仍观察新代且稳定。
+      await evaluate(`window.__s25ReleaseHeldWs()`);
+      await waitHarness((st2) => String(st2.permissionGeneration ?? '') === advanced && Boolean(st2.counts) &&
+        !st2.loading, `${phase} 放行 WS 后稳定`, 20_000);
+      await delay(150);
+      const stateAfterWs = await browserState();
+      evidence.phases[phase] = {
+        frozenPermissionGeneration: frozen, advancedPermissionGeneration: advanced,
+        refreshRequests: refreshList, writes: writes.map(summarizeRequest), postArchive, after409,
+        releasedWs: stateAfterWs.releasedWs, wsRawFrames: stateAfterWs.wsRawFrames,
+        final: { permissionGeneration: (await harnessState()).permissionGeneration, counts: (await harnessState()).counts },
+      };
+      recordCheck(`${phase}-409-stale-zero-side-effect`);
+    };
+
+    /* ---------- S25 第 24 轮：未知回执两阶段（服务端已提交丢回执 / 写前断网） ---------- */
+    const runUnknownReceiptPhase = async () => {
+      const validToken = signToken(sessionA, 120);
+      await evaluate(`window.__s25UpdateSessionToken('', ${JSON.stringify(validToken)})`);
+      await openPhase('unknown-receipt', false);
+      await waitHarness((st) => st.loading === false && Boolean(st.counts) && st.pending.length > 0 && !st.busy,
+        'unknown-receipt 就绪');
+      const afterCommitId = allIds[6]!;
+      const beforeSendId = allIds[7]!;
+      check((await eventRow(afterCommitId))?.ignored_at === null, '丢回执前置 after-commit ignored_at 应为空');
+      check((await eventRow(beforeSendId))?.ignored_at === null, '丢回执前置 before-send ignored_at 应为空');
+      // 服务端已提交但回执丢失：只读核对确认生效，页面同步并提示已确认，不自动重写。
+      await evaluate(`window.__s25FailNextWrite('after-commit')`);
+      await evaluate(`(window.__s25Actions.ignore(${JSON.stringify(afterCommitId)}), true)`);
+      await waitHarness((st) => st.error === '操作结果已确认，页面已同步' && !st.busy && !st.unknownWrite &&
+        Boolean(st.counts) && !st.loading, 'after-commit 确认并同步', 25_000);
+      await delay(150);
+      const afterCommitState = await browserState();
+      const afterCommitWrites = afterCommitState.requests.filter((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events');
+      check(afterCommitWrites.length === 1 && afterCommitWrites[0]!.dropped === 'after-commit'
+        && afterCommitWrites[0]!.status === 200,
+      `after-commit 应只发送一次原写: ${JSON.stringify(afterCommitWrites)}`);
+      check((await eventRow(afterCommitId))?.ignored_at !== null, 'after-commit 已提交事项未生效');
+      check(!(await browserState()).requests.some((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events' && item.status === 200 && item.bodyText && item.at > afterCommitWrites[0]!.at),
+      'after-commit 不得自动重写');
+      await assertZeroAutoVisits('unknown-after-commit');
+      evidence.phases.unknownAfterCommit = {
+        eventId: afterCommitId, writes: afterCommitWrites.map(summarizeRequest),
+        state: { error: (await harnessState()).error, busy: (await harnessState()).busy },
+      };
+      recordCheck('unknown-receipt-after-commit-confirmed');
+      // 写前断网未执行：只读核对未生效 → 保持 busy 与未确认提示，不自动重写；显式刷新才清 busy。
+      await evaluate(`window.__s25FailNextWrite('before-send')`);
+      await evaluate(`(window.__s25Actions.ignore(${JSON.stringify(beforeSendId)}), true)`);
+      await waitHarness((st) => st.error === '操作结果未确认，请先刷新核对。' &&
+        st.unknownWrite === '操作结果未确认，请先刷新核对。' && st.busy === beforeSendId,
+      'before-send 未确认提示', 25_000);
+      await delay(150);
+      const beforeSendState = await browserState();
+      const beforeSendWrites = beforeSendState.requests.filter((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events');
+      check(beforeSendWrites.length === 2 && beforeSendWrites[1]!.dropped === 'before-send'
+        && beforeSendWrites[1]!.status === null,
+      `before-send 应只记录一次未送达原写: ${JSON.stringify(beforeSendWrites)}`);
+      check((await eventRow(beforeSendId))?.ignored_at === null, 'before-send 不应被服务端执行');
+      await evaluate(`window.__s25Actions.refresh()`);
+      await waitHarness((st) => !st.busy && !st.unknownWrite && !st.error && !st.loading && Boolean(st.counts),
+        'before-send 显式刷新清 busy', 20_000);
+      await delay(150);
+      const afterRefreshState = await browserState();
+      const allWrites = afterRefreshState.requests.filter((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events');
+      check(allWrites.length === 2, `显式刷新不得自动重写未知回执: ${JSON.stringify(allWrites)}`);
+      check((await eventRow(beforeSendId))?.ignored_at === null, '显式刷新后未确认写不应生效');
+      await assertZeroAutoVisits('unknown-before-send');
+      evidence.phases.unknownBeforeSend = {
+        eventId: beforeSendId, writes: allWrites.map(summarizeRequest),
+        state: { error: (await harnessState()).error, busy: (await harnessState()).busy },
+      };
+      recordCheck('unknown-receipt-before-send-explicit-refresh');
+    };
+
+    /* ---------- S25 第 24 轮：真实主人↔真实家人双向切换竞态 ---------- */
+    const runOwnerToFamilyRace = async () => {
+      const phase = 'raceOwnerToFamily';
+      const ownerSession = sessionRaceOwner;
+      const shortToken = signToken(ownerSession, 3);
+      const seedAuth: AuthData = { ...ownerSession.auth, accessToken: shortToken };
+      await openPhase(`${phase}-seed`, false);
+      await evaluate(`window.__s25SeedSession('', ${JSON.stringify(seedAuth)}, 0)`);
+      await openPhase(phase, false);
+      const loaded = await waitHarness((st, state) => st.loading === false && st.user === ownerId &&
+        st.role === 'owner' && Boolean(st.counts) && st.pending.length > 0 && !st.busy &&
+        state.wsConnections.length >= 1 && /^(0|[1-9]\d{0,24})$/.test(String(st.permissionGeneration ?? '')),
+      `${phase} 主人初始就绪`);
+      const beforeEvent = await eventRow(raceId);
+      const ownerSocketIndex = loaded.state.wsConnections.at(-1)!.socketIndex;
+      // 暂断主人 WS 并冻结原续期回执在途；同时制造一条真实新事项帧被拦住（页面未见到）。
+      await evaluate(`window.__s25SetWsHold(true)`);
+      await evaluate(`window.__s25HoldNext({ method: 'POST', path: '/api/v1/auth/refresh' })`);
+      await waitTokenExpired(shortToken);
+      await evaluate(`(window.__s25Actions.ignore(${JSON.stringify(raceId)}), true)`);
+      await until(async () => {
+        const s = await browserState();
+        return s.requests.some((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events'
+          && item.status === 401 && item.authTag === tokenTag(shortToken));
+      }, Boolean, `${phase} 旧写 401`, 20_000);
+      sendApproval(randomUUID(), 'echo s25-owner-held-frame');
+      const heldBeforeRelease = await until(async () => {
+        const held = (await browserState()).heldWs.filter((item) => item.type === 'code.attention.changed');
+        return held.length > 0 ? held.map((item) => ({
+          socketIndex: item.socketIndex, type: item.type, from: item.from, at: item.at,
+        })) : null;
+      }, Boolean, `${phase} 拦住旧主人帧`, 10_000) as Array<Record<string, unknown>>;
+      const heldInfo = await waitRefreshEntry(phase);
+      // 切换边界：换到真实家人账号（不同 user/role、新 loginInstanceId）。
+      await evaluate(`window.__s25Actions.loginAs(${JSON.stringify(familySession.auth)})`);
+      await waitHarness((st) => st.user === familyUserId && st.role === 'family' &&
+        st.accessToken === familySession.auth.accessToken, `${phase} 切换家人生效`, 15_000);
+      const afterSwitch = await browserState();
+      // 在切换边界向旧主人连接注入一条带当前版本的旧帧，随后放行旧连接帧与旧续期回执。
+      await evaluate(`window.__s25InjectOldFrame(${ownerSocketIndex}, ${JSON.stringify({
+        type: 'code.attention.changed',
+        payload: {
+          sid: ownerSession.sid, dataEpoch, permissionGeneration: String(loaded.st.permissionGeneration),
+          revision: String(loaded.st.revision ?? '0'), affectedIds: [raceId], refetchAll: false,
+        },
+      })})`);
+      await evaluate(`window.__s25ReleaseHeldWs()`);
+      await evaluate(`window.__s25ReleaseHold(${heldInfo.holdId})`);
+      await delay(600);
+      const state = await browserState();
+      const st = await harnessState();
+      const dom = await domSnapshot();
+      check(st.user === familyUserId && st.role === 'family', `${phase} 未保持家人身份`);
+      check(st.counts === null && st.pending.length === 0 && st.ignored.length === 0, `${phase} 旧主人数据进入家人页: ${JSON.stringify({ counts: st.counts, pending: st.pending.length })}`);
+      check(st.error === null && !st.loading && !st.busy, `${phase} 家人页不应出现主人收件箱状态`);
+      check(dom.countsTestId === 'none' && dom.pendingRows === 0, `${phase} 家人页 DOM 不应显示旧主人计数/行`);
+      const newWsEvents = state.wsEvents.slice(afterSwitch.wsEvents.length);
+      check(!newWsEvents.some((item) => item.type === 'code.attention.changed'),
+        `${phase} 旧主人连接帧进入家人页: ${JSON.stringify(newWsEvents)}`);
+      const familyTokenTag = tokenTag(familySession.auth.accessToken);
+      const familyAttentionRequests = state.requests.filter((item) => item.authTag === familyTokenTag &&
+        (item.path.startsWith('/api/v1/code/attention') || item.path.includes('/__s25')));
+      check(!familyAttentionRequests.some((item) => item.path.startsWith('/api/v1/code/attention')),
+        `${phase} 家人页不应拉取主人收件箱: ${JSON.stringify(familyAttentionRequests.map(summarizeRequest))}`);
+      const familyDenied = await hubCall('GET', '/api/v1/code/attention/counts', undefined, familySession.auth.accessToken);
+      check(familyDenied.status === 403, `${phase} 家人直接读取主人收件箱应 403: ${familyDenied.status}`);
+      check(JSON.stringify(await eventRow(raceId)) === JSON.stringify(beforeEvent),
+        `${phase} 旧主人写不得修改事项`);
+      await assertZeroAutoVisits(phase);
+      evidence.phases[phase] = {
+        ownerCountsBefore: loaded.st.counts,
+        heldWs: heldBeforeRelease,
+        releasedWs: state.releasedWs, injectedIntoOwnerSocket: ownerSocketIndex,
+        refreshAfterSwitch: state.requests.filter((item) => item.method === 'POST' && item.path === '/api/v1/auth/refresh').map(summarizeRequest),
+        newWsEvents, familyAttentionRequests: familyAttentionRequests.map(summarizeRequest),
+        familyDenied: { status: familyDenied.status, code: familyDenied.json.error?.code },
+        familyFinal: { user: st.user, role: st.role, counts: st.counts, pending: st.pending.length, error: st.error },
+        familyDom: dom,
+      };
+      recordCheck(`${phase}-zero-owner-leak`);
+    };
+    const runFamilyToOwnerRace = async () => {
+      const phase = 'raceFamilyToOwner';
+      const ownerSession = sessionApp;
+      const familyToken = signToken(familySession, 3);
+      await openPhase(`${phase}-seed`, false);
+      const seedAuth: AuthData = { ...familySession.auth, accessToken: familyToken };
+      await evaluate(`window.__s25SeedSession('', ${JSON.stringify(seedAuth)}, 0)`);
+      await openPhase(phase, false);
+      const loaded = await waitHarness((st, state) => st.user === familyUserId && st.role === 'family' &&
+        st.loading === false && state.wsConnections.length >= 1, `${phase} 家人页就绪`);
+      const familySocketIndex = loaded.state.wsConnections.at(-1)!.socketIndex;
+      // 挂起家人 getMe→refresh 原回执；注入一条旧家人连接帧并拦住。
+      await evaluate(`window.__s25SetWsHold(true)`);
+      await evaluate(`window.__s25HoldNext({ method: 'POST', path: '/api/v1/auth/refresh' })`);
+      await waitTokenExpired(familyToken);
+      await evaluate(`(window.__s25Actions.checkMe(), true)`);
+      await until(async () => {
+        const s = await browserState();
+        return s.requests.some((item) => item.method === 'GET' && item.path === '/api/v1/auth/me'
+          && item.status === 401 && item.authTag === tokenTag(familyToken));
+      }, Boolean, `${phase} 家人 getMe 401`, 20_000);
+      const heldInfo = await waitRefreshEntry(phase);
+      const injectedFrame = {
+        type: 'code.attention.changed',
+        payload: {
+          sid: familySession.sid, dataEpoch, permissionGeneration: String(await permissionGenerationNow()),
+          revision: '999999', affectedIds: [readId], refetchAll: true,
+        },
+      };
+      await evaluate(`window.__s25InjectOldFrame(${familySocketIndex}, ${JSON.stringify(injectedFrame)})`);
+      // 切换边界：换回真实主人登录；放行旧连接帧与旧续期回执。
+      await evaluate(`window.__s25Actions.loginAs(${JSON.stringify(ownerSession.auth)})`);
+      const ownerLoaded = await waitHarness((st) => st.user === ownerId && st.role === 'owner' &&
+        st.accessToken === ownerSession.auth.accessToken && st.loading === false && Boolean(st.counts) &&
+        st.pending.length > 0, `${phase} 切回主人并加载收件箱`, 25_000);
+      const ownerCountsBefore = ownerLoaded.st.counts;
+      await evaluate(`window.__s25ReleaseHeldWs()`);
+      await evaluate(`window.__s25ReleaseHold(${heldInfo.holdId})`);
+      await delay(700);
+      const stateAfterRelease = await browserState();
+      const stAfterRelease = await harnessState();
+      check(stAfterRelease.user === ownerId && stAfterRelease.role === 'owner' &&
+        stAfterRelease.accessToken === ownerSession.auth.accessToken,
+      `${phase} 旧家人续期覆盖了主人登录: ${JSON.stringify({ user: stAfterRelease.user, role: stAfterRelease.role })}`);
+      check(stAfterRelease.sid === ownerSession.sid, `${phase} 主人 sid 被旧回执改写`);
+      check(JSON.stringify(stAfterRelease.counts) === JSON.stringify(ownerCountsBefore),
+        `${phase} 旧家人帧污染主人计数: ${JSON.stringify({ ownerCountsBefore, now: stAfterRelease.counts })}`);
+      check(stateAfterRelease.releasedWs.some((item) => item.socketIndex === familySocketIndex),
+        `${phase} 未放行旧家人连接帧`);
+      check(!stateAfterRelease.wsEvents.some((item) => item.type === 'code.attention.changed'),
+        `${phase} 旧家人帧进入主人页: ${JSON.stringify(stateAfterRelease.wsEvents.slice(-4))}`);
+      // 主人获权后正常收帧并更新计数。
+      const ownerCountsBeforeNew = await hubCall<{ counts: { pendingCount: number } }>(
+        'GET', '/api/v1/code/attention/counts', undefined, ownerSession.auth.accessToken);
+      check(ownerCountsBeforeNew.status === 200 && ownerCountsBeforeNew.json.data,
+        `${phase} 读取主人计数失败: ${ownerCountsBeforeNew.status}`);
+      const pendingBefore = ownerCountsBeforeNew.json.data!.counts.pendingCount;
+      sendApproval(randomUUID(), 'echo s25-after-family-race');
+      await waitHarness((st, s) => st.counts?.pendingCount === pendingBefore + 1 &&
+        s.wsEvents.some((item) => item.type === 'code.attention.changed'), `${phase} 主人收帧并更新计数`, 20_000);
+      const liveCounts = await hubCall<{ revision: string; counts: { pendingCount: number } }>(
+        'GET', '/api/v1/code/attention/counts', undefined, ownerSession.auth.accessToken);
+      check(liveCounts.status === 200 && liveCounts.json.data?.counts.pendingCount === pendingBefore + 1,
+        `${phase} 服务端计数未按新审批推进`);
+      const stateAfterLive = await browserState();
+      check(stateAfterLive.wsEvents.some((item) => item.type === 'code.attention.changed' &&
+        item.revision === liveCounts.json.data!.revision),
+      `${phase} 主人页未收到真实新版本 WS 帧: ${JSON.stringify(stateAfterLive.wsEvents.slice(-4))}`);
+      await assertZeroAutoVisits(phase);
+      evidence.phases[phase] = {
+        familySocketIndex, releasedWs: stateAfterRelease.releasedWs,
+        refreshRequests: stateAfterRelease.requests.filter((item) => item.method === 'POST' && item.path === '/api/v1/auth/refresh').map(summarizeRequest),
+        ownerBefore: { user: ownerId, counts: ownerCountsBefore, sidTag: tokenTag(ownerSession.auth.accessToken) },
+        afterRelease: { user: stAfterRelease.user, role: stAfterRelease.role, counts: stAfterRelease.counts, error: stAfterRelease.error },
+        liveFrame: stateAfterLive.wsEvents.filter((item) => item.type === 'code.attention.changed').slice(-2),
+        liveRevision: liveCounts.json.data!.revision,
+      };
+      recordCheck(`${phase}-owner-recovers-after-old-family-frames`);
+    };
+
+    /* ---------- S25 第 24 轮：旧端探针/旧检查点 + 新版本对照 + 真实 App 挂载标读 ---------- */
+    const runRealAppPhase = async () => {
+      const appSession = sessionApp;
+      // 1) 真实旧端探针：无协议头旧批量 read 固定 422 并登记 legacy_mode。
+      const legacyProbe = await hubCallNoProtocol<{ code?: string }>('PATCH', '/api/v1/code/attention/events',
+        { action: 'read', ids: [raceId] }, appSession.auth.accessToken);
+      check(legacyProbe.status === 422 && legacyProbe.json.error?.code === 'ATTENTION_READ_CLIENT_UPGRADE',
+        `旧端 read 探针应 422: ${legacyProbe.status} ${legacyProbe.text.slice(0, 200)}`);
+      const [legacyRow] = await bundle!.dbContext.query<{ legacy_mode: boolean }>(
+        `SELECT legacy_mode FROM code_attention_legacy_checkpoints
+          WHERE owner_user_id = $1::uuid AND data_epoch = (SELECT data_epoch FROM backup_restore_data_epoch WHERE singleton)`,
+        [ownerId]);
+      check(legacyRow?.legacy_mode === true, `旧端探针未登记 legacy_mode: ${JSON.stringify(legacyRow)}`);
+      // 2) 旧端无头 GET 建检查点 R0 并记录旧计数。
+      const legacyCounts0 = await hubCallNoProtocol<{ revision: string; counts: { pendingCount: number; unreadCount: number; ignoredPendingCount: number } }>(
+        'GET', '/api/v1/code/attention/counts', undefined, appSession.auth.accessToken);
+      check(legacyCounts0.status === 200 && legacyCounts0.json.data,
+        `旧端检查点计数失败: ${legacyCounts0.status} ${legacyCounts0.text.slice(0, 200)}`);
+      const R0 = legacyCounts0.json.data!.revision;
+      const legacyCountsSnapshot = legacyCounts0.json.data!.counts;
+      const legacyList0 = await hubCallNoProtocol<{ revision: string; counts: { pendingCount: number }; pending: Array<{ id: string }> }>(
+        'GET', `/api/v1/code/attention?view=pending&limit=${DEFAULT_LIST_LIMIT}`, undefined, appSession.auth.accessToken);
+      check(legacyList0.status === 200 && legacyList0.json.data?.revision === R0 &&
+        JSON.stringify(legacyList0.json.data.counts) === JSON.stringify(legacyCountsSnapshot),
+      `旧端检查点首屏与计数不一致: ${JSON.stringify({ listRevision: legacyList0.json.data?.revision, R0 })}`);
+      // 3) 制造 R1 新版本（新审批事项），窗口内旧端无头 GET 仍读检查点 R0/旧计数。
+      const newCommand = 'echo s25-app-authority-current';
+      sendApproval(randomUUID(), newCommand);
+      const newEventId = await until(async () => {
+        const [row] = await bundle!.dbContext.query<{ id: string }>(
+          `SELECT e.id::text AS id FROM code_attention_events e
+             JOIN code_approvals a ON a.id = e.source_id
+            WHERE e.owner_user_id = $1::uuid AND a.command_text = $2
+            ORDER BY e.occurred_at DESC LIMIT 1`, [ownerId, newCommand]);
+        return row?.id ?? null;
+      }, Boolean, '真实 App 新版本事项落库', 10_000) as string;
+      const legacyCounts1 = await hubCallNoProtocol<{ revision: string; counts: { pendingCount: number } }>(
+        'GET', '/api/v1/code/attention/counts', undefined, appSession.auth.accessToken);
+      const legacyList1 = await hubCallNoProtocol<{ revision: string; counts: { pendingCount: number }; pending: Array<{ id: string }> }>(
+        'GET', `/api/v1/code/attention?view=pending&limit=${DEFAULT_LIST_LIMIT}`, undefined, appSession.auth.accessToken);
+      check(legacyCounts1.status === 200 && legacyCounts1.json.data?.revision === R0 && legacyCounts1.json.data.counts.pendingCount === legacyCountsSnapshot.pendingCount,
+        `旧端检查点窗口内计数应仍为 R0/旧计数: ${JSON.stringify({ R0, revision: legacyCounts1.json.data?.revision, counts: legacyCounts1.json.data?.counts })}`);
+      check(legacyList1.status === 200 && legacyList1.json.data?.revision === R0 &&
+        !legacyList1.json.data.pending.some((item) => item.id === newEventId),
+      `旧端检查点列表仍应为 R0 且不含新事项: ${JSON.stringify({ R0, revision: legacyList1.json.data?.revision })}`);
+      // 4) 对照：新版带协议头 Node GET 读当前权威视图 R1（不被旧端检查点/legacy 模式影响）。
+      const currentCounts = await hubCall<{ revision: string; counts: { pendingCount: number; unreadCount: number; ignoredPendingCount: number }; dataEpoch?: string; permissionGeneration?: string }>(
+        'GET', '/api/v1/code/attention/counts', undefined, appSession.auth.accessToken);
+      const currentList = await hubCall<{ revision: string; counts: { pendingCount: number }; pending: Array<{ id: string }> }>(
+        'GET', `/api/v1/code/attention?view=pending&limit=${DEFAULT_LIST_LIMIT}`, undefined, appSession.auth.accessToken);
+      check(currentCounts.status === 200 && currentCounts.json.data && currentList.status === 200 && currentList.json.data,
+        `新版带头对照 GET 失败: ${currentCounts.status}/${currentList.status}`);
+      const R1 = currentCounts.json.data!.revision;
+      check(BigInt(R1) > BigInt(R0), `新版对照版本未推进: R0=${R0} R1=${R1}`);
+      check(currentList.json.data!.revision === R1 && currentList.json.data.pending[0]?.id === newEventId,
+        `新版对照列表首项应为新事项 R1: ${JSON.stringify({ R1, listRevision: currentList.json.data!.revision, lead: currentList.json.data!.pending[0]?.id })}`);
+      // 5) 新 browser context 预置真实登录后导航真实 /code App。
+      const appContext = await protocol!.send<{ browserContextId: string }>('Target.createBrowserContext', {});
+      const appTarget = await protocol!.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', browserContextId: appContext.browserContextId });
+      const appAttach = await protocol!.send<{ sessionId: string }>('Target.attachToTarget', { targetId: appTarget.targetId, flatten: true });
+      const appBrowser = appAttach.sessionId;
+      try {
+        await protocol!.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, appBrowser);
+        await protocol!.send('Runtime.enable', {}, appBrowser);
+        await protocol!.send('Page.enable', {}, appBrowser);
+        await protocol!.send('Page.addScriptToEvaluateOnNewDocument', { source: INJECTION }, appBrowser);
+        await protocol!.send('Page.navigate', { url: `${webUrl}/__s25.html?phase=app-seed` }, appBrowser);
+        await until(async () => {
+          try { return await evaluateIn<boolean>(appBrowser, 'typeof window.__s25SeedSession === "function"'); } catch { return false; }
+        }, Boolean, '真实 App 预置助手加载', 20_000);
+        await evaluateIn(appBrowser, `window.__s25SeedSession('', ${JSON.stringify(appSession.auth)}, 0)`);
+        await protocol!.send('Page.navigate', { url: `${webUrl}/code` }, appBrowser);
+        await until(async () => {
+          const snap = await domSnapshot(appBrowser);
+          return Boolean(snap.bellLabel && String(snap.bellLabel).startsWith('打开「需要你」') && snap.approvalCommandVisible === true);
+        }, Boolean, '真实 App 首屏铃铛与审批卡', 40_000);
+        const appInitial = await browserState(appBrowser);
+        const appInitialDom = await domSnapshot(appBrowser);
+        assertAttentionGetProtocol(appInitial.requests, 'real-app-initial');
+        check(appInitial.attentionResponses.some((item) => item.status === 200 && item.revision === R1 &&
+          item.pendingCount === currentCounts.json.data!.counts.pendingCount && item.attentionProtocol === '1'),
+        `真实 App 首屏 GET 未观察到 R1/当前计数: ${JSON.stringify(appInitial.attentionResponses)}`);
+        assertNoLegacyRead(appInitial.requests, 'real-app-initial');
+        assertNoAutoVisitRequests(appInitial.requests, 'real-app-initial');
+        await assertZeroAutoVisits('real-app-before-read');
+        await captureSessionScreenshot(appBrowser, 'real-app-workbench');
+        // 打开真实「需要你」弹窗，断言窗口内有待处理行且三类列表响应带当前版本/计数/新 lead id。
+        await evaluateIn(appBrowser, `document.querySelector('button[aria-label^="打开「需要你」"]').click()`);
+        await until(async () => {
+          const count = await dialogReadButtonCount(appBrowser);
+          return count > 0;
+        }, Boolean, '真实 App 收件箱弹窗与待处理标读按钮', 15_000);
+        const appDialog = await browserState(appBrowser);
+        const dialogDom = await domSnapshot(appBrowser);
+        const dialogButtonsBefore = await dialogReadButtonCount(appBrowser);
+        assertAttentionGetProtocol(appDialog.requests, 'real-app-dialog');
+        check(appDialog.attentionResponses.some((item) => item.status === 200 && item.revision === R1 &&
+          item.pendingCount === currentCounts.json.data!.counts.pendingCount && item.leadPendingId === newEventId),
+        `真实 App 收件箱响应缺少 R1/当前计数/新 lead id: ${JSON.stringify(appDialog.attentionResponses.map((item) => ({
+          path: item.path, revision: item.revision, pendingCount: item.pendingCount, leadPendingId: item.leadPendingId,
+        })))}`);
+        assertNoLegacyRead(appDialog.requests, 'real-app-dialog');
+        assertNoAutoVisitRequests(appDialog.requests, 'real-app-dialog');
+        const beforeUnreadRows = await bundle!.dbContext.query<{ id: string }>(
+          `SELECT id::text AS id FROM code_attention_events
+            WHERE owner_user_id = $1::uuid AND read_at IS NULL AND ignored_at IS NULL AND settled_at IS NULL`, [ownerId]);
+        const beforeUnreadIds = new Set(beforeUnreadRows.map((row) => row.id));
+        const clicked = await evaluateIn<Record<string, unknown>>(appBrowser, `(() => {
+          const dialog = document.querySelector('dialog[aria-label="需要你"]');
+          if (!dialog) return { ok: false };
+          const button = [...dialog.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '标为已读');
+          if (!button) return { ok: false };
+          const li = button.closest('li');
+          const title = li ? li.querySelector('span span') : null;
+          button.click();
+          return { ok: true, rowTitle: title ? (title.textContent || '').slice(0, 80) : null };
+        })()`, 'real-app-click-first-read');
+        check(clicked.ok === true, '真实 App 未找到收件箱首个「标为已读」按钮');
+        const newlyRead = await until(async () => {
+          const rows = await bundle!.dbContext.query<{ id: string }>(
+            `SELECT id::text AS id FROM code_attention_events WHERE id = ANY($1::uuid[]) AND read_at IS NOT NULL`,
+            [[...beforeUnreadIds]]);
+          const changed = rows.map((row) => row.id);
+          return changed.length === 1 ? changed : null;
+        }, Boolean, '真实 App 标读恰 1 条落库', 20_000) as string[];
+        check(newlyRead[0] === newEventId, `真实 App 首个标读应命中新 lead 事项: ${newlyRead[0]} vs ${newEventId}`);
+        await until(async () => {
+          const count = await dialogReadButtonCount(appBrowser);
+          return count === dialogButtonsBefore - 1;
+        }, Boolean, '真实 App 行已读同步', 10_000);
+        await delay(350);
+        const readAfter = await bundle!.dbContext.query<{ id: string }>(
+          `SELECT id::text AS id FROM code_attention_events WHERE id = ANY($1::uuid[]) AND read_at IS NOT NULL`,
+          [[...beforeUnreadIds]]);
+        check(readAfter.length === 1 && readAfter[0]!.id === newEventId,
+          `真实 App 标读应恰 1 条且不重复写: ${JSON.stringify(readAfter)}`);
+        const appFinal = await browserState(appBrowser);
+        const appFinalDom = await domSnapshot(appBrowser);
+        assertAttentionGetProtocol(appFinal.requests, 'real-app-final');
+        const readWrites = appFinal.requests.filter((item) => item.method === 'PATCH'
+          && item.path.startsWith('/api/v1/code/attention/events/'));
+        check(readWrites.length === 1,
+          `真实 App 标读应只发 1 次新版单条写: ${JSON.stringify(readWrites.map(summarizeRequest))}`);
+        check(readWrites[0]!.path === `/api/v1/code/attention/events/${newEventId}/read`
+          && readWrites[0]!.status === 200, `真实 App 标读路径或状态不符: ${JSON.stringify(readWrites.map(summarizeRequest))}`);
+        const readBody = JSON.parse(readWrites[0]!.bodyText ?? '{}') as Record<string, unknown>;
+        check(Object.keys(readBody).length === 1 && typeof readBody.permissionGeneration === 'string' &&
+          readBody.permissionGeneration === await permissionGenerationNow() && !('dataEpoch' in readBody),
+        `真实 App 单条标读正文应仅含当前 permissionGeneration: ${JSON.stringify(readBody)}`);
+        const legacyBatchWrites = appFinal.requests.filter((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events');
+        check(legacyBatchWrites.length === 0, `真实 App 不得发旧批量 PATCH: ${JSON.stringify(legacyBatchWrites.map(summarizeRequest))}`);
+        const legacyActionRead = appFinal.requests.filter((item) => item.method === 'PATCH' && item.bodyText?.includes('"action":"read"'));
+        check(legacyActionRead.length === 0, '真实 App 不得发旧 action=read');
+        assertNoAutoVisitRequests(appFinal.requests, 'real-app-final');
+        const finalVisits = await visitCounts();
+        check(finalVisits.visits === 0 && finalVisits.batches === 0 && finalVisits.visitsRead === 0,
+          `真实 App 标读不得产生自动访问/批次/标读项: ${JSON.stringify(finalVisits)}`);
+        await captureSessionScreenshot(appBrowser, 'real-app-inbox-read');
+        evidence.phases.realApp = {
+          legacyProbe: { status: legacyProbe.status, code: legacyProbe.json.error?.code, legacyMode: legacyRow?.legacy_mode },
+          R0, R1,
+          legacyCounts0: legacyCountsSnapshot,
+          legacyWindow: {
+            countsRevision: legacyCounts1.json.data?.revision,
+            listRevision: legacyList1.json.data?.revision,
+            pendingCount: legacyList1.json.data?.counts.pendingCount,
+            includesNewEvent: Boolean(legacyList1.json.data?.pending.some((item) => item.id === newEventId)),
+          },
+          protocolHead: {
+            countsRevision: currentCounts.json.data.revision,
+            listRevision: currentList.json.data.revision,
+            leadPendingId: currentList.json.data.pending[0]?.id,
+            counts: currentCounts.json.data.counts,
+          },
+          newEventId, newCommand,
+          appInitialDom, dialogDom, dialogButtonsBefore, clicked,
+          newReadIds: newlyRead, finalVisits,
+          readWrite: summarizeRequest(readWrites[0]!),
+          readBodyKeys: Object.keys(readBody),
+          appRequests: appFinal.requests.map(summarizeRequest),
+          attentionResponses: appFinal.attentionResponses.map((item) => ({
+            at: item.at, path: item.path, search: item.search, status: item.status, revision: item.revision,
+            pendingCount: item.pendingCount, ignoredCount: item.ignoredCount, leadPendingId: item.leadPendingId,
+            dataEpoch: item.dataEpoch, permissionGeneration: item.permissionGeneration, attentionProtocol: item.attentionProtocol,
+          })),
+          appFinalDom,
+        };
+        recordCheck('real-app-protocol-header-legacy-checkpoint-and-single-read');
+      } finally {
+        try { await protocol!.send('Target.closeTarget', { targetId: appTarget.targetId }); } catch { /* ignore */ }
+        try { await protocol!.send('Target.disposeBrowserContext', { browserContextId: appContext.browserContextId }); } catch { /* ignore */ }
+      }
+    };
+
+    // 负例模式：加载真实 harness 持运行时签名测试 JWT，再用含该 JWT 的表达式触发失败诊断与脱敏日志，退出 1。
+    if (negativeFailureMode) {
+      const negativeToken = await openSessionPhase('negative-failure', sessionA, 120);
+      await waitHarness((st) => st.accessToken === negativeToken && st.loading === false,
+        '负例 harness 持有运行时测试 JWT', 25_000);
+      await evaluate<string>(
+        `(() => { const held = ${JSON.stringify(negativeToken)}; throw new Error('s25-negative-failure ' + held); })()`,
+        'negative-failure-runtime-jwt',
+      );
+    }
 
     /* ============================== Phase 0：WS 4002 + 计数/首屏 401 合并续期一次 ============================== */
     {
@@ -1298,6 +2279,7 @@ async function main() {
         return { st, state };
       }, Boolean, 'phase0 续期完成并重连', 30_000) as { st: Record<string, any>; state: BrowserState };
       const { st, state } = loaded;
+      assertAttentionGetProtocol(state.requests, 'phase0');
       const refreshList = refreshRequests(state.requests);
       check(refreshList.length === 1 && refreshList[0]!.status === 200,
         `phase0 应只有一次真实续期且成功: ${JSON.stringify(refreshList)}`);
@@ -1384,6 +2366,7 @@ async function main() {
       const state = await browserState();
       const st = await harnessState();
       const maxPending = await evaluate<number>('window.__s25MaxPending || 0');
+      assertAttentionGetProtocol(state.requests, 'phase1');
       const refreshList = refreshRequests(state.requests);
       check(refreshList.length === 1 && refreshList[0]!.status === 200, `phase1 续期次数错误: ${JSON.stringify(refreshList)}`);
       const intentId = assertProtocolRefresh(refreshList[0]!, sessionA.sid, dataEpoch);
@@ -1423,6 +2406,9 @@ async function main() {
       await delay(150);
       const state = await browserState();
       const st = await harnessState();
+      const permissionGeneration = String(st.permissionGeneration ?? '');
+      check(/^(0|[1-9]\d{0,24})$/.test(permissionGeneration), `phase2 缺少已证权限代: ${JSON.stringify(st)}`);
+      assertAttentionGetProtocol(state.requests, 'phase2');
       const refreshList = refreshRequests(state.requests);
       check(refreshList.length === 1 && refreshList[0]!.status === 200, `phase2 续期次数错误: ${JSON.stringify(refreshList)}`);
       const intentId = assertProtocolRefresh(refreshList[0]!, sessionA.sid, dataEpoch);
@@ -1430,6 +2416,9 @@ async function main() {
         && item.path === `/api/v1/code/attention/events/${readId}/read`);
       check(readRequests.length === 2 && readRequests[0]!.status === 401 && readRequests[1]!.status === 200,
         `单条标读应 401 后原路径补送一次: ${JSON.stringify(readRequests)}`);
+      const readBody = JSON.stringify({ permissionGeneration });
+      check(readRequests[0]!.bodyText === readBody && readRequests[1]!.bodyText === readBody,
+        `单条标读补送未保留冻结权限代或误传其它字段: ${JSON.stringify(readRequests)}`);
       const patchEvents = state.requests.filter((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events');
       check(patchEvents.length === 0, `单条标读不应走旧批量入口: ${JSON.stringify(patchEvents)}`);
       check((await eventRow(readId))?.read_at !== null, 'phase2 read_at 未落库');
@@ -1458,15 +2447,18 @@ async function main() {
       await delay(150);
       const state = await browserState();
       const st = await harnessState();
+      const permissionGeneration = String(st.permissionGeneration ?? '');
+      check(/^(0|[1-9]\d{0,24})$/.test(permissionGeneration), `phase3 缺少已证权限代: ${JSON.stringify(st)}`);
+      assertAttentionGetProtocol(state.requests, 'phase3');
       const refreshList = refreshRequests(state.requests);
       check(refreshList.length === 1 && refreshList[0]!.status === 200, `phase3 续期次数错误: ${JSON.stringify(refreshList)}`);
       const intentId = assertProtocolRefresh(refreshList[0]!, sessionA.sid, dataEpoch);
       const writes = state.requests.filter((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events');
       check(writes.length === 2 && writes[0]!.status === 401 && writes[1]!.status === 200,
         `忽略应 401 后补送一次: ${JSON.stringify(writes)}`);
-      const expectedBody = { action: 'ignore', ids: [ignoreId], dataEpoch };
+      const expectedBody = { action: 'ignore', ids: [ignoreId], dataEpoch, permissionGeneration };
       check(writes[0]!.bodyText === JSON.stringify(expectedBody) && writes[1]!.bodyText === JSON.stringify(expectedBody),
-        `忽略补送未保留原正文与 dataEpoch: ${JSON.stringify(writes)}`);
+        `忽略补送未保留原正文、dataEpoch 与冻结权限代: ${JSON.stringify(writes)}`);
       check((await eventRow(ignoreId))?.ignored_at !== null, 'phase3 ignored_at 未落库');
       check((await intentRow(intentId))?.uses === 1, 'phase3 原意图未落库');
       await assertZeroAutoVisits('phase3');
@@ -1493,15 +2485,18 @@ async function main() {
       await delay(150);
       const state = await browserState();
       const st = await harnessState();
+      const permissionGeneration = String(st.permissionGeneration ?? '');
+      check(/^(0|[1-9]\d{0,24})$/.test(permissionGeneration), `phase4 缺少已证权限代: ${JSON.stringify(st)}`);
+      assertAttentionGetProtocol(state.requests, 'phase4');
       const refreshList = refreshRequests(state.requests);
       check(refreshList.length === 1 && refreshList[0]!.status === 200, `phase4 续期次数错误: ${JSON.stringify(refreshList)}`);
       const intentId = assertProtocolRefresh(refreshList[0]!, sessionA.sid, dataEpoch);
       const writes = state.requests.filter((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events');
       check(writes.length === 2 && writes[0]!.status === 401 && writes[1]!.status === 200,
         `撤销忽略应 401 后补送一次: ${JSON.stringify(writes)}`);
-      const expectedBody = { action: 'unignore', ids: [ignoreId], dataEpoch };
+      const expectedBody = { action: 'unignore', ids: [ignoreId], dataEpoch, permissionGeneration };
       check(writes[0]!.bodyText === JSON.stringify(expectedBody) && writes[1]!.bodyText === JSON.stringify(expectedBody),
-        `撤销忽略补送未保留原正文与 dataEpoch: ${JSON.stringify(writes)}`);
+        `撤销忽略补送未保留原正文、dataEpoch 与冻结权限代: ${JSON.stringify(writes)}`);
       check((await eventRow(ignoreId))?.ignored_at === null, 'phase4 ignored_at 未清空');
       check((await intentRow(intentId))?.uses === 1, 'phase4 原意图未落库');
       await assertZeroAutoVisits('phase4');
@@ -1532,25 +2527,39 @@ async function main() {
       recordCheck('phase5-409-stale-no-refresh');
     }
 
+    /* ============================== S25 第 24 轮：同代 200 对照 / 真实归档 409 / 未知回执 / 双向主体竞态 / 真实 App ============================== */
+    await runSameGenControl(allIds[3]!);
+    await runPermissionConflict('perm409Ignore', 'ignore', allIds[4]!);
+    await runPermissionConflict('perm409Unignore', 'unignore', allIds[3]!);
+    await runPermissionConflict('perm409Read', 'read', allIds[5]!);
+    await runUnknownReceiptPhase();
+    await runOwnerToFamilyRace();
+    await runFamilyToOwnerRace();
+    await runRealAppPhase();
+
     /* ============================== Phase 6：双向换号/退出/撤权/换代竞态 ============================== */
     const runHeldRace = async (options: {
       phase: string; expiredSession: SessionInfo; switchTo?: SessionInfo;
       logout?: boolean; revoke?: boolean; advanceEpoch?: boolean;
     }) => {
-      const expiredToken = signToken(options.expiredSession, -30);
-      const seedAuth: AuthData = { ...options.expiredSession.auth, accessToken: expiredToken };
+      const shortToken = signToken(options.expiredSession, 3);
+      const seedAuth: AuthData = { ...options.expiredSession.auth, accessToken: shortToken };
       // 先用新页加载注入助手并预置目标登录（每次新 loginInstanceId，避免历史墓碑影响）。
       await openPhase(`${options.phase}-seed`, false);
       await evaluate(`window.__s25SeedSession('', ${JSON.stringify(seedAuth)}, 0)`);
-      await openPhase(options.phase, true);
-      const heldInfo = await waitRefreshEntry(options.phase);
+      await openPhase(options.phase, false);
+      await waitHarness((st) => st.loading === false && st.pending.length > 0 && Boolean(st.counts) &&
+        /^(0|[1-9]\d{0,24})$/.test(String(st.permissionGeneration ?? '')), `${options.phase} 初始权限代就绪`);
+      await evaluate(`window.__s25HoldNext({ method: 'POST', path: '/api/v1/auth/refresh' })`);
+      await waitTokenExpired(shortToken);
       const before = await eventRow(raceId);
       // 旧登录的忽略写：401 后等待同一个被拦截的续期（不等待动作 Promise 完成，避免阻塞评估）。
       await evaluate(`(window.__s25Actions.ignore(${JSON.stringify(raceId)}), true)`);
+      const heldInfo = await waitRefreshEntry(options.phase);
       await until(async () => {
         const s = await browserState();
         return s.requests.some((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events'
-          && item.status === 401 && item.authTag === tokenTag(expiredToken));
+          && item.status === 401 && item.authTag === tokenTag(shortToken));
       }, Boolean, `${options.phase} 旧写 401`, 20_000);
       let switchedAuth: AuthData | null = null;
       if (options.switchTo) {
@@ -1656,24 +2665,41 @@ async function main() {
     try {
       if (protocol) {
         const debugTarget = await protocol.send<{ targetInfos: Array<{ targetId: string; url: string }> }>('Target.getTargets', {});
-        const pageTarget = debugTarget.targetInfos.find((item) => item.url.includes('__s25.html'));
+        const pageTarget = debugTarget.targetInfos.find((item) => item.url.includes('__s25.html'))
+          ?? debugTarget.targetInfos.find((item) => item.url.includes('/code'));
         if (pageTarget) {
           const attached = await protocol.send<{ sessionId: string }>('Target.attachToTarget', { targetId: pageTarget.targetId, flatten: true });
           const debugResult = await protocol.send<{ result: { value?: unknown } }>('Runtime.evaluate', {
-            expression: 'JSON.stringify({ state: window.__s25State || null, requests: (window.__s25 && window.__s25.requests) || [], wsAuth: (window.__s25 && window.__s25.wsAuth) || [], wsCloses: (window.__s25 && window.__s25.wsCloses) || [], wsEvents: (window.__s25 && window.__s25.wsEvents) || [] })',
-            returnByValue: true, awaitPromise: true,
+            expression: SAFE_FAILURE_DEBUG_EXPRESSION, returnByValue: true, awaitPromise: true,
           }, attached.sessionId, 5000);
-          await writeFile(path.join(evidenceDir, 'failure-debug.json'), String(debugResult.result?.value ?? ''), 'utf8');
+          let page: unknown = null;
+          try { page = JSON.parse(String(debugResult.result?.value ?? '{}')); } catch { page = { parseFailed: true }; }
+          const safeError = redactDiagnosticText(error instanceof Error ? error.message : String(error)).slice(0, 300);
+          await writeFile(path.join(evidenceDir, 'failure-debug.json'), JSON.stringify({
+            capturedAt: new Date().toISOString(), error: safeError, page,
+          }, null, 2), 'utf8');
         }
       }
     } catch { /* ignore debug capture */ }
-    console.error('S25_BROWSER_INTEGRATION_FAILED', error instanceof Error ? error.stack ?? error.message : String(error));
+    console.error('S25_BROWSER_INTEGRATION_FAILED',
+      redactDiagnosticText(error instanceof Error ? error.stack ?? error.message : String(error)));
   } finally {
-    try { workerClosed = true; worker?.close(); } catch { /* ignore */ }
-    try { await vite?.close(); } catch (error) { cleanupFailures.push(`vite close failed: ${String(error)}`); }
-    try { await bundle?.close(); } catch (error) { cleanupFailures.push(`hub close failed: ${String(error)}`); }
+    if (workerHeartbeatTimer) { clearInterval(workerHeartbeatTimer); workerHeartbeatTimer = undefined; }
+    workerClosed = true;
+    // 各自独立限时、异常隔离且按 worker→vite→hub 顺序关闭；任一步超时只记警告并继续 finalize 资源清理。
+    const workerClose = await runBoundedClose('worker.close', () => {
+      try { worker?.close(); } catch { /* ignore */ }
+      try { worker?.terminate(); } catch { /* ignore */ }
+    });
+    const viteClose = await runBoundedClose('vite.close', () => vite?.close());
+    const hubClose = await runBoundedClose('hub.close', () => bundle?.close());
+    const serviceClose: Record<string, TimedCloseResult> = { worker: workerClose, vite: viteClose, hub: hubClose };
+    for (const result of Object.values(serviceClose)) {
+      if (!result.ok) cleanupWarnings.push(result.error ?? 'service close warning');
+    }
     cleanupResult = await finalizeBrowserCleanup({
       adminUrl, evidenceDir, protocol, chrome, tempRoot, scenarioDatabases, cleanupFailures,
+      cleanupWarnings, serviceClose, injectedCloseStall,
     });
     if (summary) {
       try {
@@ -1695,6 +2721,7 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error('S25_BROWSER_INTEGRATION_FATAL', error instanceof Error ? error.stack ?? error.message : String(error));
+  console.error('S25_BROWSER_INTEGRATION_FATAL',
+    redactDiagnosticText(error instanceof Error ? error.stack ?? error.message : String(error)));
   process.exit(1);
 });

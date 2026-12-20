@@ -16,8 +16,10 @@ import type { AuthResp, UserSummary, WsEvent } from '@nbot/shared';
 import {
   getApiBaseGeneration,
   getApiBaseUrl,
+  isCanonicalPermissionGeneration,
   NBotApiClient,
   normalizeApiBase,
+  REFRESH_STORAGE_FAILURE_REASON,
   setApiBaseUrl,
   subscribeApiBaseChange,
   syncApiBaseGeneration,
@@ -32,6 +34,7 @@ import { clearNotificationAttentionSnapshots } from '../lib/nativeBridge';
 import {
   NBotWsClient,
   readAccessTokenContext,
+  readAttentionContextMetadata,
   type WsConnectionState,
   type WsListener,
   type WsStateListener,
@@ -902,6 +905,11 @@ export function AuthProvider({
   );
   // 已确认身份（HTTP getMe 成功）绑定到具体服务、登录代与 sid；新服务或新登录必须重新确认。
   const identityConfirmedKeyRef = useRef<string | null>(null);
+  // 当前页面已观察到的权限代水位（/auth/me、收件箱响应或已核验 WS 上下文）；只随当前登录存在，显式重登/切服/下线即清空。
+  const attentionPermissionGenerationRef = useRef<string | null>(null);
+  const noteAttentionPermissionGeneration = useCallback((value: unknown) => {
+    if (isCanonicalPermissionGeneration(value)) attentionPermissionGenerationRef.current = value;
+  }, []);
   const [sessionEpoch, setSessionEpoch] = useState(0);
 
   const wsRef = useRef<NBotWsClient | null>(null);
@@ -986,6 +994,7 @@ export function AuthProvider({
       sessionIdentityRef.current = null;
       credentialOwnershipRef.current = null;
       identityConfirmedKeyRef.current = null;
+      attentionPermissionGenerationRef.current = null;
       clearNotificationAttentionSnapshots();
       tokenRef.current = null;
       refreshRef.current = null;
@@ -1032,6 +1041,7 @@ export function AuthProvider({
     }
     const nextGeneration = sessionGenerationRef.current;
     if (!isRefreshContinuation) {
+      attentionPermissionGenerationRef.current = null;
       clearNotificationAttentionSnapshots();
       // 新服务/新登录：立即停用旧连接与旧会话回调，待目标服务以自身凭据确认会话后再建连收事件。
       wsRef.current?.dispose();
@@ -1171,13 +1181,36 @@ export function AuthProvider({
     ) {
       return 'stale';
     }
+    const expectedCurrentLogin = () =>
+      getApiBaseUrl() === expected.apiBase &&
+      getApiBaseGeneration() === expected.serviceGeneration &&
+      sessionIdentityRef.current?.loginInstanceId === expected.loginInstanceId &&
+      sessionIdentityRef.current?.userId === expected.userId &&
+      sessionIdentityRef.current?.role === expected.role &&
+      (expected.sid === null || sessionIdentityRef.current?.sid === expected.sid) &&
+      (expected.dataEpoch === null || sessionIdentityRef.current?.dataEpoch === expected.dataEpoch);
     let txResult: CommitRefreshTxResult;
     try {
-      txResult = await txCommitRefresh(expected, envelope.auth);
+      // 当前有效登录的本地续期落盘失败/超时做一次有界重试；来源已切换仍按 stale 丢弃，绝不回写新登录。
+      let lastError: unknown = null;
+      let committed: CommitRefreshTxResult | null = null;
+      for (let attempt = 0; attempt < 2 && committed === null; attempt += 1) {
+        if (!expectedCurrentLogin()) return 'stale';
+        try {
+          committed = await txCommitRefresh(expected, envelope.auth);
+        } catch (err) {
+          lastError = err;
+          if (!expectedCurrentLogin()) return 'stale';
+          if (attempt === 0) await new Promise<void>((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      if (committed === null) throw lastError ?? new Error('refresh storage commit failed');
+      txResult = committed;
       setAuthStorageError(null);
     } catch (err) {
+      if (!expectedCurrentLogin()) return 'stale';
       setAuthStorageError(err instanceof Error ? err.message : '持久会话续期事务失败');
-      return 'stale';
+      return 'storage_failed';
     }
     if (txResult.status === 'revoked') {
       if (sessionIdentityRef.current?.loginInstanceId === expected.loginInstanceId) {
@@ -1274,12 +1307,17 @@ export function AuthProvider({
         getRefreshToken: () => refreshRef.current,
         getSessionGeneration: () => sessionGenerationRef.current,
         getCredentialOwnership: () => credentialOwnershipRef.current,
+        getPermissionGeneration: () => attentionPermissionGenerationRef.current,
+        onAttentionContextObserved: (data) => {
+          if (!data || typeof data !== 'object') return;
+          noteAttentionPermissionGeneration((data as { permissionGeneration?: unknown }).permissionGeneration);
+        },
         onCredentialOwnershipInvalid: () => clearLocalSession(null, { revokePersisted: false }),
         onTokensRefreshed: handleTokensRefreshed,
         onAuthRevoked: handleRevoked,
         onForbidden: handleForbidden,
       }),
-    [handleTokensRefreshed, handleRevoked, handleForbidden, clearLocalSession]
+    [handleTokensRefreshed, handleRevoked, handleForbidden, clearLocalSession, noteAttentionPermissionGeneration]
   );
 
   const logout = useCallback(
@@ -1354,6 +1392,7 @@ export function AuthProvider({
       sessionIdentityRef.current = null;
       credentialOwnershipRef.current = null;
       identityConfirmedKeyRef.current = null;
+      attentionPermissionGenerationRef.current = null;
       clearNotificationAttentionSnapshots();
       tokenRef.current = null;
       refreshRef.current = null;
@@ -1553,9 +1592,14 @@ export function AuthProvider({
       },
       onAuthExpired: () => {
         if (!isCurrentClient()) return;
-        void api.refreshAccessToken().then((status) => {
+        return api.refreshAccessToken().then((status) => {
           if (!isCurrentClient()) return;
           if (status === 'ok') return;
+          // 仅“来源已切换”的真 stale 交给新身份/已有流程处理；当前登录本地落盘失败必须明确下线，绝不假在线永久离线。
+          if (status === 'storage_failed') {
+            handleRevoked(REFRESH_STORAGE_FAILURE_REASON);
+            return;
+          }
           if (status === 'revoked' || status === 'failed') {
             handleRevoked('登录状态已过期，请重新登录');
           }
@@ -1565,6 +1609,10 @@ export function AuthProvider({
       },
       onEvent: (event) => {
         if (!isCurrentClient()) return;
+        if (event.type === 'ws.connected' || event.type === 'code.attention.changed') {
+          const meta = readAttentionContextMetadata(event.payload);
+          noteAttentionPermissionGeneration(meta.permissionGeneration);
+        }
         for (const fn of listenersRef.current) {
           fn(event);
         }
@@ -1590,7 +1638,7 @@ export function AuthProvider({
         wsRef.current = null;
       }
     };
-  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey, api]);
+  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey, api, noteAttentionPermissionGeneration]);
 
   const subscribeWs = useCallback((listener: WsListener) => {
     listenersRef.current.add(listener);
