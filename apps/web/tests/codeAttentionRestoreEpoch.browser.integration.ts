@@ -86,30 +86,98 @@ function decodeTokenClaims(token: string): { sid: string | null; ep: string | nu
 
 class BrowserProtocol {
   private next = 0;
-  private pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+  private closed = false;
+  private pending = new Map<number, {
+    resolve: (value: unknown) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+    method: string;
+  }>();
+  private readonly commandTimeoutMs = 15_000;
   private constructor(private readonly socket: WebSocket) {
     socket.on('message', (data) => {
-      const frame = JSON.parse(data.toString()) as Frame;
+      let frame: Frame;
+      try { frame = JSON.parse(data.toString()) as Frame; } catch { return; }
       if (!frame.id) return;
       const call = this.pending.get(frame.id);
       if (!call) return;
       this.pending.delete(frame.id);
+      clearTimeout(call.timer);
       if (frame.error) call.reject(new Error(frame.error.message));
       else call.resolve(frame.result);
     });
+    socket.on('close', () => {
+      this.closed = true;
+      this.rejectAllPending('CDP connection closed');
+    });
+    socket.on('error', (error: Error) => {
+      this.rejectAllPending(`CDP connection error: ${error.message}`);
+    });
   }
-  public static async connect(endpoint: string) {
+  public static async connect(endpoint: string, timeoutMs = 10_000) {
     const socket = new WebSocket(endpoint);
-    await once(socket, 'open');
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        try { socket.terminate(); } catch { /* ignore */ }
+        reject(new Error(`CDP connect timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      const onOpen = () => { cleanup(); resolve(); };
+      const onError = (error: Error) => { cleanup(); reject(error); };
+      const cleanup = () => {
+        clearTimeout(timer);
+        socket.off('open', onOpen);
+        socket.off('error', onError);
+      };
+      socket.once('open', onOpen);
+      socket.once('error', onError);
+    });
     return new BrowserProtocol(socket);
   }
-  public async send<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
-    const id = ++this.next;
-    const response = new Promise<T>((resolve, reject) => { this.pending.set(id, { resolve: (value) => resolve(value as T), reject }); });
-    this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-    return response;
+  private rejectAllPending(message: string) {
+    for (const [id, call] of this.pending) {
+      clearTimeout(call.timer);
+      this.pending.delete(id);
+      call.reject(new Error(`${message} (${call.method})`));
+    }
   }
-  public close() { this.socket.close(); }
+  public send<T = Record<string, unknown>>(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+    timeoutMs = this.commandTimeoutMs,
+  ): Promise<T> {
+    if (this.closed || this.socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`CDP socket not open for ${method}`));
+    }
+    const id = ++this.next;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const call = this.pending.get(id);
+        if (!call) return;
+        this.pending.delete(id);
+        call.reject(new Error(`CDP command ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer,
+        method,
+      });
+      try {
+        this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+  public close() {
+    this.closed = true;
+    this.rejectAllPending('CDP protocol closed');
+    try { this.socket.close(); } catch { /* ignore */ }
+  }
 }
 
 async function startMemoryWebDav() {
@@ -208,9 +276,30 @@ function buildInjection(options: {
   stored?: string | null;
   marker: string;
   apiBase?: string | null;
+  holdStorage?: boolean;
 }): string {
-  const { stored = null, marker, apiBase = null } = options;
+  const { stored = null, marker, apiBase = null, holdStorage = false } = options;
   return `(() => {
+    ${holdStorage ? `
+    const __s23HeldStorage = [];
+    const __s23OriginalAddEventListener = window.addEventListener.bind(window);
+    window.addEventListener = function(type, listener, options) {
+      if (type === 'storage') {
+        __s23HeldStorage.push({ listener, options });
+        return;
+      }
+      return __s23OriginalAddEventListener(type, listener, options);
+    };
+    window.__s23HeldStorage = __s23HeldStorage;
+    window.__s23ReleaseHeldStorage = (eventLike) => {
+      const event = eventLike || { key: 'nbot.apiBaseUrl', storageArea: window.localStorage };
+      for (const entry of __s23HeldStorage.slice()) {
+        try {
+          if (typeof entry.listener === 'function') entry.listener.call(window, event);
+          else if (entry.listener && typeof entry.listener.handleEvent === 'function') entry.listener.handleEvent(event);
+        } catch {}
+      }
+    };` : ''}
     ${apiBase ? `localStorage.setItem('nbot.apiBaseUrl', ${JSON.stringify(apiBase)});` : ''}
     ${stored ? `localStorage.setItem('nbot.auth.session', ${JSON.stringify(stored)});` : ''}
     window.__s23 = {
@@ -471,27 +560,29 @@ async function main() {
     process.env.NBOT_EVIDENCE_ROOT ?? path.resolve('tmp'), 'M2-R2', 'S23', `browser-${Date.now()}`,
   );
   const evidenceDir = await realpath(await mkdir(evidenceRoot, { recursive: true }).then(() => evidenceRoot));
-  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'nbot-s23-browser-'));
-  const chromeDir = path.join(tempRoot, 'chrome');
-  await mkdir(chromeDir, { recursive: true });
   const scenarioDatabases: string[] = [];
   const cleanupFailures: string[] = [];
-
-  const serverModule = pathToFileURL(path.resolve('apps/server/src/app.ts')).href;
-  const { createApp } = await import(serverModule) as {
-    createApp: (options: object) => Promise<AppBundle>;
-  };
-  const chromePath = 'C:/Users/Administrator/AppData/Local/Google/Chrome/Application/chrome.exe';
-  const chrome: ChildProcess = spawn(chromePath, [
-    '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${chromeDir}`, '--no-first-run',
-    '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync',
-    '--disable-extensions', '--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1', 'about:blank',
-  ], { windowsHide: true, stdio: 'ignore' });
+  let tempRoot = '';
+  let chromeDir = '';
+  let chrome: ChildProcess | undefined;
   let protocol: BrowserProtocol | undefined;
   let runError: unknown = null;
   let summary: Record<string, unknown> | null = null;
   let cleanupResult: Record<string, unknown> | null = null;
   try {
+    tempRoot = await mkdtemp(path.join(os.tmpdir(), 'nbot-s23-browser-'));
+    chromeDir = path.join(tempRoot, 'chrome');
+    await mkdir(chromeDir, { recursive: true });
+    const serverModule = pathToFileURL(path.resolve('apps/server/src/app.ts')).href;
+    const { createApp } = await import(serverModule) as {
+      createApp: (options: object) => Promise<AppBundle>;
+    };
+    const chromePath = 'C:/Users/Administrator/AppData/Local/Google/Chrome/Application/chrome.exe';
+    chrome = spawn(chromePath, [
+      '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${chromeDir}`, '--no-first-run',
+      '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync',
+      '--disable-extensions', '--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1', 'about:blank',
+    ], { windowsHide: true, stdio: 'ignore' });
     const active = await until(async () => {
       try { return await readFile(path.join(chromeDir, 'DevToolsActivePort'), 'utf8'); } catch { return ''; }
     }, (value) => value.includes('\n'), '隔离浏览器启动');
@@ -2469,11 +2560,173 @@ async function main() {
       }
     };
 
+    // S23 第 19 轮新增时序负例：延迟 storage 通知下 fail closed，以及旧标签迟到切服不删除新服务已落盘登录。
+    const runTimingScenario = async () => {
+      const projectPathA = path.join(tempRoot, 'timing-project-a');
+      const projectPathB = path.join(tempRoot, 'timing-project-b');
+      await mkdir(projectPathA, { recursive: true });
+      await mkdir(projectPathB, { recursive: true });
+      let kitA: Awaited<ReturnType<typeof startHubKit>> | undefined;
+      let kitB: Awaited<ReturnType<typeof startHubKit>> | undefined;
+      let vite: ViteDevServer | undefined;
+      let browserContextId: string | undefined;
+      let tab1: OpenedPage | undefined;
+      let tab2: OpenedPage | undefined;
+      let tab3: OpenedPage | undefined;
+      try {
+        kitA = await startHubKit({
+          label: 'timing-a', projectPath: projectPathA, sessionTitle: 'S23 A时序会话', messageText: 'S23 A时序消息',
+        });
+        kitB = await startHubKit({
+          label: 'timing-b', projectPath: projectPathB, sessionTitle: 'S23 B时序会话', messageText: 'S23 B时序消息',
+        });
+        const proxy = await startWebProxy({
+          '/svc-a': {
+            target: kitA.hubUrl, changeOrigin: true,
+            rewrite: (requestPath: string) => requestPath.replace(/^\/svc-a/, ''), ws: true,
+          },
+          '/svc-b': {
+            target: kitB.hubUrl, changeOrigin: true,
+            rewrite: (requestPath: string) => requestPath.replace(/^\/svc-b/, ''), ws: true,
+          },
+        });
+        vite = proxy.vite;
+        const webUrl = proxy.webUrl;
+        const baseA = `${webUrl}/svc-a`;
+        const baseB = `${webUrl}/svc-b`;
+        const context = await protocol!.send<{ browserContextId: string }>('Target.createBrowserContext');
+        browserContextId = context.browserContextId;
+        // 第二标签页先打开在无会话登录页，稍后通过产品入口切到 B 并真实登录；第一标签页再注入 A 会话。
+        tab2 = await openPage(browserContextId, buildInjection({ marker: randomUUID() }), `${webUrl}/`);
+        const ui2 = makeUi(tab2);
+        await ui2.waitLoginForm();
+        const testOwnerAccessTokenA = kitA.ownerToken;
+        const storedA = JSON.stringify({
+          user: kitA.ownerAuth.user, accessToken: testOwnerAccessTokenA, refreshToken: kitA.ownerAuth.refreshToken,
+        });
+        tab1 = await openPage(browserContextId,
+          buildInjection({ stored: storedA, marker: randomUUID(), apiBase: baseA, holdStorage: true }), `${webUrl}/chat`);
+        const ui1 = makeUi(tab1);
+        await ui1.waitMain();
+        await until(async () => (await tab1!.browserState()).wsFrames.some((frame) =>
+          frame.type === 'ws.connected' && frame.service === 'A' && frame.dataEpoch === kitA!.initialClaims.ep),
+        Boolean, '时序场景A服务确认握手', 30_000);
+        const heldListenerCount = await tab1.evaluate<number>('window.__s23HeldStorage ? window.__s23HeldStorage.length : 0');
+        check(heldListenerCount >= 1, '时序场景未挂住storage监听');
+        await delay(120);
+        const aRequestsBefore = (await tab1.browserState()).requests.filter((item) => item.service === 'A').length;
+        const tokenTagA = tokenTag(kitA.ownerToken);
+
+        // 第二标签页通过产品入口切到 B 并真实登录，B 会话先落盘；第一标签页的 storage 通知仍被挂住。
+        await until(() => tab2!.evaluate<boolean>(`window.__s23ClickText('button', '配置云端中枢地址')`),
+          Boolean, '时序tab2展开中枢地址');
+        await tab2.evaluate(`window.__s23SetByLabel('云端中枢地址', ${JSON.stringify(baseB)})`);
+        await until(() => tab2!.evaluate<boolean>(`window.__s23ClickText('button', '应用地址')`),
+          Boolean, '时序tab2应用B地址');
+        await until(async () => (await tab2!.browserState()).requests.some((item) =>
+          item.service === 'B' && item.path.endsWith('/api/v1/auth/status')), Boolean, '时序tab2探测B服务');
+        await tab2.evaluate(`window.__s23SetInput('例如：owner', ${JSON.stringify(kitB.ownerUsername)})`);
+        await tab2.evaluate(`window.__s23SetInput('输入密码', ${JSON.stringify(kitB.ownerPassword)})`);
+        await until(() => tab2!.evaluate<boolean>(`window.__s23ClickText('button', '登录 NBot')`),
+          Boolean, '时序tab2登录B');
+        await ui2.waitMain();
+        await until(async () => {
+          const claims = await tab2!.evaluate<{ sid: string | null; ep: string | null } | null>('window.__s23TokenClaims()');
+          return Boolean(claims?.sid && claims.ep === kitB!.initialClaims.ep && claims.sid !== kitA!.initialClaims.sid);
+        }, Boolean, '时序B登录落盘', 30_000);
+        const bSessionRaw = await tab2.evaluate<string | null>(`localStorage.getItem('nbot.auth.session')`);
+        check(Boolean(bSessionRaw), '时序B登录未落盘会话');
+        const bSession = JSON.parse(bSessionRaw!) as Record<string, unknown>;
+        check(bSession.apiBase === baseB, '时序B会话缺少B地址归属');
+        const bSessionAccessToken = String(bSession['accessToken'] ?? '');
+        check(Boolean(bSessionAccessToken), '时序B会话缺少访问凭据');
+        const tokenTagB = tokenTag(bSessionAccessToken);
+        check(tokenTagA !== tokenTagB, '时序A/B令牌指纹不应相同');
+
+        // 第一标签页尚未处理 storage 通知：点击收件箱触发请求时必须 fail closed，不得把 A 凭据发往 B。
+        await until(() => tab1!.evaluate<boolean>(
+          `(() => { const b = document.querySelector('button[aria-label^="打开「需要你」"]'); if (!b) return false; b.click(); return true; })()`),
+        Boolean, '时序tab1点击收件箱铃铛');
+        await ui1.waitLoginForm();
+        const tab1AfterFail = await tab1.browserState();
+        const tab1Text = await tab1.bodyText();
+        check(!tab1Text.includes('S23 A时序消息') && !tab1Text.includes(kitA.ownerUsername),
+          '时序tab1 fail closed 后仍显示旧服务内容');
+        const oldTokenToB = tab1AfterFail.requests.filter((item) =>
+          item.service === 'B' && item.authTag === tokenTagA);
+        check(oldTokenToB.length === 0, `时序tab1在延迟通知期间把A凭据发往B: ${JSON.stringify(oldTokenToB)}`);
+        const aRequestsAfterFail = tab1AfterFail.requests.filter((item) => item.service === 'A').length;
+        check(aRequestsAfterFail === aRequestsBefore,
+          `时序tab1 fail closed 后仍向A服务发起请求: ${aRequestsBefore} -> ${aRequestsAfterFail}`);
+        const storedAfterFail = await tab1.evaluate<string | null>(`localStorage.getItem('nbot.auth.session')`);
+        check(storedAfterFail === bSessionRaw, '时序tab1 fail closed 删除了B已落盘会话');
+        await tab1.screenshot('timing-delayed-storage-fail-closed.png');
+
+        // 放行迟到 storage 通知：旧标签切服清理只处理旧归属，必须保留 B 的持久登录。
+        await tab1.evaluate(`window.__s23ReleaseHeldStorage({ key: 'nbot.apiBaseUrl', storageArea: window.localStorage })`);
+        await delay(220);
+        const storedAfterRelease = await tab1.evaluate<string | null>(`localStorage.getItem('nbot.auth.session')`);
+        check(storedAfterRelease === bSessionRaw, '时序旧标签处理切服通知后删除了B会话');
+        check(await tab1.evaluate<boolean>(`Boolean(document.querySelector('input[placeholder="例如：owner"]'))`),
+          '时序旧标签切服后未停在登录页');
+
+        // 新开标签（等价刷新/新标签）应直接恢复 B 登录并以 B 凭据向 B 确认身份。
+        tab3 = await openPage(browserContextId, buildInjection({ marker: randomUUID() }), `${webUrl}/chat`);
+        const ui3 = makeUi(tab3);
+        await ui3.waitMain();
+        const tab3Claims = await tab3.evaluate<{ sid: string | null; ep: string | null } | null>('window.__s23TokenClaims()');
+        check(Boolean(tab3Claims?.sid && tab3Claims.ep === kitB.initialClaims.ep && tab3Claims.sid !== kitA.initialClaims.sid),
+          '时序新标签未恢复B登录');
+        await until(async () => (await tab3!.browserState()).requests.some((item) =>
+          item.service === 'B' && item.path.endsWith('/api/v1/auth/me') && item.authTag === tokenTagB),
+        Boolean, '时序新标签以B凭据确认身份', 30_000);
+        const tab3State = await tab3.browserState();
+        check(tab3State.requests.filter((item) => item.service === 'B').every((item) => item.authTag !== tokenTagA),
+          '时序新标签B请求携带A凭据');
+        await tab3.screenshot('timing-B-persisted-new-tab.png');
+        return {
+          label: 'timing',
+          databases: { a: kitA.database.name, b: kitB.database.name },
+          delayedStorage: {
+            heldListenerCount,
+            aRequestsBefore,
+            aRequestsAfterFail,
+            bSessionTokenTag: tokenTagB,
+            aTokenTag: tokenTagA,
+            storedAfterFailPreserved: storedAfterFail === bSessionRaw,
+            storedAfterReleasePreserved: storedAfterRelease === bSessionRaw,
+            tab1Requests: tab1AfterFail.requests,
+            tab1FinalText: tab1Text,
+            newTabLoadedPersistedB: true,
+            newTabRequests: tab3State.requests,
+            newTabWsFrames: tab3State.wsFrames,
+          },
+          assertions: {
+            delayedNotificationFailClosed: true,
+            oldCredentialNotSentToNewService: true,
+            newServicePersistedLoginPreserved: true,
+            newTabRestoresNewServiceLogin: true,
+          },
+        };
+      } finally {
+        if (protocol) {
+          if (tab1) await protocol.send('Target.closeTarget', { targetId: tab1.targetId }).catch(() => undefined);
+          if (tab2) await protocol.send('Target.closeTarget', { targetId: tab2.targetId }).catch(() => undefined);
+          if (tab3) await protocol.send('Target.closeTarget', { targetId: tab3.targetId }).catch(() => undefined);
+          if (browserContextId) await protocol.send('Target.disposeBrowserContext', { browserContextId }).catch(() => undefined);
+        }
+        await vite?.close().catch(() => undefined);
+        await kitA?.close().catch(() => undefined);
+        await kitB?.close().catch(() => undefined);
+      }
+    };
+
     const success = await runScenario('restore-success', false);
     const rollback = await runScenario('restore-rollback', true);
     const preflight = await runPreflightScenario();
     const unauthorized = await runUnauthorizedScenario();
     const dualService = await runDualServiceScenario();
+    const timing = await runTimingScenario();
     const evidence = {
       generatedAt: new Date().toISOString(),
       chain: '真实 Fastify Hub + 隔离 PostgreSQL 16.13 + 真实 HTTP/WS + Chrome；Worker 为协议替身；恢复经产品 HTTP 路由',
@@ -2482,6 +2735,7 @@ async function main() {
       preflight,
       unauthorized,
       dualService,
+      timing,
     };
     await writeFile(path.join(evidenceDir, 'browser-evidence.json'), JSON.stringify(evidence, null, 2), 'utf8');
     summary = {
@@ -2494,21 +2748,64 @@ async function main() {
         familySid: unauthorized.familySid },
       dualService: { oldEpoch: dualService.a.oldEpoch, newEpoch: dualService.b.epoch,
         newSid: dualService.switch.bClaims?.sid, noReload: dualService.browser.noReload },
+      timing: { delayedStorageFailClosed: timing.assertions.delayedNotificationFailClosed,
+        persistedLoginPreserved: timing.assertions.newServicePersistedLoginPreserved,
+        newTabRestored: timing.assertions.newTabRestoresNewServiceLogin },
     };
   } catch (error) {
     runError = error;
     console.error(error instanceof Error ? error.stack ?? error.message : String(error));
   } finally {
-    await protocol?.send('Browser.close').catch(() => undefined);
-    protocol?.close();
-    const chromeStop = await stopOwnedChrome(chrome);
-    if (!chromeStop.exited) cleanupFailures.push(`chrome still alive pid=${chrome.pid}`);
-    let tempRootRemoved = false;
-    for (let attempt = 0; attempt < 12 && !tempRootRemoved; attempt += 1) {
-      try { await rm(tempRoot, { recursive: true, force: true }); } catch { /* retry */ }
-      try { await access(tempRoot); await delay(250); } catch { tempRootRemoved = true; }
+    try {
+      if (protocol) {
+        await protocol.send('Browser.close', {}, undefined, 5000).catch(() => undefined);
+        protocol.close();
+      }
+    } catch (error) {
+      cleanupFailures.push(`protocol close failed: ${String(error)}`);
     }
-    if (!tempRootRemoved) cleanupFailures.push(`tempRoot not removed: ${path.basename(tempRoot)}`);
+    let chromeStop: Record<string, unknown> | null = null;
+    if (chrome) {
+      try {
+        chromeStop = await stopOwnedChrome(chrome);
+        if (!chromeStop.exited) cleanupFailures.push(`chrome still alive pid=${chrome.pid}`);
+      } catch (error) {
+        cleanupFailures.push(`chrome stop failed: ${String(error)}`);
+      }
+    }
+    let tempRootRemoved = !tempRoot;
+    const tempRootAccessErrors: string[] = [];
+    let tempRootLastError: string | null = null;
+    if (tempRoot) {
+      for (let attempt = 0; attempt < 12 && !tempRootRemoved; attempt += 1) {
+        try {
+          await rm(tempRoot, { recursive: true, force: true });
+        } catch (error) {
+          tempRootLastError = `rm: ${String(error)}`;
+        }
+        try {
+          await access(tempRoot);
+          tempRootLastError = 'path still exists after rm';
+          await delay(250);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT') {
+            tempRootRemoved = true;
+            tempRootLastError = null;
+          } else {
+            const message = `access ${code ?? 'unknown'}: ${String(error)}`;
+            tempRootAccessErrors.push(message);
+            tempRootLastError = message;
+            await delay(250);
+          }
+        }
+      }
+    }
+    if (!tempRootRemoved) {
+      cleanupFailures.push(
+        `tempRoot not removed: ${tempRoot ? path.basename(tempRoot) : 'uninitialized'}${tempRootLastError ? ` (${tempRootLastError})` : ''}`,
+      );
+    }
     const databasesRemaining: string[] = [];
     for (const name of scenarioDatabases) {
       try {
@@ -2533,18 +2830,29 @@ async function main() {
     cleanupResult = {
       ok: cleanupFailures.length === 0,
       chrome: chromeStop,
-      tempRoot: { name: path.basename(tempRoot), removed: tempRootRemoved },
+      tempRoot: {
+        name: tempRoot ? path.basename(tempRoot) : null,
+        removed: tempRootRemoved,
+        accessErrors: tempRootAccessErrors,
+        lastError: tempRootLastError,
+      },
       databases: scenarioDatabases.map((name) => ({ name, removed: !databasesRemaining.includes(name) })),
       failures: cleanupFailures,
       recordedAt: new Date().toISOString(),
     };
-    await writeFile(path.join(evidenceDir, 'cleanup.json'), JSON.stringify(cleanupResult, null, 2), 'utf8');
+    try {
+      await writeFile(path.join(evidenceDir, 'cleanup.json'), JSON.stringify(cleanupResult, null, 2), 'utf8');
+    } catch (error) {
+      cleanupFailures.push(`cleanup.json write failed: ${String(error)}`);
+      cleanupResult = { ...cleanupResult, ok: false, failures: cleanupFailures };
+    }
   }
   if (runError) {
+    if (cleanupResult && cleanupResult.ok !== true) console.error('CLEANUP_FAILED', JSON.stringify(cleanupResult));
     process.exitCode = 1;
     return;
   }
-  if (cleanupResult && !cleanupResult.ok) {
+  if (!cleanupResult || cleanupResult.ok !== true) {
     console.error('CLEANUP_FAILED', JSON.stringify(cleanupResult));
     process.exitCode = 2;
     return;

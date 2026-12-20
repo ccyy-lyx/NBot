@@ -18,6 +18,7 @@ import {
   getApiBaseUrl,
   NBotApiClient,
   subscribeApiBaseChange,
+  type CredentialOwnership,
 } from '../lib/api';
 import { clearNotificationAttentionSnapshots } from '../lib/nativeBridge';
 import {
@@ -87,6 +88,45 @@ function normalizeInitialSession(session: StoredSession | null | undefined): Sto
   return { ...session, apiBase: currentBase };
 }
 
+function readStoredSessionRecord(): Partial<StoredSession> | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as Partial<StoredSession>;
+  } catch {
+    return null;
+  }
+}
+
+/** 切服时只删除仍属于旧服务的共享会话；新服务已落盘的登录（如 B 会话）必须保留。 */
+function removeStoredSessionForService(previousBase: string): void {
+  const stored = readStoredSessionRecord();
+  if (!stored) return;
+  if (stored.apiBase !== undefined && stored.apiBase !== previousBase) return;
+  try {
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // 忽略受限存储环境
+  }
+}
+
+/** 退出或撤权时只删除与本次凭据同服务同登录的共享会话，避免迟到清理误删另一服务的新登录。 */
+function removeStoredSessionForCredential(ownership: CredentialOwnership | null): void {
+  if (!ownership) return;
+  const stored = readStoredSessionRecord();
+  if (!stored) return;
+  if (stored.apiBase !== undefined && stored.apiBase !== ownership.apiBase) return;
+  const sameToken = stored.accessToken !== undefined && stored.accessToken === ownership.token;
+  const sameRefresh = stored.refreshToken !== undefined && stored.refreshToken === ownership.refreshToken;
+  const missingTokens = stored.accessToken === undefined && stored.refreshToken === undefined;
+  if (!sameToken && !sameRefresh && !missingTokens) return;
+  try {
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // 忽略受限存储环境
+  }
+}
+
 export interface AuthContextValue {
   user: UserSummary | null;
   accessToken: string | null;
@@ -149,6 +189,20 @@ export function AuthProvider({
         }
       : null
   );
+  // 凭据归属快照与当前令牌同生共灭；请求、续期、登出、上传与 WS 发送前都据此核对当前服务。
+  const credentialOwnershipRef = useRef<CredentialOwnership | null>(
+    session?.accessToken
+      ? {
+          apiBase: session.apiBase ?? getApiBaseUrl(),
+          serviceGeneration: getApiBaseGeneration(),
+          sessionGeneration: 0,
+          token: session.accessToken,
+          refreshToken: session.refreshToken,
+        }
+      : null
+  );
+  // 已确认身份（HTTP getMe 成功）绑定到具体服务、登录代与 sid；新服务或新登录必须重新确认。
+  const identityConfirmedKeyRef = useRef<string | null>(null);
   const [sessionEpoch, setSessionEpoch] = useState(0);
 
   const wsRef = useRef<NBotWsClient | null>(null);
@@ -158,16 +212,31 @@ export function AuthProvider({
     useState<WsConnectionState>('offline');
   const wsConnectionStateRef = useRef<WsConnectionState>('offline');
   wsConnectionStateRef.current = wsConnectionState;
-
+  // 首次 getMe 完成（成功或暂态失败）后再建立 WS；失败时允许握手但业务帧仍由身份确认门拦截。
   const [sessionReadyForWs, setSessionReadyForWs] = useState<boolean>(
     () => disableAutoWs || !session?.accessToken
   );
 
+  const currentIdentityKey = useCallback((): string | null => {
+    const identity = sessionIdentityRef.current;
+    if (!identity) return null;
+    return JSON.stringify([
+      identity.base,
+      serviceGenerationRef.current,
+      identity.userId,
+      identity.role,
+      identity.sid ?? '',
+    ]);
+  }, []);
+
   const clearLocalSession = useCallback((reason: string | null = null) => {
+    const ownership = credentialOwnershipRef.current;
     // 同步清空令牌引用，避免未决请求在下一帧渲染前继续读到旧令牌
     sessionGenerationRef.current += 1;
     sessionSubjectRef.current = null;
     sessionIdentityRef.current = null;
+    credentialOwnershipRef.current = null;
+    identityConfirmedKeyRef.current = null;
     clearNotificationAttentionSnapshots();
     tokenRef.current = null;
     refreshRef.current = null;
@@ -178,15 +247,12 @@ export function AuthProvider({
     setForbiddenNotice(null);
     setRevokedReason(reason);
     setSessionEpoch((value) => value + 1);
-    try {
-      window.localStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      // 忽略
-    }
+    removeStoredSessionForCredential(ownership);
   }, []);
 
   const setSession = useCallback((auth: AuthResp) => {
     const base = getApiBaseUrl();
+    const serviceGeneration = getApiBaseGeneration();
     const sid = readAccessTokenContext(auth.accessToken).sid;
     const previous = sessionIdentityRef.current;
     const continuation = Boolean(
@@ -204,6 +270,7 @@ export function AuthProvider({
     };
     // 同步刷新引用，保证 api.ts 在 401 静默续期后立刻重放原请求时携带全新 Bearer 令牌
     sessionGenerationRef.current += 1;
+    const nextGeneration = sessionGenerationRef.current;
     if (
       !previous ||
       previous.base !== base ||
@@ -217,9 +284,20 @@ export function AuthProvider({
       // 新服务/新登录：立即停用旧连接与旧会话回调，待目标服务以自身凭据确认会话后再建连收事件。
       wsRef.current?.dispose();
       wsRef.current = null;
+      identityConfirmedKeyRef.current = null;
+    } else {
+      const nextKey = JSON.stringify([base, serviceGeneration, auth.user.id, auth.user.role, sid ?? '']);
+      if (identityConfirmedKeyRef.current !== nextKey) identityConfirmedKeyRef.current = null;
     }
     sessionSubjectRef.current = { id: auth.user.id, role: auth.user.role };
     sessionIdentityRef.current = { base, userId: auth.user.id, role: auth.user.role, sid };
+    credentialOwnershipRef.current = {
+      apiBase: base,
+      serviceGeneration,
+      sessionGeneration: nextGeneration,
+      token: auth.accessToken,
+      refreshToken: auth.refreshToken,
+    };
     tokenRef.current = next.accessToken;
     refreshRef.current = next.refreshToken;
     setSessionState(next);
@@ -259,20 +337,23 @@ export function AuthProvider({
         getAccessToken: () => tokenRef.current,
         getRefreshToken: () => refreshRef.current,
         getSessionGeneration: () => sessionGenerationRef.current,
+        getCredentialOwnership: () => credentialOwnershipRef.current,
+        onCredentialOwnershipInvalid: () => clearLocalSession(null),
         onTokensRefreshed: setSession,
         onAuthRevoked: handleRevoked,
         onForbidden: handleForbidden,
       }),
-    [setSession, handleRevoked, handleForbidden]
+    [setSession, handleRevoked, handleForbidden, clearLocalSession]
   );
 
   const logout = useCallback(
     (reason: string | null = null) => {
+      const ownership = credentialOwnershipRef.current;
       const currentRefresh = refreshRef.current;
       clearLocalSession(reason);
-      if (currentRefresh && !reason) {
-        // 主动退出时异步通知服务端吊销当前设备刷新会话（不阻塞 UI 退出）
-        void api.logoutSession(currentRefresh).catch(() => undefined);
+      if (currentRefresh && ownership && !reason) {
+        // 主动退出只允许把旧刷新凭据发往其绑定的原服务；若地址已切换则由 request fail closed。
+        void api.logoutSession(currentRefresh, ownership).catch(() => undefined);
       }
     },
     [clearLocalSession, api]
@@ -282,6 +363,7 @@ export function AuthProvider({
   useEffect(() => {
     const unsubscribe = subscribeApiBaseChange((change) => {
       if (change.next === apiBaseRef.current) return;
+      const previousBase = apiBaseRef.current;
       apiBaseRef.current = change.next;
       serviceGenerationRef.current = change.generation;
       wsRef.current?.dispose();
@@ -290,6 +372,8 @@ export function AuthProvider({
       sessionGenerationRef.current += 1;
       sessionSubjectRef.current = null;
       sessionIdentityRef.current = null;
+      credentialOwnershipRef.current = null;
+      identityConfirmedKeyRef.current = null;
       clearNotificationAttentionSnapshots();
       tokenRef.current = null;
       refreshRef.current = null;
@@ -299,53 +383,87 @@ export function AuthProvider({
       setRevokedReason(null);
       setServiceGeneration(change.generation);
       setSessionEpoch((value) => value + 1);
-      try {
-        window.localStorage.removeItem(SESSION_STORAGE_KEY);
-      } catch {
-        // 忽略
-      }
+      removeStoredSessionForService(previousBase);
     });
     return unsubscribe;
   }, [api]);
 
-  // 冷启动/新登录校验本地缓存会话完成后再建立 WS，避免过期令牌触发 WS 竞态误判
+  // 冷启动/新登录校验本地缓存会话完成后再打开业务帧接收门；getMe 暂态失败按退避重试确认。
   useEffect(() => {
     if (disableAutoWs || !session?.accessToken) {
       return;
     }
-    let active = true;
-    const generation = sessionGenerationRef.current;
     const base = getApiBaseUrl();
     const serviceGenerationAtStart = getApiBaseGeneration();
+    const generation = sessionGenerationRef.current;
+    const identity = sessionIdentityRef.current;
+    if (!identity || identity.base !== base) return;
+    const confirmKey = JSON.stringify([
+      base,
+      serviceGenerationAtStart,
+      identity.userId,
+      identity.role,
+      identity.sid ?? '',
+    ]);
+    if (identityConfirmedKeyRef.current === confirmKey) {
+      setSessionReadyForWs(true);
+      return;
+    }
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let retryCount = 0;
     const stillCurrent = () =>
       active &&
       generation === sessionGenerationRef.current &&
       getApiBaseUrl() === base &&
-      getApiBaseGeneration() === serviceGenerationAtStart;
-    api
-      .getMe()
-      .then((res) => {
-        if (!stillCurrent()) return;
-        if (sessionSubjectRef.current && (sessionSubjectRef.current.id !== res.user.id || sessionSubjectRef.current.role !== res.user.role)) {
-          sessionGenerationRef.current += 1;
-          clearNotificationAttentionSnapshots();
-        }
-        sessionSubjectRef.current = { id: res.user.id, role: res.user.role };
-        setSessionState((prev) =>
-          prev && prev.apiBase === base ? { ...prev, user: res.user } : prev
-        );
-        setSessionReadyForWs(true);
-      })
-      .catch(() => {
-        // 401 已由 onAuthRevoked 统一清态，暂态网络错误仍放行 WS 进入退避重连
-        if (stillCurrent() && tokenRef.current) {
+      getApiBaseGeneration() === serviceGenerationAtStart &&
+      tokenRef.current === session.accessToken;
+    const confirm = () => {
+      if (!stillCurrent()) return;
+      api
+        .getMe()
+        .then((res) => {
+          if (!stillCurrent()) return;
+          if (sessionSubjectRef.current && (sessionSubjectRef.current.id !== res.user.id || sessionSubjectRef.current.role !== res.user.role)) {
+            sessionGenerationRef.current += 1;
+            if (credentialOwnershipRef.current) {
+              credentialOwnershipRef.current = {
+                ...credentialOwnershipRef.current,
+                sessionGeneration: sessionGenerationRef.current,
+              };
+            }
+            clearNotificationAttentionSnapshots();
+            const current = sessionIdentityRef.current;
+            if (current) {
+              sessionIdentityRef.current = { ...current, userId: res.user.id, role: res.user.role };
+            }
+          }
+          sessionSubjectRef.current = { id: res.user.id, role: res.user.role };
+          setSessionState((prev) =>
+            prev && prev.apiBase === base ? { ...prev, user: res.user } : prev
+          );
+          const key = currentIdentityKey();
+          if (key) {
+            identityConfirmedKeyRef.current = key;
+            setSessionReadyForWs(true);
+            wsRef.current?.notifyIdentityConfirmed();
+          }
+        })
+        .catch(() => {
+          if (!stillCurrent() || !tokenRef.current) return;
+          // getMe 暂态失败允许 WS 握手可用，但业务帧接收门保持关闭；沿用重连指数退避重试身份确认。
           setSessionReadyForWs(true);
-        }
-      });
+          const delay = Math.min(1000 * 2 ** retryCount, 15000);
+          retryCount += 1;
+          timer = setTimeout(confirm, delay);
+        });
+    };
+    confirm();
     return () => {
       active = false;
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [api, session?.accessToken, sessionEpoch, disableAutoWs]);
+  }, [api, session?.accessToken, sessionEpoch, disableAutoWs, currentIdentityKey]);
 
   useEffect(() => {
     if (!session?.accessToken) {
@@ -360,18 +478,31 @@ export function AuthProvider({
     const clientSessionGeneration = sessionGenerationRef.current;
     let clientDisposed = false;
     const clientRef: { current: NBotWsClient | null } = { current: null };
-    const isCurrentClient = () =>
-      !clientDisposed &&
-      clientRef.current !== null &&
-      wsRef.current === clientRef.current &&
-      getApiBaseUrl() === clientBase &&
-      getApiBaseGeneration() === clientServiceGeneration &&
-      tokenRef.current === clientToken &&
-      sessionGenerationRef.current === clientSessionGeneration;
+    const isCurrentClient = () => {
+      const ownership = credentialOwnershipRef.current;
+      return (
+        !clientDisposed &&
+        clientRef.current !== null &&
+        wsRef.current === clientRef.current &&
+        getApiBaseUrl() === clientBase &&
+        getApiBaseGeneration() === clientServiceGeneration &&
+        tokenRef.current === clientToken &&
+        sessionGenerationRef.current === clientSessionGeneration &&
+        ownership !== null &&
+        ownership.token === clientToken &&
+        ownership.apiBase === clientBase &&
+        ownership.serviceGeneration === clientServiceGeneration &&
+        ownership.sessionGeneration === clientSessionGeneration
+      );
+    };
     const client = new NBotWsClient({
       token: session.accessToken,
       apiBase: clientBase,
       isCurrent: isCurrentClient,
+      isIdentityConfirmed: () => {
+        const key = currentIdentityKey();
+        return Boolean(key && identityConfirmedKeyRef.current === key);
+      },
       onRevoked: (reason) => {
         if (isCurrentClient()) handleRevoked(reason);
       },
@@ -402,7 +533,7 @@ export function AuthProvider({
         wsRef.current = null;
       }
     };
-  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs]);
+  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey]);
 
   const subscribeWs = useCallback((listener: WsListener) => {
     listenersRef.current.add(listener);

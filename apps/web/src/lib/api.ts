@@ -218,6 +218,10 @@ export interface ApiHooks {
   getAccessToken: () => string | null;
   getRefreshToken?: () => string | null;
   getSessionGeneration?: () => number;
+  /** 会话凭据实际绑定的服务地址、登录代与凭据快照；与当前服务不一致时发送前 fail closed。 */
+  getCredentialOwnership?: () => CredentialOwnership | null;
+  /** 凭据归属未知或失配时通知认证上下文清除旧归属，避免旧令牌被继续使用。 */
+  onCredentialOwnershipInvalid?: () => void;
   onTokensRefreshed?: (auth: AuthResp) => void;
   onAuthRevoked?: (reason: string) => void;
   onForbidden?: (userMessage: string) => void;
@@ -238,6 +242,15 @@ let apiBaseGeneration = 0;
 let trackedApiBase: string | null = null;
 let apiBaseStorageBound = false;
 const apiBaseListeners = new Set<ApiBaseListener>();
+
+/** 访问凭据归属快照：服务地址、服务代、登录代与凭据必须同源，发送前据此核对当前归属。 */
+export interface CredentialOwnership {
+  apiBase: string;
+  serviceGeneration: number;
+  sessionGeneration: number;
+  token: string;
+  refreshToken: string | null;
+}
 
 type SessionIdentity = { token: string; generation: number; apiBase: string; serviceGeneration: number };
 export type RequestIdentity = SessionIdentity;
@@ -298,6 +311,8 @@ export function subscribeApiBaseChange(listener: ApiBaseListener): () => void {
     if (apiBaseListeners.size === 0 && apiBaseStorageBound && typeof window !== 'undefined') {
       window.removeEventListener('storage', handleApiBaseStorage);
       apiBaseStorageBound = false;
+      // 无订阅者时清空跟踪值，下一次订阅重新从共享存储建立起点，避免旧测试或旧页面残留地址。
+      trackedApiBase = null;
     }
   };
 }
@@ -371,6 +386,14 @@ export class NBotApiClient {
     });
   }
 
+  private authChangedError(): ApiClientError {
+    return new ApiClientError(401, {
+      code: ErrorCode.UNAUTHORIZED,
+      message: 'Credential ownership changed',
+      userMessage: '登录状态已变化，请重新进入会话',
+    });
+  }
+
   /** 正常新协议续期从当前访问令牌声明读取同登录同代信息；旧令牌无声明时保留旧协议引导请求。 */
   private buildRefreshRequestBody(refreshToken: string, origin: SessionIdentity | null): Record<string, unknown> {
     const claims = decodeAccessTokenRefreshClaims(origin?.token);
@@ -402,27 +425,56 @@ export class NBotApiClient {
     };
   }
 
-  /** 冻结本次访问的服务地址、登录代际与连接归属；令牌只在内存使用，不写入持久化或日志。 */
+  /** 冻结本次访问的服务地址、登录代际与凭据归属；令牌只在内存使用，不写入持久化或日志。 */
   public captureRequestIdentity(): SessionIdentity | null {
     const token = this.hooks.getAccessToken();
-    return token
-      ? {
-          token,
-          generation: this.hooks.getSessionGeneration?.() ?? 0,
-          apiBase: getApiBaseUrl(),
-          serviceGeneration: apiBaseGeneration,
-        }
-      : null;
+    if (!token) return null;
+    if (this.hooks.getCredentialOwnership) {
+      const ownership = this.hooks.getCredentialOwnership();
+      const generation = this.hooks.getSessionGeneration?.() ?? 0;
+      if (
+        !ownership ||
+        ownership.token !== token ||
+        ownership.sessionGeneration !== generation ||
+        !this.isServiceScopeCurrent(ownership.apiBase, ownership.serviceGeneration)
+      ) {
+        this.hooks.onCredentialOwnershipInvalid?.();
+        return null;
+      }
+      return {
+        token,
+        generation: ownership.sessionGeneration,
+        apiBase: ownership.apiBase,
+        serviceGeneration: ownership.serviceGeneration,
+      };
+    }
+    // 直接构造客户端的旧调用方没有归属钩子时，按调用瞬间的同源地址与令牌冻结身份。
+    return {
+      token,
+      generation: this.hooks.getSessionGeneration?.() ?? 0,
+      apiBase: getApiBaseUrl(),
+      serviceGeneration: apiBaseGeneration,
+    };
   }
 
   public isRequestIdentityCurrent(identity: SessionIdentity | null): boolean {
-    return Boolean(
-      identity &&
-      this.hooks.getAccessToken() === identity.token &&
-      (this.hooks.getSessionGeneration?.() ?? 0) === identity.generation &&
-      getApiBaseUrl() === identity.apiBase &&
-      apiBaseGeneration === identity.serviceGeneration,
-    );
+    if (!identity) return false;
+    if (this.hooks.getAccessToken() !== identity.token) return false;
+    if ((this.hooks.getSessionGeneration?.() ?? 0) !== identity.generation) return false;
+    if (!this.isServiceScopeCurrent(identity.apiBase, identity.serviceGeneration)) return false;
+    if (this.hooks.getCredentialOwnership) {
+      const ownership = this.hooks.getCredentialOwnership();
+      if (
+        !ownership ||
+        ownership.token !== identity.token ||
+        ownership.sessionGeneration !== identity.generation ||
+        ownership.apiBase !== identity.apiBase ||
+        ownership.serviceGeneration !== identity.serviceGeneration
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** 发送时的登录会话是否仍是当前会话；未携带登录态的请求仅在仍未登录且同归属时视为当前。 */
@@ -472,18 +524,62 @@ export class NBotApiClient {
   /** 通用 JSON 请求方法（内置 30s 超时与 401 过期单次静默续期） */
   public async request<T>(
     path: string,
-    init: RequestInit & { timeoutMs?: number; skipRefresh?: boolean; notifyForbidden?: boolean } = {}
+    init: RequestInit & {
+      timeoutMs?: number;
+      skipRefresh?: boolean;
+      notifyForbidden?: boolean;
+      expectedOwnership?: CredentialOwnership | null;
+    } = {}
   ): Promise<T> {
     const {
-      timeoutMs = DEFAULT_TIMEOUT_MS, skipRefresh = false, notifyForbidden = true, ...fetchInit
+      timeoutMs = DEFAULT_TIMEOUT_MS,
+      skipRefresh = false,
+      notifyForbidden = true,
+      expectedOwnership = null,
+      ...fetchInit
     } = init;
-    const base = getApiBaseUrl();
-    const serviceGeneration = apiBaseGeneration;
-    const requestIdentity = this.captureRequestIdentity();
-    const token = requestIdentity?.token ?? null;
     const headers = new Headers(fetchInit.headers);
-    if (token && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${token}`);
+    const explicitAuthorization = headers.get('Authorization');
+    const tokenBefore = this.hooks.getAccessToken();
+    let base: string;
+    let serviceGeneration: number;
+    let requestIdentity: SessionIdentity | null = null;
+
+    if (expectedOwnership) {
+      // 主动登出等已清理本地态的请求只允许发往原归属地址，服务已切换则直接拒绝。
+      base = expectedOwnership.apiBase;
+      serviceGeneration = expectedOwnership.serviceGeneration;
+      if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+        throw this.serviceChangedError();
+      }
+      if (explicitAuthorization) {
+        throw this.authChangedError();
+      }
+    } else if (tokenBefore) {
+      requestIdentity = this.captureRequestIdentity();
+      if (!requestIdentity) {
+        throw this.authChangedError();
+      }
+      base = requestIdentity.apiBase;
+      serviceGeneration = requestIdentity.serviceGeneration;
+      if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+        throw this.serviceChangedError();
+      }
+      if (explicitAuthorization) {
+        if (explicitAuthorization !== `Bearer ${requestIdentity.token}`) {
+          throw this.authChangedError();
+        }
+      } else {
+        headers.set('Authorization', `Bearer ${requestIdentity.token}`);
+      }
+    } else {
+      if (explicitAuthorization) {
+        // 无当前凭据归属时不得携带任何显式旧授权头发送。
+        this.hooks.onCredentialOwnershipInvalid?.();
+        throw this.authChangedError();
+      }
+      base = getApiBaseUrl();
+      serviceGeneration = apiBaseGeneration;
     }
     if (
       fetchInit.body &&
@@ -508,44 +604,67 @@ export class NBotApiClient {
     }
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-    let res: Response;
+    let res: Response | null = null;
+    let payload: ApiResponse<T> | null = null;
     try {
-      res = await fetch(`${base}${path}`, {
-        ...fetchInit,
-        headers,
-        signal: controller.signal,
-      });
-    } catch (err) {
+      try {
+        res = await fetch(`${base}${path}`, {
+          ...fetchInit,
+          headers,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+          throw this.serviceChangedError();
+        }
+        const aborted = controller.signal.aborted || (err as { name?: string })?.name === 'AbortError';
+        throw new ApiClientError(0, {
+          code: ErrorCode.INTERNAL_ERROR,
+          message: aborted ? 'Request timed out or aborted' : String(err),
+          userMessage: aborted
+            ? '请求超时，请检查网络后重试'
+            : '网络不太顺畅，请稍后再试',
+        });
+      }
+
+      // 旧服务地址的响应（含 401/403/续期结果）在进入任何状态前按发出时归属丢弃。
       if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
         throw this.serviceChangedError();
       }
-      const aborted = (err as { name?: string })?.name === 'AbortError';
-      throw new ApiClientError(0, {
-        code: ErrorCode.INTERNAL_ERROR,
-        message: aborted ? 'Request timed out or aborted' : String(err),
-        userMessage: aborted
-          ? '请求超时，请检查网络后重试'
-          : '网络不太顺畅，请稍后再试',
-      });
+
+      // 响应体完整读完前，超时、外部中止与在途登记都保持有效，切服可立即取消慢正文读取。
+      try {
+        payload = (await res.json()) as ApiResponse<T>;
+      } catch (err) {
+        if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+          throw this.serviceChangedError();
+        }
+        const aborted = controller.signal.aborted || (err as { name?: string })?.name === 'AbortError';
+        if (aborted) {
+          throw new ApiClientError(0, {
+            code: ErrorCode.INTERNAL_ERROR,
+            message: 'Request timed out or aborted',
+            userMessage: '请求超时，请检查网络后重试',
+          });
+        }
+        // 非 JSON 异常兜底为通俗中文提示
+        payload = null;
+      }
+      if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
+        throw this.serviceChangedError();
+      }
     } finally {
       clearTimeout(timer);
       externalSignal?.removeEventListener('abort', onExternalAbort);
       this.inflight.delete(controller);
     }
 
-    // 旧服务地址的响应（含 401/403/续期结果）在进入任何状态前按发出时归属丢弃。
-    if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
-      throw this.serviceChangedError();
-    }
-
-    let payload: ApiResponse<T> | null = null;
-    try {
-      payload = (await res.json()) as ApiResponse<T>;
-    } catch {
-      // 非 JSON 异常兜底为通俗中文提示
-    }
-    if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
-      throw this.serviceChangedError();
+    if (!res) {
+      throw new ApiClientError(0, {
+        code: ErrorCode.INTERNAL_ERROR,
+        message: 'Response unavailable',
+        userMessage: '网络不太顺畅，请稍后再试',
+      });
     }
 
     if (!res.ok || !payload || !payload.ok) {
@@ -631,7 +750,8 @@ export class NBotApiClient {
         return { status: 'failed' };
       }
       this.refreshingOrigin = origin;
-      const promise = (async (): Promise<RefreshOutcome> => {
+      let promise: Promise<RefreshOutcome> | null = null;
+      promise = (async (): Promise<RefreshOutcome> => {
         try {
           const refreshed = await this.request<AuthResp>('/api/v1/auth/refresh', {
             method: 'POST',
@@ -655,8 +775,11 @@ export class NBotApiClient {
           }
           return { status: 'failed' };
         } finally {
-          this.refreshingPromise = null;
-          this.refreshingOrigin = undefined;
+          // 旧服务续期收尾只释放自己仍持有的引用，不能清空新服务已安装的在途续期。
+          if (promise !== null && this.refreshingPromise === promise) {
+            this.refreshingPromise = null;
+            this.refreshingOrigin = undefined;
+          }
         }
       })();
       this.refreshingPromise = promise;
@@ -695,7 +818,11 @@ export class NBotApiClient {
   }
 
   public refreshSession(refreshToken: string): Promise<AuthResp> {
+    const token = this.hooks.getAccessToken();
     const origin = this.captureRequestIdentity();
+    if (token && !origin) {
+      return Promise.reject(this.authChangedError());
+    }
     return this.request('/api/v1/auth/refresh', {
       method: 'POST',
       body: JSON.stringify(this.buildRefreshRequestBody(refreshToken, origin)),
@@ -703,11 +830,15 @@ export class NBotApiClient {
     });
   }
 
-  public logoutSession(refreshToken: string): Promise<{ loggedOut: boolean }> {
+  public logoutSession(
+    refreshToken: string,
+    expectedOwnership?: CredentialOwnership | null
+  ): Promise<{ loggedOut: boolean }> {
     return this.request('/api/v1/auth/logout', {
       method: 'POST',
       body: JSON.stringify({ refreshToken }),
       skipRefresh: true,
+      ...(expectedOwnership ? { expectedOwnership } : {}),
     });
   }
 
@@ -1091,16 +1222,29 @@ export class NBotApiClient {
   ): Promise<ChatPdfDraftDto> {
     const path = pdfDraftPath(conversationId, draftId);
     const { signal, onProgress, onUploaded } = options;
-    const base = getApiBaseUrl();
-    const serviceGeneration = apiBaseGeneration;
+    const requireIdentity = (): SessionIdentity => {
+      const identity = this.captureRequestIdentity();
+      if (!identity || !this.isRequestIdentityCurrent(identity)) {
+        throw this.authChangedError();
+      }
+      return identity;
+    };
     const send = () => new Promise<{
       status: number;
       payload: ApiResponse<ChatPdfDraftDto> | null;
-      identity: SessionIdentity | null;
+      identity: SessionIdentity;
     }>(
       (resolve, reject) => {
-        signal.throwIfAborted();
-        const identity = this.captureRequestIdentity();
+        let identity: SessionIdentity;
+        try {
+          signal.throwIfAborted();
+          identity = requireIdentity();
+        } catch (error) {
+          reject(error);
+          return;
+        }
+        const base = identity.apiBase;
+        const serviceGeneration = identity.serviceGeneration;
         const xhr = new XMLHttpRequest();
         const abort = () => xhr.abort();
         const unsubscribeService = subscribeApiBaseChange(() => {
@@ -1114,6 +1258,10 @@ export class NBotApiClient {
           cleanup();
           if (!this.isServiceScopeCurrent(base, serviceGeneration)) {
             reject(this.serviceChangedError());
+            return;
+          }
+          if (!this.isRequestIdentityCurrent(identity)) {
+            reject(this.authChangedError());
             return;
           }
           const message = 'PDF 上传或读取中断，请重新选择文件';
@@ -1135,13 +1283,16 @@ export class NBotApiClient {
             reject(this.serviceChangedError());
             return;
           }
+          if (!this.isRequestIdentityCurrent(identity)) {
+            reject(this.authChangedError());
+            return;
+          }
           reject(signal.reason ?? new DOMException('Upload aborted', 'AbortError'));
         };
         xhr.open('POST', `${base}${path}`);
         xhr.responseType = 'json';
         xhr.timeout = DEFAULT_TIMEOUT_MS;
-        const token = identity?.token ?? null;
-        if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        xhr.setRequestHeader('Authorization', `Bearer ${identity.token}`);
         const form = new FormData();
         form.append('file', file);
         signal.addEventListener('abort', abort, { once: true });
@@ -1157,7 +1308,10 @@ export class NBotApiClient {
     const complete = async (skipRefresh: boolean): Promise<ChatPdfDraftDto> => {
       const { status, payload, identity } = await send();
       signal.throwIfAborted();
+      const base = identity.apiBase;
+      const serviceGeneration = identity.serviceGeneration;
       if (!this.isServiceScopeCurrent(base, serviceGeneration)) throw this.serviceChangedError();
+      if (!this.isRequestIdentityCurrent(identity)) throw this.authChangedError();
       if (status >= 200 && status < 300 && payload?.ok) return payload.data;
       const error = payload && !payload.ok ? payload.error : {
         code: ErrorCode.INTERNAL_ERROR,

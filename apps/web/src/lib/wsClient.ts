@@ -107,8 +107,10 @@ export interface WsClientOptions {
   onStateChange?: WsStateListener;
   /** 发出时绑定的服务地址；地址切换后旧连接/回调/心跳/重连均失效。 */
   apiBase?: string;
-  /** 连接实例归属校验：服务地址、登录身份与当前客户端实例任一变化即返回 false。 */
+  /** 连接实例归属校验：服务地址、登录身份、凭据归属与当前客户端实例任一变化即返回 false。 */
   isCurrent?: () => boolean;
+  /** 业务帧接收门：新服务/新登录需 HTTP getMe 成功确认后返回 true；未提供时保持旧行为。 */
+  isIdentityConfirmed?: () => boolean;
   /** 可选注入自定义 WebSocket 构造器（供单元测试模拟） */
   WebSocketImpl?: typeof WebSocket;
 }
@@ -144,8 +146,10 @@ export class NBotWsClient {
   private retryCount = 0;
   private globalListenersBound = false;
   private readonly apiBase: string;
-  /** 仅当前连接完成服务端鉴权确认（ws.connected）后才接收业务事件。 */
+  /** 仅当前连接完成服务端鉴权确认（ws.connected）且 HTTP 身份确认成功后才接收业务事件。 */
   private confirmed = false;
+  private connectedEvent: WsEvent | null = null;
+  private connectedDelivered = false;
 
   constructor(options: WsClientOptions) {
     this.options = options;
@@ -158,6 +162,18 @@ export class NBotWsClient {
   /** 连接实例是否仍属于当前服务地址与登录身份；旧连接的回调/定时器/入站均据此停用。 */
   private isActive(): boolean {
     return !this.disposed && (this.options.isCurrent ? this.options.isCurrent() : true);
+  }
+
+  private identityConfirmed(): boolean {
+    return this.options.isIdentityConfirmed ? this.options.isIdentityConfirmed() : true;
+  }
+
+  /** HTTP 身份确认成功后放行此前暂存的 ws.connected 确认帧，业务帧仍需同时满足两项确认。 */
+  public notifyIdentityConfirmed(): void {
+    if (!this.isActive() || !this.confirmed || this.connectedDelivered || !this.connectedEvent) return;
+    if (!this.identityConfirmed()) return;
+    this.connectedDelivered = true;
+    this.dispatch(this.connectedEvent);
   }
 
   public subscribe(listener: WsListener): () => void {
@@ -279,6 +295,8 @@ export class NBotWsClient {
     const socket = this.socket;
     this.socket = null;
     this.confirmed = false;
+    this.connectedEvent = null;
+    this.connectedDelivered = false;
     if (socket) {
       socket.onopen = null;
       socket.onmessage = null;
@@ -333,6 +351,8 @@ export class NBotWsClient {
     const ws = new Impl(buildWsUrl(this.apiBase));
     this.socket = ws;
     this.confirmed = false;
+    this.connectedEvent = null;
+    this.connectedDelivered = false;
 
     ws.onopen = () => {
       if (this.socket !== ws || !this.isActive()) {
@@ -381,10 +401,15 @@ export class NBotWsClient {
           this.handlePong(parsed.payload?.nonce);
           return;
         }
-        // 新服务必须先以 ws.connected 确认当前会话，确认前的业务帧（含缺代际原卡帧）一律丢弃。
+        // 新服务必须先以 ws.connected 确认连接，且 HTTP 身份确认属于当前服务与登录后才接收业务帧。
         if (frameType === 'ws.connected') {
           this.confirmed = true;
-        } else if (!this.confirmed) {
+          this.connectedEvent = parsed;
+          this.connectedDelivered = false;
+          this.notifyIdentityConfirmed();
+          return;
+        }
+        if (!this.confirmed || !this.identityConfirmed()) {
           return;
         }
         this.dispatch(parsed);
@@ -397,6 +422,8 @@ export class NBotWsClient {
       if (this.socket !== ws) return;
       this.socket = null;
       this.confirmed = false;
+      this.connectedEvent = null;
+      this.connectedDelivered = false;
       this.clearHeartbeat();
       this.clearProbeTimer();
       this.setState('offline');
@@ -445,6 +472,8 @@ export class NBotWsClient {
   public dispose(): void {
     this.disposed = true;
     this.confirmed = false;
+    this.connectedEvent = null;
+    this.connectedDelivered = false;
     this.clearHeartbeat();
     this.clearProbeTimer();
     this.clearReconnectTimer();

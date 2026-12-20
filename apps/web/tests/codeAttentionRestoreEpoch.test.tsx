@@ -10,7 +10,12 @@ import { ErrorCode, type AuthResp, type CodeApprovalDto, type CodeAttentionEvent
   type CodeWorkspaceStatusDto, type UserSummary, type WsEvent } from '@nbot/shared';
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
-import { setApiBaseUrl } from '../src/lib/api';
+import {
+  getApiBaseGeneration,
+  NBotApiClient,
+  setApiBaseUrl,
+  type CredentialOwnership,
+} from '../src/lib/api';
 
 const owner: UserSummary = {
   id: '10000000-0000-4000-8000-000000000001',
@@ -120,10 +125,12 @@ interface RequestLog {
   authorization: string | null;
 }
 
-function createHarness(initial: { sid?: string; dataEpoch?: string; permissionGeneration?: string } = {}) {
+function createHarness(initial: { sid?: string; dataEpoch?: string; permissionGeneration?: string; meFailures?: number } = {}) {
   let sid = initial.sid ?? 'sid-epoch-1';
   let dataEpoch = initial.dataEpoch ?? 'epoch-1';
   let permissionGeneration = initial.permissionGeneration ?? '1000001';
+  const meFailures = initial.meFailures ?? 0;
+  let meCalls = 0;
   let approval = makeApproval();
   let question = makeQuestion();
   let revision = 10n;
@@ -203,7 +210,8 @@ function createHarness(initial: { sid?: string; dataEpoch?: string; permissionGe
     onmessage: ((event: MessageEvent) => void) | null = null;
     onclose: ((event: CloseEvent) => void) | null = null;
     onerror: ((event: Event) => void) | null = null;
-    send(_data: string): void {}
+    sent: string[] = [];
+    send(data: string): void { this.sent.push(data); }
     close(): void { this.readyState = 3; }
     constructor(public readonly url: string) {
       FakeWebSocket.instances.push(this);
@@ -226,6 +234,10 @@ function createHarness(initial: { sid?: string; dataEpoch?: string; permissionGe
 
     if (url.pathname === '/api/v1/auth/status') return ok({ hasOwner: true });
     if (url.pathname === '/api/v1/auth/me') {
+      meCalls += 1;
+      if (meCalls <= meFailures) {
+        return fail({ code: ErrorCode.INTERNAL_ERROR, message: 'temporary unavailable', userMessage: '服务暂时不可用' }, 503);
+      }
       const meUser = activeUserId === otherOwner.id ? otherOwner : owner;
       return ok({ user: meUser, sid, dataEpoch, permissionGeneration });
     }
@@ -382,8 +394,11 @@ function createHarness(initial: { sid?: string; dataEpoch?: string; permissionGe
     get approvalReadCalls() { return approvalReadCalls; },
     get restoreRequests() { return restoreRequests; },
     get context() { return { sid, dataEpoch, permissionGeneration }; },
+    get meCalls() { return meCalls; },
     currentToken() { return tokenRef; },
     emit(event: WsEvent) { act(() => dispatchWs?.(event)); },
+    socketOnMessage(index = 0) { return FakeWebSocket.instances[index]?.onmessage ?? null; },
+    socketSent(index = 0) { return FakeWebSocket.instances[index]?.sent ?? []; },
     async restoreBackup() {
       try {
         await apiRef!.restoreBackup({ objectKey: 's23-tampered-backup', confirmed: true }, tokenRef);
@@ -818,6 +833,7 @@ function createDualServiceHarness() {
       return hold.promise;
     }
     if (url.pathname === '/api/v1/auth/status') return ok({ hasOwner: true });
+    if (url.pathname === '/api/v1/auth/logout' && method === 'POST') return ok({ loggedOut: true });
     if (url.pathname === '/api/v1/auth/login' && method === 'POST') {
       service.loginCalls += 1;
       return ok(sessionFor(service.sid, service.dataEpoch, service.user));
@@ -946,8 +962,21 @@ function createDualServiceHarness() {
   const session = sessionFor('sid-svc-a', 'epoch-svc-a', owner);
   setApiBaseUrl(baseA);
   window.localStorage.setItem('nbot.auth.session', JSON.stringify({ ...session, apiBase: baseA }));
-  render(
+  let apiRef: ReturnType<typeof useAuth>['api'] | null = null;
+  let signOut: (() => void) | null = null;
+  let tokenRef: string | null = null;
+  function Bridge() {
+    const auth = useAuth();
+    useEffect(() => {
+      apiRef = auth.api;
+      signOut = auth.logout;
+      tokenRef = auth.accessToken;
+    }, [auth.api, auth.logout, auth.accessToken]);
+    return null;
+  }
+  const rendered = render(
     <AuthProvider initialSession={session} disableAutoWs={false}>
+      <Bridge />
       <AppContent initialPath="/chat" />
     </AuthProvider>,
   );
@@ -969,6 +998,10 @@ function createDualServiceHarness() {
     tokenA, tokenB,
     waitSocket,
     holdNext,
+    unmount: () => rendered.unmount(),
+    get api() { return apiRef!; },
+    logout() { act(() => signOut?.()); },
+    currentToken() { return tokenRef; },
     forbidden403: (message = '无访问权限') =>
       fail({ code: ErrorCode.FORBIDDEN, message: 'owner only', userMessage: message }, 403),
     unauthorized401: () =>
@@ -1212,4 +1245,475 @@ it('rotates on permissionGeneration, dataEpoch and service address changes and d
   app.reconnect({ sid: 'sid-other', dataEpoch: 'epoch-other', permissionGeneration: '1000001' });
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
   expect(screen.queryByText(/node scripts\/s23-restored\.mjs/)).toBeNull();
+});
+
+// S23 第 19 轮（M2-BIZ-30）：新登录 getMe 暂态失败期间握手可用但业务帧不进入页面，恢复确认后正常收帧。
+it('keeps business frames gated when getMe transiently fails and receives after confirmation', async () => {
+  const app = createHarness({ meFailures: 1 });
+  await waitFor(() => expect(app.socketOnMessage(0)).toBeTypeOf('function'));
+  expect(app.meCalls).toBe(1);
+  expect(app.socketSent(0).some((line) => (JSON.parse(line) as { type?: string }).type === 'auth')).toBe(true);
+  const dialog = await openInbox();
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^恢复审批/ }));
+  await waitForWorkbenchReady();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  const onMessage = app.socketOnMessage(0)!;
+  const sourceBefore = app.sourceRequests.length;
+  act(() => {
+    onMessage({ data: JSON.stringify({ type: 'ws.connected', timestamp: occurredAt,
+      payload: { userId: owner.id, role: owner.role, sid: 'sid-epoch-1', dataEpoch: 'epoch-1', permissionGeneration: '1000001' } }) } as MessageEvent);
+    onMessage({ data: JSON.stringify({ type: 'code.approval.requested', timestamp: occurredAt,
+      payload: { approval: { id: ids.approval, codeSessionId: ids.session } } }) } as MessageEvent);
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  expect(app.sourceRequests.length).toBe(sourceBefore);
+
+  // getMe 按既有退避重试成功，此前暂存的 ws.connected 放行；随后业务帧正常进入页面。
+  await waitFor(() => expect(app.meCalls).toBeGreaterThanOrEqual(2), { timeout: 2500 });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+  const afterConfirm = app.sourceRequests.length;
+  act(() => {
+    onMessage({ data: JSON.stringify({ type: 'code.approval.requested', timestamp: occurredAt,
+      payload: { approval: { id: ids.approval, codeSessionId: ids.session } } }) } as MessageEvent);
+  });
+  await waitFor(() => expect(app.sourceRequests.length).toBeGreaterThan(afterConfirm));
+
+  // 已确认同服务普通重连不需要再次 getMe，业务帧仍正常接收。
+  const meAfterConfirm = app.meCalls;
+  const reconnectBaseline = app.sourceRequests.length;
+  act(() => {
+    onMessage({ data: JSON.stringify({ type: 'ws.connected', timestamp: occurredAt,
+      payload: { userId: owner.id, role: owner.role, sid: 'sid-epoch-1', dataEpoch: 'epoch-1', permissionGeneration: '1000001' } }) } as MessageEvent);
+    onMessage({ data: JSON.stringify({ type: 'code.approval.requested', timestamp: occurredAt,
+      payload: { approval: { id: ids.approval, codeSessionId: ids.session } } }) } as MessageEvent);
+  });
+  await waitFor(() => expect(app.sourceRequests.length).toBeGreaterThan(reconnectBaseline));
+  expect(app.meCalls).toBe(meAfterConfirm);
+});
+
+// S23 第 19 轮（M2-ENG-34）：B 登录先落盘、旧标签随后处理切服通知时不得删掉 B 的有效持久登录。
+it('preserves a newer service login when an old tab processes a delayed service-change notification', async () => {
+  const app = createDualServiceHarness();
+  const socketA = await app.waitSocket(app.serviceA.base);
+  await waitFor(() => expect(app.serviceA.requests.some((item) => item.pathname === '/api/v1/auth/me')).toBe(true));
+  const sessionB = sessionFor(app.serviceB.sid, app.serviceB.dataEpoch, owner);
+  window.localStorage.setItem('nbot.apiBaseUrl', app.serviceB.base);
+  window.localStorage.setItem('nbot.auth.session', JSON.stringify({ ...sessionB, apiBase: app.serviceB.base }));
+  act(() => { window.dispatchEvent(new StorageEvent('storage', { key: 'nbot.apiBaseUrl' })); });
+  expect(await screen.findByRole('button', { name: /登录 NBot/ })).toBeInTheDocument();
+  expect(socketA.closedWith).toBe(1000);
+  const storedAfter = JSON.parse(window.localStorage.getItem('nbot.auth.session') ?? 'null') as Record<string, unknown> | null;
+  expect(storedAfter?.accessToken).toBe(sessionB.accessToken);
+  expect(storedAfter?.apiBase).toBe(app.serviceB.base);
+  expect(app.serviceB.requests.every((item) => item.authorization !== `Bearer ${app.tokenA}`)).toBe(true);
+
+  // 模拟刷新/新开标签：共享存储中的 B 登录仍然有效。
+  app.unmount();
+  function PersistedSessionProbe() {
+    const { user, accessToken, logout } = useAuth();
+    return (
+      <div>
+        <span data-testid="persisted-session">{user ? `${user.id}:${accessToken}` : 'none'}</span>
+        <button type="button" onClick={() => logout()}>退出登录</button>
+      </div>
+    );
+  }
+  render(<AuthProvider disableAutoWs><PersistedSessionProbe /></AuthProvider>);
+  expect(await screen.findByTestId('persisted-session')).toHaveTextContent(`${owner.id}:${sessionB.accessToken}`);
+  fireEvent.click(screen.getByRole('button', { name: '退出登录' }));
+  await waitFor(() => expect(window.localStorage.getItem('nbot.auth.session')).toBeNull());
+});
+
+// S23 第 19 轮（M2-BIZ-27/M2-ENG-31）：跨标签地址已落盘但 storage 通知未处理时，收件箱定时刷新必须 fail closed。
+it('fails closed for inbox timer refresh when another tab changed the address before storage notification', async () => {
+  const app = createDualServiceHarness();
+  const socketA = await app.waitSocket(app.serviceA.base);
+  await waitFor(() => expect(app.serviceA.requests.some((item) => item.pathname === '/api/v1/auth/me')).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  act(() => {
+    socketA.serverSend({ type: 'ws.connected', timestamp: occurredAt,
+      payload: { userId: owner.id, role: owner.role, sid: app.serviceA.sid, dataEpoch: app.serviceA.dataEpoch,
+        permissionGeneration: app.serviceA.permissionGeneration } });
+  });
+  await openInbox();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  const aBefore = app.serviceA.requests.length;
+  const bBefore = app.serviceB.requests.length;
+  act(() => {
+    socketA.serverSend({ type: 'code.attention.changed', timestamp: occurredAt,
+      payload: { revision: '777', affectedIds: [], refetchAll: true, dataEpoch: app.serviceA.dataEpoch } });
+  });
+  // 另一标签已写入新地址，本标签尚未收到 storage 通知；定时刷新到期时必须拒绝携带旧凭据。
+  window.localStorage.setItem('nbot.apiBaseUrl', app.serviceB.base);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+  expect(await screen.findByRole('button', { name: /登录 NBot/ })).toBeInTheDocument();
+  expect(app.serviceA.requests.length).toBe(aBefore);
+  const bAfter = app.serviceB.requests.slice(bBefore);
+  expect(bAfter.every((item) => item.authorization === null)).toBe(true);
+  expect(app.serviceB.requests.every((item) => item.authorization !== `Bearer ${app.tokenA}`)).toBe(true);
+  expect(window.localStorage.getItem('nbot.auth.session')).toBeNull();
+});
+
+// S23 第 19 轮（M2-BIZ-27/M2-ENG-31）：用户在延迟通知窗口主动刷新收件箱时同样拒绝把旧凭据发往新地址。
+it('fails closed when user refreshes inbox after another tab changed the address before storage notification', async () => {
+  const app = createDualServiceHarness();
+  const socketA = await app.waitSocket(app.serviceA.base);
+  await waitFor(() => expect(app.serviceA.requests.some((item) => item.pathname === '/api/v1/auth/me')).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  act(() => {
+    socketA.serverSend({ type: 'ws.connected', timestamp: occurredAt,
+      payload: { userId: owner.id, role: owner.role, sid: app.serviceA.sid, dataEpoch: app.serviceA.dataEpoch,
+        permissionGeneration: app.serviceA.permissionGeneration } });
+  });
+  const dialog = await openInbox();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  const aBefore = app.serviceA.requests.length;
+  const bBefore = app.serviceB.requests.length;
+  window.localStorage.setItem('nbot.apiBaseUrl', app.serviceB.base);
+  fireEvent.click(within(dialog).getByRole('button', { name: '刷新' }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  expect(await screen.findByRole('button', { name: /登录 NBot/ })).toBeInTheDocument();
+  expect(app.serviceA.requests.length).toBe(aBefore);
+  const bAfter = app.serviceB.requests.slice(bBefore);
+  expect(bAfter.every((item) => item.authorization === null)).toBe(true);
+  expect(app.serviceB.requests.every((item) => item.authorization !== `Bearer ${app.tokenA}`)).toBe(true);
+  expect(window.localStorage.getItem('nbot.auth.session')).toBeNull();
+});
+
+// S23 第 19 轮（M2-BIZ-27/M2-ENG-31）：通用请求、显式授权头、PDF 上传与主动登出在凭据归属失配时拒绝发送。
+it('fails closed for generic requests, explicit headers, PDF upload and logout when credential ownership mismatches', async () => {
+  const baseA = 'http://svc-a.s23.test';
+  const baseB = 'http://svc-b.s23.test';
+  const fetchCalls: Array<{ url: string; method: string; auth: string | null; body: string | null }> = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    fetchCalls.push({
+      url: String(input),
+      method: (init?.method ?? 'GET').toUpperCase(),
+      auth: new Headers(init?.headers).get('Authorization'),
+      body: init?.body ? String(init.body) : null,
+    });
+    return new Response(JSON.stringify({ ok: true, data: {} }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  });
+  const makeState = (base: string) => {
+    const ownership: CredentialOwnership = {
+      apiBase: base, serviceGeneration: getApiBaseGeneration(), sessionGeneration: 1,
+      token: 'token-a', refreshToken: 'refresh-a',
+    };
+    const state = {
+      token: 'token-a' as string | null,
+      refresh: 'refresh-a' as string | null,
+      generation: 1,
+      ownership: ownership as CredentialOwnership | null,
+    };
+    let invalidations = 0;
+    const client = new NBotApiClient({
+      getAccessToken: () => state.token,
+      getRefreshToken: () => state.refresh,
+      getSessionGeneration: () => state.generation,
+      getCredentialOwnership: () => state.ownership,
+      onCredentialOwnershipInvalid: () => {
+        invalidations += 1;
+        state.ownership = null;
+        state.token = null;
+        state.refresh = null;
+      },
+      onTokensRefreshed: () => undefined,
+      onAuthRevoked: () => undefined,
+      onForbidden: () => undefined,
+    });
+    return { client, state, get invalidations() { return invalidations; } };
+  };
+
+  // 同服务请求正常发送；地址已落盘但通知未处理时，通用请求不向新地址发送旧 Bearer 并清除旧归属。
+  setApiBaseUrl(baseA);
+  const first = makeState(baseA);
+  await expect(first.client.request('/api/v1/ping')).resolves.toEqual({});
+  expect(fetchCalls.at(-1)?.url).toBe(`${baseA}/api/v1/ping`);
+  expect(fetchCalls.at(-1)?.auth).toBe('Bearer token-a');
+  const beforeMismatch = fetchCalls.length;
+  window.localStorage.setItem('nbot.apiBaseUrl', baseB);
+  await expect(first.client.request('/api/v1/ping')).rejects.toMatchObject({ status: 401 });
+  expect(first.invalidations).toBe(1);
+  expect(fetchCalls.length).toBe(beforeMismatch);
+  expect(fetchCalls.every((item) => !item.url.startsWith(baseB))).toBe(true);
+
+  // 显式授权头必须与当前凭据归属一致；旧令牌显式头被拒绝，同归属头正常发送。
+  setApiBaseUrl(baseA);
+  const second = makeState(baseA);
+  const beforeExplicit = fetchCalls.length;
+  await expect(second.client.request('/api/v1/backups/restore', {
+    method: 'POST', body: '{}', skipRefresh: true, headers: { Authorization: 'Bearer old-token' },
+  })).rejects.toMatchObject({ status: 401 });
+  expect(fetchCalls.length).toBe(beforeExplicit);
+  await expect(second.client.request('/api/v1/backups/restore', {
+    method: 'POST', body: '{}', skipRefresh: true, headers: { Authorization: 'Bearer token-a' },
+  })).resolves.toEqual({});
+  expect(fetchCalls.at(-1)?.url).toBe(`${baseA}/api/v1/backups/restore`);
+  expect(fetchCalls.at(-1)?.auth).toBe('Bearer token-a');
+
+  // PDF 共享上传：地址失配时在构造 XHR 前拒绝；同服务上传仍携带当前凭据发往原地址。
+  class FakeXhr {
+    static instances: FakeXhr[] = [];
+    upload: { onprogress: ((event: ProgressEvent) => void) | null; onload: (() => void) | null } = {
+      onprogress: null, onload: null,
+    };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    ontimeout: (() => void) | null = null;
+    onabort: (() => void) | null = null;
+    responseType = '';
+    timeout = 0;
+    status = 0;
+    response: unknown = null;
+    method = '';
+    url = '';
+    headers: Record<string, string> = {};
+    sent = false;
+    constructor() { FakeXhr.instances.push(this); }
+    open(method: string, url: string) { this.method = method; this.url = url; }
+    setRequestHeader(name: string, value: string) { this.headers[name] = value; }
+    abort() { this.onabort?.(); }
+    send() {
+      this.sent = true;
+      queueMicrotask(() => {
+        this.status = 200;
+        this.response = { ok: true, data: {} };
+        this.onload?.();
+      });
+    }
+  }
+  vi.stubGlobal('XMLHttpRequest', FakeXhr as unknown as typeof XMLHttpRequest);
+  setApiBaseUrl(baseA);
+  const pdfMismatch = makeState(baseA);
+  window.localStorage.setItem('nbot.apiBaseUrl', baseB);
+  const xhrBefore = FakeXhr.instances.length;
+  await expect(pdfMismatch.client.uploadChatPdfDraft('conv-1', 'draft-1', new File(['pdf'], 'a.pdf'), {
+    signal: new AbortController().signal, onProgress: () => undefined, onUploaded: () => undefined,
+  })).rejects.toMatchObject({ status: 401 });
+  expect(FakeXhr.instances.length).toBe(xhrBefore);
+  expect(pdfMismatch.invalidations).toBe(1);
+  setApiBaseUrl(baseA);
+  const pdfPositive = makeState(baseA);
+  await expect(pdfPositive.client.uploadChatPdfDraft('conv-1', 'draft-1', new File(['pdf'], 'a.pdf'), {
+    signal: new AbortController().signal, onProgress: () => undefined, onUploaded: () => undefined,
+  })).resolves.toEqual({});
+  const uploaded = FakeXhr.instances.at(-1)!;
+  expect(uploaded.url).toBe(`${baseA}/api/v1/conversations/conv-1/pdf-drafts/draft-1`);
+  expect(uploaded.headers.Authorization).toBe('Bearer token-a');
+  expect(uploaded.sent).toBe(true);
+
+  // 主动登出只允许发往原归属地址；地址失配时拒绝发送，同服务退出仍正常。
+  setApiBaseUrl(baseA);
+  const logoutMismatch = makeState(baseA);
+  window.localStorage.setItem('nbot.apiBaseUrl', baseB);
+  const beforeLogout = fetchCalls.length;
+  await expect(logoutMismatch.client.logoutSession('refresh-a', logoutMismatch.state.ownership!))
+    .rejects.toMatchObject({ status: 0, code: 'SERVICE_CHANGED' });
+  expect(fetchCalls.length).toBe(beforeLogout);
+  setApiBaseUrl(baseA);
+  const logoutPositive = makeState(baseA);
+  await expect(logoutPositive.client.logoutSession('refresh-a', logoutPositive.state.ownership!)).resolves.toEqual({});
+  const logoutCall = fetchCalls.at(-1)!;
+  expect(logoutCall.url).toBe(`${baseA}/api/v1/auth/logout`);
+  expect(logoutCall.body).toContain('refresh-a');
+});
+
+// S23 第 19 轮（M2-BIZ-27）：AuthProvider 主动登出与迟到的跨标签地址切换竞争时不把旧刷新凭据发往新地址。
+it('does not send old refresh token to a new address when logout races a delayed storage notification', async () => {
+  const app = createHarness();
+  await waitFor(() => expect(app.meCalls).toBeGreaterThan(0));
+  const before = app.requests.length;
+  window.localStorage.setItem('nbot.apiBaseUrl', 'https://svc-b.s23.test');
+  app.logout();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+  const after = app.requests.slice(before);
+  expect(after.some((item) => item.pathname === '/api/v1/auth/logout')).toBe(false);
+  expect(after.filter((item) => item.rawUrl.startsWith('https://svc-b.s23.test'))
+    .every((item) => item.authorization === null)).toBe(true);
+  expect(await screen.findByRole('button', { name: /登录 NBot/ })).toBeInTheDocument();
+});
+
+// S23 第 19 轮（M2-ENG-35）：超时、外部中止与切服取消必须覆盖响应体完整读完。
+it('keeps timeout, external abort and in-flight registration active until response body completes', async () => {
+  const baseA = 'http://svc-a.s23.test';
+  const baseB = 'http://svc-b.s23.test';
+  setApiBaseUrl(baseA);
+  const signals: AbortSignal[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    const signal = init?.signal as AbortSignal;
+    signals.push(signal);
+    return {
+      ok: true,
+      status: 200,
+      json: () => new Promise((_resolve, reject) => {
+        if (signal.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      }),
+    } as unknown as Response;
+  });
+  const makeClient = () => {
+    const ownership: CredentialOwnership = {
+      apiBase: baseA, serviceGeneration: getApiBaseGeneration(), sessionGeneration: 1,
+      token: 'token-a', refreshToken: 'refresh-a',
+    };
+    const state = { token: 'token-a' as string | null, ownership: ownership as CredentialOwnership | null };
+    return new NBotApiClient({
+      getAccessToken: () => state.token,
+      getRefreshToken: () => 'refresh-a',
+      getSessionGeneration: () => 1,
+      getCredentialOwnership: () => state.ownership,
+      onCredentialOwnershipInvalid: () => { state.token = null; state.ownership = null; },
+      onTokensRefreshed: () => undefined,
+    });
+  };
+
+  const timeoutClient = makeClient();
+  await expect(timeoutClient.request('/api/v1/auth/me', { timeoutMs: 25 }))
+    .rejects.toMatchObject({ status: 0 });
+  expect(signals[0]?.aborted).toBe(true);
+
+  const abortClient = makeClient();
+  const controller = new AbortController();
+  const pendingAbort = abortClient.request('/api/v1/auth/me', { signal: controller.signal, timeoutMs: 5000 });
+  await waitFor(() => expect(signals.length).toBe(2));
+  controller.abort();
+  await expect(pendingAbort).rejects.toMatchObject({ status: 0 });
+  expect(signals[1]?.aborted).toBe(true);
+
+  const switchClient = makeClient();
+  const pendingSwitch = switchClient.request('/api/v1/auth/me', { timeoutMs: 5000 });
+  await waitFor(() => expect(signals.length).toBe(3));
+  setApiBaseUrl(baseB);
+  switchClient.resetForServiceChange();
+  await expect(pendingSwitch).rejects.toMatchObject({ status: 0, code: 'SERVICE_CHANGED' });
+  expect(signals[2]?.aborted).toBe(true);
+});
+
+// S23 第 19 轮（M2-BIZ-31/M2-ENG-35）：旧服务慢正文续期收尾不得清空新服务在途续期，B 后续 401 仍合并为一次刷新。
+it('keeps new-service refresh merged when old-service refresh body finishes late', async () => {
+  const baseA = 'http://svc-a.s23.test';
+  const baseB = 'http://svc-b.s23.test';
+  setApiBaseUrl(baseA);
+  const serviceGenA = getApiBaseGeneration();
+  const state: {
+    token: string | null;
+    refresh: string | null;
+    generation: number;
+    ownership: CredentialOwnership | null;
+  } = {
+    token: 'token-a',
+    refresh: 'refresh-a',
+    generation: 1,
+    ownership: {
+      apiBase: baseA, serviceGeneration: serviceGenA, sessionGeneration: 1,
+      token: 'token-a', refreshToken: 'refresh-a',
+    },
+  };
+  let aRefreshSignal: AbortSignal | undefined;
+  let aRefreshResolve!: (value: unknown) => void;
+  let bRefreshSignal: AbortSignal | undefined;
+  let bRefreshResolve!: (value: unknown) => void;
+  const refreshCalls: Array<{ base: string; auth: string | null; body: Record<string, unknown> }> = [];
+  const calls: Array<{ base: string; path: string; auth: string | null }> = [];
+  const okJson = (data: unknown) => new Response(JSON.stringify({ ok: true, data }), {
+    status: 200, headers: { 'content-type': 'application/json' },
+  });
+  const unauthorized = () => new Response(JSON.stringify({
+    ok: false, error: { code: ErrorCode.UNAUTHORIZED, message: 'expired', userMessage: '已过期' },
+  }), { status: 401, headers: { 'content-type': 'application/json' } });
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const raw = String(input);
+    const base = raw.startsWith(baseA) ? baseA : raw.startsWith(baseB) ? baseB : 'unknown';
+    const url = new URL(raw);
+    const auth = new Headers(init?.headers).get('Authorization');
+    calls.push({ base, path: url.pathname, auth });
+    if (url.pathname === '/api/v1/auth/refresh') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      refreshCalls.push({ base, auth, body });
+      return {
+        ok: true,
+        status: 200,
+        json: () => new Promise((resolve) => {
+          if (base === baseA) {
+            aRefreshSignal = init?.signal as AbortSignal | undefined;
+            aRefreshResolve = resolve;
+          } else {
+            bRefreshSignal = init?.signal as AbortSignal | undefined;
+            bRefreshResolve = resolve;
+          }
+        }),
+      } as unknown as Response;
+    }
+    if (url.pathname === '/api/v1/code/attention/counts') {
+      const expected = base === baseA ? 'Bearer test-token-a2' : 'Bearer test-token-b2';
+      if (auth === expected) {
+        return okJson({ revision: '1', quiet: false, counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 } });
+      }
+      return unauthorized();
+    }
+    return okJson({});
+  });
+  const client = new NBotApiClient({
+    getAccessToken: () => state.token,
+    getRefreshToken: () => state.refresh,
+    getSessionGeneration: () => state.generation,
+    getCredentialOwnership: () => state.ownership,
+    onCredentialOwnershipInvalid: () => { state.token = null; state.ownership = null; },
+    onTokensRefreshed: (auth) => {
+      state.token = auth.accessToken;
+      state.refresh = auth.refreshToken;
+      state.generation += 1;
+      if (state.ownership) {
+        state.ownership = {
+          ...state.ownership,
+          token: auth.accessToken,
+          refreshToken: auth.refreshToken,
+          sessionGeneration: state.generation,
+        };
+      }
+    },
+  });
+
+  const requestA = client.request('/api/v1/code/attention/counts');
+  await waitFor(() => expect(refreshCalls.length).toBe(1));
+  expect(refreshCalls[0]?.base).toBe(baseA);
+
+  setApiBaseUrl(baseB);
+  const serviceGenB = getApiBaseGeneration();
+  state.token = 'token-b';
+  state.refresh = 'refresh-b';
+  state.generation = 2;
+  state.ownership = {
+    apiBase: baseB, serviceGeneration: serviceGenB, sessionGeneration: 2,
+    token: 'token-b', refreshToken: 'refresh-b',
+  };
+  client.resetForServiceChange();
+  expect(aRefreshSignal?.aborted).toBe(true);
+
+  const requestB1 = client.request('/api/v1/code/attention/counts');
+  await waitFor(() => expect(refreshCalls.filter((item) => item.base === baseB).length).toBe(1));
+  // A 的旧续期在 B 已安装首个在途续期之后才结束。
+  aRefreshResolve({ ok: true, data: { accessToken: 'test-token-a2', refreshToken: 'refresh-a2', user: owner } });
+  await expect(requestA).rejects.toMatchObject({ status: 0, code: 'SERVICE_CHANGED' });
+  expect(state.token).toBe('token-b');
+
+  const requestB2 = client.request('/api/v1/code/attention/counts');
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(refreshCalls.filter((item) => item.base === baseB).length).toBe(1);
+
+  bRefreshResolve({ ok: true, data: { accessToken: 'test-token-b2', refreshToken: 'refresh-b2', user: owner } });
+  const [resultB1, resultB2] = await Promise.all([requestB1, requestB2]);
+  expect(resultB1).toMatchObject({ revision: '1' });
+  expect(resultB2).toMatchObject({ revision: '1' });
+  expect(state.token).toBe('test-token-b2');
+  expect(state.ownership?.token).toBe('test-token-b2');
+  expect(bRefreshSignal?.aborted).toBe(false);
+  expect(calls.some((item) => item.base === baseB && item.path === '/api/v1/code/attention/counts' &&
+    item.auth === 'Bearer test-token-b2')).toBe(true);
+  expect(calls.some((item) => item.base === baseB && item.auth === 'Bearer token-a')).toBe(false);
 });
