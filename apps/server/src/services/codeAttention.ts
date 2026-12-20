@@ -21,6 +21,7 @@ import {
   attentionUtcTimestampText,
   initializeAttentionProjectionsTx,
   lockAttentionSourcesForWriteTx,
+  lockAttentionVisibilitySourcesTx,
   mergePartitionSpans,
   readFreshProjectionContext,
   refreshOwnerProjectionTx,
@@ -546,14 +547,22 @@ async function advanceRevisionNoBatch(
   affectedIds: string[],
   refetchAll = false,
   hint: ProjectionWriteHint = { kind: 'dirty' },
-  options: { settleExpiry?: boolean; evidence?: RevisionEvidence } = {}
+  options: { settleExpiry?: boolean; expiry?: ExpiredSettlement; evidence?: RevisionEvidence } = {}
 ): Promise<AttentionChange> {
   // 先来源后账号版本锁：所有写入口都在取得账号版本锁前合并本事务时点已跨 168 小时的分区。
   // 周期对账按批自己处理选中会话的到期来源，避免单批锁内扩大到全账号历史。
   let mergedHint = hint;
   let combinedIds = affectedIds;
   const evidence = options.evidence;
-  if (options.settleExpiry !== false) {
+  // S25：调用方已在权限单例之前锁齐并结清的到期集合只做提示合并，禁止再次无界扫描来源。
+  const prelockedExpiry = options.expiry;
+  if (prelockedExpiry) {
+    if (prelockedExpiry.settledCount > 0) {
+      mergedHint = await mergeExpiryIntoWriteHint(tx, ownerId, hint, prelockedExpiry);
+      combinedIds = [...new Set([...affectedIds, ...prelockedExpiry.settledIds])];
+    }
+  } else if (options.settleExpiry !== false) {
+    // settleExpiredRecentEventsTx 内部先按 e.id 锁齐到期来源，再只结清已锁集合。
     const expiry = await settleExpiredRecentEventsTx(tx, ownerId);
     if (expiry.settledCount > 0) {
       mergedHint = await mergeExpiryIntoWriteHint(tx, ownerId, hint, expiry);
@@ -864,7 +873,7 @@ export function mergeAttentionChanges(...changes: Array<AttentionChange | undefi
 
 export async function invalidateAttentionVisibility(
   tx: DbTx,
-  options: { sessionIds?: string[] | null; evidence?: RevisionEvidence } = {}
+  options: { sessionIds?: string[] | null; evidence?: RevisionEvidence; archivedSessionId?: string } = {}
 ): Promise<AttentionChange | undefined> {
   const [owner] = await tx.query<{ id: string }>("SELECT id FROM users WHERE role = 'owner' AND status = 'active' ORDER BY id LIMIT 1");
   if (!owner) return;
@@ -872,28 +881,44 @@ export async function invalidateAttentionVisibility(
   const hint: ProjectionWriteHint = sessionIds.length
     ? { kind: 'visibility', sessionIds }
     : { kind: 'dirty' };
-  // 可见性/权限切换：在账号版本锁前先锁受影响的活动来源行，锁后只更新本事务已持有的行。
-  const activeRows = sessionIds.length
-    ? await tx.query<{ id: string }>(`SELECT id::text AS id FROM code_attention_events
-        WHERE owner_user_id = $1 AND settled_at IS NULL AND code_session_id = ANY($2::uuid[])
-        ORDER BY id FOR UPDATE`, [owner.id, sessionIds])
-    : await tx.query<{ id: string }>(`SELECT id::text AS id FROM code_attention_events
-        WHERE owner_user_id = $1 AND settled_at IS NULL ORDER BY id FOR UPDATE`, [owner.id]);
+  const nowText = await dbNowText(tx);
+  // S25 M2-ENG-42：统一锁序为会话锁（调用方已取）→ 目标来源与全账号到期来源按 e.id 一次锁齐
+  // → 权限单例更新 → 活动主人行；之后只结清/更新本事务已锁集合，避免持权限锁等待外部到期来源。
+  const locked = await lockAttentionVisibilitySourcesTx(tx, owner.id, nowText, sessionIds);
+  let archivedIds: string[] = [];
+  if (options.archivedSessionId) {
+    // 归档只结清本事务已锁的归档会话来源，不新增未锁来源锁。
+    const settled = await tx.query<{ id: string }>(
+      `UPDATE code_attention_events SET settled_at = NOW(), settled_reason = 'archived'
+        WHERE owner_user_id = $1 AND code_session_id = $2 AND settled_at IS NULL AND id = ANY($3::uuid[])
+        RETURNING id::text AS id`,
+      [owner.id, options.archivedSessionId, locked.affectedIds]
+    );
+    archivedIds = settled.map(({ id }) => id);
+  }
+  const archivedSet = new Set(archivedIds);
+  const visibleIds = locked.affectedIds.filter((id) => !archivedSet.has(id));
   const evidence = mergeRevisionEvidence([
     options.evidence,
-    activeRows.length ? { visibleEventIds: activeRows.map(({ id }) => id) } : undefined,
+    archivedIds.length ? { hiddenEventIds: archivedIds } : undefined,
+    visibleIds.length ? { visibleEventIds: visibleIds } : undefined,
   ]);
-  // 项目撤权/恢复或会话可见性变化同时推进单调权限代。
+  // 项目撤权/恢复、会话归档/取消归档或删除可见性变化同时推进单调权限代。
   await advancePermissionGeneration(tx);
-  return advanceRevision(tx, owner.id, [], true, hint, evidence);
+  await tx.query(
+    `SELECT id FROM users WHERE id = $1 AND role = 'owner' AND status = 'active' FOR SHARE`,
+    [owner.id]
+  );
+  const expiry = await settleLockedExpiredRecentEventsTx(tx, owner.id, nowText, locked.expiredIds);
+  return advanceRevisionNoBatch(tx, owner.id, [], true, hint, {
+    settleExpiry: false, expiry, evidence,
+  });
 }
 
 export async function archiveAttention(tx: DbTx, sessionId: string): Promise<AttentionChange | undefined> {
-  const settled = await tx.query<{ id: string }>(`UPDATE code_attention_events SET settled_at = NOW(), settled_reason = 'archived'
-    WHERE code_session_id = $1 AND settled_at IS NULL RETURNING id::text AS id`, [sessionId]);
   return invalidateAttentionVisibility(tx, {
     sessionIds: [sessionId],
-    evidence: settled.length ? { hiddenEventIds: settled.map(({ id }) => id) } : undefined,
+    archivedSessionId: sessionId,
   });
 }
 
@@ -2357,7 +2382,9 @@ export class CodeAttentionService {
           action === 'unignore' && changedIds.length ? { visibleEventIds: changedIds } : undefined,
           expiry.settledCount > 0 ? { hiddenEventIds: expiry.settledIds } : undefined,
         ]);
-        change = await advanceRevision(tx, ownerId, changedIds, false, hint, evidence);
+        change = await advanceRevisionNoBatch(tx, ownerId, changedIds, false, hint, {
+          evidence, settleExpiry: false,
+        });
       }
       // 写接口返回同版计数：锁内完成派生更新或重建后再读取，避免返回旧投影汇总。
       const refreshed = await refreshOwnerProjectionTx(tx, ownerId, {

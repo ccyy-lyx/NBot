@@ -6548,7 +6548,7 @@ for (const action of ['ignore', 'unignore', 'read'] as const) {
 }
 
 it.runIf(usesPostgres)(
-  'S25 隔离 PG16.13 权限代写先行：patch 持权限共享锁与来源锁时真实归档推进权限代等待，释放后串行完成且无死锁',
+  'S25 隔离 PG16.13 权限代写先行：patch 持权限共享锁与来源锁时真实归档先等待到期来源锁再推进权限代，释放后串行完成且无死锁',
   async () => {
     await withCompatFixture(async (f) => {
       const { sessionId } = await f.seedSession();
@@ -6627,10 +6627,12 @@ it.runIf(usesPostgres)(
               WHERE a.datname = current_database()
                 AND a.wait_event_type = 'Lock'
                 AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
-                AND a.query ILIKE '%code_attention_permission_state%'`,
+                AND a.query ILIKE '%code_attention_events%'
+                AND a.query ILIKE '%FOR UPDATE%'`,
             [patchPid]
           );
-          const found = rows.find((row) => row.query.toLowerCase().includes('insert into code_attention_permission_state'));
+          const found = rows.find((row) =>
+            row.query.includes('ORDER BY e.id') && row.query.includes('FOR UPDATE'));
           if (found) {
             archivePid = Number(found.pid);
             archiveWaitSamples.push({ at: Date.now(), pid: archivePid, pids: found.pids.map(Number), query: found.query });
@@ -6638,8 +6640,19 @@ it.runIf(usesPostgres)(
           }
           await sleep(10);
         }
-        expect(archivePid, '未观察到归档推进权限代被 patch 的 FOR SHARE 阻塞').toBeTruthy();
+        expect(archivePid, '未观察到归档先按 ORDER BY e.id 等待 patch 持有的到期来源锁').toBeTruthy();
         expect(archivePromiseSettled).toBe(false);
+        const permissionLocksBeforeRelease = await observer.query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM pg_locks
+            WHERE pid = $1 AND relation = 'code_attention_permission_state'::regclass`,
+          [archivePid]
+        );
+        expect(Number(permissionLocksBeforeRelease.rows[0]?.count ?? -1)).toBe(0);
+        const [permissionBeforeRelease] = (await observer.query<{ permission_generation: string }>(
+          `SELECT (p.generation * 1000000 + u.token_version)::text AS permission_generation
+             FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1`, [f.ownerId]
+        )).rows;
+        expect(permissionBeforeRelease?.permission_generation).toBe(permission);
         const blockedObservedAt = Date.now();
         await blocker.query('ROLLBACK');
         blockerInTx = false;
@@ -6671,6 +6684,8 @@ it.runIf(usesPostgres)(
           blockerPid, patchPid, archivePid,
           permissionRelationLocks: Number(permissionLocks?.count ?? 0),
           archiveWaitSamples, archivePromiseSettledBeforeRelease: false,
+          archivePermissionLocksBeforeRelease: Number(permissionLocksBeforeRelease.rows[0]?.count ?? -1),
+          permissionBeforeRelease: permissionBeforeRelease?.permission_generation,
           patchStartedAt, archiveStartedAt, blockedObservedAt,
           patchStatus: patchRes.statusCode, patchRevision: patchRes.json().data.revision,
           archiveStatus: archiveRes.statusCode,
@@ -6906,3 +6921,221 @@ it.runIf(usesPostgres)(
   },
   120_000
 );
+
+for (const action of ['ignore', 'unignore', 'read'] as const) {
+  // S25 M2-ENG-42：归档 A 与 patch B 争用独立到期来源 C 时，两侧按统一锁序串行收口且无死锁。
+  it.runIf(usesPostgres)(
+    `S25 隔离 PG16.13 归档与 patch 独立到期来源 C 锁环：${action} 统一锁序无死锁且串行完成`,
+    async () => {
+      await withCompatFixture(async (f) => {
+        const targetSession = await f.seedSession();
+        const archiveSession = await f.seedSession();
+        const expiredSession = await f.seedSession();
+        const target = await f.seedApproval(targetSession.sessionId, '90 seconds');
+        const archivedSource = await f.seedApproval(archiveSession.sessionId, '80 seconds');
+        const epoch = await f.currentEpoch();
+        const permission = await currentPermissionGenerationOf(f);
+        await f.db.query(
+          `INSERT INTO code_attention_owner_state (owner_user_id, revision)
+           VALUES ($1, 1) ON CONFLICT (owner_user_id) DO NOTHING`, [f.ownerId]
+        );
+        if (action === 'unignore') {
+          await f.db.query(
+            `UPDATE code_attention_events SET ignored_at = NOW() WHERE id = $1`, [target.eventId]
+          );
+        }
+        // C 先于 D 的 UUID 顺序使 patch 按 e.id 排序时先持有 C，再等待外部阻塞的 D。
+        const expiredCId = randomUUID();
+        let expiredDId = randomUUID();
+        while (expiredDId <= expiredCId) expiredDId = randomUUID();
+        const ws = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+        const baseline = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+        expect(baseline.statusCode, baseline.body).toBe(200);
+        // 基准读取之后再放入独立到期来源，确保它们保持未结清并进入本次交错。
+        await f.db.query(
+          `INSERT INTO code_attention_events
+             (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at)
+           VALUES ($1, $2, $3, 'failed', $4, NULL, NOW() - INTERVAL '200 hours'),
+                  ($5, $2, $3, 'failed', $6, NULL, NOW() - INTERVAL '201 hours')`,
+          [expiredCId, f.ownerId, expiredSession.sessionId, `run:seq:${randomUUID()}`,
+            expiredDId, `run:seq:${randomUUID()}`]
+        );
+        const before = await snapshotAttentionBusiness(f);
+        const beforeRevision = String(before.ownerState[0]?.revision ?? '0');
+        const blocker = new pg.Client({ connectionString: f.databaseUrl });
+        const observer = new pg.Client({ connectionString: f.databaseUrl });
+        await Promise.all([blocker.connect(), observer.connect()]);
+        let blockerInTx = false;
+        try {
+          const [blockerPidRow] = (await blocker.query<{ pid: number }>(
+            'SELECT pg_backend_pid()::int AS pid'
+          )).rows;
+          const blockerPid = Number(blockerPidRow!.pid);
+          const [deadlocksBeforeRow] = (await observer.query<{ deadlocks: string }>(
+            `SELECT deadlocks::text AS deadlocks FROM pg_stat_database WHERE datname = current_database()`
+          )).rows;
+          const deadlocksBefore = Number(deadlocksBeforeRow?.deadlocks ?? 0);
+          await blocker.query('BEGIN');
+          blockerInTx = true;
+          await blocker.query('SELECT id FROM code_attention_events WHERE id = $1 FOR UPDATE', [expiredDId]);
+          const patchStartedAt = Date.now();
+          const patchPromise = action === 'read'
+            ? f.request('PATCH', `${attentionUrl}/events/${target.eventId}/read`, {
+                permissionGeneration: permission,
+              }, f.ownerToken)
+            : f.request('PATCH', `${attentionUrl}/events`, {
+                action, ids: [target.eventId],
+                dataEpoch: epoch.dataEpoch, permissionGeneration: permission,
+              }, f.ownerToken);
+          let patchPid: number | null = null;
+          let patchWait: { pid: number; pids: number[]; query: string } | null = null;
+          const patchDeadline = Date.now() + 5000;
+          while (Date.now() < patchDeadline) {
+            const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+              `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+                 FROM pg_stat_activity a
+                WHERE a.datname = current_database()
+                  AND a.wait_event_type = 'Lock'
+                  AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+                  AND a.query ILIKE '%code_attention_events%'
+                  AND a.query ILIKE '%FOR UPDATE%'`,
+              [blockerPid]
+            );
+            const found = rows.find((row) =>
+              row.query.includes('ORDER BY e.id') && row.query.includes('FOR UPDATE'));
+            if (found) {
+              patchPid = Number(found.pid);
+              patchWait = { pid: patchPid, pids: found.pids.map(Number), query: found.query };
+              break;
+            }
+            await sleep(10);
+          }
+          expect(patchPid, '未观察到 patch 先锁 C 后按 ORDER BY e.id 等待外部阻塞的 D').toBeTruthy();
+          const archiveStartedAt = Date.now();
+          const archivePromise = f.request('POST', `/api/v1/code/sessions/${archiveSession.sessionId}/archive`,
+            undefined, f.ownerToken);
+          let archiveSettledBeforeRelease = false;
+          void archivePromise.then(
+            () => { archiveSettledBeforeRelease = true; },
+            () => { archiveSettledBeforeRelease = true; }
+          );
+          let archivePid: number | null = null;
+          const archiveWaitSamples: Array<{ at: number; pid: number; pids: number[]; query: string }> = [];
+          const archiveDeadline = Date.now() + 5000;
+          while (Date.now() < archiveDeadline) {
+            const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+              `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+                 FROM pg_stat_activity a
+                WHERE a.datname = current_database()
+                  AND a.wait_event_type = 'Lock'
+                  AND cardinality(pg_blocking_pids(a.pid)) > 0
+                  AND a.query ILIKE '%code_attention_events%'`
+            );
+            const found = rows.find((row) => {
+              const pid = Number(row.pid);
+              const pids = row.pids.map(Number);
+              return pid !== blockerPid && pid !== patchPid && pids.length > 0;
+            });
+            if (found) {
+              archivePid = Number(found.pid);
+              archiveWaitSamples.push({
+                at: Date.now(), pid: archivePid, pids: found.pids.map(Number), query: found.query,
+              });
+              break;
+            }
+            await sleep(10);
+          }
+          expect(archivePid, '未观察到归档事务在来源锁上真实等待').toBeTruthy();
+          const archiveSettledBeforeReleaseObserved = archiveSettledBeforeRelease;
+          expect(archiveSettledBeforeReleaseObserved).toBe(false);
+          const blockedObservedAt = Date.now();
+          await blocker.query('ROLLBACK');
+          blockerInTx = false;
+          const [patchRes, archiveRes] = await Promise.all([patchPromise, archivePromise]);
+          expect(patchRes.statusCode, patchRes.body).toBe(200);
+          expect(archiveRes.statusCode, archiveRes.body).toBe(200);
+          expect(archiveWaitSamples.some((sample) => sample.pids.includes(patchPid!))).toBe(true);
+          await observer.query('SELECT pg_stat_force_next_flush()');
+          const [deadlocksAfterRow] = (await observer.query<{ deadlocks: string }>(
+            `SELECT deadlocks::text AS deadlocks FROM pg_stat_database WHERE datname = current_database()`
+          )).rows;
+          const deadlocksAfter = Number(deadlocksAfterRow?.deadlocks ?? 0);
+          expect(deadlocksAfter - deadlocksBefore).toBe(0);
+          const finalGet = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+          expect(finalGet.statusCode, finalGet.body).toBe(200);
+          const finalData = finalGet.json().data;
+          const countsGet = await f.request('GET', `${attentionUrl}/counts`, undefined, f.ownerToken, currentHeader);
+          expect(countsGet.statusCode, countsGet.body).toBe(200);
+          expect(countsGet.json().data.revision).toBe(finalData.revision);
+          expect(countsGet.json().data.counts).toEqual(finalData.counts);
+          const after = await snapshotAttentionBusiness(f);
+          const afterRevision = String(after.ownerState[0]?.revision ?? '0');
+          expect(BigInt(afterRevision)).toBeGreaterThan(BigInt(beforeRevision));
+          expect(finalData.revision).toBe(afterRevision);
+          expect(String(after.meta[0]?.source_revision ?? '')).toBe(afterRevision);
+          const eventRows = await observer.query<{
+            id: string; read_at: string | null; ignored_at: string | null;
+            settled_at: string | null; settled_reason: string | null;
+          }>(
+            `SELECT id::text AS id, read_at::text AS read_at, ignored_at::text AS ignored_at,
+                    settled_at::text AS settled_at, settled_reason
+               FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`,
+            [[target.eventId, archivedSource.eventId, expiredCId, expiredDId]]
+          );
+          const rowsById = new Map(eventRows.rows.map((row) => [row.id, row]));
+          const targetRow = rowsById.get(target.eventId);
+          if (action === 'ignore') {
+            expect(targetRow?.ignored_at).toBeTruthy();
+            expect(targetRow?.read_at).toBeNull();
+          } else if (action === 'unignore') {
+            expect(targetRow?.ignored_at).toBeNull();
+            expect(targetRow?.read_at).toBeNull();
+          } else {
+            expect(targetRow?.read_at).toBeTruthy();
+            expect(targetRow?.ignored_at).toBeNull();
+          }
+          for (const expiredId of [expiredCId, expiredDId]) {
+            const row = rowsById.get(expiredId);
+            expect(row?.settled_at).toBeTruthy();
+            expect(row?.settled_reason).toBe('expired');
+          }
+          const archivedRow = rowsById.get(archivedSource.eventId);
+          expect(archivedRow?.settled_at).toBeTruthy();
+          expect(archivedRow?.settled_reason).toBe('archived');
+          const [archivedSessionRow] = (await observer.query<{ archived: boolean }>(
+            'SELECT archived_at IS NOT NULL AS archived FROM code_sessions WHERE id = $1',
+            [archiveSession.sessionId]
+          )).rows;
+          expect(archivedSessionRow?.archived).toBe(true);
+          const afterPermission = await currentPermissionGenerationOf(f);
+          expect(BigInt(afterPermission)).toBeGreaterThan(BigInt(permission));
+          const finalFrame = await waitForFrame(ws.frames, (frame) =>
+            frame.type === 'code.attention.changed' && frame.payload?.revision === finalData.revision, 5000);
+          recordEvidence(`s25-pg-archive-expired-source-lock-${action}`, evidenceCalibration({
+            action, blockerPid, patchPid, archivePid,
+            patchWait, archiveWaitSamples, blockedObservedAt,
+            archiveSettledBeforeRelease: archiveSettledBeforeReleaseObserved,
+            patchStartedAt, archiveStartedAt,
+            patchStatus: patchRes.statusCode, archiveStatus: archiveRes.statusCode,
+            deadlocksBefore, deadlocksAfter, deadlockDelta: deadlocksAfter - deadlocksBefore,
+            permissionBefore: permission, permissionAfter: afterPermission,
+            revisionBefore: beforeRevision, revisionAfter: afterRevision,
+            finalGetRevision: finalData.revision, countsRevision: countsGet.json().data.revision,
+            metaSourceRevision: after.meta[0]?.source_revision,
+            targetReadAt: targetRow?.read_at, targetIgnoredAt: targetRow?.ignored_at,
+            expiredCSettledReason: rowsById.get(expiredCId)?.settled_reason,
+            expiredDSettledReason: rowsById.get(expiredDId)?.settled_reason,
+            archivedSourceSettledReason: archivedRow?.settled_reason,
+            archived: archivedSessionRow?.archived,
+            wsFinalFrameRevision: finalFrame.payload?.revision,
+            transport: 'real-loopback-HTTP', database: 'postgres',
+          }));
+        } finally {
+          if (blockerInTx) await blocker.query('ROLLBACK').catch(() => {});
+          await Promise.all([blocker.end().catch(() => {}), observer.end().catch(() => {})]);
+        }
+      });
+    },
+    120_000
+  );
+}

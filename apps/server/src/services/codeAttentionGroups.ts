@@ -300,6 +300,41 @@ export async function lockAttentionSourcesForWriteTx(
 }
 
 /**
+ * S25 M2-ENG-42：归档/可见性路径在更新权限单例前，按事件 ID 稳定顺序一次锁齐
+ * 本次目标来源与全账号所有待结清到期来源；后续只结清/更新已锁集合，避免与 patch 形成锁环。
+ */
+export async function lockAttentionVisibilitySourcesTx(
+  tx: DbTx,
+  ownerId: string,
+  nowText: string,
+  sessionIds: string[]
+): Promise<{ affectedIds: string[]; expiredIds: string[] }> {
+  // 空会话集合代表全账号可见性变化；非空时将目标会话来源与到期来源合并为同一有序锁集合。
+  const scopedSessionIds = sessionIds.length ? sessionIds : null;
+  const rows = await tx.query<{ id: string; in_scope: boolean; expired: boolean }>(
+    `SELECT e.id::text AS id,
+       ($2::uuid[] IS NULL OR e.code_session_id = ANY($2::uuid[])) AS in_scope,
+       (e.kind IN ${RECENT_KIND_SQL}
+         AND e.occurred_at <= $3::timestamptz - ${ATTENTION_WINDOW_SQL}) AS expired
+     FROM code_attention_events e
+     WHERE e.owner_user_id = $1
+       AND e.settled_at IS NULL
+       AND (
+         $2::uuid[] IS NULL OR e.code_session_id = ANY($2::uuid[])
+         OR (e.kind IN ${RECENT_KIND_SQL}
+           AND e.occurred_at <= $3::timestamptz - ${ATTENTION_WINDOW_SQL})
+       )
+     ORDER BY e.id
+     FOR UPDATE`,
+    [ownerId, scopedSessionIds, nowText]
+  );
+  return {
+    affectedIds: rows.filter((row) => row.in_scope).map((row) => row.id),
+    expiredIds: rows.filter((row) => row.expired).map((row) => row.id),
+  };
+}
+
+/**
  * 到期来源按幂等结清收敛为最小记录（保留键与结清时点供周期对账）。
  * 必须在取得账号版本锁之前调用，遵守「先来源、后账号版本锁」的写锁顺序。
  * 返回按受影响分区聚合的最早/最晚位置，供调用方在账号锁内只增量重算受影响分区。
@@ -431,7 +466,23 @@ export async function settleExpiredRecentEventsTx(
   ownerId: string,
   nowTextInput?: string
 ): Promise<ExpiredSettlement> {
-  return settleExpiredRecentEventsInternalTx(tx, ownerId, nowTextInput);
+  // S25 M2-ENG-42：先按 e.id 稳定顺序冻结并锁定全部到期来源，再只结清已锁集合；
+  // 禁止让无界到期 UPDATE 自行按扫描顺序加锁，避免与其他来源写入口形成锁序环。
+  const nowText = nowTextInput ?? (await tx.query<{ now_text: string }>(
+    `SELECT ${attentionUtcTimestampText('clock_timestamp()')} AS now_text`
+  ))[0]!.now_text;
+  const lockedIds = (await tx.query<{ id: string }>(
+    `SELECT e.id::text AS id
+       FROM code_attention_events e
+      WHERE e.owner_user_id = $1
+        AND e.settled_at IS NULL
+        AND e.kind IN ${RECENT_KIND_SQL}
+        AND e.occurred_at <= $2::timestamptz - ${ATTENTION_WINDOW_SQL}
+      ORDER BY e.id
+      FOR UPDATE`,
+    [ownerId, nowText]
+  )).map((row) => row.id);
+  return settleExpiredRecentEventsInternalTx(tx, ownerId, nowText, lockedIds);
 }
 
 /** S25：只结清本事务已锁定集合内的到期来源，保留原到期边界及投影统计。 */
