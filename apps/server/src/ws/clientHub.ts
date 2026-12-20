@@ -50,6 +50,18 @@ const ATTENTION_DELIVERY_FAILED_CLOSE_CODE = 1011;
 const ATTENTION_DELIVERY_FAILED_CLOSE_REASON = 'ATTENTION_DELIVERY_FAILED';
 /** 最终发送授权事务等待撤权/吊销写锁的上界；超时按既有有界重试与断连补偿处理，不无限占队列。 */
 const ATTENTION_DELIVERY_LOCK_TIMEOUT_MS = 500;
+/** 检查点迁移能力探测单次上界（毫秒）：服务端 statement_timeout 取消 + 客户端 query_timeout 兜底。 */
+const ATTENTION_CAPABILITY_PROBE_TIMEOUT_MS = 500;
+/** 迁移能力探测 SQL：只读 to_regclass，不修改任何业务状态。 */
+const LEGACY_CHECKPOINT_PROBE_SQL = `SELECT to_regclass('public.code_attention_legacy_checkpoints')::text AS present`;
+
+/** PG 独立连接的有界探测最小接口（同一应用连接池借出，失败即销毁不归还）。 */
+interface BoundedProbeClient {
+  query<T = Record<string, unknown>>(
+    config: string | { text: string; values?: unknown[]; query_timeout?: number }
+  ): Promise<{ rows: T[] }>;
+  release(err?: Error): void;
+}
 
 /** 实时投递脱敏日志最小接口（与 Fastify 日志兼容）；只允许写固定安全字段。 */
 export interface AttentionDeliveryLogger {
@@ -467,16 +479,56 @@ export class ClientHub {
     };
   }
 
-  /** 检查点派生表是否已迁移（0057 之前旧库按无旧端模式处理，不让缺表导致整条投递失败）。 */
-  private async hasLegacyCheckpointTable(db: DbContext): Promise<boolean> {
-    try {
-      const [row] = await db.query<{ present: string | null }>(
-        `SELECT to_regclass('public.code_attention_legacy_checkpoints')::text AS present`
-      );
-      return Boolean(row?.present);
-    } catch {
-      return false;
+  /**
+   * 读取检查点派生表迁移能力：成功且明确返回 null 才表示表不存在；查询异常/空结果/格式错误一律抛出按未知处理。
+   * PG 走同一连接池的独立连接，服务端 statement_timeout 取消超时语句并以客户端 query_timeout 兜底，
+   * 任何失败/超时都销毁该连接而不把仍在执行的语句归还连接池；PGlite 为进程内单连接引擎，直接走 DbContext.query。
+   */
+  private async readLegacyCheckpointCapability(
+    db: DbContext
+  ): Promise<{ present: string | null } | undefined> {
+    if (db.driver === 'postgres') {
+      const pool = (db.db as unknown as {
+        $client?: { connect?: () => Promise<BoundedProbeClient> };
+      }).$client;
+      if (!pool || typeof pool.connect !== 'function') {
+        throw new Error('bounded checkpoint capability probe is unavailable');
+      }
+      const client = await pool.connect();
+      let destroyConnection = false;
+      try {
+        await client.query({
+          text: `SET statement_timeout = '${ATTENTION_CAPABILITY_PROBE_TIMEOUT_MS}ms'`,
+          query_timeout: ATTENTION_CAPABILITY_PROBE_TIMEOUT_MS,
+        });
+        const result = await client.query<{ present: string | null }>({
+          text: LEGACY_CHECKPOINT_PROBE_SQL,
+          query_timeout: ATTENTION_CAPABILITY_PROBE_TIMEOUT_MS,
+        });
+        await client.query({
+          text: 'RESET statement_timeout',
+          query_timeout: ATTENTION_CAPABILITY_PROBE_TIMEOUT_MS,
+        });
+        return result.rows[0];
+      } catch (err) {
+        // 超时/取消/断连后连接可能仍处于异常事务或超时设置残留，销毁而非放回连接池。
+        destroyConnection = true;
+        throw err;
+      } finally {
+        client.release(destroyConnection ? new Error('checkpoint capability probe failed') : undefined);
+      }
     }
+    const rows = await db.query<{ present: string | null }>(LEGACY_CHECKPOINT_PROBE_SQL);
+    return rows[0];
+  }
+
+  /** 检查点派生表是否已迁移：只有成功查询且明确无表（present 为 null）才算未迁移；异常/空结果/格式错误 fail closed。 */
+  private async hasLegacyCheckpointTable(db: DbContext): Promise<boolean> {
+    const row = await this.readLegacyCheckpointCapability(db);
+    if (!row || (row.present !== null && typeof row.present !== 'string')) {
+      throw new Error('invalid checkpoint capability probe result');
+    }
+    return row.present !== null;
   }
 
   private async deliverAttentionChanged(
@@ -487,14 +539,15 @@ export class ClientHub {
     if (!this.protocolDb || !this.protocolSecret || !this.canSend()) return;
     const db = this.protocolDb;
     const secret = this.protocolSecret;
-    // 异步准备在加锁事务之前完成：仅检查检查点表是否存在（迁移能力），不做资格判断。
-    const legacyTablePresent = await this.hasLegacyCheckpointTable(db);
-    if (!this.canSend()) return;
+    // 每次尝试重新探测迁移能力（放在交付事务外）：只有成功且明确无表才算未迁移；
+    // 探测异常/空结果/格式错误进入下方 catch 的既有 3 次有界重试、退避与 1011 补偿。
     let loaded = false;
     for (let attempt = 1; attempt <= ATTENTION_DELIVERY_MAX_ATTEMPTS; attempt += 1) {
       if (!this.canSend()) return;
       let handedOff = false;
       try {
+        const legacyTablePresent = await this.hasLegacyCheckpointTable(db);
+        if (!this.canSend()) return;
         await db.withTransaction(async (tx) => {
           // 仅向事务开始前已登记且携带 sid/数据代的主人连接交接；新连接在锁外由重连重取权威状态。
           const targets = [...this.connections].filter((entry) =>
@@ -602,8 +655,6 @@ export class ClientHub {
     const revision = String(payload.revision);
     if (!/^\d{1,19}$/.test(revision) || typeof payload.refetchAll !== 'boolean' ||
         !Array.isArray(payload.affectedIds) || !payload.affectedIds.every((id) => typeof id === 'string')) return;
-    const legacyTablePresent = await this.hasLegacyCheckpointTable(db);
-    if (!this.canSend()) return;
     const initialTargets = [...this.connections].filter((entry) =>
       entry.userId === userId && entry.role === 'owner' && entry.socket.readyState === 1
       && !entry.attentionProtocol && Boolean(entry.sid) && Boolean(entry.tokenDataEpoch));
@@ -612,6 +663,9 @@ export class ClientHub {
       if (!this.canSend()) return;
       let handedOff = false;
       try {
+        // 与普通出口相同：每次尝试在交付事务外重新探测迁移能力，失败进入既有重试与 1011 补偿。
+        const legacyTablePresent = await this.hasLegacyCheckpointTable(db);
+        if (!this.canSend()) return;
         await db.withTransaction(async (tx) => {
           // 与 deliverAttentionChanged 相同锁序：epoch → permission → 目标会话（排序）→ 用户行。
           await this.lockAttentionDeliveryAuthorizationRows(
