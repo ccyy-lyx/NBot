@@ -306,6 +306,10 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
+            loginInstanceId: 'login-memoryui-1',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -332,6 +336,10 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-memoryui-2',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -361,6 +369,10 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-memoryui-3',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -442,6 +454,10 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-memoryui-4',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -619,6 +635,10 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-memoryui-5',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <TestBridge />

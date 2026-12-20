@@ -91,6 +91,10 @@ describe('M1 S20 Chat 用量卡片', () => {
           accessToken: 'owner-token',
           refreshToken: 'r',
           user: ownerUser,
+          loginInstanceId: 'login-chatusagecard-1',
+          credentialRevision: 1,
+          sid: null,
+          dataEpoch: null,
         }}
       >
         <ChatUsageCard />
@@ -159,6 +163,10 @@ describe('M1 S20 Chat 用量卡片', () => {
           accessToken: 'owner-token',
           refreshToken: 'r',
           user: ownerUser,
+          loginInstanceId: 'login-chatusagecard-2',
+          credentialRevision: 1,
+          sid: null,
+          dataEpoch: null,
         }}
       >
         <ChatUsageCard />
@@ -225,6 +233,10 @@ describe('M1 S20 Chat 用量卡片', () => {
           accessToken: 'owner-token',
           refreshToken: 'r',
           user: ownerUser,
+          loginInstanceId: 'login-chatusagecard-3',
+          credentialRevision: 1,
+          sid: null,
+          dataEpoch: null,
         }}
       >
         <ChatUsageCard />
@@ -266,6 +278,10 @@ describe('M1 S20 Chat 用量卡片', () => {
           accessToken: 'family-token',
           refreshToken: 'r',
           user: familyUser,
+          loginInstanceId: 'login-chatusagecard-4',
+          credentialRevision: 1,
+          sid: null,
+          dataEpoch: null,
         }}
       >
         <ChatUsageCard />

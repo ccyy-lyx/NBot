@@ -274,6 +274,10 @@ function renderApp() {
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
+        loginInstanceId: 'login-codemobileui-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <AppContent initialPath="/code" />
@@ -432,7 +436,7 @@ describe('S7 Code 手机端抽屉、底部弹层、全宽审批与两行输入�
     try {
       vi.stubGlobal('WebSocket', OnlineWebSocket);
       render(
-        <AuthProvider initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
+        <AuthProvider initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser, loginInstanceId: 'login-codemobileui-2', credentialRevision: 1, sid: null, dataEpoch: null }}>
           <AppContent initialPath="/code" />
         </AuthProvider>
       );

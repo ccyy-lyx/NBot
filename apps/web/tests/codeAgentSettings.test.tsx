@@ -292,6 +292,10 @@ function renderApp(online = false) {
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
+        loginInstanceId: 'login-codeagentsettings-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <AppContent initialPath="/code" />
@@ -876,7 +880,7 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       rememberDemoSession();
       vi.stubGlobal('WebSocket', OnlineWebSocket);
       render(
-        <AuthProvider initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
+        <AuthProvider initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser, loginInstanceId: 'login-codeagentsettings-2', credentialRevision: 1, sid: null, dataEpoch: null }}>
           <AppContent initialPath="/code" />
         </AuthProvider>
       );

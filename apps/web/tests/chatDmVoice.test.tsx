@@ -298,6 +298,10 @@ describe('S4 单聊灵偶界面、语音先看再发、故障不丢草稿与脱�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-chatdmvoice-1',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -319,6 +323,10 @@ describe('S4 单聊灵偶界面、语音先看再发、故障不丢草稿与脱�
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
+            loginInstanceId: 'login-chatdmvoice-2',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -344,6 +352,10 @@ describe('S4 单聊灵偶界面、语音先看再发、故障不丢草稿与脱�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-chatdmvoice-3',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         />
       );

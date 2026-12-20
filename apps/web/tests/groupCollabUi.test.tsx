@@ -246,6 +246,10 @@ describe('S8 新建群聊弹窗、三灵偶群头像、悬浮协作进度胶囊�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-groupcollabui-1',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <AppContent />
@@ -378,6 +382,10 @@ describe('S8 新建群聊弹窗、三灵偶群头像、悬浮协作进度胶囊�
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
+            loginInstanceId: 'login-groupcollabui-2',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <Bridge />
@@ -437,6 +445,10 @@ describe('S8 新建群聊弹窗、三灵偶群头像、悬浮协作进度胶囊�
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
+            loginInstanceId: 'login-groupcollabui-3',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <CreateGroupModal
@@ -547,6 +559,10 @@ describe('S8 新建群聊弹窗、三灵偶群头像、悬浮协作进度胶囊�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-groupcollabui-4',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <AppContent />

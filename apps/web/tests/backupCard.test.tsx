@@ -231,6 +231,10 @@ describe('S12 主人异地加密备份卡片、二次确认恢复与家人端严
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
+            loginInstanceId: 'login-backupcard-1',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <Bridge />
@@ -308,6 +312,10 @@ describe('S12 主人异地加密备份卡片、二次确认恢复与家人端严
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-backupcard-2',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <Bridge />
@@ -346,7 +354,7 @@ describe('S11B 恢复请求身份', () => {
     ok: false, error: { code, message: 'test', userMessage: '操作暂不可用' },
   }), { status });
   const renderCard = (user = ownerUser) => render(
-    <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user }}>
+    <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user, loginInstanceId: 'login-backupcard-3', credentialRevision: 1, sid: null, dataEpoch: null }}>
       <BackupSettingsCard />
     </AuthProvider>
   );
@@ -623,7 +631,7 @@ describe('S11B 恢复请求身份', () => {
       }
       throw new Error(`unexpected request ${url}`);
     });
-    render(<AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
+    render(<AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser, loginInstanceId: 'login-backupcard-4', credentialRevision: 1, sid: null, dataEpoch: null }}>
       <Switcher /><BackupSettingsCard />
     </AuthProvider>);
     await waitFor(() => expect(queries).toBe(1));
@@ -687,7 +695,7 @@ describe('S11B 恢复请求身份', () => {
       }
       throw new Error(`unexpected request ${url}`);
     });
-    render(<AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
+    render(<AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser, loginInstanceId: 'login-backupcard-5', credentialRevision: 1, sid: null, dataEpoch: null }}>
       <Renew /><BackupSettingsCard />
     </AuthProvider>);
     await confirm();

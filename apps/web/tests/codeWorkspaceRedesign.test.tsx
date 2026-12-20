@@ -124,6 +124,10 @@ function renderApp(initialPath: string) {
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
+        loginInstanceId: 'login-codeworkspaceredesign-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <AppContent initialPath={initialPath} />

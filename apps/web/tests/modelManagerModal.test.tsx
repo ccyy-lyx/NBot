@@ -46,6 +46,10 @@ function renderModal(provider: ProviderSummary = baseProvider, onUpdate = vi.fn(
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
+        loginInstanceId: 'login-modelmanagermodal-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <ModelManagerModal

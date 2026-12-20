@@ -126,7 +126,17 @@ const sessions = ['甲', '乙'].map((name, index): CodeSessionDto => ({
 const [first, second] = sessions;
 const owner: UserSummary = { id: 'owner', username: 'owner', displayName: '主人', role: 'owner', status: 'active', avatarColor: 'slate' };
 const family: UserSummary = { ...owner, id: 'family', username: 'family', displayName: '家人', role: 'family' };
-const mockAuth = (user = owner) => ({ user, accessToken: `test-${user.id}`, refreshToken: `refresh-${user.id}`, expiresIn: 3600, apiBase: '' });
+const mockAuth = (user = owner) => ({
+  user,
+  accessToken: `test-${user.id}`,
+  refreshToken: `refresh-${user.id}`,
+  expiresIn: 3600,
+  apiBase: '',
+  loginInstanceId: `login-${user.id}`,
+  credentialRevision: 1,
+  sid: null,
+  dataEpoch: null,
+});
 
 function context(session: CodeSessionDto, scopeKey: string): CodeSessionContext {
   const addons = [

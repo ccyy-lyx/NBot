@@ -180,6 +180,10 @@ function renderApp(initialPath = '/') {
         accessToken: 'owner-token',
         refreshToken: 'refresh-token',
         user: owner,
+        loginInstanceId: 'login-conversationmenuapp-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <AppContent initialPath={initialPath} />

@@ -317,7 +317,7 @@ function renderRecoveryApp(options: {
   });
 
   render(
-    <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'test-refresh', user: owner }}>
+    <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'test-refresh', user: owner, loginInstanceId: 'login-coderecoveryapp-1', credentialRevision: 1, sid: null, dataEpoch: null }}>
       <AppContent initialPath="/code" />
       <WsBridge />
     </AuthProvider>

@@ -154,7 +154,7 @@ async function mountWorkspace(online = false) {
   render(
     <AuthProvider
       disableAutoWs={!online}
-      initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'test-refresh', user: owner }}
+      initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'test-refresh', user: owner, loginInstanceId: 'login-codeagentqueueapp-1', credentialRevision: 1, sid: null, dataEpoch: null }}
     >
       <WsBridge />
       <AppContent initialPath="/code" />

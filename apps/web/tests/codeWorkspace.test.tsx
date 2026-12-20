@@ -344,6 +344,10 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
+            loginInstanceId: 'login-codeworkspace-1',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <Bridge />
@@ -450,6 +454,10 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-codeworkspace-2',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <AppContent initialPath="/code" />
@@ -579,6 +587,10 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
+            loginInstanceId: 'login-codeworkspace-3',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <AppContent initialPath="/code" />
