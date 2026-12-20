@@ -167,7 +167,7 @@ function WsBridge({ register }: { register: (emit: (event: WsEvent) => void) => 
 function openChat(conversation: ConversationDto, user = family) {
   let emit: ((event: WsEvent) => void) | undefined;
   const app = render(
-    <AuthProvider disableAutoWs initialSession={{ accessToken: `test-${user.role}`, refreshToken: 'test-refresh', user }}>
+    <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: `test-${user.role}`, refreshToken: 'test-refresh', user }}>
       <AppContent initialPath={`/chat/${conversation.id}`} />
       <WsBridge register={(fn) => { emit = fn; }} />
     </AuthProvider>

@@ -242,6 +242,7 @@ describe('S8 新建群聊弹窗、三灵偶群头像、悬浮协作进度胶囊�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
@@ -373,6 +374,7 @@ describe('S8 新建群聊弹窗、三灵偶群头像、悬浮协作进度胶囊�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
@@ -431,6 +433,7 @@ describe('S8 新建群聊弹窗、三灵偶群头像、悬浮协作进度胶囊�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
@@ -540,6 +543,7 @@ describe('S8 新建群聊弹窗、三灵偶群头像、悬浮协作进度胶囊�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,

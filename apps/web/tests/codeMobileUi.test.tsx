@@ -270,6 +270,7 @@ function renderApp() {
     <AuthProvider
       disableAutoWs
       initialSession={{
+        apiBase: '',
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
@@ -431,7 +432,7 @@ describe('S7 Code 手机端抽屉、底部弹层、全宽审批与两行输入�
     try {
       vi.stubGlobal('WebSocket', OnlineWebSocket);
       render(
-        <AuthProvider initialSession={{ accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
+        <AuthProvider initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
           <AppContent initialPath="/code" />
         </AuthProvider>
       );

@@ -87,6 +87,7 @@ describe('M1 S20 Chat 用量卡片', () => {
       <AuthProvider
         disableAutoWs
         initialSession={{
+          apiBase: '',
           accessToken: 'owner-token',
           refreshToken: 'r',
           user: ownerUser,
@@ -154,6 +155,7 @@ describe('M1 S20 Chat 用量卡片', () => {
       <AuthProvider
         disableAutoWs
         initialSession={{
+          apiBase: '',
           accessToken: 'owner-token',
           refreshToken: 'r',
           user: ownerUser,
@@ -219,6 +221,7 @@ describe('M1 S20 Chat 用量卡片', () => {
       <AuthProvider
         disableAutoWs
         initialSession={{
+          apiBase: '',
           accessToken: 'owner-token',
           refreshToken: 'r',
           user: ownerUser,
@@ -259,6 +262,7 @@ describe('M1 S20 Chat 用量卡片', () => {
       <AuthProvider
         disableAutoWs
         initialSession={{
+          apiBase: '',
           accessToken: 'family-token',
           refreshToken: 'r',
           user: familyUser,

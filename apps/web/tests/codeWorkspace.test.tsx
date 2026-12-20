@@ -340,6 +340,7 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       render(
         <AuthProvider
           initialSession={{
+            apiBase: '',
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
@@ -445,6 +446,7 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       render(
         <AuthProvider
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
@@ -573,6 +575,7 @@ describe('S11 Code 远程工作台：7 助手浮层、10 项带描述工作流�
       render(
         <AuthProvider
           initialSession={{
+            apiBase: '',
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,

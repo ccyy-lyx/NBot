@@ -125,7 +125,7 @@ describe('隔离目录与真实 App 接线', () => {
     const server = installServer({ revokeAfterTimeout: deleted });
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     render(
-      <AuthProvider disableAutoWs initialSession={{ accessToken: 'test-token', refreshToken: 'r', user: owner }}>
+      <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'r', user: owner }}>
         <AppContent initialPath="/code" />
       </AuthProvider>
     );
@@ -142,7 +142,7 @@ describe('隔离目录与真实 App 接线', () => {
     const server = installServer();
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     render(
-      <AuthProvider disableAutoWs initialSession={{ accessToken: 'test-token', refreshToken: 'r', user: owner }}>
+      <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'r', user: owner }}>
         <AppContent initialPath="/code" />
       </AuthProvider>
     );
@@ -180,7 +180,7 @@ describe('隔离目录与真实 App 接线', () => {
     const user = userEvent.setup();
     installServer({ failKeep: true });
     render(
-      <AuthProvider disableAutoWs initialSession={{ accessToken: 'test-token', refreshToken: 'r', user: owner }}>
+      <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'r', user: owner }}>
         <AppContent initialPath="/code" />
       </AuthProvider>
     );
@@ -195,7 +195,7 @@ describe('隔离目录与真实 App 接线', () => {
     const user = userEvent.setup();
     const server = installServer({ initialKeep: true });
     render(
-      <AuthProvider disableAutoWs initialSession={{ accessToken: 'test-token', refreshToken: 'r', user: owner }}>
+      <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'r', user: owner }}>
         <AppContent initialPath="/code" />
       </AuthProvider>
     );

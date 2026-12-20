@@ -288,6 +288,7 @@ function renderApp(online = false) {
     <AuthProvider
       disableAutoWs={!online}
       initialSession={{
+        apiBase: '',
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
@@ -875,7 +876,7 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       rememberDemoSession();
       vi.stubGlobal('WebSocket', OnlineWebSocket);
       render(
-        <AuthProvider initialSession={{ accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
+        <AuthProvider initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
           <AppContent initialPath="/code" />
         </AuthProvider>
       );

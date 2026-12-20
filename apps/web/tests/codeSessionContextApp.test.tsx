@@ -1,12 +1,119 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, expect, it, vi } from 'vitest';
+import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import type {
   CodeAttachmentMetaDto, CodeQueuedSendDto, CodeSendMessageReq, CodeSessionContext, CodeSessionDto,
   ContextDeliveryDto, ContextExclusionUpdate, UserSummary, WorkflowItemId, WsEvent,
 } from '@nbot/shared';
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
+import { getApiBaseGeneration, getApiBaseUrl } from '../src/lib/api';
+
+const envelopeOf = (auth: { user: UserSummary; accessToken: string; refreshToken: string }) => ({
+  kind: 'login' as const,
+  auth,
+  origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+});
+
+
+const __fakeIdbStores: Record<string, Map<unknown, unknown>> = {
+  meta: new Map(), sessions: new Map(), tombstones: new Map(),
+};
+function __resetFakeIdb() {
+  for (const store of Object.values(__fakeIdbStores)) store.clear();
+}
+function __installFakeIdb() {
+  const db = {
+    objectStoreNames: { contains: (name: string) => name in __fakeIdbStores },
+    createObjectStore: (name: string) => {
+      if (!(name in __fakeIdbStores)) __fakeIdbStores[name] = new Map();
+      return {};
+    },
+    close: () => undefined,
+    transaction: (storeNames: string[], mode: string) => {
+      const tx: {
+        oncomplete: (() => void) | null; onabort: (() => void) | null; onerror: (() => void) | null;
+      } = { oncomplete: null, onabort: null, onerror: null };
+      const draft: Record<string, Map<unknown, unknown>> = {};
+      for (const name of storeNames) draft[name] = new Map(__fakeIdbStores[name] ?? []);
+      let pending = 0;
+      let settled = false;
+      const maybeDone = () => {
+        if (pending === 0 && !settled) {
+          queueMicrotask(() => {
+            if (pending === 0 && !settled) {
+              settled = true;
+              if (mode === 'readwrite') {
+                for (const name of storeNames) __fakeIdbStores[name] = new Map(draft[name]!);
+              }
+              tx.oncomplete?.();
+            }
+          });
+        }
+      };
+      const makeReq = (run: () => unknown) => {
+        const req: {
+          result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        } = { result: undefined, error: null, onsuccess: null, onerror: null };
+        pending += 1;
+        queueMicrotask(() => {
+          try {
+            req.result = run();
+            req.onsuccess?.();
+          } catch (error) {
+            req.error = error;
+            req.onerror?.();
+            settled = true;
+            tx.onabort?.();
+            return;
+          }
+          pending -= 1;
+          maybeDone();
+        });
+        return req;
+      };
+      return Object.assign(tx, {
+        abort: () => {
+          if (!settled) {
+            settled = true;
+            tx.onabort?.();
+          }
+        },
+        objectStore: (name: string) => ({
+          get: (key: unknown) => makeReq(() => draft[name]?.get(key)),
+          put: (value: Record<string, unknown>) => makeReq(() => {
+            const key = 'key' in value ? value.key : value.id;
+            draft[name]!.set(key, value);
+            return key;
+          }),
+          delete: (key: unknown) => makeReq(() => {
+            draft[name]?.delete(key);
+            return undefined;
+          }),
+        }),
+      });
+    },
+  };
+  vi.stubGlobal('indexedDB', {
+    open: () => {
+      const req: {
+        result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        onupgradeneeded: (() => void) | null; onblocked: (() => void) | null;
+      } = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = db;
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+}
+beforeEach(() => {
+  __resetFakeIdb();
+  __installFakeIdb();
+});
+
+
 
 const now = '2026-12-14T01:15:00.000Z';
 const skillId = 'builtin.skill:wf-review';
@@ -19,7 +126,7 @@ const sessions = ['甲', '乙'].map((name, index): CodeSessionDto => ({
 const [first, second] = sessions;
 const owner: UserSummary = { id: 'owner', username: 'owner', displayName: '主人', role: 'owner', status: 'active', avatarColor: 'slate' };
 const family: UserSummary = { ...owner, id: 'family', username: 'family', displayName: '家人', role: 'family' };
-const mockAuth = (user = owner) => ({ user, accessToken: `test-${user.id}`, refreshToken: `refresh-${user.id}`, expiresIn: 3600 });
+const mockAuth = (user = owner) => ({ user, accessToken: `test-${user.id}`, refreshToken: `refresh-${user.id}`, expiresIn: 3600, apiBase: '' });
 
 function context(session: CodeSessionDto, scopeKey: string): CodeSessionContext {
   const addons = [
@@ -76,12 +183,12 @@ function setup(initialUser = owner, initialPath = '/code') {
   } = { nextQueueState: 'pending', deleteAllowed: true };
   let user = initialUser;
   let notify!: (event: WsEvent) => void;
-  let setUser!: (next: UserSummary) => void;
+  let setUser!: (next: UserSummary) => Promise<boolean>;
 
   function Bridge() {
     const { emitWsEventForTest, setSession } = useAuth();
     notify = emitWsEventForTest;
-    setUser = (next) => { user = next; setSession(mockAuth(next)); };
+    setUser = (next) => { user = next; return setSession(envelopeOf(mockAuth(next))); };
     return null;
   }
 
@@ -164,7 +271,7 @@ function setup(initialUser = owner, initialPath = '/code') {
 
   return {
     records, bySession, queue, controls,
-    switchUser(next: UserSummary) { act(() => setUser(next)); },
+    async switchUser(next: UserSummary) { await act(async () => { await setUser(next); }); },
     publish(sessionId: string, change: 'scanned' | 'prefs' | 'delivery', clientMsgId?: string, scopeKey = bySession.get(sessionId)!.scopeKey) {
       act(() => notify({ type: 'code.context.changed', timestamp: now, payload: { sessionId, scopeKey, change, clientMsgId } }));
     },
@@ -546,7 +653,7 @@ it('失权隐藏旧快照，切到家人和家人直开没有规则或回执', a
   expect(await dialog.findByText(/无权查看这条会话/)).toBeVisible();
   expect(dialog.queryByText('CLAUDE.md')).toBeNull();
   const reads = app.records.filter((r) => r.resource.startsWith('context')).length;
-  app.switchUser(family);
+  await app.switchUser(family);
   expect(await screen.findByText('无访问权限')).toBeVisible();
   app.publish(first.id, 'scanned');
   expect(screen.queryByRole('button', { name: '本次加载' })).toBeNull();

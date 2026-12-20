@@ -176,6 +176,7 @@ function renderApp(initialPath = '/') {
     <AuthProvider
       disableAutoWs
       initialSession={{
+        apiBase: '',
         accessToken: 'owner-token',
         refreshToken: 'refresh-token',
         user: owner,

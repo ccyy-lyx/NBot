@@ -4,8 +4,110 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BackupConfigDto, BackupRunDto, UserSummary } from '@nbot/shared';
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
+import { getApiBaseGeneration, getApiBaseUrl } from '../src/lib/api';
 import { BackupSettingsCard } from '../src/components/BackupSettingsCard';
 import { listPendingRestoreRequests, restoreRequestScope, savePendingRestoreRequest } from '../src/lib/backupRestoreRequests';
+
+const envelopeOf = (auth: { user: UserSummary; accessToken: string; refreshToken: string }) => ({
+  kind: 'login' as const,
+  auth,
+  origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+});
+
+
+const __fakeIdbStores: Record<string, Map<unknown, unknown>> = {
+  meta: new Map(), sessions: new Map(), tombstones: new Map(),
+};
+function __resetFakeIdb() {
+  for (const store of Object.values(__fakeIdbStores)) store.clear();
+}
+function __installFakeIdb() {
+  const db = {
+    objectStoreNames: { contains: (name: string) => name in __fakeIdbStores },
+    createObjectStore: (name: string) => {
+      if (!(name in __fakeIdbStores)) __fakeIdbStores[name] = new Map();
+      return {};
+    },
+    close: () => undefined,
+    transaction: (storeNames: string[], mode: string) => {
+      const tx: {
+        oncomplete: (() => void) | null; onabort: (() => void) | null; onerror: (() => void) | null;
+      } = { oncomplete: null, onabort: null, onerror: null };
+      const draft: Record<string, Map<unknown, unknown>> = {};
+      for (const name of storeNames) draft[name] = new Map(__fakeIdbStores[name] ?? []);
+      let pending = 0;
+      let settled = false;
+      const maybeDone = () => {
+        if (pending === 0 && !settled) {
+          queueMicrotask(() => {
+            if (pending === 0 && !settled) {
+              settled = true;
+              if (mode === 'readwrite') {
+                for (const name of storeNames) __fakeIdbStores[name] = new Map(draft[name]!);
+              }
+              tx.oncomplete?.();
+            }
+          });
+        }
+      };
+      const makeReq = (run: () => unknown) => {
+        const req: {
+          result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        } = { result: undefined, error: null, onsuccess: null, onerror: null };
+        pending += 1;
+        queueMicrotask(() => {
+          try {
+            req.result = run();
+            req.onsuccess?.();
+          } catch (error) {
+            req.error = error;
+            req.onerror?.();
+            settled = true;
+            tx.onabort?.();
+            return;
+          }
+          pending -= 1;
+          maybeDone();
+        });
+        return req;
+      };
+      return Object.assign(tx, {
+        abort: () => {
+          if (!settled) {
+            settled = true;
+            tx.onabort?.();
+          }
+        },
+        objectStore: (name: string) => ({
+          get: (key: unknown) => makeReq(() => draft[name]?.get(key)),
+          put: (value: Record<string, unknown>) => makeReq(() => {
+            const key = 'key' in value ? value.key : value.id;
+            draft[name]!.set(key, value);
+            return key;
+          }),
+          delete: (key: unknown) => makeReq(() => {
+            draft[name]?.delete(key);
+            return undefined;
+          }),
+        }),
+      });
+    },
+  };
+  vi.stubGlobal('indexedDB', {
+    open: () => {
+      const req: {
+        result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        onupgradeneeded: (() => void) | null; onblocked: (() => void) | null;
+      } = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = db;
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+}
+
 
 const ownerUser: UserSummary = {
   id: '11111111-1111-1111-1111-111111111111',
@@ -125,6 +227,7 @@ describe('S12 主人异地加密备份卡片、二次确认恢复与家人端严
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
@@ -201,6 +304,7 @@ describe('S12 主人异地加密备份卡片、二次确认恢复与家人端严
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
@@ -226,7 +330,11 @@ describe('S12 主人异地加密备份卡片、二次确认恢复与家人端严
 });
 
 describe('S11B 恢复请求身份', () => {
-  beforeEach(() => window.localStorage.clear());
+  beforeEach(() => {
+  window.localStorage.clear();
+  __resetFakeIdb();
+  __installFakeIdb();
+});
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -238,7 +346,7 @@ describe('S11B 恢复请求身份', () => {
     ok: false, error: { code, message: 'test', userMessage: '操作暂不可用' },
   }), { status });
   const renderCard = (user = ownerUser) => render(
-    <AuthProvider disableAutoWs initialSession={{ accessToken: 'owner-token', refreshToken: 'r', user }}>
+    <AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user }}>
       <BackupSettingsCard />
     </AuthProvider>
   );
@@ -498,11 +606,11 @@ describe('S11B 恢复请求身份', () => {
     const entry = savePendingRestoreRequest(oldScope, sampleRun.objectKey!);
     let resolveOld!: (response: Response) => void;
     let queries = 0;
-    let switchOwner!: () => void;
+    let switchOwner!: () => Promise<void>;
     const otherOwner = { ...ownerUser, id: '33333333-3333-4333-8333-333333333333' };
     function Switcher() {
       const { setSession } = useAuth();
-      switchOwner = () => setSession({ accessToken: 'other-token', refreshToken: 'other-refresh', user: otherOwner });
+      switchOwner = async () => { await setSession(envelopeOf({ accessToken: 'other-token', refreshToken: 'other-refresh', user: otherOwner })); };
       return null;
     }
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -515,11 +623,11 @@ describe('S11B 恢复请求身份', () => {
       }
       throw new Error(`unexpected request ${url}`);
     });
-    render(<AuthProvider disableAutoWs initialSession={{ accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
+    render(<AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
       <Switcher /><BackupSettingsCard />
     </AuthProvider>);
     await waitFor(() => expect(queries).toBe(1));
-    act(() => switchOwner());
+    await act(async () => { await switchOwner(); });
     await waitFor(() => expect(screen.queryByText(/恢复结果暂时未知/)).not.toBeInTheDocument());
     await act(async () => resolveOld(ok({ request: { requestId: entry.requestId, state: 'confirmed_success', run: sampleRun } })));
     expect(screen.queryByText('本次恢复已完成')).not.toBeInTheDocument();
@@ -560,12 +668,12 @@ describe('S11B 恢复请求身份', () => {
   });
 
   it('同一账号续期时旧提交迟到，终态确认后恢复按钮不会一直锁住', async () => {
-    let renew!: () => void;
+    let renew!: () => Promise<void>;
     let resolveRestore!: (response: Response) => void;
     let submitted = '';
     function Renew() {
       const { setSession } = useAuth();
-      renew = () => setSession({ accessToken: 'renewed-token', refreshToken: 'renewed-refresh', user: ownerUser });
+      renew = async () => { await setSession(envelopeOf({ accessToken: 'renewed-token', refreshToken: 'renewed-refresh', user: ownerUser })); };
       return null;
     }
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -579,12 +687,12 @@ describe('S11B 恢复请求身份', () => {
       }
       throw new Error(`unexpected request ${url}`);
     });
-    render(<AuthProvider disableAutoWs initialSession={{ accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
+    render(<AuthProvider disableAutoWs initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser }}>
       <Renew /><BackupSettingsCard />
     </AuthProvider>);
     await confirm();
     await waitFor(() => expect(submitted).not.toBe(''));
-    act(() => renew());
+    await act(async () => { await renew(); });
     expect(await screen.findByText('本次恢复已完成')).toBeInTheDocument();
     await act(async () => resolveRestore(ok({ requestId: submitted, run: sampleRun })));
     await waitFor(() => expect(screen.getByRole('button', { name: '从备份恢复' })).not.toBeDisabled());

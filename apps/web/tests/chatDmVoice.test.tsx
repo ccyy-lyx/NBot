@@ -294,6 +294,7 @@ describe('S4 单聊灵偶界面、语音先看再发、故障不丢草稿与脱�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
@@ -314,6 +315,7 @@ describe('S4 单聊灵偶界面、语音先看再发、故障不丢草稿与脱�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
@@ -338,6 +340,7 @@ describe('S4 单聊灵偶界面、语音先看再发、故障不丢草稿与脱�
         <App
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
