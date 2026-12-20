@@ -158,6 +158,15 @@ async function currentEpochOf(db: DbContext): Promise<{ dataEpoch: string; gener
   return { dataEpoch: row!.data_epoch, generation: row!.generation };
 }
 
+/** S25：读取当前真实权限代，与写事务内持久基数 + 活动主人 token_version 的组合同源。 */
+async function currentPermissionGenerationOf(f: CompatFixture): Promise<string> {
+  const [row] = await f.db.query<{ permission_generation: string }>(
+    `SELECT (p.generation * 1000000 + u.token_version)::text AS permission_generation
+       FROM code_attention_permission_state p CROSS JOIN users u WHERE u.id = $1`, [f.ownerId]
+  );
+  return row!.permission_generation;
+}
+
 async function withCompatFixture(
   run: (f: CompatFixture) => Promise<void>,
   options: {
@@ -6280,6 +6289,618 @@ it.runIf(usesPostgres)(
         await Promise.all([
           blocker.end().catch(() => {}), updater.end().catch(() => {}), observer.end().catch(() => {}),
         ]);
+      }
+    });
+  },
+  120_000
+);
+
+for (const action of ['ignore', 'unignore', 'read'] as const) {
+  it(`S25 ${action} 权限代写契约：畸形 400、错代/产品归档后旧代 409 零写、匹配 200 与省略兼容`, async () => {
+    await withCompatFixture(async (f) => {
+      const archived = await f.seedSession();
+      const { sessionId } = await f.seedSession();
+      const epoch = await f.currentEpoch();
+      const permission = await currentPermissionGenerationOf(f);
+      const malformedTarget = await f.seedApproval(sessionId, '95 seconds');
+      const wrongEpochTarget = await f.seedApproval(sessionId, '85 seconds');
+      const wrongPermTarget = await f.seedApproval(sessionId, '75 seconds');
+      const matchTarget = await f.seedApproval(sessionId, '65 seconds');
+      const legacyTarget = await f.seedApproval(sessionId, '55 seconds');
+      const archiveStaleTarget = await f.seedApproval(sessionId, '45 seconds');
+      const archiveFreshTarget = await f.seedApproval(sessionId, '35 seconds');
+      const missingControlTarget = await f.seedApproval(sessionId, '25 seconds');
+      const archiveSource = await f.seedApproval(archived.sessionId, '15 seconds');
+      if (action === 'unignore') {
+        await f.db.query(
+          `UPDATE code_attention_events SET ignored_at = NOW() WHERE owner_user_id = $1 AND id = ANY($2::uuid[])`,
+          [f.ownerId, [malformedTarget, wrongEpochTarget, wrongPermTarget, matchTarget,
+            legacyTarget, archiveStaleTarget, archiveFreshTarget, missingControlTarget, archiveSource]
+            .map(({ eventId }) => eventId)]
+        );
+      }
+      const ws = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      const baseline = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+      expect(baseline.statusCode, baseline.body).toBe(200);
+      const snapshot = () => snapshotAttentionBusiness(f);
+      const assertZeroAttentionFrames = async (start: number) => {
+        await sleep(120);
+        expect(ws.frames.slice(start).filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+      };
+      const assertTargetActionState = async (eventId: string, changed: boolean) => {
+        const [row] = await f.db.query<{ read_at: string | null; ignored_at: string | null }>(
+          `SELECT read_at::text AS read_at, ignored_at::text AS ignored_at
+             FROM code_attention_events WHERE id = $1`, [eventId]
+        );
+        if (action === 'ignore') expect(Boolean(row?.ignored_at)).toBe(changed);
+        else if (action === 'unignore') expect(Boolean(row?.ignored_at)).toBe(!changed);
+        else expect(Boolean(row?.read_at)).toBe(changed);
+      };
+      const send = async (
+        eventId: string,
+        options: {
+          token?: string; dataEpoch?: string; permissionGeneration?: unknown; omitPermission?: boolean;
+          extraBody?: Record<string, unknown>;
+        } = {}
+      ) => {
+        const token = options.token ?? f.ownerToken;
+        if (action === 'read') {
+          const body: Record<string, unknown> = { ...(options.extraBody ?? {}) };
+          if (!options.omitPermission) body.permissionGeneration = options.permissionGeneration;
+          return f.request('PATCH', `${attentionUrl}/events/${eventId}/read`,
+            Object.keys(body).length ? body : undefined, token);
+        }
+        const body: Record<string, unknown> = { action, ids: [eventId], ...(options.extraBody ?? {}) };
+        if (options.dataEpoch !== undefined) body.dataEpoch = options.dataEpoch;
+        if (!options.omitPermission) body.permissionGeneration = options.permissionGeneration;
+        return f.request('PATCH', `${attentionUrl}/events`, body, token);
+      };
+      const observations: Record<string, unknown> = {
+        action, dataEpoch: epoch.dataEpoch, permissionGeneration: permission, zeroWriteVerified: true,
+      };
+
+      // ① 畸形权限代：规范十进制字符串正则逐类拒绝 400，零事件/投影/版本与 WS 变更。
+      {
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const malformed = ['', ' 1', '01', '-1', '1.0', 1, '12345678901234567890123456'];
+        for (const value of malformed) {
+          const res = await send(malformedTarget.eventId, {
+            dataEpoch: epoch.dataEpoch, permissionGeneration: value,
+          });
+          expect(res.statusCode, `${String(value)}: ${res.body}`).toBe(400);
+          expect(res.json().error.code).toBe(ErrorCode.VALIDATION_ERROR);
+          expect(await snapshot()).toEqual(before);
+        }
+        await assertTargetActionState(malformedTarget.eventId, false);
+        await assertZeroAttentionFrames(wsStart);
+        observations.malformedValues = malformed;
+        observations.malformedStatuses = malformed.map(() => 400);
+      }
+
+      // ② 数据代冲突仍固定 409 DATA_EPOCH_STALE，零业务写；单条标读不新增数据代正文字段。
+      if (action === 'read') {
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const rejected = await send(wrongEpochTarget.eventId, {
+          permissionGeneration: permission, extraBody: { dataEpoch: epoch.dataEpoch },
+        });
+        expect(rejected.statusCode, rejected.body).toBe(400);
+        expect(rejected.json().error.code).toBe(ErrorCode.VALIDATION_ERROR);
+        expect(await snapshot()).toEqual(before);
+        await assertZeroAttentionFrames(wsStart);
+        observations.readDataEpochBodyStatus = rejected.statusCode;
+      } else {
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const wrongEpoch = await send(wrongEpochTarget.eventId, {
+          dataEpoch: randomUUID(), permissionGeneration: permission,
+        });
+        expect(wrongEpoch.statusCode, wrongEpoch.body).toBe(409);
+        expect(wrongEpoch.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+        expect(await snapshot()).toEqual(before);
+        await assertTargetActionState(wrongEpochTarget.eventId, false);
+        await assertZeroAttentionFrames(wsStart);
+        observations.dataEpochConflictStatus = wrongEpoch.statusCode;
+        observations.dataEpochConflictCode = wrongEpoch.json().error.code;
+      }
+
+      // ③ 有效格式但错代：固定 409 ATTENTION_PERMISSION_GENERATION_STALE，事件/投影/版本/WS 零变更。
+      {
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const wrongPermission = (BigInt(permission) + 1n).toString();
+        const res = await send(wrongPermTarget.eventId, {
+          dataEpoch: epoch.dataEpoch, permissionGeneration: wrongPermission,
+        });
+        expect(res.statusCode, res.body).toBe(409);
+        expect(res.json().error.code).toBe('ATTENTION_PERMISSION_GENERATION_STALE');
+        expect(await snapshot()).toEqual(before);
+        await assertTargetActionState(wrongPermTarget.eventId, false);
+        await assertZeroAttentionFrames(wsStart);
+        observations.wrongPermissionStatus = res.statusCode;
+        observations.wrongPermissionCode = res.json().error.code;
+      }
+
+      // ④ 匹配当前权限代与数据代：200 正常更新、推进版本、返回同版计数并发送对应事项帧。
+      {
+        const before = await snapshot();
+        const beforeRevision = String(before.ownerState[0]?.revision ?? '0');
+        const res = await send(matchTarget.eventId, {
+          dataEpoch: epoch.dataEpoch, permissionGeneration: permission,
+        });
+        expect(res.statusCode, res.body).toBe(200);
+        const data = res.json().data;
+        expect(data.changedIds).toEqual([matchTarget.eventId]);
+        expect(BigInt(data.revision)).toBeGreaterThan(BigInt(beforeRevision));
+        await assertTargetActionState(matchTarget.eventId, true);
+        const afterGet = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+        expect(afterGet.statusCode, afterGet.body).toBe(200);
+        expect(afterGet.json().data.revision).toBe(data.revision);
+        expect(afterGet.json().data.counts).toEqual(data.counts);
+        const frame = await waitForFrame(ws.frames, (item) =>
+          item.type === 'code.attention.changed' && item.payload?.revision === data.revision, 5000);
+        expect(frame.payload?.affectedIds).toEqual([matchTarget.eventId]);
+        expect(frame.payload?.dataEpoch).toBe(epoch.dataEpoch);
+        observations.matchStatus = res.statusCode;
+        observations.matchRevision = data.revision;
+        observations.matchCounts = data.counts;
+        observations.matchWsAffectedIds = frame.payload?.affectedIds;
+      }
+
+      // ⑤ 省略 permissionGeneration 的既有调用保持原语义（旧忽略/撤销无代与单条无正文）。
+      {
+        const res = await send(legacyTarget.eventId, { omitPermission: true });
+        expect(res.statusCode, res.body).toBe(200);
+        const data = res.json().data;
+        expect(data.changedIds).toEqual([legacyTarget.eventId]);
+        await assertTargetActionState(legacyTarget.eventId, true);
+        const afterGet = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+        expect(afterGet.statusCode, afterGet.body).toBe(200);
+        expect(afterGet.json().data.counts).toEqual(data.counts);
+        await waitForFrame(ws.frames, (item) =>
+          item.type === 'code.attention.changed' && item.payload?.revision === data.revision, 5000);
+        observations.legacyOmittedStatus = res.statusCode;
+        observations.legacyOmittedRevision = data.revision;
+      }
+
+      // ⑥ 真实产品归档另一会话推进权限代：原权限代旧点击固定 409 且在该请求内零写/零帧，新代可正常写。
+      {
+        const archiveStart = ws.frames.length;
+        const archiveRes = await f.request('POST', `/api/v1/code/sessions/${archived.sessionId}/archive`,
+          undefined, f.ownerToken);
+        expect(archiveRes.statusCode, archiveRes.body).toBe(200);
+        const afterPermission = await currentPermissionGenerationOf(f);
+        expect(afterPermission).not.toBe(permission);
+        expect(BigInt(afterPermission)).toBeGreaterThan(BigInt(permission));
+        await vi.waitFor(() => {
+          expect(ws.frames.slice(archiveStart).some((frame) =>
+            frame.type === 'code.attention.changed')).toBe(true);
+        }, { timeout: 5000, interval: 20 });
+        await sleep(120);
+        const beforeOldClick = await snapshot();
+        const wsStart = ws.frames.length;
+        const staleClick = await send(archiveStaleTarget.eventId, {
+          dataEpoch: epoch.dataEpoch, permissionGeneration: permission,
+        });
+        expect(staleClick.statusCode, staleClick.body).toBe(409);
+        expect(staleClick.json().error.code).toBe('ATTENTION_PERMISSION_GENERATION_STALE');
+        expect(await snapshot()).toEqual(beforeOldClick);
+        await assertTargetActionState(archiveStaleTarget.eventId, false);
+        await assertZeroAttentionFrames(wsStart);
+        const freshClick = await send(archiveFreshTarget.eventId, {
+          dataEpoch: epoch.dataEpoch, permissionGeneration: afterPermission,
+        });
+        expect(freshClick.statusCode, freshClick.body).toBe(200);
+        await assertTargetActionState(archiveFreshTarget.eventId, true);
+        expect(freshClick.json().data.changedIds).toEqual([archiveFreshTarget.eventId]);
+        observations.archivePermissionBefore = permission;
+        observations.archivePermissionAfter = afterPermission;
+        observations.archiveSourceEventId = archiveSource.eventId;
+        observations.archiveOldClickStatus = staleClick.statusCode;
+        observations.archiveOldClickCode = staleClick.json().error.code;
+        observations.archiveFreshClickStatus = freshClick.statusCode;
+      }
+
+      // ⑦ 家人携带权限代仍由真实主人门禁 403 拒绝，零业务写。
+      {
+        const invite = await f.request('POST', '/api/v1/family/invites', { maxUses: 5 }, f.ownerToken);
+        expect(invite.statusCode, invite.body).toBe(201);
+        const joined = await f.request('POST', '/api/v1/auth/join-invite', {
+          username: `compat_perm_${randomUUID().slice(0, 8)}`, displayName: 'Family',
+          password: `Test-Fam-${randomUUID()}`, inviteCode: invite.json().data.code,
+        });
+        expect(joined.statusCode, joined.body).toBe(201);
+        const familyToken = joined.json().data.accessToken as string;
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const res = await send(archiveFreshTarget.eventId, {
+          token: familyToken, dataEpoch: epoch.dataEpoch,
+          permissionGeneration: await currentPermissionGenerationOf(f),
+        });
+        expect(res.statusCode, res.body).toBe(403);
+        expect(await snapshot()).toEqual(before);
+        await assertZeroAttentionFrames(wsStart);
+        observations.familyStatus = res.statusCode;
+      }
+
+      // ⑧ 权限控制行缺失：固定 409 ATTENTION_PERMISSION_GENERATION_STALE，零业务写/零帧。
+      {
+        const before = await snapshot();
+        const wsStart = ws.frames.length;
+        const current = await currentPermissionGenerationOf(f);
+        await f.db.query('DELETE FROM code_attention_permission_state');
+        const res = await send(missingControlTarget.eventId, {
+          dataEpoch: epoch.dataEpoch, permissionGeneration: current,
+        });
+        expect(res.statusCode, res.body).toBe(409);
+        expect(res.json().error.code).toBe('ATTENTION_PERMISSION_GENERATION_STALE');
+        expect(await snapshot()).toEqual(before);
+        await assertTargetActionState(missingControlTarget.eventId, false);
+        await assertZeroAttentionFrames(wsStart);
+        observations.missingControlStatus = res.statusCode;
+        observations.missingControlCode = res.json().error.code;
+      }
+
+      recordEvidence(`s25-permission-contracts-${action}`, observations);
+    });
+  }, 120_000);
+}
+
+it.runIf(usesPostgres)(
+  'S25 隔离 PG16.13 权限代写先行：patch 持权限共享锁与来源锁时真实归档推进权限代等待，释放后串行完成且无死锁',
+  async () => {
+    await withCompatFixture(async (f) => {
+      const { sessionId } = await f.seedSession();
+      const archiveSession = await f.seedSession();
+      const expiredSession = await f.seedSession();
+      const target = await f.seedApproval(sessionId, '90 seconds');
+      const archivedSource = await f.seedApproval(archiveSession.sessionId, '80 seconds');
+      const epoch = await f.currentEpoch();
+      const permission = await currentPermissionGenerationOf(f);
+      await f.db.query(
+        `INSERT INTO code_attention_owner_state (owner_user_id, revision)
+         VALUES ($1, 1) ON CONFLICT (owner_user_id) DO NOTHING`, [f.ownerId]
+      );
+      const expiredId = randomUUID();
+      await f.db.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at)
+         VALUES ($1, $2, $3, 'failed', $4, NULL, NOW() - INTERVAL '200 hours')`,
+        [expiredId, f.ownerId, expiredSession.sessionId, `run:seq:${randomUUID()}`]
+      );
+      const blocker = new pg.Client({ connectionString: f.databaseUrl });
+      const observer = new pg.Client({ connectionString: f.databaseUrl });
+      await Promise.all([blocker.connect(), observer.connect()]);
+      let blockerInTx = false;
+      try {
+        const [blockerPidRow] = (await blocker.query<{ pid: number }>(
+          'SELECT pg_backend_pid()::int AS pid'
+        )).rows;
+        const blockerPid = Number(blockerPidRow!.pid);
+        await blocker.query('BEGIN');
+        blockerInTx = true;
+        await blocker.query(
+          'SELECT owner_user_id FROM code_attention_owner_state WHERE owner_user_id = $1 FOR UPDATE',
+          [f.ownerId]
+        );
+        const patchStartedAt = Date.now();
+        const patchPromise = f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [target.eventId],
+          dataEpoch: epoch.dataEpoch, permissionGeneration: permission,
+        }, f.ownerToken);
+        let patchPid: number | null = null;
+        const patchDeadline = Date.now() + 5000;
+        while (Date.now() < patchDeadline) {
+          const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+            `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+               FROM pg_stat_activity a
+              WHERE a.datname = current_database()
+                AND a.wait_event_type = 'Lock'
+                AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+                AND a.query ILIKE '%code_attention_owner_state%'`,
+            [blockerPid]
+          );
+          const found = rows.find((row) => row.query.includes('INSERT INTO code_attention_owner_state'));
+          if (found) { patchPid = Number(found.pid); break; }
+          await sleep(10);
+        }
+        expect(patchPid, '未观察到持权限代锁的写事务等待账号版本行锁').toBeTruthy();
+        const permissionLocks = (await observer.query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM pg_locks
+            WHERE pid = $1 AND relation = 'code_attention_permission_state'::regclass AND granted`,
+          [patchPid]
+        )).rows[0];
+        expect(Number(permissionLocks?.count ?? 0)).toBeGreaterThan(0);
+        const archiveStartedAt = Date.now();
+        const archivePromise = f.request('POST', `/api/v1/code/sessions/${archiveSession.sessionId}/archive`,
+          undefined, f.ownerToken);
+        let archivePromiseSettled = false;
+        void archivePromise.then(() => { archivePromiseSettled = true; }, () => { archivePromiseSettled = true; });
+        let archivePid: number | null = null;
+        const archiveWaitSamples: Array<{ at: number; pid: number; pids: number[]; query: string }> = [];
+        const archiveDeadline = Date.now() + 5000;
+        while (Date.now() < archiveDeadline) {
+          const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+            `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+               FROM pg_stat_activity a
+              WHERE a.datname = current_database()
+                AND a.wait_event_type = 'Lock'
+                AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+                AND a.query ILIKE '%code_attention_permission_state%'`,
+            [patchPid]
+          );
+          const found = rows.find((row) => row.query.toLowerCase().includes('insert into code_attention_permission_state'));
+          if (found) {
+            archivePid = Number(found.pid);
+            archiveWaitSamples.push({ at: Date.now(), pid: archivePid, pids: found.pids.map(Number), query: found.query });
+            break;
+          }
+          await sleep(10);
+        }
+        expect(archivePid, '未观察到归档推进权限代被 patch 的 FOR SHARE 阻塞').toBeTruthy();
+        expect(archivePromiseSettled).toBe(false);
+        const blockedObservedAt = Date.now();
+        await blocker.query('ROLLBACK');
+        blockerInTx = false;
+        const patchRes = await patchPromise;
+        expect(patchRes.statusCode, patchRes.body).toBe(200);
+        expect(patchRes.json().data.changedIds).toEqual([target.eventId]);
+        const archiveRes = await archivePromise;
+        expect(archiveRes.statusCode, archiveRes.body).toBe(200);
+        const afterPermission = await currentPermissionGenerationOf(f);
+        expect(BigInt(afterPermission)).toBeGreaterThan(BigInt(permission));
+        const [targetRow] = (await observer.query<{ ignored_at: string | null }>(
+          'SELECT ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1', [target.eventId]
+        )).rows;
+        expect(targetRow?.ignored_at).toBeTruthy();
+        const [expiredRow] = (await observer.query<{ settled_reason: string | null }>(
+          'SELECT settled_reason FROM code_attention_events WHERE id = $1', [expiredId]
+        )).rows;
+        expect(expiredRow?.settled_reason).toBe('expired');
+        const [archivedEventRow] = (await observer.query<{ settled_reason: string | null }>(
+          'SELECT settled_reason FROM code_attention_events WHERE id = $1', [archivedSource.eventId]
+        )).rows;
+        expect(archivedEventRow?.settled_reason).toBe('archived');
+        const [archivedSessionRow] = (await observer.query<{ archived: boolean }>(
+          'SELECT archived_at IS NOT NULL AS archived FROM code_sessions WHERE id = $1',
+          [archiveSession.sessionId]
+        )).rows;
+        expect(archivedSessionRow?.archived).toBe(true);
+        recordEvidence('s25-pg-permission-write-first-serializes', evidenceCalibration({
+          blockerPid, patchPid, archivePid,
+          permissionRelationLocks: Number(permissionLocks?.count ?? 0),
+          archiveWaitSamples, archivePromiseSettledBeforeRelease: false,
+          patchStartedAt, archiveStartedAt, blockedObservedAt,
+          patchStatus: patchRes.statusCode, patchRevision: patchRes.json().data.revision,
+          archiveStatus: archiveRes.statusCode,
+          permissionBefore: permission, permissionAfter: afterPermission,
+          expiredSettledReason: expiredRow?.settled_reason,
+          archivedSourceSettledReason: archivedEventRow?.settled_reason,
+          targetIgnoredAt: targetRow?.ignored_at,
+          transport: 'real-loopback-HTTP', database: 'postgres',
+        }));
+      } finally {
+        if (blockerInTx) await blocker.query('ROLLBACK').catch(() => {});
+        await Promise.all([blocker.end().catch(() => {}), observer.end().catch(() => {})]);
+      }
+    });
+  },
+  120_000
+);
+
+it.runIf(usesPostgres)(
+  'S25 隔离 PG16.13 归档先推进权限代：patch 先等归档已锁的外部到期来源，不持权限锁等待，归档提交后旧代固定 409',
+  async () => {
+    await withCompatFixture(async (f) => {
+      const { sessionId } = await f.seedSession();
+      const archiveSession = await f.seedSession();
+      const target = await f.seedApproval(sessionId, '90 seconds');
+      const archivedSource = await f.seedApproval(archiveSession.sessionId, '80 seconds');
+      const epoch = await f.currentEpoch();
+      const permission = await currentPermissionGenerationOf(f);
+      await f.db.query(
+        `INSERT INTO code_attention_owner_state (owner_user_id, revision)
+         VALUES ($1, 1) ON CONFLICT (owner_user_id) DO NOTHING`, [f.ownerId]
+      );
+      const expiredId = randomUUID();
+      await f.db.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at)
+         VALUES ($1, $2, $3, 'failed', $4, NULL, NOW() - INTERVAL '200 hours')`,
+        [expiredId, f.ownerId, archiveSession.sessionId, `run:seq:${randomUUID()}`]
+      );
+      const ws = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      const blocker = new pg.Client({ connectionString: f.databaseUrl });
+      const observer = new pg.Client({ connectionString: f.databaseUrl });
+      await Promise.all([blocker.connect(), observer.connect()]);
+      let blockerInTx = false;
+      try {
+        const [blockerPidRow] = (await blocker.query<{ pid: number }>(
+          'SELECT pg_backend_pid()::int AS pid'
+        )).rows;
+        const blockerPid = Number(blockerPidRow!.pid);
+        await blocker.query('BEGIN');
+        blockerInTx = true;
+        await blocker.query(
+          'SELECT owner_user_id FROM code_attention_owner_state WHERE owner_user_id = $1 FOR UPDATE',
+          [f.ownerId]
+        );
+        const archiveStartedAt = Date.now();
+        const archivePromise = f.request('POST', `/api/v1/code/sessions/${archiveSession.sessionId}/archive`,
+          undefined, f.ownerToken);
+        let archivePid: number | null = null;
+        const archiveDeadline = Date.now() + 5000;
+        while (Date.now() < archiveDeadline) {
+          const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+            `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+               FROM pg_stat_activity a
+              WHERE a.datname = current_database()
+                AND a.wait_event_type = 'Lock'
+                AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+                AND a.query ILIKE '%code_attention_owner_state%'`,
+            [blockerPid]
+          );
+          const found = rows.find((row) => row.query.includes('INSERT INTO code_attention_owner_state'));
+          if (found) { archivePid = Number(found.pid); break; }
+          await sleep(10);
+        }
+        expect(archivePid, '未观察到归档事务持权限锁后等待账号版本行锁').toBeTruthy();
+        const patchStartedAt = Date.now();
+        const patchPromise = f.request('PATCH', `${attentionUrl}/events`, {
+          action: 'ignore', ids: [target.eventId],
+          dataEpoch: epoch.dataEpoch, permissionGeneration: permission,
+        }, f.ownerToken);
+        let patchPid: number | null = null;
+        let patchWait: { pid: number; pids: number[]; query: string } | null = null;
+        const patchDeadline = Date.now() + 5000;
+        while (Date.now() < patchDeadline) {
+          const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+            `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+               FROM pg_stat_activity a
+              WHERE a.datname = current_database()
+                AND a.wait_event_type = 'Lock'
+                AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+                AND a.query ILIKE '%code_attention_events%'
+                AND a.query ILIKE '%FOR UPDATE%'`,
+            [archivePid]
+          );
+          const found = rows.find((row) => row.query.includes('ORDER BY e.id'));
+          if (found) {
+            patchPid = Number(found.pid);
+            patchWait = { pid: patchPid, pids: found.pids.map(Number), query: found.query };
+            break;
+          }
+          await sleep(10);
+        }
+        expect(patchPid, '未观察到旧点击写事务先等待归档已锁的外部到期来源行').toBeTruthy();
+        const blockedObservedAt = Date.now();
+        await blocker.query('ROLLBACK');
+        blockerInTx = false;
+        const archiveRes = await archivePromise;
+        expect(archiveRes.statusCode, archiveRes.body).toBe(200);
+        await waitForFrame(ws.frames, (frame) => frame.type === 'code.attention.changed', 5000);
+        await sleep(120);
+        const afterArchive = await snapshotAttentionBusiness(f);
+        const wsStart = ws.frames.length;
+        const patchRes = await patchPromise;
+        expect(patchRes.statusCode, patchRes.body).toBe(409);
+        expect(patchRes.json().error.code).toBe('ATTENTION_PERMISSION_GENERATION_STALE');
+        expect(await snapshotAttentionBusiness(f)).toEqual(afterArchive);
+        await sleep(120);
+        expect(ws.frames.slice(wsStart).filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+        const afterPermission = await currentPermissionGenerationOf(f);
+        expect(BigInt(afterPermission)).toBeGreaterThan(BigInt(permission));
+        const [targetRow] = (await observer.query<{ read_at: string | null; ignored_at: string | null }>(
+          'SELECT read_at::text AS read_at, ignored_at::text AS ignored_at FROM code_attention_events WHERE id = $1',
+          [target.eventId]
+        )).rows;
+        expect(targetRow?.ignored_at).toBeNull();
+        expect(targetRow?.read_at).toBeNull();
+        const [expiredRow] = (await observer.query<{ settled_reason: string | null }>(
+          'SELECT settled_reason FROM code_attention_events WHERE id = $1', [expiredId]
+        )).rows;
+        expect(expiredRow?.settled_reason).toBe('archived');
+        const [archivedEventRow] = (await observer.query<{ settled_reason: string | null }>(
+          'SELECT settled_reason FROM code_attention_events WHERE id = $1', [archivedSource.eventId]
+        )).rows;
+        expect(archivedEventRow?.settled_reason).toBe('archived');
+        recordEvidence('s25-pg-permission-archive-first-rejects', evidenceCalibration({
+          blockerPid, archivePid, patchPid, patchWait,
+          archiveStartedAt, patchStartedAt, blockedObservedAt,
+          archiveStatus: archiveRes.statusCode, patchStatus: patchRes.statusCode,
+          patchCode: patchRes.json().error.code,
+          permissionBefore: permission, permissionAfter: afterPermission,
+          targetIgnoredAt: targetRow?.ignored_at,
+          expiredSettledReason: expiredRow?.settled_reason,
+          archivedSourceSettledReason: archivedEventRow?.settled_reason,
+          attentionFramesAfterPatch: 0,
+          transport: 'real-loopback-HTTP', database: 'postgres',
+        }));
+      } finally {
+        if (blockerInTx) await blocker.query('ROLLBACK').catch(() => {});
+        await Promise.all([blocker.end().catch(() => {}), observer.end().catch(() => {})]);
+      }
+    });
+  },
+  120_000
+);
+
+it.runIf(usesPostgres)(
+  'S25 隔离 PG16.13 单条手动标读数据代换代竞争：令牌鉴权后数据代先行提交，写事务仍固定 409 DATA_EPOCH_STALE 零写',
+  async () => {
+    await withCompatFixture(async (f) => {
+      const { sessionId } = await f.seedSession();
+      const target = await f.seedApproval(sessionId, '90 seconds');
+      const permission = await currentPermissionGenerationOf(f);
+      const ws = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      const blocker = new pg.Client({ connectionString: f.databaseUrl });
+      const observer = new pg.Client({ connectionString: f.databaseUrl });
+      await Promise.all([blocker.connect(), observer.connect()]);
+      let blockerInTx = false;
+      try {
+        const [blockerPidRow] = (await blocker.query<{ pid: number }>(
+          'SELECT pg_backend_pid()::int AS pid'
+        )).rows;
+        const blockerPid = Number(blockerPidRow!.pid);
+        const before = await snapshotAttentionBusiness(f);
+        const wsStart = ws.frames.length;
+        await blocker.query('BEGIN');
+        blockerInTx = true;
+        await blocker.query(
+          `UPDATE backup_restore_data_epoch
+              SET data_epoch = $1::uuid, generation = generation + 1, updated_at = NOW()
+            WHERE singleton`, [randomUUID()]
+        );
+        const readStartedAt = Date.now();
+        const readPromise = f.request('PATCH', `${attentionUrl}/events/${target.eventId}/read`, {
+          permissionGeneration: permission,
+        }, f.ownerToken);
+        let readPid: number | null = null;
+        let readWait: { pid: number; pids: number[]; query: string } | null = null;
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const { rows } = await observer.query<{ pid: number; pids: number[]; query: string }>(
+            `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+               FROM pg_stat_activity a
+              WHERE a.datname = current_database()
+                AND a.wait_event_type = 'Lock'
+                AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+                AND a.query ILIKE '%backup_restore_data_epoch%'
+                AND a.query ILIKE '%FOR SHARE%'`,
+            [blockerPid]
+          );
+          const found = rows[0];
+          if (found) {
+            readPid = Number(found.pid);
+            readWait = { pid: readPid, pids: found.pids.map(Number), query: found.query };
+            break;
+          }
+          await sleep(10);
+        }
+        expect(readPid, '未观察到单条标读写事务等待数据代 FOR SHARE').toBeTruthy();
+        expect(await snapshotAttentionBusiness(f)).toEqual(before);
+        await blocker.query('COMMIT');
+        blockerInTx = false;
+        const res = await readPromise;
+        expect(res.statusCode, res.body).toBe(409);
+        expect(res.json().error.code).toBe(ATTENTION_COMPAT_ERRORS.DATA_EPOCH_STALE);
+        expect(await snapshotAttentionBusiness(f)).toEqual(before);
+        await sleep(120);
+        expect(ws.frames.slice(wsStart).filter((frame) => frame.type.startsWith('code.attention.'))).toEqual([]);
+        const [targetRow] = (await observer.query<{ read_at: string | null }>(
+          'SELECT read_at::text AS read_at FROM code_attention_events WHERE id = $1', [target.eventId]
+        )).rows;
+        expect(targetRow?.read_at).toBeNull();
+        recordEvidence('s25-pg-read-data-epoch-change-first-rejects', evidenceCalibration({
+          blockerPid, readPid, readWait, readStartedAt,
+          status: res.statusCode, code: res.json().error.code,
+          readAtAfter: targetRow?.read_at, attentionFrames: 0,
+          transport: 'real-loopback-HTTP', database: 'postgres',
+        }));
+      } finally {
+        if (blockerInTx) await blocker.query('ROLLBACK').catch(() => {});
+        await Promise.all([blocker.end().catch(() => {}), observer.end().catch(() => {})]);
       }
     });
   },

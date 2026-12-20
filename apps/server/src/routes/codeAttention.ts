@@ -22,10 +22,20 @@ const listQuery = z.object({
 }).strict();
 const patchDataEpoch = z.string().min(1).max(64)
   .refine((v) => v.trim().length > 0, 'dataEpoch must not be blank').optional();
+// S25：权限代只用规范十进制字符串逐字符比较，畸形、空白、前导零与非字符串统一 400，不修剪不转数字。
+const patchPermissionGeneration = z.string().regex(/^(0|[1-9]\d{0,24})$/).optional();
 const patch = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('ignore'), ids: z.tuple([UuidSchema]), dataEpoch: patchDataEpoch }).strict(),
-  z.object({ action: z.literal('unignore'), ids: z.tuple([UuidSchema]), dataEpoch: patchDataEpoch }).strict(),
+  z.object({
+    action: z.literal('ignore'), ids: z.tuple([UuidSchema]), dataEpoch: patchDataEpoch,
+    permissionGeneration: patchPermissionGeneration,
+  }).strict(),
+  z.object({
+    action: z.literal('unignore'), ids: z.tuple([UuidSchema]), dataEpoch: patchDataEpoch,
+    permissionGeneration: patchPermissionGeneration,
+  }).strict(),
 ]);
+/** 单条手动标读只接受可选权限代正文；空正文/无正文沿用既有调用语义，不新增数据代正文字段。 */
+const readPatch = z.object({ permissionGeneration: patchPermissionGeneration }).strict();
 const preference = z.object({ quiet: z.boolean() }).strict();
 const groupQuery = z.object({ ...pagination, revision: z.string().regex(/^(0|[1-9]\d{0,18})$/) }).strict();
 const entrySeqSchema = z.string().regex(/^[1-9]\d{0,17}$/);
@@ -160,13 +170,28 @@ export function registerCodeAttentionRoutes(app: FastifyInstance, guards: AuthGu
       throw legacyReadUpgradeError();
     }
     requireAttentionSession(request);
-    const { action, ids, dataEpoch } = parseInput(patch, request.body);
-    return createSuccess(await service.patch(request.authUser!.id, action, ids, dataEpoch));
+    const { action, ids, dataEpoch, permissionGeneration } = parseInput(patch, request.body);
+    // 携带权限代时数据代优先取正文原值，省略时绑定已鉴权令牌的数据代；省略权限代保持旧调用语义。
+    const expectedDataEpoch = permissionGeneration !== undefined
+      ? (dataEpoch ?? request.authUser!.tokenDataEpoch!)
+      : dataEpoch;
+    return createSuccess(await service.patch(
+      request.authUser!.id, action, ids, expectedDataEpoch, permissionGeneration
+    ));
   });
   app.patch(`${base}/events/:id/read`, owner, async (request) => {
     requireAttentionSession(request);
     const id = parseInput(UuidSchema, (request.params as { id: string }).id).toLowerCase();
-    return createSuccess(await service.patch(request.authUser!.id, 'read', [id]));
+    const { permissionGeneration } = request.body === undefined || request.body === null
+      ? {}
+      : parseInput(readPatch, request.body);
+    // 单条手动标读沿用已鉴权令牌的数据代，不新增数据代正文字段；省略权限代保持旧调用语义。
+    const expectedDataEpoch = permissionGeneration !== undefined
+      ? request.authUser!.tokenDataEpoch!
+      : undefined;
+    return createSuccess(await service.patch(
+      request.authUser!.id, 'read', [id], expectedDataEpoch, permissionGeneration
+    ));
   });
   app.patch(`${base}/preferences`, owner, async (request) => {
     requireAttentionSession(request);

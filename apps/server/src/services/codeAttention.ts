@@ -20,10 +20,12 @@ import {
   RECENT_KIND_SQL,
   attentionUtcTimestampText,
   initializeAttentionProjectionsTx,
+  lockAttentionSourcesForWriteTx,
   mergePartitionSpans,
   readFreshProjectionContext,
   refreshOwnerProjectionTx,
   settleExpiredRecentEventsTx,
+  settleLockedExpiredRecentEventsTx,
   singlePositionSpan,
   touchProjectionAfterWrite,
   type ExpiredSettlement,
@@ -1529,6 +1531,18 @@ function staleDataEpoch(): AppError {
   });
 }
 
+/** S25：显式权限代缺失、非活动主人或与当前真实权限代不符时固定 409，须在任何业务写前抛出。 */
+export const ATTENTION_PERMISSION_GENERATION_STALE = 'ATTENTION_PERMISSION_GENERATION_STALE';
+
+function stalePermissionGeneration(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: ATTENTION_PERMISSION_GENERATION_STALE,
+    message: 'Attention write permission generation is stale',
+    userMessage: '当前权限已变化，请重新打开页面或重新登录',
+  });
+}
+
 export class CodeAttentionService {
   private readonly cursorKey = randomBytes(32);
   private timer?: ReturnType<typeof setInterval>;
@@ -2237,15 +2251,21 @@ export class CodeAttentionService {
     return { revision: result.revision, quiet: result.quiet, counts: result.counts };
   }
 
-  async patch(ownerId: string, action: AttentionAction, ids: string[], expectedDataEpoch?: string) {
+  async patch(
+    ownerId: string,
+    action: AttentionAction,
+    ids: string[],
+    expectedDataEpoch?: string,
+    expectedPermissionGeneration?: string
+  ) {
     const result = await this.db.withTransaction(async (tx) => {
-      // S25：仅显式传代时先以共享锁核对当前数据代并持有到事务结束，与恢复换代更新串行；
+      // S25：显式数据代/权限代时先以共享锁核对数据代并持有到事务结束，与恢复换代更新串行；
       // 必须在首次写入/结清到期项之前完成，缺失或不匹配固定 409 且零业务副作用。
-      if (expectedDataEpoch !== undefined) {
+      if (expectedDataEpoch !== undefined || expectedPermissionGeneration !== undefined) {
         const [epochRow] = await tx.query<{ data_epoch: string }>(
           `SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton FOR SHARE`
         );
-        if (!epochRow?.data_epoch || epochRow.data_epoch !== expectedDataEpoch) {
+        if (expectedDataEpoch === undefined || !epochRow?.data_epoch || epochRow.data_epoch !== expectedDataEpoch) {
           throw staleDataEpoch();
         }
       }
@@ -2253,8 +2273,31 @@ export class CodeAttentionService {
       // 会话行按固定顺序先于事件和账号版本锁。锁后重新查询来源与可见性。
       await tx.query(`SELECT s.id FROM code_sessions s WHERE EXISTS (SELECT 1 FROM code_attention_events e
         WHERE e.code_session_id = s.id AND e.owner_user_id = $1 AND e.id = ANY($2::uuid[])) ORDER BY s.id FOR UPDATE`, [ownerId, ids]);
-      // 到期来源在账号版本锁之前结清，读态/忽略更新随后才取账号锁。
-      const expiry = await settleExpiredRecentEventsTx(tx, ownerId, nowText);
+      // S25：权限代核对前按事件 ID 稳定顺序锁住本次目标与同一库时点到期、可能被结清的来源行；
+      // 核对通过后只结清这批已锁来源，避免持权限锁再等待归档路径已锁的来源行。
+      const lockedExpiredIds = await lockAttentionSourcesForWriteTx(tx, ownerId, nowText, ids);
+      if (expectedPermissionGeneration !== undefined) {
+        const [permissionState] = await tx.query<{ generation: string }>(
+          `SELECT generation::text AS generation FROM code_attention_permission_state WHERE singleton FOR SHARE`
+        );
+        const [ownerPermission] = await tx.query<{
+          token_version: number; role: string; status: string;
+        }>(
+          `SELECT token_version::int AS token_version, role, status FROM users WHERE id = $1 FOR SHARE`,
+          [ownerId]
+        );
+        if (!permissionState?.generation || !ownerPermission ||
+            ownerPermission.role !== 'owner' || ownerPermission.status !== 'active') {
+          throw stalePermissionGeneration();
+        }
+        // 锁内按当前持久基数与活动主人令牌版本组合核对权限代，锁持有到事务结束。
+        if (computePermissionGeneration(permissionState.generation, ownerPermission.token_version) !==
+            expectedPermissionGeneration) {
+          throw stalePermissionGeneration();
+        }
+      }
+      // 到期来源在账号版本锁之前结清，读态/忽略更新随后才取账号锁；只更新已锁集合内来源。
+      const expiry = await settleLockedExpiredRecentEventsTx(tx, ownerId, nowText, lockedExpiredIds);
       const eligible = await tx.query<{
         id: string; active: boolean; code_session_id: string; kind: string;
         occurred_at_text: string; occurred_us: string;

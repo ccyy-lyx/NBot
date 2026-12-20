@@ -273,15 +273,58 @@ export async function readFreshProjectionContext(tx: DbTx, ownerId: string): Pro
 }
 
 /**
+ * S25：权限代写校验前按事件 ID 稳定顺序一次锁定本次目标与同一数据库时点已到期、
+ * 可能被结清的来源行；返回后续结清唯一允许更新的已锁到期集合。
+ * 先锁来源再校验权限代，避免持权限锁等待归档路径已锁的来源行形成环。
+ */
+export async function lockAttentionSourcesForWriteTx(
+  tx: DbTx,
+  ownerId: string,
+  nowText: string,
+  targetEventIds: string[]
+): Promise<string[]> {
+  const rows = await tx.query<{ id: string; expired: boolean }>(
+    `SELECT e.id::text AS id,
+       (e.settled_at IS NULL AND e.kind IN ${RECENT_KIND_SQL}
+         AND e.occurred_at <= $3::timestamptz - ${ATTENTION_WINDOW_SQL}) AS expired
+     FROM code_attention_events e
+     WHERE e.owner_user_id = $1
+       AND (e.id = ANY($2::uuid[]) OR (
+         e.settled_at IS NULL AND e.kind IN ${RECENT_KIND_SQL}
+         AND e.occurred_at <= $3::timestamptz - ${ATTENTION_WINDOW_SQL}))
+     ORDER BY e.id
+     FOR UPDATE`,
+    [ownerId, targetEventIds, nowText]
+  );
+  return rows.filter((row) => row.expired).map((row) => row.id);
+}
+
+/**
  * 到期来源按幂等结清收敛为最小记录（保留键与结清时点供周期对账）。
  * 必须在取得账号版本锁之前调用，遵守「先来源、后账号版本锁」的写锁顺序。
  * 返回按受影响分区聚合的最早/最晚位置，供调用方在账号锁内只增量重算受影响分区。
+ * S25：传入已锁来源集合时只更新这些已持锁行，不新增来源锁。
  */
-export async function settleExpiredRecentEventsTx(
+async function settleExpiredRecentEventsInternalTx(
   tx: DbTx,
   ownerId: string,
-  nowTextInput?: string
+  nowTextInput: string | undefined,
+  lockedEventIds?: string[]
 ): Promise<ExpiredSettlement> {
+  if (lockedEventIds && lockedEventIds.length === 0) {
+    return {
+      ownerId,
+      nowText: nowTextInput ?? '',
+      settledCount: 0,
+      settledIds: [],
+      expiredPartitionKeys: [],
+      overflow: false,
+      spans: [],
+    };
+  }
+  const lockedFilter = lockedEventIds ? ' AND e.id = ANY($3::uuid[])' : '';
+  const params: unknown[] = [ownerId, nowTextInput ?? null];
+  if (lockedEventIds) params.push(lockedEventIds);
   const rows = await tx.query<{
     settled_count: number;
     settled_ids: string[] | null;
@@ -300,7 +343,7 @@ export async function settleExpiredRecentEventsTx(
        SELECT e.id FROM code_attention_events e, clock
        WHERE e.owner_user_id = $1 AND e.settled_at IS NULL
          AND e.kind IN ${RECENT_KIND_SQL}
-         AND e.occurred_at <= clock.now_at - ${ATTENTION_WINDOW_SQL}
+         AND e.occurred_at <= clock.now_at - ${ATTENTION_WINDOW_SQL}${lockedFilter}
      ),
      settled AS (
        UPDATE code_attention_events e
@@ -346,7 +389,7 @@ export async function settleExpiredRecentEventsTx(
        p.max_id::text AS max_id, ${attentionUtcTimestampText('p.max_at')} AS max_at, p.max_us
      FROM summary s CROSS JOIN clock c LEFT JOIN per_partition p ON TRUE
      ORDER BY p.code_session_id, p.kind`,
-    [ownerId, nowTextInput ?? null]
+    params
   );
   const first = rows[0];
   const settledCount = Number(first?.settled_count ?? 0);
@@ -380,6 +423,25 @@ export async function settleExpiredRecentEventsTx(
     overflow,
     spans: overflow ? [] : spans,
   };
+}
+
+/** 到期结清：按现有写入口在账号版本锁前全账号结清到期来源。 */
+export async function settleExpiredRecentEventsTx(
+  tx: DbTx,
+  ownerId: string,
+  nowTextInput?: string
+): Promise<ExpiredSettlement> {
+  return settleExpiredRecentEventsInternalTx(tx, ownerId, nowTextInput);
+}
+
+/** S25：只结清本事务已锁定集合内的到期来源，保留原到期边界及投影统计。 */
+export async function settleLockedExpiredRecentEventsTx(
+  tx: DbTx,
+  ownerId: string,
+  nowText: string,
+  lockedEventIds: string[]
+): Promise<ExpiredSettlement> {
+  return settleExpiredRecentEventsInternalTx(tx, ownerId, nowText, lockedEventIds);
 }
 
 type GroupInsertRow = {
