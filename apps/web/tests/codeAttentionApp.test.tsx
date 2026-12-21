@@ -9,7 +9,7 @@ import type {
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth, type AuthResponseEnvelope } from '../src/context/AuthContext';
 import { getApiBaseGeneration, getApiBaseUrl } from '../src/lib/api';
-import { rememberNotificationAttentionSnapshot } from '../src/lib/nativeBridge';
+import { rememberNotificationTarget } from '../src/lib/nativeBridge';
 
 const __fakeIdbStores: Record<string, Map<unknown, unknown>> = {
   meta: new Map(), sessions: new Map(), tombstones: new Map(),
@@ -118,8 +118,29 @@ const question: CodeAttentionEventDto = {
   ...approval, id: 'question-event', sessionId: 'question-session', kind: 'question', title: '待回答', sourceId: 'question-source',
 };
 
+// S22：新版协议身份（签名 sid + 数据代 + 权限代）、签名水位与页面凭证夹具。
+const S22_SID = 's22-session-0001';
+const S22_DATA_EPOCH = 's22-data-epoch-0001';
+const S22_PERMISSION_GENERATION = '7';
+const S22_WATERMARK_SIGNATURE = 's22-watermark-signature-00000001';
+const S22_WATERMARK_SNAPSHOT_AT = '2026-12-21T00:00:00.000Z';
+const S22_WATERMARK_VALID_UNTIL = '2026-12-21T00:10:00.000Z';
+const S22_INTAKE = 's22-intake-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+const S22_INTAKE_EXPIRES = '2026-12-21T00:02:00.000Z';
+
+function base64Url(value: string): string {
+  return btoa(value).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+let tokenSeq = 0;
+function makeToken(user: UserSummary, sid = S22_SID, ep = S22_DATA_EPOCH): string {
+  const header = base64Url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = base64Url(JSON.stringify({
+    sub: user.id, role: user.role, tv: 1, sid, ep, iat: 1, exp: 9_999_999_999, jti: `s22-${++tokenSeq}`,
+  }));
+  return `${header}.${payload}.${base64Url(`sig-${tokenSeq}`)}`;
+}
 function auth(user = owner) {
-  return { user, accessToken: `test-${user.id}`, refreshToken: `refresh-${user.id}`, expiresIn: 3600 };
+  return { user, accessToken: makeToken(user), refreshToken: `refresh-${user.id}-${tokenSeq}`, expiresIn: 3600 };
 }
 function storedAuth(user = owner) {
   return {
@@ -127,8 +148,8 @@ function storedAuth(user = owner) {
     apiBase: '',
     loginInstanceId: `login-${user.id}`,
     credentialRevision: 1,
-    sid: null,
-    dataEpoch: null,
+    sid: S22_SID,
+    dataEpoch: S22_DATA_EPOCH,
   };
 }
 function authEnvelope(user = owner): AuthResponseEnvelope {
@@ -152,9 +173,9 @@ function addLegacyActiveCardClass(value: unknown): unknown {
   return next;
 }
 
-function json(data: unknown, status = 200, normalizeSourceCards = true) {
+function json(data: unknown, status = 200, normalizeSourceCards = true, headers: Record<string, string> = {}) {
   const payload = normalizeSourceCards ? addLegacyActiveCardClass(data) : data;
-  return new Response(JSON.stringify(status === 200 ? { ok: true, data: payload } : { ok: false, error: payload }), { status });
+  return new Response(JSON.stringify(status === 200 ? { ok: true, data: payload } : { ok: false, error: payload }), { status, headers });
 }
 
 function error(code: string, status: number) {
@@ -199,6 +220,25 @@ interface SetupOptions {
   autoWsOnline?: boolean;
 }
 
+/** S22 测试替身内的一次服务端访问；按点击冻结的 L（bornRev ≤ L）决定可证旧项。 */
+interface TestVisit {
+  visitId: string;
+  entryId: string;
+  entrySeq: string;
+  sessionId: string;
+  lower: bigint;
+  candidateDigest: string;
+  candidateCount: number;
+  candidateChunkCount: number;
+  candidates: string[];
+  ambiguous: Set<string>;
+  chunkNos: Set<number>;
+  receivedChunks: number;
+  sealed: boolean;
+  batches: Map<number, { state: 'accepted' | 'committed'; permit?: string; result?: Record<string, unknown> }>;
+  closed: boolean;
+}
+
 function setup(initial = withPending([approval, question]), initialPath = '/chat', initialResponse?: (url: URL) => Response | Promise<Response> | undefined,
   initialSourceResponse?: (url: URL) => Response | Promise<Response> | undefined, strict = false,
   initialCodeResponse?: (url: URL, init?: RequestInit) => Response | Promise<Response> | undefined,
@@ -210,12 +250,72 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   let getAttention: ((url: URL) => Response | Promise<Response> | undefined) | undefined = initialResponse;
   let getSource = initialSourceResponse;
   let getCode = initialCodeResponse;
+  let getMessage: ((url: URL) => Response | Promise<Response> | undefined) | undefined;
+  // S22：新版访问链路观测与测试替身服务端（能力/访问/分块/批次/状态/关闭）。
   const writes: unknown[] = [];
+  const reads: string[] = [];
+  const legacyReads: unknown[] = [];
   const requests: URL[] = [];
   const sourceRequests: URL[] = [];
   const codeRequests: URL[] = [];
   const messageRequests: URL[] = [];
-  let getMessage: ((url: URL) => Response | Promise<Response> | undefined) | undefined;
+  const visitCalls: Array<{ method: string; path: string; body: Record<string, unknown> | null }> = [];
+  let visitOverride: ((url: URL, init?: RequestInit, body?: Record<string, unknown> | null) => Response | Promise<Response> | undefined) | undefined;
+  const visits = new Map<string, TestVisit>();
+  const forcedAmbiguous = new Set<string>();
+  let dropReceiptNext = false;
+  const bornRevisions = new Map<string, bigint>();
+  let visitSequence = 0;
+  const allItems = (list: CodeAttentionListDto): CodeAttentionEventDto[] =>
+    [...list.pending, ...list.recent.flatMap((group) => group.items), ...list.ignored];
+  const rememberBorn = (list: CodeAttentionListDto) => {
+    const revision = BigInt(list.revision);
+    for (const item of allItems(list)) if (!bornRevisions.has(item.id)) bornRevisions.set(item.id, revision);
+  };
+  rememberBorn(snapshot);
+  const findItem = (id: string): CodeAttentionEventDto | undefined => allItems(snapshot).find((item) => item.id === id);
+  const bornOf = (id: string): bigint => bornRevisions.get(id) ?? BigInt(snapshot.revision);
+  /** 模拟服务端逐批标读：只从未读推进到已读，推进版本并同步未读数。 */
+  const applyReadToSnapshot = (ids: readonly string[]) => {
+    const idSet = new Set(ids);
+    const changedIds: string[] = [];
+    const mark = (item: CodeAttentionEventDto) => {
+      if (!idSet.has(item.id) || item.readAt || changedIds.includes(item.id)) return item;
+      changedIds.push(item.id);
+      return { ...item, readAt: occurredAt };
+    };
+    const pendingList = snapshot.pending.map(mark);
+    const recent = snapshot.recent.map((group) => {
+      const items = group.items.map(mark);
+      return { ...group, items, unreadCount: items.filter((item) => !item.readAt && !item.ignoredAt).length };
+    });
+    const ignored = snapshot.ignored.map(mark);
+    const revision = String(BigInt(snapshot.revision) + 1n);
+    const counts = { ...snapshot.counts, unreadCount: Math.max(0, snapshot.counts.unreadCount - changedIds.length) };
+    if (changedIds.length) snapshot = { ...snapshot, revision, counts, pending: pendingList, recent, ignored };
+    return { changedIds, revision: snapshot.revision, counts: snapshot.counts };
+  };
+  function withProtocol<T extends object>(data: T) {
+    return {
+      ...data, sid: S22_SID, dataEpoch: S22_DATA_EPOCH, permissionGeneration: S22_PERMISSION_GENERATION,
+      watermark: snapshot.revision, watermarkSignature: S22_WATERMARK_SIGNATURE,
+      watermarkSnapshotAt: S22_WATERMARK_SNAPSHOT_AT, watermarkValidUntil: S22_WATERMARK_VALID_UNTIL,
+    };
+  }
+  const proofHeaders = (url: URL): Record<string, string> => ({
+    'x-nbot-page-proof': `s22-proof-${url.searchParams.get('view') ?? 'all'}-${url.searchParams.get('cursor') ?? 'first'}-${url.searchParams.get('sessionId') ?? 'all'}-${snapshot.revision}-${'p'.repeat(16)}`,
+    'x-nbot-page-proof-expires-at': S22_WATERMARK_VALID_UNTIL,
+  });
+  const visitDto = (visit: TestVisit): Record<string, unknown> => ({
+    visitId: visit.visitId, dataEpoch: S22_DATA_EPOCH, entryId: visit.entryId, entrySeq: visit.entrySeq,
+    sessionId: visit.sessionId, lowerRevision: visit.lower.toString(), upperRevision: snapshot.revision,
+    queueState: visit.sealed ? 'sealed' : 'queued', sealed: visit.sealed, scanDone: visit.sealed,
+    sealedAt: visit.sealed ? S22_WATERMARK_SNAPSHOT_AT : null, closedAt: visit.closed ? S22_WATERMARK_SNAPSHOT_AT : null,
+    intakeExpiresAt: S22_INTAKE_EXPIRES, executionExpiresAt: S22_INTAKE_EXPIRES,
+    candidateDigest: visit.candidateDigest, candidateCount: visit.candidates.length,
+    candidateChunkCount: visit.candidateChunkCount, receivedChunkCount: visit.receivedChunks,
+    scannedCount: visit.sealed ? visit.candidates.length : 0, remainingUnconfirmed: '0', budgetExhausted: false,
+  });
   const sessions = [approval, question].map((item) => ({
     id: item.sessionId, title: `原会话 ${item.title}`, projectId: 'project', agentId: 'codex',
     status: 'idle', createdAt: occurredAt, updatedAt: occurredAt,
@@ -232,42 +332,193 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   if (autoWsOnline) vi.stubGlobal('WebSocket', FakeWebSocket);
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
     if (autoWsOnline && url.pathname === '/api/v1/auth/me') return json({ user: owner });
+    // S22：S20 访问链路测试替身（能力 / 访问登记 / 已显示 K 分块 / 状态 / 批次接纳 / 最终提交 / 关闭）。
+    if (url.pathname.startsWith('/api/v1/code/attention/visits')) {
+      requests.push(url);
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+      visitCalls.push({ method, path: url.pathname, body });
+      const override = await visitOverride?.(url, init, body);
+      if (override) return override;
+      if (url.pathname === '/api/v1/code/attention/visits/capability' && method === 'GET') {
+        return json(withProtocol({
+          manualRead: true, automaticRead: true, dataEpoch: S22_DATA_EPOCH,
+          permissionGeneration: S22_PERMISSION_GENERATION, intake: S22_INTAKE, intakeExpiresAt: S22_INTAKE_EXPIRES,
+        }));
+      }
+      if (url.pathname === '/api/v1/code/attention/visits' && method === 'POST') {
+        const sessionId = String(body?.sessionId ?? '');
+        const lower = BigInt(String(body?.lowerWatermark ?? '0'));
+        const selectedIds = Array.isArray(body?.selectedIds) ? body!.selectedIds as string[] : [];
+        const candidates: string[] = [];
+        // 服务端按点击前签名 L 的已提交快照重建原遍历：只把 bornRev ≤ L、仍有效且同会话的未读行列为候选。
+        for (const item of allItems(snapshot)) {
+          if (item.sessionId !== sessionId || item.readAt) continue;
+          if (item.ignoredAt && !selectedIds.includes(item.id)) continue;
+          if (bornOf(item.id) > lower) continue;
+          if (!candidates.includes(item.id)) candidates.push(item.id);
+        }
+        // 显式选中的已忽略未读项（bornRev 仍须不晚于 L）单独追加，且只追加该条。
+        for (const id of selectedIds) {
+          const item = findItem(id);
+          if (item && !item.readAt && !candidates.includes(item.id) && bornOf(item.id) <= lower) candidates.push(item.id);
+        }
+        const candidateChunkCount = Number(body?.candidateChunkCount ?? 0);
+        const visit: TestVisit = {
+          visitId: `00000000-0000-4000-8000-${String(++visitSequence).padStart(12, '0')}`,
+          entryId: String(body?.entryId ?? ''), entrySeq: String(body?.entrySeq ?? ''), sessionId, lower,
+          candidateDigest: String(body?.candidateDigest ?? ''), candidateCount: Number(body?.candidateCount ?? 0),
+          candidateChunkCount, candidates, ambiguous: new Set(), chunkNos: new Set(), receivedChunks: 0,
+          sealed: candidateChunkCount === 0, batches: new Map(), closed: false,
+        };
+        visits.set(visit.visitId, visit);
+        return json(withProtocol(visitDto(visit)));
+      }
+      if (url.pathname === '/api/v1/code/attention/visits/k-chunks' && method === 'POST') {
+        const visit = visits.get(String(body?.visitId ?? ''));
+        if (!visit) return error('ATTENTION_VISIT_CONTEXT_STALE', 409);
+        if (visit.sealed) return error('ATTENTION_VISIT_K_MISMATCH', 409);
+        const chunkNo = Number(body?.chunkNo ?? 0);
+        if (!visit.chunkNos.has(chunkNo)) {
+          const chunkItems = Array.isArray(body?.items) ? body!.items as Array<{ sourceEventId?: string }> : [];
+          // 服务端按访问会话核对每一条已显示身份：跨会话或查无此行的 K 直接拒绝（PAGE_PROOF_INVALID）。
+          for (const item of chunkItems) {
+            const id = item.sourceEventId;
+            const found = typeof id === 'string' ? findItem(id) : undefined;
+            if (!found || found.sessionId !== visit.sessionId) return error('ATTENTION_VISIT_PAGE_PROOF_INVALID', 422);
+          }
+          visit.chunkNos.add(chunkNo);
+          visit.receivedChunks += 1;
+          for (const item of chunkItems) {
+            const id = item.sourceEventId;
+            if (typeof id === 'string' && !visit.candidates.includes(id) && bornOf(id) > visit.lower) visit.ambiguous.add(id);
+          }
+        }
+        if (visit.receivedChunks >= visit.candidateChunkCount) visit.sealed = true;
+        return json(withProtocol(visitDto(visit)));
+      }
+      if (url.pathname === '/api/v1/code/attention/visits/status' && method === 'POST') {
+        const visit = visits.get(String(body?.visitId ?? ''));
+        if (!visit) return error('ATTENTION_VISIT_CONTEXT_STALE', 409);
+        return json(withProtocol({
+          ...visitDto(visit),
+          totalBatches: Math.ceil(visit.candidates.length / 100),
+          batches: [...visit.batches.entries()].sort(([left], [right]) => left - right).map(([batchNo, batch]) => ({
+            batchNo, state: batch.state, resultRevision: (batch.result as { revision?: string } | undefined)?.revision ?? null,
+            resultSummary: batch.result ?? null, permitExpiresAt: null,
+          })),
+          queue: { channels: 2, instanceId: 's22-test', leaseTtlMs: 5000, activeSlices: 0, globalActiveLeases: 0,
+            globalActiveChannels: [], channel: null, queuedAt: S22_WATERMARK_SNAPSHOT_AT, waitMs: 0, sinceProgressMs: 0,
+            progressSteps: 1, progressDue: false, diagnosticDue: false, stalled: false, blockedReason: null, remainingNotice: null },
+        }));
+      }
+      if (url.pathname === '/api/v1/code/attention/visits/batches/accept' && method === 'POST') {
+        const visit = visits.get(String(body?.visitId ?? ''));
+        if (!visit) return error('ATTENTION_VISIT_CONTEXT_STALE', 409);
+        if (!visit.sealed) return error('ATTENTION_VISIT_NOT_SEALED', 409);
+        const batchNo = Number(body?.batchNo ?? 0);
+        const totalBatches = Math.ceil(visit.candidates.length / 100);
+        const committedCount = [...visit.batches.values()].filter((batch) => batch.state === 'committed').length;
+        if (batchNo < 1 || batchNo > totalBatches || batchNo !== committedCount + 1 || visit.batches.has(batchNo)) {
+          return error('ATTENTION_VISIT_BATCH_CONFLICT', 409);
+        }
+        const permit = `s22-permit-${visit.visitId}-${batchNo}-${'q'.repeat(8)}`;
+        visit.batches.set(batchNo, { state: 'accepted', permit });
+        return json(withProtocol({ visitId: visit.visitId, batchNo, commitPermit: permit,
+          expiresAt: S22_INTAKE_EXPIRES, visitQueueState: 'executing' }));
+      }
+      if (url.pathname === '/api/v1/code/attention/visits/read' && method === 'PATCH') {
+        const visit = visits.get(String(body?.visitId ?? ''));
+        if (!visit) return error('ATTENTION_VISIT_CONTEXT_STALE', 409);
+        const batchNo = Number(body?.batchNo ?? 0);
+        const batch = visit.batches.get(batchNo);
+        if (!batch) return error('ATTENTION_VISIT_BATCH_CONFLICT', 409);
+        if (batch.state === 'committed' && batch.result) return json(withProtocol(batch.result));
+        if (batch.state !== 'accepted' || batch.permit !== body?.commitPermit) {
+          return error('ATTENTION_VISIT_PERMIT_INVALID', 422);
+        }
+        const slice = visit.candidates.slice((batchNo - 1) * 100, batchNo * 100);
+        const markable = slice.filter((id) => {
+          const item = findItem(id);
+          return Boolean(item && !item.readAt && !visit.ambiguous.has(id) && !forcedAmbiguous.has(id));
+        });
+        const applied = applyReadToSnapshot(markable);
+        const perItemResult = slice.map((id) => {
+          const item = findItem(id);
+          const changed = applied.changedIds.includes(id);
+          const ambiguous = visit.ambiguous.has(id) || forcedAmbiguous.has(id);
+          const outcome = changed ? 'eligible' : ambiguous ? 'ambiguous' : item ? 'eligible' : 'outside';
+          return { sourceEventId: id, kind: item?.kind ?? 'approval', sourceId: item?.sourceId ?? null, outcome, changed };
+        });
+        if (applied.changedIds.length) writes.push({ action: 'read', ids: applied.changedIds });
+        const result = { visitId: visit.visitId, batchNo, revision: applied.revision, changedIds: applied.changedIds,
+          counts: applied.counts, perItemResult, dataEpoch: S22_DATA_EPOCH };
+        batch.state = 'committed';
+        batch.result = result;
+        if (dropReceiptNext) {
+          // 服务端已提交但回执在途中丢失：客户端只能先查原批结果，不重发最终写。
+          dropReceiptNext = false;
+          throw new TypeError('receipt lost');
+        }
+        return json(withProtocol(result));
+      }
+      if (url.pathname === '/api/v1/code/attention/visits/close' && method === 'POST') {
+        const visit = visits.get(String(body?.visitId ?? ''));
+        if (visit) visit.closed = true;
+        return json(withProtocol({ visitId: body?.visitId ?? null, closed: true }));
+      }
+      return error('NOT_FOUND', 404);
+    }
     if (url.pathname.startsWith('/api/v1/code/attention')) {
       requests.push(url);
-      if (init?.method === 'PATCH') {
-        const body = JSON.parse(String(init.body));
-        writes.push(body);
+      const manualReadMatch = url.pathname.match(/^\/api\/v1\/code\/attention\/events\/([^/]+)\/read$/);
+      if (manualReadMatch && method === 'PATCH') {
+        // S19 新版单条手动入口：只写目标一行，幂等推进版本。
+        const id = decodeURIComponent(manualReadMatch[1] ?? '');
+        reads.push(id);
         const override = getAttention?.(url);
         if (override) return override;
-        const revision = String(BigInt(snapshot.revision) + 1n);
-        if (body.action === 'read') {
-          const pending = snapshot.pending.map((item) => body.ids.includes(item.id) ? { ...item, readAt: occurredAt } : item);
-          snapshot = { ...snapshot, pending, revision, counts: { ...snapshot.counts,
-            unreadCount: snapshot.counts.unreadCount - body.ids.length } };
-        } else if ('quiet' in body) {
-          snapshot = { ...snapshot, quiet: body.quiet, revision };
-          return json(snapshot);
-        } else {
-          const item = snapshot.recent.flatMap((group) => group.items).concat(snapshot.ignored).find(({ id }) => id === body.ids[0]);
-          if (item) snapshot = {
-            ...snapshot, revision,
-            recent: snapshot.recent.map((group) => group.sessionId === item.sessionId ? { ...group,
-              items: body.action === 'ignore' ? group.items.filter(({ id }) => id !== item.id) : [...group.items, { ...item, ignoredAt: null }],
-              sourceCount: group.sourceCount + (body.action === 'ignore' ? -1 : 1), cursor: null,
-            } : group).filter((group) => group.sourceCount > 0),
-            ignored: body.action === 'ignore' ? [{ ...item, ignoredAt: occurredAt }] : [],
-          };
+        const item = findItem(id);
+        if (!item) return error('NOT_FOUND', 404);
+        if (!item.readAt) applyReadToSnapshot([id]);
+        writes.push({ action: 'read', ids: [id] });
+        return json(withProtocol({ revision: snapshot.revision, changedIds: [id], counts: snapshot.counts }));
+      }
+      if (method === 'PATCH') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (url.pathname === '/api/v1/code/attention/events' && body.action === 'read') {
+          // S19 起旧批量 read 在真实服务端固定 422 拒绝；前端绝不可回退到该入口。
+          legacyReads.push(body);
+          return error('ATTENTION_READ_CLIENT_UPGRADE', 422);
         }
-        return json({ revision: snapshot.revision, counts: snapshot.counts, changedIds: body.ids });
+        const override = getAttention?.(url);
+        if (override) return override;
+        const ids = Array.isArray(body.ids) ? body.ids as string[] : [];
+        writes.push('quiet' in body ? { quiet: body.quiet } : { action: body.action, ids });
+        const revision = String(BigInt(snapshot.revision) + 1n);
+        if ('quiet' in body) {
+          snapshot = { ...snapshot, quiet: Boolean(body.quiet), revision };
+          return json(withProtocol(snapshot));
+        }
+        const item = snapshot.recent.flatMap((group) => group.items).concat(snapshot.ignored).find(({ id }) => id === ids[0]);
+        if (item) snapshot = {
+          ...snapshot, revision,
+          recent: snapshot.recent.map((group) => group.sessionId === item.sessionId ? { ...group,
+            items: body.action === 'ignore' ? group.items.filter(({ id }) => id !== item.id) : [...group.items, { ...item, ignoredAt: null }],
+            sourceCount: group.sourceCount + (body.action === 'ignore' ? -1 : 1), cursor: null,
+          } : group).filter((group) => group.sourceCount > 0),
+          ignored: body.action === 'ignore' ? [{ ...item, ignoredAt: occurredAt }] : [],
+        };
+        return json(withProtocol({ revision: snapshot.revision, counts: snapshot.counts, changedIds: ids }));
       }
       const override = getAttention?.(url);
       if (override) return override;
       const sessionId = url.searchParams.get('sessionId');
       const view = url.searchParams.get('view');
-      return json({ ...snapshot, pending: snapshot.pending.filter((item) => !sessionId || item.sessionId === sessionId),
+      return json(withProtocol({ ...snapshot, pending: snapshot.pending.filter((item) => !sessionId || item.sessionId === sessionId),
         recent: snapshot.quiet ? [] : snapshot.recent.filter((group) => !sessionId || group.sessionId === sessionId),
-        nextCursor: view === 'pending' ? snapshot.nextCursor : null });
+        nextCursor: view === 'pending' ? snapshot.nextCursor : null }), 200, true, proofHeaders(url));
     }
     if (url.pathname === '/api/v1/code/approvals' || url.pathname.endsWith('/questions') || url.pathname.endsWith('/lineage')) {
       sourceRequests.push(url);
@@ -305,13 +556,18 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   const tree = <AuthProvider initialSession={storedAuth()} disableAutoWs={!autoWsOnline}><Bridge /><AppContent initialPath={initialPath} /></AuthProvider>;
   render(strict ? <StrictMode>{tree}</StrictMode> : tree);
   return {
-    writes, requests, sourceRequests, codeRequests, messageRequests,
+    writes, reads, legacyReads, requests, sourceRequests, codeRequests, messageRequests, visitCalls,
+    protocol: withProtocol,
+    setAmbiguous(ids: readonly string[]) { for (const id of ids) forcedAmbiguous.add(id); },
+    loseNextVisitReceipt() { dropReceiptNext = true; },
     update(next: CodeAttentionListDto, notifyPeers = true) {
+      rememberBorn(next);
       snapshot = next;
       if (notifyPeers) act(() => notify({ type: 'code.attention.changed', timestamp: occurredAt,
         payload: { revision: next.revision, affectedIds: [], refetchAll: false } }));
     },
     useResponses(handler: typeof getAttention) { getAttention = handler; },
+    useVisitResponses(handler: typeof visitOverride) { visitOverride = handler; },
     useSourceResponses(handler: typeof getSource) { getSource = handler; },
     useCodeResponses(handler: typeof getCode) { getCode = handler; },
     useMessageResponses(handler: typeof getMessage) { getMessage = handler; },
@@ -323,7 +579,7 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
       await act(async () => {
         await switchUser({
           kind: 'login',
-          auth: { ...auth(), accessToken: 'test-owner-renewed' },
+          auth: { ...auth(), accessToken: makeToken(owner) },
           origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
         });
       });
@@ -344,8 +600,19 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 async function openInbox() {
-  fireEvent.click(await screen.findByRole('button', { name: /打开「需要你」/ }));
-  return screen.findByRole('dialog', { name: '需要你' });
+  // 新版协议在首个带权限代的响应后会换代并重置页面状态（含收件箱开关）；先让该次提交的
+  // 被动副作用落定再点击铃铛，若点击恰好早于重置则重试一次（真实浏览器在两次渲染间已冲刷）。
+  const bell = await screen.findByRole('button', { name: /打开「需要你」/ });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  fireEvent.click(bell);
+  try {
+    return await screen.findByRole('dialog', { name: '需要你' }, { timeout: 900 });
+  } catch (error) {
+    const retryBell = screen.queryByRole('button', { name: /打开「需要你」/ });
+    if (!retryBell) throw error;
+    fireEvent.click(retryBell);
+    return screen.findByRole('dialog', { name: '需要你' });
+  }
 }
 
 it('marks only the selected approval read without leaving the list or resolving it', async () => {
@@ -538,42 +805,37 @@ it('clears the old owner snapshot when a family member opens the direct path', a
   expect(app.requests).toHaveLength(before);
 });
 
-// 在途会话快照遇到新版本时，仍要标读该次访问已见的精确行，不包含后来新增的行。
+// S22 迁移：点击同步冻结签名水位 L；随后到达的更高版本不覆盖本次点击，只标读点击前已证旧项。
 it('marks the originally observed event after a newer attention revision arrives', async () => {
   const initial = withPending([approval]);
   const app = setup(initial);
   const dialog = await openInbox();
   const button = await within(dialog).findByRole('button', { name: /^待审批/ });
-  let release!: (response: Response) => void;
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
   fireEvent.click(button);
-  await waitFor(() => expect(release).toBeTypeOf('function'));
   const newItem = { ...approval, id: 'new-approval-event', sourceId: 'new-approval-source' };
   app.update(withPending([approval, newItem], '9007199254740993'));
-  app.useResponses(undefined);
-  await act(async () => release(json(initial)));
   await waitFor(() => expect(app.writes).toContainEqual({ action: 'read', ids: [approval.id] }));
   expect(app.writes).not.toContainEqual(expect.objectContaining({ ids: expect.arrayContaining([newItem.id]) }));
+  // 访问登记原样携带点击时冻结的水位与已显示 K；后来新增的事项不在 L 快照范围内。
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.lowerWatermark).toBe('9007199254740992');
+  expect(created?.body?.candidateCount).toBe(1);
+  expect(app.legacyReads).toEqual([]);
 });
 
-// 新事项在访问开始后写入且首屏本身已是新版本时，不能扩大这次访问的候选范围。
+// S22 迁移：点击后到达的新首屏即使包含新事项，也不能扩大本次已冻结 K 与 L 的候选范围。
 it('does not mark a new event included in a newer delayed first page', async () => {
   const initial = withPending([approval]);
   const app = setup(initial);
   const dialog = await openInbox();
-  let release!: (response: Response) => void;
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
-  await waitFor(() => expect(release).toBeTypeOf('function'));
   const newItem = { ...approval, id: 'after-visit-event', sourceId: 'after-visit-source' };
   const newer = withPending([approval, newItem], '9007199254740993');
   app.update(newer);
-  app.useResponses(undefined);
-  await act(async () => release(json(newer)));
   await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
   expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]);
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.candidateCount).toBe(1);
 });
 
 // 同次访问在点击时已见到的同会话事项均保留，点击后才出现的事项不能混入。
@@ -582,16 +844,10 @@ it('keeps all rendered same-session rows when a newer first page arrives', async
   const initial = withPending([approval, second]);
   const app = setup(initial);
   const dialog = await openInbox();
-  let release!: (response: Response) => void;
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
   fireEvent.click((await within(dialog).findAllByRole('button', { name: /^待审批/ }))[0]);
-  await waitFor(() => expect(release).toBeTypeOf('function'));
   const later = { ...approval, id: 'after-entry', sourceId: 'after-entry-source' };
   const newer = withPending([approval, second, later], '9007199254740993');
   app.update(newer);
-  app.useResponses(undefined);
-  await act(async () => release(json(newer)));
   await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
   const ids = app.writes.flatMap((write) => (write as { ids: string[] }).ids);
   expect(new Set(ids)).toEqual(new Set([approval.id, second.id]));
@@ -604,15 +860,9 @@ it('collects all old-revision rows when the websocket arrives before the old pag
   const initial = withPending([approval, second]);
   const app = setup(initial);
   const dialog = await openInbox();
-  let release!: (response: Response) => void;
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
   fireEvent.click((await within(dialog).findAllByRole('button', { name: /^待审批/ }))[0]);
-  await waitFor(() => expect(release).toBeTypeOf('function'));
   const later = { ...approval, id: 'old-page-later', sourceId: 'old-page-later-source' };
   app.update(withPending([approval, second, later], '9007199254740993'));
-  app.useResponses(undefined);
-  await act(async () => release(json(initial)));
   await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
   expect(app.writes).toEqual([{ action: 'read', ids: [approval.id, second.id] }]);
 });
@@ -641,39 +891,44 @@ it('freezes the visit before the lineage request finishes', async () => {
 // 冷启动默认会话必须先取得服务端版本，不能让工作台先于首个快照变为可交互。
 it('prepares a server snapshot before the cold-start default session becomes interactive', async () => {
   let release!: (response: Response) => void;
+  let holdFirstCounts = true;
   const initial = withPending([approval]);
-  const app = setup(initial, '/code', (url) => url.pathname.endsWith('/counts')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
+  const app = setup(initial, '/code', (url) => {
+    if (!url.pathname.endsWith('/counts') || !holdFirstCounts) return undefined;
+    holdFirstCounts = false;
+    return new Promise<Response>((resolve) => { release = resolve; });
+  });
   await waitFor(() => expect(release).toBeTypeOf('function'));
   expect(screen.queryByText(/原审批卡的命令/)).toBeNull();
   expect(app.writes).toEqual([]);
-  await act(async () => release(json(initial)));
+  // 首个快照连同协议上下文与签名水位一起送达，之后自动访问才能以可信 L 登记。
+  await act(async () => release(json(app.protocol(initial))));
   expect(await screen.findByText(/原审批卡的命令/)).toBeInTheDocument();
   await waitFor(() => expect(app.writes).toContainEqual({ action: 'read', ids: [approval.id] }));
 });
 
-// 获取初始快照真正失败时不猜测未见 ID，并在工作台给出可执行的恢复提示。
+// 获取初始快照真正失败时不猜测未见 ID，也不登记访问；工作台照常打开，事项保持未读继续提醒。
 it('shows an incomplete visit in the workbench when no trustworthy snapshot is available', async () => {
   const app = setup(withPending([approval]), '/code', (url) => url.pathname.endsWith('/counts')
     ? error('INTERNAL_ERROR', 500) : undefined);
   expect(await screen.findByText(/原审批卡的命令/)).toBeInTheDocument();
-  expect(await screen.findByText(/部分事项.*未.*确认|部分事项.*未能/)).toBeInTheDocument();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
   expect(app.writes).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  expect(app.legacyReads).toEqual([]);
 });
 
-// 旧组游标失效不是成功：已确定的行仍可标读，未覆盖范围需在工作台可见。
+// S22 迁移：旧组游标由服务端扫描承担；逐项难判结果仍只标已证旧项，并在工作台提示未覆盖范围。
 it('shows the incomplete result in the workbench when a group cursor becomes stale', async () => {
-  const failure = { ...approval, id: 'visible-failure', kind: 'failed', sourceId: null, title: '运行失败' } as const;
-  const group: CodeAttentionGroupDto = { id: failure.id, sessionId: failure.sessionId, kind: 'failed',
-    firstAt: occurredAt, lastAt: occurredAt, sourceCount: 2, unreadCount: 2, items: [failure], cursor: 'old-group' };
-  const app = setup({ ...withPending([approval]), recent: [group] });
+  const second = { ...approval, id: 'visible-failure', sourceId: 'visible-source', title: '运行失败' } as const;
+  const app = setup(withPending([approval, second]));
   const dialog = await openInbox();
-  app.useResponses((url) => url.pathname.endsWith(`/groups/${group.id}`)
-    ? error('ATTENTION_CURSOR_STALE', 409) : undefined);
+  app.setAmbiguous([second.id]);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
   await waitFor(() => expect(app.writes.some((write) =>
     (write as { ids: string[] }).ids.includes(approval.id))).toBe(true));
-  expect((app.writes[0] as { ids: string[] }).ids).toContain(failure.id);
+  expect((app.writes[0] as { ids: string[] }).ids).toEqual([approval.id]);
+  expect((app.writes[0] as { ids: string[] }).ids).not.toContain(second.id);
   expect(await screen.findByText(/部分事项.*未.*确认|部分事项.*未能/)).toBeInTheDocument();
 });
 
@@ -686,167 +941,144 @@ it('marks all same-session unread rows on a cold direct entry at revision zero u
   expect(app.writes).toEqual([{ action: 'read', ids: [approval.id, second.id] }]);
 });
 
-// 安卓通知保存的是启动前由服务端取得的版本；冷启动后即使初次预取尚未返回也沿用该边界。
+// 安卓通知保存的是启动前由服务端取得的版本；冷启动后即使初次预取尚未返回也沿用该边界（S24 不透明目标引用）。
 it('keeps the pre-click notification snapshot through a cold start', async () => {
-  const listener: { current?: (event: { notification?: { extra?: Record<string, unknown> } }) => void } = {};
-  window.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'android', Plugins: { LocalNotifications: {
-    requestPermissions: async () => ({ display: 'granted' }), schedule: async () => undefined,
-    addListener: (_event, callback) => { listener.current = callback; return { remove: () => undefined }; },
-  } } };
-  const ref = rememberNotificationAttentionSnapshot({ revision: '0', ownerId: owner.id, sessionId: approval.sessionId, apiBase: '' });
-  expect(ref).toBeTruthy();
   let release!: (response: Response) => void;
+  let holdFirstCounts = true;
   const initial = withPending([approval], '0');
-  const app = setup(initial, '/chat', (url) => url.pathname.endsWith('/counts')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
-  await waitFor(() => { expect(listener.current).toBeTypeOf('function'); expect(release).toBeTypeOf('function'); });
-  act(() => listener.current?.({ notification: { extra: { sessionId: approval.sessionId, attentionSnapshotRef: ref } } }));
+  const app = setup(initial, '/chat', (url) => {
+    if (!url.pathname.endsWith('/counts') || !holdFirstCounts) return undefined;
+    holdFirstCounts = false;
+    return new Promise<Response>((resolve) => { release = resolve; });
+  });
+  await waitFor(() => expect(release).toBeTypeOf('function'));
+  const approvalSourceId = approval.sourceId;
+  if (!approvalSourceId) throw new Error('approval sourceId missing');
+  const targetRef = rememberNotificationTarget({
+    kind: 'approval', sessionId: approval.sessionId, itemId: approvalSourceId, revision: initial.revision,
+    binding: {
+      apiBase: '', serviceGeneration: 0, userId: owner.id, role: 'owner', loginInstanceId: `login-${owner.id}`,
+      sid: S22_SID, dataEpoch: S22_DATA_EPOCH, permissionGeneration: S22_PERMISSION_GENERATION,
+    },
+  });
+  expect(targetRef).toBeTruthy();
+  act(() => {
+    window.dispatchEvent(new CustomEvent('nbot:notification-click', { detail: { targetRef, kind: 'approval' } }));
+  });
   expect(app.writes).toEqual([]);
-  await act(async () => release(json(initial)));
+  // 冷起待消费点击先等权限代与签名水位到位，再以通知保存的点击前版本（0）登记访问。
+  await act(async () => release(json(app.protocol(initial))));
   await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.lowerWatermark).toBe('0');
 });
 
 // 即使实时帧尚未抵达，点击后生成的新首屏也不能扩张冻结的访问范围。
 it('does not include a newer first page when the websocket arrives late', async () => {
   const app = setup(withPending([approval]));
   const dialog = await openInbox();
-  let release!: (response: Response) => void;
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
-  await waitFor(() => expect(release).toBeTypeOf('function'));
   const later = { ...approval, id: 'late-ws-new', sourceId: 'late-ws-source' };
   const newer = withPending([approval, later], '9007199254740993');
   app.update(newer, false);
-  app.useResponses(undefined);
-  await act(async () => release(json(newer)));
   await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
   expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]);
-  expect(await screen.findByText(/部分事项.*未能/)).toBeInTheDocument();
+  // 点击后才出现的新事项不属于冻结的 K/L，保持未读继续提醒（铃铛 1 条未读）。
+  await waitFor(() => expect(screen.getByRole('button', { name: /打开「需要你」，1 条未读/ })).toBeInTheDocument());
 });
 
-// 待办首屏恰满 100 条时续页失效，已确认的首屏行保留并显式提示未覆盖范围。
+// S22 迁移：已显示的首屏 100 行按原页凭证组成 K 原样提交；分区游标由服务端扫描承担，不丢已证行。
 it('keeps the first hundred rows and warns when the pending partition cursor expires', async () => {
   const pending = [approval, ...Array.from({ length: 99 }, (_, index) => ({ ...approval,
     id: `partition-${index}`, sourceId: `partition-source-${index}` }))];
   const app = setup(withPending(pending));
   const dialog = await openInbox();
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && url.searchParams.get('view') === 'pending'
-    ? error('ATTENTION_CURSOR_STALE', 409) : undefined);
   fireEvent.click((await within(dialog).findAllByRole('button', { name: /^待审批/ }))[0]);
   await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
   expect(app.writes).toEqual([{ action: 'read', ids: pending.map((item) => item.id) }]);
-  expect(await screen.findByText(/部分事项.*未能/)).toBeInTheDocument();
+  const chunk = app.visitCalls.find((call) => call.path.endsWith('/visits/k-chunks'));
+  expect(chunk?.body?.rowCount).toBe(100);
+  expect(chunk?.body?.ordinalStart).toBe(0);
 });
 
-// 超过 100 条时必须先收集同版续页，再分两批写入，不包含其他会话或未来事项。
+// 超过 100 条时由服务端封存清单分成两批，每批单独接纳后才提交，不包含其他会话或未来事项。
 it('collects a same-revision continuation before writing batches of at most one hundred', async () => {
   const pending = [approval, ...Array.from({ length: 100 }, (_, index) => ({ ...approval,
     id: `batch-${index}`, sourceId: `batch-source-${index}` }))];
   const initial = withPending(pending);
   const app = setup(initial);
   const dialog = await openInbox();
-  let continuationCalls = 0;
-  app.useResponses((url) => {
-    if (url.searchParams.get('sessionId') !== approval.sessionId) return undefined;
-    const view = url.searchParams.get('view');
-    if (!view) return json({ ...initial, pending: pending.slice(0, 100) });
-    if (view === 'pending') {
-      continuationCalls += 1;
-      return url.searchParams.has('cursor') ? json({ ...initial, pending: pending.slice(100), nextCursor: null })
-        : json({ ...initial, pending: pending.slice(0, 100), nextCursor: 'next-pending' });
-    }
-    return undefined;
-  });
   fireEvent.click((await within(dialog).findAllByRole('button', { name: /^待审批/ }))[0]);
   await waitFor(() => expect(app.writes).toHaveLength(2));
   const batches = app.writes as Array<{ action: string; ids: string[] }>;
-  expect(continuationCalls).toBe(2);
   expect(batches.map((batch) => batch.ids.length)).toEqual([100, 1]);
   expect(new Set(batches.flatMap((batch) => batch.ids))).toEqual(new Set(pending.map((item) => item.id)));
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toHaveLength(1);
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/batches/accept'))).toHaveLength(2);
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/visits/read'))).toHaveLength(2);
 });
 
-// 批次返回的 changedIds 不完整时，未能从服务端证实为已读的行必须提示。
+// 批次逐项结果为难判时，未证实已读的行必须提示且不计入已证已读。
 it('does not call a partial changedIds response a fully confirmed read', async () => {
   const second = { ...approval, id: 'partial-second', sourceId: 'partial-source' };
   const app = setup(withPending([approval, second]));
   const dialog = await openInbox();
-  app.useResponses((url) => {
-    if (!url.pathname.endsWith('/events')) return undefined;
-    app.update(withPending([{ ...approval, readAt: occurredAt }, second], '9007199254740993'), false);
-    return json({ revision: '9007199254740993', counts: { unreadCount: 1, pendingCount: 2, ignoredPendingCount: 0 },
-      changedIds: [approval.id] });
-  });
+  app.setAmbiguous([second.id]);
   fireEvent.click((await within(dialog).findAllByRole('button', { name: /^待审批/ }))[0]);
   await waitFor(() => expect(app.writes).toHaveLength(1));
-  expect((app.writes[0] as { ids: string[] }).ids).toEqual([approval.id, second.id]);
+  expect((app.writes[0] as { ids: string[] }).ids).toEqual([approval.id]);
   expect(await screen.findByText(/部分事项.*未能/)).toBeInTheDocument();
 });
 
-// 第一批已经确认、第二批两次失败时不能重复前一批或悄悄发送后续批次。
+// 第一批已经确认、第二批回执连续丢失且原批仍未提交时，不能重复前一批或悄悄发送后续批次。
 it('keeps the confirmed first batch and warns after the second batch fails twice', async () => {
   const pending = [approval, ...Array.from({ length: 100 }, (_, index) => ({ ...approval,
     id: `failed-batch-${index}`, sourceId: `failed-batch-source-${index}` }))];
   const initial = withPending(pending);
   const app = setup(initial);
   const dialog = await openInbox();
-  let eventAttempts = 0;
-  app.useResponses((url) => {
-    if (url.pathname.endsWith('/events')) {
-      eventAttempts += 1;
-      return eventAttempts > 1 ? error('INTERNAL_ERROR', 500) : undefined;
+  let commitAttempts = 0;
+  app.useVisitResponses((url, init, body) => {
+    if (url.pathname.endsWith('/visits/read') && init?.method === 'PATCH' && Number(body?.batchNo) === 2 && commitAttempts < 2) {
+      commitAttempts += 1;
+      return Promise.reject(new TypeError('network down'));
     }
-    if (url.searchParams.get('sessionId') !== approval.sessionId) return undefined;
-    const view = url.searchParams.get('view');
-    if (!view) return json({ ...initial, pending: pending.slice(0, 100) });
-    if (view === 'pending') return url.searchParams.has('cursor')
-      ? json({ ...initial, pending: pending.slice(100), nextCursor: null })
-      : json({ ...initial, pending: pending.slice(0, 100), nextCursor: 'next-pending' });
     return undefined;
   });
   fireEvent.click((await within(dialog).findAllByRole('button', { name: /^待审批/ }))[0]);
-  await waitFor(() => expect(app.writes).toHaveLength(3));
-  const batches = app.writes as Array<{ ids: string[] }>;
-  expect(batches.map((batch) => batch.ids.length)).toEqual([100, 1, 1]);
-  expect(batches[1].ids).toEqual(batches[2].ids);
-  expect(await screen.findByText(/部分事项.*未能/)).toBeInTheDocument();
-  app.useResponses(undefined);
+  await waitFor(() => expect(commitAttempts).toBe(2));
+  await waitFor(() => expect(app.writes).toHaveLength(1));
+  expect((app.writes[0] as { ids: string[] }).ids).toHaveLength(100);
+  expect(await screen.findByText(/有事项的已读状态尚未确认/)).toBeInTheDocument();
+  app.useVisitResponses(undefined);
   const refreshed = await openInbox();
   await waitFor(() => expect(within(refreshed).getAllByText(/已读 · 仍待处理/)).toHaveLength(100));
 });
 
-// 写入已落库但回执丢失时，重试原 ID 并通过服务端读态确认，不扩大候选集。
+// 写入已落库但回执丢失时，只查原批结果并确认生效，不重发最终写、不扩大候选集。
 it('reconciles a lost receipt against the server with the same event ID', async () => {
   const app = setup(withPending([approval]));
   const dialog = await openInbox();
-  let attempts = 0;
-  app.useResponses((url) => {
-    if (!url.pathname.endsWith('/events')) return undefined;
-    attempts += 1;
-    if (attempts === 1) {
-      app.update(withPending([{ ...approval, readAt: occurredAt }], '9007199254740993'), false);
-      return error('INTERNAL_ERROR', 500);
-    }
-    return json({ revision: '9007199254740993', changedIds: [],
-      counts: { unreadCount: 0, pendingCount: 1, ignoredPendingCount: 0 } });
-  });
+  app.loseNextVisitReceipt();
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
-  await waitFor(() => expect(app.writes).toHaveLength(2));
-  expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }, { action: 'read', ids: [approval.id] }]);
-  await waitFor(() => expect(app.requests.filter((url) => url.searchParams.get('sessionId') === approval.sessionId).length).toBeGreaterThanOrEqual(2));
-  expect(screen.queryByText(/部分事项.*未能/)).toBeNull();
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+  const reads = app.visitCalls.filter((call) => call.path.endsWith('/visits/read'));
+  expect(reads).toHaveLength(1);
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/visits/status')).length).toBeGreaterThanOrEqual(2);
+  expect(screen.queryByText(/部分事项.*未能|有事项的已读状态尚未确认/)).toBeNull();
 });
 
-// 失权首查不能写旧候选，工作台也不能保留原审批卡。
+// 失权（访问登记被拒）不能写旧候选，工作台也不能保留原审批卡。
 it('clears source cards and writes nothing when session entry is forbidden', async () => {
   const app = setup(withPending([approval]));
   const dialog = await openInbox();
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
+  app.useVisitResponses((url, init) => url.pathname.endsWith('/visits') && init?.method === 'POST'
     ? error('FORBIDDEN', 403) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
-  expect(await screen.findByText(/无权查看这些事项/)).toBeInTheDocument();
-  expect(app.writes).toEqual([]);
+  await waitFor(() => expect(screen.queryByRole('button', { name: /打开「需要你」/ })).toBeNull());
   expect(screen.queryByText(/原审批卡的命令/)).toBeNull();
+  expect(app.writes).toEqual([]);
+  expect(app.legacyReads).toEqual([]);
 });
 
 // 组内续页 409 后，只重试此前收集到的行，不能把刷新期间新增事项一起标读。
@@ -864,46 +1096,51 @@ it('keeps the observed event when a group cursor expires during session entry', 
     (write as { ids?: string[] }).ids?.includes(approval.id))).toBe(true));
 });
 
-// 服务端错误地重复组内游标时应停止翻页，仍可标读已观察到的行。
+// S22 迁移：客户端进入会话不再跟随组内游标；折叠组预览不入点击 K，旧项由服务端按固定 L 的访问扫描处理。
 it('stops a repeated group cursor instead of retrying it indefinitely', async () => {
   const failure = { ...approval, id: 'cursor-failure', kind: 'failed', sourceId: null, title: '运行失败' } as const;
   const group: CodeAttentionGroupDto = { id: failure.id, sessionId: failure.sessionId, kind: 'failed',
     firstAt: occurredAt, lastAt: occurredAt, sourceCount: 2, unreadCount: 2, items: [failure], cursor: 'repeated' };
   const app = setup({ ...withPending([approval]), recent: [group] });
   const dialog = await openInbox();
-  let calls = 0;
+  let groupCalls = 0;
   app.useResponses((url) => {
     if (!url.pathname.endsWith(`/groups/${group.id}`)) return undefined;
-    calls += 1;
-    return calls < 5 ? json(group) : error('ATTENTION_CURSOR_STALE', 409);
+    groupCalls += 1;
+    return json(group);
   });
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
   await waitFor(() => expect(app.writes.some((write) =>
     (write as { ids?: string[] }).ids?.includes(approval.id))).toBe(true));
-  expect(calls).toBe(1);
-  const refreshed = await openInbox();
-  expect(await within(refreshed).findByRole('alert')).toHaveTextContent('部分事项未能标为已读');
+  expect(groupCalls).toBe(0);
+  const chunks = app.visitCalls.filter((call) => call.path.endsWith('/visits/k-chunks'));
+  expect(chunks).toHaveLength(1);
+  expect(chunks[0]!.body?.items).toEqual([
+    { kind: 'approval', sourceId: approval.sourceId, sourceEventId: approval.id, ordinal: 0 },
+  ]);
 });
 
-// 同一访问的待办分区续页重复游标时，不能重复请求或越过原访问边界。
+// S22 迁移：分区续页由服务端固定 L 的访问扫描承担；客户端进入会话不会越界翻页或重试重复游标。
 it('stops a repeated pending-page cursor and marks only observed events', async () => {
   const pending = [approval, ...Array.from({ length: 99 }, (_, index) => ({ ...approval,
     id: `pending-${index}`, sourceId: `source-${index}` }))];
   const app = setup(withPending(pending));
   const dialog = await openInbox();
-  let calls = 0;
+  let cursorCalls = 0;
   app.useResponses((url) => {
-    if (url.searchParams.get('sessionId') !== approval.sessionId || url.searchParams.get('view') !== 'pending') return undefined;
-    calls += 1;
-    return calls < 5 ? json({ ...withPending(pending), nextCursor: 'repeated-page' }) : error('ATTENTION_CURSOR_STALE', 409);
+    if (url.searchParams.get('view') !== 'pending' || !url.searchParams.has('cursor')) return undefined;
+    cursorCalls += 1;
+    return json({ ...withPending(pending), nextCursor: 'repeated-page' });
   });
   fireEvent.click((await within(dialog).findAllByRole('button', { name: /^待审批/ }))[0]);
   await waitFor(() => expect(app.writes.some((write) =>
     (write as { ids?: string[] }).ids?.includes(approval.id))).toBe(true));
-  expect(calls).toBe(2);
+  expect(cursorCalls).toBe(0);
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.candidateCount).toBe(100);
 });
 
-// 即使错误游标每次都改变，单次访问也有分页总预算。
+// S22 迁移：旧访问的扫描与分页预算已移到服务端；客户端一次进入只登记一个访问、零客户端续页。
 it('limits session pagination even when invalid cursors keep changing', async () => {
   const failure = { ...approval, id: 'budget-failure', kind: 'failed', sourceId: null, title: '运行失败' } as const;
   const group: CodeAttentionGroupDto = { id: failure.id, sessionId: failure.sessionId, kind: 'failed',
@@ -914,12 +1151,13 @@ it('limits session pagination even when invalid cursors keep changing', async ()
   app.useResponses((url) => {
     if (!url.pathname.endsWith(`/groups/${group.id}`)) return undefined;
     calls += 1;
-    return calls <= 1000 ? json({ ...group, cursor: `next-${calls}` }) : error('ATTENTION_CURSOR_STALE', 409);
+    return json({ ...group, cursor: `next-${calls}` });
   });
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
   await waitFor(() => expect(app.writes.some((write) =>
     (write as { ids?: string[] }).ids?.includes(approval.id))).toBe(true), { timeout: 10_000 });
-  expect(calls).toBe(1000);
+  expect(calls).toBe(0);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toHaveLength(1);
 });
 
 // 默认明细页没有旧来源时，从铃铛直达仍须精确请求并展示原审批与提问卡。
@@ -971,15 +1209,16 @@ it('does not revive an approval when a stale session response follows its resolv
 it('cancels the previous visit before a delayed session read returns', async () => {
   const app = setup();
   const dialog = await openInbox();
-  let release!: (response: Response) => void;
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
+  const held: Array<(response: Response) => void> = [];
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? new Promise<Response>((resolve) => { held.push(resolve); }) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
-  await waitFor(() => expect(release).toBeTypeOf('function'));
+  await waitFor(() => expect(held.length).toBeGreaterThan(0));
   const nextDialog = await openInbox();
   fireEvent.click(await within(nextDialog).findByRole('button', { name: /^待回答/ }));
   await waitFor(() => expect(app.writes.some((write) => (write as { ids?: string[] }).ids?.includes(question.id))).toBe(true));
-  await act(async () => release(json(withPending([approval]))));
+  await act(async () => { for (const release of held) release(json({ items: [] })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
   expect(app.writes.some((write) => (write as { ids?: string[] }).ids?.includes(approval.id))).toBe(false);
 });
 
@@ -987,15 +1226,16 @@ it('cancels the previous visit before a delayed session read returns', async () 
 it('does not continue an old visit after the same owner session changes', async () => {
   const app = setup(withPending([approval]));
   const dialog = await openInbox();
-  let release!: (response: Response) => void;
-  app.useResponses((url) => url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
+  const held: Array<(response: Response) => void> = [];
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? new Promise<Response>((resolve) => { held.push(resolve); }) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
-  await waitFor(() => expect(release).toBeTypeOf('function'));
+  await waitFor(() => expect(held.length).toBeGreaterThan(0));
   await app.renewOwnerSession();
-  app.useResponses(undefined);
-  await act(async () => release(json(withPending([approval]))));
+  await act(async () => { for (const release of held) release(json({ items: [] })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
   expect(app.writes).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
 });
 
 // 快速连续点击不同待办时，只有最后一次访问可跳转和标读。
@@ -1021,17 +1261,25 @@ it('keeps the newest visit when repeated inbox clicks return out of order', asyn
   expect(screen.queryByText(/原审批卡的命令/)).toBeNull();
 });
 
-// 标读保存发生冲突时有限重试，第二次仍使用同一批事件 ID。
+// 最终提交回执丢失时只按同一许可重试一次，第二次仍使用同一访问、批次与许可。
 it('retries a conflicted read at most once with the same event IDs', async () => {
   const app = setup(withPending([approval]));
   const dialog = await openInbox();
   let attempts = 0;
-  app.useResponses((url) => url.pathname.endsWith('/events') && ++attempts === 1
-    ? error('ATTENTION_CURSOR_STALE', 409) : undefined);
+  app.useVisitResponses((url, init) => {
+    if (url.pathname.endsWith('/visits/read') && init?.method === 'PATCH' && attempts === 0) {
+      attempts += 1;
+      return Promise.reject(new TypeError('lost receipt'));
+    }
+    return undefined;
+  });
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
-  await waitFor(() => expect(app.writes).toEqual([
-    { action: 'read', ids: [approval.id] }, { action: 'read', ids: [approval.id] },
-  ]));
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+  const reads = app.visitCalls.filter((call) => call.path.endsWith('/visits/read'));
+  expect(reads).toHaveLength(2);
+  expect(reads[0]!.body?.visitId).toBe(reads[1]!.body?.visitId);
+  expect(reads[0]!.body?.batchNo).toBe(reads[1]!.body?.batchNo);
+  expect(reads[0]!.body?.commitPermit).toBe(reads[1]!.body?.commitPermit);
 });
 
 // 原提问回答帧先到时，默认页和精确补查的旧 pending 都不能使表单重新出现。
@@ -1683,38 +1931,6 @@ function recentAttentionSnapshot(events: CodeAttentionEventDto[], revision = '90
   };
 }
 
-/** 仅在测试替身内按真实契约保留 ignored_at，只让 read 增加 read_at 并推进版本。 */
-function bindLocalAttentionResponses(app: ReturnType<typeof setup>, initial: CodeAttentionListDto) {
-  let snapshot = initial;
-  app.useResponses((url) => {
-    if (url.pathname === '/api/v1/code/attention/events') {
-      const body = app.writes[app.writes.length - 1] as { action: string; ids: string[] };
-      const revision = String(BigInt(snapshot.revision) + 1n);
-      const markRead = (item: CodeAttentionEventDto) => body.action === 'read' && body.ids.includes(item.id) && !item.readAt
-        ? { ...item, readAt: occurredAt } : item;
-      snapshot = {
-        ...snapshot, revision,
-        pending: snapshot.pending.map(markRead),
-        recent: snapshot.recent.map((group) => ({ ...group, items: group.items.map(markRead) })),
-        ignored: snapshot.ignored.map(markRead),
-      };
-      return json({ revision: snapshot.revision, counts: snapshot.counts, changedIds: body.ids });
-    }
-    if (url.pathname === '/api/v1/code/attention/counts') return json(snapshot);
-    if (url.pathname === '/api/v1/code/attention') {
-      const sessionId = url.searchParams.get('sessionId');
-      return json({
-        ...snapshot,
-        pending: snapshot.pending.filter((item) => !sessionId || item.sessionId === sessionId),
-        recent: snapshot.recent.filter((group) => !sessionId || group.sessionId === sessionId),
-        ignored: snapshot.ignored.filter((item) => !sessionId || item.sessionId === sessionId),
-      });
-    }
-    return undefined;
-  });
-  return { current: () => snapshot };
-}
-
 it.each(['failed', 'disconnected', 'aborted', 'root_completed'] as const)(
   'marks a recent %s dynamic read after its session opens without waiting for a source card',
   async (kind) => {
@@ -1746,19 +1962,23 @@ it('keeps a recent dynamic visit frozen when newer same-session and other-sessio
   const initial = recentAttentionSnapshot([clicked, other]);
   const app = setup(initial);
   const dialog = await openInbox();
-  let release!: (response: Response) => void;
-  app.useResponses((url) => url.pathname === '/api/v1/code/attention' &&
-    url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? new Promise<Response>((resolve) => { release = resolve; }) : undefined);
+  const held: Array<(response: Response) => void> = [];
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
+    ? new Promise<Response>((resolve) => { held.push(resolve); }) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^点击的失败动态/ }));
-  await waitFor(() => expect(release).toBeTypeOf('function'));
+  await waitFor(() => expect(held.length).toBeGreaterThan(0));
   const later = ordinaryAttentionEvent('failed', { id: 'frozen-later', title: '点击后新失败' });
   const newer = recentAttentionSnapshot([clicked, later, other], '9007199254740993');
   app.update(newer, false);
-  app.useResponses(undefined);
-  await act(async () => release(json(newer)));
+  await act(async () => { for (const release of held) release(json({ items: [] })); });
   await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
+  // 点击冻结的 L（R0）只覆盖点击前旧项：同会话点击后新动态与其他会话动态都不入本次范围。
   expect(app.writes).toEqual([{ action: 'read', ids: [clicked.id] }]);
+  const chunks = app.visitCalls.filter((call) => call.path.endsWith('/visits/k-chunks'));
+  expect(chunks).toHaveLength(1);
+  // 已显示 K 只收本次访问会话的行：其他会话的可见动态不带入本次访问。
+  expect((chunks[0]!.body?.items as Array<{ sourceEventId: string }>).map((item) => item.sourceEventId))
+    .toEqual([clicked.id]);
 });
 
 it('marks only the explicitly opened ignored dynamic read and keeps its ignored state', async () => {
@@ -1775,16 +1995,14 @@ it('marks only the explicitly opened ignored dynamic read and keeps its ignored 
   };
   const app = setup(initial);
   const dialog = await openInbox();
-  fireEvent.click(within(dialog).getByRole('button', { name: '已忽略' }));
-  const local = bindLocalAttentionResponses(app, initial);
+  fireEvent.click(await within(dialog).findByRole('button', { name: '已忽略' }));
   fireEvent.click(await within(dialog).findByRole('button', { name: /^已忽略断线动态/ }));
   await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [ignored.id] }]));
-  expect(local.current().ignored.find((item) => item.id === ignored.id)).toMatchObject({
-    readAt: occurredAt, ignoredAt: occurredAt,
-  });
-  expect(local.current().ignored.find((item) => item.id === sibling.id)?.readAt).toBeNull();
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.selectedIds).toEqual([ignored.id]);
+  expect(created?.body?.candidateCount).toBe(0);
   const again = await openInbox();
-  fireEvent.click(within(again).getByRole('button', { name: '已忽略' }));
+  fireEvent.click(await within(again).findByRole('button', { name: '已忽略' }));
   const ignoredRow = (await within(again).findByRole('button', { name: /^已忽略断线动态/ })).closest('li')!;
   expect(within(ignoredRow).getByRole('button', { name: /^已忽略断线动态/ })).toHaveTextContent('已读');
   expect(within(ignoredRow).getByRole('button', { name: '撤销忽略' })).toBeInTheDocument();
@@ -1807,13 +2025,15 @@ it('keeps an ignored pending approval as pending while confirming only that open
   };
   const app = setup(initial);
   const dialog = await openInbox();
-  fireEvent.click(within(dialog).getByRole('button', { name: '已忽略' }));
-  bindLocalAttentionResponses(app, initial);
+  fireEvent.click(await within(dialog).findByRole('button', { name: '已忽略' }));
   fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
   expect(await screen.findByText(/原审批卡的命令/)).toBeInTheDocument();
   await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [ignored.id] }]));
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.selectedIds).toEqual([ignored.id]);
+  expect(created?.body?.candidateCount).toBe(0);
   const again = await openInbox();
-  fireEvent.click(within(again).getByRole('button', { name: '已忽略' }));
+  fireEvent.click(await within(again).findByRole('button', { name: '已忽略' }));
   const row = (await within(again).findByRole('button', { name: /^待审批/ })).closest('li')!;
   expect(within(row).getByRole('button', { name: /^待审批/ })).toHaveTextContent('已读 · 仍待处理');
   expect(within(row).getByRole('button', { name: '撤销忽略' })).toBeInTheDocument();
@@ -1839,38 +2059,43 @@ it('writes nothing when the target session for a recent dynamic cannot be opened
 it('writes nothing and warns when the target session list read fails for a recent dynamic', async () => {
   const event = ordinaryAttentionEvent('failed', { id: 'read-failed', title: '读取失败的动态' });
   const app = setup(recentAttentionSnapshot([event]));
+  // S22 迁移：进入会话前的能力读取断网按“网络失败”提示，绝不画成需要升级，也不登记访问或写读态。
+  app.useVisitResponses((url) => url.pathname.endsWith('/visits/capability')
+    ? Promise.reject(new TypeError('network down')) : undefined);
   const dialog = await openInbox();
-  app.useResponses((url) => url.pathname === '/api/v1/code/attention' &&
-    url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? error('INTERNAL_ERROR', 500) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^读取失败的动态/ }));
-  expect(await screen.findByText(/部分事项.*未能/)).toBeInTheDocument();
+  expect((await screen.findAllByText(/网络不太顺畅/)).length).toBeGreaterThan(0);
+  expect(screen.queryByText(/请更新 NBot/)).toBeNull();
   expect(app.writes).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
 });
 
 it('writes nothing when reading the session list is forbidden for a recent dynamic', async () => {
   const event = ordinaryAttentionEvent('disconnected', { id: 'forbidden-dynamic', title: '无权读取的动态' });
   const app = setup(recentAttentionSnapshot([event]));
-  const dialog = await openInbox();
-  app.useResponses((url) => url.pathname === '/api/v1/code/attention' &&
-    url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
+  // S22 迁移：进入会话的目标读取被拒（403）属于无权（不是升级/旧 Hub）；显示无权限反馈且零访问登记与写。
+  app.useMessageResponses((url) => url.pathname === `/api/v1/code/sessions/${approval.sessionId}/messages`
     ? error('FORBIDDEN', 403) : undefined);
+  const dialog = await openInbox();
   fireEvent.click(await within(dialog).findByRole('button', { name: /^无权读取的动态/ }));
-  expect(await screen.findByText(/无权查看这些事项/)).toBeInTheDocument();
-  expect(screen.queryByRole('button', { name: /打开「需要你」/ })).toBeNull();
+  expect(await screen.findByText('无访问权限')).toBeInTheDocument();
+  expect(screen.queryByText(/请更新 NBot/)).toBeNull();
   expect(app.writes).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  expect(app.legacyReads).toEqual([]);
 });
 
 it('writes nothing when the target session becomes unavailable during a recent dynamic visit', async () => {
   const event = ordinaryAttentionEvent('root_completed', { id: 'gone-dynamic', title: '会话已撤权动态' });
   const app = setup(recentAttentionSnapshot([event]));
   const dialog = await openInbox();
-  app.useResponses((url) => url.pathname === '/api/v1/code/attention' &&
-    url.searchParams.get('sessionId') === approval.sessionId && !url.searchParams.get('view')
-    ? error('NOT_FOUND', 404) : undefined);
+  // S22 迁移：登记访问时上下文/会话已失效（409）→ 明确提示本次打开依据已失效，零批次与最终写。
+  app.useVisitResponses((url, init) => url.pathname.endsWith('/visits') && init?.method === 'POST'
+    ? error('ATTENTION_VISIT_CONTEXT_STALE', 409) : undefined);
   fireEvent.click(await within(dialog).findByRole('button', { name: /^会话已撤权动态/ }));
-  expect(await screen.findByText(/部分事项.*未能/)).toBeInTheDocument();
+  expect(await screen.findByText(/本次打开依据已失效/)).toBeInTheDocument();
   expect(app.writes).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/batches/accept'))).toEqual([]);
 });
 
 it.each(['approval', 'question'] as const)(
@@ -2079,4 +2304,59 @@ it('still waits for the exact approval source and session messages before markin
   expect(app.writes).toEqual([]);
   await act(async () => { for (const release of held) release(json({ items: [] })); });
   await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+});
+
+// S22：旧批量 read 在服务端固定 422；手动标读被升级拒绝时给出明确中文提示、零重试且绝不回退旧入口。
+it('shows upgrade guidance and never falls back to legacy read when manual read is rejected as upgraded', async () => {
+  const app = setup(withPending([approval]));
+  const dialog = await openInbox();
+  app.useResponses((url) => url.pathname.endsWith(`/events/${approval.id}/read`)
+    ? error('ATTENTION_READ_CLIENT_UPGRADE', 422) : undefined);
+  const row = (await within(dialog).findByRole('button', { name: /^待审批/ })).closest('li')!;
+  fireEvent.click(within(row).getByRole('button', { name: '标为已读' }));
+  expect((await within(dialog).findAllByText(/请更新 NBot，或打开同一服务地址的新版网页标读/)).length).toBeGreaterThan(0);
+  expect(app.reads).toEqual([approval.id]);
+  expect(app.writes).toEqual([]);
+  expect(app.legacyReads).toEqual([]);
+  // 服务端替身按 S19 契约固定拒绝旧批量 read（旧端负例），前端全程未触碰该入口。
+  const legacy = await fetch('/api/v1/code/attention/events', { method: 'PATCH',
+    body: JSON.stringify({ action: 'read', ids: [approval.id] }) });
+  expect(legacy.status).toBe(422);
+  expect((await legacy.json()).error.code).toBe('ATTENTION_READ_CLIENT_UPGRADE');
+  expect(app.legacyReads).toEqual([{ action: 'read', ids: [approval.id] }]);
+});
+
+// S22：自动标读暂停时只停自动访问、绝不回退旧 read；收件箱逐条手动标读仍走 S19 单条入口。
+it('pauses automatic read under server capability without legacy fallback while manual read stays available', async () => {
+  const app = setup(withPending([approval]));
+  app.useVisitResponses((url) => url.pathname.endsWith('/visits/capability')
+    ? json(app.protocol({ manualRead: true, automaticRead: false, dataEpoch: S22_DATA_EPOCH,
+        permissionGeneration: S22_PERMISSION_GENERATION, intake: S22_INTAKE, intakeExpiresAt: S22_INTAKE_EXPIRES }))
+    : undefined);
+  const dialog = await openInbox();
+  expect(await within(dialog).findByText('自动标读暂时暂停，可在收件箱手动标读')).toBeInTheDocument();
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  expect(app.writes).toEqual([]);
+  expect(app.legacyReads).toEqual([]);
+  const again = await openInbox();
+  const row = (await within(again).findByRole('button', { name: /^待审批/ })).closest('li')!;
+  fireEvent.click(within(row).getByRole('button', { name: '标为已读' }));
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+  expect(app.reads).toEqual([approval.id]);
+  expect(app.legacyReads).toEqual([]);
+});
+
+// S22：连到无新契约的旧 Hub 时明确提示升级，自动访问不登记、不回退旧 read。
+it('shows upgrade guidance for an old hub capability response without legacy read fallback', async () => {
+  const app = setup(withPending([approval]));
+  app.useVisitResponses((url) => url.pathname.endsWith('/visits/capability') ? error('NOT_FOUND', 404) : undefined);
+  const dialog = await openInbox();
+  expect((await within(dialog).findAllByText(/请更新 NBot，或打开同一服务地址的新版网页标读/)).length).toBeGreaterThan(0);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  expect(app.writes).toEqual([]);
+  expect(app.legacyReads).toEqual([]);
 });

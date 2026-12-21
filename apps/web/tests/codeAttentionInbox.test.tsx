@@ -100,3 +100,31 @@ it('offers a retry and renders the empty sections after a successful fetch', () 
   expect(screen.getByText('没有待处理事项')).toBeInTheDocument();
   expect(screen.getByText('没有最近动态')).toBeInTheDocument();
 });
+
+// S22：能力与访问同步的明确中文状态在收件箱内可见（自动暂停 / 旧 Hub 升级 / 部分未确认）。
+it('shows capability and visit sync notices for paused, old hub and partial states', () => {
+  const { props, rerender } = inbox({ capability: { state: 'paused', manualRead: true, automaticRead: false,
+    message: '自动标读暂时暂停，可在收件箱手动标读' } });
+  expect(screen.getByRole('status')).toHaveTextContent('自动标读暂时暂停，可在收件箱手动标读');
+  rerender(<CodeAttentionInbox {...props} state={{ ...props.state,
+    capability: { state: 'old-hub', manualRead: false, automaticRead: false,
+      message: '请更新 NBot，或打开同一服务地址的新版网页标读' },
+    visitSync: { visitId: 1, sessionId: 'session-a', state: 'partial',
+      message: '部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。' } }} />);
+  expect(screen.getAllByRole('status').map((node) => node.textContent)).toEqual([
+    '请更新 NBot，或打开同一服务地址的新版网页标读',
+    '部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。',
+  ]);
+});
+
+// S22：断网与无权各有独立反馈，绝不画成需要升级。
+it('never presents network or denied capability states as upgrade guidance', () => {
+  const { props, rerender } = inbox({ capability: { state: 'network-error', manualRead: false, automaticRead: false,
+    message: '网络不太顺畅，请稍后再试' } });
+  expect(screen.getByRole('status')).toHaveTextContent('网络不太顺畅，请稍后再试');
+  expect(screen.queryByText(/请更新 NBot/)).toBeNull();
+  rerender(<CodeAttentionInbox {...props} state={{ ...props.state, denied: true,
+    capability: { state: 'denied', manualRead: false, automaticRead: false, message: null } }} />);
+  expect(screen.getByRole('alert')).toHaveTextContent('无权查看收件箱');
+  expect(screen.queryByText(/请更新 NBot/)).toBeNull();
+});

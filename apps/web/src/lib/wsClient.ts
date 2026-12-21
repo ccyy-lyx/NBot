@@ -22,6 +22,26 @@ export interface AttentionContextMetadata {
   permissionGeneration?: string | null;
 }
 
+/** S22：服务端随 HTTP 响应、WS 握手/变更帧/心跳成对签发的点击前水位证据。 */
+export interface AttentionWatermarkEvidence {
+  watermark: string;
+  watermarkSignature: string;
+  watermarkSnapshotAt: string;
+  watermarkValidUntil: string;
+}
+
+/** S22：读取点击前水位所需的当前登录完整绑定字段。 */
+export interface AttentionWatermarkQuery {
+  apiBase: string;
+  serviceGeneration: number;
+  loginInstanceId: string;
+  userId: string;
+  role: string;
+  sid: string;
+  dataEpoch: string;
+  permissionGeneration: string;
+}
+
 /** 原事项终态缓存与请求快照共同使用的换代标识。 */
 export interface AttentionGenerationContext extends AttentionContextMetadata {
   apiBase: string;
@@ -46,6 +66,28 @@ export function readAccessTokenContext(token: string | null | undefined): { sid:
   } catch {
     return { sid: null, dataEpoch: null };
   }
+}
+
+/** S22：只接受四字段完整且形态合法的签名水位；缺任一项或形态异常返回 null，绝不半用。 */
+export function readAttentionWatermark(value: unknown): AttentionWatermarkEvidence | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  const { watermark, watermarkSignature, watermarkSnapshotAt, watermarkValidUntil } = record;
+  if (typeof watermark !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(watermark)) return null;
+  if (typeof watermarkSignature !== 'string' || watermarkSignature.length < 16 || watermarkSignature.length > 4096) return null;
+  if (typeof watermarkSnapshotAt !== 'string' || watermarkSnapshotAt.length < 20 || watermarkSnapshotAt.length > 64) return null;
+  if (typeof watermarkValidUntil !== 'string' || watermarkValidUntil.length < 20 || watermarkValidUntil.length > 64) return null;
+  return { watermark, watermarkSignature, watermarkSnapshotAt, watermarkValidUntil };
+}
+
+/** S22：读取 WS 握手、收件箱变更或心跳帧随帧送达的水位与上下文；其它帧或缺字段返回 null。 */
+export function readAttentionWatermarkFrame(event: WsEvent): {
+  watermark: AttentionWatermarkEvidence; meta: AttentionContextMetadata;
+} | null {
+  if (event.type !== 'ws.connected' && event.type !== 'code.attention.changed' && event.type !== 'pong') return null;
+  const watermark = readAttentionWatermark(event.payload);
+  if (!watermark) return null;
+  return { watermark, meta: readAttentionContextMetadata(event.payload) };
 }
 
 /** 从鉴权握手、收件箱响应或实时帧中提取可选协议上下文；缺失字段不参与比较。 */
@@ -75,8 +117,8 @@ export function attentionGenerationKey(context: AttentionGenerationContext): str
   ]);
 }
 
-/** 收件箱实时帧只携带失效范围，清单和计数由 HTTP 重新核验；协议元数据用于拒绝错代旧帧。 */
-export function readCodeAttentionChange(event: WsEvent): (CodeAttentionChanged & Partial<AttentionContextMetadata>) | null {
+/** 收件箱实时帧只携带失效范围，清单和计数由 HTTP 重新核验；协议元数据与签名水位用于拒绝错代旧帧并保存点击前证据。 */
+export function readCodeAttentionChange(event: WsEvent): (CodeAttentionChanged & Partial<AttentionContextMetadata> & Partial<AttentionWatermarkEvidence>) | null {
   if (event.type !== 'code.attention.changed' || !event.payload || typeof event.payload !== 'object') return null;
   const { revision, affectedIds, refetchAll, dataEpoch, permissionGeneration } = event.payload as Partial<CodeAttentionChanged> & {
     dataEpoch?: unknown; permissionGeneration?: unknown;
@@ -85,10 +127,12 @@ export function readCodeAttentionChange(event: WsEvent): (CodeAttentionChanged &
       !Array.isArray(affectedIds) || !affectedIds.every((id) => typeof id === 'string')) return null;
   if (dataEpoch !== undefined && !attentionContextValue(dataEpoch)) return null;
   if (permissionGeneration !== undefined && !attentionContextValue(permissionGeneration)) return null;
+  const watermark = readAttentionWatermark(event.payload);
   return {
     revision, affectedIds, refetchAll,
     ...(typeof dataEpoch === 'string' ? { dataEpoch } : {}),
     ...(typeof permissionGeneration === 'string' ? { permissionGeneration } : {}),
+    ...(watermark ?? {}),
   };
 }
 

@@ -320,6 +320,162 @@ export interface AttentionObservationContext {
   dataEpoch: string | null;
 }
 
+/** S22：收件箱页面响应连同响应头页面凭证一起返回，供点击时冻结已显示 K 的分块证明。 */
+export interface AttentionPageResult<T> {
+  data: T;
+  pageProof: string | null;
+  pageProofExpiresAt: string | null;
+}
+
+/** S22：访问能力响应（S20 /visits/capability）；manualRead/automaticRead 分别声明能力状态。 */
+export interface AttentionVisitCapability {
+  manualRead: boolean;
+  automaticRead: boolean;
+  dataEpoch: string;
+  permissionGeneration: string;
+  intake: string;
+  intakeExpiresAt: string;
+  watermark?: string;
+  watermarkSignature?: string;
+  watermarkSnapshotAt?: string;
+  watermarkValidUntil?: string;
+}
+
+/** S22：访问登记与批次回执的响应形状（S20 服务端契约，字段只读）。 */
+export interface AttentionVisitDto {
+  visitId: string;
+  dataEpoch: string;
+  entryId: string;
+  entrySeq: string;
+  sessionId: string;
+  lowerRevision: string;
+  upperRevision: string;
+  queueState: string;
+  sealed: boolean;
+  scanDone: boolean;
+  sealedAt: string | null;
+  closedAt: string | null;
+  intakeExpiresAt: string;
+  executionExpiresAt: string;
+  candidateDigest: string;
+  candidateCount: number;
+  candidateChunkCount: number;
+  receivedChunkCount: number;
+  scannedCount: number;
+  remainingUnconfirmed: string;
+  budgetExhausted: boolean;
+}
+
+export interface AttentionVisitBatchAccept {
+  visitId: string;
+  batchNo: number;
+  commitPermit: string;
+  expiresAt: string;
+  visitQueueState: string;
+}
+
+export interface AttentionVisitPerItemResult {
+  sourceEventId: string;
+  kind: string;
+  sourceId: string | null;
+  outcome: 'eligible' | 'outside' | 'ambiguous';
+  changed: boolean;
+}
+
+export interface AttentionVisitReadResult {
+  visitId: string;
+  batchNo: number;
+  revision: string;
+  changedIds: string[];
+  counts: CodeAttentionCountsDto;
+  perItemResult: AttentionVisitPerItemResult[];
+  dataEpoch: string;
+}
+
+export interface AttentionVisitStatus extends AttentionVisitDto {
+  totalBatches: number;
+  batches: Array<{
+    batchNo: number; state: string; resultRevision: string | null;
+    resultSummary?: AttentionVisitReadResult;
+    permitExpiresAt: string | null;
+  }>;
+  queue: {
+    channels: number; instanceId: string; leaseTtlMs: number; activeSlices: number;
+    globalActiveLeases: number; globalActiveChannels: number[]; channel: number | null;
+    queuedAt: string; waitMs: number; sinceProgressMs: number; progressSteps: number;
+    progressDue: boolean; diagnosticDue: boolean; stalled: boolean;
+    blockedReason: string | null; remainingNotice: string | null;
+  };
+}
+
+/** S22：浏览器端 SHA-256 十六进制实现（同步、不依赖 Web Crypto 可用性），用于 K 分块与清单摘要。 */
+export function sha256Hex(value: string): string {
+  const bytes: number[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) bytes.push(code);
+    else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        const point = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 0x3f), 0x80 | ((point >> 6) & 0x3f), 0x80 | (point & 0x3f));
+        index += 1;
+        continue;
+      }
+      bytes.push(0xef, 0xbf, 0xbd);
+    } else if (code >= 0xd800 && code <= 0xdfff) bytes.push(0xef, 0xbf, 0xbd);
+    else bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+  }
+  const length = bytes.length;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  const high = Math.floor(length / 0x20000000);
+  const low = (length << 3) >>> 0;
+  bytes.push((high >>> 24) & 0xff, (high >>> 16) & 0xff, (high >>> 8) & 0xff, high & 0xff);
+  bytes.push((low >>> 24) & 0xff, (low >>> 16) & 0xff, (low >>> 8) & 0xff, low & 0xff);
+  const k = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  const w = new Array<number>(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+  for (let offset = 0; offset < bytes.length; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = ((bytes[offset + i * 4]! << 24) | (bytes[offset + i * 4 + 1]! << 16) |
+        (bytes[offset + i * 4 + 2]! << 8) | bytes[offset + i * 4 + 3]!) >>> 0;
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = state as [number, number, number, number, number, number, number, number];
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + s1 + ch + k[i]! + w[i]!) >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    state[0] = (state[0]! + a) >>> 0; state[1] = (state[1]! + b) >>> 0;
+    state[2] = (state[2]! + c) >>> 0; state[3] = (state[3]! + d) >>> 0;
+    state[4] = (state[4]! + e) >>> 0; state[5] = (state[5]! + f) >>> 0;
+    state[6] = (state[6]! + g) >>> 0; state[7] = (state[7]! + h) >>> 0;
+  }
+  return state.map((part) => part.toString(16).padStart(8, '0')).join('');
+}
+
 /** 权限代水位采纳入口：只接受规范十进制并严格单调向前推进，迟到旧代绝不回退已知水位。 */
 export function adoptPermissionGeneration(
   current: string | null | undefined,
@@ -864,6 +1020,22 @@ export class NBotApiClient {
     return { ...base, headers: { ...baseHeaders, [ATTENTION_PROTOCOL_HEADER]: ATTENTION_PROTOCOL_VALUE } };
   }
 
+  /**
+   * S22 访问链路身份门：点击冻结的登录身份必须仍是当前登录，或本客户端同登录有界续期得到的后代；
+   * 续期后代沿用当前令牌发出（不携带旧令牌），其它换号/重登/切服/失权一律拒绝。
+   */
+  private visitIdentityOptions(identity?: SessionIdentity): RequestInit {
+    if (!identity) return {};
+    if (!this.isRequestIdentityCurrent(identity)) {
+      throw new ApiClientError(401, {
+        code: ErrorCode.UNAUTHORIZED,
+        message: 'Session changed',
+        userMessage: '登录状态已变化，请重新进入会话',
+      });
+    }
+    return { headers: { [ATTENTION_PROTOCOL_HEADER]: ATTENTION_PROTOCOL_VALUE } };
+  }
+
   /** 补送前核对原操作冻结的权限代是否仍是页面当前已证值；页面尚未观察到新代时交给服务端写门裁决。 */
   private permissionGenerationStillMatches(frozen: string): boolean {
     const read = this.hooks.getPermissionGeneration;
@@ -899,7 +1071,7 @@ export class NBotApiClient {
       expectedQueueIdentity?: QueueRequestIdentity | null;
       frozenPermissionGeneration?: string;
     } = {}
-  ): Promise<{ data: T; origin: AuthResponseOrigin }> {
+  ): Promise<{ data: T; origin: AuthResponseOrigin; pageProof: string | null; pageProofExpiresAt: string | null }> {
     const {
       timeoutMs = DEFAULT_TIMEOUT_MS,
       skipRefresh = false,
@@ -1119,7 +1291,15 @@ export class NBotApiClient {
       sid: requestClaims.sid,
       dataEpoch: requestClaims.dataEpoch,
     });
-    return { data: payload.data, origin: { apiBase: base, serviceGeneration } };
+    // S22：页面凭证只随响应头下发；与正文同源返回，供点击时冻结已显示 K 的分块证明。
+    const rawProof = res.headers?.get?.('x-nbot-page-proof') ?? null;
+    const rawProofExpires = res.headers?.get?.('x-nbot-page-proof-expires-at') ?? null;
+    return {
+      data: payload.data,
+      origin: { apiBase: base, serviceGeneration },
+      pageProof: rawProof && rawProof.trim() ? rawProof.trim() : null,
+      pageProofExpiresAt: rawProofExpires && rawProofExpires.trim() ? rawProofExpires.trim() : null,
+    };
   }
 
   /** 通用 JSON 请求方法（内置 30s 超时与 401 过期单次静默续期） */
@@ -2179,10 +2359,31 @@ export class NBotApiClient {
     });
   }
 
+  /** S22：与列表正文同源返回页面凭证头，供点击冻结已显示 K 分块。 */
+  public async listCodeAttentionPage(
+    query: AttentionPageQuery & { view?: CodeAttentionView; sessionId?: string } = {},
+    signal?: AbortSignal,
+    identity?: RequestIdentity,
+  ): Promise<AttentionPageResult<CodeAttentionListDto>> {
+    const result = await this.requestWithOrigin<CodeAttentionListDto>(`${attentionPath}${attentionQuery(query)}`, {
+      signal, notifyForbidden: false, ...this.attentionReadOptions(identity),
+    });
+    return { data: result.data, pageProof: result.pageProof, pageProofExpiresAt: result.pageProofExpiresAt };
+  }
+
   public getCodeAttentionCounts(signal?: AbortSignal, identity?: RequestIdentity): Promise<CodeAttentionSummary> {
     return this.request(`${attentionPath}/counts`, {
       signal, notifyForbidden: false, ...this.attentionReadOptions(identity),
     });
+  }
+
+  public async getCodeAttentionCountsPage(
+    signal?: AbortSignal, identity?: RequestIdentity,
+  ): Promise<AttentionPageResult<CodeAttentionSummary>> {
+    const result = await this.requestWithOrigin<CodeAttentionSummary>(`${attentionPath}/counts`, {
+      signal, notifyForbidden: false, ...this.attentionReadOptions(identity),
+    });
+    return { data: result.data, pageProof: result.pageProof, pageProofExpiresAt: result.pageProofExpiresAt };
   }
 
   public getCodeAttentionGroup(
@@ -2191,6 +2392,89 @@ export class NBotApiClient {
   ): Promise<CodeAttentionGroupDto> {
     return this.request(`${attentionPath}/groups/${encodeURIComponent(id)}${attentionQuery(query)}`, {
       signal, notifyForbidden: false, ...this.attentionReadOptions(identity),
+    });
+  }
+
+  public async getCodeAttentionGroupPage(
+    id: string, query: AttentionPageQuery & { revision: string }, signal?: AbortSignal,
+    identity?: RequestIdentity,
+  ): Promise<AttentionPageResult<CodeAttentionGroupDto>> {
+    const result = await this.requestWithOrigin<CodeAttentionGroupDto>(
+      `${attentionPath}/groups/${encodeURIComponent(id)}${attentionQuery(query)}`, {
+        signal, notifyForbidden: false, ...this.attentionReadOptions(identity),
+      },
+    );
+    return { data: result.data, pageProof: result.pageProof, pageProofExpiresAt: result.pageProofExpiresAt };
+  }
+
+  /** S20 能力发现：分别声明手动/自动能力，并签发首次接纳 intake 与一组新的签名水位（只供下一次点击）。 */
+  public getAttentionVisitCapability(
+    signal?: AbortSignal, identity?: RequestIdentity,
+  ): Promise<AttentionVisitCapability> {
+    return this.request(`${attentionPath}/visits/capability`, {
+      signal, notifyForbidden: false, ...this.visitIdentityOptions(identity),
+    });
+  }
+
+  /** S20 访问登记：只登记点击冻结的 L、K 清单与显式选中项并排队，不直接产生任何读态写入。 */
+  public createAttentionVisit(
+    body: Record<string, unknown>, signal?: AbortSignal, identity?: RequestIdentity, permissionGeneration?: string | null,
+  ): Promise<AttentionVisitDto> {
+    return this.request(`${attentionPath}/visits`, {
+      method: 'POST', body: JSON.stringify(body), signal, notifyForbidden: false,
+      ...this.visitIdentityOptions(identity),
+      ...(permissionGeneration ? { frozenPermissionGeneration: permissionGeneration } : {}),
+    });
+  }
+
+  /** S20 已显示 K 分块：逐块携带原页凭证、摘要、行数与最小身份，封存前幂等提交。 */
+  public submitAttentionVisitKChunk(
+    body: Record<string, unknown>, signal?: AbortSignal, identity?: RequestIdentity, permissionGeneration?: string | null,
+  ): Promise<AttentionVisitDto> {
+    return this.request(`${attentionPath}/visits/k-chunks`, {
+      method: 'POST', body: JSON.stringify(body), signal, notifyForbidden: false,
+      ...this.visitIdentityOptions(identity),
+      ...(permissionGeneration ? { frozenPermissionGeneration: permissionGeneration } : {}),
+    });
+  }
+
+  /** S20 批次接纳登记：只取得该批唯一提交许可，不修改任何来源读态。 */
+  public acceptAttentionVisitBatch(
+    body: Record<string, unknown>, signal?: AbortSignal, identity?: RequestIdentity, permissionGeneration?: string | null,
+  ): Promise<AttentionVisitBatchAccept> {
+    return this.request(`${attentionPath}/visits/batches/accept`, {
+      method: 'POST', body: JSON.stringify(body), signal, notifyForbidden: false,
+      ...this.visitIdentityOptions(identity),
+      ...(permissionGeneration ? { frozenPermissionGeneration: permissionGeneration } : {}),
+    });
+  }
+
+  /** S20 原批最终提交：仅在原页同一事件循环内收到接纳回执并同步复核页面后发出。 */
+  public commitAttentionVisitRead(
+    body: Record<string, unknown>, signal?: AbortSignal, identity?: RequestIdentity, permissionGeneration?: string | null,
+  ): Promise<AttentionVisitReadResult> {
+    return this.request(`${attentionPath}/visits/read`, {
+      method: 'PATCH', body: JSON.stringify(body), signal, notifyForbidden: false,
+      ...this.visitIdentityOptions(identity),
+      ...(permissionGeneration ? { frozenPermissionGeneration: permissionGeneration } : {}),
+    });
+  }
+
+  /** S20 原访问/原批只读查询：迟到回执、断线或不确定结果只查原结果，不补新页、不产生写。 */
+  public getAttentionVisitStatus(
+    body: Record<string, unknown>, signal?: AbortSignal, identity?: RequestIdentity,
+  ): Promise<AttentionVisitStatus> {
+    return this.request(`${attentionPath}/visits/status`, {
+      method: 'POST', body: JSON.stringify(body), signal, notifyForbidden: false, ...this.visitIdentityOptions(identity),
+    });
+  }
+
+  /** S20 离开时关闭原访问：取消未确认批次并回收临时资源，迟到接纳不得再转成读态。 */
+  public closeAttentionVisit(
+    body: Record<string, unknown>, signal?: AbortSignal, identity?: RequestIdentity,
+  ): Promise<unknown> {
+    return this.request(`${attentionPath}/visits/close`, {
+      method: 'POST', body: JSON.stringify(body), signal, notifyForbidden: false, ...this.visitIdentityOptions(identity),
     });
   }
 

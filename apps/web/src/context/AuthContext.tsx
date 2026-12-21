@@ -37,6 +37,10 @@ import {
   NBotWsClient,
   readAccessTokenContext,
   readAttentionContextMetadata,
+  readAttentionWatermark,
+  readAttentionWatermarkFrame,
+  type AttentionWatermarkEvidence,
+  type AttentionWatermarkQuery,
   type WsConnectionState,
   type WsListener,
   type WsStateListener,
@@ -831,6 +835,8 @@ export interface AuthContextValue {
   setWsSyncing: (syncing: boolean) => void;
   /** 仅供测试注入实时事件，验证 session.revoked 等响应 */
   emitWsEventForTest: (event: WsEvent) => void;
+  /** S22：按当前登录完整绑定读取点击前最近一次收到的签名水位证据；缺证或换代失配返回 null。 */
+  readClickWatermark: (query: AttentionWatermarkQuery) => AttentionWatermarkEvidence | null;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -909,6 +915,8 @@ export function AuthProvider({
   const identityConfirmedKeyRef = useRef<string | null>(null);
   // 当前页面已观察到的权限代水位（/auth/me、收件箱响应或已核验 WS 上下文）；只随当前登录存在，显式重登/切服/下线即清空。
   const attentionPermissionGenerationRef = useRef<string | null>(null);
+  // S22：点击前签名水位证据唯一保存点；绑定服务/登录实例/账号/角色/sid/数据代/权限代全字段，只保留同绑定最高水位。
+  const attentionWatermarkRef = useRef<{ bindingKey: string; evidence: AttentionWatermarkEvidence } | null>(null);
   /** 权限代水位唯一采纳入口：先核对当前登录、服务归属、sid/dataEpoch，再只允许单调向前推进。 */
   const adoptAttentionPermissionGeneration = useCallback((
     value: unknown,
@@ -943,6 +951,52 @@ export function AuthProvider({
     if (next === current) return false;
     attentionPermissionGenerationRef.current = next;
     return true;
+  }, []);
+  /** S22：登记 HTTP 响应或 WS 帧携带的签名水位；只接受与当前登录同源同代且不低于已存最高水位的证据。 */
+  const rememberAttentionWatermark = useCallback((
+    value: unknown,
+    origin: { apiBase?: string; serviceGeneration?: number; sid?: string | null; dataEpoch?: string | null } = {},
+  ): boolean => {
+    const evidence = readAttentionWatermark(value);
+    if (!evidence) return false;
+    const identity = sessionIdentityRef.current;
+    const ownership = credentialOwnershipRef.current;
+    if (!identity || !ownership || !isNonEmptyString(identity.sid) || !isNonEmptyString(identity.dataEpoch)) return false;
+    if (getApiBaseUrl() !== ownership.apiBase || getApiBaseGeneration() !== ownership.serviceGeneration) return false;
+    if (origin.apiBase !== undefined && origin.apiBase !== ownership.apiBase) return false;
+    if (origin.serviceGeneration !== undefined && origin.serviceGeneration !== ownership.serviceGeneration) return false;
+    if (origin.sid !== undefined && origin.sid !== null && origin.sid !== identity.sid) return false;
+    if (origin.dataEpoch !== undefined && origin.dataEpoch !== null && origin.dataEpoch !== identity.dataEpoch) return false;
+    const record = value as { permissionGeneration?: unknown };
+    const recordPg = isCanonicalPermissionGeneration(record.permissionGeneration) ? record.permissionGeneration : null;
+    const currentPg = attentionPermissionGenerationRef.current;
+    // 响应自身声明了更低旧权限代时不得覆盖当前已证水位；更高或相同代按响应代绑定。
+    const pg = recordPg !== null && (currentPg === null || adoptPermissionGeneration(currentPg, recordPg) === recordPg)
+      ? recordPg : currentPg;
+    if (!pg) return false;
+    const bindingKey = JSON.stringify([
+      ownership.apiBase, ownership.serviceGeneration, ownership.loginInstanceId,
+      identity.userId, identity.role, identity.sid, identity.dataEpoch, pg,
+    ]);
+    const existing = attentionWatermarkRef.current;
+    if (existing && existing.bindingKey === bindingKey) {
+      try {
+        if (BigInt(existing.evidence.watermark) >= BigInt(evidence.watermark)) return true;
+      } catch {
+        // 水位不是十进制时按新证据替换，由服务端验签裁决。
+      }
+    }
+    attentionWatermarkRef.current = { bindingKey, evidence };
+    return true;
+  }, []);
+  const readClickWatermark = useCallback((query: AttentionWatermarkQuery): AttentionWatermarkEvidence | null => {
+    const current = attentionWatermarkRef.current;
+    if (!current) return null;
+    const key = JSON.stringify([
+      query.apiBase, query.serviceGeneration, query.loginInstanceId, query.userId, query.role,
+      query.sid, query.dataEpoch, query.permissionGeneration,
+    ]);
+    return current.bindingKey === key ? current.evidence : null;
   }, []);
   const [sessionEpoch, setSessionEpoch] = useState(0);
 
@@ -1029,6 +1083,7 @@ export function AuthProvider({
       credentialOwnershipRef.current = null;
       identityConfirmedKeyRef.current = null;
       attentionPermissionGenerationRef.current = null;
+      attentionWatermarkRef.current = null;
       clearNotificationAttentionSnapshots();
       tokenRef.current = null;
       refreshRef.current = null;
@@ -1076,6 +1131,7 @@ export function AuthProvider({
     const nextGeneration = sessionGenerationRef.current;
     if (!isRefreshContinuation) {
       attentionPermissionGenerationRef.current = null;
+      attentionWatermarkRef.current = null;
       clearNotificationAttentionSnapshots();
       // 新服务/新登录：立即停用旧连接与旧会话回调，待目标服务以自身凭据确认会话后再建连收事件。
       wsRef.current?.dispose();
@@ -1354,13 +1410,20 @@ export function AuthProvider({
             responseSid: record.sid,
             responseDataEpoch: record.dataEpoch,
           });
+          rememberAttentionWatermark(data, {
+            apiBase: context.apiBase,
+            serviceGeneration: context.serviceGeneration,
+            sid: context.sid,
+            dataEpoch: context.dataEpoch,
+          });
         },
         onCredentialOwnershipInvalid: () => clearLocalSession(null, { revokePersisted: false }),
         onTokensRefreshed: handleTokensRefreshed,
         onAuthRevoked: handleRevoked,
         onForbidden: handleForbidden,
       }),
-    [handleTokensRefreshed, handleRevoked, handleForbidden, clearLocalSession, adoptAttentionPermissionGeneration]
+    [handleTokensRefreshed, handleRevoked, handleForbidden, clearLocalSession, adoptAttentionPermissionGeneration,
+      rememberAttentionWatermark]
   );
 
   const logout = useCallback(
@@ -1436,6 +1499,7 @@ export function AuthProvider({
       credentialOwnershipRef.current = null;
       identityConfirmedKeyRef.current = null;
       attentionPermissionGenerationRef.current = null;
+      attentionWatermarkRef.current = null;
       clearNotificationAttentionSnapshots();
       tokenRef.current = null;
       refreshRef.current = null;
@@ -1662,6 +1726,14 @@ export function AuthProvider({
             responseDataEpoch: meta.dataEpoch,
           });
         }
+        // S22：握手、收件箱变更帧与心跳 pong 随帧送达的签名水位按当前登录完整绑定保存，仅供下一次点击。
+        const watermarkFrame = readAttentionWatermarkFrame(event);
+        if (watermarkFrame) {
+          rememberAttentionWatermark(watermarkFrame.watermark, {
+            sid: watermarkFrame.meta.sid ?? undefined,
+            dataEpoch: watermarkFrame.meta.dataEpoch ?? undefined,
+          });
+        }
         for (const fn of listenersRef.current) {
           fn(event);
         }
@@ -1687,7 +1759,8 @@ export function AuthProvider({
         wsRef.current = null;
       }
     };
-  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey, api, adoptAttentionPermissionGeneration]);
+  }, [session?.accessToken, sessionEpoch, handleRevoked, disableAutoWs, sessionReadyForWs, currentIdentityKey, api,
+    adoptAttentionPermissionGeneration, rememberAttentionWatermark]);
 
   const subscribeWs = useCallback((listener: WsListener) => {
     listenersRef.current.add(listener);
@@ -1752,6 +1825,7 @@ export function AuthProvider({
       subscribeWsState,
       setWsSyncing,
       emitWsEventForTest,
+      readClickWatermark,
     }),
     [
       session,
@@ -1773,6 +1847,7 @@ export function AuthProvider({
       subscribeWsState,
       setWsSyncing,
       emitWsEventForTest,
+      readClickWatermark,
     ]
   );
 

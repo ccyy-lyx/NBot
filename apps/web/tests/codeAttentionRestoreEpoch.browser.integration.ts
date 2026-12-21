@@ -1375,6 +1375,13 @@ function buildInjection(options: {
         entry.status = response.status;
         recordRestoreResponse(parsed.pathname, response);
         recordLoginResponseTag(entry, response);
+        if (parsed.pathname.startsWith('/api/v1/code/attention/visits')) {
+          try {
+            response.clone().json().then((json) => {
+              if (json && json.ok === false && json.error) entry.errorCode = json.error.code || null;
+            }).catch(() => undefined);
+          } catch {}
+        }
         if (hold && hold.mode === 'after') {
           const rec = { id: hold.id, mode: 'after', method, path: parsed.pathname, search: parsed.search,
             service: entry.service, authTag, heldAt: now(), receivedAt: now(), releasedAt: null,
@@ -1564,6 +1571,7 @@ async function main() {
       let vite: ViteDevServer | undefined;
       let targetId: string | undefined;
       let browserContextId: string | undefined;
+      let preSecondClickDialog: unknown = null;
       const projectPath = path.join(tempRoot, `${label}-project`);
       await mkdir(projectPath, { recursive: true });
       try {
@@ -1919,6 +1927,13 @@ async function main() {
               const response = await originalFetch(...args);
               entry.status = response.status;
               recordRestoreResponse(parsed.pathname, response);
+              if (parsed.pathname.startsWith('/api/v1/code/attention/visits')) {
+                try {
+                  response.clone().json().then((json) => {
+                    if (json && json.ok === false && json.error) entry.errorCode = json.error.code || null;
+                  }).catch(() => undefined);
+                } catch {}
+              }
               if (hold && hold.mode === 'after') {
                 const rec = { id: hold.id, mode: 'after', method, path: parsed.pathname, search: parsed.search,
                   service: entry.service, authTag, heldAt: now(), receivedAt: now(), releasedAt: null,
@@ -2096,6 +2111,15 @@ async function main() {
           () => evaluate<boolean>(`window.__s23ClickInboxRow(${JSON.stringify(pattern)})`), Boolean, `点击收件箱行 ${pattern}`);
         const waitInboxOpen = () => until(() => evaluate<boolean>(
           `Boolean(document.querySelector('dialog[aria-label="需要你"]'))`), Boolean, '收件箱打开');
+        const waitInboxFresh = () => until(() => evaluate<boolean>(
+          `(() => { const d = document.querySelector('dialog[aria-label="需要你"]'); if (!d) return false;` +
+          ` const b = [...d.querySelectorAll('button')].find((x) => (x.textContent || '').trim() === '刷新');` +
+          ` return Boolean(b && !b.disabled); })()`), Boolean, '收件箱刷新完成');
+        const waitInboxRowRead = (pattern: string) => until(() => evaluate<boolean>(
+          `(() => { const d = document.querySelector('dialog[aria-label="需要你"]'); if (!d) return false;` +
+          ` const r = new RegExp(${JSON.stringify(pattern)});` +
+          ` return [...d.querySelectorAll('li')].some((li) => r.test(li.textContent || '') && (li.textContent || '').includes('已读 · 仍待处理')); })()`),
+        Boolean, `收件箱行显示已读 ${pattern}`);
         const waitText = (text: string, label = text) => until(() => bodyText(), (value) => value.includes(text), label);
         const waitLoginForm = () => until(() => evaluate<boolean>(
           `Boolean(document.querySelector('input[placeholder="例如：owner"]') && document.querySelector('input[placeholder="输入密码"]'))`),
@@ -2162,16 +2186,27 @@ async function main() {
         // 1) 在真实页面里把同 UUID 审批与提问真实结清。
         await clickBell();
         await waitInboxOpen();
+        await waitInboxFresh();
         await clickInboxRow(rowPattern('待审批', session1Title));
         await waitText(approval1.commandText, '审批原卡');
+        // S22：主人有效点击收件箱行进入活动审批原卡触发合法访问链；收尾后核对未结清审批/提问原卡再显式批准。
+        await waitVisitChainSettled(browserState, '收件箱行进入审批原卡访问链收尾');
+        check(await approvalStatus(approval1Id) === 'pending' && await questionStatus(question1Id) === 'pending',
+          '合法访问标读不得结清审批/提问原卡');
         await until(() => evaluate<boolean>(`window.__s23ClickText('button', '批准执行|本次同意')`), Boolean, '点击批准');
         await until(() => approvalStatus(approval1Id), (value) => value === 'approved', '审批真实落库');
         await until(() => evaluate<boolean>(`Boolean(document.querySelector('article[aria-label="历史审批（只读）"]'))`),
           Boolean, '只读历史审批卡');
         await clickBell();
         await waitInboxOpen();
+        await waitInboxRowRead(rowPattern('待回答', session1Title));
+        preSecondClickDialog = await evaluate<unknown>(
+          `({ rows: [...document.querySelectorAll('dialog[aria-label="需要你"] li')].map((li) => (li.textContent || '').replace(/\\s+/g, ' ').slice(0, 160)),` +
+          ` requests: window.__s23.requests.length, loading: (() => { const d = document.querySelector('dialog[aria-label="需要你"]');` +
+          ` const b = d && [...d.querySelectorAll('button')].find((x) => (x.textContent || '').trim() === '刷新'); return b ? b.disabled : null; })() })`);
         await clickInboxRow(rowPattern('待回答', session1Title));
         await waitText(question1.title, '提问原卡');
+        await waitVisitChainSettled(browserState, '收件箱行进入提问原卡访问链收尾');
         await chooseContinueOption();
         await until(() => evaluate<boolean>(`window.__s23ClickText('button', '提交回答')`), Boolean, '点击提交回答');
         await until(() => questionStatus(question1Id), (value) => value === 'answered', '提问真实落库');
@@ -2191,6 +2226,9 @@ async function main() {
         await until(() => evaluate<boolean>(`Boolean(document.querySelector('[aria-label="历史提问（只读）"]'))`),
           Boolean, '只读历史原卡重开');
         await delay(500);
+        // S22：普通路由/点击会话进入后先等合法访问链收尾，再以此刻为基线核对「只开铃铛/刷新」零新增 /visits*。
+        await waitVisitChainSettled(browserState, '只读原卡阶段访问链收尾');
+        const readonlyBellBaseline = (await browserState()).requests.length;
         // 切换前挂起一个旧服务真实 HTTP 回执（服务端 200 已返回，页面尚未来得及消费），供恢复换代后迟到对照。
         const oldReceiptHoldId = await evaluate<number>(
           `window.__s23HoldNext({ method: 'GET', path: '/api/v1/code/attention/counts', mode: 'after' })`);
@@ -2283,6 +2321,10 @@ async function main() {
         }
         await clickSession(targetSessionTitle);
         await waitText(targetApprovalCommand, '普通入口原卡命令');
+        // S22：恢复/回滚后重新登录再普通入口进入，触发合法访问链；收尾后核对恢复出的原卡未被访问结清。
+        await waitVisitChainSettled(browserState, '恢复后普通入口访问链收尾');
+        check(await approvalStatus(targetApprovalId) === 'pending' && await questionStatus(targetQuestionId) === 'pending',
+          '恢复后访问链标读不得结清审批/提问原卡');
         await until(() => evaluate<boolean>(`window.__s23ClickText('button', '批准执行|本次同意')`), Boolean, '普通入口批准');
         await until(() => approvalStatus(targetApprovalId), (value) => value === 'approved', '普通入口审批落库');
         await screenshot('ordinary-approval-decided');
@@ -2290,8 +2332,10 @@ async function main() {
         // 6) 精确原卡入口（收件箱直达 sourceId）打开恢复/回滚后的提问并真实回答。
         await clickBell();
         await waitInboxOpen();
+        await waitInboxFresh();
         await clickInboxRow(rowPattern('待回答', targetSessionTitle));
         await waitText(targetQuestionTitle, '精确入口提问原卡');
+        await waitVisitChainSettled(browserState, '恢复后精确原卡入口访问链收尾');
         await chooseContinueOption();
         await until(() => evaluate<boolean>(`window.__s23ClickText('button', '提交回答')`), Boolean, '精确入口提交回答');
         await until(() => questionStatus(targetQuestionId), (value) => value === 'answered', '精确入口提问落库');
@@ -2299,6 +2343,7 @@ async function main() {
         await evaluate(`window.__s23Phase('after-exact-answer')`);
 
         // 7) 普通同代 WS 重连：旧结清结果不复活，且重连期间零旧写/自动访问。
+        await waitVisitChainSettled(browserState, '同代重连观察窗前访问链收尾');
         const beforeReconnect = await browserState();
         const connectedBefore = beforeReconnect.wsFrames.filter((frame) => frame.type === 'ws.connected').length;
         await evaluate(`window.__s23Phase('same-generation-reconnect'); window.__s23.sockets[window.__s23.sockets.length - 1].close(4000, 's23-same-generation-reconnect')`);
@@ -2342,7 +2387,10 @@ async function main() {
           question: window.__s23InvokeOldHandler(${oldSocketIndex}, ${JSON.stringify(oldQuestionFrame)}),
         })`);
         check(injectedActive.approval && injectedActive.question && injectedOld.approval && injectedOld.question,
-          '迟到旧帧未实际注入浏览器');
+          `迟到旧帧未实际注入浏览器: ${JSON.stringify({ injectedActive, injectedOld, activeSocketIndex, oldSocketIndex,
+            socketCount: await evaluate<number>('window.__s23.sockets.length'),
+            sockets: await evaluate<unknown>('window.__s23.sockets.map((s) => ({ rs: s.readyState, hasHandler: typeof s.onmessage === "function" }))'),
+            oldHandlers: await evaluate<unknown>('Object.keys(window.__s23._oldHandlers || {}).map((k) => [k, typeof window.__s23._oldHandlers[k]])') })}`);
         await delay(500);
         const staleFrameText = await bodyText();
         check(!staleFrameText.includes('S23迟到旧帧审批') && !staleFrameText.includes('S23迟到旧帧提问'),
@@ -2368,6 +2416,8 @@ async function main() {
         const isOldReadPatch = (request: BrowserRequest) =>
           request.method === 'PATCH' && (request.path.endsWith('/code/attention/events') ||
             /\/code\/attention\/events\/[^/]+\/read$/.test(request.path));
+        const isLegacyBatchRead = (request: BrowserRequest) =>
+          request.method === 'PATCH' && request.path === '/api/v1/code/attention/events';
         const isVisitWrite = (request: BrowserRequest) =>
           (request.method === 'POST' && request.path.startsWith('/api/v1/code/attention/visits')) ||
           (request.method === 'PATCH' && request.path.endsWith('/visits/read'));
@@ -2376,17 +2426,27 @@ async function main() {
         const reconnectPhase = phaseRequests('same-generation-reconnect');
         const staleFramePhase = phaseRequests('stale-frames');
         const allRequests = stateFinal.requests;
+        // 全流程严格零旧批量 PATCH /events action=read；禁止阶段零任何 read 写与 /visits* 写。
+        check(!allRequests.some(isLegacyBatchRead), '整段流程出现旧批量 PATCH /events action=read');
         check(!readonlyPhase.some(isOldReadPatch), '只读原卡阶段出现旧 PATCH /events');
-        check(!readonlyPhase.some(isVisitWrite), '只读原卡阶段出现自动访问/批次写');
         check(!restorePhase.some(isOldReadPatch), '恢复重连期间出现旧 PATCH /events');
-        check(!restorePhase.some(isVisitWrite), '恢复重连期间出现自动访问/批次写');
         check(!reconnectPhase.some(isOldReadPatch), '同代重连期间出现旧 PATCH /events');
-        check(!reconnectPhase.some(isVisitWrite), '同代重连期间出现自动访问/批次写');
         check(!staleFramePhase.some(isOldReadPatch), '迟到旧帧观察窗出现旧 PATCH /events');
+        check(!restorePhase.some(isVisitWrite), '恢复重连期间出现自动访问/批次写');
+        check(!reconnectPhase.some(isVisitWrite), '同代重连期间出现自动访问/批次写');
         check(!staleFramePhase.some(isVisitWrite), '迟到旧帧观察窗出现自动访问/批次写');
-        check(!allRequests.some(isVisitWrite), '整段流程出现自动访问或批次写');
-        check((finalSnapshot.visits as { visits?: number; batches?: number } | undefined)?.visits === 0 &&
-          (finalSnapshot.visits as { batches?: number } | undefined)?.batches === 0, '数据库存在访问或批次写记录');
+        // 只开铃铛/收件箱刷新（只读原卡阶段后半段）以点击铃铛前为基线：零新增 /visits* 请求。
+        const readonlyBellTail = allRequests.slice(readonlyBellBaseline, stateFinal.phaseMarks['before-restore'] ?? allRequests.length);
+        check(!readonlyBellTail.some(isVisitPathOf),
+          `只开铃铛/收件箱刷新出现新增 /visits* 请求: ${JSON.stringify(visitRequestSummaryOf(readonlyBellTail))}`);
+        // S22：主人有效进入（收件箱行/普通会话入口/恢复后重新登录）触发的访问链按真实网络与数据库核对。
+        const scenarioVisitAudit = await loadVisitAudit(bundle!.dbContext);
+        const scenarioVisitSummary = assertS22VisitAudit({
+          label: `${label}-scenario`, requests: allRequests, audit: scenarioVisitAudit,
+          allowedSessionIds: [sessionId, targetSessionId], expectVisits: true,
+        });
+        check((finalSnapshot.visits as { visits?: number } | undefined)?.visits === scenarioVisitAudit.visits.length,
+          `数据库访问计数与审计不一致: ${JSON.stringify(finalSnapshot.visits)}`);
         check(stateFinal.marker === marker && stateFinal.loadedAt === noReload.loadedAt, '恢复过程中页面发生重载');
         const ordinaryApproval = phaseRequests('after-login').some((request) => request.method === 'GET' &&
           request.path === '/api/v1/code/approvals' && request.search.includes(`sessionId=${targetSessionId}`) &&
@@ -2459,12 +2519,21 @@ async function main() {
           },
           assertions: {
             zeroOldReadPatchInReadonlyPhase: true,
-            zeroAutoVisitOrBatchWrites: true,
+            zeroVisitWritesInForbiddenPhases: true,
+            s22ValidEntryVisitAudit: scenarioVisitSummary,
             ordinaryAndExactEntriesOpened: true,
             sameGenerationReconnectFrame: reconnectConnected,
             staleFramesDidNotResurrect: true,
           },
         };
+      } catch (error) {
+        try {
+          const audit = await loadVisitAudit(bundle!.dbContext);
+          await writeFile(path.join(evidenceDir, `${label}-failure-db.json`), JSON.stringify({
+            message: error instanceof Error ? error.message : String(error), audit, preSecondClickDialog,
+          }, null, 2), 'utf8');
+        } catch { /* 诊断落盘失败不掩盖原始错误 */ }
+        throw error;
       } finally {
         if (targetId && browserContextId && protocol) {
           await protocol.send('Target.closeTarget', { targetId }).catch(() => undefined);
@@ -2714,6 +2783,15 @@ async function main() {
         () => page.evaluate<boolean>(`window.__s23ClickInboxRow(${JSON.stringify(pattern)})`), Boolean, `点击收件箱行 ${pattern}`);
       const waitInboxOpen = () => until(() => page.evaluate<boolean>(
         `Boolean(document.querySelector('dialog[aria-label="需要你"]'))`), Boolean, '收件箱打开');
+      const waitInboxFresh = () => until(() => page.evaluate<boolean>(
+        `(() => { const d = document.querySelector('dialog[aria-label="需要你"]'); if (!d) return false;` +
+        ` const b = [...d.querySelectorAll('button')].find((x) => (x.textContent || '').trim() === '刷新');` +
+        ` return Boolean(b && !b.disabled); })()`), Boolean, '收件箱刷新完成');
+      const waitInboxRowRead = (pattern: string) => until(() => page.evaluate<boolean>(
+        `(() => { const d = document.querySelector('dialog[aria-label="需要你"]'); if (!d) return false;` +
+        ` const r = new RegExp(${JSON.stringify(pattern)});` +
+        ` return [...d.querySelectorAll('li')].some((li) => r.test(li.textContent || '') && (li.textContent || '').includes('已读 · 仍待处理')); })()`),
+      Boolean, `收件箱行显示已读 ${pattern}`);
       const waitText = (text: string, label = text) => until(() => page.bodyText(), (value) => value.includes(text), label);
       const waitMain = () => until(() => page.evaluate<boolean>(
         `Boolean(document.querySelector('button[aria-label^="打开「需要你」"]'))`), Boolean, '页面主界面就绪', 30_000);
@@ -2756,7 +2834,223 @@ async function main() {
         }
         throw new Error('继续选项点击后未选中');
       };
-      return { clickBell, clickInboxRow, waitInboxOpen, waitText, waitMain, waitLoginForm, clickSession, chooseContinueOption };
+      return { clickBell, clickInboxRow, waitInboxOpen, waitInboxFresh, waitInboxRowRead, waitText, waitMain, waitLoginForm, clickSession, chooseContinueOption };
+    };
+
+    // S22：主人有效进入（收件箱行/普通会话入口/恢复后重新登录）会触发合法访问链；以下辅助按真实网络与数据库核对。
+    type S22VisitRow = {
+      visit_id: string; entry_id: string; entry_seq: string; session_id: string; data_epoch: string;
+      lower_revision: string; upper_revision: string; has_lower_watermark: boolean; queue_state: string;
+      sealed_at: string | null; closed_at: string | null; candidate_digest: string; candidate_count: number;
+      candidate_chunk_count: number; k_received_chunks: number; selected_ids: unknown; sid: string;
+    };
+    type S22BatchRow = {
+      visit_id: string; batch_no: number; state: string;
+      result_summary: { perItemResult?: Array<{ kind: string; sourceId?: string | null; sourceEventId: string; outcome: string; changed: boolean }> } | null;
+    };
+    type S22EventRow = {
+      id: string; kind: string; source_id: string | null; code_session_id: string; born_revision: string | null;
+      eligibility_from_revision: string | null; eligibility_changed_revision: string | null;
+      read_at: string | null; ignored_at: string | null; settled_at: string | null;
+    };
+    type S22VisitAudit = { visits: S22VisitRow[]; batches: S22BatchRow[]; events: S22EventRow[] };
+    type DbQueryLike = { query: <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]> };
+    const loadVisitAudit = async (bundle: DbQueryLike): Promise<S22VisitAudit> => ({
+      visits: await bundle.query<S22VisitRow>(
+        `SELECT visit_id::text AS visit_id, entry_id::text AS entry_id, entry_seq::text AS entry_seq,
+                session_id::text AS session_id, data_epoch::text AS data_epoch,
+                lower_revision::text AS lower_revision, upper_revision::text AS upper_revision,
+                has_lower_watermark, queue_state, sealed_at::text AS sealed_at, closed_at::text AS closed_at,
+                candidate_digest, candidate_count, candidate_chunk_count, k_received_chunks, selected_ids, sid
+           FROM code_attention_visits ORDER BY created_at, visit_id`),
+      batches: await bundle.query<S22BatchRow>(
+        `SELECT visit_id::text AS visit_id, batch_no, state, result_summary
+           FROM code_attention_visit_batches ORDER BY visit_id, batch_no`),
+      events: await bundle.query<S22EventRow>(
+        `SELECT id::text AS id, kind::text AS kind, source_id::text AS source_id, code_session_id::text AS code_session_id,
+                born_revision::text AS born_revision, eligibility_from_revision::text AS eligibility_from_revision,
+                eligibility_changed_revision::text AS eligibility_changed_revision,
+                read_at::text AS read_at, ignored_at::text AS ignored_at, settled_at::text AS settled_at
+           FROM code_attention_events ORDER BY occurred_at, id`),
+    });
+    const visitDbStateOf = async (bundle: DbQueryLike) => (await bundle.query<{
+      visits: number; batches: number; chunks: number; items: number; candidates: number; historyRefs: number;
+    }>(`SELECT (SELECT COUNT(*)::int FROM code_attention_visits) AS visits,
+               (SELECT COUNT(*)::int FROM code_attention_visit_batches) AS batches,
+               (SELECT COUNT(*)::int FROM code_attention_visit_k_chunks) AS chunks,
+               (SELECT COUNT(*)::int FROM code_attention_visit_k_items) AS items,
+               (SELECT COUNT(*)::int FROM code_attention_visit_candidates) AS candidates,
+               (SELECT COUNT(*)::int FROM code_attention_visit_history_refs) AS "historyRefs"`))[0]!;
+    // 双服务场景的请求路径带 /svc-a、/svc-b 代理前缀，核对访问路径前先归一到真实 API 路径。
+    const normalizeAttentionRequestPath = (value: string) => value.replace(/^\/svc-[ab](?=\/)/, '');
+    const isVisitPathOf = (request: { path: string }) =>
+      normalizeAttentionRequestPath(request.path).startsWith('/api/v1/code/attention/visits');
+    const visitRequestSummaryOf = (requests: BrowserRequest[]) => requests.filter((item) => isVisitPathOf(item))
+      .map((item) => ({ method: item.method, path: item.path, status: item.status, error: item.error === true }));
+    const isUuidText = (value: unknown): value is string =>
+      typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+    const isHexDigestText = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+    const isDottedDecimalText = (value: unknown): value is string =>
+      typeof value === 'string' && /^(0|[1-9]\d{0,24})$/.test(value);
+    /** 等待最近一次有效进入触发的访问链收尾：无在途 /visits*，最后一条为 close 200。 */
+    const waitVisitChainSettled = (
+      readState: () => Promise<BrowserState>, label: string, timeout = 25_000,
+    ) => until(async () => {
+      const state = await readState();
+      const visits = state.requests.filter((item) => isVisitPathOf(item));
+      const last = visits[visits.length - 1];
+      return visits.some((item) => item.method === 'POST' &&
+          normalizeAttentionRequestPath(item.path) === '/api/v1/code/attention/visits') &&
+        visits.every((item) => item.status !== null || item.error === true) &&
+        Boolean(last && last.method === 'POST' &&
+          normalizeAttentionRequestPath(last.path) === '/api/v1/code/attention/visits/close' && last.status === 200);
+    }, Boolean, label, timeout);
+    const parseVisitBody = (request: BrowserRequest): Record<string, unknown> => {
+      try { return JSON.parse(request.bodyText ?? '{}') as Record<string, unknown>; } catch { return {}; }
+    };
+    /** 按 §4 S22 第 5～7 条核对主人有效进入触发的 S20 访问链：登记证据、K 分块封存、批次归属与逐项结果。 */
+    const assertS22VisitAudit = (options: {
+      label: string; requests: BrowserRequest[]; audit: S22VisitAudit;
+      allowedSessionIds: string[]; expectVisits: boolean;
+    }) => {
+      const { label, requests, audit } = options;
+      const visitRequests = requests.filter((item) => isVisitPathOf(item));
+      const creates = visitRequests.filter((item) => item.method === 'POST' &&
+        normalizeAttentionRequestPath(item.path) === '/api/v1/code/attention/visits');
+      const createBodies = creates.map((request) => ({ request, body: parseVisitBody(request) }));
+      for (const { request, body } of createBodies) {
+        check(body && typeof body === 'object', `${label}: 访问登记缺少正文`);
+        check(isUuidText(body.entryId) && isDottedDecimalText(body.entrySeq) && body.entrySeq !== '0',
+          `${label}: 访问登记 entryId/entrySeq 非法: ${JSON.stringify({ entryId: body.entryId, entrySeq: body.entrySeq })}`);
+        check(options.allowedSessionIds.includes(String(body.sessionId)),
+          `${label}: 访问会话不在预期范围: ${String(body.sessionId)}`);
+        check(isUuidText(body.dataEpoch), `${label}: 访问登记 dataEpoch 非法`);
+        check(typeof body.intake === 'string' && body.intake.length >= 32 && body.intake.length <= 4096,
+          `${label}: 访问登记未携带有效 intake`);
+        check(isDottedDecimalText(body.lowerWatermark), `${label}: 访问登记 lowerWatermark 非法`);
+        check(typeof body.watermarkSignature === 'string' && body.watermarkSignature.length >= 16 &&
+          body.watermarkSignature.length <= 4096 && typeof body.watermarkSnapshotAt === 'string' &&
+          body.watermarkSnapshotAt.length >= 20 && typeof body.watermarkValidUntil === 'string' &&
+          body.watermarkValidUntil.length >= 20, `${label}: 访问登记未携带点击前冻结的签名 watermark`);
+        check(isHexDigestText(body.candidateDigest) && Number.isInteger(body.candidateCount) &&
+          (body.candidateCount as number) >= 0 && Number.isInteger(body.candidateChunkCount) &&
+          (body.candidateChunkCount as number) >= 0 && Array.isArray(body.selectedIds),
+        `${label}: 访问登记候选清单字段非法`);
+        if (request.status !== null) check(request.status === 200,
+          `${label}: 访问登记非 200: ${request.status} ${JSON.stringify({
+            at: request.at, entryId: body.entryId, entrySeq: body.entrySeq, sessionId: body.sessionId,
+            lowerWatermark: body.lowerWatermark, candidateCount: body.candidateCount,
+            candidateChunkCount: body.candidateChunkCount, selectedCount: Array.isArray(body.selectedIds) ? body.selectedIds.length : null,
+            requests: visitRequestSummaryOf(requests),
+          })}`);
+      }
+      const visitById = new Map(audit.visits.map((row) => [row.visit_id, row]));
+      for (const row of audit.visits) {
+        const matched = createBodies.find(({ body }) => body.entryId === row.entry_id &&
+          String(body.entrySeq) === row.entry_seq);
+        check(Boolean(matched), `${label}: 库内访问缺少对应登记请求: ${JSON.stringify({ visit: row.visit_id, entry: row.entry_id })}`);
+        const body = matched!.body;
+        check(row.session_id === body.sessionId && row.data_epoch === body.dataEpoch,
+          `${label}: 访问会话/数据代与登记不一致: ${JSON.stringify({ row, body: { sessionId: body.sessionId, dataEpoch: body.dataEpoch } })}`);
+        check(row.has_lower_watermark === true && row.lower_revision === body.lowerWatermark,
+          `${label}: 访问未原样落地点击前签名水位: ${JSON.stringify({ lower: row.lower_revision, body: body.lowerWatermark })}`);
+        check(BigInt(row.upper_revision) >= BigInt(row.lower_revision), `${label}: 访问 U 小于 L`);
+        check(row.candidate_digest === body.candidateDigest && row.candidate_count === body.candidateCount &&
+          row.candidate_chunk_count === body.candidateChunkCount, `${label}: 访问候选清单与登记不一致: ${JSON.stringify({
+            row: { d: row.candidate_digest, c: row.candidate_count, ch: row.candidate_chunk_count },
+            body: { d: body.candidateDigest, c: body.candidateCount, ch: body.candidateChunkCount },
+          })}`);
+        const chunks = visitRequests.filter((item) => item.method === 'POST' && item.path.endsWith('/visits/k-chunks') &&
+          parseVisitBody(item).visitId === row.visit_id);
+        if (row.candidate_chunk_count > 0) {
+          check(chunks.length === row.candidate_chunk_count,
+            `${label}: K 分块数量不完整: ${JSON.stringify({ need: row.candidate_chunk_count, got: chunks.length, visit: row.visit_id })}`);
+          const chunkNos: number[] = [];
+          let rowSum = 0;
+          for (const chunk of chunks) {
+            check(chunk.status === 200, `${label}: K 分块提交未成功: ${chunk.status}`);
+            const chunkBody = parseVisitBody(chunk) as {
+              chunkNo?: number; pageProof?: string; digest?: string; rowCount?: number; ordinalStart?: number;
+              items?: Array<{ kind?: string; sourceId?: string | null; sourceEventId?: string; ordinal?: number }>;
+            };
+            check(typeof chunkBody.pageProof === 'string' && chunkBody.pageProof.length > 0,
+              `${label}: K 分块缺少已显示页原始凭证`);
+            check(isHexDigestText(chunkBody.digest), `${label}: K 分块摘要非法`);
+            check(Array.isArray(chunkBody.items) && chunkBody.items.length === chunkBody.rowCount &&
+              (chunkBody.rowCount ?? 0) > 0 && chunkBody.ordinalStart === chunkBody.items[0]!.ordinal,
+            `${label}: K 分块行数/起始序号不一致: ${JSON.stringify({ rowCount: chunkBody.rowCount, start: chunkBody.ordinalStart, items: chunkBody.items?.length })}`);
+            check(chunkBody.items!.every((item, index) => typeof item.sourceEventId === 'string' &&
+              item.ordinal === (chunkBody.ordinalStart ?? 0) + index && typeof item.kind === 'string' &&
+              (item.sourceId === null || typeof item.sourceId === 'string')),
+            `${label}: K 分块行最小身份非法`);
+            chunkNos.push(Number(chunkBody.chunkNo));
+            rowSum += Number(chunkBody.rowCount);
+          }
+          check(JSON.stringify([...new Set(chunkNos)].sort((a, b) => a - b)) ===
+            JSON.stringify(Array.from({ length: row.candidate_chunk_count }, (_, index) => index + 1)),
+          `${label}: K 分块编号不连续: ${JSON.stringify(chunkNos)}`);
+          check(rowSum === row.candidate_count,
+            `${label}: K 分块行数合计与候选数不一致: ${JSON.stringify({ rowSum, count: row.candidate_count })}`);
+          check(row.sealed_at !== null && row.k_received_chunks === row.candidate_chunk_count,
+            `${label}: 候选分块未完成封存: ${JSON.stringify({ sealed: row.sealed_at, received: row.k_received_chunks, need: row.candidate_chunk_count })}`);
+        } else {
+          check(chunks.length === 0, `${label}: 空候选访问不应提交 K 分块`);
+          check(row.sealed_at !== null, `${label}: 空候选访问未封存: ${JSON.stringify({ visit: row.visit_id, state: row.queue_state })}`);
+        }
+        const batchRows = audit.batches.filter((batch) => batch.visit_id === row.visit_id);
+        const accepts = visitRequests.filter((item) => item.method === 'POST' &&
+          item.path.endsWith('/visits/batches/accept') && parseVisitBody(item).visitId === row.visit_id);
+        const reads = visitRequests.filter((item) => item.method === 'PATCH' &&
+          item.path.endsWith('/visits/read') && parseVisitBody(item).visitId === row.visit_id);
+        const committedRows = batchRows.filter((batch) => batch.state === 'committed');
+        const committedAccepts = accepts.filter((item) => committedRows.some((batch) => batch.batch_no === Number(parseVisitBody(item).batchNo)));
+        const committedReads = reads.filter((item) => committedRows.some((batch) => batch.batch_no === Number(parseVisitBody(item).batchNo)));
+        const visitRequestOk = (item: BrowserRequest) => item.status === 200 || (item.status === null && item.error === true);
+        check(accepts.length <= batchRows.length &&
+          committedAccepts.length === committedRows.length && committedReads.length === committedRows.length &&
+          accepts.every(visitRequestOk) && reads.every(visitRequestOk) &&
+          committedAccepts.every((item) => item.status === 200) && committedReads.every((item) => item.status === 200),
+        `${label}: 批次接纳/提交与访问归属不符: ${JSON.stringify({
+          visit: row.visit_id, batches: batchRows.length, states: batchRows.map((batch) => batch.state),
+          accepts: accepts.length, reads: reads.length,
+        })}`);
+        for (const batch of batchRows.filter((item) => item.state !== 'committed')) {
+          check(batch.result_summary === null || batch.result_summary === undefined,
+            `${label}: 未提交批次不应携带提交结果: ${JSON.stringify({ visit: row.visit_id, batch: batch.batch_no, state: batch.state })}`);
+        }
+      }
+      const changedIds = new Set<string>();
+      for (const batch of audit.batches) {
+        const row = visitById.get(batch.visit_id);
+        check(Boolean(row), `${label}: 批次不属于已登记访问 ${batch.visit_id}`);
+        if (batch.state !== 'committed') continue;
+        for (const item of batch.result_summary?.perItemResult ?? []) {
+          const event = audit.events.find((row) => row.id === item.sourceEventId);
+          check(Boolean(event), `${label}: 批次结果引用未知事项 ${item.sourceEventId}`);
+          if (item.changed) {
+            check(item.outcome === 'eligible', `${label}: 非 eligible 事项被标读: ${JSON.stringify(item)}`);
+            check(event!.born_revision !== null && BigInt(event!.born_revision) <= BigInt(row!.lower_revision),
+              `${label}: 被标读事项不是点击前已证旧项: ${JSON.stringify({ event: event!.id, born: event!.born_revision, lower: row!.lower_revision })}`);
+            check(event!.read_at !== null, `${label}: 已标读事项在库中仍为未读 ${event!.id}`);
+            changedIds.add(item.sourceEventId);
+          } else {
+            check(item.outcome !== 'eligible', `${label}: eligible 事项未落读态: ${JSON.stringify(item)}`);
+          }
+        }
+      }
+      for (const event of audit.events) {
+        if (event.read_at !== null) {
+          check(changedIds.has(event.id), `${label}: 出现未经 eligible 批次标读的已读事项 ${event.id}`);
+        } else if (event.ignored_at === null) {
+          check(!changedIds.has(event.id), `${label}: eligible 已标读事项在库中仍为未读 ${event.id}`);
+        }
+      }
+      if (options.expectVisits) check(audit.visits.length >= 1, `${label}: 未观察到任何合法访问`);
+      return {
+        visits: audit.visits.length, changedIds: [...changedIds].sort(),
+        visitIds: audit.visits.map((row) => row.visit_id),
+        calls: visitRequestSummaryOf(requests).map((item) => `${item.method} ${item.path} ${item.status}`),
+      };
     };
 
     const runPreflightScenario = async () => {
@@ -2767,6 +3061,7 @@ async function main() {
       let vite: ViteDevServer | undefined;
       let browserContextId: string | undefined;
       let page: OpenedPage | undefined;
+      let preClickDialog: unknown = null;
       try {
         kit = await startHubKit({
           label: 'preflight', projectPath, sessionTitle: 'S23预检拒绝会话', messageText: 'S23 预检拒绝验证',
@@ -2831,12 +3126,18 @@ async function main() {
         // 先在页面真实结清同 UUID 审批与提问。
         await ui.clickBell();
         await ui.waitInboxOpen();
+        await ui.waitInboxFresh();
         await ui.clickInboxRow(rowPattern('待审批', 'S23预检拒绝会话'));
         await ui.waitText(commandText, '预检审批原卡');
+        await waitVisitChainSettled(() => page!.browserState(), '预检审批原卡访问链收尾');
         await until(() => page!.evaluate<boolean>(`window.__s23ClickText('button', '批准执行|本次同意')`), Boolean, '预检点击批准');
         await until(() => approvalStatus(approvalId), (value) => value === 'approved', '预检审批真实落库');
         await ui.clickBell();
         await ui.waitInboxOpen();
+        await ui.waitInboxRowRead(rowPattern('待回答', 'S23预检拒绝会话'));
+        preClickDialog = await page.evaluate<unknown>(
+          `({ rows: [...document.querySelectorAll('dialog[aria-label="需要你"] li')].map((li) => (li.textContent || '').replace(/\\s+/g, ' ').slice(0, 160)),` +
+          ` requests: window.__s23.requests.length })`);
         await ui.clickInboxRow(rowPattern('待回答', 'S23预检拒绝会话'));
         await ui.waitText(questionTitle, '预检提问原卡');
         await ui.chooseContinueOption();
@@ -2883,6 +3184,10 @@ async function main() {
         const actionAbsentBefore = await page.evaluate<boolean>(
           `![...document.querySelectorAll('button')].some((b) => /批准执行|本次同意|提交回答/.test(b.textContent || ''))`);
         check(actionAbsentBefore, '预检拒绝后已结清原卡出现操作入口');
+        // S22：收件箱行/普通会话入口的合法访问链先收尾，再以此刻访问库与请求位置为禁止观察窗基线。
+        await waitVisitChainSettled(() => page!.browserState(), '预检观察前合法访问链收尾');
+        const beforeObsVisitState = await visitDbStateOf(kit.bundle.dbContext);
+        const beforeObsRequestCount = (await page!.browserState()).requests.length;
         await page.evaluate(`window.__s23Phase('preflight-observation')`);
         const beforeObs = await page.browserState();
         const connectedBefore = beforeObs.wsFrames.filter((frame) => frame.type === 'ws.connected').length;
@@ -2932,8 +3237,20 @@ async function main() {
           (request.method === 'PATCH' && request.path.endsWith('/visits/read'));
         check(!obsRequests.some(isOldReadPatch), '预检拒绝观察窗出现旧 PATCH /events');
         check(!obsRequests.some(isVisitWrite), '预检拒绝观察窗出现自动访问/批次写');
-        check((finalSnapshot.visits as { visits?: number; batches?: number } | undefined)?.visits === 0 &&
-          (finalSnapshot.visits as { batches?: number } | undefined)?.batches === 0, '预检拒绝后出现访问/批次写');
+        check(!obsRequests.some(isVisitPathOf), '预检拒绝观察窗出现 /visits* 请求: ' + JSON.stringify(visitRequestSummaryOf(obsRequests)));
+        // 禁止观察窗以收尾基线比较：零新增访问/批次/临时引用，且整段流程严格零旧批量 read。
+        const afterObsVisitState = await visitDbStateOf(kit.bundle.dbContext);
+        check(JSON.stringify(afterObsVisitState) === JSON.stringify(beforeObsVisitState),
+          `预检拒绝观察窗新增了访问/批次/临时引用: ${JSON.stringify({ before: beforeObsVisitState, after: afterObsVisitState })}`);
+        check(!afterObs.requests.some((request) => request.method === 'PATCH' &&
+          request.path === '/api/v1/code/attention/events'), '预检拒绝流程出现旧批量 PATCH /events action=read');
+        const preflightVisitAudit = await loadVisitAudit(kit.bundle.dbContext);
+        const preflightVisitSummary = assertS22VisitAudit({
+          label: 'preflight', requests: afterObs.requests.slice(0, beforeObsRequestCount), audit: preflightVisitAudit,
+          allowedSessionIds: [kit.sessionId], expectVisits: true,
+        });
+        check((finalSnapshot.visits as { visits?: number } | undefined)?.visits === preflightVisitAudit.visits.length,
+          `预检流程访问计数与审计不一致: ${JSON.stringify(finalSnapshot.visits)}`);
         const approvalsFinal = finalSnapshot.approvals as Array<{ id: string; status: string }>;
         const questionsFinal = finalSnapshot.questions as Array<{ id: string; status: string }>;
         check(approvalsFinal.find((item) => item.id === approvalId)?.status === 'approved', '预检拒绝后审批状态改变');
@@ -2980,8 +3297,17 @@ async function main() {
             settledReadonlyKept: true,
             staleFramesDidNotResurrect: true,
             zeroBusinessWrites: true,
+            s22ValidEntryVisitAudit: preflightVisitSummary,
           },
         };
+      } catch (error) {
+        try {
+          const audit = await loadVisitAudit(kit!.bundle.dbContext);
+          await writeFile(path.join(evidenceDir, 'restore-preflight-failure-db.json'), JSON.stringify({
+            message: error instanceof Error ? error.message : String(error), audit, preClickDialog,
+          }, null, 2), 'utf8');
+        } catch { /* 诊断落盘失败不掩盖原始错误 */ }
+        throw error;
       } finally {
         if (page && browserContextId && protocol) {
           await protocol.send('Target.closeTarget', { targetId: page.targetId }).catch(() => undefined);
@@ -3053,8 +3379,15 @@ async function main() {
 
         await ui.clickBell();
         await ui.waitInboxOpen();
+        await ui.waitInboxFresh();
         await ui.clickInboxRow(rowPattern('待审批', 'S23无权会话'));
         await ui.waitText(commandText, '无权审批原卡');
+        // S22：主人有效点击收件箱行进入活动审批原卡触发合法访问链；先收尾并确认未结清原卡，再进入撤权/家人禁止流程。
+        await waitVisitChainSettled(() => page!.browserState(), '无权流程前序合法访问链收尾');
+        check(await approvalStatus(approvalId) === 'pending' && await questionStatus(questionId) === 'pending',
+          '合法访问标读不得结清审批/提问原卡');
+        const revokeVisitBaseline = await visitDbStateOf(kit.bundle.dbContext);
+        const revokeRequestBaseline = (await page!.browserState()).requests.length;
         const oldSocketIndex = await page.evaluate<number>('window.__s23.sockets.length - 1');
         const oldHandlerCaptured = await page.evaluate<boolean>(`window.__s23CaptureOldHandler(${oldSocketIndex})`);
         check(oldHandlerCaptured, '未捕获旧 WS 回调');
@@ -3136,9 +3469,19 @@ async function main() {
         check(!finalText.includes(commandText) && !finalText.includes(questionTitle), '403 后旧内容回流无权身份页面');
         check(await approvalStatus(approvalId) === 'pending' && await questionStatus(questionId) === 'pending',
           '无权流程改动了原卡状态');
-        check((finalSnapshot.visits as { visits?: number; batches?: number } | undefined)?.visits === 0 &&
-          (finalSnapshot.visits as { batches?: number } | undefined)?.batches === 0, '无权流程出现访问/批次写');
+        // S22：撤权与家人流程以合法访问收尾基线为比较：零新增访问/批次/临时引用与零新增 /visits* 请求。
+        const afterRevokeVisitState = await visitDbStateOf(kit.bundle.dbContext);
+        check(JSON.stringify(afterRevokeVisitState) === JSON.stringify(revokeVisitBaseline),
+          `撤权/家人流程新增了访问/批次/临时引用: ${JSON.stringify({ baseline: revokeVisitBaseline, now: afterRevokeVisitState })}`);
         const finalState = await page.browserState();
+        const afterRevokeRequests = finalState.requests.slice(revokeRequestBaseline);
+        check(!afterRevokeRequests.some(isVisitPathOf),
+          `撤权/家人流程出现 /visits* 请求: ${JSON.stringify(visitRequestSummaryOf(afterRevokeRequests))}`);
+        const unauthorizedVisitAudit = await loadVisitAudit(kit.bundle.dbContext);
+        const unauthorizedVisitSummary = assertS22VisitAudit({
+          label: 'unauthorized', requests: finalState.requests.slice(0, revokeRequestBaseline),
+          audit: unauthorizedVisitAudit, allowedSessionIds: [kit.sessionId], expectVisits: true,
+        });
         const noReload = await page.evaluate<{ marker: string; loadedAt: number }>(
           '({ marker: window.__s23.marker, loadedAt: window.__s23.loadedAt })');
         check(noReload.marker === marker, '无权流程页面发生刷新');
@@ -3188,7 +3531,8 @@ async function main() {
             real401OnRelease: true,
             real403ForFamily: true,
             zeroOldContentOrCounts: true,
-            zeroWritesAndVisits: true,
+            zeroNewVisitsAfterRevoke: true,
+            s22ValidEntryVisitAudit: unauthorizedVisitSummary,
           },
         };
       } finally {
@@ -3202,6 +3546,7 @@ async function main() {
     };
 
     const runDualServiceScenario = async () => {
+      let preBClickDialog: unknown = null;
       const projectPathA = path.join(tempRoot, 'dual-project-a');
       const projectPathB = path.join(tempRoot, 'dual-project-b');
       await mkdir(projectPathA, { recursive: true });
@@ -3277,8 +3622,12 @@ async function main() {
         // 在服务 A 真实结清审批，留下同 UUID 旧结清记忆。
         await ui1.clickBell();
         await ui1.waitInboxOpen();
+        await ui1.waitInboxFresh();
         await ui1.clickInboxRow(rowPattern('待审批', 'S23 A服务会话'));
         await ui1.waitText(aCommand, 'A服务审批原卡');
+        // S22：服务 A 有效点击收件箱行触发合法访问链；先收尾并以此刻为基线核对切服后 A 服务零新增访问。
+        await waitVisitChainSettled(() => tab1!.browserState(), 'A服务审批原卡访问链收尾');
+        const aVisitBaseline = await visitDbStateOf(kitA.bundle.dbContext);
         await until(() => tab1!.evaluate<boolean>(`window.__s23ClickText('button', '批准执行|本次同意')`), Boolean, 'A服务点击批准');
         await until(async () => (await kitA!.bundle.dbContext.query<{ status: string }>(
           'SELECT status::text AS status FROM code_approvals WHERE id = $1::uuid', [aApprovalId]))[0]?.status === 'approved',
@@ -3423,6 +3772,8 @@ async function main() {
           'B确认后A服务内容回流');
 
         // 新服务合法待办与实时事件正常呈现。
+        // S22：B 登录后的默认会话自动访问先收尾，再打开收件箱，确保首屏来自提交后的新版本（避免点击落在提交前的旧页数据上）。
+        await waitVisitChainSettled(() => tab1!.browserState(), 'B服务登录后自动访问链收尾');
         await ui1.clickBell();
         await ui1.waitInboxOpen();
         await until(() => tab1!.evaluate<boolean>(
@@ -3437,16 +3788,27 @@ async function main() {
         await tab1.screenshot('dual-B-confirmed.png');
 
         // 处理 B 的普通审批与精确提问，验证写只落到当前归属 B。
+        preBClickDialog = await tab1.evaluate<unknown>(
+          `({ rows: [...document.querySelectorAll('dialog[aria-label="需要你"] li')].map((li) => (li.textContent || '').replace(/\\s+/g, ' ').slice(0, 160)),` +
+          ` requests: window.__s23.requests.length, loading: (() => { const d = document.querySelector('dialog[aria-label="需要你"]');` +
+          ` const b = d && [...d.querySelectorAll('button')].find((x) => (x.textContent || '').trim() === '刷新'); return b ? b.disabled : null; })() })`);
         await ui1.clickInboxRow(rowPattern('待审批', 'S23 B服务会话'));
         await ui1.waitText(bCommand, 'B普通入口审批命令');
+        // S22：服务 B 有效点击收件箱行触发合法访问链；先收尾并核对未结清审批原卡。
+        await waitVisitChainSettled(() => tab1!.browserState(), 'B服务普通入口审批原卡访问链收尾');
+        check((await kitB!.bundle.dbContext.query<{ status: string }>(
+          'SELECT status::text AS status FROM code_approvals WHERE id = $1::uuid', [bApprovalId]))[0]?.status === 'pending',
+        'B服务合法访问标读不得结清审批原卡');
         await until(() => tab1!.evaluate<boolean>(`window.__s23ClickText('button', '批准执行|本次同意')`), Boolean, 'B普通入口批准');
         await until(async () => (await kitB!.bundle.dbContext.query<{ status: string }>(
           'SELECT status::text AS status FROM code_approvals WHERE id = $1::uuid', [bApprovalId]))[0]?.status === 'approved',
         Boolean, 'B审批真实落库');
         await ui1.clickBell();
         await ui1.waitInboxOpen();
+        await ui1.waitInboxFresh();
         await ui1.clickInboxRow(`^待回答`);
         await ui1.waitText(bQuestionTitle, 'B精确入口提问');
+        await waitVisitChainSettled(() => tab1!.browserState(), 'B服务精确入口提问原卡访问链收尾');
         await ui1.chooseContinueOption();
         await until(() => tab1!.evaluate<boolean>(`window.__s23ClickText('button', '提交回答')`), Boolean, 'B精确入口提交回答');
         await until(async () => (await kitB!.bundle.dbContext.query<{ status: string }>(
@@ -3469,6 +3831,8 @@ async function main() {
         Boolean, 'B实时事件提问真实落库');
         await tab1.screenshot('dual-B-live-event.png');
 
+        // S22：实时提问处理后再确认最近的访问链已收尾，再做最终基线与审计比较。
+        await waitVisitChainSettled(() => tab1!.browserState(), '双服务最终访问链收尾');
         const finalState = await tab1.browserState();
         const finalText = await tab1.bodyText();
         check(!finalText.includes(aCommand) && !finalText.includes('S23 A服务迟到审批'), '最终页面出现A服务内容');
@@ -3484,9 +3848,23 @@ async function main() {
         const lateAQuestionId = await kitA.questionIdFor(lateAQuestionReq);
         const snapA = await kitA.snapshotDb([aApprovalId, lateAApprovalId], [aQuestionId, lateAQuestionId], kitA.ownerId);
         const snapB = await kitB.snapshotDb([bApprovalId], [bQuestionId, bLiveQuestionId], kitB.ownerId);
-        check((snapB.visits as { visits?: number; batches?: number } | undefined)?.visits === 0 &&
-          (snapB.visits as { batches?: number } | undefined)?.batches === 0 &&
-          (snapA.visits as { visits?: number } | undefined)?.visits === 0, '双服务流程出现访问/批次写');
+        // S22：切到 B 后 A 服务以合法访问收尾基线比较零新增；B 服务合法进入的访问链按网络与数据库逐项审计。
+        const aVisitStateFinal = await visitDbStateOf(kitA.bundle.dbContext);
+        check(JSON.stringify(aVisitStateFinal) === JSON.stringify(aVisitBaseline),
+          `切到B服务后A服务访问库发生变化: ${JSON.stringify({ baseline: aVisitBaseline, now: aVisitStateFinal })}`);
+        const aVisitAudit = await loadVisitAudit(kitA.bundle.dbContext);
+        const aVisitSummary = assertS22VisitAudit({
+          label: 'dual-service-A', requests: finalState.requests.filter((request) => request.service === 'A'),
+          audit: aVisitAudit, allowedSessionIds: [kitA.sessionId], expectVisits: true,
+        });
+        const bVisitAudit = await loadVisitAudit(kitB.bundle.dbContext);
+        const bVisitSummary = assertS22VisitAudit({
+          label: 'dual-service-B', requests: finalState.requests.filter((request) => request.service === 'B'),
+          audit: bVisitAudit, allowedSessionIds: [kitB.sessionId], expectVisits: true,
+        });
+        check((snapA.visits as { visits?: number } | undefined)?.visits === aVisitAudit.visits.length &&
+          (snapB.visits as { visits?: number } | undefined)?.visits === bVisitAudit.visits.length,
+        `双服务流程访问计数与审计不一致: ${JSON.stringify({ snapA: snapA.visits, snapB: snapB.visits })}`);
         const noReload = await tab1.evaluate<{ marker: string; loadedAt: number }>(
           '({ marker: window.__s23.marker, loadedAt: window.__s23.loadedAt })');
         check(noReload.marker === marker, '双服务切换流程页面发生刷新');
@@ -3536,9 +3914,23 @@ async function main() {
             oldCredentialsNotSentToNewService: true,
             unreachableTargetSafe: true,
             newServiceConfirmedAndProcessed: true,
-            zeroAutoVisits: true,
+            zeroNewVisitsOnServiceAAfterSwitch: true,
+            s22ValidEntryVisitAuditA: aVisitSummary,
+            s22ValidEntryVisitAuditB: bVisitSummary,
           },
         };
+      } catch (error) {
+        try {
+          const tab1State = tab1 ? await tab1.browserState().catch(() => null) : null;
+          const auditA = kitA ? await loadVisitAudit(kitA.bundle.dbContext).catch(() => null) : null;
+          const auditB = kitB ? await loadVisitAudit(kitB.bundle.dbContext).catch(() => null) : null;
+          await writeFile(path.join(evidenceDir, 'dual-service-failure-db.json'), JSON.stringify({
+            message: error instanceof Error ? error.message : String(error), auditA, auditB, preBClickDialog,
+            tab1AttentionRequests: tab1State ? tab1State.requests.filter((r) => r.path.includes('/code/attention') || r.path.includes('/code/approvals') || r.path.includes('/code/sessions')).slice(-120) : null,
+            tab1PhaseMarks: tab1State ? tab1State.phaseMarks : null,
+          }, null, 2), 'utf8');
+        } catch { /* 诊断落盘失败不掩盖原始错误 */ }
+        throw error;
       } finally {
         if (protocol) {
           if (tab1) await protocol.send('Target.closeTarget', { targetId: tab1.targetId }).catch(() => undefined);
@@ -3971,6 +4363,18 @@ async function main() {
             legacySharedKeyIgnored: true,
           },
         };
+      } catch (error) {
+        try {
+          const tab1State = tab1 ? await tab1.browserState().catch(() => null) : null;
+          await writeFile(path.join(evidenceDir, 'timing-failure-db.json'), JSON.stringify({
+            message: error instanceof Error ? error.message : String(error),
+            serviceARequests: tab1State ? tab1State.requests.filter((r) => r.service === 'A')
+              .map((r, index) => ({ index, method: r.method, path: r.path, search: r.search, status: r.status, at: r.at })) : null,
+            phaseMarks: tab1State ? tab1State.phaseMarks : null,
+            finalText: tab1State ? (await tab1!.bodyText().catch(() => '')).slice(0, 600) : null,
+          }, null, 2), 'utf8');
+        } catch { /* 诊断落盘失败不掩盖原始错误 */ }
+        throw error;
       } finally {
         if (protocol) {
           if (tab1) await protocol.send('Target.closeTarget', { targetId: tab1.targetId }).catch(() => undefined);

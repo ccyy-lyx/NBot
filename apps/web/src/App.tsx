@@ -285,6 +285,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     subscribeWsState,
     setWsSyncing,
     wsConnectionState,
+    readClickWatermark,
   } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [pathname, setPathname] = useState<string>(
@@ -758,6 +759,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       ? 'new'
       : 'legacy',
     onObserveAttentionContext: observeAttentionContext,
+    getClickWatermark: readClickWatermark,
     subscribeWs, subscribeWsState, onDenied: onAttentionDenied, onSessionUnavailable: onAttentionSessionUnavailable,
   });
   const attentionPreparationRef = useRef(codeAttention.preparation);
@@ -2525,6 +2527,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
   );
 
   // 仅在 userId 真实变化（登出或切号）时清空全部用户态缓存；同账号静默续期/冷启动核验绝不误清草稿与流式回复
+  // S22：刷新回调经由 ref 调用——权限代/数据代采纳会改变队列身份与回调引用，不能因此误触发整页状态清空。
+  const refreshListsRef = useRef(refreshLists);
+  refreshListsRef.current = refreshLists;
+  const refreshCodeWorkspaceRef = useRef(refreshCodeWorkspace);
+  refreshCodeWorkspaceRef.current = refreshCodeWorkspace;
   useEffect(() => {
     setBots([]);
     setConversations([]);
@@ -2593,11 +2600,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
     if (!userId) {
       return;
     }
-    void refreshLists();
+    void refreshListsRef.current();
     if (isOwnerRole) {
-      void refreshCodeWorkspace();
+      void refreshCodeWorkspaceRef.current();
     }
-  }, [userId, isOwnerRole, refreshLists, refreshCodeWorkspace]);
+  }, [userId, isOwnerRole]);
 
   // S24：按阶段同步通知绑定——恢复中/等待权限代保留同登录映射、冻结版本与待消费点击；
   // 已确认绑定就绪后核对并只消费一次；已知身份/代际失配、退出、撤权、切服、换号与换代立即清退并中止旧任务。
@@ -4843,6 +4850,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
           const attentionWarning = (codeAttention.visitWarning && attentionVisit &&
             codeAttention.visitWarning.visitId === attentionVisit.id && codeAttention.visitWarning.sessionId === sid
             ? codeAttention.visitWarning.message : null) ?? attentionHistoryWarning;
+          // S22：仅呈现属于当前访问的同步状态；能力状态（自动暂停/旧 Hub/升级）按当前上下文展示。
+          const attentionSync = codeAttention.visitSync && attentionVisit &&
+            codeAttention.visitSync.visitId === attentionVisit.id && codeAttention.visitSync.sessionId === sid
+            ? codeAttention.visitSync : null;
+          const attentionCapability = codeAttention.capability;
 
           return wrapOwnerBanner(
             <CodeWorkbench
@@ -4866,12 +4878,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
               attentionTarget={attentionTarget}
               attentionVisit={attentionVisit}
               attentionWarning={attentionWarning}
+              attentionSync={attentionSync}
+              attentionCapability={attentionCapability}
               attentionHistoryStatus={attentionHistoryStatus}
-              // 新版身份任一已证时无条件停止向工作台传旧自动标读回调；仅全无新协议身份的历史夹具保留旧入口（S6 断言不迁移）。
-              // 通知点击进入的页面本片只做待处理导航，绝不触发旧自动标读或任何批次写。
-              onViewAttentionSession={attentionContext.sid || attentionContext.dataEpoch || attentionContext.permissionGeneration || notificationNavigationRef.current
-                ? undefined
-                : codeAttention.markSessionRead}
+              // S22：普通直进、收件箱直达、恢复后原卡、通知冷起与续期统一进入新版访问协议；
+              // 缺证（无可信水位）或非新版协议时由 Hook 内部直接返回，绝不回退旧 PATCH /events action=read。
+              onViewAttentionSession={codeAttention.markSessionRead}
               onOpenAttentionInbox={() => setCodeInboxOwner(user.id)}
               onRetryAttentionVisit={codeAttention.denied ? undefined : () => enterAttentionVisit(sid)}
               draftOpen={codeDraftOpen || !activeCodeSession}

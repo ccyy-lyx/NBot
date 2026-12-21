@@ -1,10 +1,20 @@
 /** 主人收件箱与同账号设备对账。所有页面、标读和写入都绑定当前账号及服务器版本。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ErrorCode, type CodeAttentionEventDto, type CodeAttentionGroupDto, type CodeAttentionListDto } from '@nbot/shared';
-import { ApiClientError, adoptPermissionGeneration, getApiBaseUrl, isCanonicalPermissionGeneration, type CodeAttentionSummary, type NBotApiClient } from '../lib/api';
+import {
+  attentionKCanonicalText, ErrorCode, type AttentionVisitKItem, type CodeAttentionEventDto,
+  type CodeAttentionGroupDto, type CodeAttentionListDto,
+} from '@nbot/shared';
+import {
+  ApiClientError, adoptPermissionGeneration, getApiBaseUrl, isCanonicalPermissionGeneration, sha256Hex,
+  type AttentionPageResult, type AttentionVisitBatchAccept, type AttentionVisitCapability, type AttentionVisitDto,
+  type AttentionVisitReadResult, type AttentionVisitStatus, type CodeAttentionSummary, type NBotApiClient,
+} from '../lib/api';
 import type { NotificationAttentionSnapshot } from '../lib/nativeBridge';
-import { readCodeAttentionChange, type WsListener, type WsStateListener } from '../lib/wsClient';
-import type { AttentionContextMetadata } from '../lib/wsClient';
+import {
+  readCodeAttentionChange,
+  type AttentionContextMetadata, type AttentionWatermarkEvidence, type AttentionWatermarkQuery,
+  type WsListener, type WsStateListener,
+} from '../lib/wsClient';
 
 const sections = ['pending', 'recent', 'ignored'] as const;
 export type AttentionSection = typeof sections[number];
@@ -15,6 +25,51 @@ export type AttentionRenderedEntry = Readonly<{
   revision: string;
   visibleRows: readonly CodeAttentionEventDto[];
 }>;
+
+/** S22：访问同步状态；对应原批、原范围或当前能力的明确中文状态。 */
+export type AttentionVisitSyncState = 'idle' | 'pending' | 'accepted' | 'partial' | 'stale' | 'unknown' | 'closed';
+export interface AttentionVisitSync {
+  visitId: number;
+  sessionId: string;
+  state: AttentionVisitSyncState;
+  message: string | null;
+}
+/** S22：能力发现状态；区分就绪、自动暂停、旧 Hub、升级拒绝、会话升级、网络失败与无权。 */
+export type AttentionCapabilityState =
+  | 'unknown' | 'ready' | 'paused' | 'old-hub' | 'upgrade-required' | 'session-upgrade' | 'network-error' | 'denied';
+export interface AttentionCapabilityView {
+  state: AttentionCapabilityState;
+  manualRead: boolean;
+  automaticRead: boolean;
+  message: string | null;
+}
+
+/** S22：点击时按实际显示页固定的一块已显示 K（一块只引用一张原页凭证）。 */
+export type AttentionVisitKChunk = Readonly<{
+  chunkNo: number;
+  pageProof: string;
+  items: readonly AttentionVisitKItem[];
+  rowCount: number;
+  ordinalStart: number;
+  digest: string;
+}>;
+
+/** S22：浏览器事件处理器在任何 await 前同步冻结的点击证据；后续新水位/续期只供下一次点击。 */
+export type AttentionVisitEvidence = Readonly<{
+  entryId: string;
+  entrySeq: string;
+  dataEpoch: string;
+  permissionGeneration: string;
+  intake: string | null;
+  intakeExpiresAt: string | null;
+  watermark: AttentionWatermarkEvidence;
+  selectedIds: readonly string[];
+  chunks: readonly AttentionVisitKChunk[];
+  candidateDigest: string;
+  candidateCount: number;
+  candidateChunkCount: number;
+}>;
+
 export type AttentionVisit = Readonly<{
   id: number;
   ownerId: string;
@@ -24,7 +79,24 @@ export type AttentionVisit = Readonly<{
   knownIds: readonly string[];
   selected?: CodeAttentionEventDto;
   controller: AbortController;
+  /** S22：新版协议点击冻结证据；缺证（无可信水位/上下文未就绪）时为 null，不发起访问、保持逐来源继续提醒。 */
+  evidence?: AttentionVisitEvidence | null;
 }>;
+
+/** 一次页面响应连同其页面凭证；用于点击时把实际显示行绑定回原页。 */
+type PageProofRecord = {
+  items: CodeAttentionEventDto[];
+  pageProof: string | null;
+  pageProofExpiresAt: string | null;
+  revision: string;
+};
+type ScopePageProofs = {
+  pending: PageProofRecord[];
+  recent: PageProofRecord[];
+  ignored: PageProofRecord[];
+  groups: Record<string, PageProofRecord[]>;
+};
+type CachedCapability = AttentionVisitCapability & { binding: string };
 type UnknownWriteAction = 'read' | 'ignore' | 'unignore' | 'quiet';
 /** 未知写回执保存原事项、动作、原请求归属与预期终态，仅显式核对入口可据此解除阻挡。 */
 export type AttentionUnknownWrite = Readonly<{
@@ -135,21 +207,50 @@ type Snapshot = {
   denied: boolean;
   preparation: 'pending' | 'ready' | 'failed';
   visitWarning: { visitId: number; sessionId: string; message: string } | null;
+  /** S22：当前访问的同步状态（accepted/pending/partial/stale/unknown/closed）。 */
+  visitSync: AttentionVisitSync | null;
+  /** S22：能力发现状态（手动可用/自动暂停/旧 Hub/升级/网络/无权）。 */
+  capability: AttentionCapabilityView;
   /** 写回执丢失后只读核对仍未确认：后台刷新绝不解除，仅用户显式核对确认生效后清除。 */
   unknownWrite: AttentionUnknownWrite | null;
 };
 
+const initialCapability: AttentionCapabilityView = {
+  state: 'unknown', manualRead: false, automaticRead: false, message: null,
+};
 const emptySnapshot: Snapshot = {
   summary: null, pages: null, groups: {}, loading: false, busy: null, error: null, denied: false,
-  preparation: 'pending', visitWarning: null, unknownWrite: null,
+  preparation: 'pending', visitWarning: null, visitSync: null, capability: initialCapability, unknownWrite: null,
 };
 const listError = '暂时无法读取收件箱，请重试。';
 const staleCursorCode = 'ATTENTION_CURSOR_STALE';
 const unconfirmedWriteMessage = '操作结果未确认，请先刷新核对。';
 const confirmedWriteMessage = '操作结果已确认，页面已同步';
 const missingPermissionMaterialsMessage = '当前权限信息尚未就绪，请先刷新后再操作。';
-// 单次会话访问的分页请求有总上限，服务端异常游标不能造成无限循环。
-const maxSessionReadPages = 1000;
+// S22：新版协议明确中文状态文案；断网/无权绝不画成需升级。
+const upgradeMessage = '请更新 NBot，或打开同一服务地址的新版网页标读';
+const sessionUpgradeMessage = '登录状态需要升级，请刷新页面或重新登录后继续';
+const autoPausedMessage = '自动标读暂时暂停，可在收件箱手动标读';
+const visitPartialMessage = '部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。';
+const visitStaleMessage = '本次打开依据已失效，请重新进入会话后重试。';
+const visitUnknownMessage = '有事项的已读状态尚未确认，请打开收件箱查看，或重新进入会话重试。';
+const visitNetworkMessage = '网络不太顺畅，请稍后再试';
+const visitClosedMessage = '本次打开已结束，未完成的批次已取消。';
+const attentionReadClientUpgradeCode = 'ATTENTION_READ_CLIENT_UPGRADE';
+const attentionSessionUpgradeCode = 'ATTENTION_SESSION_UPGRADE';
+const visitErrorCodes = {
+  INTAKE_INVALID: 'ATTENTION_VISIT_INTAKE_INVALID',
+  WATERMARK_INVALID: 'ATTENTION_VISIT_WATERMARK_INVALID',
+  CONTEXT_STALE: 'ATTENTION_VISIT_CONTEXT_STALE',
+  VISIT_SUPERSEDED: 'ATTENTION_VISIT_SUPERSEDED',
+  VISIT_CLOSED: 'ATTENTION_VISIT_CLOSED',
+  PAGE_PROOF_INVALID: 'ATTENTION_VISIT_PAGE_PROOF_INVALID',
+  K_MISMATCH: 'ATTENTION_VISIT_K_MISMATCH',
+  VISIT_NOT_SEALED: 'ATTENTION_VISIT_NOT_SEALED',
+  BATCH_CONFLICT: 'ATTENTION_VISIT_BATCH_CONFLICT',
+  PERMIT_INVALID: 'ATTENTION_VISIT_PERMIT_INVALID',
+  SELECTION_INVALID: 'ATTENTION_VISIT_SELECTION_INVALID',
+} as const;
 const stale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === staleCursorCode;
 const epochStale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === 'ATTENTION_DATA_EPOCH_STALE';
 const permissionStale = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === 'ATTENTION_PERMISSION_GENERATION_STALE';
@@ -157,6 +258,87 @@ const unknownWriteResult = (error: unknown) => error instanceof ApiClientError &
   (error.outcomeUnknown || (error.status === 0 && error.code !== 'SERVICE_CHANGED'));
 const settled = (error: unknown) => error instanceof ApiClientError && error.status === 409 && error.code === ErrorCode.ALREADY_RESOLVED;
 const missing = (error: unknown) => error instanceof ApiClientError && error.status === 404;
+
+/** S22：随机导航流标识；优先 Web Crypto，缺失时退回不用于安全的本地随机形态。 */
+function createVisitEntryId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') crypto.getRandomValues(bytes);
+  else for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** S22：在已接收页面凭证记录中定位实际显示行所在原页；找不到或无凭证的行不入 K。 */
+function findPageProofRecord(proofs: ScopePageProofs, row: CodeAttentionEventDto): { record: PageProofRecord; index: number } | null {
+  for (const view of sections) {
+    for (const record of proofs[view]) {
+      const index = record.items.findIndex((item) => item.id === row.id);
+      if (index >= 0) return { record, index };
+    }
+  }
+  for (const records of Object.values(proofs.groups)) {
+    for (const record of records) {
+      const index = record.items.findIndex((item) => item.id === row.id);
+      if (index >= 0) return { record, index };
+    }
+  }
+  return null;
+}
+
+/**
+ * S22：按实际显示次序把未读非忽略行组织为 K 分块；每块只引用一张已显示页的原始凭证，
+ * 行只携带 kind/sourceId/sourceEventId/ordinal 最小身份，不传 bornRev、资格或排序键。
+ * 传入 sessionId 时只收本次访问会话的行：原来源属于其他会话的一律不入本次范围（服务端按会话核对并拒绝跨会话 K）。
+ */
+export function buildAttentionVisitK(
+  visibleRows: readonly CodeAttentionEventDto[],
+  proofs: ScopePageProofs,
+  sessionId?: string,
+): { chunks: AttentionVisitKChunk[]; candidateDigest: string; candidateCount: number; candidateChunkCount: number } {
+  const seen = new Set<string>();
+  const runs: Array<{ record: PageProofRecord; rows: Array<{ row: CodeAttentionEventDto; index: number }> }> = [];
+  for (const row of visibleRows) {
+    if (row.readAt || row.ignoredAt || seen.has(row.id)) continue;
+    if (sessionId !== undefined && row.sessionId !== sessionId) continue;
+    const found = findPageProofRecord(proofs, row);
+    if (!found || !found.record.pageProof) continue;
+    seen.add(row.id);
+    const last = runs[runs.length - 1];
+    if (last && last.record === found.record) last.rows.push({ row, index: found.index });
+    else runs.push({ record: found.record, rows: [{ row, index: found.index }] });
+  }
+  const chunks: AttentionVisitKChunk[] = [];
+  let ordinal = 0;
+  for (const run of runs) {
+    // 同一页内按原页显示次序排列，保证服务端按原页凭证顺序核对为子序列。
+    const sorted = [...run.rows].sort((left, right) => left.index - right.index);
+    const items: AttentionVisitKItem[] = sorted.map(({ row }) => ({
+      kind: row.kind,
+      sourceId: row.sourceId ?? null,
+      sourceEventId: row.id,
+      ordinal: ordinal++,
+    }));
+    if (!items.length) continue;
+    chunks.push({
+      chunkNo: chunks.length + 1,
+      pageProof: run.record.pageProof as string,
+      items,
+      rowCount: items.length,
+      ordinalStart: items[0]!.ordinal,
+      digest: sha256Hex(attentionKCanonicalText(items)),
+    });
+  }
+  const allItems = chunks.flatMap((chunk) => chunk.items);
+  return {
+    chunks,
+    candidateDigest: sha256Hex(attentionKCanonicalText(allItems)),
+    candidateCount: allItems.length,
+    candidateChunkCount: chunks.length,
+  };
+}
 
 /** 从收件箱响应或实时帧读取可选的协议上下文，用于拒绝旧代响应进入新代。 */
 function extractAttentionContext(value: unknown): AttentionContextMetadata {
@@ -222,6 +404,12 @@ function createScope(
     dataEpoch, readWarning: null as string | null, visitSequence: 0, visit: null as AttentionVisit | null,
     activatedVisit: null as number | null, activeWrite: null as AttentionUnknownWrite | null,
     verification: null as VerificationRecord | null, contextChangePending: false,
+    // S22：页面凭证记录、能力缓存、访问序号与当前服务端访问号（仅本上下文有效）。
+    pageProofs: { pending: [], recent: [], ignored: [], groups: {} } as ScopePageProofs,
+    capability: null as CachedCapability | null, capabilityPending: false,
+    visitSync: null as AttentionVisitSync | null,
+    visitEntrySeq: 0n,
+    visitServer: null as { clientVisitId: number; visitId: string; entrySeq: string; identity: RequestIdentity } | null,
   };
 }
 
@@ -238,6 +426,8 @@ interface Options {
   /** 显式协议模式：new 时缺任一写材料都阻断且绝不回退旧端点；未传才按已证新版身份推断。 */
   protocolMode?: 'new' | 'legacy';
   onObserveAttentionContext?: (meta: AttentionContextMetadata, source: 'response' | 'frame') => void;
+  /** S22：按当前登录完整绑定同步读取点击前最近一次收到的签名水位证据；缺证返回 null。 */
+  getClickWatermark?: (query: AttentionWatermarkQuery) => AttentionWatermarkEvidence | null;
   subscribeWs: (listener: WsListener) => () => void;
   subscribeWsState: (listener: WsStateListener) => () => void;
   onDenied: () => void;
@@ -245,7 +435,7 @@ interface Options {
 }
 
 export function useCodeAttention({ api, ownerId, authGeneration, open, contextKey, ownershipKey, attentionContext,
-  protocolMode, onObserveAttentionContext, subscribeWs, subscribeWsState, onDenied, onSessionUnavailable }: Options) {
+  protocolMode, onObserveAttentionContext, getClickWatermark, subscribeWs, subscribeWsState, onDenied }: Options) {
   const scopeKey = contextKey ?? `${ownerId ?? ''}:${authGeneration}`;
   const parsedOwnership = parseAttentionOwnershipKey(ownershipKey);
   const validOwnershipKey = parsedOwnership && ownerId && parsedOwnership.userId === ownerId &&
@@ -292,17 +482,27 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       pendingOperationRef.current = null;
     }
     const previousVisit = previousScope.visit;
+    const previousServerVisit = previousScope.visitServer;
     previousScope.activeWrite = null;
     previousScope.verification = null;
     previousScope.contextChangePending = false;
     previousScope.visit = null;
+    previousScope.visitServer = null;
     previousScope.readWarning = null;
+    previousScope.pageProofs = { pending: [], recent: [], ignored: [], groups: {} };
+    previousScope.capability = null;
+    previousScope.capabilityPending = false;
     previousScope.snapshot = {
       ...previousScope.snapshot, summary: null, pages: null, groups: {}, busy: null,
-      unknownWrite: null, error: null, loading: false, visitWarning: null,
+      unknownWrite: null, error: null, loading: false, visitWarning: null, visitSync: null,
     };
     if (!previousScope.controller.signal.aborted) previousScope.controller.abort();
     if (previousVisit && !previousVisit.controller.signal.aborted) previousVisit.controller.abort();
+    // 换代/切走时尽力关闭原访问（仅原登录仍有效时发出）；旧代访问由服务端按代际清理。
+    if (previousServerVisit && api.isRequestIdentityCurrent(previousServerVisit.identity)) {
+      void api.closeAttentionVisit({ visitId: previousServerVisit.visitId, entrySeq: previousServerVisit.entrySeq },
+        undefined, previousServerVisit.identity).catch(() => undefined);
+    }
     scopeRef.current = scope;
   } else {
     scopeRef.current = scope;
@@ -362,6 +562,101 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     }
   }, [publish, scope, onDenied]);
 
+  /** S22：当前上下文的能力缓存绑定键；服务/登录/权限代/数据代任一变化即失配。 */
+  const capabilityBinding = useCallback((): string | null => {
+    const pg = contextRef.current?.permissionGeneration ?? scope.permissionGeneration;
+    if (!validOwnershipKey || !isCanonicalPermissionGeneration(pg)) return null;
+    return `${validOwnershipKey}|${pg}`;
+  }, [validOwnershipKey, scope]);
+
+  /** S22：校验能力响应并缓存；返回 null 表示响应缺新契约字段（按旧 Hub 处理，不回退旧 read）。 */
+  const acceptCapability = useCallback((raw: AttentionVisitCapability, binding: string): CachedCapability | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const { manualRead, automaticRead, intake, intakeExpiresAt, dataEpoch, permissionGeneration } = raw;
+    if (typeof manualRead !== 'boolean' || typeof automaticRead !== 'boolean') return null;
+    if (typeof intake !== 'string' || intake.length < 32 || intake.length > 4096) return null;
+    if (typeof intakeExpiresAt !== 'string' || !intakeExpiresAt) return null;
+    if (typeof dataEpoch !== 'string' || !dataEpoch || typeof permissionGeneration !== 'string' ||
+        !isCanonicalPermissionGeneration(permissionGeneration)) return null;
+    const ownership = parseAttentionOwnershipKey(validOwnershipKey);
+    const currentPg = contextRef.current?.permissionGeneration ?? scope.permissionGeneration;
+    // 响应代与当前已证上下文不一致时丢弃，由换代后的新作用域重新取得能力。
+    if (ownership && dataEpoch !== ownership.dataEpoch) return null;
+    if (permissionGeneration !== currentPg) return null;
+    const capability: CachedCapability = {
+      manualRead, automaticRead, intake, intakeExpiresAt, dataEpoch, permissionGeneration, binding,
+      ...(raw.watermark ? { watermark: raw.watermark } : {}),
+      ...(raw.watermarkSignature ? { watermarkSignature: raw.watermarkSignature } : {}),
+      ...(raw.watermarkSnapshotAt ? { watermarkSnapshotAt: raw.watermarkSnapshotAt } : {}),
+      ...(raw.watermarkValidUntil ? { watermarkValidUntil: raw.watermarkValidUntil } : {}),
+    };
+    scope.capability = capability;
+    publish({
+      capability: {
+        state: automaticRead ? 'ready' : 'paused',
+        manualRead,
+        automaticRead,
+        message: automaticRead ? null : autoPausedMessage,
+      },
+    });
+    return capability;
+  }, [publish, scope, validOwnershipKey]);
+
+  /** S22：把能力探测失败映射为明确状态；断网/无权绝不画成需升级。 */
+  const markCapabilityFailure = useCallback((error: unknown, text?: string | null) => {
+    if (error instanceof ApiClientError) {
+      if (error.status === 403) return; // 由调用方 handleFailure 清空并置无权
+      if (error.status === 422 && error.code === attentionSessionUpgradeCode) {
+        publish({ capability: { state: 'session-upgrade', manualRead: false, automaticRead: false, message: sessionUpgradeMessage } });
+        return;
+      }
+      if (error.status === 422 && error.code === attentionReadClientUpgradeCode) {
+        publish({ capability: { state: 'upgrade-required', manualRead: false, automaticRead: false, message: upgradeMessage } });
+        return;
+      }
+      if (error.status === 404 || error.status === 405) {
+        publish({ capability: { state: 'old-hub', manualRead: false, automaticRead: false, message: upgradeMessage } });
+        return;
+      }
+      if (error.status === 0 && error.code !== 'SERVICE_CHANGED') {
+        publish({ capability: { state: 'network-error', manualRead: false, automaticRead: false, message: visitNetworkMessage } });
+        return;
+      }
+    }
+    if (text) publish({ error: text });
+  }, [publish]);
+
+  /** S22：已有同上下文签名水位证据时探测访问能力（intake/手动与自动开关）；缺证或旧夹具不探测。 */
+  const maybeFetchCapability = useCallback((identity: RequestIdentity) => {
+    if (!newProtocol || !getClickWatermark || !validOwnershipKey) return;
+    const ownership = parseAttentionOwnershipKey(validOwnershipKey);
+    const pg = contextRef.current?.permissionGeneration ?? scope.permissionGeneration;
+    if (!ownership || !isCanonicalPermissionGeneration(pg)) return;
+    const watermark = getClickWatermark({ ...ownership, permissionGeneration: pg });
+    if (!watermark) return;
+    const binding = capabilityBinding();
+    if (!binding || scope.capability?.binding === binding || scope.capabilityPending) return;
+    scope.capabilityPending = true;
+    const signal = scope.controller.signal;
+    void (async () => {
+      try {
+        const raw = await api.getAttentionVisitCapability(signal, identity);
+        if (signal.aborted || scopeRef.current !== scope || !api.isRequestIdentityCurrent(identity)) return;
+        const accepted = acceptCapability(raw, binding);
+        if (!accepted) {
+          publish({ capability: { state: 'old-hub', manualRead: false, automaticRead: false, message: upgradeMessage } });
+        }
+      } catch (error) {
+        if (signal.aborted || scopeRef.current !== scope || !api.isRequestIdentityCurrent(identity)) return;
+        if (error instanceof ApiClientError && error.status === 403) handleFailure(error, null);
+        else markCapabilityFailure(error);
+      } finally {
+        scope.capabilityPending = false;
+      }
+    })();
+  }, [api, acceptCapability, capabilityBinding, getClickWatermark, handleFailure, markCapabilityFailure, newProtocol,
+    publish, scope, validOwnershipKey]);
+
   /** 后台/只读视图刷新：只更新列表与计数，绝不解除 unknownWrite、提示或 busy 阻挡。 */
   const refreshView = useCallback(async () => {
     const signal = scope.controller.signal;
@@ -378,30 +673,45 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     try {
       // 计数和分区可能跨事务读到不同版本。重新对账一次，保证首屏来自同一版。
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const [summary, pages] = await Promise.all([
-          api.getCodeAttentionCounts(signal, identity),
-          includePages ? Promise.all(sections.map((view) => api.listCodeAttention({ view }, signal, identity))) : null,
+        const [countsPage, pages] = await Promise.all([
+          api.getCodeAttentionCountsPage(signal, identity),
+          includePages ? Promise.all(sections.map((view) => api.listCodeAttentionPage({ view }, signal, identity))) : null,
         ]);
+        const summary = countsPage.data;
         if (signal.aborted || request !== scope.request || scopeRef.current !== scope || !api.isRequestIdentityCurrent(identity)) return;
-        if (responseChangedContext([summary, ...(pages ?? [])])) {
+        if (responseChangedContext([summary, ...(pages ?? []).map((page) => page.data)])) {
           if (scopeRef.current === scope) publish({ loading: false });
           return;
         }
         const revision = BigInt(summary.revision);
         const newest = (pages ?? []).reduce((latest, page) => {
-          const pageRevision = BigInt(page.revision);
+          const pageRevision = BigInt(page.data.revision);
           return pageRevision > latest ? pageRevision : latest;
         }, revision);
         if (newest > scope.revision) scope.revision = newest;
-        if (revision < scope.revision || pages?.some((page) => BigInt(page.revision) !== revision)) continue;
+        if (revision < scope.revision || pages?.some((page) => BigInt(page.data.revision) !== revision)) continue;
         scope.revision = revision;
         if (pages) {
           const [pending, recent, ignored] = pages;
-          publish({ summary, pages: { pending, recent, ignored }, groups: {}, loading: false, preparation: 'ready',
-            error: retainedViewError() });
+          // S22：保存各分区首屏的页面凭证记录，供点击时把实际显示行绑定回原页。
+          const record = (page: AttentionPageResult<CodeAttentionListDto>, view: AttentionSection): PageProofRecord => ({
+            items: view === 'recent' ? page.data.recent.flatMap((group) => group.items) : page.data[view],
+            pageProof: page.pageProof,
+            pageProofExpiresAt: page.pageProofExpiresAt,
+            revision: page.data.revision,
+          });
+          scope.pageProofs = {
+            pending: [record(pending, 'pending')],
+            recent: [record(recent, 'recent')],
+            ignored: [record(ignored, 'ignored')],
+            groups: {},
+          };
+          publish({ summary, pages: { pending: pending.data, recent: recent.data, ignored: ignored.data }, groups: {},
+            loading: false, preparation: 'ready', error: retainedViewError() });
         } else {
           publish({ summary, loading: false, preparation: 'ready', error: retainedViewError() });
         }
+        maybeFetchCapability(identity);
         return;
       }
       publish({ error: retainedViewError() ?? listError, loading: false,
@@ -415,7 +725,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
           preparation: scope.snapshot.summary ? 'ready' : 'failed' });
       }
     }
-  }, [api, ownerId, authGeneration, scope, publish, handleFailure, responseChangedContext]);
+  }, [api, ownerId, authGeneration, scope, publish, handleFailure, responseChangedContext, maybeFetchCapability]);
 
   useEffect(() => {
     if (!ownerId) return;
@@ -500,7 +810,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         !identity || identity.generation !== authGeneration) return;
     publish({ busy: view, error: null });
     try {
-      const next = await api.listCodeAttention({ view, cursor: page.nextCursor }, signal, identity);
+      const nextPage = await api.listCodeAttentionPage({ view, cursor: page.nextCursor }, signal, identity);
+      const next = nextPage.data;
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
       if (responseChangedContext([next])) return;
       if (scope.snapshot.pages !== pages) return;
@@ -510,6 +821,12 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         await refreshView();
         return;
       }
+      scope.pageProofs[view] = [...scope.pageProofs[view], {
+        items: view === 'recent' ? next.recent.flatMap((group) => group.items) : next[view],
+        pageProof: nextPage.pageProof,
+        pageProofExpiresAt: nextPage.pageProofExpiresAt,
+        revision: next.revision,
+      }];
       publish({ pages: { ...pages, [view]: { ...next, [view]: [...page[view], ...next[view]] } } });
     } catch (error) {
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
@@ -530,13 +847,19 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         !identity || identity.generation !== authGeneration || (more && !group.cursor)) return;
     publish({ busy: id, error: null });
     try {
-      const next = await api.getCodeAttentionGroup(id, { revision, cursor: more ? group.cursor ?? undefined : undefined }, signal, identity);
+      const nextPage = await api.getCodeAttentionGroupPage(id,
+        { revision, cursor: more ? group.cursor ?? undefined : undefined }, signal, identity);
+      const next = nextPage.data;
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope || scope.snapshot.pages !== pages) return;
       if (responseChangedContext([next])) return;
       if (BigInt(revision) < scope.revision) {
         await refreshView();
         return;
       }
+      const record: PageProofRecord = {
+        items: next.items, pageProof: nextPage.pageProof, pageProofExpiresAt: nextPage.pageProofExpiresAt, revision,
+      };
+      scope.pageProofs.groups[id] = more ? [...(scope.pageProofs.groups[id] ?? []), record] : [record];
       publish({ groups: { ...groups, [id]: { ...next, items: more ? [...group.items, ...next.items] : next.items } } });
     } catch (error) {
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
@@ -717,8 +1040,9 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
           ? change.action === 'read'
             ? await api.markCodeAttentionEventRead(change.id, signal, identity, permissionGeneration)
             : await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity, dataEpoch, permissionGeneration)
+          // 新版单条手动标读入口对所有客户端统一生效；绝不回退旧批量 read（服务端固定 422 拒绝）。
           : change.action === 'read'
-            ? await api.patchCodeAttentionEvents('read', [change.id], signal, identity, dataEpoch)
+            ? await api.markCodeAttentionEventRead(change.id, signal, identity, permissionGeneration)
             : await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity, dataEpoch);
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
       if (responseChangedContext([summary])) {
@@ -731,6 +1055,20 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       if (scope.contextChangePending) contextTransition = true;
     } catch (error) {
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
+      if (error instanceof ApiClientError && error.status === 422 &&
+          (error.code === attentionReadClientUpgradeCode || error.code === attentionSessionUpgradeCode)) {
+        // 升级拒绝：固定中文提示并停止原写意图，绝不重试或回退旧 read；断网/无权不走此分支。
+        releaseActive(intent.operationId);
+        const sessionUpgrade = error.code === attentionSessionUpgradeCode;
+        publish({
+          busy: null,
+          error: sessionUpgrade ? sessionUpgradeMessage : upgradeMessage,
+          capability: sessionUpgrade
+            ? { state: 'session-upgrade', manualRead: false, automaticRead: false, message: sessionUpgradeMessage }
+            : { state: 'upgrade-required', manualRead: false, automaticRead: false, message: upgradeMessage },
+        });
+        return;
+      }
       if (stale(error) || epochStale(error) || permissionStale(error) || settled(error) || missing(error)) {
         // 409 旧数据代/旧权限代结束原意图：绝不自动续期或重放，只安全重取当前授权状态。
         releaseActive(intent.operationId);
@@ -924,7 +1262,50 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
   }, [api, ownerId, authGeneration, scope, publish, refreshView, verifyUnknownEventWrite, responseChangedContext,
     handleFailure, validOwnershipKey]);
 
-  /** 点击入口时固定真实服务端版本及当前渲染中已见的行。 */
+  /** S22：按当前登录完整绑定同步读取点击前已收到的签名水位；上下文或水位缺失返回 null。 */
+  const readClickWatermark = useCallback((): AttentionWatermarkEvidence | null => {
+    if (!getClickWatermark || !validOwnershipKey) return null;
+    const ownership = parseAttentionOwnershipKey(validOwnershipKey);
+    const pg = contextRef.current?.permissionGeneration ?? scope.permissionGeneration;
+    if (!ownership || !isCanonicalPermissionGeneration(pg)) return null;
+    return getClickWatermark({ ...ownership, permissionGeneration: pg });
+  }, [getClickWatermark, scope, validOwnershipKey]);
+
+  /**
+   * S22：浏览器事件处理器在任何 await 前同步冻结本次点击证据——
+   * 签名水位、随机 entryId 与同步递增正 BIGINT entrySeq（重试复用原值）、已冻结 intake、
+   * 实际显示 K 的 pageProof 与最小身份、候选清单摘要/总数/应有块数。
+   * 缺证（无可信水位或上下文未就绪）返回 null：照常打开、不登记访问、逐来源继续提醒。
+   */
+  const freezeVisitEvidence = useCallback((sessionId: string, entry?: AttentionRenderedEntry): AttentionVisitEvidence | null => {
+    if (!newProtocol) return null;
+    const ownership = parseAttentionOwnershipKey(validOwnershipKey);
+    const pg = contextRef.current?.permissionGeneration ?? scope.permissionGeneration;
+    const dataEpoch = ownership?.dataEpoch ?? contextRef.current?.dataEpoch ?? null;
+    if (!ownership || !isCanonicalPermissionGeneration(pg) || !dataEpoch) return null;
+    const watermark = readClickWatermark();
+    if (!watermark) return null;
+    const capability = scope.capability;
+    // 同步递增正 BIGINT 十进制序号；同一访问重试复用原值，新点击取下一号。
+    scope.visitEntrySeq += 1n;
+    const entrySeq = scope.visitEntrySeq.toString();
+    const entryId = createVisitEntryId();
+    const k = entry ? buildAttentionVisitK(entry.visibleRows, scope.pageProofs, sessionId) : {
+      chunks: [] as AttentionVisitKChunk[], candidateDigest: sha256Hex(attentionKCanonicalText([])),
+      candidateCount: 0, candidateChunkCount: 0,
+    };
+    const selected = entry?.selected.sessionId === sessionId ? entry.selected : undefined;
+    // 显式选中的有效未读项单独追加（含已忽略直达）；已读/已结清项不能作为选中项。
+    const selectedIds = selected && !selected.readAt ? [selected.id] : [];
+    return Object.freeze({
+      entryId, entrySeq, dataEpoch, permissionGeneration: pg,
+      intake: capability?.intake ?? null, intakeExpiresAt: capability?.intakeExpiresAt ?? null,
+      watermark, selectedIds: Object.freeze(selectedIds), chunks: Object.freeze(k.chunks),
+      candidateDigest: k.candidateDigest, candidateCount: k.candidateCount, candidateChunkCount: k.candidateChunkCount,
+    });
+  }, [newProtocol, readClickWatermark, scope, validOwnershipKey]);
+
+  /** 点击入口时固定真实服务端版本、当前渲染中已见的行与 S22 访问证据（任何 await 之前）。 */
   const beginVisit = useCallback((sessionId: string, entry?: AttentionRenderedEntry,
     notificationSnapshot?: NotificationAttentionSnapshot | null): AttentionVisit | null => {
     const identity = api.captureRequestIdentity();
@@ -943,204 +1324,378 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     const selected = entry?.selected.sessionId === sessionId ? entry.selected : undefined;
     if (selected && !selected.readAt && !(summary?.quiet && !selected.ignoredAt &&
         selected.kind !== 'approval' && selected.kind !== 'question')) known.add(selected.id);
+    const evidence = freezeVisitEvidence(sessionId, entry);
+    // 同一导航流新点击替换旧访问：中止旧请求并尽力关闭旧服务端访问。
+    const previousServerVisit = scope.visitServer;
     scope.visit?.controller.abort();
+    if (previousServerVisit && api.isRequestIdentityCurrent(previousServerVisit.identity)) {
+      void api.closeAttentionVisit({ visitId: previousServerVisit.visitId, entrySeq: previousServerVisit.entrySeq },
+        undefined, previousServerVisit.identity).catch(() => undefined);
+    }
+    scope.visitServer = null;
     const visit: AttentionVisit = Object.freeze({ id: ++scope.visitSequence, ownerId, sessionId, identity,
-      revision, knownIds: Object.freeze([...known]), selected, controller: new AbortController() });
+      revision, knownIds: Object.freeze([...known]), selected, controller: new AbortController(),
+      evidence: evidence ? Object.freeze(evidence) : null });
     scope.visit = visit;
     scope.readWarning = null;
-    publish({ visitWarning: null, error: null });
+    publish({ visitWarning: null, visitSync: null, error: null });
     return visit;
-  }, [api, ownerId, authGeneration, scope, publish]);
+  }, [api, ownerId, authGeneration, scope, publish, freezeVisitEvidence]);
 
-  /** 离开时同步终止旧访问；已进入服务端的请求仍以实际回执为准。 */
+  /** 离开时同步终止旧访问并尽力通知服务端关闭；已进入服务端的最终请求仍以实际回执为准。 */
   const cancelVisit = useCallback(() => {
+    const serverVisit = scope.visitServer;
     scope.visit?.controller.abort();
     scope.visit = null;
+    scope.visitServer = null;
     scope.readWarning = null;
-    publish({ visitWarning: null });
-  }, [scope, publish]);
+    publish({ visitWarning: null, visitSync: null });
+    if (serverVisit && api.isRequestIdentityCurrent(serverVisit.identity)) {
+      void api.closeAttentionVisit({ visitId: serverVisit.visitId, entrySeq: serverVisit.entrySeq },
+        undefined, serverVisit.identity).catch(() => undefined);
+    }
+  }, [api, scope, publish]);
 
-  /** 工作台激活后先按冻结版本收集，再分批写入并核对未确认的结果。 */
+  /**
+   * S22：工作台成功呈现本次获权内容后执行完整因果链——
+   * 能力/intake → 登记访问（只登记）→ 逐块提交已显示 K → 轮询封存 → 逐批接纳并在同一事件循环同步复核后提交 →
+   * 迟到/丢失回执只查原批结果 → 全部完成后关闭原访问。任何一步切走即停，绝不补发最终写。
+   */
   const markSessionRead = useCallback(async (visit: AttentionVisit) => {
-    // 新版协议（显式 protocolMode 或未传时已证任一身份）一律禁用旧自动 PATCH /events action=read。
-    if (newProtocol || contextRef.current?.dataEpoch || scope.dataEpoch) return;
+    const evidence = visit.evidence ?? null;
+    if (!newProtocol) {
+      // 旧兼容上下文（sid/dataEpoch/permissionGeneration 全无的历史夹具）：绝不回退旧 read 写入；
+      // 仅保留原 S6 告警口径——点击时没有同版可信快照时提示部分事项未能确认，其余只读打开。
+      if (scope.activatedVisit === visit.id) return;
+      scope.activatedVisit = visit.id;
+      const current = scopeRef.current === scope && scope.visit === visit &&
+        api.isRequestIdentityCurrent(visit.identity) && !visit.controller.signal.aborted && visit.ownerId === ownerId;
+      if (current && visit.revision === null) {
+        scope.readWarning = visitPartialMessage;
+        publish({ error: visitPartialMessage,
+          visitWarning: { visitId: visit.id, sessionId: visit.sessionId, message: visitPartialMessage } });
+      }
+      return;
+    }
+    // 缺证的新版访问：不登记访问、不写读态，逐来源保持提醒（绝不回退旧 read）。
+    if (!evidence) return;
     if (scope.activatedVisit === visit.id) return;
     const signal = visit.controller.signal;
-    const stopped = () => signal.aborted || scopeRef.current !== scope || scope.visit !== visit || !api.isRequestIdentityCurrent(visit.identity);
+    const identity = visit.identity;
+    const pg = evidence.permissionGeneration;
+    const stopped = () => signal.aborted || scopeRef.current !== scope || scope.visit !== visit ||
+      !api.isRequestIdentityCurrent(identity);
     if (stopped() || visit.ownerId !== ownerId) return;
     scope.activatedVisit = visit.id;
-    const ids = new Set(visit.knownIds);
-    let remainingPages = maxSessionReadPages;
-    let incomplete = visit.revision === null;
-    const takePage = () => {
-      if (remainingPages > 0) { remainingPages -= 1; return true; }
-      incomplete = true;
-      return false;
-    };
-    const warn = (message = '部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。') => {
-      if (stopped()) return;
-      scope.readWarning = message;
-      publish({ error: message, visitWarning: { visitId: visit.id, sessionId: visit.sessionId, message } });
-    };
     const isForbidden = (error: unknown) => error instanceof ApiClientError && error.status === 403;
-    const addUnread = (item: CodeAttentionEventDto) => {
-      if (item.sessionId === visit.sessionId && !item.readAt && !item.ignoredAt) ids.add(item.id);
+    const setSync = (state: AttentionVisitSyncState, message: string | null = null) => {
+      if (scopeRef.current !== scope) return;
+      scope.visitSync = { visitId: visit.id, sessionId: visit.sessionId, state, message };
+      publish({
+        visitSync: scope.visitSync,
+        visitWarning: message ? { visitId: visit.id, sessionId: visit.sessionId, message } : null,
+      });
     };
-
-    // 首屏恰满 100 项也需检查分区下一页；组详情和状态复核共用访问预算。
-    const scan = async (first: CodeAttentionListDto, includeIgnored: boolean,
-      observe: (row: CodeAttentionEventDto) => void, requireComplete: boolean) => {
-      const markIncomplete = () => { if (requireComplete) incomplete = true; };
-      const groupsSeen = new Set<string>();
-      const groups = async (items: CodeAttentionGroupDto[]) => {
-        let failed = false;
-        for (const initial of items) {
-          if (stopped()) return failed;
-          if (initial.sessionId !== visit.sessionId) { markIncomplete(); continue; }
-          if (groupsSeen.has(initial.id)) continue;
-          groupsSeen.add(initial.id);
-          let group = initial;
-          const observed = new Set<string>();
-          const cursors = new Set<string>();
-          while (true) {
-            for (const item of group.items) { observe(item); observed.add(item.id); }
-            if (!group.cursor) {
-            if (observed.size < initial.sourceCount) { markIncomplete(); failed = true; }
-              break;
-            }
-            if (cursors.has(group.cursor) || !takePage()) { markIncomplete(); failed = true; break; }
-            cursors.add(group.cursor);
-            try {
-              group = await api.getCodeAttentionGroup(initial.id,
-                { revision: first.revision, cursor: group.cursor, limit: 100 }, signal, visit.identity);
-              if (responseChangedContext([group])) return true;
-            } catch (error) {
-              if (isForbidden(error)) throw error;
-              markIncomplete();
-              failed = true;
-              break;
-            }
-            if (stopped()) return failed;
-            if (group.id !== initial.id || group.sessionId !== visit.sessionId) { markIncomplete(); failed = true; break; }
-          }
-        }
-        return failed;
-      };
-      first.pending.forEach(observe);
-      if (includeIgnored) first.ignored.forEach(observe);
-      if (!first.quiet) {
-        // 首屏各组都属于同一版本，先保留全部已返回行再请求组内续页。
-        first.recent.forEach((group) => group.items.forEach(observe));
-        if (await groups(first.recent)) return;
-      }
-      const views: AttentionSection[] = includeIgnored ? ['pending', 'recent', 'ignored'] : ['pending', 'recent'];
-      for (const view of views) {
-        if (stopped()) return;
-        if ((view === 'recent' && first.quiet) || first[view].length < 100) continue;
-        let cursor: string | undefined;
-        const cursors = new Set<string>();
-        do {
-          if ((cursor && cursors.has(cursor)) || !takePage()) { markIncomplete(); return; }
-          if (cursor) cursors.add(cursor);
-          const page = await api.listCodeAttention({ sessionId: visit.sessionId, view, limit: 100, cursor }, signal, visit.identity);
-          if (stopped()) return;
-          if (responseChangedContext([page])) return;
-          if (page.revision !== first.revision) { markIncomplete(); return; }
-          if (view === 'recent') {
-            page.recent.forEach((group) => group.items.forEach(observe));
-            if (await groups(page.recent)) return;
-          }
-          else page[view].forEach(observe);
-          cursor = page.nextCursor ?? undefined;
-        } while (cursor && !stopped());
-      }
-    };
-
-    // changedIds 只证明本次修改；缺失项必须用当前获权清单再次确认已读。
-    const verifyRead = async (unconfirmed: string[]) => {
-      const pending = new Set(unconfirmed);
-      if (!pending.size) return pending;
-      try {
-        const current = await api.listCodeAttention({ sessionId: visit.sessionId, limit: 100 }, signal, visit.identity);
-        if (stopped()) return pending;
-        if (responseChangedContext([current])) return pending;
-        current.ignored.forEach((item) => {
-          if (item.sessionId === visit.sessionId && item.readAt) pending.delete(item.id);
-        });
-        current.pending.forEach((item) => { if (item.sessionId === visit.sessionId && item.readAt) pending.delete(item.id); });
-        current.recent.forEach((group) => group.items.forEach((item) => {
-          if (item.sessionId === visit.sessionId && item.readAt) pending.delete(item.id);
-        }));
-        if (!pending.size) return pending;
-        await scan(current, true, (item) => {
-          if (item.sessionId === visit.sessionId && item.readAt) pending.delete(item.id);
-        }, false);
-      } catch (error) {
-        if (isForbidden(error)) throw error;
-      }
-      return pending;
-    };
-
-    try {
-      // 首查既确认会话当前仍可访问，也不能把新版本中的未知行补进旧访问。
-      const first = await api.listCodeAttention({ sessionId: visit.sessionId, limit: 100 }, signal, visit.identity);
-      if (stopped()) return;
-      if (responseChangedContext([first])) return;
-      if (visit.revision !== null && first.revision === visit.revision) {
-        first.pending.forEach(addUnread);
-        if (!first.quiet) first.recent.forEach((group) => group.items.forEach(addUnread));
-        try { await scan(first, false, addUnread, true); }
-        catch (error) {
-          if (isForbidden(error)) throw error;
-          incomplete = true;
-        }
-      } else {
-        incomplete = true;
-      }
-      if (stopped()) return;
-      const unread = [...ids];
-      for (let offset = 0; offset < unread.length && !stopped(); offset += 100) {
-        const batch = unread.slice(offset, offset + 100);
-        let changed: string[] | null = null;
-        let resolved = false;
-        for (let attempt = 0; attempt < 2 && !stopped(); attempt += 1) {
-          try {
-            const result = await api.patchCodeAttentionEvents('read', batch, signal, visit.identity);
-            if (stopped()) return;
-            if (responseChangedContext([result])) return;
-            changed = result.changedIds;
-            const revision = BigInt(result.revision);
-            if (revision > scope.revision) scope.revision = revision;
-            break;
-          } catch (error) {
-            if (stopped()) return;
-            if (isForbidden(error)) throw error;
-            if (batch.length === 1 && settled(error)) { resolved = true; break; }
-            if (attempt === 1 || (error instanceof ApiClientError &&
-                error.status !== 0 && error.status !== 409 && error.status < 500)) break;
-          }
-        }
-        if (resolved) continue;
-        const unconfirmed = changed ? batch.filter((id) => !changed?.includes(id)) : batch;
-        const pending = await verifyRead(unconfirmed);
-        if (stopped()) return;
-        if (pending.size) { incomplete = true; break; }
-      }
-      if (incomplete) warn();
-      if (unread.length && !stopped()) await refreshView();
-      if (incomplete) warn();
-    } catch (error) {
-      if (stopped()) return;
+    const sleep = (ms: number) => new Promise<void>((resolve) => {
+      const onAbort = () => { clearTimeout(timer); resolve(); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    /** 把访问链路错误映射为明确中文状态；403 清空并标记无权，断网/无权绝不画成需升级。 */
+    const handleVisitError = (error: unknown): void => {
       if (isForbidden(error)) {
         handleFailure(error, null);
-        publish({ visitWarning: { visitId: visit.id, sessionId: visit.sessionId,
-          message: '无权查看这些事项，请检查账号和会话权限，然后重新登录或刷新页面。' } });
-      } else {
-        if (missing(error)) onSessionUnavailable(visit.sessionId);
-        warn();
+        return;
+      }
+      if (error instanceof ApiClientError) {
+        if (error.status === 422 && error.code === attentionSessionUpgradeCode) {
+          publish({ capability: { state: 'session-upgrade', manualRead: false, automaticRead: false, message: sessionUpgradeMessage } });
+          setSync('stale', sessionUpgradeMessage);
+          return;
+        }
+        if (error.status === 422 && error.code === attentionReadClientUpgradeCode) {
+          publish({ capability: { state: 'upgrade-required', manualRead: false, automaticRead: false, message: upgradeMessage } });
+          setSync('stale', upgradeMessage);
+          return;
+        }
+        if (error.status === 404 || error.status === 405) {
+          publish({ capability: { state: 'old-hub', manualRead: false, automaticRead: false, message: upgradeMessage } });
+          setSync('stale', upgradeMessage);
+          return;
+        }
+        if (error.status === 409) {
+          if (error.code === visitErrorCodes.VISIT_CLOSED) { setSync('closed', visitClosedMessage); return; }
+          setSync('stale', visitStaleMessage);
+          return;
+        }
+        if (error.status === 422) {
+          setSync('stale', visitStaleMessage);
+          return;
+        }
+        if (error.status === 401) return; // 身份已变化：静默停止，绝不借新身份继续。
+        if (error.status === 0 && error.code === 'SERVICE_CHANGED') return;
+      }
+      setSync('unknown', visitUnknownMessage);
+    };
+    /** 只查原访问/原批状态，不补页、不产生写。 */
+    const probeBatchState = async (visitId: string, batchNo: number, entrySeq: string,
+      probeSignal: AbortSignal | undefined): Promise<{ state: string; resultSummary?: AttentionVisitReadResult } | null> => {
+      try {
+        const current = await api.getAttentionVisitStatus({ visitId, batchNo, entrySeq }, probeSignal, identity);
+        const batch = current.batches.find((item) => item.batchNo === batchNo);
+        return batch ? { state: batch.state, resultSummary: batch.resultSummary } : null;
+      } catch {
+        return null;
+      }
+    };
+
+    // 1) 能力与 intake：点击已冻结时直接使用；未取得时在首次准备前取一次（此后续期/刷新不替换）。
+    let capability = scope.capability;
+    if (!capability || capability.binding !== capabilityBinding()) {
+      try {
+        const raw = await api.getAttentionVisitCapability(signal, identity);
+        if (stopped()) return;
+        const binding = capabilityBinding();
+        capability = binding ? acceptCapability(raw, binding) : null;
+        if (!capability) {
+          publish({ capability: { state: 'old-hub', manualRead: false, automaticRead: false, message: upgradeMessage } });
+          setSync('stale', upgradeMessage);
+          return;
+        }
+      } catch (error) {
+        if (stopped()) return;
+        if (isForbidden(error)) { handleFailure(error, null); return; }
+        markCapabilityFailure(error);
+        if (error instanceof ApiClientError && error.status === 422 && error.code === attentionSessionUpgradeCode) {
+          setSync('stale', sessionUpgradeMessage);
+        } else if (error instanceof ApiClientError && (error.status === 404 || error.status === 405)) {
+          setSync('stale', upgradeMessage);
+        } else if (error instanceof ApiClientError && error.status === 0 && error.code !== 'SERVICE_CHANGED') {
+          setSync('unknown', visitNetworkMessage);
+        }
+        return;
       }
     }
-  }, [api, ownerId, scope, handleFailure, onSessionUnavailable, publish, refreshView, responseChangedContext, newProtocol]);
+    if (!capability.automaticRead) {
+      // 自动暂停：只停自动标读，绝不回退旧 read；主人仍可在收件箱逐条手动标读。
+      publish({ capability: { state: 'paused', manualRead: capability.manualRead, automaticRead: false, message: autoPausedMessage } });
+      return;
+    }
+
+    const intake = evidence.intake ?? capability.intake;
+    const entrySeq = evidence.entrySeq;
+    const visitBody = {
+      dataEpoch: evidence.dataEpoch,
+      entryId: evidence.entryId,
+      entrySeq,
+      sessionId: visit.sessionId,
+      intake,
+      selectedIds: [...evidence.selectedIds],
+      lowerWatermark: evidence.watermark.watermark,
+      watermarkSignature: evidence.watermark.watermarkSignature,
+      watermarkSnapshotAt: evidence.watermark.watermarkSnapshotAt,
+      watermarkValidUntil: evidence.watermark.watermarkValidUntil,
+      candidateDigest: evidence.candidateDigest,
+      candidateCount: evidence.candidateCount,
+      candidateChunkCount: evidence.candidateChunkCount,
+    };
+    setSync('pending', null);
+    // 2) 只登记访问：重试复用同一 entryId/entrySeq（服务端按原访问重放，不另取 U）。
+    let created: AttentionVisitDto | null = null;
+    for (let attempt = 0; attempt < 2 && !created; attempt += 1) {
+      try {
+        created = await api.createAttentionVisit(visitBody, signal, identity, pg);
+      } catch (error) {
+        if (stopped()) return;
+        if (error instanceof ApiClientError && error.status === 0 && error.code !== 'SERVICE_CHANGED' && attempt === 0) {
+          await sleep(120);
+          if (stopped()) return;
+          continue;
+        }
+        handleVisitError(error);
+        return;
+      }
+    }
+    if (stopped() || !created) return;
+    const visitId = created.visitId;
+    scope.visitServer = { clientVisitId: visit.id, visitId, entrySeq, identity };
+
+    // 3) 逐块提交已显示 K（每块携带原页凭证、摘要、行数与最小身份；同块幂等）。
+    for (const chunk of evidence.chunks) {
+      if (stopped()) return;
+      let submitted = false;
+      for (let attempt = 0; attempt < 2 && !submitted; attempt += 1) {
+        try {
+          await api.submitAttentionVisitKChunk({
+            visitId, chunkNo: chunk.chunkNo, pageProof: chunk.pageProof, digest: chunk.digest,
+            rowCount: chunk.rowCount, ordinalStart: chunk.ordinalStart, items: chunk.items,
+          }, signal, identity, pg);
+          submitted = true;
+        } catch (error) {
+          if (stopped()) return;
+          if (error instanceof ApiClientError && error.status === 0 && error.code !== 'SERVICE_CHANGED' && attempt === 0) {
+            await sleep(120);
+            if (stopped()) return;
+            continue;
+          }
+          handleVisitError(error);
+          return;
+        }
+      }
+      if (!submitted) return;
+    }
+
+    // 4) 只查原访问状态直到封存（迟到/断线只查原结果，不补页、不写读态）。
+    let status: AttentionVisitStatus | null = null;
+    let pollMs = 60;
+    let statusFailures = 0;
+    for (let polls = 0; polls < 20000 && !stopped(); polls += 1) {
+      try {
+        status = await api.getAttentionVisitStatus({ visitId, entrySeq }, signal, identity);
+        statusFailures = 0;
+      } catch (error) {
+        if (stopped()) return;
+        if (error instanceof ApiClientError && error.status === 0 && error.code !== 'SERVICE_CHANGED' && statusFailures < 2) {
+          statusFailures += 1;
+          await sleep(Math.min(pollMs * 2, 1000));
+          continue;
+        }
+        handleVisitError(error);
+        return;
+      }
+      if (stopped()) return;
+      if (status.sealed) break;
+      if (status.queueState === 'closed' || status.queueState === 'expired' || status.closedAt) {
+        setSync('closed', visitClosedMessage);
+        return;
+      }
+      if (status.scanDone && status.candidateChunkCount === evidence.candidateChunkCount &&
+          status.candidateCount === evidence.candidateCount &&
+          status.receivedChunkCount >= status.candidateChunkCount) {
+        // 扫描完成且分块已齐仍未封存：原清单与服务端不一致，按原范围失效处理。
+        setSync('stale', visitStaleMessage);
+        return;
+      }
+      const notice = status.queue?.remainingNotice ?? null;
+      if (status.queue?.stalled && notice) setSync('partial', notice);
+      else setSync('pending', null);
+      await sleep(pollMs);
+      pollMs = Math.min(Math.round(pollMs * 1.5), 400);
+    }
+    if (stopped() || !status || !status.sealed) return;
+
+    const totalBatches = status.totalBatches;
+    const closeCompleted = () => {
+      if (scope.visitServer?.clientVisitId === visit.id) scope.visitServer = null;
+      if (api.isRequestIdentityCurrent(identity)) {
+        void api.closeAttentionVisit({ visitId, entrySeq }, undefined, identity).catch(() => undefined);
+      }
+    };
+    if (!totalBatches) {
+      // 原访问范围没有可核对来源（均已读/结清/不在范围）：无写完成并关闭。
+      setSync('closed', null);
+      closeCompleted();
+      return;
+    }
+
+    const outcomes = { ambiguous: 0, eligibleUnchanged: 0, changed: 0 };
+    const applyResult = (result: AttentionVisitReadResult) => {
+      try {
+        const revision = BigInt(result.revision);
+        if (revision > scope.revision) scope.revision = revision;
+      } catch { /* 服务端版本始终为十进制字符串；异常时由刷新对账 */ }
+      for (const item of result.perItemResult ?? []) {
+        if (item.changed) outcomes.changed += 1;
+        else if (item.outcome === 'ambiguous') outcomes.ambiguous += 1;
+        else if (item.outcome === 'eligible') outcomes.eligibleUnchanged += 1;
+      }
+    };
+    for (let batchNo = 1; batchNo <= totalBatches; batchNo += 1) {
+      if (stopped()) return;
+      setSync('pending', null);
+      let accepted: AttentionVisitBatchAccept | null = null;
+      try {
+        accepted = await api.acceptAttentionVisitBatch({
+          visitId, batchNo, pageConfirmed: true, entryId: evidence.entryId, entrySeq,
+        }, signal, identity, pg);
+      } catch (error) {
+        if (stopped()) return;
+        if (error instanceof ApiClientError && error.status === 0 && error.code !== 'SERVICE_CHANGED') {
+          // 接纳回执丢失：只查原批状态，不盲重试（提交许可只随原回执下发）。
+          const probed = await probeBatchState(visitId, batchNo, entrySeq, signal);
+          if (stopped()) return;
+          if (probed?.state === 'committed' && probed.resultSummary) {
+            applyResult(probed.resultSummary);
+            await refreshView();
+            continue;
+          }
+          setSync('unknown', visitUnknownMessage);
+          return;
+        }
+        handleVisitError(error);
+        return;
+      }
+      if (stopped()) return;
+      // 同一事件循环同步复核：当前 entryId/entrySeq 与原访问未变、页面仍可读、身份同代；检查与最终提交之间不 await。
+      if (scopeRef.current !== scope || scope.visit !== visit || signal.aborted ||
+          !api.isRequestIdentityCurrent(identity) || (contextRef.current?.permissionGeneration ?? null) !== pg ||
+          scope.activatedVisit !== visit.id) return;
+      setSync('accepted', null);
+      let result: AttentionVisitReadResult | null = null;
+      try {
+        result = await api.commitAttentionVisitRead({ visitId, batchNo, commitPermit: accepted.commitPermit, entrySeq },
+          signal, identity, pg);
+      } catch (error) {
+        if (stopped()) {
+          // 切走后迟到：只查原批结果，绝不补发最终写。
+          void probeBatchState(visitId, batchNo, entrySeq, undefined).catch(() => undefined);
+          return;
+        }
+        if (unknownWriteResult(error)) {
+          // 回执丢失：先只查原批；仍为 accepted 且页面仍在时按同一许可补送最多一次。
+          const probed = await probeBatchState(visitId, batchNo, entrySeq, signal);
+          if (stopped()) return;
+          if (probed?.state === 'committed' && probed.resultSummary) {
+            result = probed.resultSummary;
+          } else if (probed?.state === 'accepted') {
+            try {
+              result = await api.commitAttentionVisitRead({ visitId, batchNo, commitPermit: accepted.commitPermit, entrySeq },
+                signal, identity, pg);
+            } catch (retryError) {
+              if (stopped()) return;
+              if (unknownWriteResult(retryError)) {
+                const after = await probeBatchState(visitId, batchNo, entrySeq, signal);
+                if (stopped()) return;
+                if (after?.state === 'committed' && after.resultSummary) result = after.resultSummary;
+              } else {
+                handleVisitError(retryError);
+                return;
+              }
+            }
+          }
+          if (!result) { setSync('unknown', visitUnknownMessage); return; }
+        } else {
+          handleVisitError(error);
+          return;
+        }
+      }
+      if (stopped()) return;
+      if (result) {
+        applyResult(result);
+        await refreshView();
+        if (stopped()) return;
+      }
+    }
+    if (stopped()) return;
+    if (outcomes.ambiguous > 0 || outcomes.eligibleUnchanged > 0) {
+      // 逐条难判或未写成的事项继续提醒；已证旧项照常标读，绝不把整批保留或漏掉已证旧项。
+      setSync('partial', visitPartialMessage);
+    } else {
+      setSync('closed', null);
+    }
+    closeCompleted();
+  }, [api, ownerId, scope, handleFailure, publish, refreshView, newProtocol, capabilityBinding, acceptCapability,
+    markCapabilityFailure]);
 
   return { ...snapshot, refresh, refreshView, loadPage, loadGroup, update, beginVisit, cancelVisit, markSessionRead };
 }

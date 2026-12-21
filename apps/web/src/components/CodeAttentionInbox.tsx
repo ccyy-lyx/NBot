@@ -5,7 +5,8 @@ import type { CodeAttentionEventDto, CodeAttentionGroupDto, CodeSessionDto } fro
 import type { AttentionRenderedEntry, useCodeAttention } from '../hooks/useCodeAttention';
 
 type InboxState = Pick<ReturnType<typeof useCodeAttention>,
-  'summary' | 'pages' | 'groups' | 'loading' | 'busy' | 'error' | 'denied' | 'refresh' | 'loadPage' | 'loadGroup' | 'update'>;
+  'summary' | 'pages' | 'groups' | 'loading' | 'busy' | 'error' | 'denied' | 'refresh' | 'loadPage' | 'loadGroup' | 'update'>
+  & Partial<Pick<ReturnType<typeof useCodeAttention>, 'visitSync' | 'capability'>>;
 export interface CodeAttentionInboxProps {
   state: InboxState;
   sessions: CodeSessionDto[];
@@ -21,8 +22,13 @@ export function CodeAttentionInbox({ state, sessions, onClose, onBeforeOpenSessi
   const [showIgnored, setShowIgnored] = useState(false);
   const [expanded, setExpanded] = useState<string[]>([]);
   const panel = useRef<HTMLDialogElement>(null);
-  const { summary, pages, groups, loading, busy, error, denied, refresh, loadPage, loadGroup, update } = state;
+  const { summary, pages, groups, loading, busy, error, denied, refresh, loadPage, loadGroup, update,
+    visitSync, capability } = state;
   const disabled = Boolean(busy) || loading;
+  // S22：能力与访问同步的明确中文状态；断网/无权不画成需升级。
+  const capabilityNotice = capability && capability.state !== 'ready' && capability.state !== 'unknown' &&
+    capability.state !== 'denied' ? capability.message : null;
+  const syncNotice = visitSync && visitSync.message && visitSync.message !== error ? visitSync.message : null;
 
   useEffect(() => {
     const dialog = panel.current;
@@ -121,6 +127,8 @@ export function CodeAttentionInbox({ state, sessions, onClose, onBeforeOpenSessi
         </header>
         <div className="grid gap-4 overflow-y-auto p-4">
           {denied ? <p role="alert" style={{ color: 'var(--red)' }}>无权查看收件箱。</p> : <>
+            {capabilityNotice && <p role="status" className="text-xs" style={{ color: 'var(--muted)' }}>{capabilityNotice}</p>}
+            {syncNotice && <p role="status" className="text-xs" style={{ color: 'var(--muted)' }}>{syncNotice}</p>}
             {summary && <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
               <span>{summary.counts.unreadCount} 条未读</span>
               <span>{summary.counts.pendingCount} 条待处理{summary.counts.ignoredPendingCount > 0 && `（${summary.counts.ignoredPendingCount} 条已忽略）`}</span>

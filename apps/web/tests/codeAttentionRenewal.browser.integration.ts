@@ -1594,6 +1594,8 @@ async function main() {
       read_at: string | null; ignored_at: string | null; data_epoch: string;
     }>(`SELECT read_at::text AS read_at, ignored_at::text AS ignored_at, data_epoch::text AS data_epoch
         FROM code_attention_events WHERE id = $1::uuid`, [id]))[0];
+    // S22：真实 App 冷启 /code 的合法自动访问收尾后，后续禁止场景改为与此基线比较（不得新增）。
+    let autoVisitBaseline: { visits: number; batches: number; visitsRead: number } | null = null;
     const visitCounts = async () => (await bundle!.dbContext.query<{
       visits: number; batches: number; visitsRead: number;
     }>(`SELECT (SELECT COUNT(*)::int FROM code_attention_visits) AS visits,
@@ -1605,9 +1607,77 @@ async function main() {
         FROM code_attention_refresh_intents WHERE intent_id = $1::uuid`, [intentId]))[0];
     const assertZeroAutoVisits = async (label: string) => {
       const counts = await visitCounts();
-      check(counts.visits === 0 && counts.batches === 0 && counts.visitsRead === 0,
-        `${label}: 不应产生自动访问/批次/标读项: ${JSON.stringify(counts)}`);
+      if (autoVisitBaseline === null) {
+        check(counts.visits === 0 && counts.batches === 0 && counts.visitsRead === 0,
+          `${label}: 不应产生自动访问/批次/标读项: ${JSON.stringify(counts)}`);
+        return;
+      }
+      check(counts.visits === autoVisitBaseline.visits && counts.batches === autoVisitBaseline.batches &&
+        counts.visitsRead === autoVisitBaseline.visitsRead,
+      `${label}: 真实 App 冷启合法访问之后又新增了自动访问/批次/标读项: ${JSON.stringify({ baseline: autoVisitBaseline, now: counts })}`);
     };
+    // S22：真实 App 冷启 /code 会发起合法自动访问；按真实网络与数据库核对访问链与库内结果。
+    type S22VisitRow = {
+      visit_id: string; entry_id: string; entry_seq: string; session_id: string; data_epoch: string;
+      lower_revision: string; upper_revision: string; has_lower_watermark: boolean; queue_state: string;
+      sealed_at: string | null; closed_at: string | null; candidate_digest: string; candidate_count: number;
+      candidate_chunk_count: number; k_received_chunks: number; selected_ids: unknown; sid: string;
+    };
+    type S22BatchRow = {
+      visit_id: string; batch_no: number; state: string;
+      result_summary: {
+        counts?: { unreadCount?: number; pendingCount?: number; ignoredPendingCount?: number };
+        revision?: string;
+        perItemResult?: Array<{ kind: string; sourceId?: string | null; sourceEventId: string; outcome: string; changed: boolean }>;
+      } | null;
+    };
+    type S22EventRow = {
+      id: string; kind: string; source_id: string | null; code_session_id: string; born_revision: string | null;
+      eligibility_from_revision: string | null; eligibility_changed_revision: string | null;
+      read_at: string | null; ignored_at: string | null; settled_at: string | null;
+    };
+    const loadVisitAudit = async () => ({
+      visits: await bundle!.dbContext.query<S22VisitRow>(
+        `SELECT visit_id::text AS visit_id, entry_id::text AS entry_id, entry_seq::text AS entry_seq,
+                session_id::text AS session_id, data_epoch::text AS data_epoch,
+                lower_revision::text AS lower_revision, upper_revision::text AS upper_revision,
+                has_lower_watermark, queue_state, sealed_at::text AS sealed_at, closed_at::text AS closed_at,
+                candidate_digest, candidate_count, candidate_chunk_count, k_received_chunks, selected_ids, sid
+           FROM code_attention_visits ORDER BY created_at, visit_id`),
+      batches: await bundle!.dbContext.query<S22BatchRow>(
+        `SELECT visit_id::text AS visit_id, batch_no, state, result_summary
+           FROM code_attention_visit_batches ORDER BY visit_id, batch_no`),
+      events: await bundle!.dbContext.query<S22EventRow>(
+        `SELECT id::text AS id, kind::text AS kind, source_id::text AS source_id, code_session_id::text AS code_session_id,
+                born_revision::text AS born_revision, eligibility_from_revision::text AS eligibility_from_revision,
+                eligibility_changed_revision::text AS eligibility_changed_revision,
+                read_at::text AS read_at, ignored_at::text AS ignored_at, settled_at::text AS settled_at
+           FROM code_attention_events ORDER BY occurred_at, id`),
+    });
+    const visitDbState = async () => (await bundle!.dbContext.query<{
+      visits: number; batches: number; chunks: number; items: number; candidates: number; historyRefs: number;
+    }>(`SELECT (SELECT COUNT(*)::int FROM code_attention_visits) AS visits,
+               (SELECT COUNT(*)::int FROM code_attention_visit_batches) AS batches,
+               (SELECT COUNT(*)::int FROM code_attention_visit_k_chunks) AS chunks,
+               (SELECT COUNT(*)::int FROM code_attention_visit_k_items) AS items,
+               (SELECT COUNT(*)::int FROM code_attention_visit_candidates) AS candidates,
+               (SELECT COUNT(*)::int FROM code_attention_visit_history_refs) AS "historyRefs"`))[0]!;
+    const waitRealAppVisitSettled = async (browser: string, label: string) => until(async () => {
+      const state = await browserState(browser);
+      const visits = state.requests.filter((item) => item.path.startsWith('/api/v1/code/attention/visits'));
+      const last = visits[visits.length - 1];
+      return visits.some((item) => item.method === 'POST' && item.path === '/api/v1/code/attention/visits') &&
+        visits.every((item) => item.status !== null) &&
+        Boolean(last && last.method === 'POST' && last.path === '/api/v1/code/attention/visits/close' && last.status === 200);
+    }, Boolean, label, 25_000);
+    const isUuidText = (value: unknown): value is string =>
+      typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+    const isHexDigestText = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+    const isDottedDecimalText = (value: unknown): value is string =>
+      typeof value === 'string' && /^(0|[1-9]\d{0,24})$/.test(value);
+    const visitRequestSummary = (requests: BrowserRequest[]) => requests
+      .filter((item) => item.path.startsWith('/api/v1/code/attention/visits'))
+      .map(summarizeRequest);
     const assertNoLegacyRead = (requests: BrowserRequest[], label: string) => {
       const legacy = requests.filter((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events'
         && item.bodyText?.includes('"action":"read"'));
@@ -2515,30 +2585,158 @@ async function main() {
           item.pendingCount === currentCounts.json.data!.counts.pendingCount && item.attentionProtocol === '1'),
         `真实 App 首屏 GET 未观察到 R1/当前计数: ${JSON.stringify(appInitial.attentionResponses)}`);
         assertNoLegacyRead(appInitial.requests, 'real-app-initial');
-        assertNoAutoVisitRequests(appInitial.requests, 'real-app-initial');
-        await assertZeroAutoVisits('real-app-before-read');
+        // S22：真实 App 冷启 /code 会发起合法自动访问（无已显示收件箱行，K 为空）；等访问链收尾后按真实网络与数据库逐项核对。
+        await waitRealAppVisitSettled(appBrowser, '真实 App 冷启合法访问链收尾');
+        const appLoaded = await browserState(appBrowser);
+        const coldVisitReqs = appLoaded.requests.filter((item) => item.path.startsWith('/api/v1/code/attention/visits'));
+        const coldVisitCreates = coldVisitReqs.filter((item) => item.method === 'POST' && item.path === '/api/v1/code/attention/visits');
+        check(coldVisitCreates.length === 1 && coldVisitCreates[0]!.status === 200,
+          `真实 App 冷启应恰登记 1 次合法访问: ${JSON.stringify(visitRequestSummary(appLoaded.requests))}`);
+        const coldVisitBody = JSON.parse(coldVisitCreates[0]!.bodyText ?? '{}') as Record<string, unknown>;
+        check(isUuidText(coldVisitBody.entryId) && isDottedDecimalText(coldVisitBody.entrySeq) && coldVisitBody.entrySeq !== '0',
+          `真实 App 冷启访问 entryId/entrySeq 非法: ${JSON.stringify({ entryId: coldVisitBody.entryId, entrySeq: coldVisitBody.entrySeq })}`);
+        check(coldVisitBody.sessionId === codeSessionId, `真实 App 冷启访问会话不符: ${String(coldVisitBody.sessionId)}`);
+        check(isUuidText(coldVisitBody.dataEpoch), `真实 App 冷启访问 dataEpoch 非法: ${String(coldVisitBody.dataEpoch)}`);
+        check(typeof coldVisitBody.intake === 'string' && coldVisitBody.intake.length >= 32 && coldVisitBody.intake.length <= 4096,
+          '真实 App 冷启访问缺少有效 intake');
+        check(isDottedDecimalText(coldVisitBody.lowerWatermark) && typeof coldVisitBody.watermarkSignature === 'string' &&
+          coldVisitBody.watermarkSignature.length >= 16 && typeof coldVisitBody.watermarkSnapshotAt === 'string' &&
+          coldVisitBody.watermarkSnapshotAt.length >= 20 && typeof coldVisitBody.watermarkValidUntil === 'string' &&
+          coldVisitBody.watermarkValidUntil.length >= 20, '真实 App 冷启访问缺少点击前冻结的签名水位');
+        check(isHexDigestText(coldVisitBody.candidateDigest) && coldVisitBody.candidateCount === 0 &&
+          coldVisitBody.candidateChunkCount === 0 && Array.isArray(coldVisitBody.selectedIds) &&
+          coldVisitBody.selectedIds.length === 0,
+        `真实 App 冷启无已显示收件箱行，候选清单应为空: ${JSON.stringify({
+          digest: coldVisitBody.candidateDigest, count: coldVisitBody.candidateCount,
+          chunks: coldVisitBody.candidateChunkCount, selected: coldVisitBody.selectedIds,
+        })}`);
+        check(!coldVisitReqs.some((item) => item.path.endsWith('/visits/k-chunks')),
+          `真实 App 冷启空候选访问不应提交 K 分块: ${JSON.stringify(visitRequestSummary(appLoaded.requests))}`);
+        check(coldVisitReqs.some((item) => item.method === 'POST' && item.path === '/api/v1/code/attention/visits/status' &&
+          item.status === 200) && coldVisitReqs[coldVisitReqs.length - 1]!.path === '/api/v1/code/attention/visits/close' &&
+          coldVisitReqs[coldVisitReqs.length - 1]!.status === 200,
+        `真实 App 冷启访问链缺少状态查询或正常关闭: ${JSON.stringify(visitRequestSummary(appLoaded.requests))}`);
+        const coldVisitAudit = await loadVisitAudit();
+        const coldVisitRow = coldVisitAudit.visits.find((row) =>
+          row.entry_id === coldVisitBody.entryId && row.entry_seq === String(coldVisitBody.entrySeq));
+        check(Boolean(coldVisitRow), `真实 App 冷启访问未落库: ${JSON.stringify(coldVisitAudit.visits)}`);
+        const coldVisit = coldVisitRow!;
+        check(coldVisit.session_id === codeSessionId && coldVisit.data_epoch === coldVisitBody.dataEpoch &&
+          coldVisit.has_lower_watermark === true && coldVisit.lower_revision === coldVisitBody.lowerWatermark &&
+          coldVisit.candidate_digest === coldVisitBody.candidateDigest && coldVisit.candidate_count === 0 &&
+          coldVisit.candidate_chunk_count === 0 && coldVisit.k_received_chunks === 0 &&
+          coldVisit.sealed_at !== null && coldVisit.queue_state === 'closed' && coldVisit.closed_at !== null,
+        `真实 App 冷启访问落库字段不符: ${JSON.stringify(coldVisitRow)}`);
+        check(BigInt(coldVisit.upper_revision) >= BigInt(coldVisit.lower_revision),
+          `真实 App 冷启访问 U 小于 L: ${JSON.stringify({ lower: coldVisit.lower_revision, upper: coldVisit.upper_revision })}`);
+        // S22（03 L1549 勘误，02 §5.3 / AC-017）：K 空仅表示无已显示收件箱行；服务端按固定 L/U 扫描该会话未读项并出批。
+        const coldVisitBatches = coldVisitAudit.batches.filter((batch) => batch.visit_id === coldVisit.visit_id);
+        check(coldVisitBatches.length === 1 && coldVisitBatches[0]!.state === 'committed',
+          `真实 App 冷启访问应对应恰 1 个 committed 扫描批次: ${JSON.stringify(coldVisitBatches.map((batch) => ({ batchNo: batch.batch_no, state: batch.state })))}`);
+        const coldBatch = coldVisitBatches[0]!;
+        const coldBatchBody = (item: BrowserRequest): Record<string, unknown> => {
+          try { return JSON.parse(item.bodyText ?? '{}') as Record<string, unknown>; } catch { return {}; }
+        };
+        const coldAccepts = coldVisitReqs.filter((item) => item.method === 'POST' && item.path.endsWith('/visits/batches/accept') &&
+          Number(coldBatchBody(item).batchNo) === coldBatch.batch_no);
+        const coldReads = coldVisitReqs.filter((item) => item.method === 'PATCH' && item.path.endsWith('/visits/read') &&
+          Number(coldBatchBody(item).batchNo) === coldBatch.batch_no);
+        check(coldAccepts.length === 1 && coldAccepts[0]!.status === 200 && coldReads.length === 1 && coldReads[0]!.status === 200,
+          `真实 App 冷启扫描批次应恰 1 次接纳与 1 次提交且均 200: ${JSON.stringify(visitRequestSummary(appLoaded.requests))}`);
+        const coldPerItem = coldBatch.result_summary?.perItemResult ?? [];
+        const coldChanged = coldPerItem.filter((item) => item.changed);
+        const coldAmbiguous = coldPerItem.filter((item) => !item.changed && item.outcome === 'ambiguous');
+        const coldEventById = new Map(coldVisitAudit.events.map((event) => [event.id, event]));
+        check(coldChanged.length === 33 && coldAmbiguous.length === 2 && coldPerItem.length === 35,
+          `真实 App 冷启扫描批次逐项结果数量不符: ${JSON.stringify({ changed: coldChanged.length, ambiguous: coldAmbiguous.length, total: coldPerItem.length })}`);
+        for (const item of coldPerItem) {
+          const event = coldEventById.get(item.sourceEventId);
+          check(Boolean(event), `真实 App 冷启批次引用未知事项 ${item.sourceEventId}`);
+          if (item.changed) {
+            check(item.outcome === 'eligible', `真实 App 冷启非 eligible 事项被标读: ${JSON.stringify(item)}`);
+            check(event!.born_revision !== null && BigInt(event!.born_revision) <= BigInt(coldVisit.lower_revision),
+              `真实 App 冷启被标读事项不是点击前已证旧项: ${JSON.stringify({ event: event!.id, born: event!.born_revision, lower: coldVisit.lower_revision })}`);
+            check(event!.read_at !== null, `真实 App 冷启已标读事项在库中仍为未读: ${event!.id}`);
+          } else {
+            check(item.outcome === 'ambiguous' && event!.born_revision === null && event!.read_at === null,
+              `真实 App 冷启难判事项应保持未读: ${JSON.stringify({ item, born: event!.born_revision, readAt: event!.read_at })}`);
+          }
+        }
+        const coldChangedIds = new Set(coldChanged.map((item) => item.sourceEventId));
+        check(coldChangedIds.has(newEventId),
+          `真实 App 冷启自动标读应含已证旧的 newEventId: ${JSON.stringify({ newEventId, lower: coldVisit.lower_revision })}`);
+        const [newEventAfterCold] = await bundle!.dbContext.query<{ id: string; read_at: string | null; born_revision: string | null }>(
+          `SELECT id::text AS id, read_at::text AS read_at, born_revision::text AS born_revision
+             FROM code_attention_events WHERE id = $1::uuid`, [newEventId]);
+        check(Boolean(newEventAfterCold) && newEventAfterCold!.read_at !== null && newEventAfterCold!.born_revision !== null &&
+          BigInt(newEventAfterCold!.born_revision) <= BigInt(coldVisit.lower_revision),
+        `真实 App 冷启已证旧 newEventId 应由自动访问标读: ${JSON.stringify({ row: newEventAfterCold, lower: coldVisit.lower_revision })}`);
+        const coldAmbiguousIds = coldAmbiguous.map((item) => item.sourceEventId);
+        check(coldAmbiguousIds.includes(naturalRecentId),
+          `真实 App 冷启难判未读项应含 born_revision 缺失的近期失败事项: ${JSON.stringify(coldAmbiguousIds)}`);
+        const coldUnreadEvents = coldVisitAudit.events.filter((event) =>
+          event.read_at === null && event.ignored_at === null && event.settled_at === null);
+        check(coldUnreadEvents.length === 2 && coldUnreadEvents.every((event) => coldAmbiguousIds.includes(event.id)),
+          `真实 App 冷启后未读应为 2 条 ambiguous 事项: ${JSON.stringify(coldUnreadEvents.map((event) => ({ id: event.id, kind: event.kind, born: event.born_revision })))}`);
+        const coldIgnoredEvents = coldVisitAudit.events.filter((event) => event.ignored_at !== null);
+        check(coldIgnoredEvents.length === 3 && coldIgnoredEvents.every((event) => event.read_at === null && !coldChangedIds.has(event.id)),
+          `真实 App 冷启后 3 条 ignored 事项应保持原状: ${JSON.stringify(coldIgnoredEvents.map((event) => ({ id: event.id, readAt: event.read_at })))}`);
+        check(coldBatch.result_summary?.counts?.unreadCount === 2,
+          `真实 App 冷启批次结果 unreadCount 应为 2: ${JSON.stringify(coldBatch.result_summary?.counts)}`);
+        // S22：冷启访问的扫描批次提交后版本由 R1 推进；弹窗列表响应应带提交后的当前版本、计数与新 lead id。
+        const coldRevision = coldBatch.result_summary?.revision ?? null;
+        check(typeof coldRevision === 'string' && isDottedDecimalText(coldRevision) && BigInt(coldRevision) > BigInt(R1),
+          `真实 App 冷启批次提交应推进版本: ${JSON.stringify({ R1, coldRevision })}`);
+        const realAppVisitBaseline = await visitDbState();
+        const appLoadedRequestCount = appLoaded.requests.length;
+        const coldStartVisitSummary = {
+          visitId: coldVisit.visit_id, lowerWatermark: coldVisit.lower_revision, upperRevision: coldVisit.upper_revision,
+          candidateCount: coldVisit.candidate_count,
+          batch: {
+            batchNo: coldBatch.batch_no, state: coldBatch.state, changed: coldChanged.length, ambiguous: coldAmbiguous.length,
+            unreadCount: coldBatch.result_summary?.counts?.unreadCount ?? null, ambiguousIds: coldAmbiguousIds,
+          },
+          calls: visitRequestSummary(appLoaded.requests).map((item) => `${item.method} ${item.path} ${item.status}`),
+        };
         await captureSessionScreenshot(appBrowser, 'real-app-workbench');
         // 打开真实「需要你」弹窗，断言窗口内有待处理行且三类列表响应带当前版本/计数/新 lead id。
         await evaluateIn(appBrowser, `document.querySelector('button[aria-label^="打开「需要你」"]').click()`);
-        await until(async () => {
-          const count = await dialogReadButtonCount(appBrowser);
-          return count > 0;
-        }, Boolean, '真实 App 收件箱弹窗与待处理标读按钮', 15_000);
+        // S22（03 L1549 勘误）：冷启后仍未读的 ambiguous 失败事项位于「最近动态」分组；先展开含「运行失败」的分组，直到「标为已读」按钮可见。
+        await until(async () => evaluateIn<boolean>(appBrowser, `(() => {
+          const dialog = document.querySelector('dialog[aria-label="需要你"]');
+          if (!dialog) return false;
+          if ([...dialog.querySelectorAll('button')].some((b) => (b.textContent || '').trim() === '标为已读')) return true;
+          const header = [...dialog.querySelectorAll('button[aria-expanded="false"]')].find((b) => /运行失败/.test(b.textContent || ''));
+          if (!header) return false;
+          header.click();
+          return false;
+        })()`, 'real-app-expand-ambiguous-group'), Boolean, '真实 App 收件箱弹窗与待处理标读按钮', 15_000);
         const appDialog = await browserState(appBrowser);
         const dialogDom = await domSnapshot(appBrowser);
         const dialogButtonsBefore = await dialogReadButtonCount(appBrowser);
         assertAttentionGetProtocol(appDialog.requests, 'real-app-dialog');
-        check(appDialog.attentionResponses.some((item) => item.status === 200 && item.revision === R1 &&
+        check(appDialog.attentionResponses.some((item) => item.status === 200 && item.revision === coldRevision &&
           item.pendingCount === currentCounts.json.data!.counts.pendingCount && item.leadPendingId === newEventId),
-        `真实 App 收件箱响应缺少 R1/当前计数/新 lead id: ${JSON.stringify(appDialog.attentionResponses.map((item) => ({
+        `真实 App 收件箱响应缺少当前版本/计数/新 lead id: ${JSON.stringify({ coldRevision, responses: appDialog.attentionResponses.map((item) => ({
           path: item.path, revision: item.revision, pendingCount: item.pendingCount, leadPendingId: item.leadPendingId,
-        })))}`);
+        })) })}`);
         assertNoLegacyRead(appDialog.requests, 'real-app-dialog');
-        assertNoAutoVisitRequests(appDialog.requests, 'real-app-dialog');
-        const beforeUnreadRows = await bundle!.dbContext.query<{ id: string }>(
-          `SELECT id::text AS id FROM code_attention_events
+        // 仅打开铃铛（收件箱弹窗）这段保持零新增 /visits* 与零新增访问库记录：以冷启合法访问收尾为基线。
+        assertNoAutoVisitRequests(appDialog.requests.slice(appLoadedRequestCount), 'real-app-dialog');
+        check(!appDialog.requests.slice(appLoadedRequestCount).some((item) => item.path.startsWith('/api/v1/code/attention/visits')),
+          `仅打开铃铛出现 /visits* 请求: ${JSON.stringify(visitRequestSummary(appDialog.requests.slice(appLoadedRequestCount)))}`);
+        const dialogVisitState = await visitDbState();
+        check(JSON.stringify(dialogVisitState) === JSON.stringify(realAppVisitBaseline),
+          `仅打开铃铛新增了访问库记录: ${JSON.stringify({ baseline: realAppVisitBaseline, now: dialogVisitState })}`);
+        // S22（03 L1549 勘误）：手动标读目标改为冷启访问后仍未读的 ambiguous 事项（born_revision IS NULL 的 failed 行）。
+        const beforeUnreadRows = await bundle!.dbContext.query<{ id: string; born_revision: string | null; kind: string }>(
+          `SELECT id::text AS id, born_revision::text AS born_revision, kind::text AS kind FROM code_attention_events
             WHERE owner_user_id = $1::uuid AND read_at IS NULL AND ignored_at IS NULL AND settled_at IS NULL`, [ownerId]);
         const beforeUnreadIds = new Set(beforeUnreadRows.map((row) => row.id));
+        check(beforeUnreadRows.length === 2 && beforeUnreadRows.every((row) => row.born_revision === null &&
+          row.kind === 'failed' && coldAmbiguousIds.includes(row.id)),
+        `真实 App 弹窗待手动标读集合应为 2 条 ambiguous 未读: ${JSON.stringify(beforeUnreadRows)}`);
+        const manualRequestBaseline = (await browserState(appBrowser)).requests.length;
         const clicked = await evaluateIn<Record<string, unknown>>(appBrowser, `(() => {
           const dialog = document.querySelector('dialog[aria-label="需要你"]');
           if (!dialog) return { ok: false };
@@ -2557,7 +2755,11 @@ async function main() {
           const changed = rows.map((row) => row.id);
           return changed.length === 1 ? changed : null;
         }, Boolean, '真实 App 标读恰 1 条落库', 20_000) as string[];
-        check(newlyRead[0] === newEventId, `真实 App 首个标读应命中新 lead 事项: ${newlyRead[0]} vs ${newEventId}`);
+        const manualTargetId = newlyRead[0]!;
+        check(beforeUnreadIds.has(manualTargetId) && coldAmbiguousIds.includes(manualTargetId),
+          `真实 App 首个标读应命中冷启后仍未读的 ambiguous 事项: ${manualTargetId} vs ${JSON.stringify(coldAmbiguousIds)}`);
+        check(String(clicked.rowTitle ?? '').includes('运行失败'),
+          `真实 App 首个「标为已读」应位于 ambiguous 运行失败行: ${JSON.stringify(clicked)}`);
         await until(async () => {
           const count = await dialogReadButtonCount(appBrowser);
           return count === dialogButtonsBefore - 1;
@@ -2566,8 +2768,8 @@ async function main() {
         const readAfter = await bundle!.dbContext.query<{ id: string }>(
           `SELECT id::text AS id FROM code_attention_events WHERE id = ANY($1::uuid[]) AND read_at IS NOT NULL`,
           [[...beforeUnreadIds]]);
-        check(readAfter.length === 1 && readAfter[0]!.id === newEventId,
-          `真实 App 标读应恰 1 条且不重复写: ${JSON.stringify(readAfter)}`);
+        check(readAfter.length === 1 && readAfter[0]!.id === manualTargetId,
+          `真实 App 标读应恰 1 条且不重复写: ${JSON.stringify({ readAfter, manualTargetId })}`);
         const appFinal = await browserState(appBrowser);
         const appFinalDom = await domSnapshot(appBrowser);
         assertAttentionGetProtocol(appFinal.requests, 'real-app-final');
@@ -2575,8 +2777,8 @@ async function main() {
           && item.path.startsWith('/api/v1/code/attention/events/'));
         check(readWrites.length === 1,
           `真实 App 标读应只发 1 次新版单条写: ${JSON.stringify(readWrites.map(summarizeRequest))}`);
-        check(readWrites[0]!.path === `/api/v1/code/attention/events/${newEventId}/read`
-          && readWrites[0]!.status === 200, `真实 App 标读路径或状态不符: ${JSON.stringify(readWrites.map(summarizeRequest))}`);
+        check(readWrites[0]!.path === `/api/v1/code/attention/events/${manualTargetId}/read`
+          && readWrites[0]!.status === 200, `真实 App 标读路径或状态不符: ${JSON.stringify({ manualTargetId, writes: readWrites.map(summarizeRequest) })}`);
         const readBody = JSON.parse(readWrites[0]!.bodyText ?? '{}') as Record<string, unknown>;
         check(Object.keys(readBody).length === 1 && typeof readBody.permissionGeneration === 'string' &&
           readBody.permissionGeneration === await permissionGenerationNow() && !('dataEpoch' in readBody),
@@ -2585,10 +2787,20 @@ async function main() {
         check(legacyBatchWrites.length === 0, `真实 App 不得发旧批量 PATCH: ${JSON.stringify(legacyBatchWrites.map(summarizeRequest))}`);
         const legacyActionRead = appFinal.requests.filter((item) => item.method === 'PATCH' && item.bodyText?.includes('"action":"read"'));
         check(legacyActionRead.length === 0, '真实 App 不得发旧 action=read');
-        assertNoAutoVisitRequests(appFinal.requests, 'real-app-final');
+        // 手动标读这段保持零新增 /visits* 与零新增访问库记录（冷启合法访问基线之上）。
+        const manualDelta = appFinal.requests.slice(manualRequestBaseline);
+        assertNoAutoVisitRequests(manualDelta, 'real-app-manual-read');
+        check(!manualDelta.some((item) => item.path.startsWith('/api/v1/code/attention/visits')),
+          `手动标读出现 /visits* 请求: ${JSON.stringify(visitRequestSummary(manualDelta))}`);
+        const finalVisitState = await visitDbState();
+        check(JSON.stringify(finalVisitState) === JSON.stringify(realAppVisitBaseline),
+          `真实 App 手动标读新增了访问库记录: ${JSON.stringify({ baseline: realAppVisitBaseline, now: finalVisitState })}`);
         const finalVisits = await visitCounts();
-        check(finalVisits.visits === 0 && finalVisits.batches === 0 && finalVisits.visitsRead === 0,
-          `真实 App 标读不得产生自动访问/批次/标读项: ${JSON.stringify(finalVisits)}`);
+        check(finalVisits.visits === realAppVisitBaseline.visits && finalVisits.batches === realAppVisitBaseline.batches &&
+          finalVisits.visitsRead === realAppVisitBaseline.items,
+        `真实 App 最终访问计数与冷启基线不符: ${JSON.stringify({ baseline: realAppVisitBaseline, final: finalVisits })}`);
+        autoVisitBaseline = { visits: realAppVisitBaseline.visits, batches: realAppVisitBaseline.batches,
+          visitsRead: realAppVisitBaseline.items };
         await captureSessionScreenshot(appBrowser, 'real-app-inbox-read');
         evidence.phases.realApp = {
           legacyProbe: { status: legacyProbe.status, code: legacyProbe.json.error?.code, legacyMode: legacyRow?.legacy_mode },
@@ -2636,9 +2848,11 @@ async function main() {
             leadPendingId: currentList.json.data.pending[0]?.id,
             counts: currentCounts.json.data.counts,
           },
-          newEventId, newCommand,
+          newEventId, newCommand, manualTargetId, coldAmbiguousIds,
           appInitialDom, dialogDom, dialogButtonsBefore, clicked,
           newReadIds: newlyRead, finalVisits,
+          coldVisit: coldStartVisitSummary,
+          dialogVisitState, finalVisitState,
           readWrite: summarizeRequest(readWrites[0]!),
           readBodyKeys: Object.keys(readBody),
           appRequests: appFinal.requests.map(summarizeRequest),
@@ -2664,6 +2878,22 @@ async function main() {
             capturedAt: new Date().toISOString(), diag: JSON.parse(diag), snap, state,
           }, null, 2)), 'utf8');
         } catch { /* ignore app diagnostic */ }
+        try {
+          const audit = await loadVisitAudit();
+          const visitState = await visitDbState();
+          const newEventLookup = await bundle!.dbContext.query<{ id: string; read_at: string | null; born_revision: string | null }>(
+            `SELECT e.id::text AS id, e.read_at::text AS read_at, e.born_revision::text AS born_revision
+               FROM code_attention_events e JOIN code_approvals a ON a.id = e.source_id
+              WHERE a.command_text = 'echo s25-app-authority-current' ORDER BY e.occurred_at DESC LIMIT 1`);
+          await writeFile(path.join(evidenceDir, 'app-failure-db.json'), JSON.stringify({
+            capturedAt: new Date().toISOString(), visitState,
+            newEventLookup, visits: audit.visits, batches: audit.batches,
+            events: audit.events.map((event) => ({ id: event.id, kind: event.kind, sourceId: event.source_id,
+              born: event.born_revision, from: event.eligibility_from_revision,
+              changed: event.eligibility_changed_revision, readAt: event.read_at, ignoredAt: event.ignored_at,
+              settledAt: event.settled_at, sessionId: event.code_session_id })),
+          }, null, 2), 'utf8');
+        } catch { /* ignore db diagnostic */ }
         throw error;
       } finally {
         appDebugSession = null;

@@ -223,6 +223,7 @@ function buildInjection(storedAuth: string): string {
     window.__countsWaiters = [];
     window.__writes = [];
     window.__requests = [];
+    window.__visitCalls = [];
     window.__requestedFrames = 0;
     window.__wsConnected = false;
     class FakeNotification {
@@ -274,7 +275,25 @@ function buildInjection(storedAuth: string): string {
           window.__writes.push(method + ' ' + url);
         }
       }
-      return originalFetch(...args);
+      let visitRecord = null;
+      try {
+        const parsedUrl = new URL(url, location.href);
+        if (parsedUrl.pathname.indexOf('/api/v1/code/attention/visits') === 0) {
+          let parsedBody = null;
+          const rawBody = args[1] && typeof args[1].body === 'string' ? args[1].body : null;
+          if (rawBody) { try { parsedBody = JSON.parse(rawBody); } catch { parsedBody = null; } }
+          visitRecord = { method, path: parsedUrl.pathname, body: parsedBody, status: null, error: false };
+          window.__visitCalls.push(visitRecord);
+        }
+      } catch {}
+      try {
+        const response = await originalFetch(...args);
+        if (visitRecord) visitRecord.status = response.status;
+        return response;
+      } catch (error) {
+        if (visitRecord) visitRecord.error = true;
+        throw error;
+      }
     };
   })();`;
 }
@@ -602,6 +621,194 @@ async function main() {
         Boolean, `精确原卡 ${kind}:${itemId} DOM 渲染`);
     };
 
+    // S22：有效通知点击（热态/冷启）进入真实 /code 后会触发合法访问链；以下辅助核对 S20 访问链与库内结果。
+    type VisitCallLog = {
+      method: string; path: string; status: number | null; error?: boolean; body: Record<string, unknown> | null;
+    };
+    type VisitAuditRows = {
+      visits: Array<{
+        visit_id: string; entry_id: string; entry_seq: string; session_id: string; data_epoch: string;
+        lower_revision: string; upper_revision: string; has_lower_watermark: boolean; queue_state: string;
+        sealed_at: string | null; closed_at: string | null; candidate_digest: string; candidate_count: number;
+        candidate_chunk_count: number; k_received_chunks: number; selected_ids: unknown; sid: string;
+      }>;
+      batches: Array<{
+        visit_id: string; batch_no: number; state: string;
+        result_summary: { perItemResult?: Array<{ kind: string; sourceId?: string | null; sourceEventId: string; outcome: string; changed: boolean }> } | null;
+      }>;
+      events: Array<{
+        id: string; kind: string; source_id: string | null; code_session_id: string; born_revision: string;
+        eligibility_from_revision: string; eligibility_changed_revision: string;
+        read_at: string | null; ignored_at: string | null; settled_at: string | null;
+      }>;
+    };
+    const readVisitCalls = () => evaluate<VisitCallLog[]>('window.__visitCalls.slice()');
+    const waitVisitSettled = (label: string, expectedCloses = 1) => until(async () => {
+      const calls = await readVisitCalls();
+      const closes = calls.filter((item) => item.method === 'POST' && item.path.endsWith('/visits/close') && item.status === 200);
+      const last = calls[calls.length - 1];
+      return closes.length >= expectedCloses && calls.every((item) => item.status !== null || item.error === true) &&
+        Boolean(last && last.method === 'POST' && last.path.endsWith('/visits/close') && last.status === 200);
+    }, Boolean, label, 25_000);
+    const loadVisitAuditRows = async (): Promise<VisitAuditRows> => ({
+      visits: await bundle!.dbContext.query<VisitAuditRows['visits'][number]>(
+        `SELECT visit_id::text AS visit_id, entry_id::text AS entry_id, entry_seq::text AS entry_seq,
+                session_id::text AS session_id, data_epoch::text AS data_epoch,
+                lower_revision::text AS lower_revision, upper_revision::text AS upper_revision,
+                has_lower_watermark, queue_state, sealed_at::text AS sealed_at, closed_at::text AS closed_at,
+                candidate_digest, candidate_count, candidate_chunk_count, k_received_chunks, selected_ids, sid
+           FROM code_attention_visits ORDER BY created_at, visit_id`),
+      batches: await bundle!.dbContext.query<VisitAuditRows['batches'][number]>(
+        `SELECT visit_id::text AS visit_id, batch_no, state, result_summary
+           FROM code_attention_visit_batches ORDER BY visit_id, batch_no`),
+      events: await bundle!.dbContext.query<VisitAuditRows['events'][number]>(
+        `SELECT id::text AS id, kind::text AS kind, source_id::text AS source_id, code_session_id::text AS code_session_id,
+                born_revision::text AS born_revision, eligibility_from_revision::text AS eligibility_from_revision,
+                eligibility_changed_revision::text AS eligibility_changed_revision,
+                read_at::text AS read_at, ignored_at::text AS ignored_at, settled_at::text AS settled_at
+           FROM code_attention_events ORDER BY occurred_at, id`),
+    });
+    const visitDbCounts = async () => (await bundle!.dbContext.query<{
+      visits: number; batches: number; chunks: number; items: number; candidates: number; historyRefs: number;
+    }>(`SELECT (SELECT COUNT(*)::int FROM code_attention_visits) AS visits,
+               (SELECT COUNT(*)::int FROM code_attention_visit_batches) AS batches,
+               (SELECT COUNT(*)::int FROM code_attention_visit_k_chunks) AS chunks,
+               (SELECT COUNT(*)::int FROM code_attention_visit_k_items) AS items,
+               (SELECT COUNT(*)::int FROM code_attention_visit_candidates) AS candidates,
+               (SELECT COUNT(*)::int FROM code_attention_visit_history_refs) AS "historyRefs"`))[0]!;
+    const pendingCardCounts = async () => (await bundle!.dbContext.query<{
+      approvalsPending: number; questionsPending: number; approvalsTotal: number; questionsTotal: number;
+    }>(`SELECT (SELECT COUNT(*)::int FROM code_approvals WHERE code_session_id = $1) AS "approvalsTotal",
+               (SELECT COUNT(*)::int FROM code_approvals WHERE code_session_id = $1 AND status = 'pending') AS "approvalsPending",
+               (SELECT COUNT(*)::int FROM code_questions WHERE code_session_id = $1) AS "questionsTotal",
+               (SELECT COUNT(*)::int FROM code_questions WHERE code_session_id = $1 AND status = 'pending') AS "questionsPending"`,
+      [session.id]))[0]!;
+    const isUuidText = (value: unknown): value is string =>
+      typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+    const isHexDigest = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+    const isDottedDecimal = (value: unknown): value is string =>
+      typeof value === 'string' && /^(0|[1-9]\d{0,24})$/.test(value);
+    const assertVisitCreateBody = (label: string, call: VisitCallLog) => {
+      const body = call.body;
+      check(body && typeof body === 'object', `${label}: 访问登记缺少正文`);
+      check(isUuidText(body!.entryId), `${label}: entryId 非 UUID`);
+      check(isDottedDecimal(body!.entrySeq) && body!.entrySeq !== '0', `${label}: entrySeq 非正十进制`);
+      check(body!.sessionId === session.id, `${label}: 访问会话不符: ${JSON.stringify(body!.sessionId)}`);
+      check(isUuidText(body!.dataEpoch), `${label}: dataEpoch 非 UUID`);
+      check(typeof body!.intake === 'string' && body!.intake.length >= 32 && body!.intake.length <= 4096,
+        `${label}: 访问登记未携带有效 intake`);
+      check(isDottedDecimal(body!.lowerWatermark), `${label}: lowerWatermark 非十进制`);
+      check(typeof body!.watermarkSignature === 'string' && body!.watermarkSignature.length >= 16 &&
+        body!.watermarkSignature.length <= 4096, `${label}: 未携带点击前冻结的签名 watermark`);
+      check(typeof body!.watermarkSnapshotAt === 'string' && body!.watermarkSnapshotAt.length >= 20 &&
+        typeof body!.watermarkValidUntil === 'string' && body!.watermarkValidUntil.length >= 20,
+        `${label}: 签名水位缺少快照或有效期`);
+      check(isHexDigest(body!.candidateDigest), `${label}: candidateDigest 非 64 位摘要`);
+      check(Number.isInteger(body!.candidateCount) && (body!.candidateCount as number) >= 0,
+        `${label}: candidateCount 非法`);
+      check(Number.isInteger(body!.candidateChunkCount) && (body!.candidateChunkCount as number) >= 0,
+        `${label}: candidateChunkCount 非法`);
+      check(Array.isArray(body!.selectedIds), `${label}: selectedIds 非法`);
+      return body!;
+    };
+    /** 核对一次有效通知点击触发的完整 S22 访问链：网络请求链 + 数据库访问/批次/逐项结果一致。 */
+    const auditValidNotificationVisit = async (options: {
+      label: string; expectedBatchItems: number; verifyGlobalReadState?: boolean;
+    }) => {
+      const label = options.label;
+      const calls = await readVisitCalls();
+      const creates = calls.filter((item) => item.method === 'POST' && item.path === '/api/v1/code/attention/visits');
+      check(creates.length === 1, `${label}: 应恰登记 1 次访问，实际 ${creates.length}: ${JSON.stringify(calls.map((c) => c.method + ' ' + c.path))}`);
+      check(creates[0]!.status === 200, `${label}: 访问登记未成功: ${creates[0]!.status}`);
+      const createBody = assertVisitCreateBody(label, creates[0]!);
+      check(calls.filter((item) => item.path.endsWith('/visits/k-chunks')).length === 0,
+        `${label}: 通知点击没有已显示收件箱行，不得提交 K 分块`);
+      check(createBody.candidateCount === 0 && createBody.candidateChunkCount === 0,
+        `${label}: 通知点击无已显示 K，候选清单应为空: ${JSON.stringify({
+          count: createBody.candidateCount, chunks: createBody.candidateChunkCount,
+        })}`);
+      const statusCalls = calls.filter((item) => item.method === 'POST' && item.path.endsWith('/visits/status'));
+      check(statusCalls.length >= 1 && statusCalls.every((item) => item.status === 200),
+        `${label}: 缺少封存状态查询或状态异常`);
+      const closeCalls = calls.filter((item) => item.method === 'POST' && item.path.endsWith('/visits/close'));
+      check(closeCalls.length >= 1 && closeCalls[closeCalls.length - 1]!.status === 200,
+        `${label}: 访问未正常关闭`);
+      const audit = await loadVisitAuditRows();
+      const visit = audit.visits.find((row) => row.entry_id === createBody.entryId && row.entry_seq === createBody.entrySeq);
+      check(Boolean(visit), `${label}: 数据库缺少与登记正文对应的访问: ${JSON.stringify(audit.visits)}`);
+      const row = visit!;
+      check(row.session_id === session.id, `${label}: 访问会话与通知目标不符`);
+      check(row.has_lower_watermark === true && row.lower_revision === createBody.lowerWatermark,
+        `${label}: 点击前签名水位未原样落地: ${JSON.stringify({ lower: row.lower_revision, body: createBody.lowerWatermark })}`);
+      check(BigInt(row.upper_revision) >= BigInt(row.lower_revision), `${label}: 访问 U 小于 L`);
+      check(row.candidate_digest === createBody.candidateDigest && row.candidate_count === createBody.candidateCount &&
+        row.candidate_chunk_count === createBody.candidateChunkCount, `${label}: 访问候选清单与登记正文不一致`);
+      check(row.sealed_at !== null && row.k_received_chunks === row.candidate_chunk_count,
+        `${label}: 访问未完成封存或分块不完整: ${JSON.stringify({ sealed: row.sealed_at, received: row.k_received_chunks })}`);
+      check(row.queue_state === 'closed' && row.closed_at !== null, `${label}: 访问未关闭: ${row.queue_state}`);
+      check(Array.isArray(row.selected_ids) && row.selected_ids.length === 0,
+        `${label}: 通知点击无显式选中项: ${JSON.stringify(row.selected_ids)}`);
+      const visitBatches = audit.batches.filter((batch) => batch.visit_id === row.visit_id);
+      if (options.expectedBatchItems === 0) {
+        check(visitBatches.length === 0, `${label}: 无未读旧项时不应产生批次: ${JSON.stringify(visitBatches)}`);
+      } else {
+        check(visitBatches.length >= 1 && visitBatches.every((batch) => batch.state === 'committed'),
+          `${label}: 访问批次未全部提交: ${JSON.stringify(visitBatches)}`);
+      }
+      const acceptCalls = calls.filter((item) => item.method === 'POST' && item.path.endsWith('/visits/batches/accept'));
+      const readCalls = calls.filter((item) => item.method === 'PATCH' && item.path.endsWith('/visits/read'));
+      check(acceptCalls.length === visitBatches.length && readCalls.length === visitBatches.length &&
+        acceptCalls.every((item) => item.status === 200 && item.body?.visitId === row.visit_id) &&
+        readCalls.every((item) => item.status === 200 && item.body?.visitId === row.visit_id),
+        `${label}: 接纳/提交请求与访问批次归属不符: ${JSON.stringify({
+          batches: visitBatches.length, accepts: acceptCalls.map((c) => ({ s: c.status, v: c.body?.visitId })),
+          reads: readCalls.map((c) => ({ s: c.status, v: c.body?.visitId })),
+        })}`);
+      const perItem = visitBatches.flatMap((batch) => batch.result_summary?.perItemResult ?? []);
+      check(perItem.length === options.expectedBatchItems,
+        `${label}: 批次逐项结果数量不符: ${JSON.stringify({ expected: options.expectedBatchItems, actual: perItem.length })}`);
+      const changedIds = new Set<string>();
+      for (const item of perItem) {
+        const event = audit.events.find((row) => row.id === item.sourceEventId);
+        check(Boolean(event), `${label}: 批次结果引用未知事项 ${item.sourceEventId}`);
+        if (item.changed) {
+          check(item.outcome === 'eligible', `${label}: 非 eligible 事项被标读: ${JSON.stringify(item)}`);
+          check(BigInt(event!.born_revision) <= BigInt(row.lower_revision),
+            `${label}: 被标读事项不是点击前旧项: ${JSON.stringify({ sourceEventId: item.sourceEventId, born: event!.born_revision, lower: row.lower_revision })}`);
+          check(event!.read_at !== null, `${label}: 批次已改变但事项仍为未读: ${item.sourceEventId}`);
+          changedIds.add(item.sourceEventId);
+        } else {
+          check(item.outcome !== 'eligible', `${label}: eligible 事项未落读态: ${JSON.stringify(item)}`);
+        }
+      }
+      for (const event of audit.events) {
+        if (BigInt(event.born_revision) > BigInt(row.lower_revision)) {
+          check(event.read_at === null, `${label}: 点击后新项被误标已读 ${event.id}`);
+        }
+      }
+      if (options.verifyGlobalReadState) {
+        for (const event of audit.events) {
+          if (event.read_at !== null) {
+            check(changedIds.has(event.id), `${label}: 出现未经 eligible 批次标读的已读事项 ${event.id}`);
+          } else {
+            check(!changedIds.has(event.id), `${label}: eligible 已标读事项在库中仍为未读 ${event.id}`);
+          }
+        }
+        check(changedIds.size > 0, `${label}: 有效通知点击应至少标读已证旧项`);
+      } else {
+        check(changedIds.size === 0, `${label}: 本次访问不应新增标读: ${JSON.stringify([...changedIds])}`);
+      }
+      const pending = await pendingCardCounts();
+      check(pending.approvalsPending === pending.approvalsTotal && pending.questionsPending === pending.questionsTotal,
+        `${label}: 访问标读结清了审批/提问原卡: ${JSON.stringify(pending)}`);
+      return {
+        visitId: row.visit_id, lowerWatermark: row.lower_revision, upperRevision: row.upper_revision,
+        candidateCount: row.candidate_count, changedCount: changedIds.size,
+        changedIds: [...changedIds].sort(),
+        batchCount: visitBatches.length, calls: calls.map((item) => `${item.method} ${item.path} ${item.status}`),
+      };
+    };
+
     // 1) 通知禁用：8 条突发事件零附加计数请求、零通知、零自动写。
     await resetCounters('denied');
     sendBatch('denied');
@@ -688,7 +895,8 @@ async function main() {
       writes: writesAfterBurst,
     };
 
-    // 3) 有效点击（热态）：精确来源 active 分类与 DOM 实际渲染被点中的原卡后才提示成功，零自动写。
+    // 3) 有效点击（热态）：精确来源 active 分类与 DOM 实际渲染被点中的原卡后才提示成功；
+    //    S22 新协议下进入 /code 触发合法访问链，按真实网络与数据库核对，不得回退旧 read。
     await evaluate(`window.__notifications[0].onclick()`);
     await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code', '有效通知点击进入 /code');
     await until(() => evaluate<boolean>(`document.body.textContent.includes('已打开待处理事项') || document.body.textContent.includes('仅展示原事项')`),
@@ -701,18 +909,24 @@ async function main() {
       return { kind: notification.data.kind, itemId: entry.itemId, sessionId: entry.sessionId };
     })()`);
     await waitExactCardInDom(hotClickTarget.kind, hotClickTarget.itemId);
+    await waitVisitSettled('有效通知热态点击访问链收尾');
     const validWrites = await evaluate<string[]>('window.__writes.slice()');
     const validRequests = await evaluate<string[]>('window.__requests.slice()');
-    check(validWrites.length === 0, `有效点击触发自动写: ${validWrites.join(', ')}`);
+    check(!validWrites.some((item) => item.includes('/api/v1/code/attention/events')),
+      `有效点击出现旧版或单条 read 写: ${validWrites.join(', ')}`);
     check(validRequests.some((item) => item.includes('/lineage')), '有效点击未读取原会话 lineage');
     check(validRequests.some((item) => item.includes('/api/v1/code/approvals') && item.includes(`sourceId=${hotClickTarget.itemId}`)),
       '有效点击未按原事项 ID 读取精确原审批');
+    const hotVisitSummary = await auditValidNotificationVisit({
+      label: '有效通知热态点击', expectedBatchItems: 16, verifyGlobalReadState: true,
+    });
     results.validClick = {
       path: await evaluate<string>('window.location.pathname'),
       kind: hotClickTarget.kind,
       itemIdRenderedInDom: true,
       successToastVisible: true,
       writes: validWrites,
+      visit: hotVisitSummary,
       lineageRequested: true,
       exactSourceRequested: true,
     };
@@ -736,18 +950,37 @@ async function main() {
       '冷启后映射权限代被清空');
     const coldEntry = mappingsAfterReload.find((entry) => entry.kind === 'approval');
     check(coldEntry, '冷启后未找到可点击的审批映射');
+    const readIdsBeforeCold = (await bundle.dbContext.query<{ id: string }>(
+      `SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1::uuid AND read_at IS NOT NULL ORDER BY id`,
+      [session.id])).map((row) => row.id);
+    const visitCountsBeforeCold = await visitDbCounts();
     await evaluate(`window.dispatchEvent(new CustomEvent('nbot:notification-click', {
       detail: { targetRef: ${JSON.stringify(coldEntry.ref)}, kind: ${JSON.stringify(coldEntry.kind)} },
     }))`);
     await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code', '冷启点击进入 /code');
     await until(() => evaluate<boolean>(`document.body.textContent.includes('已打开待处理事项')`), Boolean, '冷启点击成功提示');
     await waitExactCardInDom(coldEntry.kind, coldEntry.itemId);
-    await delay(300);
+    await waitVisitSettled('冷启有效通知点击访问链收尾');
     const coldWrites = await evaluate<string[]>('window.__writes.slice()');
     const coldRequests = await evaluate<string[]>('window.__requests.slice()');
-    check(coldWrites.length === 0, `冷启点击触发自动写: ${coldWrites.join(', ')}`);
+    check(!coldWrites.some((item) => item.includes('/api/v1/code/attention/events')),
+      `冷启点击出现旧版或单条 read 写: ${coldWrites.join(', ')}`);
     check(coldRequests.some((item) => item.includes('/lineage')), '冷启点击未读取 lineage');
     check(coldRequests.some((item) => item.includes(`sourceId=${coldEntry.itemId}`)), '冷启点击未读取精确原卡');
+    const coldVisitSummary = await auditValidNotificationVisit({ label: '冷启有效通知点击', expectedBatchItems: 0 });
+    const readIdsAfterCold = (await bundle.dbContext.query<{ id: string }>(
+      `SELECT id::text AS id FROM code_attention_events WHERE code_session_id = $1::uuid AND read_at IS NOT NULL ORDER BY id`,
+      [session.id])).map((row) => row.id);
+    check(JSON.stringify(readIdsAfterCold) === JSON.stringify(readIdsBeforeCold),
+      `冷启访问不应改变已读事项: ${JSON.stringify({ before: readIdsBeforeCold.length, after: readIdsAfterCold.length })}`);
+    const visitCountsAfterCold = await visitDbCounts();
+    check(visitCountsAfterCold.visits === visitCountsBeforeCold.visits + 1 &&
+      visitCountsAfterCold.batches === visitCountsBeforeCold.batches &&
+      visitCountsAfterCold.chunks === visitCountsBeforeCold.chunks &&
+      visitCountsAfterCold.items === visitCountsBeforeCold.items &&
+      visitCountsAfterCold.candidates === visitCountsBeforeCold.candidates &&
+      visitCountsAfterCold.historyRefs === visitCountsBeforeCold.historyRefs,
+    `冷启合法访问只应新增 1 条访问行且无批次/临时引用: ${JSON.stringify({ before: visitCountsBeforeCold, after: visitCountsAfterCold })}`);
     results.coldStart = {
       mappingsPreserved: mappingsAfterReload.length,
       clickedKind: coldEntry.kind,
@@ -755,6 +988,7 @@ async function main() {
       itemIdRenderedInDom: true,
       successToastVisible: true,
       writes: coldWrites,
+      visit: coldVisitSummary,
       lineageRequested: true,
     };
 
@@ -801,6 +1035,9 @@ async function main() {
     check(lineageStillReadable.parent?.id === session.id && !lineageStillReadable.parent?.archivedAt,
       '失效原卡场景下 lineage 应仍可读且会话未归档');
     const requestsBeforeInactive = await evaluate<number>('window.__requests.length');
+    const writesBeforeInactive = await evaluate<number>('window.__writes.length');
+    const visitCallsBeforeInactive = (await readVisitCalls()).length;
+    const countsBeforeInactive = await visitDbCounts();
     await evaluate(`window.dispatchEvent(new CustomEvent('nbot:notification-click', {
       detail: { targetRef: ${JSON.stringify(oldQuestion.ref)}, kind: 'question' },
     }))`);
@@ -809,8 +1046,15 @@ async function main() {
     await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), Boolean, '精确原卡失效中文提示');
     await delay(350);
     const inactiveRequests = (await evaluate<string[]>('window.__requests.slice()')).slice(requestsBeforeInactive);
-    const inactiveWrites = await evaluate<string[]>('window.__writes.slice()');
-    check(inactiveWrites.length === 0, `精确原卡失效点击触发自动写: ${inactiveWrites.join(', ')}`);
+    const inactiveWrites = (await evaluate<string[]>('window.__writes.slice()')).slice(writesBeforeInactive);
+    const inactiveVisitCalls = (await readVisitCalls()).slice(visitCallsBeforeInactive);
+    check(inactiveWrites.length === 0 && inactiveVisitCalls.length === 0,
+      `精确原卡失效点击触发自动写或访问: ${JSON.stringify({ writes: inactiveWrites, visits: inactiveVisitCalls })}`);
+    check(!inactiveRequests.some((item) => item.includes('/api/v1/code/attention/visits')),
+      `精确原卡失效点击出现 /visits* 请求: ${JSON.stringify(inactiveRequests.filter((item) => item.includes('/visits')))}`);
+    const countsAfterInactive = await visitDbCounts();
+    check(JSON.stringify(countsAfterInactive) === JSON.stringify(countsBeforeInactive),
+      `精确原卡失效点击新增访问/批次/临时引用: ${JSON.stringify({ before: countsBeforeInactive, after: countsAfterInactive })}`);
     check(inactiveRequests.some((item) => item.includes('/lineage')), '精确原卡失效分支应先读取了 lineage');
     check(inactiveRequests.some((item) => item.includes(`sourceId=${oldQuestion.itemId}`)), '精确原卡失效分支未核实精确来源');
     results.inactiveClick = {
@@ -820,6 +1064,8 @@ async function main() {
       exactOldSourceEmpty: true,
       lineageStillReadable: true,
       writes: inactiveWrites,
+      visitCalls: inactiveVisitCalls.length,
+      dbVisits: countsAfterInactive,
       pageExceptions: protocol.exceptions.length,
     };
 
@@ -828,6 +1074,9 @@ async function main() {
       '失效提示自动消失', 8_000);
     const staleRef = coldEntry.ref;
     const requestsBeforeStale = await evaluate<number>('window.__requests.length');
+    const writesBeforeStale = await evaluate<number>('window.__writes.length');
+    const visitCallsBeforeStale = (await readVisitCalls()).length;
+    const countsBeforeStale = await visitDbCounts();
     await evaluate(`(() => {
       localStorage.removeItem('nbot.codeAttention.notificationTargets');
       window.dispatchEvent(new CustomEvent('nbot:notification-click', {
@@ -838,8 +1087,15 @@ async function main() {
     await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code/attention', '无映射失效落点');
     await delay(250);
     const staleRequests = (await evaluate<string[]>('window.__requests.slice()')).slice(requestsBeforeStale);
-    const staleWrites = await evaluate<string[]>('window.__writes.slice()');
-    check(staleWrites.length === 0, `失效点击触发自动写: ${staleWrites.join(', ')}`);
+    const staleWrites = (await evaluate<string[]>('window.__writes.slice()')).slice(writesBeforeStale);
+    const staleVisitCalls = (await readVisitCalls()).slice(visitCallsBeforeStale);
+    check(staleWrites.length === 0 && staleVisitCalls.length === 0,
+      `失效点击触发自动写或访问: ${JSON.stringify({ writes: staleWrites, visits: staleVisitCalls })}`);
+    check(!staleRequests.some((item) => item.includes('/api/v1/code/attention/visits')),
+      `无映射失效点击出现 /visits* 请求: ${JSON.stringify(staleRequests.filter((item) => item.includes('/visits')))}`);
+    const countsAfterStale = await visitDbCounts();
+    check(JSON.stringify(countsAfterStale) === JSON.stringify(countsBeforeStale),
+      `无映射失效点击新增访问/批次/临时引用: ${JSON.stringify({ before: countsBeforeStale, after: countsAfterStale })}`);
     check(!staleRequests.some((item) => item.includes('/lineage') || item.includes('sourceId=')),
       '无映射旧引用不应读取 lineage 或精确原卡');
     check(protocol.exceptions.length === 0, `页面出现未捕获异常: ${protocol.exceptions.map((item) => item.text).join(' | ')}`);
@@ -847,6 +1103,8 @@ async function main() {
       path: await evaluate<string>('window.location.pathname'),
       toastVisible: true,
       writes: staleWrites,
+      visitCalls: staleVisitCalls.length,
+      dbVisits: countsAfterStale,
       sourceReads: 0,
       pageExceptions: protocol.exceptions.length,
     };

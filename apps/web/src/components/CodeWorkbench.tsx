@@ -7,7 +7,7 @@ import { useEffect, useRef } from 'react';
 import type { CodeAgentId, CodeAttentionEventDto, RuntimeKind } from '@nbot/shared';
 import type { CodeSessionContextView } from '../hooks/useCodeSessionContext';
 import type { ContextQueuedSend } from '../hooks/useCodeSendQueue';
-import type { AttentionVisit } from '../hooks/useCodeAttention';
+import type { AttentionCapabilityView, AttentionVisit, AttentionVisitSync } from '../hooks/useCodeAttention';
 import { CodeDraftSession, type CodeDraftCreateParams } from './CodeDraftSession';
 import { CodeThread, type CodeThreadProps } from './CodeThread';
 import { CodeRulesView, type ContextResubmission } from './SessionCapabilitiesPopover';
@@ -23,6 +23,10 @@ export interface CodeWorkbenchProps extends CodeThreadProps {
   attentionTarget?: CodeAttentionEventDto;
   attentionVisit?: AttentionVisit | null;
   attentionWarning?: string | null;
+  /** S22：本次访问的同步状态（pending/accepted/partial/stale/unknown/closed）。 */
+  attentionSync?: AttentionVisitSync | null;
+  /** S22：能力发现状态（自动暂停/旧 Hub/升级拒绝/网络/无权）。 */
+  attentionCapability?: AttentionCapabilityView | null;
   /** 目标会话消息历史已成功读取（空会话也算成功）；读取中或失败时不得确认标读。 */
   attentionHistoryStatus?: 'pending' | 'ready' | 'failed';
   onViewAttentionSession?: (visit: AttentionVisit) => Promise<void>;
@@ -49,6 +53,8 @@ export function CodeWorkbench({
   attentionTarget,
   attentionVisit,
   attentionWarning,
+  attentionSync,
+  attentionCapability,
   attentionHistoryStatus = 'pending',
   onViewAttentionSession,
   onOpenAttentionInbox,
@@ -121,6 +127,12 @@ export function CodeWorkbench({
   // 保留原处理表单，将收件箱命中的那张卡排在同类事项的首位。
   const visibleQueuedSends = queuedSends.map((item) => ({ ...item,
     contextDelivery: contextView?.receipts[item.clientMsgId] ?? item.contextDelivery }));
+  // S22：访问进行中的中性状态与能力提示（自动暂停/旧 Hub/升级）；断网与无权不画成需升级。
+  const syncStatus = attentionSync?.state === 'pending' ? '正在核对并标记已读…'
+    : attentionSync?.state === 'accepted' ? '正在保存已读状态…' : null;
+  const capabilityNotice = attentionCapability && attentionCapability.state !== 'ready' &&
+    attentionCapability.state !== 'unknown' && attentionCapability.state !== 'denied'
+    ? attentionCapability.message : null;
   return <div ref={sourceRef} className="flex min-h-0 flex-1 flex-col">
     {attentionWarning && <div role="alert" className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-sm"
       style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)', borderColor: 'var(--border)' }}>
@@ -128,6 +140,10 @@ export function CodeWorkbench({
       {onOpenAttentionInbox && <button type="button" className="font-semibold underline" onClick={onOpenAttentionInbox}>打开收件箱</button>}
       {onRetryAttentionVisit && <button type="button" className="font-semibold underline" onClick={onRetryAttentionVisit}>重新进入会话</button>}
     </div>}
+    {syncStatus && <div role="status" className="border-b px-4 py-1 text-xs"
+      style={{ color: 'var(--muted)', borderColor: 'var(--border)' }}>{syncStatus}</div>}
+    {capabilityNotice && <div role="status" className="border-b px-4 py-1 text-xs"
+      style={{ color: 'var(--muted)', borderColor: 'var(--border)' }}>{capabilityNotice}</div>}
     <CodeRulesView.Provider value={contextView ? { ...contextView, queuedDeliveries: visibleQueuedSends, resubmissions: contextResubmissions,
       selectedWorkflowSkill: threadProps.selectedWorkflowSkill } : null}>
       <CodeThread key={sessionId} {...threadProps} queuedSends={visibleQueuedSends}
