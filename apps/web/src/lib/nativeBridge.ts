@@ -173,12 +173,321 @@ function hashNotificationId(seed: string): number {
   return Math.abs(h % 2_000_000_000) || 1;
 }
 
-export interface ApprovalNotificationParams {
-  approvalId: string;
+/** S24：系统通知只接受固定白名单种类，禁止把原 DTO 的自由标题或正文带出权限边界。 */
+export type NotificationKind = 'approval' | 'question';
+
+const notificationSummaries: Record<NotificationKind, { title: string; body: string }> = {
+  approval: { title: '有新的审批等待处理', body: '请打开 NBot 查看并处理这条审批。' },
+  question: { title: '有新的提问等待回答', body: '请打开 NBot 查看并回答这条提问。' },
+};
+
+export function normalizeNotificationKind(value: unknown): NotificationKind | null {
+  return value === 'approval' || value === 'question' ? value : null;
+}
+
+/** 由通知出口按 kind 生成固定中文摘要，不含任何 DTO 标题、命令、路径、项目名或会话标识。 */
+export function fixedNotificationSummary(kind: NotificationKind): { title: string; body: string } {
+  const summary = notificationSummaries[kind];
+  return { title: summary.title, body: summary.body };
+}
+
+export interface NotificationCapability {
+  channel: 'android' | 'tauri' | 'web' | 'none';
+  supported: boolean;
+  permission: 'granted' | 'denied' | 'default' | 'unsupported';
+  canNotify: boolean;
+}
+
+/** Tauri 2 桌面壳注入的通知桥接适配器；所有字段只允许固定摘要与不透明引用。 */
+export interface TauriNotificationBridge {
+  isPermissionGranted(): Promise<boolean> | boolean;
+  requestPermission?(): Promise<'granted' | 'denied' | 'default'> | 'granted' | 'denied' | 'default';
+  notify(options: {
+    title: string;
+    body: string;
+    data: { kind: NotificationKind; targetRef: string };
+  }): Promise<void> | void;
+  onAction?(
+    listener: (payload: { data?: { kind?: unknown; targetRef?: unknown } }) => void
+  ): Promise<() => void> | (() => void);
+}
+
+declare global {
+  interface Window {
+    __TAURI_NOTIFICATION__?: TauriNotificationBridge;
+  }
+}
+
+type TauriInvokeLike = {
+  invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+};
+
+function getTauriInvoke(): TauriInvokeLike['invoke'] | null {
+  if (typeof window === 'undefined') return null;
+  const scope = window as unknown as {
+    __TAURI_INTERNALS__?: TauriInvokeLike;
+    __TAURI__?: { core?: TauriInvokeLike };
+  };
+  const internals = scope.__TAURI_INTERNALS__;
+  if (internals && typeof internals.invoke === 'function') return internals.invoke.bind(internals);
+  const core = scope.__TAURI__?.core;
+  if (core && typeof core.invoke === 'function') return core.invoke.bind(core);
+  return null;
+}
+
+function getTauriNotificationBridge(): TauriNotificationBridge | null {
+  if (typeof window === 'undefined') return null;
+  const direct = window.__TAURI_NOTIFICATION__;
+  if (direct && typeof direct.notify === 'function' && typeof direct.isPermissionGranted === 'function') {
+    return direct;
+  }
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return {
+    isPermissionGranted: async () => Boolean(await invoke('plugin:notification|is_permission_granted')),
+    requestPermission: async () => {
+      const result = await invoke<string>('plugin:notification|request_permission');
+      return result === 'granted' || result === 'denied' ? result : 'default';
+    },
+    notify: async ({ title, body, data }) => {
+      // Tauri 只携带固定标题/正文与不透明引用，不传原会话或原事项标识。
+      await invoke('plugin:notification|notify', { options: { title, body, extra: data } });
+    },
+  };
+}
+
+/** 先判浏览器/壳权限与能力，再决定是否需要稳定版本或计数请求；这里绝不主动弹权限框。 */
+export async function notificationCapability(): Promise<NotificationCapability> {
+  const nativePlugin = getCapacitor()?.Plugins?.LocalNotifications;
+  if (isAndroidNative() && nativePlugin) {
+    try {
+      const checked = nativePlugin.checkPermissions ? await nativePlugin.checkPermissions() : null;
+      const display = checked?.display;
+      const permission =
+        display === 'granted' ? 'granted' : display === 'denied' ? 'denied' : 'default';
+      return { channel: 'android', supported: true, permission, canNotify: permission === 'granted' };
+    } catch {
+      return { channel: 'android', supported: false, permission: 'unsupported', canNotify: false };
+    }
+  }
+  const tauriBridge = getTauriNotificationBridge();
+  if (tauriBridge) {
+    try {
+      const granted = await tauriBridge.isPermissionGranted();
+      return {
+        channel: 'tauri',
+        supported: true,
+        permission: granted ? 'granted' : 'default',
+        canNotify: granted,
+      };
+    } catch {
+      return { channel: 'tauri', supported: false, permission: 'unsupported', canNotify: false };
+    }
+  }
+  if (
+    typeof window !== 'undefined' &&
+    'Notification' in window &&
+    typeof window.Notification === 'function'
+  ) {
+    const raw = window.Notification.permission;
+    const permission = raw === 'granted' ? 'granted' : raw === 'denied' ? 'denied' : 'default';
+    return { channel: 'web', supported: true, permission, canNotify: permission === 'granted' };
+  }
+  return { channel: 'none', supported: false, permission: 'unsupported', canNotify: false };
+}
+
+export interface NotificationTargetBinding {
+  apiBase: string;
+  serviceGeneration: number;
+  userId: string;
+  role: string;
+  loginInstanceId: string;
+  sid: string;
+  dataEpoch: string;
+  permissionGeneration: string;
+}
+
+export interface NotificationTargetInput {
+  kind: NotificationKind;
   sessionId: string;
-  title: string;
-  body: string;
+  itemId: string;
+  revision: string | null;
+  binding: NotificationTargetBinding;
+}
+
+export interface NotificationTargetRecord extends NotificationTargetInput {
+  ref: string;
+  createdAt: number;
+}
+
+export type NotificationTargetResolution =
+  | { ok: true; target: NotificationTargetRecord }
+  | { ok: false; reason: 'missing' | 'stale' | 'invalid' };
+
+export interface NotificationClickPayload {
+  targetRef: string;
+  kind: NotificationKind | null;
+}
+
+const notificationTargetStoreKey = 'nbot.codeAttention.notificationTargets';
+/** 兼容旧命名：与 notificationCapability 等价的权限与能力查询。 */
+export const getNotificationCapability = notificationCapability;
+
+export const MAX_NOTIFICATION_TARGETS = 1000;
+
+function opaqueTargetRef(): string {
+  const bytes = new Uint8Array(12);
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    cryptoApi.getRandomValues(bytes);
+  } else {
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  }
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return `nt_${btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+}
+
+function isOpaqueTargetRef(ref: unknown): ref is string {
+  return typeof ref === 'string' && /^nt_[A-Za-z0-9_-]{8,64}$/.test(ref);
+}
+
+export function notificationBindingKey(binding: NotificationTargetBinding | null | undefined): string | null {
+  if (!binding) return null;
+  const values: unknown[] = [
+    binding.apiBase,
+    binding.serviceGeneration,
+    binding.userId,
+    binding.role,
+    binding.loginInstanceId,
+    binding.sid,
+    binding.dataEpoch,
+    binding.permissionGeneration,
+  ];
+  if (values.some((value) => typeof value !== 'string' && typeof value !== 'number')) return null;
+  if (!binding.apiBase.trim() && binding.apiBase !== '') return null;
+  if (!binding.userId.trim() || !binding.role.trim() || !binding.loginInstanceId.trim()) return null;
+  if (typeof binding.serviceGeneration !== 'number' || !Number.isInteger(binding.serviceGeneration) || binding.serviceGeneration < 0) {
+    return null;
+  }
+  return JSON.stringify(values);
+}
+
+function sameNotificationBinding(
+  left: NotificationTargetBinding | null | undefined,
+  right: NotificationTargetBinding | null | undefined
+): boolean {
+  const leftKey = notificationBindingKey(left);
+  const rightKey = notificationBindingKey(right);
+  return leftKey !== null && rightKey !== null && leftKey === rightKey;
+}
+
+function readNotificationTargets(): NotificationTargetRecord[] {
+  try {
+    const raw = window.localStorage.getItem(notificationTargetStoreKey);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is NotificationTargetRecord => {
+      if (!entry || typeof entry !== 'object') return false;
+      const record = entry as Partial<NotificationTargetRecord>;
+      return (
+        isOpaqueTargetRef(record.ref) &&
+        normalizeNotificationKind(record.kind) !== null &&
+        typeof record.sessionId === 'string' &&
+        typeof record.itemId === 'string' &&
+        (record.revision === null || typeof record.revision === 'string') &&
+        notificationBindingKey(record.binding as NotificationTargetBinding | null) !== null
+      );
+    });
+  } catch {
+    return [];
+  }
+}
+
+function writeNotificationTargets(entries: NotificationTargetRecord[]): boolean {
+  try {
+    window.localStorage.setItem(notificationTargetStoreKey, JSON.stringify(entries));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 保存不透明短引用到原事项的本地映射；最多 1,000 条，超限安全淘汰最旧项。 */
+export function rememberNotificationTarget(input: NotificationTargetInput): string | null {
+  const kind = normalizeNotificationKind(input.kind);
+  const bindingKey = notificationBindingKey(input.binding);
+  if (!kind || !bindingKey || !input.sessionId || !input.itemId) return null;
+  const entries = readNotificationTargets();
+  const existing = new Set(entries.map((entry) => entry.ref));
+  let ref = opaqueTargetRef();
+  for (let attempt = 0; existing.has(ref) && attempt < 4; attempt += 1) ref = opaqueTargetRef();
+  if (existing.has(ref)) return null;
+  entries.push({
+    ref,
+    kind,
+    sessionId: input.sessionId,
+    itemId: input.itemId,
+    revision: input.revision,
+    binding: { ...input.binding },
+    createdAt: Date.now(),
+  });
+  const bounded = entries.length > MAX_NOTIFICATION_TARGETS
+    ? entries.slice(entries.length - MAX_NOTIFICATION_TARGETS)
+    : entries;
+  return writeNotificationTargets(bounded) ? ref : null;
+}
+
+/** 点击时按当前服务、账号、登录、权限代与数据代校验引用；跨主体/跨代引用直接判失效。 */
+export function resolveNotificationTarget(
+  ref: string | null,
+  currentBinding: NotificationTargetBinding | null
+): NotificationTargetResolution {
+  if (!isOpaqueTargetRef(ref)) return { ok: false, reason: 'invalid' };
+  if (!notificationBindingKey(currentBinding)) return { ok: false, reason: 'invalid' };
+  const entries = readNotificationTargets();
+  const index = entries.findIndex((entry) => entry.ref === ref);
+  if (index < 0) return { ok: false, reason: 'missing' };
+  const target = entries[index];
+  if (!target) return { ok: false, reason: 'missing' };
+  if (!sameNotificationBinding(target.binding, currentBinding)) {
+    // 跨主体或跨代引用不得复用，顺带清掉失效映射。
+    entries.splice(index, 1);
+    writeNotificationTargets(entries);
+    return { ok: false, reason: 'stale' };
+  }
+  return { ok: true, target };
+}
+
+/** 退出、换号、切服、同号重登、撤权或换代时清空不匹配的旧映射。 */
+export function syncNotificationTargetBinding(currentBinding: NotificationTargetBinding | null): void {
+  const currentKey = notificationBindingKey(currentBinding);
+  if (!currentKey) {
+    clearNotificationTargets();
+    return;
+  }
+  const entries = readNotificationTargets();
+  const kept = entries.filter((entry) => notificationBindingKey(entry.binding) === currentKey);
+  if (kept.length !== entries.length) writeNotificationTargets(kept);
+}
+
+export function clearNotificationTargets(): void {
+  try { window.localStorage.removeItem(notificationTargetStoreKey); } catch { /* 受限存储按无映射处理。 */ }
+}
+
+export function notificationTargetCount(): number {
+  return readNotificationTargets().length;
+}
+
+export interface ApprovalNotificationParams {
+  approvalId?: string;
+  sessionId?: string;
+  /** 旧调用方的自由文本；S24 起通知出口忽略它，只按 kind 生成固定摘要。 */
+  title?: string;
+  body?: string;
   attentionSnapshotRef?: string;
+  kind?: NotificationKind;
+  targetRef?: string;
 }
 
 /** 本地通知保存发出前的服务端版本，冷启动点击时仍可固定原访问边界。 */
@@ -218,15 +527,91 @@ export function readNotificationAttentionSnapshot(ref: string | null): Notificat
   }
 }
 
-/** 退出或换账号时清理通知快照，避免将旧主人的会话范围留给其他账号。 */
+/** 退出或换账号时清理通知快照与不透明引用映射，避免将旧主人的会话范围留给其他账号。 */
 export function clearNotificationAttentionSnapshots(): void {
   try { window.localStorage.removeItem(notificationSnapshotKey); } catch { /* 受限存储按无缓存处理。 */ }
+  clearNotificationTargets();
 }
 
-/** 发送本地待审批系统提醒（安卓端走 Capacitor LocalNotifications，浏览器端降级 Web Notification） */
+let activeNotificationClickHandler: ((payload: NotificationClickPayload) => void) | null = null;
+
+/** 浏览器/壳点击统一走这里，只携带不透明引用与固定种类。 */
+function dispatchNotificationClick(payload: NotificationClickPayload): void {
+  activeNotificationClickHandler?.(payload);
+}
+
+/** S24 新通知出口：固定白名单摘要 + 不透明短引用，三个出口统一脱敏。 */
+export async function showCodeAttentionNotification(input: {
+  kind: NotificationKind;
+  targetRef: string;
+}): Promise<boolean> {
+  const kind = normalizeNotificationKind(input.kind);
+  if (!kind || !isOpaqueTargetRef(input.targetRef)) return false;
+  const targetRef = input.targetRef;
+  const summary = fixedNotificationSummary(kind);
+  const capability = await notificationCapability();
+  if (!capability.canNotify) return false;
+  if (capability.channel === 'android') {
+    const nativePlugin = getCapacitor()?.Plugins?.LocalNotifications;
+    if (!nativePlugin) return false;
+    try {
+      await nativePlugin.schedule({
+        notifications: [
+          {
+            id: hashNotificationId(targetRef),
+            title: summary.title,
+            body: summary.body,
+            extra: { route: '/code', kind, targetRef },
+          },
+        ],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (capability.channel === 'tauri') {
+    const bridge = getTauriNotificationBridge();
+    if (!bridge) return false;
+    try {
+      await bridge.notify({
+        title: summary.title,
+        body: summary.body,
+        data: { kind, targetRef },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (capability.channel === 'web') {
+    try {
+      const notification = new window.Notification(summary.title, {
+        body: summary.body,
+        tag: targetRef,
+        data: { kind, targetRef },
+      });
+      notification.onclick = () => {
+        dispatchNotificationClick({ targetRef, kind });
+        notification.close();
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** 兼容旧调用的通知出口：无论入参带什么自由文本，输出一律使用固定摘要。 */
 export async function showApprovalNotification(
   params: ApprovalNotificationParams
 ): Promise<boolean> {
+  const kind = normalizeNotificationKind(params.kind);
+  if (kind && typeof params.targetRef === 'string' && params.targetRef) {
+    return showCodeAttentionNotification({ kind, targetRef: params.targetRef });
+  }
+  const summary = fixedNotificationSummary(kind ?? 'approval');
   const nativePlugin = getCapacitor()?.Plugins?.LocalNotifications;
   if (isAndroidNative() && nativePlugin) {
     try {
@@ -243,14 +628,15 @@ export async function showApprovalNotification(
       await nativePlugin.schedule({
         notifications: [
           {
-            id: hashNotificationId(params.approvalId),
-            title: params.title,
-            body: params.body,
+            id: hashNotificationId(params.approvalId ?? params.sessionId ?? 'legacy'),
+            title: summary.title,
+            body: summary.body,
             extra: {
               route: '/code',
-              sessionId: params.sessionId,
-              approvalId: params.approvalId,
-              ...(params.attentionSnapshotRef ? { attentionSnapshotRef: params.attentionSnapshotRef } : {}),
+              // 仅旧版已送达通知的兼容路由保留 sessionId；新出口只写不透明 targetRef。
+              ...(typeof params.sessionId === 'string' && params.sessionId
+                ? { sessionId: params.sessionId }
+                : {}),
             },
           },
         ],
@@ -265,12 +651,13 @@ export async function showApprovalNotification(
   if (
     typeof window !== 'undefined' &&
     'Notification' in window &&
-    window.Notification?.permission === 'granted'
+    typeof window.Notification === 'function' &&
+    window.Notification.permission === 'granted'
   ) {
     try {
-      new window.Notification(params.title, {
-        body: params.body,
-        tag: params.approvalId,
+      new window.Notification(summary.title, {
+        body: summary.body,
+        tag: 'nbot-legacy',
       });
       return true;
     } catch {
@@ -280,55 +667,114 @@ export async function showApprovalNotification(
   return false;
 }
 
-/** 注册安卓本地通知点击回调：点击 Code 审批提醒后直达对应会话 */
+/** 注册通知点击回调：新出口只回传不透明 targetRef 与 kind，旧出口保留原 sessionId 路由。 */
 export function registerNotificationClickHandler(
   onOpenCodeSession: (sessionId: string) => void,
   onBeforeOpen?: (sessionId: string, snapshotRef: string | null) => void,
+  onTargetClick?: (payload: NotificationClickPayload) => void
 ): () => void {
+  const previousClickHandler = activeNotificationClickHandler;
+  const handleTargetClick = (payload: NotificationClickPayload) => {
+    const kind = normalizeNotificationKind(payload.kind);
+    if (!isOpaqueTargetRef(payload.targetRef)) return;
+    onTargetClick?.({ targetRef: payload.targetRef, kind });
+  };
+  activeNotificationClickHandler = handleTargetClick;
+  const restoreBrowserHandler = () => {
+    if (activeNotificationClickHandler === handleTargetClick) {
+      activeNotificationClickHandler = previousClickHandler;
+    }
+  };
+
   const nativePlugin = getCapacitor()?.Plugins?.LocalNotifications;
-  if (!isAndroidNative() || !nativePlugin?.addListener) {
-    return () => undefined;
+  let removeNativeListener: (() => void) | null = null;
+  let removeTauriListener: (() => void) | null = null;
+  let disposed = false;
+  const onWindowClick = (event: Event) => {
+    if (disposed || !onTargetClick) return;
+    const detail = (event as CustomEvent<{ targetRef?: unknown; kind?: unknown }>).detail;
+    if (typeof detail?.targetRef !== 'string' || !detail.targetRef) return;
+    handleTargetClick({ targetRef: detail.targetRef, kind: normalizeNotificationKind(detail.kind) });
+  };
+  if (typeof window !== 'undefined') window.addEventListener('nbot:notification-click', onWindowClick);
+
+  if (isAndroidNative() && nativePlugin?.addListener) {
+    try {
+      const maybePromise = nativePlugin.addListener(
+        'localNotificationActionPerformed',
+        (event) => {
+          const extra = event?.notification?.extra;
+          const targetRef = typeof extra?.targetRef === 'string' ? extra.targetRef : '';
+          if (targetRef) {
+            handleTargetClick({
+              targetRef,
+              kind: normalizeNotificationKind(extra?.kind),
+            });
+            return;
+          }
+          const sid = typeof extra?.sessionId === 'string' ? extra.sessionId : '';
+          if (sid) {
+            const ref = typeof extra?.attentionSnapshotRef === 'string' ? extra.attentionSnapshotRef : null;
+            onBeforeOpen?.(sid, ref);
+            onOpenCodeSession(sid);
+          }
+        }
+      );
+
+      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+        void (maybePromise as Promise<{ remove: () => Promise<void> | void }>)
+          .then((handle) => {
+            if (disposed) {
+              void handle.remove();
+            } else {
+              removeNativeListener = () => { void handle.remove(); };
+            }
+          })
+          .catch(() => undefined);
+      } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
+        const handle = maybePromise as { remove: () => void };
+        removeNativeListener = () => handle.remove();
+      }
+    } catch {
+      removeNativeListener = null;
+    }
   }
 
-  let disposed = false;
-  let cleanupHandle: { remove: () => Promise<void> | void } | null = null;
-
-  try {
-    const maybePromise = nativePlugin.addListener(
-      'localNotificationActionPerformed',
-      (event) => {
-        const extra = event?.notification?.extra;
-        const sid = typeof extra?.sessionId === 'string' ? extra.sessionId : '';
-        if (sid) {
-          const ref = typeof extra?.attentionSnapshotRef === 'string' ? extra.attentionSnapshotRef : null;
-          onBeforeOpen?.(sid, ref);
-          onOpenCodeSession(sid);
-        }
+  const tauriBridge = getTauriNotificationBridge();
+  if (tauriBridge?.onAction) {
+    try {
+      const listener = (payload: { data?: { kind?: unknown; targetRef?: unknown } }) => {
+        const targetRef = typeof payload?.data?.targetRef === 'string' ? payload.data.targetRef : '';
+        if (!targetRef) return;
+        handleTargetClick({ targetRef, kind: normalizeNotificationKind(payload?.data?.kind) });
+      };
+      const maybeHandle = tauriBridge.onAction(listener);
+      if (maybeHandle && typeof (maybeHandle as Promise<unknown>).then === 'function') {
+        void (maybeHandle as Promise<() => void>)
+          .then((handle) => {
+            if (disposed) void handle();
+            else removeTauriListener = () => { void handle(); };
+          })
+          .catch(() => undefined);
+      } else if (typeof maybeHandle === 'function') {
+        removeTauriListener = maybeHandle;
       }
-    );
-
-    if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-      void (maybePromise as Promise<{ remove: () => Promise<void> | void }>)
-        .then((handle) => {
-          if (disposed) {
-            void handle.remove();
-          } else {
-            cleanupHandle = handle;
-          }
-        })
-        .catch(() => undefined);
-    } else if (maybePromise && typeof (maybePromise as { remove?: unknown }).remove === 'function') {
-      cleanupHandle = maybePromise as { remove: () => void };
+    } catch {
+      removeTauriListener = null;
     }
-  } catch {
-    return () => undefined;
   }
 
   return () => {
     disposed = true;
-    if (cleanupHandle) {
-      void cleanupHandle.remove();
-      cleanupHandle = null;
+    restoreBrowserHandler();
+    if (typeof window !== 'undefined') window.removeEventListener('nbot:notification-click', onWindowClick);
+    if (removeNativeListener) {
+      removeNativeListener();
+      removeNativeListener = null;
+    }
+    if (removeTauriListener) {
+      removeTauriListener();
+      removeTauriListener = null;
     }
   };
 }
