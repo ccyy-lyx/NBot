@@ -16,6 +16,7 @@ import {
 import { z } from 'zod';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
+import { isUnambiguousLogicalTemporalText } from './backupRestoreSql.js';
 import {
   issueAttentionWatermarkTx,
   readDataEpoch,
@@ -84,6 +85,8 @@ export interface LegacyScopeData {
   ignoredAnchors: LegacyAnchor[];
   recent: CodeAttentionGroupDto[];
   recentAnchors: LegacyAnchor[];
+  /** 每组已存预览项的真实微秒锚点（与 items 顺序对齐）；旧快照缺省时仅可兑现已证末页。 */
+  recentItemAnchors?: Record<string, LegacyAnchor[]>;
   truncated: {
     pending: boolean;
     ignored: boolean;
@@ -139,6 +142,8 @@ export interface LegacyCompatibilityDeps {
   buildSnapshot(ownerId: string, sessionId?: string): Promise<LegacySnapshotBuild>;
   /** 每次旧端读取都独立核验授权、归档截止、到期与来源资格；失效返回 false 立即废弃旧快照。 */
   validateSnapshot(ownerId: string, snapshot: LegacySnapshotData, sessionId?: string): Promise<boolean>;
+  /** 只复核检查点权威上下文（主人/登录、数据代、权限代、免打扰与投影有效期），不依赖读取范围。 */
+  validateSnapshotAuthority(ownerId: string, snapshot: LegacySnapshotData): Promise<boolean>;
   /** 深分页读取：真实获权、同版绑定；版本已变化时按原契约拒绝。 */
   readLiveList(ownerId: string, query: LegacyListQuery): Promise<CodeAttentionListDto>;
   /** 会话筛选首查保留原入口资格检查与 404 语义。 */
@@ -865,13 +870,64 @@ export class CodeAttentionCompatibilityService {
     });
   }
 
-  public async group(
+  /** 读取当前代有效且完整的旧端检查点；缺失、过期、摘要损坏或权威上下文变化均不返回旧数据。 */
+  private async loadValidLegacyCheckpoint(
+    ownerId: string
+  ): Promise<{ snapshot: LegacySnapshotData } | null> {
+    if (this.closed) throw syncFailureError();
+    const epoch = await readDataEpoch(this.db);
+    const row = await this.loadCheckpointRow(ownerId, epoch);
+    if (!row?.legacy_mode || !row.snapshot || !row.snapshot_digest) return null;
+    const snapshot = this.parseSnapshotRow(row);
+    if (!snapshot) return null;
+    const nowMs = row.now_ms ? Number(row.now_ms) : Date.now();
+    if (!row.valid_until_ms || !(Number(row.valid_until_ms) > nowMs)) return null;
+    if (!(await this.deps.validateSnapshotAuthority(ownerId, snapshot))) return null;
+    return { snapshot };
+  }
+
+  /** 从同版检查点范围精确兑现整页：按 sourceCount、已存行数与截断信息证明后页，不伪造末页。 */
+  private buildCheckpointGroupPage(
+    ownerId: string,
+    group: CodeAttentionGroupDto,
+    scope: LegacyScopeData,
+    limit: number,
+    revision: string
+  ): CodeAttentionGroupDto | null {
+    const sourceCount = Number(group.sourceCount);
+    if (!Number.isInteger(sourceCount) || sourceCount < 0 || !Array.isArray(group.items)) return null;
+    const stored = group.items;
+    const storedCount = stored.length;
+    if (storedCount > sourceCount) return null;
+    if (!scope.truncated.recentItems && storedCount !== sourceCount) return null;
+    const complete = storedCount === sourceCount;
+    if (!complete && limit > storedCount) return null;
+    const pageCount = Math.min(limit, storedCount);
+    const items = stored.slice(0, pageCount);
+    const more = limit < storedCount || !complete;
+    let cursor: string | null = null;
+    if (more) {
+      const anchors = scope.recentItemAnchors?.[group.id];
+      if (!anchors || anchors.length !== storedCount || !items.length) return null;
+      for (let index = 0; index < storedCount; index += 1) {
+        const anchor = anchors[index];
+        const item = stored[index];
+        if (!anchor || !item || anchor.id !== item.id || typeof anchor.at !== 'string'
+            || !isUnambiguousLogicalTemporalText('timestamp with time zone', anchor.at, 1)) {
+          return null;
+        }
+      }
+      cursor = this.deps.sealListCursor(ownerId, `group:${group.id}`, revision, anchors[pageCount - 1]!);
+    }
+    return { ...group, items, cursor };
+  }
+
+  private async readLiveLegacyGroup(
     ownerId: string,
     id: string,
     query: { revision: string; limit: number; cursor?: string },
     actor: AttentionProtocolActor
   ) {
-    // 组内读取按客户端携带的同一版本真实分页；版本不符由真实读取返回 409，不返回跨版本拼接。
     try {
       const group = await this.deps.readGroup(ownerId, id, query);
       return this.withWatermarkResult(actor, group, query.revision, {
@@ -882,6 +938,38 @@ export class CodeAttentionCompatibilityService {
       if (error instanceof AppError) throw error;
       throw syncFailureError();
     }
+  }
+
+  public async group(
+    ownerId: string,
+    id: string,
+    query: { revision: string; limit: number; cursor?: string },
+    actor: AttentionProtocolActor
+  ) {
+    // 旧端分组只在有效检查点同版窗口内兑现；版本不符、检查点失效或深页无法同版还原均固定 409。
+    const checkpoint = await this.loadValidLegacyCheckpoint(ownerId);
+    if (!checkpoint || checkpoint.snapshot.revision !== query.revision) throw staleCursorError();
+    if (query.cursor) return this.readLiveLegacyGroup(ownerId, id, query, actor);
+    const containing = Object.entries(checkpoint.snapshot.scopes).filter(([, scope]) =>
+      Array.isArray(scope.recent) && scope.recent.some((group) => group.id === id));
+    if (!containing.length) return this.readLiveLegacyGroup(ownerId, id, query, actor);
+    let validScopeFound = false;
+    for (const [scopeKey, scopeData] of containing) {
+      const valid = await this.deps.validateSnapshot(ownerId, checkpoint.snapshot, scopeKey || undefined);
+      if (!valid) continue;
+      validScopeFound = true;
+      const stored = scopeData.recent.find((group) => group.id === id)!;
+      const page = this.buildCheckpointGroupPage(
+        ownerId, stored, scopeData, query.limit, checkpoint.snapshot.revision
+      );
+      if (!page) continue;
+      return this.withWatermarkResult(actor, page, checkpoint.snapshot.revision, {
+        kind: 'legacy-group', id: `legacy-group:${id}`,
+        items: this.flattenPageItems(page.items),
+      });
+    }
+    if (!validScopeFound) throw staleCursorError();
+    return this.readLiveLegacyGroup(ownerId, id, query, actor);
   }
 }
 

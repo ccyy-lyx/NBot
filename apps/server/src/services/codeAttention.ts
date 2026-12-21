@@ -20,6 +20,7 @@ import {
   RECENT_KIND_SQL,
   attentionUtcTimestampText,
   initializeAttentionProjectionsTx,
+  lockAttentionPreferenceSourcesTx,
   lockAttentionSourcesForWriteTx,
   lockAttentionVisibilitySourcesTx,
   mergePartitionSpans,
@@ -55,6 +56,7 @@ import {
   LEGACY_SNAPSHOT_EVENT_LIMIT,
   LEGACY_SNAPSHOT_GROUP_ITEM_LIMIT,
   LEGACY_SNAPSHOT_GROUP_LIMIT,
+  type LegacyAnchor,
   type LegacySnapshotBuild,
   type LegacySnapshotData,
 } from './codeAttentionCompatibility.js';
@@ -1622,6 +1624,8 @@ export class CodeAttentionService {
         buildSnapshot: (ownerId, sessionId) => this.buildLegacySnapshot(ownerId, sessionId),
         validateSnapshot: (ownerId, snapshot, sessionId) =>
           this.validateLegacySnapshot(ownerId, snapshot, sessionId),
+        validateSnapshotAuthority: (ownerId, snapshot) =>
+          this.validateLegacySnapshotAuthority(ownerId, snapshot),
         // 深分页复用既有真实读取：同版会话筛选、原 404、组内续页与游标都走同一投影事务。
         readLiveList: (ownerId, query) => this.list(ownerId, query),
         sessionAvailable: (ownerId, sessionId) => this.isLegacySessionAvailable(ownerId, sessionId),
@@ -1732,6 +1736,7 @@ export class CodeAttentionService {
       let recent: CodeAttentionListDto['recent'] = [];
       let recentTruncated = false;
       let recentItemsTruncated = false;
+      const recentItemAnchors: Record<string, LegacyAnchor[]> = {};
       let groupRows: Array<{ id: string; last_at_text: string }> = [];
       if (!state.quiet) {
         const groupPage = await queryCachedGroups(tx, ownerId, {
@@ -1747,6 +1752,7 @@ export class CodeAttentionService {
         recent = groups.map((group) => {
           const rows = (itemsByGroup.get(group.id) ?? []).slice(0, LEGACY_SNAPSHOT_GROUP_ITEM_LIMIT);
           const items = rows.map(asDto);
+          recentItemAnchors[group.id] = rows.map((row) => ({ id: row.id, at: row.occurred_at_text }));
           if (Number(group.source_count) > rows.length) recentItemsTruncated = true;
           return {
             id: group.id,
@@ -1783,6 +1789,7 @@ export class CodeAttentionService {
           ignoredAnchors: ignoredRows.map((row) => ({ id: row.id, at: row.occurred_at_text })),
           recent,
           recentAnchors: groupRows.map((group) => ({ id: group.id, at: group.last_at_text })),
+          recentItemAnchors,
           truncated: {
             pending: pendingPage.hasMore,
             ignored: ignoredPage.hasMore,
@@ -1805,6 +1812,45 @@ export class CodeAttentionService {
   }
 
 
+  /** 读取检查点复核所需的权威控制上下文；任一不符返回 null。 */
+  private async legacySnapshotControl(ownerId: string, snapshot: LegacySnapshotData) {
+    const [control] = await this.db.query<{
+      data_epoch: string; permission_base: string; token_version: number; role: string; status: string;
+      quiet: boolean | null; expiry_due: boolean | null; now_text: string;
+    }>(
+      `WITH now AS (SELECT clock_timestamp() AS ts)
+       SELECT (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch,
+         (SELECT generation::text FROM code_attention_permission_state WHERE singleton) AS permission_base,
+         u.token_version, u.role, u.status,
+         (SELECT quiet FROM code_attention_owner_state WHERE owner_user_id = u.id) AS quiet,
+         (SELECT valid_until IS NOT NULL AND valid_until <= (SELECT ts FROM now)
+            FROM code_attention_group_cache_meta WHERE owner_user_id = u.id) AS expiry_due,
+         to_char((SELECT ts FROM now) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS now_text
+       FROM users u WHERE u.id = $1`,
+      [ownerId]
+    );
+    if (!control || control.role !== 'owner' || control.status !== 'active') return null;
+    if (control.data_epoch !== snapshot.dataEpoch) return null;
+    if (computePermissionGeneration(control.permission_base, control.token_version) !== snapshot.permissionGeneration) {
+      return null;
+    }
+    if (Boolean(control.quiet) !== snapshot.quiet) return null;
+    if (control.expiry_due) return null;
+    return control;
+  }
+
+  /** 仅复核检查点权威上下文：主人登录、数据代、权限代、免打扰与投影有效期。 */
+  private async validateLegacySnapshotAuthority(
+    ownerId: string,
+    snapshot: LegacySnapshotData
+  ): Promise<boolean> {
+    try {
+      return (await this.legacySnapshotControl(ownerId, snapshot)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
   /** 每次旧端读取独立核验授权、归档截止、到期与来源资格；失效立即废弃检查点并重建。 */
   private async validateLegacySnapshot(
     ownerId: string,
@@ -1812,29 +1858,8 @@ export class CodeAttentionService {
     sessionId?: string
   ): Promise<boolean> {
     try {
-      const [control] = await this.db.query<{
-        data_epoch: string; permission_base: string; token_version: number; role: string; status: string;
-        quiet: boolean | null; expiry_due: boolean | null; now_text: string;
-      }>(
-        `WITH now AS (SELECT clock_timestamp() AS ts)
-         SELECT (SELECT data_epoch::text FROM backup_restore_data_epoch WHERE singleton) AS data_epoch,
-           (SELECT generation::text FROM code_attention_permission_state WHERE singleton) AS permission_base,
-           u.token_version, u.role, u.status,
-           (SELECT quiet FROM code_attention_owner_state WHERE owner_user_id = u.id) AS quiet,
-           (SELECT valid_until IS NOT NULL AND valid_until <= (SELECT ts FROM now)
-              FROM code_attention_group_cache_meta WHERE owner_user_id = u.id) AS expiry_due,
-           to_char((SELECT ts FROM now) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS now_text
-         FROM users u WHERE u.id = $1`,
-        [ownerId]
-      );
-      if (!control || control.role !== 'owner' || control.status !== 'active') return false;
-      if (control.data_epoch !== snapshot.dataEpoch) return false;
-      if (computePermissionGeneration(control.permission_base, control.token_version) !== snapshot.permissionGeneration) {
-        return false;
-      }
-      if (Boolean(control.quiet) !== snapshot.quiet) return false;
-      if (control.expiry_due) return false;
-
+      const control = await this.legacySnapshotControl(ownerId, snapshot);
+      if (!control) return false;
       const eventIds = [...new Set([
         ...(snapshot.scopes[sessionId ?? '']?.pending ?? []).map((item) => item.id),
         ...(snapshot.scopes[sessionId ?? '']?.ignored ?? []).map((item) => item.id),
@@ -2202,18 +2227,10 @@ export class CodeAttentionService {
   async preference(ownerId: string, quiet: boolean): Promise<State & { counts: CodeAttentionCountsDto }> {
     const result = await this.db.withTransaction(async (tx) => {
       const nowText = await dbNowText(tx);
-      // 先结清到期来源再取账号版本锁，写锁顺序为来源后账号。
-      const expiry = await settleExpiredRecentEventsTx(tx, ownerId, nowText);
-      const [beforeState] = await tx.query<{ quiet: boolean }>(
-        'SELECT quiet FROM code_attention_owner_state WHERE owner_user_id = $1', [ownerId]
-      );
-      const willToggle = beforeState ? beforeState.quiet !== quiet : quiet === true;
-      // 免打扰切换影响全部活动近期动态的默认可见资格：账号锁前先锁这些来源行，锁后只更新已锁行。
-      const eligibilityIds = willToggle
-        ? (await tx.query<{ id: string }>(`SELECT id::text AS id FROM code_attention_events
-            WHERE owner_user_id = $1 AND settled_at IS NULL AND kind IN ${RECENT_KIND_SQL}
-            ORDER BY id FOR UPDATE`, [ownerId])).map(({ id }) => id)
-        : [];
+      // S25 M2-ENG-42：同一数据库时点按 e.id 一次预锁全部未结清近期来源，避免免打扰分段取锁与其他写入口成环。
+      const locked = await lockAttentionPreferenceSourcesTx(tx, ownerId, nowText);
+      // 从同一锁集按冻结 nowText 分出到期集合；先只结清锁内到期行，再取账号版本锁。
+      const expiry = await settleLockedExpiredRecentEventsTx(tx, ownerId, nowText, locked.expiredIds);
       // 默认关闭免打扰，首次显式关闭也保持初始版本。
       const [changed] = await tx.query<{ revision: string; committed_at: string }>(`INSERT INTO code_attention_owner_state (owner_user_id, revision, quiet)
         VALUES ($1, CASE WHEN $2 THEN 1 ELSE 0 END, $2) ON CONFLICT (owner_user_id) DO UPDATE SET
@@ -2237,11 +2254,12 @@ export class CodeAttentionService {
       } else {
         refreshed = await refreshOwnerProjectionTx(tx, ownerId, { allowExpiryBump: true, expiry });
       }
-      if ((actuallyChanged || refreshed.bumped) && (eligibilityIds.length || expiry.settledCount > 0)) {
+      if (actuallyChanged || refreshed.bumped) {
         const dataEpoch = await readDataEpoch(tx);
-        if (eligibilityIds.length) {
+        // 仅在事务内实际发生切换时记录资格变更；只更新事务开始时已预锁的仍有效来源。
+        if (actuallyChanged && locked.eligibilityIds.length) {
           // 新 quiet=true 时近期动态隐藏（仅记录切换）；quiet=false 重新可见（刷新资格起点）。
-          await recordEligibilityChangeTx(tx, eligibilityIds, refreshed.revision, { visible: !quiet });
+          await recordEligibilityChangeTx(tx, locked.eligibilityIds, refreshed.revision, { visible: !quiet });
         }
         if (expiry.settledCount > 0) {
           await applyRevisionEvidence(tx, ownerId, refreshed.revision, dataEpoch, {

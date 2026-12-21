@@ -1023,6 +1023,7 @@ it('S21 兼容检查点多实例单调/节拍共用、后台失败有界重试�
     const depsFor = (builder: () => Promise<LegacySnapshotBuild>): LegacyCompatibilityDeps => ({
       buildSnapshot: () => builder(),
       validateSnapshot: async () => true,
+      validateSnapshotAuthority: async () => true,
       readLiveList: async () => { throw new Error('not used'); },
       sessionAvailable: async () => true,
       readGroup: async () => { throw new Error('not used'); },
@@ -7139,3 +7140,1417 @@ for (const action of ['ignore', 'unignore', 'read'] as const) {
     120_000
   );
 }
+
+/** S25 第 26 轮：延长既有检查点有效窗，不改快照内容、摘要或版本，避免测试跨 1.5 秒节拍抖动。 */
+async function extendLegacyCheckpointWindow(f: CompatFixture, seconds = 60): Promise<void> {
+  const epoch = await f.currentEpoch();
+  await f.db.query(
+    `UPDATE code_attention_legacy_checkpoints
+        SET valid_until = clock_timestamp() + make_interval(secs => $3::double precision)
+      WHERE owner_user_id = $1 AND data_epoch = $2::uuid`,
+    [f.ownerId, epoch.dataEpoch, seconds]
+  );
+}
+
+function jsonErrorCode(res: InjectResponse): string | undefined {
+  try {
+    return (res.json() as { error?: { code?: string } }).error?.code;
+  } catch {
+    return undefined;
+  }
+}
+
+async function expectedSessionRecentIds(f: CompatFixture, sessionId: string): Promise<string[]> {
+  const rows = await f.db.query<{ id: string }>(
+    `SELECT id::text AS id FROM code_attention_events
+      WHERE owner_user_id = $1 AND code_session_id = $2
+        AND settled_at IS NULL AND ignored_at IS NULL
+      ORDER BY occurred_at ASC, id ASC`,
+    [f.ownerId, sessionId]
+  );
+  return rows.map((row) => row.id);
+}
+
+/** S25 第 26 轮 M2-BIZ-35：旧端分组检查点同版读取主场景。 */
+it('S25R26 M2-BIZ-35 旧端分组检查点同版读取：R0 既有组遇 R1 新项仍返 200 同版、带头读 R1 含新项', async () => {
+  await withCompatFixture(async (f) => {
+    const groupSession = await f.seedSession();
+    const otherSession = await f.seedSession();
+    const r0Event1 = await f.seedRecent(groupSession.sessionId, '90 seconds');
+    const r0Event2 = await f.seedRecent(groupSession.sessionId, '80 seconds');
+    const r0Event3 = await f.seedRecent(groupSession.sessionId, '70 seconds');
+    await f.seedRecent(otherSession.sessionId, '20 seconds');
+    await f.markLegacy();
+    const list0 = await f.request('GET', `${attentionUrl}?view=recent&limit=30`, undefined, f.ownerToken);
+    expect(list0.statusCode, list0.body).toBe(200);
+    const r0Data = list0.json().data;
+    const r0Revision = r0Data.revision as string;
+    const r0Group = r0Data.recent.find(
+      (group: { sessionId: string }) => group.sessionId === groupSession.sessionId
+    ) as {
+      id: string; firstAt: string; lastAt: string; sourceCount: number; unreadCount: number;
+      items: Array<{ id: string }>;
+    } | undefined;
+    expect(r0Group).toBeTruthy();
+    const r0Ids = r0Group!.items.map((item) => item.id);
+    expect(r0Ids).toEqual([r0Event1, r0Event2, r0Event3]);
+    await extendLegacyCheckpointWindow(f);
+
+    // R0 检查点窗口仍有效时同组追加新项并推进实时版本到 R1（不触发旧端检查点发布）。
+    const newEvent = await f.seedRecent(groupSession.sessionId, '10 seconds');
+    const [advanced] = await f.db.query<{ revision: string }>(
+      `UPDATE code_attention_owner_state
+          SET revision = revision + 1, updated_at = NOW()
+        WHERE owner_user_id = $1 RETURNING revision::text AS revision`,
+      [f.ownerId]
+    );
+    const r1Revision = advanced!.revision;
+    expect(BigInt(r1Revision)).toBe(BigInt(r0Revision) + 1n);
+
+    const legacyR0 = await f.request(
+      'GET', `${attentionUrl}/groups/${r0Group!.id}?revision=${r0Revision}&limit=30`,
+      undefined, f.ownerToken
+    );
+    const legacyData = legacyR0.statusCode === 200 ? legacyR0.json().data : null;
+    const legacyIds = legacyData?.items?.map((item: { id: string }) => item.id) ?? null;
+    recordEvidence('s25-r26-pg-legacy-group-r0-r1', evidenceCalibration({
+      groupId: r0Group!.id, r0Revision, r1Revision, r0Ids,
+      newEventId: newEvent,
+      oldClientStatus: legacyR0.statusCode,
+      oldClientCode: legacyR0.statusCode === 200 ? null : jsonErrorCode(legacyR0),
+      oldClientIds: legacyIds,
+      oldClientCursor: legacyData?.cursor ?? null,
+      oldClientWatermark: legacyData?.watermark ?? null,
+      oldClientPageProofPresent: Boolean(legacyR0.headers['x-nbot-page-proof']),
+      currentProtocolHeader: currentHeader[ATTENTION_CLIENT_PROTOCOL_HEADER],
+      transport: 'real-inject-HTTP',
+      database: usesPostgres ? 'postgres' : 'pglite',
+    }));
+
+    expect(legacyR0.statusCode, legacyR0.body).toBe(200);
+    expect(legacyData).toMatchObject({
+      id: r0Group!.id,
+      sessionId: groupSession.sessionId,
+      firstAt: r0Group!.firstAt,
+      lastAt: r0Group!.lastAt,
+      sourceCount: 3,
+      unreadCount: r0Group!.unreadCount,
+      cursor: null,
+    });
+    expect(legacyData.items.map((item: { id: string }) => item.id)).toEqual(r0Ids);
+    expect(legacyData.items.map((item: { id: string }) => item.id)).not.toContain(newEvent);
+    expect(legacyData.watermark).toBe(r0Revision);
+    expect(legacyR0.headers['x-nbot-page-proof']).toBeTruthy();
+    expect(legacyR0.headers['cache-control']).toContain('no-store');
+
+    const headR1 = await f.request(
+      'GET', `${attentionUrl}/groups/${r0Group!.id}?revision=${r1Revision}&limit=30`,
+      undefined, f.ownerToken, currentHeader
+    );
+    expect(headR1.statusCode, headR1.body).toBe(200);
+    const headData = headR1.json().data;
+    expect(headData.items.map((item: { id: string }) => item.id)).toEqual([...r0Ids, newEvent]);
+    expect(headData.sourceCount).toBe(4);
+    expect(headData.cursor).toBeNull();
+    recordEvidence('s25-r26-pg-legacy-group-head-r1', evidenceCalibration({
+      groupId: r0Group!.id, r0Revision, r1Revision,
+      headStatus: headR1.statusCode,
+      headIds: headData.items.map((item: { id: string }) => item.id),
+      headSourceCount: headData.sourceCount,
+      headCursor: headData.cursor,
+      transport: 'real-inject-HTTP',
+      database: usesPostgres ? 'postgres' : 'pglite',
+    }));
+  });
+}, 120_000);
+
+/** S25R26 M2-BIZ-35 group checkpoint pagination boundaries. */
+it('S25R26 M2-BIZ-35 legacy group checkpoint pagination: 50/51/100, microsecond cursor, advanced 409', async () => {
+  await withCompatFixture(async (f) => {
+    const exact = await f.seedSession();
+    const many = await f.seedSession();
+    const small = await f.seedSession();
+    const bulkInsert = async (sessionId: string, count: number, prefix: string) => {
+      await f.db.query(
+        `INSERT INTO code_attention_events (owner_user_id, code_session_id, kind, source_key, occurred_at)
+         SELECT $1, $2, 'failed', $4 || ':' || g, NOW() - (g || ' seconds')::interval
+           FROM generate_series(1, $3::int) AS g`,
+        [f.ownerId, sessionId, count, prefix]
+      );
+    };
+    await bulkInsert(exact.sessionId, 50, 's25r26-exact');
+    await bulkInsert(many.sessionId, 55, 's25r26-many');
+    await bulkInsert(small.sessionId, 3, 's25r26-small');
+    const expectedExact = await expectedSessionRecentIds(f, exact.sessionId);
+    const expectedMany = await expectedSessionRecentIds(f, many.sessionId);
+    const expectedSmall = await expectedSessionRecentIds(f, small.sessionId);
+    expect(expectedExact).toHaveLength(50);
+    expect(expectedMany).toHaveLength(55);
+    expect(expectedSmall).toHaveLength(3);
+    await f.markLegacy();
+    const list0 = await f.request('GET', `${attentionUrl}?view=recent&limit=100`, undefined, f.ownerToken);
+    expect(list0.statusCode, list0.body).toBe(200);
+    const r0Data = list0.json().data;
+    const r0Revision = r0Data.revision as string;
+    const findGroup = (sessionId: string) => r0Data.recent.find(
+      (group: { sessionId: string }) => group.sessionId === sessionId
+    ) as { id: string; sourceCount: number } | undefined;
+    const exactGroup = findGroup(exact.sessionId);
+    const manyGroup = findGroup(many.sessionId);
+    const smallGroup = findGroup(small.sessionId);
+    expect(exactGroup?.sourceCount).toBe(50);
+    expect(manyGroup?.sourceCount).toBe(55);
+    expect(smallGroup?.sourceCount).toBe(3);
+    await extendLegacyCheckpointWindow(f);
+
+    const groupUrl = (id: string, suffix: string) => `${attentionUrl}/groups/${id}?${suffix}`;
+    const itemsOf = (res: InjectResponse): string[] | null => res.statusCode === 200
+      ? (res.json().data.items as Array<{ id: string }>).map((item) => item.id)
+      : null;
+    const rev = `revision=${r0Revision}`;
+    const ex50 = await f.request('GET', groupUrl(exactGroup!.id, `${rev}&limit=50`), undefined, f.ownerToken);
+    const ex100 = await f.request('GET', groupUrl(exactGroup!.id, `${rev}&limit=100`), undefined, f.ownerToken);
+    const ex30 = await f.request('GET', groupUrl(exactGroup!.id, `${rev}&limit=30`), undefined, f.ownerToken);
+    const ex30Cursor = ex30.statusCode === 200 ? ex30.json().data.cursor as string | null : null;
+    const exNext = ex30Cursor
+      ? await f.request('GET', groupUrl(exactGroup!.id, `${rev}&limit=30&cursor=${encodeURIComponent(ex30Cursor)}`), undefined, f.ownerToken)
+      : null;
+    const many100 = await f.request('GET', groupUrl(manyGroup!.id, `${rev}&limit=100`), undefined, f.ownerToken);
+    const many30 = await f.request('GET', groupUrl(manyGroup!.id, `${rev}&limit=30`), undefined, f.ownerToken);
+    const many30Cursor = many30.statusCode === 200 ? many30.json().data.cursor as string | null : null;
+    const manyNext = many30Cursor
+      ? await f.request('GET', groupUrl(manyGroup!.id, `${rev}&limit=30&cursor=${encodeURIComponent(many30Cursor)}`), undefined, f.ownerToken)
+      : null;
+    const many50 = await f.request('GET', groupUrl(manyGroup!.id, `${rev}&limit=50`), undefined, f.ownerToken);
+    const many50Cursor = many50.statusCode === 200 ? many50.json().data.cursor as string | null : null;
+    const many50Next = many50Cursor
+      ? await f.request('GET', groupUrl(manyGroup!.id, `${rev}&limit=50&cursor=${encodeURIComponent(many50Cursor)}`), undefined, f.ownerToken)
+      : null;
+
+    const tampered = many30Cursor
+      ? `${many30Cursor.slice(0, -1)}${many30Cursor.endsWith('A') ? 'B' : 'A'}`
+      : 'invalid';
+    const tamperedRes = await f.request(
+      'GET', groupUrl(manyGroup!.id, `${rev}&limit=30&cursor=${encodeURIComponent(tampered)}`),
+      undefined, f.ownerToken
+    );
+    const wrongScopeCursor = ex30Cursor ?? many30Cursor ?? 'invalid';
+    const wrongScopeRes = await f.request(
+      'GET', groupUrl(manyGroup!.id, `${rev}&limit=30&cursor=${encodeURIComponent(wrongScopeCursor)}`),
+      undefined, f.ownerToken
+    );
+    const [advanced] = await f.db.query<{ revision: string }>(
+      `UPDATE code_attention_owner_state
+          SET revision = revision + 1, updated_at = NOW()
+        WHERE owner_user_id = $1 RETURNING revision::text AS revision`,
+      [f.ownerId]
+    );
+    const r1Revision = advanced!.revision;
+    expect(BigInt(r1Revision)).toBe(BigInt(r0Revision) + 1n);
+    const many100After = await f.request('GET', groupUrl(manyGroup!.id, `${rev}&limit=100`), undefined, f.ownerToken);
+    const many50After = await f.request('GET', groupUrl(manyGroup!.id, `${rev}&limit=50`), undefined, f.ownerToken);
+    const manyCursorAfter = many30Cursor
+      ? await f.request('GET', groupUrl(manyGroup!.id, `${rev}&limit=30&cursor=${encodeURIComponent(many30Cursor)}`), undefined, f.ownerToken)
+      : null;
+    const smallAfter = await f.request('GET', groupUrl(smallGroup!.id, `${rev}&limit=30`), undefined, f.ownerToken);
+
+    recordEvidence('s25-r26-pg-legacy-group-pagination', evidenceCalibration({
+      r0Revision, r1Revision,
+      exactGroupId: exactGroup!.id, manyGroupId: manyGroup!.id, smallGroupId: smallGroup!.id,
+      statuses: {
+        ex50: ex50.statusCode, ex100: ex100.statusCode, ex30: ex30.statusCode,
+        exNext: exNext?.statusCode ?? null, many100: many100.statusCode,
+        many30: many30.statusCode, manyNext: manyNext?.statusCode ?? null,
+        many50: many50.statusCode, many50Next: many50Next?.statusCode ?? null,
+        tampered: tamperedRes.statusCode, wrongScope: wrongScopeRes.statusCode,
+        many100After: many100After.statusCode, many50After: many50After.statusCode,
+        manyCursorAfter: manyCursorAfter?.statusCode ?? null, smallAfter: smallAfter.statusCode,
+      },
+      cursors: {
+        ex30: Boolean(ex30Cursor), many30: Boolean(many30Cursor), many50: Boolean(many50Cursor),
+        ex30CursorTail: ex30Cursor?.slice(-12) ?? null,
+        many30CursorTail: many30Cursor?.slice(-12) ?? null,
+        many50CursorTail: many50Cursor?.slice(-12) ?? null,
+      },
+      itemCounts: {
+        ex50: itemsOf(ex50)?.length ?? null, ex100: itemsOf(ex100)?.length ?? null,
+        ex30: itemsOf(ex30)?.length ?? null, exNext: exNext ? itemsOf(exNext)?.length ?? null : null,
+        many100: itemsOf(many100)?.length ?? null,
+        many30: itemsOf(many30)?.length ?? null, manyNext: manyNext ? itemsOf(manyNext)?.length ?? null : null,
+        many50: itemsOf(many50)?.length ?? null, many50Next: many50Next ? itemsOf(many50Next)?.length ?? null : null,
+        many100After: itemsOf(many100After)?.length ?? null,
+        many50After: itemsOf(many50After)?.length ?? null,
+        smallAfter: itemsOf(smallAfter)?.length ?? null,
+      },
+      errorCodes: {
+        tampered: jsonErrorCode(tamperedRes), wrongScope: jsonErrorCode(wrongScopeRes),
+        many100After: jsonErrorCode(many100After),
+        manyCursorAfter: manyCursorAfter ? jsonErrorCode(manyCursorAfter) : null,
+      },
+      transport: 'real-inject-HTTP',
+      database: usesPostgres ? 'postgres' : 'pglite',
+    }));
+
+    expect(ex50.statusCode, ex50.body).toBe(200);
+    expect(itemsOf(ex50)).toEqual(expectedExact);
+    expect(ex50.json().data.cursor).toBeNull();
+    expect(ex100.statusCode, ex100.body).toBe(200);
+    expect(itemsOf(ex100)).toEqual(expectedExact);
+    expect(ex100.json().data.cursor).toBeNull();
+    expect(ex30.statusCode, ex30.body).toBe(200);
+    expect(itemsOf(ex30)).toEqual(expectedExact.slice(0, 30));
+    expect(ex30Cursor).toBeTruthy();
+    expect(exNext?.statusCode, exNext?.body).toBe(200);
+    expect(itemsOf(exNext!)).toEqual(expectedExact.slice(30));
+    expect(exNext!.json().data.cursor).toBeNull();
+    expect(new Set([...(itemsOf(ex30) ?? []), ...(itemsOf(exNext!) ?? [])]).size).toBe(50);
+    expect(many100.statusCode, many100.body).toBe(200);
+    expect(itemsOf(many100)).toEqual(expectedMany);
+    expect(many100.json().data.cursor).toBeNull();
+    expect(many30.statusCode, many30.body).toBe(200);
+    expect(itemsOf(many30)).toEqual(expectedMany.slice(0, 30));
+    expect(many30Cursor).toBeTruthy();
+    expect(manyNext?.statusCode, manyNext?.body).toBe(200);
+    expect(itemsOf(manyNext!)).toEqual(expectedMany.slice(30));
+    expect(manyNext!.json().data.cursor).toBeNull();
+    expect(new Set([...(itemsOf(many30) ?? []), ...(itemsOf(manyNext!) ?? [])]).size).toBe(55);
+
+    expect(many50.statusCode, many50.body).toBe(200);
+    expect(itemsOf(many50)).toEqual(expectedMany.slice(0, 50));
+    expect(many50Cursor).toBeTruthy();
+    expect(many50Next?.statusCode, many50Next?.body).toBe(200);
+    expect(itemsOf(many50Next!)).toEqual(expectedMany.slice(50));
+    expect(many50Next!.json().data.cursor).toBeNull();
+    expect(new Set([...(itemsOf(many50) ?? []), ...(itemsOf(many50Next!) ?? [])]).size).toBe(55);
+    for (const [name, res] of [['tampered', tamperedRes], ['wrong-scope', wrongScopeRes]] as const) {
+      expect(res.statusCode, `${name}: ${res.body}`).toBe(409);
+      expect(jsonErrorCode(res), name).toBe('ATTENTION_CURSOR_STALE');
+    }
+    expect(many100After.statusCode, many100After.body).toBe(409);
+    expect(jsonErrorCode(many100After)).toBe('ATTENTION_CURSOR_STALE');
+    expect(manyCursorAfter?.statusCode, manyCursorAfter?.body).toBe(409);
+    expect(manyCursorAfter ? jsonErrorCode(manyCursorAfter) : null).toBe('ATTENTION_CURSOR_STALE');
+    expect(many50After.statusCode, many50After.body).toBe(200);
+    expect(itemsOf(many50After)).toEqual(expectedMany.slice(0, 50));
+    expect(many50After.json().data.cursor).toBeTruthy();
+    expect(smallAfter.statusCode, smallAfter.body).toBe(200);
+    expect(itemsOf(smallAfter)).toEqual(expectedSmall);
+    expect(smallAfter.json().data.cursor).toBeNull();
+  });
+}, 180_000);
+
+it('S25R26 M2-BIZ-35 legacy group scope/session filter and checkpoint eviction', async () => {
+  await withCompatFixture(async (f) => {
+    const sessionA = await f.seedSession();
+    const sessionB = await f.seedSession();
+    await f.seedRecent(sessionA.sessionId, '90 seconds');
+    await f.seedRecent(sessionA.sessionId, '80 seconds');
+    const b1 = await f.seedRecent(sessionB.sessionId, '60 seconds');
+    await f.markLegacy();
+    const listPath = `${attentionUrl}?view=recent&sessionId=${sessionA.sessionId}&limit=30`;
+    const listA = await f.request('GET', listPath, undefined, f.ownerToken);
+    expect(listA.statusCode, listA.body).toBe(200);
+    const r0Data = listA.json().data;
+    const r0Revision = r0Data.revision as string;
+    const groupA = r0Data.recent.find(
+      (group: { sessionId: string }) => group.sessionId === sessionA.sessionId
+    ) as { id: string } | undefined;
+    const groupB = r0Data.recent.find(
+      (group: { sessionId: string }) => group.sessionId === sessionB.sessionId
+    ) as { id: string } | undefined;
+    expect(groupA).toBeTruthy();
+    expect(groupB).toBeUndefined();
+    await extendLegacyCheckpointWindow(f);
+
+    const headBList = await f.request(
+      'GET', `${attentionUrl}?view=recent&sessionId=${sessionB.sessionId}&limit=30`,
+      undefined, f.ownerToken, currentHeader
+    );
+    expect(headBList.statusCode, headBList.body).toBe(200);
+    const groupBFromLive = headBList.json().data.recent.find(
+      (group: { sessionId: string }) => group.sessionId === sessionB.sessionId
+    ) as { id: string } | undefined;
+    expect(groupBFromLive).toBeTruthy();
+    const groupBId = groupBFromLive!.id;
+    const expectedA = await expectedSessionRecentIds(f, sessionA.sessionId);
+    const rev = `revision=${r0Revision}`;
+    const groupAFromCheckpoint = await f.request(
+      'GET', `${attentionUrl}/groups/${groupA!.id}?${rev}&limit=30`, undefined, f.ownerToken
+    );
+    const groupBInScopeLive = await f.request(
+      'GET', `${attentionUrl}/groups/${groupBId}?${rev}&limit=30`, undefined, f.ownerToken
+    );
+    const mismatchRevision = (BigInt(r0Revision) + 99n).toString();
+    const revisionMismatch = await f.request(
+      'GET', `${attentionUrl}/groups/${groupA!.id}?revision=${mismatchRevision}&limit=30`,
+      undefined, f.ownerToken
+    );
+
+    const [advanced] = await f.db.query<{ revision: string }>(
+      `UPDATE code_attention_owner_state
+          SET revision = revision + 1, updated_at = NOW()
+        WHERE owner_user_id = $1 RETURNING revision::text AS revision`,
+      [f.ownerId]
+    );
+    const r1Revision = advanced!.revision;
+    const groupAAfterAdvance = await f.request(
+      'GET', `${attentionUrl}/groups/${groupA!.id}?${rev}&limit=30`, undefined, f.ownerToken
+    );
+    const groupBAfterAdvance = await f.request(
+      'GET', `${attentionUrl}/groups/${groupBId}?${rev}&limit=30`, undefined, f.ownerToken
+    );
+    const epoch = await f.currentEpoch();
+    await f.db.query(
+      `UPDATE code_attention_legacy_checkpoints
+          SET published_at = clock_timestamp() - INTERVAL '2 seconds',
+              valid_until = clock_timestamp() - INTERVAL '1 second'
+        WHERE owner_user_id = $1 AND data_epoch = $2::uuid`,
+      [f.ownerId, epoch.dataEpoch]
+    );
+    const groupAAfterEvict = await f.request(
+      'GET', `${attentionUrl}/groups/${groupA!.id}?${rev}&limit=30`, undefined, f.ownerToken
+    );
+
+    const listRecovered = await f.request('GET', listPath, undefined, f.ownerToken);
+    const recoveredData = listRecovered.statusCode === 200 ? listRecovered.json().data : null;
+    const recoveredRevision = recoveredData?.revision as string | undefined;
+    const recoveredGroupA = recoveredData?.recent.find(
+      (group: { sessionId: string }) => group.sessionId === sessionA.sessionId
+    ) as { id: string } | undefined;
+    const recoveredGroupRes = recoveredRevision && recoveredGroupA
+      ? await f.request(
+        'GET', `${attentionUrl}/groups/${recoveredGroupA.id}?revision=${recoveredRevision}&limit=30`,
+        undefined, f.ownerToken
+      )
+      : null;
+    const observation = {
+      r0Revision, r1Revision, recoveredRevision,
+      groupAId: groupA!.id, groupBId,
+      statuses: {
+        groupAFromCheckpoint: groupAFromCheckpoint.statusCode,
+        groupBInScopeLive: groupBInScopeLive.statusCode,
+        revisionMismatch: revisionMismatch.statusCode,
+        groupAAfterAdvance: groupAAfterAdvance.statusCode,
+        groupBAfterAdvance: groupBAfterAdvance.statusCode,
+        groupAAfterEvict: groupAAfterEvict.statusCode,
+        listRecovered: listRecovered.statusCode,
+        recoveredGroup: recoveredGroupRes?.statusCode ?? null,
+      },
+    };
+
+    expect(groupAFromCheckpoint.statusCode, groupAFromCheckpoint.body).toBe(200);
+    expect(groupAFromCheckpoint.json().data.items.map((i: { id: string }) => i.id)).toEqual(expectedA);
+    expect(groupBInScopeLive.statusCode, groupBInScopeLive.body).toBe(200);
+    expect(groupBInScopeLive.json().data.items.map((i: { id: string }) => i.id)).toEqual([b1]);
+    expect(revisionMismatch.statusCode, revisionMismatch.body).toBe(409);
+    expect(jsonErrorCode(revisionMismatch)).toBe('ATTENTION_CURSOR_STALE');
+    recordEvidence('s25-r26-pg-legacy-group-scope-eviction', evidenceCalibration({
+      ...observation,
+      errorCodes: {
+        revisionMismatch: jsonErrorCode(revisionMismatch),
+        groupBAfterAdvance: jsonErrorCode(groupBAfterAdvance),
+        groupAAfterEvict: jsonErrorCode(groupAAfterEvict),
+      },
+      transport: 'real-inject-HTTP',
+      database: usesPostgres ? 'postgres' : 'pglite',
+    }));
+    expect(groupAAfterAdvance.statusCode, groupAAfterAdvance.body).toBe(200);
+    expect(groupBAfterAdvance.statusCode, groupBAfterAdvance.body).toBe(409);
+    expect(jsonErrorCode(groupBAfterAdvance)).toBe('ATTENTION_CURSOR_STALE');
+    expect(groupAAfterEvict.statusCode, groupAAfterEvict.body).toBe(409);
+    expect(jsonErrorCode(groupAAfterEvict)).toBe('ATTENTION_CURSOR_STALE');
+    expect(listRecovered.statusCode, listRecovered.body).toBe(200);
+    expect(BigInt(recoveredRevision!)).toBeGreaterThan(BigInt(r0Revision));
+    expect(recoveredGroupRes?.statusCode, recoveredGroupRes?.body).toBe(200);
+    expect(recoveredGroupRes?.json().data.items.map((i: { id: string }) => i.id)).toEqual(expectedA);
+  });
+}, 180_000);
+
+it('S25R26 M2-BIZ-35 legacy group checkpoint archive, publish boundary and revoke', async () => {
+  await withCompatFixture(async (f) => {
+    const sessionA = await f.seedSession();
+    const sessionB = await f.seedSession();
+    const a1 = await f.seedRecent(sessionA.sessionId, '90 seconds');
+    const a2 = await f.seedRecent(sessionA.sessionId, '80 seconds');
+    const b1 = await f.seedRecent(sessionB.sessionId, '60 seconds');
+    const b2 = await f.seedRecent(sessionB.sessionId, '50 seconds');
+    await f.markLegacy();
+    const legacyWs = await f.connectWs();
+    const list0 = await f.request('GET', `${attentionUrl}?view=recent&limit=30`, undefined, f.ownerToken);
+    expect(list0.statusCode, list0.body).toBe(200);
+    const r0Data = list0.json().data;
+    const r0Revision = r0Data.revision as string;
+    const groupOf = (data: any, sessionId: string) => data.recent.find(
+      (group: { sessionId: string }) => group.sessionId === sessionId
+    ) as { id: string } | undefined;
+    const groupA = groupOf(r0Data, sessionA.sessionId);
+    const groupB = groupOf(r0Data, sessionB.sessionId);
+    expect(groupA).toBeTruthy();
+    expect(groupB).toBeTruthy();
+    const groupBId = groupB!.id;
+    await extendLegacyCheckpointWindow(f);
+    const rev0 = `revision=${r0Revision}`;
+
+    const baselineA = await f.request('GET', `${attentionUrl}/groups/${groupA!.id}?${rev0}&limit=30`, undefined, f.ownerToken);
+    expect(baselineA.statusCode, baselineA.body).toBe(200);
+    const archive = await f.request('POST', `/api/v1/code/sessions/${sessionA.sessionId}/archive`, undefined, f.ownerToken);
+    expect(archive.statusCode, archive.body).toBe(200);
+    const archivedGroupA = await f.request('GET', `${attentionUrl}/groups/${groupA!.id}?${rev0}&limit=30`, undefined, f.ownerToken);
+    const list1 = await f.request('GET', `${attentionUrl}?view=recent&limit=30`, undefined, f.ownerToken);
+    expect(list1.statusCode, list1.body).toBe(200);
+    const r1Data = list1.json().data;
+    const r1Revision = r1Data.revision as string;
+    expect(BigInt(r1Revision)).toBeGreaterThan(BigInt(r0Revision));
+    expect(r1Data.recent.some((g: { sessionId: string }) => g.sessionId === sessionA.sessionId)).toBe(false);
+    expect(r1Data.recent.some((g: { sessionId: string }) => g.sessionId === sessionB.sessionId)).toBe(true);
+    await extendLegacyCheckpointWindow(f);
+    const rev1 = `revision=${r1Revision}`;
+    const groupBAtR1 = await f.request('GET', `${attentionUrl}/groups/${groupBId}?${rev1}&limit=30`, undefined, f.ownerToken);
+    expect(groupBAtR1.statusCode, groupBAtR1.body).toBe(200);
+    expect(groupBAtR1.json().data.items.map((i: { id: string }) => i.id)).toEqual([b1, b2]);
+
+    await resetLegacyBeat(f);
+    const permission = await currentPermissionGenerationOf(f);
+    const readB2 = await f.request(
+      'PATCH', `${attentionUrl}/events/${b2}/read`, { permissionGeneration: permission },
+      f.ownerToken, currentHeader
+    );
+    expect(readB2.statusCode, readB2.body).toBe(200);
+    const r2Revision = readB2.json().data.revision as string;
+    expect(BigInt(r2Revision)).toBeGreaterThan(BigInt(r1Revision));
+    const legacyFrame = await waitForFrame(legacyWs.frames, (frame) =>
+      frame.type === 'code.attention.changed' && frame.payload?.revision === r2Revision, 6000);
+    await vi.waitFor(async () => {
+      const [row] = await f.db.query<{ revision: string }>(
+        `SELECT revision::text AS revision FROM code_attention_legacy_checkpoints
+          WHERE owner_user_id = $1 AND data_epoch = $2::uuid`,
+        [f.ownerId, (await f.currentEpoch()).dataEpoch]
+      );
+      expect(row?.revision).toBe(r2Revision);
+    }, { timeout: 3000, interval: 20 });
+    const oldR1AfterPublish = await f.request(
+      'GET', `${attentionUrl}/groups/${groupBId}?revision=${r1Revision}&limit=30`, undefined, f.ownerToken
+    );
+    const publishedR2 = await f.request(
+      'GET', `${attentionUrl}/groups/${groupBId}?revision=${r2Revision}&limit=30`, undefined, f.ownerToken
+    );
+    const headR2 = await f.request(
+      'GET', `${attentionUrl}/groups/${groupBId}?revision=${r2Revision}&limit=30`,
+      undefined, f.ownerToken, currentHeader
+    );
+
+    const revoke = await f.request('DELETE', `/api/v1/code/projects/${sessionB.projectId}`, undefined, f.ownerToken);
+    expect(revoke.statusCode, revoke.body).toBe(200);
+    const revokedGroupB = await f.request(
+      'GET', `${attentionUrl}/groups/${groupBId}?revision=${r2Revision}&limit=30`, undefined, f.ownerToken
+    );
+    const oldIds = [a1, a2, b1, b2];
+    const leakChecks = {
+      archivedBodyHasOldIds: oldIds.some((id) => archivedGroupA.body.includes(id)),
+      revokedBodyHasOldIds: oldIds.some((id) => revokedGroupB.body.includes(id)),
+      oldR1BodyHasOldIds: oldIds.some((id) => oldR1AfterPublish.body.includes(id)),
+    };
+    recordEvidence('s25-r26-pg-legacy-group-archive-publish-revoke', evidenceCalibration({
+      r0Revision, r1Revision, r2Revision,
+      statuses: {
+        baselineA: baselineA.statusCode,
+        archivedGroupA: archivedGroupA.statusCode,
+        groupBAtR1: groupBAtR1.statusCode,
+        oldR1AfterPublish: oldR1AfterPublish.statusCode,
+        publishedR2: publishedR2.statusCode,
+        headR2: headR2.statusCode,
+        revokedGroupB: revokedGroupB.statusCode,
+      },
+      errorCodes: {
+        archivedGroupA: jsonErrorCode(archivedGroupA),
+        oldR1AfterPublish: jsonErrorCode(oldR1AfterPublish),
+        revokedGroupB: jsonErrorCode(revokedGroupB),
+      },
+      leakChecks,
+      legacyFrameRevision: legacyFrame.payload?.revision,
+      publishedR2Items: publishedR2.statusCode === 200
+        ? publishedR2.json().data.items.map((i: { id: string }) => i.id) : null,
+      publishedR2UnreadCount: publishedR2.statusCode === 200 ? publishedR2.json().data.unreadCount : null,
+      transport: 'real-inject-HTTP',
+      database: usesPostgres ? 'postgres' : 'pglite',
+    }));
+
+    expect(archivedGroupA.statusCode, archivedGroupA.body).toBe(409);
+    expect(jsonErrorCode(archivedGroupA)).toBe('ATTENTION_CURSOR_STALE');
+    expect(oldR1AfterPublish.statusCode, oldR1AfterPublish.body).toBe(409);
+    expect(jsonErrorCode(oldR1AfterPublish)).toBe('ATTENTION_CURSOR_STALE');
+    expect(publishedR2.statusCode, publishedR2.body).toBe(200);
+    expect(publishedR2.json().data.items.map((i: { id: string }) => i.id)).toEqual([b1, b2]);
+    expect(publishedR2.json().data.unreadCount).toBe(1);
+    expect(publishedR2.json().data.cursor).toBeNull();
+    expect(headR2.statusCode, headR2.body).toBe(200);
+    expect(headR2.json().data.items.map((i: { id: string }) => i.id)).toEqual([b1, b2]);
+    expect(headR2.json().data.items.find((i: { id: string }) => i.id === b2).readAt).toBeTruthy();
+    expect(revokedGroupB.statusCode, revokedGroupB.body).toBe(409);
+    expect(jsonErrorCode(revokedGroupB)).toBe('ATTENTION_CURSOR_STALE');
+    expect(leakChecks).toEqual({
+      archivedBodyHasOldIds: false,
+      revokedBodyHasOldIds: false,
+      oldR1BodyHasOldIds: false,
+    });
+  });
+}, 180_000);
+
+it('S25R26 M2-BIZ-35 legacy group checkpoint generation change rejects old snapshot', async () => {
+  await withCompatFixture(async (f) => {
+    const session = await f.seedSession();
+    const e1 = await f.seedRecent(session.sessionId, '90 seconds');
+    const e2 = await f.seedRecent(session.sessionId, '80 seconds');
+    await f.markLegacy();
+    const list0 = await f.request('GET', `${attentionUrl}?view=recent&limit=30`, undefined, f.ownerToken);
+    expect(list0.statusCode, list0.body).toBe(200);
+    const r0Data = list0.json().data;
+    const r0Revision = r0Data.revision as string;
+    const group = r0Data.recent.find(
+      (g: { sessionId: string }) => g.sessionId === session.sessionId
+    ) as { id: string } | undefined;
+    expect(group).toBeTruthy();
+    await extendLegacyCheckpointWindow(f);
+
+    const baseline = await f.request(
+      'GET', `${attentionUrl}/groups/${group!.id}?revision=${r0Revision}&limit=30`, undefined, f.ownerToken
+    );
+    expect(baseline.statusCode, baseline.body).toBe(200);
+    const epoch2 = randomUUID();
+    await f.db.query(
+      `UPDATE backup_restore_data_epoch
+          SET data_epoch = $1::uuid, generation = generation + 1, updated_at = NOW()
+        WHERE singleton`, [epoch2]
+    );
+    const [advanced] = await f.db.query<{ revision: string }>(
+      `UPDATE code_attention_owner_state
+          SET revision = revision + 1, updated_at = NOW()
+        WHERE owner_user_id = $1 RETURNING revision::text AS revision`,
+      [f.ownerId]
+    );
+    const r1Revision = advanced!.revision;
+    const oldTokenRes = await f.request(
+      'GET', `${attentionUrl}/groups/${group!.id}?revision=${r0Revision}&limit=30`, undefined, f.ownerToken
+    );
+    const login = await f.request('POST', '/api/v1/auth/login', {
+      username: f.ownerUsername, password: f.ownerPassword,
+    });
+    expect(login.statusCode, login.body).toBe(200);
+    const newToken = login.json().data.accessToken as string;
+    await f.markLegacy(newToken);
+
+    const newTokenOldRevision = await f.request(
+      'GET', `${attentionUrl}/groups/${group!.id}?revision=${r0Revision}&limit=30`, undefined, newToken
+    );
+    const listNew = await f.request('GET', `${attentionUrl}?view=recent&limit=30`, undefined, newToken);
+    expect(listNew.statusCode, listNew.body).toBe(200);
+    const newData = listNew.json().data;
+    const newRevision = newData.revision as string;
+    const newGroup = newData.recent.find(
+      (g: { sessionId: string }) => g.sessionId === session.sessionId
+    ) as { id: string } | undefined;
+    const newGroupRes = newGroup
+      ? await f.request(
+        'GET', `${attentionUrl}/groups/${newGroup.id}?revision=${newRevision}&limit=30`, undefined, newToken
+      )
+      : null;
+    const oldIds = [e1, e2];
+    recordEvidence('s25-r26-pg-legacy-group-epoch-change', evidenceCalibration({
+      r0Revision, r1Revision, newRevision,
+      statuses: {
+        baseline: baseline.statusCode,
+        oldToken: oldTokenRes.statusCode,
+        newTokenOldRevision: newTokenOldRevision.statusCode,
+        listNew: listNew.statusCode,
+        newGroup: newGroupRes?.statusCode ?? null,
+      },
+      errorCodes: {
+        oldToken: jsonErrorCode(oldTokenRes),
+        newTokenOldRevision: jsonErrorCode(newTokenOldRevision),
+      },
+      leaks: {
+        oldTokenHasOldIds: oldIds.some((id) => oldTokenRes.body.includes(id)),
+        newTokenOldRevisionHasOldIds: oldIds.some((id) => newTokenOldRevision.body.includes(id)),
+      },
+      transport: 'real-inject-HTTP',
+      database: usesPostgres ? 'postgres' : 'pglite',
+    }));
+
+    expect(oldTokenRes.statusCode, oldTokenRes.body).toBe(401);
+    expect(newTokenOldRevision.statusCode, newTokenOldRevision.body).toBe(409);
+    expect(jsonErrorCode(newTokenOldRevision)).toBe('ATTENTION_CURSOR_STALE');
+    expect(newData.recent.some((g: { sessionId: string }) => g.sessionId === session.sessionId)).toBe(true);
+    expect(newGroupRes?.statusCode, newGroupRes?.body).toBe(200);
+    expect(newGroupRes?.json().data.items.map((i: { id: string }) => i.id)).toEqual([e1, e2]);
+    expect(oldTokenRes.body).not.toContain(e1);
+    expect(newTokenOldRevision.body).not.toContain(e1);
+  });
+}, 120_000);
+
+it('S25R26 M2-BIZ-35 legacy group checkpoint near-expiry event invalidates checkpoint and old cursor', async () => {
+  await withCompatFixture(async (f) => {
+    const session = await f.seedSession();
+    const first = (await f.db.query<{ id: string }>(
+      `INSERT INTO code_attention_events
+         (owner_user_id, code_session_id, kind, source_key, occurred_at)
+       VALUES ($1, $2, 'failed', 'r26-expiry-1',
+         clock_timestamp() - INTERVAL '168 hours' + INTERVAL '3200 milliseconds')
+       RETURNING id::text AS id`,
+      [f.ownerId, session.sessionId]
+    ))[0]!.id;
+    const second = (await f.db.query<{ id: string }>(
+      `INSERT INTO code_attention_events
+         (owner_user_id, code_session_id, kind, source_key, occurred_at)
+       VALUES ($1, $2, 'failed', 'r26-expiry-2',
+         clock_timestamp() - INTERVAL '168 hours' + INTERVAL '4200 milliseconds')
+       RETURNING id::text AS id`,
+      [f.ownerId, session.sessionId]
+    ))[0]!.id;
+    await f.markLegacy();
+    const list0 = await f.request('GET', `${attentionUrl}?view=recent&limit=30`, undefined, f.ownerToken);
+    expect(list0.statusCode, list0.body).toBe(200);
+    const r0Data = list0.json().data;
+    const r0Revision = r0Data.revision as string;
+    const group = r0Data.recent.find(
+      (g: { sessionId: string }) => g.sessionId === session.sessionId
+    ) as { id: string } | undefined;
+    expect(group).toBeTruthy();
+
+    await extendLegacyCheckpointWindow(f);
+    const firstPage = await f.request(
+      'GET', `${attentionUrl}/groups/${group!.id}?revision=${r0Revision}&limit=1`, undefined, f.ownerToken
+    );
+    expect(firstPage.statusCode, firstPage.body).toBe(200);
+    expect(firstPage.json().data.items.map((i: { id: string }) => i.id)).toEqual([first]);
+    const cursor = firstPage.json().data.cursor as string | null;
+    expect(cursor).toBeTruthy();
+    await vi.waitFor(async () => {
+      const [row] = await f.db.query<{ expired: boolean }>(
+        `SELECT clock_timestamp() > occurred_at + INTERVAL '168 hours' + INTERVAL '200 milliseconds' AS expired
+           FROM code_attention_events WHERE id = $1`, [first]
+      );
+      expect(row?.expired).toBe(true);
+    }, { timeout: 8000, interval: 50 });
+    const expiredCursor = await f.request(
+      'GET', `${attentionUrl}/groups/${group!.id}?revision=${r0Revision}&limit=1&cursor=${encodeURIComponent(cursor!)}`,
+      undefined, f.ownerToken
+    );
+    const expiredFirst = await f.request(
+      'GET', `${attentionUrl}/groups/${group!.id}?revision=${r0Revision}&limit=10`, undefined, f.ownerToken
+    );
+
+    recordEvidence('s25-r26-pg-legacy-group-expiry', evidenceCalibration({
+      r0Revision, groupId: group!.id, firstId: first, secondId: second,
+      firstPageStatus: firstPage.statusCode,
+      cursorPresent: Boolean(cursor),
+      expiredCursorStatus: expiredCursor.statusCode,
+      expiredCursorCode: jsonErrorCode(expiredCursor),
+      expiredFirstStatus: expiredFirst.statusCode,
+      expiredFirstCode: jsonErrorCode(expiredFirst),
+      leaks: {
+        cursorHasFirst: expiredCursor.body.includes(first),
+        firstHasFirst: expiredFirst.body.includes(first),
+      },
+      transport: 'real-inject-HTTP',
+      database: usesPostgres ? 'postgres' : 'pglite',
+    }));
+    expect(expiredCursor.statusCode, expiredCursor.body).toBe(409);
+    expect(jsonErrorCode(expiredCursor)).toBe('ATTENTION_CURSOR_STALE');
+    expect(expiredFirst.statusCode, expiredFirst.body).toBe(409);
+    expect(jsonErrorCode(expiredFirst)).toBe('ATTENTION_CURSOR_STALE');
+    expect(expiredCursor.body).not.toContain(first);
+    expect(expiredFirst.body).not.toContain(first);
+  });
+}, 120_000);
+
+/**
+ * S25R26 M2-ENG-42: preference and adjacent patch/archive overlap on A.id < C.id.
+ * The external blocker holds A, both requests queue behind it, then release exposes the lock cycle before fix.
+ */
+it.runIf(usesPostgres)('S25R26 M2-ENG-42 preference 与 patch/归档在 A.id<C.id 下真实重叠双 200 且 deadlockDelta=0', async () => {
+  const scenarios = [
+    { name: 'patch-ignore-pref-first', mode: 'patch', action: 'ignore', first: 'preference' },
+    { name: 'patch-unignore-patch-first', mode: 'patch', action: 'unignore', first: 'patch' },
+    { name: 'patch-read-pref-first', mode: 'patch', action: 'read', first: 'preference' },
+    { name: 'archive-pref-first', mode: 'archive', action: 'archive', first: 'preference' },
+    { name: 'archive-patch-first', mode: 'archive', action: 'archive', first: 'archive' },
+  ] as const;
+  const failures: Array<Record<string, unknown>> = [];
+  for (const scenario of scenarios) {
+    await withCompatFixture(async (f) => {
+      const targetSession = await f.seedSession();
+      const expiredSession = await f.seedSession();
+      let idA = randomUUID();
+      let idC = randomUUID();
+      let idD = randomUUID();
+      while (!(idA < idC && idC < idD)) {
+        idA = randomUUID();
+        idC = randomUUID();
+        idD = randomUUID();
+      }
+      await f.db.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+         VALUES ($1, $2, $3, 'failed', $4, NOW() - INTERVAL '30 seconds')`,
+        [idA, f.ownerId, targetSession.sessionId, `r26-a-${scenario.name}`]
+      );
+      if (scenario.action === 'unignore') {
+        await f.db.query(`UPDATE code_attention_events SET ignored_at = NOW() WHERE id = $1`, [idA]);
+      }
+      const ws = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      const baseline = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+      expect(baseline.statusCode, baseline.body).toBe(200);
+      await f.db.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+         VALUES ($1, $3, $4, 'failed', $5, NOW() - INTERVAL '200 hours'),
+                ($2, $3, $4, 'failed', $6, NOW() - INTERVAL '201 hours')`,
+        [idC, idD, f.ownerId, expiredSession.sessionId, `r26-c-${scenario.name}`, `r26-d-${scenario.name}`]
+      );
+
+      const epoch = await f.currentEpoch();
+      const permission = await currentPermissionGenerationOf(f);
+      const blocker = new pg.Client({ connectionString: f.databaseUrl });
+      const observer = new pg.Client({ connectionString: f.databaseUrl });
+      await Promise.all([blocker.connect(), observer.connect()]);
+      let blockerInTx = false;
+      try {
+        const [blockerPidRow] = (await blocker.query<{ pid: number }>(
+          'SELECT pg_backend_pid()::int AS pid'
+        )).rows;
+        const blockerPid = Number(blockerPidRow!.pid);
+        const [deadRow] = (await observer.query<{ deadlocks: string }>(
+          `SELECT deadlocks::text AS deadlocks FROM pg_stat_database WHERE datname = current_database()`
+        )).rows;
+        const deadlocksBefore = Number(deadRow?.deadlocks ?? 0);
+        await blocker.query('BEGIN');
+        blockerInTx = true;
+        await blocker.query('SELECT id FROM code_attention_events WHERE id = $1 FOR UPDATE', [idA]);
+        const preferenceRequest = () => f.request(
+          'PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken
+        );
+        const otherRequest = () => scenario.mode === 'archive'
+          ? f.request('POST', `/api/v1/code/sessions/${targetSession.sessionId}/archive`, undefined, f.ownerToken)
+          : scenario.action === 'read'
+            ? f.request('PATCH', `${attentionUrl}/events/${idA}/read`, { permissionGeneration: permission }, f.ownerToken)
+            : f.request('PATCH', `${attentionUrl}/events`, {
+              action: scenario.action, ids: [idA], dataEpoch: epoch.dataEpoch, permissionGeneration: permission,
+            }, f.ownerToken);
+
+        const readWaitRows = async () => (await observer.query<{
+          pid: number; pids: number[]; query: string;
+        }>(
+          `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+             FROM pg_stat_activity a
+            WHERE a.datname = current_database()
+              AND a.wait_event_type = 'Lock'
+              AND a.query ILIKE '%code_attention_events%'
+              AND a.query ILIKE '%FOR UPDATE%'`,
+          []
+        )).rows;
+        const waitBlocked = async (minPids: number) => {
+          let rows: Array<{ pid: number; pids: number[]; query: string }> = [];
+          await vi.waitFor(async () => {
+            rows = await readWaitRows();
+            const distinct = new Set(rows.map((row) => Number(row.pid)));
+            expect(distinct.size, JSON.stringify(rows)).toBeGreaterThanOrEqual(minPids);
+          }, { timeout: 6000, interval: 20 });
+          return rows;
+        };
+
+        let prefPromise: Promise<InjectResponse>;
+        let otherPromise: Promise<InjectResponse>;
+        if (scenario.first === 'preference') {
+          prefPromise = preferenceRequest();
+          await waitBlocked(1);
+          otherPromise = otherRequest();
+          await waitBlocked(2);
+        } else {
+          otherPromise = otherRequest();
+          await waitBlocked(1);
+          prefPromise = preferenceRequest();
+          await waitBlocked(2);
+        }
+        let prefSettled = false;
+        let otherSettled = false;
+        void prefPromise.then(() => { prefSettled = true; }, () => { prefSettled = true; });
+        void otherPromise.then(() => { otherSettled = true; }, () => { otherSettled = true; });
+        await sleep(50);
+        const overlapRows = await readWaitRows();
+        const waitSamples = overlapRows.map((row) => ({
+          at: Date.now(), pid: Number(row.pid), pids: row.pids.map(Number), query: row.query,
+        }));
+        const bothPendingBeforeRelease = !prefSettled && !otherSettled;
+        await blocker.query('ROLLBACK');
+        blockerInTx = false;
+        const [prefRes, otherRes] = await Promise.all([prefPromise, otherPromise]);
+        await observer.query('SELECT pg_stat_force_next_flush()');
+        const [deadAfter] = (await observer.query<{ deadlocks: string }>(
+          `SELECT deadlocks::text AS deadlocks FROM pg_stat_database WHERE datname = current_database()`
+        )).rows;
+        const deadlocksAfter = Number(deadAfter?.deadlocks ?? 0);
+        const deadlockDelta = deadlocksAfter - deadlocksBefore;
+
+        recordEvidence(`s25-r26-pg-preference-overlap-${scenario.name}`, evidenceCalibration({
+          scenario: scenario.name, mode: scenario.mode, action: scenario.action, startOrder: scenario.first,
+          idA, idC, idD, blockerPid,
+          waitSamples, bothPendingBeforeRelease,
+          preferenceStatus: prefRes.statusCode, otherStatus: otherRes.statusCode,
+          preferenceCode: prefRes.statusCode === 200 ? null : jsonErrorCode(prefRes),
+          otherCode: otherRes.statusCode === 200 ? null : jsonErrorCode(otherRes),
+          preferenceBodyHead: prefRes.statusCode === 200 ? null : prefRes.body.slice(0, 300),
+          otherBodyHead: otherRes.statusCode === 200 ? null : otherRes.body.slice(0, 300),
+          deadlocksBefore, deadlocksAfter, deadlockDelta,
+          transport: 'real-loopback-HTTP', database: 'postgres',
+        }));
+        if (!bothPendingBeforeRelease || prefRes.statusCode !== 200 || otherRes.statusCode !== 200 || deadlockDelta !== 0) {
+          failures.push({
+            scenario: scenario.name,
+            bothPendingBeforeRelease,
+            preferenceStatus: prefRes.statusCode,
+            otherStatus: otherRes.statusCode,
+            deadlockDelta,
+          });
+          return;
+        }
+
+        const prefData = prefRes.json().data;
+        const prefRevision = String(prefData.revision);
+        const patchRevision = scenario.mode === 'patch' ? String(otherRes.json().data.revision) : null;
+        const finalGet = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+        const finalCounts = await f.request('GET', `${attentionUrl}/counts`, undefined, f.ownerToken, currentHeader);
+        expect(finalGet.statusCode, finalGet.body).toBe(200);
+        expect(finalCounts.statusCode, finalCounts.body).toBe(200);
+        const finalData = finalGet.json().data;
+        const finalRevision = String(finalData.revision);
+        const wsFinalFrame = await waitForFrame(ws.frames, (frame) =>
+          frame.type === 'code.attention.changed' && frame.payload?.revision === finalRevision, 5000);
+        const eventRows = await observer.query<{
+          id: string; read_at: string | null; ignored_at: string | null; settled_at: string | null;
+          settled_reason: string | null; eligibility_from_revision: string | null;
+          eligibility_changed_revision: string | null;
+        }>(
+          `SELECT id::text AS id, read_at::text AS read_at, ignored_at::text AS ignored_at,
+                  settled_at::text AS settled_at, settled_reason,
+                  eligibility_from_revision::text AS eligibility_from_revision,
+                  eligibility_changed_revision::text AS eligibility_changed_revision
+             FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`,
+          [[idA, idC, idD]]
+        );
+        const rowsById = new Map(eventRows.rows.map((row) => [row.id, row]));
+        const [ownerRow] = (await observer.query<{ revision: string; quiet: boolean }>(
+          `SELECT revision::text AS revision, quiet FROM code_attention_owner_state WHERE owner_user_id = $1`,
+          [f.ownerId]
+        )).rows;
+        const retry = await f.request(
+          'PATCH', `${attentionUrl}/preferences`, { quiet: Boolean(prefData.quiet) }, f.ownerToken
+        );
+        const afterRetryRows = (await observer.query<{
+          id: string; settled_at: string | null;
+        }>(
+          `SELECT id::text AS id, settled_at::text AS settled_at
+             FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`, [[idC, idD]]
+        )).rows;
+        const afterRetryById = new Map(afterRetryRows.map((row) => [row.id, row]));
+
+        const [targetSessionRow] = (await observer.query<{ archived: boolean }>(
+          'SELECT archived_at IS NOT NULL AS archived FROM code_sessions WHERE id = $1',
+          [targetSession.sessionId]
+        )).rows;
+        const eligibilityChanged = rowsById.get(idA)?.eligibility_changed_revision ?? null;
+        const prefIsFirst = BigInt(prefRevision) < BigInt(finalRevision);
+        const expectedEligibilityChanged = scenario.mode === 'patch' && scenario.action === 'read'
+          ? prefRevision
+          : scenario.mode === 'archive'
+            ? (prefIsFirst ? finalRevision : (BigInt(prefRevision) - 1n).toString())
+            : finalRevision;
+        const cRow = rowsById.get(idC);
+        const dRow = rowsById.get(idD);
+        recordEvidence(`s25-r26-pg-preference-deep-${scenario.name}`, evidenceCalibration({
+          scenario: scenario.name, prefRevision, patchRevision, finalRevision,
+          prefQuiet: prefData.quiet, finalDataQuiet: finalData.quiet,
+          ownerRevision: ownerRow?.revision, ownerQuiet: ownerRow?.quiet,
+          finalCountsData: finalCounts.json().data.counts, finalDataCounts: finalData.counts,
+          wsFinalFrameRevision: wsFinalFrame.payload?.revision,
+          eligibilityChanged, expectedEligibilityChanged,
+          retryStatus: retry.statusCode, retryRevision: retry.statusCode === 200 ? retry.json().data.revision : null,
+          cSettledAt: cRow?.settled_at, cSettledReason: cRow?.settled_reason,
+          dSettledAt: dRow?.settled_at, dSettledReason: dRow?.settled_reason,
+          cSettledAtAfterRetry: afterRetryById.get(idC)?.settled_at ?? null,
+          dSettledAtAfterRetry: afterRetryById.get(idD)?.settled_at ?? null,
+          targetEvent: rowsById.get(idA) ?? null,
+          targetSessionArchived: Boolean(targetSessionRow?.archived),
+          transport: 'real-loopback-HTTP', database: 'postgres',
+        }));
+
+        expect(prefData.quiet).toBe(true);
+        expect(finalData.quiet).toBe(true);
+        expect(finalData.revision).toBe(ownerRow?.revision);
+        expect(finalCounts.json().data.revision).toBe(finalRevision);
+        expect(finalCounts.json().data.counts).toEqual(finalData.counts);
+        expect(wsFinalFrame.payload?.revision).toBe(finalRevision);
+        expect(eligibilityChanged).toBe(expectedEligibilityChanged);
+        expect(retry.statusCode, retry.body).toBe(200);
+        expect(String(retry.json().data.revision)).toBe(finalRevision);
+        for (const expiredId of [idC, idD]) {
+          const row = rowsById.get(expiredId);
+          expect(row?.settled_at).toBeTruthy();
+          expect(row?.settled_reason).toBe('expired');
+          expect(afterRetryById.get(expiredId)?.settled_at).toBe(row?.settled_at);
+        }
+        const targetRow = rowsById.get(idA);
+        if (scenario.mode === 'archive') {
+          expect(targetRow?.settled_reason).toBe('archived');
+          expect(targetRow?.ignored_at).toBeNull();
+          expect(targetRow?.read_at).toBeNull();
+          expect(targetSessionRow?.archived).toBe(true);
+        } else if (scenario.action === 'ignore') {
+          expect(targetRow?.ignored_at).toBeTruthy();
+          expect(targetRow?.read_at).toBeNull();
+          expect(targetRow?.settled_at).toBeNull();
+        } else if (scenario.action === 'unignore') {
+          expect(targetRow?.ignored_at).toBeNull();
+          expect(targetRow?.read_at).toBeNull();
+          expect(targetRow?.settled_at).toBeNull();
+        } else {
+          expect(targetRow?.read_at).toBeTruthy();
+          expect(targetRow?.ignored_at).toBeNull();
+          expect(targetRow?.settled_at).toBeNull();
+        }
+      } finally {
+        if (blockerInTx) await blocker.query('ROLLBACK').catch(() => {});
+        await Promise.all([blocker.end().catch(() => {}), observer.end().catch(() => {})]);
+      }
+    });
+  }
+  expect(failures, JSON.stringify(failures)).toEqual([]);
+}, 240_000);
+
+it('S25R26 M2-ENG-42 preference 单段有序来源锁 SQL 序列：账号版本锁前一次锁齐、锁后无未预锁来源锁', async () => {
+  await withCompatFixture(async (f) => {
+    const session = await f.seedSession();
+    const validId = randomUUID();
+    const expiredId = randomUUID();
+    await f.db.query(
+      `INSERT INTO code_attention_events
+         (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+       VALUES ($1, $3, $4, 'failed', 'r26-seq-valid', NOW() - INTERVAL '30 seconds'),
+              ($2, $3, $4, 'failed', 'r26-seq-expired', NOW() - INTERVAL '200 hours')`,
+      [validId, expiredId, f.ownerId, session.sessionId]
+    );
+    const sqlLog: string[] = [];
+    const originalWithTransaction = f.db.withTransaction.bind(f.db);
+    const spy = vi.spyOn(f.db, 'withTransaction').mockImplementation((async <T>(
+      fn: (tx: any) => Promise<T>
+    ): Promise<T> => originalWithTransaction(async (tx: any) => fn({
+      ...tx,
+      query: async (sqlText: string, params?: unknown[]) => {
+        sqlLog.push(sqlText);
+        return tx.query(sqlText, params);
+      },
+    }))) as typeof f.db.withTransaction);
+    let res: InjectResponse;
+    try {
+      res = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const ownerLockIdx = sqlLog.findIndex((sql) =>
+      sql.includes('INSERT INTO code_attention_owner_state (owner_user_id, revision, quiet)'));
+    const sourceLocksBefore = sqlLog
+      .map((sql, idx) => ({ idx, sql }))
+      .filter(({ sql }) => /FROM\s+code_attention_events[\s\S]*FOR UPDATE/i.test(sql));
+    const locksAfterOwner = sqlLog
+      .map((sql, idx) => ({ idx, sql }))
+      .filter(({ idx, sql }) => ownerLockIdx >= 0 && idx > ownerLockIdx
+        && /FROM\s+code_attention_events[\s\S]*FOR UPDATE/i.test(sql));
+    const lockBefore = sourceLocksBefore.filter(({ idx }) => ownerLockIdx < 0 || idx < ownerLockIdx);
+    const singleLock = lockBefore.length === 1 ? lockBefore[0]!.sql : null;
+    const settledBeforeOwner = sqlLog.some((sql, idx) =>
+      (ownerLockIdx < 0 || idx < ownerLockIdx) && sql.includes('SET settled_at'));
+    const eligibilityAfterOwner = sqlLog.some((sql, idx) =>
+      ownerLockIdx >= 0 && idx > ownerLockIdx && sql.includes('SET eligibility_changed_revision'));
+    recordEvidence('s25-r26-sql-preference-single-source-lock', evidenceCalibration({
+      statusCode: res.statusCode,
+      ownerLockIdx,
+      sourceLockCount: sourceLocksBefore.length,
+      sourceLocksBeforeOwnerCount: lockBefore.length,
+      locksAfterOwnerCount: locksAfterOwner.length,
+      singleLockCoversRecent: singleLock !== null
+        && singleLock.includes('settled_at IS NULL')
+        && singleLock.includes('kind IN')
+        && singleLock.includes('ORDER BY e.id'),
+      singleLockHead: singleLock?.slice(0, 220) ?? null,
+      settledBeforeOwner,
+      eligibilityAfterOwner,
+      database: usesPostgres ? 'postgres' : 'pglite',
+      transport: 'real-inject-HTTP',
+    }));
+    expect(res.statusCode, res.body).toBe(200);
+    expect(ownerLockIdx).toBeGreaterThanOrEqual(0);
+    expect(sourceLocksBefore).toHaveLength(1);
+    expect(lockBefore).toHaveLength(1);
+    expect(locksAfterOwner).toHaveLength(0);
+    expect(singleLock).toBeTruthy();
+    expect(singleLock).toContain('settled_at IS NULL');
+    expect(singleLock).toContain('kind IN');
+    expect(singleLock).toContain('ORDER BY e.id');
+    expect(settledBeforeOwner).toBe(true);
+    expect(eligibilityAfterOwner).toBe(true);
+  });
+}, 120_000);
+
+it.runIf(usesPostgres)('S25R26 M2-ENG-42 concurrent opposite/same quiet over one ordered source lock set', async () => {
+  for (const mode of ['opposite', 'same'] as const) {
+    await withCompatFixture(async (f) => {
+      const session = await f.seedSession();
+      const idA = randomUUID();
+      await f.db.query(
+        `INSERT INTO code_attention_events
+           (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+         VALUES ($1, $2, $3, 'failed', $4, NOW() - INTERVAL '30 seconds')`,
+        [idA, f.ownerId, session.sessionId, `r26-quiet-${mode}`]
+      );
+      const ws = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+      const baseline = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+      expect(baseline.statusCode, baseline.body).toBe(200);
+      const beforeRevision = String(baseline.json().data.revision);
+      const blocker = new pg.Client({ connectionString: f.databaseUrl });
+      const observer = new pg.Client({ connectionString: f.databaseUrl });
+      await Promise.all([blocker.connect(), observer.connect()]);
+      let blockerInTx = false;
+      try {
+        const [pidRow] = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid()::int AS pid')).rows;
+        const blockerPid = Number(pidRow!.pid);
+        const [deadRow] = (await observer.query<{ deadlocks: string }>(
+          `SELECT deadlocks::text AS deadlocks FROM pg_stat_database WHERE datname = current_database()`
+        )).rows;
+        const deadlocksBefore = Number(deadRow?.deadlocks ?? 0);
+        await blocker.query('BEGIN');
+        blockerInTx = true;
+        await blocker.query('SELECT id FROM code_attention_events WHERE id = $1 FOR UPDATE', [idA]);
+
+        const readLocks = async () => (await observer.query<{ pid: number; pids: number[]; query: string }>(
+          `SELECT a.pid::int AS pid, pg_blocking_pids(a.pid) AS pids, a.query
+             FROM pg_stat_activity a
+            WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+              AND a.query ILIKE '%code_attention_events%' AND a.query ILIKE '%FOR UPDATE%'`
+        )).rows;
+        const q1 = f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+        await vi.waitFor(async () => {
+          const rows = await readLocks();
+          expect(new Set(rows.map((row) => Number(row.pid))).size).toBeGreaterThanOrEqual(1);
+        }, { timeout: 5000, interval: 20 });
+        const q2 = f.request(
+          'PATCH', `${attentionUrl}/preferences`, { quiet: mode === 'same' }, f.ownerToken
+        );
+        await vi.waitFor(async () => {
+          const rows = await readLocks();
+          expect(new Set(rows.map((row) => Number(row.pid))).size).toBeGreaterThanOrEqual(2);
+        }, { timeout: 5000, interval: 20 });
+        const waitRows = await readLocks();
+        await blocker.query('ROLLBACK');
+        blockerInTx = false;
+        const [q1Res, q2Res] = await Promise.all([q1, q2]);
+        await observer.query('SELECT pg_stat_force_next_flush()');
+        const [deadAfter] = (await observer.query<{ deadlocks: string }>(
+          `SELECT deadlocks::text AS deadlocks FROM pg_stat_database WHERE datname = current_database()`
+        )).rows;
+        const deadlocksAfter = Number(deadAfter?.deadlocks ?? 0);
+
+        recordEvidence(`s25-r26-pg-preference-concurrent-${mode}`, evidenceCalibration({
+          mode, idA, blockerPid, beforeRevision,
+          waitSamples: waitRows.map((row) => ({
+            at: Date.now(), pid: Number(row.pid), pids: row.pids.map(Number), query: row.query,
+          })),
+          q1Status: q1Res.statusCode, q2Status: q2Res.statusCode,
+          deadlocksBefore, deadlocksAfter, deadlockDelta: deadlocksAfter - deadlocksBefore,
+          transport: 'real-loopback-HTTP', database: 'postgres',
+        }));
+        expect(q1Res.statusCode, q1Res.body).toBe(200);
+        expect(q2Res.statusCode, q2Res.body).toBe(200);
+        expect(deadlocksAfter - deadlocksBefore).toBe(0);
+        const r1 = String(q1Res.json().data.revision);
+        const r2 = String(q2Res.json().data.revision);
+        const finalRevision = BigInt(r1) > BigInt(r2) ? r1 : r2;
+        const finalGet = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+        const finalCounts = await f.request('GET', `${attentionUrl}/counts`, undefined, f.ownerToken, currentHeader);
+        expect(finalGet.statusCode, finalGet.body).toBe(200);
+        expect(finalCounts.statusCode, finalCounts.body).toBe(200);
+        const finalData = finalGet.json().data;
+        const wsFinal = await waitForFrame(ws.frames, (frame) =>
+          frame.type === 'code.attention.changed' && frame.payload?.revision === finalRevision, 5000);
+        const [ownerRow] = (await observer.query<{ revision: string; quiet: boolean }>(
+          `SELECT revision::text AS revision, quiet FROM code_attention_owner_state WHERE owner_user_id = $1`,
+          [f.ownerId]
+        )).rows;
+        const [eventRow] = (await observer.query<{
+          settled_at: string | null; eligibility_changed_revision: string | null;
+        }>(
+          `SELECT settled_at::text AS settled_at,
+                  eligibility_changed_revision::text AS eligibility_changed_revision
+             FROM code_attention_events WHERE id = $1`, [idA]
+        )).rows;
+
+        recordEvidence(`s25-r26-pg-preference-concurrent-deep-${mode}`, evidenceCalibration({
+          mode, r1, r2, finalRevision,
+          q1Quiet: q1Res.json().data.quiet, q2Quiet: q2Res.json().data.quiet,
+          finalQuiet: finalData.quiet,
+          ownerRevision: ownerRow?.revision, ownerQuiet: ownerRow?.quiet,
+          finalCounts: finalData.counts, countsEndpoint: finalCounts.json().data.counts,
+          wsFinalRevision: wsFinal.payload?.revision,
+          eventSettledAt: eventRow?.settled_at,
+          eligibilityChangedRevision: eventRow?.eligibility_changed_revision,
+          transport: 'real-loopback-HTTP', database: 'postgres',
+        }));
+        expect(finalData.revision).toBe(finalRevision);
+        expect(ownerRow?.revision).toBe(finalRevision);
+        expect(finalCounts.json().data.revision).toBe(finalRevision);
+        expect(finalCounts.json().data.counts).toEqual(finalData.counts);
+        expect(wsFinal.payload?.revision).toBe(finalRevision);
+        expect(ownerRow?.quiet).toBe(finalData.quiet);
+        expect(ownerRow?.quiet).toBe(mode === 'same' ? true : finalData.quiet);
+        if (mode === 'same') {
+          expect(BigInt(finalRevision)).toBe(BigInt(beforeRevision) + 1n);
+        } else {
+          expect(BigInt(finalRevision)).toBeGreaterThan(BigInt(beforeRevision));
+        }
+        expect(eventRow?.settled_at).toBeNull();
+        expect(eventRow?.eligibility_changed_revision).toBe(finalRevision);
+      } finally {
+        if (blockerInTx) await blocker.query('ROLLBACK').catch(() => {});
+        await Promise.all([blocker.end().catch(() => {}), observer.end().catch(() => {})]);
+      }
+    });
+  }
+}, 180_000);
+
+it.runIf(usesPostgres)('S25R26 M2-ENG-42 preference with concurrent new source keeps visibility and counts consistent', async () => {
+  await withCompatFixture(async (f) => {
+    const targetSession = await f.seedSession();
+    const newSession = await f.seedSession();
+    const idA = randomUUID();
+    await f.db.query(
+      `INSERT INTO code_attention_events
+         (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+       VALUES ($1, $2, $3, 'failed', 'r26-new-target', NOW() - INTERVAL '30 seconds')`,
+      [idA, f.ownerId, targetSession.sessionId]
+    );
+    const ws = await f.connectWs(f.ownerToken, { attentionProtocol: true });
+    const baseline = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+    expect(baseline.statusCode, baseline.body).toBe(200);
+    const beforeRevision = String(baseline.json().data.revision);
+    const blocker = new pg.Client({ connectionString: f.databaseUrl });
+    const observer = new pg.Client({ connectionString: f.databaseUrl });
+    await Promise.all([blocker.connect(), observer.connect()]);
+    let blockerInTx = false;
+    try {
+      const [pidRow] = (await blocker.query<{ pid: number }>('SELECT pg_backend_pid()::int AS pid')).rows;
+      const blockerPid = Number(pidRow!.pid);
+      const [deadRow] = (await observer.query<{ deadlocks: string }>(
+        `SELECT deadlocks::text AS deadlocks FROM pg_stat_database WHERE datname = current_database()`
+      )).rows;
+      const deadlocksBefore = Number(deadRow?.deadlocks ?? 0);
+      await blocker.query('BEGIN');
+      blockerInTx = true;
+      await blocker.query('SELECT id FROM code_attention_events WHERE id = $1 FOR UPDATE', [idA]);
+
+      const preferencePromise = f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+      await vi.waitFor(async () => {
+        const { rows } = await observer.query<{ pid: number }>(
+          `SELECT a.pid::int AS pid FROM pg_stat_activity a
+            WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+              AND pg_blocking_pids(a.pid) @> ARRAY[$1::int]
+              AND a.query ILIKE '%code_attention_events%' AND a.query ILIKE '%FOR UPDATE%'`,
+          [blockerPid]
+        );
+        expect(new Set(rows.map((row) => Number(row.pid))).size).toBeGreaterThanOrEqual(1);
+      }, { timeout: 5000, interval: 20 });
+      const newId = randomUUID();
+      const newRevision = await f.db.withTransaction(async (tx) => {
+        await tx.query(
+          `INSERT INTO code_attention_events
+             (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+           VALUES ($1, $2, $3, 'failed', 'r26-concurrent-new', NOW() - INTERVAL '20 seconds')`,
+          [newId, f.ownerId, newSession.sessionId]
+        );
+        const [bumped] = await tx.query<{ revision: string }>(
+          `UPDATE code_attention_owner_state
+              SET revision = revision + 1, updated_at = NOW()
+            WHERE owner_user_id = $1 RETURNING revision::text AS revision`,
+          [f.ownerId]
+        );
+        await tx.query(
+          `UPDATE code_attention_group_cache_meta
+              SET dirty = TRUE, source_revision = $2::bigint WHERE owner_user_id = $1`,
+          [f.ownerId, bumped!.revision]
+        );
+        return bumped!.revision;
+      });
+      await blocker.query('ROLLBACK');
+      blockerInTx = false;
+      const prefRes = await preferencePromise;
+      await observer.query('SELECT pg_stat_force_next_flush()');
+      const [deadAfter] = (await observer.query<{ deadlocks: string }>(
+        `SELECT deadlocks::text AS deadlocks FROM pg_stat_database WHERE datname = current_database()`
+      )).rows;
+      const deadlocksAfter = Number(deadAfter?.deadlocks ?? 0);
+
+      recordEvidence('s25-r26-pg-preference-concurrent-new', evidenceCalibration({
+        idA, newId, newRevision, blockerPid, beforeRevision,
+        preferenceStatus: prefRes.statusCode,
+        deadlocksBefore, deadlocksAfter, deadlockDelta: deadlocksAfter - deadlocksBefore,
+        transport: 'real-loopback-HTTP', database: 'postgres',
+      }));
+      expect(prefRes.statusCode, prefRes.body).toBe(200);
+      expect(deadlocksAfter - deadlocksBefore).toBe(0);
+      const prefData = prefRes.json().data;
+      const prefRevision = String(prefData.revision);
+      expect(prefData.quiet).toBe(true);
+      expect(BigInt(prefRevision)).toBeGreaterThan(BigInt(newRevision));
+      const quietGet = await f.request('GET', `${attentionUrl}?view=recent&limit=100`, undefined, f.ownerToken, currentHeader);
+      const quietCounts = await f.request('GET', `${attentionUrl}/counts`, undefined, f.ownerToken, currentHeader);
+      expect(quietGet.statusCode, quietGet.body).toBe(200);
+      expect(quietCounts.statusCode, quietCounts.body).toBe(200);
+      expect(quietGet.json().data.recent).toEqual([]);
+
+      const off = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: false }, f.ownerToken);
+      expect(off.statusCode, off.body).toBe(200);
+      const offRevision = String(off.json().data.revision);
+      const visible = await f.request('GET', `${attentionUrl}?view=recent&limit=100`, undefined, f.ownerToken, currentHeader);
+      const visibleCounts = await f.request('GET', `${attentionUrl}/counts`, undefined, f.ownerToken, currentHeader);
+      expect(visible.statusCode, visible.body).toBe(200);
+      expect(visibleCounts.statusCode, visibleCounts.body).toBe(200);
+      const visibleData = visible.json().data;
+      const visibleIds = visibleData.recent.flatMap(
+        (group: { items: Array<{ id: string }> }) => group.items.map((item) => item.id)
+      );
+      const wsOff = await waitForFrame(ws.frames, (frame) =>
+        frame.type === 'code.attention.changed' && frame.payload?.revision === offRevision, 5000);
+      const [newRow] = (await observer.query<{
+        settled_at: string | null; ignored_at: string | null;
+      }>(
+        `SELECT settled_at::text AS settled_at, ignored_at::text AS ignored_at
+           FROM code_attention_events WHERE id = $1`, [newId]
+      )).rows;
+      recordEvidence('s25-r26-pg-preference-concurrent-new-deep', evidenceCalibration({
+        newRevision, prefRevision, offRevision,
+        prefQuiet: prefData.quiet,
+        quietRevision: quietGet.json().data.revision,
+        quietCounts: quietCounts.json().data.counts,
+        offQuiet: off.json().data.quiet,
+        visibleRevision: visibleData.revision,
+        visibleIds,
+        visibleCounts: visibleData.counts,
+        visibleCountsEndpoint: visibleCounts.json().data.counts,
+        wsOffRevision: wsOff.payload?.revision,
+        newEventRow: newRow ?? null,
+        transport: 'real-loopback-HTTP', database: 'postgres',
+      }));
+      expect(off.json().data.quiet).toBe(false);
+      expect(visibleData.revision).toBe(offRevision);
+      expect(BigInt(offRevision)).toBeGreaterThan(BigInt(prefRevision));
+      expect(visibleIds).toContain(newId);
+      expect(visibleIds).toEqual(expect.arrayContaining([idA, newId]));
+      expect(visibleData.counts).toEqual(visibleCounts.json().data.counts);
+      expect(visibleCounts.json().data.revision).toBe(offRevision);
+      expect(wsOff.payload?.revision).toBe(offRevision);
+      expect(newRow?.settled_at).toBeNull();
+      expect(newRow?.ignored_at).toBeNull();
+    } finally {
+      if (blockerInTx) await blocker.query('ROLLBACK').catch(() => {});
+      await Promise.all([blocker.end().catch(() => {}), observer.end().catch(() => {})]);
+    }
+  });
+}, 120_000);
+
+it.runIf(usesPostgres)('S25R26 M2-ENG-42 preference failure rolls back locks/writes and retry settles once', async () => {
+  await withCompatFixture(async (f) => {
+    const session = await f.seedSession();
+    const idA = randomUUID();
+    const idC = randomUUID();
+    await f.db.query(
+      `INSERT INTO code_attention_events
+         (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+       VALUES ($1, $2, $3, 'failed', 'r26-rb-valid', NOW() - INTERVAL '30 seconds')`,
+      [idA, f.ownerId, session.sessionId]
+    );
+    const baseline = await f.request('GET', `${attentionUrl}?limit=100`, undefined, f.ownerToken, currentHeader);
+    expect(baseline.statusCode, baseline.body).toBe(200);
+    const beforeRevision = String(baseline.json().data.revision);
+    await f.db.query(
+      `INSERT INTO code_attention_events
+         (id, owner_user_id, code_session_id, kind, source_key, occurred_at)
+       VALUES ($1, $2, $3, 'failed', 'r26-rb-expired', NOW() - INTERVAL '200 hours')`,
+      [idC, f.ownerId, session.sessionId]
+    );
+    let injected = false;
+    const originalWithTransaction = f.db.withTransaction.bind(f.db);
+    const spy = vi.spyOn(f.db, 'withTransaction').mockImplementation((async <T>(
+      fn: (tx: any) => Promise<T>
+    ): Promise<T> => originalWithTransaction(async (tx: any) => fn({
+      ...tx,
+      query: async (sqlText: string, params?: unknown[]) => {
+        if (!injected && sqlText.includes('SET eligibility_changed_revision')) {
+          injected = true;
+          throw new Error('simulated preference transaction failure');
+        }
+        return tx.query(sqlText, params);
+      },
+    }))) as typeof f.db.withTransaction);
+    let failedRes: InjectResponse;
+    try {
+      failedRes = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(failedRes.statusCode, failedRes.body).toBe(500);
+    expect(injected).toBe(true);
+    const [afterFailOwner] = (await f.db.query<{ revision: string; quiet: boolean }>(
+      `SELECT revision::text AS revision, quiet FROM code_attention_owner_state WHERE owner_user_id = $1`,
+      [f.ownerId]
+    ));
+    const afterFailEvents = await f.db.query<{
+      id: string; settled_at: string | null; eligibility_changed_revision: string | null;
+    }>(
+      `SELECT id::text AS id, settled_at::text AS settled_at,
+              eligibility_changed_revision::text AS eligibility_changed_revision
+         FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`, [[idA, idC]]
+    );
+    const failById = new Map(afterFailEvents.map((row) => [row.id, row]));
+    expect(afterFailOwner?.quiet).toBe(false);
+    expect(afterFailOwner?.revision).toBe(beforeRevision);
+    expect(failById.get(idC)?.settled_at).toBeNull();
+    expect(failById.get(idA)?.eligibility_changed_revision).toBeNull();
+    const retry = await f.request('PATCH', `${attentionUrl}/preferences`, { quiet: true }, f.ownerToken);
+    expect(retry.statusCode, retry.body).toBe(200);
+    const retryRevision = String(retry.json().data.revision);
+    expect(retry.json().data.quiet).toBe(true);
+    expect(BigInt(retryRevision)).toBeGreaterThan(BigInt(beforeRevision));
+    const afterRetryEvents = await f.db.query<{
+      id: string; settled_at: string | null; settled_reason: string | null;
+      eligibility_changed_revision: string | null;
+    }>(
+      `SELECT id::text AS id, settled_at::text AS settled_at, settled_reason,
+              eligibility_changed_revision::text AS eligibility_changed_revision
+         FROM code_attention_events WHERE id = ANY($1::uuid[]) ORDER BY id`, [[idA, idC]]
+    );
+    const retryById = new Map(afterRetryEvents.map((row) => [row.id, row]));
+    recordEvidence('s25-r26-pg-preference-failure-rollback-retry', evidenceCalibration({
+      beforeRevision, retryRevision,
+      failedStatus: failedRes.statusCode,
+      afterFailOwner: afterFailOwner ?? null,
+      afterFailC: failById.get(idC) ?? null,
+      afterFailA: failById.get(idA) ?? null,
+      retryRevisionValue: retryRevision,
+      afterRetryA: retryById.get(idA) ?? null,
+      afterRetryC: retryById.get(idC) ?? null,
+      transport: 'real-loopback-HTTP', database: 'postgres',
+    }));
+    expect(retryById.get(idC)?.settled_reason).toBe('expired');
+    expect(retryById.get(idC)?.settled_at).toBeTruthy();
+    expect(retryById.get(idA)?.eligibility_changed_revision).toBe(retryRevision);
+  });
+}, 120_000);

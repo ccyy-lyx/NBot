@@ -300,6 +300,33 @@ export async function lockAttentionSourcesForWriteTx(
 }
 
 /**
+ * S25 M2-ENG-42：免打扰切换在同一数据库时点冻结后，按事件 ID 稳定顺序一次预锁本主人全部
+ * 未结清近期来源，再从同一锁集按冻结 nowText 划出到期集合与仍有效资格集合。
+ * 后续只结清/更新该已锁集合，禁止账号版本锁之后再次扫描或锁定未预锁来源。
+ */
+export async function lockAttentionPreferenceSourcesTx(
+  tx: DbTx,
+  ownerId: string,
+  nowText: string
+): Promise<{ eligibilityIds: string[]; expiredIds: string[] }> {
+  const rows = await tx.query<{ id: string; expired: boolean }>(
+    `SELECT e.id::text AS id,
+       (e.occurred_at <= $2::timestamptz - ${ATTENTION_WINDOW_SQL}) AS expired
+     FROM code_attention_events e
+     WHERE e.owner_user_id = $1
+       AND e.settled_at IS NULL
+       AND e.kind IN ${RECENT_KIND_SQL}
+     ORDER BY e.id
+     FOR UPDATE`,
+    [ownerId, nowText]
+  );
+  return {
+    eligibilityIds: rows.filter((row) => !row.expired).map((row) => row.id),
+    expiredIds: rows.filter((row) => row.expired).map((row) => row.id),
+  };
+}
+
+/**
  * S25 M2-ENG-42：归档/可见性路径在更新权限单例前，按事件 ID 稳定顺序一次锁齐
  * 本次目标来源与全账号所有待结清到期来源；后续只结清/更新已锁集合，避免与 patch 形成锁环。
  */
