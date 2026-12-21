@@ -1,8 +1,12 @@
 /**
- * S24 真实浏览器通知联测（M2-ENG-11 / M2-ENG-14）。
- * 使用真实 Fastify Hub、隔离 PostgreSQL 16.13、真实 HTTP/WS、真实 Chrome 与浏览器通知替身；
- * 覆盖权限前判断（禁用时 8 条突发事件 0 附加计数请求）、启用时 8 条突发事件合并为 1 个在途计数请求、
- * 三端共用固定白名单摘要与不透明引用、有效点击进入原卡分类页零自动写、失效点击安全回退。
+ * S24 真实浏览器通知联测（M2-BIZ-38/39/40/41/42、M2-ENG-11/14/45/46 第 28 轮）。
+ * 使用真实 Fastify Hub、隔离 PostgreSQL 16.13、真实 HTTP/WS、真实 Chrome 与浏览器通知替身：
+ * - 权限前判断（禁用时 8 条突发事件 0 附加计数请求）、启用时 8 条突发事件合并为 1 个在途计数请求；
+ * - 三端共用固定白名单摘要与不透明引用，有效点击后精确原卡在 DOM 实际渲染才提示成功；
+ * - 真实冷启重载：同一登录 IndexedDB 恢复期间保留 nt_ 映射，点击已持久引用仍打开精确原卡；
+ * - 同会话另有可见活动卡时，被点中的失效旧卡精确查询为空必须退回 /code/attention 并提示「通知已失效」；
+ * - 无映射旧引用点击零读取零写；Vite/Hub 关闭显式记录成功/timeout/failed，超时或失败令命令非零退出
+ *   （受控卡住负例经 NBOT_S24_STUCK_CLEANUP=vite|hub|both 注入，其余资源仍各自清理）。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -42,6 +46,8 @@ type TargetRecord = {
   revision: string | null;
   binding: { userId: string; role: string; loginInstanceId: string; dataEpoch: string; permissionGeneration: string };
 };
+type CloseStatus = 'closed' | 'timeout' | 'failed';
+type TimedCloseResult = { status: CloseStatus; ok: boolean; error: string | null; durationMs: number };
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -60,6 +66,41 @@ async function until<T>(
     await delay(80);
   } while (Date.now() - started < timeout);
   throw new Error(`等待 ${label} 超时`);
+}
+
+/** 独立限时执行单个关闭动作：显式记录 closed / timeout / failed，超时或失败绝不阻塞后续资源清理。 */
+async function runBoundedClose(
+  label: string,
+  work: () => unknown,
+  timeoutMs = RESOURCE_CLOSE_TIMEOUT_MS,
+): Promise<TimedCloseResult> {
+  const started = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const settled = Promise.resolve().then(work).then(
+      () => ({ kind: 'closed' as const }),
+      (error: unknown) => ({ kind: 'failed' as const, error }),
+    );
+    const result = await Promise.race([
+      settled,
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs);
+      }),
+    ]);
+    if (result.kind === 'timeout') {
+      return { status: 'timeout', ok: false, error: `${label} close timed out after ${timeoutMs}ms`, durationMs: Date.now() - started };
+    }
+    if (result.kind === 'failed') {
+      return {
+        status: 'failed', ok: false,
+        error: `${label} close failed: ${result.error instanceof Error ? result.error.message : String(result.error)}`,
+        durationMs: Date.now() - started,
+      };
+    }
+    return { status: 'closed', ok: true, error: null, durationMs: Date.now() - started };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 class BrowserProtocol {
@@ -124,6 +165,7 @@ class BrowserProtocol {
 function buildInjection(storedAuth: string): string {
   return `(() => {
     window.__s24Auth = ${storedAuth};
+    window.__s24LoadNonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
     const authDbName = 'nbot.auth.store';
     const openAuthDb = () => new Promise((resolve, reject) => {
       if (typeof indexedDB === 'undefined' || !indexedDB) { reject(new Error('indexedDB unavailable')); return; }
@@ -314,6 +356,13 @@ async function main() {
     path.join(process.env.NBOT_EVIDENCE_ROOT ?? path.resolve('tmp'), 'M2-R2', 'S24', `browser-${Date.now()}`);
   await mkdir(requestedEvidenceDir, { recursive: true });
   const evidenceDir = await realpath(requestedEvidenceDir);
+  // 受控清理负例：分别或同时把 vite / hub 的 close 替换为永不完成，验证超时被记录且其余资源仍清理、命令非零退出。
+  const requestedStuck = (process.env.NBOT_S24_STUCK_CLEANUP ?? '').split(',').map((item) => item.trim()).filter(Boolean);
+  const stuckClose = new Set(requestedStuck);
+  if (stuckClose.has('both')) {
+    stuckClose.add('vite');
+    stuckClose.add('hub');
+  }
 
   let tempRoot = '';
   let chrome: ChildProcess | undefined;
@@ -351,6 +400,9 @@ async function main() {
       enableBackupScheduler: false,
       workerGraceMs: 60,
     });
+    if (stuckClose.has('hub')) {
+      (bundle as unknown as { close: () => Promise<void> }).close = () => new Promise<void>(() => undefined);
+    }
     const bundlePool = ((bundle.dbContext as unknown as {
       db?: { $client?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown } };
     }).db)?.$client;
@@ -447,6 +499,10 @@ async function main() {
       },
     });
     await vite.listen();
+    if (stuckClose.has('vite')) {
+      // 受控清理负例：vite.close 永不完成，验证独立限时且不阻塞后续资源清理。
+      (vite as unknown as { close: () => Promise<void> }).close = () => new Promise<void>(() => undefined);
+    }
     const viteAddress = vite.httpServer?.address();
     check(viteAddress && typeof viteAddress !== 'string', '隔离 Web 未监听');
     const webUrl = `http://127.0.0.1:${viteAddress.port}`;
@@ -536,6 +592,15 @@ async function main() {
         }
       }
     };
+    const readMappings = () => evaluate<TargetRecord[]>(
+      `JSON.parse(localStorage.getItem('nbot.codeAttention.notificationTargets') || '[]')`,
+    );
+    const waitExactCardInDom = async (kind: string, itemId: string) => {
+      const attribute = kind === 'approval' ? 'data-code-approval-id' : 'data-code-question-id';
+      await until(() => evaluate<boolean>(`Boolean(Array.from(document.querySelectorAll('[${attribute}]'))
+        .find((element) => element.getAttribute('${attribute}') === ${JSON.stringify(itemId)}))`),
+        Boolean, `精确原卡 ${kind}:${itemId} DOM 渲染`);
+    };
 
     // 1) 通知禁用：8 条突发事件零附加计数请求、零通知、零自动写。
     await resetCounters('denied');
@@ -602,15 +667,14 @@ async function main() {
     }
     check(notifications.filter((item) => item.data?.kind === 'approval').length === 4 &&
       notifications.filter((item) => item.data?.kind === 'question').length === 4, '通知种类计数不符');
-    const mapping = await evaluate<TargetRecord[]>(
-      `JSON.parse(localStorage.getItem('nbot.codeAttention.notificationTargets') || '[]')`,
-    );
+    const mapping = await readMappings();
     check(mapping.length === 8, `通知映射应保留 8 条，实际 ${mapping.length}`);
     check(new Set(mapping.map((entry) => entry.ref)).size === 8, '通知映射引用存在重复');
     check(mapping.every((entry) => notifications.some((item) => item.tag === entry.ref) &&
       entry.sessionId === session.id && typeof entry.revision === 'string' && /^\d+$/.test(entry.revision) &&
       entry.binding.userId === owner.user.id && entry.binding.role === 'owner' &&
-      entry.binding.loginInstanceId.length > 0 && entry.binding.dataEpoch.length > 0), '通知映射绑定或冻结版本不完整');
+      entry.binding.loginInstanceId.length > 0 && entry.binding.dataEpoch.length > 0 &&
+      entry.binding.permissionGeneration.length > 0), '通知映射绑定或冻结版本不完整');
     const writesAfterBurst = await evaluate<string[]>('window.__writes.slice()');
     check(writesAfterBurst.length === 0, `启用批次出现自动写: ${writesAfterBurst.join(', ')}`);
     results.enabled = {
@@ -624,40 +688,166 @@ async function main() {
       writes: writesAfterBurst,
     };
 
-    // 3) 有效点击：进入 S18 原卡分类页并留下待处理导航，零旧 PATCH read、零 POST visits、零批次写。
+    // 3) 有效点击（热态）：精确来源 active 分类与 DOM 实际渲染被点中的原卡后才提示成功，零自动写。
     await evaluate(`window.__notifications[0].onclick()`);
     await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code', '有效通知点击进入 /code');
     await until(() => evaluate<boolean>(`document.body.textContent.includes('已打开待处理事项') || document.body.textContent.includes('仅展示原事项')`),
       Boolean, '有效通知点击提示');
     await delay(600);
+    const hotClickTarget = await evaluate<{ kind: string; itemId: string; sessionId: string }>(`(() => {
+      const notification = window.__notifications[0];
+      const list = JSON.parse(localStorage.getItem('nbot.codeAttention.notificationTargets') || '[]');
+      const entry = list.find((item) => item.ref === notification.tag);
+      return { kind: notification.data.kind, itemId: entry.itemId, sessionId: entry.sessionId };
+    })()`);
+    await waitExactCardInDom(hotClickTarget.kind, hotClickTarget.itemId);
     const validWrites = await evaluate<string[]>('window.__writes.slice()');
     const validRequests = await evaluate<string[]>('window.__requests.slice()');
     check(validWrites.length === 0, `有效点击触发自动写: ${validWrites.join(', ')}`);
     check(validRequests.some((item) => item.includes('/lineage')), '有效点击未读取原会话 lineage');
-    check(validRequests.some((item) => item.includes('/api/v1/code/approvals')) &&
-      validRequests.some((item) => item.includes('/questions')), '有效点击未读取原卡来源');
+    check(validRequests.some((item) => item.includes('/api/v1/code/approvals') && item.includes(`sourceId=${hotClickTarget.itemId}`)),
+      '有效点击未按原事项 ID 读取精确原审批');
     results.validClick = {
       path: await evaluate<string>('window.location.pathname'),
+      kind: hotClickTarget.kind,
+      itemIdRenderedInDom: true,
+      successToastVisible: true,
       writes: validWrites,
       lineageRequested: true,
-      sourceCardsRequested: true,
+      exactSourceRequested: true,
     };
 
-    // 4) 失效点击：清空本机映射后点击旧通知，安全回到有权界面并给出中文提示，零自动写。
+    // 4) 真实冷启重载（无 initialSession，从 IndexedDB 恢复同一登录）：恢复与等待权限代期间保留 nt_ 映射，
+    //    重载后派发持久引用的点击仍能打开精确原卡并提示成功。
+    const nonceBeforeReload = await evaluate<string>('window.__s24LoadNonce');
+    await protocol.send('Page.navigate', { url: `${webUrl}/chat` }, page);
+    await until(async () => {
+      try {
+        return await evaluate<boolean>(`window.__s24LoadNonce !== ${JSON.stringify(nonceBeforeReload)} && Boolean(window.__wsConnected)`);
+      } catch {
+        return false;
+      }
+    }, Boolean, '冷启重载并重新完成 WebSocket 鉴权');
+    await until(() => evaluate<number>('window.__countsRequests'), (count) => count >= 1, '冷启重载后权限代确认请求');
+    await delay(350);
+    const mappingsAfterReload = await readMappings();
+    check(mappingsAfterReload.length === 8, `冷启恢复后应保留 8 条同登录映射，实际 ${mappingsAfterReload.length}`);
+    check(mappingsAfterReload.every((entry) => entry.binding.permissionGeneration === '1' || entry.binding.permissionGeneration.length > 0),
+      '冷启后映射权限代被清空');
+    const coldEntry = mappingsAfterReload.find((entry) => entry.kind === 'approval');
+    check(coldEntry, '冷启后未找到可点击的审批映射');
+    await evaluate(`window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+      detail: { targetRef: ${JSON.stringify(coldEntry.ref)}, kind: ${JSON.stringify(coldEntry.kind)} },
+    }))`);
+    await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code', '冷启点击进入 /code');
+    await until(() => evaluate<boolean>(`document.body.textContent.includes('已打开待处理事项')`), Boolean, '冷启点击成功提示');
+    await waitExactCardInDom(coldEntry.kind, coldEntry.itemId);
+    await delay(300);
+    const coldWrites = await evaluate<string[]>('window.__writes.slice()');
+    const coldRequests = await evaluate<string[]>('window.__requests.slice()');
+    check(coldWrites.length === 0, `冷启点击触发自动写: ${coldWrites.join(', ')}`);
+    check(coldRequests.some((item) => item.includes('/lineage')), '冷启点击未读取 lineage');
+    check(coldRequests.some((item) => item.includes(`sourceId=${coldEntry.itemId}`)), '冷启点击未读取精确原卡');
+    results.coldStart = {
+      mappingsPreserved: mappingsAfterReload.length,
+      clickedKind: coldEntry.kind,
+      path: await evaluate<string>('window.location.pathname'),
+      itemIdRenderedInDom: true,
+      successToastVisible: true,
+      writes: coldWrites,
+      lineageRequested: true,
+    };
+
+    // 5) 精确原卡失效但 lineage 仍可读：把切点推到当前时刻使旧 pending 卡失活，再在同一会话产生一张新的活动审批
+    //    作为对照；点击旧通知必须退回 /code/attention 并提示「通知已失效」，绝不留在 /code 误报成功。
+    await bundle.dbContext.query(
+      `UPDATE code_sessions SET attention_archived_through_at = clock_timestamp() WHERE id = $1`,
+      [session.id],
+    );
+    worker.send(JSON.stringify({
+      type: 'code.approval.requested',
+      payload: {
+        ...base,
+        workerReqId: randomUUID(),
+        actionType: 'terminal_exec',
+        commandText: 'SENS_TITLE_CMD_9f1-after-cutoff',
+        targetPath: 'C:/SENS_PATH_C3/after-cutoff.ts',
+        scope: 'inside',
+      },
+    }));
+    const freshApprovalId = await until(async () => {
+      const rows = await bundle!.dbContext.query<{ id: string }>(
+        `SELECT a.id FROM code_approvals a JOIN code_sessions s ON s.id = a.code_session_id
+         WHERE a.code_session_id = $1 AND a.status = 'pending' AND s.attention_archived_through_at IS NOT NULL
+           AND a.created_at > s.attention_archived_through_at ORDER BY a.created_at DESC LIMIT 1`,
+        [session.id],
+      );
+      return rows[0]?.id ?? '';
+    }, Boolean, '同会话切点后新活动审批落库');
+    const freshExact = await call<{ items: Array<{ id: string; cardClass?: string }> }>(
+      'GET', `/api/v1/code/approvals?sessionId=${session.id}&sourceId=${freshApprovalId}`, undefined, token,
+    );
+    check(freshExact.items.length === 1 && freshExact.items[0]?.cardClass === 'active',
+      '同会话切点后的新审批应为可见活动卡（反例对照）');
+    const oldQuestion = mappingsAfterReload.find((entry) => entry.kind === 'question');
+    check(oldQuestion, '未找到旧提问映射');
+    const oldQuestionExact = await call<{ items: unknown[] }>(
+      'GET', `/api/v1/code/sessions/${session.id}/questions?sourceId=${oldQuestion.itemId}`, undefined, token,
+    );
+    check(oldQuestionExact.items.length === 0, '失效旧提问的精确原卡查询应为空');
+    const lineageStillReadable = await call<{ parent?: { id: string; archivedAt?: string | null } }>(
+      'GET', `/api/v1/code/sessions/${session.id}/lineage`, undefined, token,
+    );
+    check(lineageStillReadable.parent?.id === session.id && !lineageStillReadable.parent?.archivedAt,
+      '失效原卡场景下 lineage 应仍可读且会话未归档');
+    const requestsBeforeInactive = await evaluate<number>('window.__requests.length');
+    await evaluate(`window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+      detail: { targetRef: ${JSON.stringify(oldQuestion.ref)}, kind: 'question' },
+    }))`);
+    await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code/attention',
+      '精确原卡失效时安全退回 /code/attention');
+    await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), Boolean, '精确原卡失效中文提示');
+    await delay(350);
+    const inactiveRequests = (await evaluate<string[]>('window.__requests.slice()')).slice(requestsBeforeInactive);
+    const inactiveWrites = await evaluate<string[]>('window.__writes.slice()');
+    check(inactiveWrites.length === 0, `精确原卡失效点击触发自动写: ${inactiveWrites.join(', ')}`);
+    check(inactiveRequests.some((item) => item.includes('/lineage')), '精确原卡失效分支应先读取了 lineage');
+    check(inactiveRequests.some((item) => item.includes(`sourceId=${oldQuestion.itemId}`)), '精确原卡失效分支未核实精确来源');
+    results.inactiveClick = {
+      path: await evaluate<string>('window.location.pathname'),
+      staleToastVisible: true,
+      sameSessionActiveCounterpartId: freshApprovalId,
+      exactOldSourceEmpty: true,
+      lineageStillReadable: true,
+      writes: inactiveWrites,
+      pageExceptions: protocol.exceptions.length,
+    };
+
+    // 6) 无映射旧引用：先等失效提示消失，再清空本机映射并点击旧引用；安全回到 /code/attention，零 lineage 读取、零写。
+    await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), (value) => !value,
+      '失效提示自动消失', 8_000);
+    const staleRef = coldEntry.ref;
+    const requestsBeforeStale = await evaluate<number>('window.__requests.length');
     await evaluate(`(() => {
       localStorage.removeItem('nbot.codeAttention.notificationTargets');
-      window.__notifications[7].onclick();
+      window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+        detail: { targetRef: ${JSON.stringify(staleRef)}, kind: 'approval' },
+      }));
     })()`);
-    await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code/attention', '失效通知点击回到有权界面');
-    await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), Boolean, '失效通知中文提示');
-    await delay(350);
+    await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), Boolean, '无映射失效提示');
+    await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code/attention', '无映射失效落点');
+    await delay(250);
+    const staleRequests = (await evaluate<string[]>('window.__requests.slice()')).slice(requestsBeforeStale);
     const staleWrites = await evaluate<string[]>('window.__writes.slice()');
     check(staleWrites.length === 0, `失效点击触发自动写: ${staleWrites.join(', ')}`);
+    check(!staleRequests.some((item) => item.includes('/lineage') || item.includes('sourceId=')),
+      '无映射旧引用不应读取 lineage 或精确原卡');
     check(protocol.exceptions.length === 0, `页面出现未捕获异常: ${protocol.exceptions.map((item) => item.text).join(' | ')}`);
     results.staleClick = {
       path: await evaluate<string>('window.location.pathname'),
       toastVisible: true,
       writes: staleWrites,
+      sourceReads: 0,
       pageExceptions: protocol.exceptions.length,
     };
     results.boundaries = '真实 Fastify Hub、隔离 PostgreSQL 16.13、真实 HTTP/WS 与无头 Chrome；通知与权限为浏览器替身；未验 Tauri/Android 真机、系统锁屏权限弹窗与通知冷起自动标读（留 S22/S26）';
@@ -669,27 +859,50 @@ async function main() {
       `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`, 'utf8').catch(() => undefined);
   } finally {
     protocol?.close();
-    try { worker?.terminate(); } catch { cleanupErrors.push('worker terminate failed'); }
-    try { if (vite) await Promise.race([vite.close(), delay(RESOURCE_CLOSE_TIMEOUT_MS)]); } catch (error) { cleanupErrors.push(`vite close: ${String(error)}`); }
-    try { if (bundle) await Promise.race([bundle.close(), delay(RESOURCE_CLOSE_TIMEOUT_MS)]); } catch (error) { cleanupErrors.push(`bundle close: ${String(error)}`); }
+    // 先停浏览器释放页面到 Hub 的 WebSocket，再逐个限时关闭服务端资源；每个动作显式记录 closed / timeout / failed，
+    // 任一失败只记录错误，继续完成其余资源清理。
     try { chromeStopped = await stopChrome(chrome); } catch (error) { cleanupErrors.push(`chrome stop: ${String(error)}`); }
     if (!chromeStopped) cleanupErrors.push('chrome stop: process still running');
+    const resourceClose: Record<string, TimedCloseResult> = {};
+    resourceClose.worker = await runBoundedClose('worker', () => {
+      try { worker?.terminate(); } catch { /* ignore */ }
+    });
+    resourceClose.vite = await runBoundedClose('vite', () => vite?.close());
+    resourceClose.hub = await runBoundedClose('hub', () => bundle?.close());
+    for (const [name, result] of Object.entries(resourceClose)) {
+      if (!result.ok) cleanupErrors.push(`${name} close: ${result.status}${result.error ? ` (${result.error})` : ''}`);
+    }
+    let databaseDropped = false;
     if (databaseName && adminUrl) {
-      try { await dropScenarioDatabase(adminUrl, databaseName); } catch (error) { cleanupErrors.push(`database drop: ${String(error)}`); }
+      try {
+        await dropScenarioDatabase(adminUrl, databaseName);
+        databaseDropped = true;
+      } catch (error) {
+        cleanupErrors.push(`database drop: ${String(error)}`);
+      }
     }
     const tempCleanup = await removeTempRoot(tempRoot);
     if (!tempCleanup.removed) cleanupErrors.push(`temp cleanup: ${tempCleanup.error ?? 'unknown'}`);
     const cleanup = {
       ok: cleanupErrors.length === 0,
       errors: cleanupErrors,
+      resourceClose,
+      injectedCloseStall: requestedStuck,
       tempRootRemoved: tempCleanup.removed,
-      databaseDropped: Boolean(databaseName) && !cleanupErrors.some((item) => item.startsWith('database drop')),
+      databaseDropped,
       chromeStopped,
     };
     await writeFile(path.join(evidenceDir, 'cleanup.json'), `${JSON.stringify(cleanup, null, 2)}\n`, 'utf8').catch(() => undefined);
     if (!failure && cleanupErrors.length) failure = new Error(`清理失败: ${cleanupErrors.join('; ')}`);
+    if (failure) console.error('S24_CLEANUP_OR_RUN_FAILED', JSON.stringify(cleanup));
   }
   if (failure) throw failure;
 }
 
-await main();
+main().then(
+  () => process.exit(0),
+  (error) => {
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+    process.exit(1);
+  },
+);

@@ -125,6 +125,7 @@ import {
   resolveNotificationTarget,
   showCodeAttentionNotification,
   syncNotificationTargetBinding,
+  syncNotificationTargetIdentity,
   type NotificationAttentionSnapshot,
   type NotificationClickPayload,
   type NotificationKind,
@@ -151,6 +152,22 @@ class MissingSourceCardClassError extends Error {
     super('原事项状态暂不可用');
     this.name = 'MissingSourceCardClassError';
   }
+}
+
+/** S24：通知绑定就绪阶段。恢复中/等待权限代暂态保留同登录映射与待消费点击；已知失配、退出、撤权、切服立即清退。 */
+type NotificationBindingPhase = 'hydrating' | 'awaiting' | 'ready' | 'family' | 'signed-out' | 'invalid';
+
+type NotificationVersionState = {
+  key: string;
+  revision: string | null;
+  marker: number;
+  requestMarker: number | null;
+  inFlight: Promise<{ revision: string | null; counts: unknown; denied: boolean }> | null;
+  controller: AbortController | null;
+};
+
+function emptyNotificationVersionState(): NotificationVersionState {
+  return { key: '', revision: null, marker: 0, requestMarker: null, inFlight: null, controller: null };
 }
 
 type SourceReadScope = {
@@ -258,6 +275,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     user,
     accessToken,
     authGeneration,
+    authHydrating,
     loginInstanceId,
     apiBase: authApiBase,
     serviceGeneration: authServiceGeneration,
@@ -324,14 +342,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const notificationNavigationRef = useRef(false);
   const notificationVersionMarkerRef = useRef(0);
   const notificationClickHandlerRef = useRef<(payload: NotificationClickPayload) => void>(() => undefined);
-  const notificationVersionRef = useRef<{
-    key: string;
-    revision: string | null;
-    marker: number;
-    requestMarker: number | null;
-    inFlight: Promise<{ revision: string | null; counts: unknown; denied: boolean }> | null;
-    controller: AbortController | null;
-  }>({ key: '', revision: null, marker: 0, requestMarker: null, inFlight: null, controller: null });
+  const notificationVersionRef = useRef<NotificationVersionState>(emptyNotificationVersionState());
+  /** 统一收口的通知生命周期代际：显式 403/撤权、切服、换代与卸载先递增代际再中止旧请求。 */
+  const notificationLifecycleRef = useRef<{ epoch: number; confirmedKey: string | null }>({ epoch: 0, confirmedKey: null });
+  const notificationPendingClickRef = useRef<NotificationClickPayload | null>(null);
+  const notificationClickControllerRef = useRef<AbortController | null>(null);
+  const notificationRenderPendingRef = useRef<{ targetId: string; kind: NotificationKind; sessionId: string } | null>(null);
   const [attentionTarget, setAttentionTarget] = useState<CodeAttentionEventDto>();
   const attentionTargetRef = useRef(attentionTarget);
   attentionTargetRef.current = attentionTarget;
@@ -583,8 +599,34 @@ export function AppContent({ initialPath }: AppRouterProps) {
     };
     return notificationBindingKey(candidate) ? candidate : null;
   }, [isOwnerRole, userId, user?.role, loginInstanceId, apiBaseUrl, authServiceGeneration, attentionContext]);
+  // 恢复中/权限代未到齐的暂态保留同登录映射、冻结版本与待消费点击；身份或代际已知失配立即清退。
+  const notificationBindingPhase: NotificationBindingPhase = authHydrating
+    ? 'hydrating'
+    : (!userId || !user?.role || !loginInstanceId)
+      ? 'signed-out'
+      : !isOwnerRole
+        ? 'family'
+        : !notificationBinding
+          ? 'invalid'
+          : !attentionContext?.permissionGeneration
+            ? 'awaiting'
+            : 'ready';
   const notificationBindingRef = useRef<NotificationTargetBinding | null>(notificationBinding);
-  notificationBindingRef.current = notificationBinding;
+  notificationBindingRef.current = notificationBindingPhase === 'ready' ? notificationBinding : null;
+  const notificationBindingPhaseRef = useRef<NotificationBindingPhase>(notificationBindingPhase);
+  notificationBindingPhaseRef.current = notificationBindingPhase;
+  /** 统一失效通知任务与点击任务：先递增代际并摘掉旧状态，再中止旧请求控制器；不匹配的旧结果零写零发。 */
+  const invalidateNotificationLifecycle = useCallback((options?: { clearMappings?: boolean; keepPendingClick?: boolean }) => {
+    notificationLifecycleRef.current.epoch += 1;
+    if (!options?.keepPendingClick) notificationPendingClickRef.current = null;
+    notificationRenderPendingRef.current = null;
+    notificationClickControllerRef.current?.abort();
+    notificationClickControllerRef.current = null;
+    if (options?.clearMappings) clearNotificationTargets();
+    const previous = notificationVersionRef.current;
+    notificationVersionRef.current = emptyNotificationVersionState();
+    previous.controller?.abort();
+  }, []);
   const [, setAttentionContextVersion] = useState(0);
   const codeSourceReadRef = useRef<SourceReadScope>(createSourceReadScope(attentionGeneration));
   if (codeSourceReadRef.current.generationKey !== attentionGeneration) {
@@ -740,13 +782,25 @@ export function AppContent({ initialPath }: AppRouterProps) {
   attentionDeniedRef.current = () => {
     // 权限拒绝后使原事项的在途读取失效，并移除工作台可能显示的主人待办。
     explicitAttentionDeniedRef.current = true;
-    clearNotificationTargets();
-    notificationVersionRef.current = { key: '', revision: null, marker: 0, requestMarker: null, inFlight: null, controller: null };
+    // 撤权/显式 403：先同步置旧通知任务与旧点击失效并清表，再中止旧请求，迟到成功响应也写不回映射或发通知。
+    notificationLifecycleRef.current.confirmedKey = null;
+    invalidateNotificationLifecycle({ clearMappings: true });
     codeSourceReadRef.current.epoch += 1;
     setCodeApprovals([]);
     setCodeQuestionsBySession({});
     setAttentionTarget(undefined);
   };
+  // 卸载时只使旧通知任务与旧点击失效并中止请求；本机映射保留，供同一登录下次冷启核验后只消费一次。
+  useEffect(() => () => {
+    notificationLifecycleRef.current.epoch += 1;
+    notificationPendingClickRef.current = null;
+    notificationRenderPendingRef.current = null;
+    notificationClickControllerRef.current?.abort();
+    notificationClickControllerRef.current = null;
+    const state = notificationVersionRef.current;
+    notificationVersionRef.current = emptyNotificationVersionState();
+    state.controller?.abort();
+  }, []);
   attentionUnavailableRef.current = (sessionId) => {
     codeSourceReadRef.current.epoch += 1;
     setCodeApprovals((items) => items.filter((item) => item.codeSessionId !== sessionId));
@@ -875,6 +929,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
 
   const dismissToast = useCallback(() => setToast(null), []);
 
+  /** S24：通知点击落入安全返回分支——清掉临时目标与原卡并在有权界面提示「通知已失效」，零自动写。 */
+  const cancelAttentionVisit = codeAttention.cancelVisit;
+  const returnFromNotificationToAuthorized = useCallback((detail: string) => {
+    attentionNavigation.current += 1;
+    stagedAttentionVisit.current = null;
+    notificationRenderPendingRef.current = null;
+    cancelAttentionVisit();
+    setAttentionTarget(undefined);
+    showToast('通知已失效', detail);
+    navigate(isOwnerRole ? '/code/attention' : '/');
+  }, [cancelAttentionVisit, isOwnerRole, navigate, showToast]);
+
   /** 原事项快照按当前账号、会话和实时变更统一对账；来源直达另查默认页以外的原单。 */
   const refreshCodeSources = useCallback(async (sessionId: string) => {
     if (!userId || !isOwnerRole || explicitAttentionDeniedRef.current || codeViewRef.current.sessionId !== sessionId) return;
@@ -943,14 +1009,37 @@ export function AppContent({ initialPath }: AppRouterProps) {
       }
       setCodeApprovals((previous) => current() ? [...previous.filter((item) => item.codeSessionId !== sessionId), ...nextApprovals] : previous);
       setCodeQuestionsBySession((previous) => current() ? { ...previous, [sessionId]: nextQuestions } : previous);
-      if (selected?.sourceId && ((selected.kind === 'approval' && !nextApprovals.some((item) => item.id === selected.sourceId)) ||
-          (selected.kind === 'question' && !nextQuestions.some((item) => item.id === selected.sourceId)))) {
+      const pendingRender = notificationRenderPendingRef.current;
+      const pendingMatchesSelected = Boolean(pendingRender && selected?.sourceId === pendingRender.targetId &&
+        selected.kind === pendingRender.kind && sessionId === pendingRender.sessionId);
+      const exactStillActive = Boolean(selected?.sourceId && (
+        selected.kind === 'approval'
+          ? nextApprovals.some((item) => item.id === selected.sourceId && item.cardClass === 'active')
+          : nextQuestions.some((item) => item.id === selected.sourceId && item.cardClass === 'active')
+      ));
+      if (pendingMatchesSelected && !exactStillActive) {
+        // 通知点击的精确原卡在二次核对时已为空、归档或失活：退回待处理列表并提示失效，绝不留在 /code 误报成功。
+        returnFromNotificationToAuthorized('原事项已失效或无法访问，已返回待处理列表。');
+        return;
+      }
+      // 非通知直达路径保持原有口径：原事项仍在列表（含只读历史卡）即不提示“已处理或无法访问”。
+      const exactPresent = Boolean(selected?.sourceId && (
+        selected.kind === 'approval'
+          ? nextApprovals.some((item) => item.id === selected.sourceId)
+          : nextQuestions.some((item) => item.id === selected.sourceId)
+      ));
+      if (selected?.sourceId && !exactPresent) {
         showToast('原事项已处理或无法访问', '请刷新收件箱后查看当前状态。');
       }
     } catch (error) {
       if (!current()) return;
       setCodeApprovals((previous) => current() ? previous.filter((item) => item.codeSessionId !== sessionId) : previous);
       setCodeQuestionsBySession((previous) => current() ? { ...previous, [sessionId]: [] } : previous);
+      const pendingRender = notificationRenderPendingRef.current;
+      if (pendingRender && pendingRender.sessionId === sessionId && selected?.sourceId === pendingRender.targetId) {
+        returnFromNotificationToAuthorized('原事项暂时无法确认，已返回待处理列表。');
+        return;
+      }
       if (error instanceof MissingSourceCardClassError) {
         showToast('原事项状态暂不可用', '已暂停操作并重新读取，请稍后重试。');
       } else if (error instanceof ApiClientError && (error.status === 403 || error.status === 404)) {
@@ -959,7 +1048,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
         showToast('暂时无法读取原事项', '请稍后重新进入会话或刷新收件箱重试。');
       }
     }
-  }, [api, userId, isOwnerRole, showToast]);
+  }, [api, userId, isOwnerRole, showToast, returnFromNotificationToAuthorized]);
 
   useEffect(() => {
     if (!codeAttention.denied) return;
@@ -2509,34 +2598,73 @@ export function AppContent({ initialPath }: AppRouterProps) {
     }
   }, [userId, isOwnerRole, refreshLists, refreshCodeWorkspace]);
 
-  // S24：绑定变化时立即清退旧映射并中止旧合并请求。
+  // S24：按阶段同步通知绑定——恢复中/等待权限代保留同登录映射、冻结版本与待消费点击；
+  // 已确认绑定就绪后核对并只消费一次；已知身份/代际失配、退出、撤权、切服、换号与换代立即清退并中止旧任务。
   useEffect(() => {
-    syncNotificationTargetBinding(notificationBinding);
-    const state = notificationVersionRef.current;
-    if (state.controller) state.controller.abort();
-    notificationVersionRef.current = { key: '', revision: null, marker: 0, requestMarker: null, inFlight: null, controller: null };
-  }, [notificationBinding]);
+    if (notificationBindingPhase === 'hydrating') return;
+    if (notificationBindingPhase === 'awaiting') {
+      // 暂态只清退已知身份/代际失配项，保留同登录映射与冻结版本，等待权威权限代确认。
+      syncNotificationTargetIdentity(notificationBinding);
+      return;
+    }
+    if (notificationBindingPhase === 'ready' && notificationBinding) {
+      const key = notificationBindingKey(notificationBinding);
+      if (!key) return;
+      const lifecycle = notificationLifecycleRef.current;
+      if (lifecycle.confirmedKey !== null && lifecycle.confirmedKey !== key) {
+        // 已确认绑定发生变化（换号/换服/重登/数据代或权限代推进）：旧任务与旧点击立即失效并中止旧请求。
+        invalidateNotificationLifecycle({ keepPendingClick: true });
+      }
+      lifecycle.confirmedKey = key;
+      syncNotificationTargetBinding(notificationBinding);
+      const pending = notificationPendingClickRef.current;
+      if (pending) {
+        // 绑定核验完成后只消费一次暂存点击。
+        notificationPendingClickRef.current = null;
+        notificationClickHandlerRef.current(pending);
+      }
+      return;
+    }
+    // 退出、家人或无效绑定：清空旧主人映射；家人保留点击监听并消费待处理点击给出「通知已失效」反馈。
+    const pending = notificationPendingClickRef.current;
+    notificationPendingClickRef.current = null;
+    notificationLifecycleRef.current.confirmedKey = null;
+    invalidateNotificationLifecycle({ clearMappings: true });
+    if (notificationBindingPhase === 'family' && pending) {
+      notificationClickHandlerRef.current(pending);
+    }
+  }, [notificationBinding, notificationBindingPhase, invalidateNotificationLifecycle]);
 
   /**
    * 发送待处理提醒：先判通知权限，再按当前身份/数据代合并稳定版本或共享在途计数请求；
    * 通知只传固定白名单种类和不透明引用，不把 DTO 标题、命令、路径或会话标识带出。
+   * 生命周期代际与完整绑定在权限等待、计数返回写缓存、存映射和发送前逐项复核；
+   * 计数单独收到当前身份 403 时先重验仍属当前身份，再走拒绝/清退入口清表。
    */
   const notifyCodeAttention = useCallback((kind: NotificationKind, sessionId: string, itemId: string) => {
     const binding = notificationBindingRef.current;
     const context = attentionContextRef.current;
     const identity = api.captureRequestIdentity();
-    if (!userId || !isOwnerRole || !binding || !context || !identity) return;
+    if (!userId || !isOwnerRole || notificationBindingPhaseRef.current !== 'ready' || !binding || !context || !identity) return;
     if (!sessionId || !itemId) return;
     const apiBase = getApiBaseUrl();
     const generationAtStart = buildAttentionGenerationKey(context);
     const bindingAtStart = notificationBindingKey(binding);
+    const epochAtStart = notificationLifecycleRef.current.epoch;
+    const stillCurrent = () => notificationLifecycleRef.current.epoch === epochAtStart &&
+      notificationBindingPhaseRef.current === 'ready' &&
+      Boolean(notificationBindingRef.current) &&
+      notificationBindingKey(notificationBindingRef.current) === bindingAtStart &&
+      api.isRequestIdentityCurrent(identity) &&
+      apiBase === getApiBaseUrl() &&
+      attentionContextRef.current !== null &&
+      buildAttentionGenerationKey(attentionContextRef.current) === generationAtStart;
     void (async () => {
       // 权限前判断：通知禁用、无权限或不支持时直接返回，零附加计数请求、零升级提示。
       const capability = await notificationCapability();
       if (!capability.canNotify) return;
-      if (!api.isRequestIdentityCurrent(identity) || apiBase !== getApiBaseUrl() || !attentionContextRef.current ||
-          buildAttentionGenerationKey(attentionContextRef.current) !== generationAtStart ||
-          !notificationBindingRef.current || notificationBindingKey(notificationBindingRef.current) !== bindingAtStart) return;
+      // 权限等待期间可能已发生撤权、切服、换代或卸载：失效后零计数请求。
+      if (!stillCurrent()) return;
       // 合并键只绑定完整身份与代际；版本水位变化只使已缓存稳定版本失效，不打断在途合并请求。
       const markerAtStart = notificationVersionMarkerRef.current;
       let state = notificationVersionRef.current;
@@ -2575,44 +2703,56 @@ export function AppContent({ initialPath }: AppRouterProps) {
                 denied: false,
               };
             } catch (error) {
-              // 无权不发通知也不画成升级提示；网络失败只留空版本供点击后重新核验。
+              // 无权由调用方按当前身份走清退入口；网络失败只留空版本供点击后重新核验。
               return { revision: null, counts: null, denied: error instanceof ApiClientError && error.status === 403 };
             } finally {
               clearTimeout(timer);
             }
           })();
           state.inFlight = request;
-          void request.finally(() => { if (notificationVersionRef.current === state) state.inFlight = null; });
+          // finally 按 Promise 实例清理，只清本次请求，不误清同状态对象上的新请求。
+          void request.finally(() => { if (state.inFlight === request) state.inFlight = null; });
         }
         const result = await state.inFlight;
-        if (result.denied) return;
+        // 计数返回后先复核当前任务与绑定；旧任务即使忽略 abort 迟到返回，也不清退、不写缓存、不映射、不发送。
+        if (!stillCurrent()) return;
+        if (result.denied) {
+          // 通知计数单独收到当前身份 403：先重验仍属当前身份与绑定，再走已有拒绝/清退入口清表并中止旧任务。
+          if (api.isRequestIdentityCurrent(identity) && notificationBindingPhaseRef.current === 'ready' &&
+              notificationBindingRef.current !== null &&
+              notificationBindingKey(notificationBindingRef.current) === bindingAtStart) {
+            attentionDeniedRef.current();
+          }
+          return;
+        }
         revision = result.revision;
         counts = result.counts;
-        // 仅当请求发出后水位未变化时才缓存稳定版本；突发期间的新版本留给下一次点击重新取数。
-        if (notificationVersionRef.current === state && revision !== null &&
+        // 仅当任务归属未变且水位未推进时才缓存稳定版本；突发期间的新版本留给下一次点击重新取数。
+        if (stillCurrent() && notificationVersionRef.current === state && revision !== null &&
             state.requestMarker === notificationVersionMarkerRef.current) {
           state.revision = revision;
         }
       }
-      if (!api.isRequestIdentityCurrent(identity) || apiBase !== getApiBaseUrl() || !attentionContextRef.current ||
-          buildAttentionGenerationKey(attentionContextRef.current) !== generationAtStart ||
-          !notificationBindingRef.current || notificationBindingKey(notificationBindingRef.current) !== bindingAtStart) return;
+      if (!stillCurrent()) return;
       if (counts && observeAttentionContext(readAttentionContextMetadata(counts), 'response') !== 'unchanged') return;
+      if (!stillCurrent()) return;
       const targetRef = rememberNotificationTarget({ kind, sessionId, itemId, revision, binding });
       if (!targetRef) return;
+      if (!stillCurrent()) return;
       await showCodeAttentionNotification({ kind, targetRef });
     })();
   }, [api, userId, isOwnerRole, observeAttentionContext]);
 
-  // S24：通知点击只按不透明引用解析；有效引用进入 S18 原卡分类页，失效/撤权回有权界面，零自动标读。
+  // S24：主人与家人登录都注册受控点击监听；主人按不透明引用解析，家人只做「通知已失效」安全落点反馈，
+  // 零原卡/lineage/通知计数读取与零写。卸载时由 nativeBridge 解除订阅（含迟到注册结果）。
   useEffect(() => {
-    if (!userId || !isOwnerRole) return;
+    if (!userId) return;
     return registerNotificationClickHandler(
       () => notificationClickHandlerRef.current({ targetRef: '', kind: null }),
       undefined,
       (payload) => notificationClickHandlerRef.current(payload),
     );
-  }, [userId, isOwnerRole]);
+  }, [userId]);
 
   // M1 S26：按设备 + 工作区记住最近 Code 会话；显式通知/链接优先，不覆盖。
   useEffect(() => {
@@ -2764,8 +2904,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
       stagedAttentionVisit.current = null;
       attentionVisitRef.current = null;
       explicitAttentionDeniedRef.current = false;
-      clearNotificationTargets();
-      notificationVersionRef.current = { key: '', revision: null, marker: 0, requestMarker: null, inFlight: null, controller: null };
+      // 切服：先同步使旧通知任务与旧点击失效并清表，再中止旧请求。
+      notificationLifecycleRef.current.confirmedKey = null;
+      invalidateNotificationLifecycle({ clearMappings: true });
       acceptedQueueSessionsRef.current = { scopeKey: null, origins: new Map() };
       pauseAllQueuedCodeSend();
       setCodeApprovals([]);
@@ -2777,7 +2918,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
       setAttentionContextVersion((version) => version + 1);
     });
     return unsubscribe;
-  }, [userId, authGeneration, tokenContext.sid, tokenContext.dataEpoch, pauseAllQueuedCodeSend]);
+  }, [userId, authGeneration, tokenContext.sid, tokenContext.dataEpoch, pauseAllQueuedCodeSend, invalidateNotificationLifecycle]);
   useEffect(() => {
     if (lastAttentionGenerationRef.current === attentionGeneration) return;
     lastAttentionGenerationRef.current = attentionGeneration;
@@ -4074,36 +4215,76 @@ export function AppContent({ initialPath }: AppRouterProps) {
     }
   };
 
-  /** S24：通知点击先按当前身份/代际解析不透明引用，有效则打开原卡分类页，失效则安全回到有权界面。 */
+  /**
+   * S24：通知点击按绑定阶段处理——
+   * 1) 恢复中/等待权限代：暂存最近一次点击，权威绑定核验后只消费一次；
+   * 2) 家人/未登录/无效绑定：只给「通知已失效」安全落点反馈，零原卡/lineage/通知计数读取、零写；
+   * 3) 主人已确认绑定：解析不透明引用 → lineage → 按当前身份核实精确原来源与 S18 分类（active）→
+   *    进入工作台；只有被点中的有效原卡在 DOM 实际渲染后才提示「已打开待处理事项」；
+   *    精确原卡为空/归档/失活/失配一律安全退回 /code/attention 并提示「通知已失效」，全程零自动写。
+   */
   notificationClickHandlerRef.current = (payload: NotificationClickPayload) => {
+    const phase = notificationBindingPhaseRef.current;
+    if (phase === 'hydrating' || phase === 'awaiting') {
+      notificationPendingClickRef.current = payload; // 暂存一次，绑定核验后消费
+      return;
+    }
     const binding = notificationBindingRef.current;
+    if (!isOwnerRole || !userId || phase !== 'ready' || !binding) {
+      returnFromNotificationToAuthorized(
+        isOwnerRole ? '当前登录无法查看原事项，已返回待处理列表。' : '当前账号无法查看原通知事项，已返回首页。'
+      );
+      return;
+    }
     const resolved = resolveNotificationTarget(payload.targetRef, binding);
-    const backToAuthorized = (title: string, detail: string) => {
-      attentionNavigation.current += 1;
-      stagedAttentionVisit.current = null;
-      codeAttention.cancelVisit();
-      setAttentionTarget(undefined);
-      showToast(title, detail);
-      navigate(isOwnerRole ? '/code/attention' : '/');
-    };
-    if (!isOwnerRole || !userId || !binding || !resolved.ok ||
-        (payload.kind && normalizeNotificationKind(payload.kind) !== resolved.target.kind)) {
-      backToAuthorized('通知已失效', '请回到收件箱查看当前待处理事项。');
+    if (!resolved.ok || (payload.kind && normalizeNotificationKind(payload.kind) !== resolved.target.kind)) {
+      returnFromNotificationToAuthorized('原通知引用已失效，已返回待处理列表。');
       return;
     }
     const target = resolved.target;
     const identity = api.captureRequestIdentity();
     if (!identity || !api.isRequestIdentityCurrent(identity)) {
-      backToAuthorized('通知已失效', '当前登录状态已变化，请重新查看待处理事项。');
+      returnFromNotificationToAuthorized('当前登录状态已变化，请重新查看待处理事项。');
       return;
     }
+    const lifecycleEpoch = notificationLifecycleRef.current.epoch;
+    const bindingKeyAtStart = notificationBindingKey(binding);
+    const clickController = new AbortController();
+    notificationClickControllerRef.current?.abort();
+    notificationClickControllerRef.current = clickController;
+    const stillCurrent = () => !clickController.signal.aborted &&
+      notificationLifecycleRef.current.epoch === lifecycleEpoch &&
+      api.isRequestIdentityCurrent(identity) &&
+      notificationBindingPhaseRef.current === 'ready' &&
+      notificationBindingRef.current !== null &&
+      notificationBindingKey(notificationBindingRef.current) === bindingKeyAtStart;
     void (async () => {
       try {
         const { parent: session } = await api.getCodeLineage(target.sessionId, identity);
-        if (!api.isRequestIdentityCurrent(identity) ||
-            notificationBindingKey(notificationBindingRef.current) !== notificationBindingKey(binding)) return;
+        if (!stillCurrent()) return;
         if (!session || session.id !== target.sessionId || session.archivedAt) {
-          backToAuthorized('通知已失效', '原会话已归档或无法访问，已返回待处理列表。');
+          returnFromNotificationToAuthorized('原会话已归档或无法访问，已返回待处理列表。');
+          return;
+        }
+        // 精确原来源按当前身份读取并核对 S18 分类：缺分类只允许一次重取，空/历史/失活一律按通知失效处理。
+        let sourceOutcome: 'active' | 'inactive' | 'missing' | 'unclassified' = 'unclassified';
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const items = target.kind === 'approval'
+            ? (await api.listCodeApprovals({ sessionId: target.sessionId, sourceId: target.itemId })).items
+            : (await api.listCodeQuestions(target.sessionId, undefined, target.itemId)).items;
+          if (!stillCurrent()) return;
+          const match = (items ?? []).find((item) => item.id === target.itemId && item.codeSessionId === target.sessionId);
+          if (!match) {
+            sourceOutcome = 'missing';
+            break;
+          }
+          if (!hasSourceCardClass(match)) continue;
+          sourceOutcome = match.cardClass === 'active' ? 'active' : 'inactive';
+          break;
+        }
+        if (!stillCurrent()) return;
+        if (sourceOutcome !== 'active') {
+          returnFromNotificationToAuthorized('原事项已失效或无法访问，已返回待处理列表。');
           return;
         }
         attentionNavigation.current += 1;
@@ -4114,7 +4295,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
           : null;
         const visit = codeAttention.beginVisit(target.sessionId, undefined, snapshot);
         if (!visit) {
-          backToAuthorized('通知已失效', '当前无法打开原事项，已返回待处理列表。');
+          returnFromNotificationToAuthorized('当前无法打开原事项，已返回待处理列表。');
           return;
         }
         notificationNavigationRef.current = true;
@@ -4135,15 +4316,37 @@ export function AppContent({ initialPath }: AppRouterProps) {
           readAt: null,
           ignoredAt: null,
         });
+        // 成功提示等被点中的活动原卡在工作台 DOM 实际渲染后再给（见下方确认 effect）。
+        notificationRenderPendingRef.current = {
+          targetId: target.itemId,
+          kind: target.kind,
+          sessionId: target.sessionId,
+        };
         navigate('/code');
         void refreshCodeWorkspace();
-        showToast('已打开待处理事项', '仅展示原事项，未自动标为已读。');
       } catch {
-        if (!api.isRequestIdentityCurrent(identity)) return;
-        backToAuthorized('通知已失效', '原会话无法访问，已返回待处理列表。');
+        if (!stillCurrent()) return;
+        returnFromNotificationToAuthorized('原事项无法访问，已返回待处理列表。');
       }
     })();
   };
+
+  // S24：被点中的有效原卡在工作台 DOM 实际渲染后才确认「已打开待处理事项」；渲染前转为失效则安全退回。
+  useEffect(() => {
+    const pending = notificationRenderPendingRef.current;
+    if (!pending || pathname !== '/code' || activeCodeSessionId !== pending.sessionId) return;
+    const rows: Array<{ id: string; cardClass?: string }> = pending.kind === 'approval'
+      ? codeApprovals
+      : codeQuestionsBySession[pending.sessionId] ?? [];
+    const row = rows.find((item) => item.id === pending.targetId);
+    if (!row || row.cardClass !== 'active') return;
+    const attribute = pending.kind === 'approval' ? 'data-code-approval-id' : 'data-code-question-id';
+    const rendered = Array.from(document.querySelectorAll(`[${attribute}]`))
+      .some((element) => element.getAttribute(attribute) === pending.targetId);
+    if (!rendered) return;
+    notificationRenderPendingRef.current = null;
+    showToast('已打开待处理事项', '仅展示原事项，未自动标为已读。');
+  }, [pathname, activeCodeSessionId, codeApprovals, codeQuestionsBySession, attentionTarget, codeAttention.preparation, showToast]);
 
   /** S7：手机端 Code 顶部紧凑面包屑（项目 / 会话标题 / 锁定 / 主机状态） */
   const codeMobileSession = activeCodeSessionId
