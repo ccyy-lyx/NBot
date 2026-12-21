@@ -642,6 +642,18 @@ export function clearNotificationTargets(): void {
   try { window.localStorage.removeItem(notificationTargetStoreKey); } catch { /* 受限存储按无映射处理。 */ }
 }
 
+/** 只读核对不透明引用映射是否仍存在且与当前绑定一致；不改写本地映射，供最终投递前同步复核。 */
+export function isNotificationTargetCurrent(
+  ref: string | null,
+  currentBinding: NotificationTargetBinding | null
+): boolean {
+  if (!isOpaqueTargetRef(ref)) return false;
+  if (!notificationBindingKey(currentBinding)) return false;
+  const entries = readNotificationTargets();
+  const target = entries.find((entry) => entry.ref === ref);
+  return Boolean(target && sameNotificationBinding(target.binding, currentBinding));
+}
+
 export function notificationTargetCount(): number {
   return readNotificationTargets().length;
 }
@@ -713,13 +725,31 @@ function dispatchNotificationClick(payload: NotificationClickPayload): void {
 export async function showCodeAttentionNotification(input: {
   kind: NotificationKind;
   targetRef: string;
+  /**
+   * 可选同步有效性判定：入口与最终权限探测返回后各复核一次；
+   * 返回 false（或回调抛错）立即中止，零平台发送、零副作用。
+   */
+  shouldDeliver?: () => boolean;
 }): Promise<boolean> {
   const kind = normalizeNotificationKind(input.kind);
   if (!kind || !isOpaqueTargetRef(input.targetRef)) return false;
+  const shouldDeliver = typeof input.shouldDeliver === 'function' ? input.shouldDeliver : null;
+  const isDeliverable = () => {
+    if (!shouldDeliver) return true;
+    try {
+      return shouldDeliver();
+    } catch {
+      // 判定本身异常按已失效处理，宁可不发也不向旧主体投递。
+      return false;
+    }
+  };
+  if (!isDeliverable()) return false;
   const targetRef = input.targetRef;
   const summary = fixedNotificationSummary(kind);
   const capability = await notificationCapability();
   if (!capability.canNotify) return false;
+  // 最终权限探测返回后再次同步复核：等待期间换号、撤权、切服、换代或卸载，立即中止零投递。
+  if (!isDeliverable()) return false;
   if (capability.channel === 'android') {
     const nativePlugin = getCapacitor()?.Plugins?.LocalNotifications;
     if (!nativePlugin) return false;

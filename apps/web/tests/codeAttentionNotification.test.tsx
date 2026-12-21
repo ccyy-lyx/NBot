@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UserSummary, WsEvent } from '@nbot/shared';
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
-import { getApiBaseGeneration, setApiBaseUrl } from '../src/lib/api';
+import { getApiBaseGeneration, getApiBaseUrl, setApiBaseUrl } from '../src/lib/api';
 import {
   clearNotificationAttentionSnapshots,
   clearNotificationTargets,
@@ -72,16 +72,22 @@ function installBrowserNotification(permission: NotificationPermission) {
   });
 }
 
-function installAndroidNotification(display: 'granted' | 'denied' | 'prompt') {
+type AndroidNotificationDisplay = 'granted' | 'denied' | 'prompt';
+
+function installAndroidNotification(
+  display: AndroidNotificationDisplay | (() => Promise<{ display: AndroidNotificationDisplay }>)
+) {
   const scheduled: Array<{ id: number; title: string; body: string; extra?: Record<string, unknown> }> = [];
   const listeners: Array<(event: { notification?: { extra?: Record<string, unknown> } }) => void> = [];
+  // 允许传入函数以便屏障卡住指定一次权限探测（第 29 轮二次探测并发用例）。
+  const resolveDisplay = async () => (typeof display === 'function' ? display() : { display });
   window.Capacitor = {
     isNativePlatform: () => true,
     getPlatform: () => 'android',
     Plugins: {
       LocalNotifications: {
-        checkPermissions: async () => ({ display }),
-        requestPermissions: async () => ({ display }),
+        checkPermissions: resolveDisplay,
+        requestPermissions: resolveDisplay,
         schedule: async ({ notifications }) => { scheduled.push(...notifications); },
         addListener: (_event, callback) => { listeners.push(callback); return { remove: () => undefined }; },
       },
@@ -630,6 +636,7 @@ function renderNotificationApp(options: HarnessOptions = {}) {
   const requests: Array<{ method: string; path: string; search: string }> = [];
   const writes: string[] = [];
   const emitRef: { current?: (event: WsEvent) => void } = {};
+  const authRef: { current: ReturnType<typeof useAuth> | null } = { current: null };
   let countsRequests = 0;
   const countsCalls: CountsCall[] = [];
   const approvals = new Map<string, ApprovalRow>();
@@ -701,8 +708,12 @@ function renderNotificationApp(options: HarnessOptions = {}) {
     return json({ items: [] });
   });
   function Bridge() {
-    const { emitWsEventForTest } = useAuth();
-    useEffect(() => { emitRef.current = emitWsEventForTest; }, [emitWsEventForTest]);
+    const auth = useAuth();
+    const { emitWsEventForTest } = auth;
+    useEffect(() => {
+      emitRef.current = emitWsEventForTest;
+      authRef.current = auth;
+    });
     return null;
   }
   const initialSession = options.hydrateFromIdb
@@ -729,7 +740,7 @@ function renderNotificationApp(options: HarnessOptions = {}) {
     act(() => emitRef.current?.(event));
   };
   return {
-    view, requests, writes, emitRef, emit, countsCalls, approvals, questions,
+    view, requests, writes, emitRef, auth: authRef, emit, countsCalls, approvals, questions,
     get countsRequests() { return countsRequests; },
   };
 }
@@ -1266,5 +1277,262 @@ describe('S24 权限前判断与合并取数', () => {
     expect(await screen.findByText('通知已失效')).toBeInTheDocument();
     expect(app.requests.some((request) => request.path.endsWith('/lineage'))).toBe(false);
     expect(app.writes).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 第 29 轮（M2-BIZ-43 / M2-ENG-11 / M2-ENG-14）：发送函数内部第二次异步平台权限探测
+// 返回后、真正调用平台发送前必须再同步复核当前任务与绑定；等待期间失效即零投递。
+// ---------------------------------------------------------------------------
+
+/** Tauri 第二次权限探测屏障：第 1 次探测立即 granted，第 2 次（共用发送出口内部）挂起等待释放。 */
+function installSecondTauriProbeBarrier() {
+  let probeCount = 0;
+  let releaseSecond: (() => void) | null = null;
+  const shell = installTauriShell({
+    permissionState: () => {
+      probeCount += 1;
+      if (probeCount === 1) return Promise.resolve('granted');
+      return new Promise<string>((resolve) => {
+        releaseSecond = () => resolve('granted');
+      });
+    },
+  });
+  return {
+    shell,
+    probeCount: () => probeCount,
+    armed: () => releaseSecond !== null,
+    release: () => { releaseSecond?.(); },
+  };
+}
+
+/** Android 共用出口第二次权限探测屏障：第 1 次 checkPermissions 立即 granted，第 2 次挂起等待释放。 */
+function installSecondAndroidProbeBarrier() {
+  let probeCount = 0;
+  let releaseSecond: (() => void) | null = null;
+  const android = installAndroidNotification(() => {
+    probeCount += 1;
+    if (probeCount === 1) return Promise.resolve({ display: 'granted' as const });
+    return new Promise<{ display: AndroidNotificationDisplay }>((resolve) => {
+      releaseSecond = () => resolve({ display: 'granted' });
+    });
+  });
+  return {
+    android,
+    probeCount: () => probeCount,
+    armed: () => releaseSecond !== null,
+    release: () => { releaseSecond?.(); },
+  };
+}
+
+/** 释放第二次权限探测并留足微任务/异步链时间，观察是否发生平台投递。 */
+async function releaseSecondProbeAndSettle(release: () => void, ms = 240) {
+  await act(async () => {
+    release();
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+}
+
+/** 在同一页面内真实换号到家人账号（走 AuthProvider.setSession，不直接注入状态）。 */
+async function switchNotificationAppToFamily(app: ReturnType<typeof renderNotificationApp>) {
+  await act(async () => {
+    const auth = storedAuthFor(family, 'login-instance-family');
+    const ok = await app.auth.current!.setSession({
+      kind: 'login',
+      auth: { user: family, accessToken: auth.accessToken, refreshToken: auth.refreshToken },
+      origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+    });
+    expect(ok).toBe(true);
+  });
+  await waitFor(() => expect(app.auth.current?.user?.role).toBe('family'));
+}
+
+describe('S24 第 29 轮：第二次权限探测窗口失效零投递（M2-BIZ-43 / M2-ENG-11 / M2-ENG-14）', () => {
+  it('Tauri 换号到家人：第二次权限探测期间切换账号，释放 granted 后零投递、零映射、零写', async () => {
+    const barrier = installSecondTauriProbeBarrier();
+    const app = renderNotificationApp({ permission: undefined });
+    await waitReady(app);
+    app.emit(approvalEvent(1));
+    await waitFor(() => expect(barrier.armed()).toBe(true));
+    expect(barrier.probeCount()).toBe(2);
+    expect(notificationTargetCount()).toBe(1);
+    await switchNotificationAppToFamily(app);
+    await waitFor(() => expect(notificationTargetCount()).toBe(0));
+    const storedBeforeRelease = window.localStorage.getItem('nbot.codeAttention.notificationTargets');
+    await releaseSecondProbeAndSettle(barrier.release);
+    expect(barrier.shell.notified).toHaveLength(0);
+    expect(notificationTargetCount()).toBe(0);
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBe(storedBeforeRelease);
+    expect(app.writes).toEqual([]);
+  });
+
+  it('Tauri 显式 403/撤权：第二次权限探测期间清退，释放 granted 后零投递且映射保持 0', async () => {
+    const barrier = installSecondTauriProbeBarrier();
+    let deny = false;
+    const app = renderNotificationApp({
+      permission: undefined,
+      countsResponse: ({ fromNotify }) => {
+        if (deny && !fromNotify) return json({ code: 'FORBIDDEN', message: 'forbidden', userMessage: '无权限' }, 403);
+        return okCounts();
+      },
+    });
+    await waitReady(app);
+    app.emit(approvalEvent(1));
+    await waitFor(() => expect(barrier.armed()).toBe(true));
+    expect(barrier.probeCount()).toBe(2);
+    expect(notificationTargetCount()).toBe(1);
+    deny = true;
+    app.emit({ type: 'code.attention.changed', timestamp: occurredAt, payload: { revision: '8', affectedIds: [], refetchAll: false } });
+    await waitFor(() => expect(notificationTargetCount()).toBe(0));
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBeNull();
+    await releaseSecondProbeAndSettle(barrier.release);
+    expect(barrier.shell.notified).toHaveLength(0);
+    expect(notificationTargetCount()).toBe(0);
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBeNull();
+    expect(app.writes).toEqual([]);
+  });
+
+  it('Tauri 权限代推进：第二次权限探测期间换代，释放 granted 后零投递并清退旧映射', async () => {
+    const barrier = installSecondTauriProbeBarrier();
+    const app = renderNotificationApp({ permission: undefined });
+    await waitReady(app);
+    app.emit(approvalEvent(1));
+    await waitFor(() => expect(barrier.armed()).toBe(true));
+    expect(barrier.probeCount()).toBe(2);
+    expect(notificationTargetCount()).toBe(1);
+    app.emit({ type: 'code.attention.changed', timestamp: occurredAt, payload: { revision: '8', affectedIds: [], refetchAll: false, permissionGeneration: '2' } });
+    await waitFor(() => expect(notificationTargetCount()).toBe(0));
+    const storedBeforeRelease = window.localStorage.getItem('nbot.codeAttention.notificationTargets');
+    await releaseSecondProbeAndSettle(barrier.release);
+    expect(barrier.shell.notified).toHaveLength(0);
+    expect(notificationTargetCount()).toBe(0);
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBe(storedBeforeRelease);
+    expect(app.writes).toEqual([]);
+  });
+
+  it('Tauri 切服：第二次权限探测期间切换服务，释放 granted 后零投递并清退旧映射', async () => {
+    const barrier = installSecondTauriProbeBarrier();
+    const app = renderNotificationApp({ permission: undefined });
+    await waitReady(app);
+    app.emit(approvalEvent(1));
+    await waitFor(() => expect(barrier.armed()).toBe(true));
+    expect(barrier.probeCount()).toBe(2);
+    expect(notificationTargetCount()).toBe(1);
+    await act(async () => { setApiBaseUrl('https://other.example.test'); });
+    await waitFor(() => expect(notificationTargetCount()).toBe(0));
+    const storedBeforeRelease = window.localStorage.getItem('nbot.codeAttention.notificationTargets');
+    await releaseSecondProbeAndSettle(barrier.release);
+    expect(barrier.shell.notified).toHaveLength(0);
+    expect(notificationTargetCount()).toBe(0);
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBe(storedBeforeRelease);
+    expect(app.writes).toEqual([]);
+  });
+
+  it('Tauri 卸载：第二次权限探测期间卸载，释放 granted 后零投递且不改写既有映射', async () => {
+    const barrier = installSecondTauriProbeBarrier();
+    const app = renderNotificationApp({ permission: undefined });
+    await waitReady(app);
+    app.emit(approvalEvent(1));
+    await waitFor(() => expect(barrier.armed()).toBe(true));
+    expect(barrier.probeCount()).toBe(2);
+    expect(notificationTargetCount()).toBe(1);
+    const storedBeforeUnmount = window.localStorage.getItem('nbot.codeAttention.notificationTargets');
+    await act(async () => { app.view.unmount(); });
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBe(storedBeforeUnmount);
+    await releaseSecondProbeAndSettle(barrier.release);
+    expect(barrier.shell.notified).toHaveLength(0);
+    expect(notificationTargetCount()).toBe(1);
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBe(storedBeforeUnmount);
+  });
+
+  it('Tauri 同一有效主人身份：第二次权限探测正常释放 granted，投递 1 次且映射保持 1', async () => {
+    const barrier = installSecondTauriProbeBarrier();
+    const app = renderNotificationApp({ permission: undefined });
+    await waitReady(app);
+    app.emit(approvalEvent(1));
+    await waitFor(() => expect(barrier.armed()).toBe(true));
+    expect(barrier.probeCount()).toBe(2);
+    expect(notificationTargetCount()).toBe(1);
+    await releaseSecondProbeAndSettle(barrier.release);
+    await waitFor(() => expect(barrier.shell.notified).toHaveLength(1));
+    expect(barrier.shell.notified[0]).toEqual({
+      kind: 'approval',
+      targetRef: expect.stringMatching(/^nt_[A-Za-z0-9_-]{16}$/),
+    });
+    expect(notificationTargetCount()).toBe(1);
+    expect(app.writes).toEqual([]);
+  });
+
+  it('Android 显式 403/撤权：第二次权限探测期间清退，释放 granted 后零投递、映射保持 0', async () => {
+    const barrier = installSecondAndroidProbeBarrier();
+    let deny = false;
+    const app = renderNotificationApp({
+      permission: undefined,
+      countsResponse: ({ fromNotify }) => {
+        if (deny && !fromNotify) return json({ code: 'FORBIDDEN', message: 'forbidden', userMessage: '无权限' }, 403);
+        return okCounts();
+      },
+    });
+    await waitReady(app);
+    app.emit(approvalEvent(1));
+    await waitFor(() => expect(barrier.armed()).toBe(true));
+    expect(barrier.probeCount()).toBe(2);
+    expect(notificationTargetCount()).toBe(1);
+    deny = true;
+    app.emit({ type: 'code.attention.changed', timestamp: occurredAt, payload: { revision: '8', affectedIds: [], refetchAll: false } });
+    await waitFor(() => expect(notificationTargetCount()).toBe(0));
+    await releaseSecondProbeAndSettle(barrier.release);
+    expect(barrier.android.scheduled).toHaveLength(0);
+    expect(notificationTargetCount()).toBe(0);
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBeNull();
+    expect(app.writes).toEqual([]);
+  });
+
+  it('Android 换号到家人：第二次权限探测期间切换账号，释放 granted 后零投递、零映射', async () => {
+    const barrier = installSecondAndroidProbeBarrier();
+    const app = renderNotificationApp({ permission: undefined });
+    await waitReady(app);
+    app.emit(approvalEvent(1));
+    await waitFor(() => expect(barrier.armed()).toBe(true));
+    expect(barrier.probeCount()).toBe(2);
+    expect(notificationTargetCount()).toBe(1);
+    await switchNotificationAppToFamily(app);
+    await waitFor(() => expect(notificationTargetCount()).toBe(0));
+    await releaseSecondProbeAndSettle(barrier.release);
+    expect(barrier.android.scheduled).toHaveLength(0);
+    expect(notificationTargetCount()).toBe(0);
+    expect(window.localStorage.getItem('nbot.codeAttention.notificationTargets')).toBeNull();
+    expect(app.writes).toEqual([]);
+  });
+
+  it('共用通知出口在最终权限探测后复核 shouldDeliver：Web、Android、Tauri 三出口转 false 均零投递', async () => {
+    const targetRef = 'nt_abcdefghijklmnop';
+    const makeShouldDeliver = () => {
+      let calls = 0;
+      return () => {
+        calls += 1;
+        return calls === 1;
+      };
+    };
+
+    installBrowserNotification('granted');
+    expect(await showCodeAttentionNotification({
+      kind: 'approval', targetRef, shouldDeliver: makeShouldDeliver(),
+    })).toBe(false);
+    expect(FakeNotification.instances).toHaveLength(0);
+    delete (window as unknown as { Notification?: unknown }).Notification;
+
+    const android = installAndroidNotification('granted');
+    expect(await showCodeAttentionNotification({
+      kind: 'question', targetRef, shouldDeliver: makeShouldDeliver(),
+    })).toBe(false);
+    expect(android.scheduled).toHaveLength(0);
+    delete window.Capacitor;
+
+    const shell = installTauriShell({ permissionState: 'granted' });
+    expect(await showCodeAttentionNotification({
+      kind: 'approval', targetRef, shouldDeliver: makeShouldDeliver(),
+    })).toBe(false);
+    expect(shell.notified).toHaveLength(0);
   });
 });

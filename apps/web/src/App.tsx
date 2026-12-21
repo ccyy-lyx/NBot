@@ -117,6 +117,7 @@ import {
 } from './lib/wsClient';
 import {
   clearNotificationTargets,
+  isNotificationTargetCurrent,
   notificationBindingKey,
   notificationCapability,
   normalizeNotificationKind,
@@ -2638,7 +2639,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /**
    * 发送待处理提醒：先判通知权限，再按当前身份/数据代合并稳定版本或共享在途计数请求；
    * 通知只传固定白名单种类和不透明引用，不把 DTO 标题、命令、路径或会话标识带出。
-   * 生命周期代际与完整绑定在权限等待、计数返回写缓存、存映射和发送前逐项复核；
+   * 生命周期代际与完整绑定在权限等待、计数返回写缓存、存映射和最终权限探测返回后逐项复核；
    * 计数单独收到当前身份 403 时先重验仍属当前身份，再走拒绝/清退入口清表。
    */
   const notifyCodeAttention = useCallback((kind: NotificationKind, sessionId: string, itemId: string) => {
@@ -2651,6 +2652,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     const generationAtStart = buildAttentionGenerationKey(context);
     const bindingAtStart = notificationBindingKey(binding);
     const epochAtStart = notificationLifecycleRef.current.epoch;
+    let targetRefAtStart: string | null = null;
     const stillCurrent = () => notificationLifecycleRef.current.epoch === epochAtStart &&
       notificationBindingPhaseRef.current === 'ready' &&
       Boolean(notificationBindingRef.current) &&
@@ -2658,7 +2660,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
       api.isRequestIdentityCurrent(identity) &&
       apiBase === getApiBaseUrl() &&
       attentionContextRef.current !== null &&
-      buildAttentionGenerationKey(attentionContextRef.current) === generationAtStart;
+      buildAttentionGenerationKey(attentionContextRef.current) === generationAtStart &&
+      (targetRefAtStart === null || isNotificationTargetCurrent(targetRefAtStart, notificationBindingRef.current));
     void (async () => {
       // 权限前判断：通知禁用、无权限或不支持时直接返回，零附加计数请求、零升级提示。
       const capability = await notificationCapability();
@@ -2738,8 +2741,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
       if (!stillCurrent()) return;
       const targetRef = rememberNotificationTarget({ kind, sessionId, itemId, revision, binding });
       if (!targetRef) return;
+      targetRefAtStart = targetRef;
       if (!stillCurrent()) return;
-      await showCodeAttentionNotification({ kind, targetRef });
+      // 共用出口内部的第二次异步权限探测返回后会再次同步复核 shouldDeliver；
+      // 等待期间失效（换号/撤权/切服/换代/卸载）时零平台投递、零映射复活、零缓存写入。
+      await showCodeAttentionNotification({ kind, targetRef, shouldDeliver: stillCurrent });
     })();
   }, [api, userId, isOwnerRole, observeAttentionContext]);
 
