@@ -91,7 +91,7 @@ import {
 } from './context/AuthContext';
 import { useTheme } from './hooks/useTheme';
 import { pdfSendError } from './hooks/useChatPdfDraft';
-import { useCodeAttention, type AttentionRenderedEntry, type AttentionVisit } from './hooks/useCodeAttention';
+import { buildAttentionOwnershipKey, useCodeAttention, type AttentionRenderedEntry, type AttentionVisit } from './hooks/useCodeAttention';
 import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
 import {
@@ -539,6 +539,16 @@ export function AppContent({ initialPath }: AppRouterProps) {
     attentionContextRef.current = attentionContext;
   }
   const attentionGeneration = buildAttentionGenerationKey(attentionContext);
+  const attentionOwnershipKey = buildAttentionOwnershipKey({
+    apiBase: apiBaseUrl,
+    serviceGeneration: authServiceGeneration,
+    loginInstanceId,
+    authGeneration,
+    userId,
+    role: user?.role ?? null,
+    sid: tokenContext.sid,
+    dataEpoch: tokenContext.dataEpoch,
+  });
   const [, setAttentionContextVersion] = useState(0);
   const codeSourceReadRef = useRef<SourceReadScope>(createSourceReadScope(attentionGeneration));
   if (codeSourceReadRef.current.generationKey !== attentionGeneration) {
@@ -657,6 +667,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const codeAttention = useCodeAttention({
     api, ownerId: isOwnerRole ? userId : null, authGeneration, open: codeInboxOpen,
     contextKey: attentionGeneration,
+    ownershipKey: attentionOwnershipKey,
     attentionContext: {
       sid: attentionContext.sid ?? undefined,
       dataEpoch: attentionContext.dataEpoch ?? undefined,

@@ -9,12 +9,13 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ErrorCode, type CodeAttentionEventDto, type CodeAttentionGroupDto, type CodeAttentionListDto, type UserSummary } from '@nbot/shared';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
-import { useCodeAttention } from '../src/hooks/useCodeAttention';
+import { buildAttentionOwnershipKey, parseAttentionOwnershipKey, useCodeAttention } from '../src/hooks/useCodeAttention';
 import {
   NBotApiClient,
   adoptPermissionGeneration,
   getApiBaseGeneration,
   getApiBaseUrl,
+  setApiBaseUrl,
   type CredentialOwnership,
 } from '../src/lib/api';
 import {
@@ -937,6 +938,11 @@ function AttentionHarness({ onExpose }: { onExpose: (value: Exposed) => void }) 
     serviceGeneration: auth.serviceGeneration, sid: sid ?? null, dataEpoch: dataEpoch ?? null,
     permissionGeneration: permissionGeneration ?? null,
   });
+  const ownershipKey = buildAttentionOwnershipKey({
+    apiBase: auth.apiBase, serviceGeneration: auth.serviceGeneration, loginInstanceId: auth.loginInstanceId,
+    authGeneration: auth.authGeneration, userId: auth.user?.id, role: auth.user?.role,
+    sid, dataEpoch,
+  });
   const onObserve = useCallback((meta: AttentionContextMetadata) => {
     setObserved((prev) => {
       const base = prev.key === tokenKey ? prev.meta : {};
@@ -955,6 +961,7 @@ function AttentionHarness({ onExpose }: { onExpose: (value: Exposed) => void }) 
     authGeneration: auth.authGeneration,
     open,
     contextKey,
+    ownershipKey,
     attentionContext,
     onObserveAttentionContext: onObserve,
     subscribeWs: auth.subscribeWs,
@@ -1306,7 +1313,11 @@ it('race 5: permissionGeneration change during refresh aborts the old request an
   backend.releaseRefresh();
   await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(socketsBeforeRelease));
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
-  await settleHarness();
+  await waitFor(() => expect(screen.getByTestId('loading')).toHaveTextContent('0'));
+  // 原写在途遇权限代推进：保守保留未确认阻挡，旧写不补送也不重写，须按新代显式核对后才可解除。
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(h.exposed.attention.unknownWrite).toMatchObject({ id, action: 'ignore' });
   expect(backend.refreshCalls).toBeGreaterThanOrEqual(baseRefresh);
   expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
     && item.method === 'PATCH')).toHaveLength(1);
@@ -1328,6 +1339,7 @@ it('race 5: permissionGeneration change during refresh aborts the old request an
   expect(backend.refreshCalls).toBe(refreshBeforeStale);
   expect(backend.requests.filter((item) => item.path === '/api/v1/code/attention/events'
     && item.method === 'PATCH')).toHaveLength(1);
+  expect(screen.getByTestId('busy').textContent).toBe(id);
   expectNoAutoAttentionWrites(backend);
 });
 
@@ -2119,3 +2131,702 @@ it('WS 4002 after HTTP refresh 200 recovers online after one timed-out IDB commi
   expect(backend.refreshCalls).toBe(refreshBefore + 1);
   expectNoAutoAttentionWrites(backend);
 }, 15000);
+
+/* ============================== 5. S25 第 26 轮：权限代迁移 / 单飞显式核对 / 异步回写保护 ============================== */
+
+function advancePermissionGeneration(backend: FakeBackend, next: string) {
+  backend.permissionGeneration = next;
+  act(() => {
+    FakeWebSocket.instances.at(-1)!.serverFrame({
+      type: 'code.attention.changed',
+      timestamp: occurredAt,
+      payload: {
+        revision: String(backend.revision), affectedIds: [], refetchAll: false,
+        dataEpoch: EP_A, permissionGeneration: next,
+      },
+    });
+  });
+}
+
+function markBackendIgnored(backend: FakeBackend, id: string) {
+  const index = backend.pending.findIndex((item) => item.id === id);
+  if (index >= 0) {
+    const [item] = backend.pending.splice(index, 1);
+    backend.ignored.push({ ...item!, ignoredAt: occurredAt });
+    backend.revision += 1n;
+  }
+}
+
+it('r26 red/green BIZ-36: unknownBeforeSend stays blocked after permissionGeneration advance and explicit new-gen check keeps it unconfirmed', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+
+  advancePermissionGeneration(backend, '1000002');
+  await waitFor(() => expect(screen.getByTestId('permission-generation')).toHaveTextContent('1000002'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 130)); });
+  const operationId = (h.exposed.attention.unknownWrite as unknown as { operationId?: string })?.operationId;
+  expect(operationId).toBeTruthy();
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect((h.exposed.attention.unknownWrite as unknown as { operationId?: string })?.operationId).toBe(operationId);
+  expect(patchCalls).toBe(1);
+  expect(backend.ignored).toHaveLength(0);
+
+  vi.mocked(globalThis.fetch).mockImplementation(originalFetch);
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 220)); });
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 red/green BIZ-36: in-flight write stays blocked across permissionGeneration advance and explicit new-gen check confirms once', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  let releaseWrite!: () => void;
+  const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      const response = await originalFetch(input, init);
+      await writeGate;
+      return response;
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(patchCalls).toBe(1));
+  expect(backend.ignored.find((item) => item.id === id)?.ignoredAt).toBe(occurredAt);
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+
+  advancePermissionGeneration(backend, '1000002');
+  await waitFor(() => expect(screen.getByTestId('permission-generation')).toHaveTextContent('1000002'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 130)); });
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(h.exposed.attention.unknownWrite).toMatchObject({ id, action: 'ignore' });
+
+  releaseWrite();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(patchCalls).toBe(1);
+
+  vi.mocked(globalThis.fetch).mockImplementation(originalFetch);
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步'), { timeout: 5000 });
+  await settleHarness();
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 red/green BIZ-36: auto verification pending across permissionGeneration advance stays blocked and old result cannot close new scope', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+  await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  let verificationReads = 0;
+  let releaseVerification!: () => void;
+  const verificationGate = new Promise<void>((resolve) => { releaseVerification = resolve; });
+  let verificationStarted!: () => void;
+  const verificationStartedPromise = new Promise<void>((resolve) => { verificationStarted = resolve; });
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      await originalFetch(input, init);
+      throw new TypeError('receipt lost after commit');
+    }
+    if (method === 'GET' && url.pathname === '/api/v1/code/attention') {
+      verificationReads += 1;
+      if (verificationReads === 1) {
+        verificationStarted();
+        const response = await originalFetch(input, init);
+        await verificationGate;
+        return response;
+      }
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await verificationStartedPromise;
+  expect(patchCalls).toBe(1);
+  expect(backend.ignored.find((item) => item.id === id)?.ignoredAt).toBe(occurredAt);
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+
+  advancePermissionGeneration(backend, '1000002');
+  await waitFor(() => expect(screen.getByTestId('permission-generation')).toHaveTextContent('1000002'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 130)); });
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(h.exposed.attention.unknownWrite).toMatchObject({ id, action: 'ignore' });
+
+  releaseVerification();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(patchCalls).toBe(1);
+
+  vi.mocked(globalThis.fetch).mockImplementation(originalFetch);
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步'), { timeout: 5000 });
+  await settleHarness();
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 red/green ENG-43: overlapping explicit verification single-flights and late earlier result/refreshView cannot revive busy', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  expect(patchCalls).toBe(1);
+  // 模拟原写后来已生效：第二次显式核对会看到真实 ignored 状态。
+  markBackendIgnored(backend, id);
+
+  let verificationListCalls = 0;
+  let countsCalls = 0;
+  let releaseFirstRefreshView!: () => void;
+  const firstRefreshViewGate = new Promise<void>((resolve) => { releaseFirstRefreshView = resolve; });
+  const staleEmptyList = (_url: URL) => new Response(JSON.stringify({
+    ok: true,
+    data: {
+      revision: String(backend.revision), quiet: false, counts: backend.counts(),
+      pending: [], recent: [], ignored: [], nextCursor: null,
+    },
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.pathname === '/api/v1/code/attention') {
+      verificationListCalls += 1;
+      // 第一轮核对取到旧视图（未含已提交事实），后面的第二轮核对读取真实权威数据。
+      if (verificationListCalls <= 3) return staleEmptyList(url);
+      return originalFetch(input, init);
+    }
+    if (method === 'GET' && url.pathname === '/api/v1/code/attention/counts') {
+      countsCalls += 1;
+      if (countsCalls === 1) await firstRefreshViewGate;
+      return originalFetch(input, init);
+    }
+    return originalFetch(input, init);
+  });
+
+  // 第一轮显式核对：授权 GET 返回未确认，进入 refreshView 并被挂起。
+  const firstRefresh = h.exposed.attention.refresh();
+  await waitFor(() => expect(verificationListCalls).toBeGreaterThanOrEqual(3));
+  await waitFor(() => expect(countsCalls).toBe(1));
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+
+  // 第二轮显式核对在第一次 refreshView 尚未返回时确认生效并解除阻挡。
+  const secondRefresh = h.exposed.attention.refresh();
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步'), { timeout: 5000 });
+  await waitFor(() => expect(screen.getByTestId('busy').textContent).toBe(''));
+  await secondRefresh;
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+
+  // 释放迟到的第一次 refreshView：不得二次发布旧 retained 状态或复活 busy。
+  releaseFirstRefreshView();
+  await firstRefresh;
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步');
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 ownership key requires all eight stable fields and rejects malformed keys', () => {
+  const complete = {
+    apiBase: '', serviceGeneration: 0, loginInstanceId: 'login-1', authGeneration: 1,
+    userId: owner.id, role: 'owner', sid: SID_A, dataEpoch: EP_A,
+  };
+  const key = buildAttentionOwnershipKey(complete);
+  expect(key).toBeTruthy();
+  expect(JSON.parse(key!)).toEqual(['', 0, 'login-1', 1, owner.id, 'owner', SID_A, EP_A]);
+  expect(parseAttentionOwnershipKey(key)).toEqual(complete);
+  expect(buildAttentionOwnershipKey({ ...complete, apiBase: undefined })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, serviceGeneration: undefined })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, loginInstanceId: undefined })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, authGeneration: undefined })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, userId: undefined })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, role: undefined })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, sid: undefined })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, dataEpoch: undefined })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, role: 'admin' })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, sid: '   ' })).toBeNull();
+  expect(buildAttentionOwnershipKey({ ...complete, serviceGeneration: -1 })).toBeNull();
+  expect(parseAttentionOwnershipKey('')).toBeNull();
+  expect(parseAttentionOwnershipKey('not-json')).toBeNull();
+  expect(parseAttentionOwnershipKey(JSON.stringify(['', 0, 'login-1', 1, owner.id, 'owner', SID_A]))).toBeNull();
+  expect(parseAttentionOwnershipKey(JSON.stringify(['', 0, 'login-1', 1, owner.id, 'owner', SID_A, EP_A, '1000001']))).toBeNull();
+});
+
+it('r26 BIZ-36: explicit new-generation check keeps blocked when target is absent/archived (not effective evidence)', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  advancePermissionGeneration(backend, '1000002');
+  await waitFor(() => expect(screen.getByTestId('permission-generation')).toHaveTextContent('1000002'));
+  const opId = h.exposed.attention.unknownWrite?.operationId;
+  expect(opId).toBeTruthy();
+  // 目标因归档/不可见从列表缺席：缺席不是生效证据，必须继续阻挡并提示无法确认。
+  backend.pending = backend.pending.filter((item) => item.id !== id);
+  vi.mocked(globalThis.fetch).mockImplementation(originalFetch);
+  const before = backend.requests.length;
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(backend.requests.slice(before).some((item) => item.method === 'GET' &&
+    item.path === '/api/v1/code/attention')).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 160)); });
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(h.exposed.attention.unknownWrite?.operationId).toBe(opId);
+  expect(h.exposed.attention.denied).toBe(false);
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 BIZ-36: overall 403 during explicit verification goes through handleFailure and clears unconfirmed state', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  advancePermissionGeneration(backend, '1000002');
+  await waitFor(() => expect(screen.getByTestId('permission-generation')).toHaveTextContent('1000002'));
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.pathname === '/api/v1/code/attention') {
+      return new Response(JSON.stringify({ ok: false, error: {
+        code: 'FORBIDDEN', message: 'forbidden', userMessage: '无权查看收件箱',
+      } }), { status: 403, headers: { 'content-type': 'application/json' } });
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(h.exposed.attention.denied).toBe(true));
+  await settleHarness();
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(screen.getByTestId('error').textContent).not.toContain('操作结果未确认');
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 BIZ-36: higher permissionGeneration in verification GET migrates first and discards old-generation result', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  const opId = h.exposed.attention.unknownWrite?.operationId;
+  markBackendIgnored(backend, id);
+  // 服务端权限代已推进但 WS 帧尚未到页：显式核对 GET 带回更高代，必须先迁移并丢弃该次旧代结果。
+  backend.permissionGeneration = '1000002';
+  vi.mocked(globalThis.fetch).mockImplementation(originalFetch);
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(screen.getByTestId('permission-generation')).toHaveTextContent('1000002'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 160)); });
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(h.exposed.attention.unknownWrite?.operationId).toBe(opId);
+  expect(patchCalls).toBe(1);
+
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步'), { timeout: 5000 });
+  await settleHarness();
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 ENG-43: overlapping explicit verifications share one single-flight authoritative GET group', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  let patchCalls = 0;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      patchCalls += 1;
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  markBackendIgnored(backend, id);
+
+  let listCalls = 0;
+  let releaseFirst!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.pathname === '/api/v1/code/attention') {
+      listCalls += 1;
+      if (listCalls === 1) {
+        const response = await originalFetch(input, init);
+        await gate;
+        return response;
+      }
+    }
+    return originalFetch(input, init);
+  });
+  const firstRefresh = h.exposed.attention.refresh();
+  await waitFor(() => expect(listCalls).toBe(1));
+  const secondRefresh = h.exposed.attention.refresh();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+  // 重叠调用共用同一 Promise：第一次权威 GET 仍被挂起时，不得再发第二组核对 GET。
+  expect(listCalls).toBe(1);
+  releaseFirst();
+  await Promise.all([firstRefresh, secondRefresh]);
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步'), { timeout: 5000 });
+  await settleHarness();
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(patchCalls).toBe(1);
+  expectNoAutoAttentionWrites(backend);
+});
+
+async function createUnknownQuiet(backend: FakeBackend, h: Awaited<ReturnType<typeof renderAuthHarness>>) {
+  const originalFetch = backend.fetch;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/preferences') {
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  await act(async () => { await h.exposed.attention.update({ quiet: true }); });
+  await waitFor(() => expect(h.exposed.attention.unknownWrite).toMatchObject({
+    id: 'quiet', action: 'quiet', expectedState: { quiet: true },
+  }));
+  expect(screen.getByTestId('busy').textContent).toBe('quiet');
+  vi.mocked(globalThis.fetch).mockImplementation(originalFetch);
+  return originalFetch;
+}
+
+it('r26 quiet: authoritative counts.quiet matching confirms and clears busy', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  await createUnknownQuiet(backend, h);
+  backend.quiet = true;
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步'), { timeout: 5000 });
+  await settleHarness();
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 quiet: authoritative counts.quiet mismatch keeps unconfirmed busy without rewrite', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  await createUnknownQuiet(backend, h);
+  const opId = h.exposed.attention.unknownWrite?.operationId;
+  backend.quiet = false;
+  const before = backend.requests.length;
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(backend.requests.slice(before).some((item) => item.method === 'GET' &&
+    item.path === '/api/v1/code/attention/counts')).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 160)); });
+  expect(screen.getByTestId('busy').textContent).toBe('quiet');
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(h.exposed.attention.unknownWrite?.operationId).toBe(opId);
+  // 初次写已在发送前被拦截；恢复真实 fetch 后若发生自动重写会落入 backend.requests，因此应为 0。
+  expect(backend.requests.filter((item) => item.method === 'PATCH' &&
+    item.path === '/api/v1/code/attention/preferences')).toHaveLength(0);
+  expect(backend.quiet).toBe(false);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 quiet: authoritative counts read failure keeps unconfirmed busy', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  const originalFetch = await createUnknownQuiet(backend, h);
+  const opId = h.exposed.attention.unknownWrite?.operationId;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? 'GET').toUpperCase() === 'GET' && url.pathname === '/api/v1/code/attention/counts') {
+      throw new TypeError('counts offline');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+  expect(screen.getByTestId('busy').textContent).toBe('quiet');
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(h.exposed.attention.unknownWrite?.operationId).toBe(opId);
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 quiet: higher permissionGeneration in counts response migrates first and cannot confirm under old generation', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+  await settleHarness();
+  const originalFetch = await createUnknownQuiet(backend, h);
+  const opId = h.exposed.attention.unknownWrite?.operationId;
+  backend.quiet = true;
+  backend.permissionGeneration = '1000002';
+  vi.mocked(globalThis.fetch).mockImplementation(originalFetch);
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(screen.getByTestId('permission-generation')).toHaveTextContent('1000002'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 160)); });
+  expect(screen.getByTestId('busy').textContent).toBe('quiet');
+  expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对');
+  expect(h.exposed.attention.unknownWrite?.operationId).toBe(opId);
+  fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果已确认，页面已同步'), { timeout: 5000 });
+  await settleHarness();
+  expect(screen.getByTestId('busy').textContent).toBe('');
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expectNoAutoAttentionWrites(backend);
+});
+
+async function startUnknownIgnoreForOwnershipChange(backend: FakeBackend, _h: Awaited<ReturnType<typeof renderAuthHarness>>) {
+  const id = backend.pending[0]!.id;
+  const originalFetch = backend.fetch;
+  vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), 'http://localhost');
+    if ((init?.method ?? '').toUpperCase() === 'PATCH' && url.pathname === '/api/v1/code/attention/events') {
+      throw new TypeError('network down before send');
+    }
+    return originalFetch(input, init);
+  });
+  fireEvent.click(screen.getByRole('button', { name: `ignore-${id}` }));
+  await waitFor(() => expect(screen.getByTestId('error')).toHaveTextContent('操作结果未确认，请先刷新核对'));
+  expect(screen.getByTestId('busy').textContent).toBe(id);
+  vi.mocked(globalThis.fetch).mockImplementation(originalFetch);
+  return id;
+}
+
+it('r26 ownership: account switch clears unconfirmed state with zero old write or leak', async () => {
+  const backend = new FakeBackend();
+  backend.sidUsers.set(SID_B, otherOwner);
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  const id = await startUnknownIgnoreForOwnershipChange(backend, h);
+  const tokenB = makeToken(SID_B, EP_B, otherOwner, 'r26-account-b');
+  backend.addValidToken(tokenB);
+  await act(async () => {
+    const ok = await h.exposed.auth.setSession({
+      kind: 'login', auth: { user: otherOwner, accessToken: tokenB, refreshToken: 'refresh-b-123456' },
+      origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+    });
+    expect(ok).toBe(true);
+  });
+  await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent(otherOwner.id));
+  await waitFor(() => expect(screen.getByTestId('busy').textContent).toBe(''));
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(screen.getByTestId('error').textContent).not.toContain('操作结果未确认');
+  expect(backend.ignored.find((item) => item.id === id)).toBeUndefined();
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 ownership: logout clears unconfirmed state immediately', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  await startUnknownIgnoreForOwnershipChange(backend, h);
+  act(() => { h.exposed.auth.logout(); });
+  await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent('none'));
+  await waitFor(() => expect(screen.getByTestId('busy').textContent).toBe(''));
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(screen.getByTestId('error').textContent).not.toContain('操作结果未确认');
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 ownership: same-account new login clears unconfirmed state and does not inherit old operation', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  await startUnknownIgnoreForOwnershipChange(backend, h);
+  const tokenB = makeToken(SID_B, EP_B, owner, 'r26-relogin-b');
+  backend.addValidToken(tokenB);
+  await act(async () => {
+    const ok = await h.exposed.auth.setSession({
+      kind: 'login', auth: { user: owner, accessToken: tokenB, refreshToken: 'refresh-relogin-123456' },
+      origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+    });
+    expect(ok).toBe(true);
+  });
+  await waitFor(() => expect(screen.getByTestId('token')).toHaveTextContent(tokenB));
+  await waitFor(() => expect(screen.getByTestId('busy').textContent).toBe(''));
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(screen.getByTestId('error').textContent).not.toContain('操作结果未确认');
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 ownership: server switch clears unconfirmed state and old scope', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  await startUnknownIgnoreForOwnershipChange(backend, h);
+  try {
+    act(() => { setApiBaseUrl('http://127.0.0.1:5999'); });
+    await waitFor(() => expect(screen.getByTestId('user')).toHaveTextContent('none'));
+    await waitFor(() => expect(screen.getByTestId('busy').textContent).toBe(''));
+    expect(h.exposed.attention.unknownWrite).toBeNull();
+    expect(screen.getByTestId('error').textContent).not.toContain('操作结果未确认');
+  } finally {
+    h.view.unmount();
+    setApiBaseUrl('');
+  }
+});
+
+it('r26 ownership: role change clears unconfirmed state and never inherits', async () => {
+  const backend = new FakeBackend();
+  const h = await renderAuthHarness(backend);
+  await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+  await settleHarness();
+  await startUnknownIgnoreForOwnershipChange(backend, h);
+  const familyOwner = { ...owner, role: 'family' as const };
+  const tokenB = makeToken(SID_B, EP_A, familyOwner, 'r26-role-family');
+  backend.addValidToken(tokenB);
+  await act(async () => {
+    const ok = await h.exposed.auth.setSession({
+      kind: 'login', auth: { user: familyOwner, accessToken: tokenB, refreshToken: 'refresh-family-123456' },
+      origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+    });
+    expect(ok).toBe(true);
+  });
+  await waitFor(() => expect(screen.getByTestId('token')).toHaveTextContent(tokenB));
+  await waitFor(() => expect(screen.getByTestId('busy').textContent).toBe(''));
+  expect(h.exposed.attention.unknownWrite).toBeNull();
+  expect(screen.getByTestId('error').textContent).not.toContain('操作结果未确认');
+  expectNoAutoAttentionWrites(backend);
+});
+
+it('r26 ownership: sid and dataEpoch changes clear unconfirmed state without inheriting', async () => {
+  for (const change of [
+    { name: 'sid', payload: { userId: owner.id, role: owner.role, sid: SID_B, dataEpoch: EP_A, permissionGeneration: '1000001' } },
+    { name: 'dataEpoch', payload: { userId: owner.id, role: owner.role, sid: SID_A, dataEpoch: EP_B, permissionGeneration: '1000001' } },
+  ]) {
+    const backend = new FakeBackend();
+    const h = await renderAuthHarness(backend);
+    await waitFor(() => expect(screen.getByTestId('counts')).toHaveTextContent('3'));
+    await waitFor(() => expect(FakeWebSocket.instances.at(-1)!.authFrames).toHaveLength(1));
+    await settleHarness();
+    await startUnknownIgnoreForOwnershipChange(backend, h);
+    if (change.name === 'dataEpoch') backend.dataEpoch = EP_B;
+    act(() => {
+      FakeWebSocket.instances.at(-1)!.serverFrame({
+        type: 'ws.connected', timestamp: occurredAt, payload: change.payload,
+      });
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 140)); });
+    await waitFor(() => expect(screen.getByTestId('busy').textContent).toBe(''));
+    expect(h.exposed.attention.unknownWrite).toBeNull();
+    expect(screen.getByTestId('error').textContent).not.toContain('操作结果未确认');
+    expectNoAutoAttentionWrites(backend);
+    h.view.unmount();
+  }
+});

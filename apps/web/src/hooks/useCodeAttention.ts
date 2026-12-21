@@ -1,7 +1,7 @@
 /** 主人收件箱与同账号设备对账。所有页面、标读和写入都绑定当前账号及服务器版本。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ErrorCode, type CodeAttentionEventDto, type CodeAttentionGroupDto, type CodeAttentionListDto } from '@nbot/shared';
-import { ApiClientError, getApiBaseUrl, isCanonicalPermissionGeneration, type CodeAttentionSummary, type NBotApiClient } from '../lib/api';
+import { ApiClientError, adoptPermissionGeneration, getApiBaseUrl, isCanonicalPermissionGeneration, type CodeAttentionSummary, type NBotApiClient } from '../lib/api';
 import type { NotificationAttentionSnapshot } from '../lib/nativeBridge';
 import { readCodeAttentionChange, type WsListener, type WsStateListener } from '../lib/wsClient';
 import type { AttentionContextMetadata } from '../lib/wsClient';
@@ -29,6 +29,8 @@ type UnknownWriteAction = 'read' | 'ignore' | 'unignore' | 'quiet';
 /** 未知写回执保存原事项、动作、原请求归属与预期终态，仅显式核对入口可据此解除阻挡。 */
 export type AttentionUnknownWrite = Readonly<{
   id: string;
+  /** 全局单调不变的操作标识；跨权限代只按原 operationId 延续同一未确认意图。 */
+  operationId: string;
   action: UnknownWriteAction;
   origin: RequestIdentity;
   expectedState: Readonly<{ readAt?: true; ignoredAt?: boolean; quiet?: boolean }>;
@@ -36,6 +38,93 @@ export type AttentionUnknownWrite = Readonly<{
   permissionGeneration: string | null;
   message: string;
 }>;
+
+/** 稳定归属键的完整 8 字段；缺任一字段或任一变化都不得继承未确认写。 */
+export type AttentionOwnershipParts = Readonly<{
+  apiBase: string | null | undefined;
+  serviceGeneration: number | null | undefined;
+  loginInstanceId: string | null | undefined;
+  authGeneration: number | null | undefined;
+  userId: string | null | undefined;
+  role: string | null | undefined;
+  sid: string | null | undefined;
+  dataEpoch: string | null | undefined;
+}>;
+
+type AttentionOwnership = Readonly<{
+  apiBase: string;
+  serviceGeneration: number;
+  loginInstanceId: string;
+  authGeneration: number;
+  userId: string;
+  role: 'owner' | 'family';
+  sid: string;
+  dataEpoch: string;
+}>;
+
+function normalizeAttentionOwnership(parts: AttentionOwnershipParts): AttentionOwnership | null {
+  const { apiBase, serviceGeneration, loginInstanceId, authGeneration, userId, role, sid, dataEpoch } = parts;
+  if (typeof apiBase !== 'string') return null;
+  if (typeof serviceGeneration !== 'number' || !Number.isInteger(serviceGeneration) || serviceGeneration < 0) return null;
+  if (typeof loginInstanceId !== 'string' || !loginInstanceId.trim()) return null;
+  if (typeof authGeneration !== 'number' || !Number.isInteger(authGeneration) || authGeneration < 0) return null;
+  if (typeof userId !== 'string' || !userId.trim()) return null;
+  if (role !== 'owner' && role !== 'family') return null;
+  if (typeof sid !== 'string' || !sid.trim()) return null;
+  if (typeof dataEpoch !== 'string' || !dataEpoch.trim()) return null;
+  return { apiBase, serviceGeneration, loginInstanceId, authGeneration, userId, role, sid, dataEpoch };
+}
+
+export function buildAttentionOwnershipKey(parts: AttentionOwnershipParts): string | null {
+  const identity = normalizeAttentionOwnership(parts);
+  if (!identity) return null;
+  return JSON.stringify([
+    identity.apiBase, identity.serviceGeneration, identity.loginInstanceId, identity.authGeneration,
+    identity.userId, identity.role, identity.sid, identity.dataEpoch,
+  ]);
+}
+
+export function parseAttentionOwnershipKey(key: string | null | undefined): AttentionOwnership | null {
+  if (typeof key !== 'string' || !key) return null;
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (!Array.isArray(parsed) || parsed.length !== 8) return null;
+    const [apiBase, serviceGeneration, loginInstanceId, authGeneration, userId, role, sid, dataEpoch] = parsed;
+    const identity = normalizeAttentionOwnership({
+      apiBase: typeof apiBase === 'string' ? apiBase : undefined,
+      serviceGeneration: typeof serviceGeneration === 'number' ? serviceGeneration : undefined,
+      loginInstanceId: typeof loginInstanceId === 'string' ? loginInstanceId : undefined,
+      authGeneration: typeof authGeneration === 'number' ? authGeneration : undefined,
+      userId: typeof userId === 'string' ? userId : undefined,
+      role: typeof role === 'string' ? role : undefined,
+      sid: typeof sid === 'string' ? sid : undefined,
+      dataEpoch: typeof dataEpoch === 'string' ? dataEpoch : undefined,
+    });
+    if (!identity) return null;
+    const canonical = buildAttentionOwnershipKey(identity);
+    return canonical === key ? identity : null;
+  } catch {
+    return null;
+  }
+}
+
+type VerificationOutcome = 'effective' | 'not_effective' | 'unknown';
+type VerificationRecord = {
+  operationId: string;
+  promise: Promise<VerificationOutcome>;
+  completion: Promise<void> | null;
+};
+type PendingOperationRecord = Readonly<{
+  intent: AttentionUnknownWrite;
+  scopeKey: string;
+  ownershipKey: string | null;
+  permissionGeneration: string | null;
+  phase: 'inflight' | 'unconfirmed';
+}>;
+let attentionOperationSequence = 0;
+const nextOperationId = () => `attention-op-${++attentionOperationSequence}`;
+const busyLabelForUnknown = (unknown: AttentionUnknownWrite) => unknown.action === 'quiet' ? 'quiet' : unknown.id;
+
 type Snapshot = {
   summary: CodeAttentionSummary | null;
   pages: SectionPages | null;
@@ -118,10 +207,22 @@ function compareAttentionContext(
   return 'none';
 }
 
-function createScope(contextKey: string, dataEpoch: string | null = null) {
-  return { contextKey, snapshot: emptySnapshot, controller: new AbortController(), revision: 0n, request: 0, open: false,
+function createScope(
+  contextKey: string,
+  dataEpoch: string | null = null,
+  ownershipKey: string | null = null,
+  permissionGeneration: string | null = null,
+  ownerId: string | null = null,
+  authGeneration = 0,
+  api: NBotApiClient,
+) {
+  return {
+    contextKey, ownershipKey, permissionGeneration, ownerId, authGeneration, api,
+    snapshot: emptySnapshot, controller: new AbortController(), revision: 0n, request: 0, open: false,
     dataEpoch, readWarning: null as string | null, visitSequence: 0, visit: null as AttentionVisit | null,
-    activatedVisit: null as number | null };
+    activatedVisit: null as number | null, activeWrite: null as AttentionUnknownWrite | null,
+    verification: null as VerificationRecord | null, contextChangePending: false,
+  };
 }
 
 interface Options {
@@ -131,6 +232,8 @@ interface Options {
   open: boolean;
   /** 服务地址/账号/登录代/权限代/数据代共同形成的换代键；变化时同步清请求、列表和访问。 */
   contextKey?: string;
+  /** 独立稳定归属键（apiBase/serviceGeneration/loginInstanceId/authGeneration/user.id/role/sid/dataEpoch）；缺任一项禁止继承。 */
+  ownershipKey?: string | null;
   attentionContext?: AttentionContextMetadata;
   /** 显式协议模式：new 时缺任一写材料都阻断且绝不回退旧端点；未传才按已证新版身份推断。 */
   protocolMode?: 'new' | 'legacy';
@@ -141,24 +244,76 @@ interface Options {
   onSessionUnavailable: (sessionId: string) => void;
 }
 
-export function useCodeAttention({ api, ownerId, authGeneration, open, contextKey, attentionContext, protocolMode,
-  onObserveAttentionContext, subscribeWs, subscribeWsState, onDenied, onSessionUnavailable }: Options) {
+export function useCodeAttention({ api, ownerId, authGeneration, open, contextKey, ownershipKey, attentionContext,
+  protocolMode, onObserveAttentionContext, subscribeWs, subscribeWsState, onDenied, onSessionUnavailable }: Options) {
   const scopeKey = contextKey ?? `${ownerId ?? ''}:${authGeneration}`;
+  const parsedOwnership = parseAttentionOwnershipKey(ownershipKey);
+  const validOwnershipKey = parsedOwnership && ownerId && parsedOwnership.userId === ownerId &&
+    parsedOwnership.role === 'owner' && parsedOwnership.authGeneration === authGeneration
+    ? ownershipKey ?? null : null;
   const scope = useMemo(
-    () => ({ ...createScope(scopeKey, attentionContext?.dataEpoch ?? null), api }),
-    [api, scopeKey, attentionContext?.dataEpoch]
+    () => createScope(scopeKey, attentionContext?.dataEpoch ?? null, validOwnershipKey,
+      attentionContext?.permissionGeneration ?? null, ownerId, authGeneration, api),
+    [api, scopeKey, attentionContext?.dataEpoch, attentionContext?.permissionGeneration,
+      validOwnershipKey, ownerId, authGeneration]
   );
   const scopeRef = useRef(scope);
-  scopeRef.current = scope;
   const contextRef = useRef(attentionContext);
   contextRef.current = attentionContext;
+  const pendingOperationRef = useRef<PendingOperationRecord | null>(null);
+  if (scopeRef.current !== scope) {
+    const previousScope = scopeRef.current;
+    const pending = pendingOperationRef.current;
+    const oldPermission = previousScope.permissionGeneration;
+    const nextPermission = scope.permissionGeneration;
+    const canMigrate = Boolean(
+      pending && validOwnershipKey && parsedOwnership &&
+      previousScope.ownershipKey === validOwnershipKey && previousScope.api === api &&
+      previousScope.ownerId === ownerId && previousScope.authGeneration === authGeneration &&
+      previousScope.contextKey !== scope.contextKey &&
+      pending.scopeKey === previousScope.contextKey && pending.ownershipKey === validOwnershipKey &&
+      pending.permissionGeneration === oldPermission &&
+      isCanonicalPermissionGeneration(oldPermission) && isCanonicalPermissionGeneration(nextPermission) &&
+      adoptPermissionGeneration(oldPermission, nextPermission) === nextPermission
+    );
+    if (canMigrate && pending) {
+      // 仅 permissionGeneration 规范单调递增时，把唯一待确认/在途意图转为新作用域的未确认阻挡；列表/水位/权限不继承。
+      const migrated: AttentionUnknownWrite = { ...pending.intent, message: unconfirmedWriteMessage };
+      scope.snapshot = {
+        ...emptySnapshot, unknownWrite: migrated, busy: busyLabelForUnknown(migrated), error: unconfirmedWriteMessage,
+      };
+      scope.activeWrite = null;
+      pendingOperationRef.current = {
+        ...pending, intent: migrated, scopeKey, ownershipKey: validOwnershipKey,
+        permissionGeneration: nextPermission, phase: 'unconfirmed',
+      };
+    } else {
+      // 换号、退出、失权、切服、同号新登录、角色/sid/dataEpoch 变化或权限代非规范/非递增：彻底清退旧状态。
+      pendingOperationRef.current = null;
+    }
+    const previousVisit = previousScope.visit;
+    previousScope.activeWrite = null;
+    previousScope.verification = null;
+    previousScope.contextChangePending = false;
+    previousScope.visit = null;
+    previousScope.readWarning = null;
+    previousScope.snapshot = {
+      ...previousScope.snapshot, summary: null, pages: null, groups: {}, busy: null,
+      unknownWrite: null, error: null, loading: false, visitWarning: null,
+    };
+    if (!previousScope.controller.signal.aborted) previousScope.controller.abort();
+    if (previousVisit && !previousVisit.controller.signal.aborted) previousVisit.controller.abort();
+    scopeRef.current = scope;
+  } else {
+    scopeRef.current = scope;
+  }
   // 显式新版模式优先；未传时仅当 sid/dataEpoch/permissionGeneration 三项全无才保留旧兼容夹具分支。
   const newProtocol = protocolMode === 'new' || (protocolMode !== 'legacy' && Boolean(
     attentionContext?.sid || attentionContext?.dataEpoch || attentionContext?.permissionGeneration ||
     scope.dataEpoch || contextRef.current?.sid || contextRef.current?.dataEpoch || contextRef.current?.permissionGeneration
   ));
   const [rendered, setRendered] = useState({ scope, snapshot: emptySnapshot });
-  const snapshot = rendered.scope === scope ? rendered.snapshot : emptySnapshot;
+  const snapshot = rendered.scope === scope ? rendered.snapshot : scope.snapshot;
 
   /** 响应携带新上下文时交给上层换代；旧代响应或同批不一致响应直接丢弃。 */
   const responseChangedContext = useCallback((responses: unknown[]): boolean => {
@@ -176,7 +331,10 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     const comparison = compareAttentionContext(meta, contextRef.current, 'response');
     if (comparison === 'stale') return true;
     if (comparison === 'changed') {
-      if (onObserveAttentionContext) onObserveAttentionContext(meta, 'response');
+      if (onObserveAttentionContext) {
+        scope.contextChangePending = true;
+        onObserveAttentionContext(meta, 'response');
+      }
       return Boolean(onObserveAttentionContext);
     }
     // 当前呈现快照已证的原数据代：忽略/撤销从这里冻结并随请求及续期补送保持原值。
@@ -192,6 +350,9 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
   const handleFailure = useCallback((error: unknown, text: string | null) => {
     if (error instanceof ApiClientError && error.status === 403) {
       // 清空快照并取消所有本账号在途请求，避免迟到响应恢复主人数据。
+      if (pendingOperationRef.current?.scopeKey === scope.contextKey) pendingOperationRef.current = null;
+      scope.activeWrite = null;
+      scope.verification = null;
       scope.controller.abort();
       scope.visit?.controller.abort();
       onDenied();
@@ -261,7 +422,11 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     const controller = new AbortController();
     scope.controller = controller;
     scope.revision = 0n;
-    publish(emptySnapshot);
+    const retainedUnknown = scope.snapshot.unknownWrite;
+    publish(retainedUnknown
+      ? { ...emptySnapshot, unknownWrite: retainedUnknown, busy: busyLabelForUnknown(retainedUnknown),
+          error: unconfirmedWriteMessage }
+      : emptySnapshot);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
       if (scope.controller.signal.aborted || timer !== undefined) return;
@@ -281,6 +446,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         const comparison = compareAttentionContext(meta, contextRef.current, 'frame');
         if (comparison === 'stale') return;
         if (comparison === 'changed') {
+          scope.contextChangePending = true;
           onObserveAttentionContext?.(meta, 'frame');
           return;
         }
@@ -386,10 +552,12 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     unknown: AttentionUnknownWrite,
     verificationIdentity: RequestIdentity,
     signal: AbortSignal,
-  ): Promise<'effective' | 'not_effective' | 'unknown'> => {
+    stillCurrent: () => boolean,
+  ): Promise<VerificationOutcome> => {
     const id = unknown.id;
     const action = unknown.action;
     if (action === 'quiet') return 'unknown';
+    const isForbidden = (error: unknown) => error instanceof ApiClientError && error.status === 403;
     let observed: CodeAttentionEventDto | undefined;
     let sessionId: string | undefined;
     const pages = scope.snapshot.pages;
@@ -417,12 +585,19 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       for (let guard = 0; guard < 20 && (cursor || detailPage); guard += 1) {
         if (groupBudget <= 0) return 'stop';
         groupBudget -= 1;
-        const next = await api.getCodeAttentionGroup(group.id, {
-          revision, limit: 100,
-          ...(cursor ? { cursor } : {}),
-        }, signal, verificationIdentity);
-        if (signal.aborted || !api.isRequestIdentityCurrent(verificationIdentity)) return 'stop';
+        let next: CodeAttentionGroupDto;
+        try {
+          next = await api.getCodeAttentionGroup(group.id, {
+            revision, limit: 100,
+            ...(cursor ? { cursor } : {}),
+          }, signal, verificationIdentity);
+        } catch (error) {
+          if (isForbidden(error)) throw error;
+          return 'stop';
+        }
+        if (!stillCurrent() || !api.isRequestIdentityCurrent(verificationIdentity)) return 'stop';
         if (responseChangedContext([next])) return 'stop';
+        if (!stillCurrent() || !api.isRequestIdentityCurrent(verificationIdentity)) return 'stop';
         for (const item of next.items ?? []) check(item);
         if (observed) return 'ok';
         detailPage = false;
@@ -438,13 +613,20 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         let cursor: string | undefined;
         const seen = new Set<string>();
         for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
-          const page = await api.listCodeAttention({
-            view, limit: 100,
-            ...(sessionId ? { sessionId } : {}),
-            ...(cursor ? { cursor } : {}),
-          }, signal, verificationIdentity);
-          if (signal.aborted || !api.isRequestIdentityCurrent(verificationIdentity)) return 'unknown';
+          let page: CodeAttentionListDto;
+          try {
+            page = await api.listCodeAttention({
+              view, limit: 100,
+              ...(sessionId ? { sessionId } : {}),
+              ...(cursor ? { cursor } : {}),
+            }, signal, verificationIdentity);
+          } catch (error) {
+            if (isForbidden(error)) throw error;
+            return 'unknown';
+          }
+          if (!stillCurrent() || !api.isRequestIdentityCurrent(verificationIdentity)) return 'unknown';
           if (responseChangedContext([page])) return 'unknown';
+          if (!stillCurrent() || !api.isRequestIdentityCurrent(verificationIdentity)) return 'unknown';
           for (const item of page.pending ?? []) check(item);
           for (const item of page.ignored ?? []) check(item);
           for (const group of page.recent ?? []) for (const item of group.items ?? []) check(item);
@@ -464,7 +646,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         }
         if (observed) break;
       }
-    } catch {
+    } catch (error) {
+      if (isForbidden(error)) throw error;
       return 'unknown';
     }
     if (!observed) return 'unknown';
@@ -492,18 +675,41 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     const expectedState = 'quiet' in change
       ? { quiet: change.quiet }
       : change.action === 'read' ? { readAt: true as const } : { ignoredAt: change.action === 'ignore' };
-    const pendingUnknown = (): AttentionUnknownWrite => ({
+    // 请求发送前同步登记不可变意图与全局单调 operationId；换代时据此延续阻挡，不能等回执。
+    const operationId = nextOperationId();
+    const intent: AttentionUnknownWrite = {
       id: 'quiet' in change ? 'quiet' : change.id,
+      operationId,
       action,
       origin: identity,
       expectedState,
       dataEpoch,
       permissionGeneration: canonicalPermission,
       message: unconfirmedWriteMessage,
-    });
-    const busyLabel = 'quiet' in change ? 'quiet' : change.id;
+    };
+    scope.activeWrite = intent;
+    pendingOperationRef.current = {
+      intent, scopeKey: scope.contextKey, ownershipKey: validOwnershipKey,
+      permissionGeneration: scope.permissionGeneration, phase: 'inflight',
+    };
+    const busyLabel = busyLabelForUnknown(intent);
+    const releaseActive = (opId: string) => {
+      if (scope.activeWrite?.operationId === opId) scope.activeWrite = null;
+      if (scopeRef.current === scope && pendingOperationRef.current?.intent.operationId === opId) {
+        pendingOperationRef.current = null;
+      }
+    };
+    const markUnconfirmed = (unknown: AttentionUnknownWrite): AttentionUnknownWrite => {
+      if (scope.activeWrite?.operationId === unknown.operationId) scope.activeWrite = null;
+      const retained: AttentionUnknownWrite = { ...unknown, message: unconfirmedWriteMessage };
+      if (pendingOperationRef.current?.intent.operationId === unknown.operationId) {
+        pendingOperationRef.current = { ...pendingOperationRef.current, intent: retained, phase: 'unconfirmed' };
+      }
+      return retained;
+    };
     publish({ busy: busyLabel, error: null });
     let keepBusy = false;
+    let contextTransition = false;
     try {
       const summary = 'quiet' in change
         ? await api.patchCodeAttentionPreferences(change.quiet, signal, identity)
@@ -515,53 +721,114 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
             ? await api.patchCodeAttentionEvents('read', [change.id], signal, identity, dataEpoch)
             : await api.patchCodeAttentionEvents(change.action, [change.id], signal, identity, dataEpoch);
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
-      if (responseChangedContext([summary])) return;
+      if (responseChangedContext([summary])) {
+        contextTransition = true;
+        return;
+      }
       const revision = BigInt(summary.revision);
       if (revision > scope.revision) scope.revision = revision;
       await refreshView();
+      if (scope.contextChangePending) contextTransition = true;
     } catch (error) {
       if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
       if (stale(error) || epochStale(error) || permissionStale(error) || settled(error) || missing(error)) {
         // 409 旧数据代/旧权限代结束原意图：绝不自动续期或重放，只安全重取当前授权状态。
+        releaseActive(intent.operationId);
+        publish({ busy: null });
         await refreshView();
+        if (scope.contextChangePending) contextTransition = true;
         return;
       }
       if (unknownWriteResult(error)) {
         // 写回执丢失：保留原事项/动作/归属与 busy，先只读核对；确认生效才更新，否则明确未确认且不重试。
-        const unknown = pendingUnknown();
+        const unknown = intent;
         const verificationIdentity = api.captureRequestIdentity();
-        if (!verificationIdentity || verificationIdentity.generation !== authGeneration ||
-            !api.isRequestIdentityCurrent(unknown.origin)) {
-          keepBusy = true;
-          publish({ error: unconfirmedWriteMessage, unknownWrite: unknown });
+        const permissionAtStart = contextRef.current?.permissionGeneration ?? null;
+        if (permissionAtStart !== canonicalPermission) {
+          // 自动核对开始前上下文已推进：保留已登记意图，交给换代迁移转为保守阻挡。
+          scope.contextChangePending = true;
+          contextTransition = true;
           return;
         }
-        let outcome: 'effective' | 'not_effective' | 'unknown' = 'unknown';
-        if (unknown.action === 'quiet') {
-          try {
-            const authority = await api.getCodeAttentionCounts(signal, verificationIdentity);
-            if (signal.aborted || !api.isRequestIdentityCurrent(verificationIdentity)) return;
-            outcome = authority.quiet === expectedState.quiet ? 'effective' : 'not_effective';
-          } catch {
-            outcome = 'unknown';
-          }
-        } else {
-          outcome = await verifyUnknownEventWrite(unknown, verificationIdentity, signal);
+        if (!verificationIdentity || verificationIdentity.generation !== authGeneration ||
+            !api.isRequestIdentityCurrent(unknown.origin) || !api.isRequestIdentityCurrent(identity)) {
+          keepBusy = true;
+          const retained = markUnconfirmed(unknown);
+          publish({ unknownWrite: retained, busy: busyLabel, error: unconfirmedWriteMessage });
+          return;
         }
-        if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
+        const autoStillCurrent = () => !signal.aborted && scopeRef.current === scope &&
+          api.isRequestIdentityCurrent(verificationIdentity) && api.isRequestIdentityCurrent(unknown.origin) &&
+          scope.activeWrite?.operationId === unknown.operationId &&
+          contextRef.current?.permissionGeneration === permissionAtStart;
+        let outcome: VerificationOutcome = 'unknown';
+        try {
+          if (unknown.action === 'quiet') {
+            try {
+              const authority = await api.getCodeAttentionCounts(signal, verificationIdentity);
+              if (!autoStillCurrent()) {
+                if (scopeRef.current === scope && contextRef.current?.permissionGeneration !== permissionAtStart) {
+                  scope.contextChangePending = true;
+                  contextTransition = true;
+                }
+                return;
+              }
+              if (responseChangedContext([authority])) {
+                contextTransition = true;
+                return;
+              }
+              if (!autoStillCurrent()) {
+                if (scopeRef.current === scope && contextRef.current?.permissionGeneration !== permissionAtStart) {
+                  scope.contextChangePending = true;
+                  contextTransition = true;
+                }
+                return;
+              }
+              outcome = authority.quiet === expectedState.quiet ? 'effective' : 'not_effective';
+            } catch (quietError) {
+              if (quietError instanceof ApiClientError && quietError.status === 403) throw quietError;
+              outcome = 'unknown';
+            }
+          } else {
+            outcome = await verifyUnknownEventWrite(unknown, verificationIdentity, signal, autoStillCurrent);
+          }
+        } catch (verifyError) {
+          if (verifyError instanceof ApiClientError && verifyError.status === 403) {
+            releaseActive(unknown.operationId);
+            handleFailure(verifyError, null);
+            return;
+          }
+          outcome = 'unknown';
+        }
+        if (scope.contextChangePending) {
+          contextTransition = true;
+          return;
+        }
+        if (!autoStillCurrent()) {
+          if (scopeRef.current === scope && contextRef.current?.permissionGeneration !== permissionAtStart) {
+            scope.contextChangePending = true;
+            contextTransition = true;
+          }
+          return;
+        }
         if (outcome === 'effective') {
+          releaseActive(unknown.operationId);
           publish({ unknownWrite: null, busy: null, error: confirmedWriteMessage });
           await refreshView();
-          if (scopeRef.current === scope && !signal.aborted) publish({ error: confirmedWriteMessage });
+          if (scope.contextChangePending) contextTransition = true;
           return;
         }
         keepBusy = true;
-        publish({ error: unconfirmedWriteMessage, unknownWrite: unknown });
+        const retained = markUnconfirmed(unknown);
+        publish({ unknownWrite: retained, busy: busyLabel, error: unconfirmedWriteMessage });
         return;
       }
       handleFailure(error, '未能保存收件箱设置，请重试。');
     } finally {
-      if (!keepBusy && !signal.aborted && api.isRequestIdentityCurrent(identity) && scopeRef.current === scope) {
+      if (!keepBusy && !contextTransition && !signal.aborted && api.isRequestIdentityCurrent(identity) &&
+          scopeRef.current === scope && !scope.contextChangePending &&
+          pendingOperationRef.current?.intent.operationId === intent.operationId) {
+        releaseActive(intent.operationId);
         publish({ busy: null });
       }
     }
@@ -576,38 +843,86 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     }
     const signal = scope.controller.signal;
     const identity = api.captureRequestIdentity();
+    const permissionAtStart = contextRef.current?.permissionGeneration ?? null;
     if (!ownerId || signal.aborted || scopeRef.current !== scope || !identity ||
-        identity.generation !== authGeneration || !api.isRequestIdentityCurrent(unknown.origin)) {
+        identity.generation !== authGeneration || !api.isRequestIdentityCurrent(unknown.origin) ||
+        !validOwnershipKey) {
       await refreshView();
       return;
     }
-    let outcome: 'effective' | 'not_effective' | 'unknown' = 'unknown';
-    if (unknown.action === 'quiet') {
-      try {
-        const authority = await api.getCodeAttentionCounts(signal, identity);
-        if (signal.aborted || !api.isRequestIdentityCurrent(identity)) return;
-        outcome = authority.quiet === unknown.expectedState.quiet ? 'effective' : 'not_effective';
-      } catch {
-        outcome = 'unknown';
-      }
-    } else {
-      outcome = await verifyUnknownEventWrite(unknown, identity, signal);
-    }
-    if (signal.aborted || !api.isRequestIdentityCurrent(identity) || scopeRef.current !== scope) return;
-    if (outcome === 'effective') {
-      publish({ unknownWrite: null, busy: null, error: confirmedWriteMessage });
+    const stillOwned = () => !signal.aborted && scopeRef.current === scope &&
+      api.isRequestIdentityCurrent(identity) && api.isRequestIdentityCurrent(unknown.origin) &&
+      scope.snapshot.unknownWrite?.operationId === unknown.operationId &&
+      contextRef.current?.permissionGeneration === permissionAtStart;
+    if (!stillOwned()) {
       await refreshView();
-      if (scopeRef.current === scope && !signal.aborted) publish({ error: confirmedWriteMessage });
       return;
     }
-    // 未生效或核对失败：保留原事项/归属与清晰的未确认提示，不静默解除、不自动再写。
-    const retained: AttentionUnknownWrite = { ...unknown, message: unconfirmedWriteMessage };
-    publish({ unknownWrite: retained, busy: unknown.action === 'quiet' ? 'quiet' : unknown.id, error: unconfirmedWriteMessage });
-    await refreshView();
-    if (scopeRef.current === scope && !signal.aborted) {
-      publish({ unknownWrite: retained, busy: unknown.action === 'quiet' ? 'quiet' : unknown.id, error: unconfirmedWriteMessage });
+    let record = scope.verification;
+    if (!record || record.operationId !== unknown.operationId) {
+      const operationId = unknown.operationId;
+      const promise = Promise.resolve().then(async (): Promise<VerificationOutcome> => {
+        if (!stillOwned()) return 'unknown';
+        if (unknown.action === 'quiet') {
+          try {
+            const authority = await api.getCodeAttentionCounts(signal, identity);
+            if (!stillOwned()) return 'unknown';
+            if (responseChangedContext([authority])) return 'unknown';
+            if (!stillOwned()) return 'unknown';
+            return authority.quiet === unknown.expectedState.quiet ? 'effective' : 'not_effective';
+          } catch (error) {
+            if (error instanceof ApiClientError && error.status === 403) throw error;
+            return 'unknown';
+          }
+        }
+        return verifyUnknownEventWrite(unknown, identity, signal, stillOwned);
+      });
+      record = { operationId, promise, completion: null };
+      scope.verification = record;
     }
-  }, [api, ownerId, authGeneration, scope, publish, refreshView, verifyUnknownEventWrite]);
+    const activeRecord = record;
+    let outcome: VerificationOutcome;
+    try {
+      outcome = await activeRecord.promise;
+    } catch (error) {
+      const completion = activeRecord.completion ?? (activeRecord.completion = Promise.resolve().then(() => {
+        if (error instanceof ApiClientError && error.status === 403) {
+          handleFailure(error, null);
+        } else if (stillOwned()) {
+          const retained: AttentionUnknownWrite = { ...unknown, message: unconfirmedWriteMessage };
+          publish({ unknownWrite: retained, busy: busyLabelForUnknown(unknown), error: unconfirmedWriteMessage });
+        }
+      }));
+      await completion;
+      return;
+    } finally {
+      if (scope.verification?.promise === activeRecord.promise) scope.verification = null;
+    }
+    if (!activeRecord.completion) {
+      activeRecord.completion = (async () => {
+        if (!stillOwned()) return;
+        if (outcome === 'effective') {
+          if (scope.activeWrite?.operationId === unknown.operationId) scope.activeWrite = null;
+          if (pendingOperationRef.current?.intent.operationId === unknown.operationId) pendingOperationRef.current = null;
+          publish({ unknownWrite: null, busy: null, error: confirmedWriteMessage });
+          await refreshView();
+          // 已确认并清除后不得在延迟 refreshView 返回时二次发布旧 unknownWrite/busy。
+          return;
+        }
+        // 未生效或核对失败：保留原事项/归属与清晰的未确认提示，不静默解除、不自动再写。
+        const retained: AttentionUnknownWrite = { ...unknown, message: unconfirmedWriteMessage };
+        if (scope.activeWrite?.operationId === unknown.operationId) scope.activeWrite = null;
+        if (pendingOperationRef.current?.intent.operationId === unknown.operationId) {
+          pendingOperationRef.current = { ...pendingOperationRef.current, intent: retained, phase: 'unconfirmed' };
+        }
+        publish({ unknownWrite: retained, busy: busyLabelForUnknown(unknown), error: unconfirmedWriteMessage });
+        await refreshView();
+        // 未确认分支不得在 refreshView 后二次覆盖发布旧 retained；refreshView 自身保留该阻挡。
+      })();
+    }
+    await activeRecord.completion;
+  }, [api, ownerId, authGeneration, scope, publish, refreshView, verifyUnknownEventWrite, responseChangedContext,
+    handleFailure, validOwnershipKey]);
 
   /** 点击入口时固定真实服务端版本及当前渲染中已见的行。 */
   const beginVisit = useCallback((sessionId: string, entry?: AttentionRenderedEntry,

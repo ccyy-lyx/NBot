@@ -69,7 +69,7 @@ type BrowserState = {
   releasedWs: Array<{ socketIndex: number; at: number; type: string; delivered: boolean; from: string }>;
   wsRawFrames: Array<{ at: number; socketIndex: number; type: string }>;
   failNextWrite: string | null;
-  holds: Array<{ id: number; state: string; mode: string; method: string; pathIncludes: string; takenAt?: number; releasedAt?: number }>;
+  holds: Array<{ id: number; state: string; mode: string; method: string; pathIncludes: string; searchIncludes?: string; takenAt?: number; releasedAt?: number }>;
   holdSeq: number;
 };
 
@@ -626,7 +626,7 @@ const INJECTION = `(() => {
   const state = {
     phase: params.get('phase') || 'default',
     requests: [], attentionResponses: [], wsConnections: [], wsAuth: [], wsCloses: [], wsEvents: [],
-    wsHold: false, heldWs: [], releasedWs: [], wsRawFrames: [], failNextWrite: null, failNextAttentionGet: false,
+    wsHold: false, heldWs: [], releasedWs: [], wsRawFrames: [], failNextWrite: null, failNextAttentionGet: null,
     holds: [], holdSeq: 0,
   };
   window.__s25 = state;
@@ -643,7 +643,10 @@ const INJECTION = `(() => {
     state.failNextWrite = mode === 'after-commit' || mode === 'before-send' || mode === 'truncate-after-headers' ? mode : null;
     return state.failNextWrite;
   };
-  window.__s25FailNextAttentionGet = (enabled = true) => { state.failNextAttentionGet = Boolean(enabled); return state.failNextAttentionGet; };
+  window.__s25FailNextAttentionGet = (mode = 'network') => {
+    state.failNextAttentionGet = mode === '403' ? '403' : (mode ? 'network' : null);
+    return state.failNextAttentionGet;
+  };
   window.__s25ReleaseHeldWs = () => {
     state.wsHold = false;
     const queued = state.heldWs.splice(0);
@@ -672,7 +675,9 @@ const INJECTION = `(() => {
     const id = ++state.holdSeq;
     state.holds.push({
       id, method: String(match && match.method || 'GET').toUpperCase(),
-      pathIncludes: match && match.path ? String(match.path) : '', mode: 'before', state: 'armed',
+      pathIncludes: match && match.path ? String(match.path) : '',
+      searchIncludes: match && match.searchIncludes ? String(match.searchIncludes) : '',
+      mode: match && match.mode === 'after' ? 'after' : 'before', state: 'armed',
     });
     return id;
   };
@@ -680,6 +685,7 @@ const INJECTION = `(() => {
     for (const hold of state.holds) {
       if (hold.state !== 'armed' || hold.method !== method) continue;
       if (hold.pathIncludes && !parsed.pathname.includes(hold.pathIncludes)) continue;
+      if (hold.searchIncludes && !parsed.search.includes(hold.searchIncludes)) continue;
       hold.state = 'taken';
       hold.takenAt = now();
       return hold;
@@ -720,7 +726,15 @@ const INJECTION = `(() => {
       parsed.pathname === '/api/v1/code/attention' || parsed.pathname === '/api/v1/code/attention/counts' ||
       parsed.pathname.startsWith('/api/v1/code/attention/groups/'));
     if (isAttentionGet && state.failNextAttentionGet) {
-      state.failNextAttentionGet = false;
+      const failure = state.failNextAttentionGet;
+      state.failNextAttentionGet = null;
+      if (failure === '403') {
+        entry.status = 403;
+        entry.errorCode = 'FORBIDDEN';
+        return new Response(JSON.stringify({ ok: false, error: {
+          code: 'FORBIDDEN', message: 'forbidden', userMessage: '无权查看收件箱',
+        } }), { status: 403, headers: { 'content-type': 'application/json' } });
+      }
       entry.errorCode = 'NETWORK_ERROR_ATTENTION_GET';
       throw new TypeError('attention verification read offline');
     }
@@ -777,6 +791,16 @@ const INJECTION = `(() => {
     }
     const response = await originalFetch(...args);
     recordResponse(response);
+    if (hold && hold.mode === 'after') {
+      entry.held = true;
+      await new Promise((resolve) => {
+        hold.release = async () => {
+          hold.releasedAt = now();
+          resolve();
+        };
+      });
+      return response;
+    }
     if (failureMode === 'after-commit') {
       entry.errorCode = 'RECEIPT_LOST_AFTER_COMMIT';
       throw new TypeError('receipt lost after commit');
@@ -940,7 +964,7 @@ const HARNESS_SOURCE = `
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AuthProvider, useAuth } from '/src/context/AuthContext.tsx';
-import { useCodeAttention } from '/src/hooks/useCodeAttention.ts';
+import { buildAttentionOwnershipKey, useCodeAttention } from '/src/hooks/useCodeAttention.ts';
 import {
   attentionGenerationKey,
   readAccessTokenContext,
@@ -969,6 +993,11 @@ function Harness() {
     serviceGeneration: auth.serviceGeneration, sid: sid ?? null, dataEpoch: dataEpoch ?? null,
     permissionGeneration: permissionGeneration ?? null,
   });
+  const ownershipKey = buildAttentionOwnershipKey({
+    apiBase: auth.apiBase, serviceGeneration: auth.serviceGeneration, loginInstanceId: auth.loginInstanceId,
+    authGeneration: auth.authGeneration, userId: auth.user?.id, role: auth.user?.role,
+    sid, dataEpoch,
+  });
   const onObserve = useCallback((meta: AttentionContextMetadata) => {
     setObserved((prev) => {
       const base = prev.key === tokenKey ? prev.meta : {};
@@ -989,6 +1018,7 @@ function Harness() {
     authGeneration: auth.authGeneration,
     open,
     contextKey,
+    ownershipKey,
     attentionContext,
     onObserveAttentionContext: onObserve,
     subscribeWs: auth.subscribeWs,
@@ -1012,6 +1042,8 @@ function Harness() {
     unknownWrite: attention.unknownWrite?.message ?? null,
     unknownWriteId: attention.unknownWrite?.id ?? null,
     unknownWriteAction: attention.unknownWrite?.action ?? null,
+    unknownWriteOperationId: attention.unknownWrite?.operationId ?? null,
+    denied: attention.denied,
     open,
     authStorageError: auth.authStorageError,
     pending: attention.pages?.pending.pending.map((item) => ({
@@ -1399,6 +1431,17 @@ async function main() {
     const sendApproval = (workerReqId: string, commandText: string) => worker!.send(JSON.stringify({
       type: 'code.approval.requested', payload: { ...baseFrame, workerReqId, actionType: 'terminal_exec', commandText },
     }));
+    const createPendingApprovalEvent = async (commandText: string): Promise<string> => {
+      sendApproval(randomUUID(), commandText);
+      return await until(async () => {
+        const [row] = await bundle!.dbContext.query<{ id: string }>(
+          `SELECT e.id::text AS id FROM code_attention_events e
+             JOIN code_approvals a ON a.id = e.source_id
+            WHERE e.owner_user_id = $1::uuid AND a.command_text = $2
+            ORDER BY e.occurred_at DESC LIMIT 1`, [ownerId, commandText]);
+        return row?.id ?? null;
+      }, Boolean, `新审批事项落库 ${commandText}`, 15_000) as string;
+    };
     const sendQuestion = (reqId: string, title: string) => worker!.send(JSON.stringify({
       type: 'code.question.requested',
       payload: {
@@ -1621,17 +1664,20 @@ async function main() {
         `创建归档用会话失败 ${label}: ${created.status} ${created.text.slice(0, 160)}`);
       return created.json.data!.id;
     };
+    const archiveCodeSession = async (sessionId: string, label: string) => {
+      const archived = await hubCall('POST', `/api/v1/code/sessions/${sessionId}/archive`, undefined, sessionA.auth.accessToken);
+      check(archived.status === 200, `归档会话失败 ${label}: ${archived.status} ${archived.text.slice(0, 200)}`);
+    };
     // 真实产品归档入口：在独立牺牲会话上提交，推进主人账号权限代，同时保持目标会话与事项仍可见。
     const archiveSacrificialSession = async (label: string): Promise<string> => {
       const sacrificialId = await createIdleCodeSession(label);
-      const archived = await hubCall('POST', `/api/v1/code/sessions/${sacrificialId}/archive`, undefined, sessionA.auth.accessToken);
-      check(archived.status === 200, `归档牺牲会话失败 ${label}: ${archived.status} ${archived.text.slice(0, 200)}`);
+      await archiveCodeSession(sacrificialId, label);
       return sacrificialId;
     };
     // 真实近期动态失败来源：直接建立 failed 事件并推进账号版本，触发投影重建（与真实失败会话投影同形）。
-    // 复用原工作台会话，避免新建最新会话改变真实 App 的默认选中会话。
-    const seedRecentAttentionEvent = async (label: string, options: { ignored?: boolean; offset?: string } = {}) => {
-      const sessionId = codeSessionId;
+    // 复用原工作台会话，避免新建最新会话改变真实 App 的默认选中会话；需要独立归档目标时可显式指定 sessionId。
+    const seedRecentAttentionEvent = async (label: string, options: { ignored?: boolean; offset?: string; sessionId?: string } = {}) => {
+      const sessionId = options.sessionId ?? codeSessionId;
       const id = randomUUID();
       const offset = options.offset ?? '5 seconds';
       await bundle!.dbContext.query(
@@ -1713,6 +1759,8 @@ async function main() {
     const recordCheck = (name: string, detail?: unknown) => {
       evidence.checks.push({ name, ok: true, ...(detail === undefined ? {} : { detail }) });
     };
+    const unconfirmedWriteMessage = '操作结果未确认，请先刷新核对。';
+    const confirmedWriteMessage = '操作结果已确认，页面已同步';
     const captureSessionScreenshot = async (sessionId: string, name: string) => {
       const image = await protocol!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' }, sessionId);
       await writeFile(path.join(evidenceDir, `${name}.png`), Buffer.from(image.data, 'base64'));
@@ -2319,6 +2367,17 @@ async function main() {
       check(legacyList0.status === 200 && legacyList0.json.data?.revision === R0 &&
         JSON.stringify(legacyList0.json.data.counts) === JSON.stringify(legacyCountsSnapshot),
       `旧端检查点首屏与计数不一致: ${JSON.stringify({ listRevision: legacyList0.json.data?.revision, R0 })}`);
+      const legacyRecent0 = await hubCallNoProtocol<{
+        revision: string;
+        recent: Array<{
+          id: string; sessionId: string; kind: string; firstAt: string; lastAt: string;
+          sourceCount: number; unreadCount: number; items: Array<{ id: string }>;
+        }>;
+      }>('GET', `/api/v1/code/attention?view=recent&limit=${DEFAULT_LIST_LIMIT}`, undefined, appSession.auth.accessToken);
+      check(legacyRecent0.status === 200 && legacyRecent0.json.data?.revision === R0,
+        `旧端检查点近期基线失败: ${legacyRecent0.status} ${JSON.stringify({
+          R0, revision: legacyRecent0.json.data?.revision, body: legacyRecent0.text.slice(0, 200),
+        })}`);
       // 3) 制造 R1 新版本（新审批事项），窗口内旧端无头 GET 仍读检查点 R0/旧计数。
       const newCommand = 'echo s25-app-authority-current';
       sendApproval(randomUUID(), newCommand);
@@ -2389,19 +2448,45 @@ async function main() {
       `新版带头分组详情 R1 应返回当前组与新事项: ${JSON.stringify({
         status: currentGroup.status, body: currentGroup.text.slice(0, 300),
       })}`);
-      const legacyGroupR0 = await hubCallNoProtocol<Record<string, never>>(
-        'GET', `/api/v1/code/attention/groups/${recentGroupId}?revision=${R0}&limit=20`, undefined, appSession.auth.accessToken);
-      check(legacyGroupR0.status === 409 && legacyGroupR0.json.error?.code === 'ATTENTION_CURSOR_STALE',
-        `旧端无头分组详情 R0 应明确 409 而非拼接旧版: ${JSON.stringify({
-          status: legacyGroupR0.status, code: legacyGroupR0.json.error?.code, body: legacyGroupR0.text.slice(0, 240),
-        })}`);
-      const legacyGroupR1 = await hubCallNoProtocol<{ id: string; items: Array<{ id: string }> }>(
-        'GET', `/api/v1/code/attention/groups/${recentGroupId}?revision=${R1}&limit=20`, undefined, appSession.auth.accessToken);
-      check(legacyGroupR1.status === 200 && legacyGroupR1.json.data?.id === recentGroupId &&
-        legacyGroupR1.json.data.items.some((item) => item.id === naturalRecentId),
-      `旧端无头分组详情随 R1 版本应读当前组: ${JSON.stringify({
-        status: legacyGroupR1.status, body: legacyGroupR1.text.slice(0, 300),
+      const legacyGroupR0Baseline = legacyRecent0.json.data!.recent.find((group) => group.id === recentGroupId);
+      check(legacyGroupR0Baseline, `旧端 R0 近期基线缺少目标分组: ${JSON.stringify({
+        recentGroupId, baselineGroupIds: legacyRecent0.json.data!.recent.map((group) => group.id),
       })}`);
+      const legacyGroupR0 = await hubCallNoProtocol<{
+        id: string; sessionId: string; kind: string; firstAt: string; lastAt: string;
+        sourceCount: number; unreadCount: number; items: Array<{ id: string }>;
+      }>(
+        'GET', `/api/v1/code/attention/groups/${recentGroupId}?revision=${R0}&limit=20`, undefined, appSession.auth.accessToken);
+      const legacyGroupR0Data = legacyGroupR0.json.data;
+      const legacyGroupR0ItemIds = legacyGroupR0Data?.items?.map((item) => item.id) ?? [];
+      const legacyGroupR0BaselineItemIds = legacyGroupR0Baseline.items.map((item) => item.id);
+      check(legacyGroupR0.status === 200 && Boolean(legacyGroupR0Data) &&
+        legacyGroupR0Data!.id === recentGroupId &&
+        legacyGroupR0Data!.sessionId === legacyGroupR0Baseline.sessionId &&
+        legacyGroupR0Data!.kind === legacyGroupR0Baseline.kind &&
+        legacyGroupR0Data!.firstAt === legacyGroupR0Baseline.firstAt &&
+        legacyGroupR0Data!.lastAt === legacyGroupR0Baseline.lastAt &&
+        legacyGroupR0Data!.sourceCount === legacyGroupR0Baseline.sourceCount &&
+        legacyGroupR0Data!.unreadCount === legacyGroupR0Baseline.unreadCount &&
+        JSON.stringify(legacyGroupR0ItemIds) === JSON.stringify(legacyGroupR0BaselineItemIds) &&
+        !legacyGroupR0ItemIds.includes(naturalRecentId),
+      `旧端无头分组详情 R0 应返回同版 R0 元数据与逐条顺序且不含新项: ${JSON.stringify({
+        status: legacyGroupR0.status, code: legacyGroupR0.json.error?.code ?? null,
+        baseline: { ...legacyGroupR0Baseline, items: legacyGroupR0BaselineItemIds },
+        actual: {
+          id: legacyGroupR0Data?.id, sessionId: legacyGroupR0Data?.sessionId, kind: legacyGroupR0Data?.kind,
+          firstAt: legacyGroupR0Data?.firstAt, lastAt: legacyGroupR0Data?.lastAt,
+          sourceCount: legacyGroupR0Data?.sourceCount, unreadCount: legacyGroupR0Data?.unreadCount,
+          itemIds: legacyGroupR0ItemIds,
+        },
+        naturalRecentId, body: legacyGroupR0.text.slice(0, 300),
+      })}`);
+      const legacyGroupR1 = await hubCallNoProtocol<Record<string, never>>(
+        'GET', `/api/v1/code/attention/groups/${recentGroupId}?revision=${R1}&limit=20`, undefined, appSession.auth.accessToken);
+      check(legacyGroupR1.status === 409 && legacyGroupR1.json.error?.code === 'ATTENTION_CURSOR_STALE',
+        `旧端无头分组详情 R1 应明确 409 并提示升级端: ${JSON.stringify({
+          status: legacyGroupR1.status, code: legacyGroupR1.json.error?.code, body: legacyGroupR1.text.slice(0, 300),
+        })}`);
       // 5) 新 browser context 预置真实登录后导航真实 /code App。
       const appContext = await protocol!.send<{ browserContextId: string }>('Target.createBrowserContext', {});
       const appTarget = await protocol!.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', browserContextId: appContext.browserContextId });
@@ -2528,10 +2613,21 @@ async function main() {
               status: currentGroup.status, revisionQuery: R1, itemIds: currentGroup.json.data?.items?.map((item) => item.id) ?? [],
               sourceCount: currentGroup.json.data?.sourceCount ?? null,
             },
-            legacyGroupR0: { status: legacyGroupR0.status, code: legacyGroupR0.json.error?.code ?? null },
+            legacyGroupR0: {
+              status: legacyGroupR0.status, revisionQuery: R0,
+              metadata: {
+                id: legacyGroupR0Data?.id ?? null, sessionId: legacyGroupR0Data?.sessionId ?? null,
+                kind: legacyGroupR0Data?.kind ?? null, firstAt: legacyGroupR0Data?.firstAt ?? null,
+                lastAt: legacyGroupR0Data?.lastAt ?? null, sourceCount: legacyGroupR0Data?.sourceCount ?? null,
+                unreadCount: legacyGroupR0Data?.unreadCount ?? null,
+              },
+              itemIds: legacyGroupR0ItemIds,
+              baselineItemIds: legacyGroupR0BaselineItemIds,
+              excludesNewEvent: !legacyGroupR0ItemIds.includes(naturalRecentId),
+            },
             legacyGroupR1: {
               status: legacyGroupR1.status, revisionQuery: R1,
-              itemIds: legacyGroupR1.json.data?.items?.map((item) => item.id) ?? [],
+              code: legacyGroupR1.json.error?.code ?? null,
             },
           },
           protocolHead: {
@@ -2574,6 +2670,278 @@ async function main() {
         try { await protocol!.send('Target.closeTarget', { targetId: appTarget.targetId }); } catch { /* ignore */ }
         try { await protocol!.send('Target.disposeBrowserContext', { browserContextId: appContext.browserContextId }); } catch { /* ignore */ }
       }
+    };
+
+    /* ---------- S25 第 26 轮：权限代推进后未确认写跨代迁移与显式新代核对（M2-BIZ-36） ---------- */
+    const runBiz36BeforeSendPhase = async () => {
+      const phase = 'biz36-before-send';
+      const targetSessionId = await createIdleCodeSession(`${phase}-target`);
+      const target = await seedRecentAttentionEvent(`${phase}-event`, { sessionId: targetSessionId });
+      await openSessionPhase(phase, sessionA, 120);
+      await waitHarness((st) => st.loading === false && Boolean(st.counts) &&
+        st.pending.length > 0 && st.recent.some((item: { id: string }) => item.id === target.id) &&
+        /^(0|[1-9]\d{0,24})$/.test(String(st.permissionGeneration ?? '')),
+      `${phase} 归档目标近期事项就绪`, 30_000);
+      const frozen = String((await harnessState()).permissionGeneration);
+      check((await permissionGenerationNow()) === frozen, `${phase} 页面权限代与库不一致`);
+      check((await eventRow(target.id))?.ignored_at === null, `${phase} 前置 ignored_at 应为空`);
+      await evaluate(`window.__s25FailNextWrite('before-send')`);
+      await evaluate(`(window.__s25Actions.ignore(${JSON.stringify(target.id)}), true)`);
+      await waitHarness((st) => st.error === unconfirmedWriteMessage && st.busy === target.id &&
+        st.unknownWriteId === target.id && st.unknownWriteAction === 'ignore' &&
+        Boolean(st.unknownWriteOperationId) && !st.loading,
+      `${phase} 写前断网未确认`, 25_000);
+      const opId = String((await harnessState()).unknownWriteOperationId);
+      const writesBeforeArchive = (await browserState()).requests.filter((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events');
+      check(writesBeforeArchive.length === 1 && writesBeforeArchive[0]!.dropped === 'before-send' &&
+        writesBeforeArchive[0]!.status === null,
+      `${phase} 应只记录一次未送达原写: ${JSON.stringify(writesBeforeArchive.map(summarizeRequest))}`);
+      // 归档目标所在独立会话：推进权限代，同时使目标事项从所有可见视图缺席。
+      await archiveCodeSession(targetSessionId, `${phase}-target-archive`);
+      const advanced = await permissionGenerationNow();
+      check(advanced !== frozen, `${phase} 归档未推进权限代: ${advanced}`);
+      const [settled] = await bundle!.dbContext.query<{ settled_at: string | null; settled_reason: string | null }>(
+        `SELECT settled_at::text AS settled_at, settled_reason FROM code_attention_events WHERE id = $1::uuid`,
+        [target.id]);
+      check(Boolean(settled?.settled_at) && settled?.settled_reason === 'archived',
+        `${phase} 归档目标事项未结清隐藏: ${JSON.stringify(settled)}`);
+      await waitHarness((st) => String(st.permissionGeneration ?? '') === advanced && st.busy === target.id &&
+        st.unknownWriteId === target.id && st.unknownWriteAction === 'ignore' &&
+        st.unknownWriteOperationId === opId && st.error === unconfirmedWriteMessage && !st.loading &&
+        Boolean(st.counts), `${phase} 跨权限代迁移仍锁`, 25_000);
+      // 后台可见性重取只更新视图，不得解除迁移后的未确认阻挡。
+      const beforeVisibility = await browserState();
+      await evaluate(`(() => {
+        try { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); } catch {}
+        document.dispatchEvent(new Event('visibilitychange'));
+        return document.visibilityState;
+      })()`);
+      await until(async () => {
+        const s = await browserState();
+        return s.requests.slice(beforeVisibility.requests.length).some((item) => item.method === 'GET' &&
+          item.path === '/api/v1/code/attention/counts' && item.status === 200);
+      }, Boolean, `${phase} 可见性后台刷新`, 20_000);
+      const afterVisibility = await harnessState();
+      check(afterVisibility.busy === target.id && afterVisibility.unknownWriteId === target.id &&
+        afterVisibility.unknownWriteOperationId === opId && afterVisibility.error === unconfirmedWriteMessage,
+      `${phase} 后台刷新不得解除迁移阻挡: ${JSON.stringify({
+        busy: afterVisibility.busy, unknownWriteId: afterVisibility.unknownWriteId,
+        operationId: afterVisibility.unknownWriteOperationId, error: afterVisibility.error,
+      })}`);
+      // 显式新代核对：目标已归档缺席，缺席不是生效证据，仍保持阻挡且零重写。
+      const beforeExplicit = await browserState();
+      await evaluate(`window.__s25Actions.refresh()`);
+      await until(async () => {
+        const s = await browserState();
+        const delta = s.requests.slice(beforeExplicit.requests.length);
+        const verified = delta.some((item) => item.method === 'GET' && item.path === '/api/v1/code/attention' &&
+          item.search.includes('limit=100') && item.status === 200);
+        const refreshed = delta.some((item) => item.method === 'GET' && item.path === '/api/v1/code/attention/counts' &&
+          item.status === 200);
+        return verified && refreshed;
+      }, Boolean, `${phase} 显式新代核对目标缺席`, 25_000);
+      await delay(150);
+      const afterExplicit = await harnessState();
+      check(afterExplicit.busy === target.id && afterExplicit.unknownWriteId === target.id &&
+        afterExplicit.unknownWriteOperationId === opId && afterExplicit.error === unconfirmedWriteMessage &&
+        afterExplicit.denied === false,
+      `${phase} 目标缺席不得确认生效或解锁: ${JSON.stringify({
+        busy: afterExplicit.busy, unknownWriteId: afterExplicit.unknownWriteId,
+        operationId: afterExplicit.unknownWriteOperationId, error: afterExplicit.error, denied: afterExplicit.denied,
+      })}`);
+      const stateAfterExplicit = await browserState();
+      const writesAfterExplicit = stateAfterExplicit.requests.filter((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events');
+      check(writesAfterExplicit.length === 1 && writesAfterExplicit[0]!.dropped === 'before-send',
+        `${phase} 核对不得重写未知写: ${JSON.stringify(writesAfterExplicit.map(summarizeRequest))}`);
+      // 显式核对整体 403：走 handleFailure 清退未确认状态与 busy，仍零重写。
+      const beforeForbidden = await browserState();
+      await evaluate(`(window.__s25FailNextAttentionGet('403'), window.__s25Actions.refresh())`);
+      await waitHarness((st) => st.denied === true && st.busy === null && st.unknownWriteId === null &&
+        st.unknownWriteOperationId === null && !String(st.error ?? '').includes('操作结果未确认') &&
+        !st.loading, `${phase} 显式核对 403 清退`, 25_000);
+      const stateForbidden = await browserState();
+      const forbiddenGet = stateForbidden.requests.slice(beforeForbidden.requests.length).find((item) =>
+        item.method === 'GET' && item.path === '/api/v1/code/attention' && item.status === 403);
+      check(Boolean(forbiddenGet) && forbiddenGet!.errorCode === 'FORBIDDEN',
+        `${phase} 未观察到显式核对 GET 403: ${JSON.stringify(stateForbidden.requests.slice(beforeForbidden.requests.length).map(summarizeRequest))}`);
+      const writesFinal = stateForbidden.requests.filter((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events');
+      check(writesFinal.length === 1 && writesFinal[0]!.dropped === 'before-send',
+        `${phase} 403 清退不得重写: ${JSON.stringify(writesFinal.map(summarizeRequest))}`);
+      check((await eventRow(target.id))?.ignored_at === null, `${phase} 未确认写不应生效`);
+      assertAttentionGetProtocol(stateForbidden.requests, phase);
+      await assertZeroAutoVisits(phase);
+      const finalHarness = await harnessState();
+      evidence.phases.biz36BeforeSend = {
+        eventId: target.id, targetSessionId, frozenPermissionGeneration: frozen,
+        advancedPermissionGeneration: advanced, operationId: opId, settled,
+        writes: writesFinal.map(summarizeRequest),
+        background: {
+          busy: afterVisibility.busy, unknownWriteId: afterVisibility.unknownWriteId,
+          operationId: afterVisibility.unknownWriteOperationId, error: afterVisibility.error,
+        },
+        explicitAbsent: {
+          busy: afterExplicit.busy, unknownWriteId: afterExplicit.unknownWriteId,
+          operationId: afterExplicit.unknownWriteOperationId, error: afterExplicit.error, denied: afterExplicit.denied,
+        },
+        forbiddenGet: summarizeRequest(forbiddenGet!),
+        final: {
+          denied: finalHarness.denied, busy: finalHarness.busy,
+          unknownWriteId: finalHarness.unknownWriteId, error: finalHarness.error,
+        },
+      };
+      recordCheck('biz36-permission-advance-before-send-migrates-and-403-clears');
+    };
+
+    const runBiz36InflightPhase = async () => {
+      const phase = 'biz36-inflight';
+      await openSessionPhase(phase, sessionA, 120);
+      await waitHarness((st) => st.loading === false && Boolean(st.counts) && st.pending.length > 0 &&
+        /^(0|[1-9]\d{0,24})$/.test(String(st.permissionGeneration ?? '')),
+      `${phase} 首屏就绪`, 30_000);
+      const frozen = String((await harnessState()).permissionGeneration);
+      check((await permissionGenerationNow()) === frozen, `${phase} 页面权限代与库不一致`);
+      const targetId = await createPendingApprovalEvent(`echo s25-${phase}-${randomUUID()}`);
+      await waitHarness((st) => st.pending.some((item: { id: string }) => item.id === targetId) &&
+        !st.loading && !st.busy, `${phase} 新审批进入列表`, 25_000);
+      const holdId = await evaluate<number>(
+        `window.__s25HoldNext({ method: 'PATCH', path: '/api/v1/code/attention/events', mode: 'after' })`);
+      await evaluate(`(window.__s25Actions.ignore(${JSON.stringify(targetId)}), true)`);
+      await until(async () => {
+        const s = await browserState();
+        const hold = s.holds.find((item) => item.id === holdId);
+        return hold?.state === 'taken' && s.requests.some((item) => item.method === 'PATCH' &&
+          item.path === '/api/v1/code/attention/events' && item.status === 200 && item.held === true);
+      }, Boolean, `${phase} 在途 PATCH 已提交并持响应`, 25_000);
+      check((await eventRow(targetId))?.ignored_at !== null, `${phase} 在途写应已服务端提交`);
+      await archiveSacrificialSession(`${phase}-sacrifice`);
+      const advanced = await permissionGenerationNow();
+      check(advanced !== frozen, `${phase} 归档未推进权限代: ${advanced}`);
+      await waitHarness((st) => String(st.permissionGeneration ?? '') === advanced && st.busy === targetId &&
+        st.unknownWriteId === targetId && st.unknownWriteAction === 'ignore' &&
+        Boolean(st.unknownWriteOperationId) && st.error === unconfirmedWriteMessage && !st.loading &&
+        Boolean(st.counts), `${phase} 在途写跨代迁移仍锁`, 25_000);
+      const opId = String((await harnessState()).unknownWriteOperationId);
+      await evaluate(`window.__s25ReleaseHold(${holdId})`);
+      await delay(350);
+      const afterReleaseHarness = await harnessState();
+      check(afterReleaseHarness.busy === targetId && afterReleaseHarness.unknownWriteId === targetId &&
+        afterReleaseHarness.unknownWriteOperationId === opId &&
+        afterReleaseHarness.error === unconfirmedWriteMessage,
+      `${phase} 释放旧 PATCH 响应不得解除新代阻挡: ${JSON.stringify({
+        busy: afterReleaseHarness.busy, unknownWriteId: afterReleaseHarness.unknownWriteId,
+        operationId: afterReleaseHarness.unknownWriteOperationId, error: afterReleaseHarness.error,
+      })}`);
+      const beforeExplicit = await browserState();
+      await evaluate(`window.__s25Actions.refresh()`);
+      await waitHarness((st) => st.error === confirmedWriteMessage && !st.busy &&
+        st.unknownWriteId === null && st.unknownWriteOperationId === null && !st.loading &&
+        Boolean(st.counts), `${phase} 显式新代核对确认解除`, 25_000);
+      await delay(200);
+      const stateFinal = await browserState();
+      const writes = stateFinal.requests.filter((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events');
+      check(writes.length === 1 && writes[0]!.status === 200 && writes[0]!.held === true,
+        `${phase} 应恰 1 次写且无自动重写: ${JSON.stringify(writes.map(summarizeRequest))}`);
+      check(stateFinal.requests.slice(beforeExplicit.requests.length).some((item) => item.method === 'GET' &&
+        item.path === '/api/v1/code/attention' && item.search.includes('limit=100') && item.status === 200),
+      `${phase} 显式核对未读取权威列表: ${JSON.stringify(stateFinal.requests.slice(beforeExplicit.requests.length).map(summarizeRequest))}`);
+      check((await eventRow(targetId))?.ignored_at !== null, `${phase} 确认后事项应保持已忽略`);
+      assertAttentionGetProtocol(stateFinal.requests, phase);
+      await assertZeroAutoVisits(phase);
+      const finalHarness = await harnessState();
+      evidence.phases.biz36Inflight = {
+        eventId: targetId, frozenPermissionGeneration: frozen, advancedPermissionGeneration: advanced,
+        operationId: opId, holdId, writes: writes.map(summarizeRequest),
+        afterRelease: {
+          busy: afterReleaseHarness.busy, unknownWriteId: afterReleaseHarness.unknownWriteId,
+          operationId: afterReleaseHarness.unknownWriteOperationId, error: afterReleaseHarness.error,
+        },
+        final: {
+          busy: finalHarness.busy, unknownWriteId: finalHarness.unknownWriteId,
+          error: finalHarness.error,
+        },
+      };
+      recordCheck('biz36-permission-advance-inflight-migrates-and-explicit-confirms-once');
+    };
+
+    const runBiz36AutoVerifyPhase = async () => {
+      const phase = 'biz36-autoverify';
+      await openSessionPhase(phase, sessionA, 120);
+      await waitHarness((st) => st.loading === false && Boolean(st.counts) && st.pending.length > 0 &&
+        /^(0|[1-9]\d{0,24})$/.test(String(st.permissionGeneration ?? '')),
+      `${phase} 首屏就绪`, 30_000);
+      const frozen = String((await harnessState()).permissionGeneration);
+      check((await permissionGenerationNow()) === frozen, `${phase} 页面权限代与库不一致`);
+      const targetId = await createPendingApprovalEvent(`echo s25-${phase}-${randomUUID()}`);
+      await waitHarness((st) => st.pending.some((item: { id: string }) => item.id === targetId) &&
+        !st.loading && !st.busy, `${phase} 新审批进入列表`, 25_000);
+      await evaluate(`window.__s25FailNextWrite('after-commit')`);
+      const holdId = await evaluate<number>(
+        `window.__s25HoldNext({ method: 'GET', path: '/api/v1/code/attention', searchIncludes: 'limit=100' })`);
+      await evaluate(`(window.__s25Actions.ignore(${JSON.stringify(targetId)}), true)`);
+      await until(async () => {
+        const s = await browserState();
+        const hold = s.holds.find((item) => item.id === holdId);
+        return hold?.state === 'taken' && s.requests.some((item) => item.method === 'GET' &&
+          item.path === '/api/v1/code/attention' && item.search.includes('limit=100') && item.held === true) &&
+          s.requests.some((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events' &&
+            item.status === 200 && item.dropped === 'after-commit');
+      }, Boolean, `${phase} 自动核对 GET 已挂起`, 25_000);
+      check((await eventRow(targetId))?.ignored_at !== null, `${phase} 写应已服务端提交`);
+      const duringHold = await harnessState();
+      check(duringHold.busy === targetId, `${phase} 自动核对挂起期间应保持 busy: ${JSON.stringify({ busy: duringHold.busy })}`);
+      await archiveSacrificialSession(`${phase}-sacrifice`);
+      const advanced = await permissionGenerationNow();
+      check(advanced !== frozen, `${phase} 归档未推进权限代: ${advanced}`);
+      await waitHarness((st) => String(st.permissionGeneration ?? '') === advanced && st.busy === targetId &&
+        st.unknownWriteId === targetId && st.unknownWriteAction === 'ignore' &&
+        Boolean(st.unknownWriteOperationId) && st.error === unconfirmedWriteMessage && !st.loading &&
+        Boolean(st.counts), `${phase} 自动核对挂起跨代迁移仍锁`, 25_000);
+      const opId = String((await harnessState()).unknownWriteOperationId);
+      await evaluate(`window.__s25ReleaseHold(${holdId})`);
+      await delay(400);
+      const afterReleaseHarness = await harnessState();
+      check(afterReleaseHarness.busy === targetId && afterReleaseHarness.unknownWriteId === targetId &&
+        afterReleaseHarness.unknownWriteOperationId === opId &&
+        afterReleaseHarness.error === unconfirmedWriteMessage,
+      `${phase} 释放旧自动核对 GET 不得解除新代阻挡: ${JSON.stringify({
+        busy: afterReleaseHarness.busy, unknownWriteId: afterReleaseHarness.unknownWriteId,
+        operationId: afterReleaseHarness.unknownWriteOperationId, error: afterReleaseHarness.error,
+      })}`);
+      const beforeExplicit = await browserState();
+      await evaluate(`window.__s25Actions.refresh()`);
+      await waitHarness((st) => st.error === confirmedWriteMessage && !st.busy &&
+        st.unknownWriteId === null && st.unknownWriteOperationId === null && !st.loading &&
+        Boolean(st.counts), `${phase} 显式新代核对确认解除`, 25_000);
+      await delay(200);
+      const stateFinal = await browserState();
+      const writes = stateFinal.requests.filter((item) => item.method === 'PATCH'
+        && item.path === '/api/v1/code/attention/events');
+      check(writes.length === 1 && writes[0]!.status === 200 && writes[0]!.dropped === 'after-commit',
+        `${phase} 应恰 1 次写且无自动重写: ${JSON.stringify(writes.map(summarizeRequest))}`);
+      check(stateFinal.requests.slice(beforeExplicit.requests.length).some((item) => item.method === 'GET' &&
+        item.path === '/api/v1/code/attention' && item.search.includes('limit=100') && item.status === 200),
+      `${phase} 显式核对未读取权威列表: ${JSON.stringify(stateFinal.requests.slice(beforeExplicit.requests.length).map(summarizeRequest))}`);
+      check((await eventRow(targetId))?.ignored_at !== null, `${phase} 确认后事项应保持已忽略`);
+      assertAttentionGetProtocol(stateFinal.requests, phase);
+      await assertZeroAutoVisits(phase);
+      const finalHarness = await harnessState();
+      evidence.phases.biz36AutoVerify = {
+        eventId: targetId, frozenPermissionGeneration: frozen, advancedPermissionGeneration: advanced,
+        operationId: opId, holdId, writes: writes.map(summarizeRequest),
+        afterRelease: {
+          busy: afterReleaseHarness.busy, unknownWriteId: afterReleaseHarness.unknownWriteId,
+          operationId: afterReleaseHarness.unknownWriteOperationId, error: afterReleaseHarness.error,
+        },
+        final: {
+          busy: finalHarness.busy, unknownWriteId: finalHarness.unknownWriteId,
+          error: finalHarness.error,
+        },
+      };
+      recordCheck('biz36-permission-advance-auto-verification-migrates-and-explicit-confirms-once');
     };
 
     // 负例模式：加载真实 harness 持运行时签名测试 JWT，再用含该 JWT 的表达式触发失败诊断与脱敏日志，退出 1。
@@ -2911,6 +3279,9 @@ async function main() {
     await runOwnerToFamilyRace();
     await runFamilyToOwnerRace();
     await runRealAppPhase();
+    await runBiz36BeforeSendPhase();
+    await runBiz36InflightPhase();
+    await runBiz36AutoVerifyPhase();
 
     /* ============================== Phase 6：双向换号/退出/撤权/换代竞态 ============================== */
     const runHeldRace = async (options: {
