@@ -782,16 +782,25 @@ it('S21 旧端固定检查点：窗口内同一清单/计数、能力头读当�
     const legacyFrame = await waitForFrame(legacyWs.frames, (frame) =>
       frame.type === 'code.attention.changed' && frame.payload?.revision === finalRevision, 4500);
     const parsed = legacyParserProof(legacyFrame);
-    // S23 起旧解析器会原样保留追加的 dataEpoch；此处仍严格核对完整返回形状，不接受缺失或额外字段。
+    // S23 起旧解析器会原样保留追加的 dataEpoch；S21 起旧协议帧再追加 4 个签名水位字段，此处仍严格核对完整返回形状，不接受缺失或额外字段。
     expect(parsed).toEqual({
       revision: finalRevision, affectedIds: [recentEvent], refetchAll: false,
       dataEpoch: legacyFrame.payload?.dataEpoch,
+      watermark: finalRevision,
+      watermarkSignature: expect.stringMatching(/^attn1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/),
+      watermarkSnapshotAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+      watermarkValidUntil: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
     });
     // 旧连接没有收到中间版本逐一帧；只按检查点合并版本收到。
     expect(legacyWs.frames.some((frame) =>
       frame.type === 'code.attention.changed' && frame.payload?.revision === ignoredRevision)).toBe(false);
     expect(typeof legacyFrame.payload?.dataEpoch).toBe('string');
     expect(Array.isArray(legacyFrame.payload?.affectedIds)).toBe(true);
+    const watermarkSnapshotAt = legacyFrame.payload?.watermarkSnapshotAt as string;
+    const watermarkValidUntil = legacyFrame.payload?.watermarkValidUntil as string;
+    expect(Number.isFinite(Date.parse(watermarkSnapshotAt))).toBe(true);
+    expect(Number.isFinite(Date.parse(watermarkValidUntil))).toBe(true);
+    expect(Date.parse(watermarkValidUntil)).toBeGreaterThanOrEqual(Date.parse(watermarkSnapshotAt));
 
     const legacyAfter = await f.request('GET', `${attentionUrl}?limit=10`, undefined, f.ownerToken);
     expect(legacyAfter.statusCode).toBe(200);
@@ -2583,25 +2592,37 @@ it('S21 真实旧 Hook 跨节拍连续更新：真实响应固定后重叠、同
         return data;
       };
 
+      // S22 起真实旧 Hook 改读同源页面凭证的 *Page 包装；取数仍委托原计数/列表实现，页面凭证按 AttentionPageResult 形状返回空值。
+      const getCounts = async () => {
+        apiCalls.counts += 1;
+        const round = beginRound();
+        pendingBatch = round;
+        queueMicrotask(() => { if (pendingBatch === round) pendingBatch = null; });
+        return callApi(round, 'counts', undefined, '/api/v1/code/attention/counts');
+      };
+      const listAttention = async (query: { view: string; sessionId?: string; limit?: number; cursor?: string }) => {
+        apiCalls.lists += 1;
+        const round = pendingBatch ?? beginRound();
+        const params = new URLSearchParams({ view: query.view });
+        if (query.sessionId) params.set('sessionId', query.sessionId);
+        if (query.limit) params.set('limit', String(query.limit));
+        if (query.cursor) params.set('cursor', query.cursor);
+        return callApi(round, 'list', query.view, `/api/v1/code/attention?${params.toString()}`);
+      };
       const api = {
         captureRequestIdentity: () => ({ generation: 1, token: f.ownerToken, baseUrl: f.baseUrl }),
         isRequestIdentityCurrent: () => true,
-        getCodeAttentionCounts: async () => {
-          apiCalls.counts += 1;
-          const round = beginRound();
-          pendingBatch = round;
-          queueMicrotask(() => { if (pendingBatch === round) pendingBatch = null; });
-          return callApi(round, 'counts', undefined, '/api/v1/code/attention/counts');
-        },
-        listCodeAttention: async (query: { view: string; sessionId?: string; limit?: number; cursor?: string }) => {
-          apiCalls.lists += 1;
-          const round = pendingBatch ?? beginRound();
-          const params = new URLSearchParams({ view: query.view });
-          if (query.sessionId) params.set('sessionId', query.sessionId);
-          if (query.limit) params.set('limit', String(query.limit));
-          if (query.cursor) params.set('cursor', query.cursor);
-          return callApi(round, 'list', query.view, `/api/v1/code/attention?${params.toString()}`);
-        },
+        getCodeAttentionCounts: getCounts,
+        listCodeAttention: listAttention,
+        getCodeAttentionCountsPage: async (_signal?: unknown, _identity?: unknown) => ({
+          data: await getCounts(), pageProof: null, pageProofExpiresAt: null,
+        }),
+        listCodeAttentionPage: async (
+          query: { view: string; sessionId?: string; limit?: number; cursor?: string },
+          _signal?: unknown, _identity?: unknown,
+        ) => ({
+          data: await listAttention(query), pageProof: null, pageProofExpiresAt: null,
+        }),
         getCodeAttentionGroup: async () => { throw new Error('group read not expected in this sample'); },
         patchCodeAttentionEvents: async () => { throw new Error('write not expected in this sample'); },
         patchCodeAttentionPreferences: async () => { throw new Error('write not expected in this sample'); },
