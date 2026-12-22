@@ -80,12 +80,14 @@ flowchart TD
 | 实体 | 字段及生命周期 |
 | --- | --- |
 | `code_sessions` | `dispatch_seq` 为只增的会话高水位，空闲与恢复都保留。`active_dispatch_seq`、`active_dispatch_client_msg_id` 与 `active_run_id` 表示当前有权更新会话的轮次。首次可能发送时建立前两项，`active_run_id` 等可信回执或流帧绑定。`status` 是对外可见状态及审批、编排门禁。`dispatch_stop_epoch` 为停止版本，`dispatch_stop_ack_epoch` 为已确认安全停止的版本，两个新字段为空时均按零。`dispatch_stop_run_id` 记录与该停止版本绑定的已知目标，物理停止确认和终态应用可以分别结清。`stop_requested_at` 管现有 15 秒提示。`legacy_dispatch_fenced_at` 在停止、断线断轮或恢复封口时只写一次。`recovery_batch` 管恢复请求归属。 |
-| `code_messages` | `(code_session_id, client_msg_id)` 标识逻辑输入，复用 `uq_code_msg_client`。`dispatch_reservation_id` 为每次直发准备的随机 UUID，撤回、关闭或发布后清理。`dispatch_seq` 首次发布才从空写为正数，此后只读。`dispatch_stop_epoch` 保存预占时版本，已发布即冻结。`dispatch_run_id` 从空绑定一次，关闭后保留。`dispatch_transport_state` 记录首次发送证据，`dispatch_changed_at` 供对账定期检查。`dispatch_receipt_store_id` 绑定首个可能接单的 Worker 账本。`dispatch_close_reason` 记录终态或替换，写入后不可复活。父唤醒复用同一 `client_msg_id` 的系统摘要消息挂账，真实提示词仍取队列行。 |
+| `code_messages` | `(code_session_id, client_msg_id)` 标识逻辑输入，复用 `uq_code_msg_client`。`dispatch_reservation_id` 为每次直发准备的随机 UUID，撤回、关闭或发布后清理。`dispatch_seq` 首次发布才从空写为正数，此后只读。`dispatch_stop_epoch` 保存预占时版本，已发布即冻结。`dispatch_run_id` 从空绑定一次，关闭后保留。`dispatch_transport_state` 记录发布、送达或接收回执超期的证据，`dispatch_changed_at` 供对账定期检查。`dispatch_receipt_store_id` 绑定首个可能接单的 Worker 账本。`dispatch_close_reason` 记录终态或替换，写入后不可复活。父唤醒复用同一 `client_msg_id` 的系统摘要消息挂账，真实提示词仍取队列行。 |
 | `code_send_queue` | `status` 沿用 `queued / sending / sent / canceled`。`lease_token` 即本设计的 `lease_id`，线上的字段仍是 `leaseToken`。`lease_version` 每次领取递增。`lease_transport_state` 记当前尝试阶段，`lease_mode` 记 `run`（运行）或 `receipt`（只查回执）。`last_receipt_probe_at` 记录最近一个只查回执的期限起点。`attempts` 只为运行帧计费，领取先占一次，能证明该租约未调用运行传输时返还一次。`run_id / worker_ack_at` 记录可信送达，来源可以是回执、流或终态。`sent` 表示已送达，轮次仍可在执行。 |
 | `code_turn_runs` | `(code_session_id, run_id)` 唯一，是实际轮次快照。`client_msg_id / dispatch_seq` 绑定后恒定。已有 `running/waiting_approval/waiting_question` 之外，内部关闭状态用 `done/error/aborted/interrupted/superseded`，关闭后不回到活跃态。`terminal_seq / terminal_message_id` 为已应用终态的事件游标与可空结果消息 ID。`terminal_processed_at` 记录父子结算钩子已处理或已失效。`last_seq` 只增。尚无 Worker 快照时，活动输入和会话槽足以判定归属。 |
 | `code_session_events` | 保存确已获准的流和终态，复用事件身份、会话游标及回放契约。确切键终态索引只服务历史证据与结算。正文缓冲、摘要、偏移、审批与提问、原生引用和广播都在归属校验之后。 |
 
-**发送证据与关闭原因。** 输入的 `dispatch_transport_state` 为 `unstarted`（已知从未发布）、`reserved`（可恢复的已提交预占）、`call_pending`（允许发帧的写入已提交，调用结果待证实）、`invoked`（同步传输调用已发生）、`acknowledged`（收到可信送达证据）、`not_called`（首次发布后证明尚未调传输）。这里的「调用」指进入 WebSocket 传输接口，连接校验、序列化失败和有效负载准备都在此前。历史行该字段为空。租约使用 `reserved / call_pending / invoked`，`sent` 或 `canceled` 时清当前租约字段。一个已经可能送达的输入，其证据不能因退租回到 `reserved`。`dispatch_close_reason` 为 `done / error / aborted / superseded / interrupted / canceled`，与送达状态独立。后到回执可以为已关闭的轮次补记事实，关闭原因保持原值。
+**发送证据与关闭原因。** 输入的 `dispatch_transport_state` 为 `unstarted`（已知从未发布）、`reserved`（可恢复的已提交预占）、`call_pending`（允许发帧的写入已提交，调用结果待证实）、`invoked`（同步传输调用已发生）、`acknowledged`（收到可信送达证据）、`not_called`（首次发布后证明尚未调传输）、`receipt_expired`（已发布，接收回执超期，执行结果未知）。这里的「调用」指进入 WebSocket 传输接口，连接校验、序列化失败和有效负载准备都在此前。历史行该字段为空。租约使用 `reserved / call_pending / invoked`，`sent` 或 `canceled` 时清当前租约字段。一个已经可能送达的输入，其证据不能因退租回到 `reserved`。`dispatch_close_reason` 为 `done / error / aborted / superseded / interrupted / canceled`，与送达状态独立。后到回执可以为已关闭的轮次补记事实，关闭原因保持原值。
+
+**回执超期后的回放与停止（R8-ENG-8）。** Worker 仍可能执行该输入。超期既不能证明「未启动」，也不能证明「已安全停止」。子会话仍有 `queued` / `sending` 追问、活动后代或可恢复门禁时，保持 `awaited`，保留可重放的结算证据（批 A）。项目撤权时，尚无精确停止或结束证明的超期输入必须进入停止清单，由 Worker 回传与本次 `stopEpoch` 精确匹配的 ACK；超期封口生成的 `interrupted` 或旧版本 ACK 不能结清该项（批 B）。
 
 **提交和外部调用之间。** 资格提交后、调用前，或调用成功后、确认写回前退出，数据库都可能留下 `call_pending`。对账必须把它当作可能已发，通过同一账本安全补发或核对回执。提交失败时禁止发帧。首次发布 B 已提交后发现 socket 换线，即使能证明 B 尚未调用传输，已经提交的 A 替换仍有效。仅撤消 B 自己的活动槽，按 B 的来源回队或结束。准备 B 尚未发布时发生失败，A 保留原归属。
 
@@ -162,13 +164,15 @@ CREATE INDEX IF NOT EXISTS idx_code_events_run_applied_terminal
 | `POST /api/v1/code/sessions/:id/abort` | 主人权限，`force` 可选。输出沿用 `aborted / stopping / stopRequestedAt / sessionId`，会话不存在返回 `404`。`force` 可清理界面提示，持久停止版本与未确认的本机停止仍能拦截发活。 |
 | `code.run_turn`、`code.queue_ack` 与轮次流 | 沿用已认证 WebSocket。入站核对实际连接、安装和会话的对应关系。回执与流携带 `runId`、原 `clientMsgId` 和原 `dispatchSeq`。运行帧另带 `stopEpoch`、接收账本 ID 以及当次可选 `leaseToken`。世代和停止版本通过十进制字符串与 SQL `BIGINT` 比较。去重命中用收到的**当次租约**回**原世代、原 runId**。新增字段留在 Hub 与 Worker，Web 沿用已有 DTO。 |
 | `code.queue_receipt_probe` | 只查询接收记录，携带会话、消息键、可选原世代和本次查询租约。匹配时回原 `code.queue_ack`，明确查不到则回 `code.queue_receipt_result` 并回显当次租约。查到已接收且 Worker 重启后无存活执行时附 `interrupted`。查询不得分配 `runId`、进入本地队列或启动助手。 |
-| `code.abort_session` 与 `code.abort_ack` | 升级 Worker 收 `stopEpoch` 后立即阻拦旧版本启动并取消已有运行，确认旧执行结束或启动被截住后才回对应版本。执行过的现代 Worker 先发该轮终态，再发确认帧。升级前 Worker 可用明确证明任务已停止的终态或同安装上线对账确认。`aborted` 是内部终态，识别新 Worker 明确中止及现有 `kind=error` 的中止结果。对 Web 仍使用现有事件种类。 |
+| `code.abort_session` 与 `code.abort_ack` | 升级 Worker 收 `stopEpoch` 后立即阻拦旧版本启动并取消已有运行，确认旧执行结束或启动被截住后才回对应版本。执行过的现代 Worker 先发该轮终态，再发确认帧。切换前遗留的停止记录可用明确证明任务已停止的终态或同安装上线对账确认。`aborted` 是内部终态，识别新 Worker 明确中止及现有 `kind=error` 的中止结果。对 Web 仍使用现有事件种类。 |
 
 **Worker 接收与去重。** `worker.hello` 声明协议能力与接收账本 ID。新 Worker 按 `(sessionId, clientMsgId)` 在助手启动和 agy 入本地队列前原子保存接收事实，然后回执，早于 `ensure()`。账本为每会话保存已接受的最高世代、消息键、`runId` 和停止版本，较早回执可按现有容量有界保留。低于水位的运行帧只回已有事实或拒绝。相同世代只能复用已有身份。本机重启后已接收且无存活执行时回 `interrupted`，Hub 收口为执行中断。接收账本 ID 和内容一起原子保存，丢失或重建时 ID 改变。Hub 仅向同一账本自动重发可能已经收到的运行帧。较早回执若已淘汰，按有界等待和未知结果处理。账本写入失败时不得启动助手，保存方式复用 `NBOT_HOME` 与进程注册表的独占写入、唯一临时文件和原子替换约定，账本只含标识和状态。测试隔离 `NBOT_HOME`。
 
-**停止的 Worker 启动门。** 按会话串行化「接受启动」和「登记停止」。停止版本先于异步清理更新并持久保存，跨重连有效。收到运行帧时、异步准备返回后、进入助手执行与本地 agy 队列真正起跑前均核对停止版本及取消信号。停止回执须等旧待启任务已被撤掉、同一轮的执行或清理已结束。若本机仍有无法确认退出的进程，沿用 `blockedSessions` 与恢复阻断。`worker.hello` 核对当前接收账本身份后再处理重放。旧 Worker 沿用有准确归属的流与首次发送，无法证明安全的补发只对账。无轮次身份的旧连接级提示可走独立提示分支，禁止用它改运行归属、审批、提问或原生引用。
+**停止的 Worker 启动门。** 按会话串行化「接受启动」和「登记停止」。停止版本先于异步清理更新并持久保存，跨重连有效。收到运行帧时、异步准备返回后、进入助手执行与本地 agy 队列真正起跑前均核对停止版本及取消信号。停止回执须等旧待启任务已被撤掉、同一轮的执行或清理已结束。若本机仍有无法确认退出的进程，沿用 `blockedSessions` 与恢复阻断。`worker.hello` 核对当前接收账本身份后再处理重放。旧版遗留输入按已保存的准确归属对账。无轮次身份的旧连接级提示可走独立提示分支，禁止用它改运行归属、审批、提问或原生引用。
 
-旧 Worker 缺 `code.abort_ack` 时，可用明确的原生中止终态确认。旧接入没有终态的场景保持停止待确认，由升级后同一安装的进程注册表检查及停止/恢复对账收口。带有未确认停止的会话在恢复成功前仍拒绝发活。已确认停止版本的旧请求即使再次送达，也不得取消此版本之后获准启动的新轮次。
+切换前的历史输入缺 `code.abort_ack` 时，可用明确的原生中止终态确认。旧接入没有终态的场景保持停止待确认，由升级后同一安装的进程注册表检查及停止/恢复对账收口。带有未确认停止的会话在恢复成功前仍拒绝发活。已确认停止版本的旧请求即使再次送达，也不得取消此版本之后获准启动的新轮次。
+
+**成套升级（主人 2026-12-21 拍板，e1032）。** 先停旧 Hub 与 Worker，再成套升级。现行 Hub 在 `hello` 握手时严格拒绝 `authorizationSync !== 3`，包括缺字段的 pre-v1、v1 和 v2。上述历史记录对账不开放旧连接；批 C 由此消除 R8-BIZ-2、R8-BIZ-3、R8-ENG-1 的混跑风险。项目撤权继续按 §5 的全项目有序 `G → S` 在同一事务内提交。跨项目阻塞优先通过目录收紧与停止解耦、超时游标推进缓解。
 
 **统一发帧三步。** ① 预占事务保存幂等输入、停止版本和租约。上下文准备在 `G` 外执行。② 最终复验重新读取资格和预占，检查会影响目录、权限、工作流和会话引用的输入，变化时重建或返还预占。首次发布写固定世代、`call_pending` 和活动槽。原轮补派只更新当次租约。只查回执不分配世代。③ 提交确认后同步调用传输。后续独立条件更新只记录 `invoked` 或确定未调用的补偿，按原世代、停止版本和当次租约限权。提交确认不明时以新连接读回保留状态并对账。调用后记账失败不触发无条件重发。
 
@@ -259,7 +263,9 @@ CREATE INDEX IF NOT EXISTS idx_code_events_run_applied_terminal
 
 实施仅涉及上述后端与 Worker 边界，`apps/web` 不进入 R8 重构范围。继续复用既有工作树 helper、目录授权与权限检查、`resolveFinalTurnText`、脱敏入口和 B2-2 agy 排队规则。原型形式为第 3 节样例与流程图。
 
-**迁移和退版。** 已提交的 `0048` 按原文件顺序应用或跳过。`_nbot_migrations` 以文件名为键，原地扩写 0048 无法让已跑过的环境补齐。新文件负责余下列与索引。实现后用 0047、0048 快照和空库三套数据验证，检查重复运行、历史快照和仍活跃队列。应用版本切换前加密备份并等待停派、在途对账及停止对账，先完成增量 DDL，再切换单写 Hub 与 Worker 客户端。旧版本连接仅在第 6 节的兼容边界内工作。退版时先暂停派发，结清新格式未决接收、待停止和待结算记录，再退应用版本，增量字段及索引保留。未能确认的任务在重新开放执行前按安全中断流程交代状态。
+**迁移和退版。** 已提交的 `0048` 按原文件顺序应用或跳过。`_nbot_migrations` 以文件名为键，原地扩写 0048 无法让已跑过的环境补齐。新文件负责余下列与索引。实现后用 0047、0048 快照和空库三套数据验证，检查重复运行、历史快照和仍活跃队列。应用版本切换前加密备份并等待停派、在途对账及停止对账，先完成增量 DDL，再切换单写 Hub 与 Worker 客户端。现行握手按 §6.2 拒绝旧连接。退版时先暂停派发，结清新格式未决接收、待停止和待结算记录，再退应用版本，增量字段及索引保留。未能确认的任务在重新开放执行前按安全中断流程交代状态。
+
+退版前按会话和消息键逐项核对 `receipt_expired` 输入：查明物理停止证明及关联子任务结算结果。已有证据的逐项结清；仍缺证明的逐项交代未知结果、待确认的停止版本及待回放的子任务结算，保留停止门禁与证据。不得静默标为完成或跳过停止确认。
 
 **03 第 1.2 节与第 5 节登记。** 第 1.2 节原文仍是「本批不新增数据库迁移」，第 5 节保留原先的迁移决定与前端适配记录。由 `wf-plan` 或实施交接按原表登记这次局部覆盖，并在第 1.2 节该禁区旁引用第 5 节的已拍板条目。条目回链本文 §6.1、§7 和 §8。01 第 4 节的业务口径与现有四种队列状态继续适用。
 
@@ -267,8 +273,20 @@ CREATE INDEX IF NOT EXISTS idx_code_events_run_applied_terminal
 | --- | --- | --- | --- |
 | 2026-12-13 · S1/S2/S4 | 收录 `0048_code_dispatch_generation.sql` 已提交的事实，该文件最后一次变更见 `5348b2c`。 | 执行中的结构变化已有专题记录。原第 1.2 节的覆盖以同表 0049 决策条目承接。 | `仅记录(不改契约)` |
 | 2026-12-13 · S1/S2/S4 | 0049 追加向前兼容字段和索引，沿用原有业务状态及客户端契约。 | 覆盖 03 §1.2 的「不新增数据库迁移」，附本文件作为 02 实现依据。01 第 4 节无需改动。R8 实施回填迁移、探针和实际验证证据。 | `已拍板(覆盖契约)` |
+| 2026-12-21 · e1032 | 主人拍板先停旧 Hub 与 Worker，再成套升级。 | §6.2 以 `authorizationSync === 3` 为握手条件，拒绝 pre-v1、v1、v2，覆盖 R8-BIZ-2、R8-BIZ-3、R8-ENG-1 的混跑口径。 | `已拍板(覆盖契约)` |
+| 2026-12-21 · e1032 | 主人拍板保持项目撤权锁顺序。 | 沿用 §5 全项目有序 `G → S` 原子事务，不拆事务；批 C 以目录收紧与停止解耦、超时游标推进缓解阻塞。 | `仅记录(不改契约)` |
 
 `待拍板(受阻)` 只用于实施碰到新的契约硬冲突或必要环境缺失，例如无法按单写切换或无法得到迁移输入。`已废止` 用于被新决策明确取代的执行变更。已有 0048 继续登记为已发生事实，03 的历史行照实保留。第 1.2 节的迁移例外以 `已拍板(覆盖契约)` 的覆盖条目为准。本文附登记内容供下一阶段回写，当前工作区写入范围为本专题 02 一份文档。
+
+#### R8 尾项收口索引
+
+| 批次 | 本地提交 | 收口范围 | 状态 |
+| --- | --- | --- | --- |
+| A | `dd67dbd7` | R8-BIZ-1、R8-ENG-7 | 待独立双轴复审 |
+| B | `bbe53e68` | R8-ENG-2 | 待独立双轴复审 |
+| C | `95fcd9b5` | e1032 拒旧连接、R8-BIZ-4、R8-ENG-3、R8-ENG-5（超时游标推进、目录收紧与停止解耦） | 待独立双轴复审 |
+| D | `b1be888e` | R8-ENG-4、R8-ENG-6，对齐 `codeSendQueueAck:603` | 待独立双轴复审 |
+| E | `d443a60f` | R8-BIZ-5，4 个浏览器联测脚本的 `hello` 对齐 v3 | 待独立双轴复审 |
 
 #### 交付前 7 项自检结果
 
