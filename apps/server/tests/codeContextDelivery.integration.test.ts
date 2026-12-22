@@ -71,11 +71,12 @@ async function makeFixture(home: string, cleanup: Array<() => Promise<unknown> |
           { id: 'project.hint:agents', available: true, read: null },
           { id: 'builtin.skill:wf-execute', available: true, read: null },
           { id: 'builtin.general', available: true, read: null },
-        ] } } : {};
+        ] } } : frame.method === 'projects.sync_dirs'
+        ? { authorizedDirs: (req as { authorizedDirs?: unknown } | undefined)?.authorizedDirs, authorizationApplied: true } : {};
       ws.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
     });
     ws.send(JSON.stringify({ type: 'worker.hello', payload: { installId: identity, contextProtocol,
-      dispatchProtocol: 1, receiptStoreId, nodeKey: 'delivery-worker', agents: { codex: { ready: true } }, ...extra } }));
+      dispatchProtocol: 1, receiptStoreId, authorizationSync: 3, nodeKey: 'delivery-worker', agents: { codex: { ready: true } }, ...extra } }));
     await vi.waitFor(() => expect(hub.workerHub.isQueueDispatchReady()).toBe(true), { timeout: 5000 });
   };
   const sendFrame = (type: string, payload: Record<string, unknown>) => {

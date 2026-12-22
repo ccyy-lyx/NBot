@@ -1874,14 +1874,17 @@ describe('S13 第1轮回修第2组：逻辑承接、微秒精度与恢复中途�
       workerWs = new WebSocket(`${address.replace(/^http/, 'ws')}/ws/worker`, { headers: { 'x-worker-token': workerToken } });
       await new Promise<void>((resolve, reject) => { workerWs!.once('open', resolve); workerWs!.once('error', reject); });
       workerWs.on('message', (raw) => {
-        const frame = JSON.parse(raw.toString()) as { type: string; reqId?: string };
+        const frame = JSON.parse(raw.toString()) as { type: string; reqId?: string; method?: string;
+          params?: { authorizedDirs?: unknown } };
         if (frame.type === 'rpc.request' && frame.reqId) {
-          workerWs!.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data: {} }));
+          const data = frame.method === 'projects.sync_dirs'
+            ? { authorizedDirs: frame.params?.authorizedDirs, authorizationApplied: true } : {};
+          workerWs!.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
         }
       });
       workerWs.send(JSON.stringify({ type: 'worker.hello', payload: {
         installId, nodeKey: 'g2-online-node', agents: { codex: { ready: true } },
-        dispatchProtocol: 1, receiptStoreId: randomUUID(),
+        dispatchProtocol: 1, receiptStoreId: randomUUID(), authorizationSync: 3,
       } }));
       let onlineNodeId = '';
       await waitUntil(async () => {

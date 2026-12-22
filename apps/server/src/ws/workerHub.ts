@@ -62,7 +62,7 @@ import {
 } from '../services/codeSessionContext.js';
 import {
   advanceProjectRevocation, confirmRevokedSessionStop, findProjectRevocationNode, readProjectRevocationBatch,
-  PROJECT_REVOCATIONS_KEY, type CodeProjectRevocation,
+  recordProjectRevocationProbe, PROJECT_REVOCATIONS_KEY, type CodeProjectRevocation,
 } from '../services/codeProjectRevocations.js';
 import type { ClientHub } from './clientHub.js';
 
@@ -73,6 +73,12 @@ const MAX_WORKER_GRACE_MS = 120_000;
 const RPC_TIMEOUT_MS = 20_000;
 const PROJECT_CONTROL_TIMEOUT_MS = 2_000;
 const PROJECT_REPLAY_TIMEOUT_MS = 1_000;
+/** 单次授权对账最多轮转的撤权批数，避免单批超时/未全确认时紧循环。 */
+const PROJECT_REVOCATION_MAX_ROUNDS = 2;
+/** 未结清撤权停止的限速重放间隔：游标轮转覆盖全部目标，不阻塞其他项目派发。 */
+const PROJECT_REVOCATION_RETRY_MS = 1_000;
+/** e1032 成套升级：现行 Worker 必须声明 authorizationSync=3（分段准备与撤权授权协议）。 */
+const REQUIRED_AUTHORIZATION_SYNC = 3;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
 const MAX_TURN_BUFFERS = 128;
 const MAX_EVENT_TEXT_BYTES = 64 * 1024;
@@ -593,6 +599,9 @@ export class WorkerHub {
   private readonly authorizationSyncSockets = new WeakSet<WebSocket>();
   private readonly preciseAuthorizationSockets = new WeakSet<WebSocket>();
   private readonly authorizationPendingSockets = new WeakSet<WebSocket>();
+  /** e1032：协议过旧被拒绝的 socket，关闭事件不得触发断线重连/离线状态机。 */
+  private readonly rejectedSockets = new WeakSet<WebSocket>();
+  private revocationRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly contextInstalls = new WeakMap<WebSocket, string>();
   private readonly completingTerminals = new Set<string>();
   private nodeKey = 'primary-pc';
@@ -678,6 +687,10 @@ export class WorkerHub {
    */
   public async pauseForMaintenance(): Promise<void> {
     this.clearReconnectTimer();
+    if (this.revocationRetryTimer) {
+      clearTimeout(this.revocationRetryTimer);
+      this.revocationRetryTimer = null;
+    }
     this.reconnectDeadlineAt = null;
     const socket = this.socket;
     this.socket = null;
@@ -925,6 +938,11 @@ export class WorkerHub {
             return;
           }
           clearTimeout(authTimer);
+          // e1032 成套升级：先拒绝旧协议，再登记/替换在线连接，旧连接不得覆盖当前连接或改动任何待办状态。
+          if (msg.payload.authorizationSync !== REQUIRED_AUTHORIZATION_SYNC) {
+            this.rejectOutdatedWorker(socket, msg.payload.authorizationSync);
+            return;
+          }
           if (this.registeringSockets.has(socket) || this.socket === socket) return;
           this.registeringSockets.set(socket, []);
           this.trackWork(this.handleWorkerHello(socket, msg.payload).catch((err) => {
@@ -991,11 +1009,40 @@ export class WorkerHub {
         clearTimeout(authTimer);
         this.registeringSockets.delete(socket);
         if (this.maintenance && !this.maintenance.isAccepting()) return;
+        // 被拒绝的旧协议 socket 从未注册，也不得触发断线宽限/离线或影响当前连接。
+        if (this.rejectedSockets.has(socket)) return;
         if (this.socket === socket || this.socket === null) {
           this.handleWorkerDisconnect('socket_closed');
         }
       });
     });
+  }
+
+  /** e1032：旧协议 Worker 返回清晰的成套升级错误并关闭该 socket，不注册、不覆盖当前在线连接。 */
+  private rejectOutdatedWorker(socket: WebSocket, authorizationSync: unknown): void {
+    this.rejectedSockets.add(socket);
+    this.logger.warn(
+      { authorizationSync: typeof authorizationSync === 'number' ? authorizationSync : null },
+      '拒绝旧协议 Worker，请先成套升级 Worker'
+    );
+    try {
+      if (socket.readyState === 1) {
+        socket.send(JSON.stringify({
+          type: 'worker.error',
+          payload: {
+            code: 'WORKER_UPGRADE_REQUIRED',
+            message: '请先成套升级 Worker（当前要求 authorizationSync: 3）',
+          },
+        }));
+      }
+    } catch {
+      // 忽略发送失败，仍须关闭该连接
+    }
+    try {
+      socket.close(4003, '请先成套升级 Worker');
+    } catch {
+      // 忽略关闭失败
+    }
   }
 
   private async handleWorkerPayload(socket: WebSocket, type: string, payload: Record<string, unknown>): Promise<void> {
@@ -1138,6 +1185,10 @@ export class WorkerHub {
   public close(): void {
     this.closed = true;
     this.clearReconnectTimer();
+    if (this.revocationRetryTimer) {
+      clearTimeout(this.revocationRetryTimer);
+      this.revocationRetryTimer = null;
+    }
     this.reconnectDeadlineAt = null;
     this.connectionState = 'offline';
     if (this.watchdogTimer) {
@@ -1391,6 +1442,7 @@ export class WorkerHub {
     if (!revocation) return true;
     if (!connection || connection.nodeId !== nodeId || this.captureCodeControlConnection()?.identity !== connection.identity) return false;
     const socket = connection.identity as WebSocket;
+    const installId = connection.installId ?? null;
     if (!this.preciseAuthorizationSockets.has(socket)) {
       if (revocation.directoriesApplied) {
         await this.reconcileLegacyProjectRevocations(nodeId, socket, [revocation]);
@@ -1401,14 +1453,19 @@ export class WorkerHub {
       socket.close(1012, 'Worker project authorization changed');
       return false;
     }
-    try {
-      const directories = await this.codeAuthorizedDirectories(nodeId);
-      const applied = await this.applyProjectRevocation(nodeId, socket, revocation, directories);
-      if (applied && !await findProjectRevocationNode(this.dbContext, projectId)) return true;
-    } catch (error) {
-      this.logger.warn({ nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '本机撤权等待确认');
+    const directories = await this.codeAuthorizedDirectories(nodeId);
+    if (!this.isCurrentAuthorizationSocket(socket, nodeId, installId)) return false;
+    // 阶段一：只在当前 socket、同安装且授权代际匹配时接受目录收紧证明并落盘；绝不在收到证明前标真。
+    const outcome = await this.applyProjectRevocation(nodeId, socket, revocation, directories);
+    if (outcome.completed) return true;
+    if (!outcome.directoriesApplied) {
+      // 未取得目录收紧证明前不得开放派发；交给授权对账重新证明（快照失败按 R8-ENG-3 关闭当前连接）。
+      if (this.captureCodeControlConnection()?.identity === socket) this.scheduleAuthorizationReconcile(socket);
+      return false;
     }
-    if (this.captureCodeControlConnection()?.identity === socket) this.scheduleAuthorizationReconcile(socket);
+    // 阶段二：目录已收紧，有限窗口内等未确认停止的精确 stopEpoch ACK；超时仍保留待办并限速重放，不挡其他项目。
+    if (await this.waitForRevocationStops(nodeId, projectId, socket, PROJECT_CONTROL_TIMEOUT_MS)) return true;
+    this.scheduleProjectRevocationReplay();
     return false;
   }
 
@@ -1419,44 +1476,178 @@ export class WorkerHub {
     setImmediate(() => this.retryWorkerReconcile());
   }
 
+  /** 未结清撤权停止的限速重放；不阻塞其他项目派发，也不删除任何未确认目标。 */
+  private scheduleProjectRevocationReplay(): void {
+    if (this.closed || this.revocationRetryTimer) return;
+    this.revocationRetryTimer = setTimeout(() => {
+      this.revocationRetryTimer = null;
+      if (this.closed) return;
+      void this.retryProjectRevocations().catch((error: unknown) => {
+        this.logger.warn(
+          { errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+          '撤权停止限速重放失败'
+        );
+      });
+    }, PROJECT_REVOCATION_RETRY_MS);
+    this.revocationRetryTimer.unref?.();
+  }
+
   /** 在线周期补偿持久化确认失败，仍按当前安装串行处理。 */
   public async retryProjectRevocations(): Promise<void> {
-    const connection = this.captureCodeDispatchConnection();
+    const connection = this.captureCodeControlConnection();
     if (!connection) return;
     if (!(await readProjectRevocationBatch(this.dbContext, connection.nodeId)).length) return;
     await withCodeNodeAuthorization(this.dbContext, connection.nodeId, async () => {
-      if (this.captureCodeDispatchConnection()?.identity !== connection.identity) return;
+      if (this.captureCodeControlConnection()?.identity !== connection.identity) return;
       const socket = connection.identity as WebSocket;
+      const installId = connection.installId ?? null;
       const pending = await readProjectRevocationBatch(this.dbContext, connection.nodeId);
-      if (!pending.length || this.captureCodeDispatchConnection()?.identity !== socket) return;
-      // 删除提交后收到的停止终态不能替代目录确认。仅目录已同步的旧待办可以直接补停。
-      if (this.preciseAuthorizationSockets.has(socket) || pending.some(({ directoriesApplied }) => !directoriesApplied)) {
+      if (!pending.length || this.captureCodeControlConnection()?.identity !== socket) return;
+      // 旧协议兜底：目录未同步时需要完整授权对账；已同步则补发停止并落盘目录证明。
+      if (!this.preciseAuthorizationSockets.has(socket)) {
+        if (pending.some(({ directoriesApplied }) => !directoriesApplied)) this.scheduleAuthorizationReconcile(socket);
+        else await this.reconcileLegacyProjectRevocations(connection.nodeId, socket, pending);
+        return;
+      }
+      const dirs = await this.codeAuthorizedDirectories(connection.nodeId);
+      if (!this.isCurrentAuthorizationSocket(socket, connection.nodeId, installId)) return;
+      await this.replayProjectRevocations(connection.nodeId, socket, dirs, PROJECT_REPLAY_TIMEOUT_MS);
+      if (!this.isCurrentAuthorizationSocket(socket, connection.nodeId, installId)) return;
+      const remaining = await readProjectRevocationBatch(this.dbContext, connection.nodeId);
+      if (!remaining.length) return;
+      if (remaining.some(({ directoriesApplied }) => !directoriesApplied)) {
+        // 仍未取得目录收紧证明：进入授权对账取得证明；失败按 R8-ENG-3 关闭当前连接。
         this.scheduleAuthorizationReconcile(socket);
-      } else await this.reconcileLegacyProjectRevocations(connection.nodeId, socket, pending);
+        return;
+      }
+      // 游标已推进：固定间隔轮转剩余待办，覆盖全部未确认停止。
+      this.scheduleProjectRevocationReplay();
     });
   }
 
+  /** 当前连接仍是同一 socket，节点归属与安装身份一致。 */
+  private isCurrentAuthorizationSocket(socket: WebSocket, nodeId: string, installId: string | null): boolean {
+    if (this.closed || this.socket !== socket || this.nodeId !== nodeId ||
+        (this.workerInstallId ?? null) !== installId) return false;
+    const current = this.captureCodeControlConnection();
+    return Boolean(current && current.identity === socket && current.nodeId === nodeId &&
+      (current.installId ?? null) === installId);
+  }
+
+  /** 授权证明还必须属于同一授权代际，避免并发授权变更前的旧快照被当作现行证明。 */
+  private sameAuthorizationConnection(
+    socket: WebSocket, nodeId: string, expected: { installId: string | null; generation: number },
+  ): boolean {
+    return this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) &&
+      this.authorizationGeneration === expected.generation;
+  }
+
+  /**
+   * 撤权两阶段执行的一步：调用 Worker 收紧目录并收集已完成停止。
+   * 仅在当前 socket、同安装且授权代际匹配时接受目录收紧证明；RPC 超时/未确认/无证明时推进探测游标，
+   * 保留全部未确认停止目标，返回结果不抛错，由调用方决定是否继续对账。
+   */
   private async applyProjectRevocation(
     nodeId: string, socket: WebSocket, revocation: CodeProjectRevocation, authorizedDirs: string[], timeout = PROJECT_CONTROL_TIMEOUT_MS,
-  ): Promise<boolean> {
+  ): Promise<{ directoriesApplied: boolean; completed: boolean }> {
     const { projectId, stops } = revocation;
-    if (this.captureCodeControlConnection()?.identity !== socket) return false;
-    const synced = await this.callWorkerRpc<{ projectId?: string; authorizationApplied?: boolean; stoppedSessionIds?: string[];
-      authorizedDirs?: string[] }>('projects.revoke', {
-      projectId, authorizedDirs, stops,
-    }, timeout);
-    if (Array.isArray(synced?.authorizedDirs) && this.socket === socket && this.nodeId === nodeId) {
+    const probeAfter = stops.at(-1)?.sessionId;
+    const connection = this.captureCodeControlConnection();
+    if (!connection || connection.identity !== socket || connection.nodeId !== nodeId) {
+      return { directoriesApplied: false, completed: false };
+    }
+    const expected = { installId: connection.installId ?? null, generation: this.authorizationGeneration };
+    type RevocationResponse = { projectId?: string; authorizationApplied?: boolean; directoriesApplied?: boolean;
+      stoppedSessionIds?: string[]; authorizedDirs?: string[] };
+    let synced: RevocationResponse | undefined;
+    try {
+      synced = await this.callWorkerRpc<RevocationResponse>('projects.revoke', {
+        projectId, authorizedDirs, stops,
+      }, timeout);
+    } catch (error) {
+      this.logger.warn(
+        { nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+        '撤权目录收紧 RPC 失败，保留待办并推进探测游标'
+      );
+      // R8-ENG-5：超时也必须推进持久探测游标以覆盖后续目标；绝不删除或确认任何停止目标。
+      if (this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) && probeAfter) {
+        await recordProjectRevocationProbe(this.dbContext, nodeId, projectId, probeAfter);
+      }
+      return { directoriesApplied: false, completed: false };
+    }
+    // 旧连接/过期授权代际的迟到回包不得作为目录收紧证明或更新在线授权目录。
+    if (!this.sameAuthorizationConnection(socket, nodeId, expected)) {
+      if (this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) && probeAfter) {
+        await recordProjectRevocationProbe(this.dbContext, nodeId, projectId, probeAfter);
+      }
+      return { directoriesApplied: false, completed: false };
+    }
+    const confirmed = synced?.stoppedSessionIds;
+    const proofValid = synced?.projectId === projectId && synced?.authorizationApplied === true &&
+      Array.isArray(confirmed) && new Set(confirmed).size === confirmed.length &&
+      confirmed.every((id) => stops.some(({ sessionId }) => sessionId === id));
+    if (!proofValid) {
+      // 未收到有效目录收紧证明：不把 directoriesApplied 标真，游标照常推进覆盖后续批次。
+      if (probeAfter) await recordProjectRevocationProbe(this.dbContext, nodeId, projectId, probeAfter);
+      return { directoriesApplied: false, completed: false };
+    }
+    if (Array.isArray(synced?.authorizedDirs)) {
       this.activeAuthorizedDirs = synced.authorizedDirs
         .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
       this.authorizationGeneration += 1;
     }
-    const confirmed = synced?.stoppedSessionIds;
-    if (synced?.projectId !== projectId || synced.authorizationApplied !== true || !Array.isArray(confirmed) ||
-        new Set(confirmed).size !== confirmed.length || !confirmed.every((id) => stops.some(({ sessionId }) => sessionId === id))) return false;
     await advanceProjectRevocation(this.dbContext, nodeId, projectId, confirmed.map((sessionId) => ({
       sessionId, stopEpoch: stops.find((stop) => stop.sessionId === sessionId)!.stopEpoch,
-    })), true, stops.at(-1)?.sessionId);
-    return confirmed.length === stops.length;
+    })), true, probeAfter);
+    return { directoriesApplied: true, completed: !await findProjectRevocationNode(this.dbContext, projectId) };
+  }
+
+  /**
+   * R8-ENG-5：按持久游标逐批轮转待撤权项目（每批 ≤4 项目 × ≤16 停止目标）。
+   * 单批超时/未全确认时游标已推进并限速下一轮，保证后续目标被覆盖；目录证明未齐时最多转两轮避免紧循环。
+   */
+  private async replayProjectRevocations(
+    nodeId: string, socket: WebSocket, authorizedDirs: string[], timeout: number,
+  ): Promise<void> {
+    const current = () => this.captureCodeControlConnection()?.identity === socket && this.nodeId === nodeId;
+    for (let round = 0; round < PROJECT_REVOCATION_MAX_ROUNDS; round += 1) {
+      if (!current()) return;
+      const batch = await readProjectRevocationBatch(this.dbContext, nodeId);
+      if (!batch.length) return;
+      for (const revocation of batch) {
+        if (!current()) return;
+        await this.applyProjectRevocation(nodeId, socket, revocation, authorizedDirs, timeout);
+      }
+      if (!current()) return;
+      const remaining = await readProjectRevocationBatch(this.dbContext, nodeId);
+      if (!remaining.length) return;
+      // 只在仍有目录收紧证明缺失时继续本轮轮转；仅剩停止确认的交给限速重放重放下一批目标。
+      if (!remaining.some(({ directoriesApplied }) => !directoriesApplied)) return;
+    }
+  }
+
+  /** 快照同步成功即证明当前连接已按权威目录收紧：为尚未标真的撤权落盘证明，保留全部未确认停止。 */
+  private async markRevocationDirectoriesApplied(
+    nodeId: string, socket: WebSocket, installId: string | null, pending: CodeProjectRevocation[],
+  ): Promise<boolean> {
+    for (const revocation of pending) {
+      if (revocation.directoriesApplied) continue;
+      if (!this.isCurrentAuthorizationSocket(socket, nodeId, installId)) return false;
+      await advanceProjectRevocation(this.dbContext, nodeId, revocation.projectId, [], true);
+    }
+    return this.isCurrentAuthorizationSocket(socket, nodeId, installId);
+  }
+
+  /** 目录收紧已证明后，在有限窗口内等待未确认停止的精确 ACK；连接变化立即停止等待。 */
+  private async waitForRevocationStops(
+    nodeId: string, projectId: string, socket: WebSocket, timeoutMs: number,
+  ): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (!await findProjectRevocationNode(this.dbContext, projectId)) return true;
+      if (this.closed || this.captureCodeControlConnection()?.identity !== socket || Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
   }
 
   private async reconcileLegacyProjectRevocations(nodeId: string, socket: WebSocket, pending: CodeProjectRevocation[]): Promise<void> {
@@ -1477,34 +1668,27 @@ export class WorkerHub {
     return dirs.map(({ abs_path }) => abs_path);
   }
 
-  /** 重连时在安装授权入口内替换受 Hub 管理的目录和权限。在线变更走精确目标。 */
-  private async syncCodeAuthorization(nodeId: string, socket: WebSocket): Promise<boolean> {
-    const current = () => this.captureCodeControlConnection()?.identity === socket && this.nodeId === nodeId;
-    if (!current()) return false;
+  /**
+   * 重连时在安装授权入口内替换受 Hub 管理的目录和权限。在线变更走精确目标。
+   * 返回 ok 才开放派发；retry 表示同一连接授权代际已变化需重取；stale 表示连接已过期；
+   * 快照 RPC 抛错或校验失败直接抛出，由调用方按 R8-ENG-3 关闭当前 socket。
+   */
+  private async syncCodeAuthorization(nodeId: string, socket: WebSocket): Promise<'ok' | 'retry' | 'stale'> {
+    const connection = this.captureCodeControlConnection();
+    if (!connection || connection.identity !== socket || connection.nodeId !== nodeId) return 'stale';
+    const installId = connection.installId ?? null;
+    const current = () => this.isCurrentAuthorizationSocket(socket, nodeId, installId);
+    if (!current()) return 'stale';
     await retryCodeDispatchStops(this.dbContext, this);
-    const revocations = await readProjectRevocationBatch(this.dbContext, nodeId);
     const dirs = await this.codeAuthorizedDirectories(nodeId);
     const precise = this.preciseAuthorizationSockets.has(socket);
     if (precise) {
-      let acknowledged = true;
-      for (const revocation of revocations) {
-        if (!current()) return false;
-        try {
-          if (!await this.applyProjectRevocation(nodeId, socket, revocation, dirs, PROJECT_REPLAY_TIMEOUT_MS)) acknowledged = false;
-        } catch (error) {
-          this.logger.warn({ nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '本机撤权待下次对账');
-          acknowledged = false;
-        }
-      }
-      if (!acknowledged) return false;
-      if (revocations.length && (await readProjectRevocationBatch(this.dbContext, nodeId)).length) {
-        // 有进展时马上安排下一批。每次重新进入授权串行队列。
-        setImmediate(() => this.retryWorkerReconcile());
-        return false;
-      }
+      // 阶段一：重放撤权目录收紧（Worker 收到后先确认目录收紧，再独立推进会话停止）。
+      await this.replayProjectRevocations(nodeId, socket, dirs, PROJECT_REPLAY_TIMEOUT_MS);
+      if (!current()) return 'stale';
     }
     const permissions = await resolveEffectivePermissions(this.dbContext, { nodeId });
-    if (!current()) return false;
+    if (!current()) return 'stale';
     // 旧 Worker 按原有设置帧顺序收紧。现行 Worker 还确认整个权限快照。
     const modern = this.authorizationSyncSockets.has(socket);
     if (!modern) {
@@ -1518,18 +1702,44 @@ export class WorkerHub {
       registrationComplete: true,
     };
     type AuthorizationResponse = { authorizedDirs?: string[]; authorizationApplied?: boolean };
-    const synced = revocations.length
+    const pendingRevocations = await readProjectRevocationBatch(this.dbContext, nodeId);
+    const expected = { installId, generation: this.authorizationGeneration };
+    if (!this.sameAuthorizationConnection(socket, nodeId, expected)) return current() ? 'retry' : 'stale';
+    const synced = pendingRevocations.length
       ? await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshot, PROJECT_CONTROL_TIMEOUT_MS)
       : await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshot);
-    if (Array.isArray(synced?.authorizedDirs) && this.socket === socket && this.nodeId === nodeId) {
+    // R8-ENG-3：只把当前 socket、同安装、同授权代际的响应当作证明；旧连接/过期代际的迟到结果直接作废。
+    if (!this.sameAuthorizationConnection(socket, nodeId, expected)) {
+      return current() ? 'retry' : 'stale';
+    }
+    const snapshotValid = modern
+      ? synced?.authorizationApplied === true && Array.isArray(synced?.authorizedDirs)
+      : !precise || pendingRevocations.length === 0 || Array.isArray(synced?.authorizedDirs);
+    if (!snapshotValid) {
+      // 校验失败必须关闭当前 socket（调用方处理），确保 /read 等 RPC 不能继续使用旧目录名单。
+      throw new Error(modern ? 'Worker 未确认权限同步' : '旧 Worker 未确认授权目录');
+    }
+    if (Array.isArray(synced?.authorizedDirs)) {
       this.activeAuthorizedDirs = synced.authorizedDirs
         .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
       this.authorizationGeneration += 1;
     }
-    if (modern && synced?.authorizationApplied !== true) throw new Error('Worker 未确认权限同步');
-    if (!precise && revocations.length && !Array.isArray(synced?.authorizedDirs)) throw new Error('旧 Worker 未确认授权目录');
-    if (!precise) await this.reconcileLegacyProjectRevocations(nodeId, socket, revocations);
-    return current();
+    if (!precise) {
+      await this.reconcileLegacyProjectRevocations(nodeId, socket, pendingRevocations);
+      return current() ? 'ok' : 'stale';
+    }
+    if (pendingRevocations.length) {
+      // 快照已在当前连接上证明目录收紧：为尚未标真的撤权落盘 directoriesApplied，未确认停止保持原样。
+      const marked = await this.markRevocationDirectoriesApplied(nodeId, socket, installId, pendingRevocations);
+      if (!marked) return current() ? 'retry' : 'stale';
+    }
+    const remaining = await readProjectRevocationBatch(this.dbContext, nodeId);
+    if (remaining.some(({ directoriesApplied }) => !directoriesApplied)) {
+      // 仍有撤权未获得本连接上的目录收紧证明：不得开放派发，立即按同一连接重试。
+      return current() ? 'retry' : 'stale';
+    }
+    if (remaining.length) this.scheduleProjectRevocationReplay();
+    return current() ? 'ok' : 'stale';
   }
 
   /** 升级后只承接可核对的历史活跃快照，无主会话以中断收口。 */
@@ -1583,14 +1793,33 @@ export class WorkerHub {
     try {
       if (this.authorizationPendingSockets.has(socket) && this.nodeId) {
         const nodeId = this.nodeId;
-        const ready = await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
-          const synced = await this.syncCodeAuthorization(nodeId, socket);
-          if (synced) {
-            this.authorizationPendingSockets.delete(socket);
-            this.authorizationGeneration += 1;
-          }
-          return synced;
-        });
+        let ready = false;
+        try {
+          ready = await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              const synced = await this.syncCodeAuthorization(nodeId, socket);
+              if (synced === 'retry') {
+                // 同一连接上授权代际在快照期间变化：立即按新代际重取一次，仍失败则留给周期对账。
+                if (this.socket !== socket || this.nodeId !== nodeId || !this.isOnline()) return false;
+                continue;
+              }
+              if (synced !== 'ok') return false;
+              // 仅当同步结果属于当前 socket/安装/授权代际时才开放派发。
+              this.authorizationPendingSockets.delete(socket);
+              this.authorizationGeneration += 1;
+              return true;
+            }
+            return false;
+          });
+        } catch (err) {
+          this.logger.warn(
+            { errorDetail: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+            'Worker 授权快照同步失败，关闭当前连接'
+          );
+          // R8-ENG-3：快照同步抛错或校验失败时关闭失败对应的当前 socket；过期旧连接不得误关新连接。
+          this.invalidateAuthorizationSocket(socket, 'Authorization snapshot sync failed');
+          return;
+        }
         if (!ready) return;
       }
       if (this.socket !== socket || !this.isOnline()) return;
@@ -1617,6 +1846,22 @@ export class WorkerHub {
           'Worker 上线补派队列失败'
         );
       });
+    }
+  }
+
+  /**
+   * R8-ENG-3：授权快照同步失败后让该连接立即离线并关闭，close 事件到达前单聊 /read 等 RPC 也不能再用旧目录名单；
+   * 严格核对 socket 实例：只有仍为当前连接的失败 socket 才关闭，旧连接的迟到失败绝不误关新连接。
+   */
+  private invalidateAuthorizationSocket(socket: WebSocket, reason: string): void {
+    if (this.closed || this.socket !== socket) return;
+    this.handleWorkerDisconnect('authorization_sync_failed');
+    if (socket.readyState === 0 || socket.readyState === 1) {
+      try {
+        socket.close(1011, reason);
+      } catch {
+        // 忽略关闭失败
+      }
     }
   }
 

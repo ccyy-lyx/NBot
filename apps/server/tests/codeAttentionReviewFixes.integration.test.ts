@@ -143,7 +143,8 @@ async function makeReviewFixture(
         }
       };
       if (!handler) {
-        reply({});
+        reply(frame.method === 'projects.sync_dirs'
+          ? { authorizedDirs: frame.params?.authorizedDirs, authorizationApplied: true } : {});
         return;
       }
       void Promise.resolve()
@@ -166,6 +167,7 @@ async function makeReviewFixture(
           agents: { codex: { ready: true } },
           dispatchProtocol: 1,
           receiptStoreId,
+          authorizationSync: 3,
         },
       })
     );

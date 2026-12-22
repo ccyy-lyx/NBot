@@ -126,6 +126,19 @@ export function readProjectRevocationBatch(db: DbTx, nodeId: string, projectId: 
     [nodeId, projectId, PROJECT_BATCH_SIZE, STOP_BATCH_SIZE]);
 }
 
+/**
+ * R8-ENG-5：单批撤权停止 RPC 超时或未全确认时也推进持久探测游标，让后续批次轮转覆盖剩余目标。
+ * 只写 probeAfter/probedAt，绝不确认、删除或改写任何未确认停止目标与目录收紧标记。
+ */
+export async function recordProjectRevocationProbe(
+  tx: DbTx, nodeId: string, projectId: string, probeAfter: string,
+): Promise<void> {
+  await tx.query(`UPDATE worker_nodes SET agents_status = jsonb_set(agents_status, '{${PROJECT_REVOCATIONS_KEY}}',
+    (agents_status->'${PROJECT_REVOCATIONS_KEY}') || jsonb_build_object($2::text,
+      (agents_status->'${PROJECT_REVOCATIONS_KEY}'->$2::text) || jsonb_build_object('probeAfter', $3::text, 'probedAt', NOW())))
+    WHERE id=$1 AND (agents_status->'${PROJECT_REVOCATIONS_KEY}') ? $2::text`, [nodeId, projectId, probeAfter]);
+}
+
 /** 每批只移除已被对应停止版本确认的目标，目录收紧且没有剩余停止时才删除待办。 */
 export async function advanceProjectRevocation(
   tx: DbTx, nodeId: string, projectId: string, confirmed: Array<string | ConfirmedProjectRevocationStop>,

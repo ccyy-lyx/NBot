@@ -133,7 +133,7 @@ async function connectPerfWorker(
   });
   send('worker.hello', {
     installId: options.installId, nodeKey: options.nodeKey, agents: { codex: { ready: true } },
-    dispatchProtocol: 1, receiptStoreId: options.receiptStoreId,
+    dispatchProtocol: 1, receiptStoreId: options.receiptStoreId, authorizationSync: 3,
   });
   const heartbeat = setInterval(() => {
     if (ws.readyState !== WebSocket.OPEN) return;

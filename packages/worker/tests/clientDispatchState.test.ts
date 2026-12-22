@@ -112,6 +112,17 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
   function send(type: string, payload: Record<string, unknown>) {
     sockets.at(-1)!.send(JSON.stringify({ type, payload }));
   }
+  function sendRpc(reqId: string, method: string, params: Record<string, unknown>) {
+    sockets.at(-1)!.send(JSON.stringify({ type: 'rpc.request', reqId, method, params }));
+  }
+  async function waitForRpc(reqId: string) {
+    return vi.waitFor(() => {
+      const frame = received.find((candidate) => (candidate as Frame & { reqId?: string; method?: string }).reqId === reqId &&
+        (candidate as Frame & { method?: string }).method === undefined);
+      if (!frame) throw new Error(`等待 RPC 响应 ${reqId}`);
+      return frame as unknown as { type: string; reqId: string; ok: boolean; data?: unknown; error?: string };
+    }, { timeout: 10_000 });
+  }
   function run(clientMsgId: string, dispatchSeq: string, receiptStoreId: unknown, stopEpoch = '0', leaseToken = `lease-${clientMsgId}`) {
     send('code.run_turn', {
       sessionId: 'session-1', clientMsgId, dispatchSeq, stopEpoch, receiptStoreId, leaseToken,
@@ -124,7 +135,7 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.rm(workspace, { recursive: true, force: true, maxRetries: 5 });
   }
-  return { close, start, send, run, received, waitForFrame, sendCalls, home, references,
+  return { close, start, send, sendRpc, waitForRpc, run, received, waitForFrame, sendCalls, home, references,
     openCalls: () => openCalls, closeCalls: () => closeCalls, stop: async () => worker.stop() };
 }
 
@@ -467,6 +478,46 @@ describe('Worker 派发接收账本与停止门', () => {
       expect(h.received.some((frame) => frame.type === 'code.abort_ack')).toBe(false);
       expect(await fs.readFile(ledger, 'utf8')).toContain('"stopAckEpoch":"0"');
       expect(h.sendCalls).toEqual([]);
+    } finally {
+      gate.release();
+      await h.close();
+    }
+  });
+
+  it('projects.revoke 先独立回报目录收紧证明，挂起停止清理完成后逐个回精确 stopEpoch ACK', async () => {
+    const gate = barrier();
+    const h = await fixture(gate.promise);
+    try {
+      const { receiptStoreId } = await h.start();
+      h.run('old', '1', receiptStoreId);
+      const old = await h.waitForFrame('code.queue_ack', (p) => p.clientMsgId === 'old');
+      await vi.waitFor(() => expect(h.openCalls()).toBe(1));
+      const stops = [{ sessionId: 'session-1', stopEpoch: '1', runId: old.payload.runId }];
+      h.sendRpc('revoke-1', 'projects.revoke', { projectId: 'proj-1', authorizedDirs: [], stops });
+      // 单个停止仍被在途准备阻塞时，目录收紧证明必须先独立返回，且此时尚未确认停止。
+      const first = await h.waitForRpc('revoke-1');
+      expect(first).toMatchObject({ ok: true, data: {
+        projectId: 'proj-1', authorizationApplied: true, directoriesApplied: true,
+        stoppedSessionIds: [], authorizedDirs: [],
+      } });
+      expect(h.received.some((frame) => frame.type === 'code.abort_ack')).toBe(false);
+      // 放行在途准备后，后台清理完成才回带精确 stopEpoch/runId 的停止确认。
+      gate.release();
+      await h.waitForFrame('code.stream', (p) => p.kind === 'error' && p.runId === old.payload.runId);
+      const ack = await h.waitForFrame('code.abort_ack', (p) => p.sessionId === 'session-1' && p.stopEpoch === '1');
+      expect(ack.payload).toMatchObject({ sessionId: 'session-1', stopEpoch: '1', runId: old.payload.runId, receiptStoreId });
+      // 重放同一撤销请求：已确认目标直接回报，不重复清理。
+      h.sendRpc('revoke-2', 'projects.revoke', { projectId: 'proj-1', authorizedDirs: [], stops });
+      const replay = await h.waitForRpc('revoke-2');
+      expect(replay).toMatchObject({ ok: true, data: expect.objectContaining({ stoppedSessionIds: ['session-1'] }) });
+      // 被撤项目的迟到派活一律拒绝，不再起跑。
+      const before = h.received.length;
+      h.send('code.run_turn', { sessionId: 'session-2', projectId: 'proj-1', clientMsgId: 'blocked-project',
+        dispatchSeq: '1', stopEpoch: '0', receiptStoreId, leaseToken: 'lease-x', agentId: 'agy', cwd: path.dirname(h.home),
+        runtimeKind: 'acp', workflowSkill: 'none', prompt: 'x', permissionMode: 'full' });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(h.received.slice(before).some((frame) => frame.type === 'code.queue_ack')).toBe(false);
+      expect(h.openCalls()).toBe(1);
     } finally {
       gate.release();
       await h.close();

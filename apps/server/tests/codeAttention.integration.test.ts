@@ -235,13 +235,16 @@ async function makeAttentionFixture(
     worker = await connect('/ws/worker', { 'x-worker-token': workerToken });
     const ws = worker.ws;
     ws.on('message', (raw) => {
-      const frame = JSON.parse(raw.toString()) as Frame;
+      const frame = JSON.parse(raw.toString()) as Frame & { params?: Record<string, unknown> };
       if (!frame.reqId) return;
-      void Promise.resolve(rpc.get(frame.method ?? '')?.() ?? {}).then((data) => {
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
+      const handler = rpc.get(frame.method ?? '');
+      const data = handler ? handler() : frame.method === 'projects.sync_dirs'
+        ? { authorizedDirs: frame.params?.authorizedDirs ?? [], authorizationApplied: true } : {};
+      void Promise.resolve(data).then((resolved) => {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data: resolved }));
       });
     });
-    send('worker.hello', { installId, nodeKey: 'attention-worker', agents: { codex: { ready: true } }, dispatchProtocol: 1, receiptStoreId });
+    send('worker.hello', { installId, nodeKey: 'attention-worker', agents: { codex: { ready: true } }, dispatchProtocol: 1, receiptStoreId, authorizationSync: 3 });
     await vi.waitFor(() => expect(bundle.workerHub.isQueueDispatchReady()).toBe(true), { timeout: 5000 });
   }
   function send(type: string, payload: Record<string, unknown>) {

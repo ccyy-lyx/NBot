@@ -138,9 +138,10 @@ async function makeContextFixture(home: string, cleanups: Array<() => Promise<un
         if (connection.ws.readyState === WebSocket.OPEN) connection.ws.send(JSON.stringify({ type: 'rpc.response', reqId, ok: true, data }));
       };
       if (method === 'code.context_scan' && params) scans.push({ params, respond });
+      else if (method === 'projects.sync_dirs') respond({ authorizedDirs: (params as { authorizedDirs?: unknown } | undefined)?.authorizedDirs, authorizationApplied: true });
       else respond({});
     });
-    peer.send(JSON.stringify({ type: 'worker.hello', payload: { nodeKey: 'context-worker', installId: id, contextProtocol } }));
+    peer.send(JSON.stringify({ type: 'worker.hello', payload: { nodeKey: 'context-worker', installId: id, contextProtocol, authorizationSync: 3 } }));
     await waitRegistration();
     return scans;
   };

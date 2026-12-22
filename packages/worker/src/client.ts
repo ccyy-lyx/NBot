@@ -1560,8 +1560,12 @@ export class WorkerClient {
     this.sendStopAck(sessionId, epoch, runId);
   }
 
-  /** 撤权立即移出目录并撤掉起跑资格，确认须等任务、准备过程和本机清理都结束。 */
-  private revokeProject(params: Record<string, unknown>): Promise<string[]> {
+  /**
+   * 撤权拆成两个独立阶段：
+   * 1) 立即收紧授权目录、封住起跑与接收，并回报目录收紧证明（即使个别会话停止仍挂起）；
+   * 2) 会话停止独立收口：无在途工作的目标当场确认并逐个回精确 stopEpoch ACK，挂起目标交后台清理后回 ACK。
+   */
+  private async revokeProject(params: Record<string, unknown>): Promise<string[]> {
     const projectId = String(params.projectId ?? '');
     const authorizedDirs = params.authorizedDirs;
     if (!projectId || !Array.isArray(authorizedDirs) || !authorizedDirs.every((dir): dir is string => typeof dir === 'string') ||
@@ -1593,30 +1597,70 @@ export class WorkerClient {
       throw new Error('本机授权目录未完成同步');
     }
     for (const { sessionId } of stops) this.revokedCodeSessions.add(sessionId);
-    // 等在途的接收登记结束。后续接收已由 revokedCodeSessions 挡住。
+    // 先登记停止版本，挡住旧派发在清理期间起跑；随后把已确认、待确认与过期目标分开。
+    const versions = await this.dispatchReceipts.beginStops(stops);
+    const confirmed: string[] = [];
+    const pending: Array<{ sessionId: string; epoch: string; runId?: string }> = [];
+    stops.forEach((stop, index) => {
+      const version = versions[index];
+      if (version.status === 'stale') return;
+      if (version.status === 'confirmed') {
+        confirmed.push(stop.sessionId);
+        return;
+      }
+      pending.push({ ...stop, runId: version.runId ?? stop.runId });
+    });
+    if (pending.length) {
+      // 没有在途任务/准备的目标当场清理确认；仍挂起的目标交给后台，目录收紧确认不必等它。
+      const busy = (sessionId: string) =>
+        (this.runningBySession.get(sessionId)?.size ?? 0) > 0 || this.recoveringSessions.has(sessionId) ||
+        this.dispatchCommands.has(sessionId) || this.creatingWorktrees.has(sessionId) ||
+        this.blockedSessions.has(sessionId) || this.sessionManager.get(sessionId) !== null;
+      const immediate = pending.filter(({ sessionId }) => !busy(sessionId));
+      const deferred = pending.filter(({ sessionId }) => busy(sessionId));
+      if (immediate.length) confirmed.push(...await this.confirmProjectStops(immediate));
+      if (deferred.length) this.scheduleProjectStopCleanup(projectId, deferred);
+    }
+    return [...new Set(confirmed)];
+  }
+
+  /** 执行一批撤权停止的取消与清理；只有清理完成的会话才落盘确认并逐个回精确 stopEpoch 的 ACK。 */
+  private async confirmProjectStops(stops: Array<{ sessionId: string; epoch: string; runId?: string }>): Promise<string[]> {
+    const cleanups = await Promise.allSettled(stops.map(async ({ sessionId, epoch }) => {
+      const turns = [...(this.runningBySession.get(sessionId) ?? [])];
+      const recovery = this.recoveringSessions.get(sessionId);
+      for (const turn of turns) turn.controller.abort();
+      this.cancelSessionWaiters(sessionId);
+      const results = await Promise.allSettled([this.sessionManager.cancel(sessionId), ...turns.map((turn) => turn.finished), recovery]);
+      if (results.some((result) => result.status === 'rejected') || this.blockedSessions.has(sessionId)) return null;
+      const session = this.sessionManager.get(sessionId);
+      if (session) await this.closeInterruptedPreparation(sessionId, session, this.sessionCwds.get(sessionId) ?? '');
+      return this.blockedSessions.has(sessionId) ? null : { sessionId, epoch };
+    }));
+    const confirmed = new Set(await this.dispatchReceipts.confirmStops(
+      cleanups.flatMap((result) => result.status === 'fulfilled' && result.value ? [result.value] : [])));
+    for (const { sessionId, epoch, runId } of stops) {
+      if (confirmed.has(sessionId)) this.sendStopAck(sessionId, epoch, runId);
+    }
+    return [...confirmed];
+  }
+
+  /** 后台收口挂起的撤权停止；结果只通过逐目标 stop ACK 回报 Hub，失败保留待办等待重放。 */
+  private scheduleProjectStopCleanup(projectId: string, stops: Array<{ sessionId: string; epoch: string; runId?: string }>): void {
     const batchKey = `${projectId}:${stops.map(({ sessionId, epoch }) => `${sessionId}:${epoch}`).join(',')}`;
-    const existing = this.projectRevocations.get(batchKey);
-    if (existing) return existing;
+    if (this.projectRevocations.has(batchKey)) return;
     const cleanup = (async () => {
+      // 等在途的接收登记结束。后续接收已由 revokedCodeSessions 挡住。
       await Promise.all(stops.map(({ sessionId }) => this.dispatchCommands.get(sessionId)));
-      if (this.stopped) throw new Error('Worker 已停止，项目清理待确认');
+      if (this.stopped) return [];
       const versions = await this.dispatchReceipts.beginStops(stops);
-      const cleanups = await Promise.allSettled(stops.map(async ({ sessionId, epoch }, index) => {
-        if (versions[index].status === 'stale') return null;
-        const turns = [...(this.runningBySession.get(sessionId) ?? [])];
-        const recovery = this.recoveringSessions.get(sessionId);
-        for (const turn of turns) turn.controller.abort();
-        this.cancelSessionWaiters(sessionId);
-        const results = await Promise.allSettled([this.sessionManager.cancel(sessionId), ...turns.map((turn) => turn.finished), recovery]);
-        if (results.some((result) => result.status === 'rejected') || this.blockedSessions.has(sessionId)) return null;
-        const session = this.sessionManager.get(sessionId);
-        if (session) await this.closeInterruptedPreparation(sessionId, session, this.sessionCwds.get(sessionId) ?? '');
-        return this.blockedSessions.has(sessionId) ? null : { sessionId, epoch };
-      }));
-      return this.dispatchReceipts.confirmStops(cleanups.flatMap((result) => result.status === 'fulfilled' && result.value ? [result.value] : []));
-    })().finally(() => this.projectRevocations.delete(batchKey));
+      const pending = stops
+        .map((stop, index) => ({ ...stop, runId: versions[index].runId ?? stop.runId }))
+        .filter((_, index) => versions[index].status === 'pending');
+      if (!pending.length) return [];
+      return this.confirmProjectStops(pending);
+    })().catch(() => []).finally(() => this.projectRevocations.delete(batchKey));
     this.projectRevocations.set(batchKey, cleanup);
-    return cleanup;
   }
 
   private sameAuthorizedDirectories(actual: string[], expected: string[]): boolean {
@@ -3184,9 +3228,10 @@ export class WorkerClient {
 
       if (method === 'projects.revoke') {
         const stoppedSessionIds = await this.revokeProject(params);
+        // 目录收紧证明独立立即返回；未完成停止由后台清理后逐个回 code.abort_ack（精确 stopEpoch）。
         respond({ type: 'rpc.response', reqId, ok: true,
-          data: { projectId: params.projectId, authorizationApplied: true, stoppedSessionIds,
-            authorizedDirs: this.pathGuard.getAuthorizedDirs() } });
+          data: { projectId: params.projectId, authorizationApplied: true, directoriesApplied: true,
+            stoppedSessionIds, authorizedDirs: this.pathGuard.getAuthorizedDirs() } });
         return;
       }
 
@@ -3199,7 +3244,14 @@ export class WorkerClient {
         const dirs = Array.isArray(params.authorizedDirs)
           ? params.authorizedDirs.filter((d): d is string => typeof d === 'string')
           : [];
+        // 先按同一规范化规则计算期望授权根：实际 PathGuard 未落到期望清单时不得回报 authorizationApplied。
+        const expectedDirs = new PathGuard(dirs).getAuthorizedDirs();
+        const expectedReadDirs = new PathGuard([...expectedDirs, ...(this.options.readOnlyDirs ?? [])]).getAuthorizedDirs();
         this.updateAuthorizedDirs(dirs);
+        if (!this.sameAuthorizedDirectories(this.pathGuard.getAuthorizedDirs(), expectedDirs) ||
+            !this.sameAuthorizedDirectories(this.readGuard.getAuthorizedDirs(), expectedReadDirs)) {
+          throw new Error('本机授权目录未完成同步');
+        }
         // 整份快照在同一 WS 消息处理内生效，随后才允许旧准备继续。
         for (const [sessionId, mode] of Object.entries(snapshot ?? {})) this.applySessionPermission(sessionId, mode);
         for (const [sessionId, cwd] of this.sessionCwds) {
