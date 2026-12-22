@@ -130,6 +130,7 @@ describe('M1 S2 会话状态快照与运行轮次落库', () => {
         hubWsUrl: `${wsBase}/ws/worker`,
         workerToken: testWorkerToken,
         nodeKey: 'primary-pc',
+        nbotHome: path.join(tmpBase, 'home'),
         authorizedDirs: [demoRepo],
         runtimes: [mockRuntime],
       });
@@ -166,7 +167,7 @@ describe('M1 S2 会话状态快照与运行轮次落库', () => {
           headers: auth,
         });
         const data = res.json().data;
-        return data.activeRun ? data : null;
+        return data.activeRun?.lastSeq > 0 ? data : null;
       });
       expect(runningState.activeRun.runId).toBeTruthy();
       expect(runningState.activeRun.status).toBe('running');
@@ -197,8 +198,10 @@ describe('M1 S2 会话状态快照与运行轮次落库', () => {
       expect(doneState.activeRun).toBeNull();
       expect(doneState.lastEventSeq).toBeGreaterThan(runningState.lastEventSeq);
     } finally {
+      release();
       await workerRuntime?.stop();
       await bundle.app.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 

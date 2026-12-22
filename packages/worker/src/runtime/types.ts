@@ -16,6 +16,7 @@ import type {
   CodePermissionMode,
   CodeWebSearchMode,
   CodeWorkflowMode,
+  ContextExclusionSnapshot,
   RuntimeKind,
 } from '@nbot/shared';
 
@@ -147,6 +148,8 @@ export interface TurnInput {
   requestQuestion?: (
     req: NativeQuestionRequest
   ) => Promise<QuestionAnswerInput>;
+  /** 适配器确认接收本条任务时调用，用于在真实送达时生成排除回执；可等待且只调用一次 */
+  onAccepted?: () => void | Promise<void>;
 }
 
 /** 会话打开参数 */
@@ -166,6 +169,8 @@ export interface SessionOptions {
   additionalDirectories?: string[];
   workflowBundleDir?: string;
   attachmentsDir?: string;
+  /** 本次任务冻结的排除项；有排除时不得挂载完整工作流目录 */
+  contextExclusion?: ContextExclusionSnapshot | null;
   providerMeta?: Record<string, unknown>;
   /** 持久化事件绑定：首轮拿到原生 ID 时尽早回调保存 */
   onExternalRef?: (ref: string) => void | Promise<void>;

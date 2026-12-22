@@ -1,13 +1,107 @@
 import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ErrorCode, type InviteSummary, type UserSummary } from '@nbot/shared';
 import { App } from '../src/App';
 import { AppShell } from '../src/components/AppShell';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
-import { NBotApiClient } from '../src/lib/api';
+import { getApiBaseGeneration, NBotApiClient } from '../src/lib/api';
 import { NBotWsClient } from '../src/lib/wsClient';
+
+const __fakeIdbStores: Record<string, Map<unknown, unknown>> = {
+  meta: new Map(), sessions: new Map(), tombstones: new Map(),
+};
+function __resetFakeIdb() {
+  for (const store of Object.values(__fakeIdbStores)) store.clear();
+}
+function __installFakeIdb() {
+  const db = {
+    objectStoreNames: { contains: (name: string) => name in __fakeIdbStores },
+    createObjectStore: (name: string) => {
+      if (!(name in __fakeIdbStores)) __fakeIdbStores[name] = new Map();
+      return {};
+    },
+    close: () => undefined,
+    transaction: (storeNames: string[], mode: string) => {
+      const tx: {
+        oncomplete: (() => void) | null; onabort: (() => void) | null; onerror: (() => void) | null;
+      } = { oncomplete: null, onabort: null, onerror: null };
+      const draft: Record<string, Map<unknown, unknown>> = {};
+      for (const name of storeNames) draft[name] = new Map(__fakeIdbStores[name] ?? []);
+      let pending = 0;
+      let settled = false;
+      const maybeDone = () => {
+        if (pending === 0 && !settled) {
+          queueMicrotask(() => {
+            if (pending === 0 && !settled) {
+              settled = true;
+              if (mode === 'readwrite') {
+                for (const name of storeNames) __fakeIdbStores[name] = new Map(draft[name]!);
+              }
+              tx.oncomplete?.();
+            }
+          });
+        }
+      };
+      const makeReq = (run: () => unknown) => {
+        const req: {
+          result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        } = { result: undefined, error: null, onsuccess: null, onerror: null };
+        pending += 1;
+        queueMicrotask(() => {
+          try {
+            req.result = run();
+            req.onsuccess?.();
+          } catch (error) {
+            req.error = error;
+            req.onerror?.();
+            settled = true;
+            tx.onabort?.();
+            return;
+          }
+          pending -= 1;
+          maybeDone();
+        });
+        return req;
+      };
+      return Object.assign(tx, {
+        abort: () => {
+          if (!settled) {
+            settled = true;
+            tx.onabort?.();
+          }
+        },
+        objectStore: (name: string) => ({
+          get: (key: unknown) => makeReq(() => draft[name]?.get(key)),
+          put: (value: Record<string, unknown>) => makeReq(() => {
+            const key = 'key' in value ? value.key : value.id;
+            draft[name]!.set(key, value);
+            return key;
+          }),
+          delete: (key: unknown) => makeReq(() => {
+            draft[name]?.delete(key);
+            return undefined;
+          }),
+        }),
+      });
+    },
+  };
+  vi.stubGlobal('indexedDB', {
+    open: () => {
+      const req: {
+        result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        onupgradeneeded: (() => void) | null; onblocked: (() => void) | null;
+      } = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = db;
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+}
+
 
 const partnerUser: UserSummary = {
   id: '22222222-2222-2222-2222-222222222222',
@@ -62,6 +156,11 @@ function Harness({
         accessToken: 'mock-access-token',
         refreshToken: 'mock-refresh-token',
         user,
+        apiBase: '',
+        loginInstanceId: 'login-auth-shell-harness',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <HarnessInner startPath={startPath} />
@@ -112,6 +211,11 @@ function HarnessInner({ startPath }: { startPath: string }) {
 }
 
 describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户端验证', () => {
+  beforeEach(() => {
+    __resetFakeIdb();
+    __installFakeIdb();
+  });
+
   // 场景：伴侣新加入无历史数据 -> 空态引导、隐藏 Code/设置、手机端无权页可见、session.revoked 瞬间下线
   it('伴侣视角空态友好、DOM 隐藏受限入口、手机端无权页可见且 session.revoked 瞬间下线', async () => {
     const user = userEvent.setup();
@@ -204,6 +308,11 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
             accessToken: 'owner-token',
             refreshToken: 'owner-refresh',
             user: ownerUser,
+            apiBase: '',
+            loginInstanceId: 'login-auth-shell-owner',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
           initialPath="/"
         />
@@ -301,6 +410,12 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
   // 场景：NBotApiClient 401 过期静默续期重放、403 通知以及 NBotWsClient 首帧 auth 与 4001 禁止重连
   it('NBotApiClient 401 过期自动续期/403 回调与 NBotWsClient 首帧鉴权及 4001 不重连工作正常', async () => {
     let currentAccess = 'expired-token';
+    let sessionGeneration = 0;
+    let ownership = {
+      apiBase: '', serviceGeneration: 0, sessionGeneration: 0, token: currentAccess,
+      refreshToken: 'mock-refresh', loginInstanceId: 'login-auth-shell', userId: partnerUser.id,
+      role: partnerUser.role, sid: null, dataEpoch: null, credentialRevision: 1,
+    };
     const onForbidden = vi.fn();
     const onAuthRevoked = vi.fn();
     let meCalls = 0;
@@ -359,8 +474,12 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
       const client = new NBotApiClient({
         getAccessToken: () => currentAccess,
         getRefreshToken: () => 'mock-refresh',
-        onTokensRefreshed: (auth) => {
-          currentAccess = auth.accessToken;
+        getSessionGeneration: () => sessionGeneration,
+        getCredentialOwnership: () => ownership,
+        onTokensRefreshed: (envelope) => {
+          currentAccess = envelope.auth.accessToken;
+          sessionGeneration += 1;
+          ownership = { ...ownership, token: currentAccess, sessionGeneration };
         },
         onAuthRevoked,
         onForbidden,
@@ -492,6 +611,20 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
 
     try {
       const user = userEvent.setup();
+      const loginInstanceId = 'login-auth-shell-refresh';
+      const now = new Date().toISOString();
+      const recordId = JSON.stringify(['', loginInstanceId]);
+      __fakeIdbStores.meta.set('selection', {
+        key: 'selection', apiBase: '', serviceGeneration: getApiBaseGeneration(), updatedAt: now,
+      });
+      __fakeIdbStores.meta.set('current:', {
+        key: 'current:', apiBase: '', loginInstanceId, updatedAt: now,
+      });
+      __fakeIdbStores.sessions.set(recordId, {
+        id: recordId, apiBase: '', loginInstanceId, credentialRevision: 1,
+        accessToken: 'old-expired-jwt', refreshToken: 'valid-refresh', user: partnerUser,
+        sid: null, dataEpoch: null, createdAt: now, updatedAt: now,
+      });
       render(
         <AuthProvider
           disableAutoWs
@@ -499,6 +632,11 @@ describe('S2 双视角主框架、扫码加入、越权拦截与 WS/API 客户�
             accessToken: 'old-expired-jwt',
             refreshToken: 'valid-refresh',
             user: partnerUser,
+            apiBase: '',
+            loginInstanceId,
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <Probe />

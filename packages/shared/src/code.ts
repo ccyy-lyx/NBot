@@ -3,7 +3,57 @@
  * 职责：统一云端 Hub、本地 Worker 与三端前端的 Code 接口、WS 协议及审批状态类型（全部仅主人可见）。
  */
 import { z } from 'zod';
+import { ContextExclusionReqSchema, type ContextDeliveryDto } from './codeContext.js';
 import { UuidSchema } from './common.js';
+
+export type AttentionKind = 'approval' | 'question' | 'failed' | 'disconnected' | 'aborted' | 'root_completed';
+
+export interface CodeAttentionEventDto {
+  id: string;
+  sessionId: string;
+  kind: AttentionKind;
+  title: string;
+  sourceId: string | null;
+  occurredAt: string;
+  readAt: string | null;
+  ignoredAt: string | null;
+}
+
+export interface CodeAttentionGroupDto {
+  id: string;
+  sessionId: string;
+  kind: Exclude<AttentionKind, 'approval' | 'question'>;
+  firstAt: string;
+  lastAt: string;
+  sourceCount: number;
+  unreadCount: number;
+  items: CodeAttentionEventDto[];
+  cursor: string | null;
+}
+
+export interface CodeAttentionCountsDto {
+  unreadCount: number;
+  pendingCount: number;
+  ignoredPendingCount: number;
+}
+
+export interface CodeAttentionListDto {
+  revision: string;
+  quiet: boolean;
+  counts: CodeAttentionCountsDto;
+  pending: CodeAttentionEventDto[];
+  recent: CodeAttentionGroupDto[];
+  ignored: CodeAttentionEventDto[];
+  nextCursor: string | null;
+}
+
+export type AttentionAction = 'read' | 'ignore' | 'unignore';
+
+export interface CodeAttentionChanged {
+  revision: string;
+  affectedIds: string[];
+  refetchAll: boolean;
+}
 import {
   WorkflowSkillIdSchema,
   type WorkflowSkillId,
@@ -309,6 +359,22 @@ export type CodeModelPreferencesUpdateReq = z.infer<
 export const CodeWorkflowModeSchema = z.enum(['nbot', 'native', 'off']);
 export type CodeWorkflowMode = z.infer<typeof CodeWorkflowModeSchema>;
 
+/** Worker 注册能力随当前连接登记，旧版本可省略。 */
+export interface WorkerRegisterPayload {
+  token?: string;
+  nodeKey?: string;
+  installId?: string;
+  hostname?: string;
+  platform?: string;
+  contextProtocol?: 1;
+  dispatchProtocol?: 1;
+  authorizationSync?: 1 | 2 | 3;
+  receiptStoreId?: string;
+  agents?: Record<string, Partial<CodeAgentStatusDto>>;
+  authorizedDirs?: string[];
+  blockedSessions?: string[];
+}
+
 /** O9 / S6：Code 会话联网搜索三态；inherit 跟随助手，on/off 显式覆盖 */
 export const CodeWebSearchModeSchema = z.enum(['inherit', 'on', 'off']);
 export type CodeWebSearchMode = z.infer<typeof CodeWebSearchModeSchema>;
@@ -388,11 +454,14 @@ export type CodeApprovalDecisionReq = z.infer<
   typeof CodeApprovalDecisionReqSchema
 >;
 
+const CodeClientMsgIdSchema = z.string().trim().min(1, '缺少幂等消息标识').max(64);
+
 /** Code 会话发送任务入参 */
 export const CodeSendMessageReqSchema = z.object({
   content: z.string(),
   workflowSkill: WorkflowSkillIdSchema.optional(),
-  clientMsgId: z.string().trim().min(1, '缺少幂等消息标识').max(64),
+  clientMsgId: CodeClientMsgIdSchema,
+  contextExclusion: ContextExclusionReqSchema.optional(),
   /** S11：已上传到本机 NBot 数据目录的附件元数据（不存大文件内容） */
   attachments: z
     .array(
@@ -409,6 +478,24 @@ export const CodeSendMessageReqSchema = z.object({
     .optional(),
 });
 export type CodeSendMessageReq = z.infer<typeof CodeSendMessageReqSchema>;
+
+const RepeatedQueryValueSchema = z.union([z.string(), z.array(z.string())])
+  .transform((value) => [value].flat());
+
+/** GET /send-queue：clientMsgId 逐值匹配，clientMsgIds 保留旧版逗号分隔。 */
+export const CodeSendQueueLookupQuerySchema = z.object({
+  clientMsgIds: RepeatedQueryValueSchema.optional(),
+  clientMsgId: RepeatedQueryValueSchema.optional(),
+}).transform(({ clientMsgIds, clientMsgId }) => ({
+  clientMsgIds: clientMsgIds || clientMsgId
+    ? [...(clientMsgIds ?? []).flatMap((value) => value.split(',')), ...(clientMsgId ?? [])]
+    : undefined,
+})).pipe(z.object({
+  clientMsgIds: z.array(CodeClientMsgIdSchema.refine((id) => !id.includes('\0'), '消息标识不能包含空字符'))
+    .transform((ids) => [...new Set(ids)])
+    .pipe(z.array(z.string()).min(1).max(50, '最多查询 50 个不同的消息标识'))
+    .optional(),
+}));
 
 /** S11：附件元数据（Hub 只临时中转，不长期保存文件内容） */
 export interface CodeAttachmentMetaDto {
@@ -565,8 +652,27 @@ export interface CodeQueuedSendDto {
   attempts?: number;
   lastAttemptAt?: string | null;
   lastError?: string | null;
+  contextDelivery?: ContextDeliveryDto;
   createdAt: string;
 }
+
+/** 按消息标识查询的持久队列状态。取消时附上记录的原因。 */
+export interface CodeSendQueueLookupDto {
+  status: CodeQueuedSendDto['status'] | 'not_found';
+  error?: string | null;
+}
+
+export interface CodeSendQueueListDto {
+  items: CodeQueuedSendDto[];
+  /** 仅在请求包含 clientMsgIds 时返回。 */
+  statuses?: Record<string, CodeSendQueueLookupDto>;
+}
+
+/** 保留 deletedId 供旧客户端使用，deleted 表示本次是否实际删除。 */
+export type CodeSendQueueDeleteDto = { deletedId: string } & (
+  | { deleted: true; status: 'deleted' }
+  | { deleted: false; status: CodeSendQueueLookupDto['status']; error: string | null }
+);
 
 /** M1 S2：运行轮次快照（断线续跑/重连对账） */
 export interface CodeTurnRunSnapshotDto {
@@ -848,12 +954,32 @@ export interface CodeMessageDto {
   /** S11：附件元数据（不存大文件内容） */
   attachments?: CodeAttachmentMetaDto[];
   clientMsgId: string | null;
+  contextDelivery?: ContextDeliveryDto;
   createdAt: string;
 }
+
+/** POST /messages 返回 202 时，输入仍在 Hub 队列等待送达确认。 */
+export interface CodeSendMessageQueuedDto {
+  queued: true;
+  clientMsgId: string;
+  queueStatus: 'queued' | 'sending';
+  concurrentWarningCount: number;
+  message?: CodeMessageDto;
+  contextDelivery?: ContextDeliveryDto;
+}
+
+/** S17：原事项获权读取分类；只有 active 可展示动作或参与发送门禁。 */
+export type CodeSourceCardClass = 'active' | 'history';
+/** S17：历史原事项的失效原因；不冒充批准、拒绝、回答或关闭。 */
+export type CodeSourceInactiveReason = 'archived' | 'superseded' | 'unavailable';
 
 /** Code 敏感操作审批单展示结构 */
 export interface CodeApprovalDto {
   id: string;
+  /** S17：服务端新响应必带（active 可操作 / history 只读）；可选仅为兼容既有前端测试夹具，S18 消费 */
+  cardClass?: CodeSourceCardClass;
+  /** S17：历史失效原因（可选）；旧 pending 不得伪装已决 */
+  inactiveReason?: CodeSourceInactiveReason;
   codeSessionId: string;
   sessionTitle?: string;
   projectName?: string;
@@ -1163,6 +1289,10 @@ export interface CodeQuestionItemDto {
 /** 原生提问卡（阻塞式请求或原轮次结束后的后续消息） */
 export interface CodeQuestionDto {
   id: string;
+  /** S17：服务端新响应必带（active 可回答 / history 只读）；可选仅为兼容既有前端测试夹具，S18 消费 */
+  cardClass?: CodeSourceCardClass;
+  /** S17：历史失效原因（可选）；旧 pending 不得伪装已回答或已关闭 */
+  inactiveReason?: CodeSourceInactiveReason;
   codeSessionId: string;
   reqId: string;
   title: string;

@@ -6,10 +6,15 @@
  * 3. 换机/灾难一键恢复：先下载并严格校验魔数、SHA-256 与 AES-256-GCM 认证标签（任一字节篡改立即拒绝，原库零改动），校验全过后再在事务/维护锁内恢复；
  * 4. 定时 Cron 调度（默认每日 03:00）与失败告警（仅广播给 owner，对家人严格隐藏，绝不影响主业务）。
  */
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
+import { readFile, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { gzipSync } from 'node:zlib';
 import type { FastifyBaseLogger } from 'fastify';
 import {
   ErrorCode,
@@ -17,13 +22,58 @@ import {
   type BackupConfigDto,
   type BackupConfigReq,
   type BackupRunDto,
+  type BackupRunListDto,
   type BackupRunStatus,
   type BackupTargetType,
   type BackupTriggerType,
+  type RestoreRequestStatusDto,
 } from '@nbot/shared';
-import type { DbContext } from '../db/index.js';
 import {
-  decryptBuffer,
+  DEFAULT_MIGRATIONS_DIR,
+  listMigrationFiles,
+  type DbContext,
+  type DbTx,
+} from '../db/index.js';
+import {
+  PostgresRestoreSession,
+  RestoreStageError,
+  type RestoreFaultHooks,
+} from '../db/backupRestoreConnection.js';
+import {
+  advanceAttentionRevisionsAfterRestore,
+  reconcileAttentionForRestore,
+} from './codeAttention.js';
+import {
+  readProjectionGenerationMap,
+  rebuildAttentionProjectionsForRestoreTx,
+} from './codeAttentionGroups.js';
+import {
+  BackupRestoreMaintenance,
+  buildRestorePendingMarker,
+  projectBackupRunDto,
+  RESTORE_PENDING_MESSAGE,
+  RESTORE_UNCOMMITTED_DETAIL,
+  RESTORE_VALIDATION_DETAIL,
+  verifyRestoreCredential,
+  type MaintenanceSnapshot,
+} from './backupRestoreMaintenance.js';
+import {
+  buildRestoreRequestStatusDto,
+  classifyRestoreRequestState,
+  createBoundRestoreRun,
+  isRestoreRequestIdentitySchemaReady,
+  isUniqueConstraintViolation,
+  lookupBoundRestoreRunRow,
+  RESTORE_REQUEST_IDENTITY_INDEX,
+  RESTORE_REQUEST_IDENTITY_MIGRATION,
+  RESTORE_REQUEST_VERSION,
+  restoreRequestBoundError,
+  restoreRequestNotFoundError,
+  restoreRequestStorageError,
+  type RestoreRequestBindingRow,
+  type RestoreRequestOwner,
+} from './backupRestoreRequests.js';
+import {
   decryptSecret,
   encryptBuffer,
   encryptSecret,
@@ -32,6 +82,29 @@ import {
 } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
 import type { ClientHub } from '../ws/clientHub.js';
+import {
+  decodeBackupEnvelopeFromFile,
+  preflightNativeArchive,
+  readStagedText,
+  replayNativeArchive,
+  RestoreStagingArea,
+  RestoreValidationError,
+  RESTORE_MAX_OUTER_BYTES,
+  RESTORE_MAX_PG_ARCHIVE_BYTES,
+  type NativeArchivePreflight,
+} from './backupRestoreArchive.js';
+import {
+  createEmptyRestoreMetrics,
+  isUnambiguousLogicalTemporalText,
+  LEGACY_LOGICAL_ARCHIVE_VERSION,
+  LOGICAL_ARCHIVE_VERSION,
+  LOGICAL_BACKUP_INVALID_MESSAGE,
+  LOGICAL_TEMPORAL_VALIDATION_MESSAGE,
+  logicalTemporalExportExpression,
+  type RestoreExecutionMetrics,
+  type RestoreSqlExecutor,
+} from './backupRestoreSql.js';
+// RestoreSqlExecutor 仅用于把专用恢复会话适配给流式 SQL 回放器。
 
 const execFileAsync = promisify(execFile);
 
@@ -40,6 +113,12 @@ const BACKUP_MAGIC = Buffer.from('NBOTBK01', 'ascii');
 
 /** 远端对象上传/下载默认超时（30s） */
 const DEFAULT_STORAGE_TIMEOUT_MS = 30_000;
+
+/** 恢复默认总期限 10 分钟；允许启动配置调长有限预算，每次接纳时固定该值。 */
+export const DEFAULT_RESTORE_BUDGET_MS = 10 * 60_000;
+const MAX_RESTORE_BUDGET_MS = 24 * 60 * 60_000;
+/** 原生归档解码后的二进制上限与容量常量复用 S12 流式模块。 */
+export { RESTORE_MAX_OUTER_BYTES, RESTORE_MAX_PG_ARCHIVE_BYTES };
 
 /** 逻辑快照导出与恢复严格按外键依赖正向排列（删除时取逆序） */
 const LOGICAL_TABLES_ORDERED = [
@@ -62,8 +141,68 @@ const LOGICAL_TABLES_ORDERED = [
   'code_sessions',
   'code_messages',
   'code_approvals',
+  'code_questions',
+  'code_attention_owner_state',
+  'code_attention_events',
+  'code_session_context_cache',
+  'code_attention_meta',
   'workflow_bundle_state',
   'notification_channels',
+] as const;
+
+/** S19 恢复控制记录：原生/逻辑备份均排除，恢复时保留当前值而不是从旧归档回退。 */
+const RESTORE_CONTROL_TABLES = ['backup_restore_data_epoch', 'code_attention_permission_state'] as const;
+
+/** S20 临时访问数据/派生表：原生和逻辑备份均不写入其数据，恢复时清空后按权威来源重建。 */
+const VISIT_DERIVED_TABLES = [
+  'code_attention_visit_k_items',
+  'code_attention_visit_k_chunks',
+  'code_attention_visit_history_refs',
+  'code_attention_visit_candidates',
+  'code_attention_visit_batches',
+  'code_attention_visits',
+] as const;
+
+/** S21 旧端检查点与刷新原意图：派生缓存，不进入备份并在恢复事务内清空重建。 */
+const LEGACY_CHECKPOINT_TABLES = [
+  'code_attention_legacy_checkpoints',
+  'code_attention_refresh_intents',
+] as const;
+const DERIVED_RESTORE_TABLES = [...VISIT_DERIVED_TABLES, ...LEGACY_CHECKPOINT_TABLES] as const;
+
+/** 兼容旧版 0056 归档缺少跨实例队列租约列：恢复后在同一事务内幂等补齐，派生列不携带归档数据。 */
+async function ensureVisitQueueSchemaTx(tx: DbTx): Promise<void> {
+  const [present] = await tx.query<{ present: string | null }>(
+    `SELECT to_regclass('public.code_attention_visits')::text AS present`
+  );
+  if (!present?.present) return;
+  await tx.exec(`
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_instance_id VARCHAR(128);
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_token UUID;
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_channel SMALLINT
+      CHECK (queue_lease_channel IS NULL OR queue_lease_channel BETWEEN 1 AND 2);
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_lease_expires_at TIMESTAMPTZ;
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_claim_seq BIGINT NOT NULL DEFAULT 0
+      CHECK (queue_claim_seq >= 0);
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_last_instance_id VARCHAR(128);
+    ALTER TABLE code_attention_visits ADD COLUMN IF NOT EXISTS queue_last_claimed_at TIMESTAMPTZ;
+    CREATE INDEX IF NOT EXISTS idx_attention_visits_active_lease
+      ON code_attention_visits(queue_lease_expires_at) WHERE queue_lease_token IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_attention_visits_claim_rotation
+      ON code_attention_visits(owner_user_id, sid, queue_claim_seq DESC);
+  `);
+}
+
+/** 0049 及更早的原生归档不包含这些新版新增表；恢复前按依赖逆序逐表精确处理。 */
+const RESTORE_COMPAT_DROP_TABLES = [
+  ...DERIVED_RESTORE_TABLES,
+  'code_attention_recent_groups',
+  'code_attention_group_cache_meta',
+  'chat_pdf_drafts',
+  'code_attention_events',
+  'code_session_context_cache',
+  'code_attention_owner_state',
+  'code_attention_meta',
 ] as const;
 
 /** 加密存储在 backup_configs.config_enc 中的完整连接载荷 */
@@ -102,9 +241,27 @@ type BackupRunRow = {
 
 interface LogicalBackupEnvelope {
   format: 'nbot_logical_v1' | 'pg_custom';
+  /** 逻辑快照版本；旧快照无此字段按 1 兼容，新导出固定为当前版本。 */
+  archiveVersion?: number;
   exportedAt: string;
   tables?: Record<string, Array<Record<string, unknown>>>;
   pgDumpBase64?: string;
+}
+
+/** 跨 DateStyle 安全读取备份配置/审计时间：由数据库直接输出 UTC ISO 毫秒文本，避免驱动对非 ISO 文本返回无效 Date。 */
+function sqlIsoMs(column: string): string {
+  return `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+}
+
+function sqlIsoMsNullable(column: string): string {
+  return `CASE WHEN ${column} IS NULL THEN NULL ELSE ${sqlIsoMs(column)} END`;
+}
+
+export interface RestoreBackupRequestOptions {
+  /** 新客户端在确认恢复后生成的请求凭证；旧客户端省略时保持原恢复流程。 */
+  requestId?: string;
+  /** 已验签主人令牌的 sub 与 tv，仅随请求凭证写入绑定列。 */
+  owner?: RestoreRequestOwner;
 }
 
 export interface BackupServiceOptions {
@@ -118,6 +275,35 @@ export interface BackupServiceOptions {
   storageTimeoutMs?: number;
   /** 可选：是否启用后台 Cron 定时器（默认 true，单测可按需关闭或触发） */
   enableScheduler?: boolean;
+  /** 可选：自定义迁移目录（单测注入恢复中途迁移故障） */
+  migrationsDir?: string;
+  /** 全应用共享的恢复维护门；未传入时服务自建进程内门。 */
+  maintenance?: BackupRestoreMaintenance;
+  /** 可选：恢复总预算毫秒（默认 10 分钟，每次接纳时固定）。 */
+  restoreBudgetMs?: number;
+  /** 可选：控制连接核验时限毫秒（默认跟随预算预留）。 */
+  restoreVerifyTimeoutMs?: number;
+  /** 仅隔离测试注入的受控故障开关。 */
+  restoreFaults?: RestoreFaultHooks;
+}
+
+export interface RestoreDiagnostics {
+  active: boolean;
+  stage: string;
+  errorCode: string | null;
+  runId: string | null;
+  restoreBackendPid: number | null;
+  restoreChildPid: number | null;
+  restorePreflightChildPids: number[];
+  restoreConnectionTls: boolean | null;
+  dedicatedConnectionOpen: boolean;
+  lockHeld: boolean;
+  lockReleased: boolean;
+  rollbackConfirmed: boolean | null;
+  lastDurationMs: number | null;
+  lastFinishedAt: string | null;
+  metrics: RestoreExecutionMetrics;
+  maintenance: MaintenanceSnapshot;
 }
 
 function toIso(v: Date | string): string {
@@ -125,20 +311,7 @@ function toIso(v: Date | string): string {
 }
 
 function toRunDto(row: BackupRunRow): BackupRunDto {
-  return {
-    id: row.id,
-    triggerType: row.trigger_type,
-    status: row.status,
-    objectKey: row.object_key,
-    sizeBytes:
-      row.size_bytes === null || row.size_bytes === undefined
-        ? null
-        : Number(row.size_bytes),
-    sha256Hex: row.sha256_hex,
-    errorDetail: row.error_detail,
-    startedAt: toIso(row.started_at),
-    finishedAt: row.finished_at ? toIso(row.finished_at) : null,
-  };
+  return projectBackupRunDto(row);
 }
 
 /** 仅暴露协议与主机名，隐藏任何路径凭据与查询串 */
@@ -316,6 +489,62 @@ function buildSigV4Headers(params: {
 const VALID_TABLE_SET = new Set<string>(LOGICAL_TABLES_ORDERED);
 const VALID_IDENT_RE = /^[a-z_][a-z0-9_]*$/;
 
+/**
+ * S21：恢复进入维护并排空后、替换业务数据前，独立提交推进数据代。
+ * 同一事务同时吊销换代前仍活跃的登录会话，保证成功恢复与「开始切换后回滚」两条路径
+ * 都不能让旧登录续到新代；成功回放后仍由恢复事务再次吊销归档会话并清理派生检查点。
+ */
+export async function advanceDataEpochForRestore(
+  db: DbContext
+): Promise<{ dataEpoch: string; generation: string }> {
+  return db.withTransaction(async (tx) => {
+    const [row] = await tx.query<{ data_epoch: string; generation: string }>(
+      `UPDATE backup_restore_data_epoch
+          SET data_epoch = gen_random_uuid(),
+              generation = generation + 1,
+              updated_at = NOW()
+        WHERE singleton
+        RETURNING data_epoch::text AS data_epoch, generation::text AS generation`
+    );
+    if (!row?.data_epoch || !row.generation) {
+      throw new Error('backup_restore_data_epoch control record is missing');
+    }
+    // 换代前活动会话与新代批次同事务失效：回滚分支不会撤销这里的吊销，旧 refresh/sid 无法换发新代。
+    await tx.query(
+      `UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, NOW()) WHERE revoked_at IS NULL`
+    );
+    const [present] = await tx.query<{ present: string | null }>(
+      `SELECT to_regclass('public.code_attention_legacy_checkpoints')::text AS present`
+    );
+    if (present?.present) {
+      await tx.query('DELETE FROM code_attention_legacy_checkpoints');
+    }
+    const [intentsPresent] = await tx.query<{ present: string | null }>(
+      `SELECT to_regclass('public.code_attention_refresh_intents')::text AS present`
+    );
+    if (intentsPresent?.present) {
+      await tx.query('DELETE FROM code_attention_refresh_intents');
+    }
+    return { dataEpoch: row.data_epoch, generation: row.generation };
+  });
+}
+
+interface RestoreTxWorkOptions {
+  format: 'pg_custom' | 'nbot_logical_v1';
+  archivePrecheck: NativeArchivePreflight | null;
+  logicalTables: Record<string, Array<Record<string, unknown>>> | null;
+  runId: string;
+  marker: string;
+  digest: string;
+  sizeBytes: number;
+  knownFiles: string[];
+  remainingPerfMs: () => number;
+  refreshTxTimeouts: (remainingMs: number) => Promise<void>;
+  staging: RestoreStagingArea;
+  metrics: RestoreExecutionMetrics;
+  onChildSpawned?: (pid: number | null) => void;
+}
+
 export class BackupService {
   private readonly dbContext: DbContext;
   private readonly clientHub: ClientHub;
@@ -324,13 +553,41 @@ export class BackupService {
   private readonly backupKey?: string;
   private readonly databaseUrl?: string;
   private readonly storageTimeoutMs: number;
+  private readonly migrationsDir: string;
+  private readonly maintenance: BackupRestoreMaintenance;
+  private readonly restoreBudgetMs?: number;
+  private readonly restoreVerifyTimeoutMs?: number;
+  private readonly restoreFaults?: RestoreFaultHooks;
+  private readonly pendingVerifyPromises = new Map<string, Promise<void>>();
+  private activeRestoreRequestKey: string | null = null;
+  /** 当前请求身份在短事务接纳提交前，同凭证并发请求等待其接纳结果，避免未绑定却返回 BOUND。 */
+  private activeRestoreAcceptance: Promise<boolean> | null = null;
+  private resolveActiveRestoreAcceptance: ((accepted: boolean) => void) | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private lastCronMinuteKey = '';
   private readonly prunedKeys = new Set<string>();
   private busy = false;
   private closed = false;
+  private readonly diagnostics: Omit<RestoreDiagnostics, 'maintenance'> = {
+    active: false,
+    stage: 'idle',
+    errorCode: null,
+    runId: null,
+    restoreBackendPid: null,
+    restoreChildPid: null,
+    restorePreflightChildPids: [],
+    restoreConnectionTls: null,
+    dedicatedConnectionOpen: false,
+    lockHeld: false,
+    lockReleased: true,
+    rollbackConfirmed: null,
+    lastDurationMs: null,
+    lastFinishedAt: null,
+    metrics: createEmptyRestoreMetrics(),
+  };
 
   constructor(options: BackupServiceOptions) {
+    this.migrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
     this.dbContext = options.dbContext;
     this.clientHub = options.clientHub;
     this.logger = options.logger;
@@ -339,10 +596,77 @@ export class BackupService {
     this.databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL;
     this.storageTimeoutMs =
       options.storageTimeoutMs ?? DEFAULT_STORAGE_TIMEOUT_MS;
+    this.maintenance = options.maintenance ?? new BackupRestoreMaintenance();
+    this.restoreBudgetMs = options.restoreBudgetMs;
+    this.restoreVerifyTimeoutMs = options.restoreVerifyTimeoutMs;
+    this.restoreFaults = options.restoreFaults;
 
     if (options.enableScheduler !== false) {
       this.startScheduler();
     }
+  }
+
+  /** 供路由判断维护期间是否需要走只验签的主人快速守卫。 */
+  public isMaintenanceActive(): boolean {
+    return this.maintenance.isBlocked;
+  }
+
+  public getMaintenanceState(): MaintenanceSnapshot {
+    return this.maintenance.snapshot();
+  }
+
+  public getRestoreDiagnostics(): RestoreDiagnostics {
+    return {
+      ...this.diagnostics,
+      restorePreflightChildPids: [...this.diagnostics.restorePreflightChildPids],
+      metrics: { ...this.diagnostics.metrics },
+      maintenance: this.maintenance.snapshot(),
+    };
+  }
+
+  private resolveRestoreBudgetMs(): number {
+    const raw =
+      this.restoreBudgetMs ??
+      (Number.isFinite(Number(process.env.NBOT_RESTORE_BUDGET_MS))
+        ? Number(process.env.NBOT_RESTORE_BUDGET_MS)
+        : DEFAULT_RESTORE_BUDGET_MS);
+    return Math.min(MAX_RESTORE_BUDGET_MS, Math.max(1000, Math.floor(raw)));
+  }
+
+  private conflictBusyError(): AppError {
+    return new AppError({
+      statusCode: 409,
+      code: ErrorCode.CONFLICT,
+      message: 'Another backup or restore task is currently running',
+      userMessage: '已有备份或恢复任务正在执行中，请稍候完成后再试',
+    });
+  }
+
+  private pendingVerificationError(): AppError {
+    return new AppError({
+      statusCode: 503,
+      code: ErrorCode.INTERNAL_ERROR,
+      message: 'Restore result verification is pending',
+      userMessage: RESTORE_PENDING_MESSAGE,
+    });
+  }
+
+  private uncommittedRestoreError(stage: string, code: string): AppError {
+    return new AppError({
+      statusCode: 500,
+      code: ErrorCode.INTERNAL_ERROR,
+      message: `Backup restore did not commit (stage=${stage}, code=${code})`,
+      userMessage: RESTORE_UNCOMMITTED_DETAIL,
+    });
+  }
+
+  private validationRestoreError(message: string, userMessage: string): AppError {
+    return new AppError({
+      statusCode: 422,
+      code: ErrorCode.VALIDATION_ERROR,
+      message,
+      userMessage,
+    });
   }
 
   /** 停机清理定时调度器 */
@@ -411,7 +735,8 @@ export class BackupService {
   /** 读取当前脱敏备份配置 */
   public async getConfigDto(): Promise<BackupConfigDto> {
     const rows = await this.dbContext.query<BackupConfigRow>(
-      `SELECT id, target_type, config_enc, cron_expr, retention_days, enabled, updated_at
+      `SELECT id, target_type, config_enc, cron_expr, retention_days, enabled,
+              ${sqlIsoMs('updated_at')} AS updated_at
        FROM backup_configs WHERE id = 1`
     );
     const row = rows[0];
@@ -464,7 +789,8 @@ export class BackupService {
   /** 保存异地加密备份配置（编辑时留空密钥字段保留原加密凭据） */
   public async saveConfig(req: BackupConfigReq): Promise<BackupConfigDto> {
     const existingRows = await this.dbContext.query<BackupConfigRow>(
-      `SELECT id, target_type, config_enc, cron_expr, retention_days, enabled, updated_at
+      `SELECT id, target_type, config_enc, cron_expr, retention_days, enabled,
+              ${sqlIsoMs('updated_at')} AS updated_at
        FROM backup_configs WHERE id = 1`
     );
     let prevCfg: StoredBackupTargetConfig | null = null;
@@ -531,14 +857,15 @@ export class BackupService {
     return this.getConfigDto();
   }
 
-  /** 查询最近的备份/恢复执行历史 */
-  public async listRuns(limit = 20): Promise<{
-    items: BackupRunDto[];
-    lastFailedRun: BackupRunDto | null;
-  }> {
+  /** 查询最近的备份/恢复执行历史；待核验时可再次用原 UUID 对账并据实开放业务。 */
+  public async listRuns(limit = 20): Promise<BackupRunListDto> {
+    if (this.maintenance.isPendingVerification) {
+      await this.reverifyPendingRestore();
+    }
     const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 100);
     const rows = await this.dbContext.query<BackupRunRow>(
-      `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail, started_at, finished_at
+      `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+              ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at
        FROM backup_runs
        ORDER BY started_at DESC
        LIMIT $1`,
@@ -549,7 +876,90 @@ export class BackupService {
     const latestBackup = items.find((r) => r.triggerType !== 'restore') ?? null;
     const lastFailedRun =
       latestBackup && latestBackup.status === 'failed' ? latestBackup : null;
-    return { items, lastFailedRun };
+    return { items, lastFailedRun, restoreRequestVersion: RESTORE_REQUEST_VERSION };
+  }
+
+  /** 当前进程是否仍持有指定恢复审计行的执行权；从接纳到提交核验完成期间不提前投影待核验。 */
+  private isRestoreExecutionActive(runId: string): boolean {
+    return this.diagnostics.active && this.diagnostics.runId === runId;
+  }
+
+  /** 按当前主人与原请求凭证精确读取绑定记录并投影四态；只在待核验时按原审计 UUID 复核。 */
+  public async getRestoreRequestStatus(
+    requestId: string,
+    owner: RestoreRequestOwner
+  ): Promise<RestoreRequestStatusDto> {
+    const loadBinding = async (): Promise<RestoreRequestBindingRow | null> => {
+      try {
+        return await lookupBoundRestoreRunRow(this.dbContext, {
+          ownerId: owner.sub,
+          requestId,
+          tokenVersion: owner.tokenVersion,
+        });
+      } catch {
+        // 审计存储不可用不能折算成无绑定 404。
+        throw restoreRequestStorageError();
+      }
+    };
+    let row = await loadBinding();
+    if (!row) throw restoreRequestNotFoundError();
+    if (this.isRestoreExecutionActive(row.id)) {
+      return buildRestoreRequestStatusDto(requestId, row, 'accepted_running');
+    }
+    let state = classifyRestoreRequestState(row, { executionActive: false });
+    if (state === 'pending_verification') {
+      await this.reverifyRestoreRun(row.id);
+      row = await loadBinding();
+      if (!row) throw restoreRequestNotFoundError();
+      if (this.isRestoreExecutionActive(row.id)) {
+        return buildRestoreRequestStatusDto(requestId, row, 'accepted_running');
+      }
+      state = classifyRestoreRequestState(row, { executionActive: false });
+    }
+    return buildRestoreRequestStatusDto(requestId, row, state);
+  }
+
+  /** 按原审计 UUID 做单飞复核；确证保存或未提交后解除对应的维护门。 */
+  private async reverifyRestoreRun(runId: string): Promise<void> {
+    const existing = this.pendingVerifyPromises.get(runId);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const task = (async () => {
+      const outcome = await verifyRestoreCredential({
+        dbContext: this.dbContext,
+        databaseUrl: this.databaseUrl,
+        migrationsDir: this.migrationsDir,
+        runId,
+        verifyTimeoutMs:
+          this.restoreVerifyTimeoutMs ?? this.resolveVerifyWindowMs(this.resolveRestoreBudgetMs()),
+        faults: this.restoreFaults,
+      });
+      if (outcome.state === 'saved' || outcome.state === 'uncommitted') {
+        this.diagnostics.rollbackConfirmed =
+          outcome.state === 'uncommitted' ? true : this.diagnostics.rollbackConfirmed;
+        if (this.maintenance.pendingVerificationRunId === runId) {
+          await this.maintenance.resolvePendingVerification();
+        }
+      }
+    })().finally(() => {
+      this.pendingVerifyPromises.delete(runId);
+    });
+    this.pendingVerifyPromises.set(runId, task);
+    await task;
+  }
+
+  /** 对待核验凭证做单飞复验；确证保存或未提交后解除业务门。 */
+  private async reverifyPendingRestore(): Promise<void> {
+    if (!this.maintenance.isPendingVerification) return;
+    const runId = this.maintenance.pendingVerificationRunId;
+    if (!runId) return;
+    await this.reverifyRestoreRun(runId);
+  }
+
+  private resolveVerifyWindowMs(budgetMs: number): number {
+    return Math.min(10_000, Math.max(200, Math.floor(budgetMs * 0.25)));
   }
 
   /** 加载解密后的远端存储配置 */
@@ -580,13 +990,8 @@ export class BackupService {
   public async runBackup(
     triggerType: 'scheduled' | 'manual'
   ): Promise<BackupRunDto> {
-    if (this.busy) {
-      throw new AppError({
-        statusCode: 409,
-        code: ErrorCode.CONFLICT,
-        message: 'Another backup or restore task is currently running',
-        userMessage: '已有备份或恢复任务正在执行中，请稍候完成后再试',
-      });
+    if (this.busy || this.maintenance.isBlocked) {
+      throw this.conflictBusyError();
     }
 
     this.busy = true;
@@ -638,7 +1043,8 @@ export class BackupService {
              sha256_hex = $3,
              finished_at = NOW()
          WHERE id = $4
-         RETURNING id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail, started_at, finished_at`,
+         RETURNING id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+                   ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at`,
         [objectKey, uploadedBlob.byteLength, digestHex, runId]
       );
 
@@ -700,55 +1106,208 @@ export class BackupService {
     }
   }
 
-  /** 从远端下载加密备份 -> 严格校验完整性与 GCM 认证标签 -> 原子恢复数据库 */
-  public async restoreBackup(objectKey: string): Promise<BackupRunDto> {
-    if (this.busy) {
+  /** 从远端下载加密备份 -> 流式认证解包 -> 目录/迁移预检 -> 维护门 -> 专用连接单事务分段恢复 -> 凭证核验 */
+  public async restoreBackup(
+    objectKey: string,
+    options: RestoreBackupRequestOptions = {}
+  ): Promise<BackupRunDto> {
+    const requestId = options.requestId;
+    const owner = options.owner;
+    if (requestId && !owner) {
       throw new AppError({
-        statusCode: 409,
-        code: ErrorCode.CONFLICT,
-        message: 'Another backup or restore task is currently running',
-        userMessage: '已有备份或恢复任务正在执行中，请稍候完成后再试',
+        statusCode: 400,
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'Restore request owner identity missing',
+        userMessage: '提交的信息格式有误，请检查后重试',
       });
+    }
+    const bindingKey = requestId && owner ? `${owner.sub}:${requestId}` : null;
+
+    // 新客户端先按当前主人与 requestId 查已有绑定：重复或并发同凭证一律转精确查询，不判断竞争也不二次恢复。
+    let allowedToProceed = false;
+    for (let attempt = 0; attempt < 3 && !allowedToProceed; attempt += 1) {
+      if (requestId && owner) {
+        let existing: RestoreRequestBindingRow | null;
+        try {
+          existing = await lookupBoundRestoreRunRow(this.dbContext, {
+            ownerId: owner.sub,
+            requestId,
+          });
+        } catch {
+          throw restoreRequestStorageError();
+        }
+        if (existing) throw restoreRequestBoundError();
+        if (bindingKey && this.activeRestoreRequestKey === bindingKey) {
+          const pendingAcceptance = this.activeRestoreAcceptance;
+          if (pendingAcceptance) {
+            const accepted = await pendingAcceptance;
+            // 前序同凭证请求在接纳点前失败且未写绑定：重新核对后允许本次正常接纳。
+            if (!accepted) continue;
+          }
+          throw restoreRequestBoundError();
+        }
+      }
+      allowedToProceed = true;
+    }
+    if (!allowedToProceed) throw this.conflictBusyError();
+    if (this.busy || this.maintenance.isBlocked) {
+      throw this.conflictBusyError();
     }
 
     this.busy = true;
-    let targetForScrub: StoredBackupTargetConfig | null = null;
+    if (bindingKey) {
+      this.activeRestoreRequestKey = bindingKey;
+      this.activeRestoreAcceptance = new Promise<boolean>((resolve) => {
+        this.resolveActiveRestoreAcceptance = resolve;
+      });
+    }
+    const acceptedAt = performance.now();
+    const budgetMs = this.resolveRestoreBudgetMs();
+    const cleanupWindowMs = Math.min(5000, Math.max(200, Math.floor(budgetMs * 0.25)));
+    const verifyWindowMs = Math.min(10_000, Math.max(200, Math.floor(budgetMs * 0.25)));
+    const workBudgetMs = Math.max(100, budgetMs - cleanupWindowMs - verifyWindowMs);
+    const workDeadlineAt = Date.now() + workBudgetMs;
+    const workDeadlinePerf = acceptedAt + workBudgetMs;
+    const remainingPerfMs = () => workDeadlinePerf - performance.now();
+    const verifyTimeoutMs = this.restoreVerifyTimeoutMs ?? verifyWindowMs;
+
     let runId: string | null = null;
+    let marker: string | null = null;
+    let digest = '';
+    let sizeBytes = 0;
+    let maintenanceEntered = false;
+    let txStarted = false;
+    let commitAttempted = false;
+    let pgSession: PostgresRestoreSession | null = null;
+    let staging: RestoreStagingArea | null = null;
+    let currentStage = 'download';
+    let logFailureStage = 'precheck';
+    let logFailureCode = 'RESTORE_FAILED';
+    this.diagnostics.active = true;
+    this.diagnostics.stage = 'accepted';
+    this.diagnostics.errorCode = null;
+    this.diagnostics.runId = null;
+    this.diagnostics.restoreBackendPid = null;
+    this.diagnostics.restoreChildPid = null;
+    this.diagnostics.restorePreflightChildPids = [];
+    this.diagnostics.restoreConnectionTls = null;
+    this.diagnostics.dedicatedConnectionOpen = false;
+    this.diagnostics.lockHeld = false;
+    this.diagnostics.lockReleased = true;
+    this.diagnostics.rollbackConfirmed = null;
+    this.diagnostics.metrics = createEmptyRestoreMetrics();
+
+    const closePgSession = async (release: boolean) => {
+      if (!pgSession) return;
+      const active = pgSession;
+      if (release) await active.releaseAndClose();
+      else active.destroy();
+      pgSession = null;
+      this.diagnostics.dedicatedConnectionOpen = false;
+      this.diagnostics.lockHeld = false;
+      this.diagnostics.lockReleased = true;
+    };
+
+    const markFailedPreTx = async (detail: string) => {
+      if (!runId) return;
+      try {
+        await this.dbContext.query(
+          `UPDATE backup_runs
+              SET status = 'failed', error_detail = $2, finished_at = COALESCE(finished_at, NOW())
+            WHERE id = $1 AND trigger_type = 'restore' AND status = 'running'`,
+          [runId, detail]
+        );
+      } catch {
+        // 审计行更新失败不覆盖原始错误；待核验凭证路径另有保护
+      }
+    };
+
+    const finishDiagnostics = (stage: string, code: string | null) => {
+      this.diagnostics.active = false;
+      this.diagnostics.stage = stage;
+      this.diagnostics.errorCode = code;
+      this.diagnostics.lastDurationMs = Math.round(performance.now() - acceptedAt);
+      this.diagnostics.lastFinishedAt = new Date().toISOString();
+    };
 
     try {
+      // 先完成配置与密钥的前置读取；这些拒绝发生在接纳点之前，不写绑定记录。
       const { row: cfgRow, target } = await this.loadDecryptedConfig();
-      targetForScrub = target;
       const encKey = this.resolveBackupKey();
 
-      const inserted = await this.dbContext.query<{ id: string }>(
-        `INSERT INTO backup_runs (trigger_type, status, object_key)
-         VALUES ('restore', 'running', $1)
-         RETURNING id`,
-        [objectKey]
-      );
-      runId = inserted[0].id;
+      if (requestId && owner) {
+        // 短事务原子新建审计行并写入 requestId、主人 sub 与令牌版本；提交即唯一接纳点。
+        try {
+          const inserted = await createBoundRestoreRun(this.dbContext, {
+            objectKey,
+            requestId,
+            owner,
+          });
+          runId = inserted.id;
+          // 短事务提交后立即标记已接纳，后续同凭证请求直接转 BOUND 精确查询。
+          const resolveAcceptance = this.resolveActiveRestoreAcceptance;
+          this.resolveActiveRestoreAcceptance = null;
+          this.activeRestoreAcceptance = null;
+          resolveAcceptance?.(true);
+        } catch (error) {
+          if (isUniqueConstraintViolation(error)) {
+            throw restoreRequestBoundError();
+          }
+          throw error;
+        }
+      } else {
+        // 旧客户端保持原入口与旧响应，三列绑定字段保持为空。
+        const inserted = await this.dbContext.query<{ id: string }>(
+          `INSERT INTO backup_runs (trigger_type, status, object_key)
+           VALUES ('restore', 'running', $1)
+           RETURNING id`,
+          [objectKey]
+        );
+        runId = inserted[0].id;
+      }
+      this.diagnostics.runId = runId;
 
-      // 1. 先从远端下载完整密文，此时严禁触碰当前数据库任何业务表
-      const encryptedBlob = await this.downloadObject(
-        cfgRow.target_type,
-        target,
-        objectKey
-      );
-      const actualSha = sha256Hex(encryptedBlob);
+      const knownFiles = await listMigrationFiles(this.migrationsDir);
+      staging = await RestoreStagingArea.create();
 
-      // 2. 严格前置完整性校验：魔数头 -> 历史 SHA-256（若本库有记录） -> AES-256-GCM 解密认证标签 -> Gzip 解压 -> 结构校验
-      if (
-        encryptedBlob.length <= BACKUP_MAGIC.length + 28 ||
-        !encryptedBlob.subarray(0, BACKUP_MAGIC.length).equals(BACKUP_MAGIC)
-      ) {
-        throw new AppError({
-          statusCode: 422,
-          code: ErrorCode.VALIDATION_ERROR,
-          message: 'Backup file magic header invalid or corrupted',
-          userMessage: '备份文件格式损坏或已被篡改，已中止恢复，当前数据完好未动',
-        });
+      // 1. 流式下载外层密文到私有暂存文件并同步计算 SHA-256，不在内存保留整包。
+      currentStage = 'download';
+      this.diagnostics.stage = currentStage;
+      if (remainingPerfMs() <= 0) {
+        throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
+      }
+      const outerPath = staging.path('outer.bin');
+      let downloaded: { sizeBytes: number; digest: string };
+      try {
+        downloaded = await this.downloadObjectToFile(
+          cfgRow.target_type,
+          target,
+          objectKey,
+          outerPath,
+          Math.max(1, Math.min(this.storageTimeoutMs, remainingPerfMs())),
+          workDeadlinePerf
+        );
+      } catch (error) {
+        if (error instanceof RestoreValidationError) {
+          throw this.validationRestoreError(error.reason, error.userMessage);
+        }
+        throw error;
+      }
+      sizeBytes = downloaded.sizeBytes;
+      digest = downloaded.digest;
+      if (sizeBytes > RESTORE_MAX_OUTER_BYTES) {
+        throw this.validationRestoreError(
+          'Backup outer envelope exceeds supported precheck capacity',
+          '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
+        );
       }
 
+      // 2. 严格前置完整性校验：历史 SHA-256 -> 魔数 -> AES-256-GCM 认证标签 -> 流式 Gzip/JSON 解包。
+      currentStage = 'precheck';
+      this.diagnostics.stage = currentStage;
+      if (remainingPerfMs() <= 0) {
+        throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
+      }
       const prevRecords = await this.dbContext.query<{ sha256_hex: string | null }>(
         `SELECT sha256_hex FROM backup_runs
          WHERE object_key = $1 AND status = 'success' AND trigger_type != 'restore' AND sha256_hex IS NOT NULL
@@ -757,95 +1316,609 @@ export class BackupService {
         [objectKey]
       );
       const expectedSha = prevRecords[0]?.sha256_hex;
-      if (expectedSha && expectedSha !== actualSha) {
-        throw new AppError({
-          statusCode: 422,
-          code: ErrorCode.VALIDATION_ERROR,
-          message: 'Backup SHA-256 integrity mismatch before decryption',
-          userMessage: '备份文件 SHA-256 校验不通过（可能已损坏或被篡改），已拒绝恢复且未改动本地数据',
-        });
-      }
-
-      let envelope: LogicalBackupEnvelope;
-      try {
-        const compressed = decryptBuffer(
-          encryptedBlob.subarray(BACKUP_MAGIC.length),
-          encKey
+      if (expectedSha && expectedSha !== digest) {
+        throw this.validationRestoreError(
+          'Backup SHA-256 integrity mismatch before decryption',
+          '备份文件 SHA-256 校验不通过（可能已损坏或被篡改），已拒绝恢复且未改动本地数据'
         );
-        const jsonBuf = gunzipSync(compressed);
-        envelope = JSON.parse(jsonBuf.toString('utf8')) as LogicalBackupEnvelope;
-      } catch {
-        throw new AppError({
-          statusCode: 422,
-          code: ErrorCode.VALIDATION_ERROR,
-          message: 'Backup AES-256-GCM decryption or authentication tag verification failed',
-          userMessage:
-            '备份解密校验失败（文件可能已被篡改或备份密钥不匹配），已拒绝恢复，当前数据完好未动',
-        });
       }
 
-      if (
-        !envelope ||
-        (envelope.format !== 'nbot_logical_v1' && envelope.format !== 'pg_custom')
-      ) {
-        throw new AppError({
-          statusCode: 422,
-          code: ErrorCode.VALIDATION_ERROR,
-          message: 'Unsupported backup payload format',
-          userMessage: '无法识别的备份内容格式，已拒绝恢复',
+      let decodedEnvelope: Awaited<ReturnType<typeof decodeBackupEnvelopeFromFile>>;
+      try {
+        decodedEnvelope = await decodeBackupEnvelopeFromFile({
+          outerPath,
+          backupKey: encKey,
+          staging,
+          faults: this.restoreFaults,
         });
+      } catch (error) {
+        if (error instanceof RestoreValidationError) {
+          throw this.validationRestoreError(error.reason, error.userMessage);
+        }
+        throw error;
+      }
+      await staging.remove('outer.bin').catch(() => undefined);
+      this.diagnostics.metrics.archiveFormat = decodedEnvelope.format;
+      this.diagnostics.metrics.archiveBytes =
+        decodedEnvelope.format === 'pg_custom' ? decodedEnvelope.archiveBytes : 0;
+      if (remainingPerfMs() <= 0) {
+        throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
       }
 
-      // 3. 完整性全部通过后，再执行原子恢复
-      if (envelope.format === 'pg_custom') {
-        if (!envelope.pgDumpBase64) {
+      // 3. 预检完整通过后才进入维护门与事务；原生归档只做有界目录与迁移元数据预检。
+      let archivePrecheck: NativeArchivePreflight | null = null;
+      let logicalTables: Record<string, Array<Record<string, unknown>>> | null = null;
+      if (decodedEnvelope.format === 'pg_custom') {
+        if (!decodedEnvelope.archiveFile) {
+          throw this.validationRestoreError(
+            'Missing pg_custom binary payload',
+            '备份内缺少 PostgreSQL 归档载荷，已中止恢复'
+          );
+        }
+        if (this.dbContext.driver !== 'postgres' || !this.databaseUrl) {
           throw new AppError({
-            statusCode: 422,
-            code: ErrorCode.VALIDATION_ERROR,
-            message: 'Missing pg_custom binary payload',
-            userMessage: '备份内缺少 PostgreSQL 归档载荷，已中止恢复',
+            statusCode: 500,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: 'pg_custom archive requires PostgreSQL restore connection',
+            userMessage: '当前运行环境缺少 PostgreSQL 恢复能力，无法恢复 pg_custom 格式备份',
           });
         }
-        await this.restorePgCustomDump(
-          Buffer.from(envelope.pgDumpBase64, 'base64')
-        );
+        if (!(await this.hasBinary('pg_restore'))) {
+          throw new AppError({
+            statusCode: 500,
+            code: ErrorCode.INTERNAL_ERROR,
+            message: 'pg_restore unavailable for pg_custom archive',
+            userMessage: '当前运行环境缺少 pg_restore 工具，无法恢复 pg_custom 格式备份',
+          });
+        }
+        if (decodedEnvelope.archiveBytes > RESTORE_MAX_PG_ARCHIVE_BYTES) {
+          throw this.validationRestoreError(
+            'pg_custom archive exceeds precheck capacity',
+            '备份归档超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
+          );
+        }
+        try {
+          archivePrecheck = await preflightNativeArchive({
+            archive: decodedEnvelope.archiveFile,
+            archiveBytes: decodedEnvelope.archiveBytes,
+            knownFiles,
+            remainingPerfMs,
+            onChildSpawned: (pid) => {
+              if (pid) this.diagnostics.restorePreflightChildPids.push(pid);
+            },
+          });
+        } catch (error) {
+          if (error instanceof RestoreValidationError) {
+            throw this.validationRestoreError(error.reason, error.userMessage);
+          }
+          throw error;
+        }
       } else {
-        await this.restoreLogicalTables(envelope.tables ?? {});
+        if (!decodedEnvelope.tablesFile) {
+          throw this.validationRestoreError(
+            'Logical backup tables payload is invalid',
+            '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
+          );
+        }
+        let tablesRaw: unknown;
+        try {
+          const rawText = await readStagedText(decodedEnvelope.tablesFile);
+          tablesRaw = JSON.parse(rawText);
+        } catch (error) {
+          if (error instanceof RestoreStageError) throw error;
+          throw this.validationRestoreError(
+            'Logical backup tables payload is invalid',
+            '备份内容格式损坏，已拒绝恢复，当前数据完好未动'
+          );
+        }
+        logicalTables = await this.validateLogicalTables(
+          tablesRaw,
+          decodedEnvelope.archiveVersion ?? LEGACY_LOGICAL_ARCHIVE_VERSION
+        );
+      }
+      if (remainingPerfMs() <= 0) {
+        throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
       }
 
-      const updated = await this.dbContext.query<BackupRunRow>(
-        `UPDATE backup_runs
-         SET status = 'success',
-             size_bytes = $1,
-             sha256_hex = $2,
-             finished_at = NOW()
-         WHERE id = $3
-         RETURNING id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail, started_at, finished_at`,
-        [encryptedBlob.byteLength, actualSha, runId]
-      );
-      return toRunDto(updated[0]);
-    } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeDetail = this.scrubBackupError(rawMsg, targetForScrub);
-      if (runId) {
-        await this.dbContext.query(
+      // 4. 预检通过：关闭业务接纳、递增代际并排空在途任务。
+      currentStage = 'maintenance';
+      this.diagnostics.stage = currentStage;
+      await this.maintenance.enterRestore(workDeadlineAt);
+      maintenanceEntered = true;
+      if (remainingPerfMs() <= 0) {
+        throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
+      }
+      // S21：确认进入维护且已排空后，下一数据代先独立提交建立，再开始替换业务数据；
+      // 之后无论恢复成功或回滚，业务均以新代开放，旧代令牌/刷新/检查点/访问都不能在新代重放。
+      await advanceDataEpochForRestore(this.dbContext);
+      marker = buildRestorePendingMarker(digest, sizeBytes);
+
+      // 5. 专用连接事务 / PGlite 单引擎事务。
+      currentStage = 'transaction';
+      this.diagnostics.stage = currentStage;
+      let resultRow: BackupRunRow;
+      if (this.dbContext.driver === 'postgres') {
+        if (!this.databaseUrl) {
+          throw new RestoreStageError('connect', 'RESTORE_DATABASE_URL_MISSING');
+        }
+        pgSession = new PostgresRestoreSession(this.databaseUrl, {
+          connectTimeoutMs: Math.max(100, Math.min(5000, remainingPerfMs())),
+          faults: this.restoreFaults,
+        });
+        await pgSession.connect();
+        this.diagnostics.restoreBackendPid = pgSession.pid;
+        this.diagnostics.restoreConnectionTls = pgSession.tls;
+        this.diagnostics.dedicatedConnectionOpen = true;
+        currentStage = 'lock';
+        this.diagnostics.stage = currentStage;
+        const lockWaitMs = Math.max(1, Math.min(5000, remainingPerfMs()));
+        await pgSession.acquireExclusiveLock(lockWaitMs);
+        this.diagnostics.lockHeld = true;
+        this.diagnostics.lockReleased = false;
+
+        currentStage = 'credential';
+        this.diagnostics.stage = currentStage;
+        const credentialRows = await pgSession.query<{ id: string }>(
           `UPDATE backup_runs
-           SET status = 'failed', error_detail = $1, finished_at = NOW()
-           WHERE id = $2`,
-          [safeDetail, runId]
+              SET size_bytes = $1, sha256_hex = $2, error_detail = $3
+            WHERE id = $4 AND trigger_type = 'restore' AND status = 'running'
+            RETURNING id`,
+          [sizeBytes, digest, marker, runId]
+        );
+        if (credentialRows.length !== 1) {
+          throw new RestoreStageError('credential', 'RESTORE_AUDIT_ROW_MISSING');
+        }
+
+        currentStage = 'begin';
+        this.diagnostics.stage = currentStage;
+        await pgSession.begin(Math.max(1, remainingPerfMs()));
+        txStarted = true;
+        resultRow = await this.runRestoreTransactionWork(pgSession, {
+          format: decodedEnvelope.format,
+          archivePrecheck,
+          logicalTables,
+          runId,
+          marker,
+          digest,
+          sizeBytes,
+          knownFiles,
+          remainingPerfMs,
+          refreshTxTimeouts: (remaining) => pgSession!.setLocalTransactionSettings(remaining),
+          staging,
+          metrics: this.diagnostics.metrics,
+          onChildSpawned: (pid) => {
+            this.diagnostics.restoreChildPid = pid;
+          },
+        });
+
+        currentStage = 'commit';
+        this.diagnostics.stage = currentStage;
+        commitAttempted = true;
+        await pgSession.commit(Math.max(1, remainingPerfMs()));
+        // 明确收到成功提交回执：可直接确认并清除标记，随后销毁专用会话释放锁。
+        currentStage = 'confirm';
+        this.diagnostics.stage = currentStage;
+        const cleared = await pgSession.query<{ id: string }>(
+          `UPDATE backup_runs SET error_detail = NULL
+            WHERE id = $1 AND status = 'success' AND error_detail = $2
+            RETURNING id`,
+          [runId, marker]
+        );
+        if (cleared.length !== 1) {
+          throw new RestoreStageError('confirm', 'RESTORE_MARKER_CLEAR_FAILED');
+        }
+        currentStage = 'close';
+        this.diagnostics.stage = currentStage;
+        await closePgSession(true);
+        if (maintenanceEntered) {
+          await this.maintenance.completeRestore();
+          maintenanceEntered = false;
+        }
+        finishDiagnostics('done', null);
+        return toRunDto({ ...resultRow, error_detail: null });
+      }
+
+      // PGlite 逻辑恢复沿单引擎事务；事务内失败由引擎回滚，结束事务后再核验。
+      if (decodedEnvelope.format !== 'nbot_logical_v1') {
+        throw new RestoreStageError('connect', 'RESTORE_PG_CUSTOM_REQUIRES_POSTGRES');
+      }
+      const credentialRows = await this.dbContext.query<{ id: string }>(
+        `UPDATE backup_runs
+            SET size_bytes = $1, sha256_hex = $2, error_detail = $3
+          WHERE id = $4 AND trigger_type = 'restore' AND status = 'running'
+          RETURNING id`,
+        [sizeBytes, digest, marker, runId]
+      );
+      if (credentialRows.length !== 1) {
+        throw new RestoreStageError('credential', 'RESTORE_AUDIT_ROW_MISSING');
+      }
+      txStarted = true;
+      resultRow = await this.dbContext.withTransaction((tx) =>
+        this.runRestoreTransactionWork(tx, {
+          format: 'nbot_logical_v1',
+          archivePrecheck: null,
+          logicalTables,
+          runId: runId!,
+          marker: marker!,
+          digest,
+          sizeBytes,
+          knownFiles,
+          remainingPerfMs,
+          refreshTxTimeouts: async () => undefined,
+          staging: staging!,
+          metrics: this.diagnostics.metrics,
+        })
+      );
+      const cleared = await this.dbContext.query<{ id: string }>(
+        `UPDATE backup_runs SET error_detail = NULL
+          WHERE id = $1 AND status = 'success' AND error_detail = $2
+          RETURNING id`,
+        [runId, marker]
+      );
+      if (cleared.length !== 1) {
+        throw new RestoreStageError('confirm', 'RESTORE_MARKER_CLEAR_FAILED');
+      }
+      if (maintenanceEntered) {
+        await this.maintenance.completeRestore();
+        maintenanceEntered = false;
+      }
+      finishDiagnostics('done', null);
+      return toRunDto({ ...resultRow, error_detail: null });
+    } catch (error) {
+      const stage = error instanceof RestoreStageError
+        ? error.stage
+        : error instanceof AppError
+          ? currentStage
+          : currentStage;
+      const rawSqlState = String((error as { code?: unknown } | null)?.code ?? '');
+      const code = error instanceof RestoreStageError
+        ? error.code
+        : error instanceof AppError
+          ? String(error.code)
+          : rawSqlState === '55P03'
+            ? 'RESTORE_LOCK_TIMEOUT'
+            : rawSqlState === '57014'
+              ? 'RESTORE_STATEMENT_TIMEOUT'
+              : 'RESTORE_UNEXPECTED_ERROR';
+      logFailureStage = stage;
+      logFailureCode = code;
+
+      // 尚未进入恢复事务/凭证写入：确认数据未改动，安全关闭维护门或直接记失败。
+      if (!maintenanceEntered) {
+        // 预检阶段失败：校验失败 422 用固定提示；其余失败沿 500。
+        if (runId) {
+          const detail = error instanceof AppError && error.statusCode === 422
+            ? RESTORE_VALIDATION_DETAIL
+            : '从备份恢复失败，当前数据未改动';
+          await markFailedPreTx(detail);
+        }
+        const appError = error instanceof AppError
+          ? error
+          : new AppError({
+              statusCode: 500,
+              code: ErrorCode.INTERNAL_ERROR,
+              message: `Backup restore failed (stage=${logFailureStage}, code=${logFailureCode})`,
+              userMessage: `从备份恢复失败：${logFailureCode}`,
+            });
+        this.logger.warn(
+          {
+            runId,
+            stage: logFailureStage,
+            code: logFailureCode,
+            durationMs: Math.round(performance.now() - acceptedAt),
+          },
+          '备份恢复失败（未进入维护或事务）'
+        );
+        finishDiagnostics(logFailureStage, logFailureCode);
+        throw appError;
+      }
+
+      // 维护已进入，但尚未开始恢复事务（维护排空/连接/锁/凭证阶段失败）：确认未改动，安全开放业务。
+      if (!txStarted && !commitAttempted) {
+        if (pgSession) {
+          if (pgSession.inTransaction) {
+            try {
+              await pgSession.rollback(cleanupWindowMs);
+              this.diagnostics.rollbackConfirmed = true;
+            } catch {
+              // 尚未执行任何恢复语句时连接销毁也会让数据库放弃空事务
+              await closePgSession(false);
+              this.diagnostics.rollbackConfirmed = true;
+            }
+          }
+          let marked = false;
+          if (pgSession.connected && !pgSession.isDestroyed) {
+            try {
+              const updated = await pgSession.query<{ id: string }>(
+                `UPDATE backup_runs
+                    SET status = 'failed', error_detail = $2, finished_at = COALESCE(finished_at, NOW())
+                  WHERE id = $1 AND trigger_type = 'restore' AND status = 'running'
+                  RETURNING id`,
+                [runId, RESTORE_UNCOMMITTED_DETAIL]
+              );
+              marked = updated.length === 1;
+            } catch {
+              // 记录失败不阻塞释放
+            }
+          }
+          await closePgSession(true);
+          if (!marked) {
+            await markFailedPreTx(
+              error instanceof AppError && error.statusCode === 422
+                ? RESTORE_VALIDATION_DETAIL
+                : RESTORE_UNCOMMITTED_DETAIL
+            );
+          }
+        } else {
+          await markFailedPreTx(
+            error instanceof AppError && error.statusCode === 422
+              ? RESTORE_VALIDATION_DETAIL
+              : RESTORE_UNCOMMITTED_DETAIL
+          );
+        }
+        await this.maintenance.completeRestore();
+        maintenanceEntered = false;
+        this.logger.warn(
+          {
+            runId,
+            stage: logFailureStage,
+            code: logFailureCode,
+            durationMs: Math.round(performance.now() - acceptedAt),
+          },
+          '备份恢复在写入前失败'
+        );
+        finishDiagnostics(logFailureStage, logFailureCode);
+        if (error instanceof AppError) throw error;
+        throw this.uncommittedRestoreError(logFailureStage, logFailureCode);
+      }
+
+      // 已开始恢复事务：先尝试取消后端当前执行并确认回滚；回执不明或已发出 COMMIT 时由独立控制连接按原 UUID 核验。
+      const explicitUncommitted = !commitAttempted && pgSession?.inTransaction;
+      if (pgSession && pgSession.inTransaction) {
+        const cleanupStartedAt = Date.now();
+        if (pgSession.connected && !pgSession.isDestroyed && pgSession.pid) {
+          try {
+            await pgSession.cancelActiveBackend(
+              Math.min(1500, Math.max(100, Math.floor(cleanupWindowMs / 3)))
+            );
+          } catch {
+            // 取消失败由回滚/销毁与提交凭证核验兜底
+          }
+        }
+        const rollbackBudgetMs = Math.max(100, cleanupWindowMs - (Date.now() - cleanupStartedAt));
+        try {
+          await pgSession.rollback(rollbackBudgetMs);
+          this.diagnostics.rollbackConfirmed = true;
+          if (pgSession.connected && !pgSession.isDestroyed) {
+            try {
+              await pgSession.query(
+                `UPDATE backup_runs
+                    SET status = 'failed', error_detail = $2, finished_at = COALESCE(finished_at, NOW())
+                  WHERE id = $1 AND trigger_type = 'restore' AND status = 'running'`,
+                [runId, RESTORE_UNCOMMITTED_DETAIL]
+              );
+            } catch {
+              // 后文统一释放；审计行由控制连接兜底
+            }
+          }
+          await closePgSession(true);
+          await this.maintenance.completeRestore();
+          maintenanceEntered = false;
+          this.logger.warn(
+            {
+              runId,
+              stage: logFailureStage,
+              code: logFailureCode,
+              durationMs: Math.round(performance.now() - acceptedAt),
+            },
+            '备份恢复已回滚，原有记录保留'
+          );
+          finishDiagnostics(logFailureStage, logFailureCode);
+          throw this.uncommittedRestoreError(logFailureStage, logFailureCode);
+        } catch (rollbackError) {
+          if (rollbackError instanceof AppError) throw rollbackError;
+          this.diagnostics.rollbackConfirmed = false;
+          await closePgSession(false);
+        }
+      } else if (pgSession) {
+        // 事务已结束但结果/后续确认失败：销毁或关闭旧连接以释放锁，再进入核验。
+        await closePgSession(!explicitUncommitted && !commitAttempted);
+      }
+
+      // 恢复事务结果核验：必须使用原始 UUID、摘要与迁移清单；证据不足保持维护门关闭。
+      currentStage = 'verify';
+      this.diagnostics.stage = currentStage;
+      const outcome = await verifyRestoreCredential({
+        dbContext: this.dbContext,
+        databaseUrl: this.databaseUrl,
+        migrationsDir: this.migrationsDir,
+        runId: runId!,
+        expectedDigestHex: digest,
+        expectedSizeBytes: sizeBytes,
+        verifyTimeoutMs,
+        faults: this.restoreFaults,
+      });
+
+      if (outcome.state === 'saved') {
+        this.diagnostics.rollbackConfirmed = false;
+        if (maintenanceEntered) {
+          await this.maintenance.completeRestore();
+          maintenanceEntered = false;
+        }
+        const [savedRow] = await this.dbContext.query<BackupRunRow>(
+          `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+                  ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at
+             FROM backup_runs WHERE id = $1`,
+          [runId]
+        );
+        this.logger.warn(
+          {
+            runId,
+            stage: 'verify',
+            code: 'RESTORE_CONFIRMED_SAVED',
+            durationMs: Math.round(performance.now() - acceptedAt),
+          },
+          '备份恢复提交结果经原凭证核验确认已保存'
+        );
+        finishDiagnostics('verified-saved', null);
+        return toRunDto(savedRow ?? {
+          id: runId!,
+          trigger_type: 'restore',
+          status: 'success',
+          object_key: objectKey,
+          size_bytes: sizeBytes,
+          sha256_hex: digest,
+          error_detail: null,
+          started_at: new Date().toISOString(),
+          finished_at: new Date().toISOString(),
+        });
+      }
+
+      if (outcome.state === 'uncommitted') {
+        this.diagnostics.rollbackConfirmed = true;
+        if (maintenanceEntered) {
+          await this.maintenance.completeRestore();
+          maintenanceEntered = false;
+        }
+        this.logger.warn(
+          {
+            runId,
+            stage: logFailureStage,
+            code: logFailureCode,
+            durationMs: Math.round(performance.now() - acceptedAt),
+          },
+          '备份恢复确认未提交，原有记录保留'
+        );
+        finishDiagnostics(logFailureStage, logFailureCode);
+        throw this.uncommittedRestoreError(logFailureStage, logFailureCode);
+      }
+
+      // 证据缺失或控制连接不可用：保留 running 审计行与待核验标记，业务门继续关闭。
+      this.maintenance.markPendingVerification(runId!);
+      this.logger.warn(
+        {
+          runId,
+          stage: 'verify',
+          code: 'RESTORE_VERIFICATION_PENDING',
+          durationMs: Math.round(performance.now() - acceptedAt),
+        },
+        '备份恢复结果待核验，已保持业务维护门关闭'
+      );
+      finishDiagnostics('pending-verification', 'RESTORE_VERIFICATION_PENDING');
+      throw this.pendingVerificationError();
+    } finally {
+      if (pgSession) {
+        try {
+          await closePgSession(false);
+        } catch {
+          // 忽略清理异常
+        }
+      }
+      if (staging) {
+        try {
+          await staging.cleanup();
+        } catch {
+          // 忽略清理异常
+        }
+      }
+      this.busy = false;
+      if (bindingKey && this.activeRestoreRequestKey === bindingKey) {
+        this.activeRestoreRequestKey = null;
+      }
+      const resolveAcceptance = this.resolveActiveRestoreAcceptance;
+      this.resolveActiveRestoreAcceptance = null;
+      this.activeRestoreAcceptance = null;
+      resolveAcceptance?.(false);
+    }
+  }
+
+  /** 流式下载加密备份到私有暂存文件，同步计算 SHA-256 并限制外层容量与本次工作截止。 */
+  private async downloadObjectToFile(
+    targetType: BackupTargetType,
+    target: StoredBackupTargetConfig,
+    objectKey: string,
+    destPath: string,
+    timeoutMs: number,
+    deadlinePerf: number
+  ): Promise<{ sizeBytes: number; digest: string }> {
+    const url = this.buildRemoteUrl(targetType, target, objectKey);
+    const headers = this.buildStorageHeaders({
+      targetType,
+      target,
+      method: 'GET',
+      url,
+      body: Buffer.alloc(0),
+    });
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), Math.max(1, Math.floor(timeoutMs)));
+    let sizeBytes = 0;
+    const hash = createHash('sha256');
+    const counter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        if (performance.now() > deadlinePerf) {
+          callback(new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE'));
+          return;
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        sizeBytes += buf.length;
+        if (sizeBytes > RESTORE_MAX_OUTER_BYTES) {
+          callback(new RestoreValidationError(
+            'outer_too_large',
+            '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
+          ));
+          return;
+        }
+        hash.update(buf);
+        callback(null, buf);
+      },
+    });
+
+    try {
+      const res = await fetch(url.toString(), {
+        method: 'GET',
+        headers,
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`remote backup download failed (HTTP ${res.status})`);
+      }
+      const contentLength = Number(res.headers.get('content-length') ?? '');
+      if (Number.isFinite(contentLength) && contentLength > RESTORE_MAX_OUTER_BYTES) {
+        throw new RestoreValidationError(
+          'outer_too_large',
+          '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
         );
       }
-      if (err instanceof AppError) {
-        throw err;
+      if (!res.body) {
+        const fallback = Buffer.from(await res.arrayBuffer());
+        if (fallback.length > RESTORE_MAX_OUTER_BYTES) {
+          throw new RestoreValidationError(
+            'outer_too_large',
+            '备份文件超过当前恢复预检容量，已拒绝恢复，当前数据完好未动'
+          );
+        }
+        await pipeline(
+          Readable.from([fallback]),
+          counter,
+          createWriteStream(destPath, { flags: 'wx', mode: 0o600, highWaterMark: 64 * 1024 })
+        );
+      } else {
+        const source = Readable.fromWeb(res.body as never);
+        await pipeline(
+          source,
+          counter,
+          createWriteStream(destPath, { flags: 'wx', mode: 0o600, highWaterMark: 64 * 1024 })
+        );
       }
-      throw new AppError({
-        statusCode: 500,
-        code: ErrorCode.INTERNAL_ERROR,
-        message: `Backup restore failed: ${safeDetail}`,
-        userMessage: `从备份恢复失败：${safeDetail}`,
-      });
+      return { sizeBytes, digest: hash.digest('hex') };
+    } catch (error) {
+      ac.abort();
+      await rm(destPath, { force: true }).catch(() => undefined);
+      if (error instanceof RestoreValidationError || error instanceof RestoreStageError) throw error;
+      throw error;
     } finally {
-      this.busy = false;
+      clearTimeout(timer);
     }
   }
 
@@ -872,8 +1945,21 @@ export class BackupService {
         await tx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
       }
       for (const table of LOGICAL_TABLES_ORDERED) {
+        // 时间列直接取数据库文本，避免驱动转成 JS Date 时丢失微秒精度。
+        const columnRows = await tx.query<{ column_name: string; data_type: string }>(
+          `SELECT column_name, data_type FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position`,
+          [table]
+        );
+        const projection = columnRows.map(({ column_name: columnName, data_type: dataType }) => {
+          const quoted = `"${columnName.replaceAll('"', '""')}"`;
+          const temporal = logicalTemporalExportExpression(columnName, dataType);
+          if (temporal) return `${temporal} AS ${quoted}`;
+          const keepText = dataType.startsWith('timestamp') || dataType.startsWith('time') || dataType === 'date';
+          return keepText ? `${quoted}::text AS ${quoted}` : quoted;
+        }).join(', ');
         const rows = await tx.query<Record<string, unknown>>(
-          `SELECT * FROM ${table}`
+          projection ? `SELECT ${projection} FROM ${table}` : `SELECT * FROM ${table}`
         );
         tables[table] = rows.map((row) => {
           const clean: Record<string, unknown> = {};
@@ -886,27 +1972,283 @@ export class BackupService {
     });
     return {
       format: 'nbot_logical_v1',
+      archiveVersion: LOGICAL_ARCHIVE_VERSION,
       exportedAt: new Date().toISOString(),
       tables,
     };
   }
 
-  /** 在单一事务内原子恢复全部业务表（保留 backup_configs 与 backup_runs 运维审计记录） */
-  private async restoreLogicalTables(
-    tables: Record<string, Array<Record<string, unknown>>>
-  ): Promise<void> {
-    await this.dbContext.withTransaction(async (tx) => {
-      // 按外键逆序清空现有业务表
+  /** 校验逻辑快照表结构、时间字段完整性与无歧义格式，仅接受本地支持的权威表。 */
+  private async validateLogicalTables(
+    raw: unknown,
+    archiveVersion: number
+  ): Promise<Record<string, Array<Record<string, unknown>>>> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw this.validationRestoreError(
+        'Logical backup tables payload is invalid',
+        LOGICAL_BACKUP_INVALID_MESSAGE
+      );
+    }
+    const tables = raw as Record<string, unknown>;
+    // 逻辑来源只接受权威表白名单；旧应用可能夹带派生表或草稿数据，读取时忽略而不写入。
+    const ignoredKeys = new Set([
+      'chat_pdf_drafts',
+      'code_attention_recent_groups',
+      'code_attention_group_cache_meta',
+      ...DERIVED_RESTORE_TABLES,
+      ...RESTORE_CONTROL_TABLES,
+    ]);
+    for (const key of Object.keys(tables)) {
+      if (ignoredKeys.has(key)) continue;
+      if (!VALID_TABLE_SET.has(key)) {
+        throw this.validationRestoreError(
+          `Logical backup contains unsupported table ${key}`,
+          '备份包含当前版本不支持的逻辑表，已拒绝恢复，当前数据完好未动'
+        );
+      }
+      const rows = tables[key];
+      if (!Array.isArray(rows)) {
+        throw this.validationRestoreError(
+          `Logical backup table ${key} is not an array`,
+          LOGICAL_BACKUP_INVALID_MESSAGE
+        );
+      }
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) {
+          throw this.validationRestoreError(
+            `Logical backup table ${key} row is invalid`,
+            LOGICAL_BACKUP_INVALID_MESSAGE
+          );
+        }
+        for (const column of Object.keys(row as Record<string, unknown>)) {
+          if (!VALID_IDENT_RE.test(column)) {
+            throw this.validationRestoreError(
+              `Logical backup table ${key} column is invalid`,
+              LOGICAL_BACKUP_INVALID_MESSAGE
+            );
+          }
+        }
+      }
+    }
+    const accepted: Record<string, Array<Record<string, unknown>>> = {};
+    for (const key of Object.keys(tables)) {
+      if (!ignoredKeys.has(key)) accepted[key] = tables[key] as Array<Record<string, unknown>>;
+    }
+    const tableNames = Object.keys(accepted);
+    if (tableNames.length > 0) {
+      // 恢复前按目标表结构核对所有时间列：旧归档缺字段或时间格式有歧义直接固定 422，不进入事务写入。
+      const temporalRows = await this.dbContext.query<{
+        table_name: string; column_name: string; data_type: string;
+      }>(
+        `SELECT table_name, column_name, data_type
+           FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = ANY($1::text[])
+            AND (data_type LIKE 'timestamp%' OR data_type LIKE 'time%' OR data_type = 'date')`,
+        [tableNames]
+      );
+      const temporalByTable = new Map<string, Array<{ column: string; dataType: string }>>();
+      for (const row of temporalRows) {
+        const list = temporalByTable.get(row.table_name) ?? [];
+        list.push({ column: row.column_name, dataType: row.data_type });
+        temporalByTable.set(row.table_name, list);
+      }
+      for (const [table, rows] of Object.entries(accepted)) {
+        const temporalColumns = temporalByTable.get(table) ?? [];
+        if (temporalColumns.length === 0) continue;
+        for (const row of rows) {
+          for (const { column, dataType } of temporalColumns) {
+            if (!Object.prototype.hasOwnProperty.call(row, column)) {
+              throw this.validationRestoreError(
+                LOGICAL_TEMPORAL_VALIDATION_MESSAGE,
+                LOGICAL_BACKUP_INVALID_MESSAGE
+              );
+            }
+            const value = row[column];
+            if (value === null) continue;
+            if (!isUnambiguousLogicalTemporalText(dataType, value, archiveVersion)) {
+              throw this.validationRestoreError(
+                LOGICAL_TEMPORAL_VALIDATION_MESSAGE,
+                LOGICAL_BACKUP_INVALID_MESSAGE
+              );
+            }
+          }
+        }
+      }
+    }
+    return accepted;
+  }
+
+  /**
+   * 恢复事务内补齐缺失迁移：0053 属于保留的 backup_runs 基础设施，维护期间不重复执行其表结构 DDL，
+   * 只确认当前 Hub 已具备请求身份列、约束与部分唯一索引后登记为已满足；其余业务迁移照常执行。
+   */
+  private async applyPendingRestoreMigrations(tx: DbTx): Promise<string[]> {
+    await tx.exec(`
+      CREATE TABLE IF NOT EXISTS _nbot_migrations (
+        filename VARCHAR(128) PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+    const sqlFiles = await listMigrationFiles(this.migrationsDir);
+    const appliedRows = await tx.query<{ filename: string }>(
+      'SELECT filename FROM _nbot_migrations'
+    );
+    const appliedSet = new Set(appliedRows.map((row) => row.filename));
+    const newlyApplied: string[] = [];
+    for (const file of sqlFiles) {
+      if (appliedSet.has(file)) continue;
+      if (file === RESTORE_REQUEST_IDENTITY_MIGRATION) {
+        if (!(await isRestoreRequestIdentitySchemaReady(tx))) {
+          throw new RestoreStageError('migration', 'RESTORE_REQUEST_IDENTITY_SCHEMA_MISSING');
+        }
+        await tx.query('INSERT INTO _nbot_migrations (filename) VALUES ($1)', [file]);
+        newlyApplied.push(file);
+        continue;
+      }
+      const sqlText = await readFile(path.join(this.migrationsDir, file), 'utf8');
+      await tx.exec(sqlText);
+      await tx.query('INSERT INTO _nbot_migrations (filename) VALUES ($1)', [file]);
+      newlyApplied.push(file);
+    }
+    return newlyApplied;
+  }
+
+  /**
+   * 恢复事务核心写入顺序（原生与逻辑共用）：
+   * 锁定本次审计行 -> 读替换前账号版本 -> 清依赖/草稿/权威表 -> 回放或写回权威数据 ->
+   * 核对迁移与结构 -> 对账收件箱并推进版本 -> 审计行转 success（保留待核验标记）。
+   */
+  private async runRestoreTransactionWork(
+    tx: DbTx,
+    options: RestoreTxWorkOptions
+  ): Promise<BackupRunRow> {
+    const checkDeadline = () => {
+      if (options.remainingPerfMs() <= 0) {
+        throw new RestoreStageError('deadline', 'RESTORE_WORK_DEADLINE');
+      }
+    };
+    const refresh = async () => {
+      checkDeadline();
+      await options.refreshTxTimeouts(Math.max(1, options.remainingPerfMs()));
+    };
+
+    // 1. 在事务内锁定本次恢复审计行，确认仍是同一 running 凭证。
+    checkDeadline();
+    const lockedRows = await tx.query<BackupRunRow>(
+      `SELECT id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+              ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at
+         FROM backup_runs
+        WHERE id = $1 AND trigger_type = 'restore' AND status = 'running' AND error_detail = $2
+        FOR UPDATE`,
+      [options.runId, options.marker]
+    );
+    if (lockedRows.length !== 1) {
+      throw new RestoreStageError('audit', 'RESTORE_AUDIT_ROW_MISSING');
+    }
+
+    // 2. 读取替换前的收件箱账号版本，用于恢复后推进版本作废旧游标。
+    const hasOwnerState = await tx.query<{ present: string | null }>(
+      `SELECT to_regclass('public.code_attention_owner_state')::text AS present`
+    );
+    const preReplaceRevisions = new Map<string, string>();
+    if (hasOwnerState[0]?.present) {
+      const revisionRows = await tx.query<{ owner_user_id: string; revision: string }>(
+        `SELECT owner_user_id, revision::text AS revision FROM code_attention_owner_state`
+      );
+      for (const row of revisionRows) {
+        preReplaceRevisions.set(row.owner_user_id, row.revision);
+      }
+    }
+    // 恢复前分组代号用于恢复后生成新一代，避免沿用残留代号。
+    const preReplaceGenerations = await readProjectionGenerationMap(tx);
+
+    if (options.format === 'pg_custom') {
+      const archive = options.archivePrecheck;
+      if (!archive) {
+        throw new RestoreStageError('precheck', 'RESTORE_PRECHECK_MISSING');
+      }
+      // 3a. 原生分支按依赖逆序精确处理兼容清单，再流式回放归档（跳过派生行/草稿行数据）。
+      for (const table of RESTORE_COMPAT_DROP_TABLES) {
+        await tx.exec(`DROP TABLE IF EXISTS public.${table}`);
+      }
+      await refresh();
+      checkDeadline();
+      this.diagnostics.stage = 'replay';
+      try {
+        await replayNativeArchive({
+          archive: archive.archive,
+          executor: tx as unknown as RestoreSqlExecutor,
+          session: tx as unknown as PostgresRestoreSession,
+          stagingDir: options.staging.dir,
+          stagingKey: options.staging.key,
+          metrics: options.metrics,
+          remainingPerfMs: options.remainingPerfMs,
+          refreshTxTimeouts: options.refreshTxTimeouts,
+          faults: this.restoreFaults,
+          onChildSpawned: options.onChildSpawned,
+        });
+      } finally {
+        archive.archive.deleteSync();
+      }
+      this.diagnostics.stage = 'migrate';
+      // S20/S21 旧应用回退后生成的归档可能夹带临时访问/检查点派生行；回放后在同一恢复事务内清空，绝不保留。
+      for (const table of DERIVED_RESTORE_TABLES) {
+        const present = await tx.query<{ present: string | null }>(
+          `SELECT to_regclass('public.${table}')::text AS present`
+        );
+        if (present[0]?.present) await tx.query(`DELETE FROM ${table}`);
+      }
+      // 补迁移前显式切回 public 与行级安全，避免归档设置影响无模式限定 DDL。
+      await tx.exec("SELECT pg_catalog.set_config('search_path', 'public', false)");
+      await tx.exec('SET LOCAL row_security = off');
+      await refresh();
+      checkDeadline();
+
+      const restoredRows = await tx.query<{ filename: string }>(
+        'SELECT filename FROM _nbot_migrations ORDER BY filename'
+      );
+      const restored = restoredRows.map((row) => row.filename);
+      if (
+        restored.length !== archive.archivedFiles.length ||
+        restored.some((file, index) => file !== archive.archivedFiles[index])
+      ) {
+        throw new RestoreStageError('migration', 'RESTORE_MIGRATION_MISMATCH');
+      }
+      const applied = await this.applyPendingRestoreMigrations(tx);
+      if (
+        applied.length !== archive.pendingFiles.length ||
+        applied.some((file, index) => file !== archive.pendingFiles[index])
+      ) {
+        throw new RestoreStageError('migration', 'RESTORE_PENDING_MIGRATION_MISMATCH');
+      }
+      await refresh();
+      checkDeadline();
+    } else {
+      if (!options.logicalTables) {
+        throw new RestoreStageError('precheck', 'RESTORE_PRECHECK_MISSING');
+      }
+      // 3b. 逻辑分支：先清派生分组/整理状态、PDF 草稿和权威表，再按既有外键顺序替换权威行。
+      this.diagnostics.stage = 'logical';
+      const derivedTables = [
+        'code_attention_recent_groups', 'code_attention_group_cache_meta', ...DERIVED_RESTORE_TABLES,
+      ];
+      for (const table of derivedTables) {
+        const present = await tx.query<{ present: string | null }>(
+          `SELECT to_regclass('public.${table}')::text AS present`
+        );
+        if (present[0]?.present) await tx.query(`DELETE FROM ${table}`);
+      }
+      const draftsTable = await tx.query<{ present: string | null }>(
+        `SELECT to_regclass('public.chat_pdf_drafts')::text AS present`
+      );
+      if (draftsTable[0]?.present) await tx.query('DELETE FROM chat_pdf_drafts');
       for (const table of [...LOGICAL_TABLES_ORDERED].reverse()) {
         await tx.query(`DELETE FROM ${table}`);
       }
-
-      // 按外键正向顺序写回各表数据
       for (const table of LOGICAL_TABLES_ORDERED) {
         if (!VALID_TABLE_SET.has(table)) continue;
-        const rows = tables[table];
+        const rows = options.logicalTables[table];
         if (!Array.isArray(rows) || rows.length === 0) continue;
-
         for (const row of rows) {
           const cols = Object.keys(row).filter((c) => VALID_IDENT_RE.test(c));
           if (cols.length === 0) continue;
@@ -914,11 +2256,7 @@ export class BackupService {
           const values = cols.map((c) => {
             const val = row[c];
             if (val === undefined) return null;
-            if (
-              val !== null &&
-              typeof val === 'object' &&
-              !(val instanceof Date)
-            ) {
+            if (val !== null && typeof val === 'object' && !(val instanceof Date)) {
               return JSON.stringify(val);
             }
             return val;
@@ -929,7 +2267,250 @@ export class BackupService {
           );
         }
       }
-    });
+      // 旧逻辑快照可能缺收件箱元数据表，同事务幂等补默认行，已有快照值优先。
+      await tx.query(
+        `INSERT INTO code_attention_meta (singleton) VALUES (TRUE)
+         ON CONFLICT (singleton) DO NOTHING`
+      );
+      // 补齐缺失迁移并核对完整本地清单（逻辑快照不携带迁移登记时需确保空库/旧库同样就绪）。
+      await this.applyPendingRestoreMigrations(tx);
+      await refresh();
+      checkDeadline();
+    }
+
+    // 4. 核对迁移清单完全匹配当前本地迁移文件。
+    const finalMigrationRows = await tx.query<{ filename: string }>(
+      'SELECT filename FROM _nbot_migrations ORDER BY filename'
+    );
+    const finalFiles = finalMigrationRows.map((row) => row.filename);
+    if (
+      finalFiles.length !== options.knownFiles.length ||
+      finalFiles.some((file, index) => file !== options.knownFiles[index])
+    ) {
+      throw new RestoreStageError('migration', 'RESTORE_FINAL_MIGRATIONS_INCOMPLETE');
+    }
+
+    // 5. 校验恢复后的关键表、列与约束，以及草稿/派生行清理结果。
+    await ensureVisitQueueSchemaTx(tx);
+    await this.validateRestoredSchema(tx);
+    const [draftCount] = await tx.query<{ count: number }>(
+      'SELECT count(*)::int AS count FROM chat_pdf_drafts'
+    );
+    if (Number(draftCount?.count ?? 0) !== 0) {
+      throw new RestoreStageError('validate', 'RESTORE_DRAFT_CLEANUP_FAILED');
+    }
+    for (const derived of ['code_attention_recent_groups', 'code_attention_group_cache_meta', ...DERIVED_RESTORE_TABLES]) {
+      const present = await tx.query<{ present: string | null }>(
+        `SELECT to_regclass('public.${derived}')::text AS present`
+      );
+      if (present[0]?.present) {
+        const [row] = await tx.query<{ count: number }>(
+          `SELECT count(*)::int AS count FROM ${derived}`
+        );
+        if (Number(row?.count ?? 0) !== 0) {
+          throw new RestoreStageError('validate', 'RESTORE_DERIVED_DATA_CLEANUP_FAILED');
+        }
+      }
+    }
+
+    // 6. 旧代登录凭据回收：备份回放保留的 refresh_hash/SID 不得恢复新代权限，所有仍活跃会话标记吊销，
+    //    必须通过原显式登录入口建立当前代新登录；随后先对账权威收件箱来源，再推进账号版本并重建全部投影。
+    await tx.query(
+      `UPDATE user_sessions SET revoked_at = COALESCE(revoked_at, NOW()) WHERE revoked_at IS NULL`
+    );
+    await tx.query(
+      `INSERT INTO code_attention_meta (singleton) VALUES (TRUE)
+       ON CONFLICT (singleton) DO NOTHING`
+    );
+    await reconcileAttentionForRestore(tx);
+    await advanceAttentionRevisionsAfterRestore(tx, preReplaceRevisions);
+    try {
+      if (this.restoreFaults?.failAttentionRebuild) {
+        throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
+      }
+      // 仅在显式配置故障/观察钩子时才逐批回查已写行数；正常恢复不运行额外的每批全账号计数扫描。
+      const observeAttentionBatches = Boolean(
+        this.restoreFaults?.failAttentionRebuildAfterBatch || this.restoreFaults?.onAttentionRebuildBatch
+      );
+      if (observeAttentionBatches) {
+        await rebuildAttentionProjectionsForRestoreTx(tx, preReplaceGenerations, {
+          onGroupBatchWritten: async (batch) => {
+            // 批次已在本恢复事务内写入：回查真实行数后交给测试故障钩子，证明触发点确实写过派生分组。
+            const [persisted] = await tx.query<{ count: number }>(
+              `SELECT count(*)::int AS count FROM code_attention_recent_groups WHERE owner_user_id = $1`,
+              [batch.ownerId]
+            );
+            const evidence = {
+              ownerId: batch.ownerId,
+              batchIndex: batch.batchIndex,
+              batchGroups: batch.batchGroups,
+              totalGroups: batch.totalGroups,
+              persistedRows: Number(persisted?.count ?? 0),
+            };
+            await this.restoreFaults?.onAttentionRebuildBatch?.(evidence);
+            if (this.restoreFaults?.failAttentionRebuildAfterBatch) {
+              throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
+            }
+          },
+        });
+      } else {
+        await rebuildAttentionProjectionsForRestoreTx(tx, preReplaceGenerations);
+      }
+    } catch (error) {
+      if (error instanceof RestoreStageError) throw error;
+      throw new RestoreStageError('rebuild', 'RESTORE_ATTENTION_REBUILD_FAILED');
+    }
+    await refresh();
+    checkDeadline();
+
+    // 7. 同一事务把本次审计行转为 success（保留待核验标记，待确证后清除）。
+    const updated = await tx.query<BackupRunRow>(
+      `UPDATE backup_runs
+          SET status = 'success',
+              size_bytes = $1,
+              sha256_hex = $2,
+              error_detail = $3,
+              finished_at = NOW()
+        WHERE id = $4 AND trigger_type = 'restore' AND status = 'running'
+        RETURNING id, trigger_type, status, object_key, size_bytes, sha256_hex, error_detail,
+                  ${sqlIsoMs('started_at')} AS started_at, ${sqlIsoMsNullable('finished_at')} AS finished_at`,
+      [options.sizeBytes, options.digest, options.marker, options.runId]
+    );
+    if (updated.length !== 1) {
+      throw new RestoreStageError('audit', 'RESTORE_AUDIT_FINALIZE_FAILED');
+    }
+    return updated[0]!;
+  }
+
+  /** 核对恢复后的完整表、关键列与约束/索引，防止半迁移或旧结构被开放。 */
+  private async validateRestoredSchema(tx: DbTx): Promise<void> {
+    const requiredTables = [
+      ...LOGICAL_TABLES_ORDERED,
+      'chat_pdf_drafts',
+      'code_attention_group_cache_meta',
+      'code_attention_recent_groups',
+      ...DERIVED_RESTORE_TABLES,
+      '_nbot_migrations',
+      'backup_configs',
+      'backup_runs',
+      ...RESTORE_CONTROL_TABLES,
+    ];
+    const tableRows = await tx.query<{ tablename: string }>(
+      `SELECT tablename FROM pg_tables
+        WHERE schemaname = 'public' AND tablename = ANY($1::text[])
+        ORDER BY tablename`,
+      [requiredTables]
+    );
+    if (tableRows.length !== new Set(requiredTables).size) {
+      throw new RestoreStageError('validate', 'RESTORE_REQUIRED_TABLE_MISSING');
+    }
+    const expectedColumns: Array<[string, string[]]> = [
+      ['chat_pdf_drafts', ['id', 'conversation_id', 'uploader_user_id', 'display_name', 'state',
+        'size_bytes', 'page_count', 'truncated', 'failure_code', 'text_ciphertext', 'attempt_id',
+        'publication_sealed', 'created_at', 'expires_at', 'bound_message_id']],
+      ['chat_messages', ['pdf_send_draft_id']],
+      ['code_messages', ['context_exclusion_snapshot', 'context_delivery']],
+      ['code_attention_meta', ['singleton', 'forward_from']],
+      ['code_questions', ['id', 'code_session_id', 'req_id', 'title', 'questions_json', 'response_mode',
+        'status', 'answers_json', 'closed_reason', 'created_at', 'answered_at']],
+      ['code_attention_owner_state', ['owner_user_id', 'quiet', 'revision', 'updated_at']],
+      ['code_attention_events', ['id', 'owner_user_id', 'code_session_id', 'kind', 'source_key',
+        'source_id', 'occurred_at', 'read_at', 'ignored_at', 'settled_at', 'settled_reason',
+        'data_epoch', 'born_revision', 'eligibility_from_revision', 'eligibility_changed_revision']],
+      ['backup_restore_data_epoch', ['singleton', 'data_epoch', 'generation', 'updated_at']],
+      ['code_attention_permission_state', ['singleton', 'generation', 'updated_at']],
+      ['code_attention_group_cache_meta', ['owner_user_id', 'source_revision', 'generation', 'dirty',
+        'recent_unread_count', 'valid_until']],
+      ['code_attention_recent_groups', ['owner_user_id', 'anchor_id', 'code_session_id', 'kind',
+        'first_at', 'last_at', 'source_count', 'unread_count', 'generation']],
+      ['code_attention_visits', ['visit_id', 'owner_user_id', 'sid', 'permission_generation',
+        'data_epoch', 'entry_id', 'entry_seq', 'session_id', 'lower_revision', 'upper_revision',
+        'queue_state', 'intake_expires_at', 'execution_expires_at', 'sealed_at', 'closed_at',
+        'queue_lease_instance_id', 'queue_lease_token', 'queue_lease_channel',
+        'queue_lease_expires_at', 'queue_claim_seq', 'queue_last_instance_id',
+        'queue_last_claimed_at']],
+      ['code_attention_visit_k_chunks', ['visit_id', 'chunk_no', 'page_proof', 'digest', 'row_count', 'ordinal_start']],
+      ['code_attention_visit_k_items', ['visit_id', 'chunk_no', 'kind', 'source_id', 'source_event_id', 'ordinal']],
+      ['code_attention_visit_history_refs', ['reference_id', 'visit_id', 'kind', 'source_id',
+        'source_event_id', 'sort_at', 'sort_tie_id', 'group_options', 'session_id',
+        'permission_generation', 'read_at', 'ignored_at', 'captured_at', 'reference_revision']],
+      ['code_attention_visit_candidates', ['visit_id', 'ordinal', 'kind', 'source_id',
+        'source_event_id', 'batch_no', 'born_revision', 'eligibility_from_revision',
+        'eligibility_changed_revision', 'eligibility_outcome']],
+      ['code_attention_visit_batches', ['visit_id', 'batch_no', 'state', 'commit_token_hash',
+        'permit_expires_at', 'result_revision', 'result_summary']],
+      ['code_attention_legacy_checkpoints', ['owner_user_id', 'data_epoch', 'legacy_mode', 'revision',
+        'published_at', 'valid_until', 'snapshot', 'snapshot_digest', 'updated_at']],
+      ['code_sessions', ['attention_archived_through_at', 'attention_resolved_through_seq',
+        'attention_resolved_through_at', 'context_session_exclusions', 'context_prefs_revision']],
+      ['code_session_context_cache', ['code_session_id', 'scope_key', 'settings_key',
+        'worker_node_id', 'scan_generation', 'last_scanned_at', 'snapshot', 'read_evidence']],
+      ['code_send_queue', ['context_exclusion_snapshot', 'context_delivery']],
+      ['backup_runs', ['request_id', 'request_owner_id', 'request_owner_token_version']],
+    ];
+    for (const [table, columns] of expectedColumns) {
+      const rows = await tx.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = $1 AND column_name = ANY($2::text[])`,
+        [table, columns]
+      );
+      if (rows.length !== columns.length) {
+        throw new RestoreStageError('validate', 'RESTORE_REQUIRED_COLUMN_MISSING');
+      }
+    }
+    const requiredIndexes = [
+      'idx_chat_pdf_expiry', 'idx_chat_pdf_scope', 'uq_chat_pdf_bound',
+      'idx_attention_active', 'idx_attention_active_session', 'idx_attention_session',
+      'idx_attention_recent_source', 'idx_attention_pending_owner', 'idx_attention_ignored_owner',
+      'idx_attention_groups_recent', 'idx_attention_groups_session_recent',
+      'idx_attention_groups_search', 'idx_attention_legacy_checkpoints_epoch',
+      'idx_context_worker', RESTORE_REQUEST_IDENTITY_INDEX,
+    ];
+    const indexRows = await tx.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes
+        WHERE schemaname = 'public' AND indexname = ANY($1::text[])`,
+      [requiredIndexes]
+    );
+    if (indexRows.length !== requiredIndexes.length) {
+      throw new RestoreStageError('validate', 'RESTORE_REQUIRED_INDEX_MISSING');
+    }
+    const constraintChecks: Array<[string, string, number]> = [
+      ['_nbot_migrations', 'p', 1],
+      ['backup_configs', 'p', 1],
+      ['backup_runs', 'p', 1],
+      ['chat_pdf_drafts', 'p', 1],
+      ['chat_pdf_drafts', 'f', 3],
+      ['code_attention_events', 'u', 1],
+      ['code_attention_owner_state', 'p', 1],
+      ['code_attention_group_cache_meta', 'p', 1],
+      ['code_attention_group_cache_meta', 'f', 1],
+      ['code_attention_group_cache_meta', 'c', 3],
+      ['code_attention_recent_groups', 'p', 1],
+      ['code_attention_recent_groups', 'f', 1],
+      ['code_attention_recent_groups', 'c', 5],
+      ['code_session_context_cache', 'p', 1],
+      ['backup_restore_data_epoch', 'p', 1],
+      ['backup_restore_data_epoch', 'c', 2],
+      ['code_attention_permission_state', 'p', 1],
+      ['code_attention_permission_state', 'c', 2],
+      ['code_attention_legacy_checkpoints', 'p', 1],
+      ['code_attention_legacy_checkpoints', 'f', 1],
+      ['code_attention_legacy_checkpoints', 'c', 3],
+    ];
+    for (const [table, contype, minimum] of constraintChecks) {
+      const [row] = await tx.query<{ count: number }>(
+        `SELECT count(*)::int AS count FROM pg_constraint
+          WHERE conrelid = $1::regclass AND contype = $2`,
+        [`public.${table}`, contype]
+      );
+      if (Number(row?.count ?? 0) < minimum) {
+        throw new RestoreStageError('validate', 'RESTORE_REQUIRED_CONSTRAINT_MISSING');
+      }
+    }
+    // 0053 保留审计表结构必须在恢复后仍完整存在，且恢复事务不得重跑其 DDL。
+    if (!(await isRestoreRequestIdentitySchemaReady(tx))) {
+      throw new RestoreStageError('validate', 'RESTORE_REQUEST_IDENTITY_SCHEMA_MISSING');
+    }
   }
 
   private async hasBinary(bin: string): Promise<boolean> {
@@ -952,6 +2533,11 @@ export class BackupService {
         '--no-acl',
         '--exclude-table=backup_configs',
         '--exclude-table=backup_runs',
+        ...RESTORE_CONTROL_TABLES.map((table) => `--exclude-table=${table}`),
+        '--exclude-table-data=public.chat_pdf_drafts',
+        '--exclude-table-data=public.code_attention_group_cache_meta',
+        '--exclude-table-data=public.code_attention_recent_groups',
+        ...DERIVED_RESTORE_TABLES.map((table) => `--exclude-table-data=public.${table}`),
         sanitizedUrl,
       ],
       {
@@ -965,77 +2551,6 @@ export class BackupService {
       }
     );
     return stdout as unknown as Buffer;
-  }
-
-  /** 调用原生 pg_restore 从校验过的自定义归档恢复（密码仅走 PGPASSWORD、带 120s 超时与 EPIPE 容错） */
-  private async restorePgCustomDump(dumpBuf: Buffer): Promise<void> {
-    if (
-      this.dbContext.driver !== 'postgres' ||
-      !this.databaseUrl ||
-      !(await this.hasBinary('pg_restore'))
-    ) {
-      throw new AppError({
-        statusCode: 500,
-        code: ErrorCode.INTERNAL_ERROR,
-        message: 'pg_restore unavailable for pg_custom archive',
-        userMessage: '当前运行环境缺少 pg_restore 工具，无法恢复 pg_custom 格式备份',
-      });
-    }
-
-    const { sanitizedUrl, password } = splitPgUrlCredentials(this.databaseUrl);
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(
-        'pg_restore',
-        [
-          '--clean',
-          '--if-exists',
-          '--no-owner',
-          '--no-acl',
-          '--single-transaction',
-          '-d',
-          sanitizedUrl,
-        ],
-        {
-          stdio: ['pipe', 'ignore', 'pipe'],
-          env: {
-            ...process.env,
-            ...(password ? { PGPASSWORD: password } : {}),
-          },
-        }
-      );
-      let settled = false;
-      let stderr = '';
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        child.kill('SIGKILL');
-        reject(new Error('pg_restore timed out after 120s'));
-      }, 120_000);
-
-      child.stdin.on('error', () => {
-        // 子进程提前退出关闭管道时忽略 EPIPE，以 close 退出码为准
-      });
-      child.stderr.on('data', (chunk: Buffer) => {
-        if (stderr.length < 2048) stderr += chunk.toString('utf8');
-      });
-      child.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
-      });
-      child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (code === 0) {
-          resolve();
-        } else {
-          reject(new Error(`pg_restore exited with code ${code}: ${stderr.trim()}`));
-        }
-      });
-      child.stdin.end(dumpBuf);
-    });
   }
 
   /** 构造 S3/R2 或 WebDAV 对象完整 URL */
@@ -1162,37 +2677,6 @@ export class BackupService {
     }
   }
 
-  private async downloadObject(
-    targetType: BackupTargetType,
-    target: StoredBackupTargetConfig,
-    objectKey: string
-  ): Promise<Buffer> {
-    const url = this.buildRemoteUrl(targetType, target, objectKey);
-    const headers = this.buildStorageHeaders({
-      targetType,
-      target,
-      method: 'GET',
-      url,
-      body: Buffer.alloc(0),
-    });
-
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), this.storageTimeoutMs);
-    try {
-      const res = await fetch(url.toString(), {
-        method: 'GET',
-        headers,
-        signal: ac.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`远端备份文件下载失败（HTTP ${res.status}）`);
-      }
-      return Buffer.from(await res.arrayBuffer());
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
   private async pruneExpiredBackups(
     targetType: BackupTargetType,
     target: StoredBackupTargetConfig,
@@ -1247,7 +2731,7 @@ export class BackupService {
 
   /** 执行单次定时计划核对（公开以便测试可控触发） */
   public async tickScheduler(now: Date): Promise<boolean> {
-    if (this.closed || this.busy) return false;
+    if (this.closed || this.busy || this.maintenance.isBlocked) return false;
     const minuteKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()} ${now.getHours()}:${now.getMinutes()}`;
     if (minuteKey === this.lastCronMinuteKey) return false;
 

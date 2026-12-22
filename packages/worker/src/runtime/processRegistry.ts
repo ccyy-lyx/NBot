@@ -8,10 +8,10 @@
  * - 停止失败会保留记录并返回会话，供启动流程阻断该会话恢复。
  */
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { RuntimeKind } from '@nbot/shared';
+import { withStateFileLock } from './stateFileLock.js';
 
 export interface ProcessEntry {
   pid: number | null;
@@ -308,114 +308,11 @@ export class ProcessRegistry {
     return run;
   }
 
-  /** 跨进程互斥：唯一锁文件 + 持有者存活/超时判定；进程内先经 opChain 串行 */
   private withFileLock<T>(fn: () => Promise<T>): Promise<T> {
-    return this.runExclusive(() => this.withFileLockUnlocked(fn));
-  }
-
-  private async withFileLockUnlocked<T>(fn: () => Promise<T>): Promise<T> {
-    const lockPath = `${this.filePath}.lock`;
-    await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
-    const deadline = Date.now() + this.lockTimeoutMs;
-    for (;;) {
-      const token = randomUUID();
-      try {
-        const handle = await fs.promises.open(lockPath, 'wx');
-        try {
-          await handle.writeFile(
-            JSON.stringify({ pid: process.pid, at: Date.now(), token }),
-            'utf8'
-          );
-          return await fn();
-        } finally {
-          await handle.close().catch(() => undefined);
-          await this.releaseLock(lockPath, token);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        // 锁持有者已退出或锁过期时清理，继续重试
-        const state = await this.readLockState(lockPath);
-        if (state && this.isStaleLockState(state)) {
-          // 删除前按 token 复核，避免两个进程同时清锁时误删他人刚重建的新锁
-          await this.removeStaleLock(lockPath, state.token);
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          throw new Error('进程注册表文件锁等待超时');
-        }
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    }
-  }
-
-  /** 只释放自己持有的锁（token 匹配），避免误删后来者重建的锁 */
-  private async releaseLock(lockPath: string, token: string): Promise<void> {
-    const current = await this.readLockState(lockPath);
-    if (current?.token !== token) return;
-    await fs.promises.rm(lockPath, { force: true }).catch(() => undefined);
-  }
-
-  private async readLockState(lockPath: string): Promise<{
-    pid: number;
-    at: number;
-    token: string;
-  } | null> {
-    try {
-      const raw = await fs.promises.readFile(lockPath, 'utf8');
-      const parsed = JSON.parse(raw) as {
-        pid?: number;
-        at?: number;
-        token?: string;
-      };
-      if (
-        typeof parsed?.pid !== 'number' ||
-        typeof parsed?.at !== 'number' ||
-        typeof parsed?.token !== 'string'
-      ) {
-        return null;
-      }
-      return { pid: parsed.pid, at: parsed.at, token: parsed.token };
-    } catch {
-      // 锁文件正在写入或已损坏：短暂等待，超时由上层处理
-      return null;
-    }
-  }
-
-  private isStaleLockState(state: {
-    pid: number;
-    at: number;
-  }): boolean {
-    // 同进程持有的锁由 opChain 严格串行，绝不可判过期（测试里 isAlive 可能被 mock）
-    if (state.pid === process.pid) return false;
-    const age = Date.now() - state.at;
-    if (age > 60_000) return true;
-    return (
-      Number.isInteger(state.pid) &&
-      state.pid > 0 &&
-      !this.isAlive(state.pid)
-    );
-  }
-
-  /** 原子移走过期锁并复核 token；若移走的是别人新锁则尽量还原 */
-  private async removeStaleLock(
-    lockPath: string,
-    expectedToken: string
-  ): Promise<boolean> {
-    const current = await this.readLockState(lockPath);
-    if (!current || current.token !== expectedToken) return false;
-    const stalePath = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
-    try {
-      await fs.promises.rename(lockPath, stalePath);
-    } catch {
-      return false;
-    }
-    const moved = await this.readLockState(stalePath);
-    if (moved?.token !== expectedToken) {
-      // 竞态中移走了他人刚重建的新锁：立刻还原，绝不删除
-      await fs.promises.rename(stalePath, lockPath).catch(() => undefined);
-      return false;
-    }
-    await fs.promises.rm(stalePath, { force: true }).catch(() => undefined);
-    return true;
+    return this.runExclusive(() => withStateFileLock(this.filePath, {
+      timeoutMs: this.lockTimeoutMs,
+      timeoutMessage: '进程注册表文件锁等待超时',
+      isAlive: this.isAlive,
+    }, fn));
   }
 }

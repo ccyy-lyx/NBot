@@ -43,6 +43,7 @@ interface RecoveryState {
   closeCalls: number;
   account: string | null;
   delayMs: number;
+  resumeGate?: Promise<void>;
 }
 
 function buildRecoveryRuntime(state: RecoveryState): AgentRuntime {
@@ -58,6 +59,7 @@ function buildRecoveryRuntime(state: RecoveryState): AgentRuntime {
     },
     async resumeSession(ref) {
       state.resumeCalls += 1;
+      await state.resumeGate;
       if (state.delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, state.delayMs));
       }
@@ -96,20 +98,24 @@ async function startHarness(input: {
   account?: string | null;
   delayMs?: number;
   recoveryTimeoutMs?: number;
+  resumeGate?: Promise<void>;
 }) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-recovery-'));
   const previousNbotHome = process.env.NBOT_HOME;
   process.env.NBOT_HOME = path.join(tmpDir, 'home');
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   const connections: WebSocket[] = [];
-  const responses: Array<{ reqId: string; ok: boolean; data?: unknown }> = [];
+  const responses: Array<{ reqId: string; ok: boolean; data?: unknown; error?: string }> = [];
   const state: RecoveryState = {
     resumeCalls: 0,
     sendCalls: 0,
     closeCalls: 0,
     account: input.account === undefined ? 'hash-a' : input.account,
     delayMs: input.delayMs ?? 0,
+    resumeGate: input.resumeGate,
   };
+  const worktreePath = path.join(process.env.NBOT_HOME, 'worktrees', 'session-1');
+  fs.mkdirSync(worktreePath, { recursive: true });
   const hello = { count: 0 };
   wss.on('connection', (socket) => {
     connections.push(socket);
@@ -120,6 +126,7 @@ async function startHarness(input: {
           reqId?: string;
           ok?: boolean;
           data?: unknown;
+          error?: string;
         };
         if (msg.type === 'worker.hello') hello.count += 1;
         if (msg.type === 'rpc.response' && msg.reqId) {
@@ -127,6 +134,7 @@ async function startHarness(input: {
             reqId: msg.reqId,
             ok: msg.ok === true,
             data: msg.data,
+            error: msg.error,
           });
         }
       } catch {
@@ -168,6 +176,19 @@ async function startHarness(input: {
       })
     );
   };
+  const requestRemoval = (reqId: string) => {
+    connections[0]!.send(JSON.stringify({
+      type: 'rpc.request',
+      reqId,
+      method: 'worktree.remove',
+      params: {
+        repoPath: tmpDir,
+        worktreePath,
+        branch: 'nbot/session-',
+        sessionId: 'session-1',
+      },
+    }));
+  };
   const close = async () => {
     await runtime.stop();
     for (const socket of connections) socket.terminate();
@@ -176,10 +197,42 @@ async function startHarness(input: {
     else process.env.NBOT_HOME = previousNbotHome;
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 });
   };
-  return { state, responses, sendRecovery, close };
+  return { state, responses, sendRecovery, requestRemoval, worktreePath, close };
 }
 
 describe('B2-4 S3 原生会话恢复超时与不重放', () => {
+  it('R8 恢复超时后拒绝清理，直到迟到的原生启动与回收完成', async () => {
+    let releaseResume!: () => void;
+    const resumeGate = new Promise<void>((resolve) => { releaseResume = resolve; });
+    const harness = await startHarness({ recoveryTimeoutMs: 40, resumeGate });
+    try {
+      harness.sendRecovery({ cwd: harness.worktreePath });
+      await waitFor(() => harness.responses.some(({ reqId }) => reqId === 'recovery-1'), '恢复超时');
+      expect(harness.responses[0]).toMatchObject({
+        data: { status: 'failed', reason: expect.stringContaining('恢复超时') },
+      });
+      expect(harness.state.resumeCalls).toBe(1);
+      harness.requestRemoval('remove-busy');
+      await waitFor(() => harness.responses.some(({ reqId }) => reqId === 'remove-busy'), '目录占用响应');
+      expect(harness.responses.find(({ reqId }) => reqId === 'remove-busy')).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('隔离目录仍有本机任务运行或排队'),
+      });
+
+      releaseResume();
+      await waitFor(() => harness.state.closeCalls > 0, '回收迟到会话');
+      harness.requestRemoval('remove-released');
+      await waitFor(() => harness.responses.some(({ reqId }) => reqId === 'remove-released'), '目录占用释放');
+      expect(harness.responses.find(({ reqId }) => reqId === 'remove-released')).toMatchObject({
+        ok: true,
+        data: { removed: false, kept: true },
+      });
+    } finally {
+      releaseResume();
+      await harness.close();
+    }
+  });
+
   it('resume 超时返回 failed，迟到会话被回收且不执行任何轮次', async () => {
     const harness = await startHarness({ delayMs: 120, recoveryTimeoutMs: 40 });
     try {

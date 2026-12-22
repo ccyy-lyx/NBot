@@ -28,9 +28,14 @@ function renderSettings(user: UserSummary) {
     <AuthProvider
       disableAutoWs
       initialSession={{
+        apiBase: '',
         accessToken: 'token',
         refreshToken: 'r',
         user,
+        loginInstanceId: 'login-settingsnav-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <SettingsPage />

@@ -104,6 +104,8 @@ export interface RunChatToolLoopOptions {
   /** 已包含 system / history / 本轮用户消息 */
   messages: LlmMessage[];
   signal?: AbortSignal;
+  /** PDF 轮只允许一次文字回答，即便模型回传工具请求也直接丢弃。 */
+  toolsDisabled?: boolean;
   onDelta?: (delta: string) => void;
   onToolEvent?: (event: ChatToolEvent) => void;
   usageContext: {
@@ -325,6 +327,10 @@ export async function runChatToolLoop(
     onToolEvent,
     usageContext,
   } = options;
+  if (options.toolsDisabled) {
+    const res = await streamLlmReply({ target, messages: options.messages, signal, dbContext: db, usageContext, onDelta });
+    return { text: res.text, aborted: res.aborted, toolCalls: [] };
+  }
   const catalog = await buildChatToolCatalog(db, role, scope);
   const messages: LlmMessage[] = [...options.messages];
   const sessions = new Map<string, McpHttpSession>();

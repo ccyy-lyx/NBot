@@ -1,7 +1,7 @@
 import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   BotDto,
   ChatMessageDto,
@@ -12,7 +12,114 @@ import type {
 import { AppContent } from '../src/App';
 import { MemoryInlineToast } from '../src/components/MemoryInlineToast';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
+import { getApiBaseGeneration, getApiBaseUrl } from '../src/lib/api';
 import { SettingsPage } from '../src/pages/SettingsPage';
+
+const envelopeOf = (auth: { user: UserSummary; accessToken: string; refreshToken: string }) => ({
+  kind: 'login' as const,
+  auth,
+  origin: { apiBase: getApiBaseUrl(), serviceGeneration: getApiBaseGeneration() },
+});
+
+
+const __fakeIdbStores: Record<string, Map<unknown, unknown>> = {
+  meta: new Map(), sessions: new Map(), tombstones: new Map(),
+};
+function __resetFakeIdb() {
+  for (const store of Object.values(__fakeIdbStores)) store.clear();
+}
+function __installFakeIdb() {
+  const db = {
+    objectStoreNames: { contains: (name: string) => name in __fakeIdbStores },
+    createObjectStore: (name: string) => {
+      if (!(name in __fakeIdbStores)) __fakeIdbStores[name] = new Map();
+      return {};
+    },
+    close: () => undefined,
+    transaction: (storeNames: string[], mode: string) => {
+      const tx: {
+        oncomplete: (() => void) | null; onabort: (() => void) | null; onerror: (() => void) | null;
+      } = { oncomplete: null, onabort: null, onerror: null };
+      const draft: Record<string, Map<unknown, unknown>> = {};
+      for (const name of storeNames) draft[name] = new Map(__fakeIdbStores[name] ?? []);
+      let pending = 0;
+      let settled = false;
+      const maybeDone = () => {
+        if (pending === 0 && !settled) {
+          queueMicrotask(() => {
+            if (pending === 0 && !settled) {
+              settled = true;
+              if (mode === 'readwrite') {
+                for (const name of storeNames) __fakeIdbStores[name] = new Map(draft[name]!);
+              }
+              tx.oncomplete?.();
+            }
+          });
+        }
+      };
+      const makeReq = (run: () => unknown) => {
+        const req: {
+          result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        } = { result: undefined, error: null, onsuccess: null, onerror: null };
+        pending += 1;
+        queueMicrotask(() => {
+          try {
+            req.result = run();
+            req.onsuccess?.();
+          } catch (error) {
+            req.error = error;
+            req.onerror?.();
+            settled = true;
+            tx.onabort?.();
+            return;
+          }
+          pending -= 1;
+          maybeDone();
+        });
+        return req;
+      };
+      return Object.assign(tx, {
+        abort: () => {
+          if (!settled) {
+            settled = true;
+            tx.onabort?.();
+          }
+        },
+        objectStore: (name: string) => ({
+          get: (key: unknown) => makeReq(() => draft[name]?.get(key)),
+          put: (value: Record<string, unknown>) => makeReq(() => {
+            const key = 'key' in value ? value.key : value.id;
+            draft[name]!.set(key, value);
+            return key;
+          }),
+          delete: (key: unknown) => makeReq(() => {
+            draft[name]?.delete(key);
+            return undefined;
+          }),
+        }),
+      });
+    },
+  };
+  vi.stubGlobal('indexedDB', {
+    open: () => {
+      const req: {
+        result: unknown; error: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null;
+        onupgradeneeded: (() => void) | null; onblocked: (() => void) | null;
+      } = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => {
+        req.result = db;
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  });
+}
+beforeEach(() => {
+  __resetFakeIdb();
+  __installFakeIdb();
+});
+
+
 
 const ownerUser: UserSummary = {
   id: '11111111-1111-1111-1111-111111111111',
@@ -195,9 +302,14 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'owner-token',
             refreshToken: 'r',
             user: ownerUser,
+            loginInstanceId: 'login-memoryui-1',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -220,9 +332,14 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-memoryui-2',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -248,9 +365,14 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-memoryui-3',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -328,9 +450,14 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-memoryui-4',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <SettingsPage />
@@ -465,8 +592,8 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
       });
 
     let triggerExtract: (() => void) | null = null;
-    let triggerSilentRefresh: (() => void) | null = null;
-    let triggerSwitchToOwner: (() => void) | null = null;
+    let triggerSilentRefresh: (() => Promise<boolean>) | null = null;
+    let triggerSwitchToOwner: (() => Promise<boolean>) | null = null;
 
     function TestBridge() {
       const { emitWsEventForTest, setSession } = useAuth();
@@ -482,19 +609,19 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
         });
       triggerSilentRefresh = () => {
         // 模拟同一账号 401 静默续期或冷启动核验产生新 user 对象引用（id 不变）
-        setSession({
+        return setSession(envelopeOf({
           accessToken: 'partner-token-refreshed',
           refreshToken: 'r-refreshed',
           user: { ...partnerUser },
-        });
+        }));
       };
       triggerSwitchToOwner = () => {
         // 同帧直接切至另一账号，检验 activeConvId 与私密记忆缓存同步清零
-        setSession({
+        return setSession(envelopeOf({
           accessToken: 'owner-token-2',
           refreshToken: 'r2',
           user: ownerUser,
-        });
+        }));
       };
       return null;
     }
@@ -504,9 +631,14 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
         <AuthProvider
           disableAutoWs
           initialSession={{
+            apiBase: '',
             accessToken: 'partner-token',
             refreshToken: 'r',
             user: partnerUser,
+            loginInstanceId: 'login-memoryui-5',
+            credentialRevision: 1,
+            sid: null,
+            dataEpoch: null,
           }}
         >
           <TestBridge />
@@ -543,8 +675,8 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
       // 输入草稿并触发同账号静默续期：草稿与记忆轻提示均必须保持不丢失
       const composer = screen.getByLabelText('消息输入框');
       await user.type(composer, '正在编辑中的未发送草稿');
-      act(() => {
-        triggerSilentRefresh?.();
+      await act(async () => {
+        await triggerSilentRefresh?.();
       });
       expect(screen.getByLabelText('消息输入框')).toHaveValue(
         '正在编辑中的未发送草稿'
@@ -554,8 +686,8 @@ describe('S6 记忆轻提示一键纠偏与三层记忆分权管理白卡片验�
       ).toBeInTheDocument();
 
       // 切号登录主人后，原账号私密轻提示与消息缓存必须彻底清空
-      act(() => {
-        triggerSwitchToOwner?.();
+      await act(async () => {
+        await triggerSwitchToOwner?.();
       });
       const convBtnsOwner = await screen.findAllByText('家庭生活助理');
       await user.click(convBtnsOwner[0]);

@@ -6,6 +6,9 @@ import {
   type AuthorizedProjectDto,
   type CodeApprovalDto,
   type CodeSessionDto,
+  type CodeSessionStateDto,
+  type CodeSessionContext,
+  type CodeRecoveryDto,
   type CodeWorkspaceStatusDto,
   type UserSummary,
 } from '@nbot/shared';
@@ -141,6 +144,7 @@ function makeApproval(
   return {
     id: 'apv-1',
     codeSessionId: demoSession.id,
+    cardClass: 'active',
     sessionTitle: demoSession.title,
     projectName: demoProject.name,
     agentId: 'codex',
@@ -161,6 +165,35 @@ function makeApproval(
   };
 }
 
+const attentionCounts = { revision: '1', quiet: false,
+  counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 } };
+
+function sessionState(session: CodeSessionDto): CodeSessionStateDto {
+  return { session: { id: session.id, status: session.status, activeRunId: null, archivedAt: null, workerNodeId: 'node-1' },
+    activeRun: null, lastEventSeq: 0, pendingApprovals: session.status === 'waiting_approval' ? 1 : 0, pendingQuestions: 0,
+    worker: { online: true, state: 'online', graceMs: 60_000, graceRemainingMs: 60_000 } };
+}
+
+function sessionContext(session: CodeSessionDto): CodeSessionContext {
+  return { sessionId: session.id, scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online', workdirKind: 'project',
+    snapshot: null, addons: [], prefs: { revision: '1', sessionExcludedIds: [] }, failure: null, latestDelivery: null };
+}
+
+function sessionRecovery(session: CodeSessionDto): CodeRecoveryDto {
+  return { sessionId: session.id, status: 'none', error: null, accountHash: null, checkedAt: new Date().toISOString() };
+}
+
+class OnlineWebSocket {
+  static readonly OPEN = 1; readyState = 0;
+  onopen: ((event: Event) => void) | null = null; onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null; onerror: ((event: Event) => void) | null = null;
+  constructor(public readonly url: string) { queueMicrotask(() => { this.readyState = 1; this.onopen?.(new Event('open')); }); }
+  send(data: string) { const frame = JSON.parse(data) as { type?: string; nonce?: string };
+    if (frame.type === 'ping' && frame.nonce) queueMicrotask(() => this.onmessage?.(new MessageEvent('message', {
+      data: JSON.stringify({ type: 'pong', nonce: frame.nonce }),
+    }))); }
+  close() { this.readyState = 3; }
+}
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify({ ok: true, data }), {
     status,
@@ -185,8 +218,36 @@ function installFetch(options: {
   const status = options.status ?? makeStatus();
   const sessions = options.sessions ?? [demoSession];
   const approvals = options.approvals ?? [];
-  return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = String(input);
+    const method = init?.method ?? 'GET';
+    const path = new URL(url, 'http://localhost').pathname;
+    if (path === '/api/v1/auth/me') return json({ user: ownerUser });
+    if (path === '/api/v1/code/attention/counts') return json(attentionCounts);
+    if (path === '/api/v1/code/attention' && method === 'GET') {
+      return json({ ...attentionCounts, pending: [], recent: [], ignored: [], nextCursor: null });
+    }
+    const sessionId = new URL(url, 'http://localhost').searchParams.get('sessionId');
+    const session = sessions.find((item) => item.id === sessionId) ?? sessions[0];
+    if (session) {
+      if (path === `/api/v1/code/sessions/${session.id}/state`) return json(sessionState(session));
+      if (path === `/api/v1/code/sessions/${session.id}/context`) return json(sessionContext(session));
+      if (path === `/api/v1/code/sessions/${session.id}/recovery`) return json(sessionRecovery(session));
+      if (path === `/api/v1/code/sessions/${session.id}/events`) return json({ items: [], lastSeq: 0, hasMore: false });
+      if (path === `/api/v1/code/sessions/${session.id}/subagents`) return json({ items: [] });
+      if (path === `/api/v1/code/sessions/${session.id}/lineage`) return json({ parent: session, children: [], grandchildren: [] });
+      if (path === `/api/v1/code/sessions/${session.id}/worktree`) {
+        return json({ sessionId: session.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+          dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [], mergeCommit: null,
+          error: null, checkedAt: new Date().toISOString() });
+      }
+      if (path === `/api/v1/code/sessions/${session.id}/send-queue` || path === `/api/v1/code/sessions/${session.id}/questions`) {
+        return json({ items: [] });
+      }
+    }
+    if (path === '/api/v1/code/agent-activity') return json({ items: [] });
+    if (path === '/api/v1/backups/runs') return json({ items: [], lastFailedRun: null });
+    if (path === '/api/v1/code/permission-rules') return json({ items: [] });
     if (url.includes('/api/v1/code/status')) return json(status);
     if (url.includes('/messages')) return json({ items: [] });
     if (url.includes('/permission-rules')) return json({ items: [] });
@@ -209,9 +270,14 @@ function renderApp() {
     <AuthProvider
       disableAutoWs
       initialSession={{
+        apiBase: '',
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
+        loginInstanceId: 'login-codemobileui-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <AppContent initialPath="/code" />
@@ -368,7 +434,12 @@ describe('S7 Code 手机端抽屉、底部弹层、全宽审批与两行输入�
     });
 
     try {
-      renderApp();
+      vi.stubGlobal('WebSocket', OnlineWebSocket);
+      render(
+        <AuthProvider initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser, loginInstanceId: 'login-codemobileui-2', credentialRevision: 1, sid: null, dataEpoch: null }}>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
       expect(await screen.findByText('工作区外操作')).toBeInTheDocument();
       const articles = screen.getAllByRole('article');
       expect(articles).toHaveLength(2);

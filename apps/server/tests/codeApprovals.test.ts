@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createWorkerRuntime, type CodingAgentAdapter } from '@nbot/worker';
 import { createApp } from '../src/app.js';
 
@@ -21,6 +21,17 @@ async function waitForPendingApproval(
 }
 
 describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部通知隔离验证', () => {
+  const originalNbotHome = process.env.NBOT_HOME;
+  let nbotHome: string;
+  beforeAll(() => {
+    nbotHome = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-approval-home-'));
+    process.env.NBOT_HOME = nbotHome;
+  });
+  afterAll(() => {
+    if (originalNbotHome === undefined) delete process.env.NBOT_HOME;
+    else process.env.NBOT_HOME = originalNbotHome;
+    fs.rmSync(nbotHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
   const testMasterKey = 'nbot-s10-test-master-key-32bytes!';
   const testJwtSecret = 'nbot-s10-test-jwt-secret-32bytes!';
   const testWorkerToken = 'nbot-s10-worker-secret-token-2026!';
@@ -194,6 +205,16 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
       });
       const sessId: string = sessRes.json().data.id;
 
+      const waitForStopAck = async () => {
+        await expect.poll(async () => {
+          const [row] = await bundle.dbContext.query<{ confirmed: boolean }>(
+            `SELECT dispatch_stop_epoch = dispatch_stop_ack_epoch AS confirmed
+               FROM code_sessions WHERE id = $1`, [sessId]
+          );
+          return row?.confirmed;
+        }, { timeout: 5000 }).toBe(true);
+      };
+
       const fetchApprovals = async () => {
         const r = await bundle.app.inject({
           method: 'GET',
@@ -273,12 +294,13 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
       expect(fs.readFileSync(readmePath, 'utf8')).toBe(afterApproveText);
 
       // 场景 C：触发第三次写入 -> abort -> 会话中止且磁盘零改动
-      await bundle.app.inject({
+      const thirdSend = await bundle.app.inject({
         method: 'POST',
         url: `/api/v1/code/sessions/${sessId}/messages`,
         headers: { authorization: `Bearer ${ownerToken}` },
         payload: { content: '绝不该被写入的中止行', clientMsgId: 'apv-msg-3' },
       });
+      expect(thirdSend.statusCode).toBe(201);
       const apv3 = await waitForPendingApproval(fetchApprovals);
       const abortRes = await bundle.app.inject({
         method: 'POST',
@@ -288,16 +310,17 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
       });
       expect(abortRes.statusCode).toBe(200);
       expect(abortRes.json().data.status).toBe('aborted');
-      await new Promise((r) => setTimeout(r, 100));
+      await waitForStopAck();
       expect(fs.readFileSync(readmePath, 'utf8')).toBe(afterApproveText);
 
       // 场景 C2：等待审批中调用 POST /code/sessions/:id/abort -> pending 审批原子转 aborted，后续 approve 返回 409 且磁盘零改动
-      await bundle.app.inject({
+      const fourthSend = await bundle.app.inject({
         method: 'POST',
         url: `/api/v1/code/sessions/${sessId}/messages`,
         headers: { authorization: `Bearer ${ownerToken}` },
         payload: { content: '会话中止绝不该写入的行', clientMsgId: 'apv-msg-3b' },
       });
+      expect(fourthSend.statusCode).toBe(201);
       const apv3b = await waitForPendingApproval(fetchApprovals);
       const sessAbortRes = await bundle.app.inject({
         method: 'POST',
@@ -314,24 +337,23 @@ describe('S10 敏感操作永久暂停审批、逐行 Diff 落盘与备用外部
       });
       expect(lateApprove.statusCode).toBe(409);
       expect(lateApprove.json().error.code).toBe('ALREADY_RESOLVED');
-      await new Promise((r) => setTimeout(r, 100));
+      await waitForStopAck();
       expect(workerRuntime.client.approvalGate.getPendingCount()).toBe(0);
       expect(fs.readFileSync(readmePath, 'utf8')).toBe(afterApproveText);
 
       // 场景 D：等待审批中主力电脑意外掉线（模拟非正常底层断链而非主动 stop）-> 状态变更为 interrupted_offline、Worker 侧挂起计数清零且磁盘零改动
-      await bundle.app.inject({
+      const fifthSend = await bundle.app.inject({
         method: 'POST',
         url: `/api/v1/code/sessions/${sessId}/messages`,
         headers: { authorization: `Bearer ${ownerToken}` },
         payload: { content: '断线绝不该写入的行', clientMsgId: 'apv-msg-4' },
       });
+      expect(fifthSend.statusCode).toBe(201);
       const apv4 = await waitForPendingApproval(fetchApprovals);
       expect(workerRuntime.client.approvalGate.getPendingCount()).toBe(1);
       workerRuntime.client.simulateUnexpectedDisconnectForTest();
       // S1 宽限后 Hub 先标记 interrupted_offline；Worker 重连并收到 abort，再清本地挂起
-      await new Promise((r) => setTimeout(r, 2500));
-
-      expect(workerRuntime.client.approvalGate.getPendingCount()).toBe(0);
+      await expect.poll(() => workerRuntime!.client.approvalGate.getPendingCount(), { timeout: 6000 }).toBe(0);
       const afterDisc = await fetchApprovals();
       const apv4After = afterDisc.find((a) => a.id === apv4.id);
       expect(apv4After?.status).toBe('interrupted_offline');

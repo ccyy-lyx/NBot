@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildDefaultCapabilities,
   createWorkerRuntime,
@@ -36,12 +36,21 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 describe('B2-5 轮次终态后自动推进队列', () => {
+  let tmpBase: string;
+  beforeEach(() => {
+    tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-b25-'));
+    vi.stubEnv('NBOT_HOME', path.join(tmpBase, 'home'));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
+  });
   const testMasterKey = 'nbot-b25-auto-master-key-32bytes!';
   const testJwtSecret = 'nbot-b25-auto-jwt-secret-32bytes!';
   const testWorkerToken = 'nbot-b25-auto-worker-token-2026!';
 
   it('A 运行中入队 B，A 结束后 Hub 自动派发 B 且只执行一次', async () => {
-    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nbot-b25-'));
+    expect(process.env.NBOT_HOME).toBe(path.join(tmpBase, 'home'));
     const demoRepo = path.join(tmpBase, 'demo-repo');
     fs.mkdirSync(demoRepo, { recursive: true });
 

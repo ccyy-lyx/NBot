@@ -1251,6 +1251,7 @@ class CodexAppServerSession implements AgentSession {
         );
       }
 
+      let accepted = false;
       try {
         const result = await this.rpc.request<Record<string, unknown>>(
           'turn/start',
@@ -1258,7 +1259,11 @@ class CodexAppServerSession implements AgentSession {
           60_000
         );
         const turnId = pickTurnId(result);
-        if (turnId) state.turnId = turnId;
+        if (!turnId) {
+          throw new RuntimeError('CODEX_TURN_START_FAILED', 'Codex turn/start 未返回 turnId');
+        }
+        state.turnId = turnId;
+        accepted = true;
       } catch (error) {
         if (this.closed) return;
         yield normalizeAgentEvent(
@@ -1273,6 +1278,15 @@ class CodexAppServerSession implements AgentSession {
           { runId: input.runId }
         );
         return;
+      }
+
+      // 任务已被 Codex 接收；回执持久化或发送失败只保持 unknown，绝不能误判为启动失败并重跑。
+      if (accepted) {
+        try {
+          await input.onAccepted?.();
+        } catch {
+          // 保持 unknown，按原派发身份对账补证。
+        }
       }
 
       // 取消发生在 turn/start 等待期间时，拿到 turnId 后补发中断
@@ -1444,9 +1458,14 @@ class CodexAppServerSession implements AgentSession {
       this.options.permissionMode,
       this.options.providerMeta
     );
-    const extraDirectories = [...(this.options.additionalDirectories ?? [])];
-    if (this.options.workflowBundleDir) {
-      extraDirectories.push(this.options.workflowBundleDir);
+    // 有排除项时不得把包含全部技能说明的工作流目录挂载给外部助手。
+    const contextExcluded = (this.options.contextExclusion?.onceExcludedIds.length ?? 0) +
+      (this.options.contextExclusion?.sessionExcludedIds.length ?? 0) > 0;
+    const bundleDir = this.options.workflowBundleDir;
+    const extraDirectories = [...(this.options.additionalDirectories ?? [])].filter((dir) =>
+      !contextExcluded || !bundleDir || path.resolve(dir) !== path.resolve(bundleDir));
+    if (bundleDir && !contextExcluded) {
+      extraDirectories.push(bundleDir);
     }
     if (this.options.attachmentsDir) {
       extraDirectories.push(this.options.attachmentsDir);

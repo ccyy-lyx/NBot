@@ -120,9 +120,14 @@ function renderApp(initialPath: string) {
     <AuthProvider
       disableAutoWs
       initialSession={{
+        apiBase: '',
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
+        loginInstanceId: 'login-codeworkspaceredesign-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <AppContent initialPath={initialPath} />

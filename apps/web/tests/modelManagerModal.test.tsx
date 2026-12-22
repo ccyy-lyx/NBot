@@ -42,9 +42,14 @@ function renderModal(provider: ProviderSummary = baseProvider, onUpdate = vi.fn(
     <AuthProvider
       disableAutoWs
       initialSession={{
+        apiBase: '',
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
+        loginInstanceId: 'login-modelmanagermodal-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <ModelManagerModal

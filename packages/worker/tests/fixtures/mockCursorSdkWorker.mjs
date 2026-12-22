@@ -133,7 +133,9 @@ function finishTurn(session, turn, cancelled) {
     cancelled,
   });
   turn.resolveCompleted?.();
-  return cancelled ? { cancelled: true } : { ok: true };
+  return cancelled
+    ? { cancelled: true, sessionId: session.id }
+    : { ok: true, sessionId: session.id, turnId: session.history.length };
 }
 
 async function handlePrompt(params) {
@@ -158,6 +160,40 @@ async function handlePrompt(params) {
   const round = session.history.length;
   const model = session.model ?? '默认模型';
   const context = session.history.join(' / ');
+
+  // 测试用协议变体：拒绝、取消、无事件成功与伪造会话均必须由运行时保守处理。
+  if (text.includes('mock-ok-false')) {
+    session.currentTurn = null;
+    emitEvent(session.id, 'error', { content: '模拟拒绝本轮' });
+    emitEvent(session.id, 'done', { content: '本轮失败' });
+    return { ok: false, error: '模拟拒绝本轮', sessionId: session.id, turnId: round };
+  }
+  if (text.includes('mock-cancel-result')) {
+    session.currentTurn = null;
+    emitEvent(session.id, 'done', { content: '本轮已取消', cancelled: true });
+    return { cancelled: true, sessionId: session.id, turnId: round };
+  }
+  if (text.includes('mock-no-events')) {
+    session.currentTurn = null;
+    return { ok: true, sessionId: session.id, turnId: round };
+  }
+  if (text.includes('mock-wrong-session')) {
+    session.currentTurn = null;
+    emitEvent(session.id, 'text', { content: '伪造会话结果' });
+    emitEvent(session.id, 'done', { content: '本轮完成' });
+    return { ok: true, sessionId: 'other-session', turnId: round };
+  }
+  if (text.includes('mock-done-only')) {
+    session.currentTurn = null;
+    emitEvent(session.id, 'done', { content: '仅合成完成' });
+    return { ok: true, sessionId: session.id, turnId: round };
+  }
+  if (text.includes('mock-error-only-ok')) {
+    session.currentTurn = null;
+    emitEvent(session.id, 'error', { content: '仅错误后结束' });
+    emitEvent(session.id, 'done', { content: '本轮失败' });
+    return { ok: true, sessionId: session.id, turnId: round };
+  }
 
   emitEvent(session.id, 'thought', { content: `模拟思考：准备处理第 ${round} 轮` });
   await delay(5);

@@ -40,11 +40,13 @@ async function setupBundle() {
     [projectId, nodeId, `D:/repos/${projectId}`]
   );
   const hub = bundle.workerHub as unknown as {
+    nodeId: string | null;
     online: boolean;
     socket: { readyState: number } | null;
     callWorkerRpc: ReturnType<typeof vi.fn>;
     getActiveNodeId: () => string | null;
   };
+  hub.nodeId = nodeId;
   hub.online = true;
   hub.getActiveNodeId = () => nodeId;
   hub.socket = {
@@ -83,6 +85,77 @@ async function insertSession(
 }
 
 describe('B2-4 S2 原生会话恢复状态与确认', () => {
+  it('P-03 恢复成功同时关闭原轮、封口并写入一条提示', async () => {
+    const { bundle, auth, nodeId, projectId, hub } = await setupBundle();
+    try {
+      const sessionId = await insertSession(bundle, projectId);
+      const db = bundle.dbContext;
+      await db.query(`UPDATE code_sessions SET recovery_status = 'pending', dispatch_seq = 12,
+        active_dispatch_seq = 12, active_dispatch_client_msg_id = 'interrupted-input', active_run_id = 'interrupted-run'
+        WHERE id = $1`, [sessionId]);
+      await db.query(`INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id,
+        dispatch_seq, dispatch_transport_state, dispatch_run_id)
+        VALUES ($1, 'owner', '中断前的任务', 'interrupted-input', 12, 'acknowledged', 'interrupted-run')`, [sessionId]);
+      await db.query(`INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, dispatch_seq)
+        VALUES ($1, $2, 'interrupted-run', 'interrupted-input', 12)`, [sessionId, nodeId]);
+      hub.callWorkerRpc = vi.fn(async () => ({ status: 'recovered' }));
+
+      const response = await bundle.app.inject({
+        method: 'POST', url: `/api/v1/code/sessions/${sessionId}/recovery/retry`, headers: auth,
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data.status).toBe('recovered');
+      expect(hub.callWorkerRpc).toHaveBeenCalledExactlyOnceWith('code.recovery.resume', expect.any(Object), 90_000);
+      expect(await db.query(`SELECT s.status, s.dispatch_seq::text, s.active_dispatch_seq, s.active_dispatch_client_msg_id,
+          s.active_run_id, s.legacy_dispatch_fenced_at IS NOT NULL AS fenced,
+          m.dispatch_close_reason, r.status AS run_status
+        FROM code_sessions s JOIN code_messages m ON m.code_session_id = s.id AND m.client_msg_id = 'interrupted-input'
+        JOIN code_turn_runs r ON r.code_session_id = s.id WHERE s.id = $1`, [sessionId])).toEqual([{
+        status: 'idle', dispatch_seq: '12', active_dispatch_seq: null, active_dispatch_client_msg_id: null,
+        active_run_id: null, fenced: true, dispatch_close_reason: 'interrupted', run_status: 'interrupted',
+      }]);
+      expect(await db.query(`SELECT content FROM code_messages WHERE code_session_id = $1 AND sender_type = 'system'`, [sessionId]))
+        .toEqual([{ content: expect.stringContaining('已恢复上次原生会话') }]);
+    } finally {
+      await bundle.close();
+    }
+  });
+
+  it('P-05 恢复结果不能覆盖提交更晚的停止版本', async () => {
+    const { bundle, auth, projectId, hub } = await setupBundle();
+    try {
+      const sessionId = await insertSession(bundle, projectId);
+      const db = bundle.dbContext;
+      let release!: () => void;
+      const barrier = new Promise<void>((resolve) => { release = resolve; });
+      let called!: () => void;
+      const entered = new Promise<void>((resolve) => { called = resolve; });
+      hub.callWorkerRpc = vi.fn(async () => {
+        called();
+        await barrier;
+        return { status: 'recovered' };
+      });
+      const request = bundle.app.inject({
+        method: 'POST', url: `/api/v1/code/sessions/${sessionId}/recovery/retry`, headers: auth,
+      });
+      await Promise.race([entered, request.then(() => { throw new Error('恢复 RPC 未启动'); })]);
+      try {
+        await db.query(`UPDATE code_sessions SET status = 'aborted', dispatch_stop_epoch = 1 WHERE id = $1`, [sessionId]);
+      } finally {
+        release();
+      }
+      const response = await request;
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data.status).toBe('recovering');
+      expect(await db.query(`SELECT status, recovery_status FROM code_sessions WHERE id = $1`, [sessionId]))
+        .toEqual([{ status: 'aborted', recovery_status: 'recovering' }]);
+      expect(await db.query(`SELECT content FROM code_messages WHERE code_session_id = $1 AND sender_type = 'system'`, [sessionId]))
+        .toEqual([]);
+    } finally {
+      await bundle.close();
+    }
+  });
+
   it('retry 恢复成功写状态与系统消息；重复确认幂等', async () => {
     const { bundle, auth, projectId, hub } = await setupBundle();
     try {
@@ -354,18 +427,19 @@ describe('B2-4 S2 原生会话恢复状态与确认', () => {
         },
         10
       );
-      expect(recovered).toBe(1);
       const rows = await bundle.dbContext.query<{
         id: string;
         recovery_status: string;
+        recovery_error: string | null;
       }>(
-        `SELECT id, recovery_status FROM code_sessions
+        `SELECT id, recovery_status, recovery_error FROM code_sessions
           WHERE id = ANY($1::uuid[])`,
         [[okSession, failedSession]]
       );
       expect(
-        rows.find((row) => row.id === okSession)?.recovery_status
-      ).toBe('recovered');
+        rows.find((row) => row.id === okSession)
+      ).toMatchObject({ recovery_status: 'recovered', recovery_error: null });
+      expect(recovered).toBe(1);
       expect(
         rows.find((row) => row.id === failedSession)?.recovery_status
       ).toBe('recovery_failed');

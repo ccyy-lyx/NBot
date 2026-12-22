@@ -11,5 +11,11 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
+# S24：系统通知插件只负责投递与动作回调；真实 Windows 权限探测与固定载荷校验由壳内窄命令完成。
+tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# S24：Windows 桌面壳核对系统/应用通知设置（ToastNotifier::Setting() 与注册表回退）。
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["UI_Notifications", "Win32_System_Registry", "Win32_Foundation"] }

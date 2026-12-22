@@ -26,9 +26,12 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
+import { retryCodeDispatchStops, withCodeSessionDispatch, type CodeStopResult } from './services/codeDispatchState.js';
 import { registerCodeMcpRoute } from './routes/codeMcp.js';
 import { registerUsageRoutes } from './routes/usage.js';
 import { registerCodeApprovalRoutes } from './routes/codeApprovals.js';
+import { registerCodeAttentionRoutes } from './routes/codeAttention.js';
+import { CodeAttentionService } from './services/codeAttention.js';
 import { registerCodeWorkflowRoutes } from './routes/codeWorkflows.js';
 import {
   ActiveDmStreams,
@@ -47,9 +50,18 @@ import {
 } from './services/authService.js';
 import { BackupNotifier } from './services/backupNotifier.js';
 import { BackupService } from './services/backupService.js';
+import { cleanupStaleRestoreStaging } from './services/backupRestoreArchive.js';
+import {
+  BackupRestoreMaintenance,
+  checkPendingRestoreOnStartup,
+  registerMaintenanceHttpGuard,
+} from './services/backupRestoreMaintenance.js';
+import { RestoreStageError, type RestoreFaultHooks } from './db/backupRestoreConnection.js';
+import { DEFAULT_MIGRATIONS_DIR } from './db/index.js';
+import { ChatPdfDraftService } from './services/chatPdfDrafts.js';
 import { BotScheduleRunner } from './services/botScheduleService.js';
 import { CodeSendDispatcher } from './services/codeSendDispatcher.js';
-import { recoverPendingSessions } from './services/codeRecovery.js';
+import { recoverPendingSessions, recoverSession } from './services/codeRecovery.js';
 import { SubagentOrchestrator } from './services/subagentOrchestrator.js';
 import { FamilyDateReminderRunner } from './services/familyDateReminderService.js';
 import { registerBotScheduleRoutes } from './routes/botSchedules.js';
@@ -95,6 +107,14 @@ export interface CreateAppOptions extends AppRuntimeConfig {
   enableBackupScheduler?: boolean;
   /** 可选：显式覆盖 CORS_ORIGIN（便于测试跨端白名单与原生壳放行） */
   corsOrigin?: string;
+  /** 可选：恢复总预算毫秒（默认 10 分钟，每次接纳固定）。 */
+  restoreBudgetMs?: number;
+  /** 可选：恢复提交凭证控制连接核验时限毫秒。 */
+  restoreVerifyTimeoutMs?: number;
+  /** 可选：自定义迁移目录（隔离测试注入恢复故障）。 */
+  migrationsDir?: string;
+  /** 仅隔离测试注入的受控恢复故障开关。 */
+  restoreFaults?: RestoreFaultHooks;
 }
 
 export interface ServerBundle {
@@ -129,10 +149,6 @@ export async function createApp(
   const dbContext =
     options.dbContext ??
     (await createDbContext({ databaseUrl: options.databaseUrl }));
-
-  if (options.autoMigrate !== false) {
-    await dbContext.runMigrations();
-  }
 
   const runtimeConfig: AppRuntimeConfig = {
     masterKey: process.env.APP_MASTER_KEY ?? options.masterKey,
@@ -304,9 +320,35 @@ export async function createApp(
       );
   });
 
-  // 健康检查路由（公开）
+  // 启动时先清理上次崩溃遗留的私有恢复暂存，再核验未结清的恢复凭证并决定是否运行迁移、对账与后台调度。
+  try {
+    await cleanupStaleRestoreStaging();
+  } catch {
+    app.log.warn('恢复暂存目录启动清理失败，本次继续启动并保留既有目录待后续清理');
+  }
+  const restoreMigrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
+  const startupPendingRestore = await checkPendingRestoreOnStartup({
+    dbContext,
+    databaseUrl: options.databaseUrl ?? process.env.DATABASE_URL,
+    migrationsDir: restoreMigrationsDir,
+    verifyTimeoutMs: options.restoreVerifyTimeoutMs,
+    faults: options.restoreFaults,
+  });
+  const maintenance = new BackupRestoreMaintenance();
+  if (startupPendingRestore.state === 'pending' && startupPendingRestore.runId) {
+    maintenance.setStartupPendingVerification(startupPendingRestore.runId);
+  }
+  const signingSecret = resolveSigningSecret(
+    runtimeConfig.jwtSecret,
+    dbContext.driver
+  );
+  registerMaintenanceHttpGuard(app, maintenance, signingSecret);
+
+  // 健康检查路由（公开）：恢复维护期间不查询业务表，保证等待期间仍可存活探测。
   app.get('/api/v1/health', async (request) => {
-    const searchIndex = await getSearchIndexStatus(dbContext, request.log);
+    const searchIndex = maintenance.isBlocked
+      ? { ready: false, degraded: true, reason: '备份恢复维护中，搜索索引状态暂不可用' }
+      : await getSearchIndexStatus(dbContext, request.log);
     if (searchIndex.reason === SEARCH_INDEX_ERROR_REASON) {
       // 只给调用方受控提示 + 可追踪编号，原始数据库错误已脱敏写入日志
       searchIndex.reason = `${SEARCH_INDEX_ERROR_REASON}（追踪号 ${request.id}）`;
@@ -321,17 +363,18 @@ export async function createApp(
   });
 
   // M1：挂载鉴权守卫、账号与家庭成员管理路由以及 /ws/client 实时同步通道
-  const signingSecret = resolveSigningSecret(
-    runtimeConfig.jwtSecret,
-    dbContext.driver
-  );
   const guards = createAuthGuards(dbContext, signingSecret);
-  const clientHub = new ClientHub();
+  const clientHub = new ClientHub(maintenance);
+  const codeAttention = new CodeAttentionService(dbContext, clientHub, (sessionId, work) => withCodeSessionDispatch(dbContext, sessionId, work));
+  app.addHook('preClose', async () => { await codeAttention.close(); });
+  registerCodeAttentionRoutes(app, guards, codeAttention);
   const purgeHooks: UserPurgeHook[] = [];
+  const pdfDrafts = new ChatPdfDraftService(dbContext, runtimeConfig.masterKey);
+  app.addHook('preClose', () => pdfDrafts.close());
 
   registerAuthRoutes(app, dbContext, guards, signingSecret);
-  registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks);
-  registerClientWsRoute(app, dbContext, clientHub, signingSecret);
+  registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks, pdfDrafts);
+  registerClientWsRoute(app, dbContext, clientHub, signingSecret, maintenance);
 
   // M2~M4：挂载加密模型源/路由、多助手可见性隔离、单聊流式、群聊串行编排与免费语音转文字
   const activeDmStreams = new ActiveDmStreams();
@@ -372,6 +415,8 @@ export async function createApp(
     return ctx.promptText;
   };
   chatHooks.afterTurnCompleted = (job) => {
+    // 恢复维护或已切换代际的迟到回调不得再排入后台写任务。
+    if (maintenance.isBlocked || !maintenance.isAccepting) return;
     memoryExtractor.enqueue(job);
     // 只有单聊自动起短标题；群聊标题由用户自己填
     if (job.conversation.kind === 'dm') {
@@ -407,6 +452,7 @@ export async function createApp(
     clientHub,
     activeDmStreams,
     chatHooks,
+    pdfDrafts,
     runtimeConfig.masterKey
   );
   registerChatSkillRoutes(app, dbContext, guards);
@@ -425,6 +471,7 @@ export async function createApp(
     workerToken: runtimeConfig.workerToken,
     heartbeatTimeoutMs: options.workerHeartbeatTimeoutMs,
     graceMs: options.workerGraceMs,
+    maintenance,
   });
   workerHub.registerRoute(app);
   chatHooks.readLocalFile = async ({ path }) => {
@@ -455,12 +502,24 @@ export async function createApp(
       };
     }
   };
+  const codeRoutesOptions: CodeRoutesOptions = {};
   let subagentOrchestratorRef: SubagentOrchestrator | null = null;
   const codeSendDispatcher = new CodeSendDispatcher({
     db: dbContext,
     workerHub,
     clientHub,
     logger: app.log,
+    maintenance,
+    canDispatch: () => workerHub.isQueueDispatchReady(),
+    retryWorkerReconcile: () => workerHub.retryWorkerReconcile(),
+    beforeSweep: async () => {
+      await workerHub.retryProjectRevocations();
+      await retryCodeDispatchStops(dbContext, workerHub);
+      await workerHub.replayPendingCodeTerminals();
+    },
+    onDispatchInterrupted: async (sessionId, clientMsgId) => {
+      await subagentOrchestratorRef?.onSessionDispatchInterrupted(sessionId, clientMsgId);
+    },
     mcp: {
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
@@ -474,6 +533,7 @@ export async function createApp(
     workerHub,
     clientHub,
     logger: app.log,
+    maintenance,
     mcp: {
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
@@ -481,23 +541,56 @@ export async function createApp(
     requestDispatch: async (sessionId) => {
       await codeSendDispatcher.dispatchNext(sessionId);
     },
+    onSessionAborted: async (sessionId, approvalIds, questionIds) => {
+      await codeRoutesOptions.onSessionAborted?.(sessionId, approvalIds, questionIds);
+    },
   });
   subagentOrchestratorRef = subagentOrchestrator;
   workerHub.hooks.onTurnTerminal = async (
     sessionId,
     kind,
     clientMsgId,
-    terminalRunId
+    terminalRunId,
+    terminalSeq
   ) => {
     await subagentOrchestrator.onTurnTerminal(
       sessionId,
       kind,
       clientMsgId,
-      terminalRunId
+      terminalRunId,
+      terminalSeq
     );
+  };
+  workerHub.hooks.onCodeTerminalProcessed = async (sessionId) => {
     await codeSendDispatcher.dispatchNext(sessionId);
   };
+  const recoverAfterStop = async (sessionId: string) => {
+    const dto = await recoverSession({
+      db: dbContext,
+      workerHub,
+      clientHub,
+      mcp: {
+        secret: runtimeConfig.masterKey ?? '',
+        enabled: Boolean(runtimeConfig.masterKey),
+      },
+      onRecovered: async (recoveredSessionId) => {
+        await subagentOrchestrator.onQueueChanged(recoveredSessionId);
+        await codeSendDispatcher.dispatchNext(recoveredSessionId);
+      },
+    }, sessionId);
+    if (dto.status === 'recovered') return;
+    await codeSendDispatcher.dispatchNext(sessionId);
+  };
+  workerHub.hooks.onCodeStopConfirmed = recoverAfterStop;
+  workerHub.hooks.onCodeDispatchInterrupted = async (sessionId) => {
+    await subagentOrchestrator.onSessionDispatchInterrupted(sessionId);
+  };
+  workerHub.hooks.onContextBlockedSubagent = async (runId) => {
+    await subagentOrchestrator.onBlockedProofRun(runId);
+  };
   workerHub.hooks.onWorkerOnline = async () => {
+    await retryCodeDispatchStops(dbContext, workerHub);
+    await workerHub.replayPendingCodeTerminals();
     // R1/S-B07：Worker 上线必须先完成恢复门禁对账，再派发队列，避免旧会话先跑后恢复
     await recoverPendingSessions({
       db: dbContext,
@@ -507,35 +600,42 @@ export async function createApp(
         secret: runtimeConfig.masterKey ?? '',
         enabled: Boolean(runtimeConfig.masterKey),
       },
+      onRecovered: async (sessionId) => {
+        await subagentOrchestrator.onQueueChanged(sessionId);
+        await codeSendDispatcher.dispatchNext(sessionId);
+      },
     }).catch((err) => {
       app.log.warn(
         { err: err instanceof Error ? err.message : String(err) },
         '原生会话恢复对账失败'
       );
     });
-    await codeSendDispatcher.dispatchAllIdle();
-    await subagentOrchestrator.reconcile();
+    // R8：先核对父子任务与旧唤醒，再扫描其他空闲会话。
+    await subagentOrchestrator.reconcile(false);
   };
-  codeSendDispatcher.start();
-  subagentOrchestrator.start();
-  void subagentOrchestrator.reconcile().catch((err) => {
-    app.log.warn(
-      { err: err instanceof Error ? err.message : String(err) },
-      '子智能体重启对账失败'
-    );
-  });
+  workerHub.hooks.onWorkerDispatchReady = async () => {
+    if (maintenance.isBlocked || !maintenance.isAccepting) return;
+    await Promise.all([codeSendDispatcher.dispatchAllIdle(), subagentOrchestrator.dispatchQueuedChildren()]);
+  };
   app.addHook('onClose', async () => {
     codeSendDispatcher.stop();
     subagentOrchestrator.stop();
   });
-  const codeRoutesOptions: CodeRoutesOptions = {
+  Object.assign(codeRoutesOptions, {
     dispatcher: codeSendDispatcher,
+    isRunDispatchReady: () => workerHub.isRunDispatchReady(),
     subagentOrchestrator,
     mcp: {
       secret: runtimeConfig.masterKey ?? '',
       enabled: Boolean(runtimeConfig.masterKey),
     },
-  };
+    onQueueCanceled: (stop: CodeStopResult) => {
+      for (const item of stop.canceledQueue) clientHub.broadcastToRole('owner', 'code.queue.updated', {
+        sessionId: stop.sessionId, itemId: item.id, clientMsgId: item.client_msg_id,
+        status: 'canceled', runId: item.run_id, error: item.error,
+      });
+    },
+  } satisfies CodeRoutesOptions);
   const backupNotifier = new BackupNotifier({
     dbContext,
     logger: app.log,
@@ -551,10 +651,7 @@ export async function createApp(
     codeRoutesOptions,
     runtimeConfig.masterKey
   );
-  // B2-1：审批离线钩子之后，再结算子任务（保留原有审批兜底）
-  const approvalOnWorkerOffline = workerHub.hooks.onWorkerOffline;
   workerHub.hooks.onWorkerOffline = async (nodeId) => {
-    await approvalOnWorkerOffline?.(nodeId);
     await subagentOrchestrator.onWorkerOffline(nodeId);
   };
   registerCodeRoutes(app, dbContext, guards, workerHub, codeRoutesOptions);
@@ -572,8 +669,13 @@ export async function createApp(
     databaseUrl: options.databaseUrl ?? process.env.DATABASE_URL,
     storageTimeoutMs: options.backupStorageTimeoutMs,
     enableScheduler: options.enableBackupScheduler,
+    maintenance,
+    migrationsDir: restoreMigrationsDir,
+    restoreBudgetMs: options.restoreBudgetMs,
+    restoreVerifyTimeoutMs: options.restoreVerifyTimeoutMs,
+    restoreFaults: options.restoreFaults,
   });
-  registerBackupRoutes(app, guards, backupService);
+  registerBackupRoutes(app, guards, backupService, signingSecret);
 
   const botScheduleRunner = new BotScheduleRunner({
     db: dbContext,
@@ -581,6 +683,7 @@ export async function createApp(
     masterKey: runtimeConfig.masterKey,
     logger: app.log,
     enableScheduler: options.enableBackupScheduler,
+    maintenance,
   });
   registerBotScheduleRoutes(app, guards, botScheduleRunner);
 
@@ -589,7 +692,125 @@ export async function createApp(
     clientHub,
     logger: app.log,
     enableScheduler: options.enableBackupScheduler,
+    maintenance,
   });
+
+  const waitWithDeadline = <T>(task: Promise<T>, deadlineAt: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) {
+        reject(new RestoreStageError('drain', 'MAINTENANCE_DRAIN_TIMEOUT'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        reject(new RestoreStageError('drain', 'MAINTENANCE_DRAIN_TIMEOUT'));
+      }, remaining);
+      timer.unref?.();
+      task.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        }
+      );
+    });
+
+  let businessActivated = false;
+  const activateBusiness = async (): Promise<void> => {
+    if (businessActivated) return;
+    if (maintenance.isBlocked) return;
+    if (options.autoMigrate !== false) {
+      await dbContext.runMigrations();
+    }
+    await codeAttention.start(() => app.log.warn('Code 收件箱定期对账失败'));
+    await pdfDrafts.start(() => app.log.warn('聊天 PDF 草稿定期清理失败'));
+    codeSendDispatcher.start();
+    subagentOrchestrator.start();
+    void subagentOrchestrator.reconcile().catch((err) => {
+      app.log.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        '子智能体重启对账失败'
+      );
+    });
+    businessActivated = true;
+  };
+
+  maintenance.registerHooks({
+    pause: async ({ deadlineAt }) => {
+      // 先关闭实时入口并置位各后台暂停标记，再排空已接纳请求与在途任务。
+      const backgroundPauses = Promise.all([
+        codeSendDispatcher.pauseAndDrain(),
+        subagentOrchestrator.pauseAndDrain(),
+        botScheduleRunner.pauseAndDrain(),
+        familyDateReminderRunner.pauseAndDrain(),
+        codeAttention.pauseAndDrain(),
+        pdfDrafts.pauseAndDrain(),
+        workerHub.pauseForMaintenance(),
+      ]);
+      clientHub.pauseForMaintenance();
+      await waitWithDeadline(backgroundPauses, deadlineAt);
+      await maintenance.waitForHttpIdle(deadlineAt);
+
+      // 复用现有取消/等待接线排空在途单聊流与群聊协作编排。
+      const convRows = await waitWithDeadline(
+        dbContext.query<{ id: string }>('SELECT id FROM conversations'),
+        deadlineAt
+      );
+      const groupRows = await waitWithDeadline(
+        dbContext.query<{ conversation_id: string }>(
+          `SELECT DISTINCT conversation_id FROM group_collab_runs WHERE status = 'running'`
+        ),
+        deadlineAt
+      );
+      for (const row of convRows) activeDmStreams.abort(row.id);
+      if (groupRows.length) {
+        await waitWithDeadline(
+          Promise.allSettled(groupRows.map((row) =>
+            chatHooks.stopGroupCollab?.(row.conversation_id) ?? Promise.resolve()
+          )),
+          deadlineAt
+        );
+      }
+      const streamingWaits: Promise<unknown>[] = [];
+      for (const row of convRows) {
+        streamingWaits.push(activeDmStreams.waitForIdle(row.id));
+        streamingWaits.push(groupOrchestrator.waitForIdle(row.id));
+      }
+      for (const row of groupRows) {
+        streamingWaits.push(groupOrchestrator.waitForIdle(row.conversation_id));
+      }
+      await waitWithDeadline(Promise.allSettled(streamingWaits), deadlineAt);
+
+      // 排空记忆提炼、标题生成、备用提醒与平台内尚在执行业务事务。
+      await waitWithDeadline(
+        Promise.all([
+          memoryExtractor.waitForIdle(),
+          conversationTitleService.waitForIdle(),
+          backupNotifier.waitForIdle(),
+          dbContext.waitForTransactionsIdle(),
+        ]),
+        deadlineAt
+      );
+    },
+    resume: () => {
+      codeSendDispatcher.resumeAfterRestore();
+      subagentOrchestrator.resumeAfterRestore();
+      botScheduleRunner.resumeAfterRestore();
+      familyDateReminderRunner.resumeAfterRestore();
+      codeAttention.resumeAfterRestore();
+      pdfDrafts.resumeAfterRestore();
+    },
+    onResolved: async () => {
+      await activateBusiness();
+    },
+  });
+
+  if (!maintenance.isBlocked) {
+    await activateBusiness();
+  }
 
   // 成员移除选择 purge 时同步删除该成员专属单聊会话及全部个人私密记忆
   purgeHooks.push(async (tx, userId) => {

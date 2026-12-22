@@ -7,11 +7,15 @@ import {
   type CodeApprovalDto,
   type CodePermissionRuleDto,
   type CodeSessionDto,
+  type CodeSessionStateDto,
+  type CodeSessionContext,
+  type CodeRecoveryDto,
   type CodeWorkspaceStatusDto,
   type UserSummary,
 } from '@nbot/shared';
 import { AppContent } from '../src/App';
 import { AuthProvider } from '../src/context/AuthContext';
+import { LAST_CODE_SESSION_STORAGE_KEY } from '../src/lib/lastCodeSession';
 
 const ownerUser: UserSummary = {
   id: '11111111-1111-1111-1111-111111111111',
@@ -21,6 +25,27 @@ const ownerUser: UserSummary = {
   status: 'active',
   avatarColor: 'slate',
 };
+
+class OnlineWebSocket {
+  static readonly OPEN = 1;
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  constructor(public readonly url: string) {
+    queueMicrotask(() => { this.readyState = 1; this.onopen?.(new Event('open')); });
+  }
+  send(data: string) {
+    const frame = JSON.parse(data) as { type?: string; nonce?: string };
+    if (frame.type === 'ping' && frame.nonce) {
+      queueMicrotask(() => this.onmessage?.(new MessageEvent('message', {
+        data: JSON.stringify({ type: 'pong', nonce: frame.nonce }),
+      })));
+    }
+  }
+  close() { this.readyState = 3; }
+}
 
 const project: AuthorizedProjectDto = {
   id: 'proj-demo',
@@ -51,6 +76,55 @@ function makeSession(
     updatedAt: '2026-12-03T00:00:00.000Z',
     ...overrides,
   };
+}
+
+const attentionCounts = {
+  revision: '1',
+  quiet: false,
+  counts: { unreadCount: 0, pendingCount: 0, ignoredPendingCount: 0 },
+};
+
+function makeSessionState(session: CodeSessionDto): CodeSessionStateDto {
+  return {
+    session: { id: session.id, status: session.status, activeRunId: null, archivedAt: null, workerNodeId: 'node-1' },
+    activeRun: null, lastEventSeq: 0, pendingApprovals: session.status === 'waiting_approval' ? 1 : 0,
+    pendingQuestions: 0, worker: { online: true, state: 'online', graceMs: 60_000, graceRemainingMs: 60_000 },
+  };
+}
+
+function makeSessionContext(session: CodeSessionDto): CodeSessionContext {
+  return { sessionId: session.id, scopeKey: 'a'.repeat(64), source: 'none', workerState: 'online', workdirKind: 'project',
+    snapshot: null, addons: [], prefs: { revision: '1', sessionExcludedIds: [] }, failure: null, latestDelivery: null };
+}
+
+function makeSessionRecovery(session: CodeSessionDto): CodeRecoveryDto {
+  return { sessionId: session.id, status: 'none', error: null, accountHash: null, checkedAt: new Date().toISOString() };
+}
+
+function sessionReadResponse(url: string, session: CodeSessionDto, method = 'GET'): Response | null {
+  const path = new URL(url, 'http://localhost').pathname;
+  const prefix = `/api/v1/code/sessions/${session.id}`;
+  if (path === '/api/v1/code/attention/counts') return json(attentionCounts);
+  if (path === '/api/v1/code/attention' && method === 'GET') {
+    return json({ ...attentionCounts, pending: [], recent: [], ignored: [], nextCursor: null });
+  }
+  if (path === `${prefix}/state`) return json(makeSessionState(session));
+  if (path === `${prefix}/context`) return json(makeSessionContext(session));
+  if (path === `${prefix}/recovery`) return json(makeSessionRecovery(session));
+  if (path === `${prefix}/events`) return json({ items: [], lastSeq: 0, hasMore: false });
+  if (path === `${prefix}/messages`) return json({ items: [] });
+  if (path === `${prefix}/subagents`) return json({ items: [] });
+  if (path === `${prefix}/lineage`) return json({ parent: session, children: [], grandchildren: [] });
+  if (path === `${prefix}/worktree`) {
+    return json({ sessionId: session.id, status: 'none', path: null, branch: null, baseRef: null, baseBranch: null,
+      dirtyFiles: [], unpushedCommits: 0, merged: false, referencedBy: [], conflictFiles: [], mergeCommit: null,
+      error: null, checkedAt: new Date().toISOString() });
+  }
+  if (path === `${prefix}/send-queue` || path === `${prefix}/questions` || path === '/api/v1/code/agent-activity') {
+    return json({ items: [] });
+  }
+  if (path === '/api/v1/backups/runs') return json({ items: [], lastFailedRun: null });
+  return null;
 }
 
 function makeStatus(options?: {
@@ -171,6 +245,7 @@ function makeOutsideApproval(
   return {
     id: 'apv-outside-1',
     codeSessionId: 'sess-demo-1',
+    cardClass: 'active',
     sessionTitle: 'demo-repo · 修复登录接口',
     projectName: project.name,
     agentId: 'codex',
@@ -208,19 +283,30 @@ function apiError(status: number, code: string, userMessage: string): Response {
   );
 }
 
-function renderApp() {
+function renderApp(online = false) {
   return render(
     <AuthProvider
-      disableAutoWs
+      disableAutoWs={!online}
       initialSession={{
+        apiBase: '',
         accessToken: 'owner-token',
         refreshToken: 'r',
         user: ownerUser,
+        loginInstanceId: 'login-codeagentsettings-1',
+        credentialRevision: 1,
+        sid: null,
+        dataEpoch: null,
       }}
     >
       <AppContent initialPath="/code" />
     </AuthProvider>
   );
+}
+
+function rememberDemoSession(): void {
+  window.localStorage.setItem(LAST_CODE_SESSION_STORAGE_KEY, JSON.stringify({
+    sessionId: 'sess-demo-1', projectId: project.id, workerNodeId: 'node-1',
+  }));
 }
 
 describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => {
@@ -736,6 +822,12 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       .mockImplementation(async (input, init) => {
         const url = String(input);
         const method = init?.method ?? 'GET';
+        if (url === '/api/v1/auth/me') {
+          return json({ user: ownerUser });
+        }
+        const sessionResponse = sessionReadResponse(url, makeSession(), method);
+        if (sessionResponse && !url.includes('/api/v1/code/approvals') &&
+            !(url.includes('/send-queue') && method === 'GET')) return sessionResponse;
         if (url.includes('/api/v1/code/status')) {
           return json(makeStatus());
         }
@@ -767,9 +859,9 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
             decidedAt: approval.decidedAt,
           });
         }
-        if (url.includes('/permission-rules')) return json({ items: [] });
-        if (url.includes('/messages')) return json({ items: [] });
-        if (url.includes('/approvals')) return json({ items: [approval] });
+        if (url.includes('/approvals')) {
+          return json({ items: [approval] });
+        }
         if (url.includes('/workflows')) {
           return json({
             sourcePath: 'coding_flow',
@@ -778,14 +870,20 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
             refreshedAt: new Date().toISOString(),
           });
         }
-        if (url.includes('/code/sessions') && method === 'GET') {
+        if (new URL(url, 'http://localhost').pathname === '/api/v1/code/sessions' && method === 'GET') {
           return json({ items: [makeSession()] });
         }
         return json({ items: [] });
       });
 
     try {
-      renderApp();
+      rememberDemoSession();
+      vi.stubGlobal('WebSocket', OnlineWebSocket);
+      render(
+        <AuthProvider initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: ownerUser, loginInstanceId: 'login-codeagentsettings-2', credentialRevision: 1, sid: null, dataEpoch: null }}>
+          <AppContent initialPath="/code" />
+        </AuthProvider>
+      );
       expect(await screen.findByText('工作区外操作')).toBeInTheDocument();
       expect(
         screen.getByRole('button', { name: '本次同意' })
@@ -804,6 +902,7 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
         screen.queryByRole('button', { name: '总是允许' })
       ).not.toBeInTheDocument();
     } finally {
+      vi.unstubAllGlobals();
       fetchMock.mockRestore();
     }
   });
@@ -819,6 +918,10 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       .mockImplementation(async (input, init) => {
         const url = String(input);
         const method = init?.method ?? 'GET';
+        if (url === '/api/v1/auth/me') return json({ user: ownerUser });
+        const sessionResponse = sessionReadResponse(url, makeSession(), method);
+        if (sessionResponse && !url.includes('/api/v1/code/approvals') &&
+            !(url.includes('/send-queue') && method === 'GET')) return sessionResponse;
         if (url.includes('/api/v1/code/status')) return json(makeStatus());
         if (url.includes('/approvals/') && url.endsWith('/decision')) {
           const body = JSON.parse(String(init?.body ?? '{}')) as {
@@ -844,7 +947,6 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
           rulesCalls += 1;
           return json({ items: [makeRule({ id: 'rule-new' })] });
         }
-        if (url.includes('/messages')) return json({ items: [] });
         if (url.includes('/approvals')) return json({ items: [approval] });
         if (url.includes('/workflows')) {
           return json({
@@ -854,14 +956,16 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
             refreshedAt: new Date().toISOString(),
           });
         }
-        if (url.includes('/code/sessions') && method === 'GET') {
+        if (new URL(url, 'http://localhost').pathname === '/api/v1/code/sessions' && method === 'GET') {
           return json({ items: [makeSession()] });
         }
         return json({ items: [] });
       });
 
     try {
-      renderApp();
+      rememberDemoSession();
+      vi.stubGlobal('WebSocket', OnlineWebSocket);
+      renderApp(true);
       await user.click(
         await screen.findByRole('button', { name: '总是允许' })
       );
@@ -874,6 +978,7 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       ).toBeInTheDocument();
       await waitFor(() => expect(rulesCalls).toBeGreaterThan(1));
     } finally {
+      vi.unstubAllGlobals();
       fetchMock.mockRestore();
     }
   });
@@ -888,6 +993,10 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       .mockImplementation(async (input, init) => {
         const url = String(input);
         const method = init?.method ?? 'GET';
+        if (url === '/api/v1/auth/me') return json({ user: ownerUser });
+        const sessionResponse = sessionReadResponse(url, makeSession(), method);
+        if (sessionResponse && !url.includes('/api/v1/code/approvals') &&
+            !(url.includes('/send-queue') && method === 'GET')) return sessionResponse;
         if (url.includes('/api/v1/code/status')) return json(makeStatus());
         if (url.includes('/approvals/') && url.endsWith('/decision')) {
           const body = JSON.parse(String(init?.body ?? '{}')) as {
@@ -909,7 +1018,6 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
           });
         }
         if (url.includes('/permission-rules')) return json({ items: [] });
-        if (url.includes('/messages')) return json({ items: [] });
         if (url.includes('/approvals')) return json({ items: [approval] });
         if (url.includes('/workflows')) {
           return json({
@@ -919,14 +1027,16 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
             refreshedAt: new Date().toISOString(),
           });
         }
-        if (url.includes('/code/sessions') && method === 'GET') {
+        if (new URL(url, 'http://localhost').pathname === '/api/v1/code/sessions' && method === 'GET') {
           return json({ items: [makeSession()] });
         }
         return json({ items: [] });
       });
 
     try {
-      renderApp();
+      rememberDemoSession();
+      vi.stubGlobal('WebSocket', OnlineWebSocket);
+      renderApp(true);
       await user.click(
         await screen.findByRole('button', { name: '不允许' })
       );
@@ -938,6 +1048,7 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
         await screen.findByText('已拒绝本次操作')
       ).toBeInTheDocument();
     } finally {
+      vi.unstubAllGlobals();
       fetchMock.mockRestore();
     }
   });
@@ -966,6 +1077,9 @@ describe('S6 Agent/模型/权限弹层、规则管理与区外审批卡', () => 
       .mockImplementation(async (input, init) => {
         const url = String(input);
         const method = init?.method ?? 'GET';
+        if (url === '/api/v1/auth/me') return json({ user: ownerUser });
+        const sessionResponse = sessionReadResponse(url, makeSession(), method);
+        if (sessionResponse && !url.includes('/api/v1/code/approvals')) return sessionResponse;
         if (url.includes('/api/v1/code/status')) return json(makeStatus());
         if (url.includes('/permission-rules/') && method === 'DELETE') {
           const ruleId = url.split('/permission-rules/')[1] ?? '';

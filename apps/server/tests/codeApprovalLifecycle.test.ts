@@ -67,8 +67,7 @@ describe('M1 S6/S7/S8 审批回执、撤回与待回答分流', () => {
             mcpTool: 'write_file',
           };
           const pending = input.requestApproval?.(req);
-          // 模拟 provider 在审批挂起后很快撤回工具调用；稍等避免 Hub 插入与撤回帧竞态
-          await new Promise((resolve) => setTimeout(resolve, 300));
+          // Provider 在发出审批后立即撤回，终态紧随撤回帧。
           input.withdrawApproval?.(req.workerReqId, '工具调用已撤回');
           await pending;
           yield normalizeAgentEvent({ kind: 'done', content: '撤回后结束' });
@@ -155,6 +154,7 @@ describe('M1 S6/S7/S8 审批回执、撤回与待回答分流', () => {
         hubWsUrl: `${wsBase}/ws/worker`,
         workerToken: testWorkerToken,
         nodeKey: 'primary-pc',
+        nbotHome: path.join(tmpBase, 'home'),
         authorizedDirs: [demoRepo],
         runtimes: [mockRuntime],
       });
@@ -235,6 +235,7 @@ describe('M1 S6/S7/S8 审批回执、撤回与待回答分流', () => {
     } finally {
       await workerRuntime?.stop();
       await bundle.app.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 
@@ -358,6 +359,7 @@ describe('M1 S6/S7/S8 审批回执、撤回与待回答分流', () => {
         hubWsUrl: `${wsBase}/ws/worker`,
         workerToken: testWorkerToken,
         nodeKey: 'primary-pc',
+        nbotHome: path.join(tmpBase, 'home'),
         authorizedDirs: [demoRepo],
         runtimes: [mockRuntime],
       });
@@ -417,8 +419,10 @@ describe('M1 S6/S7/S8 审批回执、撤回与待回答分流', () => {
 
       release();
     } finally {
+      release();
       await workerRuntime?.stop();
       await bundle.app.close();
+      fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 });

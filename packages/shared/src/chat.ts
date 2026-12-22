@@ -314,6 +314,7 @@ export const SendMessageReqSchema = z.object({
   mentionBotIds: z.array(UuidSchema).default([]),
   triggerCollab: z.boolean().default(false),
   images: z.array(ChatImageAttachmentSchema).max(3, '一次最多发送 3 张图片').optional(),
+  pdfDraftId: UuidSchema.optional(),
 });
 export type SendMessageReq = z.infer<typeof SendMessageReqSchema>;
 
@@ -411,6 +412,42 @@ export interface ConversationOptionsResp {
   models: BareModelOption[];
 }
 
+/** 本地 PDF 的上传与只读提取状态，仅向草稿归属账号返回。 */
+export type PdfReadStatus = 'uploading' | 'reading' | 'readable' | 'no_text' | 'unread';
+export type PdfFailure = 'PDF_TOO_LARGE' | 'PDF_TOO_MANY_PAGES' | 'PDF_ENCRYPTED'
+  | 'PDF_INVALID' | 'PDF_TIMEOUT' | 'PDF_INTERRUPTED' | 'PDF_BUSY';
+
+export interface ChatPdfDraftDto {
+  draftId: string;
+  displayName: string;
+  sizeBytes: number;
+  pageCount: number | null;
+  status: PdfReadStatus;
+  truncated: boolean;
+  expiresAt: string;
+  failure: PdfFailure | null;
+}
+
+/** 已发送的消息卡片，只展示经过服务端投影的附件属性。 */
+export interface ChatPdfCardDto {
+  kind: 'pdf';
+  source: 'local_upload';
+  displayName: string;
+  sizeBytes: number;
+  pageCount: number;
+  status: 'readable';
+  truncated: boolean;
+}
+
+export const PDF_ONLY_PLACEHOLDER = '发送了一份 PDF';
+
+export interface ChatPdfSendResult {
+  userMessage: ChatMessageDto;
+  deduplicated?: true;
+  streamId?: string;
+  collabRunId?: string;
+}
+
 /** 聊天消息展示结构 */
 export interface ChatMessageDto {
   id: string;
@@ -422,7 +459,7 @@ export interface ChatMessageDto {
   content: string;
   mentions: string[];
   clientMsgId: string | null;
-  meta: Record<string, unknown>;
+  meta: Record<string, unknown> & { pdf?: ChatPdfCardDto };
   createdAt: string;
 }
 

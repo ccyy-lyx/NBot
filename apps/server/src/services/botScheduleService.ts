@@ -117,6 +117,8 @@ const runningIds = new Set<string>();
 
 export class BotScheduleRunner {
   private timer: ReturnType<typeof setInterval> | null = null;
+  private paused = false;
+  private activeRun: Promise<number> | null = null;
 
   constructor(
     private readonly options: {
@@ -125,14 +127,26 @@ export class BotScheduleRunner {
       masterKey?: string;
       logger?: FastifyBaseLogger;
       enableScheduler?: boolean;
+      maintenance?: import('./backupRestoreMaintenance.js').BackupRestoreMaintenance;
     }
   ) {
     if (options.enableScheduler !== false) {
       this.timer = setInterval(() => {
-        void this.runDue(new Date());
+        if (this.paused || this.options.maintenance?.isBlocked) return;
+        void this.runDue(new Date()).catch(() => undefined);
       }, 60_000);
       this.timer.unref?.();
     }
+  }
+
+  /** 恢复前暂停后台定时推送并等待在途执行完成。 */
+  async pauseAndDrain(): Promise<void> {
+    this.paused = true;
+    await this.activeRun;
+  }
+
+  resumeAfterRestore(): void {
+    this.paused = false;
   }
 
   close(): void {
@@ -277,6 +291,17 @@ export class BotScheduleRunner {
 
   /** 到点的任务逐个执行。同一分钟不重复发。 */
   async runDue(now: Date): Promise<number> {
+    if (this.paused || this.options.maintenance?.isBlocked) return 0;
+    const run = this.runDueInternal(now);
+    this.activeRun = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeRun === run) this.activeRun = null;
+    }
+  }
+
+  private async runDueInternal(now: Date): Promise<number> {
     const rows = await this.options.db.query<ScheduleRow & Record<string, unknown>>(
       `SELECT s.id, s.bot_id, s.conversation_id, c.title AS conversation_title, c.kind AS conversation_kind,
               s.title, s.prompt, s.cron_expr, s.enabled, s.last_run_at, s.updated_at

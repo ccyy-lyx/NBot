@@ -74,9 +74,13 @@ describe('S4 审批/提问卡生命周期收口', () => {
       expect(abortedQuestion[0].status).toBe('closed');
       expect(abortedQuestion[0].closed_reason).toContain('中止');
 
-      // 2) 主力电脑断线：同一钩子关闭全部 pending 提问
+      // 2) 主力电脑断线：Hub 事务关闭所属会话的 pending 提问。
       const offline = await seedQuestion('req-offline');
-      await bundle.workerHub.hooks.onWorkerOffline?.(null);
+      const hub = bundle.workerHub as unknown as {
+        nodeId: string; handleWorkerOffline(reason: string): Promise<void>;
+      };
+      hub.nodeId = node[0].id;
+      await hub.handleWorkerOffline('socket_closed');
 
       const offlineQuestion = await bundle.dbContext.query<{
         status: string;

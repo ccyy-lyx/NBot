@@ -8,9 +8,13 @@
  */
 import type { FastifyInstance } from 'fastify';
 import {
+  invalidatePendingAttentionSources, publishAttentionChange, reconcileStaleWaitingStateTx, recordPendingAttention,
+  recordRunAttention, settlePendingAttention, withAttentionWriteBatch, sourceActivitySql, sourceCardClassSql,
+  sourceInactiveReasonSql,
+} from '../services/codeAttention.js';
+import {
   buildApprovalMatchKey,
   CodeApprovalDecisionReqSchema,
-  CODE_AGENT_DISPLAY_NAMES,
   createSuccess,
   ErrorCode,
   NotifyChannelUpsertReqSchema,
@@ -21,6 +25,7 @@ import {
   type CodeApprovalScope,
   type CodeApprovalStatus,
   type CodePermissionMode,
+  type CodeSourceInactiveReason,
   type NotifyChannelDto,
   type NotifyChannelType,
 } from '@nbot/shared';
@@ -29,6 +34,10 @@ import { encryptSecret, maskApiKey } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
 import type { BackupNotifier } from '../services/backupNotifier.js';
+import {
+  captureCodeDispatchConnection, closeActiveCodeDispatch, codeStopEpoch, codeStopPending, lockCodeDispatchSlot,
+  sendCodeDispatchStop, withCodeSessionDispatch, writeCodeStopWithCascade,
+} from '../services/codeDispatchState.js';
 import type { ClientHub } from '../ws/clientHub.js';
 import type { WorkerHub } from '../ws/workerHub.js';
 import type { CodeRoutesOptions } from './code.js';
@@ -63,6 +72,19 @@ interface ApprovalJoinedRow {
   worker_node_id: string;
   decided_at: Date | string | null;
   created_at: Date | string;
+  card_class?: 'active' | 'history';
+  inactive_reason?: CodeSourceInactiveReason | null;
+  source_active?: boolean;
+}
+
+/** S17：归档截止前遗留/失效的旧审批不是已决结果，固定返回不可操作冲突。 */
+function inactiveApprovalError(): AppError {
+  return new AppError({
+    statusCode: 409,
+    code: ErrorCode.VALIDATION_ERROR,
+    message: 'Approval is no longer active',
+    userMessage: '该旧审批已失效，不能再处理',
+  });
 }
 
 function computeMatchKey(
@@ -108,8 +130,16 @@ function toIso(v: Date | string): string {
 }
 
 function toApprovalDto(row: ApprovalJoinedRow): CodeApprovalDto {
+  if (row.card_class !== 'active' && row.card_class !== 'history') {
+    throw new AppError({
+      statusCode: 500, code: ErrorCode.INTERNAL_ERROR,
+      message: 'Approval cardClass projection missing', userMessage: '审批卡暂时无法读取，请稍后重试',
+    });
+  }
   return {
     id: row.id,
+    cardClass: row.card_class,
+    ...(row.inactive_reason ? { inactiveReason: row.inactive_reason } : {}),
     codeSessionId: row.code_session_id,
     sessionTitle: row.session_title,
     projectName: row.project_name,
@@ -184,23 +214,39 @@ export function registerCodeApprovalRoutes(
   codeRoutesOptions: CodeRoutesOptions,
   masterKey?: string
 ): void {
-  // 挂载待处理审批数查询钩子供 GET /code/status 汇总
+  // 挂载待处理审批数查询钩子供 GET /code/status 汇总；S17 只计仍活动的原单。
   codeRoutesOptions.getPendingApprovalsCount = async () => {
     const rows = await dbContext.query<{ cnt: string | number }>(
-      `SELECT COUNT(*) AS cnt FROM code_approvals WHERE status = 'pending'`
+      `SELECT COUNT(*) AS cnt FROM code_approvals a
+         JOIN code_sessions s ON s.id = a.code_session_id
+         JOIN authorized_projects p ON p.id = s.project_id
+        WHERE ${sourceActivitySql('s', 'a')}`
     );
     return Number(rows[0]?.cnt ?? 0);
   };
 
   // 挂载会话中止联动钩子：原子关闭目标会话全部 pending 审批与提问卡并推送主人三端
-  codeRoutesOptions.onSessionAborted = async (sessionId: string) => {
-    const { cancelled, closedQuestions } = await dbContext.withTransaction(
+  codeRoutesOptions.onSessionAborted = async (sessionId: string, approvalIds?: string[], questionIds?: string[]) => {
+    if (approvalIds && questionIds) {
+      const decidedAt = new Date().toISOString();
+      for (const approvalId of approvalIds) clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+        approvalId, codeSessionId: sessionId, status: 'aborted', decidedAt,
+      });
+      for (const questionId of questionIds) clientHub.broadcastToRole('owner', 'code.question.closed', {
+        questionId, codeSessionId: sessionId, status: 'closed', closedReason: '会话已中止，提问失效',
+      });
+      return;
+    }
+    const { cancelled, closedQuestions, attention } = await withCodeSessionDispatch(dbContext, sessionId, () => dbContext.withTransaction(
       async (tx) => {
+        await lockCodeDispatchSlot(tx, sessionId);
         const cancelled = await tx.query<{ id: string }>(
-          `UPDATE code_approvals
+          `UPDATE code_approvals a
            SET status = 'aborted', decided_at = NOW()
-           WHERE code_session_id = $1 AND status = 'pending'
-           RETURNING id`,
+           FROM code_sessions s
+           WHERE a.code_session_id = $1 AND s.id = a.code_session_id AND a.status = 'pending'
+             AND (s.attention_archived_through_at IS NULL OR a.created_at > s.attention_archived_through_at)
+           RETURNING a.id`,
           [sessionId]
         );
         // 提问卡与审批卡同一事务失效，杜绝「审批已关、提问还能点」的中间态
@@ -208,16 +254,21 @@ export function registerCodeApprovalRoutes(
           id: string;
           code_session_id: string;
         }>(
-          `UPDATE code_questions
+          `UPDATE code_questions q
            SET status = 'closed', closed_reason = $2, answered_at = NOW()
-           WHERE code_session_id = $1 AND status = 'pending'
-           RETURNING id, code_session_id`,
+           FROM code_sessions s
+           WHERE q.code_session_id = $1 AND s.id = q.code_session_id AND q.status = 'pending'
+             AND (s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)
+           RETURNING q.id, q.code_session_id`,
           [sessionId, '会话已中止，提问失效']
         );
-        return { cancelled, closedQuestions };
+        const attention = await settlePendingAttention(tx, sessionId,
+          { approvalIds: cancelled.map(({ id }) => id), questionIds: closedQuestions.map(({ id }) => id) }, 'source_invalid');
+        return { cancelled, closedQuestions, attention };
       }
-    );
+    ));
 
+    publishAttentionChange(clientHub, attention);
     const decidedAt = new Date().toISOString();
     for (const row of cancelled) {
       clientHub.broadcastToRole('owner', 'code.approval.resolved', {
@@ -258,7 +309,10 @@ export function registerCodeApprovalRoutes(
     const sess = sessRows[0];
     if (!sess) return;
 
+    // WorkerHub 持有该会话的 G，事务先锁 S 再处理审批行。
     const inserted = await dbContext.withTransaction(async (tx) => {
+      const slot = await lockCodeDispatchSlot(tx, req.sessionId);
+      if (!slot || slot.archived_at || slot.status === 'aborted' || slot.status === 'interrupted_offline' || codeStopPending(slot)) return;
       const rows = await tx.query<{ id: string; created_at: Date | string }>(
         `INSERT INTO code_approvals
            (code_session_id, worker_req_id, provider_req_id, action_type, target_path, diff_text, command_text,
@@ -287,17 +341,19 @@ export function registerCodeApprovalRoutes(
           req.mcpTool ?? null,
         ]
       );
-      await tx.query(
+      if (rows[0]) await tx.query(
         `UPDATE code_sessions SET status = 'waiting_approval', updated_at = NOW() WHERE id = $1`,
         [req.sessionId]
       );
-      return rows[0];
+      const row = rows[0];
+      if (!row) return;
+      return { ...row, attention: await recordPendingAttention(tx, req.sessionId, 'approval', row.id) };
     });
 
     if (!inserted) return;
-
     const dto: CodeApprovalDto = {
       id: inserted.id,
+      cardClass: 'active',
       codeSessionId: req.sessionId,
       sessionTitle: sess.title,
       projectName: sess.project_name,
@@ -325,64 +381,14 @@ export function registerCodeApprovalRoutes(
       createdAt: toIso(inserted.created_at),
     };
 
-    // 仅向主人三端推送审批请求事件
-    clientHub.broadcastToRole('owner', 'code.approval.requested', {
-      approval: dto,
-    });
-
-    // 即发即忘触发可选备用提醒（5s 超时失败仅写 last_error，绝不阻塞主审批）
-    backupNotifier.notifyApprovalAsync({
-      approvalId: dto.id,
-      sessionTitle: sess.title,
-      projectName: sess.project_name,
-      agentName: CODE_AGENT_DISPLAY_NAMES[sess.agent_id] ?? sess.agent_id,
-      actionType: req.actionType,
-      targetSummary: req.targetPath || req.commandText || '敏感操作',
-    });
-  };
-
-  // 挂载主机断线兜底钩子：全部 pending 审批与提问卡在同一事务内失效并广播给主人
-  workerHub.hooks.onWorkerOffline = async () => {
-    const { updated, closedQuestions } = await dbContext.withTransaction(
-      async (tx) => {
-        const updated = await tx.query<{
-          id: string;
-          code_session_id: string;
-        }>(
-          `UPDATE code_approvals
-           SET status = 'interrupted_offline', decided_at = NOW()
-           WHERE status = 'pending'
-           RETURNING id, code_session_id`
-        );
-        const closedQuestions = await tx.query<{
-          id: string;
-          code_session_id: string;
-        }>(
-          `UPDATE code_questions
-           SET status = 'closed', closed_reason = $1, answered_at = NOW()
-           WHERE status = 'pending'
-           RETURNING id, code_session_id`,
-          ['主力电脑离线，提问失效']
-        );
-        return { updated, closedQuestions };
-      }
-    );
-
-    for (const row of updated) {
-      clientHub.broadcastToRole('owner', 'code.approval.resolved', {
-        approvalId: row.id,
-        codeSessionId: row.code_session_id,
-        status: 'interrupted_offline',
+    return () => {
+      publishAttentionChange(clientHub, inserted.attention);
+      clientHub.broadcastToRole('owner', 'code.approval.requested', { approval: dto });
+      backupNotifier.notifyApprovalAsync({
+        approvalId: dto.id,
+        actionType: dto.actionType,
       });
-    }
-    for (const row of closedQuestions) {
-      clientHub.broadcastToRole('owner', 'code.question.closed', {
-        questionId: row.id,
-        codeSessionId: row.code_session_id,
-        status: 'closed',
-        closedReason: '主力电脑离线，提问失效',
-      });
-    }
+    };
   };
 
   // 1. 查询 Code 审批列表（仅主人；支持按 status / sessionId 过滤）
@@ -390,18 +396,43 @@ export function registerCodeApprovalRoutes(
     '/api/v1/code/approvals',
     { preHandler: [guards.requireOwner] },
     async (request) => {
-      const query = request.query as { status?: string; sessionId?: string };
+      const query = request.query as { status?: string; sessionId?: string; sourceId?: string };
       const conditions: string[] = [];
       const params: unknown[] = [];
+      const activeCondition = sourceActivitySql('s', 'a');
+      const pushStatusFilter = () => {
+        if (!query.status) return;
+        if (query.status === 'pending') {
+          // status=pending 只返回活动卡；旧 pending 虽源行仍 pending，但不得出现在活动列表。
+          conditions.push(activeCondition);
+        } else {
+          params.push(query.status);
+          conditions.push(`a.status = $${params.length}`);
+        }
+      };
 
-      if (query.status) {
-        params.push(query.status);
-        conditions.push(`a.status = $${params.length}`);
-      }
       if (query.sessionId) {
         UuidSchema.parse(query.sessionId);
         params.push(query.sessionId);
         conditions.push(`a.code_session_id = $${params.length}`);
+      }
+      if (query.sourceId !== undefined) {
+        const sourceId = UuidSchema.parse(query.sourceId).toLowerCase();
+        if (!query.sessionId) {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'sourceId lookup requires sessionId',
+            userMessage: '按来源事项找回审批时需要同时指定会话',
+          });
+        }
+        params.push(sourceId);
+        conditions.push(`a.id = $${params.length}`);
+        pushStatusFilter();
+        // 带原 UUID 的普通读取可返回已决只读历史或活动卡；旧 pending 与精确活动直达一律排除。
+        if (!query.status) conditions.push(`(a.status <> 'pending' OR ${activeCondition})`);
+      } else {
+        pushStatusFilter();
       }
 
       const whereClause =
@@ -415,12 +446,15 @@ export function registerCodeApprovalRoutes(
                 a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
                 a.match_key, a.rule_id, s.project_id, p.worker_node_id,
                 a.delivery_status, a.received_at, a.closed_reason, a.mcp_server, a.mcp_tool,
-                a.decided_at, a.created_at
+                a.decided_at, a.created_at,
+                ${sourceCardClassSql('s', 'a')} AS card_class,
+                ${sourceInactiveReasonSql('s', 'a')} AS inactive_reason
          FROM code_approvals a
          JOIN code_sessions s ON s.id = a.code_session_id
          JOIN authorized_projects p ON p.id = s.project_id
          ${whereClause}
-         ORDER BY CASE WHEN a.status = 'pending' THEN 0 ELSE 1 END, a.created_at DESC
+         ORDER BY CASE WHEN ${activeCondition} THEN 0 WHEN a.status <> 'pending' THEN 1 ELSE 2 END,
+                  a.created_at DESC
          LIMIT 100`,
         params
       );
@@ -446,15 +480,6 @@ export function registerCodeApprovalRoutes(
         });
       }
 
-      if (!workerHub.isOnline()) {
-        throw new AppError({
-          statusCode: 409,
-          code: ErrorCode.WORKER_OFFLINE,
-          message: 'Worker offline when submitting approval decision',
-          userMessage: '主力电脑离线，请先开机连接后核对本地改动',
-        });
-      }
-
       const detailRows = await dbContext.query<
         ApprovalJoinedRow & Record<string, unknown>
       >(
@@ -464,7 +489,8 @@ export function registerCodeApprovalRoutes(
                 a.command_text, a.status, a.scope, a.permission_mode, a.decision_kind,
                 a.match_key, a.rule_id, s.project_id, p.worker_node_id,
                 a.delivery_status, a.received_at, a.closed_reason, a.mcp_server, a.mcp_tool,
-                a.decided_at, a.created_at
+                a.decided_at, a.created_at,
+                ${sourceActivitySql('s', 'a')} AS source_active
          FROM code_approvals a
          JOIN code_sessions s ON s.id = a.code_session_id
          JOIN authorized_projects p ON p.id = s.project_id
@@ -478,6 +504,16 @@ export function registerCodeApprovalRoutes(
           code: ErrorCode.NOT_FOUND,
           message: `Approval ${id} not found`,
           userMessage: '未找到该条审批记录',
+        });
+      }
+      // 旧 pending 在认证后、任何决议/规则/停止/协议动作前拒绝，不能伪装成已决或已失效外发。
+      if (detail.status === 'pending' && !detail.source_active) throw inactiveApprovalError();
+      if (!workerHub.isOnline()) {
+        throw new AppError({
+          statusCode: 409,
+          code: ErrorCode.WORKER_OFFLINE,
+          message: 'Worker offline when submitting approval decision',
+          userMessage: '主力电脑离线，请先开机连接后核对本地改动',
         });
       }
       const isOutside = detail.scope === 'outside';
@@ -530,174 +566,206 @@ export function registerCodeApprovalRoutes(
         pickProviderOptionId(detail.options_json, workerDecision);
       let createdRuleId: string | null = null;
 
-      const resolved = await dbContext.withTransaction(async (tx) => {
-        const updated = await tx.query<{
-          id: string;
-          code_session_id: string;
-          worker_req_id: string;
-          status: CodeApprovalStatus;
-          decided_at: Date | string;
-        }>(
-          `UPDATE code_approvals
-           SET status = $1, decided_at = NOW(), decision_kind = $3,
-               provider_option_id = $4, feedback = $5,
-               delivery_status = 'submitted'
-           WHERE id = $2 AND status = 'pending'
-           RETURNING id, code_session_id, worker_req_id, status, decided_at`,
-          [
-            nextStatus,
-            id,
-            decisionKind,
-            providerOptionId,
-            body.feedback?.trim() || null,
-          ]
-        );
-
-        if (updated.length === 0) {
-          const check = await tx.query<{ id: string; status: string }>(
-            `SELECT id, status FROM code_approvals WHERE id = $1`,
-            [id]
+      const resolved = await withCodeSessionDispatch(dbContext, detail.code_session_id, async () => {
+        const connection = captureCodeDispatchConnection(workerHub);
+        if (!connection || connection.nodeId !== detail.worker_node_id) {
+          throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+            message: 'Worker connection changed before decision', userMessage: '主力电脑连接已变更，请刷新审批后重试' });
+        }
+        const result = await dbContext.withTransaction((tx) => withAttentionWriteBatch(tx, async () => {
+          const slot = await lockCodeDispatchSlot(tx, detail.code_session_id);
+          if (!slot) {
+            throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
+              message: `Approval ${id} not found`, userMessage: '未找到该条审批记录' });
+          }
+          if (slot.worker_node_id !== connection.nodeId) {
+            throw new AppError({ statusCode: 409, code: ErrorCode.VALIDATION_ERROR,
+              message: 'Approval install changed before decision', userMessage: '审批所属安装已变更，请刷新后重试' });
+          }
+          // 会话锁内重新用统一活动谓词复核来源，防止归档/撤权/取消归档与旧单并发决议竞态。
+          const [source] = await tx.query<{ id: string; status: CodeApprovalStatus; active: boolean }>(
+            `SELECT a.id, a.status::text AS status, (${sourceActivitySql('s', 'a')}) AS active
+               FROM code_approvals a
+               JOIN code_sessions s ON s.id = a.code_session_id
+               JOIN authorized_projects p ON p.id = s.project_id
+              WHERE a.id = $1 AND a.code_session_id = $2
+              FOR UPDATE OF a`,
+            [id, detail.code_session_id]
           );
-          if (check.length === 0) {
+          if (!source) {
+            throw new AppError({ statusCode: 404, code: ErrorCode.NOT_FOUND,
+              message: `Approval ${id} not found`, userMessage: '未找到该条审批记录' });
+          }
+          if (source.status !== 'pending') {
             throw new AppError({
-              statusCode: 404,
-              code: ErrorCode.NOT_FOUND,
-              message: `Approval ${id} not found`,
-              userMessage: '未找到该条审批记录',
+              statusCode: 409,
+              code: ErrorCode.ALREADY_RESOLVED,
+              message: `Approval ${id} already resolved (${source.status})`,
+              userMessage: '该审批已处理，请勿重复操作',
             });
           }
-          throw new AppError({
-            statusCode: 409,
-            code: ErrorCode.ALREADY_RESOLVED,
-            message: `Approval ${id} already resolved (${check[0].status})`,
-            userMessage: '该审批已处理，请勿重复操作',
-          });
-        }
-
-        const row = updated[0];
-
-        // M9：工作区外「总是允许」在同一事务内按工作区精确建规则，避免审批已通过但规则丢失
-        if (body.decision === 'always_allow') {
-          const matchKey =
-            detail.match_key ??
-            computeMatchKey(
-              detail.action_type,
-              detail.target_path,
-              detail.command_text
-            );
-          const existing = await tx.query<{ id: string }>(
-            `SELECT id FROM code_permission_rules
-             WHERE project_id = $1 AND match_key = $2 AND revoked_at IS NULL`,
-            [detail.project_id, matchKey]
+          if (!source.active) throw inactiveApprovalError();
+          const stop = body.decision === 'abort'
+            ? await writeCodeStopWithCascade(tx, detail.code_session_id, true) : null;
+          const updated = await tx.query<{
+            id: string;
+            code_session_id: string;
+            worker_req_id: string;
+            status: CodeApprovalStatus;
+            decided_at: Date | string;
+          }>(
+            `UPDATE code_approvals
+             SET status = $1, decided_at = NOW(), decision_kind = $3,
+                 provider_option_id = $4, feedback = $5,
+                 delivery_status = 'submitted'
+             WHERE id = $2 AND status = $6
+             RETURNING id, code_session_id, worker_req_id, status, decided_at`,
+            [
+              nextStatus,
+              id,
+              decisionKind,
+              providerOptionId,
+              body.feedback?.trim() || null,
+              stop?.abortedApprovalIds.includes(id) ? 'aborted' : 'pending',
+            ]
           );
-          if (existing[0]) {
-            createdRuleId = existing[0].id;
-            await tx.query(
-              `UPDATE code_permission_rules
-               SET last_used_at = NOW(), use_count = use_count + 1
-               WHERE id = $1`,
-              [createdRuleId]
+
+          if (updated.length === 0) {
+            const check = await tx.query<{ id: string; status: string }>(
+              `SELECT id, status FROM code_approvals WHERE id = $1`,
+              [id]
             );
-          } else {
-            const ruleRows = await tx.query<{ id: string }>(
-              `INSERT INTO code_permission_rules
-                 (worker_node_id, project_id, action_type, match_key, target_path, command_text, created_by)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)
-               RETURNING id`,
-              [
-                detail.worker_node_id,
-                detail.project_id,
+            if (check.length === 0) {
+              throw new AppError({
+                statusCode: 404,
+                code: ErrorCode.NOT_FOUND,
+                message: `Approval ${id} not found`,
+                userMessage: '未找到该条审批记录',
+              });
+            }
+            throw new AppError({
+              statusCode: 409,
+              code: ErrorCode.ALREADY_RESOLVED,
+              message: `Approval ${id} already resolved (${check[0].status})`,
+              userMessage: '该审批已处理，请勿重复操作',
+            });
+          }
+
+          const row = updated[0];
+
+          // M9：工作区外「总是允许」在同一事务内按工作区精确建规则，避免审批已通过但规则丢失
+          if (body.decision === 'always_allow') {
+            const matchKey =
+              detail.match_key ??
+              computeMatchKey(
                 detail.action_type,
-                matchKey,
                 detail.target_path,
-                detail.command_text,
-                actorId,
-              ]
+                detail.command_text
+              );
+            const existing = await tx.query<{ id: string }>(
+              `SELECT id FROM code_permission_rules
+               WHERE project_id = $1 AND match_key = $2 AND revoked_at IS NULL`,
+              [detail.project_id, matchKey]
             );
-            createdRuleId = ruleRows[0].id;
-          }
-          await tx.query(
-            `UPDATE code_approvals SET rule_id = $2 WHERE id = $1`,
-            [id, createdRuleId]
-          );
-        }
-
-        let extraAborted: Array<{ id: string; worker_req_id: string }> = [];
-        if (body.decision === 'abort') {
-          await tx.query(
-            `UPDATE code_sessions SET status = 'aborted', updated_at = NOW() WHERE id = $1`,
-            [row.code_session_id]
-          );
-          extraAborted = await tx.query<{ id: string; worker_req_id: string }>(
-            `UPDATE code_approvals SET status = 'aborted', decided_at = NOW()
-             WHERE code_session_id = $1 AND status = 'pending'
-             RETURNING id, worker_req_id`,
-            [row.code_session_id]
-          );
-        } else {
-          const remain = await tx.query<{ cnt: string | number }>(
-            `SELECT COUNT(*) AS cnt FROM code_approvals
-             WHERE code_session_id = $1 AND status = 'pending'`,
-            [row.code_session_id]
-          );
-          if (Number(remain[0]?.cnt ?? 0) === 0) {
+            if (existing[0]) {
+              createdRuleId = existing[0].id;
+              await tx.query(
+                `UPDATE code_permission_rules
+                 SET last_used_at = NOW(), use_count = use_count + 1
+                 WHERE id = $1`,
+                [createdRuleId]
+              );
+            } else {
+              const ruleRows = await tx.query<{ id: string }>(
+                `INSERT INTO code_permission_rules
+                   (worker_node_id, project_id, action_type, match_key, target_path, command_text, created_by)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 RETURNING id`,
+                [
+                  detail.worker_node_id,
+                  detail.project_id,
+                  detail.action_type,
+                  matchKey,
+                  detail.target_path,
+                  detail.command_text,
+                  actorId,
+                ]
+              );
+              createdRuleId = ruleRows[0].id;
+            }
             await tx.query(
-              `UPDATE code_sessions SET status = 'running', updated_at = NOW()
-               WHERE id = $1 AND status = 'waiting_approval'`,
-              [row.code_session_id]
+              `UPDATE code_approvals SET rule_id = $2 WHERE id = $1`,
+              [id, createdRuleId]
             );
           }
-        }
-        return { row, extraAborted };
-      });
 
-      const primary = resolved.row;
-      // 实时下发决议给本地 Worker 解除对应阻塞 Promise；若瞬间断连则立刻补偿状态为 interrupted_offline
-      try {
-        workerHub.sendToWorker('code.approval_decision', {
-          sessionId: primary.code_session_id,
-          workerReqId: primary.worker_req_id,
-          decision: workerDecision,
-          optionId: providerOptionId,
-          feedback: body.feedback?.trim() || null,
-        });
-        if (body.decision === 'abort') {
-          workerHub.sendToWorker('code.abort_session', {
-            sessionId: primary.code_session_id,
+          if (!stop) {
+            // 批准/拒绝等非停止成功分支与撤回共用同一整理器：仍有活动审批保留等待，否则按真实运行指针回 running 或 idle。
+            await reconcileStaleWaitingStateTx(tx, slot);
+          }
+          if (!stop) {
+            await settlePendingAttention(tx, row.code_session_id, { approvalIds: [id] }, 'source_resolved');
+          }
+          return { row, stop };
+        }).then(({ result: inner, change }) => ({
+          ...inner,
+          attention: inner.stop ? undefined : change,
+          stop: inner.stop ? { ...inner.stop, attention: change } : null,
+        })));
+        publishAttentionChange(clientHub, result.attention);
+        // 停止帧在 G 内、提交后发送。断线时保留停止版本等待重连对账。
+        if (result.stop) sendCodeDispatchStop(workerHub, result.stop);
+        try {
+          if (captureCodeDispatchConnection(workerHub)?.identity !== connection.identity) {
+            throw new AppError({ statusCode: 409, code: ErrorCode.WORKER_OFFLINE,
+              message: 'Worker connection changed before delivery', userMessage: '主力电脑连接已变更，审批决议未送达' });
+          }
+          workerHub.sendToWorker('code.approval_decision', {
+            sessionId: result.row.code_session_id, workerReqId: result.row.worker_req_id,
+            decision: workerDecision, optionId: providerOptionId, feedback: body.feedback?.trim() || null,
           });
+          return { ...result, delivered: true as const };
+        } catch (error) {
+          if (!result.stop) {
+            const interruptedStop = await dbContext.withTransaction(async (tx) => {
+              const slot = await lockCodeDispatchSlot(tx, result.row.code_session_id);
+              if (!slot) return null;
+              const epoch = codeStopPending(slot) ? codeStopEpoch(slot) : String(BigInt(codeStopEpoch(slot)) + 1n);
+              const runId = slot.dispatch_stop_run_id ?? slot.active_run_id;
+              await closeActiveCodeDispatch(tx, result.row.code_session_id, 'interrupted');
+              await tx.query(`UPDATE code_approvals SET status = 'interrupted_offline', decided_at = NOW()
+                WHERE id = $1`, [result.row.id]);
+              await tx.query(`UPDATE code_sessions SET status = 'interrupted_offline',
+                  dispatch_stop_epoch = $2, dispatch_stop_run_id = $3,
+                  legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+                  recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
+                  recovery_batch = recovery_batch + 1, updated_at = NOW() WHERE id = $1`, [result.row.code_session_id, epoch, runId]);
+              const batched = await withAttentionWriteBatch(tx, async () => {
+                await invalidatePendingAttentionSources(tx, result.row.code_session_id, 'offline');
+                await recordRunAttention(tx, result.row.code_session_id, 'disconnected', {
+                  dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+                });
+              });
+              return { sessionId: result.row.code_session_id, epoch, runId, workerNodeId: slot.worker_node_id,
+                attention: batched.change };
+            });
+            if (interruptedStop) sendCodeDispatchStop(workerHub, interruptedStop);
+          }
+          return { ...result, delivered: false as const, error };
         }
+      });
+      const primary = resolved.row;
+      if (resolved.delivered) {
         clientHub.broadcastToRole('owner', 'code.approval.delivery', {
           approvalId: primary.id,
           codeSessionId: primary.code_session_id,
           deliveryStatus: 'submitted',
         });
-      } catch (err) {
-        const affectedIds = [
-          primary.id,
-          ...resolved.extraAborted.map((x) => x.id),
-        ];
-        await dbContext
-          .withTransaction(async (tx) => {
-            await tx.query(
-              `UPDATE code_approvals SET status = 'interrupted_offline', decided_at = NOW()
-               WHERE id = ANY($1::uuid[])`,
-              [affectedIds]
-            );
-            await tx.query(
-              `UPDATE code_sessions SET status = 'interrupted_offline', updated_at = NOW()
-               WHERE id = $1`,
-              [primary.code_session_id]
-            );
-          })
-          .catch(() => undefined);
-        for (const aid of affectedIds) {
-          clientHub.broadcastToRole('owner', 'code.approval.resolved', {
-            approvalId: aid,
-            codeSessionId: primary.code_session_id,
-            status: 'interrupted_offline',
-          });
-        }
-        throw err;
+      } else if (!resolved.stop) {
+        clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+          approvalId: primary.id, codeSessionId: primary.code_session_id, status: 'interrupted_offline',
+        });
+        throw resolved.error;
       }
 
       const auditEvent =
@@ -754,13 +822,15 @@ export function registerCodeApprovalRoutes(
         ruleId: createdRuleId,
         decidedAt,
       });
-      for (const extra of resolved.extraAborted) {
-        clientHub.broadcastToRole('owner', 'code.approval.resolved', {
-          approvalId: extra.id,
-          codeSessionId: primary.code_session_id,
-          status: 'aborted',
-          decidedAt,
+      if (resolved.stop) {
+        const { stop } = resolved;
+        await codeRoutesOptions.onSessionAborted?.(stop.sessionId, stop.abortedApprovalIds.filter((id) => id !== primary.id), stop.closedQuestionIds);
+        for (const item of stop.canceledQueue) clientHub.broadcastToRole('owner', 'code.queue.updated', {
+          sessionId: stop.sessionId, itemId: item.id, clientMsgId: item.client_msg_id,
+          status: 'canceled', runId: item.run_id, error: item.error,
         });
+        clientHub.broadcastToRole('owner', 'code.session.status', { sessionId: stop.sessionId, status: 'aborted' });
+        await codeRoutesOptions.subagentOrchestrator?.finishStoppedRuns(stop.canceledRunIds);
       }
 
       return createSuccess({

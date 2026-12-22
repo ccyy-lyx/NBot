@@ -343,7 +343,7 @@ describe('M7 多会话与裸模型界面', () => {
       render(
         <AuthProvider
           disableAutoWs
-          initialSession={{ accessToken: 'owner-token', refreshToken: 'r', user: owner }}
+          initialSession={{ apiBase: '', accessToken: 'owner-token', refreshToken: 'r', user: owner, loginInstanceId: 'login-multisessionui-1', credentialRevision: 1, sid: null, dataEpoch: null }}
         >
           <AppContent initialPath={`/chat/${dmConversation.id}`} />
         </AuthProvider>

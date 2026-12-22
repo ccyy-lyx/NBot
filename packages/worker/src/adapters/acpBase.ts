@@ -52,6 +52,8 @@ export interface AgentTurnContext {
   rawUserPrompt: string;
   workflowSkill: string;
   signal: AbortSignal;
+  /** 适配器确认本轮输入已被外部助手接收时调用；回调失败不得改写本轮结果 */
+  onAccepted?: () => void | Promise<void>;
   /** 可选：敏感操作拦截审批网关（未批准前绝不修改磁盘或执行命令） */
   requestApproval?: SensitiveOpHandler;
 }
@@ -557,6 +559,12 @@ export async function* runAcpStdioTurn(
         sessionId: extSessionId,
         prompt: [{ type: 'text', text: ctx.prompt }],
       });
+      // 只有本轮 session/prompt 成功返回才证明该输入绑定成功；回执回调失败保持 unknown 不阻断本轮。
+      try {
+        await ctx.onAccepted?.();
+      } catch {
+        // 保持未确认送达，由原派发身份对账补证。
+      }
       const finalText =
         typeof promptRes.text === 'string' ? promptRes.text : '';
       pushEvent({

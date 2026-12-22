@@ -5,7 +5,7 @@
  * 约束：server 密码只保存在内存，不写日志、不上传 Hub；拒绝一律 fail-closed。
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
@@ -100,6 +100,60 @@ function firstNumber(...values: unknown[]): number | undefined {
     if (typeof value === 'number' && Number.isFinite(value)) return value;
   }
   return undefined;
+}
+
+/** 嵌套记录中若携带请求标记必须与本次提交一致；旧版本不回传标记时不强行拒绝。 */
+function requestMarkerCompatible(values: unknown[], requestId: string): boolean {
+  const seen = new Set<unknown>();
+  const visit = (value: unknown, depth: number): boolean => {
+    if (depth > 4) return true;
+    if (Array.isArray(value)) return value.every((item) => visit(item, depth + 1));
+    const record = asRecord(value);
+    if (!record || seen.has(record)) return true;
+    seen.add(record);
+    for (const key of ['nbotRequestId', 'requestId', 'request_id']) {
+      const marker = record[key];
+      if (typeof marker === 'string' && marker.length > 0 && marker !== requestId) return false;
+    }
+    for (const key of ['metadata', 'info', 'message', 'properties', 'part', 'parts', 'data']) {
+      if (key in record && !visit(record[key], depth + 1)) return false;
+    }
+    return true;
+  };
+  return values.every((value) => visit(value, 0));
+}
+
+/** 回执中所有显式会话字段都必须指向同一会话；任何冲突都不得确认接收。 */
+function sessionFieldsCompatible(sessionRef: string, values: unknown[]): boolean {
+  for (const value of values) {
+    const record = asRecord(value);
+    if (!record) continue;
+    for (const key of ['sessionID', 'sessionId']) {
+      const raw = record[key];
+      if (typeof raw === 'string' && raw.length > 0 && raw !== sessionRef) return false;
+    }
+  }
+  return true;
+}
+
+/** 有效消息 part：需有类型，并有消息/part 标识或真实内容字段；空对象与空项不算。 */
+function validMessagePart(part: Record<string, unknown>): boolean {
+  if (!firstString(part.type)) return false;
+  return Boolean(firstString(
+    part.id,
+    part.partID,
+    part.messageID,
+    part.messageId,
+    part.text,
+    part.content,
+    part.delta,
+    part.reasoning,
+    part.tool,
+    part.name,
+    part.title,
+    part.patch,
+    part.diff
+  ));
 }
 
 /** 上下文档位的短标签：200000 -> 200K，1048576 -> 1M */
@@ -882,6 +936,110 @@ export class OpenCodeServerRuntime implements AgentRuntime {
         }
         return emptyEvent();
     }
+  }
+
+  /**
+   * 同步 prompt 回执是否可证明本次提交已被 OpenCode 接收：
+   * 必须是同一会话的非空消息结果（或带绑定标记），错误、空对象与伪造会话一律不确认。
+   */
+  public isPromptResultAccepted(
+    data: unknown,
+    sessionRef: string,
+    requestId: string
+  ): boolean {
+    const root = asRecord(data);
+    if (!root || Object.keys(root).length === 0) return false;
+    const info = asRecord(root.info) ?? asRecord(root.message);
+    if (root.error !== undefined && root.error !== null && root.error !== false) return false;
+    if (info && info.error !== undefined && info.error !== null && info.error !== false) return false;
+    if (!sessionFieldsCompatible(sessionRef, [root, info])) return false;
+    if (!requestMarkerCompatible([root, info, root.parts, info?.parts], requestId)) return false;
+    const candidate = info ?? root;
+    const sessionId = firstString(
+      candidate.sessionID,
+      candidate.sessionId,
+      root.sessionID,
+      root.sessionId
+    );
+    if (sessionId !== sessionRef) return false;
+    const messageId = firstString(
+      candidate.id,
+      candidate.messageID,
+      candidate.messageId,
+      root.id,
+      root.messageID
+    );
+    const parts = Array.isArray(root.parts)
+      ? root.parts
+      : Array.isArray(candidate.parts)
+        ? candidate.parts
+        : [];
+    let validParts = 0;
+    for (const rawPart of parts) {
+      const part = asRecord(rawPart);
+      if (!part) continue;
+      if (part.error !== undefined && part.error !== null && part.error !== false) return false;
+      if (!sessionFieldsCompatible(sessionRef, [part])) return false;
+      if (!requestMarkerCompatible([part], requestId)) return false;
+      if (validMessagePart(part)) validParts += 1;
+    }
+    return messageId !== undefined || validParts > 0;
+  }
+
+  /** 直接 SSE 响应中首个明确绑定会话与本轮的消息事件才可作为接收证据。 */
+  public isSseAcceptanceMessage(
+    message: OpenCodeSseMessage,
+    sessionRef: string,
+    requestId: string
+  ): boolean {
+    const payload = asRecord(message.payload);
+    if (!payload) return false;
+    const props = asRecord(payload.properties) ?? payload;
+    const type = firstString(payload.type, message.event) ?? '';
+    if (!type || /(?:error|failed|interrupted|aborted|cancelled|canceled)/i.test(type)) return false;
+    if (!sessionFieldsCompatible(sessionRef, [payload, props])) return false;
+    if (!requestMarkerCompatible([payload, props], requestId)) return false;
+    const part = asRecord(props.part);
+    if (part && (type.startsWith('message.part') || type === 'part.updated' || type === 'part.created')) {
+      if (part.error !== undefined && part.error !== null && part.error !== false) return false;
+      if (!sessionFieldsCompatible(sessionRef, [part])) return false;
+      if (!requestMarkerCompatible([part], requestId)) return false;
+      const sessionId = firstString(
+        part.sessionID,
+        part.sessionId,
+        props.sessionID,
+        props.sessionId,
+        payload.sessionID
+      );
+      if (sessionId !== sessionRef) return false;
+      return validMessagePart(part);
+    }
+    const info = asRecord(props.info) ?? asRecord(props.message);
+    if (info && (type === 'message.updated' || type === 'message.created' || type === 'message.received')) {
+      if (info.error !== undefined && info.error !== null && info.error !== false) return false;
+      if (!sessionFieldsCompatible(sessionRef, [info])) return false;
+      if (!requestMarkerCompatible([info], requestId)) return false;
+      const sessionId = firstString(info.sessionID, info.sessionId, props.sessionID, props.sessionId);
+      if (sessionId !== sessionRef) return false;
+      return Boolean(firstString(info.id, info.messageID, info.messageId));
+    }
+    if (
+      type === 'text' ||
+      type === 'text.delta' ||
+      type === 'assistant.text' ||
+      type === 'message' ||
+      type === 'assistant_message'
+    ) {
+      const sessionId = firstString(
+        props.sessionID,
+        props.sessionId,
+        payload.sessionID,
+        payload.sessionId
+      );
+      if (sessionId !== sessionRef) return false;
+      return Boolean(firstString(props.text, props.content, props.delta, payload.text, payload.delta));
+    }
+    return false;
   }
 
   /** JSON 回执兼容：从 assistant message 的 parts 投影事件 */
@@ -2104,9 +2262,21 @@ class OpenCodeAgentSession implements AgentSession {
     const controller = new AbortController();
     const state = { controller, cancelled: false };
     this.active = state;
+    const requestId = randomUUID();
+    let accepted = false;
+    const confirmAccepted = async (): Promise<void> => {
+      // 每个派发轮次只允许一次性回调；回调异常保持 unknown，不影响本轮事件收尾。
+      if (accepted || state.cancelled || controller.signal.aborted) return;
+      accepted = true;
+      try {
+        await input.onAccepted?.();
+      } catch {
+        // 保持未确认送达，由原派发身份对账补证。
+      }
+    };
     try {
       await this.applyModelVariant();
-      const body = this.buildPromptBody(input);
+      const body = this.buildPromptBody(input, requestId);
       const response = await this.runtime.requestFirst(
         'POST',
         [
@@ -2141,11 +2311,17 @@ class OpenCodeAgentSession implements AgentSession {
             'OpenCode 未返回事件流'
           );
         }
-        yield* this.consumeEvents(response.body, input, controller.signal);
+        yield* this.consumeEvents(response.body, input, controller.signal, {
+          requestId,
+          confirm: confirmAccepted,
+        });
       } else {
         const data = (await response
           .json()
           .catch(() => null)) as unknown;
+        if (this.runtime.isPromptResultAccepted(data, this.externalRef, requestId)) {
+          await confirmAccepted();
+        }
         for (const event of this.runtime.normalizePromptResult(
           data,
           this.externalRef,
@@ -2158,6 +2334,7 @@ class OpenCodeAgentSession implements AgentSession {
           controller.signal
         );
         if (feed) {
+          // 通用会话事件流可能混入其他轮次，不作为本次提交的接收证据。
           yield* this.consumeEvents(feed, input, controller.signal);
         }
       }
@@ -2247,9 +2424,14 @@ class OpenCodeAgentSession implements AgentSession {
   private async *consumeEvents(
     body: OpenCodeSseSource,
     input: TurnInput,
-    signal: AbortSignal
+    signal: AbortSignal,
+    acceptance?: { requestId: string; confirm: () => Promise<void> }
   ): AsyncGenerator<AgentEvent> {
     for await (const message of parseOpenCodeSse(body)) {
+      if (acceptance &&
+          this.runtime.isSseAcceptanceMessage(message, this.externalRef, acceptance.requestId)) {
+        await acceptance.confirm();
+      }
       const outcome = this.runtime.normalizeEventMessage(
         message,
         this.externalRef,
@@ -2326,12 +2508,13 @@ class OpenCodeAgentSession implements AgentSession {
     }
   }
 
-  private buildPromptBody(input: TurnInput): Record<string, unknown> {
+  private buildPromptBody(input: TurnInput, requestId: string): Record<string, unknown> {
     const body: Record<string, unknown> = {
       parts: [{ type: 'text', text: input.text }],
       metadata: {
         nbotSessionId: this.options.nbotSessionId,
         workflowSkill: input.workflowSkill,
+        nbotRequestId: requestId,
       },
       permissionMode: this.options.permissionMode,
       agent: this.options.permissionMode === 'readonly' ? 'plan' : 'build',

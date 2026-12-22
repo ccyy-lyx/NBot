@@ -109,7 +109,12 @@ export interface BackupRunDto {
   finishedAt: string | null;
 }
 
-/** 从远端加密备份恢复请求体（强制二次确认） */
+/** 客户端恢复请求凭证：随机 UUID，只用于精确选择与绑定，不单独授予权限。 */
+const RestoreRequestIdSchema = z
+  .string()
+  .uuid('恢复请求凭证格式无效');
+
+/** 从远端加密备份恢复请求体（强制二次确认；新客户端携带 requestId，旧客户端可省略） */
 export const BackupRestoreReqSchema = z.object({
   objectKey: z
     .string()
@@ -122,5 +127,37 @@ export const BackupRestoreReqSchema = z.object({
   confirmed: z.literal(true, {
     errorMap: () => ({ message: '恢复备份将覆盖当前数据，必须勾选二次确认' }),
   }),
+  requestId: RestoreRequestIdSchema.optional(),
 });
 export type BackupRestoreReq = z.infer<typeof BackupRestoreReqSchema>;
+
+/** 恢复请求精确查询只接收原请求凭证，不接受审计 UUID、对象键或主人字段。 */
+export const RestoreRequestStatusReqSchema = z
+  .object({
+    requestId: RestoreRequestIdSchema,
+  })
+  .strict();
+export type RestoreRequestStatusReq = z.infer<typeof RestoreRequestStatusReqSchema>;
+
+/** 服务端按持久证据投影的四种恢复请求状态（不含客户端本地竞争/未知状态）。 */
+export const RESTORE_REQUEST_STATES = [
+  'accepted_running',
+  'confirmed_success',
+  'confirmed_not_committed',
+  'pending_verification',
+] as const;
+export type RestoreRequestState = (typeof RESTORE_REQUEST_STATES)[number];
+
+/** 恢复请求精确查询响应：state 为主字段，run 保留既有三态 DTO 投影。 */
+export interface RestoreRequestStatusDto {
+  requestId: string;
+  state: RestoreRequestState;
+  run: BackupRunDto;
+}
+
+/** 备份记录列表响应：保留原最近二十条含义，并用版本字段标记服务端支持精确查询。 */
+export interface BackupRunListDto {
+  items: BackupRunDto[];
+  lastFailedRun: BackupRunDto | null;
+  restoreRequestVersion: 1;
+}

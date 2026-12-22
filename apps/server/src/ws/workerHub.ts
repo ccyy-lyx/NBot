@@ -7,24 +7,64 @@
  *    并仅向 role==='owner' 推送 worker.status / code.stream / code.approval.* 事件（严禁向普通家人暴露）。
  */
 import crypto from 'node:crypto';
+import {
+  invalidatePendingAttentionSources, projectRootCompletion, publishAttentionChange,
+  reconcileStaleWaitingStateTx, recordRunAttention, resolveRunAttention, settlePendingAttention, sourceActivitySql,
+  withAttentionWriteBatch, type AttentionChange,
+} from '../services/codeAttention.js';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
 import {
   CODE_AGENT_DISPLAY_NAMES,
   CODE_AGENT_IDS,
+  ContextBlockedProofSchema,
+  ContextDeliverySchema,
+  ContextExclusionSnapshotSchema,
   ErrorCode,
+  WorkflowItemIdSchema,
   redactSensitiveText,
   type CodeAgentCapabilitiesDto,
   type CodeAgentActivityDto,
   type CodeAgentId,
   type CodeAgentStatusDto,
+  type ContextBlockedProof,
+  type CodeContextChanged,
+  type WorkerRegisterPayload,
   type CodeMessageEventItem,
   type CodeStreamEventDto,
   type CodeStreamEventKind,
   type CodeToolMeta,
 } from '@nbot/shared';
-import type { DbContext } from '../db/index.js';
+import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
+import {
+  codeStopEpoch,
+  closeActiveCodeDispatch,
+  lockCodeDispatchSlot,
+  readCodeDispatchInput,
+  settleCodeStop,
+  retryCodeDispatchStops,
+  withCodeSessionDispatch,
+  withCodeSessionDispatches,
+  withCodeNodeAuthorization,
+  type CodeDispatchConnection,
+  type CodeDispatchFrame as CapturedWorkerFrame,
+  type CodeDispatchSlot,
+} from '../services/codeDispatchState.js';
+import { resolveEffectivePermissions } from '../services/codeTurnContext.js';
+import {
+  contextExclusionIds,
+  readContextDelivery,
+  recordContextInjectionEvidence,
+  storedBlockedContextProof,
+  unknownContextDelivery,
+  type ContextInjectionEvidenceInput,
+} from '../services/codeSessionContext.js';
+import {
+  advanceProjectRevocation, confirmRevokedSessionStop, findProjectRevocationNode, readProjectRevocationBatch,
+  recordProjectRevocationProbe, PROJECT_REVOCATIONS_KEY, type CodeProjectRevocation,
+} from '../services/codeProjectRevocations.js';
+import { replayWorktreeCleanupIntents, WORKTREE_CLEANUPS_KEY } from '../services/codeWorktree.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -32,7 +72,16 @@ const DEFAULT_WORKER_GRACE_MS = 90_000;
 const MIN_WORKER_GRACE_MS = 60_000;
 const MAX_WORKER_GRACE_MS = 120_000;
 const RPC_TIMEOUT_MS = 20_000;
+const PROJECT_CONTROL_TIMEOUT_MS = 2_000;
+const PROJECT_REPLAY_TIMEOUT_MS = 1_000;
+/** 单次授权对账最多轮转的撤权批数，避免单批超时/未全确认时紧循环。 */
+const PROJECT_REVOCATION_MAX_ROUNDS = 2;
+/** 未结清撤权停止的限速重放间隔：游标轮转覆盖全部目标，不阻塞其他项目派发。 */
+const PROJECT_REVOCATION_RETRY_MS = 1_000;
+/** e1032 成套升级：现行 Worker 必须声明 authorizationSync=3（分段准备与撤权授权协议）。 */
+const REQUIRED_AUTHORIZATION_SYNC = 3;
 const MAX_STREAM_BUFFER_BYTES = 512 * 1024;
+const MAX_TURN_BUFFERS = 128;
 const MAX_EVENT_TEXT_BYTES = 64 * 1024;
 const MAX_EVENT_DIFF_BYTES = 256 * 1024;
 const MAX_SUMMARY_DETAIL_BYTES = 8 * 1024;
@@ -40,6 +89,81 @@ const WORKFLOW_PREAMBLE_MARKER = '【NBot 内置编程工作流运行时指令';
 const WORKFLOW_USER_TASK_MARKER = '【主人原始任务指令】';
 const OFFLINE_INTERRUPT_NOTICE =
   '因开发电脑离线已中断，请检查本地改动后决定是否重试';
+const UUID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const MAX_HELLO_REPLAY_FRAMES = 1000;
+const ACTIVE_CODE_STATUSES = new Set(['running', 'waiting_approval', 'waiting_question']);
+const RECOVERY_BLOCKED_STATUSES = new Set(['pending', 'recovering', 'recovery_blocked', 'recovery_failed', 'reset_required']);
+
+interface CodeDispatchFrame {
+  clientMsgId: string | null;
+  runId: string | null;
+  dispatchSeq: string | null;
+  leaseToken: string | null;
+}
+
+interface CodeDispatchQueue {
+  id: string;
+  status: string;
+  run_id: string | null;
+  lease_token: string | null;
+  lease_mode: string | null;
+  lease_transport_state: string | null;
+}
+
+interface CodeDispatchSnapshot {
+  status: string;
+  client_msg_id: string | null;
+  dispatch_seq: string | number | null;
+  terminal_seq: string | number | null;
+}
+
+interface PendingCodeTerminal {
+  sessionId: string;
+  runId: string;
+  seq: string;
+  kind: 'done' | 'error';
+  clientMsgId: string | null;
+}
+
+function readDispatchVersion(value: unknown): string | null {
+  return typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value) &&
+    BigInt(value) <= 9_223_372_036_854_775_807n ? value : null;
+}
+
+function readDispatchFrame(payload: Record<string, unknown>): CodeDispatchFrame | null {
+  const { clientMsgId, runId, leaseToken } = payload;
+  const dispatchSeq = readDispatchVersion(payload.dispatchSeq);
+  if ((payload.dispatchSeq != null && !dispatchSeq) ||
+      (clientMsgId != null && (typeof clientMsgId !== 'string' || clientMsgId.length > 64 || clientMsgId.includes('\0'))) ||
+      (runId != null && (typeof runId !== 'string' || runId.length > 128 || runId.includes('\0'))) ||
+      (leaseToken != null && (typeof leaseToken !== 'string' || leaseToken.length > 64 || leaseToken.includes('\0')))) return null;
+  return { clientMsgId: clientMsgId as string || null, runId: runId as string || null,
+    leaseToken: leaseToken as string || null, dispatchSeq };
+}
+
+function stopping(session: CodeDispatchSlot): boolean {
+  return BigInt(session.dispatch_stop_epoch ?? 0) > BigInt(session.dispatch_stop_ack_epoch ?? 0);
+}
+
+/** 校验数据库里保存的阻断证明，旧记录缺证明一律不授予取消/闭锁语义。 */
+function storedBlockedProof(raw: unknown) {
+  return storedBlockedContextProof(raw);
+}
+
+/** 一次同步复制的在线安装占用快照；await 后必须核对仍是同一连接和授权代际。 */
+export interface OccupancyConnection {
+  readonly identity: object;
+  readonly nodeId: string;
+  readonly installId: string | null;
+  readonly authorizedDirs: readonly string[];
+  readonly authorizationGeneration: number;
+  readonly ready: boolean;
+}
+
+/** 把 DTO 与内部“未交外部助手”证明一起写入 context_delivery JSONB；DTO 读取会自动裁剪内部键。 */
+function persistedDeliveryJson(delivery: unknown, proof?: unknown): string {
+  return JSON.stringify(proof ? { ...(delivery as object), notSubmittedToAssistant: proof } : delivery);
+}
 
 function asObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -309,6 +433,7 @@ function sanitizeEventPayload(value: unknown, depth = 0): unknown {
 }
 
 interface PendingRpc {
+  socket: WebSocket;
   resolve: (data: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -335,20 +460,30 @@ export interface WorkerApprovalInbound {
 
 export interface WorkerHubHooks {
   /** S10 注册：收到 Worker 敏感操作审批申请时落库并异步触发备用通知 */
-  onApprovalRequested?: (req: WorkerApprovalInbound) => Promise<void>;
-  /** S10 注册：主力电脑离线时同步将 pending 审批置为 interrupted_offline */
+  onApprovalRequested?: (req: WorkerApprovalInbound) => Promise<void | (() => void | Promise<void>)>;
+  /** 会话中断提交后，继续结算该安装的父子编排。 */
   onWorkerOffline?: (nodeId: string | null) => Promise<void>;
   /** S3 注册：收到原生结构化提问时落库并广播提问卡 */
-  onQuestionRequested?: (req: WorkerQuestionInbound) => Promise<void>;
+  onQuestionRequested?: (req: WorkerQuestionInbound) => Promise<void | (() => void | Promise<void>)>;
   /** B2-5 注册：轮次终态落库并广播后，自动派发下一条排队消息 */
   onTurnTerminal?: (
     sessionId: string,
     kind: 'done' | 'error',
     clientMsgId?: string | null,
-    terminalRunId?: string | null
+    terminalRunId?: string | null,
+    terminalSeq?: string
   ) => Promise<void>;
-  /** B2-5 注册：Worker 上线后补派空闲会话的队首 */
+  /** 终态编排持久化完成后才能推进同会话队首。 */
+  onCodeTerminalProcessed?: (sessionId: string) => Promise<void>;
+  /** 停止确认后恢复原生会话，并在恢复完成后推进队首。 */
+  onCodeStopConfirmed?: (sessionId: string) => Promise<void>;
+  onCodeDispatchInterrupted?: (sessionId: string) => Promise<void>;
+  /** 有效阻断证明已原子终止自动子任务后，广播并推进父会话派发/唤醒。 */
+  onContextBlockedSubagent?: (runId: string) => Promise<void>;
+  /** Worker 上线后先完成原生会话和编排对账。 */
   onWorkerOnline?: () => Promise<void>;
+  /** 对账完成后再补派空闲会话的队首。 */
+  onWorkerDispatchReady?: () => Promise<void>;
 }
 
 /** 原生结构化提问入站载荷 */
@@ -418,16 +553,62 @@ export function buildDefaultAgentsStatus(
   return result;
 }
 
+/** Worker 明确拒绝 RPC，与连接中断或传输超时区分。 */
+export class WorkerRpcRejection extends Error {
+  constructor(message: string, public readonly data?: unknown) {
+    super(message);
+  }
+}
+
 export class WorkerHub {
+  private readonly answeringQuestions = new Map<string, Set<string>>();
+
+  public beginQuestionAnswer(sessionId: string, id: string): (() => void) | undefined {
+    const active = this.answeringQuestions.get(sessionId) ?? new Set<string>();
+    if (active.has(id)) return;
+    active.add(id);
+    this.answeringQuestions.set(sessionId, active);
+    return () => {
+      active.delete(id);
+      if (!active.size) this.answeringQuestions.delete(sessionId);
+    };
+  }
+
+  public publishCodeAttention(change: Parameters<typeof publishAttentionChange>[1]): void {
+    publishAttentionChange(this.clientHub, change);
+  }
+
+  public publishCodeContext(userId: string, change: CodeContextChanged): void {
+    this.clientHub.sendCodeContextChanged(userId, change);
+  }
   private readonly dbContext: DbContext;
   private readonly clientHub: ClientHub;
   private readonly logger: FastifyBaseLogger;
   private readonly expectedToken: string;
   private readonly heartbeatTimeoutMs: number;
+  private readonly maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
+  private readonly activeWork = new Set<Promise<void>>();
   public readonly hooks: WorkerHubHooks = {};
 
   private socket: WebSocket | null = null;
+  private reconcilingSocket: WebSocket | null = null;
+  private activeReconcileSocket: WebSocket | null = null;
   private nodeId: string | null = null;
+  private workerInstallId: string | null = null;
+  private receiptStoreId: string | null = null;
+  /** 当前在线安装最近一次确认的授权工作区身份（规范目录清单）。 */
+  private activeAuthorizedDirs: string[] = [];
+  /** 授权/连接快照代际；每次目录同步、连接切换或授权待同步状态变化时递增。 */
+  private authorizationGeneration = 0;
+  private readonly registeringSockets = new WeakMap<WebSocket, Array<() => Promise<void>>>();
+  private readonly authorizationSyncSockets = new WeakSet<WebSocket>();
+  private readonly preciseAuthorizationSockets = new WeakSet<WebSocket>();
+  private readonly authorizationPendingSockets = new WeakSet<WebSocket>();
+  /** e1032：协议过旧被拒绝的 socket，关闭事件不得触发断线重连/离线状态机。 */
+  private readonly rejectedSockets = new WeakSet<WebSocket>();
+  private revocationRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly contextInstalls = new WeakMap<WebSocket, string>();
+  private readonly completingTerminals = new Set<string>();
   private nodeKey = 'primary-pc';
   private online = false;
   /** online | reconnecting | offline；reconnecting 期间保留在途任务，等待 Worker 重连 */
@@ -450,12 +631,15 @@ export class WorkerHub {
   private readonly sessionBuffers = new Map<
     string,
     {
-      text: string;
+      /** null 表示正文已转为由已提交的本轮事件恢复，活动偏移和过程摘要仍在。 */
+      text: string | null;
+      firstSeq: string;
       events: CodeMessageEventItem[];
       /** 上一条事件类型：text 不写入 events，但会打断 thought 合并 */
       lastKind?: CodeStreamEventKind;
     }
   >();
+  private readonly residentTurnBodies = new Set<string>();
   /** Hub 侧文本累计长度：Worker offset 基于原始 content，Hub 脱敏/截断后长度会变 */
   private readonly hubStreamOffsets = new Map<string, number>();
   /** S1：最近一次 Worker 上报的 7 助手能力快照（离线时仍可展示上次已知能力） */
@@ -470,7 +654,9 @@ export class WorkerHub {
     heartbeatTimeoutMs?: number;
     /** 断线宽限毫秒；不传时读 NBOT_WORKER_GRACE_MS，缺省 90 秒，环境值夹在 60–120 秒 */
     graceMs?: number;
+    maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
   }) {
+    this.maintenance = options.maintenance;
     this.dbContext = options.dbContext;
     this.clientHub = options.clientHub;
     this.logger = options.logger;
@@ -494,12 +680,108 @@ export class WorkerHub {
     return this.expectedToken;
   }
 
+  private trackWork(task: Promise<unknown>): void {
+    const guard = task.then(() => undefined, () => undefined);
+    this.activeWork.add(guard);
+    void guard.finally(() => this.activeWork.delete(guard));
+  }
+
+  /**
+   * 恢复前停止 Worker 实时入口并排空已接纳帧：销毁当前连接且不触发离线写库，
+   * 丢弃恢复前代际的迟到帧与异步回调；恢复后由 Worker 重连并针对恢复后的库重新登记。
+   */
+  public async pauseForMaintenance(): Promise<void> {
+    this.clearReconnectTimer();
+    if (this.revocationRetryTimer) {
+      clearTimeout(this.revocationRetryTimer);
+      this.revocationRetryTimer = null;
+    }
+    this.reconnectDeadlineAt = null;
+    const socket = this.socket;
+    this.socket = null;
+    this.reconcilingSocket = null;
+    this.activeReconcileSocket = null;
+    this.online = false;
+    this.connectionState = 'offline';
+    this.nodeId = null;
+    this.workerInstallId = null;
+    this.receiptStoreId = null;
+    this.activeAuthorizedDirs = [];
+    this.authorizationGeneration += 1;
+    this.rejectPendingRpcs('restore_maintenance');
+    this.agentActivities.clear();
+    this.sessionBuffers.clear();
+    this.hubStreamOffsets.clear();
+    this.residentTurnBodies.clear();
+    this.completingTerminals.clear();
+    if (socket && socket.readyState === 1) {
+      try {
+        socket.close(1012, 'MAINTENANCE');
+      } catch {
+        // 忽略
+      }
+    }
+    for (;;) {
+      const pending = [...this.activeWork];
+      if (!pending.length) return;
+      await Promise.allSettled(pending);
+    }
+  }
+
   public isOnline(): boolean {
     return this.online && this.socket !== null && this.socket.readyState === 1;
   }
 
+  /** 宽限/离线异步兜底期间可能已有新连接握手完成，用独立检查避免旧闭包类型收窄误判。 */
+  private hasOpenSocket(): boolean {
+    return Boolean(this.socket && this.socket.readyState === 1);
+  }
+
+  /** 自动派发须等本次连接的恢复、授权同步与编排对账完成。 */
+  public isQueueDispatchReady(): boolean {
+    return this.isOnline() && this.reconcilingSocket !== this.socket && this.socket !== null &&
+      !this.registeringSockets.has(this.socket) && !this.authorizationPendingSockets.has(this.socket);
+  }
+
+  /** 新运行帧须等待连接级恢复、授权同步、封口和子任务对账全部完成。 */
+  public isRunDispatchReady(): boolean {
+    return this.isQueueDispatchReady();
+  }
+
+  /** 同步复制当前在线安装的占用判断快照；不包含可变的目录引用。 */
+  public captureOccupancyConnection(): OccupancyConnection | null {
+    if (!this.isOnline() || !this.socket || !this.nodeId) return null;
+    const socket = this.socket;
+    const contextInstall = this.contextInstalls.get(socket) ?? null;
+    const authorizedDirs = Object.freeze([...this.activeAuthorizedDirs]);
+    return Object.freeze({
+      identity: socket,
+      nodeId: this.nodeId,
+      installId: contextInstall ?? this.workerInstallId,
+      authorizedDirs,
+      authorizationGeneration: this.authorizationGeneration,
+      ready: !this.registeringSockets.has(socket) && !this.authorizationPendingSockets.has(socket) &&
+        this.reconcilingSocket !== socket,
+    });
+  }
+
+  /** 定期对账可重试未完成的上线对账，RPC 正在执行时共享原请求。 */
+  public retryWorkerReconcile(): void {
+    const socket = this.socket;
+    if (socket && this.isOnline() && this.reconcilingSocket === socket && this.activeReconcileSocket !== socket) {
+      void this.reconcileWorkerConnection(socket);
+    }
+  }
+
   public getActiveNodeId(): string | null {
+    if (this.socket && !this.online) return null;
     return this.nodeId;
+  }
+
+  /** 当前在线安装确认过的授权工作区身份；离线或换线后不沿用旧连接。 */
+  public getActiveAuthorizedDirs(): string[] {
+    if (!this.isOnline()) return [];
+    return [...this.activeAuthorizedDirs];
   }
 
   /** 当前连接态：online / reconnecting / offline */
@@ -598,6 +880,14 @@ export class WorkerHub {
     this.startWatchdog();
 
     app.get('/ws/worker', { websocket: true }, (socket, request) => {
+      if (this.maintenance && !this.maintenance.isAccepting()) {
+        try {
+          socket.close(1013, 'MAINTENANCE');
+        } catch {
+          // 忽略
+        }
+        return;
+      }
       const headerToken = String(request.headers['x-worker-token'] ?? '').trim();
       let authed =
         Boolean(this.expectedToken) &&
@@ -616,6 +906,7 @@ export class WorkerHub {
       }, 5000);
 
       socket.on('message', (raw) => {
+        const acceptedGeneration = this.maintenance?.currentGeneration() ?? 0;
         let msg: {
           type?: string;
           reqId?: string;
@@ -631,6 +922,14 @@ export class WorkerHub {
         }
 
         if (msg.type === 'worker.hello' && msg.payload) {
+          if (this.maintenance && !this.maintenance.isAccepting()) {
+            try {
+              socket.close(1013, 'MAINTENANCE');
+            } catch {
+              // 忽略
+            }
+            return;
+          }
           const bodyToken = String(msg.payload.token ?? '').trim();
           if (!authed) {
             authed =
@@ -644,7 +943,22 @@ export class WorkerHub {
             return;
           }
           clearTimeout(authTimer);
-          void this.handleWorkerHello(socket, msg.payload);
+          // e1032 成套升级：先拒绝旧协议，再登记/替换在线连接，旧连接不得覆盖当前连接或改动任何待办状态。
+          if (msg.payload.authorizationSync !== REQUIRED_AUTHORIZATION_SYNC) {
+            this.rejectOutdatedWorker(socket, msg.payload.authorizationSync);
+            return;
+          }
+          if (this.registeringSockets.has(socket) || this.socket === socket) return;
+          this.registeringSockets.set(socket, []);
+          this.trackWork(this.handleWorkerHello(socket, msg.payload).catch((err) => {
+            if (this.activeReconcileSocket === socket) this.activeReconcileSocket = null;
+            this.registeringSockets.delete(socket);
+            this.logger.warn(
+              { err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+              'Worker 上线登记失败'
+            );
+            socket.close(1011, 'Worker registration failed');
+          }));
           return;
         }
 
@@ -654,77 +968,161 @@ export class WorkerHub {
           return;
         }
 
-        if (msg.type === 'worker.heartbeat' && msg.payload) {
-          void this.handleWorkerHeartbeat(socket, msg.payload);
-          return;
-        }
-
-        if (msg.type === 'agent.activity' && msg.payload) {
-          this.handleAgentActivity(msg.payload);
-          return;
-        }
-
-        if (msg.type === 'code.stream' && msg.payload) {
-          void this.handleCodeStream(msg.payload);
-          return;
-        }
-
-        if (msg.type === 'code.approval.requested' && msg.payload) {
-          void this.handleApprovalRequested(msg.payload);
-          return;
-        }
-
-        if (msg.type === 'code.approval_ack' && msg.payload) {
-          void this.handleApprovalAck(msg.payload);
-          return;
-        }
-
-        if (msg.type === 'code.approval.withdrawn' && msg.payload) {
-          void this.handleApprovalWithdrawn(msg.payload);
-          return;
-        }
-
-        if (msg.type === 'code.queue_ack' && msg.payload) {
-          void this.handleQueueAck(msg.payload);
-          return;
-        }
-
-        if (msg.type === 'code.question.requested' && msg.payload) {
-          void this.handleQuestionRequested(msg.payload);
-          return;
-        }
-
-        if (msg.type === 'code.session_ref' && msg.payload) {
-          void this.handleSessionRef(msg.payload);
-          return;
-        }
-
-        if (msg.type === 'code.session_account' && msg.payload) {
-          void this.handleSessionAccount(msg.payload);
-          return;
-        }
-
+        if (this.socket !== socket) return;
         if (msg.type === 'rpc.response' && msg.reqId) {
           const pending = this.pendingRpcs.get(msg.reqId);
-          if (pending) {
+          if (pending?.socket === socket) {
             clearTimeout(pending.timer);
             this.pendingRpcs.delete(msg.reqId);
             if (msg.ok) {
               pending.resolve(msg.data);
             } else {
-              pending.reject(new Error(msg.error || 'Worker RPC failed'));
+              pending.reject(new WorkerRpcRejection(msg.error || 'Worker RPC failed', msg.data));
             }
           }
+          return;
+        }
+        if (!msg.type || !msg.payload) return;
+        const { type, payload } = msg;
+        const apply = (): Promise<void> => {
+          const task = (async () => {
+            if (this.socket !== socket) return;
+            if (this.maintenance && !this.maintenance.isGenerationCurrent(acceptedGeneration)) return;
+            try {
+              await this.handleWorkerPayload(socket, type, payload);
+            } catch (err) {
+              this.logger.warn({ type, err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+                'Worker 帧处理失败');
+            }
+          })();
+          this.trackWork(task);
+          return task;
+        };
+        const pending = this.registeringSockets.get(socket);
+        if (pending) {
+          if (pending.length >= MAX_HELLO_REPLAY_FRAMES) {
+            socket.close(1013, 'Worker registration replay overflow');
+          } else {
+            pending.push(apply);
+          }
+        } else {
+          void apply();
         }
       });
 
       socket.once('close', () => {
         clearTimeout(authTimer);
+        this.registeringSockets.delete(socket);
+        if (this.maintenance && !this.maintenance.isAccepting()) return;
+        // 被拒绝的旧协议 socket 从未注册，也不得触发断线宽限/离线或影响当前连接。
+        if (this.rejectedSockets.has(socket)) return;
         if (this.socket === socket || this.socket === null) {
           this.handleWorkerDisconnect('socket_closed');
         }
       });
     });
+  }
+
+  /** e1032：旧协议 Worker 返回清晰的成套升级错误并关闭该 socket，不注册、不覆盖当前在线连接。 */
+  private rejectOutdatedWorker(socket: WebSocket, authorizationSync: unknown): void {
+    this.rejectedSockets.add(socket);
+    this.logger.warn(
+      { authorizationSync: typeof authorizationSync === 'number' ? authorizationSync : null },
+      '拒绝旧协议 Worker，请先成套升级 Worker'
+    );
+    try {
+      if (socket.readyState === 1) {
+        socket.send(JSON.stringify({
+          type: 'worker.error',
+          payload: {
+            code: 'WORKER_UPGRADE_REQUIRED',
+            message: '请先成套升级 Worker（当前要求 authorizationSync: 3）',
+          },
+        }));
+      }
+    } catch {
+      // 忽略发送失败，仍须关闭该连接
+    }
+    try {
+      socket.close(4003, '请先成套升级 Worker');
+    } catch {
+      // 忽略关闭失败
+    }
+  }
+
+  private async handleWorkerPayload(socket: WebSocket, type: string, payload: Record<string, unknown>): Promise<void> {
+    switch (type) {
+      case 'worker.heartbeat': return this.handleWorkerHeartbeat(socket, payload);
+      case 'agent.activity': this.handleAgentActivity(payload); return;
+      case 'code.stream': return this.handleCodeStream(payload, socket);
+      case 'code.queue_ack': return this.handleQueueAck(payload, socket);
+      case 'code.context.delivery': return this.handleContextDelivery(payload, socket);
+      case 'code.queue_receipt_result': return this.handleQueueReceiptResult(payload, socket);
+      case 'code.abort_ack': return this.handleAbortAck(payload, socket);
+      case 'code.approval.requested': return this.handleApprovalRequested(payload, socket);
+      case 'code.approval_ack': return this.handleApprovalAck(payload, socket);
+      case 'code.approval.withdrawn': return this.handleApprovalWithdrawn(payload, socket);
+      case 'code.question.requested': return this.handleQuestionRequested(payload, socket);
+      case 'code.session_ref': return this.handleSessionRef(payload, socket);
+      case 'code.session_account': return this.handleSessionAccount(payload, socket);
+    }
+  }
+
+  /** 比较 WebSocket 对象便可识别登记后换线，最后复验与发送之间没有异步等待。 */
+  public captureCodeDispatchConnection(): CodeDispatchConnection | null {
+    if (!this.isOnline() || !this.socket || !this.nodeId || this.registeringSockets.has(this.socket) ||
+        this.authorizationPendingSockets.has(this.socket)) return null;
+    const contextInstall = this.contextInstalls.get(this.socket) ?? null;
+    return {
+      identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId,
+      installId: contextInstall ?? this.workerInstallId,
+      contextProtocol: contextInstall ? 1 : null,
+    };
+  }
+
+  public captureCodeControlConnection(): CodeDispatchConnection | null {
+    // online 只在节点归属提交后打开，重放期间可以下发同安装控制帧。
+    if (!this.isOnline() || !this.socket || !this.nodeId) return null;
+    const contextInstall = this.contextInstalls.get(this.socket) ?? null;
+    return {
+      identity: this.socket, nodeId: this.nodeId, receiptStoreId: this.receiptStoreId,
+      installId: contextInstall ?? this.workerInstallId,
+      contextProtocol: contextInstall ? 1 : null,
+    };
+  }
+
+  /**
+   * 复用捕获时的同一 socket 发送；先同步序列化帧，再同步核对同一连接快照。
+   * 运行帧额外复核运行就绪（含登记重放与授权待同步）；控制帧/收据探针沿用控制连接语义。
+   * 检查到 .send() 之间不得有 await，且 .send() 抛错不得被解释为未调用。
+   */
+  public sendToCapturedWorker(connection: CodeDispatchConnection, frame: CapturedWorkerFrame): boolean {
+    const encoded = JSON.stringify({ type: frame.type, payload: frame.payload });
+    const isRun = frame.type === 'code.run_turn';
+    const current = isRun ? this.captureCodeDispatchConnection() : this.captureCodeControlConnection();
+    const socket = connection.identity as WebSocket;
+    if (!current || !this.isOnline() || !this.socket || this.socket !== socket || socket.readyState !== 1 ||
+        current.identity !== socket || current.nodeId !== connection.nodeId ||
+        (current.installId ?? null) !== (connection.installId ?? null) ||
+        current.receiptStoreId !== connection.receiptStoreId ||
+        (current.contextProtocol ?? null) !== (connection.contextProtocol ?? null) ||
+        (isRun && !this.isRunDispatchReady())) return false;
+    // .send() 抛错无法证明帧未进入传输，交由调用方保持 unknown。
+    socket.send(encoded);
+    return true;
+  }
+
+  /** 规则只读 RPC 同样等待本次安装的授权目录同步完成。 */
+  public captureCodeContextConnection(): { identity: object; nodeId: string; installId: string | null } | null {
+    const connection = this.captureCodeDispatchConnection();
+    if (!connection || !this.socket) return null;
+    return { identity: connection.identity, nodeId: connection.nodeId, installId: this.contextInstalls.get(this.socket) ?? null };
+  }
+
+  /** 当前在线连接是否声明支持排除送达协议；旧 Worker 无此能力标记。 */
+  public supportsContextProtocol(): boolean {
+    const connection = this.captureCodeDispatchConnection();
+    return Boolean(connection && this.socket && this.contextInstalls.has(this.socket));
   }
 
   /** 向在线本地 Worker 发送单向控制命令 */
@@ -744,9 +1142,10 @@ export class WorkerHub {
   public callWorkerRpc<T = unknown>(
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = RPC_TIMEOUT_MS
+    timeoutMs = RPC_TIMEOUT_MS,
+    expectedConnection?: object,
   ): Promise<T> {
-    if (!this.isOnline() || !this.socket) {
+    if (!this.isOnline() || !this.socket || (expectedConnection && expectedConnection !== this.socket)) {
       return Promise.reject(
         new AppError({
           statusCode: 409,
@@ -756,6 +1155,7 @@ export class WorkerHub {
         })
       );
     }
+    const socket = this.socket;
     const reqId = `rpc-${++this.rpcSeq}`;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -771,11 +1171,18 @@ export class WorkerHub {
       }, timeoutMs);
 
       this.pendingRpcs.set(reqId, {
+        socket,
         resolve: (v) => resolve(v as T),
         reject,
         timer,
       });
-      this.socket!.send(JSON.stringify({ type: 'rpc.request', reqId, method, params }));
+      try {
+        socket.send(JSON.stringify({ type: 'rpc.request', reqId, method, params }));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(reqId);
+        reject(error);
+      }
     });
   }
 
@@ -783,6 +1190,10 @@ export class WorkerHub {
   public close(): void {
     this.closed = true;
     this.clearReconnectTimer();
+    if (this.revocationRetryTimer) {
+      clearTimeout(this.revocationRetryTimer);
+      this.revocationRetryTimer = null;
+    }
     this.reconnectDeadlineAt = null;
     this.connectionState = 'offline';
     if (this.watchdogTimer) {
@@ -821,10 +1232,17 @@ export class WorkerHub {
 
   private async handleWorkerHello(
     socket: WebSocket,
-    payload: Record<string, unknown>
+    payload: Record<string, unknown> & Partial<Record<keyof WorkerRegisterPayload, unknown>>
   ): Promise<void> {
     if (this.closed) return;
-    // 若存在旧连接，先和平关闭避免双连接并存
+    // 握手阶段只收重放帧。安装与账本登记提交前，不对外发布新连接。
+    this.reconcilingSocket = socket;
+    this.activeReconcileSocket = socket;
+    this.online = false;
+    this.clearReconnectTimer();
+    this.connectionState = 'offline';
+    this.rejectPendingRpcs('worker_replaced');
+    this.receiptStoreId = null;
     if (this.socket && this.socket !== socket && this.socket.readyState === 1) {
       const prev = this.socket;
       this.socket = socket;
@@ -853,12 +1271,14 @@ export class WorkerHub {
             LIMIT 1`
         : `SELECT id, agents_status FROM worker_nodes
             WHERE node_key = $1
-            ORDER BY (install_id IS NULL) DESC, last_seen_at DESC NULLS LAST
+              AND install_id IS NULL
+            ORDER BY last_seen_at DESC NULLS LAST
             LIMIT 1`,
       installId ? [installId, nodeKey] : [nodeKey]
     );
+    if (this.closed || this.socket !== socket || socket.readyState !== 1) return;
     const previousAgents =
-      this.lastAgentsStatus ??
+      (previousRows[0]?.id === this.nodeId ? this.lastAgentsStatus : null) ??
       (previousRows[0]?.agents_status
         ? buildDefaultAgentsStatus(previousRows[0].agents_status)
         : null);
@@ -871,125 +1291,82 @@ export class WorkerHub {
       previousAgents
     );
 
-    this.nodeKey = nodeKey;
-    this.online = true;
-    this.connectionState = 'online';
-    this.clearReconnectTimer();
-    this.lastHeartbeatAt = Date.now();
-    this.lastAgentsStatus = agents;
-
     // M1 S11：按 installId 识别安装；旧 Worker 无 installId 时兼容认领/复用同一 node_key 行。
-    const nodeId = await this.dbContext.withTransaction(async (tx) => {
-      let targetId: string | null = null;
-      if (installId) {
-        const byInstall = await tx.query<{ id: string }>(
-          `SELECT id FROM worker_nodes WHERE install_id = $1 LIMIT 1`,
-          [installId]
+    const registered = await this.dbContext.withTransaction(async (tx) => {
+      type Registration = { id: string; install_id: string | null };
+      const agentStatus = JSON.stringify(agents);
+      const [target] = await tx.query<Registration>(
+        `SELECT id,install_id FROM worker_nodes WHERE install_id=$2 OR (node_key=$1 AND install_id IS NULL)
+          ORDER BY (install_id IS NOT NULL) DESC, last_seen_at DESC NULLS LAST LIMIT 1`, [nodeKey, installId]
+      );
+      if (target) {
+        const [claimed] = await tx.query<Registration>(
+          `UPDATE worker_nodes SET install_id=$2,hostname=$3,platform=$4,online=TRUE,
+              agents_status=$5::jsonb || jsonb_build_object(
+                '${PROJECT_REVOCATIONS_KEY}', COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+                '${WORKTREE_CLEANUPS_KEY}', COALESCE(agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+              last_seen_at=NOW(),updated_at=NOW()
+            WHERE id=$1 AND (install_id=$2 OR install_id IS NULL) RETURNING id,install_id`,
+          [target.id, installId, hostname, platform, agentStatus]
         );
-        targetId = byInstall[0]?.id ?? null;
-        if (!targetId) {
-          const legacy = await tx.query<{ id: string }>(
-            `SELECT id FROM worker_nodes
-              WHERE node_key = $1 AND install_id IS NULL
-              ORDER BY last_seen_at DESC NULLS LAST
-              LIMIT 1`,
-            [nodeKey]
-          );
-          targetId = legacy[0]?.id ?? null;
-        }
-      } else {
-        const sameKey = await tx.query<{ id: string }>(
-          `SELECT id FROM worker_nodes
-            WHERE node_key = $1
-            ORDER BY (install_id IS NULL) DESC, last_seen_at DESC NULLS LAST
-            LIMIT 1`,
-          [nodeKey]
-        );
-        targetId = sameKey[0]?.id ?? null;
+        if (claimed) return claimed;
       }
 
-      if (targetId) {
-        await tx.query(
-          `UPDATE worker_nodes
-              SET install_id = COALESCE(install_id, $2),
-                  hostname = $3,
-                  platform = $4,
-                  online = TRUE,
-                  agents_status = $5::jsonb,
-                  last_seen_at = NOW(),
-                  updated_at = NOW()
-            WHERE id = $1`,
-          [targetId, installId, hostname, platform, JSON.stringify(agents)]
-        );
-        return targetId;
-      }
-
-      const inserted = await tx.query<{ id: string }>(
+      // 旧行被另一安装认领时，按认证安装键独立建立或重用自己的节点。
+      const inserted = await tx.query<Registration>(
         `INSERT INTO worker_nodes
            (node_key, install_id, hostname, platform, online, agents_status, last_seen_at, updated_at)
          VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, NOW(), NOW())
-         RETURNING id`,
-        [nodeKey, installId, hostname, platform, JSON.stringify(agents)]
+         ON CONFLICT (install_id) WHERE install_id IS NOT NULL DO UPDATE
+           SET hostname=EXCLUDED.hostname, platform=EXCLUDED.platform, online=TRUE,
+               agents_status=EXCLUDED.agents_status || jsonb_build_object(
+                 '${PROJECT_REVOCATIONS_KEY}', COALESCE(worker_nodes.agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+                 '${WORKTREE_CLEANUPS_KEY}', COALESCE(worker_nodes.agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+               last_seen_at=NOW(), updated_at=NOW()
+         RETURNING id, install_id`,
+        [nodeKey, installId, hostname, platform, agentStatus]
       );
-      return inserted[0].id;
+      return inserted[0];
     });
-    this.agentActivities.clear();
-    this.nodeId = nodeId;
-
     // 写库后复核 socket 仍为当前活跃连接，防止握手瞬间断连误报在线
     if (this.closed || this.socket !== socket || socket.readyState !== 1) {
       return;
     }
+    if (registered.install_id !== installId) throw new Error('Worker 安装登记归属已变更');
+    const nodeId = registered.id;
+    this.agentActivities.clear();
+    this.nodeId = nodeId;
+    this.workerInstallId = installId;
+    // hello 中的授权目录代表该安装当前持有的工作区身份；随后 sync_dirs 响应会继续更新。
+    this.activeAuthorizedDirs = Array.isArray(payload.authorizedDirs)
+      ? payload.authorizedDirs.filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000)
+      : [];
+    this.authorizationGeneration += 1;
+    if (payload.contextProtocol === 1 && installId) this.contextInstalls.set(socket, installId);
+    this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
+      UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
+    if (payload.authorizationSync === 1 || payload.authorizationSync === 2 || payload.authorizationSync === 3) this.authorizationSyncSockets.add(socket);
+    if (payload.authorizationSync === 3) this.preciseAuthorizationSockets.add(socket);
+    this.authorizationPendingSockets.add(socket);
+    this.nodeKey = nodeKey;
+    this.lastHeartbeatAt = Date.now();
+    this.lastAgentsStatus = agents;
+    this.connectionState = 'online';
+    this.online = true;
 
-    // 同步云端已落库的离线授权目录至本机 PathGuard（与本机初始白名单取并集，避免离线新增目录派活被拒）
-    const dbProjRows = await this.dbContext.query<{ abs_path: string }>(
-      `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1
-       UNION
-       SELECT s.worktree_path AS abs_path
-         FROM code_sessions s
-         JOIN authorized_projects p ON p.id = s.project_id
-        WHERE p.worker_node_id = $1
-          AND s.worktree_path IS NOT NULL
-          AND s.worktree_status NOT IN ('removed', 'failed')`,
-      [this.nodeId]
-    );
-    if (dbProjRows.length > 0 && this.socket === socket && socket.readyState === 1) {
-      const workerInitDirs = Array.isArray(payload.authorizedDirs)
-        ? payload.authorizedDirs.filter((d): d is string => typeof d === 'string')
-        : [];
-      const mergedDirs = Array.from(
-        new Set([...workerInitDirs, ...dbProjRows.map((r) => r.abs_path)])
-      );
-      void this.callWorkerRpc('projects.sync_dirs', {
-        authorizedDirs: mergedDirs,
-      }).catch(() => undefined);
+    // hello 登记完成前的帧按到达顺序处理。后续恢复前先吸收原轮证据。
+    const replay = this.registeringSockets.get(socket);
+    if (replay) {
+      // 持续释放已处理的条目，缓冲上限只计算尚未落账的帧。
+      while (replay.length) await replay.shift()!();
+      if (this.socket !== socket || socket.readyState !== 1) return;
     }
-
-    // M1 S3：宽限已超时的会话在 Worker 重连后取消，避免“Hub 已标中断、Worker 还在跑”。
-    if (this.nodeId && this.socket === socket && socket.readyState === 1) {
-      const staleRows = await this.dbContext.query<{ id: string }>(
-        `SELECT s.id
-           FROM code_sessions s
-           JOIN authorized_projects p ON p.id = s.project_id
-          WHERE p.worker_node_id = $1
-            AND s.status = 'interrupted_offline'
-          ORDER BY s.updated_at DESC
-          LIMIT 50`,
-        [this.nodeId]
-      );
-      for (const row of staleRows) {
-        try {
-          this.sendToWorker('code.abort_session', { sessionId: row.id });
-        } catch {
-          // 刚重连瞬间再次掉线时忽略，下一次重连继续对账
-        }
-      }
-    }
+    await this.reconcileLegacyDispatches(socket, nodeId);
 
     // R1：Worker 报告旧进程停止失败的会话 → 阻断恢复，直到进程确认退出
     const blockedSessions = Array.isArray(payload.blockedSessions)
       ? payload.blockedSessions
-          .filter((item): item is string => typeof item === 'string')
+          .filter((item): item is string => typeof item === 'string' && UUID_PATTERN.test(item))
           .slice(0, 50)
       : [];
     if (
@@ -998,21 +1375,24 @@ export class WorkerHub {
       this.socket === socket &&
       socket.readyState === 1
     ) {
-      await this.dbContext
-        .query(
-          `UPDATE code_sessions s
+      for (const sessionId of new Set(blockedSessions)) {
+        await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
+          const slot = await this.lockDispatchSession(tx, sessionId, socket);
+          if (!slot || slot.recovery_status === 'reset_required') return;
+          await tx.query(`UPDATE code_sessions
               SET recovery_status = 'recovery_blocked',
                   recovery_error = '上次遗留的外部助手进程尚未确认退出',
                   recovery_checked_at = NOW(), updated_at = NOW()
-             FROM authorized_projects p
-            WHERE p.id = s.project_id
-              AND p.worker_node_id = $2
-              AND s.id = ANY($1::uuid[])
-              AND s.recovery_status <> 'reset_required'`,
-          [blockedSessions, this.nodeId]
-        )
-        .catch(() => undefined);
+            WHERE id = $1`, [sessionId]);
+        }));
+      }
     }
+    if (this.socket !== socket || socket.readyState !== 1) return;
+
+    // 结束入站重放，授权检查仍阻挡派发。旧中止证据可在对账期间继续入库。
+    if (replay) while (replay.length) await replay.shift()!();
+    this.registeringSockets.delete(socket);
+    if (this.socket !== socket || socket.readyState !== 1) return;
 
     // 仅向主人三端推送主机上线状态，绝不推送给普通家人
     this.clientHub.broadcastToRole('owner', 'worker.status', {
@@ -1025,14 +1405,534 @@ export class WorkerHub {
       agents,
       lastSeenAt: new Date().toISOString(),
     });
+    await this.reconcileWorkerConnection(socket);
+  }
 
-    // B2-5：Worker 重连后补派离线期间积压的队首
-    void this.hooks.onWorkerOnline?.().catch((err) => {
+  /** 新协议将 Git 准备和目录授权分为两步。 */
+  public supportsWorktreePreparation(identity: object): boolean {
+    return this.preciseAuthorizationSockets.has(identity as WebSocket);
+  }
+
+  /** 新增项目只授予目标目录，安装正在重连时也可使用已登记的控制连接。 */
+  public async grantProjectDirectory(nodeId: string, absPath: string): Promise<void> {
+    const connection = this.captureCodeControlConnection();
+    if (!connection || connection.nodeId !== nodeId) return;
+    try {
+      const added = await this.callWorkerRpc<{ authorizedDirs?: string[] }>('projects.add_dir', { absPath }, PROJECT_CONTROL_TIMEOUT_MS);
+      if (Array.isArray(added?.authorizedDirs) && this.captureCodeControlConnection()?.identity === connection.identity) {
+        this.activeAuthorizedDirs = added.authorizedDirs
+          .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
+        this.authorizationGeneration += 1;
+      }
+    } catch (error) {
+      // 授权已落库，换线后让对应安装同步权威目录。
+      this.logger.warn({ nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '工作区目录同步待补偿');
+      if (this.captureCodeControlConnection()?.identity === connection.identity) {
+        (connection.identity as WebSocket).close(1012, 'Worker project authorization will be retried');
+      }
+    }
+  }
+
+  /**
+   * R8-ENG-6：隔离清理与全量授权快照（projects.sync_dirs / projects.revoke）共享安装级授权版本。
+   * 仅在当前控制连接匹配时推进代际并返回新版本；旧版本快照/撤权回包不得再作为现行证明。
+   */
+  public beginAuthorizationDirectoryChange(nodeId: string): number | undefined {
+    const connection = this.captureCodeControlConnection();
+    if (!connection || connection.nodeId !== nodeId) return undefined;
+    this.authorizationGeneration += 1;
+    return this.authorizationGeneration;
+  }
+
+  /** 清理 RPC 回包后按同一连接更新权威目录并推进代际；过期连接回包不得覆写。 */
+  public completeAuthorizationDirectoryChange(
+    nodeId: string,
+    expected: { identity: object; installId?: string | null } | null,
+    authorizedDirs?: unknown,
+  ): void {
+    const current = this.captureCodeControlConnection();
+    if (!expected || !current || current.nodeId !== nodeId || current.identity !== expected.identity ||
+        (current.installId ?? null) !== (expected.installId ?? null)) return;
+    if (Array.isArray(authorizedDirs)) {
+      this.activeAuthorizedDirs = authorizedDirs
+        .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
+    }
+    this.authorizationGeneration += 1;
+  }
+
+  /** R8-ENG-4：重连或周期补偿时重放持久化的隔离目录清理意图。 */
+  public async replayWorktreeCleanups(nodeId = this.nodeId): Promise<void> {
+    if (!nodeId) return;
+    await replayWorktreeCleanupIntents({ db: this.dbContext, workerHub: this, nodeId });
+  }
+
+  private sendRevokedSessionStops(socket: WebSocket, revocations: CodeProjectRevocation[]): void {
+    for (const { stops } of revocations) {
+      for (const stop of stops) {
+        if (this.socket !== socket || !this.isOnline()) return;
+        if (stop.needsAck) this.sendToWorker('code.abort_session', {
+          sessionId: stop.sessionId, stopEpoch: stop.stopEpoch, ...(stop.runId ? { runId: stop.runId } : {}),
+        });
+      }
+    }
+  }
+
+  /** 调用方持有安装授权入口。确认丢失时保留安装待办，由该安装上线补发。 */
+  public async reconcileProjectRevocation(nodeId: string, projectId: string): Promise<boolean> {
+    const connection = this.captureCodeControlConnection();
+    const [revocation] = await readProjectRevocationBatch(this.dbContext, nodeId, projectId);
+    if (!revocation) return true;
+    if (!connection || connection.nodeId !== nodeId || this.captureCodeControlConnection()?.identity !== connection.identity) return false;
+    const socket = connection.identity as WebSocket;
+    const installId = connection.installId ?? null;
+    if (!this.preciseAuthorizationSockets.has(socket)) {
+      if (revocation.directoriesApplied) {
+        await this.reconcileLegacyProjectRevocations(nodeId, socket, [revocation]);
+        return !await findProjectRevocationNode(this.dbContext, projectId);
+      }
+      // 旧 Worker 只认识整份白名单，换线后在派发门内同步，并继续等准确的停止证据。
+      this.sendRevokedSessionStops(socket, [revocation]);
+      socket.close(1012, 'Worker project authorization changed');
+      return false;
+    }
+    const directories = await this.codeAuthorizedDirectories(nodeId);
+    if (!this.isCurrentAuthorizationSocket(socket, nodeId, installId)) return false;
+    // 阶段一：只在当前 socket、同安装且授权代际匹配时接受目录收紧证明并落盘；绝不在收到证明前标真。
+    const outcome = await this.applyProjectRevocation(nodeId, socket, revocation, directories);
+    if (outcome.completed) return true;
+    if (!outcome.directoriesApplied) {
+      // 未取得目录收紧证明前不得开放派发；交给授权对账重新证明（快照失败按 R8-ENG-3 关闭当前连接）。
+      if (this.captureCodeControlConnection()?.identity === socket) this.scheduleAuthorizationReconcile(socket);
+      return false;
+    }
+    // 阶段二：目录已收紧，有限窗口内等未确认停止的精确 stopEpoch ACK；超时仍保留待办并限速重放，不挡其他项目。
+    if (await this.waitForRevocationStops(nodeId, projectId, socket, PROJECT_CONTROL_TIMEOUT_MS)) return true;
+    this.scheduleProjectRevocationReplay();
+    return false;
+  }
+
+  private scheduleAuthorizationReconcile(socket: WebSocket): void {
+    this.authorizationPendingSockets.add(socket);
+    this.authorizationGeneration += 1;
+    this.reconcilingSocket = socket;
+    setImmediate(() => this.retryWorkerReconcile());
+  }
+
+  /** 未结清撤权停止的限速重放；不阻塞其他项目派发，也不删除任何未确认目标。 */
+  private scheduleProjectRevocationReplay(): void {
+    if (this.closed || this.revocationRetryTimer) return;
+    this.revocationRetryTimer = setTimeout(() => {
+      this.revocationRetryTimer = null;
+      if (this.closed) return;
+      void this.retryProjectRevocations().catch((error: unknown) => {
+        this.logger.warn(
+          { errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+          '撤权停止限速重放失败'
+        );
+      });
+    }, PROJECT_REVOCATION_RETRY_MS);
+    this.revocationRetryTimer.unref?.();
+  }
+
+  /** 在线周期补偿持久化确认失败，仍按当前安装串行处理。 */
+  public async retryProjectRevocations(): Promise<void> {
+    const connection = this.captureCodeControlConnection();
+    if (!connection) return;
+    // R8-ENG-4：周期补偿同时重放持久化的隔离目录清理意图；失败不影响撤权重放。
+    await this.replayWorktreeCleanups(connection.nodeId).catch((error: unknown) => {
       this.logger.warn(
-        { err: err instanceof Error ? err.message : String(err) },
-        'Worker 上线补派队列失败'
+        { errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+        '隔离目录清理意图重放失败'
       );
     });
+    if (!(await readProjectRevocationBatch(this.dbContext, connection.nodeId)).length) return;
+    await withCodeNodeAuthorization(this.dbContext, connection.nodeId, async () => {
+      if (this.captureCodeControlConnection()?.identity !== connection.identity) return;
+      const socket = connection.identity as WebSocket;
+      const installId = connection.installId ?? null;
+      const pending = await readProjectRevocationBatch(this.dbContext, connection.nodeId);
+      if (!pending.length || this.captureCodeControlConnection()?.identity !== socket) return;
+      // 旧协议兜底：目录未同步时需要完整授权对账；已同步则补发停止并落盘目录证明。
+      if (!this.preciseAuthorizationSockets.has(socket)) {
+        if (pending.some(({ directoriesApplied }) => !directoriesApplied)) this.scheduleAuthorizationReconcile(socket);
+        else await this.reconcileLegacyProjectRevocations(connection.nodeId, socket, pending);
+        return;
+      }
+      const dirs = await this.codeAuthorizedDirectories(connection.nodeId);
+      if (!this.isCurrentAuthorizationSocket(socket, connection.nodeId, installId)) return;
+      await this.replayProjectRevocations(connection.nodeId, socket, dirs, PROJECT_REPLAY_TIMEOUT_MS);
+      if (!this.isCurrentAuthorizationSocket(socket, connection.nodeId, installId)) return;
+      const remaining = await readProjectRevocationBatch(this.dbContext, connection.nodeId);
+      if (!remaining.length) return;
+      if (remaining.some(({ directoriesApplied }) => !directoriesApplied)) {
+        // 仍未取得目录收紧证明：进入授权对账取得证明；失败按 R8-ENG-3 关闭当前连接。
+        this.scheduleAuthorizationReconcile(socket);
+        return;
+      }
+      // 游标已推进：固定间隔轮转剩余待办，覆盖全部未确认停止。
+      this.scheduleProjectRevocationReplay();
+    });
+  }
+
+  /** 当前连接仍是同一 socket，节点归属与安装身份一致。 */
+  private isCurrentAuthorizationSocket(socket: WebSocket, nodeId: string, installId: string | null): boolean {
+    if (this.closed || this.socket !== socket || this.nodeId !== nodeId ||
+        (this.workerInstallId ?? null) !== installId) return false;
+    const current = this.captureCodeControlConnection();
+    return Boolean(current && current.identity === socket && current.nodeId === nodeId &&
+      (current.installId ?? null) === installId);
+  }
+
+  /** 授权证明还必须属于同一授权代际，避免并发授权变更前的旧快照被当作现行证明。 */
+  private sameAuthorizationConnection(
+    socket: WebSocket, nodeId: string, expected: { installId: string | null; generation: number },
+  ): boolean {
+    return this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) &&
+      this.authorizationGeneration === expected.generation;
+  }
+
+  /**
+   * 撤权两阶段执行的一步：调用 Worker 收紧目录并收集已完成停止。
+   * 仅在当前 socket、同安装且授权代际匹配时接受目录收紧证明；RPC 超时/未确认/无证明时推进探测游标，
+   * 保留全部未确认停止目标，返回结果不抛错，由调用方决定是否继续对账。
+   */
+  private async applyProjectRevocation(
+    nodeId: string, socket: WebSocket, revocation: CodeProjectRevocation, authorizedDirs: string[], timeout = PROJECT_CONTROL_TIMEOUT_MS,
+  ): Promise<{ directoriesApplied: boolean; completed: boolean }> {
+    const { projectId, stops } = revocation;
+    const probeAfter = stops.at(-1)?.sessionId;
+    const connection = this.captureCodeControlConnection();
+    if (!connection || connection.identity !== socket || connection.nodeId !== nodeId) {
+      return { directoriesApplied: false, completed: false };
+    }
+    const expected = { installId: connection.installId ?? null, generation: this.authorizationGeneration };
+    type RevocationResponse = { projectId?: string; authorizationApplied?: boolean; directoriesApplied?: boolean;
+      stoppedSessionIds?: string[]; authorizedDirs?: string[]; stale?: boolean };
+    let synced: RevocationResponse | undefined;
+    try {
+      synced = await this.callWorkerRpc<RevocationResponse>('projects.revoke', {
+        projectId, authorizedDirs, stops, authorizationVersion: expected.generation,
+      }, timeout);
+    } catch (error) {
+      this.logger.warn(
+        { nodeId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+        '撤权目录收紧 RPC 失败，保留待办并推进探测游标'
+      );
+      // R8-ENG-5：超时也必须推进持久探测游标以覆盖后续目标；绝不删除或确认任何停止目标。
+      if (this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) && probeAfter) {
+        await recordProjectRevocationProbe(this.dbContext, nodeId, projectId, probeAfter);
+      }
+      return { directoriesApplied: false, completed: false };
+    }
+    // 旧连接/过期授权代际的迟到回包不得作为目录收紧证明或更新在线授权目录。
+    if (!this.sameAuthorizationConnection(socket, nodeId, expected)) {
+      if (this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) && probeAfter) {
+        await recordProjectRevocationProbe(this.dbContext, nodeId, projectId, probeAfter);
+      }
+      return { directoriesApplied: false, completed: false };
+    }
+    const confirmed = synced?.stoppedSessionIds;
+    // Worker 判定授权版本过期：旧目录清单不得作为目录收紧证明，保留待办等新代际对账。
+    if (synced?.stale === true) {
+      if (this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) && probeAfter) {
+        await recordProjectRevocationProbe(this.dbContext, nodeId, projectId, probeAfter);
+      }
+      return { directoriesApplied: false, completed: false };
+    }
+    const proofValid = synced?.projectId === projectId && synced?.authorizationApplied === true &&
+      Array.isArray(confirmed) && new Set(confirmed).size === confirmed.length &&
+      confirmed.every((id) => stops.some(({ sessionId }) => sessionId === id));
+    if (!proofValid) {
+      // 未收到有效目录收紧证明：不把 directoriesApplied 标真，游标照常推进覆盖后续批次。
+      if (probeAfter) await recordProjectRevocationProbe(this.dbContext, nodeId, projectId, probeAfter);
+      return { directoriesApplied: false, completed: false };
+    }
+    if (Array.isArray(synced?.authorizedDirs)) {
+      this.activeAuthorizedDirs = synced.authorizedDirs
+        .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
+      this.authorizationGeneration += 1;
+    }
+    await advanceProjectRevocation(this.dbContext, nodeId, projectId, confirmed.map((sessionId) => ({
+      sessionId, stopEpoch: stops.find((stop) => stop.sessionId === sessionId)!.stopEpoch,
+    })), true, probeAfter);
+    return { directoriesApplied: true, completed: !await findProjectRevocationNode(this.dbContext, projectId) };
+  }
+
+  /**
+   * R8-ENG-5：按持久游标逐批轮转待撤权项目（每批 ≤4 项目 × ≤16 停止目标）。
+   * 单批超时/未全确认时游标已推进并限速下一轮，保证后续目标被覆盖；目录证明未齐时最多转两轮避免紧循环。
+   */
+  private async replayProjectRevocations(
+    nodeId: string, socket: WebSocket, authorizedDirs: string[], timeout: number,
+  ): Promise<void> {
+    const current = () => this.captureCodeControlConnection()?.identity === socket && this.nodeId === nodeId;
+    for (let round = 0; round < PROJECT_REVOCATION_MAX_ROUNDS; round += 1) {
+      if (!current()) return;
+      const batch = await readProjectRevocationBatch(this.dbContext, nodeId);
+      if (!batch.length) return;
+      for (const revocation of batch) {
+        if (!current()) return;
+        await this.applyProjectRevocation(nodeId, socket, revocation, authorizedDirs, timeout);
+      }
+      if (!current()) return;
+      const remaining = await readProjectRevocationBatch(this.dbContext, nodeId);
+      if (!remaining.length) return;
+      // 只在仍有目录收紧证明缺失时继续本轮轮转；仅剩停止确认的交给限速重放重放下一批目标。
+      if (!remaining.some(({ directoriesApplied }) => !directoriesApplied)) return;
+    }
+  }
+
+  /** 快照同步成功即证明当前连接已按权威目录收紧：为尚未标真的撤权落盘证明，保留全部未确认停止。 */
+  private async markRevocationDirectoriesApplied(
+    nodeId: string, socket: WebSocket, installId: string | null, pending: CodeProjectRevocation[],
+  ): Promise<boolean> {
+    for (const revocation of pending) {
+      if (revocation.directoriesApplied) continue;
+      if (!this.isCurrentAuthorizationSocket(socket, nodeId, installId)) return false;
+      await advanceProjectRevocation(this.dbContext, nodeId, revocation.projectId, [], true);
+    }
+    return this.isCurrentAuthorizationSocket(socket, nodeId, installId);
+  }
+
+  /** 目录收紧已证明后，在有限窗口内等待未确认停止的精确 ACK；连接变化立即停止等待。 */
+  private async waitForRevocationStops(
+    nodeId: string, projectId: string, socket: WebSocket, timeoutMs: number,
+  ): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (!await findProjectRevocationNode(this.dbContext, projectId)) return true;
+      if (this.closed || this.captureCodeControlConnection()?.identity !== socket || Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  private async reconcileLegacyProjectRevocations(nodeId: string, socket: WebSocket, pending: CodeProjectRevocation[]): Promise<void> {
+    for (const revocation of pending) {
+      if (this.captureCodeControlConnection()?.identity !== socket) return;
+      this.sendRevokedSessionStops(socket, [revocation]);
+      await advanceProjectRevocation(this.dbContext, nodeId, revocation.projectId, [], true, revocation.stops.at(-1)?.sessionId);
+    }
+  }
+
+  private async codeAuthorizedDirectories(nodeId: string): Promise<string[]> {
+    const dirs = await this.dbContext.query<{ abs_path: string }>(
+      `SELECT abs_path FROM authorized_projects WHERE worker_node_id = $1
+       UNION
+       SELECT s.worktree_path FROM code_sessions s JOIN authorized_projects p ON p.id=s.project_id
+        WHERE p.worker_node_id=$1 AND s.worktree_path IS NOT NULL AND s.worktree_status NOT IN ('removed', 'failed')`, [nodeId]
+    );
+    return dirs.map(({ abs_path }) => abs_path);
+  }
+
+  /**
+   * 重连时在安装授权入口内替换受 Hub 管理的目录和权限。在线变更走精确目标。
+   * 返回 ok 才开放派发；retry 表示同一连接授权代际已变化需重取；stale 表示连接已过期；
+   * 快照 RPC 抛错或校验失败直接抛出，由调用方按 R8-ENG-3 关闭当前 socket。
+   */
+  private async syncCodeAuthorization(nodeId: string, socket: WebSocket): Promise<'ok' | 'retry' | 'stale'> {
+    const connection = this.captureCodeControlConnection();
+    if (!connection || connection.identity !== socket || connection.nodeId !== nodeId) return 'stale';
+    const installId = connection.installId ?? null;
+    const current = () => this.isCurrentAuthorizationSocket(socket, nodeId, installId);
+    if (!current()) return 'stale';
+    await retryCodeDispatchStops(this.dbContext, this);
+    const dirs = await this.codeAuthorizedDirectories(nodeId);
+    const precise = this.preciseAuthorizationSockets.has(socket);
+    if (precise) {
+      // 阶段一：重放撤权目录收紧（Worker 收到后先确认目录收紧，再独立推进会话停止）。
+      await this.replayProjectRevocations(nodeId, socket, dirs, PROJECT_REPLAY_TIMEOUT_MS);
+      if (!current()) return 'stale';
+    }
+    const permissions = await resolveEffectivePermissions(this.dbContext, { nodeId });
+    if (!current()) return 'stale';
+    // 旧 Worker 按原有设置帧顺序收紧。现行 Worker 还确认整个权限快照。
+    const modern = this.authorizationSyncSockets.has(socket);
+    if (!modern) {
+      for (const [sessionId, permissionMode] of permissions) {
+        this.sendToWorker('code.session_settings', { sessionId, permissionMode });
+      }
+    }
+    const snapshot = {
+      authorizedDirs: dirs,
+      sessionPermissions: Object.fromEntries(permissions),
+      registrationComplete: true,
+    };
+    type AuthorizationResponse = { authorizedDirs?: string[]; authorizationApplied?: boolean; stale?: boolean };
+    const pendingRevocations = await readProjectRevocationBatch(this.dbContext, nodeId);
+    const expected = { installId, generation: this.authorizationGeneration };
+    if (!this.sameAuthorizationConnection(socket, nodeId, expected)) return current() ? 'retry' : 'stale';
+    // R8-ENG-6：全量快照携带安装级授权版本，Worker 拒绝低于已应用版本的迟到旧快照。
+    const snapshotParams = { ...snapshot, authorizationVersion: expected.generation };
+    const synced = pendingRevocations.length
+      ? await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshotParams, PROJECT_CONTROL_TIMEOUT_MS)
+      : await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshotParams);
+    // R8-ENG-3：只把当前 socket、同安装、同授权代际的响应当作证明；旧连接/过期代际的迟到结果直接作废。
+    if (!this.sameAuthorizationConnection(socket, nodeId, expected)) {
+      return current() ? 'retry' : 'stale';
+    }
+    // Worker 判定旧版本快照已过期：按当前代际重取，不误判为同步失败关闭连接。
+    if (synced?.stale === true) return current() ? 'retry' : 'stale';
+    const snapshotValid = modern
+      ? synced?.authorizationApplied === true && Array.isArray(synced?.authorizedDirs)
+      : !precise || pendingRevocations.length === 0 || Array.isArray(synced?.authorizedDirs);
+    if (!snapshotValid) {
+      // 校验失败必须关闭当前 socket（调用方处理），确保 /read 等 RPC 不能继续使用旧目录名单。
+      throw new Error(modern ? 'Worker 未确认权限同步' : '旧 Worker 未确认授权目录');
+    }
+    if (Array.isArray(synced?.authorizedDirs)) {
+      this.activeAuthorizedDirs = synced.authorizedDirs
+        .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
+      this.authorizationGeneration += 1;
+    }
+    if (!precise) {
+      await this.reconcileLegacyProjectRevocations(nodeId, socket, pendingRevocations);
+      return current() ? 'ok' : 'stale';
+    }
+    if (pendingRevocations.length) {
+      // 快照已在当前连接上证明目录收紧：为尚未标真的撤权落盘 directoriesApplied，未确认停止保持原样。
+      const marked = await this.markRevocationDirectoriesApplied(nodeId, socket, installId, pendingRevocations);
+      if (!marked) return current() ? 'retry' : 'stale';
+    }
+    const remaining = await readProjectRevocationBatch(this.dbContext, nodeId);
+    if (remaining.some(({ directoriesApplied }) => !directoriesApplied)) {
+      // 仍有撤权未获得本连接上的目录收紧证明：不得开放派发，立即按同一连接重试。
+      return current() ? 'retry' : 'stale';
+    }
+    if (remaining.length) this.scheduleProjectRevocationReplay();
+    return current() ? 'ok' : 'stale';
+  }
+
+  /** 升级后只承接可核对的历史活跃快照，无主会话以中断收口。 */
+  private async reconcileLegacyDispatches(socket: WebSocket, nodeId: string): Promise<void> {
+    const historical = await this.dbContext.query<{ id: string }>(
+      `SELECT s.id FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
+        WHERE p.worker_node_id = $1 AND s.archived_at IS NULL AND s.active_dispatch_client_msg_id IS NULL
+          AND s.status IN ('running', 'waiting_approval', 'waiting_question')`, [nodeId]
+    );
+    for (const { id } of historical) {
+      const attention = await withCodeSessionDispatch(this.dbContext, id, () => this.dbContext.withTransaction(async (tx) => {
+        const slot = await this.lockDispatchSession(tx, id, socket);
+        if (!slot || slot.active_dispatch_client_msg_id) return;
+        // 先按锁内真实来源/运行事实纠正仅由旧失效原单遗留的等待状态，再决定是否中断。
+        await reconcileStaleWaitingStateTx(tx, slot);
+        if (!ACTIVE_CODE_STATUSES.has(slot.status)) return;
+        const run = slot.active_run_id ? await this.lockDispatchRun(tx, id, slot.active_run_id) : undefined;
+        if (run && ACTIVE_CODE_STATUSES.has(run.status) && !stopping(slot) && !slot.legacy_dispatch_fenced_at &&
+            !RECOVERY_BLOCKED_STATUSES.has(slot.recovery_status ?? '') &&
+            (slot.active_dispatch_seq == null ? run.dispatch_seq == null : String(slot.active_dispatch_seq) === String(run.dispatch_seq))) return;
+        await closeActiveCodeDispatch(tx, id, 'interrupted');
+        await tx.query(
+          `UPDATE code_sessions SET status = 'interrupted_offline',
+              legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+              dispatch_stop_epoch = CASE WHEN COALESCE(dispatch_stop_epoch, 0) = COALESCE(dispatch_stop_ack_epoch, 0)
+                THEN COALESCE(dispatch_stop_epoch, 0) + 1 ELSE dispatch_stop_epoch END,
+              dispatch_stop_run_id = COALESCE(dispatch_stop_run_id, $2),
+              recovery_batch = recovery_batch + 1,
+              recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
+              updated_at = NOW() WHERE id = $1`, [id, slot.active_run_id]
+        );
+        await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, 'system', $2)`,
+          [id, OFFLINE_INTERRUPT_NOTICE]);
+        const batched = await withAttentionWriteBatch(tx, async () => {
+          await invalidatePendingAttentionSources(tx, id, 'offline');
+          await recordRunAttention(tx, id, 'disconnected', {
+            dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+          });
+        });
+        return batched.change;
+      }));
+      this.publishCodeAttention(attention);
+    }
+  }
+
+  /** 恢复阶段保留 RPC 连通，只暂停自动队列派发。 */
+  private async reconcileWorkerConnection(socket: WebSocket): Promise<void> {
+    if (this.socket !== socket || socket.readyState !== 1) return;
+    this.reconcilingSocket = socket;
+    this.activeReconcileSocket = socket;
+    try {
+      if (this.authorizationPendingSockets.has(socket) && this.nodeId) {
+        const nodeId = this.nodeId;
+        let ready = false;
+        try {
+          ready = await withCodeNodeAuthorization(this.dbContext, nodeId, async () => {
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              const synced = await this.syncCodeAuthorization(nodeId, socket);
+              if (synced === 'retry') {
+                // 同一连接上授权代际在快照期间变化：立即按新代际重取一次，仍失败则留给周期对账。
+                if (this.socket !== socket || this.nodeId !== nodeId || !this.isOnline()) return false;
+                continue;
+              }
+              if (synced !== 'ok') return false;
+              // 仅当同步结果属于当前 socket/安装/授权代际时才开放派发。
+              this.authorizationPendingSockets.delete(socket);
+              this.authorizationGeneration += 1;
+              return true;
+            }
+            return false;
+          });
+        } catch (err) {
+          this.logger.warn(
+            { errorDetail: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+            'Worker 授权快照同步失败，关闭当前连接'
+          );
+          // R8-ENG-3：快照同步抛错或校验失败时关闭失败对应的当前 socket；过期旧连接不得误关新连接。
+          this.invalidateAuthorizationSocket(socket, 'Authorization snapshot sync failed');
+          return;
+        }
+        if (!ready) return;
+      }
+      if (this.socket !== socket || !this.isOnline()) return;
+      // R8-ENG-4：授权快照就绪后重放持久化的隔离目录清理意图，避免进程重启/撤权后遗留。
+      if (this.nodeId) {
+        await this.replayWorktreeCleanups(this.nodeId).catch((error: unknown) => {
+          this.logger.warn(
+            { errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+            '隔离目录清理意图重放失败'
+          );
+        });
+      }
+      if (this.socket !== socket || !this.isOnline()) return;
+      await this.hooks.onWorkerOnline?.();
+    } catch (err) {
+      this.logger.warn(
+        { errorDetail: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
+        'Worker 上线对账失败'
+      );
+      return;
+    } finally {
+      if (this.activeReconcileSocket === socket) this.activeReconcileSocket = null;
+    }
+    if (this.socket !== socket) return;
+    if (this.authorizationPendingSockets.has(socket)) {
+      setImmediate(() => this.retryWorkerReconcile());
+      return;
+    }
+    if (this.reconcilingSocket === socket) this.reconcilingSocket = null;
+    if (this.socket === socket && this.isOnline()) {
+      await this.hooks.onWorkerDispatchReady?.().catch((err) => {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Worker 上线补派队列失败'
+        );
+      });
+    }
+  }
+
+  /**
+   * R8-ENG-3：授权快照同步失败后让该连接立即离线并关闭，close 事件到达前单聊 /read 等 RPC 也不能再用旧目录名单；
+   * 严格核对 socket 实例：只有仍为当前连接的失败 socket 才关闭，旧连接的迟到失败绝不误关新连接。
+   */
+  private invalidateAuthorizationSocket(socket: WebSocket, reason: string): void {
+    if (this.closed || this.socket !== socket) return;
+    this.handleWorkerDisconnect('authorization_sync_failed');
+    if (socket.readyState === 0 || socket.readyState === 1) {
+      try {
+        socket.close(1011, reason);
+      } catch {
+        // 忽略关闭失败
+      }
+    }
   }
 
   private async handleWorkerHeartbeat(
@@ -1054,7 +1954,10 @@ export class WorkerHub {
     if (this.nodeId) {
       await this.dbContext.query(
         `UPDATE worker_nodes
-         SET online = TRUE, agents_status = $1::jsonb, last_seen_at = NOW(), updated_at = NOW()
+         SET online = TRUE, agents_status = $1::jsonb || jsonb_build_object(
+           '${PROJECT_REVOCATIONS_KEY}', COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+           '${WORKTREE_CLEANUPS_KEY}', COALESCE(agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+           last_seen_at = NOW(), updated_at = NOW()
          WHERE id = $2`,
         [JSON.stringify(agents), this.nodeId]
       );
@@ -1166,6 +2069,8 @@ export class WorkerHub {
     const wasOnline = this.online || this.connectionState === 'online';
     this.online = false;
     this.socket = null;
+    this.activeAuthorizedDirs = [];
+    this.authorizationGeneration += 1;
     this.connectionState = 'reconnecting';
     this.reconnectDeadlineAt = Date.now() + this.graceMs;
     this.rejectPendingRpcs(reason);
@@ -1181,7 +2086,12 @@ export class WorkerHub {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.reconnectDeadlineAt = null;
-      void this.handleWorkerOffline(reason, { wasOnline });
+      // 宽限计时器可能恰好晚于新安装/新连接握手到达，已有在线连接时不得再按离线兜底。
+      if (this.maintenance && !this.maintenance.isAccepting()) return;
+      if (!this.hasOpenSocket()) {
+        const task = this.handleWorkerOffline(reason, { wasOnline });
+        this.trackWork(task);
+      }
     }, this.graceMs);
     this.reconnectTimer.unref?.();
   }
@@ -1220,6 +2130,8 @@ export class WorkerHub {
     this.reconnectDeadlineAt = null;
     this.online = false;
     this.socket = null;
+    this.activeAuthorizedDirs = [];
+    this.authorizationGeneration += 1;
     this.connectionState = 'offline';
     this.rejectPendingRpcs(reason);
     for (const activity of this.agentActivities.values()) {
@@ -1236,63 +2148,75 @@ export class WorkerHub {
     this.agentActivities.clear();
 
     if (this.closed) return;
+    if (this.maintenance && !this.maintenance.isAccepting()) return;
 
     try {
+      if (this.hasOpenSocket()) return;
       if (this.nodeId) {
         await this.dbContext.query(
           `UPDATE worker_nodes SET online = FALSE, updated_at = NOW() WHERE id = $1`,
           [this.nodeId]
         );
       }
+      if (this.hasOpenSocket()) return;
 
+      const offlineNodeId = this.nodeId;
       const interrupted = await this.dbContext.query<{ id: string }>(
-        `UPDATE code_sessions s
-            SET status = 'interrupted_offline',
-                active_run_id = NULL,
-                recovery_status = CASE
-                  WHEN s.external_session_ref IS NOT NULL THEN 'pending'
-                  ELSE s.recovery_status
-                END,
-                recovery_error = CASE
-                  WHEN s.external_session_ref IS NOT NULL THEN NULL
-                  ELSE s.recovery_error
-                END,
-                recovery_batch = CASE
-                  WHEN s.external_session_ref IS NOT NULL THEN s.recovery_batch + 1
-                  ELSE s.recovery_batch
-                END,
-                updated_at = NOW()
-           FROM authorized_projects p
-          WHERE p.id = s.project_id
-            AND p.worker_node_id = $1
-            AND s.archived_at IS NULL
-            AND s.status IN ('running', 'waiting_approval', 'waiting_subagent')
-          RETURNING s.id`,
-        [this.nodeId]
+        `SELECT s.id FROM code_sessions s JOIN authorized_projects p ON p.id = s.project_id
+          WHERE p.worker_node_id = $1 AND s.archived_at IS NULL
+            AND s.status IN ('running', 'waiting_approval', 'waiting_question', 'waiting_subagent')`, [offlineNodeId]
       );
-
-      if (interrupted.length > 0) {
-        await this.dbContext
-          .query(
-            `UPDATE code_turn_runs
-                SET status = 'interrupted', ended_at = NOW()
-              WHERE code_session_id = ANY($1::uuid[])
-                AND status IN ('running', 'waiting_approval', 'waiting_question')`,
-            [interrupted.map((row) => row.id)]
-          )
-          .catch(() => undefined);
-      }
-
       for (const row of interrupted) {
-        this.sessionBuffers.delete(row.id);
-        for (const key of this.hubStreamOffsets.keys()) {
-          if (key.startsWith(`${row.id}:`)) this.hubStreamOffsets.delete(key);
-        }
-        await this.dbContext.query(
-          `INSERT INTO code_messages (code_session_id, sender_type, content)
-           VALUES ($1, 'system', $2)`,
-          [row.id, OFFLINE_INTERRUPT_NOTICE]
-        );
+        const result = await withCodeSessionDispatch(this.dbContext, row.id, () => this.dbContext.withTransaction(async (tx) => {
+          const slot = await lockCodeDispatchSlot(tx, row.id);
+          if (this.socket || !slot || slot.worker_node_id !== offlineNodeId || slot.archived_at) return null;
+          // 离线接管前先在锁内重验来源与运行事实；仅由旧失效原单支撑的等待不应被虚假中断或加停止版本。
+          await reconcileStaleWaitingStateTx(tx, slot);
+          if (!ACTIVE_CODE_STATUSES.has(slot.status) && slot.status !== 'waiting_subagent') return null;
+          const stopEpoch = stopping(slot) ? codeStopEpoch(slot) : String(BigInt(codeStopEpoch(slot)) + 1n);
+          const stopRunId = slot.dispatch_stop_run_id ?? slot.active_run_id;
+          await closeActiveCodeDispatch(tx, row.id, 'interrupted');
+          await tx.query(
+            `UPDATE code_sessions SET status = 'interrupted_offline',
+                dispatch_stop_epoch = $2, dispatch_stop_run_id = $3,
+                legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+                recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
+                recovery_error = CASE WHEN external_session_ref IS NOT NULL THEN NULL ELSE recovery_error END,
+                recovery_batch = recovery_batch + 1, updated_at = NOW() WHERE id = $1`, [row.id, stopEpoch, stopRunId]
+          );
+          await tx.query(`INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, 'system', $2)`,
+            [row.id, OFFLINE_INTERRUPT_NOTICE]);
+          // 只关闭仍活动的待决原单；截止点前旧 pending 保持真实状态，不被离线通知伪装成已失效结果。
+          const approvals = await tx.query<{ id: string }>(
+            `UPDATE code_approvals a SET status = 'interrupted_offline', decided_at = NOW()
+               FROM code_sessions s
+              WHERE a.code_session_id = $1 AND s.id = a.code_session_id AND a.status = 'pending'
+                AND (s.attention_archived_through_at IS NULL OR a.created_at > s.attention_archived_through_at)
+              RETURNING a.id`, [row.id]
+          );
+          const questions = await tx.query<{ id: string }>(
+            `UPDATE code_questions q SET status = 'closed', closed_reason = $2, answered_at = NOW()
+               FROM code_sessions s
+              WHERE q.code_session_id = $1 AND s.id = q.code_session_id AND q.status = 'pending'
+                AND (s.attention_archived_through_at IS NULL OR q.created_at > s.attention_archived_through_at)
+              RETURNING q.id`, [row.id, '主力电脑离线，提问失效']
+          );
+          const batched = await withAttentionWriteBatch(tx, async () => {
+            await settlePendingAttention(tx, row.id,
+              { approvalIds: approvals.map(({ id }) => id), questionIds: questions.map(({ id }) => id) }, 'source_invalid');
+            await recordRunAttention(tx, row.id, 'disconnected', { dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id });
+          });
+          return { approvals, questions, attention: batched.change };
+        }));
+        if (!result) continue;
+        this.publishCodeAttention(result.attention);
+        this.clearCodeSessionBuffers(row.id);
+        for (const approval of result.approvals) this.clientHub.broadcastToRole('owner', 'code.approval.resolved', {
+          approvalId: approval.id, codeSessionId: row.id, status: 'interrupted_offline',
+        });
+        for (const question of result.questions) this.clientHub.broadcastToRole('owner', 'code.question.closed', {
+          questionId: question.id, codeSessionId: row.id, status: 'closed', closedReason: '主力电脑离线，提问失效',
+        });
         this.clientHub.broadcastToRole('owner', 'code.stream', {
           sessionId: row.id,
           kind: 'error',
@@ -1301,8 +2225,8 @@ export class WorkerHub {
         });
       }
 
-      await this.hooks.onWorkerOffline?.(this.nodeId);
-
+      if (this.socket) return;
+      await this.hooks.onWorkerOffline?.(offlineNodeId);
       if (wasOnline) {
         this.clientHub.broadcastToRole('owner', 'worker.status', {
           online: false,
@@ -1323,10 +2247,10 @@ export class WorkerHub {
   }
 
   /** E-B06：事件确认回执；重复帧也只补发确认，不重复执行业务副作用 */
-  private sendStreamAck(sessionId: string, eventId: string, seq: number): void {
-    if (!this.socket || this.socket.readyState !== 1) return;
+  private sendStreamAck(sessionId: string, eventId: string, seq: number, socket = this.socket): void {
+    if (!socket || socket !== this.socket || socket.readyState !== 1) return;
     try {
-      this.socket.send(
+      socket.send(
         JSON.stringify({
           type: 'code.stream_ack',
           payload: { sessionId, eventId, seq },
@@ -1337,11 +2261,132 @@ export class WorkerHub {
     }
   }
 
-  private async handleCodeStream(payload: Record<string, unknown>): Promise<void> {
-    if (this.closed) return;
+  private async handleCodeStream(payload: Record<string, unknown>, socket = this.socket): Promise<void> {
     const sessionId = String(payload.sessionId ?? '');
-    if (!sessionId) return;
+    if (this.closed || !UUID_PATTERN.test(sessionId)) return;
+    const terminal = await withCodeSessionDispatch(this.dbContext, sessionId, () =>
+      this.persistCodeStream(sessionId, payload, socket)
+    );
+    if (terminal) void this.processCodeTerminal(terminal);
+  }
 
+  private async lockDispatchSession(tx: DbTx, sessionId: string, socket: WebSocket | null): Promise<CodeDispatchSlot | undefined> {
+    if (socket !== this.socket || this.closed) return;
+    const slot = await lockCodeDispatchSlot(tx, sessionId);
+    return socket === this.socket && slot?.worker_node_id === this.nodeId && !slot?.archived_at ? slot : undefined;
+  }
+
+  private matchesActiveFrame(slot: CodeDispatchSlot, frame: CodeDispatchFrame, isTerminal: boolean): boolean {
+    if (!frame.runId || slot.active_run_id !== frame.runId) return false;
+    if (stopping(slot)) {
+      if (!isTerminal || (slot.dispatch_stop_run_id && slot.dispatch_stop_run_id !== frame.runId)) return false;
+    } else if (!ACTIVE_CODE_STATUSES.has(slot.status) || RECOVERY_BLOCKED_STATUSES.has(slot.recovery_status ?? '')) {
+      return false;
+    }
+    if (!slot.active_dispatch_client_msg_id) {
+      // 已保存 runId 的历史身份走精确快照查找，不能让仅有会话指针的旧数据误承接。
+      return false;
+    }
+    return (!frame.clientMsgId || frame.clientMsgId === slot.active_dispatch_client_msg_id) &&
+      (frame.dispatchSeq ? frame.dispatchSeq === String(slot.active_dispatch_seq) && frame.clientMsgId === slot.active_dispatch_client_msg_id
+        : !this.receiptStoreId);
+  }
+
+  private async lockDispatchQueue(tx: DbTx, sessionId: string, clientMsgId: string): Promise<CodeDispatchQueue | undefined> {
+    const [queue] = await tx.query<CodeDispatchQueue & Record<string, unknown>>(
+      `SELECT id, status, run_id, lease_token, lease_mode, lease_transport_state
+         FROM code_send_queue WHERE code_session_id = $1 AND client_msg_id = $2 FOR UPDATE`,
+      [sessionId, clientMsgId]
+    );
+    return queue;
+  }
+
+  private async lockDispatchRun(tx: DbTx, sessionId: string, runId: string): Promise<CodeDispatchSnapshot | undefined> {
+    const [run] = await tx.query<CodeDispatchSnapshot & Record<string, unknown>>(
+      `SELECT status, client_msg_id, dispatch_seq, terminal_seq
+         FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2 FOR UPDATE`,
+      [sessionId, runId]
+    );
+    return run;
+  }
+
+  private async authorizeFirstOrRetiredFrame(
+    tx: DbTx, sessionId: string, slot: CodeDispatchSlot, frame: CodeDispatchFrame, isTerminal: boolean
+  ): Promise<'active' | 'retired' | 'rejected'> {
+    const { clientMsgId, runId, dispatchSeq } = frame;
+    if (!runId) return 'rejected';
+    const legacyStopTarget = isTerminal && stopping(slot) && slot.dispatch_stop_run_id === runId;
+    if (!slot.active_dispatch_client_msg_id && slot.active_run_id === runId && !dispatchSeq &&
+        (legacyStopTarget || (!slot.legacy_dispatch_fenced_at && !stopping(slot) && ACTIVE_CODE_STATUSES.has(slot.status) &&
+          !RECOVERY_BLOCKED_STATUSES.has(slot.recovery_status ?? '')))) {
+      const historical = await this.lockDispatchRun(tx, sessionId, runId);
+      if (historical && ACTIVE_CODE_STATUSES.has(historical.status) &&
+          (!clientMsgId || !historical.client_msg_id || historical.client_msg_id === clientMsgId) &&
+          (slot.active_dispatch_seq == null ? historical.dispatch_seq == null
+            : String(historical.dispatch_seq) === String(slot.active_dispatch_seq))) return 'active';
+    }
+    if (!clientMsgId) return 'rejected';
+    const queue = await this.lockDispatchQueue(tx, sessionId, clientMsgId);
+    const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
+    const snapshot = await this.lockDispatchRun(tx, sessionId, runId);
+    if ((input?.dispatch_run_id && input.dispatch_run_id !== runId) ||
+        (queue?.run_id && queue.run_id !== runId) ||
+        (snapshot?.client_msg_id && snapshot.client_msg_id !== clientMsgId)) return 'rejected';
+
+    if (input?.dispatch_transport_state && input.dispatch_seq != null) {
+      const seq = String(input.dispatch_seq);
+      const currentStore = this.receiptStoreId?.toLowerCase() ?? null;
+      if ((input.dispatch_receipt_store_id && input.dispatch_receipt_store_id.toLowerCase() !== currentStore) ||
+          (dispatchSeq ? dispatchSeq !== seq : Boolean(this.receiptStoreId)) ||
+          (snapshot?.dispatch_seq != null && String(snapshot.dispatch_seq) !== seq) ||
+          !['call_pending', 'invoked', 'acknowledged'].includes(input.dispatch_transport_state)) return 'rejected';
+      const ownsSlot = slot.active_dispatch_client_msg_id === clientMsgId && String(slot.active_dispatch_seq) === seq &&
+        !input.dispatch_close_reason;
+      if (ownsSlot && slot.active_run_id && slot.active_run_id !== runId) return 'rejected';
+      if (!ownsSlot || snapshot?.terminal_seq != null || (snapshot && !ACTIVE_CODE_STATUSES.has(snapshot.status))) return 'retired';
+      if (stopping(slot)) {
+        return isTerminal && (!slot.dispatch_stop_run_id || slot.dispatch_stop_run_id === runId) ? 'active' : 'rejected';
+      }
+      return ACTIVE_CODE_STATUSES.has(slot.status) && !RECOVERY_BLOCKED_STATUSES.has(slot.recovery_status ?? '')
+        ? 'active' : 'retired';
+    }
+    // 旧输入只用于核对原队列送达，不推断活动轮或世代。
+    if (!dispatchSeq && queue && (input || snapshot?.client_msg_id === clientMsgId) &&
+        (queue.lease_token || queue.run_id === runId || snapshot?.client_msg_id === clientMsgId)) return 'retired';
+    return 'rejected';
+  }
+
+  /** 只补当前内存起始游标之前的同轮正文，后续增量已由提交后的缓冲覆盖。 */
+  private async restoreTurnText(tx: DbTx, sessionId: string, runId: string, before: string): Promise<string> {
+    let after = '0';
+    let prefix = '';
+    let bytes = 0;
+    while (bytes < MAX_STREAM_BUFFER_BYTES) {
+      const rows = await tx.query<{ seq: string; content: string }>(
+        `SELECT e.seq::text, e.payload->>'content' AS content FROM code_session_events e
+          WHERE e.code_session_id = $1 AND e.run_id = $2 AND e.seq > $3 AND e.seq < $4 AND e.kind = 'text'
+            AND COALESCE(e.payload->>'contentKind', 'text') = 'text'
+          ORDER BY e.seq LIMIT 128`,
+        [sessionId, runId, after, before]
+      );
+      for (const row of rows) {
+        const content = row.content ?? '';
+        const remaining = MAX_STREAM_BUFFER_BYTES - bytes;
+        let accepted = content;
+        while (Buffer.byteLength(accepted, 'utf8') > remaining && accepted.length > 0) accepted = accepted.slice(0, Math.floor(accepted.length * 0.9));
+        prefix += accepted;
+        bytes += Buffer.byteLength(accepted, 'utf8');
+        if (accepted.length < content.length || bytes >= MAX_STREAM_BUFFER_BYTES) {
+          return `${prefix}\n…[同轮正文超过 512 KB，已保留连续前缀]`;
+        }
+      }
+      if (rows.length < 128) break;
+      after = rows[rows.length - 1].seq;
+    }
+    return prefix;
+  }
+
+  private async persistCodeStream(sessionId: string, payload: Record<string, unknown>, socket: WebSocket | null): Promise<PendingCodeTerminal | undefined> {
     const rawKind = String(payload.kind ?? 'text');
     const kind: CodeStreamEventKind = (
       [
@@ -1361,7 +2406,7 @@ export class WorkerHub {
       ] as const
     ).includes(rawKind as CodeStreamEventKind)
       ? (rawKind as CodeStreamEventKind)
-      : 'tool_call';
+      : rawKind === 'aborted' ? 'error' : 'tool_call';
     const rawContent = String(payload.content ?? '');
     const eventId =
       typeof payload.eventId === 'string' && payload.eventId.trim()
@@ -1369,17 +2414,8 @@ export class WorkerHub {
         : `hub-${crypto.randomUUID()}`;
     const timestamp = new Date().toISOString();
     const isTerminal = kind === 'done' || kind === 'error';
-    // E-B06：已入库事件只补发确认，绝不再走消息写入/状态推进/后续派发。
-    // 在改内存缓冲前先查重，避免重放帧污染本轮正文。
-    const duplicate = await this.dbContext.query<{ seq: string | number }>(
-      `SELECT seq FROM code_session_events
-        WHERE code_session_id = $1 AND event_id = $2`,
-      [sessionId, eventId]
-    );
-    if (duplicate[0]) {
-      this.sendStreamAck(sessionId, eventId, Number(duplicate[0].seq));
-      return;
-    }
+    const frame = readDispatchFrame(payload);
+    if (!frame) return;
     const toolPayload = asObject(asObject(payload.payload)?.tool);
     const toolMeta =
       toolPayload && typeof toolPayload.kind === 'string'
@@ -1405,10 +2441,7 @@ export class WorkerHub {
       typeof payload.itemId === 'string'
         ? payload.itemId.slice(0, 128)
         : providerItemId;
-    const runId =
-      typeof payload.runId === 'string'
-        ? payload.runId.slice(0, 128)
-        : null;
+    const { runId, clientMsgId } = frame;
     const itemType =
       kind === 'thought'
         ? ('reasoning' as const)
@@ -1427,60 +2460,135 @@ export class WorkerHub {
       ? (sanitizeEventPayload(toolMeta) as Record<string, unknown> | undefined)
       : undefined;
 
-    let buf = this.sessionBuffers.get(sessionId);
-    if (!buf) {
-      buf = { text: '', events: [] };
-      this.sessionBuffers.set(sessionId, buf);
-    }
-    const previousKind = buf.lastKind;
-    const capped = capStreamContent(redactSensitiveText(content), kind, toolKind);
-    const contentKind = detectContentKind(capped.text);
-    const previewText =
-      contentKind === 'text'
-        ? capped.text
-        : '[二进制/UTF-16 输出，已按附件处理]';
-    // Worker offset 基于原始 content；Hub 会脱敏/截断，必须在广播文本上重新累计。
-    const hubStreamKey = `${sessionId}:${kind}:${itemId ?? 'default'}`;
-    let effectiveOffset = offset;
-    if (isTerminal) {
-      for (const key of this.hubStreamOffsets.keys()) {
-        if (key.startsWith(`${sessionId}:`)) this.hubStreamOffsets.delete(key);
+    const bufferKey = `${sessionId}:${runId ?? ''}`;
+    const hubStreamKey = `${bufferKey}:${kind}:${itemId ?? 'default'}`;
+    const priorBuffer = this.sessionBuffers.get(bufferKey);
+    const legacyAbort = !this.receiptStoreId && kind === 'error' && runId &&
+      (rawKind === 'aborted' || asObject(payload.payload)?.code === 'ABORTED' || eventId === `aborted-${runId}`);
+    const persisted = await this.dbContext.withTransaction(async (tx) => {
+      const session = await this.lockDispatchSession(tx, sessionId, socket);
+      if (!session) {
+        const stopEpoch = payload.stopEpoch === undefined ? null : readDispatchVersion(payload.stopEpoch);
+        if (legacyAbort && this.nodeId && socket && socket === this.socket && (payload.stopEpoch === undefined || stopEpoch)) {
+          // 旧终态无停止版本时可按精确输入身份确认，但仍不得用旧 stopEpoch 确认新版本。
+          await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, runId, {
+            clientMsgId: frame.clientMsgId, dispatchSeq: frame.dispatchSeq,
+          });
+        }
+        return;
       }
-    } else if (kind === 'text' || kind === 'thought') {
-      const current = this.hubStreamOffsets.get(hubStreamKey) ?? 0;
-      effectiveOffset = current;
-      this.hubStreamOffsets.set(hubStreamKey, current + capped.text.length);
-    }
-    if (
-      kind === 'thought' ||
-      kind === 'tool_call' ||
-      kind === 'diff' ||
-      kind === 'error'
-    ) {
-      // 思考 delta 在消息摘要里合并为一条 reasoning；原始 delta 仍逐条落在事件表。
-      if (kind === 'thought') {
-        const last = buf.events[buf.events.length - 1];
-        const canMerge =
-          previousKind === 'thought' &&
-          last?.kind === 'thought' &&
-          (last.providerItemId ?? null) === (providerItemId ?? null) &&
-          (last.runId ?? null) === runId;
-        if (canMerge) {
-          const merged = mergeThoughtDetail(last.detail, previewText);
-          last.detail = merged.text;
-          last.truncated = Boolean(
-            last.truncated || merged.truncated || capped.truncated
-          );
-          last.lastEventId = eventId;
-          last.eventIds = [
-            ...(last.eventIds ?? (last.eventId ? [last.eventId] : [])),
-            eventId,
-          ].slice(0, 20);
-          last.eventCount = (last.eventCount ?? 1) + 1;
-          last.offset = effectiveOffset;
-          Object.assign(last, enforceSummaryItemBudget({ ...last }));
+      const stopEvidence = legacyAbort && stopping(session) &&
+        (payload.stopEpoch === undefined || readDispatchVersion(payload.stopEpoch) === codeStopEpoch(session));
+      // 宽限期过后活动槽已经封口。旧协议只能为精确目标确认退出，不能再写正文或归属。
+      if (stopEvidence && runId && session.dispatch_stop_run_id === runId && !session.active_run_id &&
+          !session.active_dispatch_client_msg_id && session.active_dispatch_seq == null) {
+        const run = await this.lockDispatchRun(tx, sessionId, runId);
+        if ((!clientMsgId || run?.client_msg_id === clientMsgId) &&
+            (!frame.dispatchSeq || String(run?.dispatch_seq) === frame.dispatchSeq)) {
+          const queueItem = clientMsgId ? await this.markQueueItemSent(tx, sessionId, clientMsgId, runId) : null;
+          const confirmed = await settleCodeStop(tx, sessionId, codeStopEpoch(session), runId);
+          return { seq: 0, inserted: false as const, queueItem, confirmed };
+        }
+      }
+      const access = this.matchesActiveFrame(session, frame, isTerminal)
+        ? 'active'
+        : await this.authorizeFirstOrRetiredFrame(tx, sessionId, session, frame, isTerminal);
+      if (access !== 'active') {
+        const queueItem = access === 'retired' && clientMsgId
+          ? await this.markQueueItemSent(tx, sessionId, clientMsgId, runId)
+          : null;
+          return { seq: 0, inserted: false as const, queueItem };
+      }
+      const [duplicate] = await tx.query<{ seq: string | number }>(
+        `SELECT seq FROM code_session_events WHERE code_session_id = $1 AND event_id = $2`,
+        [sessionId, eventId]
+      );
+        if (duplicate) return { seq: Number(duplicate.seq), inserted: false as const, queueItem: null };
+
+      const [tail] = await tx.query<{ seq: string }>(
+        `SELECT e.seq::text FROM code_session_events e WHERE e.code_session_id = $1 ORDER BY e.seq DESC LIMIT 1`,
+        [sessionId]
+      );
+      const seq = (BigInt(tail?.seq ?? '0') + 1n).toString();
+      // 先计算局部副本，提交后才更新当前轮的正文和偏移。
+      const buf = priorBuffer ? structuredClone(priorBuffer) : {
+        firstSeq: seq, text: '', events: [] as CodeMessageEventItem[], lastKind: undefined,
+      };
+      if (isTerminal && runId) {
+        const before = buf.text === null ? seq : buf.firstSeq;
+        if (before !== '1') {
+          const prefix = await this.restoreTurnText(tx, sessionId, runId, before);
+          buf.text = prefix + (buf.text ?? '');
+        }
+      }
+      const previousKind = buf.lastKind;
+      const capped = capStreamContent(redactSensitiveText(content), kind, toolKind);
+      const contentKind = detectContentKind(capped.text);
+      const previewText =
+        contentKind === 'text'
+          ? capped.text
+          : '[二进制/UTF-16 输出，已按附件处理]';
+      // Worker offset 基于原始 content；Hub 会脱敏/截断，必须在广播文本上重新累计。
+      let effectiveOffset = offset;
+      if (!isTerminal && (kind === 'text' || kind === 'thought')) {
+        const current = this.hubStreamOffsets.get(hubStreamKey) ?? 0;
+        effectiveOffset = current;
+      }
+      if (
+        kind === 'thought' ||
+        kind === 'tool_call' ||
+        kind === 'diff' ||
+        kind === 'error'
+      ) {
+        // 思考 delta 在消息摘要里合并为一条 reasoning；原始 delta 仍逐条落在事件表。
+        if (kind === 'thought') {
+          const last = buf.events[buf.events.length - 1];
+          const canMerge =
+            previousKind === 'thought' &&
+            last?.kind === 'thought' &&
+            (last.providerItemId ?? null) === (providerItemId ?? null) &&
+            (last.runId ?? null) === runId;
+          if (canMerge) {
+            const merged = mergeThoughtDetail(last.detail, previewText);
+            last.detail = merged.text;
+            last.truncated = Boolean(
+              last.truncated || merged.truncated || capped.truncated
+            );
+            last.lastEventId = eventId;
+            last.eventIds = [
+              ...(last.eventIds ?? (last.eventId ? [last.eventId] : [])),
+              eventId,
+            ].slice(0, 20);
+            last.eventCount = (last.eventCount ?? 1) + 1;
+            last.offset = effectiveOffset;
+            Object.assign(last, enforceSummaryItemBudget({ ...last }));
+          } else if (buf.events.length < 200) {
+            const thoughtDetail = capSummaryDetail(previewText);
+            buf.events.push(
+              enforceSummaryItemBudget({
+                kind,
+                eventId,
+                providerItemId,
+                runId,
+                itemType,
+                status: 'completed',
+                offset: effectiveOffset,
+                eventIds: [eventId],
+                firstEventId: eventId,
+                lastEventId: eventId,
+                eventCount: 1,
+                detail: thoughtDetail.text,
+                truncated: thoughtDetail.truncated,
+                contentKind,
+                timestamp,
+              })
+            );
+          }
         } else if (buf.events.length < 200) {
-          const thoughtDetail = capSummaryDetail(previewText);
+          const toolDetail = capSummaryDetail(previewText);
+          const diffPreview = storedDiffText
+            ? capSummaryDetail(storedDiffText)
+            : null;
           buf.events.push(
             enforceSummaryItemBudget({
               kind,
@@ -1488,162 +2596,188 @@ export class WorkerHub {
               providerItemId,
               runId,
               itemType,
-              status: 'completed',
+              status:
+                (safeToolMeta?.status as CodeMessageEventItem['status']) ??
+                'completed',
               offset: effectiveOffset,
-              eventIds: [eventId],
-              firstEventId: eventId,
-              lastEventId: eventId,
-              eventCount: 1,
-              detail: thoughtDetail.text,
-              truncated: thoughtDetail.truncated,
+              title:
+                typeof payload.title === 'string'
+                  ? capSummaryDetail(redactSensitiveText(payload.title)).text
+                  : undefined,
+              detail: toolDetail.text,
+              commandText: storedCommandText,
+              diffText: diffPreview?.text,
+              truncated: Boolean(toolDetail.truncated || diffPreview?.truncated),
+              targetPath:
+                typeof payload.targetPath === 'string'
+                  ? redactSensitiveText(payload.targetPath).slice(0, 2000)
+                  : undefined,
               contentKind,
+              tool: safeToolMeta as unknown as CodeToolMeta | undefined,
               timestamp,
             })
           );
         }
-      } else if (buf.events.length < 200) {
-        const toolDetail = capSummaryDetail(previewText);
-        const diffPreview = storedDiffText
-          ? capSummaryDetail(storedDiffText)
+      } else if (kind === 'text') {
+        if (buf.text !== null && contentKind === 'text' && buf.text.length < MAX_STREAM_BUFFER_BYTES) {
+          buf.text += capped.text.slice(
+            0,
+            MAX_STREAM_BUFFER_BYTES - buf.text.length
+          );
+        }
+      }
+      buf.lastKind = kind;
+      const finalCapped = isTerminal
+        ? capStreamContent(
+            resolveFinalTurnText(kind, buf.text ?? '', capped.text),
+            'text'
+          )
+        : capped;
+      const finalText = isTerminal
+        ? finalCapped.text.trim()
+        : finalCapped.text;
+      const bufferedEvents = isTerminal ? buf.events : [];
+      const extRef =
+        typeof payload.externalSessionRef === 'string'
+          ? payload.externalSessionRef
           : null;
-        buf.events.push(
-          enforceSummaryItemBudget({
-            kind,
-            eventId,
-            providerItemId,
-            runId,
-            itemType,
-            status:
-              (safeToolMeta?.status as CodeMessageEventItem['status']) ??
-              'completed',
-            offset: effectiveOffset,
-            title:
-              typeof payload.title === 'string'
-                ? capSummaryDetail(redactSensitiveText(payload.title)).text
-                : undefined,
-            detail: toolDetail.text,
-            commandText: storedCommandText,
-            diffText: diffPreview?.text,
-            truncated: Boolean(toolDetail.truncated || diffPreview?.truncated),
-            targetPath:
-              typeof payload.targetPath === 'string'
-                ? redactSensitiveText(payload.targetPath).slice(0, 2000)
-                : undefined,
-            contentKind,
-            tool: safeToolMeta as unknown as CodeToolMeta | undefined,
-            timestamp,
-          })
-        );
-      }
-    } else if (kind === 'text') {
-      if (contentKind === 'text' && buf.text.length < MAX_STREAM_BUFFER_BYTES) {
-        buf.text += capped.text.slice(
-          0,
-          MAX_STREAM_BUFFER_BYTES - buf.text.length
-        );
-      }
-    }
-    buf.lastKind = kind;
 
-    const finalCapped = isTerminal
-      ? capStreamContent(
-          resolveFinalTurnText(kind, buf.text, capped.text),
-          'text'
-        )
-      : capped;
-    const finalText = isTerminal
-      ? finalCapped.text.trim()
-      : finalCapped.text;
-    const bufferedEvents = isTerminal ? buf.events : [];
-    const extRef =
-      typeof payload.externalSessionRef === 'string'
-        ? payload.externalSessionRef
+      const terminalApplied = isTerminal;
+      const appliedClientMsgId = session.active_dispatch_client_msg_id ?? clientMsgId;
+      const appliedDispatchSeq = session.active_dispatch_seq ?? frame.dispatchSeq;
+      const onStop = session.status === 'aborted';
+      const runStatus = terminalApplied ? onStop ? 'aborted' : kind : 'running';
+      const firstFrame = runId !== session.active_run_id;
+      const queueItem = appliedClientMsgId && (isTerminal || firstFrame)
+        ? await this.markQueueItemSent(tx, sessionId, appliedClientMsgId, runId)
         : null;
-
-    // 事务内锁定会话行后分配游标：同会话并发帧严格串行，eventId 幂等去重
-    const persisted = await this.dbContext.withTransaction(async (tx) => {
-      const locked = await tx.query<{
-        id: string;
-        status: string;
-        stop_requested_at: Date | string | null;
-        active_run_id: string | null;
-      }>(
-        `SELECT id, status, stop_requested_at, active_run_id
-           FROM code_sessions WHERE id = $1 FOR UPDATE`,
-        [sessionId]
-      );
-      if (locked.length === 0) return null;
-      // 宽限超时后会话已标中断：丢弃迟到的非终态补发事件；用户主动中止时只保留终态说明。
-      if (locked[0].status === 'interrupted_offline') return null;
-      if (locked[0].status === 'aborted' && !isTerminal) return null;
-
-      const existing = await tx.query<{ seq: string | number }>(
-        `SELECT seq FROM code_session_events
-         WHERE code_session_id = $1 AND event_id = $2`,
-        [sessionId, eventId]
-      );
-      let seq: number;
-      let inserted = false;
-      if (existing[0]) {
-        // 并发同帧兜底：已由另一请求插入，直接复用游标且不做任何副作用
-        return { seq: Number(existing[0].seq), inserted: false, terminalApplied: false };
-      } else {
-        const maxRows = await tx.query<{ max_seq: string | number | null }>(
-          `SELECT COALESCE(MAX(seq), 0) AS max_seq
-           FROM code_session_events WHERE code_session_id = $1`,
-          [sessionId]
-        );
-        seq = Number(maxRows[0]?.max_seq ?? 0) + 1;
-        const eventPayload: Record<string, unknown> = {
-          ...((sanitizeEventPayload(payload.payload) as
-            | Record<string, unknown>
-            | undefined) ?? {}),
-          content: finalText,
-          contentKind,
-          ...(finalCapped.truncated
-            ? {
-                truncated: true,
-                originalBytes: finalCapped.originalBytes,
-              }
-            : {}),
-          title:
-            typeof payload.title === 'string'
-              ? capSummaryDetail(redactSensitiveText(payload.title)).text
-              : undefined,
-          targetPath:
-            typeof payload.targetPath === 'string'
-              ? redactSensitiveText(payload.targetPath).slice(0, 2000)
-              : undefined,
-          diffText: storedDiffText,
-          commandText: storedCommandText,
-          itemId,
-          itemType,
-          offset: effectiveOffset,
-          externalSessionRef: extRef ?? undefined,
-        };
+      if (appliedClientMsgId && (isTerminal || firstFrame)) {
         await tx.query(
-          `INSERT INTO code_session_events
-             (code_session_id, seq, event_id, kind, payload, run_id, provider_item_id, parent_id)
-           VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
-           ON CONFLICT (code_session_id, event_id) DO NOTHING`,
-          [
-            sessionId,
-            seq,
-            eventId,
-            kind,
-            JSON.stringify(eventPayload),
-            typeof payload.runId === 'string' ? payload.runId.slice(0, 128) : null,
-            typeof payload.providerItemId === 'string'
-              ? payload.providerItemId.slice(0, 128)
-              : null,
-            typeof payload.parentId === 'string'
-              ? payload.parentId.slice(0, 128)
-              : null,
-          ]
+          `UPDATE code_messages SET dispatch_run_id = COALESCE(dispatch_run_id, $3),
+              dispatch_transport_state = 'acknowledged', dispatch_changed_at = NOW(),
+              dispatch_close_reason = CASE WHEN $4::text IS NULL THEN dispatch_close_reason ELSE COALESCE(dispatch_close_reason, $4) END
+            WHERE code_session_id = $1 AND client_msg_id = $2 AND dispatch_transport_state IS NOT NULL`,
+          [sessionId, appliedClientMsgId, runId, isTerminal ? runStatus : null]
         );
-        inserted = true;
       }
-
+      let deliveryUnknown: { scopeKey: string } | null = null;
+      if (isTerminal && appliedClientMsgId) {
+        const [deliveryTarget] = await tx.query<{ context_delivery: unknown; context_exclusion_snapshot: unknown }>(
+          `SELECT context_delivery, context_exclusion_snapshot FROM code_messages
+            WHERE code_session_id = $1 AND client_msg_id = $2`, [sessionId, appliedClientMsgId]
+        );
+        const targetSnapshot = ContextExclusionSnapshotSchema.safeParse(deliveryTarget?.context_exclusion_snapshot);
+        if (targetSnapshot.success && contextExclusionIds(targetSnapshot.data).length) {
+          const existingDelivery = readContextDelivery(deliveryTarget?.context_delivery);
+          if (!existingDelivery || existingDelivery.state === 'pending') {
+            const unknown = unknownContextDelivery(appliedClientMsgId, targetSnapshot.data, existingDelivery);
+            if (unknown) {
+              await tx.query(`UPDATE code_messages SET context_delivery=$3::jsonb
+                WHERE code_session_id=$1 AND client_msg_id=$2`, [sessionId, appliedClientMsgId, JSON.stringify(unknown)]);
+              await tx.query(`UPDATE code_send_queue SET context_delivery=$3::jsonb
+                WHERE code_session_id=$1 AND client_msg_id=$2`, [sessionId, appliedClientMsgId, JSON.stringify(unknown)]);
+              deliveryUnknown = { scopeKey: targetSnapshot.data.scopeKey };
+            }
+          }
+        }
+      }
+      let terminalMessageId: string | null = null;
+      if (isTerminal && (finalText || bufferedEvents.length > 0)) {
+        const [message] = await tx.query<{ id: string }>(
+          `INSERT INTO code_messages (code_session_id, sender_type, content, events_json)
+           VALUES ($1, $2, $3, $4::jsonb) RETURNING id`,
+          [sessionId, kind === 'done' ? 'agent' : 'system', finalText, JSON.stringify(bufferedEvents)]
+        );
+        terminalMessageId = message?.id ?? null;
+      }
+      let terminalSource = false;
+      if (runId) {
+        const currentTool = kind === 'tool_call' && typeof safeToolMeta?.name === 'string'
+          ? safeToolMeta.name.slice(0, 512) : null;
+        const [appliedRun] = await tx.query(
+          `INSERT INTO code_turn_runs
+            (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, current_tool,
+             ended_at, dispatch_seq, terminal_seq, terminal_message_id)
+           VALUES ($1, $2, $3, $4, $5::text, $6::bigint, $7,
+             CASE WHEN $8::boolean THEN NOW() ELSE NULL END, $9, CASE WHEN $8 THEN $6 ELSE NULL END, $10)
+           ON CONFLICT (code_session_id, run_id) DO UPDATE SET
+             status = CASE WHEN $8 THEN EXCLUDED.status ELSE code_turn_runs.status END,
+             last_seq = GREATEST(code_turn_runs.last_seq, EXCLUDED.last_seq),
+             current_tool = COALESCE(EXCLUDED.current_tool, code_turn_runs.current_tool),
+             ended_at = COALESCE(code_turn_runs.ended_at, EXCLUDED.ended_at),
+             terminal_seq = COALESCE(code_turn_runs.terminal_seq, EXCLUDED.terminal_seq),
+             terminal_message_id = COALESCE(code_turn_runs.terminal_message_id, EXCLUDED.terminal_message_id)
+           WHERE code_turn_runs.status IN ('running', 'waiting_approval', 'waiting_question') RETURNING id`,
+          [sessionId, session.worker_node_id, runId, appliedClientMsgId, runStatus, seq,
+            currentTool, isTerminal, appliedDispatchSeq, terminalMessageId]
+        );
+        terminalSource = isTerminal && Boolean(appliedRun);
+      }
+      let confirmed = false;
+      if (isTerminal) {
+        // 停止版本独立于终态结算，保留目标以等待物理停止确认。
+        await tx.query(
+          `UPDATE code_sessions SET status = $2, active_run_id = NULL, active_dispatch_seq = NULL,
+              active_dispatch_client_msg_id = NULL,
+              dispatch_stop_run_id = CASE WHEN $3::boolean THEN COALESCE(dispatch_stop_run_id, $4) ELSE dispatch_stop_run_id END,
+              external_session_ref = COALESCE(external_session_ref, $5), updated_at = NOW()
+            WHERE id = $1`,
+          [sessionId, onStop ? 'aborted' : kind === 'done' ? 'idle' : 'failed', onStop, runId, extRef]
+        );
+        if (onStop && stopEvidence) {
+          confirmed = await settleCodeStop(tx, sessionId, codeStopEpoch(session), runId);
+        }
+      } else if (firstFrame) {
+        await tx.query('UPDATE code_sessions SET active_run_id = $2, updated_at = NOW() WHERE id = $1', [sessionId, runId]);
+      }
+      const eventPayload: Record<string, unknown> = {
+        ...((sanitizeEventPayload(payload.payload) as
+          | Record<string, unknown>
+          | undefined) ?? {}),
+        content: finalText,
+        contentKind,
+        ...(isTerminal ? { terminalApplied } : {}),
+        ...(finalCapped.truncated
+          ? {
+              truncated: true,
+              originalBytes: finalCapped.originalBytes,
+            }
+          : {}),
+        title:
+          typeof payload.title === 'string'
+            ? capSummaryDetail(redactSensitiveText(payload.title)).text
+            : undefined,
+        targetPath:
+          typeof payload.targetPath === 'string'
+            ? redactSensitiveText(payload.targetPath).slice(0, 2000)
+            : undefined,
+        diffText: storedDiffText,
+        commandText: storedCommandText,
+        itemId,
+        itemType,
+        offset: effectiveOffset,
+        externalSessionRef: extRef ?? undefined,
+      };
+      await tx.query(
+        `INSERT INTO code_session_events
+           (code_session_id, seq, event_id, kind, payload, run_id, provider_item_id, parent_id)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)
+         ON CONFLICT (code_session_id, event_id) DO NOTHING`,
+        [
+          sessionId,
+          seq,
+          eventId,
+          kind,
+          JSON.stringify(eventPayload),
+          typeof payload.runId === 'string' ? payload.runId.slice(0, 128) : null,
+          typeof payload.providerItemId === 'string'
+            ? payload.providerItemId.slice(0, 128)
+            : null,
+          typeof payload.parentId === 'string'
+            ? payload.parentId.slice(0, 128)
+            : null,
+        ]
+      );
       // M1 S22：长输出完整内容只存引用；文件在 Worker 本地，Hub 不存大文本。
       const artifactMeta =
         payload.artifact && typeof payload.artifact === 'object'
@@ -1684,109 +2818,61 @@ export class WorkerHub {
         );
       }
 
-      // E-B06：终态副作用必须同时满足「事件首次应用」且「归属当前活动轮次」
-      const incomingRunId = runId;
-      const activeRunId = locked[0].active_run_id ?? null;
-      const runOwnsTurn =
-        !incomingRunId || !activeRunId || incomingRunId === activeRunId;
-      const terminalApplied = isTerminal && runOwnsTurn;
-
-      if (terminalApplied) {
-        const nextStatus = locked[0].stop_requested_at
-          ? 'aborted'
-          : kind === 'done'
-            ? 'idle'
-            : 'failed';
-        await tx.query(
-          `UPDATE code_sessions
-           SET status = $1::varchar,
-               stop_requested_at = CASE WHEN $1::varchar = 'aborted' THEN NULL ELSE stop_requested_at END,
-               external_session_ref = CASE
-                 WHEN external_session_ref IS NULL OR external_session_ref = $2
-                   THEN COALESCE($2, external_session_ref)
-                 ELSE external_session_ref
-               END,
-               updated_at = NOW()
-           WHERE id = $3 AND status NOT IN ('interrupted_offline')`,
-          [nextStatus, extRef, sessionId]
-        );
-        if (finalText || bufferedEvents.length > 0) {
-          await tx.query(
-            `INSERT INTO code_messages (code_session_id, sender_type, content, events_json)
-             VALUES ($1, $2, $3, $4::jsonb)`,
-            [
-              sessionId,
-              kind === 'done' ? 'agent' : 'system',
-              finalText,
-              JSON.stringify(bufferedEvents),
-            ]
-          );
-        }
+      let attention;
+      if (terminalSource) {
+        // 同一事务的待办关闭、旧异常结清与新异常来源先全部写入源表，再由批次统一推进账号版本并更新投影。
+        const batched = await withAttentionWriteBatch(tx, async () => {
+          await invalidatePendingAttentionSources(tx, sessionId, 'terminal', [...(this.answeringQuestions.get(sessionId) ?? [])]);
+          if (runStatus === 'done') {
+            await resolveRunAttention(tx, sessionId, appliedDispatchSeq, 'newer_success', runId);
+          } else {
+            // root_completed 不能在本轮结束即投影：等编排完成等待/汇总判定后由 processCodeTerminal 统一结清。
+            await recordRunAttention(tx, sessionId,
+              runStatus === 'aborted' ? 'aborted' : 'failed', { dispatchSeq: appliedDispatchSeq, runId });
+          }
+        });
+        attention = batched.change;
       }
 
-      // M1 S2：每个带 runId 的持久事件都刷新运行快照，供重连/断线对账读取。
-      const runIdForSnapshot =
-        typeof payload.runId === 'string'
-          ? payload.runId.slice(0, 128)
-          : null;
-      if (runIdForSnapshot) {
-        const runStatus =
-          kind === 'done' ? 'done' : kind === 'error' ? 'error' : 'running';
-        const currentTool =
-          kind === 'tool_call' && typeof safeToolMeta?.name === 'string'
-            ? String(safeToolMeta.name).slice(0, 512)
-            : null;
-        await tx.query(
-          `INSERT INTO code_turn_runs
-             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, current_tool, started_at, ended_at)
-           SELECT $1::uuid, p.worker_node_id, $2::varchar, $6::varchar, $3::varchar, $4::bigint, $5::text, NOW(),
-                  CASE WHEN $3::varchar IN ('done', 'error') THEN NOW() ELSE NULL END
-             FROM code_sessions s
-             JOIN authorized_projects p ON p.id = s.project_id
-            WHERE s.id = $1::uuid
-           ON CONFLICT (code_session_id, run_id) DO UPDATE
-             SET status = EXCLUDED.status,
-                 client_msg_id = COALESCE(EXCLUDED.client_msg_id, code_turn_runs.client_msg_id),
-                 last_seq = GREATEST(code_turn_runs.last_seq, EXCLUDED.last_seq),
-                 current_tool = COALESCE(EXCLUDED.current_tool, code_turn_runs.current_tool),
-                 ended_at = CASE
-                   WHEN EXCLUDED.status IN ('done', 'error') THEN NOW()
-                   ELSE code_turn_runs.ended_at
-                 END`,
-          [
-            sessionId,
-            runIdForSnapshot,
-            runStatus,
-            seq,
-            currentTool,
-            typeof payload.clientMsgId === 'string'
-              ? payload.clientMsgId.slice(0, 64)
-              : null,
-          ]
-        );
-        if (runOwnsTurn) {
-          await tx.query(
-            `UPDATE code_sessions
-                SET active_run_id = CASE
-                      WHEN $2::varchar IN ('done', 'error') THEN NULL
-                      ELSE $1::varchar
-                    END,
-                    updated_at = NOW()
-              WHERE id = $3::uuid`,
-            [runIdForSnapshot, runStatus, sessionId]
-          );
-        }
-      }
-      return { seq, inserted, terminalApplied };
+      return { seq: Number(seq), terminalSeq: seq, inserted: true as const, terminalApplied, queueItem,
+        clientMsgId: appliedClientMsgId, buf, capped, finalCapped, finalText, contentKind, effectiveOffset,
+        confirmed, attention, deliveryUnknown };
     });
 
     if (!persisted) return;
+    const appliedClientMsgId = persisted.clientMsgId ?? clientMsgId;
+    if (persisted.queueItem && appliedClientMsgId) this.broadcastQueueSent(sessionId, persisted.queueItem, appliedClientMsgId, runId);
+    if (persisted.deliveryUnknown && appliedClientMsgId) {
+      await this.publishContextDeliveryChanged(sessionId, persisted.deliveryUnknown.scopeKey, appliedClientMsgId);
+    }
     if (!persisted.inserted) {
+      if (persisted.confirmed) this.notifyStopConfirmed(sessionId);
       // 并发同帧兜底：只补确认
-      this.sendStreamAck(sessionId, eventId, persisted.seq);
+      this.sendStreamAck(sessionId, eventId, persisted.seq, socket);
       return;
     }
-    if (persisted.terminalApplied) this.sessionBuffers.delete(sessionId);
+    this.publishCodeAttention(persisted.attention);
+    const { capped, finalCapped, finalText, contentKind, effectiveOffset } = persisted;
+    if (!priorBuffer) this.clearCodeSessionBuffers(sessionId);
+    if (persisted.terminalApplied) this.clearTurnBuffer(bufferKey);
+    else {
+      // 活跃轮保留偏移和摘要。容量紧张时只回收旧轮正文，由终态按同轮游标恢复。
+      // 其他会话可在 SQL 等待期间腾退本轮正文，已计算的副本不得把它重新带回内存。
+      if (priorBuffer && !this.residentTurnBodies.has(bufferKey)) persisted.buf.text = null;
+      if (!priorBuffer) {
+        if (this.residentTurnBodies.size >= MAX_TURN_BUFFERS) {
+          const oldest = this.residentTurnBodies.values().next().value;
+          if (oldest !== undefined) {
+            const evicted = this.sessionBuffers.get(oldest);
+            if (evicted) evicted.text = null;
+            this.residentTurnBodies.delete(oldest);
+          }
+        }
+        this.residentTurnBodies.add(bufferKey);
+      }
+      this.sessionBuffers.set(bufferKey, persisted.buf);
+      if (kind === 'text' || kind === 'thought') this.hubStreamOffsets.set(hubStreamKey, (effectiveOffset ?? 0) + capped.text.length);
+    }
 
     // O9 / S8：worker 探测到的能力快照落库；失败只影响展示，不阻塞主事件。
     if (kind === 'capability_update' && payload.payload && typeof payload.payload === 'object') {
@@ -1900,7 +2986,7 @@ export class WorkerHub {
     }
 
     // 落库提交后再 ACK；Worker 收到确认才清理本地待发记录
-    this.sendStreamAck(sessionId, eventId, persisted.seq);
+    this.sendStreamAck(sessionId, eventId, persisted.seq, socket);
 
     const dto: CodeStreamEventDto = {
       sessionId,
@@ -1940,30 +3026,85 @@ export class WorkerHub {
       timestamp,
     };
     this.clientHub.broadcastToRole('owner', 'code.stream', dto);
+    if (persisted.confirmed) this.notifyStopConfirmed(sessionId);
+    return persisted.terminalApplied && runId
+      ? { sessionId, runId, seq: persisted.terminalSeq, kind: kind === 'done' ? 'done' : 'error', clientMsgId: appliedClientMsgId }
+      : undefined;
+  }
 
-    // B2-5：先广播终态，再自动推进队列；派发失败由服务自己记录，不影响流事件
-    if (persisted.terminalApplied) {
-      void this.hooks
-        .onTurnTerminal?.(
-          sessionId,
-          kind === 'done' ? 'done' : 'error',
-          typeof payload.clientMsgId === 'string' ? payload.clientMsgId : null,
-          typeof payload.runId === 'string' ? payload.runId : null
-        )
-        .catch((err) => {
-          this.logger.warn(
-            {
-              sessionId,
-              err: err instanceof Error ? err.message : String(err),
-            },
-            '轮次终态后自动派发队列失败'
-          );
-        });
+  /** 会话锁内提交接替或停止后，立即释放旧轮的正文与偏移。 */
+  public clearCodeSessionBuffers(sessionId: string): void {
+    for (const key of this.sessionBuffers.keys()) if (key.startsWith(`${sessionId}:`)) this.clearTurnBuffer(key);
+  }
+
+  private clearTurnBuffer(bufferKey: string): void {
+    this.sessionBuffers.delete(bufferKey);
+    this.residentTurnBodies.delete(bufferKey);
+    for (const key of this.hubStreamOffsets.keys()) {
+      if (key.startsWith(`${bufferKey}:`)) this.hubStreamOffsets.delete(key);
     }
   }
 
+  private async processCodeTerminal(terminal: PendingCodeTerminal): Promise<void> {
+    const { sessionId, runId, seq, kind, clientMsgId } = terminal;
+    const key = `${sessionId}:${runId}`;
+    if (this.completingTerminals.has(key)) return;
+    this.completingTerminals.add(key);
+    try {
+      if (!this.hooks.onTurnTerminal) return;
+      const [pending] = await this.dbContext.query<{ id: string }>(
+        `SELECT id FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2
+           AND terminal_seq = $3 AND terminal_processed_at IS NULL`, [sessionId, runId, seq]
+      );
+      if (!pending) return;
+      await this.hooks.onTurnTerminal(sessionId, kind, clientMsgId, runId, seq);
+      const projected: AttentionChange | undefined = await withCodeSessionDispatch(this.dbContext, sessionId,
+        () => this.dbContext.withTransaction(async (tx) => {
+          await lockCodeDispatchSlot(tx, sessionId);
+          const [pendingRun] = await tx.query<{ id: string }>(
+            `SELECT id FROM code_turn_runs WHERE code_session_id = $1 AND run_id = $2
+               AND terminal_seq = $3 AND terminal_processed_at IS NULL FOR UPDATE`,
+            [sessionId, runId, seq]
+          );
+          if (!pendingRun) return undefined;
+          // 编排已提交等待/汇总/取消结果后，在会话锁内重新核验最终结清事实再投影唯一完成事件；
+          // 完成标记与来源写入同批完成后再统一推进账号版本。
+          const batched = await withAttentionWriteBatch(tx, async () => {
+            if (kind === 'done') {
+              await projectRootCompletion(tx, sessionId, { runId, clientMsgId, seq });
+            }
+            await tx.query(
+              `UPDATE code_turn_runs SET terminal_processed_at = NOW() WHERE code_session_id = $1
+                 AND run_id = $2 AND terminal_seq = $3 AND terminal_processed_at IS NULL`, [sessionId, runId, seq]
+            );
+          });
+          return batched.change;
+        }));
+      publishAttentionChange(this.clientHub, projected);
+      await this.hooks.onCodeTerminalProcessed?.(sessionId);
+    } catch (error) {
+      this.logger.warn({ sessionId, err: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+        '轮次终态编排待重试');
+    } finally {
+      this.completingTerminals.delete(key);
+    }
+  }
+
+  /** 恢复中断的终态编排，使用精确持久游标读取该轮。 */
+  public async replayPendingCodeTerminals(): Promise<void> {
+    const rows = await this.dbContext.query<PendingCodeTerminal & Record<string, unknown>>(
+      `SELECT r.code_session_id AS "sessionId", r.run_id AS "runId", r.terminal_seq::text AS seq,
+              e.kind, r.client_msg_id AS "clientMsgId"
+         FROM code_turn_runs r JOIN code_session_events e
+           ON e.code_session_id = r.code_session_id AND e.seq = r.terminal_seq
+        WHERE r.terminal_seq IS NOT NULL AND r.terminal_processed_at IS NULL
+        ORDER BY r.code_session_id, r.terminal_seq LIMIT 50`
+    );
+    for (const terminal of rows) await this.processCodeTerminal(terminal);
+  }
+
   private async handleApprovalRequested(
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>, socket = this.socket
   ): Promise<void> {
     if (this.closed) return;
     const req: WorkerApprovalInbound = {
@@ -2000,99 +3141,625 @@ export class WorkerHub {
           ? payload.mcpTool.slice(0, 128)
           : null,
     };
-    if (!req.sessionId || !req.workerReqId) return;
-    // M1 S12：只接受当前安装所属会话的审批，避免同名重装旧连接串入。
-    const ownerRows = await this.dbContext.query<{ worker_node_id: string }>(
-      `SELECT p.worker_node_id
-         FROM code_sessions s
-         JOIN authorized_projects p ON p.id = s.project_id
-        WHERE s.id = $1`,
-      [req.sessionId]
-    );
-    if (!ownerRows[0] || ownerRows[0].worker_node_id !== this.nodeId) {
-      this.logger.warn(
-        { sessionId: req.sessionId, workerNodeId: this.nodeId },
-        '忽略非当前安装的会话审批请求'
-      );
-      return;
-    }
-    await this.hooks.onApprovalRequested?.(req);
+    if (!req.workerReqId) return;
+    const notify = await this.withCurrentCodeFrame(req.sessionId, payload, socket,
+      () => this.hooks.onApprovalRequested?.(req));
+    if (notify) await notify();
   }
 
-  /** M1 S14：Worker 确认收到派活，队列项 sending → sent */
-  private async handleQueueAck(
-    payload: Record<string, unknown>
-  ): Promise<void> {
-    const sessionId = String(payload.sessionId ?? '');
-    const clientMsgId = String(payload.clientMsgId ?? '');
-    const runId =
-      typeof payload.runId === 'string' ? payload.runId.slice(0, 128) : null;
-    const leaseToken =
-      typeof payload.leaseToken === 'string' && payload.leaseToken.trim()
-        ? payload.leaseToken.trim().slice(0, 64)
-        : null;
-    if (!sessionId || !clientMsgId) return;
-    // R1：有租约时必须匹配同一批租约；旧 Worker 无租约字段时保持兼容
-    const rows = await this.dbContext.query<{
-      id: string;
-      code_session_id: string;
-    }>(
-      `UPDATE code_send_queue
-          SET status = 'sent', worker_ack_at = NOW(), run_id = $3,
-              lease_token = NULL, updated_at = NOW()
-        WHERE code_session_id = $1 AND client_msg_id = $2
-          AND status = 'sending'
-          AND ($4::text IS NULL OR lease_token IS NOT DISTINCT FROM $4::text)
-        RETURNING id, code_session_id`,
-      [sessionId, clientMsgId, runId, leaseToken]
+  /** 审批、提问及轮次元数据只接受当前已绑定轮次，G 跨越权限复核和写入。 */
+  private async withCurrentCodeFrame<T>(
+    sessionId: string, payload: Record<string, unknown>, socket: WebSocket | null, write: () => T | Promise<T>
+  ): Promise<T | undefined> {
+    if (!UUID_PATTERN.test(sessionId)) return;
+    const frame = readDispatchFrame(payload);
+    if (!frame) return;
+    return withCodeSessionDispatch(this.dbContext, sessionId, async () => {
+      const valid = await this.dbContext.withTransaction(async (tx) => {
+        const slot = await this.lockDispatchSession(tx, sessionId, socket);
+        if (!slot || !ACTIVE_CODE_STATUSES.has(slot.status) || stopping(slot) ||
+            RECOVERY_BLOCKED_STATUSES.has(slot.recovery_status ?? '')) return false;
+        if (this.matchesActiveFrame(slot, frame, false)) return true;
+        // 升级前的元数据帧没有标识，只允许更新已承接或已明确绑定的当前轮。
+        return !this.receiptStoreId && !frame.runId && !frame.dispatchSeq && Boolean(slot.active_run_id);
+      });
+      if (valid && socket === this.socket) return write();
+    });
+  }
+
+  private async publishContextDeliveryChanged(sessionId: string, scopeKey: string, clientMsgId: string): Promise<void> {
+    const owners = await this.dbContext.query<{ id: string }>("SELECT id FROM users WHERE role = 'owner' AND status = 'active'");
+    for (const { id } of owners) {
+      this.publishCodeContext(id, { sessionId, scopeKey, change: 'delivery', clientMsgId });
+    }
+  }
+
+  /**
+   * 记录 Worker 在适配器确认接收后上报的真实送达证据。
+   * 只接受当前节点、当前连接、同一收据存储和同一派发代际的回执；已确认送达不可回退。
+   */
+  private async handleContextDelivery(payload: Record<string, unknown>, socket = this.socket): Promise<void> {
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+    const clientMsgId = typeof payload.clientMsgId === 'string' ? payload.clientMsgId : '';
+    const runId = typeof payload.runId === 'string' ? payload.runId : '';
+    const dispatchSeq = readDispatchVersion(payload.dispatchSeq);
+    const receiptStoreId = typeof payload.receiptStoreId === 'string' ? payload.receiptStoreId.toLowerCase() : '';
+    const scopeKey = typeof payload.scopeKey === 'string' ? payload.scopeKey : '';
+    if (payload.v !== 1 || !UUID_PATTERN.test(sessionId) || !UUID_PATTERN.test(receiptStoreId) ||
+        !clientMsgId || clientMsgId.length > 64 || clientMsgId.includes('\0') ||
+        !runId || runId.length > 128 || runId.includes('\0') || !dispatchSeq || dispatchSeq === '0' ||
+        !/^[0-9a-f]{64}$/.test(scopeKey) || !socket || !this.socket || !this.contextInstalls.has(socket) ||
+        !this.receiptStoreId || receiptStoreId !== this.receiptStoreId.toLowerCase()) return;
+    const rawDelivery = payload.delivery;
+    if (!rawDelivery || typeof rawDelivery !== 'object' || Array.isArray(rawDelivery)) return;
+    if (Object.keys(rawDelivery as Record<string, unknown>).some((key) =>
+      !['clientMsgId', 'state', 'effectiveExcludedIds', 'includedIds', 'deliveredAt', 'reason'].includes(key))) return;
+    const parsedDelivery = ContextDeliverySchema.safeParse(rawDelivery);
+    if (!parsedDelivery.success || parsedDelivery.data.clientMsgId !== clientMsgId) return;
+    const delivery = parsedDelivery.data;
+    if (!['delivered', 'blocked', 'unknown'].includes(delivery.state)) return;
+    if (delivery.state === 'delivered') {
+      if (delivery.reason !== null || delivery.deliveredAt === null) return;
+    } else if (delivery.state === 'blocked') {
+      if (delivery.reason === null || delivery.deliveredAt !== null || delivery.includedIds.length > 0) return;
+    } else if (delivery.reason !== null || delivery.deliveredAt !== null || delivery.includedIds.length > 0) return;
+    let proof: ContextBlockedProof | null = null;
+    if (payload.notSubmittedToAssistant !== undefined) {
+      const parsedProof = ContextBlockedProofSchema.safeParse(payload.notSubmittedToAssistant);
+      if (!parsedProof.success || delivery.state !== 'blocked' || delivery.reason === null ||
+          parsedProof.data.reason !== delivery.reason) return;
+      proof = parsedProof.data;
+    }
+    if (!Array.isArray(payload.readEvidence) || payload.readEvidence.length > 16) return;
+    const readEvidence: ContextInjectionEvidenceInput[] = [];
+    const seenEvidence = new Set<string>();
+    for (const raw of payload.readEvidence) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+      const entry = raw as Record<string, unknown>;
+      if (Object.keys(entry).some((key) => !['itemId', 'at', 'purpose'].includes(key))) return;
+      if (!WorkflowItemIdSchema.safeParse(entry.itemId).success || entry.purpose !== 'injection' ||
+          typeof entry.at !== 'string' || !Number.isFinite(Date.parse(entry.at)) ||
+          seenEvidence.has(String(entry.itemId))) return;
+      seenEvidence.add(String(entry.itemId));
+      readEvidence.push({ itemId: entry.itemId as ContextInjectionEvidenceInput['itemId'], at: entry.at, purpose: 'injection' });
+    }
+    if (delivery.state !== 'delivered' && readEvidence.length > 0) return;
+    if (readEvidence.some((item) => item.itemId.startsWith('project.hint:') ||
+        !delivery.includedIds.includes(item.itemId) || delivery.effectiveExcludedIds.includes(item.itemId))) return;
+    // 父子会话锁按统一升序获取，避免在事务内反序锁父会话与派发/停止冲突。
+    const lineage = await this.dbContext.query<{ id: string }>(
+      `WITH RECURSIVE lineage AS (
+         SELECT id, parent_session_id FROM code_sessions WHERE id = $1
+         UNION SELECT s.id, s.parent_session_id FROM code_sessions s JOIN lineage l ON s.id = l.parent_session_id
+       ) SELECT id FROM lineage ORDER BY id`, [sessionId]
     );
-    const row = rows[0];
-    if (!row) return;
-    // R6/S-B11：回执只确认本批唤醒送达；awaited 已在写汇总的事务内按批次结清，
-    // 绝不在此按 parent_session_id 批量清除，避免误清新一批子任务。
-    if (clientMsgId.startsWith('subagent-wake:')) {
-      await this.dbContext
-        .query(
-          `UPDATE code_sessions
-              SET wake_delivered_at = COALESCE(wake_delivered_at, NOW()),
-                  updated_at = NOW()
-            WHERE id = $1 AND wake_client_msg_id = $2
-              AND wake_delivered_at IS NULL`,
+    const sessionIds = [...new Set([...lineage.map((row) => row.id), sessionId])].sort();
+    const result = await withCodeSessionDispatches(this.dbContext, sessionIds, () => this.dbContext.withTransaction(async (tx) => {
+      for (const id of sessionIds) {
+        const locked = await lockCodeDispatchSlot(tx, id);
+        if (!locked && id === sessionId) return null;
+      }
+      const slot = await this.lockDispatchSession(tx, sessionId, socket);
+      if (!slot) return null;
+      const queue = await this.lockDispatchQueue(tx, sessionId, clientMsgId);
+      const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
+      const blockedProof = proof && delivery.state === 'blocked' ? proof : null;
+      if (!input || input.dispatch_seq == null || String(input.dispatch_seq) !== dispatchSeq ||
+          input.dispatch_close_reason === 'canceled' || input.dispatch_close_reason === 'aborted') return null;
+      // 普通 error 终态允许完整证明按同代际精确覆盖；其他终态（done/superseded/interrupted 等）不可覆盖。
+      if (blockedProof && input.dispatch_close_reason !== null &&
+          !['error', 'blocked'].includes(input.dispatch_close_reason)) return null;
+      if (input.dispatch_run_id && input.dispatch_run_id !== runId) return null;
+      if (queue?.run_id && queue.run_id !== runId) return null;
+      if (input.dispatch_receipt_store_id && input.dispatch_receipt_store_id.toLowerCase() !== receiptStoreId) return null;
+      if (blockedProof && (String(slot.dispatch_seq ?? '') !== dispatchSeq ||
+          (input.dispatch_stop_epoch != null && codeStopEpoch(slot) !== String(input.dispatch_stop_epoch)))) return null;
+      const run = await this.lockDispatchRun(tx, sessionId, runId);
+      if (blockedProof) {
+        // 阻断证明可能在 queue_ack 乱序前到达；已有运行记录时必须仍属于同代际。
+        if (run && (run.client_msg_id !== clientMsgId ||
+            (run.dispatch_seq != null && String(run.dispatch_seq) !== dispatchSeq))) return null;
+      } else if (!run || run.client_msg_id !== clientMsgId ||
+          (run.dispatch_seq != null && String(run.dispatch_seq) !== dispatchSeq)) return null;
+      if (input.dispatch_close_reason === null &&
+          (slot.active_dispatch_client_msg_id !== clientMsgId || String(slot.active_dispatch_seq) !== dispatchSeq)) return null;
+      if (input.dispatch_close_reason === null && slot.active_run_id && slot.active_run_id !== runId) return null;
+      let rawSnapshot = input.context_exclusion_snapshot;
+      if (rawSnapshot == null) {
+        const [queueSnapshot] = await tx.query<{ context_exclusion_snapshot: unknown }>(
+          'SELECT context_exclusion_snapshot FROM code_send_queue WHERE code_session_id=$1 AND client_msg_id=$2',
           [sessionId, clientMsgId]
-        )
-        .catch(() => undefined);
-    }
-    // R1：回执同时建立“消息 → 运行轮次”绑定，供断线对账按消息标识匹配
-    if (runId) {
-      await this.dbContext
-        .query(
-          `INSERT INTO code_turn_runs
-             (code_session_id, worker_node_id, run_id, client_msg_id, status, last_seq, started_at)
-           SELECT $1::uuid, p.worker_node_id, $2::varchar, $3::varchar, 'running', 0, NOW()
-             FROM code_sessions s
-             JOIN authorized_projects p ON p.id = s.project_id
-            WHERE s.id = $1::uuid
-           ON CONFLICT (code_session_id, run_id) DO UPDATE
-             SET client_msg_id = COALESCE(EXCLUDED.client_msg_id, code_turn_runs.client_msg_id),
-                 status = CASE
-                   WHEN code_turn_runs.status IN ('done', 'error') THEN code_turn_runs.status
-                   ELSE EXCLUDED.status
-                 END`,
-          [sessionId, runId, clientMsgId]
-        )
-        .catch(() => undefined);
-      await this.dbContext
-        .query(
-          `UPDATE code_sessions
-              SET active_run_id = COALESCE(active_run_id, $2), updated_at = NOW()
-            WHERE id = $1 AND status = 'running'`,
+        );
+        rawSnapshot = queueSnapshot?.context_exclusion_snapshot;
+      }
+      const snapshot = ContextExclusionSnapshotSchema.safeParse(rawSnapshot);
+      if (!snapshot.success || snapshot.data.scopeKey !== scopeKey) return null;
+      const expected = contextExclusionIds(snapshot.data);
+      if (!expected.length) return null;
+      const sorted = (values: string[]) => [...values].sort();
+      if (delivery.effectiveExcludedIds.length !== expected.length ||
+          sorted(delivery.effectiveExcludedIds).some((id, index) => id !== sorted(expected)[index])) return null;
+      if (new Set(delivery.includedIds).size !== delivery.includedIds.length ||
+          delivery.includedIds.some((id) => delivery.effectiveExcludedIds.includes(id))) return null;
+      if (blockedProof && queue?.status === 'canceled') return null;
+      const [messageRow] = await tx.query<{ context_delivery: unknown }>(
+        'SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2',
+        [sessionId, clientMsgId]
+      );
+      const [queueRow] = queue ? await tx.query<{ context_delivery: unknown }>(
+        'SELECT context_delivery FROM code_send_queue WHERE id=$1', [queue.id]
+      ) : [];
+      const existingRaw = messageRow?.context_delivery ?? queueRow?.context_delivery;
+      const existing = readContextDelivery(existingRaw);
+      const existingProof = storedBlockedProof(existingRaw);
+      let action: 'set' | 'keep' | 'reject' = 'set';
+      if (existing?.state === 'delivered') {
+        if (delivery.state === 'delivered') {
+          const sameIds = (a: string[], b: string[]) => a.length === b.length &&
+            [...a].sort().every((value, index) => value === [...b].sort()[index]);
+          action = sameIds(existing.effectiveExcludedIds, delivery.effectiveExcludedIds) &&
+            sameIds(existing.includedIds, delivery.includedIds) ? 'keep' : 'reject';
+        } else action = 'keep';
+      } else if (existing?.state === 'blocked') {
+        if (existingProof) {
+          const sameIds = (a: string[], b: string[]) => a.length === b.length &&
+            [...a].sort().every((value, index) => value === [...b].sort()[index]);
+          if (delivery.state === 'blocked' && proof && existingProof.reason === proof.reason &&
+              sameIds(existing.effectiveExcludedIds, delivery.effectiveExcludedIds)) action = 'keep';
+          else action = 'reject';
+        } else {
+          action = delivery.state === 'delivered' || (delivery.state === 'blocked' && proof) ? 'set' : 'keep';
+        }
+      } else if (existing?.state === 'unknown') {
+        action = delivery.state === 'delivered' || delivery.state === 'blocked' ? 'set' : 'keep';
+      } else if (existing?.state === 'pending') {
+        action = 'set';
+      } else if (existing?.state === 'cancelled') {
+        action = 'keep';
+      }
+      if (action === 'reject') return null;
+      if (action === 'keep') return { changed: false as const };
+
+      // 自动子任务与普通队列/直发共用同一阻断证明：锁序已在事务前全序取齐。
+      let blockedSubagent: {
+        id: string; parentSessionId: string; childSessionId: string; title: string;
+        mode: 'active' | 'correct-error';
+      } | null = null;
+      if (blockedProof) {
+        const [subagent] = await tx.query<{
+          id: string; parent_session_id: string; child_session_id: string; title: string;
+          status: string; error_reason: string | null;
+        }>(
+          `SELECT id, parent_session_id, child_session_id, title, status, error_reason
+             FROM code_subagent_runs
+            WHERE child_session_id = $1 AND 'subagent-run:' || id = $2
+            FOR UPDATE`, [sessionId, clientMsgId]
+        );
+        if (subagent) {
+          if (['running', 'waiting_approval', 'waiting_question'].includes(subagent.status)) {
+            blockedSubagent = { id: subagent.id, parentSessionId: subagent.parent_session_id,
+              childSessionId: subagent.child_session_id, title: subagent.title, mode: 'active' };
+          } else if (subagent.status === 'failed') {
+            // 普通 error 已先结算为 failed：仅以精确运行来源核验确属同代际错误时才更正原因。
+            const exactSource = input.dispatch_run_id === runId && run?.status === 'error' &&
+              run.client_msg_id === clientMsgId && (run.dispatch_seq == null || String(run.dispatch_seq) === dispatchSeq);
+            if (!exactSource) return null;
+            blockedSubagent = { id: subagent.id, parentSessionId: subagent.parent_session_id,
+              childSessionId: subagent.child_session_id, title: subagent.title, mode: 'correct-error' };
+          } else {
+            // 已属于其他终态或新运行，不能用迟到证明覆盖。
+            return null;
+          }
+        }
+      }
+
+      const storedJson = persistedDeliveryJson(delivery, blockedProof ?? undefined);
+      let queueRestored: { itemId: string; clientMsgId: string; runId: string } | null = null;
+      let blockedRunId: string | null = null;
+      let blockedRunParentId: string | null = null;
+      if (blockedProof) {
+        // 版本化“未交外部助手”证明：精确覆盖同代际 error/blocked/null，清活动槽与租约，保留队列项为 blocked 待取消/重提。
+        const [messageUpdated] = await tx.query<{ id: string }>(
+          `UPDATE code_messages SET context_delivery=$3::jsonb,
+              dispatch_run_id=COALESCE(dispatch_run_id,$4),
+              dispatch_transport_state=CASE WHEN dispatch_transport_state IS NULL THEN 'acknowledged'
+                ELSE dispatch_transport_state END,
+              dispatch_close_reason=CASE WHEN dispatch_close_reason IN ('error','blocked')
+                  OR dispatch_close_reason IS NULL THEN 'blocked' ELSE dispatch_close_reason END,
+              dispatch_changed_at=NOW()
+            WHERE code_session_id=$1 AND client_msg_id=$2
+              AND (dispatch_close_reason IS NULL OR dispatch_close_reason IN ('error','blocked'))
+              AND (context_delivery IS NULL OR context_delivery->>'state' NOT IN ('delivered','cancelled'))
+            RETURNING id`,
+          [sessionId, clientMsgId, storedJson, runId]
+        );
+        if (!messageUpdated) return null;
+        if (blockedSubagent) {
+          if (blockedSubagent.mode === 'active') {
+            const [changedRun] = await tx.query<{ id: string }>(
+              `UPDATE code_subagent_runs SET status='failed', error_reason=$2,
+                  ended_at=COALESCE(ended_at,NOW()), updated_at=NOW()
+                WHERE id=$1 AND status IN ('running','waiting_approval','waiting_question') RETURNING id`,
+              [blockedSubagent.id, blockedProof.reason]
+            );
+            if (!changedRun) return null;
+          } else {
+            const [corrected] = await tx.query<{ id: string }>(
+              `UPDATE code_subagent_runs SET error_reason=$2,
+                  ended_at=COALESCE(ended_at,NOW()), updated_at=NOW()
+                WHERE id=$1 AND status='failed' RETURNING id`,
+              [blockedSubagent.id, blockedProof.reason]
+            );
+            if (!corrected) return null;
+          }
+          await tx.query(
+            `INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id)
+             VALUES ($1, 'system', $2, $3)
+             ON CONFLICT (code_session_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING`,
+            [blockedSubagent.parentSessionId,
+              `子任务《${blockedSubagent.title}》执行前被阻断（${blockedProof.reason}）`,
+              `subagent-blocked:${blockedSubagent.id}`]
+          );
+          blockedRunId = blockedSubagent.id;
+          blockedRunParentId = blockedSubagent.parentSessionId;
+        }
+        const ownsSlot = slot.active_dispatch_client_msg_id === clientMsgId &&
+          String(slot.active_dispatch_seq) === dispatchSeq;
+        if (ownsSlot || (!slot.active_dispatch_client_msg_id && String(slot.dispatch_seq) === dispatchSeq)) {
+          await tx.query(
+            `UPDATE code_sessions SET active_dispatch_seq=NULL, active_dispatch_client_msg_id=NULL, active_run_id=NULL,
+                status=CASE WHEN status IN ('running','waiting_approval','waiting_question','failed') THEN 'idle' ELSE status END,
+                updated_at=NOW()
+              WHERE id=$1 AND dispatch_seq::text=$3
+                AND (active_dispatch_client_msg_id IS NULL OR (active_dispatch_client_msg_id=$2 AND active_dispatch_seq::text=$3))`,
+            [sessionId, clientMsgId, dispatchSeq]
+          );
+        }
+        if (run) await tx.query(
+          `UPDATE code_turn_runs SET status='aborted', ended_at=COALESCE(ended_at,NOW())
+            WHERE code_session_id=$1 AND run_id=$2 AND status IN ('running','waiting_approval','waiting_question')`,
           [sessionId, runId]
-        )
-        .catch(() => undefined);
+        );
+        if (queue) {
+          const [restored] = await tx.query<{ id: string }>(
+            `UPDATE code_send_queue SET status='queued',
+                lease_token=NULL, lease_mode=NULL, lease_transport_state=NULL,
+                attempts=GREATEST(0, attempts - CASE WHEN attempts > 0 THEN 1 ELSE 0 END),
+                run_id=NULL, worker_ack_at=COALESCE(worker_ack_at,NOW()),
+                context_delivery=$2::jsonb, updated_at=NOW()
+              WHERE id=$1 AND status IN ('queued','sending','sent') RETURNING id`,
+            [queue.id, storedJson]
+          );
+          if (restored) queueRestored = { itemId: restored.id, clientMsgId, runId };
+        }
+      } else {
+        await tx.query(
+          `UPDATE code_messages SET context_delivery=$3::jsonb
+            WHERE code_session_id=$1 AND client_msg_id=$2 AND context_delivery IS DISTINCT FROM $3::jsonb`,
+          [sessionId, clientMsgId, JSON.stringify(delivery)]
+        );
+        if (queue) await tx.query(
+          `UPDATE code_send_queue SET context_delivery=$2::jsonb WHERE id=$1 AND context_delivery IS DISTINCT FROM $2::jsonb`,
+          [queue.id, JSON.stringify(delivery)]
+        );
+      }
+      if (delivery.state === 'delivered' && readEvidence.length > 0) {
+        await recordContextInjectionEvidence(tx, sessionId, scopeKey, readEvidence);
+      }
+      const owners = await tx.query<{ id: string }>("SELECT id FROM users WHERE role = 'owner' AND status = 'active'");
+      return { changed: true as const, ownerIds: owners.map((row) => row.id), queueRestored, blockedRunId, blockedRunParentId };
+    }));
+    if (!result?.changed) return;
+    for (const ownerId of result.ownerIds) {
+      this.publishCodeContext(ownerId, { sessionId, scopeKey, change: 'delivery', clientMsgId });
     }
+    if (result.queueRestored) {
+      this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
+        sessionId, itemId: result.queueRestored.itemId, clientMsgId,
+        status: 'queued', runId: result.queueRestored.runId, error: null,
+      });
+    }
+    if (result.blockedRunId) {
+      await this.hooks.onContextBlockedSubagent?.(result.blockedRunId).catch((error: unknown) => {
+        this.logger.warn({ runId: result.blockedRunId, parentSessionId: result.blockedRunParentId,
+          errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+        '自动子任务阻断终态后的父会话推进失败');
+      });
+    }
+  }
+
+  /** 收件身份与当前租约一致时才补记送达，旧轮无权移动当前槽位。 */
+  private async handleQueueAck(payload: Record<string, unknown>, socket = this.socket): Promise<void> {
+    const sessionId = String(payload.sessionId ?? '');
+    const frame = readDispatchFrame(payload);
+    if (!UUID_PATTERN.test(sessionId) || !frame?.runId || !frame.clientMsgId) return;
+    const { clientMsgId, runId, leaseToken, dispatchSeq } = frame;
+    const result = await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
+      const slot = await this.lockDispatchSession(tx, sessionId, socket);
+      if (!slot) return;
+      const queue = await this.lockDispatchQueue(tx, sessionId, clientMsgId);
+      const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
+      if (!queue && leaseToken) return;
+      let lateRequeuedAck = false;
+      if (queue) {
+        if (queue.status === 'sending') {
+          if (queue.lease_token !== leaseToken) {
+            // 收据查询租约下仍接受原代际迟到回执；已取消/封闭终态与新代际绝不复活。
+            const sameGeneration = queue.lease_mode === 'receipt' && input?.dispatch_close_reason === null &&
+              input?.dispatch_seq != null && String(input.dispatch_seq) === dispatchSeq &&
+              Boolean(input.dispatch_receipt_store_id) &&
+              ['call_pending', 'invoked', 'acknowledged'].includes(input.dispatch_transport_state ?? '');
+            if (!sameGeneration) return;
+          }
+        } else if (queue.status === 'queued') {
+          const sameGeneration = input?.dispatch_close_reason === null && input?.dispatch_seq != null &&
+            String(input.dispatch_seq) === dispatchSeq && Boolean(input.dispatch_receipt_store_id) &&
+            ['call_pending', 'invoked', 'acknowledged'].includes(input.dispatch_transport_state ?? '') &&
+            (!queue.run_id || queue.run_id === runId) && leaseToken !== null;
+          if (!sameGeneration) return;
+          lateRequeuedAck = true;
+        } else if (queue.status !== 'sent') return;
+      }
+      const [ackMessageDelivery] = await tx.query<{ context_delivery: unknown }>(
+        'SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2',
+        [sessionId, clientMsgId]
+      );
+      const [ackQueueDelivery] = queue ? await tx.query<{ context_delivery: unknown }>(
+        'SELECT context_delivery FROM code_send_queue WHERE id=$1', [queue.id]
+      ) : [];
+      const ackDelivery = readContextDelivery(ackMessageDelivery?.context_delivery) ??
+        readContextDelivery(ackQueueDelivery?.context_delivery);
+      // 已取消或已用阻断证明关闭原派发后，迟到/乱序的运输收件回执不得重新标 sent。
+      if (ackDelivery?.state === 'cancelled' || ackDelivery?.state === 'blocked') return;
+      const run = await this.lockDispatchRun(tx, sessionId, runId);
+      if ((input?.dispatch_run_id && input.dispatch_run_id !== runId) ||
+          (queue?.run_id && queue.run_id !== runId) || (run?.client_msg_id && run.client_msg_id !== clientMsgId)) return;
+      const modern = input?.dispatch_transport_state != null && input.dispatch_seq != null;
+      let canBind = false;
+      let pendingTarget = false;
+      if (modern) {
+        const seq = String(input.dispatch_seq);
+        const currentStore = this.receiptStoreId?.toLowerCase() ?? null;
+        const frameStore = typeof payload.receiptStoreId === 'string' ? payload.receiptStoreId.toLowerCase() : null;
+        const inputStore = input.dispatch_receipt_store_id?.toLowerCase() ?? null;
+        if (!['call_pending', 'invoked', 'acknowledged'].includes(input.dispatch_transport_state!) ||
+            (currentStore ? dispatchSeq !== seq || frameStore !== currentStore
+              : dispatchSeq != null && dispatchSeq !== seq) ||
+            (inputStore && (!currentStore || inputStore !== currentStore)) ||
+            (run?.dispatch_seq != null && String(run.dispatch_seq) !== seq) ||
+            (queue?.status === 'sending' && !['call_pending', 'invoked'].includes(queue.lease_transport_state ?? ''))) return;
+        const ownsSlot = slot.active_dispatch_client_msg_id === clientMsgId && String(slot.active_dispatch_seq) === seq &&
+          !input.dispatch_close_reason;
+        if (ownsSlot && slot.active_run_id && slot.active_run_id !== runId) return;
+        if (ownsSlot && !stopping(slot) && !ACTIVE_CODE_STATUSES.has(slot.status)) return;
+        // 待停元组仅用于接收一次真实终态，不能恢复增量写入或启动资格。
+        if (ownsSlot && stopping(slot)) {
+          if (slot.dispatch_stop_run_id && slot.dispatch_stop_run_id !== runId) return;
+          pendingTarget = !run || ACTIVE_CODE_STATUSES.has(run.status);
+        }
+        canBind = ownsSlot && !stopping(slot) && !RECOVERY_BLOCKED_STATUSES.has(slot.recovery_status ?? '') &&
+          (!run || ACTIVE_CODE_STATUSES.has(run.status));
+      } else {
+        if (dispatchSeq || !queue || (!leaseToken && run?.client_msg_id !== clientMsgId &&
+              !(await this.hasHistoricalTerminal(tx, sessionId, runId)))) return;
+        canBind = !stopping(slot) && !slot.legacy_dispatch_fenced_at && slot.active_run_id === runId &&
+          run?.client_msg_id === clientMsgId && ACTIVE_CODE_STATUSES.has(run.status) && ACTIVE_CODE_STATUSES.has(slot.status);
+      }
+      const interrupted = canBind && payload.interrupted === true;
+      const itemId = queue?.status === 'sending' || lateRequeuedAck
+        ? await this.markQueueItemSent(tx, sessionId, clientMsgId, runId)
+        : null;
+      if (modern) {
+        await tx.query(
+          `UPDATE code_messages SET dispatch_run_id = COALESCE(dispatch_run_id, $3), dispatch_transport_state = 'acknowledged',
+              dispatch_changed_at = NOW(), dispatch_close_reason = CASE WHEN $4::boolean
+                THEN COALESCE(dispatch_close_reason, 'interrupted') ELSE dispatch_close_reason END
+            WHERE code_session_id = $1 AND client_msg_id = $2`, [sessionId, clientMsgId, runId, interrupted]
+        );
+      }
+      if (!run) {
+        await tx.query(
+          `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id, status, dispatch_seq, ended_at)
+           VALUES ($1, $2, $3, $4, $5::text, $6,
+             CASE WHEN $5::text = 'running' THEN NULL ELSE NOW() END)`,
+          [sessionId, slot.worker_node_id, runId, clientMsgId, interrupted ? 'interrupted' : canBind || pendingTarget ? 'running' : 'superseded',
+            modern ? input.dispatch_seq : null]
+        );
+      }
+      if (interrupted) {
+        await closeActiveCodeDispatch(tx, sessionId, 'interrupted');
+        await tx.query(
+          `UPDATE code_sessions SET status = 'interrupted_offline',
+              legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+              recovery_batch = recovery_batch + 1,
+              recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
+              updated_at = NOW() WHERE id = $1`, [sessionId]
+        );
+        await tx.query('INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, \'system\', $2)',
+          [sessionId, OFFLINE_INTERRUPT_NOTICE]);
+      } else if (pendingTarget) {
+        await tx.query('UPDATE code_sessions SET dispatch_stop_run_id = $2, active_run_id = $2, updated_at = NOW() WHERE id = $1', [sessionId, runId]);
+      } else if (canBind && !slot.active_run_id) {
+        await tx.query('UPDATE code_sessions SET active_run_id = $2, updated_at = NOW() WHERE id = $1', [sessionId, runId]);
+      }
+      const batched = await withAttentionWriteBatch(tx, async () => {
+        if (interrupted) {
+          await invalidatePendingAttentionSources(tx, sessionId, 'offline');
+          await recordRunAttention(tx, sessionId, 'disconnected', {
+            dispatchSeq: modern ? input.dispatch_seq : null, runId,
+          });
+        }
+      });
+      return { itemId, interrupted, retired: !canBind, attention: batched.change };
+    }));
+    this.publishCodeAttention(result?.attention);
+    if (result?.itemId) this.broadcastQueueSent(sessionId, result.itemId, clientMsgId, runId);
+    if (result?.interrupted) {
+      this.clearTurnBuffer(`${sessionId}:${runId}`);
+      this.clientHub.broadcastToRole('owner', 'code.session.status', { sessionId, status: 'interrupted_offline' });
+    }
+    if (result?.retired && result.itemId) await this.hooks.onCodeTerminalProcessed?.(sessionId);
+  }
+
+  private async hasHistoricalTerminal(tx: DbTx, sessionId: string, runId: string): Promise<boolean> {
+    const [terminal] = await tx.query(
+      `SELECT seq FROM code_session_events WHERE code_session_id = $1 AND run_id = $2 AND run_id IS NOT NULL
+          AND kind IN ('done','error') AND payload->>'terminalApplied' = 'true' ORDER BY seq DESC LIMIT 1`,
+      [sessionId, runId]
+    );
+    return Boolean(terminal);
+  }
+
+  private async handleQueueReceiptResult(payload: Record<string, unknown>, socket: WebSocket): Promise<void> {
+    const sessionId = String(payload.sessionId ?? '');
+    const frame = readDispatchFrame(payload);
+    const receiptStore = this.receiptStoreId?.toLowerCase() ?? null;
+    if (!UUID_PATTERN.test(sessionId) || !frame?.clientMsgId || payload.found !== false ||
+        !receiptStore || String(payload.receiptStoreId ?? '').toLowerCase() !== receiptStore) return;
+    const { clientMsgId, leaseToken, dispatchSeq } = frame;
+    const reason = '主力电脑没有此任务的接收记录，执行结果未知';
+    const result = await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
+      const slot = await this.lockDispatchSession(tx, sessionId, socket);
+      if (!slot) return;
+      const queue = await this.lockDispatchQueue(tx, sessionId, clientMsgId);
+      if (queue && (queue.status !== 'sending' || queue.lease_mode !== 'receipt' || queue.lease_token !== leaseToken ||
+          !['call_pending', 'invoked'].includes(queue.lease_transport_state ?? ''))) return;
+      if (!queue && leaseToken) return;
+      const input = await readCodeDispatchInput(tx, sessionId, clientMsgId);
+      if (input?.dispatch_seq != null && String(input.dispatch_seq) !== dispatchSeq) return;
+      if (input?.dispatch_receipt_store_id &&
+          input.dispatch_receipt_store_id.toLowerCase() !== receiptStore) return;
+      if (!queue && (!input || !['call_pending', 'invoked'].includes(input.dispatch_transport_state ?? '') ||
+          input.dispatch_receipt_store_id?.toLowerCase() !== receiptStore || input.dispatch_close_reason)) return;
+      if (queue) await tx.query(
+        `UPDATE code_send_queue SET status = 'canceled', error = $2, last_error = $2, lease_token = NULL,
+            lease_mode = NULL, lease_transport_state = NULL, updated_at = NOW() WHERE id = $1`, [queue.id, reason]
+      );
+      let deliveryUnknown: { scopeKey: string } | null = null;
+      {
+        let rawSnapshot = input?.context_exclusion_snapshot;
+        if (rawSnapshot == null && queue) {
+          const [queueSnapshot] = await tx.query<{ context_exclusion_snapshot: unknown }>(
+            'SELECT context_exclusion_snapshot FROM code_send_queue WHERE id=$1', [queue.id]
+          );
+          rawSnapshot = queueSnapshot?.context_exclusion_snapshot;
+        }
+        const snapshot = ContextExclusionSnapshotSchema.safeParse(rawSnapshot);
+        if (snapshot.success && contextExclusionIds(snapshot.data).length) {
+          const [messageRow] = input ? await tx.query<{ context_delivery: unknown }>(
+            'SELECT context_delivery FROM code_messages WHERE code_session_id=$1 AND client_msg_id=$2', [sessionId, clientMsgId]
+          ) : [];
+          const [queueRow] = queue ? await tx.query<{ context_delivery: unknown }>(
+            'SELECT context_delivery FROM code_send_queue WHERE id=$1', [queue.id]
+          ) : [];
+          const existing = readContextDelivery(messageRow?.context_delivery) ?? readContextDelivery(queueRow?.context_delivery);
+          const unknown = unknownContextDelivery(clientMsgId, snapshot.data, existing);
+          if (unknown && (!existing || existing.state === 'pending')) {
+            await tx.query('UPDATE code_messages SET context_delivery=$3::jsonb WHERE code_session_id=$1 AND client_msg_id=$2',
+              [sessionId, clientMsgId, JSON.stringify(unknown)]);
+            await tx.query('UPDATE code_send_queue SET context_delivery=$3::jsonb WHERE code_session_id=$1 AND client_msg_id=$2',
+              [sessionId, clientMsgId, JSON.stringify(unknown)]);
+            deliveryUnknown = { scopeKey: snapshot.data.scopeKey };
+          }
+        }
+      }
+      const interrupted = slot.active_dispatch_client_msg_id === clientMsgId && !stopping(slot);
+      if (interrupted) {
+        await closeActiveCodeDispatch(tx, sessionId, 'interrupted');
+        await tx.query(
+          `UPDATE code_sessions SET status = 'interrupted_offline', legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+             recovery_batch = recovery_batch + 1,
+             recovery_status = CASE WHEN external_session_ref IS NOT NULL THEN 'pending' ELSE recovery_status END,
+             updated_at = NOW() WHERE id = $1`, [sessionId]
+        );
+      } else if (input) {
+        await tx.query(`UPDATE code_messages SET dispatch_close_reason = COALESCE(dispatch_close_reason, 'canceled'),
+         dispatch_changed_at = NOW() WHERE code_session_id = $1 AND client_msg_id = $2`, [sessionId, clientMsgId]);
+      }
+      await tx.query('INSERT INTO code_messages (code_session_id, sender_type, content) VALUES ($1, \'system\', $2)',
+        [sessionId, reason]);
+      const batched = await withAttentionWriteBatch(tx, async () => {
+        if (interrupted) {
+          await invalidatePendingAttentionSources(tx, sessionId, 'offline');
+          await recordRunAttention(tx, sessionId, 'disconnected', {
+            dispatchSeq: slot.active_dispatch_seq, runId: slot.active_run_id,
+          });
+        }
+      });
+      return { queueId: queue?.id, interrupted, attention: batched.change, deliveryUnknown };
+    }));
+    this.publishCodeAttention(result?.attention);
+    if (result?.deliveryUnknown) {
+      await this.publishContextDeliveryChanged(sessionId, result.deliveryUnknown.scopeKey, clientMsgId);
+    }
+    if (result?.queueId) this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
+      sessionId, itemId: result.queueId, clientMsgId, status: 'canceled', error: reason,
+    });
+    if (result?.interrupted) this.clientHub.broadcastToRole('owner', 'code.session.status', {
+      sessionId, status: 'interrupted_offline',
+    });
+    if (result?.interrupted) await this.hooks.onCodeDispatchInterrupted?.(sessionId);
+    if (result) await this.hooks.onCodeTerminalProcessed?.(sessionId);
+  }
+
+  private async handleAbortAck(payload: Record<string, unknown>, socket: WebSocket): Promise<void> {
+    const sessionId = String(payload.sessionId ?? '');
+    const stopEpoch = readDispatchVersion(payload.stopEpoch);
+    const frame = readDispatchFrame(payload);
+    if (!UUID_PATTERN.test(sessionId) || !stopEpoch || !frame || !this.receiptStoreId ||
+        payload.receiptStoreId !== this.receiptStoreId) return;
+    await withCodeSessionDispatch(this.dbContext, sessionId, async () => {
+      const settled = await this.dbContext.withTransaction(async (tx) => {
+        const slot = await this.lockDispatchSession(tx, sessionId, socket);
+        if (payload.receiptStoreId !== this.receiptStoreId || socket !== this.socket) return false;
+        if (!slot) {
+          if (this.nodeId) await confirmRevokedSessionStop(tx, this.nodeId, sessionId, stopEpoch, frame.runId);
+          return false;
+        }
+        return settleCodeStop(tx, sessionId, stopEpoch, frame.runId);
+      });
+      if (settled) this.notifyStopConfirmed(sessionId);
+    });
+  }
+
+  private notifyStopConfirmed(sessionId: string): void {
+    this.clearCodeSessionBuffers(sessionId);
+    const onConfirmed = this.hooks.onCodeStopConfirmed ?? this.hooks.onCodeTerminalProcessed;
+    void onConfirmed?.(sessionId).catch((error: unknown) => {
+      this.logger.warn({ sessionId, errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+        '停止确认后的会话对账失败');
+    });
+  }
+
+  /** 调用方已在会话锁下校验原轮身份和租约。流证据也能结清已重新领取的同一轮。 */
+  private async markQueueItemSent(tx: DbTx, sessionId: string, clientMsgId: string, runId: string | null): Promise<string | null> {
+    const [item] = await tx.query<{ id: string }>(
+      `UPDATE code_send_queue SET status = 'sent', worker_ack_at = NOW(), run_id = COALESCE(run_id, $3),
+          lease_token = NULL, lease_mode = NULL, lease_transport_state = NULL, updated_at = NOW()
+        WHERE code_session_id = $1 AND client_msg_id = $2 AND (status = 'sending' OR (status = 'queued' AND attempts > 0))
+          AND (run_id IS NULL OR run_id = $3)
+          AND NOT EXISTS (SELECT 1 FROM code_messages m WHERE m.code_session_id = $1 AND m.client_msg_id = $2
+            AND (m.dispatch_close_reason IN ('canceled','aborted','blocked')
+              OR m.context_delivery->>'state' IN ('blocked','cancelled')))
+        RETURNING id`, [sessionId, clientMsgId, runId]
+    );
+    if (!item) return null;
+    if (clientMsgId.startsWith('subagent-wake:')) await tx.query(
+      `UPDATE code_sessions SET wake_delivered_at = COALESCE(wake_delivered_at, NOW()), updated_at = NOW()
+         WHERE id = $1 AND wake_client_msg_id = $2 AND wake_delivered_at IS NULL`, [sessionId, clientMsgId]
+    );
+    return item.id;
+  }
+
+  private broadcastQueueSent(
+    sessionId: string,
+    itemId: string,
+    clientMsgId: string,
+    runId: string | null
+  ): void {
     this.clientHub.broadcastToRole('owner', 'code.queue.updated', {
-      sessionId: row.code_session_id,
-      itemId: row.id,
+      sessionId,
+      itemId,
       clientMsgId,
       status: 'sent',
       runId,
@@ -2101,7 +3768,7 @@ export class WorkerHub {
 
   /** M1 S7：Worker 确认收到审批决议，更新下发回执并广播 */
   private async handleApprovalAck(
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>, socket = this.socket
   ): Promise<void> {
     const workerReqId = String(payload.workerReqId ?? '');
     if (!workerReqId) return;
@@ -2109,16 +3776,16 @@ export class WorkerHub {
       typeof payload.receivedAt === 'string'
         ? payload.receivedAt
         : new Date().toISOString();
-    const rows = await this.dbContext.query<{
-      id: string;
-      code_session_id: string;
-    }>(
-      `UPDATE code_approvals
-          SET delivery_status = 'received', received_at = $2
-        WHERE worker_req_id = $1 AND status <> 'pending'
-        RETURNING id, code_session_id`,
-      [workerReqId, receivedAt]
-    );
+    const [approval] = await this.dbContext.query<{ code_session_id: string }>(
+      'SELECT code_session_id FROM code_approvals WHERE worker_req_id = $1', [workerReqId]);
+    if (!approval) return;
+    const rows = await withCodeSessionDispatch(this.dbContext, approval.code_session_id, () => this.dbContext.withTransaction(async (tx) => {
+      if (!(await this.lockDispatchSession(tx, approval.code_session_id, socket))) return [];
+      return tx.query<{ id: string; code_session_id: string }>(
+        `UPDATE code_approvals SET delivery_status = 'received', received_at = $3
+           WHERE worker_req_id = $1 AND code_session_id = $2 AND status <> 'pending'
+           RETURNING id, code_session_id`, [workerReqId, approval.code_session_id, receivedAt]);
+    }));
     const row = rows[0];
     if (!row) return;
     this.clientHub.broadcastToRole('owner', 'code.approval.delivery', {
@@ -2131,26 +3798,37 @@ export class WorkerHub {
 
   /** M1 S6：Worker 报告工具调用撤回，关闭待决审批并广播 */
   private async handleApprovalWithdrawn(
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>, socket = this.socket
   ): Promise<void> {
+    const sessionId = String(payload.sessionId ?? '');
     const workerReqId = String(payload.workerReqId ?? '');
-    if (!workerReqId) return;
+    if (!sessionId || !workerReqId) return;
     const reason =
       typeof payload.reason === 'string' && payload.reason.trim()
         ? payload.reason.trim().slice(0, 500)
         : '工具调用已撤回';
-    const rows = await this.dbContext.query<{
-      id: string;
-      code_session_id: string;
-    }>(
-      `UPDATE code_approvals
+    // 撤回与紧随其后的轮次终态按会话入队，避免查询审批时终态先关闭活动槽。
+    const result = await this.withCurrentCodeFrame(sessionId, payload, socket, () => this.dbContext.withTransaction(async (tx) => {
+      const slot = await lockCodeDispatchSlot(tx, sessionId);
+      if (!slot || slot.archived_at) return { rows: [], attention: undefined };
+      // 有效当轮身份也必须匹配统一原单资格；截止点前旧 pending 保持真实状态且不广播。
+      const rows = await tx.query<{ id: string; code_session_id: string }>(`UPDATE code_approvals a
           SET status = 'withdrawn', delivery_status = 'received',
-              closed_reason = $2, received_at = NOW(), decided_at = NOW()
-        WHERE worker_req_id = $1 AND status = 'pending'
-        RETURNING id, code_session_id`,
-      [workerReqId, reason]
-    );
-    for (const row of rows) {
+              closed_reason = $3, received_at = NOW(), decided_at = NOW()
+        FROM code_sessions s
+        JOIN authorized_projects p ON p.id = s.project_id
+        WHERE a.worker_req_id = $1 AND a.code_session_id = $2 AND s.id = a.code_session_id
+          AND ${sourceActivitySql('s', 'a')}
+        RETURNING a.id, a.code_session_id`,
+        [workerReqId, sessionId, reason]);
+      // 重复撤回、旧键、迟到或未改行时零副作用；确行变更时先整理会话等待态，再结清收件箱原单。
+      if (!rows.length) return { rows: [], attention: undefined };
+      await reconcileStaleWaitingStateTx(tx, slot);
+      const attention = await settlePendingAttention(tx, sessionId, { approvalIds: rows.map(({ id }) => id) }, 'source_invalid');
+      return { rows, attention };
+    }));
+    this.publishCodeAttention(result?.attention);
+    for (const row of result?.rows ?? []) {
       this.clientHub.broadcastToRole('owner', 'code.approval.resolved', {
         approvalId: row.id,
         codeSessionId: row.code_session_id,
@@ -2161,7 +3839,7 @@ export class WorkerHub {
   }
 
   private async handleQuestionRequested(
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>, socket = this.socket
   ): Promise<void> {
     if (this.closed) return;
     const sessionId = String(payload.sessionId ?? '');
@@ -2173,17 +3851,18 @@ export class WorkerHub {
       : [];
     const responseMode =
       payload.responseMode === 'followup' ? 'followup' : 'blocking';
-    await this.hooks.onQuestionRequested?.({
+    const notify = await this.withCurrentCodeFrame(sessionId, payload, socket, () => this.hooks.onQuestionRequested?.({
       sessionId,
       reqId,
       title,
       questions,
       responseMode,
-    });
+    }));
+    if (notify) await notify();
   }
 
   /** S1：原生会话 ID 首次取得后尽早保存，Worker 重启时按此续接 */
-  private async handleSessionRef(payload: Record<string, unknown>): Promise<void> {
+  private async handleSessionRef(payload: Record<string, unknown>, socket = this.socket): Promise<void> {
     if (this.closed) return;
     const sessionId = String(payload.sessionId ?? '');
     const externalSessionRef = String(payload.externalSessionRef ?? '').slice(
@@ -2191,14 +3870,15 @@ export class WorkerHub {
       128
     );
     if (!sessionId || !externalSessionRef) return;
-    await this.dbContext.query(
+    const rows = await this.withCurrentCodeFrame(sessionId, payload, socket, () => this.dbContext.query<{ id: string }>(
       `UPDATE code_sessions
        SET external_session_ref = $2, updated_at = NOW()
        WHERE id = $1
          AND (external_session_ref IS NULL OR external_session_ref = $2)
-         AND status NOT IN ('aborted', 'interrupted_offline')`,
+         AND status NOT IN ('aborted', 'interrupted_offline') RETURNING id`,
       [sessionId, externalSessionRef]
-    );
+    ));
+    if (!rows?.length) return;
     this.clientHub.broadcastToRole('owner', 'code.session_ref', {
       sessionId,
       externalSessionRef,
@@ -2207,16 +3887,16 @@ export class WorkerHub {
 
   /** B2-4：记录会话所属 provider 账号指纹（哈希），供恢复时校验 */
   private async handleSessionAccount(
-    payload: Record<string, unknown>
+    payload: Record<string, unknown>, socket = this.socket
   ): Promise<void> {
     const sessionId = String(payload.sessionId ?? '');
     const accountHash = String(payload.accountHash ?? '').slice(0, 128);
     if (!sessionId || !accountHash) return;
-    await this.dbContext.query(
+    await this.withCurrentCodeFrame(sessionId, payload, socket, () => this.dbContext.query(
       `UPDATE code_sessions
          SET recovery_account_hash = $2, updated_at = NOW()
        WHERE id = $1`,
       [sessionId, accountHash]
-    );
+    ));
   }
 }

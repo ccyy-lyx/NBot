@@ -10,6 +10,8 @@ import {
   randomBytes,
   scrypt,
   timingSafeEqual,
+  type CipherGCM,
+  type DecipherGCM,
 } from 'node:crypto';
 import { promisify } from 'node:util';
 
@@ -73,10 +75,11 @@ export function decryptSecret(payload: string, masterKey?: string): string {
 /**
  * 二进制流加密（用于 PostgreSQL 异地备份文件）：输出头 12 字节 IV + 16 字节 GCM Tag + 密文。
  */
-export function encryptBuffer(data: Buffer, keyMaterial: string): Buffer {
+export function encryptBuffer(data: Buffer, keyMaterial?: string, aad?: Buffer): Buffer {
   const key = deriveAesKey(keyMaterial);
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv(AES_ALGO, key, iv);
+  if (aad) cipher.setAAD(aad);
   const encrypted = Buffer.concat([cipher.update(data), cipher.final()]);
   const tag = cipher.getAuthTag();
   return Buffer.concat([iv, tag, encrypted]);
@@ -85,7 +88,7 @@ export function encryptBuffer(data: Buffer, keyMaterial: string): Buffer {
 /**
  * 二进制流解密并校验 GCM 认证标签；任一字节篡改立即抛错拒绝恢复。
  */
-export function decryptBuffer(encryptedBlob: Buffer, keyMaterial: string): Buffer {
+export function decryptBuffer(encryptedBlob: Buffer, keyMaterial?: string, aad?: Buffer): Buffer {
   if (encryptedBlob.length < IV_BYTES + TAG_BYTES) {
     throw new Error('加密数据长度不足，无法校验完整性');
   }
@@ -95,8 +98,42 @@ export function decryptBuffer(encryptedBlob: Buffer, keyMaterial: string): Buffe
   const ciphertext = encryptedBlob.subarray(IV_BYTES + TAG_BYTES);
 
   const decipher = createDecipheriv(AES_ALGO, key, iv);
+  if (aad) decipher.setAAD(aad);
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+/**
+ * 创建流式 AES-256-GCM 解密器：调用方须先核对认证标签并在 final() 校验通过后才消费输出，
+ * 用于大备份外层按块解密，避免把整包密文或明文压缩内容一次读入内存。
+ */
+export function createAesGcmStreamDecipher(
+  keyMaterial: string | undefined,
+  iv: Buffer,
+  authTag: Buffer,
+  aad?: Buffer
+): DecipherGCM {
+  if (iv.length !== IV_BYTES || authTag.length !== TAG_BYTES) {
+    throw new Error('密文初始化向量或认证标签长度无效');
+  }
+  const decipher = createDecipheriv(AES_ALGO, deriveAesKey(keyMaterial), iv);
+  if (aad) decipher.setAAD(aad);
+  decipher.setAuthTag(authTag);
+  return decipher as DecipherGCM;
+}
+
+/**
+ * 创建流式 AES-256-GCM 加密器（返回随机 IV），用于私有临时暂存分块加密。
+ * 调用方需自行维护每条消息唯一 IV 与附加认证数据，并在 final() 写入认证标签。
+ */
+export function createAesGcmStreamCipher(
+  keyMaterial: string | undefined,
+  aad?: Buffer
+): { cipher: CipherGCM; iv: Buffer } {
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv(AES_ALGO, deriveAesKey(keyMaterial), iv);
+  if (aad) cipher.setAAD(aad);
+  return { cipher: cipher as CipherGCM, iv };
 }
 
 /**

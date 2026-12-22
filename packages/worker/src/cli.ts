@@ -42,7 +42,8 @@ async function main(): Promise<void> {
     hubWsUrl,
     workerToken,
     nodeKey,
-    authorizedDirs: parseAuthorizedDirs(process.env.NBOT_AUTHORIZED_DIRS),
+    authorizedDirs: [],
+    readOnlyDirs: parseAuthorizedDirs(process.env.NBOT_AUTHORIZED_DIRS),
     codingFlowSourcePath: process.env.CODING_FLOW_SOURCE_PATH?.trim() || undefined,
   });
 

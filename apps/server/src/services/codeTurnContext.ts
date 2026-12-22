@@ -2,6 +2,12 @@
  * Code 轮次派发上下文（apps/server）
  * 职责：集中构造 code.run_turn 载荷，避免路由与 Hub 自动派活两处字段漂移。
  */
+import {
+  ContextExclusionIdsSchema,
+  ContextExclusionSnapshotSchema,
+  type ContextExclusionSnapshot,
+  type WorkflowItemId,
+} from '@nbot/shared';
 import type {
   CodeAgentId,
   CodeAttachmentMetaDto,
@@ -16,7 +22,8 @@ import type {
   WorkflowSkillId,
 } from '@nbot/shared';
 import type { DbTx } from '../db/index.js';
-import { AppError } from '../lib/errors.js';
+import { AppError, contextExclusionError } from '../lib/errors.js';
+import { applicableExclusionIds } from './codeDispatchState.js';
 import { signSubagentToken } from './subagentToken.js';
 
 /** B2-1：Code 会话 MCP 注入配置；未配置时不注入 nbot-code */
@@ -71,6 +78,7 @@ export interface CodeTurnSessionRow {
   active_run_id?: string | null;
   /** B2-4：恢复未完成时禁止派发新轮次 */
   recovery_status?: CodeRecoveryStatus | null;
+  context_prefs_revision?: string | null;
 }
 
 export interface CodeTurnPayloadInput {
@@ -83,6 +91,26 @@ export interface CodeTurnPayloadInput {
   handoffSummary?: string;
   /** B2-1：nbot-code MCP 配置；缺省不注入 */
   mcpServers?: unknown[];
+  contextExclusion?: ContextExclusionSnapshot | null;
+}
+
+/** 自动生成的运行使用自身会话偏好。旧任务的 NULL 快照仍以任务原始选择为准。 */
+export function generatedContextExclusionIds(value: unknown, mode: unknown, skill: WorkflowSkillId): WorkflowItemId[] {
+  const parsed = ContextExclusionIdsSchema.safeParse(value ?? []);
+  if (!parsed.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+  return applicableExclusionIds(parsed.data, mode, skill);
+}
+
+/** 发送前二次确认准备载荷所依赖的会话配置。 */
+export function sameCodeTurnSettings(before: CodeTurnSessionRow, after: CodeTurnSessionRow): boolean {
+  return before.project_id === after.project_id && before.worker_node_id === after.worker_node_id &&
+    before.project_abs_path === after.project_abs_path && before.agent_id === after.agent_id &&
+    before.external_session_ref === after.external_session_ref && before.permission_mode === after.permission_mode &&
+    before.model_id === after.model_id && before.reasoning_effort === after.reasoning_effort &&
+    JSON.stringify(before.model_options) === JSON.stringify(after.model_options) &&
+    before.runtime_kind === after.runtime_kind && before.workflow_mode === after.workflow_mode &&
+    before.web_search_mode === after.web_search_mode && before.active_workflow_skill === after.active_workflow_skill &&
+    (before.recovery_status !== 'recovering' || before.context_prefs_revision === after.context_prefs_revision);
 }
 
 /** JSONB 对象 -> DTO 数组；旧会话空对象返回空数组 */
@@ -136,7 +164,7 @@ export async function loadCodeTurnSession(
             s.agent_id, s.active_workflow_skill, s.status, s.external_session_ref,
             s.permission_mode, s.model_id, s.reasoning_effort, s.model_options,
             s.runtime_kind, s.workflow_mode, s.web_search_mode,
-            s.archived_at, s.stop_requested_at, s.active_run_id
+            s.archived_at, s.stop_requested_at, s.active_run_id, s.recovery_status, s.context_prefs_revision::text
        FROM code_sessions s
        JOIN authorized_projects p ON p.id = s.project_id
       WHERE s.id = $1`,
@@ -241,41 +269,50 @@ export async function resolveEffectivePermission(
   db: DbTx,
   sessionId: string
 ): Promise<CodePermissionMode> {
+  return (await resolveEffectivePermissions(db, { sessionId })).get(sessionId) ?? 'readonly';
+}
+
+/** 握手与单会话派发使用同一条父链权限规则。 */
+export async function resolveEffectivePermissions(
+  db: DbTx,
+  owner: { sessionId: string } | { nodeId: string } | { subtreeId: string }
+): Promise<Map<string, CodePermissionMode>> {
   const rows = await db.query<{
-    id: string;
+    session_id: string;
     permission_mode: CodePermissionMode;
-    depth: number | string;
     role: string | null;
   }>(
-    `WITH RECURSIVE chain AS (
-       SELECT id, parent_session_id, permission_mode, 0 AS depth
-         FROM code_sessions WHERE id = $1
+    `WITH RECURSIVE ${'subtreeId' in owner ? `affected AS (
+       SELECT id FROM code_sessions WHERE id=$1
+       UNION SELECT s.id FROM code_sessions s JOIN affected a ON s.parent_session_id=a.id
+     ), ` : ''}chain AS (
+       SELECT s.id AS session_id, s.id, s.parent_session_id, s.permission_mode, 0 AS depth
+         FROM code_sessions s
+        WHERE ${'sessionId' in owner ? 's.id = $1' : 'subtreeId' in owner ? 's.id IN (SELECT id FROM affected)' :
+          's.project_id IN (SELECT id FROM authorized_projects WHERE worker_node_id = $1)'}
        UNION ALL
-       SELECT s.id, s.parent_session_id, s.permission_mode, chain.depth + 1
+       SELECT chain.session_id, s.id, s.parent_session_id, s.permission_mode, chain.depth + 1
          FROM code_sessions s
          JOIN chain ON s.id = chain.parent_session_id
         WHERE chain.depth < 6
      )
-     SELECT chain.id, chain.permission_mode, chain.depth, r.role
+     SELECT chain.session_id, chain.permission_mode, r.role
        FROM chain
        LEFT JOIN LATERAL (
          SELECT role FROM code_subagent_runs
           WHERE child_session_id = chain.id
           ORDER BY created_at DESC LIMIT 1
        ) r ON TRUE
-      ORDER BY chain.depth ASC`,
-    [sessionId]
+      ORDER BY chain.session_id, chain.depth`,
+    ['sessionId' in owner ? owner.sessionId : 'subtreeId' in owner ? owner.subtreeId : owner.nodeId]
   );
-  if (rows.length === 0) return 'readonly';
-  let effective: CodePermissionMode = 'full';
+  const permissions = new Map<string, CodePermissionMode>();
   for (const row of rows) {
-    if (row.role === 'reviewer') return 'readonly';
-    const mode = row.permission_mode ?? 'readonly';
-    if (PERMISSION_RANK[mode] < PERMISSION_RANK[effective]) {
-      effective = mode;
-    }
+    const effective = permissions.get(row.session_id) ?? 'full';
+    const mode = row.role === 'reviewer' ? 'readonly' : row.permission_mode ?? 'readonly';
+    permissions.set(row.session_id, PERMISSION_RANK[mode] < PERMISSION_RANK[effective] ? mode : effective);
   }
-  return effective;
+  return permissions;
 }
 
 /** M9 S4a：切换 Agent 后，仅在下一条用户消息携带一次交接摘要；之后不重复灌入 */
@@ -310,6 +347,12 @@ export async function buildCodeRunTurnPayload(
   session: CodeTurnSessionRow,
   input: CodeTurnPayloadInput
 ): Promise<Record<string, unknown>> {
+  let contextExclusion: ContextExclusionSnapshot | undefined;
+  if (input.contextExclusion != null) {
+    const parsed = ContextExclusionSnapshotSchema.safeParse(input.contextExclusion);
+    if (!parsed.success) throw contextExclusionError('CONTEXT_EXCLUSION_UNSUPPORTED');
+    contextExclusion = parsed.data;
+  }
   const cwd = await resolveSessionWorkdir(db, session.id);
   const permissionMode = await resolveEffectivePermission(db, session.id);
   return {
@@ -332,6 +375,7 @@ export async function buildCodeRunTurnPayload(
     attachments: input.attachments,
     handoffSummary: input.handoffSummary,
     clientMsgId: input.clientMsgId,
+    ...(contextExclusion ? { contextExclusion } : {}),
     ...(input.leaseToken ? { leaseToken: input.leaseToken } : {}),
   };
 }

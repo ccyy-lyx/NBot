@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   BUILTIN_WORKFLOW_SKILLS,
+  type WorkflowItemId,
   type WorkflowSkillId,
   type WorkflowSkillMeta,
 } from '@nbot/shared';
@@ -102,6 +103,8 @@ export interface WorkflowPromptInjectionOptions {
   cwd?: string;
   /** 目标项目已有自有规则文件（只读探测结果），用于强调项目优先 */
   detectedProjectRules?: string[];
+  /** 本次任务冻结的排除项；替代文本同样不得重新暴露被排除内容或路径 */
+  excludedIds?: readonly WorkflowItemId[];
 }
 
 /** 完整文本注入结果（对齐既有 buildWorkflowWrappedPrompt 的 finalPrompt 字段） */
@@ -501,9 +504,11 @@ export class WorkflowBundleMount {
    * - 不支持或尚未 prepare 则返回空数组（调用方回退完整文本注入）。
    */
   public additionalDirectoriesSupported(
-    providerCapabilities?: WorkflowProviderCapabilities | null
+    providerCapabilities?: WorkflowProviderCapabilities | null,
+    excludedIds: readonly WorkflowItemId[] = []
   ): string[] {
-    if (!this.prepared) return [];
+    // 整份工作流目录包含所有技能说明；有排除项时不能作为额外目录暴露给助手。
+    if (!this.prepared || excludedIds.length > 0) return [];
     return supportsAdditionalDirectories(providerCapabilities)
       ? [this.prepared.dir]
       : [];
@@ -532,6 +537,13 @@ export class WorkflowBundleMount {
     const skill: WorkflowSkillId = skillMeta.id;
     const entryPath = path.join(bundle.dir, AGENTS_FILE);
     const resourcePaths = collectResourcePaths(bundle.dir);
+    const excluded = new Set<WorkflowItemId>(options.excludedIds ?? []);
+    const skillItemId: WorkflowItemId = skill === 'auto' ? 'builtin.entry' : `builtin.skill:${skill}`;
+    const skillExcluded = excluded.has(skillItemId);
+    const generalExcluded = excluded.has('builtin.general');
+    const filteredDetectedRules = (options.detectedProjectRules ?? []).filter((rule) =>
+      !(rule === 'AGENTS.md' && excluded.has('project.hint:agents')) &&
+      !(rule === '.agents/rules/项目基线.md' && excluded.has('project.hint:baseline')));
 
     if (skill === 'none') {
       return {
@@ -543,70 +555,93 @@ export class WorkflowBundleMount {
       };
     }
 
-    const agentsMd = readTextFile(entryPath, '工作流入口 AGENTS.md');
-    const generalRulesMd = readTextFile(
-      path.join(bundle.dir, ...GENERAL_RULES_FILE.split('/')),
-      '通用工程与表达底线'
-    );
+    const agentsMd = skillExcluded ? '' : readTextFile(entryPath, '工作流入口 AGENTS.md');
+    const generalRulesMd = generalExcluded
+      ? ''
+      : readTextFile(path.join(bundle.dir, ...GENERAL_RULES_FILE.split('/')), '通用工程与表达底线');
 
-    let skillText: string;
-    if (skill === 'auto') {
-      skillText = agentsMd;
-    } else {
-      const skillPath = path.join(
-        bundle.dir,
-        '.agents',
-        'skills',
-        skill,
-        'SKILL.md'
-      );
-      skillText = readTextFile(skillPath, `技能 ${skill} 的 SKILL.md`);
+    let skillText = '';
+    if (!skillExcluded) {
+      if (skill === 'auto') {
+        skillText = agentsMd;
+      } else {
+        const skillPath = path.join(
+          bundle.dir,
+          '.agents',
+          'skills',
+          skill,
+          'SKILL.md'
+        );
+        skillText = readTextFile(skillPath, `技能 ${skill} 的 SKILL.md`);
+      }
     }
 
     const lines: string[] = [
       '【NBot 内置编程工作流（完整文本注入 · 不截断）】',
       `- 工作流版本：${bundle.version}`,
-      `- 工作流只读目录：${bundle.dir}`,
-      `- 入口规则文件：${entryPath}`,
-      '- 技能清单（当前支持的全部 10 项）：',
-      ...bundle.skills.map(
-        (item) => `  - ${item.id}：${item.shortName}（${item.description}）`
-      ),
     ];
-
-    if (resourcePaths.length > 0) {
+    if (excluded.size === 0) {
       lines.push(
-        '- 资源与脚本路径（只读，可按绝对路径读取，不得复制进目标项目）：',
-        ...resourcePaths.map((resourcePath) => `  - ${resourcePath}`)
+        `- 工作流只读目录：${bundle.dir}`,
+        `- 入口规则文件：${entryPath}`,
+        '- 技能清单（当前支持的全部 10 项）：',
+        ...bundle.skills.map(
+          (item) => `  - ${item.id}：${item.shortName}（${item.description}）`
+        )
+      );
+      if (resourcePaths.length > 0) {
+        lines.push(
+          '- 资源与脚本路径（只读，可按绝对路径读取，不得复制进目标项目）：',
+          ...resourcePaths.map((resourcePath) => `  - ${resourcePath}`)
+        );
+      }
+    } else {
+      // 有排除项时不列出整个只读目录/资源清单，避免助手绕道读取被排除项。
+      const visibleSkills = bundle.skills.filter((item) =>
+        item.id === 'none' ? true :
+          excluded.has(item.id === 'auto' ? 'builtin.entry' : `builtin.skill:${item.id}`) ? false : true);
+      lines.push(
+        '- 技能清单（仅保留本次未排除项）：',
+        ...visibleSkills.map((item) => `  - ${item.id}：${item.shortName}（${item.description}）`)
       );
     }
 
     lines.push(
       '',
       '【零污染与只读铁律】',
-      '- 严禁向目标项目创建、修改或覆盖 `AGENTS.md`、`.agents/` 或任何工作流文件；也不得把工作流目录内容复制进目标项目。',
+      excluded.has('project.hint:agents') || excluded.has('project.hint:baseline')
+        ? '- 严禁向目标项目创建、修改或覆盖项目自有规则文件或工作流规则目录下的任何工作流文件；也不得把工作流目录内容复制进目标项目。'
+        : '- 严禁向目标项目创建、修改或覆盖 `AGENTS.md`、`.agents/` 或任何工作流文件；也不得把工作流目录内容复制进目标项目。',
       '- 工作流目录位于 NBot 数据目录，是只读挂载；只能读取，不得写入、删除或改名。',
-      '- 目标项目已有的自有规则（AGENTS.md / .agents/rules/项目基线.md）优先级最高，必须遵守且不得覆盖。',
+      excluded.has('project.hint:agents') || excluded.has('project.hint:baseline')
+        ? '- 目标项目已有的自有规则优先级最高，必须遵守且不得覆盖。'
+        : '- 目标项目已有的自有规则（AGENTS.md / .agents/rules/项目基线.md）优先级最高，必须遵守且不得覆盖。',
       '- 只有主人任务确实需要时才改动目标项目的业务文件。'
     );
 
     if (options.cwd?.trim()) {
       lines.push(`- 当前目标项目：${options.cwd.trim()}`);
     }
-    if (options.detectedProjectRules && options.detectedProjectRules.length > 0) {
+    if (filteredDetectedRules.length > 0) {
       lines.push(
-        `- 已检测到目标项目自有规则：${options.detectedProjectRules.join('、')}；请优先遵守，严禁覆盖。`
+        `- 已检测到目标项目自有规则：${filteredDetectedRules.join('、')}；请优先遵守，严禁覆盖。`
       );
     }
 
-    lines.push(
-      '',
-      `【当前工作流技能规范：${skill}（完整原文）】`,
-      skillText,
-      '',
-      '【通用工程与表达底线（完整原文）】',
-      generalRulesMd
-    );
+    if (!skillExcluded) {
+      lines.push(
+        '',
+        `【当前工作流技能规范：${skill}（完整原文）】`,
+        skillText
+      );
+    }
+    if (!generalExcluded) {
+      lines.push(
+        '',
+        '【通用工程与表达底线（完整原文）】',
+        generalRulesMd
+      );
+    }
 
     if (options.userPrompt?.trim()) {
       lines.push('', '【主人原始任务指令】', options.userPrompt);
@@ -617,7 +652,7 @@ export class WorkflowBundleMount {
       appliedSkill: skill,
       workflowDir: bundle.dir,
       entryPath,
-      resourcePaths,
+      resourcePaths: excluded.size === 0 ? resourcePaths : [],
     };
   }
 

@@ -121,6 +121,163 @@ describe('OpenCode SSE 解析', () => {
   });
 });
 
+describe('OpenCode 真实接收证据', () => {
+  function promptFetch(
+    baseFetch: typeof fetch,
+    handler: (body: Record<string, unknown>, sessionRef: string) => Response
+  ): typeof fetch {
+    let sessionRef = '';
+    const wrapped = (async (...args: Parameters<typeof fetch>) => {
+      const [input, init] = args;
+      const url = String(input);
+      if (init?.method === 'POST' && (url.endsWith('/prompt') || url.endsWith('/message'))) {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return handler(body, sessionRef);
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+    // 会话 ID 在 open 之后由测试写入，供响应绑定校验使用。
+    (wrapped as unknown as { setSessionRef(value: string): void }).setSessionRef = (value: string) => {
+      sessionRef = value;
+    };
+    return wrapped;
+  }
+
+  function requestIdOf(body: Record<string, unknown>): string {
+    const metadata = body.metadata as Record<string, unknown> | undefined;
+    return String(metadata?.nbotRequestId ?? '');
+  }
+
+  async function runPrompt(
+    mock: MockServer,
+    handler: (body: Record<string, unknown>, sessionRef: string) => Response,
+    text: string,
+    onAccepted?: () => void | Promise<void>
+  ): Promise<AgentEvent[]> {
+    const fetchImpl = promptFetch(fetch, handler) as typeof fetch & { setSessionRef(value: string): void };
+    const runtime = makeRuntime(mock.url, { fetchImpl });
+    const session = await runtime.openSession(sessionOptions(`nbot-${Math.random().toString(36).slice(2)}`));
+    fetchImpl.setSessionRef(session.externalRef);
+    return collectEvents(session, { text, workflowSkill: 'auto', onAccepted });
+  }
+
+  const jsonResponse = (data: unknown) => new Response(JSON.stringify(data), {
+    status: 200, headers: { 'content-type': 'application/json' },
+  });
+  const sseResponse = (frames: string[]) => new Response(frames.join(''), {
+    status: 200, headers: { 'content-type': 'text/event-stream' },
+  });
+
+  it('只有绑定本轮会话与消息的结果/事件才确认一次，空 JSON、伪造会话、后续拒绝与断流不确认', async () => {
+    const mock = await startMock();
+    const direct = makeRuntime(mock.url);
+    expect(direct.isPromptResultAccepted({ sessionID: 'here', parts: [null] }, 'here', 'current')).toBe(false);
+    expect(direct.isPromptResultAccepted({ sessionID: 'here', parts: [{}] }, 'here', 'current')).toBe(false);
+    expect(direct.isPromptResultAccepted({
+      sessionID: 'here',
+      parts: [{ type: 'text', text: 'old', metadata: { nbotRequestId: 'other' } }],
+    }, 'here', 'current')).toBe(false);
+    let accepts = 0;
+    await runPrompt(mock, (body, ref) => jsonResponse({
+      info: { id: 'msg-1', sessionID: ref, role: 'assistant',
+        metadata: { nbotRequestId: requestIdOf(body) } },
+      parts: [{ type: 'text', text: '同步成功' }],
+    }), '同步确认', () => { accepts += 1; });
+    expect(accepts).toBe(1);
+
+    const negatives: Array<[(body: Record<string, unknown>, ref: string) => Response, string]> = [
+      [() => jsonResponse({}), '空 JSON'],
+      [(_body, ref) => jsonResponse({ sessionID: ref, parts: [null] }), 'JSON 空 part'],
+      [(_body, ref) => jsonResponse({ sessionID: ref, parts: [{}] }), 'JSON 无类型 part'],
+      [(_body, ref) => jsonResponse({ sessionID: ref, parts: [{ type: 'text' }] }), 'JSON 无内容无标识 part'],
+      [(_body, ref) => jsonResponse({ sessionID: ref, parts: [{ type: 'text', text: '' }] }), 'JSON 空文本 part'],
+      [(_body, ref) => jsonResponse({
+        sessionID: ref,
+        parts: [{ type: 'text', text: 'old', metadata: { nbotRequestId: 'other' } }],
+      }), 'JSON part 跨轮请求标识'],
+      [(_body, ref) => jsonResponse({
+        sessionID: ref,
+        parts: [{ type: 'text', text: '冲突', sessionID: `${ref}-other` }],
+      }), 'JSON part 会话冲突'],
+      [(_body, ref) => jsonResponse({
+        info: { id: 'msg-x', sessionID: `${ref}-forged`, role: 'assistant' },
+        parts: [{ type: 'text', text: '伪造会话' }],
+      }), '伪造会话'],
+      [(body, ref) => jsonResponse({
+        info: { id: 'msg-w', sessionID: ref, metadata: { nbotRequestId: `${requestIdOf(body)}-wrong` } },
+        parts: [{ type: 'text', text: '错请求标识' }],
+      }), '请求标识不匹配'],
+      [(_body, ref) => jsonResponse({
+        info: { id: 'msg-e', sessionID: ref, error: { message: '后续拒绝' } }, parts: [],
+      }), '后续拒绝'],
+      [(_body, ref) => sseResponse([
+        'event: server.connected\ndata: {"type":"server.connected"}\n\n',
+        `event: session.status\ndata: {"type":"session.status","properties":{"sessionID":"${ref}"}}\n\n`,
+      ]), '普通 SSE 状态'],
+      [() => sseResponse([
+        'event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"other","part":{"id":"p1","sessionID":"other","type":"text","text":"越权"}}}\n\n',
+      ]), '伪造事件会话'],
+      [(_body, ref) => sseResponse([
+        `event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"other","part":{"id":"p1","sessionID":"${ref}","type":"text","text":"冲突"}}}\n\n`,
+      ]), 'SSE 会话字段冲突'],
+      [(_body, ref) => sseResponse([
+        `event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"${ref}","part":{"id":"p1","sessionID":"${ref}","type":"text","text":"old","metadata":{"nbotRequestId":"other"}}}}\n\n`,
+      ]), 'SSE 跨轮请求标识'],
+      [(_body, ref) => sseResponse([
+        `event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"${ref}","part":{"sessionID":"${ref}","type":"text"}}}\n\n`,
+      ]), 'SSE 无内容无标识 part'],
+      [(_body, ref) => sseResponse([
+        `event: message.updated\ndata: {"type":"message.updated","properties":{"info":{"sessionID":"${ref}","role":"assistant"}}}\n\n`,
+      ]), 'SSE 消息无标识'],
+      [(_body, ref) => sseResponse([
+        `event: session.error\ndata: {"type":"session.error","properties":{"sessionID":"${ref}","error":{"message":"拒绝"}}}\n\n`,
+      ]), 'SSE 拒绝'],
+    ];
+    for (const [handler, label] of negatives) {
+      let called = 0;
+      const events = await runPrompt(mock, handler, label, () => { called += 1; });
+      expect(called, label).toBe(0);
+      expect(events.some((event) => event.kind === 'done' || event.kind === 'error')).toBe(true);
+    }
+
+    let cutCalled = 0;
+    await runPrompt(mock, () => new Response(new ReadableStream({
+      start(controller) { controller.error(new Error('模拟断流')); },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }), '断流', () => {
+      cutCalled += 1;
+    });
+    expect(cutCalled).toBe(0);
+
+    let sseCalled = 0;
+    const sseFrames = [
+      `event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"REF","part":{"id":"p1","sessionID":"REF","type":"text","text":"首事件"}}}\n\n`,
+      `event: message.part.updated\ndata: {"type":"message.part.updated","properties":{"sessionID":"REF","part":{"id":"p2","sessionID":"REF","type":"text","text":"第二事件"}}}\n\n`,
+    ];
+    const sseEvents = await runPrompt(mock, (_body, ref) => sseResponse(sseFrames.map((frame) => frame.replaceAll('REF', ref))),
+      'SSE 多次事件', () => { sseCalled += 1; });
+    expect(sseCalled).toBe(1);
+    expect(textOf(sseEvents)).toContain('首事件');
+    expect(textOf(sseEvents)).toContain('第二事件');
+
+    let messageUpdatedCalled = 0;
+    await runPrompt(mock, (_body, ref) => sseResponse([
+      `event: message.updated\ndata: {"type":"message.updated","properties":{"info":{"id":"msg-u1","sessionID":"${ref}","role":"assistant"}}}\n\n`,
+      `event: session.idle\ndata: {"type":"session.idle","properties":{"sessionID":"${ref}"}}\n\n`,
+    ]), '消息更新确认', () => { messageUpdatedCalled += 1; });
+    expect(messageUpdatedCalled).toBe(1);
+
+    let failedCalls = 0;
+    await runPrompt(mock, (_body, ref) => jsonResponse({
+      info: { id: 'msg-f', sessionID: ref, role: 'assistant' },
+      parts: [{ type: 'text', text: '回调异常' }],
+    }), '回调异常保持未知', () => {
+      failedCalls += 1;
+      throw new Error('模拟回执持久化失败');
+    });
+    expect(failedCalls).toBe(1);
+  });
+});
+
 describe('OpenCode server 原生运行时（mock HTTP/SSE）', () => {
   it('detect 读取 health 并通过 >=2.0.0 版本门禁', async () => {
     const mock = await startMock({ version: '2.4.5' });

@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CodeSessionDto, CodeSubagentRunDto, CodeWorkspaceStatusDto, UserSummary } from '@nbot/shared';
+import type { CodeSendQueueLookupDto, CodeSessionDto, CodeSubagentRunDto, CodeWorkspaceStatusDto, UserSummary } from '@nbot/shared';
 import { AppContent } from '../src/App';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
 
@@ -22,6 +22,14 @@ const workspace = {
   activeSessionCount: 2,
   createdAt: now,
 };
+
+function expectAlertText(message: string): HTMLElement {
+  const text = screen.getByText(message, { exact: true });
+  const alert = text.closest<HTMLElement>('[role="alert"]');
+  expect(alert).not.toBeNull();
+  expect(alert).toHaveTextContent(message);
+  return alert!;
+}
 const agents = Object.fromEntries(
   ['codex', 'claude', 'cursor', 'workbuddy', 'agy', 'dsh', 'opencode'].map((id) => [
     id,
@@ -64,6 +72,17 @@ let pauseSend: boolean;
 let pendingSendBody: Record<string, unknown> | undefined;
 let finishSend: ((response: Response) => void) | undefined;
 let includeChild: boolean;
+let sendQueueItems: Array<Record<string, unknown>>;
+let sendQueueStatuses: Record<string, CodeSendQueueLookupDto>;
+let sockets: FakeWebSocket[];
+let failSessionState: boolean;
+let holdNextQueueRead: boolean;
+let holdQueueSession: string | undefined;
+let finishQueueRead: ((response: Response) => void) | undefined;
+
+function isQueueRead(input: unknown, sessionId: string) {
+  return String(input).split('?')[0].endsWith(`/sessions/${sessionId}/send-queue`);
+}
 
 const childSession: CodeSessionDto = {
   ...makeSession('session-child', 'agy 子任务会话'),
@@ -85,6 +104,7 @@ class FakeWebSocket {
   onerror: ((event: Event) => void) | null = null;
 
   constructor(_url: string) {
+    sockets.push(this);
     queueMicrotask(() => {
       this.readyState = 1;
       this.onopen?.(new Event('open'));
@@ -134,7 +154,7 @@ async function mountWorkspace(online = false) {
   render(
     <AuthProvider
       disableAutoWs={!online}
-      initialSession={{ accessToken: 'test-token', refreshToken: 'test-refresh', user: owner }}
+      initialSession={{ apiBase: '', accessToken: 'test-token', refreshToken: 'test-refresh', user: owner, loginInstanceId: 'login-codeagentqueueapp-1', credentialRevision: 1, sid: null, dataEpoch: null }}
     >
       <WsBridge />
       <AppContent initialPath="/code" />
@@ -152,6 +172,13 @@ describe('agy 队列事件与 App 联动', () => {
     emitWs = undefined;
     pauseSend = false;
     includeChild = false;
+    failSessionState = false;
+    holdNextQueueRead = false;
+    holdQueueSession = undefined;
+    finishQueueRead = undefined;
+    sendQueueItems = [];
+    sendQueueStatuses = {};
+    sockets = [];
     pendingSendBody = undefined;
     finishSend = undefined;
     serverSessions = [makeSession('session-a', 'agy 会话甲'), makeSession('session-b', 'agy 会话乙')];
@@ -166,8 +193,29 @@ describe('agy 队列事件与 App 联动', () => {
       } else if (url.includes('/api/v1/code/status')) {
         data = status;
       } else if (url.includes('/api/v1/code/sessions/') && url.endsWith('/state')) {
+        if (failSessionState) {
+          return new Response(JSON.stringify({ ok: false, error: { code: 'INTERNAL_ERROR', message: 'failed', userMessage: '读取失败' } }), {
+            status: 500, headers: { 'Content-Type': 'application/json' },
+          });
+        }
         const session = serverSessions.find((item) => url.includes(item.id));
         data = { session };
+      } else if (isQueueRead(url, 'session-a') || isQueueRead(url, 'session-b')) {
+        const sessionId = isQueueRead(url, 'session-a') ? 'session-a' : 'session-b';
+        if (init?.method === 'POST') {
+          return new Response(JSON.stringify({ ok: false, error: {
+            code: 'INTERNAL_ERROR', message: 'queue rejected', userMessage: '排队暂不可用',
+          } }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (holdNextQueueRead && (!holdQueueSession || holdQueueSession === sessionId)) {
+          holdNextQueueRead = false;
+          return new Promise<Response>((resolve) => { finishQueueRead = resolve; });
+        }
+        const items = sendQueueItems.filter((item) => item.sessionId === sessionId);
+        const ids = new URL(url, 'http://localhost').searchParams.getAll('clientMsgId');
+        data = { items, ...(ids.length ? { statuses: Object.fromEntries(ids.map((id) => [
+          id, sendQueueStatuses[id] ?? { status: items.find((item) => item.clientMsgId === id)?.status ?? 'not_found' },
+        ])) } : {}) };
       } else if (url.endsWith('/sessions/session-a/subagents') && includeChild) {
         data = { items: [childRun] };
       } else if (url.endsWith('/sessions/session-child')) {
@@ -185,6 +233,210 @@ describe('agy 队列事件与 App 联动', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('WebSocket 重连后重新拉取队列，移除断线期间已结束的发送项', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    sendQueueItems = [{
+      id: 'queue-1', sessionId: 'session-a', clientMsgId: 'client-1',
+      content: '等待回执任务', workflowSkill: 'auto', attachments: [],
+      status: 'sending', position: 1, createdAt: now,
+    }];
+    await mountWorkspace(true);
+    expect(await screen.findByText('等待回执任务')).toBeInTheDocument();
+    await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+    const requestsBefore = vi.mocked(fetch).mock.calls.filter(([url]) =>
+      isQueueRead(url, 'session-a')
+    ).length;
+
+    sendQueueItems = [];
+    sendQueueStatuses = { 'client-1': { status: 'sent' } };
+    act(() => {
+      const currentSocket = sockets[sockets.length - 1];
+      currentSocket.readyState = 3;
+      currentSocket.onclose?.({ code: 1006 } as CloseEvent);
+      window.dispatchEvent(new Event('online'));
+    });
+
+    await waitFor(() => {
+      const requestsAfter = vi.mocked(fetch).mock.calls.filter(([url]) =>
+        isQueueRead(url, 'session-a')
+      ).length;
+      expect(requestsAfter).toBeGreaterThan(requestsBefore);
+      expect(screen.queryByText('等待回执任务')).not.toBeInTheDocument();
+    });
+  });
+
+  it('会话状态接口失败时，WebSocket 重连仍对账发送队列', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    sendQueueItems = [{
+      id: 'queue-1', sessionId: 'session-a', clientMsgId: 'review,fixture',
+      content: '等待回执任务', workflowSkill: 'auto', attachments: [],
+      status: 'sending', position: 1, createdAt: now,
+    }];
+    await mountWorkspace(true);
+    expect(await screen.findByText('等待回执任务')).toBeInTheDocument();
+    await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+    const requestsBefore = vi.mocked(fetch).mock.calls.filter(([url]) =>
+      isQueueRead(url, 'session-a')
+    ).length;
+
+    sendQueueItems = [];
+    sendQueueStatuses = { 'review,fixture': { status: 'canceled', error: '等待回执超时' } };
+    failSessionState = true;
+    act(() => {
+      const currentSocket = sockets[sockets.length - 1];
+      currentSocket.readyState = 3;
+      currentSocket.onclose?.({ code: 1006 } as CloseEvent);
+      window.dispatchEvent(new Event('online'));
+    });
+
+    await waitFor(() => {
+      const requestsAfter = vi.mocked(fetch).mock.calls.filter(([url]) =>
+        isQueueRead(url, 'session-a')
+      ).length;
+      expect(requestsAfter).toBeGreaterThan(requestsBefore);
+      expect(vi.mocked(fetch).mock.calls.some(([url]) =>
+        String(url).endsWith('/sessions/session-a/send-queue?clientMsgId=review%2Cfixture')
+      )).toBe(true);
+      expect(screen.queryByText('等待回执任务')).not.toBeInTheDocument();
+      expectAlertText('部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。');
+      expectAlertText('排队任务发送失败：等待回执超时');
+    });
+  });
+
+  it('已打开会话实时移除级联取消的队列项并展示原因', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    sendQueueItems = [
+      { id: 'queue-1', sessionId: 'session-a', clientMsgId: 'canceled-follow-up', content: '将被级联取消的追问',
+        workflowSkill: 'auto', attachments: [], status: 'queued', position: 1, createdAt: now },
+      { id: 'queue-2', sessionId: 'session-a', clientMsgId: 'other-follow-up', content: '其他排队项',
+        workflowSkill: 'auto', attachments: [], status: 'queued', position: 2, createdAt: now },
+    ];
+    await mountWorkspace(true);
+    expect(await screen.findByText('将被级联取消的追问')).toBeInTheDocument();
+    const queueReads = vi.mocked(fetch).mock.calls.filter(([url]) => isQueueRead(url, 'session-a')).length;
+
+    act(() => emitWs?.({ type: 'code.queue.updated', timestamp: now, payload: {
+      sessionId: 'session-a', itemId: 'queue-1', clientMsgId: 'canceled-follow-up',
+      status: 'canceled', runId: null, error: '父会话已停止',
+    } }));
+
+    expect(screen.queryByText('将被级联取消的追问')).not.toBeInTheDocument();
+    expect(screen.getByText('其他排队项')).toBeInTheDocument();
+    expectAlertText('部分事项未能标为已读或确认状态，请打开收件箱查看，或重新进入会话重试。');
+    expectAlertText('排队任务发送失败：父会话已停止');
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => isQueueRead(url, 'session-a'))).toHaveLength(queueReads);
+  });
+
+  it('后台会话收到终态时先合并在线队列对账，再发送一次', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    pauseSend = true;
+    await mountWorkspace(true);
+    const user = userEvent.setup();
+    await user.click(screen.getByTitle('agy 会话乙 · agy'));
+    await user.type(screen.getByLabelText('消息输入框'), '后台会话后续任务');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    expect(await screen.findByText('后台会话后续任务')).toBeInTheDocument();
+    await user.click(screen.getByTitle('agy 会话甲 · agy'));
+
+    act(() => {
+      const socket = sockets[sockets.length - 1];
+      socket.readyState = 3;
+      socket.onclose?.({ code: 1006 } as CloseEvent);
+    });
+    await user.click(screen.getByTitle('agy 会话乙 · agy'));
+    expect(await screen.findByText('后台会话后续任务')).toBeInTheDocument();
+    await user.click(screen.getByTitle('agy 会话甲 · agy'));
+    act(() => { window.dispatchEvent(new Event('online')); });
+    await waitFor(() => expect(sockets).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByText(/连接正在恢复/)).not.toBeInTheDocument());
+
+    holdNextQueueRead = true;
+    holdQueueSession = 'session-b';
+    const queueReads = () => vi.mocked(fetch).mock.calls.filter(([url, init]) =>
+      isQueueRead(url, 'session-b') && init?.method !== 'POST'
+    ).length;
+    const before = queueReads();
+    for (const kind of ['done', 'error']) {
+      act(() => emitWs?.({ type: 'code.stream', timestamp: now, payload: {
+        sessionId: 'session-b', runId: 'background-run', eventId: `background-${kind}`,
+        seq: ++sequence, kind, content: '', payload: {},
+      } }));
+    }
+    expect(finishQueueRead).toBeDefined();
+    expect(queueReads()).toBe(before + 1);
+    expect(pendingSendBody).toBeUndefined();
+    await act(async () => finishQueueRead?.(new Response(JSON.stringify({ ok: true, data: { items: [] } }), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    })));
+    await waitFor(() => expect(pendingSendBody?.content).toBe('后台会话后续任务'));
+    expect(vi.mocked(fetch).mock.calls.filter(([url, init]) =>
+      String(url).endsWith('/sessions/session-b/messages') && init?.method === 'POST'
+    )).toHaveLength(1);
+  });
+
+  it('重连状态先变空闲但队列快照尚未返回时，不提前发送本地任务', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    pauseSend = true;
+    await mountWorkspace(true);
+    const user = userEvent.setup();
+    await waitFor(() => expect(screen.queryByText(/连接正在恢复/)).not.toBeInTheDocument());
+    await user.type(screen.getByLabelText('消息输入框'), '本地后续任务');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    expect(await screen.findByText('本地后续任务')).toBeInTheDocument();
+
+    holdNextQueueRead = true;
+    serverSessions = serverSessions.map((item) =>
+      item.id === 'session-a' ? { ...item, status: 'idle' } : item
+    );
+    act(() => {
+      const currentSocket = sockets[sockets.length - 1];
+      currentSocket.readyState = 3;
+      currentSocket.onclose?.({ code: 1006 } as CloseEvent);
+      window.dispatchEvent(new Event('online'));
+    });
+    await waitFor(() => expect(finishQueueRead).toBeDefined());
+    await waitFor(() => expect(screen.queryByLabelText('运行中发送方式')).not.toBeInTheDocument());
+    expect(pendingSendBody).toBeUndefined();
+
+    await act(async () => finishQueueRead?.(new Response(JSON.stringify({ ok: true, data: {
+      items: [{ id: 'queue-a', sessionId: 'session-a', clientMsgId: 'client-a',
+        content: '服务端队首', workflowSkill: 'auto', attachments: [],
+        status: 'sending', position: 1, createdAt: now }],
+    } }), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+    expect(await screen.findByText('服务端队首')).toBeInTheDocument();
+    expect(pendingSendBody).toBeUndefined();
+  });
+
+  it('重连队列快照失败时保留本地任务并阻止自动发送', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    pauseSend = true;
+    await mountWorkspace(true);
+    const user = userEvent.setup();
+    await waitFor(() => expect(screen.queryByText(/连接正在恢复/)).not.toBeInTheDocument());
+    await user.type(screen.getByLabelText('消息输入框'), '同步失败后保留的任务');
+    await user.click(screen.getByRole('button', { name: '发送消息' }));
+    expect(await screen.findByText('同步失败后保留的任务')).toBeInTheDocument();
+
+    holdNextQueueRead = true;
+    serverSessions = serverSessions.map((item) =>
+      item.id === 'session-a' ? { ...item, status: 'idle' } : item
+    );
+    act(() => {
+      const currentSocket = sockets[sockets.length - 1];
+      currentSocket.readyState = 3;
+      currentSocket.onclose?.({ code: 1006 } as CloseEvent);
+      window.dispatchEvent(new Event('online'));
+    });
+    await waitFor(() => expect(finishQueueRead).toBeDefined());
+    await act(async () => finishQueueRead?.(new Response(JSON.stringify({ ok: false, error: {
+      code: 'INTERNAL_ERROR', message: 'unavailable', userMessage: '读取失败',
+    } }), { status: 500, headers: { 'Content-Type': 'application/json' } })));
+
+    expect(await screen.findByText(/同步排队任务失败/)).toBeInTheDocument();
+    expect(screen.getByText('同步失败后保留的任务')).toBeInTheDocument();
+    expect(pendingSendBody).toBeUndefined();
   });
 
   it('分别更新两个会话的位置，队首开始后刷新剩余队列', async () => {

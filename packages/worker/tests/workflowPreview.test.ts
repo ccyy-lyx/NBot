@@ -4,8 +4,10 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   buildWorkflowInjectionPreview,
+  buildWorkflowWrappedPrompt,
   resolveBuiltinCodingFlowDir,
   validateAndLoadWorkflowBundle,
+  verifyWorkflowWrappedExclusions,
 } from '../src/workflowEngine.js';
 
 let tempDir = '';
@@ -72,6 +74,67 @@ describe('S8 注入只读预览', () => {
       true
     );
     expect(preview.detectedProjectRules).toEqual([]);
+  });
+
+  it('默认 auto 只排除项目路径提示时保留内置入口新标题、安全门禁与用户原话并通过核验', () => {
+    fs.writeFileSync(path.join(tempDir, 'AGENTS.md'), '# 项目规则\n', 'utf8');
+    const wrapped = buildWorkflowWrappedPrompt({
+      cwd: tempDir,
+      userPrompt: '保留我的原始用户指令',
+      workflowSkill: 'auto',
+      bundle: loadBundle(),
+      excludedIds: ['project.hint:agents'],
+    });
+    expect(wrapped.exclusionError).toBeUndefined();
+    expect(wrapped.includedIds).toContain('builtin.entry');
+    expect(wrapped.includedIds).not.toContain('project.hint:agents');
+    expect(wrapped.detectedProjectRules).not.toContain('AGENTS.md');
+    expect(wrapped.finalPrompt).toContain('【内置入口：门禁与双通道分流规范】');
+    expect(wrapped.finalPrompt).toContain('零污染铁律');
+    expect(wrapped.finalPrompt).toContain('【主人原始任务指令】');
+    expect(wrapped.finalPrompt).toContain('保留我的原始用户指令');
+    expect(wrapped.finalPrompt).not.toContain('AGENTS.md');
+    expect(wrapped.finalPrompt).not.toContain('摘自内置');
+    expect(wrapped.readEvidence.map((item) => item.itemId)).toEqual(['builtin.entry']);
+    expect(verifyWorkflowWrappedExclusions(wrapped, ['project.hint:agents'], {
+      workflowSkill: 'auto', workflowMode: 'nbot',
+    })).toBeNull();
+  });
+
+  it('无排除保留内置入口与项目提示，排除内置入口会移除标题并保持原门禁', () => {
+    fs.writeFileSync(path.join(tempDir, 'AGENTS.md'), '# 项目规则\n', 'utf8');
+    const bundle = loadBundle();
+    const normal = buildWorkflowWrappedPrompt({
+      cwd: tempDir, userPrompt: '正常发送', workflowSkill: 'auto', bundle,
+    });
+    expect(normal.finalPrompt).toContain('【内置入口：门禁与双通道分流规范】');
+    expect(normal.detectedProjectRules).toContain('AGENTS.md');
+    expect(normal.includedIds).toEqual(expect.arrayContaining(['project.hint:agents', 'builtin.entry']));
+
+    const noEntry = buildWorkflowWrappedPrompt({
+      cwd: tempDir, userPrompt: '排除入口', workflowSkill: 'auto', bundle,
+      excludedIds: ['builtin.entry'],
+    });
+    expect(noEntry.finalPrompt).not.toContain('【内置入口：门禁与双通道分流规范】');
+    expect(noEntry.finalPrompt).not.toContain('当前选用技能：auto');
+    expect(noEntry.includedIds).not.toContain('builtin.entry');
+    expect(noEntry.finalPrompt).toContain('【主人原始任务指令】');
+    expect(verifyWorkflowWrappedExclusions(noEntry, ['builtin.entry'], {
+      workflowSkill: 'auto', workflowMode: 'nbot',
+    })).toBeNull();
+  });
+
+  it('内置摘录混合代码块仍无法拆分时在核验前返回阻断码', () => {
+    const base = loadBundle();
+    const wrapped = buildWorkflowWrappedPrompt({
+      cwd: tempDir, userPrompt: '混合块', workflowSkill: 'auto',
+      bundle: { ...base, agentsMd: '```text\n读取 AGENTS.md 后执行门禁\n```\n' },
+      excludedIds: ['project.hint:agents'],
+    });
+    expect(wrapped.exclusionError).toBe('CONTEXT_EXCLUSION_UNSUPPORTED');
+    expect(verifyWorkflowWrappedExclusions(wrapped, ['project.hint:agents'], {
+      workflowSkill: 'auto', workflowMode: 'nbot',
+    })).toBe('CONTEXT_EXCLUSION_UNSUPPORTED');
   });
 
   it('指定技能包含技能规范与通用底线摘要', () => {

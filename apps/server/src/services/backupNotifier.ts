@@ -1,6 +1,7 @@
 /**
  * 可选备用外部提醒通道异步派发器（apps/server）
- * 职责：当 Code 模式产生待审批操作时，异步即发即忘（5s 超时）向主人配置的 ntfy / 飞书 / 企微 / 通用 Webhook 推送摘要；
+ * 职责：当 Code 模式产生待审批操作时，异步即发即忘（5s 超时）向主人配置的 ntfy / 飞书 / 企微 / 通用 Webhook 推送固定安全摘要；
+ * 外发内容只允许固定类别、固定标题与服务端审批 UUID，不携带命令、路径、会话/项目标题或任何来源自由文本。
  * 任何外部通道超时、500 或配置错误仅脱敏写入 notification_channels.last_error，绝不阻塞或弄报错主审批流程。
  */
 import type { FastifyBaseLogger } from 'fastify';
@@ -24,11 +25,24 @@ interface ChannelRow {
 
 export interface ApprovalNotifyPayload {
   approvalId: string;
-  sessionTitle: string;
-  projectName: string;
-  agentName: string;
   actionType: CodeApprovalActionType;
-  targetSummary: string;
+}
+
+/** 固定类别标签；未知或脏值一律按最保守的通用审批类别展示，不拼接来源自由文本。 */
+function approvalActionLabel(actionType: CodeApprovalActionType): string {
+  if (actionType === 'file_delete') return '删除文件';
+  if (actionType === 'terminal_exec') return '执行终端命令';
+  return '修改/写入文件';
+}
+
+/** 外部提醒标题固定为可安全放入 HTTP 头的 ASCII 文案，不接收项目名等可控字段。 */
+const FIXED_APPROVAL_TITLE = 'NBot Code Approval';
+
+/** 仅允许服务端审批 UUID 作为跳转标识；非 UUID 输入不进入任何外发字段。 */
+function safeApprovalId(value: string): string | null {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase()
+    : null;
 }
 
 function buildWebhookRequest(
@@ -37,14 +51,12 @@ function buildWebhookRequest(
   secret: string | null,
   payload: ApprovalNotifyPayload
 ): { url: string; headers: Record<string, string>; body: string } {
-  const actionLabel =
-    payload.actionType === 'file_delete'
-      ? '删除文件'
-      : payload.actionType === 'terminal_exec'
-        ? '执行终端命令'
-        : '修改/写入文件';
-  const title = `NBot Code 待审批：${payload.projectName}`;
-  const text = `会话「${payload.sessionTitle}」（${payload.agentName}）请求${actionLabel}：${payload.targetSummary}。请打开 NBot 核对逐行改动后批准或拒绝。`;
+  const actionLabel = approvalActionLabel(payload.actionType);
+  const title = FIXED_APPROVAL_TITLE;
+  const approvalId = safeApprovalId(payload.approvalId);
+  const text = `Code 会话有一项待审批操作（${actionLabel}），请打开 NBot 在对应会话中核对后批准或拒绝。${
+    approvalId ? `审批编号：${approvalId}` : ''
+  }`;
 
   if (channelType === 'ntfy') {
     const headers: Record<string, string> = {
@@ -93,8 +105,7 @@ function buildWebhookRequest(
       event: 'code.approval.requested',
       title,
       message: text,
-      approvalId: payload.approvalId,
-      projectName: payload.projectName,
+      approvalId: approvalId ?? '',
       actionType: payload.actionType,
     }),
   };

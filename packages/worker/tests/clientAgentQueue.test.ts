@@ -417,6 +417,12 @@ describe('B2-2 S4 agy 队列安全停止', () => {
         'A 可完成'
       );
       harness.state.finish.get('A')?.();
+      await waitFor(
+        () => harness.streamEvents.some((event) => event.sessionId === 'A' && event.kind === 'done'),
+        'A 原生终态'
+      );
+      expect(harness.streamEvents.find((event) => event.sessionId === 'A' && event.kind === 'done'))
+        .toMatchObject({ clientMsgId: 'msg-A-once' });
     } finally {
       await harness.close();
     }

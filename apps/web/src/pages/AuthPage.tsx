@@ -3,11 +3,17 @@
  * 职责：极简纯白卡片支持三入口切换，自动承接扫码链接中的 ?invite= 邀请码，并醒目展示被移除/停用下线提示。
  */
 import { Globe, Moon, Sun } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import logoUrl from '../assets/nbot-logo.png';
 import { BotAvatar } from '../components/BotAvatar';
 import { useAuth } from '../context/AuthContext';
-import { ApiClientError, getApiBaseUrl, setApiBaseUrl } from '../lib/api';
+import {
+  ApiClientError,
+  getApiBaseGeneration,
+  getApiBaseUrl,
+  normalizeApiBase,
+  subscribeApiBaseChange,
+} from '../lib/api';
 import { isTauriDesktop } from '../lib/desktopBridge';
 import { isAndroidNative } from '../lib/nativeBridge';
 import type { ThemeMode } from '../hooks/useTheme';
@@ -48,7 +54,14 @@ function isBundledLocalOrigin(): boolean {
 }
 
 export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
-  const { api, setSession, revokedReason, clearRevokedReason } = useAuth();
+  const {
+    api,
+    setSession,
+    switchServiceBase,
+    authStorageError,
+    revokedReason,
+    clearRevokedReason,
+  } = useAuth();
   const initialInvite = readInviteFromUrl();
   const nativeAndroid = isAndroidNative();
   const nativeDesktop = isTauriDesktop();
@@ -80,12 +93,19 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
+  const probeSeqRef = useRef(0);
   const probeAuthStatus = useCallback(() => {
-    let active = true;
+    const seq = ++probeSeqRef.current;
+    const base = getApiBaseUrl();
+    const serviceGeneration = getApiBaseGeneration();
+    const stillCurrent = () =>
+      seq === probeSeqRef.current &&
+      getApiBaseUrl() === base &&
+      getApiBaseGeneration() === serviceGeneration;
     api
       .getAuthStatus()
       .then((res) => {
-        if (!active) return;
+        if (!stillCurrent()) return;
         setHasOwner(res.hasOwner);
         if (!res.hasOwner && !initialInvite) {
           setTab('setup');
@@ -93,28 +113,48 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
       })
       .catch(() => {
         // 离线或无服务端时保持默认登录页，不阻断渲染
-        if (active) setHasOwner(true);
+        if (stillCurrent()) setHasOwner(true);
       });
-    return () => {
-      active = false;
-    };
   }, [api, initialInvite]);
 
-  useEffect(() => probeAuthStatus(), [probeAuthStatus]);
+  useEffect(() => {
+    probeAuthStatus();
+  }, [probeAuthStatus]);
 
-  const applyServerUrl = (rawUrl: string): boolean => {
-    const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  // 同页/跨标签地址变化走统一通知：旧探测结果按归属丢弃，输入与探测同步切到新服务。
+  useEffect(() => {
+    const unsubscribe = subscribeApiBaseChange((change) => {
+      setServerUrlInput(change.next);
+      setErrorText(null);
+      setHasOwner(null);
+      setServerNotice(
+        change.next ? `已切换云端中枢：${change.next}` : '已恢复同源默认地址'
+      );
+      probeAuthStatus();
+    });
+    return unsubscribe;
+  }, [probeAuthStatus]);
+
+  const applyServerUrl = async (rawUrl: string): Promise<boolean> => {
+    const trimmed = normalizeApiBase(rawUrl);
     if (trimmed && !/^https?:\/\//i.test(trimmed)) {
       setErrorText('云端中枢地址必须以 http:// 或 https:// 开头');
       return false;
     }
-    setApiBaseUrl(trimmed);
+    const previous = getApiBaseUrl();
+    const committed = await switchServiceBase(trimmed);
+    if (committed === null) {
+      setErrorText('切换服务失败：持久会话存储不可用或已超时');
+      return false;
+    }
     setServerUrlInput(trimmed);
     setErrorText(null);
-    setServerNotice(
-      trimmed ? `已切换云端中枢：${trimmed}` : '已恢复同源默认地址'
-    );
-    probeAuthStatus();
+    if (previous === trimmed) {
+      setServerNotice(
+        trimmed ? `已切换云端中枢：${trimmed}` : '已恢复同源默认地址'
+      );
+      probeAuthStatus();
+    }
     return true;
   };
 
@@ -125,9 +165,9 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
     clearRevokedReason();
 
     // 安卓 APK 与 Tauri 桌面端从本地静态包加载，登录前必须有有效云端中枢地址
-    const trimmedServer = serverUrlInput.trim().replace(/\/+$/, '');
+    const trimmedServer = normalizeApiBase(serverUrlInput);
     if (trimmedServer !== getApiBaseUrl()) {
-      if (!applyServerUrl(trimmedServer)) {
+      if (!(await applyServerUrl(trimmedServer))) {
         return;
       }
     }
@@ -153,27 +193,40 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
     const inviteDeviceLabel = nativeAndroid ? 'Android 客户端' : 'Web 浏览器';
 
     setSubmitting(true);
+    const requestBase = getApiBaseUrl();
+    const requestServiceGeneration = getApiBaseGeneration();
+    const requestStillCurrent = () =>
+      getApiBaseUrl() === requestBase &&
+      getApiBaseGeneration() === requestServiceGeneration;
 
     try {
       if (tab === 'setup') {
-        const resp = await api.setupOwner({
+        const envelope = await api.setupOwner({
           username: username.trim(),
           displayName: ownerDisplayName.trim() || '主人',
           password,
           deviceType: ownerDeviceType,
           deviceLabel: ownerDeviceLabel,
         });
-        setSession(resp);
+        if (!requestStillCurrent()) return;
+        const installed = await setSession(envelope);
+        if (!installed && requestStillCurrent()) {
+          setErrorText('登录响应已失效或持久会话存储不可用，请重试');
+        }
       } else if (tab === 'login') {
-        const resp = await api.login({
+        const envelope = await api.login({
           username: username.trim(),
           password,
           deviceType: ownerDeviceType,
           deviceLabel: ownerDeviceLabel,
         });
-        setSession(resp);
+        if (!requestStillCurrent()) return;
+        const installed = await setSession(envelope);
+        if (!installed && requestStillCurrent()) {
+          setErrorText('登录响应已失效或持久会话存储不可用，请重试');
+        }
       } else {
-        const resp = await api.joinInvite({
+        const envelope = await api.joinInvite({
           inviteCode: inviteCode.trim().toUpperCase(),
           username: familyUsername.trim(),
           password: familyPassword,
@@ -181,9 +234,14 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
           deviceType: inviteDeviceType,
           deviceLabel: inviteDeviceLabel,
         });
-        setSession(resp);
+        if (!requestStillCurrent()) return;
+        const installed = await setSession(envelope);
+        if (!installed && requestStillCurrent()) {
+          setErrorText('登录响应已失效或持久会话存储不可用，请重试');
+        }
       }
     } catch (err) {
+      if (!requestStillCurrent()) return;
       if (err instanceof ApiClientError) {
         setErrorText(err.userMessage);
       } else {
@@ -263,6 +321,19 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
             }}
           >
             {revokedReason}
+          </div>
+        )}
+        {authStorageError && (
+          <div
+            role="alert"
+            className="rounded-2xl px-4 py-3 text-xs font-medium border"
+            style={{
+              backgroundColor: 'var(--red-soft)',
+              color: 'var(--red)',
+              borderColor: 'var(--red-border)',
+            }}
+          >
+            {authStorageError}
           </div>
         )}
 
@@ -535,7 +606,7 @@ export function AuthPage({ theme, onToggleTheme }: AuthPageProps) {
                   />
                   <button
                     type="button"
-                    onClick={() => applyServerUrl(serverUrlInput)}
+                    onClick={() => { void applyServerUrl(serverUrlInput); }}
                     className="px-3 py-1.5 rounded-xl border font-semibold cursor-pointer shrink-0"
                     style={{
                       backgroundColor: 'var(--subtle-bg)',

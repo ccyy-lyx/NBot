@@ -157,15 +157,16 @@ describe('S9 Code 远程工作台：主力电脑反向长连、离线拦截、�
         hubWsUrl: `${wsBase}/ws/worker`,
         workerToken: testWorkerToken,
         nodeKey: 'primary-pc',
+        nbotHome: path.join(tmpBase, 'home'),
         authorizedDirs: [demoRepo, cleanRepo],
         heartbeatIntervalMs: 30_000,
         adapterOverrides: {
           codex: makeMockAgentAdapter('codex', 'Codex', {
-            delayMs: 180,
+            delayMs: 120,
             captured,
           }),
           claude: makeMockAgentAdapter('claude', 'Claude Code', {
-            delayMs: 180,
+            delayMs: 120,
             captured,
           }),
         },
@@ -221,7 +222,21 @@ describe('S9 Code 远程工作台：主力电脑反向长连、离线拦截、�
       expect(send2.json().data.concurrentWarningCount).toBe(2);
 
       // 等待两并发会话完成
-      await new Promise((r) => setTimeout(r, 320));
+      const waitForAgentMessage = async (sessionId: string, count = 1) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          const response = await bundle.app.inject({
+            method: 'GET',
+            url: `/api/v1/code/sessions/${sessionId}/messages`,
+            headers: { authorization: `Bearer ${ownerToken}` },
+          });
+          const items = response.json().data.items as Array<{ senderType: string }>;
+          if (items.filter((item) => item.senderType === 'agent').length >= count) return items;
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        throw new Error(`等待会话 ${sessionId} 的助手消息超时`);
+      };
+      await Promise.all([waitForAgentMessage(s1Id), waitForAgentMessage(s2Id)]);
       const s1Msgs = (
         await bundle.app.inject({
           method: 'GET',
@@ -256,41 +271,25 @@ describe('S9 Code 远程工作台：主力电脑反向长连、离线拦截、�
       });
       expect(cleanSessRes.json().data.activeWorkflowSkill).toBe('auto');
       const cleanSessId: string = cleanSessRes.json().data.id;
+      const sendCleanTurn = async (payload: { content: string; clientMsgId: string; workflowSkill?: string }, count: number) => {
+        const response = await bundle.app.inject({
+          method: 'POST',
+          url: `/api/v1/code/sessions/${cleanSessId}/messages`,
+          headers: { authorization: `Bearer ${ownerToken}` },
+          payload,
+        });
+        expect(response.statusCode).toBe(201);
+        await waitForAgentMessage(cleanSessId, count);
+      };
 
       // Turn 1: 默认 auto
-      await bundle.app.inject({
-        method: 'POST',
-        url: `/api/v1/code/sessions/${cleanSessId}/messages`,
-        headers: { authorization: `Bearer ${ownerToken}` },
-        payload: { content: '新增用户反馈表单', clientMsgId: 'clean-1' },
-      });
-      await new Promise((r) => setTimeout(r, 260));
+      await sendCleanTurn({ content: '新增用户反馈表单', clientMsgId: 'clean-1' }, 1);
 
       // Turn 2: 中途切 wf-review
-      await bundle.app.inject({
-        method: 'POST',
-        url: `/api/v1/code/sessions/${cleanSessId}/messages`,
-        headers: { authorization: `Bearer ${ownerToken}` },
-        payload: {
-          content: '帮我审查刚才的设计',
-          workflowSkill: 'wf-review',
-          clientMsgId: 'clean-2',
-        },
-      });
-      await new Promise((r) => setTimeout(r, 260));
+      await sendCleanTurn({ content: '帮我审查刚才的设计', workflowSkill: 'wf-review', clientMsgId: 'clean-2' }, 2);
 
       // Turn 3: 中途切 none（自由对话）
-      await bundle.app.inject({
-        method: 'POST',
-        url: `/api/v1/code/sessions/${cleanSessId}/messages`,
-        headers: { authorization: `Bearer ${ownerToken}` },
-        payload: {
-          content: '用三句话总结一下',
-          workflowSkill: 'none',
-          clientMsgId: 'clean-3',
-        },
-      });
-      await new Promise((r) => setTimeout(r, 260));
+      await sendCleanTurn({ content: '用三句话总结一下', workflowSkill: 'none', clientMsgId: 'clean-3' }, 3);
 
       const cleanCaptured = captured.filter((c) => c.sessionId === cleanSessId);
       expect(cleanCaptured).toHaveLength(3);

@@ -10,14 +10,22 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   BackupConfigDto,
   BackupRunDto,
   BackupTargetType,
+  RestoreRequestState,
 } from '@nbot/shared';
 import { useAuth } from '../context/AuthContext';
 import { ApiClientError } from '../lib/api';
+import {
+  listPendingRestoreRequests,
+  removePendingRestoreRequest,
+  restoreRequestScope,
+  savePendingRestoreRequest,
+  type PendingRestoreRequest,
+} from '../lib/backupRestoreRequests';
 
 export interface BackupSettingsCardProps {
   /** 手动加密备份成功时通知父层消除顶部备份失败告警条 */
@@ -34,11 +42,26 @@ function formatBytes(bytes: number | null): string {
 export function BackupSettingsCard({
   onBackupSucceeded,
 }: BackupSettingsCardProps) {
-  const { api } = useAuth();
+  const { api, user, accessToken } = useAuth();
+  const scope = user?.role === 'owner' ? restoreRequestScope(user.id) : null;
+  const identityRef = useRef(scope);
+  const epochRef = useRef(0);
+  if (identityRef.current !== scope) {
+    identityRef.current = scope;
+    epochRef.current += 1;
+  }
+  const capabilityRef = useRef<'unknown' | 'legacy' | 'current'>('unknown');
+  const querySequenceRef = useRef(new Map<string, number>());
+  const boundRequestsRef = useRef(new Set<string>());
+  const refreshSequenceRef = useRef(0);
+  const restoreFeedbackSequenceRef = useRef(0);
+  const restoringRef = useRef<object | null>(null);
+  const mountedRef = useRef(false);
   const [config, setConfig] = useState<BackupConfigDto | null>(null);
   const [runs, setRuns] = useState<BackupRunDto[]>([]);
   const [lastFailedRun, setLastFailedRun] = useState<BackupRunDto | null>(null);
   const [loading, setLoading] = useState(true);
+  const [runsError, setRunsError] = useState(false);
 
   const [targetType, setTargetType] = useState<BackupTargetType>('s3_r2');
   const [endpoint, setEndpoint] = useState('');
@@ -58,50 +81,212 @@ export function BackupSettingsCard({
   const [restoreTargetKey, setRestoreTargetKey] = useState<string | null>(null);
   const [restoreChecked, setRestoreChecked] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [capability, setCapability] = useState<'unknown' | 'legacy' | 'current'>('unknown');
+  const [pending, setPending] = useState<PendingRestoreRequest[]>([]);
+  const [storageError, setStorageError] = useState(false);
+  const [restoreStates, setRestoreStates] = useState<Record<string, RestoreRequestState | 'unknown'>>({});
+  const [restoreOutcome, setRestoreOutcome] = useState<{
+    requestId: string;
+    kind: 'success' | 'failure';
+    text: string;
+  } | null>(null);
+  const [cleanupWarnings, setCleanupWarnings] = useState<Record<string, boolean>>({});
 
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
+  const stillCurrent = useCallback((epoch: number) =>
+    Boolean(scope && identityRef.current === scope && epochRef.current === epoch &&
+      user?.role === 'owner' && restoreRequestScope(user.id) === scope), [scope, user?.id, user?.role]);
+
+  const queryPending = useCallback(async (entry: PendingRestoreRequest) => {
+    const epoch = epochRef.current;
+    if (!scope || !stillCurrent(epoch) || capabilityRef.current !== 'current') return;
+    const seq = (querySequenceRef.current.get(entry.requestId) ?? 0) + 1;
+    querySequenceRef.current.set(entry.requestId, seq);
+    const feedbackSeq = ++restoreFeedbackSequenceRef.current;
+    setRestoreOutcome((previous) => previous?.requestId === entry.requestId ? null : previous);
+    setRestoreStates((previous) => ({
+      ...previous,
+      [entry.requestId]: previous[entry.requestId] === 'confirmed_success' || previous[entry.requestId] === 'confirmed_not_committed'
+        ? 'unknown' : previous[entry.requestId] ?? 'unknown',
+    }));
+    const isCurrentQuery = () => stillCurrent(epoch) && capabilityRef.current === 'current' &&
+      querySequenceRef.current.get(entry.requestId) === seq;
     try {
-      const [cfgRes, runsRes] = await Promise.all([
-        api.getBackupConfig(),
-        api.listBackupRuns(),
-      ]);
-      if (cfgRes && typeof cfgRes.targetType === 'string') {
-        setConfig(cfgRes);
-        setTargetType(cfgRes.targetType);
-        setBucket(cfgRes.bucket || '');
-        setRegion(cfgRes.region || 'auto');
-        setPrefix(cfgRes.prefix || 'nbot-backups');
-        setCronExpr(cfgRes.cronExpr || '0 3 * * *');
-        setRetentionDays(cfgRes.retentionDays || 14);
-        setEnabled(Boolean(cfgRes.enabled));
+      const result = await api.getRestoreRequestStatus(entry.requestId, accessToken);
+      if (!isCurrentQuery()) return;
+      // 迟到回复和不同请求身份不能改变当前请求的结果。
+      const request = result?.request;
+      if (!request || request.requestId !== entry.requestId ||
+          !['accepted_running', 'confirmed_success', 'confirmed_not_committed', 'pending_verification'].includes(request.state)) {
+        throw new Error('invalid restore status');
       }
-      if (runsRes && Array.isArray(runsRes.items)) {
-        setRuns(runsRes.items);
-        setLastFailedRun(runsRes.lastFailedRun ?? null);
+      if (!listPendingRestoreRequests(scope).some((item) =>
+        item.requestId === entry.requestId && item.objectKey === entry.objectKey)) return;
+      boundRequestsRef.current.add(entry.requestId);
+      setRestoreStates((previous) => ({ ...previous, [entry.requestId]: request.state }));
+      if (request.state === 'confirmed_success' || request.state === 'confirmed_not_committed') {
+        // 只有该凭证的精确查询可以证明终态；错误详情只接受服务端固定字典值。
+        const detail = request.run?.errorDetail;
+        const success = request.state === 'confirmed_success';
+        const text = success ? '本次恢复已完成'
+          : detail === '备份校验未通过，已拒绝恢复，当前数据未改动' ? '备份校验未通过，已拒绝恢复，当前数据未改动'
+            : detail === '恢复未完成，原有记录保留' ? '恢复未完成，原有记录保留'
+              : '本次恢复未完成，请检查备份后重试';
+        if (restoreFeedbackSequenceRef.current === feedbackSeq) {
+          setNotice(null);
+          setRestoreOutcome({ requestId: entry.requestId, kind: success ? 'success' : 'failure', text });
+        }
+        try {
+          removePendingRestoreRequest(scope, entry);
+          setPending((previous) => previous.filter((item) => item.requestId !== entry.requestId));
+          setCleanupWarnings((previous) => ({ ...previous, [entry.requestId]: false }));
+        } catch {
+          setStorageError(true);
+          setCleanupWarnings((previous) => ({ ...previous, [entry.requestId]: true }));
+        }
+        // 近期记录只作展示，不参与本次归属判断。
+        const listSeq = refreshSequenceRef.current;
+        void api.listBackupRuns().then((runsRes) => {
+          if (stillCurrent(epoch) && refreshSequenceRef.current === listSeq && Array.isArray(runsRes.items)) {
+            setRuns(runsRes.items);
+            setLastFailedRun(runsRes.lastFailedRun ?? null);
+          }
+        }).catch(() => undefined);
       }
-      setErrorMsg(null);
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiClientError
-          ? err.userMessage
-          : '读取异地备份配置失败，请点击「刷新状态」重试'
-      );
-    } finally {
-      setLoading(false);
+      if (!isCurrentQuery()) return;
+      if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
+        capabilityRef.current = 'unknown';
+        setCapability('unknown');
+        setErrorMsg(err.status === 401 ? '登录状态已失效，请重新登录后查询恢复结果' : '当前账号无权查询恢复结果');
+      }
+      setRestoreStates((previous) => ({
+        ...previous,
+        [entry.requestId]: previous[entry.requestId] === 'pending_verification' ? 'pending_verification' : 'unknown',
+      }));
     }
-  }, [api]);
+  }, [accessToken, api, scope, stillCurrent]);
+
+  const refresh = useCallback(async () => {
+    const epoch = epochRef.current;
+    if (!scope || !stillCurrent(epoch)) return;
+    const seq = ++refreshSequenceRef.current;
+    const isCurrentRefresh = () => stillCurrent(epoch) && refreshSequenceRef.current === seq;
+    setLoading(true);
+    setErrorMsg(null);
+    // 配置和记录独立读取，维护期间配置失败不会挡住精确查询。
+    void api.getBackupConfig().then((cfgRes) => {
+      if (!isCurrentRefresh() || !cfgRes || typeof cfgRes.targetType !== 'string') return;
+      setConfig(cfgRes);
+      setTargetType(cfgRes.targetType);
+      setBucket(cfgRes.bucket || '');
+      setRegion(cfgRes.region || 'auto');
+      setPrefix(cfgRes.prefix || 'nbot-backups');
+      setCronExpr(cfgRes.cronExpr || '0 3 * * *');
+      setRetentionDays(cfgRes.retentionDays || 14);
+      setEnabled(Boolean(cfgRes.enabled));
+    }).catch(() => {
+      if (isCurrentRefresh()) setErrorMsg((previous) => previous ?? '读取备份配置失败，可刷新状态重试');
+    });
+    try {
+      const entries = listPendingRestoreRequests(scope);
+      setPending(entries);
+      if (entries.length) {
+        setRestoreOutcome((previous) => previous && entries.some((entry) => entry.requestId !== previous.requestId) ? null : previous);
+      }
+      setStorageError(false);
+      const runsRes = await api.listBackupRuns();
+      if (!isCurrentRefresh()) return;
+      if (!runsRes || !Array.isArray(runsRes.items)) throw new Error('invalid backup list');
+      setRuns(runsRes.items);
+      setLastFailedRun(runsRes.lastFailedRun ?? null);
+      setRunsError(false);
+      const version = runsRes.restoreRequestVersion === 1
+        ? 'current'
+        : !Object.hasOwn(runsRes, 'restoreRequestVersion') ? 'legacy' : 'unknown';
+      capabilityRef.current = version;
+      setCapability(version);
+      if (version === 'current') {
+        // 重新读本设备记录，避免列表请求期间的新增或删除被旧快照覆盖。
+        const latest = listPendingRestoreRequests(scope);
+        setPending(latest);
+        for (const entry of latest) void queryPending(entry);
+      }
+    } catch {
+      if (!isCurrentRefresh()) return;
+      capabilityRef.current = 'unknown';
+      setCapability('unknown');
+      setRunsError(true);
+      try {
+        setPending(listPendingRestoreRequests(scope));
+      } catch {
+        setStorageError(true);
+      }
+      setErrorMsg('读取备份记录或待查凭证失败，请刷新状态重试');
+    } finally {
+      if (isCurrentRefresh()) setLoading(false);
+    }
+  }, [api, queryPending, scope, stillCurrent]);
 
   useEffect(() => {
+    restoreFeedbackSequenceRef.current += 1;
+    capabilityRef.current = 'unknown';
+    setCapability('unknown');
+    setPending([]);
+    setRestoreStates({});
+    setRestoreOutcome(null);
+    setCleanupWarnings({});
+    setRuns([]);
+    setLastFailedRun(null);
+    setRunsError(false);
+    setConfig(null);
+    setTargetType('s3_r2');
+    setEndpoint('');
+    setBucket('');
+    setRegion('auto');
+    setPrefix('nbot-backups');
+    setAccessKey('');
+    setSecretKey('');
+    setUsername('');
+    setPassword('');
+    setCronExpr('0 3 * * *');
+    setRetentionDays(14);
+    setEnabled(false);
+    setNotice(null);
+    setErrorMsg(null);
+    setRestoreTargetKey(null);
+    setRestoreChecked(false);
+    setRestoring(false);
+    restoringRef.current = null;
+    boundRequestsRef.current.clear();
+  }, [scope]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     void refresh();
+    const onOnline = () => { void refresh(); };
+    const onVisible = () => { if (document.visibilityState === 'visible') void refresh(); };
+    const onStorage = () => { void refresh(); };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('storage', onStorage);
+    };
   }, [refresh]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!config) return;
+    restoreFeedbackSequenceRef.current += 1;
     setSaving(true);
+    setRestoreOutcome(null);
     setNotice(null);
     setErrorMsg(null);
     try {
@@ -137,7 +322,9 @@ export function BackupSettingsCard({
   };
 
   const handleRunBackupNow = async () => {
+    restoreFeedbackSequenceRef.current += 1;
     setRunningBackup(true);
+    setRestoreOutcome(null);
     setNotice(null);
     setErrorMsg(null);
     try {
@@ -160,28 +347,78 @@ export function BackupSettingsCard({
   };
 
   const handleConfirmRestore = async () => {
-    if (!restoreTargetKey || !restoreChecked) return;
+    const epoch = epochRef.current;
+    if (!scope || !stillCurrent(epoch) || !restoreTargetKey || !restoreChecked ||
+        restoringRef.current || capabilityRef.current === 'unknown') return;
+    restoreFeedbackSequenceRef.current += 1;
+    const attempt = {};
+    restoringRef.current = attempt;
     setRestoring(true);
+    setRestoreOutcome(null);
     setNotice(null);
     setErrorMsg(null);
     try {
-      await api.restoreBackup({
-        objectKey: restoreTargetKey,
-        confirmed: true,
-      });
-      setNotice(`已校验解密并成功恢复备份：${restoreTargetKey}`);
+      if (listPendingRestoreRequests(scope).length) {
+        setErrorMsg('本设备还有待查恢复，请先查询原请求');
+        return;
+      }
+      if (capabilityRef.current === 'legacy') {
+        await api.restoreBackup({ objectKey: restoreTargetKey, confirmed: true }, accessToken);
+        if (stillCurrent(epoch)) {
+          setNotice('已校验解密并成功恢复备份');
+          setRestoreTargetKey(null);
+          setRestoreChecked(false);
+          void refresh();
+        }
+        return;
+      }
+      let entry: PendingRestoreRequest;
+      try {
+        entry = savePendingRestoreRequest(scope, restoreTargetKey);
+      } catch {
+        setStorageError(true);
+        setErrorMsg('无法保存本次恢复凭证，请检查设备存储后重试');
+        return;
+      }
+      setPending((previous) => [...previous.filter((item) => item.requestId !== entry.requestId), entry]);
+      setRestoreStates((previous) => ({ ...previous, [entry.requestId]: 'unknown' }));
       setRestoreTargetKey(null);
       setRestoreChecked(false);
-      await refresh();
-    } catch (err) {
-      setErrorMsg(
-        err instanceof ApiClientError
-          ? err.userMessage
-          : '恢复备份失败，当前数据完好未动'
-      );
-      await refresh();
+      try {
+        await api.restoreBackup({ objectKey: entry.objectKey, confirmed: true, requestId: entry.requestId }, accessToken);
+      } catch (err) {
+        if (!stillCurrent(epoch)) return;
+        const rejected = err instanceof ApiClientError && (
+          (err.status === 409 && err.code === 'CONFLICT' && !boundRequestsRef.current.has(entry.requestId)) ||
+          (err.status === 400 && err.code === 'VALIDATION_ERROR') ||
+          (err.status === 401 && (err.code === 'UNAUTHORIZED' || err.code === 'AUTH_REVOKED')) ||
+          err.status === 403
+        );
+        if (rejected) {
+          try {
+            removePendingRestoreRequest(scope, entry);
+            setPending((previous) => previous.filter((item) => item.requestId !== entry.requestId));
+          } catch {
+            setStorageError(true);
+          }
+          setErrorMsg(err.status === 409
+            ? '另一设备已有恢复任务正在进行，本次未开始'
+            : err.status === 401 ? '登录状态已失效，本次恢复未开始'
+              : err.status === 403 ? '当前账号无权恢复，本次未开始' : '恢复请求校验未通过，本次未开始');
+          return;
+        }
+      }
+      if (stillCurrent(epoch)) await queryPending(entry);
+    } catch {
+      if (stillCurrent(epoch)) setErrorMsg(capabilityRef.current === 'legacy'
+        ? '旧版服务端的恢复结果暂时未知，请查看近期记录；系统不会自动重试'
+        : '无法读取本设备待查凭证，未发起新的恢复');
     } finally {
-      setRestoring(false);
+      if (restoringRef.current === attempt) {
+        restoringRef.current = null;
+        // 同一账号令牌续期会作废旧响应，但仍需释放该请求的界面忙碌态。
+        if (mountedRef.current && scope === identityRef.current) setRestoring(false);
+      }
     }
   };
 
@@ -259,7 +496,7 @@ export function BackupSettingsCard({
             </span>
           ) : (
             <span style={{ color: 'var(--muted)' }}>
-              {loading ? '正在读取记录...' : '暂无成功记录'}
+              {loading ? '正在读取记录...' : runsError ? '备份记录暂不可用，请刷新状态' : '暂无成功记录'}
             </span>
           )}
         </div>
@@ -282,6 +519,18 @@ export function BackupSettingsCard({
           {notice}
         </div>
       )}
+      {restoreOutcome && (
+        <div
+          role={restoreOutcome.kind === 'success' ? 'status' : 'alert'}
+          className="rounded-xl px-3 py-2 text-xs"
+          style={{
+            backgroundColor: restoreOutcome.kind === 'success' ? 'var(--green-soft)' : 'var(--red-soft)',
+            color: restoreOutcome.kind === 'success' ? 'var(--green)' : 'var(--red)',
+          }}
+        >
+          {restoreOutcome.text}
+        </div>
+      )}
       {errorMsg && (
         <div
           role="alert"
@@ -289,6 +538,35 @@ export function BackupSettingsCard({
           style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
         >
           {errorMsg}
+        </div>
+      )}
+
+      {pending.map((entry) => {
+        const state = capability === 'current' ? (restoreStates[entry.requestId] ?? 'unknown') : 'unknown';
+        const text = state === 'accepted_running' ? '本次恢复正在进行'
+          : state === 'pending_verification' ? '正在确认恢复结果'
+            : state === 'confirmed_success' || state === 'confirmed_not_committed' ? '恢复结果已确认，待查凭证仍保留'
+                : '恢复结果暂时未知，请稍后重查；系统不会自动重发恢复';
+        return (
+          <div key={entry.requestId} role="status"
+            className="rounded-xl px-3 py-2.5 text-xs flex items-center justify-between gap-3 flex-wrap"
+            style={{ backgroundColor: 'var(--orange-soft)', color: 'var(--text)' }}>
+            <div>
+              <div className="font-semibold">{text}</div>
+              {cleanupWarnings[entry.requestId] && <div role="alert" className="mt-1">无法清理本设备的待查凭证，请检查设备存储后重查</div>}
+              {capability === 'legacy' && <div className="mt-1">当前服务端暂不支持精确查询，升级后可继续重查。</div>}
+            </div>
+            <button type="button" onClick={() => {
+              if (capabilityRef.current === 'current') void queryPending(entry);
+              else void refresh();
+            }} className="px-3 py-1.5 rounded-full border font-semibold cursor-pointer"
+            style={{ borderColor: 'var(--border)' }}>重查结果</button>
+          </div>
+        );
+      })}
+      {capability === 'legacy' && pending.length === 0 && (
+        <div className="text-xs" style={{ color: 'var(--muted)' }}>
+          当前服务端使用旧版恢复方式，断线后无法按本次请求精确查询。
         </div>
       )}
 
@@ -498,7 +776,7 @@ export function BackupSettingsCard({
             </button>
             <button
               type="submit"
-              disabled={saving}
+              disabled={saving || !config}
               className="px-4 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: 'var(--ink-btn)',
@@ -563,11 +841,12 @@ export function BackupSettingsCard({
                   run.objectKey && (
                     <button
                       type="button"
+                      disabled={restoring || pending.length > 0 || storageError || capability === 'unknown'}
                       onClick={() => {
                         setRestoreTargetKey(run.objectKey);
                         setRestoreChecked(false);
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border font-semibold cursor-pointer shrink-0"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border font-semibold cursor-pointer shrink-0 disabled:opacity-50"
                       style={{
                         backgroundColor: 'var(--card-bg)',
                         borderColor: 'var(--border)',

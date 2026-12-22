@@ -134,6 +134,7 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
         hubWsUrl: `${wsBase}/ws/worker`,
         workerToken: 'nbot-thought-merge-worker-token-2026!',
         nodeKey: 'thought-merge-pc',
+        nbotHome: path.join(tmpBase, 'home'),
         authorizedDirs: [demoRepo],
         runtimes: [mockRuntime],
       });
@@ -192,12 +193,19 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
         );
       });
 
+      const [dispatch] = await bundle.dbContext.query<{ dispatch_run_id: string }>(
+        `SELECT dispatch_run_id FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2`,
+        [sessionId, 'thought-1']
+      );
+      const runId = dispatch.dispatch_run_id;
+      expect(runId).toBeTruthy();
+      expect(runId).not.toBe('run-thought-1');
       const events = agent.events as Array<Record<string, unknown>>;
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({
         kind: 'thought',
         itemType: 'reasoning',
-        runId: 'run-thought-1',
+        runId,
         providerItemId: 'part-thought-1',
         eventCount: 80,
       });
@@ -212,7 +220,7 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
 
       const replay = await bundle.app.inject({
         method: 'GET',
-        url: `/api/v1/code/sessions/${sessionId}/events?kind=thought&runId=run-thought-1&providerItemId=part-thought-1&limit=500`,
+        url: `/api/v1/code/sessions/${sessionId}/events?kind=thought&runId=${runId}&providerItemId=part-thought-1&limit=500`,
         headers: auth,
       });
       expect(replay.statusCode).toBe(200);
@@ -226,7 +234,7 @@ describe('Code 思考 delta 合并为一条消息摘要', () => {
 
       const textReplay = await bundle.app.inject({
         method: 'GET',
-        url: `/api/v1/code/sessions/${sessionId}/events?kind=text&runId=run-thought-1&providerItemId=part-text-1&limit=500`,
+        url: `/api/v1/code/sessions/${sessionId}/events?kind=text&runId=${runId}&providerItemId=part-text-1&limit=500`,
         headers: auth,
       });
       expect(textReplay.statusCode).toBe(200);

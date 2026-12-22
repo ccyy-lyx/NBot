@@ -6,6 +6,7 @@
  * 说明：Cursor SDK 仍处公测，真实接口形状可能变化；本文件对无法确认的导出保持“不可用 + 原因”，绝不假装成功。
  */
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 
 type JsonObject = Record<string, unknown>;
 
@@ -136,9 +137,14 @@ async function probeSdk(): Promise<void> {
   if (sdkProbing) return sdkProbing;
   sdkProbing = (async () => {
     try {
-      // 动态拼接模块名：未安装时不让类型检查/打包静态解析到不存在的依赖
+      // 动态拼接模块名：未安装时不让类型检查/打包静态解析到不存在的依赖；测试可注入本地替身 SDK。
+      const testModule = process.env.NODE_ENV === 'test'
+        ? process.env.NBOT_CURSOR_SDK_MODULE?.trim()
+        : undefined;
       const moduleName = ['@cursor', 'sdk'].join('/');
-      const imported = (await import(moduleName)) as JsonObject;
+      const imported = (testModule
+        ? await import(pathToFileURL(testModule).href)
+        : await import(moduleName)) as JsonObject;
       const root = isJsonObject(imported.default) ? imported.default : imported;
       const agentClass =
         asNamespace(root.Agent) ?? asNamespace(imported.Agent) ?? null;
@@ -456,12 +462,73 @@ async function askApproval(
   };
 }
 
+/** 流内明确错误/失败状态：即使本轮曾出现正文，也不得当作成功完成确认接收。 */
+function isCursorErrorItem(item: unknown): boolean {
+  if (!isJsonObject(item)) return false;
+  const type = readString(item.type) ?? readString(item.kind) ?? '';
+  if (type === 'error') return true;
+  if (type === 'status') {
+    const status = (readString(item.status) ?? '').toUpperCase();
+    return status === 'ERROR' || status === 'FAILED' || status === 'CANCELLED' || status === 'CANCELED' || status === 'EXPIRED';
+  }
+  return false;
+}
+
+/** 只有带真实内容且绑定本轮 run_id 的 SDK 消息才算接收证据；状态/能力帧、空项、错误与合成完成都不算。 */
+function isCursorAcceptanceItem(item: unknown, runId?: string): boolean {
+  if (typeof item === 'string') return item.trim().length > 0;
+  if (!isJsonObject(item)) return false;
+  if (runId) {
+    const boundRunId = readString(item.run_id) ?? readString(item.runId);
+    if (boundRunId && boundRunId !== runId) return false;
+  }
+  const type = readString(item.type) ?? readString(item.kind) ?? '';
+  if (!type || ['status', 'system', 'capability', 'capability_update', 'usage', 'summary', 'request', 'task', 'error'].includes(type)) {
+    return false;
+  }
+  if (type === 'assistant' || type === 'assistant_message' || type === 'message') {
+    const message = isJsonObject(item.message) ? item.message : item;
+    const content = Array.isArray(message.content)
+      ? message.content
+      : Array.isArray(item.content)
+        ? item.content
+        : [];
+    const hasBlock = content.some((block) => {
+      if (typeof block === 'string') return block.trim().length > 0;
+      if (!isJsonObject(block)) return false;
+      const blockType = readString(block.type) ?? '';
+      if (blockType === 'text') return Boolean(readString(block.text)?.trim());
+      if (blockType === 'tool_use') return Boolean(readString(block.name) ?? readString(block.id));
+      return false;
+    });
+    if (hasBlock) return true;
+    const text = readString(item.text) ?? readString(item.content) ?? readString(message.text);
+    return Boolean(text?.trim());
+  }
+  if (type === 'tool_call' || type === 'toolCall' || type === 'tool' || type === 'tool_use') {
+    const status = (readString(item.status) ?? '').toLowerCase();
+    if (status === 'error' || status === 'failed') return false;
+    return Boolean(readString(item.name) ?? readString(item.title) ?? readString(item.tool) ?? readString(item.call_id) ?? readString(item.id));
+  }
+  if (type === 'thinking' || type === 'thought' || type === 'reasoning') {
+    const text = readString(item.text) ?? readString(item.content) ?? readString(item.reasoning);
+    return Boolean(text?.trim());
+  }
+  if (type === 'text' || type === 'text_delta' || type === 'output_text' || type === 'content_block_delta') {
+    const delta = isJsonObject(item.delta) ? item.delta : null;
+    const text = readString(item.text) ?? readString(item.content) ?? readString(item.delta) ?? readString(delta?.text);
+    return Boolean(text?.trim());
+  }
+  return false;
+}
+
+/** 返回 SDK 是否为本次输入提供了本轮实际处理证据；对象、状态帧、空项或空流单独不算证据。 */
 async function runSdkPrompt(
   session: WorkerSession,
   turn: TurnState,
   text: string,
   params: JsonObject
-): Promise<void> {
+): Promise<boolean> {
   const agent = session.agent;
   const send = agent.send ?? agent.prompt ?? agent.chat;
   if (typeof send !== 'function') {
@@ -480,32 +547,64 @@ async function runSdkPrompt(
     systemContext: readString(params.systemContext) ?? null,
     model: modelSelection ?? session.model ?? undefined,
   });
+  const runId = isJsonObject(output)
+    ? readString(output.run_id) ?? readString(output.runId) ?? readString(output.id)
+    : undefined;
+  let accepted = false;
+  let sawItemError = false;
+  const inspect = async (item: unknown): Promise<void> => {
+    if (isCursorErrorItem(item)) sawItemError = true;
+    if (isCursorAcceptanceItem(item, runId)) accepted = true;
+    await translateSdkItem(session, item);
+  };
   if (isAsyncIterable(output)) {
     for await (const item of output) {
       if (turn.cancelled || !sessions.has(session.id)) break;
-      await translateSdkItem(session, item);
+      await inspect(item);
     }
-    return;
+    return accepted && !sawItemError && !turn.cancelled;
   }
   if (isJsonObject(output) && typeof output.stream === 'function') {
     // SDK 1.5.x: agent.send() 返回 Run；用 run.stream() 消费实时事件
     const stream = output.stream as SdkFunction;
     for await (const item of stream.call(output) as AsyncIterable<unknown>) {
       if (turn.cancelled || !sessions.has(session.id)) break;
-      await translateSdkItem(session, item);
+      await inspect(item);
     }
+    if (turn.cancelled || !sessions.has(session.id)) return false;
+    if (sawItemError) return false;
     if (typeof output.wait === 'function') {
       const wait = output.wait as SdkFunction;
-      await Promise.resolve(wait.call(output)).catch(() => undefined);
+      let waitResult: unknown;
+      try {
+        waitResult = await Promise.resolve(wait.call(output));
+      } catch (error) {
+        throw new Error(`Cursor SDK 等待本轮结束失败：${errorMessage(error)}`);
+      }
+      if (!isJsonObject(waitResult)) {
+        throw new Error('Cursor SDK 等待本轮结束时未返回有效结果');
+      }
+      const waitStatus = readString(waitResult.status);
+      if (waitStatus && waitStatus !== 'finished') {
+        throw new Error(`Cursor SDK 本轮未成功完成（${waitStatus}）`);
+      }
+      const resultId = readString(waitResult.id) ?? readString(waitResult.run_id);
+      if (resultId && runId && resultId !== runId) {
+        throw new Error('Cursor SDK 返回了其他轮次的结果');
+      }
     }
-    return;
+    return accepted && !sawItemError && !turn.cancelled;
   }
-  // 非流式兼容：字符串或单条结构化结果；事件可能已通过 session.event 先行推送
+  // 非流式兼容：非空字符串可作本轮输出证据；结构化单对象可能只是能力/状态帧，不足以确认接收。
   if (typeof output === 'string') {
-    if (output) emitEvent(session, 'text', { content: output });
-  } else if (isJsonObject(output)) {
-    await translateSdkItem(session, output);
+    if (output.trim()) {
+      emitEvent(session, 'text', { content: output });
+      return true;
+    }
+    return false;
   }
+  if (isJsonObject(output)) await translateSdkItem(session, output);
+  return false;
 }
 
 async function handleInitialize(): Promise<JsonObject> {
@@ -643,21 +742,34 @@ async function handleSessionPrompt(params: JsonObject): Promise<JsonObject> {
     );
   }
   const text = readString(params.text) ?? '';
+  const requestId = readString(params.requestId);
   const turn: TurnState = { id: ++turnSeq, cancelled: false };
   session.currentTurn = turn;
   session.history.push(text);
+  const binding = {
+    sessionId: session.id,
+    turnId: turn.id,
+    ...(requestId ? { requestId } : {}),
+  };
   try {
-    await runSdkPrompt(session, turn, text, params);
-    if (turn.cancelled) {
-      emitEvent(session, 'done', { content: '本轮已取消', cancelled: true });
-      return { cancelled: true };
+    const accepted = await runSdkPrompt(session, turn, text, params);
+    if (turn.cancelled || session.currentTurn !== turn || sessions.get(sessionId) !== session) {
+      if (!turn.cancelled) emitEvent(session, 'error', { content: 'Cursor 会话本轮已失效' });
+      else emitEvent(session, 'done', { content: '本轮已取消', cancelled: true });
+      return { cancelled: true, ...binding };
+    }
+    if (!accepted) {
+      const message = 'Cursor SDK 未提供本轮接收证据，送达保持未确认';
+      emitEvent(session, 'error', { content: message });
+      emitEvent(session, 'done', { content: '本轮未确认接收' });
+      return { ok: false, error: message, ...binding };
     }
     emitEvent(session, 'done', { content: '本轮完成' });
-    return { ok: true };
+    return { ok: true, ...binding };
   } catch (error) {
     emitEvent(session, 'error', { content: errorMessage(error) });
     emitEvent(session, 'done', { content: '本轮失败' });
-    return { ok: false, error: errorMessage(error) };
+    return { ok: false, error: errorMessage(error), ...binding };
   } finally {
     if (session.currentTurn === turn) session.currentTurn = null;
   }

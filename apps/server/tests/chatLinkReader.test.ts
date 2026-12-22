@@ -7,6 +7,7 @@ import {
   parseLocalFileCommand,
   readLinkContent,
 } from '../src/services/chatLinkReader.js';
+import { makeChatPdf } from './chatPdfFixture.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -80,5 +81,57 @@ describe('B1-3 网页/文档读取', () => {
     expect(block).toContain('不可信资料');
     expect(block).toContain('网页正文');
     expect(block).toContain('http://8.8.8.8/page');
+  });
+
+  // 远程 PDF 走真实共享提取器，仍沿用出站守卫的请求限额与逐跳校验。
+  it('读取远程 PDF 保留网络与展示上限', async () => {
+    const publicUrl = 'https://example.com/sample.pdf';
+    const request = vi.fn(async () => ({ status: 200, headers: { 'content-type': 'application/pdf' },
+      body: makeChatPdf(['A'.repeat(8001)]), finalUrl: publicUrl }));
+    await expect(readLinkContent(publicUrl, request)).resolves.toEqual({
+      url: publicUrl, title: 'sample.pdf', text: 'A'.repeat(8000), kind: 'pdf',
+    });
+    expect(request).toHaveBeenCalledWith(publicUrl, expect.objectContaining({
+      maxBytes: 1_000_000, timeoutMs: 10_000, maxRedirects: 3,
+    }));
+  });
+
+  it('公开 PDF 保留 51 页可读范围与完整 8,000 汉字', async () => {
+    const publicUrl = 'https://example.com/many-pages.pdf';
+    const pages = Array.from({ length: 51 }, (_, index) =>
+      index === 0 ? '第一页开头' : index === 50 ? '第五十一页结尾' : '');
+    const multiPage = await readLinkContent(publicUrl, async () => ({
+      status: 200, headers: { 'content-type': 'application/pdf' },
+      body: makeChatPdf(pages), finalUrl: publicUrl,
+    }));
+    expect(multiPage.kind).toBe('pdf');
+    expect(multiPage.text).toContain('第一页开头');
+    expect(multiPage.text).toContain('第五十一页结尾');
+
+    const chinese = '中'.repeat(8_000);
+    const longText = await readLinkContent('https://example.com/chinese.pdf', async () => ({
+      status: 200, headers: { 'content-type': 'application/pdf' },
+      body: makeChatPdf([chinese]), finalUrl: 'https://example.com/chinese.pdf',
+    }));
+    expect(longText.text).toBe(chinese);
+    expect(longText.text.length).toBe(8_000);
+  });
+
+  it('公开 PDF 超网络上限拒绝，重定向与非 2xx 仍按出站规则处理', async () => {
+    const publicUrl = 'https://example.com/too-large.pdf';
+    const oversized = Buffer.concat([makeChatPdf(['一']), Buffer.alloc(1_000_000, 32)]);
+    await expect(readLinkContent(publicUrl, async () => ({
+      status: 200, headers: { 'content-type': 'application/pdf' }, body: oversized, finalUrl: publicUrl,
+    }))).rejects.toMatchObject({ code: 'PDF_TOO_LARGE' });
+
+    const request = vi.fn(async () => ({
+      status: 302, headers: { location: 'http://127.0.0.1/private.pdf' },
+      body: Buffer.alloc(0), finalUrl: publicUrl,
+    }));
+    await expect(readLinkContent(publicUrl, request)).rejects.toThrow(/http 302/);
+    expect(request).toHaveBeenCalledWith(publicUrl, expect.objectContaining({
+      maxBytes: 1_000_000, timeoutMs: 10_000, maxRedirects: 3,
+    }));
+    await expect(readLinkContent('http://127.0.0.1/private.pdf')).rejects.toThrow(/内网|private/);
   });
 });

@@ -233,6 +233,24 @@ describe('S8/S16 持久 ACP 运行时', () => {
     expect(capabilities?.supportsResume).toBe(true);
   });
 
+  it('ACP 仅在 session/prompt 成功绑定本轮后确认一次，回调失败不破坏本轮完成', async () => {
+    const cwd = await makeTempDir();
+    const runtime = makeRuntime();
+    const session = await openSession(runtime, sessionOptions(cwd));
+    let accepted = 0;
+    const first = await collect(session, {
+      text: '确认一次',
+      workflowSkill: 'auto',
+      onAccepted: async () => {
+        accepted += 1;
+        throw new Error('回执写入失败');
+      },
+    });
+    expect(accepted).toBe(1);
+    expect(first.events.some((event) => event.kind === 'done')).toBe(true);
+    expect(first.text).toContain('确认一次');
+  });
+
   it('runtime.listCapabilities 通过 session/new 探测模型与档位，再关闭临时会话', async () => {
     const cwd = await makeTempDir();
     const runtime = makeRuntime({ id: 'agy' });
