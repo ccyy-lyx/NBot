@@ -240,6 +240,7 @@ export async function createApp(
 
   await app.register(cors, {
     origin: corsOrigin,
+    methods: 'GET,HEAD,PUT,PATCH,POST,DELETE',
     credentials: true,
   });
 

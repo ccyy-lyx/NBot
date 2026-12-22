@@ -373,18 +373,25 @@ describe('S12 异地加密备份、篡改拦截恢复、WebDAV 适配与主人�
         'http://tauri.localhost',
         'tauri://localhost',
       ]) {
-        const preflight = await bundle.app.inject({
-          method: 'OPTIONS',
-          url: '/api/v1/auth/login',
-          headers: {
-            origin: allowedOrigin,
-            'access-control-request-method': 'POST',
-            'access-control-request-headers': 'content-type,authorization',
-          },
-        });
-        expect(preflight.headers['access-control-allow-origin']).toBe(
-          allowedOrigin
-        );
+        for (const method of ['POST', 'PATCH', 'PUT', 'DELETE']) {
+          const preflight = await bundle.app.inject({
+            method: 'OPTIONS',
+            url: '/api/v1/auth/login',
+            headers: {
+              origin: allowedOrigin,
+              'access-control-request-method': method,
+              'access-control-request-headers': 'content-type,authorization',
+            },
+          });
+          expect(preflight.headers['access-control-allow-origin']).toBe(
+            allowedOrigin
+          );
+          expect(
+            String(preflight.headers['access-control-allow-methods'] ?? '')
+              .split(',')
+              .map((allowed) => allowed.trim())
+          ).toContain(method);
+        }
       }
       const blockedPreflight = await bundle.app.inject({
         method: 'OPTIONS',
