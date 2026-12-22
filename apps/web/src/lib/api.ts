@@ -2184,8 +2184,24 @@ export class NBotApiClient {
 
   // ---------- M5 Code 远程工作台、内置工作流、永久审批与备用提醒接口（仅主人） ----------
 
-  public getCodeStatus(): Promise<CodeWorkspaceStatusDto> {
-    return this.request('/api/v1/code/status');
+  /**
+   * 查询主力电脑在线状态与授权目录。
+   * 桌面端必须传入壳状态里的本机 installId（走 `?installId=` 专属查询），避免把其他电脑在线或历史心跳当成本机在线；
+   * 不传参数时保持旧调用方路径与语义完全不变。
+   */
+  public getCodeStatus(installId?: string): Promise<CodeWorkspaceStatusDto> {
+    if (installId === undefined) {
+      return this.request('/api/v1/code/status');
+    }
+    const normalized = typeof installId === 'string' ? installId.trim().toLowerCase() : '';
+    if (!UUID_PATTERN.test(normalized)) {
+      throw new ApiClientError(400, {
+        code: ErrorCode.VALIDATION_ERROR,
+        message: 'installId query must be a UUID string',
+        userMessage: '设备标识格式不正确',
+      });
+    }
+    return this.request(`/api/v1/code/status?installId=${encodeURIComponent(normalized)}`);
   }
 
   public getCodeAgentActivity(): Promise<{

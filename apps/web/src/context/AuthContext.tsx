@@ -33,6 +33,7 @@ import {
   type RefreshInstallResult,
 } from '../lib/api';
 import { clearNotificationAttentionSnapshots } from '../lib/nativeBridge';
+import { useDesktopWorker, type DesktopWorkerView } from '../hooks/useDesktopWorker';
 import {
   NBotWsClient,
   compareAttentionWatermarkEvidence,
@@ -822,6 +823,11 @@ export interface AuthContextValue {
   revokedReason: string | null;
   forbiddenNotice: string | null;
   api: NBotApiClient;
+  /**
+   * 桌面端内置本机 Worker 的脱敏状态视图与窄操作（仅 Tauri 主窗口启用；Web/手机端为无副作用空视图）。
+   * 本机设备凭证、连接票与窗口桥接令牌永不进入 AuthContext 或该视图。
+   */
+  desktopWorker: DesktopWorkerView;
   setSession: (envelope: AuthResponseEnvelope) => Promise<boolean>;
   switchServiceBase: (nextBase: string) => Promise<{ apiBase: string; serviceGeneration: number } | null>;
   getCurrentRequestIdentity: () => AuthRequestIdentity | null;
@@ -919,6 +925,8 @@ export function AuthProvider({
   const attentionPermissionGenerationRef = useRef<string | null>(null);
   // S22：点击前签名水位证据唯一保存点；绑定服务/登录实例/账号/角色/sid/数据代/权限代全字段，只保留同绑定最高水位。
   const attentionWatermarkRef = useRef<{ bindingKey: string; evidence: AttentionWatermarkEvidence } | null>(null);
+  // 桌面本机代理同步需要感知权限代变化；与权威 ref 同步写入，仅在值真正前进时触发渲染。
+  const [attentionPermissionGeneration, setAttentionPermissionGeneration] = useState<string | null>(null);
   /** 权限代水位唯一采纳入口：先核对当前登录、服务归属、sid/dataEpoch，再只允许单调向前推进。 */
   const adoptAttentionPermissionGeneration = useCallback((
     value: unknown,
@@ -952,6 +960,7 @@ export function AuthProvider({
     const next = adoptPermissionGeneration(current, value);
     if (next === current) return false;
     attentionPermissionGenerationRef.current = next;
+    setAttentionPermissionGeneration(next);
     return true;
   }, []);
   /**
@@ -1101,6 +1110,7 @@ export function AuthProvider({
       credentialOwnershipRef.current = null;
       identityConfirmedKeyRef.current = null;
       attentionPermissionGenerationRef.current = null;
+      setAttentionPermissionGeneration(null);
       attentionWatermarkRef.current = null;
       clearNotificationAttentionSnapshots();
       tokenRef.current = null;
@@ -1149,6 +1159,7 @@ export function AuthProvider({
     const nextGeneration = sessionGenerationRef.current;
     if (!isRefreshContinuation) {
       attentionPermissionGenerationRef.current = null;
+      setAttentionPermissionGeneration(null);
       attentionWatermarkRef.current = null;
       clearNotificationAttentionSnapshots();
       // 新服务/新登录：立即停用旧连接与旧会话回调，待目标服务以自身凭据确认会话后再建连收事件。
@@ -1460,6 +1471,24 @@ export function AuthProvider({
     [clearLocalSession, api]
   );
 
+  // 桌面壳内置本机代理：仅在 Tauri 主窗口生效（Web/手机端 Hook 内部即刻 no-op，零壳调用）。
+  // 只接收当前登录快照与脱敏视图；壳返回的设备凭证、连接票与窗口桥接令牌永不进入 AuthContext。
+  const desktopWorker = useDesktopWorker({
+    authHydrating,
+    accessToken: session?.accessToken ?? null,
+    apiBase: apiBaseRef.current,
+    serviceGeneration,
+    userId: session?.user.id ?? null,
+    role: session?.user.role ?? null,
+    sid: session?.sid ?? null,
+    dataEpoch: session?.dataEpoch ?? null,
+    permissionGeneration: attentionPermissionGeneration,
+    loginInstanceId: session?.loginInstanceId ?? null,
+    credentialRevision: session?.credentialRevision ?? 0,
+    authGeneration: sessionGenerationRef.current,
+    api,
+  });
+
   // 冷启动从 IndexedDB 单一 readonly 事务装载当前服务选中会话；完全忽略旧共享键 nbot.auth.session。
   useEffect(() => {
     if (initialSession !== undefined) {
@@ -1520,6 +1549,7 @@ export function AuthProvider({
       credentialOwnershipRef.current = null;
       identityConfirmedKeyRef.current = null;
       attentionPermissionGenerationRef.current = null;
+      setAttentionPermissionGeneration(null);
       attentionWatermarkRef.current = null;
       clearNotificationAttentionSnapshots();
       tokenRef.current = null;
@@ -1837,6 +1867,7 @@ export function AuthProvider({
       revokedReason,
       forbiddenNotice,
       api,
+      desktopWorker,
       setSession,
       switchServiceBase,
       getCurrentRequestIdentity,
@@ -1859,6 +1890,7 @@ export function AuthProvider({
       revokedReason,
       forbiddenNotice,
       api,
+      desktopWorker,
       setSession,
       switchServiceBase,
       getCurrentRequestIdentity,
@@ -1884,4 +1916,9 @@ export function useAuth(): AuthContextValue {
     throw new Error('useAuth 必须在 AuthProvider 内部使用');
   }
   return ctx;
+}
+
+/** 可选读取认证上下文：仅用于可脱离 AuthProvider 渲染的入口/旧单测，不在 Provider 内时返回 null。 */
+export function useOptionalAuth(): AuthContextValue | null {
+  return useContext(AuthContext);
 }

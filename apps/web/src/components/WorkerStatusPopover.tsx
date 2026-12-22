@@ -1,16 +1,22 @@
 /**
  * 主力电脑在线态与 7 大外部代码助手状态悬浮浮层（apps/web，仅主人挂载）
- * 职责：顶部展示主力电脑在线/离线状态与上次在线时间；点击展开展示全部 7 大外部助手（Codex/Claude Code/Cursor/WorkBuddy/agy/dsh/OpenCode）
- * 在本机的就绪/不可用状态，并支持一键基于已授权项目 + 就绪助手创建新 Code 会话。
+ * 职责：
+ * 1. 在 Tauri 桌面端原入口展示当前中枢地址、本机识别状态、连接状态（仅壳状态与当前中枢核验一致才显示「本机在线」）、
+ *    通俗原因与上次确认时间；主人可显式重启/重新配对，家人与未登录状态不展示主人详情或控制按钮；
+ * 2. needs_repair / revoked 只提供明确确认重配入口，先进入等待中枢确认态，再依中枢确认与专属状态查询上线；
+ * 3. 手机、纯 Web 与非桌面入口继续沿用既有主力电脑/7 大助手展示与目录授权，不触发任何本机代理命令。
  */
 import { ChevronDown, FolderPlus, Laptop, Plus, RefreshCw } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   CODE_AGENT_IDS,
   type CodeAgentId,
   type CodeWorkspaceStatusDto,
 } from '@nbot/shared';
+import { useOptionalAuth } from '../context/AuthContext';
 import { ApiClientError } from '../lib/api';
+import type { DesktopWorkerHubCheck, DesktopWorkerView } from '../hooks/useDesktopWorker';
+import type { WorkerShellStatus } from '../lib/desktopWorker';
 import {
   getWorkerRuntimeStatus,
   isTauriDesktop,
@@ -29,6 +35,195 @@ export interface WorkerStatusPopoverProps {
   onAuthorizeLocalDir?: () => Promise<void>;
 }
 
+type BadgeTone = 'ok' | 'warn' | 'danger' | 'neutral';
+
+const badgeToneStyles: Record<BadgeTone, CSSProperties> = {
+  ok: { backgroundColor: 'var(--green-soft)', color: 'var(--green)' },
+  warn: { backgroundColor: 'var(--warn-bg)', color: 'var(--warn-text)' },
+  danger: { backgroundColor: 'var(--red-soft)', color: 'var(--red)' },
+  neutral: { backgroundColor: 'var(--subtle-bg)', color: 'var(--text-2)' },
+};
+
+function formatHubAddress(base: string): string {
+  const trimmed = base.trim();
+  if (trimmed) return trimmed;
+  try {
+    if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+      const origin = window.location.origin;
+      if (/^https?:\/\//i.test(origin) && !/tauri\.localhost/i.test(origin)) return origin;
+    }
+  } catch {
+    // 地址展示降级为固定文案
+  }
+  return '当前中枢';
+}
+
+function formatConfirmedAt(value: string | undefined): string | null {
+  if (!value) return null;
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return null;
+  try {
+    return new Date(time).toLocaleString('zh-CN');
+  } catch {
+    return null;
+  }
+}
+
+/** 壳状态 + 中枢专属查询的通俗原因；只输出脱敏文案，不直接展示 reasonCode。 */
+function localReasonHint(status: WorkerShellStatus): string {
+  const reason = status.reasonCode ?? '';
+  switch (status.state) {
+    case 'needs_owner':
+      if (reason === 'login_expired' || reason === 'session_invalid' || reason === 'session_mismatch') {
+        return '登录状态已失效，请重新登录主人账号。';
+      }
+      if (reason === 'hub_forbidden') return '当前账号无权管理这台电脑，请使用主人账号。';
+      return '需要主人登录后才能启用本机代理。';
+    case 'checking':
+      return '正在核验当前登录与这台电脑的配对状态。';
+    case 'pairing':
+      return '配对申请已提交，等待中枢确认；确认前这台电脑不能接单。';
+    case 'connecting':
+      return '正在启动本机代理，等待当前中枢确认本机上线。';
+    case 'offline':
+      if (reason === 'network_unreachable') return '网络不可用，请检查网络后重试本机连接。';
+      if (reason === 'hub_unavailable') return '当前中枢暂时无法响应，请稍后重试本机连接。';
+      if (reason === 'connection_lost') return '与当前中枢的连接已断开，请重试本机连接。';
+      return '本机当前离线，请稍后重试本机连接。';
+    case 'needs_repair':
+      if (reason === 'credential_lost') return '本机保存的配对凭证已丢失，需要主人确认后重新配对。';
+      if (reason === 'data_epoch_changed') return '当前中枢数据已恢复或更新，需要主人确认后重新配对。';
+      if (reason === 'pairing_confirm_required') return '上次配对申请仍在等待确认，需要主人明确确认后重新配对。';
+      if (reason === 'pairing_cancelled') return '上次配对申请已取消，需要主人重新确认配对。';
+      if (reason === 'device_not_found') return '当前中枢已找不到这台电脑的配对记录，需要主人确认后重新配对。';
+      return '这台电脑需要主人明确确认后重新配对；普通重启不能恢复。';
+    case 'revoked':
+      return '这台电脑的配对已被停用，普通重启不能恢复；需要主人明确确认后重新配对。';
+    case 'storage_error':
+      return '本机安全存储不可用，暂时不能保存配对凭证；请修复本机安全存储后重试。';
+    case 'error':
+      if (reason === 'hub_upgrade_required') return '当前中枢与桌面端版本不兼容，请更新到配套版本后重试。';
+      if (reason === 'worker_missing' || reason === 'worker_spawn_failed' || reason === 'worker_exited') {
+        return '本机代理组件缺失或已异常退出，请修复或重新安装桌面端后重试。';
+      }
+      return '本机代理启动失败，请稍后重试或修复桌面安装包。';
+    default:
+      return '正在等待本机代理返回状态。';
+  }
+}
+
+function localStatusLabel(
+  status: WorkerShellStatus | null,
+  localOnline: boolean,
+  hubCheck: DesktopWorkerHubCheck
+): string {
+  if (!status) return '正在连接这台电脑…';
+  switch (status.state) {
+    case 'online':
+      if (localOnline) return '本机在线';
+      if (hubCheck === 'pending' || hubCheck === 'idle') return '正在核验本机连接…';
+      if (hubCheck === 'mismatch') return '等待中枢确认';
+      return '暂无法确认在线';
+    case 'checking':
+      return '正在核验登录…';
+    case 'pairing':
+      return '等待中枢确认…';
+    case 'connecting':
+      return '正在连接中枢…';
+    case 'offline':
+      return '本机离线';
+    case 'needs_owner':
+      return '需主人登录';
+    case 'needs_repair':
+      return '需主人确认重配';
+    case 'revoked':
+      return '已停用';
+    case 'storage_error':
+      return '本机安全存储异常';
+    case 'error':
+      return '本机代理异常';
+    default:
+      return '正在识别本机…';
+  }
+}
+
+function localStatusHint(
+  status: WorkerShellStatus | null,
+  localOnline: boolean,
+  hubCheck: DesktopWorkerHubCheck,
+  hubError: string | null
+): string {
+  if (!status) return '正在等待本机代理完成核验与中枢确认；确认前这台电脑不能接单。';
+  if (status.state === 'online') {
+    if (localOnline) return '当前中枢已确认这台电脑在线，可以接收分配到本机已授权目录的工作。';
+    if (!status.installId || !status.connectionId) return '在线状态缺少安装或连接标识，仍在等待当前中枢确认。';
+    if (hubCheck === 'pending' || hubCheck === 'idle') return '正在向当前中枢核验这台电脑的在线连接。';
+    if (hubCheck === 'mismatch') return '当前中枢尚未确认这台电脑在线；其他电脑在线不代表这台电脑已上线。';
+    return hubError || '暂时无法核验本机连接，请稍后重新检查。';
+  }
+  return localReasonHint(status);
+}
+
+function localPillLabel(
+  status: WorkerShellStatus | null,
+  localOnline: boolean,
+  hubCheck: DesktopWorkerHubCheck
+): string {
+  if (!status) return '正在识别本机';
+  switch (status.state) {
+    case 'online':
+      if (localOnline) return '本机在线';
+      return hubCheck === 'mismatch' ? '本机待确认' : '本机连接中';
+    case 'checking':
+    case 'pairing':
+    case 'connecting':
+      return '本机连接中';
+    case 'needs_owner':
+      return '需主人登录';
+    case 'needs_repair':
+      return '本机需重配';
+    case 'revoked':
+      return '本机已停用';
+    case 'storage_error':
+    case 'error':
+      return '本机异常';
+    case 'offline':
+      return '本机离线';
+    default:
+      return '正在识别本机';
+  }
+}
+
+function localBadgeTone(
+  status: WorkerShellStatus | null,
+  localOnline: boolean,
+  hubCheck: DesktopWorkerHubCheck
+): BadgeTone {
+  if (!status) return 'neutral';
+  if (status.state === 'online') {
+    if (localOnline) return 'ok';
+    return hubCheck === 'pending' || hubCheck === 'idle' ? 'neutral' : 'warn';
+  }
+  if (status.state === 'needs_owner') return 'danger';
+  if (status.state === 'needs_repair' || status.state === 'revoked') return 'warn';
+  if (status.state === 'checking' || status.state === 'pairing' || status.state === 'connecting') {
+    return 'neutral';
+  }
+  return 'danger';
+}
+
+function localWorkerSummary(worker: DesktopWorkerView): {
+  status: WorkerShellStatus | null;
+  localOnline: boolean;
+  hubCheck: DesktopWorkerHubCheck;
+} {
+  return {
+    status: worker.status,
+    localOnline: worker.localOnline,
+    hubCheck: worker.hubCheck,
+  };
+}
+
 export function WorkerStatusPopover({
   status,
   onCreateSession,
@@ -45,10 +240,17 @@ export function WorkerStatusPopover({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const creatingRef = useRef(false);
   const desktopEnv = isTauriDesktop();
+  const auth = useOptionalAuth();
+  const worker = auth?.desktopWorker ?? null;
+  const legacyDesktopMode = desktopEnv && auth === null;
+  const authHydrating = Boolean(auth?.authHydrating);
+  const isOwnerAuth = Boolean(auth?.user && auth.user.role === 'owner');
+  const isDeniedAuth = Boolean(auth && !auth.authHydrating && !isOwnerAuth);
+  const localMode = Boolean(desktopEnv && worker?.supported && isOwnerAuth && auth);
 
-  // 在 Tauri 2 桌面壳中展开浮层时拉取本地 Worker 边车运行状态（同步呈现退避/报错与手动重启入口）
+  // 旧版单测/脱离 AuthProvider 的桌面入口保持既有本地边车探针；正式 Provider 内一律走新窄命令。
   useEffect(() => {
-    if (!desktopEnv || !open) return;
+    if (!legacyDesktopMode || !open) return;
     let active = true;
     void getWorkerRuntimeStatus().then((st) => {
       if (active) setSidecarStatus(st);
@@ -56,14 +258,17 @@ export function WorkerStatusPopover({
     return () => {
       active = false;
     };
-  }, [desktopEnv, open]);
+  }, [legacyDesktopMode, open]);
 
-  const online = Boolean(status?.online);
-  const projects = status?.projects ?? [];
+  const effectiveStatus = localMode ? worker?.hubStatus ?? null : status;
+  const online = localMode
+    ? Boolean(worker?.localOnline && effectiveStatus?.online)
+    : Boolean(status?.online);
+  const projects = effectiveStatus?.projects ?? [];
   const effectiveProjectId = selectedProjectId || projects[0]?.id || '';
 
   const readyAgentIds = CODE_AGENT_IDS.filter(
-    (id) => status?.agents?.[id]?.ready
+    (id) => effectiveStatus?.agents?.[id]?.ready
   );
   const effectiveAgentId: CodeAgentId = readyAgentIds.includes(selectedAgentId)
     ? selectedAgentId
@@ -109,6 +314,7 @@ export function WorkerStatusPopover({
     }
   };
 
+  // 旧版边车重启仅服务于脱离 Provider 的兼容入口；新桌面流程使用 worker.restart。
   const handleRestartSidecar = async () => {
     if (!desktopEnv || restartingSidecar) return;
     setRestartingSidecar(true);
@@ -120,6 +326,496 @@ export function WorkerStatusPopover({
       setRestartingSidecar(false);
     }
   };
+
+  const renderAgentGrid = (wsStatus: CodeWorkspaceStatusDto | null, wsOnline: boolean) => (
+    <div className="flex flex-col gap-1">
+      <span className="font-semibold">7 大外部代码助手本机状态</span>
+      <div className="grid grid-cols-2 gap-1.5">
+        {CODE_AGENT_IDS.map((id) => {
+          const st = wsStatus?.agents?.[id];
+          const ready = Boolean(wsOnline && st?.ready);
+          const selected = effectiveAgentId === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              disabled={!ready}
+              title={!ready ? st?.reason : st?.version}
+              onClick={() => setSelectedAgentId(id)}
+              className="flex flex-col gap-0.5 px-2.5 py-1.5 rounded-xl border text-left cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: selected
+                  ? 'var(--active-row)'
+                  : 'var(--subtle-bg)',
+                borderColor: selected
+                  ? 'var(--ink-btn)'
+                  : 'var(--border-soft)',
+              }}
+            >
+              <div className="w-full flex items-center justify-between gap-1">
+                <span className="font-semibold truncate">
+                  {st?.name ?? id}
+                </span>
+                <span
+                  className="text-[10px] font-semibold shrink-0"
+                  style={{
+                    color: ready ? 'var(--green)' : 'var(--muted)',
+                  }}
+                >
+                  {ready ? '就绪' : '不可用'}
+                </span>
+              </div>
+              {!ready && st?.reason && (
+                <span
+                  className="text-[10px] truncate w-full"
+                  style={{ color: 'var(--muted)' }}
+                >
+                  {st.reason}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const renderProjects = (
+    wsStatus: CodeWorkspaceStatusDto | null,
+    allowAuthorize: boolean
+  ) => {
+    const wsProjects = wsStatus?.projects ?? [];
+    if (wsProjects.length === 0) {
+      return (
+        <div
+          className="pt-2 border-t text-[11px] leading-relaxed flex flex-col gap-2"
+          style={{
+            borderColor: 'var(--border-soft)',
+            color: 'var(--muted)',
+          }}
+        >
+          <span>
+            尚未授权任何本地项目目录。请先在主力电脑桌面端选择并授权首个本地项目目录，授权后手机端即可随时远程派活。
+          </span>
+          {allowAuthorize && onAuthorizeLocalDir && (
+            <button
+              type="button"
+              disabled={authorizingDir}
+              onClick={() => void handleAuthorizeLocalDir()}
+              className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--ink-btn)',
+                color: 'var(--ink-btn-text)',
+              }}
+            >
+              <FolderPlus size={13} />
+              <span>
+                {authorizingDir ? '正在授权...' : '选择并授权本地项目目录'}
+              </span>
+            </button>
+          )}
+        </div>
+      );
+    }
+    return (
+      <div
+        className="pt-2 border-t flex flex-col gap-2"
+        style={{ borderColor: 'var(--border-soft)' }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-semibold">已授权本地项目目录</span>
+          {allowAuthorize && onAuthorizeLocalDir && (
+            <button
+              type="button"
+              disabled={authorizingDir}
+              onClick={() => void handleAuthorizeLocalDir()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--subtle-bg)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <FolderPlus size={11} />
+              <span>{authorizingDir ? '授权中...' : '授权新目录'}</span>
+            </button>
+          )}
+        </div>
+        <select
+          aria-label="选择已授权项目目录"
+          value={effectiveProjectId}
+          onChange={(e) => setSelectedProjectId(e.target.value)}
+          className="px-2.5 py-1.5 rounded-xl border text-xs"
+          style={{
+            backgroundColor: 'var(--canvas-bg)',
+            borderColor: 'var(--border)',
+          }}
+        >
+          {wsProjects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+              {p.activeSessionCount > 0
+                ? `（${p.activeSessionCount} 活跃）`
+                : ''}
+            </option>
+          ))}
+        </select>
+
+        <button
+          type="button"
+          disabled={!online || readyAgentIds.length === 0 || creating}
+          onClick={() => void handleCreate()}
+          className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-full font-semibold cursor-pointer disabled:opacity-40"
+          style={{
+            backgroundColor: 'var(--ink-btn)',
+            color: 'var(--ink-btn-text)',
+          }}
+        >
+          <Plus size={13} />
+          <span>
+            {creating ? '创建中...' : '在所选目录新建并行 Code 会话'}
+          </span>
+        </button>
+      </div>
+    );
+  };
+
+  const renderError = () =>
+    errorMsg ? (
+      <div
+        role="alert"
+        className="rounded-xl px-2.5 py-1.5 text-[11px]"
+        style={{
+          backgroundColor: 'var(--red-soft)',
+          color: 'var(--red)',
+        }}
+      >
+        {errorMsg}
+      </div>
+    ) : null;
+
+  const localSummary =
+    localMode && worker ? localWorkerSummary(worker) : null;
+  const shellStatus = localSummary?.status ?? null;
+  const localOnline = localSummary?.localOnline ?? false;
+  const hubCheck = localSummary?.hubCheck ?? 'idle';
+  const windowStale = Boolean(localMode && worker?.windowStale);
+  const missingBase = Boolean(localMode && auth && !auth.apiBase.trim());
+  const localStatusText = localSummary
+    ? windowStale
+      ? '窗口会话已失效'
+      : localStatusLabel(shellStatus, localOnline, hubCheck)
+    : '';
+  const localHint = localSummary
+    ? windowStale
+      ? '当前窗口会话已失效，请刷新页面后重试；旧窗口不能覆盖新窗口。'
+      : missingBase && !shellStatus
+        ? '尚未配置当前中枢地址，请先在登录页填写当前中枢后再试。'
+        : localStatusHint(shellStatus, localOnline, hubCheck, worker?.hubError ?? null)
+    : '';
+  const installId = shellStatus?.installId ?? null;
+  const installShort = installId ? installId.slice(-4).toUpperCase() : null;
+  const localHostname =
+    localMode &&
+    worker?.hubStatus?.hostname &&
+    worker.hubStatus.hostname !== '未连接主力电脑'
+      ? worker.hubStatus.hostname
+      : null;
+  const localConfirmedAt = formatConfirmedAt(shellStatus?.lastConfirmedAt);
+  const hubText = formatHubAddress(auth?.apiBase ?? '');
+  const confirmBusy = localMode && worker?.busyAction === 'confirm';
+  const restartBusy = localMode && worker?.busyAction === 'restart';
+  const showConfirmButton =
+    localMode &&
+    (shellStatus?.state === 'needs_repair' || shellStatus?.state === 'revoked');
+  const showRestart = Boolean(localMode && worker?.canRestart);
+  const showRefresh = Boolean(
+    localMode &&
+      worker?.canRefresh &&
+      shellStatus?.state === 'online' &&
+      !localOnline &&
+      hubCheck !== 'pending' &&
+      hubCheck !== 'idle'
+  );
+  const restartLabel = shellStatus && shellStatus.state !== 'online' &&
+    shellStatus.state !== 'offline' &&
+    shellStatus.state !== 'error' &&
+    shellStatus.state !== 'storage_error'
+    ? '重试本机连接'
+    : shellStatus?.state === 'online'
+      ? '重启本机代理'
+      : '重试本机连接';
+
+  let panelContent: ReactNode = null;
+  if (auth && authHydrating) {
+    panelContent = (
+      <div className="text-[11px]" role="status" aria-live="polite" style={{ color: 'var(--muted)' }}>
+        正在读取登录状态…
+      </div>
+    );
+  } else if (auth && isDeniedAuth) {
+    panelContent = (
+      <div className="flex flex-col gap-1" role="status" aria-live="polite">
+        <span className="font-bold text-sm">需主人登录</span>
+        {auth.apiBase.trim() && (
+          <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+            当前中枢：{hubText}
+          </span>
+        )}
+        <span className="text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
+          {auth.user?.role === 'family'
+            ? '当前使用家人账号，本机代理不会启动，也不显示主人设备详情。'
+            : '请先登录主人账号后再管理这台电脑。'}
+        </span>
+      </div>
+    );
+  } else if (localMode && worker && auth) {
+    panelContent = (
+      <>
+        <div className="flex flex-col gap-2" aria-live="polite">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex flex-col gap-0.5">
+              <span className="font-bold text-sm truncate" title={installId ?? undefined}>
+                本机{localHostname ? ` · ${localHostname}` : ''}
+                {installShort ? ` · ${installShort}` : ''}
+              </span>
+              <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                当前中枢：{hubText}
+              </span>
+            </div>
+            <span
+              className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+              style={badgeToneStyles[windowStale ? 'danger' : localBadgeTone(shellStatus, localOnline, hubCheck)]}
+            >
+              {localStatusText}
+            </span>
+          </div>
+
+          <div
+            className="rounded-2xl px-2.5 py-2 flex flex-col gap-1 text-[11px]"
+            style={{ backgroundColor: 'var(--subtle-bg)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span style={{ color: 'var(--muted)' }}>本机识别</span>
+              <span className="font-semibold" title={installId ?? undefined}>
+                {installId
+                  ? `已识别 · 安装编号末四位 ${installShort}`
+                  : shellStatus?.state === 'needs_owner'
+                    ? '尚未识别（需主人登录）'
+                    : '正在识别这台电脑…'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span style={{ color: 'var(--muted)' }}>连接状态</span>
+              <span className="font-semibold">{localStatusText}</span>
+            </div>
+            {localConfirmedAt && (
+              <div style={{ color: 'var(--muted)' }}>
+                上次中枢确认：{localConfirmedAt}
+              </div>
+            )}
+          </div>
+
+          <p className="text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
+            {localHint}
+          </p>
+
+          {confirmBusy && (
+            <div
+              role="status"
+              className="rounded-xl px-2.5 py-1.5 text-[11px]"
+              style={{ backgroundColor: 'var(--warn-bg)', color: 'var(--warn-text)' }}
+            >
+              正在提交重新配对申请，等待中枢确认…
+            </div>
+          )}
+
+          {worker.actionError && (
+            <div
+              role="alert"
+              className="rounded-xl px-2.5 py-1.5 text-[11px]"
+              style={{ backgroundColor: 'var(--red-soft)', color: 'var(--red)' }}
+            >
+              {worker.actionError}
+            </div>
+          )}
+
+          {(showConfirmButton || showRestart || showRefresh) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {showConfirmButton && (
+                <button
+                  type="button"
+                  disabled={!worker.canConfirmPairing || confirmBusy}
+                  onClick={() => worker.confirmPairing()}
+                  className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'var(--ink-btn)',
+                    color: 'var(--ink-btn-text)',
+                  }}
+                >
+                  <span>{confirmBusy ? '正在等待中枢确认…' : '确认重新配对本机'}</span>
+                </button>
+              )}
+              {showRefresh && (
+                <button
+                  type="button"
+                  disabled={restartBusy || confirmBusy}
+                  onClick={() => worker.refresh()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'var(--card-bg)',
+                    borderColor: 'var(--border)',
+                  }}
+                >
+                  <RefreshCw size={10} />
+                  <span>重新检查本机连接</span>
+                </button>
+              )}
+              {showRestart && (
+                <button
+                  type="button"
+                  disabled={restartBusy || confirmBusy}
+                  onClick={() => worker.restart()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'var(--card-bg)',
+                    borderColor: 'var(--border)',
+                  }}
+                >
+                  <RefreshCw size={10} />
+                  <span>{restartBusy ? '处理中…' : restartLabel}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {effectiveStatus ? (
+          <>
+            {renderAgentGrid(effectiveStatus, online)}
+            {renderProjects(effectiveStatus, localOnline)}
+          </>
+        ) : (
+          <div
+            className="pt-2 border-t text-[11px] leading-relaxed"
+            style={{ borderColor: 'var(--border-soft)', color: 'var(--muted)' }}
+          >
+            本机被当前中枢确认在线后，这里会显示本机已就绪的代码助手与已授权目录。
+          </div>
+        )}
+        {renderError()}
+      </>
+    );
+  } else {
+    // 非桌面（手机/纯 Web）或脱离 AuthProvider 的既有入口：保持原有远端主力电脑展示。
+    panelContent = (
+      <>
+        <div className="flex items-center justify-between">
+          <span className="font-bold text-sm">
+            {status?.hostname || '主力开发电脑'}
+          </span>
+          <span
+            className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+            style={{
+              backgroundColor: online
+                ? 'var(--green-soft)'
+                : 'var(--red-soft)',
+              color: online ? 'var(--green)' : 'var(--red)',
+            }}
+          >
+            {online ? '在线' : '离线'}
+          </span>
+        </div>
+
+        {status?.lastSeenAt && (
+          <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
+            上次心跳：{new Date(status.lastSeenAt).toLocaleString('zh-CN')}
+          </div>
+        )}
+
+        {/* Tauri 2 桌面端旧入口：脱离 AuthProvider 时保留本地 Worker 边车状态与重启入口 */}
+        {legacyDesktopMode && sidecarStatus && (
+          <div
+            className="rounded-2xl px-2.5 py-2 flex flex-col gap-1 text-[11px]"
+            style={{ backgroundColor: 'var(--subtle-bg)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">
+                本机代理边车：
+                {sidecarStatus.state === 'running'
+                  ? '运行中'
+                  : sidecarStatus.state === 'starting'
+                    ? '启动中'
+                    : sidecarStatus.state === 'error'
+                      ? '异常退避中'
+                      : '未启动'}
+              </span>
+              <button
+                type="button"
+                disabled={restartingSidecar}
+                onClick={() => void handleRestartSidecar()}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: 'var(--card-bg)',
+                  borderColor: 'var(--border)',
+                }}
+              >
+                <RefreshCw size={10} />
+                <span>{restartingSidecar ? '重启中...' : '重启代理'}</span>
+              </button>
+            </div>
+            {sidecarStatus.lastError && (
+              <div style={{ color: 'var(--red)' }}>
+                {sidecarStatus.lastError}
+              </div>
+            )}
+          </div>
+        )}
+
+        {renderAgentGrid(status, online)}
+        {renderProjects(status, desktopEnv && Boolean(onAuthorizeLocalDir))}
+        {renderError()}
+      </>
+    );
+  }
+
+  const pillTone: BadgeTone = auth
+    ? authHydrating
+      ? 'neutral'
+      : isDeniedAuth
+        ? 'danger'
+        : localMode
+          ? windowStale
+            ? 'danger'
+            : localBadgeTone(shellStatus, localOnline, hubCheck)
+          : online
+            ? 'ok'
+            : 'danger'
+    : online
+      ? 'ok'
+      : 'danger';
+  const pillLabel = auth
+    ? authHydrating
+      ? '正在读取登录状态'
+      : isDeniedAuth
+        ? '需主人登录'
+        : localMode
+          ? windowStale
+            ? '本机连接异常'
+            : localPillLabel(shellStatus, localOnline, hubCheck)
+          : online
+            ? '主力电脑在线'
+            : '主力电脑离线'
+    : online
+      ? '主力电脑在线'
+      : '主力电脑离线';
+  const pillDotColor =
+    pillTone === 'ok'
+      ? 'var(--green)'
+      : pillTone === 'warn'
+        ? 'var(--warn-text)'
+        : pillTone === 'neutral'
+          ? 'var(--muted)'
+          : 'var(--red)';
 
   return (
     <div className="relative">
@@ -139,10 +835,10 @@ export function WorkerStatusPopover({
         <span
           className="w-2 h-2 rounded-full"
           style={{
-            backgroundColor: online ? 'var(--green)' : 'var(--red)',
+            backgroundColor: pillDotColor,
           }}
         />
-        <span>{online ? '主力电脑在线' : '主力电脑离线'}</span>
+        <span>{pillLabel}</span>
         <ChevronDown size={13} />
       </button>
 
@@ -155,224 +851,7 @@ export function WorkerStatusPopover({
             boxShadow: 'var(--shadow-pill)',
           }}
         >
-          <div className="flex items-center justify-between">
-            <span className="font-bold text-sm">
-              {status?.hostname || '主力开发电脑'}
-            </span>
-            <span
-              className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
-              style={{
-                backgroundColor: online
-                  ? 'var(--green-soft)'
-                  : 'var(--red-soft)',
-                color: online ? 'var(--green)' : 'var(--red)',
-              }}
-            >
-              {online ? '在线' : '离线'}
-            </span>
-          </div>
-
-          {status?.lastSeenAt && (
-            <div className="text-[11px]" style={{ color: 'var(--muted)' }}>
-              上次心跳：{new Date(status.lastSeenAt).toLocaleString('zh-CN')}
-            </div>
-          )}
-
-          {/* Tauri 2 桌面端同步展示本地 Worker 边车进程托管状态与重启入口 */}
-          {desktopEnv && sidecarStatus && (
-            <div
-              className="rounded-2xl px-2.5 py-2 flex flex-col gap-1 text-[11px]"
-              style={{ backgroundColor: 'var(--subtle-bg)' }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold">
-                  本机代理边车：
-                  {sidecarStatus.state === 'running'
-                    ? '运行中'
-                    : sidecarStatus.state === 'starting'
-                      ? '启动中'
-                      : sidecarStatus.state === 'error'
-                        ? '异常退避中'
-                        : '未启动'}
-                </span>
-                <button
-                  type="button"
-                  disabled={restartingSidecar}
-                  onClick={() => void handleRestartSidecar()}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cursor-pointer disabled:opacity-50"
-                  style={{
-                    backgroundColor: 'var(--card-bg)',
-                    borderColor: 'var(--border)',
-                  }}
-                >
-                  <RefreshCw size={10} />
-                  <span>{restartingSidecar ? '重启中...' : '重启代理'}</span>
-                </button>
-              </div>
-              {sidecarStatus.lastError && (
-                <div style={{ color: 'var(--red)' }}>
-                  {sidecarStatus.lastError}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 完整列齐 7 大外部代码助手就绪 / 不可用状态 */}
-          <div className="flex flex-col gap-1">
-            <span className="font-semibold">7 大外部代码助手本机状态</span>
-            <div className="grid grid-cols-2 gap-1.5">
-              {CODE_AGENT_IDS.map((id) => {
-                const st = status?.agents?.[id];
-                const ready = Boolean(online && st?.ready);
-                const selected = effectiveAgentId === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    disabled={!ready}
-                    title={!ready ? st?.reason : st?.version}
-                    onClick={() => setSelectedAgentId(id)}
-                    className="flex flex-col gap-0.5 px-2.5 py-1.5 rounded-xl border text-left cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-                    style={{
-                      backgroundColor: selected
-                        ? 'var(--active-row)'
-                        : 'var(--subtle-bg)',
-                      borderColor: selected
-                        ? 'var(--ink-btn)'
-                        : 'var(--border-soft)',
-                    }}
-                  >
-                    <div className="w-full flex items-center justify-between gap-1">
-                      <span className="font-semibold truncate">
-                        {st?.name ?? id}
-                      </span>
-                      <span
-                        className="text-[10px] font-semibold shrink-0"
-                        style={{
-                          color: ready ? 'var(--green)' : 'var(--muted)',
-                        }}
-                      >
-                        {ready ? '就绪' : '不可用'}
-                      </span>
-                    </div>
-                    {!ready && st?.reason && (
-                      <span
-                        className="text-[10px] truncate w-full"
-                        style={{ color: 'var(--muted)' }}
-                      >
-                        {st.reason}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* 快捷开启新 Code 会话（允许同目录多会话并行）；无授权目录时呈现明确空态引导 */}
-          {projects.length === 0 ? (
-            <div
-              className="pt-2 border-t text-[11px] leading-relaxed flex flex-col gap-2"
-              style={{
-                borderColor: 'var(--border-soft)',
-                color: 'var(--muted)',
-              }}
-            >
-              <span>
-                尚未授权任何本地项目目录。请先在主力电脑桌面端选择并授权首个本地项目目录，授权后手机端即可随时远程派活。
-              </span>
-              {desktopEnv && onAuthorizeLocalDir && (
-                <button
-                  type="button"
-                  disabled={authorizingDir}
-                  onClick={() => void handleAuthorizeLocalDir()}
-                  className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-full font-semibold cursor-pointer disabled:opacity-50"
-                  style={{
-                    backgroundColor: 'var(--ink-btn)',
-                    color: 'var(--ink-btn-text)',
-                  }}
-                >
-                  <FolderPlus size={13} />
-                  <span>
-                    {authorizingDir ? '正在授权...' : '选择并授权本地项目目录'}
-                  </span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div
-              className="pt-2 border-t flex flex-col gap-2"
-              style={{ borderColor: 'var(--border-soft)' }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold">已授权本地项目目录</span>
-                {desktopEnv && onAuthorizeLocalDir && (
-                  <button
-                    type="button"
-                    disabled={authorizingDir}
-                    onClick={() => void handleAuthorizeLocalDir()}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                    style={{
-                      backgroundColor: 'var(--subtle-bg)',
-                      borderColor: 'var(--border)',
-                    }}
-                  >
-                    <FolderPlus size={11} />
-                    <span>{authorizingDir ? '授权中...' : '授权新目录'}</span>
-                  </button>
-                )}
-              </div>
-              <select
-                aria-label="选择已授权项目目录"
-                value={effectiveProjectId}
-                onChange={(e) => setSelectedProjectId(e.target.value)}
-                className="px-2.5 py-1.5 rounded-xl border text-xs"
-                style={{
-                  backgroundColor: 'var(--canvas-bg)',
-                  borderColor: 'var(--border)',
-                }}
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                    {p.activeSessionCount > 0
-                      ? `（${p.activeSessionCount} 活跃）`
-                      : ''}
-                  </option>
-                ))}
-              </select>
-
-              <button
-                type="button"
-                disabled={!online || readyAgentIds.length === 0 || creating}
-                onClick={() => void handleCreate()}
-                className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-full font-semibold cursor-pointer disabled:opacity-40"
-                style={{
-                  backgroundColor: 'var(--ink-btn)',
-                  color: 'var(--ink-btn-text)',
-                }}
-              >
-                <Plus size={13} />
-                <span>
-                  {creating ? '创建中...' : '在所选目录新建并行 Code 会话'}
-                </span>
-              </button>
-            </div>
-          )}
-
-          {/* 空目录态与已有目录态共用错误提示，确保首次授权失败也清晰可见 */}
-          {errorMsg && (
-            <div
-              role="alert"
-              className="rounded-xl px-2.5 py-1.5 text-[11px]"
-              style={{
-                backgroundColor: 'var(--red-soft)',
-                color: 'var(--red)',
-              }}
-            >
-              {errorMsg}
-            </div>
-          )}
+          {panelContent}
         </div>
       )}
     </div>
