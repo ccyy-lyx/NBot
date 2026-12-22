@@ -12,9 +12,13 @@ import { fileURLToPath } from 'node:url';
 import type { Readable, Writable } from 'node:stream';
 import type { WorkerDeviceRegistered } from '@nbot/shared';
 import { createWorkerRuntime, type WorkerRuntime } from './index.js';
+import { CURSOR_SDK_WORKER_SUBMODE } from './runtime/cursorSdkRuntime.js';
 
 export const CLI_AUTH_MODE_ENV = 'NBOT_WORKER_AUTH_MODE';
 export const DEVICE_TICKET_AUTH_MODE = 'device-ticket';
+/** 随包单文件 worker.mjs 的只读自检模式：验证 node:sqlite、内联 Claude 清单与内置工作流，不连接中枢 */
+export const WORKER_SELF_CHECK_SUBMODE = '--nbot-self-check';
+export { CURSOR_SDK_WORKER_SUBMODE };
 
 export type WorkerCliConfig =
   | {
@@ -342,6 +346,67 @@ async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   console.warn(`[NBot Worker] 已主动反向连接云端中枢（nodeKey=${config.nodeKey}）。`);
 }
 
+/**
+ * 随包自检：只读验证当前 Worker 入口（随包单文件 worker.mjs 或开发态 dist/cli.js）能否：
+ * 1) 使用 `node:sqlite` 建内存库并读写；2) 读取内联/随包的 Claude 模型清单；3) 按清单或开发路径定位并校验内置工作流。
+ * 输出单行脱敏 JSON（不打印凭据、环境变量与绝对用户目录），供 `verify-worker-bundle.mjs --self-test` 断言。
+ */
+async function runWorkerSelfCheck(): Promise<void> {
+  const { loadClaudeManifest } = await import('./runtime/claudeManifest.js');
+  const { resolveBundledCodingFlowDir } = await import('./runtime/workflowBundle.js');
+  const { validateAndLoadWorkflowBundle } = await import('./workflowEngine.js');
+  const sqlite = await import('node:sqlite');
+
+  let sqliteOk = false;
+  const db = new sqlite.DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE TABLE bundle_check (id INTEGER PRIMARY KEY, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO bundle_check (value) VALUES (?)').run('ok');
+    const row = db.prepare('SELECT value FROM bundle_check WHERE id = 1').get() as
+      | { value?: unknown }
+      | undefined;
+    sqliteOk = row?.value === 'ok';
+  } finally {
+    db.close();
+  }
+
+  const manifest = loadClaudeManifest();
+  const selfPath = fileURLToPath(import.meta.url);
+  const bundleDir = path.dirname(selfPath);
+  const bundled = path.basename(selfPath).toLowerCase() === 'worker.mjs';
+  const workflowDir = resolveBundledCodingFlowDir();
+  const workflowRelative = bundled
+    ? path.relative(path.dirname(bundleDir), workflowDir).split(path.sep).join('/')
+    : `dev/${path.basename(workflowDir)}`;
+  const workflow = validateAndLoadWorkflowBundle(workflowDir);
+  const result = sqliteOk && manifest.models.length > 0 && workflow.ok;
+  const payload = {
+    ok: result,
+    bundled,
+    entry: bundled ? 'worker/worker.mjs' : path.basename(selfPath),
+    node: { version: process.version, platform: process.platform, arch: process.arch },
+    sqlite: { ok: sqliteOk },
+    claudeManifest: {
+      source: manifest.source,
+      version: manifest.version,
+      updatedAt: manifest.updatedAt,
+      modelCount: manifest.models.length,
+    },
+    workflow: workflow.ok
+      ? {
+          ok: true,
+          dir: workflowRelative,
+          bundleVersion: workflow.bundle.bundleVersion,
+          skillCount: workflow.bundle.skills.length,
+          agentsMdBytes: Buffer.byteLength(workflow.bundle.agentsMd, 'utf8'),
+        }
+      : { ok: false, dir: workflowRelative, reason: workflow.reason },
+    cursorSubMode: CURSOR_SDK_WORKER_SUBMODE,
+  };
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  if (!result) process.exitCode = 1;
+}
+
 function isDirectExecution(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -357,11 +422,31 @@ function isDirectExecution(): boolean {
 }
 
 if (isDirectExecution()) {
-  main().catch((err) => {
-    console.error(
-      '[NBot Worker] 启动失败：',
-      err instanceof Error ? err.message : String(err)
-    );
-    process.exit(1);
-  });
+  const subMode = process.argv[2];
+  if (subMode === CURSOR_SDK_WORKER_SUBMODE) {
+    // 随包固定 Cursor 子入口：独立于配对/CLI 配置，直接进入 JSON-RPC 子进程，不读取 NBOT_HUB_WS_URL 等环境变量。
+    void import('./runtime/cursorSdkWorker.js').catch((err) => {
+      console.error(
+        '[NBot Worker] Cursor SDK 子进程启动失败：',
+        err instanceof Error ? err.message : String(err)
+      );
+      process.exit(1);
+    });
+  } else if (subMode === WORKER_SELF_CHECK_SUBMODE) {
+    void runWorkerSelfCheck().catch((err) => {
+      console.error(
+        '[NBot Worker] 随包自检失败：',
+        err instanceof Error ? err.message : String(err)
+      );
+      process.exit(1);
+    });
+  } else {
+    main().catch((err) => {
+      console.error(
+        '[NBot Worker] 启动失败：',
+        err instanceof Error ? err.message : String(err)
+      );
+      process.exit(1);
+    });
+  }
 }

@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm --prefix ../.. run dev:web",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm --prefix ../.. run build --workspace @nbot/shared && npm --prefix ../.. run build --workspace @nbot/worker && npm --prefix ../.. run build --workspace @nbot/web",
+    "beforeBuildCommand": "npm --prefix ../.. run build --workspace @nbot/shared && npm --prefix ../.. run build --workspace @nbot/worker && npm --prefix ../.. run build --workspace @nbot/web && node scripts/prepare-worker-bundle.mjs && node scripts/verify-worker-bundle.mjs",
     "frontendDist": "../../web/dist"
   },
   "app": {
@@ -28,10 +28,26 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "nsis"
+    ],
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "resources": {
+      "dist/resources/": ""
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "compression": "lzma"
+      }
+    }
   }
 }

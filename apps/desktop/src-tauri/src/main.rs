@@ -7,6 +7,7 @@
 //!    仅含 `{ kind, targetRef }` 的点击暂存/取走回传（回调早于监听时暂存一次等待接收，绑定核验后只消费一次）；
 //! 5. M1/S3：桌面子进程按当前用户 DPAPI 私密保存设备身份、Ed25519 配对与一次性短票私有管道；
 //!    单实例互斥、会话同步（Rust 自行复核 `/auth/me`）、重启/显式配对/退出失效全部经看护器串行处理。
+//! 6. M1/S5：setup 阶段把 `app.path().resource_dir()` 注入看护器，发布版只认随包 `worker/node.exe` 与 `worker/worker.mjs`。
 //! 红线约束：Rust 壳仅做轻量系统桥接、安全存储与边车托管，严禁实现任何聊天、记忆或 ACP 业务逻辑，
 //! 也不向 Web 返回私钥、设备凭证、access token 或一次性连接票。
 
@@ -444,6 +445,14 @@ fn main() {
             notification_take_pending_action
         ])
         .setup(move |app| {
+            // M1/S5：注入随包资源根目录；发布构建只从 `<resource_dir>/worker/` 解析固定随包组件并校验清单摘要。
+            match app.path().resource_dir() {
+                Ok(resource_dir) => supervisor_for_setup.set_resource_dir(resource_dir),
+                Err(error) => {
+                    eprintln!("[nbot-desktop] 无法解析随包资源目录：{error}");
+                }
+            }
+
             // 绑定插件动作回调：仅把白名单内的 {kind, targetRef} 暂存并发信号，由前端按认证绑定核验后只消费一次。
             let notification_handle = app.handle().clone();
             if let Err(error) = app.notification().on_action(move |performed| {

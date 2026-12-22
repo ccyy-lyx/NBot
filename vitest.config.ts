@@ -39,7 +39,10 @@ export default defineConfig({
           environment: 'jsdom',
           globals: true,
           setupFiles: [path.resolve(rootDir, 'apps/web/tests/setup.ts')],
-          include: ['apps/web/tests/**/*.test.{ts,tsx}'],
+          include: [
+            'apps/web/tests/**/*.test.{ts,tsx}',
+            'apps/web/src/**/*.test.{ts,tsx}',
+          ],
           testTimeout: 20000,
         },
       },

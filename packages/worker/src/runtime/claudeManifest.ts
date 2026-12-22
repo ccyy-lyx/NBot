@@ -49,6 +49,12 @@ export interface ClaudeManifest {
 
 const BUNDLED_MANIFEST_URL = new URL('./claudeManifest.json', import.meta.url);
 
+/**
+ * 构建期由 `apps/desktop/scripts/prepare-worker-bundle.mjs` 通过 esbuild define 内联的 Claude 清单 JSON 文本；
+ * 单文件 `worker.mjs` 随包发布时不带独立 JSON 文件，必须使用内联构建数据；开发/单测未定义时回退读取同目录文件。
+ */
+declare const __NBOT_BUNDLED_CLAUDE_MANIFEST__: string | undefined;
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -59,7 +65,10 @@ function asString(value: unknown): string | null {
 
 /** 读取构建时打包的 T3 清单快照 */
 function readBundledManifest(): ClaudeManifest {
-  const text = readFileSync(BUNDLED_MANIFEST_URL, 'utf8');
+  const text =
+    typeof __NBOT_BUNDLED_CLAUDE_MANIFEST__ === 'string'
+      ? __NBOT_BUNDLED_CLAUDE_MANIFEST__
+      : readFileSync(BUNDLED_MANIFEST_URL, 'utf8');
   const parsed = JSON.parse(text) as unknown;
   if (!isObject(parsed) || !Array.isArray(parsed.models)) {
     throw new Error('claudeManifest.json 格式不合法');

@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   BUILTIN_WORKFLOW_SKILLS,
   type WorkflowItemId,
@@ -63,6 +64,81 @@ export class WorkflowBundleError extends Error {
     this.name = 'WorkflowBundleError';
     this.code = code;
   }
+}
+
+/** 随包资源相对路径合法性：仅允许 `worker/` 下的普通路径段，拒绝盘符、反斜杠、控制字符与上级目录。 */
+function isSafeBundledResourcePath(value: string): boolean {
+  if (!value.startsWith('worker/')) return false;
+  const segments = value.split('/');
+  return (
+    segments.length > 1 &&
+    segments.every(
+      (segment) =>
+        segment.length > 0 &&
+        segment !== '.' &&
+        segment !== '..' &&
+        !/[\\:]/.test(segment) &&
+        !Array.from(segment).some((ch) => ch.charCodeAt(0) < 0x20)
+    )
+  );
+}
+
+/**
+ * 定位内置 coding_flow 工作流源目录（随包发布态按 `worker/bundle-manifest.json` 清单定址）：
+ * - 随包单文件 `worker.mjs` 中：清单与入口同目录，`workflow.path` 相对资源根（`worker/` 的上级目录）；
+ *   清单缺失、路径非法或目录不完整时抛出带修复提示的 WorkflowBundleError，绝不静默指向仓库或其它目录；
+ * - 开发/单测态：按源目录相对位置回退工作区 `packages/shared/builtin-coding-flow`。
+ */
+export function resolveBundledCodingFlowDir(): string {
+  let selfPath = '';
+  try {
+    selfPath = fileURLToPath(import.meta.url);
+  } catch {
+    selfPath = '';
+  }
+  const selfName = selfPath ? path.basename(selfPath).toLowerCase() : '';
+  if (selfName === 'worker.mjs') {
+    const workerDir = path.dirname(selfPath);
+    const manifestPath = path.join(workerDir, 'bundle-manifest.json');
+    let workflowPath = '';
+    try {
+      const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        workflow?: { path?: unknown };
+      };
+      workflowPath = typeof raw.workflow?.path === 'string' ? raw.workflow.path : '';
+    } catch {
+      throw new WorkflowBundleError(
+        'WORKFLOW_BUNDLE_INVALID_SOURCE',
+        '随包内置工作流清单不可读，请修复或重新安装 NBot 桌面端'
+      );
+    }
+    if (!isSafeBundledResourcePath(workflowPath)) {
+      throw new WorkflowBundleError(
+        'WORKFLOW_BUNDLE_INVALID_SOURCE',
+        '随包内置工作流清单路径非法，请修复或重新安装 NBot 桌面端'
+      );
+    }
+    const resourceRoot = path.dirname(workerDir);
+    const resolved = path.resolve(resourceRoot, ...workflowPath.split('/'));
+    if (!fs.existsSync(path.join(resolved, AGENTS_FILE))) {
+      throw new WorkflowBundleError(
+        'WORKFLOW_BUNDLE_INVALID_SOURCE',
+        '随包内置工作流目录缺失或损坏，请修复或重新安装 NBot 桌面端'
+      );
+    }
+    return resolved;
+  }
+  // 开发/单测：workflowBundle 位于 packages/worker/src/runtime 或 packages/worker/dist/runtime。
+  const currentDir = selfPath ? path.dirname(selfPath) : process.cwd();
+  const candidates = [
+    path.resolve(currentDir, '../../../shared/builtin-coding-flow'),
+    path.resolve(currentDir, '../../shared/builtin-coding-flow'),
+    path.resolve(process.cwd(), 'packages/shared/builtin-coding-flow'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, AGENTS_FILE))) return candidate;
+  }
+  return candidates[0];
 }
 
 /** prepare 返回的只读工作流挂载信息 */

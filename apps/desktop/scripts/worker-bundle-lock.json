@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "description": "NBot 桌面端随包 Worker 资源锁：固定 Windows x64 便携 Node 24、Cursor 可选 SDK 与平台件、Claude 清单与内置工作流的构建来源。生成物摘要见构建时生成的 worker/bundle-manifest.json，不提交二进制。",
+  "target": {
+    "platform": "win32",
+    "arch": "x64",
+    "installer": "nsis",
+    "installMode": "currentUser"
+  },
+  "node": {
+    "runtime": "node",
+    "version": "24.24.0",
+    "lts": "Krypton",
+    "platform": "win32",
+    "arch": "x64",
+    "archive": "node-v24.24.0-win-x64.zip",
+    "archiveUrl": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip",
+    "shasumsUrl": "https://nodejs.org/dist/v24.24.0/SHASUMS256.txt",
+    "shasumsSha256": "b32739fdcdf461db1b6a446350f9fbc8fe147e65bc38976015c6553181de21cb",
+    "archiveSha256": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+    "archiveSize": 37858374,
+    "archiveExePath": "node-v24.24.0-win-x64/node.exe",
+    "archiveLicensePath": "node-v24.24.0-win-x64/LICENSE",
+    "nodeExeSha256": "48d1892809ac34d21aed7b21b3fbf6d6a4273b34a6637215e02f2d8fcefcb38e",
+    "nodeExeSize": 91081032,
+    "licenseSha256": "64baf6633cdbe45fcb8c0cabcb9c278b325b1ff1f828b51481d4e4e2b4c8c7c6",
+    "licenseSize": 160555,
+    "bundledExeAs": "worker/node.exe",
+    "bundledLicenseAs": "worker/licenses/node-LICENSE.txt",
+    "licenseUrl": "https://github.com/nodejs/node/blob/v24.24.0/LICENSE"
+  },
+  "builder": {
+    "name": "esbuild",
+    "version": "0.28.2",
+    "integrity": "sha512-HKVLS8dvII+xoKW9kmqxbRKrnWEXfJJr/FZhhJmiqIB0e053QNYFqOBouTMO/k5sID4MvCiUCvv8b9M4h32wIA=="
+  },
+  "worker": {
+    "entrySource": "packages/worker/src/cli.ts",
+    "format": "esm",
+    "target": "node24",
+    "output": "worker/worker.mjs",
+    "bundledModules": [
+      "@nbot/shared",
+      "ws",
+      "zod"
+    ],
+    "allowedRuntimeImports": [
+      "node:*",
+      "@cursor/sdk"
+    ],
+    "subModes": {
+      "cursorSdkWorker": "--nbot-cursor-sdk-worker",
+      "selfCheck": "--nbot-self-check"
+    },
+    "claudeManifest": {
+      "source": "packages/worker/src/runtime/claudeManifest.json",
+      "inline": true
+    },
+    "builtinWorkflow": {
+      "source": "packages/shared/builtin-coding-flow",
+      "bundledAs": "worker/workflows/coding_flow"
+    }
+  },
+  "cursor": {
+    "sdk": {
+      "name": "@cursor/sdk",
+      "version": "1.5.6",
+      "integrity": "sha512-AujVw2MY0teE04BZ3/dGmkN+eBXCezQNbsOovX9CZqxufutiWSdV1G2sieM0GFZvPno4BDQhDo5czsS/yJRmvw==",
+      "license": "SEE LICENSE IN LICENSE.md",
+      "bundledAs": "worker/node_modules/@cursor/sdk",
+      "entry": "dist/esm/index.js",
+      "include": [
+        "package.json",
+        "LICENSE.md",
+        "README.md",
+        "dist/esm"
+      ],
+      "licenseBundledAs": "worker/licenses/cursor-sdk-LICENSE.md"
+    },
+    "platform": {
+      "name": "@cursor/sdk-win32-x64",
+      "version": "1.5.6",
+      "integrity": "sha512-RRuCY9fXblI4gX7WSbXlSdzhLBWnIoyUeXbEftjuLFJ2kutVs2ncIJNDjXxdXrpt0XCrCxKWo/hEi3nETkLf4g==",
+      "license": "SEE LICENSE IN LICENSE.md",
+      "bundledAs": "worker/node_modules/@cursor/sdk-win32-x64",
+      "include": [
+        "package.json",
+        "README.md",
+        "bin",
+        "vendor"
+      ],
+      "requiredFiles": [
+        "bin/rg.exe",
+        "bin/cursorsandbox.exe",
+        "vendor/tree-sitter/index.js",
+        "vendor/tree-sitter/binding.node",
+        "vendor/tree-sitter-bash/index.js",
+        "vendor/tree-sitter-bash/binding.node"
+      ]
+    },
+    "dependencies": [
+      {
+        "name": "zod",
+        "version": "3.25.76",
+        "integrity": "sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==",
+        "license": "MIT",
+        "bundledAs": "worker/node_modules/zod",
+        "include": [
+          "package.json",
+          "LICENSE",
+          "**/*.js"
+        ],
+        "licenseBundledAs": "worker/licenses/zod-LICENSE.txt"
+      }
+    ]
+  }
+}

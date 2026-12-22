@@ -5,6 +5,9 @@
 //! 3. 托管进程经单一 Windows Job 挂起创建并分配，正常退出、崩溃、换号、切服与彻底退出均回收整棵托管树；
 //! 4. 所有落盘、建 Job、写票、状态上报都在实际提交点复核完整代际；晚到回执零写入、零状态覆盖；
 //! 5. 独立 CLI Worker 使用自己的命令行与环境变量，不进入本 Job，也不受桌面退出影响。
+//! 6. M1/S5：发布构建只从 `app.path().resource_dir()` 下的固定路径 `worker/node.exe` 与 `worker/worker.mjs` 启动，
+//!    先用编译期嵌入的资源清单摘要核对包装清单，再逐文件校验大小与 SHA-256；缺失/损坏仅提示修复，绝不回退 PATH、
+//!    仓库相对路径或 `NBOT_NODE_BIN`/`NBOT_WORKER_ENTRY`；调试构建保留开发入口便于本地联调。
 //! 边界声明：本模块只做进程与连接托管，不在 Rust 层重写聊天、记忆、工作流或 ACP 业务逻辑。
 
 use crate::worker_job::{
@@ -25,9 +28,12 @@ use crate::worker_session::{
 use crate::worker_storage::{
     random_uuid_v4, PartitionStorage, SecretCipher, WorkerStorage,
 };
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -37,14 +43,26 @@ use std::time::{Duration, Instant};
 pub const WORKER_STATUS_EVENT: &str = "nbot:worker-status";
 const STALE_WINDOW_MESSAGE: &str = "窗口会话已失效，请刷新页面后重试";
 const OWNER_REQUIRED_MESSAGE: &str = "需要主人登录后才能管理这台电脑的本地代理";
+/// 开发构建的旧仓库入口候选；发布构建禁止使用（仅 `resolve_worker_entry_default` 的开发路径引用）。
 const WORKER_ENTRY_FALLBACK: &str = "../../../packages/worker/dist/cli.js";
+/// 随包 Worker 固定相对路径（相对 `app.path().resource_dir()`）；发布构建只允许这两个入口。
+pub const BUNDLED_WORKER_NODE_REL: &str = "worker/node.exe";
+pub const BUNDLED_WORKER_ENTRY_REL: &str = "worker/worker.mjs";
+pub const BUNDLED_WORKER_MANIFEST_REL: &str = "worker/bundle-manifest.json";
+/// 组件缺失/损坏时的修复提示（状态 reasonCode 由前端映射通俗文案；该详情用于诊断与测试）。
+const BUNDLED_WORKER_REPAIR_HINT: &str = "随包本机代理组件缺失或损坏，请修复或重新安装 NBot 桌面端";
+
+/// 由 `build.rs` 生成的编译期资源清单摘要常量（`BUNDLED_MANIFEST_PRESENT` / `BUNDLED_MANIFEST_SHA256`）。
+mod bundled_manifest {
+    include!(concat!(env!("OUT_DIR"), "/worker_bundle_manifest.rs"));
+}
 
 /// 状态事件接收器（主进程注入 Tauri `emit`，测试注入内存收集器）。
 pub type StatusSink = Arc<dyn Fn(WorkerShellStatus) + Send + Sync>;
 /// 测试提交点钩子：仅用于在关键阶段挂起并切代验证零副作用。
 pub type TestHook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
-/// 托管 Worker 启动方式：生产按 Node + 构建入口解析；自动化测试可注入固定可执行文件与参数。
+/// 托管 Worker 启动方式：生产按随包固定资源（发布）或开发入口（调试）解析；自动化测试可注入固定可执行文件与参数。
 #[derive(Clone)]
 pub enum WorkerLaunch {
     Default,
@@ -191,6 +209,16 @@ struct SupervisorInner {
     stop_signal: (Mutex<bool>, Condvar),
     wake_signal: (Mutex<u64>, Condvar),
     worker_seq: AtomicU64,
+    /// 随包资源根目录：主进程在 setup 阶段经 `app.path().resource_dir()` 注入。
+    resource_root: Mutex<Option<PathBuf>>,
+    /// 仅测试/诊断：强制按发布严格策略校验指定资源根与预期清单摘要。
+    strict_bundle_override: Mutex<Option<StrictBundleOverride>>,
+}
+
+#[derive(Clone, Debug)]
+struct StrictBundleOverride {
+    resource_dir: PathBuf,
+    expected_manifest_sha256: String,
 }
 
 /// 线程安全的桌面 Worker 看护器；主进程以 Tauri managed state 持有，前端只经窄命令访问。
@@ -238,6 +266,8 @@ impl WorkerSupervisor {
             stop_signal: (Mutex::new(false), Condvar::new()),
             wake_signal: (Mutex::new(0), Condvar::new()),
             worker_seq: AtomicU64::new(0),
+            resource_root: Mutex::new(None),
+            strict_bundle_override: Mutex::new(None),
         };
         Self {
             inner: Arc::new(inner),
@@ -326,12 +356,37 @@ impl Default for WorkerSupervisor {
 }
 
 impl WorkerSupervisor {
-    /// 供 S5/主进程复用：解析 Worker 入口（开发态支持环境变量覆盖与相对路径）。
+    /// 注入随包资源根目录（主进程 setup 阶段调用 `app.path().resource_dir()`）。
+    /// 发布构建只从该固定根解析 `worker/node.exe` 与 `worker/worker.mjs`，忽略 PATH/仓库/环境变量回退。
+    pub fn set_resource_dir(&self, resource_dir: PathBuf) {
+        if let Ok(mut slot) = self.inner.resource_root.lock() {
+            *slot = Some(resource_dir);
+        }
+    }
+
+    /// 仅测试：强制按发布严格策略校验指定资源根与预期清单摘要。
+    #[cfg(test)]
+    pub fn force_strict_bundle_for_test(
+        &self,
+        resource_dir: PathBuf,
+        expected_manifest_sha256: String,
+    ) {
+        if let Ok(mut slot) = self.inner.strict_bundle_override.lock() {
+            *slot = Some(StrictBundleOverride {
+                resource_dir,
+                expected_manifest_sha256,
+            });
+        }
+    }
+
+    /// 供开发/诊断复用：解析开发态 Worker 入口（发布构建不得使用；发布只认随包固定路径）。
     pub fn resolve_worker_entry() -> Option<PathBuf> {
         resolve_worker_entry_default()
     }
 }
 
+/// 开发态入口解析（`tauri dev` / 调试构建）：支持 `NBOT_WORKER_ENTRY` 覆盖与仓库相对路径；
+/// 发布构建的启动路径不调用本函数，只读取 `resource_dir()/worker/worker.mjs`。
 fn resolve_worker_entry_default() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("NBOT_WORKER_ENTRY") {
         let candidate = PathBuf::from(explicit);
@@ -355,9 +410,342 @@ fn resolve_worker_entry_default() -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| candidate.exists())
 }
 
+/// 严格随包启动结果：固定便携 Node 与单文件 `worker.mjs` 入口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundledWorkerLaunch {
+    pub node: PathBuf,
+    pub entry: PathBuf,
+}
+
+/// 随包资源校验失败分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleResolveErrorKind {
+    ManifestNotEmbedded,
+    MissingManifest,
+    ManifestDigestMismatch,
+    InvalidManifest,
+    MissingComponent,
+    ComponentDigestMismatch,
+}
+
+/// 随包资源校验错误；只携带相对组件名，不含用户目录或凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleResolveError {
+    pub kind: BundleResolveErrorKind,
+    pub component: String,
+}
+
+impl BundleResolveError {
+    fn new(kind: BundleResolveErrorKind, component: impl Into<String>) -> Self {
+        Self {
+            kind,
+            component: component.into(),
+        }
+    }
+
+    /// 面向诊断与测试的修复提示；前端状态仍只收到脱敏 reasonCode（`worker_missing`）。
+    pub fn repair_detail(&self) -> String {
+        format!("{BUNDLED_WORKER_REPAIR_HINT}（{}）", self.component)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleManifest {
+    schema_version: u32,
+    node: BundleManifestBinary,
+    entry: BundleManifestBinary,
+    files: Vec<BundleManifestFile>,
+}
+
+#[derive(Deserialize)]
+struct BundleManifestBinary {
+    path: String,
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct BundleManifestFile {
+    path: String,
+    sha256: String,
+    size: u64,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex_lower(digest.as_slice())
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex_lower(hasher.finalize().as_slice()))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// 清单路径必须位于 `worker/` 下且只含普通路径段，阻止目录穿越与盘符/UNC 注入。
+fn is_safe_bundle_rel_path(value: &str) -> bool {
+    if !value.starts_with("worker/") {
+        return false;
+    }
+    let segments: Vec<&str> = value.split('/').collect();
+    segments.len() > 1
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && *segment != "."
+                && *segment != ".."
+                && !segment.contains('\\')
+                && !segment.contains(':')
+                && !segment.chars().any(|ch| ch.is_control())
+        })
+}
+
+fn join_resource_path(resource_dir: &Path, relative: &str) -> PathBuf {
+    let mut path = resource_dir.to_path_buf();
+    for segment in relative.split('/') {
+        path.push(segment);
+    }
+    path
+}
+
+/// 发布版严格解析随包 Worker（固定 `worker/node.exe` + `worker/worker.mjs`）：
+/// 1. 校验编译期嵌入的清单摘要与磁盘 `worker/bundle-manifest.json` 一致（防止清单与文件一起被替换）；
+/// 2. 解析清单，要求 schemaVersion=1、固定 node/entry 路径且列入 files；
+/// 3. 逐文件核对普通文件存在、大小与 SHA-256；任何缺失或损坏返回 `BundleResolveError`，不做任何回退查找。
+pub fn resolve_bundled_worker_launch(
+    resource_dir: &Path,
+    expected_manifest_sha256: &str,
+) -> Result<BundledWorkerLaunch, BundleResolveError> {
+    if !is_valid_sha256_hex(expected_manifest_sha256) {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::ManifestNotEmbedded,
+            "编译期资源清单摘要不可用",
+        ));
+    }
+    if !resource_dir.is_dir() {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::MissingManifest,
+            "随包资源目录不可用",
+        ));
+    }
+    let manifest_path = join_resource_path(resource_dir, BUNDLED_WORKER_MANIFEST_REL);
+    let manifest_bytes = match fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(BundleResolveError::new(
+                BundleResolveErrorKind::MissingManifest,
+                BUNDLED_WORKER_MANIFEST_REL,
+            ))
+        }
+    };
+    if !sha256_hex(&manifest_bytes).eq_ignore_ascii_case(expected_manifest_sha256) {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::ManifestDigestMismatch,
+            BUNDLED_WORKER_MANIFEST_REL,
+        ));
+    }
+    let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes).map_err(|_| {
+        BundleResolveError::new(
+            BundleResolveErrorKind::InvalidManifest,
+            BUNDLED_WORKER_MANIFEST_REL,
+        )
+    })?;
+    if manifest.schema_version != 1 {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::InvalidManifest,
+            "资源清单版本不受支持",
+        ));
+    }
+    if manifest.node.path != BUNDLED_WORKER_NODE_REL
+        || manifest.entry.path != BUNDLED_WORKER_ENTRY_REL
+    {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::InvalidManifest,
+            "资源清单固定入口路径非法",
+        ));
+    }
+    if !is_valid_sha256_hex(&manifest.node.sha256)
+        || !is_valid_sha256_hex(&manifest.entry.sha256)
+    {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::InvalidManifest,
+            "资源清单固定入口摘要非法",
+        ));
+    }
+    if manifest.files.is_empty() {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::InvalidManifest,
+            "资源清单文件列表为空",
+        ));
+    }
+
+    let mut has_node = false;
+    let mut has_entry = false;
+    for file in &manifest.files {
+        if !is_safe_bundle_rel_path(&file.path) || !is_valid_sha256_hex(&file.sha256) {
+            return Err(BundleResolveError::new(
+                BundleResolveErrorKind::InvalidManifest,
+                format!("资源清单条目非法：{}", file.path),
+            ));
+        }
+        if file.path == BUNDLED_WORKER_NODE_REL {
+            has_node = true;
+            if file.size != manifest.node.size
+                || !file.sha256.eq_ignore_ascii_case(&manifest.node.sha256)
+            {
+                return Err(BundleResolveError::new(
+                    BundleResolveErrorKind::InvalidManifest,
+                    BUNDLED_WORKER_NODE_REL,
+                ));
+            }
+        }
+        if file.path == BUNDLED_WORKER_ENTRY_REL {
+            has_entry = true;
+            if file.size != manifest.entry.size
+                || !file.sha256.eq_ignore_ascii_case(&manifest.entry.sha256)
+            {
+                return Err(BundleResolveError::new(
+                    BundleResolveErrorKind::InvalidManifest,
+                    BUNDLED_WORKER_ENTRY_REL,
+                ));
+            }
+        }
+        let disk_path = join_resource_path(resource_dir, &file.path);
+        let metadata = match fs::metadata(&disk_path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            _ => {
+                return Err(BundleResolveError::new(
+                    BundleResolveErrorKind::MissingComponent,
+                    file.path.clone(),
+                ))
+            }
+        };
+        if metadata.len() != file.size {
+            return Err(BundleResolveError::new(
+                BundleResolveErrorKind::ComponentDigestMismatch,
+                file.path.clone(),
+            ));
+        }
+        let actual_sha = sha256_file(&disk_path).map_err(|_| {
+            BundleResolveError::new(BundleResolveErrorKind::MissingComponent, file.path.clone())
+        })?;
+        if !actual_sha.eq_ignore_ascii_case(&file.sha256) {
+            return Err(BundleResolveError::new(
+                BundleResolveErrorKind::ComponentDigestMismatch,
+                file.path.clone(),
+            ));
+        }
+    }
+    if !has_node {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::InvalidManifest,
+            BUNDLED_WORKER_NODE_REL,
+        ));
+    }
+    if !has_entry {
+        return Err(BundleResolveError::new(
+            BundleResolveErrorKind::InvalidManifest,
+            BUNDLED_WORKER_ENTRY_REL,
+        ));
+    }
+    Ok(BundledWorkerLaunch {
+        node: join_resource_path(resource_dir, BUNDLED_WORKER_NODE_REL),
+        entry: join_resource_path(resource_dir, BUNDLED_WORKER_ENTRY_REL),
+    })
+}
+
 impl SupervisorInner {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SupervisorState> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 解析默认 Worker 启动方式：
+    /// - 测试强制严格策略或发布构建：只允许固定随包资源（按编译期清单摘要校验），缺失/损坏即失败并提示修复；
+    ///   绝不读取 PATH、`NBOT_NODE_BIN`、`NBOT_WORKER_ENTRY` 或仓库相对路径；
+    /// - 调试构建：保留既有开发候选（环境变量覆盖 + 仓库 `dist/cli.js` + PATH `node`），便于本地联调。
+    fn resolve_default_worker_launch(&self) -> Result<BundledWorkerLaunch, (&'static str, String)> {
+        if let Some(override_policy) = self
+            .strict_bundle_override
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            return resolve_bundled_worker_launch(
+                &override_policy.resource_dir,
+                &override_policy.expected_manifest_sha256,
+            )
+            .map_err(|error| (worker_reason::WORKER_MISSING, error.repair_detail()));
+        }
+        if !cfg!(debug_assertions) {
+            let resource_dir = self
+                .resource_root
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            let Some(resource_dir) = resource_dir else {
+                return Err((
+                    worker_reason::WORKER_MISSING,
+                    format!("{BUNDLED_WORKER_REPAIR_HINT}（未取得随包资源目录）"),
+                ));
+            };
+            if !bundled_manifest::BUNDLED_MANIFEST_PRESENT
+                || bundled_manifest::BUNDLED_MANIFEST_SHA256.is_empty()
+            {
+                return Err((
+                    worker_reason::WORKER_MISSING,
+                    format!("{BUNDLED_WORKER_REPAIR_HINT}（发布构建未嵌入资源清单摘要）"),
+                ));
+            }
+            return resolve_bundled_worker_launch(
+                &resource_dir,
+                bundled_manifest::BUNDLED_MANIFEST_SHA256,
+            )
+            .map_err(|error| (worker_reason::WORKER_MISSING, error.repair_detail()));
+        }
+        // 以下仅调试构建可达：保持既有开发入口与环境变量覆盖；独立 CLI 进程不经过本函数。
+        let node_raw = env::var("NBOT_NODE_BIN")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "node".to_string());
+        let node = match resolve_executable(node_raw.trim()) {
+            Ok(path) => path,
+            Err(_) => {
+                return Err((
+                    worker_reason::WORKER_SPAWN_FAILED,
+                    "未找到可用的 Node 运行环境".to_string(),
+                ))
+            }
+        };
+        let entry = resolve_worker_entry_default().ok_or_else(|| {
+            (
+                worker_reason::WORKER_MISSING,
+                "未找到本地 Worker 构建入口".to_string(),
+            )
+        })?;
+        Ok(BundledWorkerLaunch { node, entry })
     }
 
     fn status(&self) -> WorkerShellStatus {
@@ -1150,7 +1538,10 @@ impl SupervisorInner {
                             self.apply_terminal_error(None, &new_fence, &error);
                             break;
                         }
-                        SpawnOutcome::SpawnFailed { reason_code, .. } => {
+                        SpawnOutcome::SpawnFailed { reason_code, detail } => {
+                            eprintln!(
+                                "[nbot-desktop] 托管本机代理启动失败（{reason_code}）：{detail}"
+                            );
                             self.apply_spawn_failure(&new_fence, token, reason_code);
                             break;
                         }
@@ -1199,28 +1590,15 @@ impl SupervisorInner {
         };
         let (executable, args) = match &self.launch {
             WorkerLaunch::Fixed { executable, args } => (executable.clone(), args.clone()),
-            WorkerLaunch::Default => {
-                let node_raw = env::var("NBOT_NODE_BIN")
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| "node".to_string());
-                let node = match resolve_executable(node_raw.trim()) {
-                    Ok(path) => path,
-                    Err(_) => {
-                        return SpawnOutcome::SpawnFailed {
-                            reason_code: worker_reason::WORKER_SPAWN_FAILED,
-                            detail: "未找到可用的 Node 运行环境".to_string(),
-                        }
-                    }
-                };
-                let Some(entry) = resolve_worker_entry_default() else {
-                    return SpawnOutcome::SpawnFailed {
-                        reason_code: worker_reason::WORKER_MISSING,
-                        detail: "未找到本地 Worker 构建入口".to_string(),
-                    };
-                };
-                (node, vec![entry.to_string_lossy().into_owned()])
-            }
+            WorkerLaunch::Default => match self.resolve_default_worker_launch() {
+                Ok(launch) => (
+                    launch.node,
+                    vec![launch.entry.to_string_lossy().into_owned()],
+                ),
+                Err((reason_code, detail)) => {
+                    return SpawnOutcome::SpawnFailed { reason_code, detail };
+                }
+            },
         };
         let ws_url = match derive_worker_ws_url(&fence.base) {
             Ok(url) => url,
@@ -1926,4 +2304,277 @@ pub fn build_worker_environment(
 /// 供测试与诊断读取最终子进程环境白名单（生产逻辑同用 `build_worker_environment`）。
 pub fn inherited_env_allowlist() -> &'static [&'static str] {
     INHERITED_ENV_ALLOWLIST
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+    use crate::worker_pairing::{PairingHooks, WinHttpTransport};
+    use serde_json::json;
+
+    /// 串行化会修改 NBOT_NODE_BIN / NBOT_WORKER_ENTRY 的用例，避免并行互相污染。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nonce = random_uuid_v4()
+                .unwrap_or_else(|_| format!("{}-{}", std::process::id(), tag));
+            let path = std::env::temp_dir().join(format!("nbot-s5-{tag}-{nonce}"));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct EnvGuard {
+        saved: Vec<(String, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&str, &str)]) -> Self {
+            let mut saved = Vec::new();
+            for (key, value) in vars {
+                saved.push(((*key).to_string(), env::var(key).ok()));
+                env::set_var(key, value);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(original) => env::set_var(key, original),
+                    None => env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// 写入最小合法随包资源夹具（node.exe + worker.mjs + 清单），返回 (资源根, 清单 SHA-256)。
+    fn write_fixture_bundle(
+        root: &Path,
+        node_bytes: &[u8],
+        worker_bytes: &[u8],
+    ) -> (PathBuf, String) {
+        let worker_dir = root.join("worker");
+        fs::create_dir_all(&worker_dir).expect("create worker dir");
+        fs::write(worker_dir.join("node.exe"), node_bytes).expect("write node");
+        fs::write(worker_dir.join("worker.mjs"), worker_bytes).expect("write worker");
+        let manifest = json!({
+            "schemaVersion": 1,
+            "node": {
+                "path": BUNDLED_WORKER_NODE_REL,
+                "sha256": sha256_hex(node_bytes),
+                "size": node_bytes.len() as u64,
+            },
+            "entry": {
+                "path": BUNDLED_WORKER_ENTRY_REL,
+                "sha256": sha256_hex(worker_bytes),
+                "size": worker_bytes.len() as u64,
+            },
+            "files": [
+                {
+                    "path": BUNDLED_WORKER_NODE_REL,
+                    "role": "node",
+                    "sha256": sha256_hex(node_bytes),
+                    "size": node_bytes.len() as u64,
+                },
+                {
+                    "path": BUNDLED_WORKER_ENTRY_REL,
+                    "role": "worker",
+                    "sha256": sha256_hex(worker_bytes),
+                    "size": worker_bytes.len() as u64,
+                },
+            ],
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
+        fs::write(worker_dir.join("bundle-manifest.json"), &manifest_bytes)
+            .expect("write manifest");
+        (root.to_path_buf(), sha256_hex(&manifest_bytes))
+    }
+
+    fn make_supervisor(storage_root: PathBuf) -> WorkerSupervisor {
+        WorkerSupervisor::with_config(WorkerSupervisorConfig {
+            storage_root,
+            cipher: None,
+            transport: Arc::new(WinHttpTransport::new()),
+            hostname: "fixture-host".to_string(),
+            hooks: PairingHooks::default(),
+            supervisor_hooks: SupervisorHooks::default(),
+            launch: WorkerLaunch::Default,
+            node_key: None,
+            retry_base: Duration::from_millis(10),
+            retry_max: Duration::from_millis(20),
+            status_sink: None,
+        })
+    }
+
+    #[test]
+    fn strict_bundle_resolves_only_fixed_worker_paths() {
+        let temp = TempDir::new("strict-ok");
+        let root = temp.path.join("resources");
+        let (resource_dir, expected) = write_fixture_bundle(&root, b"fixture-node", b"fixture-worker");
+        let launch = resolve_bundled_worker_launch(&resource_dir, &expected).expect("valid bundle");
+        assert_eq!(launch.node, resource_dir.join("worker").join("node.exe"));
+        assert_eq!(launch.entry, resource_dir.join("worker").join("worker.mjs"));
+        assert!(launch.node != launch.entry);
+    }
+
+    #[test]
+    fn strict_bundle_rejects_missing_and_tampered_components_without_fallback() {
+        let temp = TempDir::new("strict-negative");
+        let root = temp.path.join("resources");
+        let (resource_dir, expected) = write_fixture_bundle(&root, b"fixture-node", b"fixture-worker");
+        let worker_mjs = resource_dir.join("worker").join("worker.mjs");
+        let node_exe = resource_dir.join("worker").join("node.exe");
+        let manifest_path = resource_dir.join("worker").join("bundle-manifest.json");
+
+        // 1) 缺失 worker.mjs：只报缺失组件并带修复提示。
+        fs::remove_file(&worker_mjs).unwrap();
+        let err = resolve_bundled_worker_launch(&resource_dir, &expected).unwrap_err();
+        assert_eq!(err.kind, BundleResolveErrorKind::MissingComponent);
+        assert_eq!(err.component, BUNDLED_WORKER_ENTRY_REL);
+        assert!(err.repair_detail().contains("请修复或重新安装 NBot 桌面端"));
+        assert!(err.repair_detail().contains("worker/worker.mjs"));
+
+        // 2) 恢复后同大小篡改 worker.mjs：摘要校验失败。
+        fs::write(&worker_mjs, b"fixture-workeR").unwrap();
+        let err = resolve_bundled_worker_launch(&resource_dir, &expected).unwrap_err();
+        assert_eq!(err.kind, BundleResolveErrorKind::ComponentDigestMismatch);
+        assert_eq!(err.component, BUNDLED_WORKER_ENTRY_REL);
+
+        // 3) 篡改 node.exe：摘要校验失败。
+        fs::write(&worker_mjs, b"fixture-worker").unwrap();
+        fs::write(&node_exe, b"fixture-nodE").unwrap();
+        let err = resolve_bundled_worker_launch(&resource_dir, &expected).unwrap_err();
+        assert_eq!(err.kind, BundleResolveErrorKind::ComponentDigestMismatch);
+        assert_eq!(err.component, BUNDLED_WORKER_NODE_REL);
+
+        // 4) 清单被改动但与编译期摘要不一致：拒绝。
+        fs::write(&node_exe, b"fixture-node").unwrap();
+        let original_manifest = fs::read(&manifest_path).unwrap();
+        fs::write(&manifest_path, b"{\"schemaVersion\":1}").unwrap();
+        let err = resolve_bundled_worker_launch(&resource_dir, &expected).unwrap_err();
+        assert_eq!(err.kind, BundleResolveErrorKind::ManifestDigestMismatch);
+        assert_eq!(err.component, BUNDLED_WORKER_MANIFEST_REL);
+
+        // 5) 清单缺失：拒绝。
+        fs::remove_file(&manifest_path).unwrap();
+        let err = resolve_bundled_worker_launch(&resource_dir, &expected).unwrap_err();
+        assert_eq!(err.kind, BundleResolveErrorKind::MissingManifest);
+
+        // 6) 预期摘要为空/非法（发布构建未嵌入摘要）：拒绝。
+        let err = resolve_bundled_worker_launch(&resource_dir, "").unwrap_err();
+        assert_eq!(err.kind, BundleResolveErrorKind::ManifestNotEmbedded);
+
+        // 7) 清单自身摘要匹配但内容非法：拒绝。
+        fs::write(&manifest_path, b"{not-json").unwrap();
+        let invalid_expected = sha256_hex(b"{not-json");
+        let err = resolve_bundled_worker_launch(&resource_dir, &invalid_expected).unwrap_err();
+        assert_eq!(err.kind, BundleResolveErrorKind::InvalidManifest);
+
+        // 8) 清单含目录穿越路径：在读取文件前就拒绝。
+        fs::write(&manifest_path, &original_manifest).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
+        parsed["files"][0]["path"] = json!("worker/../escape.exe");
+        let traversal = serde_json::to_vec(&parsed).unwrap();
+        fs::write(&manifest_path, &traversal).unwrap();
+        let err = resolve_bundled_worker_launch(&resource_dir, &sha256_hex(&traversal)).unwrap_err();
+        assert_eq!(err.kind, BundleResolveErrorKind::InvalidManifest);
+    }
+
+    #[test]
+    fn strict_release_policy_ignores_env_and_path_fallback() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = TempDir::new("strict-policy");
+        let decoy_node = temp.path.join("decoy-node.exe");
+        let decoy_entry = temp.path.join("decoy-entry.mjs");
+        fs::write(&decoy_node, b"decoy-node").unwrap();
+        fs::write(&decoy_entry, b"decoy-entry").unwrap();
+        let _env_guard = EnvGuard::set(&[
+            ("NBOT_NODE_BIN", decoy_node.to_str().unwrap()),
+            ("NBOT_WORKER_ENTRY", decoy_entry.to_str().unwrap()),
+        ]);
+        // 环境 PATH 上确实存在可解析的 node（旧实现会借此回退），但严格策略必须完全忽略它。
+        assert!(
+            resolve_executable("node").is_ok(),
+            "测试前提：PATH 中存在可用 node 才能证明严格策略没有回退"
+        );
+
+        // A) 合法随包资源：无论环境变量指向何处，都返回固定随包路径。
+        let valid_root = temp.path.join("valid");
+        let (resource_dir, expected) = write_fixture_bundle(&valid_root, b"fixture-node", b"fixture-worker");
+        let supervisor = make_supervisor(temp.path.join("storage-valid"));
+        supervisor.force_strict_bundle_for_test(resource_dir.clone(), expected.clone());
+        let launch = supervisor
+            .inner
+            .resolve_default_worker_launch()
+            .expect("strict policy should resolve bundled fixture");
+        assert_eq!(launch.node, resource_dir.join("worker").join("node.exe"));
+        assert_eq!(launch.entry, resource_dir.join("worker").join("worker.mjs"));
+        assert_ne!(launch.node, decoy_node);
+        assert_ne!(launch.entry, decoy_entry);
+
+        // B) 资源目录缺失清单：失败为 worker_missing 并提示修复，绝不使用 NBOT_NODE_BIN/NBOT_WORKER_ENTRY/PATH。
+        let empty_root = temp.path.join("empty");
+        fs::create_dir_all(&empty_root).unwrap();
+        let supervisor_missing = make_supervisor(temp.path.join("storage-missing"));
+        supervisor_missing.force_strict_bundle_for_test(empty_root, expected.clone());
+        let (reason, detail) = supervisor_missing
+            .inner
+            .resolve_default_worker_launch()
+            .expect_err("missing bundle must fail closed");
+        assert_eq!(reason, worker_reason::WORKER_MISSING);
+        assert!(detail.contains("请修复或重新安装 NBot 桌面端"), "detail={detail}");
+        assert!(detail.contains("worker/bundle-manifest.json"), "detail={detail}");
+        assert!(!detail.contains("decoy"));
+
+        // C) 随包组件损坏：同样失败并提示修复，不回退到环境变量指定的替身。
+        let broken_root = temp.path.join("broken");
+        let (broken_dir, broken_expected) =
+            write_fixture_bundle(&broken_root, b"fixture-node", b"fixture-worker");
+        fs::write(broken_dir.join("worker").join("worker.mjs"), b"fixture-workeR").unwrap();
+        let supervisor_broken = make_supervisor(temp.path.join("storage-broken"));
+        supervisor_broken.force_strict_bundle_for_test(broken_dir, broken_expected);
+        let (reason, detail) = supervisor_broken
+            .inner
+            .resolve_default_worker_launch()
+            .expect_err("tampered bundle must fail closed");
+        assert_eq!(reason, worker_reason::WORKER_MISSING);
+        assert!(detail.contains("worker/worker.mjs"), "detail={detail}");
+        assert!(detail.contains("请修复或重新安装 NBot 桌面端"), "detail={detail}");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_default_resolution_keeps_dev_env_override() {
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = TempDir::new("dev-env");
+        let dev_node = temp.path.join("dev-node.exe");
+        let dev_entry = temp.path.join("dev-cli.js");
+        fs::write(&dev_node, b"dev-node").unwrap();
+        fs::write(&dev_entry, b"dev-entry").unwrap();
+        let _env_guard = EnvGuard::set(&[
+            ("NBOT_NODE_BIN", dev_node.to_str().unwrap()),
+            ("NBOT_WORKER_ENTRY", dev_entry.to_str().unwrap()),
+        ]);
+        let supervisor = make_supervisor(temp.path.join("storage-dev"));
+        let launch = supervisor
+            .inner
+            .resolve_default_worker_launch()
+            .expect("debug build keeps dev env override");
+        assert_eq!(launch.node, dev_node);
+        assert_eq!(launch.entry, dev_entry);
+    }
 }

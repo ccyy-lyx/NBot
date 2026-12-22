@@ -10,6 +10,7 @@ import {
   type ChildProcessWithoutNullStreams,
 } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -43,6 +44,21 @@ import {
 const DEFAULT_WORKER_SCRIPT = fileURLToPath(
   new URL('./cursorSdkWorker.js', import.meta.url)
 );
+/**
+ * 随包单文件 `worker.mjs` 的固定 Cursor 子进程模式参数：用同一便携 Node 与同一 `worker.mjs`
+ * 启动独立 JSON-RPC 子进程（由 `cli.ts` 在读取配对配置前分派），不依赖配对入口或独立 `cursorSdkWorker.js`。
+ */
+export const CURSOR_SDK_WORKER_SUBMODE = '--nbot-cursor-sdk-worker';
+
+/** 当前模块位于随包单文件 `worker.mjs` 内时返回其绝对路径，否则返回 null（开发/单测态）。 */
+function bundledWorkerEntry(): string | null {
+  try {
+    const selfPath = fileURLToPath(import.meta.url);
+    return path.basename(selfPath).toLowerCase() === 'worker.mjs' ? selfPath : null;
+  } catch {
+    return null;
+  }
+}
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const DETECT_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 5_000;
@@ -215,7 +231,7 @@ type JsonObject = Record<string, unknown>;
 
 /** CursorSdkRuntime 构造参数；测试用 workerScript/args 注入 mock 子进程 */
 export interface CursorSdkRuntimeOptions {
-  /** 子进程入口脚本；默认取 import.meta.url 同目录 cursorSdkWorker.js */
+  /** 子进程入口脚本；默认取 import.meta.url 同目录 cursorSdkWorker.js（随包 worker.mjs 内改走固定子模式） */
   workerScript?: string;
   /** 启动命令；默认 process.execPath（nodePath 为兼容别名） */
   command?: string;
@@ -1451,10 +1467,16 @@ export class CursorSdkRuntime implements AgentRuntime {
   private spawnChild(): void {
     const command =
       this.options.command ?? this.options.nodePath ?? process.execPath;
+    // 测试或调用方显式指定 workerScript/args 时保持原语义；随包 worker.mjs 默认以固定子模式拉起自身。
+    const explicitWorkerScript =
+      typeof this.options.workerScript === 'string' && this.options.workerScript.length > 0;
+    const bundleEntry = explicitWorkerScript ? null : bundledWorkerEntry();
     const args =
       this.options.args && this.options.args.length > 0
         ? this.options.args
-        : [this.workerScript];
+        : bundleEntry
+          ? [bundleEntry, CURSOR_SDK_WORKER_SUBMODE]
+          : [this.workerScript];
     const child = spawn(command, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
