@@ -48,6 +48,8 @@ jobs:
 
       - name: 配置 Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: 安装工作区依赖并构建三端共用 Web 产物
         run: |
