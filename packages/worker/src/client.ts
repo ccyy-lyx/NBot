@@ -1103,6 +1103,11 @@ export class WorkerClient {
         const raw = await this.deviceTicketProvider();
         ticket = typeof raw === 'string' ? raw.trim() : '';
         if (!ticket) throw new Error('设备连接票为空');
+        // 与桌面壳/共享契约同口径：一次性短票只允许 43 位 unpadded base64url，
+        // 防止畸形内容进入专用 header 或日志之外的错误链路。
+        if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) {
+          throw new Error('设备连接票格式无效');
+        }
       } catch (error) {
         const failure = error instanceof Error ? error : new Error(String(error));
         if (awaitFirstOpen) throw failure;

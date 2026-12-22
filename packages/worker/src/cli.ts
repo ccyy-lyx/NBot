@@ -130,7 +130,7 @@ const DEFAULT_TICKET_REQUEST_TIMEOUT_MS = 15_000;
 export function createDeviceTicketPipeBridge(
   input: Readable,
   output: Writable,
-  options: { requestTimeoutMs?: number } = {}
+  options: { requestTimeoutMs?: number; onClosed?: () => void } = {}
 ): DeviceTicketPipeBridge {
   const requestTimeoutMs =
     typeof options.requestTimeoutMs === 'number' && Number.isFinite(options.requestTimeoutMs)
@@ -139,6 +139,30 @@ export function createDeviceTicketPipeBridge(
   const pending = new Map<string, PendingTicketRequest>();
   let buffer = '';
   let closed = false;
+  let closedNotified = false;
+
+  function detach(): void {
+    input.removeListener('data', onData);
+    input.removeListener('end', handleChannelClosed);
+    input.removeListener('close', handleChannelClosed);
+    input.removeListener('error', handleChannelClosed);
+  }
+
+  function handleChannelClosed(): void {
+    if (closed) return;
+    closed = true;
+    detach();
+    rejectAll(new Error('设备票私有管道已关闭'));
+    if (!closedNotified) {
+      closedNotified = true;
+      try {
+        // 私有管道消失即视为桌面壳断开，触发调用方安全停止；回调异常不得阻止清理。
+        options.onClosed?.();
+      } catch {
+        // 忽略回调异常
+      }
+    }
+  }
 
   const writeLine = (value: Record<string, unknown>): void => {
     if (closed) return;
@@ -199,6 +223,9 @@ export function createDeviceTicketPipeBridge(
     }
   };
   input.on('data', onData);
+  input.on('end', handleChannelClosed);
+  input.on('close', handleChannelClosed);
+  input.on('error', handleChannelClosed);
   input.resume?.();
 
   return {
@@ -230,7 +257,8 @@ export function createDeviceTicketPipeBridge(
     close(): void {
       if (closed) return;
       closed = true;
-      input.removeListener('data', onData);
+      closedNotified = true;
+      detach();
       rejectAll(new Error('设备票私有管道已关闭'));
     },
   };
@@ -245,8 +273,26 @@ async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> {
         '[NBot Worker] 设备票模式必须由桌面壳通过私有继承管道启动，禁止从交互终端取票。'
       );
     }
-    const bridge = createDeviceTicketPipeBridge(process.stdin, process.stdout);
-    const runtime: WorkerRuntime = createWorkerRuntime({
+    let stopping = false;
+    const refs: { runtime?: WorkerRuntime; bridge?: DeviceTicketPipeBridge } = {};
+    const shutdown = async (signal: string) => {
+      if (stopping) return;
+      stopping = true;
+      console.warn(`[NBot Worker] 收到退出信号 ${signal}，正在安全停止在途任务与设备连接...`);
+      try {
+        await refs.runtime?.stop();
+      } finally {
+        refs.bridge?.close();
+        process.exit(0);
+      }
+    };
+    // 私有管道关闭（桌面壳退出/回收或通道断裂）时安全停止本进程，不残留后台连接。
+    const bridge = createDeviceTicketPipeBridge(process.stdin, process.stdout, {
+      onClosed: () => {
+        void shutdown('私有管道关闭');
+      },
+    });
+    const runtime = createWorkerRuntime({
       hubWsUrl: config.hubWsUrl,
       nodeKey: config.nodeKey,
       installId: config.installId,
@@ -259,18 +305,8 @@ async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> {
       onDeviceRegistered: (registration) => bridge.notifyRegistered(registration),
       onDeviceUnregistered: () => bridge.notifyUnregistered(),
     });
-    let stopping = false;
-    const shutdown = async (signal: string) => {
-      if (stopping) return;
-      stopping = true;
-      console.warn(`[NBot Worker] 收到退出信号 ${signal}，正在安全停止在途任务与设备连接...`);
-      try {
-        await runtime.stop();
-      } finally {
-        bridge.close();
-        process.exit(0);
-      }
-    };
+    refs.bridge = bridge;
+    refs.runtime = runtime;
     process.on('SIGINT', () => void shutdown('SIGINT'));
     process.on('SIGTERM', () => void shutdown('SIGTERM'));
 

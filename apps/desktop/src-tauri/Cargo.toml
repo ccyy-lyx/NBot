@@ -15,7 +15,28 @@ tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# M1/S3：安装 Ed25519 证明、摘要与编码、中枢地址规范化与秘密内存清零。
+ed25519-dalek = "2.2"
+sha2 = "0.11"
+base64 = "0.23"
+url = "2"
+zeroize = "1"
 
 # S24：Windows 桌面壳核对系统/应用通知设置（ToastNotifier::Setting() 与注册表回退）。
+# M1/S3：Windows 当前用户 DPAPI、私有目录 ACL、挂起创建与单一 Job 对象、私有管道、WinHTTP 客户端。
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["UI_Notifications", "Win32_System_Registry", "Win32_Foundation"] }
+windows = { version = "0.62", features = [
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

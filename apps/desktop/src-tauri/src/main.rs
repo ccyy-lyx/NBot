@@ -1,25 +1,34 @@
-//! NBot Tauri 2 轻量桌面端主入口（apps/desktop，M6 S14；S24 第 28 轮接入系统通知窄桥）
+//! NBot Tauri 2 轻量桌面端主入口（apps/desktop，M6 S14；S24 接入系统通知窄桥；事项 74 M1/S3 接入桌面设备安全壳命令）
 //! 职责：
 //! 1. 复用共用前端界面（apps/web/dist）与官方 Logo 图标；
-//! 2. 暴露异步 `pick_project_directory()` 系统原生文件夹选择器与 `get_worker_runtime_status()` 状态查询；
-//! 3. 注册系统托盘菜单并拦截窗口关闭事件改为最小化到托盘，同时监听 `RunEvent::Exit` 确保任意退出路径均回收本地 Worker；
+//! 2. 暴露异步 `pick_project_directory()` 系统原生文件夹选择器与桌面壳窄命令（仅主窗口本地来源可调用）；
+//! 3. 注册系统托盘菜单并拦截窗口关闭事件改为最小化到托盘，同时监听 `RunEvent::Exit`，任意退出路径均回收本地 Worker；
 //! 4. S24：注册系统通知插件并暴露 `main` 窗口的窄桥命令——真实 Windows 通知设置探测、固定中文摘要投递、
-//!    仅含 `{ kind, targetRef }` 的点击暂存/取走回传（回调早于监听时暂存一次等待接收，绑定核验后只消费一次）。
-//! 红线约束：Rust 壳仅做轻量系统桥接与边车保活，严禁实现任何聊天、记忆或 ACP 业务逻辑，也不接收前端自由文本通知内容。
+//!    仅含 `{ kind, targetRef }` 的点击暂存/取走回传（回调早于监听时暂存一次等待接收，绑定核验后只消费一次）；
+//! 5. M1/S3：桌面子进程按当前用户 DPAPI 私密保存设备身份、Ed25519 配对与一次性短票私有管道；
+//!    单实例互斥、会话同步（Rust 自行复核 `/auth/me`）、重启/显式配对/退出失效全部经看护器串行处理。
+//! 红线约束：Rust 壳仅做轻量系统桥接、安全存储与边车托管，严禁实现任何聊天、记忆或 ACP 业务逻辑，
+//! 也不向 Web 返回私钥、设备凭证、access token 或一次性连接票。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod worker_job;
+mod worker_pairing;
+mod worker_pipe;
+mod worker_session;
+mod worker_storage;
 mod worker_supervisor;
 
 use serde::Serialize;
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
-use worker_supervisor::{WorkerRuntimeStatus, WorkerSupervisor};
+use worker_session::{BridgeToken, WorkerSessionEnvelope, WorkerSessionSnapshot};
+use worker_supervisor::{WorkerSupervisor, WORKER_STATUS_EVENT};
 
 /// 通知种类白名单：前端入参与插件点击回传都只允许审批或提问。
 const NOTIFICATION_KINDS: [&str; 2] = ["approval", "question"];
@@ -247,24 +256,172 @@ async fn pick_project_directory(app: AppHandle) -> Result<Option<String>, String
         .map_err(|e| format!("文件夹选择对话框异常：{e}"))
 }
 
-/// 查询当前本地 Node Worker 边车托管状态
-#[tauri::command]
-fn get_worker_runtime_status(supervisor: State<'_, WorkerSupervisor>) -> WorkerRuntimeStatus {
-    supervisor.status()
+/// 桌面壳窄命令信任边界：只接受主窗口，且窗口必须位于本地打包来源或开发本地来源。
+fn ensure_trusted_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅允许主窗口访问本地代理控制".to_string());
+    }
+    let url = window
+        .url()
+        .map_err(|_| "无法确认窗口来源".to_string())?;
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or("");
+    let trusted = match scheme {
+        "tauri" => host == "localhost",
+        "https" => host == "tauri.localhost",
+        "http" => {
+            matches!(host, "tauri.localhost")
+                || (matches!(host, "localhost" | "127.0.0.1") && url.port() == Some(5173))
+        }
+        _ => false,
+    };
+    if !trusted {
+        return Err("窗口来源不受信任".to_string());
+    }
+    Ok(())
 }
 
-/// 手动触发重启本地 Node Worker 边车（异步执行以防 join 阻塞主 UI 线程）
+/// 同步当前登录快照：壳自行向选中 Hub `/auth/me` 复核主人身份与会话字段后，才允许启动托管 Worker。
+/// 返回脱敏状态信封与当前窗口下一次调用需携带的句柄/序号；不返回任何明文凭证。
+#[tauri::command]
+async fn sync_worker_session(
+    window: tauri::WebviewWindow,
+    supervisor: State<'_, WorkerSupervisor>,
+    snapshot: WorkerSessionSnapshot,
+) -> Result<WorkerSessionEnvelope, String> {
+    ensure_trusted_main_window(&window)?;
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.sync_worker_session(snapshot))
+        .await
+        .map_err(|error| format!("同步本地代理会话异常：{error}"))?
+}
+
+/// 查询当前本地 Worker 托管脱敏状态（旧页面无参数调用视为未通过窗口握手的只读兼容探针）。
+#[tauri::command]
+async fn get_worker_runtime_status(
+    window: tauri::WebviewWindow,
+    supervisor: State<'_, WorkerSupervisor>,
+    bridge: Option<BridgeToken>,
+) -> Result<WorkerSessionEnvelope, String> {
+    ensure_trusted_main_window(&window)?;
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.get_worker_runtime_status(bridge))
+        .await
+        .map_err(|error| format!("查询本地代理状态异常：{error}"))?
+}
+
+/// 普通重启：回收旧 Job 后重新拉起同一身份托管 Worker；重复点击收敛到原进程，不双开。
 #[tauri::command]
 async fn restart_worker_runtime(
+    window: tauri::WebviewWindow,
     supervisor: State<'_, WorkerSupervisor>,
-) -> Result<WorkerRuntimeStatus, String> {
+    bridge: Option<BridgeToken>,
+) -> Result<WorkerSessionEnvelope, String> {
+    ensure_trusted_main_window(&window)?;
     let sup = supervisor.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || sup.restart())
+    tauri::async_runtime::spawn_blocking(move || sup.restart_worker_runtime(bridge))
         .await
-        .map_err(|e| format!("重启本地代理异常：{e}"))
+        .map_err(|error| format!("重启本地代理异常：{error}"))?
+}
+
+/// 主人显式确认后的重新配对/修复入口：仅在当前主窗口句柄有效且主人身份已核验时执行。
+#[tauri::command]
+async fn confirm_worker_pairing(
+    window: tauri::WebviewWindow,
+    supervisor: State<'_, WorkerSupervisor>,
+    bridge: Option<BridgeToken>,
+) -> Result<WorkerSessionEnvelope, String> {
+    ensure_trusted_main_window(&window)?;
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.confirm_worker_pairing(bridge))
+        .await
+        .map_err(|error| format!("重新配对本地代理异常：{error}"))?
+}
+
+/// 退出登录/切换账号/切换中枢时的同步失效通知：立即封旧代并回收托管进程树（断网也生效）。
+#[tauri::command]
+async fn invalidate_worker_session(
+    window: tauri::WebviewWindow,
+    supervisor: State<'_, WorkerSupervisor>,
+    bridge: Option<BridgeToken>,
+    reason: Option<String>,
+) -> Result<WorkerSessionEnvelope, String> {
+    ensure_trusted_main_window(&window)?;
+    let sup = supervisor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sup.invalidate_worker_session(bridge, reason))
+        .await
+        .map_err(|error| format!("失效本地代理会话异常：{error}"))?
+}
+
+/// 单实例互斥守卫：句柄随主进程存活，Drop 时释放命名互斥。
+#[cfg(target_os = "windows")]
+struct SingleInstanceGuard {
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
+/// 当前 Windows 用户级单实例互斥：已存在实例时激活其主窗口并返回 None，避免第二条桌面壳重复托管。
+#[cfg(target_os = "windows")]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_SHOW,
+    };
+
+    let user = worker_storage::current_user_sid_string().unwrap_or_else(|_| "user".to_string());
+    let name = format!("Local\\NBot.Desktop.{user}");
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = match unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) } {
+        Ok(handle) => handle,
+        // 无法创建互斥时不阻断启动（安全存储与看护器仍按自身边界运行）。
+        Err(_) => return Some(SingleInstanceGuard { handle: None }),
+    };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = "NBot".encode_utf16().chain(std::iter::once(0)).collect();
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard {
+        handle: Some(handle),
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+struct SingleInstanceGuard;
+
+#[cfg(not(target_os = "windows"))]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
 }
 
 fn main() {
+    // 单实例互斥：第二个实例只唤出已有主窗口后退出，绝不并行托管第二个 Worker。
+    let Some(_single_instance_guard) = acquire_single_instance() else {
+        return;
+    };
+
     let supervisor = WorkerSupervisor::new();
     let supervisor_for_tray = supervisor.clone();
     let supervisor_for_setup = supervisor.clone();
@@ -277,8 +434,11 @@ fn main() {
         .manage(supervisor)
         .invoke_handler(tauri::generate_handler![
             pick_project_directory,
+            sync_worker_session,
             get_worker_runtime_status,
             restart_worker_runtime,
+            confirm_worker_pairing,
+            invalidate_worker_session,
             notification_permission_state,
             notification_notify,
             notification_take_pending_action
@@ -307,8 +467,12 @@ fn main() {
                 eprintln!("[nbot-desktop] notification action listener unavailable: {error}");
             }
 
-            // 启动本地 Worker 边车看护（已配置连接参数时自动拉起）
-            supervisor_for_setup.start();
+            // 桌面壳不再按环境变量自动启动 Worker：只把脱敏状态事件桥接给主窗口，
+            // 等待主窗口完成登录同步并由 Rust 自行向中枢复核主人身份后再启动。
+            let status_handle = app.handle().clone();
+            supervisor_for_setup.set_status_sink(Arc::new(move |status| {
+                let _ = status_handle.emit(WORKER_STATUS_EVENT, status);
+            }));
 
             // 构建系统托盘菜单：显示主窗口 / 彻底退出（同时停止本地 Worker）
             let show_item =
@@ -324,7 +488,7 @@ fn main() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("NBot · 主力电脑本地代理运行中")
+                .tooltip("NBot · 主力电脑本地代理")
                 .on_menu_event(move |app_handle, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(win) = app_handle.get_webview_window("main") {
@@ -333,7 +497,7 @@ fn main() {
                         }
                     }
                     "quit" => {
-                        supervisor_for_tray.stop();
+                        supervisor_for_tray.shutdown();
                         app_handle.exit(0);
                     }
                     _ => {}
@@ -371,9 +535,9 @@ fn main() {
         .expect("构建 NBot Tauri 2 桌面端失败");
 
     app.run(move |_app_handle, event| {
-        // 兜底监听任意退出事件（含系统关机/任务栏关闭），确保回收本地 Node Worker 不留孤儿进程
+        // 兜底监听任意退出事件（含系统关机/任务栏关闭），确保终止 Job 回收托管进程树且保留安全存储分区
         if let RunEvent::Exit = event {
-            supervisor_for_exit.stop();
+            supervisor_for_exit.shutdown();
         }
     });
 }
