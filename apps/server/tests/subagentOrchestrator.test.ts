@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
+import {
+  CodeSendDispatcher,
+  type CodeSendDispatcherDeps,
+} from '../src/services/codeSendDispatcher.js';
 import { withCodeSessionDispatch, writeCodeDispatchStop } from '../src/services/codeDispatchState.js';
 import {
   SubagentOrchestrator,
@@ -11,6 +15,7 @@ import {
 interface Fixture {
   bundle: Awaited<ReturnType<typeof createApp>>;
   orchestrator: SubagentOrchestrator;
+  workerHub: SubagentOrchestratorDeps['workerHub'];
   nodeId: string;
   projectId: string;
   parentId: string;
@@ -21,6 +26,13 @@ interface Fixture {
   setWorktreeGate(gate: Promise<void> | null): void;
   setSendFail(value: boolean): void;
   getWorktreeStarted(): number;
+  createDispatcher(
+    overrides?: Partial<Pick<
+      CodeSendDispatcherDeps,
+      'onDispatchInterrupted' | 'interruptConcurrency' | 'interruptQueueLimit' | 'logger'
+    >>
+  ): CodeSendDispatcher;
+  createOrchestrator(): SubagentOrchestrator;
 }
 
 async function createFixture(): Promise<Fixture> {
@@ -87,54 +99,71 @@ async function createFixture(): Promise<Fixture> {
       throw new Error(`unexpected rpc: ${method}`);
     },
   };
-  const orchestrator = new SubagentOrchestrator({
-    db: bundle.dbContext,
-    workerHub,
-    clientHub: {
-      broadcastToRole: (_role, type, payload) => {
-        broadcasts.push({ type, payload: payload as Record<string, unknown> });
+  const clientHub = {
+    broadcastToRole: (_role: 'owner', type: string, payload: unknown) => {
+      broadcasts.push({ type, payload: payload as Record<string, unknown> });
+    },
+  };
+  const logger = { warn: () => undefined, error: () => undefined };
+  const requestDispatch = async (sessionId: string) => {
+    if (!online) return;
+    const wake = await bundle.dbContext.query<{
+      wake_client_msg_id: string | null;
+    }>(
+      `SELECT wake_client_msg_id FROM code_sessions WHERE id = $1`,
+      [sessionId]
+    );
+    const clientMsgId = wake[0]?.wake_client_msg_id;
+    if (!clientMsgId) return;
+    const queueRows = await bundle.dbContext.query<{ content: string }>(
+      `SELECT content FROM code_send_queue
+        WHERE code_session_id = $1 AND client_msg_id = $2`,
+      [sessionId, clientMsgId]
+    );
+    await bundle.dbContext.query(
+      `UPDATE code_send_queue SET status = 'sent', worker_ack_at = NOW()
+        WHERE code_session_id = $1 AND client_msg_id = $2`,
+      [sessionId, clientMsgId]
+    );
+    await bundle.dbContext.query(
+      `UPDATE code_sessions SET wake_delivered_at = NOW(), status = 'running'
+        WHERE id = $1 AND wake_client_msg_id = $2`,
+      [sessionId, clientMsgId]
+    );
+    sent.push({
+      type: 'code.run_turn',
+      payload: {
+        sessionId,
+        clientMsgId,
+        prompt: queueRows[0]?.content ?? '',
       },
-    },
-    logger: { warn: () => undefined, error: () => undefined },
-    requestDispatch: async (sessionId) => {
-      if (!online) return;
-      const wake = await bundle.dbContext.query<{
-        wake_client_msg_id: string | null;
-      }>(
-        `SELECT wake_client_msg_id FROM code_sessions WHERE id = $1`,
-        [sessionId]
-      );
-      const clientMsgId = wake[0]?.wake_client_msg_id;
-      if (!clientMsgId) return;
-      const queueRows = await bundle.dbContext.query<{ content: string }>(
-        `SELECT content FROM code_send_queue
-          WHERE code_session_id = $1 AND client_msg_id = $2`,
-        [sessionId, clientMsgId]
-      );
-      await bundle.dbContext.query(
-        `UPDATE code_send_queue SET status = 'sent', worker_ack_at = NOW()
-          WHERE code_session_id = $1 AND client_msg_id = $2`,
-        [sessionId, clientMsgId]
-      );
-      await bundle.dbContext.query(
-        `UPDATE code_sessions SET wake_delivered_at = NOW(), status = 'running'
-          WHERE id = $1 AND wake_client_msg_id = $2`,
-        [sessionId, clientMsgId]
-      );
-      sent.push({
-        type: 'code.run_turn',
-        payload: {
-          sessionId,
-          clientMsgId,
-          prompt: queueRows[0]?.content ?? '',
-        },
-      });
-    },
-  });
+    });
+  };
+  const createOrchestrator = () =>
+    new SubagentOrchestrator({
+      db: bundle.dbContext,
+      workerHub,
+      clientHub,
+      logger,
+      requestDispatch,
+    });
+  const orchestrator = createOrchestrator();
+  const createDispatcher: Fixture['createDispatcher'] = (overrides = {}) =>
+    new CodeSendDispatcher({
+      db: bundle.dbContext,
+      workerHub,
+      clientHub,
+      logger,
+      onDispatchInterrupted: async (sessionId, clientMsgId) => {
+        await orchestrator.onSessionDispatchInterrupted(sessionId, clientMsgId);
+      },
+      ...overrides,
+    });
 
   return {
     bundle,
     orchestrator,
+    workerHub,
     nodeId,
     projectId,
     parentId,
@@ -153,6 +182,8 @@ async function createFixture(): Promise<Fixture> {
       sendFail = value;
     },
     getWorktreeStarted: () => worktreeStarted,
+    createDispatcher,
+    createOrchestrator,
   };
 }
 
@@ -190,6 +221,100 @@ async function completeChild(fixture: Fixture, sessionId: string, content: strin
   await db.query(`UPDATE code_sessions SET active_dispatch_seq = NULL, active_dispatch_client_msg_id = NULL,
     active_run_id = NULL, status = 'idle' WHERE id = $1`, [sessionId]);
   await fixture.orchestrator.onTurnTerminal(sessionId, 'done', slot.client_msg_id, runId, '1');
+}
+
+/**
+ * 复现直发预占超期封口：精确输入封为 receipt_expired/interrupted、子会话置中断并待恢复、
+ * 父会话置等待汇总（与 codeSendDispatcher.reconcileDirectReservations 的落库一致）。
+ */
+async function expireChildReceipt(
+  fixture: Fixture,
+  childSessionId: string,
+  runId: string,
+  options: { externalSessionRef?: string; recoveryStatus?: string } = {}
+) {
+  const db = fixture.bundle.dbContext;
+  await db.query(
+    `UPDATE code_messages SET dispatch_close_reason = 'interrupted', dispatch_transport_state = 'receipt_expired',
+        dispatch_reservation_id = NULL, dispatch_changed_at = NOW()
+      WHERE code_session_id = $1 AND client_msg_id = $2`,
+    [childSessionId, `subagent-run:${runId}`]
+  );
+  await db.query(
+    `UPDATE code_sessions SET status = 'interrupted_offline', active_dispatch_seq = NULL,
+        active_dispatch_client_msg_id = NULL, active_run_id = NULL,
+        legacy_dispatch_fenced_at = COALESCE(legacy_dispatch_fenced_at, NOW()),
+        recovery_batch = recovery_batch + 1, recovery_status = $3,
+        external_session_ref = COALESCE($2, external_session_ref), updated_at = NOW()
+      WHERE id = $1`,
+    [childSessionId, options.externalSessionRef ?? null, options.recoveryStatus ?? 'pending']
+  );
+  await db.query(
+    `UPDATE code_sessions SET status = 'waiting_subagent', updated_at = NOW() WHERE id = $1`,
+    [fixture.parentId]
+  );
+}
+
+/** 向子会话插入未决追问（queued 或已领取未回执的 sending）。 */
+async function insertChildFollowup(
+  fixture: Fixture,
+  childSessionId: string,
+  clientMsgId: string,
+  status: 'queued' | 'sending'
+) {
+  await fixture.bundle.dbContext.query(
+    `INSERT INTO code_send_queue
+       (code_session_id, client_msg_id, content, workflow_skill, position, status, attempts, last_attempt_at)
+     VALUES ($1, $2, '补充检查测试', 'auto', 1, $3, $4, $5)`,
+    [childSessionId, clientMsgId, status, status === 'sending' ? 1 : 0, status === 'sending' ? new Date() : null]
+  );
+}
+
+/** 独立会话的一条超期直发预占，供扫描不阻塞与队列有界测试使用。 */
+async function seedExpiredDirectReservation(fixture: Fixture, clientMsgId: string) {
+  const db = fixture.bundle.dbContext;
+  const sessionId = randomUUID();
+  await db.query(
+    `INSERT INTO code_sessions (id, project_id, agent_id, title, status, permission_mode, runtime_kind)
+     VALUES ($1, $2, 'codex', $3, 'running', 'approval', 'acp')`,
+    [sessionId, fixture.projectId, `直发-${clientMsgId}`]
+  );
+  await db.query(
+    `UPDATE code_sessions SET dispatch_seq = 1, active_dispatch_seq = 1,
+        active_dispatch_client_msg_id = $2, updated_at = NOW() WHERE id = $1`,
+    [sessionId, clientMsgId]
+  );
+  await db.query(
+    `INSERT INTO code_messages (code_session_id, sender_type, content, client_msg_id,
+        dispatch_seq, dispatch_stop_epoch, dispatch_transport_state, dispatch_changed_at)
+     VALUES ($1, 'owner', '直发输入', $2, 1, 0, 'invoked', NOW() - INTERVAL '10 minutes')`,
+    [sessionId, clientMsgId]
+  );
+  return { sessionId, clientMsgId };
+}
+
+async function readParentWakeState(fixture: Fixture) {
+  const db = fixture.bundle.dbContext;
+  const [session] = await db.query<{ status: string; wake_client_msg_id: string | null }>(
+    `SELECT status, wake_client_msg_id FROM code_sessions WHERE id = $1`,
+    [fixture.parentId]
+  );
+  const notices = await db.query<{ client_msg_id: string | null; content: string }>(
+    `SELECT client_msg_id, content FROM code_messages
+      WHERE code_session_id = $1 AND sender_type = 'system' AND client_msg_id LIKE 'subagent-notice:%'`,
+    [fixture.parentId]
+  );
+  const wakeMessages = await db.query<{ client_msg_id: string; content: string }>(
+    `SELECT client_msg_id, content FROM code_messages
+      WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
+    [fixture.parentId]
+  );
+  const wakeQueue = await db.query<{ client_msg_id: string }>(
+    `SELECT client_msg_id FROM code_send_queue
+      WHERE code_session_id = $1 AND client_msg_id LIKE 'subagent-wake:%'`,
+    [fixture.parentId]
+  );
+  return { session, notices, wakeMessages, wakeQueue };
 }
 
 describe('B2-1 S2 子智能体编排', () => {
@@ -1306,6 +1431,544 @@ describe('B2-1 S2 子智能体编排', () => {
       expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
         { id: child.run.id, status: 'done', errorReason: null },
       ]);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it.each(['queued', 'sending'] as const)(
+    'R8-BIZ-1 接收超期子会话仍有 %s 追问时保留 awaited 与过期证据，不提前汇总父会话，追问结清后幂等收口',
+    async (followStatus) => {
+      const fixture = await createFixture();
+      try {
+        fixture.setOnline(true);
+        const child = await createChild(fixture, `biz1-follow-${followStatus}`, 'readonly');
+        await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+        expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+          { id: child.run.id, status: 'running' },
+        ]);
+        await insertChildFollowup(fixture, child.childSessionId, `follow-${followStatus}`, followStatus);
+        await expireChildReceipt(fixture, child.childSessionId, child.run.id);
+        const inputSql = `SELECT client_msg_id, dispatch_seq::text AS dispatch_seq,
+            dispatch_stop_epoch::text AS dispatch_stop_epoch, dispatch_transport_state, dispatch_close_reason
+          FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2`;
+        const inputBefore = await fixture.bundle.dbContext.query(
+          inputSql, [child.childSessionId, `subagent-run:${child.run.id}`]
+        );
+
+        await fixture.orchestrator.onSessionDispatchInterrupted(
+          child.childSessionId, `subagent-run:${child.run.id}`
+        );
+
+        // 子队列仍有未决追问：run 保持运行与 awaited，过期证据可重放，父会话不被唤醒。
+        expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+          { id: child.run.id, status: 'running', awaited: true },
+        ]);
+        let wake = await readParentWakeState(fixture);
+        expect(wake.session).toEqual({ status: 'waiting_subagent', wake_client_msg_id: null });
+        expect(wake.notices).toEqual([]);
+        expect(wake.wakeMessages).toEqual([]);
+        expect(wake.wakeQueue).toEqual([]);
+        expect(fixture.sent.filter(
+          (item) => item.type === 'code.run_turn' && item.payload.sessionId === fixture.parentId
+        )).toHaveLength(0);
+
+        // 迟到终态不能把未知执行标成已完成：仍保持运行并等待追问结清。
+        const lateRunId = randomUUID();
+        const [lateMessage] = await fixture.bundle.dbContext.query<{ id: string }>(
+          `INSERT INTO code_messages (code_session_id, sender_type, content)
+           VALUES ($1, 'agent', '迟到的结果') RETURNING id`,
+          [child.childSessionId]
+        );
+        await fixture.bundle.dbContext.query(
+          `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id,
+             dispatch_seq, status, terminal_seq, terminal_message_id, ended_at)
+           VALUES ($1, $2, $3, $4, 1, 'done', 1, $5, NOW())`,
+          [child.childSessionId, fixture.nodeId, lateRunId, `subagent-run:${child.run.id}`, lateMessage.id]
+        );
+        await fixture.orchestrator.onTurnTerminal(
+          child.childSessionId, 'done', `subagent-run:${child.run.id}`, lateRunId, '1'
+        );
+        expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+          { id: child.run.id, status: 'running', awaited: true },
+        ]);
+        wake = await readParentWakeState(fixture);
+        expect(wake.notices).toEqual([]);
+        expect(wake.wakeMessages).toEqual([]);
+
+        // 追问结清后经队列复查幂等收口并唤醒父会话。
+        await fixture.bundle.dbContext.query(
+          `UPDATE code_send_queue SET status = 'canceled', error = '用户取消', updated_at = NOW()
+            WHERE code_session_id = $1 AND client_msg_id = $2`,
+          [child.childSessionId, `follow-${followStatus}`]
+        );
+        await fixture.orchestrator.onQueueChanged(child.childSessionId);
+        expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+          {
+            id: child.run.id,
+            status: 'interrupted_offline',
+            errorReason: '接收对账已到期，子任务执行结果未知',
+            awaited: false,
+          },
+        ]);
+        wake = await readParentWakeState(fixture);
+        expect(wake.session.wake_client_msg_id).toMatch(/^subagent-wake:/);
+        expect(wake.notices).toHaveLength(1);
+        expect(wake.notices[0]?.content).toContain('接收对账已到期，子任务执行结果未知');
+        expect(wake.wakeMessages).toHaveLength(1);
+        expect(wake.wakeQueue).toHaveLength(1);
+        expect(fixture.sent.filter(
+          (item) => item.type === 'code.run_turn' && item.payload.sessionId === fixture.parentId
+        )).toHaveLength(1);
+        expect(await fixture.bundle.dbContext.query(
+          inputSql, [child.childSessionId, `subagent-run:${child.run.id}`]
+        )).toEqual(inputBefore);
+
+        // 重复回调与重复定时对账幂等：通知、唤醒消息与队列各只保留一份。
+        await fixture.orchestrator.onSessionDispatchInterrupted(
+          child.childSessionId, `subagent-run:${child.run.id}`
+        );
+        await fixture.orchestrator.reconcileDispatches();
+        await fixture.orchestrator.reconcileDispatches();
+        wake = await readParentWakeState(fixture);
+        expect(wake.notices).toHaveLength(1);
+        expect(wake.wakeMessages).toHaveLength(1);
+        expect(wake.wakeQueue).toHaveLength(1);
+        expect(fixture.sent.filter(
+          (item) => item.type === 'code.run_turn' && item.payload.sessionId === fixture.parentId
+        )).toHaveLength(1);
+      } finally {
+        await fixture.bundle.close();
+      }
+    }
+  );
+
+  it('R8-BIZ-1 接收超期子会话有活动后代未终结时不提前汇总，后代终结后幂等收口', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const child = await createChild(fixture, 'biz1-grandchild', 'readonly');
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      const grandchild = await fixture.orchestrator.createDelegatedTask({
+        parentSessionId: child.childSessionId,
+        prompt: '孙任务',
+        title: '孙任务',
+        permissionMode: 'readonly',
+        idempotencyKey: 'biz1-grandchild-run',
+      });
+      await vi.waitFor(async () => {
+        const rows = await fixture.orchestrator.listSubagents(child.childSessionId);
+        expect(rows.find((run) => run.id === grandchild.run.id)?.status).toMatch(/queued|running/);
+      });
+      await expireChildReceipt(fixture, child.childSessionId, child.run.id);
+      await fixture.orchestrator.onSessionDispatchInterrupted(
+        child.childSessionId, `subagent-run:${child.run.id}`
+      );
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+        { id: child.run.id, status: 'running', awaited: true },
+      ]);
+      let wake = await readParentWakeState(fixture);
+      expect(wake.session).toEqual({ status: 'waiting_subagent', wake_client_msg_id: null });
+      expect(wake.notices).toEqual([]);
+      expect(wake.wakeMessages).toEqual([]);
+
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_subagent_runs SET status = 'done', result_summary = '孙任务完成',
+            ended_at = NOW(), updated_at = NOW() WHERE id = $1`,
+        [grandchild.run.id]
+      );
+      await fixture.orchestrator.onQueueChanged(child.childSessionId);
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+        {
+          id: child.run.id,
+          status: 'interrupted_offline',
+          errorReason: '接收对账已到期，子任务执行结果未知',
+        },
+      ]);
+      wake = await readParentWakeState(fixture);
+      expect(wake.session.wake_client_msg_id).toMatch(/^subagent-wake:/);
+      expect(wake.notices).toHaveLength(1);
+      expect(wake.wakeMessages).toHaveLength(1);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it.each(['recovered', 'reset_required'] as const)(
+    'R8-BIZ-1 可恢复子会话处于恢复门禁时不提前汇总，恢复或放弃后幂等收口（%s）',
+    async (resolution) => {
+      const fixture = await createFixture();
+      try {
+        fixture.setOnline(true);
+        const child = await createChild(fixture, `biz1-recovery-${resolution}`, 'readonly');
+        await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+        await expireChildReceipt(fixture, child.childSessionId, child.run.id, {
+          externalSessionRef: 'native-child-ref',
+        });
+        await fixture.orchestrator.onSessionDispatchInterrupted(
+          child.childSessionId, `subagent-run:${child.run.id}`
+        );
+        expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+          { id: child.run.id, status: 'running', awaited: true },
+        ]);
+        let wake = await readParentWakeState(fixture);
+        expect(wake.session).toEqual({ status: 'waiting_subagent', wake_client_msg_id: null });
+        expect(wake.notices).toEqual([]);
+        expect(wake.wakeMessages).toEqual([]);
+
+        // 定时对账重试仍被恢复门禁挡住，不提前改 run 也不汇总。
+        await fixture.orchestrator.reconcileDispatches();
+        expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+          { id: child.run.id, status: 'running', awaited: true },
+        ]);
+
+        if (resolution === 'recovered') {
+          await fixture.bundle.dbContext.query(
+            `UPDATE code_sessions SET recovery_status = 'recovered', status = 'idle', updated_at = NOW()
+              WHERE id = $1`,
+            [child.childSessionId]
+          );
+        } else {
+          await fixture.bundle.dbContext.query(
+            `UPDATE code_sessions SET recovery_status = 'reset_required', updated_at = NOW() WHERE id = $1`,
+            [child.childSessionId]
+          );
+        }
+        // onRecovered 以 onQueueChanged 通知编排器恢复完成；放弃恢复由定时对账补偿。
+        if (resolution === 'recovered') {
+          await fixture.orchestrator.onQueueChanged(child.childSessionId);
+        } else {
+          await fixture.orchestrator.reconcileDispatches();
+        }
+        expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+          {
+            id: child.run.id,
+            status: 'interrupted_offline',
+            errorReason: '接收对账已到期，子任务执行结果未知',
+          },
+        ]);
+        wake = await readParentWakeState(fixture);
+        expect(wake.session.wake_client_msg_id).toMatch(/^subagent-wake:/);
+        expect(wake.notices).toHaveLength(1);
+        expect(wake.wakeMessages).toHaveLength(1);
+      } finally {
+        await fixture.bundle.close();
+      }
+    }
+  );
+
+  it('R8-BIZ-1 接收超期后重启对账按原消息收口，重复回调与迟到终态不重复汇总', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const child = await createChild(fixture, 'biz1-restart', 'readonly');
+      await fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await insertChildFollowup(fixture, child.childSessionId, 'restart-follow', 'queued');
+      await expireChildReceipt(fixture, child.childSessionId, child.run.id);
+      await fixture.orchestrator.onSessionDispatchInterrupted(
+        child.childSessionId, `subagent-run:${child.run.id}`
+      );
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toMatchObject([
+        { id: child.run.id, status: 'running', awaited: true },
+      ]);
+      const inputSql = `SELECT client_msg_id, dispatch_seq::text AS dispatch_seq,
+          dispatch_stop_epoch::text AS dispatch_stop_epoch, dispatch_transport_state, dispatch_close_reason
+        FROM code_messages WHERE code_session_id = $1 AND client_msg_id = $2`;
+      const inputBefore = await fixture.bundle.dbContext.query(
+        inputSql, [child.childSessionId, `subagent-run:${child.run.id}`]
+      );
+
+      // 模拟重启：进程内状态清空后由全新编排实例执行启动对账。
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_send_queue SET status = 'canceled', error = '重启前已取消', updated_at = NOW()
+          WHERE code_session_id = $1 AND client_msg_id = 'restart-follow'`,
+        [child.childSessionId]
+      );
+      const restarted = fixture.createOrchestrator();
+      await restarted.reconcileDispatches();
+      await restarted.reconcileDispatches();
+      expect(await restarted.listSubagents(fixture.parentId)).toMatchObject([
+        {
+          id: child.run.id,
+          status: 'interrupted_offline',
+          errorReason: '接收对账已到期，子任务执行结果未知',
+          awaited: false,
+        },
+      ]);
+      let wake = await readParentWakeState(fixture);
+      expect(wake.session.wake_client_msg_id).toMatch(/^subagent-wake:/);
+      expect(wake.notices).toHaveLength(1);
+      expect(wake.wakeMessages).toHaveLength(1);
+      expect(wake.wakeQueue).toHaveLength(1);
+      expect(await fixture.bundle.dbContext.query(
+        inputSql, [child.childSessionId, `subagent-run:${child.run.id}`]
+      )).toEqual(inputBefore);
+
+      // 重复回调与迟到终态幂等：不重新打开已收口 run，也不重复通知或唤醒。
+      await fixture.orchestrator.onSessionDispatchInterrupted(
+        child.childSessionId, `subagent-run:${child.run.id}`
+      );
+      const lateRunId = randomUUID();
+      const [lateMessage] = await fixture.bundle.dbContext.query<{ id: string }>(
+        `INSERT INTO code_messages (code_session_id, sender_type, content)
+         VALUES ($1, 'agent', '迟到终态') RETURNING id`,
+        [child.childSessionId]
+      );
+      await fixture.bundle.dbContext.query(
+        `INSERT INTO code_turn_runs (code_session_id, worker_node_id, run_id, client_msg_id,
+           dispatch_seq, status, terminal_seq, terminal_message_id, ended_at)
+         VALUES ($1, $2, $3, $4, 1, 'done', 1, $5, NOW())`,
+        [child.childSessionId, fixture.nodeId, lateRunId, `subagent-run:${child.run.id}`, lateMessage.id]
+      );
+      await restarted.onTurnTerminal(
+        child.childSessionId, 'done', `subagent-run:${child.run.id}`, lateRunId, '1'
+      );
+      wake = await readParentWakeState(fixture);
+      expect(wake.notices).toHaveLength(1);
+      expect(wake.wakeMessages).toHaveLength(1);
+      expect(wake.wakeQueue).toHaveLength(1);
+      expect(await restarted.listSubagents(fixture.parentId)).toMatchObject([
+        {
+          id: child.run.id,
+          status: 'interrupted_offline',
+          errorReason: '接收对账已到期，子任务执行结果未知',
+        },
+      ]);
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R8-ENG-7 父锁被慢 worktree 准备占用时，过期结算不阻塞租约扫描且继续扫描其他会话', async () => {
+    const fixture = await createFixture();
+    let releaseWorktree: () => void = () => undefined;
+    let slowDispatch: Promise<number> | null = null;
+    let sweepPromise: Promise<unknown> | null = null;
+    let dispatcher: CodeSendDispatcher | null = null;
+    try {
+      fixture.setOnline(true);
+      const expired = await createChild(fixture, 'eng7-expired', 'readonly');
+      const writable = await createChild(fixture, 'eng7-writable', 'approval');
+      // 可写子任务需要父会话不在运行中才启动；派发它时父锁会在 worktree 准备（最长 45 秒）期间保持占用。
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'idle', updated_at = NOW() WHERE id = $1`,
+        [fixture.parentId]
+      );
+      const worktreeGate = new Promise<void>((resolve) => {
+        releaseWorktree = resolve;
+      });
+      fixture.setWorktreeGate(worktreeGate);
+      slowDispatch = fixture.orchestrator.dispatchReadyChildren(fixture.parentId);
+      await vi.waitFor(() => expect(fixture.getWorktreeStarted()).toBe(1));
+
+      const other = await seedExpiredDirectReservation(fixture, 'eng7-other');
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_messages SET dispatch_changed_at = NOW() - INTERVAL '10 minutes'
+          WHERE code_session_id = $1 AND client_msg_id = $2`,
+        [expired.childSessionId, `subagent-run:${expired.run.id}`]
+      );
+      await fixture.bundle.dbContext.query(
+        `UPDATE code_sessions SET status = 'waiting_subagent', updated_at = NOW() WHERE id = $1`,
+        [fixture.parentId]
+      );
+      dispatcher = fixture.createDispatcher();
+      sweepPromise = dispatcher.reconcileSweep(Date.now());
+      const swept = await Promise.race([
+        sweepPromise.then(() => 'swept' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 1500)),
+      ]);
+      expect(swept).toBe('swept');
+
+      // 同一次扫描里两条超期直发预占都已封口，证明扫描没有被父锁拖住并继续处理了其他会话。
+      const sealed = await fixture.bundle.dbContext.query<{
+        code_session_id: string;
+        dispatch_transport_state: string;
+        dispatch_close_reason: string;
+      }>(
+        `SELECT code_session_id, dispatch_transport_state, dispatch_close_reason FROM code_messages
+          WHERE (code_session_id = $1 AND client_msg_id = $2)
+             OR (code_session_id = $3 AND client_msg_id = $4)`,
+        [expired.childSessionId, `subagent-run:${expired.run.id}`, other.sessionId, other.clientMsgId]
+      );
+      expect(sealed).toHaveLength(2);
+      expect(sealed.every((row) =>
+        row.dispatch_transport_state === 'receipt_expired' && row.dispatch_close_reason === 'interrupted'
+      )).toBe(true);
+
+      // 后台结算已落库 run 结果，但仍停在父锁内等待，父会话尚未被提前唤醒。
+      await vi.waitFor(async () => {
+        expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toContainEqual(
+          expect.objectContaining({ id: expired.run.id, status: 'interrupted_offline' })
+        );
+      });
+      let wake = await readParentWakeState(fixture);
+      expect(wake.wakeMessages).toHaveLength(0);
+
+      releaseWorktree();
+      await slowDispatch;
+      await dispatcher.drainPendingSettlements();
+      wake = await readParentWakeState(fixture);
+      // 可写子任务仍在运行，父会话等待整批完成后再汇总。
+      expect(wake.wakeMessages).toHaveLength(0);
+
+      await completeChild(fixture, writable.childSessionId, '可写子任务完成');
+      wake = await readParentWakeState(fixture);
+      expect(wake.session.wake_client_msg_id).toMatch(/^subagent-wake:/);
+      expect(wake.wakeMessages).toHaveLength(1);
+      expect(wake.wakeMessages[0]?.content).toContain('接收对账已到期，子任务执行结果未知');
+      expect(wake.wakeMessages[0]?.content).toContain('可写子任务完成');
+      expect(await fixture.orchestrator.listSubagents(fixture.parentId)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: expired.run.id, status: 'interrupted_offline', awaited: false }),
+        expect.objectContaining({ id: writable.run.id, status: 'done', awaited: false }),
+      ]));
+    } finally {
+      releaseWorktree();
+      await Promise.allSettled([slowDispatch ?? Promise.resolve(), sweepPromise ?? Promise.resolve()]);
+      if (dispatcher) await dispatcher.drainPendingSettlements().catch(() => undefined);
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R8-ENG-7 超期结算队列有界去重、并发受限，失败保留证据并记录日志', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const seeds = await Promise.all([
+        seedExpiredDirectReservation(fixture, 'bounded-1'),
+        seedExpiredDirectReservation(fixture, 'bounded-2'),
+        seedExpiredDirectReservation(fixture, 'bounded-3'),
+        seedExpiredDirectReservation(fixture, 'bounded-4'),
+      ]);
+      let releaseGate: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      const calls: Array<{ sessionId: string; clientMsgId: string }> = [];
+      let active = 0;
+      let peak = 0;
+      let invocation = 0;
+      const warnings: Array<{ message?: string }> = [];
+      const dispatcher = fixture.createDispatcher({
+        interruptConcurrency: 1,
+        interruptQueueLimit: 2,
+        logger: {
+          warn: (_obj, message) => warnings.push({ message }),
+          error: () => undefined,
+        },
+        onDispatchInterrupted: async (sessionId, clientMsgId) => {
+          invocation += 1;
+          calls.push({ sessionId, clientMsgId });
+          active += 1;
+          peak = Math.max(peak, active);
+          try {
+            await gate;
+            if (invocation > 1) throw new Error('模拟结算失败');
+          } finally {
+            active -= 1;
+          }
+        },
+      });
+      const sweepResult = await Promise.race([
+        dispatcher.reconcileSweep(Date.now()).then(() => 'swept' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 1500)),
+      ]);
+      try {
+        expect(sweepResult).toBe('swept');
+        await vi.waitFor(() => expect(calls).toHaveLength(1));
+        // 并发 1 时仅一条在途；队列上限 2 排入两条，第四条超限不登记但数据库封口证据保留。
+        expect(warnings.some((entry) => entry.message?.includes('直发超期结算队列已满'))).toBe(true);
+        const inFlight = calls[0]!;
+        const internals = dispatcher as unknown as {
+          enqueueDispatchInterrupted(sessionId: string, clientMsgId: string): void;
+        };
+        internals.enqueueDispatchInterrupted(inFlight.sessionId, inFlight.clientMsgId);
+
+        releaseGate();
+        await dispatcher.drainPendingSettlements();
+        expect(peak).toBe(1);
+        expect(calls).toHaveLength(3);
+        expect(new Set(calls.map((call) => call.sessionId)).size).toBe(3);
+        expect(warnings.filter((entry) => entry.message?.includes('直发超期结算失败'))).toHaveLength(2);
+        const sealed = await fixture.bundle.dbContext.query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM code_messages
+            WHERE code_session_id = ANY($1::uuid[]) AND dispatch_transport_state = 'receipt_expired'`,
+          [seeds.map((seed) => seed.sessionId)]
+        );
+        expect(sealed[0]?.count).toBe('4');
+      } finally {
+        releaseGate();
+        const drain = (dispatcher as unknown as { drainPendingSettlements?: () => Promise<void> })
+          .drainPendingSettlements;
+        await Promise.resolve(drain?.call(dispatcher)).catch(() => undefined);
+      }
+    } finally {
+      await fixture.bundle.close();
+    }
+  });
+
+  it('R8-ENG-7 关闭时安全中止未开始的超期结算，pauseAndDrain 有序排空在途任务', async () => {
+    const fixture = await createFixture();
+    try {
+      fixture.setOnline(true);
+      const seeds = await Promise.all([
+        seedExpiredDirectReservation(fixture, 'close-1'),
+        seedExpiredDirectReservation(fixture, 'close-2'),
+        seedExpiredDirectReservation(fixture, 'close-3'),
+      ]);
+      let releaseGate: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      const calls: string[] = [];
+      const warnings: Array<{ message?: string }> = [];
+      const dispatcher = fixture.createDispatcher({
+        interruptConcurrency: 1,
+        logger: {
+          warn: (_obj, message) => warnings.push({ message }),
+          error: () => undefined,
+        },
+        onDispatchInterrupted: async (_sessionId, clientMsgId) => {
+          calls.push(clientMsgId);
+          await gate;
+        },
+      });
+      const sweepPromise = dispatcher.reconcileSweep(Date.now());
+      try {
+        const swept = await Promise.race([
+          sweepPromise.then(() => 'swept' as const),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 1500)),
+        ]);
+        expect(swept).toBe('swept');
+        await vi.waitFor(() => expect(calls).toHaveLength(1));
+        let drained = false;
+        const draining = dispatcher.pauseAndDrain().then(() => {
+          drained = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(drained).toBe(false);
+
+        // 关闭时安全中止尚未开始的排队任务；在途任务随排空收尾，错误照常记录。
+        dispatcher.stop();
+        dispatcher.stop();
+        releaseGate();
+        await draining;
+        expect(drained).toBe(true);
+        expect(calls).toHaveLength(1);
+        expect(warnings.some((entry) => entry.message?.includes('关闭时中止未开始的直发超期结算'))).toBe(true);
+        expect(warnings.some((entry) => entry.message?.includes('直发超期结算失败'))).toBe(false);
+        const sealed = await fixture.bundle.dbContext.query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM code_messages
+            WHERE code_session_id = ANY($1::uuid[]) AND dispatch_transport_state = 'receipt_expired'`,
+          [seeds.map((seed) => seed.sessionId)]
+        );
+        expect(sealed[0]?.count).toBe('3');
+      } finally {
+        releaseGate();
+        await sweepPromise.catch(() => undefined);
+        const drain = (dispatcher as unknown as { drainPendingSettlements?: () => Promise<void> })
+          .drainPendingSettlements;
+        await Promise.resolve(drain?.call(dispatcher)).catch(() => undefined);
+      }
     } finally {
       await fixture.bundle.close();
     }

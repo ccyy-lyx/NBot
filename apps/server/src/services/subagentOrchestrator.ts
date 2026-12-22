@@ -138,6 +138,14 @@ const PERMISSION_RANK: Record<CodePermissionMode, number> = {
   full: 2,
 };
 
+/** 接收超期子任务收口前要复核的恢复门禁状态；仅对可恢复（存在原生会话引用）的子会话生效。 */
+const PENDING_RECOVERY_STATUSES: readonly string[] = [
+  'pending',
+  'recovering',
+  'recovery_blocked',
+  'recovery_failed',
+];
+
 async function ancestorSessionIds(db: DbTx, sessionId: string): Promise<string[]> {
   const rows = await db.query<{ id: string }>(`WITH RECURSIVE lineage AS (
       SELECT id, parent_session_id FROM code_sessions WHERE id=$1
@@ -1531,7 +1539,14 @@ export class SubagentOrchestrator {
   ): Promise<void> {
     const result = await withCodeSessionDispatch(this.db, run.child_session_id, () => this.db.withTransaction(async (tx) => {
       const child = await lockCodeDispatchSlot(tx, run.child_session_id);
-      if (!child || codeStopPending(child) || await this.hasPendingSettlementWork(tx, run.child_session_id, options)) return null;
+      if (!child || codeStopPending(child)) return null;
+      // 精确输入已按接收超期封口时执行结果未知，统一交回过期结算判定；
+      // 即使收到迟到终态也不能按 done/failed 标成已完成或已安全停止。
+      const input = await readCodeDispatchInput(tx, run.child_session_id, `subagent-run:${run.id}`);
+      if (input?.dispatch_close_reason === 'interrupted' && input.dispatch_transport_state === EXPIRED_DISPATCH_RECEIPT) {
+        return { expired: true as const };
+      }
+      if (await this.hasPendingSettlementWork(tx, run.child_session_id, options)) return null;
       const [current] = await tx.query('SELECT id FROM code_subagent_runs WHERE id = $1 AND NOT COALESCE(error_reason = ANY($2::text[]), FALSE) FOR UPDATE',
         [run.id, PENDING_SUBAGENT_STOPS]);
       if (!current) return null;
@@ -1555,6 +1570,11 @@ export class SubagentOrchestrator {
       );
       return updated ? { updated, status, summary, errorReason } : null;
     }));
+    if (result && 'expired' in result) {
+      // 已释放子会话 G 门后再进入父子双会话过期结算，避免重入锁。
+      await this.settleExpiredChildReceipt(run);
+      return;
+    }
     if (!result) return;
     const { updated, status, summary, errorReason } = result;
     const tag = reviewTag(updated);
@@ -1910,22 +1930,69 @@ export class SubagentOrchestrator {
     }));
   }
 
-  /** 过期证据可重放。保留 awaited 给批次事务，其他兄弟完成后才会清除。 */
+  /**
+   * 接收超期子任务的幂等结算。在父/子会话 G/S 锁内锁定精确输入、run 与子会话自己的队列，
+   * 并复核正在执行的追问轮次、活动后代与恢复门禁：
+   * - 任一未收口时只保留 awaited 与可重放超期证据，绝不改写 run 或提前唤醒/汇总父会话；
+   * - 追问结清、后代终结且恢复门禁解除后，由队列复查或定时对账再次进入并幂等收口；
+   * - 未知执行只能结为 interrupted_offline（结果未知），绝不标成 done/failed/canceled。
+   */
   private async settleExpiredChildReceipt(run: SubagentRow): Promise<void> {
     const ids = [run.parent_session_id, run.child_session_id].sort();
-    const updated = await withCodeSessionDispatches(this.db, ids, () => this.db.withTransaction(async (tx) => {
-      if (!await lockSubagentAncestors(tx, ids)) return;
+    const outcome = await withCodeSessionDispatches(this.db, ids, () => this.db.withTransaction(async (tx) => {
+      const sessions = await lockSubagentAncestors(tx, ids);
+      if (!sessions) return { action: 'none' as const };
+      const childSlot = sessions.get(run.child_session_id);
+      if (!childSlot) return { action: 'none' as const };
+      // 锁序 G/S → Q → M → R：先锁子会话自己的追问队列，避免与取消/派发交错。
+      const queued = await tx.query<{ id: string }>(
+        `SELECT id FROM code_send_queue
+          WHERE code_session_id = $1 AND status IN ('queued', 'sending')
+          ORDER BY position, created_at, id FOR UPDATE`,
+        [run.child_session_id]
+      );
       const input = await readCodeDispatchInput(tx, run.child_session_id, `subagent-run:${run.id}`);
-      if (input?.dispatch_close_reason !== 'interrupted' || input.dispatch_transport_state !== EXPIRED_DISPATCH_RECEIPT) return;
+      if (input?.dispatch_close_reason !== 'interrupted' || input.dispatch_transport_state !== EXPIRED_DISPATCH_RECEIPT) {
+        return { action: 'none' as const };
+      }
+      const [current] = await tx.query<SubagentRow>(
+        'SELECT * FROM code_subagent_runs WHERE id = $1 FOR UPDATE', [run.id]
+      );
+      if (!current) return { action: 'none' as const };
+      // 子队列未决追问、正在执行的追问轮次、活动后代或恢复门禁任一存在：保留超期证据等待重试。
+      const childTurnActive = Boolean(childSlot.active_run_id) || childSlot.active_dispatch_seq !== null ||
+        childSlot.active_dispatch_client_msg_id !== null ||
+        ['running', 'waiting_approval', 'waiting_question'].includes(childSlot.status);
+      if (queued[0] || childTurnActive) return { action: 'defer' as const };
+      const descendants = await tx.query<{ id: string }>(
+        `SELECT id FROM code_subagent_runs
+          WHERE parent_session_id = $1 AND awaited = TRUE
+            AND status NOT IN ('done', 'failed', 'canceled', 'timeout', 'interrupted_offline')
+          LIMIT 1`,
+        [run.child_session_id]
+      );
+      if (descendants[0]) return { action: 'defer' as const };
+      if (PENDING_RECOVERY_STATUSES.includes(childSlot.recovery_status ?? '')) {
+        // 没有原生会话引用的 pending 只是过期封口留下的状态，无法被恢复领取，不应永久拦住父会话收口。
+        const [childSession] = await tx.query<{ external_session_ref: string | null }>(
+          'SELECT external_session_ref FROM code_sessions WHERE id = $1', [run.child_session_id]
+        );
+        if (childSession?.external_session_ref) return { action: 'defer' as const };
+      }
+      if (!['running', 'waiting_approval', 'waiting_question'].includes(current.status) ||
+          PENDING_SUBAGENT_STOPS.includes(current.error_reason ?? '')) {
+        return { action: 'already' as const };
+      }
       const reason = '接收对账已到期，子任务执行结果未知';
       const [changed] = await tx.query<SubagentRow>(`UPDATE code_subagent_runs SET status='interrupted_offline',
         error_reason=$2, ended_at=NOW(), updated_at=NOW()
         WHERE id=$1 AND status IN ('running','waiting_approval','waiting_question')
           AND NOT COALESCE(error_reason = ANY($3::text[]), FALSE) RETURNING *`, [run.id, reason, PENDING_SUBAGENT_STOPS]);
       if (changed) await this.appendParentNotice(changed, `子任务《${changed.title}》已中断：${reason}`, tx);
-      return changed;
+      return changed ? { action: 'settled' as const, run: changed } : { action: 'already' as const };
     }));
-    if (updated) this.broadcast(updated, updated.parent_session_id);
+    if (outcome.action === 'none' || outcome.action === 'defer') return;
+    if (outcome.action === 'settled') this.broadcast(outcome.run, outcome.run.parent_session_id);
     await this.maybeWakeParent(run.parent_session_id);
     this.trackTask(this.dispatchReadyChildren(run.parent_session_id)).catch((error: unknown) => {
       this.logger.warn({ errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) }, '子任务对账后补派失败');

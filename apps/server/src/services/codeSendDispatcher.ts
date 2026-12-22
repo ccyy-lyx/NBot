@@ -71,6 +71,16 @@ interface StaleSendingRow extends QueuedSendRow {
   lease_version: number | string;
 }
 
+/** 直发超期后的结算回调只在后台有界执行，避免拖住全局租约扫描。 */
+interface PendingDispatchInterrupt {
+  key: string;
+  sessionId: string;
+  clientMsgId: string;
+}
+
+const DEFAULT_INTERRUPT_CONCURRENCY = 2;
+const DEFAULT_INTERRUPT_QUEUE_LIMIT = 64;
+
 interface DispatcherLogger {
   warn(obj: Record<string, unknown>, message?: string): void;
   error(obj: Record<string, unknown>, message?: string): void;
@@ -107,6 +117,10 @@ export interface CodeSendDispatcherDeps {
   onQueueChanged?: (sessionId: string) => void;
   beforeSweep?: () => Promise<void>;
   onDispatchInterrupted?: (sessionId: string, clientMsgId: string) => Promise<void>;
+  /** 直发超期结算后台任务并发上限；默认 2，确保不会无界并发 */
+  interruptConcurrency?: number;
+  /** 直发超期结算待办队列上限；默认 64，超出时保留数据库封口证据等待定时对账补偿 */
+  interruptQueueLimit?: number;
   maintenance?: import('./backupRestoreMaintenance.js').BackupRestoreMaintenance;
 }
 
@@ -155,6 +169,15 @@ export class CodeSendDispatcher {
   private readonly onQueueChanged?: (sessionId: string) => void;
   private readonly beforeSweep?: () => Promise<void>;
   private readonly onDispatchInterrupted?: CodeSendDispatcherDeps['onDispatchInterrupted'];
+  private readonly interruptConcurrency: number;
+  private readonly interruptQueueLimit: number;
+  /** 直发超期结算的后台待办队列：登记即返回，FIFO 有界执行 */
+  private readonly interruptQueue: PendingDispatchInterrupt[] = [];
+  /** 去重键同时覆盖排队中与在途任务，避免同一超期消息重复登记 */
+  private readonly interruptKeys = new Set<string>();
+  private readonly interruptTasks = new Set<Promise<void>>();
+  private interruptRunning = 0;
+  private stopped = false;
   private readonly chains = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private reconciling = false;
@@ -177,6 +200,8 @@ export class CodeSendDispatcher {
     this.onQueueChanged = deps.onQueueChanged;
     this.beforeSweep = deps.beforeSweep;
     this.onDispatchInterrupted = deps.onDispatchInterrupted;
+    this.interruptConcurrency = Math.max(1, Math.floor(deps.interruptConcurrency ?? DEFAULT_INTERRUPT_CONCURRENCY));
+    this.interruptQueueLimit = Math.max(1, Math.floor(deps.interruptQueueLimit ?? DEFAULT_INTERRUPT_QUEUE_LIMIT));
   }
 
   /** 恢复预检通过后暂停队列派发与租约对账，等待在途串行链全部收尾。 */
@@ -195,9 +220,29 @@ export class CodeSendDispatcher {
 
   private async waitForIdle(): Promise<void> {
     for (;;) {
-      const pending = [...this.chains.values()];
+      const pending = [...this.chains.values(), ...this.interruptTasks];
       if (this.reconcilePromise) pending.push(this.reconcilePromise.then(() => undefined));
-      if (!pending.length) return;
+      if (!pending.length) {
+        if (this.interruptRunning === 0 && this.interruptQueue.length === 0) return;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        continue;
+      }
+      await Promise.allSettled(pending);
+    }
+  }
+
+  /**
+   * 等待已登记的直发超期结算任务全部收尾（排队与在途）。
+   * 任务内部已记录失败日志，不会向外抛出；供维护排空、关闭前验证与补偿测试使用。
+   */
+  async drainPendingSettlements(): Promise<void> {
+    for (;;) {
+      const pending = [...this.interruptTasks];
+      if (!pending.length) {
+        if (this.interruptRunning === 0 && this.interruptQueue.length === 0) return;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        continue;
+      }
       await Promise.allSettled(pending);
     }
   }
@@ -351,6 +396,7 @@ export class CodeSendDispatcher {
 
   start(): void {
     if (this.timer) return;
+    this.stopped = false;
     void this.reconcileSweep().catch((err) => {
       this.logger.warn(
         { err: err instanceof Error ? err.message : String(err) },
@@ -368,10 +414,72 @@ export class CodeSendDispatcher {
     (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
+  /**
+   * 停止定时对账。关闭时安全中止尚未开始的直发超期结算并记录数量；
+   * 已开始的任务自行收尾且错误照常记日志，数据库中的超期封口证据保留给下次启动对账补偿。
+   */
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    this.stopped = true;
+    if (this.interruptQueue.length > 0) {
+      const dropped = this.interruptQueue.splice(0, this.interruptQueue.length);
+      for (const item of dropped) this.interruptKeys.delete(item.key);
+      this.logger.warn(
+        { dropped: dropped.length },
+        '关闭时中止未开始的直发超期结算，保留数据库证据等待下次启动对账'
+      );
+    }
+  }
+
+  /**
+   * 直发预占超期后的结算回调只登记有界、去重的后台任务并立即返回，
+   * 绝不阻塞全局租约扫描去等待父会话锁或慢 Git 准备；失败时数据库超期封口证据仍在，
+   * 由子任务编排的定时对账补偿重试。
+   */
+  private enqueueDispatchInterrupted(sessionId: string, clientMsgId: string): void {
+    if (!this.onDispatchInterrupted || this.stopped) return;
+    const key = `${sessionId}\u0000${clientMsgId}`;
+    if (this.interruptKeys.has(key)) return;
+    if (this.interruptQueue.length >= this.interruptQueueLimit) {
+      this.logger.warn(
+        { sessionId },
+        '直发超期结算队列已满，保留数据库证据等待定时对账补偿'
+      );
+      return;
+    }
+    this.interruptKeys.add(key);
+    this.interruptQueue.push({ key, sessionId, clientMsgId });
+    this.pumpInterruptQueue();
+  }
+
+  private pumpInterruptQueue(): void {
+    while (!this.stopped && this.interruptRunning < this.interruptConcurrency && this.interruptQueue.length > 0) {
+      const item = this.interruptQueue.shift()!;
+      this.interruptRunning += 1;
+      const task = Promise.resolve().then(async () => {
+        try {
+          await this.onDispatchInterrupted?.(item.sessionId, item.clientMsgId);
+        } catch (error) {
+          this.logger.warn(
+            {
+              sessionId: item.sessionId,
+              errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+            },
+            '直发超期结算失败，保留数据库证据等待定时对账补偿'
+          );
+        } finally {
+          this.interruptRunning -= 1;
+          this.interruptKeys.delete(item.key);
+          this.pumpInterruptQueue();
+        }
+      });
+      this.interruptTasks.add(task);
+      void task.finally(() => {
+        this.interruptTasks.delete(task);
+      });
     }
   }
 
@@ -976,7 +1084,8 @@ export class CodeSendDispatcher {
           });
         }
         this.clientHub.broadcastToRole('owner', 'code.session.status', { sessionId, status: 'interrupted_offline' });
-        await this.onDispatchInterrupted?.(sessionId, item.client_msg_id);
+        // 只登记后台结算并立即返回，避免等待父会话锁/慢 Git 准备拖住全局租约扫描。
+        this.enqueueDispatchInterrupted(sessionId, item.client_msg_id);
       });
     }
   }

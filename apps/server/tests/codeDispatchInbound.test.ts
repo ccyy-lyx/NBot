@@ -419,8 +419,11 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
       await vi.waitFor(() => expect(h.frames.filter((f) => f.type === 'code.queue_receipt_probe' && f.payload?.sessionId === child.childSessionId)).toHaveLength(1));
       expect((await orchestrator.listSubagents(parent))[0].status).toBe('running');
       if (scenario === 'restart') {
+        // 扫描只登记后台结算；回调失败（模拟封口后 Hub 退出）不拖垮扫描，数据库封口证据保留给定时对账补偿。
         const disconnect = vi.spyOn(orchestrator, 'onSessionDispatchInterrupted').mockRejectedValueOnce(new Error('fixture: Hub exited after sealing input'));
-        await expect(h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000)).rejects.toThrow(/Hub exited/);
+        await h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000);
+        await h.bundle.codeSendDispatcher.drainPendingSettlements();
+        expect(disconnect).toHaveBeenCalledTimes(1);
         disconnect.mockRestore();
         expect((await orchestrator.listSubagents(parent)).find(({ id }) => id === child.run.id)?.status).toBe('running');
         // 迟到的离线钩子和通用超时扫描都必须把已封口的输入交给精确对账。
@@ -441,12 +444,15 @@ describe('Code 派发入站所有权（真实 WebSocket）', () => {
             return tx.query(sql, args);
           },
         })));
-        await expect(h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000)).rejects.toThrow(/parent notice insert failed/);
+        await h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000);
+        await h.bundle.codeSendDispatcher.drainPendingSettlements();
+        expect(failed).toBe(true);
         spy.mockRestore();
         expect((await orchestrator.listSubagents(parent)).find(({ id }) => id === child.run.id)?.status).toBe('running');
         await Promise.all([orchestrator.reconcileDispatches(), orchestrator.reconcileDispatches()]);
       } else {
         await h.bundle.codeSendDispatcher.reconcileSweep(now + 190_000);
+        await h.bundle.codeSendDispatcher.drainPendingSettlements();
       }
       expect((await orchestrator.listSubagents(parent)).find(({ id }) => id === child.run.id))
         .toMatchObject({ status: 'interrupted_offline', awaited: true });
