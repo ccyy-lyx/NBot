@@ -10,6 +10,7 @@ import {
   createPublicKey,
   randomBytes,
   randomUUID,
+  timingSafeEqual,
   verify as verifySignature,
   type KeyObject,
 } from 'node:crypto';
@@ -17,6 +18,11 @@ import { z } from 'zod';
 import { ErrorCode } from '@nbot/shared';
 import { isUniqueViolationError, type DbContext, type DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
+import { computePermissionGeneration } from './codeAttentionProtocol.js';
+import {
+  WorkerDeviceConnections,
+  type WorkerDeviceTicketRecord,
+} from './workerDeviceConnections.js';
 
 /** 与 packages/shared/src/workerDevices.ts 保持同值的协议常量（服务端以本文件为运行事实源） */
 export const WORKER_DEVICE_PROTOCOL_VERSION = 1;
@@ -39,6 +45,10 @@ export const WORKER_DEVICE_PAIRING_ERRORS = {
   PAIRING_PROOF_INVALID: 'PAIRING_PROOF_INVALID',
   PAIRING_REVISION_CONFLICT: 'PAIRING_REVISION_CONFLICT',
   PAIRING_SESSION_FORBIDDEN: 'PAIRING_SESSION_FORBIDDEN',
+  /** 取票凭证与当前绑定摘要不符 */
+  WORKER_DEVICE_CREDENTIAL_INVALID: 'WORKER_DEVICE_CREDENTIAL_INVALID',
+  /** 设备绑定已撤销、脱节或节点被删除 */
+  WORKER_DEVICE_REVOKED: 'WORKER_DEVICE_REVOKED',
 } as const;
 
 export type WorkerDevicePhase = 'pending' | 'active' | 'revoked';
@@ -203,6 +213,15 @@ export const WorkerDeviceIssueInputSchema = z
   });
 export type WorkerDeviceIssueInput = z.infer<typeof WorkerDeviceIssueInputSchema>;
 
+/** POST /:installId/ticket 的 Proof 入参：当前版本与设备明文凭证（仅壳提交，响应不回显） */
+export const WorkerDeviceTicketProofInputSchema = z
+  .object({
+    expectedRevision: z.number().int().positive(),
+    credential: z.string().regex(BASE64URL_32_PATTERN, '设备凭证必须是 32 字节值的 base64url 编码'),
+  })
+  .strict();
+export type WorkerDeviceTicketProofInput = z.infer<typeof WorkerDeviceTicketProofInputSchema>;
+
 export interface WorkerDeviceStatus {
   installId: string;
   workerNodeId: string | null;
@@ -282,6 +301,8 @@ export interface WorkerDeviceActor {
   ownerId: string;
   sid: string;
   dataEpoch: string;
+  /** 签发时实时权限代；取票前需在同一数据库事务内再次核对 */
+  permissionGeneration?: string | null;
 }
 
 type SigningParams =
@@ -524,6 +545,8 @@ interface BindingRow extends Record<string, unknown> {
   hash_hex: string | null;
   attempt_id: string;
   changed_at: Date | string;
+  /** 列表/详情查询时附带的节点历史最后见到时刻；仅离线展示，不代表在线 */
+  node_last_seen_at?: Date | string | null;
 }
 
 interface ChallengeRow extends Record<string, unknown> {
@@ -653,14 +676,18 @@ function rebuildSigningBytes(row: ChallengeRow, context: SigningContext): Buffer
 }
 
 export class WorkerDevicePairingService {
-  constructor(private readonly db: DbContext) {}
+  constructor(
+    private readonly db: DbContext,
+    private readonly connections: WorkerDeviceConnections = new WorkerDeviceConnections()
+  ) {}
 
   /** 列出当前主人的全部设备记录（含 pending 与 revoked 墓碑），绝不含凭证或摘要 */
   async listDevices(actor: WorkerDeviceActor): Promise<WorkerDeviceStatus[]> {
     assertActor(actor);
     const rows = await this.db.query<BindingRow>(
-      `SELECT ${BINDING_COLUMNS}
+      `SELECT ${BINDING_COLUMNS}, n.last_seen_at AS node_last_seen_at
          FROM worker_device_bindings b
+         LEFT JOIN worker_nodes n ON n.id = b.node_id
         WHERE b.owner_id = $1::uuid
         ORDER BY b.changed_at DESC, b.install_id ASC`,
       [actor.ownerId]
@@ -675,8 +702,9 @@ export class WorkerDevicePairingService {
   ): Promise<WorkerDeviceStatus | null> {
     assertActor(actor);
     const rows = await this.db.query<BindingRow>(
-      `SELECT ${BINDING_COLUMNS}
+      `SELECT ${BINDING_COLUMNS}, n.last_seen_at AS node_last_seen_at
          FROM worker_device_bindings b
+         LEFT JOIN worker_nodes n ON n.id = b.node_id
         WHERE b.owner_id = $1::uuid AND b.install_id = $2::uuid`,
       [actor.ownerId, installId]
     );
@@ -684,16 +712,180 @@ export class WorkerDevicePairingService {
   }
 
   private toDeviceStatus(row: BindingRow): WorkerDeviceStatus {
-    // S1 只落绑定与挑战；连接在线与最后见到时间由 S2 的活连接映射补充，历史心跳不代替在线。
+    // 在线只认本进程内存中的当前活连接，并要求绑定未撤销且连接代/版本与绑定行一致；
+    // 断线后仅用节点历史最后见到时刻解释 lastSeenAt，绝不据历史 DB 心跳补在线。
+    const live = this.connections.getLiveConnection(row.install_id);
+    const online = Boolean(
+      live &&
+        row.phase === 'active' &&
+        row.node_id !== null &&
+        live.nodeId === row.node_id &&
+        live.revision === row.revision &&
+        live.ownerId === row.owner_id
+    );
     return {
       installId: row.install_id,
       workerNodeId: row.node_id,
       hostname: row.hostname,
       phase: row.phase,
       revision: row.revision,
-      online: false,
-      connectionId: null,
-      lastSeenAt: null,
+      online,
+      connectionId: online && live ? live.connectionId : null,
+      lastSeenAt: online && live
+        ? new Date(live.lastSeenAtMs).toISOString()
+        : row.node_last_seen_at
+          ? toIso(row.node_last_seen_at)
+          : null,
+    };
+  }
+
+  /**
+   * POST /:installId/ticket：同一 DB 事务核对主人桌面会话、数据代、权限代、绑定版本与凭证摘要；
+   * 首次成功将 pending 激活为 active（不写 bound_at）；提交后仅在当前 Hub 内存登记 60 秒一次性短票摘要。
+   */
+  async issueTicket(
+    actor: WorkerDeviceActor,
+    installId: string,
+    input: WorkerDeviceTicketProofInput
+  ): Promise<{ ticket: string; expiresAt: string; connectionId: string }> {
+    assertActor(actor);
+    const proof = WorkerDeviceTicketProofInputSchema.parse(input);
+    const expectedHash = sha256Bytes(proof.credential);
+    const issued = await this.db.withTransaction(async (tx) => {
+      // 会话、账号、数据代、权限代与绑定行都在同一事务内复核，避免鉴权后到取票间的状态变化被沿用。
+      const [sessionRow] = await tx.query<{
+        device_type: string;
+        revoked_at: Date | string | null;
+        session_epoch: string | null;
+        status: string;
+        role: string;
+        token_version: number;
+        permission_base: string;
+      }>(
+        `SELECT s.device_type, s.revoked_at, s.data_epoch::text AS session_epoch,
+                u.status, u.role, u.token_version, ps.generation::text AS permission_base
+           FROM user_sessions s
+           JOIN users u ON u.id = s.user_id
+           CROSS JOIN code_attention_permission_state ps
+          WHERE s.id = $1::uuid AND s.user_id = $2::uuid AND ps.singleton = TRUE`,
+        [actor.sid, actor.ownerId]
+      );
+      const [epochRow] = await tx.query<{ data_epoch: string }>(
+        `SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton`
+      );
+      const permissionGeneration = sessionRow
+        ? computePermissionGeneration(sessionRow.permission_base, Number(sessionRow.token_version))
+        : null;
+      if (
+        !sessionRow ||
+        sessionRow.device_type !== 'desktop' ||
+        sessionRow.revoked_at !== null ||
+        sessionRow.status !== 'active' ||
+        sessionRow.role !== 'owner' ||
+        !epochRow ||
+        sessionRow.session_epoch !== epochRow.data_epoch ||
+        epochRow.data_epoch !== actor.dataEpoch ||
+        !permissionGeneration ||
+        !actor.permissionGeneration ||
+        permissionGeneration !== actor.permissionGeneration
+      ) {
+        throw pairingError(
+          401,
+          WORKER_DEVICE_PAIRING_ERRORS.PAIRING_SESSION_FORBIDDEN,
+          'Desktop owner session changed or is stale before issuing worker ticket',
+          '登录状态已变化，请重新验证身份后再试'
+        );
+      }
+
+      const [binding] = await tx.query<BindingRow>(
+        `SELECT ${BINDING_COLUMNS}
+           FROM worker_device_bindings b
+          WHERE b.install_id = $1::uuid AND b.owner_id = $2::uuid
+          FOR UPDATE`,
+        [installId, actor.ownerId]
+      );
+      if (!binding) throw notFoundError();
+      if (binding.phase === 'revoked' || (binding.bound_at !== null && binding.node_id === null)) {
+        throw pairingError(
+          403,
+          WORKER_DEVICE_PAIRING_ERRORS.WORKER_DEVICE_REVOKED,
+          'Worker device binding is revoked or detached',
+          '这台电脑已停用或需要主人重新配对'
+        );
+      }
+      if (binding.revision !== proof.expectedRevision) {
+        throw conflictError(
+          WORKER_DEVICE_PAIRING_ERRORS.PAIRING_REVISION_CONFLICT,
+          `Binding revision mismatch: expected ${binding.revision}, got ${proof.expectedRevision}`,
+          '设备状态已变化，请刷新当前版本后重试'
+        );
+      }
+      if (!binding.hash_hex) {
+        throw pairingError(
+          403,
+          WORKER_DEVICE_PAIRING_ERRORS.WORKER_DEVICE_CREDENTIAL_INVALID,
+          'Worker device has no active credential hash',
+          '设备凭证已失效，请重新配对'
+        );
+      }
+      const storedHash = Buffer.from(binding.hash_hex, 'hex');
+      if (storedHash.length !== expectedHash.length || !timingSafeEqual(storedHash, expectedHash)) {
+        throw pairingError(
+          403,
+          WORKER_DEVICE_PAIRING_ERRORS.WORKER_DEVICE_CREDENTIAL_INVALID,
+          'Worker device credential does not match the current binding',
+          '设备凭证校验未通过，无法为这台电脑取票'
+        );
+      }
+      if (binding.phase === 'pending') {
+        const activated = await tx.query<{ install_id: string }>(
+          `UPDATE worker_device_bindings b
+              SET phase = 'active'
+            WHERE b.install_id = $1::uuid
+              AND b.revision = $2
+              AND b.phase = 'pending'
+            RETURNING b.install_id::text AS install_id`,
+          [installId, binding.revision]
+        );
+        if (!activated[0]) {
+          throw conflictError(
+            WORKER_DEVICE_PAIRING_ERRORS.PAIRING_REVISION_CONFLICT,
+            'Worker device binding changed while activating',
+            '设备状态已变化，请刷新当前版本后重试'
+          );
+        }
+      }
+      const ticketRecord: Omit<
+        WorkerDeviceTicketRecord,
+        'ticketDigest' | 'sequence' | 'issuedAtMs' | 'expiresAtMs'
+      > = {
+        ownerId: actor.ownerId,
+        sid: actor.sid,
+        dataEpoch: actor.dataEpoch,
+        permissionGeneration,
+        installId: binding.install_id,
+        revision: binding.revision,
+        connectionId: randomUUID(),
+        nodeId: binding.node_id,
+      };
+      return { ticketRecord, connectionId: ticketRecord.connectionId };
+    });
+
+    // 事务提交后才登记内存票；明文票只出现在本次响应中，不落库、不写日志。
+    const issuedTicket = this.connections.issueTicket({
+      ownerId: issued.ticketRecord.ownerId,
+      sid: issued.ticketRecord.sid,
+      dataEpoch: issued.ticketRecord.dataEpoch,
+      permissionGeneration: issued.ticketRecord.permissionGeneration,
+      installId: issued.ticketRecord.installId,
+      revision: issued.ticketRecord.revision,
+      connectionId: issued.connectionId,
+      nodeId: issued.ticketRecord.nodeId,
+    });
+    return {
+      ticket: issuedTicket.ticket,
+      expiresAt: issuedTicket.expiresAt,
+      connectionId: issuedTicket.connectionId,
     };
   }
 

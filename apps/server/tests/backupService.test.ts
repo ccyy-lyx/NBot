@@ -1129,11 +1129,11 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         const archive = await exportArchive(db, url);
 
         // 同一数据库升级到 0057 并写入“现库新数据”和一份临时草稿（允许同批应用后续合法迁移）。
-        expect((await db.runMigrations()).slice(-8)).toEqual([
+        expect((await db.runMigrations()).slice(-9)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
           '0053_backup_restore_request_identity.sql', '0054_code_attention_groups.sql',
           '0055_code_attention_order_epoch.sql', '0056_code_attention_visits.sql',
-          '0057_code_attention_compat.sql',
+          '0057_code_attention_compat.sql', '0058_worker_device_bindings.sql',
         ]);
         await db.query(`INSERT INTO chat_messages (conversation_id, sender_type, content)
           VALUES ($1, 'user', 'current-only-0052')`, [ids.conversationId]);
@@ -1171,11 +1171,11 @@ describe('B3 原生归档恢复兼容与失败回滚（隔离 PostgreSQL 16.13�
         expect(await db.query(`SELECT count(*)::int AS count FROM code_attention_meta`)).toEqual([{ count: 1 }]);
         const migrations = await db.query<{ filename: string }>(
           'SELECT filename FROM _nbot_migrations ORDER BY filename');
-        expect(migrations.slice(-8).map((row) => row.filename)).toEqual([
+        expect(migrations.slice(-9).map((row) => row.filename)).toEqual([
           '0050_chat_pdf_drafts.sql', '0051_code_attention.sql', '0052_code_context_cache.sql',
           '0053_backup_restore_request_identity.sql', '0054_code_attention_groups.sql',
           '0055_code_attention_order_epoch.sql', '0056_code_attention_visits.sql',
-          '0057_code_attention_compat.sql',
+          '0057_code_attention_compat.sql', '0058_worker_device_bindings.sql',
         ]);
         expect(await db.runMigrations()).toEqual([]);
       } finally {

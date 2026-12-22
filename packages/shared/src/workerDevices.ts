@@ -26,6 +26,15 @@ export const WORKER_DEVICE_CREDENTIAL_HASH_ALGORITHM =
   'sha256(utf8(base64url-credential))' as const;
 /** 主机名仅作显示描述，去除控制字符后长度上限 */
 export const WORKER_DEVICE_HOSTNAME_MAX = 128;
+/** 一次性连接票有效期（秒）；仅存当前 Hub 进程内存摘要，过期或消费即失效 */
+export const WORKER_DEVICE_TICKET_TTL_SECONDS = 60;
+/** 桌面设备一次性连接票专用请求头；禁止放入 URL、握手正文或与 CLI 令牌混用 */
+export const WORKER_DEVICE_TICKET_HEADER = 'x-worker-device-ticket';
+/** 连接票随机字节数（base64url 编码后 43 字符） */
+export const WORKER_DEVICE_TICKET_BYTES = 32;
+const TICKET_BASE64URL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const INSTALL_ID_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** 设备绑定阶段：pending 已签发未确认落盘、active 已确认、revoked 已撤销墓碑 */
 export const WORKER_DEVICE_PHASES = ['pending', 'active', 'revoked'] as const;
@@ -53,6 +62,24 @@ export const WORKER_DEVICE_ERROR_CODES = {
   PAIRING_REVISION_CONFLICT: 'PAIRING_REVISION_CONFLICT',
   /** 非桌面登录会话（网页、手机或缺少 sid）不能签发与取票 */
   PAIRING_SESSION_FORBIDDEN: 'PAIRING_SESSION_FORBIDDEN',
+  /** 连接票不存在、格式非法、已消费或被更新的授权序列取代 */
+  WORKER_DEVICE_TICKET_INVALID: 'WORKER_DEVICE_TICKET_INVALID',
+  /** 连接票超过 60 秒有效期 */
+  WORKER_DEVICE_TICKET_EXPIRED: 'WORKER_DEVICE_TICKET_EXPIRED',
+  /** 连接票不是该安装最近一次授权的连接序列 */
+  WORKER_DEVICE_TICKET_STALE: 'WORKER_DEVICE_TICKET_STALE',
+  /** 连接票与 CLI 长期令牌混用或重复出现在多个位置 */
+  WORKER_DEVICE_TICKET_MIXED: 'WORKER_DEVICE_TICKET_MIXED',
+  /** 取票凭证与当前绑定摘要不符 */
+  WORKER_DEVICE_CREDENTIAL_INVALID: 'WORKER_DEVICE_CREDENTIAL_INVALID',
+  /** 设备绑定已撤销、脱节或不存在可恢复节点 */
+  WORKER_DEVICE_REVOKED: 'WORKER_DEVICE_REVOKED',
+  /** 首次绑定节点与 CLI 已占节点或匿名历史节点冲突，禁止认领 */
+  WORKER_DEVICE_NODE_CONFLICT: 'WORKER_DEVICE_NODE_CONFLICT',
+  /** CLI Worker 试图使用设备保留安装号或已绑定节点 */
+  WORKER_DEVICE_INSTALL_RESERVED: 'WORKER_DEVICE_INSTALL_RESERVED',
+  /** 握手前复验时账号、桌面会话、数据代或权限代已变化 */
+  WORKER_DEVICE_SESSION_INVALID: 'WORKER_DEVICE_SESSION_INVALID',
 } as const;
 export type WorkerDeviceErrorCode =
   (typeof WORKER_DEVICE_ERROR_CODES)[keyof typeof WORKER_DEVICE_ERROR_CODES];
@@ -455,3 +482,51 @@ export interface WorkerDeviceAlreadyIssuedError {
   revision: number;
   phase: WorkerDevicePhase;
 }
+
+/** 规范化安装标识：UUID 统一小写；兼容旧 CLI 的非 UUID 安装号按历史规则裁剪至 64 字符 */
+export function normalizeWorkerDeviceInstallId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return INSTALL_ID_UUID_PATTERN.test(trimmed) ? trimmed.toLowerCase() : trimmed.slice(0, 64);
+}
+
+/** 是否为规范 UUID 形态的安装标识 */
+export function isWorkerDeviceInstallUuid(value: string): boolean {
+  return INSTALL_ID_UUID_PATTERN.test(value);
+}
+
+/** 连接票值：32 字节系统安全随机值的 base64url 编码，只允许出现在专用请求头 */
+export const WorkerDeviceTicketTokenSchema = z
+  .string()
+  .regex(TICKET_BASE64URL_PATTERN, '连接票必须是 32 字节值的 base64url 编码');
+
+/** POST /:installId/ticket 的 Proof 入参：当前版本与设备明文凭证（仅壳提交） */
+export const WorkerDeviceTicketReqSchema = z
+  .object({
+    expectedRevision: z.number().int().positive(),
+    credential: WorkerDeviceCredentialSchema,
+  })
+  .strict();
+export type WorkerDeviceTicketReq = z.infer<typeof WorkerDeviceTicketReqSchema>;
+
+/** 取票成功响应：一次性连接票、60 秒有效 UTC 时间与随机连接标识 */
+export const WorkerDeviceTicketRespSchema = z
+  .object({
+    ticket: WorkerDeviceTicketTokenSchema,
+    expiresAt: z.string().datetime({ offset: true }),
+    connectionId: z.string().uuid(),
+  })
+  .strict();
+export type WorkerDeviceTicketResp = z.infer<typeof WorkerDeviceTicketRespSchema>;
+
+/** 设备注册完成后 Hub 回给同一 socket 的 worker.registered 负载 */
+export const WorkerDeviceRegisteredSchema = z
+  .object({
+    installId: z.string().uuid(),
+    workerNodeId: z.string().uuid(),
+    revision: z.number().int().positive(),
+    connectionId: z.string().uuid(),
+  })
+  .strict();
+export type WorkerDeviceRegistered = z.infer<typeof WorkerDeviceRegisteredSchema>;

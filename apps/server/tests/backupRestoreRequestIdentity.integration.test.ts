@@ -529,6 +529,7 @@ async function runLegacy0052PdfDraftUpgradeScenario(databaseUrl: string, label: 
       '0055_code_attention_order_epoch.sql',
       '0056_code_attention_visits.sql',
       '0057_code_attention_compat.sql',
+      '0058_worker_device_bindings.sql',
     ]);
     expect(await db.runMigrations()).toEqual([]);
     const upgraded = await db.query<{
@@ -1106,6 +1107,7 @@ describe('S11A 恢复请求身份与精确查询', () => {
         expect(await singleDb.runMigrations()).toEqual([
           '0054_code_attention_groups.sql', '0055_code_attention_order_epoch.sql',
           '0056_code_attention_visits.sql', '0057_code_attention_compat.sql',
+          '0058_worker_device_bindings.sql',
         ]);
         expect(await singleDb.runMigrations()).toEqual([]);
         await assertAttentionGroupsSchema(singleDb);
@@ -1126,6 +1128,7 @@ describe('S11A 恢复请求身份与精确查询', () => {
         '0055_code_attention_order_epoch.sql',
         '0056_code_attention_visits.sql',
         '0057_code_attention_compat.sql',
+        '0058_worker_device_bindings.sql',
       ]);
       expect(await db.runMigrations()).toEqual([]);
       await assertMigrationSchema(db);
@@ -1820,6 +1823,7 @@ describe('S11A 恢复请求身份与精确查询', () => {
         expect(await singleDb.runMigrations()).toEqual([
           '0054_code_attention_groups.sql', '0055_code_attention_order_epoch.sql',
           '0056_code_attention_visits.sql', '0057_code_attention_compat.sql',
+          '0058_worker_device_bindings.sql',
         ]);
         expect(await singleDb.runMigrations()).toEqual([]);
         await assertAttentionGroupsSchema(singleDb);
@@ -1838,6 +1842,7 @@ describe('S11A 恢复请求身份与精确查询', () => {
         '0055_code_attention_order_epoch.sql',
         '0056_code_attention_visits.sql',
         '0057_code_attention_compat.sql',
+        '0058_worker_device_bindings.sql',
       ]);
       expect(await db.runMigrations()).toEqual([]);
       await assertMigrationSchema(db);

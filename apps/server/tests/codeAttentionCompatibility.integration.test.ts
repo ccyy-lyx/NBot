@@ -686,8 +686,8 @@ it('S21 0057 迁移：空库/0054/0055/0056 旧库升级与二次执行幂等，
       expect(oldApplied.at(-1)!.startsWith(base)).toBe(true);
       const applied = await db.runMigrations();
       expect(applied).toContain('0057_code_attention_compat.sql');
-      expect(applied[applied.length - 1]).toBe('0057_code_attention_compat.sql');
-      expect(applied.filter((file) => file >= '0057')).toEqual(['0057_code_attention_compat.sql']);
+      expect(applied[applied.length - 1]).toBe('0058_worker_device_bindings.sql');
+      expect(applied.filter((file) => file >= '0057')).toEqual(['0057_code_attention_compat.sql', '0058_worker_device_bindings.sql']);
       expect(await db.runMigrations()).toEqual([]);
       const table = await db.query<{ present: string | null }>(
         `SELECT to_regclass('public.code_attention_legacy_checkpoints')::text AS present`

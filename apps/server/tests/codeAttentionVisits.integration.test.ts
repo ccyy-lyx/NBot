@@ -1121,7 +1121,7 @@ it('0056 空库迁移、0054→0055 升级与二次迁移无变化，六张访�
     const oldApplied = await upgradedDb.runMigrations(oldMigrations);
     expect(oldApplied.at(-1)).toBe('0055_code_attention_order_epoch.sql');
     const applied = await upgradedDb.runMigrations();
-    expect(applied).toEqual(['0056_code_attention_visits.sql', '0057_code_attention_compat.sql']);
+    expect(applied).toEqual(['0056_code_attention_visits.sql', '0057_code_attention_compat.sql', '0058_worker_device_bindings.sql']);
     expect(await upgradedDb.runMigrations()).toEqual([]);
     const tables = await upgradedDb.query<{ tablename: string }>(
       `SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'code_attention_visit%' ORDER BY tablename`

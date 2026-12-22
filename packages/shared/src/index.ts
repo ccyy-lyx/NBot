@@ -15,3 +15,4 @@ export * from './codeAttentionProtocol.js';
 export * from './backup.js';
 export * from './search.js';
 export * from './schedule.js';
+export * from './workerDevices.js';

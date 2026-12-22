@@ -45,7 +45,8 @@ import { createDefaultWorkerRuntimes } from './runtime/defaultRegistry.js';
 import { refreshClaudeManifest } from './runtime/claudeManifest.js';
 import { ContextScanError, probeProjectPathHints, scanSessionContext, type ContextScanIo } from './runtime/contextFiles.js';
 import { CodeAgentIdSchema, CodeWorkflowModeSchema, CONTEXT_SCAN_LIMITS, ContextExclusionSnapshotSchema, ContextRevisionSchema,
-  ContextScopeKeySchema, UuidSchema, WorkflowSkillIdSchema, type WorkerRegisterPayload } from '@nbot/shared';
+  ContextScopeKeySchema, UuidSchema, WORKER_DEVICE_TICKET_HEADER, WorkerDeviceRegisteredSchema,
+  WorkflowSkillIdSchema, type WorkerDeviceRegistered, type WorkerRegisterPayload } from '@nbot/shared';
 import { resolveMcpServerUrls } from './runtime/mcpServers.js';
 import { ProcessRegistry } from './runtime/processRegistry.js';
 import {
@@ -115,12 +116,22 @@ import {
 
 export interface WorkerClientOptions {
   hubWsUrl: string;
-  workerToken: string;
+  /** CLI 模式长期令牌；与 deviceTicketProvider 互斥，设备模式绝不发送 */
+  workerToken?: string;
+  /**
+   * 桌面设备模式：每次建连向仍持有当前身份的壳请求一张一次性连接票。
+   * 票只经专用请求头发送，不进 URL/日志；重连必须重新申请新票，不得回退 CLI token。
+   */
+  deviceTicketProvider?: () => string | Promise<string>;
+  /** 收到 Hub 的 worker.registered 确认后回调（桌面壳据此更新本机在线状态） */
+  onDeviceRegistered?: (registration: WorkerDeviceRegistered) => void;
+  /** 已注册设备连接断开/被替换时回调，壳应立刻清除本机在线标志 */
+  onDeviceUnregistered?: () => void;
   nodeKey: string;
   authorizedDirs: string[];
   /** CLI 上显式配置，可用于聊天读取。不会授予 Code 执行权限。 */
   readOnlyDirs?: string[];
-  /** M1 S10：安装身份；缺省从 %NBOT_HOME%/install.json 读取或生成 */
+  /** M1 S10：安装身份；CLI 缺省从 %NBOT_HOME%/install.json 读取或生成，设备模式必须显式提供 */
   installId?: string;
   /** M1 S10：覆盖 NBOT_HOME（测试隔离用） */
   nbotHome?: string;
@@ -276,6 +287,16 @@ export class WorkerClient {
   private reconnectAttempt = 0;
   private stopped = false;
   private connected = false;
+  /** CLI 长期令牌或设备连接票模式二选一，构造后不可切换 */
+  private readonly workerToken: string;
+  private readonly deviceTicketProvider: (() => string | Promise<string>) | null;
+  /** 当前设备连接经 Hub 确认后的注册凭据；断线/被替换立即清空 */
+  private deviceRegistration: WorkerDeviceRegistered | null = null;
+  /** 设备模式下等待 worker.registered 的首次连接门；无效确认或提前关闭会拒绝 */
+  private readonly pendingDeviceReady = new Map<
+    WebSocket,
+    { resolve: () => void; reject: (error: Error) => void }
+  >();
   /** M1 S10：本安装持久身份，随 hello 上报给 Hub */
   private readonly installId: string;
   private readonly activeTurns = new Map<string, AbortController>();
@@ -341,6 +362,20 @@ export class WorkerClient {
   constructor(options: WorkerClientOptions) {
     this.options = options;
     this.contextScanConcurrency = Math.max(1, Math.floor(options.contextScanConcurrency ?? 2));
+    const ticketProvider =
+      typeof options.deviceTicketProvider === 'function' ? options.deviceTicketProvider : null;
+    const legacyToken = options.workerToken?.trim() ?? '';
+    if (ticketProvider && legacyToken) {
+      throw new Error('设备连接票模式不得同时提供 CLI 长期令牌');
+    }
+    if (!ticketProvider && !legacyToken) {
+      throw new Error('缺少 CLI Worker 认证令牌或设备连接票提供器');
+    }
+    if (ticketProvider && !options.installId?.trim()) {
+      throw new Error('设备连接票模式必须显式提供 installId');
+    }
+    this.deviceTicketProvider = ticketProvider;
+    this.workerToken = legacyToken;
     // 自动化测试默认使用独立临时 NBOT_HOME，避免并行用例共享进程注册表/安装身份。
     const isolatedTestHome =
       process.env.VITEST && !options.nbotHome && !process.env.NBOT_HOME
@@ -354,7 +389,9 @@ export class WorkerClient {
       process.env.NBOT_HOME ??
       isolatedTestHome ??
       path.join(os.homedir(), '.nbot');
-    this.installId = options.installId?.trim() || loadOrCreateInstallId(nbotHome);
+    this.installId = ticketProvider
+      ? options.installId!.trim()
+      : options.installId?.trim() || loadOrCreateInstallId(nbotHome);
     this.dispatchReceipts = new DispatchReceiptStore(nbotHome, this.installId);
     this.processRegistry = new ProcessRegistry({
       nbotHome,
@@ -659,6 +696,13 @@ export class WorkerClient {
   public async stop(): Promise<void> {
     this.stopped = true;
     this.connected = false;
+    const hadDeviceRegistration = this.deviceRegistration !== null;
+    this.deviceRegistration = null;
+    for (const [ws, pending] of this.pendingDeviceReady) {
+      this.pendingDeviceReady.delete(ws);
+      pending.reject(new Error('Worker 已停止，设备连接尚未完成注册'));
+    }
+    if (hadDeviceRegistration) this.options.onDeviceUnregistered?.();
     this.abortContextScans('shutdown');
     this.releaseReconnectAuthorization();
     if (this.heartbeatTimer) {
@@ -700,6 +744,90 @@ export class WorkerClient {
   }
   public getInstallId(): string {
     return this.installId;
+  }
+
+  /** 当前经 Hub 确认的设备注册凭据；断线、切代或收到无效确认后立即为 null */
+  public getDeviceRegistration(): WorkerDeviceRegistered | null {
+    return this.deviceRegistration;
+  }
+
+  public isDeviceRegistered(): boolean {
+    return this.deviceRegistration !== null && this.connected;
+  }
+
+  /** 设备注册确认：仅当确认属于当前连接且安装号一致时才认为就绪。 */
+  private handleWorkerRegistered(payload: Record<string, unknown> | undefined, socket?: WebSocket): void {
+    if (!this.deviceTicketProvider || !socket || this.ws !== socket) return;
+    const parsed = WorkerDeviceRegisteredSchema.safeParse(payload);
+    if (
+      !parsed.success ||
+      parsed.data.installId.toLowerCase() !== this.installId.toLowerCase()
+    ) {
+      this.failPendingDeviceReady(socket, new Error('Hub 注册确认无效或安装标识不匹配'));
+      // 无效确认不得继续视为已注册：立即清除并通知壳，再关闭该连接。
+      if (this.deviceRegistration !== null) {
+        this.deviceRegistration = null;
+        this.options.onDeviceUnregistered?.();
+      }
+      try {
+        socket.close(4002, 'Invalid device registration');
+      } catch {
+        // 忽略关闭失败
+      }
+      return;
+    }
+    const changed =
+      !this.deviceRegistration ||
+      this.deviceRegistration.connectionId !== parsed.data.connectionId ||
+      this.deviceRegistration.workerNodeId !== parsed.data.workerNodeId ||
+      this.deviceRegistration.revision !== parsed.data.revision;
+    if (changed) {
+      this.deviceRegistration = parsed.data;
+      this.options.onDeviceRegistered?.(parsed.data);
+    }
+    const pending = this.pendingDeviceReady.get(socket);
+    if (pending) {
+      this.pendingDeviceReady.delete(socket);
+      this.handleConnectionReady(socket);
+      pending.resolve();
+    } else {
+      this.handleConnectionReady(socket);
+    }
+  }
+
+  private failPendingDeviceReady(socket: WebSocket, error: Error): void {
+    const pending = this.pendingDeviceReady.get(socket);
+    if (!pending) return;
+    this.pendingDeviceReady.delete(socket);
+    pending.reject(error);
+  }
+
+  /** Hub 以 worker.error 拒绝握手时，把脱敏原因交给等待首连的调用方（不包含任何票）。 */
+  private handleWorkerErrorFrame(
+    payload: Record<string, unknown> | undefined,
+    socket?: WebSocket
+  ): void {
+    if (!this.deviceTicketProvider || !socket) return;
+    const code = typeof payload?.code === 'string' ? payload.code : 'WORKER_ERROR';
+    const message = typeof payload?.message === 'string' ? payload.message : '';
+    this.failPendingDeviceReady(
+      socket,
+      new Error(`Hub 拒绝设备连接（${code}）${message ? `：${message}` : ''}`)
+    );
+  }
+
+  /** 连接就绪后统一启动心跳、重报活动快照并补发缓冲帧。 */
+  private handleConnectionReady(ws: WebSocket): void {
+    if (this.ws !== ws || this.stopped) return;
+    this.startHeartbeat();
+    this.reportAgentSnapshot();
+    const bufferedDeliveryKeys = new Set(
+      this.replayBuffer
+        .map((frame) => this.persistentKey(frame))
+        .filter((key): key is string => Boolean(key))
+    );
+    this.flushReplayBuffer();
+    void this.resendStoredContextDeliveries(bufferedDeliveryKeys).catch(() => undefined);
   }
 
   /** R6/R8-ENG-6：隔离目录路径统一规范化（解析别名/短路径并按 Windows 大小写不敏感比对） */
@@ -967,18 +1095,28 @@ export class WorkerClient {
     this.agentTurnQueues.clear();
   }
 
-  private connectOnce(awaitFirstOpen: boolean): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      if (this.stopped) {
-        resolve();
+  private async connectOnce(awaitFirstOpen: boolean): Promise<void> {
+    if (this.stopped) return;
+    let ticket: string | null = null;
+    if (this.deviceTicketProvider) {
+      try {
+        const raw = await this.deviceTicketProvider();
+        ticket = typeof raw === 'string' ? raw.trim() : '';
+        if (!ticket) throw new Error('设备连接票为空');
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        if (awaitFirstOpen) throw failure;
+        this.scheduleReconnect();
         return;
       }
+      if (this.stopped) return;
+    }
+    const headers: Record<string, string> = this.deviceTicketProvider
+      ? { [WORKER_DEVICE_TICKET_HEADER]: ticket! }
+      : { 'x-worker-token': this.workerToken };
+    await new Promise<void>((resolve, reject) => {
       let settled = false;
-      const ws = new WebSocket(this.options.hubWsUrl, {
-        headers: {
-          'x-worker-token': this.options.workerToken,
-        },
-      });
+      const ws = new WebSocket(this.options.hubWsUrl, { headers });
       this.ws = ws;
 
       ws.once('open', () => {
@@ -993,34 +1131,50 @@ export class WorkerClient {
           this.sessionManager.reopen();
         }
 
-        this.sendRaw({
-          type: 'worker.hello',
-          payload: {
-            token: this.options.workerToken,
-            nodeKey: this.options.nodeKey,
-            installId: this.installId,
-            contextProtocol: 1,
-            dispatchProtocol: 1,
-            authorizationSync: 3,
-            receiptStoreId: this.dispatchReceipts.id,
-            hostname: os.hostname(),
-            platform: process.platform,
-            agents: this.lastAgentsStatus ?? {},
-            authorizedDirs: this.pathGuard.getAuthorizedDirs(),
-            blockedSessions: [...this.blockedSessions],
-          } satisfies WorkerRegisterPayload,
-        });
-
-        this.startHeartbeat();
-        this.reportAgentSnapshot();
-        const bufferedDeliveryKeys = new Set(
-          this.replayBuffer.map((frame) => this.persistentKey(frame)).filter((key): key is string => Boolean(key))
-        );
-        this.flushReplayBuffer();
-        void this.resendStoredContextDeliveries(bufferedDeliveryKeys).catch(() => undefined);
-        if (awaitFirstOpen && !settled) {
-          settled = true;
-          resolve();
+        const helloPayload: WorkerRegisterPayload = {
+          nodeKey: this.options.nodeKey,
+          installId: this.installId,
+          contextProtocol: 1,
+          dispatchProtocol: 1,
+          authorizationSync: 3,
+          receiptStoreId: this.dispatchReceipts.id,
+          hostname: os.hostname(),
+          platform: process.platform,
+          agents: this.lastAgentsStatus ?? {},
+          authorizedDirs: this.pathGuard.getAuthorizedDirs(),
+          blockedSessions: [...this.blockedSessions],
+        };
+        if (this.deviceTicketProvider) {
+          // 设备模式：票只在专用 header 发送，等待 Hub 回 worker.registered 后才算就绪。
+          if (awaitFirstOpen && !settled) {
+            this.pendingDeviceReady.set(ws, {
+              resolve: () => {
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              },
+              reject: (error) => {
+                if (!settled) {
+                  settled = true;
+                  reject(error);
+                }
+              },
+            });
+          } else if (!settled) {
+            settled = true;
+            resolve();
+          }
+        } else {
+          helloPayload.token = this.workerToken;
+        }
+        this.sendRaw({ type: 'worker.hello', payload: helloPayload });
+        if (!this.deviceTicketProvider) {
+          this.handleConnectionReady(ws);
+          if (awaitFirstOpen && !settled) {
+            settled = true;
+            resolve();
+          }
         }
       });
 
@@ -1043,9 +1197,23 @@ export class WorkerClient {
         }
       });
 
-      ws.once('close', () => {
+      ws.once('close', (code, reason) => {
         if (this.ws !== ws) return;
         this.connected = false;
+        // 注册确认前关闭：拒绝首连等待并清掉该 socket 的待确认项。
+        this.failPendingDeviceReady(
+          ws,
+          new Error(`设备连接在注册前关闭（${code} ${reason.toString()}）`)
+        );
+        if (awaitFirstOpen && !settled) {
+          settled = true;
+          reject(new Error(`连接在建立前关闭（${code} ${reason.toString()}）`));
+        }
+        if (this.deviceTicketProvider) {
+          const hadRegistration = this.deviceRegistration !== null;
+          this.deviceRegistration = null;
+          if (hadRegistration) this.options.onDeviceUnregistered?.();
+        }
         this.abortContextScans('disconnect');
         if (this.heartbeatTimer) {
           clearInterval(this.heartbeatTimer);
@@ -1806,6 +1974,14 @@ export class WorkerClient {
 
   private async handleHubMessage(msg: HubIncomingMessage, socket?: WebSocket): Promise<void> {
     const payload = msg.payload;
+    if (msg.type === 'worker.registered') {
+      this.handleWorkerRegistered(payload, socket);
+      return;
+    }
+    if (msg.type === 'worker.error') {
+      this.handleWorkerErrorFrame(payload, socket);
+      return;
+    }
     if (payload && msg.type === 'code.stream_ack') {
       this.ackStream(payload);
       return;

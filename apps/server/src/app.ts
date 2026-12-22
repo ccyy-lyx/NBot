@@ -24,6 +24,7 @@ import { AppError } from './lib/errors.js';
 import { createAuthGuards, type AuthGuards } from './plugins/auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerWorkerDeviceRoutes } from './routes/workerDevices.js';
+import { WorkerDeviceConnections } from './services/workerDeviceConnections.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
@@ -102,6 +103,8 @@ export interface CreateAppOptions extends AppRuntimeConfig {
   workerHeartbeatTimeoutMs?: number;
   /** 可选：Worker 断线宽限毫秒（默认 90000，测试可调小） */
   workerGraceMs?: number;
+  /** 仅隔离测试注入的设备连接票时钟（默认 Date.now），用于验证 60 秒过期边界 */
+  workerDeviceClock?: () => number;
   /** 可选：异地备份网络超时毫秒（测试加速用） */
   backupStorageTimeoutMs?: number;
   /** 可选：是否启用备份定时巡检（默认 true） */
@@ -375,7 +378,10 @@ export async function createApp(
   app.addHook('preClose', () => pdfDrafts.close());
 
   registerAuthRoutes(app, dbContext, guards, signingSecret);
-  registerWorkerDeviceRoutes(app, dbContext, guards);
+  const workerDeviceConnections = new WorkerDeviceConnections({
+    ...(options.workerDeviceClock ? { now: options.workerDeviceClock } : {}),
+  });
+  registerWorkerDeviceRoutes(app, dbContext, guards, workerDeviceConnections);
   registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks, pdfDrafts);
   registerClientWsRoute(app, dbContext, clientHub, signingSecret, maintenance);
 
@@ -475,6 +481,7 @@ export async function createApp(
     heartbeatTimeoutMs: options.workerHeartbeatTimeoutMs,
     graceMs: options.workerGraceMs,
     maintenance,
+    deviceConnections: workerDeviceConnections,
   });
   workerHub.registerRoute(app);
   chatHooks.readLocalFile = async ({ path }) => {

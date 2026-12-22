@@ -307,7 +307,7 @@ it('0055 空库迁移、0049→0054 旧行补当前代、二次迁移无变化�
     // S20 0056 紧接 0055 增量应用；S21 0057 随后同批应用，旧行顺序证据仍保持空。
     expect(applied.slice(0, 1)).toEqual(['0055_code_attention_order_epoch.sql']);
     if (applied.length > 1) expect(applied[1]).toBe('0056_code_attention_visits.sql');
-    if (applied.length > 2) expect(applied.slice(2)).toEqual(['0057_code_attention_compat.sql']);
+    if (applied.length > 2) expect(applied.slice(2)).toEqual(['0057_code_attention_compat.sql', '0058_worker_device_bindings.sql']);
     expect(await upgradedDb.runMigrations()).toEqual([]);
     const epoch = await upgradedDb.query<{ data_epoch: string }>(
       'SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton'

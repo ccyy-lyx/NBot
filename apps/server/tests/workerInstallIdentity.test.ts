@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
+import WebSocket from 'ws';
 import { describe, expect, it } from 'vitest';
 import {
   buildDefaultCapabilities,
@@ -225,6 +227,166 @@ describe('M1 S11/S12 Worker 安装身份与授权隔离', () => {
       await workerA?.stop();
       await bundle.app.close();
       fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it('S2 v3 握手：CLI 缺 authorizationSync / 1 / 2 / 字符串或未知值均在登记前拒绝，不替换在线连接', async () => {
+    const bundle = await createApp({
+      databaseUrl: 'pglite://memory',
+      logger: false,
+      workerToken: 'nbot-s2-v3-worker-token',
+      masterKey: randomBytes(16).toString('hex'),
+      jwtSecret: randomBytes(16).toString('hex'),
+      enableBackupScheduler: false,
+      workerGraceMs: 120,
+    });
+    const sockets: WebSocket[] = [];
+    try {
+      const addr = await bundle.app.listen({ host: '127.0.0.1', port: 0 });
+      const wsUrl = `${addr.replace(/^http/, 'ws')}/ws/worker`;
+      const connectRaw = async (): Promise<{
+        ws: WebSocket;
+        frames: Array<Record<string, unknown>>;
+        closed: Promise<{ code: number }>;
+      }> => {
+        const ws = new WebSocket(wsUrl, {
+          headers: { 'x-worker-token': 'nbot-s2-v3-worker-token' },
+        });
+        sockets.push(ws);
+        const frames: Array<Record<string, unknown>> = [];
+        const closed = new Promise<{ code: number }>((resolve) =>
+          ws.once('close', (code) => resolve({ code }))
+        );
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(String(raw)) as {
+            type?: string;
+            reqId?: string;
+            method?: string;
+            payload?: Record<string, unknown>;
+          };
+          frames.push(msg as unknown as Record<string, unknown>);
+          if (msg.type === 'rpc.request' && msg.reqId && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'rpc.response',
+                reqId: msg.reqId,
+                ok: true,
+                data: {
+                  authorizedDirs: Array.isArray(msg.payload?.authorizedDirs)
+                    ? msg.payload.authorizedDirs
+                    : [],
+                  authorizationApplied: true,
+                  status: 'recovered',
+                },
+              })
+            );
+          }
+        });
+        ws.on('error', () => undefined);
+        await new Promise<void>((resolve, reject) => {
+          ws.once('open', () => resolve());
+          ws.once('error', reject);
+        });
+        return { ws, frames, closed };
+      };
+
+      const validInstallId = randomUUID();
+      const valid = await connectRaw();
+      valid.ws.send(
+        JSON.stringify({
+          type: 'worker.hello',
+          payload: {
+            installId: validInstallId,
+            nodeKey: 'v3-valid',
+            hostname: 'valid-pc',
+            platform: 'win32',
+            agents: {},
+            authorizedDirs: [],
+            authorizationSync: 3,
+            dispatchProtocol: 1,
+            receiptStoreId: randomUUID(),
+          },
+        })
+      );
+      await waitFor(async () =>
+        bundle.workerHub.isQueueDispatchReady() ? true : null
+      );
+      const identityBefore = bundle.workerHub.captureCodeDispatchConnection()?.identity;
+      expect(identityBefore).toBeTruthy();
+      const nodeRowsBefore = await bundle.dbContext.query<{ count: string }>(
+        'SELECT COUNT(*)::text AS count FROM worker_nodes'
+      );
+
+      const variants: Array<{ label: string; authorizationSync?: unknown }> = [
+        { label: 'missing' },
+        { label: '1', authorizationSync: 1 },
+        { label: '2', authorizationSync: 2 },
+        { label: 'string', authorizationSync: '3' },
+        { label: 'unknown', authorizationSync: 4 },
+      ];
+      for (const variant of variants) {
+        const raw = await connectRaw();
+        raw.ws.send(
+          JSON.stringify({
+            type: 'worker.hello',
+            payload: {
+              installId: randomUUID(),
+              nodeKey: `v3-reject-${variant.label}`,
+              hostname: 'bad-pc',
+              platform: 'win32',
+              agents: {},
+              authorizedDirs: [],
+              dispatchProtocol: 1,
+              receiptStoreId: randomUUID(),
+              ...(variant.authorizationSync !== undefined
+                ? { authorizationSync: variant.authorizationSync }
+                : {}),
+            },
+          })
+        );
+        expect((await raw.closed).code, variant.label).toBe(4003);
+        expect(raw.frames).toContainEqual({
+          type: 'worker.error',
+          payload: expect.objectContaining({ code: 'WORKER_UPGRADE_REQUIRED' }),
+        });
+        expect(bundle.workerHub.isOnline()).toBe(true);
+        expect(bundle.workerHub.isQueueDispatchReady()).toBe(true);
+        expect(bundle.workerHub.captureCodeDispatchConnection()?.identity).toBe(identityBefore);
+      }
+      // CLI 通道携带正文连接票按混用协议拒绝：不登记、不替换已有在线连接。
+      const mixed = await connectRaw();
+      mixed.ws.send(
+        JSON.stringify({
+          type: 'worker.hello',
+          payload: {
+            installId: randomUUID(),
+            nodeKey: 'v3-mixed-ticket',
+            hostname: 'mixed-pc',
+            platform: 'win32',
+            ticket: 't'.repeat(43),
+            authorizationSync: 3,
+          },
+        })
+      );
+      expect((await mixed.closed).code).toBe(4001);
+      expect(mixed.frames).toContainEqual({
+        type: 'worker.error',
+        payload: expect.objectContaining({
+          code: 'WORKER_DEVICE_TICKET_MIXED',
+        }),
+      });
+      expect(bundle.workerHub.isOnline()).toBe(true);
+      expect(bundle.workerHub.captureCodeDispatchConnection()?.identity).toBe(identityBefore);
+      expect(
+        await bundle.dbContext.query<{ count: string }>(
+          'SELECT COUNT(*)::text AS count FROM worker_nodes'
+        )
+      ).toEqual(nodeRowsBefore);
+      expect(valid.ws.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      for (const ws of sockets) ws.terminate();
+      await bundle.app.close();
+      await bundle.dbContext.close();
     }
   });
 });

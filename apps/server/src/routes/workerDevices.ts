@@ -10,10 +10,12 @@ import { z } from 'zod';
 import type { DbContext } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
 import type { AuthGuards } from '../plugins/auth.js';
+import { WorkerDeviceConnections } from '../services/workerDeviceConnections.js';
 import {
   WorkerDeviceCancelInputSchema,
   WorkerDeviceChallengeInputSchema,
   WorkerDeviceIssueInputSchema,
+  WorkerDeviceTicketProofInputSchema,
   WORKER_DEVICE_PAIRING_ERRORS,
   WorkerDevicePairingService,
   type WorkerDeviceActor,
@@ -30,15 +32,17 @@ function actorFromRequest(request: FastifyRequest): WorkerDeviceActor {
     ownerId: user.id,
     sid: user.sid ?? '',
     dataEpoch: user.dataEpoch ?? '',
+    permissionGeneration: user.permissionGeneration ?? null,
   };
 }
 
 export function registerWorkerDeviceRoutes(
   app: FastifyInstance,
   dbContext: DbContext,
-  guards: AuthGuards
+  guards: AuthGuards,
+  connections: WorkerDeviceConnections = new WorkerDeviceConnections()
 ): void {
-  const service = new WorkerDevicePairingService(dbContext);
+  const service = new WorkerDevicePairingService(dbContext, connections);
 
   // 主人设备列表：含 pending 与 revoked 墓碑，仅返回本主人记录；未配对为空数组。
   app.get(
@@ -130,6 +134,23 @@ export function registerWorkerDeviceRoutes(
         });
       }
       return reply.status(result.httpStatus).send(createSuccess(result.body));
+    }
+  );
+
+  // 取票：仅当前主人桌面登录会话可提交设备凭证换 60 秒一次性连接票；响应不缓存、不回显凭证。
+  app.post(
+    '/api/v1/code/worker-devices/:installId/ticket',
+    { preHandler: [guards.requireOwnerDesktop] },
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      const params = InstallIdParamsSchema.parse(request.params);
+      const input = WorkerDeviceTicketProofInputSchema.parse(request.body);
+      const result = await service.issueTicket(
+        actorFromRequest(request),
+        params.installId.toLowerCase(),
+        input
+      );
+      return createSuccess(result);
     }
   );
 }

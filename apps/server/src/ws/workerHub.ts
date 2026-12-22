@@ -22,7 +22,12 @@ import {
   ContextExclusionSnapshotSchema,
   ErrorCode,
   WorkflowItemIdSchema,
+  isWorkerDeviceInstallUuid,
+  normalizeWorkerDeviceInstallId,
   redactSensitiveText,
+  sanitizeWorkerDeviceHostname,
+  WORKER_DEVICE_ERROR_CODES,
+  WORKER_DEVICE_TICKET_HEADER,
   type CodeAgentCapabilitiesDto,
   type CodeAgentActivityDto,
   type CodeAgentId,
@@ -37,6 +42,13 @@ import {
 } from '@nbot/shared';
 import type { DbContext, DbTx } from '../db/index.js';
 import { AppError } from '../lib/errors.js';
+import {
+  WorkerDeviceConnections,
+  type WorkerDeviceLiveConnection,
+  type WorkerDeviceSocket,
+  type WorkerDeviceTicketRecord,
+} from '../services/workerDeviceConnections.js';
+import { computePermissionGeneration } from '../services/codeAttentionProtocol.js';
 import {
   codeStopEpoch,
   closeActiveCodeDispatch,
@@ -529,6 +541,25 @@ function mergeCachedCapabilities(
   return incoming;
 }
 
+/** 解析 DB 中节点 agents_status（PGlite/PG 可能返回对象或 JSON 文本），损坏值按无缓存处理。 */
+function parseStoredAgentsStatus(
+  value: unknown
+): Record<string, Partial<CodeAgentStatusDto>> | null {
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, Partial<CodeAgentStatusDto>>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, Partial<CodeAgentStatusDto>>)
+    : null;
+}
+
 /** 构造默认 7 助手离线占位快照，保证前端始终完整展示 7 个外部助手条目 */
 export function buildDefaultAgentsStatus(
   raw?: Record<string, Partial<CodeAgentStatusDto>>
@@ -560,6 +591,47 @@ export class WorkerRpcRejection extends Error {
   }
 }
 
+/** CLI 或设备握手被拒绝：携带稳定错误码与通俗提示，绝不包含票、凭证或内部堆栈。 */
+class WorkerDeviceHelloRejection extends Error {
+  constructor(
+    public readonly code: string,
+    public readonly userMessage: string
+  ) {
+    super(userMessage);
+  }
+}
+
+/** 从 HTTP 原始头识别桌面设备连接票专用请求头，并显式暴露重复头。 */
+function readWorkerDeviceTicketHeader(request: {
+  headers?: Record<string, unknown>;
+  raw?: { rawHeaders?: string[] };
+}): { present: boolean; duplicate: boolean; value: string | null } {
+  const headerName = WORKER_DEVICE_TICKET_HEADER.toLowerCase();
+  const rawHeaders = request.raw?.rawHeaders;
+  if (Array.isArray(rawHeaders)) {
+    let count = 0;
+    let firstValue: string | null = null;
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      if (String(rawHeaders[i]).toLowerCase() === headerName) {
+        count += 1;
+        if (firstValue === null) firstValue = String(rawHeaders[i + 1] ?? '');
+      }
+    }
+    if (count > 0) return { present: true, duplicate: count > 1, value: firstValue };
+  }
+  const headerValue = request.headers?.[headerName];
+  if (headerValue === undefined) return { present: false, duplicate: false, value: null };
+  if (Array.isArray(headerValue)) {
+    return {
+      present: true,
+      duplicate: headerValue.length > 1,
+      value: headerValue.length ? String(headerValue[0] ?? '') : '',
+    };
+  }
+  const text = String(headerValue);
+  return { present: true, duplicate: text.includes(','), value: text };
+}
+
 export class WorkerHub {
   private readonly answeringQuestions = new Map<string, Set<string>>();
 
@@ -587,10 +659,13 @@ export class WorkerHub {
   private readonly expectedToken: string;
   private readonly heartbeatTimeoutMs: number;
   private readonly maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
+  private readonly deviceConnections: WorkerDeviceConnections;
   private readonly activeWork = new Set<Promise<void>>();
   public readonly hooks: WorkerHubHooks = {};
 
   private socket: WebSocket | null = null;
+  /** CLI 换线登记完成前暂挂：验证期间不替换旧连接，但旧连接不再视为可派发在线连接。 */
+  private pendingReplacementSocket: WebSocket | null = null;
   private reconcilingSocket: WebSocket | null = null;
   private activeReconcileSocket: WebSocket | null = null;
   private nodeId: string | null = null;
@@ -655,11 +730,14 @@ export class WorkerHub {
     /** 断线宽限毫秒；不传时读 NBOT_WORKER_GRACE_MS，缺省 90 秒，环境值夹在 60–120 秒 */
     graceMs?: number;
     maintenance?: import('../services/backupRestoreMaintenance.js').BackupRestoreMaintenance;
+    /** 与设备配对路由共享的短票与连接管理器；未传时创建孤立实例（单测用） */
+    deviceConnections?: WorkerDeviceConnections;
   }) {
     this.maintenance = options.maintenance;
     this.dbContext = options.dbContext;
     this.clientHub = options.clientHub;
     this.logger = options.logger;
+    this.deviceConnections = options.deviceConnections ?? new WorkerDeviceConnections();
     this.expectedToken =
       options.workerToken?.trim() ||
       (options.dbContext.driver === 'pglite'
@@ -729,7 +807,12 @@ export class WorkerHub {
   }
 
   public isOnline(): boolean {
-    return this.online && this.socket !== null && this.socket.readyState === 1;
+    return (
+      this.online &&
+      this.socket !== null &&
+      this.socket.readyState === 1 &&
+      this.pendingReplacementSocket === null
+    );
   }
 
   /** 宽限/离线异步兜底期间可能已有新连接握手完成，用独立检查避免旧闭包类型收窄误判。 */
@@ -774,8 +857,14 @@ export class WorkerHub {
   }
 
   public getActiveNodeId(): string | null {
+    if (this.pendingReplacementSocket) return null;
     if (this.socket && !this.online) return null;
     return this.nodeId;
+  }
+
+  /** 按安装号读取当前内存中的设备活连接；历史 DB 心跳不参与在线判定。 */
+  public getLiveDeviceConnection(installId: string): WorkerDeviceLiveConnection | null {
+    return this.deviceConnections.getLiveConnection(installId);
   }
 
   /** 当前在线安装确认过的授权工作区身份；离线或换线后不沿用旧连接。 */
@@ -888,6 +977,12 @@ export class WorkerHub {
         }
         return;
       }
+      // 专用票头一旦出现即走设备连接路径；缺协议值、重复票、混用旧 token 或票错误均拒绝，绝不降级到 CLI 通道。
+      const deviceTicketHeader = readWorkerDeviceTicketHeader(request);
+      if (deviceTicketHeader.present) {
+        this.registerDeviceSocket(socket, request, deviceTicketHeader);
+        return;
+      }
       const headerToken = String(request.headers['x-worker-token'] ?? '').trim();
       let authed =
         Boolean(this.expectedToken) &&
@@ -948,11 +1043,28 @@ export class WorkerHub {
             this.rejectOutdatedWorker(socket, msg.payload.authorizationSync);
             return;
           }
+          // 连接票只能出现在桌面专用请求头；CLI 通道正文携带票按混用协议拒绝。
+          if (Object.prototype.hasOwnProperty.call(msg.payload, 'ticket')) {
+            this.rejectedSockets.add(socket);
+            this.sendWorkerErrorAndClose(
+              socket,
+              WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_MIXED,
+              '连接票只能放在桌面专用请求头中',
+              4001
+            );
+            return;
+          }
           if (this.registeringSockets.has(socket) || this.socket === socket) return;
           this.registeringSockets.set(socket, []);
           this.trackWork(this.handleWorkerHello(socket, msg.payload).catch((err) => {
             if (this.activeReconcileSocket === socket) this.activeReconcileSocket = null;
+            if (this.reconcilingSocket === socket) this.reconcilingSocket = null;
             this.registeringSockets.delete(socket);
+            if (err instanceof WorkerDeviceHelloRejection) {
+              this.rejectedSockets.add(socket);
+              this.sendWorkerErrorAndClose(socket, err.code, err.userMessage, 4001);
+              return;
+            }
             this.logger.warn(
               { err: redactSensitiveText(err instanceof Error ? err.message : String(err)) },
               'Worker 上线登记失败'
@@ -968,7 +1080,11 @@ export class WorkerHub {
           return;
         }
 
-        if (this.socket !== socket) return;
+        // 新连接在握手登记完成前可能先到重放帧：它仍是等待替换的候选连接，须进入登记缓冲，
+        // 旧在线连接在候选校验通过前保持原状并继续处理自己的帧。
+        const isRegisteringReplacement =
+          this.pendingReplacementSocket === socket && this.registeringSockets.has(socket);
+        if (this.socket !== socket && !isRegisteringReplacement) return;
         if (msg.type === 'rpc.response' && msg.reqId) {
           const pending = this.pendingRpcs.get(msg.reqId);
           if (pending?.socket === socket) {
@@ -986,7 +1102,9 @@ export class WorkerHub {
         const { type, payload } = msg;
         const apply = (): Promise<void> => {
           const task = (async () => {
-            if (this.socket !== socket) return;
+            const stillCandidate =
+              this.pendingReplacementSocket === socket && this.registeringSockets.has(socket);
+            if (this.socket !== socket && !stillCandidate) return;
             if (this.maintenance && !this.maintenance.isGenerationCurrent(acceptedGeneration)) return;
             try {
               await this.handleWorkerPayload(socket, type, payload);
@@ -1048,6 +1166,479 @@ export class WorkerHub {
     } catch {
       // 忽略关闭失败
     }
+  }
+
+  /** 统一发送脱敏 worker.error 并关闭未通过校验的连接；不携带票、凭证或堆栈。 */
+  private sendWorkerErrorAndClose(
+    socket: WebSocket,
+    code: string,
+    message: string,
+    closeCode: number
+  ): void {
+    try {
+      if (socket.readyState === 1) {
+        socket.send(JSON.stringify({ type: 'worker.error', payload: { code, message } }));
+      }
+    } catch {
+      // 忽略发送失败，仍须关闭连接
+    }
+    try {
+      if (socket.readyState === 1 || socket.readyState === 0) {
+        socket.close(closeCode, message.slice(0, 120));
+      }
+    } catch {
+      // 忽略关闭失败
+    }
+  }
+
+  /**
+   * 设备连接路径（/ws/worker + 专用票头）：
+   * 1) 票头只在握手时消费，先校验协议值（authorizationSync 精确 3），再预占票并做数据库事务复验；
+   * 2) 验证通过前不注册、不替换任何连接、不广播/不推进派发状态；
+   * 3) 成功绑定/复用节点后向本 socket 回 worker.registered，再登记活连接并关闭被替换旧 socket。
+   */
+  private registerDeviceSocket(
+    socket: WebSocket,
+    request: { headers: Record<string, unknown>; raw?: { rawHeaders?: string[] } },
+    header: { present: boolean; duplicate: boolean; value: string | null }
+  ): void {
+    let phase: 'hello' | 'validating' | 'registered' | 'rejected' = 'hello';
+    const cliHeaderToken = String(request.headers['x-worker-token'] ?? '').trim();
+
+    const reject = (code: string, userMessage: string): void => {
+      if (phase === 'rejected') return;
+      phase = 'rejected';
+      this.rejectedSockets.add(socket);
+      this.sendWorkerErrorAndClose(socket, code, userMessage, 4001);
+    };
+
+    const authTimer = setTimeout(() => {
+      if (phase === 'hello') {
+        reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID, '设备连接握手超时');
+      }
+    }, 5000);
+
+    if (header.duplicate) {
+      reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_MIXED, '连接票请求头重复');
+      return;
+    }
+    if (cliHeaderToken) {
+      reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_MIXED, '桌面连接不得混用旧 Worker 令牌');
+      return;
+    }
+    const ticketValue = header.value ?? '';
+    if (!/^[A-Za-z0-9_-]{43}$/.test(ticketValue)) {
+      reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID, '连接票缺失或格式无效');
+      return;
+    }
+
+    socket.on('message', (raw) => {
+      if (phase === 'rejected') return;
+      let msg: {
+        type?: string;
+        payload?: Record<string, unknown>;
+      };
+      try {
+        msg = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (phase === 'hello') {
+        if (msg.type !== 'worker.hello' || !msg.payload || typeof msg.payload !== 'object' || Array.isArray(msg.payload)) {
+          clearTimeout(authTimer);
+          reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID, '设备连接必须先完成握手');
+          return;
+        }
+        clearTimeout(authTimer);
+        if (this.maintenance && !this.maintenance.isAccepting()) {
+          phase = 'rejected';
+          try {
+            socket.close(1013, 'MAINTENANCE');
+          } catch {
+            // 忽略
+          }
+          return;
+        }
+        const payload = msg.payload;
+        // 协议版本先于任何票消费与登记判定。
+        if (payload.authorizationSync !== REQUIRED_AUTHORIZATION_SYNC) {
+          phase = 'rejected';
+          this.rejectOutdatedWorker(socket, payload.authorizationSync);
+          return;
+        }
+        if (typeof payload.token === 'string' && payload.token.trim()) {
+          reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_MIXED, '桌面连接不得混用旧 Worker 令牌');
+          return;
+        }
+        if (Object.prototype.hasOwnProperty.call(payload, 'ticket')) {
+          reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_MIXED, '连接票只能放在桌面专用请求头中');
+          return;
+        }
+        const normalizedInstallId = normalizeWorkerDeviceInstallId(payload.installId);
+        if (!normalizedInstallId || !isWorkerDeviceInstallUuid(normalizedInstallId)) {
+          reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID, '设备握手缺少有效的安装标识');
+          return;
+        }
+        const reservation = this.deviceConnections.reserveTicket(ticketValue, normalizedInstallId);
+        if (!reservation.ok) {
+          const codeByReason: Record<typeof reservation.reason, string> = {
+            ticket_invalid: WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID,
+            ticket_expired: WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_EXPIRED,
+            ticket_stale: WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_STALE,
+            ticket_install_mismatch: WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID,
+          };
+          const messageByReason: Record<typeof reservation.reason, string> = {
+            ticket_invalid: '连接票无效或已使用',
+            ticket_expired: '连接票已过期，请重新取票',
+            ticket_stale: '连接票已被更新的授权连接取代',
+            ticket_install_mismatch: '连接票与安装标识不匹配',
+          };
+          reject(codeByReason[reservation.reason], messageByReason[reservation.reason]);
+          return;
+        }
+        phase = 'validating';
+        const ticketRecord = reservation.record;
+        this.trackWork(
+          (async () => {
+            try {
+              const nodeResult = await this.registerDeviceHello(payload, ticketRecord);
+              if (this.closed || socket.readyState !== 1) {
+                reservation.release();
+                return;
+              }
+              const finalized = reservation.finalize();
+              if (!finalized.ok) {
+                const code =
+                  finalized.reason === 'ticket_expired'
+                    ? WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_EXPIRED
+                    : finalized.reason === 'ticket_stale'
+                      ? WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_STALE
+                      : WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID;
+                reject(code, '连接票已失效，请重新取票');
+                return;
+              }
+              const registeredPayload = {
+                installId: ticketRecord.installId,
+                workerNodeId: nodeResult.nodeId,
+                revision: ticketRecord.revision,
+                connectionId: ticketRecord.connectionId,
+              };
+              const registration = this.deviceConnections.registerConnection({
+                installId: ticketRecord.installId,
+                nodeId: nodeResult.nodeId,
+                ownerId: ticketRecord.ownerId,
+                sid: ticketRecord.sid,
+                revision: ticketRecord.revision,
+                connectionId: ticketRecord.connectionId,
+                sequence: ticketRecord.sequence,
+                socket: socket as unknown as WorkerDeviceSocket,
+              });
+              if (!registration.ok) {
+                reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_STALE, '连接已被更新的连接取代');
+                return;
+              }
+              try {
+                socket.send(JSON.stringify({ type: 'worker.registered', payload: registeredPayload }));
+              } catch {
+                this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
+                if (registration.replaced) {
+                  this.deviceConnections.restoreConnection(registration.replaced);
+                }
+                try {
+                  socket.close(1011, 'Worker registration response failed');
+                } catch {
+                  // 忽略
+                }
+                phase = 'rejected';
+                return;
+              }
+              if (
+                registration.replaced &&
+                registration.replaced.socket !== (socket as unknown as WorkerDeviceSocket) &&
+                registration.replaced.socket.readyState === 1
+              ) {
+                try {
+                  registration.replaced.socket.close(4009, 'Replaced by new device connection');
+                } catch {
+                  // 忽略
+                }
+              }
+              phase = 'registered';
+            } catch (error) {
+              reservation.release();
+              if (error instanceof WorkerDeviceHelloRejection) {
+                this.logger.warn(
+                  { installId: ticketRecord.installId, code: error.code },
+                  '设备 Worker 连接校验未通过'
+                );
+                reject(error.code, error.userMessage);
+                return;
+              }
+              this.logger.warn(
+                {
+                  installId: ticketRecord.installId,
+                  err: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+                },
+                '设备 Worker 上线登记失败'
+              );
+              reject(WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID, '设备连接登记失败，请重试');
+            }
+          })()
+        );
+        return;
+      }
+      // 已注册设备连接只刷新自己的心跳；S2 阶段独立设备连接不进入派发通道，其余入站帧忽略。
+      if (phase !== 'registered') return;
+      const current = this.deviceConnections.getConnectionBySocket(
+        socket as unknown as WorkerDeviceSocket
+      );
+      if (!current) return;
+      if (msg.type === 'worker.heartbeat' && msg.payload && typeof msg.payload === 'object') {
+        const touched = this.deviceConnections.touchConnection(
+          socket as unknown as WorkerDeviceSocket
+        );
+        if (!touched) return;
+        this.trackWork(this.handleDeviceWorkerHeartbeat(touched, msg.payload));
+      }
+    });
+
+    socket.once('close', () => {
+      clearTimeout(authTimer);
+      if (phase === 'rejected') return;
+      // 只有该 socket 仍是当前连接时才移除，迟到旧 close 不影响新连接或邻机。
+      this.deviceConnections.removeSocket(socket as unknown as WorkerDeviceSocket);
+    });
+  }
+
+  /** 在当前事务内创建/绑定或复用设备节点，并在发布前复验票上下文、会话、权限代与绑定版本。 */
+  private async registerDeviceHello(
+    payload: Record<string, unknown>,
+    ticket: WorkerDeviceTicketRecord
+  ): Promise<{ nodeId: string }> {
+    const installId = ticket.installId;
+    const rawNodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
+    const nodeKey = rawNodeKey.trim() ? rawNodeKey : 'primary-pc';
+    const sanitizedHostname = sanitizeWorkerDeviceHostname(String(payload.hostname ?? 'dev-pc'))
+      .slice(0, 128);
+    const hostname = sanitizedHostname || 'dev-pc';
+    const platform = String(payload.platform ?? 'unknown').slice(0, 32);
+    const incomingAgents = buildDefaultAgentsStatus(
+      payload.agents as Record<string, Partial<CodeAgentStatusDto>> | undefined
+    );
+
+    return this.dbContext.withTransaction(async (tx) => {
+      // 与 CLI 注册共用同一规范化 installId 事务锁，避免同一安装号下两种注册交错。
+      await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [installId]);
+      const [binding] = await tx.query<{
+        install_id: string;
+        owner_id: string;
+        node_id: string | null;
+        bound_at: Date | string | null;
+        revision: number;
+        phase: string;
+        hash_hex: string | null;
+      }>(
+        `SELECT b.install_id::text AS install_id, b.owner_id::text AS owner_id,
+                b.node_id::text AS node_id, b.bound_at, b.revision, b.phase,
+                encode(b.credential_hash, 'hex') AS hash_hex
+           FROM worker_device_bindings b
+          WHERE b.install_id = $1::uuid
+          FOR UPDATE`,
+        [installId]
+      );
+      if (!binding || binding.owner_id !== ticket.ownerId) {
+        throw new WorkerDeviceHelloRejection(
+          WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID,
+          '这台电脑的配对记录不存在，请重新配对'
+        );
+      }
+      if (binding.phase === 'revoked' || (binding.bound_at !== null && binding.node_id === null)) {
+        throw new WorkerDeviceHelloRejection(
+          WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_REVOKED,
+          '这台电脑已停用或需要主人重新配对'
+        );
+      }
+      if (binding.phase !== 'active' || !binding.hash_hex) {
+        throw new WorkerDeviceHelloRejection(
+          WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_TICKET_INVALID,
+          '这台电脑尚未完成配对激活，请重新取票'
+        );
+      }
+      if (binding.revision !== ticket.revision) {
+        throw new WorkerDeviceHelloRejection(
+          WORKER_DEVICE_ERROR_CODES.PAIRING_REVISION_CONFLICT,
+          '设备版本已变化，请重新取票'
+        );
+      }
+
+      // 发布前复验数据代、主人账号、桌面会话与权限代仍与票内上下文一致。
+      const [epochRow] = await tx.query<{ data_epoch: string }>(
+        `SELECT data_epoch::text AS data_epoch FROM backup_restore_data_epoch WHERE singleton`
+      );
+      const [actorRow] = await tx.query<{
+        device_type: string;
+        revoked_at: Date | string | null;
+        session_epoch: string | null;
+        status: string;
+        role: string;
+        token_version: number;
+        permission_base: string;
+      }>(
+        `SELECT s.device_type, s.revoked_at, s.data_epoch::text AS session_epoch,
+                u.status, u.role, u.token_version, ps.generation::text AS permission_base
+           FROM user_sessions s
+           JOIN users u ON u.id = s.user_id
+           CROSS JOIN code_attention_permission_state ps
+          WHERE s.id = $1::uuid AND s.user_id = $2::uuid AND ps.singleton = TRUE`,
+        [ticket.sid, ticket.ownerId]
+      );
+      const currentPermission = actorRow
+        ? computePermissionGeneration(actorRow.permission_base, Number(actorRow.token_version))
+        : null;
+      if (
+        !epochRow ||
+        epochRow.data_epoch !== ticket.dataEpoch ||
+        !actorRow ||
+        actorRow.device_type !== 'desktop' ||
+        actorRow.revoked_at !== null ||
+        actorRow.session_epoch !== ticket.dataEpoch ||
+        actorRow.status !== 'active' ||
+        actorRow.role !== 'owner' ||
+        currentPermission !== ticket.permissionGeneration
+      ) {
+        throw new WorkerDeviceHelloRejection(
+          WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_SESSION_INVALID,
+          '登录状态或权限已变化，请重新验证身份后取票'
+        );
+      }
+
+      if (binding.node_id === null) {
+        // 首次合规 hello：不得认领任何 CLI 已占同号节点或匿名历史节点，只能创建自己的绑定节点。
+        const [occupied] = await tx.query<{ id: string }>(
+          `SELECT id::text AS id FROM worker_nodes WHERE install_id = $1 LIMIT 1`,
+          [installId]
+        );
+        if (occupied) {
+          throw new WorkerDeviceHelloRejection(
+            WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_NODE_CONFLICT,
+            '该安装标识已被旧节点占用，无法认领；请使用新的安装号'
+          );
+        }
+        const [anonymous] = await tx.query<{ id: string }>(
+          `SELECT id::text AS id FROM worker_nodes WHERE install_id IS NULL AND node_key = $1 LIMIT 1`,
+          [nodeKey]
+        );
+        if (anonymous) {
+          throw new WorkerDeviceHelloRejection(
+            WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_NODE_CONFLICT,
+            '存在同名匿名历史节点，不能认领；请更换节点标识'
+          );
+        }
+        const [inserted] = await tx.query<{ id: string }>(
+          `INSERT INTO worker_nodes
+             (node_key, install_id, hostname, platform, online, agents_status, last_seen_at, updated_at)
+           VALUES ($1, $2, $3, $4, FALSE, $5::jsonb, NOW(), NOW())
+           RETURNING id::text AS id`,
+          [nodeKey, installId, hostname, platform, JSON.stringify(incomingAgents)]
+        );
+        const [bound] = await tx.query<{ node_id: string }>(
+          `UPDATE worker_device_bindings b
+              SET node_id = $2::uuid,
+                  bound_at = clock_timestamp(),
+                  hostname = $3
+            WHERE b.install_id = $1::uuid
+              AND b.node_id IS NULL
+              AND b.bound_at IS NULL
+              AND b.phase = 'active'
+              AND b.revision = $4
+            RETURNING b.node_id::text AS node_id`,
+          [installId, inserted!.id, hostname, binding.revision]
+        );
+        if (!bound) {
+          throw new WorkerDeviceHelloRejection(
+            WORKER_DEVICE_ERROR_CODES.PAIRING_REVISION_CONFLICT,
+            '设备绑定状态已变化，请重新取票'
+          );
+        }
+        return { nodeId: inserted!.id };
+      }
+
+      // 绑定后 node_id 固定：只允许该现存节点重连，且其 install_id 必须仍等于绑定 UUID 文本。
+      const [node] = await tx.query<{
+        id: string;
+        install_id_text: string | null;
+        agents_status: unknown;
+      }>(
+        `SELECT n.id::text AS id, n.install_id::text AS install_id_text, n.agents_status
+           FROM worker_nodes n
+          WHERE n.id = $1::uuid
+          FOR UPDATE`,
+        [binding.node_id]
+      );
+      if (!node || node.install_id_text !== binding.install_id) {
+        throw new WorkerDeviceHelloRejection(
+          WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_REVOKED,
+          '设备节点已脱节，请由主人明确重新配对'
+        );
+      }
+      const previousAgentsRaw = parseStoredAgentsStatus(node.agents_status);
+      const previousAgents = previousAgentsRaw ? buildDefaultAgentsStatus(previousAgentsRaw) : null;
+      const agents = mergeCachedCapabilities(incomingAgents, previousAgents);
+      await tx.query(
+        `UPDATE worker_nodes
+            SET hostname = $2,
+                platform = $3,
+                online = FALSE,
+                agents_status = $4::jsonb || jsonb_build_object(
+                  '${PROJECT_REVOCATIONS_KEY}', COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+                  '${WORKTREE_CLEANUPS_KEY}', COALESCE(agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+                last_seen_at = NOW(),
+                updated_at = NOW()
+          WHERE id = $1::uuid`,
+        [node.id, hostname, platform, JSON.stringify(agents)]
+      );
+      await tx.query(
+        `UPDATE worker_device_bindings SET hostname = $2 WHERE install_id = $1::uuid`,
+        [installId, hostname]
+      );
+      return { nodeId: node.id };
+    });
+  }
+
+  /** 设备连接心跳刷新自己的节点最后见到时刻与助手快照；不改 DB online，不广播旧通道状态。 */
+  private async handleDeviceWorkerHeartbeat(
+    connection: WorkerDeviceLiveConnection,
+    payload: Record<string, unknown>
+  ): Promise<void> {
+    if (this.closed) return;
+    const current = this.deviceConnections.getLiveConnection(connection.installId);
+    if (!current || current.connectionId !== connection.connectionId) return;
+    const incoming = buildDefaultAgentsStatus(
+      payload.agents as Record<string, Partial<CodeAgentStatusDto>> | undefined
+    );
+    const [row] = await this.dbContext.query<{ agents_status: unknown }>(
+      `SELECT agents_status FROM worker_nodes WHERE id = $1::uuid AND install_id = $2`,
+      [connection.nodeId, connection.installId]
+    );
+    if (!row) return;
+    const previousRaw = parseStoredAgentsStatus(row.agents_status);
+    const agents = mergeCachedCapabilities(
+      incoming,
+      previousRaw ? buildDefaultAgentsStatus(previousRaw) : null
+    );
+    // 写前再核对当前连接对象，旧连接迟到的心跳不得覆盖新连接已上报的快照。
+    const live = this.deviceConnections.getLiveConnection(connection.installId);
+    if (!live || live.connectionId !== connection.connectionId) return;
+    await this.dbContext.query(
+      `UPDATE worker_nodes
+          SET agents_status = $3::jsonb || jsonb_build_object(
+                '${PROJECT_REVOCATIONS_KEY}', COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+                '${WORKTREE_CLEANUPS_KEY}', COALESCE(agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+              last_seen_at = NOW(),
+              updated_at = NOW()
+        WHERE id = $1::uuid AND install_id = $2`,
+      [connection.nodeId, connection.installId, JSON.stringify(agents)]
+    );
   }
 
   private async handleWorkerPayload(socket: WebSocket, type: string, payload: Record<string, unknown>): Promise<void> {
@@ -1209,14 +1800,25 @@ export class WorkerHub {
       this.socket.close(1000, 'hub shutdown');
     }
     this.socket = null;
+    this.pendingReplacementSocket = null;
     this.online = false;
+    this.deviceConnections.closeAll();
   }
 
   private startWatchdog(): void {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
     const interval = Math.min(Math.max(Math.floor(this.heartbeatTimeoutMs / 3), 200), 10_000);
     this.watchdogTimer = setInterval(() => {
-      if (this.closed || !this.online) return;
+      if (this.closed) return;
+      // 独立设备连接按各自最后心跳超时关闭，只影响超时那条连接，不触碰 CLI 单槽状态。
+      for (const stale of this.deviceConnections.pruneStaleConnections(this.heartbeatTimeoutMs)) {
+        try {
+          if (stale.socket.readyState === 1) stale.socket.close(4008, 'Heartbeat timeout');
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+      if (!this.online || this.pendingReplacementSocket) return;
       this.sweepStaleAgentActivities();
       if (Date.now() - this.lastHeartbeatAt > this.heartbeatTimeoutMs) {
         this.logger.warn('主力电脑心跳超时，先进入重连宽限，宽限后再判定离线');
@@ -1235,177 +1837,220 @@ export class WorkerHub {
     payload: Record<string, unknown> & Partial<Record<keyof WorkerRegisterPayload, unknown>>
   ): Promise<void> {
     if (this.closed) return;
-    // 握手阶段只收重放帧。安装与账本登记提交前，不对外发布新连接。
+    // 握手阶段只收重放帧。先完成身份/保留号/数据库登记校验，再切换在线连接，验证失败不替换原连接。
     this.reconcilingSocket = socket;
     this.activeReconcileSocket = socket;
-    this.online = false;
-    this.clearReconnectTimer();
-    this.connectionState = 'offline';
-    this.rejectPendingRpcs('worker_replaced');
-    this.receiptStoreId = null;
-    if (this.socket && this.socket !== socket && this.socket.readyState === 1) {
-      const prev = this.socket;
-      this.socket = socket;
-      prev.close(4009, 'Replaced by new worker connection');
-    } else {
-      this.socket = socket;
-    }
-
-    const nodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
-    const installId =
-      typeof payload.installId === 'string' && payload.installId.trim()
-        ? payload.installId.trim().slice(0, 64)
-        : null;
-    const hostname = String(payload.hostname ?? 'dev-pc').slice(0, 128);
-    const platform = String(payload.platform ?? 'unknown').slice(0, 32);
-    // Hub 重启或 Worker 重连时，用 DB 里上次已知的目录兜底，避免无 capabilities 的 hello 清空缓存
-    const previousRows = await this.dbContext.query<{
-      id: string;
-      agents_status: Record<string, Partial<CodeAgentStatusDto>> | null;
-    }>(
-      installId
-        ? `SELECT id, agents_status FROM worker_nodes
-            WHERE install_id = $1
-               OR (node_key = $2 AND install_id IS NULL)
-            ORDER BY (install_id IS NOT NULL) DESC, last_seen_at DESC NULLS LAST
-            LIMIT 1`
-        : `SELECT id, agents_status FROM worker_nodes
-            WHERE node_key = $1
-              AND install_id IS NULL
-            ORDER BY last_seen_at DESC NULLS LAST
-            LIMIT 1`,
-      installId ? [installId, nodeKey] : [nodeKey]
-    );
-    if (this.closed || this.socket !== socket || socket.readyState !== 1) return;
-    const previousAgents =
-      (previousRows[0]?.id === this.nodeId ? this.lastAgentsStatus : null) ??
-      (previousRows[0]?.agents_status
-        ? buildDefaultAgentsStatus(previousRows[0].agents_status)
-        : null);
-    const agents = mergeCachedCapabilities(
-      buildDefaultAgentsStatus(
-        payload.agents as
-          | Record<string, Partial<CodeAgentStatusDto>>
-          | undefined
-      ),
-      previousAgents
-    );
-
-    // M1 S11：按 installId 识别安装；旧 Worker 无 installId 时兼容认领/复用同一 node_key 行。
-    const registered = await this.dbContext.withTransaction(async (tx) => {
-      type Registration = { id: string; install_id: string | null };
-      const agentStatus = JSON.stringify(agents);
-      const [target] = await tx.query<Registration>(
-        `SELECT id,install_id FROM worker_nodes WHERE install_id=$2 OR (node_key=$1 AND install_id IS NULL)
-          ORDER BY (install_id IS NOT NULL) DESC, last_seen_at DESC NULLS LAST LIMIT 1`, [nodeKey, installId]
+    this.pendingReplacementSocket = socket;
+    let committed = false;
+    try {
+      const nodeKey = String(payload.nodeKey ?? 'primary-pc').slice(0, 64);
+      const installId =
+        typeof payload.installId === 'string' && payload.installId.trim()
+          ? normalizeWorkerDeviceInstallId(payload.installId)
+          : null;
+      const hostname = String(payload.hostname ?? 'dev-pc').slice(0, 128);
+      const platform = String(payload.platform ?? 'unknown').slice(0, 32);
+      // Hub 重启或 Worker 重连时，用 DB 里上次已知的目录兜底，避免无 capabilities 的 hello 清空缓存
+      const previousRows = await this.dbContext.query<{
+        id: string;
+        agents_status: Record<string, Partial<CodeAgentStatusDto>> | null;
+      }>(
+        installId
+          ? `SELECT id, agents_status FROM worker_nodes
+              WHERE install_id = $1
+                 OR (node_key = $2 AND install_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM worker_device_bindings b WHERE b.node_id = worker_nodes.id))
+              ORDER BY (install_id IS NOT NULL) DESC, last_seen_at DESC NULLS LAST
+              LIMIT 1`
+          : `SELECT id, agents_status FROM worker_nodes
+              WHERE node_key = $1
+                AND install_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM worker_device_bindings b WHERE b.node_id = worker_nodes.id)
+              ORDER BY last_seen_at DESC NULLS LAST
+              LIMIT 1`,
+        installId ? [installId, nodeKey] : [nodeKey]
       );
-      if (target) {
-        const [claimed] = await tx.query<Registration>(
-          `UPDATE worker_nodes SET install_id=$2,hostname=$3,platform=$4,online=TRUE,
-              agents_status=$5::jsonb || jsonb_build_object(
-                '${PROJECT_REVOCATIONS_KEY}', COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
-                '${WORKTREE_CLEANUPS_KEY}', COALESCE(agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
-              last_seen_at=NOW(),updated_at=NOW()
-            WHERE id=$1 AND (install_id=$2 OR install_id IS NULL) RETURNING id,install_id`,
-          [target.id, installId, hostname, platform, agentStatus]
+      if (this.closed || socket.readyState !== 1 || this.pendingReplacementSocket !== socket) return;
+      const previousAgents =
+        (previousRows[0]?.id === this.nodeId ? this.lastAgentsStatus : null) ??
+        (previousRows[0]?.agents_status
+          ? buildDefaultAgentsStatus(previousRows[0].agents_status)
+          : null);
+      const agents = mergeCachedCapabilities(
+        buildDefaultAgentsStatus(
+          payload.agents as
+            | Record<string, Partial<CodeAgentStatusDto>>
+            | undefined
+        ),
+        previousAgents
+      );
+
+      // M1 S11：按 installId 识别安装；旧 Worker 无 installId 时兼容认领/复用同一 node_key 行。
+      // M1 S2：与设备注册共用同一规范化 installId 事务锁，并排除设备保留号与已绑定节点。
+      const registered = await this.dbContext.withTransaction(async (tx) => {
+        if (installId) {
+          await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [installId]);
+          const [reserved] = await tx.query<{ id: string }>(
+            `SELECT b.install_id::text AS id
+               FROM worker_device_bindings b
+              WHERE b.install_id::text = $1
+                 OR EXISTS (
+                   SELECT 1
+                     FROM worker_device_bindings b2
+                     JOIN worker_nodes n2 ON n2.id = b2.node_id
+                    WHERE n2.install_id = $1
+                 )
+              LIMIT 1`,
+            [installId]
+          );
+          if (reserved) {
+            throw new WorkerDeviceHelloRejection(
+              WORKER_DEVICE_ERROR_CODES.WORKER_DEVICE_INSTALL_RESERVED,
+              '该安装标识已保留给桌面设备连接，命令行 Worker 不能占用'
+            );
+          }
+        }
+        type Registration = { id: string; install_id: string | null };
+        const agentStatus = JSON.stringify(agents);
+        const [target] = await tx.query<Registration>(
+          `SELECT id,install_id FROM worker_nodes
+            WHERE install_id=$2
+               OR (node_key=$1 AND install_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM worker_device_bindings b WHERE b.node_id = worker_nodes.id))
+            ORDER BY (install_id IS NOT NULL) DESC, last_seen_at DESC NULLS LAST LIMIT 1`,
+          [nodeKey, installId]
         );
-        if (claimed) return claimed;
+        if (target) {
+          const [claimed] = await tx.query<Registration>(
+            `UPDATE worker_nodes SET install_id=$2,hostname=$3,platform=$4,online=TRUE,
+                agents_status=$5::jsonb || jsonb_build_object(
+                  '${PROJECT_REVOCATIONS_KEY}', COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+                  '${WORKTREE_CLEANUPS_KEY}', COALESCE(agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+                last_seen_at=NOW(),updated_at=NOW()
+              WHERE id=$1 AND (install_id=$2 OR install_id IS NULL) RETURNING id,install_id`,
+            [target.id, installId, hostname, platform, agentStatus]
+          );
+          if (claimed) return claimed;
+        }
+
+        // 旧行被另一安装认领时，按认证安装键独立建立或重用自己的节点。
+        const inserted = await tx.query<Registration>(
+          `INSERT INTO worker_nodes
+             (node_key, install_id, hostname, platform, online, agents_status, last_seen_at, updated_at)
+           VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, NOW(), NOW())
+           ON CONFLICT (install_id) WHERE install_id IS NOT NULL DO UPDATE
+             SET hostname=EXCLUDED.hostname, platform=EXCLUDED.platform, online=TRUE,
+                 agents_status=EXCLUDED.agents_status || jsonb_build_object(
+                   '${PROJECT_REVOCATIONS_KEY}', COALESCE(worker_nodes.agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+                   '${WORKTREE_CLEANUPS_KEY}', COALESCE(worker_nodes.agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+                 last_seen_at=NOW(), updated_at=NOW()
+           RETURNING id, install_id`,
+          [nodeKey, installId, hostname, platform, agentStatus]
+        );
+        return inserted[0];
+      });
+      // 写库后复核 socket 仍为当前候选连接且未被更新握手取代，防止握手瞬间断连误报在线
+      if (this.closed || socket.readyState !== 1 || this.pendingReplacementSocket !== socket) {
+        return;
+      }
+      if (registered.install_id !== installId) throw new Error('Worker 安装登记归属已变更');
+
+      // 校验与登记全部通过后才切换到新连接，并关闭旧的 CLI 连接。
+      this.pendingReplacementSocket = null;
+      committed = true;
+      this.online = false;
+      this.clearReconnectTimer();
+      this.connectionState = 'offline';
+      this.rejectPendingRpcs('worker_replaced');
+      this.receiptStoreId = null;
+      if (this.socket && this.socket !== socket && this.socket.readyState === 1) {
+        const prev = this.socket;
+        this.socket = socket;
+        prev.close(4009, 'Replaced by new worker connection');
+      } else {
+        this.socket = socket;
       }
 
-      // 旧行被另一安装认领时，按认证安装键独立建立或重用自己的节点。
-      const inserted = await tx.query<Registration>(
-        `INSERT INTO worker_nodes
-           (node_key, install_id, hostname, platform, online, agents_status, last_seen_at, updated_at)
-         VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, NOW(), NOW())
-         ON CONFLICT (install_id) WHERE install_id IS NOT NULL DO UPDATE
-           SET hostname=EXCLUDED.hostname, platform=EXCLUDED.platform, online=TRUE,
-               agents_status=EXCLUDED.agents_status || jsonb_build_object(
-                 '${PROJECT_REVOCATIONS_KEY}', COALESCE(worker_nodes.agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
-                 '${WORKTREE_CLEANUPS_KEY}', COALESCE(worker_nodes.agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
-               last_seen_at=NOW(), updated_at=NOW()
-         RETURNING id, install_id`,
-        [nodeKey, installId, hostname, platform, agentStatus]
-      );
-      return inserted[0];
-    });
-    // 写库后复核 socket 仍为当前活跃连接，防止握手瞬间断连误报在线
-    if (this.closed || this.socket !== socket || socket.readyState !== 1) {
-      return;
-    }
-    if (registered.install_id !== installId) throw new Error('Worker 安装登记归属已变更');
-    const nodeId = registered.id;
-    this.agentActivities.clear();
-    this.nodeId = nodeId;
-    this.workerInstallId = installId;
-    // hello 中的授权目录代表该安装当前持有的工作区身份；随后 sync_dirs 响应会继续更新。
-    this.activeAuthorizedDirs = Array.isArray(payload.authorizedDirs)
-      ? payload.authorizedDirs.filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000)
-      : [];
-    this.authorizationGeneration += 1;
-    if (payload.contextProtocol === 1 && installId) this.contextInstalls.set(socket, installId);
-    this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
-      UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
-    if (payload.authorizationSync === 1 || payload.authorizationSync === 2 || payload.authorizationSync === 3) this.authorizationSyncSockets.add(socket);
-    if (payload.authorizationSync === 3) this.preciseAuthorizationSockets.add(socket);
-    this.authorizationPendingSockets.add(socket);
-    this.nodeKey = nodeKey;
-    this.lastHeartbeatAt = Date.now();
-    this.lastAgentsStatus = agents;
-    this.connectionState = 'online';
-    this.online = true;
+      const nodeId = registered.id;
+      this.agentActivities.clear();
+      this.nodeId = nodeId;
+      this.workerInstallId = installId;
+      // hello 中的授权目录代表该安装当前持有的工作区身份；随后 sync_dirs 响应会继续更新。
+      this.activeAuthorizedDirs = Array.isArray(payload.authorizedDirs)
+        ? payload.authorizedDirs.filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000)
+        : [];
+      this.authorizationGeneration += 1;
+      if (payload.contextProtocol === 1 && installId) this.contextInstalls.set(socket, installId);
+      this.receiptStoreId = payload.dispatchProtocol === 1 && typeof payload.receiptStoreId === 'string' &&
+        UUID_PATTERN.test(payload.receiptStoreId) ? payload.receiptStoreId.toLowerCase() : null;
+      if (payload.authorizationSync === 1 || payload.authorizationSync === 2 || payload.authorizationSync === 3) this.authorizationSyncSockets.add(socket);
+      if (payload.authorizationSync === 3) this.preciseAuthorizationSockets.add(socket);
+      this.authorizationPendingSockets.add(socket);
+      this.nodeKey = nodeKey;
+      this.lastHeartbeatAt = Date.now();
+      this.lastAgentsStatus = agents;
+      this.connectionState = 'online';
+      this.online = true;
 
-    // hello 登记完成前的帧按到达顺序处理。后续恢复前先吸收原轮证据。
-    const replay = this.registeringSockets.get(socket);
-    if (replay) {
-      // 持续释放已处理的条目，缓冲上限只计算尚未落账的帧。
-      while (replay.length) await replay.shift()!();
+      // hello 登记完成前的帧按到达顺序处理。后续恢复前先吸收原轮证据。
+      const replay = this.registeringSockets.get(socket);
+      if (replay) {
+        // 持续释放已处理的条目，缓冲上限只计算尚未落账的帧。
+        while (replay.length) await replay.shift()!();
+        if (this.socket !== socket || socket.readyState !== 1) return;
+      }
+      await this.reconcileLegacyDispatches(socket, nodeId);
+
+      // R1：Worker 报告旧进程停止失败的会话 → 阻断恢复，直到进程确认退出
+      const blockedSessions = Array.isArray(payload.blockedSessions)
+        ? payload.blockedSessions
+            .filter((item): item is string => typeof item === 'string' && UUID_PATTERN.test(item))
+            .slice(0, 50)
+        : [];
+      if (
+        blockedSessions.length > 0 &&
+        this.nodeId &&
+        this.socket === socket &&
+        socket.readyState === 1
+      ) {
+        for (const sessionId of new Set(blockedSessions)) {
+          await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
+            const slot = await this.lockDispatchSession(tx, sessionId, socket);
+            if (!slot || slot.recovery_status === 'reset_required') return;
+            await tx.query(`UPDATE code_sessions
+                SET recovery_status = 'recovery_blocked',
+                    recovery_error = '上次遗留的外部助手进程尚未确认退出',
+                    recovery_checked_at = NOW(), updated_at = NOW()
+              WHERE id = $1`, [sessionId]);
+          }));
+        }
+      }
       if (this.socket !== socket || socket.readyState !== 1) return;
-    }
-    await this.reconcileLegacyDispatches(socket, nodeId);
 
-    // R1：Worker 报告旧进程停止失败的会话 → 阻断恢复，直到进程确认退出
-    const blockedSessions = Array.isArray(payload.blockedSessions)
-      ? payload.blockedSessions
-          .filter((item): item is string => typeof item === 'string' && UUID_PATTERN.test(item))
-          .slice(0, 50)
-      : [];
-    if (
-      blockedSessions.length > 0 &&
-      this.nodeId &&
-      this.socket === socket &&
-      socket.readyState === 1
-    ) {
-      for (const sessionId of new Set(blockedSessions)) {
-        await withCodeSessionDispatch(this.dbContext, sessionId, () => this.dbContext.withTransaction(async (tx) => {
-          const slot = await this.lockDispatchSession(tx, sessionId, socket);
-          if (!slot || slot.recovery_status === 'reset_required') return;
-          await tx.query(`UPDATE code_sessions
-              SET recovery_status = 'recovery_blocked',
-                  recovery_error = '上次遗留的外部助手进程尚未确认退出',
-                  recovery_checked_at = NOW(), updated_at = NOW()
-            WHERE id = $1`, [sessionId]);
-        }));
+      // 结束入站重放，授权检查仍阻挡派发。旧中止证据可在对账期间继续入库。
+      if (replay) while (replay.length) await replay.shift()!();
+      this.registeringSockets.delete(socket);
+      if (this.socket !== socket || socket.readyState !== 1) return;
+
+      // 仅向主人三端推送主机上线状态，绝不推送给普通家人
+      this.clientHub.broadcastToRole('owner', 'worker.status', {
+        online: true,
+        state: 'online',
+        graceRemainingMs: 0,
+        nodeKey,
+        hostname,
+        platform,
+        agents,
+        lastSeenAt: new Date().toISOString(),
+      });
+      await this.reconcileWorkerConnection(socket);
+    } finally {
+      if (!committed) {
+        if (this.pendingReplacementSocket === socket) this.pendingReplacementSocket = null;
+        if (this.reconcilingSocket === socket) this.reconcilingSocket = null;
+        if (this.activeReconcileSocket === socket) this.activeReconcileSocket = null;
       }
     }
-    if (this.socket !== socket || socket.readyState !== 1) return;
-
-    // 结束入站重放，授权检查仍阻挡派发。旧中止证据可在对账期间继续入库。
-    if (replay) while (replay.length) await replay.shift()!();
-    this.registeringSockets.delete(socket);
-    if (this.socket !== socket || socket.readyState !== 1) return;
-
-    // 仅向主人三端推送主机上线状态，绝不推送给普通家人
-    this.clientHub.broadcastToRole('owner', 'worker.status', {
-      online: true,
-      state: 'online',
-      graceRemainingMs: 0,
-      nodeKey,
-      hostname,
-      platform,
-      agents,
-      lastSeenAt: new Date().toISOString(),
-    });
-    await this.reconcileWorkerConnection(socket);
   }
 
   /** 新协议将 Git 准备和目录授权分为两步。 */

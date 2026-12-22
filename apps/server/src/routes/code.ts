@@ -961,20 +961,174 @@ export function registerCodeRoutes(
   app.get(
     '/api/v1/code/status',
     { preHandler: [guards.requireOwner] },
-    async () => {
+    async (request) => {
+      const rawInstallId = (request.query as { installId?: unknown } | undefined)
+        ?.installId;
+      if (rawInstallId !== undefined) {
+        if (typeof rawInstallId !== 'string' || !rawInstallId.trim()) {
+          throw new AppError({
+            statusCode: 400,
+            code: ErrorCode.VALIDATION_ERROR,
+            message: 'installId query must be a UUID string',
+            userMessage: '设备标识格式不正确',
+          });
+        }
+        const installId = UuidSchema.parse(rawInstallId.trim()).toLowerCase();
+        const ownerId = request.authUser!.id;
+        const pendingApprovalsCount =
+          (await options.getPendingApprovalsCount?.()) ?? 0;
+        const projectsForNode = async (
+          nodeId: string | null
+        ): Promise<AuthorizedProjectDto[]> => {
+          if (!nodeId) return [];
+          const projRows = await dbContext.query<ProjectRow & Record<string, unknown>>(
+            `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
+                    COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval', 'waiting_subagent')) AS active_count
+               FROM authorized_projects p
+               LEFT JOIN code_sessions s ON s.project_id = p.id AND s.archived_at IS NULL
+              WHERE p.worker_node_id = $1
+              GROUP BY p.id
+              ORDER BY p.created_at ASC`,
+            [nodeId]
+          );
+          return projRows.map((p) => ({
+            id: p.id,
+            workerNodeId: p.worker_node_id,
+            name: p.name,
+            absPath: p.abs_path,
+            activeSessionCount: Number(p.active_count ?? 0),
+            createdAt: toIso(p.created_at),
+          }));
+        };
+
+        // 其他主人的设备记录按 404 隐藏，不泄露主机名、节点或项目。
+        const [binding] = await dbContext.query<{
+          owner_id: string;
+          node_id: string | null;
+          hostname: string;
+          phase: string;
+          revision: number;
+        }>(
+          `SELECT owner_id::text AS owner_id, node_id::text AS node_id, hostname, phase, revision
+             FROM worker_device_bindings
+            WHERE install_id = $1::uuid`,
+          [installId]
+        );
+        if (binding && binding.owner_id !== ownerId) {
+          throw new AppError({
+            statusCode: 404,
+            code: ErrorCode.NOT_FOUND,
+            message: 'Worker device not found',
+            userMessage: '没有找到这台电脑的配对记录',
+          });
+        }
+
+        if (binding) {
+          const node = binding.node_id
+            ? (
+                await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
+                  `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
+                     FROM worker_nodes WHERE id = $1::uuid`,
+                  [binding.node_id]
+                )
+              )[0]
+            : undefined;
+          // 设备在线只认当前活连接，且必须与绑定阶段/版本/节点一致；不使用历史 DB 心跳或他家连接。
+          const live = workerHub.getLiveDeviceConnection(installId);
+          const online = Boolean(
+            live &&
+              binding.phase === 'active' &&
+              binding.node_id !== null &&
+              live.nodeId === binding.node_id &&
+              live.revision === binding.revision &&
+              live.ownerId === ownerId
+          );
+          const dto: CodeWorkspaceStatusDto = {
+            online,
+            nodeId: node?.id ?? null,
+            nodeKey: node?.node_key ?? 'primary-pc',
+            // 节点只在首次合规 hello 后存在；未绑定节点前不把配对记录里的描述名当作在线主机名。
+            hostname: node?.hostname ?? '未连接主力电脑',
+            platform: node?.platform ?? 'unknown',
+            lastSeenAt:
+              online && live
+                ? new Date(live.lastSeenAtMs).toISOString()
+                : node
+                  ? toIso(node.last_seen_at)
+                  : null,
+            agents: buildDefaultAgentsStatus(node?.agents_status),
+            projects: await projectsForNode(node?.id ?? null),
+            pendingApprovalsCount,
+          };
+          return createSuccess(dto);
+        }
+
+        // 非设备绑定：兼容按安装号查询旧 CLI 节点；无对应节点时助手与项目为空结构。
+        const node = (
+          await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
+            `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
+               FROM worker_nodes
+              WHERE install_id = $1
+              LIMIT 1`,
+            [installId]
+          )
+        )[0];
+        if (!node) {
+          const empty: CodeWorkspaceStatusDto = {
+            online: false,
+            nodeId: null,
+            nodeKey: 'primary-pc',
+            hostname: '未连接主力电脑',
+            platform: 'unknown',
+            lastSeenAt: null,
+            agents: buildDefaultAgentsStatus(undefined),
+            projects: [],
+            pendingApprovalsCount,
+          };
+          return createSuccess(empty);
+        }
+        const cliOnline =
+          workerHub.isOnline() && workerHub.getActiveNodeId() === node.id;
+        const cliDto: CodeWorkspaceStatusDto = {
+          online: cliOnline,
+          nodeId: node.id,
+          nodeKey: node.node_key,
+          hostname: node.hostname,
+          platform: node.platform,
+          lastSeenAt: toIso(node.last_seen_at),
+          agents: buildDefaultAgentsStatus(node.agents_status),
+          projects: await projectsForNode(node.id),
+          pendingApprovalsCount,
+        };
+        return createSuccess(cliDto);
+      }
+
+      // 无选择器的旧调用方：有老 CLI 节点优先（在线者最先），否则按稳定节点 ID，
+      // 避免设备节点因更新时间较新抢占旧全局展示；旧全局在线只由 CLI 通道决定。
+      const activeNodeId = workerHub.getActiveNodeId();
       const nodeRows = await dbContext.query<WorkerNodeRow & Record<string, unknown>>(
-        `SELECT id, node_key, hostname, platform, online, agents_status, last_seen_at
-         FROM worker_nodes
-         ORDER BY updated_at DESC LIMIT 1`
+        `SELECT n.id, n.node_key, n.hostname, n.platform, n.online, n.agents_status, n.last_seen_at
+           FROM worker_nodes n
+          ORDER BY CASE
+                     WHEN n.id = $1::uuid THEN 0
+                     WHEN NOT EXISTS (
+                       SELECT 1 FROM worker_device_bindings b WHERE b.node_id = n.id
+                     ) THEN 1
+                     ELSE 2
+                   END,
+                   n.id ASC
+          LIMIT 1`,
+        [activeNodeId]
       );
       const node = nodeRows[0];
-      const online = workerHub.isOnline();
+      const online =
+        workerHub.isOnline() &&
+        (activeNodeId === null || node === undefined || node.id === activeNodeId);
       const agents = resolveAgentsStatus(
         node?.agents_status
       );
-
-      const activeNodeId = workerHub.getActiveNodeId() ?? node?.id ?? null;
-      const projRows = activeNodeId
+      const displayNodeId = activeNodeId ?? node?.id ?? null;
+      const projRows = displayNodeId
         ? await dbContext.query<ProjectRow & Record<string, unknown>>(
             `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
                     COUNT(s.id) FILTER (WHERE s.status IN ('running', 'waiting_approval', 'waiting_subagent')) AS active_count
@@ -983,7 +1137,7 @@ export function registerCodeRoutes(
              WHERE p.worker_node_id = $1
              GROUP BY p.id
              ORDER BY p.created_at ASC`,
-            [activeNodeId]
+            [displayNodeId]
           )
         : await dbContext.query<ProjectRow & Record<string, unknown>>(
             `SELECT p.id, p.worker_node_id, p.name, p.abs_path, p.created_at,
