@@ -91,7 +91,7 @@ import {
 } from './context/AuthContext';
 import { useTheme } from './hooks/useTheme';
 import { pdfSendError } from './hooks/useChatPdfDraft';
-import { buildAttentionOwnershipKey, useCodeAttention, type AttentionClickInput, type AttentionRenderedEntry, type AttentionVisit } from './hooks/useCodeAttention';
+import { buildAttentionOwnershipKey, useCodeAttention, type AttentionClickInput, type AttentionRenderedEntry, type AttentionVisit, type AttentionVisitSync } from './hooks/useCodeAttention';
 import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
 import {
@@ -271,17 +271,24 @@ function conversationIdFromPath(path: string): string | null {
   return match?.[1] ?? null;
 }
 
-/** S24/S22 第 31 轮：通知打开成功提示跟随真实自动标读结果，自动标读发生时不再固定声称「未自动标为已读」。 */
+/**
+ * S24/S22 第 31 轮：通知打开成功提示跟随真实自动标读结果，自动标读发生时不再固定声称「未自动标为已读」。
+ * S22 第 32 轮：提示必须跟随服务端确认的实际改读数与关闭原因——确有更新、零变更无需重复标记、未完成/其他终态分别表达。
+ */
 function notificationOpenDetail(
   autoReadPlanned: boolean,
-  sync: { visitId: number; state: string } | null,
+  sync: AttentionVisitSync | null,
   visitId: number | null,
 ): string {
   if (!autoReadPlanned) return '仅展示原事项，未自动标为已读。';
-  const state = sync && visitId !== null && sync.visitId === visitId ? sync.state : null;
-  if (state === 'closed') return '已自动核对并标记已读。';
-  if (state === 'partial') return '部分事项未能自动标为已读，请打开收件箱查看。';
-  if (state === 'stale' || state === 'unknown') return '未能自动标为已读，请打开收件箱查看或重新进入会话。';
+  const current = sync && visitId !== null && sync.visitId === visitId ? sync : null;
+  if (current?.state === 'closed') {
+    if (current.closedReason === 'changed') return '已自动核对并标记已读。';
+    if (current.closedReason === 'no-change') return '当前无未读变更，无需重复标记。';
+    return '自动标读未能完成，请打开收件箱查看或重新进入会话。';
+  }
+  if (current?.state === 'partial') return '部分事项未能自动标为已读，请打开收件箱查看。';
+  if (current?.state === 'stale' || current?.state === 'unknown') return '未能自动标为已读，请打开收件箱查看或重新进入会话。';
   return '正在核对并标记已读…';
 }
 
@@ -785,10 +792,11 @@ export function AppContent({ initialPath }: AppRouterProps) {
     getClickWatermark: readClickWatermark,
     subscribeWs, subscribeWsState, onDenied: onAttentionDenied, onSessionUnavailable: onAttentionSessionUnavailable,
   });
-  // S22 第 31 轮：新版上下文首轮同绑定能力探测未落定（state=unknown）前不自动激活默认会话访问，
-  // 待探测给出 ready/失败态后再锁定点击前已持有有效 intake；用户显式点击走各自同步入口不在此等待。
+  // S22 第 31 轮：新版上下文首轮同绑定能力探测未落定前不自动激活默认会话访问。
+  // S22 第 32 轮：只有实际探测在途（probing）才等待；未探测（unknown）或探测失败（failed，如 5xx）不再卡等待，
+  // 失败由能力只读提示与访问只读告警明确反馈，保留有效凭证和身份检查，不伪造能力通过。
   const attentionCapabilityPending = Boolean(attentionContext.permissionGeneration) &&
-    codeAttention.capability.state === 'unknown';
+    codeAttention.capability.state === 'probing';
   const attentionPreparationRef = useRef(codeAttention.preparation);
   attentionPreparationRef.current = codeAttention.preparation;
   const attentionCapabilityPendingRef = useRef(attentionCapabilityPending);
@@ -4287,8 +4295,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
    *    精确原卡为空/归档/失活/失配一律安全退回 /code/attention 并提示「通知已失效」，全程零自动写。
    */
   notificationClickHandlerRef.current = (payload: NotificationClickPayload, frozenClickInput?: AttentionClickInput | null) => {
-    // S22 第 31 轮：在任何 await 之前同步冻结同归属的点击前证据（水位四字段 + intake/归属键）；
+    // S22 第 31 轮：在任何 await 之前同步冻结同归属的点击前证据（水位四字段 + 已缓存 intake/归属键）；
     // 暂存点击沿用接收瞬间的冻结输入，消费时绝不重新采样更高水位。
+    // S22 第 32 轮：冻结只读本地内存证据、零网络 I/O；能力刷新只在核验原卡有效且可读后由 beginVisit 按需触发，
+    // 失效或无映射通知点击在核验前不发出任何 /visits*（含 GET /visits/capability）请求。
     const clickInput = frozenClickInput !== undefined ? frozenClickInput : codeAttention.captureClickInput();
     const phase = notificationBindingPhaseRef.current;
     if (phase === 'hydrating' || phase === 'awaiting') {

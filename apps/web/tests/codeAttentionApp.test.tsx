@@ -271,6 +271,10 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   let holdVisitCreate = false;
   let visitCreateStarted = false;
   let releaseVisitCreate: (() => void) | null = null;
+  // S22 第 32 轮：可暂挂原批状态查询响应，供 M2-BIZ-47 在等待期间建立同身份 unknownWrite 后再释放。
+  let holdStatusNext = false;
+  let visitStatusHeld = false;
+  let releaseVisitStatus: (() => void) | null = null;
   // 可按用例覆盖响应携带的签名水位/权限代，验证同版新签名与旧权限代拒绝。
   let protocolOverrides: {
     watermark?: string; watermarkSignature?: string; watermarkSnapshotAt?: string;
@@ -422,7 +426,7 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
       if (url.pathname === '/api/v1/code/attention/visits/status' && method === 'POST') {
         const visit = visits.get(String(body?.visitId ?? ''));
         if (!visit) return error('ATTENTION_VISIT_CONTEXT_STALE', 409);
-        return json(withProtocol({
+        const payload = withProtocol({
           ...visitDto(visit),
           totalBatches: Math.ceil(visit.candidates.length / 100),
           batches: [...visit.batches.entries()].sort(([left], [right]) => left - right).map(([batchNo, batch]) => ({
@@ -432,7 +436,14 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
           queue: { channels: 2, instanceId: 's22-test', leaseTtlMs: 5000, activeSlices: 0, globalActiveLeases: 0,
             globalActiveChannels: [], channel: null, queuedAt: S22_WATERMARK_SNAPSHOT_AT, waitMs: 0, sinceProgressMs: 0,
             progressSteps: 1, progressDue: false, diagnosticDue: false, stalled: false, blockedReason: null, remainingNotice: null },
-        }));
+        });
+        if (holdStatusNext) {
+          holdStatusNext = false;
+          visitStatusHeld = true;
+          await new Promise<void>((resolve) => { releaseVisitStatus = resolve; });
+          releaseVisitStatus = null;
+        }
+        return json(payload);
       }
       if (url.pathname === '/api/v1/code/attention/visits/batches/accept' && method === 'POST') {
         const visit = visits.get(String(body?.visitId ?? ''));
@@ -584,6 +595,9 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     holdNextVisitCreate() { holdVisitCreate = true; visitCreateStarted = false; releaseVisitCreate = null; },
     visitCreateStarted() { return visitCreateStarted; },
     releaseVisitCreate() { releaseVisitCreate?.(); },
+    holdNextVisitStatus() { holdStatusNext = true; visitStatusHeld = false; releaseVisitStatus = null; },
+    visitStatusHeld() { return visitStatusHeld; },
+    releaseVisitStatus() { releaseVisitStatus?.(); releaseVisitStatus = null; visitStatusHeld = false; },
     setAmbiguous(ids: readonly string[]) { for (const id of ids) forcedAmbiguous.add(id); },
     loseNextVisitReceipt() { dropReceiptNext = true; },
     update(next: CodeAttentionListDto, notifyPeers = true) {
@@ -2812,4 +2826,229 @@ it('closes the server visit once a delayed registration receipt arrives after un
   expect(close?.body?.entrySeq).toBe(created?.body?.entrySeq);
   expect(app.visitCalls.some((call) => call.path.endsWith('/visits/read'))).toBe(false);
   expect(app.writes).toEqual([]);
+});
+
+// S22 第 32 轮 M2-BIZ-46：有效通知原卡仍活动但已读、候选为空时，提示必须真实表达无变更，不声称本次已标记已读。
+it('does not claim a read write for a notification visit with zero unread changes (M2-BIZ-46)', async () => {
+  const readApproval = { ...approval, readAt: occurredAt };
+  const app = setup(withPending([readApproval]));
+  await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const targetRef = rememberNotificationTarget({
+    kind: 'approval', sessionId: approval.sessionId, itemId: approval.sourceId!, revision: '9007199254740992',
+    binding: notificationBindingForOwner(),
+  });
+  expect(targetRef).toBeTruthy();
+  act(() => {
+    window.dispatchEvent(new CustomEvent('nbot:notification-click', { detail: { targetRef, kind: 'approval' } }));
+  });
+  await waitFor(() => expect(window.location.pathname).toBe('/code'));
+  expect(await screen.findByText(/原审批卡的命令/)).toBeInTheDocument();
+  expect(await screen.findByText('当前无未读变更，无需重复标记。')).toBeInTheDocument();
+  expect(screen.queryByText('已自动核对并标记已读。')).toBeNull();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.method === 'POST' && call.path.endsWith('/visits/close'))).toBe(true));
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/visits/read'))).toEqual([]);
+  expect(app.writes).toEqual([]);
+});
+
+// S22 第 32 轮 M2-BIZ-46：原访问未完成即被服务端关闭（其他 closed 终态）时，不得提示已标记已读。
+it('does not claim a read write when a notification visit closes without completing (M2-BIZ-46)', async () => {
+  const app = setup(withPending([approval]));
+  await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  app.useVisitResponses((url) => url.pathname.endsWith('/visits/status')
+    ? json(app.protocol({ visitId: 'closed-visit', sealed: false, queueState: 'closed', closedAt: occurredAt,
+        batches: [], totalBatches: 0 }))
+    : undefined);
+  const targetRef = rememberNotificationTarget({
+    kind: 'approval', sessionId: approval.sessionId, itemId: approval.sourceId!, revision: '9007199254740992',
+    binding: notificationBindingForOwner(),
+  });
+  act(() => {
+    window.dispatchEvent(new CustomEvent('nbot:notification-click', { detail: { targetRef, kind: 'approval' } }));
+  });
+  await waitFor(() => expect(window.location.pathname).toBe('/code'));
+  expect(await screen.findByText('自动标读未能完成，请打开收件箱查看或重新进入会话。')).toBeInTheDocument();
+  expect(screen.queryByText('已自动核对并标记已读。')).toBeNull();
+  expect(app.writes).toEqual([]);
+});
+
+// S22 第 32 轮 M2-BIZ-46：确有服务端确认的改读时，通知提示仍应声称已自动核对并标记已读。
+it('reports a completed notification visit as marked read after a confirmed change (M2-BIZ-46)', async () => {
+  const app = setup(withPending([approval]));
+  await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const targetRef = rememberNotificationTarget({
+    kind: 'approval', sessionId: approval.sessionId, itemId: approval.sourceId!, revision: '9007199254740992',
+    binding: notificationBindingForOwner(),
+  });
+  act(() => {
+    window.dispatchEvent(new CustomEvent('nbot:notification-click', { detail: { targetRef, kind: 'approval' } }));
+  });
+  await waitFor(() => expect(window.location.pathname).toBe('/code'));
+  expect(await screen.findByText('已自动核对并标记已读。')).toBeInTheDocument();
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+});
+
+// S22 第 32 轮 M2-BIZ-47：原批状态查询等待期间形成同身份 unknownWrite 后，状态返回 accepted 也不得重发最终写。
+it('never resends the final read after unknownWrite forms while the batch status probe is pending (M2-BIZ-47)', async () => {
+  const app = setup(withPending([approval]), '/code');
+  let readAttempts = 0;
+  app.useVisitResponses((url, init) => {
+    if (url.pathname.endsWith('/visits/read') && init?.method === 'PATCH' && readAttempts === 0) {
+      readAttempts += 1;
+      app.holdNextVisitStatus();
+      return Promise.reject(new TypeError('lost receipt'));
+    }
+    return undefined;
+  });
+  await waitFor(() => expect(app.visitStatusHeld()).toBe(true));
+  const dialog = await openInbox();
+  app.useResponses((url) => url.pathname === '/api/v1/code/attention/events'
+    ? Promise.reject(new TypeError('network down')) : undefined);
+  const approvalRow = (await within(dialog).findByRole('button', { name: /^待审批/ })).closest('li')!;
+  const ignoreButton = within(approvalRow).getByRole('button', { name: '忽略' });
+  await waitFor(() => expect(ignoreButton).not.toBeDisabled());
+  fireEvent.click(ignoreButton);
+  expect(await within(dialog).findByText('操作结果未确认，请先刷新核对。')).toBeInTheDocument();
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/visits/read'))).toHaveLength(1);
+  await act(async () => { app.releaseVisitStatus(); await new Promise((resolve) => setTimeout(resolve, 140)); });
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/visits/read'))).toHaveLength(1);
+  expect(app.writes).toEqual([]);
+  expect(app.visitCalls.some((call) => call.method === 'POST' && call.path.endsWith('/visits/close'))).toBe(true);
+  expect(within(dialog).getByText('操作结果未确认，请先刷新核对。')).toBeInTheDocument();
+});
+
+// S22 第 32 轮 M2-BIZ-47：首次登记在途期间形成同身份 unknownWrite 后，网络错误也不得触发登记重试。
+it('does not retry visit registration after unknownWrite forms during the first registration (M2-BIZ-47)', async () => {
+  const app = setup(withPending([approval]), '/code');
+  let createCalls = 0;
+  let rejectFirstCreate: ((error: Error) => void) | null = null;
+  app.useVisitResponses((url, init) => {
+    if (url.pathname === '/api/v1/code/attention/visits' && init?.method === 'POST' && createCalls === 0) {
+      createCalls += 1;
+      return new Promise<Response>((_, reject) => { rejectFirstCreate = reject; });
+    }
+    return undefined;
+  });
+  await waitFor(() => expect(createCalls).toBe(1));
+  const dialog = await openInbox();
+  app.useResponses((url) => url.pathname === '/api/v1/code/attention/events'
+    ? Promise.reject(new TypeError('network down')) : undefined);
+  const approvalRow = (await within(dialog).findByRole('button', { name: /^待审批/ })).closest('li')!;
+  const ignoreButton = within(approvalRow).getByRole('button', { name: '忽略' });
+  await waitFor(() => expect(ignoreButton).not.toBeDisabled());
+  fireEvent.click(ignoreButton);
+  expect(await within(dialog).findByText('操作结果未确认，请先刷新核对。')).toBeInTheDocument();
+  await act(async () => {
+    rejectFirstCreate?.(new TypeError('network down'));
+    await new Promise((resolve) => setTimeout(resolve, 280));
+  });
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path === '/api/v1/code/attention/visits')).toHaveLength(1);
+  expect(app.writes).toEqual([]);
+});
+
+// S22 第 32 轮 M2-BIZ-47：已显示 K 分块等待期间形成同身份 unknownWrite 后，失败也不得重试分块或继续最终写。
+it('does not retry K chunk submission after unknownWrite forms during the chunk wait (M2-BIZ-47)', async () => {
+  const app = setup(withPending([approval]));
+  const dialog = await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  let chunkCalls = 0;
+  let rejectFirstChunk: ((error: Error) => void) | null = null;
+  app.useVisitResponses((url, init) => {
+    if (url.pathname.endsWith('/visits/k-chunks') && init?.method === 'POST' && chunkCalls === 0) {
+      chunkCalls += 1;
+      return new Promise<Response>((_, reject) => { rejectFirstChunk = reject; });
+    }
+    return undefined;
+  });
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await waitFor(() => expect(chunkCalls).toBe(1));
+  const again = await openInbox();
+  app.useResponses((url) => url.pathname === '/api/v1/code/attention/events'
+    ? Promise.reject(new TypeError('network down')) : undefined);
+  const approvalRow = (await within(again).findByRole('button', { name: /^待审批/ })).closest('li')!;
+  const ignoreButton = within(approvalRow).getByRole('button', { name: '忽略' });
+  await waitFor(() => expect(ignoreButton).not.toBeDisabled());
+  fireEvent.click(ignoreButton);
+  expect(await within(again).findByText('操作结果未确认，请先刷新核对。')).toBeInTheDocument();
+  await act(async () => {
+    rejectFirstChunk?.(new TypeError('network down'));
+    await new Promise((resolve) => setTimeout(resolve, 280));
+  });
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/visits/k-chunks'))).toHaveLength(1);
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/visits/read'))).toEqual([]);
+  expect(app.writes).toEqual([]);
+  expect(app.visitCalls.some((call) => call.method === 'POST' && call.path.endsWith('/visits/close'))).toBe(true);
+});
+
+// S22 第 32 轮 M2-BIZ-48：签名水位仍有效但 intake 已过期时，点击无映射通知必须先完成校验、全程零 /visits*。
+it('does not request visit capability before verifying an invalid notification target (M2-BIZ-48)', async () => {
+  const baseNow = Date.now();
+  const shortIntakeUntil = new Date(baseNow + 20_000).toISOString();
+  let capabilityCalls = 0;
+  const app = setup(withPending([approval]), '/chat');
+  app.useVisitResponses((url) => {
+    if (!url.pathname.endsWith('/visits/capability')) return undefined;
+    capabilityCalls += 1;
+    return json(app.protocol({ manualRead: true, automaticRead: true, dataEpoch: S22_DATA_EPOCH,
+      permissionGeneration: S22_PERMISSION_GENERATION, intake: S22_INTAKE, intakeExpiresAt: shortIntakeUntil }));
+  });
+  await openInbox();
+  await waitFor(() => expect(capabilityCalls).toBe(1));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  // 签名水位有效期 6 小时仍有效；缓存 intake 越过 5 秒安全余量到期且无在途探测。
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => baseNow + 26_000);
+  const requestsBefore = app.requests.length;
+  const visitsBefore = app.visitCalls.length;
+  act(() => {
+    window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+      detail: { targetRef: 'nt_missing_ref_12345678', kind: 'approval' },
+    }));
+  });
+  expect(await screen.findByText('通知已失效')).toBeInTheDocument();
+  await waitFor(() => expect(window.location.pathname).toBe('/code/attention'));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+  nowSpy.mockRestore();
+  expect(app.visitCalls.slice(visitsBefore).filter((call) => call.path.includes('/visits'))).toEqual([]);
+  expect(app.requests.slice(requestsBefore).some((url) => url.pathname.includes('/visits'))).toBe(false);
+  expect(app.writes).toEqual([]);
+  expect(app.legacyReads).toEqual([]);
+});
+
+// S22 第 32 轮 M2-ENG-50：默认 /code 首轮能力查询 500/503 后解除等待态、给出只读提示且零写；恢复 200 后独立重进可完成合法访问。
+it.each([500, 503] as const)('ends the default /code wait with a read-only notice when the first capability probe returns %s (M2-ENG-50)', async (status) => {
+  let capabilityStatus: number = status;
+  let capabilityCalls = 0;
+  const app = setup(withPending([approval]), '/code');
+  app.useVisitResponses((url) => {
+    if (!url.pathname.endsWith('/visits/capability')) return undefined;
+    capabilityCalls += 1;
+    if (capabilityStatus !== 200) return error('INTERNAL_ERROR', capabilityStatus);
+    return json(app.protocol({ manualRead: true, automaticRead: true, dataEpoch: S22_DATA_EPOCH,
+      permissionGeneration: S22_PERMISSION_GENERATION, intake: S22_INTAKE, intakeExpiresAt: S22_INTAKE_EXPIRES }));
+  });
+  const notice = /暂时无法确认自动标读能力，本次打开不会自动标为已读/;
+  expect((await screen.findAllByText(notice)).length).toBeGreaterThan(0);
+  expect(await screen.findByText(/原审批卡的命令/)).toBeInTheDocument();
+  expect(screen.queryByText('正在准备会话…')).toBeNull();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+  const settledCalls = capabilityCalls;
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+  // 探测已结束且没有在途重试；本次访问零登记、零最终读态写。
+  expect(capabilityCalls).toBe(settledCalls);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.path.endsWith('/visits/read'))).toEqual([]);
+  expect(app.writes).toEqual([]);
+  // 能力恢复 200 后独立重新进入：先按既有规则刷新下一次点击凭证，再次独立重进完成合法访问。
+  capabilityStatus = 200;
+  fireEvent.click(await screen.findByRole('button', { name: '重新进入会话' }));
+  await waitFor(() => expect(capabilityCalls).toBeGreaterThan(settledCalls));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 80)); });
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  expect(app.writes).toEqual([]);
+  fireEvent.click(await screen.findByRole('button', { name: '重新进入会话' }));
+  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+  await waitFor(() => expect(app.visitCalls.some((call) => call.method === 'POST' && call.path.endsWith('/visits/close'))).toBe(true));
 });

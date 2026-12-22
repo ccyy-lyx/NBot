@@ -228,6 +228,7 @@ function buildInjection(storedAuth: string): string {
     window.__wsConnected = false;
     // S22 第 31 轮 M2-BIZ-44/46 受控屏障：记录响应水位四字段，挂起 lineage / 第二次精确原卡查询并按模式改写响应。
     window.__s24WatermarkEvidence = [];
+    window.__s24LastCapability = null;
     window.__s24HoldLineage = false;
     window.__s24HeldLineage = [];
     window.__s24ExactApprovalQueries = 0;
@@ -324,6 +325,16 @@ function buildInjection(storedAuth: string): string {
                   watermarkSnapshotAt: data.watermarkSnapshotAt, watermarkValidUntil: data.watermarkValidUntil,
                   permissionGeneration: data.permissionGeneration, dataEpoch: data.dataEpoch,
                 });
+              }
+            }).catch(() => undefined);
+          } catch { /* 观测失败不影响真实响应 */ }
+        }
+        if (method === 'GET' && parsedQueryUrl && parsedQueryUrl.pathname === '/api/v1/code/attention/visits/capability' && response.ok) {
+          try {
+            response.clone().json().then((body) => {
+              const data = body && body.data ? body.data : null;
+              if (data && typeof data.intakeExpiresAt === 'string') {
+                window.__s24LastCapability = { intakeExpiresAt: data.intakeExpiresAt };
               }
             }).catch(() => undefined);
           } catch { /* 观测失败不影响真实响应 */ }
@@ -671,6 +682,8 @@ async function main() {
         .find((element) => element.getAttribute('${attribute}') === ${JSON.stringify(itemId)}))`),
         Boolean, `精确原卡 ${kind}:${itemId} DOM 渲染`);
     };
+    const waitToastDetail = (text: string) => until(() => evaluate<boolean>(
+      `document.body.textContent.includes(${JSON.stringify(text)})`), Boolean, `提示文案 ${text}`, 25_000);
 
     // S22：有效通知点击（热态/冷启）进入真实 /code 后会触发合法访问链；以下辅助核对 S20 访问链与库内结果。
     type VisitCallLog = {
@@ -961,6 +974,8 @@ async function main() {
     })()`);
     await waitExactCardInDom(hotClickTarget.kind, hotClickTarget.itemId);
     await waitVisitSettled('有效通知热态点击访问链收尾');
+    // S22 第 32 轮 M2-BIZ-46：确有服务端确认的改读时，成功提示仍应声称已自动核对并标记已读。
+    await waitToastDetail('已自动核对并标记已读');
     const validWrites = await evaluate<string[]>('window.__writes.slice()');
     const validRequests = await evaluate<string[]>('window.__requests.slice()');
     check(!validWrites.some((item) => item.includes('/api/v1/code/attention/events')),
@@ -1012,6 +1027,10 @@ async function main() {
     await until(() => evaluate<boolean>(`document.body.textContent.includes('已打开待处理事项')`), Boolean, '冷启点击成功提示');
     await waitExactCardInDom(coldEntry.kind, coldEntry.itemId);
     await waitVisitSettled('冷启有效通知点击访问链收尾');
+    // S22 第 32 轮 M2-BIZ-46：冷启时已读原卡候选为空（零批次无写完成），提示必须真实表达无变更，不声称本次已标读。
+    await waitToastDetail('当前无未读变更，无需重复标记');
+    const coldToastText = await evaluate<string>('document.body.textContent || ""');
+    check(!coldToastText.includes('已自动核对并标记已读'), 'M2-BIZ-46 冷启零变更通知提示仍声称已标记已读');
     const coldWrites = await evaluate<string[]>('window.__writes.slice()');
     const coldRequests = await evaluate<string[]>('window.__requests.slice()');
     check(!coldWrites.some((item) => item.includes('/api/v1/code/attention/events')),
@@ -1038,6 +1057,7 @@ async function main() {
       path: await evaluate<string>('window.location.pathname'),
       itemIdRenderedInDom: true,
       successToastVisible: true,
+      toastNoChange: true,
       writes: coldWrites,
       visit: coldVisitSummary,
       lineageRequested: true,
@@ -1226,8 +1246,6 @@ async function main() {
     })()`);
     const readEventReadState = async (eventId: string) => (await bundle!.dbContext.query<{ read_at: string | null }>(
       `SELECT read_at::text AS read_at FROM code_attention_events WHERE id = $1::uuid`, [eventId]))[0]?.read_at ?? null;
-    const waitToastDetail = (text: string) => until(() => evaluate<boolean>(
-      `document.body.textContent.includes(${JSON.stringify(text)})`), Boolean, `提示文案 ${text}`, 25_000);
     const decodeWatermarkSignature = (signature: string) => {
       const part = signature.split('.')[1] ?? '';
       const normalized = part.replace(/-/g, '+').replace(/_/g, '/');
@@ -1385,6 +1403,150 @@ async function main() {
       'M2-BIZ-46 empty 失效提示消失', 8_000);
     const biz46History = await runSecondQueryBarrier('history');
     results.biz46SecondQueryBarrier = { empty: biz46Empty, history: biz46History };
+
+    // 10) S22 第 32 轮 M2-BIZ-46：有效通知原卡仍活动但已读、候选为空时走真实零批次无写 closed；
+    //     提示必须真实表达无变更/已读，绝不声称本次已自动标读；保留有改读的 partial 正例（第 7 步）。
+    const reloadFresh = async (label: string) => {
+      const nonceBefore = await evaluate<string>('window.__s24LoadNonce');
+      await protocol!.send('Page.navigate', { url: `${webUrl}/chat` }, page);
+      await until(async () => {
+        try {
+          return await evaluate<boolean>(`window.__s24LoadNonce !== ${JSON.stringify(nonceBefore)} && Boolean(window.__wsConnected)`);
+        } catch { return false; }
+      }, Boolean, `${label} 冷启重载并完成 WebSocket 鉴权`, 25_000);
+      await until(() => evaluate<number>('window.__countsRequests'), (count) => count >= 1, `${label} 权限代确认请求`, 15_000);
+      await delay(350);
+      await until(() => evaluate<boolean>('window.__visitCalls.some((item) => item.path.endsWith("/visits/capability") && item.status === 200)'),
+        Boolean, `${label} 能力探测就绪`, 15_000);
+    };
+    await reloadFresh('M2-BIZ-46 零变更');
+    await evaluate(`(() => { window.__notifPermission = 'granted'; return true; })()`);
+    // 把本会话全部未读候选（未忽略、未结清）经真实手动单条入口标读，确保本次访问候选为空。
+    const unreadCandidates = await bundle.dbContext.query<{ id: string }>(
+      `SELECT id::text AS id FROM code_attention_events
+        WHERE code_session_id = $1 AND read_at IS NULL AND ignored_at IS NULL AND settled_at IS NULL ORDER BY id`,
+      [session.id]);
+    for (const row of unreadCandidates) {
+      await call('PATCH', `/api/v1/code/attention/events/${row.id}/read`, undefined, token);
+    }
+    const remainingUnread = await bundle.dbContext.query<{ id: string }>(
+      `SELECT id::text AS id FROM code_attention_events
+        WHERE code_session_id = $1 AND read_at IS NULL AND ignored_at IS NULL AND settled_at IS NULL`,
+      [session.id]);
+    check(remainingUnread.length === 0, `M2-BIZ-46 预置候选应为空: ${JSON.stringify(remainingUnread)}`);
+    // 新建一张仍活动但提醒已读的审批原卡，点击其有效通知应进入零变更 closed 分支。
+    const target46Read = await sendApprovalEvent('S22_R32_46_READ_TARGET');
+    const mapping46Read = await waitMappingFor(target46Read.approval_id);
+    await waitWatermarkAtLeast(mapping46Read.revision ?? '0');
+    await call('PATCH', `/api/v1/code/attention/events/${target46Read.event_id}/read`, undefined, token);
+    await until(async () => (await readEventReadState(target46Read.event_id)) !== null, Boolean,
+      'M2-BIZ-46 目标事项手动标读落库', 15_000);
+    const auditBeforeZero = await loadVisitAuditRows();
+    const countsBeforeZero = await visitDbCounts();
+    const writesBeforeZero = await evaluate<number>('window.__writes.length');
+    await evaluate(`window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+      detail: { targetRef: ${JSON.stringify(mapping46Read.ref)}, kind: 'approval' },
+    }))`);
+    await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code', 'M2-BIZ-46 零变更点击进入 /code');
+    await waitExactCardInDom('approval', target46Read.approval_id);
+    await waitVisitSettled('M2-BIZ-46 零变更访问链收尾');
+    await waitToastDetail('当前无未读变更，无需重复标记');
+    await delay(200);
+    const zeroToastText = await evaluate<string>('document.body.textContent || ""');
+    check(!zeroToastText.includes('已自动核对并标记已读'), 'M2-BIZ-46 零变更通知提示仍声称已标记已读');
+    const zeroWrites = (await evaluate<string[]>('window.__writes.slice()')).slice(writesBeforeZero);
+    check(!zeroWrites.some((item) => item.includes('/api/v1/code/attention/events') || item.includes('/visits/read')),
+      `M2-BIZ-46 零变更通知出现写请求: ${JSON.stringify(zeroWrites)}`);
+    const zeroVisit = await auditValidNotificationVisit({ label: 'M2-BIZ-46 零变更通知', expectedBatchItems: 0 });
+    check(zeroVisit.changedCount === 0 && zeroVisit.batchCount === 0,
+      `M2-BIZ-46 零变更通知不应产生批次或改读: ${JSON.stringify(zeroVisit)}`);
+    const auditAfterZero = await loadVisitAuditRows();
+    check(JSON.stringify(auditAfterZero.events.map((e) => [e.id, e.read_at, e.ignored_at, e.settled_at])) ===
+      JSON.stringify(auditBeforeZero.events.map((e) => [e.id, e.read_at, e.ignored_at, e.settled_at])),
+      'M2-BIZ-46 零变更通知改变了库内读态/忽略/结清状态');
+    const countsAfterZero = await visitDbCounts();
+    check(countsAfterZero.visits === countsBeforeZero.visits + 1 &&
+      countsAfterZero.batches === countsBeforeZero.batches && countsAfterZero.chunks === countsBeforeZero.chunks &&
+      countsAfterZero.items === countsBeforeZero.items && countsAfterZero.candidates === countsBeforeZero.candidates,
+      `M2-BIZ-46 零变更通知只应新增 1 条访问且零批次: ${JSON.stringify({ before: countsBeforeZero, after: countsAfterZero })}`);
+    results.biz46NoChange = {
+      path: await evaluate<string>('window.location.pathname'),
+      toastNoChange: true, claimsMarkedRead: false,
+      visit: zeroVisit, writes: zeroWrites, dbVisits: countsAfterZero,
+    };
+
+    // 11) S22 第 32 轮 M2-BIZ-48：当前绑定有效且持有有效签名水位、但 intake 已过期且无在途探测时，
+    //     点击无映射/已失效通知必须先完成校验，全程零 /visits*（含 GET /visits/capability），安全退回 /code/attention。
+    await reloadFresh('M2-BIZ-48 过期 intake');
+    await evaluate(`(() => { window.__notifPermission = 'granted'; return true; })()`);
+    const capabilityEvidence = await until(() => evaluate<{ intakeExpiresAt: string } | null>('window.__s24LastCapability || null'),
+      Boolean, 'M2-BIZ-48 能力响应记录', 10_000) as { intakeExpiresAt: string };
+    const latestWatermark = await until(async () => {
+      const list = await readWatermarkEvidence();
+      return list.length ? list[list.length - 1]! : null;
+    }, Boolean, 'M2-BIZ-48 签名水位证据', 10_000) as { watermarkValidUntil: string };
+    const realNow48 = Date.now();
+    check(Date.parse(capabilityEvidence.intakeExpiresAt) - 5_000 <= realNow48 + 125_000,
+      `M2-BIZ-48 预置：缓存 intake 应在 +125s 时过期: ${JSON.stringify(capabilityEvidence)}`);
+    check(Date.parse(latestWatermark.watermarkValidUntil) > realNow48 + 125_000,
+      `M2-BIZ-48 预置：签名水位应在 +125s 后仍有效: ${JSON.stringify(latestWatermark)}`);
+    const clickWithExpiredIntake = (targetRef: string, kind: string) => evaluate(`(() => {
+      const realNow = Date.now;
+      Date.now = () => realNow() + 125000;
+      try {
+        window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+          detail: { targetRef: ${JSON.stringify(targetRef)}, kind: ${JSON.stringify(kind)} },
+        }));
+      } finally { Date.now = realNow; }
+      return true;
+    })()`);
+    const runExpiredInvalidClick = async (label: string, targetRef: string, kind: string, expectVerificationRead: boolean) => {
+      const requestsBefore = await evaluate<number>('window.__requests.length');
+      const writesBefore = await evaluate<number>('window.__writes.length');
+      const visitCallsBefore = (await readVisitCalls()).length;
+      const auditBefore = await loadVisitAuditRows();
+      const countsBefore = await visitDbCounts();
+      await clickWithExpiredIntake(targetRef, kind);
+      await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code/attention',
+        `${label} 安全退回 /code/attention`, 20_000);
+      await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), Boolean,
+        `${label} 通知已失效提示`, 15_000);
+      await delay(300);
+      const requests = (await evaluate<string[]>('window.__requests.slice()')).slice(requestsBefore);
+      const writes = (await evaluate<string[]>('window.__writes.slice()')).slice(writesBefore);
+      const visitCalls = (await readVisitCalls()).slice(visitCallsBefore);
+      check(visitCalls.length === 0, `${label} 出现 /visits* 请求: ${JSON.stringify(visitCalls)}`);
+      check(!requests.some((item) => item.includes('/api/v1/code/attention/visits')),
+        `${label} 出现 /visits* 网络请求: ${JSON.stringify(requests.filter((item) => item.includes('/visits')))}`);
+      check(writes.length === 0, `${label} 出现写请求: ${JSON.stringify(writes)}`);
+      const auditAfter = await loadVisitAuditRows();
+      check(JSON.stringify(auditAfter.events.map((e) => [e.id, e.read_at, e.ignored_at, e.settled_at])) ===
+        JSON.stringify(auditBefore.events.map((e) => [e.id, e.read_at, e.ignored_at, e.settled_at])),
+        `${label} 改变了库内事项状态`);
+      const countsAfter = await visitDbCounts();
+      check(JSON.stringify(countsAfter) === JSON.stringify(countsBefore), `${label} 新增访问/批次/临时引用`);
+      check(requests.some((item) => item.includes('/lineage')) === expectVerificationRead,
+        `${label} lineage 读取不符合预期: ${JSON.stringify(requests)}`);
+      check(requests.some((item) => item.includes('sourceId=')) === expectVerificationRead,
+        `${label} 精确原卡读取不符合预期: ${JSON.stringify(requests)}`);
+      await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), (value) => !value,
+        `${label} 失效提示消失`, 8_000);
+      return { label, path: '/code/attention', staleToast: true, visitCalls: 0, writes: 0,
+        requestCount: requests.length, dbVisits: countsAfter };
+    };
+    const biz48Unmapped = await runExpiredInvalidClick('M2-BIZ-48 无映射', 'nt_s22r32_unmapped_00000001', 'approval', false);
+    // 已失效：新建有效审批与映射后把切点推到当前时刻，原卡变历史/不可见，再以过期 intake 点击其通知。
+    const target48 = await sendApprovalEvent('S22_R32_48_INACTIVE_TARGET');
+    const mapping48 = await waitMappingFor(target48.approval_id);
+    await waitWatermarkAtLeast(mapping48.revision ?? '0');
+    await bundle.dbContext.query(`UPDATE code_sessions SET attention_archived_through_at = clock_timestamp() WHERE id = $1`, [session.id]);
+    await delay(250);
+    const biz48Inactive = await runExpiredInvalidClick('M2-BIZ-48 已失效', mapping48.ref, 'approval', true);
+    results.biz48ExpiredIntake = {
+      unmapped: biz48Unmapped, inactive: biz48Inactive,
+      capabilityIntakeExpiresAt: capabilityEvidence.intakeExpiresAt,
+      watermarkValidUntil: latestWatermark.watermarkValidUntil,
+    };
 
     results.boundaries = '真实 Fastify Hub、隔离 PostgreSQL 16.13、真实 HTTP/WS 与无头 Chrome；通知与权限为浏览器替身；未验 Tauri/Android 真机、系统锁屏权限弹窗与通知冷起自动标读（留 S22/S26）';
     await writeFile(path.join(evidenceDir, 'browser-results.json'), `${JSON.stringify(results, null, 2)}\n`, 'utf8');

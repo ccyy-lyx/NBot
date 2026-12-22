@@ -29,15 +29,22 @@ export type AttentionRenderedEntry = Readonly<{
 
 /** S22：访问同步状态；对应原批、原范围或当前能力的明确中文状态。 */
 export type AttentionVisitSyncState = 'idle' | 'pending' | 'accepted' | 'partial' | 'stale' | 'unknown' | 'closed';
+/** S22 第 32 轮：closed 终态细分——有变更完成、零变更无需标记、未完成即关闭；供通知提示跟随真实结果。 */
+export type AttentionVisitClosedReason = 'changed' | 'no-change' | 'incomplete';
 export interface AttentionVisitSync {
   visitId: number;
   sessionId: string;
   state: AttentionVisitSyncState;
   message: string | null;
+  /** S22 第 32 轮：服务端逐项结果确认的实际改读条数（仅 changed=true 计入）。 */
+  changedCount?: number;
+  /** S22 第 32 轮：closed 终态原因，区分确有更新、零变更与未完成关闭。 */
+  closedReason?: AttentionVisitClosedReason;
 }
-/** S22：能力发现状态；区分就绪、自动暂停、旧 Hub、升级拒绝、会话升级、网络失败与无权。 */
+/** S22：能力发现状态；区分未探测、实际探测在途、就绪、自动暂停、旧 Hub、升级拒绝、会话升级、网络失败、探测失败与无权。 */
 export type AttentionCapabilityState =
-  | 'unknown' | 'ready' | 'paused' | 'old-hub' | 'upgrade-required' | 'session-upgrade' | 'network-error' | 'denied';
+  | 'unknown' | 'probing' | 'ready' | 'paused' | 'old-hub' | 'upgrade-required' | 'session-upgrade'
+  | 'network-error' | 'failed' | 'denied';
 export interface AttentionCapabilityView {
   state: AttentionCapabilityState;
   manualRead: boolean;
@@ -63,6 +70,8 @@ export type AttentionVisitEvidence = Readonly<{
   permissionGeneration: string;
   intake: string | null;
   intakeExpiresAt: string | null;
+  /** S22 第 32 轮：点击前缓存 intake 不可用的原因（可用时为 null）：expired=曾取得但已过期；unavailable=尚未取得（未探测或探测失败）。 */
+  intakeUnavailable: 'expired' | 'unavailable' | null;
   watermark: AttentionWatermarkEvidence;
   selectedIds: readonly string[];
   chunks: readonly AttentionVisitKChunk[];
@@ -82,6 +91,8 @@ export type AttentionClickInput = Readonly<{
   watermark: AttentionWatermarkEvidence;
   intake: string | null;
   intakeExpiresAt: string | null;
+  /** S22 第 32 轮：点击前缓存 intake 不可用的原因（可用时为 null）；只读本地内存证据，不触发网络请求。 */
+  intakeUnavailable: 'expired' | 'unavailable' | null;
   manualRead: boolean;
   automaticRead: boolean;
 }>;
@@ -267,6 +278,8 @@ const visitClosedMessage = '本次打开已结束，未完成的批次已取消�
 // S22 第 31 轮：intake 提前到期安全余量与未确认写阻挡期访问提示。
 const INTAKE_SAFETY_MARGIN_MS = 5_000;
 const visitIntakeExpiredMessage = '访问凭证已过期，本次打开不会自动标为已读，请重新进入会话后重试。';
+// S22 第 32 轮：首轮能力探测失败（如 5xx）或尚未取得凭证时的明确只读提示，不伪造能力通过。
+const visitCapabilityUnavailableMessage = '暂时无法确认自动标读能力，本次打开不会自动标为已读，请稍后重新进入会话重试。';
 const visitBlockedByUnknownWriteMessage = '上一笔修改结果尚未确认，本次打开不会自动标为已读；请先在收件箱刷新核对。';
 const attentionReadClientUpgradeCode = 'ATTENTION_READ_CLIENT_UPGRADE';
 const attentionSessionUpgradeCode = 'ATTENTION_SESSION_UPGRADE';
@@ -670,17 +683,21 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         publish({ capability: { state: 'old-hub', manualRead: false, automaticRead: false, message: upgradeMessage } });
         return;
       }
-      if (error.status === 0 && error.code !== 'SERVICE_CHANGED') {
+      if (error.status === 0 && error.code === 'SERVICE_CHANGED') return; // 切服由上层换代，旧作用域不再发布状态
+      if (error.status === 0) {
         publish({ capability: { state: 'network-error', manualRead: false, automaticRead: false, message: visitNetworkMessage } });
         return;
       }
     }
     if (text) publish({ error: text });
+    // S22 第 32 轮：5xx 等未归类失败必须结束本次准备并进入明确失败态，绝不把探测留在未决等待或伪造能力通过。
+    publish({ capability: { state: 'failed', manualRead: false, automaticRead: false, message: visitCapabilityUnavailableMessage } });
   }, [publish]);
 
   /**
    * S22 第 31 轮：同绑定单飞能力探测——后台刷新、点击前准备与到期淘汰共用一条在途请求。
-   * 仅在当前绑定没有有效 intake 时发起；成功后写入缓存，失败按既有状态映射，绝不画成需升级或回退旧写。
+   * S22 第 32 轮：真正发出请求前进入 probing，失败（含 5xx）结束在途并给出只读失败态；
+   * 成功后写入缓存，失败按既有状态映射，绝不画成需升级或回退旧写。
    */
   const ensureCapability = useCallback((identity: RequestIdentity): Promise<void> => {
     if (!newProtocol || !validOwnershipKey) return Promise.resolve();
@@ -711,6 +728,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     })();
     flight = { binding, promise };
     scope.capabilityFlight = flight;
+    // 实际探测在途：默认会话门槛只在此时等待；未探测（unknown）与已失败（failed）由各自状态处理。
+    publish({ capability: { state: 'probing', manualRead: false, automaticRead: false, message: null } });
     return promise;
   }, [api, acceptCapability, capabilityBinding, handleFailure, intakeStillValid, markCapabilityFailure, newProtocol, publish,
     scope, validOwnershipKey]);
@@ -1358,7 +1377,9 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
   /**
    * S22 第 31 轮：点击接收的同步入口冻结点击前有效输入（签名水位四字段、点击前有效 intake、归属键）。
    * 通知等异步入口必须在任何 await 之前调用并保存结果；后续只消费原冻结输入，绝不回读点击后更高的 Auth 水位。
-   * 若点击时没有同绑定有效 intake：本次保持只读，并异步刷新供下一次点击使用（不回填当前访问）。
+   * S22 第 32 轮：只读本地内存证据、零网络 I/O；点击时没有同绑定有效 intake 则本次只读，
+   * 能力刷新留到确认原卡有效且可读后由 freezeVisitEvidence 按需触发（供下一次点击，不回填当前访问）。
+   * 这样失效或无映射通知在核验前不会发出任何 /visits*（含能力探测）请求。
    */
   const captureClickInput = useCallback((): AttentionClickInput | null => {
     if (!newProtocol) return null;
@@ -1369,18 +1390,15 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     const watermark = readClickWatermark();
     if (!watermark) return null;
     const binding = capabilityBinding();
-    const capability = intakeStillValid(scope.capability, binding) ? scope.capability : null;
-    if (!capability && !isUnknownWriteBlocked()) {
-      const identity = api.captureRequestIdentity();
-      if (identity && identity.generation === authGeneration) void ensureCapability(identity);
-    }
+    const cached = binding && scope.capability?.binding === binding ? scope.capability : null;
+    const capability = intakeStillValid(cached, binding) ? cached : null;
     return Object.freeze({
       ownershipKey: validOwnershipKey as string, dataEpoch, permissionGeneration: pg, watermark,
       intake: capability?.intake ?? null, intakeExpiresAt: capability?.intakeExpiresAt ?? null,
+      intakeUnavailable: capability ? null : cached ? 'expired' : 'unavailable',
       manualRead: capability?.manualRead ?? false, automaticRead: capability?.automaticRead ?? false,
     });
-  }, [api, authGeneration, capabilityBinding, ensureCapability, intakeStillValid, isUnknownWriteBlocked, newProtocol,
-    readClickWatermark, scope, validOwnershipKey]);
+  }, [capabilityBinding, intakeStillValid, newProtocol, readClickWatermark, scope, validOwnershipKey]);
 
   /**
    * S22：浏览器事件处理器在任何 await 前同步冻结本次点击证据——
@@ -1406,6 +1424,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         frozen.dataEpoch !== dataEpoch || !isAttentionWatermarkFresh(frozen.watermark)) return null;
     const intakeUsable = Boolean(frozen.intake) && intakeDeadlineFresh(frozen.intakeExpiresAt);
     if (!intakeUsable && !isUnknownWriteBlocked()) {
+      // 已确认要进入访问（含原卡有效且可读）后才按需刷新下一次点击的能力；点击瞬间本身零网络 I/O。
       const identity = api.captureRequestIdentity();
       if (identity && identity.generation === authGeneration) void ensureCapability(identity);
     }
@@ -1424,6 +1443,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       entryId, entrySeq, dataEpoch, permissionGeneration: pg,
       intake: intakeUsable ? frozen.intake : null,
       intakeExpiresAt: intakeUsable ? frozen.intakeExpiresAt : null,
+      intakeUnavailable: intakeUsable ? null : frozen.intake ? 'expired' : frozen.intakeUnavailable,
       watermark: frozen.watermark, selectedIds: Object.freeze(selectedIds), chunks: Object.freeze(k.chunks),
       candidateDigest: k.candidateDigest, candidateCount: k.candidateCount, candidateChunkCount: k.candidateChunkCount,
       manualRead: intakeUsable ? frozen.manualRead : false,
@@ -1518,8 +1538,6 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     }
     // 缺证的新版访问：不登记访问、不写读态，逐来源保持提醒（绝不回退旧 read）。
     if (!evidence) return;
-    // S22 第 31 轮：未确认写阻挡期间禁止从任何入口（含侧栏）启动自动标读，零新增 /visits* 与业务写。
-    if (isUnknownWriteBlocked()) return;
     if (scope.activatedVisit === visit.id) return;
     const signal = visit.controller.signal;
     const identity = visit.identity;
@@ -1529,14 +1547,19 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     if (stopped() || visit.ownerId !== ownerId) return;
     scope.activatedVisit = visit.id;
     const isForbidden = (error: unknown) => error instanceof ApiClientError && error.status === 403;
-    const setSync = (state: AttentionVisitSyncState, message: string | null = null) => {
+    const setSync = (state: AttentionVisitSyncState, message: string | null = null,
+      extra?: Pick<AttentionVisitSync, 'changedCount' | 'closedReason'>) => {
       if (scopeRef.current !== scope) return;
-      scope.visitSync = { visitId: visit.id, sessionId: visit.sessionId, state, message };
+      scope.visitSync = { visitId: visit.id, sessionId: visit.sessionId, state, message, ...extra };
       publish({
         visitSync: scope.visitSync,
         visitWarning: message ? { visitId: visit.id, sessionId: visit.sessionId, message } : null,
       });
     };
+    /** S22 第 32 轮：未确认写阻挡期内停止本次自动标读并给出只读提示；由 finally 关闭已登记访问，绝不补发新访问请求或最终写。 */
+    const stopForUnknownWrite = () => setSync('unknown', visitBlockedByUnknownWriteMessage);
+    // S22 第 31 轮：未确认写阻挡期间禁止从任何入口（含侧栏）启动自动标读，零新增 /visits* 与业务写。
+    if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
     const sleep = (ms: number) => new Promise<void>((resolve) => {
       const onAbort = () => { clearTimeout(timer); resolve(); };
       const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
@@ -1565,7 +1588,10 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
           return;
         }
         if (error.status === 409) {
-          if (error.code === visitErrorCodes.VISIT_CLOSED) { setSync('closed', visitClosedMessage); return; }
+          if (error.code === visitErrorCodes.VISIT_CLOSED) {
+            setSync('closed', visitClosedMessage, { closedReason: 'incomplete' });
+            return;
+          }
           setSync('stale', visitStaleMessage);
           return;
         }
@@ -1606,7 +1632,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       if (refreshIdentity && refreshIdentity.generation === authGeneration && !isUnknownWriteBlocked()) {
         void ensureCapability(refreshIdentity);
       }
-      setSync('stale', visitIntakeExpiredMessage);
+      // S22 第 32 轮：曾取得但已过期提示过期；从未取得（未探测/探测失败）提示能力暂不可确认，不伪造通过。
+      setSync('stale', evidence.intakeUnavailable === 'expired' ? visitIntakeExpiredMessage : visitCapabilityUnavailableMessage);
       return;
     }
     if (!evidence.automaticRead) {
@@ -1636,6 +1663,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     // 登记请求不挂 visit 中止信号：卸载/切走时保留回执到达后立即关闭原访问，避免服务端访问滞留 900s。
     let created: AttentionVisitDto | null = null;
     for (let attempt = 0; attempt < 2 && !created; attempt += 1) {
+      // S22 第 32 轮：登记重试前再次复核未确认写阻挡，阻挡期零新增 POST /visits。
+      if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
       try {
         created = await api.createAttentionVisit(visitBody, undefined, identity, pg);
       } catch (error) {
@@ -1673,6 +1702,9 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
         if (stopped()) return;
         let submitted = false;
         for (let attempt = 0; attempt < 2 && !submitted; attempt += 1) {
+          if (stopped()) return;
+          // S22 第 32 轮：后续分块与失败重试前复核未确认写阻挡，阻挡期零新增分块请求。
+          if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
           try {
             await api.submitAttentionVisitKChunk({
               visitId, chunkNo: chunk.chunkNo, pageProof: chunk.pageProof, digest: chunk.digest,
@@ -1698,6 +1730,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     let pollMs = 60;
     let statusFailures = 0;
     for (let polls = 0; polls < 20000 && !stopped(); polls += 1) {
+      // S22 第 32 轮：等待结束、下次查询原批状态前复核未确认写阻挡；阻挡后停止访问并关闭原批，不再补发任何请求。
+      if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
       try {
         status = await api.getAttentionVisitStatus({ visitId, entrySeq }, signal, identity);
         statusFailures = 0;
@@ -1715,7 +1749,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       if (status.sealed) break;
       if (status.queueState === 'closed' || status.queueState === 'expired' || status.closedAt) {
         closeRegisteredVisit(true);
-        setSync('closed', visitClosedMessage);
+        setSync('closed', visitClosedMessage, { closedReason: 'incomplete' });
         return;
       }
       if (status.scanDone && status.candidateChunkCount === evidence.candidateChunkCount &&
@@ -1735,8 +1769,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
 
     const totalBatches = status.totalBatches;
     if (!totalBatches) {
-      // 原访问范围没有可核对来源（均已读/结清/不在范围）：无写完成并关闭。
-      setSync('closed', null);
+      // 原访问范围没有可核对来源（均已读/结清/不在范围）：无写完成并关闭；明确记为零变更，不声称已标读。
+      setSync('closed', null, { changedCount: 0, closedReason: 'no-change' });
       closeRegisteredVisit();
       return;
     }
@@ -1756,7 +1790,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     for (let batchNo = 1; batchNo <= totalBatches; batchNo += 1) {
       if (stopped()) return;
       // S22 第 31 轮：未确认写阻挡在接纳与最终提交前共用，发现阻挡即停止并关闭原访问，绝不发最终写。
-      if (isUnknownWriteBlocked()) return;
+      if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
       setSync('pending', null);
       let accepted: AttentionVisitBatchAccept | null = null;
       try {
@@ -1769,6 +1803,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
           // 接纳回执丢失：只查原批状态，不盲重试（提交许可只随原回执下发）。
           const probed = await probeBatchState(visitId, batchNo, entrySeq, signal);
           if (stopped()) return;
+          // S22 第 32 轮：状态查询等待期间形成阻挡后，不再应用新结果或继续后续批次，零新增访问请求。
+          if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
           if (probed?.state === 'committed' && probed.resultSummary) {
             applyResult(probed.resultSummary);
             await refreshView();
@@ -1784,7 +1820,9 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
       // 同一事件循环同步复核：当前 entryId/entrySeq 与原访问未变、页面仍可读、身份同代；检查与最终提交之间不 await。
       if (scopeRef.current !== scope || scope.visit !== visit || signal.aborted ||
           !api.isRequestIdentityCurrent(identity) || (contextRef.current?.permissionGeneration ?? null) !== pg ||
-          scope.activatedVisit !== visit.id || isUnknownWriteBlocked()) return;
+          scope.activatedVisit !== visit.id) return;
+      // S22 第 32 轮：最终提交前同一事件循环复核未确认写阻挡，阻挡期绝不发 PATCH /visits/read。
+      if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
       setSync('accepted', null);
       let result: AttentionVisitReadResult | null = null;
       try {
@@ -1800,6 +1838,8 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
           // 回执丢失：先只查原批；仍为 accepted 且页面仍在时按同一许可补送最多一次。
           const probed = await probeBatchState(visitId, batchNo, entrySeq, signal);
           if (stopped()) return;
+          // S22 第 32 轮：原批状态查询等待期间形成未确认写阻挡时，即使返回 accepted 也绝不重发最终写。
+          if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
           if (probed?.state === 'committed' && probed.resultSummary) {
             result = probed.resultSummary;
           } else if (probed?.state === 'accepted') {
@@ -1811,6 +1851,7 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
               if (unknownWriteResult(retryError)) {
                 const after = await probeBatchState(visitId, batchNo, entrySeq, signal);
                 if (stopped()) return;
+                if (isUnknownWriteBlocked()) { stopForUnknownWrite(); return; }
                 if (after?.state === 'committed' && after.resultSummary) result = after.resultSummary;
               } else {
                 handleVisitError(retryError);
@@ -1834,9 +1875,13 @@ export function useCodeAttention({ api, ownerId, authGeneration, open, contextKe
     if (stopped()) return;
     if (outcomes.ambiguous > 0 || outcomes.eligibleUnchanged > 0) {
       // 逐条难判或未写成的事项继续提醒；已证旧项照常标读，绝不把整批保留或漏掉已证旧项。
-      setSync('partial', visitPartialMessage);
+      setSync('partial', visitPartialMessage, { changedCount: outcomes.changed });
+    } else if (outcomes.changed > 0) {
+      // S22 第 32 轮：确有服务端确认的改读，通知提示才可声称已自动核对并标记已读。
+      setSync('closed', null, { changedCount: outcomes.changed, closedReason: 'changed' });
     } else {
-      setSync('closed', null);
+      // 零变更（如原卡仍活动但已读、范围内无可标项）：真实表达无变更/已读，不声称本次标读。
+      setSync('closed', null, { changedCount: 0, closedReason: 'no-change' });
     }
     closeRegisteredVisit();
     } finally {
