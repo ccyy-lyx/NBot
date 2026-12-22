@@ -693,6 +693,70 @@ export function setApiBaseUrl(url: string): void {
   }
 }
 
+/** R8-BIZ-5：项目删除/撤权查询结果，与后端 GET /api/v1/code/projects/:id/revocation 契约一致。 */
+export interface ProjectRevocationStatus {
+  deleted: boolean;
+  workerCleanupPending: boolean;
+}
+
+const PROJECT_REVOCATION_RECONCILE_TIMEOUT_MS = 5000;
+
+function parseAuthorizedProjectDeleteResult(
+  requestedId: string,
+  data: unknown
+): { deletedId: string; workerCleanupPending?: boolean } | null {
+  if (!data || typeof data !== 'object') return null;
+  const record = data as { deletedId?: unknown; workerCleanupPending?: unknown };
+  if (typeof record.deletedId !== 'string') return null;
+  const deletedId = record.deletedId.trim();
+  if (!deletedId || deletedId.toLowerCase() !== requestedId.trim().toLowerCase()) return null;
+  if (record.workerCleanupPending !== undefined && typeof record.workerCleanupPending !== 'boolean') return null;
+  return record.workerCleanupPending === true
+    ? { deletedId: requestedId, workerCleanupPending: true }
+    : { deletedId: requestedId };
+}
+
+function parseProjectRevocationStatus(data: unknown): ProjectRevocationStatus | null {
+  if (!data || typeof data !== 'object') return null;
+  const record = data as { deleted?: unknown; workerCleanupPending?: unknown };
+  if (typeof record.deleted !== 'boolean' || typeof record.workerCleanupPending !== 'boolean') return null;
+  return { deleted: record.deleted, workerCleanupPending: record.workerCleanupPending };
+}
+
+/** 仅断网/超时(status 0)与网关 502/504 可能已在服务端提交；明确 4xx 及其他状态必须原样上抛。 */
+function isPossiblyCommittedProjectDeleteError(error: unknown): error is ApiClientError {
+  return error instanceof ApiClientError && (error.status === 0 || error.status === 502 || error.status === 504);
+}
+
+/**
+ * R8-BIZ-5：项目删除首次对账未确认时的结构化错误。
+ * `deleted` 为 false 表示服务端确认项目仍未删除；为 null 表示核对暂不可用、结果未知。
+ */
+export class ProjectDeleteUnconfirmedError extends ApiClientError {
+  public readonly projectId: string;
+  public readonly deleted: boolean | null;
+  public readonly workerCleanupPending: boolean | null;
+
+  constructor(
+    projectId: string,
+    deleted: boolean | null,
+    workerCleanupPending: boolean | null,
+    userMessage: string
+  ) {
+    super(0, {
+      code: ErrorCode.INTERNAL_ERROR,
+      message: deleted === false
+        ? 'Project revocation confirmed no deletion'
+        : 'Project revocation outcome is pending verification',
+      userMessage,
+    });
+    this.name = 'ProjectDeleteUnconfirmedError';
+    this.projectId = projectId;
+    this.deleted = deleted;
+    this.workerCleanupPending = workerCleanupPending;
+  }
+}
+
 export class NBotApiClient {
   private readonly hooks: ApiHooks;
   private refreshingPromise: Promise<RefreshOutcome> | null = null;
@@ -2140,20 +2204,59 @@ export class NBotApiClient {
   }
 
   public async deleteAuthorizedProject(id: string): Promise<{ deletedId: string; workerCleanupPending?: boolean }> {
+    const originIdentity = this.captureRequestIdentity();
     try {
-      return await this.request(`/api/v1/code/projects/${id}`, { method: 'DELETE' });
+      const raw = await this.request<unknown>(`/api/v1/code/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      // 200 成功包必须携带与本项目一致的有效 deletedId，且清理标记（如有）为布尔；否则按可能已提交继续对账。
+      const confirmed = parseAuthorizedProjectDeleteResult(id, raw);
+      if (confirmed) return confirmed;
     } catch (error) {
-      if (!(error instanceof ApiClientError) || error.status !== 0) throw error;
-      const status = await this.request<{ deleted: boolean; workerCleanupPending: boolean }>(
-        `/api/v1/code/projects/${id}/revocation`, { timeoutMs: 5000 },
-      ).catch(() => null);
-      if (status?.deleted) return { deletedId: id, workerCleanupPending: status.workerCleanupPending };
+      // 仅断网/超时(status 0)、网关 502/504 可能已提交；明确 4xx/其他 5xx 原样上抛，不伪装成功也不盲目对账。
+      if (!isPossiblyCommittedProjectDeleteError(error)) throw error;
+      // 切服时 requestWithOrigin 抛出的 SERVICE_CHANGED 直接上抛，绝不向新服务查询旧项目。
+      if (error.code === SERVICE_CHANGED_CODE) throw error;
+    }
+    // 对账必须仍属于发起请求的账号/服务/登录；身份已切换时不得用新身份查询旧项目结果。
+    if (!originIdentity || !this.isRequestIdentityCurrent(originIdentity)) {
+      throw new ProjectDeleteUnconfirmedError(
+        id, null, null, '登录状态或服务地址已变化，旧删除结果无法核对，请重新进入会话'
+      );
+    }
+    let status: ProjectRevocationStatus;
+    try {
+      status = await this.getAuthorizedProjectRevocation(id);
+    } catch (error) {
+      // 明确的权限/校验失败（401/403/400/409 等）原样上抛；仅接口缺失或暂不可用记为结果未知。
+      if (error instanceof ApiClientError && error.status >= 400 && error.status < 500 && error.status !== 404) {
+        throw error;
+      }
+      throw new ProjectDeleteUnconfirmedError(id, null, null, '暂时无法确认删除结果，请稍后重新核对');
+    }
+    if (status.deleted) {
+      return status.workerCleanupPending
+        ? { deletedId: id, workerCleanupPending: true }
+        : { deletedId: id };
+    }
+    throw new ProjectDeleteUnconfirmedError(
+      id, false, status.workerCleanupPending, '项目仍在工作区列表中，尚未确认删除，可重新核对删除结果或重试删除'
+    );
+  }
+
+  /** R8-BIZ-5：按项目 ID 查询删除/撤权结果；响应字段不是精确布尔值时按未确认处理。 */
+  public async getAuthorizedProjectRevocation(id: string): Promise<ProjectRevocationStatus> {
+    const raw = await this.request<unknown>(
+      `/api/v1/code/projects/${encodeURIComponent(id)}/revocation`,
+      { timeoutMs: PROJECT_REVOCATION_RECONCILE_TIMEOUT_MS }
+    );
+    const status = parseProjectRevocationStatus(raw);
+    if (!status) {
       throw new ApiClientError(0, {
         code: ErrorCode.INTERNAL_ERROR,
-        message: 'Project revocation outcome is pending verification',
-        userMessage: '尚未确认撤权结果，刷新工作区后可再次查询',
+        message: 'Invalid project revocation status payload',
+        userMessage: '暂时无法确认删除结果，请稍后重新核对',
       });
     }
+    return status;
   }
 
   public listCodeSessions(

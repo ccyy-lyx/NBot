@@ -1393,9 +1393,12 @@ async function main() {
       heartbeatTimer.unref?.();
       workerHeartbeatTimer = heartbeatTimer;
       socket.on('message', (raw) => {
-        const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string };
+        const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string; params?: Record<string, unknown> };
         if (frame.reqId && frame.method && socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data: {} }));
+          const data = frame.method === 'projects.sync_dirs'
+            ? { authorizedDirs: Array.isArray(frame.params?.authorizedDirs) ? frame.params.authorizedDirs : [], authorizationApplied: true }
+            : {};
+          socket.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
         }
       });
       socket.on('close', () => {
@@ -1405,7 +1408,8 @@ async function main() {
       });
       socket.send(JSON.stringify({
         type: 'worker.hello',
-        payload: { installId: workerInstallId, nodeKey: 's25-worker', agents: { codex: { ready: true } }, dispatchProtocol: 1, receiptStoreId: workerReceiptStoreId },
+        payload: { installId: workerInstallId, nodeKey: 's25-worker', agents: { codex: { ready: true } }, dispatchProtocol: 1,
+          authorizationSync: 3, receiptStoreId: workerReceiptStoreId },
       }));
       sendHeartbeat();
     };

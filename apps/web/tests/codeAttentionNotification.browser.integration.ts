@@ -514,9 +514,12 @@ async function main() {
     worker = new WebSocket(`${hubUrl.replace(/^http/, 'ws')}/ws/worker`, { headers: { 'x-worker-token': workerToken } });
     await once(worker, 'open');
     worker.on('message', (raw) => {
-      const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string };
+      const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string; params?: Record<string, unknown> };
       if (frame.reqId && frame.method && worker?.readyState === WebSocket.OPEN) {
-        worker.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data: {} }));
+        const data = frame.method === 'projects.sync_dirs'
+          ? { authorizedDirs: Array.isArray(frame.params?.authorizedDirs) ? frame.params.authorizedDirs : [], authorizationApplied: true }
+          : {};
+        worker.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
       }
     });
     worker.send(JSON.stringify({
@@ -526,6 +529,7 @@ async function main() {
         nodeKey: 's24-test-worker',
         agents: { codex: { ready: true } },
         dispatchProtocol: 1,
+        authorizationSync: 3,
         receiptStoreId: randomUUID(),
       },
     }));

@@ -102,6 +102,7 @@ import {
   getApiBaseGeneration,
   getApiBaseUrl,
   getQueueRequestIdentityKey,
+  ProjectDeleteUnconfirmedError,
   subscribeApiBaseChange,
   type NBotApiClient,
   type QueueRequestIdentity,
@@ -290,6 +291,34 @@ function notificationOpenDetail(
   if (current?.state === 'partial') return '部分事项未能自动标为已读，请打开收件箱查看。';
   if (current?.state === 'stale' || current?.state === 'unknown') return '未能自动标为已读，请打开收件箱查看或重新进入会话。';
   return '正在核对并标记已读…';
+}
+
+/** R8-BIZ-5：工作区删除核对项绑定请求发起时的账号与服务来源归属，身份切换后旧结果不得写入新状态。 */
+type ProjectDeleteOwnership = {
+  apiBase: string;
+  serviceGeneration: number;
+  userId: string;
+  loginInstanceId: string;
+  authGeneration: number;
+};
+
+type ProjectDeleteFollowup = {
+  projectId: string;
+  projectName: string;
+  ownership: ProjectDeleteOwnership;
+  /** not_deleted=项目仍在列表；cleanup_pending=已删除待 Worker 确认清理；unverified=核对结果暂不可用 */
+  state: 'not_deleted' | 'cleanup_pending' | 'unverified';
+  error: string | null;
+};
+
+function sameProjectDeleteOwnership(a: ProjectDeleteOwnership, b: ProjectDeleteOwnership): boolean {
+  return (
+    a.apiBase === b.apiBase &&
+    a.serviceGeneration === b.serviceGeneration &&
+    a.userId === b.userId &&
+    a.loginInstanceId === b.loginInstanceId &&
+    a.authGeneration === b.authGeneration
+  );
 }
 
 export function AppContent({ initialPath }: AppRouterProps) {
@@ -553,6 +582,10 @@ export function AppContent({ initialPath }: AppRouterProps) {
       codeExtraSessions[activeCodeSessionId] ?? null
     : null;
   const activeWorktree = activeCodeSessionId ? codeWorktreeBySession[activeCodeSessionId] : null;
+  /** R8-BIZ-5：删除未确认的工作区续查项；按发起时身份归属隔离，切换账号/登录/服务即清除。 */
+  const [projectDeleteFollowups, setProjectDeleteFollowups] = useState<Record<string, ProjectDeleteFollowup>>({});
+  const [projectDeleteRecheckingId, setProjectDeleteRecheckingId] = useState<string | null>(null);
+  const projectDeleteInflightRef = useRef<Set<string>>(new Set());
   const [contextResubmissions, setContextResubmissions] = useState<Record<string, ContextQueuedSend[]>>({});
   // 账号变化后，旧请求不能使用新账号凭据继续读取旧会话。
   const codeAccountRef = useRef({ userId, version: 0 });
@@ -584,6 +617,46 @@ export function AppContent({ initialPath }: AppRouterProps) {
   // 原事项终态缓存与请求快照按服务地址、账号、登录代、权限代和数据代共同换代；
   // 任一变化同步丢弃在途请求与结清记忆，避免恢复后同 UUID 待办被旧代结果挡住。
   const apiBaseUrl = authApiBase || getApiBaseUrl();
+  // R8-BIZ-5：项目删除与续查绑定发起时的账号与服务来源归属；身份切换立即换代并清除旧续查入口。
+  const projectDeleteOwnership = useMemo<ProjectDeleteOwnership | null>(() => {
+    if (!isOwnerRole || !userId || !loginInstanceId) return null;
+    return { apiBase: apiBaseUrl, serviceGeneration: authServiceGeneration, userId, loginInstanceId, authGeneration };
+  }, [isOwnerRole, userId, loginInstanceId, apiBaseUrl, authServiceGeneration, authGeneration]);
+  const projectDeleteOwnershipRef = useRef<ProjectDeleteOwnership | null>(projectDeleteOwnership);
+  projectDeleteOwnershipRef.current = projectDeleteOwnership;
+  const projectDeleteOwnershipKey = projectDeleteOwnership
+    ? JSON.stringify([
+        projectDeleteOwnership.apiBase,
+        projectDeleteOwnership.serviceGeneration,
+        projectDeleteOwnership.userId,
+        projectDeleteOwnership.loginInstanceId,
+        projectDeleteOwnership.authGeneration,
+      ])
+    : null;
+  const projectDeleteOriginRef = useRef<{ key: string | null; epoch: number }>({
+    key: projectDeleteOwnershipKey,
+    epoch: 0,
+  });
+  if (projectDeleteOriginRef.current.key !== projectDeleteOwnershipKey) {
+    projectDeleteOriginRef.current = {
+      key: projectDeleteOwnershipKey,
+      epoch: projectDeleteOriginRef.current.epoch + 1,
+    };
+  }
+  const projectDeleteEpochRef = useRef(projectDeleteOriginRef.current.epoch);
+  projectDeleteEpochRef.current = projectDeleteOriginRef.current.epoch;
+  useEffect(() => {
+    setProjectDeleteFollowups((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    setProjectDeleteRecheckingId(null);
+    projectDeleteInflightRef.current.clear();
+  }, [projectDeleteOwnershipKey]);
+  const visibleProjectDeleteFollowups = useMemo(
+    () => (projectDeleteOwnership
+      ? Object.values(projectDeleteFollowups).filter((entry) =>
+          sameProjectDeleteOwnership(entry.ownership, projectDeleteOwnership))
+      : []),
+    [projectDeleteFollowups, projectDeleteOwnership]
+  );
   const tokenContext = readAccessTokenContext(accessToken);
   const tokenBindingKey = JSON.stringify([
     apiBaseUrl, authServiceGeneration, userId ?? '', authGeneration, tokenContext.sid ?? '', tokenContext.dataEpoch ?? '',
@@ -1712,13 +1785,39 @@ export function AppContent({ initialPath }: AppRouterProps) {
     [api, navigate, refreshCodeWorkspace, showToast, leaveAttentionVisit]
   );
 
+  const clearProjectDeleteFollowup = useCallback((projectId: string) => {
+    setProjectDeleteFollowups((prev) => {
+      if (!(projectId in prev)) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      return next;
+    });
+  }, []);
+
   const handleRemoveWorkspace = useCallback(
     async (projectId: string) => {
+      const origin = projectDeleteOwnershipRef.current;
+      const originEpoch = projectDeleteEpochRef.current;
+      const originSession = api.captureRequestIdentity();
       const target = codeStatus?.projects.find(
         (project) => project.id === projectId
       );
+      if (!origin || !originSession) {
+        showToast('取消授权失败', '登录状态已变化，请重新进入会话');
+        return;
+      }
+      if (projectDeleteInflightRef.current.has(projectId)) return;
+      projectDeleteInflightRef.current.add(projectId);
+      const isOriginCurrent = () =>
+        projectDeleteEpochRef.current === originEpoch &&
+        getApiBaseUrl() === origin.apiBase &&
+        projectDeleteOwnershipRef.current !== null &&
+        sameProjectDeleteOwnership(projectDeleteOwnershipRef.current, origin) &&
+        api.isRequestIdentityCurrent(originSession);
       try {
         const result = await api.deleteAuthorizedProject(projectId);
+        // 迟到响应属于旧账号/旧服务时零写入：不切会话、不改列表、不发提示。
+        if (!isOriginCurrent()) return;
         if (
           activeCodeSessionId &&
           codeSessions.some(
@@ -1731,23 +1830,125 @@ export function AppContent({ initialPath }: AppRouterProps) {
           setActiveCodeSessionId(null);
           setCodeDraftOpen(true);
         }
+        clearProjectDeleteFollowup(projectId);
+        if (result.workerCleanupPending) {
+          setProjectDeleteFollowups((prev) => ({
+            ...prev,
+            [projectId]: {
+              projectId,
+              projectName: target?.name ?? projectId,
+              ownership: origin,
+              state: 'cleanup_pending',
+              error: null,
+            },
+          }));
+        }
         await refreshCodeWorkspace();
+        if (!isOriginCurrent()) return;
         showToast(result.workerCleanupPending ? '已撤销授权，等待主力电脑确认停止和清理' : '已取消授权工作区', target?.name);
       } catch (err) {
+        if (!isOriginCurrent()) return;
+        if (err instanceof ProjectDeleteUnconfirmedError) {
+          setProjectDeleteFollowups((prev) => ({
+            ...prev,
+            [projectId]: {
+              projectId,
+              projectName: target?.name ?? projectId,
+              ownership: origin,
+              state: err.deleted === false ? 'not_deleted' : 'unverified',
+              error: err.deleted === false ? null : err.userMessage,
+            },
+          }));
+          showToast('等待确认撤权结果', err.userMessage);
+          return;
+        }
         showToast(
           err instanceof ApiClientError && err.status === 0 ? '等待确认撤权结果' : '取消授权失败',
           err instanceof ApiClientError ? err.userMessage : '请稍后重试'
         );
+      } finally {
+        projectDeleteInflightRef.current.delete(projectId);
       }
     },
     [
       activeCodeSessionId,
       api,
+      clearProjectDeleteFollowup,
       codeSessions,
       codeStatus,
       refreshCodeWorkspace,
       showToast,
       leaveAttentionVisit,
+    ]
+  );
+
+  const handleRecheckProjectDelete = useCallback(
+    async (projectId: string) => {
+      const entry = projectDeleteFollowups[projectId];
+      if (!entry) return;
+      const origin = projectDeleteOwnershipRef.current;
+      const originEpoch = projectDeleteEpochRef.current;
+      const originSession = api.captureRequestIdentity();
+      if (!origin || !originSession || !sameProjectDeleteOwnership(origin, entry.ownership)) {
+        clearProjectDeleteFollowup(projectId);
+        return;
+      }
+      const isOriginCurrent = () =>
+        projectDeleteEpochRef.current === originEpoch &&
+        getApiBaseUrl() === origin.apiBase &&
+        projectDeleteOwnershipRef.current !== null &&
+        sameProjectDeleteOwnership(projectDeleteOwnershipRef.current, origin) &&
+        api.isRequestIdentityCurrent(originSession);
+      setProjectDeleteRecheckingId(projectId);
+      try {
+        const status = await api.getAuthorizedProjectRevocation(projectId);
+        if (!isOriginCurrent()) return;
+        if (status.deleted) {
+          if (status.workerCleanupPending) {
+            setProjectDeleteFollowups((prev) => {
+              if (!(projectId in prev)) return prev;
+              return { ...prev, [projectId]: { ...entry, state: 'cleanup_pending', error: null } };
+            });
+            await refreshCodeWorkspace();
+            if (!isOriginCurrent()) return;
+            showToast('已确认取消授权，仍在等待主力电脑确认停止和清理', entry.projectName);
+            return;
+          }
+          clearProjectDeleteFollowup(projectId);
+          await refreshCodeWorkspace();
+          if (!isOriginCurrent()) return;
+          showToast('已确认取消授权工作区', entry.projectName);
+          return;
+        }
+        setProjectDeleteFollowups((prev) => {
+          if (!(projectId in prev)) return prev;
+          return { ...prev, [projectId]: { ...entry, state: 'not_deleted', error: null } };
+        });
+        await refreshCodeWorkspace();
+        if (!isOriginCurrent()) return;
+        showToast('尚未删除工作区', '项目仍在工作区列表中，可重新删除或稍后再次核对');
+      } catch (err) {
+        if (!isOriginCurrent()) return;
+        const message = err instanceof ApiClientError
+          ? err.userMessage
+          : '暂时无法确认删除结果，请稍后重新核对';
+        setProjectDeleteFollowups((prev) => {
+          if (!(projectId in prev)) return prev;
+          return { ...prev, [projectId]: { ...entry, state: 'unverified', error: message } };
+        });
+        showToast('无法确认删除结果', message);
+      } finally {
+        if (isOriginCurrent()) {
+          setProjectDeleteRecheckingId((current) => (current === projectId ? null : current));
+        }
+      }
+    },
+    [
+      api,
+      clearProjectDeleteFollowup,
+      projectDeleteFollowups,
+      refreshCodeWorkspace,
+      showToast,
     ]
   );
 
@@ -4734,6 +4935,47 @@ export function AppContent({ initialPath }: AppRouterProps) {
               </span>}
             </button>
           </header>
+        )}
+        {isOwner && visibleProjectDeleteFollowups.length > 0 && (
+          <section
+            role="region"
+            aria-label="工作区删除核对"
+            className="flex shrink-0 flex-col gap-1 border-b px-3 py-2 text-xs"
+            style={{ backgroundColor: 'var(--card-bg)', borderColor: 'var(--border)' }}
+          >
+            {visibleProjectDeleteFollowups.map((entry) => (
+              <div key={entry.projectId} className="flex flex-wrap items-center gap-2">
+                <span className="min-w-0 flex-1">
+                  {entry.state === 'not_deleted'
+                    ? `工作区「${entry.projectName}」尚未删除，项目仍在工作区列表中。`
+                    : entry.state === 'cleanup_pending'
+                      ? `已撤销授权工作区「${entry.projectName}」，等待主力电脑确认停止和清理。`
+                      : `暂时无法确认工作区「${entry.projectName}」是否已删除${entry.error ? `：${entry.error}` : '。'}`}
+                </span>
+                <button
+                  type="button"
+                  className="rounded-lg border px-2 py-1 font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                  style={{ borderColor: 'var(--border)' }}
+                  disabled={projectDeleteRecheckingId === entry.projectId}
+                  aria-busy={projectDeleteRecheckingId === entry.projectId}
+                  onClick={() => void handleRecheckProjectDelete(entry.projectId)}
+                >
+                  重新核对删除结果
+                </button>
+                {entry.state === 'not_deleted' && (
+                  <button
+                    type="button"
+                    className="rounded-lg border px-2 py-1 font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                    style={{ borderColor: 'var(--border)' }}
+                    disabled={projectDeleteRecheckingId === entry.projectId}
+                    onClick={() => void handleRemoveWorkspace(entry.projectId)}
+                  >
+                    重新删除
+                  </button>
+                )}
+              </div>
+            ))}
+          </section>
         )}
         <div className="min-h-0 flex-1 [&>div]:h-full">
       <AppShell

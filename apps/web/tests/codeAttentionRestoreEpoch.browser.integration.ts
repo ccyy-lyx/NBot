@@ -1614,9 +1614,12 @@ async function main() {
           worker = socket;
           await once(socket, 'open');
           socket.on('message', (raw) => {
-            const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string };
+            const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string; params?: Record<string, unknown> };
             if (frame.reqId && frame.method && socket.readyState === WebSocket.OPEN) {
-              socket.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data: {} }));
+              const data = frame.method === 'projects.sync_dirs'
+                ? { authorizedDirs: Array.isArray(frame.params?.authorizedDirs) ? frame.params.authorizedDirs : [], authorizationApplied: true }
+                : {};
+              socket.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
             }
           });
           socket.on('close', () => {
@@ -1627,7 +1630,7 @@ async function main() {
             type: 'worker.hello',
             payload: {
               installId: workerInstallId, nodeKey: 's23-worker', agents: { codex: { ready: true } },
-              dispatchProtocol: 1, receiptStoreId: workerReceiptStoreId,
+              dispatchProtocol: 1, authorizationSync: 3, receiptStoreId: workerReceiptStoreId,
             },
           }));
         };
@@ -2609,16 +2612,19 @@ async function main() {
         worker = socket;
         await once(socket, 'open');
         socket.on('message', (raw) => {
-          const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string };
+          const frame = JSON.parse(raw.toString()) as { reqId?: string; method?: string; params?: Record<string, unknown> };
           if (frame.reqId && frame.method && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data: {} }));
+            const data = frame.method === 'projects.sync_dirs'
+              ? { authorizedDirs: Array.isArray(frame.params?.authorizedDirs) ? frame.params.authorizedDirs : [], authorizationApplied: true }
+              : {};
+            socket.send(JSON.stringify({ type: 'rpc.response', reqId: frame.reqId, ok: true, data }));
           }
         });
         socket.send(JSON.stringify({
           type: 'worker.hello',
           payload: {
             installId: workerInstallId, nodeKey: 's23-worker', agents: { codex: { ready: true } },
-            dispatchProtocol: 1, receiptStoreId: workerReceiptStoreId,
+            dispatchProtocol: 1, authorizationSync: 3, receiptStoreId: workerReceiptStoreId,
           },
         }));
         await until(() => bundle!.workerHub.isQueueDispatchReady(), Boolean, `${options.label} Worker 注册`);
