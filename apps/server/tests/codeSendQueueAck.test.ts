@@ -600,12 +600,22 @@ describe('M1 S14 发送队列 Worker 回执', () => {
             preparation.release();
             const changed = await revoke;
             expect(changed.statusCode).toBe(200);
-            expect(changed.json().data).toEqual({ deletedId: projectId });
+            if (scenario === 'replay-revoke') {
+              // 批 C 两阶段契约：目录收紧证明先返，停止经精确 stopEpoch ACK 异步收口；
+              // replay 屏障刻意卡住登记期帧，此时待办保留且目录已收紧。
+              expect(changed.json().data).toEqual({ deletedId: projectId, workerCleanupPending: true });
+              expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toMatchObject([{ projectId,
+                directoriesApplied: true, stops: [expect.objectContaining({ sessionId, stopEpoch: '1', needsAck: true })] }]);
+            } else {
+              expect(changed.json().data).toEqual({ deletedId: projectId });
+            }
             const sync = workerRpc.mock.calls.findIndex(([method]) => method === 'projects.revoke');
             expect(sync).toBeGreaterThanOrEqual(0);
             expect(await workerRpc.mock.results[sync].value).toMatchObject({ authorizationApplied: true, projectId });
           }
-          expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toEqual([]);
+          if (scenario !== 'replay-revoke') {
+            expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toEqual([]);
+          }
           await readLocalNotes();
           await readInChat?.();
           expect(workerRuntime.client.pathGuard.isPathAuthorized(readOnlyFile)).toBe(false);
@@ -614,6 +624,11 @@ describe('M1 S14 发送队列 Worker 回执', () => {
         await waitFor(async () => closed === 1 ? true : null);
         replay.release();
         await waitFor(async () => bundle.workerHub.isRunDispatchReady() ? true : null);
+        if (scenario === 'replay-revoke') {
+          // 放行登记期重放后，精确 stopEpoch ACK 到达并结清持久撤权待办。
+          await vi.waitFor(async () => expect(await listProjectRevocations(bundle.dbContext, registered.nodeId)).toEqual([]), { timeout: 5000 });
+          expect(closed).toBe(1);
+        }
       }
       expect(closed).toBe(1);
       expect(executions).toBe(0);

@@ -64,6 +64,7 @@ import {
   advanceProjectRevocation, confirmRevokedSessionStop, findProjectRevocationNode, readProjectRevocationBatch,
   recordProjectRevocationProbe, PROJECT_REVOCATIONS_KEY, type CodeProjectRevocation,
 } from '../services/codeProjectRevocations.js';
+import { replayWorktreeCleanupIntents, WORKTREE_CLEANUPS_KEY } from '../services/codeWorktree.js';
 import type { ClientHub } from './clientHub.js';
 
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
@@ -553,7 +554,11 @@ export function buildDefaultAgentsStatus(
 }
 
 /** Worker 明确拒绝 RPC，与连接中断或传输超时区分。 */
-export class WorkerRpcRejection extends Error {}
+export class WorkerRpcRejection extends Error {
+  constructor(message: string, public readonly data?: unknown) {
+    super(message);
+  }
+}
 
 export class WorkerHub {
   private readonly answeringQuestions = new Map<string, Set<string>>();
@@ -972,7 +977,7 @@ export class WorkerHub {
             if (msg.ok) {
               pending.resolve(msg.data);
             } else {
-              pending.reject(new WorkerRpcRejection(msg.error || 'Worker RPC failed'));
+              pending.reject(new WorkerRpcRejection(msg.error || 'Worker RPC failed', msg.data));
             }
           }
           return;
@@ -1297,8 +1302,10 @@ export class WorkerHub {
       if (target) {
         const [claimed] = await tx.query<Registration>(
           `UPDATE worker_nodes SET install_id=$2,hostname=$3,platform=$4,online=TRUE,
-              agents_status=$5::jsonb || jsonb_build_object('${PROJECT_REVOCATIONS_KEY}',
-                COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb)),last_seen_at=NOW(),updated_at=NOW()
+              agents_status=$5::jsonb || jsonb_build_object(
+                '${PROJECT_REVOCATIONS_KEY}', COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+                '${WORKTREE_CLEANUPS_KEY}', COALESCE(agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+              last_seen_at=NOW(),updated_at=NOW()
             WHERE id=$1 AND (install_id=$2 OR install_id IS NULL) RETURNING id,install_id`,
           [target.id, installId, hostname, platform, agentStatus]
         );
@@ -1312,8 +1319,10 @@ export class WorkerHub {
          VALUES ($1, $2, $3, $4, TRUE, $5::jsonb, NOW(), NOW())
          ON CONFLICT (install_id) WHERE install_id IS NOT NULL DO UPDATE
            SET hostname=EXCLUDED.hostname, platform=EXCLUDED.platform, online=TRUE,
-               agents_status=EXCLUDED.agents_status || jsonb_build_object('${PROJECT_REVOCATIONS_KEY}',
-                 COALESCE(worker_nodes.agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb)), last_seen_at=NOW(), updated_at=NOW()
+               agents_status=EXCLUDED.agents_status || jsonb_build_object(
+                 '${PROJECT_REVOCATIONS_KEY}', COALESCE(worker_nodes.agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+                 '${WORKTREE_CLEANUPS_KEY}', COALESCE(worker_nodes.agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+               last_seen_at=NOW(), updated_at=NOW()
          RETURNING id, install_id`,
         [nodeKey, installId, hostname, platform, agentStatus]
       );
@@ -1424,6 +1433,39 @@ export class WorkerHub {
     }
   }
 
+  /**
+   * R8-ENG-6：隔离清理与全量授权快照（projects.sync_dirs / projects.revoke）共享安装级授权版本。
+   * 仅在当前控制连接匹配时推进代际并返回新版本；旧版本快照/撤权回包不得再作为现行证明。
+   */
+  public beginAuthorizationDirectoryChange(nodeId: string): number | undefined {
+    const connection = this.captureCodeControlConnection();
+    if (!connection || connection.nodeId !== nodeId) return undefined;
+    this.authorizationGeneration += 1;
+    return this.authorizationGeneration;
+  }
+
+  /** 清理 RPC 回包后按同一连接更新权威目录并推进代际；过期连接回包不得覆写。 */
+  public completeAuthorizationDirectoryChange(
+    nodeId: string,
+    expected: { identity: object; installId?: string | null } | null,
+    authorizedDirs?: unknown,
+  ): void {
+    const current = this.captureCodeControlConnection();
+    if (!expected || !current || current.nodeId !== nodeId || current.identity !== expected.identity ||
+        (current.installId ?? null) !== (expected.installId ?? null)) return;
+    if (Array.isArray(authorizedDirs)) {
+      this.activeAuthorizedDirs = authorizedDirs
+        .filter((dir): dir is string => typeof dir === 'string' && Boolean(dir.trim())).slice(0, 1000);
+    }
+    this.authorizationGeneration += 1;
+  }
+
+  /** R8-ENG-4：重连或周期补偿时重放持久化的隔离目录清理意图。 */
+  public async replayWorktreeCleanups(nodeId = this.nodeId): Promise<void> {
+    if (!nodeId) return;
+    await replayWorktreeCleanupIntents({ db: this.dbContext, workerHub: this, nodeId });
+  }
+
   private sendRevokedSessionStops(socket: WebSocket, revocations: CodeProjectRevocation[]): void {
     for (const { stops } of revocations) {
       for (const stop of stops) {
@@ -1496,6 +1538,13 @@ export class WorkerHub {
   public async retryProjectRevocations(): Promise<void> {
     const connection = this.captureCodeControlConnection();
     if (!connection) return;
+    // R8-ENG-4：周期补偿同时重放持久化的隔离目录清理意图；失败不影响撤权重放。
+    await this.replayWorktreeCleanups(connection.nodeId).catch((error: unknown) => {
+      this.logger.warn(
+        { errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+        '隔离目录清理意图重放失败'
+      );
+    });
     if (!(await readProjectRevocationBatch(this.dbContext, connection.nodeId)).length) return;
     await withCodeNodeAuthorization(this.dbContext, connection.nodeId, async () => {
       if (this.captureCodeControlConnection()?.identity !== connection.identity) return;
@@ -1558,11 +1607,11 @@ export class WorkerHub {
     }
     const expected = { installId: connection.installId ?? null, generation: this.authorizationGeneration };
     type RevocationResponse = { projectId?: string; authorizationApplied?: boolean; directoriesApplied?: boolean;
-      stoppedSessionIds?: string[]; authorizedDirs?: string[] };
+      stoppedSessionIds?: string[]; authorizedDirs?: string[]; stale?: boolean };
     let synced: RevocationResponse | undefined;
     try {
       synced = await this.callWorkerRpc<RevocationResponse>('projects.revoke', {
-        projectId, authorizedDirs, stops,
+        projectId, authorizedDirs, stops, authorizationVersion: expected.generation,
       }, timeout);
     } catch (error) {
       this.logger.warn(
@@ -1583,6 +1632,13 @@ export class WorkerHub {
       return { directoriesApplied: false, completed: false };
     }
     const confirmed = synced?.stoppedSessionIds;
+    // Worker 判定授权版本过期：旧目录清单不得作为目录收紧证明，保留待办等新代际对账。
+    if (synced?.stale === true) {
+      if (this.isCurrentAuthorizationSocket(socket, nodeId, expected.installId) && probeAfter) {
+        await recordProjectRevocationProbe(this.dbContext, nodeId, projectId, probeAfter);
+      }
+      return { directoriesApplied: false, completed: false };
+    }
     const proofValid = synced?.projectId === projectId && synced?.authorizationApplied === true &&
       Array.isArray(confirmed) && new Set(confirmed).size === confirmed.length &&
       confirmed.every((id) => stops.some(({ sessionId }) => sessionId === id));
@@ -1701,17 +1757,21 @@ export class WorkerHub {
       sessionPermissions: Object.fromEntries(permissions),
       registrationComplete: true,
     };
-    type AuthorizationResponse = { authorizedDirs?: string[]; authorizationApplied?: boolean };
+    type AuthorizationResponse = { authorizedDirs?: string[]; authorizationApplied?: boolean; stale?: boolean };
     const pendingRevocations = await readProjectRevocationBatch(this.dbContext, nodeId);
     const expected = { installId, generation: this.authorizationGeneration };
     if (!this.sameAuthorizationConnection(socket, nodeId, expected)) return current() ? 'retry' : 'stale';
+    // R8-ENG-6：全量快照携带安装级授权版本，Worker 拒绝低于已应用版本的迟到旧快照。
+    const snapshotParams = { ...snapshot, authorizationVersion: expected.generation };
     const synced = pendingRevocations.length
-      ? await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshot, PROJECT_CONTROL_TIMEOUT_MS)
-      : await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshot);
+      ? await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshotParams, PROJECT_CONTROL_TIMEOUT_MS)
+      : await this.callWorkerRpc<AuthorizationResponse>('projects.sync_dirs', snapshotParams);
     // R8-ENG-3：只把当前 socket、同安装、同授权代际的响应当作证明；旧连接/过期代际的迟到结果直接作废。
     if (!this.sameAuthorizationConnection(socket, nodeId, expected)) {
       return current() ? 'retry' : 'stale';
     }
+    // Worker 判定旧版本快照已过期：按当前代际重取，不误判为同步失败关闭连接。
+    if (synced?.stale === true) return current() ? 'retry' : 'stale';
     const snapshotValid = modern
       ? synced?.authorizationApplied === true && Array.isArray(synced?.authorizedDirs)
       : !precise || pendingRevocations.length === 0 || Array.isArray(synced?.authorizedDirs);
@@ -1823,6 +1883,16 @@ export class WorkerHub {
         if (!ready) return;
       }
       if (this.socket !== socket || !this.isOnline()) return;
+      // R8-ENG-4：授权快照就绪后重放持久化的隔离目录清理意图，避免进程重启/撤权后遗留。
+      if (this.nodeId) {
+        await this.replayWorktreeCleanups(this.nodeId).catch((error: unknown) => {
+          this.logger.warn(
+            { errorDetail: redactSensitiveText(error instanceof Error ? error.message : String(error)) },
+            '隔离目录清理意图重放失败'
+          );
+        });
+      }
+      if (this.socket !== socket || !this.isOnline()) return;
       await this.hooks.onWorkerOnline?.();
     } catch (err) {
       this.logger.warn(
@@ -1884,8 +1954,10 @@ export class WorkerHub {
     if (this.nodeId) {
       await this.dbContext.query(
         `UPDATE worker_nodes
-         SET online = TRUE, agents_status = $1::jsonb || jsonb_build_object('${PROJECT_REVOCATIONS_KEY}',
-           COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb)), last_seen_at = NOW(), updated_at = NOW()
+         SET online = TRUE, agents_status = $1::jsonb || jsonb_build_object(
+           '${PROJECT_REVOCATIONS_KEY}', COALESCE(agents_status->'${PROJECT_REVOCATIONS_KEY}','{}'::jsonb),
+           '${WORKTREE_CLEANUPS_KEY}', COALESCE(agents_status->'${WORKTREE_CLEANUPS_KEY}','{}'::jsonb)),
+           last_seen_at = NOW(), updated_at = NOW()
          WHERE id = $2`,
         [JSON.stringify(agents), this.nodeId]
       );

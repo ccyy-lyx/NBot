@@ -298,6 +298,10 @@ export class WorkerClient {
   private readonly sessionCwds = new Map<string, string>();
   /** R6：正在删除的隔离目录（规范化路径），与派活/恢复/入队互斥 */
   private readonly removingWorktrees = new Set<string>();
+  /** R8-ENG-6：安装级授权版本（随完整快照/撤权/隔离清理下发）；拒绝迟到的旧版本快照复装已清理目录。 */
+  private authorizationVersion = 0;
+  /** R8-ENG-6：本机已清理的隔离目录（规范路径），迟到/旧快照与路径别名不得再将其装回授权表。 */
+  private readonly removedWorktreeDirs = new Map<string, true>();
   /** R7：正在恢复的目录引用计数，防止恢复启动与清理互相穿插 */
   private readonly recoveringCwds = new Map<string, number>();
   /** B2-2：按 Agent 的活动轮次归属（目前只限制 agy 单活动轮次）；锁带 turnId 防旧轮次误清 */
@@ -698,11 +702,48 @@ export class WorkerClient {
     return this.installId;
   }
 
-  /** R6：隔离目录路径统一规范化（Windows 大小写不敏感） */
+  /** R6/R8-ENG-6：隔离目录路径统一规范化（解析别名/短路径并按 Windows 大小写不敏感比对） */
   private normalizeWorktreePath(value: string): string {
+    const canonical = resolveCanonicalPath(value);
     return process.platform === 'win32'
-      ? path.resolve(value).toLowerCase()
-      : path.resolve(value);
+      ? canonical.toLowerCase()
+      : canonical;
+  }
+
+  /** R8-ENG-6：规范路径别名键（解析符号链接/junction 与 Windows 大小写差异）。 */
+  private worktreeDirKey(value: string): string {
+    return this.normalizeWorktreePath(value);
+  }
+
+  /** R8-ENG-6：登记已清理隔离目录，供旧快照/别名过滤；仅保留有限近期记录。 */
+  private rememberRemovedWorktreeDir(value: string): void {
+    if (!value.trim()) return;
+    const key = this.worktreeDirKey(value);
+    this.removedWorktreeDirs.delete(key);
+    this.removedWorktreeDirs.set(key, true);
+    while (this.removedWorktreeDirs.size > 256) {
+      const oldest = this.removedWorktreeDirs.keys().next().value;
+      if (oldest === undefined) break;
+      this.removedWorktreeDirs.delete(oldest);
+    }
+  }
+
+  /** R8-ENG-6：旧快照中已清理的隔离目录（含别名）一律过滤，除非经 projects.add_dir 显式重新授权。 */
+  private filterRemovedWorktreeDirs(dirs: string[]): string[] {
+    if (this.removedWorktreeDirs.size === 0) return dirs;
+    return dirs.filter((dir) => !this.removedWorktreeDirs.has(this.worktreeDirKey(dir)));
+  }
+
+  private readAuthorizationVersion(raw: unknown): number | null {
+    return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : null;
+  }
+
+  /** 返回 stale 表示该帧携带的安装级授权版本低于本连接已应用版本，不得覆盖当前授权。 */
+  private acceptAuthorizationVersion(version: number | null): 'ok' | 'stale' {
+    if (version === null) return 'ok';
+    if (version < this.authorizationVersion) return 'stale';
+    this.authorizationVersion = version;
+    return 'ok';
   }
 
   /** R6：删除进行中的目录禁止再派活/恢复/入队 */
@@ -793,6 +834,49 @@ export class WorkerClient {
     }
     if (sessionId && branch !== `nbot/${sessionId.slice(0, 8)}`) {
       throw new Error('隔离分支与会话标识不匹配');
+    }
+  }
+
+  /**
+   * R8-ENG-4：无主准备目录清理的身份核对（不依赖白名单，但严格要求受管隔离根、会话/分支、
+   * 仓库绑定与 nbot-preparation.json 身份匹配）；不满足时返回保留原因，绝不盲删。
+   */
+  private preparedOnlyWorktreeProblem(
+    repoPath: string, worktreePath: string, branch: string, sessionId: string
+  ): { problem: string } | { baseRef: string; baseBranch: string } {
+    if (!repoPath.trim()) return { problem: 'Worktree RPC 缺少 repoPath' };
+    if (!worktreePath.trim()) return { problem: 'Worktree RPC 缺少 worktreePath' };
+    const target = resolveCanonicalPath(worktreePath);
+    if (!this.isManagedWorktree(target)) return { problem: 'worktreePath 不在本机隔离目录根内' };
+    if (path.basename(target) !== sessionId) return { problem: 'worktreePath 与会话标识不匹配' };
+    if (!/^nbot\/[0-9a-z-]{8,64}$/i.test(branch) || branch !== `nbot/${sessionId.slice(0, 8)}`) {
+      return { problem: '隔离分支与会话标识不匹配' };
+    }
+    let gitDir = '';
+    try {
+      const raw = fs.readFileSync(path.join(target, '.git'), 'utf8').trim();
+      if (!raw.startsWith('gitdir:')) return { problem: '隔离目录准备身份未知，保留待人工处理' };
+      const pointer = raw.slice('gitdir:'.length).trim();
+      gitDir = path.isAbsolute(pointer) ? pointer : path.resolve(target, pointer);
+    } catch {
+      return { problem: '隔离目录准备身份未知，保留待人工处理' };
+    }
+    const repoCommon = resolveCanonicalPath(path.join(repoPath, '.git'));
+    if (this.worktreeDirKey(path.resolve(gitDir, '..', '..')) !== this.worktreeDirKey(repoCommon)) {
+      return { problem: '隔离目录与仓库不匹配，保留待人工处理' };
+    }
+    try {
+      const identity = JSON.parse(fs.readFileSync(path.join(gitDir, 'nbot-preparation.json'), 'utf8')) as {
+        sessionId?: unknown; baseRef?: unknown; baseBranch?: unknown;
+      };
+      if (identity.sessionId !== sessionId || typeof identity.baseRef !== 'string' ||
+          !/^[0-9a-f]{40,64}$/.test(identity.baseRef) || typeof identity.baseBranch !== 'string' ||
+          !identity.baseBranch || identity.baseBranch.startsWith('-')) {
+        return { problem: '隔离目录准备身份不匹配，保留待人工处理' };
+      }
+      return { baseRef: identity.baseRef, baseBranch: identity.baseBranch };
+    } catch {
+      return { problem: '隔离目录准备身份未知，保留待人工处理' };
     }
   }
 
@@ -900,6 +984,8 @@ export class WorkerClient {
       ws.once('open', () => {
         this.connected = true;
         this.reconnectAttempt = 0;
+        // 新连接由 Hub 重新分配单调授权版本；旧 socket 的迟到帧已被 ws 实例检查丢弃。
+        this.authorizationVersion = 0;
 
         // 断线时 closeAll 会把会话管理器标记为永久关闭；重连成功后必须复位，
         // 否则之后所有新建/续接会话都会报「本地 Worker 已断开」。永久停机不重连，不受影响。
@@ -1588,8 +1674,9 @@ export class WorkerClient {
         }
       }
     }
-    // 直接按提交后的剩余授权重建，目录别名及已移除的链接都不会留下旧的真实根。
-    const codeDirs = new PathGuard(authorizedDirs).getAuthorizedDirs();
+    // 直接按提交后的剩余授权重建，目录别名及已移除的链接都不会留下旧的真实根；
+    // R8-ENG-6：旧快照中的已清理隔离目录（含别名）先剔除，不得复装。
+    const codeDirs = new PathGuard(this.filterRemovedWorktreeDirs(authorizedDirs)).getAuthorizedDirs();
     const readDirs = new PathGuard([...codeDirs, ...(this.options.readOnlyDirs ?? [])]).getAuthorizedDirs();
     this.updateAuthorizedDirs(codeDirs);
     if (!this.sameAuthorizedDirectories(this.pathGuard.getAuthorizedDirs(), codeDirs) ||
@@ -3068,6 +3155,8 @@ export class WorkerClient {
       if (method === 'projects.add_dir') {
         const absPath = String(params.absPath ?? '');
         if (absPath.trim()) {
+          // 显式增量授权可重新开放先前清理过的目录（含别名），清除对应清理标记。
+          this.removedWorktreeDirs.delete(this.worktreeDirKey(absPath.trim()));
           const next = Array.from(
             new Set([...this.pathGuard.getAuthorizedDirs(), absPath.trim()])
           );
@@ -3119,7 +3208,10 @@ export class WorkerClient {
             throw new Error('隔离目录准备期间工作区授权已变化');
           }
           // 新 Hub 在隔离目录归属落库后才授权，旧 Hub 继续使用原来的创建回包契约。
-          if (params.prepareOnly !== true) this.updateAuthorizedDirs([...this.pathGuard.getAuthorizedDirs(), result.path]);
+          if (params.prepareOnly !== true) {
+            this.removedWorktreeDirs.delete(this.worktreeDirKey(result.path));
+            this.updateAuthorizedDirs([...this.pathGuard.getAuthorizedDirs(), result.path]);
+          }
           return result;
         })();
         this.creatingWorktrees.set(sessionId, preparation);
@@ -3130,7 +3222,8 @@ export class WorkerClient {
           type: 'rpc.response',
           reqId,
           ok: result.ok,
-          ...(result.ok ? { data: result } : { error: result.error }),
+          // R8-ENG-4：失败回包也携带已保留目录信息，供 Hub 落盘待人工处理清理意图，绝不丢失路径。
+          ...(result.ok ? { data: result } : { error: result.error, data: result }),
         });
         return;
       }
@@ -3185,14 +3278,52 @@ export class WorkerClient {
         const worktreePath = String(params.worktreePath ?? '');
         const branch = String(params.branch ?? '');
         const sessionId = String(params.sessionId ?? '');
-        this.assertAuthorizedWorktreeRepo(repoPath);
-        this.assertAuthorizedWorktreePath(worktreePath, sessionId);
-        this.assertNbotBranch(branch, sessionId);
+        const preparedOnly = params.preparedOnly === true;
+        const requestedVersion = this.readAuthorizationVersion(params.authorizationVersion);
+        const canonicalTarget = worktreePath.trim() ? resolveCanonicalPath(worktreePath) : '';
+        let baseRef = String(params.baseRef ?? '');
+        let baseBranch = String(params.baseBranch ?? '');
+        const keepPrepared = (reasons: string[], removed = false) => {
+          if (requestedVersion !== null) {
+            this.authorizationVersion = Math.max(this.authorizationVersion, requestedVersion);
+          }
+          this.sendRaw({
+            type: 'rpc.response', reqId, ok: true,
+            data: { ok: removed, removed, kept: !removed, reasons,
+              authorizedDirs: this.pathGuard.getAuthorizedDirs() },
+          });
+        };
+        if (preparedOnly) {
+          // R8-ENG-4：撤权/取消围栏后的无主准备目录清理只接受受管根内、身份匹配且干净的目录。
+          if (!worktreePath.trim()) {
+            keepPrepared(['Worktree RPC 缺少 worktreePath']);
+            return;
+          }
+          if (!fs.existsSync(canonicalTarget)) {
+            keepPrepared([], true);
+            return;
+          }
+          const prepared = this.preparedOnlyWorktreeProblem(repoPath, worktreePath, branch, sessionId);
+          if ('problem' in prepared) {
+            keepPrepared([prepared.problem]);
+            return;
+          }
+          baseRef = baseRef || prepared.baseRef;
+          baseBranch = baseBranch || prepared.baseBranch;
+        } else {
+          this.assertAuthorizedWorktreeRepo(repoPath);
+          this.assertAuthorizedWorktreePath(worktreePath, sessionId);
+          this.assertNbotBranch(branch, sessionId);
+        }
         const normalizedRemoving = this.normalizeWorktreePath(worktreePath);
         if (
           this.isWorktreePathInUse(worktreePath) ||
           this.removingWorktrees.has(normalizedRemoving)
         ) {
+          if (preparedOnly) {
+            keepPrepared(['隔离目录仍有本机任务运行或排队']);
+            return;
+          }
           throw new Error('隔离目录仍有本机任务运行或排队，已拒绝删除');
         }
         // R6/S-B16：检查后立即占用删除标记，直到 Git 删除结束；
@@ -3204,29 +3335,45 @@ export class WorkerClient {
             repoPath,
             worktreePath,
             branch,
-            baseRef: String(params.baseRef ?? ''),
-            baseBranch: String(params.baseBranch ?? ''),
+            baseRef,
+            baseBranch,
+            ...(preparedOnly ? { preparedOnly: true } : {}),
           });
         } finally {
           this.removingWorktrees.delete(normalizedRemoving);
         }
         if (result.removed && worktreePath) {
+          // R8-ENG-6：按规范路径/别名等价剔除授权根并登记清理标记，旧快照不得复装已清理目录。
+          const removedPath = canonicalTarget || worktreePath;
+          const removedKey = this.worktreeDirKey(removedPath);
+          this.rememberRemovedWorktreeDir(removedPath);
           this.updateAuthorizedDirs(
             this.pathGuard
               .getAuthorizedDirs()
-              .filter((dir) => dir !== worktreePath)
+              .filter((dir) => this.worktreeDirKey(dir) !== removedKey)
           );
+        }
+        if (requestedVersion !== null) {
+          this.authorizationVersion = Math.max(this.authorizationVersion, requestedVersion);
         }
         this.sendRaw({
           type: 'rpc.response',
           reqId,
           ok: true,
-          data: result,
+          data: { ...result, authorizedDirs: this.pathGuard.getAuthorizedDirs() },
         });
         return;
       }
 
       if (method === 'projects.revoke') {
+        // R8-ENG-6：低于本连接已应用授权版本的迟到撤权旧清单不得收紧覆盖当前授权，交 Hub 重新对账。
+        const requestedVersion = this.readAuthorizationVersion(params.authorizationVersion);
+        if (this.acceptAuthorizationVersion(requestedVersion) === 'stale') {
+          respond({ type: 'rpc.response', reqId, ok: true,
+            data: { projectId: params.projectId, authorizationApplied: false, directoriesApplied: false,
+              stoppedSessionIds: [], stale: true, authorizedDirs: this.pathGuard.getAuthorizedDirs() } });
+          return;
+        }
         const stoppedSessionIds = await this.revokeProject(params);
         // 目录收紧证明独立立即返回；未完成停止由后台清理后逐个回 code.abort_ack（精确 stopEpoch）。
         respond({ type: 'rpc.response', reqId, ok: true,
@@ -3240,10 +3387,19 @@ export class WorkerClient {
         if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) {
           throw new Error('Worker 权限快照无效');
         }
+        const requestedVersion = this.readAuthorizationVersion(params.authorizationVersion);
+        if (this.acceptAuthorizationVersion(requestedVersion) === 'stale') {
+          // 清理前计算、迟到的旧快照不得复装已清理隔离目录；交 Hub 按当前代际重取。
+          this.sendRaw({
+            type: 'rpc.response', reqId, ok: true,
+            data: { authorizedDirs: this.pathGuard.getAuthorizedDirs(), authorizationApplied: false, stale: true },
+          });
+          return;
+        }
         const snapshot = raw as Record<string, unknown> | undefined;
-        const dirs = Array.isArray(params.authorizedDirs)
+        const dirs = this.filterRemovedWorktreeDirs(Array.isArray(params.authorizedDirs)
           ? params.authorizedDirs.filter((d): d is string => typeof d === 'string')
-          : [];
+          : []);
         // 先按同一规范化规则计算期望授权根：实际 PathGuard 未落到期望清单时不得回报 authorizationApplied。
         const expectedDirs = new PathGuard(dirs).getAuthorizedDirs();
         const expectedReadDirs = new PathGuard([...expectedDirs, ...(this.options.readOnlyDirs ?? [])]).getAuthorizedDirs();

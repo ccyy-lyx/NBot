@@ -100,6 +100,7 @@ describe('WorkerHub 断线宽限', () => {
     });
     expect(sync).toHaveBeenCalledWith('projects.sync_dirs', {
       authorizedDirs: [], sessionPermissions: {}, registrationComplete: true,
+      authorizationVersion: expect.any(Number),
     });
     sync.mockRestore();
 

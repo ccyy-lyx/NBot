@@ -85,7 +85,7 @@ import {
   recoverSession,
   toRecoveryDto,
 } from '../services/codeRecovery.js';
-import { createSessionWorktree } from '../services/codeWorktree.js';
+import { createSessionWorktree, WORKTREE_PREPARATION_KEY } from '../services/codeWorktree.js';
 import {
   assertFrozenContextDispatch, assertNoForeignProjectOccupancy, CodeSessionContextService, contextError, contextExclusionIds,
   freezeContextExclusions, initialContextDelivery, loadContextScope, readContextDelivery,
@@ -634,7 +634,7 @@ function sanitizeProviderMeta(
   const blocked = /token|secret|password|credential|apikey|api_key|auth|env/i;
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (key === RECOVERY_DISPATCH_KEY || blocked.test(key)) continue;
+    if (key === RECOVERY_DISPATCH_KEY || key === WORKTREE_PREPARATION_KEY || blocked.test(key)) continue;
     if (typeof value === 'string' && value.length > 512) {
       result[key] = value.slice(0, 512);
     } else if (
@@ -1446,6 +1446,27 @@ export function registerCodeRoutes(
     return reasons;
   };
 
+  /**
+   * R8-ENG-6：隔离清理在安装授权门 G 内执行，并携带同一安装级授权版本，
+   * 与全量授权快照（projects.sync_dirs / projects.revoke）共享串行门控；旧快照不得复装刚清理的隔离目录。
+   */
+  const removeWorktreeDirectory = async (nodeId: string, params: Record<string, unknown>) => {
+    const connection = workerHub.captureCodeControlConnection?.() ?? null;
+    const version = workerHub.beginAuthorizationDirectoryChange?.(nodeId);
+    const result = await workerHub.callWorkerRpc<{
+      removed: boolean;
+      kept?: boolean;
+      reasons?: string[];
+      authorizedDirs?: unknown;
+    }>(
+      'worktree.remove',
+      { ...params, ...(version !== undefined ? { authorizationVersion: version } : {}) },
+      30_000
+    );
+    workerHub.completeAuthorizationDirectoryChange?.(nodeId, connection, result?.authorizedDirs);
+    return result;
+  };
+
   const worktreeDto = async (
     row: NonNullable<Awaited<ReturnType<typeof loadWorktreeSession>>>,
     onlineStatus?: {
@@ -1755,42 +1776,64 @@ export function registerCodeRoutes(
             };
           } else {
             ownsCleanupLock = true;
-            // R6/E-B02：发 RPC 前再复核一次在线安装归属，避免事务后切换安装误删目录。
-            const activeNodeId = workerHub.getActiveNodeId();
-            if (activeNodeId && activeNodeId !== row.worker_node_id) {
-              cleanup = {
-                removed: false,
-                kept: true,
-                reasons: ['当前在线安装已切换，跳过自动清理'],
-              };
-            } else {
-              try {
-                cleanup = await workerHub.callWorkerRpc<{
-                  removed: boolean;
-                  kept: boolean;
-                  reasons: string[];
-                }>(
-                  'worktree.remove',
-                  {
+            // R8-ENG-6：删除 RPC 与最终状态写回在安装授权门 G 内串行完成，
+            // 全量授权快照/撤权只能看到清理前或已标 removed 的权威目录。
+            await withCodeNodeAuthorization(dbContext, row.worker_node_id, async () => {
+              // R6/E-B02：发 RPC 前再复核一次在线安装归属，避免事务后切换安装误删目录。
+              const activeNodeId = workerHub.getActiveNodeId();
+              if (activeNodeId && activeNodeId !== row.worker_node_id) {
+                cleanup = {
+                  removed: false,
+                  kept: true,
+                  reasons: ['当前在线安装已切换，跳过自动清理'],
+                };
+              } else {
+                try {
+                  const removed = await removeWorktreeDirectory(row.worker_node_id, {
                     repoPath: basePath,
                     worktreePath: row.worktree_path,
                     branch: row.worktree_branch,
                     baseRef: row.worktree_base_ref,
                     baseBranch: row.worktree_base_branch,
                     sessionId: row.id,
-                  },
-                  30_000
-                );
-              } catch (err) {
-                cleanup = {
-                  removed: false,
-                  kept: true,
-                  reasons: [
-                    err instanceof Error ? err.message : '合并后自动清理失败',
-                  ],
-                };
+                  });
+                  cleanup = {
+                    removed: removed.removed,
+                    kept: removed.kept ?? !removed.removed,
+                    reasons: removed.reasons ?? [],
+                  };
+                } catch (err) {
+                  cleanup = {
+                    removed: false,
+                    kept: true,
+                    reasons: [
+                      err instanceof Error ? err.message : '合并后自动清理失败',
+                    ],
+                  };
+                }
               }
-            }
+              // R7/S-B16：只有取得清理权的请求才写回最终状态；
+              // 并发请求未拿到 creating 时只读最新行，绝不覆盖持锁请求的中间/最终状态。
+              const cleanupFinalStatus: CodeWorktreeStatus = cleanup.removed
+                ? 'removed'
+                : row.worktree_keep
+                  ? 'merged'
+                  : 'cleanup_failed';
+              await dbContext.query(
+                `UPDATE code_sessions
+                    SET worktree_status = $2, worktree_error = $3,
+                        worktree_last_checked_at = NOW(), updated_at = NOW()
+                  WHERE id = $1
+                    AND worktree_status = 'creating'
+                    AND worktree_path = $4`,
+                [
+                  id,
+                  cleanupFinalStatus,
+                  cleanup.removed ? null : cleanup.reasons.join('；'),
+                  oldWorktreePath,
+                ]
+              );
+            });
           }
         }
         const finalStatus: CodeWorktreeStatus = cleanup.removed
@@ -1798,24 +1841,6 @@ export function registerCodeRoutes(
           : row.worktree_keep
             ? 'merged'
             : 'cleanup_failed';
-        // R7/S-B16：只有取得清理权的请求才写回最终状态；
-        // 并发请求未拿到 creating 时只读最新行，绝不覆盖持锁请求的中间/最终状态。
-        if (ownsCleanupLock) {
-          await dbContext.query(
-            `UPDATE code_sessions
-                SET worktree_status = $2, worktree_error = $3,
-                    worktree_last_checked_at = NOW(), updated_at = NOW()
-              WHERE id = $1
-                AND worktree_status = 'creating'
-                AND worktree_path = $4`,
-            [
-              id,
-              finalStatus,
-              cleanup.removed ? null : cleanup.reasons.join('；'),
-              oldWorktreePath,
-            ]
-          );
-        }
         const latest =
           (await loadWorktreeSession(id)) ??
           (ownsCleanupLock
@@ -1925,79 +1950,74 @@ export function registerCodeRoutes(
           }),
         });
       }
-      try {
-        const result = await workerHub.callWorkerRpc<{
-          removed: boolean;
-          kept: boolean;
-          reasons: string[];
-        }>(
-          'worktree.remove',
-          {
+      // R8-ENG-6：清理 RPC 与状态写回在安装授权门 G 内串行完成，避免并行快照/撤权用旧目录清单复装。
+      return await withCodeNodeAuthorization(dbContext, row.worker_node_id, async () => {
+        try {
+          const result = await removeWorktreeDirectory(row.worker_node_id, {
             repoPath: basePath,
             worktreePath: row.worktree_path,
             branch: row.worktree_branch,
             baseRef: row.worktree_base_ref,
             baseBranch: row.worktree_base_branch,
             sessionId: row.id,
-          },
-          30_000
-        );
-        if (result.removed) {
+          });
+          if (result.removed) {
+            await dbContext.query(
+              `UPDATE code_sessions
+                  SET worktree_status = 'removed', worktree_error = NULL,
+                      worktree_last_checked_at = NOW(), updated_at = NOW()
+                WHERE id = $1`,
+              [id]
+            );
+            return createSuccess({
+              removed: true,
+              kept: false,
+              reasons: [],
+              worktree: await worktreeDto({
+                ...row,
+                worktree_status: 'removed',
+                worktree_error: null,
+              }),
+            });
+          }
+          const reasons = result.reasons ?? ['worktree 仍有风险，已保留'];
           await dbContext.query(
             `UPDATE code_sessions
-                SET worktree_status = 'removed', worktree_error = NULL,
+                SET worktree_status = 'cleanup_failed', worktree_error = $2,
                     worktree_last_checked_at = NOW(), updated_at = NOW()
               WHERE id = $1`,
-            [id]
+            [id, reasons.join('；').slice(0, 2000)]
           );
           return createSuccess({
-            removed: true,
-            kept: false,
-            reasons: [],
-            worktree: await worktreeDto({
-              ...row,
-              worktree_status: 'removed',
-              worktree_error: null,
+            removed: false,
+            kept: true,
+            reasons,
+            worktree: await worktreeDto(row, {
+              status: 'cleanup_failed',
+              error: reasons.join('；'),
+            }),
+          });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : '删除 worktree 失败';
+          await dbContext.query(
+            `UPDATE code_sessions
+                SET worktree_status = 'cleanup_failed', worktree_error = $2,
+                    worktree_last_checked_at = NOW(), updated_at = NOW()
+              WHERE id = $1`,
+            [id, message.slice(0, 2000)]
+          );
+          return createSuccess({
+            removed: false,
+            kept: true,
+            reasons: [message],
+            worktree: await worktreeDto(row, {
+              status: 'cleanup_failed',
+              error: message,
             }),
           });
         }
-        const reasons = result.reasons ?? ['worktree 仍有风险，已保留'];
-        await dbContext.query(
-          `UPDATE code_sessions
-              SET worktree_status = 'cleanup_failed', worktree_error = $2,
-                  worktree_last_checked_at = NOW(), updated_at = NOW()
-            WHERE id = $1`,
-          [id, reasons.join('；').slice(0, 2000)]
-        );
-        return createSuccess({
-          removed: false,
-          kept: true,
-          reasons,
-          worktree: await worktreeDto(row, {
-            status: 'cleanup_failed',
-            error: reasons.join('；'),
-          }),
-        });
-      } catch (err) {
-        const message =
-          err instanceof Error ? err.message : '删除 worktree 失败';
-        await dbContext.query(
-          `UPDATE code_sessions
-              SET worktree_status = 'cleanup_failed', worktree_error = $2,
-                  worktree_last_checked_at = NOW(), updated_at = NOW()
-            WHERE id = $1`,
-          [id, message.slice(0, 2000)]
-        );
-        return createSuccess({
-          removed: false,
-          kept: true,
-          reasons: [message],
-          worktree: await worktreeDto(row, {
-            status: 'cleanup_failed',
-            error: message,
-          }),
-        });
-      }
+      });
     }
   );
 

@@ -23,7 +23,7 @@ import {
   codeStopEpoch, codeStopPending, hasPendingCodeTerminal, hasPendingSubagentStops, lockCodeDispatchSlot, markCodeDispatchNotCalled,
   EXPIRED_DISPATCH_RECEIPT, PENDING_DIRECT_SUBAGENT_STOP, PENDING_SUBAGENT_STOPS, RECOVERY_DISPATCH_KEY,
   publishCodeDispatch, readCodeDispatchInput, recordCodeDispatchInvoked, sendCodeDispatchStop, sendToCapturedWorker,
-  withCodeSessionDispatch, withCodeSessionDispatches, writeCodeDispatchStop,
+  withCodeSessionDispatch, withCodeSessionDispatches, withCodeNodeAuthorization, writeCodeDispatchStop,
   type CodeDispatchConnection, type CodeDispatchSlot, type CodeStopResult,
 } from './codeDispatchState.js';
 import {
@@ -39,7 +39,7 @@ import {
   assertFrozenContextDispatch, blockedContextDelivery, contextExclusionIds, freezeGeneratedContextExclusions,
   initialContextDelivery, loadContextScope,
 } from './codeSessionContext.js';
-import { createSessionWorktree } from './codeWorktree.js';
+import { createSessionWorktree, WORKTREE_PREPARATION_KEY } from './codeWorktree.js';
 
 export interface SubagentLimits {
   maxDepth: number;
@@ -58,6 +58,11 @@ export interface SubagentOrchestratorDeps {
     getActiveNodeId(): string | null;
     getExpectedToken?(): string;
     captureCodeDispatchConnection?(): CodeDispatchConnection | null;
+    captureCodeControlConnection?(): CodeDispatchConnection | null;
+    beginAuthorizationDirectoryChange?(nodeId: string): number | undefined;
+    completeAuthorizationDirectoryChange?(
+      nodeId: string, expected: { identity: object; installId?: string | null } | null, authorizedDirs?: unknown
+    ): void;
     supportsContextProtocol?(): boolean;
     sendToWorker(type: string, payload: Record<string, unknown>): void;
     sendToCapturedWorker?(connection: CodeDispatchConnection, frame: { type: string; payload: Record<string, unknown> }): boolean;
@@ -514,7 +519,8 @@ export class SubagentOrchestrator {
             delegated_from, depth)
          SELECT s.project_id, s.agent_id, $2, 'idle', $3, $3, $3,
                 COALESCE($4, s.model_id), COALESCE($5, s.reasoning_effort),
-                s.model_options, s.runtime_kind, s.runtime_impl, s.provider_meta - '${RECOVERY_DISPATCH_KEY}',
+                s.model_options, s.runtime_kind, s.runtime_impl,
+                s.provider_meta - '${RECOVERY_DISPATCH_KEY}' - '${WORKTREE_PREPARATION_KEY}',
                 s.workflow_mode, s.web_search_mode, s.capability_snapshot,
                 s.id, COALESCE(s.root_session_id, s.id), 'subagent',
                 $6::jsonb, s.depth + 1
@@ -1484,11 +1490,12 @@ export class SubagentOrchestrator {
   ): Promise<void> {
     const rows = await this.db.query<{
       project_abs_path: string;
+      worker_node_id: string;
       worktree_base_path: string | null;
       worktree_base_ref: string | null;
       worktree_base_branch: string | null;
     }>(
-      `SELECT p.abs_path AS project_abs_path, s.worktree_base_path,
+      `SELECT p.abs_path AS project_abs_path, p.worker_node_id, s.worktree_base_path,
               s.worktree_base_ref, s.worktree_base_branch
          FROM code_sessions s
          JOIN authorized_projects p ON p.id = s.project_id
@@ -1497,39 +1504,47 @@ export class SubagentOrchestrator {
     );
     const row = rows[0];
     if (!row) return;
-    try {
-      const result = await this.workerHub.callWorkerRpc<{
-        removed: boolean;
-        kept?: boolean;
-        reasons?: string[];
-      }>(
-        'worktree.remove',
-        {
-          repoPath: row.worktree_base_path ?? row.project_abs_path,
-          worktreePath: worktree.path,
-          branch: worktree.branch,
-          baseRef: row.worktree_base_ref ?? '',
-          baseBranch: row.worktree_base_branch ?? 'HEAD',
-          sessionId,
-        },
-        30_000
-      );
-      await this.db.query(
-        `UPDATE code_sessions
-            SET worktree_status = $2, worktree_error = $3,
-                worktree_last_checked_at = NOW(), updated_at = NOW()
-          WHERE id = $1`,
-        [
-          sessionId,
-          result.removed ? 'removed' : 'cleanup_failed',
-          result.removed
-            ? null
-            : (result.reasons ?? ['未使用的隔离目录回收失败']).join('；'),
-        ]
-      );
-    } catch {
-      // 回收失败只保留状态，不影响取消结果
-    }
+    // R8-ENG-6：回收与全量授权快照/撤权共享安装级串行门控与授权版本，避免旧快照复装已清理目录。
+    await withCodeNodeAuthorization(this.db, row.worker_node_id, async () => {
+      try {
+        const connection = this.workerHub.captureCodeControlConnection?.() ?? null;
+        const version = this.workerHub.beginAuthorizationDirectoryChange?.(row.worker_node_id);
+        const result = await this.workerHub.callWorkerRpc<{
+          removed: boolean;
+          kept?: boolean;
+          reasons?: string[];
+          authorizedDirs?: unknown;
+        }>(
+          'worktree.remove',
+          {
+            repoPath: row.worktree_base_path ?? row.project_abs_path,
+            worktreePath: worktree.path,
+            branch: worktree.branch,
+            baseRef: row.worktree_base_ref ?? '',
+            baseBranch: row.worktree_base_branch ?? 'HEAD',
+            sessionId,
+            ...(version !== undefined ? { authorizationVersion: version } : {}),
+          },
+          30_000
+        );
+        this.workerHub.completeAuthorizationDirectoryChange?.(row.worker_node_id, connection, result.authorizedDirs);
+        await this.db.query(
+          `UPDATE code_sessions
+              SET worktree_status = $2, worktree_error = $3,
+                  worktree_last_checked_at = NOW(), updated_at = NOW()
+            WHERE id = $1`,
+          [
+            sessionId,
+            result.removed ? 'removed' : 'cleanup_failed',
+            result.removed
+              ? null
+              : (result.reasons ?? ['未使用的隔离目录回收失败']).join('；'),
+          ]
+        );
+      } catch {
+        // 回收失败只保留状态，不影响取消结果
+      }
+    });
   }
 
   private async settleChild(

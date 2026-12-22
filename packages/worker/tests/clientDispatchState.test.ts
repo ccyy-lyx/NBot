@@ -8,6 +8,7 @@ import { CODE_AGENT_IDS } from '@nbot/shared';
 import { WorkerClient } from '../src/client.js';
 import { withStateFileLock } from '../src/runtime/stateFileLock.js';
 import { DispatchReceiptStore } from '../src/runtime/dispatchReceiptStore.js';
+import * as worktreeManager from '../src/runtime/worktreeManager.js';
 import { buildDefaultCapabilities, normalizeAgentEvent, type AgentRuntime, type CodingAgentAdapter } from '../src/index.js';
 
 interface Frame {
@@ -136,7 +137,8 @@ async function fixture(openGate?: Promise<void>, closeFailure = false) {
     await fs.rm(workspace, { recursive: true, force: true, maxRetries: 5 });
   }
   return { close, start, send, sendRpc, waitForRpc, run, received, waitForFrame, sendCalls, home, references,
-    openCalls: () => openCalls, closeCalls: () => closeCalls, stop: async () => worker.stop() };
+    openCalls: () => openCalls, closeCalls: () => closeCalls, stop: async () => worker.stop(),
+    pathGuard: () => worker.pathGuard };
 }
 
 afterEach(() => vi.unstubAllEnvs());
@@ -520,6 +522,136 @@ describe('Worker 派发接收账本与停止门', () => {
       expect(h.openCalls()).toBe(1);
     } finally {
       gate.release();
+      await h.close();
+    }
+  });
+});
+
+describe('R8-ENG-6 隔离清理与授权快照门控', () => {
+  it('隔离清理按规范路径剔除授权，旧版本/迟到快照与路径别名不得复装', async () => {
+    const h = await fixture();
+    let aliasRoot = '';
+    const removeSpy = vi.spyOn(worktreeManager, 'removeWorktree').mockResolvedValue({
+      ok: true, removed: true, kept: false, reasons: [],
+    });
+    try {
+      await h.start();
+      const sessionId = '12345678-1234-4123-8123-1234567890ab';
+      const repoDir = path.join(path.dirname(h.home), 'repo');
+      await fs.mkdir(repoDir, { recursive: true });
+      const realPath = path.join(h.home, 'worktrees', 'repo', sessionId);
+      await fs.mkdir(realPath, { recursive: true });
+      aliasRoot = path.join(path.dirname(h.home), 'alias-home');
+      await fs.symlink(h.home, aliasRoot, process.platform === 'win32' ? 'junction' : 'dir');
+      const aliasPath = path.join(aliasRoot, 'worktrees', 'repo', sessionId);
+      h.sendRpc('sync-1', 'projects.sync_dirs', {
+        authorizedDirs: [repoDir, realPath], sessionPermissions: {},
+      });
+      expect(await h.waitForRpc('sync-1')).toMatchObject({ ok: true, data: { authorizationApplied: true } });
+      expect(h.pathGuard().isPathAuthorized(realPath)).toBe(true);
+      const branch = `nbot/${sessionId.slice(0, 8)}`;
+      h.sendRpc('remove-1', 'worktree.remove', {
+        repoPath: repoDir, worktreePath: aliasPath, branch, sessionId,
+        baseRef: 'a'.repeat(40), baseBranch: 'main', authorizationVersion: 7,
+      });
+      expect(await h.waitForRpc('remove-1')).toMatchObject({ ok: true, data: { removed: true } });
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+      expect(h.pathGuard().isPathAuthorized(realPath)).toBe(false);
+      expect(h.pathGuard().getAuthorizedDirs()).not.toContain(realPath);
+      // 清理前计算、低版本到达的旧快照被拒绝，不得复装已清理隔离目录。
+      h.sendRpc('sync-2', 'projects.sync_dirs', {
+        authorizedDirs: [repoDir, realPath], sessionPermissions: {}, authorizationVersion: 6,
+      });
+      expect(await h.waitForRpc('sync-2')).toMatchObject({
+        ok: true, data: { stale: true, authorizationApplied: false },
+      });
+      expect(h.pathGuard().isPathAuthorized(realPath)).toBe(false);
+      // 无版本旧目录清单（含别名）同样不得复装刚清理的隔离目录。
+      h.sendRpc('sync-3', 'projects.sync_dirs', {
+        authorizedDirs: [repoDir, realPath, aliasPath], sessionPermissions: {},
+      });
+      const legacy = await h.waitForRpc('sync-3');
+      expect(legacy).toMatchObject({ ok: true, data: { authorizationApplied: true } });
+      expect((legacy.data as { authorizedDirs: string[] }).authorizedDirs).not.toContain(realPath);
+      expect(h.pathGuard().isPathAuthorized(realPath)).toBe(false);
+      expect(h.pathGuard().isPathAuthorized(repoDir)).toBe(true);
+    } finally {
+      removeSpy.mockRestore();
+      if (aliasRoot) await fs.rm(aliasRoot, { recursive: true, force: true }).catch(() => undefined);
+      await h.close();
+    }
+  });
+
+  it('较低授权版本的迟到全量快照被拒绝，新版本快照正常生效', async () => {
+    const h = await fixture();
+    try {
+      await h.start();
+      const extra = path.join(path.dirname(h.home), 'extra-project');
+      await fs.mkdir(extra, { recursive: true });
+      h.sendRpc('v-1', 'projects.sync_dirs', {
+        authorizedDirs: [h.home], sessionPermissions: {}, authorizationVersion: 5,
+      });
+      expect(await h.waitForRpc('v-1')).toMatchObject({ ok: true, data: { authorizationApplied: true } });
+      h.sendRpc('v-2', 'projects.sync_dirs', {
+        authorizedDirs: [h.home, extra], sessionPermissions: {}, authorizationVersion: 4,
+      });
+      expect(await h.waitForRpc('v-2')).toMatchObject({
+        ok: true, data: { stale: true, authorizationApplied: false },
+      });
+      expect(h.pathGuard().isPathAuthorized(extra)).toBe(false);
+      h.sendRpc('v-3', 'projects.sync_dirs', {
+        authorizedDirs: [h.home, extra], sessionPermissions: {}, authorizationVersion: 6,
+      });
+      expect(await h.waitForRpc('v-3')).toMatchObject({ ok: true, data: { authorizationApplied: true } });
+      expect(h.pathGuard().isPathAuthorized(extra)).toBe(true);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('无主准备目录回收需严格准备身份与受管根，未知目录只保留待人工处理', async () => {
+    const h = await fixture();
+    const removeSpy = vi.spyOn(worktreeManager, 'removeWorktree').mockResolvedValue({
+      ok: true, removed: true, kept: false, reasons: [],
+    });
+    try {
+      await h.start();
+      const sessionId = '87654321-4321-4321-8321-ba0987654321';
+      const repo = path.join(h.home, 'repo');
+      const gitDir = path.join(repo, '.git', 'worktrees', sessionId);
+      const wtPath = path.join(h.home, 'worktrees', 'repo', sessionId);
+      await fs.mkdir(wtPath, { recursive: true });
+      await fs.mkdir(gitDir, { recursive: true });
+      await fs.writeFile(path.join(wtPath, '.git'), `gitdir: ${gitDir}\n`);
+      const baseRef = 'b'.repeat(40);
+      await fs.writeFile(path.join(gitDir, 'nbot-preparation.json'),
+        JSON.stringify({ sessionId, baseRef, baseBranch: 'main' }));
+      const branch = `nbot/${sessionId.slice(0, 8)}`;
+      h.sendRpc('prep-sync', 'projects.sync_dirs', {
+        authorizedDirs: [repo], sessionPermissions: {},
+      });
+      expect(await h.waitForRpc('prep-sync')).toMatchObject({ ok: true, data: { authorizationApplied: true } });
+      expect(h.pathGuard().isPathAuthorized(wtPath)).toBe(false);
+      h.sendRpc('prep-1', 'worktree.remove', {
+        repoPath: repo, worktreePath: wtPath, branch, sessionId, baseRef, baseBranch: 'main', preparedOnly: true,
+      });
+      expect(await h.waitForRpc('prep-1')).toMatchObject({ ok: true, data: { removed: true } });
+      expect(removeSpy).toHaveBeenCalledWith(expect.objectContaining({ preparedOnly: true }));
+      const unknownSession = '99999999-9999-4999-8999-999999999999';
+      const unknownPath = path.join(h.home, 'worktrees', 'repo', unknownSession);
+      await fs.mkdir(unknownPath, { recursive: true });
+      await fs.writeFile(path.join(unknownPath, 'user-file.txt'), 'keep');
+      h.sendRpc('prep-2', 'worktree.remove', {
+        repoPath: repo, worktreePath: unknownPath, branch: `nbot/${unknownSession.slice(0, 8)}`,
+        sessionId: unknownSession, baseRef, baseBranch: 'main', preparedOnly: true,
+      });
+      const kept = await h.waitForRpc('prep-2');
+      expect(kept).toMatchObject({ ok: true, data: { removed: false, kept: true } });
+      expect((kept.data as { reasons: string[] }).reasons.join('')).toContain('身份未知');
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+      expect(await fs.readFile(path.join(unknownPath, 'user-file.txt'), 'utf8')).toBe('keep');
+    } finally {
+      removeSpy.mockRestore();
       await h.close();
     }
   });

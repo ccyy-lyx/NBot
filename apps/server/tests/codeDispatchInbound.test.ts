@@ -11,6 +11,7 @@ import { createApp } from '../src/app.js';
 import type { DbContext, DbTx } from '../src/db/index.js';
 import { CodeSendDispatcher, type ReconcileResult } from '../src/services/codeSendDispatcher.js';
 import { listProjectRevocations, recordProjectRevocation } from '../src/services/codeProjectRevocations.js';
+import { createSessionWorktree } from '../src/services/codeWorktree.js';
 import { dispatchDatabaseUrl } from './dispatchDatabase.js';
 
 type WireFrame = { type: string; payload?: Record<string, unknown>; reqId?: string; method?: string; params?: Record<string, unknown> };
@@ -1878,6 +1879,321 @@ describe('R8 批 C e1032 成套升级、目录解耦、游标轮转与快照关�
     } finally {
       firstSnapshot.resolve();
       secondSnapshot.resolve();
+      await h.close();
+    }
+  });
+
+  it('R8-ENG-4 撤权先落围栏：在途 Git 准备回包后持久化清理意图，重连后安全重放', async () => {
+    const h = await fixture();
+    const createEntered = barrier();
+    const releaseCreate = barrier();
+    try {
+      const sessionId = await h.session();
+      const wtPath = path.join(testHome, 'worktrees', 'repo', sessionId);
+      const branch = `nbot/${sessionId.slice(0, 8)}`;
+      h.rpcHandlers.set('worktree.create', async () => {
+        createEntered.resolve();
+        await releaseCreate.promise;
+        return { ok: true, created: true, path: wtPath, branch, baseRef: 'a'.repeat(40), baseBranch: 'main' };
+      });
+      h.rpcHandlers.set('projects.revoke', async (params) => ({
+        projectId: params.projectId, authorizationApplied: true, directoriesApplied: true,
+        authorizedDirs: params.authorizedDirs, stoppedSessionIds: [],
+      }));
+      const removeCalls: Array<Record<string, unknown>> = [];
+      let removeAttempts = 0;
+      h.rpcHandlers.set('worktree.remove', async (params) => {
+        removeCalls.push(params);
+        removeAttempts += 1;
+        if (removeAttempts === 1) throw new Error('fixture: worker cleanup temporarily unavailable');
+        return { removed: true, kept: false, reasons: [], authorizedDirs: [testHome] };
+      });
+      const creating = createSessionWorktree({ db: h.db, workerHub: h.workerHub, sessionId, repoPath: testHome });
+      await createEntered.promise;
+      const revokeStartedAt = Date.now();
+      const deleted = await h.bundle.app.inject({
+        method: 'DELETE', url: `/api/v1/code/projects/${h.projectId}`, headers: h.headers,
+      });
+      expect(deleted.statusCode).toBe(200);
+      expect(Date.now() - revokeStartedAt).toBeLessThan(5000);
+      expect(await h.db.query('SELECT id FROM code_sessions WHERE id=$1', [sessionId])).toEqual([]);
+      releaseCreate.resolve();
+      expect(await creating).toMatchObject({ status: 'none' });
+      const readIntents = async () => {
+        const rows = await h.db.query<{ intents: Record<string, Record<string, unknown>> | null }>(
+          `SELECT agents_status->'pendingCodeWorktreeCleanups' AS intents FROM worker_nodes WHERE id=$1`,
+          [h.nodeId]
+        );
+        return Object.values(rows[0]?.intents ?? {});
+      };
+      await vi.waitFor(async () => expect(await readIntents()).toContainEqual(expect.objectContaining({
+        projectId: h.projectId, sessionId, path: wtPath, branch, created: true, state: 'pending',
+      })), { timeout: 5000 });
+      await vi.waitFor(() => expect(removeCalls.length).toBeGreaterThanOrEqual(1), { timeout: 5000 });
+      expect(removeCalls[0]).toMatchObject({ worktreePath: wtPath, branch, sessionId, preparedOnly: true });
+      // 等价进程重启后的安装重连：重放持久清理意图并收敛待办。
+      await h.disconnect();
+      await h.connect();
+      await vi.waitFor(async () => expect(await readIntents()).toEqual([]), { timeout: 5000 });
+      expect(removeCalls.filter((call) => call.worktreePath === wtPath && call.preparedOnly === true).length)
+        .toBeGreaterThanOrEqual(2);
+    } finally {
+      releaseCreate.resolve();
+      await h.close();
+    }
+  });
+
+  it('R8-ENG-4 回包后保存归属失败仍保留可重放清理意图并安全清理', async () => {
+    const h = await fixture();
+    try {
+      const sessionId = await h.session();
+      const wtPath = path.join(testHome, 'worktrees', 'save-fail', sessionId);
+      const branch = `nbot/${sessionId.slice(0, 8)}`;
+      h.rpcHandlers.set('worktree.create', async () => ({
+        ok: true, created: true, path: wtPath, branch, baseRef: 'a'.repeat(40), baseBranch: 'main',
+      }));
+      const removeCalls: Array<Record<string, unknown>> = [];
+      h.rpcHandlers.set('worktree.remove', async (params) => {
+        removeCalls.push(params);
+        return { removed: true, kept: false, reasons: [] };
+      });
+      const originalQuery = h.db.query.bind(h.db);
+      let failedSave = false;
+      const querySpy = vi.spyOn(h.db, 'query').mockImplementation(async <T extends Record<string, unknown>>(
+        sql: string, params?: unknown[]
+      ) => {
+        if (!failedSave && sql.includes('UPDATE code_sessions') && sql.includes('SET worktree_path=$2')) {
+          failedSave = true;
+          throw new Error('fixture: save ownership query failed');
+        }
+        return originalQuery<T>(sql, params);
+      });
+      let created: Awaited<ReturnType<typeof createSessionWorktree>>;
+      try {
+        created = await createSessionWorktree({ db: h.db, workerHub: h.workerHub, sessionId, repoPath: testHome });
+      } finally {
+        querySpy.mockRestore();
+      }
+      expect(failedSave).toBe(true);
+      expect(created).toMatchObject({ status: 'failed', error: expect.stringContaining('save ownership query failed') });
+      expect(removeCalls).toContainEqual(expect.objectContaining({
+        worktreePath: wtPath, branch, sessionId, preparedOnly: true, repoPath: testHome,
+      }));
+      const rows = await h.db.query<{ intents: Record<string, unknown> | null }>(
+        `SELECT agents_status->'pendingCodeWorktreeCleanups' AS intents FROM worker_nodes WHERE id=$1`, [h.nodeId]);
+      expect(Object.values(rows[0]?.intents ?? {})).toEqual([]);
+      expect(await h.db.query('SELECT worktree_status, worktree_path FROM code_sessions WHERE id=$1', [sessionId]))
+        .toEqual([{ worktree_status: 'failed', worktree_path: null }]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('R8-ENG-4 授权失败或末事务失败时保留清理意图；非本次创建或含改动目录只保留并标记待人工处理', async () => {
+    const h = await fixture();
+    try {
+      const injectFinalTransactionFailure = () => {
+        const originalTx = h.db.withTransaction.bind(h.db);
+        let injected = false;
+        const spy = vi.spyOn(h.db, 'withTransaction').mockImplementation((work) => originalTx(async (tx) => work({
+          ...tx,
+          query: async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+            if (!injected && sql.includes("worktree_status='ready'") && sql.includes('RETURNING id')) {
+              injected = true;
+              throw new Error('fixture: final ownership transaction failed');
+            }
+            return tx.query<R>(sql, params);
+          },
+        })));
+        return { spy, injected: () => injected };
+      };
+      const readIntents = async () => {
+        const rows = await h.db.query<{ intents: Record<string, unknown> | null }>(
+          `SELECT agents_status->'pendingCodeWorktreeCleanups' AS intents FROM worker_nodes WHERE id=$1`, [h.nodeId]);
+        return Object.values(rows[0]?.intents ?? {});
+      };
+      // 1) 授信失败：结果不丢失，保留清理意图待重放，重连后清理收敛。
+      const firstSession = await h.session();
+      const firstPath = path.join(testHome, 'worktrees', 'grant-fail', firstSession);
+      const firstBranch = `nbot/${firstSession.slice(0, 8)}`;
+      h.rpcHandlers.set('worktree.create', async () => ({
+        ok: true, created: true, path: firstPath, branch: firstBranch, baseRef: 'a'.repeat(40), baseBranch: 'main',
+      }));
+      const removeCalls: Array<Record<string, unknown>> = [];
+      let firstRemoveAttempt = 0;
+      h.rpcHandlers.set('worktree.remove', async (params) => {
+        removeCalls.push(params);
+        if (params.worktreePath === firstPath) {
+          firstRemoveAttempt += 1;
+          if (firstRemoveAttempt === 1) throw new Error('fixture: worker offline during cleanup');
+        }
+        return { removed: true, kept: false, reasons: [] };
+      });
+      const grantSpy = vi.spyOn(h.workerHub, 'grantProjectDirectory').mockRejectedValueOnce(new Error('fixture: grant failed'));
+      let failedCreate: Awaited<ReturnType<typeof createSessionWorktree>>;
+      try {
+        failedCreate = await createSessionWorktree({ db: h.db, workerHub: h.workerHub, sessionId: firstSession, repoPath: testHome });
+      } finally {
+        grantSpy.mockRestore();
+      }
+      expect(failedCreate).toMatchObject({ status: 'failed', error: expect.stringContaining('grant failed') });
+      await vi.waitFor(async () => expect(await readIntents()).toContainEqual(expect.objectContaining({
+        sessionId: firstSession, path: firstPath, branch: firstBranch, created: true, state: 'pending',
+      })), { timeout: 5000 });
+      expect(removeCalls.some((call) => call.worktreePath === firstPath && call.preparedOnly === true)).toBe(true);
+      await h.disconnect();
+      await h.connect();
+      await vi.waitFor(async () => expect(await readIntents()).toEqual([]), { timeout: 5000 });
+
+      // 2) 非本次创建：即使末事务失败也不得盲删，保留目录并标记待人工处理。
+      const secondSession = await h.session();
+      const secondPath = path.join(testHome, 'worktrees', 'reused', secondSession);
+      const secondBranch = `nbot/${secondSession.slice(0, 8)}`;
+      await mkdir(secondPath, { recursive: true });
+      const reusedFile = path.join(secondPath, 'user-notes.txt');
+      await writeFile(reusedFile, 'keep reused');
+      h.rpcHandlers.set('worktree.create', async () => ({
+        ok: true, created: false, path: secondPath, branch: secondBranch, baseRef: 'a'.repeat(40), baseBranch: 'main',
+      }));
+      const txFailReused = injectFinalTransactionFailure();
+      try {
+        expect(await createSessionWorktree({
+          db: h.db, workerHub: h.workerHub, sessionId: secondSession, repoPath: testHome,
+        })).toMatchObject({ status: 'failed' });
+      } finally {
+        txFailReused.spy.mockRestore();
+      }
+      await vi.waitFor(async () => expect(await readIntents()).toContainEqual(expect.objectContaining({
+        sessionId: secondSession, path: secondPath, branch: secondBranch, created: false, state: 'manual',
+      })), { timeout: 5000 });
+      expect(removeCalls.some((call) => call.worktreePath === secondPath)).toBe(false);
+      expect(await readFile(reusedFile, 'utf8')).toBe('keep reused');
+
+      // 3) 本次创建但目录含用户改动：清理被安全拒绝，保留目录并标记待人工处理。
+      const thirdSession = await h.session();
+      const thirdPath = path.join(testHome, 'worktrees', 'dirty', thirdSession);
+      const thirdBranch = `nbot/${thirdSession.slice(0, 8)}`;
+      await mkdir(thirdPath, { recursive: true });
+      const dirtyFile = path.join(thirdPath, 'user-change.txt');
+      await writeFile(dirtyFile, 'keep dirty');
+      h.rpcHandlers.set('worktree.create', async () => ({
+        ok: true, created: true, path: thirdPath, branch: thirdBranch, baseRef: 'a'.repeat(40), baseBranch: 'main',
+      }));
+      h.rpcHandlers.set('worktree.remove', async (params) => {
+        removeCalls.push(params);
+        return { removed: false, kept: true, reasons: ['有 1 个未提交文件'] };
+      });
+      const txFailDirty = injectFinalTransactionFailure();
+      try {
+        expect(await createSessionWorktree({
+          db: h.db, workerHub: h.workerHub, sessionId: thirdSession, repoPath: testHome,
+        })).toMatchObject({ status: 'failed' });
+      } finally {
+        txFailDirty.spy.mockRestore();
+      }
+      await vi.waitFor(async () => expect(await readIntents()).toContainEqual(expect.objectContaining({
+        sessionId: thirdSession, path: thirdPath, branch: thirdBranch, created: true, state: 'manual',
+        manualReasons: expect.arrayContaining([expect.stringContaining('未提交')]),
+      })), { timeout: 5000 });
+      expect(removeCalls).toContainEqual(expect.objectContaining({
+        worktreePath: thirdPath, preparedOnly: true,
+      }));
+      expect(await readFile(dirtyFile, 'utf8')).toBe('keep dirty');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('R8-ENG-4 创建回包失败但携带已保留目录信息时登记待人工处理意图，禁止丢弃或盲删', async () => {
+    const h = await fixture();
+    try {
+      const sessionId = await h.session();
+      const wtPath = path.join(testHome, 'worktrees', 'kept-on-revoke', sessionId);
+      const branch = `nbot/${sessionId.slice(0, 8)}`;
+      await mkdir(wtPath, { recursive: true });
+      const keepFile = path.join(wtPath, 'dirty.txt');
+      await writeFile(keepFile, 'keep on reply failure');
+      const originalCall = h.workerHub.callWorkerRpc.bind(h.workerHub);
+      const rpcSpy = vi.spyOn(h.workerHub, 'callWorkerRpc').mockImplementation(((method: string, params: Record<string, unknown>, timeout?: number, expected?: object) => {
+        if (method === 'worktree.create') {
+          return Promise.reject(Object.assign(new Error('已保留隔离目录：有未提交文件'), {
+            data: { ok: false, created: true, path: wtPath, branch, baseRef: 'a'.repeat(40), baseBranch: 'main' },
+          }));
+        }
+        return originalCall(method, params, timeout, expected);
+      }) as typeof h.workerHub.callWorkerRpc);
+      try {
+        expect(await createSessionWorktree({
+          db: h.db, workerHub: h.workerHub, sessionId, repoPath: testHome,
+        })).toMatchObject({ status: 'failed' });
+      } finally {
+        rpcSpy.mockRestore();
+      }
+      const rows = await h.db.query<{ intents: Record<string, unknown> | null }>(
+        `SELECT agents_status->'pendingCodeWorktreeCleanups' AS intents FROM worker_nodes WHERE id=$1`, [h.nodeId]);
+      expect(Object.values(rows[0]?.intents ?? {})).toContainEqual(expect.objectContaining({
+        sessionId, path: wtPath, branch, created: true, state: 'manual',
+      }));
+      expect(await readFile(keepFile, 'utf8')).toBe('keep on reply failure');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('R8-ENG-6 隔离清理与全量授权快照串行，旧快照不得复装刚清理的隔离目录', async () => {
+    const h = await fixture();
+    const removeEntered = barrier();
+    const releaseRemove = barrier();
+    try {
+      const sessionId = await h.session();
+      const wtPath = path.join(testHome, 'worktrees', 'repo', sessionId);
+      const branch = `nbot/${sessionId.slice(0, 8)}`;
+      await h.db.query(
+        `UPDATE code_sessions SET worktree_status='ready', worktree_path=$2, worktree_branch=$3,
+            worktree_base_ref=$4, worktree_base_branch='main', worktree_base_path=$5 WHERE id=$1`,
+        [sessionId, wtPath, branch, 'a'.repeat(40), testHome]
+      );
+      const removeCalls: Array<Record<string, unknown>> = [];
+      h.rpcHandlers.set('worktree.remove', async (params) => {
+        removeCalls.push(params);
+        removeEntered.resolve();
+        await releaseRemove.promise;
+        return { removed: true, kept: false, reasons: [], authorizedDirs: [testHome] };
+      });
+      const cleanup = h.bundle.app.inject({
+        method: 'POST', url: `/api/v1/code/sessions/${sessionId}/worktree/cleanup`,
+        headers: h.headers, payload: { confirmed: true },
+      });
+      await removeEntered.promise;
+      const dummyProjectId = randomUUID();
+      await recordProjectRevocation(h.db, h.nodeId, { projectId: dummyProjectId, stops: [] });
+      const revokeParams: Array<Record<string, unknown>> = [];
+      h.rpcHandlers.set('projects.revoke', async (params) => {
+        revokeParams.push(params);
+        return {
+          projectId: params.projectId, authorizationApplied: true, directoriesApplied: true,
+          authorizedDirs: params.authorizedDirs, stoppedSessionIds: [],
+        };
+      });
+      const replay = h.workerHub.retryProjectRevocations();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      // 串行门控：清理完成前，授权对账不得用仍含该隔离目录的旧清单调用撤销/快照。
+      expect(revokeParams).toEqual([]);
+      expect(h.frames.filter((f) => f.method === 'projects.sync_dirs' &&
+        Array.isArray(f.params?.authorizedDirs) && (f.params.authorizedDirs as string[]).includes(wtPath))).toEqual([]);
+      releaseRemove.resolve();
+      const cleaned = await cleanup;
+      expect(cleaned.statusCode).toBe(200);
+      expect(cleaned.json().data).toMatchObject({ removed: true });
+      await replay;
+      expect(revokeParams).toHaveLength(1);
+      expect(revokeParams[0]?.authorizedDirs).toContain(testHome);
+      expect(revokeParams[0]?.authorizedDirs).not.toContain(wtPath);
+      expect(removeCalls[0]?.authorizationVersion).toEqual(expect.any(Number));
+      expect(h.workerHub.getActiveAuthorizedDirs()).not.toContain(wtPath);
+      expect(h.workerHub.getActiveAuthorizedDirs()).toContain(testHome);
+    } finally {
+      releaseRemove.resolve();
       await h.close();
     }
   });
