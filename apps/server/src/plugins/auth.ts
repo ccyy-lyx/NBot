@@ -1,6 +1,6 @@
 /**
  * Fastify 鉴权守卫插件（apps/server）
- * 职责：提供 requireAuth（已登录校验）与 requireOwner（仅主人管理员校验）两级前置钩子。
+ * 职责：提供 requireAuth（已登录校验）、requireOwner（仅主人管理员校验）与 requireOwnerDesktop（仅有效主人桌面登录会话）三级前置钩子。
  */
 import type { FastifyRequest } from 'fastify';
 import { ErrorCode } from '@nbot/shared';
@@ -23,6 +23,7 @@ declare module 'fastify' {
 export interface AuthGuards {
   requireAuth(request: FastifyRequest): Promise<void>;
   requireOwner(request: FastifyRequest): Promise<void>;
+  requireOwnerDesktop(request: FastifyRequest): Promise<void>;
 }
 
 const LEGACY_READ_PATH = /^\/api\/v1\/code\/attention\/events\/[0-9a-f-]{36}\/read$/i;
@@ -126,5 +127,49 @@ export function createAuthGuards(
     }
   };
 
-  return { requireAuth, requireOwner };
+  // 设备签发/取票/重配只认当前有效主人桌面登录会话：核查服务端 user_sessions.device_type=desktop
+  // 与同数据代；网页、手机与家人会话一律拒绝，不信任请求自报角色或设备类型。
+  const requireOwnerDesktop = async (request: FastifyRequest): Promise<void> => {
+    await requireOwner(request);
+    const user = request.authUser!;
+    if (!user.sid) {
+      throw new AppError({
+        statusCode: 403,
+        code: ErrorCode.FORBIDDEN,
+        message: 'Owner desktop session sid is required for worker device pairing',
+        userMessage: '请先在桌面端登录主人账号再配对这台电脑',
+      });
+    }
+    const rows = await dbContext.query<{
+      device_type: string;
+      epoch_matches: boolean;
+    }>(
+      `SELECT s.device_type,
+              (s.data_epoch IS NOT NULL
+               AND s.data_epoch = (SELECT data_epoch FROM backup_restore_data_epoch WHERE singleton))
+                AS epoch_matches
+         FROM user_sessions s
+        WHERE s.id = $1::uuid AND s.user_id = $2 AND s.revoked_at IS NULL`,
+      [user.sid, user.id]
+    );
+    const session = rows[0];
+    if (!session || !session.epoch_matches) {
+      throw new AppError({
+        statusCode: 401,
+        code: ErrorCode.UNAUTHORIZED,
+        message: 'Desktop session is missing or belongs to a stale data epoch',
+        userMessage: '登录状态已失效，请重新登录',
+      });
+    }
+    if (session.device_type !== 'desktop') {
+      throw new AppError({
+        statusCode: 403,
+        code: ErrorCode.FORBIDDEN,
+        message: 'Only a desktop login session may manage worker device pairing',
+        userMessage: '只有主人桌面端登录可以配对这台电脑',
+      });
+    }
+  };
+
+  return { requireAuth, requireOwner, requireOwnerDesktop };
 }

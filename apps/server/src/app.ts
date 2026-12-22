@@ -23,6 +23,7 @@ import {
 import { AppError } from './lib/errors.js';
 import { createAuthGuards, type AuthGuards } from './plugins/auth.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerWorkerDeviceRoutes } from './routes/workerDevices.js';
 import { registerBackupRoutes } from './routes/backups.js';
 import { registerBotRoutes } from './routes/bots.js';
 import { registerCodeRoutes, type CodeRoutesOptions } from './routes/code.js';
@@ -374,6 +375,7 @@ export async function createApp(
   app.addHook('preClose', () => pdfDrafts.close());
 
   registerAuthRoutes(app, dbContext, guards, signingSecret);
+  registerWorkerDeviceRoutes(app, dbContext, guards);
   registerFamilyRoutes(app, dbContext, guards, clientHub, purgeHooks, pdfDrafts);
   registerClientWsRoute(app, dbContext, clientHub, signingSecret, maintenance);
 

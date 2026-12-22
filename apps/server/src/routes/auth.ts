@@ -506,8 +506,14 @@ export function registerAuthRoutes(
         avatarColor: u.avatarColor,
         createdAt: u.createdAt,
       };
+      // 桌面壳经 /auth/me 核对当前登录是否为桌面会话；设备配对接口同时按服务端记录再校验 device_type=desktop。
+      const sessionRows = await dbContext.query<{ device_type: string }>(
+        `SELECT device_type FROM user_sessions WHERE id = $1::uuid AND user_id = $2`,
+        [u.sid, u.id]
+      );
+      const deviceType = sessionRows[0]?.device_type ?? null;
       if (u.role !== 'owner') {
-        return createSuccess({ user, sid: u.sid });
+        return createSuccess({ user, sid: u.sid, deviceType });
       }
       const watermark = await issueAttentionWatermarkForActor(dbContext, {
         subjectId: u.id,
@@ -518,6 +524,7 @@ export function registerAuthRoutes(
       return createSuccess({
         user,
         sid: u.sid,
+        deviceType,
         dataEpoch: watermark.dataEpoch,
         permissionGeneration: watermark.permissionGeneration,
         watermark: watermark.watermark,

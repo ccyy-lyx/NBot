@@ -8,6 +8,7 @@ import {
   boolean,
   check,
   char,
+  customType,
   index,
   integer,
   jsonb,
@@ -20,6 +21,7 @@ import {
   uniqueIndex,
   uuid,
   varchar,
+  type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
 import { users } from './auth.js';
 
@@ -741,3 +743,73 @@ export const codeEventArtifacts = pgTable('code_event_artifacts', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt: timestamp('expires_at', { withTimezone: true }),
 });
+
+const bytea = customType<{ data: Uint8Array }>({ dataType: () => 'bytea' });
+
+/** 桌面端内置 Worker 设备绑定（0058）：主键为 Hub 分配的随机安装号，撤销保留墓碑。 */
+export const workerDeviceBindings = pgTable('worker_device_bindings', {
+  installId: uuid('install_id').primaryKey(),
+  ownerId: uuid('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  nodeId: uuid('node_id').unique().references(() => workerNodes.id, { onDelete: 'set null' }),
+  boundAt: timestamp('bound_at', { withTimezone: true }),
+  installationPublicKey: bytea('installation_public_key').notNull().unique(),
+  hostname: varchar('hostname', { length: 128 }).notNull(),
+  revision: integer('revision').notNull(),
+  phase: text('phase').notNull(),
+  credentialHash: bytea('credential_hash').unique(),
+  attemptId: uuid('attempt_id').notNull(),
+  changedAt: timestamp('changed_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  index('worker_device_owner_idx').on(table.ownerId, table.installId),
+]);
+
+/** 首次配对申请（0058）：(owner_id, client_request_id) 唯一并绑定原公钥指纹；取消保留墓碑与唯一后继。 */
+export const workerDevicePairingRequests = pgTable('worker_device_pairing_requests', {
+  installId: uuid('install_id').primaryKey(),
+  ownerId: uuid('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  clientRequestId: uuid('client_request_id').notNull(),
+  installationPublicKey: bytea('installation_public_key').notNull(),
+  publicKeyFingerprint: bytea('public_key_fingerprint').notNull(),
+  attemptId: uuid('attempt_id').notNull(),
+  dataEpoch: uuid('data_epoch').notNull(),
+  status: text('status').notNull(),
+  previousInstallId: uuid('previous_install_id').references(
+    (): AnyPgColumn => workerDevicePairingRequests.installId
+  ),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  decidedAt: timestamp('decided_at', { withTimezone: true }),
+}, (table) => [
+  unique('worker_device_pairing_requests_owner_key').on(table.ownerId, table.clientRequestId),
+  unique('worker_device_pairing_requests_previous_unique').on(table.previousInstallId),
+  uniqueIndex('uq_worker_device_pairing_active_fingerprint')
+    .on(table.publicKeyFingerprint)
+    .where(sql`${table.status} <> 'cancelled'`),
+]);
+
+/** 一次性签名挑战（0058）：保存 Hub 固定编码原文与上下文，原子核销；不存任何设备明文凭证。 */
+export const workerDeviceChallenges = pgTable('worker_device_challenges', {
+  challengeId: uuid('challenge_id').primaryKey(),
+  installId: uuid('install_id')
+    .notNull()
+    .references(() => workerDevicePairingRequests.installId, { onDelete: 'cascade' }),
+  ownerId: uuid('owner_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  sid: uuid('sid').notNull(),
+  purpose: text('purpose').notNull(),
+  nonce: bytea('nonce').notNull(),
+  publicKeyFingerprint: bytea('public_key_fingerprint').notNull(),
+  expectedRevision: integer('expected_revision').notNull(),
+  attemptId: uuid('attempt_id').notNull(),
+  context: jsonb('context').notNull(),
+  signingBytes: bytea('signing_bytes').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  consumedAt: timestamp('consumed_at', { withTimezone: true }),
+  invalidatedAt: timestamp('invalidated_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  index('idx_worker_device_challenges_install').on(
+    table.installId,
+    table.purpose,
+    table.createdAt
+  ),
+]);

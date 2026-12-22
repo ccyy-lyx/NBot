@@ -1,0 +1,457 @@
+/**
+ * 桌面端内置 Worker 设备配对共享契约（packages/shared）
+ * 职责：定义 /api/v1/code/worker-devices 的请求/响应 Schema、错误码、固定签名原文编码与公钥指纹口径。
+ * 约束：Hub（apps/server/src/services/workerDevicePairing.ts）、桌面壳与测试共用同一事实源；
+ * 本文件不引入仅限 Node 或仅限浏览器的运行时依赖；集成测试逐项用本文件 Schema 校验真实响应与签名上下文。
+ */
+import { z } from 'zod';
+
+/** 签名原文与配对协议版本号；升级编码时必须同时更新 Hub 与桌面壳 */
+export const WORKER_DEVICE_PROTOCOL_VERSION = 1;
+/** 固定签名原文中的 Hub 服务标识，防止跨服务重放 */
+export const WORKER_DEVICE_HUB_SERVICE = 'nbot-hub';
+/** 一次性签名挑战有效期（秒）；过期只在原申请上续发新挑战 */
+export const WORKER_DEVICE_CHALLENGE_TTL_SECONDS = 60;
+/** Ed25519 原始公钥字节数（32 字节 base64url 为 43 个字符；非 SPKI DER 包装） */
+export const WORKER_DEVICE_PUBLIC_KEY_BYTES = 32;
+/** Ed25519 签名固定 64 字节（base64url 为 86 个字符） */
+export const WORKER_DEVICE_SIGNATURE_BYTES = 64;
+/** 设备明文凭证固定 32 字节系统安全随机值（base64url 为 43 个字符），仅签发成功时返回一次 */
+export const WORKER_DEVICE_CREDENTIAL_BYTES = 32;
+/**
+ * 凭证摘要口径：对下发的 base64url 凭证字符串按 UTF-8 做 SHA-256，得到 32 字节二进制摘要存入 credential_hash。
+ * 壳与 Hub 取票校验均按同一口径比较摘要；明文不落库、不写日志、不在列表/错误对象回显。
+ */
+export const WORKER_DEVICE_CREDENTIAL_HASH_ALGORITHM =
+  'sha256(utf8(base64url-credential))' as const;
+/** 主机名仅作显示描述，去除控制字符后长度上限 */
+export const WORKER_DEVICE_HOSTNAME_MAX = 128;
+
+/** 设备绑定阶段：pending 已签发未确认落盘、active 已确认、revoked 已撤销墓碑 */
+export const WORKER_DEVICE_PHASES = ['pending', 'active', 'revoked'] as const;
+export type WorkerDevicePhase = (typeof WORKER_DEVICE_PHASES)[number];
+export const WorkerDevicePhaseSchema = z.enum(WORKER_DEVICE_PHASES);
+
+/** 签发用途：首次登记、找回未决签发、明确重配 */
+export const WORKER_DEVICE_INTENTS = ['initial', 'recoverPending', 'repair'] as const;
+export type WorkerDeviceIntent = (typeof WORKER_DEVICE_INTENTS)[number];
+export const WorkerDeviceIntentSchema = z.enum(WORKER_DEVICE_INTENTS);
+
+/** 设备配对领域错误码（配合统一失败信封使用） */
+export const WORKER_DEVICE_ERROR_CODES = {
+  /** 同一 attempt 已提交过签发；只回当前版本与阶段，绝不重发旧凭证 */
+  ALREADY_ISSUED: 'ALREADY_ISSUED',
+  /** 原申请已取消，迟到签发被拒绝 */
+  PAIRING_REQUEST_CANCELLED: 'PAIRING_REQUEST_CANCELLED',
+  /** 同键公钥指纹不符、同一公钥已有进行中申请或后继冲突 */
+  PAIRING_REQUEST_CONFLICT: 'PAIRING_REQUEST_CONFLICT',
+  /** 挑战过期、已消费、已失效或与本次签发参数不匹配 */
+  PAIRING_CHALLENGE_INVALID: 'PAIRING_CHALLENGE_INVALID',
+  /** Ed25519 验签失败（含同账号他机私钥、篡改原文） */
+  PAIRING_PROOF_INVALID: 'PAIRING_PROOF_INVALID',
+  /** 版本号或上次签发 attempt 与库内不一致 */
+  PAIRING_REVISION_CONFLICT: 'PAIRING_REVISION_CONFLICT',
+  /** 非桌面登录会话（网页、手机或缺少 sid）不能签发与取票 */
+  PAIRING_SESSION_FORBIDDEN: 'PAIRING_SESSION_FORBIDDEN',
+} as const;
+export type WorkerDeviceErrorCode =
+  (typeof WORKER_DEVICE_ERROR_CODES)[keyof typeof WORKER_DEVICE_ERROR_CODES];
+
+/** 32 字节值（原始 Ed25519 公钥与设备凭证）的规范 base64url 长度 */
+const BASE64URL_32_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+/** 64 字节 Ed25519 签名的规范 base64url 长度 */
+const BASE64URL_64_PATTERN = /^[A-Za-z0-9_-]{86}$/;
+
+export const WorkerDevicePublicKeySchema = z
+  .string()
+  .regex(BASE64URL_32_PATTERN, '安装公钥必须是 32 字节值的 base64url 编码');
+export const WorkerDeviceCredentialSchema = z
+  .string()
+  .regex(BASE64URL_32_PATTERN, '设备凭证必须是 32 字节值的 base64url 编码');
+export const WorkerDeviceSignatureSchema = z
+  .string()
+  .regex(BASE64URL_64_PATTERN, '签名必须是 64 字节 Ed25519 签名的 base64url 编码');
+
+/** 去除控制字符并裁剪首尾空白；仅作显示描述，不参与安装身份判定 */
+export function sanitizeWorkerDeviceHostname(input: string): string {
+  let cleaned = '';
+  // C0 控制字符、DEL 与 C1 控制字符一律移除，避免伪造换行或终端控制序列。
+  for (const char of input) {
+    const codePoint = char.codePointAt(0) ?? 0;
+    if (codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f)) continue;
+    cleaned += char;
+  }
+  return cleaned.trim();
+}
+
+/** 主机名输入约束：先去控制字符，再要求 1–128 个字符 */
+export const WorkerDeviceHostnameSchema = z
+  .string()
+  .max(512, '主机名过长')
+  .transform((value) => sanitizeWorkerDeviceHostname(value))
+  .pipe(
+    z
+      .string()
+      .min(1, '主机名不能为空')
+      .max(WORKER_DEVICE_HOSTNAME_MAX, '主机名最多 128 个字符')
+  );
+
+/** 设备状态 DTO：不含任何凭证、摘要或签名上下文 */
+export const WorkerDeviceStatusSchema = z
+  .object({
+    installId: z.string().uuid(),
+    workerNodeId: z.string().uuid().nullable(),
+    hostname: z.string().min(1).max(WORKER_DEVICE_HOSTNAME_MAX),
+    phase: WorkerDevicePhaseSchema,
+    revision: z.number().int().positive(),
+    online: z.boolean(),
+    connectionId: z.string().uuid().nullable(),
+    lastSeenAt: z.string().datetime({ offset: true }).nullable(),
+  })
+  .strict();
+export type WorkerDeviceStatus = z.infer<typeof WorkerDeviceStatusSchema>;
+
+export const WorkerDeviceListRespSchema = z
+  .object({ items: z.array(WorkerDeviceStatusSchema) })
+  .strict();
+export type WorkerDeviceListResp = z.infer<typeof WorkerDeviceListRespSchema>;
+
+export const WorkerDeviceSigningParamsSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('initial'),
+      clientRequestId: z.string().uuid(),
+      previousClientRequestId: z.string().uuid().nullable(),
+      hostname: z.string().min(1).max(WORKER_DEVICE_HOSTNAME_MAX),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('recoverPending'),
+      previousAttemptId: z.string().uuid(),
+      hostname: z.string().min(1).max(WORKER_DEVICE_HOSTNAME_MAX),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('repair'),
+      previousAttemptId: z.string().uuid().nullable(),
+      hostname: z.string().min(1).max(WORKER_DEVICE_HOSTNAME_MAX),
+    })
+    .strict(),
+]);
+export type WorkerDeviceSigningParams = z.infer<typeof WorkerDeviceSigningParamsSchema>;
+
+/**
+ * Hub 保存并下发的挑战签名上下文。
+ * 壳逐项核对后才签名；Hub 只从已保存上下文重建原文，不信任请求附带的公钥或旧字段。
+ */
+export const WorkerDeviceSigningContextSchema = z
+  .object({
+    version: z.literal(WORKER_DEVICE_PROTOCOL_VERSION),
+    purpose: WorkerDeviceIntentSchema,
+    nonce: WorkerDevicePublicKeySchema,
+    service: z.literal(WORKER_DEVICE_HUB_SERVICE),
+    dataEpoch: z.string().uuid(),
+    ownerId: z.string().uuid(),
+    sid: z.string().uuid(),
+    installId: z.string().uuid(),
+    publicKeyFingerprint: WorkerDevicePublicKeySchema,
+    expectedRevision: z.number().int().min(0),
+    attemptId: z.string().uuid(),
+    params: WorkerDeviceSigningParamsSchema,
+  })
+  .strict();
+export type WorkerDeviceSigningContext = z.infer<typeof WorkerDeviceSigningContextSchema>;
+
+/** 将 signingBytes（base64url）解码为签名原文文本，便于壳与测试核对字段 */
+export function decodeWorkerDeviceSigningBytes(signingBytes: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const lookup = new Map<string, number>();
+  for (let i = 0; i < alphabet.length; i += 1) lookup.set(alphabet[i]!, i);
+  const bytes: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const char of signingBytes) {
+    const value = lookup.get(char);
+    if (value === undefined) throw new Error('invalid base64url character');
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 0xff);
+    }
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+/** 纯 JS 的 UTF-8 → base64url 编码（不依赖 Buffer / btoa），供壳与测试重建签名原文 */
+export function base64UrlEncodeUtf8(text: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const bytes = new TextEncoder().encode(text);
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const b1 = bytes[i + 1];
+    const b2 = bytes[i + 2];
+    out += alphabet[b0 >> 2];
+    out += alphabet[((b0 & 3) << 4) | ((b1 ?? 0) >> 4)];
+    if (b1 === undefined) break;
+    out += alphabet[((b1 & 15) << 2) | ((b2 ?? 0) >> 6)];
+    if (b2 === undefined) break;
+    out += alphabet[b2 & 63];
+  }
+  return out;
+}
+
+/**
+ * 构建 Hub 固定编码的签名原文（紧凑 JSON，字段顺序固定）。
+ * 参数对象必须按 kind 内固定字段顺序输出；桌面壳须逐字复现后再用 Ed25519 私钥签名。
+ */
+export function buildWorkerDeviceSigningMessage(
+  context: WorkerDeviceSigningContext
+): string {
+  const params =
+    context.params.kind === 'initial'
+      ? {
+          kind: 'initial' as const,
+          clientRequestId: context.params.clientRequestId,
+          previousClientRequestId: context.params.previousClientRequestId,
+          hostname: context.params.hostname,
+        }
+      : context.params.kind === 'recoverPending'
+        ? {
+            kind: 'recoverPending' as const,
+            previousAttemptId: context.params.previousAttemptId,
+            hostname: context.params.hostname,
+          }
+        : {
+            kind: 'repair' as const,
+            previousAttemptId: context.params.previousAttemptId,
+            hostname: context.params.hostname,
+          };
+  return JSON.stringify({
+    version: context.version,
+    purpose: context.purpose,
+    nonce: context.nonce,
+    service: context.service,
+    dataEpoch: context.dataEpoch,
+    ownerId: context.ownerId,
+    sid: context.sid,
+    installId: context.installId,
+    publicKeyFingerprint: context.publicKeyFingerprint,
+    expectedRevision: context.expectedRevision,
+    attemptId: context.attemptId,
+    params,
+  });
+}
+
+/** 返回下发给壳的 signingBytes（签名原文 UTF-8 字节的 base64url 编码） */
+export function encodeWorkerDeviceSigningBytes(
+  context: WorkerDeviceSigningContext
+): string {
+  return base64UrlEncodeUtf8(buildWorkerDeviceSigningMessage(context));
+}
+
+/** POST /challenges：首次登记入参（严格拒绝客户端携带 installId 等未声明字段） */
+export const WorkerDeviceInitialChallengeReqSchema = z
+  .object({
+    purpose: z.literal('initial'),
+    clientRequestId: z.string().uuid('clientRequestId 必须是 UUID'),
+    attemptId: z.string().uuid('attemptId 必须是 UUID'),
+    installationPublicKey: WorkerDevicePublicKeySchema,
+    hostname: WorkerDeviceHostnameSchema,
+    previousClientRequestId: z.string().uuid('previousClientRequestId 必须是 UUID').optional(),
+  })
+  .strict();
+
+/** POST /challenges：找回未决签发与明确重配的换发挑战入参 */
+export const WorkerDeviceReissueChallengeReqSchema = z.discriminatedUnion('purpose', [
+  z
+    .object({
+      purpose: z.literal('recoverPending'),
+      installId: z.string().uuid(),
+      attemptId: z.string().uuid(),
+      previousAttemptId: z.string().uuid(),
+      expectedRevision: z.number().int().positive(),
+      hostname: WorkerDeviceHostnameSchema,
+    })
+    .strict(),
+  z
+    .object({
+      purpose: z.literal('repair'),
+      installId: z.string().uuid(),
+      attemptId: z.string().uuid(),
+      previousAttemptId: z.string().uuid().optional(),
+      expectedRevision: z.number().int().positive(),
+      hostname: WorkerDeviceHostnameSchema,
+    })
+    .strict(),
+]);
+
+export const WorkerDeviceChallengeReqSchema = z.union([
+  WorkerDeviceInitialChallengeReqSchema,
+  WorkerDeviceReissueChallengeReqSchema,
+]);
+export type WorkerDeviceChallengeReq = z.infer<typeof WorkerDeviceChallengeReqSchema>;
+
+/** 有效挑战发放结果（initial 带 clientRequestId，换发为 null）；signingBytes 为固定签名原文 UTF-8 字节的 base64url 编码 */
+export const WorkerDeviceChallengeGrantSchema = z
+  .object({
+    status: z.literal('pending'),
+    clientRequestId: z.string().uuid().nullable(),
+    installId: z.string().uuid(),
+    attemptId: z.string().uuid(),
+    challengeId: z.string().uuid(),
+    signingBytes: z.string().min(1),
+    expiresAt: z.string().datetime({ offset: true }),
+  })
+  .strict();
+export type WorkerDeviceChallengeGrant = z.infer<typeof WorkerDeviceChallengeGrantSchema>;
+
+/** 已签发裁决：不重发秘密，只给原号与当前版本/阶段 */
+export const WorkerDeviceIssuedDecisionSchema = z
+  .object({
+    status: z.literal('issued'),
+    clientRequestId: z.string().uuid(),
+    installId: z.string().uuid(),
+    attemptId: z.string().uuid(),
+    revision: z.number().int().positive(),
+    phase: WorkerDevicePhaseSchema,
+  })
+  .strict();
+export type WorkerDeviceIssuedDecision = z.infer<typeof WorkerDeviceIssuedDecisionSchema>;
+
+/** 已取消裁决：原申请墓碑与唯一后继引用 */
+export const WorkerDeviceSuccessorRefSchema = z
+  .object({
+    installId: z.string().uuid(),
+    clientRequestId: z.string().uuid(),
+    attemptId: z.string().uuid(),
+  })
+  .strict();
+export type WorkerDeviceSuccessorRef = z.infer<typeof WorkerDeviceSuccessorRefSchema>;
+
+export const WorkerDeviceCancelledDecisionSchema = z
+  .object({
+    status: z.literal('cancelled'),
+    clientRequestId: z.string().uuid(),
+    installId: z.string().uuid(),
+    attemptId: z.string().uuid(),
+    successor: WorkerDeviceSuccessorRefSchema.nullable(),
+  })
+  .strict();
+export type WorkerDeviceCancelledDecision = z.infer<
+  typeof WorkerDeviceCancelledDecisionSchema
+>;
+
+export const WorkerDeviceChallengeDecisionSchema = z.union([
+  WorkerDeviceChallengeGrantSchema,
+  WorkerDeviceIssuedDecisionSchema,
+  WorkerDeviceCancelledDecisionSchema,
+]);
+export type WorkerDeviceChallengeDecision = z.infer<
+  typeof WorkerDeviceChallengeDecisionSchema
+>;
+
+/** POST /challenges/cancel：主人确认取消首次申请（按原请求键与原公钥指纹绑定） */
+export const WorkerDeviceCancelReqSchema = z
+  .object({
+    clientRequestId: z.string().uuid('clientRequestId 必须是 UUID'),
+    installationPublicKey: WorkerDevicePublicKeySchema,
+  })
+  .strict();
+export type WorkerDeviceCancelReq = z.infer<typeof WorkerDeviceCancelReqSchema>;
+
+export const WorkerDeviceCancelDecisionSchema = z.discriminatedUnion('status', [
+  WorkerDeviceIssuedDecisionSchema,
+  WorkerDeviceCancelledDecisionSchema,
+]);
+export type WorkerDeviceCancelDecision = z.infer<
+  typeof WorkerDeviceCancelDecisionSchema
+>;
+
+/** Ed25519 安装证明：对挑战 signingBytes 原文字节签名 */
+export const WorkerDeviceInstallationProofSchema = z
+  .object({
+    challengeId: z.string().uuid(),
+    signature: WorkerDeviceSignatureSchema,
+  })
+  .strict();
+
+/** POST /:installId/issue 入参；intent 与 previousAttemptId / expectedRevision 的互斥约束由 superRefine 校验 */
+export const WorkerDeviceIssueReqSchema = z
+  .object({
+    expectedRevision: z.number().int().min(0),
+    attemptId: z.string().uuid('attemptId 必须是 UUID'),
+    intent: WorkerDeviceIntentSchema,
+    previousAttemptId: z.string().uuid('previousAttemptId 必须是 UUID').optional(),
+    hostname: WorkerDeviceHostnameSchema,
+    installationProof: WorkerDeviceInstallationProofSchema,
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.intent === 'initial') {
+      if (value.expectedRevision !== 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['expectedRevision'],
+          message: '首次签发的 expectedRevision 必须为 0',
+        });
+      }
+      if (value.previousAttemptId !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['previousAttemptId'],
+          message: '首次签发不得提供 previousAttemptId',
+        });
+      }
+    }
+    if (value.intent === 'recoverPending') {
+      if (value.expectedRevision < 1) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['expectedRevision'],
+          message: '找回未决签发必须提供当前版本号',
+        });
+      }
+      if (!value.previousAttemptId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['previousAttemptId'],
+          message: '找回未决签发必须提供上次签发 attempt',
+        });
+      }
+    }
+    if (value.intent === 'repair' && value.expectedRevision < 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['expectedRevision'],
+        message: '明确重配必须提供当前版本号',
+      });
+    }
+  });
+export type WorkerDeviceIssueReq = z.infer<typeof WorkerDeviceIssueReqSchema>;
+
+/** 签发成功响应：credential 只在本次响应返回一次，Cache-Control: no-store */
+export const WorkerDeviceIssueRespSchema = z
+  .object({
+    installId: z.string().uuid(),
+    revision: z.number().int().positive(),
+    attemptId: z.string().uuid(),
+    credential: WorkerDeviceCredentialSchema,
+  })
+  .strict();
+export type WorkerDeviceIssueResp = z.infer<typeof WorkerDeviceIssueRespSchema>;
+
+/** 409 ALREADY_ISSUED：只提供当前版本与阶段，绝不重复返回旧凭证 */
+export interface WorkerDeviceAlreadyIssuedError {
+  ok: false;
+  error: {
+    code: typeof WORKER_DEVICE_ERROR_CODES.ALREADY_ISSUED;
+    message: string;
+    userMessage: string;
+  };
+  revision: number;
+  phase: WorkerDevicePhase;
+}

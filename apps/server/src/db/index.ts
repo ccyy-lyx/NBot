@@ -35,6 +35,15 @@ export function isApprovedSearchIndexSqlState(code: string): boolean {
   );
 }
 
+/** 判断数据库错误是否为唯一约束冲突（SQLSTATE 23505），供幂等登记与并发裁决区分冲突分支。 */
+export function isUniqueViolationError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === '23505'
+  );
+}
+
 /** 迁移收尾/启动时幂等补建搜索索引；仅批准 SQLSTATE 降级，其余抛出 */
 export async function ensureChatSearchIndex(
   db: DbContext
