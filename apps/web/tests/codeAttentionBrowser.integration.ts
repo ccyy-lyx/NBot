@@ -277,6 +277,9 @@ function injectionFor(name: string): string {
     window.__legacyReadAttempts = []; window.__readCalls = []; window.__visitCalls = [];
     window.__holdVisitCreate = false; window.__visitCreateStarted = false; window.__releaseVisitCreate = null;
     window.__holdVisitClose = false; window.__visitCloseStarted = false; window.__releaseVisitClose = null;
+    window.__holdVisitCreateAfter = false; window.__visitCreateAfterStarted = false; window.__releaseVisitCreateAfter = null;
+    window.__holdVisitStatus = false; window.__visitStatusStarted = false; window.__releaseVisitStatus = null;
+    window.__failVisitKChunks = false;
     window.fetch = async (...args) => {
       const url = String(args[0]); const method = String(args[1]?.method || 'GET').toUpperCase();
       const path = url.split('?')[0];
@@ -309,6 +312,24 @@ function injectionFor(name: string): string {
         window.__visitCloseStarted = true;
         await new Promise((resolve) => { window.__releaseVisitClose = resolve; });
         window.__releaseVisitClose = null;
+      }
+      if (method === 'POST' && path.endsWith('/code/attention/visits/k-chunks') && window.__failVisitKChunks) {
+        return new Response(JSON.stringify({ ok: false, error: { code: 'INTERNAL_ERROR', message: 'k-chunks failed', userMessage: '分块提交失败' } }),
+          { status: 500, headers: { 'content-type': 'application/json' } });
+      }
+      if (method === 'POST' && path.endsWith('/code/attention/visits') && window.__holdVisitCreateAfter) {
+        window.__holdVisitCreateAfter = false;
+        const heldCreateResponse = await original(...args);
+        window.__visitCreateAfterStarted = true;
+        await new Promise((resolve) => { window.__releaseVisitCreateAfter = resolve; });
+        window.__releaseVisitCreateAfter = null;
+        return heldCreateResponse;
+      }
+      if (method === 'POST' && path.endsWith('/code/attention/visits/status') && window.__holdVisitStatus) {
+        window.__holdVisitStatus = false;
+        window.__visitStatusStarted = true;
+        await new Promise((resolve) => { window.__releaseVisitStatus = resolve; });
+        window.__releaseVisitStatus = null;
       }
       if (window.__failAttention && method === 'GET' && url.includes('/code/attention/counts')) {
         window.__failAttention = false;
@@ -450,14 +471,40 @@ async function main() {
     const snapshot = await until(() => call<AttentionData>('GET', '/api/v1/code/attention', undefined, token),
       (value) => value.counts.pendingCount === 2, '真实待办写入');
 
+    const unmountHarnessVirtual = '\0s22-unmount-harness.tsx';
+    const unmountHarnessSource = `
+import { createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { App } from '/src/App.tsx';
+const root = createRoot(document.getElementById('root'));
+root.render(createElement(App, { initialPath: '/chat' }));
+window.__s22UnmountApp = () => { root.unmount(); return true; };
+`;
+    const unmountHarnessHtml = `<!doctype html><html><head><meta charset="utf-8"><title>S22 unmount</title></head><body><div id="root"></div><script type="module" src="/__s22_unmount_harness.tsx"></script></body></html>`;
     const s22SeedPlugin: Plugin = {
       name: 's22-seed-helper',
+      resolveId(id) {
+        if (id.replace(/\\/g, '/') === '/__s22_unmount_harness.tsx') return unmountHarnessVirtual;
+        return null;
+      },
+      load(id) {
+        if (id === unmountHarnessVirtual) return unmountHarnessSource;
+        return null;
+      },
       configureServer(server) {
         server.middlewares.use((req, res, next) => {
           if (req.url && req.url.startsWith('/__s22.html')) {
             res.statusCode = 200;
             res.setHeader('content-type', 'text/html; charset=utf-8');
             res.end('<!doctype html><html><head><meta charset="utf-8"><title>S22 seed</title></head><body><div id="s22-seed"></div></body></html>');
+            return;
+          }
+          if (req.url && req.url.startsWith('/__s22_unmount.html')) {
+            void server.transformIndexHtml(req.url, unmountHarnessHtml).then((html) => {
+              res.statusCode = 200;
+              res.setHeader('content-type', 'text/html; charset=utf-8');
+              res.end(html);
+            }).catch(next);
             return;
           }
           next();
@@ -766,6 +813,117 @@ async function main() {
       perItemResult: perItem, closeCleanup, visitPaths, oldRead: true, newRead: false,
       legacyProbe: { status: legacyProbe.status, code: legacyJson.error?.code ?? null, legacyMode: legacyRows[0]?.legacy_mode ?? null },
       boundary: '真实 Web/Hub/PG16/Worker 协议及 Chrome；浏览器端挂起访问登记 POST /visits 与收尾 close，新事项先提交后再放行登记 U' };
+    await writeFile(path.join(evidenceDir, `${evidenceLabel}-progress.json`), `${JSON.stringify(results, null, 2)}\n`);
+
+    // S22 第 31 轮 M2-ENG-49：真实数据库屏障验证三类已登记访问关闭且零新增读态。
+    const readIdsBefore49 = (await bundle!.dbContext.query<{ id: string }>(
+      `SELECT id::text AS id FROM code_attention_events WHERE read_at IS NOT NULL ORDER BY id`)).map((row) => row.id);
+    const latestVisitRow = async () => (await bundle!.dbContext.query<{
+      visit_id: string; queue_state: string; closed_at: string | null; session_id: string;
+    }>(`SELECT visit_id::text AS visit_id, queue_state, closed_at::text AS closed_at, session_id::text AS session_id
+          FROM code_attention_visits ORDER BY created_at DESC, visit_id DESC LIMIT 1`))[0]!;
+    const readIdsNow = async () => (await bundle!.dbContext.query<{ id: string }>(
+      `SELECT id::text AS id FROM code_attention_events WHERE read_at IS NOT NULL ORDER BY id`)).map((row) => row.id);
+
+    // (a) 分块失败提前返回：点击收件箱待处理行后 /visits/k-chunks 返回 500，客户端必须关闭已登记访问且不补发读态。
+    const kFailPage = await page('访问分块失败端', owner, '/chat');
+    await until(() => evaluate<boolean>(kFailPage, `Boolean(document.querySelector('button[aria-label^="打开「需要你」"]'))`),
+      Boolean, '分块失败端铃铛入口', 30_000);
+    await evaluate(kFailPage, `document.querySelector('button[aria-label^="打开「需要你」"]').click()`);
+    await until(() => evaluate<boolean>(kFailPage, `(() => {
+      const dialog = document.querySelector('dialog[aria-label="需要你"]');
+      if (!dialog) return false;
+      const row = [...dialog.querySelectorAll('li')].find((item) => item.textContent.includes('待审批'));
+      return Boolean(row && row.querySelector('button'));
+    })()`), Boolean, '分块失败端待审批行', 20_000);
+    await evaluate(kFailPage, `(() => { window.__failVisitKChunks = true; window.__visitCalls = []; return true; })()`);
+    await evaluate(kFailPage, `(() => {
+      const dialog = document.querySelector('dialog[aria-label="需要你"]');
+      const row = [...dialog.querySelectorAll('li')].find((item) => item.textContent.includes('待审批'));
+      row.querySelector('button').click();
+      return true;
+    })()`);
+    await until(async () => {
+      const calls = await evaluate<Array<{ method: string; path: string }>>(kFailPage, 'window.__visitCalls.slice()');
+      return calls.some((c) => c.method === 'POST' && c.path === '/api/v1/code/attention/visits') &&
+        calls.some((c) => c.method === 'POST' && c.path.endsWith('/visits/k-chunks')) &&
+        calls.some((c) => c.method === 'POST' && c.path.endsWith('/visits/close'));
+    }, Boolean, 'M2-ENG-49 分块失败后关闭访问请求', 25_000);
+    await delay(300);
+    const kFailCalls = await evaluate<Array<{ method: string; path: string }>>(kFailPage, 'window.__visitCalls.slice()');
+    const kFailRow = await latestVisitRow();
+    check(kFailRow.queue_state === 'closed' && Boolean(kFailRow.closed_at),
+      `M2-ENG-49 分块失败后访问未关闭: ${JSON.stringify(kFailRow)}`);
+    check(!kFailCalls.some((c) => c.path.endsWith('/visits/read')),
+      `M2-ENG-49 分块失败不得补发最终写: ${JSON.stringify(kFailCalls)}`);
+    check(JSON.stringify(await readIdsNow()) === JSON.stringify(readIdsBefore49), 'M2-ENG-49 分块失败不得新增读态');
+    results.biz49KChunkFailure = { visit: kFailRow, calls: kFailCalls.map((c) => `${c.method} ${c.path}`), newReadCount: 0 };
+
+    // (b) 登记返回后真实卸载：状态查询屏障中卸载真实 App，必须关闭已登记访问且零新增读态。
+    const unmountPageA = await page('卸载屏障一端', owner, '/__s22_unmount.html');
+    await until(() => evaluate<boolean>(unmountPageA, `Boolean(document.querySelector('button[aria-label^="打开「需要你」"]'))`),
+      Boolean, '卸载屏障一端真实 App 渲染', 30_000);
+    await until(() => evaluate<boolean>(unmountPageA, `window.__visitCalls.some((item) => item.path.endsWith('/visits/capability'))`),
+      Boolean, '卸载屏障一端能力探测', 20_000);
+    await evaluate(unmountPageA, `(() => {
+      window.__visitCalls = []; window.__holdVisitStatus = true; window.__visitStatusStarted = false;
+      window.__releaseVisitStatus = null; return true;
+    })()`);
+    await evaluate(unmountPageA, `window.history.pushState({}, '', '/code'); window.dispatchEvent(new PopStateEvent('popstate')); true`);
+    await until(() => evaluate<boolean>(unmountPageA, 'window.__visitStatusStarted === true'), Boolean,
+      'M2-ENG-49 状态查询屏障', 30_000);
+    await evaluate(unmountPageA, 'window.__s22UnmountApp()');
+    await until(async () => {
+      const calls = await evaluate<Array<{ method: string; path: string }>>(unmountPageA, 'window.__visitCalls.slice()');
+      return calls.some((c) => c.method === 'POST' && c.path.endsWith('/visits/close'));
+    }, Boolean, 'M2-ENG-49 卸载后关闭访问请求', 20_000);
+    await delay(300);
+    const unmountACalls = await evaluate<Array<{ method: string; path: string }>>(unmountPageA, 'window.__visitCalls.slice()');
+    const unmountARow = await latestVisitRow();
+    check(unmountARow.visit_id !== kFailRow.visit_id, 'M2-ENG-49 卸载场景应产生新的访问登记');
+    check(unmountARow.queue_state === 'closed' && Boolean(unmountARow.closed_at),
+      `M2-ENG-49 卸载后访问未关闭: ${JSON.stringify(unmountARow)}`);
+    check(!unmountACalls.some((c) => c.path.endsWith('/visits/read')),
+      `M2-ENG-49 卸载不得补发最终写: ${JSON.stringify(unmountACalls)}`);
+    check(JSON.stringify(await readIdsNow()) === JSON.stringify(readIdsBefore49), 'M2-ENG-49 卸载不得新增读态');
+    await evaluate(unmountPageA, 'window.__releaseVisitStatus && window.__releaseVisitStatus(); true');
+    results.biz49UnmountAfterRegistration = {
+      visit: unmountARow, calls: unmountACalls.map((c) => `${c.method} ${c.path}`), newReadCount: 0,
+    };
+
+    // (c) 登记请求已送达但回执未达时真实卸载：放行迟到回执后必须立即按身份关闭原访问，零新增读态。
+    const unmountPageB = await page('卸载屏障二端', owner, '/__s22_unmount.html');
+    await until(() => evaluate<boolean>(unmountPageB, `Boolean(document.querySelector('button[aria-label^="打开「需要你」"]'))`),
+      Boolean, '卸载屏障二端真实 App 渲染', 30_000);
+    await until(() => evaluate<boolean>(unmountPageB, `window.__visitCalls.some((item) => item.path.endsWith('/visits/capability'))`),
+      Boolean, '卸载屏障二端能力探测', 20_000);
+    await evaluate(unmountPageB, `(() => {
+      window.__visitCalls = []; window.__holdVisitCreateAfter = true; window.__visitCreateAfterStarted = false;
+      window.__releaseVisitCreateAfter = null; return true;
+    })()`);
+    await evaluate(unmountPageB, `window.history.pushState({}, '', '/code'); window.dispatchEvent(new PopStateEvent('popstate')); true`);
+    await until(() => evaluate<boolean>(unmountPageB, 'window.__visitCreateAfterStarted === true'), Boolean,
+      'M2-ENG-49 登记回执屏障', 30_000);
+    const delayedCreateRow = await latestVisitRow();
+    check(delayedCreateRow.visit_id !== unmountARow.visit_id && delayedCreateRow.queue_state !== 'closed',
+      `M2-ENG-49 迟到回执场景应已登记且未关闭: ${JSON.stringify(delayedCreateRow)}`);
+    await evaluate(unmountPageB, 'window.__s22UnmountApp()');
+    await evaluate(unmountPageB, 'window.__releaseVisitCreateAfter && window.__releaseVisitCreateAfter(); true');
+    await until(async () => {
+      const row = await latestVisitRow();
+      return row.visit_id === delayedCreateRow.visit_id && row.queue_state === 'closed' && Boolean(row.closed_at);
+    }, Boolean, 'M2-ENG-49 迟到回执后关闭访问', 20_000);
+    await delay(250);
+    const unmountBCalls = await evaluate<Array<{ method: string; path: string }>>(unmountPageB, 'window.__visitCalls.slice()');
+    const unmountBRow = await latestVisitRow();
+    check(unmountBCalls.some((c) => c.method === 'POST' && c.path.endsWith('/visits/close')),
+      `M2-ENG-49 迟到回执后未发关闭请求: ${JSON.stringify(unmountBCalls)}`);
+    check(!unmountBCalls.some((c) => c.path.endsWith('/visits/read')),
+      `M2-ENG-49 迟到回执关闭不得补发最终写: ${JSON.stringify(unmountBCalls)}`);
+    check(JSON.stringify(await readIdsNow()) === JSON.stringify(readIdsBefore49), 'M2-ENG-49 迟到回执场景不得新增读态');
+    results.biz49UnmountDelayedReceipt = {
+      visit: unmountBRow, calls: unmountBCalls.map((c) => `${c.method} ${c.path}`), newReadCount: 0,
+    };
     await writeFile(path.join(evidenceDir, `${evidenceLabel}-progress.json`), `${JSON.stringify(results, null, 2)}\n`);
 
     // 在临时数据库撤销主人角色，通过真实守卫 403 检查既有快照清空。

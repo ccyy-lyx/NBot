@@ -2557,6 +2557,11 @@ async function main() {
         `旧端无头分组详情 R1 应明确 409 并提示升级端: ${JSON.stringify({
           status: legacyGroupR1.status, code: legacyGroupR1.json.error?.code, body: legacyGroupR1.text.slice(0, 300),
         })}`);
+      // S22 第 31 轮 M2-BIZ-47：预置侧栏独立目标会话（较早时间戳，不改变真实 App 冷启默认选中会话）。
+      const biz47TargetSessionId = await createIdleCodeSession('biz47-target');
+      await bundle!.dbContext.query(
+        `UPDATE code_sessions SET title = 'S22-BIZ-47 目标会话', created_at = NOW() - INTERVAL '2 hours',
+           updated_at = NOW() - INTERVAL '2 hours' WHERE id = $1::uuid`, [biz47TargetSessionId]);
       // 5) 新 browser context 预置真实登录后导航真实 /code App。
       const appContext = await protocol!.send<{ browserContextId: string }>('Target.createBrowserContext', {});
       const appTarget = await protocol!.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', browserContextId: appContext.browserContextId });
@@ -2864,6 +2869,141 @@ async function main() {
           appFinalDom,
         };
         recordCheck('real-app-protocol-header-legacy-checkpoint-and-single-read');
+
+        // S22 第 31 轮 M2-BIZ-47：真实 App 未确认写阻挡期侧栏点击零 /visits*、零写、零访问库记录；显式确认后独立点击恢复。
+        // 1) 为目标会话种入一条已证旧未读审批（born/eligibility 归零，任意点击 L 均可判 eligible）。
+        const biz47ApprovalId = randomUUID();
+        const biz47EventId = randomUUID();
+        await bundle!.dbContext.query(
+          `INSERT INTO code_approvals (id, code_session_id, worker_req_id, action_type, command_text, status, created_at)
+           VALUES ($1::uuid, $2::uuid, $3, 'terminal_exec', 'S22-BIZ-47 目标审批', 'pending', NOW() - INTERVAL '30 seconds')`,
+          [biz47ApprovalId, biz47TargetSessionId, `s22-biz47-${biz47ApprovalId}`]);
+        await bundle!.dbContext.query(
+          `INSERT INTO code_attention_events
+             (id, owner_user_id, code_session_id, kind, source_key, source_id, occurred_at, data_epoch,
+              born_revision, eligibility_from_revision, eligibility_changed_revision)
+           SELECT $1::uuid, $2::uuid, $3::uuid, 'approval', $4, $5::uuid, NOW() - INTERVAL '30 seconds',
+                  data_epoch, 0, 0, 0 FROM backup_restore_data_epoch WHERE singleton`,
+          [biz47EventId, ownerId, biz47TargetSessionId, `approval:${biz47ApprovalId}`, biz47ApprovalId]);
+        // 2) 在当前会话制造真实未确认写：忽略已提交但回执丢失且自动核对 GET 断网，保留 unknownWrite 阻挡。
+        const biz47BlockCommand = `echo s22-biz47-block-${randomUUID().slice(0, 8)}`;
+        await createPendingApprovalEvent(biz47BlockCommand);
+        await evaluateIn(appBrowser, `(() => {
+          if (!document.querySelector('dialog[aria-label="需要你"]')) {
+            document.querySelector('button[aria-label^="打开「需要你」"]')?.click();
+          }
+          return true;
+        })()`);
+        await until(() => evaluateIn<boolean>(appBrowser, `Boolean(document.querySelector('dialog[aria-label="需要你"]'))`),
+          Boolean, 'M2-BIZ-47 收件箱打开', 10_000);
+        const biz47FindUnreadRow = `(() => {
+          const dialog = document.querySelector('dialog[aria-label="需要你"]');
+          if (!dialog) return null;
+          return [...dialog.querySelectorAll('li')].find((item) =>
+            item.textContent.includes('待审批') && item.textContent.includes('未读') &&
+            [...item.querySelectorAll('button')].some((b) => (b.textContent || '').trim() === '忽略')) || null;
+        })()`;
+        await until(async () => evaluateIn<boolean>(appBrowser, `Boolean(${biz47FindUnreadRow})`),
+          Boolean, 'M2-BIZ-47 收件箱新审批行就绪', 20_000);
+        await evaluateIn(appBrowser, `window.__s25FailNextWrite('after-commit'); window.__s25FailNextAttentionGet('network'); true`);
+        await evaluateIn(appBrowser, `(() => {
+          const row = ${biz47FindUnreadRow};
+          [...row.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '忽略').click();
+          return true;
+        })()`);
+        await until(() => evaluateIn<boolean>(appBrowser, `Boolean(document.body.textContent.includes('操作结果未确认，请先刷新核对。'))`),
+          Boolean, 'M2-BIZ-47 未确认写阻挡提示', 20_000);
+        const [biz47BlockRow] = await bundle!.dbContext.query<{ ignored_at: string | null }>(
+          `SELECT e.ignored_at::text AS ignored_at FROM code_attention_events e JOIN code_approvals a ON a.id = e.source_id
+            WHERE e.owner_user_id = $1::uuid AND e.code_session_id = $2::uuid AND a.command_text = $3
+            ORDER BY e.occurred_at DESC LIMIT 1`, [ownerId, codeSessionId, biz47BlockCommand]);
+        check(Boolean(biz47BlockRow?.ignored_at), 'M2-BIZ-47 原忽略写应已在服务端提交');
+        await evaluateIn(appBrowser, `(() => { const b = document.querySelector('button[aria-label="关闭收件箱"]'); if (b) b.click(); return true; })()`);
+        await until(() => evaluateIn<boolean>(appBrowser, `!document.querySelector('dialog[aria-label="需要你"]')`), Boolean,
+          'M2-BIZ-47 关闭收件箱', 10_000);
+        const biz47VisitBaseline = await visitDbState();
+        const biz47RequestBaseline = (await browserState(appBrowser)).requests.length;
+        // 3) 阻挡期点击侧栏目标会话：零新增 /visits*、零写、零访问库记录。
+        const biz47Clicked = await evaluateIn<boolean>(appBrowser, `(() => {
+          const button = [...document.querySelectorAll('button[data-nav-action="select-session"]')]
+            .find((b) => (b.getAttribute('title') || '').includes('S22-BIZ-47 目标会话'));
+          if (!button) return false;
+          button.click();
+          return true;
+        })()`);
+        check(biz47Clicked, 'M2-BIZ-47 侧栏未找到目标会话按钮');
+        await delay(700);
+        const biz47BlockedState = await browserState(appBrowser);
+        const biz47BlockedDelta = biz47BlockedState.requests.slice(biz47RequestBaseline);
+        check(!biz47BlockedDelta.some((item) => item.path.startsWith('/api/v1/code/attention/visits')),
+          `M2-BIZ-47 阻挡期出现 /visits* 请求: ${JSON.stringify(visitRequestSummary(biz47BlockedDelta))}`);
+        check(!biz47BlockedDelta.some((item) => (item.method === 'PATCH' || item.method === 'POST') &&
+          (item.path.startsWith('/api/v1/code/attention/') || item.path.includes('/visits'))),
+        `M2-BIZ-47 阻挡期出现写请求: ${JSON.stringify(biz47BlockedDelta.filter((item) => item.method !== 'GET').map(summarizeRequest))}`);
+        const biz47BlockedVisitState = await visitDbState();
+        check(JSON.stringify(biz47BlockedVisitState) === JSON.stringify(biz47VisitBaseline),
+          `M2-BIZ-47 阻挡期新增访问库记录: ${JSON.stringify({ before: biz47VisitBaseline, after: biz47BlockedVisitState })}`);
+        const [biz47TargetBefore] = await bundle!.dbContext.query<{ read_at: string | null }>(
+          `SELECT read_at::text AS read_at FROM code_attention_events WHERE id = $1::uuid`, [biz47EventId]);
+        check(!biz47TargetBefore?.read_at, 'M2-BIZ-47 阻挡期目标事项被误标已读');
+        // 4) 显式打开收件箱点「刷新」核对原写生效，解除阻挡并提示已确认。
+        await evaluateIn(appBrowser, `document.querySelector('button[aria-label^="打开「需要你」"]').click()`);
+        await until(() => evaluateIn<boolean>(appBrowser, `(() => {
+          const dialog = document.querySelector('dialog[aria-label="需要你"]');
+          if (!dialog) return false;
+          const button = [...dialog.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '刷新');
+          return Boolean(button && !button.disabled);
+        })()`), Boolean, 'M2-BIZ-47 收件箱刷新可用', 15_000);
+        await evaluateIn(appBrowser, `(() => {
+          const dialog = document.querySelector('dialog[aria-label="需要你"]');
+          [...dialog.querySelectorAll('button')].find((b) => (b.textContent || '').trim() === '刷新').click();
+          return true;
+        })()`);
+        await until(() => evaluateIn<boolean>(appBrowser, `Boolean(document.body.textContent.includes('操作结果已确认，页面已同步'))`),
+          Boolean, 'M2-BIZ-47 显式确认解除阻挡', 20_000);
+        await evaluateIn(appBrowser, `(() => { const b = document.querySelector('button[aria-label="关闭收件箱"]'); if (b) b.click(); return true; })()`);
+        await until(() => evaluateIn<boolean>(appBrowser, `!document.querySelector('dialog[aria-label="需要你"]')`), Boolean,
+          'M2-BIZ-47 再次关闭收件箱', 10_000);
+        // 5) 解除阻挡后独立点击同一侧栏会话：登记新访问并自动标读目标已证旧项。
+        const biz47RecoveryBaseline = (await browserState(appBrowser)).requests.length;
+        const biz47RecoveryVisits = await visitDbState();
+        await evaluateIn(appBrowser, `(() => {
+          const button = [...document.querySelectorAll('button[data-nav-action="select-session"]')]
+            .find((b) => (b.getAttribute('title') || '').includes('S22-BIZ-47 目标会话'));
+          button.click();
+          return true;
+        })()`);
+        const biz47Recovered = await until(async () => {
+          const state = await browserState(appBrowser);
+          const delta = state.requests.slice(biz47RecoveryBaseline);
+          const create = delta.find((item) => item.method === 'POST' && item.path === '/api/v1/code/attention/visits' && item.status === 200);
+          const close = delta.find((item) => item.method === 'POST' && item.path === '/api/v1/code/attention/visits/close' && item.status === 200);
+          return create && close ? { create, close, delta } : null;
+        }, Boolean, 'M2-BIZ-47 确认后侧栏独立点击访问收尾', 30_000) as { create: BrowserRequest; close: BrowserRequest; delta: BrowserRequest[] };
+        const biz47Read = await until(async () => {
+          const [row] = await bundle!.dbContext.query<{ read_at: string | null }>(
+            `SELECT read_at::text AS read_at FROM code_attention_events WHERE id = $1::uuid`, [biz47EventId]);
+          return row?.read_at ? row.read_at : null;
+        }, Boolean, 'M2-BIZ-47 目标已证旧项真实标读', 20_000) as string;
+        const biz47RecoveryState = await visitDbState();
+        check(biz47RecoveryState.visits === biz47RecoveryVisits.visits + 1,
+          `M2-BIZ-47 确认后独立点击应恰新增 1 条访问: ${JSON.stringify({ before: biz47RecoveryVisits, after: biz47RecoveryState })}`);
+        check(!biz47Recovered.delta.some((item) => item.method === 'PATCH' && item.path === '/api/v1/code/attention/events'),
+          `M2-BIZ-47 恢复点击不得回退旧批量 read: ${JSON.stringify(biz47Recovered.delta.filter((i) => i.method !== 'GET').map(summarizeRequest))}`);
+        check(!biz47Recovered.delta.some((item) => item.method === 'PATCH' && item.path.startsWith('/api/v1/code/attention/events/')),
+          'M2-BIZ-47 恢复点击不得走手动单条写');
+        // 恢复点击产生 1 次合法访问，更新后续阶段零自动访问基线。
+        autoVisitBaseline = { visits: biz47RecoveryState.visits, batches: biz47RecoveryState.batches,
+          visitsRead: biz47RecoveryState.items };
+        recordCheck('biz47-unknown-write-sidebar-block-and-recovery');
+        evidence.phases.biz47UnknownWriteSidebar = {
+          targetSessionId: biz47TargetSessionId, targetEventId: biz47EventId,
+          blockedRequests: biz47BlockedDelta.length, blockedVisitState: biz47BlockedVisitState,
+          targetReadAfterBlocked: false,
+          confirmedMessageVisible: true,
+          recovery: { visitDelta: biz47RecoveryState.visits - biz47RecoveryVisits.visits, targetReadAt: biz47Read,
+            create: summarizeRequest(biz47Recovered.create), close: summarizeRequest(biz47Recovered.close) },
+        };
       } catch (error) {
         try {
           const diag = await evaluateIn<string>(appBrowser, `JSON.stringify({

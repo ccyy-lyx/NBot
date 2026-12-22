@@ -123,10 +123,12 @@ const S22_SID = 's22-session-0001';
 const S22_DATA_EPOCH = 's22-data-epoch-0001';
 const S22_PERMISSION_GENERATION = '7';
 const S22_WATERMARK_SIGNATURE = 's22-watermark-signature-00000001';
-const S22_WATERMARK_SNAPSHOT_AT = '2026-12-21T00:00:00.000Z';
-const S22_WATERMARK_VALID_UNTIL = '2026-12-21T00:10:00.000Z';
+// 签名水位与 intake 必须相对当前时间仍有效：固定日期会随时间自然过期，导致按有效期过滤后误伤正常用例。
+const S22_TEST_CLOCK_MS = Date.now();
+const S22_WATERMARK_SNAPSHOT_AT = new Date(S22_TEST_CLOCK_MS - 30_000).toISOString();
+const S22_WATERMARK_VALID_UNTIL = new Date(S22_TEST_CLOCK_MS + 6 * 60 * 60_000).toISOString();
 const S22_INTAKE = 's22-intake-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
-const S22_INTAKE_EXPIRES = '2026-12-21T00:02:00.000Z';
+const S22_INTAKE_EXPIRES = new Date(S22_TEST_CLOCK_MS + 6 * 60 * 60_000).toISOString();
 
 function base64Url(value: string): string {
   return btoa(value).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
@@ -218,6 +220,8 @@ class FakeWebSocket {
 interface SetupOptions {
   /** 仅在明确需要页面在线连接与在线发送的用例启用。 */
   autoWsOnline?: boolean;
+  /** 侧栏工作区夹具：需要从真实侧栏点击会话时提供，默认空数组保持既有用例不变。 */
+  codeProjects?: Array<{ id: string; name: string; absPath?: string }>;
 }
 
 /** S22 测试替身内的一次服务端访问；按点击冻结的 L（bornRev ≤ L）决定可证旧项。 */
@@ -264,6 +268,14 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   const visits = new Map<string, TestVisit>();
   const forcedAmbiguous = new Set<string>();
   let dropReceiptNext = false;
+  let holdVisitCreate = false;
+  let visitCreateStarted = false;
+  let releaseVisitCreate: (() => void) | null = null;
+  // 可按用例覆盖响应携带的签名水位/权限代，验证同版新签名与旧权限代拒绝。
+  let protocolOverrides: {
+    watermark?: string; watermarkSignature?: string; watermarkSnapshotAt?: string;
+    watermarkValidUntil?: string; permissionGeneration?: string;
+  } = {};
   const bornRevisions = new Map<string, bigint>();
   let visitSequence = 0;
   const allItems = (list: CodeAttentionListDto): CodeAttentionEventDto[] =>
@@ -297,14 +309,17 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
   };
   function withProtocol<T extends object>(data: T) {
     return {
-      ...data, sid: S22_SID, dataEpoch: S22_DATA_EPOCH, permissionGeneration: S22_PERMISSION_GENERATION,
-      watermark: snapshot.revision, watermarkSignature: S22_WATERMARK_SIGNATURE,
-      watermarkSnapshotAt: S22_WATERMARK_SNAPSHOT_AT, watermarkValidUntil: S22_WATERMARK_VALID_UNTIL,
+      ...data, sid: S22_SID, dataEpoch: S22_DATA_EPOCH,
+      permissionGeneration: protocolOverrides.permissionGeneration ?? S22_PERMISSION_GENERATION,
+      watermark: protocolOverrides.watermark ?? snapshot.revision,
+      watermarkSignature: protocolOverrides.watermarkSignature ?? S22_WATERMARK_SIGNATURE,
+      watermarkSnapshotAt: protocolOverrides.watermarkSnapshotAt ?? S22_WATERMARK_SNAPSHOT_AT,
+      watermarkValidUntil: protocolOverrides.watermarkValidUntil ?? S22_WATERMARK_VALID_UNTIL,
     };
   }
   const proofHeaders = (url: URL): Record<string, string> => ({
     'x-nbot-page-proof': `s22-proof-${url.searchParams.get('view') ?? 'all'}-${url.searchParams.get('cursor') ?? 'first'}-${url.searchParams.get('sessionId') ?? 'all'}-${snapshot.revision}-${'p'.repeat(16)}`,
-    'x-nbot-page-proof-expires-at': S22_WATERMARK_VALID_UNTIL,
+    'x-nbot-page-proof-expires-at': protocolOverrides.watermarkValidUntil ?? S22_WATERMARK_VALID_UNTIL,
   });
   const visitDto = (visit: TestVisit): Record<string, unknown> => ({
     visitId: visit.visitId, dataEpoch: S22_DATA_EPOCH, entryId: visit.entryId, entrySeq: visit.entrySeq,
@@ -373,6 +388,12 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
           sealed: candidateChunkCount === 0, batches: new Map(), closed: false,
         };
         visits.set(visit.visitId, visit);
+        if (holdVisitCreate) {
+          holdVisitCreate = false;
+          visitCreateStarted = true;
+          await new Promise<void>((resolve) => { releaseVisitCreate = resolve; });
+          releaseVisitCreate = null;
+        }
         return json(withProtocol(visitDto(visit)));
       }
       if (url.pathname === '/api/v1/code/attention/visits/k-chunks' && method === 'POST') {
@@ -542,7 +563,7 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     }
     const session = sessions.find(({ id }) => url.pathname === `/api/v1/code/sessions/${id}/lineage`);
     if (session) return json({ parent: session, children: [], grandchildren: [] });
-    if (url.pathname === '/api/v1/code/status') return json({ online: codeOnline, projects: [], agents: {} });
+    if (url.pathname === '/api/v1/code/status') return json({ online: codeOnline, projects: options.codeProjects ?? [], agents: {} });
     if (url.pathname === '/api/v1/code/approvals') return json({ items: [{
       id: approval.sourceId, codeSessionId: approval.sessionId, workerReqId: 'test-worker',
       actionType: 'terminal_exec', commandText: '原审批卡的命令', status: 'pending', createdAt: occurredAt,
@@ -554,10 +575,15 @@ function setup(initial = withPending([approval, question]), initialPath = '/chat
     return json({ items: [] });
   });
   const tree = <AuthProvider initialSession={storedAuth()} disableAutoWs={!autoWsOnline}><Bridge /><AppContent initialPath={initialPath} /></AuthProvider>;
-  render(strict ? <StrictMode>{tree}</StrictMode> : tree);
+  const view = render(strict ? <StrictMode>{tree}</StrictMode> : tree);
   return {
     writes, reads, legacyReads, requests, sourceRequests, codeRequests, messageRequests, visitCalls,
     protocol: withProtocol,
+    unmount() { view.unmount(); },
+    setProtocolOverrides(next: typeof protocolOverrides) { protocolOverrides = next; },
+    holdNextVisitCreate() { holdVisitCreate = true; visitCreateStarted = false; releaseVisitCreate = null; },
+    visitCreateStarted() { return visitCreateStarted; },
+    releaseVisitCreate() { releaseVisitCreate?.(); },
     setAmbiguous(ids: readonly string[]) { for (const id of ids) forcedAmbiguous.add(id); },
     loseNextVisitReceipt() { dropReceiptNext = true; },
     update(next: CodeAttentionListDto, notifyPeers = true) {
@@ -941,8 +967,9 @@ it('marks all same-session unread rows on a cold direct entry at revision zero u
   expect(app.writes).toEqual([{ action: 'read', ids: [approval.id, second.id] }]);
 });
 
-// 安卓通知保存的是启动前由服务端取得的版本；冷启动后即使初次预取尚未返回也沿用该边界（S24 不透明目标引用）。
-it('keeps the pre-click notification snapshot through a cold start', async () => {
+// S22 第 31 轮 M2-BIZ-44：冷启动点击到达时尚未绑定任何点击前水位证据，绑定就绪后不得改用更高水位补采样；
+// 仅只读打开原卡、零访问零写。
+it('keeps a cold-start notification click read-only when no pre-click watermark was bound (M2-BIZ-44)', async () => {
   let release!: (response: Response) => void;
   let holdFirstCounts = true;
   const initial = withPending([approval], '0');
@@ -966,11 +993,63 @@ it('keeps the pre-click notification snapshot through a cold start', async () =>
     window.dispatchEvent(new CustomEvent('nbot:notification-click', { detail: { targetRef, kind: 'approval' } }));
   });
   expect(app.writes).toEqual([]);
-  // 冷起待消费点击先等权限代与签名水位到位，再以通知保存的点击前版本（0）登记访问。
+  // 冷起待消费点击没有点击前已绑定证据：绑定就绪后按原冻结 null 只读打开，绝不补采样新水位。
   await act(async () => release(json(app.protocol(initial))));
-  await waitFor(() => expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]));
+  expect(await screen.findByText(/原审批卡的命令/)).toBeInTheDocument();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(app.writes).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+});
+
+// S22 第 31 轮 M2-BIZ-44：冷启动绑定水位后点击，点击后推送新来源与更高水位，访问仍使用点击前四字段 L。
+it('freezes the cold-start notification click watermark before exact reads (M2-BIZ-44)', async () => {
+  const initial = withPending([approval], '9007199254740992');
+  const app = setup(initial, '/chat');
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const later = { ...approval, id: 'notify-cold-after-click', sourceId: 'notify-cold-after-click-source', title: '冷启点击后新审批' };
+  const newerSignature = 's22-watermark-signature-00000008';
+  const newerSnapshotAt = new Date(Date.now() + 2_000).toISOString();
+  const newerValidUntil = new Date(Date.now() + 8 * 60 * 60_000).toISOString();
+  const higher = withPending([approval, later], '9007199254740993');
+  app.useResponses((url) => {
+    if (url.pathname.endsWith('/counts') || url.pathname === '/api/v1/code/attention') {
+      return json({ ...app.protocol(higher), watermark: higher.revision, watermarkSignature: newerSignature,
+        watermarkSnapshotAt: newerSnapshotAt, watermarkValidUntil: newerValidUntil }, 200, true, {
+        'x-nbot-page-proof': `s22-proof-cold-higher-${'c'.repeat(16)}`,
+        'x-nbot-page-proof-expires-at': newerValidUntil,
+      });
+    }
+    return undefined;
+  });
+  const heldLineage: Array<(response: Response) => void> = [];
+  app.useSourceResponses((url) => url.pathname.endsWith('/lineage')
+    ? new Promise<Response>((resolve) => { heldLineage.push(resolve); }) : undefined);
+  const targetRef = rememberNotificationTarget({
+    kind: 'approval', sessionId: approval.sessionId, itemId: approval.sourceId!, revision: initial.revision,
+    binding: notificationBindingForOwner(),
+  });
+  expect(targetRef).toBeTruthy();
+  act(() => {
+    window.dispatchEvent(new CustomEvent('nbot:notification-click', { detail: { targetRef, kind: 'approval' } }));
+  });
+  await waitFor(() => expect(heldLineage.length).toBeGreaterThan(0));
+  const beforeUpdate = app.requests.length;
+  app.update(higher, true);
+  await waitFor(() => expect(app.requests.slice(beforeUpdate).some((url) => url.pathname.endsWith('/counts'))).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  const session = { id: approval.sessionId, title: '原会话', projectId: 'project', agentId: 'codex',
+    status: 'idle', createdAt: occurredAt, updatedAt: occurredAt };
+  await act(async () => {
+    for (const release of heldLineage) release(json({ parent: session, children: [], grandchildren: [] }));
+  });
+  await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
   const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
-  expect(created?.body?.lowerWatermark).toBe('0');
+  expect(created?.body?.lowerWatermark).toBe(initial.revision);
+  expect(created?.body?.watermarkSignature).toBe(S22_WATERMARK_SIGNATURE);
+  expect(created?.body?.watermarkSnapshotAt).toBe(S22_WATERMARK_SNAPSHOT_AT);
+  expect(created?.body?.watermarkValidUntil).toBe(S22_WATERMARK_VALID_UNTIL);
+  expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]);
+  expect(app.writes).not.toContainEqual({ action: 'read', ids: [later.id] });
 });
 
 // 即使实时帧尚未抵达，点击后生成的新首屏也不能扩张冻结的访问范围。
@@ -2359,4 +2438,378 @@ it('shows upgrade guidance for an old hub capability response without legacy rea
   expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
   expect(app.writes).toEqual([]);
   expect(app.legacyReads).toEqual([]);
+});
+
+function notificationBindingForOwner() {
+  return {
+    apiBase: '', serviceGeneration: 0, userId: owner.id, role: 'owner' as const,
+    loginInstanceId: `login-${owner.id}`, sid: S22_SID, dataEpoch: S22_DATA_EPOCH,
+    permissionGeneration: S22_PERMISSION_GENERATION,
+  };
+}
+
+// S22 第 31 轮 M2-BIZ-44：通知点击必须在任何 await 之前冻结点击前水位；点击后新来源不得进入本次访问。
+it('freezes the notification click watermark before lineage and exact reads (M2-BIZ-44)', async () => {
+  const initial = withPending([approval], '9007199254740992');
+  const app = setup(initial, '/chat');
+  await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const later = { ...approval, id: 'notify-after-click', sourceId: 'notify-after-click-source', title: '点击后新审批' };
+  const newerRevision = '9007199254740993';
+  const higher = withPending([approval, later], newerRevision);
+  app.useResponses((url) => {
+    if (url.pathname.endsWith('/counts') || url.pathname === '/api/v1/code/attention') {
+      return json(app.protocol(higher), 200, true, {
+        'x-nbot-page-proof': `s22-proof-higher-${'p'.repeat(16)}`,
+        'x-nbot-page-proof-expires-at': S22_WATERMARK_VALID_UNTIL,
+      });
+    }
+    return undefined;
+  });
+  const heldLineage: Array<(response: Response) => void> = [];
+  app.useSourceResponses((url) => url.pathname.endsWith('/lineage')
+    ? new Promise<Response>((resolve) => { heldLineage.push(resolve); }) : undefined);
+  const targetRef = rememberNotificationTarget({
+    kind: 'approval', sessionId: approval.sessionId, itemId: approval.sourceId!, revision: initial.revision,
+    binding: notificationBindingForOwner(),
+  });
+  expect(targetRef).toBeTruthy();
+  act(() => {
+    window.dispatchEvent(new CustomEvent('nbot:notification-click', { detail: { targetRef, kind: 'approval' } }));
+  });
+  await waitFor(() => expect(heldLineage.length).toBeGreaterThan(0));
+  // 点击后、原卡确认前提交新来源并推送更高水位。
+  const beforeUpdate = app.requests.length;
+  app.update(higher, true);
+  await waitFor(() => expect(app.requests.slice(beforeUpdate).some((url) => url.pathname.endsWith('/counts'))).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  const session = { id: approval.sessionId, title: '原会话', projectId: 'project', agentId: 'codex',
+    status: 'idle', createdAt: occurredAt, updatedAt: occurredAt };
+  await act(async () => {
+    for (const release of heldLineage) release(json({ parent: session, children: [], grandchildren: [] }));
+  });
+  await waitFor(() => expect(app.writes.length).toBeGreaterThan(0));
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.lowerWatermark).toBe(initial.revision);
+  expect(created?.body?.watermarkSignature).toBe(S22_WATERMARK_SIGNATURE);
+  expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]);
+  expect(app.writes).not.toContainEqual({ action: 'read', ids: [later.id] });
+});
+
+// S22 第 31 轮 M2-BIZ-45 / M2-ENG-47：过期 intake 不得复用；点击只锁点击前有效凭证；同绑定并发单飞。
+it('refreshes expired intake for the next click, keeps frozen visit credentials, and single-flights probes (M2-BIZ-45 / M2-ENG-47)', async () => {
+  const baseNow = Date.now();
+  const oldIntake = 's22-intake-old-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+  const newIntake = 's22-intake-new-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+  const thirdIntake = 's22-intake-third-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+  const oldUntil = new Date(baseNow + 20_000).toISOString();
+  const newUntil = new Date(baseNow + 33_000).toISOString();
+  let capabilityCalls = 0;
+  let releaseSecond: (() => void) | null = null;
+  const app = setup(withPending([approval]));
+  app.useVisitResponses((url) => {
+    if (!url.pathname.endsWith('/visits/capability')) return undefined;
+    capabilityCalls += 1;
+    if (capabilityCalls === 1) {
+      return json(app.protocol({ manualRead: true, automaticRead: true, dataEpoch: S22_DATA_EPOCH,
+        permissionGeneration: S22_PERMISSION_GENERATION, intake: oldIntake, intakeExpiresAt: oldUntil }));
+    }
+    if (capabilityCalls === 2) {
+      return new Promise<Response>((resolve) => {
+        releaseSecond = () => resolve(json(app.protocol({ manualRead: true, automaticRead: true, dataEpoch: S22_DATA_EPOCH,
+          permissionGeneration: S22_PERMISSION_GENERATION, intake: newIntake, intakeExpiresAt: newUntil })));
+      });
+    }
+    return json(app.protocol({ manualRead: true, automaticRead: true, dataEpoch: S22_DATA_EPOCH,
+      permissionGeneration: S22_PERMISSION_GENERATION, intake: thirdIntake,
+      intakeExpiresAt: new Date(baseNow + 6 * 60 * 60_000).toISOString() }));
+  });
+  const dialog = await openInbox();
+  await waitFor(() => expect(capabilityCalls).toBe(1));
+  // 让缓存中的旧 intake 越过安全余量到期：点击只锁点击前有效凭证，本次只读并提示重进，
+  // 同时异步刷新下一次点击用的新 intake。
+  let nowMs = baseNow + 26_000;
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await waitFor(() => expect(capabilityCalls).toBe(2));
+  expect(await screen.findByText(/访问凭证.*重新进入会话/)).toBeInTheDocument();
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  // 同绑定并发：能力探测在途时再触发后台刷新，不得产生重复在途探测。
+  await act(async () => {
+    app.emit({ type: 'code.attention.changed', timestamp: occurredAt,
+      payload: { revision: '9007199254740992', affectedIds: [], refetchAll: false } });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  });
+  expect(capabilityCalls).toBe(2);
+  await act(async () => { releaseSecond?.(); await new Promise((resolve) => setTimeout(resolve, 25)); });
+  // 独立第二次点击：使用刷新后的 intake 并冻结；随后即使缓存再刷新也不得替换本次访问凭证。
+  const again = await openInbox();
+  app.holdNextVisitCreate();
+  fireEvent.click(await within(again).findByRole('button', { name: /^待审批/ }));
+  await waitFor(() => expect(app.visitCreateStarted()).toBe(true));
+  nowMs = baseNow + 30_000;
+  await act(async () => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  });
+  await waitFor(() => expect(capabilityCalls).toBe(3));
+  await act(async () => { app.releaseVisitCreate(); await new Promise((resolve) => setTimeout(resolve, 60)); });
+  nowSpy.mockRestore();
+  const creates = app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(creates).toHaveLength(1);
+  expect(creates[0]!.body?.intake).toBe(newIntake);
+  expect(creates[0]!.body?.intake).not.toBe(oldIntake);
+  expect(creates[0]!.body?.intake).not.toBe(thirdIntake);
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/close'))).toBe(true));
+  expect(app.writes).toEqual([{ action: 'read', ids: [approval.id] }]);
+});
+
+// S22 第 31 轮 M2-ENG-48：同水位更晚签发/有效期的签名必须替换旧证据。
+it('replaces a same-watermark signature when snapshot and validity are newer (M2-ENG-48)', async () => {
+  const app = setup(withPending([approval]));
+  const dialog = await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const newerSignature = 's22-watermark-signature-00000002';
+  const newerSnapshotAt = new Date(Date.now() + 1_000).toISOString();
+  const newerValidUntil = new Date(Date.now() + 7 * 60 * 60_000).toISOString();
+  const base = withPending([approval]);
+  app.useResponses((url) => {
+    if (url.pathname.endsWith('/counts') || url.pathname === '/api/v1/code/attention') {
+      return json({ ...app.protocol(base), watermark: base.revision, watermarkSignature: newerSignature,
+        watermarkSnapshotAt: newerSnapshotAt, watermarkValidUntil: newerValidUntil }, 200, true, {
+        'x-nbot-page-proof': `s22-proof-newer-sig-${'q'.repeat(16)}`,
+        'x-nbot-page-proof-expires-at': newerValidUntil,
+      });
+    }
+    return undefined;
+  });
+  const before = app.requests.length;
+  app.emit({ type: 'code.attention.changed', timestamp: occurredAt,
+    payload: { revision: base.revision, affectedIds: [], refetchAll: false } });
+  await waitFor(() => expect(app.requests.slice(before).some((url) => url.pathname.endsWith('/counts'))).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await waitFor(() => expect(app.visitCalls.some((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toBe(true));
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.watermarkSignature).toBe(newerSignature);
+  expect(created?.body?.watermarkSnapshotAt).toBe(newerSnapshotAt);
+  expect(created?.body?.watermarkValidUntil).toBe(newerValidUntil);
+});
+
+// S22 第 31 轮 M2-ENG-48：显式较低权限代的高水位响应不得回退取 currentPg 污染缓存。
+it('rejects a late lower-permission-generation higher-watermark response (M2-ENG-48)', async () => {
+  const initial = withPending([approval], '9007199254740992');
+  const app = setup(initial, '/chat');
+  const dialog = await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const poisonedSignature = 's22-watermark-signature-00000003';
+  const higher = withPending([approval], '9007199254740993');
+  app.useResponses((url) => {
+    if (url.pathname.endsWith('/counts') || url.pathname === '/api/v1/code/attention') {
+      return json({ ...app.protocol(higher), permissionGeneration: '6', watermark: '9007199254740993',
+        watermarkSignature: poisonedSignature }, 200, true, {
+        'x-nbot-page-proof': `s22-proof-poison-${'r'.repeat(16)}`,
+        'x-nbot-page-proof-expires-at': S22_WATERMARK_VALID_UNTIL,
+      });
+    }
+    return undefined;
+  });
+  const before = app.requests.length;
+  app.emit({ type: 'code.attention.changed', timestamp: occurredAt,
+    payload: { revision: '9007199254740993', affectedIds: [], refetchAll: false } });
+  await waitFor(() => expect(app.requests.slice(before).some((url) => url.pathname.endsWith('/counts'))).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await waitFor(() => expect(app.visitCalls.some((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toBe(true));
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  expect(created?.body?.lowerWatermark).toBe('9007199254740992');
+  expect(created?.body?.watermarkSignature).toBe(S22_WATERMARK_SIGNATURE);
+  expect(created?.body?.watermarkSignature).not.toBe(poisonedSignature);
+});
+
+// S22 第 31 轮 M2-ENG-48：读取点击水位时过滤已过期证据，不得用过期签名登记访问。
+it('filters expired watermark evidence at click time (M2-ENG-48)', async () => {
+  const baseNow = Date.now();
+  const shortSnapshotAt = new Date(baseNow - 1_000).toISOString();
+  const shortValidUntil = new Date(baseNow + 8_000).toISOString();
+  const initial = withPending([approval]);
+  const app = setup(initial, '/chat', (url) => {
+    if (url.pathname.endsWith('/counts') || url.pathname === '/api/v1/code/attention') {
+      return json({ ...initial, sid: S22_SID, dataEpoch: S22_DATA_EPOCH,
+        permissionGeneration: S22_PERMISSION_GENERATION, watermark: initial.revision,
+        watermarkSignature: S22_WATERMARK_SIGNATURE, watermarkSnapshotAt: shortSnapshotAt,
+        watermarkValidUntil: shortValidUntil }, 200, true, {
+        'x-nbot-page-proof': `s22-proof-short-${'s'.repeat(16)}`,
+        'x-nbot-page-proof-expires-at': shortValidUntil,
+      });
+    }
+    return undefined;
+  });
+  app.useVisitResponses((url) => url.pathname.endsWith('/visits/capability')
+    ? json(app.protocol({ manualRead: true, automaticRead: true, dataEpoch: S22_DATA_EPOCH,
+        permissionGeneration: S22_PERMISSION_GENERATION, intake: S22_INTAKE, intakeExpiresAt: shortValidUntil,
+        watermark: initial.revision, watermarkSignature: S22_WATERMARK_SIGNATURE,
+        watermarkSnapshotAt: shortSnapshotAt, watermarkValidUntil: shortValidUntil }))
+    : undefined);
+  const dialog = await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => baseNow + 12_000);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+  nowSpy.mockRestore();
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  expect(app.writes).toEqual([]);
+});
+
+// S22 第 31 轮 M2-BIZ-46：通知首次精确查询有效但工作台第二次查询为空时，零最终写并安全退回。
+it('does not commit a notification visit when the workbench second source read is empty (M2-BIZ-46)', async () => {
+  const app = setup(withPending([approval]));
+  await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const targetRef = rememberNotificationTarget({
+    kind: 'approval', sessionId: approval.sessionId, itemId: approval.sourceId!, revision: '9007199254740992',
+    binding: notificationBindingForOwner(),
+  });
+  expect(targetRef).toBeTruthy();
+  const heldSecond: Array<(response: Response) => void> = [];
+  let exactCount = 0;
+  app.useSourceResponses((url) => {
+    if (url.pathname !== '/api/v1/code/approvals') return undefined;
+    if (url.searchParams.get('sourceId')) {
+      exactCount += 1;
+      if (exactCount === 1) return undefined;
+      return new Promise<Response>((resolve) => { heldSecond.push(resolve); });
+    }
+    if (window.location.pathname === '/code') {
+      return new Promise<Response>((resolve) => { heldSecond.push(resolve); });
+    }
+    return undefined;
+  });
+  act(() => {
+    window.dispatchEvent(new CustomEvent('nbot:notification-click', { detail: { targetRef, kind: 'approval' } }));
+  });
+  await waitFor(() => expect(window.location.pathname).toBe('/code'));
+  await waitFor(() => expect(heldSecond.length).toBeGreaterThan(0));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+  expect(app.writes).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+  await act(async () => {
+    for (const release of heldSecond) release(json({ items: [] }));
+  });
+  await waitFor(() => expect(window.location.pathname).toBe('/code/attention'));
+  expect(await screen.findByText('通知已失效')).toBeInTheDocument();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  expect(app.writes).toEqual([]);
+  expect(app.visitCalls.filter((call) => call.method === 'POST' && call.path.endsWith('/visits'))).toEqual([]);
+});
+
+// S22 第 31 轮 M2-BIZ-47：未确认写阻挡期间侧栏点击不得启动自动标读；显式确认原写后独立点击恢复。
+it('blocks sidebar auto-read during unknownWrite and recovers after explicit confirmation (M2-BIZ-47)', async () => {
+  const target = { ...approval, id: 'blocked-target', sourceId: 'blocked-target-source', title: '被阻挡的目标' };
+  const app = setup(withPending([approval]), '/code', undefined, undefined, false, undefined, true,
+    { codeProjects: [{ id: 'project', name: '原项目' }] });
+  // 冷启默认会话的合法访问先标读已证旧 approval；随后新增的 target 留作后续侧栏点击的已证旧未读项。
+  await waitFor(() => expect(app.writes).toContainEqual({ action: 'read', ids: [approval.id] }));
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/close'))).toBe(true));
+  const readApproval = { ...approval, readAt: occurredAt };
+  app.update(withPending([readApproval, target], '9007199254740993'));
+  await waitFor(() => expect(app.requests.some((url) => url.pathname.endsWith('/counts'))).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  const dialog = await openInbox();
+  expect(await within(dialog).findByRole('button', { name: /被阻挡的目标/ })).toBeInTheDocument();
+  app.useResponses((url) => url.pathname === '/api/v1/code/attention/events'
+    ? Promise.reject(new TypeError('network down')) : undefined);
+  const approvalRow = (await within(dialog).findByRole('button', { name: /^待审批/ })).closest('li')!;
+  fireEvent.click(within(approvalRow).getByRole('button', { name: '忽略' }));
+  expect(await within(dialog).findByText('操作结果未确认，请先刷新核对。')).toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole('button', { name: '关闭收件箱' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '需要你' })).toBeNull());
+  const visitBaseline = app.visitCalls.length;
+  const writeBaseline = app.writes.length;
+  const sidebarSession = document.querySelector<HTMLButtonElement>('button[data-nav-action="select-session"]');
+  expect(sidebarSession).not.toBeNull();
+  fireEvent.click(sidebarSession!);
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+  expect(app.visitCalls.slice(visitBaseline).filter((call) => call.path.includes('/visits'))).toEqual([]);
+  expect(app.writes.slice(writeBaseline)).toEqual([]);
+  // 显式确认原写生效（模拟服务端已落忽略态）后解除阻挡。
+  const confirmed = { ...empty('9007199254740994'), pending: [target],
+    ignored: [{ ...readApproval, ignoredAt: occurredAt }],
+    counts: { unreadCount: 1, pendingCount: 1, ignoredPendingCount: 1 } };
+  app.update(confirmed);
+  // 等后台刷新落定、刷新按钮可用后再显式核对，避免点击落在 loading 禁用态上。
+  const beforeConfirmRefresh = app.requests.length;
+  await waitFor(() => expect(app.requests.slice(beforeConfirmRefresh).some((url) => url.pathname.endsWith('/counts'))).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+  const again = await openInbox();
+  const refreshButton = within(again).getByRole('button', { name: '刷新' });
+  await waitFor(() => expect(refreshButton).not.toBeDisabled());
+  fireEvent.click(refreshButton);
+  expect(await within(again).findByText('操作结果已确认，页面已同步')).toBeInTheDocument();
+  fireEvent.click(within(again).getByRole('button', { name: '关闭收件箱' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '需要你' })).toBeNull());
+  const recoveryBaseline = app.visitCalls.length;
+  const recoveryWrites = app.writes.length;
+  fireEvent.click(document.querySelector<HTMLButtonElement>('button[data-nav-action="select-session"]')!);
+  await waitFor(() => expect(app.visitCalls.slice(recoveryBaseline).some((call) =>
+    call.method === 'POST' && call.path.endsWith('/visits'))).toBe(true));
+  await waitFor(() => expect(app.writes.slice(recoveryWrites)).toEqual([{ action: 'read', ids: [target.id] }]));
+  await waitFor(() => expect(app.visitCalls.slice(recoveryBaseline).some((call) => call.path.endsWith('/visits/close'))).toBe(true));
+});
+
+// S22 第 31 轮 M2-ENG-49：分块失败提前返回时关闭已登记服务端访问，不补发读态。
+it('closes a registered visit when K chunk submission fails early (M2-ENG-49)', async () => {
+  const app = setup(withPending([approval]));
+  const dialog = await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  app.useVisitResponses((url) => url.pathname.endsWith('/visits/k-chunks')
+    ? error('INTERNAL_ERROR', 500) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/k-chunks'))).toBe(true));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  const close = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits/close'));
+  expect(close).toBeTruthy();
+  expect(close?.body?.entrySeq).toBe(created?.body?.entrySeq);
+  expect(app.visitCalls.some((call) => call.path.endsWith('/visits/read'))).toBe(false);
+  expect(app.writes).toEqual([]);
+});
+
+// S22 第 31 轮 M2-ENG-49：真正卸载时关闭已登记服务端访问，不滞留到服务端到期。
+it('closes the registered server visit on real unmount (M2-ENG-49)', async () => {
+  const app = setup(withPending([approval]));
+  const dialog = await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  const heldStatus: Array<(response: Response) => void> = [];
+  app.useVisitResponses((url) => url.pathname.endsWith('/visits/status')
+    ? new Promise<Response>((resolve) => { heldStatus.push(resolve); }) : undefined);
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await waitFor(() => expect(heldStatus.length).toBeGreaterThan(0));
+  await act(async () => { app.unmount(); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+  const close = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits/close'));
+  expect(close).toBeTruthy();
+  expect(app.visitCalls.some((call) => call.path.endsWith('/visits/read'))).toBe(false);
+  expect(app.writes).toEqual([]);
+  await act(async () => { for (const release of heldStatus) release(error('INTERNAL_ERROR', 500)); });
+});
+
+// S22 第 31 轮 M2-ENG-49：登记回执延迟期间卸载，回执到达后立即关闭原访问，绝不滞留。
+it('closes the server visit once a delayed registration receipt arrives after unmount (M2-ENG-49)', async () => {
+  const app = setup(withPending([approval]));
+  const dialog = await openInbox();
+  await waitFor(() => expect(app.visitCalls.some((call) => call.path.endsWith('/visits/capability'))).toBe(true));
+  app.holdNextVisitCreate();
+  fireEvent.click(await within(dialog).findByRole('button', { name: /^待审批/ }));
+  await waitFor(() => expect(app.visitCreateStarted()).toBe(true));
+  await act(async () => { app.unmount(); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  expect(app.visitCalls.some((call) => call.path.endsWith('/visits/close'))).toBe(false);
+  await act(async () => { app.releaseVisitCreate(); await new Promise((resolve) => setTimeout(resolve, 80)); });
+  const created = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits'));
+  const close = app.visitCalls.find((call) => call.method === 'POST' && call.path.endsWith('/visits/close'));
+  expect(close).toBeTruthy();
+  expect(close?.body?.entrySeq).toBe(created?.body?.entrySeq);
+  expect(app.visitCalls.some((call) => call.path.endsWith('/visits/read'))).toBe(false);
+  expect(app.writes).toEqual([]);
 });

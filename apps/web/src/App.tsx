@@ -91,7 +91,7 @@ import {
 } from './context/AuthContext';
 import { useTheme } from './hooks/useTheme';
 import { pdfSendError } from './hooks/useChatPdfDraft';
-import { buildAttentionOwnershipKey, useCodeAttention, type AttentionRenderedEntry, type AttentionVisit } from './hooks/useCodeAttention';
+import { buildAttentionOwnershipKey, useCodeAttention, type AttentionClickInput, type AttentionRenderedEntry, type AttentionVisit } from './hooks/useCodeAttention';
 import { useCodeSessionContext } from './hooks/useCodeSessionContext';
 import { useCodeSendQueue, type ContextQueuedSend } from './hooks/useCodeSendQueue';
 import {
@@ -271,6 +271,20 @@ function conversationIdFromPath(path: string): string | null {
   return match?.[1] ?? null;
 }
 
+/** S24/S22 第 31 轮：通知打开成功提示跟随真实自动标读结果，自动标读发生时不再固定声称「未自动标为已读」。 */
+function notificationOpenDetail(
+  autoReadPlanned: boolean,
+  sync: { visitId: number; state: string } | null,
+  visitId: number | null,
+): string {
+  if (!autoReadPlanned) return '仅展示原事项，未自动标为已读。';
+  const state = sync && visitId !== null && sync.visitId === visitId ? sync.state : null;
+  if (state === 'closed') return '已自动核对并标记已读。';
+  if (state === 'partial') return '部分事项未能自动标为已读，请打开收件箱查看。';
+  if (state === 'stale' || state === 'unknown') return '未能自动标为已读，请打开收件箱查看或重新进入会话。';
+  return '正在核对并标记已读…';
+}
+
 export function AppContent({ initialPath }: AppRouterProps) {
   const {
     user,
@@ -343,14 +357,21 @@ export function AppContent({ initialPath }: AppRouterProps) {
   /** S24：通知点击导航不触发旧自动标读；版本合并状态绑定完整身份与代际。 */
   const notificationNavigationRef = useRef(false);
   const notificationVersionMarkerRef = useRef(0);
-  const notificationClickHandlerRef = useRef<(payload: NotificationClickPayload) => void>(() => undefined);
+  const notificationClickHandlerRef = useRef<(payload: NotificationClickPayload, frozenClickInput?: AttentionClickInput | null) => void>(() => undefined);
   const notificationVersionRef = useRef<NotificationVersionState>(emptyNotificationVersionState());
   /** 统一收口的通知生命周期代际：显式 403/撤权、切服、换代与卸载先递增代际再中止旧请求。 */
   const notificationLifecycleRef = useRef<{ epoch: number; confirmedKey: string | null }>({ epoch: 0, confirmedKey: null });
-  const notificationPendingClickRef = useRef<NotificationClickPayload | null>(null);
+  /** S22 第 31 轮：暂存点击连同点击接收瞬间冻结的点击前输入；消费时绝不重新采样更高水位。 */
+  const notificationPendingClickRef = useRef<{ payload: NotificationClickPayload; clickInput: AttentionClickInput | null } | null>(null);
   const notificationClickControllerRef = useRef<AbortController | null>(null);
   const notificationRenderPendingRef = useRef<{ targetId: string; kind: NotificationKind; sessionId: string } | null>(null);
+  /** S24：已弹出的通知成功提示标识，用于按真实自动标读结果更新提示语。 */
+  const notificationOpenToastRef = useRef<{ toastId: number; visitId: number | null } | null>(null);
   const [attentionTarget, setAttentionTarget] = useState<CodeAttentionEventDto>();
+  /** S22 第 31 轮：通知直达原卡须经工作台第二次查询确认活动后才放行自动标读。 */
+  const [attentionSourceGateState, setAttentionSourceGate] = useState<{
+    targetId: string; sessionId: string; kind: NotificationKind; status: 'pending' | 'confirmed';
+  } | null>(null);
   const attentionTargetRef = useRef(attentionTarget);
   attentionTargetRef.current = attentionTarget;
   const attentionDeniedRef = useRef<() => void>(() => undefined);
@@ -699,6 +720,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     setCodeApprovals([]);
     setCodeQuestionsBySession({});
     setAttentionTarget(undefined);
+    setAttentionSourceGate(null);
+    notificationOpenToastRef.current = null;
     // 保留旧访问引用与壳状态仅用于阻止同一会话在续期/换代后自动重新发起访问；旧访问控制器已随换代中止。
     stagedAttentionVisit.current = null;
   }, []);
@@ -762,11 +785,18 @@ export function AppContent({ initialPath }: AppRouterProps) {
     getClickWatermark: readClickWatermark,
     subscribeWs, subscribeWsState, onDenied: onAttentionDenied, onSessionUnavailable: onAttentionSessionUnavailable,
   });
+  // S22 第 31 轮：新版上下文首轮同绑定能力探测未落定（state=unknown）前不自动激活默认会话访问，
+  // 待探测给出 ready/失败态后再锁定点击前已持有有效 intake；用户显式点击走各自同步入口不在此等待。
+  const attentionCapabilityPending = Boolean(attentionContext.permissionGeneration) &&
+    codeAttention.capability.state === 'unknown';
   const attentionPreparationRef = useRef(codeAttention.preparation);
   attentionPreparationRef.current = codeAttention.preparation;
+  const attentionCapabilityPendingRef = useRef(attentionCapabilityPending);
+  attentionCapabilityPendingRef.current = attentionCapabilityPending;
   const enterAttentionVisit = useCallback((sessionId: string, entry?: AttentionRenderedEntry,
     notificationSnapshot?: NotificationAttentionSnapshot | null) => {
     notificationNavigationRef.current = false;
+    setAttentionSourceGate(null);
     const visit = codeAttention.beginVisit(sessionId, entry, notificationSnapshot);
     attentionVisitRef.current = visit;
     setAttentionVisit(visit);
@@ -775,6 +805,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   const leaveAttentionVisit = useCallback(() => {
     attentionNavigation.current += 1;
     notificationNavigationRef.current = false;
+    notificationOpenToastRef.current = null;
+    setAttentionSourceGate(null);
     stagedAttentionVisit.current = null;
     attentionVisitRef.current = null;
     codeAttention.cancelVisit();
@@ -812,14 +844,17 @@ export function AppContent({ initialPath }: AppRouterProps) {
   };
   useEffect(() => { explicitAttentionDeniedRef.current = false; }, [userId, authGeneration]);
   // 默认及恢复会话在首个可信服务端版本准备后才激活；失败则允许进入并显示未完成提示。
+  // S22 第 31 轮：首轮同绑定能力探测在途时先不激活自动访问，待探测落定后锁定的才是点击前已持有有效 intake；
+  // 用户显式点击（侧栏/收件箱/通知）走各自同步入口，不在此等待。
   useEffect(() => {
     if (!isOwnerRole || directAttention || codeInboxOpen || !pathname.startsWith('/code') || codeDraftOpen ||
-        !activeCodeSession || codeAttention.preparation === 'pending' || stagedAttentionVisit.current) return;
+        !activeCodeSession || codeAttention.preparation === 'pending' || attentionCapabilityPending ||
+        stagedAttentionVisit.current) return;
     const current = attentionVisitRef.current;
     if (current && current.ownerId === userId && current.sessionId === activeCodeSession.id) return;
     enterAttentionVisit(activeCodeSession.id);
   }, [isOwnerRole, directAttention, codeInboxOpen, pathname, codeDraftOpen, activeCodeSession, codeAttention.preparation,
-    userId, authGeneration, enterAttentionVisit]);
+    attentionCapabilityPending, userId, authGeneration, enterAttentionVisit]);
   const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
   /** 正在查看「升级已接入工作流」预览的项目 ID */
   const [workflowUpgradeProjectId, setWorkflowUpgradeProjectId] = useState<
@@ -843,7 +878,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
       const nextPath = window.location.pathname;
       if (!nextPath.startsWith('/code')) attentionLifecycleRef.current.leaveAttentionVisit();
       else if (!/^\/code\/attention\/?$/i.test(nextPath) && activeCodeSessionIdRef.current &&
-        attentionPreparationRef.current !== 'pending') attentionLifecycleRef.current.enterAttentionVisit(activeCodeSessionIdRef.current);
+        attentionPreparationRef.current !== 'pending' && !attentionCapabilityPendingRef.current) {
+        attentionLifecycleRef.current.enterAttentionVisit(activeCodeSessionIdRef.current);
+      }
       setPathname(nextPath);
       setActiveConvId(conversationIdFromPath(nextPath));
     };
@@ -911,7 +948,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     }
   }, [api, userId, navigate]);
 
-  /** 统一底部轻提示；id 递增让同文案的新提示也能重新计时 */
+  /** 统一底部轻提示；id 递增让同文案的新提示也能重新计时；返回提示 id 供通知结果更新跟踪。 */
   const showToast = useCallback(
     (
       title: string,
@@ -919,13 +956,15 @@ export function AppContent({ initialPath }: AppRouterProps) {
       action?: { label: string; onClick: () => void }
     ) => {
       toastSeqRef.current += 1;
+      const id = toastSeqRef.current;
       setToast({
-        id: toastSeqRef.current,
+        id,
         title,
         detail,
         actionLabel: action?.label,
         onAction: action?.onClick,
       });
+      return id;
     },
     []
   );
@@ -938,6 +977,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
     attentionNavigation.current += 1;
     stagedAttentionVisit.current = null;
     notificationRenderPendingRef.current = null;
+    notificationOpenToastRef.current = null;
+    setAttentionSourceGate(null);
     cancelAttentionVisit();
     setAttentionTarget(undefined);
     showToast('通知已失效', detail);
@@ -1020,6 +1061,14 @@ export function AppContent({ initialPath }: AppRouterProps) {
           ? nextApprovals.some((item) => item.id === selected.sourceId && item.cardClass === 'active')
           : nextQuestions.some((item) => item.id === selected.sourceId && item.cardClass === 'active')
       ));
+      if (pendingMatchesSelected && exactStillActive) {
+        // S22 第 31 轮：工作台第二次查询已核实活动原卡，放行通知直达的自动标读门槛。
+        setAttentionSourceGate((previous) => previous && pendingRender &&
+          previous.targetId === pendingRender.targetId && previous.sessionId === pendingRender.sessionId &&
+          previous.kind === pendingRender.kind
+          ? (previous.status === 'confirmed' ? previous : { ...previous, status: 'confirmed' })
+          : previous);
+      }
       if (pendingMatchesSelected && !exactStillActive) {
         // 通知点击的精确原卡在二次核对时已为空、归档或失活：退回待处理列表并提示失效，绝不留在 /code 误报成功。
         returnFromNotificationToAuthorized('原事项已失效或无法访问，已返回待处理列表。');
@@ -1386,8 +1435,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
         ? previousId : nextSessions[0]?.id ?? null;
       if (previousId !== nextId && pathnameRef.current.startsWith('/code') &&
           !/^\/code\/attention\/?$/i.test(pathnameRef.current) && !codeViewRef.current.draftOpen) {
-        if (nextId && attentionPreparationRef.current !== 'pending') attentionLifecycleRef.current.enterAttentionVisit(nextId);
-        else if (previousId) attentionLifecycleRef.current.leaveAttentionVisit();
+        if (nextId && attentionPreparationRef.current !== 'pending' && !attentionCapabilityPendingRef.current) {
+          attentionLifecycleRef.current.enterAttentionVisit(nextId);
+        } else if (previousId) attentionLifecycleRef.current.leaveAttentionVisit();
       }
       setActiveCodeSessionId((cur) => {
         const extra = cur ? codeExtraSessionsRef.current[cur] : undefined;
@@ -2627,9 +2677,9 @@ export function AppContent({ initialPath }: AppRouterProps) {
       syncNotificationTargetBinding(notificationBinding);
       const pending = notificationPendingClickRef.current;
       if (pending) {
-        // 绑定核验完成后只消费一次暂存点击。
+        // 绑定核验完成后只消费一次暂存点击，并沿用点击接收瞬间冻结的原输入（绝不重新采样水位）。
         notificationPendingClickRef.current = null;
-        notificationClickHandlerRef.current(pending);
+        notificationClickHandlerRef.current(pending.payload, pending.clickInput);
       }
       return;
     }
@@ -2639,7 +2689,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
     notificationLifecycleRef.current.confirmedKey = null;
     invalidateNotificationLifecycle({ clearMappings: true });
     if (notificationBindingPhase === 'family' && pending) {
-      notificationClickHandlerRef.current(pending);
+      notificationClickHandlerRef.current(pending.payload, pending.clickInput);
     }
   }, [notificationBinding, notificationBindingPhase, invalidateNotificationLifecycle]);
 
@@ -4236,10 +4286,13 @@ export function AppContent({ initialPath }: AppRouterProps) {
    *    进入工作台；只有被点中的有效原卡在 DOM 实际渲染后才提示「已打开待处理事项」；
    *    精确原卡为空/归档/失活/失配一律安全退回 /code/attention 并提示「通知已失效」，全程零自动写。
    */
-  notificationClickHandlerRef.current = (payload: NotificationClickPayload) => {
+  notificationClickHandlerRef.current = (payload: NotificationClickPayload, frozenClickInput?: AttentionClickInput | null) => {
+    // S22 第 31 轮：在任何 await 之前同步冻结同归属的点击前证据（水位四字段 + intake/归属键）；
+    // 暂存点击沿用接收瞬间的冻结输入，消费时绝不重新采样更高水位。
+    const clickInput = frozenClickInput !== undefined ? frozenClickInput : codeAttention.captureClickInput();
     const phase = notificationBindingPhaseRef.current;
     if (phase === 'hydrating' || phase === 'awaiting') {
-      notificationPendingClickRef.current = payload; // 暂存一次，绑定核验后消费
+      notificationPendingClickRef.current = { payload, clickInput }; // 暂存一次，绑定核验后消费原冻结输入
       return;
     }
     const binding = notificationBindingRef.current;
@@ -4306,7 +4359,20 @@ export function AppContent({ initialPath }: AppRouterProps) {
           binding.apiBase === getApiBaseUrl()
           ? { revision: target.revision, ownerId: userId, sessionId: target.sessionId, apiBase: binding.apiBase }
           : null;
-        const visit = codeAttention.beginVisit(target.sessionId, undefined, snapshot);
+        const selectedTarget: CodeAttentionEventDto = {
+          id: target.itemId,
+          sessionId: target.sessionId,
+          kind: target.kind,
+          title: target.kind === 'approval' ? '有新的审批等待处理' : '有新的提问等待回答',
+          sourceId: target.itemId,
+          occurredAt: '',
+          readAt: null,
+          ignoredAt: null,
+        };
+        // S22 第 31 轮：把目标原卡身份与工作台显示门槛绑定进 selected；自动标读须等工作台第二次查询确认并呈现活动原卡。
+        const visit = codeAttention.beginVisit(target.sessionId, undefined, snapshot, {
+          selected: selectedTarget, sourceGate: 'workbench', clickInput,
+        });
         if (!visit) {
           returnFromNotificationToAuthorized('当前无法打开原事项，已返回待处理列表。');
           return;
@@ -4319,16 +4385,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
         setCodeDraftOpen(false);
         setCodeExtraSessions((previous) => ({ ...previous, [session.id]: session }));
         setActiveCodeSessionId(session.id);
-        setAttentionTarget({
-          id: target.itemId,
-          sessionId: target.sessionId,
-          kind: target.kind,
-          title: target.kind === 'approval' ? '有新的审批等待处理' : '有新的提问等待回答',
-          sourceId: target.itemId,
-          occurredAt: '',
-          readAt: null,
-          ignoredAt: null,
-        });
+        setAttentionTarget(selectedTarget);
+        setAttentionSourceGate({ targetId: target.itemId, sessionId: target.sessionId, kind: target.kind, status: 'pending' });
         // 成功提示等被点中的活动原卡在工作台 DOM 实际渲染后再给（见下方确认 effect）。
         notificationRenderPendingRef.current = {
           targetId: target.itemId,
@@ -4348,6 +4406,8 @@ export function AppContent({ initialPath }: AppRouterProps) {
   useEffect(() => {
     const pending = notificationRenderPendingRef.current;
     if (!pending || pathname !== '/code' || activeCodeSessionId !== pending.sessionId) return;
+    // S22 第 31 轮：通知直达必须等工作台第二次查询确认活动原卡后才允许提示成功与自动标读。
+    if (attentionVisit?.sourceGate === 'workbench' && attentionSourceGateState?.status !== 'confirmed') return;
     const rows: Array<{ id: string; cardClass?: string }> = pending.kind === 'approval'
       ? codeApprovals
       : codeQuestionsBySession[pending.sessionId] ?? [];
@@ -4358,8 +4418,25 @@ export function AppContent({ initialPath }: AppRouterProps) {
       .some((element) => element.getAttribute(attribute) === pending.targetId);
     if (!rendered) return;
     notificationRenderPendingRef.current = null;
-    showToast('已打开待处理事项', '仅展示原事项，未自动标为已读。');
-  }, [pathname, activeCodeSessionId, codeApprovals, codeQuestionsBySession, attentionTarget, codeAttention.preparation, showToast]);
+    const autoReadPlanned = Boolean(attentionVisit?.evidence?.intake && attentionVisit.evidence.automaticRead);
+    const detail = notificationOpenDetail(autoReadPlanned, codeAttention.visitSync, attentionVisit?.id ?? null);
+    const toastId = showToast('已打开待处理事项', detail);
+    notificationOpenToastRef.current = { toastId, visitId: attentionVisit?.id ?? null };
+  }, [pathname, activeCodeSessionId, codeApprovals, codeQuestionsBySession, attentionTarget, attentionVisit,
+    attentionSourceGateState, codeAttention.preparation, codeAttention.visitSync, showToast]);
+
+  // S22 第 31 轮：已弹出的成功提示跟随真实自动标读结果更新，自动标读发生时不再固定声称「未自动标为已读」。
+  useEffect(() => {
+    const tracked = notificationOpenToastRef.current;
+    if (!tracked || !toast || toast.id !== tracked.toastId) return;
+    if (!attentionVisit || attentionVisit.id !== tracked.visitId) return;
+    const autoReadPlanned = Boolean(attentionVisit.evidence?.intake && attentionVisit.evidence.automaticRead);
+    if (!autoReadPlanned) return;
+    const detail = notificationOpenDetail(true, codeAttention.visitSync, attentionVisit.id);
+    if (toast.detail === detail) return;
+    const toastId = showToast('已打开待处理事项', detail);
+    notificationOpenToastRef.current = { toastId, visitId: attentionVisit.id };
+  }, [toast, attentionVisit, codeAttention.visitSync, showToast]);
 
   /** S7：手机端 Code 顶部紧凑面包屑（项目 / 会话标题 / 锁定 / 主机状态） */
   const codeMobileSession = activeCodeSessionId
@@ -4855,6 +4932,12 @@ export function AppContent({ initialPath }: AppRouterProps) {
             codeAttention.visitSync.visitId === attentionVisit.id && codeAttention.visitSync.sessionId === sid
             ? codeAttention.visitSync : null;
           const attentionCapability = codeAttention.capability;
+          // S22 第 31 轮：仅当显示门槛对应本次访问绑定的通知原卡时，才向工作台暴露第二次查询确认状态。
+          const attentionSourceGate = attentionVisit?.sourceGate === 'workbench' && attentionSourceGateState &&
+            attentionSourceGateState.sessionId === sid &&
+            attentionSourceGateState.targetId === attentionVisit.selected?.sourceId &&
+            attentionSourceGateState.kind === attentionVisit.selected?.kind
+            ? attentionSourceGateState.status : null;
 
           return wrapOwnerBanner(
             <CodeWorkbench
@@ -4877,6 +4960,7 @@ export function AppContent({ initialPath }: AppRouterProps) {
               }))}
               attentionTarget={attentionTarget}
               attentionVisit={attentionVisit}
+              attentionSourceGate={attentionSourceGate}
               attentionWarning={attentionWarning}
               attentionSync={attentionSync}
               attentionCapability={attentionCapability}

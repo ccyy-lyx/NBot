@@ -226,6 +226,14 @@ function buildInjection(storedAuth: string): string {
     window.__visitCalls = [];
     window.__requestedFrames = 0;
     window.__wsConnected = false;
+    // S22 第 31 轮 M2-BIZ-44/46 受控屏障：记录响应水位四字段，挂起 lineage / 第二次精确原卡查询并按模式改写响应。
+    window.__s24WatermarkEvidence = [];
+    window.__s24HoldLineage = false;
+    window.__s24HeldLineage = [];
+    window.__s24ExactApprovalQueries = 0;
+    window.__s24HoldExactApprovalFrom = 0;
+    window.__s24HeldExactApproval = [];
+    window.__s24ExactApprovalMode = 'passthrough';
     class FakeNotification {
       static get permission() { return window.__notifPermission; }
       static requestPermission() { return Promise.resolve(window.__notifPermission); }
@@ -261,6 +269,21 @@ function buildInjection(storedAuth: string): string {
       const url = String(args[0]);
       const method = String((args[1] && args[1].method) || 'GET').toUpperCase();
       window.__requests.push(method + ' ' + url);
+      let parsedQueryUrl = null;
+      try { parsedQueryUrl = new URL(url, location.href); } catch {}
+      if (method === 'GET' && parsedQueryUrl && parsedQueryUrl.pathname.endsWith('/lineage') && window.__s24HoldLineage) {
+        await new Promise((resolve) => { window.__s24HeldLineage.push({ url, release: resolve }); });
+      }
+      let heldExactApproval = null;
+      if (method === 'GET' && parsedQueryUrl && parsedQueryUrl.pathname === '/api/v1/code/approvals' &&
+          parsedQueryUrl.searchParams.get('sourceId')) {
+        window.__s24ExactApprovalQueries += 1;
+        if (window.__s24HoldExactApprovalFrom > 0 && window.__s24ExactApprovalQueries >= window.__s24HoldExactApprovalFrom) {
+          heldExactApproval = { url, queryNo: window.__s24ExactApprovalQueries };
+          window.__s24HeldExactApproval.push(heldExactApproval);
+          await new Promise((resolve) => { heldExactApproval.release = resolve; });
+        }
+      }
       if (url.indexOf('/api/v1/code/attention/counts') !== -1) {
         window.__countsRequests += 1;
         const stack = String(new Error().stack || '');
@@ -289,7 +312,35 @@ function buildInjection(storedAuth: string): string {
       try {
         const response = await originalFetch(...args);
         if (visitRecord) visitRecord.status = response.status;
-        return response;
+        let finalResponse = response;
+        if (method === 'GET' && parsedQueryUrl &&
+            (parsedQueryUrl.pathname === '/api/v1/code/attention/counts' || parsedQueryUrl.pathname === '/api/v1/code/attention')) {
+          try {
+            response.clone().json().then((body) => {
+              const data = body && body.data ? body.data : null;
+              if (data && typeof data.watermark === 'string') {
+                window.__s24WatermarkEvidence.push({
+                  url, watermark: data.watermark, watermarkSignature: data.watermarkSignature,
+                  watermarkSnapshotAt: data.watermarkSnapshotAt, watermarkValidUntil: data.watermarkValidUntil,
+                  permissionGeneration: data.permissionGeneration, dataEpoch: data.dataEpoch,
+                });
+              }
+            }).catch(() => undefined);
+          } catch { /* 观测失败不影响真实响应 */ }
+        }
+        if (heldExactApproval && (window.__s24ExactApprovalMode === 'empty' || window.__s24ExactApprovalMode === 'history')) {
+          try {
+            const body = await response.clone().json();
+            const items = Array.isArray(body && body.data && body.data.items) ? body.data.items : [];
+            const nextItems = window.__s24ExactApprovalMode === 'empty'
+              ? [] : items.map((item) => ({ ...item, cardClass: 'history' }));
+            const headers = new Headers(response.headers);
+            headers.delete('content-length');
+            finalResponse = new Response(JSON.stringify({ ...body, data: { ...(body.data || {}), items: nextItems } }),
+              { status: response.status, statusText: response.statusText, headers });
+          } catch { finalResponse = response; }
+        }
+        return finalResponse;
       } catch (error) {
         if (visitRecord) visitRecord.error = true;
         throw error;
@@ -1108,6 +1159,233 @@ async function main() {
       sourceReads: 0,
       pageExceptions: protocol.exceptions.length,
     };
+    // 7) S22 第 31 轮 M2-BIZ-44：通知点击在 lineage 前同步冻结点击前水位四字段；点击后提交新来源并推送更高水位，
+    //    本次访问仍使用点击前四字段 L，新事项保持未读；成功提示跟随真实自动标读结果，不再固定声称未自动标读。
+    const sendApprovalEvent = async (commandText: string) => {
+      worker!.send(JSON.stringify({ type: 'code.approval.requested', payload: { ...base, workerReqId: randomUUID(),
+        actionType: 'terminal_exec', commandText } }));
+      return await until(async () => {
+        const rows = await bundle!.dbContext.query<{ approval_id: string; event_id: string }>(
+          `SELECT a.id::text AS approval_id, e.id::text AS event_id
+             FROM code_approvals a JOIN code_attention_events e ON e.source_id = a.id
+            WHERE a.code_session_id = $1::uuid AND a.command_text = $2
+            ORDER BY a.created_at DESC LIMIT 1`, [session.id, commandText]);
+        return rows[0] ?? null;
+      }, Boolean, `审批事项落库 ${commandText}`, 15_000) as { approval_id: string; event_id: string };
+    };
+    const waitMappingFor = async (itemId: string) => {
+      try {
+        return await until(async () => {
+          const entries = await readMappings();
+          return entries.find((entry) => entry.itemId === itemId) ?? null;
+        }, Boolean, `通知映射 ${itemId}`, 15_000) as TargetRecord;
+      } catch (error) {
+        const diag = await evaluate<Record<string, unknown>>(`({
+          notifications: window.__notifications.length,
+          permission: window.__notifPermission,
+          mappings: localStorage.getItem('nbot.codeAttention.notificationTargets'),
+          path: location.pathname,
+          body: (document.body.innerText || '').slice(0, 300),
+          wsConnected: Boolean(window.__wsConnected),
+        })`);
+        throw new Error(`${error instanceof Error ? error.message : String(error)} diag=${JSON.stringify(diag)}`);
+      }
+    };
+    const readWatermarkEvidence = () => evaluate<Array<{
+      watermark: string; watermarkSignature: string; watermarkSnapshotAt: string; watermarkValidUntil: string;
+    }>>('window.__s24WatermarkEvidence.slice()');
+    const waitWatermarkAtLeast = async (revision: string) => await until(async () => {
+      const list = await readWatermarkEvidence();
+      const hits = list.filter((item) => BigInt(item.watermark) >= BigInt(revision));
+      return hits.length ? hits[hits.length - 1]! : null;
+    }, Boolean, `水位响应到达 ${revision}`, 15_000) as {
+      watermark: string; watermarkSignature: string; watermarkSnapshotAt: string; watermarkValidUntil: string;
+    };
+    const waitHigherWatermark = async (lower: string) => await until(async () => {
+      const list = await readWatermarkEvidence();
+      const hits = list.filter((item) => BigInt(item.watermark) > BigInt(lower));
+      return hits.length ? hits[hits.length - 1]! : null;
+    }, Boolean, `更高水位响应到达 > ${lower}`, 15_000) as {
+      watermark: string; watermarkSignature: string; watermarkSnapshotAt: string; watermarkValidUntil: string;
+    };
+    const resetClientObservations = () => evaluate(`(() => {
+      window.__visitCalls = []; window.__writes = []; window.__requests = [];
+      return true;
+    })()`);
+    const releaseHeldLineage = () => evaluate(`(() => {
+      window.__s24HoldLineage = false;
+      const held = window.__s24HeldLineage.splice(0);
+      held.forEach((item) => item.release());
+      return held.length;
+    })()`);
+    const releaseHeldExactApprovals = () => evaluate(`(() => {
+      window.__s24HoldExactApprovalFrom = 0;
+      const held = window.__s24HeldExactApproval.splice(0);
+      held.forEach((item) => item.release());
+      return held.length;
+    })()`);
+    const readEventReadState = async (eventId: string) => (await bundle!.dbContext.query<{ read_at: string | null }>(
+      `SELECT read_at::text AS read_at FROM code_attention_events WHERE id = $1::uuid`, [eventId]))[0]?.read_at ?? null;
+    const waitToastDetail = (text: string) => until(() => evaluate<boolean>(
+      `document.body.textContent.includes(${JSON.stringify(text)})`), Boolean, `提示文案 ${text}`, 25_000);
+    const decodeWatermarkSignature = (signature: string) => {
+      const part = signature.split('.')[1] ?? '';
+      const normalized = part.replace(/-/g, '+').replace(/_/g, '/');
+      return JSON.parse(Buffer.from(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '='), 'base64').toString('utf8')) as {
+        wm?: string; sat?: string; vu?: string; pg?: string; ep?: string;
+      };
+    };
+
+    // 冷启重载会重置页面通知替身权限；新场景显式恢复授权后再投递通知。
+    await evaluate(`(() => { window.__notifPermission = 'granted'; window.__notifications = []; return true; })()`);
+    const hotBefore = await sendApprovalEvent('S22_R31_44_HOT_BEFORE');
+    const hotMapping = await waitMappingFor(hotBefore.approval_id);
+    const hotPreClick = await waitWatermarkAtLeast(hotMapping.revision ?? '0');
+    await resetClientObservations();
+    await evaluate(`(() => {
+      window.__s24HoldLineage = true; window.__s24HeldLineage = [];
+      const notification = window.__notifications.find((item) => item.tag === ${JSON.stringify(hotMapping.ref)});
+      if (notification && typeof notification.onclick === 'function') { notification.onclick(); return true; }
+      window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+        detail: { targetRef: ${JSON.stringify(hotMapping.ref)}, kind: 'approval' },
+      }));
+      return false;
+    })()`);
+    await until(() => evaluate<number>('window.__s24HeldLineage.length'), (count) => count >= 1, 'M2-BIZ-44 热态 lineage 屏障', 15_000);
+    const hotAfter = await sendApprovalEvent('S22_R31_44_HOT_AFTER');
+    const hotHigher = await waitHigherWatermark(hotPreClick.watermark);
+    check(BigInt(hotHigher.watermark) > BigInt(hotPreClick.watermark), '热态点击后未收到更高水位');
+    await releaseHeldLineage();
+    await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code', 'M2-BIZ-44 热态进入 /code');
+    await waitExactCardInDom('approval', hotBefore.approval_id);
+    await waitVisitSettled('M2-BIZ-44 热态访问链收尾');
+    // 点击后新来源在本次访问中属 ambiguous，真实结果为部分未覆盖；提示必须跟随真实自动标读结果，
+    // 不得继续固定声称「仅展示原事项，未自动标为已读」。
+    await waitToastDetail('部分事项未能自动标为已读');
+    const hotToastText = await evaluate<string>('document.body.textContent || ""');
+    check(!hotToastText.includes('仅展示原事项，未自动标为已读'), 'M2-BIZ-44 自动标读发生时成功提示仍声称未自动标为已读');
+    const hotCalls = await readVisitCalls();
+    const hotCreate = hotCalls.find((item) => item.method === 'POST' && item.path === '/api/v1/code/attention/visits');
+    check(Boolean(hotCreate && hotCreate.status === 200), `M2-BIZ-44 热态未成功登记访问: ${JSON.stringify(hotCalls)}`);
+    const hotBody = hotCreate!.body as Record<string, unknown>;
+    const hotSig = decodeWatermarkSignature(String(hotBody.watermarkSignature ?? ''));
+    // 同水位在点击前可被更新签发/有效期的同版签名替换（M2-ENG-48）；关键是签名载荷水位仍为点击前 L，
+    // 且绝不是点击后更高水位的签名。
+    check(hotBody.lowerWatermark === hotPreClick.watermark && hotSig.wm === hotPreClick.watermark &&
+      hotBody.watermarkSignature !== hotHigher.watermarkSignature &&
+      String(hotBody.watermarkSnapshotAt) <= String(hotHigher.watermarkSnapshotAt) &&
+      String(hotBody.watermarkValidUntil) <= String(hotHigher.watermarkValidUntil),
+    `M2-BIZ-44 热态访问未使用点击前水位四字段: ${JSON.stringify({
+      pre: { watermark: hotPreClick.watermark, snapshotAt: hotPreClick.watermarkSnapshotAt, validUntil: hotPreClick.watermarkValidUntil },
+      higher: { watermark: hotHigher.watermark, snapshotAt: hotHigher.watermarkSnapshotAt, validUntil: hotHigher.watermarkValidUntil },
+      body: { lower: hotBody.lowerWatermark, sigWm: hotSig.wm, snapshotAt: hotBody.watermarkSnapshotAt,
+        validUntil: hotBody.watermarkValidUntil, usesHigherSignature: hotBody.watermarkSignature === hotHigher.watermarkSignature },
+    })}`);
+    check((await readEventReadState(hotBefore.event_id)) !== null, 'M2-BIZ-44 热态点击前旧项应自动标读');
+    check((await readEventReadState(hotAfter.event_id)) === null, 'M2-BIZ-44 热态点击后新项被误标已读');
+    const hotWrites = await evaluate<string[]>('window.__writes.slice()');
+    check(!hotWrites.some((item) => item.includes('/api/v1/code/attention/events')),
+      `M2-BIZ-44 热态出现旧版写: ${JSON.stringify(hotWrites)}`);
+    results.biz44HotBarrier = {
+      preClickWatermark: hotPreClick.watermark, higherWatermark: hotHigher.watermark,
+      visitBody: { lowerWatermark: hotBody.lowerWatermark, signatureWm: hotSig.wm,
+        watermarkSnapshotAt: hotBody.watermarkSnapshotAt, watermarkValidUntil: hotBody.watermarkValidUntil },
+      beforeRead: true, afterRead: false, toastAutoReadVisible: true,
+    };
+
+    // 8) S22 第 31 轮 M2-BIZ-44 冷启屏障：重载 /chat 后绑定水位再点击，点击后新来源 + 更高水位，访问仍用点击前四字段。
+    const nonceBefore44Cold = await evaluate<string>('window.__s24LoadNonce');
+    await protocol.send('Page.navigate', { url: `${webUrl}/chat` }, page);
+    await until(async () => {
+      try {
+        return await evaluate<boolean>(`window.__s24LoadNonce !== ${JSON.stringify(nonceBefore44Cold)} && Boolean(window.__wsConnected)`);
+      } catch { return false; }
+    }, Boolean, 'M2-BIZ-44 冷启重载并完成 WebSocket 鉴权', 25_000);
+    await until(() => evaluate<number>('window.__countsRequests'), (count) => count >= 1, 'M2-BIZ-44 冷启权限代确认请求', 15_000);
+    await delay(350);
+    await until(() => evaluate<boolean>('window.__visitCalls.some((item) => item.path.endsWith("/visits/capability") && item.status === 200)'),
+      Boolean, 'M2-BIZ-44 冷启能力探测就绪', 15_000);
+    const coldMapping44 = await waitMappingFor(hotAfter.approval_id);
+    const coldPreClick44 = await waitWatermarkAtLeast(coldMapping44.revision ?? '0');
+    await resetClientObservations();
+    await evaluate(`window.__s24HoldLineage = true; window.__s24HeldLineage = []; true`);
+    await evaluate(`window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+      detail: { targetRef: ${JSON.stringify(coldMapping44.ref)}, kind: 'approval' },
+    }))`);
+    await until(() => evaluate<number>('window.__s24HeldLineage.length'), (count) => count >= 1, 'M2-BIZ-44 冷启 lineage 屏障', 15_000);
+    const coldAfter44 = await sendApprovalEvent('S22_R31_44_COLD_AFTER');
+    const coldHigher44 = await waitHigherWatermark(coldPreClick44.watermark);
+    check(BigInt(coldHigher44.watermark) > BigInt(coldPreClick44.watermark), '冷启点击后未收到更高水位');
+    await releaseHeldLineage();
+    await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code', 'M2-BIZ-44 冷启进入 /code');
+    await waitExactCardInDom('approval', hotAfter.approval_id);
+    await waitVisitSettled('M2-BIZ-44 冷启访问链收尾');
+    const coldCalls44 = await readVisitCalls();
+    const coldCreate44 = coldCalls44.find((item) => item.method === 'POST' && item.path === '/api/v1/code/attention/visits');
+    check(Boolean(coldCreate44 && coldCreate44.status === 200), `M2-BIZ-44 冷启未成功登记访问: ${JSON.stringify(coldCalls44)}`);
+    const coldBody44 = coldCreate44!.body as Record<string, unknown>;
+    const coldSig44 = decodeWatermarkSignature(String(coldBody44.watermarkSignature ?? ''));
+    check(coldBody44.lowerWatermark === coldPreClick44.watermark && coldSig44.wm === coldPreClick44.watermark &&
+      coldBody44.watermarkSignature !== coldHigher44.watermarkSignature &&
+      String(coldBody44.watermarkSnapshotAt) <= String(coldHigher44.watermarkSnapshotAt) &&
+      String(coldBody44.watermarkValidUntil) <= String(coldHigher44.watermarkValidUntil),
+    `M2-BIZ-44 冷启访问未使用点击前水位四字段: ${JSON.stringify({
+      pre: { watermark: coldPreClick44.watermark, snapshotAt: coldPreClick44.watermarkSnapshotAt, validUntil: coldPreClick44.watermarkValidUntil },
+      higher: { watermark: coldHigher44.watermark, snapshotAt: coldHigher44.watermarkSnapshotAt, validUntil: coldHigher44.watermarkValidUntil },
+      body: { lower: coldBody44.lowerWatermark, sigWm: coldSig44.wm, snapshotAt: coldBody44.watermarkSnapshotAt,
+        validUntil: coldBody44.watermarkValidUntil, usesHigherSignature: coldBody44.watermarkSignature === coldHigher44.watermarkSignature },
+    })}`);
+    check((await readEventReadState(hotAfter.event_id)) !== null, 'M2-BIZ-44 冷启点击前旧项应自动标读');
+    check((await readEventReadState(coldAfter44.event_id)) === null, 'M2-BIZ-44 冷启点击后新项被误标已读');
+    results.biz44ColdBarrier = {
+      preClickWatermark: coldPreClick44.watermark, higherWatermark: coldHigher44.watermark,
+      visitBody: { lowerWatermark: coldBody44.lowerWatermark, signatureWm: coldSig44.wm,
+        watermarkSnapshotAt: coldBody44.watermarkSnapshotAt, watermarkValidUntil: coldBody44.watermarkValidUntil },
+      beforeRead: true, afterRead: false,
+    };
+
+    // 9) S22 第 31 轮 M2-BIZ-46：首次精确查询 active，工作台第二次查询为空/历史时零最终写，安全退回 /code/attention。
+    await evaluate(`(() => { window.__notifPermission = 'granted'; return true; })()`);
+    const target46 = await sendApprovalEvent('S22_R31_46_TARGET');
+    const mapping46 = await waitMappingFor(target46.approval_id);
+    await waitWatermarkAtLeast(mapping46.revision ?? '0');
+    const runSecondQueryBarrier = async (mode: 'empty' | 'history') => {
+      await resetClientObservations();
+      const countsBefore = await visitDbCounts();
+      await evaluate(`(() => {
+        window.__s24ExactApprovalQueries = 0; window.__s24HoldExactApprovalFrom = 2;
+        window.__s24HeldExactApproval = []; window.__s24ExactApprovalMode = ${JSON.stringify(mode)};
+        window.dispatchEvent(new CustomEvent('nbot:notification-click', {
+          detail: { targetRef: ${JSON.stringify(mapping46.ref)}, kind: 'approval' },
+        }));
+        return true;
+      })()`);
+      await until(() => evaluate<number>('window.__s24HeldExactApproval.length'), (count) => count >= 1,
+        `M2-BIZ-46 ${mode} 第二次精确查询屏障`, 15_000);
+      const heldQueryNo = await evaluate<number>('window.__s24HeldExactApproval[0].queryNo');
+      check(heldQueryNo === 2, `M2-BIZ-46 ${mode} 应挂起第二次精确查询，实际第 ${heldQueryNo} 次`);
+      await releaseHeldExactApprovals();
+      await until(() => evaluate<string>('window.location.pathname'), (value) => value === '/code/attention',
+        `M2-BIZ-46 ${mode} 安全退回 /code/attention`, 20_000);
+      await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), Boolean,
+        `M2-BIZ-46 ${mode} 通知已失效提示`, 15_000);
+      await delay(300);
+      const calls = await readVisitCalls();
+      const writes = await evaluate<string[]>('window.__writes.slice()');
+      const countsAfter = await visitDbCounts();
+      check(calls.length === 0, `M2-BIZ-46 ${mode} 出现 /visits* 请求: ${JSON.stringify(calls)}`);
+      check(writes.length === 0, `M2-BIZ-46 ${mode} 出现写入: ${JSON.stringify(writes)}`);
+      check(JSON.stringify(countsAfter) === JSON.stringify(countsBefore),
+        `M2-BIZ-46 ${mode} 新增访问库记录: ${JSON.stringify({ before: countsBefore, after: countsAfter })}`);
+      check((await readEventReadState(target46.event_id)) === null, `M2-BIZ-46 ${mode} 原事项被误写已读`);
+      return { mode, heldQueryNo, path: '/code/attention', staleToast: true, visitCalls: 0, writes: 0, dbVisits: countsAfter };
+    };
+    const biz46Empty = await runSecondQueryBarrier('empty');
+    await until(() => evaluate<boolean>(`document.body.textContent.includes('通知已失效')`), (value) => !value,
+      'M2-BIZ-46 empty 失效提示消失', 8_000);
+    const biz46History = await runSecondQueryBarrier('history');
+    results.biz46SecondQueryBarrier = { empty: biz46Empty, history: biz46History };
+
     results.boundaries = '真实 Fastify Hub、隔离 PostgreSQL 16.13、真实 HTTP/WS 与无头 Chrome；通知与权限为浏览器替身；未验 Tauri/Android 真机、系统锁屏权限弹窗与通知冷起自动标读（留 S22/S26）';
     await writeFile(path.join(evidenceDir, 'browser-results.json'), `${JSON.stringify(results, null, 2)}\n`, 'utf8');
     console.log(JSON.stringify(results));

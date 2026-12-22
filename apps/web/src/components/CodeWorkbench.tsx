@@ -25,6 +25,8 @@ export interface CodeWorkbenchProps extends CodeThreadProps {
   attentionWarning?: string | null;
   /** S22：本次访问的同步状态（pending/accepted/partial/stale/unknown/closed）。 */
   attentionSync?: AttentionVisitSync | null;
+  /** S22 第 31 轮：通知直达原卡的工作台第二次查询确认状态；未确认前不得发最终标读。 */
+  attentionSourceGate?: 'pending' | 'confirmed' | null;
   /** S22：能力发现状态（自动暂停/旧 Hub/升级拒绝/网络/无权）。 */
   attentionCapability?: AttentionCapabilityView | null;
   /** 目标会话消息历史已成功读取（空会话也算成功）；读取中或失败时不得确认标读。 */
@@ -54,6 +56,7 @@ export function CodeWorkbench({
   attentionVisit,
   attentionWarning,
   attentionSync,
+  attentionSourceGate = null,
   attentionCapability,
   attentionHistoryStatus = 'pending',
   onViewAttentionSession,
@@ -73,6 +76,8 @@ export function CodeWorkbench({
   const sourceReady = Boolean(approval || question);
   // 只有审批/提问需要等待精确原卡和服务端分类；普通近期动态没有原卡，目标会话消息成功可读后即可确认冻结访问。
   const requiresSourceCard = attentionVisit?.selected?.kind === 'approval' || attentionVisit?.selected?.kind === 'question';
+  // S22 第 31 轮：通知直达还须等工作台第二次查询确认活动原卡，再配合原卡实际呈现与消息历史就绪才提交。
+  const requiresVerifiedSource = attentionVisit?.sourceGate === 'workbench';
   const historyReady = attentionHistoryStatus === 'ready';
   const approvalIndex = approval && approval.scope !== 'outside'
     ? threadProps.approvals.filter((item) => item.codeSessionId === sessionId && item.scope === 'outside').length : 0;
@@ -82,11 +87,13 @@ export function CodeWorkbench({
     // 审批/提问先等精确原卡分类到位；历史卡只读，不能因为打开它而自动标读。
     if (requiresSourceCard && !sourceReady) return;
     if (requiresSourceCard && (approval?.cardClass === 'history' || question?.cardClass === 'history')) return;
+    if (requiresVerifiedSource && attentionSourceGate !== 'confirmed') return;
     // 消息历史读取失败、读取中或已不属于本次访问时都不写标读；空会话成功也由 ready 明确表达。
     if (!historyReady) return;
     // 只确认已冻结的访问；重复挂载不会重新采集点击后的数据。
     void onViewAttentionSession(attentionVisit);
-  }, [sessionId, attentionVisit, onViewAttentionSession, requiresSourceCard, sourceReady, approval?.cardClass, question?.cardClass, historyReady]);
+  }, [sessionId, attentionVisit, onViewAttentionSession, requiresSourceCard, requiresVerifiedSource, attentionSourceGate,
+    sourceReady, approval?.cardClass, question?.cardClass, historyReady]);
 
   useEffect(() => {
     if (!sourceReady || !sessionId) return;

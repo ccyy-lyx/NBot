@@ -80,14 +80,62 @@ export function readAttentionWatermark(value: unknown): AttentionWatermarkEviden
   return { watermark, watermarkSignature, watermarkSnapshotAt, watermarkValidUntil };
 }
 
+/** S22：解析签名水位的有效期上限；缺字段或形态异常返回 null，绝不半用。 */
+export function readAttentionWatermarkDeadline(value: AttentionWatermarkEvidence): number | null {
+  const validUntil = Date.parse(value.watermarkValidUntil);
+  const snapshotAt = Date.parse(value.watermarkSnapshotAt);
+  if (!Number.isFinite(validUntil) || !Number.isFinite(snapshotAt) || snapshotAt > validUntil) return null;
+  return validUntil;
+}
+
+/** S22：读取点击水位时过滤已过期/失效证据；留安全余量供调用方提前淘汰。 */
+export function isAttentionWatermarkFresh(
+  value: AttentionWatermarkEvidence,
+  nowMs = Date.now(),
+  safetyMarginMs = 0,
+): boolean {
+  const deadline = readAttentionWatermarkDeadline(value);
+  return deadline !== null && deadline - safetyMarginMs > nowMs;
+}
+
+/**
+ * S22：同绑定水位证据排序——更高水位胜出；同水位按更晚的签发时间/有效期替换旧签名。
+ * 返回值 > 0 表示 next 更新，应替换已有证据。
+ */
+export function compareAttentionWatermarkEvidence(
+  next: AttentionWatermarkEvidence,
+  existing: AttentionWatermarkEvidence,
+): number {
+  try {
+    const nextWatermark = BigInt(next.watermark);
+    const existingWatermark = BigInt(existing.watermark);
+    if (nextWatermark !== existingWatermark) return nextWatermark > existingWatermark ? 1 : -1;
+  } catch {
+    // 水位不是十进制时退到时间比较，由服务端验签最终裁决。
+  }
+  const nextSnapshot = Date.parse(next.watermarkSnapshotAt);
+  const existingSnapshot = Date.parse(existing.watermarkSnapshotAt);
+  if (Number.isFinite(nextSnapshot) && Number.isFinite(existingSnapshot) && nextSnapshot !== existingSnapshot) {
+    return nextSnapshot > existingSnapshot ? 1 : -1;
+  }
+  const nextValidUntil = Date.parse(next.watermarkValidUntil);
+  const existingValidUntil = Date.parse(existing.watermarkValidUntil);
+  if (Number.isFinite(nextValidUntil) && Number.isFinite(existingValidUntil) && nextValidUntil !== existingValidUntil) {
+    return nextValidUntil > existingValidUntil ? 1 : -1;
+  }
+  return 0;
+}
+
 /** S22：读取 WS 握手、收件箱变更或心跳帧随帧送达的水位与上下文；其它帧或缺字段返回 null。 */
 export function readAttentionWatermarkFrame(event: WsEvent): {
-  watermark: AttentionWatermarkEvidence; meta: AttentionContextMetadata;
+  watermark: AttentionWatermarkEvidence; meta: AttentionContextMetadata; permissionGeneration: string | null;
 } | null {
   if (event.type !== 'ws.connected' && event.type !== 'code.attention.changed' && event.type !== 'pong') return null;
   const watermark = readAttentionWatermark(event.payload);
   if (!watermark) return null;
-  return { watermark, meta: readAttentionContextMetadata(event.payload) };
+  const meta = readAttentionContextMetadata(event.payload);
+  // 帧自身的权限代必须保留给采纳入口：显式较低权限代不能回退取客户端当前权限代。
+  return { watermark, meta, permissionGeneration: meta.permissionGeneration ?? null };
 }
 
 /** 从鉴权握手、收件箱响应或实时帧中提取可选协议上下文；缺失字段不参与比较。 */

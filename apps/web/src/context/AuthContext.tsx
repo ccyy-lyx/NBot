@@ -35,6 +35,8 @@ import {
 import { clearNotificationAttentionSnapshots } from '../lib/nativeBridge';
 import {
   NBotWsClient,
+  compareAttentionWatermarkEvidence,
+  isAttentionWatermarkFresh,
   readAccessTokenContext,
   readAttentionContextMetadata,
   readAttentionWatermark,
@@ -952,13 +954,20 @@ export function AuthProvider({
     attentionPermissionGenerationRef.current = next;
     return true;
   }, []);
-  /** S22：登记 HTTP 响应或 WS 帧携带的签名水位；只接受与当前登录同源同代且不低于已存最高水位的证据。 */
+  /**
+   * S22：登记 HTTP 响应或 WS 帧携带的签名水位。
+   * 先按响应/帧自身的身份与原 permissionGeneration 判定证据是否可留（显式较低权限代一律拒绝，绝不回退取当前代），
+   * 再在同一绑定内按更高水位或同水位更晚签发/有效期替换旧证据；过期证据不占据缓存。
+   */
   const rememberAttentionWatermark = useCallback((
     value: unknown,
-    origin: { apiBase?: string; serviceGeneration?: number; sid?: string | null; dataEpoch?: string | null } = {},
+    origin: {
+      apiBase?: string; serviceGeneration?: number; sid?: string | null; dataEpoch?: string | null;
+      responseSid?: unknown; responseDataEpoch?: unknown; permissionGeneration?: unknown;
+    } = {},
   ): boolean => {
     const evidence = readAttentionWatermark(value);
-    if (!evidence) return false;
+    if (!evidence || !isAttentionWatermarkFresh(evidence)) return false;
     const identity = sessionIdentityRef.current;
     const ownership = credentialOwnershipRef.current;
     if (!identity || !ownership || !isNonEmptyString(identity.sid) || !isNonEmptyString(identity.dataEpoch)) return false;
@@ -967,24 +976,31 @@ export function AuthProvider({
     if (origin.serviceGeneration !== undefined && origin.serviceGeneration !== ownership.serviceGeneration) return false;
     if (origin.sid !== undefined && origin.sid !== null && origin.sid !== identity.sid) return false;
     if (origin.dataEpoch !== undefined && origin.dataEpoch !== null && origin.dataEpoch !== identity.dataEpoch) return false;
+    // 响应/帧自身声明的 sid/dataEpoch 必须与当前登录一致，防止跨登录或跨数据代证据污染缓存。
+    if (origin.responseSid !== undefined && origin.responseSid !== null && origin.responseSid !== identity.sid) return false;
+    if (origin.responseDataEpoch !== undefined && origin.responseDataEpoch !== null &&
+        origin.responseDataEpoch !== identity.dataEpoch) return false;
     const record = value as { permissionGeneration?: unknown };
-    const recordPg = isCanonicalPermissionGeneration(record.permissionGeneration) ? record.permissionGeneration : null;
+    const rawPg = origin.permissionGeneration !== undefined ? origin.permissionGeneration : record.permissionGeneration;
     const currentPg = attentionPermissionGenerationRef.current;
-    // 响应自身声明了更低旧权限代时不得覆盖当前已证水位；更高或相同代按响应代绑定。
-    const pg = recordPg !== null && (currentPg === null || adoptPermissionGeneration(currentPg, recordPg) === recordPg)
-      ? recordPg : currentPg;
-    if (!pg) return false;
+    let pg: string;
+    if (rawPg !== undefined && rawPg !== null) {
+      if (!isCanonicalPermissionGeneration(rawPg)) return false;
+      // 显式声明的权限代低于当前已证水位（或无法单调前进）时拒绝整条证据，绝不回退绑定到 currentPg。
+      if (currentPg !== null && adoptPermissionGeneration(currentPg, rawPg) !== rawPg) return false;
+      pg = rawPg;
+    } else {
+      if (!currentPg) return false;
+      pg = currentPg;
+    }
     const bindingKey = JSON.stringify([
       ownership.apiBase, ownership.serviceGeneration, ownership.loginInstanceId,
       identity.userId, identity.role, identity.sid, identity.dataEpoch, pg,
     ]);
     const existing = attentionWatermarkRef.current;
     if (existing && existing.bindingKey === bindingKey) {
-      try {
-        if (BigInt(existing.evidence.watermark) >= BigInt(evidence.watermark)) return true;
-      } catch {
-        // 水位不是十进制时按新证据替换，由服务端验签裁决。
-      }
+      // 同绑定：更高水位替换；同水位按更晚的 watermarkSnapshotAt/watermarkValidUntil 刷新签名。
+      if (compareAttentionWatermarkEvidence(evidence, existing.evidence) <= 0) return true;
     }
     attentionWatermarkRef.current = { bindingKey, evidence };
     return true;
@@ -992,6 +1008,8 @@ export function AuthProvider({
   const readClickWatermark = useCallback((query: AttentionWatermarkQuery): AttentionWatermarkEvidence | null => {
     const current = attentionWatermarkRef.current;
     if (!current) return null;
+    // 读取时过滤已过期/失效证据：过期签名不得进入本次点击冻结。
+    if (!isAttentionWatermarkFresh(current.evidence)) return null;
     const key = JSON.stringify([
       query.apiBase, query.serviceGeneration, query.loginInstanceId, query.userId, query.role,
       query.sid, query.dataEpoch, query.permissionGeneration,
@@ -1415,6 +1433,9 @@ export function AuthProvider({
             serviceGeneration: context.serviceGeneration,
             sid: context.sid,
             dataEpoch: context.dataEpoch,
+            responseSid: record.sid,
+            responseDataEpoch: record.dataEpoch,
+            permissionGeneration: record.permissionGeneration,
           });
         },
         onCredentialOwnershipInvalid: () => clearLocalSession(null, { revokePersisted: false }),
@@ -1732,6 +1753,9 @@ export function AuthProvider({
           rememberAttentionWatermark(watermarkFrame.watermark, {
             sid: watermarkFrame.meta.sid ?? undefined,
             dataEpoch: watermarkFrame.meta.dataEpoch ?? undefined,
+            responseSid: watermarkFrame.meta.sid,
+            responseDataEpoch: watermarkFrame.meta.dataEpoch,
+            permissionGeneration: watermarkFrame.permissionGeneration ?? undefined,
           });
         }
         for (const fn of listenersRef.current) {
